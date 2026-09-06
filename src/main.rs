@@ -283,6 +283,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 probe_input(seconds);
                 return Ok(());
             }
+            "--bench-layout" => {
+                let iterations = args.next().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+                bench_layout(iterations)?;
+                return Ok(());
+            }
             other => eprintln!("argumento ignorado: {other}"),
         }
     }
@@ -330,41 +335,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
     /* ---------------- fontes ---------------- */
     let atlas_start = Instant::now();
-    let card_width = card_width_for(width as f32);
-    let cover_px = (card_width * 0.078).max(12.0).round() as u32;
-
-    let keys = [
-        FontKey::new(15, Weight::Bold),      // marca
-        FontKey::new(8, Weight::Normal),     // tema, legenda do controle
-        FontKey::new(8, Weight::Bold),       // pílula de estado
-        FontKey::new(9, Weight::Normal),     // contagens
-        FontKey::new(9, Weight::DemiBold),   // "SYNCING"
-        FontKey::new(10, Weight::Normal),    // subtítulo do cartão
-        FontKey::new(11, Weight::Medium),    // botões e busca
-        FontKey::new(11, Weight::DemiBold),  // botão selecionado
-        FontKey::new(13, Weight::DemiBold),  // título do cartão
-        FontKey::new(cover_px, Weight::Bold),// título sobre a capa
-        FontKey::new(16, Weight::DemiBold),  // estado vazio
-        FontKey::new(11, Weight::Normal),    // estado vazio
-        FontKey::new(42, Weight::Light),     // marca do estado vazio
-    ];
-    let fonts = Fonts {
-        brand: 0,
-        micro: 1,
-        micro_bold: 2,
-        tiny: 3,
-        tiny_bold: 4,
-        sub: 5,
-        chip: 6,
-        chip_bold: 7,
-        card: 8,
-        cover: 9,
-        empty_title: 10,
-        empty_body: 11,
-        empty_mark: 12,
-    };
-    // "monospace" no Omakade; no Windows o equivalente instalado é o Consolas.
-    let atlas = text::build(&["Consolas", "Cascadia Mono", "Courier New"], &keys)?;
+    let (atlas, fonts) = build_atlas(width as f32)?;
     let atlas_ms = atlas_start.elapsed().as_secs_f64() * 1000.0;
 
     /* ---------------- dispositivo ---------------- */
@@ -1000,6 +971,52 @@ unsafe fn run() -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Rasteriza as variantes de fonte que a tela usa e devolve os índices delas.
+///
+/// Fica separado do laço porque a bancada de medição precisa exatamente do
+/// mesmo atlas: comparar montagens com fontes diferentes não compararia nada.
+fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
+    // O título sobre a capa acompanha a largura do cartão, que depende do
+    // monitor; os outros tamanhos são fixos, como no original.
+    let cover_px = (card_width_for(width) * 0.078).max(12.0).round() as u32;
+
+    let keys = [
+        FontKey::new(15, Weight::Bold),       // marca
+        FontKey::new(8, Weight::Normal),      // tema, legenda do controle
+        FontKey::new(8, Weight::Bold),        // pílula de estado
+        FontKey::new(9, Weight::Normal),      // contagens
+        FontKey::new(9, Weight::DemiBold),    // "SYNCING"
+        FontKey::new(10, Weight::Normal),     // subtítulo do cartão
+        FontKey::new(11, Weight::Medium),     // botões e busca
+        FontKey::new(11, Weight::DemiBold),   // botão selecionado
+        FontKey::new(13, Weight::DemiBold),   // título do cartão
+        FontKey::new(cover_px, Weight::Bold), // título sobre a capa
+        FontKey::new(16, Weight::DemiBold),   // estado vazio
+        FontKey::new(11, Weight::Normal),     // estado vazio
+        FontKey::new(42, Weight::Light),      // marca do estado vazio
+    ];
+
+    let fonts = Fonts {
+        brand: 0,
+        micro: 1,
+        micro_bold: 2,
+        tiny: 3,
+        tiny_bold: 4,
+        sub: 5,
+        chip: 6,
+        chip_bold: 7,
+        card: 8,
+        cover: 9,
+        empty_title: 10,
+        empty_body: 11,
+        empty_mark: 12,
+    };
+
+    // "monospace" no Omakade; no Windows o equivalente instalado é o Consolas.
+    let atlas = text::build(&["Consolas", "Cascadia Mono", "Courier New"], &keys)?;
+    Ok((atlas, fonts))
+}
+
 /// A largura de um cartão para o monitor atual, usada só para escolher o
 /// tamanho da fonte do título sobre a capa antes de o atlas existir.
 fn card_width_for(width: f32) -> f32 {
@@ -1146,6 +1163,71 @@ fn report_input(stats: &input::Stats, queue: &input::EventQueue, latencies: &mut
 /// não se responde com a embalagem nem com o driver. Mova o analógico e os
 /// botões durante a sondagem: o XInput só publica quando o estado muda, então
 /// controle parado não gera relatório nenhum.
+/// Mede SÓ a montagem da tela, repetida muitas vezes.
+///
+/// POR QUE ISOLAR: o tempo de CPU por quadro do laço real inclui as chamadas
+/// ao DirectX, que atravessam o driver e trazem ruído de dezenas de por cento.
+/// Comparar duas gerações de código através desse ruído é impossível: a
+/// diferença entre duas execuções idênticas é maior que a diferença que se quer
+/// detectar. Aqui só roda o que o compilador de fato gera, e a variação cai
+/// para a casa dos nanossegundos.
+///
+/// Reporta o MÍNIMO além da mediana. Numa medição de código puro, o mínimo é a
+/// estimativa mais honesta do custo verdadeiro: ele é o caso em que nada
+/// externo interferiu. A mediana ainda carrega o que o sistema operacional
+/// resolveu fazer no meio.
+fn bench_layout(iterations: usize) -> windows::core::Result<()> {
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
+
+    let (atlas, fonts) = build_atlas(width)?;
+    let theme = Theme::omakade_dark();
+    let lib = library::placeholder(PLACEHOLDER_GAMES);
+    let order = lib.sorted_by_title();
+    let ui = UiState::default();
+    let visible = lib.filtered(&order, &ui.query, ui.mode);
+    let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
+
+    // Aquece: a primeira passagem paga falta de página e cache frio, e incluí-la
+    // na amostra deslocaria a mediana por um custo que só acontece uma vez.
+    for _ in 0..64 {
+        arena.reset();
+        let _ = layout::build(
+            &arena, MAX_QUADS, &theme, &atlas, &fonts, &lib, &visible, &ui, width, height,
+        );
+    }
+
+    let mut samples: Vec<f64> = Vec::with_capacity(iterations);
+    let mut quads = 0usize;
+
+    for _ in 0..iterations {
+        arena.reset();
+        let start = input::qpc();
+        let list = layout::build(
+            &arena, MAX_QUADS, &theme, &atlas, &fonts, &lib, &visible, &ui, width, height,
+        );
+        let elapsed = input::qpc() - start;
+        quads = list.map(|l| l.len()).unwrap_or(0);
+        samples.push(input::ticks_to_ms(elapsed) * 1000.0);
+    }
+
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+
+    println!("=== montagem da tela ({width}x{height}, {quads} retangulos) ===");
+    println!("iteracoes                   {iterations}");
+    println!(
+        "por montagem                min {:.2} us | mediana {:.2} us | p95 {:.2} us",
+        samples[0], median, p95
+    );
+    println!(
+        "por retangulo               {:.2} ns",
+        samples[0] * 1000.0 / quads.max(1) as f64
+    );
+    Ok(())
+}
+
 fn probe_input(seconds: u64) {
     let queue = input::EventQueue::new();
     let stats = input::Stats::new();

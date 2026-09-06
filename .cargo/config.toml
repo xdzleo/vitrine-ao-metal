@@ -1,0 +1,11 @@
+# NIVEL DE INSTRUCAO: AVX2, escolhido por medicao e nao por fe.
+#
+# `-Ctarget-cpu=native` foi testado e saiu PIOR: 45,1 us contra 41,7 us da base
+# neste Ryzen 9800X3D, e 33,9 contra 33,3 quando somado ao PGO. Alem de perder,
+# produz binario que pode nao abrir em outro processador. AVX2 (`x86-64-v3`) e
+# o melhor medido, e cobre todo processador de 2015 para ca.
+#
+# A tabela inteira esta em docs/PLANO.md. Nao troque este valor sem refazer a
+# medicao com `--bench-layout`, porque o resultado nao e o que a intuicao diz.
+[build]
+rustflags = ["-Ctarget-cpu=x86-64-v3"]

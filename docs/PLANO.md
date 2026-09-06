@@ -144,3 +144,47 @@ usa hoje.
   nasce do tamanho do monitor e não muda.
 - **A varredura de memória do Xbox** depende do aplicativo oficial estar aberto
   e com a conta ativa. Não há caminho alternativo por navegador implementado.
+
+## Toolchain: o que foi medido, e o que a intuição errou
+
+A pergunta era qual configuração de compilação entrega o menor custo. A resposta
+não é a que se espera, e por isso está aqui com número em vez de opinião.
+
+O medidor é `--bench-layout`, que roda **só a montagem da tela**, vinte mil
+vezes. Isolar importa: o tempo de CPU do laço completo inclui as chamadas ao
+DirectX, que atravessam o driver e trazem trinta por cento de ruído entre
+execuções idênticas. Comparar gerações de código através desse ruído é
+impossível. Isolado, a variação cai para menos de um por cento.
+
+Máquina: Ryzen 7 9800X3D, oito núcleos, 96 MB de cache L3. Tela de 2560x1440,
+1622 retângulos por montagem.
+
+| Configuração | Mínimo por montagem | Contra a base |
+| --- | --- | --- |
+| `x86-64` (base do alvo) | 41,7 µs | referência |
+| `x86-64-v2` (SSE4.2) | 58,7 µs | 41% pior |
+| `x86-64-v3` (AVX2) | 43,3 µs | 4% pior |
+| `x86-64-v4` (AVX-512) | 43,8 µs | 5% pior |
+| `native` (znver5) | 45,1 µs | 8% pior |
+| PGO | 34,2 µs | 18% melhor |
+| **PGO + `x86-64-v3`** | **33,3 µs** | **20% melhor** |
+| PGO + `native` | 34,0 µs | 18% melhor |
+
+Três conclusões, e as três contrariam o senso comum:
+
+1. **`target-cpu=native` piora.** Oito por cento sozinho, e continua atrás
+   quando somado ao PGO. Também produz binário que pode não abrir em outra
+   máquina. É a flag que toda recomendação de "ápice" cita, e aqui ela perde
+   duas vezes.
+2. **O resultado por nível de instrução não é monótono.** SSE4.2 sai muito pior
+   que AVX2, que sai pior que a base. Isso não é escolha de instrução, é
+   disposição de código: pequenas mudanças de alinhamento deslocam o cache de
+   instruções e o preditor de saltos, e o efeito engole qualquer ganho de
+   vetorização.
+3. **PGO é o que ganha, e ganha por isso mesmo.** É a única técnica da lista que
+   ataca disposição de código diretamente. Esta carga é um percurso de ramos
+   previsíveis escrevendo estruturas de 80 bytes; não há aritmética pesada para
+   vetorizar. O limite é o cache de instruções, e é dele que o PGO cuida.
+
+O build de produção é `scripts/pgo.sh`. O `cargo build --release` comum entrega
+o binário portátil com AVX2, sem o perfil.

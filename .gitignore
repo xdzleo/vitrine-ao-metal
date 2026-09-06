@@ -1,3 +1,8 @@
 /target
 *.bmp
 *.pdb
+# Perfis do PGO. Os scripts de build das dependencias, quando instrumentados,
+# despejam .profraw no diretorio de trabalho — nao sao fonte, sao intermediario.
+*.profraw
+*.profdata
+.cargo/config.toml.off
