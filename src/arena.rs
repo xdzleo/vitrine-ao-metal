@@ -1,8 +1,3 @@
-// Fundacao em construcao: partes desta API sao exercitadas pelos testes e
-// serao consumidas pelas fases seguintes (ver docs/HYDRA-SHELL.md). O aviso de
-// codigo nao usado seria ruido ate la.
-#![allow(dead_code)]
-
 //! Memória do quadro: um bloco reservado uma vez, consumido em linha reta.
 //!
 //! POR QUE NÃO O ALOCADOR NORMAL: pedir memória ao sistema no meio do quadro é
@@ -17,6 +12,11 @@
 //! quadro — que é a propriedade que interessa.
 //!
 //! O preço é a disciplina: nada que viva além do quadro pode sair daqui.
+
+// Fundacao: parte desta API e exercitada pelos testes e sera consumida pelas
+// fases seguintes (ver docs/PLANO.md). O aviso de codigo nao usado seria ruido
+// ate la.
+#![allow(dead_code)]
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::Cell;

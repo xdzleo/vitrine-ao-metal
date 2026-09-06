@@ -1,8 +1,3 @@
-// Fundacao em construcao: partes desta API sao exercitadas pelos testes e
-// serao consumidas pelas fases seguintes (ver docs/HYDRA-SHELL.md). O aviso de
-// codigo nao usado seria ruido ate la.
-#![allow(dead_code)]
-
 //! Entrada: uma thread só dela, e uma fila que nunca trava.
 //!
 //! POR QUE UMA THREAD SEPARADA: no laço de desenho, ler a entrada compete com
@@ -22,6 +17,11 @@
 //! A ordenação da memória é o que faz isso funcionar, e não é decoração:
 //! `Release` na escrita do produtor e `Acquire` na leitura do consumidor
 //! garantem que quem vê o índice novo também vê o dado que ele descreve.
+
+// Fundacao: parte desta API e exercitada pelos testes e sera consumida pelas
+// fases seguintes (ver docs/PLANO.md). O aviso de codigo nao usado seria ruido
+// ate la.
+#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
