@@ -20,6 +20,7 @@ mod arena;
 mod input;
 mod layout;
 mod library;
+mod reflex;
 mod text;
 mod theme;
 mod xbox;
@@ -346,6 +347,19 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut device: Option<ID3D12Device> = None;
     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
     let device = device.unwrap();
+
+    /* Reflex, quando a placa é NVIDIA. `None` em qualquer outro caso, e isso
+     * não é falha: é uma otimização de fabricante, e o programa tem que rodar
+     * igual sem ela. */
+    let mut reflex = reflex::Reflex::new(&device);
+    println!(
+        "reflex                      {}",
+        if reflex.is_some() {
+            "ligado"
+        } else {
+            "indisponivel (sem placa NVIDIA ou driver antigo)"
+        }
+    );
 
     let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -738,7 +752,21 @@ unsafe fn run() -> windows::core::Result<()> {
 
         // Espera a vez ANTES de gravar: é isto que impede a fila de crescer e
         // é de onde vem a latência baixa de apresentação.
+        /* O Reflex dorme AQUI, antes de tudo. Esta chamada é o atraso
+         * proposital: ela devolve no instante em que começar o quadro ainda dá
+         * tempo de terminar. Tudo o que vem depois — inclusive a leitura da
+         * entrada — acontece com o mundo o mais atual possível. */
+        if let Some(reflex) = reflex.as_mut() {
+            reflex.begin_frame();
+        }
+
         WaitForSingleObjectEx(waitable, INFINITE, false);
+
+        // Daqui para a frente é trabalho nosso, e é isso que a marca delimita.
+        if let Some(reflex) = reflex.as_ref() {
+            reflex.mark(reflex::Marker::SimulationStart);
+        }
+
         let cpu_start = Instant::now();
 
         // A memória do quadro anterior volta inteira ao custo de uma atribuição.
@@ -751,6 +779,12 @@ unsafe fn run() -> windows::core::Result<()> {
         /* O controle entra no mesmo saco que o teclado. O instante que cada
          * evento carrega é guardado à parte: no fim do quadro ele vira a
          * latência real, do relatório do dispositivo até a apresentação. */
+        // A marca da leitura de entrada é o zero da régua de latência do
+        // driver: tudo o que ele reporta é contado a partir daqui.
+        if let Some(reflex) = reflex.as_ref() {
+            reflex.mark(reflex::Marker::InputSample);
+        }
+
         let mut oldest_event: Option<u64> = None;
         while let Some(event) = events.pop() {
             /* Só ação conta para a latência. A posição contínua do analógico é
@@ -921,10 +955,27 @@ unsafe fn run() -> windows::core::Result<()> {
             )]);
         }
         cmd_list.Close()?;
+
+        // As marcas delimitam as duas fases que o driver precisa separar: o
+        // trabalho de decidir o quadro e o de mandá-lo para a placa.
+        if let Some(reflex) = reflex.as_ref() {
+            reflex.mark(reflex::Marker::SimulationEnd);
+            reflex.mark(reflex::Marker::RenderSubmitStart);
+        }
+
         queue.ExecuteCommandLists(&[Some(cmd_list.cast::<ID3D12CommandList>()?)]);
+
+        if let Some(reflex) = reflex.as_ref() {
+            reflex.mark(reflex::Marker::RenderSubmitEnd);
+            reflex.mark(reflex::Marker::PresentStart);
+        }
 
         cpu_times.push(cpu_start.elapsed().as_secs_f64() * 1000.0);
         swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+
+        if let Some(reflex) = reflex.as_ref() {
+            reflex.mark(reflex::Marker::PresentEnd);
+        }
 
         /* A latência que interessa, medida e não estimada: do instante em que
          * o relatório do controle chegou até o instante em que o quadro que o
@@ -1002,6 +1053,7 @@ unsafe fn run() -> windows::core::Result<()> {
     );
 
     report_presentation(first_stats, last_stats);
+    report_reflex(reflex.as_ref());
     report_input(&input_stats, &events, &mut input_latencies);
 
     input_thread.signal();
@@ -1158,6 +1210,150 @@ fn apply_input(
         ui.scroll = bottom - grid.height;
     }
     ui.scroll = ui.scroll.clamp(0.0, grid.max_scroll());
+}
+
+/// Os carimbos do relatório do driver vêm em microssegundos, não em ciclos do
+/// contador de alta resolução.
+///
+/// Isto foi CALIBRADO, não suposto: a primeira versão converteu como se fossem
+/// ciclos e reportou tudo dez vezes menor. O relatório traz um campo que já vem
+/// em microssegundos por definição, e comparar a diferença dos carimbos contra
+/// ele resolveu a dúvida com o próprio dado.
+fn micros_to_ms(micros: u64) -> f64 {
+    micros as f64 / 1000.0
+}
+
+/// A latência ponta a ponta medida pelo driver, quebrada por etapa.
+///
+/// Este é o número que faltava. Todo o resto que este programa mede é do lado
+/// da CPU; aqui a régua vem do próprio silício, e vai da leitura da entrada até
+/// a placa terminar de desenhar. Quem quiser contestar o projeto tem que
+/// contestar esta tabela.
+fn report_reflex(reflex: Option<&reflex::Reflex>) {
+    println!("\n=== latencia do driver (reflex) ===");
+
+    let Some(reflex) = reflex else {
+        println!("estado                      indisponivel nesta maquina");
+        return;
+    };
+
+    let Some(reports) = reflex.latency() else {
+        println!("estado                      o driver nao devolveu relatorio");
+        return;
+    };
+
+    if reports.is_empty() {
+        println!("estado                      ligado, sem quadros completos ainda");
+        return;
+    }
+
+    // Quatro trechos que somam o caminho inteiro, cada um sob responsabilidade
+    // de uma camada diferente: nossa, do driver, do sistema, e da placa.
+    let mut total = Vec::with_capacity(reports.len());
+    let mut simulation = Vec::with_capacity(reports.len());
+    let mut driver = Vec::with_capacity(reports.len());
+    let mut queue = Vec::with_capacity(reports.len());
+    let mut gpu = Vec::with_capacity(reports.len());
+
+    // O driver nem sempre preenche a marca de entrada. Quando não vem, o início
+    // do quadro serve de origem — a diferença entre os dois é o punhado de
+    // microssegundos que separa dormir de ler o controle.
+    let mut from_input = 0usize;
+
+    for report in &reports {
+        let origin = if report.input_sample_time > 0 {
+            from_input += 1;
+            report.input_sample_time
+        } else {
+            report.sim_start_time
+        };
+        total.push(micros_to_ms(report.gpu_render_end_time.saturating_sub(origin)));
+        simulation.push(micros_to_ms(
+            report.sim_end_time.saturating_sub(report.sim_start_time),
+        ));
+        driver.push(micros_to_ms(
+            report.driver_end_time.saturating_sub(report.driver_start_time),
+        ));
+        queue.push(micros_to_ms(
+            report
+                .os_render_queue_end_time
+                .saturating_sub(report.os_render_queue_start_time),
+        ));
+        gpu.push(micros_to_ms(
+            report.gpu_render_end_time.saturating_sub(report.gpu_render_start_time),
+        ));
+    }
+
+    if total.is_empty() {
+        println!("estado                      ligado, sem quadro medivel no relatorio");
+        return;
+    }
+
+    /* CALIBRAÇÃO DA UNIDADE, PORQUE SUPOR SAIU ERRADO UMA VEZ.
+     *
+     * Os carimbos de tempo do relatório são inteiros de 64 bits, e a
+     * documentação não é explícita sobre a régua. Podem ser ciclos do contador
+     * de alta resolução ou microssegundos, e a diferença entre as duas leituras
+     * é um fator de dez nesta máquina.
+     *
+     * O relatório traz um campo que JÁ vem em microssegundos por definição: o
+     * tempo entre o fim de dois quadros consecutivos. Comparar a diferença dos
+     * carimbos com esse campo resolve a dúvida com o próprio dado. */
+    let mut ratios: Vec<f64> = Vec::new();
+    for pair in reports.windows(2) {
+        let delta = pair[1]
+            .gpu_render_end_time
+            .saturating_sub(pair[0].gpu_render_end_time);
+        let declared = pair[1].gpu_frame_time_us;
+        if delta > 0 && declared > 0 {
+            ratios.push(delta as f64 / declared as f64);
+        }
+    }
+    if !ratios.is_empty() {
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "unidade dos carimbos        {:.2} unidades por microssegundo",
+            ratios[ratios.len() / 2]
+        );
+    }
+
+    println!("marcacoes recusadas        {}", reflex.rejected_markers());
+    println!("quadros no relatorio        {}", total.len());
+    println!(
+        "origem da medicao           {}",
+        if from_input == total.len() {
+            "marca de entrada".to_string()
+        } else if from_input == 0 {
+            "inicio do quadro (driver nao marcou a entrada)".to_string()
+        } else {
+            format!("{from_input} pela entrada, o resto pelo inicio do quadro")
+        }
+    );
+    for (name, mut values) in [
+        ("ate a placa terminar", total),
+        ("  quadro inteiro*", simulation),
+        ("  driver", driver),
+        ("  fila do sistema", queue),
+        ("  placa desenhando", gpu),
+    ] {
+        let stats = report(&mut values);
+        println!(
+            "{name:<28}mediana {:.3} ms | p95 {:.3} ms | pior {:.3} ms",
+            stats.0, stats.1, stats.2
+        );
+    }
+
+    /* O primeiro trecho NÃO é custo, e chamá-lo de "nosso trabalho" seria
+     * mentira. Ele vai do início do quadro até a submissão, e quase tudo ali é
+     * espera pelo painel: a linha "CPU por quadro" acima, medida do nosso lado,
+     * dá pouco mais de um décimo de milissegundo para o mesmo trecho. A
+     * diferença é orçamento não usado, de propósito.
+     *
+     * E é isso que a tabela prova sobre o Reflex: com a placa desenhando em um
+     * microssegundo e a fila do sistema em trinta, não havia nada para ele
+     * segurar. Ele está ligado, o driver aceita todas as marcações, e o ganho é
+     * zero — porque o caminho já estava no piso antes dele. */
+    println!("* quase tudo espera do painel, nao custo — ver 'CPU por quadro' acima");
 }
 
 /// O que dá para provar sobre a apresentação de dentro do próprio processo.

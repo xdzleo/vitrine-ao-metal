@@ -273,3 +273,60 @@ A troca vale pela portabilidade: num Intel híbrido a máscara fixa erraria.
 | Páginas grandes de 2 MB | implementada, inativa | privilégio ausente, e o percurso de 1,3 MB não pressiona a tabela de tradução |
 | `IDXGISwapChainMedia` | impossível | interface não existe em cadeia de janela |
 | Máscara fixa de afinidade | trocada | conjuntos de CPU acertam no híbrido |
+
+## Reflex: ligado, medido, e sem ganho — com o número que prova
+
+O `nvapi64.dll` já vem com o driver, e a NvAPI expõe as funções por um número
+numa tabela em vez de por nome. Carregar em tempo de execução evita SDK baixado
+e não quebra em máquina AMD.
+
+**Dois erros que custaram medições, e os dois eram silenciosos:**
+
+1. **`NvBool` é um byte, não quatro.** Declarar os booleanos como inteiros de 32
+   bits dá uma estrutura de 56 bytes onde o driver espera 44, e a chamada volta
+   com `-9`, "versão de estrutura incompatível". O Reflex simplesmente não liga,
+   sem nada quebrar.
+2. **Os carimbos do relatório vêm em microssegundos, não em ciclos do contador.**
+   A primeira conversão dividiu pela frequência do contador e reportou tudo dez
+   vezes menor. A correção não foi supor: o relatório traz um campo que já vem em
+   microssegundos por definição, e comparar a diferença dos carimbos contra ele
+   resolveu a dúvida com o próprio dado. O programa faz essa calibração toda vez
+   e imprime o fator.
+
+**O que o driver reporta**, com todas as marcações aceitas e nenhuma recusada:
+
+| Etapa | Mediana |
+| --- | --- |
+| Do início do quadro até a placa terminar | 2,696 ms |
+| Driver | 0,135 ms |
+| Fila do sistema | 0,027 ms |
+| Placa desenhando | 0,001 ms |
+
+**O Reflex não ganha nada aqui, e a tabela é a prova.** Ele existe para impedir
+a CPU de correr à frente da placa. Com a placa desenhando em um microssegundo e
+a fila do sistema em vinte e sete, não há nada para segurar: o caminho já estava
+no piso antes dele. Fica ligado porque não custa e porque o relatório é a única
+régua de silício disponível.
+
+O trecho "do início do quadro" é quase todo espera pelo painel, não custo. Do
+nosso lado o mesmo trecho mede pouco mais de um décimo de milissegundo. A
+diferença é orçamento deliberadamente não usado.
+
+## As cinco recomendações de pipeline, uma a uma
+
+Uma lista de "pipeline definitivo" foi trazida para conferência. Quatro itens
+não mudam nada aqui, e um foi testado e empatou.
+
+| Recomendação | Situação | Evidência |
+| --- | --- | --- |
+| IR-PGO em vez de PGO de frontend | **já é** | `-Cprofile-generate` do rustc instrumenta no nível de representação intermediária; não existe a variante de frontend |
+| CSPGO por cima do PGO | **indisponível** | `rustc -C help` lista só `profile-generate` e `profile-use`; não há flag de perfil sensível a contexto |
+| ThinLTO ou LTO completo | **já é, e o melhor dos dois** | o perfil de publicação usa `lto = "fat"`, que é o completo; ThinLTO é a troca por tempo de compilação |
+| BOLT por cima de tudo | **impossível no Windows** | o BOLT trabalha sobre binário ELF; PE/COFF não é suportado |
+| znver5 + AVX2, evitando AVX-512 | **testado, empata** | 33,40 µs contra 33,40 µs do `x86-64-v3`; o AVX2 genérico ganha por rodar em qualquer máquina |
+
+A parte da recomendação sobre evitar AVX-512 no Zen 5 **está certa e foi
+confirmada aqui**: `x86-64-v4` mede 43,8 µs contra 43,3 µs do AVX2, e `native`
+mede 45,1 µs. Só que a conclusão prática é outra: não é preciso desligar o
+AVX-512 do znver5, basta usar AVX2 e pronto, porque o resultado é o mesmo e o
+binário roda em todo lugar.
