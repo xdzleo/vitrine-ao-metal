@@ -255,6 +255,9 @@ pub enum Command {
     /// vem do mesmo lugar e no mesmo formato da arte do catálogo. Um segundo
     /// caminho seria uma segunda thread de rede fazendo a mesma coisa.
     Covers(Vec<String>),
+    /// Baixa arte pequena — icone de conquista, foto de perfil — no cache dos
+    /// icones, que e o de 128 por 128.
+    Icons(Vec<String>),
 }
 
 struct Shared {
@@ -322,6 +325,9 @@ impl Service {
                             }
                             Command::Covers(urls) => {
                                 fetch_named_covers(&worker, &catalogue, &urls).await;
+                            }
+                            Command::Icons(urls) => {
+                                fetch_named_icons(&worker, &urls).await;
                             }
                             Command::Add(url) => {
                                 match catalogue.add_url(&url) {
@@ -742,4 +748,33 @@ async fn fetch_named_covers(
         s.working = false;
         s.status.clear();
     });
+}
+
+/// Baixa arte pequena no cache dos ícones.
+///
+/// A FOTO DE PERFIL E O ÍCONE DE CONQUISTA SÃO A MESMA COISA para este caminho:
+/// imagem quadrada pequena, guardada em 128 por 128, lida pelo mesmo vetor de
+/// texturas. Um caminho separado para a foto seria uma segunda cópia de tudo
+/// isto para uma imagem.
+async fn fetch_named_icons(shared: &std::sync::Arc<Shared>, urls: &[String]) {
+    let pending: Vec<String> = urls.iter().filter(|url| !url.is_empty()).cloned().collect();
+    if pending.is_empty() {
+        return;
+    }
+
+    let cache = crate::covers::Cache::icons();
+    let root = cache.root().to_path_buf();
+
+    crate::covers::fetch_and_store(
+        &pending,
+        root,
+        crate::covers::ICON_SIDE,
+        crate::covers::ICON_SIDE,
+        |_, _| {},
+    )
+    .await;
+
+    // Publicar mesmo sem mudar texto: é o pulso que faz o vetor de ícones
+    // reler o diretório e achar o que acabou de chegar.
+    shared.publish(|s| s.working = false);
 }

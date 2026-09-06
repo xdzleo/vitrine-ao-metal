@@ -544,6 +544,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut open_detail = false;
     // Abre o teclado da tela direto, para conferir o desenho dele.
     let mut open_keyboard = false;
+    // Para conferir o foco do cabecalho sem controle na mao.
+    let mut header_focus: Option<usize> = None;
     let mut open_tab: Option<String> = None;
     let mut idle_seconds = 0u64;
     // Para medir os dois caminhos de leitura na mesma maquina.
@@ -596,6 +598,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--detail" => open_detail = true,
             "--tab" => open_tab = args.next(),
             "--teclado" => open_keyboard = true,
+            "--foco-cabecalho" => header_focus = args.next().and_then(|v| v.parse().ok()),
             "--games" => {
                 // Tamanho da biblioteca de exemplo. Serve para provar que o
                 // custo por quadro nao acompanha o tamanho dela.
@@ -1390,6 +1393,9 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.achievements.push(sample_achievement(index, key));
         }
     }
+    if let Some(at) = header_focus {
+        ui.focus = layout::Focus::Header(at.min(layout::HEADER_ITEMS - 1));
+    }
     if open_keyboard {
         ui.query = "hollow".into();
         ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Search));
@@ -1888,7 +1894,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        if pending.connect {
+        if std::mem::take(&mut ui.wants_connect) || pending.connect {
             ui.connecting = true;
             service.send(xbox::Command::Connect);
         }
@@ -2099,6 +2105,20 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.gamertag = snapshot.gamertag.clone();
             ui.connecting = snapshot.connecting;
             ui.status = snapshot.status.clone();
+            ui.gamerscore = snapshot.gamerscore.clone();
+
+            /* A FOTO DO PERFIL PASSA PELO MESMO CAMINHO DA ARTE DE CONQUISTA:
+             * mesmo cache em disco, mesmo tamanho, mesmo vetor de texturas. Ela
+             * é uma imagem quadrada pequena, que é exatamente para o que aquele
+             * vetor existe — abrir um terceiro só para uma imagem seria um
+             * descritor e uma textura para nada. */
+            if ui.avatar_url != snapshot.avatar_url {
+                ui.avatar_url = snapshot.avatar_url.clone();
+                ui.avatar = -1;
+                if !ui.avatar_url.is_empty() {
+                    sources.send(sources::Command::Icons(vec![ui.avatar_url.clone()]));
+                }
+            }
 
             // As conquistas do título que a ficha está mostrando.
             if !snapshot.achievements.is_empty() {
@@ -2262,7 +2282,7 @@ unsafe fn run() -> windows::core::Result<()> {
          *
          * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
          * mudou porque um lote de arte terminou de comprimir. */
-        if icons_dirty && !ui.achievements.is_empty() {
+        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty()) {
             icon_array.grow_to(&device, icon_cache.len() as u32)?;
             icon_array.scan(&icon_cache);
             icons_dirty = false;
@@ -2276,6 +2296,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 if row.icon < 0 && !row.icon_url.is_empty() {
                     row.icon = icon_array.slice_of(&row.icon_url);
                 }
+            }
+
+            // A foto do perfil vive no mesmo vetor e e reapontada junto.
+            if ui.avatar < 0 && !ui.avatar_url.is_empty() {
+                ui.avatar = icon_array.slice_of(&ui.avatar_url);
             }
         }
 
@@ -2731,9 +2756,71 @@ fn apply_input(
         return;
     }
 
+    /* A FILEIRA DO CABEÇALHO, e ela precisava existir.
+     *
+     * A versão anterior tirou o caminho para o cabeçalho e não pôs outro: as
+     * abas, a busca, as configurações e o botão de entrar no Xbox ficaram sem
+     * NENHUMA forma de alcance pelo direcional, e "entrar no Xbox" não tinha
+     * botão de controle nenhum. Subir na primeira linha não fazia nada, o que
+     * é honesto e inútil ao mesmo tempo.
+     *
+     * Agora subir entra no cabeçalho e descer volta para a grade, que é o que
+     * todo console faz. Esquerda e direita andam entre as seis coisas, e `A`
+     * age na que estiver em foco. */
+    if let Focus::Header(at) = ui.focus {
+        let mut at = at.min(layout::HEADER_ITEMS - 1);
+        for _ in 0..pending.right {
+            at = (at + 1).min(layout::HEADER_ITEMS - 1);
+        }
+        for _ in 0..pending.left {
+            at = at.saturating_sub(1);
+        }
+
+        if pending.down > 0 {
+            ui.focus = Focus::Grid;
+            return;
+        }
+
+        if pending.accept {
+            match layout::HeaderAction::at(at) {
+                layout::HeaderAction::Mode(index) => {
+                    ui.mode = library::Mode::ALL[index.min(2)];
+                    // Trocar de filtro muda quem está visível; o item em foco
+                    // pode ter saído da lista.
+                    ui.selected = 0;
+                    ui.scroll = 0.0;
+                }
+                layout::HeaderAction::Search => {
+                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Search));
+                }
+                layout::HeaderAction::Settings => {
+                    ui.screen = layout::Screen::Settings;
+                    ui.focus = Focus::Grid;
+                }
+                /* Conectar o Xbox atravessa pelo mesmo campo que a tecla F5
+                 * usa: o tratador nao fala com o servico, quem fala e o laco. */
+                layout::HeaderAction::Xbox => ui.wants_connect = true,
+            }
+        }
+
+        ui.focus = if matches!(ui.focus, Focus::Header(_)) {
+            Focus::Header(at)
+        } else {
+            ui.focus
+        };
+        return;
+    }
+
     let columns = grid.columns as usize;
     let count = visible.len();
     if count == 0 {
+        /* SEM NENHUM JOGO VISÍVEL a grade não tem para onde andar, mas o
+         * cabeçalho continua tendo. Antes esta saída antecipada matava o
+         * direcional inteiro — e a tela vazia é exatamente onde a pessoa mais
+         * precisa alcançar a busca para desfazer o filtro que a esvaziou. */
+        if pending.up > 0 {
+            ui.focus = Focus::Header(0);
+        }
         return;
     }
 
@@ -2757,18 +2844,18 @@ fn apply_input(
         ui.selected = grid_down(ui.selected, columns, count);
     }
 
-    /* SUBIR NÃO SAI DA GRADE. Antes, subir na primeira linha jogava o foco no
-     * cabeçalho — e não havia nada que trouxesse ele de volta, então a partir
-     * dali a marca de foco ficava presa lá em cima enquanto a grade continuava
-     * andando por baixo. Duas coisas com foco ao mesmo tempo e nenhuma delas
-     * certa.
+    /* SUBIR NA PRIMEIRA LINHA ENTRA NO CABEÇALHO.
      *
-     * Com um controle não se anda para dentro do cabeçalho: cada coisa dele tem
-     * botão próprio — `Y` busca, `MENU` abre as opções, os ombros trocam de
-     * aba. Subir na primeira linha não faz nada, e não fazer nada é a resposta
-     * honesta. */
+     * O tratador dele está acima e trata o retorno — o que faltava antes era
+     * justamente o caminho de volta, e por isso o foco ficava preso lá em cima
+     * enquanto a grade continuava andando por baixo. */
     for _ in 0..pending.up {
-        ui.selected = grid_up(ui.selected, columns);
+        let next = grid_up(ui.selected, columns);
+        if next == ui.selected && ui.selected < columns {
+            ui.focus = Focus::Header(0);
+            return;
+        }
+        ui.selected = next;
     }
 
     if pending.accept && !visible.is_empty() {

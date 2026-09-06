@@ -74,6 +74,10 @@ pub struct Achievement {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub gamertag: Option<String>,
+    /// A pontuacao total da conta, como texto — ela vem assim do servico.
+    pub gamerscore: String,
+    /// Endereco da foto do perfil. Vazio ate a conta conectar.
+    pub avatar_url: String,
     pub connecting: bool,
     /// Uma frase curta para a faixa de estado. Vazia quando não há o que dizer.
     pub status: String,
@@ -385,6 +389,26 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
         s.gamertag = gamertag;
         s.status = "conta conectada".into();
     });
+
+    /* O RESTO DO PERFIL — pontuação e foto — vem de outra chamada.
+     *
+     * A validação do token só devolve o apelido e o identificador, porque é só
+     * disso que ela precisa para dizer "este token vale". O perfil completo é
+     * uma segunda ida, e ela vem DEPOIS de o apelido já estar na tela: quem
+     * conectou quer ver que conectou, não esperar mais uma resposta para saber.
+     *
+     * FALHAR AQUI NÃO DESFAZ A CONEXÃO. A conta está ligada; o que pode faltar
+     * é o número e a imagem, e a tela sabe viver sem os dois. */
+    if let Ok(full) = client.get_profile(&xuid).await {
+        if let Some(person) = full.people.first() {
+            let score = person.gamer_score.clone().unwrap_or_default();
+            let picture = person.display_pic_raw.clone().unwrap_or_default();
+            shared.publish(move |s| {
+                s.gamerscore = score;
+                s.avatar_url = picture;
+            });
+        }
+    }
 
     Ok(Session {
         client: Arc::new(client),

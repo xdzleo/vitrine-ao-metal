@@ -253,6 +253,35 @@ pub enum Focus {
     Search,
     Sources(usize),
     Grid,
+    /// Uma posição da fileira do cabeçalho. Ver `HEADER_ITEMS`.
+    Header(usize),
+}
+
+/// Quantas coisas a fileira do cabeçalho tem, na ordem em que aparecem.
+///
+/// Três filtros, a busca, as configurações e a conta do Xbox. É a ordem
+/// desenhada, e é o que o direcional percorre.
+pub const HEADER_ITEMS: usize = 6;
+
+/// O que cada posição do cabeçalho faz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderAction {
+    /// Trocar para este filtro: tudo, favoritos, recentes.
+    Mode(usize),
+    Search,
+    Settings,
+    Xbox,
+}
+
+impl HeaderAction {
+    pub fn at(index: usize) -> Self {
+        match index {
+            0..=2 => HeaderAction::Mode(index),
+            3 => HeaderAction::Search,
+            4 => HeaderAction::Settings,
+            _ => HeaderAction::Xbox,
+        }
+    }
 }
 
 /// Qual tela está na frente.
@@ -367,6 +396,14 @@ pub struct UiState {
     pub achievements_app: u32,
     /// Os nomes das conquistas ja obtidas na Steam, para a sincronizacao.
     pub steam_unlocked: Vec<String>,
+    /// A pessoa pediu para entrar na conta do Xbox pelo cabecalho.
+    pub wants_connect: bool,
+    /// A pontuacao total da conta do Xbox. Vazia sem conta ligada.
+    pub gamerscore: String,
+    /// Fatia da foto do perfil no vetor de icones, ou -1 enquanto nao chegou.
+    pub avatar: i32,
+    /// Endereco da foto, que e a chave do cache dela.
+    pub avatar_url: String,
 }
 
 impl Default for UiState {
@@ -395,6 +432,10 @@ impl Default for UiState {
             sound_on: true,
             achievements_app: 0,
             steam_unlocked: Vec::new(),
+            wants_connect: false,
+            gamerscore: String::new(),
+            avatar: -1,
+            avatar_url: String::new(),
         }
     }
 }
@@ -1384,7 +1425,7 @@ fn header(
 
     for (i, mode) in Mode::ALL.iter().enumerate() {
         let selected = *mode == ui.mode;
-        let focused = ui.focus == Focus::Modes(i);
+        let focused = ui.focus == Focus::Modes(i) || ui.focus == Focus::Header(i);
         x += chip(
             list, theme, atlas, fonts, x, center, mode.label(), selected, focused, false,
         ) + m::MODE_GAP;
@@ -1396,12 +1437,21 @@ fn header(
     x += search_w + m::HEADER_GAP;
 
     x += chip(
-        list, theme, atlas, fonts, x, center, "SETTINGS", false, false, false,
+        list,
+        theme,
+        atlas,
+        fonts,
+        x,
+        center,
+        "SETTINGS",
+        false,
+        ui.focus == Focus::Header(4),
+        false,
     ) + m::HEADER_GAP;
 
     // A conta do Xbox ganha destaque de botão primário quando ainda não está
     // conectada: é a única ação do cabeçalho que muda o conteúdo da tela.
-    chip(
+    let account_w = chip(
         list,
         theme,
         atlas,
@@ -1410,13 +1460,47 @@ fn header(
         center,
         &account_label,
         ui.gamertag.is_some(),
-        false,
+        ui.focus == Focus::Header(5),
         ui.gamertag.is_none(),
     );
+
+    /* A FOTO DO PERFIL, quando ela já subiu.
+     *
+     * DENTRO DO BOTÃO E NÃO AO LADO: ela é parte da identidade da conta, e um
+     * retrato solto na barra viraria mais um elemento disputando espaço. Fica
+     * na ponta esquerda do botão, redonda, do jeito que todo console mostra.
+     *
+     * Enquanto ela não chegou, nada é desenhado — e nada é o certo: um círculo
+     * cinza de espera pisca uma vez e some, e piscar chama mais atenção do que
+     * a foto que ele estava substituindo. */
+    if ui.avatar >= 0 {
+        let size = m::BUTTON_H_COMPACT - 12.0;
+        list.icon(
+            x + 6.0,
+            center - size * 0.5,
+            size,
+            size,
+            ui.avatar as u32,
+            size * 0.5,
+        );
+    }
+    let _ = account_w;
 }
 
+/// O rótulo do botão da conta.
+///
+/// COM A CONTA LIGADA ELE MOSTRA A PONTUAÇÃO junto do apelido. É o número que
+/// todo painel de console mostra ao lado do nome, e é o que dá sentido a
+/// sincronizar conquista: sem ele a pessoa destranca dez e não vê nada mudar.
+///
+/// A pontuação vem como texto do serviço e é usada como veio — convertê-la para
+/// número e formatar de volta só criaria uma chance de errar a separação de
+/// milhar de um valor que já chega pronto.
 fn account_text(ui: &UiState) -> String {
     match (&ui.gamertag, ui.connecting) {
+        (Some(tag), _) if !ui.gamerscore.is_empty() => {
+            format!("{}  ·  {}G", tag.to_uppercase(), ui.gamerscore)
+        }
         (Some(tag), _) => tag.to_uppercase(),
         (None, true) => "CONECTANDO".to_string(),
         (None, false) => "ENTRAR NO XBOX".to_string(),
@@ -1433,7 +1517,7 @@ fn search_box(
     w: f32,
     ui: &UiState,
 ) {
-    let focused = ui.focus == Focus::Search;
+    let focused = ui.focus == Focus::Search || ui.focus == Focus::Header(3);
     let h = m::SEARCH_H;
     let y = center - h * 0.5;
 
