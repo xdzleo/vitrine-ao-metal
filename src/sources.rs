@@ -678,9 +678,16 @@ async fn fetch_catalogue_covers(shared: &std::sync::Arc<Shared>, catalogue: &Cat
     let root = cache.root().to_path_buf();
     let progress = shared.clone();
 
-    crate::covers::fetch_and_store(&urls, root, move |done, total| {
-        progress.publish(move |s| s.status = format!("capas do catalogo {done} de {total}"));
-    })
+    crate::covers::fetch_and_store(
+        &urls,
+        root,
+        crate::covers::COVER_WIDTH,
+        crate::covers::COVER_HEIGHT,
+        move |done, total| {
+            progress
+                .publish(move |s| s.status = format!("capas do catalogo {done} de {total}"));
+        },
+    )
     .await;
 
     shared.publish(|s| {

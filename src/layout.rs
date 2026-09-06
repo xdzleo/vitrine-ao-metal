@@ -46,6 +46,8 @@ pub mod mode {
     pub const RAMP: f32 = 3.0;
     /// Capa: a arte real, da fatia indicada em `params.w`.
     pub const COVER: f32 = 4.0;
+    /// Icone de conquista: mesma ideia da capa, noutro vetor e noutro tamanho.
+    pub const ICON: f32 = 5.0;
 }
 
 /// A lista em construção. Escreve direto na memória do quadro; quando enche,
@@ -143,6 +145,17 @@ impl<'a> QuadList<'a> {
             border: to,
             params: [radius, 0.0, mode::RAMP, 0.0],
             uv: [0.0; 4],
+        });
+    }
+
+    /// A arte de uma conquista, da fatia indicada.
+    pub fn icon(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, radius: f32) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill: TRANSPARENT,
+            border: TRANSPARENT,
+            params: [radius, 0.0, mode::ICON, slice as f32],
+            uv: [0.0, 0.0, 1.0, 1.0],
         });
     }
 
@@ -277,6 +290,16 @@ pub struct AchievementRow {
     pub unlocked_on: String,
     pub gamerscore: u32,
     pub secret: bool,
+    /// Endereço da arte, que é também a chave do cache dela.
+    pub icon_url: String,
+    /// Fatia da arte no vetor de ícones, ou -1 enquanto ela não chegou.
+    ///
+    /// O -1 NÃO É ERRO nem estado transitório a esconder: é a primeira vez que
+    /// esta ficha é aberta, e a arte está sendo baixada. Enquanto isso a linha
+    /// desenha a marca que já desenhava, e o ícone aparece no quadro seguinte
+    /// ao da chegada — sem reconstruir a tela e sem a lista pular de lugar,
+    /// porque o espaço dele já estava reservado.
+    pub icon: i32,
 }
 
 /// Uma fonte cadastrada, como as configurações a mostram.
@@ -788,22 +811,47 @@ fn detail(
                 theme.corner_radius.max(5.0),
             );
 
-            // Marca no lugar do ícone, que ainda não é baixado.
             let badge = s(36.0);
-            list.bordered(
-                rx + s(10.0),
-                ry + (row_h - badge) * 0.5,
-                badge,
-                badge,
-                alpha(
-                    theme.accent,
-                    if achievement.unlocked { 0.28 } else { 0.08 },
-                ),
-                TRANSPARENT,
-                0.0,
-                s(4.0),
-            );
-            if achievement.unlocked {
+            let bx = rx + s(10.0);
+            let by = ry + (row_h - badge) * 0.5;
+
+            if achievement.icon >= 0 {
+                /* A ARTE DE VERDADE. Vem lavada quando a conquista ainda não
+                 * foi obtida: o Xbox manda a mesma arte para as duas, e é o
+                 * brilho que separa "já é sua" de "ainda não". Escurecer a que
+                 * falta em vez de esconder mostra o que a pessoa vai ganhar,
+                 * que é metade da graça de olhar a lista. */
+                if !achievement.unlocked {
+                    list.icon(bx, by, badge, badge, achievement.icon as u32, s(4.0));
+                    list.rect(
+                        bx,
+                        by,
+                        badge,
+                        badge,
+                        alpha(theme.background, 0.62),
+                        s(4.0),
+                    );
+                } else {
+                    list.icon(bx, by, badge, badge, achievement.icon as u32, s(4.0));
+                }
+            } else {
+                // Marca enquanto a arte não chegou. O lugar é o mesmo, então a
+                // lista não se mexe quando ela chega.
+                list.bordered(
+                    bx,
+                    by,
+                    badge,
+                    badge,
+                    alpha(
+                        theme.accent,
+                        if achievement.unlocked { 0.28 } else { 0.08 },
+                    ),
+                    TRANSPARENT,
+                    0.0,
+                    s(4.0),
+                );
+            }
+            if achievement.unlocked && achievement.icon < 0 {
                 let check = "\u{2713}";
                 list.text_centered_y(
                     chip_font,

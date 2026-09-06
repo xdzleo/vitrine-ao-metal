@@ -134,6 +134,10 @@ Texture2D<float> atlas : register(t0);
 // fatia inteira, então não há empacotamento a resolver nem sangramento entre
 // vizinhas quando a placa filtra a borda.
 Texture2DArray<float4> covers : register(t1);
+// Os ícones de conquista têm vetor próprio porque têm tamanho próprio: 128 por
+// 128 contra 512 por 768. Enfiá-los no vetor das capas gastaria vinte e quatro
+// vezes a memória para desenhar a mesma coisa.
+Texture2DArray<float4> icons : register(t2);
 SamplerState atlas_sampler : register(s0);
 
 struct VSIn {
@@ -202,6 +206,13 @@ float4 ps(VSOut i) : SV_TARGET {
     // Capa: a arte real, recortada pelo mesmo canto arredondado dos cartões.
     // O recorte tem que ser feito aqui e não por uma máscara separada, senão a
     // borda da arte apareceria quadrada por baixo do cartão redondo.
+    // O ícone vem ANTES da capa na comparação, porque o teste da capa é "maior
+    // que 3,5" e pegaria o ícone junto se viesse primeiro.
+    if (i.params.z > 4.5) {
+        float coverage = saturate(0.5 - d);
+        float3 art = icons.Sample(atlas_sampler, float3(i.t, i.params.w)).rgb;
+        return float4(art * coverage, coverage);
+    }
     if (i.params.z > 3.5) {
         float coverage = saturate(0.5 - d);
         float3 art = covers.Sample(atlas_sampler, float3(i.t, i.params.w)).rgb;
@@ -773,10 +784,10 @@ unsafe fn run() -> windows::core::Result<()> {
     let readback = create_readback_buffer(&device, (shot_pitch * height as usize) as u64)?;
 
     /* ---------------- atlas na memória de vídeo ---------------- */
-    // Duas: o atlas de glifos e o vetor de capas.
+    // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 2,
+        NumDescriptors: 3,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -848,6 +859,28 @@ unsafe fn run() -> windows::core::Result<()> {
         cover_array.capacity()
     );
 
+    /* O VETOR DOS ÍCONES DE CONQUISTA, no terceiro descritor.
+     *
+     * MESMA MAQUINARIA, OUTRO TAMANHO: residência, envio por quadro,
+     * crescimento e o caminho por DirectStorage são os mesmos das capas. Só a
+     * dimensão muda, e é por isso que `CoverArray` passou a carregar a dela em
+     * vez de ler uma constante.
+     *
+     * O TAMANHO RESERVADO É O DO CACHE, como nas capas: a ficha mostra as
+     * conquistas de um jogo por vez, mas o cache guarda as de todos os jogos já
+     * abertos, e reservar pelo cache é o que faz a segunda visita a uma ficha
+     * não ter nada para carregar. */
+    let icon_cache = covers::Cache::icons();
+    let mut icon_array = cover_array::CoverArray::sized(
+        &device,
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 2,
+        },
+        icon_cache.len() as u32,
+        covers::ICON_SIDE,
+        covers::ICON_SIDE,
+    )?;
+
     // A cópia para a memória de vídeo passa por um buffer intermediário com o
     // passo de linha alinhado em 256 bytes, que é o que o DirectX exige.
     let row_pitch = (atlas.side as usize + 255) & !255;
@@ -868,7 +901,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 2,
+        NumDescriptors: 3,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -1141,6 +1174,9 @@ unsafe fn run() -> windows::core::Result<()> {
      * custo dela antes de a conta existir. Com a conta conectada, cada jogo
      * recebe a fatia da própria capa, pelo endereço dela. */
     let mut assign_placeholder_covers = true;
+    /* A fila dos icones precisa de uma varredura. Comeca verdadeiro para a
+     * primeira ficha aberta encontrar o que ja estiver em cache. */
+    let mut icons_dirty = true;
 
     let mut ui = UiState::default();
     let mut order = lib.sorted_by_title();
@@ -1166,6 +1202,42 @@ unsafe fn run() -> windows::core::Result<()> {
     }
     if open_detail {
         ui.screen = layout::Screen::Detail;
+
+        /* CONQUISTAS DE EXEMPLO, e não é enfeite de teste: sem uma conta do
+         * Xbox conectada a ficha mostra "conecte a conta" e não há como olhar a
+         * lista, o ícone, o recorte da arte ou o escurecimento da que ainda não
+         * foi obtida. A arte é gerada aqui mesmo, no formato e no tamanho
+         * reais, e passa pelo mesmo cache e pelo mesmo vetor de texturas da
+         * arte de verdade — então o que aparece na tela é o caminho de
+         * produção inteiro, e não um desenho parecido. */
+        let icons = covers::Cache::icons();
+        for index in 0..24usize {
+            let key = format!("exemplo://conquista/{index}");
+            if icons.get(&key).is_some() {
+                ui.achievements.push(sample_achievement(index, key));
+                continue;
+            }
+            let side = covers::ICON_SIDE as usize;
+            let mut rgba = vec![0u8; side * side * 4];
+            for y in 0..side {
+                for x in 0..side {
+                    let at = (y * side + x) * 4;
+                    // Um disco colorido por conquista, para dar para ver de
+                    // relance que cada fatia é a sua e não a do vizinho.
+                    let dx = x as f32 - side as f32 * 0.5;
+                    let dy = y as f32 - side as f32 * 0.5;
+                    let inside = (dx * dx + dy * dy).sqrt() < side as f32 * 0.42;
+                    let tint = (index * 37 % 200 + 40) as u8;
+                    rgba[at] = if inside { tint } else { 20 };
+                    rgba[at + 1] = if inside { 255 - tint } else { 20 };
+                    rgba[at + 2] = if inside { 180 } else { 20 };
+                    rgba[at + 3] = 255;
+                }
+            }
+            let blocks = bc7::encode(&rgba, side, side);
+            let _ = icons.put(&key, &blocks);
+            ui.achievements.push(sample_achievement(index, key));
+        }
     }
     if let Some(tab) = open_tab.as_deref() {
         if let Some(index) = layout::SOURCES
@@ -1646,6 +1718,10 @@ unsafe fn run() -> windows::core::Result<()> {
                         unlocked_on: a.unlocked_on.clone(),
                         gamerscore: a.gamerscore,
                         secret: a.secret,
+                        icon_url: a.icon_url.clone(),
+                        // A fatia so e conhecida depois de a arte subir; ate
+                        // la a linha desenha a marca.
+                        icon: -1,
                     })
                     .collect();
             }
@@ -1661,6 +1737,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 cover_array.scan(&cover_cache);
                 assign_placeholder_covers = false;
             }
+
+            // O retrato muda a cada lote de arte de conquista comprimida, então
+            // é aqui que o vetor de ícones fica sabendo que há o que reler.
+            icons_dirty = true;
 
             if !snapshot.games.is_empty() {
                 lib.clear();
@@ -1766,6 +1846,29 @@ unsafe fn run() -> windows::core::Result<()> {
                     for game in 0..lib.len() {
                         lib.cover[game] = (game % resident) as i32;
                     }
+                }
+            }
+        }
+
+        /* RELER O DIRETÓRIO DOS ÍCONES SÓ QUANDO ALGO INDICA QUE MUDOU, que é
+         * a mesma regra das capas: uma ida ao disco por quadro para descobrir
+         * que nada mudou seria trabalho em repouso.
+         *
+         * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
+         * mudou porque um lote de arte terminou de comprimir. */
+        if icons_dirty && !ui.achievements.is_empty() {
+            icon_array.grow_to(&device, icon_cache.len() as u32)?;
+            icon_array.scan(&icon_cache);
+            icons_dirty = false;
+        }
+
+        /* Os ícones das conquistas sobem pelo mesmo caminho, no mesmo teto de
+         * quatro por quadro. A fila deles só tem alguma coisa nos segundos
+         * seguintes a abrir uma ficha de jogo pela primeira vez. */
+        if icon_array.flush(&cmd_list) > 0 {
+            for row in ui.achievements.iter_mut() {
+                if row.icon < 0 && !row.icon_url.is_empty() {
+                    row.icon = icon_array.slice_of(&row.icon_url);
                 }
             }
         }
@@ -2515,7 +2618,7 @@ fn recompress_cache(para_comprimido: bool) {
         let start = input::qpc();
         let mut voltaram = 0usize;
         for path in cache.files() {
-            if path.extension().is_some_and(|e| e == "bc7g") && covers::unpack_file(&path).is_some() {
+            if path.extension().is_some_and(|e| e == "bc7g") && covers::unpack_file(&path, cache.item_bytes()).is_some() {
                 voltaram += 1;
             }
         }
@@ -2675,7 +2778,7 @@ fn bench_covers(dir: &str) {
     // O mesmo trabalho, agora dividido pelos núcleos. É este o caminho que a
     // primeira execução vai usar de verdade.
     let start = input::qpc();
-    let done = covers::prepare_many(&sources, |_, _| {});
+    let done = covers::prepare_many(&sources, covers::COVER_WIDTH, covers::COVER_HEIGHT, |_, _| {});
     let parallel_ms = input::ticks_to_ms(input::qpc() - start);
 
     println!(
@@ -2922,4 +3025,25 @@ unsafe fn borrow_root(
 /// parecer a mesma em vez de parecer parecida.
 fn detail_px(width: f32, reference: f32) -> u32 {
     (reference * (width / 1600.0)).round().clamp(8.0, 120.0) as u32
+}
+
+/// Uma conquista de exemplo, para a ficha ter o que mostrar sem conta ligada.
+fn sample_achievement(index: usize, key: String) -> layout::AchievementRow {
+    // Duas em cada três obtidas: é a proporção que mostra os dois tratamentos
+    // da arte — a viva e a escurecida — lado a lado na mesma tela.
+    let unlocked = index % 3 != 2;
+    layout::AchievementRow {
+        name: format!("Conquista de exemplo {}", index + 1),
+        description: "Descricao curta do que foi preciso fazer.".into(),
+        unlocked,
+        unlocked_on: if unlocked {
+            "2026-09-06".into()
+        } else {
+            String::new()
+        },
+        gamerscore: 10 + (index as u32 % 5) * 15,
+        secret: index % 7 == 5,
+        icon_url: key,
+        icon: -1,
+    }
 }

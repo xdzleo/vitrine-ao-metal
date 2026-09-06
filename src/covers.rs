@@ -40,6 +40,19 @@ pub const COVER_HEIGHT: u32 = 768;
 /// Um byte por pixel depois do BC7.
 pub const COVER_BYTES: usize = (COVER_WIDTH * COVER_HEIGHT) as usize;
 
+/// O tamanho do ícone de conquista.
+///
+/// POR QUE 128 E NÃO O TAMANHO DA CAPA: o ícone aparece num quadrado de trinta
+/// e seis pontos na lista. Guardá-lo em 512 seria reservar vinte e quatro vezes
+/// a memória de vídeo para desenhar a mesma coisa — a placa jogaria fora quase
+/// tudo na filtragem. 128 dá margem de sobra para telas grandes e ainda cabe em
+/// dezesseis kilobytes por ícone.
+///
+/// QUADRADO porque a arte de conquista do Xbox é quadrada, e esticá-la para a
+/// proporção da capa deformaria todas elas.
+pub const ICON_SIDE: u32 = 128;
+pub const ICON_BYTES: usize = (ICON_SIDE * ICON_SIDE) as usize;
+
 /// Prepara o COM para esta thread.
 ///
 /// O WIC é COM, e COM exige inicialização por thread. Chamar mais de uma vez é
@@ -105,12 +118,18 @@ pub fn decode_to_rgba(
 
 /// Baixa, redimensiona e comprime — o caminho completo de uma capa.
 pub fn prepare(bytes: &[u8]) -> windows::core::Result<Vec<u8>> {
-    let rgba = decode_to_rgba(bytes, COVER_WIDTH, COVER_HEIGHT)?;
-    Ok(crate::bc7::encode(
-        &rgba,
-        COVER_WIDTH as usize,
-        COVER_HEIGHT as usize,
-    ))
+    prepare_sized(bytes, COVER_WIDTH, COVER_HEIGHT)
+}
+
+/// O mesmo caminho, num tamanho qualquer.
+///
+/// Existe porque a arte de conquista e a de capa passam pelo mesmo moedor —
+/// decodificar, reduzir com o melhor filtro, comprimir em BC7 — e so diferem
+/// no tamanho de saida. Duplicar isso seria manter dois lugares para o mesmo
+/// defeito.
+pub fn prepare_sized(bytes: &[u8], width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
+    let rgba = decode_to_rgba(bytes, width, height)?;
+    Ok(crate::bc7::encode(&rgba, width as usize, height as usize))
 }
 
 /// Prepara muitas capas de uma vez, uma por núcleo.
@@ -125,7 +144,12 @@ pub fn prepare(bytes: &[u8]) -> windows::core::Result<Vec<u8>> {
 /// Sem biblioteca de paralelismo: são threads da biblioteca padrão dividindo um
 /// intervalo de índices. Uma dependência inteira para distribuir um `for` seria
 /// pagar caro por pouco.
-pub fn prepare_many<F>(sources: &[(String, Vec<u8>)], mut on_ready: F) -> usize
+pub fn prepare_many<F>(
+    sources: &[(String, Vec<u8>)],
+    width: u32,
+    height: u32,
+    mut on_ready: F,
+) -> usize
 where
     F: FnMut(&str, &[u8]),
 {
@@ -152,7 +176,7 @@ where
                     if index >= sources.len() {
                         break;
                     }
-                    if let Ok(blocks) = prepare(&sources[index].1) {
+                    if let Ok(blocks) = prepare_sized(&sources[index].1, width, height) {
                         results
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -197,12 +221,14 @@ where
 pub async fn fetch_and_store<F>(
     urls: &[String],
     cache_root: std::path::PathBuf,
+    width: u32,
+    height: u32,
     mut on_progress: F,
 ) -> usize
 where
     F: FnMut(usize, usize),
 {
-    let cache = Cache::at(cache_root.clone());
+    let cache = Cache::sized(cache_root.clone(), (width * height) as usize);
     let pending: Vec<&String> = urls
         .iter()
         .filter(|url| !url.is_empty() && cache.get(url).is_none())
@@ -246,8 +272,8 @@ where
 
         let root = cache_root.clone();
         let encoded = tokio::task::spawn_blocking(move || {
-            let cache = Cache::at(root);
-            prepare_many(&sources, |key, blocks| {
+            let cache = Cache::sized(root, (width * height) as usize);
+            prepare_many(&sources, width, height, |key, blocks| {
                 let _ = cache.put(key, blocks);
             })
         })
@@ -338,17 +364,17 @@ fn pack_forced(blocks: &[u8]) -> Option<Vec<u8>> {
 /// É o caminho de quem lê pela CPU. O caminho com DirectStorage nunca passa
 /// por aqui: lá a placa descomprime, e nenhum byte comprimido toca a memória
 /// principal.
-pub fn read_any(path: &Path) -> Option<Vec<u8>> {
+pub fn read_any(path: &Path, item_bytes: usize) -> Option<Vec<u8>> {
     let bytes = std::fs::read(path).ok()?;
     if path.extension().is_some_and(|e| e == "bc7g") {
-        let mut out = vec![0u8; COVER_BYTES];
+        let mut out = vec![0u8; item_bytes];
         return codec()?
             .lock()
             .ok()?
             .decompress(&bytes, &mut out)
             .then_some(out);
     }
-    (bytes.len() == COVER_BYTES).then_some(bytes)
+    (bytes.len() == item_bytes).then_some(bytes)
 }
 
 /// Reescreve uma capa crua como comprimida, devolvendo o tamanho novo.
@@ -378,9 +404,9 @@ pub fn repack_file(path: &Path, raw: &[u8]) -> Option<usize> {
 ///
 /// Existe pelo mesmo motivo que a ida — para que a escolha entre as duas formas
 /// seja medível nesta máquina, e não herdada de uma medição feita noutra.
-pub fn unpack_file(path: &Path) -> Option<usize> {
-    let raw = read_any(path)?;
-    if raw.len() != COVER_BYTES {
+pub fn unpack_file(path: &Path, item_bytes: usize) -> Option<usize> {
+    let raw = read_any(path, item_bytes)?;
+    if raw.len() != item_bytes {
         return None;
     }
     let destination = path.with_extension("bc7");
@@ -393,18 +419,36 @@ pub fn unpack_file(path: &Path) -> Option<usize> {
 
 pub struct Cache {
     root: PathBuf,
+    /// Quantos bytes uma arte tem depois do BC7, para este cache.
+    ///
+    /// O CACHE PRECISA SABER O TAMANHO porque é assim que ele rejeita lixo:
+    /// arquivo com tamanho errado é escrita interrompida ou sobra de outra
+    /// versão, e devolvê-lo desenharia ruído. Com dois tamanhos convivendo — a
+    /// capa e o ícone de conquista — a constante única deixou de servir, e um
+    /// ícone lido pela régua da capa passaria a ser "lixo" o tempo todo.
+    item_bytes: usize,
 }
 
 impl Cache {
+    /// O cache das capas.
     pub fn open() -> Self {
-        let root = std::env::var_os("LOCALAPPDATA")
+        Self::sized(Self::home().join("capas"), COVER_BYTES)
+    }
+
+    /// O cache dos ícones de conquista, ao lado do das capas.
+    ///
+    /// PASTA SEPARADA e não a mesma: os dois guardam BC7 com nome derivado do
+    /// endereço, e misturá-los faria a varredura das capas encontrar ícones e
+    /// tentar subi-los como se fossem 512 por 768.
+    pub fn icons() -> Self {
+        Self::sized(Self::home().join("conquistas"), ICON_BYTES)
+    }
+
+    fn home() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("Vitrine")
-            .join("capas");
-
-        let _ = std::fs::create_dir_all(&root);
-        Self { root }
     }
 
     /// O mesmo cache, aberto por caminho já conhecido.
@@ -412,8 +456,18 @@ impl Cache {
     /// Serve para atravessar fronteira de thread sem consultar o ambiente de
     /// novo: quem move o trabalho para outra thread leva o caminho junto.
     pub fn at(root: PathBuf) -> Self {
+        Self::sized(root, COVER_BYTES)
+    }
+
+    /// Por caminho e tamanho, que é o que as duas formas acima chamam.
+    pub fn sized(root: PathBuf, item_bytes: usize) -> Self {
         let _ = std::fs::create_dir_all(&root);
-        Self { root }
+        Self { root, item_bytes }
+    }
+
+    /// Quantos bytes uma arte tem neste cache.
+    pub fn item_bytes(&self) -> usize {
+        self.item_bytes
     }
 
     pub fn root(&self) -> &Path {
@@ -447,12 +501,12 @@ impl Cache {
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let packed = self.path_for_packed(key);
         if packed.exists() {
-            return read_any(&packed);
+            return read_any(&packed, self.item_bytes);
         }
         let blocks = std::fs::read(self.path_for(key)).ok()?;
         // Tamanho errado é cache de outra versão ou escrita interrompida;
         // descartar é mais barato que desenhar lixo.
-        (blocks.len() == COVER_BYTES).then_some(blocks)
+        (blocks.len() == self.item_bytes).then_some(blocks)
     }
 
     /// Grava primeiro num nome temporário e só então renomeia.
@@ -562,6 +616,7 @@ mod tests {
     #[test]
     fn nome_do_arquivo_e_estavel_e_distinto() {
         let cache = Cache {
+            item_bytes: COVER_BYTES,
             root: PathBuf::from("."),
         };
         let a = cache.path_for("https://exemplo/capa-a.jpg");
@@ -575,7 +630,7 @@ mod tests {
     fn cache_recusa_arquivo_de_tamanho_errado() {
         let dir = std::env::temp_dir().join("vitrine-teste-capas");
         let _ = std::fs::create_dir_all(&dir);
-        let cache = Cache { root: dir.clone() };
+        let cache = Cache { root: dir.clone(), item_bytes: COVER_BYTES };
 
         cache.put("chave", &vec![0u8; 32]).unwrap();
         assert!(

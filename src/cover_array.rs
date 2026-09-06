@@ -47,6 +47,14 @@ pub struct CoverArray {
     /// Nome do arquivo de cache até a fatia onde ele foi parar.
     resident: HashMap<String, i32>,
     next_slice: u32,
+    /// A largura, a altura e o tamanho em bytes de uma arte deste vetor.
+    ///
+    /// GUARDADOS EM VEZ DE CONSTANTES porque existem dois vetores agora: o das
+    /// capas, em 512 por 768, e o dos icones de conquista, em 128 por 128. A
+    /// maquinaria e a mesma; so o tamanho muda.
+    width: u32,
+    height: u32,
+    item_bytes: usize,
     /// Capas prontas no disco esperando lugar no vetor.
     queued: Vec<(String, PathBuf)>,
     descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -63,12 +71,32 @@ impl CoverArray {
         descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
         wanted: u32,
     ) -> windows::core::Result<Self> {
-        let capacity = wanted.max(MIN_CAPACITY);
-
-        let upload = crate::create_upload_buffer(
+        Self::sized(
             device,
-            (UPLOADS_PER_FRAME * covers::COVER_BYTES) as u64,
-        )?;
+            descriptor,
+            wanted,
+            covers::COVER_WIDTH,
+            covers::COVER_HEIGHT,
+        )
+    }
+
+    /// O mesmo vetor, num tamanho de arte qualquer.
+    ///
+    /// É o que permite o vetor dos ícones de conquista existir sem uma segunda
+    /// cópia de tudo isto — a residência, o envio por quadro, o crescimento e o
+    /// caminho por DirectStorage são idênticos; só a dimensão muda.
+    pub unsafe fn sized(
+        device: &ID3D12Device,
+        descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
+        wanted: u32,
+        width: u32,
+        height: u32,
+    ) -> windows::core::Result<Self> {
+        let capacity = wanted.max(MIN_CAPACITY);
+        let item_bytes = (width * height) as usize;
+
+        let upload =
+            crate::create_upload_buffer(device, (UPLOADS_PER_FRAME * item_bytes) as u64)?;
         let mut mapped = std::ptr::null_mut();
         upload.Map(0, None, Some(&mut mapped))?;
 
@@ -77,6 +105,9 @@ impl CoverArray {
             upload,
             upload_ptr: mapped as *mut u8,
             capacity,
+            width,
+            height,
+            item_bytes,
             resident: HashMap::new(),
             next_slice: 0,
             queued: Vec::new(),
@@ -100,8 +131,8 @@ impl CoverArray {
             D3D12_HEAP_FLAG_NONE,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: covers::COVER_WIDTH as u64,
-                Height: covers::COVER_HEIGHT,
+                Width: self.width as u64,
+                Height: self.height,
                 DepthOrArraySize: capacity as u16,
                 MipLevels: 1,
                 Format: DXGI_FORMAT_BC7_UNORM,
@@ -209,14 +240,14 @@ impl CoverArray {
             if self.next_slice >= self.capacity {
                 break;
             }
-            let Some(blocks) = covers::read_any(&path) else {
+            let Some(blocks) = covers::read_any(&path, self.item_bytes) else {
                 continue;
             };
 
             std::ptr::copy_nonoverlapping(
                 blocks.as_ptr(),
-                self.upload_ptr.add(uploaded * covers::COVER_BYTES),
-                covers::COVER_BYTES,
+                self.upload_ptr.add(uploaded * self.item_bytes),
+                self.item_bytes,
             );
 
             let slice = self.next_slice;
@@ -238,7 +269,7 @@ impl CoverArray {
 
         // O passo de linha de textura comprimida é contado em BLOCOS: 512
         // pixels de largura são 128 blocos de 16 bytes.
-        let row_pitch = covers::COVER_WIDTH / 4 * crate::bc7::BLOCK_BYTES as u32;
+        let row_pitch = self.width / 4 * crate::bc7::BLOCK_BYTES as u32;
 
         for (region, slice) in slices {
             let source = D3D12_TEXTURE_COPY_LOCATION {
@@ -246,11 +277,11 @@ impl CoverArray {
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: (region * covers::COVER_BYTES) as u64,
+                        Offset: (region * self.item_bytes) as u64,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: DXGI_FORMAT_BC7_UNORM,
-                            Width: covers::COVER_WIDTH,
-                            Height: covers::COVER_HEIGHT,
+                            Width: self.width,
+                            Height: self.height,
                             Depth: 1,
                             RowPitch: row_pitch,
                         },
@@ -313,6 +344,7 @@ pub fn start_reading(
         })
         .collect();
 
+    let item_bytes = cache.item_bytes();
     let (sender, receiver) = std::sync::mpsc::sync_channel::<LoadedCover>(64);
 
     std::thread::Builder::new()
@@ -322,7 +354,7 @@ pub fn start_reading(
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let Some(blocks) = covers::read_any(&path) else {
+                let Some(blocks) = covers::read_any(&path, item_bytes) else {
                     continue;
                 };
                 // O envio falha quando o outro lado desistiu; parar aqui evita
@@ -362,7 +394,7 @@ impl CoverArray {
 
         const CHUNK: usize = 64;
         let staging =
-            crate::create_upload_buffer(device, (CHUNK * covers::COVER_BYTES) as u64)?;
+            crate::create_upload_buffer(device, (CHUNK * self.item_bytes) as u64)?;
         let mut mapped = std::ptr::null_mut();
         staging.Map(0, None, Some(&mut mapped))?;
         let staging_ptr = mapped as *mut u8;
@@ -376,7 +408,7 @@ impl CoverArray {
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
         let mut fence_value = 0u64;
-        let row_pitch = covers::COVER_WIDTH / 4 * crate::bc7::BLOCK_BYTES as u32;
+        let row_pitch = self.width / 4 * crate::bc7::BLOCK_BYTES as u32;
 
         let mut uploaded = 0usize;
         let mut waited_ticks = 0u64;
@@ -417,8 +449,8 @@ impl CoverArray {
                 }
                 std::ptr::copy_nonoverlapping(
                     cover.blocks.as_ptr(),
-                    staging_ptr.add(in_batch * covers::COVER_BYTES),
-                    covers::COVER_BYTES,
+                    staging_ptr.add(in_batch * self.item_bytes),
+                    self.item_bytes,
                 );
 
                 let slice = self.next_slice;
@@ -430,11 +462,11 @@ impl CoverArray {
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                         PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: (in_batch * covers::COVER_BYTES) as u64,
+                            Offset: (in_batch * self.item_bytes) as u64,
                             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                                 Format: DXGI_FORMAT_BC7_UNORM,
-                                Width: covers::COVER_WIDTH,
-                                Height: covers::COVER_HEIGHT,
+                                Width: self.width,
+                                Height: self.height,
                                 Depth: 1,
                                 RowPitch: row_pitch,
                             },
@@ -516,7 +548,7 @@ impl CoverArray {
         const CHUNK: usize = 64;
         let staging = crate::create_upload_buffer(
             device,
-            (CHUNK * covers::COVER_BYTES) as u64,
+            (CHUNK * self.item_bytes) as u64,
         )?;
         let mut mapped = std::ptr::null_mut();
         staging.Map(0, None, Some(&mut mapped))?;
@@ -539,7 +571,7 @@ impl CoverArray {
             Some(texture) => texture,
             None => return Ok((0, 0.0)),
         };
-        let row_pitch = covers::COVER_WIDTH / 4 * crate::bc7::BLOCK_BYTES as u32;
+        let row_pitch = self.width / 4 * crate::bc7::BLOCK_BYTES as u32;
         let mut uploaded = 0usize;
         /* Separar leitura de disco do envio à placa é o que decide se vale
          * trocar este caminho por DirectStorage. Se o disco não é o gargalo,
@@ -573,15 +605,15 @@ impl CoverArray {
                     break;
                 }
                 let read_start = crate::input::qpc();
-                let Some(blocks) = covers::read_any(&path) else {
+                let Some(blocks) = covers::read_any(&path, self.item_bytes) else {
                     continue;
                 };
                 read_ticks += crate::input::qpc() - read_start;
 
                 std::ptr::copy_nonoverlapping(
                     blocks.as_ptr(),
-                    staging_ptr.add(in_batch * covers::COVER_BYTES),
-                    covers::COVER_BYTES,
+                    staging_ptr.add(in_batch * self.item_bytes),
+                    self.item_bytes,
                 );
 
                 let slice = self.next_slice;
@@ -593,11 +625,11 @@ impl CoverArray {
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                         PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: (in_batch * covers::COVER_BYTES) as u64,
+                            Offset: (in_batch * self.item_bytes) as u64,
                             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                                 Format: DXGI_FORMAT_BC7_UNORM,
-                                Width: covers::COVER_WIDTH,
-                                Height: covers::COVER_HEIGHT,
+                                Width: self.width,
+                                Height: self.height,
                                 Depth: 1,
                                 RowPitch: row_pitch,
                             },
@@ -726,7 +758,7 @@ impl CoverArray {
                     _ => continue,
                 }
             } else {
-                covers::COVER_BYTES as u32
+                self.item_bytes as u32
             };
             let Some(file) = storage.open(&path) else {
                 continue;
@@ -739,11 +771,11 @@ impl CoverArray {
             batch.push(storage.texture_batch_entry(
                 &file,
                 on_disk,
-                covers::COVER_BYTES as u32,
+                self.item_bytes as u32,
                 &texture,
                 slice,
-                covers::COVER_WIDTH,
-                covers::COVER_HEIGHT,
+                self.width,
+                self.height,
             ));
             open_files.push(file);
             uploaded += 1;

@@ -57,6 +57,12 @@ pub struct Achievement {
     pub gamerscore: u32,
     /// Secreta e ainda não obtida: o nome e a descrição não devem aparecer.
     pub secret: bool,
+    /// Endereço da arte da conquista. Vazio quando o serviço não mandou uma.
+    ///
+    /// O ENDEREÇO É A CHAVE DO CACHE, como nas capas: se a arte mudar, o
+    /// endereço muda, e o arquivo guardado se invalida sozinho sem ninguém
+    /// precisar limpar nada.
+    pub icon_url: String,
 }
 
 /// O que a interface sabe sobre a conta neste instante.
@@ -184,10 +190,33 @@ impl Service {
                                         .cmp(&a.unlocked)
                                         .then(b.unlocked_on.cmp(&a.unlocked_on))
                                 });
+                                /* A ARTE VAI BUSCAR DEPOIS DE A LISTA APARECER,
+                                 * e não antes. O texto já está todo em memória
+                                 * — a varredura o trouxe — então a ficha abre
+                                 * na hora e a arte entra por cima, uma por uma,
+                                 * conforme chega. Esperar as imagens para
+                                 * mostrar os nomes seria trocar uma tela
+                                 * instantânea por uma tela que carrega.
+                                 *
+                                 * SÓ AS QUE VÃO APARECER: a lista mostra umas
+                                 * dezenas, e uma conta grande tem centenas de
+                                 * conquistas por jogo. Baixar todas seria
+                                 * trabalho para ninguém ver. */
+                                let icons: Vec<String> = list
+                                    .iter()
+                                    .take(ICON_PREFETCH)
+                                    .map(|a| a.icon_url.clone())
+                                    .filter(|url| !url.is_empty())
+                                    .collect();
+
                                 worker.publish(move |s| {
                                     s.achievements_of = title_id;
                                     s.achievements = list;
                                 });
+
+                                if !icons.is_empty() {
+                                    fetch_icons(&worker, &icons).await;
+                                }
                             }
                         }
                     }
@@ -398,8 +427,28 @@ async fn load(
                         .map(|when| when.split('T').next().unwrap_or("").to_string())
                         .unwrap_or_default();
 
+                    /* A ARTE VEM NUMA LISTA COM TIPOS. O que interessa é o
+                     * "Icon"; o resto são variações que a lista não usa. Se o
+                     * tipo não vier — e às vezes não vem — vale a primeira que
+                     * tiver endereço, porque um ícone errado é melhor que um
+                     * quadrado vazio e a lista só tem lugar para um. */
+                    let icon_url = achievement
+                        .media_assets
+                        .iter()
+                        .find(|asset| {
+                            asset.ty.as_deref().is_some_and(|t| {
+                                t.eq_ignore_ascii_case("Icon")
+                            }) && asset.url.is_some()
+                        })
+                        .or_else(|| {
+                            achievement.media_assets.iter().find(|a| a.url.is_some())
+                        })
+                        .and_then(|asset| asset.url.clone())
+                        .unwrap_or_default();
+
                     index.entry(id).or_default().push(Achievement {
                         name: achievement.name,
+                        icon_url,
                         description: achievement.description.unwrap_or_default(),
                         unlocked,
                         unlocked_on: if unlocked { unlocked_on } else { String::new() },
@@ -469,9 +518,15 @@ async fn fetch_covers(shared: &Arc<Shared>, entries: &[Entry]) {
 
 async fn covers_progress(shared: &Arc<Shared>, urls: &[String], root: std::path::PathBuf) {
     let shared = shared.clone();
-    crate::covers::fetch_and_store(urls, root, move |done, total| {
-        shared.publish(move |s| s.status = format!("capas {done} de {total}"));
-    })
+    crate::covers::fetch_and_store(
+        urls,
+        root,
+        crate::covers::COVER_WIDTH,
+        crate::covers::COVER_HEIGHT,
+        move |done, total| {
+            shared.publish(move |s| s.status = format!("capas {done} de {total}"));
+        },
+    )
     .await;
 }
 
@@ -498,4 +553,37 @@ impl Service {
         *seen = current;
         changed
     }
+}
+
+/// Quantos ícones de conquista buscar quando uma ficha abre.
+///
+/// A LISTA MOSTRA MENOS QUE ISSO em qualquer tela, e o excedente cobre a
+/// rolagem. Uma conta grande tem centenas de conquistas por jogo; baixar todas
+/// seria trabalho para ninguém ver, e o cache guarda o que já veio, então a
+/// segunda visita à mesma ficha não busca nada.
+const ICON_PREFETCH: usize = 64;
+
+/// Baixa e guarda a arte das conquistas, no tamanho do ícone.
+///
+/// É o mesmo caminho das capas — `fetch_and_store` já resolve lotes, cache,
+/// redimensionamento e BC7 — com outro tamanho e outra pasta.
+async fn fetch_icons(shared: &Arc<Shared>, urls: &[String]) {
+    let cache = crate::covers::Cache::icons();
+    let root = cache.root().to_path_buf();
+    let progress = shared.clone();
+
+    crate::covers::fetch_and_store(
+        urls,
+        root,
+        crate::covers::ICON_SIDE,
+        crate::covers::ICON_SIDE,
+        move |done, total| {
+            progress.publish(move |s| s.status = format!("conquistas {done} de {total}"));
+        },
+    )
+    .await;
+
+    // Zerar a faixa no fim: deixar "conquistas 64 de 64" para sempre seria
+    // dizer que algo ainda está acontecendo quando já acabou.
+    shared.publish(|s| s.status.clear());
 }
