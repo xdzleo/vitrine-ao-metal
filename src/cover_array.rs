@@ -112,10 +112,13 @@ impl CoverArray {
                 Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
                 ..Default::default()
             },
-            // Nasce pronto para leitura: as cópias transitam para destino e
-            // voltam, quadro a quadro, em vez de o recurso inteiro trocar de
-            // estado a cada envio.
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            /* NASCE EM COMUM, e não já pronto para leitura, por causa do
+             * DirectStorage: ele exige o recurso nesse estado para escrever
+             * nele. O caminho normal não se importa, porque a primeira barreira
+             * dele parte de comum do mesmo jeito. Depois da residência inicial
+             * o recurso vive em "pronto para leitura" e as cópias por quadro
+             * transitam de lá e voltam. */
+            D3D12_RESOURCE_STATE_COMMON,
             None,
             &mut texture,
         )?;
@@ -560,7 +563,13 @@ impl CoverArray {
             list.Reset(&allocator, None)?;
             list.ResourceBarrier(&[crate::barrier(
                 &texture,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                if uploaded == 0 {
+                    // O recurso nasce em comum; so depois do primeiro lote ele
+                    // esta em "pronto para leitura".
+                    D3D12_RESOURCE_STATE_COMMON
+                } else {
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                },
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
 
@@ -650,6 +659,113 @@ impl CoverArray {
             "  leitura do disco          {read_ms:.0} ms de {total_ms:.0} ms"
         );
         Ok((uploaded, total_ms))
+    }
+
+    /// A mesma residência total, mas lendo por DirectStorage.
+    ///
+    /// A DIFERENÇA DE VERDADE está no que NÃO acontece: nenhum buffer
+    /// intermediário nosso, nenhuma cópia pela CPU, nenhuma lista de comandos
+    /// gravando cópias. O pedido vai para a controladora do disco e o dado
+    /// chega na memória de vídeo por acesso direto.
+    ///
+    /// Todos os pedidos entram na fila antes de qualquer submissão. Submeter um
+    /// por um desperdiçaria a razão de existir da fila, que é o hardware
+    /// escolher a ordem que rende mais no disco.
+    pub unsafe fn preload_direct(
+        &mut self,
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        cache: &covers::Cache,
+        storage: &crate::dstorage::DirectStorage,
+    ) -> windows::core::Result<(usize, f64)> {
+        let start = crate::input::qpc();
+
+        self.scan(cache);
+        let Some(texture) = self.texture.clone() else {
+            return Ok((0, 0.0));
+        };
+        if self.queued.is_empty() {
+            return Ok((0, 0.0));
+        }
+
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+
+        /* Os arquivos abertos precisam VIVER até a fila terminar. Fechar um
+         * antes disso deixaria o pedido apontando para nada, e o defeito
+         * apareceria como capa faltando de vez em quando — o pior tipo. */
+        let mut open_files = Vec::with_capacity(self.queued.len());
+        let mut uploaded = 0usize;
+
+        let pending: Vec<(String, PathBuf)> = self.queued.drain(..).collect();
+        for (stem, path) in pending {
+            if self.next_slice >= self.capacity {
+                break;
+            }
+            let Some(file) = storage.open(&path) else {
+                continue;
+            };
+
+            let slice = self.next_slice;
+            self.next_slice += 1;
+            self.resident.insert(stem, slice as i32);
+
+            storage.enqueue_texture(
+                &file,
+                covers::COVER_BYTES as u32,
+                &texture,
+                slice,
+                covers::COVER_WIDTH,
+                covers::COVER_HEIGHT,
+            );
+            open_files.push(file);
+            uploaded += 1;
+        }
+
+        if uploaded == 0 {
+            return Ok((0, 0.0));
+        }
+
+        storage.submit_and_signal(&fence, 1);
+        if fence.GetCompletedValue() < 1 {
+            fence.SetEventOnCompletion(1, event)?;
+            windows::Win32::System::Threading::WaitForSingleObject(
+                event,
+                windows::Win32::System::Threading::INFINITE,
+            );
+        }
+
+        // O recurso sai de comum para pronto para leitura, que é onde o envio
+        // por quadro espera encontrá-lo daqui em diante.
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        list.ResourceBarrier(&[crate::barrier(
+            &texture,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
+        list.Close()?;
+
+        use windows::core::Interface;
+        queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+        queue.Signal(&fence, 2)?;
+        if fence.GetCompletedValue() < 2 {
+            fence.SetEventOnCompletion(2, event)?;
+            windows::Win32::System::Threading::WaitForSingleObject(
+                event,
+                windows::Win32::System::Threading::INFINITE,
+            );
+        }
+
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        drop(open_files);
+
+        Ok((
+            uploaded,
+            crate::input::ticks_to_ms(crate::input::qpc() - start),
+        ))
     }
 
     /// Aumenta o vetor quando a biblioteca é maior que ele.

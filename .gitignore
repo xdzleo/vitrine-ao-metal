@@ -6,3 +6,4 @@
 *.profraw
 *.profdata
 .cargo/config.toml.off
+runtime/

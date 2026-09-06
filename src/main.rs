@@ -20,6 +20,7 @@ mod arena;
 mod bc7;
 mod cover_array;
 mod covers;
+mod dstorage;
 mod input;
 mod layout;
 mod library;
@@ -505,6 +506,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut open_detail = false;
     let mut open_tab: Option<String> = None;
     let mut idle_seconds = 0u64;
+    // Para medir os dois caminhos de leitura na mesma maquina.
+    let mut no_dstorage = false;
     let mut scroll_seconds = 0u64;
     let mut library_size = PLACEHOLDER_GAMES;
     let mut args = std::env::args().skip(1);
@@ -513,6 +516,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--shot" => shot = args.next(),
             "--settings" => open_settings = true,
+            "--no-dstorage" => no_dstorage = true,
             "--detail" => open_detail = true,
             "--tab" => open_tab = args.next(),
             "--games" => {
@@ -1035,9 +1039,31 @@ unsafe fn run() -> windows::core::Result<()> {
      * paga por escrever no proprio buffer de envio. O recibo fica em
      * `upload_read`, que continua no arquivo. */
     drop(cover_reader);
-    let (preloaded, preload_ms) = cover_array.preload_all(&device, &queue, &cover_cache)?;
+
+    /* DirectStorage quando a biblioteca dele está ao lado do executável; o
+     * caminho comum quando não. Os dois entregam o mesmo resultado — a arte
+     * inteira residente antes do primeiro quadro — e a única diferença é por
+     * onde o dado passa. Qual valeu sai no relatório. */
+    let storage = if no_dstorage {
+        None
+    } else {
+        dstorage::DirectStorage::new(&device, 2048)
+    };
+
+    let (preloaded, preload_ms) = match storage.as_ref() {
+        Some(storage) => cover_array.preload_direct(&device, &queue, &cover_cache, storage)?,
+        None => cover_array.preload_all(&device, &queue, &cover_cache)?,
+    };
+
     if preloaded > 0 {
-        println!("capas residentes            {preloaded} em {preload_ms:.0} ms");
+        println!(
+            "capas residentes            {preloaded} em {preload_ms:.0} ms por {}",
+            if storage.is_some() {
+                "DirectStorage"
+            } else {
+                "leitura comum"
+            }
+        );
     }
 
     let boot_device = since_process_start_ms();
