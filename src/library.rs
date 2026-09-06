@@ -89,9 +89,9 @@ pub struct Library {
     /// jogo evita ter que reencontrar de qual lista ele veio.
     cover_keys: String,
     cover_span: Vec<(u32, u32)>,
-    /// Enderecos de download, no mesmo esquema. Vazio para titulo instalado.
-    download_keys: String,
-    download_span: Vec<(u32, u32)>,
+    /// Alvos da acao principal, no mesmo esquema dos nomes.
+    target_keys: String,
+    target_span: Vec<(u32, u32)>,
 }
 
 impl Library {
@@ -116,8 +116,8 @@ impl Library {
         self.cover.clear();
         self.cover_keys.clear();
         self.cover_span.clear();
-        self.download_keys.clear();
-        self.download_span.clear();
+        self.target_keys.clear();
+        self.target_span.clear();
     }
 
     pub fn push(&mut self, title: &str, source: Source, minutes: u32, title_id: u64) -> usize {
@@ -135,7 +135,7 @@ impl Library {
         self.title_id.push(title_id);
         self.cover.push(-1);
         self.cover_span.push((0, 0));
-        self.download_span.push((0, 0));
+        self.target_span.push((0, 0));
 
         self.title_span.len() - 1
     }
@@ -309,21 +309,27 @@ impl Library {
 }
 
 impl Library {
-    /// Guarda o endereço de download deste título.
+    /// Guarda o alvo da ação principal deste título.
+    ///
+    /// UM CAMPO SÓ PARA OS DOIS CASOS, e não dois campos, porque é um conceito
+    /// só: "o que o botão grande abre". Num título de catálogo é o endereço
+    /// magnético; num jogo instalado é o que o abre — `steam://` para Steam, o
+    /// caminho da pasta de aplicativos para Xbox. Quem age não precisa saber de
+    /// qual origem veio; precisa saber o que abrir.
     ///
     /// Mesma técnica dos nomes e das capas: um texto corrido com um intervalo
-    /// por entrada. Guardar aqui, e não numa lista paralela, é o que faz o
-    /// endereço sobreviver à reordenação — e a ordem muda toda vez que a pessoa
-    /// troca de aba.
-    pub fn set_download(&mut self, index: usize, uri: &str) {
-        let start = self.download_keys.len() as u32;
-        self.download_keys.push_str(uri);
-        let end = self.download_keys.len() as u32;
-        self.download_span[index] = (start, end);
+    /// por entrada. Guardar aqui, e não numa lista paralela, é o que faz o alvo
+    /// sobreviver à reordenação — e a ordem muda toda vez que a pessoa troca de
+    /// aba.
+    pub fn set_target(&mut self, index: usize, uri: &str) {
+        let start = self.target_keys.len() as u32;
+        self.target_keys.push_str(uri);
+        let end = self.target_keys.len() as u32;
+        self.target_span[index] = (start, end);
     }
 
-    pub fn download(&self, index: usize) -> &str {
-        let (start, end) = self.download_span[index];
-        &self.download_keys[start as usize..end as usize]
+    pub fn target(&self, index: usize) -> &str {
+        let (start, end) = self.target_span[index];
+        &self.target_keys[start as usize..end as usize]
     }
 }

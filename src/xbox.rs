@@ -31,6 +31,12 @@ pub struct Entry {
     pub minutes: u32,
     pub unlocked: u16,
     pub total: u16,
+    /// Nome de família do pacote, quando o título é um aplicativo instalado.
+    ///
+    /// É o que permite abrir o jogo: `shell:appsFolder\{pfn}!App` é o caminho
+    /// documentado para lançar um aplicativo de pacote no Windows, e é o mesmo
+    /// que o menu Iniciar usa por dentro.
+    pub pfn: String,
     /// Endereço da arte de capa. Vazio quando o título não tem.
     ///
     /// É também a CHAVE do cache: quando a Microsoft troca a arte de um jogo, o
@@ -247,6 +253,7 @@ async fn load(shared: &Arc<Shared>, session: &Session) {
             title_id: id.parse().unwrap_or(0),
             name,
             cover_url: title.display_image.clone().unwrap_or_default(),
+            pfn: title.pfn.clone().unwrap_or_default(),
             ..Default::default()
         });
         ids.push(id);

@@ -558,3 +558,26 @@ razões, e as duas só apareceram no número:
 Aumentar o canal resolveria a primeira e pioraria a memória: cinco mil capas
 seriam dois gigabytes esperando em RAM. O código da tentativa continua em
 `upload_read`, como recibo.
+
+## Entrar num jogo e voltar
+
+O botão grande da ficha abre **um alvo**, e o alvo é um conceito só para os dois
+casos. Num título de catálogo é o endereço magnético. Num jogo do Xbox é
+`shell:appsFolder\{pacote}!App`, que é o caminho documentado para abrir um
+aplicativo de pacote e o mesmo que o menu Iniciar usa por dentro. Quem age não
+precisa saber de qual origem o título veio; precisa saber o que abrir.
+
+Sem alvo, o botão diz que não sabe abrir. Fingir que abriu seria pior que
+recusar.
+
+**Sair da frente faz parte de abrir o jogo.** A janela é sem borda e cobre o
+monitor inteiro; se continuasse ali, o jogo abriria atrás dela e a pessoa veria
+o menu. Minimizar entrega o primeiro plano, e a interface volta quando ela
+voltar — a mensagem de ativação da janela acorda o laço e redesenha.
+
+Só para jogo. Um endereço de download vai para outro programa e não toma a tela,
+então sumir seria perder o lugar da pessoa por nada.
+
+**O que ainda não existe:** saber que o jogo fechou. Hoje a interface volta
+quando a pessoa volta. Detectar o fim de um aplicativo de pacote exige rastrear
+o processo por outro caminho, porque quem lança não recebe o identificador dele.

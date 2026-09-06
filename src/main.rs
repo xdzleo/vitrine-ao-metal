@@ -84,6 +84,9 @@ struct Pending {
     paste_source: bool,
     refresh_sources: bool,
     open_sources: bool,
+    /// A janela voltou do minimizado. Redesenhar uma vez garante que a tela
+    /// esteja certa mesmo que o sistema tenha descartado o que estava nela.
+    restored: bool,
     connect: bool,
 }
 
@@ -108,6 +111,7 @@ impl Pending {
             || self.paste_source
             || self.refresh_sources
             || self.open_sources
+            || self.restored
             || self.connect
     }
 }
@@ -271,6 +275,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 let delta = ((w.0 >> 16) as i16) as f32 / 120.0;
                 pending.borrow_mut().wheel += delta;
             });
+            LRESULT(0)
+        }
+        WM_ACTIVATEAPP => {
+            // Voltou para o primeiro plano depois de o jogo fechar, ou de a
+            // pessoa trocar de janela.
+            if w.0 != 0 {
+                PENDING.with(|pending| pending.borrow_mut().restored = true);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1310,12 +1322,34 @@ unsafe fn run() -> windows::core::Result<()> {
                         lib.favorite[game] = !lib.favorite[game]
                     }
                     layout::DetailAction::Play | layout::DetailAction::Download => {
-                        let uri = lib.download(game);
+                        let uri = lib.target(game).to_string();
+                        let installed = lib.source[game] != library::Source::Catalogue;
+
                         if uri.is_empty() {
-                            ui.status = "esse titulo nao tem endereco de download".into();
+                            ui.status = if installed {
+                                "nao sei como abrir esse titulo".into()
+                            } else {
+                                "esse titulo nao tem endereco de download".into()
+                            };
                         } else {
-                            open_external(uri);
-                            ui.status = "mandei o endereco para o sistema".into();
+                            open_external(&uri);
+
+                            /* SAIR DA FRENTE FAZ PARTE DE ABRIR O JOGO. A
+                             * janela é sem borda e cobre o monitor inteiro; se
+                             * continuasse ali, o jogo abriria atrás dela e a
+                             * pessoa veria o menu. Minimizar entrega o primeiro
+                             * plano e a interface volta quando ela voltar.
+                             *
+                             * Só para jogo. Um endereço de download vai para
+                             * outro programa e não toma a tela, então sumir
+                             * seria perder o lugar da pessoa por nada. */
+                            if installed {
+                                ShowWindow(hwnd, SW_MINIMIZE);
+                                ui.screen = layout::Screen::Library;
+                                ui.status = "abrindo o jogo".into();
+                            } else {
+                                ui.status = "mandei o endereco para o sistema".into();
+                            }
                         }
                     }
                     layout::DetailAction::Back => ui.screen = layout::Screen::Library,
@@ -1447,7 +1481,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 for entry in &snapshot.titles {
                     let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
                     lib.set_cover_key(index, &entry.cover_url);
-                    lib.set_download(index, &entry.uri);
+                    lib.set_target(index, &entry.uri);
                     lib.cover[index] = if entry.cover_url.is_empty() {
                         -1
                     } else {
@@ -1499,6 +1533,19 @@ unsafe fn run() -> windows::core::Result<()> {
                     // A fatia é consultada pelo endereço da arte. Vale -1
                     // enquanto ela não subiu, e o cartão desenha o degradê.
                     lib.set_cover_key(index, &game.cover_url);
+
+                    /* O alvo de um jogo do Xbox é a pasta de aplicativos do
+                     * sistema. `shell:appsFolder\{pacote}!App` é o caminho
+                     * documentado para abrir um aplicativo de pacote, e é o
+                     * mesmo que o menu Iniciar usa por dentro.
+                     *
+                     * Sem nome de pacote não há como abrir, e o alvo fica
+                     * vazio: o botão diz que não sabe abrir em vez de fingir
+                     * que abriu. */
+                    if !game.pfn.is_empty() {
+                        lib.set_target(index, &format!("shell:appsFolder\\{}!App", game.pfn));
+                    }
+
                     lib.cover[index] = if game.cover_url.is_empty() {
                         -1
                     } else {
