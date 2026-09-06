@@ -87,9 +87,24 @@ pub fn parse_vdf(text: &str) -> Vec<Pair> {
     while at < bytes.len() {
         match bytes[at] {
             b'{' => {
+                /* A CHAVE QUE ABRE UM BLOCO SAI COMO PAR DE VALOR VAZIO.
+                 *
+                 * Ela não tem valor — ela É o bloco — e a primeira versão daqui
+                 * simplesmente a descartava. Só que em `loginusers.vdf` o
+                 * identificador da conta É a chave do bloco, e nada mais no
+                 * arquivo o repete: descartá-la fazia o identificador da conta
+                 * ser impossível de ler, e o sintoma foi um campo vazio sem
+                 * nenhum erro em lugar nenhum.
+                 *
+                 * Sai na profundidade de FORA, que é onde ela está escrita. */
+                if let Some(key) = pending.take() {
+                    out.push(Pair {
+                        depth,
+                        key,
+                        value: String::new(),
+                    });
+                }
                 depth += 1;
-                // A chave que abriu o bloco não tem valor; ela É o bloco.
-                pending = None;
                 at += 1;
             }
             b'}' => {
@@ -501,5 +516,59 @@ mod tests {
         assert_eq!(game.target, "steam://rungameid/292030");
         assert!(game.cover_url.contains("292030"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod blocos {
+    use super::*;
+
+    /// A CHAVE QUE ABRE UM BLOCO TEM QUE APARECER.
+    ///
+    /// Em `loginusers.vdf` o identificador da conta é a chave do bloco e nada
+    /// no arquivo o repete. Descartá-la — que era o comportamento — fazia o
+    /// identificador da conta ficar vazio, sem erro nenhum: só um campo em
+    /// branco que ninguém sabe explicar.
+    #[test]
+    fn a_chave_que_abre_bloco_vira_par_de_valor_vazio() {
+        let pairs = parse_vdf(
+            r#"
+            "users"
+            {
+                "76561199565807491"
+                {
+                    "AccountName"  "alguem"
+                    "MostRecent"   "1"
+                }
+            }
+            "#,
+        );
+
+        let id = pairs
+            .iter()
+            .find(|p| p.key == "76561199565807491")
+            .expect("o identificador da conta tem que sair");
+        assert!(id.value.is_empty(), "chave de bloco nao tem valor");
+        // Na profundidade de FORA, que é onde ela está escrita.
+        assert_eq!(id.depth, 1);
+
+        // E o que está dentro continua um nível mais fundo.
+        let name = pairs.iter().find(|p| p.key == "AccountName").expect("nome");
+        assert_eq!(name.value, "alguem");
+        assert_eq!(name.depth, 2);
+    }
+
+    /// E isso não pode ter mexido na leitura da Steam.
+    #[test]
+    fn os_manifestos_continuam_lendo_igual() {
+        let pairs = parse_vdf(
+            r#"
+            "libraryfolders" { "0" { "path" "D:\\SteamLibrary" "apps" { "440" "1" } } }
+            "#,
+        );
+        let path = pairs.iter().find(|p| p.key == "path").expect("path");
+        assert_eq!(path.value, r"D:\SteamLibrary");
+        let app = pairs.iter().find(|p| p.key == "440").expect("app");
+        assert_eq!(app.value, "1");
     }
 }

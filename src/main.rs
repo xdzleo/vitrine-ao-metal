@@ -31,6 +31,7 @@ mod settings;
 mod sound;
 mod sources;
 mod steam;
+mod steam_account;
 mod text;
 mod theme;
 mod xbox;
@@ -624,6 +625,28 @@ unsafe fn run() -> windows::core::Result<()> {
             "--covers" => {
                 let dir = args.next().unwrap_or_else(|| ".".to_string());
                 bench_covers(&dir);
+                return Ok(());
+            }
+            "--steam" => {
+                match steam_account::logged_account() {
+                    Some(conta) => println!(
+                        "conta Steam: {} ({}) id {}",
+                        conta.persona_name, conta.account_name, conta.steam_id
+                    ),
+                    None => println!("nenhuma conta Steam encontrada"),
+                }
+                if let Some(id) = args.next().and_then(|v| v.parse::<u32>().ok()) {
+                    let start = input::qpc();
+                    match steam_account::achievements(id) {
+                        Ok(lista) => println!(
+                            "{} conquistas, {} desbloqueadas, em {:.0} ms",
+                            lista.len(),
+                            lista.iter().filter(|a| a.unlocked).count(),
+                            input::ticks_to_ms(input::qpc() - start)
+                        ),
+                        Err(erro) => println!("conquistas: {erro}"),
+                    }
+                }
                 return Ok(());
             }
             "--instalados" => {

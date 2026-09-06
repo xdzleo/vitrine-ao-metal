@@ -75,6 +75,17 @@ features = [
   "Win32_Media_Audio",
 ]
 
+# O auxiliar de conquistas da Steam usa a variante "sys" porque ele fala com a
+# `steamclient.dll` por vtable crua: ali nao ha objeto COM do `windows`, so
+# ponteiros, e a `windows-sys` e a que expoe isso sem embrulho.
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+  "Win32_Foundation",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Environment",
+]
+
 [profile.release]
 opt-level = 3
 lto = "fat"

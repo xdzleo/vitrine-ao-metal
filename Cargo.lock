@@ -1879,6 +1879,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "windows",
+ "windows-sys 0.59.0",
  "xau-core",
 ]
 
