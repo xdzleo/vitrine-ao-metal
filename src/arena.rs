@@ -18,18 +18,39 @@
 // ate la.
 #![allow(dead_code)]
 
-use std::alloc::{alloc, dealloc, Layout};
 use std::cell::Cell;
 use std::ptr::NonNull;
+
+use windows::Win32::System::Memory::*;
 
 /// Onde o quadro parou. Devolver a arena a esta marca desfaz tudo o que veio
 /// depois, sem tocar em nenhum byte.
 #[derive(Clone, Copy, Debug)]
 pub struct Mark(usize);
 
+/// Como o bloco foi conseguido. Interessa porque é a diferença entre uma
+/// entrada na tabela de tradução de endereços por bloco e uma a cada 4 KB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing {
+    /// Páginas grandes de 2 MB, com o privilégio de travar memória concedido.
+    LargePages,
+    /// Páginas comuns de 4 KB, comprometidas de uma vez só na abertura.
+    Regular,
+}
+
+impl Backing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Backing::LargePages => "paginas grandes de 2 MB",
+            Backing::Regular => "paginas comuns de 4 KB",
+        }
+    }
+}
+
 pub struct Arena {
     base: NonNull<u8>,
     capacity: usize,
+    backing: Backing,
     offset: Cell<usize>,
     /// Maior uso já visto. É o número que diz se a reserva inicial está certa:
     /// muito abaixo da capacidade é desperdício, encostando nela é risco.
@@ -38,20 +59,83 @@ pub struct Arena {
 
 impl Arena {
     /// Reserva o bloco. Uma vez, na inicialização — nunca no meio do laço.
+    ///
+    /// DOIS CAMINHOS. O primeiro pede páginas grandes de 2 MB: cada uma cobre
+    /// quinhentas vezes mais memória com UMA entrada na tabela de tradução de
+    /// endereços do processador, o que importa quando o percurso é grande o
+    /// bastante para essa tabela transbordar.
+    ///
+    /// O segundo é o que quase sempre acontece, e não é um plano B
+    /// envergonhado: páginas grandes exigem o privilégio de travar memória, que
+    /// nenhuma conta tem por padrão. Quem abrir o programa sem essa política
+    /// concedida recebe nulo do sistema, e um programa que morre por isso está
+    /// errado. O caminho comum compromete tudo de uma vez na abertura, o que já
+    /// garante que nenhuma página é buscada em disco no meio do quadro.
+    ///
+    /// Qual dos dois valeu está em `backing()`, para a medição poder comparar
+    /// em vez de supor.
     pub fn with_capacity(capacity: usize) -> Self {
-        let layout = Layout::from_size_align(capacity, 64).expect("capacidade inválida");
+        if let Some(arena) = Self::try_large_pages(capacity) {
+            return arena;
+        }
 
-        // SAFETY: `capacity` é diferente de zero e o alinhamento é potência de
-        // dois, que é o contrato de `alloc`.
-        let base = unsafe { alloc(layout) };
-        let base = NonNull::new(base).expect("sem memória para a arena");
+        // SAFETY: reservar e comprometer de uma vez; o sistema devolve nulo em
+        // caso de falha, e isso é conferido logo abaixo.
+        let base = unsafe {
+            VirtualAlloc(
+                None,
+                capacity,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        let base = NonNull::new(base as *mut u8).expect("sem memória para a arena");
 
         Self {
             base,
             capacity,
+            backing: Backing::Regular,
             offset: Cell::new(0),
             peak: Cell::new(0),
         }
+    }
+
+    /// Tenta o caminho das páginas grandes. `None` quando o sistema recusa, que
+    /// é o caso comum.
+    fn try_large_pages(capacity: usize) -> Option<Self> {
+        unsafe {
+            if !enable_lock_memory_privilege() {
+                return None;
+            }
+
+            // O tamanho TEM que ser múltiplo do mínimo de página grande; pedir
+            // um valor qualquer falha mesmo com o privilégio concedido.
+            let minimum = GetLargePageMinimum();
+            if minimum == 0 {
+                return None;
+            }
+            let rounded = capacity.div_ceil(minimum) * minimum;
+
+            let base = VirtualAlloc(
+                None,
+                rounded,
+                MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                PAGE_READWRITE,
+            );
+            let base = NonNull::new(base as *mut u8)?;
+
+            Some(Self {
+                base,
+                capacity: rounded,
+                backing: Backing::LargePages,
+                offset: Cell::new(0),
+                peak: Cell::new(0),
+            })
+        }
+    }
+
+    pub fn backing(&self) -> Backing {
+        self.backing
     }
 
     /// Espaço para `count` itens de `T`, sem inicializar.
@@ -124,10 +208,65 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        let layout = Layout::from_size_align(self.capacity, 64).unwrap();
-        // SAFETY: mesmo ponteiro e mesmo layout usados em `with_capacity`.
-        unsafe { dealloc(self.base.as_ptr(), layout) }
+        // SAFETY: mesmo ponteiro devolvido por `VirtualAlloc`. Com `MEM_RELEASE`
+        // o tamanho tem que ser zero, por exigência da API.
+        unsafe {
+            let _ = VirtualFree(self.base.as_ptr() as *mut _, 0, MEM_RELEASE);
+        }
     }
+}
+
+/// Pede ao sistema para ligar o privilégio de travar memória neste processo.
+///
+/// Isto NÃO concede o privilégio: só liga um que a conta já tenha recebido pela
+/// política local. Numa instalação comum ninguém tem, e a chamada falha — que é
+/// o comportamento esperado e o motivo de existir o caminho alternativo.
+unsafe fn enable_lock_memory_privilege() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    if OpenProcessToken(
+        GetCurrentProcess(),
+        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+        &mut token,
+    )
+    .is_err()
+    {
+        return false;
+    }
+
+    let mut luid = LUID::default();
+    let name = windows::core::w!("SeLockMemoryPrivilege");
+    if LookupPrivilegeValueW(None, name, &mut luid).is_err() {
+        let _ = CloseHandle(token);
+        return false;
+    }
+
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+
+    let adjusted = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None).is_ok();
+
+    /* `AdjustTokenPrivileges` devolve sucesso mesmo quando NÃO ligou o
+     * privilégio; o jeito de saber é o último erro. Confiar no retorno aqui
+     * faria o programa achar que tem páginas grandes e descobrir só na
+     * alocação. */
+    let granted = adjusted
+        && windows::Win32::Foundation::GetLastError()
+            == windows::Win32::Foundation::WIN32_ERROR(0);
+
+    let _ = CloseHandle(token);
+    granted
 }
 
 // A arena é dona do bloco e não compartilha o ponteiro; mandá-la para outra

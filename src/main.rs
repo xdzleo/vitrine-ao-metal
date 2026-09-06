@@ -695,6 +695,24 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
     let mut frame_intervals: Vec<f64> = Vec::with_capacity(4096);
+    /* Quantos quadros o compositor recusou, e quantos ele engoliu.
+     *
+     * NÃO EXISTE API EM PROCESSO que diga "o Windows concedeu Independent Flip"
+     * para uma cadeia de troca de janela comum. `IDXGISwapChainMedia` responde
+     * isso, mas só existe em cadeia de composição — nesta aqui o `QueryInterface`
+     * devolve "interface não suportada", e foi testado. A confirmação de modo
+     * vem do PresentMon, que lê os eventos do núcleo gráfico de fora.
+     *
+     * O que dá para saber daqui é o efeito, que no fim é o que importa: se cada
+     * apresentação apareceu numa atualização diferente do painel, ninguém está
+     * segurando o quadro. `GetFrameStatistics` dá esses dois contadores. */
+    /* Os dois contadores são monotônicos e o de atualizações é da MÁQUINA, não
+     * da cadeia: ele já vale milhões quando o programa abre. Só a diferença
+     * entre duas amostras diz alguma coisa, e é por isso que a primeira é
+     * guardada à parte. */
+    let mut first_stats: Option<(u32, u32)> = None;
+    let mut last_stats: Option<(u32, u32)> = None;
+
     let mut input_latencies: Vec<f64> = Vec::with_capacity(1024);
     let mut peak_quads = 0usize;
     let mut last_present = Instant::now();
@@ -735,7 +753,13 @@ unsafe fn run() -> windows::core::Result<()> {
          * latência real, do relatório do dispositivo até a apresentação. */
         let mut oldest_event: Option<u64> = None;
         while let Some(event) = events.pop() {
-            oldest_event = Some(oldest_event.map_or(event.at, |at: u64| at.min(event.at)));
+            /* Só ação conta para a latência. A posição contínua do analógico é
+             * publicada a cada relatório e não produz mudança nenhuma na tela;
+             * incluí-la mediria o tempo desde a leitura inicial da abertura,
+             * que é tempo de partida disfarçado de latência. */
+            if !matches!(event.kind, input::Kind::Axis { .. }) {
+                oldest_event = Some(oldest_event.map_or(event.at, |at: u64| at.min(event.at)));
+            }
             match event.kind {
                 input::Kind::Move(input::Direction::Up) => pending.up += 1,
                 input::Kind::Move(input::Direction::Down) => pending.down += 1,
@@ -922,6 +946,19 @@ unsafe fn run() -> windows::core::Result<()> {
             WaitForSingleObjectEx(fence_event, INFINITE, false);
         }
 
+        // A cada trinta quadros: os contadores são acumulados, então amostrar o
+        // último basta, e perguntar todo quadro seria uma ida ao driver por nada.
+        if frame % 30 == 0 {
+            let mut stats = DXGI_FRAME_STATISTICS::default();
+            if swap_chain.GetFrameStatistics(&mut stats).is_ok() {
+                let sample = (stats.PresentCount, stats.PresentRefreshCount);
+                // A primeira amostra é depois de trinta quadros de propósito: a
+                // abertura tem apresentações que não representam o regime.
+                first_stats.get_or_insert(sample);
+                last_stats = Some(sample);
+            }
+        }
+
         frame += 1;
         if let Some(limit) = frame_limit {
             if frame >= limit {
@@ -964,6 +1001,7 @@ unsafe fn run() -> windows::core::Result<()> {
         arena.capacity()
     );
 
+    report_presentation(first_stats, last_stats);
     report_input(&input_stats, &events, &mut input_latencies);
 
     input_thread.signal();
@@ -1122,6 +1160,48 @@ fn apply_input(
     ui.scroll = ui.scroll.clamp(0.0, grid.max_scroll());
 }
 
+/// O que dá para provar sobre a apresentação de dentro do próprio processo.
+///
+/// Não é o nome do modo: para cadeia de troca de janela comum não existe API
+/// que o devolva, e isso está testado, não suposto. É o efeito. Se cada
+/// apresentação apareceu numa atualização diferente do painel, ninguém segurou
+/// quadro nenhum no caminho — que é a única coisa que o modo mudaria.
+fn report_presentation(first: Option<(u32, u32)>, last: Option<(u32, u32)>) {
+    println!("\n=== apresentacao ===");
+
+    let (Some(first), Some(last)) = (first, last) else {
+        println!("estatisticas                o driver nao devolveu contadores");
+        return;
+    };
+
+    let presented = last.0.wrapping_sub(first.0);
+    let refreshes = last.1.wrapping_sub(first.1);
+
+    if presented == 0 {
+        println!("estatisticas                janela curta demais para amostrar");
+        return;
+    }
+
+    println!("apresentacoes na janela     {presented}");
+    println!("atualizacoes do painel      {refreshes}");
+
+    /* Uma atualização por apresentação é o teto físico com sincronia ligada.
+     * Acima disso, o painel avançou sem quadro novo, o que significa que algo
+     * segurou o quadro no caminho. É o efeito que o modo de apresentação
+     * mudaria, e é o que dá para provar de dentro do processo. */
+    let ratio = refreshes as f64 / presented as f64;
+    println!("razao                       {ratio:.3} atualizacoes por apresentacao");
+    println!(
+        "veredito                    {}",
+        if ratio <= 1.05 {
+            "cada quadro pegou a propria atualizacao"
+        } else {
+            "quadros estao perdendo atualizacao"
+        }
+    );
+    println!("nome do modo                so o PresentMon responde; nao ha API em processo");
+}
+
 /// O que o controle entregou, e quanto disso virou latência até a tela.
 ///
 /// A taxa aqui é MEDIDA, não a da embalagem: é o intervalo real entre dois
@@ -1216,6 +1296,7 @@ fn bench_layout(iterations: usize) -> windows::core::Result<()> {
     let p95 = samples[(samples.len() as f64 * 0.95) as usize];
 
     println!("=== montagem da tela ({width}x{height}, {quads} retangulos) ===");
+    println!("memoria do quadro           {}", arena.backing().label());
     println!("iteracoes                   {iterations}");
     println!(
         "por montagem                min {:.2} us | mediana {:.2} us | p95 {:.2} us",

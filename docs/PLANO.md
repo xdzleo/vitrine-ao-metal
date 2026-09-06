@@ -17,16 +17,22 @@ biblioteca de 547 títulos:
 
 | Medida | Valor |
 | --- | --- |
-| CPU por quadro | mediana 0,154 ms · p95 0,203 ms · pior 0,727 ms |
-| Intervalo entre quadros | 2,772 ms — a cadência do painel |
+| Montar a tela (isolado, build com PGO) | mínimo 33,6 µs · mediana 34,5 µs |
+| Custo por retângulo | 20,7 ns |
+| CPU por quadro (laço completo) | mediana 0,162 ms · p95 0,200 ms |
+| Intervalo entre quadros | 2,776 ms — a cadência do painel |
+| Atualizações por apresentação | 1,000 — nenhum quadro perdeu a vez |
 | Chamadas de desenho por quadro | 1 |
 | Retângulos por quadro | 1.622 |
 | Memória do quadro | 1,3 MB de 8 MB reservados, zero alocação no laço |
-| Atlas de fontes | 87,9 ms, uma vez, antes do primeiro quadro |
+| Atlas de fontes | 18 ms, uma vez, antes do primeiro quadro |
 
-O número que importa não é a mediana: é o **pior caso de 0,727 ms**. Ele é o
-que a pessoa sente, e está setenta vezes abaixo do orçamento de 50 ms que
-começou este trabalho.
+Duas leituras importam mais que a mediana:
+
+- **A razão de 1,000** diz que cada apresentação apareceu numa atualização
+  diferente do painel. Ninguém segurou quadro nenhum no caminho.
+- **Montar a tela custa 33,6 µs.** O orçamento que começou este trabalho era de
+  50 ms. Estamos mil e quinhentas vezes abaixo dele.
 
 O custo por quadro depende do tamanho da **janela**, não do tamanho da
 biblioteca: só as linhas visíveis viram retângulos. Dobrar a biblioteca não
@@ -117,17 +123,24 @@ Falta: ícones e descrições das conquistas na tela de detalhe, presença
 ("jogando agora"), e guardar a sessão entre aberturas para não repetir a
 varredura.
 
-### Fase 5 — controle
+### Fase 5 — controle `concluída`
 
-Leitura de HID na thread de entrada, que hoje existe e está presa a um núcleo
-com prioridade de tempo crítico, mas ainda não lê dispositivo nenhum. Foco
-espacial sobre os arrays de layout.
+Thread dedicada, prioridade de tempo crítico, presa a um núcleo de desempenho
+pelos conjuntos de CPU. Dois caminhos de leitura, escolhidos sozinho: HID direto
+por `ReadFile` sobreposto para DualSense, Switch Pro e controles de 2,4 GHz; e
+XInput com temporizador de alta resolução para os controles de Xbox, que no
+Windows não são HID comuns. Cada evento carrega o contador de alta resolução do
+instante da leitura.
 
-### Fase 6 — apresentação
+Falta: foco espacial de verdade sobre os arrays de layout, que hoje é navegação
+por linha e coluna.
 
-Independent Flip confirmado por telemetria do DXGI, NVIDIA Reflex para impedir
-que a CPU corra à frente da placa, e latência ponta a ponta medida contra o
-relógio de alta resolução em vez de estimada.
+### Fase 6 — apresentação `parcial`
+
+Feito: a razão entre atualizações do painel e apresentações, que é o efeito que
+o modo mudaria, e dá 1,000.
+
+Falta: NVIDIA Reflex, e a latência ponta a ponta com um controle sendo mexido.
 
 ### Fase 7 — empacotamento
 
@@ -188,3 +201,75 @@ Três conclusões, e as três contrariam o senso comum:
 
 O build de produção é `scripts/pgo.sh`. O `cargo build --release` comum entrega
 o binário portátil com AVX2, sem o perfil.
+
+## Apresentação: o que dá para provar de dentro do processo
+
+Toda a arquitetura daqui aposta em Independent Flip. A janela é sem borda e do
+tamanho da saída, a cadeia de troca é por virada, o formato casa, e a latência
+máxima é de um quadro com objeto de espera. Quando o Windows aceita, ele desliga
+a composição da área de trabalho para aquela saída e o driver troca o ponteiro
+de varredura direto.
+
+**Não existe API em processo que devolva o nome do modo** para uma cadeia de
+troca de janela comum. Isto foi testado, não suposto: `IDXGISwapChainMedia`, que
+tem o campo `CompositionMode`, só existe em cadeia de composição — nesta aqui o
+`QueryInterface` devolve "interface não suportada". O nome do modo vem do
+PresentMon, que lê os eventos do núcleo gráfico de fora do processo.
+
+O que dá para provar de dentro é o **efeito**, que no fim é o que importa. Se
+cada apresentação apareceu numa atualização diferente do painel, ninguém segurou
+quadro nenhum — e segurar é a única coisa que o modo mudaria.
+`GetFrameStatistics` dá os dois contadores, e a diferença entre duas amostras dá
+a razão. Medido em janela de 1140 apresentações: **1,000**.
+
+O contador de atualizações é da máquina inteira e já vale milhões quando o
+programa abre; só a diferença entre duas amostras significa alguma coisa. Ler o
+valor absoluto daria uma razão de oito mil, que foi exatamente o erro cometido na
+primeira tentativa.
+
+## Memória: páginas grandes, e por que não mudam nada aqui
+
+A arena tenta primeiro páginas grandes de 2 MB, e cai para páginas comuns de
+4 KB quando o sistema recusa. Os dois caminhos estão implementados, e qual valeu
+aparece na saída do `--bench-layout`.
+
+Na prática **cai sempre para o caminho comum**, e isso não é defeito: páginas
+grandes exigem o privilégio de travar memória, que nenhuma conta do Windows tem
+por padrão. É concedido em Diretiva de Segurança Local, em "Bloquear páginas na
+memória", e depois exige sair e entrar na sessão. O programa tenta ligar o
+privilégio no próprio token, o que só funciona se a política já o concedeu.
+
+**E não mudaria nada mesmo concedido.** O argumento das páginas grandes é
+pressão na tabela de tradução de endereços do processador. O pico da arena é de
+1,3 MB, que são cerca de 320 páginas de 4 KB. A tabela de segundo nível de um
+Zen 5 guarda alguns milhares de entradas. Usamos menos de dez por cento dela.
+Não há pressão para aliviar, e o número que sairia seria o mesmo.
+
+O caminho comum já compromete o bloco inteiro na abertura, o que é a garantia
+que de fato importa: nenhuma página é buscada em disco no meio de um quadro.
+
+## Entrada: prender a thread pela via certa
+
+`SetThreadAffinityMask` com um número fixo de núcleo é uma ordem, não um pedido.
+Ela sobrepõe o escalonador, e num processador híbrido o núcleo escolhido às
+cegas pode ser de eficiência — o contrário do que se quer para uma thread que
+acorda mil vezes por segundo. Pior: o mesmo número de núcleo significa coisas
+diferentes em máquinas diferentes.
+
+Os conjuntos de CPU são a via moderna. O sistema descreve cada processador
+lógico com uma classe de eficiência, e escolher a mais alta acerta tanto no
+híbrido quanto no homogêneo. `SetThreadSelectedCpuSets` é preferência que o
+escalonador respeita, não amarra que ele obedece mesmo quando é ruim.
+
+Nesta máquina o ganho é zero, porque os oito núcleos do 9800X3D são idênticos.
+A troca vale pela portabilidade: num Intel híbrido a máscara fixa erraria.
+
+## O que foi tentado e NÃO entrou, com o número
+
+| Técnica | Veredito | Por quê |
+| --- | --- | --- |
+| `target-cpu=native` | rejeitada | 8% mais lenta, e binário não portátil |
+| `target-cpu=x86-64-v4` (AVX-512) | rejeitada | 5% mais lenta que a base |
+| Páginas grandes de 2 MB | implementada, inativa | privilégio ausente, e o percurso de 1,3 MB não pressiona a tabela de tradução |
+| `IDXGISwapChainMedia` | impossível | interface não existe em cadeia de janela |
+| Máscara fixa de afinidade | trocada | conjuntos de CPU acertam no híbrido |

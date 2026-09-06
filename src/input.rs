@@ -369,7 +369,7 @@ pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
         .spawn(move || unsafe {
             let thread = GetCurrentThread();
             let _ = SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
-            SetThreadAffinityMask(thread, 0b10);
+            pin_to_performance_core(thread);
 
             let mut state = Navigator::default();
 
@@ -403,6 +403,86 @@ pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
         .expect("não consegui criar a thread de entrada");
 
     shutdown
+}
+
+/// Prende a thread a um núcleo de desempenho, pela via que o escalonador
+/// entende.
+///
+/// POR QUE NÃO `SetThreadAffinityMask` COM UM NÚMERO FIXO: a máscara é uma
+/// ordem, não um pedido. Ela sobrepõe o escalonador e, num processador híbrido,
+/// o núcleo escolhido às cegas pode ser de eficiência — que é o contrário do
+/// que se quer para uma thread que precisa acordar mil vezes por segundo. Pior:
+/// como a máscara ignora a topologia, o mesmo número de núcleo significa coisas
+/// diferentes em máquinas diferentes.
+///
+/// Os conjuntos de CPU são a via moderna. O sistema descreve cada processador
+/// lógico com uma classe de eficiência, e escolher a classe mais alta acerta
+/// tanto no híbrido quanto no homogêneo. E `SetThreadSelectedCpuSets` é uma
+/// preferência que o escalonador respeita, não uma amarra que ele obedece
+/// mesmo quando é ruim.
+///
+/// O núcleo zero é evitado de propósito: é onde o Windows concentra o trabalho
+/// de sistema por padrão, e dividir com ele anula o ganho de prender.
+unsafe fn pin_to_performance_core(thread: HANDLE) {
+    use windows::Win32::System::SystemInformation::{
+        GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+
+    let process = GetCurrentProcess();
+
+    // Primeira chamada só para descobrir o tamanho; ela falha de propósito.
+    let mut needed = 0u32;
+    let _ = GetSystemCpuSetInformation(None, 0, &mut needed, process, 0);
+    if needed == 0 {
+        return;
+    }
+
+    let mut buffer = vec![0u8; needed as usize];
+    let filled = GetSystemCpuSetInformation(
+        Some(buffer.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION),
+        needed,
+        &mut needed,
+        process,
+        0,
+    );
+    if !filled.as_bool() {
+        return;
+    }
+
+    // As entradas têm tamanho variável: cada uma diz o próprio, e o percurso
+    // avança por esse valor em vez de por um passo fixo.
+    let mut best: Option<(u8, u32)> = None;
+    let mut offset = 0usize;
+
+    while offset + std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>() <= buffer.len() {
+        let entry = &*(buffer.as_ptr().add(offset) as *const SYSTEM_CPU_SET_INFORMATION);
+        let size = entry.Size as usize;
+        if size == 0 {
+            break;
+        }
+
+        let set = &entry.Anonymous.CpuSet;
+        let class = set.EfficiencyClass;
+        let logical = set.LogicalProcessorIndex;
+
+        if logical != 0 {
+            let better = match best {
+                // Classe mais alta ganha; empatando, o menor índice, para a
+                // escolha ser estável entre execuções.
+                Some((best_class, _)) => class > best_class,
+                None => true,
+            };
+            if better {
+                best = Some((class, set.Id));
+            }
+        }
+
+        offset += size;
+    }
+
+    if let Some((_, id)) = best {
+        let _ = SetThreadSelectedCpuSets(thread, &[id]);
+    }
 }
 
 /* ------------------------------------------------------------------ */
