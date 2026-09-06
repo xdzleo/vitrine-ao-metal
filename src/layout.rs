@@ -273,12 +273,22 @@ pub enum DetailAction {
     /// Mandar o endereço de download para quem sabe baixar.
     Download,
     Favorite,
+    /// Destrancar no Xbox o que a Steam ja tem destrancado.
+    ///
+    /// SO APARECE PARA JOGO DA STEAM com conquistas lidas: para um jogo do
+    /// Xbox nao ha de onde sincronizar, e um botao que nao faz nada e pior que
+    /// botao nenhum.
+    SyncXbox,
     Back,
 }
 
 impl DetailAction {
-    pub const ALL: [DetailAction; 3] =
-        [DetailAction::Play, DetailAction::Favorite, DetailAction::Back];
+    pub const ALL: [DetailAction; 4] = [
+        DetailAction::Play,
+        DetailAction::Favorite,
+        DetailAction::SyncXbox,
+        DetailAction::Back,
+    ];
 }
 
 /// Uma conquista, como a ficha a mostra.
@@ -352,6 +362,11 @@ pub struct UiState {
     pub source_submit: Option<String>,
     /// Se o som da navegacao esta ligado. As configuracoes mostram e alternam.
     pub sound_on: bool,
+    /// De qual jogo da Steam a lista de conquistas na tela e. Zero quando a
+    /// lista veio do Xbox.
+    pub achievements_app: u32,
+    /// Os nomes das conquistas ja obtidas na Steam, para a sincronizacao.
+    pub steam_unlocked: Vec<String>,
 }
 
 impl Default for UiState {
@@ -378,6 +393,8 @@ impl Default for UiState {
             source_draft: String::new(),
             source_submit: None,
             sound_on: true,
+            achievements_app: 0,
+            steam_unlocked: Vec::new(),
         }
     }
 }
@@ -705,7 +722,7 @@ fn detail(
     } else {
         "ADICIONAR AOS FAVORITOS"
     };
-    chip(
+    x += chip(
         list,
         theme,
         atlas,
@@ -716,7 +733,28 @@ fn detail(
         library.favorite[game],
         ui.detail_action == 1,
         false,
-    );
+    ) + s(8.0);
+
+    /* O BOTÃO DE SINCRONIZAR SÓ EXISTE QUANDO HÁ O QUE SINCRONIZAR.
+     *
+     * Ele aparece para jogo da Steam com conquistas já obtidas, e some no resto
+     * — num jogo do Xbox não há de onde puxar, e num jogo sem nada obtido não
+     * há o que puxar. Um botão que existe e não faz nada é pior que botão
+     * nenhum: ele ensina a pessoa a apertar e não confiar. */
+    if !ui.steam_unlocked.is_empty() {
+        chip(
+            list,
+            theme,
+            atlas,
+            fonts,
+            x,
+            action_center,
+            &format!("SINCRONIZAR {} COM O XBOX", ui.steam_unlocked.len()),
+            false,
+            ui.detail_action == 2,
+            false,
+        );
+    }
     y += m::BUTTON_H_COMPACT + s(30.0);
 
     /* ---------------- cartões de estatística ---------------- */

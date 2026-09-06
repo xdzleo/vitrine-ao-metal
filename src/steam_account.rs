@@ -319,3 +319,110 @@ mod tests {
         );
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* Serviço                                                            */
+/* ------------------------------------------------------------------ */
+
+/// A leitura das conquistas numa thread própria.
+///
+/// POR QUE UMA THREAD: cada consulta custa 87 ms — o tempo de subir um processo
+/// e ele conversar com o cliente Steam. Isso é vinte e cinco quadros parados a
+/// 300 Hz. A ficha abre na hora com o que já se sabe, e a lista entra quando
+/// chega.
+pub struct Service {
+    commands: std::sync::mpsc::Sender<Command>,
+    result: std::sync::Arc<std::sync::Mutex<Option<Answer>>>,
+    version: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+pub enum Command {
+    /// Lê as conquistas deste jogo.
+    List(u32),
+    /// Destranca estas conquistas na Steam.
+    Unlock(u32, Vec<String>),
+}
+
+/// O que a thread devolveu, e de qual jogo.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub app_id: u32,
+    pub achievements: Vec<Achievement>,
+    /// Vazio quando deu certo.
+    pub error: String,
+}
+
+impl Service {
+    pub fn start() -> Self {
+        let (commands, inbox) = std::sync::mpsc::channel::<Command>();
+        let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let worker_result = result.clone();
+        let worker_version = version.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("vitrine-steam".into())
+            .spawn(move || {
+                while let Ok(command) = inbox.recv() {
+                    let answer = match command {
+                        Command::List(app_id) => match achievements(app_id) {
+                            Ok(list) => Answer {
+                                app_id,
+                                achievements: list,
+                                error: String::new(),
+                            },
+                            Err(error) => Answer {
+                                app_id,
+                                achievements: Vec::new(),
+                                error,
+                            },
+                        },
+                        Command::Unlock(app_id, ids) => {
+                            /* Destranca e RELÊ. Sem a releitura a tela mostraria
+                             * o estado de antes, e a pessoa apertaria de novo
+                             * achando que não funcionou. */
+                            let error = unlock(app_id, &ids).err().unwrap_or_default();
+                            match achievements(app_id) {
+                                Ok(list) => Answer {
+                                    app_id,
+                                    achievements: list,
+                                    error,
+                                },
+                                Err(read_error) => Answer {
+                                    app_id,
+                                    achievements: Vec::new(),
+                                    error: if error.is_empty() { read_error } else { error },
+                                },
+                            }
+                        }
+                    };
+
+                    if let Ok(mut slot) = worker_result.lock() {
+                        *slot = Some(answer);
+                    }
+                    worker_version.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            });
+
+        Self {
+            commands,
+            result,
+            version,
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    /// A resposta nova, quando houver. Não bloqueia e não copia à toa.
+    pub fn poll(&self, seen: &mut u64) -> Option<Answer> {
+        let now = self.version.load(std::sync::atomic::Ordering::Acquire);
+        if now == *seen {
+            return None;
+        }
+        *seen = now;
+        self.result.lock().ok()?.clone()
+    }
+}

@@ -57,6 +57,11 @@ pub struct Achievement {
     pub gamerscore: u32,
     /// Secreta e ainda não obtida: o nome e a descrição não devem aparecer.
     pub secret: bool,
+    /// O identificador da conquista no Xbox.
+    ///
+    /// GUARDADO PORQUE E O QUE O DESBLOQUEIO RECEBE. Sem ele a sincronizacao
+    /// teria o nome da conquista e nada com que agir sobre ela.
+    pub id: String,
     /// Endereço da arte da conquista. Vazio quando o serviço não mandou uma.
     ///
     /// O ENDEREÇO É A CHAVE DO CACHE, como nas capas: se a arte mudar, o
@@ -90,6 +95,36 @@ pub enum Command {
     Achievements(u64),
     /// Recarrega títulos, tempo jogado e conquistas da conta já conectada.
     Refresh,
+    /// Destranca no Xbox as conquistas que a Steam já tem destrancadas.
+    ///
+    /// O CASAMENTO É PELO NOME EXIBIDO, e não há alternativa: a Steam
+    /// identifica cada conquista por um `apiname` (`ACH_WIN_GAME`) que o Xbox
+    /// não conhece, e o Xbox usa um identificador próprio que a Steam não
+    /// conhece. O texto é a única coisa que as duas publicam sobre a mesma
+    /// conquista.
+    ///
+    /// SEM CASAMENTO CONFIÁVEL NÃO ACONTECE NADA. Chutar um identificador
+    /// escreveria uma conquista errada no perfil de alguém, e no Xbox isso não
+    /// tem desfazer.
+    SyncFromSteam {
+        /// O título do Xbox que corresponde ao jogo.
+        title_id: u64,
+        /// Os nomes exibidos das conquistas já obtidas na Steam.
+        unlocked_names: Vec<String>,
+    },
+}
+
+/// Como terminou uma sincronização.
+#[derive(Clone, Debug, Default)]
+pub struct SyncReport {
+    /// Quantas casaram e o Xbox aceitou.
+    pub unlocked: usize,
+    /// Quantas já estavam obtidas lá.
+    pub already: usize,
+    /// Nomes que não têm par no Xbox.
+    pub unmatched: Vec<String>,
+    /// O que o serviço recusou.
+    pub failed: Vec<String>,
 }
 
 struct Shared {
@@ -176,6 +211,65 @@ impl Service {
                                     worker.publish(|s| s.connecting = true);
                                     load(&worker, session, &mut index).await;
                                 }
+                            }
+                            Command::SyncFromSteam {
+                                title_id,
+                                unlocked_names,
+                            } => {
+                                let Some(session) = session.as_ref() else {
+                                    worker.publish(|s| {
+                                        s.status = "conecte a conta do Xbox antes".into()
+                                    });
+                                    continue;
+                                };
+                                let report = sync_from_steam(
+                                    &worker,
+                                    session,
+                                    &index,
+                                    title_id,
+                                    &unlocked_names,
+                                )
+                                .await;
+
+                                /* A LISTA NA TELA PRECISA REFLETIR O QUE
+                                 * ACONTECEU. Sem isto a ficha continuaria
+                                 * mostrando trancado o que acabou de ser
+                                 * destrancado, e a pessoa apertaria de novo. */
+                                if report.unlocked > 0 {
+                                    if let Some(list) = index.get_mut(&title_id) {
+                                        let wanted: std::collections::HashSet<String> =
+                                            unlocked_names
+                                                .iter()
+                                                .map(|name| normalize(name))
+                                                .collect();
+                                        for achievement in list.iter_mut() {
+                                            if wanted.contains(&normalize(&achievement.name)) {
+                                                achievement.unlocked = true;
+                                            }
+                                        }
+                                        let published = list.clone();
+                                        worker.publish(move |s| {
+                                            if s.achievements_of == title_id {
+                                                s.achievements = published;
+                                            }
+                                        });
+                                    }
+                                }
+
+                                let message = if report.unlocked == 0 && report.already == 0 {
+                                    format!(
+                                        "nenhuma das {} casou com o Xbox",
+                                        report.unmatched.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "{} destrancadas no Xbox, {} ja estavam, {} sem par",
+                                        report.unlocked,
+                                        report.already,
+                                        report.unmatched.len()
+                                    )
+                                };
+                                worker.publish(move |s| s.status = message);
                             }
                             Command::Achievements(title_id) => {
                                 /* Ordenar na entrega, e não no índice: as
@@ -447,6 +541,7 @@ async fn load(
                         .unwrap_or_default();
 
                     index.entry(id).or_default().push(Achievement {
+                        id: achievement.id.clone(),
                         name: achievement.name,
                         icon_url,
                         description: achievement.description.unwrap_or_default(),
@@ -586,4 +681,99 @@ async fn fetch_icons(shared: &Arc<Shared>, urls: &[String]) {
     // Zerar a faixa no fim: deixar "conquistas 64 de 64" para sempre seria
     // dizer que algo ainda está acontecendo quando já acabou.
     shared.publish(|s| s.status.clear());
+}
+
+/// A mesma normalização de nome que a Steam usa deste lado.
+///
+/// Uma só para as duas pontas: duas normalizações diferentes casariam conjuntos
+/// diferentes, e o defeito apareceria como conquista que sincroniza num sentido
+/// e não no outro.
+fn normalize(name: &str) -> String {
+    crate::steam_account::normalize_achievement(name)
+}
+
+/// Destranca no Xbox o que a Steam já tem destrancado.
+///
+/// O QUE ISTO ESCREVE NÃO TEM DESFAZER. O Xbox não oferece trancar de volta:
+/// uma conquista destrancada fica no perfil, com data, para sempre. Por isso
+/// aqui não há nada automático — a função só roda quando alguém pediu, e só
+/// age no que casou com certeza.
+///
+/// O CASAMENTO É PELO NOME EXIBIDO porque não há outra chave em comum: a Steam
+/// identifica por `apiname` e o Xbox por um identificador próprio, e nenhum dos
+/// dois publica o do outro. Sem par, a conquista entra em `unmatched` e nada
+/// acontece — chutar um identificador escreveria a conquista errada no perfil
+/// de alguém.
+async fn sync_from_steam(
+    shared: &Arc<Shared>,
+    session: &Session,
+    index: &std::collections::HashMap<u64, Vec<Achievement>>,
+    title_id: u64,
+    unlocked_names: &[String],
+) -> SyncReport {
+    let mut report = SyncReport::default();
+
+    let Some(list) = index.get(&title_id) else {
+        report.unmatched = unlocked_names.to_vec();
+        return report;
+    };
+
+    /* Índice por nome normalizado. A PRIMEIRA GANHA quando duas conquistas
+     * normalizam igual: preferir uma delas por critério inventado seria pior
+     * que escolher a que veio primeiro, que ao menos é estável. */
+    let mut by_name: std::collections::HashMap<String, &Achievement> =
+        std::collections::HashMap::new();
+    for achievement in list {
+        let key = normalize(&achievement.name);
+        if !key.is_empty() {
+            by_name.entry(key).or_insert(achievement);
+        }
+    }
+
+    let Ok(xuid) = xau_core::types::Xuid::try_from(session.xuid.as_str()) else {
+        report.failed.push("identificador da conta invalido".into());
+        return report;
+    };
+    let Ok(title) = xau_core::types::TitleId::try_from(title_id.to_string()) else {
+        report.failed.push("identificador do titulo invalido".into());
+        return report;
+    };
+
+    let total = unlocked_names.len();
+    for (done, name) in unlocked_names.iter().enumerate() {
+        let Some(target) = by_name.get(&normalize(name)) else {
+            report.unmatched.push(name.clone());
+            continue;
+        };
+
+        // Já obtida lá não vira uma ida à rede. É o caso comum de quem
+        // sincroniza duas vezes, e escrever de novo não muda nada.
+        if target.unlocked {
+            report.already += 1;
+            continue;
+        }
+
+        let Ok(achievement_id) = xau_core::types::AchievementId::new(target.id.clone()) else {
+            report.failed.push(name.clone());
+            continue;
+        };
+
+        match session
+            .client
+            .unlock_achievement(&title, &xuid, &achievement_id)
+            .await
+        {
+            Ok(_) => report.unlocked += 1,
+            Err(error) => {
+                report.failed.push(format!("{name}: {}", short(&error)));
+            }
+        }
+
+        // Uma por vez e com aviso: uma lista de sessenta conquistas leva
+        // dezenas de segundos, e uma tela parada nesse tempo parece travada.
+        let at = done + 1;
+        shared.publish(move |s| s.status = format!("sincronizando {at} de {total}"));
+    }
+
+    report
 }

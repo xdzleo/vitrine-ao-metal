@@ -1304,6 +1304,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * os títulos aparecem sem esperar rede nenhuma. */
     let catalogue = sources::Catalogue::open();
     let sources = sources::Service::start();
+    let steam_service = steam_account::Service::start();
+    let mut steam_version = 0u64;
     let mut sources_version = 0u64;
     /* A ARTE DOS JOGOS INSTALADOS VEM PRIMEIRO NA FILA, e a ordem aqui não é
      * detalhe: é o que a pessoa está olhando.
@@ -1340,6 +1342,18 @@ unsafe fn run() -> windows::core::Result<()> {
     if open_detail {
         ui.screen = layout::Screen::Detail;
 
+        /* COM JOGO DE VERDADE NA GRADE, A FICHA PEDE AS CONQUISTAS DE VERDADE.
+         *
+         * As de exemplo abaixo nasceram de quando não havia biblioteca nenhuma
+         * e a ficha não tinha o que mostrar. Agora há: manter o exemplo por
+         * cima do real faria esta bandeira conferir uma tela que ninguém vê. */
+        if !installed.is_empty() {
+            let app_id = installed[0].app_id;
+            steam_service.send(steam_account::Command::List(app_id));
+            ui.achievements_app = app_id;
+            ui.status = "lendo as conquistas da Steam".into();
+        }
+
         /* CONQUISTAS DE EXEMPLO, e não é enfeite de teste: sem uma conta do
          * Xbox conectada a ficha mostra "conecte a conta" e não há como olhar a
          * lista, o ícone, o recorte da arte ou o escurecimento da que ainda não
@@ -1348,7 +1362,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * arte de verdade — então o que aparece na tela é o caminho de
          * produção inteiro, e não um desenho parecido. */
         let icons = covers::Cache::icons();
-        for index in 0..24usize {
+        for index in 0..(if installed.is_empty() { 24 } else { 0 }) {
             let key = format!("exemplo://conquista/{index}");
             if icons.get(&key).is_some() {
                 ui.achievements.push(sample_achievement(index, key));
@@ -1625,10 +1639,63 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut wants_achievements,
         );
 
-        // O titulo zero e o que nao tem identificador do Xbox: pedir as
-        // conquistas dele seria pedir de ninguem.
-        if let Some(title_id) = wants_achievements.filter(|id| *id != 0) {
-            service.send(xbox::Command::Achievements(title_id));
+        /* DE ONDE VÊM AS CONQUISTAS DEPENDE DE ONDE O JOGO ESTÁ.
+         *
+         * Um jogo da Steam não tem título do Xbox: o identificador guardado
+         * nele é o appid, e pedir conquistas do Xbox por um appid seria pedir
+         * de um título que não existe — que era exatamente o que acontecia, e
+         * por isso a ficha de todo jogo instalado dizia "conecte a conta". */
+        if let Some(id) = wants_achievements.filter(|id| *id != 0) {
+            let from_steam = visible
+                .get(ui.detail)
+                .map(|&index| lib.source[index as usize] == library::Source::Steam)
+                .unwrap_or(false);
+
+            if from_steam {
+                steam_service.send(steam_account::Command::List(id as u32));
+                ui.achievements_app = id as u32;
+                ui.status = "lendo as conquistas da Steam".into();
+            } else {
+                service.send(xbox::Command::Achievements(id));
+                ui.achievements_app = 0;
+            }
+        }
+
+        /* A LISTA DA STEAM CHEGANDO. Ela substitui a da ficha inteira, e só
+         * quando é do jogo que está na frente: uma resposta atrasada de outro
+         * jogo escreveria por cima do que a pessoa está olhando. */
+        if let Some(answer) = steam_service.poll(&mut steam_version) {
+            if answer.app_id == ui.achievements_app {
+                if !answer.error.is_empty() {
+                    ui.status = answer.error.clone();
+                } else {
+                    ui.status.clear();
+                }
+                ui.achievements = answer
+                    .achievements
+                    .iter()
+                    .map(|a| layout::AchievementRow {
+                        name: a.name.clone(),
+                        description: a.description.clone(),
+                        unlocked: a.unlocked,
+                        unlocked_on: String::new(),
+                        gamerscore: 0,
+                        secret: false,
+                        icon_url: String::new(),
+                        icon: -1,
+                    })
+                    .collect();
+                /* AS OBTIDAS PRIMEIRO, como na lista do Xbox. A Steam entrega
+                 * em ordem alfabética do identificador interno, que não é
+                 * ordem nenhuma para quem olha. */
+                ui.achievements.sort_by(|a, b| b.unlocked.cmp(&a.unlocked));
+                ui.steam_unlocked = answer
+                    .achievements
+                    .iter()
+                    .filter(|a| a.unlocked)
+                    .map(|a| a.name.clone())
+                    .collect();
+            }
         }
 
         /* A acao da ficha e resolvida FORA do tratador de entrada porque ela
@@ -1640,6 +1707,40 @@ unsafe fn run() -> windows::core::Result<()> {
                 match action {
                     layout::DetailAction::Favorite => {
                         lib.favorite[game] = !lib.favorite[game]
+                    }
+                    /* SINCRONIZAR PARA O XBOX, e só a partir da Steam.
+                     *
+                     * O QUE ISTO ESCREVE NÃO TEM DESFAZER: o Xbox não oferece
+                     * trancar de volta, e uma conquista destrancada fica no
+                     * perfil, com data, para sempre. Por isso não há nada
+                     * automático em lugar nenhum deste programa — a
+                     * sincronização só acontece quando alguém escolheu esta
+                     * ação e apertou.
+                     *
+                     * O CASAMENTO É PELO NOME EXIBIDO e acontece do outro lado,
+                     * no serviço do Xbox, que é quem tem a lista de lá. O que
+                     * sai daqui é só o que a Steam já tem obtido. */
+                    layout::DetailAction::SyncXbox => {
+                        if ui.steam_unlocked.is_empty() {
+                            ui.status = "nada obtido na Steam para sincronizar".into();
+                        } else {
+                            match xbox_title_for(&lib, game, xbox_games.as_deref()) {
+                                Some(title_id) => {
+                                    service.send(xbox::Command::SyncFromSteam {
+                                        title_id,
+                                        unlocked_names: ui.steam_unlocked.clone(),
+                                    });
+                                    ui.status = format!(
+                                        "sincronizando {} conquistas com o Xbox",
+                                        ui.steam_unlocked.len()
+                                    );
+                                }
+                                None => {
+                                    ui.status =
+                                        "este jogo nao tem par na sua conta do Xbox".into()
+                                }
+                            }
+                        }
                     }
                     layout::DetailAction::Play | layout::DetailAction::Download => {
                         let uri = lib.target(game).to_string();
@@ -2621,6 +2722,9 @@ fn apply_input(
             match ui.detail_action {
                 0 => *detail_action = Some(layout::DetailAction::Play),
                 1 => *detail_action = Some(layout::DetailAction::Favorite),
+                2 if !ui.steam_unlocked.is_empty() => {
+                    *detail_action = Some(layout::DetailAction::SyncXbox)
+                }
                 _ => ui.screen = layout::Screen::Library,
             }
         }
@@ -3525,4 +3629,33 @@ mod navegacao {
             }
         }
     }
+}
+
+/// Acha o título do Xbox que corresponde a um jogo da biblioteca.
+///
+/// O CASAMENTO É PELO NOME, e é a única chave que existe: a Steam identifica um
+/// jogo por appid, o Xbox por um título de 32 bits, e nenhuma das duas publica o
+/// identificador da outra. É o mesmo problema das conquistas, um nível acima.
+///
+/// A NORMALIZAÇÃO É A DA STEAM — a mesma que casa conquista — porque os nomes
+/// sofrem das mesmas coisas: símbolo de marca, acento e maiúscula. "Hollow
+/// Knight" e "Hollow Knight®" são o mesmo jogo, e comparar cru diria que não.
+///
+/// SEM PAR NÃO ACONTECE NADA. Escolher o mais parecido escreveria conquistas de
+/// um jogo no perfil de outro, e no Xbox isso não tem desfazer.
+fn xbox_title_for(
+    lib: &library::Library,
+    game: usize,
+    xbox_games: Option<&[xbox::Entry]>,
+) -> Option<u64> {
+    let games = xbox_games?;
+    let wanted = steam_account::normalize_achievement(lib.title(game));
+    if wanted.is_empty() {
+        return None;
+    }
+
+    games
+        .iter()
+        .find(|entry| steam_account::normalize_achievement(&entry.name) == wanted)
+        .map(|entry| entry.title_id)
 }
