@@ -218,6 +218,8 @@ pub struct Entry {
     /// Endereço da arte, quando o título casou com o catálogo da Steam. As
     /// fontes não trazem arte nenhuma; ver `steam.rs`.
     pub cover_url: String,
+    /// O primeiro endereço de download. E o que o botao da ficha abre.
+    pub uri: String,
 }
 
 /// Uma linha da lista de fontes, como as configuracoes mostram.
@@ -466,6 +468,7 @@ fn publish_cached(
                 source_name: source.name.clone(),
                 file_size: download.file_size.clone().unwrap_or_default(),
                 cover_url,
+                uri: download.uris.first().cloned().unwrap_or_default(),
             });
         }
     }

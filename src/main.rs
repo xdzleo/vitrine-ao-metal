@@ -490,6 +490,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // Abrir direto nas configuracoes. Serve para quem so quer cadastrar uma
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
+    let mut open_detail = false;
+    let mut open_tab: Option<String> = None;
     let mut idle_seconds = 0u64;
     let mut scroll_seconds = 0u64;
     let mut library_size = PLACEHOLDER_GAMES;
@@ -499,6 +501,8 @@ unsafe fn run() -> windows::core::Result<()> {
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--shot" => shot = args.next(),
             "--settings" => open_settings = true,
+            "--detail" => open_detail = true,
+            "--tab" => open_tab = args.next(),
             "--games" => {
                 // Tamanho da biblioteca de exemplo. Serve para provar que o
                 // custo por quadro nao acompanha o tamanho dela.
@@ -1039,6 +1043,17 @@ unsafe fn run() -> windows::core::Result<()> {
     if open_settings {
         ui.screen = layout::Screen::Settings;
     }
+    if open_detail {
+        ui.screen = layout::Screen::Detail;
+    }
+    if let Some(tab) = open_tab.as_deref() {
+        if let Some(index) = layout::SOURCES
+            .iter()
+            .position(|(label, _)| label.eq_ignore_ascii_case(tab))
+        {
+            ui.source_filter = index;
+        }
+    }
     // O ultimo retrato da conta, guardado para reapontar as capas quando uma
     // fatia nova sobe sem que a biblioteca tenha mudado.
     let mut xbox_games: Option<Vec<xbox::Entry>> = None;
@@ -1251,7 +1266,40 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         let grid = layout::grid_of(width as f32, height as f32, visible.len());
-        apply_input(&pending, &mut ui, &mut lib, &visible, &grid, &mut running);
+        let mut detail_action = None;
+        apply_input(
+            &pending,
+            &mut ui,
+            &mut lib,
+            &visible,
+            &grid,
+            &mut running,
+            &mut detail_action,
+        );
+
+        /* A acao da ficha e resolvida FORA do tratador de entrada porque ela
+         * toca o mundo de fora: abre outro programa. O tratador decide o que
+         * fazer; aqui se faz. */
+        if let Some(action) = detail_action {
+            if let Some(&game) = visible.get(ui.detail) {
+                let game = game as usize;
+                match action {
+                    layout::DetailAction::Favorite => {
+                        lib.favorite[game] = !lib.favorite[game]
+                    }
+                    layout::DetailAction::Play | layout::DetailAction::Download => {
+                        let uri = lib.download(game);
+                        if uri.is_empty() {
+                            ui.status = "esse titulo nao tem endereco de download".into();
+                        } else {
+                            open_external(uri);
+                            ui.status = "mandei o endereco para o sistema".into();
+                        }
+                    }
+                    layout::DetailAction::Back => ui.screen = layout::Screen::Library,
+                }
+            }
+        }
 
         if pending.connect {
             ui.connecting = true;
@@ -1377,6 +1425,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 for entry in &snapshot.titles {
                     let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
                     lib.set_cover_key(index, &entry.cover_url);
+                    lib.set_download(index, &entry.uri);
                     lib.cover[index] = if entry.cover_url.is_empty() {
                         -1
                     } else {
@@ -1773,6 +1822,10 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
         FontKey::new(16, Weight::DemiBold),   // estado vazio
         FontKey::new(11, Weight::Normal),     // estado vazio
         FontKey::new(42, Weight::Light),      // marca do estado vazio
+        // A ficha do jogo. Os tamanhos vêm da captura de referência do Omakade,
+        // que é de 1600 de largura, escalados para esta tela.
+        FontKey::new(detail_px(width, 48.0), Weight::Bold),
+        FontKey::new(detail_px(width, 20.0), Weight::DemiBold),
     ];
 
     let fonts = Fonts {
@@ -1789,6 +1842,8 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
         empty_title: 10,
         empty_body: 11,
         empty_mark: 12,
+        detail_title: 13,
+        detail_value: 14,
     };
 
     // "monospace" no Omakade; no Windows o equivalente instalado é o Consolas.
@@ -1816,6 +1871,7 @@ fn apply_input(
     visible: &[u32],
     grid: &layout::Grid,
     running: &mut bool,
+    detail_action: &mut Option<layout::DetailAction>,
 ) {
     if pending.toggle_search {
         ui.focus = if ui.focus == Focus::Search {
@@ -1847,12 +1903,33 @@ fn apply_input(
 
     if pending.back {
         // Esc fecha o que estiver na frente antes de fechar o programa. Sair
-        // direto de uma sobreposição aberta seria perder o trabalho de quem só
-        // queria voltar.
-        if ui.screen == layout::Screen::Settings {
+        // direto de uma tela aberta seria perder o lugar de quem só queria
+        // voltar.
+        if ui.screen != layout::Screen::Library {
             ui.screen = layout::Screen::Library;
         } else {
             *running = false;
+        }
+        return;
+    }
+
+    /* A ficha do jogo tem navegação própria: as setas andam entre as ações em
+     * vez de andar na grade. Reaproveitar a navegação da grade aqui faria a
+     * seleção mudar por trás da ficha, e voltar cairia noutro jogo. */
+    if ui.screen == layout::Screen::Detail {
+        let actions = layout::DetailAction::ALL.len();
+        for _ in 0..pending.right {
+            ui.detail_action = (ui.detail_action + 1) % actions;
+        }
+        for _ in 0..pending.left {
+            ui.detail_action = (ui.detail_action + actions - 1) % actions;
+        }
+        if pending.accept {
+            match ui.detail_action {
+                0 => *detail_action = Some(layout::DetailAction::Play),
+                1 => *detail_action = Some(layout::DetailAction::Favorite),
+                _ => ui.screen = layout::Screen::Library,
+            }
         }
         return;
     }
@@ -1882,13 +1959,11 @@ fn apply_input(
         }
     }
 
-    if pending.accept {
-        // Sem tela de detalhe ainda: confirmar marca o favorito, que é a ação
-        // que o cartão já sabe mostrar.
-        if let Some(&game) = visible.get(ui.selected) {
-            let game = game as usize;
-            lib.favorite[game] = !lib.favorite[game];
-        }
+    if pending.accept && !visible.is_empty() {
+        // Confirmar na grade abre a ficha do jogo, como no original.
+        ui.detail = ui.selected;
+        ui.detail_action = 0;
+        ui.screen = layout::Screen::Detail;
     }
 
     if pending.wheel != 0.0 {
@@ -2550,4 +2625,41 @@ unsafe fn borrow_root(
     signature: &ID3D12RootSignature,
 ) -> std::mem::ManuallyDrop<Option<ID3D12RootSignature>> {
     transmute::<_, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(signature.clone())
+}
+
+/// Um tamanho da captura de referência, escalado para esta tela.
+///
+/// A referência do Omakade é de 1600 de largura. Escalar mantém a proporção
+/// entre título, rótulo e número em qualquer monitor, que é o que faz a tela
+/// parecer a mesma em vez de parecer parecida.
+fn detail_px(width: f32, reference: f32) -> u32 {
+    (reference * (width / 1600.0)).round().clamp(8.0, 120.0) as u32
+}
+
+/// Entrega um endereço a quem o sistema tiver registrado para ele.
+///
+/// POR QUE NÃO BAIXAR AQUI DENTRO: um endereço magnético precisa de um cliente
+/// de torrent, que é um programa inteiro — rastreadores, tabela distribuída,
+/// escolha de pedaço, verificação de hash. Escrever um pior que os que já
+/// existem, e obrigar a pessoa a usá-lo, seria trocar uma coisa que funciona
+/// por uma que eu controlo.
+///
+/// Entregar ao sistema respeita a escolha que a pessoa já fez. Um baixador
+/// próprio entra quando houver motivo, e o motivo seria integração de progresso
+/// na tela, não capacidade.
+fn open_external(uri: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    unsafe {
+        ShellExecuteW(
+            None,
+            &HSTRING::from("open"),
+            &HSTRING::from(uri),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
 }

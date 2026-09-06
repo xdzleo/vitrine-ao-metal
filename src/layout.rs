@@ -226,6 +226,10 @@ pub struct Fonts {
     pub empty_title: usize,
     pub empty_body: usize,
     pub empty_mark: usize,
+    /// Titulo da ficha do jogo. Grande.
+    pub detail_title: usize,
+    /// Numero grande dos cartoes de estatistica da ficha.
+    pub detail_value: usize,
 }
 
 /// Onde o foco está. A navegação por controle anda entre estas regiões, e o
@@ -242,8 +246,26 @@ pub enum Focus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Library,
+    /// A ficha de um jogo: capa grande, ações, conquistas.
+    Detail,
     /// Onde as fontes de catálogo se administram.
     Settings,
+}
+
+/// O que a ficha de um jogo pode fazer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailAction {
+    /// Abrir o jogo instalado.
+    Play,
+    /// Mandar o endereço de download para quem sabe baixar.
+    Download,
+    Favorite,
+    Back,
+}
+
+impl DetailAction {
+    pub const ALL: [DetailAction; 3] =
+        [DetailAction::Play, DetailAction::Favorite, DetailAction::Back];
 }
 
 /// Uma fonte cadastrada, como as configurações a mostram.
@@ -274,6 +296,10 @@ pub struct UiState {
     pub catalogue_working: bool,
     /// Onde o arquivo da lista de fontes está, para a tela poder dizer.
     pub sources_path: String,
+    /// Qual jogo a ficha está mostrando, quando ela está aberta.
+    pub detail: usize,
+    /// Qual ação da ficha está em foco.
+    pub detail_action: usize,
 }
 
 impl Default for UiState {
@@ -293,6 +319,8 @@ impl Default for UiState {
             catalogue_status: String::new(),
             catalogue_working: false,
             sources_path: String::new(),
+            detail: 0,
+            detail_action: 0,
         }
     }
 }
@@ -372,6 +400,22 @@ pub fn build<'a>(
     let slots = arena.alloc_filled(capacity, Quad::default())?;
     let mut list = QuadList::new(slots);
 
+    /* A ficha é uma tela inteira e substitui a biblioteca, ao contrário das
+     * configurações, que são uma sobreposição. Desenhar a grade atrás dela
+     * seria trabalho jogado fora, já que nada dela apareceria. */
+    if ui.screen == Screen::Detail {
+        let game = visible
+            .get(ui.detail)
+            .map(|&index| index as usize)
+            .unwrap_or(0);
+        if game < library.len() {
+            detail(
+                &mut list, theme, atlas, fonts, library, game, ui, width, height,
+            );
+            return Some(list);
+        }
+    }
+
     list.rect(0.0, 0.0, width, height, theme.background, 0.0);
 
     let side = m::page_side(width);
@@ -402,6 +446,354 @@ pub fn build<'a>(
     }
 
     Some(list)
+}
+
+/* ------------------------------------------------------------------ */
+/* Ficha do jogo                                                      */
+/* ------------------------------------------------------------------ */
+
+/// A ficha de um jogo: capa grande, ações, estatísticas e conquistas.
+///
+/// As medidas vêm da segunda captura de referência do Omakade, que é de 1600 de
+/// largura, e são escaladas para esta tela. Escalar em vez de recalcular mantém
+/// a proporção entre capa, título e cartão em qualquer monitor — que é o que faz
+/// a tela ser a mesma, e não parecida.
+///
+/// Ela desenha NO LUGAR da biblioteca e não por cima: ao contrário das
+/// configurações, é uma tela inteira, e o fundo da grade atrás só disputaria
+/// atenção com a arte grande.
+#[allow(clippy::too_many_arguments)]
+fn detail(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    library: &Library,
+    game: usize,
+    ui: &UiState,
+    width: f32,
+    height: f32,
+) {
+    let scale = width / 1600.0;
+    let s = |value: f32| value * scale;
+
+    list.rect(0.0, 0.0, width, height, theme.background, 0.0);
+
+    /* A arte da capa como plano de fundo, esmaecida e escurecida.
+     *
+     * É o que o Omakade faz e o motivo é bom: a ficha de um jogo tem que
+     * parecer daquele jogo. Um fundo chapado serviria a qualquer um. */
+    if library.cover[game] >= 0 {
+        list.cover(0.0, 0.0, width, height * 0.62, library.cover[game] as u32, 0.0);
+        list.rect(
+            0.0,
+            0.0,
+            width,
+            height * 0.62,
+            alpha(theme.background, 0.88),
+            0.0,
+        );
+        list.shade(
+            0.0,
+            height * 0.30,
+            width,
+            height * 0.32,
+            theme.background,
+            0.0,
+        );
+    }
+
+    let chip_font = atlas.font(fonts.chip);
+    let tiny = atlas.font(fonts.tiny);
+    let body = atlas.font(fonts.sub);
+
+    // Voltar, no canto superior esquerdo, como na referência.
+    let back_focused = ui.detail_action == 2;
+    chip(
+        list,
+        theme,
+        atlas,
+        fonts,
+        s(24.0),
+        s(60.0),
+        "\u{2190} VOLTAR",
+        false,
+        back_focused,
+        false,
+    );
+
+    /* ---------------- capa grande ---------------- */
+    let cover_x = s(97.0);
+    let cover_y = s(90.0);
+    let cover_w = s(497.0);
+    let cover_h = cover_w * 1.5;
+    let radius = theme.corner_radius.max(6.0);
+
+    // Sombra deslocada, como no cartão da grade.
+    list.rect(
+        cover_x + s(8.0),
+        cover_y + s(10.0),
+        cover_w,
+        cover_h,
+        alpha(theme.darker_background, 0.45),
+        radius,
+    );
+
+    match library.cover[game] {
+        slice if slice >= 0 => {
+            list.cover(cover_x, cover_y, cover_w, cover_h, slice as u32, radius)
+        }
+        _ => {
+            let (from, to) = cover_colors(library.title(game));
+            list.ramp(cover_x, cover_y, cover_w, cover_h, from, to, radius);
+        }
+    }
+    list.bordered(
+        cover_x,
+        cover_y,
+        cover_w,
+        cover_h,
+        TRANSPARENT,
+        alpha(theme.foreground, 0.18),
+        1.0,
+        radius,
+    );
+
+    /* ---------------- coluna da direita ---------------- */
+    let right = s(657.0);
+    let column = width - right - s(97.0);
+    let mut y = s(96.0);
+
+    let title_font = atlas.font(fonts.detail_title);
+    let title = library.title(game).to_uppercase();
+    list.tracked_text(
+        title_font,
+        right,
+        y,
+        &title_font.elide(&title, column),
+        theme.bright_foreground,
+        s(2.0),
+    );
+    y += title_font.line_height + s(12.0);
+
+    let source = library.source[game];
+    list.text(tiny, right, y, &source.label().to_uppercase(), theme.accent);
+    y += tiny.line_height + s(20.0);
+
+    // Uma frase que diz o que este jogo é para o programa.
+    let sentence = match source {
+        Source::Catalogue => "Disponivel numa fonte de catalogo. Ainda nao instalado.",
+        Source::Xbox => "Da sua conta Xbox.",
+        Source::Steam => "Instalado pela Steam.",
+        Source::Local => "Instalado localmente.",
+    };
+    list.text(body, right, y, sentence, alpha(theme.foreground, 0.62));
+    y += body.line_height + s(22.0);
+
+    /* ---------------- ações ---------------- */
+    let action_center = y + m::BUTTON_H_COMPACT * 0.5;
+    let mut x = right;
+
+    // O verbo muda com a fonte: o que está no catálogo se baixa, o que está
+    // instalado se joga. É o mesmo botão, e é a ação principal dos dois casos.
+    let primary_label = match source {
+        Source::Catalogue => "BAIXAR",
+        _ => "\u{25b6} JOGAR",
+    };
+    x += chip(
+        list,
+        theme,
+        atlas,
+        fonts,
+        x,
+        action_center,
+        primary_label,
+        false,
+        ui.detail_action == 0,
+        true,
+    ) + s(8.0);
+
+    let favorite_label = if library.favorite[game] {
+        "\u{2665} FAVORITO"
+    } else {
+        "ADICIONAR AOS FAVORITOS"
+    };
+    chip(
+        list,
+        theme,
+        atlas,
+        fonts,
+        x,
+        action_center,
+        favorite_label,
+        library.favorite[game],
+        ui.detail_action == 1,
+        false,
+    );
+    y += m::BUTTON_H_COMPACT + s(30.0);
+
+    /* ---------------- cartões de estatística ---------------- */
+    let card_h = s(70.0);
+    let card_gap = s(12.0);
+    let card_w = (column - card_gap * 2.0) / 3.0;
+    let value_font = atlas.font(fonts.detail_value);
+
+    let unlocked = library.unlocked[game];
+    let total = library.total[game];
+    let percent = (library.progress(game) * 100.0).round() as u32;
+
+    let cards: [(&str, String); 3] = [
+        ("TEMPO DE JOGO", format!("{} HORAS", library.hours(game))),
+        (
+            "CONQUISTAS",
+            if total == 0 {
+                "—".to_string()
+            } else {
+                format!("{unlocked} / {total}")
+            },
+        ),
+        (
+            "CONCLUSAO",
+            if total == 0 {
+                "—".to_string()
+            } else {
+                format!("{percent}%")
+            },
+        ),
+    ];
+
+    for (index, (label, value)) in cards.iter().enumerate() {
+        let cx = right + index as f32 * (card_w + card_gap);
+        list.bordered(
+            cx,
+            y,
+            card_w,
+            card_h,
+            alpha(theme.foreground, 0.045),
+            alpha(theme.foreground, 0.12),
+            1.0,
+            theme.corner_radius.max(5.0),
+        );
+        list.text(
+            atlas.font(fonts.micro),
+            cx + s(14.0),
+            y + s(12.0),
+            label,
+            theme.muted_text,
+        );
+        list.text(
+            value_font,
+            cx + s(14.0),
+            y + s(30.0),
+            value,
+            theme.bright_foreground,
+        );
+    }
+    y += card_h + s(30.0);
+
+    /* ---------------- barra de conquistas ---------------- */
+    if total > 0 {
+        list.text(tiny, right, y, "PROGRESSO DE CONQUISTAS", theme.muted_text);
+        let percent_text = format!("{percent}%");
+        list.text(
+            tiny,
+            right + column - tiny.measure(&percent_text),
+            y,
+            &percent_text,
+            theme.muted_text,
+        );
+        y += tiny.line_height + s(10.0);
+
+        let bar_h = s(4.0);
+        list.rect(
+            right,
+            y,
+            column,
+            bar_h,
+            alpha(theme.foreground, 0.14),
+            bar_h * 0.5,
+        );
+        list.rect(
+            right,
+            y,
+            column * library.progress(game),
+            bar_h,
+            theme.accent,
+            bar_h * 0.5,
+        );
+        y += bar_h + s(30.0);
+    }
+
+    /* ---------------- conquistas ---------------- */
+    list.text(tiny, right, y, "CONQUISTAS", theme.foreground);
+    y += tiny.line_height + s(12.0);
+
+    if total == 0 {
+        list.text(
+            body,
+            right,
+            y,
+            "Sem conquistas conhecidas para este titulo.",
+            alpha(theme.foreground, 0.42),
+        );
+    } else {
+        /* A lista individual ainda não é buscada — a conta traz só a CONTAGEM
+         * por título, e buscar as conquistas de todos custaria uma consulta por
+         * jogo. A barra acima já diz quantas faltam; o nome de cada uma entra
+         * quando a busca por título existir. */
+        let rows = ((height - y - s(40.0)) / s(64.0)).floor().max(0.0) as usize;
+        let shown = (unlocked as usize).min(rows.min(6));
+        let row_w = (column - card_gap) / 2.0;
+
+        for index in 0..shown {
+            let rx = right + (index % 2) as f32 * (row_w + card_gap);
+            let ry = y + (index / 2) as f32 * s(64.0);
+
+            list.bordered(
+                rx,
+                ry,
+                row_w,
+                s(56.0),
+                alpha(theme.foreground, 0.045),
+                alpha(theme.foreground, 0.10),
+                1.0,
+                theme.corner_radius.max(5.0),
+            );
+            // Espaço do ícone, que vem quando a busca por título existir.
+            list.rect(
+                rx + s(10.0),
+                ry + s(10.0),
+                s(36.0),
+                s(36.0),
+                alpha(theme.accent, 0.20),
+                s(4.0),
+            );
+            list.text(
+                chip_font,
+                rx + s(56.0),
+                ry + s(12.0),
+                "Conquista obtida",
+                theme.foreground,
+            );
+            list.text(
+                atlas.font(fonts.micro),
+                rx + s(56.0),
+                ry + s(30.0),
+                "DESBLOQUEADA",
+                theme.muted_text,
+            );
+        }
+    }
+
+    // Legenda das teclas, no pé.
+    let hint = atlas.font(fonts.micro);
+    list.text(
+        hint,
+        right,
+        height - s(28.0),
+        "SETAS ESCOLHEM   \u{b7}   ENTER CONFIRMA   \u{b7}   ESC VOLTA",
+        alpha(theme.foreground, 0.38),
+    );
 }
 
 /* ------------------------------------------------------------------ */
