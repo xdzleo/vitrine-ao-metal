@@ -21,6 +21,7 @@ mod bc7;
 mod cover_array;
 mod covers;
 mod dstorage;
+mod launch;
 mod input;
 mod layout;
 mod library;
@@ -88,6 +89,9 @@ struct Pending {
     /// A janela voltou do minimizado. Redesenhar uma vez garante que a tela
     /// esteja certa mesmo que o sistema tenha descartado o que estava nela.
     restored: bool,
+    /// O jogo que a gente abriu terminou. Vem da vigia em `launch`, por
+    /// mensagem de janela, e é o que faz o menu voltar sozinho.
+    game_ended: bool,
     connect: bool,
 }
 
@@ -113,6 +117,7 @@ impl Pending {
             || self.refresh_sources
             || self.open_sources
             || self.restored
+            || self.game_ended
             || self.connect
     }
 }
@@ -288,6 +293,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_CLOSE => {
             PENDING.with(|pending| pending.borrow_mut().quit = true);
+            LRESULT(0)
+        }
+        launch::WM_GAME_ENDED => {
+            // A vigia do processo avisou que o jogo terminou. Ver `launch`.
+            PENDING.with(|pending| pending.borrow_mut().game_ended = true);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
@@ -1416,30 +1426,62 @@ unsafe fn run() -> windows::core::Result<()> {
                             } else {
                                 "esse titulo nao tem endereco de download".into()
                             };
+                        } else if !installed {
+                            /* Um endereço de download vai para outro programa e
+                             * não toma a tela, então sumir da frente seria
+                             * perder o lugar da pessoa por nada. */
+                            launch::hand_to_system(&uri);
+                            ui.status = "mandei o endereco para o sistema".into();
                         } else {
-                            open_external(&uri);
-
                             /* SAIR DA FRENTE FAZ PARTE DE ABRIR O JOGO. A
                              * janela é sem borda e cobre o monitor inteiro; se
                              * continuasse ali, o jogo abriria atrás dela e a
-                             * pessoa veria o menu. Minimizar entrega o primeiro
-                             * plano e a interface volta quando ela voltar.
-                             *
-                             * Só para jogo. Um endereço de download vai para
-                             * outro programa e não toma a tela, então sumir
-                             * seria perder o lugar da pessoa por nada. */
-                            if installed {
-                                ShowWindow(hwnd, SW_MINIMIZE);
-                                ui.screen = layout::Screen::Library;
-                                ui.status = "abrindo o jogo".into();
-                            } else {
-                                ui.status = "mandei o endereco para o sistema".into();
+                             * pessoa veria o menu. */
+                            match launch::play(&uri, hwnd) {
+                                launch::Started::Watched => {
+                                    ShowWindow(hwnd, SW_MINIMIZE);
+                                    ui.screen = layout::Screen::Library;
+                                    ui.status = "jogando".into();
+                                }
+                                /* ABRIU SEM DAR PARA OBSERVAR. A tela some do
+                                 * mesmo jeito, e a volta continua sendo a da
+                                 * pessoa — que é como era antes de existir
+                                 * vigia. Dizer isso na faixa é melhor que
+                                 * fingir que sabemos. */
+                                launch::Started::Blind => {
+                                    ShowWindow(hwnd, SW_MINIMIZE);
+                                    ui.screen = layout::Screen::Library;
+                                    ui.status = "abri o jogo".into();
+                                }
+                                launch::Started::Failed => {
+                                    ui.status = "nao consegui abrir esse titulo".into();
+                                }
                             }
                         }
                     }
                     layout::DetailAction::Back => ui.screen = layout::Screen::Library,
                 }
             }
+        }
+
+        /* O JOGO FECHOU E O MENU VOLTA SOZINHO. É a diferença entre um programa
+         * que abre jogos e um console: no console ninguém procura a janela do
+         * menu depois de sair do jogo, ela já está lá.
+         *
+         * `SetForegroundWindow` PODE RECUSAR, e recusar é o comportamento certo
+         * do Windows: só quem tem o primeiro plano, ou acabou de perdê-lo, pode
+         * tomá-lo de volta — a regra existe para nenhum programa roubar o teclado
+         * de quem está digitando. Quando o jogo que fechou era o dono do primeiro
+         * plano, somos o candidato natural e a chamada passa. Quando não passa, a
+         * janela ainda foi restaurada e pisca na barra, que é o que qualquer
+         * outro programa faria. Não há truque melhor que não seja roubo. */
+        if pending.game_ended {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            ui.screen = layout::Screen::Library;
+            ui.status = "o jogo fechou".into();
         }
 
         if pending.connect {
@@ -2880,32 +2922,4 @@ unsafe fn borrow_root(
 /// parecer a mesma em vez de parecer parecida.
 fn detail_px(width: f32, reference: f32) -> u32 {
     (reference * (width / 1600.0)).round().clamp(8.0, 120.0) as u32
-}
-
-/// Entrega um endereço a quem o sistema tiver registrado para ele.
-///
-/// POR QUE NÃO BAIXAR AQUI DENTRO: um endereço magnético precisa de um cliente
-/// de torrent, que é um programa inteiro — rastreadores, tabela distribuída,
-/// escolha de pedaço, verificação de hash. Escrever um pior que os que já
-/// existem, e obrigar a pessoa a usá-lo, seria trocar uma coisa que funciona
-/// por uma que eu controlo.
-///
-/// Entregar ao sistema respeita a escolha que a pessoa já fez. Um baixador
-/// próprio entra quando houver motivo, e o motivo seria integração de progresso
-/// na tela, não capacidade.
-fn open_external(uri: &str) {
-    use windows::core::HSTRING;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    unsafe {
-        ShellExecuteW(
-            None,
-            &HSTRING::from("open"),
-            &HSTRING::from(uri),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
 }

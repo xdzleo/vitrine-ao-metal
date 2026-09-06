@@ -67,6 +67,8 @@ features = [
   "Win32_System_Ole",
   "Win32_UI_Shell",
   "Win32_UI_HiDpi",
+  # Para `ShellExecuteExW`, que e o `ShellExecute` que devolve o processo.
+  "Win32_System_Registry",
 ]
 
 [profile.release]
