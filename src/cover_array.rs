@@ -794,6 +794,12 @@ impl CoverArray {
             );
         }
 
+        /* O DirectStorage nao reclama sozinho: pedido recusado vira fatia
+         * preta e silencio. Perguntar custa uma chamada por carga. */
+        if let Some((count, hr, file)) = storage.first_error() {
+            eprintln!("directstorage: {count} pedidos falharam, primeiro {hr:?} em {file}");
+        }
+
         // O recurso sai de comum para pronto para leitura, que é onde o envio
         // por quadro espera encontrá-lo daqui em diante.
         let allocator: ID3D12CommandAllocator =

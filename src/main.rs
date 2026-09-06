@@ -23,6 +23,7 @@ mod covers;
 mod dstorage;
 mod launch;
 mod input;
+mod installed;
 mod layout;
 mod library;
 mod reflex;
@@ -607,6 +608,19 @@ unsafe fn run() -> windows::core::Result<()> {
                 bench_covers(&dir);
                 return Ok(());
             }
+            "--instalados" => {
+                /* Lista o que a varredura encontrou. Serve para conferir
+                 * contra a maquina de verdade sem abrir a janela. */
+                let start = input::qpc();
+                let games = installed::scan();
+                let ms = input::ticks_to_ms(input::qpc() - start);
+                println!("{} jogos instalados, varridos em {ms:.1} ms
+", games.len());
+                for game in &games {
+                    println!("  {:<7} {}", game.app_id, game.name);
+                }
+                return Ok(());
+            }
             "--recomprimir" => {
                 recompress_cache(true);
                 return Ok(());
@@ -1164,7 +1178,41 @@ unsafe fn run() -> windows::core::Result<()> {
 
     /* ---------------- estado ---------------- */
     let theme = Theme::omakade_dark();
-    let mut lib = library::placeholder(library_size);
+
+    /* OS JOGOS INSTALADOS ENTRAM ANTES DO PRIMEIRO QUADRO, e não depois.
+     *
+     * A varredura custa três milissegundos para cinquenta e um jogos, porque é
+     * leitura de texto que o sistema já tem em cache. Isso cabe folgado na
+     * abertura, e pagar aqui é o que garante que a grade nasça CERTA — sem um
+     * quadro com a lista de exemplo, sem a lista trocando por baixo da pessoa,
+     * sem pop-in. Jogar isto numa thread economizaria três milissegundos e
+     * custaria exatamente o defeito que este programa promete não ter.
+     *
+     * A lista de exemplo continua existindo para quem não tem loja nenhuma
+     * instalada, e para `--games N`, que é como o custo por quadro é medido em
+     * bibliotecas que ninguém tem. */
+    let installed_start = input::qpc();
+    let installed = installed::scan();
+    let installed_ms = input::ticks_to_ms(input::qpc() - installed_start);
+
+    let mut lib = if installed.is_empty() {
+        library::placeholder(library_size)
+    } else {
+        let mut lib = library::Library::default();
+        for game in &installed {
+            let index = lib.push(&game.name, library::Source::Steam, 0, game.app_id as u64);
+            lib.set_cover_key(index, &game.cover_url);
+            lib.set_target(index, &game.target);
+        }
+        lib
+    };
+
+    if !installed.is_empty() {
+        println!(
+            "instalados                  {} jogos, varridos em {installed_ms:.1} ms",
+            installed.len()
+        );
+    }
 
     /* Distribui as capas do cache pela biblioteca de exemplo.
      *
@@ -1173,10 +1221,16 @@ unsafe fn run() -> windows::core::Result<()> {
      * comportamento final: é o que permite VER a grade com arte real e medir o
      * custo dela antes de a conta existir. Com a conta conectada, cada jogo
      * recebe a fatia da própria capa, pelo endereço dela. */
-    let mut assign_placeholder_covers = true;
+    /* A distribuicao circular so vale para a lista de exemplo. Com jogos
+     * instalados de verdade cada cartao tem a capa DELE, pelo endereco, e
+     * distribuir em circulo poria a arte de um jogo no cartao de outro. */
+    let mut assign_placeholder_covers = installed.is_empty();
     /* A fila dos icones precisa de uma varredura. Comeca verdadeiro para a
      * primeira ficha aberta encontrar o que ja estiver em cache. */
     let mut icons_dirty = true;
+    /* O mesmo para as capas: a primeira volta do laco tem que casar a arte ja
+     * residente com os cartoes, porque ela chegou antes de o laco existir. */
+    let mut covers_dirty = true;
 
     let mut ui = UiState::default();
     let mut order = lib.sorted_by_title();
@@ -1195,6 +1249,33 @@ unsafe fn run() -> windows::core::Result<()> {
     let catalogue = sources::Catalogue::open();
     let sources = sources::Service::start();
     let mut sources_version = 0u64;
+    /* A ARTE DOS JOGOS INSTALADOS VEM PRIMEIRO NA FILA, e a ordem aqui não é
+     * detalhe: é o que a pessoa está olhando.
+     *
+     * A fila do serviço é uma só. `LoadCached` começa baixando o catálogo
+     * inteiro da Steam — dez megabytes de JSON, com dois minutos de tolerância
+     * — e qualquer pedido atrás dele espera tudo isso. Foi exatamente o que
+     * aconteceu: a grade ficava com cinquenta e um nomes e nenhuma capa,
+     * esperando um índice que ela nem usa. Os jogos instalados já têm o appid,
+     * então não precisam de índice nenhum.
+     *
+     * A lista já está na grade — ela custou três milissegundos de disco — mas a
+     * capa vem da rede, e rede não cabe na abertura. A arte entra fatia por
+     * fatia, uma por quadro, sem a grade se mexer: o lugar de cada cartão já
+     * está definido pelo nome, que já chegou.
+     *
+     * DA SEGUNDA ABERTURA EM DIANTE NÃO HÁ REDE NENHUMA: o cache em disco
+     * responde antes do primeiro pixel, e é por isso que a grade abre com a
+     * arte inteira em vez de montá-la na frente da pessoa. */
+    if !installed.is_empty() {
+        let art: Vec<String> = installed
+            .iter()
+            .map(|game| game.cover_url.clone())
+            .filter(|url| !url.is_empty())
+            .collect();
+        sources.send(sources::Command::Covers(art));
+    }
+
     sources.send(sources::Command::LoadCached);
     ui.sources_path = catalogue.list_path().to_string_lossy().to_string();
     if open_settings {
@@ -1617,6 +1698,24 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(snapshot) = sources.poll(&mut sources_version) {
             ui.catalogue_status = snapshot.status.clone();
             ui.catalogue_working = snapshot.working;
+
+            /* ARTE NOVA NO DISCO PRECISA SER RELIDA, e este é o único gatilho
+             * que existe quando não há conta do Xbox conectada.
+             *
+             * O DEFEITO QUE ISTO CONSERTA: as capas dos jogos instalados
+             * baixavam, chegavam ao disco, e a grade continuava em degradê até
+             * a pessoa fechar e abrir de novo. O vetor de texturas só relia o
+             * diretório quando o retrato do XBOX mudava — e sem conta ligada
+             * ele nunca muda. A arte estava lá o tempo todo, do outro lado de
+             * uma varredura que ninguém pedia.
+             *
+             * O retrato das fontes muda a cada lote comprimido, que é
+             * exatamente quando há arte nova, então o gatilho cai no lugar
+             * certo sem custar uma ida ao disco por quadro. */
+            if cover_array.grow_to(&device, cover_cache.len() as u32)? {
+                println!("capas: vetor cresceu para {} fatias", cover_array.capacity());
+            }
+            cover_array.scan(&cover_cache);
             ui.sources = snapshot
                 .rows
                 .iter()
@@ -1811,7 +1910,19 @@ unsafe fn run() -> windows::core::Result<()> {
 
         /* As capas prontas sobem antes do desenho, no máximo quatro por quadro.
          * No caso comum a fila está vazia e isto é uma comparação. */
-        if cover_array.flush(&cmd_list) > 0 {
+        /* CASAR CAPA COM JOGO TAMBÉM QUANDO NADA CHEGOU NESTE QUADRO.
+         *
+         * O DEFEITO QUE ISTO CONSERTA, e ele era invisível de um jeito cruel: o
+         * casamento só rodava quando `flush` subia uma fatia nova. Só que na
+         * abertura a residência inteira é feita ANTES do laço, de uma vez, por
+         * DirectStorage — então `flush` devolve zero em todo quadro, o
+         * casamento nunca acontecia, e a grade abria com cinquenta e um nomes
+         * certos sobre cinquenta e um degradês. A arte estava na memória de
+         * vídeo o tempo todo; ninguém tinha dito a qual cartão ela pertencia.
+         *
+         * Uma vez no começo resolve, e o `||` mantém o caso de quem chega
+         * depois pela rede. */
+        if std::mem::take(&mut covers_dirty) | (cover_array.flush(&cmd_list) > 0) {
             /* Uma fatia nova mudou o mapa, então quem aponta para ela precisa
              * ser reapontado. Percorrer a biblioteca inteira aqui é aceitável
              * porque só acontece nos quadros em que uma capa chegou, e o custo

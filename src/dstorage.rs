@@ -120,7 +120,7 @@ const PRIORITY_NORMAL: i8 = 0;
 /// De onde vem: arquivo aberto pelo próprio DirectStorage.
 const SOURCE_FILE: u64 = 0;
 /// Para onde vai: uma região de textura, com a placa resolvendo o formato.
-const DESTINATION_TEXTURE_REGION: u64 = 3;
+const DESTINATION_TEXTURE_REGION: u64 = 2;
 /// Sem compressão: os blocos já estão em BC7, que a placa descomprime no
 /// hardware de amostragem. Pedir descompressão aqui seria descomprimir o que
 /// não está comprimido.
@@ -800,6 +800,52 @@ impl DirectStorage {
         }
     }
 
+    /// O que deu errado na fila, se deu.
+    ///
+    /// POR QUE ISTO PRECISA EXISTIR: o DirectStorage **não devolve erro pelo
+    /// retorno**. `EnqueueRequest` é `void`, `Submit` é `void`, e a cerca é
+    /// sinalizada mesmo quando os pedidos falharam. Um pedido recusado vira uma
+    /// fatia de textura que ninguém escreveu — preta — e o programa segue
+    /// achando que carregou tudo. Foi exatamente isso que aconteceu aqui: a
+    /// grade abriu com cinquenta e um cartões pretos e nenhuma linha de erro em
+    /// lugar nenhum.
+    ///
+    /// A falha fica guardada num registro que só sai se alguém pedir. Pedir
+    /// custa uma chamada por carga, e transforma "as capas sumiram" em uma
+    /// mensagem que diz qual arquivo e por quê.
+    pub fn first_error(&self) -> Option<(u32, HRESULT, String)> {
+        unsafe {
+            /* O registro é grande: um caminho de 260 caracteres largos, um nome
+             * de 64 bytes e um pedido inteiro. Dois kilobytes cobrem com folga,
+             * e é memória de uma chamada que só acontece depois de uma carga. */
+            let mut buffer = vec![0u8; 2048];
+            let vtbl = *(self.queue.0 as *mut *mut QueueVtbl);
+            ((*vtbl).retrieve_error_record)(self.queue.0, buffer.as_mut_ptr() as *mut c_void);
+
+            let count = u32::from_ne_bytes(buffer[0..4].try_into().ok()?);
+            if count == 0 {
+                return None;
+            }
+            /* O CODIGO ESTA NO OITO, e nao no quatro: `FirstFailure` comeca
+             * com um HRESULT mas a estrutura dela se alinha em oito por causa
+             * do pedido que ela carrega dentro, entao ha quatro bytes de
+             * preenchimento depois da contagem. Lendo no quatro sai zero
+             * sempre — um "erro sem erro", que e pior que nao ter lido. */
+            let hr = HRESULT(i32::from_ne_bytes(buffer[8..12].try_into().ok()?));
+
+            // A união começa alinhada em oito; o caminho é a primeira coisa
+            // dentro dela.
+            let name_at = 16usize;
+            let wide: Vec<u16> = buffer[name_at..]
+                .chunks_exact(2)
+                .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+                .take(260)
+                .take_while(|unit| *unit != 0)
+                .collect();
+            Some((count, hr, String::from_utf16_lossy(&wide)))
+        }
+    }
+
     /// Manda a fila para o hardware e pede um sinal quando tudo terminar.
     pub fn submit_and_signal(&self, fence: &ID3D12Fence, value: u64) {
         unsafe {
@@ -912,7 +958,8 @@ mod tests {
         // Compressao nenhuma e zero no primeiro campo; origem em arquivo e
         // zero e destino "regiao de textura" e tres, deslocado de um bit, no
         // segundo. Os DOIS campos existem, e junta-los foi o erro anterior.
+        // DOIS e nao tres: tres e MULTIPLE_SUBRESOURCES. Ver a constante.
         assert_eq!(options.compression, 0);
-        assert_eq!(options.routing, 3 << 1);
+        assert_eq!(options.routing, 2 << 1);
     }
 }

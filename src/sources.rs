@@ -248,6 +248,13 @@ pub enum Command {
     RefreshAll,
     /// Só lê o que já está em disco. É o que roda na abertura.
     LoadCached,
+    /// Baixa a arte destes endereços.
+    ///
+    /// POR QUE PELO SERVIÇO DE FONTES e não por um caminho próprio: ele já tem
+    /// a thread, o runtime e o cache montados, e a arte dos jogos instalados
+    /// vem do mesmo lugar e no mesmo formato da arte do catálogo. Um segundo
+    /// caminho seria uma segunda thread de rede fazendo a mesma coisa.
+    Covers(Vec<String>),
 }
 
 struct Shared {
@@ -312,6 +319,9 @@ impl Service {
                                 ensure_steam(&worker, &catalogue, &mut steam).await;
                                 publish_cached(&worker, &catalogue, steam.as_ref());
                                 fetch_catalogue_covers(&worker, &catalogue).await;
+                            }
+                            Command::Covers(urls) => {
+                                fetch_named_covers(&worker, &catalogue, &urls).await;
                             }
                             Command::Add(url) => {
                                 match catalogue.add_url(&url) {
@@ -686,6 +696,44 @@ async fn fetch_catalogue_covers(shared: &std::sync::Arc<Shared>, catalogue: &Cat
         move |done, total| {
             progress
                 .publish(move |s| s.status = format!("capas do catalogo {done} de {total}"));
+        },
+    )
+    .await;
+
+    shared.publish(|s| {
+        s.working = false;
+        s.status.clear();
+    });
+}
+
+/// Baixa a arte de uma lista de endereços, no cache das capas.
+///
+/// A PASTA É A DAS CAPAS, e não a do catálogo: os jogos instalados aparecem na
+/// mesma grade que os do Xbox, e o vetor de texturas que a grade lê é um só.
+/// Guardar noutro lugar seria ter a arte no disco e a grade sem ela.
+async fn fetch_named_covers(
+    shared: &std::sync::Arc<Shared>,
+    _catalogue: &Catalogue,
+    urls: &[String],
+) {
+    let pending: Vec<String> = urls.iter().filter(|url| !url.is_empty()).cloned().collect();
+    if pending.is_empty() {
+        return;
+    }
+
+    shared.publish(|s| s.working = true);
+
+    let cache = crate::covers::Cache::open();
+    let root = cache.root().to_path_buf();
+    let progress = shared.clone();
+
+    crate::covers::fetch_and_store(
+        &pending,
+        root,
+        crate::covers::COVER_WIDTH,
+        crate::covers::COVER_HEIGHT,
+        move |done, total| {
+            progress.publish(move |s| s.status = format!("capas {done} de {total}"));
         },
     )
     .await;
