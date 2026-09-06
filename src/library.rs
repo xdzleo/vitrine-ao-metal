@@ -1,0 +1,256 @@
+//! A biblioteca de jogos, em arrays paralelos.
+//!
+//! POR QUE NÃO UM VETOR DE STRUCTS: montar a tela lê, para cada cartão visível,
+//! o título, o subtítulo e as horas — e ignora o resto. Num vetor de structs,
+//! cada cartão traz para o cache o registro inteiro, incluindo os campos que
+//! não serão lidos. Em arrays paralelos, uma linha de cache de títulos é só
+//! título, e cabem dezenas dela. Com centenas de cartões por tela, é a
+//! diferença entre percorrer a biblioteca inteira uma vez ou várias.
+//!
+//! O texto é o caso chato: `String` é ponteiro, e um array de ponteiros
+//! devolve o problema pelo outro lado. Por isso os nomes vivem num único
+//! `String` corrido e o array guarda só o intervalo de bytes de cada um —
+//! um `u32` de início e um de fim. Percorrer é sequencial de novo.
+
+use std::ops::Range;
+
+/// De onde o título veio. O Omakade mostra isso no subtítulo do cartão.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Xbox,
+    Steam,
+    Local,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Xbox => "Xbox",
+            Source::Steam => "Steam",
+            Source::Local => "Local",
+        }
+    }
+}
+
+/// O estado de conclusão que o Omakade mostra na pílula do canto da capa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion {
+    None,
+    Backlog,
+    Playing,
+    Completed,
+    Abandoned,
+}
+
+impl Completion {
+    pub fn label(self) -> &'static str {
+        match self {
+            Completion::None => "",
+            Completion::Backlog => "BACKLOG",
+            Completion::Playing => "PLAYING",
+            Completion::Completed => "COMPLETED",
+            Completion::Abandoned => "ABANDONED",
+        }
+    }
+}
+
+/// Arrays paralelos: o índice `i` é o mesmo jogo em todos eles.
+#[derive(Default)]
+pub struct Library {
+    /// Todos os nomes concatenados. Nunca é lido inteiro; serve de lastro para
+    /// os intervalos abaixo.
+    names: String,
+    title_span: Vec<(u32, u32)>,
+
+    pub source: Vec<Source>,
+    pub minutes: Vec<u32>,
+    pub favorite: Vec<bool>,
+    pub completion: Vec<Completion>,
+    /// Conquistas desbloqueadas e totais. Zero em ambos quando o título não
+    /// tem conquistas conhecidas — o cartão então não desenha a barra.
+    pub unlocked: Vec<u16>,
+    pub total: Vec<u16>,
+    /// `titleId` do Xbox, quando existe. É a chave de tudo do lado do Xbox:
+    /// conquistas, presença e estatísticas.
+    pub title_id: Vec<u64>,
+}
+
+impl Library {
+    pub fn len(&self) -> usize {
+        self.title_span.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.title_span.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.names.clear();
+        self.title_span.clear();
+        self.source.clear();
+        self.minutes.clear();
+        self.favorite.clear();
+        self.completion.clear();
+        self.unlocked.clear();
+        self.total.clear();
+        self.title_id.clear();
+    }
+
+    pub fn push(&mut self, title: &str, source: Source, minutes: u32, title_id: u64) -> usize {
+        let start = self.names.len() as u32;
+        self.names.push_str(title);
+        let end = self.names.len() as u32;
+
+        self.title_span.push((start, end));
+        self.source.push(source);
+        self.minutes.push(minutes);
+        self.favorite.push(false);
+        self.completion.push(Completion::None);
+        self.unlocked.push(0);
+        self.total.push(0);
+        self.title_id.push(title_id);
+
+        self.title_span.len() - 1
+    }
+
+    pub fn title(&self, index: usize) -> &str {
+        let (start, end) = self.title_span[index];
+        &self.names[start as usize..end as usize]
+    }
+
+    pub fn hours(&self, index: usize) -> u32 {
+        self.minutes[index] / 60
+    }
+
+    /// Percentual de conquistas, que é o que a barrinha do cartão mostra.
+    pub fn progress(&self, index: usize) -> f32 {
+        let total = self.total[index];
+        if total == 0 {
+            return 0.0;
+        }
+        self.unlocked[index] as f32 / total as f32
+    }
+
+    /// Ordem alfabética por título, que é o `SORT: TITLE` padrão do Omakade.
+    /// Devolve os índices em vez de reordenar os arrays: reordenar invalidaria
+    /// qualquer coisa que aponte para uma posição, e a ordem é só de exibição.
+    pub fn sorted_by_title(&self) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..self.len() as u32).collect();
+        order.sort_by(|&a, &b| {
+            self.title(a as usize)
+                .to_ascii_lowercase()
+                .cmp(&self.title(b as usize).to_ascii_lowercase())
+        });
+        order
+    }
+
+    /// Índices que sobrevivem ao texto da busca e ao modo atual.
+    pub fn filtered(&self, order: &[u32], query: &str, mode: Mode) -> Vec<u32> {
+        let needle = query.trim().to_ascii_lowercase();
+        order
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let i = i as usize;
+                let by_mode = match mode {
+                    Mode::All => true,
+                    Mode::Favorites => self.favorite[i],
+                    Mode::Recent => self.minutes[i] > 0,
+                };
+                let by_text = needle.is_empty()
+                    || self.title(i).to_ascii_lowercase().contains(&needle);
+                by_mode && by_text
+            })
+            .collect()
+    }
+
+    pub fn names_bytes(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn span(&self, index: usize) -> Range<usize> {
+        let (start, end) = self.title_span[index];
+        start as usize..end as usize
+    }
+}
+
+/// As abas do cabeçalho: ALL, FAVORITES, RECENT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    All,
+    Favorites,
+    Recent,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::All, Mode::Favorites, Mode::Recent];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::All => "ALL",
+            Mode::Favorites => "FAVORITES",
+            Mode::Recent => "RECENT",
+        }
+    }
+}
+
+/// Uma biblioteca de exemplo, para a interface ter o que desenhar antes de a
+/// conta do Xbox estar conectada.
+///
+/// Ela não é enfeite: sem uma biblioteca densa não dá para medir o custo real
+/// de montar a tela, e medir sem carga é medir nada. Os números de tempo e de
+/// conquistas variam de propósito, para que cada cartão exercite um caminho
+/// diferente do desenho (com pílula, sem pílula, favorito, barra cheia, vazia).
+pub fn placeholder(count: usize) -> Library {
+    const TITLES: [&str; 24] = [
+        "Absolum",
+        "Achilles: Legends Untold",
+        "Achilles: Survivor",
+        "ARMORED CORE VI FIRES OF RUBICON",
+        "BattleBit Remastered",
+        "BioShock Infinite",
+        "Black Mesa",
+        "Cave Story+",
+        "Conquest Dark",
+        "Cuphead",
+        "Cyberpunk 2077",
+        "DARK SOULS III",
+        "Disco Elysium",
+        "ELDEN RING",
+        "Escape from Duckov",
+        "FINAL FANTASY VII REBIRTH",
+        "Geometry Dash",
+        "Hades",
+        "Halo Infinite",
+        "Hi-Fi RUSH",
+        "Forza Horizon 5",
+        "Sea of Thieves",
+        "Gears 5",
+        "Ori and the Will of the Wisps",
+    ];
+
+    let mut library = Library::default();
+    for i in 0..count {
+        let base = TITLES[i % TITLES.len()];
+        let title = if i < TITLES.len() {
+            base.to_string()
+        } else {
+            format!("{base} {}", i / TITLES.len() + 1)
+        };
+
+        let source = if i % 3 == 0 { Source::Xbox } else { Source::Steam };
+        let index = library.push(&title, source, (i as u32 * 37 % 9000) + 30, 0);
+
+        library.favorite[index] = i % 11 == 0;
+        library.completion[index] = match i % 7 {
+            0 => Completion::Playing,
+            1 => Completion::Completed,
+            2 => Completion::Backlog,
+            _ => Completion::None,
+        };
+        let total = ((i * 13) % 50 + 12) as u16;
+        library.total[index] = total;
+        library.unlocked[index] = (total as usize * (i % 10) / 9) as u16;
+    }
+    library
+}

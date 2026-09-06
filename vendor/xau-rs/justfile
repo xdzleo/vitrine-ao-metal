@@ -1,0 +1,54 @@
+# xau-rs justfile — build recipes that handle the Windows "Access denied"
+# build errors caused by a running xau-gui.exe holding the .exe lock.
+#
+# Install `just` (https://github.com/casey/just) then run `just <recipe>`.
+# Without `just`, the equivalent .cmd scripts live next to this file
+# (see `scripts/build-gui.cmd`).
+
+set windows-shell := ["cmd.exe", "/C"]
+
+# Default — list recipes.
+default:
+    @just --list
+
+# Kill any running xau-gui.exe (hold the EXE lock) and rebuild it.
+# Use this instead of `cargo build -p xau-gui` directly.
+build-gui:
+    -@taskkill /F /IM xau-gui.exe 2>nul & exit 0
+    cargo build --release -p xau-gui
+
+# Build the CLI.
+build-cli:
+    cargo build --release -p xau-cli
+
+# Build everything (kills any running GUI first).
+build-all:
+    -@taskkill /F /IM xau-gui.exe 2>nul & exit 0
+    cargo build --release --workspace
+
+# Run all library + integration tests.
+test:
+    cargo test --release --workspace --lib
+    cargo test --release --test bulk_scan_real_client
+
+# Clippy with workspace lints — run BEFORE committing.
+lint:
+    cargo clippy --release --workspace --all-targets
+
+# Auto-apply the clippy fixes that can be made automatically.
+# Run before a big edit session to start from a clean baseline.
+clippy-fix:
+    cargo clippy --release --workspace --all-targets --fix --allow-dirty
+
+# Run the GUI in release mode (after a fresh build-gui).
+run-gui: build-gui
+    target/release/xau-gui.exe
+
+# Run the CLI with arbitrary args. Usage:
+#     just cli profile --xuid=...
+cli *args: build-cli
+    target/release/xau.exe {{ args }}
+
+# Full pre-commit check — everything must pass.
+ready: clippy-fix lint test
+    @echo "All checks passed. Safe to commit."

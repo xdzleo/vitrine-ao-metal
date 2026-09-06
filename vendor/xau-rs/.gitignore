@@ -1,0 +1,44 @@
+# ============================================================================
+# xau-rs .gitignore
+# ============================================================================
+
+# ---- Rust build artifacts ----
+target/
+Cargo.lock.bak
+*.rs.bk
+
+# ---- Generated plans (can be tens of MB) ----
+# Users save plans via CLI / GUI — don't commit personal data.
+*-plan.json
+*-plan.json.tmp
+riffai-final*.json
+riffai-final*.log
+siegfriedx-plan.json
+
+# ---- Scan + replay logs ----
+*-scan.log
+real_scan.log
+replay-errors.jsonl
+unlock-safety-skipped.jsonl
+*.log
+
+# ---- GUI / dev artifacts ----
+dist/
+*.exe.old
+.vscode/
+.idea/
+
+# ---- OS scratch ----
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Editor swap files ----
+*~
+*.swp
+*.swo
+
+# ---- Local config overrides ----
+.env
+.env.local
+settings.local.json

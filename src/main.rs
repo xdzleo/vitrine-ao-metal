@@ -1,0 +1,1229 @@
+//! Vitrine — uma biblioteca de jogos que desenha direto na placa de vídeo.
+//!
+//! Não há navegador, motor de jogo nem camada de interface de propósito geral
+//! entre o estado e o pixel. O caminho inteiro é: ler a entrada, montar uma
+//! lista de retângulos, mandar uma chamada de desenho, apresentar.
+//!
+//! POR QUE ISSO IMPORTA: a interface de referência levava centenas de
+//! milissegundos para montar uma grade de quinhentas capas, porque cada capa
+//! era uma dúzia de elementos de documento com estilo, layout e composição
+//! próprios. Aqui a mesma grade é um vetor de estruturas de 80 bytes e uma
+//! chamada `DrawInstanced`. O custo de montar deixou de depender do tamanho da
+//! biblioteca e passou a depender só do tamanho da janela — porque só o que
+//! está na janela vira retângulo.
+//!
+//! A cadeia de troca é `FLIP_DISCARD` com objeto de espera e latência máxima
+//! de um quadro. Sem isso, a CPU corre à frente da placa e enfileira quadros
+//! que só aparecem depois — atraso que nenhuma otimização de desenho remove.
+
+mod arena;
+mod input;
+mod layout;
+mod library;
+mod text;
+mod theme;
+mod xbox;
+
+use std::cell::RefCell;
+use std::mem::{size_of, transmute};
+use std::time::Instant;
+
+use windows::core::{Interface, PCSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{WaitForSingleObjectEx, INFINITE};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use layout::{Focus, Fonts, Quad, UiState};
+use text::{FontKey, Weight};
+use theme::Theme;
+
+/// Dois quadros em voo: o bastante para a placa não ficar ociosa, o mínimo
+/// para a fila não crescer.
+const FRAME_COUNT: u32 = 2;
+/// Teto de retângulos por quadro. Só o que está na janela é desenhado, então
+/// isto depende do tamanho da tela e não do tamanho da biblioteca.
+const MAX_QUADS: usize = 16384;
+/// Reserva da memória do quadro. O pico real é impresso na saída.
+const ARENA_BYTES: usize = 8 * 1024 * 1024;
+/// Biblioteca de exemplo enquanto a conta do Xbox não está conectada.
+const PLACEHOLDER_GAMES: usize = 547;
+
+/// O que a janela coletou desde o quadro anterior. O laço lê e zera.
+#[derive(Default)]
+struct Pending {
+    left: u32,
+    right: u32,
+    up: u32,
+    down: u32,
+    accept: bool,
+    back: bool,
+    wheel: f32,
+    quit: bool,
+    typed: String,
+    backspace: u32,
+    toggle_search: bool,
+    connect: bool,
+}
+
+thread_local! {
+    static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
+}
+
+const SHADER: &str = r#"
+cbuffer Frame : register(b0) { float2 viewport; float2 unused; };
+
+Texture2D<float> atlas : register(t0);
+SamplerState atlas_sampler : register(s0);
+
+struct VSIn {
+    uint vid : SV_VertexID;
+    float4 rect : RECT;
+    float4 fill : FILL;
+    float4 border : BORDER;
+    float4 params : PARAMS;
+    float4 uv : UV;
+};
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float4 fill : FILL;
+    float4 border : BORDER;
+    float4 params : PARAMS;
+    float2 local : LOCAL;
+    float2 half_size : HALFSIZE;
+    float2 uv : TEXCOORD0;
+    float2 t : T;
+};
+
+VSOut vs(VSIn input) {
+    // Um quadrilátero replicado por instância. Nenhuma geometria é
+    // reconstruída entre quadros: o que muda é o vetor de instâncias.
+    float2 corners[6] = {
+        float2(0,0), float2(1,0), float2(0,1),
+        float2(0,1), float2(1,0), float2(1,1)
+    };
+    float2 c = corners[input.vid];
+    float2 px = input.rect.xy + c * input.rect.zw;
+
+    VSOut o;
+    o.pos = float4(px.x / viewport.x * 2.0 - 1.0, 1.0 - px.y / viewport.y * 2.0, 0, 1);
+    o.fill = input.fill;
+    o.border = input.border;
+    o.params = input.params;
+    o.half_size = input.rect.zw * 0.5;
+    o.local = (c - 0.5) * input.rect.zw;
+    o.uv = lerp(input.uv.xy, input.uv.zw, c);
+    o.t = c;
+    return o;
+}
+
+// Distância assinada até a borda de um retângulo de cantos arredondados.
+// Resolver o canto assim é exato em qualquer escala e não custa camada
+// nenhuma — é a mesma conta para um cartão de 300px e para uma pílula de 25.
+float sd_round_box(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float4 ps(VSOut i) : SV_TARGET {
+    float mode = i.params.z;
+
+    // Glifo: a cobertura vem do atlas, a cor vem do preenchimento.
+    if (mode > 0.5 && mode < 1.5) {
+        float coverage = atlas.Sample(atlas_sampler, i.uv);
+        float a = coverage * i.fill.a;
+        return float4(i.fill.rgb * a, a);
+    }
+
+    float radius = min(i.params.x, min(i.half_size.x, i.half_size.y));
+    float d = sd_round_box(i.local, i.half_size, radius);
+    // Meio pixel de cada lado da borda: suavização sem passo extra.
+    float aa = saturate(0.5 - d);
+    if (aa <= 0.0) {
+        return float4(0, 0, 0, 0);
+    }
+
+    float4 col;
+    if (mode > 1.5 && mode < 2.5) {
+        col = float4(i.fill.rgb, i.fill.a * i.t.y);   // degradê vertical
+    } else if (mode > 2.5) {
+        col = float4(lerp(i.fill.rgb, i.border.rgb, i.t.x), i.fill.a);
+    } else {
+        col = i.fill;
+    }
+
+    float border_width = i.params.y;
+    if (border_width > 0.0) {
+        float edge = saturate(0.5 + d + border_width);
+        col.rgb = lerp(col.rgb, i.border.rgb, edge * i.border.a);
+        col.a = max(col.a, i.border.a * edge);
+    }
+
+    float a = col.a * aa;
+    return float4(col.rgb * a, a);
+}
+"#;
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            PENDING.with(|pending| {
+                let mut p = pending.borrow_mut();
+                match VIRTUAL_KEY(w.0 as u16) {
+                    VK_LEFT => p.left += 1,
+                    VK_RIGHT => p.right += 1,
+                    VK_UP => p.up += 1,
+                    VK_DOWN => p.down += 1,
+                    VK_RETURN => p.accept = true,
+                    VK_ESCAPE => p.back = true,
+                    VK_BACK => p.backspace += 1,
+                    VK_F2 => p.toggle_search = true,
+                    VK_F5 => p.connect = true,
+                    _ => {}
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            PENDING.with(|pending| {
+                let mut p = pending.borrow_mut();
+                if let Some(ch) = char::from_u32(w.0 as u32) {
+                    // Controle não é texto: enter, esc e apagar já foram
+                    // tratados como tecla, e deixá-los entrar aqui escreveria
+                    // caracteres invisíveis no campo de busca.
+                    if !ch.is_control() {
+                        p.typed.push(ch);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            PENDING.with(|pending| {
+                let delta = ((w.0 >> 16) as i16) as f32 / 120.0;
+                pending.borrow_mut().wheel += delta;
+            });
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            PENDING.with(|pending| pending.borrow_mut().quit = true);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+fn compile(entry: &str, target: &str) -> Vec<u8> {
+    unsafe {
+        let mut blob = None;
+        let mut errors = None;
+        let hr = D3DCompile(
+            SHADER.as_ptr() as *const _,
+            SHADER.len(),
+            None,
+            None,
+            None,
+            PCSTR(format!("{entry}\0").as_ptr()),
+            PCSTR(format!("{target}\0").as_ptr()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut blob,
+            Some(&mut errors),
+        );
+
+        if hr.is_err() {
+            if let Some(e) = errors {
+                let msg =
+                    std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize());
+                panic!("shader {entry}: {}", String::from_utf8_lossy(msg));
+            }
+            panic!("shader {entry} falhou: {hr:?}");
+        }
+
+        let blob = blob.unwrap();
+        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+            .to_vec()
+    }
+}
+
+fn main() -> windows::core::Result<()> {
+    unsafe { run() }
+}
+
+unsafe fn run() -> windows::core::Result<()> {
+    /* `--frames N` fecha sozinho depois de N quadros e `--shot arquivo.bmp`
+     * grava o último deles em disco. Existem para conferir aparência e custo
+     * sem ninguém precisar estar na frente da tela — a janela é sem borda e do
+     * tamanho do monitor, então abrir para "dar uma olhada" toma a máquina. */
+    let mut frame_limit: Option<u64> = None;
+    let mut shot: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
+            "--shot" => shot = args.next(),
+            other => eprintln!("argumento ignorado: {other}"),
+        }
+    }
+    if shot.is_some() && frame_limit.is_none() {
+        frame_limit = Some(2);
+    }
+
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    let width = GetSystemMetrics(SM_CXSCREEN);
+    let height = GetSystemMetrics(SM_CYSCREEN);
+
+    /* ---------------- janela ---------------- */
+    let instance = GetModuleHandleW(None)?;
+    let class_name = windows::core::w!("vitrine");
+
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wndproc),
+        hInstance: instance.into(),
+        lpszClassName: class_name,
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        ..Default::default()
+    };
+    RegisterClassExW(&wc);
+
+    // Sem borda e do tamanho do monitor: é o requisito para o Windows promover
+    // a janela a Independent Flip e entregar o quadro direto ao controlador de
+    // vídeo, sem passar pelo compositor da área de trabalho.
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        class_name,
+        windows::core::w!("Vitrine"),
+        WS_POPUP | WS_VISIBLE,
+        0,
+        0,
+        width,
+        height,
+        None,
+        None,
+        instance,
+        None,
+    )?;
+
+    /* ---------------- fontes ---------------- */
+    let atlas_start = Instant::now();
+    let card_width = card_width_for(width as f32);
+    let cover_px = (card_width * 0.078).max(12.0).round() as u32;
+
+    let keys = [
+        FontKey::new(15, Weight::Bold),      // marca
+        FontKey::new(8, Weight::Normal),     // tema, legenda do controle
+        FontKey::new(8, Weight::Bold),       // pílula de estado
+        FontKey::new(9, Weight::Normal),     // contagens
+        FontKey::new(9, Weight::DemiBold),   // "SYNCING"
+        FontKey::new(10, Weight::Normal),    // subtítulo do cartão
+        FontKey::new(11, Weight::Medium),    // botões e busca
+        FontKey::new(11, Weight::DemiBold),  // botão selecionado
+        FontKey::new(13, Weight::DemiBold),  // título do cartão
+        FontKey::new(cover_px, Weight::Bold),// título sobre a capa
+        FontKey::new(16, Weight::DemiBold),  // estado vazio
+        FontKey::new(11, Weight::Normal),    // estado vazio
+        FontKey::new(42, Weight::Light),     // marca do estado vazio
+    ];
+    let fonts = Fonts {
+        brand: 0,
+        micro: 1,
+        micro_bold: 2,
+        tiny: 3,
+        tiny_bold: 4,
+        sub: 5,
+        chip: 6,
+        chip_bold: 7,
+        card: 8,
+        cover: 9,
+        empty_title: 10,
+        empty_body: 11,
+        empty_mark: 12,
+    };
+    // "monospace" no Omakade; no Windows o equivalente instalado é o Consolas.
+    let atlas = text::build(&["Consolas", "Cascadia Mono", "Courier New"], &keys)?;
+    let atlas_ms = atlas_start.elapsed().as_secs_f64() * 1000.0;
+
+    /* ---------------- dispositivo ---------------- */
+    let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+    let adapter: IDXGIAdapter1 =
+        factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+
+    let mut device: Option<ID3D12Device> = None;
+    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+    let device = device.unwrap();
+
+    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+        Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+        NodeMask: 0,
+    })?;
+
+    let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
+        BufferCount: FRAME_COUNT,
+        Width: width as u32,
+        Height: height as u32,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+        ..Default::default()
+    };
+
+    let swap_chain: IDXGISwapChain3 = factory
+        .CreateSwapChainForHwnd(&queue, hwnd, &swap_desc, None, None)?
+        .cast()?;
+    swap_chain.SetMaximumFrameLatency(1)?;
+    let waitable: HANDLE = swap_chain.GetFrameLatencyWaitableObject();
+
+    let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        NumDescriptors: FRAME_COUNT,
+        ..Default::default()
+    })?;
+    let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+    let rtv_start = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+
+    let mut targets: Vec<ID3D12Resource> = Vec::new();
+    for i in 0..FRAME_COUNT {
+        let buffer: ID3D12Resource = swap_chain.GetBuffer(i)?;
+        device.CreateRenderTargetView(
+            &buffer,
+            None,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: rtv_start.ptr + i as usize * rtv_size,
+            },
+        );
+        targets.push(buffer);
+    }
+
+    // Buffer de leitura de volta, só quando há captura pedida.
+    let shot_pitch = (width as usize * 4 + 255) & !255;
+    let readback = create_readback_buffer(&device, (shot_pitch * height as usize) as u64)?;
+
+    /* ---------------- atlas na memória de vídeo ---------------- */
+    let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: 1,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        ..Default::default()
+    })?;
+
+    let mut atlas_texture: Option<ID3D12Resource> = None;
+    device.CreateCommittedResource(
+        &D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        D3D12_HEAP_FLAG_NONE,
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: atlas.side as u64,
+            Height: atlas.side,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        },
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        None,
+        &mut atlas_texture,
+    )?;
+    let atlas_texture = atlas_texture.unwrap();
+
+    device.CreateShaderResourceView(
+        &atlas_texture,
+        Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        }),
+        srv_heap.GetCPUDescriptorHandleForHeapStart(),
+    );
+
+    // A cópia para a memória de vídeo passa por um buffer intermediário com o
+    // passo de linha alinhado em 256 bytes, que é o que o DirectX exige.
+    let row_pitch = (atlas.side as usize + 255) & !255;
+    let upload_bytes = row_pitch * atlas.side as usize;
+    let atlas_upload = create_upload_buffer(&device, upload_bytes as u64)?;
+
+    let mut mapped = std::ptr::null_mut();
+    atlas_upload.Map(0, None, Some(&mut mapped))?;
+    for row in 0..atlas.side as usize {
+        std::ptr::copy_nonoverlapping(
+            atlas.coverage.as_ptr().add(row * atlas.side as usize),
+            (mapped as *mut u8).add(row * row_pitch),
+            atlas.side as usize,
+        );
+    }
+    atlas_upload.Unmap(0, None);
+
+    /* ---------------- raiz e pipeline ---------------- */
+    let srv_range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+
+    let root_params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &srv_range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+    ];
+
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        ..Default::default()
+    };
+
+    let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: root_params.len() as u32,
+        pParameters: root_params.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    };
+
+    let mut root_blob = None;
+    D3D12SerializeRootSignature(
+        &root_desc,
+        D3D_ROOT_SIGNATURE_VERSION_1,
+        &mut root_blob,
+        None,
+    )?;
+    let root_blob = root_blob.unwrap();
+    let root_signature: ID3D12RootSignature = device.CreateRootSignature(
+        0,
+        std::slice::from_raw_parts(
+            root_blob.GetBufferPointer() as *const u8,
+            root_blob.GetBufferSize(),
+        ),
+    )?;
+
+    let vs = compile("vs", "vs_5_1");
+    let ps = compile("ps", "ps_5_1");
+
+    let names: [&[u8]; 5] = [b"RECT\0", b"FILL\0", b"BORDER\0", b"PARAMS\0", b"UV\0"];
+    let input_layout: Vec<D3D12_INPUT_ELEMENT_DESC> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(name.as_ptr()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: (i * 16) as u32,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+            InstanceDataStepRate: 1,
+        })
+        .collect();
+
+    let mut blend = D3D12_BLEND_DESC::default();
+    // Mistura pré-multiplicada: o shader já devolve a cor multiplicada pelo
+    // alfa, então a origem entra com peso um. É o que faz o degradê e o texto
+    // sobre a capa não ganharem franja escura na borda.
+    blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D12_BLEND_ONE,
+        DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        ..Default::default()
+    };
+
+    let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: borrow_root(&root_signature),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vs.as_ptr() as *const _,
+            BytecodeLength: vs.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ps.as_ptr() as *const _,
+            BytecodeLength: ps.len(),
+        },
+        BlendState: blend,
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            ..Default::default()
+        },
+        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: input_layout.as_ptr(),
+            NumElements: input_layout.len() as u32,
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso_desc)?;
+
+    /* ---------------- buffers de instância ---------------- */
+    let quad_bytes = size_of::<Quad>();
+    let region_bytes = MAX_QUADS * quad_bytes;
+    let instance_buffer = create_upload_buffer(&device, (region_bytes * FRAME_COUNT as usize) as u64)?;
+
+    // Mapeado uma vez e nunca desmapeado: mapear por quadro é uma ida ao
+    // driver que não devolve nada em troca.
+    let mut instance_ptr = std::ptr::null_mut();
+    instance_buffer.Map(0, None, Some(&mut instance_ptr))?;
+    let instance_ptr = instance_ptr as *mut u8;
+    let instance_base = instance_buffer.GetGPUVirtualAddress();
+
+    /* ---------------- comandos ---------------- */
+    let allocators: Vec<ID3D12CommandAllocator> = (0..FRAME_COUNT)
+        .map(|_| device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT))
+        .collect::<windows::core::Result<_>>()?;
+
+    let cmd_list: ID3D12GraphicsCommandList =
+        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocators[0], None)?;
+
+    // O atlas sobe uma vez, antes do primeiro quadro.
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: 0,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT_R8_UNORM,
+            Width: atlas.side,
+            Height: atlas.side,
+            Depth: 1,
+            RowPitch: row_pitch as u32,
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(atlas_upload.clone().into())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: footprint,
+        },
+    };
+    let destination = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(atlas_texture.clone().into())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    cmd_list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+    footprint.Offset = 0; // silencia o aviso de campo não lido depois da cópia
+    cmd_list.ResourceBarrier(&[barrier(
+        &atlas_texture,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    )]);
+    cmd_list.Close()?;
+    queue.ExecuteCommandLists(&[Some(cmd_list.cast::<ID3D12CommandList>()?)]);
+
+    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+    let fence_event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+    let mut fence_value = 1u64;
+
+    queue.Signal(&fence, fence_value)?;
+    fence.SetEventOnCompletion(fence_value, fence_event)?;
+    WaitForSingleObjectEx(fence_event, INFINITE, false);
+    fence_value += 1;
+
+    let viewport = D3D12_VIEWPORT {
+        Width: width as f32,
+        Height: height as f32,
+        MaxDepth: 1.0,
+        ..Default::default()
+    };
+    let scissor = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+
+    /* ---------------- estado ---------------- */
+    let theme = Theme::omakade_dark();
+    let mut lib = library::placeholder(PLACEHOLDER_GAMES);
+    let mut ui = UiState::default();
+    let mut order = lib.sorted_by_title();
+    let mut visible = lib.filtered(&order, &ui.query, ui.mode);
+
+    let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
+    let events = input::EventQueue::new();
+    let input_thread = input::spawn(events.clone());
+
+    let service = xbox::Service::start();
+    let mut xbox_version = 0u64;
+
+    let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
+    let mut frame_intervals: Vec<f64> = Vec::with_capacity(4096);
+    let mut peak_quads = 0usize;
+    let mut last_present = Instant::now();
+    let mut msg = MSG::default();
+    let mut running = true;
+    let mut frame = 0u64;
+
+    println!("vitrine — {width}x{height}, atlas em {atlas_ms:.1} ms");
+    println!("setas navegam · enter abre · F2 busca · F5 conecta o Xbox · esc sai");
+
+    while running {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                running = false;
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if !running {
+            break;
+        }
+
+        // Espera a vez ANTES de gravar: é isto que impede a fila de crescer e
+        // é de onde vem a latência baixa de apresentação.
+        WaitForSingleObjectEx(waitable, INFINITE, false);
+        let cpu_start = Instant::now();
+
+        // A memória do quadro anterior volta inteira ao custo de uma atribuição.
+        arena.reset();
+
+        // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
+        // próximo — daí a leitura acontecer antes de qualquer decisão.
+        let pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        while events.pop().is_some() {}
+
+        if pending.quit {
+            running = false;
+        }
+
+        let grid = layout::grid_of(width as f32, height as f32, visible.len());
+        apply_input(&pending, &mut ui, &mut lib, &visible, &grid, &mut running);
+
+        if pending.connect {
+            ui.connecting = true;
+            service.send(xbox::Command::Connect);
+        }
+
+        // Rebuild só quando o filtro mudou de verdade.
+        if pending.typed.len() > 0 || pending.backspace > 0 || pending.accept {
+            visible = lib.filtered(&order, &ui.query, ui.mode);
+            ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+        }
+
+        if let Some(snapshot) = service.poll(&mut xbox_version) {
+            ui.gamertag = snapshot.gamertag.clone();
+            ui.connecting = snapshot.connecting;
+            ui.status = snapshot.status.clone();
+            if !snapshot.games.is_empty() {
+                lib.clear();
+                for game in &snapshot.games {
+                    let index = lib.push(
+                        &game.name,
+                        library::Source::Xbox,
+                        game.minutes,
+                        game.title_id,
+                    );
+                    lib.unlocked[index] = game.unlocked;
+                    lib.total[index] = game.total;
+                }
+                order = lib.sorted_by_title();
+                visible = lib.filtered(&order, &ui.query, ui.mode);
+                ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+            }
+        }
+
+        let quads = layout::build(
+            &arena,
+            MAX_QUADS,
+            &theme,
+            &atlas,
+            &fonts,
+            &lib,
+            &visible,
+            &ui,
+            width as f32,
+            height as f32,
+        )
+        .expect("a arena não coube o quadro");
+        peak_quads = peak_quads.max(quads.len());
+
+        let index = swap_chain.GetCurrentBackBufferIndex() as usize;
+        let region = index * region_bytes;
+        std::ptr::copy_nonoverlapping(
+            quads.as_slice().as_ptr() as *const u8,
+            instance_ptr.add(region),
+            quads.len() * quad_bytes,
+        );
+
+        let allocator = &allocators[index];
+        allocator.Reset()?;
+        cmd_list.Reset(allocator, &pipeline)?;
+
+        cmd_list.ResourceBarrier(&[barrier(
+            &targets[index],
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        )]);
+
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: rtv_start.ptr + index * rtv_size,
+        };
+        cmd_list.OMSetRenderTargets(1, Some(&handle), false, None);
+        cmd_list.ClearRenderTargetView(handle, &theme.background, None);
+
+        cmd_list.SetGraphicsRootSignature(&root_signature);
+        cmd_list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
+        cmd_list.SetGraphicsRootDescriptorTable(1, srv_heap.GetGPUDescriptorHandleForHeapStart());
+
+        let constants = [width as f32, height as f32, 0.0, 0.0];
+        cmd_list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr() as *const _, 0);
+        cmd_list.RSSetViewports(&[viewport]);
+        cmd_list.RSSetScissorRects(&[scissor]);
+        cmd_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd_list.IASetVertexBuffers(
+            0,
+            Some(&[D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: instance_base + region as u64,
+                SizeInBytes: (quads.len() * quad_bytes) as u32,
+                StrideInBytes: quad_bytes as u32,
+            }]),
+        );
+
+        // UMA chamada de desenho para a tela inteira: cartões, texto e tudo.
+        cmd_list.DrawInstanced(6, quads.len() as u32, 0, 0);
+
+        /* Captura: copiar o alvo TEM que acontecer nesta mesma lista, antes da
+         * apresentação. Depois do `Present` com `FLIP_DISCARD` o conteúdo do
+         * buffer é indefinido por contrato, e a imagem sairia lixo. */
+        let capturing = shot.is_some() && frame + 1 == frame_limit.unwrap_or(u64::MAX);
+        if capturing {
+            cmd_list.ResourceBarrier(&[barrier(
+                &targets[index],
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let destination = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(readback.clone().into())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: width as u32,
+                            Height: height as u32,
+                            Depth: 1,
+                            RowPitch: shot_pitch as u32,
+                        },
+                    },
+                },
+            };
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(targets[index].clone().into())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            cmd_list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+            cmd_list.ResourceBarrier(&[barrier(
+                &targets[index],
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+        } else {
+            cmd_list.ResourceBarrier(&[barrier(
+                &targets[index],
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+        }
+        cmd_list.Close()?;
+        queue.ExecuteCommandLists(&[Some(cmd_list.cast::<ID3D12CommandList>()?)]);
+
+        cpu_times.push(cpu_start.elapsed().as_secs_f64() * 1000.0);
+        swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+
+        let now = Instant::now();
+        frame_intervals.push((now - last_present).as_secs_f64() * 1000.0);
+        last_present = now;
+
+        let value = fence_value;
+        queue.Signal(&fence, value)?;
+        fence_value += 1;
+        if fence.GetCompletedValue() < value {
+            fence.SetEventOnCompletion(value, fence_event)?;
+            WaitForSingleObjectEx(fence_event, INFINITE, false);
+        }
+
+        frame += 1;
+        if let Some(limit) = frame_limit {
+            if frame >= limit {
+                running = false;
+            }
+        }
+    }
+
+    if let Some(path) = shot.as_ref() {
+        // A cópia já terminou: o laço espera a barreira de sincronia depois de
+        // cada apresentação, inclusive a do quadro capturado.
+        let mut mapped = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut mapped))?;
+        let pixels = std::slice::from_raw_parts(mapped as *const u8, shot_pitch * height as usize);
+        match write_bmp(path, pixels, width as usize, height as usize, shot_pitch) {
+            Ok(()) => println!("captura em {path}"),
+            Err(error) => eprintln!("nao consegui gravar {path}: {error}"),
+        }
+        readback.Unmap(0, None);
+    }
+
+    let cpu = report(&mut cpu_times);
+    let interval = report(&mut frame_intervals);
+
+    println!("\n=== vitrine ===");
+    println!("quadros                     {frame}");
+    println!("retangulos por quadro       pico {peak_quads} de {MAX_QUADS}");
+    println!("chamadas de desenho/quadro  1");
+    println!(
+        "CPU por quadro              mediana {:.3} ms | p95 {:.3} ms | pior {:.3} ms",
+        cpu.0, cpu.1, cpu.2
+    );
+    println!(
+        "intervalo entre quadros     mediana {:.3} ms | p95 {:.3} ms",
+        interval.0, interval.1
+    );
+    println!(
+        "memoria do quadro           pico {} B de {} B reservados",
+        arena.peak(),
+        arena.capacity()
+    );
+
+    input_thread.signal();
+    let _ = DestroyWindow(hwnd);
+    Ok(())
+}
+
+/// A largura de um cartão para o monitor atual, usada só para escolher o
+/// tamanho da fonte do título sobre a capa antes de o atlas existir.
+fn card_width_for(width: f32) -> f32 {
+    let side = theme::metrics::page_side(width);
+    let grid = width - side * 2.0 - theme::metrics::GRID_RIGHT;
+    let columns = ((grid / theme::metrics::GRID_COLUMN_TARGET).floor() as u32).clamp(
+        theme::metrics::GRID_MIN_COLUMNS,
+        theme::metrics::GRID_MAX_COLUMNS,
+    );
+    grid / columns as f32 - theme::metrics::CARD_INSET_X * 2.0
+}
+
+/// Traduz o que chegou da janela em movimento de foco e rolagem.
+fn apply_input(
+    pending: &Pending,
+    ui: &mut UiState,
+    lib: &mut library::Library,
+    visible: &[u32],
+    grid: &layout::Grid,
+    running: &mut bool,
+) {
+    if pending.toggle_search {
+        ui.focus = if ui.focus == Focus::Search {
+            Focus::Grid
+        } else {
+            Focus::Search
+        };
+    }
+
+    if ui.focus == Focus::Search {
+        if !pending.typed.is_empty() {
+            ui.query.push_str(&pending.typed);
+        }
+        for _ in 0..pending.backspace {
+            ui.query.pop();
+        }
+        if pending.accept || pending.down > 0 {
+            ui.focus = Focus::Grid;
+        }
+        if pending.back {
+            if ui.query.is_empty() {
+                ui.focus = Focus::Grid;
+            } else {
+                ui.query.clear();
+            }
+        }
+        return;
+    }
+
+    if pending.back {
+        *running = false;
+        return;
+    }
+
+    let columns = grid.columns as usize;
+    let count = visible.len();
+    if count == 0 {
+        return;
+    }
+
+    for _ in 0..pending.right {
+        ui.selected = (ui.selected + 1).min(count - 1);
+    }
+    for _ in 0..pending.left {
+        ui.selected = ui.selected.saturating_sub(1);
+    }
+    for _ in 0..pending.down {
+        if ui.selected + columns < count {
+            ui.selected += columns;
+        }
+    }
+    for _ in 0..pending.up {
+        if ui.selected >= columns {
+            ui.selected -= columns;
+        } else {
+            ui.focus = Focus::Modes(0);
+        }
+    }
+
+    if pending.accept {
+        // Sem tela de detalhe ainda: confirmar marca o favorito, que é a ação
+        // que o cartão já sabe mostrar.
+        if let Some(&game) = visible.get(ui.selected) {
+            let game = game as usize;
+            lib.favorite[game] = !lib.favorite[game];
+        }
+    }
+
+    if pending.wheel != 0.0 {
+        ui.scroll -= pending.wheel * grid.cell_h * 0.5;
+    }
+
+    // A seleção sempre fica visível, como o `positionViewAtIndex(Contain)` do
+    // original: rolar só o necessário, nunca centralizar à força.
+    let row = (ui.selected / columns) as f32;
+    let top = row * grid.cell_h;
+    let bottom = top + grid.cell_h;
+    if top < ui.scroll {
+        ui.scroll = top;
+    } else if bottom > ui.scroll + grid.height {
+        ui.scroll = bottom - grid.height;
+    }
+    ui.scroll = ui.scroll.clamp(0.0, grid.max_scroll());
+}
+
+fn report(values: &mut Vec<f64>) -> (f64, f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (
+        values[values.len() / 2],
+        values[((values.len() as f64 * 0.95) as usize).min(values.len() - 1)],
+        *values.last().unwrap(),
+    )
+}
+
+unsafe fn create_upload_buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+) -> windows::core::Result<ID3D12Resource> {
+    let mut buffer: Option<ID3D12Resource> = None;
+    device.CreateCommittedResource(
+        &D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        },
+        D3D12_HEAP_FLAG_NONE,
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        },
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        None,
+        &mut buffer,
+    )?;
+    Ok(buffer.unwrap())
+}
+
+unsafe fn create_readback_buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+) -> windows::core::Result<ID3D12Resource> {
+    let mut buffer: Option<ID3D12Resource> = None;
+    device.CreateCommittedResource(
+        &D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        },
+        D3D12_HEAP_FLAG_NONE,
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        },
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        None,
+        &mut buffer,
+    )?;
+    Ok(buffer.unwrap())
+}
+
+/// Grava a captura como BMP de 32 bits, de baixo para cima.
+///
+/// BMP e não PNG porque não há compressão a escrever: são trinta linhas de
+/// cabeçalho contra uma dependência inteira, para um arquivo que só existe
+/// para conferência.
+fn write_bmp(
+    path: &str,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let data_bytes = width * height * 4;
+    let mut out = Vec::with_capacity(122 + data_bytes);
+
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((122 + data_bytes) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&122u32.to_le_bytes());
+
+    // BITMAPV4HEADER: é o cabeçalho que carrega máscaras de canal, e sem ele o
+    // canal alfa fica à mercê de quem abrir o arquivo.
+    out.extend_from_slice(&108u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0x00ff_0000u32.to_le_bytes()); // vermelho
+    out.extend_from_slice(&0x0000_ff00u32.to_le_bytes()); // verde
+    out.extend_from_slice(&0x0000_00ffu32.to_le_bytes()); // azul
+    out.extend_from_slice(&0xff00_0000u32.to_le_bytes()); // alfa
+    out.extend_from_slice(&0x7352_4742u32.to_le_bytes()); // "sRGB"
+    out.extend_from_slice(&[0u8; 48]);
+
+    // O alvo é RGBA e o BMP quer BGRA; e o arquivo é de baixo para cima.
+    for y in (0..height).rev() {
+        let row = &pixels[y * pitch..y * pitch + width * 4];
+        for pixel in row.chunks_exact(4) {
+            out.push(pixel[2]);
+            out.push(pixel[1]);
+            out.push(pixel[0]);
+            out.push(255);
+        }
+    }
+
+    std::fs::File::create(path)?.write_all(&out)
+}
+
+unsafe fn barrier(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// O descritor do pipeline guarda a assinatura sem tomar posse; o objeto vive
+/// mais que a chamada, então emprestar o ponteiro aqui é seguro.
+unsafe fn borrow_root(
+    signature: &ID3D12RootSignature,
+) -> std::mem::ManuallyDrop<Option<ID3D12RootSignature>> {
+    transmute::<_, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(signature.clone())
+}

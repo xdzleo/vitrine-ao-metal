@@ -1,0 +1,1096 @@
+//! Onde cada coisa fica na tela.
+//!
+//! Este módulo transforma o estado da interface numa lista plana de
+//! quadriláteros. Nada aqui fala com a GPU e nada aqui aloca fora da arena do
+//! quadro: entra o estado, sai um `&[Quad]`, e o desenho é uma única chamada.
+//!
+//! As medidas vêm do QML do Omakade, que é a referência visual. Onde há um
+//! número solto, o comentário diz de qual propriedade ele saiu — é o que
+//! permite conferir os dois lado a lado sem adivinhar.
+//!
+//! O RECORTE É O QUE SEGURA O CUSTO: a lista só recebe as linhas da grade que
+//! estão dentro da janela. Uma biblioteca de dez mil jogos produz a mesma
+//! quantidade de quadriláteros que uma de quinhentos, porque a tela é a mesma.
+//! Sem isso, o custo cresceria com a biblioteca, que é exatamente o defeito da
+//! interface antiga.
+
+use crate::arena::Arena;
+use crate::library::{Completion, Library, Mode, Source};
+use crate::text::{Atlas, Font};
+use crate::theme::{alpha, metrics as m, Color, Theme, TRANSPARENT};
+
+/// Um retângulo desenhado. Tudo na tela é um destes: cartão, capa, pílula,
+/// borda de foco, barra de progresso e cada letra.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Quad {
+    /// x, y, largura, altura — em pixels da janela.
+    pub rect: [f32; 4],
+    pub fill: Color,
+    /// Cor da borda no modo sólido; segunda cor no modo degradê.
+    pub border: Color,
+    /// raio, espessura da borda, modo, reservado.
+    pub params: [f32; 4],
+    /// Recorte no atlas de glifos. Só o modo texto usa.
+    pub uv: [f32; 4],
+}
+
+pub mod mode {
+    /// Retângulo de canto arredondado, com borda opcional.
+    pub const SOLID: f32 = 0.0;
+    /// Glifo: a cobertura vem do atlas e a cor, do preenchimento.
+    pub const GLYPH: f32 = 1.0;
+    /// Degradê vertical: transparente em cima, `fill` embaixo.
+    pub const SHADE: f32 = 2.0;
+    /// Degradê horizontal de `fill` até `border`.
+    pub const RAMP: f32 = 3.0;
+}
+
+/// A lista em construção. Escreve direto na memória do quadro; quando enche,
+/// para de aceitar em vez de crescer — crescer significaria alocar no meio do
+/// quadro, que é o que a arena existe para evitar.
+pub struct QuadList<'a> {
+    slots: &'a mut [Quad],
+    len: usize,
+    dropped: usize,
+}
+
+impl<'a> QuadList<'a> {
+    pub fn new(slots: &'a mut [Quad]) -> Self {
+        Self {
+            slots,
+            len: 0,
+            dropped: 0,
+        }
+    }
+
+    pub fn push(&mut self, quad: Quad) {
+        if self.len == self.slots.len() {
+            self.dropped += 1;
+            return;
+        }
+        self.slots[self.len] = quad;
+        self.len += 1;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    pub fn as_slice(&self) -> &[Quad] {
+        &self.slots[..self.len]
+    }
+
+    /// Retângulo cheio, com borda opcional.
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, radius: f32) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill,
+            border: TRANSPARENT,
+            params: [radius, 0.0, mode::SOLID, 0.0],
+            uv: [0.0; 4],
+        });
+    }
+
+    pub fn bordered(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: Color,
+        border: Color,
+        border_width: f32,
+        radius: f32,
+    ) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill,
+            border,
+            params: [radius, border_width, mode::SOLID, 0.0],
+            uv: [0.0; 4],
+        });
+    }
+
+    /// Degradê vertical de transparente até `fill`, que é como o Omakade
+    /// escurece o pé da capa para o título ficar legível sobre qualquer arte.
+    pub fn shade(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, radius: f32) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill,
+            border: TRANSPARENT,
+            params: [radius, 0.0, mode::SHADE, 0.0],
+            uv: [0.0; 4],
+        });
+    }
+
+    /// Degradê horizontal entre duas cores — o preenchimento da capa enquanto
+    /// a arte real não chegou.
+    pub fn ramp(&mut self, x: f32, y: f32, w: f32, h: f32, from: Color, to: Color, radius: f32) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill: from,
+            border: to,
+            params: [radius, 0.0, mode::RAMP, 0.0],
+            uv: [0.0; 4],
+        });
+    }
+
+    /// Uma linha de texto, com o topo da caixa da linha em `y`.
+    pub fn text(&mut self, font: &Font, x: f32, y: f32, s: &str, color: Color) -> f32 {
+        self.tracked_text(font, x, y, s, color, 0.0)
+    }
+
+    /// Idem, com espaçamento extra entre letras — o `font.letterSpacing` do Qt,
+    /// que a marca e alguns rótulos pequenos usam.
+    pub fn tracked_text(
+        &mut self,
+        font: &Font,
+        x: f32,
+        y: f32,
+        s: &str,
+        color: Color,
+        tracking: f32,
+    ) -> f32 {
+        let mut pen = x;
+        for ch in s.chars() {
+            let glyph = font.glyph(ch);
+            if glyph.w > 0.0 && ch != ' ' {
+                self.push(Quad {
+                    rect: [pen + glyph.left, y + glyph.top, glyph.w, glyph.h],
+                    fill: color,
+                    border: TRANSPARENT,
+                    params: [0.0, 0.0, mode::GLYPH, 0.0],
+                    uv: [glyph.u0, glyph.v0, glyph.u1, glyph.v1],
+                });
+            }
+            pen += glyph.advance + tracking;
+        }
+        pen - x
+    }
+
+    /// Texto centrado verticalmente numa faixa de altura `h`.
+    pub fn text_centered_y(
+        &mut self,
+        font: &Font,
+        x: f32,
+        y: f32,
+        h: f32,
+        s: &str,
+        color: Color,
+    ) -> f32 {
+        self.text(font, x, y + (h - font.line_height) * 0.5, s, color)
+    }
+}
+
+/// Largura do texto mais o espaçamento entre letras, para dimensionar caixas.
+fn tracked_width(font: &Font, s: &str, tracking: f32) -> f32 {
+    font.measure(s) + tracking * s.chars().count().saturating_sub(1) as f32
+}
+
+/// As variantes de fonte que a tela usa, pela ordem em que foram pedidas ao
+/// atlas. Guardar índices em vez de referências evita empréstimos cruzados.
+#[derive(Clone, Copy)]
+pub struct Fonts {
+    pub brand: usize,
+    pub micro: usize,
+    pub micro_bold: usize,
+    pub tiny: usize,
+    pub tiny_bold: usize,
+    pub sub: usize,
+    pub chip: usize,
+    pub chip_bold: usize,
+    pub card: usize,
+    pub cover: usize,
+    pub empty_title: usize,
+    pub empty_body: usize,
+    pub empty_mark: usize,
+}
+
+/// Onde o foco está. A navegação por controle anda entre estas regiões, e o
+/// desenho precisa saber para acender a borda certa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Modes(usize),
+    Search,
+    Sources(usize),
+    Grid,
+}
+
+pub struct UiState {
+    pub mode: Mode,
+    pub query: String,
+    pub source_filter: usize,
+    pub selected: usize,
+    pub scroll: f32,
+    pub focus: Focus,
+    /// Gamertag da conta conectada, quando há uma.
+    pub gamertag: Option<String>,
+    pub connecting: bool,
+    pub status: String,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            mode: Mode::All,
+            query: String::new(),
+            source_filter: 0,
+            selected: 0,
+            scroll: 0.0,
+            focus: Focus::Grid,
+            gamertag: None,
+            connecting: false,
+            status: String::new(),
+        }
+    }
+}
+
+/// A geometria da grade, calculada uma vez por quadro e reaproveitada pela
+/// rolagem e pela navegação — as três precisam concordar, e concordam porque
+/// vêm daqui.
+#[derive(Clone, Copy)]
+pub struct Grid {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub columns: u32,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub rows: u32,
+}
+
+impl Grid {
+    pub fn content_height(&self) -> f32 {
+        self.rows as f32 * self.cell_h
+    }
+
+    pub fn max_scroll(&self) -> f32 {
+        (self.content_height() - self.height).max(0.0)
+    }
+}
+
+/// Só a geometria, sem desenhar. A entrada precisa dela antes do quadro para
+/// decidir para onde o direcional leva o foco.
+pub fn grid_of(width: f32, height: f32, count: usize) -> Grid {
+    let side = m::page_side(width);
+    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT + m::SECTION_GAP
+        + m::BUTTON_H_COMPACT
+        + m::SECTION_GAP;
+
+    let x = side;
+    let y = top;
+    // A grade vive dentro da coluna da página e reserva 20px de calha à direita
+    // para a barra de rolagem — `GridView.anchors.rightMargin` no original.
+    let full_w = width - side * 2.0;
+    let grid_w = full_w - m::GRID_RIGHT;
+    let grid_h = (height - m::PAGE_BOTTOM - y).max(0.0);
+
+    let columns = ((grid_w / m::GRID_COLUMN_TARGET).floor() as u32)
+        .clamp(m::GRID_MIN_COLUMNS, m::GRID_MAX_COLUMNS);
+    let cell_w = grid_w / columns as f32;
+    let cell_h = (cell_w * 1.5).round() + m::CELL_EXTRA_H;
+    let rows = (count as u32).div_ceil(columns);
+
+    Grid {
+        x,
+        y,
+        width: grid_w,
+        height: grid_h,
+        columns,
+        cell_w,
+        cell_h,
+        rows,
+    }
+}
+
+/// Monta a tela inteira.
+pub fn build<'a>(
+    arena: &'a Arena,
+    capacity: usize,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    library: &Library,
+    visible: &[u32],
+    ui: &UiState,
+    width: f32,
+    height: f32,
+) -> Option<QuadList<'a>> {
+    let slots = arena.alloc_filled(capacity, Quad::default())?;
+    let mut list = QuadList::new(slots);
+
+    list.rect(0.0, 0.0, width, height, theme.background, 0.0);
+
+    let side = m::page_side(width);
+    header(&mut list, theme, atlas, fonts, ui, width, side);
+    source_row(
+        &mut list, theme, atlas, fonts, ui, library, visible, width, side,
+    );
+    organize_row(&mut list, theme, atlas, fonts, width, side);
+
+    let grid = grid_of(width, height, visible.len());
+    if visible.is_empty() {
+        empty_state(&mut list, theme, atlas, fonts, &grid);
+    } else {
+        cards(
+            &mut list, theme, atlas, fonts, library, visible, ui, &grid,
+        );
+        scrollbar(&mut list, theme, &grid, ui.scroll, width, side);
+    }
+
+    Some(list)
+}
+
+/* ------------------------------------------------------------------ */
+/* Cabeçalho                                                          */
+/* ------------------------------------------------------------------ */
+
+fn header(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    width: f32,
+    side: f32,
+) {
+    let y = m::PAGE_TOP;
+    let row_h = m::SEARCH_H;
+    let center = y + row_h * 0.5;
+
+    // Marca: quadrado do ícone, nome e tema, como no `Row { spacing: 11 }`.
+    let icon = m::BRAND_ICON;
+    let icon_y = center - icon * 0.5;
+    list.bordered(
+        side,
+        icon_y,
+        icon,
+        icon,
+        alpha(theme.accent, 0.18),
+        alpha(theme.accent, 0.55),
+        1.0,
+        theme.corner_radius.max(4.0),
+    );
+    let mark = atlas.font(fonts.card);
+    let mark_w = mark.measure("V");
+    list.text(
+        mark,
+        side + (icon - mark_w) * 0.5,
+        icon_y + (icon - mark.line_height) * 0.5,
+        "V",
+        theme.bright_foreground,
+    );
+
+    let brand_x = side + icon + m::BRAND_GAP;
+    let brand = atlas.font(fonts.brand);
+    let name = atlas.font(fonts.micro);
+    // `Column { spacing: 1 }`, centrada em relação ao ícone.
+    let block_h = brand.line_height + 1.0 + name.line_height;
+    let block_y = center - block_h * 0.5;
+    list.tracked_text(
+        brand,
+        brand_x,
+        block_y,
+        "VITRINE",
+        theme.bright_foreground,
+        1.5,
+    );
+    list.tracked_text(
+        name,
+        brand_x,
+        block_y + brand.line_height + 1.0,
+        theme.name,
+        theme.muted_text,
+        0.7,
+    );
+
+    /* O bloco da direita é medido antes de desenhar: ele é ancorado à direita,
+     * e a única forma de ancorar sem um passo de layout de verdade é somar as
+     * larguras primeiro. */
+    let chip_font = atlas.font(fonts.chip);
+    let mut mode_w = 0.0;
+    for (i, mode) in Mode::ALL.iter().enumerate() {
+        if i > 0 {
+            mode_w += m::MODE_GAP;
+        }
+        mode_w += chip_width(chip_font, mode.label(), true);
+    }
+
+    let search_w = (width * 0.26).min(300.0).max(190.0);
+    let settings_w = chip_width(chip_font, "SETTINGS", true);
+    let account_label = account_text(ui);
+    let account_w = chip_width(chip_font, &account_label, true);
+
+    let group_w =
+        mode_w + m::HEADER_GAP + search_w + m::HEADER_GAP + settings_w + m::HEADER_GAP + account_w;
+    let mut x = width - side - group_w;
+
+    for (i, mode) in Mode::ALL.iter().enumerate() {
+        let selected = *mode == ui.mode;
+        let focused = ui.focus == Focus::Modes(i);
+        x += chip(
+            list, theme, atlas, fonts, x, center, mode.label(), selected, focused, false,
+        ) + m::MODE_GAP;
+    }
+    x -= m::MODE_GAP;
+    x += m::HEADER_GAP;
+
+    search_box(list, theme, atlas, fonts, x, center, search_w, ui);
+    x += search_w + m::HEADER_GAP;
+
+    x += chip(
+        list, theme, atlas, fonts, x, center, "SETTINGS", false, false, false,
+    ) + m::HEADER_GAP;
+
+    // A conta do Xbox ganha destaque de botão primário quando ainda não está
+    // conectada: é a única ação do cabeçalho que muda o conteúdo da tela.
+    chip(
+        list,
+        theme,
+        atlas,
+        fonts,
+        x,
+        center,
+        &account_label,
+        ui.gamertag.is_some(),
+        false,
+        ui.gamertag.is_none(),
+    );
+}
+
+fn account_text(ui: &UiState) -> String {
+    match (&ui.gamertag, ui.connecting) {
+        (Some(tag), _) => tag.to_uppercase(),
+        (None, true) => "CONECTANDO".to_string(),
+        (None, false) => "ENTRAR NO XBOX".to_string(),
+    }
+}
+
+fn search_box(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    x: f32,
+    center: f32,
+    w: f32,
+    ui: &UiState,
+) {
+    let focused = ui.focus == Focus::Search;
+    let h = m::SEARCH_H;
+    let y = center - h * 0.5;
+
+    list.bordered(
+        x,
+        y,
+        w,
+        h,
+        alpha(theme.foreground, if focused { 0.075 } else { 0.045 }),
+        if focused {
+            theme.accent
+        } else {
+            alpha(theme.foreground, 0.15)
+        },
+        if focused { 2.0 } else { 1.0 },
+        theme.corner_radius.max(5.0),
+    );
+
+    let glyph_font = atlas.font(fonts.brand);
+    list.text_centered_y(
+        glyph_font,
+        x + m::SEARCH_ICON_X,
+        y,
+        h,
+        "\u{2315}",
+        if focused { theme.accent } else { theme.muted_text },
+    );
+
+    let font = atlas.font(fonts.chip);
+    let (text, color) = if ui.query.is_empty() {
+        ("Search games", alpha(theme.foreground, 0.42))
+    } else {
+        (ui.query.as_str(), theme.foreground)
+    };
+    list.text_centered_y(font, x + m::SEARCH_TEXT_X, y, h, text, color);
+
+    // Cursor: só aparece com o campo em foco, e não pisca. Piscar exigiria um
+    // relógio no laço de desenho e obrigaria a redesenhar sem nada ter mudado.
+    if focused {
+        let caret = x + m::SEARCH_TEXT_X + font.measure(&ui.query) + 1.0;
+        list.rect(caret, y + 10.0, 1.0, h - 20.0, theme.accent, 0.0);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Botões                                                             */
+/* ------------------------------------------------------------------ */
+
+fn chip_width(font: &Font, text: &str, compact: bool) -> f32 {
+    let minimum = if compact {
+        m::BUTTON_MIN_W_COMPACT
+    } else {
+        m::BUTTON_MIN_W
+    };
+    let extra = if compact {
+        m::BUTTON_EXTRA_COMPACT
+    } else {
+        m::BUTTON_EXTRA
+    };
+    minimum.max(font.measure(text) + extra)
+}
+
+/// Um `GlassButton` compacto. Devolve a largura, para o chamador seguir.
+#[allow(clippy::too_many_arguments)]
+fn chip(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    x: f32,
+    center: f32,
+    text: &str,
+    selected: bool,
+    focused: bool,
+    primary: bool,
+) -> f32 {
+    let font = atlas.font(if primary || selected {
+        fonts.chip_bold
+    } else {
+        fonts.chip
+    });
+    let w = chip_width(font, text, true);
+    let h = m::BUTTON_H_COMPACT;
+    let y = center - h * 0.5;
+
+    // A cadeia de estados é a do `GlassButton.background`, na mesma ordem.
+    let fill = if focused {
+        alpha(if primary { theme.accent } else { theme.foreground }, 0.14)
+    } else if primary {
+        alpha(theme.accent, 0.18)
+    } else if selected {
+        alpha(theme.foreground, 0.12)
+    } else {
+        alpha(theme.foreground, 0.045)
+    };
+    let border = if focused {
+        theme.accent
+    } else if primary {
+        alpha(theme.accent, 0.58)
+    } else {
+        alpha(theme.foreground, 0.16)
+    };
+
+    list.bordered(
+        x,
+        y,
+        w,
+        h,
+        fill,
+        border,
+        if focused { 2.0 } else { 1.0 },
+        theme.corner_radius.max(4.0),
+    );
+
+    let color = if primary {
+        theme.bright_foreground
+    } else {
+        theme.foreground
+    };
+    let text_x = x + (w - font.measure(text)) * 0.5;
+    list.text_centered_y(font, text_x, y, h, text, color);
+    w
+}
+
+/* ------------------------------------------------------------------ */
+/* Faixa de fontes e faixa de organização                             */
+/* ------------------------------------------------------------------ */
+
+const SOURCES: [&str; 4] = ["ALL SOURCES", "XBOX", "STEAM", "LOCAL"];
+
+#[allow(clippy::too_many_arguments)]
+fn source_row(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    library: &Library,
+    visible: &[u32],
+    width: f32,
+    side: f32,
+) {
+    let y = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP;
+    let h = m::BUTTON_H_COMPACT;
+    let center = y + h * 0.5;
+
+    let mut x = side;
+    for (i, source) in SOURCES.iter().enumerate() {
+        let focused = ui.focus == Focus::Sources(i);
+        x += chip(
+            list,
+            theme,
+            atlas,
+            fonts,
+            x,
+            center,
+            source,
+            ui.source_filter == i,
+            focused,
+            false,
+        ) + m::SOURCE_CHIP_GAP;
+    }
+    x += m::SOURCE_ROW_GAP - m::SOURCE_CHIP_GAP;
+
+    let tiny = atlas.font(fonts.tiny);
+    let label = "YOUR LIBRARY";
+    list.text_centered_y(tiny, x, y, h, label, theme.foreground);
+    x += tiny.measure(label) + 10.0;
+
+    let count = format!("{} GAMES", visible.len());
+    list.text_centered_y(tiny, x, y, h, &count, theme.muted_text);
+
+    if ui.connecting {
+        x += tiny.measure(&count) + 12.0;
+        list.text_centered_y(
+            atlas.font(fonts.tiny_bold),
+            x,
+            y,
+            h,
+            "SYNCING",
+            theme.accent,
+        );
+    } else if !ui.status.is_empty() {
+        x += tiny.measure(&count) + 12.0;
+        list.text_centered_y(tiny, x, y, h, &ui.status, theme.muted_text);
+    }
+
+    // Canto direito: ordenação, releitura e a legenda dos botões do controle.
+    let chip_font = atlas.font(fonts.chip);
+    let hint = if library.is_empty() {
+        ""
+    } else {
+        "ENTER  OPEN   \u{b7}   F  FAVORITE   \u{b7}   ESC  BACK"
+    };
+    let micro = atlas.font(fonts.micro);
+    let hint_w = if hint.is_empty() {
+        0.0
+    } else {
+        micro.measure(hint) + m::SOURCE_ROW_GAP
+    };
+
+    let sort_w = chip_width(chip_font, "SORT: TITLE", true);
+    let rescan_w = chip_width(chip_font, "RESCAN", true);
+    let mut right = width - side - hint_w - rescan_w - m::SOURCE_CHIP_GAP - sort_w;
+
+    right += chip(
+        list, theme, atlas, fonts, right, center, "SORT: TITLE", false, false, false,
+    ) + m::SOURCE_CHIP_GAP;
+    right += chip(
+        list, theme, atlas, fonts, right, center, "RESCAN", false, false, false,
+    ) + m::SOURCE_ROW_GAP;
+
+    if !hint.is_empty() {
+        list.text_centered_y(micro, right, y, h, hint, alpha(theme.foreground, 0.42));
+    }
+}
+
+fn organize_row(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    _width: f32,
+    side: f32,
+) {
+    let y = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT + m::SECTION_GAP;
+    let h = m::BUTTON_H_COMPACT;
+    let center = y + h * 0.5;
+
+    let tiny = atlas.font(fonts.tiny);
+    list.text_centered_y(tiny, side, y, h, "ORGANIZE", theme.muted_text);
+    let mut x = side + tiny.measure("ORGANIZE") + 12.0;
+
+    for label in ["STATUS", "COLLECTION", "TAG"] {
+        x += chip(
+            list, theme, atlas, fonts, x, center, label, false, false, false,
+        ) + m::ORGANIZE_GAP;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Grade de cartões                                                   */
+/* ------------------------------------------------------------------ */
+
+#[allow(clippy::too_many_arguments)]
+fn cards(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    library: &Library,
+    visible: &[u32],
+    ui: &UiState,
+    grid: &Grid,
+) {
+    // Só as linhas que a janela mostra, mais uma de folga de cada lado para a
+    // rolagem não revelar buraco no meio de um quadro.
+    let first_row = ((ui.scroll / grid.cell_h).floor() as i32 - 1).max(0) as u32;
+    let last_row = (((ui.scroll + grid.height) / grid.cell_h).ceil() as u32 + 1).min(grid.rows);
+
+    for row in first_row..last_row {
+        for column in 0..grid.columns {
+            let slot = (row * grid.columns + column) as usize;
+            if slot >= visible.len() {
+                break;
+            }
+            let game = visible[slot] as usize;
+
+            let cell_x = grid.x + column as f32 * grid.cell_w;
+            let cell_y = grid.y + row as f32 * grid.cell_h - ui.scroll;
+
+            card(
+                list,
+                theme,
+                atlas,
+                fonts,
+                library,
+                game,
+                cell_x,
+                cell_y,
+                grid,
+                ui.focus == Focus::Grid && slot == ui.selected,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    library: &Library,
+    game: usize,
+    cell_x: f32,
+    cell_y: f32,
+    grid: &Grid,
+    current: bool,
+) {
+    let x = cell_x + m::CARD_INSET_X;
+    let y = cell_y + m::CARD_INSET_Y;
+    let w = grid.cell_w - m::CARD_INSET_X * 2.0;
+    let cover_h = (w * 1.5).round();
+    let radius = theme.corner_radius.max(5.0);
+
+    // 1. Halo do foco: um retângulo maior por trás, como no original.
+    if current {
+        list.bordered(
+            x - 5.0,
+            y - 5.0,
+            w + 10.0,
+            cover_h + 10.0,
+            alpha(theme.accent, 0.16),
+            theme.accent,
+            2.0,
+            radius + 4.0,
+        );
+    }
+
+    // 2. Sombra: a mesma capa deslocada, sem desfoque. O original faz assim, e
+    // desfocar custaria um passo de tela inteira por um efeito que ninguém vê.
+    list.rect(
+        x + 5.0,
+        y + 6.0,
+        w,
+        cover_h,
+        alpha(theme.darker_background, 0.34),
+        radius,
+    );
+
+    // 3. A capa. Enquanto a arte real não chega, o degradê de duas cores
+    // derivadas do título — o mesmo recurso do original, para a grade nunca
+    // parecer vazia.
+    let (from, to) = cover_colors(library.title(game));
+    list.ramp(x, y, w, cover_h, from, to, radius);
+    list.bordered(
+        x,
+        y,
+        w,
+        cover_h,
+        TRANSPARENT,
+        if current {
+            theme.accent
+        } else {
+            alpha(theme.foreground, 0.15)
+        },
+        if current { 3.0 } else { 1.0 },
+        radius,
+    );
+
+    // 4. Escurecimento do pé da capa.
+    let shade_h = cover_h * m::COVER_SHADE;
+    list.shade(
+        x,
+        y + cover_h - shade_h,
+        w,
+        shade_h,
+        alpha(theme.darker_background, 0.84),
+        radius,
+    );
+
+    // 5 e 6. Título sobre a capa e barra de progresso, ancorados no pé.
+    let progress_bottom = y + cover_h - m::COVER_PAD;
+    let bar_w = w - m::COVER_PAD * 2.0;
+    let progress = library.progress(game);
+    list.rect(
+        x + m::COVER_PAD,
+        progress_bottom - m::PROGRESS_H,
+        bar_w,
+        m::PROGRESS_H,
+        alpha(theme.bright_foreground, 0.28),
+        1.0,
+    );
+    if progress > 0.0 {
+        list.rect(
+            x + m::COVER_PAD,
+            progress_bottom - m::PROGRESS_H,
+            bar_w * progress,
+            m::PROGRESS_H,
+            theme.bright_foreground,
+            1.0,
+        );
+    }
+
+    let cover_font = atlas.font(fonts.cover);
+    let title = library.title(game).to_uppercase();
+    let lines = cover_font.wrap(&title, bar_w, 2);
+    let block_h = lines.len() as f32 * cover_font.line_height;
+    let mut line_y = progress_bottom - m::PROGRESS_H - m::COVER_TEXT_GAP - block_h;
+    for line in &lines {
+        list.text(
+            cover_font,
+            x + m::COVER_PAD,
+            line_y,
+            line,
+            theme.bright_foreground,
+        );
+        line_y += cover_font.line_height;
+    }
+
+    // 7. Pílula de estado, no canto superior esquerdo.
+    let completion = library.completion[game];
+    if completion != Completion::None {
+        let font = atlas.font(fonts.micro_bold);
+        let label = completion.label();
+        let pill_w = font.measure(label) + 18.0;
+        let color = match completion {
+            Completion::Completed => alpha(theme.green, 0.82),
+            Completion::Playing => alpha(theme.accent, 0.82),
+            Completion::Backlog => alpha(theme.yellow, 0.78),
+            _ => alpha(theme.darker_background, 0.72),
+        };
+        list.bordered(
+            x + m::BADGE_MARGIN,
+            y + m::BADGE_MARGIN,
+            pill_w,
+            m::STATUS_PILL_H,
+            color,
+            alpha(theme.bright_foreground, 0.20),
+            1.0,
+            m::STATUS_PILL_H * 0.5,
+        );
+        list.text_centered_y(
+            font,
+            x + m::BADGE_MARGIN + 9.0,
+            y + m::BADGE_MARGIN,
+            m::STATUS_PILL_H,
+            label,
+            theme.bright_foreground,
+        );
+    }
+
+    // 8. Coração do favorito, no canto superior direito.
+    if library.favorite[game] {
+        let badge = m::FAVORITE_BADGE;
+        let bx = x + w - m::BADGE_MARGIN - badge;
+        let by = y + m::BADGE_MARGIN;
+        list.bordered(
+            bx,
+            by,
+            badge,
+            badge,
+            alpha(theme.darker_background, 0.66),
+            alpha(theme.bright_foreground, 0.22),
+            1.0,
+            badge * 0.5,
+        );
+        let font = atlas.font(fonts.chip);
+        let heart = "\u{2665}";
+        list.text_centered_y(
+            font,
+            bx + (badge - font.measure(heart)) * 0.5,
+            by,
+            badge,
+            heart,
+            theme.bright_foreground,
+        );
+    }
+
+    // 9. Título e subtítulo abaixo da capa.
+    let below = y + cover_h + m::CARD_TEXT_TOP;
+    let title_font = atlas.font(fonts.card);
+    list.text(
+        title_font,
+        x,
+        below,
+        &title_font.elide(library.title(game), w),
+        theme.foreground,
+    );
+
+    let sub_font = atlas.font(fonts.sub);
+    let sub_y = below + title_font.line_height + m::CARD_TEXT_GAP;
+    let source: Source = library.source[game];
+    let hours = format!("{}h", library.hours(game));
+    let hours_w = sub_font.measure(&hours);
+    let dot_w = sub_font.measure("\u{b7}");
+    let room = (w - hours_w - dot_w - m::CARD_SUB_GAP * 2.0).max(0.0);
+
+    let mut sub_x = x;
+    sub_x += list.text(
+        sub_font,
+        sub_x,
+        sub_y,
+        &sub_font.elide(source.label(), room),
+        theme.muted_text,
+    ) + m::CARD_SUB_GAP;
+    sub_x += list.text(
+        sub_font,
+        sub_x,
+        sub_y,
+        "\u{b7}",
+        alpha(theme.foreground, 0.32),
+    ) + m::CARD_SUB_GAP;
+    list.text(sub_font, sub_x, sub_y, &hours, theme.muted_text);
+}
+
+/// Duas cores estáveis derivadas do título, para a capa provisória.
+///
+/// Estável importa: a mesma capa tem que ter a mesma cor entre execuções, ou a
+/// grade "pisca" de cor a cada abertura. Uma soma de bytes resolve, e o custo é
+/// nenhum comparado a guardar isso em disco.
+fn cover_colors(title: &str) -> (Color, Color) {
+    let mut hash: u32 = 2166136261;
+    for byte in title.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    let hue = (hash % 360) as f32;
+    (hsl(hue, 0.34, 0.30), hsl((hue + 42.0) % 360.0, 0.30, 0.18))
+}
+
+fn hsl(h: f32, s: f32, l: f32) -> Color {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = h / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c * 0.5;
+    [r + m, g + m, b + m, 1.0]
+}
+
+fn scrollbar(
+    list: &mut QuadList,
+    theme: &Theme,
+    grid: &Grid,
+    scroll: f32,
+    width: f32,
+    side: f32,
+) {
+    let content = grid.content_height();
+    if content <= grid.height + 1.0 {
+        return;
+    }
+
+    let track_x = width - side - m::SCROLL_TRACK_W;
+    list.rect(
+        track_x,
+        grid.y,
+        m::SCROLL_TRACK_W,
+        grid.height,
+        alpha(theme.foreground, 0.06),
+        m::SCROLL_TRACK_W * 0.5,
+    );
+
+    let thumb_h = (grid.height * grid.height / content).max(m::SCROLL_THUMB_MIN_H);
+    let travel = grid.height - thumb_h;
+    let progress = if grid.max_scroll() > 0.0 {
+        scroll / grid.max_scroll()
+    } else {
+        0.0
+    };
+
+    list.rect(
+        track_x + (m::SCROLL_TRACK_W - m::SCROLL_THUMB_W) * 0.5,
+        grid.y + travel * progress.clamp(0.0, 1.0),
+        m::SCROLL_THUMB_W,
+        thumb_h,
+        alpha(theme.foreground, 0.38),
+        m::SCROLL_THUMB_W * 0.5,
+    );
+}
+
+fn empty_state(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    grid: &Grid,
+) {
+    let cx = grid.x + grid.width * 0.5;
+    let mark = atlas.font(fonts.empty_mark);
+    let title = atlas.font(fonts.empty_title);
+    let body = atlas.font(fonts.empty_body);
+
+    let block = mark.line_height + 12.0 + title.line_height + 12.0 + body.line_height;
+    let mut y = grid.y + (grid.height - block) * 0.5;
+
+    let glyph = "\u{25c7}";
+    list.text(mark, cx - mark.measure(glyph) * 0.5, y, glyph, theme.accent);
+    y += mark.line_height + 12.0;
+
+    let heading = "No games found";
+    list.text(
+        title,
+        cx - title.measure(heading) * 0.5,
+        y,
+        heading,
+        theme.foreground,
+    );
+    y += title.line_height + 12.0;
+
+    let message = "Try a different search or connect your Xbox account.";
+    list.text(
+        body,
+        cx - body.measure(message) * 0.5,
+        y,
+        message,
+        theme.muted_text,
+    );
+}

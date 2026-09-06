@@ -1,0 +1,51 @@
+# `[workspace]` vazio faz deste crate a raiz do proprio workspace. A dependencia
+# por caminho em vendor/xau-rs continua resolvendo as heranças `.workspace = true`
+# contra o workspace do PROPRIO xau-rs, entao nao arrastamos os outros membros
+# dele nem precisamos toca-lo.
+[workspace]
+# `vendor/xau-rs` tem workspace proprio; excluir daqui faz o Cargo resolver a
+# heranca `.workspace = true` dele contra o manifesto dele, e nao contra este.
+exclude = ["vendor/xau-rs"]
+
+[package]
+name = "vitrine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+description = "Biblioteca de jogos nativa: Win32 + DirectX 12, com conta e conquistas do Xbox"
+
+[dependencies]
+# A camada Xbox inteira: login por varredura de memoria, perfil, lista de
+# titulos, conquistas e tempo jogado. Biblioteca, nao servico: sem HTTP no meio.
+xau-core = { path = "vendor/xau-rs/crates/xau-core" }
+
+# O trabalho de rede do Xbox e assincrono e roda numa thread propria; o laco de
+# desenho nunca espera por ele.
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+# Sem engine: Win32, GDI (so para rasterizar as fontes uma vez) e DirectX 12.
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_Security",
+  "Win32_System_Performance",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_HiDpi",
+]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

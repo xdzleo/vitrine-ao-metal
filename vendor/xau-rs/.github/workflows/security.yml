@@ -1,0 +1,87 @@
+name: Security & Dependencies
+
+# Runs on a schedule and on Cargo.lock / Cargo.toml changes.
+# Separated from the primary CI so a new CVE disclosed in a dep
+# doesn't block a hotfix PR that didn't touch that dep.
+#
+# Scope:
+#   - cargo-deny: license policy + advisory bans + duplicate deps
+#   - cargo-audit: RustSec advisory database check
+#   - cargo-udeps: unused dependencies (nightly-only; informational)
+#
+# Policy: any finding becomes a tracked issue, not an auto-block.
+# A dep with a critical CVE AND a maintained fork becomes an issue
+# with clear reproduction steps. Human decides whether to pin, patch,
+# or switch.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - ".github/workflows/security.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+  # Weekly (Monday 08:00 UTC) — catches newly-disclosed advisories
+  # even when nothing in the tree changed.
+  schedule:
+    - cron: "0 8 * * 1"
+  # Manual trigger for on-demand audits (e.g. "did that CVE land?").
+  workflow_dispatch:
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --all-features check
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
+  # Udeps runs on nightly because the lint is nightly-only.
+  # Informational — unused deps don't block; they become an issue.
+  udeps:
+    name: cargo udeps (informational)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-udeps
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-udeps
+      - run: cargo +nightly udeps --workspace --all-features
