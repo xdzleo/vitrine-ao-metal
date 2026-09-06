@@ -215,6 +215,9 @@ pub struct Entry {
     pub title: String,
     pub source_name: String,
     pub file_size: String,
+    /// Endereço da arte, quando o título casou com o catálogo da Steam. As
+    /// fontes não trazem arte nenhuma; ver `steam.rs`.
+    pub cover_url: String,
 }
 
 /// Uma linha da lista de fontes, como as configuracoes mostram.
@@ -295,9 +298,19 @@ impl Service {
 
                 runtime.block_on(async move {
                     let catalogue = Catalogue::open();
+                    /* O índice da Steam é carregado uma vez e vive enquanto a
+                     * thread viver. São dezenas de milhares de nomes; refazer o
+                     * mapa a cada uso seria pagar de novo por algo que não
+                     * muda. */
+                    let mut steam: Option<crate::steam::Index> = None;
+
                     while let Some(command) = inbox.recv().await {
                         match command {
-                            Command::LoadCached => publish_cached(&worker, &catalogue),
+                            Command::LoadCached => {
+                                ensure_steam(&worker, &catalogue, &mut steam).await;
+                                publish_cached(&worker, &catalogue, steam.as_ref());
+                                fetch_catalogue_covers(&worker, &catalogue).await;
+                            }
                             Command::Add(url) => {
                                 match catalogue.add_url(&url) {
                                     Ok(true) => {
@@ -305,7 +318,9 @@ impl Service {
                                             s.status = "fonte cadastrada".into()
                                         });
                                         fetch_one(&worker, &catalogue, &url).await;
-                                        publish_cached(&worker, &catalogue);
+                                        ensure_steam(&worker, &catalogue, &mut steam).await;
+                                        publish_cached(&worker, &catalogue, steam.as_ref());
+                                        fetch_catalogue_covers(&worker, &catalogue).await;
                                     }
                                     Ok(false) => worker.publish(|s| {
                                         s.status = "essa fonte ja esta cadastrada".into()
@@ -319,7 +334,9 @@ impl Service {
                                 for url in catalogue.urls() {
                                     fetch_one(&worker, &catalogue, &url).await;
                                 }
-                                publish_cached(&worker, &catalogue);
+                                ensure_steam(&worker, &catalogue, &mut steam).await;
+                                publish_cached(&worker, &catalogue, steam.as_ref());
+                                fetch_catalogue_covers(&worker, &catalogue).await;
                             }
                         }
                     }
@@ -404,7 +421,11 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
     shared.publish(|s| s.working = false);
 }
 
-fn publish_cached(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue) {
+fn publish_cached(
+    shared: &std::sync::Arc<Shared>,
+    catalogue: &Catalogue,
+    steam: Option<&crate::steam::Index>,
+) {
     /* Uma linha por endereço cadastrado, INCLUSIVE os que nunca baixaram. A
      * pessoa precisa ver que a fonte está lá e não veio; sem essa linha, a
      * única pista de um download que falhou seria a ausência de títulos, e
@@ -433,10 +454,18 @@ fn publish_cached(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue) {
     let mut titles: Vec<Entry> = Vec::new();
     for source in &sources {
         for download in source.usable() {
+            // A arte vem do catálogo da Steam, casada pelo nome. Sem
+            // casamento, o cartão desenha o degradê derivado do título.
+            let cover_url = steam
+                .and_then(|index| index.find(&download.title))
+                .map(crate::steam::cover_url)
+                .unwrap_or_default();
+
             titles.push(Entry {
                 title: download.title.clone(),
                 source_name: source.name.clone(),
                 file_size: download.file_size.clone().unwrap_or_default(),
+                cover_url,
             });
         }
     }
@@ -555,4 +584,104 @@ impl Service {
         *seen = current;
         changed
     }
+}
+
+/// Garante que o índice da Steam está carregado, baixando-o se preciso.
+///
+/// A lista tem alguns megabytes e muda devagar — jogo novo entra, nada sai.
+/// Baixar uma vez e guardar em disco é a diferença entre a segunda abertura
+/// esperar a rede e não esperar.
+async fn ensure_steam(
+    shared: &std::sync::Arc<Shared>,
+    catalogue: &Catalogue,
+    index: &mut Option<crate::steam::Index>,
+) {
+    if index.is_some() {
+        return;
+    }
+
+    let path = crate::steam::Index::cache_path(catalogue.root());
+
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(parsed) = crate::steam::Index::parse(&bytes) {
+            *index = Some(parsed);
+            return;
+        }
+    }
+
+    shared.publish(|s| {
+        s.working = true;
+        s.status = "baixando o catalogo da Steam".into();
+    });
+
+    let downloaded = async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .ok()?;
+        let response = client.get(crate::steam::APP_LIST_URL).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        Some(response.bytes().await.ok()?.to_vec())
+    }
+    .await;
+
+    match downloaded {
+        Some(bytes) => match crate::steam::Index::parse(&bytes) {
+            Ok(parsed) => {
+                // Interpretar antes de guardar: um arquivo que depois não abre
+                // trocaria uma falha visível agora por uma silenciosa depois.
+                let temporary = path.with_extension("parcial");
+                if std::fs::write(&temporary, &bytes).is_ok() {
+                    let _ = std::fs::rename(&temporary, &path);
+                }
+                let count = parsed.len();
+                *index = Some(parsed);
+                shared.publish(move |s| s.status = format!("{count} jogos no catalogo da Steam"));
+            }
+            Err(error) => shared.publish(move |s| {
+                s.status = format!("o catalogo da Steam nao abriu: {error}")
+            }),
+        },
+        None => shared.publish(|s| s.status = "nao consegui baixar o catalogo da Steam".into()),
+    }
+
+    shared.publish(|s| s.working = false);
+}
+
+/// Baixa a arte dos títulos de catálogo que já têm endereço.
+async fn fetch_catalogue_covers(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue) {
+    let urls: Vec<String> = {
+        let snapshot = shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot
+            .titles
+            .iter()
+            .map(|entry| entry.cover_url.clone())
+            .filter(|url| !url.is_empty())
+            .collect()
+    };
+
+    if urls.is_empty() {
+        return;
+    }
+
+    shared.publish(|s| s.working = true);
+
+    let cache = crate::covers::Cache::at(catalogue.root().join("capas"));
+    let root = cache.root().to_path_buf();
+    let progress = shared.clone();
+
+    crate::covers::fetch_and_store(&urls, root, move |done, total| {
+        progress.publish(move |s| s.status = format!("capas do catalogo {done} de {total}"));
+    })
+    .await;
+
+    shared.publish(|s| {
+        s.working = false;
+        s.status.clear();
+    });
 }

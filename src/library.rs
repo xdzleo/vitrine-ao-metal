@@ -81,6 +81,14 @@ pub struct Library {
     /// como inteiro com sinal e não como opção para caber no mesmo percurso
     /// sequencial dos outros arrays.
     pub cover: Vec<i32>,
+    /// Endereços de arte, concatenados, com um intervalo por jogo.
+    ///
+    /// Mesma técnica dos nomes, e pelo mesmo motivo: um vetor de `String` seria
+    /// um vetor de ponteiros, e percorrer viraria um salto por entrada. Aqui a
+    /// chave é o endereço da arte, que é o que o cache usa — guardá-la junto do
+    /// jogo evita ter que reencontrar de qual lista ele veio.
+    cover_keys: String,
+    cover_span: Vec<(u32, u32)>,
 }
 
 impl Library {
@@ -103,6 +111,8 @@ impl Library {
         self.total.clear();
         self.title_id.clear();
         self.cover.clear();
+        self.cover_keys.clear();
+        self.cover_span.clear();
     }
 
     pub fn push(&mut self, title: &str, source: Source, minutes: u32, title_id: u64) -> usize {
@@ -119,6 +129,7 @@ impl Library {
         self.total.push(0);
         self.title_id.push(title_id);
         self.cover.push(-1);
+        self.cover_span.push((0, 0));
 
         self.title_span.len() - 1
     }
@@ -271,4 +282,22 @@ pub fn placeholder(count: usize) -> Library {
         library.unlocked[index] = (total as usize * (i % 10) / 9) as u16;
     }
     library
+}
+
+impl Library {
+    /// Guarda o endereço da arte deste jogo.
+    ///
+    /// É a chave do cache de capas: quando quem publica troca a arte, o
+    /// endereço muda e a cópia local se invalida sozinha.
+    pub fn set_cover_key(&mut self, index: usize, key: &str) {
+        let start = self.cover_keys.len() as u32;
+        self.cover_keys.push_str(key);
+        let end = self.cover_keys.len() as u32;
+        self.cover_span[index] = (start, end);
+    }
+
+    pub fn cover_key(&self, index: usize) -> &str {
+        let (start, end) = self.cover_span[index];
+        &self.cover_keys[start as usize..end as usize]
+    }
 }

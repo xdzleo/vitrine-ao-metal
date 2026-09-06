@@ -178,6 +178,89 @@ where
     count
 }
 
+/// Baixa, comprime e guarda um conjunto de capas.
+///
+/// Um só lugar para os dois donos de capa — a conta do Xbox e o catálogo —
+/// porque o trabalho é idêntico e duplicá-lo significaria corrigir cada defeito
+/// duas vezes.
+///
+/// EM LOTES DE OITO: quinhentos downloads simultâneos afogam a conexão e fazem
+/// o serviço responder com recusa por excesso. Oito mantém a rede ocupada sem
+/// passar do ponto.
+///
+/// O LOTE INTEIRO VAI JUNTO PARA A COMPRESSÃO, que é o gargalo: dividida pelos
+/// núcleos ela custa 4,8 ms por capa em vez de 27,6, e isso só vale a pena com
+/// um lote na mão. A compressão roda no pool de tarefas bloqueantes porque é
+/// trabalho de processador e travaria as threads que cuidam da rede.
+///
+/// Devolve quantas capas novas ficaram prontas.
+pub async fn fetch_and_store<F>(
+    urls: &[String],
+    cache_root: std::path::PathBuf,
+    mut on_progress: F,
+) -> usize
+where
+    F: FnMut(usize, usize),
+{
+    let cache = Cache::at(cache_root.clone());
+    let pending: Vec<&String> = urls
+        .iter()
+        .filter(|url| !url.is_empty() && cache.get(url).is_none())
+        .collect();
+
+    if pending.is_empty() {
+        return 0;
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    else {
+        return 0;
+    };
+
+    const BATCH: usize = 8;
+    let total = pending.len();
+    let mut done = 0usize;
+
+    for chunk in pending.chunks(BATCH) {
+        let mut downloads = Vec::with_capacity(chunk.len());
+        for url in chunk {
+            let client = client.clone();
+            let url = (*url).clone();
+            downloads.push(async move {
+                let response = client.get(&url).send().await.ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                Some((url, response.bytes().await.ok()?.to_vec()))
+            });
+        }
+
+        let mut sources: Vec<(String, Vec<u8>)> = Vec::with_capacity(chunk.len());
+        for download in downloads {
+            if let Some(pair) = download.await {
+                sources.push(pair);
+            }
+        }
+
+        let root = cache_root.clone();
+        let encoded = tokio::task::spawn_blocking(move || {
+            let cache = Cache::at(root);
+            prepare_many(&sources, |key, blocks| {
+                let _ = cache.put(key, blocks);
+            })
+        })
+        .await
+        .unwrap_or(0);
+
+        done += encoded;
+        on_progress(done, total);
+    }
+
+    done
+}
+
 /* ------------------------------------------------------------------ */
 /* Cache em disco                                                     */
 /* ------------------------------------------------------------------ */

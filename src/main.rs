@@ -25,6 +25,7 @@ mod layout;
 mod library;
 mod reflex;
 mod sources;
+mod steam;
 mod text;
 mod theme;
 mod xbox;
@@ -1328,31 +1329,62 @@ unsafe fn run() -> windows::core::Result<()> {
                 catalogue_titles = snapshot.titles.len();
 
                 // Tira os do catálogo e recoloca; os instalados ficam.
-                let kept: Vec<(String, library::Source, u32, u64, u16, u16, i32)> = (0..lib.len())
+                /* A chave da capa viaja junto. Sem ela, um título instalado
+                 * perderia o vínculo com a arte dele toda vez que o catálogo
+                 * mudasse, e a capa voltaria a ser degradê sem motivo. */
+                struct Kept {
+                    title: String,
+                    source: library::Source,
+                    minutes: u32,
+                    title_id: u64,
+                    unlocked: u16,
+                    total: u16,
+                    cover: i32,
+                    cover_key: String,
+                }
+
+                let kept: Vec<Kept> = (0..lib.len())
                     .filter(|&i| lib.source[i] != library::Source::Catalogue)
-                    .map(|i| {
-                        (
-                            lib.title(i).to_string(),
-                            lib.source[i],
-                            lib.minutes[i],
-                            lib.title_id[i],
-                            lib.unlocked[i],
-                            lib.total[i],
-                            lib.cover[i],
-                        )
+                    .map(|i| Kept {
+                        title: lib.title(i).to_string(),
+                        source: lib.source[i],
+                        minutes: lib.minutes[i],
+                        title_id: lib.title_id[i],
+                        unlocked: lib.unlocked[i],
+                        total: lib.total[i],
+                        cover: lib.cover[i],
+                        cover_key: lib.cover_key(i).to_string(),
                     })
                     .collect();
 
                 lib.clear();
-                for (title, source, minutes, title_id, unlocked, total, cover) in kept {
-                    let index = lib.push(&title, source, minutes, title_id);
-                    lib.unlocked[index] = unlocked;
-                    lib.total[index] = total;
-                    lib.cover[index] = cover;
+                for game in kept {
+                    let index =
+                        lib.push(&game.title, game.source, game.minutes, game.title_id);
+                    lib.unlocked[index] = game.unlocked;
+                    lib.total[index] = game.total;
+                    lib.cover[index] = game.cover;
+                    lib.set_cover_key(index, &game.cover_key);
                 }
+                /* O vetor de texturas precisa caber a biblioteca inteira antes
+                 * de qualquer capa subir, senão a última fatia não teria lugar
+                 * e o cartão dela ficaria com degradê para sempre. */
+                let wanted = (lib.len() + snapshot.titles.len()) as u32;
+                if cover_array.grow_to(&device, wanted)? {
+                    println!("capas: vetor cresceu para {wanted} fatias");
+                }
+
                 for entry in &snapshot.titles {
-                    lib.push(&entry.title, library::Source::Catalogue, 0, 0);
+                    let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
+                    lib.set_cover_key(index, &entry.cover_url);
+                    lib.cover[index] = if entry.cover_url.is_empty() {
+                        -1
+                    } else {
+                        cover_array.slice_of(&entry.cover_url)
+                    };
                 }
+
+                cover_array.scan(&cover_cache);
 
                 order = lib.sorted_by_title();
                 visible = lib.filtered(
@@ -1395,6 +1427,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     lib.total[index] = game.total;
                     // A fatia é consultada pelo endereço da arte. Vale -1
                     // enquanto ela não subiu, e o cartão desenha o degradê.
+                    lib.set_cover_key(index, &game.cover_url);
                     lib.cover[index] = if game.cover_url.is_empty() {
                         -1
                     } else {
@@ -1442,6 +1475,22 @@ unsafe fn run() -> windows::core::Result<()> {
              * ser reapontado. Percorrer a biblioteca inteira aqui é aceitável
              * porque só acontece nos quadros em que uma capa chegou, e o custo
              * some assim que o download termina. */
+            /* Uma fatia nova mudou o mapa; quem ainda aponta para lugar nenhum
+             * é reapontado. Percorrer a biblioteca aqui só acontece nos quadros
+             * em que uma capa chegou, e para de acontecer quando o download
+             * termina. */
+            for index in 0..lib.len() {
+                if lib.cover[index] >= 0 {
+                    continue;
+                }
+                let key = lib.cover_key(index);
+                if key.is_empty() {
+                    continue;
+                }
+                let slice = cover_array.slice_of(key);
+                lib.cover[index] = slice;
+            }
+
             if let Some(games) = xbox_games.as_ref() {
                 for (index, game) in games.iter().enumerate().take(lib.len()) {
                     if lib.cover[index] < 0 && !game.cover_url.is_empty() {

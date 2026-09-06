@@ -346,64 +346,28 @@ async fn load(shared: &Arc<Shared>, session: &Session) {
 /// POR QUE COMPRIMIR EM LOTE E NÃO UMA A UMA: a compressão é o gargalo, e
 /// dividi-la pelos núcleos custa 4,8 ms por capa em vez de 27,6. Juntar o lote
 /// baixado e mandar tudo de uma vez é o que permite isso.
+/// Baixa a arte de capa dos títulos que ainda não estão no cache.
+///
+/// O trabalho em si é o mesmo do catálogo e mora em `covers::fetch_and_store`;
+/// aqui só se decide QUAIS endereços e como o progresso é anunciado.
 async fn fetch_covers(shared: &Arc<Shared>, entries: &[Entry]) {
-    let cache = crate::covers::Cache::open();
-
-    let pending: Vec<&Entry> = entries
+    let urls: Vec<String> = entries
         .iter()
-        .filter(|entry| !entry.cover_url.is_empty() && cache.get(&entry.cover_url).is_none())
+        .map(|entry| entry.cover_url.clone())
         .collect();
 
-    if pending.is_empty() {
-        return;
-    }
+    let cache = crate::covers::Cache::open();
+    let root = cache.root().to_path_buf();
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return,
-    };
+    covers_progress(shared, &urls, root).await;
+}
 
-    const BATCH: usize = 8;
-    let total = pending.len();
-    let mut done = 0usize;
-
-    for chunk in pending.chunks(BATCH) {
-        let mut downloads = Vec::with_capacity(chunk.len());
-        for entry in chunk {
-            let client = client.clone();
-            let url = entry.cover_url.clone();
-            downloads.push(async move {
-                let bytes = client.get(&url).send().await.ok()?.bytes().await.ok()?;
-                Some((url, bytes.to_vec()))
-            });
-        }
-
-        let mut sources: Vec<(String, Vec<u8>)> = Vec::with_capacity(chunk.len());
-        for download in downloads {
-            if let Some(pair) = download.await {
-                sources.push(pair);
-            }
-        }
-
-        /* A compressão é trabalho de processador e bloqueia; mandá-la para o
-         * pool de tarefas bloqueantes impede que ela pare as threads que estão
-         * cuidando da rede. */
-        let cache_root = cache.root().to_path_buf();
-        let encoded = tokio::task::spawn_blocking(move || {
-            let cache = crate::covers::Cache::at(cache_root);
-            crate::covers::prepare_many(&sources, |key, blocks| {
-                let _ = cache.put(key, blocks);
-            })
-        })
-        .await
-        .unwrap_or(0);
-
-        done += encoded;
+async fn covers_progress(shared: &Arc<Shared>, urls: &[String], root: std::path::PathBuf) {
+    let shared = shared.clone();
+    crate::covers::fetch_and_store(urls, root, move |done, total| {
         shared.publish(move |s| s.status = format!("capas {done} de {total}"));
-    }
+    })
+    .await;
 }
 
 /// Erro de biblioteca vira uma linha que cabe na faixa de estado. A mensagem
