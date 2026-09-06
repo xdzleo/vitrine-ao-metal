@@ -58,3 +58,21 @@ A lógica Xbox inteira vem do `xau-core`, embarcado em `vendor/xau-rs`.
 
 O plano de execução e as decisões de arquitetura estão em
 [docs/PLANO.md](docs/PLANO.md).
+
+## Controle
+
+`vitrine.exe --input-probe 10` mede a taxa real do teu controle: mexa no
+analógico durante a sondagem e ele imprime o intervalo entre relatórios.
+
+Dois caminhos, escolhidos sozinho:
+
+- **HID direto** para DualSense, Switch Pro e os controles de 2,4 GHz que
+  entregam mil leituras por segundo. `ReadFile` sobreposto acorda a thread na
+  própria interrupção do USB, sem intervalo de consulta nosso somando atraso.
+- **XInput** para os controles de Xbox, que no Windows não são HID comuns e só
+  o `xusb` enxerga. Sem chamada que bloqueia, então a consulta é feita por um
+  temporizador de alta resolução, não por `Sleep`.
+
+Um controle de Xbox aparece duas vezes na lista de HID: a segunda é a
+"XINPUT compatible HID device", que abre sem erro e nunca entrega relatório
+nenhum. O `IG_` no caminho do dispositivo é o que separa as duas.

@@ -278,6 +278,11 @@ unsafe fn run() -> windows::core::Result<()> {
         match arg.as_str() {
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--shot" => shot = args.next(),
+            "--input-probe" => {
+                let seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
+                probe_input(seconds);
+                return Ok(());
+            }
             other => eprintln!("argumento ignorado: {other}"),
         }
     }
@@ -711,13 +716,15 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
     let events = input::EventQueue::new();
-    let input_thread = input::spawn(events.clone());
+    let input_stats = input::Stats::new();
+    let input_thread = input::spawn(events.clone(), input_stats.clone());
 
     let service = xbox::Service::start();
     let mut xbox_version = 0u64;
 
     let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
     let mut frame_intervals: Vec<f64> = Vec::with_capacity(4096);
+    let mut input_latencies: Vec<f64> = Vec::with_capacity(1024);
     let mut peak_quads = 0usize;
     let mut last_present = Instant::now();
     let mut msg = MSG::default();
@@ -750,8 +757,27 @@ unsafe fn run() -> windows::core::Result<()> {
 
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
-        let pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        while events.pop().is_some() {}
+        let mut pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+
+        /* O controle entra no mesmo saco que o teclado. O instante que cada
+         * evento carrega é guardado à parte: no fim do quadro ele vira a
+         * latência real, do relatório do dispositivo até a apresentação. */
+        let mut oldest_event: Option<u64> = None;
+        while let Some(event) = events.pop() {
+            oldest_event = Some(oldest_event.map_or(event.at, |at: u64| at.min(event.at)));
+            match event.kind {
+                input::Kind::Move(input::Direction::Up) => pending.up += 1,
+                input::Kind::Move(input::Direction::Down) => pending.down += 1,
+                input::Kind::Move(input::Direction::Left) => pending.left += 1,
+                input::Kind::Move(input::Direction::Right) => pending.right += 1,
+                input::Kind::Accept => pending.accept = true,
+                input::Kind::Back => pending.back = true,
+                input::Kind::Menu => pending.toggle_search = true,
+                // O eixo bruto só interessa para rolagem contínua, que ainda
+                // não existe; contá-lo como movimento faria a seleção correr.
+                input::Kind::Axis { .. } => {}
+            }
+        }
 
         if pending.quit {
             running = false;
@@ -905,6 +931,14 @@ unsafe fn run() -> windows::core::Result<()> {
         cpu_times.push(cpu_start.elapsed().as_secs_f64() * 1000.0);
         swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
 
+        /* A latência que interessa, medida e não estimada: do instante em que
+         * o relatório do controle chegou até o instante em que o quadro que o
+         * reflete foi entregue à cadeia de troca. O que falta para o pixel é a
+         * varredura do painel, que não é nossa. */
+        if let Some(at) = oldest_event {
+            input_latencies.push(input::ticks_to_ms(input::qpc().saturating_sub(at)));
+        }
+
         let now = Instant::now();
         frame_intervals.push((now - last_present).as_secs_f64() * 1000.0);
         last_present = now;
@@ -958,6 +992,8 @@ unsafe fn run() -> windows::core::Result<()> {
         arena.peak(),
         arena.capacity()
     );
+
+    report_input(&input_stats, &events, &mut input_latencies);
 
     input_thread.signal();
     let _ = DestroyWindow(hwnd);
@@ -1067,6 +1103,78 @@ fn apply_input(
         ui.scroll = bottom - grid.height;
     }
     ui.scroll = ui.scroll.clamp(0.0, grid.max_scroll());
+}
+
+/// O que o controle entregou, e quanto disso virou latência até a tela.
+///
+/// A taxa aqui é MEDIDA, não a da embalagem: é o intervalo real entre dois
+/// relatórios consecutivos do dispositivo. É a única forma de saber se aquele
+/// "1000 Hz" existe de fato.
+fn report_input(stats: &input::Stats, queue: &input::EventQueue, latencies: &mut Vec<f64>) {
+    let snapshot = stats.snapshot();
+
+    println!("\n=== entrada ===");
+    println!("origem                      {}", snapshot.source.label());
+
+    if snapshot.reports == 0 {
+        println!("relatorios                  nenhum — controle desconectado?");
+        return;
+    }
+
+    println!("relatorios lidos            {}", snapshot.reports);
+    println!(
+        "taxa medida do dispositivo  {:.0} Hz | intervalo {:.3} ms (min {:.3} | max {:.3})",
+        snapshot.mean_hz, snapshot.mean_ms, snapshot.min_ms, snapshot.max_ms
+    );
+    println!("eventos descartados         {}", queue.dropped());
+
+    if latencies.is_empty() {
+        println!("latencia ate a apresentacao nenhum evento chegou durante a medicao");
+        return;
+    }
+
+    let latency = report(latencies);
+    println!(
+        "latencia ate a apresentacao mediana {:.3} ms | p95 {:.3} ms | pior {:.3} ms",
+        latency.0, latency.1, latency.2
+    );
+}
+
+/// Roda só a entrada, sem abrir janela, e conta o que o controle entrega.
+///
+/// Existe porque a pergunta "meu controle é mesmo de mil leituras por segundo?"
+/// não se responde com a embalagem nem com o driver. Mova o analógico e os
+/// botões durante a sondagem: o XInput só publica quando o estado muda, então
+/// controle parado não gera relatório nenhum.
+fn probe_input(seconds: u64) {
+    let queue = input::EventQueue::new();
+    let stats = input::Stats::new();
+    let thread = input::spawn(queue.clone(), stats.clone());
+
+    println!("sondando a entrada por {seconds}s — MEXA no analogico e nos botoes");
+    println!("(o XInput so publica quando o estado muda: controle parado nao gera relatorio)");
+
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(seconds);
+    let mut events = 0u64;
+    let mut tick = 0u64;
+
+    while std::time::Instant::now() < deadline {
+        while queue.pop().is_some() {
+            events += 1;
+        }
+        // Um sinal por segundo, para quem está mexendo saber que está valendo.
+        let elapsed = start.elapsed().as_secs();
+        if elapsed > tick {
+            tick = elapsed;
+            println!("  {tick}s  {} relatorios", stats.reports());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+
+    thread.signal();
+    report_input(&stats, &queue, &mut Vec::new());
+    println!("eventos de navegacao        {events}");
 }
 
 fn report(values: &mut Vec<f64>) -> (f64, f64, f64) {

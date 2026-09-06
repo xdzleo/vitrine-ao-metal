@@ -1,54 +1,64 @@
-//! Entrada: uma thread só dela, e uma fila que nunca trava.
+//! Entrada: uma thread só dela, o relógio do processador em cada leitura, e
+//! uma fila que nunca trava.
 //!
 //! POR QUE UMA THREAD SEPARADA: no laço de desenho, ler a entrada compete com
 //! gravar comandos e esperar a placa. Se o quadro atrasa, a leitura atrasa
-//! junto, e o atraso aparece como o direcional "engasgando" justamente quando a
-//! tela está mais cheia — que é quando a pessoa mais navega. Numa thread
-//! própria, a leitura acontece na cadência do dispositivo (mil vezes por
-//! segundo num controle moderno), independente do que o desenho esteja fazendo.
+//! junto, e o atraso aparece como o direcional "engasgando" justamente quando
+//! a tela está mais cheia. Numa thread própria, a leitura acontece na cadência
+//! do dispositivo, independente do que o desenho esteja fazendo.
 //!
 //! POR QUE A FILA NÃO USA TRAVA: uma trava entre a entrada e o desenho
 //! transforma o pior caso do desenho no pior caso da entrada. Se o laço segura
-//! a trava e é interrompido pelo escalonador, a thread de entrada para de ler
-//! até ele voltar. Com um produtor e um consumidor únicos, dá para trocar
-//! mensagens só com índices atômicos: cada lado escreve no seu, lê o do outro,
-//! e nenhum dos dois espera.
+//! a trava e é interrompido pelo escalonador, a leitura para até ele voltar.
+//! Com um produtor e um consumidor únicos, dá para trocar mensagens só com
+//! índices atômicos: cada lado escreve no seu, lê o do outro, e nenhum espera.
 //!
-//! A ordenação da memória é o que faz isso funcionar, e não é decoração:
-//! `Release` na escrita do produtor e `Acquire` na leitura do consumidor
-//! garantem que quem vê o índice novo também vê o dado que ele descreve.
+//! POR QUE CADA EVENTO CARREGA UM INSTANTE: sem ele não existe medição de
+//! latência, só opinião. O contador de alta resolução é lido no momento em que
+//! o relatório chega do dispositivo; o laço compara com o instante da
+//! apresentação e a diferença é a latência real, do botão até o pixel.
+//!
+//! DOIS CAMINHOS, E O MOTIVO: controle de Xbox no Windows não é um dispositivo
+//! HID comum — ele fala com o driver `xusb`, e só o XInput o enxerga. Todo o
+//! resto (DualSense, Switch Pro, e os controles de 2,4 GHz que anunciam mil
+//! leituras por segundo) é HID de verdade. Os dois caminhos existem porque
+//! nenhum dos dois sozinho cobre os controles que as pessoas têm.
+//!
+//! O caminho HID é o melhor dos dois: `ReadFile` sobreposto acorda a thread
+//! exatamente quando o relatório chega, com zero processamento entre um e
+//! outro. O XInput não tem chamada que bloqueia, então lá é preciso perguntar
+//! em intervalos — e o intervalo é dado por um temporizador de alta resolução,
+//! não por `Sleep`, cuja granularidade é de milissegundos inteiros.
 
-// Fundacao: parte desta API e exercitada pelos testes e sera consumida pelas
-// fases seguintes (ver docs/PLANO.md). O aviso de codigo nao usado seria ruido
-// ate la.
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::Win32::Devices::HumanInterfaceDevice::*;
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::IO::*;
+use windows::Win32::UI::Input::XboxController::*;
 
 /// Potência de dois: o resto da divisão vira uma máscara de bits.
 const CAPACITY: usize = 256;
 const MASK: usize = CAPACITY - 1;
 
-/// O que a entrada tem a dizer ao laço de desenho.
-///
-/// Deliberadamente pequeno e sem ponteiro: a mensagem é copiada, não
-/// referenciada, então não existe pergunta sobre quem é dono do quê nem risco
-/// de o consumidor ler algo que o produtor já reaproveitou.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum InputEvent {
-    /// Direcional, teclado ou analógico já resolvido em direção.
-    Move(Direction),
-    /// Confirmar. `A` no controle, Enter no teclado.
-    Accept,
-    /// Voltar. `B` no controle, Esc no teclado.
-    Back,
-    /// Posição do analógico, para rolagem contínua. De -1 a 1.
-    Axis { x: f32, y: f32 },
-    /// Instante da leitura, em ciclos do contador de alta resolução. É o que
-    /// permite medir a latência real da entrada até o pixel.
-    Timestamp(u64),
-}
+/// Fora desta faixa o analógico conta como direção. O valor é o do próprio
+/// XInput para o analógico esquerdo, em fração do curso total.
+const STICK_DEADZONE: f32 = 0.24;
+/// Depois de um empurrão, o analógico precisa voltar para dentro desta faixa
+/// antes de valer outro. Sem isso, segurar o analógico dispara uma enxurrada
+/// de movimentos e a seleção atravessa a tela.
+const STICK_RELEASE: f32 = 0.16;
+/// Segurando a direção, a repetição começa depois disto e então acelera.
+const REPEAT_FIRST_MS: u64 = 380;
+const REPEAT_NEXT_MS: u64 = 90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -57,6 +67,106 @@ pub enum Direction {
     Left,
     Right,
 }
+
+/// O que a entrada tem a dizer ao laço de desenho.
+///
+/// Deliberadamente pequeno e sem ponteiro: a mensagem é copiada, não
+/// referenciada, então não existe pergunta sobre quem é dono do quê nem risco
+/// de o consumidor ler algo que o produtor já reaproveitou.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// Direcional, analógico ou chapéu, já resolvido em direção.
+    Move(Direction),
+    /// Confirmar. `A` no Xbox, cruz no PlayStation.
+    Accept,
+    /// Voltar. `B` no Xbox, círculo no PlayStation.
+    Back,
+    /// Menu / opções.
+    Menu,
+    /// Posição bruta do analógico, para rolagem contínua. De -1 a 1.
+    Axis { x: f32, y: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputEvent {
+    pub kind: Kind,
+    /// Contador de alta resolução no instante em que o relatório chegou do
+    /// dispositivo. É a origem da medição de latência ponta a ponta.
+    pub at: u64,
+}
+
+impl InputEvent {
+    fn new(kind: Kind, at: u64) -> Self {
+        Self { kind, at }
+    }
+}
+
+/// De onde a entrada está vindo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    None,
+    XInput,
+    Hid,
+}
+
+impl Source {
+    fn code(self) -> u32 {
+        match self {
+            Source::None => 0,
+            Source::XInput => 1,
+            Source::Hid => 2,
+        }
+    }
+
+    fn from_code(code: u32) -> Self {
+        match code {
+            1 => Source::XInput,
+            2 => Source::Hid,
+            _ => Source::None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::None => "nenhum controle",
+            Source::XInput => "XInput (xusb)",
+            Source::Hid => "HID direto",
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Relógio                                                            */
+/* ------------------------------------------------------------------ */
+
+/// Frequência do contador de alta resolução, lida uma vez.
+///
+/// No Windows moderno é fixa e vale para o processo inteiro, então guardar
+/// evita uma chamada por leitura de controle — e são milhares por segundo.
+pub fn qpc_frequency() -> u64 {
+    use std::sync::OnceLock;
+    static FREQUENCY: OnceLock<u64> = OnceLock::new();
+    *FREQUENCY.get_or_init(|| {
+        let mut value = 0i64;
+        unsafe { QueryPerformanceFrequency(&mut value).ok() };
+        value.max(1) as u64
+    })
+}
+
+pub fn qpc() -> u64 {
+    let mut value = 0i64;
+    unsafe { QueryPerformanceCounter(&mut value).ok() };
+    value as u64
+}
+
+/// De ciclos do contador para milissegundos.
+pub fn ticks_to_ms(ticks: u64) -> f64 {
+    ticks as f64 * 1000.0 / qpc_frequency() as f64
+}
+
+/* ------------------------------------------------------------------ */
+/* Fila                                                               */
+/* ------------------------------------------------------------------ */
 
 /// Fila circular de um produtor e um consumidor, sem travas.
 pub struct EventQueue {
@@ -79,7 +189,9 @@ unsafe impl Send for EventQueue {}
 impl EventQueue {
     pub fn new() -> Arc<Self> {
         let slots = (0..CAPACITY)
-            .map(|_| std::cell::UnsafeCell::new(InputEvent::Timestamp(0)))
+            .map(|_| {
+                std::cell::UnsafeCell::new(InputEvent::new(Kind::Axis { x: 0.0, y: 0.0 }, 0))
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
@@ -145,6 +257,90 @@ impl EventQueue {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Estatísticas do dispositivo                                        */
+/* ------------------------------------------------------------------ */
+
+/// O que a thread de entrada mede sobre o próprio dispositivo.
+///
+/// Existe para responder à pergunta que ninguém consegue responder de fora:
+/// **este controle entrega quantas leituras por segundo, de verdade?** A
+/// resposta não está na embalagem nem no driver; está no intervalo entre dois
+/// relatórios consecutivos.
+#[derive(Default)]
+pub struct Stats {
+    source: AtomicU32,
+    reports: AtomicU64,
+    intervals: AtomicU64,
+    sum_ticks: AtomicU64,
+    min_ticks: AtomicU64,
+    max_ticks: AtomicU64,
+}
+
+impl Stats {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            min_ticks: AtomicU64::new(u64::MAX),
+            ..Default::default()
+        })
+    }
+
+    fn record(&self, gap: u64) {
+        self.reports.fetch_add(1, Ordering::Relaxed);
+        if gap == 0 {
+            return;
+        }
+        self.intervals.fetch_add(1, Ordering::Relaxed);
+        self.sum_ticks.fetch_add(gap, Ordering::Relaxed);
+        self.min_ticks.fetch_min(gap, Ordering::Relaxed);
+        self.max_ticks.fetch_max(gap, Ordering::Relaxed);
+    }
+
+    pub fn reports(&self) -> u64 {
+        self.reports.load(Ordering::Relaxed)
+    }
+
+    fn set_source(&self, source: Source) {
+        self.source.store(source.code(), Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> StatsSnapshot {
+        let intervals = self.intervals.load(Ordering::Relaxed);
+        let sum = self.sum_ticks.load(Ordering::Relaxed);
+        let min = self.min_ticks.load(Ordering::Relaxed);
+        let max = self.max_ticks.load(Ordering::Relaxed);
+
+        let mean_ms = if intervals > 0 {
+            ticks_to_ms(sum / intervals)
+        } else {
+            0.0
+        };
+
+        StatsSnapshot {
+            source: Source::from_code(self.source.load(Ordering::Relaxed)),
+            reports: self.reports.load(Ordering::Relaxed),
+            mean_hz: if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
+            mean_ms,
+            min_ms: if min == u64::MAX { 0.0 } else { ticks_to_ms(min) },
+            max_ms: ticks_to_ms(max),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StatsSnapshot {
+    pub source: Source,
+    pub reports: u64,
+    pub mean_hz: f64,
+    pub mean_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+}
+
+/* ------------------------------------------------------------------ */
+/* Thread                                                             */
+/* ------------------------------------------------------------------ */
+
 /// Sinaliza à thread de entrada que é hora de encerrar.
 pub struct InputShutdown(Arc<AtomicBool>);
 
@@ -157,36 +353,51 @@ impl InputShutdown {
 /// Sobe a thread de entrada.
 ///
 /// A prioridade de tempo crítico e a fixação a um núcleo não são exagero: uma
-/// thread que lê a mil por segundo e faz quase nada é a candidata perfeita a
-/// ser preterida pelo escalonador, e cada vez que isso acontece a entrada
-/// engasga. Fixá-la também evita que ela migre entre núcleos e perca o cache.
-pub fn spawn(_queue: Arc<EventQueue>) -> InputShutdown {
-    // A fila entra em uso quando a leitura dos dispositivos chegar; ate la o
-    // parametro existe para fixar a assinatura e o dono desde ja.
-    let running = Arc::new(AtomicBool::new(false));
-    let shutdown = InputShutdown(running.clone());
+/// thread que acorda mil vezes por segundo e faz quase nada é a candidata
+/// perfeita a ser preterida pelo escalonador, e cada vez que isso acontece a
+/// entrada engasga. Fixá-la também evita que ela migre entre núcleos e perca o
+/// cache a cada migração.
+///
+/// O núcleo 1, e não o 0: o zero costuma receber as interrupções do sistema, e
+/// dividir com elas anula o ganho de fixar.
+pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
+    let stop = Arc::new(AtomicBool::new(false));
+    let shutdown = InputShutdown(stop.clone());
 
     std::thread::Builder::new()
-        .name("hydra-shell-input".into())
-        .spawn(move || {
-            #[cfg(windows)]
-            unsafe {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadAffinityMask, SetThreadPriority,
-                    THREAD_PRIORITY_TIME_CRITICAL,
-                };
+        .name("vitrine-input".into())
+        .spawn(move || unsafe {
+            let thread = GetCurrentThread();
+            let _ = SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+            SetThreadAffinityMask(thread, 0b10);
 
-                let thread = GetCurrentThread();
-                let _ = SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
-                // Núcleo 1, e não o 0: o zero costuma receber as interrupções
-                // do sistema, e dividir com elas anula o ganho de fixar.
-                SetThreadAffinityMask(thread, 0b10);
-            }
+            let mut state = Navigator::default();
 
-            while !running.load(Ordering::Acquire) {
-                // A leitura de verdade dos dispositivos entra na fase 1; por
-                // ora a thread existe para provar o caminho e a fila.
-                std::thread::yield_now();
+            // Um dispositivo HID que abre mas não entrega nada não pode ser
+            // tentado de novo em laço: ele prenderia a entrada num caminho
+            // morto. Uma vez que falha, o XInput assume.
+            let mut hid_usable = true;
+
+            while !stop.load(Ordering::Acquire) {
+                let hid = if hid_usable { HidGamepad::find() } else { None };
+
+                if let Some(device) = hid {
+                    stats.set_source(Source::Hid);
+                    let before = stats.reports();
+                    device.run(&queue, &stats, &stop, &mut state);
+                    if stats.reports() == before {
+                        hid_usable = false;
+                    }
+                } else if xinput_present() {
+                    stats.set_source(Source::XInput);
+                    run_xinput(&queue, &stats, &stop, &mut state);
+                } else {
+                    stats.set_source(Source::None);
+                    hid_usable = true; // nada conectado: vale procurar de novo
+                    // Procurar controle não é urgente; meio segundo entre
+                    // tentativas mantém a thread praticamente ociosa.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
             }
         })
         .expect("não consegui criar a thread de entrada");
@@ -194,19 +405,582 @@ pub fn spawn(_queue: Arc<EventQueue>) -> InputShutdown {
     shutdown
 }
 
+/* ------------------------------------------------------------------ */
+/* Direção a partir de eixos e botões                                 */
+/* ------------------------------------------------------------------ */
+
+/// Transforma posição contínua em movimento discreto de foco.
+///
+/// É a peça que decide se navegar "parece bom". Empurrar o analógico uma vez
+/// tem que andar uma casa; segurar tem que repetir, mas nem rápido demais (a
+/// seleção foge) nem devagar demais (parece travado). Os três números no topo
+/// do arquivo são o ajuste.
+#[derive(Default)]
+struct Navigator {
+    latched: Option<Direction>,
+    /// Instante do último movimento emitido, em ciclos do contador.
+    last: u64,
+    /// Já passou da primeira repetição? Depois dela o intervalo encurta.
+    repeating: bool,
+    buttons: u32,
+}
+
+impl Navigator {
+    fn axis(&mut self, x: f32, y: f32, at: u64, queue: &EventQueue) {
+        let magnitude = (x * x + y * y).sqrt();
+
+        if magnitude < STICK_RELEASE {
+            self.latched = None;
+            self.repeating = false;
+            return;
+        }
+        if magnitude < STICK_DEADZONE {
+            return;
+        }
+
+        // O eixo dominante vence: diagonal em grade de cartões é ambígua, e
+        // escolher um dos dois é sempre melhor que andar em L.
+        let direction = if x.abs() > y.abs() {
+            if x > 0.0 {
+                Direction::Right
+            } else {
+                Direction::Left
+            }
+        } else if y > 0.0 {
+            Direction::Down
+        } else {
+            Direction::Up
+        };
+
+        self.step(direction, at, queue);
+    }
+
+    fn step(&mut self, direction: Direction, at: u64, queue: &EventQueue) {
+        let frequency = qpc_frequency();
+        let elapsed_ms = if self.last == 0 {
+            u64::MAX
+        } else {
+            (at.saturating_sub(self.last)) * 1000 / frequency
+        };
+
+        let fresh = self.latched != Some(direction);
+        let due = if self.repeating {
+            elapsed_ms >= REPEAT_NEXT_MS
+        } else {
+            elapsed_ms >= REPEAT_FIRST_MS
+        };
+
+        if fresh {
+            self.latched = Some(direction);
+            self.repeating = false;
+            self.last = at;
+            queue.push(InputEvent::new(Kind::Move(direction), at));
+        } else if due {
+            self.repeating = true;
+            self.last = at;
+            queue.push(InputEvent::new(Kind::Move(direction), at));
+        }
+    }
+
+    fn release(&mut self) {
+        self.latched = None;
+        self.repeating = false;
+    }
+
+    /// Emite só as bordas de subida: apertar dispara uma vez, segurar não
+    /// repete. Confirmar duas vezes por engano é pior que não confirmar.
+    fn button_edges(&mut self, pressed: u32, at: u64, queue: &EventQueue, map: &[(u32, Kind)]) {
+        let rising = pressed & !self.buttons;
+        self.buttons = pressed;
+        for (bit, kind) in map {
+            if rising & bit != 0 {
+                queue.push(InputEvent::new(*kind, at));
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* XInput                                                             */
+/* ------------------------------------------------------------------ */
+
+unsafe fn xinput_present() -> bool {
+    let mut state = XINPUT_STATE::default();
+    (0..4).any(|slot| XInputGetState(slot, &mut state) == 0)
+}
+
+/// Lê o primeiro slot conectado, na cadência do temporizador.
+///
+/// POR QUE UM TEMPORIZADOR DE ALTA RESOLUÇÃO E NÃO `Sleep(1)`: a granularidade
+/// padrão do escalonador é de aproximadamente 15 ms, e mesmo com o período de
+/// temporização reduzido para 1 ms o `Sleep` continua arredondando para cima.
+/// O temporizador de alta resolução acorda no instante pedido, e faz isso sem
+/// queimar processador — que é o que uma espera ocupada faria.
+///
+/// POR QUE MEDIR PELO NÚMERO DE PACOTE: o XInput não avisa quando há novidade;
+/// ele devolve o último estado conhecido. O `dwPacketNumber` só muda quando o
+/// estado realmente mudou, então contar as mudanças dele é o que revela a taxa
+/// verdadeira do dispositivo — e não a taxa com que nós perguntamos.
+unsafe fn run_xinput(
+    queue: &EventQueue,
+    stats: &Stats,
+    stop: &AtomicBool,
+    navigator: &mut Navigator,
+) {
+    let timer = match CreateWaitableTimerExW(
+        None,
+        None,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS.0,
+    ) {
+        Ok(timer) => timer,
+        Err(_) => return,
+    };
+
+    // Negativo é tempo relativo, em unidades de 100 ns. -10_000 = 1 ms.
+    let period = -10_000i64;
+    if SetWaitableTimer(timer, &period, 1, None, None, false).is_err() {
+        let _ = CloseHandle(timer);
+        return;
+    }
+
+    const MAP: [(u32, Kind); 3] = [
+        (XINPUT_GAMEPAD_A.0 as u32, Kind::Accept),
+        (XINPUT_GAMEPAD_B.0 as u32, Kind::Back),
+        (XINPUT_GAMEPAD_START.0 as u32, Kind::Menu),
+    ];
+
+    let mut previous_packet = 0u32;
+    let mut previous_at = 0u64;
+
+    while !stop.load(Ordering::Acquire) {
+        if WaitForSingleObject(timer, 100) != WAIT_OBJECT_0 {
+            continue;
+        }
+
+        let mut state = XINPUT_STATE::default();
+        if XInputGetState(0, &mut state) != 0 {
+            navigator.release();
+            break; // desconectou: volta a procurar
+        }
+
+        if state.dwPacketNumber == previous_packet {
+            continue;
+        }
+        previous_packet = state.dwPacketNumber;
+
+        // O primeiro relatório não tem intervalo: só a partir do segundo é que
+        // existe distância entre dois, e é ela que revela a taxa real.
+        let at = qpc();
+        stats.record(if previous_at == 0 {
+            0
+        } else {
+            at.saturating_sub(previous_at)
+        });
+        previous_at = at;
+
+        let pad = &state.Gamepad;
+        let buttons = pad.wButtons.0 as u32;
+
+        // O direcional de setas tem prioridade sobre o analógico: quem aperta
+        // a seta quer uma casa exata, não uma direção interpretada.
+        let dpad = if buttons & XINPUT_GAMEPAD_DPAD_UP.0 as u32 != 0 {
+            Some(Direction::Up)
+        } else if buttons & XINPUT_GAMEPAD_DPAD_DOWN.0 as u32 != 0 {
+            Some(Direction::Down)
+        } else if buttons & XINPUT_GAMEPAD_DPAD_LEFT.0 as u32 != 0 {
+            Some(Direction::Left)
+        } else if buttons & XINPUT_GAMEPAD_DPAD_RIGHT.0 as u32 != 0 {
+            Some(Direction::Right)
+        } else {
+            None
+        };
+
+        let x = pad.sThumbLX as f32 / 32767.0;
+        // O eixo Y do XInput cresce para cima; a tela cresce para baixo.
+        let y = -(pad.sThumbLY as f32) / 32767.0;
+
+        match dpad {
+            Some(direction) => navigator.step(direction, at, queue),
+            None => navigator.axis(x, y, at, queue),
+        }
+
+        queue.push(InputEvent::new(Kind::Axis { x, y }, at));
+        navigator.button_edges(buttons, at, queue, &MAP);
+    }
+
+    let _ = CloseHandle(timer);
+}
+
+/* ------------------------------------------------------------------ */
+/* HID                                                                */
+/* ------------------------------------------------------------------ */
+
+/// Um controle HID aberto, com o que é preciso para interpretar os relatórios.
+struct HidGamepad {
+    handle: HANDLE,
+    preparsed: PHIDP_PREPARSED_DATA,
+    report_len: usize,
+    /// Faixa lógica dos eixos X e Y, para normalizar de -1 a 1.
+    x_range: (i32, i32),
+    y_range: (i32, i32),
+    has_hat: bool,
+    hat_range: (i32, i32),
+}
+
+impl HidGamepad {
+    /// Procura o primeiro dispositivo HID que se declara joystick ou gamepad.
+    unsafe fn find() -> Option<Self> {
+        let guid: GUID = HidD_GetHidGuid();
+
+        let set = SetupDiGetClassDevsW(
+            Some(&guid),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+        .ok()?;
+
+        let mut index = 0u32;
+        let mut found = None;
+
+        loop {
+            let mut interface = SP_DEVICE_INTERFACE_DATA {
+                cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInterfaces(set, None, &guid, index, &mut interface).is_err() {
+                break;
+            }
+            index += 1;
+
+            let mut required = 0u32;
+            let _ = SetupDiGetDeviceInterfaceDetailW(
+                set,
+                &interface,
+                None,
+                0,
+                Some(&mut required),
+                None,
+            );
+            if required == 0 {
+                continue;
+            }
+
+            let mut buffer = vec![0u8; required as usize];
+            let detail = buffer.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            // O campo de tamanho descreve o cabeçalho, não o buffer inteiro:
+            // 8 bytes em 64 bits, 6 em 32. É a exigência da API, e errar aqui
+            // faz a chamada falhar com "parâmetro inválido".
+            (*detail).cbSize = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
+
+            if SetupDiGetDeviceInterfaceDetailW(
+                set,
+                &interface,
+                Some(detail),
+                required,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+
+            let path = PCWSTR::from_raw((*detail).DevicePath.as_ptr());
+            if let Some(device) = Self::open(path) {
+                found = Some(device);
+                break;
+            }
+        }
+
+        let _ = SetupDiDestroyDeviceInfoList(set);
+        found
+    }
+
+    unsafe fn open(path: PCWSTR) -> Option<Self> {
+        /* ARMADILHA: um controle de Xbox aparece DUAS vezes. Uma como
+         * `XboxComposite`, que só o XInput enxerga, e outra como "XINPUT
+         * compatible HID device" — que se declara gamepad, abre sem erro e
+         * nunca entrega um relatório sequer. Quem abrir esse segundo fica
+         * esperando para sempre, e o sintoma é um controle que o sistema
+         * mostra conectado e o programa jura que está mudo.
+         *
+         * O sinal que separa os dois é o `IG_` no caminho do dispositivo. É a
+         * mesma marca que a documentação da Microsoft usa para distinguir
+         * dispositivo de XInput de dispositivo de DirectInput. */
+        if let Ok(text) = path.to_string() {
+            if text.to_ascii_lowercase().contains("ig_") {
+                return None;
+            }
+        }
+
+        // Compartilhar leitura e escrita é obrigatório: o Windows já mantém o
+        // dispositivo aberto, e pedir acesso exclusivo falharia sempre.
+        let handle = CreateFileW(
+            path,
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            None,
+        )
+        .ok()?;
+
+        let mut preparsed = PHIDP_PREPARSED_DATA::default();
+        if !HidD_GetPreparsedData(handle, &mut preparsed).as_bool() {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+
+        let mut caps = HIDP_CAPS::default();
+        if HidP_GetCaps(preparsed, &mut caps).is_err() {
+            HidD_FreePreparsedData(preparsed);
+            let _ = CloseHandle(handle);
+            return None;
+        }
+
+        // Página 0x01 é "controles genéricos de mesa"; uso 4 é joystick e 5 é
+        // gamepad. Teclado e mouse também são HID, e sem este filtro a busca
+        // acharia o mouse primeiro.
+        let is_gamepad = caps.UsagePage == 0x01 && (caps.Usage == 0x04 || caps.Usage == 0x05);
+        if !is_gamepad || caps.InputReportByteLength == 0 {
+            HidD_FreePreparsedData(preparsed);
+            let _ = CloseHandle(handle);
+            return None;
+        }
+
+        // Faixa lógica de cada eixo: sem ela não dá para normalizar, porque
+        // cada controle usa uma escala diferente (8 bits, 12 bits, 16 bits).
+        let mut count = caps.NumberInputValueCaps;
+        let mut value_caps = vec![HIDP_VALUE_CAPS::default(); count as usize];
+        let _ = HidP_GetValueCaps(HidP_Input, value_caps.as_mut_ptr(), &mut count, preparsed);
+
+        let mut x_range = (0, 255);
+        let mut y_range = (0, 255);
+        let mut hat_range = (0, 7);
+        let mut has_hat = false;
+
+        for cap in value_caps.iter().take(count as usize) {
+            if cap.UsagePage != 0x01 || cap.IsRange.as_bool() {
+                continue;
+            }
+            let usage = cap.Anonymous.NotRange.Usage;
+            let range = (cap.LogicalMin, cap.LogicalMax);
+            match usage {
+                0x30 => x_range = range,
+                0x31 => y_range = range,
+                0x39 => {
+                    has_hat = true;
+                    hat_range = range;
+                }
+                _ => {}
+            }
+        }
+
+        Some(Self {
+            handle,
+            preparsed,
+            report_len: caps.InputReportByteLength as usize,
+            x_range,
+            y_range,
+            has_hat,
+            hat_range,
+        })
+    }
+
+    /// Laço de leitura: bloqueia até o relatório chegar e marca a hora nele.
+    ///
+    /// Este é o caminho de menor latência que o Windows oferece para um
+    /// dispositivo HID. A thread fica dormindo no evento e é acordada pela
+    /// própria interrupção do USB; não há intervalo de consulta nosso somando
+    /// atraso, e não há fila de mensagens de janela no meio.
+    unsafe fn run(
+        &self,
+        queue: &EventQueue,
+        stats: &Stats,
+        stop: &AtomicBool,
+        navigator: &mut Navigator,
+    ) {
+        let event = match CreateEventW(None, true, false, None) {
+            Ok(event) => event,
+            Err(_) => return,
+        };
+
+        let mut report = vec![0u8; self.report_len];
+        let mut previous_at = 0u64;
+        let mut buttons_previous = 0u32;
+
+        const MAP: [(u32, Kind); 3] = [
+            (1 << 0, Kind::Accept),
+            (1 << 1, Kind::Back),
+            (1 << 9, Kind::Menu),
+        ];
+
+        while !stop.load(Ordering::Acquire) {
+            let mut overlapped = OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            };
+            let _ = ResetEvent(event);
+
+            let pending = ReadFile(
+                self.handle,
+                Some(report.as_mut_slice()),
+                None,
+                Some(&mut overlapped),
+            );
+
+            if pending.is_err() {
+                let code = windows::Win32::Foundation::GetLastError();
+                if code != windows::Win32::Foundation::ERROR_IO_PENDING {
+                    break; // desconectou
+                }
+            }
+
+            // Cem milissegundos de espera máxima só para poder conferir o
+            // pedido de encerrar; o caso comum acorda muito antes disso.
+            if WaitForSingleObject(event, 100) != WAIT_OBJECT_0 {
+                let _ = CancelIo(self.handle);
+                continue;
+            }
+
+            let at = qpc();
+
+            let mut transferred = 0u32;
+            if GetOverlappedResult(self.handle, &overlapped, &mut transferred, false).is_err() {
+                break;
+            }
+            if transferred == 0 {
+                continue;
+            }
+
+            stats.record(if previous_at == 0 {
+                0
+            } else {
+                at.saturating_sub(previous_at)
+            });
+            previous_at = at;
+
+            let slice = &mut report[..transferred as usize];
+
+            let x = normalize(self.value(slice, 0x30), self.x_range);
+            let y = normalize(self.value(slice, 0x31), self.y_range);
+
+            let hat = if self.has_hat {
+                self.hat_direction(slice)
+            } else {
+                None
+            };
+
+            match hat {
+                Some(direction) => navigator.step(direction, at, queue),
+                None => navigator.axis(x, y, at, queue),
+            }
+
+            queue.push(InputEvent::new(Kind::Axis { x, y }, at));
+
+            let buttons = self.buttons(slice);
+            if buttons != buttons_previous {
+                buttons_previous = buttons;
+            }
+            navigator.button_edges(buttons, at, queue, &MAP);
+        }
+
+        let _ = CloseHandle(event);
+    }
+
+    unsafe fn value(&self, report: &mut [u8], usage: u16) -> Option<i32> {
+        let mut raw = 0u32;
+        let status =
+            HidP_GetUsageValue(HidP_Input, 0x01, 0, usage, &mut raw, self.preparsed, report);
+        status.is_ok().then_some(raw as i32)
+    }
+
+    /// O chapéu de oito posições vira direção. Fora da faixa lógica significa
+    /// "centro", que é como quase todo controle representa "nada apertado".
+    unsafe fn hat_direction(&self, report: &mut [u8]) -> Option<Direction> {
+        let raw = self.value(report, 0x39)?;
+        let position = raw - self.hat_range.0;
+        if !(0..=7).contains(&position) {
+            return None;
+        }
+        Some(match position {
+            0 | 1 => Direction::Up,
+            2 => Direction::Right,
+            3 | 4 => Direction::Down,
+            5 => Direction::Left,
+            6 => Direction::Left,
+            _ => Direction::Up,
+        })
+    }
+
+    unsafe fn buttons(&self, report: &mut [u8]) -> u32 {
+        let mut usages = [0u16; 32];
+        let mut length = usages.len() as u32;
+        if HidP_GetUsages(
+            HidP_Input,
+            0x09,
+            0,
+            usages.as_mut_ptr(),
+            &mut length,
+            self.preparsed,
+            report,
+        )
+        .is_err()
+        {
+            return 0;
+        }
+
+        let mut mask = 0u32;
+        for usage in usages.iter().take(length as usize) {
+            // Botões são numerados a partir de 1; o bit 0 é o primeiro.
+            if *usage >= 1 && *usage <= 32 {
+                mask |= 1 << (usage - 1);
+            }
+        }
+        mask
+    }
+}
+
+impl Drop for HidGamepad {
+    fn drop(&mut self) {
+        unsafe {
+            HidD_FreePreparsedData(self.preparsed);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// De faixa lógica do dispositivo para -1 a 1, com o centro em zero.
+fn normalize(value: Option<i32>, range: (i32, i32)) -> f32 {
+    let Some(value) = value else { return 0.0 };
+    let (low, high) = range;
+    if high <= low {
+        return 0.0;
+    }
+    let span = (high - low) as f32;
+    ((value - low) as f32 / span) * 2.0 - 1.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(kind: Kind) -> InputEvent {
+        InputEvent::new(kind, 0)
+    }
 
     #[test]
     fn entrega_na_ordem_em_que_entrou() {
         let queue = EventQueue::new();
 
-        queue.push(InputEvent::Move(Direction::Down));
-        queue.push(InputEvent::Accept);
+        queue.push(event(Kind::Move(Direction::Down)));
+        queue.push(event(Kind::Accept));
 
-        assert_eq!(queue.pop(), Some(InputEvent::Move(Direction::Down)));
-        assert_eq!(queue.pop(), Some(InputEvent::Accept));
+        assert_eq!(queue.pop().map(|e| e.kind), Some(Kind::Move(Direction::Down)));
+        assert_eq!(queue.pop().map(|e| e.kind), Some(Kind::Accept));
         assert_eq!(queue.pop(), None);
     }
 
@@ -215,10 +989,10 @@ mod tests {
         let queue = EventQueue::new();
 
         for _ in 0..CAPACITY {
-            assert!(queue.push(InputEvent::Back));
+            assert!(queue.push(event(Kind::Back)));
         }
 
-        assert!(!queue.push(InputEvent::Back), "aceitou além da capacidade");
+        assert!(!queue.push(event(Kind::Back)), "aceitou além da capacidade");
         assert_eq!(queue.dropped(), 1);
     }
 
@@ -228,12 +1002,12 @@ mod tests {
 
         // Três voltas completas: se os índices e a máscara estivessem errados,
         // o dado sairia trocado ou a fila travaria aqui.
-        for round in 0..3 {
+        for round in 0..3u64 {
             for _ in 0..CAPACITY {
-                queue.push(InputEvent::Timestamp(round));
+                queue.push(InputEvent::new(Kind::Accept, round));
             }
             for _ in 0..CAPACITY {
-                assert_eq!(queue.pop(), Some(InputEvent::Timestamp(round)));
+                assert_eq!(queue.pop().map(|e| e.at), Some(round));
             }
         }
 
@@ -250,7 +1024,7 @@ mod tests {
         let sender = std::thread::spawn(move || {
             let mut sent = 0usize;
             while sent < total {
-                if producer.push(InputEvent::Timestamp(sent as u64)) {
+                if producer.push(InputEvent::new(Kind::Accept, sent as u64)) {
                     sent += 1;
                 }
             }
@@ -265,5 +1039,73 @@ mod tests {
 
         sender.join().unwrap();
         assert_eq!(received, total);
+    }
+
+    #[test]
+    fn analogico_anda_uma_casa_por_empurrao() {
+        let queue = EventQueue::new();
+        let mut navigator = Navigator::default();
+        let frequency = qpc_frequency();
+
+        // Empurrado e segurado: o primeiro instante move, o seguinte não,
+        // porque a primeira repetição ainda não venceu.
+        navigator.axis(0.0, 1.0, frequency, &queue);
+        navigator.axis(0.0, 1.0, frequency + frequency / 100, &queue);
+
+        assert_eq!(queue.pop().map(|e| e.kind), Some(Kind::Move(Direction::Down)));
+        assert_eq!(queue.pop(), None, "segurar repetiu cedo demais");
+    }
+
+    #[test]
+    fn analogico_solto_rearma_o_movimento() {
+        let queue = EventQueue::new();
+        let mut navigator = Navigator::default();
+        let frequency = qpc_frequency();
+
+        navigator.axis(0.0, 1.0, frequency, &queue);
+        navigator.axis(0.0, 0.0, frequency * 2, &queue); // soltou
+        navigator.axis(0.0, 1.0, frequency * 3, &queue);
+
+        assert_eq!(queue.pop().map(|e| e.kind), Some(Kind::Move(Direction::Down)));
+        assert_eq!(
+            queue.pop().map(|e| e.kind),
+            Some(Kind::Move(Direction::Down)),
+            "soltar e empurrar de novo tem que mover outra vez"
+        );
+    }
+
+    #[test]
+    fn zona_morta_ignora_tremor() {
+        let queue = EventQueue::new();
+        let mut navigator = Navigator::default();
+
+        navigator.axis(0.05, 0.05, qpc_frequency(), &queue);
+        assert_eq!(queue.pop(), None, "tremor do analogico virou movimento");
+    }
+
+    #[test]
+    fn botao_dispara_na_borda_de_subida() {
+        let queue = EventQueue::new();
+        let mut navigator = Navigator::default();
+        let map = [(1u32, Kind::Accept)];
+
+        navigator.button_edges(1, 10, &queue, &map);
+        navigator.button_edges(1, 20, &queue, &map); // ainda apertado
+        navigator.button_edges(0, 30, &queue, &map); // soltou
+        navigator.button_edges(1, 40, &queue, &map); // apertou de novo
+
+        assert_eq!(queue.pop().map(|e| e.kind), Some(Kind::Accept));
+        assert_eq!(queue.pop().map(|e| e.kind), Some(Kind::Accept));
+        assert_eq!(queue.pop(), None, "segurar o botao repetiu");
+    }
+
+    #[test]
+    fn normaliza_a_faixa_logica_do_dispositivo() {
+        assert!((normalize(Some(0), (0, 255)) + 1.0).abs() < 0.01);
+        assert!(normalize(Some(128), (0, 255)).abs() < 0.01);
+        assert!((normalize(Some(255), (0, 255)) - 1.0).abs() < 0.01);
+        // Faixa de 12 bits, como a de vários controles modernos.
+        assert!(normalize(Some(2048), (0, 4095)).abs() < 0.01);
+        assert_eq!(normalize(None, (0, 255)), 0.0);
     }
 }
