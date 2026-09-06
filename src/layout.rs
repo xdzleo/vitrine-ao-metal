@@ -268,6 +268,17 @@ impl DetailAction {
         [DetailAction::Play, DetailAction::Favorite, DetailAction::Back];
 }
 
+/// Uma conquista, como a ficha a mostra.
+#[derive(Clone, Debug, Default)]
+pub struct AchievementRow {
+    pub name: String,
+    pub description: String,
+    pub unlocked: bool,
+    pub unlocked_on: String,
+    pub gamerscore: u32,
+    pub secret: bool,
+}
+
 /// Uma fonte cadastrada, como as configurações a mostram.
 #[derive(Clone, Debug, Default)]
 pub struct SourceRow {
@@ -300,6 +311,8 @@ pub struct UiState {
     pub detail: usize,
     /// Qual ação da ficha está em foco.
     pub detail_action: usize,
+    /// As conquistas do título que a ficha mostra.
+    pub achievements: Vec<AchievementRow>,
 }
 
 impl Default for UiState {
@@ -321,6 +334,7 @@ impl Default for UiState {
             sources_path: String::new(),
             detail: 0,
             detail_action: 0,
+            achievements: Vec::new(),
         }
     }
 }
@@ -728,60 +742,130 @@ fn detail(
     list.text(tiny, right, y, "CONQUISTAS", theme.foreground);
     y += tiny.line_height + s(12.0);
 
-    if total == 0 {
+    if ui.achievements.is_empty() {
         list.text(
             body,
             right,
             y,
-            "Sem conquistas conhecidas para este titulo.",
+            if total == 0 {
+                "Sem conquistas conhecidas para este titulo."
+            } else {
+                "Conecte a conta do Xbox para ver a lista."
+            },
             alpha(theme.foreground, 0.42),
         );
     } else {
-        /* A lista individual ainda não é buscada — a conta traz só a CONTAGEM
-         * por título, e buscar as conquistas de todos custaria uma consulta por
-         * jogo. A barra acima já diz quantas faltam; o nome de cada uma entra
-         * quando a busca por título existir. */
-        let rows = ((height - y - s(40.0)) / s(64.0)).floor().max(0.0) as usize;
-        let shown = (unlocked as usize).min(rows.min(6));
+        // Duas colunas, como na referência. Só o que cabe até o pé da tela:
+        // rolagem na lista entra quando fizer falta.
+        let row_h = s(56.0);
+        let row_gap = s(8.0);
+        let rows = ((height - y - s(40.0)) / (row_h + row_gap)).floor().max(0.0) as usize;
+        let shown = ui.achievements.len().min(rows * 2);
         let row_w = (column - card_gap) / 2.0;
+        let micro = atlas.font(fonts.micro);
 
-        for index in 0..shown {
+        for (index, achievement) in ui.achievements.iter().take(shown).enumerate() {
             let rx = right + (index % 2) as f32 * (row_w + card_gap);
-            let ry = y + (index / 2) as f32 * s(64.0);
+            let ry = y + (index / 2) as f32 * (row_h + row_gap);
 
+            /* A obtida se destaca da que falta. Sem essa diferença, a lista
+             * vira um paredão uniforme e a pessoa não sabe onde está. */
             list.bordered(
                 rx,
                 ry,
                 row_w,
-                s(56.0),
-                alpha(theme.foreground, 0.045),
-                alpha(theme.foreground, 0.10),
+                row_h,
+                alpha(
+                    if achievement.unlocked {
+                        theme.accent
+                    } else {
+                        theme.foreground
+                    },
+                    if achievement.unlocked { 0.10 } else { 0.035 },
+                ),
+                alpha(theme.foreground, if achievement.unlocked { 0.16 } else { 0.08 }),
                 1.0,
                 theme.corner_radius.max(5.0),
             );
-            // Espaço do ícone, que vem quando a busca por título existir.
-            list.rect(
+
+            // Marca no lugar do ícone, que ainda não é baixado.
+            let badge = s(36.0);
+            list.bordered(
                 rx + s(10.0),
-                ry + s(10.0),
-                s(36.0),
-                s(36.0),
-                alpha(theme.accent, 0.20),
+                ry + (row_h - badge) * 0.5,
+                badge,
+                badge,
+                alpha(
+                    theme.accent,
+                    if achievement.unlocked { 0.28 } else { 0.08 },
+                ),
+                TRANSPARENT,
+                0.0,
                 s(4.0),
             );
+            if achievement.unlocked {
+                let check = "\u{2713}";
+                list.text_centered_y(
+                    chip_font,
+                    rx + s(10.0) + (badge - chip_font.measure(check)) * 0.5,
+                    ry + (row_h - badge) * 0.5,
+                    badge,
+                    check,
+                    theme.bright_foreground,
+                );
+            }
+
+            /* SECRETA E NÃO OBTIDA NÃO REVELA O NOME. É a única regra de
+             * conteúdo que as conquistas têm, e quebrá-la estraga o jogo de
+             * quem ainda está jogando. */
+            let (name, detail_line) = if achievement.secret {
+                ("Conquista secreta".to_string(), String::new())
+            } else {
+                (
+                    achievement.name.clone(),
+                    if achievement.unlocked && !achievement.unlocked_on.is_empty() {
+                        format!("OBTIDA EM {}", achievement.unlocked_on)
+                    } else {
+                        achievement.description.clone()
+                    },
+                )
+            };
+
+            let text_x = rx + s(56.0);
+            let text_w = row_w - s(56.0) - s(52.0);
+
             list.text(
                 chip_font,
-                rx + s(56.0),
-                ry + s(12.0),
-                "Conquista obtida",
-                theme.foreground,
+                text_x,
+                ry + s(10.0),
+                &chip_font.elide(&name, text_w),
+                if achievement.unlocked {
+                    theme.foreground
+                } else {
+                    alpha(theme.foreground, 0.55)
+                },
             );
-            list.text(
-                atlas.font(fonts.micro),
-                rx + s(56.0),
-                ry + s(30.0),
-                "DESBLOQUEADA",
-                theme.muted_text,
-            );
+            if !detail_line.is_empty() {
+                list.text(
+                    micro,
+                    text_x,
+                    ry + s(30.0),
+                    &micro.elide(&detail_line, text_w),
+                    theme.muted_text,
+                );
+            }
+
+            if achievement.gamerscore > 0 {
+                let score = format!("{}", achievement.gamerscore);
+                list.text_centered_y(
+                    micro,
+                    rx + row_w - s(14.0) - micro.measure(&score),
+                    ry,
+                    row_h,
+                    &score,
+                    alpha(theme.foreground, 0.45),
+                );
+            }
         }
     }
 

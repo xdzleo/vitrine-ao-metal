@@ -1301,6 +1301,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
         let grid = layout::grid_of(width as f32, height as f32, visible.len());
         let mut detail_action = None;
+        let mut wants_achievements = None;
         apply_input(
             &pending,
             &mut ui,
@@ -1309,7 +1310,14 @@ unsafe fn run() -> windows::core::Result<()> {
             &grid,
             &mut running,
             &mut detail_action,
+            &mut wants_achievements,
         );
+
+        // O titulo zero e o que nao tem identificador do Xbox: pedir as
+        // conquistas dele seria pedir de ninguem.
+        if let Some(title_id) = wants_achievements.filter(|id| *id != 0) {
+            service.send(xbox::Command::Achievements(title_id));
+        }
 
         /* A acao da ficha e resolvida FORA do tratador de entrada porque ela
          * toca o mundo de fora: abre outro programa. O tratador decide o que
@@ -1506,6 +1514,22 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.gamertag = snapshot.gamertag.clone();
             ui.connecting = snapshot.connecting;
             ui.status = snapshot.status.clone();
+
+            // As conquistas do título que a ficha está mostrando.
+            if !snapshot.achievements.is_empty() {
+                ui.achievements = snapshot
+                    .achievements
+                    .iter()
+                    .map(|a| layout::AchievementRow {
+                        name: a.name.clone(),
+                        description: a.description.clone(),
+                        unlocked: a.unlocked,
+                        unlocked_on: a.unlocked_on.clone(),
+                        gamerscore: a.gamerscore,
+                        secret: a.secret,
+                    })
+                    .collect();
+            }
 
             /* O retrato muda a cada lote de capas comprimidas, então é aqui que
              * vale reler o diretório do cache. Fazer isso todo quadro custaria
@@ -1941,6 +1965,7 @@ fn apply_input(
     grid: &layout::Grid,
     running: &mut bool,
     detail_action: &mut Option<layout::DetailAction>,
+    wants_achievements: &mut Option<u64>,
 ) {
     if pending.toggle_search {
         ui.focus = if ui.focus == Focus::Search {
@@ -2033,6 +2058,10 @@ fn apply_input(
         ui.detail = ui.selected;
         ui.detail_action = 0;
         ui.screen = layout::Screen::Detail;
+        // A lista velha sai na hora: mostrar as conquistas do jogo anterior
+        // enquanto as novas chegam seria pior que mostrar nada.
+        ui.achievements.clear();
+        *wants_achievements = visible.get(ui.selected).map(|&i| lib.title_id[i as usize]);
     }
 
     if pending.wheel != 0.0 {

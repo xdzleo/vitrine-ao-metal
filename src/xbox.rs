@@ -45,6 +45,20 @@ pub struct Entry {
     pub cover_url: String,
 }
 
+/// Uma conquista, já reduzida ao que a ficha do jogo mostra.
+#[derive(Clone, Debug, Default)]
+pub struct Achievement {
+    pub name: String,
+    pub description: String,
+    /// Verdadeiro quando ela já foi obtida.
+    pub unlocked: bool,
+    /// Data de desbloqueio, só a parte do dia. Vazia quando não obtida.
+    pub unlocked_on: String,
+    pub gamerscore: u32,
+    /// Secreta e ainda não obtida: o nome e a descrição não devem aparecer.
+    pub secret: bool,
+}
+
 /// O que a interface sabe sobre a conta neste instante.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -53,11 +67,21 @@ pub struct Snapshot {
     /// Uma frase curta para a faixa de estado. Vazia quando não há o que dizer.
     pub status: String,
     pub games: Vec<Entry>,
+    /// As conquistas do titulo que a ficha esta mostrando, e qual titulo e.
+    ///
+    /// POR QUE SO DE UM: a varredura do perfil traz mais de cem mil conquistas
+    /// numa conta grande. Manter todas prontas para a tela seria dezenas de
+    /// megabytes de texto que ninguem le. O indice inteiro fica na thread de
+    /// trabalho; a interface pede o titulo que esta na frente.
+    pub achievements_of: u64,
+    pub achievements: Vec<Achievement>,
 }
 
 pub enum Command {
     /// Entra pela varredura de memória do aplicativo Xbox aberto.
     Connect,
+    /// Publica as conquistas deste titulo, do indice ja em memoria.
+    Achievements(u64),
     /// Recarrega títulos, tempo jogado e conquistas da conta já conectada.
     Refresh,
 }
@@ -115,6 +139,14 @@ impl Service {
 
                 runtime.block_on(async move {
                     let mut session: Option<Session> = None;
+                    /* O índice inteiro de conquistas vive AQUI, na thread de
+                     * trabalho, e nunca atravessa para a interface de uma vez.
+                     * Numa conta grande são mais de cem mil entradas; copiá-las
+                     * para o retrato seria dezenas de megabytes que ninguém lê.
+                     * A ficha pede um título por vez. */
+                    let mut index: std::collections::HashMap<u64, Vec<Achievement>> =
+                        std::collections::HashMap::new();
+
                     while let Some(command) = inbox.recv().await {
                         match command {
                             Command::Connect => {
@@ -124,7 +156,7 @@ impl Service {
                                 });
                                 match connect(&worker).await {
                                     Ok(new) => {
-                                        load(&worker, &new).await;
+                                        load(&worker, &new, &mut index).await;
                                         session = Some(new);
                                     }
                                     Err(error) => worker.publish(|s| {
@@ -136,8 +168,26 @@ impl Service {
                             Command::Refresh => {
                                 if let Some(session) = session.as_ref() {
                                     worker.publish(|s| s.connecting = true);
-                                    load(&worker, session).await;
+                                    load(&worker, session, &mut index).await;
                                 }
+                            }
+                            Command::Achievements(title_id) => {
+                                /* Ordenar na entrega, e não no índice: as
+                                 * obtidas primeiro, e dentro delas as mais
+                                 * recentes na frente. É a ordem que faz sentido
+                                 * olhar, e ordenar uma lista de dezenas custa
+                                 * nada comparado a manter o índice ordenado. */
+                                let mut list =
+                                    index.get(&title_id).cloned().unwrap_or_default();
+                                list.sort_by(|a, b| {
+                                    b.unlocked
+                                        .cmp(&a.unlocked)
+                                        .then(b.unlocked_on.cmp(&a.unlocked_on))
+                                });
+                                worker.publish(move |s| {
+                                    s.achievements_of = title_id;
+                                    s.achievements = list;
+                                });
                             }
                         }
                     }
@@ -224,7 +274,11 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
 /// A ordem importa para a tela aparecer cedo. Os títulos chegam primeiro e já
 /// são publicados — a grade enche. Tempo jogado e conquistas entram depois, em
 /// cima do que já está na tela, porque são as consultas caras.
-async fn load(shared: &Arc<Shared>, session: &Session) {
+async fn load(
+    shared: &Arc<Shared>,
+    session: &Session,
+    index: &mut std::collections::HashMap<u64, Vec<Achievement>>,
+) {
     shared.publish(|s| s.status = "lendo a biblioteca".into());
 
     let list = match session.client.get_games_list(&session.xuid).await {
@@ -299,6 +353,8 @@ async fn load(shared: &Arc<Shared>, session: &Session) {
         Ok(all) => {
             let mut counts: std::collections::HashMap<String, (u16, u16)> =
                 std::collections::HashMap::new();
+            index.clear();
+
             for achievement in all {
                 let Some(title) = achievement
                     .title_associations
@@ -307,10 +363,52 @@ async fn load(shared: &Arc<Shared>, session: &Session) {
                 else {
                     continue;
                 };
-                let slot = counts.entry(title).or_insert((0, 0));
+                let unlocked = achievement.progress_state.eq_ignore_ascii_case("Achieved");
+
+                let slot = counts.entry(title.clone()).or_insert((0, 0));
                 slot.1 = slot.1.saturating_add(1);
-                if achievement.progress_state.eq_ignore_ascii_case("Achieved") {
+                if unlocked {
                     slot.0 = slot.0.saturating_add(1);
+                }
+
+                /* Guardar a conquista inteira, e não só a contagem, é o que
+                 * permite a ficha listar nome e data sem uma segunda ida à
+                 * rede. A varredura já trouxe tudo; jogar fora seria pagar de
+                 * novo depois. */
+                if let Ok(id) = title.parse::<u64>() {
+                    // O gamerscore vem entre as recompensas, com tipo próprio.
+                    let gamerscore = achievement
+                        .rewards
+                        .iter()
+                        .find(|reward| {
+                            reward
+                                .ty
+                                .as_deref()
+                                .is_some_and(|t| t.eq_ignore_ascii_case("Gamerscore"))
+                        })
+                        .and_then(|reward| reward.value.as_deref())
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .unwrap_or(0);
+
+                    // A data vem completa; só o dia interessa na lista.
+                    let unlocked_on = achievement
+                        .progression
+                        .as_ref()
+                        .and_then(|p| p.time_unlocked.clone())
+                        .map(|when| when.split('T').next().unwrap_or("").to_string())
+                        .unwrap_or_default();
+
+                    index.entry(id).or_default().push(Achievement {
+                        name: achievement.name,
+                        description: achievement.description.unwrap_or_default(),
+                        unlocked,
+                        unlocked_on: if unlocked { unlocked_on } else { String::new() },
+                        gamerscore,
+                        // Secreta que ainda não foi obtida não pode revelar o
+                        // nome: é a única regra de conteúdo que as conquistas
+                        // têm, e quebrá-la estraga o jogo de quem está jogando.
+                        secret: achievement.is_secret && !unlocked,
+                    });
                 }
             }
 
