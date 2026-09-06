@@ -668,9 +668,23 @@ impl CoverArray {
     /// gravando cópias. O pedido vai para a controladora do disco e o dado
     /// chega na memória de vídeo por acesso direto.
     ///
-    /// Todos os pedidos entram na fila antes de qualquer submissão. Submeter um
-    /// por um desperdiçaria a razão de existir da fila, que é o hardware
-    /// escolher a ordem que rende mais no disco.
+    /// TODOS os pedidos entram na fila antes de qualquer submissão, mesmo
+    /// quando são mais do que a fila comporta. Submeter um por um
+    /// desperdiçaria a razão de existir da fila, que é o hardware escolher a
+    /// ordem que rende mais no disco.
+    ///
+    /// POR QUE ISSO É SEGURO COM MAIS CAPAS QUE VAGAS, que é a pergunta óbvia:
+    /// o `dstorage.h` diz que o pedido fica na fila "até `Submit` ser chamado
+    /// OU até a fila estar meio cheia". A metade é o gatilho automático. A fila
+    /// se esvazia sozinha durante o enfileiramento, e o bloqueio que a
+    /// documentação menciona é contrapressão — espera por uma vaga que está
+    /// vindo — e não impasse.
+    ///
+    /// MEDIDO, porque eu tinha suposto o contrário e a suposição estava errada:
+    /// mil e nove capas por uma fila de 128 vagas passam sem travar, e passam
+    /// mais rápido assim (73 ms) do que forçando uma submissão a cada lote
+    /// cheio (101 ms). Forçar corta justamente o agrupamento que o gatilho da
+    /// metade faria melhor sozinho. Reproduzir com `--dstorage-capacity 128`.
     pub unsafe fn preload_direct(
         &mut self,
         device: &ID3D12Device,

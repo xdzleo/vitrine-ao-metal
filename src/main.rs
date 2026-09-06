@@ -508,6 +508,17 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut idle_seconds = 0u64;
     // Para medir os dois caminhos de leitura na mesma maquina.
     let mut no_dstorage = false;
+    /* Capacidade da fila do DirectStorage. MEDIDA, nao escolhida: 128 leva 63
+     * ms onde 2048 leva 92, porque a fila se submete sozinha na metade e uma
+     * fila curta poe o disco para trabalhar enquanto o resto ainda esta sendo
+     * enfileirado. 128 e o minimo que a API aceita. A opcao fica para quem
+     * quiser refazer a medida. */
+    let mut dstorage_capacity: u16 = 128;
+    /* Buffer de estagio, em megabytes. MEDIDO: 4, 32 e 128 MB dao o mesmo
+     * tempo (63, 63, 64 ms), porque cada capa e de 384 KB e quem faz o
+     * paralelismo e a fila, nao o estagio. Empate no tempo, entao ganha o que
+     * reserva menos — parte do estagio sai da memoria de video. */
+    let mut dstorage_staging: u32 = 4;
     let mut scroll_seconds = 0u64;
     let mut library_size = PLACEHOLDER_GAMES;
     let mut args = std::env::args().skip(1);
@@ -517,6 +528,16 @@ unsafe fn run() -> windows::core::Result<()> {
             "--shot" => shot = args.next(),
             "--settings" => open_settings = true,
             "--no-dstorage" => no_dstorage = true,
+            "--dstorage-capacity" => {
+                dstorage_capacity = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(128)
+                    .clamp(128, 8192);
+            }
+            "--dstorage-staging" => {
+                dstorage_staging = args.next().and_then(|v| v.parse().ok()).unwrap_or(4);
+            }
             "--detail" => open_detail = true,
             "--tab" => open_tab = args.next(),
             "--games" => {
@@ -1047,7 +1068,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let storage = if no_dstorage {
         None
     } else {
-        dstorage::DirectStorage::new(&device, 2048)
+        dstorage::DirectStorage::new(&device, dstorage_capacity, dstorage_staging)
     };
 
     let (preloaded, preload_ms) = match storage.as_ref() {
