@@ -1511,7 +1511,7 @@ unsafe fn run() -> windows::core::Result<()> {
                              * pessoa veria o menu. */
                             match launch::play(&uri, hwnd) {
                                 launch::Started::Watched => {
-                                    ShowWindow(hwnd, SW_MINIMIZE);
+                                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
                                     ui.screen = layout::Screen::Library;
                                     ui.status = "jogando".into();
                                 }
@@ -1521,7 +1521,7 @@ unsafe fn run() -> windows::core::Result<()> {
                                  * vigia. Dizer isso na faixa é melhor que
                                  * fingir que sabemos. */
                                 launch::Started::Blind => {
-                                    ShowWindow(hwnd, SW_MINIMIZE);
+                                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
                                     ui.screen = layout::Screen::Library;
                                     ui.status = "abri o jogo".into();
                                 }

@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::core::{Interface, GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -550,7 +550,7 @@ impl Cache {
     /// entrar, antes de a antiga ser apagada — fica a comprimida. Duas fatias
     /// para a mesma arte seriam a mesma capa duas vezes na grade.
     pub fn files(&self) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = std::fs::read_dir(&self.root)
+        let out: Vec<PathBuf> = std::fs::read_dir(&self.root)
             .map(|entries| {
                 entries
                     .filter_map(Result::ok)
