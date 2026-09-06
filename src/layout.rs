@@ -44,6 +44,8 @@ pub mod mode {
     pub const SHADE: f32 = 2.0;
     /// Degradê horizontal de `fill` até `border`.
     pub const RAMP: f32 = 3.0;
+    /// Capa: a arte real, da fatia indicada em `params.w`.
+    pub const COVER: f32 = 4.0;
 }
 
 /// A lista em construção. Escreve direto na memória do quadro; quando enche,
@@ -141,6 +143,17 @@ impl<'a> QuadList<'a> {
             border: to,
             params: [radius, 0.0, mode::RAMP, 0.0],
             uv: [0.0; 4],
+        });
+    }
+
+    /// A arte de uma capa, recortada pelo canto arredondado do cartão.
+    pub fn cover(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, radius: f32) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill: TRANSPARENT,
+            border: TRANSPARENT,
+            params: [radius, 0.0, mode::COVER, slice as f32],
+            uv: [0.0, 0.0, 1.0, 1.0],
         });
     }
 
@@ -818,11 +831,16 @@ fn card(
         radius,
     );
 
-    // 3. A capa. Enquanto a arte real não chega, o degradê de duas cores
-    // derivadas do título — o mesmo recurso do original, para a grade nunca
-    // parecer vazia.
-    let (from, to) = cover_colors(library.title(game));
-    list.ramp(x, y, w, cover_h, from, to, radius);
+    // 3. A capa. Arte real quando ela já foi baixada e comprimida; enquanto
+    // não, o degradê de duas cores derivadas do título — o mesmo recurso do
+    // original, para a grade nunca parecer vazia.
+    match library.cover[game] {
+        slice if slice >= 0 => list.cover(x, y, w, cover_h, slice as u32, radius),
+        _ => {
+            let (from, to) = cover_colors(library.title(game));
+            list.ramp(x, y, w, cover_h, from, to, radius);
+        }
+    }
     list.bordered(
         x,
         y,

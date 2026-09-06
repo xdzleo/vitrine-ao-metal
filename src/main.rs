@@ -17,6 +17,8 @@
 //! que só aparecem depois — atraso que nenhuma otimização de desenho remove.
 
 mod arena;
+mod bc7;
+mod covers;
 mod input;
 mod layout;
 mod library;
@@ -86,6 +88,10 @@ const SHADER: &str = r#"
 cbuffer Frame : register(b0) { float2 viewport; float2 unused; };
 
 Texture2D<float> atlas : register(t0);
+// As capas vivem num vetor de texturas em vez de num atlas: cada uma ocupa uma
+// fatia inteira, então não há empacotamento a resolver nem sangramento entre
+// vizinhas quando a placa filtra a borda.
+Texture2DArray<float4> covers : register(t1);
 SamplerState atlas_sampler : register(s0);
 
 struct VSIn {
@@ -150,6 +156,15 @@ float4 ps(VSOut i) : SV_TARGET {
 
     float radius = min(i.params.x, min(i.half_size.x, i.half_size.y));
     float d = sd_round_box(i.local, i.half_size, radius);
+
+    // Capa: a arte real, recortada pelo mesmo canto arredondado dos cartões.
+    // O recorte tem que ser feito aqui e não por uma máscara separada, senão a
+    // borda da arte apareceria quadrada por baixo do cartão redondo.
+    if (i.params.z > 3.5) {
+        float coverage = saturate(0.5 - d);
+        float3 art = covers.Sample(atlas_sampler, float3(i.t, i.params.w)).rgb;
+        return float4(art * coverage, coverage);
+    }
     // Meio pixel de cada lado da borda: suavização sem passo extra.
     float aa = saturate(0.5 - d);
     if (aa <= 0.0) {
@@ -289,6 +304,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 bench_layout(iterations)?;
                 return Ok(());
             }
+            "--covers" => {
+                let dir = args.next().unwrap_or_else(|| ".".to_string());
+                bench_covers(&dir);
+                return Ok(());
+            }
             other => eprintln!("argumento ignorado: {other}"),
         }
     }
@@ -415,9 +435,10 @@ unsafe fn run() -> windows::core::Result<()> {
     let readback = create_readback_buffer(&device, (shot_pitch * height as usize) as u64)?;
 
     /* ---------------- atlas na memória de vídeo ---------------- */
+    // Duas: o atlas de glifos e o vetor de capas.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 1,
+        NumDescriptors: 2,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -465,6 +486,100 @@ unsafe fn run() -> windows::core::Result<()> {
         srv_heap.GetCPUDescriptorHandleForHeapStart(),
     );
 
+    /* ---------------- capas ----------------
+     *
+     * Um vetor de texturas em BC7, uma fatia por capa. Vetor e não atlas porque
+     * cada capa ocupa a fatia inteira: não há empacotamento a resolver, e a
+     * placa nunca sangra a borda de uma na vizinha ao filtrar.
+     *
+     * Os blocos vêm prontos do disco. Decodificar, reduzir e comprimir custa
+     * dezenas de milissegundos por capa; fazer isso na abertura seria segurar a
+     * tela por meio minuto numa biblioteca grande. Fazer uma vez e ler blocos
+     * prontos depois é instantâneo. */
+    covers::init_com();
+    let cover_cache = covers::Cache::open();
+    let cover_files = cover_cache.files();
+    let cover_slices = cover_files.len().min(2048) as u32;
+
+    let mut cover_texture: Option<ID3D12Resource> = None;
+    if cover_slices > 0 {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: covers::COVER_WIDTH as u64,
+                Height: covers::COVER_HEIGHT,
+                DepthOrArraySize: cover_slices as u16,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_BC7_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut cover_texture,
+        )?;
+
+        device.CreateShaderResourceView(
+            cover_texture.as_ref(),
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_BC7_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MipLevels: 1,
+                        ArraySize: cover_slices,
+                        ..Default::default()
+                    },
+                },
+            }),
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr
+                    + device.GetDescriptorHandleIncrementSize(
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    ) as usize,
+            },
+        );
+    }
+
+    // Um buffer intermediário com todas as capas de uma vez. Ele é grande
+    // (quatrocentos KB por fatia) mas some assim que a cópia termina, e uma
+    // única submissão é muito mais barata que uma por capa.
+    let cover_upload = if cover_slices > 0 {
+        let buffer = create_upload_buffer(
+            &device,
+            (cover_slices as usize * covers::COVER_BYTES) as u64,
+        )?;
+        let mut mapped = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut mapped))?;
+        for (slice, path) in cover_files.iter().take(cover_slices as usize).enumerate() {
+            if let Ok(blocks) = std::fs::read(path) {
+                if blocks.len() == covers::COVER_BYTES {
+                    std::ptr::copy_nonoverlapping(
+                        blocks.as_ptr(),
+                        (mapped as *mut u8).add(slice * covers::COVER_BYTES),
+                        covers::COVER_BYTES,
+                    );
+                }
+            }
+        }
+        buffer.Unmap(0, None);
+        Some(buffer)
+    } else {
+        None
+    };
+
+    println!("capas                       {cover_slices} no cache");
+
     // A cópia para a memória de vídeo passa por um buffer intermediário com o
     // passo de linha alinhado em 256 bytes, que é o que o DirectX exige.
     let row_pitch = (atlas.side as usize + 255) & !255;
@@ -485,7 +600,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 1,
+        NumDescriptors: 2,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -667,6 +782,53 @@ unsafe fn run() -> windows::core::Result<()> {
         D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     )]);
+
+    /* As capas sobem na mesma lista de comandos, uma cópia por fatia.
+     *
+     * O passo de linha de uma textura comprimida é contado em BLOCOS, não em
+     * pixels: 512 pixels de largura são 128 blocos de 16 bytes, ou 2048 bytes.
+     * Usar o número de pixels aqui daria quatro vezes o valor certo e a capa
+     * sairia embaralhada. As dimensões do footprint, ao contrário, continuam
+     * em pixels. */
+    if let (Some(texture), Some(upload)) = (cover_texture.as_ref(), cover_upload.as_ref()) {
+        let cover_row_pitch = (covers::COVER_WIDTH / 4 * bc7::BLOCK_BYTES as u32) as usize;
+
+        for slice in 0..cover_slices {
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(upload.clone().into())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: (slice as usize * covers::COVER_BYTES) as u64,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_BC7_UNORM,
+                            Width: covers::COVER_WIDTH,
+                            Height: covers::COVER_HEIGHT,
+                            Depth: 1,
+                            RowPitch: cover_row_pitch as u32,
+                        },
+                    },
+                },
+            };
+            let destination = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(texture.clone().into())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                // Um nível de detalhe só, então o índice de subrecurso é a
+                // própria fatia.
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: slice,
+                },
+            };
+            cmd_list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+        }
+
+        cmd_list.ResourceBarrier(&[barrier(
+            texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+
     cmd_list.Close()?;
     queue.ExecuteCommandLists(&[Some(cmd_list.cast::<ID3D12CommandList>()?)]);
 
@@ -695,6 +857,19 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- estado ---------------- */
     let theme = Theme::omakade_dark();
     let mut lib = library::placeholder(PLACEHOLDER_GAMES);
+
+    /* Distribui as capas do cache pela biblioteca de exemplo.
+     *
+     * Enquanto a conta do Xbox não está conectada não existe vínculo entre um
+     * título e uma arte, então a distribuição é circular. Isso não é o
+     * comportamento final: é o que permite VER a grade com arte real e medir o
+     * custo dela antes de o download por título existir. Com a conta conectada,
+     * cada jogo recebe a fatia da própria capa. */
+    if cover_slices > 0 {
+        for game in 0..lib.len() {
+            lib.cover[game] = (game % cover_slices as usize) as i32;
+        }
+    }
     let mut ui = UiState::default();
     let mut order = lib.sorted_by_title();
     let mut visible = lib.filtered(&order, &ui.query, ui.mode);
@@ -1503,6 +1678,130 @@ fn bench_layout(iterations: usize) -> windows::core::Result<()> {
         samples[0] * 1000.0 / quads.max(1) as f64
     );
     Ok(())
+}
+
+/// Roda o caminho completo de uma capa sobre arquivos de verdade: decodificar,
+/// reduzir, comprimir, guardar, e medir o que saiu.
+///
+/// Existe porque o teste unitário usa imagem sintética, e imagem sintética não
+/// tem o ruído de compressão com perda que uma capa baixada da internet tem.
+/// Só um arquivo real diz se a qualidade se sustenta.
+fn bench_covers(dir: &str) {
+    covers::init_com();
+    let cache = covers::Cache::open();
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        eprintln!("nao consegui ler {dir}");
+        return;
+    };
+
+    println!("=== capas ===");
+    println!("cache                       {}", cache.root().display());
+
+    let mut processed = 0usize;
+    let mut decode_ms = 0f64;
+    let mut encode_ms = 0f64;
+    let mut quality: Vec<f64> = Vec::new();
+    let mut source_bytes = 0usize;
+    let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let is_image = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp"));
+        if !is_image {
+            continue;
+        }
+
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        source_bytes += bytes.len();
+
+        let start = input::qpc();
+        let Ok(rgba) = covers::decode_to_rgba(&bytes, covers::COVER_WIDTH, covers::COVER_HEIGHT)
+        else {
+            eprintln!("nao decodificou: {}", path.display());
+            continue;
+        };
+        decode_ms += input::ticks_to_ms(input::qpc() - start);
+
+        let start = input::qpc();
+        let blocks = bc7::encode(
+            &rgba,
+            covers::COVER_WIDTH as usize,
+            covers::COVER_HEIGHT as usize,
+        );
+        encode_ms += input::ticks_to_ms(input::qpc() - start);
+
+        // A qualidade é medida contra a imagem JÁ reduzida, não contra o
+        // arquivo original: o que se quer saber é quanto a COMPRESSÃO tirou, e
+        // não quanto a redução tirou. Misturar as duas perdas num número só
+        // esconderia qual delas é a cara.
+        let back = bc7::decode(
+            &blocks,
+            covers::COVER_WIDTH as usize,
+            covers::COVER_HEIGHT as usize,
+        );
+        quality.push(bc7::psnr(&rgba, &back));
+
+        let key = path.to_string_lossy().to_string();
+        if let Err(error) = cache.put(&key, &blocks) {
+            eprintln!("nao gravou o cache: {error}");
+        }
+        sources.push((key, bytes));
+        processed += 1;
+    }
+
+    if processed == 0 {
+        println!("nenhuma imagem em {dir}");
+        return;
+    }
+
+    quality.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let compressed = processed * covers::COVER_BYTES;
+
+    println!("imagens                     {processed}");
+    println!(
+        "decodificar e reduzir       {:.1} ms por capa",
+        decode_ms / processed as f64
+    );
+    println!(
+        "comprimir                   {:.1} ms por capa",
+        encode_ms / processed as f64
+    );
+    println!(
+        "qualidade                   {:.1} dB pior | {:.1} dB mediana",
+        quality[0],
+        quality[quality.len() / 2]
+    );
+    println!(
+        "tamanho                     {} KB na origem -> {} KB em BC7",
+        source_bytes / 1024,
+        compressed / 1024
+    );
+    println!(
+        "contra RGBA sem comprimir   {} KB, ou {:.0}% do que seria",
+        processed * (covers::COVER_WIDTH * covers::COVER_HEIGHT * 4) as usize / 1024,
+        100.0 / 4.0
+    );
+
+    // O mesmo trabalho, agora dividido pelos núcleos. É este o caminho que a
+    // primeira execução vai usar de verdade.
+    let start = input::qpc();
+    let done = covers::prepare_many(&sources, |_, _| {});
+    let parallel_ms = input::ticks_to_ms(input::qpc() - start);
+
+    println!(
+        "em paralelo                 {done} capas em {parallel_ms:.0} ms, ou {:.1} ms por capa",
+        parallel_ms / done.max(1) as f64
+    );
+    println!(
+        "ganho                       {:.1}x sobre uma thread so",
+        (decode_ms + encode_ms) / parallel_ms.max(0.001)
+    );
 }
 
 fn probe_input(seconds: u64) {

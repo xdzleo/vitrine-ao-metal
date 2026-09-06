@@ -49,6 +49,8 @@ features = [
   "Win32_System_IO",
   "Win32_System_SystemInformation",
   "Win32_System_Memory",
+  "Win32_Graphics_Imaging",
+  "Win32_System_Com",
   "Win32_UI_HiDpi",
 ]
 

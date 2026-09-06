@@ -330,3 +330,56 @@ confirmada aqui**: `x86-64-v4` mede 43,8 µs contra 43,3 µs do AVX2, e `native`
 mede 45,1 µs. Só que a conclusão prática é outra: não é preciso desligar o
 AVX-512 do znver5, basta usar AVX2 e pronto, porque o resultado é o mesmo e o
 binário roda em todo lugar.
+
+## Capas: do arquivo ao pixel
+
+O caminho completo é decodificar, reduzir, comprimir, guardar em disco, subir
+para a placa e amostrar no shader. Cada etapa foi escolhida por um motivo, e
+todas foram medidas.
+
+**Decodificar e reduzir pelo WIC do Windows.** O sistema já traz o decodificador
+que lê JPEG, PNG, WebP e HEIF, e um redimensionador bicúbico de alta qualidade.
+É o mesmo código que o Explorer usa para desenhar miniatura. Trazer uma
+biblioteca seria adicionar dependência para fazer pior o que o sistema já faz
+bem. Custa 4,8 ms por capa.
+
+**Comprimir em BC7, modo 6.** Quinhentas capas a 512x768 em quatro bytes por
+pixel são 860 MB de memória de vídeo; em BC7 são 215 MB, e a placa descomprime
+no próprio hardware de amostragem. Não é otimização: sem isso a grade não cabe.
+
+BC1 custaria metade, mas trabalha com endpoints de 5-6-5 bits e quatro níveis de
+interpolação, o que vira faixa visível em céu e metal — exatamente o que arte de
+capa tem. O BC7 tem endpoints de sete bits e dezesseis níveis.
+
+O codificador implementa só o modo 6, de subconjunto único. **A decisão está
+medida: 49,6 dB no pior caso e 51,5 na mediana**, contra o limiar de 40 dB onde
+a perda deixa de ser perceptível em conteúdo fotográfico. Implementar os modos
+de dois e três subconjuntos ganharia em bloco com duas cores bem separadas, como
+borda de logotipo, e o número diz que não é preciso.
+
+A escolha dos extremos de cada bloco usa a direção de maior variação, achada por
+iteração de potência sobre a matriz de covariância, e não a caixa envolvente.
+Num degradê diagonal a caixa devolve os cantos do cubo de cor, e a reta entre
+eles passa longe de onde o degradê de fato anda.
+
+**Paralelizar a compressão.** É a única parte do programa onde o trabalho é
+grande, independente entre itens e limitado por processador. Medido: 5,7 vezes
+mais rápido dividindo pelos oito núcleos, ou 4,8 ms por capa em vez de 27,6.
+Uma biblioteca de quinhentos títulos sai de quinze segundos para dois e meio.
+
+**Cache em disco, um arquivo por capa.** Um arquivo único com índice seria mais
+compacto, mas transformaria qualquer escrita interrompida em cache inteiro
+corrompido. A gravação é feita num nome temporário e renomeada, porque renomear
+é atômico e escrever não é.
+
+**Vetor de texturas, não atlas.** Cada capa ocupa uma fatia inteira, então não
+há empacotamento a resolver nem sangramento entre vizinhas quando a placa filtra
+a borda. O recorte de canto arredondado é feito no mesmo shader, pela mesma
+função de distância dos cartões — uma máscara separada deixaria a arte quadrada
+por baixo do cartão redondo.
+
+**Sobre DirectStorage.** Ele exige uma biblioteca redistribuível junto do
+aplicativo, o que contradiz "sem dependência de terceiros", e o ganho dele
+aparece em carga de gigabytes com descompressão na placa. Aqui os blocos já
+estão em BC7 no disco e são lidos uma vez na abertura. Entra quando a biblioteca
+de capas passar de alguns gigabytes, não antes.

@@ -73,6 +73,10 @@ pub struct Library {
     /// `titleId` do Xbox, quando existe. É a chave de tudo do lado do Xbox:
     /// conquistas, presença e estatísticas.
     pub title_id: Vec<u64>,
+    /// Fatia do vetor de capas, ou -1 quando a arte ainda não chegou. Guardado
+    /// como inteiro com sinal e não como opção para caber no mesmo percurso
+    /// sequencial dos outros arrays.
+    pub cover: Vec<i32>,
 }
 
 impl Library {
@@ -94,6 +98,7 @@ impl Library {
         self.unlocked.clear();
         self.total.clear();
         self.title_id.clear();
+        self.cover.clear();
     }
 
     pub fn push(&mut self, title: &str, source: Source, minutes: u32, title_id: u64) -> usize {
@@ -109,6 +114,7 @@ impl Library {
         self.unlocked.push(0);
         self.total.push(0);
         self.title_id.push(title_id);
+        self.cover.push(-1);
 
         self.title_span.len() - 1
     }
