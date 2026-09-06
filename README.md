@@ -1,24 +1,32 @@
 # Vitrine
 
-Uma biblioteca de jogos para Windows que desenha direto na placa de vídeo.
+Um menu de console para PC. Sofá, televisão, um controle na mão e mais nada —
+sem teclado e sem mouse em nenhum momento.
 
 A aparência é a do [Omakade](https://github.com/btsouth/omakade) — grade de
 capas, cabeçalho com abas e busca, cartão com pílula de estado e barra de
-progresso. A conta e as conquistas vêm do Xbox. Entre o estado e o pixel não há
-navegador, motor de jogo nem camada de interface de propósito geral: Win32 e
-DirectX 12, uma chamada de desenho por quadro.
+progresso. Os jogos instalados vêm do disco, a conta e as conquistas vêm do
+Xbox, e o catálogo vem de fontes no formato do Hydra. Entre o estado e o pixel
+não há navegador, motor de jogo nem camada de interface de propósito geral:
+Win32 e DirectX 12, uma chamada de desenho por quadro.
 
 ## Números
 
-Medidos, não estimados — RTX 5090, 2560x1440, 547 títulos, 359 Hz:
+Medidos, não estimados — RTX 5090, Ryzen 9800X3D, 2560x1440, 359 Hz:
 
-    CPU por quadro              mediana 0.154 ms | p95 0.203 ms | pior 0.727 ms
-    intervalo entre quadros     mediana 2.772 ms
+    CPU por quadro              mediana 0.129 ms
     chamadas de desenho/quadro  1
-    retangulos por quadro       1622
+    montagem da tela            33.6 us para 1619 retangulos (20.7 ns cada)
+    peso em repouso             0.16% a 0.31% de um nucleo
     memoria do quadro           1.3 MB de 8 MB, zero alocacao no laco
+    varredura dos instalados    2.6 ms para 51 jogos
+    1009 capas residentes       97 ms por DirectStorage, 271 ms pela via comum
 
 O custo por quadro depende do tamanho da janela, não do tamanho da biblioteca.
+
+O binário é construído com PGO, que vale 20% nesta carga, e com AVX2 —
+`target-cpu=native` foi **medido e saiu pior**. A tabela inteira, incluindo
+tudo o que foi testado e perdeu, está em [docs/PLANO.md](docs/PLANO.md).
 
 ## Compilar e rodar
 
@@ -27,14 +35,46 @@ cargo build --release
 target\release\vitrine.exe
 ```
 
-Atalhos: setas navegam, Enter marca favorito, F2 abre a busca, F5 entra na
-conta do Xbox, Esc sai.
+As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build as
+copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
+três vezes mais lenta.
+
+## O controle
+
+Tudo se faz com ele. Nada aqui exige teclado.
+
+    A          abre o jogo / confirma
+    B          volta
+    X          favorita  (nas configuracoes: atualizar as fontes)
+    Y          abre a busca, com teclado na tela
+    LB / RB    troca de fonte  (nas configuracoes: liga e desliga o som)
+    LT / RT    troca de filtro: tudo, favoritos, recentes
+    MENU       abre as configuracoes
+
+No teclado da tela: `A` digita, `X` apaga, `Y` alterna maiúscula, `LB` é
+espaço, `MENU` confirma e `B` cancela.
+
+Quem estiver de teclado continua tendo `F2` busca, `F5` Xbox, `F8` abre a lista
+de fontes e `Esc` sai.
 
 Para conferir sem tomar a tela:
 
 ```
 target\release\vitrine.exe --frames 400 --shot tela.bmp
 ```
+
+## Os jogos instalados
+
+A grade abre com o que está no disco. `libraryfolders.vdf` diz onde ficam as
+bibliotecas da Steam — inclusive as de outros discos — e cada `appmanifest`
+descreve um jogo. Ler o arquivo em vez de perguntar à Steam faz isso funcionar
+com ela fechada, que é o caso de um menu que abre antes de tudo.
+
+A varredura acontece **antes do primeiro quadro**, de propósito: 2,6 ms cabem
+na abertura, e pagar ali é o que faz a grade nascer certa em vez de trocar de
+conteúdo na frente da pessoa.
+
+Ainda não entram: Xbox/Microsoft Store instalados, Epic e GOG.
 
 ## Xbox
 
@@ -55,6 +95,13 @@ A lógica Xbox inteira vem do `xau-core`, embarcado em `vendor/xau-rs`.
     src/arena.rs     memoria do quadro
     src/input.rs     thread de entrada e fila sem travas
     src/xbox.rs      ponte com a conta do Xbox
+    src/installed.rs jogos ja instalados no disco (Steam)
+    src/launch.rs    abrir um jogo e saber quando ele fechou
+    src/covers.rs    baixar, redimensionar e comprimir capas
+    src/cover_array.rs  a arte na memoria de video
+    src/dstorage.rs  DirectStorage escrito a mao
+    src/sound.rs     o som da navegacao, sintetizado
+    src/settings.rs  preferencias que sobrevivem ao fechar
 
 O plano de execução e as decisões de arquitetura estão em
 [docs/PLANO.md](docs/PLANO.md).
