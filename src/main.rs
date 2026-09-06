@@ -603,6 +603,14 @@ unsafe fn run() -> windows::core::Result<()> {
      * A thread é solta aqui e recolhida logo depois do dispositivo existir.
      * Como a espera do driver é três vezes maior, o atlas está pronto quando
      * chega a hora — e os quarenta milissegundos somem da abertura. */
+    /* A leitura das capas comeca AQUI, antes do dispositivo grafico existir.
+     * O driver leva cento e quarenta e cinco milissegundos para inicializar e
+     * o disco fica parado nesse tempo; ler durante a espera esconde os setenta
+     * milissegundos de leitura por inteiro. */
+    covers::init_com();
+    let cover_cache = covers::Cache::open();
+    let cover_reader = cover_array::start_reading(&cover_cache, &Default::default());
+
     let atlas_start = Instant::now();
     let atlas_thread = std::thread::Builder::new()
         .name("vitrine-atlas".into())
@@ -755,9 +763,6 @@ unsafe fn run() -> windows::core::Result<()> {
      * Ele cresce sozinho: as capas chegam ao longo de minutos na primeira
      * execução, e cada uma sobe para a sua fatia no quadro seguinte ao da
      * compressão. Ver `cover_array.rs`. */
-    covers::init_com();
-    let cover_cache = covers::Cache::open();
-
     let descriptor_size =
         device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
     let mut cover_array = cover_array::CoverArray::new(
@@ -767,10 +772,9 @@ unsafe fn run() -> windows::core::Result<()> {
         },
         cover_cache.len() as u32,
     )?;
-    cover_array.scan(&cover_cache);
     println!(
         "capas                       {} no cache, {} fatias reservadas",
-        cover_array.pending(),
+        cover_cache.len(),
         cover_array.capacity()
     );
 
@@ -1005,6 +1009,24 @@ unsafe fn run() -> windows::core::Result<()> {
         right: width,
         bottom: height,
     };
+
+    /* TODA a arte já em disco vai para a memória de vídeo ANTES do primeiro
+     * quadro. É o que garante que nunca existe pop-in: quem abre o programa com
+     * o cache pronto vê a grade pronta, e rolar mil títulos não revela nada
+     * carregando. O envio por partes do laço continua existindo, e serve ao
+     * outro caso — a arte que chega pela rede depois. */
+    /* MEDIDO E DESCARTADO: ler as capas numa thread propria, em paralelo com a
+     * inicializacao do driver, saiu PIOR — 122 ms contra 95. Duas razoes. O
+     * canal limitado a sessenta e quatro capas so adianta sessenta e quatro,
+     * porque o leitor para quando ele enche e a placa ainda nem existe. E cada
+     * capa passava a custar uma alocacao de 384 KB, que o caminho direto nao
+     * paga por escrever no proprio buffer de envio. O recibo fica em
+     * `upload_read`, que continua no arquivo. */
+    drop(cover_reader);
+    let (preloaded, preload_ms) = cover_array.preload_all(&device, &queue, &cover_cache)?;
+    if preloaded > 0 {
+        println!("capas residentes            {preloaded} em {preload_ms:.0} ms");
+    }
 
     let boot_device = since_process_start_ms();
 

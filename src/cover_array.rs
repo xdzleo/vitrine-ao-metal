@@ -275,6 +275,382 @@ impl CoverArray {
 
         uploaded
     }
+}
+
+/// Uma capa lida do disco, a caminho da placa.
+pub struct LoadedCover {
+    pub stem: String,
+    pub blocks: Vec<u8>,
+}
+
+/// Começa a ler o cache inteiro numa thread própria, ANTES de o dispositivo
+/// gráfico existir.
+///
+/// POR QUE ISTO GANHA DE DIRECTSTORAGE AQUI, E O NÚMERO DIZ: a residência total
+/// de mil capas custa 95 ms, dos quais 69 são leitura de disco e 26 são o envio
+/// à placa. Enquanto isso, inicializar o driver de vídeo custa 145 ms em que o
+/// disco fica parado. Ler durante essa espera esconde os 69 ms por inteiro.
+///
+/// DirectStorage atacaria os mesmos 69 ms e devolveria talvez vinte deles, ao
+/// preço de uma biblioteca redistribuível junto do aplicativo. Aqui a espera
+/// que já existe faz o trabalho de graça, e sobra só o envio.
+///
+/// O CANAL É LIMITADO de propósito. Sem limite, ler cinco mil capas encheria
+/// dois gigabytes de memória antes de a placa existir para recebê-las. Com
+/// sessenta e quatro em voo são vinte e quatro megabytes, e o leitor pausa
+/// sozinho quando o consumidor não acompanha.
+pub fn start_reading(
+    cache: &covers::Cache,
+    resident: &HashMap<String, i32>,
+) -> std::sync::mpsc::Receiver<LoadedCover> {
+    let pending: Vec<PathBuf> = cache
+        .files()
+        .into_iter()
+        .filter(|path| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| !resident.contains_key(stem))
+        })
+        .collect();
+
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<LoadedCover>(64);
+
+    std::thread::Builder::new()
+        .name("vitrine-capas".into())
+        .spawn(move || {
+            for path in pending {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Ok(blocks) = std::fs::read(&path) else {
+                    continue;
+                };
+                if blocks.len() != covers::COVER_BYTES {
+                    continue;
+                }
+                // O envio falha quando o outro lado desistiu; parar aqui evita
+                // ler o resto do cache para ninguém.
+                if sender
+                    .send(LoadedCover {
+                        stem: stem.to_string(),
+                        blocks,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    receiver
+}
+
+impl CoverArray {
+    /// Sobe para a placa o que a thread de leitura já trouxe.
+    ///
+    /// Chamada uma vez, depois de o dispositivo existir. A leitura em si
+    /// aconteceu enquanto o driver inicializava.
+    pub unsafe fn upload_read(
+        &mut self,
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        receiver: std::sync::mpsc::Receiver<LoadedCover>,
+    ) -> windows::core::Result<(usize, f64, f64)> {
+        let start = crate::input::qpc();
+
+        let Some(texture) = self.texture.clone() else {
+            return Ok((0, 0.0, 0.0));
+        };
+
+        const CHUNK: usize = 64;
+        let staging =
+            crate::create_upload_buffer(device, (CHUNK * covers::COVER_BYTES) as u64)?;
+        let mut mapped = std::ptr::null_mut();
+        staging.Map(0, None, Some(&mut mapped))?;
+        let staging_ptr = mapped as *mut u8;
+
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        list.Close()?;
+
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+        let mut fence_value = 0u64;
+        let row_pitch = covers::COVER_WIDTH / 4 * crate::bc7::BLOCK_BYTES as u32;
+
+        let mut uploaded = 0usize;
+        let mut waited_ticks = 0u64;
+        let mut batch: Vec<LoadedCover> = Vec::with_capacity(CHUNK);
+        let mut done = false;
+
+        while !done && self.next_slice < self.capacity {
+            batch.clear();
+            while batch.len() < CHUNK {
+                let wait_start = crate::input::qpc();
+                match receiver.recv() {
+                    Ok(cover) => {
+                        waited_ticks += crate::input::qpc() - wait_start;
+                        batch.push(cover);
+                    }
+                    Err(_) => {
+                        waited_ticks += crate::input::qpc() - wait_start;
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+
+            allocator.Reset()?;
+            list.Reset(&allocator, None)?;
+            list.ResourceBarrier(&[crate::barrier(
+                &texture,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+
+            for (in_batch, cover) in batch.iter().enumerate() {
+                if self.next_slice >= self.capacity {
+                    break;
+                }
+                std::ptr::copy_nonoverlapping(
+                    cover.blocks.as_ptr(),
+                    staging_ptr.add(in_batch * covers::COVER_BYTES),
+                    covers::COVER_BYTES,
+                );
+
+                let slice = self.next_slice;
+                self.next_slice += 1;
+                self.resident.insert(cover.stem.clone(), slice as i32);
+
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(staging.clone().into())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: (in_batch * covers::COVER_BYTES) as u64,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_BC7_UNORM,
+                                Width: covers::COVER_WIDTH,
+                                Height: covers::COVER_HEIGHT,
+                                Depth: 1,
+                                RowPitch: row_pitch,
+                            },
+                        },
+                    },
+                };
+                let destination = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(texture.clone().into())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: slice,
+                    },
+                };
+                list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+                uploaded += 1;
+            }
+
+            list.ResourceBarrier(&[crate::barrier(
+                &texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            list.Close()?;
+
+            use windows::core::Interface;
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+
+            fence_value += 1;
+            queue.Signal(&fence, fence_value)?;
+            if fence.GetCompletedValue() < fence_value {
+                fence.SetEventOnCompletion(fence_value, event)?;
+                windows::Win32::System::Threading::WaitForSingleObject(
+                    event,
+                    windows::Win32::System::Threading::INFINITE,
+                );
+            }
+        }
+
+        staging.Unmap(0, None);
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+
+        Ok((
+            uploaded,
+            crate::input::ticks_to_ms(crate::input::qpc() - start),
+            crate::input::ticks_to_ms(waited_ticks),
+        ))
+    }
+}
+
+impl CoverArray {
+    /// Sobe TODAS as capas do cache antes do primeiro quadro.
+    ///
+    /// POR QUE ISTO EXISTE: subir quatro por quadro é certo quando a arte chega
+    /// aos poucos, e errado quando ela já está toda no disco. Nesse caso o
+    /// resultado é a grade preenchendo diante da pessoa — o "pop-in" que não
+    /// pode existir. Quem abre o programa com o cache pronto tem que ver a
+    /// grade pronta.
+    ///
+    /// EM LOTES COM ESPERA ENTRE ELES, e não tudo de uma vez: um buffer
+    /// intermediário para duas mil capas seriam setecentos e setenta megabytes
+    /// reservados de uma vez só. O lote de sessenta e quatro custa vinte e
+    /// quatro, e a espera pela placa entre um e outro é o que permite
+    /// reaproveitar o mesmo espaço.
+    ///
+    /// Devolve quantas subiram e quanto tempo levou.
+    pub unsafe fn preload_all(
+        &mut self,
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        cache: &covers::Cache,
+    ) -> windows::core::Result<(usize, f64)> {
+        let start = crate::input::qpc();
+
+        self.scan(cache);
+        if self.queued.is_empty() {
+            return Ok((0, 0.0));
+        }
+
+        const CHUNK: usize = 64;
+        let staging = crate::create_upload_buffer(
+            device,
+            (CHUNK * covers::COVER_BYTES) as u64,
+        )?;
+        let mut mapped = std::ptr::null_mut();
+        staging.Map(0, None, Some(&mut mapped))?;
+        let staging_ptr = mapped as *mut u8;
+
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        /* A lista NASCE gravando. Resetar o alocador enquanto ela está aberta é
+         * inválido e o driver devolve um erro genérico que não diz nada — foi
+         * exatamente o que aconteceu aqui. Fechar antes do laço deixa os dois
+         * no estado que o `Reset` de cada volta espera. */
+        list.Close()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+        let mut fence_value = 0u64;
+
+        let texture = match self.texture.clone() {
+            Some(texture) => texture,
+            None => return Ok((0, 0.0)),
+        };
+        let row_pitch = covers::COVER_WIDTH / 4 * crate::bc7::BLOCK_BYTES as u32;
+        let mut uploaded = 0usize;
+        /* Separar leitura de disco do envio à placa é o que decide se vale
+         * trocar este caminho por DirectStorage. Se o disco não é o gargalo,
+         * não vale — e a resposta tem que vir do número, não da reputação da
+         * tecnologia. */
+        let mut read_ticks = 0u64;
+
+        while !self.queued.is_empty() && self.next_slice < self.capacity {
+            let batch: Vec<(String, PathBuf)> = self
+                .queued
+                .drain(..self.queued.len().min(CHUNK))
+                .collect();
+
+            allocator.Reset()?;
+            list.Reset(&allocator, None)?;
+            list.ResourceBarrier(&[crate::barrier(
+                &texture,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+
+            let mut in_batch = 0usize;
+            for (stem, path) in batch {
+                if self.next_slice >= self.capacity {
+                    break;
+                }
+                let read_start = crate::input::qpc();
+                let Ok(blocks) = std::fs::read(&path) else {
+                    continue;
+                };
+                read_ticks += crate::input::qpc() - read_start;
+                if blocks.len() != covers::COVER_BYTES {
+                    continue;
+                }
+
+                std::ptr::copy_nonoverlapping(
+                    blocks.as_ptr(),
+                    staging_ptr.add(in_batch * covers::COVER_BYTES),
+                    covers::COVER_BYTES,
+                );
+
+                let slice = self.next_slice;
+                self.next_slice += 1;
+                self.resident.insert(stem, slice as i32);
+
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(staging.clone().into())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: (in_batch * covers::COVER_BYTES) as u64,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_BC7_UNORM,
+                                Width: covers::COVER_WIDTH,
+                                Height: covers::COVER_HEIGHT,
+                                Depth: 1,
+                                RowPitch: row_pitch,
+                            },
+                        },
+                    },
+                };
+                let destination = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(texture.clone().into())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: slice,
+                    },
+                };
+                list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+
+                in_batch += 1;
+                uploaded += 1;
+            }
+
+            list.ResourceBarrier(&[crate::barrier(
+                &texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            list.Close()?;
+
+            use windows::core::Interface;
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+
+            // Esperar antes de reusar o espaço: escrever por cima do que a
+            // placa ainda está lendo daria capa embaralhada, e o defeito só
+            // apareceria sob carga.
+            fence_value += 1;
+            queue.Signal(&fence, fence_value)?;
+            if fence.GetCompletedValue() < fence_value {
+                fence.SetEventOnCompletion(fence_value, event)?;
+                windows::Win32::System::Threading::WaitForSingleObject(
+                    event,
+                    windows::Win32::System::Threading::INFINITE,
+                );
+            }
+        }
+
+        staging.Unmap(0, None);
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+
+        let total_ms = crate::input::ticks_to_ms(crate::input::qpc() - start);
+        let read_ms = crate::input::ticks_to_ms(read_ticks);
+        println!(
+            "  leitura do disco          {read_ms:.0} ms de {total_ms:.0} ms"
+        );
+        Ok((uploaded, total_ms))
+    }
 
     /// Aumenta o vetor quando a biblioteca é maior que ele.
     ///

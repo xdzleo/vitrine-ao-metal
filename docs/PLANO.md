@@ -507,3 +507,54 @@ princípio que orienta o projeto inteiro: o custo acompanha o tamanho da
 Os 17% de rolagem são o preço de desenhar 360 vezes por segundo, que é a
 cadência do painel. Não é desperdício: é cada atualização do monitor recebendo
 quadro novo. A 60 Hz o mesmo trabalho custaria menos de três por cento.
+
+## Pop-in: toda a arte residente antes do primeiro pixel
+
+Subir quatro capas por quadro está certo quando a arte chega aos poucos pela
+rede, e errado quando ela já está toda no disco: o resultado é a grade
+preenchendo diante da pessoa. Quem abre o programa com o cache pronto tem que
+ver a grade pronta.
+
+Agora tudo o que está em disco vira memória de vídeo antes do primeiro quadro.
+O envio por partes continua existindo e serve ao outro caso, a arte que chega
+depois.
+
+Medido com 1.009 capas, que são 379 MB:
+
+| Etapa | Tempo |
+| --- | --- |
+| Residência total | **95 ms** |
+| Leitura de disco | 69 ms |
+| Envio à placa | 26 ms |
+
+Em lotes de sessenta e quatro fatias, com espera pela placa entre eles. Um
+buffer intermediário para tudo de uma vez seriam 379 MB reservados; o lote custa
+24, e a espera é o que permite reaproveitar o mesmo espaço sem escrever por cima
+do que a placa ainda está lendo.
+
+## DirectStorage: a resposta veio do número, e é não
+
+A pergunta era se vale trocar a leitura de disco por DirectStorage. A resposta
+saiu da medição acima: **69 dos 95 ms são disco**, o que dá 5,5 GB/s — já perto
+do teto sequencial do NVMe. DirectStorage atacaria exatamente esses 69 ms, com
+`BypassIO` pulando o cache de arquivos do Windows, e devolveria talvez vinte
+deles. O preço é uma biblioteca redistribuível junto do aplicativo.
+
+A descompressão por GPU, que é o outro ganho do DirectStorage, **não se aplica
+aqui**: os blocos já estão em BC7 no disco, e BC7 é descomprimido pelo hardware
+de amostragem da placa, não por shader. Não há nada para descomprimir no
+caminho.
+
+**Uma tentativa de fazer melhor de graça, medida e descartada.** A ideia era
+ler as capas numa thread própria, em paralelo com os 145 ms de inicialização do
+driver, em que o disco fica parado. Saiu **pior: 122 ms contra 95**. Duas
+razões, e as duas só apareceram no número:
+
+1. O canal limitado a sessenta e quatro capas só adianta sessenta e quatro. O
+   leitor para quando ele enche, e a placa ainda nem existe para consumir.
+2. Cada capa passou a custar uma alocação de 384 KB. O caminho direto não paga
+   isso porque escreve no próprio buffer de envio.
+
+Aumentar o canal resolveria a primeira e pioraria a memória: cinco mil capas
+seriam dois gigabytes esperando em RAM. O código da tentativa continua em
+`upload_read`, como recibo.
