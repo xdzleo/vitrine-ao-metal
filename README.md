@@ -106,7 +106,7 @@ A lógica Xbox inteira vem do `xau-core`, embarcado em `vendor/xau-rs`.
 O plano de execução e as decisões de arquitetura estão em
 [docs/PLANO.md](docs/PLANO.md).
 
-## Controle
+## Como o controle e lido
 
 `vitrine.exe --input-probe 10` mede a taxa real do teu controle: mexa no
 analógico durante a sondagem e ele imprime o intervalo entre relatórios.
