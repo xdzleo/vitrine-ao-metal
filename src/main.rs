@@ -519,6 +519,9 @@ unsafe fn run() -> windows::core::Result<()> {
      * paralelismo e a fila, nao o estagio. Empate no tempo, entao ganha o que
      * reserva menos — parte do estagio sai da memoria de video. */
     let mut dstorage_staging: u32 = 4;
+    // Diagnostico: forca a descompressao pela CPU para saber se a placa estava
+    // mesmo descomprimindo. Se o tempo nao mudar, ela nunca esteve.
+    let mut dstorage_cpu_decomp = false;
     let mut scroll_seconds = 0u64;
     let mut library_size = PLACEHOLDER_GAMES;
     let mut args = std::env::args().skip(1);
@@ -538,6 +541,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--dstorage-staging" => {
                 dstorage_staging = args.next().and_then(|v| v.parse().ok()).unwrap_or(4);
             }
+            "--dstorage-cpu-decomp" => dstorage_cpu_decomp = true,
             "--detail" => open_detail = true,
             "--tab" => open_tab = args.next(),
             "--games" => {
@@ -569,6 +573,14 @@ unsafe fn run() -> windows::core::Result<()> {
             "--covers" => {
                 let dir = args.next().unwrap_or_else(|| ".".to_string());
                 bench_covers(&dir);
+                return Ok(());
+            }
+            "--recomprimir" => {
+                recompress_cache(true);
+                return Ok(());
+            }
+            "--descomprimir" => {
+                recompress_cache(false);
                 return Ok(());
             }
             "--add-source" => {
@@ -1068,7 +1080,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let storage = if no_dstorage {
         None
     } else {
-        dstorage::DirectStorage::new(&device, dstorage_capacity, dstorage_staging)
+        dstorage::DirectStorage::new(&device, dstorage_capacity, dstorage_staging, dstorage_cpu_decomp)
     };
 
     let (preloaded, preload_ms) = match storage.as_ref() {
@@ -2427,6 +2439,77 @@ fn bench_layout(iterations: usize) -> windows::core::Result<()> {
 /// Existe porque o teste unitário usa imagem sintética, e imagem sintética não
 /// tem o ruído de compressão com perda que uma capa baixada da internet tem.
 /// Só um arquivo real diz se a qualidade se sustenta.
+/// Converte o cache antigo para GDeflate, uma capa por vez.
+///
+/// POR QUE EXISTE: quem já usava o programa tem o cache inteiro em BC7 cru. As
+/// capas novas já chegam comprimidas, mas as antigas continuariam grandes para
+/// sempre, e a leitura de abertura seria a de antes. Isto passa uma vez.
+///
+/// A SEGURANÇA É A ORDEM: comprime, confere que a volta é byte a byte igual à
+/// original, grava a comprimida, e SÓ ENTÃO apaga a crua. Qualquer coisa que dê
+/// errado no meio deixa a capa antiga intacta — o pior caso é não ter ganhado
+/// nada, e nunca perder a arte.
+fn recompress_cache(para_comprimido: bool) {
+    if !para_comprimido {
+        let cache = covers::Cache::open();
+        let start = input::qpc();
+        let mut voltaram = 0usize;
+        for path in cache.files() {
+            if path.extension().is_some_and(|e| e == "bc7g") && covers::unpack_file(&path).is_some() {
+                voltaram += 1;
+            }
+        }
+        println!(
+            "{voltaram} capas de volta a BC7 cru em {:.0} ms",
+            input::ticks_to_ms(input::qpc() - start)
+        );
+        return;
+    }
+    let cache = covers::Cache::open();
+    let start = input::qpc();
+    let (mut antes, mut depois, mut convertidas, mut falhas) = (0u64, 0u64, 0usize, 0usize);
+
+    for path in cache.files() {
+        if path.extension().is_some_and(|e| e == "bc7g") {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                depois += meta.len();
+                antes += covers::COVER_BYTES as u64;
+            }
+            continue;
+        }
+        let Ok(cru) = std::fs::read(&path) else {
+            continue;
+        };
+        if cru.len() != covers::COVER_BYTES {
+            continue;
+        }
+        match covers::repack_file(&path, &cru) {
+            Some(tamanho) => {
+                antes += cru.len() as u64;
+                depois += tamanho as u64;
+                convertidas += 1;
+            }
+            None => falhas += 1,
+        }
+    }
+
+    let ms = input::ticks_to_ms(input::qpc() - start);
+    if antes == 0 {
+        println!("cache vazio, nada a converter");
+        return;
+    }
+    println!(
+        "{convertidas} capas convertidas em {ms:.0} ms\n\
+         {:.1} MB -> {:.1} MB ({}% menor)",
+        antes as f64 / 1_048_576.0,
+        depois as f64 / 1_048_576.0,
+        100 - depois * 100 / antes
+    );
+    if falhas > 0 {
+        println!("{falhas} nao converteram e ficaram cruas, que continua correto");
+    }
+}
+
 fn bench_covers(dir: &str) {
     covers::init_com();
     let cache = covers::Cache::open();

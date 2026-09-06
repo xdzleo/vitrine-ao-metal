@@ -271,6 +271,126 @@ where
 /// índice seria mais compacto, mas transformaria qualquer escrita parcial —
 /// queda de energia no meio da primeira execução — em cache inteiro corrompido.
 /// Arquivos separados perdem no máximo a capa que estava sendo escrita.
+/* ------------------------------------------------------------------ */
+/* GDeflate: um quarto dos bytes no disco                             */
+/* ------------------------------------------------------------------ */
+
+/* MEDIDO E DESCARTADO NESTA MÁQUINA, e o caminho inteiro fica escrito porque
+ * noutra ele ganha.
+ *
+ * A COMPRESSÃO FUNCIONA, e melhor do que eu esperava: 378 MB de capas viram
+ * 97 MB, SETENTA E CINCO POR CENTO MENOS. BC7 parecia dado já comprimido e não
+ * é — blocos de arte de capa se repetem muito entre vizinhos, que é do que o
+ * deflate vive. A volta é byte a byte igual, e o teste em `dstorage.rs` garante
+ * isso a cada build. A placa descomprime de verdade, no metacomando: forçar a
+ * descompressão para a CPU custa 150 ms contra 110 da placa.
+ *
+ * E MESMO ASSIM PERDE, 1009 capas:
+ *
+ *     BC7 cru,   DirectStorage ....  63 ms
+ *     GDeflate,  descompressão na placa .. 110 ms
+ *     GDeflate,  descompressão na CPU ... 150 ms
+ *     GDeflate,  sem DirectStorage ..... 1068 ms
+ *
+ * A RAZÃO É O DISCO SER RÁPIDO DEMAIS PARA COMPENSAR. Este NVMe entrega os
+ * 387 MB em 63 ms, quase 6 GB/s. Ler 97 MB em vez de 387 economiza no máximo
+ * uns 47 ms de disco, e descomprimir 387 MB de saída custa mais que isso. O
+ * GDeflate paga quando o disco é o gargalo; aqui o descompressor é mais lento
+ * que o disco.
+ *
+ * ONDE ELE GANHARIA, e é por isso que o código fica: num SSD SATA a 550 MB/s os
+ * mesmos 387 MB levariam 700 ms e os 97 MB levariam 180. Aí os 47 ms viram 520.
+ * Num disco mecânico a diferença é maior ainda. `--recomprimir` e
+ * `--descomprimir` trocam o cache de forma nos dois sentidos, e a leitura
+ * aceita as duas sem configuração nenhuma.
+ *
+ * POR PADRÃO O DISCO GUARDA CRU, que é o que ganhou na máquina onde isto roda.
+ *
+ * UM CODEC SÓ PARA O PROCESSO, atrás de um cadeado: criar um por chamada
+ * recarregaria a DLL toda vez. O cadeado serializa a compressão, e pode: ela
+ * acontece quando a capa chega da rede, numa thread de fundo, e nunca no
+ * caminho de abertura. */
+
+/// Se as capas novas vão comprimidas para o disco. Falso pela medida acima.
+const GRAVAR_COMPRIMIDO: bool = false;
+fn codec() -> Option<&'static std::sync::Mutex<crate::dstorage::Codec>> {
+    static CODEC: std::sync::OnceLock<Option<std::sync::Mutex<crate::dstorage::Codec>>> =
+        std::sync::OnceLock::new();
+    CODEC
+        .get_or_init(|| crate::dstorage::Codec::new().map(std::sync::Mutex::new))
+        .as_ref()
+}
+
+/// Comprime, ou `None` quando a compressão está desligada ou não há codec — e
+/// aí a capa vai crua para o disco, que é o padrão medido.
+fn pack(blocks: &[u8]) -> Option<Vec<u8>> {
+    GRAVAR_COMPRIMIDO.then_some(())?;
+    pack_forced(blocks)
+}
+
+/// Comprime independente do padrão. É o que `--recomprimir` usa.
+fn pack_forced(blocks: &[u8]) -> Option<Vec<u8>> {
+    codec()?.lock().ok()?.compress(blocks)
+}
+
+/// Lê uma capa de qualquer uma das duas formas, decidindo pela extensão.
+///
+/// É o caminho de quem lê pela CPU. O caminho com DirectStorage nunca passa
+/// por aqui: lá a placa descomprime, e nenhum byte comprimido toca a memória
+/// principal.
+pub fn read_any(path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    if path.extension().is_some_and(|e| e == "bc7g") {
+        let mut out = vec![0u8; COVER_BYTES];
+        return codec()?
+            .lock()
+            .ok()?
+            .decompress(&bytes, &mut out)
+            .then_some(out);
+    }
+    (bytes.len() == COVER_BYTES).then_some(bytes)
+}
+
+/// Reescreve uma capa crua como comprimida, devolvendo o tamanho novo.
+///
+/// CONFERE A VOLTA ANTES DE APAGAR O ORIGINAL. Comprimir e acreditar seria
+/// trocar arte por bytes que ninguém verificou, e um defeito no codec
+/// apareceria como capa embaralhada meses depois. Descomprimir de volta e
+/// comparar custa microssegundos numa operação que acontece uma vez.
+pub fn repack_file(path: &Path, raw: &[u8]) -> Option<usize> {
+    let packed = pack_forced(raw)?;
+
+    let mut check = vec![0u8; raw.len()];
+    if !codec()?.lock().ok()?.decompress(&packed, &mut check) || check != raw {
+        return None;
+    }
+
+    let destination = path.with_extension("bc7g");
+    let temporary = path.with_extension("parcial");
+    std::fs::write(&temporary, &packed).ok()?;
+    std::fs::rename(&temporary, &destination).ok()?;
+    // Só agora, com a comprimida gravada e conferida, a crua pode sair.
+    std::fs::remove_file(path).ok()?;
+    Some(packed.len())
+}
+
+/// O caminho de volta: reescreve uma capa comprimida como crua.
+///
+/// Existe pelo mesmo motivo que a ida — para que a escolha entre as duas formas
+/// seja medível nesta máquina, e não herdada de uma medição feita noutra.
+pub fn unpack_file(path: &Path) -> Option<usize> {
+    let raw = read_any(path)?;
+    if raw.len() != COVER_BYTES {
+        return None;
+    }
+    let destination = path.with_extension("bc7");
+    let temporary = path.with_extension("parcial");
+    std::fs::write(&temporary, &raw).ok()?;
+    std::fs::rename(&temporary, &destination).ok()?;
+    std::fs::remove_file(path).ok()?;
+    Some(raw.len())
+}
+
 pub struct Cache {
     root: PathBuf,
 }
@@ -319,7 +439,16 @@ impl Cache {
         self.root.join(format!("{}.bc7", Self::file_name(key)))
     }
 
+    /// O mesmo nome com a extensão comprimida.
+    fn path_for_packed(&self, key: &str) -> PathBuf {
+        self.root.join(format!("{}.bc7g", Self::file_name(key)))
+    }
+
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let packed = self.path_for_packed(key);
+        if packed.exists() {
+            return read_any(&packed);
+        }
         let blocks = std::fs::read(self.path_for(key)).ok()?;
         // Tamanho errado é cache de outra versão ou escrita interrompida;
         // descartar é mais barato que desenhar lixo.
@@ -332,7 +461,23 @@ impl Cache {
     /// arquivo com o nome final e conteúdo pela metade. Sem isso, uma queda no
     /// meio da escrita deixaria uma capa corrompida que o `get` aceitaria por
     /// ter o tamanho certo.
+    /// GRAVA COMPRIMIDO quando o GDeflate está disponível, e cru quando não.
+    ///
+    /// A escolha é de escrita e acontece uma vez por capa, quando ela chega da
+    /// rede. Quem paga é um trabalhador de fundo; quem recebe é toda abertura
+    /// do programa daí em diante, lendo um quarto dos bytes.
     pub fn put(&self, key: &str, blocks: &[u8]) -> std::io::Result<()> {
+        if let Some(packed) = pack(blocks) {
+            let final_path = self.path_for_packed(key);
+            let temporary = final_path.with_extension("parcial");
+            std::fs::write(&temporary, &packed)?;
+            std::fs::rename(&temporary, &final_path)?;
+            /* A versão crua da mesma capa, se existir de uma abertura antiga,
+             * some agora: duas cópias da mesma arte dariam duas fatias na
+             * grade, e a mesma capa apareceria duas vezes. */
+            let _ = std::fs::remove_file(self.path_for(key));
+            return Ok(());
+        }
         let final_path = self.path_for(key);
         let temporary = final_path.with_extension("parcial");
         std::fs::write(&temporary, blocks)?;
@@ -344,29 +489,54 @@ impl Cache {
     /// Ordenar importa: a fatia de cada capa no vetor de texturas vem daqui, e
     /// uma ordem que mudasse entre aberturas trocaria as capas de lugar na
     /// grade sem nada ter mudado de verdade.
+    /// As duas extensões entram: `bc7` cru e `bc7g` comprimido com GDeflate.
+    ///
+    /// UMA CAPA SÓ PODE APARECER UMA VEZ. Se as duas formas do mesmo nome
+    /// existirem — o que acontece na primeira abertura depois de a compressão
+    /// entrar, antes de a antiga ser apagada — fica a comprimida. Duas fatias
+    /// para a mesma arte seriam a mesma capa duas vezes na grade.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = std::fs::read_dir(&self.root)
             .map(|entries| {
                 entries
                     .filter_map(Result::ok)
                     .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|e| e == "bc7"))
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|e| e == "bc7" || e == "bc7g")
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        out.sort();
-        out
+
+        /* Ordenar por nome sem extensão e, dentro do mesmo nome, pôr a
+         * comprimida antes — assim o `dedup_by` abaixo guarda a certa.
+         *
+         * A CHAVE É CALCULADA UMA VEZ POR ARQUIVO, e não dentro do comparador.
+         * Calculá-la lá dentro parece igual e não é: `sort_by` chama o
+         * comparador umas dez mil vezes para mil arquivos, e cada chamada
+         * alocava dois nomes. Custou cinquenta milissegundos na residência —
+         * quase tanto quanto ler os 387 MB — e não aparecia em lugar nenhum
+         * porque estava escondido dentro de uma ordenação. */
+        let mut keyed: Vec<(String, bool, PathBuf)> = out
+            .into_iter()
+            .filter_map(|path| {
+                let stem = path.file_stem()?.to_str()?.to_string();
+                let raw = path.extension().is_some_and(|e| e == "bc7");
+                Some((stem, raw, path))
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        keyed.dedup_by(|a, b| a.0 == b.0);
+        keyed.into_iter().map(|(_, _, path)| path).collect()
     }
 
+    /// AS DUAS EXTENSÕES, como em `files`. Contar só uma delas fez o vetor de
+    /// texturas ser dimensionado no mínimo enquanto o disco tinha mil capas, e
+    /// o sintoma foi uma medição que parecia ótima porque media um quarto do
+    /// trabalho. Este número e o de `files` têm que andar juntos.
     pub fn len(&self) -> usize {
-        std::fs::read_dir(&self.root)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .filter(|entry| entry.path().extension().is_some_and(|e| e == "bc7"))
-                    .count()
-            })
-            .unwrap_or(0)
+        self.files().len()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -532,32 +532,109 @@ buffer intermediário para tudo de uma vez seriam 379 MB reservados; o lote cust
 24, e a espera é o que permite reaproveitar o mesmo espaço sem escrever por cima
 do que a placa ainda está lendo.
 
-## DirectStorage: a resposta veio do número, e é não
+## DirectStorage: a resposta veio do número, e agora é sim
 
-A pergunta era se vale trocar a leitura de disco por DirectStorage. A resposta
-saiu da medição acima: **69 dos 95 ms são disco**, o que dá 5,5 GB/s — já perto
-do teto sequencial do NVMe. DirectStorage atacaria exatamente esses 69 ms, com
-`BypassIO` pulando o cache de arquivos do Windows, e devolveria talvez vinte
-deles. O preço é uma biblioteca redistribuível junto do aplicativo.
+A pergunta era se vale trocar a leitura de disco por DirectStorage. **Antes de
+medir eu disse que não**, e o raciocínio era razoável: 69 dos 95 ms eram disco a
+5,5 GB/s, já perto do teto sequencial do NVMe, e `BypassIO` devolveria talvez
+vinte deles. Não era o que o número dizia.
 
-A descompressão por GPU, que é o outro ganho do DirectStorage, **não se aplica
-aqui**: os blocos já estão em BC7 no disco, e BC7 é descomprimido pelo hardware
-de amostragem da placa, não por shader. Não há nada para descomprimir no
-caminho.
+**O que o número diz, 1009 capas, 387 MB de arte, as duas vias alternadas:**
 
-**Uma tentativa de fazer melhor de graça, medida e descartada.** A ideia era
-ler as capas numa thread própria, em paralelo com os 145 ms de inicialização do
-driver, em que o disco fica parado. Saiu **pior: 122 ms contra 95**. Duas
-razões, e as duas só apareceram no número:
+| cache do Windows | leitura comum | DirectStorage |
+|---|---|---|
+| frio | 263 ms | **62 ms** |
+| quente | 96 ms | **62 ms** |
 
-1. O canal limitado a sessenta e quatro capas só adianta sessenta e quatro. O
-   leitor para quando ele enche, e a placa ainda nem existe para consumir.
-2. Cada capa passou a custar uma alocação de 384 KB. O caminho direto não paga
-   isso porque escreve no próprio buffer de envio.
+Frio é o caso que importa — a primeira abertura depois de ligar a máquina — e lá
+o corte é de 201 ms, quatro vezes. Quente ele ainda ganha, e ganhar quente é o
+resultado que eu não esperava: leitura quente já é cópia da RAM, e o `BypassIO`
+recusa de propósito o cache que a estava dando de graça. Ele devolve pelo outro
+lado, que é a cópia da CPU deixando de existir.
 
-Aumentar o canal resolveria a primeira e pioraria a memória: cinco mil capas
-seriam dois gigabytes esperando em RAM. O código da tentativa continua em
-`upload_read`, como recibo.
+### O que segurou isso por horas, e é a parte que vale mais que o número
+
+A fila recusava com `0x89240003` e eu chutei campo por campo — capacidades de
+128 a 8192, nome nulo e não nulo, largura da prioridade — até parar e escrever
+que não sabia. O cabeçalho oficial (`Microsoft.Direct3D.DirectStorage` 1.2.3)
+respondeu em dois minutos, e eram **dois campos com a largura errada**:
+
+1. `DSTORAGE_REQUEST_SOURCE_TYPE` é um enum de **64 bits**, não 32. Com 32, o
+   campo `Capacity` caía quatro bytes cedo demais e o driver o lia de lixo. Por
+   isso *nenhuma* capacidade funcionava: o valor nunca chegava lá.
+2. `DSTORAGE_REQUEST_OPTIONS` são **dois** inteiros de 64 bits, não um. Esse nem
+   daria erro — daria leitura silenciosamente errada.
+
+Nenhum dos dois aparece para o compilador. Reconstruir cabeçalho de memória é
+exatamente o tipo de trabalho onde o erro não se anuncia.
+
+### Três medições que mudaram a resposta depois de ele já funcionar
+
+**A capacidade da fila, que eu tinha escolhido em 2048 sem medir.** Com 128 — o
+mínimo da API — as mesmas capas levam 63 ms em vez de 92. A fila se submete
+sozinha ao ficar meio cheia, então 128 vagas põem o disco para trabalhar depois
+de 64 pedidos em vez de 1024, e o resto do enfileiramento corre com o disco já
+ocupado. Doze amostras de cada em ordem rotativa, dispersão de 2 ms. **Intuição
+errada: fila maior não é melhor.**
+
+**O buffer de estágio não muda nada**: 4, 32 e 128 MB dão 63, 63 e 64 ms.
+Empatado o tempo, fica 4 MB, que reserva menos memória de vídeo.
+
+**Perguntar o tamanho de cada arquivo custou 46 ms** — mais do que ler os 387 MB
+inteiros. Mil chamadas a `metadata` são mil aberturas e fechamentos de arquivo.
+A extensão do arquivo já respondia a mesma pergunta de graça.
+
+### GDeflate: funciona, é impressionante, e perde aqui
+
+A descompressão por GPU é a parte do DirectStorage que quase ninguém usa, e eu
+tinha escrito antes que **não se aplica** ao nosso caso porque BC7 já é dado
+comprimido. Estava errado nos dois pontos.
+
+BC7 comprime muito: **378 MB de capas viram 97 MB, 75% menos.** Blocos de arte
+de capa se repetem entre vizinhos e é disso que o deflate vive. A volta é byte a
+byte igual. A placa descomprime de verdade, no metacomando — forçar para a CPU
+custa 150 ms contra 110 da placa.
+
+E mesmo assim perde:
+
+| forma no disco | DirectStorage | sem DirectStorage |
+|---|---|---|
+| BC7 cru, 387 MB | **62 ms** | 96 ms |
+| GDeflate, 97 MB | 110 ms | 1068 ms |
+
+**A razão é o disco ser rápido demais para compensar.** 387 MB em 62 ms são
+quase 6 GB/s. Ler 97 MB em vez de 387 economiza no máximo uns 47 ms de disco, e
+descomprimir 387 MB de saída custa mais que isso. GDeflate paga quando o disco é
+o gargalo; aqui o descompressor é mais lento que o disco.
+
+**Onde ele ganharia, e por isso o código fica inteiro:** num SSD SATA a
+550 MB/s, 387 MB levariam 700 ms e 97 MB levariam 180 — os 47 ms viram 520. Num
+disco mecânico, mais ainda. `--recomprimir` e `--descomprimir` trocam o cache de
+forma nos dois sentidos, a leitura aceita as duas sem configuração, e quem tiver
+disco lento mede na própria máquina em vez de herdar esta medição.
+
+### Uma coisa que eu afirmei e estava errada
+
+Eu disse que enfileirar mais pedidos do que a fila comporta trava para sempre, e
+escrevi submissão em lotes para consertar. O contrafactual desmentiu: 1009 capas
+passam por uma fila de 128 sem travar, e passam **mais rápido** sem os lotes. O
+cabeçalho diz por quê — a fila se submete sozinha ao ficar meio cheia, e o
+bloqueio que a documentação menciona é contrapressão, não impasse. Os lotes
+saíram; a razão ficou escrita.
+
+### A prova de que está certo, e não só rápido
+
+O mesmo quadro sai **byte a byte idêntico** pelas duas vias, e continua idêntico
+depois de o cache inteiro ir para GDeflate e voltar. Um `D3D12_BOX` ou um índice
+de subrecurso errado apareceria como capa embaralhada, não como erro — e é o
+tipo de defeito que uma comparação de quadro pega e um teste de unidade não.
+
+**Uma tentativa anterior de fazer melhor de graça, medida e descartada.** A
+ideia era ler as capas numa thread própria, em paralelo com os 145 ms de
+inicialização do driver, em que o disco fica parado. Saiu **pior: 122 ms contra
+95**. O canal limitado a sessenta e quatro capas só adianta sessenta e quatro, e
+cada capa passou a custar uma alocação de 384 KB que o caminho direto não paga.
+O código continua em `upload_read`, como recibo.
 
 ## Entrar num jogo e voltar
 

@@ -209,12 +209,9 @@ impl CoverArray {
             if self.next_slice >= self.capacity {
                 break;
             }
-            let Ok(blocks) = std::fs::read(&path) else {
+            let Some(blocks) = covers::read_any(&path) else {
                 continue;
             };
-            if blocks.len() != covers::COVER_BYTES {
-                continue;
-            }
 
             std::ptr::copy_nonoverlapping(
                 blocks.as_ptr(),
@@ -325,12 +322,9 @@ pub fn start_reading(
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let Ok(blocks) = std::fs::read(&path) else {
+                let Some(blocks) = covers::read_any(&path) else {
                     continue;
                 };
-                if blocks.len() != covers::COVER_BYTES {
-                    continue;
-                }
                 // O envio falha quando o outro lado desistiu; parar aqui evita
                 // ler o resto do cache para ninguém.
                 if sender
@@ -579,13 +573,10 @@ impl CoverArray {
                     break;
                 }
                 let read_start = crate::input::qpc();
-                let Ok(blocks) = std::fs::read(&path) else {
+                let Some(blocks) = covers::read_any(&path) else {
                     continue;
                 };
                 read_ticks += crate::input::qpc() - read_start;
-                if blocks.len() != covers::COVER_BYTES {
-                    continue;
-                }
 
                 std::ptr::copy_nonoverlapping(
                     blocks.as_ptr(),
@@ -716,6 +707,23 @@ impl CoverArray {
             if self.next_slice >= self.capacity {
                 break;
             }
+            /* O TAMANHO NO DISCO separa a capa comprimida da crua: iguais, o
+             * pedido vai sem compressão; diferentes, a placa descomprime.
+             *
+             * A EXTENSÃO RESPONDE SEM IR AO DISCO, e essa é a diferença entre
+             * 63 e 109 ms. Perguntar o tamanho de mil arquivos custa mil idas
+             * ao sistema de arquivos, e cada uma abre e fecha o arquivo — 46 ms
+             * só nisso, mais do que a leitura dos 387 MB inteiros. A capa crua
+             * tem tamanho conhecido em tempo de compilação e não precisa ser
+             * perguntada; só a comprimida precisa. */
+            let on_disk = if path.extension().is_some_and(|e| e == "bc7g") {
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.len() > 0 => meta.len() as u32,
+                    _ => continue,
+                }
+            } else {
+                covers::COVER_BYTES as u32
+            };
             let Some(file) = storage.open(&path) else {
                 continue;
             };
@@ -726,6 +734,7 @@ impl CoverArray {
 
             storage.enqueue_texture(
                 &file,
+                on_disk,
                 covers::COVER_BYTES as u32,
                 &texture,
                 slice,

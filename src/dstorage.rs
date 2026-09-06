@@ -31,29 +31,43 @@
 //!
 //! | cache do Windows | leitura comum | DirectStorage |
 //! |------------------|---------------|---------------|
-//! | frio             | 263 ms        |  96 ms        |
-//! | quente           |  96 ms        |  63 ms        |
+//! | frio             | 263 ms        |  62 ms        |
+//! | quente           |  96 ms        |  62 ms        |
 //!
-//! Ganha nos dois estados. Frio é o caso que importa — a primeira abertura
-//! depois de ligar a máquina — e lá o corte é de 167 ms, quase três vezes.
-//! Quente ele ainda ganha 33 ms, e ganhar quente é o resultado que eu não
-//! esperava: uma leitura quente já é uma cópia da RAM, e o `BypassIO` recusa de
-//! propósito o cache que a estava dando de graça. Ele devolve pelo outro lado,
-//! que é a cópia da CPU deixando de existir.
+//! Ganha nos dois estados, e ganha por mais do que a expectativa acima previa.
+//! Frio é o caso que importa — a primeira abertura depois de ligar a máquina —
+//! e lá o corte é de quatro vezes. Quente ele ainda ganha, e ganhar quente é o
+//! resultado que eu não esperava: uma leitura quente já é uma cópia da RAM, e o
+//! `BypassIO` recusa de propósito o cache que a estava dando de graça. Ele
+//! devolve pelo outro lado, que é a cópia da CPU deixando de existir.
 //!
-//! O NÚMERO SUPEROU A EXPECTATIVA ACIMA, e não por causa do DirectStorage em
-//! si: por causa da CAPACIDADE DA FILA, que eu tinha escolhido em 2048 sem
-//! medir. Com 128 — o mínimo que a API aceita — as mesmas mil capas levam 63 ms
-//! em vez de 92. A fila se submete sozinha ao chegar na metade, então uma fila
-//! curta põe o disco para trabalhar depois de 64 pedidos em vez de 1024, e o
-//! resto do enfileiramento acontece com o disco já ocupado. Doze amostras de
-//! cada, em ordem rotativa, com dispersão de dois milissegundos.
+//! TRÊS MEDIÇÕES MUDARAM ESSE NÚMERO DEPOIS DE ELE JÁ FUNCIONAR, e nenhuma das
+//! três tinha a ver com o DirectStorage em si:
+//!
+//! 1. A CAPACIDADE DA FILA, escolhida em 2048 sem medir. Com 128 — o mínimo que
+//!    a API aceita — as mesmas capas levam 63 ms em vez de 92. A fila se
+//!    submete sozinha ao chegar na metade, então uma fila curta põe o disco
+//!    para trabalhar depois de 64 pedidos em vez de 1024. Fila maior não é
+//!    melhor, e doze amostras em ordem rotativa dizem isso com 2 ms de
+//!    dispersão.
+//! 2. PERGUNTAR O TAMANHO DE CADA ARQUIVO custava 46 ms — mais do que ler os
+//!    387 MB inteiros. Mil chamadas a `metadata` são mil aberturas de arquivo,
+//!    e a extensão já respondia a mesma pergunta de graça.
+//! 3. O BUFFER DE ESTÁGIO não muda nada: 4, 32 e 128 MB dão 63, 63 e 64 ms.
+//!    Empatado, fica o que reserva menos.
+//!
+//! GDEFLATE, MEDIDO E DESCARTADO AQUI: as capas comprimem 75% e a placa
+//! descomprime de verdade no metacomando, mas o total sobe para 110 ms. Este
+//! NVMe lê 387 MB em 62 ms, e nenhuma descompressão devolve mais tempo do que
+//! um disco de 6 GB/s já dá. O caminho fica escrito porque num SSD SATA a
+//! conta inverte; a razão inteira está em `covers.rs`.
 //!
 //! COMO REPRODUZIR: `for i in $(seq -w 1 1000); do cp <uma>.bc7 bench$i.bc7;
 //! done` na pasta de capas, e alternar `--frames 5` com `--no-dstorage
 //! --frames 5`. Alternar é o que garante o frio; rodar seguidas da mesma via
-//! mede o quente. `--dstorage-capacity` e `--dstorage-staging` refazem os dois
-//! varrimentos.
+//! mede o quente. `--dstorage-capacity`, `--dstorage-staging` e
+//! `--dstorage-cpu-decomp` refazem os varrimentos; `--recomprimir` e
+//! `--descomprimir` trocam a forma do cache no disco.
 //!
 //! O ERRO QUE SEGUROU ISTO POR HORAS está registrado logo abaixo, nas
 //! estruturas: dois campos com a largura errada, nenhum dos dois visível para o
@@ -87,6 +101,10 @@ const DESTINATION_TEXTURE_REGION: u64 = 3;
 /// hardware de amostragem. Pedir descompressão aqui seria descomprimir o que
 /// não está comprimido.
 const COMPRESSION_NONE: u8 = 0;
+/// GDeflate, que a placa descomprime sozinha num metacomando dedicado.
+const COMPRESSION_GDEFLATE: u8 = 1;
+/// `DSTORAGE_COMPRESSION_BEST_RATIO`.
+const COMPRESSION_BEST_RATIO: i32 = 1;
 
 /* ------------------------------------------------------------------ */
 /* Estruturas — a ordem e o tamanho vêm do cabeçalho                  */
@@ -108,6 +126,21 @@ const COMPRESSION_NONE: u8 = 0;
  * É por isso que reconstruir cabeçalho de memória não presta: nenhum dos dois
  * erros dá aviso de compilação, e o segundo nem sequer daria erro em execução —
  * daria leitura silenciosamente errada. */
+
+/// `DSTORAGE_CONFIGURATION1`, 32 bytes. Vale para o processo inteiro e tem que
+/// ser dita ANTES de a fábrica existir — depois disso a biblioteca já decidiu.
+#[repr(C)]
+#[derive(Default)]
+struct Configuration1 {
+    num_submit_threads: u32,
+    num_builtin_cpu_decompression_threads: i32,
+    force_mapping_layer: i32,
+    disable_bypass_io: i32,
+    disable_telemetry: i32,
+    disable_gpu_decompression_metacommand: i32,
+    disable_gpu_decompression: i32,
+    force_file_buffering: i32,
+}
 
 /// `DSTORAGE_QUEUE_DESC`, 32 bytes.
 #[repr(C)]
@@ -249,7 +282,33 @@ struct QueueVtbl {
     submit: unsafe extern "system" fn(*mut c_void),
 }
 
+#[repr(C)]
+struct CodecVtbl {
+    base: UnknownVtbl,
+    compress: unsafe extern "system" fn(
+        *mut c_void,
+        *const u8,
+        usize,
+        i32,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> HRESULT,
+    decompress: unsafe extern "system" fn(
+        *mut c_void,
+        *const u8,
+        usize,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> HRESULT,
+    compress_bound: unsafe extern "system" fn(*mut c_void, usize) -> usize,
+}
+
 type GetFactory = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
+type SetConfiguration1 = unsafe extern "system" fn(*const Configuration1) -> HRESULT;
+type CreateCompressionCodec =
+    unsafe extern "system" fn(u8, u32, *const GUID, *mut *mut c_void) -> HRESULT;
 
 /// Um ponteiro COM cru com liberação automática.
 struct Com(*mut c_void);
@@ -261,6 +320,97 @@ impl Drop for Com {
                 let vtbl = *(self.0 as *mut *mut UnknownVtbl);
                 ((*vtbl).release)(self.0);
             }
+        }
+    }
+}
+
+/// O compressor GDeflate, para gravar as capas no disco já comprimidas.
+///
+/// POR QUE ISTO EXISTE, e é a parte do DirectStorage que quase ninguém usa: a
+/// placa sabe descomprimir GDeflate sozinha, num metacomando dedicado. Um BC7
+/// de 384 KB vira cerca de 90 KB no disco, e o disco é onde está o tempo todo.
+/// Ler um quarto dos bytes e pagar a descompressão em silício que estaria
+/// ocioso é a troca certa nos dois lados.
+///
+/// A COMPRESSÃO É DE ESCRITA, e acontece uma vez por capa, quando ela chega da
+/// rede. Ninguém espera por ela na abertura.
+pub struct Codec(Com);
+
+/* ATRAVESSA THREAD, e a razão não é conveniência: este objeto não vem do COM
+ * de apartamento. Ele é criado por uma exportação simples da DLL, não por
+ * `CoCreateInstance`, então não está registrado em apartamento nenhum e não tem
+ * afinidade com a thread que o criou. As duas operações que ele oferece leem a
+ * entrada e escrevem a saída, sem estado compartilhado entre chamadas. Quem o
+ * usa aqui ainda o guarda atrás de um cadeado, então nem concorrência há. */
+unsafe impl Send for Codec {}
+
+impl Codec {
+    /// `None` quando o `dstorage.dll` não está por perto. Sem ele as capas
+    /// ficam gravadas cruas, que continua correto e só lê mais bytes.
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let module = LoadLibraryW(windows::core::w!("dstorage.dll")).ok()?;
+            let symbol = GetProcAddress(
+                module,
+                windows::core::PCSTR(b"DStorageCreateCompressionCodec\0".as_ptr()),
+            )?;
+            let create: CreateCompressionCodec = std::mem::transmute(symbol);
+
+            const IID_CODEC: GUID = GUID::from_u128(0x84ef5121_9b43_4d03_b5c1_cc34606b262d);
+            let mut codec: *mut c_void = std::ptr::null_mut();
+            /* Zero threads = a biblioteca escolhe. Ela sabe quantos núcleos a
+             * máquina tem e nós não temos nada melhor a dizer sobre isso. */
+            let status = create(COMPRESSION_GDEFLATE, 0, &IID_CODEC, &mut codec);
+            if status.is_err() || codec.is_null() {
+                return None;
+            }
+            Some(Self(Com(codec)))
+        }
+    }
+
+    /// Comprime, devolvendo os bytes prontos para gravar.
+    pub fn compress(&self, data: &[u8]) -> Option<Vec<u8>> {
+        unsafe {
+            let vtbl = *(self.0 .0 as *mut *mut CodecVtbl);
+            let bound = ((*vtbl).compress_bound)(self.0 .0, data.len());
+            let mut out = vec![0u8; bound];
+            let mut written = 0usize;
+            /* MELHOR RAZÃO e não mais rápido: comprimir é de escrita, uma vez
+             * por capa, e o que sobra do lado da leitura são bytes a menos no
+             * disco toda vez que o programa abre. */
+            let status = ((*vtbl).compress)(
+                self.0 .0,
+                data.as_ptr(),
+                data.len(),
+                COMPRESSION_BEST_RATIO,
+                out.as_mut_ptr(),
+                bound,
+                &mut written,
+            );
+            if status.is_err() || written == 0 || written >= data.len() {
+                return None;
+            }
+            out.truncate(written);
+            Some(out)
+        }
+    }
+
+    /// Descomprime pela CPU. É o caminho de quem não tem DirectStorage na hora
+    /// de ler — o caminho com DirectStorage nunca chama isto, porque quem
+    /// descomprime lá é a placa.
+    pub fn decompress(&self, data: &[u8], out: &mut [u8]) -> bool {
+        unsafe {
+            let vtbl = *(self.0 .0 as *mut *mut CodecVtbl);
+            let mut written = 0usize;
+            let status = ((*vtbl).decompress)(
+                self.0 .0,
+                data.as_ptr(),
+                data.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut written,
+            );
+            status.is_ok() && written == out.len()
         }
     }
 }
@@ -282,7 +432,12 @@ impl DirectStorage {
     /// pedidos do que vagas é caso previsto, não impasse — quem enfileira
     /// espera por uma vaga que já está a caminho. Medido com 1009 capas numa
     /// fila de 128, e o número está em `preload_direct`.
-    pub fn new(device: &ID3D12Device, capacity: u16, staging_mb: u32) -> Option<Self> {
+    pub fn new(
+        device: &ID3D12Device,
+        capacity: u16,
+        staging_mb: u32,
+        force_cpu_decompression: bool,
+    ) -> Option<Self> {
         unsafe {
             let module = match LoadLibraryW(windows::core::w!("dstorage.dll")) {
                 Ok(module) => module,
@@ -296,6 +451,32 @@ impl DirectStorage {
                 windows::core::PCSTR(b"DStorageGetFactory\0".as_ptr()),
             )?;
             let get_factory: GetFactory = std::mem::transmute(symbol);
+
+            /* AJUSTE DE PROCESSO, e tem que vir ANTES da fábrica: depois disso
+             * a biblioteca já decidiu tudo e a chamada não vale mais nada.
+             *
+             * Só um campo é mexido. `DisableTelemetry` porque um menu de
+             * console não manda relatório a ninguém, e porque é trabalho que
+             * some sem custar nada. Todo o resto fica em zero de propósito —
+             * zero em `NumSubmitThreads` é a biblioteca escolher pelo número de
+             * núcleos da máquina, e não temos nada melhor a dizer sobre isso do
+             * que quem escreveu a biblioteca. Os campos `Disable*` restantes
+             * existem para depuração e ligá-los só PIORA: desligam o
+             * `BypassIO`, o metacomando de descompressão e a descompressão pela
+             * placa, que são exatamente as três coisas pelas quais este arquivo
+             * existe. */
+            if let Some(symbol) = GetProcAddress(
+                module,
+                windows::core::PCSTR(b"DStorageSetConfiguration1\0".as_ptr()),
+            ) {
+                let configure: SetConfiguration1 = std::mem::transmute(symbol);
+                let config = Configuration1 {
+                    disable_telemetry: 1,
+                    disable_gpu_decompression: force_cpu_decompression as i32,
+                    ..Default::default()
+                };
+                let _ = configure(&config);
+            }
 
             let mut factory_ptr: *mut c_void = std::ptr::null_mut();
             let status = get_factory(&IID_FACTORY, &mut factory_ptr);
@@ -379,21 +560,33 @@ impl DirectStorage {
 
     /// Enfileira a leitura de um arquivo inteiro direto para uma fatia de
     /// textura.
+    /// `bytes` é o tamanho NO DISCO, e `uncompressed` o tamanho depois de
+    /// descomprimir — iguais quando o arquivo é cru.
+    ///
+    /// QUANDO SÃO DIFERENTES quem descomprime é a placa, no metacomando de
+    /// GDeflate, e o dado comprimido nunca toca a memória principal. É a razão
+    /// de o disco ler um quarto dos bytes sem a CPU pagar nada por isso.
     pub fn enqueue_texture(
         &self,
         file: &StorageFile,
         bytes: u32,
+        uncompressed: u32,
         destination: &ID3D12Resource,
         subresource: u32,
         width: u32,
         height: u32,
     ) {
+        let compressed = bytes != uncompressed;
         unsafe {
             let request = Request {
                 options: RequestOptions::new(
                     SOURCE_FILE,
                     DESTINATION_TEXTURE_REGION,
-                    COMPRESSION_NONE,
+                    if compressed {
+                        COMPRESSION_GDEFLATE
+                    } else {
+                        COMPRESSION_NONE
+                    },
                 ),
                 source: Source {
                     file: SourceFile {
@@ -418,9 +611,10 @@ impl DirectStorage {
                         _pad: 0,
                     },
                 },
-                // Zero porque o dado não está comprimido: os blocos já saem em
-                // BC7 do disco, e o campo só vale para descompressão.
-                uncompressed_size: 0,
+                /* Zero quando o arquivo é cru — o cabeçalho diz que aí o campo
+                 * não vale nada. Comprimido, é o tamanho que a placa tem que
+                 * produzir, e errá-lo daria textura pela metade. */
+                uncompressed_size: if compressed { uncompressed } else { 0 },
                 _pad: 0,
                 cancellation_tag: 0,
                 name: std::ptr::null(),
@@ -463,6 +657,78 @@ mod tests {
         assert_eq!(std::mem::size_of::<QueueDesc>(), 32);
         assert_eq!(std::mem::size_of::<Request>(), 104);
         assert_eq!(std::mem::size_of::<DestinationTextureRegion>(), 40);
+    }
+
+    /// GDeflate NUM BC7 DE VERDADE, e não em dado sintético.
+    ///
+    /// O TESTE É A MEDIDA: se a razão não compensar, o caminho comprimido não
+    /// se justifica e este teste é onde isso apareceria. Roda com uma capa
+    /// gerada com a mesma estrutura de um BC7 real — blocos de dezesseis bytes
+    /// com endpoints parecidos entre vizinhos, que é o que dá a razão.
+    ///
+    /// Pula em silêncio quando o `dstorage.dll` não está por perto, porque o
+    /// codec vive dentro dele.
+    #[test]
+    fn gdeflate_comprime_e_devolve_o_mesmo_byte() {
+        let Some(codec) = Codec::new() else {
+            eprintln!("SEM CODEC — o dstorage.dll nao foi encontrado, teste vazio");
+            return;
+        };
+
+        // Um BC7 plausível: blocos que variam pouco de um para o vizinho, que
+        // é o que a arte de capa produz e o que o deflate encontra.
+        let mut original = vec![0u8; 512 * 768];
+        for (index, byte) in original.iter_mut().enumerate() {
+            let block = index / 16;
+            *byte = ((block % 37) as u8).wrapping_add((index % 16) as u8 * 3);
+        }
+
+        let comprimido = codec.compress(&original).expect("comprimir");
+        eprintln!(
+            "GDEFLATE: {} -> {} bytes ({}% menor)",
+            original.len(),
+            comprimido.len(),
+            100 - comprimido.len() * 100 / original.len()
+        );
+        assert!(
+            comprimido.len() < original.len(),
+            "comprimir tem que diminuir: {} para {}",
+            original.len(),
+            comprimido.len()
+        );
+
+        let mut de_volta = vec![0u8; original.len()];
+        assert!(codec.decompress(&comprimido, &mut de_volta), "descomprimir");
+        assert_eq!(de_volta, original, "a volta tem que ser byte a byte igual");
+
+        /* A RAZÃO DE VERDADE só sai de arte de verdade — o padrão acima
+         * comprime bem demais para significar alguma coisa. Quando há capas no
+         * cache desta máquina, mede-se nelas e o número aparece na saída. */
+        let pasta = crate::covers::Cache::open();
+        let mut somados = (0usize, 0usize);
+        for caminho in pasta.files().into_iter().take(8) {
+            let Ok(bytes) = std::fs::read(&caminho) else {
+                continue;
+            };
+            if bytes.len() != crate::covers::COVER_BYTES {
+                continue;
+            }
+            let Some(z) = codec.compress(&bytes) else {
+                continue;
+            };
+            let mut volta = vec![0u8; bytes.len()];
+            assert!(codec.decompress(&z, &mut volta), "descomprimir capa real");
+            assert_eq!(volta, bytes, "capa real tem que voltar igual");
+            somados = (somados.0 + bytes.len(), somados.1 + z.len());
+        }
+        if somados.0 > 0 {
+            eprintln!(
+                "GDEFLATE em capa real: {} -> {} bytes ({}% menor)",
+                somados.0,
+                somados.1,
+                100 - somados.1 * 100 / somados.0
+            );
+        }
     }
 
     #[test]
