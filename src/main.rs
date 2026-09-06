@@ -27,6 +27,8 @@ mod installed;
 mod layout;
 mod library;
 mod reflex;
+mod settings;
+mod sound;
 mod sources;
 mod steam;
 mod text;
@@ -1249,6 +1251,21 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut covers_dirty = true;
 
     let mut ui = UiState::default();
+
+    /* O SOM DA NAVEGAÇÃO. `None` quando a máquina não tem saída de áudio, e
+     * isso não é erro: o menu abre igual, calado.
+     *
+     * A PREFERÊNCIA É LIDA ANTES DE O SOM SUBIR, para quem desligou não ouvir
+     * um clique antes de a escolha ser aplicada. */
+    let preferences = settings::load();
+    let mut sound = sound::Sound::new();
+    match sound.as_mut() {
+        Some(engine) => {
+            engine.set_enabled(preferences.sound);
+            ui.sound_on = engine.enabled();
+        }
+        None => ui.sound_on = false,
+    }
     let mut order = lib.sorted_by_title();
     let mut visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
 
@@ -1669,6 +1686,39 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.status = "o jogo fechou".into();
         }
 
+        /* O SOM SAI DAQUI, DEPOIS DE A ENTRADA JÁ TER SIDO TRATADA.
+         *
+         * POR QUE NÃO NA THREAD DE ENTRADA: lá o evento chega antes de alguém
+         * decidir o que ele significa. Uma seta no fim da lista não move nada,
+         * e um clique de movimento sem movimento é pior que silêncio — ensina a
+         * pessoa a não confiar no som.
+         *
+         * A ORDEM É A DA IMPORTÂNCIA e só um toca: abrir um jogo ganha de
+         * confirmar, que ganha de voltar, que ganha de andar. Dois sons no mesmo
+         * quadro viram um ruído só. */
+        if let Some(engine) = sound.as_ref() {
+            let moved = pending.up + pending.down + pending.left + pending.right > 0;
+            let cue = if detail_action.is_some() {
+                Some(sound::Cue::Launch)
+            } else if pending.accept {
+                Some(sound::Cue::Accept)
+            } else if pending.back {
+                Some(sound::Cue::Back)
+            } else if moved
+                || pending.tab_next
+                || pending.tab_prev
+                || pending.filter_next
+                || pending.filter_prev
+            {
+                Some(sound::Cue::Move)
+            } else {
+                None
+            };
+            if let Some(cue) = cue {
+                engine.play(cue);
+            }
+        }
+
         /* AS AÇÕES DE CONTROLE QUE NÃO EXISTIAM.
          *
          * Todas valem só na biblioteca: na ficha e nas configurações os mesmos
@@ -1756,6 +1806,27 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             if pending.favorite {
                 sources.send(sources::Command::RefreshAll);
+            }
+
+            /* O SOM LIGA E DESLIGA NOS OMBROS, e a escolha é gravada na hora.
+             *
+             * GRAVAR NA HORA e não ao fechar: quem desliga o som e desliga a
+             * televisão no botão não passa por nenhum "sair" — e uma
+             * preferência que só é gravada na saída limpa é uma preferência que
+             * se perde justamente no caso em que ela mais importa. */
+            if pending.tab_next || pending.tab_prev {
+                if let Some(engine) = sound.as_mut() {
+                    engine.set_enabled(!engine.enabled());
+                    ui.sound_on = engine.enabled();
+                    settings::save(&settings::Settings {
+                        sound: ui.sound_on,
+                    });
+                    ui.catalogue_status = if ui.sound_on {
+                        "som ligado".into()
+                    } else {
+                        "som desligado".into()
+                    };
+                }
             }
             if pending.paste_source {
                 match sources::clipboard_url() {

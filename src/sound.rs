@@ -1,0 +1,326 @@
+//! O som da navegação.
+//!
+//! POR QUE UM MENU DE CONSOLE FAZ BARULHO: num sofá, a dois metros da tela, com
+//! um controle na mão, o som é metade da confirmação de que o aparelho ouviu.
+//! Sem ele a pessoa aperta duas vezes por dúvida. É a mesma razão de todo
+//! console ter esse clique desde sempre, e não é enfeite.
+//!
+//! POR QUE XAUDIO2 E NÃO `PlaySound`: o `PlaySound` do winmm toca UM som por
+//! vez, corta o anterior, e a chamada custa abrir o dispositivo toda vez. Um
+//! clique cortando o outro durante uma rolagem rápida soa quebrado — que é
+//! exatamente quando o som mais importa. O XAudio2 é o que os jogos usam para
+//! isto: mistura várias vozes, tem latência de milissegundos e não faz nada
+//! enquanto está calado.
+//!
+//! POR QUE OS SONS SÃO SINTETIZADOS E NÃO ARQUIVOS: um clique de interface é
+//! meio segundo de uma onda com decaimento rápido. Gerá-lo custa cem linhas e
+//! algumas centenas de microssegundos na abertura; embarcá-lo como arquivo
+//! custaria arquivos no repositório, um formato para ler, e a impossibilidade
+//! de ajustar o timbre sem abrir um editor. Aqui o timbre é um número.
+//!
+//! O QUE ISTO CUSTA EM REPOUSO, que é a pergunta que este projeto sempre faz: o
+//! XAudio2 sobe uma thread de áudio própria que acorda em torno de dez
+//! milissegundos. Com o motor parado ela não existe. Ver `Sound::silent`.
+
+#![allow(dead_code)]
+
+use windows::Win32::Media::Audio::XAudio2::*;
+use windows::Win32::Media::Audio::{AudioCategory_GameEffects, WAVEFORMATEX, WAVE_FORMAT_PCM};
+
+/// A taxa de amostragem. Quarenta e oito mil é o que a placa de som do Windows
+/// usa por padrão; pedir outra coisa faria o sistema reamostrar à toa.
+const RATE: u32 = 48_000;
+
+/// Cada som que a interface sabe fazer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cue {
+    /// A seleção andou uma casa. É o som mais frequente de todos, então é o
+    /// mais curto e o mais discreto — um que incomodasse na décima repetição
+    /// estaria errado.
+    Move,
+    /// Confirmou. Um tom acima do de andar, para a diferença ser óbvia sem
+    /// precisar de volume.
+    Accept,
+    /// Voltou. Um tom abaixo, que é a convenção de "desfazer" em todo lugar.
+    Back,
+    /// Abriu um jogo. O único com corpo, porque acontece uma vez.
+    Launch,
+}
+
+impl Cue {
+    /// Frequência inicial, decaimento e duração de cada som.
+    ///
+    /// A DESCIDA DE FREQUÊNCIA É O QUE FAZ SOAR COMO CLIQUE em vez de apito: um
+    /// tom que cai rápido tem o ataque percussivo que o ouvido lê como toque.
+    /// Tom fixo, por mais curto que seja, soa como aviso de erro.
+    fn shape(self) -> (f32, f32, f32) {
+        match self {
+            // (Hz inicial, Hz final, segundos)
+            Cue::Move => (1_180.0, 880.0, 0.035),
+            Cue::Accept => (880.0, 1_460.0, 0.070),
+            Cue::Back => (760.0, 430.0, 0.070),
+            Cue::Launch => (420.0, 900.0, 0.180),
+        }
+    }
+
+    fn all() -> [Cue; 4] {
+        [Cue::Move, Cue::Accept, Cue::Back, Cue::Launch]
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Cue::Move => 0,
+            Cue::Accept => 1,
+            Cue::Back => 2,
+            Cue::Launch => 3,
+        }
+    }
+}
+
+/// Gera as amostras de um som, em PCM de 16 bits e um canal.
+///
+/// O ENVELOPE É UMA EXPONENCIAL, e o ataque tem dois milissegundos de subida.
+/// Sem a subida a onda começa num degrau, e degrau em áudio é um estalo — o
+/// mesmo defeito de um cabo mal encaixado. Dois milissegundos são inaudíveis
+/// como ataque e suficientes para não estalar.
+fn render(cue: Cue) -> Vec<i16> {
+    let (from, to, seconds) = cue.shape();
+    let total = (RATE as f32 * seconds) as usize;
+    let attack = (RATE as f32 * 0.002) as usize;
+
+    let mut out = Vec::with_capacity(total);
+    let mut phase = 0.0f32;
+
+    for index in 0..total {
+        let t = index as f32 / total as f32;
+
+        // A frequência desce (ou sobe) de forma exponencial, que é como o
+        // ouvido percebe altura — linearmente soaria como uma sirene.
+        let hz = from * (to / from).powf(t);
+        phase += hz / RATE as f32;
+        if phase >= 1.0 {
+            phase -= 1.0;
+        }
+
+        /* O TIMBRE É UMA SENOIDE COM UM POUCO DA OITAVA ACIMA. A senoide pura
+         * soa mole numa televisão, que é onde isto vai tocar; a oitava dá o
+         * brilho que atravessa o alto-falante de painel sem precisar de
+         * volume. */
+        let wave = (phase * std::f32::consts::TAU).sin()
+            + 0.28 * (phase * 2.0 * std::f32::consts::TAU).sin();
+
+        let envelope = if index < attack {
+            index as f32 / attack as f32
+        } else {
+            (-6.0 * t).exp()
+        };
+
+        // Meia escala: o som de interface entra por baixo do que já estiver
+        // tocando, e não por cima.
+        let sample = wave * envelope * 0.32;
+        out.push((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+    }
+
+    out
+}
+
+pub struct Sound {
+    engine: IXAudio2,
+    // A voz principal precisa viver enquanto o motor viver; soltá-la cala tudo.
+    _master: IXAudio2MasteringVoice,
+    /// Uma voz por som, já com o formato certo.
+    voices: Vec<IXAudio2SourceVoice>,
+    /// As amostras. Elas têm que viver enquanto a voz puder tocá-las, porque o
+    /// XAudio2 guarda o PONTEIRO e não uma cópia.
+    samples: Vec<Vec<i16>>,
+    enabled: bool,
+}
+
+impl Sound {
+    /// Liga o motor de áudio, ou `None` quando não há saída.
+    ///
+    /// Não ter som não é erro: uma máquina sem placa de som, ou com o
+    /// dispositivo ocupado, continua abrindo o menu igual. O que não pode é
+    /// impedir o programa de abrir.
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let mut engine: Option<IXAudio2> = None;
+            /* A VERSÃO PEDIDA É A DO WINDOWS 10, que é o que garante o
+             * `xaudio2_9` embutido no sistema. Sem o número, a criação escolhe
+             * uma versão antiga que pode não existir na máquina. */
+            const NTDDI_WIN10: u32 = 0x0A000000;
+            XAudio2CreateWithVersionInfo(&mut engine, 0, XAUDIO2_DEFAULT_PROCESSOR, NTDDI_WIN10)
+                .ok()?;
+            let engine = engine?;
+
+            let mut master: Option<IXAudio2MasteringVoice> = None;
+            engine
+                .CreateMasteringVoice(
+                    &mut master,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    AudioCategory_GameEffects,
+                )
+                .ok()?;
+            let master = master?;
+
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 1,
+                nSamplesPerSec: RATE,
+                nAvgBytesPerSec: RATE * 2,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+
+            let mut samples = Vec::new();
+            let mut voices = Vec::new();
+            for cue in Cue::all() {
+                samples.push(render(cue));
+
+                let mut voice: Option<IXAudio2SourceVoice> = None;
+                engine
+                    .CreateSourceVoice(&mut voice, &format, 0, 2.0, None, None, None)
+                    .ok()?;
+                let voice = voice?;
+                voice.Start(0, XAUDIO2_COMMIT_NOW).ok()?;
+                voices.push(voice);
+            }
+
+            Some(Self {
+                engine,
+                _master: master,
+                voices,
+                samples,
+                enabled: true,
+            })
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Liga e desliga o som.
+    ///
+    /// DESLIGAR PARA O MOTOR DE VERDADE, e não só baixa o volume. Um motor
+    /// tocando em silêncio continua com a thread de áudio acordando dez vezes
+    /// por segundo, e este programa mede o próprio repouso — som desligado tem
+    /// que custar zero, não "quase zero".
+    pub fn set_enabled(&mut self, on: bool) {
+        if on == self.enabled {
+            return;
+        }
+        self.enabled = on;
+        unsafe {
+            if on {
+                let _ = self.engine.StartEngine();
+            } else {
+                self.engine.StopEngine();
+            }
+        }
+    }
+
+    /// Toca um som. Não espera nada e nunca falha de forma visível.
+    ///
+    /// SEM FILA E SEM CORTE: cada som tem a própria voz, então dois seguidos se
+    /// sobrepõem em vez de um matar o outro. Numa rolagem rápida é a diferença
+    /// entre um chiado contínuo e uma sequência de cliques.
+    pub fn play(&self, cue: Cue) {
+        if !self.enabled {
+            return;
+        }
+        let index = cue.index();
+        let Some(voice) = self.voices.get(index) else {
+            return;
+        };
+        let Some(samples) = self.samples.get(index) else {
+            return;
+        };
+
+        unsafe {
+            /* `FlushSourceBuffers` antes de enfileirar: sem isso, apertar o
+             * direcional depressa empilha dezenas de cópias do mesmo clique e
+             * elas tocam todas, uma atrás da outra, muito depois de a pessoa ter
+             * parado. O som tem que acompanhar o dedo, não a fila. */
+            let _ = voice.FlushSourceBuffers();
+            let buffer = XAUDIO2_BUFFER {
+                Flags: XAUDIO2_END_OF_STREAM,
+                AudioBytes: (samples.len() * 2) as u32,
+                pAudioData: samples.as_ptr() as *const u8,
+                PlayBegin: 0,
+                PlayLength: 0,
+                LoopBegin: 0,
+                LoopLength: 0,
+                LoopCount: 0,
+                pContext: std::ptr::null_mut(),
+            };
+            let _ = voice.SubmitSourceBuffer(&buffer, None);
+        }
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        // As vozes apontam para `samples`; pará-las antes de o vetor sair de
+        // cena é o que garante que o motor não leia memória liberada.
+        unsafe {
+            for voice in &self.voices {
+                voice.Stop(0, XAUDIO2_COMMIT_NOW).ok();
+                let _ = voice.FlushSourceBuffers();
+            }
+            self.engine.StopEngine();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O som gerado tem que ter a duração pedida e caber na escala.
+    #[test]
+    fn a_forma_do_som_bate_com_o_pedido() {
+        for cue in Cue::all() {
+            let (_, _, seconds) = cue.shape();
+            let samples = render(cue);
+            let expected = (RATE as f32 * seconds) as usize;
+            assert_eq!(samples.len(), expected, "{cue:?} com duração errada");
+            assert!(!samples.is_empty());
+        }
+    }
+
+    /// O COMEÇO TEM QUE SUBIR DO ZERO.
+    ///
+    /// Uma onda que começa no pico é um degrau, e degrau em áudio é estalo — o
+    /// mesmo som de um cabo mal encaixado. É o defeito mais fácil de introduzir
+    /// aqui e o mais difícil de atribuir depois, porque ele não aparece em
+    /// nenhum número: aparece no alto-falante.
+    #[test]
+    fn nao_comeca_num_degrau() {
+        for cue in Cue::all() {
+            let samples = render(cue);
+            let first = samples[0].unsigned_abs();
+            let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(
+                first * 20 < peak.max(1),
+                "{cue:?} comeca em {first} com pico {peak}: isso estala"
+            );
+        }
+    }
+
+    /// E tem que terminar perto do zero, pelo mesmo motivo.
+    #[test]
+    fn termina_desaparecendo() {
+        for cue in Cue::all() {
+            let samples = render(cue);
+            let last = samples[samples.len() - 1].unsigned_abs();
+            let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(last * 4 < peak.max(1), "{cue:?} termina cortado em {last}");
+        }
+    }
+}

@@ -350,6 +350,8 @@ pub struct UiState {
     /// laco. Deixar aqui e como o resultado atravessa sem dar ao tratador uma
     /// dependencia que ele nao deveria ter.
     pub source_submit: Option<String>,
+    /// Se o som da navegacao esta ligado. As configuracoes mostram e alternam.
+    pub sound_on: bool,
 }
 
 impl Default for UiState {
@@ -375,6 +377,7 @@ impl Default for UiState {
             keyboard: None,
             source_draft: String::new(),
             source_submit: None,
+            sound_on: true,
         }
     }
 }
@@ -479,6 +482,28 @@ pub fn build<'a>(
     );
     organize_row(&mut list, theme, atlas, fonts, width, side);
 
+    /* AS CONFIGURAÇÕES SÃO UMA ABA, NÃO UMA JANELA POR CIMA.
+     *
+     * Elas eram uma sobreposição sobre a biblioteca. Numa tela de televisão,
+     * com um controle na mão, sobreposição é o pior dos dois mundos: a grade
+     * continua atrás disputando a atenção, e não fica claro se o direcional
+     * anda nela ou na caixa da frente. Numa aba a resposta é óbvia porque só
+     * existe uma coisa na tela.
+     *
+     * O cabeçalho fica — é o que diz onde a pessoa está e como voltar. O que
+     * some é a grade. */
+    if ui.screen == Screen::Settings {
+        settings(&mut list, theme, atlas, fonts, ui, width, height);
+        if let Some(board) = ui.keyboard.as_ref() {
+            let text = match board.target {
+                Typing::Search => &ui.query,
+                Typing::SourceUrl => &ui.source_draft,
+            };
+            keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
+        }
+        return Some(list);
+    }
+
     let grid = grid_of(width, height, visible.len());
     if visible.is_empty() {
         empty_state(&mut list, theme, atlas, fonts, &grid);
@@ -495,10 +520,6 @@ pub fn build<'a>(
      * estava, e fechar a sobreposição não custa remontar a tela de trás. Como
      * tudo aqui é uma lista plana desenhada em ordem, "por cima" é literalmente
      * "depois" — não há camada nem alvo intermediário. */
-    if ui.screen == Screen::Settings {
-        settings(&mut list, theme, atlas, fonts, ui, width, height);
-    }
-
     /* O TECLADO É A ÚLTIMA COISA, sempre. Ele é o que está na frente de tudo
      * enquanto existe — inclusive das configurações, que é de onde ele é aberto
      * para cadastrar fonte. Desenhá-lo antes o deixaria por baixo da tela que o
@@ -971,11 +992,19 @@ fn settings(
     width: f32,
     height: f32,
 ) {
-    // Véu escuro sobre a biblioteca. Sem ele, o texto do painel disputaria
-    // atenção com as capas coloridas que continuam atrás.
-    list.rect(0.0, 0.0, width, height, alpha(theme.darker_background, 0.78), 0.0);
-
-    let panel_w = (width * 0.62).min(1100.0).max(640.0);
+    /* O VÉU SUMIU E A CAIXA VIROU PÁGINA.
+     *
+     * Enquanto isto era sobreposição, havia um véu para apagar as capas
+     * coloridas que ficavam atrás, e uma caixa estreita no meio da tela — que é
+     * a forma certa para uma janela e a errada para uma aba. Numa aba não há
+     * nada atrás para apagar, e uma caixa flutuando no meio de uma tela de
+     * televisão parece um aviso, não uma seção.
+     *
+     * Agora ela ocupa a coluna da página, do mesmo lado a lado que a grade usa,
+     * e começa logo abaixo do cabeçalho — que continua na tela porque é ele que
+     * diz onde a pessoa está. */
+    let side = m::page_side(width);
+    let panel_w = width - side * 2.0;
 
     /* A altura acompanha o conteúdo em vez de ser uma fração da tela.
      *
@@ -1008,9 +1037,19 @@ fn settings(
         + 14.0
         + m::BUTTON_H_COMPACT;
 
-    let panel_h = (content_h + pad * 2.0).min(height * 0.85);
-    let px = (width - panel_w) * 0.5;
-    let py = (height - panel_h) * 0.5;
+    /* ANCORADA NO TOPO, NA MESMA LINHA EM QUE A GRADE COMEÇA. Centralizar
+     * verticalmente é o que se faz com uma janela; uma aba começa onde a
+     * anterior começava, senão o conteúdo pula de altura ao trocar de aba e a
+     * tela inteira parece outra. */
+    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT
+        + m::SECTION_GAP
+        + m::BUTTON_H_COMPACT
+        + m::SECTION_GAP;
+    let available = (height - top - m::PAGE_BOTTOM).max(0.0);
+    let panel_h = (content_h + pad * 2.0).min(available);
+    let px = side;
+    let py = top;
+    let _ = content_h;
 
     list.bordered(
         px,
@@ -1147,16 +1186,40 @@ fn settings(
     let center = actions_y + m::BUTTON_H_COMPACT * 0.5;
     let mut x = px + pad;
 
+    /* OS RÓTULOS DIZEM O BOTÃO DO CONTROLE, e não só a tecla.
+     *
+     * Enquanto isto foi só teclado, "(F6)" era a instrução inteira. Num sofá
+     * ninguém tem F6 — a pessoa tem A, X e os ombros na mão, e um rótulo que
+     * não diz qual deles é o certo transforma a tela numa adivinhação. A tecla
+     * fica junto para quem estiver de teclado; ela é a alternativa, não a
+     * principal. */
+    let sound_label = if ui.sound_on {
+        "SOM: LIGADO  (LB/RB)"
+    } else {
+        "SOM: DESLIGADO  (LB/RB)"
+    };
     for (index, label) in [
-        "COLAR ENDERECO (F6)",
-        "ATUALIZAR TUDO (F7)",
+        "A  ADICIONAR FONTE",
+        "X  ATUALIZAR TUDO",
+        sound_label,
         "ABRIR A LISTA (F8)",
     ]
     .iter()
     .enumerate()
     {
         x += chip(
-            list, theme, atlas, fonts, x, center, label, false, false, index == 0,
+            list,
+            theme,
+            atlas,
+            fonts,
+            x,
+            center,
+            label,
+            // A chave do som acende quando está ligada: é estado, não ação, e
+            // uma chave que não mostra em que posição está não serve de chave.
+            index == 2 && ui.sound_on,
+            false,
+            index == 0,
         ) + m::ORGANIZE_GAP;
     }
 
