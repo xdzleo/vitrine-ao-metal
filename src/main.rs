@@ -94,6 +94,14 @@ struct Pending {
     /// mensagem de janela, e é o que faz o menu voltar sozinho.
     game_ended: bool,
     connect: bool,
+    /// Favoritar o que está em foco. `X` no controle.
+    favorite: bool,
+    /// Aba anterior e próxima — os ombros.
+    tab_prev: bool,
+    tab_next: bool,
+    /// Filtro anterior e próximo — os gatilhos.
+    filter_prev: bool,
+    filter_next: bool,
 }
 
 impl Pending {
@@ -120,6 +128,11 @@ impl Pending {
             || self.restored
             || self.game_ended
             || self.connect
+            || self.favorite
+            || self.tab_prev
+            || self.tab_next
+            || self.filter_prev
+            || self.filter_next
     }
 }
 
@@ -526,6 +539,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
     let mut open_detail = false;
+    // Abre o teclado da tela direto, para conferir o desenho dele.
+    let mut open_keyboard = false;
     let mut open_tab: Option<String> = None;
     let mut idle_seconds = 0u64;
     // Para medir os dois caminhos de leitura na mesma maquina.
@@ -577,6 +592,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             "--detail" => open_detail = true,
             "--tab" => open_tab = args.next(),
+            "--teclado" => open_keyboard = true,
             "--games" => {
                 // Tamanho da biblioteca de exemplo. Serve para provar que o
                 // custo por quadro nao acompanha o tamanho dela.
@@ -1320,6 +1336,10 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.achievements.push(sample_achievement(index, key));
         }
     }
+    if open_keyboard {
+        ui.query = "hollow".into();
+        ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Search));
+    }
     if let Some(tab) = open_tab.as_deref() {
         if let Some(index) = layout::SOURCES
             .iter()
@@ -1528,7 +1548,19 @@ unsafe fn run() -> windows::core::Result<()> {
                 input::Kind::Move(input::Direction::Right) => pending.right += 1,
                 input::Kind::Accept => pending.accept = true,
                 input::Kind::Back => pending.back = true,
-                input::Kind::Menu => pending.toggle_search = true,
+                /* O MENU ABRE AS OPÇÕES, e não a busca como antes.
+                 *
+                 * É onde todo console põe as opções, e era o único botão que
+                 * existia — então a busca tinha tomado o lugar delas por falta
+                 * de espaço. Com o esquema inteiro mapeado, cada coisa volta
+                 * para onde a pessoa procura. */
+                input::Kind::Menu => pending.settings = true,
+                input::Kind::Alternate => pending.favorite = true,
+                input::Kind::Search => pending.toggle_search = true,
+                input::Kind::TabPrev => pending.tab_prev = true,
+                input::Kind::TabNext => pending.tab_next = true,
+                input::Kind::FilterPrev => pending.filter_prev = true,
+                input::Kind::FilterNext => pending.filter_next = true,
                 // O eixo bruto só interessa para rolagem contínua, que ainda
                 // não existe; contá-lo como movimento faria a seleção correr.
                 input::Kind::Axis { .. } => {}
@@ -1637,6 +1669,51 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.status = "o jogo fechou".into();
         }
 
+        /* AS AÇÕES DE CONTROLE QUE NÃO EXISTIAM.
+         *
+         * Todas valem só na biblioteca: na ficha e nas configurações os mesmos
+         * botões significam outra coisa, e trocar de aba por baixo de uma tela
+         * que a pessoa está lendo é o tipo de coisa que faz ninguém confiar no
+         * controle. */
+        if ui.screen == layout::Screen::Library {
+            if pending.favorite {
+                if let Some(&game) = visible.get(ui.selected) {
+                    let game = game as usize;
+                    lib.favorite[game] = !lib.favorite[game];
+                }
+            }
+
+            /* OS OMBROS TROCAM DE FONTE e os gatilhos trocam de filtro. Os dois
+             * circulam: chegar no fim e voltar ao começo é o que se espera de
+             * um par de botões, e um par que para no fim obriga a pessoa a
+             * lembrar em que ponta ela está. */
+            let sources = layout::SOURCES.len();
+            if pending.tab_next {
+                ui.source_filter = (ui.source_filter + 1) % sources;
+            }
+            if pending.tab_prev {
+                ui.source_filter = (ui.source_filter + sources - 1) % sources;
+            }
+
+            let modes = library::Mode::ALL;
+            let at = modes.iter().position(|m| *m == ui.mode).unwrap_or(0);
+            if pending.filter_next {
+                ui.mode = modes[(at + 1) % modes.len()];
+            }
+            if pending.filter_prev {
+                ui.mode = modes[(at + modes.len() - 1) % modes.len()];
+            }
+
+            /* Trocar de aba muda quem está visível, e o item em foco pode ter
+             * saído da lista. Voltar para o começo é o único ponto que existe
+             * com certeza em qualquer aba. */
+            if pending.tab_next || pending.tab_prev || pending.filter_next || pending.filter_prev
+            {
+                ui.selected = 0;
+                ui.scroll = 0.0;
+            }
+        }
+
         if pending.connect {
             ui.connecting = true;
             service.send(xbox::Command::Connect);
@@ -1656,7 +1733,30 @@ unsafe fn run() -> windows::core::Result<()> {
             };
         }
 
+        /* O ENDEREÇO QUE ACABOU DE SER DIGITADO NO TECLADO DA TELA.
+         *
+         * É o caminho de quem só tem controle: `A` sobre "adicionar fonte" nas
+         * configurações abre o teclado, o `MENU` confirma, e o endereço chega
+         * aqui. Colar da área de transferência continua existindo para quem
+         * está de teclado — uma coisa não substitui a outra. */
+        if let Some(url) = ui.source_submit.take() {
+            sources.send(sources::Command::Add(url));
+        }
+
         if ui.screen == layout::Screen::Settings {
+            /* AS CONFIGURAÇÕES PELO CONTROLE. Elas eram três atalhos de
+             * teclado — F6, F7, F8 — o que num sofá é o mesmo que não existir.
+             *
+             * `A` abre o teclado da tela para digitar um endereço novo, e `X`
+             * remanda buscar todas as fontes. Os atalhos continuam para quem
+             * estiver de teclado. */
+            if pending.accept && ui.keyboard.is_none() {
+                ui.source_draft.clear();
+                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::SourceUrl));
+            }
+            if pending.favorite {
+                sources.send(sources::Command::RefreshAll);
+            }
             if pending.paste_source {
                 match sources::clipboard_url() {
                     Some(url) => sources.send(sources::Command::Add(url)),
@@ -2300,12 +2400,84 @@ fn apply_input(
     detail_action: &mut Option<layout::DetailAction>,
     wants_achievements: &mut Option<u64>,
 ) {
-    if pending.toggle_search {
-        ui.focus = if ui.focus == Focus::Search {
-            Focus::Grid
-        } else {
-            Focus::Search
+    /* O TECLADO NA TELA COME TODA A ENTRADA ENQUANTO ESTÁ ABERTO, e por isso
+     * vem antes de tudo. O direcional anda na grade de letras e não na de
+     * jogos; o A digita em vez de abrir. Sem esta saída antecipada os dois
+     * responderiam ao mesmo botão e a grade rolaria por baixo do teclado. */
+    if let Some(board) = ui.keyboard.as_mut() {
+        for _ in 0..pending.up {
+            board.step(input::Direction::Up);
+        }
+        for _ in 0..pending.down {
+            board.step(input::Direction::Down);
+        }
+        for _ in 0..pending.left {
+            board.step(input::Direction::Left);
+        }
+        for _ in 0..pending.right {
+            board.step(input::Direction::Right);
+        }
+
+        // `Y` alterna maiúscula. Um teclado sem maiúscula não digita nome de
+        // jogo, e um com `Caps Lock` de verdade seria uma tecla a mais para
+        // acertar com o direcional.
+        if pending.toggle_search {
+            board.shift = !board.shift;
+        }
+
+        let target = board.target;
+        let typed = pending.accept.then(|| board.key());
+        // `LB` é espaço: é a tecla mais usada e a que mais custaria alcançar
+        // numa grade, então ela sai da grade e vira botão.
+        let space = pending.tab_prev;
+        // `X` apaga, e o teclado do sistema faz igual.
+        let erase = pending.favorite || pending.backspace > 0;
+        // O `MENU` confirma; o `B` cancela sem gravar.
+        let confirm = pending.settings;
+        let cancel = pending.back;
+
+        let field: &mut String = match target {
+            layout::Typing::Search => &mut ui.query,
+            layout::Typing::SourceUrl => &mut ui.source_draft,
         };
+
+        if let Some(ch) = typed {
+            field.push(ch);
+        }
+        if space {
+            field.push(' ');
+        }
+        if erase {
+            field.pop();
+        }
+        if !pending.typed.is_empty() {
+            // Quem tiver teclado por perto continua podendo usá-lo. Uma coisa
+            // não exclui a outra: o teclado na tela existe para o sofá, não
+            // para proibir o de verdade.
+            field.push_str(&pending.typed);
+        }
+
+        if confirm || cancel {
+            if cancel {
+                match target {
+                    layout::Typing::Search => ui.query.clear(),
+                    layout::Typing::SourceUrl => ui.source_draft.clear(),
+                }
+            }
+            if confirm && target == layout::Typing::SourceUrl && !ui.source_draft.is_empty() {
+                ui.source_submit = Some(std::mem::take(&mut ui.source_draft));
+            }
+            ui.keyboard = None;
+        }
+        return;
+    }
+
+    if pending.toggle_search {
+        /* `Y` ABRE O TECLADO, e não só o foco no campo. Focar um campo de texto
+         * sem teclado é o que existia antes, e com um controle na mão isso é um
+         * campo que nunca recebe uma letra. */
+        ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Search));
+        ui.focus = Focus::Search;
     }
 
     if ui.focus == Focus::Search {

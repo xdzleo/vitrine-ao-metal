@@ -336,6 +336,20 @@ pub struct UiState {
     pub detail_action: usize,
     /// As conquistas do título que a ficha mostra.
     pub achievements: Vec<AchievementRow>,
+    /// O teclado na tela, quando esta aberto.
+    ///
+    /// `None` e o caso comum. Enquanto for `Some`, ele come toda a entrada: o
+    /// direcional anda na grade de letras e nao na grade de jogos, e o A digita
+    /// em vez de abrir. Sem isso os dois responderiam ao mesmo botao.
+    pub keyboard: Option<Keyboard>,
+    /// O endereco sendo digitado nas configuracoes.
+    pub source_draft: String,
+    /// Um endereco de fonte terminado de digitar, esperando quem o cadastre.
+    ///
+    /// O tratador de entrada nao fala com o servico de fontes; quem fala e o
+    /// laco. Deixar aqui e como o resultado atravessa sem dar ao tratador uma
+    /// dependencia que ele nao deveria ter.
+    pub source_submit: Option<String>,
 }
 
 impl Default for UiState {
@@ -358,6 +372,9 @@ impl Default for UiState {
             detail: 0,
             detail_action: 0,
             achievements: Vec::new(),
+            keyboard: None,
+            source_draft: String::new(),
+            source_submit: None,
         }
     }
 }
@@ -480,6 +497,18 @@ pub fn build<'a>(
      * "depois" — não há camada nem alvo intermediário. */
     if ui.screen == Screen::Settings {
         settings(&mut list, theme, atlas, fonts, ui, width, height);
+    }
+
+    /* O TECLADO É A ÚLTIMA COISA, sempre. Ele é o que está na frente de tudo
+     * enquanto existe — inclusive das configurações, que é de onde ele é aberto
+     * para cadastrar fonte. Desenhá-lo antes o deixaria por baixo da tela que o
+     * chamou. */
+    if let Some(board) = ui.keyboard.as_ref() {
+        let text = match board.target {
+            Typing::Search => &ui.query,
+            Typing::SourceUrl => &ui.source_draft,
+        };
+        keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
     }
 
     Some(list)
@@ -1919,5 +1948,208 @@ fn empty_state(
         y,
         message,
         theme.muted_text,
+    );
+}
+
+/* ------------------------------------------------------------------ */
+/* Teclado na tela                                                    */
+/* ------------------------------------------------------------------ */
+
+/// As teclas, em grade.
+///
+/// POR QUE UMA GRADE E NÃO UMA RODA: a roda de caracteres — a que a Steam usa
+/// no Big Picture — digita mais rápido depois de decorada, e é exatamente esse
+/// "depois de decorada" que a desqualifica aqui. Este menu vai ser aberto por
+/// quem chegou agora, com um controle na mão, e uma grade de letras é a única
+/// disposição que todo mundo já viu. Velocidade que exige aprendizado não é
+/// velocidade para quem digita três palavras por semana.
+///
+/// A ÚLTIMA LINHA TEM O QUE UM ENDEREÇO PRECISA — ponto, barra, dois-pontos e
+/// hífen — porque cadastrar fonte é digitar URL, e uma URL sem barra não é
+/// nada. Sem isso o teclado seria bonito e inútil para metade do trabalho.
+pub const KEYS: [&str; 4] = [
+    "1234567890",
+    "qwertyuiop",
+    "asdfghjkl-",
+    "zxcvbnm./:",
+];
+
+/// O que a pessoa está digitando agora.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Typing {
+    /// A busca da biblioteca.
+    Search,
+    /// O endereço de uma fonte nova, nas configurações.
+    SourceUrl,
+}
+
+/// O estado do teclado enquanto ele está aberto.
+#[derive(Clone, Debug)]
+pub struct Keyboard {
+    pub row: usize,
+    pub col: usize,
+    /// Maiúsculas ligadas.
+    pub shift: bool,
+    pub target: Typing,
+}
+
+impl Keyboard {
+    pub fn new(target: Typing) -> Self {
+        Self {
+            row: 1,
+            col: 0,
+            shift: false,
+            target,
+        }
+    }
+
+    /// A tecla sob o foco, já com maiúscula aplicada.
+    pub fn key(&self) -> char {
+        let row = KEYS[self.row.min(KEYS.len() - 1)];
+        let ch = row.chars().nth(self.col).unwrap_or(' ');
+        if self.shift {
+            ch.to_ascii_uppercase()
+        } else {
+            ch
+        }
+    }
+
+    /// Move o foco, sem sair da grade.
+    ///
+    /// NÃO CIRCULA, de propósito, e é o contrário da regra das abas: numa grade
+    /// de letras a pessoa mira a tecla olhando, e passar do `p` para o `1` da
+    /// linha de cima quando ela só queria parar na borda é erro de digitação
+    /// garantido. Nas abas circular ajuda porque são três; aqui são quarenta.
+    pub fn step(&mut self, direction: crate::input::Direction) {
+        use crate::input::Direction;
+        let cols = KEYS[0].chars().count();
+        match direction {
+            Direction::Left => self.col = self.col.saturating_sub(1),
+            Direction::Right => self.col = (self.col + 1).min(cols - 1),
+            Direction::Up => self.row = self.row.saturating_sub(1),
+            Direction::Down => self.row = (self.row + 1).min(KEYS.len() - 1),
+        }
+    }
+}
+
+/// Desenha o teclado sobre a tela, com a tecla em foco destacada.
+pub fn keyboard(
+    list: &mut QuadList,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    theme: &Theme,
+    board: &Keyboard,
+    text: &str,
+    width: f32,
+    height: f32,
+) {
+    let s = |value: f32| value * (width / 1600.0);
+
+    /* O FUNDO ESCURECE A TELA INTEIRA. Sem isso a grade continua legível atrás
+     * e disputa a atenção com o que a pessoa está digitando — e o teclado passa
+     * a parecer um pedaço da tela em vez de a coisa que está na frente. */
+    list.rect(0.0, 0.0, width, height, alpha(theme.background, 0.88), 0.0);
+
+    let key_w = s(76.0);
+    let key_h = s(64.0);
+    let gap = s(8.0);
+    let cols = KEYS[0].chars().count() as f32;
+    let board_w = cols * key_w + (cols - 1.0) * gap;
+    let board_h = KEYS.len() as f32 * key_h + (KEYS.len() as f32 - 1.0) * gap;
+
+    let left = (width - board_w) * 0.5;
+    let top = (height - board_h) * 0.5 + s(40.0);
+
+    // O que já foi digitado, acima do teclado e no tamanho de título: é o que a
+    // pessoa está conferindo, não o teclado.
+    let field_h = s(72.0);
+    let field_y = top - field_h - s(40.0);
+    list.bordered(
+        left,
+        field_y,
+        board_w,
+        field_h,
+        alpha(theme.foreground, 0.06),
+        alpha(theme.accent, 0.45),
+        1.0,
+        theme.corner_radius,
+    );
+
+    let title = atlas.font(fonts.detail_value);
+    let shown = if text.is_empty() {
+        match board.target {
+            Typing::Search => "buscar...",
+            Typing::SourceUrl => "https://...",
+        }
+    } else {
+        text
+    };
+    list.text_centered_y(
+        title,
+        left + s(20.0),
+        field_y,
+        field_h,
+        shown,
+        if text.is_empty() {
+            alpha(theme.foreground, 0.35)
+        } else {
+            theme.bright_foreground
+        },
+    );
+
+    let face = atlas.font(fonts.detail_value);
+    for (row_index, row) in KEYS.iter().enumerate() {
+        for (col_index, ch) in row.chars().enumerate() {
+            let x = left + col_index as f32 * (key_w + gap);
+            let y = top + row_index as f32 * (key_h + gap);
+            let focused = row_index == board.row && col_index == board.col;
+
+            list.bordered(
+                x,
+                y,
+                key_w,
+                key_h,
+                alpha(
+                    if focused { theme.accent } else { theme.foreground },
+                    if focused { 0.22 } else { 0.05 },
+                ),
+                alpha(theme.accent, if focused { 0.9 } else { 0.0 }),
+                if focused { 2.0 } else { 0.0 },
+                s(6.0),
+            );
+
+            let mut label = [0u8; 4];
+            let shown = if board.shift {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            };
+            let label = shown.encode_utf8(&mut label);
+            list.text_centered_y(
+                face,
+                x + (key_w - face.measure(label)) * 0.5,
+                y,
+                key_h,
+                label,
+                if focused {
+                    theme.bright_foreground
+                } else {
+                    theme.foreground
+                },
+            );
+        }
+    }
+
+    /* A LEGENDA DOS BOTÕES, e ela não é enfeite: um teclado de controle sem
+     * dizer qual botão apaga é um teclado onde a pessoa fica presa no primeiro
+     * erro de digitação. */
+    let hint = atlas.font(fonts.micro);
+    let legend = "A digita  ·  X apaga  ·  Y maiuscula  ·  LB espaco  ·  MENU confirma  ·  B cancela";
+    list.text(
+        hint,
+        (width - hint.measure(legend)) * 0.5,
+        top + board_h + s(28.0),
+        legend,
+        alpha(theme.foreground, 0.55),
     );
 }

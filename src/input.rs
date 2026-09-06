@@ -81,8 +81,26 @@ pub enum Kind {
     Accept,
     /// Voltar. `B` no Xbox, círculo no PlayStation.
     Back,
-    /// Menu / opções.
+    /// Menu / opções. `Menu` no Xbox, `Options` no PlayStation.
     Menu,
+    /// Ação secundária sobre o item em foco. `X` no Xbox, quadrado no
+    /// PlayStation — favoritar na grade.
+    Alternate,
+    /// Busca. `Y` no Xbox, triângulo no PlayStation.
+    ///
+    /// POR QUE UM BOTÃO SÓ PARA ISSO: numa biblioteca de cinquenta jogos a
+    /// busca é o caminho mais curto até um título, e num sofá não existe atalho
+    /// de teclado. Se ela precisar de dois passos, ninguém usa.
+    Search,
+    /// Aba anterior e próxima. `LB` e `RB`.
+    ///
+    /// Os ombros são onde todo console põe "trocar de seção", e é o que faz a
+    /// pessoa achar sem ninguém explicar.
+    TabPrev,
+    TabNext,
+    /// Filtro anterior e próximo — tudo, favoritos, recentes. `LT` e `RT`.
+    FilterPrev,
+    FilterNext,
     /// Posição bruta do analógico, para rolagem contínua. De -1 a 1.
     Axis { x: f32, y: f32 },
 }
@@ -683,11 +701,36 @@ unsafe fn run_xinput(
         return;
     }
 
-    const MAP: [(u32, Kind); 3] = [
+    /* O ESQUEMA INTEIRO, e não só os três de antes.
+     *
+     * A ORDEM NÃO É GOSTO: é onde todo console põe cada coisa, e é o que faz a
+     * pessoa achar sem ninguém explicar. A e B confirmam e voltam; X é a ação
+     * secundária sobre o que está em foco; Y abre a busca; os ombros trocam de
+     * seção; o Menu abre as opções.
+     *
+     * NÃO EXISTE TECLA AQUI, e é esse o ponto: este programa vai ser usado no
+     * sofá, com um controle e mais nada. Tudo o que só tinha atalho de teclado
+     * era, na prática, inalcançável. */
+    const MAP: [(u32, Kind); 7] = [
         (XINPUT_GAMEPAD_A.0 as u32, Kind::Accept),
         (XINPUT_GAMEPAD_B.0 as u32, Kind::Back),
+        (XINPUT_GAMEPAD_X.0 as u32, Kind::Alternate),
+        (XINPUT_GAMEPAD_Y.0 as u32, Kind::Search),
+        (XINPUT_GAMEPAD_LEFT_SHOULDER.0 as u32, Kind::TabPrev),
+        (XINPUT_GAMEPAD_RIGHT_SHOULDER.0 as u32, Kind::TabNext),
         (XINPUT_GAMEPAD_START.0 as u32, Kind::Menu),
     ];
+
+    /* OS GATILHOS SÃO ANALÓGICOS e não entram na máscara de botões. Vale a pena
+     * usá-los mesmo assim: eles são o par que sobrou, e trocar de filtro é
+     * exatamente o tipo de coisa que se faz sem olhar.
+     *
+     * O LIMIAR É O DA MICROSOFT — trinta — e o disparo é na SUBIDA: um gatilho
+     * segurado meio apertado ficaria trocando de filtro sem parar, e um gatilho
+     * é fácil de deixar meio apertado. */
+    const TRIGGER_ON: u8 = 30;
+    let mut trigger_left = false;
+    let mut trigger_right = false;
 
     let mut previous_packet = 0u32;
     let mut previous_at = 0u64;
@@ -746,6 +789,25 @@ unsafe fn run_xinput(
 
         navigator.publish_axis(x, y, at, queue);
         navigator.button_edges(buttons, at, queue, &MAP);
+
+        // Os gatilhos, na subida. Ver a nota junto do limiar.
+        let left_now = pad.bLeftTrigger >= TRIGGER_ON;
+        if left_now && !trigger_left {
+            queue.push(InputEvent {
+                kind: Kind::FilterPrev,
+                at,
+            });
+        }
+        trigger_left = left_now;
+
+        let right_now = pad.bRightTrigger >= TRIGGER_ON;
+        if right_now && !trigger_right {
+            queue.push(InputEvent {
+                kind: Kind::FilterNext,
+                at,
+            });
+        }
+        trigger_right = right_now;
     }
 
     let _ = CloseHandle(timer);
@@ -951,9 +1013,23 @@ impl HidGamepad {
         let mut previous_at = 0u64;
         let mut buttons_previous = 0u32;
 
-        const MAP: [(u32, Kind); 3] = [
+        /* A NUMERAÇÃO É A DO RELATÓRIO, e num controle genérico ela segue a
+         * ordem física dos botões: os quatro da direita primeiro, depois os
+         * ombros, depois os gatilhos digitais, depois select e start.
+         *
+         * ISTO É CONVENÇÃO E NÃO GARANTIA. Controle HID não publica o que cada
+         * botão significa, só que existe — um fabricante pode numerar como
+         * quiser. O caminho do XInput acima é o exato, e é por onde todo
+         * controle de Xbox entra; este aqui é o de reserva, para o que o
+         * Windows não expõe como XInput. Errar um botão aqui custa um atalho
+         * trocado, não um defeito. */
+        const MAP: [(u32, Kind); 7] = [
             (1 << 0, Kind::Accept),
             (1 << 1, Kind::Back),
+            (1 << 2, Kind::Alternate),
+            (1 << 3, Kind::Search),
+            (1 << 4, Kind::TabPrev),
+            (1 << 5, Kind::TabNext),
             (1 << 9, Kind::Menu),
         ];
 
