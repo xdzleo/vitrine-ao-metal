@@ -416,3 +416,17 @@ fn short(error: &xau_core::Error) -> String {
         None => text,
     }
 }
+
+impl Service {
+    /// Mudou algo desde `seen`, sem copiar o retrato?
+    ///
+    /// O `poll` clona a lista inteira de títulos, o que é barato uma vez e caro
+    /// numa pergunta feita a cada despertar. Esta versão lê um inteiro atômico
+    /// e pronto.
+    pub fn changed(&self, seen: &mut u64) -> bool {
+        let current = self.shared.version.load(Ordering::Acquire);
+        let changed = current != *seen;
+        *seen = current;
+        changed
+    }
+}

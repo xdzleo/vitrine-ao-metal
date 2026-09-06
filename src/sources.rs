@@ -542,3 +542,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+impl Service {
+    /// Mudou algo desde `seen`, sem copiar o retrato. Ver a nota gêmea em
+    /// `xbox::Service::changed`.
+    pub fn changed(&self, seen: &mut u64) -> bool {
+        let current = self
+            .shared
+            .version
+            .load(std::sync::atomic::Ordering::Acquire);
+        let changed = current != *seen;
+        *seen = current;
+        changed
+    }
+}

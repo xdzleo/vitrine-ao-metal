@@ -178,6 +178,13 @@ pub struct EventQueue {
     /// Eventos descartados por fila cheia. Se isto sobe, o desenho está lento
     /// demais para acompanhar a entrada, e é melhor saber disso do que fingir.
     dropped: AtomicUsize,
+    /// Acorda o laço de desenho quando um evento entra.
+    ///
+    /// POR QUE ISTO EXISTE: parado, o laço não desenha — ele dorme. Sem um
+    /// sinal, um toque no controle só seria notado quando o laço acordasse
+    /// sozinho, e o atraso seria o tempo de espera inteiro. Com o sinal, o
+    /// toque acorda o laço na hora, e dormir não custa latência nenhuma.
+    wake: HANDLE,
 }
 
 // SAFETY: o acesso às células é disciplinado pelos índices — o produtor só
@@ -195,12 +202,22 @@ impl EventQueue {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
+        // Reinício automático: quem espera consome o sinal e volta a dormir sem
+        // precisar zerá-lo à mão.
+        let wake = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
+
         Arc::new(Self {
             slots,
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
+            wake,
         })
+    }
+
+    /// O objeto que o laço de desenho espera quando não há nada para desenhar.
+    pub fn wake_handle(&self) -> HANDLE {
+        self.wake
     }
 
     /// Só a thread de entrada chama isto.
@@ -222,6 +239,15 @@ impl EventQueue {
         unsafe { *self.slots[head & MASK].get() = event }
 
         self.head.store(head.wrapping_add(1), Ordering::Release);
+
+        // Publicar ANTES de acordar. Ao contrário, o laço poderia acordar,
+        // olhar a fila, não achar nada e voltar a dormir com o evento já
+        // consumido — e aí o toque só apareceria no despertar seguinte.
+        if !self.wake.is_invalid() {
+            unsafe {
+                let _ = SetEvent(self.wake);
+            }
+        }
         true
     }
 
@@ -503,7 +529,22 @@ struct Navigator {
     /// Já passou da primeira repetição? Depois dela o intervalo encurta.
     repeating: bool,
     buttons: u32,
+    /// Última posição de analógico publicada, para não republicar tremor.
+    published_axis: (f32, f32),
 }
+
+/// Quanto o analógico precisa andar para valer uma publicação nova.
+///
+/// POR QUE ISTO EXISTE, E O NÚMERO VEIO DE MEDIÇÃO: um controle parado não fica
+/// parado. O analógico oscila alguns milésimos e o driver publica um estado
+/// novo a cada oscilação. Com o laço de desenho dormindo até algo acontecer,
+/// esse tremor virava "algo aconteceu": cento e um quadros desenhados em dez
+/// segundos com ninguém tocando em nada.
+///
+/// Filtrar aqui, na origem, é melhor que filtrar no desenho. O evento que não é
+/// publicado não atravessa a fila, não acorda o laço e não custa nada. Um
+/// filtro do outro lado já teria pago o despertar.
+const AXIS_EPSILON: f32 = 0.02;
 
 impl Navigator {
     fn axis(&mut self, x: f32, y: f32, at: u64, queue: &EventQueue) {
@@ -565,6 +606,24 @@ impl Navigator {
     fn release(&mut self) {
         self.latched = None;
         self.repeating = false;
+    }
+
+    /// Publica a posição do analógico só quando ela mudou de verdade.
+    ///
+    /// Dentro da zona morta, publica uma única vez o zero exato e depois cala.
+    /// É o que transforma "controle conectado e parado" em silêncio completo.
+    fn publish_axis(&mut self, x: f32, y: f32, at: u64, queue: &EventQueue) {
+        let inside = (x * x + y * y).sqrt() < STICK_RELEASE;
+        let (x, y) = if inside { (0.0, 0.0) } else { (x, y) };
+
+        let moved = (x - self.published_axis.0).abs() > AXIS_EPSILON
+            || (y - self.published_axis.1).abs() > AXIS_EPSILON;
+        if !moved {
+            return;
+        }
+
+        self.published_axis = (x, y);
+        queue.push(InputEvent::new(Kind::Axis { x, y }, at));
     }
 
     /// Emite só as bordas de subida: apertar dispara uma vez, segurar não
@@ -685,7 +744,7 @@ unsafe fn run_xinput(
             None => navigator.axis(x, y, at, queue),
         }
 
-        queue.push(InputEvent::new(Kind::Axis { x, y }, at));
+        navigator.publish_axis(x, y, at, queue);
         navigator.button_edges(buttons, at, queue, &MAP);
     }
 
@@ -959,7 +1018,7 @@ impl HidGamepad {
                 None => navigator.axis(x, y, at, queue),
             }
 
-            queue.push(InputEvent::new(Kind::Axis { x, y }, at));
+            navigator.publish_axis(x, y, at, queue);
 
             let buttons = self.buttons(slice);
             if buttons != buttons_previous {

@@ -86,6 +86,31 @@ struct Pending {
     connect: bool,
 }
 
+impl Pending {
+    /// Chegou alguma coisa desde a ultima leitura?
+    ///
+    /// Perguntar sem consumir e o que permite ao laco decidir se vale acordar
+    /// antes de zerar o que chegou.
+    fn any(&self) -> bool {
+        self.left > 0
+            || self.right > 0
+            || self.up > 0
+            || self.down > 0
+            || self.accept
+            || self.back
+            || self.wheel != 0.0
+            || self.quit
+            || !self.typed.is_empty()
+            || self.backspace > 0
+            || self.toggle_search
+            || self.settings
+            || self.paste_source
+            || self.refresh_sources
+            || self.open_sources
+            || self.connect
+    }
+}
+
 thread_local! {
     static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
 }
@@ -340,6 +365,41 @@ fn compile_now(entry: &str, target: &str) -> Vec<u8> {
     }
 }
 
+/// Existe algo que justifique gastar um quadro?
+///
+/// A resposta é não na esmagadora maioria das passagens, e é isso que faz o
+/// programa não pesar. Cada condição aqui é barata de propósito: uma comparação
+/// de índices atômicos, duas leituras de contador de versão e uma checagem de
+/// fila. Nada disso toca disco nem trava.
+fn wants_frame(
+    events: &input::EventQueue,
+    xbox: &xbox::Service,
+    xbox_seen: u64,
+    sources: &sources::Service,
+    sources_seen: u64,
+    covers: &cover_array::CoverArray,
+) -> bool {
+    // Entrada esperando na fila.
+    if !events.is_empty() {
+        return true;
+    }
+    // Alguma mensagem de janela pendente — tecla, roda, foco.
+    if PENDING.with(|p| p.borrow().any()) {
+        return true;
+    }
+    // Trabalho de fundo que mudou o que a tela deve mostrar.
+    let mut seen = xbox_seen;
+    if xbox.changed(&mut seen) {
+        return true;
+    }
+    let mut seen = sources_seen;
+    if sources.changed(&mut seen) {
+        return true;
+    }
+    // Capas prontas esperando lugar no vetor de texturas.
+    covers.pending() > 0
+}
+
 /// Há quanto tempo este processo existe, em milissegundos.
 ///
 /// POR QUE NÃO UM CRONÔMETRO INICIADO NO `main`: quando a primeira linha de
@@ -380,6 +440,41 @@ fn since_process_start_ms() -> f64 {
     }
 }
 
+/// Quanto tempo de processador este processo consumiu, em milissegundos.
+///
+/// Soma o tempo de núcleo e o de usuário de TODAS as threads. É a única medida
+/// honesta de "quanto o programa pesa": o uso por quadro não diz nada sobre uma
+/// thread que fica acordando à toa, e o gerenciador de tarefas arredonda para
+/// um por cento, que é grosso demais para o que se quer aqui.
+fn process_cpu_ms() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    unsafe {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+        .is_err()
+        {
+            return 0.0;
+        }
+
+        let to_ms = |time: FILETIME| {
+            ((((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64) as f64) / 10_000.0
+        };
+        to_ms(kernel) + to_ms(user)
+    }
+}
+
 fn main() -> windows::core::Result<()> {
     unsafe { run() }
 }
@@ -394,12 +489,31 @@ unsafe fn run() -> windows::core::Result<()> {
     // Abrir direto nas configuracoes. Serve para quem so quer cadastrar uma
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
+    let mut idle_seconds = 0u64;
+    let mut scroll_seconds = 0u64;
+    let mut library_size = PLACEHOLDER_GAMES;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--shot" => shot = args.next(),
             "--settings" => open_settings = true,
+            "--games" => {
+                // Tamanho da biblioteca de exemplo. Serve para provar que o
+                // custo por quadro nao acompanha o tamanho dela.
+                library_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(547);
+            }
+            "--scroll" => {
+                /* Mede rolando, que e o estado em que a pessoa de fato usa a
+                 * tela. Repouso e um numero; rolagem e o outro, e so os dois
+                 * juntos dizem o que o programa custa. */
+                scroll_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
+            }
+            "--idle" => {
+                // Mede o peso EM REPOUSO, que e o estado em que um menu de
+                // console passa a maior parte da vida.
+                idle_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
+            }
             "--input-probe" => {
                 let seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
                 probe_input(seconds);
@@ -891,7 +1005,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
     /* ---------------- estado ---------------- */
     let theme = Theme::omakade_dark();
-    let mut lib = library::placeholder(PLACEHOLDER_GAMES);
+    let mut lib = library::placeholder(library_size);
 
     /* Distribui as capas do cache pela biblioteca de exemplo.
      *
@@ -951,12 +1065,19 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut first_stats: Option<(u32, u32)> = None;
     let mut last_stats: Option<(u32, u32)> = None;
 
+    let mut cpu_at_first_frame = 0f64;
+    let mut wall_at_first_frame = Instant::now();
     let mut input_latencies: Vec<f64> = Vec::with_capacity(1024);
     let mut peak_quads = 0usize;
     let mut last_present = Instant::now();
     let mut msg = MSG::default();
     let mut running = true;
     let mut frame = 0u64;
+    /* O primeiro quadro sempre desenha; dai em diante so quando algo muda.
+     * Ver a nota no laco. */
+    let mut dirty = true;
+    let mut idle_wakeups = 0u64;
+    let mut scroll_down = true;
 
     println!("vitrine — {width}x{height}, atlas em {atlas_ms:.1} ms");
     println!("setas navegam · enter abre · F2 busca · F5 conecta o Xbox · esc sai");
@@ -972,6 +1093,98 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if !running {
             break;
+        }
+
+        /* ---------------- dormir quando nada muda ----------------
+         *
+         * ESTA É A DIFERENÇA ENTRE UM PROGRAMA E UM APARELHO. Um menu de
+         * console parado não desenha: ele dorme. Medido antes desta mudança,
+         * redesenhar uma tela imóvel a 360 quadros por segundo custava 17% de
+         * um núcleo — permanentemente, sem nada acontecer na tela.
+         *
+         * E DORMIR NÃO CUSTA LATÊNCIA. A espera é sobre a fila de mensagens da
+         * janela E sobre o objeto que a thread de entrada sinaliza, então
+         * teclado, mouse e controle acordam o laço no instante em que chegam.
+         * O tempo limite existe só para o trabalho de fundo — capa que ficou
+         * pronta, conta que sincronizou — ser notado sem ninguém tocar em nada.
+         *
+         * O resultado é o oposto da intuição: gastando menos, responde igual.
+         * Quem espera acordado não responde mais rápido que quem é acordado. */
+        /* A ORDEM AQUI É O QUE DECIDE A LATÊNCIA, e errá-la custa caro.
+         *
+         * O bombeamento acima JÁ TIROU as mensagens da fila do sistema e as
+         * transformou em estado nosso. Se a espera viesse antes desta
+         * reavaliação, uma tecla que acabou de chegar encontraria a fila do
+         * sistema vazia e o laço dormiria os cinquenta milissegundos inteiros
+         * com o toque na mão. Reavaliar primeiro, dormir só se de fato não há
+         * nada, é o que mantém a resposta imediata. */
+        /* `--frames N` e uma bancada: ela mede o custo de desenhar, e para isso
+         * precisa desenhar. Fora dela, o repouso e o comportamento normal. */
+        if frame_limit.is_some() {
+            dirty = true;
+        }
+
+        /* Rolagem sintética: a seleção anda uma casa por quadro, indo e
+         * voltando pela biblioteca inteira.
+         *
+         * É a carga mais pesada que a tela recebe de verdade, e a única em que
+         * o recorte por linha visível é exercitado a sério: a cada quadro um
+         * conjunto diferente de cartões entra e sai. Medir só o repouso diria
+         * que o programa é barato sem provar nada sobre usá-lo. */
+        if scroll_seconds > 0 {
+            if wall_at_first_frame.elapsed().as_secs() >= scroll_seconds {
+                running = false;
+            }
+            if !visible.is_empty() {
+                let columns = layout::grid_of(width as f32, height as f32, visible.len()).columns
+                    as usize;
+                if scroll_down {
+                    ui.selected += columns;
+                    if ui.selected >= visible.len() {
+                        ui.selected = visible.len() - 1;
+                        scroll_down = false;
+                    }
+                } else if ui.selected >= columns {
+                    ui.selected -= columns;
+                } else {
+                    ui.selected = 0;
+                    scroll_down = true;
+                }
+            }
+            dirty = true;
+        }
+
+        if !dirty {
+            dirty = wants_frame(
+                &events,
+                &service,
+                xbox_version,
+                &sources,
+                sources_version,
+                &cover_array,
+            );
+        }
+
+        if !dirty {
+            /* Cinquenta milissegundos é o teto para NOTAR trabalho de fundo que
+             * não sinaliza — nada a ver com a resposta ao toque, que é imediata
+             * pelo objeto da thread de entrada. Vinte despertares por segundo
+             * fazendo cinco comparações não aparecem em medição nenhuma. */
+            const IDLE_TIMEOUT_MS: u32 = 50;
+            let handles = [events.wake_handle()];
+            MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                IDLE_TIMEOUT_MS,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+            idle_wakeups += 1;
+            // A medição de repouso termina aqui, e não no fim do quadro: em
+            // repouso o fim do quadro nunca é alcançado, que é o ponto.
+            if idle_seconds > 0 && wall_at_first_frame.elapsed().as_secs() >= idle_seconds {
+                running = false;
+            }
+            continue;
         }
 
         // Espera a vez ANTES de gravar: é isto que impede a fila de crescer e
@@ -1389,6 +1602,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 first_frame - boot_device
             );
             println!("TOTAL ate o primeiro pixel  {first_frame:.1} ms");
+            cpu_at_first_frame = process_cpu_ms();
+            wall_at_first_frame = Instant::now();
         }
 
         let now = Instant::now();
@@ -1417,6 +1632,11 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         frame += 1;
+        // O quadro foi desenhado; so um evento novo justifica o proximo.
+        dirty = false;
+        if idle_seconds > 0 && wall_at_first_frame.elapsed().as_secs() >= idle_seconds {
+            running = false;
+        }
         if let Some(limit) = frame_limit {
             if frame >= limit {
                 running = false;
@@ -1436,6 +1656,14 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         readback.Unmap(0, None);
     }
+
+    /* O peso do programa no sistema, medido do primeiro quadro ate aqui.
+     *
+     * Nao e o uso por quadro: e a soma do tempo de processador de TODAS as
+     * threads dividida pelo tempo de relogio. Uma thread acordando a toa
+     * aparece aqui e nao aparece na conta por quadro. */
+    let cpu_used = process_cpu_ms() - cpu_at_first_frame;
+    let wall = wall_at_first_frame.elapsed().as_secs_f64() * 1000.0;
 
     let cpu = report(&mut cpu_times);
     let interval = report(&mut frame_intervals);
@@ -1457,6 +1685,12 @@ unsafe fn run() -> windows::core::Result<()> {
         arena.peak(),
         arena.capacity()
     );
+    println!(
+        "peso no sistema             {:.2}% de um nucleo ao longo de {:.0} ms",
+        cpu_used / wall.max(0.001) * 100.0,
+        wall
+    );
+    println!("despertares sem desenhar    {idle_wakeups}");
 
     report_presentation(first_stats, last_stats);
     report_reflex(reflex.as_ref());

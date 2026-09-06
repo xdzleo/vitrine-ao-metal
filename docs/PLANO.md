@@ -460,3 +460,50 @@ biblioteca redistribuível junto do aplicativo, e o ganho dele aparece em carga
 de gigabytes com descompressão na placa. Aqui os blocos já estão em BC7 no disco
 e a leitura deles nem aparece na tabela acima. Entra quando a biblioteca de
 capas passar de alguns gigabytes.
+
+## Peso no sistema: de 17% para 0,3%
+
+A pergunta era quanto o programa custa quando ninguém está mexendo nele. A
+resposta inicial foi ruim, e o conserto mudou a arquitetura do laço.
+
+**Um menu de console parado não desenha: ele dorme.** Antes desta mudança, o
+laço redesenhava uma tela imóvel a 360 quadros por segundo e custava **17,35% de
+um núcleo**, permanentemente, sem nada acontecendo.
+
+A espera é sobre a fila de mensagens da janela **e** sobre um objeto que a
+thread de entrada sinaliza. `MsgWaitForMultipleObjectsEx` com
+`MWMO_INPUTAVAILABLE` é o único primitivo do Windows que espera os dois sem
+corrida entre eles: sem essa bandeira, uma mensagem que chega entre a consulta e
+a espera ficaria dormindo até o próximo despertar.
+
+**Dormir não custa latência.** O toque acorda o laço no instante em que chega.
+Quem espera acordado não responde mais rápido que quem é acordado.
+
+A ordem dentro do laço decide isso, e errá-la custa caro: o bombeamento de
+mensagens já tirou o toque da fila do sistema e o transformou em estado nosso.
+Se a espera viesse antes de reavaliar, uma tecla recém-chegada encontraria a
+fila vazia e o laço dormiria os cinquenta milissegundos inteiros com o toque na
+mão.
+
+**Um achado que só a medição daria:** mesmo dormindo, o programa desenhava cento
+e um quadros em dez segundos parado. A causa era o controle. Um analógico parado
+não fica parado — ele oscila alguns milésimos, e o driver publica um estado novo
+a cada oscilação. O filtro entrou na origem, na thread de entrada: o evento que
+não é publicado não atravessa a fila, não acorda o laço e não custa nada. Um
+filtro do outro lado já teria pago o despertar.
+
+| Estado | 547 títulos | 5.000 títulos |
+| --- | --- | --- |
+| Em repouso | **0,31%** de um núcleo | **0,58%** |
+| Quadros desenhados em 10 s parado | 3 | 3 |
+| Rolando, CPU por quadro | 0,184 ms | 0,196 ms |
+| Rolando, peso | 17,4% de um núcleo | 14,3% |
+| Retângulos por quadro rolando | 2.775 | 3.132 |
+
+**Nove vezes mais jogos custam seis por cento a mais por quadro.** É a prova do
+princípio que orienta o projeto inteiro: o custo acompanha o tamanho da
+**janela**, não o da biblioteca, porque só a linha visível vira retângulo.
+
+Os 17% de rolagem são o preço de desenhar 360 vezes por segundo, que é a
+cadência do painel. Não é desperdício: é cada atualização do monitor recebendo
+quadro novo. A 60 Hz o mesmo trabalho custaria menos de três por cento.
