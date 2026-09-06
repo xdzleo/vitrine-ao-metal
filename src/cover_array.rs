@@ -700,6 +700,10 @@ impl CoverArray {
          * antes disso deixaria o pedido apontando para nada, e o defeito
          * apareceria como capa faltando de vez em quando — o pior tipo. */
         let mut open_files = Vec::with_capacity(self.queued.len());
+        /* O LOTE INTEIRO É MONTADO ANTES DE QUALQUER CHAMADA. A partir do
+         * DirectStorage 1.3 ele vai numa travessia de COM só, junto com a
+         * cerca; antes disso vira um laço aqui dentro e o resultado é o mesmo. */
+        let mut batch = Vec::with_capacity(self.queued.len());
         let mut uploaded = 0usize;
 
         let pending: Vec<(String, PathBuf)> = self.queued.drain(..).collect();
@@ -732,7 +736,7 @@ impl CoverArray {
             self.next_slice += 1;
             self.resident.insert(stem, slice as i32);
 
-            storage.enqueue_texture(
+            batch.push(storage.texture_batch_entry(
                 &file,
                 on_disk,
                 covers::COVER_BYTES as u32,
@@ -740,7 +744,7 @@ impl CoverArray {
                 slice,
                 covers::COVER_WIDTH,
                 covers::COVER_HEIGHT,
-            );
+            ));
             open_files.push(file);
             uploaded += 1;
         }
@@ -749,7 +753,7 @@ impl CoverArray {
             return Ok((0, 0.0));
         }
 
-        storage.submit_and_signal(&fence, 1);
+        storage.submit_batch(&batch, &fence, 1);
         if fence.GetCompletedValue() < 1 {
             fence.SetEventOnCompletion(1, event)?;
             windows::Win32::System::Threading::WaitForSingleObject(

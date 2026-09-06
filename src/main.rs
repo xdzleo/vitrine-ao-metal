@@ -522,6 +522,12 @@ unsafe fn run() -> windows::core::Result<()> {
     // Diagnostico: forca a descompressao pela CPU para saber se a placa estava
     // mesmo descomprimindo. Se o tempo nao mudar, ela nunca esteve.
     let mut dstorage_cpu_decomp = false;
+    /* O envio em lote do DirectStorage 1.3: mil e nove pedidos numa travessia
+     * de COM em vez de mil e nove. A opcao desliga para medir contra o antigo. */
+    let mut dstorage_batch = true;
+    /* Threads de submissao do DirectStorage. Zero deixa a biblioteca escolher,
+     * e a orientacao oficial diz que o padrao dela e UMA. Varrido abaixo. */
+    let mut dstorage_submit_threads: u32 = 0;
     let mut scroll_seconds = 0u64;
     let mut library_size = PLACEHOLDER_GAMES;
     let mut args = std::env::args().skip(1);
@@ -542,6 +548,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 dstorage_staging = args.next().and_then(|v| v.parse().ok()).unwrap_or(4);
             }
             "--dstorage-cpu-decomp" => dstorage_cpu_decomp = true,
+            "--dstorage-no-batch" => dstorage_batch = false,
+            "--dstorage-threads" => {
+                dstorage_submit_threads =
+                    args.next().and_then(|v| v.parse().ok()).unwrap_or(0).min(32);
+            }
             "--detail" => open_detail = true,
             "--tab" => open_tab = args.next(),
             "--games" => {
@@ -1080,7 +1091,14 @@ unsafe fn run() -> windows::core::Result<()> {
     let storage = if no_dstorage {
         None
     } else {
-        dstorage::DirectStorage::new(&device, dstorage_capacity, dstorage_staging, dstorage_cpu_decomp)
+        dstorage::DirectStorage::new(
+            &device,
+            dstorage_capacity,
+            dstorage_staging,
+            dstorage_cpu_decomp,
+            dstorage_batch,
+            dstorage_submit_threads,
+        )
     };
 
     let (preloaded, preload_ms) = match storage.as_ref() {

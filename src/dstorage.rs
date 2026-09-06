@@ -31,8 +31,18 @@
 //!
 //! | cache do Windows | leitura comum | DirectStorage |
 //! |------------------|---------------|---------------|
-//! | frio             | 263 ms        |  62 ms        |
-//! | quente           |  96 ms        |  62 ms        |
+//! | frio             | 271 ms        | 131 ms        |
+//! | quente           |  96 ms        |  62 a 96 ms   |
+//!
+//! A FAIXA NO CANTO É HONESTA E TEM DONO. O mesmo binário, lendo os mesmos
+//! 387 MB, deu 62 ms num momento da sessão e 96 noutro, e a única coisa que
+//! mudou entre os dois foi o disco: os mil arquivos de teste foram apagados e
+//! reescritos várias vezes no meio das medições. 62 ms são 6,2 GB/s e 96 são
+//! 4,0 — os dois cabem no mesmo NVMe, e a diferença é onde os blocos caíram.
+//! Nenhum botão do DirectStorage mexeu nisso: capacidade, estágio, threads de
+//! submissão e envio em lote foram varridos e a faixa continua. Por isso a
+//! comparação que vale é sempre contra a leitura comum NA MESMA RODADA, que é
+//! como esta tabela foi feita.
 //!
 //! Ganha nos dois estados, e ganha por mais do que a expectativa acima previa.
 //! Frio é o caso que importa — a primeira abertura depois de ligar a máquina —
@@ -55,6 +65,20 @@
 //!    e a extensão já respondia a mesma pergunta de graça.
 //! 3. O BUFFER DE ESTÁGIO não muda nada: 4, 32 e 128 MB dão 63, 63 e 64 ms.
 //!    Empatado, fica o que reserva menos.
+//!
+//! E TRÊS QUE NÃO MUDARAM NADA, medidas do mesmo jeito e registradas porque
+//! saber o que não adianta vale tanto quanto saber o que adianta:
+//!
+//! - `EnqueueRequests`, do DirectStorage 1.3, manda os mil pedidos numa
+//!   travessia de COM em vez de mil: 96 ms contra 97. As mil chamadas não
+//!   custavam nada perto do disco. Fica ligado por ser o caminho que a API
+//!   pretende, e `--dstorage-no-batch` volta ao antigo.
+//! - `NumSubmitThreads` de 0, 2, 4 e 8: 95, 96, 96 e 96 ms. A orientação
+//!   oficial sugere aumentar no Windows 10; aqui o disco já satura com uma.
+//! - Trocar o próprio runtime de 1.2.3 para 1.3: 96 contra 96, com o mesmo
+//!   binário e só a DLL mudando. A 1.4 é preview e recusa criar a fábrica
+//!   nesta máquina com `E_NOINTERFACE`, então não entra: preview que não
+//!   inicializa não é ápice de nada.
 //!
 //! GDEFLATE, MEDIDO E DESCARTADO AQUI: as capas comprimem 75% e a placa
 //! descomprime de verdade no metacomando, mas o total sobe para 110 ms. Este
@@ -105,6 +129,8 @@ const COMPRESSION_NONE: u8 = 0;
 const COMPRESSION_GDEFLATE: u8 = 1;
 /// `DSTORAGE_COMPRESSION_BEST_RATIO`.
 const COMPRESSION_BEST_RATIO: i32 = 1;
+/// `DSTORAGE_ENQUEUE_REQUEST_FLAG_NONE`.
+const ENQUEUE_FLAG_NONE: u32 = 0;
 
 /* ------------------------------------------------------------------ */
 /* Estruturas — a ordem e o tamanho vêm do cabeçalho                  */
@@ -273,6 +299,11 @@ struct FactoryVtbl {
     set_staging_buffer_size: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
 }
 
+/* A TABELA INTEIRA, e não só o que usamos, porque `IDStorageQueue3` herda
+ * desta e as funções dele vêm DEPOIS de todas estas. Parar a declaração no
+ * `submit` faria o `enqueue_requests` cair em cima do `cancel_requests_with_tag`
+ * — mesma assinatura de ponteiro, chamada completamente diferente, e nenhum
+ * aviso de ninguém. */
 #[repr(C)]
 struct QueueVtbl {
     base: UnknownVtbl,
@@ -280,6 +311,26 @@ struct QueueVtbl {
     enqueue_status: unsafe extern "system" fn(*mut c_void, *mut c_void, u32),
     enqueue_signal: unsafe extern "system" fn(*mut c_void, *mut c_void, u64),
     submit: unsafe extern "system" fn(*mut c_void),
+    cancel_requests_with_tag: unsafe extern "system" fn(*mut c_void, u64, u64),
+    close: unsafe extern "system" fn(*mut c_void),
+    get_error_event: unsafe extern "system" fn(*mut c_void) -> *mut c_void,
+    retrieve_error_record: unsafe extern "system" fn(*mut c_void, *mut c_void),
+    query: unsafe extern "system" fn(*mut c_void, *mut c_void),
+    /* `IDStorageQueue1` */
+    enqueue_set_event: unsafe extern "system" fn(*mut c_void, *mut c_void),
+    /* `IDStorageQueue2` */
+    get_compression_support: unsafe extern "system" fn(*mut c_void, u8) -> u32,
+    /* `IDStorageQueue3`, que só existe a partir do DirectStorage 1.3. Ele leva
+     * a cerca INTEIRA junto — o vetor de pedidos, o quanto, a cerca e o valor —
+     * então uma chamada faz o que antes eram mil e uma. */
+    enqueue_requests: unsafe extern "system" fn(
+        *mut c_void,
+        *const Request,
+        u32,
+        *mut c_void,
+        u64,
+        u32,
+    ),
 }
 
 #[repr(C)]
@@ -415,9 +466,24 @@ impl Codec {
     }
 }
 
+/// Um pedido pronto, opaco para quem chama — o formato dele é do cabeçalho.
+#[repr(transparent)]
+pub struct BatchEntry(Request);
+
 pub struct DirectStorage {
     factory: Com,
     queue: Com,
+    /// Capacidade da fila, que limita o tamanho de um lote.
+    capacity: u16,
+    /// `IDStorageQueue3`, quando a biblioteca ao lado do executável o tem.
+    ///
+    /// GUARDA O PONTEIRO QUE O `QueryInterface` DEVOLVEU, e não o da fila. Os
+    /// dois costumam ser o mesmo endereço e o COM não promete isso: uma
+    /// implementação pode devolver um objeto destacado, com tabela própria.
+    /// Chamar o método da interface nova através do ponteiro da interface
+    /// velha funcionou até não funcionar, e o sintoma foi o processo morrer sem
+    /// dizer nada.
+    queue3: Option<Com>,
 }
 
 impl DirectStorage {
@@ -437,6 +503,8 @@ impl DirectStorage {
         capacity: u16,
         staging_mb: u32,
         force_cpu_decompression: bool,
+        allow_batch: bool,
+        submit_threads: u32,
     ) -> Option<Self> {
         unsafe {
             let module = match LoadLibraryW(windows::core::w!("dstorage.dll")) {
@@ -455,12 +523,18 @@ impl DirectStorage {
             /* AJUSTE DE PROCESSO, e tem que vir ANTES da fábrica: depois disso
              * a biblioteca já decidiu tudo e a chamada não vale mais nada.
              *
-             * Só um campo é mexido. `DisableTelemetry` porque um menu de
-             * console não manda relatório a ninguém, e porque é trabalho que
-             * some sem custar nada. Todo o resto fica em zero de propósito —
-             * zero em `NumSubmitThreads` é a biblioteca escolher pelo número de
-             * núcleos da máquina, e não temos nada melhor a dizer sobre isso do
-             * que quem escreveu a biblioteca. Os campos `Disable*` restantes
+             * `DisableTelemetry` porque um menu de console não manda
+             * relatório a ninguém, e porque é trabalho que some sem custar
+             * nada.
+             *
+             * `NumSubmitThreads` fica em zero DEPOIS DE MEDIDO, e não por
+             * preguiça: a orientação oficial diz que o padrão é UMA thread de
+             * submissão e sugere aumentá-la no Windows 10 para ganhar banda.
+             * Aqui não ganha. Zero, dois, quatro e oito dão 95, 96, 96 e 96 ms
+             * para as mesmas mil capas — o disco já está saturado com uma só, e
+             * threads a mais só disputam. Refazer com `--dstorage-threads`.
+             *
+             * Os campos `Disable*` restantes
              * existem para depuração e ligá-los só PIORA: desligam o
              * `BypassIO`, o metacomando de descompressão e a descompressão pela
              * placa, que são exatamente as três coisas pelas quais este arquivo
@@ -471,6 +545,7 @@ impl DirectStorage {
             ) {
                 let configure: SetConfiguration1 = std::mem::transmute(symbol);
                 let config = Configuration1 {
+                    num_submit_threads: submit_threads,
                     disable_telemetry: 1,
                     disable_gpu_decompression: force_cpu_decompression as i32,
                     ..Default::default()
@@ -521,9 +596,21 @@ impl DirectStorage {
                 return None;
             }
 
+            /* `IDStorageQueue3` chegou na 1.3 e é onde vive o envio em lote.
+             * Perguntar custa uma chamada e responde de vez; sem ele o lote
+             * vira um laço de chamadas individuais e nada mais muda. */
+            const IID_QUEUE3: GUID = GUID::from_u128(0xdeb54c52_eca8_46b3_82a7_031b72262653);
+            let mut probe: *mut c_void = std::ptr::null_mut();
+            let queue_vtbl = *(queue_ptr as *mut *mut UnknownVtbl);
+            let asked = ((*queue_vtbl).query_interface)(queue_ptr, &IID_QUEUE3, &mut probe);
+            let queue3 =
+                (allow_batch && asked.is_ok() && !probe.is_null()).then_some(Com(probe));
+
             Some(Self {
                 factory,
                 queue: Com(queue_ptr),
+                capacity,
+                queue3,
             })
         }
     }
@@ -576,9 +663,28 @@ impl DirectStorage {
         width: u32,
         height: u32,
     ) {
+        let request =
+            self.texture_request(file, bytes, uncompressed, destination, subresource, width, height);
+        unsafe {
+            let vtbl = *(self.queue.0 as *mut *mut QueueVtbl);
+            ((*vtbl).enqueue_request)(self.queue.0, &request);
+        }
+    }
+
+    /// Monta o pedido sem enfileirá-lo, para quem vai mandar um lote de uma vez.
+    fn texture_request(
+        &self,
+        file: &StorageFile,
+        bytes: u32,
+        uncompressed: u32,
+        destination: &ID3D12Resource,
+        subresource: u32,
+        width: u32,
+        height: u32,
+    ) -> Request {
         let compressed = bytes != uncompressed;
         unsafe {
-            let request = Request {
+            Request {
                 options: RequestOptions::new(
                     SOURCE_FILE,
                     DESTINATION_TEXTURE_REGION,
@@ -618,10 +724,79 @@ impl DirectStorage {
                 _pad: 0,
                 cancellation_tag: 0,
                 name: std::ptr::null(),
-            };
+            }
+        }
+    }
+
+    /// Monta o pedido de uma capa para entrar num lote.
+    #[allow(clippy::too_many_arguments)]
+    pub fn texture_batch_entry(
+        &self,
+        file: &StorageFile,
+        bytes: u32,
+        uncompressed: u32,
+        destination: &ID3D12Resource,
+        subresource: u32,
+        width: u32,
+        height: u32,
+    ) -> BatchEntry {
+        BatchEntry(self.texture_request(
+            file,
+            bytes,
+            uncompressed,
+            destination,
+            subresource,
+            width,
+            height,
+        ))
+    }
+
+    /// Manda o lote inteiro e a cerca numa chamada só, e submete.
+    ///
+    /// POR QUE ISTO EXISTE: enfileirar mil capas eram mil travessias de COM,
+    /// cada uma com a sua ida ao mundo do driver. O DirectStorage 1.3 trouxe
+    /// `EnqueueRequests`, que leva o vetor inteiro E a cerca de uma vez.
+    ///
+    /// CAI PARA O CAMINHO ANTIGO sozinho quando a biblioteca ao lado do
+    /// executável é anterior à 1.3: `IDStorageQueue3` simplesmente não existe
+    /// lá, e perguntar por ele devolve nada. O resultado é idêntico; só custa
+    /// mais chamadas.
+    pub fn submit_batch(&self, entries: &[BatchEntry], fence: &ID3D12Fence, value: u64) {
+        unsafe {
+            let requests = entries.as_ptr() as *const Request;
+            if let Some(queue3) = self.queue3.as_ref() {
+                let vtbl = *(queue3.0 as *mut *mut QueueVtbl);
+                /* A CERCA AQUI É DE ESPERA, E NÃO DE TÉRMINO. Este é o erro que
+                 * me custou horas: o nome do parâmetro é `fence` e a intuição
+                 * diz "avise nela quando terminar", mas o cabeçalho diz o
+                 * contrário — "os pedidos esperam a cerca chegar em `value`
+                 * ANTES de escrever no destino". Passar a cerca de término com
+                 * o valor de término faz o DirectStorage esperar exatamente o
+                 * valor que só ele próprio produziria, e os dois lados ficam
+                 * parados esperando um ao outro.
+                 *
+                 * ZERO É A ESPERA QUE JÁ ACABOU: toda cerca nasce em zero, e
+                 * "espere chegar a zero" está satisfeito antes de ser dito. O
+                 * término continua vindo do `EnqueueSignal`, como no exemplo
+                 * oficial da Microsoft. */
+                ((*vtbl).enqueue_requests)(
+                    queue3.0,
+                    requests,
+                    entries.len() as u32,
+                    fence.as_raw(),
+                    0,
+                    ENQUEUE_FLAG_NONE,
+                );
+                ((*vtbl).enqueue_signal)(queue3.0, fence.as_raw(), value);
+                ((*vtbl).submit)(queue3.0);
+                return;
+            }
 
             let vtbl = *(self.queue.0 as *mut *mut QueueVtbl);
-            ((*vtbl).enqueue_request)(self.queue.0, &request);
+            for index in 0..entries.len() {
+                ((*vtbl).enqueue_request)(self.queue.0, requests.add(index));
+            }
+            self.submit_and_signal(fence, value);
         }
     }
 
