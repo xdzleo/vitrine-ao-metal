@@ -18,6 +18,7 @@
 
 mod arena;
 mod bc7;
+mod cover_array;
 mod covers;
 mod input;
 mod layout;
@@ -492,93 +493,27 @@ unsafe fn run() -> windows::core::Result<()> {
      * cada capa ocupa a fatia inteira: não há empacotamento a resolver, e a
      * placa nunca sangra a borda de uma na vizinha ao filtrar.
      *
-     * Os blocos vêm prontos do disco. Decodificar, reduzir e comprimir custa
-     * dezenas de milissegundos por capa; fazer isso na abertura seria segurar a
-     * tela por meio minuto numa biblioteca grande. Fazer uma vez e ler blocos
-     * prontos depois é instantâneo. */
+     * Ele cresce sozinho: as capas chegam ao longo de minutos na primeira
+     * execução, e cada uma sobe para a sua fatia no quadro seguinte ao da
+     * compressão. Ver `cover_array.rs`. */
     covers::init_com();
     let cover_cache = covers::Cache::open();
-    let cover_files = cover_cache.files();
-    let cover_slices = cover_files.len().min(2048) as u32;
 
-    let mut cover_texture: Option<ID3D12Resource> = None;
-    if cover_slices > 0 {
-        device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
-            D3D12_HEAP_FLAG_NONE,
-            &D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: covers::COVER_WIDTH as u64,
-                Height: covers::COVER_HEIGHT,
-                DepthOrArraySize: cover_slices as u16,
-                MipLevels: 1,
-                Format: DXGI_FORMAT_BC7_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                ..Default::default()
-            },
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            None,
-            &mut cover_texture,
-        )?;
-
-        device.CreateShaderResourceView(
-            cover_texture.as_ref(),
-            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_BC7_UNORM,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MipLevels: 1,
-                        ArraySize: cover_slices,
-                        ..Default::default()
-                    },
-                },
-            }),
-            D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr
-                    + device.GetDescriptorHandleIncrementSize(
-                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    ) as usize,
-            },
-        );
-    }
-
-    // Um buffer intermediário com todas as capas de uma vez. Ele é grande
-    // (quatrocentos KB por fatia) mas some assim que a cópia termina, e uma
-    // única submissão é muito mais barata que uma por capa.
-    let cover_upload = if cover_slices > 0 {
-        let buffer = create_upload_buffer(
-            &device,
-            (cover_slices as usize * covers::COVER_BYTES) as u64,
-        )?;
-        let mut mapped = std::ptr::null_mut();
-        buffer.Map(0, None, Some(&mut mapped))?;
-        for (slice, path) in cover_files.iter().take(cover_slices as usize).enumerate() {
-            if let Ok(blocks) = std::fs::read(path) {
-                if blocks.len() == covers::COVER_BYTES {
-                    std::ptr::copy_nonoverlapping(
-                        blocks.as_ptr(),
-                        (mapped as *mut u8).add(slice * covers::COVER_BYTES),
-                        covers::COVER_BYTES,
-                    );
-                }
-            }
-        }
-        buffer.Unmap(0, None);
-        Some(buffer)
-    } else {
-        None
-    };
-
-    println!("capas                       {cover_slices} no cache");
+    let descriptor_size =
+        device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+    let mut cover_array = cover_array::CoverArray::new(
+        &device,
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size,
+        },
+        cover_cache.len() as u32,
+    )?;
+    cover_array.scan(&cover_cache);
+    println!(
+        "capas                       {} no cache, {} fatias reservadas",
+        cover_array.pending(),
+        cover_array.capacity()
+    );
 
     // A cópia para a memória de vídeo passa por um buffer intermediário com o
     // passo de linha alinhado em 256 bytes, que é o que o DirectX exige.
@@ -783,52 +718,6 @@ unsafe fn run() -> windows::core::Result<()> {
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     )]);
 
-    /* As capas sobem na mesma lista de comandos, uma cópia por fatia.
-     *
-     * O passo de linha de uma textura comprimida é contado em BLOCOS, não em
-     * pixels: 512 pixels de largura são 128 blocos de 16 bytes, ou 2048 bytes.
-     * Usar o número de pixels aqui daria quatro vezes o valor certo e a capa
-     * sairia embaralhada. As dimensões do footprint, ao contrário, continuam
-     * em pixels. */
-    if let (Some(texture), Some(upload)) = (cover_texture.as_ref(), cover_upload.as_ref()) {
-        let cover_row_pitch = (covers::COVER_WIDTH / 4 * bc7::BLOCK_BYTES as u32) as usize;
-
-        for slice in 0..cover_slices {
-            let source = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(upload.clone().into())),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: (slice as usize * covers::COVER_BYTES) as u64,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_BC7_UNORM,
-                            Width: covers::COVER_WIDTH,
-                            Height: covers::COVER_HEIGHT,
-                            Depth: 1,
-                            RowPitch: cover_row_pitch as u32,
-                        },
-                    },
-                },
-            };
-            let destination = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(texture.clone().into())),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                // Um nível de detalhe só, então o índice de subrecurso é a
-                // própria fatia.
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: slice,
-                },
-            };
-            cmd_list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
-        }
-
-        cmd_list.ResourceBarrier(&[barrier(
-            texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        )]);
-    }
-
     cmd_list.Close()?;
     queue.ExecuteCommandLists(&[Some(cmd_list.cast::<ID3D12CommandList>()?)]);
 
@@ -863,29 +752,10 @@ unsafe fn run() -> windows::core::Result<()> {
      * Enquanto a conta do Xbox não está conectada não existe vínculo entre um
      * título e uma arte, então a distribuição é circular. Isso não é o
      * comportamento final: é o que permite VER a grade com arte real e medir o
-     * custo dela antes de o download por título existir. Com a conta conectada,
-     * cada jogo recebe a fatia da própria capa. */
-    if cover_slices > 0 {
-        for game in 0..lib.len() {
-            lib.cover[game] = (game % cover_slices as usize) as i32;
-        }
-    }
+     * custo dela antes de a conta existir. Com a conta conectada, cada jogo
+     * recebe a fatia da própria capa, pelo endereço dela. */
+    let mut assign_placeholder_covers = true;
 
-    /* De onde a arte de um jogo está no vetor de texturas.
-     *
-     * O vetor é montado percorrendo os arquivos do disco em ordem, e o nome de
-     * cada arquivo vem do endereço da arte. Refazer o mesmo nome a partir do
-     * endereço é o que liga um lado ao outro sem guardar índice nenhum em
-     * disco — e sem índice não há índice para ficar desatualizado. */
-    let cover_index: std::collections::HashMap<String, i32> = cover_files
-        .iter()
-        .take(cover_slices as usize)
-        .enumerate()
-        .filter_map(|(slice, path)| {
-            let stem = path.file_stem()?.to_str()?.to_string();
-            Some((stem, slice as i32))
-        })
-        .collect();
     let mut ui = UiState::default();
     let mut order = lib.sorted_by_title();
     let mut visible = lib.filtered(&order, &ui.query, ui.mode);
@@ -897,6 +767,9 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let service = xbox::Service::start();
     let mut xbox_version = 0u64;
+    // O ultimo retrato da conta, guardado para reapontar as capas quando uma
+    // fatia nova sobe sem que a biblioteca tenha mudado.
+    let mut xbox_games: Option<Vec<xbox::Entry>> = None;
 
     let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
     let mut frame_intervals: Vec<f64> = Vec::with_capacity(4096);
@@ -1021,6 +894,19 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.gamertag = snapshot.gamertag.clone();
             ui.connecting = snapshot.connecting;
             ui.status = snapshot.status.clone();
+
+            /* O retrato muda a cada lote de capas comprimidas, então é aqui que
+             * vale reler o diretório do cache. Fazer isso todo quadro custaria
+             * uma ida ao disco por quadro para nada. */
+            if !snapshot.games.is_empty() {
+                let wanted = snapshot.games.len() as u32;
+                if cover_array.grow_to(&device, wanted)? {
+                    println!("capas: vetor cresceu para {wanted} fatias");
+                }
+                cover_array.scan(&cover_cache);
+                assign_placeholder_covers = false;
+            }
+
             if !snapshot.games.is_empty() {
                 lib.clear();
                 for game in &snapshot.games {
@@ -1032,23 +918,18 @@ unsafe fn run() -> windows::core::Result<()> {
                     );
                     lib.unlocked[index] = game.unlocked;
                     lib.total[index] = game.total;
-                    // A capa aparece assim que o arquivo dela existe no cache e
-                    // o vetor de texturas foi montado — o que, para a arte
-                    // recém-baixada, é a próxima abertura.
-                    lib.cover[index] = game
-                        .cover_url
-                        .is_empty()
-                        .then_some(-1)
-                        .or_else(|| {
-                            cover_index
-                                .get(&covers::Cache::file_name(&game.cover_url))
-                                .copied()
-                        })
-                        .unwrap_or(-1);
+                    // A fatia é consultada pelo endereço da arte. Vale -1
+                    // enquanto ela não subiu, e o cartão desenha o degradê.
+                    lib.cover[index] = if game.cover_url.is_empty() {
+                        -1
+                    } else {
+                        cover_array.slice_of(&game.cover_url)
+                    };
                 }
                 order = lib.sorted_by_title();
                 visible = lib.filtered(&order, &ui.query, ui.mode);
                 ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                xbox_games = Some(snapshot.games);
             }
         }
 
@@ -1078,6 +959,31 @@ unsafe fn run() -> windows::core::Result<()> {
         let allocator = &allocators[index];
         allocator.Reset()?;
         cmd_list.Reset(allocator, &pipeline)?;
+
+        /* As capas prontas sobem antes do desenho, no máximo quatro por quadro.
+         * No caso comum a fila está vazia e isto é uma comparação. */
+        if cover_array.flush(&cmd_list) > 0 {
+            /* Uma fatia nova mudou o mapa, então quem aponta para ela precisa
+             * ser reapontado. Percorrer a biblioteca inteira aqui é aceitável
+             * porque só acontece nos quadros em que uma capa chegou, e o custo
+             * some assim que o download termina. */
+            if let Some(games) = xbox_games.as_ref() {
+                for (index, game) in games.iter().enumerate().take(lib.len()) {
+                    if lib.cover[index] < 0 && !game.cover_url.is_empty() {
+                        lib.cover[index] = cover_array.slice_of(&game.cover_url);
+                    }
+                }
+            } else if assign_placeholder_covers {
+                // Sem conta conectada não há vínculo entre título e arte; a
+                // distribuição circular existe para a grade ter o que mostrar.
+                let resident = cover_array.resident_count();
+                if resident > 0 {
+                    for game in 0..lib.len() {
+                        lib.cover[game] = (game % resident) as i32;
+                    }
+                }
+            }
+        }
 
         cmd_list.ResourceBarrier(&[barrier(
             &targets[index],
@@ -1876,7 +1782,7 @@ fn report(values: &mut Vec<f64>) -> (f64, f64, f64) {
     )
 }
 
-unsafe fn create_upload_buffer(
+pub unsafe fn create_upload_buffer(
     device: &ID3D12Device,
     bytes: u64,
 ) -> windows::core::Result<ID3D12Resource> {
@@ -1996,7 +1902,7 @@ fn write_bmp(
     std::fs::File::create(path)?.write_all(&out)
 }
 
-unsafe fn barrier(
+pub unsafe fn barrier(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
