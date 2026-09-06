@@ -2539,6 +2539,13 @@ fn apply_input(
                 ui.source_submit = Some(std::mem::take(&mut ui.source_draft));
             }
             ui.keyboard = None;
+            /* O FOCO VOLTA PARA A GRADE JUNTO COM O TECLADO.
+             *
+             * Sem esta linha o foco ficava em `Search` depois de fechar, e o
+             * bloco logo abaixo — que existe para quem digita no campo — comia
+             * toda a navegação. O resultado era o controle morto depois de usar
+             * a busca uma vez, sem nada na tela explicando por quê. */
+            ui.focus = Focus::Grid;
         }
         return;
     }
@@ -2551,25 +2558,18 @@ fn apply_input(
         ui.focus = Focus::Search;
     }
 
-    if ui.focus == Focus::Search {
-        if !pending.typed.is_empty() {
-            ui.query.push_str(&pending.typed);
-        }
-        for _ in 0..pending.backspace {
-            ui.query.pop();
-        }
-        if pending.accept || pending.down > 0 {
-            ui.focus = Focus::Grid;
-        }
-        if pending.back {
-            if ui.query.is_empty() {
-                ui.focus = Focus::Grid;
-            } else {
-                ui.query.clear();
-            }
-        }
-        return;
-    }
+    /* AQUI HAVIA UM SEGUNDO TRATADOR DE BUSCA, e ele foi removido.
+     *
+     * Ele existia de quando focar o campo era a única forma de digitar. Agora
+     * quem digita é o teclado da tela, que trata tudo e sai antes — então este
+     * bloco só podia ser alcançado num estado que não devia existir: foco em
+     * `Search` sem teclado aberto. E quando era alcançado, ele engolia a
+     * navegação inteira e não devolvia.
+     *
+     * Dois caminhos para a mesma coisa, um deles inalcançável no uso normal, é
+     * como um estado ruim vira defeito: ninguém testa o caminho morto até ele
+     * prender alguém dentro.
+     */
 
     if pending.back {
         // Esc fecha o que estiver na frente antes de fechar o programa. Sair
@@ -2616,17 +2616,32 @@ fn apply_input(
     for _ in 0..pending.left {
         ui.selected = ui.selected.saturating_sub(1);
     }
+    /* DESCER PARA A ÚLTIMA LINHA INCOMPLETA, e este era o travamento.
+     *
+     * A regra antiga era "só desce se existir um item uma linha inteira
+     * abaixo". Com cinquenta e um jogos em oito colunas, a última linha tem
+     * três: quem estivesse na quarta coluna para baixo simplesmente PARAVA de
+     * descer, com a última linha visível na tela e inalcançável. E parava em
+     * silêncio, que é o pior jeito de um controle não responder.
+     *
+     * Descer agora vai para o item mais próximo abaixo, e quando não há um
+     * exatamente abaixo, vai para o último. É o que qualquer grade faz. */
     for _ in 0..pending.down {
-        if ui.selected + columns < count {
-            ui.selected += columns;
-        }
+        ui.selected = grid_down(ui.selected, columns, count);
     }
+
+    /* SUBIR NÃO SAI DA GRADE. Antes, subir na primeira linha jogava o foco no
+     * cabeçalho — e não havia nada que trouxesse ele de volta, então a partir
+     * dali a marca de foco ficava presa lá em cima enquanto a grade continuava
+     * andando por baixo. Duas coisas com foco ao mesmo tempo e nenhuma delas
+     * certa.
+     *
+     * Com um controle não se anda para dentro do cabeçalho: cada coisa dele tem
+     * botão próprio — `Y` busca, `MENU` abre as opções, os ombros trocam de
+     * aba. Subir na primeira linha não faz nada, e não fazer nada é a resposta
+     * honesta. */
     for _ in 0..pending.up {
-        if ui.selected >= columns {
-            ui.selected -= columns;
-        } else {
-            ui.focus = Focus::Modes(0);
-        }
+        ui.selected = grid_up(ui.selected, columns);
     }
 
     if pending.accept && !visible.is_empty() {
@@ -3399,5 +3414,92 @@ fn sample_achievement(index: usize, key: String) -> layout::AchievementRow {
         secret: index % 7 == 5,
         icon_url: key,
         icon: -1,
+    }
+}
+
+/// Uma casa para baixo na grade.
+///
+/// PARA O ITEM MAIS PRÓXIMO ABAIXO, e para o último quando não há um
+/// exatamente abaixo. A regra antiga era "só desce se existir um item uma linha
+/// inteira adiante", e com uma última linha incompleta — que é o caso comum,
+/// porque o número de jogos raramente é múltiplo do número de colunas — as
+/// colunas da direita simplesmente paravam de descer, com a linha visível na
+/// tela e inalcançável.
+fn grid_down(selected: usize, columns: usize, count: usize) -> usize {
+    if columns == 0 || count == 0 {
+        return selected;
+    }
+    let last_row = (count - 1) / columns;
+    if selected / columns >= last_row {
+        return selected;
+    }
+    (selected + columns).min(count - 1)
+}
+
+/// Uma casa para cima. Na primeira linha não faz nada.
+///
+/// Não sair da grade é deliberado: com um controle não se anda para dentro do
+/// cabeçalho, porque cada coisa dele tem botão próprio.
+fn grid_up(selected: usize, columns: usize) -> usize {
+    if columns == 0 || selected < columns {
+        return selected;
+    }
+    selected - columns
+}
+
+#[cfg(test)]
+mod navegacao {
+    use super::*;
+
+    /// O DEFEITO QUE O USUÁRIO ENCONTROU, num teste.
+    ///
+    /// Cinquenta e um jogos em oito colunas: a última linha tem três. Quem
+    /// estivesse da quarta coluna em diante travava — e travava calado.
+    #[test]
+    fn descer_alcanca_a_ultima_linha_incompleta() {
+        let (columns, count) = (8usize, 51usize);
+        // Linha 5, coluna 5: 5*8+5 = 45. Abaixo dele existiria o 53, que não
+        // existe — mas a linha 6 existe, com 48, 49 e 50.
+        assert_eq!(grid_down(45, columns, count), 50, "tem que cair no ultimo");
+        assert_eq!(grid_down(40, columns, count), 48, "abaixo exato");
+        // Já na última linha, descer não faz nada.
+        assert_eq!(grid_down(50, columns, count), 50);
+        assert_eq!(grid_down(48, columns, count), 48);
+    }
+
+    /// Descendo do topo até o fim, tem que chegar — sem parar no meio.
+    #[test]
+    fn descer_repetido_chega_ao_fim() {
+        for count in [1usize, 7, 8, 9, 51, 64, 65] {
+            let columns = 8;
+            let mut at = 0usize;
+            for _ in 0..64 {
+                at = grid_down(at, columns, count);
+            }
+            let last_row_start = ((count - 1) / columns) * columns;
+            assert!(
+                at >= last_row_start,
+                "com {count} jogos parou em {at}, antes da ultima linha"
+            );
+        }
+    }
+
+    #[test]
+    fn subir_nao_sai_da_grade() {
+        assert_eq!(grid_up(3, 8), 3, "primeira linha nao sobe");
+        assert_eq!(grid_up(11, 8), 3);
+        assert_eq!(grid_up(0, 8), 0);
+    }
+
+    /// Descer e subir tem que voltar para onde estava, quando há linha acima.
+    #[test]
+    fn descer_e_subir_volta() {
+        let (columns, count) = (8usize, 51usize);
+        for at in [0usize, 5, 12, 30] {
+            let down = grid_down(at, columns, count);
+            if down != at {
+                assert_eq!(grid_up(down, columns), at, "ida e volta de {at}");
+            }
+        }
     }
 }
