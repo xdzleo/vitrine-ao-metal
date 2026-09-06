@@ -383,3 +383,80 @@ aplicativo, o que contradiz "sem dependência de terceiros", e o ganho dele
 aparece em carga de gigabytes com descompressão na placa. Aqui os blocos já
 estão em BC7 no disco e são lidos uma vez na abertura. Entra quando a biblioteca
 de capas passar de alguns gigabytes, não antes.
+
+## Catálogo: fontes no mesmo formato do Hydra
+
+O formato não foi inventado aqui. Foi lido do tipo do Hydra, para que qualquer
+endereço de fonte que já funcione lá funcione aqui sem conversão:
+
+```json
+{ "name": "...", "downloads": [
+    { "title": "...", "uris": ["..."], "uploadDate": "...", "fileSize": "..." } ] }
+```
+
+**A interpretação é tolerante de propósito.** Campo ausente vira vazio em vez de
+erro. As fontes são publicadas por pessoas diferentes e nem todas preenchem
+tudo; recusar a lista inteira por um campo faltando em um título perderia
+milhares de entradas boas por uma ruim. O que é descartado é só o que não dá
+para usar: entrada sem título ou sem endereço de download.
+
+**A lista de fontes é um arquivo de texto**, um endereço por linha, que a pessoa
+pode abrir no bloco de notas. Linha vazia e linha começando com `#` são
+ignoradas, então dá para comentar e desligar uma fonte sem apagá-la. Um formato
+binário seria mais arrumado e transformaria "adicionar uma fonte" num problema
+que só o programa aberto resolve.
+
+**O JSON cru é guardado, não a estrutura interpretada.** Isso permite mudar a
+interpretação depois sem rebaixar nada, e torna o arquivo inspecionável por
+qualquer um.
+
+**Os títulos de catálogo entram ao lado dos instalados, não no lugar.** Fonte
+própria, aba própria. Misturá-los sem distinção faria "sua biblioteca" mentir.
+
+As fontes se administram em `F4`, nas configurações: `F6` cadastra o endereço
+que estiver na área de transferência, `F7` rebaixa tudo, `F8` abre o arquivo da
+lista. Digitar endereço com controle é sofrimento; copiar do navegador e apertar
+uma tecla é o caminho mais curto entre ter o endereço e a fonte estar
+cadastrada.
+
+## Abertura: 195 ms, e onde cada milissegundo está
+
+Medido do instante em que o Windows criou o processo até o primeiro quadro
+entregue. A origem é o relógio de criação do processo, e não um cronômetro
+iniciado no começo do programa: quando a primeira linha nossa roda, o carregador
+já mapeou o executável e inicializou todas as bibliotecas.
+
+| Etapa | Antes | Depois |
+| --- | --- | --- |
+| Carregador do Windows | 6,7 ms | 6,0 ms |
+| Atlas de fontes | 37,0 ms | **0,0 ms** (em paralelo) |
+| Adaptador e dispositivo | 127,4 ms | 145,0 ms |
+| Cadeia, alvos e capas | 33,0 ms | 29,0 ms |
+| Compilar os shaders | 8,4 ms | **0,0 ms** (guardado) |
+| Pipeline e comandos | 2,1 ms | 1,5 ms |
+| Primeiro quadro | 13,6 ms | 14,0 ms |
+| **Total** | **229 ms** | **195 ms** |
+
+**Sub-milissegundo é fisicamente impossível no Windows**, e o motivo está na
+tabela. Criar o processo custa seis milissegundos, e inicializar o driver de
+vídeo custa cento e quarenta e cinco. Esses cento e quarenta e cinco são código
+da NVIDIA carregando e ligando o adaptador; nenhuma escolha de arquitetura nossa
+os alcança. Somados, são setenta e sete por cento da abertura e não estão sob
+nosso controle.
+
+Os trinta e quatro milissegundos que ERAM nossos foram cortados:
+
+- **O atlas de fontes agora roda em paralelo com o driver.** Rasterizar as
+  fontes é GDI puro e não depende do DirectX; inicializar o driver não depende
+  das fontes. Fazer os dois em sequência somava dois números que podiam se
+  sobrepor. A espera pelo atlas caiu para zero.
+- **O bytecode dos shaders é guardado em disco**, com a chave derivada do
+  código-fonte deles. Mudar uma linha do shader invalida a cópia sozinho; uma
+  chave por versão do programa deixaria a pessoa com o shader velho depois de
+  uma edição.
+
+**Sobre DirectStorage:** continua fora, e a razão não mudou. Ele exige uma
+biblioteca redistribuível junto do aplicativo, e o ganho dele aparece em carga
+de gigabytes com descompressão na placa. Aqui os blocos já estão em BC7 no disco
+e a leitura deles nem aparece na tabela acima. Entra quando a biblioteca de
+capas passar de alguns gigabytes.

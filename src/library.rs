@@ -20,6 +20,9 @@ pub enum Source {
     Xbox,
     Steam,
     Local,
+    /// Titulo de uma fonte de catalogo: ainda nao esta instalado, esta
+    /// disponivel para baixar.
+    Catalogue,
 }
 
 impl Source {
@@ -28,6 +31,7 @@ impl Source {
             Source::Xbox => "Xbox",
             Source::Steam => "Steam",
             Source::Local => "Local",
+            Source::Catalogue => "Catalogo",
         }
     }
 }
@@ -150,8 +154,14 @@ impl Library {
         order
     }
 
-    /// Índices que sobrevivem ao texto da busca e ao modo atual.
-    pub fn filtered(&self, order: &[u32], query: &str, mode: Mode) -> Vec<u32> {
+    /// Índices que sobrevivem ao texto da busca, ao modo e à fonte escolhida.
+    pub fn filtered(
+        &self,
+        order: &[u32],
+        query: &str,
+        mode: Mode,
+        source: Option<Source>,
+    ) -> Vec<u32> {
         let needle = query.trim().to_ascii_lowercase();
         order
             .iter()
@@ -165,7 +175,9 @@ impl Library {
                 };
                 let by_text = needle.is_empty()
                     || self.title(i).to_ascii_lowercase().contains(&needle);
-                by_mode && by_text
+                // `None` quer dizer "todas as fontes", que é a aba padrão.
+                let by_source = source.is_none_or(|wanted| self.source[i] == wanted);
+                by_mode && by_text && by_source
             })
             .collect()
     }

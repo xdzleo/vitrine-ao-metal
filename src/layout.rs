@@ -238,7 +238,25 @@ pub enum Focus {
     Grid,
 }
 
+/// Qual tela está na frente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Library,
+    /// Onde as fontes de catálogo se administram.
+    Settings,
+}
+
+/// Uma fonte cadastrada, como as configurações a mostram.
+#[derive(Clone, Debug, Default)]
+pub struct SourceRow {
+    pub url: String,
+    pub name: String,
+    pub titles: usize,
+    pub cached: bool,
+}
+
 pub struct UiState {
+    pub screen: Screen,
     pub mode: Mode,
     pub query: String,
     pub source_filter: usize,
@@ -249,11 +267,19 @@ pub struct UiState {
     pub gamertag: Option<String>,
     pub connecting: bool,
     pub status: String,
+    /// As fontes de catálogo cadastradas.
+    pub sources: Vec<SourceRow>,
+    /// Uma linha do que aconteceu por último no catálogo.
+    pub catalogue_status: String,
+    pub catalogue_working: bool,
+    /// Onde o arquivo da lista de fontes está, para a tela poder dizer.
+    pub sources_path: String,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            screen: Screen::Library,
             mode: Mode::All,
             query: String::new(),
             source_filter: 0,
@@ -263,6 +289,10 @@ impl Default for UiState {
             gamertag: None,
             connecting: false,
             status: String::new(),
+            sources: Vec::new(),
+            catalogue_status: String::new(),
+            catalogue_working: false,
+            sources_path: String::new(),
         }
     }
 }
@@ -361,7 +391,257 @@ pub fn build<'a>(
         scrollbar(&mut list, theme, &grid, ui.scroll, width, side);
     }
 
+    /* As configurações desenham POR CIMA da biblioteca, não no lugar dela.
+     *
+     * É o que o Omakade faz, e o motivo é bom: a pessoa continua vendo onde
+     * estava, e fechar a sobreposição não custa remontar a tela de trás. Como
+     * tudo aqui é uma lista plana desenhada em ordem, "por cima" é literalmente
+     * "depois" — não há camada nem alvo intermediário. */
+    if ui.screen == Screen::Settings {
+        settings(&mut list, theme, atlas, fonts, ui, width, height);
+    }
+
     Some(list)
+}
+
+/* ------------------------------------------------------------------ */
+/* Configurações                                                      */
+/* ------------------------------------------------------------------ */
+
+/// A tela onde as fontes de catálogo se administram.
+fn settings(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    width: f32,
+    height: f32,
+) {
+    // Véu escuro sobre a biblioteca. Sem ele, o texto do painel disputaria
+    // atenção com as capas coloridas que continuam atrás.
+    list.rect(0.0, 0.0, width, height, alpha(theme.darker_background, 0.78), 0.0);
+
+    let panel_w = (width * 0.62).min(1100.0).max(640.0);
+
+    /* A altura acompanha o conteúdo em vez de ser uma fração da tela.
+     *
+     * Uma altura fixa deixa o painel quase vazio com uma fonte cadastrada e
+     * apertado com dez. Somar o que de fato será desenhado é pouca conta e
+     * resolve os dois casos — e é o que mantém as ações sempre logo abaixo da
+     * lista, em vez de a meia tela de distância dela. */
+    let pad = 28.0;
+    let row_h = 52.0;
+    let rows = ui.sources.len().max(1);
+    let max_rows = (((height * 0.8) - 320.0) / (row_h + 8.0)).floor().max(1.0) as usize;
+    let shown_rows = rows.min(max_rows);
+
+    let title_font = atlas.font(fonts.brand);
+    let heading_font = atlas.font(fonts.tiny);
+    let body_font = atlas.font(fonts.sub);
+    let url_font = atlas.font(fonts.micro);
+
+    let content_h = title_font.line_height
+        + 22.0
+        + heading_font.line_height
+        + 4.0
+        + body_font.line_height
+        + 16.0
+        + shown_rows as f32 * (row_h + 8.0)
+        + 16.0
+        + url_font.line_height
+        + 4.0
+        + body_font.line_height
+        + 14.0
+        + m::BUTTON_H_COMPACT;
+
+    let panel_h = (content_h + pad * 2.0).min(height * 0.85);
+    let px = (width - panel_w) * 0.5;
+    let py = (height - panel_h) * 0.5;
+
+    list.bordered(
+        px,
+        py,
+        panel_w,
+        panel_h,
+        theme.background,
+        alpha(theme.foreground, 0.18),
+        1.0,
+        theme.corner_radius.max(8.0),
+    );
+
+    let mut y = py + pad;
+    let inner = panel_w - pad * 2.0;
+
+    let title = title_font;
+    list.tracked_text(
+        title,
+        px + pad,
+        y,
+        "CONFIGURACOES",
+        theme.bright_foreground,
+        1.5,
+    );
+    y += title.line_height + 22.0;
+
+    let heading = heading_font;
+    list.text(
+        heading,
+        px + pad,
+        y,
+        "FONTES DE CATALOGO",
+        theme.muted_text,
+    );
+    y += heading.line_height + 4.0;
+
+    let body = body_font;
+    list.text(
+        body,
+        px + pad,
+        y,
+        "Listas de titulos publicadas em JSON, no mesmo formato do Hydra.",
+        alpha(theme.foreground, 0.55),
+    );
+    y += body.line_height + 16.0;
+
+    /* A lista de fontes. Cada linha diz o nome, quantos títulos, e o endereço
+     * cortado — o endereço inteiro raramente cabe e raramente importa. */
+    let name_font = atlas.font(fonts.card);
+
+    if ui.sources.is_empty() {
+        list.bordered(
+            px + pad,
+            y,
+            inner,
+            row_h,
+            alpha(theme.foreground, 0.03),
+            alpha(theme.foreground, 0.10),
+            1.0,
+            theme.corner_radius.max(5.0),
+        );
+        list.text_centered_y(
+            body,
+            px + pad + 16.0,
+            y,
+            row_h,
+            "Nenhuma fonte cadastrada ainda.",
+            theme.muted_text,
+        );
+        y += row_h + 8.0;
+    } else {
+        // Um teto de linhas, para uma lista longa não escorrer para fora do
+        // painel. Rolagem aqui entra quando fizer falta.
+        for row in ui.sources.iter().take(shown_rows) {
+            list.bordered(
+                px + pad,
+                y,
+                inner,
+                row_h,
+                alpha(theme.foreground, 0.045),
+                alpha(theme.foreground, 0.12),
+                1.0,
+                theme.corner_radius.max(5.0),
+            );
+
+            let label = if row.cached {
+                if row.name.is_empty() {
+                    "(sem nome)".to_string()
+                } else {
+                    row.name.clone()
+                }
+            } else {
+                "ainda nao baixada".to_string()
+            };
+            list.text(
+                name_font,
+                px + pad + 14.0,
+                y + 9.0,
+                &name_font.elide(&label, inner * 0.6),
+                if row.cached {
+                    theme.foreground
+                } else {
+                    theme.yellow
+                },
+            );
+            list.text(
+                url_font,
+                px + pad + 14.0,
+                y + 9.0 + name_font.line_height + 2.0,
+                &url_font.elide(&row.url, inner - 150.0),
+                alpha(theme.foreground, 0.42),
+            );
+
+            if row.cached {
+                let count = format!("{} titulos", row.titles);
+                let tiny = atlas.font(fonts.tiny);
+                list.text_centered_y(
+                    tiny,
+                    px + pad + inner - 14.0 - tiny.measure(&count),
+                    y,
+                    row_h,
+                    &count,
+                    theme.muted_text,
+                );
+            }
+
+            y += row_h + 8.0;
+        }
+    }
+
+    // As ações ficam ancoradas no pé do painel, não logo abaixo da lista: com a
+    // lista crescendo, os botões pulariam de lugar a cada fonte cadastrada.
+    let actions_y = py + panel_h - pad - m::BUTTON_H_COMPACT;
+    let center = actions_y + m::BUTTON_H_COMPACT * 0.5;
+    let mut x = px + pad;
+
+    for (index, label) in [
+        "COLAR ENDERECO (F6)",
+        "ATUALIZAR TUDO (F7)",
+        "ABRIR A LISTA (F8)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        x += chip(
+            list, theme, atlas, fonts, x, center, label, false, false, index == 0,
+        ) + m::ORGANIZE_GAP;
+    }
+
+    // Estado e caminho do arquivo, acima das ações.
+    let status_y = actions_y - 14.0 - body.line_height;
+    if !ui.catalogue_status.is_empty() {
+        list.text(
+            body,
+            px + pad,
+            status_y,
+            &body.elide(&ui.catalogue_status, inner),
+            if ui.catalogue_working {
+                theme.accent
+            } else {
+                theme.muted_text
+            },
+        );
+    }
+
+    if !ui.sources_path.is_empty() {
+        list.text(
+            url_font,
+            px + pad,
+            status_y - url_font.line_height - 4.0,
+            &url_font.elide(&ui.sources_path, inner),
+            alpha(theme.foreground, 0.35),
+        );
+    }
+
+    let hint = atlas.font(fonts.micro);
+    let close = "ESC FECHA";
+    list.text(
+        hint,
+        px + panel_w - pad - hint.measure(close),
+        py + pad,
+        close,
+        alpha(theme.foreground, 0.42),
+    );
 }
 
 /* ------------------------------------------------------------------ */
@@ -628,7 +908,12 @@ fn chip(
 /* Faixa de fontes e faixa de organização                             */
 /* ------------------------------------------------------------------ */
 
-const SOURCES: [&str; 4] = ["ALL SOURCES", "XBOX", "STEAM", "LOCAL"];
+/// As abas de fonte, e o que cada uma filtra. `None` e "todas".
+pub const SOURCES: [(&str, Option<Source>); 3] = [
+    ("ALL SOURCES", None),
+    ("XBOX", Some(Source::Xbox)),
+    ("CATALOGO", Some(Source::Catalogue)),
+];
 
 #[allow(clippy::too_many_arguments)]
 fn source_row(
@@ -647,7 +932,7 @@ fn source_row(
     let center = y + h * 0.5;
 
     let mut x = side;
-    for (i, source) in SOURCES.iter().enumerate() {
+    for (i, (label, _)) in SOURCES.iter().enumerate() {
         let focused = ui.focus == Focus::Sources(i);
         x += chip(
             list,
@@ -656,7 +941,7 @@ fn source_row(
             fonts,
             x,
             center,
-            source,
+            label,
             ui.source_filter == i,
             focused,
             false,

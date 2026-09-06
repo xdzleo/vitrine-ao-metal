@@ -1,0 +1,544 @@
+//! Fontes de catálogo: listas de títulos publicadas como JSON.
+//!
+//! O FORMATO NÃO É INVENTADO AQUI. É o mesmo que o Hydra usa, lido do tipo dele
+//! e não de suposição, para que qualquer endereço de fonte que já funcione lá
+//! funcione aqui sem conversão:
+//!
+//! ```json
+//! { "name": "...", "downloads": [
+//!     { "title": "...", "uris": ["..."], "uploadDate": "...", "fileSize": "..." } ] }
+//! ```
+//!
+//! POR QUE GUARDAR O JSON CRU EM DISCO: uma fonte grande tem dezenas de
+//! milhares de títulos e alguns megabytes. Rebaixá-la a cada abertura seria
+//! esperar a rede para mostrar uma tela que já poderia estar pronta. O arquivo
+//! local é a resposta imediata; a rede é a atualização.
+//!
+//! POR QUE A LISTA DE FONTES É UM ARQUIVO DE TEXTO: um endereço por linha, que
+//! a pessoa pode abrir no bloco de notas e editar. Um formato binário ou um
+//! banco seria mais arrumado e transformaria "adicionar uma fonte" num problema
+//! que precisa do programa aberto para resolver.
+
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+/// Um título disponível numa fonte.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Download {
+    pub title: String,
+    /// Endereços de download. Podem ser magnético, torrent ou hospedagem
+    /// direta; o que fazer com cada um é decisão de quem baixa, não daqui.
+    pub uris: Vec<String>,
+    pub upload_date: Option<String>,
+    pub file_size: Option<String>,
+}
+
+/// Uma fonte inteira, como o arquivo dela descreve.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Source {
+    pub name: String,
+    pub downloads: Vec<Download>,
+}
+
+impl Source {
+    /// Interpreta o JSON de uma fonte.
+    ///
+    /// Tolerante de propósito: campos ausentes viram vazio em vez de erro. As
+    /// fontes são publicadas por pessoas diferentes e nem todas preenchem tudo;
+    /// recusar a lista inteira por causa de um campo faltando em um título
+    /// seria perder milhares de entradas boas por uma ruim.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|error| error.to_string())
+    }
+
+    /// Só os títulos que dá para baixar. Entrada sem endereço é ruído.
+    pub fn usable(&self) -> impl Iterator<Item = &Download> {
+        self.downloads
+            .iter()
+            .filter(|download| !download.title.is_empty() && !download.uris.is_empty())
+    }
+}
+
+/// Onde a lista de fontes e as cópias locais vivem.
+pub struct Catalogue {
+    root: PathBuf,
+}
+
+impl Catalogue {
+    pub fn open() -> Self {
+        let root = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Vitrine");
+        let _ = std::fs::create_dir_all(root.join("fontes"));
+        Self { root }
+    }
+
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// O arquivo com um endereço de fonte por linha.
+    pub fn list_path(&self) -> PathBuf {
+        self.root.join("fontes.txt")
+    }
+
+    /// Os endereços cadastrados.
+    ///
+    /// Linha vazia e linha começando com `#` são ignoradas, para a pessoa poder
+    /// comentar e desligar uma fonte sem apagá-la.
+    pub fn urls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.list_path())
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Acrescenta um endereço, se ele ainda não estiver lá.
+    ///
+    /// Devolve `false` quando já existia — o chamador usa isso para dizer
+    /// "essa fonte já está aqui" em vez de fingir que fez alguma coisa.
+    pub fn add_url(&self, url: &str) -> std::io::Result<bool> {
+        let url = url.trim();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Ok(false);
+        }
+        if self.urls().iter().any(|existing| existing == url) {
+            return Ok(false);
+        }
+
+        let mut list = std::fs::read_to_string(self.list_path()).unwrap_or_default();
+        if !list.is_empty() && !list.ends_with('\n') {
+            list.push('\n');
+        }
+        list.push_str(url);
+        list.push('\n');
+        std::fs::write(self.list_path(), list)?;
+        Ok(true)
+    }
+
+    fn cache_path(&self, url: &str) -> PathBuf {
+        self.root
+            .join("fontes")
+            .join(format!("{}.json", crate::covers::Cache::file_name(url)))
+    }
+
+    /// A cópia local de uma fonte, se existir.
+    pub fn cached(&self, url: &str) -> Option<Source> {
+        let bytes = std::fs::read(self.cache_path(url)).ok()?;
+        Source::parse(&bytes).ok()
+    }
+
+    /// Guarda o JSON cru, não a estrutura interpretada.
+    ///
+    /// Guardar o cru é o que permite mudar a interpretação depois sem precisar
+    /// rebaixar tudo — e é o que torna o arquivo inspecionável por qualquer um.
+    /// A gravação é em nome temporário e renomeada, porque renomear é atômico e
+    /// escrever não é.
+    pub fn store(&self, url: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let path = self.cache_path(url);
+        let temporary = path.with_extension("parcial");
+        std::fs::write(&temporary, bytes)?;
+        std::fs::rename(&temporary, &path)
+    }
+
+    /// Todas as fontes já baixadas, na ordem da lista.
+    pub fn all_cached(&self) -> Vec<Source> {
+        self.urls()
+            .iter()
+            .filter_map(|url| self.cached(url))
+            .collect()
+    }
+}
+
+/// O endereço que estiver na área de transferência, se for um.
+///
+/// POR QUE ISTO EXISTE: digitar um endereço de fonte com controle é sofrimento.
+/// A pessoa copia do navegador e aperta uma tecla. É o caminho mais curto entre
+/// ter o endereço e a fonte estar cadastrada, e não depende do teclado na tela,
+/// que ainda não existe.
+pub fn clipboard_url() -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+
+        let text = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+            let pointer = GlobalLock(windows::Win32::Foundation::HGLOBAL(handle.0 as *mut _))
+                as *const u16;
+            if pointer.is_null() {
+                return None;
+            }
+
+            // A área de transferência entrega texto terminado em zero; o
+            // comprimento não vem junto.
+            let mut length = 0usize;
+            while *pointer.add(length) != 0 && length < 8192 {
+                length += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length));
+
+            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(handle.0 as *mut _));
+            Some(text)
+        })();
+
+        let _ = CloseClipboard();
+
+        let text = text?.trim().to_string();
+        (text.starts_with("http://") || text.starts_with("https://")).then_some(text)
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Serviço                                                            */
+/* ------------------------------------------------------------------ */
+
+/// Um título do catálogo, já reduzido ao que a tela mostra.
+#[derive(Clone, Debug, Default)]
+pub struct Entry {
+    pub title: String,
+    pub source_name: String,
+    pub file_size: String,
+}
+
+/// Uma linha da lista de fontes, como as configuracoes mostram.
+#[derive(Clone, Debug, Default)]
+pub struct Row {
+    pub url: String,
+    pub name: String,
+    pub titles: usize,
+    /// Falso quando o endereco esta cadastrado mas a copia local nao existe —
+    /// nunca baixou, ou o download falhou.
+    pub cached: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub working: bool,
+    pub status: String,
+    pub rows: Vec<Row>,
+    pub titles: Vec<Entry>,
+}
+
+pub enum Command {
+    /// Cadastra um endereço e baixa a fonte dele.
+    Add(String),
+    /// Rebaixa tudo o que está cadastrado.
+    RefreshAll,
+    /// Só lê o que já está em disco. É o que roda na abertura.
+    LoadCached,
+}
+
+struct Shared {
+    version: std::sync::atomic::AtomicU64,
+    snapshot: std::sync::Mutex<Snapshot>,
+}
+
+impl Shared {
+    fn publish(&self, mutate: impl FnOnce(&mut Snapshot)) {
+        {
+            let mut guard = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mutate(&mut guard);
+        }
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A thread que fala com a rede pelo catálogo.
+///
+/// Separada da do Xbox de propósito: baixar uma fonte de vários megabytes não
+/// pode atrasar a varredura de conquistas, e nenhuma das duas pode encostar no
+/// laço de desenho.
+pub struct Service {
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    shared: std::sync::Arc<Shared>,
+}
+
+impl Service {
+    pub fn start() -> Self {
+        let (commands, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let shared = std::sync::Arc::new(Shared {
+            version: std::sync::atomic::AtomicU64::new(0),
+            snapshot: std::sync::Mutex::new(Snapshot::default()),
+        });
+
+        let worker = shared.clone();
+        std::thread::Builder::new()
+            .name("vitrine-fontes".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+
+                runtime.block_on(async move {
+                    let catalogue = Catalogue::open();
+                    while let Some(command) = inbox.recv().await {
+                        match command {
+                            Command::LoadCached => publish_cached(&worker, &catalogue),
+                            Command::Add(url) => {
+                                match catalogue.add_url(&url) {
+                                    Ok(true) => {
+                                        worker.publish(|s| {
+                                            s.status = "fonte cadastrada".into()
+                                        });
+                                        fetch_one(&worker, &catalogue, &url).await;
+                                        publish_cached(&worker, &catalogue);
+                                    }
+                                    Ok(false) => worker.publish(|s| {
+                                        s.status = "essa fonte ja esta cadastrada".into()
+                                    }),
+                                    Err(error) => worker.publish(move |s| {
+                                        s.status = format!("nao gravei a lista: {error}")
+                                    }),
+                                }
+                            }
+                            Command::RefreshAll => {
+                                for url in catalogue.urls() {
+                                    fetch_one(&worker, &catalogue, &url).await;
+                                }
+                                publish_cached(&worker, &catalogue);
+                            }
+                        }
+                    }
+                });
+            })
+            .expect("não consegui criar a thread de fontes");
+
+        Self { commands, shared }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    pub fn poll(&self, seen: &mut u64) -> Option<Snapshot> {
+        let current = self
+            .shared
+            .version
+            .load(std::sync::atomic::Ordering::Acquire);
+        if current == *seen {
+            return None;
+        }
+        *seen = current;
+        Some(
+            self.shared
+                .snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+    }
+}
+
+async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: &str) {
+    shared.publish(|s| {
+        s.working = true;
+        s.status = "baixando a fonte".into();
+    });
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return,
+    };
+
+    let result = async {
+        let response = client.get(url).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        Some(response.bytes().await.ok()?.to_vec())
+    }
+    .await;
+
+    match result {
+        Some(bytes) => {
+            /* Interpretar ANTES de guardar. Gravar um arquivo que depois não
+             * abre trocaria uma falha visível agora por uma falha silenciosa
+             * na próxima abertura. */
+            match Source::parse(&bytes) {
+                Ok(source) => {
+                    let count = source.usable().count();
+                    let name = source.name.clone();
+                    if let Err(error) = catalogue.store(url, &bytes) {
+                        shared.publish(move |s| s.status = format!("nao gravei: {error}"));
+                    } else {
+                        shared.publish(move |s| {
+                            s.status = format!("{name}: {count} titulos")
+                        });
+                    }
+                }
+                Err(error) => shared.publish(move |s| {
+                    s.status = format!("a fonte nao e um JSON valido: {error}")
+                }),
+            }
+        }
+        None => shared.publish(|s| s.status = "nao consegui baixar a fonte".into()),
+    }
+
+    shared.publish(|s| s.working = false);
+}
+
+fn publish_cached(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue) {
+    /* Uma linha por endereço cadastrado, INCLUSIVE os que nunca baixaram. A
+     * pessoa precisa ver que a fonte está lá e não veio; sem essa linha, a
+     * única pista de um download que falhou seria a ausência de títulos, e
+     * ausência não distingue "falhou" de "essa fonte é pequena". */
+    let rows: Vec<Row> = catalogue
+        .urls()
+        .into_iter()
+        .map(|url| match catalogue.cached(&url) {
+            Some(source) => Row {
+                name: source.name.clone(),
+                titles: source.usable().count(),
+                cached: true,
+                url,
+            },
+            None => Row {
+                name: String::new(),
+                titles: 0,
+                cached: false,
+                url,
+            },
+        })
+        .collect();
+
+    let sources = catalogue.all_cached();
+
+    let mut titles: Vec<Entry> = Vec::new();
+    for source in &sources {
+        for download in source.usable() {
+            titles.push(Entry {
+                title: download.title.clone(),
+                source_name: source.name.clone(),
+                file_size: download.file_size.clone().unwrap_or_default(),
+            });
+        }
+    }
+
+    /* O mesmo jogo aparece em várias fontes, e às vezes várias vezes na mesma.
+     * Sem isto a grade viraria uma lista de repetições. A primeira ocorrência
+     * vence, que é a da fonte que a pessoa cadastrou primeiro. */
+    titles.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    titles.dedup_by(|a, b| a.title.eq_ignore_ascii_case(&b.title));
+
+    let total = titles.len();
+    shared.publish(move |s| {
+        s.rows = rows;
+        s.titles = titles;
+        s.status = if total == 0 {
+            String::new()
+        } else {
+            format!("{total} no catalogo")
+        };
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXEMPLO: &str = r#"{
+        "name": "Fonte de teste",
+        "downloads": [
+            { "title": "Jogo Um", "uris": ["magnet:?xt=um"],
+              "uploadDate": "2026-01-02T03:04:05", "fileSize": "12 GB" },
+            { "title": "Jogo Dois", "uris": ["magnet:?xt=dois"] },
+            { "title": "Sem endereco", "uris": [] },
+            { "uris": ["magnet:?xt=sem-titulo"] }
+        ]
+    }"#;
+
+    #[test]
+    fn le_o_formato_do_hydra() {
+        let source = Source::parse(EXEMPLO.as_bytes()).unwrap();
+        assert_eq!(source.name, "Fonte de teste");
+        assert_eq!(source.downloads.len(), 4);
+        assert_eq!(source.downloads[0].file_size.as_deref(), Some("12 GB"));
+    }
+
+    #[test]
+    fn campo_faltando_nao_derruba_a_lista_inteira() {
+        // "Jogo Dois" nao tem data nem tamanho, e mesmo assim tem que entrar:
+        // as fontes sao publicadas por pessoas diferentes e nem todas preenchem
+        // tudo.
+        let source = Source::parse(EXEMPLO.as_bytes()).unwrap();
+        assert_eq!(source.downloads[1].title, "Jogo Dois");
+        assert!(source.downloads[1].upload_date.is_none());
+    }
+
+    #[test]
+    fn descarta_entrada_sem_titulo_ou_sem_endereco() {
+        let source = Source::parse(EXEMPLO.as_bytes()).unwrap();
+        let usable: Vec<&str> = source.usable().map(|d| d.title.as_str()).collect();
+        assert_eq!(usable, vec!["Jogo Um", "Jogo Dois"]);
+    }
+
+    #[test]
+    fn json_invalido_devolve_erro_e_nao_entra_em_panico() {
+        assert!(Source::parse(b"{ isto nao e json").is_err());
+        assert!(Source::parse(b"").is_err());
+    }
+
+    #[test]
+    fn lista_de_fontes_ignora_comentario_e_linha_vazia() {
+        let dir = std::env::temp_dir().join("vitrine-teste-fontes");
+        let _ = std::fs::create_dir_all(dir.join("fontes"));
+        let catalogue = Catalogue { root: dir.clone() };
+
+        std::fs::write(
+            catalogue.list_path(),
+            "https://um.exemplo/fonte.json\n\n# desligada por enquanto\n#https://dois.exemplo/f.json\nhttps://tres.exemplo/f.json\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            catalogue.urls(),
+            vec![
+                "https://um.exemplo/fonte.json".to_string(),
+                "https://tres.exemplo/f.json".to_string()
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nao_cadastra_duas_vezes_nem_aceita_o_que_nao_e_endereco() {
+        let dir = std::env::temp_dir().join("vitrine-teste-fontes-2");
+        let _ = std::fs::create_dir_all(dir.join("fontes"));
+        let catalogue = Catalogue { root: dir.clone() };
+
+        assert!(catalogue.add_url("https://exemplo/fonte.json").unwrap());
+        assert!(!catalogue.add_url("https://exemplo/fonte.json").unwrap());
+        assert!(!catalogue.add_url("isto nao e um endereco").unwrap());
+        assert_eq!(catalogue.urls().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

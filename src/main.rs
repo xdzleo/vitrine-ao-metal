@@ -24,6 +24,7 @@ mod input;
 mod layout;
 mod library;
 mod reflex;
+mod sources;
 mod text;
 mod theme;
 mod xbox;
@@ -78,6 +79,10 @@ struct Pending {
     typed: String,
     backspace: u32,
     toggle_search: bool,
+    settings: bool,
+    paste_source: bool,
+    refresh_sources: bool,
+    open_sources: bool,
     connect: bool,
 }
 
@@ -211,6 +216,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     VK_ESCAPE => p.back = true,
                     VK_BACK => p.backspace += 1,
                     VK_F2 => p.toggle_search = true,
+                    VK_F4 => p.settings = true,
+                    VK_F6 => p.paste_source = true,
+                    VK_F7 => p.refresh_sources = true,
+                    VK_F8 => p.open_sources = true,
                     VK_F5 => p.connect = true,
                     _ => {}
                 }
@@ -246,7 +255,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     }
 }
 
+/// Compila um shader, ou lê o resultado já compilado do disco.
+///
+/// POR QUE GUARDAR: compilar os dois shaders custa oito milissegundos em toda
+/// abertura, e o resultado é sempre o mesmo enquanto o código-fonte deles não
+/// muda. Oito milissegundos não é muito, mas é quatro por cento da abertura
+/// inteira, e o custo de evitá-lo é uma leitura de arquivo.
+///
+/// POR QUE NÃO COMPILAR NA HORA DE CONSTRUIR O PROGRAMA: precisaria do
+/// compilador de shader do SDK do Windows instalado na máquina de quem compila.
+/// Guardar o resultado da primeira execução dá o mesmo ganho a partir da
+/// segunda e não exige ferramenta nenhuma.
+///
+/// A CHAVE É O CÓDIGO-FONTE, não a versão do programa: mudar uma linha do
+/// shader invalida a cópia sozinho. Uma chave por versão deixaria a pessoa com
+/// o shader velho depois de uma edição, e o sintoma seria a tela desenhando
+/// errado sem nada ter mudado.
 fn compile(entry: &str, target: &str) -> Vec<u8> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in SHADER.bytes().chain(entry.bytes()).chain(target.bytes()) {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    let cached = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|root| root.join("Vitrine").join(format!("shader-{hash:016x}.bin")));
+
+    if let Some(path) = cached.as_ref() {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return bytes;
+            }
+        }
+    }
+
+    let bytes = compile_now(entry, target);
+
+    if let Some(path) = cached.as_ref() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Nome temporário e renomeação: renomear é atômico, escrever não é, e
+        // um arquivo pela metade seria lido como bytecode válido.
+        let temporary = path.with_extension("parcial");
+        if std::fs::write(&temporary, &bytes).is_ok() {
+            let _ = std::fs::rename(&temporary, path);
+        }
+    }
+
+    bytes
+}
+
+fn compile_now(entry: &str, target: &str) -> Vec<u8> {
     unsafe {
         let mut blob = None;
         let mut errors = None;
@@ -279,6 +340,46 @@ fn compile(entry: &str, target: &str) -> Vec<u8> {
     }
 }
 
+/// Há quanto tempo este processo existe, em milissegundos.
+///
+/// POR QUE NÃO UM CRONÔMETRO INICIADO NO `main`: quando a primeira linha de
+/// código nossa roda, o Windows já criou o processo, mapeou o executável,
+/// carregou e inicializou todas as bibliotecas de que ele depende. Um
+/// cronômetro que começa aqui mede a parte fácil e esconde a cara. O sistema
+/// guarda o instante da criação do processo, e é dele que a conta tem que
+/// partir para significar "quanto tempo desde que a pessoa mandou abrir".
+fn since_process_start_ms() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    unsafe {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+        .is_err()
+        {
+            return 0.0;
+        }
+
+        let now = windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime();
+
+        let to_u64 = |time: FILETIME| {
+            ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
+        };
+        // O relógio de arquivo conta em unidades de 100 nanossegundos.
+        (to_u64(now).saturating_sub(to_u64(created))) as f64 / 10_000.0
+    }
+}
+
 fn main() -> windows::core::Result<()> {
     unsafe { run() }
 }
@@ -290,11 +391,15 @@ unsafe fn run() -> windows::core::Result<()> {
      * tamanho do monitor, então abrir para "dar uma olhada" toma a máquina. */
     let mut frame_limit: Option<u64> = None;
     let mut shot: Option<String> = None;
+    // Abrir direto nas configuracoes. Serve para quem so quer cadastrar uma
+    // fonte, e para conferir a tela sem depender de apertar tecla.
+    let mut open_settings = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--shot" => shot = args.next(),
+            "--settings" => open_settings = true,
             "--input-probe" => {
                 let seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
                 probe_input(seconds);
@@ -310,12 +415,26 @@ unsafe fn run() -> windows::core::Result<()> {
                 bench_covers(&dir);
                 return Ok(());
             }
+            "--add-source" => {
+                /* Cadastra uma fonte pela linha de comando, e opcionalmente já
+                 * instala uma cópia local a partir de um arquivo.
+                 *
+                 * Serve para quem tem a fonte em disco e para conferir a tela
+                 * sem depender da rede — mas é feature de verdade, não muleta
+                 * de teste: fonte publicada em arquivo é caso comum. */
+                let url = args.next().unwrap_or_default();
+                let file = args.next();
+                add_source(&url, file.as_deref());
+                return Ok(());
+            }
             other => eprintln!("argumento ignorado: {other}"),
         }
     }
     if shot.is_some() && frame_limit.is_none() {
         frame_limit = Some(2);
     }
+
+    let boot_entry = since_process_start_ms();
 
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -355,10 +474,21 @@ unsafe fn run() -> windows::core::Result<()> {
         None,
     )?;
 
-    /* ---------------- fontes ---------------- */
+    /* ---------------- fontes, em paralelo com o driver ----------------
+     *
+     * Rasterizar as fontes custa quase quarenta milissegundos e não depende de
+     * nada do DirectX: é GDI puro. Inicializar o driver de vídeo custa cento e
+     * trinta e não depende das fontes. Fazer os dois em sequência é somar dois
+     * números que podiam se sobrepor.
+     *
+     * A thread é solta aqui e recolhida logo depois do dispositivo existir.
+     * Como a espera do driver é três vezes maior, o atlas está pronto quando
+     * chega a hora — e os quarenta milissegundos somem da abertura. */
     let atlas_start = Instant::now();
-    let (atlas, fonts) = build_atlas(width as f32)?;
-    let atlas_ms = atlas_start.elapsed().as_secs_f64() * 1000.0;
+    let atlas_thread = std::thread::Builder::new()
+        .name("vitrine-atlas".into())
+        .spawn(move || build_atlas(width as f32))
+        .expect("não consegui criar a thread do atlas");
 
     /* ---------------- dispositivo ---------------- */
     let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -381,6 +511,16 @@ unsafe fn run() -> windows::core::Result<()> {
             "indisponivel (sem placa NVIDIA ou driver antigo)"
         }
     );
+
+    let boot_d3d_device = since_process_start_ms();
+
+    // O atlas já deve estar pronto; se não estiver, esperar aqui ainda é menos
+    // do que ter feito os dois em sequência.
+    let (atlas, fonts) = atlas_thread
+        .join()
+        .expect("a thread do atlas caiu")?;
+    let atlas_ms = atlas_start.elapsed().as_secs_f64() * 1000.0;
+    let boot_atlas = since_process_start_ms();
 
     let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -601,6 +741,8 @@ unsafe fn run() -> windows::core::Result<()> {
         ),
     )?;
 
+    let boot_swapchain = since_process_start_ms();
+
     let vs = compile("vs", "vs_5_1");
     let ps = compile("ps", "ps_5_1");
 
@@ -665,6 +807,8 @@ unsafe fn run() -> windows::core::Result<()> {
         ..Default::default()
     };
     pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let boot_shaders = since_process_start_ms();
+
     let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso_desc)?;
 
     /* ---------------- buffers de instância ---------------- */
@@ -743,6 +887,8 @@ unsafe fn run() -> windows::core::Result<()> {
         bottom: height,
     };
 
+    let boot_device = since_process_start_ms();
+
     /* ---------------- estado ---------------- */
     let theme = Theme::omakade_dark();
     let mut lib = library::placeholder(PLACEHOLDER_GAMES);
@@ -758,7 +904,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let mut ui = UiState::default();
     let mut order = lib.sorted_by_title();
-    let mut visible = lib.filtered(&order, &ui.query, ui.mode);
+    let mut visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
 
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
     let events = input::EventQueue::new();
@@ -767,9 +913,23 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let service = xbox::Service::start();
     let mut xbox_version = 0u64;
+
+    /* O catálogo. A leitura do que já está em disco é pedida na abertura, então
+     * os títulos aparecem sem esperar rede nenhuma. */
+    let catalogue = sources::Catalogue::open();
+    let sources = sources::Service::start();
+    let mut sources_version = 0u64;
+    sources.send(sources::Command::LoadCached);
+    ui.sources_path = catalogue.list_path().to_string_lossy().to_string();
+    if open_settings {
+        ui.screen = layout::Screen::Settings;
+    }
     // O ultimo retrato da conta, guardado para reapontar as capas quando uma
     // fatia nova sobe sem que a biblioteca tenha mudado.
     let mut xbox_games: Option<Vec<xbox::Entry>> = None;
+    // Quantos titulos de catalogo ja entraram. Comparar o numero e o que evita
+    // remontar a biblioteca em todo retrato que so mudou o texto de estado.
+    let mut catalogue_titles = usize::MAX;
 
     let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
     let mut frame_intervals: Vec<f64> = Vec::with_capacity(4096);
@@ -884,10 +1044,112 @@ unsafe fn run() -> windows::core::Result<()> {
             service.send(xbox::Command::Connect);
         }
 
+        /* As configurações: abrir, fechar e as três ações sobre fontes.
+         *
+         * As ações só valem com a tela aberta. Um atalho que funcionasse com a
+         * biblioteca na frente cadastraria fonte sem a pessoa ver onde ela foi
+         * parar. */
+        if pending.settings {
+            ui.screen = if ui.screen == layout::Screen::Settings {
+                layout::Screen::Library
+            } else {
+                sources.send(sources::Command::LoadCached);
+                layout::Screen::Settings
+            };
+        }
+
+        if ui.screen == layout::Screen::Settings {
+            if pending.paste_source {
+                match sources::clipboard_url() {
+                    Some(url) => sources.send(sources::Command::Add(url)),
+                    None => {
+                        ui.catalogue_status =
+                            "nao ha endereco na area de transferencia".into()
+                    }
+                }
+            }
+            if pending.refresh_sources {
+                sources.send(sources::Command::RefreshAll);
+            }
+            if pending.open_sources {
+                // Abre no editor padrão do sistema. É a saída para quem quer
+                // colar várias fontes de uma vez ou comentar uma linha.
+                let path = catalogue.list_path();
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path);
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &path.to_string_lossy()])
+                    .spawn();
+            }
+        }
+
         // Rebuild só quando o filtro mudou de verdade.
         if pending.typed.len() > 0 || pending.backspace > 0 || pending.accept {
-            visible = lib.filtered(&order, &ui.query, ui.mode);
+            visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
             ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+        }
+
+        /* O catálogo mudou: refaz as linhas das configurações e recoloca os
+         * títulos disponíveis na biblioteca.
+         *
+         * Os títulos de catálogo NÃO substituem os instalados: entram ao lado,
+         * com fonte própria, e a aba de fonte separa os dois. Misturá-los sem
+         * distinção faria "sua biblioteca" mentir. */
+        if let Some(snapshot) = sources.poll(&mut sources_version) {
+            ui.catalogue_status = snapshot.status.clone();
+            ui.catalogue_working = snapshot.working;
+            ui.sources = snapshot
+                .rows
+                .iter()
+                .map(|row| layout::SourceRow {
+                    url: row.url.clone(),
+                    name: row.name.clone(),
+                    titles: row.titles,
+                    cached: row.cached,
+                })
+                .collect();
+
+            if catalogue_titles != snapshot.titles.len() {
+                catalogue_titles = snapshot.titles.len();
+
+                // Tira os do catálogo e recoloca; os instalados ficam.
+                let kept: Vec<(String, library::Source, u32, u64, u16, u16, i32)> = (0..lib.len())
+                    .filter(|&i| lib.source[i] != library::Source::Catalogue)
+                    .map(|i| {
+                        (
+                            lib.title(i).to_string(),
+                            lib.source[i],
+                            lib.minutes[i],
+                            lib.title_id[i],
+                            lib.unlocked[i],
+                            lib.total[i],
+                            lib.cover[i],
+                        )
+                    })
+                    .collect();
+
+                lib.clear();
+                for (title, source, minutes, title_id, unlocked, total, cover) in kept {
+                    let index = lib.push(&title, source, minutes, title_id);
+                    lib.unlocked[index] = unlocked;
+                    lib.total[index] = total;
+                    lib.cover[index] = cover;
+                }
+                for entry in &snapshot.titles {
+                    lib.push(&entry.title, library::Source::Catalogue, 0, 0);
+                }
+
+                order = lib.sorted_by_title();
+                visible = lib.filtered(
+                    &order,
+                    &ui.query,
+                    ui.mode,
+                    layout::SOURCES[ui.source_filter].1,
+                );
+                ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+            }
         }
 
         if let Some(snapshot) = service.poll(&mut xbox_version) {
@@ -927,7 +1189,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     };
                 }
                 order = lib.sorted_by_title();
-                visible = lib.filtered(&order, &ui.query, ui.mode);
+                visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
                 ui.selected = ui.selected.min(visible.len().saturating_sub(1));
                 xbox_games = Some(snapshot.games);
             }
@@ -1093,6 +1355,40 @@ unsafe fn run() -> windows::core::Result<()> {
          * varredura do painel, que não é nossa. */
         if let Some(at) = oldest_event {
             input_latencies.push(input::ticks_to_ms(input::qpc().saturating_sub(at)));
+        }
+
+        if frame == 0 {
+            /* A abertura, medida do instante em que o Windows criou o processo
+             * até o primeiro quadro entregue. Impressa uma vez, no primeiro
+             * quadro, porque é a única vez em que ela existe. */
+            let first_frame = since_process_start_ms();
+            println!("\n=== abertura ===");
+            println!("carregador do Windows       {boot_entry:.1} ms");
+            println!(
+                "  adaptador e dispositivo   {:.1} ms",
+                boot_d3d_device - boot_entry
+            );
+            println!(
+                "  esperar o atlas           {:.1} ms  (levou {atlas_ms:.1} ms, em paralelo)",
+                boot_atlas - boot_d3d_device
+            );
+            println!(
+                "  cadeia, alvos e capas     {:.1} ms",
+                boot_swapchain - boot_d3d_device
+            );
+            println!(
+                "  compilar os shaders       {:.1} ms",
+                boot_shaders - boot_swapchain
+            );
+            println!(
+                "  pipeline e comandos       {:.1} ms",
+                boot_device - boot_shaders
+            );
+            println!(
+                "primeiro quadro             {:.1} ms",
+                first_frame - boot_device
+            );
+            println!("TOTAL ate o primeiro pixel  {first_frame:.1} ms");
         }
 
         let now = Instant::now();
@@ -1267,7 +1563,14 @@ fn apply_input(
     }
 
     if pending.back {
-        *running = false;
+        // Esc fecha o que estiver na frente antes de fechar o programa. Sair
+        // direto de uma sobreposição aberta seria perder o trabalho de quem só
+        // queria voltar.
+        if ui.screen == layout::Screen::Settings {
+            ui.screen = layout::Screen::Library;
+        } else {
+            *running = false;
+        }
         return;
     }
 
@@ -1571,7 +1874,7 @@ fn bench_layout(iterations: usize) -> windows::core::Result<()> {
     let lib = library::placeholder(PLACEHOLDER_GAMES);
     let order = lib.sorted_by_title();
     let ui = UiState::default();
-    let visible = lib.filtered(&order, &ui.query, ui.mode);
+    let visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
 
     // Aquece: a primeira passagem paga falta de página e cache frio, e incluí-la
@@ -1737,6 +2040,43 @@ fn bench_covers(dir: &str) {
         "ganho                       {:.1}x sobre uma thread so",
         (decode_ms + encode_ms) / parallel_ms.max(0.001)
     );
+}
+
+/// Cadastra uma fonte, e instala a cópia local quando um arquivo é dado.
+fn add_source(url: &str, file: Option<&str>) {
+    let catalogue = sources::Catalogue::open();
+
+    match catalogue.add_url(url) {
+        Ok(true) => println!("fonte cadastrada: {url}"),
+        Ok(false) => println!("ja estava cadastrada (ou nao e um endereco): {url}"),
+        Err(error) => {
+            eprintln!("nao gravei a lista: {error}");
+            return;
+        }
+    }
+
+    let Some(file) = file else {
+        println!("lista em {}", catalogue.list_path().display());
+        return;
+    };
+
+    let Ok(bytes) = std::fs::read(file) else {
+        eprintln!("nao consegui ler {file}");
+        return;
+    };
+
+    // Interpretar ANTES de guardar: gravar um arquivo que depois não abre
+    // trocaria uma falha visível agora por uma falha silenciosa mais tarde.
+    match sources::Source::parse(&bytes) {
+        Ok(source) => {
+            let count = source.usable().count();
+            match catalogue.store(url, &bytes) {
+                Ok(()) => println!("{}: {count} titulos aproveitaveis", source.name),
+                Err(error) => eprintln!("nao gravei a copia local: {error}"),
+            }
+        }
+        Err(error) => eprintln!("o arquivo nao e uma fonte valida: {error}"),
+    }
 }
 
 fn probe_input(seconds: u64) {
