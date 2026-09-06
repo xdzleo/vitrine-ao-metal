@@ -204,19 +204,36 @@ impl Cache {
         Self { root }
     }
 
+    /// O mesmo cache, aberto por caminho já conhecido.
+    ///
+    /// Serve para atravessar fronteira de thread sem consultar o ambiente de
+    /// novo: quem move o trabalho para outra thread leva o caminho junto.
+    pub fn at(root: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&root);
+        Self { root }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     /// Nome estável derivado da chave. A chave é o endereço da arte, que muda
     /// quando a arte muda — então o cache se invalida sozinho.
-    fn path_for(&self, key: &str) -> PathBuf {
+    ///
+    /// É público porque é a ponte entre os dois lados: o vetor de texturas é
+    /// montado percorrendo os arquivos do disco, e para saber qual fatia é a de
+    /// um jogo é preciso chegar ao mesmo nome a partir do endereço dele.
+    pub fn file_name(key: &str) -> String {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in key.bytes() {
             hash ^= byte as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        self.root.join(format!("{hash:016x}.bc7"))
+        format!("{hash:016x}")
+    }
+
+    fn path_for(&self, key: &str) -> PathBuf {
+        self.root.join(format!("{}.bc7", Self::file_name(key)))
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {

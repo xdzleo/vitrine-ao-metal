@@ -870,6 +870,22 @@ unsafe fn run() -> windows::core::Result<()> {
             lib.cover[game] = (game % cover_slices as usize) as i32;
         }
     }
+
+    /* De onde a arte de um jogo está no vetor de texturas.
+     *
+     * O vetor é montado percorrendo os arquivos do disco em ordem, e o nome de
+     * cada arquivo vem do endereço da arte. Refazer o mesmo nome a partir do
+     * endereço é o que liga um lado ao outro sem guardar índice nenhum em
+     * disco — e sem índice não há índice para ficar desatualizado. */
+    let cover_index: std::collections::HashMap<String, i32> = cover_files
+        .iter()
+        .take(cover_slices as usize)
+        .enumerate()
+        .filter_map(|(slice, path)| {
+            let stem = path.file_stem()?.to_str()?.to_string();
+            Some((stem, slice as i32))
+        })
+        .collect();
     let mut ui = UiState::default();
     let mut order = lib.sorted_by_title();
     let mut visible = lib.filtered(&order, &ui.query, ui.mode);
@@ -1016,6 +1032,19 @@ unsafe fn run() -> windows::core::Result<()> {
                     );
                     lib.unlocked[index] = game.unlocked;
                     lib.total[index] = game.total;
+                    // A capa aparece assim que o arquivo dela existe no cache e
+                    // o vetor de texturas foi montado — o que, para a arte
+                    // recém-baixada, é a próxima abertura.
+                    lib.cover[index] = game
+                        .cover_url
+                        .is_empty()
+                        .then_some(-1)
+                        .or_else(|| {
+                            cover_index
+                                .get(&covers::Cache::file_name(&game.cover_url))
+                                .copied()
+                        })
+                        .unwrap_or(-1);
                 }
                 order = lib.sorted_by_title();
                 visible = lib.filtered(&order, &ui.query, ui.mode);

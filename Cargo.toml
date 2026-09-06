@@ -24,6 +24,13 @@ xau-core = { path = "vendor/xau-rs/crates/xau-core" }
 # desenho nunca espera por ele.
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
+# Baixar a arte de capa. As mesmas opcoes do xau-core, para as duas versoes se
+# unificarem numa so no grafo de dependencias em vez de compilarem duas vezes.
+reqwest = { version = "0.12", default-features = false, features = [
+  "rustls-tls",
+  "gzip",
+] }
+
 # Sem engine: Win32, GDI (so para rasterizar as fontes uma vez) e DirectX 12.
 [dependencies.windows]
 version = "0.58"
