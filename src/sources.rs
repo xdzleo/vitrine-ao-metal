@@ -329,7 +329,28 @@ impl Service {
                     while let Some(command) = inbox.recv().await {
                         match command {
                             Command::LoadCached => {
-                                ensure_steam(&worker, &catalogue, &mut steam).await;
+                                /* O CATÁLOGO DA STEAM SÓ BAIXA SE HOUVER FONTE
+                                 * QUE PRECISE DELE, e isto conserta um
+                                 * desperdício que estava em toda abertura.
+                                 *
+                                 * Aquele índice existe para uma coisa só: casar
+                                 * o NOME de um título de catálogo com um appid,
+                                 * para achar a capa. Jogo instalado já vem com
+                                 * o appid do próprio manifesto e nunca precisou
+                                 * dele.
+                                 *
+                                 * MEDIDO: são dez megabytes com dois minutos de
+                                 * tolerância, e uma sessão curta termina antes
+                                 * do download — então ele nunca chegava a ser
+                                 * gravado e TODA abertura recomeçava do zero. O
+                                 * peso em repouso, que é 0,31% de um núcleo,
+                                 * media entre 1,09% e 3,11% com esse tráfego
+                                 * por baixo. Sem fonte cadastrada, era rede
+                                 * gasta para responder uma pergunta que ninguém
+                                 * fez. */
+                                if !catalogue.urls().is_empty() {
+                                    ensure_steam(&worker, &catalogue, &mut steam).await;
+                                }
                                 publish_cached(&worker, &catalogue, steam.as_ref());
                                 fetch_catalogue_covers(&worker, &catalogue).await;
                             }
