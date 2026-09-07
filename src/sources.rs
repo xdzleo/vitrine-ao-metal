@@ -166,6 +166,16 @@ impl Catalogue {
 /// ter o endereço e a fonte estar cadastrada, e não depende do teclado na tela,
 /// que ainda não existe.
 pub fn clipboard_url() -> Option<String> {
+    let texto = clipboard_text()?;
+    (texto.starts_with("http://") || texto.starts_with("https://")).then_some(texto)
+}
+
+/// O texto da área de transferência, seja ele o que for.
+///
+/// POR QUE GENERALIZADA: o token do Real-Debrid também é colado daqui, e ele
+/// não é um endereço. Deixar a filtragem com quem chama é o que permite os dois
+/// usos sem duas cópias da mesma dança com a API do Windows.
+pub fn clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, OpenClipboard,
@@ -201,7 +211,7 @@ pub fn clipboard_url() -> Option<String> {
         let _ = CloseClipboard();
 
         let text = text?.trim().to_string();
-        (text.starts_with("http://") || text.starts_with("https://")).then_some(text)
+        (!text.is_empty()).then_some(text)
     }
 }
 
