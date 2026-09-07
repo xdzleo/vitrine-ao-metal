@@ -4425,6 +4425,7 @@ mod download_fiacao {
             &mut conquistas,
             &mut acao,
             &mut token,
+            &mut None,
         );
         acao
     }
@@ -4577,6 +4578,7 @@ mod download_fiacao {
             &mut None,
             &mut None,
             &mut None,
+            &mut None,
         );
         assert!(running, "nao fecha o programa");
         assert_eq!(ui.screen, layout::Screen::Library);
@@ -4635,6 +4637,7 @@ mod download_fiacao {
             &mut None,
             &mut None,
             &mut token,
+            &mut None,
         );
         assert_eq!(token.as_deref(), Some("ABC123"));
         assert!(ui.token_draft.is_empty(), "o rascunho nao fica para tras");
