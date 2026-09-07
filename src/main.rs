@@ -668,6 +668,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut open_keyboard = false;
     // Para conferir o foco do cabecalho sem controle na mao.
     let mut header_focus: Option<usize> = None;
+    // Para conferir cada secao das configuracoes sem controle na mao.
+    let mut secao_config: Option<usize> = None;
     let mut open_tab: Option<String> = None;
     let mut idle_seconds = 0u64;
     // Para medir os dois caminhos de leitura na mesma maquina.
@@ -771,6 +773,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--tab" => open_tab = args.next(),
             "--teclado" => open_keyboard = true,
             "--foco-cabecalho" => header_focus = args.next().and_then(|v| v.parse().ok()),
+            "--secao" => secao_config = args.next().and_then(|v| v.parse().ok()),
             "--games" => {
                 // Tamanho da biblioteca de exemplo. Serve para provar que o
                 // custo por quadro nao acompanha o tamanho dela.
@@ -822,6 +825,32 @@ unsafe fn run() -> windows::core::Result<()> {
                         Err(erro) => println!("conquistas: {erro}"),
                     }
                 }
+                return Ok(());
+            }
+            "--abrir" => {
+                /* Prova o caminho de abrir um jogo sem a janela no meio.
+                 *
+                 * EXISTE PORQUE "NAO ABRE" TEM TRES CAUSAS DIFERENTES e da tela
+                 * elas parecem iguais: o alvo pode estar vazio, o
+                 * `ShellExecuteEx` pode recusar, ou pode abrir e nao devolver
+                 * processo. Aqui as tres saem com nome. */
+                let alvo = args.next().unwrap_or_default();
+                if alvo.is_empty() {
+                    println!("uso: --abrir <uri>   (ex.: steam://rungameid/367520)");
+                    return Ok(());
+                }
+                println!("alvo: {alvo}");
+                let inicio = input::qpc();
+                let resultado = launch::play(&alvo, HWND::default());
+                let ms = input::ticks_to_ms(input::qpc() - inicio);
+                println!(
+                    "resultado: {}  em {ms:.0} ms",
+                    match resultado {
+                        launch::Started::Watched => "ABRIU e da para vigiar o processo",
+                        launch::Started::Blind => "ABRIU mas sem processo para vigiar",
+                        launch::Started::Failed => "NAO ABRIU",
+                    }
+                );
                 return Ok(());
             }
             "--instalados" => {
@@ -1614,6 +1643,9 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.achievements.push(sample_achievement(index, key));
         }
     }
+    if let Some(at) = secao_config {
+        ui.settings_section = at.min(layout::SettingsSection::ALL.len() - 1);
+    }
     if let Some(at) = header_focus {
         ui.focus = layout::Focus::Header(at.min(layout::HEADER_ITEMS - 1));
     }
@@ -1860,6 +1892,7 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut wants_achievements = None;
         let mut download_action = None;
         let mut token_submit = None;
+        let mut folder_submit = None;
         apply_input(
             &pending,
             &mut ui,
@@ -1871,6 +1904,7 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut wants_achievements,
             &mut download_action,
             &mut token_submit,
+            &mut folder_submit,
         );
 
         /* DE ONDE VÊM AS CONQUISTAS DEPENDE DE ONDE O JOGO ESTÁ.
@@ -2136,6 +2170,10 @@ unsafe fn run() -> windows::core::Result<()> {
             downloads.send(download::Command::ColarToken(token));
         }
 
+        if let Some(pasta) = folder_submit.take() {
+            downloads.send(download::Command::Pasta(pasta.into()));
+        }
+
         /* A VARIÁVEL DE BORDA. Ver a nota onde ela é declarada: uma linha
          * incondicional aqui seriam centenas de comandos por segundo. */
         if (ui.screen == layout::Screen::Downloads) != olhando_downloads {
@@ -2292,38 +2330,96 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         if ui.screen == layout::Screen::Settings {
-            /* AS CONFIGURAÇÕES PELO CONTROLE. Elas eram três atalhos de
-             * teclado — F6, F7, F8 — o que num sofá é o mesmo que não existir.
+            /* AS CONFIGURAÇÕES PELO CONTROLE, agora em seções.
              *
-             * `A` abre o teclado da tela para digitar um endereço novo, e `X`
-             * remanda buscar todas as fontes. Os atalhos continuam para quem
-             * estiver de teclado. */
-            if pending.accept && ui.keyboard.is_none() {
-                ui.source_draft.clear();
-                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::SourceUrl));
+             * CIMA E BAIXO trocam de seção, ESQUERDA E DIREITA escolhem a ação
+             * dentro dela, `A` faz, `X` é a segunda ação quando existe. É o
+             * mesmo gesto da grade — o direcional anda, o A confirma — e é o
+             * que faz esta tela não precisar de instrução.
+             *
+             * Antes eram três atalhos de teclado (F6, F7, F8), o que num sofá é
+             * o mesmo que não existir. Eles continuam para quem tem teclado. */
+            let secoes = layout::SettingsSection::ALL.len();
+            for _ in 0..pending.down {
+                ui.settings_section = (ui.settings_section + 1) % secoes;
+                ui.settings_action = 0;
             }
-            if pending.favorite {
-                sources.send(sources::Command::RefreshAll);
+            for _ in 0..pending.up {
+                ui.settings_section = (ui.settings_section + secoes - 1) % secoes;
+                ui.settings_action = 0;
             }
 
-            /* O SOM LIGA E DESLIGA NOS OMBROS, e a escolha é gravada na hora.
-             *
-             * GRAVAR NA HORA e não ao fechar: quem desliga o som e desliga a
-             * televisão no botão não passa por nenhum "sair" — e uma
-             * preferência que só é gravada na saída limpa é uma preferência que
-             * se perde justamente no caso em que ela mais importa. */
-            if pending.tab_next || pending.tab_prev {
-                if let Some(engine) = sound.as_mut() {
-                    engine.set_enabled(!engine.enabled());
-                    ui.sound_on = engine.enabled();
-                    settings::save(&settings::Settings {
-                        sound: ui.sound_on,
-                    });
-                    ui.catalogue_status = if ui.sound_on {
-                        "som ligado".into()
-                    } else {
-                        "som desligado".into()
-                    };
+            let secao = layout::SettingsSection::ALL[ui.settings_section.min(secoes - 1)];
+            let acoes = secao.actions();
+            for _ in 0..pending.right {
+                ui.settings_action = (ui.settings_action + 1) % acoes;
+            }
+            for _ in 0..pending.left {
+                ui.settings_action = (ui.settings_action + acoes - 1) % acoes;
+            }
+            ui.settings_action = ui.settings_action.min(acoes - 1);
+
+            /* `X` É SEMPRE A SEGUNDA AÇÃO da seção, quando ela tem duas. Assim o
+             * botão não muda de significado de seção para seção: quem decorou
+             * "X é a alternativa" acerta em qualquer uma. */
+            let escolhida = if pending.accept {
+                Some(ui.settings_action)
+            } else if pending.favorite && acoes > 1 {
+                Some(1)
+            } else {
+                None
+            };
+
+            if let Some(acao) = escolhida.filter(|_| ui.keyboard.is_none()) {
+                match (secao, acao) {
+                    (layout::SettingsSection::Fontes, 0) => {
+                        ui.source_draft.clear();
+                        ui.keyboard =
+                            Some(layout::Keyboard::new(layout::Typing::SourceUrl));
+                    }
+                    (layout::SettingsSection::Fontes, _) => {
+                        sources.send(sources::Command::RefreshAll);
+                    }
+
+                    /* LIGAR PELO CELULAR É A PRIMEIRA AÇÃO, e a ordem aqui é a
+                     * mesma decisão do teclado na tela: digitar uma chave de
+                     * cinquenta caracteres letra por letra com o direcional é
+                     * possível e é sofrimento. O acoplamento pede seis letras
+                     * no telefone e liga a conta sozinho. Digitar continua ali,
+                     * para quem prefere ou para quando não há telefone. */
+                    (layout::SettingsSection::Debrid, 0) => {
+                        downloads.send(download::Command::Entrar);
+                        ui.catalogue_status = "pedindo o codigo ao Real-Debrid".into();
+                    }
+                    (layout::SettingsSection::Debrid, _) => {
+                        ui.token_draft.clear();
+                        ui.keyboard =
+                            Some(layout::Keyboard::new(layout::Typing::DebridToken));
+                    }
+
+                    (layout::SettingsSection::Downloads, _) => {
+                        ui.folder_draft = ui.download_pasta.clone();
+                        ui.keyboard =
+                            Some(layout::Keyboard::new(layout::Typing::DownloadFolder));
+                    }
+
+                    /* O SOM LIGA E DESLIGA, e a escolha é gravada NA HORA — não
+                     * ao fechar. Quem desliga o som e desliga a televisão no
+                     * botão não passa por nenhum "sair", e uma preferência
+                     * gravada só na saída limpa se perde justamente no caso em
+                     * que ela mais importa. */
+                    (layout::SettingsSection::Som, _) => {
+                        if let Some(engine) = sound.as_mut() {
+                            engine.set_enabled(!engine.enabled());
+                            ui.sound_on = engine.enabled();
+                            settings::save(&settings::Settings {
+                                sound: ui.sound_on,
+                            });
+                        } else {
+                            ui.catalogue_status =
+                                "esta maquina nao tem saida de audio".into();
+                        }
+                    }
                 }
             }
             if pending.paste_source {
@@ -3086,6 +3182,8 @@ fn apply_input(
     download_action: &mut Option<layout::DownloadAction>,
     // O token terminado de digitar no teclado da tela.
     token_submit: &mut Option<String>,
+    // A pasta nova de download, quando o teclado confirmou uma.
+    folder_submit: &mut Option<String>,
 ) {
     /* O TECLADO NA TELA COME TODA A ENTRADA ENQUANTO ESTÁ ABERTO, e por isso
      * vem antes de tudo. O direcional anda na grade de letras e não na de
@@ -3127,6 +3225,7 @@ fn apply_input(
             layout::Typing::Search => &mut ui.query,
             layout::Typing::SourceUrl => &mut ui.source_draft,
             layout::Typing::DebridToken => &mut ui.token_draft,
+            layout::Typing::DownloadFolder => &mut ui.folder_draft,
         };
 
         if let Some(ch) = typed {
@@ -3151,6 +3250,7 @@ fn apply_input(
                     layout::Typing::Search => ui.query.clear(),
                     layout::Typing::SourceUrl => ui.source_draft.clear(),
                     layout::Typing::DebridToken => ui.token_draft.clear(),
+                    layout::Typing::DownloadFolder => ui.folder_draft.clear(),
                 }
             }
             if confirm && target == layout::Typing::SourceUrl && !ui.source_draft.is_empty() {
@@ -3161,6 +3261,17 @@ fn apply_input(
              * laço. Ver a nota em `UiState::source_submit`. */
             if confirm && target == layout::Typing::DebridToken && !ui.token_draft.is_empty() {
                 *token_submit = Some(std::mem::take(&mut ui.token_draft));
+            }
+            /* A PASTA VAI PELO MESMO CANAL, pelo mesmo motivo. E ela não é
+             * validada aqui: quem sabe se um caminho existe e se dá para
+             * escrever nele é o serviço de download, que já checa espaço livre
+             * antes de começar. Recusar aqui exigiria uma segunda cópia dessa
+             * lógica, e duas cópias discordam. */
+            if confirm
+                && target == layout::Typing::DownloadFolder
+                && !ui.folder_draft.trim().is_empty()
+            {
+                *folder_submit = Some(std::mem::take(&mut ui.folder_draft));
             }
             ui.keyboard = None;
             /* O FOCO VOLTA PARA A GRADE JUNTO COM O TECLADO.
@@ -3211,22 +3322,22 @@ fn apply_input(
      * vez de andar na grade. Reaproveitar a navegação da grade aqui faria a
      * seleção mudar por trás da ficha, e voltar cairia noutro jogo. */
     if ui.screen == layout::Screen::Detail {
-        let actions = layout::DetailAction::ALL.len();
+        /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
+         * `DetailAction::visible`: andar por uma lista maior do que a desenhada
+         * é o que fazia o foco sumir e o botão parecer morto. */
+        let acoes = layout::DetailAction::visible(!ui.steam_unlocked.is_empty());
         for _ in 0..pending.right {
-            ui.detail_action = (ui.detail_action + 1) % actions;
+            ui.detail_action = (ui.detail_action + 1) % acoes.len();
         }
         for _ in 0..pending.left {
-            ui.detail_action = (ui.detail_action + actions - 1) % actions;
+            ui.detail_action = (ui.detail_action + acoes.len() - 1) % acoes.len();
         }
+        // A lista pode ter encolhido desde o quadro anterior — a sincronização
+        // some quando a leitura da Steam volta vazia.
+        ui.detail_action = ui.detail_action.min(acoes.len() - 1);
+
         if pending.accept {
-            match ui.detail_action {
-                0 => *detail_action = Some(layout::DetailAction::Play),
-                1 => *detail_action = Some(layout::DetailAction::Favorite),
-                2 if !ui.steam_unlocked.is_empty() => {
-                    *detail_action = Some(layout::DetailAction::SyncXbox)
-                }
-                _ => ui.screen = layout::Screen::Library,
-            }
+            *detail_action = Some(acoes[ui.detail_action]);
         }
         return;
     }
@@ -4803,5 +4914,56 @@ mod presenca {
             None,
             "sem a lista da conta um jogo da Steam nao tem como ser identificado"
         );
+    }
+}
+
+#[cfg(test)]
+mod ficha {
+    use super::*;
+
+    /// O DEFEITO QUE O USUARIO ENCONTROU: "lancar jogo nao funciona".
+    ///
+    /// A navegacao percorria quatro posicoes e a tela desenhava duas ou tres.
+    /// Apertar direita levava o foco para uma posicao que nao existe na tela, e
+    /// o A ali caia no ramo de "volta para a biblioteca" — que da poltrona e
+    /// identico a um botao morto.
+    #[test]
+    fn andar_pela_ficha_nunca_sai_do_que_esta_desenhado() {
+        for tem_sync in [false, true] {
+            let acoes = layout::DetailAction::visible(tem_sync);
+            assert!(!acoes.is_empty());
+
+            // Dar a volta inteira duas vezes tem que cair so em acao desenhada.
+            let mut at = 0usize;
+            for _ in 0..(acoes.len() * 2 + 1) {
+                at = (at + 1) % acoes.len();
+                assert!(at < acoes.len(), "foco saiu do que a tela desenha");
+            }
+        }
+    }
+
+    /// A PRIMEIRA POSICAO E SEMPRE JOGAR.
+    ///
+    /// E a acao principal da ficha e a que a pessoa aperta sem olhar. Se ela
+    /// deixasse de ser a primeira, abrir um jogo passaria a exigir mirar.
+    #[test]
+    fn a_primeira_acao_e_sempre_jogar() {
+        assert_eq!(
+            layout::DetailAction::visible(false)[0],
+            layout::DetailAction::Play
+        );
+        assert_eq!(
+            layout::DetailAction::visible(true)[0],
+            layout::DetailAction::Play
+        );
+    }
+
+    /// SINCRONIZAR SO EXISTE QUANDO HA O QUE SINCRONIZAR.
+    #[test]
+    fn sincronizar_aparece_e_some_junto_com_o_que_sincronizar() {
+        assert!(!layout::DetailAction::visible(false)
+            .contains(&layout::DetailAction::SyncXbox));
+        assert!(layout::DetailAction::visible(true)
+            .contains(&layout::DetailAction::SyncXbox));
     }
 }

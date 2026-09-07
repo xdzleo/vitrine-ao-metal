@@ -341,6 +341,26 @@ impl DetailAction {
         DetailAction::SyncXbox,
         DetailAction::Back,
     ];
+
+    /// As ações que a ficha DESENHA agora, na ordem em que aparecem.
+    ///
+    /// UMA LISTA SÓ PARA DESENHAR E PARA ANDAR, e este é o defeito que ela
+    /// conserta: a navegação percorria `ALL`, com quatro posições, enquanto a
+    /// tela desenhava duas ou três. `SyncXbox` só existe quando há o que
+    /// sincronizar, e `Back` nunca foi desenhado. O resultado era o foco sumir
+    /// ao apertar direita — ele ia parar numa posição que não está na tela — e
+    /// o `A` ali cair no ramo de "volta para a biblioteca". Da poltrona isso é
+    /// indistinguível de "o botão não funciona".
+    ///
+    /// Duas listas que precisam concordar e não concordam é a forma mais comum
+    /// de interface quebrar em silêncio. Agora é uma só.
+    pub fn visible(has_sync: bool) -> Vec<DetailAction> {
+        let mut out = vec![DetailAction::Play, DetailAction::Favorite];
+        if has_sync {
+            out.push(DetailAction::SyncXbox);
+        }
+        out
+    }
 }
 
 /// Uma conquista, como a ficha a mostra.
@@ -502,6 +522,11 @@ pub struct UiState {
     pub download_livre: String,
     /// Onde os jogos sao gravados.
     pub download_pasta: String,
+    /// Qual secao das configuracoes esta aberta.
+    pub settings_section: usize,
+    /// Qual acao da secao esta em foco.
+    pub settings_action: usize,
+    pub folder_draft: String,
     pub downloads_ativos: u8,
     pub downloads_falhas: u8,
     /// Ha conta do Real-Debrid utilizavel? E o que decide se o botao da ficha
@@ -551,6 +576,9 @@ impl Default for UiState {
             download_conta: String::new(),
             download_livre: String::new(),
             download_pasta: String::new(),
+            settings_section: 0,
+            settings_action: 0,
+            folder_draft: String::new(),
             downloads_ativos: 0,
             downloads_falhas: 0,
             debrid_ok: false,
@@ -677,11 +705,7 @@ pub fn build<'a>(
     if ui.screen == Screen::Downloads {
         downloads(&mut list, theme, atlas, fonts, ui, width, height);
         if let Some(board) = ui.keyboard.as_ref() {
-            let text = match board.target {
-                Typing::Search => &ui.query,
-                Typing::SourceUrl => &ui.source_draft,
-                Typing::DebridToken => &ui.token_draft,
-            };
+            let text = typing_text(ui, board.target);
             keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
         }
         return Some(list);
@@ -690,11 +714,7 @@ pub fn build<'a>(
     if ui.screen == Screen::Settings {
         settings(&mut list, theme, atlas, fonts, ui, width, height);
         if let Some(board) = ui.keyboard.as_ref() {
-            let text = match board.target {
-                Typing::Search => &ui.query,
-                Typing::SourceUrl => &ui.source_draft,
-                Typing::DebridToken => &ui.token_draft,
-            };
+            let text = typing_text(ui, board.target);
             keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
         }
         return Some(list);
@@ -721,11 +741,7 @@ pub fn build<'a>(
      * para cadastrar fonte. Desenhá-lo antes o deixaria por baixo da tela que o
      * chamou. */
     if let Some(board) = ui.keyboard.as_ref() {
-        let text = match board.target {
-            Typing::Search => &ui.query,
-            Typing::SourceUrl => &ui.source_draft,
-            Typing::DebridToken => &ui.token_draft,
-        };
+        let text = typing_text(ui, board.target);
         keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
     }
 
@@ -1525,6 +1541,72 @@ fn entrada_debrid(
 }
 
 /// A tela onde as fontes de catálogo se administram.
+/* ------------------------------------------------------------------ */
+/* Configurações: seções à esquerda, conteúdo à direita               */
+/* ------------------------------------------------------------------ */
+
+/// As seções das configurações, na ordem em que aparecem.
+///
+/// POR QUE SEÇÕES E NÃO UM PAINEL SÓ: o painel único cresceu até virar uma
+/// parede de botões onde nada tinha nome — fontes, som e a lista se
+/// acotovelavam na mesma fileira, e a conta do Real-Debrid não cabia em lugar
+/// nenhum. É a mesma forma do Hydra, e a razão é a mesma: cada assunto ganha
+/// título, uma frase que explica o que ele é, e as ações dele por perto.
+///
+/// NUMA TELEVISÃO ISSO IMPORTA MAIS QUE NUM MONITOR. A dois metros a pessoa não
+/// varre a tela procurando: ela lê o título da esquerda, entra, e o que está à
+/// direita é só daquele assunto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    Fontes,
+    Debrid,
+    Downloads,
+    Som,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 4] = [
+        SettingsSection::Fontes,
+        SettingsSection::Debrid,
+        SettingsSection::Downloads,
+        SettingsSection::Som,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsSection::Fontes => "FONTES",
+            SettingsSection::Debrid => "REAL-DEBRID",
+            SettingsSection::Downloads => "DOWNLOADS",
+            SettingsSection::Som => "SOM",
+        }
+    }
+
+    /// A frase que diz o que a seção é. Um título sozinho obriga a pessoa a
+    /// entrar para descobrir; a frase responde antes.
+    pub fn blurb(self) -> &'static str {
+        match self {
+            SettingsSection::Fontes => "Listas de titulos publicadas em JSON",
+            SettingsSection::Debrid => "A conta que baixa por link direto",
+            SettingsSection::Downloads => "Onde os arquivos sao gravados",
+            SettingsSection::Som => "O clique da navegacao",
+        }
+    }
+
+    /// Quantas ações a seção tem. É o que a navegação percorre.
+    ///
+    /// UMA CONTA SÓ PARA DESENHAR E PARA ANDAR — o mesmo defeito que a ficha do
+    /// jogo teve, onde a navegação percorria quatro posições sobre três botões
+    /// desenhados e o foco sumia numa posição que não existe.
+    pub fn actions(self) -> usize {
+        match self {
+            SettingsSection::Fontes => 2,
+            SettingsSection::Debrid => 2,
+            SettingsSection::Downloads => 1,
+            SettingsSection::Som => 1,
+        }
+    }
+}
+
 fn settings(
     list: &mut QuadList,
     theme: &Theme,
@@ -1534,245 +1616,356 @@ fn settings(
     width: f32,
     height: f32,
 ) {
-    /* O VÉU SUMIU E A CAIXA VIROU PÁGINA.
-     *
-     * Enquanto isto era sobreposição, havia um véu para apagar as capas
-     * coloridas que ficavam atrás, e uma caixa estreita no meio da tela — que é
-     * a forma certa para uma janela e a errada para uma aba. Numa aba não há
-     * nada atrás para apagar, e uma caixa flutuando no meio de uma tela de
-     * televisão parece um aviso, não uma seção.
-     *
-     * Agora ela ocupa a coluna da página, do mesmo lado a lado que a grade usa,
-     * e começa logo abaixo do cabeçalho — que continua na tela porque é ele que
-     * diz onde a pessoa está. */
+    let s = |value: f32| value * (width / 1600.0);
     let side = m::page_side(width);
-    let panel_w = width - side * 2.0;
-
-    /* A altura acompanha o conteúdo em vez de ser uma fração da tela.
-     *
-     * Uma altura fixa deixa o painel quase vazio com uma fonte cadastrada e
-     * apertado com dez. Somar o que de fato será desenhado é pouca conta e
-     * resolve os dois casos — e é o que mantém as ações sempre logo abaixo da
-     * lista, em vez de a meia tela de distância dela. */
-    let pad = 28.0;
-    let row_h = 52.0;
-    let rows = ui.sources.len().max(1);
-    let max_rows = (((height * 0.8) - 320.0) / (row_h + 8.0)).floor().max(1.0) as usize;
-    let shown_rows = rows.min(max_rows);
-
-    let title_font = atlas.font(fonts.brand);
-    let heading_font = atlas.font(fonts.tiny);
-    let body_font = atlas.font(fonts.sub);
-    let url_font = atlas.font(fonts.micro);
-
-    let content_h = title_font.line_height
-        + 22.0
-        + heading_font.line_height
-        + 4.0
-        + body_font.line_height
-        + 16.0
-        + shown_rows as f32 * (row_h + 8.0)
-        + 16.0
-        + url_font.line_height
-        + 4.0
-        + body_font.line_height
-        + 14.0
-        + m::BUTTON_H_COMPACT;
-
-    /* ANCORADA NO TOPO, NA MESMA LINHA EM QUE A GRADE COMEÇA. Centralizar
-     * verticalmente é o que se faz com uma janela; uma aba começa onde a
-     * anterior começava, senão o conteúdo pula de altura ao trocar de aba e a
-     * tela inteira parece outra. */
     let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT
         + m::SECTION_GAP
         + m::BUTTON_H_COMPACT
         + m::SECTION_GAP;
-    let available = (height - top - m::PAGE_BOTTOM).max(0.0);
-    let panel_h = (content_h + pad * 2.0).min(available);
-    let px = side;
-    let py = top;
-    let _ = content_h;
 
-    list.bordered(
-        px,
-        py,
-        panel_w,
-        panel_h,
-        theme.background,
-        alpha(theme.foreground, 0.18),
-        1.0,
-        theme.corner_radius.max(8.0),
-    );
+    /* NÃO SE PINTA FUNDO AQUI, e a razão é que já foi pintado.
+     *
+     * Esta função tinha um retângulo de tela cheia herdado de quando ela era
+     * uma janela sobreposta e precisava apagar as capas atrás. Como aba, ela é
+     * desenhada DEPOIS do cabeçalho — e o retângulo apagava o cabeçalho junto.
+     * O sintoma era uma tela de configurações sem barra nenhuma em cima, sem
+     * nome do programa e sem indicação de como voltar. */
+    let title_font = atlas.font(fonts.brand);
+    let head_font = atlas.font(fonts.tiny);
+    let body_font = atlas.font(fonts.sub);
+    let micro_font = atlas.font(fonts.micro);
+    let value_font = atlas.font(fonts.detail_value);
 
-    let mut y = py + pad;
-    let inner = panel_w - pad * 2.0;
-
-    let title = title_font;
-    list.tracked_text(
-        title,
-        px + pad,
-        y,
+    list.text(
+        title_font,
+        side,
+        top,
         "CONFIGURACOES",
         theme.bright_foreground,
-        1.5,
     );
-    y += title.line_height + 22.0;
+    let y = top + title_font.line_height + s(24.0);
 
-    let heading = heading_font;
-    list.text(
-        heading,
-        px + pad,
-        y,
-        "FONTES DE CATALOGO",
-        theme.muted_text,
-    );
-    y += heading.line_height + 4.0;
+    /* A COLUNA DAS SEÇÕES ocupa pouco mais de um quarto, com teto: numa tela
+     * ultralarga uma fração fixa viraria uma coluna vazia de setecentos pixels
+     * ao lado de um texto de trezentos. */
+    let nav_w = (width * 0.28).min(s(420.0));
+    let content_x = side + nav_w + s(32.0);
+    let content_w = width - content_x - side;
 
-    let body = body_font;
-    list.text(
-        body,
-        px + pad,
-        y,
-        "Listas de titulos publicadas em JSON, no mesmo formato do Hydra.",
-        alpha(theme.foreground, 0.55),
-    );
-    y += body.line_height + 16.0;
+    let row_h = s(64.0);
+    for (index, section) in SettingsSection::ALL.iter().enumerate() {
+        let ry = y + index as f32 * (row_h + s(8.0));
+        let selected = ui.settings_section == index;
 
-    /* A lista de fontes. Cada linha diz o nome, quantos títulos, e o endereço
-     * cortado — o endereço inteiro raramente cabe e raramente importa. */
-    let name_font = atlas.font(fonts.card);
-
-    if ui.sources.is_empty() {
+        /* O FOCO E A SELEÇÃO SÃO A MESMA COISA AQUI, de propósito: a coluna não
+         * tem "escolher" separado de "olhar". Entrar numa seção já mostra o
+         * conteúdo dela, então uma marca só basta e duas confundiriam. */
         list.bordered(
-            px + pad,
-            y,
-            inner,
+            side,
+            ry,
+            nav_w,
             row_h,
-            alpha(theme.foreground, 0.03),
-            alpha(theme.foreground, 0.10),
-            1.0,
-            theme.corner_radius.max(5.0),
+            alpha(
+                if selected { theme.accent } else { theme.foreground },
+                if selected { 0.16 } else { 0.04 },
+            ),
+            alpha(theme.accent, if selected { 0.85 } else { 0.0 }),
+            if selected { 2.0 } else { 0.0 },
+            theme.corner_radius,
         );
-        list.text_centered_y(
-            body,
-            px + pad + 16.0,
-            y,
-            row_h,
-            "Nenhuma fonte cadastrada ainda.",
-            theme.muted_text,
-        );
-        y += row_h + 8.0;
-    } else {
-        // Um teto de linhas, para uma lista longa não escorrer para fora do
-        // painel. Rolagem aqui entra quando fizer falta.
-        for row in ui.sources.iter().take(shown_rows) {
-            list.bordered(
-                px + pad,
-                y,
-                inner,
-                row_h,
-                alpha(theme.foreground, 0.045),
-                alpha(theme.foreground, 0.12),
-                1.0,
-                theme.corner_radius.max(5.0),
-            );
-
-            let label = if row.cached {
-                if row.name.is_empty() {
-                    "(sem nome)".to_string()
-                } else {
-                    row.name.clone()
-                }
+        list.text(
+            body_font,
+            side + s(16.0),
+            ry + s(12.0),
+            section.title(),
+            if selected {
+                theme.bright_foreground
             } else {
-                "ainda nao baixada".to_string()
-            };
-            list.text(
-                name_font,
-                px + pad + 14.0,
-                y + 9.0,
-                &name_font.elide(&label, inner * 0.6),
-                if row.cached {
-                    theme.foreground
-                } else {
-                    theme.yellow
-                },
-            );
-            list.text(
-                url_font,
-                px + pad + 14.0,
-                y + 9.0 + name_font.line_height + 2.0,
-                &url_font.elide(&row.url, inner - 150.0),
-                alpha(theme.foreground, 0.42),
-            );
+                theme.foreground
+            },
+        );
+        list.text(
+            micro_font,
+            side + s(16.0),
+            ry + s(12.0) + body_font.line_height + s(2.0),
+            section.blurb(),
+            alpha(theme.foreground, 0.45),
+        );
+    }
 
-            if row.cached {
-                let count = format!("{} titulos", row.titles);
-                let tiny = atlas.font(fonts.tiny);
+    let section = SettingsSection::ALL[ui.settings_section.min(SettingsSection::ALL.len() - 1)];
+    let mut cy = y;
+
+    list.text(head_font, content_x, cy, section.title(), theme.accent);
+    cy += head_font.line_height + s(14.0);
+
+    match section {
+        SettingsSection::Fontes => {
+            list.text(
+                body_font,
+                content_x,
+                cy,
+                "Listas de titulos no mesmo formato do Hydra.",
+                theme.muted_text,
+            );
+            cy += body_font.line_height + s(16.0);
+
+            if ui.sources.is_empty() {
+                list.bordered(
+                    content_x,
+                    cy,
+                    content_w,
+                    s(56.0),
+                    alpha(theme.foreground, 0.04),
+                    TRANSPARENT,
+                    0.0,
+                    theme.corner_radius,
+                );
                 list.text_centered_y(
-                    tiny,
-                    px + pad + inner - 14.0 - tiny.measure(&count),
-                    y,
-                    row_h,
-                    &count,
+                    body_font,
+                    content_x + s(16.0),
+                    cy,
+                    s(56.0),
+                    "Nenhuma fonte cadastrada ainda.",
                     theme.muted_text,
                 );
+                cy += s(64.0);
+            } else {
+                for row in ui.sources.iter().take(5) {
+                    list.bordered(
+                        content_x,
+                        cy,
+                        content_w,
+                        s(54.0),
+                        alpha(theme.foreground, 0.05),
+                        TRANSPARENT,
+                        0.0,
+                        theme.corner_radius,
+                    );
+                    let nome = if row.name.is_empty() {
+                        &row.url
+                    } else {
+                        &row.name
+                    };
+                    list.text(
+                        body_font,
+                        content_x + s(14.0),
+                        cy + s(8.0),
+                        &body_font.elide(nome, content_w - s(28.0)),
+                        theme.bright_foreground,
+                    );
+                    list.text(
+                        micro_font,
+                        content_x + s(14.0),
+                        cy + s(8.0) + body_font.line_height,
+                        &format!("{} titulos", row.titles),
+                        alpha(theme.foreground, 0.45),
+                    );
+                    cy += s(62.0);
+                }
             }
 
-            y += row_h + 8.0;
+            settings_actions(
+                list,
+                theme,
+                atlas,
+                fonts,
+                content_x,
+                cy + s(8.0),
+                &["A  ADICIONAR FONTE", "X  ATUALIZAR TUDO"],
+                ui.settings_action,
+            );
+        }
+
+        SettingsSection::Debrid => {
+            list.text(
+                body_font,
+                content_x,
+                cy,
+                "Com a conta ligada, o magnetico vira link direto e a Vitrine baixa sozinha.",
+                theme.muted_text,
+            );
+            cy += body_font.line_height + s(18.0);
+
+            /* O ESTADO DA CONTA EM PRIMEIRO LUGAR e em tamanho grande: é a única
+             * pergunta que a pessoa tem ao abrir esta seção, e ela não deve
+             * precisar interpretar um botão para responder. */
+            let ligada = ui.debrid_ok;
+            list.bordered(
+                content_x,
+                cy,
+                content_w,
+                s(76.0),
+                alpha(
+                    if ligada { theme.accent } else { theme.foreground },
+                    0.08,
+                ),
+                alpha(theme.accent, if ligada { 0.5 } else { 0.0 }),
+                1.0,
+                theme.corner_radius,
+            );
+            list.text(
+                micro_font,
+                content_x + s(16.0),
+                cy + s(12.0),
+                "CONTA",
+                alpha(theme.foreground, 0.45),
+            );
+            let estado = if !ligada {
+                "nenhuma chave guardada"
+            } else if ui.download_conta.is_empty() {
+                "ligada"
+            } else {
+                &ui.download_conta
+            };
+            list.text(
+                value_font,
+                content_x + s(16.0),
+                cy + s(12.0) + micro_font.line_height + s(2.0),
+                estado,
+                if ligada {
+                    theme.bright_foreground
+                } else {
+                    theme.muted_text
+                },
+            );
+            cy += s(90.0);
+
+            /* O CÓDIGO DO ACOPLAMENTO, quando existe. Ele é o caminho SEM
+             * teclado: a pessoa digita seis letras no telefone e a conta liga
+             * sozinha. Aparecer grande é o ponto — ela vai ler isto de dois
+             * metros de distância e digitar noutro aparelho. */
+            if !ui.device_code.is_empty() {
+                list.text(
+                    micro_font,
+                    content_x,
+                    cy,
+                    "ABRA real-debrid.com/device NO CELULAR E DIGITE",
+                    alpha(theme.foreground, 0.55),
+                );
+                cy += micro_font.line_height + s(6.0);
+                list.text(title_font, content_x, cy, &ui.device_code, theme.accent);
+                cy += title_font.line_height + s(16.0);
+            }
+
+            settings_actions(
+                list,
+                theme,
+                atlas,
+                fonts,
+                content_x,
+                cy + s(6.0),
+                &["A  LIGAR PELO CELULAR", "X  DIGITAR A CHAVE"],
+                ui.settings_action,
+            );
+        }
+
+        SettingsSection::Downloads => {
+            list.text(
+                body_font,
+                content_x,
+                cy,
+                "Onde os arquivos baixados sao gravados.",
+                theme.muted_text,
+            );
+            cy += body_font.line_height + s(18.0);
+
+            list.bordered(
+                content_x,
+                cy,
+                content_w,
+                s(64.0),
+                alpha(theme.foreground, 0.06),
+                TRANSPARENT,
+                0.0,
+                theme.corner_radius,
+            );
+            list.text(
+                micro_font,
+                content_x + s(16.0),
+                cy + s(10.0),
+                "PASTA",
+                alpha(theme.foreground, 0.45),
+            );
+            list.text(
+                body_font,
+                content_x + s(16.0),
+                cy + s(10.0) + micro_font.line_height,
+                &body_font.elide(&ui.download_pasta, content_w - s(32.0)),
+                theme.bright_foreground,
+            );
+            cy += s(78.0);
+
+            if !ui.download_livre.is_empty() {
+                list.text(
+                    micro_font,
+                    content_x,
+                    cy,
+                    &format!("livre: {}", ui.download_livre),
+                    alpha(theme.foreground, 0.5),
+                );
+                cy += micro_font.line_height + s(10.0);
+            }
+
+            settings_actions(
+                list,
+                theme,
+                atlas,
+                fonts,
+                content_x,
+                cy + s(6.0),
+                &["A  TROCAR A PASTA"],
+                ui.settings_action,
+            );
+        }
+
+        SettingsSection::Som => {
+            list.text(
+                body_font,
+                content_x,
+                cy,
+                "O clique curto que confirma que o aparelho ouviu o controle.",
+                theme.muted_text,
+            );
+            cy += body_font.line_height + s(18.0);
+
+            settings_actions(
+                list,
+                theme,
+                atlas,
+                fonts,
+                content_x,
+                cy,
+                &[if ui.sound_on {
+                    "A  SOM: LIGADO"
+                } else {
+                    "A  SOM: DESLIGADO"
+                }],
+                ui.settings_action,
+            );
         }
     }
 
-    // As ações ficam ancoradas no pé do painel, não logo abaixo da lista: com a
-    // lista crescendo, os botões pulariam de lugar a cada fonte cadastrada.
-    let actions_y = py + panel_h - pad - m::BUTTON_H_COMPACT;
-    let center = actions_y + m::BUTTON_H_COMPACT * 0.5;
-    let mut x = px + pad;
+    /* A LEGENDA DOS BOTÕES no pé, e ela não é enfeite: numa tela onde o
+     * direcional muda de seção e o `A` age dentro dela, quem não vê isso escrito
+     * fica apertando para descobrir. */
+    let legenda = "cima/baixo troca de secao  ·  esquerda/direita escolhe a acao  ·  B volta";
+    list.text(
+        micro_font,
+        side,
+        height - m::PAGE_BOTTOM - micro_font.line_height * 2.0 - s(6.0),
+        legenda,
+        alpha(theme.foreground, 0.4),
+    );
 
-    /* OS RÓTULOS DIZEM O BOTÃO DO CONTROLE, e não só a tecla.
-     *
-     * Enquanto isto foi só teclado, "(F6)" era a instrução inteira. Num sofá
-     * ninguém tem F6 — a pessoa tem A, X e os ombros na mão, e um rótulo que
-     * não diz qual deles é o certo transforma a tela numa adivinhação. A tecla
-     * fica junto para quem estiver de teclado; ela é a alternativa, não a
-     * principal. */
-    let sound_label = if ui.sound_on {
-        "SOM: LIGADO  (LB/RB)"
-    } else {
-        "SOM: DESLIGADO  (LB/RB)"
-    };
-    for (index, label) in [
-        "A  ADICIONAR FONTE",
-        "X  ATUALIZAR TUDO",
-        sound_label,
-        "ABRIR A LISTA (F8)",
-    ]
-    .iter()
-    .enumerate()
-    {
-        x += chip(
-            list,
-            theme,
-            atlas,
-            fonts,
-            x,
-            center,
-            label,
-            // A chave do som acende quando está ligada: é estado, não ação, e
-            // uma chave que não mostra em que posição está não serve de chave.
-            index == 2 && ui.sound_on,
-            false,
-            index == 0,
-        ) + m::ORGANIZE_GAP;
-    }
-
-    // Estado e caminho do arquivo, acima das ações.
-    let status_y = actions_y - 14.0 - body.line_height;
+    // A faixa de estado fica no pé, fora das seções: ela fala do programa, não
+    // do assunto que está aberto.
     if !ui.catalogue_status.is_empty() {
         list.text(
-            body,
-            px + pad,
-            status_y,
-            &body.elide(&ui.catalogue_status, inner),
+            micro_font,
+            side,
+            height - m::PAGE_BOTTOM - micro_font.line_height,
+            &micro_font.elide(&ui.catalogue_status, width - side * 2.0),
             if ui.catalogue_working {
                 theme.accent
             } else {
@@ -1780,26 +1973,40 @@ fn settings(
             },
         );
     }
+}
 
-    if !ui.sources_path.is_empty() {
-        list.text(
-            url_font,
-            px + pad,
-            status_y - url_font.line_height - 4.0,
-            &url_font.elide(&ui.sources_path, inner),
-            alpha(theme.foreground, 0.35),
-        );
+/// Desenha a fileira de ações de uma seção, com a que está em foco marcada.
+///
+/// UMA FUNÇÃO SÓ PARA AS QUATRO SEÇÕES: elas têm de uma a duas ações cada, e
+/// desenhar cada fileira à mão faria quatro lugares para o mesmo defeito de
+/// espaçamento aparecer.
+#[allow(clippy::too_many_arguments)]
+fn settings_actions(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    x: f32,
+    y: f32,
+    labels: &[&str],
+    focused: usize,
+) {
+    let center = y + m::BUTTON_H_COMPACT * 0.5;
+    let mut at = x;
+    for (index, label) in labels.iter().enumerate() {
+        at += chip(
+            list,
+            theme,
+            atlas,
+            fonts,
+            at,
+            center,
+            label,
+            false,
+            index == focused,
+            index == 0,
+        ) + m::ORGANIZE_GAP;
     }
-
-    let hint = atlas.font(fonts.micro);
-    let close = "ESC FECHA";
-    list.text(
-        hint,
-        px + panel_w - pad - hint.measure(close),
-        py + pad,
-        close,
-        alpha(theme.foreground, 0.42),
-    );
 }
 
 /* ------------------------------------------------------------------ */
@@ -2778,6 +2985,8 @@ pub enum Typing {
     Search,
     /// O endereço de uma fonte nova, nas configurações.
     SourceUrl,
+    /// A pasta onde os downloads sao gravados.
+    DownloadFolder,
     /// O token privado do Real-Debrid.
     ///
     /// A RÉGUA DIZ QUE UMA TELA ACIMA DE ~30 APERTOS É UMA TELA QUE NINGUÉM
@@ -2887,6 +3096,7 @@ pub fn keyboard(
             Typing::Search => "buscar...",
             Typing::SourceUrl => "https://...",
             Typing::DebridToken => "o token do Real-Debrid...",
+            Typing::DownloadFolder => "a pasta dos downloads...",
         }
     } else {
         text
@@ -2959,4 +3169,19 @@ pub fn keyboard(
         legend,
         alpha(theme.foreground, 0.55),
     );
+}
+
+/// O texto que o teclado da tela está editando agora.
+///
+/// UMA FUNÇÃO E NÃO TRÊS `match` IGUAIS: o teclado é desenhado por cima de três
+/// telas — biblioteca, configurações e downloads — e cada uma repetia a mesma
+/// escolha. Acrescentar um campo novo exigia lembrar dos três, e esquecer um
+/// dava erro de compilação numa tela só. Agora o campo novo entra num lugar.
+pub fn typing_text(ui: &UiState, target: Typing) -> &str {
+    match target {
+        Typing::Search => &ui.query,
+        Typing::SourceUrl => &ui.source_draft,
+        Typing::DebridToken => &ui.token_draft,
+        Typing::DownloadFolder => &ui.folder_draft,
+    }
 }
