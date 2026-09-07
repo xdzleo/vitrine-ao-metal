@@ -46,6 +46,8 @@ pub struct Game {
 pub enum Store {
     #[default]
     Steam,
+    /// O que a própria Vitrine baixou. Ver `vitrine_games`.
+    Vitrine,
 }
 
 /* ------------------------------------------------------------------ */
@@ -332,9 +334,79 @@ pub fn steam_games() -> Vec<Game> {
     out
 }
 
+/// Os jogos que a própria Vitrine baixou.
+///
+/// É ISTO QUE FECHA O CICLO DEPOIS DE FECHAR E ABRIR. Sem este segundo dono,
+/// `Source::Local` existiria na biblioteca sem NENHUM produtor em toda a
+/// árvore, e um jogo baixado ontem voltaria hoje mostrando "BAIXAR".
+///
+/// Uma listagem de diretório e uma leitura de texto por pasta: microssegundos
+/// ao lado dos 3 ms medidos da varredura da Steam.
+pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
+    let Ok(entradas) = std::fs::read_dir(pasta) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entrada in entradas.flatten() {
+        let dir = entrada.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(texto) = std::fs::read_to_string(dir.join("vitrine.jogo")) else {
+            continue;
+        };
+        let mut nome = String::new();
+        let mut alvo = String::new();
+        let mut capa = String::new();
+        for linha in texto.lines() {
+            let linha = linha.trim();
+            if linha.is_empty() || linha.starts_with('#') {
+                continue;
+            }
+            let Some((chave, valor)) = linha.split_once('=') else {
+                continue;
+            };
+            match chave.trim() {
+                "titulo" => nome = valor.trim().to_string(),
+                "alvo" => alvo = valor.trim().to_string(),
+                "capa" => capa = valor.trim().to_string(),
+                _ => {}
+            }
+        }
+        /* Marcador sem nome ou sem alvo é marcador estragado, e ele descarta
+         * SÓ ESTA pasta. Erro nunca derruba a abertura. */
+        if nome.is_empty() || alvo.is_empty() {
+            continue;
+        }
+        out.push(Game {
+            name: nome,
+            // Não há loja de origem, então não há identificador dela. Zero é o
+            // valor honesto — inventar um appid faria a ficha pedir conquistas
+            // da Steam de um jogo que a Steam não conhece.
+            app_id: 0,
+            target: alvo,
+            cover_url: capa,
+            store: Store::Vitrine,
+            install_dir: dir,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
 /// Tudo o que está instalado, de todas as lojas conhecidas.
 pub fn scan() -> Vec<Game> {
-    steam_games()
+    scan_com(None)
+}
+
+/// A varredura, com a pasta de downloads da Vitrine quando ela é conhecida.
+pub fn scan_com(pasta_vitrine: Option<&std::path::Path>) -> Vec<Game> {
+    let mut out = steam_games();
+    if let Some(pasta) = pasta_vitrine {
+        out.extend(vitrine_games(pasta));
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    }
+    out
 }
 
 /* ------------------------------------------------------------------ */

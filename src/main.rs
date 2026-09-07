@@ -20,6 +20,8 @@ mod arena;
 mod bc7;
 mod cover_array;
 mod covers;
+mod debrid;
+mod download;
 mod dstorage;
 mod launch;
 mod input;
@@ -27,6 +29,7 @@ mod installed;
 mod layout;
 mod library;
 mod presence;
+mod queue;
 mod reflex;
 mod settings;
 mod sound;
@@ -142,6 +145,13 @@ impl Pending {
 
 thread_local! {
     static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
+    /// A janela está na frente?
+    ///
+    /// FORA DO `Pending` DE PROPÓSITO: o laço consome o `Pending` inteiro com
+    /// `mem::take` a cada quadro, e isto é um estado que PERSISTE — pô-lo lá
+    /// faria a janela "ficar escondida" um quadro depois de qualquer leitura.
+    /// Começa verdadeiro: a janela é criada visível.
+    static VISIVEL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 const SHADER: &str = r#"
@@ -315,9 +325,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_ACTIVATEAPP => {
             // Voltou para o primeiro plano depois de o jogo fechar, ou de a
             // pessoa trocar de janela.
-            if w.0 != 0 {
-                PENDING.with(|pending| pending.borrow_mut().restored = true);
-            }
+            PENDING.with(|pending| {
+                let mut pending = pending.borrow_mut();
+                if w.0 != 0 {
+                    pending.restored = true;
+                }
+                let _ = &pending;
+            });
+            /* O CASO `w == 0` ERA IGNORADO, e agora ele importa: com um jogo
+             * aberto por cima, o progresso do download não pode gastar quadro
+             * nenhum. A versão continua sendo consumida do outro lado, então o
+             * primeiro quadro visível já vem com o número certo, sem um quadro
+             * de transição mostrando estado velho. */
+            VISIVEL.with(|v| v.set(w.0 != 0));
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -418,19 +438,109 @@ fn compile_now(entry: &str, target: &str) -> Vec<u8> {
     }
 }
 
+/// As tarefas gravadas em disco, como a abertura as veria.
+///
+/// IMPRIME AS RECUSADAS TAMBÉM: uma tarefa que some sem explicação é a pior
+/// coisa que a conciliação pode fazer, e este é o jeito de olhar sem abrir a
+/// janela.
+fn imprimir_fila() {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Vitrine")
+        .join("baixando");
+    let Ok(entradas) = std::fs::read_dir(&dir) else {
+        println!("nenhuma tarefa em {}", dir.display());
+        return;
+    };
+    let mut boas = 0usize;
+    let mut ruins = 0usize;
+    for entrada in entradas.flatten() {
+        let caminho = entrada.path();
+        if caminho.extension().and_then(|e| e.to_str()) != Some("tarefa") {
+            continue;
+        }
+        let texto = std::fs::read_to_string(&caminho).unwrap_or_default();
+        match queue::parse(&texto) {
+            Ok(job) => {
+                boas += 1;
+                println!(
+                    "  {:016x}  {:<40}  {:?}  {} arquivo(s)  {}",
+                    job.id,
+                    job.titulo,
+                    job.state,
+                    job.slots.len(),
+                    queue::tamanho(job.total)
+                );
+            }
+            Err(erro) => {
+                ruins += 1;
+                println!("  RECUSADA  {}  ({erro})", caminho.display());
+            }
+        }
+    }
+    println!("\n{boas} boa(s), {ruins} recusada(s), em {}", dir.display());
+}
+
+/// Uma fila sintética, para conferir a tela sem conta paga e sem rede.
+fn fila_de_exemplo(n: usize) -> Vec<layout::DownloadRow> {
+    let estados = [
+        ("BAIXANDO", 0u8, 0.42, "18,4 MB/s", "faltam 51 min", ""),
+        ("PREPARANDO NO REAL-DEBRID", 0, 0.0, "", "", ""),
+        ("NA FILA", 3, 0.0, "", "", ""),
+        (
+            "ESPERANDO",
+            2,
+            0.18,
+            "",
+            "",
+            "sem espaco no disco — tento de novo em 48 s",
+        ),
+        ("SEM SEEDERS", 2, 0.0, "", "", "ninguem tem isso para te dar"),
+        ("PRONTA", 1, 1.0, "", "", ""),
+    ];
+    (0..n)
+        .map(|i| {
+            let (rotulo, cor, fracao, velocidade, falta, motivo) = estados[i % estados.len()];
+            layout::DownloadRow {
+                id: (i as u64 + 1) * 0x1111_1111,
+                titulo: format!("Jogo de Exemplo {}", i + 1),
+                rotulo: rotulo.into(),
+                tamanho: "4,2 de 61,0 GB".into(),
+                velocidade: velocidade.into(),
+                falta: falta.into(),
+                motivo: motivo.into(),
+                caminho: "pelo Real-Debrid".into(),
+                fracao,
+                cor,
+                arquivos: (2, 3),
+            }
+        })
+        .collect()
+}
+
 /// Existe algo que justifique gastar um quadro?
 ///
 /// A resposta é não na esmagadora maioria das passagens, e é isso que faz o
 /// programa não pesar. Cada condição aqui é barata de propósito: uma comparação
 /// de índices atômicos, duas leituras de contador de versão e uma checagem de
 /// fila. Nada disso toca disco nem trava.
+#[allow(clippy::too_many_arguments)]
 fn wants_frame(
     events: &input::EventQueue,
     xbox: &xbox::Service,
     xbox_seen: u64,
     sources: &sources::Service,
     sources_seen: u64,
-    covers: &cover_array::CoverArray,
+    downloads: &download::Service,
+    downloads_seen: u64,
+    // A janela esta na frente? Ver `download::Service::acorda`.
+    visivel: bool,
+    /* O NÚMERO, E NÃO O VETOR DE TEXTURAS. Ele só era usado para chamar
+     * `pending()`, e receber a estrutura inteira tornava esta função
+     * intestável fora de uma janela com DirectX — que é exatamente o motivo
+     * pelo qual o defeito de esquecer um serviço aqui nunca foi pego. */
+    covers_pending: usize,
 ) -> bool {
     // Entrada esperando na fila.
     if !events.is_empty() {
@@ -449,8 +559,16 @@ fn wants_frame(
     if sources.changed(&mut seen) {
         return true;
     }
+    /* SEM ESTAS DUAS LINHAS O PROGRESSO NÃO APARECE NUNCA — e não "aparece
+     * devagar". Com `dirty` falso, o laço faz `continue`, e o `continue` PULA
+     * o bloco de `poll`. O teto de 50 ms não salva: ele só reavalia a mesma
+     * condição falsa. É o defeito mais fácil de introduzir aqui. */
+    let mut seen = downloads_seen;
+    if downloads.acorda(&mut seen, visivel) {
+        return true;
+    }
     // Capas prontas esperando lugar no vetor de texturas.
-    covers.pending() > 0
+    covers_pending > 0
 }
 
 /// Há quanto tempo este processo existe, em milissegundos.
@@ -543,6 +661,9 @@ unsafe fn run() -> windows::core::Result<()> {
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
     let mut open_detail = false;
+    let mut open_downloads = false;
+    /* Quantas tarefas sinteticas encher a tela de downloads. Zero e o normal. */
+    let mut fila_falsa = 0usize;
     // Abre o teclado da tela direto, para conferir o desenho dele.
     let mut open_keyboard = false;
     // Para conferir o foco do cabecalho sem controle na mao.
@@ -595,6 +716,56 @@ unsafe fn run() -> windows::core::Result<()> {
             "--dstorage-threads" => {
                 dstorage_submit_threads =
                     args.next().and_then(|v| v.parse().ok()).unwrap_or(0).min(32);
+            }
+            "--transporte" => {
+                /* Baixa UM arquivo e imprime o resultado. Serve para separar
+                 * "o transporte esta quebrado" de "o Real-Debrid nao
+                 * entregou" na maquina de quem reclamou — e para exercitar a
+                 * retomada: rode duas vezes e a segunda continua de onde a
+                 * primeira parou. */
+                let url = args.next().unwrap_or_default();
+                let alvo = args.next().unwrap_or_else(|| "baixado.bin".into());
+                let esperado = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let comeco = input::qpc();
+                match download::baixar_uma_vez(&url, std::path::Path::new(&alvo), esperado) {
+                    Ok(bytes) => println!(
+                        "{bytes} bytes em {:.0} ms -> {alvo}",
+                        input::ticks_to_ms(input::qpc() - comeco)
+                    ),
+                    Err(erro) => println!("nao deu: {erro}"),
+                }
+                return Ok(());
+            }
+            "--downloads" => open_downloads = true,
+            "--fila-falsa" => {
+                /* ENCHE A TELA COM TAREFAS SINTÉTICAS, sem conta paga e sem
+                 * rede. Como `main.rs` e `layout.rs` quase não têm teste de
+                 * tela, bandeira mais `--shot` É o teste de tela que esta casa
+                 * tem — e deveria ser requisito de toda tela nova. */
+                fila_falsa = args.next().and_then(|v| v.parse().ok()).unwrap_or(4);
+                open_downloads = true;
+            }
+            "--fila" => {
+                /* Imprime as tarefas gravadas, com as linhas recusadas. Serve
+                 * para conferir a conciliação de abertura sem abrir a janela. */
+                imprimir_fila();
+                return Ok(());
+            }
+            "--baixar" => {
+                /* Roda o roteador de degraus uma vez e diz o caminho escolhido.
+                 * Sem janela, sem rede, sem conta. */
+                let uri = args.next().unwrap_or_default();
+                let com_conta = std::env::var_os("VITRINE_DEBRID").is_some();
+                let (id, canonica) = queue::identidade(&uri);
+                println!("id      {id:016x}");
+                println!("canonic {canonica}");
+                println!("pasta   {}", queue::folder_name("Exemplo", id));
+                print!("degraus ");
+                for degrau in queue::degraus_de(&uri, com_conta) {
+                    print!("{} ", degrau.frase());
+                }
+                println!("\n(defina VITRINE_DEBRID para simular conta paga)");
+                return Ok(());
             }
             "--detail" => open_detail = true,
             "--tab" => open_tab = args.next(),
@@ -1237,7 +1408,21 @@ unsafe fn run() -> windows::core::Result<()> {
      * instalada, e para `--games N`, que é como o custo por quadro é medido em
      * bibliotecas que ninguém tem. */
     let installed_start = input::qpc();
-    let installed = installed::scan();
+    /* A PASTA DE DOWNLOADS ENTRA NA VARREDURA, e é isto que faz um jogo baixado
+     * ontem continuar na biblioteca hoje. As preferências do subsistema são
+     * lidas aqui direto porque o serviço dele ainda não subiu — e ler um
+     * arquivo de texto de seis linhas na abertura não é custo. */
+    let raiz_vitrine = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Vitrine");
+    let prefs_download = download::Prefs::ler(&raiz_vitrine);
+    let pasta_download = if prefs_download.pasta.trim().is_empty() {
+        raiz_vitrine.join("Jogos")
+    } else {
+        std::path::PathBuf::from(prefs_download.pasta.trim())
+    };
+    let installed = installed::scan_com(Some(&pasta_download));
     let installed_ms = input::ticks_to_ms(input::qpc() - installed_start);
 
     let mut lib = if installed.is_empty() {
@@ -1245,7 +1430,14 @@ unsafe fn run() -> windows::core::Result<()> {
     } else {
         let mut lib = library::Library::default();
         for game in &installed {
-            let index = lib.push(&game.name, library::Source::Steam, 0, game.app_id as u64);
+            /* A FONTE VEM DA LOJA, e não é detalhe de rótulo: `Source::Local`
+             * é o que faz a ficha dizer "Instalado localmente" e o chip
+             * primário virar JOGAR em vez de BAIXAR. */
+            let fonte = match game.store {
+                installed::Store::Vitrine => library::Source::Local,
+                installed::Store::Steam => library::Source::Steam,
+            };
+            let index = lib.push(&game.name, fonte, 0, game.app_id as u64);
             lib.set_cover_key(index, &game.cover_url);
             lib.set_target(index, &game.target);
         }
@@ -1311,6 +1503,22 @@ unsafe fn run() -> windows::core::Result<()> {
     let steam_service = steam_account::Service::start();
     let mut steam_version = 0u64;
     let mut sources_version = 0u64;
+
+    /* O SUBSISTEMA DE DOWNLOAD. Ele sobe mesmo sem conta do Real-Debrid e sem
+     * rede: a conciliação lê o disco, a fila abre, e uma tarefa sem caminho
+     * vira uma linha explicando — a regra da casa é que erro nunca derruba a
+     * abertura. */
+    let downloads = download::Service::start(catalogue.root().to_path_buf());
+    let mut downloads_version = 0u64;
+    downloads.send(download::Command::Carregar);
+    /* A VARIÁVEL DE BORDA, e não uma linha incondicional: mandar
+     * `Olhando(tela == Downloads)` a cada passagem seriam centenas de comandos
+     * por segundo num canal ilimitado acordando a thread — a regressão de
+     * repouso cometida pelo mecanismo criado para evitá-la. */
+    let mut olhando_downloads = false;
+    /* Quantos prontos já foram absorvidos pela biblioteca. A lista do retrato
+     * é acumulativa, e o laço reage a ela CRESCER. */
+    let mut prontos_vistos = 0usize;
     /* A ARTE DOS JOGOS INSTALADOS VEM PRIMEIRO NA FILA, e a ordem aqui não é
      * detalhe: é o que a pessoa está olhando.
      *
@@ -1342,6 +1550,18 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.sources_path = catalogue.list_path().to_string_lossy().to_string();
     if open_settings {
         ui.screen = layout::Screen::Settings;
+    }
+    if open_downloads {
+        ui.screen = layout::Screen::Downloads;
+    }
+    if fila_falsa > 0 {
+        ui.downloads = fila_de_exemplo(fila_falsa);
+        ui.downloads_ativos = ui.downloads.len().min(99) as u8;
+        ui.downloads_falhas = 1;
+        ui.debrid_ok = true;
+        ui.download_pick = ui.downloads[0].id;
+        ui.download_livre = "312,0 GB livres em D:".into();
+        ui.download_pasta = "D:\\Vitrine".into();
     }
     if open_detail {
         ui.screen = layout::Screen::Detail;
@@ -1532,7 +1752,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 xbox_version,
                 &sources,
                 sources_version,
-                &cover_array,
+                &downloads,
+                downloads_version,
+                VISIVEL.with(std::cell::Cell::get),
+                cover_array.pending(),
             );
         }
 
@@ -1635,6 +1858,8 @@ unsafe fn run() -> windows::core::Result<()> {
         let grid = layout::grid_of(width as f32, height as f32, visible.len());
         let mut detail_action = None;
         let mut wants_achievements = None;
+        let mut download_action = None;
+        let mut token_submit = None;
         apply_input(
             &pending,
             &mut ui,
@@ -1644,6 +1869,8 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut running,
             &mut detail_action,
             &mut wants_achievements,
+            &mut download_action,
+            &mut token_submit,
         );
 
         /* DE ONDE VÊM AS CONQUISTAS DEPENDE DE ONDE O JOGO ESTÁ.
@@ -1760,11 +1987,31 @@ unsafe fn run() -> windows::core::Result<()> {
                                 "esse titulo nao tem endereco de download".into()
                             };
                         } else if !installed {
-                            /* Um endereço de download vai para outro programa e
+                            /* AQUI O CAMINHO BIFURCA, e a bifurcação é a
+                             * consequência declarada de não haver motor de
+                             * torrent embarcado (ver o cabeçalho de
+                             * `download.rs`).
+                             *
+                             * COM CONTA: entra na fila e a pessoa acompanha o
+                             * progresso sem sair da Vitrine — que é o motivo
+                             * pelo qual este subsistema existe, e é o motivo
+                             * que o comentário de `launch.rs` dizia que ainda
+                             * não havia.
+                             *
+                             * SEM CONTA: exatamente o que já havia antes. Um
+                             * endereço de download vai para outro programa e
                              * não toma a tela, então sumir da frente seria
                              * perder o lugar da pessoa por nada. */
-                            launch::hand_to_system(&uri);
-                            ui.status = "mandei o endereco para o sistema".into();
+                            if ui.debrid_ok {
+                                downloads.send(download::Command::Enfileirar {
+                                    titulo: lib.title(game).to_string(),
+                                    uri: uri.clone(),
+                                });
+                                ui.status = "entrou na fila de downloads".into();
+                            } else {
+                                launch::hand_to_system(&uri);
+                                ui.status = "mandei o endereco para o sistema".into();
+                            }
                         } else {
                             /* SAIR DA FRENTE FAZ PARTE DE ABRIR O JOGO. A
                              * janela é sem borda e cobre o monitor inteiro; se
@@ -1820,6 +2067,80 @@ unsafe fn run() -> windows::core::Result<()> {
                     layout::DetailAction::Back => ui.screen = layout::Screen::Library,
                 }
             }
+        }
+
+        /* AS AÇÕES DA FILA, pela mesma razão da ação da ficha: elas tocam o
+         * mundo de fora. O tratador decidiu num quadro; aqui se faz. */
+        if let Some(acao) = download_action {
+            match acao {
+                layout::DownloadAction::Principal(id) => {
+                    /* `A` FAZ O QUE A LINHA PEDE, e o rótulo dela no rodapé diz
+                     * o quê: pausar o que está andando, tentar de novo o que
+                     * parou, abrir a pasta do que terminou. Um botão que faz
+                     * uma coisa só obrigaria três botões, e só existe um. */
+                    let linha = ui.downloads.iter().find(|l| l.id == id);
+                    let comando = match linha.map(|l| l.rotulo.as_str()) {
+                        Some("BAIXANDO") | Some("PREPARANDO NO REAL-DEBRID") | Some("NA FILA") => {
+                            download::Command::Pausar(id)
+                        }
+                        Some("PRONTA") => download::Command::Esquecer(id),
+                        Some("ENTREGUE AO SISTEMA") => download::Command::Esquecer(id),
+                        _ => download::Command::TentarAgora(id),
+                    };
+                    downloads.send(comando);
+                }
+                layout::DownloadAction::Cancelar(id) => {
+                    downloads.send(download::Command::Cancelar(id));
+                }
+                layout::DownloadAction::Entrar => {
+                    downloads.send(download::Command::Entrar);
+                    ui.download_status = "pedindo o codigo ao Real-Debrid".into();
+                }
+                layout::DownloadAction::ColarToken => {
+                    /* COLAR É O CAMINHO RÁPIDO DE QUEM TEM TECLADO POR PERTO, e
+                     * não o único: o código no telefone e o teclado da tela
+                     * cobrem quem só tem controle. */
+                    match sources::clipboard_text() {
+                        Some(texto) => {
+                            downloads.send(download::Command::ColarToken(texto));
+                            ui.download_status = "token colado".into();
+                        }
+                        None => {
+                            ui.download_status = "nao achei nada na area de transferencia".into()
+                        }
+                    }
+                }
+                layout::DownloadAction::Pasta(passo) => {
+                    /* A LISTA DE UNIDADES É FECHADA e circular. O teclado da
+                     * tela não tem contrabarra — `D:\Jogos` é indigitável com
+                     * um controle —, e a pasta é preferência obrigatória
+                     * porque 60 GB não cabem no `C:` da maioria das máquinas. */
+                    let unidades = download::unidades();
+                    if !unidades.is_empty() {
+                        let atual = unidades
+                            .iter()
+                            .position(|u| ui.download_pasta.starts_with(u.as_str()))
+                            .unwrap_or(0) as i32;
+                        let n = unidades.len() as i32;
+                        let proxima = ((atual + passo) % n + n) % n;
+                        downloads.send(download::Command::Pasta(format!(
+                            "{}Vitrine",
+                            unidades[proxima as usize]
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Some(token) = token_submit.take() {
+            downloads.send(download::Command::ColarToken(token));
+        }
+
+        /* A VARIÁVEL DE BORDA. Ver a nota onde ela é declarada: uma linha
+         * incondicional aqui seriam centenas de comandos por segundo. */
+        if (ui.screen == layout::Screen::Downloads) != olhando_downloads {
+            olhando_downloads = !olhando_downloads;
+            downloads.send(download::Command::Olhando(olhando_downloads));
         }
 
         /* O JOGO FECHOU E O MENU VOLTA SOZINHO. É a diferença entre um programa
@@ -1939,13 +2260,25 @@ unsafe fn run() -> windows::core::Result<()> {
          * As ações só valem com a tela aberta. Um atalho que funcionasse com a
          * biblioteca na frente cadastraria fonte sem a pessoa ver onde ela foi
          * parar. */
-        if pending.settings {
-            ui.screen = if ui.screen == layout::Screen::Settings {
+        /* A GUARDA DE TECLADO ERA UM DEFEITO DE VERDADE, e ele existia antes
+         * deste trabalho: o `MENU` é o que CONFIRMA no teclado da tela, e este
+         * bloco não olhava se o teclado estava aberto. Confirmar um endereço de
+         * fonte também fechava as configurações. O `pending.accept` vinte e
+         * seis linhas abaixo já tinha a guarda; este não tinha. */
+        if pending.settings && ui.keyboard.is_none() {
+            ui.screen = if ui.screen == layout::Screen::Settings
+                || ui.screen == layout::Screen::Downloads
+            {
                 layout::Screen::Library
             } else {
+                // O `LoadCached` FICA: é ele que faz a lista de fontes estar
+                // certa quando a tela abre, e a "correção de uma linha" que o
+                // apagaria deixaria a tela mostrando a contagem de ontem.
                 sources.send(sources::Command::LoadCached);
                 layout::Screen::Settings
             };
+            // Sair da tela desarma o cancelamento: senão ele volta armado.
+            ui.download_confirm = 0;
         }
 
         /* O ENDEREÇO QUE ACABOU DE SER DIGITADO NO TECLADO DA TELA.
@@ -2134,6 +2467,98 @@ unsafe fn run() -> windows::core::Result<()> {
                 );
                 ui.selected = ui.selected.min(visible.len().saturating_sub(1));
             }
+        }
+
+        /* O RETRATO DA FILA. Ele chega JÁ FORMATADO: nada aqui chama
+         * `format!`, porque este é o laço do quadro. */
+        /* COM A FILA FALSA NA TELA, o retrato de verdade não a substitui: a
+         * bandeira existe para conferir a TELA, e a fila real desta máquina
+         * (normalmente vazia) apagaria justamente o que se quer olhar. O resto
+         * do bloco continua rodando, porque nada dele depende das linhas. */
+        if let Some(snapshot) = downloads.poll(&mut downloads_version).filter(|_| fila_falsa == 0) {
+            ui.downloads = snapshot
+                .linhas
+                .iter()
+                .map(|linha| layout::DownloadRow {
+                    id: linha.id,
+                    titulo: linha.titulo.clone(),
+                    rotulo: linha.rotulo.clone(),
+                    tamanho: linha.tamanho.clone(),
+                    velocidade: linha.velocidade.clone(),
+                    falta: linha.falta.clone(),
+                    motivo: linha.motivo.clone(),
+                    caminho: linha.caminho.clone(),
+                    fracao: linha.fracao,
+                    cor: linha.cor,
+                    arquivos: linha.arquivos,
+                })
+                .collect();
+            ui.downloads_ativos = snapshot.ativos;
+            ui.downloads_falhas = snapshot.falhas;
+            ui.debrid_ok = snapshot.debrid_ok;
+            ui.download_status = snapshot.status.clone();
+            ui.download_conta = snapshot.conta.clone();
+            ui.download_livre = snapshot.livre.clone();
+            ui.download_pasta = snapshot.pasta.clone();
+            ui.device_code = snapshot
+                .device
+                .as_ref()
+                .map(|d| d.codigo.clone())
+                .unwrap_or_default();
+
+            /* A SELEÇÃO É POR IDENTIDADE, e a posição é derivada aqui — uma
+             * varredura linear de no máximo dezesseis linhas. Uma tarefa que
+             * termina reordena a lista; com índice guardado, o dedo mira uma
+             * coisa e o `A` acerta outra. */
+            ui.download_sel = ui
+                .downloads
+                .iter()
+                .position(|l| l.id == ui.download_pick)
+                .unwrap_or(ui.download_sel)
+                .min(ui.downloads.len().saturating_sub(1));
+
+            /* A BARRA DO CARTÃO. Um `u8` por jogo, escrito no lugar em vez de
+             * remontar a lista de visíveis. */
+            for i in 0..lib.len() {
+                lib.baixando[i] = library::SEM_DOWNLOAD;
+            }
+            for linha in &ui.downloads {
+                if matches!(linha.rotulo.as_str(), "PRONTA" | "ENTREGUE AO SISTEMA") {
+                    continue;
+                }
+                if let Some(i) = (0..lib.len()).find(|&i| {
+                    !lib.target(i).is_empty()
+                        && queue::identidade(lib.target(i)).0 == linha.id
+                }) {
+                    lib.baixando[i] = (linha.fracao * 100.0).clamp(0.0, 100.0) as u8;
+                }
+            }
+
+            /* O QUE TERMINOU VIRA JOGO LOCAL, NO LUGAR, SEM REMONTAR NADA.
+             *
+             * NÃO RECONSTRUO `visible`, E ISSO É A REGRA DE ZERO POP-IN
+             * APLICADA: o cartão fica exatamente onde está e só troca de
+             * rótulo. Remontar tiraria o jogo da grade no meio do quadro se a
+             * aba de fonte em foco fosse "CATALOGO" — um cartão sumindo
+             * sozinho é a definição do defeito. A lista se reordena na próxima
+             * vez que a pessoa mexer no filtro, que é quando ela já está
+             * esperando a tela mudar. */
+            for pronto in snapshot.prontos.iter().skip(prontos_vistos) {
+                if let Some(i) = (0..lib.len())
+                    .find(|&i| !lib.target(i).is_empty() && lib.target(i) == pronto.uri)
+                {
+                    lib.source[i] = library::Source::Local;
+                    lib.set_target(i, &pronto.alvo);
+                    lib.baixando[i] = library::SEM_DOWNLOAD;
+                }
+                if let Some(engine) = sound.as_mut() {
+                    /* O FIM DE UM DOWNLOAD DE TRÊS HORAS É O EVENTO MAIS
+                     * IMPORTANTE DESTE SUBSISTEMA. Num console, isso é um som
+                     * — e é o único com corpo, porque acontece uma vez. */
+                    engine.play(sound::Cue::Launch);
+                }
+            }
+            prontos_vistos = snapshot.prontos.len();
         }
 
         if let Some(snapshot) = service.poll(&mut xbox_version) {
@@ -2654,6 +3079,13 @@ fn apply_input(
     running: &mut bool,
     detail_action: &mut Option<layout::DetailAction>,
     wants_achievements: &mut Option<u64>,
+    /* A AÇÃO DA FILA SAI POR PARÂMETRO, como a da ficha e pela mesma razão
+     * escrita ali: ela toca o mundo de fora — abre um soquete, escreve num
+     * disco, fala com uma conta paga. O tratador decide o que fazer; o laço
+     * faz. */
+    download_action: &mut Option<layout::DownloadAction>,
+    // O token terminado de digitar no teclado da tela.
+    token_submit: &mut Option<String>,
 ) {
     /* O TECLADO NA TELA COME TODA A ENTRADA ENQUANTO ESTÁ ABERTO, e por isso
      * vem antes de tudo. O direcional anda na grade de letras e não na de
@@ -2694,6 +3126,7 @@ fn apply_input(
         let field: &mut String = match target {
             layout::Typing::Search => &mut ui.query,
             layout::Typing::SourceUrl => &mut ui.source_draft,
+            layout::Typing::DebridToken => &mut ui.token_draft,
         };
 
         if let Some(ch) = typed {
@@ -2717,10 +3150,17 @@ fn apply_input(
                 match target {
                     layout::Typing::Search => ui.query.clear(),
                     layout::Typing::SourceUrl => ui.source_draft.clear(),
+                    layout::Typing::DebridToken => ui.token_draft.clear(),
                 }
             }
             if confirm && target == layout::Typing::SourceUrl && !ui.source_draft.is_empty() {
                 ui.source_submit = Some(std::mem::take(&mut ui.source_draft));
+            }
+            /* O TOKEN ATRAVESSA PELO MESMO CANAL QUE O ENDEREÇO DE FONTE: o
+             * tratador de entrada não fala com serviço nenhum, e quem fala é o
+             * laço. Ver a nota em `UiState::source_submit`. */
+            if confirm && target == layout::Typing::DebridToken && !ui.token_draft.is_empty() {
+                *token_submit = Some(std::mem::take(&mut ui.token_draft));
             }
             ui.keyboard = None;
             /* O FOCO VOLTA PARA A GRADE JUNTO COM O TECLADO.
@@ -2828,6 +3268,15 @@ fn apply_input(
                 layout::HeaderAction::Search => {
                     ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Search));
                 }
+                /* O FOCO VOLTA PARA A GRADE AO ENTRAR NA ABA, como as
+                 * configurações já fazem: entrar numa aba com o foco preso no
+                 * cabeçalho deixaria o direcional andando na fileira de cima
+                 * enquanto a pessoa olha o conteúdo de baixo. */
+                layout::HeaderAction::Downloads => {
+                    ui.screen = layout::Screen::Downloads;
+                    ui.focus = Focus::Grid;
+                    ui.download_confirm = 0;
+                }
                 layout::HeaderAction::Settings => {
                     ui.screen = layout::Screen::Settings;
                     ui.focus = Focus::Grid;
@@ -2843,6 +3292,85 @@ fn apply_input(
         } else {
             ui.focus
         };
+        return;
+    }
+
+    /* A FILA DE DOWNLOADS, e este bloco vem DEPOIS do do cabeçalho de
+     * propósito: assim o cabeçalho continua alcançável de dentro da aba — que
+     * é como as configurações se comportam hoje, e a assimetria seria
+     * gratuita. */
+    if ui.screen == layout::Screen::Downloads {
+        /* SEM CONTA E SEM FILA, a tela é a de entrada, e os três botões dela
+         * são os únicos que respondem. */
+        if !ui.debrid_ok && ui.downloads.is_empty() {
+            if pending.accept {
+                *download_action = Some(layout::DownloadAction::Entrar);
+            }
+            if pending.favorite {
+                *download_action = Some(layout::DownloadAction::ColarToken);
+            }
+            if pending.toggle_search {
+                ui.token_draft.clear();
+                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::DebridToken));
+            }
+            if pending.up > 0 {
+                ui.focus = Focus::Header(layout::H_DOWNLOADS);
+            }
+            return;
+        }
+
+        let total = ui.downloads.len();
+        if total > 0 {
+            for _ in 0..pending.down {
+                ui.download_sel = (ui.download_sel + 1).min(total - 1);
+            }
+            for _ in 0..pending.up {
+                if ui.download_sel == 0 {
+                    // Do topo, sobe para o cabeçalho. Igual à grade.
+                    ui.focus = Focus::Header(layout::H_DOWNLOADS);
+                    return;
+                }
+                ui.download_sel -= 1;
+            }
+            /* CLAMP SEMPRE, como a grade faz com a seleção dela: depois de um
+             * cancelamento o índice fica fora, a busca por ele devolve nada e
+             * `A`/`X` param de responder sem nada na tela dizendo por quê. */
+            ui.download_sel = ui.download_sel.min(total - 1);
+            let escolhida = ui.downloads[ui.download_sel].id;
+            /* A CONFIRMAÇÃO EXPIRA AO SAIR DA LINHA, nunca por tempo: um
+             * "expira em 3 s" obrigaria o laço a acordar em T+3 s só para
+             * apagar um texto. */
+            if ui.download_pick != escolhida {
+                ui.download_confirm = 0;
+            }
+            ui.download_pick = escolhida;
+
+            if pending.accept {
+                *download_action = Some(layout::DownloadAction::Principal(escolhida));
+                ui.download_confirm = 0;
+            }
+            if pending.favorite {
+                // `X` cancela, e são DOIS APERTOS: apagar o trabalho de uma
+                // noite não pode ser um toque.
+                if ui.download_confirm == escolhida {
+                    *download_action = Some(layout::DownloadAction::Cancelar(escolhida));
+                    ui.download_confirm = 0;
+                } else {
+                    ui.download_confirm = escolhida;
+                }
+            }
+        } else if pending.up > 0 {
+            ui.focus = Focus::Header(layout::H_DOWNLOADS);
+        }
+
+        // Os ombros circulam pelas unidades fixas. Uma lista fechada, dois
+        // botões, zero digitação — o teclado da tela não tem contrabarra.
+        if pending.tab_next {
+            *download_action = Some(layout::DownloadAction::Pasta(1));
+        }
+        if pending.tab_prev {
+            *download_action = Some(layout::DownloadAction::Pasta(-1));
+        }
         return;
     }
 
@@ -3750,6 +4278,386 @@ mod navegacao {
                 assert_eq!(grid_up(down, columns), at, "ida e volta de {at}");
             }
         }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* A fiação do subsistema de download                                 */
+/* ------------------------------------------------------------------ */
+
+#[cfg(test)]
+mod download_fiacao {
+    use super::*;
+
+    fn tecla(f: impl FnOnce(&mut Pending)) -> Pending {
+        let mut p = Pending::default();
+        f(&mut p);
+        p
+    }
+
+    fn rodar(pending: &Pending, ui: &mut UiState) -> Option<layout::DownloadAction> {
+        let mut lib = library::Library::default();
+        let grid = layout::grid_of(1600.0, 900.0, 0);
+        let mut running = true;
+        let mut detail = None;
+        let mut conquistas = None;
+        let mut acao = None;
+        let mut token = None;
+        apply_input(
+            pending,
+            ui,
+            &mut lib,
+            &[],
+            &grid,
+            &mut running,
+            &mut detail,
+            &mut conquistas,
+            &mut acao,
+            &mut token,
+        );
+        acao
+    }
+
+    fn fila(n: usize) -> Vec<layout::DownloadRow> {
+        (0..n)
+            .map(|i| layout::DownloadRow {
+                id: (i as u64 + 1) * 7,
+                titulo: format!("Jogo {i}"),
+                rotulo: "BAIXANDO".into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// A RENUMERAÇÃO SILENCIOSA: inserir um item no meio do cabeçalho reaponta
+    /// tudo o que vem depois SEM NENHUM ERRO DE COMPILAÇÃO, e o resultado é um
+    /// botão que faz a coisa do vizinho. Este teste é a única coisa que pega.
+    #[test]
+    fn header_at_aponta_o_que_o_nome_diz() {
+        use layout::{HeaderAction as A, *};
+        assert_eq!(A::at(H_DOWNLOADS), A::Downloads);
+        assert_eq!(A::at(H_SETTINGS), A::Settings);
+        assert_eq!(A::at(H_CONTA), A::Xbox);
+        assert_eq!(A::at(H_BUSCA), A::Search);
+        assert_eq!(A::at(H_MODOS), A::Mode(0));
+        assert_eq!(A::at(2), A::Mode(2));
+        // E a última posição tem que ser alcançável pelo direcional.
+        assert_eq!(H_CONTA, HEADER_ITEMS - 1);
+    }
+
+    /// O `A` acertando a linha errada depois de a lista reordenar.
+    ///
+    /// Uma tarefa que termina muda a ordem; com índice guardado, o dedo mira
+    /// uma coisa e o botão acerta outra.
+    #[test]
+    fn a_selecao_e_por_identidade_e_nao_por_posicao() {
+        let mut ui = UiState {
+            screen: layout::Screen::Downloads,
+            debrid_ok: true,
+            downloads: fila(3),
+            ..Default::default()
+        };
+        // Desce duas: fica na terceira, id 21.
+        rodar(&tecla(|p| p.down = 2), &mut ui);
+        assert_eq!(ui.download_pick, 21);
+
+        // A primeira termina e sai da lista. A posição 2 agora é outra coisa,
+        // mas a IDENTIDADE em foco continua a mesma.
+        ui.downloads.remove(0);
+        rodar(&Pending::default(), &mut ui);
+        assert_eq!(ui.download_pick, 21, "o dedo continua no mesmo trabalho");
+        assert_eq!(ui.download_sel, 1, "e a posicao acompanhou");
+
+        // E apertar `A` age sobre ela, não sobre quem ocupa a posição antiga.
+        let acao = rodar(&tecla(|p| p.accept = true), &mut ui);
+        assert_eq!(acao, Some(layout::DownloadAction::Principal(21)));
+    }
+
+    /// Depois de um cancelamento o índice fica fora da lista, `get` devolve
+    /// nada e `A`/`X` param de responder sem nada na tela dizendo por quê.
+    #[test]
+    fn selecao_sobrevive_a_lista_encolher() {
+        let mut ui = UiState {
+            screen: layout::Screen::Downloads,
+            debrid_ok: true,
+            downloads: fila(3),
+            ..Default::default()
+        };
+        rodar(&tecla(|p| p.down = 2), &mut ui);
+        assert_eq!(ui.download_sel, 2);
+        // Some tudo menos uma.
+        ui.downloads.truncate(1);
+        let acao = rodar(&tecla(|p| p.accept = true), &mut ui);
+        assert_eq!(ui.download_sel, 0, "grudou no que sobrou");
+        assert_eq!(
+            acao,
+            Some(layout::DownloadAction::Principal(7)),
+            "e o botao continua respondendo"
+        );
+    }
+
+    /// APAGAR O TRABALHO DE UMA NOITE NÃO PODE SER UM TOQUE. E a confirmação
+    /// tem que morrer ao sair da linha — senão ela volta armada, e o `X` que a
+    /// pessoa aperta noutra tarefa cancela sem aviso.
+    #[test]
+    fn cancelar_exige_dois_apertos_e_a_confirmacao_nao_viaja() {
+        let mut ui = UiState {
+            screen: layout::Screen::Downloads,
+            debrid_ok: true,
+            downloads: fila(2),
+            ..Default::default()
+        };
+        rodar(&Pending::default(), &mut ui);
+
+        let acao = rodar(&tecla(|p| p.favorite = true), &mut ui);
+        assert_eq!(acao, None, "o primeiro X so arma");
+        assert_eq!(ui.download_confirm, 7);
+
+        let acao = rodar(&tecla(|p| p.favorite = true), &mut ui);
+        assert_eq!(acao, Some(layout::DownloadAction::Cancelar(7)));
+        assert_eq!(ui.download_confirm, 0, "e desarma depois");
+
+        // Armar numa linha e andar para outra desarma.
+        rodar(&tecla(|p| p.favorite = true), &mut ui);
+        assert_eq!(ui.download_confirm, 7);
+        rodar(&tecla(|p| p.down = 1), &mut ui);
+        assert_eq!(
+            ui.download_confirm, 0,
+            "a confirmacao nao pode seguir o foco"
+        );
+        let acao = rodar(&tecla(|p| p.favorite = true), &mut ui);
+        assert_eq!(acao, None, "na linha nova, o X volta a so armar");
+    }
+
+    /// Uma aba de onde o direcional não sai é uma aba que prende a pessoa.
+    #[test]
+    fn do_topo_da_lista_sobe_para_o_cabecalho() {
+        let mut ui = UiState {
+            screen: layout::Screen::Downloads,
+            debrid_ok: true,
+            downloads: fila(3),
+            ..Default::default()
+        };
+        rodar(&Pending::default(), &mut ui);
+        rodar(&tecla(|p| p.up = 1), &mut ui);
+        assert_eq!(ui.focus, Focus::Header(layout::H_DOWNLOADS));
+    }
+
+    /// `B` fecha a aba antes de fechar o programa. Se isto quebrasse, sair da
+    /// fila fecharia a Vitrine — que é o que um download em andamento menos
+    /// precisa.
+    #[test]
+    fn b_volta_para_a_biblioteca_e_nao_fecha() {
+        let mut ui = UiState {
+            screen: layout::Screen::Downloads,
+            ..Default::default()
+        };
+        let mut lib = library::Library::default();
+        let grid = layout::grid_of(1600.0, 900.0, 0);
+        let mut running = true;
+        apply_input(
+            &tecla(|p| p.back = true),
+            &mut ui,
+            &mut lib,
+            &[],
+            &grid,
+            &mut running,
+            &mut None,
+            &mut None,
+            &mut None,
+            &mut None,
+        );
+        assert!(running, "nao fecha o programa");
+        assert_eq!(ui.screen, layout::Screen::Library);
+    }
+
+    /// A tela de entrada tem que ser operável SÓ COM O CONTROLE, e os três
+    /// caminhos precisam existir — o do telefone, o de colar e o de digitar.
+    #[test]
+    fn a_entrada_da_conta_se_faz_com_o_controle() {
+        let mut ui = UiState {
+            screen: layout::Screen::Downloads,
+            debrid_ok: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            rodar(&tecla(|p| p.accept = true), &mut ui),
+            Some(layout::DownloadAction::Entrar)
+        );
+        assert_eq!(
+            rodar(&tecla(|p| p.favorite = true), &mut ui),
+            Some(layout::DownloadAction::ColarToken)
+        );
+        // `Y` abre o teclado da tela: é a terceira opção, e ela EXISTE porque
+        // nada aqui pode exigir teclado nem mouse.
+        rodar(&tecla(|p| p.toggle_search = true), &mut ui);
+        assert!(matches!(
+            ui.keyboard.as_ref().map(|k| k.target),
+            Some(layout::Typing::DebridToken)
+        ));
+    }
+
+    /// O token vazando pelo canal errado, ou não chegando a lugar nenhum.
+    ///
+    /// O tratador de entrada NÃO fala com serviço; ele deposita, e o laço age.
+    #[test]
+    fn o_token_digitado_sai_pelo_canal_e_nao_pela_busca() {
+        let mut ui = UiState {
+            screen: layout::Screen::Downloads,
+            keyboard: Some(layout::Keyboard::new(layout::Typing::DebridToken)),
+            token_draft: "ABC123".into(),
+            ..Default::default()
+        };
+        let mut lib = library::Library::default();
+        let grid = layout::grid_of(1600.0, 900.0, 0);
+        let mut running = true;
+        let mut token = None;
+        apply_input(
+            // `MENU` confirma no teclado da tela.
+            &tecla(|p| p.settings = true),
+            &mut ui,
+            &mut lib,
+            &[],
+            &grid,
+            &mut running,
+            &mut None,
+            &mut None,
+            &mut None,
+            &mut token,
+        );
+        assert_eq!(token.as_deref(), Some("ABC123"));
+        assert!(ui.token_draft.is_empty(), "o rascunho nao fica para tras");
+        assert!(ui.query.is_empty(), "e nao foi parar na busca");
+        assert!(ui.keyboard.is_none());
+    }
+
+    /// O CABEÇALHO INTEIRO ESCORREGANDO quando o segundo download entra na
+    /// fila. O rótulo muda de texto; a largura reservada, não.
+    #[test]
+    fn o_rotulo_do_chip_nao_muda_de_largura_reservada() {
+        let mut ui = UiState::default();
+        assert_eq!(layout::downloads_text(&ui), "DOWNLOADS");
+        ui.downloads_ativos = 3;
+        assert_eq!(layout::downloads_text(&ui), "DOWNLOADS 3");
+        ui.downloads_ativos = 99;
+        let maior = layout::downloads_text(&ui);
+        assert_eq!(maior, "DOWNLOADS 99");
+        /* A largura é reservada com ESTE texto — o mais largo possível — e os
+         * curtos são centralizados dentro dela. O teste do desenho seria uma
+         * medição de fonte; o que dá para afirmar aqui é que nenhum rótulo
+         * possível é mais comprido que o reservado. */
+        for n in 0..=99u8 {
+            ui.downloads_ativos = n;
+            assert!(
+                layout::downloads_text(&ui).len() <= maior.len(),
+                "com {n} o rotulo passou do reservado"
+            );
+        }
+    }
+
+    /// Um chip dizendo "JOGAR" que abre o Explorer é pior que um chip honesto.
+    ///
+    /// É a única parte do fluxo que não se completa com o controle, e ela tem
+    /// que estar DITA na tela em vez de descoberta.
+    #[test]
+    fn o_verbo_do_jogo_baixado_diz_a_verdade() {
+        assert_eq!(layout::rotulo_local("D:\\V\\Hades\\Hades.exe"), "\u{25b6} JOGAR");
+        assert_eq!(layout::rotulo_local("D:\\V\\Hades\\setup.exe"), "INSTALAR");
+        assert_eq!(layout::rotulo_local("D:\\V\\Hades\\jogo.msi"), "INSTALAR");
+        // Pasta: é o caso do repack compactado, e o botão não mente sobre ele.
+        assert_eq!(layout::rotulo_local("D:\\V\\Hades [3f2a91c4]"), "ABRIR A PASTA");
+    }
+
+    /// O DEFEITO MAIS FÁCIL DE INTRODUZIR AQUI, e ele não é "aparece devagar":
+    /// sem o bloco de download em `wants_frame`, o laço faz `continue`, o
+    /// `continue` PULA o bloco de `poll`, e o progresso NÃO APARECE NUNCA. O
+    /// teto de 50 ms não salva — ele só reavalia a mesma condição falsa.
+    #[test]
+    fn wants_frame_ve_o_download() {
+        let raiz = std::env::temp_dir().join("vitrine-wants-frame");
+        let _ = std::fs::create_dir_all(&raiz);
+        let downloads = download::Service::start(raiz);
+
+        let events = input::EventQueue::new();
+        let xbox = xbox::Service::start();
+        let fontes = sources::Service::start();
+        /* OS OUTROS SERVIÇOS SÃO SINCRONIZADOS ANTES DE CADA PERGUNTA, e isso
+         * é o que torna o teste honesto: se eles entrassem com uma versão
+         * qualquer, `wants_frame` acordaria por causa deles e o teste passaria
+         * COM O BLOCO DO DOWNLOAD APAGADO. Zerados, o único motivo possível de
+         * acordar é o download. */
+        let pergunta = |visto: u64, visivel: bool| {
+            let mut vx = 0u64;
+            xbox.changed(&mut vx);
+            let mut vf = 0u64;
+            fontes.changed(&mut vf);
+            wants_frame(
+                &events, &xbox, vx, &fontes, vf, &downloads, visto, visivel, 0,
+            )
+        };
+
+        // Espera o serviço parar de publicar, para a pergunta ser sobre uma
+        // mudança e não sobre a poeira da abertura.
+        let mut visto = 0u64;
+        let comeco = std::time::Instant::now();
+        loop {
+            let mudou = downloads.changed(&mut visto);
+            if !mudou || comeco.elapsed().as_secs() >= 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        /* PRIMEIRO O "NÃO": um teste que só afirma o "sim" passaria com uma
+         * função que devolve `true` sempre — e aí o programa desenharia a
+         * vinte quadros por segundo em repouso, que é o oposto do que o
+         * `--idle` mede. */
+        assert!(!pergunta(visto, true), "nada mudou: nao pode gastar quadro");
+
+        // Agora o "sim". Sem o bloco de download em `wants_frame`, o laço faz
+        // `continue`, o `continue` PULA o `poll`, e o progresso não aparece.
+        downloads.send(download::Command::Carregar);
+        let comeco = std::time::Instant::now();
+        let mut acordou = false;
+        while comeco.elapsed().as_secs() < 5 {
+            if pergunta(visto, true) {
+                acordou = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            acordou,
+            "o retrato mudou e a janela esta visivel: tem que gastar um quadro"
+        );
+
+        // E com a janela escondida atrás de um jogo, o mesmo retrato novo NÃO
+        // gasta quadro — mas a versão é consumida do outro lado.
+        assert!(
+            !pergunta(u64::MAX, false),
+            "escondida nao desenha progresso"
+        );
+    }
+
+    /// Uma linha incondicional de `Olhando` seriam centenas de comandos por
+    /// segundo num canal ilimitado acordando a thread — a regressão de repouso
+    /// cometida pelo mecanismo criado para evitá-la.
+    #[test]
+    fn olhando_so_muda_na_borda() {
+        let mut olhando = false;
+        let mut enviados = 0usize;
+        // Dez quadros na biblioteca, dez na fila, dez na biblioteca.
+        let telas = [layout::Screen::Library; 10]
+            .into_iter()
+            .chain([layout::Screen::Downloads; 10])
+            .chain([layout::Screen::Library; 10]);
+        for tela in telas {
+            if (tela == layout::Screen::Downloads) != olhando {
+                olhando = !olhando;
+                enviados += 1;
+            }
+        }
+        assert_eq!(enviados, 2, "trinta quadros, duas mensagens");
     }
 }
 

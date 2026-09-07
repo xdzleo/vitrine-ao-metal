@@ -257,11 +257,29 @@ pub enum Focus {
     Header(usize),
 }
 
+/* CONSTANTES NOMEADAS POR POSIÇÃO, E NÃO UMA TABELA ITERÁVEL.
+ *
+ * Tentei a tabela e ela não é implementável: os itens do cabeçalho são
+ * heterogêneos — 0..2 são chips de modo num laço que testa
+ * `Focus::Modes(i) || Focus::Header(i)`, o 3 é a caixa de busca com largura
+ * calculada e não medida por texto, e o último é um chip com a foto do perfil
+ * embutida. `fn header` não pode percorrer uma tabela.
+ *
+ * O QUE RESOLVE O DEFEITO DE VERDADE — e ele era REAL: inserir um item no meio
+ * reaponta `HeaderAction::at` e os literais `Focus::Header(4)` e
+ * `Focus::Header(5)` do desenho SEM NENHUM ERRO DE COMPILAÇÃO, dando um botão
+ * que faz a coisa do vizinho. A cura é a posição virar nome, num lugar só,
+ * com teste. */
 /// Quantas coisas a fileira do cabeçalho tem, na ordem em que aparecem.
-///
-/// Três filtros, a busca, as configurações e a conta do Xbox. É a ordem
-/// desenhada, e é o que o direcional percorre.
-pub const HEADER_ITEMS: usize = 6;
+pub const HEADER_ITEMS: usize = 7;
+/// Os três filtros: tudo, favoritos, recentes.
+pub const H_MODOS: usize = 0;
+pub const H_BUSCA: usize = 3;
+/// A fila de downloads fica ENTRE a busca e as configurações: ela é conteúdo,
+/// e as configurações são a última coisa antes da conta.
+pub const H_DOWNLOADS: usize = 4;
+pub const H_SETTINGS: usize = 5;
+pub const H_CONTA: usize = 6;
 
 /// O que cada posição do cabeçalho faz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +287,7 @@ pub enum HeaderAction {
     /// Trocar para este filtro: tudo, favoritos, recentes.
     Mode(usize),
     Search,
+    Downloads,
     Settings,
     Xbox,
 }
@@ -276,9 +295,10 @@ pub enum HeaderAction {
 impl HeaderAction {
     pub fn at(index: usize) -> Self {
         match index {
-            0..=2 => HeaderAction::Mode(index),
-            3 => HeaderAction::Search,
-            4 => HeaderAction::Settings,
+            H_MODOS..=2 => HeaderAction::Mode(index),
+            H_BUSCA => HeaderAction::Search,
+            H_DOWNLOADS => HeaderAction::Downloads,
+            H_SETTINGS => HeaderAction::Settings,
             _ => HeaderAction::Xbox,
         }
     }
@@ -292,6 +312,9 @@ pub enum Screen {
     Detail,
     /// Onde as fontes de catálogo se administram.
     Settings,
+    /// A fila de downloads. ABA, como as configurações: o cabeçalho fica,
+    /// porque é ele que diz onde a pessoa está e como voltar.
+    Downloads,
 }
 
 /// O que a ficha de um jogo pode fazer.
@@ -339,6 +362,53 @@ pub struct AchievementRow {
     /// ao da chegada — sem reconstruir a tela e sem a lista pular de lugar,
     /// porque o espaço dele já estava reservado.
     pub icon: i32,
+}
+
+/// Uma tarefa da fila, como a tela de downloads a mostra.
+///
+/// TIPO PRÓPRIO DO LAYOUT, preenchido por `.map()` a partir do retrato do
+/// serviço — como já acontece com as fontes e com as conquistas. Atribuir o
+/// tipo do serviço direto obrigaria o `layout` a conhecer `PathBuf` e a lista
+/// de arquivos de uma tarefa, que é coisa que a tela nunca desenha.
+///
+/// TUDO JÁ VEM EM TEXTO: `format!` aloca, e alocar no laço do quadro é a única
+/// coisa que este programa não faz.
+#[derive(Clone, Debug, Default)]
+pub struct DownloadRow {
+    /// A SELEÇÃO É POR ISTO, não por posição: uma tarefa que termina reordena
+    /// a lista, e com índice o dedo mira uma coisa e o `A` acerta outra.
+    pub id: u64,
+    pub titulo: String,
+    pub rotulo: String,
+    pub tamanho: String,
+    pub velocidade: String,
+    pub falta: String,
+    pub motivo: String,
+    pub caminho: String,
+    /// 0..1, já clampado no serviço.
+    pub fracao: f32,
+    /// 0 acento, 1 verde, 2 amarelo, 3 apagado.
+    pub cor: u8,
+    /// (o que está na vez, quantos).
+    pub arquivos: (u8, u8),
+}
+
+/// O que a tela de downloads pede ao laço.
+///
+/// PELO MESMO CAMINHO DA AÇÃO DA FICHA: o tratador de entrada não fala com
+/// serviço nenhum; ele deposita o pedido e o laço age no quadro seguinte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadAction {
+    /// Pausa, retoma ou tenta de novo — o que fizer sentido para o estado.
+    Principal(u64),
+    /// Cancela. DOIS APERTOS.
+    Cancelar(u64),
+    /// Começa o fluxo de entrada da conta.
+    Entrar,
+    /// Cola o token da área de transferência.
+    ColarToken,
+    /// Troca a unidade de destino.
+    Pasta(i32),
 }
 
 /// Uma fonte cadastrada, como as configurações a mostram.
@@ -404,6 +474,43 @@ pub struct UiState {
     pub avatar: i32,
     /// Endereco da foto, que e a chave do cache dela.
     pub avatar_url: String,
+
+    /* ---------------- downloads ---------------- */
+    /// A fila, na ordem em que a tela mostra.
+    pub downloads: Vec<DownloadRow>,
+    /// Qual tarefa esta em foco, POR IDENTIDADE. Zero quando nenhuma.
+    pub download_pick: u64,
+    /// A posicao correspondente, derivada a cada quadro por varredura linear
+    /// (sao no maximo dezesseis linhas — e uma varredura de nada). So para
+    /// desenhar; ninguem decide nada com ela.
+    pub download_sel: usize,
+    /// A tarefa com cancelamento armado, ou zero.
+    ///
+    /// EXPIRA QUANDO O FOCO SAI DA LINHA OU QUANDO A TELA E DEIXADA, NUNCA POR
+    /// TEMPO: um "expira em 3 s" obrigaria o laco a acordar em T+3 s so para
+    /// apagar um texto, e "nada de laco que acorda a toa" e regra desta casa.
+    pub download_confirm: u64,
+    /// A linha de estado do download.
+    ///
+    /// CAMPO PROPRIO E NAO `ui.status`: aquele e reescrito a cada resposta do
+    /// Xbox, entao a frase do download seria apagada por uma varredura de
+    /// conquistas que ninguem pediu.
+    pub download_status: String,
+    /// Uma linha sobre a conta do Real-Debrid, quando ha o que dizer.
+    pub download_conta: String,
+    /// "312 GB livres em D:".
+    pub download_livre: String,
+    /// Onde os jogos sao gravados.
+    pub download_pasta: String,
+    pub downloads_ativos: u8,
+    pub downloads_falhas: u8,
+    /// Ha conta do Real-Debrid utilizavel? E o que decide se o botao da ficha
+    /// enfileira ou entrega ao sistema.
+    pub debrid_ok: bool,
+    /// O codigo grande da tela de entrada. Vazio quando nao ha fluxo aberto.
+    pub device_code: String,
+    /// O texto que digitar o token esta montando.
+    pub token_draft: String,
 }
 
 impl Default for UiState {
@@ -436,6 +543,19 @@ impl Default for UiState {
             gamerscore: String::new(),
             avatar: -1,
             avatar_url: String::new(),
+            downloads: Vec::new(),
+            download_pick: 0,
+            download_sel: 0,
+            download_confirm: 0,
+            download_status: String::new(),
+            download_conta: String::new(),
+            download_livre: String::new(),
+            download_pasta: String::new(),
+            downloads_ativos: 0,
+            downloads_falhas: 0,
+            debrid_ok: false,
+            device_code: String::new(),
+            token_draft: String::new(),
         }
     }
 }
@@ -550,12 +670,30 @@ pub fn build<'a>(
      *
      * O cabeçalho fica — é o que diz onde a pessoa está e como voltar. O que
      * some é a grade. */
+    /* A FILA DE DOWNLOADS É ABA PELO MESMO MOTIVO DAS CONFIGURAÇÕES. Numa tela
+     * de televisão, com um controle na mão, sobreposição é o pior dos dois
+     * mundos: a grade continua atrás disputando a atenção, e não fica claro se
+     * o direcional anda nela ou na caixa da frente. */
+    if ui.screen == Screen::Downloads {
+        downloads(&mut list, theme, atlas, fonts, ui, width, height);
+        if let Some(board) = ui.keyboard.as_ref() {
+            let text = match board.target {
+                Typing::Search => &ui.query,
+                Typing::SourceUrl => &ui.source_draft,
+                Typing::DebridToken => &ui.token_draft,
+            };
+            keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
+        }
+        return Some(list);
+    }
+
     if ui.screen == Screen::Settings {
         settings(&mut list, theme, atlas, fonts, ui, width, height);
         if let Some(board) = ui.keyboard.as_ref() {
             let text = match board.target {
                 Typing::Search => &ui.query,
                 Typing::SourceUrl => &ui.source_draft,
+                Typing::DebridToken => &ui.token_draft,
             };
             keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
         }
@@ -586,6 +724,7 @@ pub fn build<'a>(
         let text = match board.target {
             Typing::Search => &ui.query,
             Typing::SourceUrl => &ui.source_draft,
+            Typing::DebridToken => &ui.token_draft,
         };
         keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
     }
@@ -743,6 +882,18 @@ fn detail(
     // instalado se joga. É o mesmo botão, e é a ação principal dos dois casos.
     let primary_label = match source {
         Source::Catalogue => "BAIXAR",
+        /* O QUE A VITRINE BAIXOU NEM SEMPRE SE JOGA, E O BOTÃO TEM QUE DIZER
+         * ISSO. Um repack cujo conteúdo é `.rar` termina numa pasta, e um chip
+         * dizendo "JOGAR" que abre o Explorer é pior que um chip honesto.
+         *
+         * DERIVADO DO ALVO, sem estado novo: o marcador `vitrine.jogo` já
+         * escolheu o alvo quando o download terminou, e a extensão dele é a
+         * mesma informação. Devolve `&'static str`; nada aloca aqui.
+         *
+         * A LIMITAÇÃO FICA DITA NA TELA: "ABRIR A PASTA" é a única parte deste
+         * fluxo que não se completa com o controle, porque o Explorer não se
+         * opera com um. Não extraímos — ver a nota em `download::varrer_pasta`. */
+        Source::Local => rotulo_local(library.target(game)),
         _ => "\u{25b6} JOGAR",
     };
     x += chip(
@@ -1060,6 +1211,318 @@ fn detail(
 /* ------------------------------------------------------------------ */
 /* Configurações                                                      */
 /* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* A fila de downloads                                                */
+/* ------------------------------------------------------------------ */
+
+/// Quantas linhas cabem antes de a lista deslizar.
+///
+/// A ROLAGEM POR JANELA NÃO É ENFEITE: sem ela, da sétima tarefa em diante não
+/// há como focar — e portanto não há como pausar, cancelar nem sequer LER por
+/// que ela não anda, com um controle na mão. "+3 na fila" seria uma tela que
+/// quebra numa noite de uso normal.
+const LINHAS_VISIVEIS: usize = 6;
+
+/// A tela da fila de downloads.
+///
+/// AS TRÊS COLUNAS NUMÉRICAS SÃO ANCORADAS EM X FIXO, fração do painel, nunca
+/// fluídas pelo texto: `"9,8 MB/s"` virando `"12,3 MB/s"` empurraria a coluna
+/// do tempo duas vezes por segundo, e a tela inteira respiraria.
+fn downloads(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    width: f32,
+    height: f32,
+) {
+    let side = m::page_side(width);
+    let panel_w = width - side * 2.0;
+    // Mesmo topo das configurações e da grade: uma aba começa onde a anterior
+    // começava, senão o conteúdo pula de altura ao trocar de aba.
+    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT
+        + m::SECTION_GAP
+        + m::BUTTON_H_COMPACT
+        + m::SECTION_GAP;
+
+    let titulo_font = atlas.font(fonts.brand);
+    let linha_font = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let chip_font = atlas.font(fonts.chip);
+
+    let pad = 28.0;
+    let row_h = 84.0;
+    let row_gap = 10.0;
+
+    list.text(titulo_font, side, top, "DOWNLOADS", theme.foreground);
+    let mut y = top + titulo_font.line_height + 18.0;
+
+    // Uma linha sobre a conta e o espaço, sempre no mesmo lugar.
+    let cabecalho = if !ui.download_conta.is_empty() {
+        &ui.download_conta
+    } else if !ui.download_status.is_empty() {
+        &ui.download_status
+    } else {
+        &ui.download_livre
+    };
+    if !cabecalho.is_empty() {
+        list.text(
+            micro,
+            side,
+            y,
+            &micro.elide(cabecalho, panel_w),
+            theme.muted_text,
+        );
+    }
+    y += micro.line_height + 14.0;
+
+    /* SEM CONTA E SEM FILA, O PAINEL VIRA A TELA DE ENTRADA. Ela é feita SÓ
+     * COM O CONTROLE: o código grande vai para o telefone, e os outros dois
+     * caminhos existem para quem tiver teclado por perto. */
+    if !ui.debrid_ok && ui.downloads.is_empty() {
+        entrada_debrid(list, theme, atlas, fonts, ui, side, y, panel_w);
+        return;
+    }
+
+    if ui.downloads.is_empty() {
+        list.bordered(
+            side,
+            y,
+            panel_w,
+            row_h,
+            alpha(theme.foreground, 0.04),
+            alpha(theme.foreground, 0.14),
+            1.0,
+            theme.corner_radius,
+        );
+        list.text_centered_y(
+            linha_font,
+            side + pad,
+            y,
+            row_h,
+            "Nada baixando. Escolha um titulo do catalogo e aperte BAIXAR.",
+            theme.muted_text,
+        );
+        return;
+    }
+
+    /* A JANELA DESLIZA PARA MANTER A SELEÇÃO DENTRO. Não há barra e não há
+     * componente de rolagem: são duas contas. */
+    let visiveis = LINHAS_VISIVEIS.min(
+        (((height - y - m::PAGE_BOTTOM - 60.0) / (row_h + row_gap)).floor() as usize).max(1),
+    );
+    let primeira = ui.download_sel.saturating_sub(visiveis.saturating_sub(1));
+
+    for (posicao, linha) in ui
+        .downloads
+        .iter()
+        .enumerate()
+        .skip(primeira)
+        .take(visiveis)
+    {
+        let focada = posicao == ui.download_sel;
+        let cor = match linha.cor {
+            1 => theme.green,
+            2 => theme.yellow,
+            3 => theme.muted_text,
+            _ => theme.accent,
+        };
+
+        list.bordered(
+            side,
+            y,
+            panel_w,
+            row_h,
+            alpha(theme.foreground, if focada { 0.08 } else { 0.035 }),
+            if focada {
+                theme.accent
+            } else {
+                alpha(theme.foreground, 0.12)
+            },
+            if focada { 2.0 } else { 1.0 },
+            theme.corner_radius,
+        );
+
+        // As colunas numéricas, da direita para a esquerda, em x FIXO.
+        let col_falta = side + panel_w - pad - panel_w * 0.12;
+        let col_velocidade = col_falta - panel_w * 0.14;
+        let col_rotulo = col_velocidade - panel_w * 0.20;
+
+        list.text(
+            linha_font,
+            side + pad,
+            y + 14.0,
+            &linha_font.elide(&linha.titulo, col_rotulo - side - pad - 12.0),
+            theme.foreground,
+        );
+        list.text(micro, col_rotulo, y + 16.0, &linha.rotulo, cor);
+        if !linha.velocidade.is_empty() {
+            list.text(
+                micro,
+                col_velocidade,
+                y + 16.0,
+                &linha.velocidade,
+                theme.muted_text,
+            );
+        }
+        if !linha.falta.is_empty() {
+            list.text(micro, col_falta, y + 16.0, &linha.falta, theme.muted_text);
+        }
+
+        // A segunda linha: caminho, arquivo da vez, tamanho — ou o motivo.
+        let detalhe = if !linha.motivo.is_empty() {
+            linha.motivo.clone()
+        } else {
+            let mut texto = linha.caminho.clone();
+            if linha.arquivos.1 > 1 {
+                texto.push_str(" · arquivo ");
+                texto.push_str(&linha.arquivos.0.to_string());
+                texto.push_str(" de ");
+                texto.push_str(&linha.arquivos.1.to_string());
+            }
+            if !linha.tamanho.is_empty() {
+                texto.push_str(" · ");
+                texto.push_str(&linha.tamanho);
+            }
+            texto
+        };
+        list.text(
+            micro,
+            side + pad,
+            y + 14.0 + linha_font.line_height + 4.0,
+            &micro.elide(&detalhe, panel_w - pad * 2.0),
+            if linha.motivo.is_empty() {
+                theme.muted_text
+            } else {
+                theme.yellow
+            },
+        );
+
+        /* A BARRA EXISTE EM TODOS OS ESTADOS, dentro da moldura: nada aparece
+         * nem some quando a tarefa muda de estado, só muda de cor e de
+         * comprimento. Aparecer e sumir é o que faz a tela piscar. */
+        let barra_y = y + row_h - 12.0;
+        let barra_w = panel_w - pad * 2.0;
+        list.rect(
+            side + pad,
+            barra_y,
+            barra_w,
+            3.0,
+            alpha(theme.foreground, 0.14),
+            1.0,
+        );
+        if linha.fracao > 0.0 {
+            list.rect(
+                side + pad,
+                barra_y,
+                barra_w * linha.fracao,
+                3.0,
+                cor,
+                1.0,
+            );
+        }
+
+        y += row_h + row_gap;
+    }
+
+    // O rodapé: o que os botões fazem NESTA linha, e não em geral.
+    let rodape = if ui.download_confirm != 0 {
+        "X DE NOVO PARA CANCELAR"
+    } else {
+        "A  PAUSAR / RETOMAR      X  CANCELAR      LB/RB  PASTA      B  VOLTAR"
+    };
+    list.text(
+        chip_font,
+        side,
+        (height - m::PAGE_BOTTOM - chip_font.line_height).max(y + 8.0),
+        rodape,
+        if ui.download_confirm != 0 {
+            theme.yellow
+        } else {
+            alpha(theme.foreground, 0.45)
+        },
+    );
+
+    if !ui.download_pasta.is_empty() {
+        let texto = format!("PASTA: {}", ui.download_pasta);
+        list.text(
+            chip_font,
+            side + panel_w - chip_font.measure(&texto),
+            (height - m::PAGE_BOTTOM - chip_font.line_height).max(y + 8.0),
+            &texto,
+            alpha(theme.foreground, 0.45),
+        );
+    }
+}
+
+/// A entrada da conta, feita só com o controle.
+#[allow(clippy::too_many_arguments)]
+fn entrada_debrid(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    x: f32,
+    y: f32,
+    largura: f32,
+) {
+    /* O CÓDIGO É A COISA GRANDE DA TELA, e não o título.
+     *
+     * Quem está aqui está com o telefone na mão a dois metros da televisão e
+     * precisa LER SEIS CARACTERES. Dar a fonte maior ao cabeçalho — que é a
+     * escolha óbvia e a errada — deixa o único dado acionável da tela pequeno.
+     * MEDIDO NA CAPTURA: com a ordem invertida, o código sai com menos de um
+     * terço da altura do cabeçalho. */
+    let titulo = atlas.font(fonts.brand);
+    let corpo = atlas.font(fonts.sub);
+    let codigo = atlas.font(fonts.detail_title);
+    let chip_font = atlas.font(fonts.chip);
+
+    list.text(titulo, x, y, "REAL-DEBRID", theme.foreground);
+    let mut linha_y = y + titulo.line_height + 16.0;
+    list.text(
+        corpo,
+        x,
+        linha_y,
+        "Abra  real-debrid.com/device  no telefone e digite:",
+        theme.muted_text,
+    );
+    linha_y += corpo.line_height + 22.0;
+
+    /* O CÓDIGO GRANDE OU O CONVITE, NO MESMO LUGAR E COM A MESMA ALTURA. Se o
+     * código aparecesse abaixo do convite, apertar `A` empurraria os três
+     * botões para baixo — e a pessoa que já estava com o dedo no `X` acertaria
+     * outra coisa. */
+    let texto = if ui.device_code.is_empty() {
+        "- - - - - -"
+    } else {
+        &ui.device_code
+    };
+    list.text(
+        codigo,
+        x,
+        linha_y,
+        texto,
+        if ui.device_code.is_empty() {
+            alpha(theme.foreground, 0.28)
+        } else {
+            theme.accent
+        },
+    );
+    linha_y += codigo.line_height + 26.0;
+
+    list.text(
+        chip_font,
+        x,
+        linha_y,
+        "A  ENTRAR COM CODIGO      X  COLAR O TOKEN      Y  DIGITAR O TOKEN",
+        alpha(theme.foreground, 0.55),
+    );
+    let _ = largura;
+}
 
 /// A tela onde as fontes de catálogo se administram.
 fn settings(
@@ -1414,14 +1877,38 @@ fn header(
         mode_w += chip_width(chip_font, mode.label(), true);
     }
 
+    /* A LARGURA DO CHIP DE DOWNLOADS É MEDIDA UMA VEZ COM O RÓTULO MAIS LARGO
+     * POSSÍVEL, e o texto curto é desenhado centralizado dentro dela. Ver a
+     * nota em `chip_min`: o grupo é ancorado à direita e soma as larguras, e
+     * um rótulo que engorda quando o segundo download entra na fila empurra a
+     * busca e os três filtros para a esquerda no meio de um quadro. */
+    let downloads_w = chip_width(chip_font, "DOWNLOADS 99", true);
+    let downloads_label = downloads_text(ui);
+
+    // A busca encolhe até 140 antes de o grupo encostar na marca do tema.
     let search_w = (width * 0.26).min(300.0).max(190.0);
     let settings_w = chip_width(chip_font, "SETTINGS", true);
     let account_label = account_text(ui);
-    let account_w = chip_width(chip_font, &account_label, true);
+    /* O botão da conta também passa por uma largura mínima medida sobre o
+     * rótulo mais largo: sem isso, conectar a conta troca "ENTRAR NO XBOX" pela
+     * gamertag e o cabeçalho inteiro escorrega — um pop-in que já existia. */
+    let account_min = chip_width(chip_font, "ENTRAR NO XBOX", true);
+    let account_w = chip_width(chip_font, &account_label, true).max(account_min);
 
-    let group_w =
-        mode_w + m::HEADER_GAP + search_w + m::HEADER_GAP + settings_w + m::HEADER_GAP + account_w;
-    let mut x = width - side - group_w;
+    let group_w = mode_w
+        + m::HEADER_GAP
+        + search_w
+        + m::HEADER_GAP
+        + downloads_w
+        + m::HEADER_GAP
+        + settings_w
+        + m::HEADER_GAP
+        + account_w;
+    /* O PISO EXISTE PORQUE AGORA SÃO SETE ITENS. Sem ele, em tela estreita o
+     * grupo passa por cima do nome do tema — e um texto por cima de outro é a
+     * única coisa que este desenho não sabe consertar sozinho. */
+    let marca_fim = brand_x + brand.measure("VITRINE") + 12.0;
+    let mut x = (width - side - group_w).max(marca_fim + m::HEADER_GAP);
 
     for (i, mode) in Mode::ALL.iter().enumerate() {
         let selected = *mode == ui.mode;
@@ -1436,6 +1923,23 @@ fn header(
     search_box(list, theme, atlas, fonts, x, center, search_w, ui);
     x += search_w + m::HEADER_GAP;
 
+    /* UMA FALHA ENQUANTO A PESSOA ESTÁ NA BIBLIOTECA TEM QUE APARECER NA
+     * BIBLIOTECA, senão "falhou" é um estado que só existe para quem já foi
+     * olhar. Cor não muda largura, então nada se move. */
+    x += chip_min(
+        list,
+        theme,
+        atlas,
+        fonts,
+        x,
+        center,
+        &downloads_label,
+        downloads_w,
+        ui.downloads_falhas > 0,
+        ui.focus == Focus::Header(H_DOWNLOADS),
+        false,
+    ) + m::HEADER_GAP;
+
     x += chip(
         list,
         theme,
@@ -1445,13 +1949,13 @@ fn header(
         center,
         "SETTINGS",
         false,
-        ui.focus == Focus::Header(4),
+        ui.focus == Focus::Header(H_SETTINGS),
         false,
     ) + m::HEADER_GAP;
 
     // A conta do Xbox ganha destaque de botão primário quando ainda não está
     // conectada: é a única ação do cabeçalho que muda o conteúdo da tela.
-    let account_w = chip(
+    let account_w = chip_min(
         list,
         theme,
         atlas,
@@ -1459,8 +1963,9 @@ fn header(
         x,
         center,
         &account_label,
+        account_min,
         ui.gamertag.is_some(),
-        ui.focus == Focus::Header(5),
+        ui.focus == Focus::Header(H_CONTA),
         ui.gamertag.is_none(),
     );
 
@@ -1504,6 +2009,36 @@ fn account_text(ui: &UiState) -> String {
         (Some(tag), _) => tag.to_uppercase(),
         (None, true) => "CONECTANDO".to_string(),
         (None, false) => "ENTRAR NO XBOX".to_string(),
+    }
+}
+
+/// O verbo do botão principal de um jogo que a Vitrine baixou.
+///
+/// PURA E SEM ALOCAÇÃO: devolve `&'static str`, e é chamada uma vez por quadro
+/// da ficha. Ver a nota no chamador para o porquê de existir.
+pub fn rotulo_local(alvo: &str) -> &'static str {
+    let baixo = alvo.to_ascii_lowercase();
+    let nome = baixo.rsplit(['/', '\\']).next().unwrap_or(&baixo);
+    if nome.ends_with(".msi") || (nome.ends_with(".exe") && nome.starts_with("setup")) {
+        // O instalador roda porque ALGUÉM ESCOLHEU E APERTOU. Nada automático.
+        return "INSTALAR";
+    }
+    if nome.ends_with(".exe") {
+        return "\u{25b6} JOGAR";
+    }
+    "ABRIR A PASTA"
+}
+
+/// O rótulo do chip de downloads.
+///
+/// "DOWNLOADS" parado, "DOWNLOADS 3" com tarefas ativas. A LARGURA NÃO MUDA
+/// porque `chip_min` reserva a do rótulo mais largo — então nada se move
+/// quando o número aparece.
+pub fn downloads_text(ui: &UiState) -> String {
+    if ui.downloads_ativos == 0 {
+        "DOWNLOADS".to_string()
+    } else {
+        format!("DOWNLOADS {}", ui.downloads_ativos)
     }
 }
 
@@ -1594,12 +2129,43 @@ fn chip(
     focused: bool,
     primary: bool,
 ) -> f32 {
+    chip_min(
+        list, theme, atlas, fonts, x, center, text, 0.0, selected, focused, primary,
+    )
+}
+
+/// O mesmo botão, com largura MÍNIMA.
+///
+/// POR QUE ISTO EXISTE: o grupo da direita do cabeçalho é ancorado em
+/// `x = largura - lado - largura_do_grupo` e SOMA as larguras antes de
+/// desenhar. Um rótulo que engorda quando o segundo download entra na fila
+/// empurra a busca e os três filtros para a esquerda, sozinho, no meio de um
+/// quadro.
+///
+/// ISTO CONSERTA UM POP-IN QUE A VITRINE JÁ TINHA: a largura do botão da conta
+/// é medida sobre o texto dele, que muda de "ENTRAR NO XBOX" para a gamertag
+/// mais a pontuação quando a conta conecta — e o cabeçalho inteiro escorrega.
+/// Os dois passam por aqui.
+#[allow(clippy::too_many_arguments)]
+fn chip_min(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    x: f32,
+    center: f32,
+    text: &str,
+    min_w: f32,
+    selected: bool,
+    focused: bool,
+    primary: bool,
+) -> f32 {
     let font = atlas.font(if primary || selected {
         fonts.chip_bold
     } else {
         fonts.chip
     });
-    let w = chip_width(font, text, true);
+    let w = chip_width(font, text, true).max(min_w);
     let h = m::BUTTON_H_COMPACT;
     let y = center - h * 0.5;
 
@@ -1893,7 +2459,20 @@ fn card(
     // 5 e 6. Título sobre a capa e barra de progresso, ancorados no pé.
     let progress_bottom = y + cover_h - m::COVER_PAD;
     let bar_w = w - m::COVER_PAD * 2.0;
-    let progress = library.progress(game);
+
+    /* A MESMA CALHA MOSTRA AS DUAS COISAS, e nunca as duas ao mesmo tempo.
+     *
+     * A calha já é desenhada INCONDICIONALMENTE, e um título de catálogo tem
+     * progresso de conquistas zero — então ela está ali, vazia, esperando. Um
+     * download em andamento a preenche com o acento em vez do primeiro plano.
+     * NENHUM RETÂNGULO NOVO, NENHUM DESLOCAMENTO: uma segunda barra empurraria
+     * o título de TODOS os cartões, inclusive os que não estão baixando. */
+    let baixando = library.baixando.get(game).copied().unwrap_or(crate::library::SEM_DOWNLOAD);
+    let (progress, barra_cor) = if baixando <= 100 {
+        (baixando as f32 / 100.0, theme.accent)
+    } else {
+        (library.progress(game), theme.bright_foreground)
+    };
     list.rect(
         x + m::COVER_PAD,
         progress_bottom - m::PROGRESS_H,
@@ -1908,7 +2487,7 @@ fn card(
             progress_bottom - m::PROGRESS_H,
             bar_w * progress,
             m::PROGRESS_H,
-            theme.bright_foreground,
+            barra_cor,
             1.0,
         );
     }
@@ -1929,9 +2508,42 @@ fn card(
         line_y += cover_font.line_height;
     }
 
-    // 7. Pílula de estado, no canto superior esquerdo.
+    /* 7. Pílula de estado, no canto superior esquerdo.
+     *
+     * BAIXANDO GANHA A PÍLULA: dos dois, é o único que está mudando agora. E
+     * para um título de catálogo ela hoje NÃO EXISTE — ela ENTRA. Isso passa
+     * na regra de zero pop-in pela SEGUNDA cláusula ("entrar sem mexer no
+     * lugar das coisas"), porque é sobreposta à capa e não empurra nada. Não é
+     * verdade que "o lugar já estava ocupado", e a diferença importa.
+     *
+     * O RÓTULO É FIXO, SEM PORCENTAGEM: a largura da pílula é medida sobre o
+     * texto, então um número dentro dela faria a pílula respirar duas vezes por
+     * segundo em todo cartão visível — e transformar `u8` em texto aqui dentro
+     * seria `format!` no laço do quadro. O número mora na barra e na fila. */
     let completion = library.completion[game];
-    if completion != Completion::None {
+    if baixando <= 100 {
+        let font = atlas.font(fonts.micro_bold);
+        let label = "BAIXANDO";
+        let pill_w = font.measure(label) + 18.0;
+        list.bordered(
+            x + m::BADGE_MARGIN,
+            y + m::BADGE_MARGIN,
+            pill_w,
+            m::STATUS_PILL_H,
+            alpha(theme.accent, 0.82),
+            alpha(theme.bright_foreground, 0.20),
+            1.0,
+            m::STATUS_PILL_H * 0.5,
+        );
+        list.text_centered_y(
+            font,
+            x + m::BADGE_MARGIN + 9.0,
+            y + m::BADGE_MARGIN,
+            m::STATUS_PILL_H,
+            label,
+            theme.bright_foreground,
+        );
+    } else if completion != Completion::None {
         let font = atlas.font(fonts.micro_bold);
         let label = completion.label();
         let pill_w = font.measure(label) + 18.0;
@@ -2166,6 +2778,15 @@ pub enum Typing {
     Search,
     /// O endereço de uma fonte nova, nas configurações.
     SourceUrl,
+    /// O token privado do Real-Debrid.
+    ///
+    /// A RÉGUA DIZ QUE UMA TELA ACIMA DE ~30 APERTOS É UMA TELA QUE NINGUÉM
+    /// TERMINA, e um token tem 52 caracteres — por isso digitar é a TERCEIRA
+    /// opção da tela de entrada, atrás do código no telefone e de colar. Mas
+    /// ela EXISTE, porque a convenção desta casa é que nada exija teclado nem
+    /// mouse: recusar o teclado que a Vitrine já construiu e mandar largar um
+    /// arquivo na pasta seria exigir o Explorer, que é o que a regra proíbe.
+    DebridToken,
 }
 
 /// O estado do teclado enquanto ele está aberto.
@@ -2265,6 +2886,7 @@ pub fn keyboard(
         match board.target {
             Typing::Search => "buscar...",
             Typing::SourceUrl => "https://...",
+            Typing::DebridToken => "o token do Real-Debrid...",
         }
     } else {
         text

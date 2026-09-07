@@ -92,7 +92,19 @@ pub struct Library {
     /// Alvos da acao principal, no mesmo esquema dos nomes.
     target_keys: String,
     target_span: Vec<(u32, u32)>,
+    /// Percentual de download deste titulo, 0 a 100. `SEM_DOWNLOAD` quando nao
+    /// ha download nenhum.
+    ///
+    /// UM ARRAY PARALELO E NAO UM `Option` NO CARTAO: o desenho percorre estes
+    /// vetores em sequencia, e um `Option<f32>` por jogo seria um salto por
+    /// entrada num laco que hoje e linear. `u8` porque a barra do cartao tem
+    /// poucos pixels de largura — nenhuma casa decimal apareceria.
+    pub baixando: Vec<u8>,
 }
+
+/// Nao ha download deste titulo. Escolhido fora da faixa 0..=100 de propósito:
+/// zero seria "baixando, 0%", que e um estado de verdade e diferente.
+pub const SEM_DOWNLOAD: u8 = 255;
 
 impl Library {
     pub fn len(&self) -> usize {
@@ -118,6 +130,7 @@ impl Library {
         self.cover_span.clear();
         self.target_keys.clear();
         self.target_span.clear();
+        self.baixando.clear();
     }
 
     pub fn push(&mut self, title: &str, source: Source, minutes: u32, title_id: u64) -> usize {
@@ -136,6 +149,7 @@ impl Library {
         self.cover.push(-1);
         self.cover_span.push((0, 0));
         self.target_span.push((0, 0));
+        self.baixando.push(SEM_DOWNLOAD);
 
         self.title_span.len() - 1
     }
