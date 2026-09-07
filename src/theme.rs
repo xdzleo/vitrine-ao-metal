@@ -62,20 +62,20 @@ impl Theme {
     /// "Omakade Dark" — o tema usado quando não há tema do sistema para ler.
     /// É o das capturas de referência.
     pub fn omakade_dark() -> Self {
-        let dark_foreground = rgb(0x81b8a8);
+        let dark_foreground = rgb(0xaab3c5);
         Self {
-            name: "OMAKADE DARK",
-            accent: rgb(0x78a98f),
-            selection: rgb(0x31453b),
-            muted: rgb(0x53685b),
-            background: rgb(0x111c18),
-            dark_background: rgb(0x0c1512),
-            darker_background: rgb(0x090f0d),
-            lighter_background: rgb(0x23372b),
-            foreground: rgb(0xc1c497),
+            name: "SEU ESPAÇO DE JOGAR",
+            accent: rgb(0xc5b6ff),
+            selection: rgb(0x35304f),
+            muted: rgb(0x616b80),
+            background: rgb(0x10131c),
+            dark_background: rgb(0x0c0f17),
+            darker_background: rgb(0x070910),
+            lighter_background: rgb(0x202633),
+            foreground: rgb(0xe4e8f2),
             dark_foreground,
-            light_foreground: rgb(0xd6d5bc),
-            bright_foreground: rgb(0xf7e8b2),
+            light_foreground: rgb(0xeff1f9),
+            bright_foreground: rgb(0xffffff),
             // No Omakade `mutedText` é literalmente o `darkForeground`.
             muted_text: dark_foreground,
             red: rgb(0xff7166),
@@ -84,7 +84,7 @@ impl Theme {
             cyan: rgb(0x8cd3cb),
             blue: rgb(0x7da6ff),
             magenta: rgb(0xd2689c),
-            corner_radius: 10.0,
+            corner_radius: 14.0,
         }
     }
 }
@@ -96,11 +96,11 @@ impl Theme {
 /// abrir os dois projetos.
 pub mod metrics {
     /// `ColumnLayout.anchors.topMargin` da tela da biblioteca.
-    pub const PAGE_TOP: f32 = 24.0;
+    pub const PAGE_TOP: f32 = 32.0;
     /// `anchors.bottomMargin`.
-    pub const PAGE_BOTTOM: f32 = 16.0;
+    pub const PAGE_BOTTOM: f32 = 76.0;
     /// `ColumnLayout.spacing` entre as faixas da página.
-    pub const SECTION_GAP: f32 = 20.0;
+    pub const SECTION_GAP: f32 = 24.0;
 
     /// `Math.max(22, root.width * 0.032)`.
     pub fn page_side(width: f32) -> f32 {
@@ -108,18 +108,18 @@ pub mod metrics {
     }
 
     /// Altura do `GlassButton` compacto e do normal.
-    pub const BUTTON_H_COMPACT: f32 = 34.0;
+    pub const BUTTON_H_COMPACT: f32 = 56.0;
     pub const BUTTON_H: f32 = 42.0;
     pub const BUTTON_MIN_W_COMPACT: f32 = 76.0;
     pub const BUTTON_MIN_W: f32 = 104.0;
     pub const BUTTON_PAD_COMPACT: f32 = 11.0;
     pub const BUTTON_PAD: f32 = 15.0;
     /// Folga total que o texto ganha dentro do botão, além do padding.
-    pub const BUTTON_EXTRA_COMPACT: f32 = 22.0;
+    pub const BUTTON_EXTRA_COMPACT: f32 = 40.0;
     pub const BUTTON_EXTRA: f32 = 30.0;
 
     /// Campo de busca: altura, glifo à esquerda e recuo do texto.
-    pub const SEARCH_H: f32 = 38.0;
+    pub const SEARCH_H: f32 = 64.0;
     pub const SEARCH_ICON_X: f32 = 13.0;
     pub const SEARCH_TEXT_X: f32 = 36.0;
 
@@ -128,23 +128,23 @@ pub mod metrics {
     pub const BRAND_GAP: f32 = 11.0;
     pub const MODE_GAP: f32 = 5.0;
     pub const SOURCE_ROW_GAP: f32 = 12.0;
-    pub const SOURCE_CHIP_GAP: f32 = 5.0;
+    pub const SOURCE_CHIP_GAP: f32 = 10.0;
     pub const ORGANIZE_GAP: f32 = 6.0;
 
     /// Marca do topo esquerdo.
-    pub const BRAND_ICON: f32 = 34.0;
+    pub const BRAND_ICON: f32 = 56.0;
 
     /// Grade: `Math.floor(width / 210)`, preso entre 2 e 8 colunas.
-    pub const GRID_COLUMN_TARGET: f32 = 210.0;
+    pub const GRID_COLUMN_TARGET: f32 = 320.0;
     pub const GRID_MIN_COLUMNS: u32 = 2;
-    pub const GRID_MAX_COLUMNS: u32 = 8;
+    pub const GRID_MAX_COLUMNS: u32 = 6;
     /// `anchors.rightMargin` da grade — a calha da barra de rolagem.
     pub const GRID_RIGHT: f32 = 20.0;
     /// Sobra da célula sobre a capa: `cellHeight = round(cellWidth*1.5) + 64`.
-    pub const CELL_EXTRA_H: f32 = 64.0;
+    pub const CELL_EXTRA_H: f32 = 96.0;
     /// Recuos do cartão dentro da célula.
-    pub const CARD_INSET_X: f32 = 8.0;
-    pub const CARD_INSET_Y: f32 = 7.0;
+    pub const CARD_INSET_X: f32 = 14.0;
+    pub const CARD_INSET_Y: f32 = 10.0;
 
     /// Barra de rolagem: trilho, polegar e altura mínima do polegar.
     pub const SCROLL_TRACK_W: f32 = 16.0;

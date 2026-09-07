@@ -660,6 +660,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Abrir direto nas configuracoes. Serve para quem so quer cadastrar uma
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
+    let mut preview_size: Option<(i32, i32)> = None;
     let mut open_detail = false;
     let mut open_downloads = false;
     /* Quantas tarefas sinteticas encher a tela de downloads. Zero e o normal. */
@@ -701,6 +702,13 @@ unsafe fn run() -> windows::core::Result<()> {
         match arg.as_str() {
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--shot" => shot = args.next(),
+            "--ui-size" => {
+                preview_size = args.next().and_then(|v| {
+                    let (w, h) = v.split_once('x')?;
+                    let (w, h): (i32, i32) = (w.parse().ok()?, h.parse().ok()?);
+                    (w >= 1280 && h >= 720 && w <= 3840 && h <= 2160).then_some((w, h))
+                });
+            }
             "--settings" => open_settings = true,
             "--no-dstorage" => no_dstorage = true,
             "--dstorage-capacity" => {
@@ -897,8 +905,8 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    let width = GetSystemMetrics(SM_CXSCREEN);
-    let height = GetSystemMetrics(SM_CYSCREEN);
+    let (width, height) = preview_size.filter(|_| shot.is_some()).unwrap_or_else(||
+        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
 
     /* ---------------- janela ---------------- */
     let instance = GetModuleHandleW(None)?;
@@ -1893,6 +1901,8 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut download_action = None;
         let mut token_submit = None;
         let mut folder_submit = None;
+        let input_screen = ui.screen;
+        let keyboard_was_open = ui.keyboard.is_some();
         apply_input(
             &pending,
             &mut ui,
@@ -2249,7 +2259,10 @@ unsafe fn run() -> windows::core::Result<()> {
          * botões significam outra coisa, e trocar de aba por baixo de uma tela
          * que a pessoa está lendo é o tipo de coisa que faz ninguém confiar no
          * controle. */
-        if ui.screen == layout::Screen::Library {
+        if ui.screen == layout::Screen::Library
+            && input_screen == layout::Screen::Library
+            && !keyboard_was_open && ui.keyboard.is_none()
+        {
             if pending.favorite {
                 if let Some(&game) = visible.get(ui.selected) {
                     let game = game as usize;
@@ -2303,7 +2316,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * bloco não olhava se o teclado estava aberto. Confirmar um endereço de
          * fonte também fechava as configurações. O `pending.accept` vinte e
          * seis linhas abaixo já tinha a guarda; este não tinha. */
-        if pending.settings && ui.keyboard.is_none() {
+        if pending.settings && !keyboard_was_open && ui.keyboard.is_none() {
             ui.screen = if ui.screen == layout::Screen::Settings
                 || ui.screen == layout::Screen::Downloads
             {
@@ -2329,7 +2342,10 @@ unsafe fn run() -> windows::core::Result<()> {
             sources.send(sources::Command::Add(url));
         }
 
-        if ui.screen == layout::Screen::Settings {
+        if ui.screen == layout::Screen::Settings
+            && input_screen == layout::Screen::Settings
+            && !keyboard_was_open && ui.keyboard.is_none()
+        {
             /* AS CONFIGURAÇÕES PELO CONTROLE, agora em seções.
              *
              * CIMA E BAIXO trocam de seção, ESQUERDA E DIREITA escolhem a ação
@@ -3106,23 +3122,24 @@ unsafe fn run() -> windows::core::Result<()> {
 /// Fica separado do laço porque a bancada de medição precisa exatamente do
 /// mesmo atlas: comparar montagens com fontes diferentes não compararia nada.
 fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
+    let ui_px = |pixels: f32| (pixels * (width / 1920.0).max(0.75)).round() as u32;
     // O título sobre a capa acompanha a largura do cartão, que depende do
     // monitor; os outros tamanhos são fixos, como no original.
     let cover_px = (card_width_for(width) * 0.078).max(12.0).round() as u32;
 
     let keys = [
-        FontKey::new(15, Weight::Bold),       // marca
-        FontKey::new(8, Weight::Normal),      // tema, legenda do controle
-        FontKey::new(8, Weight::Bold),        // pílula de estado
-        FontKey::new(9, Weight::Normal),      // contagens
-        FontKey::new(9, Weight::DemiBold),    // "SYNCING"
-        FontKey::new(10, Weight::Normal),     // subtítulo do cartão
-        FontKey::new(11, Weight::Medium),     // botões e busca
-        FontKey::new(11, Weight::DemiBold),   // botão selecionado
-        FontKey::new(13, Weight::DemiBold),   // título do cartão
+        FontKey::new(ui_px(32.0), Weight::Bold),
+        FontKey::new(ui_px(20.0), Weight::Normal),
+        FontKey::new(ui_px(20.0), Weight::DemiBold),
+        FontKey::new(ui_px(22.0), Weight::Normal),
+        FontKey::new(ui_px(22.0), Weight::DemiBold),
+        FontKey::new(ui_px(26.0), Weight::Normal),
+        FontKey::new(ui_px(26.0), Weight::Medium),
+        FontKey::new(ui_px(26.0), Weight::DemiBold),
+        FontKey::new(ui_px(28.0), Weight::DemiBold),
         FontKey::new(cover_px, Weight::Bold), // título sobre a capa
-        FontKey::new(16, Weight::DemiBold),   // estado vazio
-        FontKey::new(11, Weight::Normal),     // estado vazio
+        FontKey::new(detail_px(width, 28.0), Weight::DemiBold),
+        FontKey::new(detail_px(width, 18.0), Weight::Normal),
         FontKey::new(42, Weight::Light),      // marca do estado vazio
         // A ficha do jogo. Os tamanhos vêm da captura de referência do Omakade,
         // que é de 1600 de largura, escalados para esta tela.
@@ -3148,8 +3165,9 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
         detail_value: 14,
     };
 
-    // "monospace" no Omakade; no Windows o equivalente instalado é o Consolas.
-    let atlas = text::build(&["Consolas", "Cascadia Mono", "Courier New"], &keys)?;
+    // Sans-serif nativa, rasterizada uma vez por tamanho: sem fonte remota
+    // ou rasterização adicional no caminho de navegação.
+    let atlas = text::build(&["Segoe UI", "Arial"], &keys)?;
     Ok((atlas, fonts))
 }
 
@@ -3285,12 +3303,13 @@ fn apply_input(
         return;
     }
 
-    if pending.toggle_search {
+    if pending.toggle_search && ui.screen == layout::Screen::Library {
         /* `Y` ABRE O TECLADO, e não só o foco no campo. Focar um campo de texto
          * sem teclado é o que existia antes, e com um controle na mão isso é um
          * campo que nunca recebe uma letra. */
         ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Search));
         ui.focus = Focus::Search;
+        return;
     }
 
     /* AQUI HAVIA UM SEGUNDO TRATADOR DE BUSCA, e ele foi removido.
@@ -3313,7 +3332,9 @@ fn apply_input(
         if ui.screen != layout::Screen::Library {
             ui.screen = layout::Screen::Library;
         } else {
-            *running = false;
+            // B volta ao conteúdo. Sair do dashboard não pode ser um
+            // segundo B acidental depois de fechar a ficha de um jogo.
+            ui.focus = Focus::Grid;
         }
         return;
     }
@@ -3321,7 +3342,16 @@ fn apply_input(
     /* A ficha do jogo tem navegação própria: as setas andam entre as ações em
      * vez de andar na grade. Reaproveitar a navegação da grade aqui faria a
      * seleção mudar por trás da ficha, e voltar cairia noutro jogo. */
+    if ui.screen == layout::Screen::Settings {
+        // As ações de ajustes são executadas pelo laço, sem mover a grade
+        // invisível nem reaproveitar o mesmo A que abriu esta tela.
+        return;
+    }
+
     if ui.screen == layout::Screen::Detail {
+        ui.achievement_row = ui.achievement_row.saturating_add(pending.down as usize)
+            .saturating_sub(pending.up as usize)
+            .min(ui.achievements.len().div_ceil(2).saturating_sub(1));
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
          * é o que fazia o foco sumir e o botão parecer morto. */
@@ -3362,14 +3392,22 @@ fn apply_input(
             at = at.saturating_sub(1);
         }
 
+        if pending.up > 0 && ui.screen == layout::Screen::Library {
+            ui.focus = Focus::Header(layout::H_DOWNLOADS + at.min(2));
+            return;
+        }
         if pending.down > 0 {
-            ui.focus = Focus::Grid;
+            ui.focus = if ui.screen == layout::Screen::Library {
+                if at >= layout::H_DOWNLOADS { Focus::Header(at - layout::H_DOWNLOADS) }
+                else { Focus::Sources(ui.source_filter) }
+            } else { Focus::Grid };
             return;
         }
 
         if pending.accept {
             match layout::HeaderAction::at(at) {
                 layout::HeaderAction::Mode(index) => {
+                    ui.screen = layout::Screen::Library;
                     ui.mode = library::Mode::ALL[index.min(2)];
                     // Trocar de filtro muda quem está visível; o item em foco
                     // pode ter saído da lista.
@@ -3485,6 +3523,21 @@ fn apply_input(
         return;
     }
 
+    if let Focus::Sources(at) = ui.focus {
+        let last = layout::SOURCES.len() - 1;
+        let at = at.saturating_add(pending.right as usize)
+            .saturating_sub(pending.left as usize).min(last);
+        ui.focus = Focus::Sources(at);
+        if pending.accept {
+            ui.source_filter = at;
+            ui.selected = 0;
+            ui.scroll = 0.0;
+        }
+        if pending.up > 0 { ui.focus = Focus::Header(0); }
+        if pending.down > 0 { ui.focus = Focus::Grid; }
+        return;
+    }
+
     let columns = grid.columns as usize;
     let count = visible.len();
     if count == 0 {
@@ -3493,7 +3546,7 @@ fn apply_input(
          * direcional inteiro — e a tela vazia é exatamente onde a pessoa mais
          * precisa alcançar a busca para desfazer o filtro que a esvaziou. */
         if pending.up > 0 {
-            ui.focus = Focus::Header(0);
+            ui.focus = Focus::Sources(ui.source_filter);
         }
         return;
     }
@@ -3526,7 +3579,7 @@ fn apply_input(
     for _ in 0..pending.up {
         let next = grid_up(ui.selected, columns);
         if next == ui.selected && ui.selected < columns {
-            ui.focus = Focus::Header(0);
+            ui.focus = Focus::Sources(ui.source_filter);
             return;
         }
         ui.selected = next;
@@ -3536,6 +3589,7 @@ fn apply_input(
         // Confirmar na grade abre a ficha do jogo, como no original.
         ui.detail = ui.selected;
         ui.detail_action = 0;
+        ui.achievement_row = 0;
         ui.screen = layout::Screen::Detail;
         // A lista velha sai na hora: mostrar as conquistas do jogo anterior
         // enquanto as novas chegam seria pior que mostrar nada.
@@ -4430,6 +4484,66 @@ mod download_fiacao {
         acao
     }
 
+    #[test]
+    fn fontes_sao_alcancaveis_mesmo_com_biblioteca_vazia() {
+        let mut ui = UiState::default();
+        rodar(&tecla(|p| p.up = 1), &mut ui);
+        assert_eq!(ui.focus, Focus::Sources(0));
+        rodar(&tecla(|p| p.right = 1), &mut ui);
+        rodar(&tecla(|p| p.accept = true), &mut ui);
+        assert_eq!(layout::SOURCES[ui.source_filter].1, Some(library::Source::Steam));
+        rodar(&tecla(|p| p.up = 1), &mut ui);
+        assert_eq!(ui.focus, Focus::Header(0));
+        rodar(&tecla(|p| p.up = 1), &mut ui);
+        assert_eq!(ui.focus, Focus::Header(layout::H_DOWNLOADS));
+    }
+
+    #[test]
+    fn direcional_do_teclado_nao_troca_secao_nem_move_a_biblioteca() {
+        let mut ui = UiState { screen: layout::Screen::Settings,
+            settings_section: 2, selected: 7,
+            keyboard: Some(layout::Keyboard::new(layout::Typing::DownloadFolder)),
+            ..Default::default() };
+        rodar(&tecla(|p| { p.down = 1; p.right = 2; }), &mut ui);
+        assert_eq!(ui.settings_section, 2);
+        assert_eq!(ui.selected, 7);
+        let board = ui.keyboard.as_ref().unwrap();
+        assert_eq!((board.row, board.col), (2, 2));
+        rodar(&tecla(|p| p.back = true), &mut ui);
+        assert!(ui.keyboard.is_none());
+        assert_eq!(ui.screen, layout::Screen::Settings);
+    }
+
+    #[test]
+    fn menu_confirma_fonte_sem_sair_dos_ajustes() {
+        let mut ui = UiState { screen: layout::Screen::Settings,
+            source_draft: "https://example.org/games.json".into(),
+            keyboard: Some(layout::Keyboard::new(layout::Typing::SourceUrl)),
+            ..Default::default() };
+        rodar(&tecla(|p| p.settings = true), &mut ui);
+        assert_eq!(ui.source_submit.as_deref(), Some("https://example.org/games.json"));
+        assert!(ui.keyboard.is_none());
+        assert_eq!(ui.screen, layout::Screen::Settings);
+    }
+
+    #[test]
+    fn ajustes_nao_navegam_na_grade_oculta() {
+        let mut ui = UiState { screen: layout::Screen::Settings,
+            selected: 7, ..Default::default() };
+        rodar(&tecla(|p| { p.up = 1; p.right = 1; }), &mut ui);
+        assert_eq!(ui.selected, 7);
+        assert_eq!(ui.focus, Focus::Grid);
+    }
+
+    #[test]
+    fn teclado_cobre_caracteres_de_caminhos_e_urls() {
+        let keys = layout::KEYS.concat();
+        for ch in r"C:\Jogos_pc\nome-1?api=x&path=a%20b+#@~".chars() {
+            assert!(keys.contains(ch.to_ascii_lowercase()), "faltou {ch}");
+        }
+        assert!(layout::KEYS.iter().all(|row| row.chars().count() == 10));
+    }
+
     fn fila(n: usize) -> Vec<layout::DownloadRow> {
         (0..n)
             .map(|i| layout::DownloadRow {
@@ -4650,12 +4764,12 @@ mod download_fiacao {
     #[test]
     fn o_rotulo_do_chip_nao_muda_de_largura_reservada() {
         let mut ui = UiState::default();
-        assert_eq!(layout::downloads_text(&ui), "DOWNLOADS");
+        assert_eq!(layout::downloads_text(&ui), "Downloads");
         ui.downloads_ativos = 3;
-        assert_eq!(layout::downloads_text(&ui), "DOWNLOADS 3");
+        assert_eq!(layout::downloads_text(&ui), "Downloads 3");
         ui.downloads_ativos = 99;
         let maior = layout::downloads_text(&ui);
-        assert_eq!(maior, "DOWNLOADS 99");
+        assert_eq!(maior, "Downloads 99");
         /* A largura é reservada com ESTE texto — o mais largo possível — e os
          * curtos são centralizados dentro dela. O teste do desenho seria uma
          * medição de fonte; o que dá para afirmar aqui é que nenhum rótulo

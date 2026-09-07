@@ -236,9 +236,9 @@ impl Mode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Mode::All => "ALL",
-            Mode::Favorites => "FAVORITES",
-            Mode::Recent => "RECENT",
+            Mode::All => "Todos",
+            Mode::Favorites => "Favoritos",
+            Mode::Recent => "Recentes",
         }
     }
 }

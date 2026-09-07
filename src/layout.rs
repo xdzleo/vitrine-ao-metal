@@ -447,6 +447,7 @@ pub struct UiState {
     pub source_filter: usize,
     pub selected: usize,
     pub scroll: f32,
+    pub achievement_row: usize,
     pub focus: Focus,
     /// Gamertag da conta conectada, quando há uma.
     pub gamertag: Option<String>,
@@ -547,6 +548,7 @@ impl Default for UiState {
             source_filter: 0,
             selected: 0,
             scroll: 0.0,
+            achievement_row: 0,
             focus: Focus::Grid,
             gamertag: None,
             connecting: false,
@@ -683,10 +685,9 @@ pub fn build<'a>(
 
     let side = m::page_side(width);
     header(&mut list, theme, atlas, fonts, ui, width, side);
-    source_row(
-        &mut list, theme, atlas, fonts, ui, library, visible, width, side,
-    );
-    organize_row(&mut list, theme, atlas, fonts, width, side);
+    if ui.screen == Screen::Library {
+        source_row(&mut list, theme, atlas, fonts, ui, library, visible, width, side);
+    }
 
     /* AS CONFIGURAÇÕES SÃO UMA ABA, NÃO UMA JANELA POR CIMA.
      *
@@ -729,6 +730,8 @@ pub fn build<'a>(
         );
         scrollbar(&mut list, theme, &grid, ui.scroll, width, side);
     }
+
+    library_footer(&mut list, theme, atlas, fonts, ui, width, height);
 
     /* As configurações desenham POR CIMA da biblioteca, não no lugar dela.
      *
@@ -808,7 +811,7 @@ fn detail(
     let body = atlas.font(fonts.sub);
 
     // Voltar, no canto superior esquerdo, como na referência.
-    let back_focused = ui.detail_action == 2;
+    let back_focused = false; // B volta; não é uma ação da fileira.
     chip(
         list,
         theme,
@@ -865,7 +868,7 @@ fn detail(
     let mut y = s(96.0);
 
     let title_font = atlas.font(fonts.detail_title);
-    let title = library.title(game).to_uppercase();
+    let title = library.title(game).to_owned();
     list.tracked_text(
         title_font,
         right,
@@ -926,9 +929,9 @@ fn detail(
     ) + s(8.0);
 
     let favorite_label = if library.favorite[game] {
-        "\u{2665} FAVORITO"
+        "\u{2665} Favorito"
     } else {
-        "ADICIONAR AOS FAVORITOS"
+        "Favoritar"
     };
     x += chip(
         list,
@@ -957,7 +960,7 @@ fn detail(
             fonts,
             x,
             action_center,
-            &format!("SINCRONIZAR {} COM O XBOX", ui.steam_unlocked.len()),
+            "Sincronizar Xbox",
             false,
             ui.detail_action == 2,
             false,
@@ -1076,14 +1079,15 @@ fn detail(
     } else {
         // Duas colunas, como na referência. Só o que cabe até o pé da tela:
         // rolagem na lista entra quando fizer falta.
-        let row_h = s(56.0);
+        let row_h = s(76.0);
         let row_gap = s(8.0);
         let rows = ((height - y - s(40.0)) / (row_h + row_gap)).floor().max(0.0) as usize;
         let shown = ui.achievements.len().min(rows * 2);
+        let start = ui.achievement_row.min(ui.achievements.len().div_ceil(2).saturating_sub(rows)) * 2;
         let row_w = (column - card_gap) / 2.0;
         let micro = atlas.font(fonts.micro);
 
-        for (index, achievement) in ui.achievements.iter().take(shown).enumerate() {
+        for (index, achievement) in ui.achievements.iter().skip(start).take(shown).enumerate() {
             let rx = right + (index % 2) as f32 * (row_w + card_gap);
             let ry = y + (index / 2) as f32 * (row_h + row_gap);
 
@@ -1186,14 +1190,14 @@ fn detail(
                 if achievement.unlocked {
                     theme.foreground
                 } else {
-                    alpha(theme.foreground, 0.55)
+                    theme.muted_text
                 },
             );
             if !detail_line.is_empty() {
                 list.text(
                     micro,
                     text_x,
-                    ry + s(30.0),
+                    ry + s(10.0) + chip_font.line_height + s(4.0),
                     &micro.elide(&detail_line, text_w),
                     theme.muted_text,
                 );
@@ -1207,7 +1211,7 @@ fn detail(
                     ry,
                     row_h,
                     &score,
-                    alpha(theme.foreground, 0.45),
+                    theme.muted_text,
                 );
             }
         }
@@ -1219,8 +1223,8 @@ fn detail(
         hint,
         right,
         height - s(28.0),
-        "SETAS ESCOLHEM   \u{b7}   ENTER CONFIRMA   \u{b7}   ESC VOLTA",
-        alpha(theme.foreground, 0.38),
+        "Cima / baixo  Conquistas   \u{b7}   A  Confirmar   \u{b7}   B  Voltar",
+        theme.muted_text,
     );
 }
 
@@ -1258,10 +1262,7 @@ fn downloads(
     let panel_w = width - side * 2.0;
     // Mesmo topo das configurações e da grade: uma aba começa onde a anterior
     // começava, senão o conteúdo pula de altura ao trocar de aba.
-    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT
-        + m::SECTION_GAP
-        + m::BUTTON_H_COMPACT
-        + m::SECTION_GAP;
+    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + 32.0;
 
     let titulo_font = atlas.font(fonts.brand);
     let linha_font = atlas.font(fonts.sub);
@@ -1269,7 +1270,7 @@ fn downloads(
     let chip_font = atlas.font(fonts.chip);
 
     let pad = 28.0;
-    let row_h = 84.0;
+    let row_h = 112.0;
     let row_gap = 10.0;
 
     list.text(titulo_font, side, top, "DOWNLOADS", theme.foreground);
@@ -1457,7 +1458,7 @@ fn downloads(
         if ui.download_confirm != 0 {
             theme.yellow
         } else {
-            alpha(theme.foreground, 0.45)
+            theme.muted_text
         },
     );
 
@@ -1465,10 +1466,10 @@ fn downloads(
         let texto = format!("PASTA: {}", ui.download_pasta);
         list.text(
             chip_font,
-            side + panel_w - chip_font.measure(&texto),
-            (height - m::PAGE_BOTTOM - chip_font.line_height).max(y + 8.0),
-            &texto,
-            alpha(theme.foreground, 0.45),
+            side,
+            (height - m::PAGE_BOTTOM).max(y + 8.0 + chip_font.line_height),
+            &chip_font.elide(&texto, panel_w),
+            theme.muted_text,
         );
     }
 }
@@ -1535,7 +1536,7 @@ fn entrada_debrid(
         x,
         linha_y,
         "A  ENTRAR COM CODIGO      X  COLAR O TOKEN      Y  DIGITAR O TOKEN",
-        alpha(theme.foreground, 0.55),
+        theme.muted_text,
     );
     let _ = largura;
 }
@@ -1618,10 +1619,7 @@ fn settings(
 ) {
     let s = |value: f32| value * (width / 1600.0);
     let side = m::page_side(width);
-    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT
-        + m::SECTION_GAP
-        + m::BUTTON_H_COMPACT
-        + m::SECTION_GAP;
+    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + 32.0;
 
     /* NÃO SE PINTA FUNDO AQUI, e a razão é que já foi pintado.
      *
@@ -1640,7 +1638,7 @@ fn settings(
         title_font,
         side,
         top,
-        "CONFIGURACOES",
+        "Configurações",
         theme.bright_foreground,
     );
     let y = top + title_font.line_height + s(24.0);
@@ -1649,8 +1647,12 @@ fn settings(
      * ultralarga uma fração fixa viraria uma coluna vazia de setecentos pixels
      * ao lado de um texto de trezentos. */
     let nav_w = (width * 0.28).min(s(420.0));
-    let content_x = side + nav_w + s(32.0);
-    let content_w = width - content_x - side;
+    let content_x = side + nav_w + s(56.0);
+    let content_w = width - content_x - side - s(24.0);
+    list.bordered(content_x - s(24.0), y - s(16.0),
+        content_w + s(48.0), (height - y - m::PAGE_BOTTOM - s(48.0)).max(s(200.0)),
+        alpha(theme.lighter_background, 0.45), alpha(theme.foreground, 0.06),
+        1.0, s(18.0));
 
     let row_h = s(64.0);
     for (index, section) in SettingsSection::ALL.iter().enumerate() {
@@ -1688,8 +1690,8 @@ fn settings(
             micro_font,
             side + s(16.0),
             ry + s(12.0) + body_font.line_height + s(2.0),
-            section.blurb(),
-            alpha(theme.foreground, 0.45),
+            &micro_font.elide(section.blurb(), nav_w - s(32.0)),
+            theme.muted_text,
         );
     }
 
@@ -1705,7 +1707,7 @@ fn settings(
                 body_font,
                 content_x,
                 cy,
-                "Listas de titulos no mesmo formato do Hydra.",
+                "Adicione fontes para descobrir novos jogos.",
                 theme.muted_text,
             );
             cy += body_font.line_height + s(16.0);
@@ -1759,7 +1761,7 @@ fn settings(
                         content_x + s(14.0),
                         cy + s(8.0) + body_font.line_height,
                         &format!("{} titulos", row.titles),
-                        alpha(theme.foreground, 0.45),
+                        theme.muted_text,
                     );
                     cy += s(62.0);
                 }
@@ -1782,7 +1784,7 @@ fn settings(
                 body_font,
                 content_x,
                 cy,
-                "Com a conta ligada, o magnetico vira link direto e a Vitrine baixa sozinha.",
+                "Conecte sua conta para baixar com o Real-Debrid.",
                 theme.muted_text,
             );
             cy += body_font.line_height + s(18.0);
@@ -1809,7 +1811,7 @@ fn settings(
                 content_x + s(16.0),
                 cy + s(12.0),
                 "CONTA",
-                alpha(theme.foreground, 0.45),
+                theme.muted_text,
             );
             let estado = if !ligada {
                 "nenhuma chave guardada"
@@ -1841,7 +1843,7 @@ fn settings(
                     content_x,
                     cy,
                     "ABRA real-debrid.com/device NO CELULAR E DIGITE",
-                    alpha(theme.foreground, 0.55),
+                    theme.muted_text,
                 );
                 cy += micro_font.line_height + s(6.0);
                 list.text(title_font, content_x, cy, &ui.device_code, theme.accent);
@@ -1885,7 +1887,7 @@ fn settings(
                 content_x + s(16.0),
                 cy + s(10.0),
                 "PASTA",
-                alpha(theme.foreground, 0.45),
+                theme.muted_text,
             );
             list.text(
                 body_font,
@@ -1924,7 +1926,7 @@ fn settings(
                 body_font,
                 content_x,
                 cy,
-                "O clique curto que confirma que o aparelho ouviu o controle.",
+                "Sons ao navegar e confirmar com o controle.",
                 theme.muted_text,
             );
             cy += body_font.line_height + s(18.0);
@@ -1955,7 +1957,7 @@ fn settings(
         side,
         height - m::PAGE_BOTTOM - micro_font.line_height * 2.0 - s(6.0),
         legenda,
-        alpha(theme.foreground, 0.4),
+        theme.muted_text,
     );
 
     // A faixa de estado fica no pé, fora das seções: ela fala do programa, não
@@ -2014,189 +2016,53 @@ fn settings_actions(
 /* ------------------------------------------------------------------ */
 
 fn header(
-    list: &mut QuadList,
-    theme: &Theme,
-    atlas: &Atlas,
-    fonts: &Fonts,
-    ui: &UiState,
-    width: f32,
-    side: f32,
+    list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
+    ui: &UiState, width: f32, side: f32,
 ) {
-    let y = m::PAGE_TOP;
-    let row_h = m::SEARCH_H;
-    let center = y + row_h * 0.5;
-
-    // Marca: quadrado do ícone, nome e tema, como no `Row { spacing: 11 }`.
+    let center = m::PAGE_TOP + m::SEARCH_H * 0.5;
     let icon = m::BRAND_ICON;
-    let icon_y = center - icon * 0.5;
-    list.bordered(
-        side,
-        icon_y,
-        icon,
-        icon,
-        alpha(theme.accent, 0.18),
-        alpha(theme.accent, 0.55),
-        1.0,
-        theme.corner_radius.max(4.0),
-    );
-    let mark = atlas.font(fonts.card);
-    let mark_w = mark.measure("V");
-    list.text(
-        mark,
-        side + (icon - mark_w) * 0.5,
-        icon_y + (icon - mark.line_height) * 0.5,
-        "V",
-        theme.bright_foreground,
-    );
+    list.rect(side, center - icon * 0.5, icon, icon, theme.accent, 16.0);
+    let mark = atlas.font(fonts.brand);
+    list.text_centered_y(mark, side + (icon - mark.measure("V")) * 0.5,
+        center - icon * 0.5, icon, "V", theme.dark_background);
+    let brand_x = side + icon + 18.0;
+    list.tracked_text(mark, brand_x, center - mark.line_height * 0.5,
+        "vitrine", theme.bright_foreground, 0.2);
 
-    let brand_x = side + icon + m::BRAND_GAP;
-    let brand = atlas.font(fonts.brand);
-    let name = atlas.font(fonts.micro);
-    // `Column { spacing: 1 }`, centrada em relação ao ícone.
-    let block_h = brand.line_height + 1.0 + name.line_height;
-    let block_y = center - block_h * 0.5;
-    list.tracked_text(
-        brand,
-        brand_x,
-        block_y,
-        "VITRINE",
-        theme.bright_foreground,
-        1.5,
-    );
-    list.tracked_text(
-        name,
-        brand_x,
-        block_y + brand.line_height + 1.0,
-        theme.name,
-        theme.muted_text,
-        0.7,
-    );
-
-    /* O bloco da direita é medido antes de desenhar: ele é ancorado à direita,
-     * e a única forma de ancorar sem um passo de layout de verdade é somar as
-     * larguras primeiro. */
-    let chip_font = atlas.font(fonts.chip);
-    let mut mode_w = 0.0;
-    for (i, mode) in Mode::ALL.iter().enumerate() {
-        if i > 0 {
-            mode_w += m::MODE_GAP;
-        }
-        mode_w += chip_width(chip_font, mode.label(), true);
-    }
-
-    /* A LARGURA DO CHIP DE DOWNLOADS É MEDIDA UMA VEZ COM O RÓTULO MAIS LARGO
-     * POSSÍVEL, e o texto curto é desenhado centralizado dentro dela. Ver a
-     * nota em `chip_min`: o grupo é ancorado à direita e soma as larguras, e
-     * um rótulo que engorda quando o segundo download entra na fila empurra a
-     * busca e os três filtros para a esquerda no meio de um quadro. */
-    let downloads_w = chip_width(chip_font, "DOWNLOADS 99", true);
+    // Duas faixas com limites explícitos. A conta nunca empurra a busca
+    // nem invade a marca, inclusive em 720p e com uma gamertag longa.
+    let font = atlas.font(fonts.chip_bold);
     let downloads_label = downloads_text(ui);
+    let downloads_w = chip_width(font, "Downloads 99", true);
+    let settings_w = chip_width(font, "Ajustes", true);
+    let account_w = (width * 0.19).clamp(180.0, 330.0);
+    let gap = 14.0;
+    let mut x = width - side - downloads_w - settings_w - account_w - gap * 2.0;
+    x += chip_min(list, theme, atlas, fonts, x, center, &downloads_label,
+        downloads_w, ui.screen == Screen::Downloads,
+        ui.focus == Focus::Header(H_DOWNLOADS), false) + gap;
+    x += chip_min(list, theme, atlas, fonts, x, center, "Ajustes",
+        settings_w, ui.screen == Screen::Settings,
+        ui.focus == Focus::Header(H_SETTINGS), false) + gap;
+    let account = font.elide(&account_text(ui), account_w - 44.0);
+    chip_min(list, theme, atlas, fonts, x, center, &account, account_w,
+        ui.gamertag.is_some(), ui.focus == Focus::Header(H_CONTA), false);
 
-    // A busca encolhe até 140 antes de o grupo encostar na marca do tema.
-    let search_w = (width * 0.26).min(300.0).max(190.0);
-    let settings_w = chip_width(chip_font, "SETTINGS", true);
-    let account_label = account_text(ui);
-    /* O botão da conta também passa por uma largura mínima medida sobre o
-     * rótulo mais largo: sem isso, conectar a conta troca "ENTRAR NO XBOX" pela
-     * gamertag e o cabeçalho inteiro escorrega — um pop-in que já existia. */
-    let account_min = chip_width(chip_font, "ENTRAR NO XBOX", true);
-    let account_w = chip_width(chip_font, &account_label, true).max(account_min);
-
-    let group_w = mode_w
-        + m::HEADER_GAP
-        + search_w
-        + m::HEADER_GAP
-        + downloads_w
-        + m::HEADER_GAP
-        + settings_w
-        + m::HEADER_GAP
-        + account_w;
-    /* O PISO EXISTE PORQUE AGORA SÃO SETE ITENS. Sem ele, em tela estreita o
-     * grupo passa por cima do nome do tema — e um texto por cima de outro é a
-     * única coisa que este desenho não sabe consertar sozinho. */
-    let marca_fim = brand_x + brand.measure("VITRINE") + 12.0;
-    let mut x = (width - side - group_w).max(marca_fim + m::HEADER_GAP);
-
-    for (i, mode) in Mode::ALL.iter().enumerate() {
-        let selected = *mode == ui.mode;
-        let focused = ui.focus == Focus::Modes(i) || ui.focus == Focus::Header(i);
-        x += chip(
-            list, theme, atlas, fonts, x, center, mode.label(), selected, focused, false,
-        ) + m::MODE_GAP;
+    let row_y = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP;
+    if ui.screen == Screen::Library || matches!(ui.focus, Focus::Header(0..=3)) {
+        let center = row_y + m::BUTTON_H_COMPACT * 0.5;
+        let mut x = side;
+        for (i, mode) in Mode::ALL.iter().enumerate() {
+            x += chip(list, theme, atlas, fonts, x, center, mode.label(),
+                ui.mode == *mode,
+                ui.focus == Focus::Header(i) || ui.focus == Focus::Modes(i), false) + 10.0;
+        }
+        let search_w = (width - side - x - 24.0).min(width * 0.30).max(120.0);
+        search_box(list, theme, atlas, fonts, width - side - search_w,
+            center, search_w, ui);
     }
-    x -= m::MODE_GAP;
-    x += m::HEADER_GAP;
-
-    search_box(list, theme, atlas, fonts, x, center, search_w, ui);
-    x += search_w + m::HEADER_GAP;
-
-    /* UMA FALHA ENQUANTO A PESSOA ESTÁ NA BIBLIOTECA TEM QUE APARECER NA
-     * BIBLIOTECA, senão "falhou" é um estado que só existe para quem já foi
-     * olhar. Cor não muda largura, então nada se move. */
-    x += chip_min(
-        list,
-        theme,
-        atlas,
-        fonts,
-        x,
-        center,
-        &downloads_label,
-        downloads_w,
-        ui.downloads_falhas > 0,
-        ui.focus == Focus::Header(H_DOWNLOADS),
-        false,
-    ) + m::HEADER_GAP;
-
-    x += chip(
-        list,
-        theme,
-        atlas,
-        fonts,
-        x,
-        center,
-        "SETTINGS",
-        false,
-        ui.focus == Focus::Header(H_SETTINGS),
-        false,
-    ) + m::HEADER_GAP;
-
-    // A conta do Xbox ganha destaque de botão primário quando ainda não está
-    // conectada: é a única ação do cabeçalho que muda o conteúdo da tela.
-    let account_w = chip_min(
-        list,
-        theme,
-        atlas,
-        fonts,
-        x,
-        center,
-        &account_label,
-        account_min,
-        ui.gamertag.is_some(),
-        ui.focus == Focus::Header(H_CONTA),
-        ui.gamertag.is_none(),
-    );
-
-    /* A FOTO DO PERFIL, quando ela já subiu.
-     *
-     * DENTRO DO BOTÃO E NÃO AO LADO: ela é parte da identidade da conta, e um
-     * retrato solto na barra viraria mais um elemento disputando espaço. Fica
-     * na ponta esquerda do botão, redonda, do jeito que todo console mostra.
-     *
-     * Enquanto ela não chegou, nada é desenhado — e nada é o certo: um círculo
-     * cinza de espera pisca uma vez e some, e piscar chama mais atenção do que
-     * a foto que ele estava substituindo. */
-    if ui.avatar >= 0 {
-        let size = m::BUTTON_H_COMPACT - 12.0;
-        list.icon(
-            x + 6.0,
-            center - size * 0.5,
-            size,
-            size,
-            ui.avatar as u32,
-            size * 0.5,
-        );
-    }
-    let _ = account_w;
+    list.rect(side, m::PAGE_TOP + m::SEARCH_H + 10.0,
+        width - side * 2.0, 1.0, alpha(theme.foreground, 0.08), 0.0);
 }
 
 /// O rótulo do botão da conta.
@@ -2214,8 +2080,8 @@ fn account_text(ui: &UiState) -> String {
             format!("{}  ·  {}G", tag.to_uppercase(), ui.gamerscore)
         }
         (Some(tag), _) => tag.to_uppercase(),
-        (None, true) => "CONECTANDO".to_string(),
-        (None, false) => "ENTRAR NO XBOX".to_string(),
+        (None, true) => "Conectando…".to_string(),
+        (None, false) => "Entrar no Xbox".to_string(),
     }
 }
 
@@ -2243,9 +2109,9 @@ pub fn rotulo_local(alvo: &str) -> &'static str {
 /// quando o número aparece.
 pub fn downloads_text(ui: &UiState) -> String {
     if ui.downloads_ativos == 0 {
-        "DOWNLOADS".to_string()
+        "Downloads".to_string()
     } else {
-        format!("DOWNLOADS {}", ui.downloads_ativos)
+        format!("Downloads {}", ui.downloads_ativos)
     }
 }
 
@@ -2290,16 +2156,17 @@ fn search_box(
 
     let font = atlas.font(fonts.chip);
     let (text, color) = if ui.query.is_empty() {
-        ("Search games", alpha(theme.foreground, 0.42))
+        ("Buscar jogos", alpha(theme.foreground, 0.42))
     } else {
         (ui.query.as_str(), theme.foreground)
     };
-    list.text_centered_y(font, x + m::SEARCH_TEXT_X, y, h, text, color);
+    let shown = font.elide(text, (w - m::SEARCH_TEXT_X - 20.0).max(0.0));
+    list.text_centered_y(font, x + m::SEARCH_TEXT_X, y, h, &shown, color);
 
     // Cursor: só aparece com o campo em foco, e não pisca. Piscar exigiria um
     // relógio no laço de desenho e obrigaria a redesenhar sem nada ter mudado.
     if focused {
-        let caret = x + m::SEARCH_TEXT_X + font.measure(&ui.query) + 1.0;
+        let caret = (x + m::SEARCH_TEXT_X + font.measure(&ui.query) + 1.0).min(x + w - 12.0);
         list.rect(caret, y + 10.0, 1.0, h - 20.0, theme.accent, 0.0);
     }
 }
@@ -2367,49 +2234,25 @@ fn chip_min(
     focused: bool,
     primary: bool,
 ) -> f32 {
-    let font = atlas.font(if primary || selected {
-        fonts.chip_bold
-    } else {
-        fonts.chip
-    });
+    let font = atlas.font(fonts.chip_bold);
     let w = chip_width(font, text, true).max(min_w);
     let h = m::BUTTON_H_COMPACT;
     let y = center - h * 0.5;
 
-    // A cadeia de estados é a do `GlassButton.background`, na mesma ordem.
-    let fill = if focused {
-        alpha(if primary { theme.accent } else { theme.foreground }, 0.14)
-    } else if primary {
-        alpha(theme.accent, 0.18)
-    } else if selected {
-        alpha(theme.foreground, 0.12)
-    } else {
-        alpha(theme.foreground, 0.045)
-    };
-    let border = if focused {
-        theme.accent
-    } else if primary {
-        alpha(theme.accent, 0.58)
-    } else {
-        alpha(theme.foreground, 0.16)
-    };
-
-    list.bordered(
-        x,
-        y,
-        w,
-        h,
-        fill,
-        border,
-        if focused { 2.0 } else { 1.0 },
-        theme.corner_radius.max(4.0),
-    );
-
-    let color = if primary {
-        theme.bright_foreground
-    } else {
-        theme.foreground
-    };
+    let fill = if focused { theme.accent }
+        else if selected { theme.selection }
+        else if primary { alpha(theme.accent, 0.20) }
+        else { theme.lighter_background };
+    let border = if focused { theme.bright_foreground }
+        else if selected || primary { alpha(theme.accent, 0.55) }
+        else { alpha(theme.foreground, 0.10) };
+    if focused {
+        list.bordered(x - 4.0, y - 4.0, w + 8.0, h + 8.0,
+            TRANSPARENT, alpha(theme.accent, 0.40), 2.0, theme.corner_radius + 4.0);
+    }
+    list.bordered(x, y, w, h, fill, border, if focused { 2.0 } else { 1.0 },
+        theme.corner_radius);
+    let color = if focused { theme.dark_background } else { theme.foreground };
     let text_x = x + (w - font.measure(text)) * 0.5;
     list.text_centered_y(font, text_x, y, h, text, color);
     w
@@ -2420,119 +2263,48 @@ fn chip_min(
 /* ------------------------------------------------------------------ */
 
 /// As abas de fonte, e o que cada uma filtra. `None` e "todas".
-pub const SOURCES: [(&str, Option<Source>); 3] = [
-    ("ALL SOURCES", None),
-    ("XBOX", Some(Source::Xbox)),
-    ("CATALOGO", Some(Source::Catalogue)),
+pub const SOURCES: [(&str, Option<Source>); 4] = [
+    ("Biblioteca", None),
+    ("Steam", Some(Source::Steam)),
+    ("Xbox", Some(Source::Xbox)),
+    ("Catálogo", Some(Source::Catalogue)),
 ];
 
 #[allow(clippy::too_many_arguments)]
 fn source_row(
-    list: &mut QuadList,
-    theme: &Theme,
-    atlas: &Atlas,
-    fonts: &Fonts,
-    ui: &UiState,
-    library: &Library,
-    visible: &[u32],
-    width: f32,
-    side: f32,
+    list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
+    ui: &UiState, _library: &Library, visible: &[u32], width: f32, side: f32,
 ) {
-    let y = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP;
+    let y = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP
+        + m::BUTTON_H_COMPACT + m::SECTION_GAP;
     let h = m::BUTTON_H_COMPACT;
-    let center = y + h * 0.5;
-
     let mut x = side;
     for (i, (label, _)) in SOURCES.iter().enumerate() {
-        let focused = ui.focus == Focus::Sources(i);
-        x += chip(
-            list,
-            theme,
-            atlas,
-            fonts,
-            x,
-            center,
-            label,
-            ui.source_filter == i,
-            focused,
-            false,
-        ) + m::SOURCE_CHIP_GAP;
+        x += chip(list, theme, atlas, fonts, x, y + h * 0.5, label,
+            ui.source_filter == i, ui.focus == Focus::Sources(i), false)
+            + m::SOURCE_CHIP_GAP;
     }
-    x += m::SOURCE_ROW_GAP - m::SOURCE_CHIP_GAP;
-
-    let tiny = atlas.font(fonts.tiny);
-    let label = "YOUR LIBRARY";
-    list.text_centered_y(tiny, x, y, h, label, theme.foreground);
-    x += tiny.measure(label) + 10.0;
-
-    let count = format!("{} GAMES", visible.len());
-    list.text_centered_y(tiny, x, y, h, &count, theme.muted_text);
-
-    if ui.connecting {
-        x += tiny.measure(&count) + 12.0;
-        list.text_centered_y(
-            atlas.font(fonts.tiny_bold),
-            x,
-            y,
-            h,
-            "SYNCING",
-            theme.accent,
-        );
-    } else if !ui.status.is_empty() {
-        x += tiny.measure(&count) + 12.0;
-        list.text_centered_y(tiny, x, y, h, &ui.status, theme.muted_text);
-    }
-
-    // Canto direito: ordenação, releitura e a legenda dos botões do controle.
-    let chip_font = atlas.font(fonts.chip);
-    let hint = if library.is_empty() {
-        ""
-    } else {
-        "ENTER  OPEN   \u{b7}   F  FAVORITE   \u{b7}   ESC  BACK"
-    };
-    let micro = atlas.font(fonts.micro);
-    let hint_w = if hint.is_empty() {
-        0.0
-    } else {
-        micro.measure(hint) + m::SOURCE_ROW_GAP
-    };
-
-    let sort_w = chip_width(chip_font, "SORT: TITLE", true);
-    let rescan_w = chip_width(chip_font, "RESCAN", true);
-    let mut right = width - side - hint_w - rescan_w - m::SOURCE_CHIP_GAP - sort_w;
-
-    right += chip(
-        list, theme, atlas, fonts, right, center, "SORT: TITLE", false, false, false,
-    ) + m::SOURCE_CHIP_GAP;
-    right += chip(
-        list, theme, atlas, fonts, right, center, "RESCAN", false, false, false,
-    ) + m::SOURCE_ROW_GAP;
-
-    if !hint.is_empty() {
-        list.text_centered_y(micro, right, y, h, hint, alpha(theme.foreground, 0.42));
-    }
+    let font = atlas.font(fonts.tiny);
+    let count = format!("{} jogos", visible.len());
+    list.text_centered_y(font, width - side - font.measure(&count), y, h,
+        &count, theme.muted_text);
 }
 
-fn organize_row(
-    list: &mut QuadList,
-    theme: &Theme,
-    atlas: &Atlas,
-    fonts: &Fonts,
-    _width: f32,
-    side: f32,
-) {
-    let y = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT + m::SECTION_GAP;
-    let h = m::BUTTON_H_COMPACT;
-    let center = y + h * 0.5;
-
-    let tiny = atlas.font(fonts.tiny);
-    list.text_centered_y(tiny, side, y, h, "ORGANIZE", theme.muted_text);
-    let mut x = side + tiny.measure("ORGANIZE") + 12.0;
-
-    for label in ["STATUS", "COLLECTION", "TAG"] {
-        x += chip(
-            list, theme, atlas, fonts, x, center, label, false, false, false,
-        ) + m::ORGANIZE_GAP;
+fn library_footer(list: &mut QuadList, theme: &Theme, atlas: &Atlas,
+    fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
+    let side = m::page_side(width);
+    let y = height - 62.0;
+    list.rect(0.0, y - 10.0, width, 72.0, theme.dark_background, 0.0);
+    let font = atlas.font(fonts.micro);
+    let hints = "A  Abrir    X  Favoritar    Y  Buscar    LB / RB  Fontes    MENU  Ajustes";
+    list.text_centered_y(font, side, y, 48.0, hints, theme.muted_text);
+    if !ui.status.is_empty() {
+        let available = width - side * 2.0 - font.measure(hints) - 40.0;
+        if available > 80.0 {
+            let status = font.elide(&ui.status, available);
+            list.text_centered_y(font, width - side - font.measure(&status), y,
+                48.0, &status, theme.accent);
+        }
     }
 }
 
@@ -2700,7 +2472,7 @@ fn card(
     }
 
     let cover_font = atlas.font(fonts.cover);
-    let title = library.title(game).to_uppercase();
+    let title = library.title(game).to_owned();
     let lines = cover_font.wrap(&title, bar_w, 2);
     let block_h = lines.len() as f32 * cover_font.line_height;
     let mut line_y = progress_bottom - m::PROGRESS_H - m::COVER_TEXT_GAP - block_h;
@@ -2945,7 +2717,7 @@ fn empty_state(
     );
     y += title.line_height + 12.0;
 
-    let message = "Try a different search or connect your Xbox account.";
+    let message = "Tente outra busca ou conecte sua conta Xbox.";
     list.text(
         body,
         cx - body.measure(message) * 0.5,
@@ -2971,11 +2743,12 @@ fn empty_state(
 /// A ÚLTIMA LINHA TEM O QUE UM ENDEREÇO PRECISA — ponto, barra, dois-pontos e
 /// hífen — porque cadastrar fonte é digitar URL, e uma URL sem barra não é
 /// nada. Sem isso o teclado seria bonito e inútil para metade do trabalho.
-pub const KEYS: [&str; 4] = [
+pub const KEYS: [&str; 5] = [
     "1234567890",
     "qwertyuiop",
     "asdfghjkl-",
     "zxcvbnm./:",
+    "_\\?=&%+#@~",
 ];
 
 /// O que a pessoa está digitando agora.
@@ -3073,7 +2846,7 @@ pub fn keyboard(
     let board_h = KEYS.len() as f32 * key_h + (KEYS.len() as f32 - 1.0) * gap;
 
     let left = (width - board_w) * 0.5;
-    let top = (height - board_h) * 0.5 + s(40.0);
+    let top = (height - board_h) * 0.5 + s(56.0);
 
     // O que já foi digitado, acima do teclado e no tamanho de título: é o que a
     // pessoa está conferindo, não o teclado.
@@ -3101,12 +2874,18 @@ pub fn keyboard(
     } else {
         text
     };
+    let hidden;
+    let shown = if board.target == Typing::DebridToken && !text.is_empty() {
+        hidden = "•".repeat(text.chars().count());
+        hidden.as_str()
+    } else { shown };
+    let shown = title.elide(shown, board_w - s(40.0));
     list.text_centered_y(
         title,
         left + s(20.0),
         field_y,
         field_h,
-        shown,
+        &shown,
         if text.is_empty() {
             alpha(theme.foreground, 0.35)
         } else {
@@ -3126,10 +2905,7 @@ pub fn keyboard(
                 y,
                 key_w,
                 key_h,
-                alpha(
-                    if focused { theme.accent } else { theme.foreground },
-                    if focused { 0.22 } else { 0.05 },
-                ),
+                if focused { theme.accent } else { theme.lighter_background },
                 alpha(theme.accent, if focused { 0.9 } else { 0.0 }),
                 if focused { 2.0 } else { 0.0 },
                 s(6.0),
@@ -3148,11 +2924,7 @@ pub fn keyboard(
                 y,
                 key_h,
                 label,
-                if focused {
-                    theme.bright_foreground
-                } else {
-                    theme.foreground
-                },
+                if focused { theme.dark_background } else { theme.foreground },
             );
         }
     }
@@ -3167,7 +2939,7 @@ pub fn keyboard(
         (width - hint.measure(legend)) * 0.5,
         top + board_h + s(28.0),
         legend,
-        alpha(theme.foreground, 0.55),
+        theme.muted_text,
     );
 }
 

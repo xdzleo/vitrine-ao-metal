@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Gdi::*;
 /// Lado do atlas. Cabe folgado o conjunto latino inteiro em todas as variantes
 /// que a interface usa; se um dia não couber, o empacotador avisa em vez de
 /// escrever por cima.
-const ATLAS_SIDE: u32 = 2048;
+const ATLAS_SIDE: u32 = 4096;
 /// Folga em volta de cada glifo. Evita que o filtro bilinear puxe o vizinho e
 /// dá espaço para o excesso de acentos e de itálico.
 const PAD: i32 = 2;
@@ -326,6 +326,10 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
         let _ = DeleteObject(HGDIOBJ(font.0));
     }
 
+    // GDI pode agrupar TextOutW/PatBlt. Complete o lote antes de ler a memória
+    // do DIB na CPU, como exige CreateDIBSection. Sem isso, o atlas pode
+    // copiar glifos parcialmente desenhados.
+    let _ = GdiFlush();
     // O DIB é BGRA; qualquer canal serve porque o texto foi escrito em branco.
     let pixel_count = (ATLAS_SIDE * ATLAS_SIDE) as usize;
     let source = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
