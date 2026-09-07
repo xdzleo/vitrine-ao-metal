@@ -26,6 +26,7 @@ mod input;
 mod installed;
 mod layout;
 mod library;
+mod presence;
 mod reflex;
 mod settings;
 mod sound;
@@ -1774,6 +1775,31 @@ unsafe fn run() -> windows::core::Result<()> {
                                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
                                     ui.screen = layout::Screen::Library;
                                     ui.status = "jogando".into();
+
+                                    /* O PERFIL DO XBOX PASSA A MOSTRAR O JOGO.
+                                     *
+                                     * SÓ NESTE RAMO, e a razão é o repouso: a
+                                     * presença é um laço que acorda de três em
+                                     * três minutos, e ele só pode existir
+                                     * enquanto alguém sabe que o jogo ainda
+                                     * está aberto. Aqui a vigia de processo
+                                     * existe e vai mandar `WM_GAME_ENDED`; no
+                                     * ramo `Blind` não existe, e ligar a
+                                     * presença lá seria criar um laço que
+                                     * ninguém desliga — a máquina acordando
+                                     * para sempre e o perfil afirmando um jogo
+                                     * que fechou faz horas. Presença que não
+                                     * sabe terminar é pior que presença
+                                     * nenhuma.
+                                     *
+                                     * SEM PAR NO XBOX NÃO ACONTECE NADA: um
+                                     * título chutado escreveria no perfil da
+                                     * pessoa que ela está jogando outra coisa. */
+                                    if let Some(title_id) =
+                                        presence_title_for(&lib, game, xbox_games.as_deref())
+                                    {
+                                        service.send(xbox::Command::PresenceStart { title_id });
+                                    }
                                 }
                                 /* ABRIU SEM DAR PARA OBSERVAR. A tela some do
                                  * mesmo jeito, e a volta continua sendo a da
@@ -1808,6 +1834,15 @@ unsafe fn run() -> windows::core::Result<()> {
          * janela ainda foi restaurada e pisca na barra, que é o que qualquer
          * outro programa faria. Não há truque melhor que não seja roubo. */
         if pending.game_ended {
+            /* O PERFIL PARA DE MOSTRAR O JOGO, e é a primeira coisa a fazer
+             * porque é a única que fala com o mundo de fora.
+             *
+             * MANDAR SEM SABER SE HÁ PRESENÇA NO AR É DE PROPÓSITO: o serviço
+             * trata "parar o que não começou" como nada acontecendo, e a
+             * alternativa — a interface guardar se ligou ou não — seria o mesmo
+             * estado em dois lugares, com o dia em que eles discordarem
+             * terminando num laço que ninguém desliga. */
+            service.send(xbox::Command::PresenceStop);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
@@ -3745,4 +3780,120 @@ fn xbox_title_for(
         .iter()
         .find(|entry| steam_account::normalize_achievement(&entry.name) == wanted)
         .map(|entry| entry.title_id)
+}
+
+/// Qual título do Xbox afirmar quando este jogo abrir.
+///
+/// POR QUE NÃO É SÓ `lib.title_id[jogo]`: aquele campo é COMPARTILHADO por
+/// fontes que numeram coisas diferentes. Num jogo do Xbox ele guarda o título
+/// de 32 bits do Xbox; num jogo da Steam ele guarda o appid, que é um número do
+/// outro serviço e que o Xbox não conhece. Mandar o appid para a presença
+/// afirmaria um título que não é o jogo — ou o de outro jogo qualquer, porque
+/// os dois espaços de numeração se sobrepõem.
+///
+/// ENTÃO SÃO DOIS CAMINHOS, e a fonte é quem decide: jogo do Xbox já tem a
+/// chave certa guardada; qualquer outro precisa casar pelo nome contra a lista
+/// da conta, que é a única chave em comum entre os dois serviços — é o mesmo
+/// problema das conquistas, e por isso a mesma função resolve.
+///
+/// SEM PAR NÃO ACONTECE NADA. O perfil do Xbox é público para os amigos da
+/// pessoa; afirmar ali um jogo errado é pior que não afirmar nada.
+fn presence_title_for(
+    lib: &library::Library,
+    game: usize,
+    xbox_games: Option<&[xbox::Entry]>,
+) -> Option<u64> {
+    if lib.source[game] == library::Source::Xbox {
+        // Zero é o "não sei" deste campo: `push` recebe zero quando a fonte não
+        // trouxe identificador nenhum.
+        return Some(lib.title_id[game]).filter(|id| *id != 0);
+    }
+    xbox_title_for(lib, game, xbox_games)
+}
+
+#[cfg(test)]
+mod presenca {
+    use super::*;
+
+    /// Uma biblioteca com um jogo de cada fonte que interessa aqui.
+    fn biblioteca() -> library::Library {
+        let mut lib = library::Library::default();
+        // Da Steam: o número guardado é o APPID, não um título do Xbox.
+        lib.push("Hollow Knight", library::Source::Steam, 0, 367_520);
+        // Do Xbox: o número guardado já é o título do Xbox.
+        lib.push("Forza Horizon 5", library::Source::Xbox, 0, 1_775_536_298);
+        // Local, sem par nenhum lá.
+        lib.push("Jogo Que So Eu Tenho", library::Source::Local, 0, 0);
+        lib
+    }
+
+    fn conta_do_xbox() -> Vec<xbox::Entry> {
+        vec![
+            xbox::Entry {
+                // O nome vem do Xbox com o símbolo de marca; a biblioteca da
+                // Steam não tem. Casar cru diria que são jogos diferentes.
+                name: "Hollow Knight®".into(),
+                title_id: 4_242_424_242,
+                ..Default::default()
+            },
+            xbox::Entry {
+                name: "Forza Horizon 5".into(),
+                title_id: 1_775_536_298,
+                ..Default::default()
+            },
+        ]
+    }
+
+    /// Jogo da Steam afirma o título do XBOX, e nunca o appid.
+    ///
+    /// O QUE ESTE TESTE PEGA: usar `lib.title_id` direto, que é o caminho que
+    /// parece óbvio porque o campo se chama `title_id` e está sempre
+    /// preenchido. O perfil passaria a afirmar o título 367520 — que no Xbox é
+    /// outro jogo, ou nenhum — e o defeito é invisível de dentro do programa:
+    /// a chamada dá certo, o servidor aceita, e quem vê a coisa errada são os
+    /// amigos da pessoa.
+    #[test]
+    fn jogo_da_steam_usa_o_titulo_do_xbox_e_nao_o_appid() {
+        let lib = biblioteca();
+        let conta = conta_do_xbox();
+        assert_eq!(
+            presence_title_for(&lib, 0, Some(&conta)),
+            Some(4_242_424_242),
+            "o appid da Steam nao pode atravessar para a presenca do Xbox"
+        );
+    }
+
+    /// Jogo do Xbox não depende da lista da conta para ser identificado.
+    ///
+    /// O QUE ESTE TESTE PEGA: resolver tudo por nome. O casamento por nome
+    /// falha quando a lista ainda não chegou, ou quando o nome do cartão foi
+    /// escrito por outra fonte, e o sintoma seria a presença simplesmente não
+    /// ligar — sem erro, sem linha de estado, sem nada. O jogo do Xbox já
+    /// carrega a chave certa; ir procurá-la é criar uma chance de falhar.
+    #[test]
+    fn jogo_do_xbox_usa_o_proprio_titulo() {
+        let lib = biblioteca();
+        assert_eq!(
+            presence_title_for(&lib, 1, None),
+            Some(1_775_536_298),
+            "um jogo do Xbox tem que se identificar sem consultar lista nenhuma"
+        );
+    }
+
+    /// Sem par no Xbox, nenhuma presença é pedida.
+    ///
+    /// O QUE ESTE TESTE PEGA: devolver `Some(0)` ou o mais parecido da lista.
+    /// Zero seria recusado pelo serviço a cada três minutos para sempre, e "o
+    /// mais parecido" afirmaria no perfil da pessoa um jogo que ela não abriu.
+    #[test]
+    fn sem_par_no_xbox_nao_ha_presenca() {
+        let lib = biblioteca();
+        let conta = conta_do_xbox();
+        assert_eq!(presence_title_for(&lib, 2, Some(&conta)), None);
+        assert_eq!(
+            presence_title_for(&lib, 0, None),
+            None,
+            "sem a lista da conta um jogo da Steam nao tem como ser identificado"
+        );
+    }
 }

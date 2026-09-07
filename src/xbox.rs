@@ -116,6 +116,13 @@ pub enum Command {
         /// Os nomes exibidos das conquistas já obtidas na Steam.
         unlocked_names: Vec<String>,
     },
+    /// Passa a dizer no perfil que a pessoa está jogando este título.
+    ///
+    /// A mecânica inteira — por que repete, por que 180 s, por que nunca há
+    /// DELETE — está em `crate::presence`. Aqui é só o pedido.
+    PresenceStart { title_id: u64 },
+    /// Para de dizer. O registro morre pelo TTL do lado do Xbox.
+    PresenceStop,
 }
 
 /// Como terminou uma sincronização.
@@ -191,6 +198,15 @@ impl Service {
                      * A ficha pede um título por vez. */
                     let mut index: std::collections::HashMap<u64, Vec<Achievement>> =
                         std::collections::HashMap::new();
+
+                    /* A PRESENÇA NÃO É UM ESTADO PERMANENTE DESTA THREAD: é uma
+                     * tarefa que nasce quando um jogo abre e morre quando ele
+                     * fecha. Enquanto não há jogo, `Vigia` está vazia, nenhum
+                     * temporizador está registrado no runtime, e as threads
+                     * dele ficam estacionadas — que é o que faz o menu parado
+                     * custar zero. Ver o topo de `presence.rs`. */
+                    let mut presence: crate::presence::Vigia<tokio::task::JoinHandle<()>> =
+                        crate::presence::Vigia::new();
 
                     while let Some(command) = inbox.recv().await {
                         match command {
@@ -275,6 +291,57 @@ impl Service {
                                 };
                                 worker.publish(move |s| s.status = message);
                             }
+                            Command::PresenceStart { title_id } => {
+                                /* SEM CONTA NÃO ACONTECE NADA, e isso é uma
+                                 * linha de estado e não um erro: a pessoa pode
+                                 * usar a Vitrine inteira sem nunca ter
+                                 * conectado o Xbox, e abrir um jogo não pode
+                                 * virar uma reclamação por causa disso. */
+                                let Some(session) = session.as_ref() else {
+                                    worker.publish(|s| {
+                                        s.status =
+                                            "conecte a conta do Xbox para aparecer jogando".into()
+                                    });
+                                    continue;
+                                };
+
+                                /* JÁ NO AR, NADA A FAZER. Recriar a tarefa
+                                 * funcionaria — abortar e subir outra é barato
+                                 * — mas gastaria um POST de graça toda vez que
+                                 * o mesmo jogo fosse aberto duas vezes sem
+                                 * fechar no meio, e o serviço do Xbox conta
+                                 * requisição. */
+                                if presence.batendo() == Some(title_id) {
+                                    continue;
+                                }
+
+                                let batida = Heartbeat {
+                                    client: session.client.clone(),
+                                    xuid: session.xuid.clone(),
+                                };
+                                let mut dado = crate::presence::Dado::novo();
+                                /* A tarefa é criada no runtime desta thread e o
+                                 * `Vigia` guarda o cabo dela. Abortar é a única
+                                 * saída — ver o comentário do `Vigia` sobre
+                                 * largar um `JoinHandle`. */
+                                presence.comecar(
+                                    title_id,
+                                    tokio::spawn(crate::presence::laco(
+                                        batida,
+                                        title_id,
+                                        crate::presence::BASE_PERIOD,
+                                        move || dado.rolar(),
+                                    )),
+                                );
+                            }
+                            Command::PresenceStop => {
+                                /* PARAR DE BATER É O DESLIGAMENTO INTEIRO. Não
+                                 * há DELETE porque o DELETE do Xbox não tem
+                                 * escopo e apagaria a presença de tudo o que
+                                 * este xuid tenha registrado, inclusive de
+                                 * outro programa da máquina. */
+                                presence.parar();
+                            }
                             Command::Achievements(title_id) => {
                                 /* Ordenar na entrega, e não no índice: as
                                  * obtidas primeiro, e dentro delas as mais
@@ -350,6 +417,36 @@ impl Service {
 struct Session {
     client: Arc<XboxClient>,
     xuid: String,
+}
+
+/// A batida de verdade: um POST no serviço de presença do Xbox.
+///
+/// POR QUE `send_heartbeat` E NÃO `send_heartbeat_bulk`: o pedido em lote existe
+/// para quem afirma vários títulos ao mesmo tempo, e a Vitrine afirma um — ela
+/// observa um processo por vez. Um heartbeat de um título já É a afirmação do
+/// conjunto inteiro; o lote não mudaria nada além de somar uma alocação de
+/// vetor a cada três minutos.
+///
+/// O CLIENTE É CLONADO PARA DENTRO DA TAREFA porque a tarefa vive além do
+/// comando que a criou — ela sobrevive à volta do laço de comandos e só termina
+/// quando o jogo fecha. É `Arc`, então o clone é um contador.
+struct Heartbeat {
+    client: Arc<XboxClient>,
+    xuid: String,
+}
+
+impl crate::presence::Batida for Heartbeat {
+    fn bater(&self, title_id: u64) -> crate::presence::Futuro<'_> {
+        // O serviço recebe o título como texto decimal, que é a forma em que
+        // ele aparece em toda a API do Xbox.
+        let title = title_id.to_string();
+        Box::pin(async move {
+            self.client
+                .send_heartbeat(&self.xuid, &title)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
 }
 
 /// Entra na conta lendo o token do aplicativo Xbox aberto.
