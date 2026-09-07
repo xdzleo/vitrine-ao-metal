@@ -51,6 +51,9 @@ Tudo se faz com ele. Nada aqui exige teclado.
     LT / RT    troca de filtro: tudo, favoritos, recentes
     MENU       abre as configuracoes
 
+Nas configuracoes: cima/baixo troca de secao, esquerda/direita escolhe a acao.
+Na fila de downloads: A pausa e retoma, X cancela, LB/RB troca a pasta.
+
 No teclado da tela: `A` digita, `X` apaga, `Y` alterna maiúscula, `LB` é
 espaço, `MENU` confirma e `B` cancela.
 
