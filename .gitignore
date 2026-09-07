@@ -7,3 +7,6 @@
 *.profdata
 .cargo/config.toml.off
 runtime/
+
+# Worktrees dos agentes e estado de sessao. Nao e fonte.
+.claude/
