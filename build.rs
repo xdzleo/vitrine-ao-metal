@@ -10,6 +10,14 @@
 //! A ausência não é erro de build: quem clonar sem os binários compila e roda,
 //! e o relatório diz por qual caminho a leitura foi.
 fn main() {
+    println!("cargo:rerun-if-changed=src/gameinput_native.cpp");
+    println!("cargo:rerun-if-changed=vendor/gameinput");
+    cc::Build::new().cpp(true).file("src/gameinput_native.cpp").include("vendor/gameinput")
+        .flag_if_supported("/std:c++17").flag_if_supported("/EHsc").compile("vitrine_gameinput");
+    println!("cargo:rustc-link-search=native={}/vendor/gameinput",std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rustc-link-lib=static=GameInput");
+    println!("cargo:rustc-link-lib=advapi32");
+    println!("cargo:rustc-link-lib=ole32");
     println!("cargo:rerun-if-changed=assets/console/app.rc");
     println!("cargo:rerun-if-changed=assets/console/app.ico");
     embed_resource::compile_for("assets/console/app.rc", &["vitrine"], embed_resource::NONE)

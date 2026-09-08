@@ -360,6 +360,7 @@ impl HeaderAction {
 /// Qual tela está na frente.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
+    UiBridge,
     Library,
     /// A ficha de um jogo: capa grande, ações, conquistas.
     Detail,
@@ -494,6 +495,8 @@ pub struct SourceRow {
 }
 
 pub struct UiState {
+    pub bridge: crate::ui_bridge::View,
+    pub bridge_auto: bool,
     pub running_target: String,
     pub running_name: String,
     pub controller: Family,
@@ -603,6 +606,8 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            bridge: Default::default(),
+            bridge_auto: true,
             running_target: String::new(),
             running_name: String::new(),
             controller: Family::Xbox,
@@ -757,6 +762,13 @@ pub fn build<'a>(
         list.console_image(0.0, 0.0, width, height, None, if ui.screen == Screen::Library { 0.35 } else { 0.85 });
     }
 
+    if ui.screen == Screen::UiBridge {
+        bridge_screen(&mut list, theme, atlas, fonts, ui, width, height);
+        if let Some(board) = ui.keyboard.as_ref() {
+            keyboard(&mut list, atlas, fonts, theme, ui, board, typing_text(ui,board.target), width, height);
+        }
+        return Some(list);
+    }
     let side = m::page_side(width);
     header(&mut list, theme, atlas, fonts, ui, width, side);
     if ui.screen == Screen::Library {
@@ -1638,16 +1650,18 @@ pub enum SettingsSection {
     Downloads,
     Som,
     Controle,
+    Aplicativos,
     Xbox,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 6] = [
+    pub const ALL: [SettingsSection; 7] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
         SettingsSection::Som,
         SettingsSection::Controle,
+        SettingsSection::Aplicativos,
         SettingsSection::Xbox,
     ];
 
@@ -1658,6 +1672,7 @@ impl SettingsSection {
             SettingsSection::Downloads => "Downloads",
             SettingsSection::Som => "Som",
             SettingsSection::Controle => "Controle",
+            SettingsSection::Aplicativos => "Aplicativos",
             SettingsSection::Xbox => "Xbox",
         }
     }
@@ -1671,6 +1686,7 @@ impl SettingsSection {
             SettingsSection::Downloads => "Onde os arquivos sao gravados",
             SettingsSection::Som => "O clique da navegacao",
             SettingsSection::Controle => "Símbolos dos botões na interface",
+            SettingsSection::Aplicativos => "Use launchers com o controle",
             SettingsSection::Xbox => "Conta e validade da sessão",
         }
     }
@@ -1687,9 +1703,56 @@ impl SettingsSection {
             SettingsSection::Downloads => 1,
             SettingsSection::Som => 1,
             SettingsSection::Controle => 3,
+            SettingsSection::Aplicativos => 2,
             SettingsSection::Xbox => 2,
         }
     }
+}
+
+fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, ui:&UiState, width:f32,height:f32) {
+    let s=|v:f32|v*width/1600.0;
+    let left=m::page_side(width);let gap=s(40.0);let pane=width*0.38;
+    let title=atlas.font(fonts.detail_title);let body=atlas.font(fonts.chip);let small=atlas.font(fonts.micro);
+    let snapshot=&ui.bridge.snapshot;
+    list.tracked_text(small,left,s(95.0),"ASSISTENTE DE APLICATIVOS",theme.accent,1.4);
+    let heading=if ui.bridge.crash {"O jogo encontrou um problema"} else {&snapshot.target.title};
+    let mut y=s(150.0);
+    // A long launcher title wraps within its own column, never behind the actions.
+    for line in title.wrap(heading,pane-s(30.0),3).iter().take(3) {
+        list.text(title,left,y,line,theme.bright_foreground);y+=title.line_height;
+    }
+    y+=s(24.0);
+    let exe=snapshot.target.exe.rsplit(['\\','/']).next().unwrap_or("");
+    list.text(small,left,y,&small.elide(exe,pane-s(25.0)),theme.muted_text);y+=s(55.0);
+    let hint=if ui.bridge.crash {"O relatório original continua disponível no aplicativo."} else {"Selecione uma ação. O aplicativo continua aberto em segundo plano."};
+    for line in body.wrap(hint,pane-s(40.0),4).iter().take(4){list.text(body,left,y,line,theme.muted_text);y+=body.line_height;}
+    y+=s(28.0);
+    let status=if !ui.bridge.message.is_empty(){&ui.bridge.message}else{&snapshot.error};
+    for line in small.wrap(status,pane-s(40.0),5).iter().take(5){list.text(small,left,y,line,theme.accent);y+=small.line_height;}
+    let x=left+pane+gap;let w=width-left-x;
+    let row_h=s(72.0);let top=s(120.0);let bottom=height-s(175.0);
+    let count=((bottom-top)/(row_h+s(10.0))).floor().max(1.) as usize;
+    let special=if ui.bridge.crash {3}else{0};
+    let total=snapshot.rows.len()+special;
+    let start=ui.bridge.selected.saturating_sub(count-1);
+    for index in start..total.min(start+count){
+        let y=top+(index-start) as f32*(row_h+s(10.0));let selected=index==ui.bridge.selected;
+        let label=if index<special { ["Reiniciar jogo","Voltar à biblioteca","Ver janela original"][index].to_string() }
+            else {let row=&snapshot.rows[index-special];match row.action {
+                crate::bridge_model::Action::Toggle=>format!("{}   {}",if row.checked{"Ativado ·"}else{"Desativado ·"},row.name),
+                crate::bridge_model::Action::Edit=>format!("{}   ·   Digitar",row.name),_=>row.name.clone()}};
+        list.bordered(x,y,w,row_h,if selected{theme.foreground}else{alpha(theme.lighter_background,0.85)},
+            if selected{theme.accent}else{alpha(theme.foreground,0.13)},if selected{2.0}else{1.0},s(12.0));
+        let color=if selected{theme.dark_background}else{theme.foreground};
+        list.text_centered_y(body,x+s(22.0),y,row_h,&body.elide(&label,w-s(95.0)),color);
+        if selected {list.controller_icon(ui,Button::Accept,x+w-s(52.0),y+(row_h-s(32.0))*0.5,s(32.0),color);}
+    }
+    if total==0 {list.text(body,x,top,"Nenhuma ação disponível",theme.foreground);
+        list.text(small,x,top+body.line_height+s(20.0),"Use LB para teclado ou RB para mouse.",theme.muted_text);}
+    if total>0 {list.text(small,x,bottom+s(15.0),&format!("{} / {}{}",ui.bridge.selected+1,total,if snapshot.truncated{" · Lista parcial"}else{""}),theme.muted_text);}
+    list.rect(left,height-s(125.0),width-left*2.,1.,alpha(theme.foreground,0.12),0.);
+    list.prompt(small,ui,left,height-s(100.0),"[A] Selecionar    [B] Biblioteca    [X] Atualizar",theme.foreground);
+    list.prompt(small,ui,left,height-s(60.0),"[LB] Teclado    [RB] Mouse    PS / Xbox: voltar à Vitrine",theme.muted_text);
 }
 
 fn settings(
@@ -1709,7 +1772,7 @@ fn settings(
 
     let nav_y = top + title.line_height + s(66.0);
     let nav_w = width * 0.29;
-    let row_h = s(82.0);
+    let row_h = s(82.0).min((height - s(75.0) - nav_y) / SettingsSection::ALL.len() as f32 - s(10.0));
     for (index, item) in SettingsSection::ALL.iter().enumerate() {
         let y = nav_y + index as f32 * (row_h + s(10.0));
         let selected = index == ui.settings_section;
@@ -1727,7 +1790,7 @@ fn settings(
                 list.console_image(side+s(14.0),y+s(6.0),s(54.0),s(72.0),Some(6),if selected {1.0} else {0.66});
             }
         } else if ui.console_art {
-            list.console_image(side + s(14.0), y + s(6.0), s(54.0), s(72.0), Some(index as u32),
+            list.console_image(side + s(14.0), y + s(6.0), s(54.0), s(72.0), Some(if *item==SettingsSection::Aplicativos {7}else{index.min(4) as u32}),
                 if selected {1.0} else {0.66});
         }
         list.text_centered_y(body, side + s(86.0), y, row_h, item.title(),
@@ -1742,7 +1805,7 @@ fn settings(
         list.controller_icon(ui,Button::Accept,width-side-s(146.0),top,s(120.0),theme.foreground);
     } else if section != SettingsSection::Xbox && ui.console_art {
         list.console_image(width - side - s(195.0), top - s(18.0), s(195.0), s(220.0),
-            Some(ui.settings_section.min(3) as u32), 0.85);
+            Some(if section==SettingsSection::Aplicativos {7}else{ui.settings_section.min(3) as u32}), 0.85);
     }
     list.text(heading, x, y, section.title(), theme.bright_foreground);
     let description = match section {
@@ -1751,6 +1814,7 @@ fn settings(
         SettingsSection::Downloads => "Escolha onde guardar seus próximos jogos.",
         SettingsSection::Som => "Um toque de som a cada movimento.",
         SettingsSection::Controle => "Os símbolos que aparecem nos seus atalhos.",
+        SettingsSection::Aplicativos => "Navegue em launchers sem sair do sofá.",
         SettingsSection::Xbox => "Acompanhe o acesso à sua conta.",
     };
     let mut cy = y + heading.line_height + s(14.0);
@@ -1767,6 +1831,7 @@ fn settings(
         SettingsSection::Downloads => ("LOCAL DOS DOWNLOADS", if ui.download_pasta.is_empty() { "Pasta padrão".into() } else { ui.download_pasta.clone() }),
         SettingsSection::Som => ("SONS DA INTERFACE", if ui.sound_on { "Ativados".into() } else { "Desativados".into() }),
         SettingsSection::Controle => ("BOTÕES DO CONTROLE", ui.controller_icons.label().into()),
+        SettingsSection::Aplicativos => ("ASSISTENTE DE CONTROLE", if ui.bridge_auto {"Automático ao iniciar jogos".into()} else {"Ativação manual".into()}),
         SettingsSection::Xbox => ("SUA CONTA", ui.gamertag.clone().unwrap_or_else(|| "Conta não conectada".into())),
     };
     list.rect(x, cy, w, 1.0, alpha(theme.foreground,0.12),0.0);
@@ -1798,6 +1863,7 @@ fn settings(
         SettingsSection::Downloads => &["Alterar pasta"],
         SettingsSection::Som => if ui.sound_on { &["Desativar sons"] } else { &["Ativar sons"] },
         SettingsSection::Controle => &["Detectar automaticamente", "Usar botões Xbox", "Usar botões PlayStation"],
+        SettingsSection::Aplicativos => if ui.bridge_auto { &["Abrir último aplicativo", "Desativar assistente automático"] } else { &["Abrir último aplicativo", "Ativar assistente automático"] },
         SettingsSection::Xbox => if ui.xbox_session.checking || ui.connecting { &["Verificando…", "Conectar novamente"] }
             else if ui.xbox_session.needs_login() { &["Conectar ao Xbox", "Conectar novamente"] }
             else { &["Verificar sessão", "Conectar novamente"] },
@@ -2613,6 +2679,9 @@ fn empty_state(
 /// A ÚLTIMA LINHA TEM O QUE UM ENDEREÇO PRECISA — ponto, barra, dois-pontos e
 /// hífen — porque cadastrar fonte é digitar URL, e uma URL sem barra não é
 /// nada. Sem isso o teclado seria bonito e inútil para metade do trabalho.
+pub const SYMBOL_KEYS: [&str;5] = [
+    "!@#$%^&*()", "[]{}<>|;:=", "_+-/?,.\"'`", "áéíóúâêôãõ", "çàÁÉÍÓÚÇÃÕ",
+];
 pub const KEYS: [&str; 5] = [
     "1234567890",
     "qwertyuiop",
@@ -2624,6 +2693,7 @@ pub const KEYS: [&str; 5] = [
 /// O que a pessoa está digitando agora.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typing {
+    BridgeText,
     /// A busca da biblioteca.
     Search,
     /// O endereço de uma fonte nova, nas configurações.
@@ -2644,6 +2714,7 @@ pub enum Typing {
 /// O estado do teclado enquanto ele está aberto.
 #[derive(Clone, Debug)]
 pub struct Keyboard {
+    pub symbols: bool,
     pub row: usize,
     pub col: usize,
     /// Maiúsculas ligadas.
@@ -2657,13 +2728,15 @@ impl Keyboard {
             row: 1,
             col: 0,
             shift: false,
+            symbols: false,
             target,
         }
     }
 
+    pub fn rows(&self) -> &[&str;5] { if self.symbols {&SYMBOL_KEYS} else {&KEYS} }
     /// A tecla sob o foco, já com maiúscula aplicada.
     pub fn key(&self) -> char {
-        let row = KEYS[self.row.min(KEYS.len() - 1)];
+        let row = self.rows()[self.row.min(KEYS.len() - 1)];
         let ch = row.chars().nth(self.col).unwrap_or(' ');
         if self.shift {
             ch.to_ascii_uppercase()
@@ -2728,6 +2801,7 @@ pub fn keyboard(
         board_h + field_h + s(190.0), theme.dark_background,
         alpha(theme.foreground, 0.12), 1.0, s(22.0));
     let heading = match board.target {
+        Typing::BridgeText => "Teclado do aplicativo",
         Typing::Search => "Buscar jogos",
         Typing::SourceUrl => "Adicionar fonte",
         Typing::DebridToken => "Chave do Real-Debrid",
@@ -2748,6 +2822,7 @@ pub fn keyboard(
     let title = atlas.font(fonts.detail_value);
     let shown = if text.is_empty() {
         match board.target {
+            Typing::BridgeText => "Digite para o aplicativo...",
             Typing::Search => "buscar...",
             Typing::SourceUrl => "https://...",
             Typing::DebridToken => "o token do Real-Debrid...",
@@ -2757,7 +2832,7 @@ pub fn keyboard(
         text
     };
     let hidden;
-    let shown = if board.target == Typing::DebridToken && !text.is_empty() {
+    let shown = if (board.target == Typing::DebridToken || (board.target == Typing::BridgeText && ui.bridge.editing.as_ref().is_some_and(|v|v.3))) && !text.is_empty() {
         hidden = "•".repeat(text.chars().count());
         hidden.as_str()
     } else { shown };
@@ -2776,7 +2851,7 @@ pub fn keyboard(
     );
 
     let face = atlas.font(fonts.detail_value);
-    for (row_index, row) in KEYS.iter().enumerate() {
+    for (row_index, row) in board.rows().iter().enumerate() {
         for (col_index, ch) in row.chars().enumerate() {
             let x = left + col_index as f32 * (key_w + gap);
             let y = top + row_index as f32 * (key_h + gap);
@@ -2815,7 +2890,7 @@ pub fn keyboard(
      * dizer qual botão apaga é um teclado onde a pessoa fica presa no primeiro
      * erro de digitação. */
     let hint = atlas.font(fonts.micro);
-    let legend = "[A] Digitar   [X] Apagar   [Y] Maiúsculas   [LB] Espaço   [MENU] Confirmar   [B] Cancelar";
+    let legend = "[A] Digitar   [X] Apagar   [Y] Maiúsculas   [LB] Espaço   [RB] Símbolos   [MENU] Confirmar   [B] Cancelar";
     list.prompt(
         hint, ui,
         left,
@@ -2833,6 +2908,7 @@ pub fn keyboard(
 /// dava erro de compilação numa tela só. Agora o campo novo entra num lugar.
 pub fn typing_text(ui: &UiState, target: Typing) -> &str {
     match target {
+        Typing::BridgeText => &ui.bridge.draft,
         Typing::Search => &ui.query,
         Typing::SourceUrl => &ui.source_draft,
         Typing::DebridToken => &ui.token_draft,

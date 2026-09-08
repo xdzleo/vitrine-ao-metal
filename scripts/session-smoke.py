@@ -4,7 +4,7 @@ No Steam or Xbox writes. Only the two executables compiled below are launched,
 and all cleanup is restricted to child processes started by this test.
 """
 from pathlib import Path
-import ctypes as C, ctypes.wintypes as W, json, subprocess, time
+import ctypes as C, ctypes.wintypes as W, json, subprocess, time, os
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'artifacts/session-smoke';OUT.mkdir(parents=True,exist_ok=True)
 USER=C.WinDLL('user32',use_last_error=True)
@@ -32,7 +32,7 @@ def wait(predicate,seconds=12):
         value=predicate()
         if value:return value
         time.sleep(.025)
-    raise AssertionError('Timed out waiting for session transition')
+    raise AssertionError('Timed out waiting for session transition; foreground='+str([v for v in windows() if v[1]==front_pid()]))
 def front_pid():
     pid=W.DWORD();USER.GetWindowThreadProcessId(USER.GetForegroundWindow(),C.byref(pid));return pid.value
 
@@ -50,13 +50,14 @@ subprocess.run([r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe','/nol
                '/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/out:'+str(first),str(source)],check=True)
 second.write_bytes(first.read_bytes())
 log=(OUT/'vitrine.log').open('w',encoding='utf-8')
-app=subprocess.Popen([str(ROOT/'target/release/vitrine.exe'),'--session-test-first',str(first),
-    '--session-test-second',str(second)],cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,creationflags=0x08000000)
+app=subprocess.Popen([str(Path(os.environ.get('VITRINE_TEST_BIN',str(ROOT/'target/release')))/'vitrine.exe'),'--session-test-first',str(first),
+    '--session-test-second',str(second)],cwd=ROOT,env=dict(os.environ,LOCALAPPDATA=str(OUT/"profile")),stdout=log,stderr=subprocess.STDOUT,creationflags=0x08000000)
 report={}
 try:
     main=wait(lambda:next((w for w in windows() if w[1]==app.pid and w[3]!='Vitrine.AchievementOverlay' and w[2]=='Vitrine'),None))
     game_a=wait(lambda:next((w for w in windows() if w[2]=='Vitrine Fixture GameA'),None))
     wait(lambda:USER.IsIconic(main[0]));report['launch_minimizes_dashboard']=True
+    wait(lambda:front_pid()==game_a[1])
     start=time.perf_counter();USER.PostMessageW(main[0],0x8000+10,0,0)
     wait(lambda:front_pid()==app.pid and not USER.IsIconic(main[0]));report['guide_returns_dashboard_ms']=(time.perf_counter()-start)*1000
     USER.PostMessageW(main[0],0x8000+10,0,0)

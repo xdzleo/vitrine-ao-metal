@@ -20,6 +20,9 @@
 // Redirected handles still carry diagnostics used by our CLI smoke tests.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bridge_model;
+mod bridge_win;
+mod ui_bridge;
 mod arena;
 mod bc7;
 mod cover_array;
@@ -89,6 +92,40 @@ const MAX_QUADS: usize = 16384;
 const ARENA_BYTES: usize = 8 * 1024 * 1024;
 /// Biblioteca de exemplo enquanto a conta do Xbox não está conectada.
 const PLACEHOLDER_GAMES: usize = 547;
+const DASHBOARD_HOTKEY:i32=0x5654;
+thread_local! {static FOCUS_RETURN:std::cell::Cell<Option<(Instant,usize)>>=const{std::cell::Cell::new(None)};}
+
+unsafe fn focus_dashboard(hwnd:HWND) {
+    let previous=GetAncestor(GetForegroundWindow(),GA_ROOT);
+    if SESSION_TEST.with(std::cell::Cell::get){eprintln!("dashboard focus: target={:?} previous={:?}",hwnd,previous);}
+    if previous!=hwnd&&!previous.0.is_null(){FOCUS_RETURN.with(|v|v.set(Some((Instant::now()+std::time::Duration::from_millis(500),previous.0 as usize))));}
+    try_focus_dashboard(hwnd);
+}
+unsafe fn minimize_dashboard(hwnd:HWND){
+    FOCUS_RETURN.with(|v|v.set(None));let _=ShowWindow(hwnd,SW_MINIMIZE);
+}
+unsafe fn settle_dashboard_focus(hwnd:HWND){
+    FOCUS_RETURN.with(|state|if let Some((until,previous))=state.get(){
+        let foreground=GetAncestor(GetForegroundWindow(),GA_ROOT);
+        if Instant::now()>=until||IsIconic(hwnd).as_bool()||(!foreground.0.is_null()&&foreground!=hwnd&&foreground.0 as usize!=previous){state.set(None);}
+        else if foreground.0 as usize==previous {try_focus_dashboard(hwnd);}
+    });
+}
+unsafe fn try_focus_dashboard(hwnd:HWND) {
+    game_session::foreground(hwnd);
+    if SESSION_TEST.with(std::cell::Cell::get){eprintln!("dashboard activated: foreground={:?}",GetForegroundWindow());}
+    if GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd{return;}
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    // Guide is a controller event, which Windows does not treat as keyboard
+    // foreground permission. A short-lived, successfully registered hotkey
+    // delivers that user action to our HWND. Never send an unregistered key,
+    // change system focus policy, or disturb held keyboard modifiers.
+    if [VK_CONTROL,VK_MENU,VK_SHIFT,VK_LWIN,VK_RWIN,VK_F24].iter().any(|k|GetAsyncKeyState(k.0 as i32)<0){return;}
+    if RegisterHotKey(hwnd,DASHBOARD_HOTKEY,MOD_NOREPEAT,VK_F24.0 as u32).is_ok(){
+        let events=[KEYBD_EVENT_FLAGS(0),KEYEVENTF_KEYUP].map(|flags|INPUT{r#type:INPUT_KEYBOARD,Anonymous:INPUT_0{ki:KEYBDINPUT{wVk:VK_F24,dwFlags:flags,..Default::default()}}});
+        if SendInput(&events,std::mem::size_of::<INPUT>() as i32)!=2 {let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);}
+    }
+}
 
 /// O que a janela coletou desde o quadro anterior. O laço lê e zera.
 #[derive(Default)]
@@ -100,6 +137,7 @@ struct Pending {
     accept: bool,
     guide: bool,
     test_switch: bool,
+    bridge_test:Option<input::Kind>,
     back: bool,
     wheel: f32,
     quit: bool,
@@ -127,6 +165,41 @@ struct Pending {
     filter_next: bool,
 }
 
+unsafe fn bridge_input(p:&Pending,ui:&mut UiState,bridge:&ui_bridge::Service,sessions:&game_session::Service,last_game:Option<&game_session::Game>,window:HWND) {
+    use ui_bridge::{Command,Mode};
+    let special=if ui.bridge.crash {3}else{0};
+    let count=ui.bridge.snapshot.rows.len()+special;
+    ui.bridge.selected=(ui.bridge.selected+p.down as usize).saturating_sub(p.up as usize).min(count.saturating_sub(1));
+    if p.back {
+        bridge.send(Command::Dismiss);ui.screen=layout::Screen::Library;focus_dashboard(window);return;
+    }
+    if p.tab_prev {bridge.send(Command::Mode(Mode::Keyboard));}
+    if p.tab_next {bridge.send(Command::Mode(Mode::Mouse));}
+    if p.favorite {bridge.send(Command::Inspect);}
+    if p.accept || p.toggle_search {
+        if ui.bridge.selected<special {
+            match ui.bridge.selected {
+                0=>if let Some(game)=last_game {
+                    bridge.send(Command::Watch{name:game.name.clone(),target:game.target.clone(),steam_id:game.steam_id});
+                    sessions.send(game_session::Command::Launch(game.clone()));
+                } else {ui.bridge.message="Abra o jogo pela biblioteca para poder reiniciá-lo aqui.".into();},
+                1=>{bridge.send(Command::Dismiss);ui.screen=layout::Screen::Library;},
+                _=>bridge.send(Command::Mode(Mode::Keyboard)),
+            }
+            return;
+        }
+        if let Some(row)=ui.bridge.snapshot.rows.get(ui.bridge.selected.saturating_sub(special)) {
+            let target=ui.bridge.snapshot.target.clone();let generation=ui.bridge.snapshot.generation;
+            if row.action==bridge_model::Action::Edit {
+                ui.bridge.draft.clear();ui.bridge.editing=Some((target,generation,row.id,row.password));
+                ui.keyboard=Some(layout::Keyboard::new(layout::Typing::BridgeText));
+            } else if p.accept {
+                bridge.send(Command::Act {target,generation,id:row.id,text:None});
+            }
+        }
+    }
+}
+
 impl Pending {
     /// Chegou alguma coisa desde a ultima leitura?
     ///
@@ -138,6 +211,7 @@ impl Pending {
             || self.up > 0
             || self.down > 0
             || self.test_switch
+            || self.bridge_test.is_some()
             || self.guide
             || self.accept
             || self.back
@@ -322,13 +396,28 @@ float4 ps(VSOut i) : SV_TARGET {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY if w.0==DASHBOARD_HOTKEY as usize=>{
+            use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+            let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);
+            game_session::foreground(hwnd);
+            PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)
+        },
         value if value == WM_APP + 10 && SESSION_TEST.with(std::cell::Cell::get) => {
+            eprintln!("session guide received: visible={} minimized={}",VISIVEL.with(std::cell::Cell::get),IsIconic(hwnd).as_bool());
             PENDING.with(|p|p.borrow_mut().guide = true); LRESULT(0)
         }
         value if value == WM_APP + 11 && SESSION_TEST.with(std::cell::Cell::get) => {
             PENDING.with(|p|p.borrow_mut().test_switch = true); LRESULT(0)
         }
+        value if value==WM_APP+12 && SESSION_TEST.with(std::cell::Cell::get)=>{
+            use input::{Kind,Direction};
+            let kind=match w.0 {0=>Kind::Accept,1=>Kind::Back,2=>Kind::Alternate,3=>Kind::Search,4=>Kind::TabPrev,5=>Kind::TabNext,
+                6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,
+                11=>Kind::Axis{x:(l.0 as i16) as f32/32767.,y:((l.0>>16) as i16) as f32/32767.},_=>return LRESULT(0)};
+            PENDING.with(|p|p.borrow_mut().bridge_test=Some(kind));LRESULT(0)
+        }
         WM_DESTROY => {
+            let _=windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -852,6 +941,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--tab" => open_tab = args.next(),
             "--teclado" => open_keyboard = true,
             "--foco-cabecalho" => header_focus = args.next().and_then(|v| v.parse().ok()),
+            "--bridge-window" | "--session-test-first" | "--session-test-second" => {let _=args.next();},
             "--secao" => secao_config = args.next().and_then(|v| v.parse().ok()),
             "--games" => {
                 sample_library = true;
@@ -1613,6 +1703,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * um clique antes de a escolha ser aplicada. */
     let preferences = settings::load();
     ui.controller_icons = preferences.controller_icons;
+    ui.bridge_auto = preferences.bridge_auto;
     if shot.is_some() { if let Some(preference) = preview_controller { ui.controller_icons = preference; } }
     let mut sound = sound::Sound::new();
     match sound.as_mut() {
@@ -1638,11 +1729,17 @@ unsafe fn run() -> windows::core::Result<()> {
     let catalogue = sources::Catalogue::open();
     let sources = sources::Service::start();
     let sessions = game_session::Service::start();
+    let bridge = ui_bridge::Service::start(preferences.bridge_auto);
+    let mut last_game: Option<game_session::Game> = None;
     let diagnostic_args: Vec<_> = std::env::args().collect();
     let test_target = |flag:&str| diagnostic_args.windows(2).find(|p|p[0]==flag).map(|p|p[1].clone());
+    if let Some(handle) = test_target("--bridge-window").and_then(|v|v.parse::<usize>().ok()) {
+        if let Some(target) = bridge_win::target(HWND(handle as *mut _)) { bridge.send(ui_bridge::Command::TestTarget(target)); }
+    }
     let test_first = test_target("--session-test-first"); let test_second = test_target("--session-test-second");
-    SESSION_TEST.with(|flag| flag.set(test_first.is_some()));
+    SESSION_TEST.with(|flag| flag.set(test_first.is_some()||test_target("--bridge-window").is_some()));
     if let Some(target) = test_first {
+        bridge.send(ui_bridge::Command::Watch{name:"Teste de sessão".into(),target:target.clone(),steam_id:0});
         sessions.send(game_session::Command::Launch(game_session::Game { name:"Teste de sessao 1".into(),target,..Default::default() }));
     }
     let mut active_game: Option<game_session::Game> = None;
@@ -1877,6 +1974,8 @@ unsafe fn run() -> windows::core::Result<()> {
             break;
         }
 
+        settle_dashboard_focus(hwnd);
+
         while let Some(event) = sessions.poll() {
             dirty = true;
             match event {
@@ -1894,18 +1993,62 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     ui.running_target = game.target.clone(); ui.running_name = game.name.clone();
                     ui.status = format!("Em jogo: {} · PS / Xbox para continuar", game.name);
+                    last_game = Some(game.clone());
                     active_game = Some(game);
-                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    // A confirmed game supersedes pending launcher replies. Otherwise
+                    // a fast child launch can leave the assistant covering the game.
+                    bridge.send(ui_bridge::Command::Dismiss);
+                    ui.keyboard=None;ui.bridge.editing=None;ui.bridge.draft.clear();
+                    minimize_dashboard(hwnd);
                     ui.screen = layout::Screen::Library;
                 }
                 game_session::Event::Ended => {
+                    if active_game.as_ref().map(|g|&g.target)==last_game.as_ref().map(|g|&g.target){bridge.send(ui_bridge::Command::End);}
                     achievement_watch = None; active_game = None;
                     ui.running_target.clear(); ui.running_name.clear();
                     service.send(xbox::Command::PresenceStop);
-                    game_session::foreground(hwnd);
+                    focus_dashboard(hwnd);
                     ui.status = "O jogo fechou".into(); ui.screen = layout::Screen::Library;
                 }
-                game_session::Event::Error(error) => { ui.status = error; game_session::foreground(hwnd); }
+                game_session::Event::Error(error) => { ui.status = error; focus_dashboard(hwnd); }
+            }
+        }
+
+        while let Some(event) = bridge.poll() {
+            dirty = true;
+            match event {
+                ui_bridge::Event::Snapshot(snapshot, crash) => {
+                    if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge snapshot: window={} rows={} error={} foreground={:?}",snapshot.target.hwnd,snapshot.rows.len(),snapshot.error,GetForegroundWindow());}
+                    if bridge_win::target(GetForegroundWindow()).is_some_and(|f|f.pid!=std::process::id()&&f.pid!=snapshot.target.pid) {continue;}
+                    let same = ui.bridge.snapshot.target.same_window(&snapshot.target);
+                    let old = ui.bridge.snapshot.rows.get(ui.bridge.selected.saturating_sub(if ui.bridge.crash {3}else{0}));
+                    let selected = if same { old.and_then(|old| snapshot.rows.iter().position(|r| r.automation_id==old.automation_id && r.name==old.name && r.action==old.action)) } else {None};
+                    if !same { ui.keyboard=None; ui.bridge.editing=None; ui.bridge.draft.clear(); }
+                    ui.bridge.selected=selected.map_or(0,|i|i+if crash{3}else{0});
+                    ui.bridge.snapshot=snapshot; ui.bridge.crash=crash; ui.bridge.message.clear();
+                    if GetForegroundWindow()!=hwnd {focus_dashboard(hwnd);}
+                    ui.screen=layout::Screen::UiBridge; ui.focus=Focus::Grid;
+                }
+                ui_bridge::Event::Fallback(mode) => {
+                    ui.bridge.message=if mode==ui_bridge::Mode::Mouse {"Analógico: mouse · A/RT: clicar · B: clique direito · X: Esc · PS/Xbox: voltar"} else {"Direcional: Tab · A: Enter · B: Esc · X: espaço · PS/Xbox: voltar"}.into();
+                    minimize_dashboard(hwnd);
+                }
+                ui_bridge::Event::TextRequested(target)=>{
+                    ui.bridge.draft.clear();ui.bridge.editing=Some((target,0,usize::MAX,true));
+                    ui.screen=layout::Screen::UiBridge;ui.keyboard=Some(layout::Keyboard::new(layout::Typing::BridgeText));
+                    focus_dashboard(hwnd);
+                }
+                ui_bridge::Event::Closed => if ui.screen==layout::Screen::UiBridge {
+                    if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge closed");}
+                    ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
+                    ui.screen=layout::Screen::Library;
+                    // Never take foreground away from the game or another application.
+                },
+                ui_bridge::Event::Message(message) => {
+                    if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge message: {message}");}
+                    ui.bridge.message=message.clone();ui.catalogue_status=message;
+                    if ui.screen==layout::Screen::UiBridge&&!bridge.fallback()&&bridge_win::target(GetForegroundWindow()).is_some_and(|f|f.pid==ui.bridge.snapshot.target.pid){focus_dashboard(hwnd);}
+                }
             }
         }
 
@@ -2037,8 +2180,8 @@ unsafe fn run() -> windows::core::Result<()> {
          * proposital: ela devolve no instante em que começar o quadro ainda dá
          * tempo de terminar. Tudo o que vem depois — inclusive a leitura da
          * entrada — acontece com o mundo o mais atual possível. */
-        if let Some(reflex) = reflex.as_mut() {
-            reflex.begin_frame();
+        if VISIVEL.with(std::cell::Cell::get) && !IsIconic(hwnd).as_bool() || shot.is_some() {
+            if let Some(reflex) = reflex.as_mut() {reflex.begin_frame();}
         }
 
         // Frame pacing follows input and session servicing, never blocks a minimized window.
@@ -2067,7 +2210,12 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         let mut oldest_event: Option<u64> = None;
-        while let Some(event) = events.pop() {
+        let mut diagnostic_event=pending.bridge_test.take().map(|kind|input::InputEvent {kind,at:input::qpc()});
+        if diagnostic_event.is_some(){eprintln!("bridge input: screen={:?} selected={} visible={} fallback={}",ui.screen,ui.bridge.selected,VISIVEL.with(std::cell::Cell::get),bridge.fallback());}
+        while let Some(event) = diagnostic_event.take().or_else(||events.pop()) {
+            if bridge.fallback() && !matches!(event.kind,input::Kind::Guide|input::Kind::ControllerChanged(_)) {
+                bridge.send(if matches!(event.kind,input::Kind::Search){ui_bridge::Command::BeginText}else{ui_bridge::Command::Input(event.kind)}); continue;
+            }
             if !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) { continue; }
             /* Só ação conta para a latência. A posição contínua do analógico é
              * publicada a cada relatório e não produz mudança nenhuma na tela;
@@ -2119,6 +2267,15 @@ unsafe fn run() -> windows::core::Result<()> {
             running = false;
         }
 
+        if (ui.screen==layout::Screen::UiBridge || bridge.fallback()) && pending.guide {
+            bridge.send(ui_bridge::Command::Dismiss); ui.screen=layout::Screen::Library;
+            ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
+            focus_dashboard(hwnd); pending.guide=false;
+        }
+        if ui.screen==layout::Screen::UiBridge && ui.keyboard.is_none() {
+            bridge_input(&pending,&mut ui,&bridge,&sessions,last_game.as_ref(),hwnd);
+            pending=Pending {quit:pending.quit,..Default::default()};
+        }
         let grid = layout::grid_of(width as f32, height as f32, visible.len());
         let mut detail_action = None;
         let mut wants_achievements = None;
@@ -2141,6 +2298,15 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut folder_submit,
         );
 
+        if ui.bridge.submit {
+            ui.bridge.submit=false;
+            if let Some((target,generation,id,_))=ui.bridge.editing.take() {
+                let text=std::mem::take(&mut ui.bridge.draft);
+                if id==usize::MAX {minimize_dashboard(hwnd);}
+                bridge.send(if id==usize::MAX {ui_bridge::Command::TypeText{target,text}}else{ui_bridge::Command::Act {target,generation,id,text:Some(text)}});
+            }
+        }
+        if input_screen==layout::Screen::UiBridge && keyboard_was_open && pending.back {bridge.send(ui_bridge::Command::Inspect);}
         /* DE ONDE VÊM AS CONQUISTAS DEPENDE DE ONDE O JOGO ESTÁ.
          *
          * Um jogo da Steam não tem título do Xbox: o identificador guardado
@@ -2296,6 +2462,8 @@ unsafe fn run() -> windows::core::Result<()> {
                                 xbox_account: service.account_id(),
                             };
                             ui.status = format!("Abrindo {}...", game.name);
+                            bridge.send(ui_bridge::Command::Watch {name:game.name.clone(),target:game.target.clone(),steam_id:game.steam_id});
+                            last_game=Some(game.clone());
                             sessions.send(game_session::Command::Launch(game));
                         }
                     }
@@ -2399,11 +2567,12 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         if pending.guide {
-            if VISIVEL.with(std::cell::Cell::get) && active_game.is_some() {
+            if SESSION_TEST.with(std::cell::Cell::get){eprintln!("session guide consumed: visible={} minimized={} active={}",VISIVEL.with(std::cell::Cell::get),IsIconic(hwnd).as_bool(),active_game.is_some());}
+            if GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd && !IsIconic(hwnd).as_bool() && active_game.is_some() {
                 sessions.send(game_session::Command::Resume);
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                minimize_dashboard(hwnd);
             } else {
-                game_session::foreground(hwnd);
+                focus_dashboard(hwnd);
                 ui.screen = layout::Screen::Library;
                 ui.keyboard = None;
                 if let Some(game) = active_game.as_ref() { ui.status = format!("Em jogo: {} · PS / Xbox para continuar", game.name); }
@@ -2506,7 +2675,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * bloco não olhava se o teclado estava aberto. Confirmar um endereço de
          * fonte também fechava as configurações. O `pending.accept` vinte e
          * seis linhas abaixo já tinha a guarda; este não tinha. */
-        if pending.settings && !keyboard_was_open && ui.keyboard.is_none() {
+        if pending.settings && input_screen!=layout::Screen::UiBridge && !keyboard_was_open && ui.keyboard.is_none() {
             ui.screen = if ui.screen == layout::Screen::Settings
                 || ui.screen == layout::Screen::Downloads
             {
@@ -2629,10 +2798,19 @@ unsafe fn run() -> windows::core::Result<()> {
                             settings::save(&settings::Settings {
                                 sound: ui.sound_on,
                                 controller_icons: ui.controller_icons,
+                                bridge_auto: ui.bridge_auto,
                             });
                         } else {
                             ui.catalogue_status =
                                 "esta maquina nao tem saida de audio".into();
+                        }
+                    }
+                    (layout::SettingsSection::Aplicativos, action) => {
+                        if action==0 {bridge.send(ui_bridge::Command::Manual);}
+                        else {
+                            ui.bridge_auto=!ui.bridge_auto;
+                            bridge.send(ui_bridge::Command::Auto(ui.bridge_auto));
+                            settings::save(&settings::Settings {sound:ui.sound_on,controller_icons:ui.controller_icons,bridge_auto:ui.bridge_auto});
                         }
                     }
                     (layout::SettingsSection::Controle, action) => {
@@ -2641,7 +2819,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             2 => controller_glyphs::Preference::PlayStation,
                             _ => controller_glyphs::Preference::Auto,
                         };
-                        settings::save(&settings::Settings { sound: ui.sound_on, controller_icons: ui.controller_icons });
+                        settings::save(&settings::Settings { sound: ui.sound_on, controller_icons: ui.controller_icons, bridge_auto: ui.bridge_auto });
                     }
                 }
             }
@@ -2930,7 +3108,9 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = false;
             continue;
         }
+        let pacing_start=Instant::now();
         if WaitForSingleObjectEx(waitable, 50, false) == windows::Win32::Foundation::WAIT_TIMEOUT { continue; }
+        let pacing_wait=pacing_start.elapsed();
         let index = swap_chain.GetCurrentBackBufferIndex() as usize;
         let region = index * region_bytes;
 
@@ -3123,7 +3303,7 @@ unsafe fn run() -> windows::core::Result<()> {
             reflex.mark(reflex::Marker::PresentStart);
         }
 
-        cpu_times.push(cpu_start.elapsed().as_secs_f64() * 1000.0);
+        cpu_times.push(cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
         swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
 
         if let Some(reflex) = reflex.as_ref() {
@@ -3241,7 +3421,7 @@ unsafe fn run() -> windows::core::Result<()> {
     println!("retangulos por quadro       pico {peak_quads} de {MAX_QUADS}");
     println!("chamadas de desenho/quadro  1");
     println!(
-        "CPU por quadro              mediana {:.3} ms | p95 {:.3} ms | pior {:.3} ms",
+        "trabalho/quadro sem espera  mediana {:.3} ms | p95 {:.3} ms | pior {:.3} ms",
         cpu.0, cpu.1, cpu.2
     );
     println!(
@@ -3385,6 +3565,7 @@ fn apply_input(
             board.shift = !board.shift;
         }
 
+        if pending.tab_next {board.symbols=!board.symbols;}
         let target = board.target;
         let typed = pending.accept.then(|| board.key());
         // `LB` é espaço: é a tecla mais usada e a que mais custaria alcançar
@@ -3397,6 +3578,7 @@ fn apply_input(
         let cancel = pending.back;
 
         let field: &mut String = match target {
+            layout::Typing::BridgeText => &mut ui.bridge.draft,
             layout::Typing::Search => &mut ui.query,
             layout::Typing::SourceUrl => &mut ui.source_draft,
             layout::Typing::DebridToken => &mut ui.token_draft,
@@ -3419,9 +3601,13 @@ fn apply_input(
             field.push_str(&pending.typed);
         }
 
+        if target==layout::Typing::BridgeText && field.len()>bridge_model::MAX_TEXT {
+            let mut end=bridge_model::MAX_TEXT;while !field.is_char_boundary(end){end-=1;}field.truncate(end);
+        }
         if confirm || cancel {
             if cancel {
                 match target {
+                    layout::Typing::BridgeText => {ui.bridge.draft.clear();ui.bridge.editing=None;},
                     layout::Typing::Search => ui.query.clear(),
                     layout::Typing::SourceUrl => ui.source_draft.clear(),
                     layout::Typing::DebridToken => ui.token_draft.clear(),
@@ -3448,6 +3634,7 @@ fn apply_input(
             {
                 *folder_submit = Some(std::mem::take(&mut ui.folder_draft));
             }
+            if confirm && target==layout::Typing::BridgeText {ui.bridge.submit=true;}
             ui.keyboard = None;
             /* O FOCO VOLTA PARA A GRADE JUNTO COM O TECLADO.
              *
@@ -3460,6 +3647,7 @@ fn apply_input(
         return;
     }
 
+    if ui.screen==layout::Screen::UiBridge {return;}
     if pending.toggle_search && ui.screen == layout::Screen::Library {
         /* `Y` ABRE O TECLADO, e não só o foco no campo. Focar um campo de texto
          * sem teclado é o que existia antes, e com um controle na mão isso é um
@@ -3904,7 +4092,7 @@ fn report_reflex(reflex: Option<&reflex::Reflex>) {
 
     /* O primeiro trecho NÃO é custo, e chamá-lo de "nosso trabalho" seria
      * mentira. Ele vai do início do quadro até a submissão, e quase tudo ali é
-     * espera pelo painel: a linha "CPU por quadro" acima, medida do nosso lado,
+     * espera pelo painel: a linha "trabalho/quadro sem espera" acima, medida do nosso lado,
      * dá pouco mais de um décimo de milissegundo para o mesmo trecho. A
      * diferença é orçamento não usado, de propósito.
      *
@@ -3912,7 +4100,7 @@ fn report_reflex(reflex: Option<&reflex::Reflex>) {
      * microssegundo e a fila do sistema em trinta, não havia nada para ele
      * segurar. Ele está ligado, o driver aceita todas as marcações, e o ganho é
      * zero — porque o caminho já estava no piso antes dele. */
-    println!("* quase tudo espera do painel, nao custo — ver 'CPU por quadro' acima");
+    println!("* quase tudo espera do painel, nao custo — ver 'trabalho/quadro sem espera' acima");
 }
 
 /// O que dá para provar sobre a apresentação de dentro do próprio processo.

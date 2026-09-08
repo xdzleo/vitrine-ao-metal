@@ -1,6 +1,6 @@
 # Instalação da Vitrine
 
-Execute `Vitrine-1.4.1-Setup.exe` e aceite a solicitação do Windows. O destino
+Execute `Vitrine-1.5.0-Setup.exe` e aceite a solicitação do Windows. O destino
 padrão é `C:\Program Files\Vitrine`, para todos os usuários do computador.
 O instalador inclui o Visual C++ x64 oficial da Microsoft e o instala apenas
 se a versão necessária ainda não estiver disponível. Não é preciso baixar
@@ -32,7 +32,7 @@ do Windows para detectar arquivos da Vitrine em uso, sem encerrar jogos por nome
 Desinstale por Aplicativos instalados. Só os arquivos registrados na instalação
 são removidos. Configurações, contas e caches ficam em `%LOCALAPPDATA%\Vitrine`;
 downloads, jogos, saves e dados de outras aplicações não são apagados.
-O runtime compartilhado Microsoft Visual C++ também é preservado.
+Os runtimes compartilhados Microsoft Visual C++ e GameInput também são preservados.
 
 ## Distribuição e suporte
 
@@ -43,11 +43,11 @@ exige conexão. Esta versão não possui assinatura Authenticode própria.
 Para instalação administrada:
 
 ```powershell
-.\Vitrine-1.4.1-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\Temp\vitrine-setup.log"
+.\Vitrine-1.5.0-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\Temp\vitrine-setup.log"
 ```
 
 Build: `cargo build --release --bins`, seguido de
-`python scripts/build-installer.py --iscc CAMINHO\ISCC.exe --vc-redist CAMINHO\VC_redist.x64.exe`.
+`python scripts/build-installer.py --iscc CAMINHO\ISCC.exe --vc-redist CAMINHO\VC_redist.x64.exe --gameinput-redist CAMINHO\GameInputRedist.msi`.
 O script exige árvore limpa e verifica assinatura Microsoft, versão do binário,
 subsistema gráfico e hashes das artes. Inno Setup 7 é necessário.
 `--smoke-test --allow-dirty` produz uma identidade de teste separada, usada

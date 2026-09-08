@@ -1,0 +1,10 @@
+{
+  "package": "Microsoft.GameInput",
+  "version": "3.5.270",
+  "source": "https://www.nuget.org/packages/Microsoft.GameInput/3.5.270",
+  "files": {
+    "GameInput.h": "fbb769bef01b133dbb62e3622a7137482cb52b642ea21de080cb98279ef9610f",
+    "GameInput.lib": "95d1679c0d28a78b24b7e598d61b2662397d9bcb413e1d5c9b34c64459c6866b",
+    "LICENSE.txt": "9e61041baca79359e84e2135450137655e19fff59fb490701970ef68833eb42e"
+  }
+}

@@ -24,6 +24,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--iscc', type=Path, default=ROOT/'artifacts/installer-tools/InnoSetup/ISCC.exe')
     p.add_argument('--vc-redist', type=Path, default=ROOT/'artifacts/installer-tools/VC_redist.x64.exe')
+    p.add_argument('--gameinput-redist', type=Path, default=ROOT/'artifacts/gameinput-sdk/redist/GameInputRedist.msi')
     p.add_argument('--smoke-test', action='store_true', help='Use a disjoint installation and registry identity')
     p.add_argument('--allow-dirty', action='store_true', help='Development verification only; marks the build manifest')
     args = p.parse_args()
@@ -43,10 +44,14 @@ def main():
         "version=(Get-Item -LiteralPath $p).VersionInfo.FileVersion} | ConvertTo-Json -Compress"))
     if vc['status'] != 'Valid' or 'O=Microsoft Corporation' not in vc['publisher']:
         raise SystemExit('Visual C++ redistributable signature is not valid Microsoft code.')
+    gi = json.loads(powershell(f"$s=Get-AuthenticodeSignature -LiteralPath {quoted(args.gameinput_redist.resolve())}; "
+        "@{status=[string]$s.Status;publisher=$s.SignerCertificate.Subject}|ConvertTo-Json -Compress"))
+    if gi['status'] != 'Valid' or 'O=Microsoft Corporation' not in gi['publisher']:
+        raise SystemExit('GameInput redistributable signature is not valid Microsoft code.')
     payload = {}
     def add(source, name):
         payload[name] = Path(source).read_bytes()
-    for name in ['vitrine.exe', 'steam_achievements.exe', 'dstorage.dll', 'dstoragecore.dll']:
+    for name in ['vitrine.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'dstorage.dll', 'dstoragecore.dll']:
         add(ROOT/'target/release'/name, name)
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
     image = payload['vitrine.exe']; pe = struct.unpack_from('<I', image, 60)[0]
@@ -65,17 +70,23 @@ def main():
     add(ROOT/'docs/GUIA.html', 'docs/GUIA.html')
     add(ROOT/f'docs/RELEASE-{version}.md', 'docs/RELEASE-NOTES.md')
     add(ROOT/'docs/INSTALACAO.md', 'docs/INSTALACAO.md')
+    add(ROOT/'docs/ASSISTENTE.md', 'docs/ASSISTENTE.md')
+    add(ROOT/'docs/HYPER-CONSOLE.md', 'docs/HYPER-CONSOLE.md')
+    add(ROOT/'launcher_profiles/builtin.json','launcher_profiles/builtin.json')
+    add(ROOT/'vendor/gameinput/LICENSE.txt','licenses/GameInput-LICENSE.txt')
+    add(ROOT/'vendor/gameinput/provenance.json','licenses/GameInput-provenance.json')
     add(ROOT/'runtime_src/DirectStorage-LICENSE.txt', 'licenses/DirectStorage-LICENSE.txt')
     manifest = {'version': version, 'commit': command('git', 'rev-parse', 'HEAD'), 'dirty': dirty,
         'rustc': command('rustc', '--version'), 'target_cpu': 'x86-64-v3', 'lto': 'fat', 'pgo': False,
         'subsystem': 'Windows GUI', 'scope': 'machine', 'vc_runtime': vc['version'],
         'vc_redist_sha256': hashlib.sha256(args.vc_redist.read_bytes()).hexdigest(),
+        'gameinput_version':'3.5.270', 'gameinput_redist_sha256':hashlib.sha256(args.gameinput_redist.read_bytes()).hexdigest(),
         'files': {n:{'bytes':len(d), 'sha256':hashlib.sha256(d).hexdigest()} for n,d in sorted(payload.items())}}
     payload['BUILD.json'] = (json.dumps(manifest, indent=2)+'\n').encode()
     for name, data in payload.items():
         target = stage/name; target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(data)
     argv = [str(args.iscc.resolve()), '/Qp', f'/DAppVersion={version}', f'/DPayloadDir={stage}',
-            f'/DOutputDir={out}', f'/DVcRedist={args.vc_redist.resolve()}', f'/DVcVersion={vc["version"]}']
+            f'/DOutputDir={out}', f'/DVcRedist={args.vc_redist.resolve()}', f'/DVcVersion={vc["version"]}',f'/DGameInputRedist={args.gameinput_redist.resolve()}']
     if args.smoke_test: argv.append('/DSmokeTest')
     subprocess.run(argv+[str(ROOT/'installer/Vitrine.iss')], cwd=ROOT, check=True)
     setup = out/('Vitrine-Installer-Test-Setup.exe' if args.smoke_test else f'Vitrine-{version}-Setup.exe')

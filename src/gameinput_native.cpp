@@ -1,0 +1,81 @@
+// The official SDK supplies COM layouts and its version-aware static loader.
+#include <windows.h>
+#include <atomic>
+#include <new>
+#include "GameInput.h"
+using namespace GameInput::v3;
+
+struct BridgeInput {
+    IGameInput* api{};
+    IGameInputReading* last{};
+    HANDLE wake{};
+    GameInputCallbackToken reading{}, system{};
+    std::atomic<unsigned> guide{0};
+};
+struct VgiState {
+    uint64_t timestamp;
+    uint32_t buttons;
+    float left_trigger, right_trigger, x, y;
+    uint32_t sony;
+};
+static void CALLBACK reading_changed(GameInputCallbackToken,void* context,IGameInputReading*) {
+    SetEvent(static_cast<BridgeInput*>(context)->wake);
+}
+static void CALLBACK system_changed(GameInputCallbackToken,void* context,IGameInputDevice*,uint64_t,
+                                   GameInputSystemButtons now,GameInputSystemButtons before) {
+    auto* c=static_cast<BridgeInput*>(context);
+    if ((now & GameInputSystemButtonGuide) && !(before & GameInputSystemButtonGuide)) c->guide.fetch_add(1,std::memory_order_release);
+    SetEvent(c->wake);
+}
+extern "C" void vgi_close(BridgeInput* c) {
+    if (!c) return;
+    if (c->api) {
+        // Unregister waits for running callbacks before freeing their context.
+        if(c->reading)c->api->UnregisterCallback(c->reading);
+        if(c->system)c->api->UnregisterCallback(c->system);
+        if(c->last)c->last->Release();
+        c->api->Release();
+    }
+    if(c->wake)CloseHandle(c->wake);
+    delete c;
+}
+extern "C" BridgeInput* vgi_open() {
+    auto* c=new(std::nothrow) BridgeInput;
+    if(!c)return nullptr;
+    c->wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if(!c->wake || FAILED(GameInputCreate(&c->api))){vgi_close(c);return nullptr;}
+    c->api->SetFocusPolicy(GameInputEnableBackgroundInput | GameInputEnableBackgroundGuideButton);
+    if(FAILED(c->api->RegisterReadingCallback(nullptr,GameInputKindGamepad,c,reading_changed,&c->reading))){vgi_close(c);return nullptr;}
+    c->api->RegisterSystemButtonCallback(nullptr,GameInputSystemButtonGuide,c,system_changed,&c->system);
+    return c;
+}
+extern "C" void vgi_wait(BridgeInput* c,uint32_t ms){WaitForSingleObject(c->wake,ms);}
+extern "C" uint32_t vgi_guide(BridgeInput* c){return c->guide.exchange(0,std::memory_order_acquire);}
+extern "C" uint64_t vgi_now(BridgeInput* c){return c->api->GetCurrentTimestamp();}
+extern "C" int vgi_read(BridgeInput* c,VgiState* out) {
+    if(c->last) {
+        IGameInputDevice* previous=nullptr;c->last->GetDevice(&previous);
+        bool connected=previous && (previous->GetDeviceStatus() & GameInputDeviceConnected);
+        if(previous)previous->Release();
+        if(!connected)return -1;
+    }
+    IGameInputReading* reading=nullptr;
+    HRESULT hr=c->last ? c->api->GetNextReading(c->last,GameInputKindGamepad,nullptr,&reading)
+                       : c->api->GetCurrentReading(GameInputKindGamepad,nullptr,&reading);
+    if(hr==GAMEINPUT_E_READING_NOT_FOUND)return 0;
+    if(FAILED(hr)) {
+        hr=c->api->GetCurrentReading(GameInputKindGamepad,nullptr,&reading);
+        if(FAILED(hr))return -1;
+        if(c->last && c->last->GetTimestamp()==reading->GetTimestamp()) {reading->Release();return 0;}
+    }
+    IGameInputDevice* device=nullptr;reading->GetDevice(&device);
+    if(!device){reading->Release();return -1;}
+    if(!(device->GetDeviceStatus() & GameInputDeviceConnected)){device->Release();reading->Release();return -1;}
+    GameInputGamepadState state{};
+    if(!reading->GetGamepadState(&state)){device->Release();reading->Release();return -1;}
+    const GameInputDeviceInfo* info=nullptr;device->GetDeviceInfo(&info);
+    *out={reading->GetTimestamp(),static_cast<uint32_t>(state.buttons),state.leftTrigger,state.rightTrigger,
+          state.leftThumbstickX,-state.leftThumbstickY,info && info->vendorId==0x054c ? 1u:0u};
+    device->Release();if(c->last)c->last->Release();c->last=reading;
+    return 1;
+}

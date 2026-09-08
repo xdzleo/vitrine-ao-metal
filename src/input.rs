@@ -125,6 +125,7 @@ impl InputEvent {
 /// De onde a entrada está vindo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
+    GameInput,
     None,
     XInput,
     Hid,
@@ -133,6 +134,7 @@ pub enum Source {
 impl Source {
     fn code(self) -> u32 {
         match self {
+            Source::GameInput => 3,
             Source::None => 0,
             Source::XInput => 1,
             Source::Hid => 2,
@@ -141,6 +143,7 @@ impl Source {
 
     fn from_code(code: u32) -> Self {
         match code {
+            3 => Source::GameInput,
             1 => Source::XInput,
             2 => Source::Hid,
             _ => Source::None,
@@ -149,6 +152,7 @@ impl Source {
 
     pub fn label(self) -> &'static str {
         match self {
+            Source::GameInput => "GameInput 3 (Microsoft)",
             Source::None => "nenhum controle",
             Source::XInput => "XInput (xusb)",
             Source::Hid => "HID direto",
@@ -407,6 +411,56 @@ impl InputShutdown {
 ///
 /// O núcleo 1, e não o 0: o zero costuma receber as interrupções do sistema, e
 /// dividir com elas anula o ganho de fixar.
+#[repr(C)]
+#[derive(Default,Clone,Copy)]
+struct GameInputState {timestamp:u64,buttons:u32,left_trigger:f32,right_trigger:f32,x:f32,y:f32,sony:u32}
+extern "C" {
+    fn vgi_open()->*mut std::ffi::c_void;
+    fn vgi_close(p:*mut std::ffi::c_void);
+    fn vgi_read(p:*mut std::ffi::c_void,state:*mut GameInputState)->i32;
+    fn vgi_wait(p:*mut std::ffi::c_void,ms:u32);
+    fn vgi_guide(p:*mut std::ffi::c_void)->u32;
+    fn vgi_now(p:*mut std::ffi::c_void)->u64;
+}
+unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut Navigator)->bool {
+    let p=vgi_open();if p.is_null(){return false;}
+    let mut state=GameInputState::default();
+    if vgi_read(p,&mut state)!=1 {
+        // The device enumeration callback may not have delivered its initial report yet.
+        vgi_wait(p,250);
+        if vgi_read(p,&mut state)!=1 {vgi_close(p);return false;}
+    }
+    stats.set_source(Source::GameInput);
+    let mut sony=u32::MAX;let mut at_previous=0;let mut fresh=true;
+    // Bits are mapped from the official GameInput v3 header, not XInput masks.
+    const MAP:[(u32,Kind);9]=[(0x4,Kind::Accept),(0x8,Kind::Back),(0x10,Kind::Alternate),(0x20,Kind::Search),
+        (0x400,Kind::TabPrev),(0x800,Kind::TabNext),(1,Kind::Menu),(0x10000,Kind::FilterPrev),(0x20000,Kind::FilterNext)];
+    *nav=Navigator::default();
+    while !stop.load(Ordering::Acquire) {
+        let api_now=vgi_now(p);let now=qpc();
+        // Historical readings carry the acquisition time, not how fast this
+        // consumer drained a backlog. GameInput timestamps are microseconds.
+        let at=if fresh {now.saturating_sub(api_now.saturating_sub(state.timestamp).saturating_mul(qpc_frequency())/1_000_000)}else{now};
+        if fresh {
+            stats.record(if at_previous==0{0}else{state.timestamp.saturating_sub(at_previous).saturating_mul(qpc_frequency())/1_000_000});at_previous=state.timestamp;
+            if sony!=state.sony {sony=state.sony;queue.push(InputEvent::new(Kind::ControllerChanged(if sony!=0 {crate::controller_glyphs::Family::PlayStation}else{crate::controller_glyphs::Family::Xbox}),at));}
+            let buttons=state.buttons|if state.left_trigger>=0.12{0x10000}else{0}|if state.right_trigger>=0.12{0x20000}else{0};
+            nav.button_edges(buttons,at,queue,&MAP);
+            nav.publish_axis(state.x,state.y,at,queue);
+        }
+        for _ in 0..vgi_guide(p).min(16){queue.push(InputEvent::new(Kind::Guide,at));}
+        let direction=if state.buttons&0x40!=0{Some(Direction::Up)}else if state.buttons&0x80!=0{Some(Direction::Down)}
+            else if state.buttons&0x100!=0{Some(Direction::Left)}else if state.buttons&0x200!=0{Some(Direction::Right)}else{None};
+        if let Some(d)=direction {nav.step(d,at,queue)}else{nav.axis(state.x,state.y,at,queue)}
+        // Drain history before waiting: a quick press/release cannot disappear in a latest-state sample.
+        let next=vgi_read(p,&mut state);
+        if next<0{break;}
+        fresh=next==1;
+        if !fresh {vgi_wait(p,if nav.latched.is_some(){8}else{250});}
+    }
+    nav.publish_axis(0.,0.,qpc(),queue);*nav=Navigator::default();vgi_close(p);true
+}
+
 pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
     let stop = Arc::new(AtomicBool::new(false));
     let shutdown = InputShutdown(stop.clone());
@@ -426,6 +480,7 @@ pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
             let mut hid_usable = true;
 
             while !stop.load(Ordering::Acquire) {
+                if run_gameinput(&queue,&stats,&stop,&mut state) {continue;}
                 let hid = if hid_usable { HidGamepad::find() } else { None };
 
                 if let Some(device) = hid {
@@ -433,6 +488,8 @@ pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
                     queue.push(InputEvent::new(Kind::ControllerChanged(device.family),qpc()));
                     let before = stats.reports();
                     device.run(&queue, &stats, &stop, &mut state);
+                    queue.push(InputEvent::new(Kind::Axis{x:0.,y:0.},qpc()));
+                    state=Navigator::default();
                     if stats.reports() == before {
                         hid_usable = false;
                     }
@@ -440,6 +497,8 @@ pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
                     stats.set_source(Source::XInput);
                     queue.push(InputEvent::new(Kind::ControllerChanged(crate::controller_glyphs::Family::Xbox),qpc()));
                     run_xinput(&queue, &stats, &stop, &mut state, slot);
+                    queue.push(InputEvent::new(Kind::Axis{x:0.,y:0.},qpc()));
+                    state=Navigator::default();
                 } else {
                     stats.set_source(Source::None);
                     hid_usable = true; // nada conectado: vale procurar de novo
@@ -757,6 +816,7 @@ unsafe fn run_xinput(
 
         guide.update(state.Gamepad.wButtons.0 & 0x0400 != 0, qpc(), queue);
         if state.dwPacketNumber == previous_packet {
+            if let Some(direction)=navigator.latched {navigator.step(direction,qpc(),queue);}
             continue;
         }
         previous_packet = state.dwPacketNumber;

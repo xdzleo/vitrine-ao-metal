@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs"]
 
 [package]
 name = "vitrine"
-version = "1.4.1"
+version = "1.5.0"
 edition = "2021"
 rust-version = "1.75"
 publish = false
@@ -54,6 +54,8 @@ features = [
   "Win32_Security",
   "Win32_System_Performance",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Accessibility",
+  "Win32_System_StationsAndDesktops",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Input_XboxController",
   "Win32_Devices_HumanInterfaceDevice",
@@ -97,3 +99,4 @@ panic = "abort"
 
 [build-dependencies]
 embed-resource = "3.0"
+cc = "1"

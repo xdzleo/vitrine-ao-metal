@@ -4,3 +4,6 @@ assets/notifications/*.ttf -text
 assets/notifications/*.bc7 -text
 # The SDK license is retained byte-for-byte, including the publisher's CR/space formatting.
 runtime_src/DirectStorage-LICENSE.txt -text -diff
+vendor/gameinput/GameInput.h -text
+vendor/gameinput/LICENSE.txt -text -diff
+vendor/gameinput/GameInput.lib binary

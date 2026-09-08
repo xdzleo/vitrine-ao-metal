@@ -20,6 +20,7 @@ use std::path::PathBuf;
 pub struct Settings {
     /// Se a navegação faz som.
     pub sound: bool,
+    pub bridge_auto: bool,
     pub controller_icons: crate::controller_glyphs::Preference,
 }
 
@@ -27,7 +28,7 @@ impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { sound: true, controller_icons: Default::default() }
+        Self { bridge_auto:true, sound: true, controller_icons: Default::default() }
     }
 }
 
@@ -57,6 +58,7 @@ fn parse(text: &str) -> Settings {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        if key.trim() == "assistente_apps" { out.bridge_auto = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "som" {
             out.sound = matches!(value.trim(), "1" | "sim" | "true");
         }
@@ -85,8 +87,8 @@ pub fn save(settings: &Settings) {
 }
 
 fn serialize(settings: &Settings) -> String {
-    format!("# Preferencias da Vitrine. Uma por linha, chave=valor.\nsom={}\nicones_controle={}\n",
-        u8::from(settings.sound),settings.controller_icons.key())
+    format!("# Preferencias da Vitrine. Uma por linha, chave=valor.\nsom={}\nicones_controle={}\nassistente_apps={}\n",
+        u8::from(settings.sound),settings.controller_icons.key(),u8::from(settings.bridge_auto))
 }
 
 #[cfg(test)]
@@ -127,7 +129,7 @@ mod tests {
     #[test]
     fn a_volta_preserva_a_escolha() {
         for preference in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation] {
-            let original=Settings { sound:false,controller_icons:preference };
+            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false };
             assert_eq!(parse(&serialize(&original)),original);
         }
         assert_eq!(parse("som=1\n").controller_icons,crate::controller_glyphs::Preference::Auto);

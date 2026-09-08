@@ -18,20 +18,21 @@ Medidos, não estimados — RTX 5090, Ryzen 9800X3D, 2560x1440, 359 Hz:
     chamadas de desenho/quadro  1
     montagem da tela            33.6 us para 1619 retangulos (20.7 ns cada)
     peso em repouso             0.16% a 0.31% de um nucleo
-    memoria do quadro           1.3 MB de 8 MB, zero alocacao no laco
+    memoria do quadro           1.3 MB de 8 MB na arena pre-alocada
     varredura dos instalados    2.6 ms para 51 jogos
     1009 capas residentes       97 ms por DirectStorage, 271 ms pela via comum
 
 O custo por quadro depende do tamanho da janela, não do tamanho da biblioteca.
 
 Os builds usados nas medições acima usam PGO, que valeu 20% nessa carga, e AVX2 —
-`target-cpu=native` foi **medido e saiu pior**. A tabela inteira, incluindo
+`target-cpu=native` foi **medido e saiu pior**. As medições são históricas; a
+validação da versão 1.5.0 sem PGO está em [docs/ASSISTENTE.md](docs/ASSISTENTE.md). A tabela inteira, incluindo
 tudo o que foi testado e perdeu, está em [docs/PLANO.md](docs/PLANO.md).
 
 ## Compilar e rodar
 
 ```
-cargo build --release
+cargo build --release --bins
 target\release\vitrine.exe
 ```
 
@@ -39,7 +40,7 @@ As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build 
 copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
 três vezes mais lenta.
 
-Para instalar, execute **`Vitrine-1.4.1-Setup.exe`**. Ele instala em
+Para instalar, execute **`Vitrine-1.5.0-Setup.exe`**. Ele instala em
 `C:\Program Files\Vitrine`, cria os atalhos e registra a Vitrine e o
 desinstalador no Windows. Inclui as DLLs, o auxiliar Steam, as artes e o
 runtime Visual C++ quando necessário. A versão instalada abre sem terminal.
@@ -145,3 +146,10 @@ Dois caminhos, escolhidos sozinho:
 Um controle de Xbox aparece duas vezes na lista de HID: a segunda é a
 "XINPUT compatible HID device", que abre sem erro e nunca entrega relatório
 nenhum. O `IG_` no caminho do dispositivo é o que separa as duas.
+
+
+### Assistente de aplicativos (1.5.0)
+
+Launchers podem ser navegados pelo controle em uma tela nativa DX12, com UI Automation
+isolada em processo auxiliar, teclado na tela e alternativas de teclado/mouse.
+[Uso e limites](docs/ASSISTENTE.md) · [Roteiro HYPER CONSOLE](docs/HYPER-CONSOLE.md).

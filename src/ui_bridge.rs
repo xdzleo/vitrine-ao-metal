@@ -1,0 +1,969 @@
+//! Controller assistant. Window events are hints; every operation rechecks identity.
+use crate::{
+    bridge_model::*,
+    bridge_win,
+    input::{Direction, Kind},
+};
+use std::{
+    io::{BufRead, Write},
+    os::windows::process::CommandExt,
+    process::{Child, Stdio},
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::*,
+    UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Actions,
+    Keyboard,
+    Mouse,
+}
+pub enum Command {
+    Watch {
+        name: String,
+        target: String,
+        steam_id: u32,
+    },
+    End,
+    Manual,
+    Inspect,
+    Act {
+        target: Target,
+        generation: u64,
+        id: usize,
+        text: Option<String>,
+    },
+    Mode(Mode),
+    Input(Kind),
+    BeginText,
+    TypeText {
+        target: Target,
+        text: String,
+    },
+    Dismiss,
+    Auto(bool),
+    Shutdown,
+    #[allow(dead_code)]
+    TestTarget(Target),
+}
+pub enum Event {
+    Snapshot(Snapshot, bool),
+    Fallback(Mode),
+    TextRequested(Target),
+    Closed,
+    Message(String),
+}
+
+#[derive(Clone, Default)]
+pub struct View {
+    pub snapshot: Snapshot,
+    pub selected: usize,
+    pub crash: bool,
+    pub message: String,
+    pub draft: String,
+    pub editing: Option<(Target, u64, usize, bool)>,
+    pub submit: bool,
+}
+
+static OBSERVER: OnceLock<SyncSender<u64>> = OnceLock::new();
+static TEXT_FOCUS: AtomicU64 = AtomicU64::new(0);
+unsafe extern "system" fn changed(
+    _: HWINEVENTHOOK,
+    event: u32,
+    window: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    if event == EVENT_OBJECT_DESTROY && object == 0 {
+        let _ = TEXT_FOCUS.compare_exchange(
+            window.0 as usize as u64,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+    if window.0.is_null() || (event != EVENT_SYSTEM_FOREGROUND && object != 0) {
+        return;
+    }
+    // Coalescing channel: never block a WinEvent callback on a slow provider.
+    if let Some(tx) = OBSERVER.get() {
+        let _ = tx.try_send(window.0 as usize as u64);
+    }
+}
+pub struct Service {
+    tx: SyncSender<(u64, Command)>,
+    rx: Receiver<(u64, Event)>,
+    mode: Arc<AtomicU32>,
+    observer: Arc<AtomicU32>,
+    epoch: Arc<AtomicU64>,
+}
+impl Service {
+    pub fn start(auto: bool) -> Self {
+        let (tx, commands) = mpsc::sync_channel(32);
+        let (out, rx) = mpsc::channel();
+        let (windows, observed) = mpsc::sync_channel(16);
+        let _ = OBSERVER.set(windows);
+        let observer = Arc::new(AtomicU32::new(0));
+        let id = observer.clone();
+        std::thread::spawn(move || unsafe {
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            let mut message = MSG::default();
+            let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+            id.store(GetCurrentThreadId(), Ordering::Release);
+            let hooks = [
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ),
+                SetWinEventHook(
+                    EVENT_OBJECT_DESTROY,
+                    EVENT_OBJECT_HIDE,
+                    None,
+                    Some(changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ),
+            ];
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            for h in hooks {
+                if !h.is_invalid() {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+        });
+        let mode = Arc::new(AtomicU32::new(0));
+        let state = mode.clone();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let observer_epoch = epoch.clone();
+        let worker_epoch = epoch.clone();
+        // An event forwarder sleeps in recv; no UIA work on the observer thread.
+        let signal = tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(window) = observed.recv() {
+                let mut newest = window;
+                while let Ok(w) = observed.try_recv() {
+                    newest = w;
+                }
+                if signal
+                    .send((
+                        observer_epoch.load(Ordering::Acquire),
+                        Command::TestTarget(Target {
+                            hwnd: newest,
+                            ..Default::default()
+                        }),
+                    ))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || unsafe {
+            Worker::new(out, state, auto, worker_epoch).run(commands)
+        });
+        Self {
+            tx,
+            rx,
+            mode,
+            observer,
+            epoch,
+        }
+    }
+    pub fn send(&self, c: Command) {
+        let epoch = if matches!(
+            c,
+            Command::Dismiss
+                | Command::Watch { .. }
+                | Command::Manual
+                | Command::Auto(_)
+                | Command::Shutdown
+        ) {
+            self.mode.store(0, Ordering::Release);
+            self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.epoch.load(Ordering::Acquire)
+        };
+        let _ = self.tx.try_send((epoch, c));
+    }
+    pub fn poll(&self) -> Option<Event> {
+        while let Ok((epoch, event)) = self.rx.try_recv() {
+            if epoch == self.epoch.load(Ordering::Acquire) {
+                return Some(event);
+            }
+        }
+        None
+    }
+    pub fn fallback(&self) -> bool {
+        self.mode.load(Ordering::Acquire) != 0
+    }
+}
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.tx.send((
+            self.epoch.fetch_add(1, Ordering::AcqRel) + 1,
+            Command::Shutdown,
+        ));
+        unsafe {
+            let id = self.observer.load(Ordering::Acquire);
+            if id != 0 {
+                let _ = PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+struct Helper {
+    child: Child,
+    tx: SyncSender<Request>,
+    rx: Receiver<std::result::Result<Snapshot, String>>,
+}
+impl Helper {
+    fn start() -> std::result::Result<Self, String> {
+        let path = std::env::current_exe()
+            .map_err(|_| "Pasta do aplicativo indisponível.")?
+            .with_file_name("ui_bridge.exe");
+        let mut child = std::process::Command::new(path)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "Reinstale a Vitrine: auxiliar de acessibilidade ausente.")?;
+        let mut input = child.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, commands) = mpsc::sync_channel(1);
+        let (results, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok(request) = commands.recv() {
+                let exchange = (|| -> std::result::Result<Snapshot, String> {
+                    serde_json::to_writer(&mut input, &request)
+                        .map_err(|_| "Auxiliar indisponível.")?;
+                    input
+                        .write_all(b"\n")
+                        .and_then(|_| input.flush())
+                        .map_err(|_| "Auxiliar indisponível.")?;
+                    let mut bytes = Vec::new();
+                    use std::io::Read;
+                    (&mut output)
+                        .take(MAX_MESSAGE as u64 + 1)
+                        .read_until(b'\n', &mut bytes)
+                        .map_err(|_| "Auxiliar indisponível.")?;
+                    if bytes.len() > MAX_MESSAGE {
+                        return Err("Resposta de acessibilidade grande demais.".into());
+                    }
+                    serde_json::from_slice(&bytes)
+                        .map_err(|_| "Resposta de acessibilidade inválida.".into())
+                })();
+                if results.send(exchange).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, tx, rx })
+    }
+}
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Scope {
+    root: String,
+    until: Option<Instant>,
+}
+struct Worker {
+    out: mpsc::Sender<(u64, Event)>,
+    epoch: Arc<AtomicU64>,
+    ticket: u64,
+    mode: Arc<AtomicU32>,
+    kind: Mode,
+    auto: bool,
+    profiles: Vec<Profile>,
+    last: Option<Target>,
+    active: Option<Target>,
+    scope: Option<Scope>,
+    helper: Option<Helper>,
+    axis: (f32, f32),
+    fraction: (f32, f32),
+    last_motion: Instant,
+    suppressed: u64,
+    text_focus: u64,
+    text_mode: Mode,
+    pending: Option<(Instant, bool, u64)>,
+    parent: Option<Target>,
+}
+impl Worker {
+    unsafe fn new(
+        out: mpsc::Sender<(u64, Event)>,
+        mode: Arc<AtomicU32>,
+        auto: bool,
+        epoch: Arc<AtomicU64>,
+    ) -> Self {
+        let mut profiles = profiles();
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let path = std::path::PathBuf::from(base).join("Vitrine/launcher_profiles.json");
+            if let Ok(file) = std::fs::File::open(path) {
+                use std::io::Read;
+                let mut text = String::new();
+                let _ = file.take(65536).read_to_string(&mut text);
+                if let Ok(extra) = serde_json::from_str::<Vec<Profile>>(&text) {
+                    profiles.extend(extra.into_iter().take(32).filter(|p| {
+                        p.executables.len() <= 16
+                            && p.executables
+                                .iter()
+                                .all(|e| e.ends_with(".exe") && !e.contains(['\\', '/', '*', '?']))
+                    }));
+                }
+            }
+        }
+        Self {
+            out,
+            epoch,
+            ticket: 1,
+            mode,
+            kind: Mode::Actions,
+            auto,
+            profiles,
+            last: crate::bridge_win::target(GetForegroundWindow()),
+            active: None,
+            scope: None,
+            helper: None,
+            axis: (0., 0.),
+            fraction: (0., 0.),
+            last_motion: Instant::now(),
+            suppressed: 0,
+            text_focus: 0,
+            text_mode: Mode::Keyboard,
+            pending: None,
+            parent: None,
+        }
+    }
+    fn emit(&self, e: Event) {
+        let _ = self.out.send((self.ticket, e));
+    }
+    fn reset(&mut self) {
+        self.kind = Mode::Actions;
+        self.mode.store(0, Ordering::Release);
+        self.axis = (0., 0.);
+        self.fraction = (0., 0.);
+    }
+    fn close(&mut self) {
+        self.reset();
+        self.active = None;
+        self.helper = None;
+        self.pending = None;
+        self.emit(Event::Closed);
+    }
+    fn crash(&self) -> bool {
+        self.active.as_ref().is_some_and(|t| {
+            self.owned(&t.exe)
+                && (classify(&self.profiles, &t.exe).is_some_and(|p| p.crash)
+                    || (t.class == "#32770"
+                        && [
+                            "fatal error",
+                            "has stopped working",
+                            "parou de funcionar",
+                            "application error",
+                        ]
+                        .iter()
+                        .any(|v| t.title.to_ascii_lowercase().contains(v))))
+        })
+    }
+    fn owned(&self, exe: &str) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|s| !s.root.is_empty() && exe.to_ascii_lowercase().starts_with(&s.root))
+    }
+    fn request(&mut self, r: Request) {
+        if self.pending.is_some() {
+            self.emit(Event::Message("Aguardando o aplicativo…".into()));
+            return;
+        }
+        if self.helper.is_none() {
+            match Helper::start() {
+                Ok(h) => self.helper = Some(h),
+                Err(e) => {
+                    self.emit(Event::Message(e));
+                    return;
+                }
+            }
+        }
+        let action = matches!(r, Request::Act { .. });
+        if self.helper.as_ref().unwrap().tx.try_send(r).is_ok() {
+            self.pending = Some((Instant::now(), action, self.ticket));
+        } else {
+            self.helper = None;
+            self.emit(Event::Message(
+                "Auxiliar indisponível. Atualize as ações.".into(),
+            ));
+        }
+    }
+    unsafe fn poll_reply(&mut self) {
+        let Some((started, action, ticket)) = self.pending else {
+            return;
+        };
+        if ticket != self.epoch.load(Ordering::Acquire) {
+            self.helper = None;
+            self.pending = None;
+            return;
+        }
+        let reply = self.helper.as_ref().and_then(|h| h.rx.try_recv().ok());
+        if reply.is_none() && started.elapsed() < Duration::from_millis(2500) {
+            return;
+        }
+        self.pending = None;
+        let reply=reply.unwrap_or_else(||Err("O aplicativo demorou para responder. Atualize ou use teclado/mouse. A ação não será repetida automaticamente.".into()));
+        match reply {
+            Ok(mut s) => {
+                let front = bridge_win::target(GetForegroundWindow());
+                if front
+                    .as_ref()
+                    .is_some_and(|f| f.pid != std::process::id() && f.pid != s.target.pid)
+                {
+                    self.close();
+                    return;
+                }
+                if let Some(profile) = classify(&self.profiles, &s.target.exe) {
+                    s.rows.sort_by_key(|r| {
+                        !profile
+                            .preferred_names
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(&r.name))
+                    });
+                }
+                let ok = s.error.is_empty();
+                self.emit(Event::Snapshot(s, self.crash()));
+                if action && ok {
+                    self.inspect();
+                }
+            }
+            Err(e) => {
+                self.helper = None;
+                self.emit(Event::Message(e));
+            }
+        }
+    }
+    unsafe fn inspect(&mut self) {
+        if let Some(t) = self.active.clone() {
+            self.request(Request::Inspect { target: t });
+        }
+    }
+    unsafe fn open(&mut self, t: Target) {
+        if let Err(e) = crate::bridge_win::check(&t) {
+            self.emit(Event::Message(e));
+            return;
+        }
+        self.reset();
+        self.helper = None;
+        self.pending = None;
+        self.parent = GetWindow(bridge_win::hwnd(&t), GW_OWNER)
+            .ok()
+            .and_then(|h| bridge_win::target(h))
+            .filter(|p| p.pid == t.pid && p.born == t.born);
+        self.active = Some(t.clone());
+        // Immediately show a responsive loading screen; never wait for a provider on the UI thread.
+        self.emit(Event::Snapshot(
+            Snapshot {
+                target: t,
+                error: "Lendo as ações do aplicativo…".into(),
+                ..Default::default()
+            },
+            self.crash(),
+        ));
+        self.inspect();
+    }
+    unsafe fn observe(&mut self, h: u64) {
+        if self.active.as_ref().is_some_and(|a| a.hwnd == h)
+            && !IsWindow(HWND(h as usize as *mut _)).as_bool()
+        {
+            if let Some(parent) = self.parent.take() {
+                self.open(parent)
+            } else {
+                self.close();
+            }
+            return;
+        }
+        let foreground = GetForegroundWindow();
+        if foreground.0 as usize as u64 != h {
+            return;
+        }
+        let Some(t) = crate::bridge_win::target(foreground) else {
+            return;
+        };
+        if t.pid == std::process::id()
+            || t.title.is_empty()
+            || matches!(t.class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
+        {
+            return;
+        }
+        self.last = Some(t.clone());
+        if self.active.is_some() && self.parent.as_ref().is_some_and(|p| p.same_window(&t)) {
+            self.open(t);
+            return;
+        }
+        if self.active.as_ref().is_some_and(|a| a.same_window(&t)) {
+            return;
+        }
+        // Losing foreground always stops synthetic input, even for an unrelated app.
+        if self.kind != Mode::Actions {
+            self.reset();
+        }
+        let in_scope = self
+            .scope
+            .as_ref()
+            .is_some_and(|s| s.until.is_none_or(|end| Instant::now() < end));
+        let profile = classify(&self.profiles, &t.exe);
+        let dialog = (self.owned(&t.exe) && t.class == "#32770")
+            || self.active.as_ref().is_some_and(|a| {
+                a.pid == t.pid
+                    && a.born == t.born
+                    && (t.class == "#32770"
+                        || GetWindow(bridge_win::hwnd(&t), GW_OWNER)
+                            .is_ok_and(|w| w == bridge_win::hwnd(a))
+                        || GetWindow(bridge_win::hwnd(a), GW_OWNER)
+                            .is_ok_and(|w| w == bridge_win::hwnd(&t)))
+            });
+        let known = profile.is_some_and(|p| !p.crash || self.owned(&t.exe));
+        if t.hwnd != self.suppressed
+            && ((self.auto && in_scope && known) || (dialog && self.active.is_some()))
+        {
+            self.open(t);
+            return;
+        }
+        let game = self.owned(&t.exe) && profile.is_none() && t.class != "#32770";
+        if game || self.active.is_some() {
+            self.close();
+        }
+    }
+    unsafe fn run(mut self, commands: Receiver<(u64, Command)>) {
+        loop {
+            let moving = self.kind == Mode::Mouse && (self.axis.0 != 0. || self.axis.1 != 0.);
+            let c = if moving || self.pending.is_some() {
+                match commands.recv_timeout(Duration::from_millis(if moving { 8 } else { 10 })) {
+                    Ok(c) => Some(c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(_) => break,
+                }
+            } else {
+                match commands.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => break,
+                }
+            };
+            if let Some((epoch, c)) = c {
+                if epoch != self.epoch.load(Ordering::Acquire) {
+                    continue;
+                }
+                self.ticket = epoch;
+                match c {
+                    Command::Shutdown => break,
+                    Command::Auto(on) => {
+                        self.auto = on;
+                        if !on {
+                            self.close();
+                        }
+                    }
+                    Command::Watch {
+                        name: _,
+                        target,
+                        steam_id,
+                    } => {
+                        let root = if steam_id != 0 {
+                            crate::installed::steam_games()
+                                .into_iter()
+                                .find(|g| g.app_id == steam_id)
+                                .map(|g| g.install_dir.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        } else {
+                            std::path::Path::new(&target)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        };
+                        self.close();
+                        self.suppressed = 0;
+                        self.scope = Some(Scope {
+                            root: if root.is_empty() {
+                                root
+                            } else {
+                                format!(
+                                    "{}\\",
+                                    root.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+                                )
+                            },
+                            until: None,
+                        });
+                    }
+                    Command::End => {
+                        if let Some(s) = self.scope.as_mut() {
+                            s.until = Some(Instant::now() + Duration::from_secs(15));
+                        }
+                        if !self.crash() {
+                            self.close();
+                        }
+                    }
+                    Command::Manual => {
+                        self.suppressed = 0;
+                        if let Some(t) = self.last.clone() {
+                            self.open(t)
+                        } else {
+                            self.emit(Event::Message(
+                                "Nenhum aplicativo externo disponível.".into(),
+                            ));
+                        }
+                    }
+                    Command::TestTarget(t) => {
+                        if t.pid == 0 {
+                            self.observe(t.hwnd)
+                        } else {
+                            self.open(t)
+                        }
+                    }
+                    Command::Inspect => {
+                        self.reset();
+                        self.inspect();
+                    }
+                    Command::Dismiss => {
+                        self.suppressed = self.active.as_ref().map_or(0, |t| t.hwnd);
+                        self.close();
+                    }
+                    Command::Act {
+                        target: t,
+                        generation,
+                        id,
+                        text,
+                    } => {
+                        if self.active.as_ref().is_some_and(|a| a.same_window(&t)) {
+                            self.request(Request::Act {
+                                target: t,
+                                generation,
+                                id,
+                                text,
+                            });
+                        }
+                    }
+                    Command::Mode(mode) => {
+                        if let Some(t) = self.active.clone() {
+                            if let Err(e) = bridge_win::check(&t) {
+                                self.emit(Event::Message(e));
+                                continue;
+                            }
+                            self.reset();
+                            self.helper = None;
+                            self.pending = None;
+                            self.kind = mode;
+                            if mode == Mode::Actions {
+                                self.inspect();
+                            } else {
+                                self.mode.store(
+                                    if mode == Mode::Mouse { 2 } else { 1 },
+                                    Ordering::Release,
+                                );
+                                crate::game_session::foreground(bridge_win::hwnd(&t));
+                                self.emit(Event::Fallback(mode));
+                            }
+                        }
+                    }
+                    Command::Input(kind) => self.input(kind),
+                    Command::BeginText => {
+                        if self.guarded() {
+                            self.text_focus = focused_child();
+                            TEXT_FOCUS.store(self.text_focus, Ordering::Release);
+                            self.text_mode = self.kind;
+                            self.reset();
+                            if self.text_focus != 0 {
+                                if let Some(t) = self.active.clone() {
+                                    self.emit(Event::TextRequested(t));
+                                }
+                            }
+                        }
+                    }
+                    Command::TypeText { target, text } => {
+                        if self.active.as_ref().is_some_and(|a| a.same_window(&target))
+                            && text.len() <= MAX_TEXT
+                        {
+                            if bridge_win::check(&target).is_ok() {
+                                let focus = HWND(self.text_focus as usize as *mut _);
+                                let valid = self.text_focus != 0
+                                    && TEXT_FOCUS.load(Ordering::Acquire) == self.text_focus
+                                    && IsWindow(focus).as_bool()
+                                    && GetAncestor(focus, GA_ROOT) == bridge_win::hwnd(&target);
+                                crate::game_session::foreground(bridge_win::hwnd(&target));
+                                // Cross-thread activation is asynchronous. Drain its notification
+                                // on this worker, bounded even if the launcher stops responding.
+                                let activated = SendMessageTimeoutW(
+                                    bridge_win::hwnd(&target),
+                                    WM_NULL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                    SMTO_ABORTIFHUNG,
+                                    250,
+                                    None,
+                                )
+                                .0 != 0;
+                                if valid
+                                    && activated
+                                    && self.guarded()
+                                    && focused_child() == self.text_focus
+                                {
+                                    let input: Vec<INPUT> = text
+                                        .encode_utf16()
+                                        .filter(|&v| v >= 32)
+                                        .flat_map(|v| {
+                                            [unicode_input(v, false), unicode_input(v, true)]
+                                        })
+                                        .collect();
+                                    if send(&input) {
+                                        self.kind = self.text_mode;
+                                        self.mode.store(
+                                            if self.kind == Mode::Mouse { 2 } else { 1 },
+                                            Ordering::Release,
+                                        );
+                                        self.emit(Event::Fallback(self.kind));
+                                    } else {
+                                        self.emit(Event::Message(
+                                            "O aplicativo não aceitou o texto.".into(),
+                                        ));
+                                    }
+                                } else {
+                                    self.emit(Event::Message("O campo em foco mudou. Selecione-o novamente antes de digitar.".into()));
+                                }
+                            }
+                        }
+                        self.text_focus = 0;
+                        TEXT_FOCUS.store(0, Ordering::Release);
+                    }
+                }
+            }
+            self.poll_reply();
+            if moving {
+                self.motion();
+            }
+        }
+    }
+    unsafe fn guarded(&self) -> bool {
+        self.active.as_ref().is_some_and(|t| {
+            GetAncestor(GetForegroundWindow(), GA_ROOT) == bridge_win::hwnd(t)
+                && bridge_win::check(t).is_ok()
+        })
+    }
+    unsafe fn input(&mut self, k: Kind) {
+        if self.kind == Mode::Actions {
+            return;
+        }
+        if !self.guarded() {
+            self.reset();
+            return;
+        }
+        if self.kind == Mode::Mouse
+            && matches!(
+                k,
+                Kind::Accept
+                    | Kind::Back
+                    | Kind::FilterPrev
+                    | Kind::FilterNext
+                    | Kind::TabPrev
+                    | Kind::TabNext
+            )
+            && !self.pointer_inside()
+        {
+            self.emit(Event::Message(
+                "Mova o cursor para dentro do aplicativo antes de clicar.".into(),
+            ));
+            return;
+        }
+        let result = match k {
+            Kind::Axis { x, y } => {
+                self.axis = (deadzone(x), deadzone(y));
+                self.last_motion = Instant::now();
+                return;
+            }
+            Kind::Accept | Kind::FilterNext if self.kind == Mode::Mouse => {
+                mouse(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+            }
+            Kind::Back if self.kind == Mode::Mouse => {
+                mouse(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+            }
+            Kind::Alternate if self.kind == Mode::Mouse => key(VK_ESCAPE, false),
+            Kind::FilterPrev if self.kind == Mode::Mouse => {
+                send(&[mouse_input(0, 0, MOUSEEVENTF_WHEEL, 120)])
+            }
+            Kind::TabPrev if self.kind == Mode::Mouse => {
+                send(&[mouse_input(0, 0, MOUSEEVENTF_WHEEL, 120)])
+            }
+            Kind::TabNext if self.kind == Mode::Mouse => {
+                send(&[mouse_input(0, 0, MOUSEEVENTF_WHEEL, (-120i32) as u32)])
+            }
+            Kind::Move(Direction::Up | Direction::Left) if self.kind == Mode::Keyboard => {
+                key(VK_TAB, true)
+            }
+            Kind::Move(Direction::Down | Direction::Right) if self.kind == Mode::Keyboard => {
+                key(VK_TAB, false)
+            }
+            Kind::Accept => key(VK_RETURN, false),
+            Kind::Back => key(VK_ESCAPE, false),
+            Kind::Alternate => key(VK_SPACE, false),
+            _ => return,
+        };
+        if !result {
+            self.reset();
+            self.emit(Event::Message(
+                "O Windows não aceitou a entrada neste aplicativo.".into(),
+            ));
+        }
+    }
+    unsafe fn motion(&mut self) {
+        if !self.guarded() {
+            self.reset();
+            return;
+        }
+        let dt = self.last_motion.elapsed().as_secs_f32().min(0.025);
+        self.last_motion = Instant::now();
+        self.fraction.0 += self.axis.0 * 1100. * dt;
+        self.fraction.1 += self.axis.1 * 1100. * dt;
+        let (x, y) = (self.fraction.0 as i32, self.fraction.1 as i32);
+        self.fraction.0 -= x as f32;
+        self.fraction.1 -= y as f32;
+        if x != 0 || y != 0 {
+            let mut pos = POINT::default();
+            let mut rect = RECT::default();
+            if let Some(t) = self.active.as_ref() {
+                if GetCursorPos(&mut pos).is_ok()
+                    && GetWindowRect(bridge_win::hwnd(t), &mut rect).is_ok()
+                    && rect.right > rect.left
+                    && rect.bottom > rect.top
+                {
+                    let nx = (pos.x + x).clamp(rect.left, rect.right - 1);
+                    let ny = (pos.y + y).clamp(rect.top, rect.bottom - 1);
+                    let _ = send(&[mouse_input(nx - pos.x, ny - pos.y, MOUSEEVENTF_MOVE, 0)]);
+                }
+            }
+        }
+    }
+    unsafe fn pointer_inside(&self) -> bool {
+        let mut pos = POINT::default();
+        GetCursorPos(&mut pos).is_ok()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|t| GetAncestor(WindowFromPoint(pos), GA_ROOT) == bridge_win::hwnd(t))
+    }
+}
+fn deadzone(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 0.18 {
+        0.
+    } else {
+        x.signum() * ((x.abs().min(1.) - 0.18) / 0.82).powi(2)
+    }
+}
+unsafe fn send(inputs: &[INPUT]) -> bool {
+    SendInput(inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
+}
+fn keyboard_input(v: VIRTUAL_KEY, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: v,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                ..Default::default()
+            },
+        },
+    }
+}
+fn unicode_input(v: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wScan: v,
+                dwFlags: KEYEVENTF_UNICODE
+                    | if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                ..Default::default()
+            },
+        },
+    }
+}
+unsafe fn focused_child() -> u64 {
+    let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if GetGUIThreadInfo(thread, &mut info).is_ok() {
+        info.hwndFocus.0 as usize as u64
+    } else {
+        0
+    }
+}
+unsafe fn key(v: VIRTUAL_KEY, shift: bool) -> bool {
+    if shift {
+        send(&[
+            keyboard_input(VK_SHIFT, false),
+            keyboard_input(v, false),
+            keyboard_input(v, true),
+            keyboard_input(VK_SHIFT, true),
+        ])
+    } else {
+        send(&[keyboard_input(v, false), keyboard_input(v, true)])
+    }
+}
+fn mouse_input(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: x,
+                dy: y,
+                dwFlags: flags,
+                mouseData: data,
+                ..Default::default()
+            },
+        },
+    }
+}
+unsafe fn mouse(down: MOUSE_EVENT_FLAGS, up: MOUSE_EVENT_FLAGS) -> bool {
+    send(&[mouse_input(0, 0, down, 0), mouse_input(0, 0, up, 0)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn virtual_mouse_is_still_in_deadzone() {
+        assert_eq!(deadzone(0.17), 0.);
+        assert_eq!(deadzone(f32::NAN), 0.);
+        assert_eq!(deadzone(1.), 1.);
+        assert_eq!(deadzone(-1.), -1.);
+    }
+}

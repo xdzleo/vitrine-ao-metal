@@ -13,7 +13,10 @@ pub struct Game {
 pub enum Command { Launch(Game), Resume }
 #[derive(Debug)]
 pub enum Event { Started(Game), Ended, Error(String) }
-pub struct Service { tx: mpsc::Sender<Command>, rx: mpsc::Receiver<Event> }
+static FOCUS_EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+fn next_focus()->u64 {FOCUS_EPOCH.fetch_add(1,std::sync::atomic::Ordering::AcqRel)+1}
+fn current_focus(ticket:u64)->bool {FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)==ticket}
+pub struct Service { tx: mpsc::Sender<(u64,Command)>, rx: mpsc::Receiver<Event> }
 impl Service {
     pub fn start() -> Self {
         let (tx, commands) = mpsc::channel();
@@ -28,11 +31,11 @@ impl Service {
                     }
                 } else { match commands.recv() { Ok(c) => Some(c), Err(_) => break } };
                 match command {
-                    Some(Command::Resume) => { if let Some(s) = &active { s.resume(); } }
-                    Some(Command::Launch(game)) => {
+                    Some((ticket,Command::Resume)) => { if current_focus(ticket) {if let Some(s) = &active { s.resume(ticket); }} }
+                    Some((_,Command::Launch(game))) => {
                         if active.as_ref().is_some_and(|s| s.game.target == game.target && s.alive()) {
-                            active.as_ref().unwrap().resume();
-                            let _ = events.send(Event::Started(game));
+                            active.as_ref().unwrap().resume(next_focus());
+                            if active.as_ref().unwrap().started {let _ = events.send(Event::Started(game));}
                             continue;
                         }
                         if let Some(s) = active.as_mut() {
@@ -40,7 +43,7 @@ impl Service {
                         }
                         if active.take().is_some() { let _ = events.send(Event::Ended); }
                         match Session::launch(game) {
-                            Ok(s) => { let _ = events.send(Event::Started(s.game.clone())); active = Some(s); }
+                            Ok(s) => { active = Some(s); }
                             Err(error) => { let _ = events.send(Event::Error(error)); }
                         }
                     }
@@ -48,9 +51,13 @@ impl Service {
                 }
                 if let Some(s) = active.as_mut() {
                     s.refresh();
-                    if !s.alive() && s.last_alive.elapsed() > Duration::from_secs(3) {
+                    if s.playing() && !s.started {s.started=true;let _=events.send(Event::Started(s.game.clone()));}
+                    if s.started && !s.playing() && s.last_alive.elapsed() > Duration::from_secs(3) {
                         active = None;
                         let _ = events.send(Event::Ended);
+                    } else if !s.started && s.opened.elapsed()>Duration::from_secs(600) {
+                        active=None;
+                        let _=events.send(Event::Error("O launcher continua aberto, mas nenhum jogo foi confirmado em 10 minutos. Você pode tentar novamente pela biblioteca.".into()));
                     }
                 }
             }
@@ -58,22 +65,24 @@ impl Service {
         });
         Self { tx, rx }
     }
-    pub fn send(&self, command: Command) { let _ = self.tx.send(command); }
+    pub fn send(&self, command: Command) {let ticket=if matches!(command,Command::Resume){next_focus()}else{0};let _=self.tx.send((ticket,command));}
     pub fn poll(&self) -> Option<Event> { self.rx.try_recv().ok() }
 }
 
-struct Process { handle: HANDLE, pid: u32 }
+struct Process { handle: HANDLE, pid: u32, exe:Option<PathBuf> }
 impl Drop for Process { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.handle); } } }
 impl Process {
     fn open(pid: u32) -> Option<Self> {
-        unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(|handle| Self { handle, pid }) }
+        unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(|handle| Self::from_handle(handle,pid)) }
+    }
+    fn from_handle(handle:HANDLE,pid:u32)->Self {
+        let mut buf=[0u16;32768];let mut len=buf.len() as u32;
+        let exe=unsafe{QueryFullProcessImageNameW(handle,PROCESS_NAME_WIN32,PWSTR(buf.as_mut_ptr()),&mut len).ok()}
+            .map(|_|PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+        Self {handle,pid,exe}
     }
     fn alive(&self) -> bool { unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT } }
-    fn path(&self) -> Option<PathBuf> {
-        let mut buf = [0u16; 32768]; let mut len = buf.len() as u32;
-        unsafe { QueryFullProcessImageNameW(self.handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()?; }
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
-    }
+    fn path(&self) -> Option<&Path> {self.exe.as_deref()}
     fn terminate(&self) -> Result<(), String> {
         if !self.alive() { return Ok(()); }
         // Duplicate the held handle, never reopen by PID (which could be reused).
@@ -89,7 +98,7 @@ impl Process {
         }
     }
 }
-struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant }
+struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, started:bool }
 impl Session {
     fn launch(game: Game) -> Result<Self, String> {
         let root = if game.steam_id != 0 {
@@ -99,43 +108,42 @@ impl Session {
             None // Local targets are tracked by returned handle, never by a broad folder.
         };
         let handle = crate::launch::start_tracked(&game.target).ok_or("Nao consegui abrir esse jogo")?;
-        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now() };
+        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),started:false };
         // Steam's returned process is the client or a temporary launcher, never the game.
         if !handle.is_invalid() {
             if session.game.steam_id == 0 {
-                session.processes.push(Process { pid: unsafe { GetProcessId(handle) }, handle });
+                session.processes.push(Process::from_handle(handle,unsafe{GetProcessId(handle)}));
             } else { unsafe { let _ = CloseHandle(handle); } }
         }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            session.refresh();
-            if session.alive() { return Ok(session); }
-            if Instant::now() >= deadline { return Err("O jogo nao iniciou em 60 s; nao ha sessao confirmada".into()); }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+        // The actor keeps accepting Resume/Launch while a login or launcher is open.
+        Ok(session)
     }
     fn alive(&self) -> bool { self.processes.iter().any(Process::alive) }
+    fn playing(&self)->bool {
+        self.processes.iter().any(is_game_process)
+    }
+
     fn refresh(&mut self) {
         // Keep dead parent handles until the session ends, so child ownership
         // can be checked against the parent's lifetime instead of a bare PID.
         for child in discover_children(&self.processes) {
             if !self.processes.iter().any(|p|p.pid==child.pid) { self.processes.push(child); }
         }
-        if !self.alive() { if let Some(root) = self.root.as_ref() {
+        if !self.playing() { if let Some(root) = self.root.as_ref() {
             for p in discover(root) {
                 if !self.processes.iter().any(|existing| existing.pid == p.pid) { self.processes.push(p); }
             }
         }
         }
-        if self.alive() { self.last_alive = Instant::now(); }
+        if self.playing() { self.last_alive = Instant::now(); }
     }
-    fn resume(&self) { visit_windows(&self.processes, true); }
+    fn resume(&self,ticket:u64) { visit_windows(&self.processes, true,ticket); }
     fn close(&mut self) -> Result<(), String> {
         self.refresh();
         if let Some(root) = self.root.as_ref() {
             for p in discover(root) { if !self.processes.iter().any(|known|known.pid == p.pid) { self.processes.push(p); } }
         }
-        visit_windows(&self.processes, false);
+        visit_windows(&self.processes, false,0);
         let deadline = Instant::now() + Duration::from_secs(4);
         while self.alive() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
         for process in &self.processes { process.terminate()?; }
@@ -214,31 +222,37 @@ fn discover(root: &Path) -> Vec<Process> {
     }
     result
 }
-fn visit_windows(processes: &[Process], resume: bool) {
-    struct Visit<'a> { processes: &'a [Process], resume: bool }
+fn is_game_process(p:&Process)->bool {
+    static PROFILES:std::sync::OnceLock<Vec<crate::bridge_model::Profile>>=std::sync::OnceLock::new();
+    let profiles=PROFILES.get_or_init(crate::bridge_model::profiles);
+    p.alive()&&p.path().is_some_and(|path|crate::bridge_model::classify(profiles,&path.to_string_lossy()).is_none())
+}
+fn visit_windows(processes: &[Process], resume: bool,ticket:u64) {
+    struct Visit<'a> { processes: &'a [Process], resume: bool, game_only:bool,ticket:u64 }
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
         let data = &*(data.0 as *const Visit);
         let mut pid = 0; GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if data.processes.iter().any(|p| p.pid == pid && p.alive()) && IsWindowVisible(hwnd).as_bool() {
-            if data.resume { foreground(hwnd); return BOOL(0); }
+        if data.processes.iter().any(|p| p.pid == pid && p.alive() && (!data.game_only||is_game_process(p))) && IsWindowVisible(hwnd).as_bool() {
+            if data.resume { foreground_at(hwnd,data.ticket); return BOOL(0); }
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         BOOL(1)
     }
-    let visit_data = Visit { processes, resume };
+    let visit_data = Visit { processes, resume, ticket,game_only:resume&&processes.iter().any(is_game_process) };
     unsafe { let _ = EnumWindows(Some(visit), LPARAM(&visit_data as *const _ as isize)); }
 }
-pub unsafe fn foreground(hwnd: HWND) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-    let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
-    let ours = GetCurrentThreadId();
-    let attached = foreground_thread != 0 && foreground_thread != ours
-        && AttachThreadInput(ours, foreground_thread, true).as_bool();
-    let _ = ShowWindow(hwnd, SW_RESTORE);
-    let _ = SetForegroundWindow(hwnd);
-    let _ = SetFocus(hwnd);
-    if attached { let _ = AttachThreadInput(ours, foreground_thread, false); }
+pub unsafe fn foreground(hwnd: HWND) {foreground_at(hwnd,next_focus());}
+unsafe fn foreground_at(hwnd:HWND,ticket:u64) {
+    if !current_focus(ticket){return;}
+    let local=GetWindowThreadProcessId(hwnd,None)==GetCurrentThreadId();
+    if IsIconic(hwnd).as_bool()||!IsWindowVisible(hwnd).as_bool(){
+        if local {let _=ShowWindow(hwnd,SW_RESTORE);}
+        else {let _=ShowWindowAsync(hwnd,SW_RESTORE);}
+    }
+    if !current_focus(ticket){return;}
+    let _=SetForegroundWindow(hwnd);
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

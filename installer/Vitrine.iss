@@ -53,7 +53,7 @@ DisableWelcomePage=no
 Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
-CloseApplicationsFilter=vitrine.exe,steam_achievements.exe
+CloseApplicationsFilter=vitrine.exe,steam_achievements.exe,ui_bridge.exe
 RestartApplications=no
 ChangesAssociations=yes
 
@@ -69,6 +69,7 @@ Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; GroupDesc
 
 [Files]
 Source: "{#VcRedist}"; Flags: dontcopy
+Source: "{#GameInputRedist}"; Flags: dontcopy
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
@@ -123,18 +124,26 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var ExitCode: Integer;
 begin
   Result := '';
-  if RuntimeReady then begin
+  if RuntimeReady then
     Log('Microsoft Visual C++ x64: prerequisite already satisfied.');
-    exit;
+  if not RuntimeReady then begin
+    ExtractTemporaryFile('VC_redist.x64.exe');
+    if not Exec(ExpandConstant('{tmp}\VC_redist.x64.exe'), '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+      Result := 'Não foi possível iniciar a instalação do componente Microsoft Visual C++. Tente novamente.'
+    else if (ExitCode = 3010) then RuntimeRestart := True
+    else if (ExitCode <> 0) and (ExitCode <> 1638) then
+      Result := Format('O componente Microsoft Visual C++ não pôde ser instalado (código %d).', [ExitCode]);
   end;
-  ExtractTemporaryFile('VC_redist.x64.exe');
-  if not Exec(ExpandConstant('{tmp}\VC_redist.x64.exe'), '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-    Result := 'Não foi possível iniciar a instalação do componente Microsoft Visual C++. Tente novamente.'
-  else if (ExitCode = 3010) then RuntimeRestart := True
-  else if (ExitCode <> 0) and (ExitCode <> 1638) then
-    Result := Format('O componente Microsoft Visual C++ não pôde ser instalado (código %d).', [ExitCode]);
   if (Result = '') and not RuntimeRestart and not RuntimeReady then
     Result := 'O componente Microsoft Visual C++ ainda não está disponível. Reinicie o Windows e execute o instalador novamente.';
+  if Result <> '' then exit;
+  { Microsoft's redistributable checks versions and never downgrades a newer runtime. }
+  ExtractTemporaryFile('GameInputRedist.msi');
+  if not Exec(ExpandConstant('{sys}\msiexec.exe'), '/i "' + ExpandConstant('{tmp}\GameInputRedist.msi') + '" /qn /norestart', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    Result := 'Não foi possível iniciar a instalação do Microsoft GameInput.'
+  else if ExitCode = 3010 then RuntimeRestart := True
+  else if (ExitCode <> 0) and (ExitCode <> 1638) then
+    Result := Format('O Microsoft GameInput não pôde ser instalado (código %d).', [ExitCode]);
 end;
 
 function NeedRestart: Boolean;

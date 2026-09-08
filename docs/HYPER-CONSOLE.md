@@ -1,0 +1,68 @@
+# HYPER CONSOLE
+
+Direção do produto definida em 8 de setembro de 2026. A Vitrine é a implementação
+atual do painel nativo; Windows NT, WDDM e os drivers continuam sendo a plataforma.
+Esta arquitetura descreve também trabalho futuro: não é uma lista de funções entregues.
+
+```text
+HYPER SHELL (Rust, DirectX 12)
+  ├── Home / biblioteca / catálogo / configurações
+  ├── Entrada: GameInput + compatibilidade HID/XInput
+  ├── Sessão de jogo e conquistas
+  ├── Assistente de aplicativos
+  │     ├── observador WinEvent
+  │     ├── processo MTA de UI Automation, descartável
+  │     └── teclado/mouse virtual com janela verificada
+  └── Recursos gráficos: cache BC7 / DirectStorage / fallback
+                ↓
+  Win32 · DirectX 12 · WDDM · áudio · rede · armazenamento
+                ↓
+             Windows NT
+```
+
+## Critérios de arquitetura
+
+- O controle é a interface principal, inclusive nos formulários e na recuperação.
+- Rede, downloads e UI Automation não executam no caminho de renderização.
+- A cena utiliza o renderer DX12 e os atlas existentes; o assistente não introduz navegador.
+- O painel parado não precisa desenhar continuamente. A entrada desperta o consumidor.
+- Perfis de launcher descrevem identificação e seleção inicial. Nunca autorizam um clique automático.
+- Dono de sessão é um processo verificado por handle e tempo de criação, não apenas um PID.
+- Medir processamento, descoberta UIA, entrada→present, I/O e abertura separadamente.
+  Não confundir tempo de CPU com atraso físico do controle ou scanout do monitor.
+- APIs modernas são escolhas verificáveis, não prova de superioridade sobre consoles comerciais.
+
+## Entregas e próximos marcos
+
+| Marco | Situação |
+|---|---|
+| Biblioteca de instalações, catálogo, downloads, execução e retorno | Existem; validações por subsistema continuam necessárias |
+| Assistente UIA, teclado e mouse virtual | Implementação 1.5.0; cobertura depende do aplicativo |
+| GameInput 3, HID/XInput de compatibilidade | Implementação 1.5.0; taxas físicas dependem do dispositivo |
+| Boot direto → Home, sem Explorer visível | Próximo marco; ainda não provisionado |
+| Home com Continue Playing e navegação Home/Games/Store/Apps | Evolução visual pendente |
+| Overlay geral: retomar, captura, gravação, desempenho, áudio | Retorno pelo Guide existe; painel completo pendente |
+| Configurações nativas de rede/display/áudio/energia | Pendentes |
+| Watchdog separado, Recovery e atualização com reversão | Pendentes; necessários antes de substituir o shell do usuário |
+| Suspensão/retomada de jogos arbitrários | Pesquisa; não equivale a Quick Resume |
+
+## Boot e recuperação
+
+O modo console deve ser uma instalação explícita para uma conta dedicada, com saída
+de recuperação independente do renderer. Primeiro testar falhas de inicialização,
+GPU, atualização e energia; depois habilitar a substituição de shell. O instalador
+1.5.0 continua sendo de aplicativo e não muda Winlogon, Explorer, login automático,
+UAC, antivírus, HDR, VRR ou afinidade de interrupções.
+
+O [Shell Launcher da Microsoft](https://learn.microsoft.com/en-us/windows/configuration/shell-launcher/)
+é o caminho documentado nas edições compatíveis (Enterprise/Education/IoT Enterprise).
+A edição e o provisionamento precisam ser verificados para a máquina final. Abrir
+um aplicativo no login em Home/Pro não oferece a mesma garantia de esconder o desktop.
+
+## Referências de implementação
+
+- [GameInput e redistribuível oficial](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/overviews/input-nuget)
+- [Callbacks do GameInput](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/advanced/input-callbacks)
+- [UI Automation e threads MTA](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-threading)
+- [WinEvents](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwineventhook)
+- [SendInput e UIPI](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
