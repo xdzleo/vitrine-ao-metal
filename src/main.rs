@@ -20,6 +20,7 @@
 // Redirected handles still carry diagnostics used by our CLI smoke tests.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod shell_link;
 mod bridge_model;
 mod bridge_win;
 mod ui_bridge;
@@ -28,6 +29,7 @@ mod bc7;
 mod cover_array;
 mod covers;
 mod console_art;
+mod controller_family;
 mod controller_glyphs;
 mod steam_art;
 mod debrid;
@@ -794,6 +796,7 @@ fn main() -> windows::core::Result<()> {
 }
 
 unsafe fn run() -> windows::core::Result<()> {
+    let mut supervisor = shell_link::Link::from_parent();
     /* `--frames N` fecha sozinho depois de N quadros e `--shot arquivo.bmp`
      * grava o último deles em disco. Existem para conferir aparência e custo
      * sem ninguém precisar estar na frente da tela — a janela é sem borda e do
@@ -819,6 +822,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut idle_seconds = 0u64;
     // Para medir os dois caminhos de leitura na mesma maquina.
     let mut no_dstorage = false;
+    let mut safe_graphics = false;
     /* Capacidade da fila do DirectStorage. MEDIDA, nao escolhida: 128 leva 63
      * ms onde 2048 leva 92, porque a fila se submete sozinha na metade e uma
      * fila curta poe o disco para trabalhar enquanto o resto ainda esta sendo
@@ -870,6 +874,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             "--settings" => open_settings = true,
             "--no-dstorage" => no_dstorage = true,
+            "--safe-graphics" => { safe_graphics=true; no_dstorage=true; open_settings=true; },
             "--dstorage-capacity" => {
                 dstorage_capacity = args
                     .next()
@@ -1135,7 +1140,9 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- dispositivo ---------------- */
     let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
     let adapter: IDXGIAdapter1 =
-        factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+        if safe_graphics { factory.EnumWarpAdapter()? } else {
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?
+        };
 
     let mut device: Option<ID3D12Device> = None;
     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
@@ -1144,7 +1151,8 @@ unsafe fn run() -> windows::core::Result<()> {
     /* Reflex, quando a placa é NVIDIA. `None` em qualquer outro caso, e isso
      * não é falha: é uma otimização de fabricante, e o programa tem que rodar
      * igual sem ela. */
-    let mut reflex = reflex::Reflex::new(&device);
+    let mut reflex = if safe_graphics { None } else { reflex::Reflex::new(&device) };
+    if safe_graphics { println!("recuperação: DX12 WARP, DirectStorage e Reflex desativados nesta execução"); }
     println!(
         "reflex                      {}",
         if reflex.is_some() {
@@ -1974,6 +1982,15 @@ unsafe fn run() -> windows::core::Result<()> {
             break;
         }
 
+        if supervisor.as_mut().is_some_and(|link|link.tick()) {
+            // Recovery owns input while the user decides. Never replay a queued
+            // confirm into the dashboard when it becomes responsive again.
+            while events.pop().is_some() {}
+            let quit=PENDING.with(|p| {let mut p=p.borrow_mut();let quit=p.quit;*p=Pending::default();quit});
+            if quit { break; }
+            MsgWaitForMultipleObjectsEx(None,50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            continue;
+        }
         settle_dashboard_focus(hwnd);
 
         while let Some(event) = sessions.poll() {
@@ -2747,6 +2764,14 @@ unsafe fn run() -> windows::core::Result<()> {
 
             if let Some(acao) = escolhida.filter(|_| ui.keyboard.is_none()) {
                 match (secao, acao) {
+                    (layout::SettingsSection::Sistema, _) => {
+                        use std::os::windows::process::CommandExt;
+                        let helper=std::env::current_exe()?.with_file_name("vitrine_shell.exe");
+                        match std::process::Command::new(helper).arg("--recovery").creation_flags(0x08000000).spawn() {
+                            Ok(_) => if supervisor.is_none(){running=false;},
+                            Err(_) => ui.catalogue_status="Não foi possível abrir a recuperação. Repare a instalação da Vitrine.".into(),
+                        }
+                    }
                     (layout::SettingsSection::Xbox, action) => {
                         if !ui.xbox_session.checking && !ui.connecting {
                             let reconnect = action == 1 || ui.xbox_xuid.is_empty() || ui.xbox_session.needs_login();
@@ -3305,6 +3330,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
         cpu_times.push(cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
         swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+        if let Some(link)=supervisor.as_mut(){link.presented();}
 
         if let Some(reflex) = reflex.as_ref() {
             reflex.mark(reflex::Marker::PresentEnd);

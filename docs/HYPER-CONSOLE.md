@@ -43,7 +43,8 @@ HYPER SHELL (Rust, DirectX 12)
 | Home com Continue Playing e navegação Home/Games/Store/Apps | Evolução visual pendente |
 | Overlay geral: retomar, captura, gravação, desempenho, áudio | Retorno pelo Guide existe; painel completo pendente |
 | Configurações nativas de rede/display/áudio/energia | Pendentes |
-| Watchdog separado, Recovery e atualização com reversão | Pendentes; necessários antes de substituir o shell do usuário |
+| Watchdog separado e Recovery | Implementação 1.6.0: recuperação por controle independente do DX12 |
+| Atualização com reversão e provisionamento de shell | Pendentes antes de substituir o shell do usuário |
 | Suspensão/retomada de jogos arbitrários | Pesquisa; não equivale a Quick Resume |
 
 ## Boot e recuperação
@@ -51,7 +52,7 @@ HYPER SHELL (Rust, DirectX 12)
 O modo console deve ser uma instalação explícita para uma conta dedicada, com saída
 de recuperação independente do renderer. Primeiro testar falhas de inicialização,
 GPU, atualização e energia; depois habilitar a substituição de shell. O instalador
-1.5.0 continua sendo de aplicativo e não muda Winlogon, Explorer, login automático,
+1.6.0 continua sendo de aplicativo e não muda Winlogon, Explorer, login automático,
 UAC, antivírus, HDR, VRR ou afinidade de interrupções.
 
 O [Shell Launcher da Microsoft](https://learn.microsoft.com/en-us/windows/configuration/shell-launcher/)

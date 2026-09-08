@@ -1652,10 +1652,11 @@ pub enum SettingsSection {
     Controle,
     Aplicativos,
     Xbox,
+    Sistema,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 7] = [
+    pub const ALL: [SettingsSection; 8] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
@@ -1663,6 +1664,7 @@ impl SettingsSection {
         SettingsSection::Controle,
         SettingsSection::Aplicativos,
         SettingsSection::Xbox,
+        SettingsSection::Sistema,
     ];
 
     pub fn title(self) -> &'static str {
@@ -1674,6 +1676,7 @@ impl SettingsSection {
             SettingsSection::Controle => "Controle",
             SettingsSection::Aplicativos => "Aplicativos",
             SettingsSection::Xbox => "Xbox",
+            SettingsSection::Sistema => "Sistema",
         }
     }
 
@@ -1688,6 +1691,7 @@ impl SettingsSection {
             SettingsSection::Controle => "Símbolos dos botões na interface",
             SettingsSection::Aplicativos => "Use launchers com o controle",
             SettingsSection::Xbox => "Conta e validade da sessão",
+            SettingsSection::Sistema => "Diagnóstico e recuperação do painel",
         }
     }
 
@@ -1705,6 +1709,7 @@ impl SettingsSection {
             SettingsSection::Controle => 3,
             SettingsSection::Aplicativos => 2,
             SettingsSection::Xbox => 2,
+            SettingsSection::Sistema => 1,
         }
     }
 }
@@ -1781,16 +1786,17 @@ fn settings(
                 alpha(theme.accent, 0.0), s(12.0));
             list.rect(side, y + s(24.0), 3.0, row_h - s(48.0), theme.accent, 1.5);
         }
+        let ih=s(72.0).min(row_h-s(8.0));let iw=ih*0.75;
         if *item == SettingsSection::Controle && ui.controller_art {
-            list.controller_icon(ui,Button::Dpad,side+s(18.0),y+s(15.0),s(48.0),theme.foreground);
+            list.controller_icon(ui,Button::Dpad,side+s(18.0),y+(row_h-s(48.0))*0.5,s(48.0),theme.foreground);
         } else if *item == SettingsSection::Xbox {
             if ui.avatar >= 0 {
-                list.icon(side+s(18.0),y+s(17.0),s(48.0),s(48.0),ui.avatar as u32,s(24.0));
+                list.icon(side+s(18.0),y+(row_h-s(48.0))*0.5,s(48.0),s(48.0),ui.avatar as u32,s(24.0));
             } else if ui.console_art {
-                list.console_image(side+s(14.0),y+s(6.0),s(54.0),s(72.0),Some(6),if selected {1.0} else {0.66});
+                list.console_image(side+s(41.0)-iw*0.5,y+(row_h-ih)*0.5,iw,ih,Some(6),if selected {1.0} else {0.66});
             }
         } else if ui.console_art {
-            list.console_image(side + s(14.0), y + s(6.0), s(54.0), s(72.0), Some(if *item==SettingsSection::Aplicativos {7}else{index.min(4) as u32}),
+            list.console_image(side+s(41.0)-iw*0.5,y+(row_h-ih)*0.5,iw,ih,Some(if *item==SettingsSection::Aplicativos {7}else if *item==SettingsSection::Sistema {5}else{index.min(4) as u32}),
                 if selected {1.0} else {0.66});
         }
         list.text_centered_y(body, side + s(86.0), y, row_h, item.title(),
@@ -1805,7 +1811,7 @@ fn settings(
         list.controller_icon(ui,Button::Accept,width-side-s(146.0),top,s(120.0),theme.foreground);
     } else if section != SettingsSection::Xbox && ui.console_art {
         list.console_image(width - side - s(195.0), top - s(18.0), s(195.0), s(220.0),
-            Some(if section==SettingsSection::Aplicativos {7}else{ui.settings_section.min(3) as u32}), 0.85);
+            Some(if section==SettingsSection::Aplicativos {7}else if section==SettingsSection::Sistema {5}else{ui.settings_section.min(3) as u32}), 0.85);
     }
     list.text(heading, x, y, section.title(), theme.bright_foreground);
     let description = match section {
@@ -1816,6 +1822,7 @@ fn settings(
         SettingsSection::Controle => "Os símbolos que aparecem nos seus atalhos.",
         SettingsSection::Aplicativos => "Navegue em launchers sem sair do sofá.",
         SettingsSection::Xbox => "Acompanhe o acesso à sua conta.",
+        SettingsSection::Sistema => "Cuide do painel sem sair do controle.",
     };
     let mut cy = y + heading.line_height + s(14.0);
     list.text(body, x, cy, &body.elide(description,w), theme.muted_text);
@@ -1832,6 +1839,7 @@ fn settings(
         SettingsSection::Som => ("SONS DA INTERFACE", if ui.sound_on { "Ativados".into() } else { "Desativados".into() }),
         SettingsSection::Controle => ("BOTÕES DO CONTROLE", ui.controller_icons.label().into()),
         SettingsSection::Aplicativos => ("ASSISTENTE DE CONTROLE", if ui.bridge_auto {"Automático ao iniciar jogos".into()} else {"Ativação manual".into()}),
+        SettingsSection::Sistema => ("RECUPERAÇÃO DO PAINEL", "Reinício, compatibilidade e diagnóstico".into()),
         SettingsSection::Xbox => ("SUA CONTA", ui.gamertag.clone().unwrap_or_else(|| "Conta não conectada".into())),
     };
     list.rect(x, cy, w, 1.0, alpha(theme.foreground,0.12),0.0);
@@ -1858,6 +1866,7 @@ fn settings(
         cy += label.line_height + s(12.0);
     }
     let actions: &[&str] = match section {
+        SettingsSection::Sistema => &["Abrir recuperação"],
         SettingsSection::Fontes => &["Adicionar fonte", "Atualizar fontes"],
         SettingsSection::Debrid => &["Conectar pelo celular", "Usar chave de API"],
         SettingsSection::Downloads => &["Alterar pasta"],

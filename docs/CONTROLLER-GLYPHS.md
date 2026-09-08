@@ -49,3 +49,11 @@ python scripts/controller-glyphs.py --steam 'C:\Program Files (x86)\Steam'
 
 `--controller-icons` afeta somente as capturas com `--shot`. A preferência
 normal do usuário é respeitada em outras execuções.
+
+## Recuperação nativa
+
+Os mesmos PNGs oficiais são convertidos em `assets/console/recovery/*.ico` para
+recursos Win32 incorporados ao supervisor. Não há novos desenhos de botões.
+A conversão mantém a licença e a atribuição já distribuídas em
+`licenses/controllers`; tamanhos de 32, 64 e 128 pixels são escolhidos pelo GDI
+conforme a resolução da superfície.

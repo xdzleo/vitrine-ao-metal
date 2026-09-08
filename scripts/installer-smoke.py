@@ -60,7 +60,7 @@ def main():
         assert value(ARP, 'DisplayVersion') == version
         assert value(ARP, 'DisplayIcon').startswith(str(APP/'vitrine.exe'))
         assert value(ARP, 'UninstallString') == '"'+str(APP/'unins000.exe')+'"'
-        assert value(APPPATH, '') == str(APP/'vitrine.exe')
+        assert value(APPPATH, '') == str(APP/'vitrine_shell.exe')
         report['machine_registry_and_uninstaller'] = True
         group = Path(os.environ['ProgramData'])/'Microsoft/Windows/Start Menu/Programs/Vitrine Installer Test'
         desktop = Path(os.environ['PUBLIC'])/'Desktop/Vitrine Installer Test.lnk'
@@ -68,8 +68,9 @@ def main():
         shortcut = str(group/'Vitrine Installer Test.lnk').replace("'", "''")
         target = subprocess.check_output(['powershell','-NoProfile','-Command',
             f"(New-Object -ComObject WScript.Shell).CreateShortcut('{shortcut}').TargetPath"], text=True).strip()
-        assert target == str(APP/'vitrine.exe')
+        assert target == str(APP/'vitrine_shell.exe')
         report['start_menu_desktop_targets'] = True
+        assert (group/'Recuperação da Vitrine.lnk').exists()
         # Reinstall is the same upgrade path (same AppId, directory and uninstaller).
         run([args.setup.resolve(), *options, f'/LOG={OUT}/upgrade.log'], creationflags=0x08000000)
         hashes(); assert value(KEY, 'Version') == version
@@ -81,8 +82,11 @@ def main():
         env = dict(os.environ, LOCALAPPDATA=str(OUT/'user-profile'))
         with (OUT/'installed-app.log').open('w', encoding='utf-8') as log:
             # No CREATE_NO_WINDOW override: the production PE itself must be GUI.
-            run([APP/'vitrine.exe','--games','40','--ui-size','3840x2160','--shot',OUT/'installed-4k.bmp'],
+            run([APP/'vitrine_shell.exe','--','--games','40','--ui-size','3840x2160','--shot',OUT/'installed-4k.bmp'],
                 cwd=APP,env=env,stdout=log,stderr=subprocess.STDOUT)
+        events=[json.loads(line) for line in (OUT/'user-profile/Vitrine/recovery.jsonl').read_text().splitlines()]
+        assert any(e['event']=='ready' for e in events)
+        report['installed_supervisor_handshake']=True
         capture = (OUT/'installed-4k.bmp').read_bytes()
         width,height = struct.unpack_from('<ii', capture,18)
         assert (width,abs(height)) == (3840,2160)

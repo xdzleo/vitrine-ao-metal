@@ -1,6 +1,6 @@
 # Instalação da Vitrine
 
-Execute `Vitrine-1.5.0-Setup.exe` e aceite a solicitação do Windows. O destino
+Execute `Vitrine-1.6.0-Setup.exe` e aceite a solicitação do Windows. O destino
 padrão é `C:\Program Files\Vitrine`, para todos os usuários do computador.
 O instalador inclui o Visual C++ x64 oficial da Microsoft e o instala apenas
 se a versão necessária ainda não estiver disponível. Não é preciso baixar
@@ -9,6 +9,7 @@ x86-64-v3/AVX2 e GPU/driver DirectX 12.
 
 ## Organização
 
+- `vitrine_shell.exe`: entrada dos atalhos, supervisor e recuperação; sem terminal.
 - `vitrine.exe`: dashboard, sem janela de terminal na versão de produção.
 - `steam_achievements.exe`: auxiliar interno, iniciado sem janela de console.
 - `dstorage.dll` e `dstoragecore.dll`: runtime do DirectStorage.
@@ -17,9 +18,10 @@ x86-64-v3/AVX2 e GPU/driver DirectX 12.
 - `licenses`: licenças e origem dos recursos de terceiros.
 - `BUILD.json`: versão, commit e hashes dos arquivos instalados.
 
-O menu Iniciar recebe Vitrine e o guia; o atalho na área de trabalho é opcional.
+O menu Iniciar recebe Vitrine, Recuperação da Vitrine e o guia; o atalho na área de trabalho é opcional.
 O instalador registra `HKLM\Software\Vitrine`, o App Paths de `vitrine.exe` e
 `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Vitrine.Dashboard_is1`.
+O App Paths e os atalhos apontam ao supervisor, que abre o dashboard por caminho absoluto.
 O aplicativo aparece em Configurações → Aplicativos → Aplicativos instalados.
 
 ## Atualizar e remover
@@ -43,7 +45,7 @@ exige conexão. Esta versão não possui assinatura Authenticode própria.
 Para instalação administrada:
 
 ```powershell
-.\Vitrine-1.5.0-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\Temp\vitrine-setup.log"
+.\Vitrine-1.6.0-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\Temp\vitrine-setup.log"
 ```
 
 Build: `cargo build --release --bins`, seguido de

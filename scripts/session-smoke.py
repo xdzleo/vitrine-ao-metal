@@ -50,25 +50,33 @@ subprocess.run([r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe','/nol
                '/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/out:'+str(first),str(source)],check=True)
 second.write_bytes(first.read_bytes())
 log=(OUT/'vitrine.log').open('w',encoding='utf-8')
-app=subprocess.Popen([str(Path(os.environ.get('VITRINE_TEST_BIN',str(ROOT/'target/release')))/'vitrine.exe'),'--session-test-first',str(first),
+supervised=os.environ.get('VITRINE_TEST_SUPERVISED')=='1'
+app=subprocess.Popen([str(Path(os.environ.get('VITRINE_TEST_BIN',str(ROOT/'target/release')))/('vitrine_shell.exe' if supervised else 'vitrine.exe')),*(['--'] if supervised else []),'--session-test-first',str(first),
     '--session-test-second',str(second)],cwd=ROOT,env=dict(os.environ,LOCALAPPDATA=str(OUT/"profile")),stdout=log,stderr=subprocess.STDOUT,creationflags=0x08000000)
 report={}
 try:
-    main=wait(lambda:next((w for w in windows() if w[1]==app.pid and w[3]!='Vitrine.AchievementOverlay' and w[2]=='Vitrine'),None))
+    def launched_pid():
+        try:events=[json.loads(line) for line in (OUT/'profile/Vitrine/recovery.jsonl').read_text().splitlines()]
+        except FileNotFoundError:return None
+        start=next((i for i,r in enumerate(events) if r['event']=='supervisor-start' and r['pid']==app.pid),len(events))
+        return next((r['pid'] for r in events[start:] if r['event']=='launch'),None)
+    main_pid=wait(launched_pid) if supervised else app.pid
+    report["supervised_entrypoint"]=supervised
+    main=wait(lambda:next((w for w in windows() if w[1]==main_pid and w[3]!='Vitrine.AchievementOverlay' and w[2]=='Vitrine'),None))
     game_a=wait(lambda:next((w for w in windows() if w[2]=='Vitrine Fixture GameA'),None))
     wait(lambda:USER.IsIconic(main[0]));report['launch_minimizes_dashboard']=True
     wait(lambda:front_pid()==game_a[1])
     start=time.perf_counter();USER.PostMessageW(main[0],0x8000+10,0,0)
-    wait(lambda:front_pid()==app.pid and not USER.IsIconic(main[0]));report['guide_returns_dashboard_ms']=(time.perf_counter()-start)*1000
+    wait(lambda:front_pid()==main_pid and not USER.IsIconic(main[0]));report['guide_returns_dashboard_ms']=(time.perf_counter()-start)*1000
     USER.PostMessageW(main[0],0x8000+10,0,0)
     wait(lambda:front_pid()==game_a[1]);report['guide_resumes_same_game']=True
-    USER.PostMessageW(main[0],0x8000+10,0,0);wait(lambda:front_pid()==app.pid)
+    USER.PostMessageW(main[0],0x8000+10,0,0);wait(lambda:front_pid()==main_pid)
     USER.PostMessageW(main[0],0x8000+11,0,0)
     game_b=wait(lambda:next((w for w in windows() if w[2]=='Vitrine Fixture GameB'),None))
     wait(lambda:not any(w[1]==game_a[1] for w in windows()));report['switch_closes_previous_game']=True
     wait(lambda:USER.IsIconic(main[0]));report['second_game_minimizes_dashboard']=True
     USER.PostMessageW(game_b[0],0x10,0,0)
-    wait(lambda:front_pid()==app.pid and not USER.IsIconic(main[0]));report['closing_game_returns_dashboard']=True
+    wait(lambda:front_pid()==main_pid and not USER.IsIconic(main[0]));report['closing_game_returns_dashboard']=True
     USER.PostMessageW(main[0],0x10,0,0);app.wait(timeout=8)
     assert app.returncode==0
 finally:

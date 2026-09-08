@@ -39,11 +39,26 @@ extern "C" void vgi_close(BridgeInput* c) {
     if(c->wake)CloseHandle(c->wake);
     delete c;
 }
+// GameInput is a per-process singleton. Keep the factory reference for the
+// process lifetime, as required by the SDK's lifecycle guidance. Recovery can
+// close/reopen its reader while a previous input thread is still unwinding;
+// never race singleton teardown against that new reader's GetCurrentReading.
+static IGameInput* retained_api() {
+    static IGameInput* process_api=[]() {
+        IGameInput* api=nullptr;
+        if(FAILED(GameInputCreate(&api)))return static_cast<IGameInput*>(nullptr);
+        return api;
+    }();
+    if(process_api)process_api->AddRef();
+    return process_api;
+}
 extern "C" BridgeInput* vgi_open() {
     auto* c=new(std::nothrow) BridgeInput;
     if(!c)return nullptr;
     c->wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-    if(!c->wake || FAILED(GameInputCreate(&c->api))){vgi_close(c);return nullptr;}
+    if(!c->wake){vgi_close(c);return nullptr;}
+    c->api=retained_api();
+    if(!c->api){vgi_close(c);return nullptr;}
     c->api->SetFocusPolicy(GameInputEnableBackgroundInput | GameInputEnableBackgroundGuideButton);
     if(FAILED(c->api->RegisterReadingCallback(nullptr,GameInputKindGamepad,c,reading_changed,&c->reading))){vgi_close(c);return nullptr;}
     c->api->RegisterSystemButtonCallback(nullptr,GameInputSystemButtonGuide,c,system_changed,&c->system);

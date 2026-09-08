@@ -22,6 +22,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/console/app.ico");
     embed_resource::compile_for("assets/console/app.rc", &["vitrine"], embed_resource::NONE)
         .manifest_required().expect("compilar ícone do executável");
+    println!("cargo:rerun-if-changed=assets/console/recovery.rc");
+    println!("cargo:rerun-if-changed=assets/console/recovery");
+    embed_resource::compile_for("assets/console/recovery.rc", &["vitrine_shell"], embed_resource::NONE)
+        .manifest_required().expect("compilar recursos da recuperação");
     println!("cargo:rerun-if-changed=runtime_src");
     println!("cargo:rerun-if-changed=assets/console");
 

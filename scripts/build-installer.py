@@ -51,14 +51,18 @@ def main():
     payload = {}
     def add(source, name):
         payload[name] = Path(source).read_bytes()
-    for name in ['vitrine.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'dstorage.dll', 'dstoragecore.dll']:
+    for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'dstorage.dll', 'dstoragecore.dll']:
         add(ROOT/'target/release'/name, name)
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
+    supervisor = payload['vitrine_shell.exe']; supervisor_pe=struct.unpack_from('<I',supervisor,60)[0]
+    if struct.unpack_from('<H',supervisor,supervisor_pe+24+68)[0] != 2: raise SystemExit('Supervisor must be Windows GUI.')
     image = payload['vitrine.exe']; pe = struct.unpack_from('<I', image, 60)[0]
     if struct.unpack_from('<H', image, pe+24+68)[0] != 2:
         raise SystemExit('vitrine.exe must use Windows GUI subsystem, without a console.')
     binary_version = powershell(f"(Get-Item -LiteralPath {quoted(ROOT/'target/release/vitrine.exe')}).VersionInfo.ProductVersion")
     if binary_version != version+'.0': raise SystemExit('Stale executable version: '+binary_version)
+    supervisor_version = powershell(f"(Get-Item -LiteralPath {quoted(ROOT/'target/release/vitrine_shell.exe')}).VersionInfo.ProductVersion")
+    if supervisor_version != version+'.0': raise SystemExit('Stale supervisor version: '+supervisor_version)
     for name in ['ambient', 'symbols', 'brand', 'controllers']:
         rel = f'assets/console/{name}/61a273e74ec6fc88.bc7'
         add(ROOT/'target/release'/rel, rel)
@@ -70,6 +74,7 @@ def main():
     add(ROOT/'docs/GUIA.html', 'docs/GUIA.html')
     add(ROOT/f'docs/RELEASE-{version}.md', 'docs/RELEASE-NOTES.md')
     add(ROOT/'docs/INSTALACAO.md', 'docs/INSTALACAO.md')
+    add(ROOT/'docs/RECUPERACAO.md', 'docs/RECUPERACAO.md')
     add(ROOT/'docs/ASSISTENTE.md', 'docs/ASSISTENTE.md')
     add(ROOT/'docs/HYPER-CONSOLE.md', 'docs/HYPER-CONSOLE.md')
     add(ROOT/'launcher_profiles/builtin.json','launcher_profiles/builtin.json')

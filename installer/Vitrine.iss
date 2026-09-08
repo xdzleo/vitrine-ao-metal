@@ -53,7 +53,7 @@ DisableWelcomePage=no
 Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
-CloseApplicationsFilter=vitrine.exe,steam_achievements.exe,ui_bridge.exe
+CloseApplicationsFilter=vitrine_shell.exe,vitrine.exe,steam_achievements.exe,ui_bridge.exe
 RestartApplications=no
 ChangesAssociations=yes
 
@@ -73,9 +73,10 @@ Source: "{#GameInputRedist}"; Flags: dontcopy
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\vitrine.exe"; WorkingDir: "{app}"; AppUserModelID: "{#ProductId}"
+Name: "{group}\{#AppName}"; Filename: "{app}\vitrine_shell.exe"; WorkingDir: "{app}"; AppUserModelID: "{#ProductId}"
+Name: "{group}\Recuperação da Vitrine"; Filename: "{app}\vitrine_shell.exe"; Parameters: "--recovery"; WorkingDir: "{app}"
 Name: "{group}\Guia da Vitrine"; Filename: "{app}\docs\GUIA.html"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\vitrine.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "{#ProductId}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\vitrine_shell.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "{#ProductId}"
 
 [Registry]
 Root: HKLM; Subkey: "Software\{#ProductKey}"; Flags: uninsdeletekeyifempty
@@ -83,11 +84,11 @@ Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "Ins
 Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "Version"; ValueData: "{#AppVersion}"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "Publisher"; ValueData: "Vitrine"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; Flags: uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: ""; ValueData: "{app}\vitrine.exe"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: ""; ValueData: "{app}\vitrine_shell.exe"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\vitrine.exe"; Description: "Abrir a Vitrine"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\vitrine_shell.exe"; Description: "Abrir a Vitrine"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 var RuntimeRestart: Boolean;

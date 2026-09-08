@@ -33,14 +33,14 @@ tudo o que foi testado e perdeu, está em [docs/PLANO.md](docs/PLANO.md).
 
 ```
 cargo build --release --bins
-target\release\vitrine.exe
+target\release\vitrine_shell.exe
 ```
 
 As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build as
 copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
 três vezes mais lenta.
 
-Para instalar, execute **`Vitrine-1.5.0-Setup.exe`**. Ele instala em
+Para instalar, execute **`Vitrine-1.6.0-Setup.exe`**. Ele instala em
 `C:\Program Files\Vitrine`, cria os atalhos e registra a Vitrine e o
 desinstalador no Windows. Inclui as DLLs, o auxiliar Steam, as artes e o
 runtime Visual C++ quando necessário. A versão instalada abre sem terminal.
@@ -51,6 +51,14 @@ O build comum usa as otimizações de release; `scripts/pgo.sh` adiciona PGO.
 
 A janela usa a resolução ativa do monitor, incluindo 3840×2160 nativo. As
 resoluções de `--ui-size` são apenas para capturas de diagnóstico.
+
+## Recuperação
+
+O atalho inicia `vitrine_shell.exe`, um supervisor separado. Se o painel falha,
+existem duas novas tentativas antes de uma recuperação por controle, independente
+do DX12. Ela oferece reinício, gráficos de compatibilidade e diagnóstico local.
+Não encerra jogos quando o painel falha. O menu Iniciar também tem **Recuperação da Vitrine**.
+Detalhes e limites: [recuperação](docs/RECUPERACAO.md).
 
 ## O controle
 
