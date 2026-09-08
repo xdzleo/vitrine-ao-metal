@@ -46,6 +46,8 @@ pub struct Achievement {
     pub unlocked: bool,
     /// Segundos desde a época, quando o jogo guardou a hora.
     pub unlock_time: Option<u32>,
+    #[serde(default)]
+    pub icon_url: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -182,7 +184,13 @@ fn run(app_id: u32, args: &[&str]) -> Result<HelperOutput, String> {
 /// As conquistas de um jogo, do cliente Steam.
 pub fn achievements(app_id: u32) -> Result<Vec<Achievement>, String> {
     match run(app_id, &["list"])? {
-        HelperOutput::Ok { achievements } => Ok(achievements),
+        HelperOutput::Ok { mut achievements } => {
+            let art = crate::steam_art::load(app_id);
+            for achievement in &mut achievements {
+                achievement.icon_url = art.get(&achievement.id).cloned().unwrap_or_default();
+            }
+            Ok(achievements)
+        },
         HelperOutput::Error { message } => Err(message),
         HelperOutput::Applied { .. } => Err("resposta trocada do auxiliar".into()),
     }
@@ -414,6 +422,10 @@ impl Service {
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    pub fn has_update(&self, seen: u64) -> bool {
+        self.version.load(std::sync::atomic::Ordering::Acquire) != seen
     }
 
     /// A resposta nova, quando houver. Não bloqueia e não copia à toa.

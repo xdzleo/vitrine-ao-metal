@@ -15,6 +15,7 @@
 //! interface antiga.
 
 use crate::arena::Arena;
+use crate::controller_glyphs::{self, Button, Family, Preference};
 use crate::library::{Completion, Library, Mode, Source};
 use crate::text::{Atlas, Font};
 use crate::theme::{alpha, metrics as m, Color, Theme, TRANSPARENT};
@@ -29,13 +30,15 @@ pub struct Quad {
     pub fill: Color,
     /// Cor da borda no modo sólido; segunda cor no modo degradê.
     pub border: Color,
-    /// raio, espessura da borda, modo, reservado.
+    /// raio, espessura da borda, modo + flag de recorte, fatia da textura.
     pub params: [f32; 4],
     /// Recorte no atlas de glifos. Só o modo texto usa.
     pub uv: [f32; 4],
 }
 
 pub mod mode {
+    /// Flag decodificada no vertex shader; mantém a instância com 80 bytes.
+    pub const CLIP_GRID: f32 = 16.0;
     /// Retângulo de canto arredondado, com borda opcional.
     pub const SOLID: f32 = 0.0;
     /// Glifo: a cobertura vem do atlas e a cor, do preenchimento.
@@ -57,22 +60,61 @@ pub struct QuadList<'a> {
     slots: &'a mut [Quad],
     len: usize,
     dropped: usize,
+    clip_grid: bool,
 }
 
 impl<'a> QuadList<'a> {
+    pub fn controller_icon(&mut self, ui: &UiState, button: Button, x: f32, y: f32, size: f32, color: Color) {
+        self.push(Quad { rect:[x,y,size,size], fill:color, params:[0.0,0.0,9.0,0.0],
+            uv:button.uv(ui.controller_icons.resolve(ui.controller)), ..Default::default() });
+    }
+    pub fn prompt(&mut self, font: &Font, ui: &UiState, x: f32, y: f32, text: &str, color: Color) -> f32 {
+        let mut pen=x;
+        for (plain,button) in controller_glyphs::pieces(text) {
+            if let Some(button)=button {
+                if ui.controller_art {
+                    let size=font.line_height*1.2;
+                    self.controller_icon(ui,button,pen,y+(font.line_height-size)*0.5,size,color);
+                    pen+=size;
+                } else { pen+=self.text(font,pen,y,button.fallback(ui.controller_icons.resolve(ui.controller)),color); }
+            } else { pen+=self.text(font,pen,y,plain,color); }
+        }
+        pen-x
+    }
+    pub fn text_scaled(&mut self, font: &Font, x: f32, y: f32, text: &str, color: Color, scale: f32) {
+        let mut pen = x;
+        for ch in text.chars() {
+            let g = font.glyph(ch);
+            if ch != ' ' { self.push(Quad { rect: [pen+g.left*scale,y+g.top*scale,g.w*scale,g.h*scale],
+                fill: color, params: [0.0,0.0,mode::GLYPH,0.0], uv:[g.u0,g.v0,g.u1,g.v1], ..Default::default() }); }
+            pen += g.advance*scale;
+        }
+    }
+    pub fn console_image(&mut self, x: f32, y: f32, w: f32, h: f32, symbol: Option<u32>, opacity: f32) {
+        let uv = if let Some(index) = symbol {
+            let col = (index % 4) as f32;
+            let row = (index / 4) as f32;
+            [col / 4.0, row / 2.0, (col + 1.0) / 4.0, (row + 1.0) / 2.0]
+        } else { [0.0, 0.0, 1.0, 1.0] };
+        self.push(Quad { rect: [x,y,w,h], fill: [1.0,1.0,1.0,opacity],
+            params: [if symbol.is_some() { 20.0 } else { 0.0 },0.0,if symbol.is_some() {7.0} else {6.0},0.0],
+            uv, ..Default::default() });
+    }
     pub fn new(slots: &'a mut [Quad]) -> Self {
         Self {
             slots,
             len: 0,
             dropped: 0,
+            clip_grid: false,
         }
     }
 
-    pub fn push(&mut self, quad: Quad) {
+    pub fn push(&mut self, mut quad: Quad) {
         if self.len == self.slots.len() {
             self.dropped += 1;
             return;
         }
+        if self.clip_grid { quad.params[2] += mode::CLIP_GRID; }
         self.slots[self.len] = quad;
         self.len += 1;
     }
@@ -91,6 +133,14 @@ impl<'a> QuadList<'a> {
 
     pub fn as_slice(&self) -> &[Quad] {
         &self.slots[..self.len]
+    }
+
+    /// Recorta toda a composição dos cartões; não afeta cabeçalho nem modais.
+    fn with_grid_clip(&mut self, draw: impl FnOnce(&mut Self)) {
+        let previous = self.clip_grid;
+        self.clip_grid = true;
+        draw(self);
+        self.clip_grid = previous;
     }
 
     /// Retângulo cheio, com borda opcional.
@@ -226,6 +276,7 @@ fn tracked_width(font: &Font, s: &str, tracking: f32) -> f32 {
 /// atlas. Guardar índices em vez de referências evita empréstimos cruzados.
 #[derive(Clone, Copy)]
 pub struct Fonts {
+    pub spacing_scale: f32,
     pub brand: usize,
     pub micro: usize,
     pub micro_bold: usize,
@@ -441,6 +492,9 @@ pub struct SourceRow {
 }
 
 pub struct UiState {
+    pub controller: Family,
+    pub controller_icons: Preference,
+    pub controller_art: bool,
     pub screen: Screen,
     pub mode: Mode,
     pub query: String,
@@ -448,9 +502,11 @@ pub struct UiState {
     pub selected: usize,
     pub scroll: f32,
     pub achievement_row: usize,
+    pub console_art: bool,
     pub focus: Focus,
     /// Gamertag da conta conectada, quando há uma.
     pub gamertag: Option<String>,
+    pub xbox_xuid: String,
     pub connecting: bool,
     pub status: String,
     /// As fontes de catálogo cadastradas.
@@ -542,6 +598,9 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            controller: Family::Xbox,
+            controller_icons: Preference::Auto,
+            controller_art: false,
             screen: Screen::Library,
             mode: Mode::All,
             query: String::new(),
@@ -549,8 +608,10 @@ impl Default for UiState {
             selected: 0,
             scroll: 0.0,
             achievement_row: 0,
+            console_art: false,
             focus: Focus::Grid,
             gamertag: None,
+            xbox_xuid: String::new(),
             connecting: false,
             status: String::new(),
             sources: Vec::new(),
@@ -619,9 +680,10 @@ impl Grid {
 /// decidir para onde o direcional leva o foco.
 pub fn grid_of(width: f32, height: f32, count: usize) -> Grid {
     let side = m::page_side(width);
-    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT + m::SECTION_GAP
+    let scale = m::spacing_scale(width);
+    let top = (m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + m::BUTTON_H_COMPACT + m::SECTION_GAP
         + m::BUTTON_H_COMPACT
-        + m::SECTION_GAP;
+        + m::SECTION_GAP) * scale;
 
     let x = side;
     let y = top;
@@ -629,12 +691,12 @@ pub fn grid_of(width: f32, height: f32, count: usize) -> Grid {
     // para a barra de rolagem — `GridView.anchors.rightMargin` no original.
     let full_w = width - side * 2.0;
     let grid_w = full_w - m::GRID_RIGHT;
-    let grid_h = (height - m::PAGE_BOTTOM - y).max(0.0);
+    let grid_h = (height - m::PAGE_BOTTOM * scale - y).max(0.0);
 
     let columns = ((grid_w / m::GRID_COLUMN_TARGET).floor() as u32)
         .clamp(m::GRID_MIN_COLUMNS, m::GRID_MAX_COLUMNS);
     let cell_w = grid_w / columns as f32;
-    let cell_h = (cell_w * 1.5).round() + m::CELL_EXTRA_H;
+    let cell_h = (cell_w * 1.5).round() + m::CELL_EXTRA_H * scale;
     let rows = (count as u32).div_ceil(columns);
 
     Grid {
@@ -683,6 +745,10 @@ pub fn build<'a>(
 
     list.rect(0.0, 0.0, width, height, theme.background, 0.0);
 
+    if ui.console_art {
+        list.console_image(0.0, 0.0, width, height, None, if ui.screen == Screen::Library { 0.35 } else { 0.85 });
+    }
+
     let side = m::page_side(width);
     header(&mut list, theme, atlas, fonts, ui, width, side);
     if ui.screen == Screen::Library {
@@ -707,7 +773,7 @@ pub fn build<'a>(
         downloads(&mut list, theme, atlas, fonts, ui, width, height);
         if let Some(board) = ui.keyboard.as_ref() {
             let text = typing_text(ui, board.target);
-            keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
+            keyboard(&mut list, atlas, fonts, theme, ui, board, text, width, height);
         }
         return Some(list);
     }
@@ -716,18 +782,18 @@ pub fn build<'a>(
         settings(&mut list, theme, atlas, fonts, ui, width, height);
         if let Some(board) = ui.keyboard.as_ref() {
             let text = typing_text(ui, board.target);
-            keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
+            keyboard(&mut list, atlas, fonts, theme, ui, board, text, width, height);
         }
         return Some(list);
     }
 
     let grid = grid_of(width, height, visible.len());
     if visible.is_empty() {
-        empty_state(&mut list, theme, atlas, fonts, &grid);
+        empty_state(&mut list, theme, atlas, fonts, &grid, ui);
     } else {
-        cards(
-            &mut list, theme, atlas, fonts, library, visible, ui, &grid,
-        );
+        list.with_grid_clip(|list| cards(
+            list, theme, atlas, fonts, library, visible, ui, &grid,
+        ));
         scrollbar(&mut list, theme, &grid, ui.scroll, width, side);
     }
 
@@ -745,7 +811,7 @@ pub fn build<'a>(
      * chamou. */
     if let Some(board) = ui.keyboard.as_ref() {
         let text = typing_text(ui, board.target);
-        keyboard(&mut list, atlas, fonts, theme, board, text, width, height);
+        keyboard(&mut list, atlas, fonts, theme, ui, board, text, width, height);
     }
 
     Some(list)
@@ -811,19 +877,11 @@ fn detail(
     let body = atlas.font(fonts.sub);
 
     // Voltar, no canto superior esquerdo, como na referência.
-    let back_focused = false; // B volta; não é uma ação da fileira.
-    chip(
-        list,
-        theme,
-        atlas,
-        fonts,
-        s(24.0),
-        s(60.0),
-        "\u{2190} VOLTAR",
-        false,
-        back_focused,
-        false,
-    );
+    let back_font = atlas.font(fonts.chip_bold);
+    let back_w = back_font.measure(" Voltar") + back_font.line_height * 1.2 + s(24.0);
+    chip_min(list,theme,atlas,fonts,s(24.0),s(60.0),"",back_w,false,false,false);
+    list.prompt(back_font,ui,s(36.0),s(60.0)-back_font.line_height*0.5,
+        "[B] Voltar",theme.foreground);
 
     /* ---------------- capa grande ---------------- */
     let cover_x = s(97.0);
@@ -894,7 +952,7 @@ fn detail(
     y += body.line_height + s(22.0);
 
     /* ---------------- ações ---------------- */
-    let action_center = y + m::BUTTON_H_COMPACT * 0.5;
+    let action_center = y + m::BUTTON_H_COMPACT * fonts.spacing_scale * 0.5;
     let mut x = right;
 
     // O verbo muda com a fonte: o que está no catálogo se baixa, o que está
@@ -966,7 +1024,7 @@ fn detail(
             false,
         );
     }
-    y += m::BUTTON_H_COMPACT + s(30.0);
+    y += m::BUTTON_H_COMPACT * fonts.spacing_scale + s(30.0);
 
     /* ---------------- cartões de estatística ---------------- */
     let card_h = s(70.0);
@@ -974,9 +1032,11 @@ fn detail(
     let card_w = (column - card_gap * 2.0) / 3.0;
     let value_font = atlas.font(fonts.detail_value);
 
-    let unlocked = library.unlocked[game];
-    let total = library.total[game];
-    let percent = (library.progress(game) * 100.0).round() as u32;
+    let (unlocked, total) = if source == Source::Steam && !ui.achievements.is_empty() {
+        (ui.achievements.iter().filter(|a| a.unlocked).count() as u32, ui.achievements.len() as u32)
+    } else { (library.unlocked[game] as u32, library.total[game] as u32) };
+    let progress = if total == 0 { 0.0 } else { unlocked as f32 / total as f32 };
+    let percent = (progress * 100.0).round() as u32;
 
     let cards: [(&str, String); 3] = [
         ("TEMPO DE JOGO", format!("{} HORAS", library.hours(game))),
@@ -989,7 +1049,7 @@ fn detail(
             },
         ),
         (
-            "CONCLUSAO",
+            "CONCLUSÃO",
             if total == 0 {
                 "—".to_string()
             } else {
@@ -1052,7 +1112,7 @@ fn detail(
         list.rect(
             right,
             y,
-            column * library.progress(game),
+            column * progress,
             bar_h,
             theme.accent,
             bar_h * 0.5,
@@ -1061,7 +1121,11 @@ fn detail(
     }
 
     /* ---------------- conquistas ---------------- */
-    list.text(tiny, right, y, "CONQUISTAS", theme.foreground);
+    let heading_x = if ui.console_art {
+        list.console_image(right - s(4.0), y - s(16.0), s(42.0), s(56.0), Some(4), 0.9);
+        right + s(46.0)
+    } else { right };
+    list.text(tiny, heading_x, y, "CONQUISTAS", theme.foreground);
     y += tiny.line_height + s(12.0);
 
     if ui.achievements.is_empty() {
@@ -1219,11 +1283,11 @@ fn detail(
 
     // Legenda das teclas, no pé.
     let hint = atlas.font(fonts.micro);
-    list.text(
-        hint,
+    list.prompt(
+        hint, ui,
         right,
         height - s(28.0),
-        "Cima / baixo  Conquistas   \u{b7}   A  Confirmar   \u{b7}   B  Voltar",
+        "[DPAD] Conquistas   [A] Confirmar   [B] Voltar",
         theme.muted_text,
     );
 }
@@ -1262,7 +1326,7 @@ fn downloads(
     let panel_w = width - side * 2.0;
     // Mesmo topo das configurações e da grade: uma aba começa onde a anterior
     // começava, senão o conteúdo pula de altura ao trocar de aba.
-    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + 32.0;
+    let top = (m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + 32.0) * fonts.spacing_scale;
 
     let titulo_font = atlas.font(fonts.brand);
     let linha_font = atlas.font(fonts.sub);
@@ -1270,7 +1334,7 @@ fn downloads(
     let chip_font = atlas.font(fonts.chip);
 
     let pad = 28.0;
-    let row_h = 112.0;
+    let row_h = 112.0 * fonts.spacing_scale;
     let row_gap = 10.0;
 
     list.text(titulo_font, side, top, "DOWNLOADS", theme.foreground);
@@ -1300,6 +1364,7 @@ fn downloads(
      * caminhos existem para quem tiver teclado por perto. */
     if !ui.debrid_ok && ui.downloads.is_empty() {
         entrada_debrid(list, theme, atlas, fonts, ui, side, y, panel_w);
+        list.prompt(micro,ui,side,height-m::PAGE_BOTTOM-28.0,"[B] Voltar",theme.muted_text);
         return;
     }
 
@@ -1322,6 +1387,7 @@ fn downloads(
             "Nada baixando. Escolha um titulo do catalogo e aperte BAIXAR.",
             theme.muted_text,
         );
+        list.prompt(micro,ui,side,height-m::PAGE_BOTTOM-28.0,"[B] Voltar",theme.muted_text);
         return;
     }
 
@@ -1446,12 +1512,12 @@ fn downloads(
 
     // O rodapé: o que os botões fazem NESTA linha, e não em geral.
     let rodape = if ui.download_confirm != 0 {
-        "X DE NOVO PARA CANCELAR"
+        "[X] DE NOVO PARA CANCELAR"
     } else {
-        "A  PAUSAR / RETOMAR      X  CANCELAR      LB/RB  PASTA      B  VOLTAR"
+        "[A] Pausar / retomar    [X] Cancelar    [LB] [RB] Pasta    [B] Voltar"
     };
-    list.text(
-        chip_font,
+    list.prompt(
+        chip_font, ui,
         side,
         (height - m::PAGE_BOTTOM - chip_font.line_height).max(y + 8.0),
         rodape,
@@ -1531,11 +1597,11 @@ fn entrada_debrid(
     );
     linha_y += codigo.line_height + 26.0;
 
-    list.text(
-        chip_font,
+    list.prompt(
+        chip_font, ui,
         x,
         linha_y,
-        "A  ENTRAR COM CODIGO      X  COLAR O TOKEN      Y  DIGITAR O TOKEN",
+        "[A] Entrar com código    [X] Colar chave    [Y] Digitar chave",
         theme.muted_text,
     );
     let _ = largura;
@@ -1563,22 +1629,25 @@ pub enum SettingsSection {
     Debrid,
     Downloads,
     Som,
+    Controle,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 4] = [
+    pub const ALL: [SettingsSection; 5] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
         SettingsSection::Som,
+        SettingsSection::Controle,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
-            SettingsSection::Fontes => "FONTES",
-            SettingsSection::Debrid => "REAL-DEBRID",
-            SettingsSection::Downloads => "DOWNLOADS",
-            SettingsSection::Som => "SOM",
+            SettingsSection::Fontes => "Fontes",
+            SettingsSection::Debrid => "Real-Debrid",
+            SettingsSection::Downloads => "Downloads",
+            SettingsSection::Som => "Som",
+            SettingsSection::Controle => "Controle",
         }
     }
 
@@ -1590,6 +1659,7 @@ impl SettingsSection {
             SettingsSection::Debrid => "A conta que baixa por link direto",
             SettingsSection::Downloads => "Onde os arquivos sao gravados",
             SettingsSection::Som => "O clique da navegacao",
+            SettingsSection::Controle => "Símbolos dos botões na interface",
         }
     }
 
@@ -1604,410 +1674,119 @@ impl SettingsSection {
             SettingsSection::Debrid => 2,
             SettingsSection::Downloads => 1,
             SettingsSection::Som => 1,
+            SettingsSection::Controle => 3,
         }
     }
 }
 
 fn settings(
-    list: &mut QuadList,
-    theme: &Theme,
-    atlas: &Atlas,
-    fonts: &Fonts,
-    ui: &UiState,
-    width: f32,
-    height: f32,
+    list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
+    ui: &UiState, width: f32, height: f32,
 ) {
-    let s = |value: f32| value * (width / 1600.0);
+    let s = |v: f32| v * (width / 1600.0);
     let side = m::page_side(width);
-    let top = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP + 32.0;
+    let title = atlas.font(fonts.detail_title);
+    let body = atlas.font(fonts.chip);
+    let label = atlas.font(fonts.micro);
+    let section = SettingsSection::ALL[ui.settings_section.min(SettingsSection::ALL.len()-1)];
+    let top = s(118.0).max(128.0);
+    list.text(title, side, top, "Configurações", theme.bright_foreground);
+    list.text(label, side, top + title.line_height + s(8.0),
+        "Deixe tudo pronto para jogar.", theme.muted_text);
 
-    /* NÃO SE PINTA FUNDO AQUI, e a razão é que já foi pintado.
-     *
-     * Esta função tinha um retângulo de tela cheia herdado de quando ela era
-     * uma janela sobreposta e precisava apagar as capas atrás. Como aba, ela é
-     * desenhada DEPOIS do cabeçalho — e o retângulo apagava o cabeçalho junto.
-     * O sintoma era uma tela de configurações sem barra nenhuma em cima, sem
-     * nome do programa e sem indicação de como voltar. */
-    let title_font = atlas.font(fonts.brand);
-    let head_font = atlas.font(fonts.tiny);
-    let body_font = atlas.font(fonts.sub);
-    let micro_font = atlas.font(fonts.micro);
-    let value_font = atlas.font(fonts.detail_value);
-
-    list.text(
-        title_font,
-        side,
-        top,
-        "Configurações",
-        theme.bright_foreground,
-    );
-    let y = top + title_font.line_height + s(24.0);
-
-    /* A COLUNA DAS SEÇÕES ocupa pouco mais de um quarto, com teto: numa tela
-     * ultralarga uma fração fixa viraria uma coluna vazia de setecentos pixels
-     * ao lado de um texto de trezentos. */
-    let nav_w = (width * 0.28).min(s(420.0));
-    let content_x = side + nav_w + s(56.0);
-    let content_w = width - content_x - side - s(24.0);
-    list.bordered(content_x - s(24.0), y - s(16.0),
-        content_w + s(48.0), (height - y - m::PAGE_BOTTOM - s(48.0)).max(s(200.0)),
-        alpha(theme.lighter_background, 0.45), alpha(theme.foreground, 0.06),
-        1.0, s(18.0));
-
-    let row_h = s(64.0);
-    for (index, section) in SettingsSection::ALL.iter().enumerate() {
-        let ry = y + index as f32 * (row_h + s(8.0));
-        let selected = ui.settings_section == index;
-
-        /* O FOCO E A SELEÇÃO SÃO A MESMA COISA AQUI, de propósito: a coluna não
-         * tem "escolher" separado de "olhar". Entrar numa seção já mostra o
-         * conteúdo dela, então uma marca só basta e duas confundiriam. */
-        list.bordered(
-            side,
-            ry,
-            nav_w,
-            row_h,
-            alpha(
-                if selected { theme.accent } else { theme.foreground },
-                if selected { 0.16 } else { 0.04 },
-            ),
-            alpha(theme.accent, if selected { 0.85 } else { 0.0 }),
-            if selected { 2.0 } else { 0.0 },
-            theme.corner_radius,
-        );
-        list.text(
-            body_font,
-            side + s(16.0),
-            ry + s(12.0),
-            section.title(),
-            if selected {
-                theme.bright_foreground
-            } else {
-                theme.foreground
-            },
-        );
-        list.text(
-            micro_font,
-            side + s(16.0),
-            ry + s(12.0) + body_font.line_height + s(2.0),
-            &micro_font.elide(section.blurb(), nav_w - s(32.0)),
-            theme.muted_text,
-        );
+    let nav_y = top + title.line_height + s(66.0);
+    let nav_w = width * 0.29;
+    let row_h = s(82.0);
+    for (index, item) in SettingsSection::ALL.iter().enumerate() {
+        let y = nav_y + index as f32 * (row_h + s(10.0));
+        let selected = index == ui.settings_section;
+        if selected {
+            list.ramp(side, y, nav_w, row_h, alpha(theme.accent, 0.16),
+                alpha(theme.accent, 0.0), s(12.0));
+            list.rect(side, y + s(24.0), 3.0, row_h - s(48.0), theme.accent, 1.5);
+        }
+        if *item == SettingsSection::Controle && ui.controller_art {
+            list.controller_icon(ui,Button::Dpad,side+s(18.0),y+s(15.0),s(48.0),theme.foreground);
+        } else if ui.console_art {
+            list.console_image(side + s(14.0), y + s(6.0), s(54.0), s(72.0), Some(index as u32),
+                if selected {1.0} else {0.66});
+        }
+        list.text_centered_y(body, side + s(86.0), y, row_h, item.title(),
+            if selected {theme.bright_foreground} else {theme.muted_text});
     }
 
-    let section = SettingsSection::ALL[ui.settings_section.min(SettingsSection::ALL.len() - 1)];
-    let mut cy = y;
+    let x = width * 0.395;
+    let w = width - side - x;
+    let y = nav_y;
+    let heading = atlas.font(fonts.brand);
+    if section == SettingsSection::Controle && ui.controller_art {
+        list.controller_icon(ui,Button::Accept,width-side-s(146.0),top,s(120.0),theme.foreground);
+    } else if ui.console_art {
+        list.console_image(width - side - s(195.0), top - s(18.0), s(195.0), s(220.0),
+            Some(ui.settings_section.min(3) as u32), 0.85);
+    }
+    list.text(heading, x, y, section.title(), theme.bright_foreground);
+    let description = match section {
+        SettingsSection::Fontes => "Descubra jogos nas suas fontes favoritas.",
+        SettingsSection::Debrid => "Sua conta. Seus downloads, em um só lugar.",
+        SettingsSection::Downloads => "Escolha onde guardar seus próximos jogos.",
+        SettingsSection::Som => "Um toque de som a cada movimento.",
+        SettingsSection::Controle => "Os símbolos que aparecem nos seus atalhos.",
+    };
+    let mut cy = y + heading.line_height + s(14.0);
+    list.text(body, x, cy, &body.elide(description,w), theme.muted_text);
+    cy += body.line_height + s(36.0);
 
-    list.text(head_font, content_x, cy, section.title(), theme.accent);
-    cy += head_font.line_height + s(14.0);
-
-    match section {
-        SettingsSection::Fontes => {
-            list.text(
-                body_font,
-                content_x,
-                cy,
-                "Adicione fontes para descobrir novos jogos.",
-                theme.muted_text,
-            );
-            cy += body_font.line_height + s(16.0);
-
-            if ui.sources.is_empty() {
-                list.bordered(
-                    content_x,
-                    cy,
-                    content_w,
-                    s(56.0),
-                    alpha(theme.foreground, 0.04),
-                    TRANSPARENT,
-                    0.0,
-                    theme.corner_radius,
-                );
-                list.text_centered_y(
-                    body_font,
-                    content_x + s(16.0),
-                    cy,
-                    s(56.0),
-                    "Nenhuma fonte cadastrada ainda.",
-                    theme.muted_text,
-                );
-                cy += s(64.0);
-            } else {
-                for row in ui.sources.iter().take(5) {
-                    list.bordered(
-                        content_x,
-                        cy,
-                        content_w,
-                        s(54.0),
-                        alpha(theme.foreground, 0.05),
-                        TRANSPARENT,
-                        0.0,
-                        theme.corner_radius,
-                    );
-                    let nome = if row.name.is_empty() {
-                        &row.url
-                    } else {
-                        &row.name
-                    };
-                    list.text(
-                        body_font,
-                        content_x + s(14.0),
-                        cy + s(8.0),
-                        &body_font.elide(nome, content_w - s(28.0)),
-                        theme.bright_foreground,
-                    );
-                    list.text(
-                        micro_font,
-                        content_x + s(14.0),
-                        cy + s(8.0) + body_font.line_height,
-                        &format!("{} titulos", row.titles),
-                        theme.muted_text,
-                    );
-                    cy += s(62.0);
-                }
-            }
-
-            settings_actions(
-                list,
-                theme,
-                atlas,
-                fonts,
-                content_x,
-                cy + s(8.0),
-                &["A  ADICIONAR FONTE", "X  ATUALIZAR TUDO"],
-                ui.settings_action,
-            );
-        }
-
-        SettingsSection::Debrid => {
-            list.text(
-                body_font,
-                content_x,
-                cy,
-                "Conecte sua conta para baixar com o Real-Debrid.",
-                theme.muted_text,
-            );
-            cy += body_font.line_height + s(18.0);
-
-            /* O ESTADO DA CONTA EM PRIMEIRO LUGAR e em tamanho grande: é a única
-             * pergunta que a pessoa tem ao abrir esta seção, e ela não deve
-             * precisar interpretar um botão para responder. */
-            let ligada = ui.debrid_ok;
-            list.bordered(
-                content_x,
-                cy,
-                content_w,
-                s(76.0),
-                alpha(
-                    if ligada { theme.accent } else { theme.foreground },
-                    0.08,
-                ),
-                alpha(theme.accent, if ligada { 0.5 } else { 0.0 }),
-                1.0,
-                theme.corner_radius,
-            );
-            list.text(
-                micro_font,
-                content_x + s(16.0),
-                cy + s(12.0),
-                "CONTA",
-                theme.muted_text,
-            );
-            let estado = if !ligada {
-                "nenhuma chave guardada"
-            } else if ui.download_conta.is_empty() {
-                "ligada"
-            } else {
-                &ui.download_conta
-            };
-            list.text(
-                value_font,
-                content_x + s(16.0),
-                cy + s(12.0) + micro_font.line_height + s(2.0),
-                estado,
-                if ligada {
-                    theme.bright_foreground
-                } else {
-                    theme.muted_text
-                },
-            );
-            cy += s(90.0);
-
-            /* O CÓDIGO DO ACOPLAMENTO, quando existe. Ele é o caminho SEM
-             * teclado: a pessoa digita seis letras no telefone e a conta liga
-             * sozinha. Aparecer grande é o ponto — ela vai ler isto de dois
-             * metros de distância e digitar noutro aparelho. */
-            if !ui.device_code.is_empty() {
-                list.text(
-                    micro_font,
-                    content_x,
-                    cy,
-                    "ABRA real-debrid.com/device NO CELULAR E DIGITE",
-                    theme.muted_text,
-                );
-                cy += micro_font.line_height + s(6.0);
-                list.text(title_font, content_x, cy, &ui.device_code, theme.accent);
-                cy += title_font.line_height + s(16.0);
-            }
-
-            settings_actions(
-                list,
-                theme,
-                atlas,
-                fonts,
-                content_x,
-                cy + s(6.0),
-                &["A  LIGAR PELO CELULAR", "X  DIGITAR A CHAVE"],
-                ui.settings_action,
-            );
-        }
-
-        SettingsSection::Downloads => {
-            list.text(
-                body_font,
-                content_x,
-                cy,
-                "Onde os arquivos baixados sao gravados.",
-                theme.muted_text,
-            );
-            cy += body_font.line_height + s(18.0);
-
-            list.bordered(
-                content_x,
-                cy,
-                content_w,
-                s(64.0),
-                alpha(theme.foreground, 0.06),
-                TRANSPARENT,
-                0.0,
-                theme.corner_radius,
-            );
-            list.text(
-                micro_font,
-                content_x + s(16.0),
-                cy + s(10.0),
-                "PASTA",
-                theme.muted_text,
-            );
-            list.text(
-                body_font,
-                content_x + s(16.0),
-                cy + s(10.0) + micro_font.line_height,
-                &body_font.elide(&ui.download_pasta, content_w - s(32.0)),
-                theme.bright_foreground,
-            );
-            cy += s(78.0);
-
-            if !ui.download_livre.is_empty() {
-                list.text(
-                    micro_font,
-                    content_x,
-                    cy,
-                    &format!("livre: {}", ui.download_livre),
-                    alpha(theme.foreground, 0.5),
-                );
-                cy += micro_font.line_height + s(10.0);
-            }
-
-            settings_actions(
-                list,
-                theme,
-                atlas,
-                fonts,
-                content_x,
-                cy + s(6.0),
-                &["A  TROCAR A PASTA"],
-                ui.settings_action,
-            );
-        }
-
-        SettingsSection::Som => {
-            list.text(
-                body_font,
-                content_x,
-                cy,
-                "Sons ao navegar e confirmar com o controle.",
-                theme.muted_text,
-            );
-            cy += body_font.line_height + s(18.0);
-
-            settings_actions(
-                list,
-                theme,
-                atlas,
-                fonts,
-                content_x,
-                cy,
-                &[if ui.sound_on {
-                    "A  SOM: LIGADO"
-                } else {
-                    "A  SOM: DESLIGADO"
-                }],
-                ui.settings_action,
-            );
+    let (eyebrow, value): (&str, String) = match section {
+        SettingsSection::Fontes => ("FONTES DE JOGOS", if ui.sources.is_empty() {
+            "Nenhuma fonte adicionada".into()
+        } else { format!("{} fontes · {} jogos", ui.sources.len(), ui.sources.iter().map(|v|v.titles).sum::<usize>()) }),
+        SettingsSection::Debrid => ("REAL-DEBRID", if !ui.device_code.is_empty() {
+            format!("Seu código: {}",ui.device_code)
+        } else if ui.debrid_ok { "Chave salva".into() } else { "Conta não conectada".into() }),
+        SettingsSection::Downloads => ("LOCAL DOS DOWNLOADS", if ui.download_pasta.is_empty() { "Pasta padrão".into() } else { ui.download_pasta.clone() }),
+        SettingsSection::Som => ("SONS DA INTERFACE", if ui.sound_on { "Ativados".into() } else { "Desativados".into() }),
+        SettingsSection::Controle => ("BOTÕES DO CONTROLE", ui.controller_icons.label().into()),
+    };
+    list.rect(x, cy, w, 1.0, alpha(theme.foreground,0.12),0.0);
+    list.tracked_text(label,x,cy+s(20.0),eyebrow,theme.muted_text,1.2);
+    list.text(body,x,cy+s(20.0)+label.line_height+s(6.0),&body.elide(&value,w),theme.foreground);
+    cy += s(96.0);
+    if !ui.device_code.is_empty() && section == SettingsSection::Debrid {
+        list.text(label,x,cy,"Abra real-debrid.com/device no celular",theme.accent);
+        cy += label.line_height + s(12.0);
+    }
+    let actions: &[&str] = match section {
+        SettingsSection::Fontes => &["Adicionar fonte", "Atualizar fontes"],
+        SettingsSection::Debrid => &["Conectar pelo celular", "Usar chave de API"],
+        SettingsSection::Downloads => &["Alterar pasta"],
+        SettingsSection::Som => if ui.sound_on { &["Desativar sons"] } else { &["Ativar sons"] },
+        SettingsSection::Controle => &["Detectar automaticamente", "Usar botões Xbox", "Usar botões PlayStation"],
+    };
+    let action_w = w.min(s(680.0));
+    for (index, text) in actions.iter().enumerate() {
+        let focused = index == ui.settings_action;
+        let ay = cy + index as f32 * s(76.0);
+        let ah = s(64.0);
+        list.bordered(x,ay,action_w,ah,
+            if focused {theme.foreground} else {alpha(theme.lighter_background,0.8)},
+            if focused {theme.bright_foreground} else {alpha(theme.foreground,0.16)},
+            if focused {2.0} else {1.0},s(12.0));
+        let color = if focused {theme.dark_background} else {theme.foreground};
+        list.text_centered_y(body,x+s(24.0),ay,ah,text,color);
+        if focused || (index == 1 && section != SettingsSection::Controle) {
+            let key = if focused {Button::Accept} else {Button::Alternate};
+            let k = s(28.0);
+            let kx = x + action_w - s(48.0);
+            if ui.controller_art { list.controller_icon(ui,key,kx,ay+(ah-k)*0.5,k,color); }
+            else { list.text_centered_y(label,kx,ay,ah,key.fallback(ui.controller_icons.resolve(ui.controller)),color); }
         }
     }
-
-    /* A LEGENDA DOS BOTÕES no pé, e ela não é enfeite: numa tela onde o
-     * direcional muda de seção e o `A` age dentro dela, quem não vê isso escrito
-     * fica apertando para descobrir. */
-    let legenda = "cima/baixo troca de secao  ·  esquerda/direita escolhe a acao  ·  B volta";
-    list.text(
-        micro_font,
-        side,
-        height - m::PAGE_BOTTOM - micro_font.line_height * 2.0 - s(6.0),
-        legenda,
-        theme.muted_text,
-    );
-
-    // A faixa de estado fica no pé, fora das seções: ela fala do programa, não
-    // do assunto que está aberto.
-    if !ui.catalogue_status.is_empty() {
-        list.text(
-            micro_font,
-            side,
-            height - m::PAGE_BOTTOM - micro_font.line_height,
-            &micro_font.elide(&ui.catalogue_status, width - side * 2.0),
-            if ui.catalogue_working {
-                theme.accent
-            } else {
-                theme.muted_text
-            },
-        );
-    }
-}
-
-/// Desenha a fileira de ações de uma seção, com a que está em foco marcada.
-///
-/// UMA FUNÇÃO SÓ PARA AS QUATRO SEÇÕES: elas têm de uma a duas ações cada, e
-/// desenhar cada fileira à mão faria quatro lugares para o mesmo defeito de
-/// espaçamento aparecer.
-#[allow(clippy::too_many_arguments)]
-fn settings_actions(
-    list: &mut QuadList,
-    theme: &Theme,
-    atlas: &Atlas,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    labels: &[&str],
-    focused: usize,
-) {
-    let center = y + m::BUTTON_H_COMPACT * 0.5;
-    let mut at = x;
-    for (index, label) in labels.iter().enumerate() {
-        at += chip(
-            list,
-            theme,
-            atlas,
-            fonts,
-            at,
-            center,
-            label,
-            false,
-            index == focused,
-            index == 0,
-        ) + m::ORGANIZE_GAP;
+    let bottom = height - s(42.0);
+    list.prompt(label,ui,side,bottom,"[B] Voltar     [DPAD] Categorias / ações",theme.muted_text);
+    let state = if !ui.catalogue_status.is_empty() { &ui.catalogue_status } else { &ui.download_status };
+    if !state.is_empty() {
+        list.text(label,x,bottom-label.line_height-s(18.0),&label.elide(state,w),theme.accent);
     }
 }
 
@@ -2019,13 +1798,15 @@ fn header(
     list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
     ui: &UiState, width: f32, side: f32,
 ) {
-    let center = m::PAGE_TOP + m::SEARCH_H * 0.5;
-    let icon = m::BRAND_ICON;
-    list.rect(side, center - icon * 0.5, icon, icon, theme.accent, 16.0);
+    let scale = fonts.spacing_scale;
+    let center = (m::PAGE_TOP + m::SEARCH_H * 0.5) * scale;
+    let icon = m::BRAND_ICON * scale;
     let mark = atlas.font(fonts.brand);
-    list.text_centered_y(mark, side + (icon - mark.measure("V")) * 0.5,
-        center - icon * 0.5, icon, "V", theme.dark_background);
-    let brand_x = side + icon + 18.0;
+    if ui.console_art {
+        list.push(Quad { rect:[side,center-icon*0.5,icon,icon], fill:[1.0;4],
+            params:[12.0,0.0,8.0,0.0], uv:[0.0,0.0,1.0,1.0], ..Default::default() });
+    }
+    let brand_x = side + icon + 18.0 * scale;
     list.tracked_text(mark, brand_x, center - mark.line_height * 0.5,
         "vitrine", theme.bright_foreground, 0.2);
 
@@ -2033,36 +1814,72 @@ fn header(
     // nem invade a marca, inclusive em 720p e com uma gamertag longa.
     let font = atlas.font(fonts.chip_bold);
     let downloads_label = downloads_text(ui);
-    let downloads_w = chip_width(font, "Downloads 99", true);
-    let settings_w = chip_width(font, "Ajustes", true);
-    let account_w = (width * 0.19).clamp(180.0, 330.0);
-    let gap = 14.0;
+    let symbol_space = if ui.console_art { 38.0 * scale } else { 0.0 };
+    let downloads_w = chip_width(font, "Downloads 99", true, scale) + symbol_space;
+    let settings_w = chip_width(font, "Ajustes", true, scale) + symbol_space;
+    let account_w = (width * 0.19).clamp(180.0 * scale, 330.0 * scale);
+    let gap = 14.0 * scale;
     let mut x = width - side - downloads_w - settings_w - account_w - gap * 2.0;
-    x += chip_min(list, theme, atlas, fonts, x, center, &downloads_label,
+    x += console_chip(list, theme, atlas, fonts, ui, 2, x, center, &downloads_label,
         downloads_w, ui.screen == Screen::Downloads,
-        ui.focus == Focus::Header(H_DOWNLOADS), false) + gap;
-    x += chip_min(list, theme, atlas, fonts, x, center, "Ajustes",
+        ui.focus == Focus::Header(H_DOWNLOADS)) + gap;
+    x += console_chip(list, theme, atlas, fonts, ui, 5, x, center, "Ajustes",
         settings_w, ui.screen == Screen::Settings,
-        ui.focus == Focus::Header(H_SETTINGS), false) + gap;
-    let account = font.elide(&account_text(ui), account_w - 44.0);
-    chip_min(list, theme, atlas, fonts, x, center, &account, account_w,
-        ui.gamertag.is_some(), ui.focus == Focus::Header(H_CONTA), false);
+        ui.focus == Focus::Header(H_SETTINGS)) + gap;
+    if let Some(tag) = ui.gamertag.as_deref() {
+        let focused = ui.focus == Focus::Header(H_CONTA);
+        chip_min(list, theme, atlas, fonts, x, center, "", account_w, false, focused, false);
+        let photo = 44.0 * scale;
+        if ui.avatar >= 0 { list.icon(x+7.0*scale, center-photo*0.5, photo, photo, ui.avatar as u32, photo*0.5); }
+        else if ui.console_art { list.console_image(x+7.0*scale, center-24.0*scale, 36.0*scale, 48.0*scale, Some(6),0.8); }
+        let name = atlas.font(fonts.micro_bold);
+        let score = atlas.font(fonts.micro);
+        let color = if focused {theme.dark_background} else {theme.foreground};
+        let left = x + photo + 17.0 * scale;
+        let available = account_w - photo - 28.0 * scale;
+        let factor = (44.0 * scale / (name.line_height + score.line_height)).min(1.0);
+        list.text_scaled(name, left, center-22.0*scale, &name.elide(tag, available/factor), color, factor);
+        let value = if ui.gamerscore.is_empty() { "Gamerscore: —".into() } else { format!("{} G",ui.gamerscore) };
+        list.text_scaled(score, left, center-22.0*scale+name.line_height*factor,
+            &score.elide(&value,available/factor), color, factor);
+    } else {
+        let account = font.elide(&account_text(ui), account_w - 44.0 * scale - symbol_space);
+        console_chip(list, theme, atlas, fonts, ui, 6, x, center, &account, account_w,
+            false, ui.focus == Focus::Header(H_CONTA));
+    }
 
-    let row_y = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP;
+    let row_y = (m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP) * scale;
     if ui.screen == Screen::Library || matches!(ui.focus, Focus::Header(0..=3)) {
-        let center = row_y + m::BUTTON_H_COMPACT * 0.5;
+        let center = row_y + m::BUTTON_H_COMPACT * scale * 0.5;
         let mut x = side;
         for (i, mode) in Mode::ALL.iter().enumerate() {
             x += chip(list, theme, atlas, fonts, x, center, mode.label(),
                 ui.mode == *mode,
-                ui.focus == Focus::Header(i) || ui.focus == Focus::Modes(i), false) + 10.0;
+                ui.focus == Focus::Header(i) || ui.focus == Focus::Modes(i), false) + 10.0 * scale;
         }
         let search_w = (width - side - x - 24.0).min(width * 0.30).max(120.0);
         search_box(list, theme, atlas, fonts, width - side - search_w,
             center, search_w, ui);
     }
-    list.rect(side, m::PAGE_TOP + m::SEARCH_H + 10.0,
+    list.rect(side, (m::PAGE_TOP + m::SEARCH_H + 10.0) * scale,
         width - side * 2.0, 1.0, alpha(theme.foreground, 0.08), 0.0);
+}
+
+/// A mesma geometria interativa, com arte decorativa separada do texto.
+#[allow(clippy::too_many_arguments)]
+fn console_chip(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
+    ui: &UiState, symbol: u32, x: f32, center: f32, label: &str,
+    width: f32, active: bool, focused: bool) -> f32 {
+    if !ui.console_art {
+        return chip_min(list, theme, atlas, fonts, x, center, label, width, active, focused, false);
+    }
+    chip_min(list, theme, atlas, fonts, x, center, "", width, active, focused, false);
+    let scale = fonts.spacing_scale;
+    list.console_image(x + 8.0*scale, center - 24.0*scale, 36.0*scale, 48.0*scale, Some(symbol), 0.9);
+    let font = atlas.font(fonts.chip_bold);
+    list.text_centered_y(font, x + 48.0*scale, center - m::BUTTON_H_COMPACT * scale * 0.5,
+        m::BUTTON_H_COMPACT * scale, label, if focused {theme.dark_background} else {theme.foreground});
+    width
 }
 
 /// O rótulo do botão da conta.
@@ -2126,7 +1943,8 @@ fn search_box(
     ui: &UiState,
 ) {
     let focused = ui.focus == Focus::Search || ui.focus == Focus::Header(3);
-    let h = m::SEARCH_H;
+    let scale = fonts.spacing_scale;
+    let h = m::SEARCH_H * scale;
     let y = center - h * 0.5;
 
     list.bordered(
@@ -2147,7 +1965,7 @@ fn search_box(
     let glyph_font = atlas.font(fonts.brand);
     list.text_centered_y(
         glyph_font,
-        x + m::SEARCH_ICON_X,
+        x + m::SEARCH_ICON_X * scale,
         y,
         h,
         "\u{2315}",
@@ -2160,13 +1978,15 @@ fn search_box(
     } else {
         (ui.query.as_str(), theme.foreground)
     };
-    let shown = font.elide(text, (w - m::SEARCH_TEXT_X - 20.0).max(0.0));
-    list.text_centered_y(font, x + m::SEARCH_TEXT_X, y, h, &shown, color);
+    let text_x = (m::SEARCH_TEXT_X * scale)
+        .max(m::SEARCH_ICON_X * scale + glyph_font.measure("\u{2315}") + 10.0 * scale);
+    let shown = font.elide(text, (w - text_x - 20.0 * scale).max(0.0));
+    list.text_centered_y(font, x + text_x, y, h, &shown, color);
 
     // Cursor: só aparece com o campo em foco, e não pisca. Piscar exigiria um
     // relógio no laço de desenho e obrigaria a redesenhar sem nada ter mudado.
     if focused {
-        let caret = (x + m::SEARCH_TEXT_X + font.measure(&ui.query) + 1.0).min(x + w - 12.0);
+        let caret = (x + text_x + font.measure(&ui.query) + 1.0).min(x + w - 12.0);
         list.rect(caret, y + 10.0, 1.0, h - 20.0, theme.accent, 0.0);
     }
 }
@@ -2175,7 +1995,7 @@ fn search_box(
 /* Botões                                                             */
 /* ------------------------------------------------------------------ */
 
-fn chip_width(font: &Font, text: &str, compact: bool) -> f32 {
+fn chip_width(font: &Font, text: &str, compact: bool, scale: f32) -> f32 {
     let minimum = if compact {
         m::BUTTON_MIN_W_COMPACT
     } else {
@@ -2186,7 +2006,7 @@ fn chip_width(font: &Font, text: &str, compact: bool) -> f32 {
     } else {
         m::BUTTON_EXTRA
     };
-    minimum.max(font.measure(text) + extra)
+    (minimum * scale).max(font.measure(text) + extra * scale)
 }
 
 /// Um `GlassButton` compacto. Devolve a largura, para o chamador seguir.
@@ -2235,8 +2055,8 @@ fn chip_min(
     primary: bool,
 ) -> f32 {
     let font = atlas.font(fonts.chip_bold);
-    let w = chip_width(font, text, true).max(min_w);
-    let h = m::BUTTON_H_COMPACT;
+    let w = chip_width(font, text, true, fonts.spacing_scale).max(min_w);
+    let h = m::BUTTON_H_COMPACT * fonts.spacing_scale;
     let y = center - h * 0.5;
 
     let fill = if focused { theme.accent }
@@ -2275,14 +2095,15 @@ fn source_row(
     list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
     ui: &UiState, _library: &Library, visible: &[u32], width: f32, side: f32,
 ) {
-    let y = m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP
-        + m::BUTTON_H_COMPACT + m::SECTION_GAP;
-    let h = m::BUTTON_H_COMPACT;
+    let scale = fonts.spacing_scale;
+    let y = (m::PAGE_TOP + m::SEARCH_H + m::SECTION_GAP
+        + m::BUTTON_H_COMPACT + m::SECTION_GAP) * scale;
+    let h = m::BUTTON_H_COMPACT * scale;
     let mut x = side;
     for (i, (label, _)) in SOURCES.iter().enumerate() {
         x += chip(list, theme, atlas, fonts, x, y + h * 0.5, label,
             ui.source_filter == i, ui.focus == Focus::Sources(i), false)
-            + m::SOURCE_CHIP_GAP;
+            + m::SOURCE_CHIP_GAP * scale;
     }
     let font = atlas.font(fonts.tiny);
     let count = format!("{} jogos", visible.len());
@@ -2293,13 +2114,14 @@ fn source_row(
 fn library_footer(list: &mut QuadList, theme: &Theme, atlas: &Atlas,
     fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
     let side = m::page_side(width);
-    let y = height - 62.0;
-    list.rect(0.0, y - 10.0, width, 72.0, theme.dark_background, 0.0);
+    let scale = fonts.spacing_scale;
+    let y = height - 62.0 * scale;
+    list.rect(0.0, y - 10.0 * scale, width, 72.0 * scale, theme.dark_background, 0.0);
     let font = atlas.font(fonts.micro);
-    let hints = "A  Abrir    X  Favoritar    Y  Buscar    LB / RB  Fontes    MENU  Ajustes";
-    list.text_centered_y(font, side, y, 48.0, hints, theme.muted_text);
+    let hints = "[A] Abrir   [X] Favoritar   [Y] Buscar   [LB] [RB] Fontes   [MENU] Ajustes";
+    let hints_w = list.prompt(font, ui, side, y+(48.0*scale-font.line_height)*0.5, hints, theme.muted_text);
     if !ui.status.is_empty() {
-        let available = width - side * 2.0 - font.measure(hints) - 40.0;
+        let available = width - side * 2.0 - hints_w - 40.0;
         if available > 80.0 {
             let status = font.elide(&ui.status, available);
             list.text_centered_y(font, width - side - font.measure(&status), y,
@@ -2694,6 +2516,7 @@ fn empty_state(
     atlas: &Atlas,
     fonts: &Fonts,
     grid: &Grid,
+    ui: &UiState,
 ) {
     let cx = grid.x + grid.width * 0.5;
     let mark = atlas.font(fonts.empty_mark);
@@ -2707,7 +2530,7 @@ fn empty_state(
     list.text(mark, cx - mark.measure(glyph) * 0.5, y, glyph, theme.accent);
     y += mark.line_height + 12.0;
 
-    let heading = "No games found";
+    let heading = "Nenhum jogo encontrado";
     list.text(
         title,
         cx - title.measure(heading) * 0.5,
@@ -2717,7 +2540,11 @@ fn empty_state(
     );
     y += title.line_height + 12.0;
 
-    let message = "Tente outra busca ou conecte sua conta Xbox.";
+    let message = if ui.source_filter == 3 {
+        "Adicione suas fontes em Ajustes para explorar o catálogo."
+    } else {
+        "Somente jogos instalados neste PC aparecem na biblioteca."
+    };
     list.text(
         body,
         cx - body.measure(message) * 0.5,
@@ -2826,6 +2653,7 @@ pub fn keyboard(
     atlas: &Atlas,
     fonts: &Fonts,
     theme: &Theme,
+    ui: &UiState,
     board: &Keyboard,
     text: &str,
     width: f32,
@@ -2852,6 +2680,17 @@ pub fn keyboard(
     // pessoa está conferindo, não o teclado.
     let field_h = s(72.0);
     let field_y = top - field_h - s(40.0);
+    // Superfície opaca: a categoria atrás não compete com o campo em edição.
+    list.bordered(left - s(28.0), field_y - s(76.0), board_w + s(56.0),
+        board_h + field_h + s(190.0), theme.dark_background,
+        alpha(theme.foreground, 0.12), 1.0, s(22.0));
+    let heading = match board.target {
+        Typing::Search => "Buscar jogos",
+        Typing::SourceUrl => "Adicionar fonte",
+        Typing::DebridToken => "Chave do Real-Debrid",
+        Typing::DownloadFolder => "Pasta dos downloads",
+    };
+    list.text(atlas.font(fonts.brand), left, field_y - s(56.0), heading, theme.bright_foreground);
     list.bordered(
         left,
         field_y,
@@ -2887,7 +2726,7 @@ pub fn keyboard(
         field_h,
         &shown,
         if text.is_empty() {
-            alpha(theme.foreground, 0.35)
+            theme.muted_text
         } else {
             theme.bright_foreground
         },
@@ -2933,10 +2772,10 @@ pub fn keyboard(
      * dizer qual botão apaga é um teclado onde a pessoa fica presa no primeiro
      * erro de digitação. */
     let hint = atlas.font(fonts.micro);
-    let legend = "A digita  ·  X apaga  ·  Y maiuscula  ·  LB espaco  ·  MENU confirma  ·  B cancela";
-    list.text(
-        hint,
-        (width - hint.measure(legend)) * 0.5,
+    let legend = "[A] Digitar   [X] Apagar   [Y] Maiúsculas   [LB] Espaço   [MENU] Confirmar   [B] Cancelar";
+    list.prompt(
+        hint, ui,
+        left,
         top + board_h + s(28.0),
         legend,
         theme.muted_text,

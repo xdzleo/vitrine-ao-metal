@@ -107,6 +107,16 @@ pub struct Library {
 pub const SEM_DOWNLOAD: u8 = 255;
 
 impl Library {
+    /// Copia um registro preservando favoritos, alvos e estado local.
+    /// Usado somente ao atualizar a biblioteca, nunca por quadro.
+    pub fn copy_entry(&self, i: usize, out: &mut Library) {
+        let n = out.push(self.title(i), self.source[i], self.minutes[i], self.title_id[i]);
+        out.favorite[n] = self.favorite[i];
+        out.completion[n] = self.completion[i];
+        out.unlocked[n] = self.unlocked[i]; out.total[n] = self.total[i];
+        out.cover[n] = self.cover[i]; out.baixando[n] = self.baixando[i];
+        out.set_cover_key(n, self.cover_key(i)); out.set_target(n, self.target(i));
+    }
     pub fn len(&self) -> usize {
         self.title_span.len()
     }
@@ -206,8 +216,8 @@ impl Library {
                 };
                 let by_text = needle.is_empty()
                     || self.title(i).to_ascii_lowercase().contains(&needle);
-                // `None` quer dizer "todas as fontes", que é a aba padrão.
-                let by_source = source.is_none_or(|wanted| self.source[i] == wanted);
+                // A biblioteca reúne instalações; o catálogo só entra na sua aba.
+                let by_source = source.map_or(self.source[i] != Source::Catalogue, |wanted| self.source[i] == wanted);
                 by_mode && by_text && by_source
             })
             .collect()

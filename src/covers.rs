@@ -250,11 +250,11 @@ where
     let mut done = 0usize;
 
     for chunk in pending.chunks(BATCH) {
-        let mut downloads = Vec::with_capacity(chunk.len());
+        let mut downloads = tokio::task::JoinSet::new();
         for url in chunk {
             let client = client.clone();
             let url = (*url).clone();
-            downloads.push(async move {
+            downloads.spawn(async move {
                 let response = client.get(&url).send().await.ok()?;
                 if !response.status().is_success() {
                     return None;
@@ -264,8 +264,8 @@ where
         }
 
         let mut sources: Vec<(String, Vec<u8>)> = Vec::with_capacity(chunk.len());
-        for download in downloads {
-            if let Some(pair) = download.await {
+        while let Some(download) = downloads.join_next().await {
+            if let Ok(Some(pair)) = download {
                 sources.push(pair);
             }
         }

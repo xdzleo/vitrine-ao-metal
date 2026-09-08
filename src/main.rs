@@ -20,12 +20,18 @@ mod arena;
 mod bc7;
 mod cover_array;
 mod covers;
+mod console_art;
+mod controller_glyphs;
+mod steam_art;
 mod debrid;
 mod download;
 mod dstorage;
 mod launch;
 mod input;
 mod installed;
+mod installed_package;
+#[cfg(test)]
+mod scroll_regression_tests;
 mod layout;
 mod library;
 mod presence;
@@ -155,7 +161,7 @@ thread_local! {
 }
 
 const SHADER: &str = r#"
-cbuffer Frame : register(b0) { float2 viewport; float2 unused; };
+cbuffer Frame : register(b0) { float2 viewport; float2 grid_clip_y; };
 
 Texture2D<float> atlas : register(t0);
 // As capas vivem num vetor de texturas em vez de num atlas: cada uma ocupa uma
@@ -166,6 +172,10 @@ Texture2DArray<float4> covers : register(t1);
 // 128 contra 512 por 768. Enfiá-los no vetor das capas gastaria vinte e quatro
 // vezes a memória para desenhar a mesma coisa.
 Texture2DArray<float4> icons : register(t2);
+Texture2DArray<float4> ambiance : register(t3);
+Texture2DArray<float4> symbols : register(t4);
+Texture2DArray<float4> brand : register(t5);
+Texture2DArray<float4> controller_glyphs : register(t6);
 SamplerState atlas_sampler : register(s0);
 
 struct VSIn {
@@ -186,6 +196,7 @@ struct VSOut {
     float2 half_size : HALFSIZE;
     float2 uv : TEXCOORD0;
     float2 t : T;
+    float2 clip_y : SV_ClipDistance0;
 };
 
 VSOut vs(VSIn input) {
@@ -203,6 +214,11 @@ VSOut vs(VSIn input) {
     o.fill = input.fill;
     o.border = input.border;
     o.params = input.params;
+    // Clipping de primitivas antes de sombrear. Não distorce as UVs nem
+    // exige máscara, textura extra ou uma chamada de desenho por região.
+    bool in_grid = input.params.z >= 16.0;
+    o.params.z -= in_grid ? 16.0 : 0.0;
+    o.clip_y = in_grid ? float2(px.y - grid_clip_y.x, grid_clip_y.y - px.y) : float2(1.0, 1.0);
     o.half_size = input.rect.zw * 0.5;
     o.local = (c - 0.5) * input.rect.zw;
     o.uv = lerp(input.uv.xy, input.uv.zw, c);
@@ -220,6 +236,11 @@ float sd_round_box(float2 p, float2 b, float r) {
 
 float4 ps(VSOut i) : SV_TARGET {
     float mode = i.params.z;
+    if (mode > 8.5 && mode < 9.5) {
+        // Imported colored PNGs, premultiplied offline. Theme RGB must never
+        // recolor the controller artwork; only the prompt opacity applies.
+        return controller_glyphs.Sample(atlas_sampler, float3(i.uv,0)) * i.fill.a;
+    }
 
     // Glifo: a cobertura vem do atlas, a cor vem do preenchimento.
     if (mode > 0.5 && mode < 1.5) {
@@ -236,6 +257,17 @@ float4 ps(VSOut i) : SV_TARGET {
     // borda da arte apareceria quadrada por baixo do cartão redondo.
     // O ícone vem ANTES da capa na comparação, porque o teste da capa é "maior
     // que 3,5" e pegaria o ícone junto se viesse primeiro.
+    if (i.params.z > 5.5) {
+        float a = saturate(0.5 - d) * i.fill.a;
+        float3 art;
+        if (i.params.z > 7.5) { art = brand.Sample(atlas_sampler,float3(i.t,0)).rgb; }
+        else if (i.params.z > 6.5) {
+            art = symbols.Sample(atlas_sampler, float3(i.uv, 0)).rgb;
+            float2 edge = min(i.t, 1.0 - i.t);
+            a *= smoothstep(0.0, 0.14, min(edge.x, edge.y));
+        } else { art = ambiance.Sample(atlas_sampler, float3(i.t, 0)).rgb; }
+        return float4(art * a, a);
+    }
     if (i.params.z > 4.5) {
         float coverage = saturate(0.5 - d);
         float3 art = icons.Sample(atlas_sampler, float3(i.t, i.params.w)).rgb;
@@ -279,7 +311,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             PostQuitMessage(0);
             LRESULT(0)
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
+        // Alt+F4 e outras teclas de sistema ficam com DefWindowProcW.
+        WM_KEYDOWN => {
             PENDING.with(|pending| {
                 let mut p = pending.borrow_mut();
                 match VIRTUAL_KEY(w.0 as u16) {
@@ -662,6 +695,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut open_settings = false;
     let mut preview_size: Option<(i32, i32)> = None;
     let mut open_detail = false;
+    let mut preview_game: Option<u32> = None;
     let mut open_downloads = false;
     /* Quantas tarefas sinteticas encher a tela de downloads. Zero e o normal. */
     let mut fila_falsa = 0usize;
@@ -697,11 +731,23 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut dstorage_submit_threads: u32 = 0;
     let mut scroll_seconds = 0u64;
     let mut library_size = PLACEHOLDER_GAMES;
+    let mut sample_library = false;
+    let mut repro_scroll = false;
+    let mut preview_controller = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--controller-icons" => preview_controller = args.next().map(|v| controller_glyphs::Preference::parse(&v)),
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--shot" => shot = args.next(),
+            "--prepare-console-art" => {
+                let path = args.next().unwrap_or_else(|| "assets/console".into());
+                if let Err(error) = console_art::prepare(std::path::Path::new(&path)) {
+                    eprintln!("arte do console: {error}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             "--ui-size" => {
                 preview_size = args.next().and_then(|v| {
                     let (w, h) = v.split_once('x')?;
@@ -778,11 +824,13 @@ unsafe fn run() -> windows::core::Result<()> {
                 return Ok(());
             }
             "--detail" => open_detail = true,
+            "--preview-game" => { preview_game = args.next().and_then(|v|v.parse().ok()); open_detail = true; }
             "--tab" => open_tab = args.next(),
             "--teclado" => open_keyboard = true,
             "--foco-cabecalho" => header_focus = args.next().and_then(|v| v.parse().ok()),
             "--secao" => secao_config = args.next().and_then(|v| v.parse().ok()),
             "--games" => {
+                sample_library = true;
                 // Tamanho da biblioteca de exemplo. Serve para provar que o
                 // custo por quadro nao acompanha o tamanho dela.
                 library_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(547);
@@ -793,6 +841,7 @@ unsafe fn run() -> windows::core::Result<()> {
                  * juntos dizem o que o programa custa. */
                 scroll_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
             }
+            "--repro-scroll" => repro_scroll = true,
             "--idle" => {
                 // Mede o peso EM REPOUSO, que e o estado em que um menu de
                 // console passa a maior parte da vida.
@@ -897,8 +946,9 @@ unsafe fn run() -> windows::core::Result<()> {
             other => eprintln!("argumento ignorado: {other}"),
         }
     }
+    repro_scroll &= shot.is_some();
     if shot.is_some() && frame_limit.is_none() {
-        frame_limit = Some(2);
+        frame_limit = Some(if repro_scroll { 120 } else { 2 });
     }
 
     let boot_entry = since_process_start_ms();
@@ -907,6 +957,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let (width, height) = preview_size.filter(|_| shot.is_some()).unwrap_or_else(||
         (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
+    println!("resolucao de renderizacao    {width} x {height} (pixels nativos)");
 
     /* ---------------- janela ---------------- */
     let instance = GetModuleHandleW(None)?;
@@ -919,6 +970,8 @@ unsafe fn run() -> windows::core::Result<()> {
         hInstance: instance.into(),
         lpszClassName: class_name,
         hCursor: LoadCursorW(None, IDC_ARROW)?,
+        hIcon: LoadIconW(instance, windows::core::PCWSTR(101usize as *const u16))?,
+        hIconSm: LoadIconW(instance, windows::core::PCWSTR(101usize as *const u16))?,
         ..Default::default()
     };
     RegisterClassExW(&wc);
@@ -1054,7 +1107,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 3,
+        NumDescriptors: 7,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -1168,7 +1221,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 3,
+        NumDescriptors: 7,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -1427,8 +1480,26 @@ unsafe fn run() -> windows::core::Result<()> {
         );
     }
 
-    let boot_device = since_process_start_ms();
+    let mut console_textures = Vec::with_capacity(4);
+    let mut console_ready = true;
+    let mut controller_art_ready = false;
+    let art_start = input::qpc();
+    for (offset, name, art_width, art_height) in [(3, "ambient", console_art::WIDTH, console_art::BACK_HEIGHT), (4, "symbols", console_art::WIDTH, console_art::SYMBOL_HEIGHT), (5,"brand",128,128), (6,"controllers",controller_glyphs::WIDTH,controller_glyphs::HEIGHT)] {
+        let cache = console_art::cache_sized(name, art_width, art_height);
+        let mut texture = cover_array::CoverArray::fixed(&device,
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * offset },
+            1, art_width, art_height)?;
+        let (count, _) = match storage.as_ref() {
+            Some(storage) => texture.preload_direct(&device, &queue, &cache, storage)?,
+            None => texture.preload_all(&device, &queue, &cache)?,
+        };
+        if name == "controllers" { controller_art_ready = count == 1; }
+        else { console_ready &= count == 1; }
+        console_textures.push(texture);
+    }
+    println!("arte do console             {} em {:.1} ms", if console_ready { "residente" } else { "sem pacote de arte" }, input::ticks_to_ms(input::qpc()-art_start));
 
+    let boot_device = since_process_start_ms();
     /* ---------------- estado ---------------- */
     let theme = Theme::omakade_dark();
 
@@ -1462,7 +1533,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let installed = installed::scan_com(Some(&pasta_download));
     let installed_ms = input::ticks_to_ms(input::qpc() - installed_start);
 
-    let mut lib = if installed.is_empty() {
+    let sample_library = sample_library && (shot.is_some() || scroll_seconds > 0);
+    let mut lib = if installed.is_empty() && sample_library {
         library::placeholder(library_size)
     } else {
         let mut lib = library::Library::default();
@@ -1498,7 +1570,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* A distribuicao circular so vale para a lista de exemplo. Com jogos
      * instalados de verdade cada cartao tem a capa DELE, pelo endereco, e
      * distribuir em circulo poria a arte de um jogo no cartao de outro. */
-    let mut assign_placeholder_covers = installed.is_empty();
+    let mut assign_placeholder_covers = installed.is_empty() && sample_library;
     /* A fila dos icones precisa de uma varredura. Comeca verdadeiro para a
      * primeira ficha aberta encontrar o que ja estiver em cache. */
     let mut icons_dirty = true;
@@ -1507,6 +1579,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut covers_dirty = true;
 
     let mut ui = UiState::default();
+    ui.console_art = console_ready;
+    ui.controller_art = controller_art_ready;
 
     /* O SOM DA NAVEGAÇÃO. `None` quando a máquina não tem saída de áudio, e
      * isso não é erro: o menu abre igual, calado.
@@ -1514,6 +1588,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * A PREFERÊNCIA É LIDA ANTES DE O SOM SUBIR, para quem desligou não ouvir
      * um clique antes de a escolha ser aplicada. */
     let preferences = settings::load();
+    ui.controller_icons = preferences.controller_icons;
+    if shot.is_some() { if let Some(preference) = preview_controller { ui.controller_icons = preference; } }
     let mut sound = sound::Sound::new();
     match sound.as_mut() {
         Some(engine) => {
@@ -1601,6 +1677,12 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.download_pasta = "D:\\Vitrine".into();
     }
     if open_detail {
+        if let Some(app) = preview_game.filter(|_| shot.is_some()) {
+            if let Some(at) = visible.iter().position(|&i|lib.title_id[i as usize] == app as u64) {
+                ui.selected = at;
+                ui.detail = at;
+            }
+        }
         ui.screen = layout::Screen::Detail;
 
         /* COM JOGO DE VERDADE NA GRADE, A FICHA PEDE AS CONQUISTAS DE VERDADE.
@@ -1609,7 +1691,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * e a ficha não tinha o que mostrar. Agora há: manter o exemplo por
          * cima do real faria esta bandeira conferir uma tela que ninguém vê. */
         if !installed.is_empty() {
-            let app_id = installed[0].app_id;
+            let app_id = visible.get(ui.detail).map(|&i|lib.title_id[i as usize] as u32).unwrap_or(installed[0].app_id);
             steam_service.send(steam_account::Command::List(app_id));
             ui.achievements_app = app_id;
             ui.status = "lendo as conquistas da Steam".into();
@@ -1623,7 +1705,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * arte de verdade — então o que aparece na tela é o caminho de
          * produção inteiro, e não um desenho parecido. */
         let icons = covers::Cache::icons();
-        for index in 0..(if installed.is_empty() { 24 } else { 0 }) {
+        for index in 0..(if installed.is_empty() && sample_library { 24 } else { 0 }) {
             let key = format!("exemplo://conquista/{index}");
             if icons.get(&key).is_some() {
                 ui.achievements.push(sample_achievement(index, key));
@@ -1785,6 +1867,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
         }
 
+        if steam_service.has_update(steam_version) { dirty = true; }
         if !dirty {
             dirty = wants_frame(
                 &events,
@@ -1795,7 +1878,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 &downloads,
                 downloads_version,
                 VISIVEL.with(std::cell::Cell::get),
-                cover_array.pending(),
+                cover_array.pending() + icon_array.pending(),
             );
         }
 
@@ -1862,10 +1945,11 @@ unsafe fn run() -> windows::core::Result<()> {
              * publicada a cada relatório e não produz mudança nenhuma na tela;
              * incluí-la mediria o tempo desde a leitura inicial da abertura,
              * que é tempo de partida disfarçado de latência. */
-            if !matches!(event.kind, input::Kind::Axis { .. }) {
+            if !matches!(event.kind, input::Kind::Axis { .. } | input::Kind::ControllerChanged(_)) {
                 oldest_event = Some(oldest_event.map_or(event.at, |at: u64| at.min(event.at)));
             }
             match event.kind {
+                input::Kind::ControllerChanged(family) => ui.controller = family,
                 input::Kind::Move(input::Direction::Up) => pending.up += 1,
                 input::Kind::Move(input::Direction::Down) => pending.down += 1,
                 input::Kind::Move(input::Direction::Left) => pending.left += 1,
@@ -1891,6 +1975,17 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        // Bancada reproduz os comandos pelo mesmo caminho do controle.
+        // A única confirmação abre a ficha; nenhum jogo é iniciado.
+        if repro_scroll {
+            match frame {
+                1 => pending.accept = true,
+                2 => pending.back = true,
+                3..=9 | 11 => pending.down += 1,
+                10 => pending.up += 1,
+                _ => {}
+            }
+        }
         if pending.quit {
             running = false;
         }
@@ -1959,7 +2054,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         unlocked_on: String::new(),
                         gamerscore: 0,
                         secret: false,
-                        icon_url: String::new(),
+                        icon_url: a.icon_url.clone(),
                         icon: -1,
                     })
                     .collect();
@@ -1967,6 +2062,10 @@ unsafe fn run() -> windows::core::Result<()> {
                  * em ordem alfabética do identificador interno, que não é
                  * ordem nenhuma para quem olha. */
                 ui.achievements.sort_by(|a, b| b.unlocked.cmp(&a.unlocked));
+                let urls: Vec<String> = ui.achievements.iter().filter(|a| !a.icon_url.is_empty())
+                    .map(|a| a.icon_url.clone()).collect();
+                icons_dirty = true;
+                if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
                 ui.steam_unlocked = answer
                     .achievements
                     .iter()
@@ -2301,9 +2400,9 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        if std::mem::take(&mut ui.wants_connect) || pending.connect {
+        if (std::mem::take(&mut ui.wants_connect) || pending.connect) && !ui.connecting {
             ui.connecting = true;
-            service.send(xbox::Command::Connect);
+            service.send(if ui.xbox_xuid.is_empty() { xbox::Command::Connect } else { xbox::Command::Refresh });
         }
 
         /* As configurações: abrir, fechar e as três ações sobre fontes.
@@ -2430,11 +2529,20 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.sound_on = engine.enabled();
                             settings::save(&settings::Settings {
                                 sound: ui.sound_on,
+                                controller_icons: ui.controller_icons,
                             });
                         } else {
                             ui.catalogue_status =
                                 "esta maquina nao tem saida de audio".into();
                         }
+                    }
+                    (layout::SettingsSection::Controle, action) => {
+                        ui.controller_icons = match action {
+                            1 => controller_glyphs::Preference::Xbox,
+                            2 => controller_glyphs::Preference::PlayStation,
+                            _ => controller_glyphs::Preference::Auto,
+                        };
+                        settings::save(&settings::Settings { sound: ui.sound_on, controller_icons: ui.controller_icons });
                     }
                 }
             }
@@ -2477,6 +2585,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * com fonte própria, e a aba de fonte separa os dois. Misturá-los sem
          * distinção faria "sua biblioteca" mentir. */
         if let Some(snapshot) = sources.poll(&mut sources_version) {
+            icons_dirty = true;
             ui.catalogue_status = snapshot.status.clone();
             ui.catalogue_working = snapshot.working;
 
@@ -2515,40 +2624,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 /* A chave da capa viaja junto. Sem ela, um título instalado
                  * perderia o vínculo com a arte dele toda vez que o catálogo
                  * mudasse, e a capa voltaria a ser degradê sem motivo. */
-                struct Kept {
-                    title: String,
-                    source: library::Source,
-                    minutes: u32,
-                    title_id: u64,
-                    unlocked: u16,
-                    total: u16,
-                    cover: i32,
-                    cover_key: String,
+                let mut updated = library::Library::default();
+                for i in 0..lib.len() {
+                    if lib.source[i] != library::Source::Catalogue { lib.copy_entry(i, &mut updated); }
                 }
-
-                let kept: Vec<Kept> = (0..lib.len())
-                    .filter(|&i| lib.source[i] != library::Source::Catalogue)
-                    .map(|i| Kept {
-                        title: lib.title(i).to_string(),
-                        source: lib.source[i],
-                        minutes: lib.minutes[i],
-                        title_id: lib.title_id[i],
-                        unlocked: lib.unlocked[i],
-                        total: lib.total[i],
-                        cover: lib.cover[i],
-                        cover_key: lib.cover_key(i).to_string(),
-                    })
-                    .collect();
-
-                lib.clear();
-                for game in kept {
-                    let index =
-                        lib.push(&game.title, game.source, game.minutes, game.title_id);
-                    lib.unlocked[index] = game.unlocked;
-                    lib.total[index] = game.total;
-                    lib.cover[index] = game.cover;
-                    lib.set_cover_key(index, &game.cover_key);
-                }
+                lib = updated;
                 /* O vetor de texturas precisa caber a biblioteca inteira antes
                  * de qualquer capa subir, senão a última fatia não teria lugar
                  * e o cartão dela ficaria com degradê para sempre. */
@@ -2656,6 +2736,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * vez que a pessoa mexer no filtro, que é quando ela já está
              * esperando a tela mudar. */
             for pronto in snapshot.prontos.iter().skip(prontos_vistos) {
+                if !installed::is_playable_local_target(&pronto.alvo) { continue; }
                 if let Some(i) = (0..lib.len())
                     .find(|&i| !lib.target(i).is_empty() && lib.target(i) == pronto.uri)
                 {
@@ -2674,6 +2755,8 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         if let Some(snapshot) = service.poll(&mut xbox_version) {
+            let same_account = ui.xbox_xuid == snapshot.xuid;
+            ui.xbox_xuid = snapshot.xuid.clone();
             ui.gamertag = snapshot.gamertag.clone();
             ui.connecting = snapshot.connecting;
             ui.status = snapshot.status.clone();
@@ -2687,13 +2770,14 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.avatar_url != snapshot.avatar_url {
                 ui.avatar_url = snapshot.avatar_url.clone();
                 ui.avatar = -1;
-                if !ui.avatar_url.is_empty() {
-                    sources.send(sources::Command::Icons(vec![ui.avatar_url.clone()]));
-                }
             }
 
             // As conquistas do título que a ficha está mostrando.
-            if !snapshot.achievements.is_empty() {
+            let current_xbox_title = visible.get(ui.detail).and_then(|&i| {
+                (ui.screen == layout::Screen::Detail && lib.source[i as usize] == library::Source::Xbox)
+                    .then_some(lib.title_id[i as usize])
+            });
+            if current_xbox_title == Some(snapshot.achievements_of) {
                 ui.achievements = snapshot
                     .achievements
                     .iter()
@@ -2715,8 +2799,9 @@ unsafe fn run() -> windows::core::Result<()> {
             /* O retrato muda a cada lote de capas comprimidas, então é aqui que
              * vale reler o diretório do cache. Fazer isso todo quadro custaria
              * uma ida ao disco por quadro para nada. */
-            if !snapshot.games.is_empty() {
-                let wanted = snapshot.games.len() as u32;
+            let installed_xbox_count = snapshot.games.iter().filter(|g| !g.launch_target.is_empty()).count();
+            if installed_xbox_count > 0 {
+                let wanted = (lib.len() + installed_xbox_count) as u32;
                 if cover_array.grow_to(&device, wanted)? {
                     println!("capas: vetor cresceu para {wanted} fatias");
                 }
@@ -2728,68 +2813,23 @@ unsafe fn run() -> windows::core::Result<()> {
             // é aqui que o vetor de ícones fica sabendo que há o que reler.
             icons_dirty = true;
 
-            if !snapshot.games.is_empty() {
-                lib.clear();
-                for game in &snapshot.games {
-                    let index = lib.push(
-                        &game.name,
-                        library::Source::Xbox,
-                        game.minutes,
-                        game.title_id,
-                    );
-                    lib.unlocked[index] = game.unlocked;
-                    lib.total[index] = game.total;
-                    // A fatia é consultada pelo endereço da arte. Vale -1
-                    // enquanto ela não subiu, e o cartão desenha o degradê.
-                    lib.set_cover_key(index, &game.cover_url);
-
-                    /* O alvo de um jogo do Xbox é a pasta de aplicativos do
-                     * sistema. `shell:appsFolder\{pacote}!App` é o caminho
-                     * documentado para abrir um aplicativo de pacote, e é o
-                     * mesmo que o menu Iniciar usa por dentro.
-                     *
-                     * Sem nome de pacote não há como abrir, e o alvo fica
-                     * vazio: o botão diz que não sabe abrir em vez de fingir
-                     * que abriu. */
-                    if !game.pfn.is_empty() {
-                        lib.set_target(index, &format!("shell:appsFolder\\{}!App", game.pfn));
-                    }
-
-                    lib.cover[index] = if game.cover_url.is_empty() {
-                        -1
-                    } else {
-                        cover_array.slice_of(&game.cover_url)
-                    };
-                }
+            if !snapshot.xuid.is_empty() && (!same_account || xbox_games.as_deref() != Some(snapshot.games.as_slice())) {
+                let selected = visible.get(ui.selected).map(|&i|(lib.source[i as usize],lib.title_id[i as usize]));
+                let detail = visible.get(ui.detail).map(|&i|(lib.source[i as usize],lib.title_id[i as usize]));
+                xbox::merge_library(&mut lib, &snapshot.games, same_account);
+                covers_dirty = true;
                 order = lib.sorted_by_title();
                 visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
-                ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                let locate = |key| visible.iter().position(|&i|Some((lib.source[i as usize],lib.title_id[i as usize])) == key);
+                ui.selected = locate(selected).unwrap_or(0);
+                if let Some(at) = locate(detail) { ui.detail = at; }
+                else if ui.screen == layout::Screen::Detail { ui.screen = layout::Screen::Library; ui.achievements.clear(); }
                 xbox_games = Some(snapshot.games);
             }
         }
 
-        let quads = layout::build(
-            &arena,
-            MAX_QUADS,
-            &theme,
-            &atlas,
-            &fonts,
-            &lib,
-            &visible,
-            &ui,
-            width as f32,
-            height as f32,
-        )
-        .expect("a arena não coube o quadro");
-        peak_quads = peak_quads.max(quads.len());
-
         let index = swap_chain.GetCurrentBackBufferIndex() as usize;
         let region = index * region_bytes;
-        std::ptr::copy_nonoverlapping(
-            quads.as_slice().as_ptr() as *const u8,
-            instance_ptr.add(region),
-            quads.len() * quad_bytes,
-        );
 
         let allocator = &allocators[index];
         allocator.Reset()?;
@@ -2830,13 +2870,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 lib.cover[index] = slice;
             }
 
-            if let Some(games) = xbox_games.as_ref() {
-                for (index, game) in games.iter().enumerate().take(lib.len()) {
-                    if lib.cover[index] < 0 && !game.cover_url.is_empty() {
-                        lib.cover[index] = cover_array.slice_of(&game.cover_url);
-                    }
-                }
-            } else if assign_placeholder_covers {
+            if assign_placeholder_covers && xbox_games.is_none() {
                 // Sem conta conectada não há vínculo entre título e arte; a
                 // distribuição circular existe para a grade ter o que mostrar.
                 let resident = cover_array.resident_count();
@@ -2863,7 +2897,8 @@ unsafe fn run() -> windows::core::Result<()> {
         /* Os ícones das conquistas sobem pelo mesmo caminho, no mesmo teto de
          * quatro por quadro. A fila deles só tem alguma coisa nos segundos
          * seguintes a abrir uma ficha de jogo pela primeira vez. */
-        if icon_array.flush(&cmd_list) > 0 {
+        let _ = icon_array.flush(&cmd_list);
+        {
             for row in ui.achievements.iter_mut() {
                 if row.icon < 0 && !row.icon_url.is_empty() {
                     row.icon = icon_array.slice_of(&row.icon_url);
@@ -2875,6 +2910,16 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.avatar = icon_array.slice_of(&ui.avatar_url);
             }
         }
+
+        // A geometria já recebe os índices associados acima. Inclusive o
+        // último lote aparece neste quadro, antes de voltar ao repouso.
+        let quads = layout::build(
+            &arena, MAX_QUADS, &theme, &atlas, &fonts, &lib, &visible, &ui,
+            width as f32, height as f32,
+        ).expect("a arena não coube o quadro");
+        peak_quads = peak_quads.max(quads.len());
+        std::ptr::copy_nonoverlapping(quads.as_slice().as_ptr() as *const u8,
+            instance_ptr.add(region), quads.len() * quad_bytes);
 
         cmd_list.ResourceBarrier(&[barrier(
             &targets[index],
@@ -2892,7 +2937,8 @@ unsafe fn run() -> windows::core::Result<()> {
         cmd_list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
         cmd_list.SetGraphicsRootDescriptorTable(1, srv_heap.GetGPUDescriptorHandleForHeapStart());
 
-        let constants = [width as f32, height as f32, 0.0, 0.0];
+        let clip_grid = layout::grid_of(width as f32, height as f32, visible.len());
+        let constants = [width as f32, height as f32, clip_grid.y, clip_grid.y + clip_grid.height];
         cmd_list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr() as *const _, 0);
         cmd_list.RSSetViewports(&[viewport]);
         cmd_list.RSSetScissorRects(&[scissor]);
@@ -3148,6 +3194,7 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
     ];
 
     let fonts = Fonts {
+        spacing_scale: theme::metrics::spacing_scale(width),
         brand: 0,
         micro: 1,
         micro_bold: 2,

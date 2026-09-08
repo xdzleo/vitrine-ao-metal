@@ -20,13 +20,14 @@ use std::path::PathBuf;
 pub struct Settings {
     /// Se a navegação faz som.
     pub sound: bool,
+    pub controller_icons: crate::controller_glyphs::Preference,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { sound: true }
+        Self { sound: true, controller_icons: Default::default() }
     }
 }
 
@@ -40,10 +41,14 @@ fn path() -> PathBuf {
 
 /// Lê as preferências, ou os padrões.
 pub fn load() -> Settings {
-    let mut out = Settings::default();
     let Ok(text) = std::fs::read_to_string(path()) else {
-        return out;
+        return Settings::default();
     };
+    parse(&text)
+}
+
+fn parse(text: &str) -> Settings {
+    let mut out = Settings::default();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -54,6 +59,9 @@ pub fn load() -> Settings {
         };
         if key.trim() == "som" {
             out.sound = matches!(value.trim(), "1" | "sim" | "true");
+        }
+        if key.trim() == "icones_controle" {
+            out.controller_icons = crate::controller_glyphs::Preference::parse(value.trim());
         }
     }
     out
@@ -70,13 +78,15 @@ pub fn save(settings: &Settings) {
         let _ = std::fs::create_dir_all(parent);
     }
     let temporary = final_path.with_extension("parcial");
-    let body = format!(
-        "# Preferencias da Vitrine. Uma por linha, chave=valor.\nsom={}\n",
-        u8::from(settings.sound)
-    );
+    let body = serialize(settings);
     if std::fs::write(&temporary, body).is_ok() {
         let _ = std::fs::rename(&temporary, &final_path);
     }
+}
+
+fn serialize(settings: &Settings) -> String {
+    format!("# Preferencias da Vitrine. Uma por linha, chave=valor.\nsom={}\nicones_controle={}\n",
+        u8::from(settings.sound),settings.controller_icons.key())
 }
 
 #[cfg(test)]
@@ -116,12 +126,11 @@ mod tests {
 
     #[test]
     fn a_volta_preserva_a_escolha() {
-        let original = Settings { sound: false };
-        save(&original);
-        assert_eq!(load(), original);
-
-        let ligado = Settings { sound: true };
-        save(&ligado);
-        assert_eq!(load(), ligado);
+        for preference in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation] {
+            let original=Settings { sound:false,controller_icons:preference };
+            assert_eq!(parse(&serialize(&original)),original);
+        }
+        assert_eq!(parse("som=1\n").controller_icons,crate::controller_glyphs::Preference::Auto);
+        assert_eq!(parse("icones_controle=corrompido\n").controller_icons,crate::controller_glyphs::Preference::Auto);
     }
 }

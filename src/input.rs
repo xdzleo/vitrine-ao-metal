@@ -75,6 +75,7 @@ pub enum Direction {
 /// de o consumidor ler algo que o produtor já reaproveitou.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
+    ControllerChanged(crate::controller_glyphs::Family),
     /// Direcional, analógico ou chapéu, já resolvido em direção.
     Move(Direction),
     /// Confirmar. `A` no Xbox, cruz no PlayStation.
@@ -427,14 +428,16 @@ pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
 
                 if let Some(device) = hid {
                     stats.set_source(Source::Hid);
+                    queue.push(InputEvent::new(Kind::ControllerChanged(device.family),qpc()));
                     let before = stats.reports();
                     device.run(&queue, &stats, &stop, &mut state);
                     if stats.reports() == before {
                         hid_usable = false;
                     }
-                } else if xinput_present() {
+                } else if let Some(slot) = xinput_present() {
                     stats.set_source(Source::XInput);
-                    run_xinput(&queue, &stats, &stop, &mut state);
+                    queue.push(InputEvent::new(Kind::ControllerChanged(crate::controller_glyphs::Family::Xbox),qpc()));
+                    run_xinput(&queue, &stats, &stop, &mut state, slot);
                 } else {
                     stats.set_source(Source::None);
                     hid_usable = true; // nada conectado: vale procurar de novo
@@ -661,9 +664,9 @@ impl Navigator {
 /* XInput                                                             */
 /* ------------------------------------------------------------------ */
 
-unsafe fn xinput_present() -> bool {
+unsafe fn xinput_present() -> Option<u32> {
     let mut state = XINPUT_STATE::default();
-    (0..4).any(|slot| XInputGetState(slot, &mut state) == 0)
+    (0..4).find(|&slot| XInputGetState(slot, &mut state) == 0)
 }
 
 /// Lê o primeiro slot conectado, na cadência do temporizador.
@@ -683,6 +686,7 @@ unsafe fn run_xinput(
     stats: &Stats,
     stop: &AtomicBool,
     navigator: &mut Navigator,
+    slot: u32,
 ) {
     let timer = match CreateWaitableTimerExW(
         None,
@@ -741,7 +745,7 @@ unsafe fn run_xinput(
         }
 
         let mut state = XINPUT_STATE::default();
-        if XInputGetState(0, &mut state) != 0 {
+        if XInputGetState(slot, &mut state) != 0 {
             navigator.release();
             break; // desconectou: volta a procurar
         }
@@ -817,8 +821,20 @@ unsafe fn run_xinput(
 /* HID                                                                */
 /* ------------------------------------------------------------------ */
 
+fn hid_button_map(family: crate::controller_glyphs::Family) -> [(u32,Kind);9] {
+    use crate::controller_glyphs::Family;
+    // Sony HID usages 1/2/3/4 = square/cross/circle/triangle.
+    let face = if family == Family::PlayStation {
+        [Kind::Alternate,Kind::Accept,Kind::Back,Kind::Search]
+    } else { [Kind::Accept,Kind::Back,Kind::Alternate,Kind::Search] };
+    [(1,face[0]),(2,face[1]),(4,face[2]),(8,face[3]),
+        (1<<4,Kind::TabPrev),(1<<5,Kind::TabNext),
+        (1<<6,Kind::FilterPrev),(1<<7,Kind::FilterNext),(1<<9,Kind::Menu)]
+}
+
 /// Um controle HID aberto, com o que é preciso para interpretar os relatórios.
 struct HidGamepad {
+    family: crate::controller_glyphs::Family,
     handle: HANDLE,
     preparsed: PHIDP_PREPARSED_DATA,
     report_len: usize,
@@ -980,7 +996,10 @@ impl HidGamepad {
             }
         }
 
+        let mut attributes = HIDD_ATTRIBUTES { Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
+        let _ = HidD_GetAttributes(handle, &mut attributes);
         Some(Self {
+            family: crate::controller_glyphs::Family::from_usb(attributes.VendorID),
             handle,
             preparsed,
             report_len: caps.InputReportByteLength as usize,
@@ -1023,15 +1042,7 @@ impl HidGamepad {
          * controle de Xbox entra; este aqui é o de reserva, para o que o
          * Windows não expõe como XInput. Errar um botão aqui custa um atalho
          * trocado, não um defeito. */
-        const MAP: [(u32, Kind); 7] = [
-            (1 << 0, Kind::Accept),
-            (1 << 1, Kind::Back),
-            (1 << 2, Kind::Alternate),
-            (1 << 3, Kind::Search),
-            (1 << 4, Kind::TabPrev),
-            (1 << 5, Kind::TabNext),
-            (1 << 9, Kind::Menu),
-        ];
+        let map = hid_button_map(self.family);
 
         while !stop.load(Ordering::Acquire) {
             let mut overlapped = OVERLAPPED {
@@ -1100,7 +1111,7 @@ impl HidGamepad {
             if buttons != buttons_previous {
                 buttons_previous = buttons;
             }
-            navigator.button_edges(buttons, at, queue, &MAP);
+            navigator.button_edges(buttons, at, queue, &map);
         }
 
         let _ = CloseHandle(event);
@@ -1322,5 +1333,19 @@ mod tests {
         // Faixa de 12 bits, como a de vários controles modernos.
         assert!(normalize(Some(2048), (0, 4095)).abs() < 0.01);
         assert_eq!(normalize(None, (0, 255)), 0.0);
+    }
+
+    #[test]
+    fn botoes_sony_concordam_com_os_icones_da_interface() {
+        let queue=EventQueue::new();
+        let mut navigator=Navigator::default();
+        let map=hid_button_map(crate::controller_glyphs::Family::PlayStation);
+        for (mask,expected) in [(2,Kind::Accept),(4,Kind::Back),(1,Kind::Alternate),(8,Kind::Search),
+            (16,Kind::TabPrev),(32,Kind::TabNext),(512,Kind::Menu)] {
+            navigator.button_edges(0,qpc(),&queue,&map);
+            navigator.button_edges(mask,qpc(),&queue,&map);
+            assert_eq!(queue.pop().map(|e|e.kind),Some(expected));
+            assert_eq!(queue.pop(),None);
+        }
     }
 }

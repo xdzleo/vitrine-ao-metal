@@ -801,7 +801,7 @@ async fn fetch_named_icons(shared: &std::sync::Arc<Shared>, urls: &[String]) {
         root,
         crate::covers::ICON_SIDE,
         crate::covers::ICON_SIDE,
-        |_, _| {},
+        |_, _| shared.publish(|_| {}),
     )
     .await;
 

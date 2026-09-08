@@ -10,7 +10,12 @@
 //! A ausência não é erro de build: quem clonar sem os binários compila e roda,
 //! e o relatório diz por qual caminho a leitura foi.
 fn main() {
+    println!("cargo:rerun-if-changed=assets/console/app.rc");
+    println!("cargo:rerun-if-changed=assets/console/app.ico");
+    embed_resource::compile_for("assets/console/app.rc", &["vitrine"], embed_resource::NONE)
+        .manifest_required().expect("compilar ícone do executável");
     println!("cargo:rerun-if-changed=runtime_src");
+    println!("cargo:rerun-if-changed=assets/console");
 
     let Ok(out) = std::env::var("OUT_DIR") else {
         return;
@@ -27,5 +32,23 @@ fn main() {
         if source.exists() {
             let _ = std::fs::copy(&source, destination.join(name));
         }
+    }
+    for name in ["ambient", "symbols", "brand", "controllers"] {
+        let source = std::path::Path::new("assets/console").join(name);
+        let target = destination.join("assets/console").join(name);
+        if let Ok(entries) = std::fs::read_dir(source) {
+            std::fs::create_dir_all(&target).expect("criar pasta da arte");
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|v| v == "bc7") {
+                    std::fs::copy(entry.path(), target.join(entry.file_name())).expect("copiar arte BC7");
+                }
+            }
+        }
+    }
+    let notices = destination.join("assets/console");
+    std::fs::create_dir_all(&notices).expect("criar pasta de avisos da arte");
+    for name in ["CONTROLLER-NOTICES.md", "controller-provenance.json"] {
+        std::fs::copy(std::path::Path::new("assets/console").join(name),notices.join(name))
+            .expect("copiar origem e licença dos ícones");
     }
 }

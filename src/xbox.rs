@@ -23,8 +23,12 @@ use tokio::sync::mpsc;
 use xau_core::xbox::client::XboxClientOptions;
 use xau_core::xbox::{validate, XboxClient};
 
+#[cfg(test)]
+#[path = "xbox_regression_tests.rs"]
+mod regression_tests;
+
 /// Um título da conta, já reduzido ao que a tela mostra.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     pub title_id: u64,
     pub name: String,
@@ -37,6 +41,9 @@ pub struct Entry {
     /// documentado para lançar um aplicativo de pacote no Windows, e é o mesmo
     /// que o menu Iniciar usa por dentro.
     pub pfn: String,
+    /// Alvo confirmado pelo Windows para um pacote instalado neste usuário.
+    /// Vazio para títulos que só existem no histórico da conta.
+    pub launch_target: String,
     /// Endereço da arte de capa. Vazio quando o título não tem.
     ///
     /// É também a CHAVE do cache: quando a Microsoft troca a arte de um jogo, o
@@ -73,6 +80,7 @@ pub struct Achievement {
 /// O que a interface sabe sobre a conta neste instante.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub xuid: String,
     pub gamertag: Option<String>,
     /// A pontuacao total da conta, como texto — ela vem assim do servico.
     pub gamerscore: String,
@@ -95,7 +103,7 @@ pub struct Snapshot {
 pub enum Command {
     /// Entra pela varredura de memória do aplicativo Xbox aberto.
     Connect,
-    /// Publica as conquistas deste titulo, do indice ja em memoria.
+    /// Consulta as conquistas do título; usa o índice local como alternativa.
     Achievements(u64),
     /// Recarrega títulos, tempo jogado e conquistas da conta já conectada.
     Refresh,
@@ -217,6 +225,8 @@ impl Service {
                                 });
                                 match connect(&worker).await {
                                     Ok(new) => {
+                                        presence.parar();
+                                        index.clear();
                                         load(&worker, &new, &mut index).await;
                                         session = Some(new);
                                     }
@@ -228,7 +238,7 @@ impl Service {
                             }
                             Command::Refresh => {
                                 if let Some(session) = session.as_ref() {
-                                    worker.publish(|s| s.connecting = true);
+                                    refresh_profile(&worker, &session.client, &session.xuid).await;
                                     load(&worker, session, &mut index).await;
                                 }
                             }
@@ -242,6 +252,7 @@ impl Service {
                                     });
                                     continue;
                                 };
+                                refresh_achievements(&worker, session, &mut index, title_id).await;
                                 let report = sync_from_steam(
                                     &worker,
                                     session,
@@ -343,6 +354,9 @@ impl Service {
                                 presence.parar();
                             }
                             Command::Achievements(title_id) => {
+                                if let Some(session) = session.as_ref() {
+                                    refresh_achievements(&worker, session, &mut index, title_id).await;
+                                }
                                 /* Ordenar na entrega, e não no índice: as
                                  * obtidas primeiro, e dentro delas as mais
                                  * recentes na frente. É a ordem que faz sentido
@@ -355,26 +369,19 @@ impl Service {
                                         .cmp(&a.unlocked)
                                         .then(b.unlocked_on.cmp(&a.unlocked_on))
                                 });
-                                /* A ARTE VAI BUSCAR DEPOIS DE A LISTA APARECER,
-                                 * e não antes. O texto já está todo em memória
-                                 * — a varredura o trouxe — então a ficha abre
-                                 * na hora e a arte entra por cima, uma por uma,
-                                 * conforme chega. Esperar as imagens para
-                                 * mostrar os nomes seria trocar uma tela
-                                 * instantânea por uma tela que carrega.
-                                 *
-                                 * SÓ AS QUE VÃO APARECER: a lista mostra umas
-                                 * dezenas, e uma conta grande tem centenas de
-                                 * conquistas por jogo. Baixar todas seria
-                                 * trabalho para ninguém ver. */
+                                // Publica a lista antes das imagens. Todas as imagens
+                                // deste título entram no cache para a rolagem completa.
                                 let icons: Vec<String> = list
                                     .iter()
-                                    .take(ICON_PREFETCH)
                                     .map(|a| a.icon_url.clone())
                                     .filter(|url| !url.is_empty())
                                     .collect();
 
                                 worker.publish(move |s| {
+                                    if let Some(game) = s.games.iter_mut().find(|g|g.title_id == title_id) {
+                                        game.total = list.len().min(u16::MAX as usize) as u16;
+                                        game.unlocked = list.iter().filter(|a|a.unlocked).count().min(u16::MAX as usize) as u16;
+                                    }
                                     s.achievements_of = title_id;
                                     s.achievements = list;
                                 });
@@ -482,8 +489,12 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
     })?;
 
     let gamertag = profile.gamertag.clone();
+    let connected_xuid = xuid.clone();
     shared.publish(move |s| {
+        if s.xuid != connected_xuid { *s = Snapshot::default(); }
+        s.xuid = connected_xuid;
         s.gamertag = gamertag;
+        s.connecting = false;
         s.status = "conta conectada".into();
     });
 
@@ -496,21 +507,99 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
      *
      * FALHAR AQUI NÃO DESFAZ A CONEXÃO. A conta está ligada; o que pode faltar
      * é o número e a imagem, e a tela sabe viver sem os dois. */
-    if let Ok(full) = client.get_profile(&xuid).await {
-        if let Some(person) = full.people.first() {
-            let score = person.gamer_score.clone().unwrap_or_default();
-            let picture = person.display_pic_raw.clone().unwrap_or_default();
-            shared.publish(move |s| {
-                s.gamerscore = score;
-                s.avatar_url = picture;
-            });
-        }
-    }
+    refresh_profile(shared, &client, &xuid).await;
 
     Ok(Session {
         client: Arc::new(client),
         xuid,
     })
+}
+
+pub fn merge_library(lib: &mut crate::library::Library, games: &[Entry], same_account: bool) {
+    use crate::library::{Library, Source};
+    let previous: std::collections::HashMap<u64, usize> = (0..lib.len())
+        .filter(|&i|lib.source[i] == Source::Xbox).map(|i|(lib.title_id[i],i)).collect();
+    let mut updated = Library::default();
+    for i in 0..lib.len() { if lib.source[i] != Source::Xbox { lib.copy_entry(i,&mut updated); } }
+    for game in games.iter().filter(|game| !game.launch_target.is_empty()) {
+        let i = updated.push(&game.name,Source::Xbox,game.minutes,game.title_id);
+        updated.unlocked[i] = game.unlocked; updated.total[i] = game.total;
+        updated.set_cover_key(i,&game.cover_url);
+        updated.set_target(i,&game.launch_target);
+        if let Some(&old) = previous.get(&game.title_id).filter(|_|same_account) {
+            updated.favorite[i] = lib.favorite[old]; updated.completion[i] = lib.completion[old];
+            if lib.cover_key(old) == game.cover_url { updated.cover[i] = lib.cover[old]; }
+        }
+    }
+    *lib = updated;
+}
+
+fn map_achievement(a: xau_core::models::Achievement) -> Achievement {
+    let unlocked = a.progress_state.eq_ignore_ascii_case("Achieved");
+    let gamerscore = a.rewards.iter().find(|r|r.ty.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Gamerscore")))
+        .and_then(|r|r.value.as_deref()).and_then(|v|v.parse().ok()).unwrap_or(0);
+    let icon_url = a.media_assets.iter().find(|m|m.ty.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Icon")) && m.url.is_some())
+        .or_else(||a.media_assets.iter().find(|m|m.url.is_some())).and_then(|m|m.url.clone()).unwrap_or_default();
+    let unlocked_on = if unlocked { a.progression.as_ref().and_then(|p|p.time_unlocked.as_deref())
+        .map(|t|t.split('T').next().unwrap_or("").to_owned()).unwrap_or_default() } else { String::new() };
+    Achievement { id:a.id, name:a.name, description:a.description.unwrap_or_default(),
+        unlocked, unlocked_on, gamerscore, secret:a.is_secret && !unlocked, icon_url }
+}
+
+async fn refresh_achievements(shared: &Arc<Shared>, session: &Session,
+    index: &mut std::collections::HashMap<u64, Vec<Achievement>>, title_id: u64) {
+    shared.publish(|s| s.status = "lendo conquistas do jogo".into());
+    match session.client.get_achievements_for_title(&session.xuid, &title_id.to_string()).await {
+        Ok(response) if !response.achievements.is_empty() => {
+            index.insert(title_id, response.achievements.into_iter().map(map_achievement).collect());
+            return;
+        }
+        Err(error) => { let message = short(&error); shared.publish(|s|s.status=message); }
+        _ => {}
+    }
+    if index.contains_key(&title_id) { return; }
+    // Mesmo fallback do Hydra. Só é consultado quando a API do título não
+    // fornece a lista; a conexão do perfil não varre todas as conquistas.
+    if let Ok(all) = session.client.get_all_unlocked_achievements(&session.xuid, false).await {
+        let id = title_id.to_string();
+        let list = all.into_iter().filter(|a|a.title_associations.iter().any(|t|t.id.as_deref() == Some(&id)))
+            .map(map_achievement).collect();
+        index.insert(title_id,list);
+    }
+}
+
+// Mesmo contrato peoplehub usado pelo /profile do sidecar Hydra.
+// Nunca associa dados de outra pessoa nem apaga valores por campo ausente.
+fn apply_profile(snapshot: &mut Snapshot, profile: &xau_core::models::Profile, xuid: &str) {
+    let Some(person) = profile.people.iter().find(|p| p.xuid.as_deref() == Some(xuid)) else { return; };
+    if let Some(tag) = person.gamertag.as_deref().filter(|s| !s.trim().is_empty())
+        .or(person.unique_modern_gamertag.as_deref().filter(|s| !s.trim().is_empty())) {
+        snapshot.gamertag = Some(tag.to_owned());
+    }
+    if let Some(score) = person.gamer_score.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+        snapshot.gamerscore = score.to_string();
+    }
+    if let Some(url) = person.display_pic_raw.as_deref().filter(|s| !s.is_empty()) {
+        snapshot.avatar_url = url.to_owned();
+    }
+}
+
+async fn refresh_profile(shared: &Arc<Shared>, client: &XboxClient, xuid: &str) {
+    match client.get_profile(xuid).await {
+        Ok(profile) => {
+            let mut avatar = String::new();
+            shared.publish(|s| {
+                apply_profile(s, &profile, xuid);
+                avatar.clone_from(&s.avatar_url);
+            });
+            // A foto não espera a fila de capas do catálogo. O cache e o
+            // upload são os mesmos dos ícones, fora do laço de renderização.
+            if !avatar.is_empty() {
+                fetch_icons(shared, &[avatar]).await;
+            }
+        }
+        Err(error) => { let message = short(&error); shared.publish(|s| s.status = format!("Perfil indisponível: {message}")); }
+    }
 }
 
 /// Traz a biblioteca inteira: títulos, tempo jogado e conquistas.
@@ -521,9 +610,9 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
 async fn load(
     shared: &Arc<Shared>,
     session: &Session,
-    index: &mut std::collections::HashMap<u64, Vec<Achievement>>,
+    _index: &mut std::collections::HashMap<u64, Vec<Achievement>>,
 ) {
-    shared.publish(|s| s.status = "lendo a biblioteca".into());
+    shared.publish(|s| s.status = "verificando jogos instalados".into());
 
     let list = match session.client.get_games_list(&session.xuid).await {
         Ok(list) => list,
@@ -539,6 +628,7 @@ async fn load(
     let mut entries: Vec<Entry> = Vec::with_capacity(list.titles.len());
     let mut ids: Vec<String> = Vec::with_capacity(list.titles.len());
     let mut scids: Vec<(String, String)> = Vec::new();
+    let mut installed_packages = std::collections::HashMap::new();
 
     for title in list.titles {
         let (Some(id), Some(name)) = (title.title_id, title.name) else {
@@ -547,14 +637,20 @@ async fn load(
         if let Some(scid) = title.service_config_id.clone() {
             scids.push((id.clone(), scid));
         }
+        let pfn = title.pfn.clone().unwrap_or_default();
+        let launch_target = installed_packages.entry(pfn.clone())
+            .or_insert_with(|| crate::installed_package::launch_target(&pfn).unwrap_or_default()).clone();
         entries.push(Entry {
             title_id: id.parse().unwrap_or(0),
             name,
             cover_url: title.display_image.clone().unwrap_or_default(),
-            pfn: title.pfn.clone().unwrap_or_default(),
+            pfn,
+            launch_target: launch_target.clone(),
+            unlocked: title.achievement.as_ref().map_or(0, |a| a.current_achievements.clamp(0,u16::MAX as i32) as u16),
+            total: title.achievement.as_ref().map_or(0, |a| a.total_achievements.clamp(0,u16::MAX as i32) as u16),
             ..Default::default()
         });
-        ids.push(id);
+        if !launch_target.is_empty() { ids.push(id); }
     }
 
     // Semear o cache de identificadores de serviço aqui evita uma consulta por
@@ -567,136 +663,17 @@ async fn load(
         s.status = "lendo tempo de jogo".into();
     });
 
-    if let Ok(minutes) = session
-        .client
-        .get_minutes_played_map(&session.xuid, &ids, None)
-        .await
-    {
-        for (entry, id) in entries.iter_mut().zip(ids.iter()) {
-            if let Some(value) = minutes.get(id) {
-                entry.minutes = (*value).max(0) as u32;
+    if !ids.is_empty() {
+        if let Ok(minutes) = session.client.get_minutes_played_map(&session.xuid, &ids, None).await {
+            for entry in &mut entries {
+                if let Some(value) = minutes.get(&entry.title_id.to_string()) {
+                    entry.minutes = (*value).clamp(0,u32::MAX as i64) as u32;
+                }
             }
         }
     }
-
-    let published: Vec<Entry> = entries.clone();
-    shared.publish(move |s| {
-        s.games = published;
-        s.status = "lendo conquistas".into();
-    });
-
-    /* Uma varredura densa do perfil inteiro, em vez de uma consulta por título.
-     * São milhares de títulos; consultar um a um levaria minutos e esbarraria
-     * no limite de requisições do Xbox. O `false` pede também as bloqueadas,
-     * que é o que permite mostrar "35 / 42" em vez de só "35". */
-    match session
-        .client
-        .get_all_unlocked_achievements(&session.xuid, false)
-        .await
-    {
-        Ok(all) => {
-            let mut counts: std::collections::HashMap<String, (u16, u16)> =
-                std::collections::HashMap::new();
-            index.clear();
-
-            for achievement in all {
-                let Some(title) = achievement
-                    .title_associations
-                    .first()
-                    .and_then(|a| a.id.clone())
-                else {
-                    continue;
-                };
-                let unlocked = achievement.progress_state.eq_ignore_ascii_case("Achieved");
-
-                let slot = counts.entry(title.clone()).or_insert((0, 0));
-                slot.1 = slot.1.saturating_add(1);
-                if unlocked {
-                    slot.0 = slot.0.saturating_add(1);
-                }
-
-                /* Guardar a conquista inteira, e não só a contagem, é o que
-                 * permite a ficha listar nome e data sem uma segunda ida à
-                 * rede. A varredura já trouxe tudo; jogar fora seria pagar de
-                 * novo depois. */
-                if let Ok(id) = title.parse::<u64>() {
-                    // O gamerscore vem entre as recompensas, com tipo próprio.
-                    let gamerscore = achievement
-                        .rewards
-                        .iter()
-                        .find(|reward| {
-                            reward
-                                .ty
-                                .as_deref()
-                                .is_some_and(|t| t.eq_ignore_ascii_case("Gamerscore"))
-                        })
-                        .and_then(|reward| reward.value.as_deref())
-                        .and_then(|value| value.parse::<u32>().ok())
-                        .unwrap_or(0);
-
-                    // A data vem completa; só o dia interessa na lista.
-                    let unlocked_on = achievement
-                        .progression
-                        .as_ref()
-                        .and_then(|p| p.time_unlocked.clone())
-                        .map(|when| when.split('T').next().unwrap_or("").to_string())
-                        .unwrap_or_default();
-
-                    /* A ARTE VEM NUMA LISTA COM TIPOS. O que interessa é o
-                     * "Icon"; o resto são variações que a lista não usa. Se o
-                     * tipo não vier — e às vezes não vem — vale a primeira que
-                     * tiver endereço, porque um ícone errado é melhor que um
-                     * quadrado vazio e a lista só tem lugar para um. */
-                    let icon_url = achievement
-                        .media_assets
-                        .iter()
-                        .find(|asset| {
-                            asset.ty.as_deref().is_some_and(|t| {
-                                t.eq_ignore_ascii_case("Icon")
-                            }) && asset.url.is_some()
-                        })
-                        .or_else(|| {
-                            achievement.media_assets.iter().find(|a| a.url.is_some())
-                        })
-                        .and_then(|asset| asset.url.clone())
-                        .unwrap_or_default();
-
-                    index.entry(id).or_default().push(Achievement {
-                        id: achievement.id.clone(),
-                        name: achievement.name,
-                        icon_url,
-                        description: achievement.description.unwrap_or_default(),
-                        unlocked,
-                        unlocked_on: if unlocked { unlocked_on } else { String::new() },
-                        gamerscore,
-                        // Secreta que ainda não foi obtida não pode revelar o
-                        // nome: é a única regra de conteúdo que as conquistas
-                        // têm, e quebrá-la estraga o jogo de quem está jogando.
-                        secret: achievement.is_secret && !unlocked,
-                    });
-                }
-            }
-
-            for (entry, id) in entries.iter_mut().zip(ids.iter()) {
-                if let Some((unlocked, total)) = counts.get(id) {
-                    entry.unlocked = *unlocked;
-                    entry.total = *total;
-                }
-            }
-
-            let published: Vec<Entry> = entries.clone();
-            shared.publish(move |s| s.games = published);
-        }
-        Err(error) => {
-            let message = short(&error);
-            let published: Vec<Entry> = entries.clone();
-            shared.publish(move |s| {
-                s.games = published;
-                s.status = message;
-            });
-        }
-    }
-
+    // Contagens vêm do resumo dos títulos. A lista detalhada é buscada
+    // ao abrir a ficha, sem bloquear o menu varrendo o histórico inteiro.
     fetch_covers(shared, &entries).await;
 
     shared.publish(move |s| {
@@ -723,6 +700,7 @@ async fn load(
 async fn fetch_covers(shared: &Arc<Shared>, entries: &[Entry]) {
     let urls: Vec<String> = entries
         .iter()
+        .filter(|entry| !entry.launch_target.is_empty())
         .map(|entry| entry.cover_url.clone())
         .collect();
 
@@ -770,14 +748,6 @@ impl Service {
         changed
     }
 }
-
-/// Quantos ícones de conquista buscar quando uma ficha abre.
-///
-/// A LISTA MOSTRA MENOS QUE ISSO em qualquer tela, e o excedente cobre a
-/// rolagem. Uma conta grande tem centenas de conquistas por jogo; baixar todas
-/// seria trabalho para ninguém ver, e o cache guarda o que já veio, então a
-/// segunda visita à mesma ficha não busca nada.
-const ICON_PREFETCH: usize = 64;
 
 /// Baixa e guarda a arte das conquistas, no tamanho do ícone.
 ///

@@ -278,12 +278,15 @@ fn steam_game(path: &Path) -> Option<Game> {
 
     if app_id == 0
         || name.is_empty()
+        || install_dir.is_empty()
         || flags & STATE_FULLY_INSTALLED == 0
         || NOT_GAMES.contains(&app_id)
     {
         return None;
     }
 
+    let install_dir = path.parent()?.join("common").join(&install_dir);
+    if !install_dir.is_dir() { return None; }
     Some(Game {
         name,
         app_id,
@@ -293,10 +296,7 @@ fn steam_game(path: &Path) -> Option<Game> {
         target: format!("steam://rungameid/{app_id}"),
         cover_url: crate::steam::cover_url(app_id),
         store: Store::Steam,
-        install_dir: path
-            .parent()
-            .map(|dir| dir.join("common").join(&install_dir))
-            .unwrap_or_default(),
+        install_dir,
     })
 }
 
@@ -375,7 +375,7 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
         }
         /* Marcador sem nome ou sem alvo é marcador estragado, e ele descarta
          * SÓ ESTA pasta. Erro nunca derruba a abertura. */
-        if nome.is_empty() || alvo.is_empty() {
+        if nome.is_empty() || !is_playable_local_target(&alvo) {
             continue;
         }
         out.push(Game {
@@ -397,6 +397,14 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
 /// Tudo o que está instalado, de todas as lojas conhecidas.
 pub fn scan() -> Vec<Game> {
     scan_com(None)
+}
+
+/// Um download completo ainda pode ser só um instalador ou arquivo compactado.
+pub fn is_playable_local_target(target: &str) -> bool {
+    let path = Path::new(target);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    path.is_file() && name.ends_with(".exe")
+        && !name.starts_with("setup") && !name.starts_with("install") && !name.starts_with("unins")
 }
 
 /// A varredura, com a pasta de downloads da Vitrine quando ela é conhecida.
@@ -553,9 +561,10 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
 
         let inteiro = dir.join("appmanifest_1.acf");
+        std::fs::create_dir_all(dir.join("common/Pronto")).unwrap();
         std::fs::write(
             &inteiro,
-            "\"AppState\" { \"appid\" \"1\" \"name\" \"Pronto\" \"StateFlags\" \"4\" }",
+            "\"AppState\" { \"appid\" \"1\" \"name\" \"Pronto\" \"installdir\" \"Pronto\" \"StateFlags\" \"4\" }",
         )
         .unwrap();
 
@@ -568,6 +577,8 @@ mod tests {
 
         assert!(steam_game(&inteiro).is_some());
         assert!(steam_game(&pela_metade).is_none());
+        std::fs::remove_dir(dir.join("common/Pronto")).unwrap();
+        assert!(steam_game(&inteiro).is_none(), "manifesto antigo sem pasta não é instalação");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -578,9 +589,10 @@ mod tests {
         let dir = std::env::temp_dir().join("vitrine-teste-alvo");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("appmanifest_292030.acf");
+        std::fs::create_dir_all(dir.join("common/Witcher3")).unwrap();
         std::fs::write(
             &path,
-            "\"AppState\" { \"appid\" \"292030\" \"name\" \"The Witcher 3\" \"StateFlags\" \"4\" }",
+            "\"AppState\" { \"appid\" \"292030\" \"name\" \"The Witcher 3\" \"installdir\" \"Witcher3\" \"StateFlags\" \"4\" }",
         )
         .unwrap();
 

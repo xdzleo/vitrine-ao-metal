@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, SIZE};
+use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 
 /// Lado do atlas. Cabe folgado o conjunto latino inteiro em todas as variantes
@@ -192,6 +192,7 @@ fn charset() -> Vec<char> {
         '\u{2190}', // ← voltar
         '\u{2713}', // ✓ conquista obtida
         '\u{2022}', // • separador
+        '\u{2014}', // — valor indisponível
     ]);
     chars
 }
@@ -292,7 +293,12 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
                 );
             }
 
-            let _ = TextOutW(HDC(dc.0), pen_x + PAD, pen_y + PAD, encoded);
+            // Fontes substitutas podem exceder a célula medida. Limite cada
+            // rasterização para não contaminar o glifo da prateleira seguinte.
+            let clip = RECT { left: pen_x, top: pen_y,
+                right: pen_x + cell_w, bottom: pen_y + cell_h };
+            let _ = ExtTextOutW(HDC(dc.0), pen_x + PAD, pen_y + PAD,
+                ETO_CLIPPED, Some(&clip), PCWSTR(encoded.as_ptr()), encoded.len() as u32, None);
 
             let glyph = Glyph {
                 u0: pen_x as f32 / ATLAS_SIDE as f32,

@@ -95,6 +95,12 @@ impl Theme {
 /// dizem de onde vieram para que a conferência lado a lado seja possível sem
 /// abrir os dois projetos.
 pub mod metrics {
+    /// Mantém a composição existente até 1440p e amplia as caixas junto das
+    /// fontes em telas maiores. As dimensões continuam em pixels nativos.
+    pub fn spacing_scale(width: f32) -> f32 {
+        (width / 2560.0).max(1.0)
+    }
+
     /// `ColumnLayout.anchors.topMargin` da tela da biblioteca.
     pub const PAGE_TOP: f32 = 32.0;
     /// `anchors.bottomMargin`.

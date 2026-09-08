@@ -1,0 +1,197 @@
+{
+  "provider": "Valve - Steam Input client glyph set",
+  "documentation": "https://partner.steamgames.com/doc/features/steam_controller/getting_started_for_devs",
+  "source_style": "original light/dark contrast variants; colored Xbox faces; colored outlined PlayStation faces",
+  "originals": "controller-originals/ (unchanged PNG files)",
+  "glyphs": [
+    {
+      "family": "xbox",
+      "button": "accept",
+      "slot": 0,
+      "file": "shared_color_button_a_md.png",
+      "sha256": "8863f0eff07ee89a2cb7bfefe63cdc83d3427e3397627add9ac90f81c5b4f6f0",
+      "source": "controller_base/images/api/dark/shared_color_button_a_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "back",
+      "slot": 1,
+      "file": "shared_color_button_b_md.png",
+      "sha256": "4200b7292029c29bf9a4e2a7808535b1a0632dea587295ba621b267512b17d3a",
+      "source": "controller_base/images/api/dark/shared_color_button_b_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "alternate",
+      "slot": 2,
+      "file": "shared_color_button_x_md.png",
+      "sha256": "3624217f5872ebed7cb79ad771c54ed895cd87bb4c23ed871c13a05fd7a2635a",
+      "source": "controller_base/images/api/dark/shared_color_button_x_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "search",
+      "slot": 3,
+      "file": "shared_color_button_y_md.png",
+      "sha256": "ba68e1c10dd1c6f3432ee74c06089f1f2a2d50089f2be48ca5aa00a933c32ff5",
+      "source": "controller_base/images/api/dark/shared_color_button_y_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "left-shoulder",
+      "slot": 4,
+      "file": "xbox_lb_md.png",
+      "sha256": "80446c7ec19232d91e6c3f9a0e3b5a3ea727c59cbde0df8852425232f26889a9",
+      "source": "controller_base/images/api/light/xbox_lb_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "right-shoulder",
+      "slot": 5,
+      "file": "xbox_rb_md.png",
+      "sha256": "7dc9333820ed5c2e79a25e4009de5c048662e61a7d41ced2ad6ab752e865ebcd",
+      "source": "controller_base/images/api/light/xbox_rb_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "left-trigger",
+      "slot": 6,
+      "file": "xbox_lt_md.png",
+      "sha256": "73d41c4bdcb4f0d560a909f6f24fd57f742a6ce5e0bdcbfd99ea183baf430bf8",
+      "source": "controller_base/images/api/light/xbox_lt_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "right-trigger",
+      "slot": 7,
+      "file": "xbox_rt_md.png",
+      "sha256": "40a69f0bf11ea2a7d3578f3db5b2cf17d180affebafb1686cbc336de63a9ad50",
+      "source": "controller_base/images/api/light/xbox_rt_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "menu",
+      "slot": 8,
+      "file": "xbox_button_start_md.png",
+      "sha256": "cc3ad0fa94699a809ce2e165ecda5fbc8dc410d07e18c411889bdcd41af1c656",
+      "source": "controller_base/images/api/light/xbox_button_start_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "view",
+      "slot": 9,
+      "file": "xbox_button_select_md.png",
+      "sha256": "2c37befa309128d1352862f0b027498e74edbe68f910667bab8c2ddbf269e9c2",
+      "source": "controller_base/images/api/light/xbox_button_select_md.png"
+    },
+    {
+      "family": "xbox",
+      "button": "dpad",
+      "slot": 10,
+      "file": "shared_dpad_md.png",
+      "sha256": "8163435a7003e6b3ea0c9abe03d87893a01f7c6a9b5ef9454be537fffbcaeaa8",
+      "source": "controller_base/images/api/light/shared_dpad_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "accept",
+      "slot": 16,
+      "file": "ps_color_outlined_button_x_md.png",
+      "sha256": "9514566ec2337652be83372123d27b9ba5db02293cd9a815c7dcf68492875d00",
+      "source": "controller_base/images/api/dark/ps_color_outlined_button_x_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "back",
+      "slot": 17,
+      "file": "ps_color_outlined_button_circle_md.png",
+      "sha256": "5072bb5f15eac87faa2586633306ad4c0ea5dabfe5b6164d2f3486902097b233",
+      "source": "controller_base/images/api/dark/ps_color_outlined_button_circle_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "alternate",
+      "slot": 18,
+      "file": "ps_color_outlined_button_square_md.png",
+      "sha256": "b725f933d8ce86f99c91a278b5c30b22cd8e904afd5a1512005ff23e594d65b5",
+      "source": "controller_base/images/api/dark/ps_color_outlined_button_square_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "search",
+      "slot": 19,
+      "file": "ps_color_outlined_button_triangle_md.png",
+      "sha256": "1411f188136cc453984553104e9dd6ef0bf7eae7cb724db385e910a0ad093f84",
+      "source": "controller_base/images/api/dark/ps_color_outlined_button_triangle_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "left-shoulder",
+      "slot": 20,
+      "file": "ps5_l1_md.png",
+      "sha256": "a30c3a68e282913af33e68c6597aa4435e11fa3591e79bdce07e7580ff891a6a",
+      "source": "controller_base/images/api/dark/ps5_l1_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "right-shoulder",
+      "slot": 21,
+      "file": "ps5_r1_md.png",
+      "sha256": "c82308516967b17bd5c771ef48c3efe07fcac5b6cf78732c3599b3608972b118",
+      "source": "controller_base/images/api/dark/ps5_r1_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "left-trigger",
+      "slot": 22,
+      "file": "ps5_l2_md.png",
+      "sha256": "a4abea99f239b490c99587a9672206c4a007e266d62b5421291d66e35ee76ce2",
+      "source": "controller_base/images/api/dark/ps5_l2_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "right-trigger",
+      "slot": 23,
+      "file": "ps5_r2_md.png",
+      "sha256": "61e428af20eb76844736d137fd338c5c9c4abe153b41aa9b144265ce9e5a02d8",
+      "source": "controller_base/images/api/dark/ps5_r2_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "menu",
+      "slot": 24,
+      "file": "ps5_button_options_md.png",
+      "sha256": "ba8b2a5ffab8a48eff184203749b6cbad5367cf85da6538a219ada00a708a17a",
+      "source": "controller_base/images/api/dark/ps5_button_options_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "view",
+      "slot": 25,
+      "file": "ps5_button_create_md.png",
+      "sha256": "7641300427dc723fd0287649572030761fb49557d003c13f769f9c9dccf5570a",
+      "source": "controller_base/images/api/dark/ps5_button_create_md.png"
+    },
+    {
+      "family": "playstation",
+      "button": "dpad",
+      "slot": 26,
+      "file": "ps_dpad_md.png",
+      "sha256": "da62456b847157d74956b6620b323e63c6914804667d0b6f6c1038f909217c26",
+      "source": "controller_base/images/api/light/ps_dpad_md.png"
+    }
+  ],
+  "atlas": {
+    "width": 1024,
+    "height": 512,
+    "format": "BC7_UNORM",
+    "alpha": "premultiplied",
+    "bytes": 524288,
+    "sha256": "3c29e1c24ff12ea516b84030b80f7896e596ddd37577fead2ab87244afc8f889",
+    "mean_channel_error_255": 0.14111900329589844
+  },
+  "tool": {
+    "url": "https://github.com/microsoft/DirectXTex/releases/download/may2026/texconv.exe",
+    "sha256": "dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06"
+  }
+}

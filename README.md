@@ -24,7 +24,7 @@ Medidos, não estimados — RTX 5090, Ryzen 9800X3D, 2560x1440, 359 Hz:
 
 O custo por quadro depende do tamanho da janela, não do tamanho da biblioteca.
 
-O binário é construído com PGO, que vale 20% nesta carga, e com AVX2 —
+As releases usam PGO, que valeu 20% na carga medida acima, e AVX2 —
 `target-cpu=native` foi **medido e saiu pior**. A tabela inteira, incluindo
 tudo o que foi testado e perdeu, está em [docs/PLANO.md](docs/PLANO.md).
 
@@ -38,6 +38,13 @@ target\release\vitrine.exe
 As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build as
 copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
 três vezes mais lenta.
+
+O pacote da release também inclui `steam_achievements.exe` e `assets/console`.
+Extraia o ZIP inteiro para manter o auxiliar Steam e as artes junto do programa.
+O build comum usa as otimizações de release; `scripts/pgo.sh` adiciona PGO.
+
+A janela usa a resolução ativa do monitor, incluindo 3840×2160 nativo. As
+resoluções de `--ui-size` são apenas para capturas de diagnóstico.
 
 ## O controle
 
@@ -53,6 +60,10 @@ Tudo se faz com ele. Nada aqui exige teclado.
 
 Nas configuracoes: cima/baixo troca de secao, esquerda/direita escolhe a acao.
 Na fila de downloads: A pausa e retoma, X cancela, LB/RB troca a pasta.
+
+**Ajustes → Controle** permite seleção automática, Xbox ou PlayStation. Os
+atalhos usam os PNGs coloridos originais do Steam Input distribuídos pela Valve.
+Origem, mapeamento e preparação: [ícones dos controles](docs/CONTROLLER-GLYPHS.md).
 
 No teclado da tela: `A` digita, `X` apaga, `Y` alterna maiúscula, `LB` é
 espaço, `MENU` confirma e `B` cancela.
@@ -77,7 +88,10 @@ A varredura acontece **antes do primeiro quadro**, de propósito: 2,6 ms cabem
 na abertura, e pagar ali é o que faz a grade nascer certa em vez de trocar de
 conteúdo na frente da pessoa.
 
-Ainda não entram: Xbox/Microsoft Store instalados, Epic e GOG.
+Títulos Xbox conhecidos pela integração também entram quando seu pacote está
+registrado para o usuário Windows, a pasta existe e há um alvo de abertura.
+O histórico da conta sozinho não adiciona jogos à biblioteca. O catálogo de
+fontes tem sua própria aba. Epic e GOG ainda não têm descoberta automática.
 
 ## Xbox
 

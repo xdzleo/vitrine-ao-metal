@@ -92,7 +92,15 @@ impl CoverArray {
         width: u32,
         height: u32,
     ) -> windows::core::Result<Self> {
-        let capacity = wanted.max(MIN_CAPACITY);
+        Self::fixed(device, descriptor, wanted.max(MIN_CAPACITY), width, height)
+    }
+
+    /// Arte de interface tem uma única fatia; não reserva 256 wallpapers.
+    pub unsafe fn fixed(
+        device: &ID3D12Device, descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
+        capacity: u32, width: u32, height: u32,
+    ) -> windows::core::Result<Self> {
+        let capacity = capacity.max(1);
         let item_bytes = (width * height) as usize;
 
         let upload =
@@ -545,10 +553,10 @@ impl CoverArray {
             return Ok((0, 0.0));
         }
 
-        const CHUNK: usize = 64;
+        let chunk = self.queued.len().min(64).max(1);
         let staging = crate::create_upload_buffer(
             device,
-            (CHUNK * self.item_bytes) as u64,
+            (chunk * self.item_bytes) as u64,
         )?;
         let mut mapped = std::ptr::null_mut();
         staging.Map(0, None, Some(&mut mapped))?;
@@ -582,7 +590,7 @@ impl CoverArray {
         while !self.queued.is_empty() && self.next_slice < self.capacity {
             let batch: Vec<(String, PathBuf)> = self
                 .queued
-                .drain(..self.queued.len().min(CHUNK))
+                .drain(..self.queued.len().min(chunk))
                 .collect();
 
             allocator.Reset()?;
