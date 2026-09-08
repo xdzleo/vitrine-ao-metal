@@ -80,6 +80,7 @@ pub struct Achievement {
 /// O que a interface sabe sobre a conta neste instante.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub session_status: crate::xbox_session::Status,
     pub xuid: String,
     pub gamertag: Option<String>,
     /// A pontuacao total da conta, como texto — ela vem assim do servico.
@@ -101,6 +102,8 @@ pub struct Snapshot {
 }
 
 pub enum Command {
+    /// Read-only validation of this exact session, without reloading the catalogue.
+    CheckSession,
     Bridge(crate::achievement_watch::Earned),
     WatchAchievements(u64),
     /// Entra pela varredura de memória do aplicativo Xbox aberto.
@@ -224,6 +227,15 @@ impl Service {
                     let mut achievement_task: Option<tokio::task::JoinHandle<()>> = None;
                     while let Some(command) = inbox.recv().await {
                         match command {
+                            Command::CheckSession => {
+                                if let Some(session) = session.as_ref() {
+                                    worker.publish(|s| s.session_status.checking = true);
+                                    let result = check_session(&session.client, &session.xuid).await;
+                                    worker.publish(|s| s.session_status.complete(result, local_validation_time()));
+                                } else {
+                                    worker.publish(|s| s.session_status = Default::default());
+                                }
+                            }
                             Command::WatchAchievements(title_id) => {
                                 if let Some(task) = achievement_task.take() { task.abort(); }
                                 if let Some(session) = session.as_ref() {
@@ -268,6 +280,7 @@ impl Service {
                                 if let Some(task) = achievement_task.take() { task.abort(); }
                                 worker.publish(|s| {
                                     s.connecting = true;
+                                    s.session_status.checking = true;
                                     s.status = "procurando o app do Xbox".into();
                                 });
                                 match connect(&worker).await {
@@ -279,6 +292,7 @@ impl Service {
                                     }
                                     Err(error) => worker.publish(|s| {
                                         s.connecting = false;
+                                        s.session_status.checking = false;
                                         s.status = short(&error);
                                     }),
                                 }
@@ -473,6 +487,27 @@ struct Session {
     xuid: String,
 }
 
+fn local_validation_time() -> String {
+    let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}/{:02}/{:04} às {:02}:{:02}", time.wDay,time.wMonth,time.wYear,time.wHour,time.wMinute)
+}
+
+async fn check_session(client: &XboxClient, xuid: &str) -> crate::xbox_session::Health {
+    use crate::xbox_session::Health;
+    // Same accepted bearer and account. Never log, export or try to decode it.
+    match tokio::time::timeout(std::time::Duration::from_secs(15), validate::validate_token(client.xauth())).await {
+        Ok(Ok(profile)) => checked_account_health(xuid, profile.as_ref()),
+        Ok(Err(_)) | Err(_) => Health::Unavailable,
+    }
+}
+
+fn checked_account_health(xuid: &str, profile: Option<&validate::ValidatedProfile>) -> crate::xbox_session::Health {
+    use crate::xbox_session::Health;
+    if !xuid.is_empty() && profile.and_then(|p|p.xuid.as_deref()) == Some(xuid) {
+        Health::Validated
+    } else { Health::Rejected }
+}
+
 /// A batida de verdade: um POST no serviço de presença do Xbox.
 ///
 /// POR QUE `send_heartbeat` E NÃO `send_heartbeat_bulk`: o pedido em lote existe
@@ -543,6 +578,7 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
         s.gamertag = gamertag;
         s.connecting = false;
         s.status = "conta conectada".into();
+        s.session_status.complete(crate::xbox_session::Health::Validated, local_validation_time());
     });
 
     /* O RESTO DO PERFIL — pontuação e foto — vem de outra chamada.
@@ -637,6 +673,9 @@ async fn refresh_profile(shared: &Arc<Shared>, client: &XboxClient, xuid: &str) 
             let mut avatar = String::new();
             shared.publish(|s| {
                 apply_profile(s, &profile, xuid);
+                if profile.people.iter().any(|person| person.xuid.as_deref() == Some(xuid)) {
+                    s.session_status.complete(crate::xbox_session::Health::Validated, local_validation_time());
+                }
                 avatar.clone_from(&s.avatar_url);
             });
             // A foto não espera a fila de capas do catálogo. O cache e o
@@ -645,7 +684,10 @@ async fn refresh_profile(shared: &Arc<Shared>, client: &XboxClient, xuid: &str) 
                 fetch_icons(shared, &[avatar]).await;
             }
         }
-        Err(error) => { let message = short(&error); shared.publish(|s| s.status = format!("Perfil indisponível: {message}")); }
+        Err(error) => { let message = short(&error); shared.publish(|s| {
+            if error.is_unauthorized() { s.session_status.complete(crate::xbox_session::Health::Rejected, String::new()); }
+            s.status = format!("Perfil indisponível: {message}");
+        }); }
     }
 }
 
@@ -665,6 +707,7 @@ async fn load(
         Ok(list) => list,
         Err(error) => {
             shared.publish(|s| {
+                if error.is_unauthorized() { s.session_status.complete(crate::xbox_session::Health::Rejected, String::new()); }
                 s.connecting = false;
                 s.status = short(&error);
             });

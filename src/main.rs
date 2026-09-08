@@ -52,6 +52,7 @@ mod steam_account;
 mod text;
 mod theme;
 mod xbox;
+mod xbox_session;
 
 use std::cell::RefCell;
 use std::mem::{size_of, transmute};
@@ -758,6 +759,7 @@ unsafe fn run() -> windows::core::Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--notification-preview" => {},
+            "--preview-xbox-session" => { args.next(); },
             "--notification-json" | "--session-test-first" | "--session-test-second" => { args.next(); },
             "--controller-icons" => preview_controller = args.next().map(|v| controller_glyphs::Preference::parse(&v)),
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
@@ -1768,6 +1770,23 @@ unsafe fn run() -> windows::core::Result<()> {
     if let Some(at) = secao_config {
         ui.settings_section = at.min(layout::SettingsSection::ALL.len() - 1);
     }
+    if shot.is_some() {
+        let preview = std::env::args().collect::<Vec<_>>();
+        if let Some(pair) = preview.windows(2).find(|p|p[0] == "--preview-xbox-session") {
+            use xbox_session::Health;
+            // Capture-only data, never creates a service session or an Xbox identity.
+            ui.screen = layout::Screen::Settings;
+            ui.settings_section = layout::SettingsSection::ALL.len()-1;
+            ui.gamertag = Some("Perfil de demonstração".into());
+            ui.xbox_session.complete(Health::Validated,"08/09/2026 às 12:30".into());
+            match pair[1].as_str() {
+                "rejected" => ui.xbox_session.complete(Health::Rejected,String::new()),
+                "unavailable" => ui.xbox_session.complete(Health::Unavailable,String::new()),
+                "checking" => ui.xbox_session.checking = true,
+                _ => {}
+            }
+        }
+    }
     if let Some(at) = header_focus {
         ui.focus = layout::Focus::Header(at.min(layout::HEADER_ITEMS - 1));
     }
@@ -2474,7 +2493,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
         if (std::mem::take(&mut ui.wants_connect) || pending.connect) && !ui.connecting {
             ui.connecting = true;
-            service.send(if ui.xbox_xuid.is_empty() { xbox::Command::Connect } else { xbox::Command::Refresh });
+            service.send(if ui.xbox_xuid.is_empty() || ui.xbox_session.needs_login() { xbox::Command::Connect } else { xbox::Command::Refresh });
         }
 
         /* As configurações: abrir, fechar e as três ações sobre fontes.
@@ -2559,6 +2578,14 @@ unsafe fn run() -> windows::core::Result<()> {
 
             if let Some(acao) = escolhida.filter(|_| ui.keyboard.is_none()) {
                 match (secao, acao) {
+                    (layout::SettingsSection::Xbox, action) => {
+                        if !ui.xbox_session.checking && !ui.connecting {
+                            let reconnect = action == 1 || ui.xbox_xuid.is_empty() || ui.xbox_session.needs_login();
+                            ui.xbox_session.checking = true;
+                            if reconnect { ui.connecting = true; }
+                            service.send(if reconnect { xbox::Command::Connect } else { xbox::Command::CheckSession });
+                        }
+                    }
                     (layout::SettingsSection::Fontes, 0) => {
                         ui.source_draft.clear();
                         ui.keyboard =
@@ -2829,6 +2856,7 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.xbox_xuid = snapshot.xuid.clone();
             ui.gamertag = snapshot.gamertag.clone();
             ui.connecting = snapshot.connecting;
+            ui.xbox_session = snapshot.session_status.clone();
             ui.status = snapshot.status.clone();
             ui.gamerscore = snapshot.gamerscore.clone();
 

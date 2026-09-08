@@ -511,6 +511,7 @@ pub struct UiState {
     /// Gamertag da conta conectada, quando há uma.
     pub gamertag: Option<String>,
     pub xbox_xuid: String,
+    pub xbox_session: crate::xbox_session::Status,
     pub connecting: bool,
     pub status: String,
     /// As fontes de catálogo cadastradas.
@@ -618,6 +619,7 @@ impl Default for UiState {
             focus: Focus::Grid,
             gamertag: None,
             xbox_xuid: String::new(),
+            xbox_session: Default::default(),
             connecting: false,
             status: String::new(),
             sources: Vec::new(),
@@ -1636,15 +1638,17 @@ pub enum SettingsSection {
     Downloads,
     Som,
     Controle,
+    Xbox,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 5] = [
+    pub const ALL: [SettingsSection; 6] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
         SettingsSection::Som,
         SettingsSection::Controle,
+        SettingsSection::Xbox,
     ];
 
     pub fn title(self) -> &'static str {
@@ -1654,6 +1658,7 @@ impl SettingsSection {
             SettingsSection::Downloads => "Downloads",
             SettingsSection::Som => "Som",
             SettingsSection::Controle => "Controle",
+            SettingsSection::Xbox => "Xbox",
         }
     }
 
@@ -1666,6 +1671,7 @@ impl SettingsSection {
             SettingsSection::Downloads => "Onde os arquivos sao gravados",
             SettingsSection::Som => "O clique da navegacao",
             SettingsSection::Controle => "Símbolos dos botões na interface",
+            SettingsSection::Xbox => "Conta e validade da sessão",
         }
     }
 
@@ -1681,6 +1687,7 @@ impl SettingsSection {
             SettingsSection::Downloads => 1,
             SettingsSection::Som => 1,
             SettingsSection::Controle => 3,
+            SettingsSection::Xbox => 2,
         }
     }
 }
@@ -1713,6 +1720,12 @@ fn settings(
         }
         if *item == SettingsSection::Controle && ui.controller_art {
             list.controller_icon(ui,Button::Dpad,side+s(18.0),y+s(15.0),s(48.0),theme.foreground);
+        } else if *item == SettingsSection::Xbox {
+            if ui.avatar >= 0 {
+                list.icon(side+s(18.0),y+s(17.0),s(48.0),s(48.0),ui.avatar as u32,s(24.0));
+            } else if ui.console_art {
+                list.console_image(side+s(14.0),y+s(6.0),s(54.0),s(72.0),Some(6),if selected {1.0} else {0.66});
+            }
         } else if ui.console_art {
             list.console_image(side + s(14.0), y + s(6.0), s(54.0), s(72.0), Some(index as u32),
                 if selected {1.0} else {0.66});
@@ -1727,7 +1740,7 @@ fn settings(
     let heading = atlas.font(fonts.brand);
     if section == SettingsSection::Controle && ui.controller_art {
         list.controller_icon(ui,Button::Accept,width-side-s(146.0),top,s(120.0),theme.foreground);
-    } else if ui.console_art {
+    } else if section != SettingsSection::Xbox && ui.console_art {
         list.console_image(width - side - s(195.0), top - s(18.0), s(195.0), s(220.0),
             Some(ui.settings_section.min(3) as u32), 0.85);
     }
@@ -1738,6 +1751,7 @@ fn settings(
         SettingsSection::Downloads => "Escolha onde guardar seus próximos jogos.",
         SettingsSection::Som => "Um toque de som a cada movimento.",
         SettingsSection::Controle => "Os símbolos que aparecem nos seus atalhos.",
+        SettingsSection::Xbox => "Acompanhe o acesso à sua conta.",
     };
     let mut cy = y + heading.line_height + s(14.0);
     list.text(body, x, cy, &body.elide(description,w), theme.muted_text);
@@ -1753,11 +1767,27 @@ fn settings(
         SettingsSection::Downloads => ("LOCAL DOS DOWNLOADS", if ui.download_pasta.is_empty() { "Pasta padrão".into() } else { ui.download_pasta.clone() }),
         SettingsSection::Som => ("SONS DA INTERFACE", if ui.sound_on { "Ativados".into() } else { "Desativados".into() }),
         SettingsSection::Controle => ("BOTÕES DO CONTROLE", ui.controller_icons.label().into()),
+        SettingsSection::Xbox => ("SUA CONTA", ui.gamertag.clone().unwrap_or_else(|| "Conta não conectada".into())),
     };
     list.rect(x, cy, w, 1.0, alpha(theme.foreground,0.12),0.0);
     list.tracked_text(label,x,cy+s(20.0),eyebrow,theme.muted_text,1.2);
     list.text(body,x,cy+s(20.0)+label.line_height+s(6.0),&body.elide(&value,w),theme.foreground);
     cy += s(96.0);
+    if section == SettingsSection::Xbox {
+        list.text(body,x,cy,&body.elide(ui.xbox_session.label(),w),theme.accent);
+        cy += body.line_height + s(14.0);
+        list.text(label,x,cy,"VALIDADE DO TOKEN",theme.muted_text);
+        cy += label.line_height + s(5.0);
+        list.text(body,x,cy,"Não informada pelo login atual",theme.foreground);
+        cy += body.line_height + s(12.0);
+        let checked = if ui.xbox_session.validated_at.is_empty() { "Última validação: ainda não realizada".into() }
+            else { format!("Última validação: {}",ui.xbox_session.validated_at) };
+        list.text(label,x,cy,&label.elide(&checked,w),theme.muted_text);
+        cy += label.line_height + s(8.0);
+        let hint = if ui.status.is_empty() { "Verifique a sessão ou conecte sua conta novamente." } else { &ui.status };
+        list.text(label,x,cy,&label.elide(hint,w),theme.muted_text);
+        cy += label.line_height + s(24.0);
+    }
     if !ui.device_code.is_empty() && section == SettingsSection::Debrid {
         list.text(label,x,cy,"Abra real-debrid.com/device no celular",theme.accent);
         cy += label.line_height + s(12.0);
@@ -1768,6 +1798,9 @@ fn settings(
         SettingsSection::Downloads => &["Alterar pasta"],
         SettingsSection::Som => if ui.sound_on { &["Desativar sons"] } else { &["Ativar sons"] },
         SettingsSection::Controle => &["Detectar automaticamente", "Usar botões Xbox", "Usar botões PlayStation"],
+        SettingsSection::Xbox => if ui.xbox_session.checking || ui.connecting { &["Verificando…", "Conectar novamente"] }
+            else if ui.xbox_session.needs_login() { &["Conectar ao Xbox", "Conectar novamente"] }
+            else { &["Verificar sessão", "Conectar novamente"] },
     };
     let action_w = w.min(s(680.0));
     for (index, text) in actions.iter().enumerate() {
@@ -1790,7 +1823,8 @@ fn settings(
     }
     let bottom = height - s(42.0);
     list.prompt(label,ui,side,bottom,"[B] Voltar     [DPAD] Categorias / ações",theme.muted_text);
-    let state = if !ui.catalogue_status.is_empty() { &ui.catalogue_status } else { &ui.download_status };
+    let state = if section == SettingsSection::Xbox { "" }
+        else if !ui.catalogue_status.is_empty() { &ui.catalogue_status } else { &ui.download_status };
     if !state.is_empty() {
         list.text(label,x,bottom-label.line_height-s(18.0),&label.elide(state,w),theme.accent);
     }

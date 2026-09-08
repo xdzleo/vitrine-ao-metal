@@ -1,4 +1,14 @@
 use super::*;
+
+#[test]
+fn session_validation_must_match_the_connected_account() {
+    use crate::xbox_session::Health;
+    let same = validate::ValidatedProfile { gamertag: Some("Example".into()), xuid: Some("123".into()) };
+    assert_eq!(checked_account_health("123", Some(&same)), Health::Validated);
+    assert_eq!(checked_account_health("456", Some(&same)), Health::Rejected);
+    assert_eq!(checked_account_health("123", None), Health::Rejected);
+    assert_eq!(checked_account_health("", None), Health::Rejected);
+}
 use crate::library::{Library, Source, Completion};
 
 #[test]
