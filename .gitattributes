@@ -1,0 +1,6 @@
+# Preserve publisher originals and their recorded SHA-256 bytes on every checkout.
+assets/notifications/originals/* -text
+assets/notifications/*.ttf -text
+assets/notifications/*.bc7 -text
+# The SDK license is retained byte-for-byte, including the publisher's CR/space formatting.
+runtime_src/DirectStorage-LICENSE.txt -text -diff
