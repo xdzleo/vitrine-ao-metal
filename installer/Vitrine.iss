@@ -1,0 +1,143 @@
+; Build with scripts/build-installer.py. Only the explicit staged payload is shipped.
+#ifndef AppVersion
+  #error AppVersion is required
+#endif
+#ifndef PayloadDir
+  #error PayloadDir is required
+#endif
+#ifndef OutputDir
+  #error OutputDir is required
+#endif
+#ifdef SmokeTest
+  #define AppName "Vitrine Installer Test"
+  #define ProductKey "VitrineInstallerTest"
+  #define ProductId "Vitrine.InstallerTest"
+  #define AppPathName "vitrine-installer-test.exe"
+  #define OutputName "Vitrine-Installer-Test-Setup"
+#else
+  #define AppName "Vitrine"
+  #define ProductKey "Vitrine"
+  #define ProductId "Vitrine.Dashboard"
+  #define AppPathName "vitrine.exe"
+  #define OutputName "Vitrine-" + AppVersion + "-Setup"
+#endif
+
+[Setup]
+AppId={#ProductId}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher=Vitrine
+AppPublisherURL=https://github.com/xdzleo/vitrine-ao-metal
+AppSupportURL=https://github.com/xdzleo/vitrine-ao-metal/issues
+AppUpdatesURL=https://github.com/xdzleo/vitrine-ao-metal/releases
+VersionInfoVersion={#AppVersion}.0
+VersionInfoDescription=Instalador da Vitrine
+DefaultDirName={autopf}\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+UsePreviousAppDir=yes
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+SetupArchitecture=x64
+MinVersion=10.0.19041
+OutputDir={#OutputDir}
+OutputBaseFilename={#OutputName}
+SetupIconFile=..\assets\console\app.ico
+UninstallDisplayIcon={app}\vitrine.exe
+UninstallDisplayName={#AppName}
+WizardStyle=modern dark polar
+WizardSizePercent=110
+DisableWelcomePage=no
+Compression=lzma2/ultra64
+SolidCompression=yes
+CloseApplications=yes
+CloseApplicationsFilter=vitrine.exe,steam_achievements.exe
+RestartApplications=no
+ChangesAssociations=yes
+
+[Languages]
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+
+[Messages]
+WelcomeLabel2=Seu painel de jogos, pronto para a sala.%n%nA Vitrine será instalada com os componentes necessários, atalhos e desinstalador.%n%nContas, preferências, capas e jogos permanecem no perfil de cada usuário.
+FinishedLabel=A Vitrine foi instalada no seu computador.%n%nAbra pelo menu Iniciar ou pelo atalho da área de trabalho. Use o controle para navegar.
+
+[Tasks]
+Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; GroupDescription: "Atalhos:";
+
+[Files]
+Source: "{#VcRedist}"; Flags: dontcopy
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\{#AppName}"; Filename: "{app}\vitrine.exe"; WorkingDir: "{app}"; AppUserModelID: "{#ProductId}"
+Name: "{group}\Guia da Vitrine"; Filename: "{app}\docs\GUIA.html"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\vitrine.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "{#ProductId}"
+
+[Registry]
+Root: HKLM; Subkey: "Software\{#ProductKey}"; Flags: uninsdeletekeyifempty
+Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "Version"; ValueData: "{#AppVersion}"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "Publisher"; ValueData: "Vitrine"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; Flags: uninsdeletekeyifempty
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: ""; ValueData: "{app}\vitrine.exe"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\vitrine.exe"; Description: "Abrir a Vitrine"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[Code]
+var RuntimeRestart: Boolean;
+
+function IsProcessorFeaturePresent(Feature: Cardinal): Boolean;
+  external 'IsProcessorFeaturePresent@kernel32.dll stdcall';
+
+function InitializeSetup: Boolean;
+var Previous: String; Have, Offered: Int64;
+begin
+  Result := IsProcessorFeaturePresent(40); { PF_AVX2_INSTRUCTIONS_AVAILABLE }
+  if not Result then begin
+    SuppressibleMsgBox('Esta versão da Vitrine requer um processador x64 com AVX2.', mbError, MB_OK, IDOK);
+    exit;
+  end;
+  if RegQueryStringValue(HKLM64, 'Software\{#ProductKey}', 'Version', Previous) then
+    if StrToVersion(Previous, Have) and StrToVersion('{#AppVersion}', Offered) then
+      if ComparePackedVersion(Have, Offered) > 0 then begin
+        Result := False;
+        SuppressibleMsgBox('Uma versão mais recente da Vitrine já está instalada.', mbError, MB_OK, IDOK);
+      end;
+end;
+
+function RuntimeReady: Boolean;
+var InstalledVersion: String; Have, Need: Int64;
+begin
+  Result := GetVersionNumbersString(ExpandConstant('{sys}\vcruntime140.dll'), InstalledVersion);
+  if Result then
+    Result := StrToVersion(InstalledVersion, Have) and StrToVersion('{#VcVersion}', Need);
+  if Result then Result := ComparePackedVersion(Have, Need) >= 0;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var ExitCode: Integer;
+begin
+  Result := '';
+  if RuntimeReady then begin
+    Log('Microsoft Visual C++ x64: prerequisite already satisfied.');
+    exit;
+  end;
+  ExtractTemporaryFile('VC_redist.x64.exe');
+  if not Exec(ExpandConstant('{tmp}\VC_redist.x64.exe'), '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    Result := 'Não foi possível iniciar a instalação do componente Microsoft Visual C++. Tente novamente.'
+  else if (ExitCode = 3010) then RuntimeRestart := True
+  else if (ExitCode <> 0) and (ExitCode <> 1638) then
+    Result := Format('O componente Microsoft Visual C++ não pôde ser instalado (código %d).', [ExitCode]);
+  if (Result = '') and not RuntimeRestart and not RuntimeReady then
+    Result := 'O componente Microsoft Visual C++ ainda não está disponível. Reinicie o Windows e execute o instalador novamente.';
+end;
+
+function NeedRestart: Boolean;
+begin
+  Result := RuntimeRestart;
+end;

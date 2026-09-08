@@ -16,6 +16,10 @@
 //! de um quadro. Sem isso, a CPU corre à frente da placa e enfileira quadros
 //! que só aparecem depois — atraso que nenhuma otimização de desenho remove.
 
+// Release is a Windows GUI app: launching from Explorer never creates a console.
+// Redirected handles still carry diagnostics used by our CLI smoke tests.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod arena;
 mod bc7;
 mod cover_array;
@@ -27,6 +31,9 @@ mod debrid;
 mod download;
 mod dstorage;
 mod launch;
+mod game_session;
+mod achievement_watch;
+mod achievement_overlay;
 mod input;
 mod installed;
 mod installed_package;
@@ -90,6 +97,8 @@ struct Pending {
     up: u32,
     down: u32,
     accept: bool,
+    guide: bool,
+    test_switch: bool,
     back: bool,
     wheel: f32,
     quit: bool,
@@ -127,6 +136,8 @@ impl Pending {
             || self.right > 0
             || self.up > 0
             || self.down > 0
+            || self.test_switch
+            || self.guide
             || self.accept
             || self.back
             || self.wheel != 0.0
@@ -150,6 +161,7 @@ impl Pending {
 }
 
 thread_local! {
+    static SESSION_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
     /// A janela está na frente?
     ///
@@ -176,6 +188,7 @@ Texture2DArray<float4> ambiance : register(t3);
 Texture2DArray<float4> symbols : register(t4);
 Texture2DArray<float4> brand : register(t5);
 Texture2DArray<float4> controller_glyphs : register(t6);
+Texture2DArray<float4> notification_art : register(t7);
 SamplerState atlas_sampler : register(s0);
 
 struct VSIn {
@@ -236,6 +249,7 @@ float sd_round_box(float2 p, float2 b, float r) {
 
 float4 ps(VSOut i) : SV_TARGET {
     float mode = i.params.z;
+    if (mode > 9.5 && mode < 10.5) { return notification_art.Sample(atlas_sampler,float3(i.uv,0)) * i.fill.a; }
     if (mode > 8.5 && mode < 9.5) {
         // Imported colored PNGs, premultiplied offline. Theme RGB must never
         // recolor the controller artwork; only the prompt opacity applies.
@@ -269,7 +283,7 @@ float4 ps(VSOut i) : SV_TARGET {
         return float4(art * a, a);
     }
     if (i.params.z > 4.5) {
-        float coverage = saturate(0.5 - d);
+        float coverage = saturate(0.5 - d) * i.fill.a;
         float3 art = icons.Sample(atlas_sampler, float3(i.t, i.params.w)).rgb;
         return float4(art * coverage, coverage);
     }
@@ -307,6 +321,12 @@ float4 ps(VSOut i) : SV_TARGET {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        value if value == WM_APP + 10 && SESSION_TEST.with(std::cell::Cell::get) => {
+            PENDING.with(|p|p.borrow_mut().guide = true); LRESULT(0)
+        }
+        value if value == WM_APP + 11 && SESSION_TEST.with(std::cell::Cell::get) => {
+            PENDING.with(|p|p.borrow_mut().test_switch = true); LRESULT(0)
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -601,7 +621,7 @@ fn wants_frame(
         return true;
     }
     // Capas prontas esperando lugar no vetor de texturas.
-    covers_pending > 0
+    visivel && covers_pending > 0
 }
 
 /// Há quanto tempo este processo existe, em milissegundos.
@@ -737,6 +757,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--notification-preview" => {},
+            "--notification-json" | "--session-test-first" | "--session-test-second" => { args.next(); },
             "--controller-icons" => preview_controller = args.next().map(|v| controller_glyphs::Preference::parse(&v)),
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--shot" => shot = args.next(),
@@ -1107,7 +1129,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 7,
+        NumDescriptors: 8,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -1221,7 +1243,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 7,
+        NumDescriptors: 8,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -1613,6 +1635,16 @@ unsafe fn run() -> windows::core::Result<()> {
      * os títulos aparecem sem esperar rede nenhuma. */
     let catalogue = sources::Catalogue::open();
     let sources = sources::Service::start();
+    let sessions = game_session::Service::start();
+    let diagnostic_args: Vec<_> = std::env::args().collect();
+    let test_target = |flag:&str| diagnostic_args.windows(2).find(|p|p[0]==flag).map(|p|p[1].clone());
+    let test_first = test_target("--session-test-first"); let test_second = test_target("--session-test-second");
+    SESSION_TEST.with(|flag| flag.set(test_first.is_some()));
+    if let Some(target) = test_first {
+        sessions.send(game_session::Command::Launch(game_session::Game { name:"Teste de sessao 1".into(),target,..Default::default() }));
+    }
+    let mut active_game: Option<game_session::Game> = None;
+    let mut achievement_watch: Option<achievement_watch::SteamWatch> = None;
     let steam_service = steam_account::Service::start();
     let mut steam_version = 0u64;
     let mut sources_version = 0u64;
@@ -1788,6 +1820,24 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut frame = 0u64;
     /* O primeiro quadro sempre desenha; dai em diante so quando algo muda.
      * Ver a nota no laco. */
+    let notification_scale = (width as f32 / 1920.0).clamp(1.0,3.0);
+    let mut achievement_overlay: Option<achievement_overlay::Overlay> = None;
+    let preview_notification = std::env::args().any(|a|a == "--notification-preview");
+    let mut preview_earned = achievement_watch::Earned { key:"preview-only".into(), title:"Uma nova jornada".into(),
+        description:"Conquista desbloqueada durante o jogo".into(), icon_url:String::new(), xbox_title:None, xbox_account:String::new(), xbox_confirmed:true, gamerscore:25 };
+    if preview_notification {
+        if let Some(path) = std::env::args().collect::<Vec<_>>().windows(2).find(|pair|pair[0] == "--notification-json").map(|pair|pair[1].clone()) {
+            preview_earned = serde_json::from_slice(&std::fs::read(path).map_err(|_|windows::core::Error::from_win32())?)
+                .map_err(|_|windows::core::Error::from_win32())?;
+            // Capture-only fixture: fetch the supplied real icon; never submit achievements.
+            if !preview_earned.icon_url.is_empty() {
+                let rt = tokio::runtime::Runtime::new().map_err(|_|windows::core::Error::from_win32())?;
+                rt.block_on(covers::fetch_and_store(&[preview_earned.icon_url.clone()],icon_cache.root().to_path_buf(),128,128,|_,_|{}));
+                icon_array.preload_all(&device,&queue,&icon_cache)?;
+            }
+        }
+    }
+    let mut preview_sent = false;
     let mut dirty = true;
     let mut idle_wakeups = 0u64;
     let mut scroll_down = true;
@@ -1806,6 +1856,64 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if !running {
             break;
+        }
+
+        while let Some(event) = sessions.poll() {
+            dirty = true;
+            match event {
+                game_session::Event::Started(game) => {
+                    if active_game.as_ref().map(|g| &g.target) != Some(&game.target) {
+                        achievement_watch = if game.steam_id != 0 {
+                            match achievement_watch::SteamWatch::start(game.clone()) {
+                                Ok(watch) => Some(watch), Err(e) => { eprintln!("conquistas: {e}"); None }
+                            }
+                        } else { None };
+                        if let Some(title_id) = game.xbox_id {
+                            service.send(xbox::Command::PresenceStart { title_id });
+                            if game.steam_id == 0 { service.send(xbox::Command::WatchAchievements(title_id)); }
+                        }
+                    }
+                    ui.running_target = game.target.clone(); ui.running_name = game.name.clone();
+                    ui.status = format!("Em jogo: {} · PS / Xbox para continuar", game.name);
+                    active_game = Some(game);
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    ui.screen = layout::Screen::Library;
+                }
+                game_session::Event::Ended => {
+                    achievement_watch = None; active_game = None;
+                    ui.running_target.clear(); ui.running_name.clear();
+                    service.send(xbox::Command::PresenceStop);
+                    game_session::foreground(hwnd);
+                    ui.status = "O jogo fechou".into(); ui.screen = layout::Screen::Library;
+                }
+                game_session::Event::Error(error) => { ui.status = error; game_session::foreground(hwnd); }
+            }
+        }
+
+        let mut earned_events = Vec::new();
+        if let Some(watch) = achievement_watch.as_ref() {
+            while let Some(earned) = watch.poll() {
+                if earned.xbox_title.is_some() { service.send(xbox::Command::Bridge(earned.clone())); }
+                earned_events.push(earned);
+            }
+        }
+        while let Some(earned) = service.notification() { earned_events.push(earned); }
+        if preview_notification && !preview_sent { earned_events.push(preview_earned.clone()); preview_sent = true; }
+        for earned in earned_events {
+            if !earned.icon_url.is_empty() { sources.send(sources::Command::Icons(vec![earned.icon_url.clone()])); }
+            if achievement_overlay.is_none() {
+                match achievement_overlay::Overlay::new(&device,&queue,&pipeline,&root_signature,&srv_heap,notification_scale) {
+                    Ok(overlay) => achievement_overlay = Some(overlay),
+                    Err(e) => { ui.status = format!("Notificacao indisponivel: {e}"); eprintln!("{}",ui.status); }
+                }
+            }
+            if let Some(overlay) = achievement_overlay.as_mut() { overlay.push(earned); }
+        }
+        if let Some(overlay) = achievement_overlay.as_mut() {
+            match overlay.tick(&atlas,&fonts,&mut icon_array,&icon_cache) {
+                Ok(true) => if let Some(engine) = sound.as_ref() { engine.play(sound::Cue::Launch); },
+                Ok(false) => {}, Err(e) => { eprintln!("notificacao: {e}"); achievement_overlay = None; }
+            }
         }
 
         /* ---------------- dormir quando nada muda ----------------
@@ -1891,7 +1999,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let handles = [events.wake_handle()];
             MsgWaitForMultipleObjectsEx(
                 Some(&handles),
-                IDLE_TIMEOUT_MS,
+                achievement_overlay.as_ref().map_or(IDLE_TIMEOUT_MS, |overlay|overlay.timeout_ms()),
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             );
@@ -1914,7 +2022,7 @@ unsafe fn run() -> windows::core::Result<()> {
             reflex.begin_frame();
         }
 
-        WaitForSingleObjectEx(waitable, INFINITE, false);
+        // Frame pacing follows input and session servicing, never blocks a minimized window.
 
         // Daqui para a frente é trabalho nosso, e é isso que a marca delimita.
         if let Some(reflex) = reflex.as_ref() {
@@ -1941,6 +2049,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
         let mut oldest_event: Option<u64> = None;
         while let Some(event) = events.pop() {
+            if !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) { continue; }
             /* Só ação conta para a latência. A posição contínua do analógico é
              * publicada a cada relatório e não produz mudança nenhuma na tela;
              * incluí-la mediria o tempo desde a leitura inicial da abertura,
@@ -1949,6 +2058,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 oldest_event = Some(oldest_event.map_or(event.at, |at: u64| at.min(event.at)));
             }
             match event.kind {
+                input::Kind::Guide => pending.guide = true,
                 input::Kind::ControllerChanged(family) => ui.controller = family,
                 input::Kind::Move(input::Direction::Up) => pending.up += 1,
                 input::Kind::Move(input::Direction::Down) => pending.down += 1,
@@ -2160,51 +2270,14 @@ unsafe fn run() -> windows::core::Result<()> {
                              * janela é sem borda e cobre o monitor inteiro; se
                              * continuasse ali, o jogo abriria atrás dela e a
                              * pessoa veria o menu. */
-                            match launch::play(&uri, hwnd) {
-                                launch::Started::Watched => {
-                                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                                    ui.screen = layout::Screen::Library;
-                                    ui.status = "jogando".into();
-
-                                    /* O PERFIL DO XBOX PASSA A MOSTRAR O JOGO.
-                                     *
-                                     * SÓ NESTE RAMO, e a razão é o repouso: a
-                                     * presença é um laço que acorda de três em
-                                     * três minutos, e ele só pode existir
-                                     * enquanto alguém sabe que o jogo ainda
-                                     * está aberto. Aqui a vigia de processo
-                                     * existe e vai mandar `WM_GAME_ENDED`; no
-                                     * ramo `Blind` não existe, e ligar a
-                                     * presença lá seria criar um laço que
-                                     * ninguém desliga — a máquina acordando
-                                     * para sempre e o perfil afirmando um jogo
-                                     * que fechou faz horas. Presença que não
-                                     * sabe terminar é pior que presença
-                                     * nenhuma.
-                                     *
-                                     * SEM PAR NO XBOX NÃO ACONTECE NADA: um
-                                     * título chutado escreveria no perfil da
-                                     * pessoa que ela está jogando outra coisa. */
-                                    if let Some(title_id) =
-                                        presence_title_for(&lib, game, xbox_games.as_deref())
-                                    {
-                                        service.send(xbox::Command::PresenceStart { title_id });
-                                    }
-                                }
-                                /* ABRIU SEM DAR PARA OBSERVAR. A tela some do
-                                 * mesmo jeito, e a volta continua sendo a da
-                                 * pessoa — que é como era antes de existir
-                                 * vigia. Dizer isso na faixa é melhor que
-                                 * fingir que sabemos. */
-                                launch::Started::Blind => {
-                                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                                    ui.screen = layout::Screen::Library;
-                                    ui.status = "abri o jogo".into();
-                                }
-                                launch::Started::Failed => {
-                                    ui.status = "nao consegui abrir esse titulo".into();
-                                }
-                            }
+                            let game = game_session::Game {
+                                target: uri.clone(), name: lib.title(game).to_owned(),
+                                steam_id: if lib.source[game] == library::Source::Steam { lib.title_id[game] as u32 } else { 0 },
+                                xbox_id: presence_title_for(&lib, game, xbox_games.as_deref()),
+                                xbox_account: service.account_id(),
+                            };
+                            ui.status = format!("Abrindo {}...", game.name);
+                            sessions.send(game_session::Command::Launch(game));
                         }
                     }
                     layout::DetailAction::Back => ui.screen = layout::Screen::Library,
@@ -2301,22 +2374,21 @@ unsafe fn run() -> windows::core::Result<()> {
          * plano, somos o candidato natural e a chamada passa. Quando não passa, a
          * janela ainda foi restaurada e pisca na barra, que é o que qualquer
          * outro programa faria. Não há truque melhor que não seja roubo. */
-        if pending.game_ended {
-            /* O PERFIL PARA DE MOSTRAR O JOGO, e é a primeira coisa a fazer
-             * porque é a única que fala com o mundo de fora.
-             *
-             * MANDAR SEM SABER SE HÁ PRESENÇA NO AR É DE PROPÓSITO: o serviço
-             * trata "parar o que não começou" como nada acontecendo, e a
-             * alternativa — a interface guardar se ligou ou não — seria o mesmo
-             * estado em dois lugares, com o dia em que eles discordarem
-             * terminando num laço que ninguém desliga. */
-            service.send(xbox::Command::PresenceStop);
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+        if pending.test_switch {
+            if let Some(target) = test_second.as_ref() {
+                sessions.send(game_session::Command::Launch(game_session::Game { name:"Teste de sessao 2".into(),target:target.clone(),..Default::default() }));
             }
-            ui.screen = layout::Screen::Library;
-            ui.status = "o jogo fechou".into();
+        }
+        if pending.guide {
+            if VISIVEL.with(std::cell::Cell::get) && active_game.is_some() {
+                sessions.send(game_session::Command::Resume);
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            } else {
+                game_session::foreground(hwnd);
+                ui.screen = layout::Screen::Library;
+                ui.keyboard = None;
+                if let Some(game) = active_game.as_ref() { ui.status = format!("Em jogo: {} · PS / Xbox para continuar", game.name); }
+            }
         }
 
         /* O SOM SAI DAQUI, DEPOIS DE A ENTRADA JÁ TER SIDO TRATADA.
@@ -2566,9 +2638,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     .create(true)
                     .append(true)
                     .open(&path);
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &path.to_string_lossy()])
-                    .spawn();
+                launch::hand_to_system(&path.to_string_lossy());
             }
         }
 
@@ -2828,6 +2898,11 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        if !VISIVEL.with(std::cell::Cell::get) && shot.is_none() {
+            dirty = false;
+            continue;
+        }
+        if WaitForSingleObjectEx(waitable, 50, false) == windows::Win32::Foundation::WAIT_TIMEOUT { continue; }
         let index = swap_chain.GetCurrentBackBufferIndex() as usize;
         let region = index * region_bytes;
 
@@ -2913,10 +2988,13 @@ unsafe fn run() -> windows::core::Result<()> {
 
         // A geometria já recebe os índices associados acima. Inclusive o
         // último lote aparece neste quadro, antes de voltar ao repouso.
-        let quads = layout::build(
+        let mut quads = layout::build(
             &arena, MAX_QUADS, &theme, &atlas, &fonts, &lib, &visible, &ui,
             width as f32, height as f32,
         ).expect("a arena não coube o quadro");
+        if preview_notification {
+            achievement_overlay::draw(&mut quads,&atlas,&fonts,&preview_earned,icon_array.slice_of(&preview_earned.icon_url),2.0,notification_scale);
+        }
         peak_quads = peak_quads.max(quads.len());
         std::ptr::copy_nonoverlapping(quads.as_slice().as_ptr() as *const u8,
             instance_ptr.add(region), quads.len() * quad_bytes);
@@ -3168,6 +3246,7 @@ unsafe fn run() -> windows::core::Result<()> {
 /// Fica separado do laço porque a bancada de medição precisa exatamente do
 /// mesmo atlas: comparar montagens com fontes diferentes não compararia nada.
 fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
+    achievement_overlay::register_fonts();
     let ui_px = |pixels: f32| (pixels * (width / 1920.0).max(0.75)).round() as u32;
     // O título sobre a capa acompanha a largura do cartão, que depende do
     // monitor; os outros tamanhos são fixos, como no original.
@@ -3191,9 +3270,12 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
         // que é de 1600 de largura, escalados para esta tela.
         FontKey::new(detail_px(width, 48.0), Weight::Bold),
         FontKey::new(detail_px(width, 20.0), Weight::DemiBold),
+        FontKey { px:(14.0*(width/1920.0).clamp(1.0,3.0)).round() as u32, weight:Weight::Normal, family:Some("Noto Sans") },
+        FontKey { px:(14.0*(width/1920.0).clamp(1.0,3.0)).round() as u32, weight:Weight::Bold, family:Some("Noto Sans") },
     ];
 
     let fonts = Fonts {
+        notification:15, notification_bold:16,
         spacing_scale: theme::metrics::spacing_scale(width),
         brand: 0,
         micro: 1,
@@ -4959,10 +5041,9 @@ fn xbox_title_for(
         return None;
     }
 
-    games
-        .iter()
-        .find(|entry| steam_account::normalize_achievement(&entry.name) == wanted)
-        .map(|entry| entry.title_id)
+    let mut matches = games.iter().filter(|entry| steam_account::normalize_achievement(&entry.name) == wanted);
+    let first = matches.next()?;
+    (!matches.any(|entry| entry.title_id != first.title_id)).then_some(first.title_id)
 }
 
 /// Qual título do Xbox afirmar quando este jogo abrir.

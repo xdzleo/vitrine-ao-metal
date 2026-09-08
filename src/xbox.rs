@@ -101,6 +101,8 @@ pub struct Snapshot {
 }
 
 pub enum Command {
+    Bridge(crate::achievement_watch::Earned),
+    WatchAchievements(u64),
     /// Entra pela varredura de memória do aplicativo Xbox aberto.
     Connect,
     /// Consulta as conquistas do título; usa o índice local como alternativa.
@@ -138,6 +140,7 @@ pub enum Command {
 pub struct SyncReport {
     /// Quantas casaram e o Xbox aceitou.
     pub unlocked: usize,
+    pub confirmed: Vec<Achievement>,
     /// Quantas já estavam obtidas lá.
     pub already: usize,
     /// Nomes que não têm par no Xbox.
@@ -149,6 +152,7 @@ pub struct SyncReport {
 struct Shared {
     version: AtomicU64,
     snapshot: Mutex<Snapshot>,
+    notifications: Mutex<std::collections::VecDeque<crate::achievement_watch::Earned>>,
 }
 
 impl Shared {
@@ -176,6 +180,7 @@ impl Service {
         let shared = Arc::new(Shared {
             version: AtomicU64::new(0),
             snapshot: Mutex::new(Snapshot::default()),
+            notifications: Mutex::new(std::collections::VecDeque::new()),
         });
 
         let worker = shared.clone();
@@ -216,9 +221,51 @@ impl Service {
                     let mut presence: crate::presence::Vigia<tokio::task::JoinHandle<()>> =
                         crate::presence::Vigia::new();
 
+                    let mut achievement_task: Option<tokio::task::JoinHandle<()>> = None;
                     while let Some(command) = inbox.recv().await {
                         match command {
+                            Command::WatchAchievements(title_id) => {
+                                if let Some(task) = achievement_task.take() { task.abort(); }
+                                if let Some(session) = session.as_ref() {
+                                    let client = session.client.clone(); let xuid = session.xuid.clone(); let worker = worker.clone();
+                                    achievement_task = Some(tokio::spawn(async move {
+                                        let mut delta = crate::achievement_watch::Delta::default();
+                                        loop {
+                                            client.clear_achievements_cache();
+                                            if let Ok(response) = client.get_achievements_for_title(&xuid, &title_id.to_string()).await {
+                                                let list: Vec<_> = response.achievements.into_iter().map(map_achievement).collect();
+                                                let ids = delta.observe(list.iter().map(|a|(a.id.clone(),a.unlocked)));
+                                                let mut queue = worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                for a in list.into_iter().filter(|a|ids.contains(&a.id)) {
+                                                    queue.push_back(crate::achievement_watch::Earned {
+                                                        key:format!("xbox:{title_id}:{}",a.id), title:a.name, description:a.description,
+                                                        icon_url:a.icon_url, xbox_title:Some(title_id), xbox_account:xuid.clone(), xbox_confirmed:true, gamerscore:a.gamerscore,
+                                                    });
+                                                }
+                                            }
+                                            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                                        }
+                                    }));
+                                }
+                            }
+                            Command::Bridge(mut earned) => {
+                                let (Some(session), Some(title_id)) = (session.as_ref(), earned.xbox_title) else { continue; };
+                                if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid { continue; }
+                                refresh_achievements(&worker, session, &mut index, title_id).await;
+                                let report = sync_from_steam(&worker, session, &index, title_id, &[earned.title.clone()]).await;
+                                if let Some(confirmed) = report.confirmed.first() {
+                                    earned.xbox_confirmed = true; earned.gamerscore = confirmed.gamerscore;
+                                    if earned.icon_url.is_empty() { earned.icon_url = confirmed.icon_url.clone(); }
+                                    if let Some(list) = index.get_mut(&title_id) {
+                                        for a in list { if a.id == confirmed.id { a.unlocked = true; } }
+                                    }
+                                    worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(earned);
+                                } else if !report.failed.is_empty() {
+                                    worker.publish(|s|s.status = format!("Xbox nao confirmou a conquista: {}",report.failed.join(", ")));
+                                }
+                            }
                             Command::Connect => {
+                                if let Some(task) = achievement_task.take() { task.abort(); }
                                 worker.publish(|s| {
                                     s.connecting = true;
                                     s.status = "procurando o app do Xbox".into();
@@ -268,15 +315,8 @@ impl Service {
                                  * destrancado, e a pessoa apertaria de novo. */
                                 if report.unlocked > 0 {
                                     if let Some(list) = index.get_mut(&title_id) {
-                                        let wanted: std::collections::HashSet<String> =
-                                            unlocked_names
-                                                .iter()
-                                                .map(|name| normalize(name))
-                                                .collect();
                                         for achievement in list.iter_mut() {
-                                            if wanted.contains(&normalize(&achievement.name)) {
-                                                achievement.unlocked = true;
-                                            }
+                                            if report.confirmed.iter().any(|ok|ok.id == achievement.id) { achievement.unlocked = true; }
                                         }
                                         let published = list.clone();
                                         worker.publish(move |s| {
@@ -346,6 +386,7 @@ impl Service {
                                 );
                             }
                             Command::PresenceStop => {
+                                if let Some(task) = achievement_task.take() { task.abort(); }
                                 /* PARAR DE BATER É O DESLIGAMENTO INTEIRO. Não
                                  * há DELETE porque o DELETE do Xbox não tem
                                  * escopo e apagaria a presença de tudo o que
@@ -399,6 +440,12 @@ impl Service {
         Self { commands, shared }
     }
 
+    pub fn account_id(&self) -> String {
+        self.shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).xuid.clone()
+    }
+    pub fn notification(&self) -> Option<crate::achievement_watch::Earned> {
+        self.shared.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop_front()
+    }
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
@@ -809,17 +856,7 @@ async fn sync_from_steam(
         return report;
     };
 
-    /* Índice por nome normalizado. A PRIMEIRA GANHA quando duas conquistas
-     * normalizam igual: preferir uma delas por critério inventado seria pior
-     * que escolher a que veio primeiro, que ao menos é estável. */
-    let mut by_name: std::collections::HashMap<String, &Achievement> =
-        std::collections::HashMap::new();
-    for achievement in list {
-        let key = normalize(&achievement.name);
-        if !key.is_empty() {
-            by_name.entry(key).or_insert(achievement);
-        }
-    }
+    let by_name = unique_achievement_names(list);
 
     let Ok(xuid) = xau_core::types::Xuid::try_from(session.xuid.as_str()) else {
         report.failed.push("identificador da conta invalido".into());
@@ -832,7 +869,7 @@ async fn sync_from_steam(
 
     let total = unlocked_names.len();
     for (done, name) in unlocked_names.iter().enumerate() {
-        let Some(target) = by_name.get(&normalize(name)) else {
+        let Some(Some(target)) = by_name.get(&normalize(name)) else {
             report.unmatched.push(name.clone());
             continue;
         };
@@ -841,6 +878,7 @@ async fn sync_from_steam(
         // sincroniza duas vezes, e escrever de novo não muda nada.
         if target.unlocked {
             report.already += 1;
+            report.confirmed.push((*target).clone());
             continue;
         }
 
@@ -854,7 +892,21 @@ async fn sync_from_steam(
             .unlock_achievement(&title, &xuid, &achievement_id)
             .await
         {
-            Ok(_) => report.unlocked += 1,
+            Ok(_) => {
+                // POST accepted is not enough for an "unlocked" badge. Read back
+                // the exact achievement from the same authenticated account.
+                let mut confirmed = None;
+                for attempt in 0..3 {
+                    if attempt > 0 { tokio::time::sleep(std::time::Duration::from_secs(2)).await; }
+                    session.client.clear_achievements_cache();
+                    if let Ok(response) = session.client.get_achievements_for_title(&session.xuid,&title_id.to_string()).await {
+                        confirmed = response.achievements.into_iter().map(map_achievement).find(|a|a.id == target.id && a.unlocked);
+                        if confirmed.is_some() { break; }
+                    }
+                }
+                if let Some(achievement) = confirmed { report.unlocked += 1; report.confirmed.push(achievement); }
+                else { report.failed.push(format!("{name}: Xbox ainda nao confirmou o desbloqueio")); }
+            },
             Err(error) => {
                 report.failed.push(format!("{name}: {}", short(&error)));
             }
@@ -867,4 +919,27 @@ async fn sync_from_steam(
     }
 
     report
+}
+
+fn unique_achievement_names(list: &[Achievement]) -> std::collections::HashMap<String, Option<&Achievement>> {
+    let mut result = std::collections::HashMap::new();
+    for achievement in list {
+        let key = normalize(&achievement.name);
+        if !key.is_empty() {
+            result.entry(key).and_modify(|found: &mut Option<&Achievement>| {
+                if found.is_some_and(|a| a.id != achievement.id) { *found = None; }
+            }).or_insert(Some(achievement));
+        }
+    }
+    result
+}
+#[cfg(test)]
+mod bridge_regressions {
+    use super::*;
+    #[test]
+    fn ambiguous_names_never_choose_the_first_achievement() {
+        let list = vec![Achievement { id:"1".into(), name:"Vitoria!".into(), ..Default::default() },
+            Achievement { id:"2".into(), name:"Vitoria".into(), ..Default::default() }];
+        assert!(unique_achievement_names(&list)["vitoria"].is_none());
+    }
 }

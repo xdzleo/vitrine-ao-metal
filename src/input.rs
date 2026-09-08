@@ -76,6 +76,8 @@ pub enum Direction {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     ControllerChanged(crate::controller_glyphs::Family),
+    /// Botao central, observado inclusive com o dashboard em segundo plano.
+    Guide,
     /// Direcional, analógico ou chapéu, já resolvido em direção.
     Move(Direction),
     /// Confirmar. `A` no Xbox, cruz no PlayStation.
@@ -736,6 +738,8 @@ unsafe fn run_xinput(
     let mut trigger_left = false;
     let mut trigger_right = false;
 
+    let read_extended = xinput_extended();
+    let mut guide = GuideEdge::default();
     let mut previous_packet = 0u32;
     let mut previous_at = 0u64;
 
@@ -745,11 +749,13 @@ unsafe fn run_xinput(
         }
 
         let mut state = XINPUT_STATE::default();
-        if XInputGetState(slot, &mut state) != 0 {
+        let status = match read_extended { Some(read) => read(slot, &mut state), None => XInputGetState(slot, &mut state) };
+        if status != 0 {
             navigator.release();
             break; // desconectou: volta a procurar
         }
 
+        guide.update(state.Gamepad.wButtons.0 & 0x0400 != 0, qpc(), queue);
         if state.dwPacketNumber == previous_packet {
             continue;
         }
@@ -834,6 +840,7 @@ fn hid_button_map(family: crate::controller_glyphs::Family) -> [(u32,Kind);9] {
 
 /// Um controle HID aberto, com o que é preciso para interpretar os relatórios.
 struct HidGamepad {
+    product: u16,
     family: crate::controller_glyphs::Family,
     handle: HANDLE,
     preparsed: PHIDP_PREPARSED_DATA,
@@ -999,6 +1006,7 @@ impl HidGamepad {
         let mut attributes = HIDD_ATTRIBUTES { Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
         let _ = HidD_GetAttributes(handle, &mut attributes);
         Some(Self {
+            product: attributes.ProductID,
             family: crate::controller_glyphs::Family::from_usb(attributes.VendorID),
             handle,
             preparsed,
@@ -1030,6 +1038,7 @@ impl HidGamepad {
 
         let mut report = vec![0u8; self.report_len];
         let mut previous_at = 0u64;
+        let mut guide = GuideEdge::default();
         let mut buttons_previous = 0u32;
 
         /* A NUMERAÇÃO É A DO RELATÓRIO, e num controle genérico ela segue a
@@ -1090,6 +1099,9 @@ impl HidGamepad {
             previous_at = at;
 
             let slice = &mut report[..transferred as usize];
+            if self.family == crate::controller_glyphs::Family::PlayStation {
+                guide.update(sony_guide(self.product, slice), at, queue);
+            }
 
             let x = normalize(self.value(slice, 0x30), self.x_range);
             let y = normalize(self.value(slice, 0x31), self.y_range);
@@ -1347,5 +1359,62 @@ mod tests {
             assert_eq!(queue.pop().map(|e|e.kind),Some(expected));
             assert_eq!(queue.pop(),None);
         }
+    }
+}
+
+// Ordinal 100 is a compatibility path also used by the Hydra reference.
+// Resolve only from System32; the public API remains the fallback.
+type XInputExtended = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+unsafe fn xinput_extended() -> Option<XInputExtended> {
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    static API: std::sync::OnceLock<Option<XInputExtended>> = std::sync::OnceLock::new();
+    *API.get_or_init(|| {
+        for name in [windows::core::w!("xinput1_4.dll"), windows::core::w!("xinput1_3.dll")] {
+            if let Ok(module) = LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+                if let Some(proc) = GetProcAddress(module, windows::core::PCSTR(100usize as *const u8)) {
+                    return Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputExtended>(proc));
+                }
+            }
+        }
+        None
+    })
+}
+#[derive(Default)]
+struct GuideEdge(bool);
+impl GuideEdge {
+    fn update(&mut self, down: bool, at: u64, queue: &EventQueue) {
+        if down && !self.0 { queue.push(InputEvent::new(Kind::Guide, at)); }
+        self.0 = down;
+    }
+}
+fn sony_guide(product: u16, report: &[u8]) -> bool {
+    let offset = match (product, report.first().copied()) {
+        (0x0ce6 | 0x0df2, Some(0x01)) => 10, // DualSense / Edge USB
+        (0x0ce6 | 0x0df2, Some(0x31)) => 11, // Bluetooth, enhanced report
+        (0x05c4 | 0x09cc | 0x0ba0, Some(0x01)) => 7, // DS4 USB / adapter
+        (0x05c4 | 0x09cc, Some(0x11)) => 9,
+        _ => return false,
+    };
+    report.get(offset).is_some_and(|byte| byte & 1 != 0)
+}
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+    #[test]
+    fn sony_usb_and_bluetooth_and_short_reports() {
+        for (pid, id, offset) in [(0x0ce6,1,10),(0x0df2,0x31,11),(0x05c4,1,7),(0x09cc,0x11,9)] {
+            let mut report = [0u8;78]; report[0] = id; report[offset] = 1;
+            assert!(sony_guide(pid,&report));
+            assert!(!sony_guide(pid,&report[..offset]));
+            report[offset] = 2; assert!(!sony_guide(pid,&report));
+        }
+        assert!(!sony_guide(0xffff,&[1;78]));
+    }
+    #[test]
+    fn one_event_per_press_even_when_xinput_packet_does_not_change() {
+        let q = EventQueue::new(); let mut edge = GuideEdge::default();
+        for down in [false,true,true,true,false,true] { edge.update(down,1,&q); }
+        assert_eq!(q.pop().unwrap().kind,Kind::Guide);
+        assert_eq!(q.pop().unwrap().kind,Kind::Guide); assert!(q.pop().is_none());
     }
 }

@@ -24,7 +24,7 @@ Medidos, não estimados — RTX 5090, Ryzen 9800X3D, 2560x1440, 359 Hz:
 
 O custo por quadro depende do tamanho da janela, não do tamanho da biblioteca.
 
-As releases usam PGO, que valeu 20% na carga medida acima, e AVX2 —
+Os builds usados nas medições acima usam PGO, que valeu 20% nessa carga, e AVX2 —
 `target-cpu=native` foi **medido e saiu pior**. A tabela inteira, incluindo
 tudo o que foi testado e perdeu, está em [docs/PLANO.md](docs/PLANO.md).
 
@@ -39,8 +39,13 @@ As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build 
 copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
 três vezes mais lenta.
 
-O pacote da release também inclui `steam_achievements.exe` e `assets/console`.
-Extraia o ZIP inteiro para manter o auxiliar Steam e as artes junto do programa.
+Para instalar, execute **`Vitrine-1.4.0-Setup.exe`**. Ele instala em
+`C:\Program Files\Vitrine`, cria os atalhos e registra a Vitrine e o
+desinstalador no Windows. Inclui as DLLs, o auxiliar Steam, as artes e o
+runtime Visual C++ quando necessário. A versão instalada abre sem terminal.
+Atualização e remoção preservam os dados em `%LOCALAPPDATA%\Vitrine` e os jogos.
+Detalhes: [instalação](docs/INSTALACAO.md) e [guia](docs/GUIA.html).
+
 O build comum usa as otimizações de release; `scripts/pgo.sh` adiciona PGO.
 
 A janela usa a resolução ativa do monitor, incluindo 3840×2160 nativo. As

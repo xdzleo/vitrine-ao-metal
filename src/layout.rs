@@ -276,6 +276,8 @@ fn tracked_width(font: &Font, s: &str, tracking: f32) -> f32 {
 /// atlas. Guardar índices em vez de referências evita empréstimos cruzados.
 #[derive(Clone, Copy)]
 pub struct Fonts {
+    pub notification: usize,
+    pub notification_bold: usize,
     pub spacing_scale: f32,
     pub brand: usize,
     pub micro: usize,
@@ -492,6 +494,8 @@ pub struct SourceRow {
 }
 
 pub struct UiState {
+    pub running_target: String,
+    pub running_name: String,
     pub controller: Family,
     pub controller_icons: Preference,
     pub controller_art: bool,
@@ -598,6 +602,8 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            running_target: String::new(),
+            running_name: String::new(),
             controller: Family::Xbox,
             controller_icons: Preference::Auto,
             controller_art: false,
@@ -957,7 +963,7 @@ fn detail(
 
     // O verbo muda com a fonte: o que está no catálogo se baixa, o que está
     // instalado se joga. É o mesmo botão, e é a ação principal dos dois casos.
-    let primary_label = match source {
+    let primary_label = if !ui.running_target.is_empty() && ui.running_target == library.target(game) { "CONTINUAR JOGO" } else { match source {
         Source::Catalogue => "BAIXAR",
         /* O QUE A VITRINE BAIXOU NEM SEMPRE SE JOGA, E O BOTÃO TEM QUE DIZER
          * ISSO. Um repack cujo conteúdo é `.rar` termina numa pasta, e um chip
@@ -972,7 +978,7 @@ fn detail(
          * opera com um. Não extraímos — ver a nota em `download::varrer_pasta`. */
         Source::Local => rotulo_local(library.target(game)),
         _ => "\u{25b6} JOGAR",
-    };
+    }};
     x += chip(
         list,
         theme,
@@ -2120,10 +2126,11 @@ fn library_footer(list: &mut QuadList, theme: &Theme, atlas: &Atlas,
     let font = atlas.font(fonts.micro);
     let hints = "[A] Abrir   [X] Favoritar   [Y] Buscar   [LB] [RB] Fontes   [MENU] Ajustes";
     let hints_w = list.prompt(font, ui, side, y+(48.0*scale-font.line_height)*0.5, hints, theme.muted_text);
-    if !ui.status.is_empty() {
+    let footer_status = if ui.running_name.is_empty() { ui.status.clone() } else { format!("EM JOGO · {} · PS / Xbox: continuar", ui.running_name) };
+    if !footer_status.is_empty() {
         let available = width - side * 2.0 - hints_w - 40.0;
         if available > 80.0 {
-            let status = font.elide(&ui.status, available);
+            let status = font.elide(&footer_status, available);
             list.text_centered_y(font, width - side - font.measure(&status), y,
                 48.0, &status, theme.accent);
         }
@@ -2172,6 +2179,7 @@ fn cards(
                 cell_y,
                 grid,
                 ui.focus == Focus::Grid && slot == ui.selected,
+                !ui.running_target.is_empty() && ui.running_target == library.target(game),
             );
         }
     }
@@ -2189,6 +2197,7 @@ fn card(
     cell_y: f32,
     grid: &Grid,
     current: bool,
+    playing: bool,
 ) {
     let x = cell_x + m::CARD_INSET_X;
     let y = cell_y + m::CARD_INSET_Y;
@@ -2321,7 +2330,7 @@ fn card(
      * texto, então um número dentro dela faria a pílula respirar duas vezes por
      * segundo em todo cartão visível — e transformar `u8` em texto aqui dentro
      * seria `format!` no laço do quadro. O número mora na barra e na fila. */
-    let completion = library.completion[game];
+    let completion = if playing { Completion::Playing } else { library.completion[game] };
     if baixando <= 100 {
         let font = atlas.font(fonts.micro_bold);
         let label = "BAIXANDO";

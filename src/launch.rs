@@ -68,11 +68,7 @@ pub enum Started {
 ///
 /// `hwnd` recebe `WM_GAME_ENDED` quando o processo termina.
 pub fn play(uri: &str, hwnd: HWND) -> Started {
-    let pid = if let Some(aumid) = uri.strip_prefix(PACKAGE_PREFIX) {
-        activate_package(aumid)
-    } else {
-        run_and_get_process(uri)
-    };
+    let pid = start_process(uri);
 
     match pid {
         Some(pid) if pid != 0 => {
@@ -82,6 +78,19 @@ pub fn play(uri: &str, hwnd: HWND) -> Started {
         Some(_) => Started::Blind,
         None => Started::Failed,
     }
+}
+
+pub(crate) fn start_process(uri: &str) -> Option<u32> {
+    if let Some(aumid) = uri.strip_prefix(PACKAGE_PREFIX) { activate_package(aumid) }
+    else { run_and_get_process(uri) }
+}
+
+/// Preserve the actual launch handle so termination cannot target a reused PID.
+pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
+    if let Some(aumid) = uri.strip_prefix(PACKAGE_PREFIX) {
+        let pid = activate_package(aumid)?;
+        unsafe { OpenProcess(PROCESS_SYNCHRONIZE | windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() }
+    } else { run_and_get_handle(uri) }
 }
 
 /// Entrega um endereço a quem o sistema tiver registrado para ele.
@@ -149,6 +158,10 @@ fn activate_package(aumid: &str) -> Option<u32> {
 
 /// Abre qualquer outra coisa, pedindo o processo de volta.
 fn run_and_get_process(uri: &str) -> Option<u32> {
+    let handle = run_and_get_handle(uri)?;
+    unsafe { let pid = if handle.is_invalid() { 0 } else { GetProcessId(handle) }; let _ = CloseHandle(handle); Some(pid) }
+}
+fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
     unsafe {
         let verb = HSTRING::from("open");
         let file = HSTRING::from(uri);
@@ -169,12 +182,10 @@ fn run_and_get_process(uri: &str) -> Option<u32> {
         if info.hProcess.is_invalid() {
             // Abriu, mas quem atendeu já estava rodando — um navegador aberto,
             // por exemplo. Não há processo novo para observar.
-            return Some(0);
+            return Some(HANDLE::default());
         }
 
-        let pid = GetProcessId(info.hProcess);
-        let _ = CloseHandle(info.hProcess);
-        Some(pid)
+        Some(info.hProcess)
     }
 }
 

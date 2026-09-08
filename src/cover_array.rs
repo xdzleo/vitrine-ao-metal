@@ -208,6 +208,20 @@ impl CoverArray {
     ///
     /// Percorrer o diretório custa uma ida ao disco, então isto NÃO roda todo
     /// quadro: só quando algo indica que o cache mudou.
+    /// Put the toast's one icon ahead of background catalogue artwork.
+    pub fn prioritize(&mut self, cache: &covers::Cache, key: &str) -> bool {
+        let stem = covers::Cache::file_name(key);
+        if self.resident.contains_key(&stem) { return false; }
+        if let Some(i) = self.queued.iter().position(|(name,_)|name == &stem) {
+            self.queued.swap(0,i); return true;
+        }
+        for ext in ["bc7g","bc7"] {
+            let path = cache.root().join(format!("{stem}.{ext}"));
+            if path.is_file() { self.queued.insert(0,(stem,path)); return true; }
+        }
+        false
+    }
+
     pub fn scan(&mut self, cache: &covers::Cache) {
         for path in cache.files() {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {

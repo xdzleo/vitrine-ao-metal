@@ -161,10 +161,12 @@ fn helper() -> Option<PathBuf> {
 }
 
 fn run(app_id: u32, args: &[&str]) -> Result<HelperOutput, String> {
+    use std::os::windows::process::CommandExt;
     let helper = helper().ok_or("o auxiliar de conquistas da Steam nao esta ao lado do programa")?;
     let root = crate::installed::steam_root().ok_or("a Steam nao foi encontrada")?;
 
     let output = std::process::Command::new(&helper)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW, including when the dashboard has no console.
         .arg(root.as_os_str())
         .arg(app_id.to_string())
         .args(args)

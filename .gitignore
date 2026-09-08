@@ -11,3 +11,4 @@ runtime/
 # Worktrees dos agentes e estado de sessao. Nao e fonte.
 .claude/
 /artifacts/
+/scripts/__pycache__/

@@ -1,0 +1,31 @@
+{
+  "repository": "https://github.com/xdzleo/Hydra-xbox-steam",
+  "theme": "hydra",
+  "artwork": [
+    {
+      "file": "trophy.svg",
+      "sha256": "3187c933e5a3f3c924a8c5c95935442509ece3ebd90822553b31943531db250d",
+      "source": "src\\renderer\\src\\assets\\icons\\trophy.svg"
+    },
+    {
+      "file": "ellipses.png",
+      "sha256": "a5978b97bf4c1df6a7f19a7577f4dfcb6fe7ba9a4d377f105e02fbb431961573",
+      "source": "src\\renderer\\src\\assets\\icons\\ellipses.png"
+    },
+    {
+      "file": "xbox.svg",
+      "sha256": "777fb88befd06bc2f0e3c3532dd9be29a1fa03433ceddfa7c54d5286c5704d37",
+      "source": "src\\renderer\\src\\assets\\icons\\xbox.svg"
+    },
+    {
+      "file": "noto-sans-latin-400-normal.woff2",
+      "sha256": "09aee8065d25508f23a4c3d92cd777ac869c52d93fd868a88f025d888a7937d6",
+      "source": "node_modules\\@fontsource\\noto-sans\\files\\noto-sans-latin-400-normal.woff2"
+    },
+    {
+      "file": "noto-sans-latin-700-normal.woff2",
+      "sha256": "e77bfe1db912f687b0319b60de158cfada67f89c8ee4f8e2bd6020f970accbfb",
+      "source": "node_modules\\@fontsource\\noto-sans\\files\\noto-sans-latin-700-normal.woff2"
+    }
+  ]
+}

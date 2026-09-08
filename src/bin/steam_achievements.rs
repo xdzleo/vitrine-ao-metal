@@ -277,7 +277,7 @@ impl SteamClient {
             .to_owned()
     }
 
-    unsafe fn achievement_state(&self, id: &str) -> (bool, Option<u32>) {
+    unsafe fn achievement_state(&self, id: &str) -> Option<(bool, Option<u32>)> {
         let call: unsafe extern "C" fn(
             *mut c_void,
             *const c_char,
@@ -289,17 +289,17 @@ impl SteamClient {
         ));
 
         let Ok(id) = CString::new(id) else {
-            return (false, None);
+            return None;
         };
 
         let mut achieved = false;
         let mut unlock_time: u32 = 0;
 
         if !call(self.stats, id.as_ptr(), &mut achieved, &mut unlock_time) {
-            return (false, None);
+            return None;
         }
 
-        (achieved, if unlock_time > 0 { Some(unlock_time) } else { None })
+        Some((achieved, if unlock_time > 0 { Some(unlock_time) } else { None }))
     }
 
     unsafe fn set_achievement(&self, id: &str, unlocked: bool) -> bool {
@@ -326,7 +326,7 @@ impl SteamClient {
         call(self.stats)
     }
 
-    unsafe fn list(&self) -> Vec<Achievement> {
+    unsafe fn list(&self) -> Option<Vec<Achievement>> {
         let count = self.achievement_count();
         let mut achievements = Vec::with_capacity(count as usize);
 
@@ -335,7 +335,7 @@ impl SteamClient {
                 continue;
             };
 
-            let (unlocked, unlock_time) = self.achievement_state(&id);
+            let (unlocked, unlock_time) = self.achievement_state(&id)?;
             let name = self.display_attribute(&id, "name");
             let description = self.display_attribute(&id, "desc");
 
@@ -348,7 +348,7 @@ impl SteamClient {
             });
         }
 
-        achievements
+        Some(achievements)
     }
 }
 
@@ -400,13 +400,26 @@ fn main() {
 
     match command.as_str() {
         "list" => {
-            let achievements = unsafe { client.list() };
+            let achievements = unsafe { client.list() }.unwrap_or_else(|| fail("A Steam ainda nao forneceu os estados das conquistas"));
             print(&Output::Ok {
                 app_id,
                 achievements,
             });
         }
 
+        "watch" => {
+            use std::io::Write;
+            let mut previous = String::new();
+            loop {
+                if let Some(achievements) = unsafe { client.list() } {
+                    let json = serde_json::to_string(&Output::Ok { app_id, achievements }).unwrap_or_default();
+                    if json != previous { println!("{json}"); previous = json; }
+                    else { println!("{{\"status\":\"heartbeat\"}}"); }
+                } else { println!("{{\"status\":\"waiting\"}}"); }
+                if std::io::stdout().flush().is_err() { break; }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
         "unlock" | "lock" => {
             let unlocking = command == "unlock";
             let ids = &args[3..];

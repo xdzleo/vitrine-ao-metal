@@ -1,0 +1,87 @@
+"""Build the Windows installer from an explicit payload, never a developer directory.
+
+Requires Inno Setup 7 and the Microsoft-signed VC_redist.x64.exe. No network,
+credential access, app data or tool installation is performed by this script.
+"""
+from pathlib import Path
+import argparse, hashlib, json, os, struct, subprocess, tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def command(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True, encoding='utf-8').strip()
+
+def powershell(script):
+    # Windows PowerShell must not inherit PowerShell 7's incompatible module path.
+    env = {k:v for k,v in os.environ.items() if k.lower() != 'psmodulepath'}
+    return subprocess.check_output(['powershell', '-NoProfile', '-Command', script],
+        cwd=ROOT, text=True, encoding='utf-8', env=env).strip()
+
+def quoted(path):
+    return "'" + str(path).replace("'", "''") + "'"
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--iscc', type=Path, default=ROOT/'artifacts/installer-tools/InnoSetup/ISCC.exe')
+    p.add_argument('--vc-redist', type=Path, default=ROOT/'artifacts/installer-tools/VC_redist.x64.exe')
+    p.add_argument('--smoke-test', action='store_true', help='Use a disjoint installation and registry identity')
+    p.add_argument('--allow-dirty', action='store_true', help='Development verification only; marks the build manifest')
+    args = p.parse_args()
+    dirty = bool(command('git', 'status', '--porcelain'))
+    if dirty and not args.allow_dirty:
+        raise SystemExit('Commit the validated source before building a release installer.')
+    version = tomllib.loads((ROOT/'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
+    out = ROOT/'artifacts/releases'/version
+    out.mkdir(parents=True, exist_ok=True)
+    stage = out/('payload-test' if args.smoke_test else 'payload')
+    # Refuse stale staging files instead of silently shipping them.
+    if stage.exists():
+        raise SystemExit(f'Staging directory already exists: {stage}. Review/remove it before rebuilding.')
+    vc = json.loads(powershell(
+        f"$p={quoted(args.vc_redist.resolve())}; $s=Get-AuthenticodeSignature -LiteralPath $p; "
+        "@{status=[string]$s.Status; publisher=$s.SignerCertificate.Subject; "
+        "version=(Get-Item -LiteralPath $p).VersionInfo.FileVersion} | ConvertTo-Json -Compress"))
+    if vc['status'] != 'Valid' or 'O=Microsoft Corporation' not in vc['publisher']:
+        raise SystemExit('Visual C++ redistributable signature is not valid Microsoft code.')
+    payload = {}
+    def add(source, name):
+        payload[name] = Path(source).read_bytes()
+    for name in ['vitrine.exe', 'steam_achievements.exe', 'dstorage.dll', 'dstoragecore.dll']:
+        add(ROOT/'target/release'/name, name)
+        if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
+    image = payload['vitrine.exe']; pe = struct.unpack_from('<I', image, 60)[0]
+    if struct.unpack_from('<H', image, pe+24+68)[0] != 2:
+        raise SystemExit('vitrine.exe must use Windows GUI subsystem, without a console.')
+    binary_version = powershell(f"(Get-Item -LiteralPath {quoted(ROOT/'target/release/vitrine.exe')}).VersionInfo.ProductVersion")
+    if binary_version != version+'.0': raise SystemExit('Stale executable version: '+binary_version)
+    for name in ['ambient', 'symbols', 'brand', 'controllers']:
+        rel = f'assets/console/{name}/61a273e74ec6fc88.bc7'
+        add(ROOT/'target/release'/rel, rel)
+        if payload[rel] != (ROOT/rel).read_bytes(): raise SystemExit('Stale art: '+name)
+    for name in ['CONTROLLER-NOTICES.md', 'controller-provenance.json']:
+        add(ROOT/'assets/console'/name, 'licenses/controllers/'+name)
+    for name in ['NOTICES.md', 'Hydra-MIT.txt', 'NotoSans-OFL.txt', 'provenance.json']:
+        add(ROOT/'assets/notifications'/name, 'licenses/notifications/'+name)
+    add(ROOT/'docs/GUIA.html', 'docs/GUIA.html')
+    add(ROOT/f'docs/RELEASE-{version}.md', 'docs/RELEASE-NOTES.md')
+    add(ROOT/'docs/INSTALACAO.md', 'docs/INSTALACAO.md')
+    add(ROOT/'runtime_src/DirectStorage-LICENSE.txt', 'licenses/DirectStorage-LICENSE.txt')
+    manifest = {'version': version, 'commit': command('git', 'rev-parse', 'HEAD'), 'dirty': dirty,
+        'rustc': command('rustc', '--version'), 'target_cpu': 'x86-64-v3', 'lto': 'fat', 'pgo': False,
+        'subsystem': 'Windows GUI', 'scope': 'machine', 'vc_runtime': vc['version'],
+        'vc_redist_sha256': hashlib.sha256(args.vc_redist.read_bytes()).hexdigest(),
+        'files': {n:{'bytes':len(d), 'sha256':hashlib.sha256(d).hexdigest()} for n,d in sorted(payload.items())}}
+    payload['BUILD.json'] = (json.dumps(manifest, indent=2)+'\n').encode()
+    for name, data in payload.items():
+        target = stage/name; target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(data)
+    argv = [str(args.iscc.resolve()), '/Qp', f'/DAppVersion={version}', f'/DPayloadDir={stage}',
+            f'/DOutputDir={out}', f'/DVcRedist={args.vc_redist.resolve()}', f'/DVcVersion={vc["version"]}']
+    if args.smoke_test: argv.append('/DSmokeTest')
+    subprocess.run(argv+[str(ROOT/'installer/Vitrine.iss')], cwd=ROOT, check=True)
+    setup = out/('Vitrine-Installer-Test-Setup.exe' if args.smoke_test else f'Vitrine-{version}-Setup.exe')
+    digest = hashlib.sha256(setup.read_bytes()).hexdigest()
+    setup.with_suffix('.exe.sha256').write_text(f'{digest}  {setup.name}\n', encoding='ascii')
+    print(json.dumps({'installer':str(setup), 'bytes':setup.stat().st_size,'sha256':digest,'files':len(payload),'dirty':dirty}))
+
+if __name__ == '__main__':
+    main()

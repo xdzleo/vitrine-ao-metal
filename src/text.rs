@@ -57,11 +57,12 @@ impl Weight {
 pub struct FontKey {
     pub px: u32,
     pub weight: Weight,
+    pub family: Option<&'static str>,
 }
 
 impl FontKey {
     pub fn new(px: u32, weight: Weight) -> Self {
-        Self { px, weight }
+        Self { px, weight, family: None }
     }
 }
 
@@ -247,6 +248,8 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
     let mut shelf: i32 = 0;
 
     for key in keys {
+        let override_family = key.family.map(|name|name.encode_utf16().collect::<Vec<_>>());
+        let family = override_family.as_ref().unwrap_or(&family);
         let mut logfont = LOGFONTW {
             lfHeight: -(key.px as i32),
             lfWeight: key.weight.gdi(),
