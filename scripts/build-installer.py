@@ -57,10 +57,10 @@ def main():
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
     torrent=json.loads((ROOT/'vendor/aria2/provenance.json').read_text())
     for name,expected in torrent['files'].items():
-        path=ROOT/'target/release'/name if name=='aria2c.exe' else ROOT/'vendor/aria2'/name
+        path=ROOT/'target/release/media'/name if name=='aria2c.exe' else ROOT/'vendor/aria2'/name
         data=path.read_bytes()
         if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified torrent runtime: '+name)
-        payload[name if name=='aria2c.exe' else 'licenses/aria2/'+name]=data
+        payload['media/'+name if name=='aria2c.exe' else 'licenses/aria2/'+name]=data
     source=ROOT/'vendor/aria2/aria2-1.37.0.tar.xz'
     if hashlib.sha256(source.read_bytes()).hexdigest()!=torrent['source_sha256']: raise SystemExit('Unverified torrent source archive')
     for name in ['aria2-1.37.0.tar.xz','provenance.json','NOTICES.md']:

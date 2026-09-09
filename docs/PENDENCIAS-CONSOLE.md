@@ -13,9 +13,9 @@ Trabalho individual em 09/09/2026. Nenhum agente adicional. Testes exclusivament
 - [x] Torrent interno com aria2 oficial isolado: fila, progresso, pausa, retomada, SHA256, arquivos de controle persistentes e sem terminal.
 - [x] Sete fontes testadas ao vivo e pelo leitor Rust real. Não foram baixados jogos comerciais.
 - [x] Emuladores e Clássicos: perfis equivalentes aos usados na referência Hydra local, navegador por controle, cadastro/remoção de pastas, scanner de arquivos instalados e execução rastreada.
-- [x] Suíte: 227 testes do aplicativo, 5 do helper e 29 do supervisor — 261 aprovados. Quatro integrações ficam ignoradas por padrão; três foram executadas separadamente abaixo. A quarta abre janelas e não foi rodada neste trabalho.
+- [x] Suíte: 227 testes do aplicativo, 5 do helper e 29 do supervisor — 261 aprovados. Cinco integrações ficam ignoradas por padrão no aplicativo (uma delas também compila no supervisor). Torrent, emuladores, fontes e pacote de atualização são executadas separadamente; a integração antiga que abre janelas não é rodada neste trabalho.
 - [x] Renderização oculta: Home, biblioteca, configurações, 5.000 entradas e navegador de Clássicos em 3840×2160; teclados de chave/API e fontes, confirmação de saída e B repetido exercitados.
-- [ ] Instalador final: testar instalação, atualização, execução oculta e desinstalação sob identidade de teste; publicar nova versão após validar.
+- [x] Instalador: instalação, atualização, execução oculta, motor de torrent e desinstalação aprovados sob identidade separada em Program Files. Pacote final e publicação: consultar VALIDATION.json da release.
 
 ## Evidências reproduzíveis
 
@@ -45,3 +45,5 @@ O tempo até estado observado inclui IPC e leitura do arquivo de diagnóstico. O
 O Windows mantém UAC, tela de segurança e janelas de privilégios superiores. A Vitrine usa APIs documentadas; não injeta código, muda afinidade USB, remove políticas do sistema ou encerra processos alheios.
 
 DirectStorage/DX12/BC7 permanecem no caminho nativo existente. O scanner de ROMs não busca automaticamente capas específicas das plataformas nem instala BIOS/firmware. Consulte DOWNLOADS-CLASSICOS.md.
+
+O runtime de torrent fica em `media/aria2c.exe`, prefixo já permitido pelo atualizador e supervisor 1.8.0. O ZIP completo é conferido pelo próprio stage/verificador, sem ativar uma versão no perfil real.

@@ -687,4 +687,19 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), b"{bad");
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    #[ignore = "Checks an explicitly provided release ZIP in an isolated artifacts directory"]
+    fn verifies_release_package_without_activation(){
+        let package=PathBuf::from(std::env::var_os("VITRINE_RELEASE_PACKAGE").expect("release package"));
+        let root=PathBuf::from(std::env::var_os("VITRINE_RELEASE_TEST_ROOT").expect("isolated root"));
+        assert!(root.starts_with(Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts")));
+        assert!(!root.exists(),"Never reuse an update store for this test");
+        let slot=stage(&root,&package,&sha256(&package).unwrap(),"1.8.0").unwrap();
+        verify_slot(&root,&slot).unwrap();let manifest=manifest(&root,&slot).unwrap();
+        assert!(manifest.files.contains_key("media/aria2c.exe"));
+        assert!(!manifest.files.contains_key("aria2c.exe"));
+        assert!(load(&root).unwrap().active.is_none());
+        println!("verified_release_package={} files={} minimum_supervisor={} activated=false",manifest.version,manifest.files.len(),manifest.minimum_supervisor);
+    }
+
 }

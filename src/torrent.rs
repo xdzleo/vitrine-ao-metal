@@ -45,7 +45,7 @@ impl Drop for Engine {
 fn binary() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     let parent = exe.parent().unwrap_or(Path::new("."));
-    let path = parent.join("aria2c.exe");
+    let path = parent.join("media/aria2c.exe");
     #[cfg(test)]
     if !path.is_file() {
         return PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/aria2/aria2c.exe");
