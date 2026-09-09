@@ -386,6 +386,69 @@ fn check_status(status: reqwest::StatusCode) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Maintainer-only integration against an uploaded release asset. Credentials
+    /// come from a short-lived test environment, never developer app preferences.
+    #[test]
+    #[ignore = "requires an uploaded private release and an isolated QA profile"]
+    fn private_package_download() {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("isolated LOCALAPPDATA"));
+        let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("artifacts/VitrineUpdateQA")
+            .canonicalize()
+            .unwrap();
+        assert!(local.canonicalize().unwrap().starts_with(&sandbox));
+        let secret = zeroize::Zeroizing::new(
+            std::env::var("VITRINE_UPDATE_QA_TOKEN").expect("temporary credential"),
+        );
+        let id = std::env::var("VITRINE_UPDATE_QA_RELEASE")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let path = credential();
+        assert!(!path.exists());
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        crate::secrets::save(&path, &secret).unwrap();
+        let _remove = Remove(path);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let release: Release = rt.block_on(async {
+            let response = reqwest::Client::new()
+                .get(format!("{REPO}/releases/{id}"))
+                .header("User-Agent", "Vitrine-package-QA")
+                .bearer_auth(secret.as_str())
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+        });
+        let mut client = Client {
+            release: Some(release),
+            staged: None,
+        };
+        client.run(Work::Download, |_| {}).unwrap();
+        let slot = client.staged.unwrap();
+        store::verify_slot(&store::root(), &slot).unwrap();
+        let m = store::manifest(&store::root(), &slot).unwrap();
+        assert_eq!(m.version, env!("CARGO_PKG_VERSION"));
+        assert!(store::load(&store::root()).unwrap().active.is_none());
+        std::fs::write(
+            local.join("package-result.json"),
+            serde_json::json!({
+                "release_id":id,"version":m.version,"verified_files":m.files.len(),
+                "private_download_verified":true,"activated":false
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
     #[test]
     fn redirects_never_allow_unrelated_hosts_or_cleartext() {
         for url in [
