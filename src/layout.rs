@@ -276,6 +276,8 @@ fn tracked_width(font: &Font, s: &str, tracking: f32) -> f32 {
 /// atlas. Guardar índices em vez de referências evita empréstimos cruzados.
 #[derive(Clone, Copy)]
 pub struct Fonts {
+    pub settings_title: usize,
+    pub system_icons: usize,
     pub notification: usize,
     pub notification_bold: usize,
     pub spacing_scale: f32,
@@ -605,6 +607,7 @@ pub struct UiState {
     pub settings_section: usize,
     /// Qual acao da secao esta em foco.
     pub settings_action: usize,
+    pub settings_focus: crate::settings_screen::Focus,
     pub folder_draft: String,
     pub downloads_ativos: u8,
     pub downloads_falhas: u8,
@@ -673,6 +676,7 @@ impl Default for UiState {
             download_pasta: String::new(),
             settings_section: 0,
             settings_action: 0,
+            settings_focus: Default::default(),
             folder_draft: String::new(),
             downloads_ativos: 0,
             downloads_falhas: 0,
@@ -768,6 +772,14 @@ pub fn build<'a>(
         return Some(list);
     }
 
+    if ui.screen == Screen::Settings {
+        crate::settings_screen::draw(&mut list, atlas, fonts, ui, width, height);
+        if let Some(board) = ui.keyboard.as_ref() {
+            keyboard(&mut list, atlas, fonts, theme, ui, board, typing_text(ui, board.target), width, height);
+        }
+        return Some(list);
+    }
+
     /* A ficha é uma tela inteira e substitui a biblioteca, ao contrário das
      * configurações, que são uma sobreposição. Desenhar a grade atrás dela
      * seria trabalho jogado fora, já que nada dela apareceria. */
@@ -826,14 +838,6 @@ pub fn build<'a>(
         return Some(list);
     }
 
-    if ui.screen == Screen::Settings {
-        settings(&mut list, theme, atlas, fonts, ui, width, height);
-        if let Some(board) = ui.keyboard.as_ref() {
-            let text = typing_text(ui, board.target);
-            keyboard(&mut list, atlas, fonts, theme, ui, board, text, width, height);
-        }
-        return Some(list);
-    }
 
     let grid = grid_of(width, height, visible.len());
     if visible.is_empty() {
@@ -1800,154 +1804,6 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
     list.prompt(small,ui,left,height-s(60.0),"[LB] Teclado    [RB] Mouse    PS / Xbox: voltar à Vitrine",theme.muted_text);
 }
 
-fn settings(
-    list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
-    ui: &UiState, width: f32, height: f32,
-) {
-    let s = |v: f32| v * (width / 1600.0);
-    let side = m::page_side(width);
-    let title = atlas.font(fonts.detail_title);
-    let body = atlas.font(fonts.chip);
-    let label = atlas.font(fonts.micro);
-    let section = SettingsSection::ALL[ui.settings_section.min(SettingsSection::ALL.len()-1)];
-    let top = s(118.0).max(128.0);
-    list.text(title, side, top, "Configurações", theme.bright_foreground);
-    list.text(label, side, top + title.line_height + s(8.0),
-        "Deixe tudo pronto para jogar.", theme.muted_text);
-
-    let nav_y = top + title.line_height + s(66.0);
-    let nav_w = width * 0.29;
-    let row_h = s(82.0).min((height - s(75.0) - nav_y) / SettingsSection::ALL.len() as f32 - s(10.0));
-    for (index, item) in SettingsSection::ALL.iter().enumerate() {
-        let y = nav_y + index as f32 * (row_h + s(10.0));
-        let selected = index == ui.settings_section;
-        if selected {
-            list.ramp(side, y, nav_w, row_h, alpha(theme.accent, 0.16),
-                alpha(theme.accent, 0.0), s(12.0));
-            list.rect(side, y + s(24.0), 3.0, row_h - s(48.0), theme.accent, 1.5);
-        }
-        let ih=s(72.0).min(row_h-s(8.0));let iw=ih*0.75;
-        if *item == SettingsSection::Controle && ui.controller_art {
-            list.controller_icon(ui,Button::Dpad,side+s(18.0),y+(row_h-s(48.0))*0.5,s(48.0),theme.foreground);
-        } else if *item == SettingsSection::Xbox {
-            if ui.avatar >= 0 {
-                list.icon(side+s(18.0),y+(row_h-s(48.0))*0.5,s(48.0),s(48.0),ui.avatar as u32,s(24.0));
-            } else if ui.console_art {
-                list.console_image(side+s(41.0)-iw*0.5,y+(row_h-ih)*0.5,iw,ih,Some(6),if selected {1.0} else {0.66});
-            }
-        } else if ui.console_art {
-            list.console_image(side+s(41.0)-iw*0.5,y+(row_h-ih)*0.5,iw,ih,Some(if *item==SettingsSection::Aplicativos {7}else if *item==SettingsSection::Sistema {5}else{index.min(4) as u32}),
-                if selected {1.0} else {0.66});
-        }
-        list.text_centered_y(body, side + s(86.0), y, row_h, item.title(),
-            if selected {theme.bright_foreground} else {theme.muted_text});
-    }
-
-    let x = width * 0.395;
-    let w = width - side - x;
-    let y = nav_y;
-    let heading = atlas.font(fonts.brand);
-    if section == SettingsSection::Controle && ui.controller_art {
-        list.controller_icon(ui,Button::Accept,width-side-s(146.0),top,s(120.0),theme.foreground);
-    } else if section != SettingsSection::Xbox && ui.console_art {
-        list.console_image(width - side - s(195.0), top - s(18.0), s(195.0), s(220.0),
-            Some(if section==SettingsSection::Aplicativos {7}else if section==SettingsSection::Sistema {5}else{ui.settings_section.min(3) as u32}), 0.85);
-    }
-    list.text(heading, x, y, section.title(), theme.bright_foreground);
-    let description = match section {
-        SettingsSection::Fontes => "Descubra jogos nas suas fontes favoritas.",
-        SettingsSection::Debrid => "Sua conta. Seus downloads, em um só lugar.",
-        SettingsSection::Downloads => "Escolha onde guardar seus próximos jogos.",
-        SettingsSection::Som => "Um toque de som a cada movimento.",
-        SettingsSection::Controle => "Os símbolos que aparecem nos seus atalhos.",
-        SettingsSection::Aplicativos => "Navegue em launchers sem sair do sofá.",
-        SettingsSection::Xbox => "Acompanhe o acesso à sua conta.",
-        SettingsSection::Sistema => "Cuide do painel sem sair do controle.",
-        SettingsSection::Emulators => "Seus consoles clássicos, na biblioteca da Vitrine.",
-    };
-    let mut cy = y + heading.line_height + s(14.0);
-    list.text(body, x, cy, &body.elide(description,w), theme.muted_text);
-    cy += body.line_height + s(36.0);
-
-    let (eyebrow, value): (&str, String) = match section {
-        SettingsSection::Fontes => ("FONTES DE JOGOS", if ui.sources.is_empty() {
-            "Nenhuma fonte adicionada".into()
-        } else { format!("{} fontes · {} jogos", ui.sources.len(), ui.sources.iter().map(|v|v.titles).sum::<usize>()) }),
-        SettingsSection::Debrid => ("REAL-DEBRID", if !ui.device_code.is_empty() {
-            format!("Seu código: {}",ui.device_code)
-        } else if ui.debrid_ok { "Chave salva".into() } else { "Conta não conectada".into() }),
-        SettingsSection::Downloads => ("LOCAL DOS DOWNLOADS", if ui.download_pasta.is_empty() { "Pasta padrão".into() } else { ui.download_pasta.clone() }),
-        SettingsSection::Som => ("SONS DA INTERFACE", if ui.sound_on { "Ativados".into() } else { "Desativados".into() }),
-        SettingsSection::Controle => ("BOTÕES DO CONTROLE", ui.controller_icons.label().into()),
-        SettingsSection::Aplicativos => ("ASSISTENTE DE CONTROLE", if ui.bridge_auto {"Automático ao iniciar jogos".into()} else {"Ativação manual".into()}),
-        SettingsSection::Sistema => ("RECUPERAÇÃO DO PAINEL", "Reinício, compatibilidade e diagnóstico".into()),
-        SettingsSection::Emulators => ("JOGOS CLÁSSICOS", "Configure emuladores e escolha suas pastas pelo controle".into()),
-        SettingsSection::Xbox => ("SUA CONTA", ui.gamertag.clone().unwrap_or_else(|| "Conta não conectada".into())),
-    };
-    list.rect(x, cy, w, 1.0, alpha(theme.foreground,0.12),0.0);
-    list.tracked_text(label,x,cy+s(20.0),eyebrow,theme.muted_text,1.2);
-    list.text(body,x,cy+s(20.0)+label.line_height+s(6.0),&body.elide(&value,w),theme.foreground);
-    cy += s(96.0);
-    if section == SettingsSection::Xbox {
-        list.text(body,x,cy,&body.elide(ui.xbox_session.label(),w),theme.accent);
-        cy += body.line_height + s(14.0);
-        list.text(label,x,cy,"VALIDADE DO TOKEN",theme.muted_text);
-        cy += label.line_height + s(5.0);
-        list.text(body,x,cy,"Não informada pelo login atual",theme.foreground);
-        cy += body.line_height + s(12.0);
-        let checked = if ui.xbox_session.validated_at.is_empty() { "Última validação: ainda não realizada".into() }
-            else { format!("Última validação: {}",ui.xbox_session.validated_at) };
-        list.text(label,x,cy,&label.elide(&checked,w),theme.muted_text);
-        cy += label.line_height + s(8.0);
-        let hint = if ui.status.is_empty() { "Verifique a sessão ou conecte sua conta novamente." } else { &ui.status };
-        list.text(label,x,cy,&label.elide(hint,w),theme.muted_text);
-        cy += label.line_height + s(24.0);
-    }
-    if !ui.device_code.is_empty() && section == SettingsSection::Debrid {
-        list.text(label,x,cy,"Abra real-debrid.com/device no celular",theme.accent);
-        cy += label.line_height + s(12.0);
-    }
-    let actions: &[&str] = match section {
-        SettingsSection::Sistema => &["Abrir recuperação", "Tela, rede e armazenamento", "Encerrar Vitrine"],
-        SettingsSection::Emulators => &["Configurar Clássicos"],
-        SettingsSection::Fontes => &["Adicionar fonte", "Atualizar fontes"],
-        SettingsSection::Debrid => &["Conectar pelo celular", "Usar chave de API"],
-        SettingsSection::Downloads => &["Alterar pasta"],
-        SettingsSection::Som => if ui.sound_on { &["Desativar sons", "Volume do console"] } else { &["Ativar sons", "Volume do console"] },
-        SettingsSection::Controle => &["Detectar automaticamente", "Usar botões Xbox", "Usar botões PlayStation"],
-        SettingsSection::Aplicativos => if ui.bridge_auto { &["Abrir último aplicativo", "Desativar assistente automático"] } else { &["Abrir último aplicativo", "Ativar assistente automático"] },
-        SettingsSection::Xbox => if ui.xbox_session.checking || ui.connecting { &["Verificando…", "Conectar novamente"] }
-            else if ui.xbox_session.needs_login() { &["Conectar ao Xbox", "Conectar novamente"] }
-            else { &["Verificar sessão", "Conectar novamente"] },
-    };
-    let action_w = w.min(s(680.0));
-    for (index, text) in actions.iter().enumerate() {
-        let focused = index == ui.settings_action;
-        let ay = cy + index as f32 * s(76.0);
-        let ah = s(64.0);
-        list.bordered(x,ay,action_w,ah,
-            if focused {theme.foreground} else {alpha(theme.lighter_background,0.8)},
-            if focused {theme.bright_foreground} else {alpha(theme.foreground,0.16)},
-            if focused {2.0} else {1.0},s(12.0));
-        let color = if focused {theme.dark_background} else {theme.foreground};
-        list.text_centered_y(body,x+s(24.0),ay,ah,text,color);
-        if focused || (index == 1 && section != SettingsSection::Controle) {
-            let key = if focused {Button::Accept} else {Button::Alternate};
-            let k = s(28.0);
-            let kx = x + action_w - s(48.0);
-            if ui.controller_art { list.controller_icon(ui,key,kx,ay+(ah-k)*0.5,k,color); }
-            else { list.text_centered_y(label,kx,ay,ah,key.fallback(ui.controller_icons.resolve(ui.controller)),color); }
-        }
-    }
-    let bottom = height - s(42.0);
-    list.prompt(label,ui,side,bottom,"[B] Voltar     [DPAD] Categorias / ações",theme.muted_text);
-    let state = if section == SettingsSection::Xbox { "" }
-        else if !ui.catalogue_status.is_empty() { &ui.catalogue_status } else { &ui.download_status };
-    if !state.is_empty() {
-        list.text(label,x,bottom-label.line_height-s(18.0),&label.elide(state,w),theme.accent);
-    }
-}
-
 /* ------------------------------------------------------------------ */
 /* Cabeçalho                                                          */
 /* ------------------------------------------------------------------ */
@@ -2829,6 +2685,8 @@ pub fn keyboard(
     width: f32,
     height: f32,
 ) {
+    let palette = Theme { accent: crate::theme::rgb(0xe9f0fa), background: crate::theme::rgb(0x090f1a), dark_background: crate::theme::rgb(0x111c2d), lighter_background: crate::theme::rgb(0x233349), ..Theme::omakade_dark() };
+    let theme = if matches!(ui.screen, Screen::Settings | Screen::SystemPanel) { &palette } else { theme };
     let s = |value: f32| value * (width / 1600.0);
 
     /* O FUNDO ESCURECE A TELA INTEIRA. Sem isso a grade continua legível atrás
@@ -2881,8 +2739,8 @@ pub fn keyboard(
             Typing::BridgeText => "Digite para o aplicativo...",
             Typing::Search => "buscar...",
             Typing::SourceUrl => "https://...",
-            Typing::DebridToken => "o token do Real-Debrid...",
-            Typing::DownloadFolder => "a pasta dos downloads...",
+            Typing::DebridToken => "Digite sua chave de API...",
+            Typing::DownloadFolder => "Exemplo: D:\\Jogos",
         }
     } else {
         text

@@ -72,6 +72,8 @@ mod presence;
 mod queue;
 mod reflex;
 mod settings;
+mod settings_screen;
+mod system_icons;
 mod sound;
 mod sources;
 mod steam;
@@ -178,6 +180,7 @@ struct Pending {
     foreground_changed:bool,
     test_switch: bool,
     bridge_test:Option<input::Kind>,
+    diagnostic_sequence:u64,
     console_capture:Option<u32>,
     back: bool,
     wheel: f32,
@@ -462,7 +465,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let kind=match w.0 {0=>Kind::Accept,1=>Kind::Back,2=>Kind::Alternate,3=>Kind::Search,4=>Kind::TabPrev,5=>Kind::TabNext,
                 6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,
                 11=>Kind::Axis{x:(l.0 as i16) as f32/32767.,y:((l.0>>16) as i16) as f32/32767.},_=>return LRESULT(0)};
-            PENDING.with(|p|p.borrow_mut().bridge_test=Some(kind));LRESULT(0)
+            PENDING.with(|p|{let mut p=p.borrow_mut();p.bridge_test=Some(kind);
+                if w.0!=11 && l.0>0 {p.diagnostic_sequence=l.0 as u64;}});LRESULT(0)
         }
         WM_TIMECHANGE | WM_POWERBROADCAST => {
             CONSOLE_MINUTE.with(|v|v.set(u32::MAX));
@@ -1076,6 +1080,11 @@ unsafe fn run() -> windows::core::Result<()> {
             "--bench-layout" => {
                 let iterations = args.next().and_then(|v| v.parse().ok()).unwrap_or(20_000);
                 bench_layout(iterations)?;
+                return Ok(());
+            }
+            "--bench-settings" => {
+                let iterations = args.next().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+                bench_settings(iterations)?;
                 return Ok(());
             }
             "--covers" => {
@@ -1858,6 +1867,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let system_audio=system_audio::Service::start(hwnd,console_test).ok();
     let (power_tx,power_rx)=wake::channel::<Result<(),String>>();
     let mut clock_at=Instant::now();
+    let mut diagnostic_ack=0u64;
     let bridge = ui_bridge::Service::start(preferences.bridge_auto && !background_test);
     let mut launcher_stage:Option<launcher_overlay::Stage>=None;
     let mut last_game: Option<game_session::Game> = None;
@@ -2003,7 +2013,7 @@ unsafe fn run() -> windows::core::Result<()> {
             use xbox_session::Health;
             // Capture-only data, never creates a service session or an Xbox identity.
             ui.screen = layout::Screen::Settings;
-            ui.settings_section = layout::SettingsSection::ALL.len()-1;
+            ui.settings_section = layout::SettingsSection::ALL.iter().position(|s|*s==layout::SettingsSection::Xbox).unwrap_or(0);
             ui.gamertag = Some("Perfil de demonstração".into());
             ui.xbox_session.complete(Health::Validated,"08/09/2026 às 12:30".into());
             match pair[1].as_str() {
@@ -2141,7 +2151,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
             if ui.audio!=snapshot {ui.audio=snapshot;if ui.screen==layout::Screen::Console{dirty=true;}}
         }
-        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && ui.screen==layout::Screen::Console && (background_test || VISIVEL.with(std::cell::Cell::get)) {
+        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings) && (background_test || VISIVEL.with(std::cell::Cell::get)) {
             let now=windows::Win32::System::SystemInformation::GetLocalTime();
             clock_at=Instant::now()+std::time::Duration::from_millis(wake::next_minute_ms(now.wSecond,now.wMilliseconds));
             // No formatting/allocation unless the displayed minute changes.
@@ -2436,9 +2446,9 @@ unsafe fn run() -> windows::core::Result<()> {
             if resume_request.is_some(){wait.after(std::time::Duration::from_millis(8));}
             wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
             wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
-            if ui.screen==layout::Screen::Console && (background_test || VISIVEL.with(std::cell::Cell::get)) {
+            if matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings) && (background_test || VISIVEL.with(std::cell::Cell::get)) {
                 wait.at(Some(clock_at));
-                if ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
+                if ui.screen==layout::Screen::Console && ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
             }
             // Foreground handoff retries are bounded to 500 ms after Guide.
             if FOCUS_RETURN.with(|v|v.get().is_some()) { wait.after(std::time::Duration::from_millis(50)); }
@@ -2486,6 +2496,7 @@ unsafe fn run() -> windows::core::Result<()> {
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
         let mut pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        if pending.diagnostic_sequence>0 {diagnostic_ack=pending.diagnostic_sequence;}
         if let (Some(id),Some(dir))=(pending.console_capture.take(),&console_test_dir){console_capture=Some(dir.join(format!("capture-{id}.bmp")).to_string_lossy().into_owned());eprintln!("console capture requested: {id} foreground={:?} visible={}",GetForegroundWindow(),VISIVEL.with(std::cell::Cell::get));}
 
         /* O controle entra no mesmo saco que o teclado. O instante que cada
@@ -2605,7 +2616,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 Action::Downloads=>{ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
                 Action::Settings|Action::Apps=>{
-                    ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;
+                    ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;ui.settings_focus=settings_screen::Focus::Categories;
                     if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
                     sources.send(sources::Command::LoadCached);
                 }
@@ -3091,6 +3102,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 sources.send(sources::Command::LoadCached);
                 layout::Screen::Settings
             };
+            ui.settings_focus = settings_screen::Focus::Categories;
             // Sair da tela desarma o cancelamento: senão ele volta armado.
             ui.download_confirm = 0;
         }
@@ -3109,45 +3121,9 @@ unsafe fn run() -> windows::core::Result<()> {
             && input_screen == layout::Screen::Settings
             && !keyboard_was_open && ui.keyboard.is_none()
         {
-            /* AS CONFIGURAÇÕES PELO CONTROLE, agora em seções.
-             *
-             * CIMA E BAIXO trocam de seção, ESQUERDA E DIREITA escolhem a ação
-             * dentro dela, `A` faz, `X` é a segunda ação quando existe. É o
-             * mesmo gesto da grade — o direcional anda, o A confirma — e é o
-             * que faz esta tela não precisar de instrução.
-             *
-             * Antes eram três atalhos de teclado (F6, F7, F8), o que num sofá é
-             * o mesmo que não existir. Eles continuam para quem tem teclado. */
-            let secoes = layout::SettingsSection::ALL.len();
-            for _ in 0..pending.down {
-                ui.settings_section = (ui.settings_section + 1) % secoes;
-                ui.settings_action = 0;
-            }
-            for _ in 0..pending.up {
-                ui.settings_section = (ui.settings_section + secoes - 1) % secoes;
-                ui.settings_action = 0;
-            }
-
-            let secao = layout::SettingsSection::ALL[ui.settings_section.min(secoes - 1)];
-            let acoes = secao.actions();
-            for _ in 0..pending.right {
-                ui.settings_action = (ui.settings_action + 1) % acoes;
-            }
-            for _ in 0..pending.left {
-                ui.settings_action = (ui.settings_action + acoes - 1) % acoes;
-            }
-            ui.settings_action = ui.settings_action.min(acoes - 1);
-
-            /* `X` É SEMPRE A SEGUNDA AÇÃO da seção, quando ela tem duas. Assim o
-             * botão não muda de significado de seção para seção: quem decorou
-             * "X é a alternativa" acerta em qualquer uma. */
-            let escolhida = if pending.accept {
-                Some(ui.settings_action)
-            } else if pending.favorite && acoes > 1 {
-                Some(1)
-            } else {
-                None
-            };
+            let escolhida = settings_screen::navigate(&mut ui, pending.up, pending.down,
+                pending.left, pending.right, pending.accept, pending.favorite, pending.tab_prev, pending.tab_next);
+            let secao = layout::SettingsSection::ALL[ui.settings_section];
 
             if let Some(acao) = escolhida.filter(|_| ui.keyboard.is_none()) {
                 match (secao, acao) {
@@ -3275,7 +3251,8 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         // Rebuild só quando o filtro mudou de verdade.
-        if pending.typed.len() > 0 || pending.backspace > 0 || pending.accept {
+        if ui.screen == layout::Screen::Library
+            && (!pending.typed.is_empty() || pending.backspace > 0 || pending.accept) {
             visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
             ui.selected = ui.selected.min(visible.len().saturating_sub(1));
         }
@@ -3829,9 +3806,9 @@ unsafe fn run() -> windows::core::Result<()> {
             readback.Unmap(0,None);if let Err(e)=result{eprintln!("console capture: {e}");}
         }
         if let Some(dir)=&console_test_dir {
-            let state=serde_json::json!({"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
+            let state=serde_json::json!({"input_ack":diagnostic_ack,"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
                 "capture_busy":ui.capture.busy,"capture_recording":ui.capture.recording,"capture_message":ui.capture.message,"metric_cpu":ui.metrics.cpu,"confirm_yes":ui.console.confirm_yes,"busy":ui.console.busy,"message":ui.console.message,"volume":ui.audio.percent,"mute":ui.audio.muted,"source":ui.source_filter,
-                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_row_labels":ui.system.snapshot.rows.iter().map(|r|&r.label).collect::<Vec<_>>(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"launcher_stage":ui.bridge.stage.is_some(),"launch_remaining":ui.bridge.launch_remaining,"bridge_target":ui.bridge.snapshot.target.title,"bridge_rows":ui.bridge.snapshot.rows.len(),"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
+                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_row_labels":ui.system.snapshot.rows.iter().map(|r|&r.label).collect::<Vec<_>>(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"settings_focus":format!("{:?}",ui.settings_focus),"sound_on":ui.sound_on,"controller_icons":format!("{:?}",ui.controller_icons),"bridge_auto":ui.bridge_auto,"launcher_stage":ui.bridge.stage.is_some(),"launch_remaining":ui.bridge.launch_remaining,"bridge_target":ui.bridge.snapshot.target.title,"bridge_rows":ui.bridge.snapshot.rows.len(),"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
             if std::fs::write(dir.join("state.tmp"),state.to_string()).is_ok(){let _=std::fs::rename(dir.join("state.tmp"),dir.join("state.json"));}
         }
         // O quadro foi desenhado; so um evento novo justifica o proximo.
@@ -3946,9 +3923,12 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
         FontKey::new(detail_px(width, 20.0), Weight::DemiBold),
         FontKey { px:(14.0*(width/1920.0).clamp(1.0,3.0)).round() as u32, weight:Weight::Normal, family:Some("Noto Sans") },
         FontKey { px:(14.0*(width/1920.0).clamp(1.0,3.0)).round() as u32, weight:Weight::Bold, family:Some("Noto Sans") },
+        FontKey::new(ui_px(44.0), Weight::DemiBold),
+        FontKey { px: ui_px(32.0), weight: Weight::Normal, family: Some(system_icons::FONT) },
     ];
 
     let fonts = Fonts {
+        settings_title: 17, system_icons: 18,
         notification:15, notification_bold:16,
         spacing_scale: theme::metrics::spacing_scale(width),
         brand: 0,
@@ -4141,6 +4121,7 @@ fn apply_input(
      */
 
     if pending.back {
+        if ui.screen == layout::Screen::Settings && settings_screen::back(ui) { return; }
         // Esc fecha o que estiver na frente antes de fechar o programa. Sair
         // direto de uma tela aberta seria perder o lugar de quem só queria
         // voltar.
@@ -4243,6 +4224,7 @@ fn apply_input(
                     ui.download_confirm = 0;
                 }
                 layout::HeaderAction::Settings => {
+                    ui.settings_focus = settings_screen::Focus::Categories;
                     ui.screen = layout::Screen::Settings;
                     ui.focus = Focus::Grid;
                 }
@@ -4670,6 +4652,40 @@ fn report_input(stats: &input::Stats, queue: &input::EventQueue, latencies: &mut
 /// estimativa mais honesta do custo verdadeiro: ele é o caso em que nada
 /// externo interferiu. A mediana ainda carrega o que o sistema operacional
 /// resolveu fazer no meio.
+fn bench_settings(iterations: usize) -> windows::core::Result<()> {
+    // Fixed 4K CPU layout measurement: no window, profile, networking or input.
+    let (width,height) = (3840.0,2160.0);
+    let iterations = iterations.clamp(100,1_000_000);
+    let (atlas,fonts) = build_atlas(width)?;
+    let theme = Theme::omakade_dark();
+    let lib = library::Library::default();
+    let mut ui = UiState { screen:layout::Screen::Settings, controller_art:true,
+        settings_focus:settings_screen::Focus::Actions, ..Default::default() };
+    let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
+    let mut samples = Vec::with_capacity(iterations);
+    for (at,section) in layout::SettingsSection::ALL.iter().enumerate() {
+        ui.settings_section=at;
+        ui.settings_action=section.actions()-1;
+        samples.clear();
+        let mut quads=0;
+        for i in 0..iterations+64 {
+            arena.reset();
+            let start=input::qpc();
+            let list=layout::build(&arena,MAX_QUADS,&theme,&atlas,&fonts,&lib,&[],&ui,width,height).unwrap();
+            quads=list.len();
+            assert_eq!(list.dropped(),0);
+            let us=input::ticks_to_ms(input::qpc()-start)*1000.0;
+            std::hint::black_box(list.as_slice());
+            if i>=64 {samples.push(us);}
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("{}",serde_json::json!({"section":section.title(),"resolution":[3840,2160],
+            "iterations":iterations,"quads":quads,"cpu_layout_median_us":samples[iterations/2],
+            "cpu_layout_p95_us":samples[iterations*95/100],"measurement":"CPU layout only; no input/display latency"}));
+    }
+    Ok(())
+}
+
 fn bench_layout(iterations: usize) -> windows::core::Result<()> {
     let width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
     let height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
@@ -5349,6 +5365,19 @@ mod download_fiacao {
         rodar(&tecla(|p| { p.up = 1; p.right = 1; }), &mut ui);
         assert_eq!(ui.selected, 7);
         assert_eq!(ui.focus, Focus::Grid);
+    }
+
+    #[test]
+    fn voltar_nos_ajustes_retorna_primeiro_a_coluna_de_categorias() {
+        let mut ui = UiState { screen: layout::Screen::Settings,
+            settings_focus:settings_screen::Focus::Actions, settings_section:4, settings_action:2,
+            ..Default::default() };
+        rodar(&tecla(|p|p.back=true),&mut ui);
+        assert_eq!(ui.screen,layout::Screen::Settings);
+        assert_eq!(ui.settings_focus,settings_screen::Focus::Categories);
+        assert_eq!((ui.settings_section,ui.settings_action),(4,2));
+        rodar(&tecla(|p|p.back=true),&mut ui);
+        assert_eq!(ui.screen,layout::Screen::Library);
     }
 
     #[test]

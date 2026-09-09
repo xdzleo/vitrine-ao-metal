@@ -1,0 +1,31 @@
+//! Microsoft system pictograms, rasterized once into the existing text atlas.
+//! The installed Windows font supplies the artwork; no generated bitmaps,
+//! network dependency, per-frame rasterization or extra draw call.
+//! https://learn.microsoft.com/windows/apps/design/iconography/segoe-fluent-icons-font
+pub const FONT: &str = "Segoe Fluent Icons";
+pub const LINK: char = '\u{e71b}';
+pub const CLOUD: char = '\u{e753}';
+pub const DOWNLOAD: char = '\u{e896}';
+pub const VOLUME: char = '\u{e767}';
+pub const GAME: char = '\u{e7fc}';
+pub const APPS: char = '\u{e71d}';
+pub const ACCOUNT: char = '\u{e77b}';
+pub const SETTINGS: char = '\u{e713}';
+pub const LIBRARY: char = '\u{e8f1}';
+pub const ADD: char = '\u{e710}';
+pub const REFRESH: char = '\u{e72c}';
+pub const PHONE: char = '\u{e8ea}';
+pub const KEY: char = '\u{e72e}';
+pub const FOLDER: char = '\u{e8b7}';
+pub const MONITOR: char = '\u{e7f4}';
+pub const POWER: char = '\u{e7e8}';
+pub const CHEVRON: char = '\u{e76c}';
+pub const CHECK: char = '\u{e73e}';
+pub const BACK: char = '\u{e72b}';
+pub const PLAY: char = '\u{e768}';
+pub const RESTORE: char = '\u{e777}';
+pub const WIFI: char = '\u{e701}';
+pub const GLYPHS: &[char] = &[
+    LINK, CLOUD, DOWNLOAD, VOLUME, GAME, APPS, ACCOUNT, SETTINGS, LIBRARY, ADD, REFRESH, PHONE,
+    KEY, FOLDER, MONITOR, POWER, CHEVRON, CHECK, BACK, PLAY, RESTORE, WIFI,
+];

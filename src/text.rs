@@ -241,6 +241,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
 
     let family = pick_family(HDC(dc.0), families);
     let chars = charset();
+    let symbols = pick_family(HDC(dc.0), &[crate::system_icons::FONT, "Segoe MDL2 Assets"]);
 
     let mut fonts = Vec::with_capacity(keys.len());
     let mut pen_x: i32 = 0;
@@ -249,7 +250,9 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
 
     for key in keys {
         let override_family = key.family.map(|name|name.encode_utf16().collect::<Vec<_>>());
-        let family = override_family.as_ref().unwrap_or(&family);
+        let is_symbol = key.family == Some(crate::system_icons::FONT);
+        let family = if is_symbol { &symbols } else { override_family.as_ref().unwrap_or(&family) };
+        let chars: &[char] = if is_symbol { crate::system_icons::GLYPHS } else { &chars };
         let mut logfont = LOGFONTW {
             lfHeight: -(key.px as i32),
             lfWeight: key.weight.gdi(),
@@ -271,7 +274,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
         let mut glyphs = HashMap::with_capacity(chars.len());
         let mut fallback = Glyph::default();
 
-        for &ch in &chars {
+        for &ch in chars {
             let mut buffer = [0u16; 2];
             let encoded = ch.encode_utf16(&mut buffer);
 

@@ -1,5 +1,8 @@
 # Home e menu rápido — 1.7.0
 
+As Configurações foram redesenhadas na 1.8.3. Consulte [navegação e visual das
+Configurações](SETTINGS-CONSOLE.md) para o comportamento atual das duas colunas.
+
 A abertura normal agora entra na Home. Biblioteca, catálogo, fila, assistente de
 aplicativos, configurações e energia são alcançáveis pelo controle. Confirmar
 um cartão abre sua ficha; o mesmo evento não é reaproveitado para iniciar o jogo.

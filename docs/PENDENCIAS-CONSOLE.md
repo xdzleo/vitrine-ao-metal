@@ -55,3 +55,28 @@ O runtime de torrent fica em `media/aria2c.exe`, prefixo já permitido pelo atua
 - [ ] Próximo trabalho independente: capas reais dos jogos Clássicos instalados. Hoje o scanner fornece o jogo/target, mas não resolve a arte. Pesquisar a implementação XboxUnity e metadados locais do Hydra de referência, resolver por identificação confiável e usar o cache BC7/DirectStorage existente. Não importar jogos apenas possuídos na conta, inventar capas ou associar silenciosamente a remasterizações de outra plataforma. Inspecionar o resultado oculto em 4K.
 
 Continuar esse trabalho sozinho pelo heartbeat já existente. Não repetir benchmarks aprovados sem mudança relevante. Não repetir chamadas com a chave RD recusada; aguardar credencial alterada nas configurações. Não executar testes físicos enquanto continua valendo a instrução de não mostrar janelas. Quando só restarem validações dependentes do usuário, pausar a continuação e informar claramente, evitando consumo de limite sem trabalho útil.
+
+
+## Configurações redesenhadas — 1.8.3
+
+- [x] Nove categorias, ícones nativos consistentes, foco em duas colunas,
+  alternadores, opções exclusivas e teclado de configuração com a mesma paleta.
+- [x] Submenus de sistema e Clássicos com o mesmo desenho. Imagens coloridas
+  originais dos botões Xbox/PlayStation preservadas.
+- [x] 265 testes Rust aprovados; navegação, teclados, preferências, submenus e
+  100 pressionamentos de B testados ocultos em 4K e 1080p.
+- [x] Textos longos e ícones reais do atlas validados também em 720p.
+- [x] 90.000 amostras de montagem de tela em 4K: medianas entre 13,7 e 15,7 µs;
+  p95 entre 14,7 e 16,7 µs. Apenas CPU de layout, não entrada física/GPU/monitor.
+
+Evidências: `artifacts/settings-console/1788945265824711000-18588` (4K),
+`artifacts/settings-console/1788945265824711000-27160` (1080p),
+`artifacts/classics-controller/1788945017381576600`,
+`artifacts/settings-all-tests.log`, `artifacts/settings-benchmark.jsonl`.
+A bancada agora confirma a sequência do comando consumido; um quadro gerado por
+relógio/worker não é mais confundido com entrega de entrada. A captura lê o último
+estado completo enquanto o arquivo de diagnóstico é atualizado.
+
+O novo pedido de visual foi concluído nesta continuação. A próxima pendência
+independente continua sendo resolver capas reais de Clássicos, descrita acima.
+Chave RD recusada e teste físico permanecem dependências externas; não repetir.
