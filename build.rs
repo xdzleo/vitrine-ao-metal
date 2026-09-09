@@ -10,6 +10,9 @@
 //! A ausência não é erro de build: quem clonar sem os binários compila e roda,
 //! e o relatório diz por qual caminho a leitura foi.
 fn main() {
+    println!("cargo:rerun-if-changed=src/capture_audio.cpp");
+    cc::Build::new().cpp(true).file("src/capture_audio.cpp").flag_if_supported("/std:c++17").flag_if_supported("/EHsc").compile("vitrine_capture_audio");
+    println!("cargo:rustc-link-lib=Mmdevapi");
     println!("cargo:rerun-if-changed=src/gameinput_native.cpp");
     println!("cargo:rerun-if-changed=vendor/gameinput");
     cc::Build::new().cpp(true).file("src/gameinput_native.cpp").include("vendor/gameinput")
@@ -39,6 +42,11 @@ fn main() {
         destination.pop();
     }
 
+    println!("cargo:rerun-if-changed=runtime/media");
+    for name in ["ffmpeg.exe","ffprobe.exe","avformat-63.dll","avcodec-63.dll","avdevice-63.dll","avfilter-12.dll","avutil-61.dll","swscale-10.dll","swresample-7.dll","LICENSE.txt"] {
+        let source=std::path::Path::new("runtime/media").join(name);
+        if source.exists(){let target=destination.join("media");std::fs::create_dir_all(&target).expect("media directory");std::fs::copy(source,target.join(name)).expect("media runtime");}
+    }
     for name in ["dstorage.dll", "dstoragecore.dll"] {
         let source = std::path::Path::new("runtime_src").join(name);
         if source.exists() {

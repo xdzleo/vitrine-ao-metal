@@ -151,3 +151,13 @@ function NeedRestart: Boolean;
 begin
   Result := RuntimeRestart;
 end;
+
+function InitializeUninstall: Boolean;
+var Code: Integer;
+begin
+  { Verify before Inno stops/removes any file. The helper only reads policies. }
+  Result := Exec(ExpandConstant('{app}\vitrine_shell.exe'), '--uninstall-check', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if Result then Result := Code = 0;
+  if not Result then
+    SuppressibleMsgBox('A remoção foi interrompida para preservar a interface de login. Em Sistema > Inicialização, restaure o desktop em todas as contas configuradas como console.', mbError, MB_OK, IDOK);
+end;

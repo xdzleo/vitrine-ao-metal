@@ -68,6 +68,7 @@ pub struct Library {
 
     pub source: Vec<Source>,
     pub minutes: Vec<u32>,
+    pub last_played: Vec<u64>,
     pub favorite: Vec<bool>,
     pub completion: Vec<Completion>,
     /// Conquistas desbloqueadas e totais. Zero em ambos quando o título não
@@ -111,6 +112,7 @@ impl Library {
     /// Usado somente ao atualizar a biblioteca, nunca por quadro.
     pub fn copy_entry(&self, i: usize, out: &mut Library) {
         let n = out.push(self.title(i), self.source[i], self.minutes[i], self.title_id[i]);
+        out.last_played[n]=self.last_played[i];
         out.favorite[n] = self.favorite[i];
         out.completion[n] = self.completion[i];
         out.unlocked[n] = self.unlocked[i]; out.total[n] = self.total[i];
@@ -130,6 +132,7 @@ impl Library {
         self.title_span.clear();
         self.source.clear();
         self.minutes.clear();
+        self.last_played.clear();
         self.favorite.clear();
         self.completion.clear();
         self.unlocked.clear();
@@ -151,6 +154,7 @@ impl Library {
         self.title_span.push((start, end));
         self.source.push(source);
         self.minutes.push(minutes);
+        self.last_played.push(0);
         self.favorite.push(false);
         self.completion.push(Completion::None);
         self.unlocked.push(0);
@@ -204,7 +208,7 @@ impl Library {
         source: Option<Source>,
     ) -> Vec<u32> {
         let needle = query.trim().to_ascii_lowercase();
-        order
+        let mut visible: Vec<_> = order
             .iter()
             .copied()
             .filter(|&i| {
@@ -212,7 +216,7 @@ impl Library {
                 let by_mode = match mode {
                     Mode::All => true,
                     Mode::Favorites => self.favorite[i],
-                    Mode::Recent => self.minutes[i] > 0,
+                    Mode::Recent => self.last_played[i] > 0 || self.minutes[i] > 0,
                 };
                 let by_text = needle.is_empty()
                     || self.title(i).to_ascii_lowercase().contains(&needle);
@@ -220,7 +224,9 @@ impl Library {
                 let by_source = source.map_or(self.source[i] != Source::Catalogue, |wanted| self.source[i] == wanted);
                 by_mode && by_text && by_source
             })
-            .collect()
+            .collect();
+        if mode==Mode::Recent{visible.sort_by_key(|&i|std::cmp::Reverse(self.last_played[i as usize]));}
+        visible
     }
 
     pub fn names_bytes(&self) -> usize {

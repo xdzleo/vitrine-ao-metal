@@ -15,6 +15,14 @@ mod settings;
 mod shell_link;
 #[path = "../supervision.rs"]
 mod supervision;
+#[path = "../display_mode.rs"]
+mod display_mode;
+#[path = "../display_prompt.rs"]
+mod display_prompt;
+#[path = "../console_boot.rs"] mod console_boot;
+#[path = "../update_store.rs"] mod update_store;
+#[path = "../console_model.rs"] mod console_model;
+#[path = "../console_power.rs"] mod console_power;
 
 use shell_link::{wide, Event};
 use std::{
@@ -48,9 +56,13 @@ enum Action {
     Up,
     Down,
     Close,
+    SystemShutdown,
 }
 #[derive(Default)]
 struct View {
+    console_mode:bool,
+    system_menu:bool,
+    system_confirm:Option<usize>,
     reason: String,
     detail: String,
     selected: usize,
@@ -97,6 +109,9 @@ impl Drop for Input {
 }
 
 struct Running {
+    update_slot: Option<String>,
+    update_trial: bool,
+    restart:Event,
     child: Child,
     ready: Event,
     pulse: Event,
@@ -110,7 +125,7 @@ impl Running {
     fn handle(&self) -> HANDLE {
         HANDLE(self.child.as_raw_handle())
     }
-    fn start(exe: &Path, args: &[std::ffi::OsString], safe: bool) -> std::io::Result<Self> {
+    fn start(exe: &Path, args: &[std::ffi::OsString], safe: bool, base: &Path) -> std::io::Result<Self> {
         let prefix = format!("Local\\Vitrine.Child.{}.{}", std::process::id(), unsafe {
             windows::Win32::System::SystemInformation::GetTickCount64()
         });
@@ -120,10 +135,12 @@ impl Running {
         let ready = make("ready", true)?;
         let pulse = make("pulse", true)?;
         let pause = make("pause", true)?;
+        let restart=make("restart",true)?;
         let mut command = Command::new(exe);
         command
             .args(args)
             .env(shell_link::ENV, &prefix)
+            .env("VITRINE_INSTALL_ROOT", base)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -136,6 +153,8 @@ impl Running {
             let _ = AllowSetForegroundWindow(child.id());
         }
         Ok(Self {
+            update_slot:None,update_trial:false,
+            restart,
             child,
             ready,
             pulse,
@@ -281,7 +300,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION if w.0 != 0 => {
-            push_action(Action::Close);
+            push_action(Action::SystemShutdown);
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -314,11 +333,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let scale = (r.right as f32 / 1280.).min(r.bottom as f32 / 720.);
             UI.with(|v| {
                 let mut v = v.borrow_mut();
-                let count = if v.diagnostics || v.confirm_exit {
-                    1
-                } else {
-                    4
-                };
+                let count = if v.busy{1}else if v.system_confirm.is_some(){2}else if v.diagnostics || v.confirm_exit {1}else if v.system_menu{5}else if v.console_mode{4}else{5};
                 for i in 0..count {
                     let rect = button_rect(r, scale, i);
                     if x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom {
@@ -470,12 +485,15 @@ unsafe fn render(hwnd: HWND, target: HDC, size: Option<(i32, i32)>) {
     );
     UI.with(|v|{let mut v=v.borrow_mut();v.paints+=1;
         text(dc,rect(64.,163.,515.,28.),p(14.),600,mint,"SISTEMA DE RECUPERAÇÃO",DT_SINGLELINE);
-        let heading=if v.busy{"Preparando\no painel."}else if v.confirm_exit{"Encerrar o painel?"}else if v.diagnostics{"Diagnóstico local"}else{"Vamos colocar\nvocê de volta."};
+        let heading=if v.busy{"Preparando\no painel."}else if v.system_confirm.is_some(){"Confirmar a ação?"}else if v.system_menu{"Seu console."}else if v.confirm_exit{"Encerrar o painel?"}else if v.diagnostics{"Diagnóstico local"}else{"Vamos colocar\nvocê de volta."};
         text(dc,rect(64.,207.,490.,138.),p(48.),600,white,heading,DT_WORDBREAK);
         let detail=if v.confirm_exit{"Somente o painel será encerrado. Jogos abertos e seus arquivos permanecem no computador."}else if v.diagnostics{"O relatório contém versão, códigos de saída e eventos do supervisor. Contas, tokens e catálogo não são incluídos."}else{&v.detail};
         text(dc,rect(64.,378.,475.,126.),p(20.),400,muted,detail,DT_WORDBREAK);
         text(dc,rect(64.,535.,510.,68.),p(17.),400,mint,if v.diagnostics{&v.report}else{&v.reason},DT_WORDBREAK);
-        let buttons:&[(&str,&str)]=if v.busy{&[("Aguarde um instante","Concluindo a troca de processo do painel")]}else if v.confirm_exit{&[("Encerrar Vitrine","O jogo aberto continuará em execução")]}else if v.diagnostics{&[("Salvar relatório","Guardar diagnóstico neste computador")]}else{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Encerrar Vitrine","Sair do painel com confirmação")]};
+        let buttons:&[(&str,&str)]=if v.busy{&[("Aguarde um instante","Concluindo a troca de processo do painel")]}else if v.system_confirm.is_some(){&[("Cancelar","Manter o console como está"),("Confirmar ação","Executar a opção escolhida")]}
+        else if v.system_menu{&[("Reiniciar console","Reiniciar o Windows com encerramento normal"),("Desligar console","Desligar com encerramento normal"),("Restaurar desktop","Restaurar interface anterior no próximo login"),("Voltar","Retornar à recuperação"),("Versão anterior","Restaurar a versão anterior do painel")]}
+        else if v.confirm_exit{&[("Encerrar Vitrine","O jogo aberto continuará em execução")]}else if v.diagnostics{&[("Salvar relatório","Guardar diagnóstico neste computador")]}else if v.console_mode{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Sistema","Energia e restauração da interface")]}
+        else{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Encerrar Vitrine","Sair do painel com confirmação"),("Sistema","Energia e restauração da interface")]};
         for (i,(title,subtitle)) in buttons.iter().enumerate(){
             let b=button_rect(r,s,i);let selected=i==v.selected;
             let brush=CreateSolidBrush(if selected{color(27,52,58)}else{color(18,26,40)});let pen=CreatePen(PS_SOLID,if selected{p(2.).max(1)}else{1},if selected{mint}else{color(41,52,69)});
@@ -549,6 +567,27 @@ unsafe fn save_capture(hwnd: HWND) -> std::io::Result<()> {
 }
 
 fn main() {
+    let args:Vec<_>=std::env::args().collect();
+    if let Some(index)=args.iter().position(|s|s=="--display-preview"){
+        let values:Option<Vec<u32>>=args.iter().skip(index+1).take(3).map(|s|s.parse().ok()).collect();
+        if let Some(v)=values.filter(|v|v.len()==3){
+            let outcome=display_prompt::run(display_mode::Mode{width:v[0],height:v[1],hz:v[2]});
+            std::process::exit(match outcome{Ok(true)=>0,Ok(false)=>2,Err(e)=>{eprintln!("Tela: {e}");3}});
+        }std::process::exit(3);
+    }
+    if let Some(index)=args.iter().position(|s|s=="--wait-for-exit"){
+        let pid=args.get(index+1).and_then(|s|s.parse::<u32>().ok());
+        let stamp=args.get(index+2).and_then(|s|s.parse::<u64>().ok());
+        if let (Some(pid),Some(stamp))=(pid,stamp){unsafe{
+            if let Ok(handle)=OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,false,pid){
+                let (mut c,mut e,mut k,mut u)=(FILETIME::default(),FILETIME::default(),FILETIME::default(),FILETIME::default());
+                let same=GetProcessTimes(handle,&mut c,&mut e,&mut k,&mut u).is_ok()&&((c.dwHighDateTime as u64)<<32|c.dwLowDateTime as u64)==stamp;
+                let ended=!same||WaitForSingleObject(handle,15000)==WAIT_OBJECT_0;let _=CloseHandle(handle);
+                if !ended{std::process::exit(4);}
+            }
+        }}else{std::process::exit(4);}
+    }
+
     if let Err(e) = unsafe { run() } {
         record(
             &root(),
@@ -572,12 +611,17 @@ unsafe fn run() -> windows::core::Result<()> {
             .unwrap_or_default()
             .with_file_name("vitrine.exe"),
     );
+    let base=exe.parent().unwrap_or(Path::new(".")).to_owned();
+    let updates_enabled=!test||args.iter().any(|s|s=="--test-updates");
     let child_args = args
         .iter()
         .position(|a| a == "--")
         .map(|i| args[i + 1..].to_vec())
         .unwrap_or_default();
     let recovery = args.iter().any(|a| a == "--recovery");
+    let console_mode=args.iter().any(|a|a=="--console-shell");
+    UI.with(|v|v.borrow_mut().console_mode=console_mode);
+    let (system_tx,system_rx)=std::sync::mpsc::channel::<(String,bool)>();
     let startup = if test {
         value("--test-startup-ms")
             .and_then(|v| v.to_str()?.parse().ok())
@@ -594,6 +638,12 @@ unsafe fn run() -> windows::core::Result<()> {
         None
     }
     .unwrap_or(supervision::UNRESPONSIVE);
+    if args.iter().any(|a|a=="--uninstall-check") {
+        let result=std::env::current_exe().map_err(|e|e.to_string()).and_then(|p|console_boot::uninstall_check(p.parent().unwrap()));
+        if let Err(message)=result {let wide:Vec<u16>=message.encode_utf16().chain(Some(0)).collect();
+            let _=wide; eprintln!("{message}");std::process::exit(4);}
+        std::process::exit(0);
+    }
     let data = root();
     std::fs::create_dir_all(&data).map_err(|_| windows::core::Error::from_win32())?;
     let hash = data
@@ -734,9 +784,16 @@ unsafe fn run() -> windows::core::Result<()> {
             if c.pulse.take() {
                 c.last = Instant::now();
             }
+            if c.update_trial&&c.ready_at.is_some_and(|at|at.elapsed()>=Duration::from_secs(10))&&c.last.elapsed()<heartbeat {
+                if update_store::healthy(&update_store::root(),c.update_slot.as_deref()).is_ok(){c.update_trial=false;record(&data,"update-healthy",c.child.id(),None);}
+            }
             if let Ok(Some(status)) = c.child.try_wait() {
                 record(&data, "child-exit", c.child.id(), status.code());
-                let decision = policy.ended(status.success(), c.ready_at.map(|at| at.elapsed()));
+                let requested=c.restart.signaled()&&status.success();
+                let rolled_back=updates_enabled&&c.update_trial&&!status.success()&&update_store::failed(&update_store::root()).unwrap_or(false);
+                if updates_enabled&&c.update_trial&&status.success()&&c.ready_at.is_some(){let _=update_store::healthy(&update_store::root(),c.update_slot.as_deref());}
+                if rolled_back{record(&data,"update-rollback",c.child.id(),status.code());}
+                let decision = if rolled_back {supervision::Decision::Restart(Duration::ZERO)}else if requested{supervision::Decision::Restart(Duration::ZERO)}else if console_mode&&status.success(){supervision::Decision::Recovery}else{policy.ended(status.success(), c.ready_at.map(|at| at.elapsed()))};
                 current = None;
                 if let Some((_, next)) = stopping.take() {
                     if let Some(safe) = next {
@@ -751,11 +808,13 @@ unsafe fn run() -> windows::core::Result<()> {
                         supervision::Decision::Exit => break,
                         supervision::Decision::Restart(delay) => {
                             restart = Some((Instant::now() + delay, false));
-                            show(hwnd,"REINÍCIO AUTOMÁTICO","O painel foi interrompido. Preparando uma nova tentativa de abertura.");
+                            if requested {record(&data,"display-restart",0,None);}
+                            else {show(hwnd,"REINÍCIO AUTOMÁTICO","O painel foi interrompido. Preparando uma nova tentativa de abertura.");}
                         }
                         supervision::Decision::Recovery => {
                             restart = None;
-                            show(hwnd,"ABERTURA INTERROMPIDA","Não foi possível abrir o painel após duas novas tentativas. Escolha um caminho de recuperação.");
+                            if console_mode&&status.success(){show(hwnd,"PAINEL ENCERRADO","Reabra o painel ou use Sistema para desligar, reiniciar ou restaurar a interface anterior.");}
+                            else{show(hwnd,"ABERTURA INTERROMPIDA","Não foi possível abrir o painel após duas novas tentativas. Escolha um caminho de recuperação.");}
                             record(&data, "recovery-crash-loop", 0, status.code());
                         }
                     }
@@ -766,6 +825,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 } else {
                     c.started.elapsed() > startup
                 };
+                if overdue && c.update_trial {
+                    if update_store::failed(&update_store::root()).unwrap_or(false){
+                        c.update_trial=false;c.request_close();stopping=Some((Instant::now()+Duration::from_secs(2),Some(false)));
+                        record(&data,"update-timeout-rollback",c.child.id(),None);
+                    }
+                }
                 if overdue {
                     c.pause.set();
                     show(hwnd,"PAINEL SEM RESPOSTA","O painel deixou de responder. Reinicie apenas o painel ou tente o modo de compatibilidade.");
@@ -852,25 +917,47 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
         }
+        if let Ok((message,again))=system_rx.try_recv(){
+            if again{if let Some(c)=current.as_ref(){c.request_close();stopping=Some((Instant::now()+Duration::from_secs(2),Some(false)));}else{restart=Some((Instant::now(),false));}}
+            UI.with(|v|{let mut v=v.borrow_mut();v.busy=false;v.detail=message;v.system_confirm=None;v.selected=0;});let _=InvalidateRect(hwnd,None,false);}
         if let Some(action) = ACTION.with(|v| v.borrow_mut().pop_front()) {
-            if matches!(action, Action::Close) {
+            if matches!(action,Action::Close)&&console_mode {
+                show(hwnd,"SISTEMA","Escolha o que deseja fazer com o console.");UI.with(|v|v.borrow_mut().system_menu=true);
+            } else if matches!(action, Action::Close|Action::SystemShutdown) {
                 shutting_down = true;
-            } else if UI.with(|v| v.borrow().visible) && stopping.is_none() && restart.is_none() {
+            } else if UI.with(|v| {let v=v.borrow();v.visible&&!v.busy}) && stopping.is_none() && restart.is_none() {
                 let mut resume = false;
                 let mut launch = None;
                 let mut exit = false;
+                let mut system_action=None;
                 UI.with(|v|{let mut v=v.borrow_mut();match action{
                     Action::Up=>v.selected=v.selected.saturating_sub(1),
-                    Action::Down=>v.selected=(v.selected+1).min(if v.diagnostics||v.confirm_exit{0}else{3}),
+                    Action::Down=>v.selected=(v.selected+1).min(if v.system_confirm.is_some(){1}else if v.diagnostics||v.confirm_exit{0}else if v.system_menu{4}else if v.console_mode{3}else{4}),
+                    Action::Back if v.system_confirm.is_some()=>{v.system_confirm=None;v.selected=0;},
+                    Action::Back if v.system_menu=>{v.system_menu=false;v.selected=0;},
                     Action::Back=>{resume=!v.confirm_exit&&!v.diagnostics;v.confirm_exit=false;v.diagnostics=false;v.selected=0;},
+                    Action::Accept if v.system_confirm.is_some()=>{if v.selected==1{system_action=v.system_confirm.take();v.busy=true;}else{v.system_confirm=None;}v.selected=0;},
+                    Action::Accept if v.system_menu=>{if v.selected==3{v.system_menu=false;}else{v.system_confirm=Some(v.selected);}v.selected=0;},
                     Action::Accept if v.confirm_exit=>exit=true,
                     Action::Accept if v.diagnostics=>{
                         let path=data.join("diagnostico-recuperacao.json");
                         let report=serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"reason":v.reason,"supervisor_pid":std::process::id(),"child_pid":current.as_ref().map(|c|c.child.id()),"safe_graphics":current.as_ref().map(|c|c.safe),"renderer":"Win32 GDI recovery; main dashboard DX12","events":std::fs::read_to_string(data.join("recovery.jsonl")).unwrap_or_default()});
                         v.report=if std::fs::write(path,serde_json::to_vec_pretty(&report).unwrap_or_default()).is_ok(){"Relatório salvo em AppData / Local / Vitrine / diagnostico-recuperacao.json".into()}else{"Não foi possível salvar o relatório. Verifique o espaço em disco.".into()};
                     },
-                    Action::Accept=>match v.selected{0=>launch=Some(false),1=>launch=Some(true),2=>{v.diagnostics=true;v.selected=0;},_=>{v.confirm_exit=true;v.selected=0;}},_=>{}
+                    Action::Accept=>match v.selected{0=>launch=Some(false),1=>launch=Some(true),2=>{v.diagnostics=true;v.selected=0;},3 if !v.console_mode=>{v.confirm_exit=true;v.selected=0;},_=>{v.system_menu=true;v.selected=0;}},_=>{}
                 }});
+                if let Some(action)=system_action{
+                    let tx=system_tx.clone();let window=hwnd.0 as usize;let simulate=test;let test_updates=updates_enabled;
+                    std::thread::spawn(move||{
+                        let mut again=false;
+                        let message=if action==4&&(!simulate||test_updates){
+                            match update_store::rollback(&update_store::root()){Ok(())=>{again=true;"Versão anterior restaurada".into()},Err(e)=>e}
+                        }else if simulate{"Teste: energia e política preservadas.".into()}else if action==2{console_boot::restore().unwrap_or_else(|e|e)}else{
+                            match console_power::execute(if action==0{console_model::PowerAction::Restart}else{console_model::PowerAction::Shutdown}){Ok(())=>"Pedido enviado ao Windows.".into(),Err(e)=>format!("O Windows recusou o pedido ({})",e.code())}
+                        };
+                        let _=tx.send((message,again));let _=PostMessageW(HWND(window as *mut _),WM_APP+45,WPARAM(0),LPARAM(0));
+                    });
+                }
                 if resume {
                     if let Some(c) = current
                         .as_ref()
@@ -911,8 +998,12 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some((at, safe)) = restart {
             if Instant::now() >= at && current.is_none() && !shutting_down {
                 restart = None;
-                match Running::start(&exe, &child_args, safe) {
-                    Ok(child) => {
+                let chosen=if updates_enabled{
+                    match update_store::begin(&update_store::root(),&base){Ok(v)=>v,Err(_)=>{record(&data,"update-state-unavailable",0,None);update_store::Launch{exe:exe.clone(),slot:None,trial:false}}}
+                }else{update_store::Launch{exe:exe.clone(),slot:None,trial:false}};
+                match Running::start(&chosen.exe, &child_args, safe, &base) {
+                    Ok(mut child) => {
+                        child.update_slot=chosen.slot;child.update_trial=chosen.trial;
                         record(
                             &data,
                             if safe { "launch-safe" } else { "launch" },
@@ -924,6 +1015,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         inputs = None;
                     }
                     Err(e) => {
+                        if chosen.trial&&update_store::failed(&update_store::root()).unwrap_or(false){restart=Some((Instant::now(),false));record(&data,"update-spawn-rollback",0,e.raw_os_error());}
                         show(hwnd,"ARQUIVO INDISPONÍVEL","Não foi possível iniciar o painel. Tente novamente ou repare a instalação da Vitrine.");
                         record(&data, "spawn-error", 0, e.raw_os_error());
                     }

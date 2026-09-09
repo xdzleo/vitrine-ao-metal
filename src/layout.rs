@@ -361,6 +361,7 @@ impl HeaderAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Console,
+    SystemPanel,
     UiBridge,
     Library,
     /// A ficha de um jogo: capa grande, ações, conquistas.
@@ -504,8 +505,12 @@ pub struct UiState {
     pub home_running:u32,
     pub console_clock: String,
     pub audio: crate::system_audio::Snapshot,
+    pub capture: crate::game_capture::Snapshot,
+    pub metrics: crate::game_session::Metrics,
     pub bridge: crate::ui_bridge::View,
     pub bridge_auto: bool,
+    pub system: crate::system_panel::State,
+    pub play_history: std::collections::BTreeMap<String,crate::session_store::Played>,
     pub running_target: String,
     pub running_name: String,
     pub controller: Family,
@@ -617,9 +622,11 @@ impl Default for UiState {
         Self {
             console: Default::default(), console_previous: Screen::Library,
             home_games:[u32::MAX;6],home_count:0,home_installed:0,home_running:u32::MAX,
-            console_clock:String::new(),audio:Default::default(),
+            console_clock:String::new(),audio:Default::default(),capture:Default::default(),metrics:Default::default(),
             bridge: Default::default(),
             bridge_auto: true,
+            system: Default::default(),
+            play_history: Default::default(),
             running_target: String::new(),
             running_name: String::new(),
             controller: Family::Xbox,
@@ -751,6 +758,11 @@ pub fn build<'a>(
 ) -> Option<QuadList<'a>> {
     let slots = arena.alloc_filled(capacity, Quad::default())?;
     let mut list = QuadList::new(slots);
+    if ui.screen==Screen::SystemPanel {
+        crate::system_panel::draw(&mut list,theme,atlas,fonts,ui,width,height);
+        if let Some(board)=&ui.keyboard{keyboard(&mut list,atlas,fonts,theme,ui,board,typing_text(ui,board.target),width,height);}
+        return Some(list);
+    }
     if ui.screen==Screen::Console {
         crate::console_layout::draw(&mut list,theme,atlas,fonts,library,ui,width,height);
         return Some(list);
@@ -985,7 +997,12 @@ fn detail(
         Source::Local => "Instalado localmente.",
     };
     list.text(body, right, y, sentence, alpha(theme.foreground, 0.62));
-    y += body.line_height + s(22.0);
+    y += body.line_height + s(8.0);
+    if let Some(played)=ui.play_history.get(library.target(game)){
+        list.text(tiny,right,y,&format!("Última execução: {} · {} sessões",played.label,played.sessions),theme.muted_text);
+        y+=tiny.line_height+s(6.0);
+    }
+    y += s(14.0);
 
     /* ---------------- ações ---------------- */
     let action_center = y + m::BUTTON_H_COMPACT * fonts.spacing_scale * 0.5;
@@ -1075,7 +1092,7 @@ fn detail(
     let percent = (progress * 100.0).round() as u32;
 
     let cards: [(&str, String); 3] = [
-        ("TEMPO DE JOGO", format!("{} HORAS", library.hours(game))),
+        ("TEMPO DE JOGO", format!("{}h {}min", library.minutes[game]/60,library.minutes[game]%60)),
         (
             "CONQUISTAS",
             if total == 0 {
@@ -1725,7 +1742,7 @@ impl SettingsSection {
             SettingsSection::Controle => 3,
             SettingsSection::Aplicativos => 2,
             SettingsSection::Xbox => 2,
-            SettingsSection::Sistema => 1,
+            SettingsSection::Sistema => 2,
         }
     }
 }
@@ -1882,7 +1899,7 @@ fn settings(
         cy += label.line_height + s(12.0);
     }
     let actions: &[&str] = match section {
-        SettingsSection::Sistema => &["Abrir recuperação"],
+        SettingsSection::Sistema => &["Abrir recuperação", "Tela, rede e armazenamento"],
         SettingsSection::Fontes => &["Adicionar fonte", "Atualizar fontes"],
         SettingsSection::Debrid => &["Conectar pelo celular", "Usar chave de API"],
         SettingsSection::Downloads => &["Alterar pasta"],
@@ -2718,6 +2735,7 @@ pub const KEYS: [&str; 5] = [
 /// O que a pessoa está digitando agora.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typing {
+    SystemText,
     BridgeText,
     /// A busca da biblioteca.
     Search,
@@ -2826,6 +2844,7 @@ pub fn keyboard(
         board_h + field_h + s(190.0), theme.dark_background,
         alpha(theme.foreground, 0.12), 1.0, s(22.0));
     let heading = match board.target {
+        Typing::SystemText => if ui.system.update_token{"Chave do GitHub"}else{"Senha do Wi-Fi"},
         Typing::BridgeText => "Teclado do aplicativo",
         Typing::Search => "Buscar jogos",
         Typing::SourceUrl => "Adicionar fonte",
@@ -2847,6 +2866,7 @@ pub fn keyboard(
     let title = atlas.font(fonts.detail_value);
     let shown = if text.is_empty() {
         match board.target {
+            Typing::SystemText => if ui.system.update_token{"Token com acesso de leitura ao repositório..."}else{"Digite a senha da rede..."},
             Typing::BridgeText => "Digite para o aplicativo...",
             Typing::Search => "buscar...",
             Typing::SourceUrl => "https://...",
@@ -2857,7 +2877,7 @@ pub fn keyboard(
         text
     };
     let hidden;
-    let shown = if (board.target == Typing::DebridToken || (board.target == Typing::BridgeText && ui.bridge.editing.as_ref().is_some_and(|v|v.3))) && !text.is_empty() {
+    let shown = if (board.target == Typing::SystemText || board.target == Typing::DebridToken || (board.target == Typing::BridgeText && ui.bridge.editing.as_ref().is_some_and(|v|v.3))) && !text.is_empty() {
         hidden = "•".repeat(text.chars().count());
         hidden.as_str()
     } else { shown };
@@ -2933,6 +2953,7 @@ pub fn keyboard(
 /// dava erro de compilação numa tela só. Agora o campo novo entra num lugar.
 pub fn typing_text(ui: &UiState, target: Typing) -> &str {
     match target {
+        Typing::SystemText => &ui.system.draft,
         Typing::BridgeText => &ui.bridge.draft,
         Typing::Search => &ui.query,
         Typing::SourceUrl => &ui.source_draft,

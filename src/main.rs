@@ -41,6 +41,17 @@ mod download;
 mod dstorage;
 mod launch;
 mod game_session;
+mod game_capture;
+mod capture_audio;
+mod capture_pipe;
+mod session_store;
+mod system_network;
+mod system_panel;
+mod update_store;
+mod updater;
+mod secrets;
+mod display_mode;
+mod console_boot;
 mod achievement_watch;
 mod achievement_overlay;
 mod input;
@@ -405,6 +416,7 @@ float4 ps(VSOut i) : SV_TARGET {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        game_capture::WM_UPDATE | system_panel::WM_UPDATE => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
         system_audio::WM_AUDIO => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
         value if value==WM_APP+31&&SESSION_TEST.with(std::cell::Cell::get)=>{
             if w.0<100{PENDING.with(|p|p.borrow_mut().console_capture=Some(w.0 as u32));}LRESULT(0)
@@ -872,6 +884,13 @@ unsafe fn run() -> windows::core::Result<()> {
             "--library" => open_library=true,
             "--console-test" => console_test=true,
             "--console-test-dir" => console_test_dir=args.next().map(std::path::PathBuf::from),
+            "--system-probe" => {
+                use windows::Win32::System::Com::*;
+                let initialized=CoInitializeEx(None,COINIT_MULTITHREADED).is_ok();
+                let output=system_panel::Page::ALL.into_iter().map(|p|{let snapshot=system_panel::read(p);serde_json::json!({"page":format!("{:?}",p),"rows":snapshot.rows.len()})}).collect::<Vec<_>>();
+                println!("{}",serde_json::json!({"current_display":display_mode::current().ok(),"pages":output}));
+                if initialized{windows::Win32::System::Com::CoUninitialize();}return Ok(());
+            }
             "--audio-check" => {
                 let snapshot=system_audio::check_native()?;
                 println!("Core Audio: leitura, volume e mudo verificados sem mudar valores; saída={} volume={} mute={}",snapshot.device,snapshot.percent,snapshot.muted);
@@ -1107,6 +1126,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+    if !console_test{display_mode::recover();}
     let (width, height) = preview_size.filter(|_| shot.is_some()||console_test).unwrap_or_else(||
         (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
     println!("resolucao de renderizacao    {width} x {height} (pixels nativos)");
@@ -1773,6 +1793,11 @@ unsafe fn run() -> windows::core::Result<()> {
     let catalogue = sources::Catalogue::open();
     let sources = sources::Service::start();
     let sessions = game_session::Service::start();
+    let system_panel=system_panel::Service::start(hwnd,console_test);
+    let capture=game_capture::Service::start(hwnd);
+    let mut metric_at=Instant::now()-std::time::Duration::from_secs(2);
+    let mut display_modal=false;
+    let mut restart_requested=false;
     let system_audio=system_audio::Service::start(hwnd,console_test).ok();
     let (power_tx,power_rx)=std::sync::mpsc::channel::<Result<(),String>>();
     let mut clock_changed=Instant::now()-std::time::Duration::from_secs(61);
@@ -2004,6 +2029,9 @@ unsafe fn run() -> windows::core::Result<()> {
         }
     }
     let mut preview_sent = false;
+    if let Some(index)=std::env::args().collect::<Vec<_>>().windows(2).find(|v|v[0]=="--system-panel").and_then(|v|v[1].parse::<usize>().ok()){
+        ui.screen=layout::Screen::SystemPanel;ui.system.page=system_panel::Page::ALL[index.min(system_panel::Page::ALL.len()-1)];ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
+    }
     let mut dirty = true;
     let mut idle_wakeups = 0u64;
     let mut scroll_down = true;
@@ -2053,10 +2081,57 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.console.message=match result {Ok(())=>"Pedido enviado ao Windows. Se um aplicativo cancelar, você pode tentar novamente.".into(),Err(e)=>e};dirty=true;
         }
 
+        while let Some(snapshot)=capture.poll(){ui.capture=snapshot;dirty=true;}
+        if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Performance&&VISIVEL.with(std::cell::Cell::get)&&metric_at.elapsed()>=std::time::Duration::from_secs(1){
+            metric_at=Instant::now();sessions.send(game_session::Command::Metrics);
+        }
+        while let Some(event)=system_panel.poll(){
+            use system_panel::Event;
+            dirty=true;
+            match event{
+                Event::Progress(page,message)=>if ui.system.page==page{ui.system.snapshot.message=message;},
+                Event::UpdateReady=>{restart_requested=true;running=false;},
+                Event::Snapshot(snapshot)=>if ui.system.page==snapshot.page{
+                    let key=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.key.clone());
+                    ui.system.selected=key.and_then(|key|snapshot.rows.iter().position(|r|r.key==key)).unwrap_or(0);
+                    ui.system.snapshot=snapshot;ui.system.busy=false;
+                },
+                Event::Message(page,message)=>if ui.system.page==page{ui.system.snapshot.message=message;ui.system.busy=false;},
+                Event::DisplayFinished(kept,message)=>{
+                    display_modal=false;ui.system.busy=false;ui.system.snapshot.message=message;
+                    if kept{restart_requested=true;running=false;}else{focus_dashboard(hwnd);}
+                }
+            }
+        }
+        if display_modal{
+            while events.pop().is_some(){}
+            PENDING.with(|p|*p.borrow_mut()=Pending::default());
+            MsgWaitForMultipleObjectsEx(None,50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);continue;
+        }
         while let Some(event) = sessions.poll() {
             dirty = true;
+            let recovered=matches!(&event,game_session::Event::Recovered(_));
             match event {
-                game_session::Event::Started(game) => {
+                game_session::Event::Notice(message)=>{ui.console.message=message.clone();ui.status=message;},
+                game_session::Event::Metrics(metrics)=>ui.metrics=metrics,
+                game_session::Event::Capture(target,kind)=>{
+                    if active_game.is_some(){sessions.send(game_session::Command::Resume);minimize_dashboard(hwnd);
+                        if !capture.send(game_capture::Command::Start(target,kind)){ui.capture.message="Captura ocupada. Tente novamente.".into();}}
+                },
+                game_session::Event::History(history)=>{
+                    ui.play_history=history;
+                    let selected_game=visible.get(ui.selected).copied();
+                    let detail_game=visible.get(ui.detail).copied();
+                    for i in 0..lib.len(){if let Some(p)=ui.play_history.get(lib.target(i)){
+                        lib.last_played[i]=p.last_played;lib.minutes[i]=lib.minutes[i].max((p.seconds/60).min(u32::MAX as u64) as u32);
+                    }}
+                    visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
+                    if let Some(i)=selected_game{ui.selected=visible.iter().position(|&v|v==i).unwrap_or(0);}
+                    if let Some(i)=detail_game{ui.detail=visible.iter().position(|&v|v==i).unwrap_or(0);}
+                    console_layout::refresh_home(&mut ui,&lib,&order);
+                }
+                game_session::Event::Started(mut game)|game_session::Event::Recovered(mut game) => {
+                    if game.xbox_account.is_empty(){game.xbox_account=ui.xbox_xuid.clone();}
                     if active_game.as_ref().map(|g| &g.target) != Some(&game.target) {
                         achievement_watch = if game.steam_id != 0 {
                             match achievement_watch::SteamWatch::start(game.clone()) {
@@ -2077,10 +2152,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     // a fast child launch can leave the assistant covering the game.
                     bridge.send(ui_bridge::Command::Dismiss);
                     ui.keyboard=None;ui.bridge.editing=None;ui.bridge.draft.clear();
-                    minimize_dashboard(hwnd);
-                    ui.screen = layout::Screen::Library;
+                    if recovered {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
+                    else {minimize_dashboard(hwnd);ui.screen = layout::Screen::Library;}
                 }
                 game_session::Event::Ended => {
+                    capture.send(game_capture::Command::Stop);
                     if active_game.as_ref().map(|g|&g.target)==last_game.as_ref().map(|g|&g.target){bridge.send(ui_bridge::Command::End);}
                     achievement_watch = None; active_game = None;
                     ui.running_target.clear(); ui.running_name.clear();
@@ -2382,6 +2458,10 @@ unsafe fn run() -> windows::core::Result<()> {
             if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
             use console_model::Action;
             match console_action {
+                Action::Screenshot|Action::Record=>{
+                    if console_action==Action::Record&&ui.capture.recording{capture.send(game_capture::Command::Stop);}
+                    else if active_game.is_some()&&!ui.capture.busy{sessions.send(game_session::Command::Capture(if console_action==Action::Screenshot{game_capture::Kind::Screenshot}else{game_capture::Kind::Record}));}
+                },
                 Action::None=>{},
                 Action::Library|Action::Catalogue=>{
                     ui.screen=layout::Screen::Library;ui.source_filter=if console_action==Action::Catalogue{3}else{0};ui.query.clear();ui.mode=library::Mode::All;
@@ -2428,6 +2508,54 @@ unsafe fn run() -> windows::core::Result<()> {
             // or activate a Settings control after changing the screen.
             pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
         }
+        if ui.screen==layout::Screen::SystemPanel&&ui.keyboard.is_none(){
+            if let Some(work)=ui.system.update_confirmation{
+                if pending.left>0{ui.system.approve=false;}if pending.right>0{ui.system.approve=true;}
+                if pending.back{ui.system.update_confirmation=None;}
+                else if pending.accept{
+                    if ui.system.approve{
+                        if active_game.is_some(){ui.system.snapshot.message="Feche o jogo antes de trocar a versão do painel.".into();}
+                        else{ui.system.busy=system_panel.send(system_panel::Command::Update(work));}
+                    }ui.system.update_confirmation=None;
+                }
+            }else if let Some(enable)=ui.system.confirmation{
+                if pending.left>0{ui.system.approve=false;}if pending.right>0{ui.system.approve=true;}
+                if pending.back{ui.system.confirmation=None;}
+                else if pending.accept{if ui.system.approve{ui.system.busy=system_panel.send(system_panel::Command::Boot(enable));}ui.system.confirmation=None;}
+            }
+            else if pending.back{ui.screen=layout::Screen::Settings;}
+            else {
+                let old=ui.system.page;
+                let index=system_panel::Page::ALL.iter().position(|p|*p==old).unwrap_or(0);
+                if pending.tab_next||pending.right>0{ui.system.page=system_panel::Page::ALL[(index+1)%system_panel::Page::ALL.len()];}
+                if pending.tab_prev||pending.left>0{ui.system.page=system_panel::Page::ALL[(index+system_panel::Page::ALL.len()-1)%system_panel::Page::ALL.len()];}
+                if old!=ui.system.page{ui.system.selected=0;ui.system.snapshot=system_panel::Snapshot{page:ui.system.page,..Default::default()};}
+                if old!=ui.system.page||pending.favorite{ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));}
+                if !ui.system.busy{
+                    ui.system.selected=ui.system.selected.saturating_add(pending.down as usize).min(ui.system.snapshot.rows.len().saturating_sub(1)).saturating_sub(pending.up as usize);
+                    if pending.accept {if let Some(row)=ui.system.snapshot.rows.get(ui.system.selected).filter(|r|r.enabled){match row.action.clone(){
+                        system_panel::Action::Update(work)=>{
+                            if work==updater::Work::Token{ui.system.update_token=true;ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
+                            else if work.restart(){
+                                if active_game.is_some(){ui.system.snapshot.message="Feche o jogo antes de trocar a versão do painel.".into();}
+                                else{ui.system.update_confirmation=Some(work);ui.system.approve=false;}
+                            }else{ui.system.busy=system_panel.send(system_panel::Command::Update(work));}
+                        },
+                        system_panel::Action::Boot(enable)=>{ui.system.confirmation=Some(enable);ui.system.approve=false;},
+                        system_panel::Action::Display(mode)=>{
+                            if active_game.is_some(){ui.system.snapshot.message="Feche o jogo antes de trocar a configuração de tela.".into();}
+                            else{ui.system.busy=system_panel.send(system_panel::Command::Display(mode));display_modal=ui.system.busy;if display_modal{minimize_dashboard(hwnd);}}
+                        },
+                        system_panel::Action::Network(network)=>{
+                            if network.needs_password(){ui.system.typing=Some(network);ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
+                            else{ui.system.busy=system_panel.send(system_panel::Command::Connect(network,zeroize::Zeroizing::new(String::new())));}
+                        },
+                        system_panel::Action::Folder(path)=>{downloads.send(download::Command::Pasta(path.clone()));ui.system.snapshot.message=format!("Destino selecionado: {path}");},
+                    }}}
+                }
+            }
+            pending=Pending{quit:pending.quit,..Default::default()};
+        }
         let input_screen = ui.screen;
         let keyboard_was_open = ui.keyboard.is_some();
         apply_input(
@@ -2444,6 +2572,11 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut folder_submit,
         );
 
+        if ui.system.submit{
+            ui.system.submit=false;
+            if ui.system.update_token{ui.system.update_token=false;ui.system.busy=system_panel.send(system_panel::Command::UpdateToken(zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))))}
+            else if let Some(network)=ui.system.typing.take(){ui.system.busy=system_panel.send(system_panel::Command::Connect(network,zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))));}
+        }
         if ui.bridge.submit {
             ui.bridge.submit=false;
             if let Some((target,generation,id,_))=ui.bridge.editing.take() {
@@ -2881,9 +3014,12 @@ unsafe fn run() -> windows::core::Result<()> {
 
             if let Some(acao) = escolhida.filter(|_| ui.keyboard.is_none()) {
                 match (secao, acao) {
+                    (layout::SettingsSection::Sistema, 1) => {
+                        ui.screen=layout::Screen::SystemPanel;ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
+                    }
                     (layout::SettingsSection::Sistema, _) => {
                         use std::os::windows::process::CommandExt;
-                        let helper=std::env::current_exe()?.with_file_name("vitrine_shell.exe");
+                        let helper=update_store::helper();
                         match std::process::Command::new(helper).arg("--recovery").creation_flags(0x08000000).spawn() {
                             Ok(_) => if supervisor.is_none(){running=false;},
                             Err(_) => ui.catalogue_status="Não foi possível abrir a recuperação. Repare a instalação da Vitrine.".into(),
@@ -3072,6 +3208,9 @@ unsafe fn run() -> windows::core::Result<()> {
 
                 cover_array.scan(&cover_cache);
 
+                for i in 0..lib.len(){if let Some(p)=ui.play_history.get(lib.target(i)){
+                    lib.last_played[i]=p.last_played;lib.minutes[i]=lib.minutes[i].max((p.seconds/60).min(u32::MAX as u64) as u32);
+                }}
                 order = lib.sorted_by_title();
                 console_layout::refresh_home(&mut ui,&lib,&order);
                 visible = lib.filtered(
@@ -3243,6 +3382,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 let detail = visible.get(ui.detail).map(|&i|(lib.source[i as usize],lib.title_id[i as usize]));
                 xbox::merge_library(&mut lib, &snapshot.games, same_account);
                 covers_dirty = true;
+                for i in 0..lib.len(){if let Some(p)=ui.play_history.get(lib.target(i)){
+                    lib.last_played[i]=p.last_played;lib.minutes[i]=lib.minutes[i].max((p.seconds/60).min(u32::MAX as u64) as u32);
+                }}
                 order = lib.sorted_by_title();
                 console_layout::refresh_home(&mut ui,&lib,&order);
                 visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
@@ -3539,8 +3681,8 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if let Some(dir)=&console_test_dir {
             let state=serde_json::json!({"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
-                "confirm_yes":ui.console.confirm_yes,"busy":ui.console.busy,"message":ui.console.message,"volume":ui.audio.percent,"mute":ui.audio.muted,"source":ui.source_filter,
-                "settings_section":ui.settings_section,"settings_action":ui.settings_action,"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
+                "capture_busy":ui.capture.busy,"capture_recording":ui.capture.recording,"capture_message":ui.capture.message,"metric_cpu":ui.metrics.cpu,"confirm_yes":ui.console.confirm_yes,"busy":ui.console.busy,"message":ui.console.message,"volume":ui.audio.percent,"mute":ui.audio.muted,"source":ui.source_filter,
+                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
             if std::fs::write(dir.join("state.tmp"),state.to_string()).is_ok(){let _=std::fs::rename(dir.join("state.tmp"),dir.join("state.json"));}
         }
         // O quadro foi desenhado; so um evento novo justifica o proximo.
@@ -3609,6 +3751,17 @@ unsafe fn run() -> windows::core::Result<()> {
     report_input(&input_stats, &events, &mut input_latencies);
 
     input_thread.signal();
+    if restart_requested{
+        if !supervisor.as_ref().is_some_and(|link|link.restart()){
+            use std::os::windows::process::CommandExt;
+            let helper=update_store::helper();
+            use windows::Win32::Foundation::FILETIME;
+            let mut created=FILETIME::default();let mut exit=FILETIME::default();let mut kernel=FILETIME::default();let mut user=FILETIME::default();
+            windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(),&mut created,&mut exit,&mut kernel,&mut user)?;
+            let stamp=(created.dwHighDateTime as u64)<<32|created.dwLowDateTime as u64;
+            let _=std::process::Command::new(helper).args(["--wait-for-exit",&std::process::id().to_string(),&stamp.to_string()]).creation_flags(0x08000000).spawn();
+        }
+    }
     let _ = DestroyWindow(hwnd);
     Ok(())
 }
@@ -3742,6 +3895,7 @@ fn apply_input(
         let cancel = pending.back;
 
         let field: &mut String = match target {
+            layout::Typing::SystemText => &mut ui.system.draft,
             layout::Typing::BridgeText => &mut ui.bridge.draft,
             layout::Typing::Search => &mut ui.query,
             layout::Typing::SourceUrl => &mut ui.source_draft,
@@ -3765,12 +3919,14 @@ fn apply_input(
             field.push_str(&pending.typed);
         }
 
+        if target==layout::Typing::SystemText&&field.len()>256{let mut end=256;while !field.is_char_boundary(end){end-=1;}field.truncate(end);}
         if target==layout::Typing::BridgeText && field.len()>bridge_model::MAX_TEXT {
             let mut end=bridge_model::MAX_TEXT;while !field.is_char_boundary(end){end-=1;}field.truncate(end);
         }
         if confirm || cancel {
             if cancel {
                 match target {
+                    layout::Typing::SystemText => {use zeroize::Zeroize;ui.system.draft.zeroize();ui.system.typing=None;ui.system.update_token=false;},
                     layout::Typing::BridgeText => {ui.bridge.draft.clear();ui.bridge.editing=None;},
                     layout::Typing::Search => ui.query.clear(),
                     layout::Typing::SourceUrl => ui.source_draft.clear(),
@@ -3798,6 +3954,7 @@ fn apply_input(
             {
                 *folder_submit = Some(std::mem::take(&mut ui.folder_draft));
             }
+            if confirm && target==layout::Typing::SystemText {ui.system.submit=true;}
             if confirm && target==layout::Typing::BridgeText {ui.bridge.submit=true;}
             ui.keyboard = None;
             /* O FOCO VOLTA PARA A GRADE JUNTO COM O TECLADO.
@@ -3811,7 +3968,7 @@ fn apply_input(
         return;
     }
 
-    if matches!(ui.screen,layout::Screen::UiBridge|layout::Screen::Console) {return;}
+    if matches!(ui.screen,layout::Screen::UiBridge|layout::Screen::Console|layout::Screen::SystemPanel) {return;}
     if pending.toggle_search && ui.screen == layout::Screen::Library {
         /* `Y` ABRE O TECLADO, e não só o foco no campo. Focar um campo de texto
          * sem teclado é o que existia antes, e com um controle na mão isso é um

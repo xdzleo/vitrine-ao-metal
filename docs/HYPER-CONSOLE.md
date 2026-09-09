@@ -39,14 +39,15 @@ HYPER SHELL (Rust, DirectX 12)
 | Biblioteca de instalações, catálogo, downloads, execução e retorno | Existem; validações por subsistema continuam necessárias |
 | Assistente UIA, teclado e mouse virtual | Implementação 1.5.0; cobertura depende do aplicativo |
 | GameInput 3, HID/XInput de compatibilidade | Implementação 1.5.0; taxas físicas dependem do dispositivo |
-| Boot direto → Home, sem Explorer visível | Próximo marco; ainda não provisionado |
-| Home com jogo atual e acesso aos conteúdos | Implementação 1.7.0; histórico persistente de execução ainda pendente |
-| Menu PS/Xbox: retomar, Home, áudio, fechar jogo e energia | Implementação 1.7.0; captura/gravação/desempenho do jogo ainda pendentes |
+| Boot direto → Home, sem Explorer visível | Política CustomShell por conta implementada em desenvolvimento; login real ainda não validado |
+| Home com jogo atual e acesso aos conteúdos | Implementação 1.7.0; histórico persistente e reidentificação de sessão implementados após 1.7.0 |
+| Menu PS/Xbox: retomar, Home, áudio, fechar jogo e energia | Implementação 1.7.0; captura, gravação com áudio e CPU/RAM implementados após 1.7.0 |
 | Configurações nativas de áudio/energia | Volume/mudo e desligar/reiniciar com confirmação na 1.7.0; seleção da saída ainda pendente |
-| Configurações nativas de rede/display | Pendentes |
+| Configurações nativas de rede/display | Implementadas após 1.7.0; bancada física adicional pendente |
 | Apps e armazenamento | Assistente de launchers e pasta de downloads existem; gerenciamento completo pendente |
 | Watchdog separado e Recovery | Implementação 1.6.0: recuperação por controle independente do DX12 |
-| Atualização com reversão e provisionamento de shell | Pendentes antes de substituir o shell do usuário |
+| Atualização com reversão | Implementada após 1.7.0; pacotes verificados, supervisor preservado e Recovery; publicação do primeiro pacote compatível pendente |
+| Provisionamento de conta/login console | Login e bancada física ainda pendentes |
 | Suspensão/retomada de jogos arbitrários | Pesquisa; não equivale a Quick Resume |
 
 ## Boot e recuperação
@@ -59,8 +60,9 @@ UAC, antivírus, HDR, VRR ou afinidade de interrupções.
 
 O [Shell Launcher da Microsoft](https://learn.microsoft.com/en-us/windows/configuration/shell-launcher/)
 é o caminho documentado nas edições compatíveis (Enterprise/Education/IoT Enterprise).
-A edição e o provisionamento precisam ser verificados para a máquina final. Abrir
-um aplicativo no login em Home/Pro não oferece a mesma garantia de esconder o desktop.
+A política por usuário [CustomShell](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-winlogon#customshell) é outra opção documentada, também disponível no Pro.
+Foi implementada com restauração explícita; isso não equivale à funcionalidade Shell Launcher das edições Enterprise.
+A edição e o provisionamento precisam ser verificados para a máquina final.
 
 ## Referências de implementação
 
@@ -71,3 +73,5 @@ Funcionamento e validação da Home/menu rápido: [CONSOLE-MENU.md](CONSOLE-MENU
 - [UI Automation e threads MTA](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-threading)
 - [WinEvents](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwineventhook)
 - [SendInput e UIPI](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
+
+Estado detalhado do trabalho após 1.7.0: [SISTEMA-CONSOLE.md](SISTEMA-CONSOLE.md).

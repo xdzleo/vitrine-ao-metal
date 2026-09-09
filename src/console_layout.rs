@@ -23,16 +23,19 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         ui.home_games[0] = i as u32;
         ui.home_count = 1;
     }
+    // Six-element insertion retains recent order without allocating a second library.
+    let pinned=ui.home_count;
     for &i in order {
-        let index = i as usize;
-        if lib.source[index] == Source::Catalogue || lib.target(index).is_empty() {
-            continue;
-        }
-        ui.home_installed += 1;
-        if Some(index) != active && ui.home_count < 6 {
-            ui.home_games[ui.home_count] = i;
-            ui.home_count += 1;
-        }
+        let index=i as usize;
+        if lib.source[index]==Source::Catalogue||lib.target(index).is_empty(){continue;}
+        ui.home_installed+=1;
+        if Some(index)==active{continue;}
+        let mut at=pinned;
+        while at<ui.home_count && lib.last_played[ui.home_games[at] as usize]>=lib.last_played[index]{at+=1;}
+        if at>=6{continue;}
+        let end=ui.home_count.min(5);
+        for slot in (at+1..=end).rev(){ui.home_games[slot]=ui.home_games[slot-1];}
+        ui.home_games[at]=i;ui.home_count=(ui.home_count+1).min(6);
     }
     if ui.console.row == 2 {
         ui.console.selected = ui.console.selected.min(ui.home_count.saturating_sub(1));
@@ -40,7 +43,7 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
 }
 
 // Ellipsis drawn separately keeps the UTF-8 prefix borrowed, even for long names.
-fn text(list: &mut QuadList, font: &Font, x: f32, y: f32, value: &str, max: f32, color: Color) {
+pub(crate) fn text(list: &mut QuadList, font: &Font, x: f32, y: f32, value: &str, max: f32, color: Color) {
     if font.measure(value) <= max {
         list.text(font, x, y, value, color);
         return;
@@ -59,7 +62,7 @@ fn text(list: &mut QuadList, font: &Font, x: f32, y: f32, value: &str, max: f32,
     list.text(font, x, y, &value[..end], color);
     list.text(font, x + width, y, "…", color);
 }
-fn button(
+pub(crate) fn button(
     list: &mut QuadList,
     t: &Theme,
     f: &Font,
@@ -405,6 +408,7 @@ pub fn draw(
                 s(760.),
                 t.yellow,
             );
+            text(list,small,x,s(610.),&ui.capture.message,s(760.),if ui.capture.recording{t.red}else{t.muted_text});
             let bx = x + s(900.);
             let by = s(185.);
             let bw = s(860.);
@@ -417,11 +421,15 @@ pub fn draw(
                 "Configurações",
                 "Fechar jogo",
                 "Energia",
+                "Capturar imagem",
+                if ui.capture.recording {"Parar gravação"}else{"Gravar vídeo"},
+                "Desempenho",
             ];
-            for (i, label) in labels.iter().enumerate() {
-                let y = by + i as f32 * s(110.);
+            let first=ui.console.selected.saturating_sub(6);
+            for (i, label) in labels.iter().enumerate().skip(first).take(7) {
+                let y = by + (i-first) as f32 * s(110.);
                 let enabled = match i {
-                    0 | 5 => !ui.running_name.is_empty(),
+                    0 | 5 | 7 | 8 => !ui.running_name.is_empty()&&!ui.capture.busy,
                     2 | 3 => ui.audio.available,
                     _ => true,
                 };
@@ -483,6 +491,17 @@ pub fn draw(
                     );
                 }
             }
+        }
+        Page::Performance=>{
+            list.text(small,x,s(195.),"DESEMPENHO DO JOGO",t.accent);
+            text(list,title,x,s(270.),&ui.running_name,s(1720.),t.foreground);
+            for (i,(label,value)) in [("CPU · capacidade total do PC",ui.metrics.cpu.as_str()),("RAM · conjunto de trabalho",ui.metrics.memory.as_str()),("Sessão acompanhada",ui.metrics.processes.as_str())].iter().enumerate(){
+                let cy=s(440.+i as f32*145.);
+                list.bordered(x,cy,s(1760.),s(120.),alpha(t.background,0.72),alpha(t.foreground,0.12),1.,s(18.));
+                text(list,body,x+s(30.),cy+s(38.),label,s(1050.),t.muted_text);
+                text(list,body,x+s(1160.),cy+s(38.),value,s(550.),t.foreground);
+            }
+            text(list,small,x,s(920.),"Atualizado uma vez por segundo enquanto esta tela está aberta.",s(1700.),t.muted_text);
         }
         Page::Power | Page::Confirm(_) => {
             list.text(small, x, s(210.), "SEU CONSOLE", t.accent);

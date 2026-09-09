@@ -1,0 +1,615 @@
+//! System work is requested on a bounded worker queue, never during DX12 layout.
+use std::{os::windows::process::CommandExt, sync::mpsc};
+use windows::{
+    core::PCWSTR,
+    Win32::{Foundation::*, Storage::FileSystem::*, UI::WindowsAndMessaging::*},
+};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Display,
+    Network,
+    Storage,
+    Boot,
+    Updates,
+}
+impl Page {
+    pub const ALL: [Page; 5] = [
+        Self::Display,
+        Self::Network,
+        Self::Storage,
+        Self::Boot,
+        Self::Updates,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Display => "Tela",
+            Self::Network => "Rede",
+            Self::Storage => "Armazenamento",
+            Self::Boot => "Inicialização",
+            Self::Updates => "Atualizações",
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub enum Action {
+    Update(crate::updater::Work),
+    Boot(bool),
+    Display(crate::display_mode::Mode),
+    Network(crate::system_network::Network),
+    Folder(String),
+}
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub key: String,
+    pub label: String,
+    pub detail: String,
+    pub action: Action,
+    pub enabled: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub page: Page,
+    pub rows: Vec<Row>,
+    pub message: String,
+}
+#[derive(Default)]
+pub struct State {
+    pub update_confirmation: Option<crate::updater::Work>,
+    pub update_token: bool,
+    pub confirmation: Option<bool>,
+    pub approve: bool,
+    pub page: Page,
+    pub selected: usize,
+    pub snapshot: Snapshot,
+    pub busy: bool,
+    pub draft: String,
+    pub typing: Option<crate::system_network::Network>,
+    pub submit: bool,
+}
+pub enum Command {
+    Update(crate::updater::Work),
+    UpdateToken(zeroize::Zeroizing<String>),
+    Boot(bool),
+    Read(Page),
+    Connect(crate::system_network::Network, zeroize::Zeroizing<String>),
+    Display(crate::display_mode::Mode),
+}
+pub enum Event {
+    Progress(Page, String),
+    UpdateReady,
+    Snapshot(Snapshot),
+    Message(Page, String),
+    DisplayFinished(bool, String),
+}
+pub struct Service {
+    tx: mpsc::SyncSender<Command>,
+    rx: mpsc::Receiver<Event>,
+}
+pub const WM_UPDATE: u32 = WM_APP + 34;
+impl Service {
+    pub fn start(hwnd: HWND, fixture: bool) -> Self {
+        let (tx, commands) = mpsc::sync_channel(8);
+        let (events, rx) = mpsc::channel();
+        let hwnd = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let initialized = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                )
+                .is_ok()
+            };
+            let mut updater = crate::updater::Client::default();
+            for command in commands {
+                let event = match command {
+                    Command::Update(_) | Command::UpdateToken(_) if fixture => Event::Message(
+                        Page::Updates,
+                        "Teste: atualização simulada; instalação preservada".into(),
+                    ),
+                    Command::UpdateToken(token) => {
+                        Event::Snapshot(updater.snapshot(Some(match updater.token(&token) {
+                            Ok(()) => "Chave protegida pelo Windows nesta conta".into(),
+                            Err(e) => e,
+                        })))
+                    }
+                    Command::Read(Page::Updates) if !fixture => {
+                        Event::Snapshot(updater.snapshot(None))
+                    }
+                    Command::Update(work) => {
+                        let last = std::cell::RefCell::new(String::new());
+                        let result = updater.run(work, |message| {
+                            *last.borrow_mut() = message.clone();
+                            let _ = events.send(Event::Progress(Page::Updates, message));
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(hwnd as *mut _),
+                                    WM_UPDATE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                        match result {
+                            Ok(true) => Event::UpdateReady,
+                            Ok(false) => Event::Snapshot(updater.snapshot(Some(
+                                if last.borrow().is_empty() {
+                                    "Configuração atualizada".into()
+                                } else {
+                                    last.into_inner()
+                                },
+                            ))),
+                            Err(e) => Event::Snapshot(updater.snapshot(Some(e))),
+                        }
+                    }
+                    Command::Boot(_) if fixture => Event::Message(
+                        Page::Boot,
+                        "Teste: política de inicialização preservada".into(),
+                    ),
+                    Command::Boot(enable) => Event::Message(
+                        Page::Boot,
+                        if enable {
+                            crate::console_boot::enable()
+                        } else {
+                            crate::console_boot::restore()
+                        }
+                        .unwrap_or_else(|e| e),
+                    ),
+                    Command::Read(page) => {
+                        Event::Snapshot(if fixture { sample(page) } else { read(page) })
+                    }
+                    Command::Connect(_, _) if fixture => {
+                        Event::Message(Page::Network, "Conexão simulada no teste".into())
+                    }
+                    Command::Connect(network, password) => Event::Message(
+                        Page::Network,
+                        crate::system_network::connect(&network, &password).unwrap_or_else(|e| e),
+                    ),
+                    Command::Display(_) if fixture => {
+                        Event::DisplayFinished(false, "Teste: modo de tela preservado".into())
+                    }
+                    Command::Display(mode) => {
+                        let previous = crate::display_mode::current();
+                        let result = std::env::current_exe()
+                            .and_then(|_p| {
+                                std::process::Command::new(crate::update_store::helper())
+                                    .args([
+                                        "--display-preview",
+                                        &mode.width.to_string(),
+                                        &mode.height.to_string(),
+                                        &mode.hz.to_string(),
+                                    ])
+                                    .creation_flags(0x08000000)
+                                    .spawn()
+                            })
+                            .and_then(|mut child| {
+                                let deadline =
+                                    std::time::Instant::now() + std::time::Duration::from_secs(23);
+                                loop {
+                                    if let Some(status) = child.try_wait()? {
+                                        break Ok(status);
+                                    }
+                                    if std::time::Instant::now() >= deadline {
+                                        let _ = child.kill();
+                                        break child.wait();
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                            });
+                        let kept = matches!(result,Ok(s) if s.code()==Some(0));
+                        if !kept {
+                            crate::display_mode::recover();
+                            if let Ok(previous) = previous {
+                                let _ = crate::display_mode::apply(
+                                    previous,
+                                    windows::Win32::Graphics::Gdi::CDS_TYPE(0),
+                                );
+                            }
+                        }
+                        Event::DisplayFinished(
+                            kept,
+                            if kept {
+                                "Modo de tela salvo".into()
+                            } else {
+                                "Modo anterior restaurado".into()
+                            },
+                        )
+                    }
+                };
+                if events.send(event).is_err() {
+                    break;
+                }
+                unsafe {
+                    let _ = PostMessageW(HWND(hwnd as *mut _), WM_UPDATE, WPARAM(0), LPARAM(0));
+                }
+            }
+            if initialized {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+    pub fn send(&self, c: Command) -> bool {
+        self.tx.try_send(c).is_ok()
+    }
+    pub fn poll(&self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+}
+pub fn read(page: Page) -> Snapshot {
+    let mut snapshot = Snapshot {
+        page,
+        ..Default::default()
+    };
+    match page {
+        Page::Updates => return crate::updater::Client::default().snapshot(None),
+        Page::Boot => {
+            snapshot.message = crate::console_boot::status();
+            snapshot.rows = vec![
+                Row {
+                    key: "enable-shell".into(),
+                    label: "Usar Vitrine como interface desta conta".into(),
+                    detail: "Substitui o desktop após login · confirmação obrigatória".into(),
+                    action: Action::Boot(true),
+                    enabled: true,
+                },
+                Row {
+                    key: "restore-shell".into(),
+                    label: "Restaurar interface anterior".into(),
+                    detail: "Mantém jogos e arquivos; vale no próximo login".into(),
+                    action: Action::Boot(false),
+                    enabled: true,
+                },
+            ];
+        }
+        Page::Display => {
+            let current = crate::display_mode::current().ok();
+            snapshot.message = current.map_or_else(
+                || "Tela principal indisponível".into(),
+                |m| {
+                    format!(
+                        "Atual: {}. Mudanças exigem confirmação em 15 segundos.",
+                        m.label()
+                    )
+                },
+            );
+            snapshot.rows = crate::display_mode::list()
+                .into_iter()
+                .map(|m| Row {
+                    key: m.label(),
+                    label: m.label(),
+                    detail: if Some(m) == current {
+                        "Em uso".into()
+                    } else {
+                        "Testar e escolher pelo controle".into()
+                    },
+                    action: Action::Display(m),
+                    enabled: true,
+                })
+                .collect();
+        }
+        Page::Network => {
+            use windows::Networking::Connectivity::*;
+            snapshot.message = NetworkInformation::GetInternetConnectionProfile()
+                .and_then(|p| p.GetNetworkConnectivityLevel())
+                .map(|level| {
+                    if level == NetworkConnectivityLevel::InternetAccess {
+                        "Internet disponível"
+                    } else {
+                        "Rede local ou acesso limitado"
+                    }
+                    .to_owned()
+                })
+                .unwrap_or_else(|_| "Sem conexão ativa".into());
+            match crate::system_network::list() {
+                Ok(networks) => {
+                    if networks.is_empty() {
+                        snapshot
+                            .message
+                            .push_str(" · Nenhum adaptador/rede Wi-Fi disponível.");
+                    }
+                    snapshot.rows = networks
+                        .into_iter()
+                        .map(|n| Row {
+                            key: format!("{:?}:{:?}:{}", n.interface, n.ssid, n.profile),
+                            label: n.name.clone(),
+                            detail: format!(
+                                "{} · sinal {}%{}",
+                                if n.connected {
+                                    "Conectado"
+                                } else if n.profile.is_empty() {
+                                    "Nova rede"
+                                } else {
+                                    "Perfil salvo"
+                                },
+                                n.signal,
+                                if n.supported() {
+                                    ""
+                                } else {
+                                    " · Requer configuração de autenticação"
+                                }
+                            ),
+                            enabled: n.supported(),
+                            action: Action::Network(n),
+                        })
+                        .collect();
+                }
+                Err(error) => {
+                    snapshot.message.push_str(" · ");
+                    snapshot.message.push_str(&error);
+                }
+            }
+        }
+        Page::Storage => unsafe {
+            snapshot.message="Escolha uma unidade para os próximos downloads. Jogos existentes permanecem em suas pastas.".into();
+            let mut drives = [0u16; 1024];
+            let count = GetLogicalDriveStringsW(Some(&mut drives)) as usize;
+            if count >= drives.len() {
+                snapshot.message = "Lista de unidades indisponível".into();
+                return snapshot;
+            }
+            for root in drives[..count].split(|&c| c == 0).filter(|s| !s.is_empty()) {
+                let path = String::from_utf16_lossy(root);
+                let wide: Vec<u16> = root.iter().copied().chain(Some(0)).collect();
+                if ![2, 3].contains(&GetDriveTypeW(PCWSTR(wide.as_ptr()))) {
+                    continue;
+                }
+                let (mut free, mut total) = (0, 0);
+                if GetDiskFreeSpaceExW(
+                    PCWSTR(wide.as_ptr()),
+                    Some(&mut free),
+                    Some(&mut total),
+                    None,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let mut name = [0u16; 256];
+                let _ = GetVolumeInformationW(
+                    PCWSTR(wide.as_ptr()),
+                    Some(&mut name),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let label = String::from_utf16_lossy(
+                    &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())],
+                );
+                snapshot.rows.push(Row {
+                    key: path.clone(),
+                    label: format!("{path}  {label}"),
+                    detail: format!(
+                        "{} livres de {} · Selecionar destino",
+                        crate::queue::tamanho(free),
+                        crate::queue::tamanho(total)
+                    ),
+                    action: Action::Folder(format!("{path}VitrineGames")),
+                    enabled: free > 0,
+                });
+            }
+        },
+    }
+    snapshot
+}
+pub fn draw(
+    list: &mut crate::layout::QuadList,
+    t: &crate::theme::Theme,
+    atlas: &crate::text::Atlas,
+    fonts: &crate::layout::Fonts,
+    ui: &crate::layout::UiState,
+    w: f32,
+    h: f32,
+) {
+    use crate::theme::alpha;
+    let s = |v: f32| v * (w / 1920.).min(h / 1080.);
+    let x = s(80.);
+    let title = atlas.font(fonts.detail_title);
+    let body = atlas.font(fonts.chip);
+    let small = atlas.font(fonts.micro);
+    list.rect(0., 0., w, h, t.darker_background, 0.);
+    if ui.console_art {
+        list.console_image(0., 0., w, h, None, 0.40);
+    }
+    list.text(title, x, s(62.), "Seu console", t.foreground);
+    let tab_w = (w - 2. * x - s(20.) * (Page::ALL.len() - 1) as f32) / Page::ALL.len() as f32;
+    for (i, page) in Page::ALL.iter().enumerate() {
+        let left = x + i as f32 * (tab_w + s(20.));
+        let focused = ui.system.page == *page;
+        list.bordered(
+            left,
+            s(170.),
+            tab_w,
+            s(65.),
+            if focused {
+                alpha(t.accent, 0.22)
+            } else {
+                alpha(t.background, 0.7)
+            },
+            if focused { t.accent } else { t.muted },
+            1.,
+            s(12.),
+        );
+        list.text_centered_y(
+            body,
+            left + s(20.),
+            s(170.),
+            s(65.),
+            page.label(),
+            t.foreground,
+        );
+    }
+    let rows = &ui.system.snapshot.rows;
+    let start = ui.system.selected.saturating_sub(5);
+    for (index, row) in rows.iter().enumerate().skip(start).take(6) {
+        let y = s(320.) + (index - start) as f32 * s(95.);
+        let focused = index == ui.system.selected;
+        list.bordered(
+            x,
+            y,
+            w - 2. * x,
+            s(81.),
+            if focused {
+                alpha(t.accent, 0.20)
+            } else {
+                alpha(t.background, 0.75)
+            },
+            if focused {
+                t.accent
+            } else {
+                alpha(t.foreground, 0.12)
+            },
+            if focused { 2. } else { 1. },
+            s(12.),
+        );
+        crate::console_layout::text(
+            list,
+            body,
+            x + s(20.),
+            y + s(10.),
+            &row.label,
+            w - 2. * x - s(80.),
+            if row.enabled { t.foreground } else { t.muted },
+        );
+        crate::console_layout::text(
+            list,
+            small,
+            x + s(20.),
+            y + s(47.),
+            &row.detail,
+            w - 2. * x - s(80.),
+            t.muted_text,
+        );
+    }
+    let message = if ui.system.busy && ui.system.page != Page::Updates {
+        "Consultando o sistema…"
+    } else {
+        &ui.system.snapshot.message
+    };
+    crate::console_layout::text(list, small, x, s(253.), message, w - 2. * x, t.accent);
+    list.prompt(
+        small,
+        ui,
+        x,
+        h - s(85.),
+        "[LB] [RB] Categorias    [DPAD] Escolher    [A] Selecionar    [X] Atualizar",
+        t.foreground,
+    );
+    list.prompt(small, ui, x, h - s(45.), "[B] Voltar", t.muted_text);
+    if ui.system.confirmation.is_some() || ui.system.update_confirmation.is_some() {
+        let enable = ui.system.confirmation.unwrap_or(false);
+        list.rect(0., 0., w, h, alpha(t.darker_background, 0.90), 0.);
+        let left = w * 0.16;
+        let top = h * 0.32;
+        let width = w * 0.68;
+        list.bordered(
+            left,
+            top,
+            width,
+            s(350.),
+            t.background,
+            t.accent,
+            2.,
+            s(22.),
+        );
+        list.text(
+            body,
+            left + s(40.),
+            top + s(45.),
+            if ui.system.update_confirmation.is_some() {
+                "Reiniciar o painel e trocar a versão?"
+            } else if enable {
+                "Usar esta conta como console?"
+            } else {
+                "Restaurar a interface anterior?"
+            },
+            t.foreground,
+        );
+        list.text(
+            small,
+            left + s(40.),
+            top + s(110.),
+            if ui.system.update_confirmation.is_some() {
+                "Biblioteca e contas serão preservadas. A instalação original continua disponível."
+            } else {
+                "A mudança vale no próximo login. Jogos e arquivos são preservados."
+            },
+            t.muted_text,
+        );
+        crate::console_layout::button(
+            list,
+            t,
+            body,
+            left + s(40.),
+            top + s(205.),
+            width * 0.42,
+            s(70.),
+            "Cancelar",
+            !ui.system.approve,
+            true,
+        );
+        crate::console_layout::button(
+            list,
+            t,
+            body,
+            left + width * 0.52,
+            top + s(205.),
+            width * 0.42,
+            s(70.),
+            "Confirmar",
+            ui.system.approve,
+            true,
+        );
+    }
+}
+
+fn sample(page: Page) -> Snapshot {
+    if page == Page::Updates {
+        let mut s = crate::updater::Client::default()
+            .snapshot(Some("Dados de teste; instalação preservada".into()));
+        for row in &mut s.rows {
+            row.enabled = true;
+        }
+        return s;
+    }
+    let action = match page {
+        Page::Updates => Action::Update(crate::updater::Work::Token),
+        Page::Boot => Action::Boot(true),
+        Page::Display => Action::Display(crate::display_mode::Mode {
+            width: 3840,
+            height: 2160,
+            hz: 120,
+        }),
+        Page::Storage => Action::Folder(
+            crate::session_store::directory()
+                .join("TestGames")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        Page::Network => Action::Network(crate::system_network::Network {
+            interface: windows::core::GUID::zeroed(),
+            ssid: b"Vitrine Fixture".to_vec(),
+            name: "Rede de teste".into(),
+            profile: String::new(),
+            signal: 91,
+            connected: false,
+            auth: 7,
+            cipher: 4,
+            connectable: true,
+        }),
+    };
+    Snapshot {
+        page,
+        message: "Dados de teste isolados; nenhuma configuração do Windows será alterada".into(),
+        rows: vec![Row {
+            key: "fixture".into(),
+            label: page.label().into(),
+            detail: "Opção de teste".into(),
+            action,
+            enabled: true,
+        }],
+    }
+}

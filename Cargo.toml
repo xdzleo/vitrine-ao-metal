@@ -17,6 +17,9 @@ description = "Biblioteca de jogos nativa: Win32 + DirectX 12, com conta e conqu
 
 [dependencies]
 windows-core = "0.58"
+zeroize = "1"
+sha2 = "0.10"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 # A camada Xbox inteira: login por varredura de memoria, perfil, lista de
 # titulos, conquistas e tempo jogado. Biblioteca, nao servico: sem HTTP no meio.
 xau-core = { path = "vendor/xau-rs/crates/xau-core" }
@@ -46,6 +49,10 @@ features = [
   "Win32_Devices_FunctionDiscovery",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_System_Shutdown",
+  "Win32_System_Time",
+  "Networking_Connectivity",
+  "Win32_NetworkManagement_WiFi",
+  "Win32_NetworkManagement_Ndis",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D12",
@@ -55,9 +62,13 @@ features = [
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_ProcessStatus",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_Graphics_DirectComposition",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_System_Performance",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Accessibility",

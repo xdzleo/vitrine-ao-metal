@@ -5,6 +5,7 @@ pub enum Page {
     Home,
     Quick,
     Power,
+    Performance,
     Confirm(PowerAction),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +37,8 @@ pub enum Action {
     Game(usize),
     Volume(i8),
     Mute,
+    Screenshot,
+    Record,
     Power(PowerAction),
     Previous,
 }
@@ -75,7 +78,7 @@ impl State {
             match self.page {
                 Page::Home => return None,
                 Page::Quick => return if playing { Resume } else { Previous },
-                Page::Power => self.open(Page::Quick),
+                Page::Power | Page::Performance => self.open(Page::Quick),
                 Page::Confirm(action) => self.open(if action == PowerAction::CloseGame {
                     Page::Quick
                 } else {
@@ -123,7 +126,7 @@ impl State {
             }
             Page::Quick => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
-                    .min(6)
+                    .min(9)
                     .saturating_sub(input.up as usize);
                 if self.selected == 2 {
                     let delta = (input.right.min(20) as i32 - input.left.min(20) as i32) * 5;
@@ -142,10 +145,15 @@ impl State {
                                 self.open(Page::Confirm(PowerAction::CloseGame));
                             }
                         }
-                        _ => self.open(Page::Power),
+                        6 => self.open(Page::Power),
+                        7 if playing=>return Screenshot,
+                        8 if playing=>return Record,
+                        9=>self.open(Page::Performance),
+                        _=>{},
                     }
                 }
             }
+            Page::Performance => {},
             Page::Power => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
                     .min(2)
@@ -191,6 +199,17 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_and_metrics_require_an_explicit_selection(){
+        let mut s=State::default();s.open(Page::Quick);s.selected=7;
+        let accept=Input{accept:true,..Default::default()};
+        assert_eq!(s.step(accept,0,false),Action::None);
+        assert_eq!(s.step(accept,0,true),Action::Screenshot);
+        s.selected=8;assert_eq!(s.step(accept,0,true),Action::Record);
+        s.step(Input{down:100,..Default::default()},0,true);assert_eq!(s.selected,9);
+        assert_eq!(s.step(accept,0,true),Action::None);assert_eq!(s.page,Page::Performance);
+        s.step(Input{back:true,..Default::default()},0,true);assert_eq!(s.page,Page::Quick);
+    }
     #[test]
     fn power_needs_separate_explicit_confirmation_and_dispatches_once() {
         let mut s = State::default();

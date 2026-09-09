@@ -25,6 +25,7 @@ def main():
     p.add_argument('--iscc', type=Path, default=ROOT/'artifacts/installer-tools/InnoSetup/ISCC.exe')
     p.add_argument('--vc-redist', type=Path, default=ROOT/'artifacts/installer-tools/VC_redist.x64.exe')
     p.add_argument('--gameinput-redist', type=Path, default=ROOT/'artifacts/gameinput-sdk/redist/GameInputRedist.msi')
+    p.add_argument('--output-dir',type=Path,help='Optional separate directory for local installer QA')
     p.add_argument('--smoke-test', action='store_true', help='Use a disjoint installation and registry identity')
     p.add_argument('--allow-dirty', action='store_true', help='Development verification only; marks the build manifest')
     args = p.parse_args()
@@ -32,7 +33,7 @@ def main():
     if dirty and not args.allow_dirty:
         raise SystemExit('Commit the validated source before building a release installer.')
     version = tomllib.loads((ROOT/'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
-    out = ROOT/'artifacts/releases'/version
+    out = args.output_dir or ROOT/'artifacts/releases'/version
     out.mkdir(parents=True, exist_ok=True)
     stage = out/('payload-test' if args.smoke_test else 'payload')
     # Refuse stale staging files instead of silently shipping them.
@@ -54,6 +55,14 @@ def main():
     for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'dstorage.dll', 'dstoragecore.dll']:
         add(ROOT/'target/release'/name, name)
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
+    media=json.loads((ROOT/'vendor/media/provenance.json').read_text())
+    for name,expected in media['files'].items():
+        data=(ROOT/'target/release/media'/name).read_bytes()
+        if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified media runtime: '+name)
+        payload['media/'+name]=data
+    add(ROOT/'vendor/media/provenance.json','licenses/media/provenance.json')
+    add(ROOT/'vendor/media/NOTICES.md','licenses/media/NOTICES.md')
+    add(ROOT/'vendor/media/GPLv3.txt','licenses/media/GPLv3.txt')
     supervisor = payload['vitrine_shell.exe']; supervisor_pe=struct.unpack_from('<I',supervisor,60)[0]
     if struct.unpack_from('<H',supervisor,supervisor_pe+24+68)[0] != 2: raise SystemExit('Supervisor must be Windows GUI.')
     image = payload['vitrine.exe']; pe = struct.unpack_from('<I', image, 60)[0]
@@ -78,6 +87,8 @@ def main():
     add(ROOT/'docs/CONSOLE-MENU.md', 'docs/CONSOLE-MENU.md')
     add(ROOT/'docs/ASSISTENTE.md', 'docs/ASSISTENTE.md')
     add(ROOT/'docs/HYPER-CONSOLE.md', 'docs/HYPER-CONSOLE.md')
+    add(ROOT/'docs/SISTEMA-CONSOLE.md', 'docs/SISTEMA-CONSOLE.md')
+    add(ROOT/'docs/ATUALIZACOES.md','docs/ATUALIZACOES.md')
     add(ROOT/'launcher_profiles/builtin.json','launcher_profiles/builtin.json')
     add(ROOT/'vendor/gameinput/LICENSE.txt','licenses/GameInput-LICENSE.txt')
     add(ROOT/'vendor/gameinput/provenance.json','licenses/GameInput-provenance.json')

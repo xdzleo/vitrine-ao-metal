@@ -10,9 +10,9 @@ pub struct Game {
     pub xbox_id: Option<u64>,
     pub xbox_account: String,
 }
-pub enum Command { Launch(Game), Resume, Close }
+pub enum Command { Launch(Game), Resume, Close, Capture(crate::game_capture::Kind), Metrics }
 #[derive(Debug)]
-pub enum Event { Started(Game), Ended, Error(String) }
+pub enum Event { Notice(String), Capture(crate::bridge_model::Target,crate::game_capture::Kind), Metrics(Metrics), Started(Game), Recovered(Game), History(std::collections::BTreeMap<String,crate::session_store::Played>), Ended, Error(String) }
 static FOCUS_EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 fn next_focus()->u64 {FOCUS_EPOCH.fetch_add(1,std::sync::atomic::Ordering::AcqRel)+1}
 fn current_focus(ticket:u64)->bool {FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)==ticket}
@@ -22,7 +22,20 @@ impl Service {
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut active: Option<Session> = None;
+            use crate::session_store::{Store,now};
+            let mut store=match Store::open(crate::session_store::directory()) {
+                Ok(store)=>Some(store),Err(e)=>{let _=events.send(Event::Error(format!("Histórico indisponível: {e}")));None}
+            };
+            let mut active=store.as_ref().and_then(|s|s.active()).and_then(Session::restore);
+            if let Some(store)=store.as_mut(){
+                if let Some(s)=&active {
+                    if let Err(e)=store.checkpoint(s.identities(),now()){let _=events.send(Event::Notice(e.to_string()));}
+                    let _=events.send(Event::Recovered(s.game.clone()));
+                } else if store.active().is_some(){let _=store.end();}
+                let _=events.send(Event::History(store.history()));
+            }
+            let mut checkpoint=Instant::now();
+            let mut meter=Meter::default();
             loop {
                 let command = if active.is_some() {
                     match commands.recv_timeout(Duration::from_millis(500)) {
@@ -31,13 +44,20 @@ impl Service {
                     }
                 } else { match commands.recv() { Ok(c) => Some(c), Err(_) => break } };
                 match command {
+                    Some((_,Command::Metrics))=>{let _=events.send(Event::Metrics(meter.sample(active.as_ref())));},
+                    Some((_,Command::Capture(kind)))=>{
+                        let target=active.as_ref().and_then(Session::window);
+                        if let Some(target)=target{let _=events.send(Event::Capture(target,kind));}
+                        else{let _=events.send(Event::Error("Nenhuma janela do jogo está disponível para captura.".into()));}
+                    },
                     Some((_,Command::Close))=>{
                         if let Some(s)=active.as_mut(){
-                            match s.close(){Ok(())=>{active=None;let _=events.send(Event::Ended);},Err(e)=>{let _=events.send(Event::Error(e));}}
+                            match s.close(){Ok(())=>{finish(&mut store,s,&events);active=None;let _=events.send(Event::Ended);},Err(e)=>{let _=events.send(Event::Error(e));}}
                         }
                     }
                     Some((ticket,Command::Resume)) => { if current_focus(ticket) {if let Some(s) = &active { s.resume(ticket); }} }
                     Some((_,Command::Launch(game))) => {
+                        if store.is_none(){let _=events.send(Event::Error("Não foi possível adquirir o histórico de sessões. Outra Vitrine pode estar aberta; consulte o diagnóstico.".into()));continue;}
                         if active.as_ref().is_some_and(|s| s.game.target == game.target && s.alive()) {
                             active.as_ref().unwrap().resume(next_focus());
                             if active.as_ref().unwrap().started {let _ = events.send(Event::Started(game));}
@@ -45,6 +65,7 @@ impl Service {
                         }
                         if let Some(s) = active.as_mut() {
                             if let Err(error) = s.close() { let _ = events.send(Event::Error(error)); continue; }
+                            finish(&mut store,s,&events);
                         }
                         if active.take().is_some() { let _ = events.send(Event::Ended); }
                         match Session::launch(game) {
@@ -56,15 +77,32 @@ impl Service {
                 }
                 if let Some(s) = active.as_mut() {
                     s.refresh();
-                    if s.playing() && !s.started {s.started=true;let _=events.send(Event::Started(s.game.clone()));}
+                    if s.playing() && !s.started {
+                        s.started=true;s.counted=Instant::now();
+                        if let Some(store)=store.as_mut(){
+                            if let Err(e)=store.begin(s.saved(now())){let _=events.send(Event::Notice(e.to_string()));}
+                            let _=events.send(Event::History(store.history()));
+                        }
+                        checkpoint=Instant::now();let _=events.send(Event::Started(s.game.clone()));
+                    }
                     if s.started && !s.playing() && s.last_alive.elapsed() > Duration::from_secs(3) {
-                        active = None;
+                        finish(&mut store,s,&events);active = None;
                         let _ = events.send(Event::Ended);
                     } else if !s.started && s.opened.elapsed()>Duration::from_secs(600) {
                         active=None;
                         let _=events.send(Event::Error("O launcher continua aberto, mas nenhum jogo foi confirmado em 10 minutos. Você pode tentar novamente pela biblioteca.".into()));
+                    } else if s.started&&checkpoint.elapsed()>=Duration::from_secs(15){
+                        if let Some(store)=store.as_mut(){
+                            if let Err(e)=store.elapsed(s.identities(),now(),s.counted.elapsed().as_secs()){let _=events.send(Event::Notice(e.to_string()));}
+                            s.counted+=Duration::from_secs(s.counted.elapsed().as_secs());
+                            let _=events.send(Event::History(store.history()));
+                        }
+                        checkpoint=Instant::now();
                     }
                 }
+            }
+            if let (Some(store),Some(s))=(store.as_mut(),active.as_ref()){
+                if s.started{let _=store.elapsed(s.identities(),now(),s.counted.elapsed().as_secs());}
             }
             // Exiting the dashboard never terminates a game. Handles simply close.
         });
@@ -72,6 +110,16 @@ impl Service {
     }
     pub fn send(&self, command: Command) {let ticket=if matches!(command,Command::Resume){next_focus()}else{0};let _=self.tx.send((ticket,command));}
     pub fn poll(&self) -> Option<Event> { self.rx.try_recv().ok() }
+}
+
+fn finish(store:&mut Option<crate::session_store::Store>,s:&Session,events:&mpsc::Sender<Event>){
+    if let Some(store)=store.as_mut(){
+        // Exclude the exit debounce; never count time after the observed game ended.
+        let at=crate::session_store::now().saturating_sub(s.last_alive.elapsed().as_secs());
+        let result=if s.started{store.elapsed(s.identities(),at,s.last_alive.saturating_duration_since(s.counted).as_secs()).and_then(|_|store.end())}else{store.end()};
+        if let Err(e)=result{let _=events.send(Event::Notice(e.to_string()));}
+        let _=events.send(Event::History(store.history()));
+    }
 }
 
 struct Process { handle: HANDLE, pid: u32, exe:Option<PathBuf> }
@@ -103,8 +151,42 @@ impl Process {
         }
     }
 }
-struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, started:bool }
+struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, started:bool, counted:Instant }
 impl Session {
+    fn window(&self)->Option<crate::bridge_model::Target>{
+        struct Visit<'a>{processes:&'a[Process],found:Option<crate::bridge_model::Target>,area:i64}
+        unsafe extern "system" fn visit(hwnd:HWND,data:LPARAM)->BOOL{
+            let v=&mut *(data.0 as *mut Visit);let mut pid=0;GetWindowThreadProcessId(hwnd,Some(&mut pid));
+            if !IsWindowVisible(hwnd).as_bool()||GetWindowLongW(hwnd,GWL_EXSTYLE) as u32&WS_EX_TOOLWINDOW.0!=0{return BOOL(1);}
+            if let Some(p)=v.processes.iter().find(|p|p.pid==pid&&is_game_process(p)){
+                let mut rect=RECT::default();let _=GetClientRect(hwnd,&mut rect);let area=(rect.right as i64)*(rect.bottom as i64);
+                if area>v.area {if let Some(target)=crate::bridge_win::target(hwnd){
+                    if process_times(p).is_some_and(|(born,_)|born==target.born){v.area=area;v.found=Some(target);}
+                }}
+            }BOOL(1)
+        }
+        let mut v=Visit{processes:&self.processes,found:None,area:0};
+        unsafe{let _=EnumWindows(Some(visit),LPARAM(&mut v as *mut _ as isize));}v.found
+    }
+    fn identities(&self)->Vec<crate::session_store::Identity>{
+        self.processes.iter().filter(|p|p.alive()).filter_map(|p|Some(crate::session_store::Identity{
+            pid:p.pid,created:process_times(p)?.0,exe:p.path()?.to_owned(),
+        })).collect()
+    }
+    fn saved(&self,checkpoint:u64)->crate::session_store::Active{
+        crate::session_store::Active{target:self.game.target.clone(),name:self.game.name.clone(),steam_id:self.game.steam_id,
+            xbox_id:self.game.xbox_id,processes:self.identities(),checkpoint}
+    }
+    fn restore(saved:&crate::session_store::Active)->Option<Self>{
+        let processes:Vec<_>=saved.processes.iter().filter_map(|identity|{
+            let p=Process::open(identity.pid)?;
+            (p.alive()&&process_times(&p)?.0==identity.created&&p.path()?==identity.exe).then_some(p)
+        }).collect();
+        if !processes.iter().any(is_game_process){return None;}
+        let root=if saved.steam_id!=0{crate::installed::steam_games().into_iter().find(|g|g.app_id==saved.steam_id).map(|g|g.install_dir)}else{None};
+        Some(Self{game:Game{target:saved.target.clone(),name:saved.name.clone(),steam_id:saved.steam_id,xbox_id:saved.xbox_id,..Default::default()},
+            root,processes,last_alive:Instant::now(),opened:Instant::now(),started:true,counted:Instant::now()})
+    }
     fn launch(game: Game) -> Result<Self, String> {
         let root = if game.steam_id != 0 {
             Some(crate::installed::steam_games().into_iter().find(|g| g.app_id == game.steam_id)
@@ -113,7 +195,7 @@ impl Session {
             None // Local targets are tracked by returned handle, never by a broad folder.
         };
         let handle = crate::launch::start_tracked(&game.target).ok_or("Nao consegui abrir esse jogo")?;
-        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),started:false };
+        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),started:false,counted:Instant::now() };
         // Steam's returned process is the client or a temporary launcher, never the game.
         if !handle.is_invalid() {
             if session.game.steam_id == 0 {
@@ -285,4 +367,29 @@ mod tests {
         assert!(process.terminate().is_ok());
     }
 
+}
+
+#[derive(Clone,Debug,Default)]pub struct Metrics{pub cpu:String,pub memory:String,pub processes:String}
+#[derive(Default)]struct Meter{last:Option<Instant>,times:std::collections::HashMap<(u32,u64),u64>}
+impl Meter{
+    fn sample(&mut self,session:Option<&Session>)->Metrics{
+        use windows::Win32::System::ProcessStatus::*;
+        let mut ticks=0u64;let mut bytes=0usize;let mut count=0;
+        let now=Instant::now();let elapsed=self.last.replace(now).map(|t|now.duration_since(t).as_secs_f64());
+        let mut current=std::collections::HashMap::new();
+        if let Some(session)=session{for p in &session.processes{if !is_game_process(p){continue;}
+            let (mut c,mut e,mut k,mut u)=(FILETIME::default(),FILETIME::default(),FILETIME::default(),FILETIME::default());
+            unsafe{if GetProcessTimes(p.handle,&mut c,&mut e,&mut k,&mut u).is_err(){continue;}}
+            let value=|v:FILETIME|((v.dwHighDateTime as u64)<<32)|v.dwLowDateTime as u64;
+            let key=(p.pid,value(c));let total=value(k).saturating_add(value(u));
+            if let Some(old)=self.times.get(&key){ticks=ticks.saturating_add(total.saturating_sub(*old));}
+            current.insert(key,total);count+=1;
+            let mut memory=PROCESS_MEMORY_COUNTERS{cb:std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,..Default::default()};
+            unsafe{if K32GetProcessMemoryInfo(p.handle,&mut memory,std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32).as_bool(){bytes=bytes.saturating_add(memory.WorkingSetSize);}}
+        }}
+        self.times=current;
+        let cores=std::thread::available_parallelism().map_or(1,|v|v.get()) as f64;
+        Metrics{cpu:elapsed.filter(|e|*e>0.).map(|e|format!("{:.1}%",(ticks as f64/10_000_000./e/cores*100.).clamp(0.,100.))).unwrap_or("Medindo…".into()),
+            memory:format!("{:.0} MB",bytes as f64/1048576.),processes:if count==1{"1 processo do jogo".into()}else{format!("{count} processos do jogo")}}
+    }
 }

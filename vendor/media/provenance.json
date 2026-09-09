@@ -1,0 +1,49 @@
+{
+  "release": "autobuild-2026-09-08-23-15",
+  "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-08-23-15/ffmpeg-n9.0.1-27-g9b0578816c-win64-lgpl-shared-9.0.zip",
+  "sha256": "b7b2f46257aca600ac52eec2c5c0b3440ecffbc7c6bd841074502f6ee78718bf",
+  "files": {
+    "LICENSE.txt": {
+      "bytes": 7651,
+      "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768"
+    },
+    "avformat-63.dll": {
+      "bytes": 22154240,
+      "sha256": "34628c05f7066c2b17bb4c75b9c8d2636f086ba358d2453d460adbea3b8be0d4"
+    },
+    "swresample-7.dll": {
+      "bytes": 722944,
+      "sha256": "ba228cd12d35d7511114bf58f36a1b203ee2c55b93b8d43e9c49be704f3f065a"
+    },
+    "avfilter-12.dll": {
+      "bytes": 30015488,
+      "sha256": "de38ab140b455db3851515e5ebd2556e562d716c5fa70735e83159eb9e1854f0"
+    },
+    "avcodec-63.dll": {
+      "bytes": 71075328,
+      "sha256": "0f5a31cb501f272ab16c6524dbf4297c3629ef5b74f1d5642855cdf4784c52bb"
+    },
+    "ffprobe.exe": {
+      "bytes": 227328,
+      "sha256": "7556964f3312f1a82a76e6118bdbe73b7d60b9fd271b39599c61fc69e025ee4a"
+    },
+    "swscale-10.dll": {
+      "bytes": 2479616,
+      "sha256": "eb8ab54e5292e1b3670110737f458e791629620b1e4f9bb08d2f46b7c76c7701"
+    },
+    "ffmpeg.exe": {
+      "bytes": 538112,
+      "sha256": "d657e0edc51849f4d33023b2dcd025b81ecd25c4268ed41439c5af6ced8378ac"
+    },
+    "avdevice-63.dll": {
+      "bytes": 3923968,
+      "sha256": "58e0f45bc13190ab28f697dc3d3a15f20c3c51fe27de58f2aee6f50363882c74"
+    },
+    "avutil-61.dll": {
+      "bytes": 2939904,
+      "sha256": "de0eb0dd65899cc994ede00f555221ca52ad48c9f5b214e71101680649b83d28"
+    }
+  },
+  "upstream": "https://ffmpeg.org/",
+  "build_source": "https://github.com/BtbN/FFmpeg-Builds"
+}

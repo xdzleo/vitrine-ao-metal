@@ -1956,11 +1956,14 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "windows",
  "windows-core",
  "windows-sys 0.59.0",
  "xau-core",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]

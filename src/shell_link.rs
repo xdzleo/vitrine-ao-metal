@@ -58,6 +58,7 @@ impl Event {
 }
 
 pub struct Link {
+    restart: Option<Event>,
     ready: Event,
     pulse: Event,
     pause: Event,
@@ -74,6 +75,7 @@ impl Link {
             return None;
         }
         Some(Self {
+            restart: Event::open(&format!("{prefix}.restart")),
             ready: Event::open(&format!("{prefix}.ready"))?,
             pulse: Event::open(&format!("{prefix}.pulse"))?,
             pause: Event::open(&format!("{prefix}.pause"))?,
@@ -82,6 +84,7 @@ impl Link {
             paused: false,
         })
     }
+    pub fn restart(&self)->bool{if let Some(event)=&self.restart{event.set();true}else{false}}
     pub fn presented(&mut self) {
         if !self.presented {
             self.presented = true;
