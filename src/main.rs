@@ -21,6 +21,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod shell_link;
+mod wake;
 mod console_model;
 mod console_layout;
 mod system_audio;
@@ -29,6 +30,7 @@ mod console_power;
 mod bridge_model;
 mod bridge_win;
 mod ui_bridge;
+mod launcher_overlay;
 mod arena;
 mod bc7;
 mod cover_array;
@@ -111,10 +113,12 @@ const ARENA_BYTES: usize = 8 * 1024 * 1024;
 /// Biblioteca de exemplo enquanto a conta do Xbox não está conectada.
 const PLACEHOLDER_GAMES: usize = 547;
 const DASHBOARD_HOTKEY:i32=0x5654;
+thread_local! {static BACKGROUND_TEST:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 thread_local! {static FOCUS_RETURN:std::cell::Cell<Option<(Instant,usize)>>=const{std::cell::Cell::new(None)};}
 thread_local! {static CONSOLE_MINUTE:std::cell::Cell<u32>=const{std::cell::Cell::new(u32::MAX)};}
 
 unsafe fn focus_dashboard(hwnd:HWND) {
+    if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
     let previous=GetAncestor(GetForegroundWindow(),GA_ROOT);
     if SESSION_TEST.with(std::cell::Cell::get){eprintln!("dashboard focus: target={:?} previous={:?}",hwnd,previous);}
     if previous!=hwnd&&!previous.0.is_null(){FOCUS_RETURN.with(|v|v.set(Some((Instant::now()+std::time::Duration::from_millis(500),previous.0 as usize))));}
@@ -131,6 +135,7 @@ unsafe fn settle_dashboard_focus(hwnd:HWND){
     });
 }
 unsafe fn try_focus_dashboard(hwnd:HWND) {
+    if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
     game_session::foreground(hwnd);
     if SESSION_TEST.with(std::cell::Cell::get){eprintln!("dashboard activated: foreground={:?}",GetForegroundWindow());}
     if GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd{return;}
@@ -441,6 +446,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,
                 11=>Kind::Axis{x:(l.0 as i16) as f32/32767.,y:((l.0>>16) as i16) as f32/32767.},_=>return LRESULT(0)};
             PENDING.with(|p|p.borrow_mut().bridge_test=Some(kind));LRESULT(0)
+        }
+        WM_TIMECHANGE | WM_POWERBROADCAST => {
+            CONSOLE_MINUTE.with(|v|v.set(u32::MAX));
+            DefWindowProcW(hwnd,msg,w,l)
         }
         WM_DESTROY => {
             let _=windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);
@@ -820,7 +829,14 @@ fn main() -> windows::core::Result<()> {
 }
 
 unsafe fn run() -> windows::core::Result<()> {
+    let background_test=std::env::args().any(|a|a=="--background-test");
+    BACKGROUND_TEST.with(|v|v.set(background_test));
+    if background_test&&std::env::args().any(|a|matches!(a.as_str(),"--session-test-first"|"--session-test-second"|"--bridge-window"|"--notification-preview"|"--notification-json")){
+        eprintln!("Teste oculto não abre processos externos nem notificações.");
+        return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
+    }
     let mut supervisor = shell_link::Link::from_parent();
+    let worker_wake = wake::handle();
     /* `--frames N` fecha sozinho depois de N quadros e `--shot arquivo.bmp`
      * grava o último deles em disco. Existem para conferir aparência e custo
      * sem ninguém precisar estar na frente da tela — a janela é sem borda e do
@@ -884,6 +900,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--quick-menu" => open_quick=true,
             "--library" => open_library=true,
             "--console-test" => console_test=true,
+            "--background-test" => console_test=true,
             "--console-test-dir" => console_test_dir=args.next().map(std::path::PathBuf::from),
             "--system-probe" => {
                 use windows::Win32::System::Com::*;
@@ -910,6 +927,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--notification-json" | "--session-test-first" | "--session-test-second" => { args.next(); },
             "--controller-icons" => preview_controller = args.next().map(|v| controller_glyphs::Preference::parse(&v)),
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
+            "--test-input-only" => {}, // Honored only together with --console-test.
             "--shot" => shot = args.next(),
             "--prepare-console-art" => {
                 let path = args.next().unwrap_or_else(|| "assets/console".into());
@@ -1119,6 +1137,12 @@ unsafe fn run() -> windows::core::Result<()> {
             other => eprintln!("argumento ignorado: {other}"),
         }
     }
+    if background_test{
+        let dir=console_test_dir.as_ref().ok_or_else(||windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG))?;
+        // Dedicated profile: no real accounts, restored game or user settings.
+        std::env::set_var("LOCALAPPDATA",dir.join("profile"));
+        println!("TESTE OCULTO: renderização DX12 sem apresentar, foco ou entrada física; intervalos não são FPS do monitor.");
+    }
     repro_scroll &= shot.is_some();
     if shot.is_some() && frame_limit.is_none() {
         frame_limit = Some(if repro_scroll { 120 } else { 2 });
@@ -1157,7 +1181,7 @@ unsafe fn run() -> windows::core::Result<()> {
         WINDOW_EX_STYLE::default(),
         class_name,
         windows::core::w!("Vitrine"),
-        WS_POPUP | WS_VISIBLE,
+        if background_test {WS_POPUP} else {WS_POPUP | WS_VISIBLE},
         0,
         0,
         width,
@@ -1178,13 +1202,11 @@ unsafe fn run() -> windows::core::Result<()> {
      * A thread é solta aqui e recolhida logo depois do dispositivo existir.
      * Como a espera do driver é três vezes maior, o atlas está pronto quando
      * chega a hora — e os quarenta milissegundos somem da abertura. */
-    /* A leitura das capas comeca AQUI, antes do dispositivo grafico existir.
-     * O driver leva cento e quarenta e cinco milissegundos para inicializar e
-     * o disco fica parado nesse tempo; ler durante a espera esconde os setenta
-     * milissegundos de leitura por inteiro. */
+    // Cover residency is loaded once below, through DirectStorage or upload.
+    // Do not launch the rejected pre-reader: it allocated/read the same covers
+    // into a bounded queue that was subsequently discarded without use.
     covers::init_com();
     let cover_cache = covers::Cache::open();
-    let cover_reader = cover_array::start_reading(&cover_cache, &Default::default());
 
     let atlas_start = Instant::now();
     let atlas_thread = std::thread::Builder::new()
@@ -1206,7 +1228,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* Reflex, quando a placa é NVIDIA. `None` em qualquer outro caso, e isso
      * não é falha: é uma otimização de fabricante, e o programa tem que rodar
      * igual sem ela. */
-    let mut reflex = if safe_graphics { None } else { reflex::Reflex::new(&device) };
+    let mut reflex = if safe_graphics || background_test { None } else { reflex::Reflex::new(&device) };
     if safe_graphics { println!("recuperação: DX12 WARP, DirectStorage e Reflex desativados nesta execução"); }
     println!(
         "reflex                      {}",
@@ -1622,7 +1644,6 @@ unsafe fn run() -> windows::core::Result<()> {
      * capa passava a custar uma alocacao de 384 KB, que o caminho direto nao
      * paga por escrever no proprio buffer de envio. O recibo fica em
      * `upload_read`, que continua no arquivo. */
-    drop(cover_reader);
 
     /* DirectStorage quando a biblioteca dele está ao lado do executável; o
      * caminho comum quando não. Os dois entregam o mesmo resultado — a arte
@@ -1785,7 +1806,10 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
     let events = input::EventQueue::new();
     let input_stats = input::Stats::new();
-    let input_thread = input::spawn(events.clone(), input_stats.clone());
+    // Isolate automated controller-handler tests from a person's real gamepad.
+    // This switch only applies to the explicit fixture mode, never normal use.
+    let input_thread = (!background_test && !(console_test && std::env::args().any(|a|a=="--test-input-only")))
+        .then(||input::spawn(events.clone(), input_stats.clone()));
 
     let service = xbox::Service::start();
     let mut xbox_version = 0u64;
@@ -1801,9 +1825,10 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut display_modal=false;
     let mut restart_requested=false;
     let system_audio=system_audio::Service::start(hwnd,console_test).ok();
-    let (power_tx,power_rx)=std::sync::mpsc::channel::<Result<(),String>>();
-    let mut clock_changed=Instant::now()-std::time::Duration::from_secs(61);
-    let bridge = ui_bridge::Service::start(preferences.bridge_auto);
+    let (power_tx,power_rx)=wake::channel::<Result<(),String>>();
+    let mut clock_at=Instant::now();
+    let bridge = ui_bridge::Service::start(preferences.bridge_auto && !background_test);
+    let mut launcher_stage:Option<launcher_overlay::Stage>=None;
     let mut last_game: Option<game_session::Game> = None;
     let diagnostic_args: Vec<_> = std::env::args().collect();
     let test_target = |flag:&str| diagnostic_args.windows(2).find(|p|p[0]==flag).map(|p|p[1].clone());
@@ -2065,13 +2090,14 @@ unsafe fn run() -> windows::core::Result<()> {
             continue;
         }
         settle_dashboard_focus(hwnd);
+        if let Some(stage)=&launcher_stage{stage.settle_focus(hwnd);}
         if let Some(snapshot)=system_audio.as_ref().and_then(|audio|audio.take()) {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
             if ui.audio!=snapshot {ui.audio=snapshot;if ui.screen==layout::Screen::Console{dirty=true;}}
         }
-        if clock_changed.elapsed().as_secs()>=1 && ui.screen==layout::Screen::Console && VISIVEL.with(std::cell::Cell::get) {
-            clock_changed=Instant::now();
+        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && ui.screen==layout::Screen::Console && (background_test || VISIVEL.with(std::cell::Cell::get)) {
             let now=windows::Win32::System::SystemInformation::GetLocalTime();
+            clock_at=Instant::now()+std::time::Duration::from_millis(wake::next_minute_ms(now.wSecond,now.wMilliseconds));
             // No formatting/allocation unless the displayed minute changes.
             let minute=now.wHour as u32*60+now.wMinute as u32;
             if CONSOLE_MINUTE.with(|last|last.replace(minute))!=minute {
@@ -2113,7 +2139,10 @@ unsafe fn run() -> windows::core::Result<()> {
         while let Some(event) = sessions.poll() {
             dirty = true;
             let recovered=matches!(&event,game_session::Event::Recovered(_));
+            let timed_out=matches!(&event,game_session::Event::TimedOut(_));
             match event {
+                game_session::Event::Launcher(target)=>{bridge.send(ui_bridge::Command::Launcher(target));},
+                game_session::Event::Preparing(name,remaining)=>{ui.bridge.launch_name=name;ui.bridge.launch_remaining=Some(remaining);},
                 game_session::Event::Notice(message)=>{ui.console.message=message.clone();ui.status=message;},
                 game_session::Event::Metrics(metrics)=>ui.metrics=metrics,
                 game_session::Event::Capture(target,kind)=>{
@@ -2133,6 +2162,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     console_layout::refresh_home(&mut ui,&lib,&order);
                 }
                 game_session::Event::Started(mut game)|game_session::Event::Recovered(mut game) => {
+                    launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
                     if game.xbox_account.is_empty(){game.xbox_account=ui.xbox_xuid.clone();}
                     if active_game.as_ref().map(|g| &g.target) != Some(&game.target) {
                         achievement_watch = if game.steam_id != 0 {
@@ -2158,6 +2188,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     else {minimize_dashboard(hwnd);ui.screen = layout::Screen::Library;}
                 }
                 game_session::Event::Ended => {
+                    launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
+                    let was_playing=active_game.is_some();
                     capture.send(game_capture::Command::Stop);
                     if active_game.as_ref().map(|g|&g.target)==last_game.as_ref().map(|g|&g.target){bridge.send(ui_bridge::Command::End);}
                     achievement_watch = None; active_game = None;
@@ -2165,9 +2197,13 @@ unsafe fn run() -> windows::core::Result<()> {
                     console_layout::refresh_home(&mut ui,&lib,&order);
                     service.send(xbox::Command::PresenceStop);
                     focus_dashboard(hwnd);
-                    ui.status = "O jogo fechou".into(); ui.screen = layout::Screen::Console;ui.console.open(console_model::Page::Home);
+                    ui.status = if was_playing{"O jogo fechou"}else{"O launcher foi fechado"}.into(); ui.screen = layout::Screen::Console;ui.console.open(console_model::Page::Home);
                 }
-                game_session::Event::Error(error) => { ui.console.busy=false;ui.console.message=error.clone();ui.status = error; focus_dashboard(hwnd); }
+                game_session::Event::Error(error) | game_session::Event::TimedOut(error) => {
+                    if timed_out{if let Some(stage)=&launcher_stage{stage.request_close();}}
+                    if active_game.is_none(){launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;bridge.send(ui_bridge::Command::Forget);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
+                    ui.console.busy=false;ui.console.message=error.clone();ui.status = error;focus_dashboard(hwnd);
+                }
             }
         }
 
@@ -2175,6 +2211,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
             match event {
                 ui_bridge::Event::Snapshot(snapshot, crash) => {
+                    launcher_stage=None;ui.bridge.stage=None;
                     if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge snapshot: window={} rows={} error={} foreground={:?}",snapshot.target.hwnd,snapshot.rows.len(),snapshot.error,GetForegroundWindow());}
                     if bridge_win::target(GetForegroundWindow()).is_some_and(|f|f.pid!=std::process::id()&&f.pid!=snapshot.target.pid) {continue;}
                     let same = ui.bridge.snapshot.target.same_window(&snapshot.target);
@@ -2186,16 +2223,25 @@ unsafe fn run() -> windows::core::Result<()> {
                     if GetForegroundWindow()!=hwnd {focus_dashboard(hwnd);}
                     ui.screen=layout::Screen::UiBridge; ui.focus=Focus::Grid;
                 }
-                ui_bridge::Event::Fallback(mode) => {
+                ui_bridge::Event::Fallback(mode,target) => {
                     ui.bridge.message=if mode==ui_bridge::Mode::Mouse {"Analógico: mouse · A/RT: clicar · B: clique direito · X: Esc · PS/Xbox: voltar"} else {"Direcional: Tab · A: Enter · B: Esc · X: espaço · PS/Xbox: voltar"}.into();
-                    minimize_dashboard(hwnd);
+                    launcher_stage=None;ui.bridge.stage=None;
+                    ui.bridge.snapshot.target=target.clone();ui.screen=layout::Screen::UiBridge;
+                    if console_test&&std::env::args().any(|a|a=="--test-input-only"){focus_dashboard(hwnd);}
+                    FOCUS_RETURN.with(|v|v.set(None));
+                    match launcher_overlay::Stage::attach(hwnd,target,mode==ui_bridge::Mode::Mouse){
+                        Ok(stage)=>{ui.bridge.stage=Some(stage.view.clone());launcher_stage=Some(stage);},
+                        Err(e)=>{ui.bridge.message=e;minimize_dashboard(hwnd);}
+                    }
                 }
                 ui_bridge::Event::TextRequested(target)=>{
+                    launcher_stage=None;ui.bridge.stage=None;
                     ui.bridge.draft.clear();ui.bridge.editing=Some((target,0,usize::MAX,true));
                     ui.screen=layout::Screen::UiBridge;ui.keyboard=Some(layout::Keyboard::new(layout::Typing::BridgeText));
                     focus_dashboard(hwnd);
                 }
                 ui_bridge::Event::Closed => if ui.screen==layout::Screen::UiBridge {
+                    launcher_stage=None;ui.bridge.stage=None;
                     if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge closed");}
                     ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
                     ui.screen=layout::Screen::Library;
@@ -2245,8 +2291,8 @@ unsafe fn run() -> windows::core::Result<()> {
          * E DORMIR NÃO CUSTA LATÊNCIA. A espera é sobre a fila de mensagens da
          * janela E sobre o objeto que a thread de entrada sinaliza, então
          * teclado, mouse e controle acordam o laço no instante em que chegam.
-         * O tempo limite existe só para o trabalho de fundo — capa que ficou
-         * pronta, conta que sincronizou — ser notado sem ninguém tocar em nada.
+         * Os serviços também sinalizam quando há resultado. Prazos existem
+         * para relógio, animação e supervisão, sem consulta periódica geral.
          *
          * O resultado é o oposto da intuição: gastando menos, responde igual.
          * Quem espera acordado não responde mais rápido que quem é acordado. */
@@ -2255,8 +2301,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * O bombeamento acima JÁ TIROU as mensagens da fila do sistema e as
          * transformou em estado nosso. Se a espera viesse antes desta
          * reavaliação, uma tecla que acabou de chegar encontraria a fila do
-         * sistema vazia e o laço dormiria os cinquenta milissegundos inteiros
-         * com o toque na mão. Reavaliar primeiro, dormir só se de fato não há
+         * sistema vazia e o laço poderia dormir com o toque na mão. Reavaliar primeiro, dormir só se de fato não há
          * nada, é o que mantém a resposta imediata. */
         /* `--frames N` e uma bancada: ela mede o custo de desenhar, e para isso
          * precisa desenhar. Fora dela, o repouso e o comportamento normal. */
@@ -2304,24 +2349,35 @@ unsafe fn run() -> windows::core::Result<()> {
                 sources_version,
                 &downloads,
                 downloads_version,
-                VISIVEL.with(std::cell::Cell::get),
+                background_test || VISIVEL.with(std::cell::Cell::get) || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)),
                 cover_array.pending() + icon_array.pending(),
             );
         }
 
         if !dirty {
-            /* Cinquenta milissegundos é o teto para NOTAR trabalho de fundo que
-             * não sinaliza — nada a ver com a resposta ao toque, que é imediata
-             * pelo objeto da thread de entrada. Vinte despertares por segundo
-             * fazendo cinco comparações não aparecem em medição nenhuma. */
-            const IDLE_TIMEOUT_MS: u32 = 50;
-            let handles = [events.wake_handle()];
-            MsgWaitForMultipleObjectsEx(
-                Some(&handles),
-                achievement_overlay.as_ref().map_or(IDLE_TIMEOUT_MS, |overlay|overlay.timeout_ms()),
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            );
+            // Workers publish before signaling an auto-reset event. Check all
+            // queues before sleeping: a notification between this check and the
+            // wait remains signaled and cannot strand the result in a queue.
+            let now=Instant::now();
+            let mut wait=wake::Deadlines::new(now);
+            wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
+            wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
+            if ui.screen==layout::Screen::Console && (background_test || VISIVEL.with(std::cell::Cell::get)) {
+                wait.at(Some(clock_at));
+                if ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
+            }
+            // Foreground handoff retries are bounded to 500 ms after Guide.
+            if FOCUS_RETURN.with(|v|v.get().is_some()) { wait.after(std::time::Duration::from_millis(50)); }
+            if idle_seconds>0 { wait.at(wall_at_first_frame.checked_add(std::time::Duration::from_secs(idle_seconds))); }
+            let mut handles=[HANDLE::default();2];let mut count=0;
+            for handle in [Some(events.wake_handle()),worker_wake].into_iter().flatten() {
+                if !handle.is_invalid() { handles[count]=handle;count+=1; }
+            }
+            // Preserve correctness if the OS could not allocate either event.
+            if count<2 { wait.after(std::time::Duration::from_millis(50)); }
+            if MsgWaitForMultipleObjectsEx(Some(&handles[..count]),wait.timeout_ms(),QS_ALLINPUT,MWMO_INPUTAVAILABLE)==windows::Win32::Foundation::WAIT_FAILED {
+                return Err(windows::core::Error::from_win32());
+            }
             idle_wakeups += 1;
             // A medição de repouso termina aqui, e não no fim do quadro: em
             // repouso o fim do quadro nunca é alcançado, que é o ponto.
@@ -2337,7 +2393,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * proposital: ela devolve no instante em que começar o quadro ainda dá
          * tempo de terminar. Tudo o que vem depois — inclusive a leitura da
          * entrada — acontece com o mundo o mais atual possível. */
-        if VISIVEL.with(std::cell::Cell::get) && !IsIconic(hwnd).as_bool() || shot.is_some() {
+        if (background_test || VISIVEL.with(std::cell::Cell::get) || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd))) && !IsIconic(hwnd).as_bool() || shot.is_some() {
             if let Some(reflex) = reflex.as_mut() {reflex.begin_frame();}
         }
 
@@ -2426,6 +2482,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         if (ui.screen==layout::Screen::UiBridge || bridge.fallback()) && pending.guide {
+            launcher_stage=None;ui.bridge.stage=None;
             bridge.send(ui_bridge::Command::Dismiss); ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);
             ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
             focus_dashboard(hwnd); pending.guide=false;
@@ -2441,7 +2498,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
         }
-        if ui.screen==layout::Screen::UiBridge && ui.keyboard.is_none() {
+        if ui.screen==layout::Screen::UiBridge && ui.keyboard.is_none() && ui.bridge.stage.is_none() {
             bridge_input(&pending,&mut ui,&bridge,&sessions,last_game.as_ref(),hwnd);
             pending=Pending {quit:pending.quit,..Default::default()};
         }
@@ -3399,12 +3456,12 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        if !VISIVEL.with(std::cell::Cell::get) && shot.is_none() {
+        if !background_test && !VISIVEL.with(std::cell::Cell::get) && !launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)) && shot.is_none() {
             dirty = false;
             continue;
         }
         let pacing_start=Instant::now();
-        if WaitForSingleObjectEx(waitable, 50, false) == windows::Win32::Foundation::WAIT_TIMEOUT { continue; }
+        if !background_test && WaitForSingleObjectEx(waitable, 50, false) == windows::Win32::Foundation::WAIT_TIMEOUT { continue; }
         let pacing_wait=pacing_start.elapsed();
         let index = swap_chain.GetCurrentBackBufferIndex() as usize;
         let region = index * region_bytes;
@@ -3599,7 +3656,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         cpu_times.push(cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
-        swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+        if !background_test {swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;}
         if let Some(link)=supervisor.as_mut(){link.presented();}
 
         if let Some(reflex) = reflex.as_ref() {
@@ -3645,7 +3702,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 "primeiro quadro             {:.1} ms",
                 first_frame - boot_device
             );
-            println!("TOTAL ate o primeiro pixel  {first_frame:.1} ms");
+            if background_test {println!("primeiro quadro fora da tela {first_frame:.1} ms");}
+            else {println!("TOTAL ate o primeiro pixel  {first_frame:.1} ms");}
             cpu_at_first_frame = process_cpu_ms();
             wall_at_first_frame = Instant::now();
         }
@@ -3664,7 +3722,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
         // A cada trinta quadros: os contadores são acumulados, então amostrar o
         // último basta, e perguntar todo quadro seria uma ida ao driver por nada.
-        if frame % 30 == 0 {
+        if !background_test && frame % 30 == 0 {
             let mut stats = DXGI_FRAME_STATISTICS::default();
             if swap_chain.GetFrameStatistics(&mut stats).is_ok() {
                 let sample = (stats.PresentCount, stats.PresentRefreshCount);
@@ -3685,7 +3743,7 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(dir)=&console_test_dir {
             let state=serde_json::json!({"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
                 "capture_busy":ui.capture.busy,"capture_recording":ui.capture.recording,"capture_message":ui.capture.message,"metric_cpu":ui.metrics.cpu,"confirm_yes":ui.console.confirm_yes,"busy":ui.console.busy,"message":ui.console.message,"volume":ui.audio.percent,"mute":ui.audio.muted,"source":ui.source_filter,
-                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
+                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"launcher_stage":ui.bridge.stage.is_some(),"launch_remaining":ui.bridge.launch_remaining,"bridge_target":ui.bridge.snapshot.target.title,"bridge_rows":ui.bridge.snapshot.rows.len(),"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
             if std::fs::write(dir.join("state.tmp"),state.to_string()).is_ok(){let _=std::fs::rename(dir.join("state.tmp"),dir.join("state.json"));}
         }
         // O quadro foi desenhado; so um evento novo justifica o proximo.
@@ -3753,7 +3811,7 @@ unsafe fn run() -> windows::core::Result<()> {
     report_reflex(reflex.as_ref());
     report_input(&input_stats, &events, &mut input_latencies);
 
-    input_thread.signal();
+    if let Some(thread)=input_thread {thread.signal();}
     if restart_requested{
         if !supervisor.as_ref().is_some_and(|link|link.restart()){
             use std::os::windows::process::CommandExt;

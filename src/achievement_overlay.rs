@@ -78,9 +78,10 @@ impl Overlay {
         self.seen.insert(earned.key.clone());
         self.pending.push_back(earned);
     }
-    pub fn timeout_ms(&self) -> u32 {
-        if self.current.as_ref().is_some_and(|a| { let t=a.started.elapsed().as_secs_f32(); t<1.4 || t>4.0 }) { 16 } else { 50 }
+    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+        next_frame(self.current.as_ref(), !self.pending.is_empty(), self.last_frame, now)
     }
+
     pub unsafe fn tick(&mut self, atlas: &Atlas, fonts: &Fonts, icons: &mut crate::cover_array::CoverArray,
         cache: &crate::covers::Cache) -> Result<bool> {
         let mut started = false;
@@ -94,12 +95,12 @@ impl Overlay {
             } else { return Ok(false); }
         }
         let active = self.current.as_mut().unwrap();
-        if !active.shown && active.started.elapsed() > Duration::from_secs(15) {
+        if !active.shown && active.started.elapsed() >= Duration::from_secs(15) {
             // A missing provider image is not replaced by unrelated artwork.
             eprintln!("conquista sem imagem disponivel: {}",active.earned.key); self.current = None; return Ok(false);
         }
         let mut t = active.started.elapsed().as_secs_f32();
-        let animated = t<1.4 || t>4.0;
+        let animated = t<1.4 || t>=4.0;
         let mut upload = false;
         if active.icon < 0 && !active.earned.icon_url.is_empty() && Instant::now() >= active.next_icon {
             icons.grow_to(&self.device, icons.resident_count() as u32 + 1)?;
@@ -231,5 +232,46 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned, 
         list.rect(chip_x,chip_y,w,24.0*scale,alpha(rgb(0x107c10),text_opacity),12.0*scale);
         art(list,2,[chip_x+8.0*scale,chip_y+4.0*scale,16.0*scale,16.0*scale],text_opacity);
         list.text_scaled(title_font,chip_x+28.0*scale,chip_y+2.0*scale,&label,alpha(rgb(0xffffff),text_opacity),text_scale);
+    }
+}
+
+/// No active notification means no timer. Waiting for provider art and a static
+/// expanded card have deadlines of their own, not the animation frame cadence.
+fn next_frame(active: Option<&Active>, pending: bool, last_frame: Instant, now: Instant) -> Option<Instant> {
+    let Some(active)=active else { return pending.then_some(now); };
+    if !active.shown {
+        let expiry=active.started+Duration::from_secs(15);
+        return Some(if active.earned.icon_url.is_empty(){expiry}else{active.next_icon.min(expiry)});
+    }
+    let end=active.started+Duration::from_millis(4450);
+    let elapsed=now.saturating_duration_since(active.started);
+    if elapsed<Duration::from_millis(1400)||elapsed>=Duration::from_secs(4) {
+        Some((last_frame+Duration::from_millis(16)).min(end))
+    } else { Some(active.started+Duration::from_secs(4)) }
+}
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    fn active(started: Instant) -> Active { Active { shown:true, earned:Earned {
+        key:"test".into(),title:String::new(),description:String::new(),icon_url:"cached-art".into(),
+        xbox_title:None,xbox_account:String::new(),xbox_confirmed:false,gamerscore:0,
+    },started,changed:false,icon:0,next_icon:started } }
+    #[test]
+    fn absent_or_static_notifications_do_not_poll() {
+        let start=Instant::now();let now=start+Duration::from_secs(2);
+        assert_eq!(next_frame(None,false,start,now),None);
+        assert_eq!(next_frame(None,true,start,now),Some(now));
+        assert_eq!(next_frame(Some(&active(start)),false,now,now),Some(start+Duration::from_secs(4)));
+    }
+    #[test]
+    fn animation_and_missing_art_keep_bounded_deadlines() {
+        let start=Instant::now();let mut a=active(start);
+        assert_eq!(next_frame(Some(&a),false,start,start),Some(start+Duration::from_millis(16)));
+        let end=start+Duration::from_millis(4450);let now=end-Duration::from_millis(2);
+        assert_eq!(next_frame(Some(&a),false,now,now),Some(end));
+        a.shown=false;a.icon=-1;a.next_icon=start+Duration::from_millis(500);
+        assert_eq!(next_frame(Some(&a),false,start,start),Some(a.next_icon));
+        a.earned.icon_url.clear();
+        assert_eq!(next_frame(Some(&a),false,start,start),Some(start+Duration::from_secs(15)));
     }
 }

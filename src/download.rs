@@ -263,6 +263,7 @@ impl Shared {
             mutate(&mut guard);
         }
         self.version.fetch_add(1, Ordering::Release);
+        crate::wake::notify();
     }
 }
 

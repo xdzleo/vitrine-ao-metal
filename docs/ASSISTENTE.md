@@ -2,7 +2,27 @@
 
 Em **Configurações → Aplicativos**, ative o assistente automático ou abra o último
 aplicativo externo. O modo automático observa launchers conhecidos durante a sessão
-que você abriu pela biblioteca. Ele não clica em Jogar ou em consentimentos sozinho.
+que você abriu pela biblioteca. A janela original fica sobre um painel da Vitrine,
+com o nome do jogo, instruções do controle e contagem regressiva. O analógico
+esquerdo move o cursor; A/cruz ou RT/R2 clica. Opções e diálogos continuam sendo
+os do próprio launcher. Ele não clica em Jogar ou em consentimentos sozinho.
+
+Se o jogo não abrir em **15 segundos**, a Vitrine fecha o launcher daquela tentativa
+e volta à Home. O encerramento começa no prazo e concede até 4 segundos para o
+processo responder. Assim que aparece uma janela de jogo, o prazo é cancelado e
+a tradução para mouse termina. A transição também é conferida durante o fechamento.
+
+Shadow of the Tomb Raider usa o mesmo executável para launcher e jogo. O perfil
+identifica suas classes de janela: TR11NxApp, o diálogo #32770 e a janela do jogo.
+Um launcher ou diálogo de opções não registra tempo jogado.
+
+A janela externa mantém processo, DPI e entrada próprios, posicionada sobre o painel.
+Não há reparenting, captura por quadro, injeção de DLL nem transmissão de vídeo.
+A escolha evita reinicializar o contexto de DPI do processo externo, comportamento
+documentado para [SetParent entre processos](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent).
+Janelas maiores que a área disponível não são redimensionadas à força.
+
+A tabela abaixo descreve o **assistente manual**, disponível em Aplicativos.
 
 | Na tela de ações | Controle |
 |---|---|
@@ -58,7 +78,11 @@ na compilação. Acréscimos locais podem ser colocados em
 [{"name":"Meu launcher","executables":["MeuLauncher.exe"],"preferred_names":["Jogar","Play"],"crash":false}]
 ```
 
-O nome do executável é exato; curingas e caminhos não são aceitos. O nome preferido
+O nome do executável é exato; curingas e caminhos não são aceitos.
+O campo opcional `window_classes` limita quais janelas do executável são launchers.
+Sem esse campo, o executável inteiro é tratado como launcher dedicado. Isso permite
+separar launcher e jogo dentro do mesmo PID. `mouse_classes` identifica superfícies
+sem ações acessíveis para o assistente manual. O nome preferido
 apenas posiciona a seleção. IDs de automação não verificados de launchers reais
 não são inventados. Os testes usam um launcher WinForms descartável; não certificam
 todas as versões de Steam, EA, Ubisoft, Rockstar ou REDlauncher.
@@ -134,3 +158,19 @@ continuam precisando de validação no hardware correspondente.
 
 Relatórios locais: `artifacts/bridge-test/` e `artifacts/session-smoke/`.
 Esses perfis e executáveis descartáveis não entram no instalador.
+
+## Validação 1.8.1 — 09/09/2026
+
+As classes reais do launcher SOTTR e de suas opções foram inspecionadas localmente.
+A bancada descartável reproduziu launcher e jogo dentro do mesmo PID, sem ações
+UIA no launcher, incluindo diálogo nativo, clique via controle, prazo de 15 s e
+retorno pelo Guide. A função de posicionar/restaurar janelas externas utiliza
+[SWP_ASYNCWINDOWPOS](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos),
+para a thread DX12 não esperar por uma janela travada.
+
+Perfis personalizados são lidos uma vez e compartilhados com a detecção de sessão.
+O arquivo continua limitado a 64 KiB/32 perfis; nomes de executável e classes têm
+validação e limites. Contas Steam/EA compartilhadas não são encerradas por nome.
+
+[Rotina de testes ocultos](TESTES.md). Testes interativos já executados não são
+apresentados como validação de mouse físico em uma janela minimizada.

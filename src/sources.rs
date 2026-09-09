@@ -286,6 +286,7 @@ impl Shared {
         }
         self.version
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        crate::wake::notify();
     }
 }
 

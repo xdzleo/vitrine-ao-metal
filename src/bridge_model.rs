@@ -72,16 +72,59 @@ pub struct Profile {
     pub preferred_names: Vec<String>,
     #[serde(default)]
     pub crash: bool,
+    /// Empty means a dedicated launcher executable. Otherwise only these
+    /// window classes are launcher UI; the same process can later host a game.
+    #[serde(default)]
+    pub window_classes: Vec<String>,
+    /// Owner-drawn launchers without UIA actions use controller mouse input.
+    #[serde(default)]
+    pub mouse_classes: Vec<String>,
+}
+impl Profile {
+    pub fn matches_class(&self, class: &str) -> bool {
+        self.window_classes.is_empty() || self.window_classes.iter().any(|c|c==class)
+    }
+    pub fn controller_mouse(&self, class: &str) -> bool { self.mouse_classes.iter().any(|c|c==class) }
 }
 pub fn profiles() -> Vec<Profile> {
     serde_json::from_str(include_str!("../launcher_profiles/builtin.json"))
         .expect("bundled profiles")
+}
+/// One immutable profile set is shared by input routing and game detection.
+/// Otherwise a user-added launcher could be counted as a game and disable input.
+pub fn installed_profiles()->&'static [Profile]{
+    static INSTALLED:std::sync::OnceLock<Vec<Profile>>=std::sync::OnceLock::new();
+    INSTALLED.get_or_init(||{
+        let mut profiles=profiles();
+        if let Some(base)=std::env::var_os("LOCALAPPDATA"){
+            let path=std::path::PathBuf::from(base).join("Vitrine/launcher_profiles.json");
+            if let Ok(file)=std::fs::File::open(path){
+                use std::io::Read;
+                let mut text=String::new();
+                if file.take(65537).read_to_string(&mut text).is_ok()&&text.len()<=65536{append_profiles(&mut profiles,&text);}
+            }
+        }
+        profiles
+    })
+}
+fn append_profiles(profiles:&mut Vec<Profile>,text:&str){
+    if let Ok(extra)=serde_json::from_str::<Vec<Profile>>(text){
+        profiles.extend(extra.into_iter().take(32).filter(|p|{
+            !p.executables.is_empty()&&p.executables.len()<=16
+                &&p.window_classes.len()<=16&&p.mouse_classes.len()<=16
+                &&p.window_classes.iter().chain(&p.mouse_classes).all(|c|!c.is_empty()&&c.len()<=128)
+                &&p.executables.iter().all(|e|e.len()<=128&&e.to_ascii_lowercase().ends_with(".exe")&&!e.contains(['\\','/','*','?']))
+        }));
+    }
 }
 pub fn classify<'a>(profiles: &'a [Profile], exe: &str) -> Option<&'a Profile> {
     let file = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
     profiles
         .iter()
         .find(|p| p.executables.iter().any(|v| v.eq_ignore_ascii_case(file)))
+}
+pub fn classify_window<'a>(profiles: &'a [Profile], target: &Target) -> Option<&'a Profile> {
+    classify(profiles,&target.exe).filter(|p|p.matches_class(&target.class))
 }
 pub fn bounded(text: &str, count: usize) -> String {
     text.chars()
@@ -100,6 +143,25 @@ mod tests {
         assert!(classify(&p, "fakeREDlauncher.exe").is_none());
         assert!(classify(&p, "Launcher.exe").is_none());
         assert!(classify(&p, "Cyberpunk2077.exe").is_none());
+    }
+    #[test]
+    fn one_executable_can_host_a_launcher_and_the_game() {
+        let p=profiles();let mut t=Target{exe:"D:/Games/SOTTR.exe".into(),class:"TR11NxApp".into(),..Default::default()};
+        assert!(classify_window(&p,&t).unwrap().controller_mouse(&t.class));
+        t.class="#32770".into();assert!(classify_window(&p,&t).is_some());
+        assert!(!classify_window(&p,&t).unwrap().controller_mouse(&t.class));
+        t.class="cdcSystemWindowClass".into();assert!(classify_window(&p,&t).is_none());
+        t.class="TR11NxApp".into();t.exe="D:/Other/FakeSOTTR.exe".into();assert!(classify_window(&p,&t).is_none());
+        assert!(classify(&p,"REDlauncher.exe").unwrap().matches_class("Anything"));
+    }
+    #[test]
+    fn local_profiles_use_the_same_launcher_game_classification(){
+        let mut p=profiles();
+        append_profiles(&mut p,r#"[{"name":"Custom","executables":["Custom.EXE"],"window_classes":["LauncherUI"]},{"name":"Bad","executables":["*.exe"]}]"#);
+        let mut t=Target{exe:"C:/Games/Custom.exe".into(),class:"LauncherUI".into(),..Default::default()};
+        assert!(classify_window(&p,&t).is_some());
+        t.class="GameUI".into();assert!(classify_window(&p,&t).is_none());
+        assert!(classify(&p,"*.exe").is_none());
     }
     #[test]
     fn recycled_handles_are_not_the_same_window() {

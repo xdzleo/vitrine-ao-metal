@@ -91,6 +91,8 @@ impl Link {
             self.ready.set();
         }
     }
+    /// The UI itself must pulse even while it has no frame to present.
+    pub fn deadline(&self) -> Instant { self.last + Duration::from_secs(1) }
     pub fn tick(&mut self) -> bool {
         if self.paused {
             self.paused = self.pause.signaled();

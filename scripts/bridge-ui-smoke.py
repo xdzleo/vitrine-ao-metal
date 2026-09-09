@@ -1,6 +1,8 @@
 """Full DX12 assistant -> controller intents -> actual WinForms effects."""
 from pathlib import Path
 import importlib.util,subprocess,time,os,json,ctypes as c,ctypes.wintypes as w
+if os.environ.get('VITRINE_FOREGROUND_TESTS')!='1':
+ raise SystemExit('Este teste usa janelas em primeiro plano. Use background-smoke.py/idle-smoke.py; bancada interativa exige VITRINE_FOREGROUND_TESTS=1.')
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('fixture',ROOT/'scripts/bridge-smoke.py');f=importlib.util.module_from_spec(spec);spec.loader.exec_module(f)
 OUT=f.OUT;user=f.user
@@ -55,12 +57,12 @@ def wait(test,timeout=6):
 def main():
     exe=OUT/'REDlauncher.exe';(OUT/'BridgeGame.exe').write_bytes(exe.read_bytes())
     actions=OUT/'ui-actions.txt';actions.write_text('')
-    fixture=f.medium_process(exe,[actions]);app=None;report={}
+    fixture=f.medium_process(exe,[actions]);app=None;other=None;report={}
     log=(OUT/'ui.log').open('w',encoding='utf-8')
     def records():return actions.read_text()
     try:
         target=f.wait_window('Vitrine Launcher Fixture')
-        app=subprocess.Popen([str(Path(os.environ.get('VITRINE_TEST_BIN',str(ROOT/'target/release')))/'vitrine.exe'),'--bridge-window',str(target),'--games','0','--ui-size','1280x720'],
+        app=subprocess.Popen([str(Path(os.environ.get('VITRINE_TEST_BIN',str(ROOT/'target/release')))/'vitrine.exe'),'--bridge-window',str(target),'--games','0','--console-test','--test-input-only','--ui-size','1920x1080'],
             env=dict(os.environ,LOCALAPPDATA=str(OUT/'ui-profile')),stdout=log,stderr=subprocess.STDOUT,creationflags=0x08000000)
         window=wait(lambda:app_window(app.pid));wait(lambda:foreground()==window);time.sleep(.8)
         def press(code,data=0,delay=.20):
@@ -90,7 +92,7 @@ def main():
         wait(lambda:any('name:'+v+'\n' in records() for v in ('r','qr','rq')));report['fallback_unicode_keyboard']=True
         press(3);wait(lambda:foreground()==window);press(1);time.sleep(.4)
         # Mouse movement uses the same gated control-intent path as the physical input queue.
-        press(5);wait(lambda:foreground()==target and user.IsIconic(window))
+        press(5);wait(lambda:foreground()==target and not user.IsIconic(window))
         rect=w.RECT();user.GetWindowRect(target,c.byref(rect));user.SetCursorPos(rect.left+150,rect.top+90)
         before=w.POINT();user.GetCursorPos(c.byref(before));press(11,32767,delay=.25);press(11,0)
         after=w.POINT();user.GetCursorPos(c.byref(after));assert after.x>before.x,(before.x,after.x)
@@ -101,7 +103,8 @@ def main():
         report['virtual_mouse_clicks']=True
         user.SetCursorPos(0,0);press(0);assert foreground()==target;report['outside_click_rejected']=True
         # Focus loss must stop movement and suppress all synthetic clicks.
-        user.SetForegroundWindow(window);wait(lambda:foreground()==window)
+        other=f.medium_process(OUT/'BridgeGame.exe',[OUT/'unrelated-actions.txt','--game'])
+        unrelated=f.wait_window('Bridge Test Game');wait(lambda:foreground()==unrelated)
         stopped=w.POINT();user.GetCursorPos(c.byref(stopped));press(11,32767);time.sleep(.2)
         pos=w.POINT();user.GetCursorPos(c.byref(pos));assert pos.x==stopped.x
         report['focus_loss_stops_mouse']=True
@@ -113,5 +116,6 @@ def main():
         (OUT/'ui-result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
     finally:
         if app and app.poll() is None:app.terminate();app.wait(timeout=5)
+        if other:other.terminate();other.wait()
         fixture.terminate();fixture.wait();log.close()
 if __name__=='__main__':main()

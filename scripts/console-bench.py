@@ -5,10 +5,12 @@ preferences and downloads are never copied. GUI runs are strictly sequential.
 """
 from pathlib import Path
 import json,os,re,subprocess,time,shutil
+if os.environ.get('VITRINE_FOREGROUND_TESTS')!='1':
+ raise SystemExit('Este teste usa janelas em primeiro plano. Use background-smoke.py/idle-smoke.py; bancada interativa exige VITRINE_FOREGROUND_TESTS=1.')
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'artifacts/console-bench'/str(time.time_ns());OUT.mkdir(parents=True)
 NEW=ROOT/'target/release/vitrine.exe'
-OLD=Path(os.environ.get('VITRINE_BENCH_BASELINE',str(ROOT/'artifacts/releases/1.7.0/payload/vitrine.exe')))
+OLD=Path(os.environ.get('VITRINE_BENCH_BASELINE',str(ROOT/'artifacts/releases/1.8.0/payload/vitrine.exe')))
 def output(exe,args):
     return subprocess.check_output([str(exe),*args],cwd=ROOT,text=True,encoding='utf-8',creationflags=0x08000000,timeout=20)
 installed=output(NEW,['--instalados'])
@@ -33,19 +35,20 @@ def run(name,version,args):
         subprocess.run([str(OLD if version=='old' else NEW),*args],cwd=ROOT,env=dict(os.environ,LOCALAPPDATA=str(profiles[version])),
             stdout=stream,stderr=subprocess.STDOUT,creationflags=0x08000000,check=True,timeout=40)
     text=log.read_text(encoding='utf-8')
-    lines=[s for s in text.splitlines() if any(v in s for v in ['biblioteca de teste','biblioteca final','trabalho/quadro sem espera','intervalo entre quadros','CPU real','TOTAL ate o primeiro pixel'])]
+    lines=[s for s in text.splitlines() if any(v in s for v in ['biblioteca de teste','biblioteca final','trabalho/quadro sem espera','intervalo entre quadros','CPU real','peso no sistema','despertares sem desenhar','quadros                     ','TOTAL ate o primeiro pixel'])]
     if '--games' in args:
         n=int(args[args.index('--games')+1]);assert f'biblioteca final: {n} títulos, {n} visíveis' in text,lines
     report['runs'].append({'name':name,'measurements':lines})
     print(json.dumps(report['runs'][-1]),flush=True)
     (OUT/'result.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
 # Warm atlas/shader/cover caches for each binary with the same installed data.
-run('warm-old','old',['--frames','2'])
+run('warm-old','old',['--library','--frames','2'])
 run('warm-new','new',['--library','--frames','2'])
 for i,version in enumerate(['old','new','new','old']):
-    run(f'scroll-{i}-{version}',version,[*(['--library'] if version=='new' else []),'--scroll','6'])
-run('home-idle','new',['--home','--idle','8'])
-run('quick-idle','new',['--quick-menu','--idle','8'])
+    run(f'scroll-{i}-{version}',version,['--library','--scroll','6'])
+for page,flag in [('home','--home'),('quick','--quick-menu')]:
+    for version in ['old','new']:
+        run(f'{page}-idle-{version}',version,[flag,'--idle','8'])
 run('synthetic-5000','new',['--games','5000','--scroll','8'])
 run('home-4k','new',['--home','--ui-size','3840x2160','--shot',str(OUT/'home-4k.bmp')])
 run('home-720p-ps','new',['--home','--controller-icons','playstation','--ui-size','1280x720','--shot',str(OUT/'home-720p-ps.bmp')])

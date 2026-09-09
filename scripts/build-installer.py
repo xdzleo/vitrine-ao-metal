@@ -86,6 +86,7 @@ def main():
     add(ROOT/'docs/RECUPERACAO.md', 'docs/RECUPERACAO.md')
     add(ROOT/'docs/CONSOLE-MENU.md', 'docs/CONSOLE-MENU.md')
     add(ROOT/'docs/ASSISTENTE.md', 'docs/ASSISTENTE.md')
+    add(ROOT/'docs/TESTES.md', 'docs/TESTES.md')
     add(ROOT/'docs/HYPER-CONSOLE.md', 'docs/HYPER-CONSOLE.md')
     add(ROOT/'docs/SISTEMA-CONSOLE.md', 'docs/SISTEMA-CONSOLE.md')
     add(ROOT/'docs/ATUALIZACOES.md','docs/ATUALIZACOES.md')

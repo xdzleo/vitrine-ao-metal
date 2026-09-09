@@ -1,6 +1,8 @@
 """Exercise actual WinForms providers, without touching a user's launcher/account."""
 from pathlib import Path
 import ctypes as c,ctypes.wintypes as w,json,os,subprocess,time,statistics
+if os.environ.get('VITRINE_FOREGROUND_TESTS')!='1':
+ raise SystemExit('Este teste usa janelas em primeiro plano. Use background-smoke.py/idle-smoke.py; bancada interativa exige VITRINE_FOREGROUND_TESTS=1.')
 ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'artifacts/bridge-test';OUT.mkdir(parents=True,exist_ok=True)
 user=c.WinDLL('user32',use_last_error=True);kernel=c.WinDLL('kernel32',use_last_error=True)
 kernel.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD];kernel.OpenProcess.restype=w.HANDLE

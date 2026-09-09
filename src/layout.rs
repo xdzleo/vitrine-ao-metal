@@ -1748,6 +1748,7 @@ impl SettingsSection {
 }
 
 fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, ui:&UiState, width:f32,height:f32) {
+    if ui.bridge.stage.is_some(){crate::launcher_overlay::draw(list,theme,atlas,fonts,ui,width,height);return;}
     let s=|v:f32|v*width/1600.0;
     let left=m::page_side(width);let gap=s(40.0);let pane=width*0.38;
     let title=atlas.font(fonts.detail_title);let body=atlas.font(fonts.chip);let small=atlas.font(fonts.micro);

@@ -34,6 +34,7 @@ pub enum Command {
         steam_id: u32,
     },
     End,
+    Launcher(Target),
     Manual,
     Inspect,
     Act {
@@ -50,6 +51,7 @@ pub enum Command {
         text: String,
     },
     Dismiss,
+    Forget,
     Auto(bool),
     Shutdown,
     #[allow(dead_code)]
@@ -57,7 +59,7 @@ pub enum Command {
 }
 pub enum Event {
     Snapshot(Snapshot, bool),
-    Fallback(Mode),
+    Fallback(Mode, Target),
     TextRequested(Target),
     Closed,
     Message(String),
@@ -72,6 +74,9 @@ pub struct View {
     pub draft: String,
     pub editing: Option<(Target, u64, usize, bool)>,
     pub submit: bool,
+    pub stage: Option<crate::launcher_overlay::View>,
+    pub launch_remaining: Option<u8>,
+    pub launch_name: String,
 }
 
 static OBSERVER: OnceLock<SyncSender<u64>> = OnceLock::new();
@@ -111,7 +116,7 @@ pub struct Service {
 impl Service {
     pub fn start(auto: bool) -> Self {
         let (tx, commands) = mpsc::sync_channel(32);
-        let (out, rx) = mpsc::channel();
+        let (out, rx) = crate::wake::channel();
         let (windows, observed) = mpsc::sync_channel(16);
         let _ = OBSERVER.set(windows);
         let observer = Arc::new(AtomicU32::new(0));
@@ -193,6 +198,7 @@ impl Service {
         let epoch = if matches!(
             c,
             Command::Dismiss
+                | Command::Forget
                 | Command::Watch { .. }
                 | Command::Manual
                 | Command::Auto(_)
@@ -294,7 +300,7 @@ struct Scope {
     until: Option<Instant>,
 }
 struct Worker {
-    out: mpsc::Sender<(u64, Event)>,
+    out: crate::wake::Sender<(u64, Event)>,
     epoch: Arc<AtomicU64>,
     ticket: u64,
     mode: Arc<AtomicU32>,
@@ -316,28 +322,12 @@ struct Worker {
 }
 impl Worker {
     unsafe fn new(
-        out: mpsc::Sender<(u64, Event)>,
+        out: crate::wake::Sender<(u64, Event)>,
         mode: Arc<AtomicU32>,
         auto: bool,
         epoch: Arc<AtomicU64>,
     ) -> Self {
-        let mut profiles = profiles();
-        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-            let path = std::path::PathBuf::from(base).join("Vitrine/launcher_profiles.json");
-            if let Ok(file) = std::fs::File::open(path) {
-                use std::io::Read;
-                let mut text = String::new();
-                let _ = file.take(65536).read_to_string(&mut text);
-                if let Ok(extra) = serde_json::from_str::<Vec<Profile>>(&text) {
-                    profiles.extend(extra.into_iter().take(32).filter(|p| {
-                        p.executables.len() <= 16
-                            && p.executables
-                                .iter()
-                                .all(|e| e.ends_with(".exe") && !e.contains(['\\', '/', '*', '?']))
-                    }));
-                }
-            }
-        }
+        let profiles=installed_profiles().to_vec();
         Self {
             out,
             epoch,
@@ -379,7 +369,7 @@ impl Worker {
     fn crash(&self) -> bool {
         self.active.as_ref().is_some_and(|t| {
             self.owned(&t.exe)
-                && (classify(&self.profiles, &t.exe).is_some_and(|p| p.crash)
+                && (classify_window(&self.profiles, &t).is_some_and(|p| p.crash)
                     || (t.class == "#32770"
                         && [
                             "fatal error",
@@ -445,7 +435,7 @@ impl Worker {
                     self.close();
                     return;
                 }
-                if let Some(profile) = classify(&self.profiles, &s.target.exe) {
+                if let Some(profile) = classify_window(&self.profiles, &s.target) {
                     s.rows.sort_by_key(|r| {
                         !profile
                             .preferred_names
@@ -454,6 +444,15 @@ impl Worker {
                     });
                 }
                 let ok = s.error.is_empty();
+                // Only an identified owner-drawn launcher gets this automatic
+                // fallback. An unknown game's rendering window is never enough.
+                if !action && ok && s.rows.is_empty() && classify_window(&self.profiles,&s.target).is_some_and(|p|p.controller_mouse(&s.target.class)) {
+                    self.reset();self.helper=None;self.kind=Mode::Mouse;
+                    self.mode.store(2,Ordering::Release);
+                    crate::game_session::foreground(bridge_win::hwnd(&s.target));
+                    self.emit(Event::Fallback(Mode::Mouse,s.target.clone()));
+                    return;
+                }
                 self.emit(Event::Snapshot(s, self.crash()));
                 if action && ok {
                     self.inspect();
@@ -483,6 +482,12 @@ impl Worker {
             .and_then(|h| bridge_win::target(h))
             .filter(|p| p.pid == t.pid && p.born == t.born);
         self.active = Some(t.clone());
+        // During a console launch the original window is the interface. Native
+        // mouse input handles both custom artwork and ordinary Win32 dialogs.
+        if self.auto && self.scope.is_some() && !self.crash() {
+            self.kind=Mode::Mouse;self.mode.store(2,Ordering::Release);
+            self.emit(Event::Fallback(Mode::Mouse,t));return;
+        }
         // Immediately show a responsive loading screen; never wait for a provider on the UI thread.
         self.emit(Event::Snapshot(
             Snapshot {
@@ -534,7 +539,7 @@ impl Worker {
             .scope
             .as_ref()
             .is_some_and(|s| s.until.is_none_or(|end| Instant::now() < end));
-        let profile = classify(&self.profiles, &t.exe);
+        let profile = classify_window(&self.profiles, &t);
         let dialog = (self.owned(&t.exe) && t.class == "#32770")
             || self.active.as_ref().is_some_and(|a| {
                 a.pid == t.pid
@@ -547,7 +552,7 @@ impl Worker {
             });
         let known = profile.is_some_and(|p| !p.crash || self.owned(&t.exe));
         if t.hwnd != self.suppressed
-            && ((self.auto && in_scope && known) || (dialog && self.active.is_some()))
+            && ((self.auto && in_scope && (known || dialog)) || (dialog && self.active.is_some()))
         {
             self.open(t);
             return;
@@ -616,6 +621,12 @@ impl Worker {
                             until: None,
                         });
                     }
+                    Command::Launcher(target)=>{
+                        // The session worker verified process ownership. This
+                        // also handles a launcher opening behind the dashboard
+                        // before the WinEvent observer saw its foreground event.
+                        if self.auto && self.scope.is_some() && self.active.as_ref().is_none_or(|a|!a.same_window(&target)){self.open(target);}
+                    }
                     Command::End => {
                         if let Some(s) = self.scope.as_mut() {
                             s.until = Some(Instant::now() + Duration::from_secs(15));
@@ -645,6 +656,7 @@ impl Worker {
                         self.reset();
                         self.inspect();
                     }
+                    Command::Forget => {self.scope=None;self.suppressed=0;self.close();}
                     Command::Dismiss => {
                         self.suppressed = self.active.as_ref().map_or(0, |t| t.hwnd);
                         self.close();
@@ -682,7 +694,7 @@ impl Worker {
                                     Ordering::Release,
                                 );
                                 crate::game_session::foreground(bridge_win::hwnd(&t));
-                                self.emit(Event::Fallback(mode));
+                                self.emit(Event::Fallback(mode,t.clone()));
                             }
                         }
                     }
@@ -741,7 +753,7 @@ impl Worker {
                                             if self.kind == Mode::Mouse { 2 } else { 1 },
                                             Ordering::Release,
                                         );
-                                        self.emit(Event::Fallback(self.kind));
+                                        if let Some(target)=self.active.clone(){self.emit(Event::Fallback(self.kind,target));}
                                     } else {
                                         self.emit(Event::Message(
                                             "O aplicativo não aceitou o texto.".into(),

@@ -1,8 +1,83 @@
 [
-  {"name":"Steam","executables":["steam.exe","steamwebhelper.exe"],"preferred_names":["Jogar","Play"]},
-  {"name":"REDlauncher","executables":["REDlauncher.exe"],"preferred_names":["Jogar","Play"]},
-  {"name":"EA app","executables":["EADesktop.exe","EALauncher.exe"],"preferred_names":["Jogar","Play"]},
-  {"name":"Ubisoft Connect","executables":["UbisoftConnect.exe","UbisoftGameLauncher.exe","upc.exe"],"preferred_names":["Jogar","Play"]},
-  {"name":"Rockstar Games","executables":["RockstarGamesLauncher.exe"],"preferred_names":["Jogar","Play"]},
-  {"name":"Relatório de falha","executables":["CrashReportClient.exe","CrashReportClientEditor.exe"],"crash":true}
+  {
+    "name": "Steam",
+    "executables": [
+      "steam.exe",
+      "steamwebhelper.exe"
+    ],
+    "preferred_names": [
+      "Jogar",
+      "Play"
+    ]
+  },
+  {
+    "name": "Shadow of the Tomb Raider",
+    "executables": [
+      "SOTTR.exe"
+    ],
+    "window_classes": [
+      "TR11NxApp",
+      "#32770"
+    ],
+    "mouse_classes": [
+      "TR11NxApp"
+    ],
+    "preferred_names": [
+      "Play",
+      "Jogar",
+      "Ok",
+      "Cancel"
+    ]
+  },
+  {
+    "name": "REDlauncher",
+    "executables": [
+      "REDlauncher.exe"
+    ],
+    "preferred_names": [
+      "Jogar",
+      "Play"
+    ]
+  },
+  {
+    "name": "EA app",
+    "executables": [
+      "EADesktop.exe",
+      "EALauncher.exe"
+    ],
+    "preferred_names": [
+      "Jogar",
+      "Play"
+    ]
+  },
+  {
+    "name": "Ubisoft Connect",
+    "executables": [
+      "UbisoftConnect.exe",
+      "UbisoftGameLauncher.exe",
+      "upc.exe"
+    ],
+    "preferred_names": [
+      "Jogar",
+      "Play"
+    ]
+  },
+  {
+    "name": "Rockstar Games",
+    "executables": [
+      "RockstarGamesLauncher.exe"
+    ],
+    "preferred_names": [
+      "Jogar",
+      "Play"
+    ]
+  },
+  {
+    "name": "Relatório de falha",
+    "executables": [
+      "CrashReportClient.exe",
+      "CrashReportClientEditor.exe"
+    ],
+    "crash": true
+  }
 ]

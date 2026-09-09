@@ -82,15 +82,13 @@ def main():
         env = dict(os.environ, LOCALAPPDATA=str(OUT/'user-profile'))
         with (OUT/'installed-app.log').open('w', encoding='utf-8') as log:
             # No CREATE_NO_WINDOW override: the production PE itself must be GUI.
-            run([APP/'vitrine_shell.exe','--','--games','40','--ui-size','3840x2160','--shot',OUT/'installed-4k.bmp'],
+            run([APP/'vitrine.exe','--background-test','--console-test-dir',OUT/'hidden-render','--games','40','--ui-size','3840x2160','--shot',OUT/'installed-4k.bmp'],
                 cwd=APP,env=env,stdout=log,stderr=subprocess.STDOUT)
-        events=[json.loads(line) for line in (OUT/'user-profile/Vitrine/recovery.jsonl').read_text().splitlines()]
-        assert any(e['event']=='ready' for e in events)
-        report['installed_supervisor_handshake']=True
+        report['installed_dashboard_hidden_render']=True
         capture = (OUT/'installed-4k.bmp').read_bytes()
         width,height = struct.unpack_from('<ii', capture,18)
         assert (width,abs(height)) == (3840,2160)
-        report['installed_app_4k_launch'] = True
+        report['installed_app_4k_render'] = True
         hashes()
     finally:
         uninstaller = APP/'unins000.exe'

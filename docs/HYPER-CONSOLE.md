@@ -37,7 +37,7 @@ HYPER SHELL (Rust, DirectX 12)
 | Marco | Situação |
 |---|---|
 | Biblioteca de instalações, catálogo, downloads, execução e retorno | Existem; validações por subsistema continuam necessárias |
-| Assistente UIA, teclado e mouse virtual | Implementação 1.5.0; cobertura depende do aplicativo |
+| Assistente UIA, teclado e mouse virtual | Painel nativo de launcher e prazo de 15 s na 1.8.1; cobertura depende do aplicativo |
 | GameInput 3, HID/XInput de compatibilidade | Implementação 1.5.0; taxas físicas dependem do dispositivo |
 | Boot direto → Home, sem Explorer visível | Política CustomShell por conta implementada em desenvolvimento; login real ainda não validado |
 | Home com jogo atual e acesso aos conteúdos | Implementação 1.7.0; histórico persistente e reidentificação de sessão implementados após 1.7.0 |
@@ -46,7 +46,7 @@ HYPER SHELL (Rust, DirectX 12)
 | Configurações nativas de rede/display | Implementadas após 1.7.0; bancada física adicional pendente |
 | Apps e armazenamento | Assistente de launchers e pasta de downloads existem; gerenciamento completo pendente |
 | Watchdog separado e Recovery | Implementação 1.6.0: recuperação por controle independente do DX12 |
-| Atualização com reversão | Implementada após 1.7.0; pacotes verificados, supervisor preservado e Recovery; publicação do primeiro pacote compatível pendente |
+| Atualização com reversão | Implementada após 1.7.0; pacotes verificados, supervisor preservado e Recovery; primeiro pacote compatível publicado na 1.8.0 |
 | Provisionamento de conta/login console | Login e bancada física ainda pendentes |
 | Suspensão/retomada de jogos arbitrários | Pesquisa; não equivale a Quick Resume |
 

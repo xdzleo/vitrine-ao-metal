@@ -412,6 +412,7 @@ impl Service {
                         *slot = Some(answer);
                     }
                     worker_version.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    crate::wake::notify();
                 }
             });
 

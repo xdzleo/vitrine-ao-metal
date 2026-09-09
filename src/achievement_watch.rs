@@ -60,6 +60,7 @@ impl SteamWatch {
                         title: a.name, description: a.description, icon_url: art.get(&a.id).cloned().unwrap_or_default(),
                         xbox_title: game.xbox_id, xbox_account: game.xbox_account.clone(), xbox_confirmed: false, gamerscore: 0 };
                     if tx.send(event).is_err() { return; }
+                    crate::wake::notify();
                 }
             }
         });

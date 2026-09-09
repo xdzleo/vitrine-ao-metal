@@ -168,6 +168,7 @@ impl Shared {
             mutate(&mut guard);
         }
         self.version.fetch_add(1, Ordering::Release);
+        crate::wake::notify();
     }
 }
 
@@ -254,6 +255,8 @@ impl Service {
                                                         icon_url:a.icon_url, xbox_title:Some(title_id), xbox_account:xuid.clone(), xbox_confirmed:true, gamerscore:a.gamerscore,
                                                     });
                                                 }
+                                                drop(queue);
+                                                if !ids.is_empty() { crate::wake::notify(); }
                                             }
                                             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                                         }
@@ -272,6 +275,7 @@ impl Service {
                                         for a in list { if a.id == confirmed.id { a.unlocked = true; } }
                                     }
                                     worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(earned);
+                                    crate::wake::notify();
                                 } else if !report.failed.is_empty() {
                                     worker.publish(|s|s.status = format!("Xbox nao confirmou a conquista: {}",report.failed.join(", ")));
                                 }
