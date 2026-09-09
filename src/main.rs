@@ -63,6 +63,7 @@ mod achievement_overlay;
 mod input;
 mod installed;
 mod emulators;
+mod classic_art;
 mod installed_package;
 #[cfg(test)]
 mod scroll_regression_tests;
@@ -2039,6 +2040,9 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.source_filter = index;
         }
     }
+    // CLI preview tabs and the optional search keyboard must also filter the
+    // initial list, before a worker happens to publish its first snapshot.
+    visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
     // O ultimo retrato da conta, guardado para reapontar as capas quando uma
     // fatia nova sobe sem que a biblioteca tenha mudado.
     let mut xbox_games: Option<Vec<xbox::Entry>> = None;
@@ -2114,6 +2118,7 @@ unsafe fn run() -> windows::core::Result<()> {
     println!("setas navegam · enter abre · F2 busca · F5 conecta o Xbox · esc volta");
 
     while running {
+        let filters_before = (ui.source_filter, ui.mode);
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
                 running = false;
@@ -2179,7 +2184,16 @@ unsafe fn run() -> windows::core::Result<()> {
                     let mut updated=library::Library::default();
                     for i in 0..lib.len(){if lib.source[i]!=library::Source::Classics{lib.copy_entry(i,&mut updated);}}
                     let previous:std::collections::HashMap<_,_>=(0..lib.len()).filter(|&i|lib.source[i]==library::Source::Classics).map(|i|(lib.target(i),i)).collect();
-                    for game in games{if let Some(&i)=previous.get(game.target.as_str()){lib.copy_entry(i,&mut updated);}else{let i=updated.push(&game.name,library::Source::Classics,0,0);updated.set_target(i,&game.target);updated.set_cover_key(i,&game.cover_url);}}
+                    let mut art=Vec::new();
+                    for game in games{
+                        let n=updated.len();
+                        if let Some(&i)=previous.get(game.target.as_str()){lib.copy_entry(i,&mut updated);}
+                        else{updated.push(&game.name,library::Source::Classics,0,0);updated.set_target(n,&game.target);}
+                        if updated.cover_key(n)!=game.cover_url{updated.set_cover_key(n,&game.cover_url);updated.cover[n]=-1;}
+                        if !game.cover_url.is_empty(){art.push(game.cover_url);}
+                    }
+                    if !art.is_empty(){sources.send(sources::Command::Covers(art));}
+                    covers_dirty=true;
                     lib=updated;order=lib.sorted_by_title();visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
                     ui.selected=ui.selected.min(visible.len().saturating_sub(1));console_layout::refresh_home(&mut ui,&lib,&order);
                     ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;
@@ -3252,7 +3266,10 @@ unsafe fn run() -> windows::core::Result<()> {
 
         // Rebuild só quando o filtro mudou de verdade.
         if ui.screen == layout::Screen::Library
-            && (!pending.typed.is_empty() || pending.backspace > 0 || pending.accept) {
+            && (filters_before != (ui.source_filter, ui.mode)
+                || !pending.typed.is_empty() || pending.backspace > 0 || pending.accept
+                || (keyboard_was_open && (pending.favorite || pending.tab_prev))
+                || pending.favorite) {
             visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
             ui.selected = ui.selected.min(visible.len().saturating_sub(1));
         }
@@ -3806,9 +3823,16 @@ unsafe fn run() -> windows::core::Result<()> {
             readback.Unmap(0,None);if let Err(e)=result{eprintln!("console capture: {e}");}
         }
         if let Some(dir)=&console_test_dir {
-            let state=serde_json::json!({"input_ack":diagnostic_ack,"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
+            let mut state=serde_json::json!({"input_ack":diagnostic_ack,"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
                 "capture_busy":ui.capture.busy,"capture_recording":ui.capture.recording,"capture_message":ui.capture.message,"metric_cpu":ui.metrics.cpu,"confirm_yes":ui.console.confirm_yes,"busy":ui.console.busy,"message":ui.console.message,"volume":ui.audio.percent,"mute":ui.audio.muted,"source":ui.source_filter,
                 "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_row_labels":ui.system.snapshot.rows.iter().map(|r|&r.label).collect::<Vec<_>>(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"settings_focus":format!("{:?}",ui.settings_focus),"sound_on":ui.sound_on,"controller_icons":format!("{:?}",ui.controller_icons),"bridge_auto":ui.bridge_auto,"launcher_stage":ui.bridge.stage.is_some(),"launch_remaining":ui.bridge.launch_remaining,"bridge_target":ui.bridge.snapshot.target.title,"bridge_rows":ui.bridge.snapshot.rows.len(),"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
+            let library_state=serde_json::json!({
+                "library_focus":format!("{:?}",ui.focus),"library_selected":ui.selected,
+                "visible_titles":visible.iter().map(|&i|lib.title(i as usize)).collect::<Vec<_>>(),
+                "visible_sources":visible.iter().map(|&i|format!("{:?}",lib.source[i as usize])).collect::<Vec<_>>(),
+                "detail_title":visible.get(ui.detail).map(|&i|lib.title(i as usize)),
+                "classics":(0..lib.len()).filter(|&i|lib.source[i]==library::Source::Classics).map(|i|serde_json::json!({"title":lib.title(i),"cover":lib.cover[i],"key":lib.cover_key(i),"target":covers::Cache::file_name(lib.target(i))})).collect::<Vec<_>>()});
+            if let (Some(into),serde_json::Value::Object(from))=(state.as_object_mut(),library_state){into.extend(from);}
             if std::fs::write(dir.join("state.tmp"),state.to_string()).is_ok(){let _=std::fs::rename(dir.join("state.tmp"),dir.join("state.json"));}
         }
         // O quadro foi desenhado; so um evento novo justifica o proximo.

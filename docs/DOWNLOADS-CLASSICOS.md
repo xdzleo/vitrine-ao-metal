@@ -72,7 +72,9 @@ executar Hydra. Remover uma pasta da busca nunca apaga os jogos.
 O aplicativo passa cada argumento separadamente e acompanha o processo do
 emulador. Os executáveis, BIOS, firmware e configurações do emulador precisam
 estar instalados. O scanner não importa histórico ou jogos possuídos na conta
-Xbox. Capas específicas de ROM não são obtidas automaticamente por este scanner.
+Xbox. Desde a 1.8.4, Xbox 360 resolve capas pelo Title ID no XboxUnity, PS3 usa
+arte local e as cinco plataformas aceitam imagens ao lado do arquivo do jogo.
+Consulte [Capas dos Clássicos](CLASSICS-ART.md) para formatos e limites.
 
 ## Limites de validação desta versão
 

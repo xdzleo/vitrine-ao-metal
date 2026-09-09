@@ -96,6 +96,7 @@ def main():
     add(ROOT/'docs/RECUPERACAO.md', 'docs/RECUPERACAO.md')
     add(ROOT/'docs/CONSOLE-MENU.md', 'docs/CONSOLE-MENU.md')
     add(ROOT/'docs/SETTINGS-CONSOLE.md', 'docs/SETTINGS-CONSOLE.md')
+    add(ROOT/'docs/CLASSICS-ART.md', 'docs/CLASSICS-ART.md')
     add(ROOT/'docs/ASSISTENTE.md', 'docs/ASSISTENTE.md')
     add(ROOT/'docs/TESTES.md', 'docs/TESTES.md')
     add(ROOT/'docs/DOWNLOADS-CLASSICOS.md', 'docs/DOWNLOADS-CLASSICOS.md')

@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, Interface};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -61,6 +61,75 @@ pub const ICON_BYTES: usize = (ICON_SIDE * ICON_SIDE) as usize;
 pub fn init_com() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+/// Balanced COM scope for reusable worker threads (including S_FALSE).
+pub(crate) struct ImageCom(bool);
+impl ImageCom {
+    pub(crate) fn new() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
+    }
+}
+impl Drop for ImageCom {
+    fn drop(&mut self) {
+        if self.0 { unsafe { windows::Win32::System::Com::CoUninitialize() } }
+    }
+}
+
+/// Classical box art keeps its entire front, centered without stretching or
+/// cropping titles. XboxUnity landscape images contain back + spine + front.
+/// Padding is opaque and uses the dashboard's navy; no shader work per frame.
+pub(crate) fn decode_fitted(bytes: &[u8], width: u32, height: u32, jacket: bool) -> windows::core::Result<Vec<u8>> {
+    let invalid = || windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG);
+    if bytes.len() > 8 * 1024 * 1024 || width == 0 || height == 0 || width > 4096 || height > 4096 { return Err(invalid()); }
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        let mut owned = bytes.to_vec();
+        stream.InitializeFromMemory(&mut owned)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut source_w, mut source_h) = (0u32, 0u32);
+        frame.GetSize(&mut source_w, &mut source_h)?;
+        if source_w == 0 || source_h == 0 || source_w > 16384 || source_h > 16384
+            || source_w as u64 * source_h as u64 > 64 * 1024 * 1024 { return Err(invalid()); }
+        let mut source: IWICBitmapSource = frame.cast()?;
+        if jacket && source_w > source_h {
+            let left = (source_w as f64 * 0.528).round() as u32;
+            source_w -= left;
+            let clip = factory.CreateBitmapClipper()?;
+            clip.Initialize(&source, &WICRect { X: left as i32, Y: 0, Width: source_w as i32, Height: source_h as i32 })?;
+            source = clip.cast()?;
+        }
+        let (scaled_w, scaled_h) = fitted_size(source_w, source_h, width, height);
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&source, scaled_w, scaled_h, WICBitmapInterpolationModeHighQualityCubic)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(&scaler, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let mut scaled = vec![0; (scaled_w * scaled_h * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), scaled_w * 4, &mut scaled)?;
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        for px in pixels.chunks_exact_mut(4) { px.copy_from_slice(&[12, 18, 30, 255]); }
+        let (x, y) = ((width - scaled_w) / 2, (height - scaled_h) / 2);
+        for row in 0..scaled_h {
+            let src = &scaled[(row * scaled_w * 4) as usize..((row + 1) * scaled_w * 4) as usize];
+            let start = (((y + row) * width + x) * 4) as usize;
+            // Composite alpha once on the worker; BC7 texture remains opaque.
+            for (from, to) in src.chunks_exact(4).zip(pixels[start..start + src.len()].chunks_exact_mut(4)) {
+                let alpha = from[3] as u32;
+                for c in 0..3 { to[c] = ((from[c] as u32 * alpha + to[c] as u32 * (255 - alpha) + 127) / 255) as u8; }
+            }
+        }
+        Ok(pixels)
+    }
+}
+
+fn fitted_size(sw: u32, sh: u32, w: u32, h: u32) -> (u32, u32) {
+    if sw as u64 * h as u64 > sh as u64 * w as u64 {
+        (w, ((sh as u64 * w as u64 + sw as u64 / 2) / sw as u64).max(1).min(h as u64) as u32)
+    } else {
+        (((sw as u64 * h as u64 + sh as u64 / 2) / sh as u64).max(1).min(w as u64) as u32, h)
     }
 }
 
@@ -610,8 +679,55 @@ fn unused_pcwstr() -> PCWSTR {
 }
 
 #[cfg(test)]
+pub(crate) fn test_bitmap(w: u32, h: u32) -> Vec<u8> {
+    // BGR24 top-down fixture: red back, green front. BMP bytes are deliberately
+    // independent of a filename/decoder extension.
+    let stride = (w * 3 + 3) & !3;
+    let mut bytes = vec![0u8; (54 + stride * h) as usize];
+    bytes[..2].copy_from_slice(b"BM");
+    bytes[2..6].copy_from_slice(&(54 + stride * h).to_le_bytes());
+    bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bytes[18..22].copy_from_slice(&w.to_le_bytes());
+    bytes[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes());
+    bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+    for y in 0..h { for x in 0..w {
+        let at = (54 + y * stride + x * 3) as usize;
+        bytes[at + if x < w * 52 / 100 { 2 } else { 1 }] = 255;
+    }}
+    bytes
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_art_preserves_shape_and_xbox_front() {
+        let _com = ImageCom::new();
+        let bytes = test_bitmap(900, 600);
+        let rgba = decode_fitted(&bytes, 512, 768, true).unwrap();
+        assert_eq!(rgba.len(), COVER_BYTES * 4);
+        let center = (384 * 512 + 256) * 4;
+        assert_eq!(&rgba[center..center + 4], &[0, 255, 0, 255]);
+        assert_eq!(&rgba[..4], &[12, 18, 30, 255]); // padded, never stretched
+        assert!(rgba.chunks_exact(4).all(|p| p[0] < 20)); // no back/spine left
+        let rgba = decode_fitted(&bytes, 512, 768, false).unwrap();
+        assert_eq!(&rgba[center-400..center-396], &[255, 0, 0, 255]);
+        assert_eq!(fitted_size(320, 176, 512, 768), (512, 282));
+        assert_eq!(fitted_size(600, 900, 512, 768), (512, 768));
+    }
+
+    #[test]
+    fn fitted_art_rejects_bombs_and_corrupt_images() {
+        let _com = ImageCom::new();
+        assert!(decode_fitted(b"not an image", 512, 768, false).is_err());
+        assert!(decode_fitted(&vec![0; 8 * 1024 * 1024 + 1], 512, 768, false).is_err());
+        let mut bmp = test_bitmap(4, 4); bmp[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_fitted(&bmp, 512, 768, false).is_err());
+        assert!(decode_fitted(&test_bitmap(4,4), 0, 768, false).is_err());
+    }
 
     #[test]
     fn nome_do_arquivo_e_estavel_e_distinto() {

@@ -384,14 +384,16 @@ fn installed(games: Vec<Game>) -> Vec<crate::installed::Game> {
     games
         .into_iter()
         .filter(|g| g.rom.is_file())
-        .map(|game| crate::installed::Game {
+        .map(|game| {
+            let cover_url = crate::classic_art::key(&game);
+            crate::installed::Game {
             target: target(&game),
             name: game.name,
             app_id: 0,
-            cover_url: String::new(),
+            cover_url,
             store: crate::installed::Store::Classics,
             install_dir: game.rom.parent().unwrap_or(Path::new("")).into(),
-        })
+        }})
         .collect()
 }
 pub fn cached() -> Vec<crate::installed::Game> {

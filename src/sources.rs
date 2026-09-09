@@ -758,7 +758,16 @@ async fn fetch_named_covers(
     _catalogue: &Catalogue,
     urls: &[String],
 ) {
-    let pending: Vec<String> = urls.iter().filter(|url| !url.is_empty()).cloned().collect();
+    let (classic, pending): (Vec<String>, Vec<String>) = urls.iter()
+        .filter(|url| !url.is_empty()).cloned().partition(|key| crate::classic_art::is_key(key));
+    if !classic.is_empty() {
+        shared.publish(|s| s.working = true);
+        let progress = shared.clone();
+        crate::classic_art::fetch(&classic, crate::covers::Cache::open().root().to_path_buf(), move |done, total| {
+            progress.publish(|s| s.status = format!("capas dos Clássicos {done} de {total}"));
+        }).await;
+        shared.publish(|s| { s.working = false; s.status.clear(); });
+    }
     if pending.is_empty() {
         return;
     }

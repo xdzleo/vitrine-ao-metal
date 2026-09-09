@@ -52,7 +52,7 @@ O runtime de torrent fica em `media/aria2c.exe`, prefixo já permitido pelo atua
 
 1.8.2 publicada no repositório privado: https://github.com/xdzleo/vitrine-ao-metal/releases/tag/v1.8.2 . Tag aponta para d9a2ab03ca9068bea9c8841560ef94370ef2c7f3; commits 430378d e d9a2ab0 enviados. Setup, Dashboard, checksums e VALIDATION.json tiveram SHA256 confirmado pelo GitHub. Não sobrescrever essa release.
 
-- [ ] Próximo trabalho independente: capas reais dos jogos Clássicos instalados. Hoje o scanner fornece o jogo/target, mas não resolve a arte. Pesquisar a implementação XboxUnity e metadados locais do Hydra de referência, resolver por identificação confiável e usar o cache BC7/DirectStorage existente. Não importar jogos apenas possuídos na conta, inventar capas ou associar silenciosamente a remasterizações de outra plataforma. Inspecionar o resultado oculto em 4K.
+- [x] Capas reais de Clássicos: concluído na 1.8.4, conforme evidências ao fim deste documento. XboxUnity por Title ID, arte PS3 local e sidecars nas cinco plataformas. Sem importar histórico da conta ou remasterizações por semelhança de nome.
 
 Continuar esse trabalho sozinho pelo heartbeat já existente. Não repetir benchmarks aprovados sem mudança relevante. Não repetir chamadas com a chave RD recusada; aguardar credencial alterada nas configurações. Não executar testes físicos enquanto continua valendo a instrução de não mostrar janelas. Quando só restarem validações dependentes do usuário, pausar a continuação e informar claramente, evitando consumo de limite sem trabalho útil.
 
@@ -93,3 +93,41 @@ perfil real. Evidências em `artifacts/releases/1.8.3/publication.json`,
 `artifacts/installer-smoke-1.8.3.log`, `artifacts/update-package-1.8.3-test.log`.
 Não sobrescrever essa release. A continuação existente permanece ativa para
 as capas dos Clássicos; não repetir a validação de menus já aprovada.
+
+## Clássicos: capas e filtro — 1.8.4
+
+- [x] Identificação Xbox 360 por XEX, XDVDFS/ISO e cabeçalho GOD. Busca exata no
+  XboxUnity, com prioridade para capa oficial; frente da caixa mantém o logotipo.
+- [x] Arte PS3 local e imagens ao lado da ROM nas cinco plataformas. Proporção
+  preservada e cache BC7 existente. Nenhuma decodificação no laço de desenho.
+- [x] Importação e troca de arte sem reiniciar, preservando o URI de execução,
+  favoritos e histórico. Nova abertura reutiliza a textura em cache.
+- [x] Corrigido filtro de LB/RB: destaque e jogos exibidos mudam juntos. Abertura
+  com `--tab` também filtra antes do primeiro quadro.
+- [x] 275 testes Rust aprovados: 241 aplicativo, 5 helper, 29 supervisor.
+  Evidência: `artifacts/classics-art-all-tests-final.log`.
+- [x] Bancada final oculta 4K: `artifacts/classics-art/1788949051932312900-1232`.
+  Cinco ROMs sintéticas, importação por controle, inclusão/troca de imagens,
+  ficha real de Halo 3, voltar/rolar, filtro, reinício e cache intacto. Capturas
+  `preview-2.png` e `preview-4.png` inspecionadas. Nenhum jogo/emulador iniciado.
+
+A primeira consulta pública produziu a capa BC7 em
+`artifacts/classics-art/1788948703123366300-30004/profile/Vitrine/capas/f80fb912d6b1816b.bc7`.
+O fluxo de UI dessa tentativa revelou o filtro antigo e pressupostos incorretos
+da bancada sobre B nas Configurações; não foi contado como teste integral aprovado.
+Uma consulta posterior falhou; a bancada final usou `--unity-cache` para reutilizar
+a capa real já obtida, sem novas requisições. Falha online tem intervalo de
+15 minutos antes de tentar o mesmo título novamente.
+
+Na segunda abertura oculta: 54 capas do cache carregadas por DirectStorage em
+9 ms; descoberta de 55 entradas em 4,4 ms; primeiro quadro fora da tela em
+308,4 ms. São amostras de diagnóstico, não comparação estatística de boot nem
+latência física. Arte local de PS1/PS2/PS3/Switch na bancada é um padrão rotulado
+de teste, não material distribuído como capa de jogo.
+
+Limites de suporte: PS1/PS2/Switch precisam de arte local; não há busca online
+por nome. PS3 usa o próprio ícone quando não há capa. Não instala BIOS/firmware.
+Consulte CLASSICS-ART.md. Ao terminar a publicação 1.8.4, só restam as duas
+validações externas já registradas: credencial RD válida e testes físicos de
+controle/jogo. Pausar o heartbeat nesse ponto; não gastar limite repetindo
+testes aprovados ou a chave recusada.
