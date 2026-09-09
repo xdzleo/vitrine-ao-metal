@@ -80,3 +80,16 @@ estado completo enquanto o arquivo de diagnóstico é atualizado.
 O novo pedido de visual foi concluído nesta continuação. A próxima pendência
 independente continua sendo resolver capas reais de Clássicos, descrita acima.
 Chave RD recusada e teste físico permanecem dependências externas; não repetir.
+
+
+1.8.3 publicada e conferida no repositório privado:
+https://github.com/xdzleo/vitrine-ao-metal/releases/tag/v1.8.3 .
+Tag/commit: `4c8194a36e4f400fa448d67ee857adaa89095805`.
+Setup e pacote Dashboard tiveram SHA256 confirmado pelo GitHub, junto dos
+checksums e VALIDATION.json. Instalador: 54 arquivos verificados, Registro,
+Program Files, atalhos, atualização e desinstalação preservando dados; renderer
+instalado oculto em 4K. ZIP validado pelo atualizador sem ativar a versão no
+perfil real. Evidências em `artifacts/releases/1.8.3/publication.json`,
+`artifacts/installer-smoke-1.8.3.log`, `artifacts/update-package-1.8.3-test.log`.
+Não sobrescrever essa release. A continuação existente permanece ativa para
+as capas dos Clássicos; não repetir a validação de menus já aprovada.
