@@ -9,13 +9,14 @@ exclude = ["vendor/xau-rs"]
 
 [package]
 name = "vitrine"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 rust-version = "1.75"
 publish = false
 description = "Biblioteca de jogos nativa: Win32 + DirectX 12, com conta e conquistas do Xbox"
 
 [dependencies]
+windows-core = "0.58"
 # A camada Xbox inteira: login por varredura de memoria, perfil, lista de
 # titulos, conquistas e tempo jogado. Biblioteca, nao servico: sem HTTP no meio.
 xau-core = { path = "vendor/xau-rs/crates/xau-core" }
@@ -40,6 +41,11 @@ serde_json = "1"
 [dependencies.windows]
 version = "0.58"
 features = [
+  "implement",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_Devices_FunctionDiscovery",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_System_Shutdown",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D12",

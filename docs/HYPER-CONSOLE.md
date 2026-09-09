@@ -40,9 +40,11 @@ HYPER SHELL (Rust, DirectX 12)
 | Assistente UIA, teclado e mouse virtual | Implementação 1.5.0; cobertura depende do aplicativo |
 | GameInput 3, HID/XInput de compatibilidade | Implementação 1.5.0; taxas físicas dependem do dispositivo |
 | Boot direto → Home, sem Explorer visível | Próximo marco; ainda não provisionado |
-| Home com Continue Playing e navegação Home/Games/Store/Apps | Evolução visual pendente |
-| Overlay geral: retomar, captura, gravação, desempenho, áudio | Retorno pelo Guide existe; painel completo pendente |
-| Configurações nativas de rede/display/áudio/energia | Pendentes |
+| Home com jogo atual e acesso aos conteúdos | Implementação 1.7.0; histórico persistente de execução ainda pendente |
+| Menu PS/Xbox: retomar, Home, áudio, fechar jogo e energia | Implementação 1.7.0; captura/gravação/desempenho do jogo ainda pendentes |
+| Configurações nativas de áudio/energia | Volume/mudo e desligar/reiniciar com confirmação na 1.7.0; seleção da saída ainda pendente |
+| Configurações nativas de rede/display | Pendentes |
+| Apps e armazenamento | Assistente de launchers e pasta de downloads existem; gerenciamento completo pendente |
 | Watchdog separado e Recovery | Implementação 1.6.0: recuperação por controle independente do DX12 |
 | Atualização com reversão e provisionamento de shell | Pendentes antes de substituir o shell do usuário |
 | Suspensão/retomada de jogos arbitrários | Pesquisa; não equivale a Quick Resume |
@@ -52,7 +54,7 @@ HYPER SHELL (Rust, DirectX 12)
 O modo console deve ser uma instalação explícita para uma conta dedicada, com saída
 de recuperação independente do renderer. Primeiro testar falhas de inicialização,
 GPU, atualização e energia; depois habilitar a substituição de shell. O instalador
-1.6.0 continua sendo de aplicativo e não muda Winlogon, Explorer, login automático,
+1.7.0 continua sendo de aplicativo e não muda Winlogon, Explorer, login automático,
 UAC, antivírus, HDR, VRR ou afinidade de interrupções.
 
 O [Shell Launcher da Microsoft](https://learn.microsoft.com/en-us/windows/configuration/shell-launcher/)
@@ -61,6 +63,8 @@ A edição e o provisionamento precisam ser verificados para a máquina final. A
 um aplicativo no login em Home/Pro não oferece a mesma garantia de esconder o desktop.
 
 ## Referências de implementação
+
+Funcionamento e validação da Home/menu rápido: [CONSOLE-MENU.md](CONSOLE-MENU.md).
 
 - [GameInput e redistribuível oficial](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/overviews/input-nuget)
 - [Callbacks do GameInput](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/advanced/input-callbacks)

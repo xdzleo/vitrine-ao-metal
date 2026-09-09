@@ -10,7 +10,7 @@ pub struct Game {
     pub xbox_id: Option<u64>,
     pub xbox_account: String,
 }
-pub enum Command { Launch(Game), Resume }
+pub enum Command { Launch(Game), Resume, Close }
 #[derive(Debug)]
 pub enum Event { Started(Game), Ended, Error(String) }
 static FOCUS_EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -31,6 +31,11 @@ impl Service {
                     }
                 } else { match commands.recv() { Ok(c) => Some(c), Err(_) => break } };
                 match command {
+                    Some((_,Command::Close))=>{
+                        if let Some(s)=active.as_mut(){
+                            match s.close(){Ok(())=>{active=None;let _=events.send(Event::Ended);},Err(e)=>{let _=events.send(Event::Error(e));}}
+                        }
+                    }
                     Some((ticket,Command::Resume)) => { if current_focus(ticket) {if let Some(s) = &active { s.resume(ticket); }} }
                     Some((_,Command::Launch(game))) => {
                         if active.as_ref().is_some_and(|s| s.game.target == game.target && s.alive()) {

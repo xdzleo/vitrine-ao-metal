@@ -360,6 +360,7 @@ impl HeaderAction {
 /// Qual tela está na frente.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
+    Console,
     UiBridge,
     Library,
     /// A ficha de um jogo: capa grande, ações, conquistas.
@@ -495,6 +496,14 @@ pub struct SourceRow {
 }
 
 pub struct UiState {
+    pub console: crate::console_model::State,
+    pub console_previous: Screen,
+    pub home_games: [u32;6],
+    pub home_count: usize,
+    pub home_installed: usize,
+    pub home_running:u32,
+    pub console_clock: String,
+    pub audio: crate::system_audio::Snapshot,
     pub bridge: crate::ui_bridge::View,
     pub bridge_auto: bool,
     pub running_target: String,
@@ -606,6 +615,9 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            console: Default::default(), console_previous: Screen::Library,
+            home_games:[u32::MAX;6],home_count:0,home_installed:0,home_running:u32::MAX,
+            console_clock:String::new(),audio:Default::default(),
             bridge: Default::default(),
             bridge_auto: true,
             running_target: String::new(),
@@ -739,6 +751,10 @@ pub fn build<'a>(
 ) -> Option<QuadList<'a>> {
     let slots = arena.alloc_filled(capacity, Quad::default())?;
     let mut list = QuadList::new(slots);
+    if ui.screen==Screen::Console {
+        crate::console_layout::draw(&mut list,theme,atlas,fonts,library,ui,width,height);
+        return Some(list);
+    }
 
     /* A ficha é uma tela inteira e substitui a biblioteca, ao contrário das
      * configurações, que são uma sobreposição. Desenhar a grade atrás dela
@@ -1705,7 +1721,7 @@ impl SettingsSection {
             SettingsSection::Fontes => 2,
             SettingsSection::Debrid => 2,
             SettingsSection::Downloads => 1,
-            SettingsSection::Som => 1,
+            SettingsSection::Som => 2,
             SettingsSection::Controle => 3,
             SettingsSection::Aplicativos => 2,
             SettingsSection::Xbox => 2,
@@ -1870,7 +1886,7 @@ fn settings(
         SettingsSection::Fontes => &["Adicionar fonte", "Atualizar fontes"],
         SettingsSection::Debrid => &["Conectar pelo celular", "Usar chave de API"],
         SettingsSection::Downloads => &["Alterar pasta"],
-        SettingsSection::Som => if ui.sound_on { &["Desativar sons"] } else { &["Ativar sons"] },
+        SettingsSection::Som => if ui.sound_on { &["Desativar sons", "Volume do console"] } else { &["Ativar sons", "Volume do console"] },
         SettingsSection::Controle => &["Detectar automaticamente", "Usar botões Xbox", "Usar botões PlayStation"],
         SettingsSection::Aplicativos => if ui.bridge_auto { &["Abrir último aplicativo", "Desativar assistente automático"] } else { &["Abrir último aplicativo", "Ativar assistente automático"] },
         SettingsSection::Xbox => if ui.xbox_session.checking || ui.connecting { &["Verificando…", "Conectar novamente"] }

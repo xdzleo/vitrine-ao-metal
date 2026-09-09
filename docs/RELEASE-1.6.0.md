@@ -27,3 +27,7 @@ Validação: 207 testes Rust; falhas e reinícios em processos descartáveis; co
 e botões na UI; retorno/troca de jogo pelo caminho supervisionado; superfícies
 4K/720p. Rolagem supervisionada de 5.000 jogos: 0,189–0,190 ms de trabalho por
 quadro, P95 0,241–0,242 ms. Não é latência física de USB até o display.
+
+**Correção em 1.7.0:** a execução citada acima usou 51 jogos instalados; a opção
+`--games 5000` não substituía uma biblioteca real não vazia. Os tempos não validam
+5.000 jogos. A bancada foi corrigida e passa a registrar a quantidade efetiva.

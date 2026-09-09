@@ -75,6 +75,7 @@ def main():
     add(ROOT/f'docs/RELEASE-{version}.md', 'docs/RELEASE-NOTES.md')
     add(ROOT/'docs/INSTALACAO.md', 'docs/INSTALACAO.md')
     add(ROOT/'docs/RECUPERACAO.md', 'docs/RECUPERACAO.md')
+    add(ROOT/'docs/CONSOLE-MENU.md', 'docs/CONSOLE-MENU.md')
     add(ROOT/'docs/ASSISTENTE.md', 'docs/ASSISTENTE.md')
     add(ROOT/'docs/HYPER-CONSOLE.md', 'docs/HYPER-CONSOLE.md')
     add(ROOT/'launcher_profiles/builtin.json','launcher_profiles/builtin.json')

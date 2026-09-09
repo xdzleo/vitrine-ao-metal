@@ -21,6 +21,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod shell_link;
+mod console_model;
+mod console_layout;
+mod system_audio;
+mod console_power;
 mod bridge_model;
 mod bridge_win;
 mod ui_bridge;
@@ -96,6 +100,7 @@ const ARENA_BYTES: usize = 8 * 1024 * 1024;
 const PLACEHOLDER_GAMES: usize = 547;
 const DASHBOARD_HOTKEY:i32=0x5654;
 thread_local! {static FOCUS_RETURN:std::cell::Cell<Option<(Instant,usize)>>=const{std::cell::Cell::new(None)};}
+thread_local! {static CONSOLE_MINUTE:std::cell::Cell<u32>=const{std::cell::Cell::new(u32::MAX)};}
 
 unsafe fn focus_dashboard(hwnd:HWND) {
     let previous=GetAncestor(GetForegroundWindow(),GA_ROOT);
@@ -140,6 +145,7 @@ struct Pending {
     guide: bool,
     test_switch: bool,
     bridge_test:Option<input::Kind>,
+    console_capture:Option<u32>,
     back: bool,
     wheel: f32,
     quit: bool,
@@ -214,6 +220,7 @@ impl Pending {
             || self.down > 0
             || self.test_switch
             || self.bridge_test.is_some()
+            || self.console_capture.is_some()
             || self.guide
             || self.accept
             || self.back
@@ -398,6 +405,10 @@ float4 ps(VSOut i) : SV_TARGET {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        system_audio::WM_AUDIO => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
+        value if value==WM_APP+31&&SESSION_TEST.with(std::cell::Cell::get)=>{
+            if w.0<100{PENDING.with(|p|p.borrow_mut().console_capture=Some(w.0 as u32));}LRESULT(0)
+        }
         WM_HOTKEY if w.0==DASHBOARD_HOTKEY as usize=>{
             use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
             let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);
@@ -806,6 +817,11 @@ unsafe fn run() -> windows::core::Result<()> {
     // Abrir direto nas configuracoes. Serve para quem so quer cadastrar uma
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
+    let mut open_home = false;
+    let mut open_quick = false;
+    let mut open_library = false;
+    let mut console_test = false;
+    let mut console_test_dir:Option<std::path::PathBuf>=None;
     let mut preview_size: Option<(i32, i32)> = None;
     let mut open_detail = false;
     let mut preview_game: Option<u32> = None;
@@ -851,6 +867,23 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--home" => open_home=true,
+            "--quick-menu" => open_quick=true,
+            "--library" => open_library=true,
+            "--console-test" => console_test=true,
+            "--console-test-dir" => console_test_dir=args.next().map(std::path::PathBuf::from),
+            "--audio-check" => {
+                let snapshot=system_audio::check_native()?;
+                println!("Core Audio: leitura, volume e mudo verificados sem mudar valores; saída={} volume={} mute={}",snapshot.device,snapshot.percent,snapshot.muted);
+                return Ok(());
+            }
+            "--audio-probe" => {
+                let audio=system_audio::Service::start(HWND::default(),false)?;
+                let start=Instant::now();
+                loop {if let Some(s)=audio.take(){println!("audio: device={} volume={} mute={} available={} {}",s.device,s.percent,s.muted,s.available,s.message);break;}
+                    if start.elapsed().as_secs()>5{eprintln!("audio: timeout");break;}std::thread::sleep(std::time::Duration::from_millis(10));}
+                return Ok(());
+            }
             "--notification-preview" => {},
             "--preview-xbox-session" => { args.next(); },
             "--notification-json" | "--session-test-first" | "--session-test-second" => { args.next(); },
@@ -1074,7 +1107,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    let (width, height) = preview_size.filter(|_| shot.is_some()).unwrap_or_else(||
+    let (width, height) = preview_size.filter(|_| shot.is_some()||console_test).unwrap_or_else(||
         (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
     println!("resolucao de renderizacao    {width} x {height} (pixels nativos)");
 
@@ -1655,8 +1688,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let installed = installed::scan_com(Some(&pasta_download));
     let installed_ms = input::ticks_to_ms(input::qpc() - installed_start);
 
-    let sample_library = sample_library && (shot.is_some() || scroll_seconds > 0);
-    let mut lib = if installed.is_empty() && sample_library {
+    let sample_library = sample_library && (shot.is_some() || scroll_seconds > 0 || idle_seconds > 0 || frame_limit.is_some());
+    let mut lib = if sample_library {
         library::placeholder(library_size)
     } else {
         let mut lib = library::Library::default();
@@ -1692,7 +1725,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* A distribuicao circular so vale para a lista de exemplo. Com jogos
      * instalados de verdade cada cartao tem a capa DELE, pelo endereco, e
      * distribuir em circulo poria a arte de um jogo no cartao de outro. */
-    let mut assign_placeholder_covers = installed.is_empty() && sample_library;
+    let mut assign_placeholder_covers = sample_library;
     /* A fila dos icones precisa de uma varredura. Comeca verdadeiro para a
      * primeira ficha aberta encontrar o que ja estiver em cache. */
     let mut icons_dirty = true;
@@ -1701,6 +1734,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut covers_dirty = true;
 
     let mut ui = UiState::default();
+    if open_home || (!open_library&&!sample_library&&scroll_seconds==0&&!repro_scroll&&header_focus.is_none()) {ui.screen=layout::Screen::Console;}
+    if open_quick {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);}
     ui.console_art = console_ready;
     ui.controller_art = controller_art_ready;
 
@@ -1712,7 +1747,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let preferences = settings::load();
     ui.controller_icons = preferences.controller_icons;
     ui.bridge_auto = preferences.bridge_auto;
-    if shot.is_some() { if let Some(preference) = preview_controller { ui.controller_icons = preference; } }
+    if shot.is_some()||console_test { if let Some(preference) = preview_controller { ui.controller_icons = preference; } }
     let mut sound = sound::Sound::new();
     match sound.as_mut() {
         Some(engine) => {
@@ -1722,6 +1757,7 @@ unsafe fn run() -> windows::core::Result<()> {
         None => ui.sound_on = false,
     }
     let mut order = lib.sorted_by_title();
+    console_layout::refresh_home(&mut ui,&lib,&order);
     let mut visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
 
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
@@ -1737,6 +1773,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let catalogue = sources::Catalogue::open();
     let sources = sources::Service::start();
     let sessions = game_session::Service::start();
+    let system_audio=system_audio::Service::start(hwnd,console_test).ok();
+    let (power_tx,power_rx)=std::sync::mpsc::channel::<Result<(),String>>();
+    let mut clock_changed=Instant::now()-std::time::Duration::from_secs(61);
     let bridge = ui_bridge::Service::start(preferences.bridge_auto);
     let mut last_game: Option<game_session::Game> = None;
     let diagnostic_args: Vec<_> = std::env::args().collect();
@@ -1745,7 +1784,7 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(target) = bridge_win::target(HWND(handle as *mut _)) { bridge.send(ui_bridge::Command::TestTarget(target)); }
     }
     let test_first = test_target("--session-test-first"); let test_second = test_target("--session-test-second");
-    SESSION_TEST.with(|flag| flag.set(test_first.is_some()||test_target("--bridge-window").is_some()));
+    SESSION_TEST.with(|flag| flag.set(console_test||test_first.is_some()||test_target("--bridge-window").is_some()));
     if let Some(target) = test_first {
         bridge.send(ui_bridge::Command::Watch{name:"Teste de sessão".into(),target:target.clone(),steam_id:0});
         sessions.send(game_session::Command::Launch(game_session::Game { name:"Teste de sessao 1".into(),target,..Default::default() }));
@@ -1789,7 +1828,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * DA SEGUNDA ABERTURA EM DIANTE NÃO HÁ REDE NENHUMA: o cache em disco
      * responde antes do primeiro pixel, e é por isso que a grade abre com a
      * arte inteira em vez de montá-la na frente da pessoa. */
-    if !installed.is_empty() {
+    if !sample_library && !installed.is_empty() {
         let art: Vec<String> = installed
             .iter()
             .map(|game| game.cover_url.clone())
@@ -1798,7 +1837,7 @@ unsafe fn run() -> windows::core::Result<()> {
         sources.send(sources::Command::Covers(art));
     }
 
-    sources.send(sources::Command::LoadCached);
+    if !sample_library { sources.send(sources::Command::LoadCached); }
     ui.sources_path = catalogue.list_path().to_string_lossy().to_string();
     if open_settings {
         ui.screen = layout::Screen::Settings;
@@ -1941,6 +1980,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut last_present = Instant::now();
     let mut msg = MSG::default();
     let mut running = true;
+    let console_test_dir=console_test_dir.filter(|_|console_test);
+    if let Some(dir)=&console_test_dir{let _=std::fs::create_dir_all(dir);}
+    let mut console_capture:Option<String>=None;
     let mut frame = 0u64;
     /* O primeiro quadro sempre desenha; dai em diante so quando algo muda.
      * Ver a nota no laco. */
@@ -1966,6 +2008,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut idle_wakeups = 0u64;
     let mut scroll_down = true;
 
+    println!("biblioteca de teste: {} títulos, sintética={}",lib.len(),sample_library);
     println!("vitrine — {width}x{height}, atlas em {atlas_ms:.1} ms");
     println!("setas navegam · enter abre · F2 busca · F5 conecta o Xbox · esc sai");
 
@@ -1992,6 +2035,23 @@ unsafe fn run() -> windows::core::Result<()> {
             continue;
         }
         settle_dashboard_focus(hwnd);
+        if let Some(snapshot)=system_audio.as_ref().and_then(|audio|audio.take()) {
+            if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
+            if ui.audio!=snapshot {ui.audio=snapshot;if ui.screen==layout::Screen::Console{dirty=true;}}
+        }
+        if clock_changed.elapsed().as_secs()>=1 && ui.screen==layout::Screen::Console && VISIVEL.with(std::cell::Cell::get) {
+            clock_changed=Instant::now();
+            let now=windows::Win32::System::SystemInformation::GetLocalTime();
+            // No formatting/allocation unless the displayed minute changes.
+            let minute=now.wHour as u32*60+now.wMinute as u32;
+            if CONSOLE_MINUTE.with(|last|last.replace(minute))!=minute {
+                ui.console_clock=format!("{:02}:{:02}",now.wHour,now.wMinute);dirty=true;
+            }
+        }
+        if let Ok(result)=power_rx.try_recv(){
+            ui.console.busy=false;ui.console.confirm_yes=false;
+            ui.console.message=match result {Ok(())=>"Pedido enviado ao Windows. Se um aplicativo cancelar, você pode tentar novamente.".into(),Err(e)=>e};dirty=true;
+        }
 
         while let Some(event) = sessions.poll() {
             dirty = true;
@@ -2009,6 +2069,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                     ui.running_target = game.target.clone(); ui.running_name = game.name.clone();
+                    console_layout::refresh_home(&mut ui,&lib,&order);
                     ui.status = format!("Em jogo: {} · PS / Xbox para continuar", game.name);
                     last_game = Some(game.clone());
                     active_game = Some(game);
@@ -2023,11 +2084,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     if active_game.as_ref().map(|g|&g.target)==last_game.as_ref().map(|g|&g.target){bridge.send(ui_bridge::Command::End);}
                     achievement_watch = None; active_game = None;
                     ui.running_target.clear(); ui.running_name.clear();
+                    console_layout::refresh_home(&mut ui,&lib,&order);
                     service.send(xbox::Command::PresenceStop);
                     focus_dashboard(hwnd);
-                    ui.status = "O jogo fechou".into(); ui.screen = layout::Screen::Library;
+                    ui.status = "O jogo fechou".into(); ui.screen = layout::Screen::Console;ui.console.open(console_model::Page::Home);
                 }
-                game_session::Event::Error(error) => { ui.status = error; focus_dashboard(hwnd); }
+                game_session::Event::Error(error) => { ui.console.busy=false;ui.console.message=error.clone();ui.status = error; focus_dashboard(hwnd); }
             }
         }
 
@@ -2216,6 +2278,7 @@ unsafe fn run() -> windows::core::Result<()> {
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
         let mut pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        if let (Some(id),Some(dir))=(pending.console_capture.take(),&console_test_dir){console_capture=Some(dir.join(format!("capture-{id}.bmp")).to_string_lossy().into_owned());eprintln!("console capture requested: {id} foreground={:?} visible={}",GetForegroundWindow(),VISIVEL.with(std::cell::Cell::get));}
 
         /* O controle entra no mesmo saco que o teclado. O instante que cada
          * evento carrega é guardado à parte: no fim do quadro ele vira a
@@ -2285,9 +2348,20 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         if (ui.screen==layout::Screen::UiBridge || bridge.fallback()) && pending.guide {
-            bridge.send(ui_bridge::Command::Dismiss); ui.screen=layout::Screen::Library;
+            bridge.send(ui_bridge::Command::Dismiss); ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);
             ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
             focus_dashboard(hwnd); pending.guide=false;
+        }
+        let mut console_action=console_model::Action::None;
+        if pending.guide {
+            if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick&&GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd&&!IsIconic(hwnd).as_bool() {
+                console_action=if active_game.is_some(){console_model::Action::Resume}else{console_model::Action::Previous};
+            } else {
+                ui.console_previous=ui.screen;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.keyboard=None;
+                if let Some(audio)=&system_audio{audio.send(system_audio::Command::Refresh);}
+                focus_dashboard(hwnd);
+            }
+            pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
         }
         if ui.screen==layout::Screen::UiBridge && ui.keyboard.is_none() {
             bridge_input(&pending,&mut ui,&bridge,&sessions,last_game.as_ref(),hwnd);
@@ -2299,6 +2373,61 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut download_action = None;
         let mut token_submit = None;
         let mut folder_submit = None;
+        if ui.screen==layout::Screen::Console {
+            if console_action==console_model::Action::None {
+                console_action=if pending.settings{console_model::Action::Settings}else{ui.console.step(console_model::Input{
+                    up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
+                },ui.home_count,active_game.is_some())};
+            }
+            if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
+            use console_model::Action;
+            match console_action {
+                Action::None=>{},
+                Action::Library|Action::Catalogue=>{
+                    ui.screen=layout::Screen::Library;ui.source_filter=if console_action==Action::Catalogue{3}else{0};ui.query.clear();ui.mode=library::Mode::All;
+                    ui.selected=0;ui.scroll=0.;ui.focus=Focus::Grid;
+                    visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
+                }
+                Action::Downloads=>{ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
+                Action::Settings|Action::Apps=>{
+                    ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;
+                    if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
+                    sources.send(sources::Command::LoadCached);
+                }
+                Action::Resume=>{if active_game.is_some(){sessions.send(game_session::Command::Resume);minimize_dashboard(hwnd);}}
+                Action::Previous=>{
+                    ui.screen=ui.console_previous;
+                    if ui.screen==layout::Screen::Console{ui.console.open(console_model::Page::Home);}
+                }
+                Action::Game(position)=>{
+                    if let Some(&game)=ui.home_games.get(position).filter(|&&i|(i as usize)<lib.len()){
+                        ui.query.clear();ui.mode=library::Mode::All;ui.source_filter=0;
+                        visible=lib.filtered(&order,&ui.query,ui.mode,None);
+                        if let Some(index)=visible.iter().position(|&i|i==game){
+                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.achievement_row=0;ui.achievements.clear();
+                            ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
+                        }
+                    }
+                }
+                Action::Volume(delta)=>if let Some(audio)=&system_audio{if !audio.send(system_audio::Command::Adjust(delta)){ui.console.message="Áudio ocupado. Tente novamente.".into();}},
+                Action::Mute=>if let Some(audio)=&system_audio{audio.send(system_audio::Command::Mute);},
+                Action::Power(action)=>{
+                    use console_model::PowerAction;
+                    if console_test&&action!=PowerAction::CloseGame {
+                        eprintln!("console power TEST ONLY: {:?}",action);ui.console.busy=false;ui.console.confirm_yes=false;ui.console.message="Teste: nenhuma alteração de energia foi executada.".into();
+                    } else {match action {
+                        PowerAction::CloseGame=>if active_game.is_some(){sessions.send(game_session::Command::Close);}else{ui.console.open(console_model::Page::Home);},
+                        PowerAction::Exit=>running=false,
+                        PowerAction::Shutdown|PowerAction::Restart=>{
+                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(action).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
+                        }
+                    }}
+                }
+            }
+            // One consumer per event. Enter on Home must never also launch a game
+            // or activate a Settings control after changing the screen.
+            pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
+        }
         let input_screen = ui.screen;
         let keyboard_was_open = ui.keyboard.is_some();
         apply_input(
@@ -2583,18 +2712,6 @@ unsafe fn run() -> windows::core::Result<()> {
                 sessions.send(game_session::Command::Launch(game_session::Game { name:"Teste de sessao 2".into(),target:target.clone(),..Default::default() }));
             }
         }
-        if pending.guide {
-            if SESSION_TEST.with(std::cell::Cell::get){eprintln!("session guide consumed: visible={} minimized={} active={}",VISIVEL.with(std::cell::Cell::get),IsIconic(hwnd).as_bool(),active_game.is_some());}
-            if GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd && !IsIconic(hwnd).as_bool() && active_game.is_some() {
-                sessions.send(game_session::Command::Resume);
-                minimize_dashboard(hwnd);
-            } else {
-                focus_dashboard(hwnd);
-                ui.screen = layout::Screen::Library;
-                ui.keyboard = None;
-                if let Some(game) = active_game.as_ref() { ui.status = format!("Em jogo: {} · PS / Xbox para continuar", game.name); }
-            }
-        }
 
         /* O SOM SAI DAQUI, DEPOIS DE A ENTRADA JÁ TER SIDO TRATADA.
          *
@@ -2817,6 +2934,11 @@ unsafe fn run() -> windows::core::Result<()> {
                      * gravada só na saída limpa se perde justamente no caso em
                      * que ela mais importa. */
                     (layout::SettingsSection::Som, _) => {
+                        if acao==1 {
+                            ui.console_previous=layout::Screen::Settings;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.console.selected=2;
+                            if let Some(audio)=&system_audio{audio.send(system_audio::Command::Refresh);}
+                            continue;
+                        }
                         if let Some(engine) = sound.as_mut() {
                             engine.set_enabled(!engine.enabled());
                             ui.sound_on = engine.enabled();
@@ -2884,7 +3006,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * Os títulos de catálogo NÃO substituem os instalados: entram ao lado,
          * com fonte própria, e a aba de fonte separa os dois. Misturá-los sem
          * distinção faria "sua biblioteca" mentir. */
-        if let Some(snapshot) = sources.poll(&mut sources_version) {
+        if let Some(snapshot) = sources.poll(&mut sources_version).filter(|_|!sample_library) {
             icons_dirty = true;
             ui.catalogue_status = snapshot.status.clone();
             ui.catalogue_working = snapshot.working;
@@ -2951,6 +3073,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 cover_array.scan(&cover_cache);
 
                 order = lib.sorted_by_title();
+                console_layout::refresh_home(&mut ui,&lib,&order);
                 visible = lib.filtered(
                     &order,
                     &ui.query,
@@ -2967,7 +3090,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * bandeira existe para conferir a TELA, e a fila real desta máquina
          * (normalmente vazia) apagaria justamente o que se quer olhar. O resto
          * do bloco continua rodando, porque nada dele depende das linhas. */
-        if let Some(snapshot) = downloads.poll(&mut downloads_version).filter(|_| fila_falsa == 0) {
+        if let Some(snapshot) = downloads.poll(&mut downloads_version).filter(|_| fila_falsa == 0 && !sample_library) {
             ui.downloads = snapshot
                 .linhas
                 .iter()
@@ -3051,10 +3174,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     engine.play(sound::Cue::Launch);
                 }
             }
+            if prontos_vistos!=snapshot.prontos.len(){console_layout::refresh_home(&mut ui,&lib,&order);}
             prontos_vistos = snapshot.prontos.len();
         }
 
-        if let Some(snapshot) = service.poll(&mut xbox_version) {
+        if let Some(snapshot) = service.poll(&mut xbox_version).filter(|_|!sample_library) {
             let same_account = ui.xbox_xuid == snapshot.xuid;
             ui.xbox_xuid = snapshot.xuid.clone();
             ui.gamertag = snapshot.gamertag.clone();
@@ -3120,6 +3244,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 xbox::merge_library(&mut lib, &snapshot.games, same_account);
                 covers_dirty = true;
                 order = lib.sorted_by_title();
+                console_layout::refresh_home(&mut ui,&lib,&order);
                 visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
                 let locate = |key| visible.iter().position(|&i|Some((lib.source[i as usize],lib.title_id[i as usize])) == key);
                 ui.selected = locate(selected).unwrap_or(0);
@@ -3269,7 +3394,7 @@ unsafe fn run() -> windows::core::Result<()> {
         /* Captura: copiar o alvo TEM que acontecer nesta mesma lista, antes da
          * apresentação. Depois do `Present` com `FLIP_DISCARD` o conteúdo do
          * buffer é indefinido por contrato, e a imagem sairia lixo. */
-        let capturing = shot.is_some() && frame + 1 == frame_limit.unwrap_or(u64::MAX);
+        let capturing = console_capture.is_some() || (shot.is_some() && frame + 1 == frame_limit.unwrap_or(u64::MAX));
         if capturing {
             cmd_list.ResourceBarrier(&[barrier(
                 &targets[index],
@@ -3406,6 +3531,18 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         frame += 1;
+        if let Some(path)=console_capture.take(){
+            let mut mapped=std::ptr::null_mut();readback.Map(0,None,Some(&mut mapped))?;
+            let pixels=std::slice::from_raw_parts(mapped as *const u8,shot_pitch*height as usize);
+            let result=write_bmp(&path,pixels,width as usize,height as usize,shot_pitch);
+            readback.Unmap(0,None);if let Err(e)=result{eprintln!("console capture: {e}");}
+        }
+        if let Some(dir)=&console_test_dir {
+            let state=serde_json::json!({"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
+                "confirm_yes":ui.console.confirm_yes,"busy":ui.console.busy,"message":ui.console.message,"volume":ui.audio.percent,"mute":ui.audio.muted,"source":ui.source_filter,
+                "settings_section":ui.settings_section,"settings_action":ui.settings_action,"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
+            if std::fs::write(dir.join("state.tmp"),state.to_string()).is_ok(){let _=std::fs::rename(dir.join("state.tmp"),dir.join("state.json"));}
+        }
         // O quadro foi desenhado; so um evento novo justifica o proximo.
         dirty = false;
         if idle_seconds > 0 && wall_at_first_frame.elapsed().as_secs() >= idle_seconds {
@@ -3418,6 +3555,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
     }
 
+    println!("biblioteca final: {} títulos, {} visíveis",lib.len(),visible.len());
     if let Some(path) = shot.as_ref() {
         // A cópia já terminou: o laço espera a barreira de sincronia depois de
         // cada apresentação, inclusive a do quadro capturado.
@@ -3673,7 +3811,7 @@ fn apply_input(
         return;
     }
 
-    if ui.screen==layout::Screen::UiBridge {return;}
+    if matches!(ui.screen,layout::Screen::UiBridge|layout::Screen::Console) {return;}
     if pending.toggle_search && ui.screen == layout::Screen::Library {
         /* `Y` ABRE O TECLADO, e não só o foco no campo. Focar um campo de texto
          * sem teclado é o que existia antes, e com um controle na mão isso é um
@@ -3706,6 +3844,7 @@ fn apply_input(
             // B volta ao conteúdo. Sair do dashboard não pode ser um
             // segundo B acidental depois de fechar a ficha de um jogo.
             ui.focus = Focus::Grid;
+            ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);
         }
         return;
     }

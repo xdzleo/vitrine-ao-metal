@@ -104,14 +104,15 @@ atalhos, registro, instalação, atualização e remoção sob uma identidade se
 
 Rust 1.98, release AVX2 + fat LTO, sem PGO; RTX 5090 / Ryzen 9800X3D,
 2560×1440 a 359 Hz. Comparação do mesmo dashboard 1.6.0 sem/com supervisor,
-em ordem ABBA, 8 segundos por rodada, 5.000 jogos sintéticos e perfil isolado:
+em ordem ABBA, 8 segundos por rodada e perfil isolado. Correção em 1.7.0:
+a bancada manteve 51 jogos instalados; o rótulo anterior de 5.000 estava errado:
 
 | Medida | Direto | Supervisionado |
 |---|---|---|
 | Trabalho por quadro, medianas das duas rodadas | 0,186 / 0,191 ms | 0,190 / 0,189 ms |
 | P95 de trabalho por quadro | 0,242 / 0,246 ms | 0,242 / 0,241 ms |
 | Intervalo mediano entre apresentações | 2,773 / 2,774 ms | 2,774 / 2,775 ms |
-| CPU do dashboard em repouso, 547 jogos, 10 s | 0,47% de um núcleo | 0,31% de um núcleo |
+| CPU do dashboard em repouso, 51 jogos, 10 s | 0,47% de um núcleo | 0,31% de um núcleo |
 | CPU do dashboard rolando | 14,06–15,03% de um núcleo | 12,30–19,13% de um núcleo |
 
 A variação entre rodadas não permite afirmar ganho de desempenho. O novo supervisor
@@ -138,3 +139,5 @@ superfícies 4K/720p. Reproduzir a comparação: `python scripts/recovery-bench.
 - [Vida útil do singleton GameInput](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/functions/gameinputcreate)
 - [DX12 WARP](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/directx-warp)
 - [Shell Launcher e edições suportadas](https://learn.microsoft.com/en-us/windows/configuration/shell-launcher/)
+
+Correção do seletor de carga e medições por quantidade efetiva: [CONSOLE-MENU.md](CONSOLE-MENU.md).

@@ -1,0 +1,365 @@
+//! Controller-only console navigation. No Win32 calls, I/O or rendering here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Page {
+    #[default]
+    Home,
+    Quick,
+    Power,
+    Confirm(PowerAction),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerAction {
+    Shutdown,
+    Restart,
+    Exit,
+    CloseGame,
+}
+impl PowerAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shutdown => "Desligar console",
+            Self::Restart => "Reiniciar console",
+            Self::Exit => "Encerrar Vitrine",
+            Self::CloseGame => "Fechar jogo",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Library,
+    Catalogue,
+    Downloads,
+    Settings,
+    Apps,
+    Resume,
+    Game(usize),
+    Volume(i8),
+    Mute,
+    Power(PowerAction),
+    Previous,
+}
+#[derive(Default, Clone, Copy)]
+pub struct Input {
+    pub up: u32,
+    pub down: u32,
+    pub left: u32,
+    pub right: u32,
+    pub accept: bool,
+    pub back: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub page: Page,
+    pub row: usize,
+    pub selected: usize,
+    pub confirm_yes: bool,
+    pub busy: bool,
+    pub message: String,
+}
+impl State {
+    pub fn open(&mut self, page: Page) {
+        self.page = page;
+        self.row = 0;
+        self.selected = 0;
+        self.confirm_yes = false;
+        self.busy = false;
+        self.message.clear();
+    }
+    pub fn step(&mut self, input: Input, games: usize, playing: bool) -> Action {
+        use Action::*;
+        if self.busy {
+            return None;
+        }
+        if input.back {
+            match self.page {
+                Page::Home => return None,
+                Page::Quick => return if playing { Resume } else { Previous },
+                Page::Power => self.open(Page::Quick),
+                Page::Confirm(action) => self.open(if action == PowerAction::CloseGame {
+                    Page::Quick
+                } else {
+                    Page::Power
+                }),
+            }
+            return None;
+        }
+        match self.page {
+            Page::Home => {
+                let previous = self.row;
+                self.row = (self.row.saturating_add(input.down as usize))
+                    .min(if games > 0 { 2 } else { 1 })
+                    .saturating_sub(input.up as usize);
+                if self.row != previous {
+                    self.selected = 0;
+                }
+                let count = match self.row {
+                    0 => 6,
+                    1 => 1,
+                    _ => games,
+                };
+                self.selected = (self.selected.saturating_add(input.right as usize))
+                    .min(count.saturating_sub(1))
+                    .saturating_sub(input.left as usize);
+                if input.accept && self.row == 0 && self.selected == 5 {
+                    self.open(Page::Power);
+                    return None;
+                }
+                if input.accept {
+                    return match self.row {
+                        0 => [Library, Catalogue, Downloads, Apps, Settings, None][self.selected],
+                        1 => {
+                            if playing {
+                                Resume
+                            } else if games > 0 {
+                                Game(0)
+                            } else {
+                                Library
+                            }
+                        }
+                        _ => Game(self.selected),
+                    };
+                }
+            }
+            Page::Quick => {
+                self.selected = (self.selected.saturating_add(input.down as usize))
+                    .min(6)
+                    .saturating_sub(input.up as usize);
+                if self.selected == 2 {
+                    let delta = (input.right.min(20) as i32 - input.left.min(20) as i32) * 5;
+                    if delta != 0 {
+                        return Volume(delta.clamp(-100, 100) as i8);
+                    }
+                }
+                if input.accept {
+                    match self.selected {
+                        0 => return if playing { Resume } else { None },
+                        1 => self.open(Page::Home),
+                        2 | 3 => return Mute,
+                        4 => return Settings,
+                        5 => {
+                            if playing {
+                                self.open(Page::Confirm(PowerAction::CloseGame));
+                            }
+                        }
+                        _ => self.open(Page::Power),
+                    }
+                }
+            }
+            Page::Power => {
+                self.selected = (self.selected.saturating_add(input.down as usize))
+                    .min(2)
+                    .saturating_sub(input.up as usize);
+                if input.accept {
+                    self.open(Page::Confirm(
+                        [
+                            PowerAction::Shutdown,
+                            PowerAction::Restart,
+                            PowerAction::Exit,
+                        ][self.selected],
+                    ));
+                }
+            }
+            Page::Confirm(action) => {
+                if input.left > 0 {
+                    self.confirm_yes = false;
+                }
+                if input.right > 0 {
+                    self.confirm_yes = true;
+                }
+                if input.accept {
+                    if self.confirm_yes {
+                        self.busy = true;
+                        return Power(action);
+                    } else {
+                        self.open(if action == PowerAction::CloseGame {
+                            Page::Quick
+                        } else {
+                            Page::Power
+                        });
+                    }
+                }
+            }
+        }
+        if self.page == Page::Home && self.row == 0 && self.selected == 5 && input.accept {
+            self.open(Page::Power);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn power_needs_separate_explicit_confirmation_and_dispatches_once() {
+        let mut s = State::default();
+        s.open(Page::Power);
+        assert_eq!(
+            s.step(
+                Input {
+                    accept: true,
+                    ..Default::default()
+                },
+                0,
+                false
+            ),
+            Action::None
+        );
+        assert_eq!(s.page, Page::Confirm(PowerAction::Shutdown));
+        assert!(!s.confirm_yes);
+        s.step(
+            Input {
+                accept: true,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        assert_eq!(s.page, Page::Power);
+        s.step(
+            Input {
+                accept: true,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        assert_eq!(
+            s.step(
+                Input {
+                    right: 1,
+                    accept: true,
+                    ..Default::default()
+                },
+                0,
+                false
+            ),
+            Action::Power(PowerAction::Shutdown)
+        );
+        assert_eq!(
+            s.step(
+                Input {
+                    accept: true,
+                    ..Default::default()
+                },
+                0,
+                false
+            ),
+            Action::None
+        );
+    }
+    #[test]
+    fn guide_menu_back_resumes_only_an_active_game() {
+        let mut s = State::default();
+        s.open(Page::Quick);
+        assert_eq!(
+            s.step(
+                Input {
+                    back: true,
+                    ..Default::default()
+                },
+                0,
+                true
+            ),
+            Action::Resume
+        );
+        assert_eq!(
+            s.step(
+                Input {
+                    back: true,
+                    ..Default::default()
+                },
+                0,
+                false
+            ),
+            Action::Previous
+        );
+        assert_eq!(
+            s.step(
+                Input {
+                    accept: true,
+                    ..Default::default()
+                },
+                0,
+                false
+            ),
+            Action::None
+        );
+    }
+    #[test]
+    fn empty_home_and_navigation_stay_in_bounds() {
+        let mut s = State::default();
+        s.step(
+            Input {
+                down: 100,
+                right: 100,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        assert_eq!((s.row, s.selected), (1, 0));
+        assert_eq!(
+            s.step(
+                Input {
+                    accept: true,
+                    ..Default::default()
+                },
+                0,
+                false
+            ),
+            Action::Library
+        );
+        s.open(Page::Home);
+        s.step(
+            Input {
+                down: 2,
+                right: 100,
+                ..Default::default()
+            },
+            6,
+            false,
+        );
+        assert_eq!(s.selected, 5);
+        assert_eq!(
+            s.step(
+                Input {
+                    accept: true,
+                    ..Default::default()
+                },
+                6,
+                false
+            ),
+            Action::Game(5)
+        );
+    }
+    #[test]
+    fn volume_is_an_explicit_bounded_command() {
+        let mut s = State::default();
+        s.open(Page::Quick);
+        s.selected = 2;
+        assert_eq!(
+            s.step(
+                Input {
+                    right: 1,
+                    ..Default::default()
+                },
+                0,
+                false
+            ),
+            Action::Volume(5)
+        );
+        assert_eq!(
+            s.step(
+                Input {
+                    left: 100,
+                    ..Default::default()
+                },
+                0,
+                false
+            ),
+            Action::Volume(-100)
+        );
+    }
+}

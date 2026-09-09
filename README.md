@@ -1,18 +1,30 @@
 # Vitrine
 
-Um menu de console para PC. Sofá, televisão, um controle na mão e mais nada —
-sem teclado e sem mouse em nenhum momento.
+Um menu de console para PC, pensado para sofá, televisão e controle como
+interface principal. O roadmap inclui os recursos de sistema ainda pendentes.
 
-A aparência é a do [Omakade](https://github.com/btsouth/omakade) — grade de
+A biblioteca é inspirada no [Omakade](https://github.com/btsouth/omakade) — grade de
 capas, cabeçalho com abas e busca, cartão com pílula de estado e barra de
 progresso. Os jogos instalados vêm do disco, a conta e as conquistas vêm do
 Xbox, e o catálogo vem de fontes no formato do Hydra. Entre o estado e o pixel
 não há navegador, motor de jogo nem camada de interface de propósito geral:
 Win32 e DirectX 12, uma chamada de desenho por quadro.
 
+## Home e menu rápido
+
+A abertura normal entra na Home. PS/Xbox abre o menu rápido com o jogo atual,
+retomar, Home, volume, mudo, configurações, fechar jogo e energia. Desligar,
+reiniciar e fechar pedem confirmação. Configurações → Som também abre o volume.
+Detalhes e limites: [menu do console](docs/CONSOLE-MENU.md).
+
 ## Números
 
-Medidos, não estimados — RTX 5090, Ryzen 9800X3D, 2560x1440, 359 Hz:
+A validação atual, sem PGO, está em [Home e menu rápido](docs/CONSOLE-MENU.md):
+5.000 entradas sintéticas, 0,172 ms de mediana de processamento por quadro;
+repouso da Home em 0,47% de um núcleo. São medidas desta máquina, não garantias
+para outros PCs nem latência física de entrada até o display.
+
+Registros históricos abaixo, medidos, não estimados — RTX 5090, Ryzen 9800X3D, 2560x1440, 359 Hz:
 
     CPU por quadro              mediana 0.129 ms
     chamadas de desenho/quadro  1
@@ -40,7 +52,7 @@ As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build 
 copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
 três vezes mais lenta.
 
-Para instalar, execute **`Vitrine-1.6.0-Setup.exe`**. Ele instala em
+Para instalar, execute **`Vitrine-1.7.0-Setup.exe`**. Ele instala em
 `C:\Program Files\Vitrine`, cria os atalhos e registra a Vitrine e o
 desinstalador no Windows. Inclui as DLLs, o auxiliar Steam, as artes e o
 runtime Visual C++ quando necessário. A versão instalada abre sem terminal.
@@ -50,7 +62,7 @@ Detalhes: [instalação](docs/INSTALACAO.md) e [guia](docs/GUIA.html).
 O build comum usa as otimizações de release; `scripts/pgo.sh` adiciona PGO.
 
 A janela usa a resolução ativa do monitor, incluindo 3840×2160 nativo. As
-resoluções de `--ui-size` são apenas para capturas de diagnóstico.
+resoluções de `--ui-size` são apenas para capturas e testes de diagnóstico.
 
 ## Recuperação
 
@@ -62,7 +74,8 @@ Detalhes e limites: [recuperação](docs/RECUPERACAO.md).
 
 ## O controle
 
-Tudo se faz com ele. Nada aqui exige teclado.
+A navegação da Vitrine é feita pelo controle. A compatibilidade de launchers
+externos depende do assistente e do aplicativo.
 
     A          abre o jogo / confirma
     B          volta
@@ -71,6 +84,7 @@ Tudo se faz com ele. Nada aqui exige teclado.
     LB / RB    troca de fonte  (nas configuracoes: liga e desliga o som)
     LT / RT    troca de filtro: tudo, favoritos, recentes
     MENU       abre as configuracoes
+    PS / Xbox  menu rápido; novamente retoma o jogo ativo
 
 Nas configuracoes: cima/baixo troca de secao, esquerda/direita escolhe a acao.
 Na fila de downloads: A pausa e retoma, X cancela, LB/RB troca a pasta.
