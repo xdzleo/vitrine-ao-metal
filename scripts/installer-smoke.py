@@ -7,7 +7,7 @@ from pathlib import Path
 import argparse, ctypes, hashlib, json, os, struct, subprocess, time, winreg
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT/'artifacts/installer-smoke'
+OUT = ROOT/'artifacts/installer-smoke'/str(time.time_ns())
 APP = Path(os.environ['ProgramFiles'])/'Vitrine Installer Test'
 KEY = r'Software\VitrineInstallerTest'
 ARP = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\Vitrine.InstallerTest_is1'
@@ -103,6 +103,6 @@ def main():
         report['uninstall_removes_shortcuts'] = not (Path(os.environ['PUBLIC'])/'Desktop/Vitrine Installer Test.lnk').exists()
         (OUT/'result.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     assert all(report.values()), report
-    print(json.dumps(report,indent=2))
+    print(json.dumps({'output':str(OUT),'checks':report},indent=2))
 
 if __name__ == '__main__': main()
