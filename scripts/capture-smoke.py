@@ -6,6 +6,7 @@ and all cleanup is restricted to child processes started by this test.
 from pathlib import Path
 import ctypes as C, ctypes.wintypes as W, json, subprocess, time, os
 ROOT=Path(__file__).resolve().parents[1]
+BIN=Path(os.environ.get('VITRINE_TEST_BIN',str(ROOT/'target/debug')))
 OUT=ROOT/'artifacts/capture-smoke'/str(time.time_ns());OUT.mkdir(parents=True,exist_ok=True)
 USER=C.WinDLL('user32',use_last_error=True)
 USER.GetForegroundWindow.restype=W.HWND
@@ -56,7 +57,7 @@ second.write_bytes(first.read_bytes())
 from PIL import Image
 log=(OUT/'vitrine.log').open('w',encoding='utf-8')
 env=dict(os.environ,LOCALAPPDATA=str(OUT/'profile'),VITRINE_CAPTURE_TEST_DIR=str(OUT/'captures'))
-app=subprocess.Popen([str(ROOT/'target/debug/vitrine.exe'),'--session-test-first',str(first),'--session-test-second',str(second),'--console-test','--console-test-dir',str(OUT),'--ui-size','3840x2160'],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,creationflags=0x08000000)
+app=subprocess.Popen([str(BIN/'vitrine.exe'),'--session-test-first',str(first),'--session-test-second',str(second),'--console-test','--console-test-dir',str(OUT),'--ui-size','3840x2160'],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,creationflags=0x08000000)
 def state():
     try:return json.loads((OUT/'state.json').read_text(encoding='utf-8'))
     except (OSError,json.JSONDecodeError):return {}
@@ -99,11 +100,11 @@ try:
     check(capture_recording=False)
     assert "Vídeo salvo" in state().get("capture_message",""),state()
     movie=next((OUT/'captures').glob('*.mkv'))
-    data=json.loads(subprocess.check_output([str(ROOT/'runtime/media/ffprobe.exe'),'-v','error','-show_streams','-show_format','-of','json',str(movie)],creationflags=0x08000000))
+    data=json.loads(subprocess.check_output([str(BIN/'media/ffprobe.exe'),'-v','error','-show_streams','-show_format','-of','json',str(movie)],creationflags=0x08000000))
     assert float(data['format']['duration'])>1 and data['streams'][0]['codec_type']=='video',data
     audio=[stream for stream in data['streams'] if stream['codec_type']=='audio'];assert audio,data
     import array,math
-    pcm=subprocess.check_output([str(ROOT/'runtime/media/ffmpeg.exe'),'-v','error','-i',str(movie),'-map','0:a:0','-f','s16le','-ac','1','pipe:1'],creationflags=0x08000000)
+    pcm=subprocess.check_output([str(BIN/'media/ffmpeg.exe'),'-v','error','-i',str(movie),'-map','0:a:0','-f','s16le','-ac','1','pipe:1'],creationflags=0x08000000)
     samples=array.array('h',pcm);rms=math.sqrt(sum(x*x for x in samples)/max(1,len(samples)));assert rms>10, rms
     report['game_audio_rms']=rms
     report['video_duration_seconds']=float(data['format']['duration']);report['codec']=data['streams'][0]['codec_name']

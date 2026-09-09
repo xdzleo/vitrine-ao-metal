@@ -5,6 +5,7 @@ from pathlib import Path
 import ctypes as C,ctypes.wintypes as W,subprocess,os,time,json,argparse
 from PIL import Image
 ROOT=Path(__file__).resolve().parents[1]
+BIN=Path(os.environ.get('VITRINE_TEST_BIN',str(ROOT/'target/debug')))
 U=C.WinDLL('user32',use_last_error=True);U.PostMessageW.argtypes=[W.HWND,W.UINT,W.WPARAM,W.LPARAM]
 U.GetWindowThreadProcessId.argtypes=[W.HWND,C.POINTER(W.DWORD)];U.GetWindowTextW.argtypes=[W.HWND,W.LPWSTR,C.c_int]
 CALL=C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM);U.EnumWindows.argtypes=[CALL,W.LPARAM]
@@ -25,7 +26,7 @@ def window(pid):
 parser=argparse.ArgumentParser();parser.add_argument('--size',default='3840x2160');a=parser.parse_args()
 out=ROOT/'artifacts/system-panel'/str(time.time_ns());out.mkdir(parents=True)
 log=(out/'app.log').open('w',encoding='utf-8')
-app=subprocess.Popen([str(ROOT/'target/debug/vitrine.exe'),'--system-panel','0','--console-test','--console-test-dir',str(out),'--ui-size',a.size],cwd=ROOT,
+app=subprocess.Popen([str(BIN/'vitrine.exe'),'--system-panel','0','--console-test','--console-test-dir',str(out),'--ui-size',a.size],cwd=ROOT,
     env=dict(os.environ,LOCALAPPDATA=str(out/'profile')),stdout=log,stderr=subprocess.STDOUT,creationflags=0x08000000)
 def state():
     try:return json.loads((out/'state.json').read_text(encoding='utf-8'))
