@@ -47,3 +47,11 @@ O Windows mantém UAC, tela de segurança e janelas de privilégios superiores. 
 DirectStorage/DX12/BC7 permanecem no caminho nativo existente. O scanner de ROMs não busca automaticamente capas específicas das plataformas nem instala BIOS/firmware. Consulte DOWNLOADS-CLASSICOS.md.
 
 O runtime de torrent fica em `media/aria2c.exe`, prefixo já permitido pelo atualizador e supervisor 1.8.0. O ZIP completo é conferido pelo próprio stage/verificador, sem ativar uma versão no perfil real.
+
+## Publicação e próxima continuação
+
+1.8.2 publicada no repositório privado: https://github.com/xdzleo/vitrine-ao-metal/releases/tag/v1.8.2 . Tag aponta para d9a2ab03ca9068bea9c8841560ef94370ef2c7f3; commits 430378d e d9a2ab0 enviados. Setup, Dashboard, checksums e VALIDATION.json tiveram SHA256 confirmado pelo GitHub. Não sobrescrever essa release.
+
+- [ ] Próximo trabalho independente: capas reais dos jogos Clássicos instalados. Hoje o scanner fornece o jogo/target, mas não resolve a arte. Pesquisar a implementação XboxUnity e metadados locais do Hydra de referência, resolver por identificação confiável e usar o cache BC7/DirectStorage existente. Não importar jogos apenas possuídos na conta, inventar capas ou associar silenciosamente a remasterizações de outra plataforma. Inspecionar o resultado oculto em 4K.
+
+Continuar esse trabalho sozinho pelo heartbeat já existente. Não repetir benchmarks aprovados sem mudança relevante. Não repetir chamadas com a chave RD recusada; aguardar credencial alterada nas configurações. Não executar testes físicos enquanto continua valendo a instrução de não mostrar janelas. Quando só restarem validações dependentes do usuário, pausar a continuação e informar claramente, evitando consumo de limite sem trabalho útil.
