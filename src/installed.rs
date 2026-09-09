@@ -48,6 +48,7 @@ pub enum Store {
     Steam,
     /// O que a própria Vitrine baixou. Ver `vitrine_games`.
     Vitrine,
+    Classics,
 }
 
 /* ------------------------------------------------------------------ */
@@ -410,6 +411,7 @@ pub fn is_playable_local_target(target: &str) -> bool {
 /// A varredura, com a pasta de downloads da Vitrine quando ela é conhecida.
 pub fn scan_com(pasta_vitrine: Option<&std::path::Path>) -> Vec<Game> {
     let mut out = steam_games();
+    out.extend(crate::emulators::cached());
     if let Some(pasta) = pasta_vitrine {
         out.extend(vitrine_games(pasta));
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));

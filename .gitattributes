@@ -7,3 +7,6 @@ runtime_src/DirectStorage-LICENSE.txt -text -diff
 vendor/gameinput/GameInput.h -text
 vendor/gameinput/LICENSE.txt -text -diff
 vendor/gameinput/GameInput.lib binary
+
+# Preserve upstream hashes on Windows checkouts.
+/vendor/aria2/** -text

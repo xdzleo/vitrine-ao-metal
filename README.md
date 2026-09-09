@@ -181,3 +181,7 @@ O assistente manual mantém UI Automation isolada e teclado na tela.
 
 Sistema, sessão, captura e configurações nativas: [SISTEMA-CONSOLE.md](docs/SISTEMA-CONSOLE.md).
 Atualização do painel e reversão de versão: [ATUALIZACOES.md](docs/ATUALIZACOES.md).
+
+## Downloads e Clássicos (1.8.2)
+
+Torrent interno, Real-Debrid com chave protegida pelo Windows e configuração de emuladores pelo controle. Veja [Downloads e Clássicos](docs/DOWNLOADS-CLASSICOS.md) para uso, formatos, fontes verificadas e limites reais dos testes.

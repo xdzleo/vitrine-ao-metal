@@ -33,7 +33,7 @@ def main():
     if dirty and not args.allow_dirty:
         raise SystemExit('Commit the validated source before building a release installer.')
     version = tomllib.loads((ROOT/'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
-    out = args.output_dir or ROOT/'artifacts/releases'/version
+    out = (args.output_dir or ROOT/'artifacts/releases'/version).resolve()
     out.mkdir(parents=True, exist_ok=True)
     stage = out/('payload-test' if args.smoke_test else 'payload')
     # Refuse stale staging files instead of silently shipping them.
@@ -55,6 +55,16 @@ def main():
     for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'dstorage.dll', 'dstoragecore.dll']:
         add(ROOT/'target/release'/name, name)
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
+    torrent=json.loads((ROOT/'vendor/aria2/provenance.json').read_text())
+    for name,expected in torrent['files'].items():
+        path=ROOT/'target/release'/name if name=='aria2c.exe' else ROOT/'vendor/aria2'/name
+        data=path.read_bytes()
+        if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified torrent runtime: '+name)
+        payload[name if name=='aria2c.exe' else 'licenses/aria2/'+name]=data
+    source=ROOT/'vendor/aria2/aria2-1.37.0.tar.xz'
+    if hashlib.sha256(source.read_bytes()).hexdigest()!=torrent['source_sha256']: raise SystemExit('Unverified torrent source archive')
+    for name in ['aria2-1.37.0.tar.xz','provenance.json','NOTICES.md']:
+        add(ROOT/'vendor/aria2'/name,'licenses/aria2/'+name)
     media=json.loads((ROOT/'vendor/media/provenance.json').read_text())
     for name,expected in media['files'].items():
         data=(ROOT/'target/release/media'/name).read_bytes()
@@ -87,6 +97,8 @@ def main():
     add(ROOT/'docs/CONSOLE-MENU.md', 'docs/CONSOLE-MENU.md')
     add(ROOT/'docs/ASSISTENTE.md', 'docs/ASSISTENTE.md')
     add(ROOT/'docs/TESTES.md', 'docs/TESTES.md')
+    add(ROOT/'docs/DOWNLOADS-CLASSICOS.md', 'docs/DOWNLOADS-CLASSICOS.md')
+    add(ROOT/'docs/PENDENCIAS-CONSOLE.md', 'docs/PENDENCIAS-CONSOLE.md')
     add(ROOT/'docs/HYPER-CONSOLE.md', 'docs/HYPER-CONSOLE.md')
     add(ROOT/'docs/SISTEMA-CONSOLE.md', 'docs/SISTEMA-CONSOLE.md')
     add(ROOT/'docs/ATUALIZACOES.md','docs/ATUALIZACOES.md')

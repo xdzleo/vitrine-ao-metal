@@ -1,0 +1,47 @@
+# Console: implementação e evidências — 1.8.2
+
+Trabalho individual em 09/09/2026. Nenhum agente adicional. Testes exclusivamente ocultos, sem controle físico, jogos reais ou troca do desktop do usuário. Base publicada: 1.8.1, commit b1a3e2a. Releases anteriores preservados.
+
+## Implementado e verificado no escopo de teste
+
+- [x] Retomar resolve a janela principal e confirma a ativação na thread da UI antes de ceder a tela; tentativas possuem prazo e identidade HWND/PID/criação.
+- [x] Dashboard residente atrás do jogo, proteção de minimizar/fechar acidental e B repetido; saída explícita nas configurações com confirmação.
+- [x] Instrumentação Guide: decisão, confirmação de foco quando disponível e submissão DX12. Teste oculto em 4K, sem afirmar input-to-photon.
+- [x] Encerramento sinalizado do processo, sem aguardar o debounce de três segundos quando os processos de jogo realmente morreram.
+- [x] Avisos próprios expiram em 15 segundos. Fechamento solicitado para diálogos reconhecidos do jogo; não afeta aplicativos alheios, UAC ou um novo assistente aberto depois daquele erro.
+- [x] Real-Debrid: API key por controle, /user, OAuth, hoster, PUT de metadados .torrent, proteção DPAPI e interrupção após 401.
+- [x] Torrent interno com aria2 oficial isolado: fila, progresso, pausa, retomada, SHA256, arquivos de controle persistentes e sem terminal.
+- [x] Sete fontes testadas ao vivo e pelo leitor Rust real. Não foram baixados jogos comerciais.
+- [x] Emuladores e Clássicos: perfis equivalentes aos usados na referência Hydra local, navegador por controle, cadastro/remoção de pastas, scanner de arquivos instalados e execução rastreada.
+- [x] Suíte: 227 testes do aplicativo, 5 do helper e 29 do supervisor — 261 aprovados. Quatro integrações ficam ignoradas por padrão; três foram executadas separadamente abaixo. A quarta abre janelas e não foi rodada neste trabalho.
+- [x] Renderização oculta: Home, biblioteca, configurações, 5.000 entradas e navegador de Clássicos em 3840×2160; teclados de chave/API e fontes, confirmação de saída e B repetido exercitados.
+- [ ] Instalador final: testar instalação, atualização, execução oculta e desinstalação sob identidade de teste; publicar nova versão após validar.
+
+## Evidências reproduzíveis
+
+- `scripts/torrent-local-smoke.py`: peers locais reais, magnet e URL .torrent, payload sintético de 2 MiB, pausa/retomada imediata. SHA256: `91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938`. Resultado `artifacts/torrent-smoke/1788941786864306900`.
+- `debrid::tests::local_protocol_auth_hoster_torrent_and_stop_on_401`: servidor HTTP local verifica métodos, formulário, corpo binário, ausência da credencial no host dos metadados e silêncio depois do 401. Corrigido no próprio teste o socket aceito que herdava modo não bloqueante no Windows.
+- `scripts/emulator-background-smoke.py`: cinco executáveis sintéticos ocultos, argumentos preservados, término confirmado e recusa de arquivo fora das pastas. `artifacts/emulator-smoke/1788941189938775200`.
+- `scripts/classics-controller-smoke.py`: seleção do executável/pasta, importação e remoção sem apagar jogo, teclados de chave/fontes e confirmação de saída. `artifacts/classics-controller/1788941663487299900`. Imagens exportadas foram inspecionadas.
+- `scripts/audit-sources.py` + `sources::audited_public_sources_use_the_production_parser`: FitGirl 5.873, DODI 2.637, Xatab 7.321, OnlineFix 1.610, KaosKrew 2.897, GOG 6.231, SteamRip 785 entradas utilizáveis. Uma entrada inválida do SteamRip ignorada. `artifacts/source-audit/result.json`.
+- `scripts/guide-background-bench.py`: 30 amostras após aquecimento por versão; `artifacts/guide-bench/1788941917723514500`.
+- `scripts/background-smoke.py`: `artifacts/background-test/1788941919306602400`.
+- `scripts/idle-smoke.py`: `artifacts/idle-smoke/1788941978613289000`. Home aquecida: 0,39% de um núcleo em 8 s, quatro quadros. Biblioteca supervisionada: quatro quadros, oito pulsos, maior intervalo 1.016 ms; CPU abaixo da resolução do contador nessa amostra, não CPU fisicamente zero.
+
+| Medição oculta | 1.8.1 | 1.8.2 |
+|---|---:|---:|
+| Guide até estado observado, mediana | 1,737 ms | 1,608 ms |
+| Guide até estado observado, p95 | 2,141 ms | 2,090 ms |
+| Comando recebido até submissão GPU, mediana | Sem instrumentação equivalente | 0,094 ms |
+| Comando recebido até submissão GPU, p95 | Sem instrumentação equivalente | 0,106 ms |
+
+O tempo até estado observado inclui IPC e leitura do arquivo de diagnóstico. O processamento interno não inclui USB, Bluetooth, Present, varredura ou resposta dos pixels. O teste do callback de término mediu 0,282 ms de mediana/0,416 ms máximo em oito processos ocultos; não é o tempo até o monitor.
+
+## Validação externa pendente
+
+- [ ] A chave Real-Debrid existente respondeu HTTP 401 em consulta somente leitura. Não houve nova tentativa com a mesma chave. Download Premium real aguarda chave autorizada nas configurações.
+- [ ] PS/Xbox físico → dashboard e Retomar com jogo real/monitor: não executados, conforme instrução de manter todos os testes ocultos. A bancada confirma os componentes e a renderização, não esse trajeto físico completo.
+
+O Windows mantém UAC, tela de segurança e janelas de privilégios superiores. A Vitrine usa APIs documentadas; não injeta código, muda afinidade USB, remove políticas do sistema ou encerra processos alheios.
+
+DirectStorage/DX12/BC7 permanecem no caminho nativo existente. O scanner de ROMs não busca automaticamente capas específicas das plataformas nem instala BIOS/firmware. Consulte DOWNLOADS-CLASSICOS.md.

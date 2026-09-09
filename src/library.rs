@@ -20,6 +20,7 @@ pub enum Source {
     Xbox,
     Steam,
     Local,
+    Classics,
     /// Titulo de uma fonte de catalogo: ainda nao esta instalado, esta
     /// disponivel para baixar.
     Catalogue,
@@ -31,6 +32,7 @@ impl Source {
             Source::Xbox => "Xbox",
             Source::Steam => "Steam",
             Source::Local => "Local",
+            Source::Classics => "Clássicos",
             Source::Catalogue => "Catalogo",
         }
     }

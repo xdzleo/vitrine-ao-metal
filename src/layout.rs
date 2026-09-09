@@ -992,9 +992,10 @@ fn detail(
     // Uma frase que diz o que este jogo é para o programa.
     let sentence = match source {
         Source::Catalogue => "Disponivel numa fonte de catalogo. Ainda nao instalado.",
-        Source::Xbox => "Da sua conta Xbox.",
+        Source::Xbox => "Instalado pelo Xbox neste PC.",
         Source::Steam => "Instalado pela Steam.",
         Source::Local => "Instalado localmente.",
+        Source::Classics => "Jogo clássico instalado. Executado pelo emulador configurado.",
     };
     list.text(body, right, y, sentence, alpha(theme.foreground, 0.62));
     y += body.line_height + s(8.0);
@@ -1686,10 +1687,11 @@ pub enum SettingsSection {
     Aplicativos,
     Xbox,
     Sistema,
+    Emulators,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 9] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
@@ -1698,6 +1700,7 @@ impl SettingsSection {
         SettingsSection::Aplicativos,
         SettingsSection::Xbox,
         SettingsSection::Sistema,
+        SettingsSection::Emulators,
     ];
 
     pub fn title(self) -> &'static str {
@@ -1710,6 +1713,7 @@ impl SettingsSection {
             SettingsSection::Aplicativos => "Aplicativos",
             SettingsSection::Xbox => "Xbox",
             SettingsSection::Sistema => "Sistema",
+            SettingsSection::Emulators => "Clássicos",
         }
     }
 
@@ -1725,6 +1729,7 @@ impl SettingsSection {
             SettingsSection::Aplicativos => "Use launchers com o controle",
             SettingsSection::Xbox => "Conta e validade da sessão",
             SettingsSection::Sistema => "Diagnóstico e recuperação do painel",
+            SettingsSection::Emulators => "Emuladores e jogos instalados",
         }
     }
 
@@ -1742,7 +1747,8 @@ impl SettingsSection {
             SettingsSection::Controle => 3,
             SettingsSection::Aplicativos => 2,
             SettingsSection::Xbox => 2,
-            SettingsSection::Sistema => 2,
+            SettingsSection::Sistema => 3,
+            SettingsSection::Emulators => 1,
         }
     }
 }
@@ -1857,6 +1863,7 @@ fn settings(
         SettingsSection::Aplicativos => "Navegue em launchers sem sair do sofá.",
         SettingsSection::Xbox => "Acompanhe o acesso à sua conta.",
         SettingsSection::Sistema => "Cuide do painel sem sair do controle.",
+        SettingsSection::Emulators => "Seus consoles clássicos, na biblioteca da Vitrine.",
     };
     let mut cy = y + heading.line_height + s(14.0);
     list.text(body, x, cy, &body.elide(description,w), theme.muted_text);
@@ -1874,6 +1881,7 @@ fn settings(
         SettingsSection::Controle => ("BOTÕES DO CONTROLE", ui.controller_icons.label().into()),
         SettingsSection::Aplicativos => ("ASSISTENTE DE CONTROLE", if ui.bridge_auto {"Automático ao iniciar jogos".into()} else {"Ativação manual".into()}),
         SettingsSection::Sistema => ("RECUPERAÇÃO DO PAINEL", "Reinício, compatibilidade e diagnóstico".into()),
+        SettingsSection::Emulators => ("JOGOS CLÁSSICOS", "Configure emuladores e escolha suas pastas pelo controle".into()),
         SettingsSection::Xbox => ("SUA CONTA", ui.gamertag.clone().unwrap_or_else(|| "Conta não conectada".into())),
     };
     list.rect(x, cy, w, 1.0, alpha(theme.foreground,0.12),0.0);
@@ -1900,7 +1908,8 @@ fn settings(
         cy += label.line_height + s(12.0);
     }
     let actions: &[&str] = match section {
-        SettingsSection::Sistema => &["Abrir recuperação", "Tela, rede e armazenamento"],
+        SettingsSection::Sistema => &["Abrir recuperação", "Tela, rede e armazenamento", "Encerrar Vitrine"],
+        SettingsSection::Emulators => &["Configurar Clássicos"],
         SettingsSection::Fontes => &["Adicionar fonte", "Atualizar fontes"],
         SettingsSection::Debrid => &["Conectar pelo celular", "Usar chave de API"],
         SettingsSection::Downloads => &["Alterar pasta"],
@@ -2232,11 +2241,12 @@ fn chip_min(
 /* ------------------------------------------------------------------ */
 
 /// As abas de fonte, e o que cada uma filtra. `None` e "todas".
-pub const SOURCES: [(&str, Option<Source>); 4] = [
+pub const SOURCES: [(&str, Option<Source>); 5] = [
     ("Biblioteca", None),
     ("Steam", Some(Source::Steam)),
     ("Xbox", Some(Source::Xbox)),
     ("Catálogo", Some(Source::Catalogue)),
+    ("Clássicos", Some(Source::Classics)),
 ];
 
 #[allow(clippy::too_many_arguments)]

@@ -41,9 +41,12 @@ mod controller_glyphs;
 mod steam_art;
 mod debrid;
 mod download;
+mod torrent;
 mod dstorage;
 mod launch;
 mod game_session;
+mod process_exit;
+mod console_guard;
 mod game_capture;
 mod capture_audio;
 mod capture_pipe;
@@ -59,6 +62,7 @@ mod achievement_watch;
 mod achievement_overlay;
 mod input;
 mod installed;
+mod emulators;
 mod installed_package;
 #[cfg(test)]
 mod scroll_regression_tests;
@@ -115,17 +119,27 @@ const PLACEHOLDER_GAMES: usize = 547;
 const DASHBOARD_HOTKEY:i32=0x5654;
 thread_local! {static BACKGROUND_TEST:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 thread_local! {static FOCUS_RETURN:std::cell::Cell<Option<(Instant,usize)>>=const{std::cell::Cell::new(None)};}
+thread_local! {static DASHBOARD_REQUESTED:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};}
 thread_local! {static CONSOLE_MINUTE:std::cell::Cell<u32>=const{std::cell::Cell::new(u32::MAX)};}
 
 unsafe fn focus_dashboard(hwnd:HWND) {
+    DASHBOARD_REQUESTED.with(|v|v.set(true));
     if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
     let previous=GetAncestor(GetForegroundWindow(),GA_ROOT);
     if SESSION_TEST.with(std::cell::Cell::get){eprintln!("dashboard focus: target={:?} previous={:?}",hwnd,previous);}
     if previous!=hwnd&&!previous.0.is_null(){FOCUS_RETURN.with(|v|v.set(Some((Instant::now()+std::time::Duration::from_millis(500),previous.0 as usize))));}
     try_focus_dashboard(hwnd);
 }
-unsafe fn minimize_dashboard(hwnd:HWND){
-    FOCUS_RETURN.with(|v|v.set(None));let _=ShowWindow(hwnd,SW_MINIMIZE);
+unsafe fn park_dashboard(hwnd:HWND){
+    DASHBOARD_REQUESTED.with(|v|v.set(false));
+    FOCUS_RETURN.with(|v|v.set(None));
+    if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
+    let game=GetAncestor(GetForegroundWindow(),GA_ROOT);
+    if game!=hwnd && !game.0.is_null() {
+        // Remain visible immediately behind the game: DWM can expose the
+        // resident dashboard as soon as that window disappears.
+        let _=SetWindowPos(hwnd,game,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    }
 }
 unsafe fn settle_dashboard_focus(hwnd:HWND){
     FOCUS_RETURN.with(|state|if let Some((until,previous))=state.get(){
@@ -160,6 +174,8 @@ struct Pending {
     down: u32,
     accept: bool,
     guide: bool,
+    guide_at:Option<u64>,
+    foreground_changed:bool,
     test_switch: bool,
     bridge_test:Option<input::Kind>,
     console_capture:Option<u32>,
@@ -427,15 +443,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         value if value==WM_APP+31&&SESSION_TEST.with(std::cell::Cell::get)=>{
             if w.0<100{PENDING.with(|p|p.borrow_mut().console_capture=Some(w.0 as u32));}LRESULT(0)
         }
+        console_guard::WM_FOREGROUND_CHANGED=>{PENDING.with(|p|p.borrow_mut().foreground_changed=true);LRESULT(0)},
         WM_HOTKEY if w.0==DASHBOARD_HOTKEY as usize=>{
             use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
             let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);
-            game_session::foreground(hwnd);
+            if DASHBOARD_REQUESTED.with(std::cell::Cell::get){game_session::foreground(hwnd);}
             PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)
         },
         value if value == WM_APP + 10 && SESSION_TEST.with(std::cell::Cell::get) => {
             eprintln!("session guide received: visible={} minimized={}",VISIVEL.with(std::cell::Cell::get),IsIconic(hwnd).as_bool());
-            PENDING.with(|p|p.borrow_mut().guide = true); LRESULT(0)
+            PENDING.with(|p|{let mut p=p.borrow_mut();p.guide=true;p.guide_at=Some(input::qpc());}); LRESULT(0)
         }
         value if value == WM_APP + 11 && SESSION_TEST.with(std::cell::Cell::get) => {
             PENDING.with(|p|p.borrow_mut().test_switch = true); LRESULT(0)
@@ -518,8 +535,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             VISIVEL.with(|v| v.set(w.0 != 0));
             LRESULT(0)
         }
+        WM_SYSCOMMAND if w.0 & 0xfff0 == SC_MINIMIZE as usize => LRESULT(0),
+        WM_SIZE if w.0 == SIZE_MINIMIZED as usize => {
+            // Also repair direct ShowWindow(SW_MINIMIZE), not only caption/system
+            // menu commands. No action is allowed to expose a test window.
+            if !BACKGROUND_TEST.with(std::cell::Cell::get){let _=PostMessageW(hwnd,WM_APP+32,WPARAM(0),LPARAM(0));}
+            LRESULT(0)
+        }
+        value if value==WM_APP+32 => {
+            if !BACKGROUND_TEST.with(std::cell::Cell::get){let _=ShowWindow(hwnd,SW_RESTORE);}
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            PENDING.with(|pending| pending.borrow_mut().quit = true);
+            // Closing is an explicit, confirmed Settings/Power action. A launcher
+            // mapping B/Escape/Alt-F4 must not tear down the console shell.
+            if BACKGROUND_TEST.with(std::cell::Cell::get){PENDING.with(|p|p.borrow_mut().quit=true);}
             LRESULT(0)
         }
         launch::WM_GAME_ENDED => {
@@ -1742,6 +1772,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * primário virar JOGAR em vez de BAIXAR. */
             let fonte = match game.store {
                 installed::Store::Vitrine => library::Source::Local,
+                installed::Store::Classics => library::Source::Classics,
                 installed::Store::Steam => library::Source::Steam,
             };
             let index = lib.push(&game.name, fonte, 0, game.app_id as u64);
@@ -2060,12 +2091,17 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.screen=layout::Screen::SystemPanel;ui.system.page=system_panel::Page::ALL[index.min(system_panel::Page::ALL.len()-1)];ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
     }
     let mut dirty = true;
+    let _foreground_watch=console_guard::ForegroundWatch::new(hwnd,background_test);
+    let mut game_window:Option<bridge_model::Target>=None;
+    let mut resume_request:Option<console_guard::Resume>=None;
+    let mut message_expiry=console_guard::MessageExpiry::default();
+    let mut guide_probe=console_guard::GuideProbe::default();
     let mut idle_wakeups = 0u64;
     let mut scroll_down = true;
 
     println!("biblioteca de teste: {} títulos, sintética={}",lib.len(),sample_library);
     println!("vitrine — {width}x{height}, atlas em {atlas_ms:.1} ms");
-    println!("setas navegam · enter abre · F2 busca · F5 conecta o Xbox · esc sai");
+    println!("setas navegam · enter abre · F2 busca · F5 conecta o Xbox · esc volta");
 
     while running {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -2090,6 +2126,16 @@ unsafe fn run() -> windows::core::Result<()> {
             continue;
         }
         settle_dashboard_focus(hwnd);
+        if let Some(request)=resume_request.as_mut(){
+            match request.step(hwnd,background_test){
+                console_guard::ResumeState::Waiting=>{},
+                console_guard::ResumeState::Done=>{resume_request=None;park_dashboard(hwnd);},
+                console_guard::ResumeState::Cancelled=>{resume_request=None;},
+                console_guard::ResumeState::Failed=>{resume_request=None;ui.console.message="Não foi possível ativar a janela do jogo. Tente retomar novamente.".into();focus_dashboard(hwnd);dirty=true;}
+            }
+        }
+        if message_expiry.step(&mut ui.console.message,Instant::now()) {dirty=true;}
+        guide_probe.foreground(hwnd,background_test);
         if let Some(stage)=&launcher_stage{stage.settle_focus(hwnd);}
         if let Some(snapshot)=system_audio.as_ref().and_then(|audio|audio.take()) {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
@@ -2119,6 +2165,16 @@ unsafe fn run() -> windows::core::Result<()> {
             match event{
                 Event::Progress(page,message)=>if ui.system.page==page{ui.system.snapshot.message=message;},
                 Event::UpdateReady=>{restart_requested=true;running=false;},
+                Event::Classics(games,snapshot)=>{
+                    let mut updated=library::Library::default();
+                    for i in 0..lib.len(){if lib.source[i]!=library::Source::Classics{lib.copy_entry(i,&mut updated);}}
+                    let previous:std::collections::HashMap<_,_>=(0..lib.len()).filter(|&i|lib.source[i]==library::Source::Classics).map(|i|(lib.target(i),i)).collect();
+                    for game in games{if let Some(&i)=previous.get(game.target.as_str()){lib.copy_entry(i,&mut updated);}else{let i=updated.push(&game.name,library::Source::Classics,0,0);updated.set_target(i,&game.target);updated.set_cover_key(i,&game.cover_url);}}
+                    lib=updated;order=lib.sorted_by_title();visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
+                    ui.selected=ui.selected.min(visible.len().saturating_sub(1));console_layout::refresh_home(&mut ui,&lib,&order);
+                    ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;
+                },
+                Event::EmulatorsBack=>{ui.screen=layout::Screen::Settings;ui.system.busy=false;},
                 Event::Snapshot(snapshot)=>if ui.system.page==snapshot.page{
                     let key=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.key.clone());
                     ui.system.selected=key.and_then(|key|snapshot.rows.iter().position(|r|r.key==key)).unwrap_or(0);
@@ -2141,12 +2197,15 @@ unsafe fn run() -> windows::core::Result<()> {
             let recovered=matches!(&event,game_session::Event::Recovered(_));
             let timed_out=matches!(&event,game_session::Event::TimedOut(_));
             match event {
+                game_session::Event::ResumeTarget(target,ticket)=>{
+                    if game_session::current_focus(ticket){game_window=Some(target.clone());resume_request=Some(console_guard::Resume::new(target,ticket));}
+                },
                 game_session::Event::Launcher(target)=>{bridge.send(ui_bridge::Command::Launcher(target));},
                 game_session::Event::Preparing(name,remaining)=>{ui.bridge.launch_name=name;ui.bridge.launch_remaining=Some(remaining);},
                 game_session::Event::Notice(message)=>{ui.console.message=message.clone();ui.status=message;},
                 game_session::Event::Metrics(metrics)=>ui.metrics=metrics,
                 game_session::Event::Capture(target,kind)=>{
-                    if active_game.is_some(){sessions.send(game_session::Command::Resume);minimize_dashboard(hwnd);
+                    if active_game.is_some(){FOCUS_RETURN.with(|v|v.set(None));sessions.send(game_session::Command::Resume);
                         if !capture.send(game_capture::Command::Start(target,kind)){ui.capture.message="Captura ocupada. Tente novamente.".into();}}
                 },
                 game_session::Event::History(history)=>{
@@ -2185,9 +2244,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     bridge.send(ui_bridge::Command::Dismiss);
                     ui.keyboard=None;ui.bridge.editing=None;ui.bridge.draft.clear();
                     if recovered {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
-                    else {minimize_dashboard(hwnd);ui.screen = layout::Screen::Library;}
+                    else {park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                 }
                 game_session::Event::Ended => {
+                    game_window=None;resume_request=None;
                     launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
                     let was_playing=active_game.is_some();
                     capture.send(game_capture::Command::Stop);
@@ -2231,7 +2291,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     FOCUS_RETURN.with(|v|v.set(None));
                     match launcher_overlay::Stage::attach(hwnd,target,mode==ui_bridge::Mode::Mouse){
                         Ok(stage)=>{ui.bridge.stage=Some(stage.view.clone());launcher_stage=Some(stage);},
-                        Err(e)=>{ui.bridge.message=e;minimize_dashboard(hwnd);}
+                        Err(e)=>{ui.bridge.message=e;park_dashboard(hwnd);}
                     }
                 }
                 ui_bridge::Event::TextRequested(target)=>{
@@ -2247,6 +2307,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.screen=layout::Screen::Library;
                     // Never take foreground away from the game or another application.
                 },
+                ui_bridge::Event::RecoveredError(message)=>{
+                    launcher_stage=None;ui.bridge.stage=None;ui.keyboard=None;
+                    ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);
+                    ui.console.message=message;focus_dashboard(hwnd);
+                },
                 ui_bridge::Event::Message(message) => {
                     if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge message: {message}");}
                     ui.bridge.message=message.clone();ui.catalogue_status=message;
@@ -2255,6 +2320,13 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        if PENDING.with(|p|std::mem::take(&mut p.borrow_mut().foreground_changed)) && !background_test {
+            // Registered launcher/authentication workflows retain their native
+            // windows. During normal console/game operation, foreign windows
+            // cannot leave the user on the desktop. UAC remains OS-owned.
+            let native_workflow=ui.screen==layout::Screen::UiBridge || ui.screen==layout::Screen::SystemPanel || ui.bridge.launch_remaining.is_some() || ui.connecting;
+            if !native_workflow && !console_guard::allows_foreground(hwnd,game_window.as_ref(),None){focus_dashboard(hwnd);dirty=true;}
+        }
         let mut earned_events = Vec::new();
         if let Some(watch) = achievement_watch.as_ref() {
             while let Some(earned) = watch.poll() {
@@ -2360,6 +2432,8 @@ unsafe fn run() -> windows::core::Result<()> {
             // wait remains signaled and cannot strand the result in a queue.
             let now=Instant::now();
             let mut wait=wake::Deadlines::new(now);
+            wait.at(message_expiry.deadline());
+            if resume_request.is_some(){wait.after(std::time::Duration::from_millis(8));}
             wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
             wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
             if ui.screen==layout::Screen::Console && (background_test || VISIVEL.with(std::cell::Cell::get)) {
@@ -2394,7 +2468,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * tempo de terminar. Tudo o que vem depois — inclusive a leitura da
          * entrada — acontece com o mundo o mais atual possível. */
         if (background_test || VISIVEL.with(std::cell::Cell::get) || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd))) && !IsIconic(hwnd).as_bool() || shot.is_some() {
-            if let Some(reflex) = reflex.as_mut() {reflex.begin_frame();}
+            // Input is consumed first; the pacing sleep is placed at render submission.
         }
 
         // Frame pacing follows input and session servicing, never blocks a minimized window.
@@ -2430,7 +2504,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if bridge.fallback() && !matches!(event.kind,input::Kind::Guide|input::Kind::ControllerChanged(_)) {
                 bridge.send(if matches!(event.kind,input::Kind::Search){ui_bridge::Command::BeginText}else{ui_bridge::Command::Input(event.kind)}); continue;
             }
-            if !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) { continue; }
+            if !background_test && !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) { continue; }
             /* Só ação conta para a latência. A posição contínua do analógico é
              * publicada a cada relatório e não produz mudança nenhuma na tela;
              * incluí-la mediria o tempo desde a leitura inicial da abertura,
@@ -2439,7 +2513,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 oldest_event = Some(oldest_event.map_or(event.at, |at: u64| at.min(event.at)));
             }
             match event.kind {
-                input::Kind::Guide => pending.guide = true,
+                input::Kind::Guide => {pending.guide=true;pending.guide_at=Some(event.at);},
                 input::Kind::ControllerChanged(family) => ui.controller = family,
                 input::Kind::Move(input::Direction::Up) => pending.up += 1,
                 input::Kind::Move(input::Direction::Down) => pending.down += 1,
@@ -2485,10 +2559,12 @@ unsafe fn run() -> windows::core::Result<()> {
             launcher_stage=None;ui.bridge.stage=None;
             bridge.send(ui_bridge::Command::Dismiss); ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);
             ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
+            guide_probe.begin(pending.guide_at.unwrap_or_else(input::qpc));
             focus_dashboard(hwnd); pending.guide=false;
         }
         let mut console_action=console_model::Action::None;
         if pending.guide {
+            guide_probe.begin(pending.guide_at.unwrap_or_else(input::qpc));
             if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick&&GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd&&!IsIconic(hwnd).as_bool() {
                 console_action=if active_game.is_some(){console_model::Action::Resume}else{console_model::Action::Previous};
             } else {
@@ -2533,7 +2609,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
                     sources.send(sources::Command::LoadCached);
                 }
-                Action::Resume=>{if active_game.is_some(){sessions.send(game_session::Command::Resume);minimize_dashboard(hwnd);}}
+                Action::Resume=>{if active_game.is_some(){DASHBOARD_REQUESTED.with(|v|v.set(false));let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);FOCUS_RETURN.with(|v|v.set(None));sessions.send(game_session::Command::Resume);}}
                 Action::Previous=>{
                     ui.screen=ui.console_previous;
                     if ui.screen==layout::Screen::Console{ui.console.open(console_model::Page::Home);}
@@ -2582,7 +2658,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if pending.back{ui.system.confirmation=None;}
                 else if pending.accept{if ui.system.approve{ui.system.busy=system_panel.send(system_panel::Command::Boot(enable));}ui.system.confirmation=None;}
             }
-            else if pending.back{ui.screen=layout::Screen::Settings;}
+            else if pending.back{if ui.system.page==system_panel::Page::Emulators{ui.system.busy=system_panel.send(system_panel::Command::Emulator(emulators::Work::Back));}else{ui.screen=layout::Screen::Settings;}}
             else {
                 let old=ui.system.page;
                 let index=system_panel::Page::ALL.iter().position(|p|*p==old).unwrap_or(0);
@@ -2593,6 +2669,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if !ui.system.busy{
                     ui.system.selected=ui.system.selected.saturating_add(pending.down as usize).min(ui.system.snapshot.rows.len().saturating_sub(1)).saturating_sub(pending.up as usize);
                     if pending.accept {if let Some(row)=ui.system.snapshot.rows.get(ui.system.selected).filter(|r|r.enabled){match row.action.clone(){
+                        system_panel::Action::Emulator(work)=>{ui.system.selected=0;ui.system.busy=system_panel.send(system_panel::Command::Emulator(work));},
                         system_panel::Action::Audio(id)=>{ui.system.busy=system_panel.send(system_panel::Command::Audio(id));},
                         system_panel::Action::Update(work)=>{
                             if work==updater::Work::Token{ui.system.update_token=true;ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
@@ -2604,7 +2681,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         system_panel::Action::Boot(enable)=>{ui.system.confirmation=Some(enable);ui.system.approve=false;},
                         system_panel::Action::Display(mode)=>{
                             if active_game.is_some(){ui.system.snapshot.message="Feche o jogo antes de trocar a configuração de tela.".into();}
-                            else{ui.system.busy=system_panel.send(system_panel::Command::Display(mode));display_modal=ui.system.busy;if display_modal{minimize_dashboard(hwnd);}}
+                            else{ui.system.busy=system_panel.send(system_panel::Command::Display(mode));display_modal=ui.system.busy;if display_modal{park_dashboard(hwnd);}}
                         },
                         system_panel::Action::Network(network)=>{
                             if network.needs_password(){ui.system.typing=Some(network);ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
@@ -2641,7 +2718,7 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.bridge.submit=false;
             if let Some((target,generation,id,_))=ui.bridge.editing.take() {
                 let text=std::mem::take(&mut ui.bridge.draft);
-                if id==usize::MAX {minimize_dashboard(hwnd);}
+                if id==usize::MAX {park_dashboard(hwnd);}
                 bridge.send(if id==usize::MAX {ui_bridge::Command::TypeText{target,text}}else{ui_bridge::Command::Act {target,generation,id,text:Some(text)}});
             }
         }
@@ -3074,6 +3151,13 @@ unsafe fn run() -> windows::core::Result<()> {
 
             if let Some(acao) = escolhida.filter(|_| ui.keyboard.is_none()) {
                 match (secao, acao) {
+                    (layout::SettingsSection::Emulators, _) => {
+                        ui.system.page=system_panel::Page::Emulators;ui.system.selected=0;ui.screen=layout::Screen::SystemPanel;
+                        ui.system.busy=system_panel.send(system_panel::Command::Emulator(emulators::Work::Home));
+                    }
+                    (layout::SettingsSection::Sistema, 2) => {
+                        ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Confirm(console_model::PowerAction::Exit));
+                    }
                     (layout::SettingsSection::Sistema, 1) => {
                         ui.screen=layout::Screen::SystemPanel;ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
                     }
@@ -3461,6 +3545,7 @@ unsafe fn run() -> windows::core::Result<()> {
             continue;
         }
         let pacing_start=Instant::now();
+        if let Some(reflex)=reflex.as_mut(){reflex.begin_frame();}
         if !background_test && WaitForSingleObjectEx(waitable, 50, false) == windows::Win32::Foundation::WAIT_TIMEOUT { continue; }
         let pacing_wait=pacing_start.elapsed();
         let index = swap_chain.GetCurrentBackBufferIndex() as usize;
@@ -3657,6 +3742,9 @@ unsafe fn run() -> windows::core::Result<()> {
 
         cpu_times.push(cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
         if !background_test {swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;}
+        if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick{
+            guide_probe.submitted(hwnd,background_test,console_test_dir.as_deref());
+        }
         if let Some(link)=supervisor.as_mut(){link.presented();}
 
         if let Some(reflex) = reflex.as_ref() {
@@ -3743,7 +3831,7 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(dir)=&console_test_dir {
             let state=serde_json::json!({"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
                 "capture_busy":ui.capture.busy,"capture_recording":ui.capture.recording,"capture_message":ui.capture.message,"metric_cpu":ui.metrics.cpu,"confirm_yes":ui.console.confirm_yes,"busy":ui.console.busy,"message":ui.console.message,"volume":ui.audio.percent,"mute":ui.audio.muted,"source":ui.source_filter,
-                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"launcher_stage":ui.bridge.stage.is_some(),"launch_remaining":ui.bridge.launch_remaining,"bridge_target":ui.bridge.snapshot.target.title,"bridge_rows":ui.bridge.snapshot.rows.len(),"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
+                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_row_labels":ui.system.snapshot.rows.iter().map(|r|&r.label).collect::<Vec<_>>(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"launcher_stage":ui.bridge.stage.is_some(),"launch_remaining":ui.bridge.launch_remaining,"bridge_target":ui.bridge.snapshot.target.title,"bridge_rows":ui.bridge.snapshot.rows.len(),"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
             if std::fs::write(dir.join("state.tmp"),state.to_string()).is_ok(){let _=std::fs::rename(dir.join("state.tmp"),dir.join("state.json"));}
         }
         // O quadro foi desenhado; so um evento novo justifica o proximo.
@@ -3905,7 +3993,7 @@ fn apply_input(
     lib: &mut library::Library,
     visible: &[u32],
     grid: &layout::Grid,
-    running: &mut bool,
+    _running: &mut bool,
     detail_action: &mut Option<layout::DetailAction>,
     wants_achievements: &mut Option<u64>,
     /* A AÇÃO DA FILA SAI POR PARÂMETRO, como a da ficha e pela mesma razão

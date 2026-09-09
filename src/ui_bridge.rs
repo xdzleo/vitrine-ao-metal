@@ -62,6 +62,7 @@ pub enum Event {
     Fallback(Mode, Target),
     TextRequested(Target),
     Closed,
+    RecoveredError(String),
     Message(String),
 }
 
@@ -319,6 +320,7 @@ struct Worker {
     text_mode: Mode,
     pending: Option<(Instant, bool, u64)>,
     parent: Option<Target>,
+    errors: Vec<(Target,Instant)>,
 }
 impl Worker {
     unsafe fn new(
@@ -348,6 +350,7 @@ impl Worker {
             text_mode: Mode::Keyboard,
             pending: None,
             parent: None,
+            errors:Vec::new(),
         }
     }
     fn emit(&self, e: Event) {
@@ -482,6 +485,9 @@ impl Worker {
             .and_then(|h| bridge_win::target(h))
             .filter(|p| p.pid == t.pid && p.born == t.born);
         self.active = Some(t.clone());
+        if self.crash() && !self.errors.iter().any(|(old,_)|old.same_window(&t)) {
+            self.errors.push((t.clone(),Instant::now()+Duration::from_secs(15)));
+        }
         // During a console launch the original window is the interface. Native
         // mouse input handles both custom artwork and ordinary Win32 dialogs.
         if self.auto && self.scope.is_some() && !self.crash() {
@@ -565,8 +571,11 @@ impl Worker {
     unsafe fn run(mut self, commands: Receiver<(u64, Command)>) {
         loop {
             let moving = self.kind == Mode::Mouse && (self.axis.0 != 0. || self.axis.1 != 0.);
-            let c = if moving || self.pending.is_some() {
-                match commands.recv_timeout(Duration::from_millis(if moving { 8 } else { 10 })) {
+            let deadline=self.errors.iter().map(|(_,at)|*at).min();
+            let c = if moving || self.pending.is_some() || deadline.is_some() {
+                let delay=if moving||self.pending.is_some(){Duration::from_millis(if moving{8}else{10})}else{Duration::MAX};
+                let delay=deadline.map_or(delay,|at|delay.min(at.saturating_duration_since(Instant::now())));
+                match commands.recv_timeout(delay) {
                     Ok(c) => Some(c),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(_) => break,
@@ -595,7 +604,9 @@ impl Worker {
                         target,
                         steam_id,
                     } => {
-                        let root = if steam_id != 0 {
+                        let root = if target.starts_with(crate::emulators::PREFIX) {
+                            crate::emulators::configured_executable(&target).and_then(|p|p.parent().map(|p|p.to_string_lossy().into_owned())).unwrap_or_default()
+                        } else if steam_id != 0 {
                             crate::installed::steam_games()
                                 .into_iter()
                                 .find(|g| g.app_id == steam_id)
@@ -769,6 +780,18 @@ impl Worker {
                     }
                 }
             }
+            let now=Instant::now();
+            let active_error=self.active.clone();
+            let mut expired=false;
+            self.errors.retain(|(target,at)|{
+                if now<*at {return true;}
+                if bridge_win::check(target).is_ok(){
+                    let _=PostMessageW(bridge_win::hwnd(target),WM_CLOSE,WPARAM(0),LPARAM(0));
+                    expired |= active_error.as_ref().is_some_and(|active|active.same_window(target));
+                }
+                false
+            });
+            if expired {self.close();self.emit(Event::RecoveredError("O aviso de falha excedeu 15 segundos. Voltando ao console.".into()));}
             self.poll_reply();
             if moving {
                 self.motion();

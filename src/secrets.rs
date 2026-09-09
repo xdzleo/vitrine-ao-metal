@@ -19,7 +19,7 @@ fn transform(data: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
         let result = if protect {
             CryptProtectData(
                 &input,
-                w!("Vitrine GitHub updates"),
+                w!("Vitrine credentials"),
                 None,
                 None,
                 None,
@@ -68,6 +68,12 @@ pub fn load(path: &Path) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(
         String::from_utf8(data.to_vec()).map_err(|_| "Credencial inválida")?,
     ))
+}
+/// Account bundles use the same per-user protection, without GitHub token syntax.
+pub fn save_account(path:&Path,json:&str)->Result<()> {
+    let data=transform(json.as_bytes(),true)?;
+    std::fs::create_dir_all(path.parent().ok_or("Destino inválido")?).map_err(|e|e.to_string())?;
+    atomic(path,&data)
 }
 #[cfg(test)]
 mod tests {

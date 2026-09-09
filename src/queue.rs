@@ -291,6 +291,8 @@ fn why_ord(why: Why) -> u64 {
 pub enum Degrau {
     /// Baixar direto do endereço, por HTTP com `Range`.
     Direto,
+    /// Motor BitTorrent isolado, iniciado somente durante a transferência.
+    Torrent,
     /// Passar pelo Real-Debrid: ele vira o torrent num link HTTP retomável.
     Debrid,
     /// Mandar para outro programa (`launch::hand_to_system`).
@@ -304,6 +306,7 @@ impl Degrau {
     pub fn frase(self) -> &'static str {
         match self {
             Degrau::Direto => "direto",
+            Degrau::Torrent => "torrent",
             Degrau::Debrid => "pelo Real-Debrid",
             Degrau::Entregar => "entregando ao sistema",
         }
@@ -312,6 +315,7 @@ impl Degrau {
     fn tag(self) -> &'static str {
         match self {
             Degrau::Direto => "direto",
+            Degrau::Torrent => "torrent",
             Degrau::Debrid => "debrid",
             Degrau::Entregar => "entregar",
         }
@@ -320,6 +324,7 @@ impl Degrau {
     fn de_tag(tag: &str) -> Option<Self> {
         Some(match tag {
             "direto" => Degrau::Direto,
+            "torrent" => Degrau::Torrent,
             "debrid" => Degrau::Debrid,
             "entregar" => Degrau::Entregar,
             _ => return None,
@@ -410,7 +415,7 @@ impl Job {
     ///   Um trabalho do Real-Debrid só ganha arquivos quando o `info` responde
     ///   `downloaded`; até lá ele mora em `Preparando`, que não ocupa vaga.
     pub fn pode_comecar(&self) -> bool {
-        !self.slots.is_empty() && self.degrau_atual() != Some(Degrau::Entregar)
+        self.degrau_atual()==Some(Degrau::Torrent) || (!self.slots.is_empty() && self.degrau_atual() != Some(Degrau::Entregar))
     }
 
     /// O arquivo do slot corrente, com a extensão de trabalho.
@@ -509,7 +514,7 @@ impl Queue {
         tem_debrid: bool,
         agora: u64,
     ) -> u64 {
-        let (id, canonica) = identidade(uri);
+        let (id, _) = identidade(uri);
         if let Some(existente) = self.jobs.iter_mut().find(|job| job.id == id) {
             /* Pedir de novo o que falhou é pedir para tentar de novo. Deixar
              * em `Falhou` faria o `A` na ficha não fazer nada visível — e um
@@ -518,6 +523,8 @@ impl Queue {
                 existente.state,
                 State::Falhou { .. } | State::Entregue | State::Pausada
             ) {
+                existente.uri = uri.trim().to_owned();
+                existente.degraus = degraus_de(uri, tem_debrid);
                 existente.state = State::Fila;
                 existente.degrau = 0;
                 existente.tentativas = 0;
@@ -530,7 +537,7 @@ impl Queue {
         self.jobs.push(Job {
             id,
             titulo: titulo.to_string(),
-            uri: canonica,
+            uri: uri.trim().to_owned(),
             pasta: raiz.join(folder_name(titulo, id)),
             state: State::Fila,
             degraus,
@@ -930,7 +937,7 @@ fn base32_para_hex(texto: &str) -> Option<String> {
 /// Que caminhos existem para este endereço.
 pub fn degraus_de(uri: &str, tem_debrid: bool) -> Vec<Degrau> {
     let baixo = uri.to_ascii_lowercase();
-    let torrent = baixo.starts_with("magnet:") || baixo.ends_with(".torrent");
+    let torrent = baixo.starts_with("magnet:") || baixo.starts_with("btih:") || baixo.split('?').next().unwrap_or("").ends_with(".torrent");
     /* Hospedagens que só o Real-Debrid abre. Baixar direto delas devolve uma
      * página de espera em HTML — que teria o tamanho certo, o status 200 e
      * nenhum byte do jogo dentro. */
@@ -945,6 +952,7 @@ pub fn degraus_de(uri: &str, tem_debrid: bool) -> Vec<Degrau> {
     if tem_debrid {
         degraus.push(Degrau::Debrid);
     }
+    if torrent {degraus.push(Degrau::Torrent);}
     degraus.push(Degrau::Entregar);
     degraus
 }
@@ -1041,6 +1049,13 @@ pub fn corte_sincronizado(tamanho: u64) -> u64 {
 /// pausada: é decisão de gente e sobrevive a queda de energia.
 pub fn on_boot(jobs: &mut [Job]) {
     for job in jobs.iter_mut() {
+        // Upgrade old queues without starting completed or explicitly handed-off jobs.
+        if !matches!(job.state,State::Pronta|State::Entregue) && !job.degraus.contains(&Degrau::Torrent)
+            && degraus_de(&job.uri,false).contains(&Degrau::Torrent) {
+            let index=job.degraus.iter().position(|d|*d==Degrau::Entregar).unwrap_or(job.degraus.len());
+            job.degraus.insert(index,Degrau::Torrent);
+            if job.degrau>index {job.degrau+=1;}
+        }
         if matches!(job.state, State::Transferindo | State::Preparando { .. }) {
             job.state = State::Fila;
         }
@@ -2026,10 +2041,10 @@ mod tests {
     #[test]
     fn magnetico_nao_ganha_degrau_direto() {
         let d = degraus_de("magnet:?xt=urn:btih:aa", true);
-        assert_eq!(d, vec![Degrau::Debrid, Degrau::Entregar]);
-        // Sem conta, resta entregar ao sistema — e isso é honesto, não falha.
+        assert_eq!(d, vec![Degrau::Debrid, Degrau::Torrent, Degrau::Entregar]);
+        // Sem conta paga, o motor local baixa dentro da Vitrine.
         let d = degraus_de("magnet:?xt=urn:btih:aa", false);
-        assert_eq!(d, vec![Degrau::Entregar]);
+        assert_eq!(d, vec![Degrau::Torrent, Degrau::Entregar]);
         // HTTP comum tenta direto primeiro: é de graça e não gasta a conta.
         let d = degraus_de("https://algum/jogo.zip", true);
         assert_eq!(d, vec![Degrau::Direto, Degrau::Debrid, Degrau::Entregar]);
@@ -2049,8 +2064,8 @@ mod tests {
     #[test]
     fn quem_espera_um_aperto_nao_tranca_a_fila() {
         let mut q = Queue::nova();
-        // A primeira só pode ser entregue ao sistema (sem conta paga).
-        let parada = q.enfileirar("Magnetico", "magnet:?xt=urn:btih:aa", &raiz(), false, 1);
+        // Hospedagem sem acesso direto/RD exige ação explícita.
+        let parada = q.enfileirar("Hospedagem", "https://1fichier.com/?abc", &raiz(), false, 1);
         // A segunda é HTTP comum e tem arquivo.
         let anda = q.enfileirar("Direto", "https://x/a.zip", &raiz(), false, 2);
         q.get_mut(anda).unwrap().slots.push(Slot {
@@ -2274,4 +2289,14 @@ mod tests {
         assert_eq!(infohash_de_magnet("https://x/a.zip"), None);
         assert_eq!(infohash_de_magnet("magnet:?xt=urn:btih:curto"), None);
     }
+    #[test]
+    fn legacy_magnet_queue_gains_native_transport_without_restarting_finished_jobs(){
+        let mut q=Queue::nova();let uri="magnet:?xt=urn:btih:0123456789012345678901234567890123456789&tr=https%3A%2F%2Ftracker.invalid";
+        let id=q.enfileirar("fixture",uri,Path::new("C:/fixture"),false,0);
+        let job=q.get_mut(id).unwrap();job.uri="btih:0123456789012345678901234567890123456789".into();job.degraus=vec![Degrau::Entregar];job.state=State::Pausada;
+        on_boot(&mut q.jobs);assert_eq!(q.get(id).unwrap().degrau_atual(),Some(Degrau::Torrent));assert_eq!(q.get(id).unwrap().state,State::Pausada);
+        q.enfileirar("fixture",uri,Path::new("C:/fixture"),false,1);assert_eq!(q.get(id).unwrap().uri,uri);
+        let job=q.get_mut(id).unwrap();job.state=State::Pronta;job.degraus=vec![Degrau::Entregar];on_boot(&mut q.jobs);assert_eq!(q.get(id).unwrap().state,State::Pronta);assert_eq!(q.get(id).unwrap().degraus,vec![Degrau::Entregar]);
+    }
+
 }

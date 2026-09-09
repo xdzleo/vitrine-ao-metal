@@ -45,6 +45,10 @@ pub struct Source {
     pub downloads: Vec<Download>,
 }
 
+fn supported_uri(uri:&str)->bool{
+    if uri.starts_with("magnet:"){return crate::queue::infohash_de_magnet(uri).is_some();}
+    reqwest::Url::parse(uri).is_ok_and(|u|matches!(u.scheme(),"http"|"https")&&u.host_str().is_some())
+}
 impl Source {
     /// Interpreta o JSON de uma fonte.
     ///
@@ -60,7 +64,7 @@ impl Source {
     pub fn usable(&self) -> impl Iterator<Item = &Download> {
         self.downloads
             .iter()
-            .filter(|download| !download.title.is_empty() && !download.uris.is_empty())
+            .filter(|download| !download.title.is_empty() && download.uris.iter().any(|u|supported_uri(u)))
     }
 }
 
@@ -516,7 +520,7 @@ fn publish_cached(
                 source_name: source.name.clone(),
                 file_size: download.file_size.clone().unwrap_or_default(),
                 cover_url,
-                uri: download.uris.first().cloned().unwrap_or_default(),
+                uri: download.uris.iter().find(|u|supported_uri(u)).cloned().unwrap_or_default(),
             });
         }
     }
@@ -546,9 +550,9 @@ mod tests {
     const EXEMPLO: &str = r#"{
         "name": "Fonte de teste",
         "downloads": [
-            { "title": "Jogo Um", "uris": ["magnet:?xt=um"],
+            { "title": "Jogo Um", "uris": ["magnet:?xt=urn:btih:0000000000000000000000000000000000000001"],
               "uploadDate": "2026-01-02T03:04:05", "fileSize": "12 GB" },
-            { "title": "Jogo Dois", "uris": ["magnet:?xt=dois"] },
+            { "title": "Jogo Dois", "uris": ["magnet:?xt=urn:btih:0000000000000000000000000000000000000002"] },
             { "title": "Sem endereco", "uris": [] },
             { "uris": ["magnet:?xt=sem-titulo"] }
         ]
@@ -809,4 +813,17 @@ async fn fetch_named_icons(shared: &std::sync::Arc<Shared>, urls: &[String]) {
     // Publicar mesmo sem mudar texto: é o pulso que faz o vetor de ícones
     // reler o diretório e achar o que acabou de chegar.
     shared.publish(|s| s.working = false);
+
 }
+
+#[cfg(test)]
+    #[test]
+    #[ignore = "Read-only live snapshots downloaded by scripts/audit-sources.py"]
+    fn audited_public_sources_use_the_production_parser(){
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/source-audit");
+        for name in ["fitgirl","dodi","xatab","onlinefix","kaoskrew","gog","steamrip"]{
+            let bytes=std::fs::read(root.join(format!("{name}.json"))).unwrap();let source=Source::parse(&bytes).unwrap();
+            assert!(source.usable().count()>0);assert!(source.usable().all(|d|d.uris.iter().any(|u|supported_uri(u))));
+            println!("source={name} total={} usable={}",source.downloads.len(),source.usable().count());
+        }
+    }

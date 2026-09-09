@@ -53,6 +53,8 @@ fn main() {
             let _ = std::fs::copy(&source, destination.join(name));
         }
     }
+    println!("cargo:rerun-if-changed=vendor/aria2");
+    std::fs::copy("vendor/aria2/aria2c.exe",destination.join("aria2c.exe")).expect("copiar motor torrent verificado");
     for name in ["ambient", "symbols", "brand", "controllers"] {
         let source = std::path::Path::new("assets/console").join(name);
         let target = destination.join("assets/console").join(name);

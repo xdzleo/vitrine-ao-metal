@@ -1,56 +1,5 @@
-//! O serviço de download: a thread, o transporte, o disco e o retrato.
-//!
-//! # POR QUE NÃO HÁ UM MOTOR DE TORRENT AQUI DENTRO
-//!
-//! Esta é a decisão de topo deste subsistema, e ela contradiz de propósito o
-//! comentário de `launch.rs` — que continua certo no que diz. Os argumentos,
-//! do mais forte para o mais fraco:
-//!
-//! 1. **`panic = "abort"` está no `Cargo.toml`.** Um motor de torrent
-//!    desserializa bencode, mensagens de peer e respostas de DHT vindas de
-//!    máquinas arbitrárias da internet. Sob `panic = "abort"`, um `unwrap` ou
-//!    um fatiamento fora de faixa em qualquer caixa da árvore nova mata O
-//!    PROCESSO INTEIRO — sem desenrolar, sem `catch_unwind`, e tornando
-//!    decorativo todo o `PoisonError::into_inner` que este programa copia
-//!    religiosamente. Morreria junto a vigia que traz o menu de volta quando o
-//!    jogo fecha. Hoje o pior que este processo analisa é JSON de catálogo.
-//! 2. **O repouso é a característica que este programa mede de si mesmo** —
-//!    0,31% de um núcleo com 547 títulos. Uma sessão de torrent viva significa
-//!    DHT, porta de escuta e tarefas acordando para sempre, inclusive depois
-//!    que a fila esvaziou. Não medi quanto; não preciso, porque a decisão de
-//!    baixar por HTTP não paga nada disso.
-//! 3. **Nenhum motor empurra estatística.** O `librqbit` — que é o único
-//!    candidato maduro, Apache-2.0, compatível com a GPL-3.0 desta árvore —
-//!    não tem `subscribe`: o poll de meio em meio segundo seria escrito de
-//!    qualquer jeito. E nenhum traz fila nem política de semeadura: o
-//!    escalonador continua sendo nosso.
-//! 4. **MSRV.** `Cargo.toml` declara `rust-version = "1.75"` e o `librqbit` 9
-//!    é `edition = "2024"` (Rust ≥ 1.85). ISTO É INTENÇÃO, NÃO RESTRIÇÃO
-//!    MEDIDA — o compilador desta máquina é mais novo —, e é por isso que é o
-//!    argumento mais fraco dos quatro.
-//!
-//! CONSEQUÊNCIA DECLARADA, SEM EUFEMISMO: quem não tem conta paga não ganha
-//! download interno. Ganha exatamente o que já tinha —
-//! `launch::hand_to_system`, intacto. É o último degrau da cadeia, não um
-//! caminho apagado. E não semeamos: sem torrent local não há o que semear.
-//!
-//! # POR QUE O LAÇO NÃO É `while let Some(cmd) = inbox.recv().await`
-//!
-//! O molde que os outros serviços desta casa usam trata cada comando até o
-//! fim. Uma transferência de duas horas dentro de um braço desses significa
-//! DUAS HORAS SEM LER O INBOX: `Pausar`, `Cancelar` e `Olhando` nunca chegam,
-//! e o poll dos que estão em `Preparando` nunca roda — ou seja, a única
-//! vantagem real sobre a referência (preparar as tarefas 2, 3 e 4 no
-//! Real-Debrid enquanto a 1 desce) seria arquitetonicamente inalcançável.
-//!
-//! A forma correta, sem `tokio::select!` e portanto sem acrescentar a feature
-//! `macros`, é `timeout(prazo, inbox.recv())`. `UnboundedReceiver::recv` é
-//! CANCEL-SAFE — a documentação do tokio garante que, quando a outra metade
-//! vence, nenhuma mensagem foi consumida. Largar a espera no estouro do prazo
-//! não perde comando nenhum. Uma feature a menos por uma propriedade
-//! documentada.
-
-#![allow(dead_code)]
+//! Persistent download queue: Real-Debrid/HTTP and a lazy isolated BitTorrent
+//! worker. The renderer owns no sockets or peers. See docs/DOWNLOADS.md.
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -223,6 +172,7 @@ pub enum Command {
     ColarToken(String),
     /// Troca a pasta de destino. Uma lista fechada de unidades, sem digitar.
     Pasta(String),
+    TorrentSize(u64,u64),
     /// INTERNO: a tarefa de transferência avisando o laço. Nunca vem de fora.
     Fim {
         id: u64,
@@ -234,6 +184,7 @@ pub enum Command {
 pub enum Fim {
     /// Um arquivo terminou. Ainda pode haver outros.
     SlotPronto { nome: String, bytes: u64 },
+    TorrentPronto(Vec<queue::Slot>),
     /// Precisa tentar de novo — a rede caiu, o disco encheu.
     Espera(Why),
     /// Este degrau não serve.
@@ -326,16 +277,14 @@ impl Service {
 /// a pasta e o teto de simultâneos evaporariam sem erro e sem linha no
 /// relatório. Um arquivo por dono é mais barato que sincronizar dois
 /// escritores.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Prefs {
     pub pasta: String,
     pub simultaneos: usize,
     pub rd_client_id: String,
     pub rd_client_secret: String,
     pub rd_refresh: String,
-    /// A CREDENCIAL. Fica em `%LOCALAPPDATA%\Vitrine\baixar.txt`, fora do
-    /// repositório, junto das outras preferências — e nunca em log nem em
-    /// mensagem de erro.
+    /// Credencial protegida por DPAPI; nunca em Debug, log ou mensagem.
     pub rd_token: String,
 }
 
@@ -345,9 +294,7 @@ impl Prefs {
             simultaneos: 1,
             ..Default::default()
         };
-        let Ok(texto) = std::fs::read_to_string(raiz.join("baixar.txt")) else {
-            return out;
-        };
+        let texto=std::fs::read_to_string(raiz.join("baixar.txt")).unwrap_or_default();
         for linha in texto.lines() {
             let linha = linha.trim();
             if linha.is_empty() || linha.starts_with('#') {
@@ -367,31 +314,28 @@ impl Prefs {
                 _ => {}
             }
         }
+        let secret=raiz.join("real-debrid.dpapi");
+        if secret.is_file(){
+            out.rd_token.clear();out.rd_client_id.clear();out.rd_client_secret.clear();out.rd_refresh.clear();
+            if let Ok(text)=crate::secrets::load(&secret){
+                if let Ok(value)=serde_json::from_str::<serde_json::Value>(&text){
+                    out.rd_client_id=value["client_id"].as_str().unwrap_or("").into();
+                    out.rd_client_secret=value["client_secret"].as_str().unwrap_or("").into();
+                    out.rd_refresh=value["refresh"].as_str().unwrap_or("").into();out.rd_token=value["token"].as_str().unwrap_or("").into();
+                }
+            }
+        }else if !out.rd_token.is_empty(){let _ = out.gravar(raiz);}
         out
     }
 
-    /// Escrita atômica: `.parcial` e renomeia, como o resto da casa.
-    pub fn gravar(&self, raiz: &Path) {
-        let corpo = format!(
-            "# Como a Vitrine baixa. chave=valor. Este arquivo e escrito SO pela thread\n\
-             # de download; a tela de configuracoes nunca escreve aqui.\n\
-             # O token e uma credencial: nao mostre este arquivo para ninguem.\n\
-             pasta={}\nsimultaneos={}\nrd_client_id={}\nrd_client_secret={}\n\
-             rd_refresh={}\nrd_token={}\n",
-            self.pasta,
-            self.simultaneos,
-            self.rd_client_id,
-            self.rd_client_secret,
-            self.rd_refresh,
-            self.rd_token
-        );
-        let alvo = raiz.join("baixar.txt");
-        let _ = std::fs::create_dir_all(raiz);
-        let temp = raiz.join("baixar.parcial");
-        if std::fs::write(&temp, corpo).is_ok() {
-            let _ = std::fs::rename(&temp, &alvo);
-        }
+    /// Escrita atômica: preferências públicas + credenciais DPAPI do usuário.
+    pub fn gravar(&self, raiz: &Path) -> Result<(), String> {
+        let credentials=serde_json::json!({"client_id":self.rd_client_id,"client_secret":self.rd_client_secret,"refresh":self.rd_refresh,"token":self.rd_token});
+        crate::secrets::save_account(&raiz.join("real-debrid.dpapi"),&credentials.to_string())?;
+        let corpo=format!("# Preferências de download. Credenciais protegidas pelo Windows.\npasta={}\nsimultaneos={}\n",self.pasta,self.simultaneos);
+        crate::update_store::atomic(&raiz.join("baixar.txt"), corpo.as_bytes())
     }
+
 }
 
 /* ------------------------------------------------------------------ */
@@ -480,6 +424,7 @@ struct Mundo {
     prefs: Prefs,
     fila: Queue,
     rd: Option<debrid::Client>,
+    rd_checked:bool,
     http: reqwest::Client,
     /// Bytes já escritos pela transferência corrente. Um atômico por tarefa
     /// viva: o publicador lê sem esperar trava nenhuma.
@@ -593,6 +538,7 @@ impl Service {
                         ultimo_digest: 0,
                         velocidade: std::collections::HashMap::new(),
                         conta: String::new(),
+                        rd_checked:false,
                         status: String::new(),
                         device: None,
                         espera_disco: ESPERA_DISCO_S,
@@ -676,7 +622,7 @@ fn proximo_prazo(mundo: &Mundo) -> Option<Duration> {
         menor = Some(menor.map_or(em_segundos, |m| m.min(em_segundos)));
     }
 
-    menor.map(|s| Duration::from_millis((s * 1000).max(PUBLICA_MS.min(1000))))
+    menor.map(|s| Duration::from_millis(if mundo.olhando&&mundo.fila.should_tick(){(s*1000).min(PUBLICA_MS)}else{(s*1000).max(PUBLICA_MS.min(1000))}))
 }
 
 /// Um giro dos relógios.
@@ -687,6 +633,7 @@ async fn tique(
 ) {
     let agora = mundo.agora();
     mundo.fila.tique(agora, mundo.ultimo_byte);
+    for (&id,cancel) in &mundo.cancelar{if mundo.fila.get(id).is_none_or(|j|j.state!=State::Transferindo){cancel.store(true,Ordering::Release);}}
     poll_debrid(mundo).await;
     poll_device(mundo).await;
     publicar(mundo, worker, false);
@@ -756,7 +703,7 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
     } else {
         "outra Vitrine esta com a fila".to_string()
     };
-    let debrid_ok = mundo
+    let debrid_ok = mundo.rd_checked && mundo
         .rd
         .as_ref()
         .map(|c| c.tem_token() && !c.calado())
@@ -902,7 +849,8 @@ async fn tratar(
 ) {
     let agora = mundo.agora();
     match comando {
-        Command::Carregar => carregar(mundo),
+        Command::Carregar => {carregar(mundo);validar_conta(mundo).await;},
+        Command::TorrentSize(id,total)=>{if let Some(job)=mundo.fila.get_mut(id){job.total=total;}},
         Command::Enfileirar { titulo, uri } => {
             if !mundo.dona_da_fila {
                 mundo.status = "outra Vitrine esta com a fila".into();
@@ -967,11 +915,13 @@ async fn tratar(
         }
         Command::Olhando(sim) => mundo.olhando = sim,
         Command::Entrar => iniciar_device(mundo).await,
-        Command::ColarToken(token) => aplicar_token(mundo, token),
+        Command::ColarToken(token) => aplicar_token(mundo, token,false).await,
         Command::Pasta(nova) => {
-            mundo.prefs.pasta = nova;
-            mundo.prefs.gravar(&mundo.raiz);
-            mundo.status = "pasta trocada; vale para os proximos".into();
+            let previous=mundo.prefs.pasta.clone();mundo.prefs.pasta=nova;
+            match mundo.prefs.gravar(&mundo.raiz){
+                Ok(())=>mundo.status="Pasta trocada; vale para os próximos downloads".into(),
+                Err(_)=>{mundo.prefs.pasta=previous;mundo.status="Não foi possível salvar a pasta de download".into();}
+            }
         }
         Command::Fim { id, resultado } => terminou(mundo, id, resultado).await,
     }
@@ -993,6 +943,10 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
     mundo.velocidade.remove(&id);
 
     match resultado {
+        Fim::TorrentPronto(files)=>{
+            if let Some(job)=mundo.fila.get_mut(id){job.total=files.iter().map(|s|s.bytes).sum();job.slots=files;}
+            concluir(mundo,id);gravar_tarefa(mundo,id);
+        }
         Fim::SlotPronto { nome, bytes } => {
             let acabou = {
                 let Some(job) = mundo.fila.get_mut(id) else {
@@ -1023,7 +977,9 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
             gravar_tarefa(mundo, id);
         }
         Fim::Cancelada => {
-            mundo.fila.ceder_a_vaga(id, State::Pausada, agora);
+            // A Resume arriving while pause flushes must remain queued.
+            if mundo.fila.get(id).is_some_and(|job|job.state==State::Fila){return;}
+            if mundo.fila.get(id).is_some_and(|job|job.state==State::Transferindo){mundo.fila.ceder_a_vaga(id, State::Pausada, agora);}
         }
     }
 }
@@ -1132,6 +1088,28 @@ async fn comecar(
     let Some(job) = mundo.fila.get(id) else {
         return false;
     };
+    // A pause is asynchronous. Never create a second writer while the old
+    // worker is still flushing pieces/control files.
+    if mundo.cancelar.contains_key(&id){return false;}
+    if job.degrau_atual()==Some(Degrau::Torrent) {
+        let uri=job.uri.clone();let pasta=job.pasta.clone();
+        if !mundo.fila.tomar_a_vaga(id){return false;}
+        let progresso=Arc::new(AtomicU64::new(0));let cancelar=Arc::new(AtomicBool::new(false));
+        mundo.progresso.insert(id,progresso.clone());mundo.cancelar.insert(id,cancelar.clone());mundo.velocidade.insert(id,(0,agora));
+        let devolver=devolver.clone();
+        tokio::spawn(async move{
+            let result=crate::torrent::transfer(&uri,&pasta,&progresso,&cancelar,|total|{let _=devolver.send(Command::TorrentSize(id,total));}).await;
+            let resultado=match result {
+                Ok(files)=>Fim::TorrentPronto(files),
+                Err(crate::torrent::Error::Cancelled)=>Fim::Cancelada,
+                Err(crate::torrent::Error::Disk)=>Fim::Espera(Why::SemEspaco),
+                Err(crate::torrent::Error::Missing|crate::torrent::Error::Invalid)=>Fim::Degrau(Why::SemCaminho),
+                Err(crate::torrent::Error::Network)=>Fim::Espera(Why::Rede),
+            };
+            let _=devolver.send(Command::Fim{id,resultado});
+        });
+        gravar_tarefa(mundo,id);return true;
+    }
     let Some(indice) = job.atual() else {
         return false;
     };
@@ -1175,13 +1153,13 @@ async fn comecar(
                 mundo.fila.cair_de_degrau(id, Why::ContaRecusada, agora);
                 return false;
             };
-            let link = match rd.info(&debrid_id).await {
+            let link = if debrid_id=="hoster" {uri.clone()}else{match rd.info(&debrid_id).await {
                 Ok(info) => info.links.get(indice).cloned().unwrap_or_default(),
                 Err(erro) => {
                     reagir_ao_debrid(mundo, id, erro);
                     return false;
                 }
-            };
+            }};
             if link.is_empty() {
                 mundo.fila.cair_de_degrau(id, Why::SemCaminho, agora);
                 return false;
@@ -1281,6 +1259,8 @@ fn reagir_ao_debrid(mundo: &mut Mundo, id: u64, erro: debrid::Erro) {
 async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
     let agora = mundo.agora();
     let Some(job) = mundo.fila.get(id) else { return };
+    if !job.slots.is_empty(){return;}
+    let title=job.titulo.clone();
     let uri = job.uri.clone();
     let mut debrid_id = job.debrid_id.clone();
     let Some(rd) = mundo.rd.as_ref() else {
@@ -1288,6 +1268,16 @@ async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
         return;
     };
 
+    if (uri.starts_with("http://")||uri.starts_with("https://")) && !uri.split('?').next().unwrap_or("").ends_with(".torrent") {
+        match rd.unrestrict(&uri).await {
+            Ok(file)=>if let Some(job)=mundo.fila.get_mut(id){
+                job.total=file.filesize;job.debrid_id="hoster".into();
+                job.slots=vec![queue::Slot{nome:nome_de_uri(&file.filename,&title),bytes:file.filesize,pronto:false,validador:file.validador}];
+            },
+            Err(error)=>reagir_ao_debrid(mundo,id,error),
+        }
+        return;
+    }
     /* UMA REQUISIÇÃO BARATA ANTES DE GASTAR O `addMagnet`, trocando um erro
      * ambíguo por uma frase. E o teto vem da conta, não de um número
      * inventado. */
@@ -1326,7 +1316,7 @@ async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
         } else {
             uri.clone()
         };
-        match rd.add_magnet(&magnet).await {
+        match if magnet.starts_with("http"){rd.add_torrent_url(&magnet).await}else{rd.add_magnet(&magnet).await} {
             Ok(novo) => debrid_id = novo,
             Err(erro) => {
                 reagir_ao_debrid(mundo, id, erro);
@@ -1564,28 +1554,48 @@ async fn poll_device(mundo: &mut Mundo) {
             mundo.prefs.rd_client_secret = par.1;
             mundo.prefs.rd_refresh = tokens.refresh.clone();
             mundo.device = None;
-            aplicar_token(mundo, tokens.access);
+            aplicar_token(mundo, tokens.access,true).await;
         }
         Err(erro) => mundo.status = erro.frase(),
     }
 }
 
 /// Guarda o token e volta a falar com o Real-Debrid.
-fn aplicar_token(mundo: &mut Mundo, token: String) {
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        mundo.status = "isso nao parece um token".into();
-        return;
+async fn aplicar_token(mundo: &mut Mundo, token: String,oauth:bool) {
+    let token=token.trim().to_owned();
+    if token.is_empty() || token.len()>4096 {mundo.status="Chave inválida. Cole a chave completa do Real-Debrid.".into();return;}
+    let candidate=debrid::Client::new(token.clone());
+    match candidate.user().await {
+        Ok(account)=>{
+            let previous=mundo.prefs.clone();
+            mundo.prefs.rd_token=token;
+            if !oauth{mundo.prefs.rd_refresh.clear();mundo.prefs.rd_client_id.clear();mundo.prefs.rd_client_secret.clear();}
+            if mundo.prefs.gravar(&mundo.raiz).is_err(){mundo.prefs=previous;mundo.status="Não foi possível salvar a chave protegida pelo Windows".into();return;}
+            mundo.rd_checked=account.premium;
+            mundo.conta=if account.premium {"Real-Debrid conectado".into()}else{"Conta válida, sem assinatura Premium ativa".into()};
+            mundo.status=mundo.conta.clone();mundo.rd=account.premium.then_some(candidate);
+        }
+        Err(error)=>{mundo.status=format!("Chave não autorizada: {}. Confira a chave ou conecte novamente.",error.frase());if mundo.rd.is_none(){mundo.conta=mundo.status.clone();}}
     }
-    mundo.prefs.rd_token = token.clone();
-    mundo.prefs.gravar(&mundo.raiz);
-    mundo.rd = Some(debrid::Client::new(token));
-    mundo.status = "conta do Real-Debrid guardada".into();
-    mundo.conta.clear();
-    /* AS TAREFAS QUE JÁ CAÍRAM DO DEGRAU DO REAL-DEBRID NÃO VOLTAM SOZINHAS, e
-     * isso é de propósito: a pessoa acabou de mexer na conta, e mexer na fila
-     * por baixo dela seria mudar o que ela está olhando. O `A` na linha
-     * recomeça — que é uma tecla, com a resposta na tela. */
+}
+async fn validar_conta(mundo:&mut Mundo){
+    if mundo.rd_checked{return;}
+    let Some(rd)=mundo.rd.as_ref() else{return;};
+    let mut result=rd.user().await;
+    // OAuth refresh uses the same device grant, once per account validation.
+    // A rejected refresh is never retried in a loop.
+    if result.as_ref().err().is_some_and(debrid::Erro::de_conta) && !mundo.prefs.rd_refresh.is_empty() {
+        if let Ok(tokens)=debrid::token(&mundo.http,&mundo.prefs.rd_client_id,&mundo.prefs.rd_client_secret,&mundo.prefs.rd_refresh,true).await {
+            mundo.prefs.rd_token=tokens.access.clone();if !tokens.refresh.is_empty(){mundo.prefs.rd_refresh=tokens.refresh;}
+            if mundo.prefs.gravar(&mundo.raiz).is_err(){mundo.status="A sessão foi renovada, mas não pôde ser salva".into();}mundo.rd=Some(debrid::Client::new(tokens.access));
+            result=mundo.rd.as_ref().unwrap().user().await;
+        }
+    }
+    match result {
+        Ok(account) if account.premium=>{mundo.rd_checked=true;mundo.conta="Real-Debrid conectado".into();},
+        Ok(_)=>{mundo.rd=None;mundo.conta="Conta válida, sem assinatura Premium ativa".into();},
+        Err(e)=>{mundo.rd=None;mundo.conta=format!("Real-Debrid desconectado: {}. Conecte novamente nas configurações.",e.frase());}
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2043,6 +2053,39 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "scripts/torrent-local-smoke.py supplies an isolated local peer"]
+    fn torrent_queue_local_peer(){
+        use sha2::{Digest,Sha256};
+        let uri=std::env::var("VITRINE_TORRENT_FIXTURE").unwrap();
+        let root=std::path::PathBuf::from(std::env::var("VITRINE_TORRENT_ROOT").unwrap());
+        let expected=std::env::var("VITRINE_TORRENT_SHA256").unwrap();
+        let output=root.join("downloads");std::fs::create_dir_all(&root).unwrap();
+        super::Prefs{pasta:output.to_string_lossy().into_owned(),simultaneos:1,..Default::default()}.gravar(&root).unwrap();
+        let service=super::Service::start(root.clone());let mut version=0;
+        service.send(super::Command::Carregar);service.send(super::Command::Olhando(true));
+        service.send(super::Command::Enfileirar{titulo:"Local transport fixture".into(),uri:uri.clone()});
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(75);let mut paused=false;let mut done=false;
+        while std::time::Instant::now()<until {
+            if let Some(snapshot)=service.poll(&mut version){
+                for line in &snapshot.linhas {
+                    eprintln!("torrent fixture: {} {:.3} {}",line.rotulo,line.fracao,line.motivo);
+                    assert!(!matches!(line.rotulo.as_str(),"FALHOU"|"ENTREGUE AO SISTEMA"),"{}",line.motivo);
+                    if !paused&&line.fracao>0.02&&line.fracao<0.9 {
+                        service.send(super::Command::Pausar(line.id));
+                        service.send(super::Command::Retomar(line.id));paused=true;
+                    }
+                    if line.rotulo=="PRONTA"{done=true;}
+                }
+                if done{break;}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(paused,"Never observed actual peer progress");assert!(done,"Torrent did not finish inside the queue");
+        let mut files=Vec::new();for dir in std::fs::read_dir(output).unwrap().flatten(){if dir.path().is_dir(){files.push(dir.path().join("vitrine-public-test.bin"));}}
+        let file=files.into_iter().find(|p|p.is_file()).expect("Missing peer payload");
+        assert_eq!(format!("{:x}",Sha256::digest(std::fs::read(file).unwrap())),expected);
+    }
     use super::*;
 
     fn temp(nome: &str) -> PathBuf {
@@ -2095,7 +2138,7 @@ mod tests {
             rd_refresh: "RT".into(),
             rd_token: "TOKEN123".into(),
         };
-        p.gravar(&dir);
+        p.gravar(&dir).unwrap();
         let lido = Prefs::ler(&dir);
         assert_eq!(lido.pasta, "D:\\Jogos\\Vitrine");
         assert_eq!(lido.simultaneos, 2);
@@ -2105,7 +2148,9 @@ mod tests {
         std::fs::write(dir.join("baixar.txt"), "isto nao tem igual\nsimultaneos=0\n").unwrap();
         let lido = Prefs::ler(&dir);
         assert_eq!(lido.simultaneos, 1, "zero literal congelaria a fila");
-        assert!(lido.rd_token.is_empty());
+        assert_eq!(lido.rd_token,"TOKEN123","public settings corruption cannot erase protected credentials");
+        assert!(!std::fs::read_to_string(dir.join("baixar.txt")).unwrap().contains("TOKEN123"));
+        std::fs::write(dir.join("real-debrid.dpapi"),b"corrupt").unwrap();assert!(Prefs::ler(&dir).rd_token.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2119,7 +2164,7 @@ mod tests {
             simultaneos: 1,
             ..Default::default()
         }
-        .gravar(&dir);
+        .gravar(&dir).unwrap();
         let caminho = dir.join("baixar.txt");
         assert!(caminho.exists());
         // E NÃO em `preferencias.txt`, que é reescrito inteiro pelo alternador

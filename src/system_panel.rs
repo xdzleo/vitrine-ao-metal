@@ -13,15 +13,17 @@ pub enum Page {
     Boot,
     Updates,
     Audio,
+    Emulators,
 }
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
         Self::Display,
         Self::Network,
         Self::Storage,
         Self::Boot,
         Self::Updates,
         Self::Audio,
+        Self::Emulators,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -31,11 +33,13 @@ impl Page {
             Self::Boot => "Inicialização",
             Self::Updates => "Atualizações",
             Self::Audio => "Áudio",
+            Self::Emulators => "Clássicos",
         }
     }
 }
 #[derive(Clone, Debug)]
 pub enum Action {
+    Emulator(crate::emulators::Work),
     Audio(String),
     Update(crate::updater::Work),
     Boot(bool),
@@ -72,6 +76,7 @@ pub struct State {
     pub submit: bool,
 }
 pub enum Command {
+    Emulator(crate::emulators::Work),
     Audio(String),
     Update(crate::updater::Work),
     UpdateToken(zeroize::Zeroizing<String>),
@@ -81,6 +86,8 @@ pub enum Command {
     Display(crate::display_mode::Mode),
 }
 pub enum Event {
+    Classics(Vec<crate::installed::Game>,Snapshot),
+    EmulatorsBack,
     Progress(Page, String),
     UpdateReady,
     Snapshot(Snapshot),
@@ -106,9 +113,16 @@ impl Service {
                 .is_ok()
             };
             let mut updater = crate::updater::Client::default();
+            let mut emulation=crate::emulators::Browser::default();
             let mut fixture_output = "fixture-tv".to_owned();
             for command in commands {
                 let event = match command {
+                    Command::Read(Page::Emulators)=>{emulation=crate::emulators::Browser::default();match emulation.run(crate::emulators::Work::Home){Ok(out)=>Event::Snapshot(out.snapshot),Err(e)=>Event::Message(Page::Emulators,e)}},
+                    Command::Emulator(work)=>match emulation.run(work){
+                        Ok(out) if out.exit=>Event::EmulatorsBack,
+                        Ok(out)=>if let Some(games)=out.games{Event::Classics(games,out.snapshot)}else{Event::Snapshot(out.snapshot)},
+                        Err(error)=>Event::Message(Page::Emulators,error),
+                    },
                     Command::Audio(id) if fixture => {
                         fixture_output = id;
                         Event::Snapshot(audio_fixture(&fixture_output))
@@ -263,6 +277,7 @@ pub fn read(page: Page) -> Snapshot {
         ..Default::default()
     };
     match page {
+        Page::Emulators=>return crate::emulators::Browser::default().run(crate::emulators::Work::Home).map(|v|v.snapshot).unwrap_or_default(),
         Page::Audio => {
             snapshot.message="Escolha onde ouvir os jogos e a mídia. Chamadas e microfone permanecem como estão.".into();
             match crate::audio_outputs::list() {
@@ -627,7 +642,9 @@ fn sample(page: Page) -> Snapshot {
         }
         return s;
     }
+    if page==Page::Emulators{return crate::emulators::Browser::default().run(crate::emulators::Work::Home).map(|v|v.snapshot).unwrap_or_default();}
     let action = match page {
+        Page::Emulators=>Action::Emulator(crate::emulators::Work::Home),
         Page::Audio => Action::Audio("fixture-tv".into()),
         Page::Updates => Action::Update(crate::updater::Work::Token),
         Page::Boot => Action::Boot(true),

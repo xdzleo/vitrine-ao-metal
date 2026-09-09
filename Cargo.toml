@@ -9,13 +9,14 @@ exclude = ["vendor/xau-rs"]
 
 [package]
 name = "vitrine"
-version = "1.8.1"
+version = "1.8.2"
 edition = "2021"
 rust-version = "1.75"
 publish = false
 description = "Biblioteca de jogos nativa: Win32 + DirectX 12, com conta e conquistas do Xbox"
 
 [dependencies]
+base64 = "0.22"
 windows-core = "0.58"
 zeroize = "1"
 sha2 = "0.10"

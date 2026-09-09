@@ -87,6 +87,7 @@ pub(crate) fn start_process(uri: &str) -> Option<u32> {
 
 /// Preserve the actual launch handle so termination cannot target a reused PID.
 pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
+    if uri.starts_with(crate::emulators::PREFIX){return crate::emulators::start(uri).map_err(|e|eprintln!("emulador: {e}")).ok();}
     if let Some(aumid) = uri.strip_prefix(PACKAGE_PREFIX) {
         let pid = activate_package(aumid)?;
         unsafe { OpenProcess(PROCESS_SYNCHRONIZE | windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() }

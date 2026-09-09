@@ -2,8 +2,7 @@
 //!
 //! O QUE ELE É: o serviço pago que baixa o torrent pela gente e devolve um
 //! link HTTP comum, retomável por `Range`. Do lado do enxame a Vitrine é puro
-//! consumo — não há motor de torrent aqui, e a razão está escrita em
-//! `download.rs`.
+//! consumo. O caminho alternativo de torrent local fica em `torrent.rs`.
 //!
 //! O QUE ESTE ARQUIVO EVITA, e cada item é um defeito medido na referência:
 //!
@@ -547,6 +546,8 @@ pub struct Client {
     /// não entra em nada que a tela mostre.
     token: String,
     http: reqwest::Client,
+    base: String,
+    serial: tokio::sync::Mutex<()>,
     gate: Gate,
     /// Ligado ao primeiro 401. Enquanto estiver ligado, NENHUMA requisição sai.
     ///
@@ -577,6 +578,8 @@ impl Client {
                 .timeout(Duration::from_secs(PRAZO_S))
                 .build()
                 .unwrap_or_default(),
+            base: BASE.into(),
+            serial: tokio::sync::Mutex::new(()),
             gate: Gate::novo(),
             calado: std::sync::atomic::AtomicBool::new(false),
         }
@@ -605,6 +608,10 @@ impl Client {
         url: String,
         forma: Option<Vec<(&str, String)>>,
     ) -> Result<(u16, Vec<u8>), Erro> {
+        self.cru_body(metodo,url,forma,None).await
+    }
+    async fn cru_body(&self,metodo:reqwest::Method,url:String,forma:Option<Vec<(&str,String)>>,body:Option<Vec<u8>>)->Result<(u16,Vec<u8>),Erro>{
+        let _serial = self.serial.lock().await;
         if !self.tem_token() {
             return Err(Erro::SemToken);
         }
@@ -638,16 +645,19 @@ impl Client {
             pedido = pedido.form(&campos);
         }
 
-        let resposta = pedido
+        if let Some(bytes)=body{pedido=pedido.header("Content-Type","application/x-bittorrent").body(bytes);}
+        let mut resposta = pedido
             .send()
             .await
             .map_err(|erro| Erro::Rede(sem_segredo(&erro.to_string())))?;
         let status = resposta.status().as_u16();
-        let corpo = resposta
-            .bytes()
-            .await
-            .map_err(|erro| Erro::Rede(sem_segredo(&erro.to_string())))?
-            .to_vec();
+        let mut corpo = Vec::new();
+        while let Some(chunk) = resposta.chunk().await.map_err(|_| Erro::Rede("Resposta incompleta".into()))? {
+            if corpo.len() + chunk.len() > 8 * 1024 * 1024 {
+                return Err(Erro::Rede("Resposta excede o limite".into()));
+            }
+            corpo.extend_from_slice(&chunk);
+        }
 
         if status == 401 {
             /* O 401 CALA O CLIENTE. Todas as tarefas do degrau do Real-Debrid
@@ -662,7 +672,7 @@ impl Client {
 
     async fn get(&self, caminho: &str) -> Result<Vec<u8>, Erro> {
         let (status, corpo) = self
-            .cru(reqwest::Method::GET, format!("{BASE}{caminho}"), None)
+            .cru(reqwest::Method::GET, format!("{}{caminho}", self.base), None)
             .await?;
         if (200..300).contains(&status) {
             Ok(corpo)
@@ -713,12 +723,26 @@ impl Client {
         Ok(None)
     }
 
-    /// `POST /torrents/addMagnet`. Devolve o `id` do torrent do lado deles.
+    /// `PUT /torrents/addTorrent`, with bounded external metadata.
+    pub async fn add_torrent_url(&self,url:&str)->Result<String,Erro>{
+        if !self.tem_token() || self.calado() {return Err(Erro::SemToken);}
+        // No Authorization header is sent to the external metadata host.
+        let mut response=self.http.get(url).send().await.map_err(|_|Erro::Rede("Falha ao ler metadados do torrent".into()))?;
+        if !response.status().is_success(){return Err(Erro::Rede("Fonte de metadados indisponível".into()));}
+        let mut bytes=Vec::new();while let Some(chunk)=response.chunk().await.map_err(|_|Erro::Rede("Metadados incompletos".into()))? {
+            if bytes.len()+chunk.len()>4*1024*1024{return Err(Erro::Recusado{http:400,code:30,msg:"Metadados do torrent excedem o limite".into()});}bytes.extend_from_slice(&chunk);
+        }
+        let (status,body)=self.cru_body(reqwest::Method::PUT,format!("{}/torrents/addTorrent", self.base),None,Some(bytes)).await?;
+        if !(200..300).contains(&status){return Err(parse_error(status,&body));}
+        serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v|v["id"].as_str().map(str::to_owned))
+            .ok_or_else(||Erro::Rede("Resposta de torrent inválida".into()))
+    }
+
     pub async fn add_magnet(&self, magnet: &str) -> Result<String, Erro> {
         let (status, corpo) = self
             .cru(
                 reqwest::Method::POST,
-                format!("{BASE}/torrents/addMagnet"),
+                format!("{}/torrents/addMagnet", self.base),
                 Some(vec![("magnet", magnet.to_string())]),
             )
             .await?;
@@ -755,7 +779,7 @@ impl Client {
         let (status, corpo) = self
             .cru(
                 reqwest::Method::POST,
-                format!("{BASE}/torrents/selectFiles/{id}"),
+                format!("{}/torrents/selectFiles/{id}", self.base),
                 Some(vec![("files", lista)]),
             )
             .await?;
@@ -781,7 +805,7 @@ impl Client {
         let (status, corpo) = self
             .cru(
                 reqwest::Method::POST,
-                format!("{BASE}/unrestrict/link"),
+                format!("{}/unrestrict/link", self.base),
                 Some(vec![("link", link.to_string())]),
             )
             .await?;
@@ -805,7 +829,7 @@ impl Client {
         let (status, corpo) = self
             .cru(
                 reqwest::Method::DELETE,
-                format!("{BASE}/torrents/delete/{id}"),
+                format!("{}/torrents/delete/{id}", self.base),
                 None,
             )
             .await?;
@@ -1294,4 +1318,56 @@ mod tests {
             "240 ms e o teto exato de 250 por minuto; menos que isso e estourar"
         );
     }
+    #[test]
+    fn local_protocol_auth_hoster_torrent_and_stop_on_401() {
+        use std::{io::{Read,Write},net::TcpListener,time::Instant};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let server=std::thread::spawn(move || {
+            let mut requests=Vec::new();let deadline=Instant::now()+Duration::from_secs(15);
+            while requests.len()<7 {
+                let (mut socket,_)=match listener.accept(){Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{
+                    assert!(Instant::now()<deadline,"Missing protocol request");std::thread::sleep(Duration::from_millis(2));continue;
+                },Err(e)=>panic!("{e}")};
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request=Vec::new();let split=loop{let mut buf=[0u8;2048];let n=socket.read(&mut buf).unwrap();assert!(n>0);request.extend_from_slice(&buf[..n]);
+                    assert!(request.len()<16384);if let Some(at)=request.windows(4).position(|w|w==b"\r\n\r\n"){break at+4;}};
+                let header=String::from_utf8_lossy(&request[..split]).to_ascii_lowercase();
+                let length=header.lines().find_map(|l|l.strip_prefix("content-length:").and_then(|v|v.trim().parse::<usize>().ok())).unwrap_or(0);
+                while request.len()<split+length{let mut buf=[0u8;2048];let n=socket.read(&mut buf).unwrap();assert!(n>0);request.extend_from_slice(&buf[..n]);}
+                let number=requests.len();let (status,body)=match number{
+                    0=>(200,r#"{"username":"fixture","type":"premium","premium":3600}"#),
+                    1=>(200,r#"{"filename":"fixture.bin","filesize":64,"download":"https://fixture.invalid/file"}"#),
+                    2=>(200,"d4:infod4:name7:fixtureee"),
+                    3|4=>(201,r#"{"id":"fixture-id"}"#),
+                    5=>(204,""),_ =>(401,r#"{"error":"bad_token","error_code":8}"#)
+                };
+                requests.push((header,request[split..split+length].to_vec()));
+                write!(socket,"HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }requests
+        });
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut client=Client::new("test-only-secret".into());client.base=base.clone();
+            client.http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+            assert!(client.user().await.unwrap().premium);
+            assert_eq!(client.unrestrict("https://host.invalid/a?x=1&y=2").await.unwrap().filename,"fixture.bin");
+            assert_eq!(client.add_torrent_url(&format!("{base}/metadata")).await.unwrap(),"fixture-id");
+            assert_eq!(client.add_magnet("magnet:?xt=urn:btih:0123456789012345678901234567890123456789").await.unwrap(),"fixture-id");
+            client.select("fixture-id",&[]).await.unwrap();
+            assert_eq!(client.user().await.unwrap_err(),Erro::SemToken);
+            assert_eq!(client.user().await.unwrap_err(),Erro::SemToken);
+            assert!(!format!("{client:?}").contains("test-only-secret"));
+        });
+        let requests=server.join().unwrap();assert_eq!(requests.len(),7);
+        for (i,(headers,_)) in requests.iter().enumerate(){assert_eq!(headers.contains("authorization: bearer test-only-secret"),i!=2);}
+        assert!(requests[1].0.starts_with("post /unrestrict/link "));
+        assert_eq!(String::from_utf8_lossy(&requests[1].1),"link=https%3A%2F%2Fhost.invalid%2Fa%3Fx%3D1%26y%3D2");
+        assert!(requests[3].0.starts_with("put /torrents/addtorrent "));
+        assert_eq!(requests[3].1,b"d4:infod4:name7:fixtureee");
+        assert_eq!(requests[5].1,b"files=all");
+    }
+
 }

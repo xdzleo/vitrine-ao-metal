@@ -200,6 +200,18 @@ impl State {
 mod tests {
     use super::*;
     #[test]
+    fn repeated_back_never_exits_even_with_accept_or_confirm_selected(){
+        for page in [Page::Home,Page::Quick,Page::Power,Page::Performance,Page::Confirm(PowerAction::Exit),Page::Confirm(PowerAction::CloseGame)] {
+            for playing in [false,true] {
+                let mut state=State::default();state.open(page);state.confirm_yes=true;
+                for _ in 0..100 {
+                    let action=state.step(Input{back:true,accept:true,..Default::default()},5,playing);
+                    assert!(!matches!(action,Action::Power(_)));
+                }
+            }
+        }
+    }
+    #[test]
     fn capture_and_metrics_require_an_explicit_selection(){
         let mut s=State::default();s.open(Page::Quick);s.selected=7;
         let accept=Input{accept:true,..Default::default()};
