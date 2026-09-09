@@ -131,3 +131,22 @@ Consulte CLASSICS-ART.md. Ao terminar a publicação 1.8.4, só restam as duas
 validações externas já registradas: credencial RD válida e testes físicos de
 controle/jogo. Pausar o heartbeat nesse ponto; não gastar limite repetindo
 testes aprovados ou a chave recusada.
+
+### Publicação concluída e continuação pausada
+
+1.8.4 publicada em https://github.com/xdzleo/vitrine-ao-metal/releases/tag/v1.8.4 .
+Tag/commit `c42516f6a41dde3ce0c91394026289cb7c26bc2c`, release privada 385418152.
+Setup de 66.560.101 bytes e Dashboard de 66.324.719 bytes, checksums e
+VALIDATION.json tiveram SHA256 confirmado pelo GitHub. Nenhuma release anterior
+foi alterada. `artifacts/releases/1.8.4/publication.json` contém os resultados.
+
+Instalador: 55 arquivos conferidos, Program Files/Registro/atalhos, atualização,
+execução GUI oculta em 4K e desinstalação preservando dados. Evidência:
+`artifacts/installer-smoke/1788949195284069000`. Pacote Dashboard conferido pelo
+verificador real, supervisor mínimo 1.8.0, sem ativar versão no perfil real:
+`artifacts/update-package-1.8.4-test.log`.
+
+Heartbeat `concluir-corre-es-da-vitrine` pausado após a publicação em 09/09/2026.
+Não criar outra continuação nem repetir verificações sem nova solicitação ou
+mudança relevante. Continuam pendentes a chave RD autorizada e o teste físico
+de Guide/Retomar com jogo/monitor. Não se afirma que essas validações passaram.
