@@ -13,6 +13,28 @@ pub type Result<T> = std::result::Result<T, String>;
 pub const PROTOCOL: u32 = 1;
 pub const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 pub const MAX_PAYLOAD: u64 = 1024 * 1024 * 1024;
+/// User-writable slots must never inherit an elevated supervisor token.
+pub fn can_run_slots() -> bool {
+    use windows::Win32::{Foundation::*, Security::*, System::Threading::*};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut bytes = 0;
+        let valid = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut bytes,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        valid && elevation.TokenIsElevated == 0
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileInfo {
     pub bytes: u64,

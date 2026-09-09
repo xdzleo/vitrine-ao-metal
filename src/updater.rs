@@ -149,6 +149,9 @@ impl Client {
     pub fn run(&mut self, work: Work, progress: impl Fn(String)) -> Result<bool> {
         match work {
             Work::Apply => {
+                if !store::can_run_slots() {
+                    return Err("Abra a Vitrine sem Executar como administrador para aplicar uma atualização pelo menu.".into());
+                }
                 store::activate(
                     &store::root(),
                     self.staged.as_deref().ok_or("Nenhuma versão preparada")?,

@@ -612,7 +612,7 @@ unsafe fn run() -> windows::core::Result<()> {
             .with_file_name("vitrine.exe"),
     );
     let base=exe.parent().unwrap_or(Path::new(".")).to_owned();
-    let updates_enabled=!test||args.iter().any(|s|s=="--test-updates");
+    let updates_enabled=if test{cfg!(debug_assertions)&&args.iter().any(|s|s=="--test-updates")}else{update_store::can_run_slots()};
     let child_args = args
         .iter()
         .position(|a| a == "--")

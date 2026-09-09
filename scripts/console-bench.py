@@ -8,7 +8,7 @@ import json,os,re,subprocess,time,shutil
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'artifacts/console-bench'/str(time.time_ns());OUT.mkdir(parents=True)
 NEW=ROOT/'target/release/vitrine.exe'
-OLD=ROOT/'artifacts/releases/1.6.0/payload/vitrine.exe'
+OLD=Path(os.environ.get('VITRINE_BENCH_BASELINE',str(ROOT/'artifacts/releases/1.7.0/payload/vitrine.exe')))
 def output(exe,args):
     return subprocess.check_output([str(exe),*args],cwd=ROOT,text=True,encoding='utf-8',creationflags=0x08000000,timeout=20)
 installed=output(NEW,['--instalados'])

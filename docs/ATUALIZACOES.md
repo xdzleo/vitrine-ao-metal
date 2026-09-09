@@ -18,6 +18,8 @@ limitado a quatro atualizações por segundo durante o download.
 
 - O Setup instala o supervisor estável em Program Files. Atualizações do painel
   ficam em AppData/Local/Vitrine/updates/versions, uma pasta por versão/pacote.
+- Slots por usuário nunca são executados com token de administrador. Se o supervisor
+  estiver elevado, abre somente a instalação original de Program Files.
 - O pacote preserva a instalação original, não substitui o supervisor, não cria
   serviço privilegiado e não solicita elevação para atualizar o painel.
 - A API do repositório fornece o SHA-256 do asset. O download precisa bater com

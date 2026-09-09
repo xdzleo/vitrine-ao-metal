@@ -52,7 +52,7 @@ As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build 
 copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
 três vezes mais lenta.
 
-Para instalar, execute **`Vitrine-1.7.0-Setup.exe`**. Ele instala em
+Para instalar, execute **`Vitrine-1.8.0-Setup.exe`**. Ele instala em
 `C:\Program Files\Vitrine`, cria os atalhos e registra a Vitrine e o
 desinstalador no Windows. Inclui as DLLs, o auxiliar Steam, as artes e o
 runtime Visual C++ quando necessário. A versão instalada abre sem terminal.
@@ -175,3 +175,6 @@ nenhum. O `IG_` no caminho do dispositivo é o que separa as duas.
 Launchers podem ser navegados pelo controle em uma tela nativa DX12, com UI Automation
 isolada em processo auxiliar, teclado na tela e alternativas de teclado/mouse.
 [Uso e limites](docs/ASSISTENTE.md) · [Roteiro HYPER CONSOLE](docs/HYPER-CONSOLE.md).
+
+Sistema, sessão, captura e configurações nativas: [SISTEMA-CONSOLE.md](docs/SISTEMA-CONSOLE.md).
+Atualização do painel e reversão de versão: [ATUALIZACOES.md](docs/ATUALIZACOES.md).

@@ -65,6 +65,9 @@ try:
     send(7);send(0,update_confirm=True,system_approve=False);send(1,update_confirm=False)
     report['update_rollback_cancel']=True
     send(7);send(0);check(system_busy=False);report['update_forget_button']=True
+    send(9,system_page='Audio',system_busy=False);check(system_rows=3);capture(7)
+    send(7);send(0);check(system_busy=False,system_selected=1);capture(8)
+    report['audio_output_selection_fixture']=True
     send(1,screen='Settings');report['back_to_settings']=True
     U.PostMessageW(h,0x10,0,0);app.wait(timeout=8);assert app.returncode==0
 finally:

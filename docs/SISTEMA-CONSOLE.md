@@ -1,6 +1,6 @@
-# Sistema e sessão — desenvolvimento após 1.7.0
+# Sistema e sessão — Vitrine 1.8.0
 
-Estas mudanças ainda não pertencem ao instalador publicado 1.7.0.
+Estas mudanças integram o instalador 1.8.0. O instalador anterior 1.7.0 não as contém.
 
 ## Implementado
 
@@ -10,7 +10,7 @@ Estas mudanças ainda não pertencem ao instalador publicado 1.7.0.
   se PID, instante de criação e caminho do executável ainda corresponderem ao
   registro salvo. Não abre outra cópia e não encerra processos sem essa identidade.
 - Configurações → Sistema: resolução/frequência, Wi-Fi, destino de downloads e
-  inicialização. O trabalho de sistema ocorre num worker, fora da renderização.
+  inicialização, atualizações e saída de áudio. O trabalho de sistema ocorre num worker, fora da renderização.
 - Mudança de vídeo com confirmação independente do DX12 e reversão em 15 segundos.
   O registro de reversão é gravado antes de alterar o modo. Se o auxiliar falhar,
   a abertura seguinte também tenta restaurar o modo anterior.
@@ -81,7 +81,7 @@ física do controle nem sincronização audiovisual com equipamento externo.
 - AMF/QSV/software têm seleção implementada, mas só NVENC foi exercitado aqui.
 - Gravação HDR, sincronização audiovisual precisa e sessões longas ainda precisam
   de validação. O vídeo atual é SDR, até 60 FPS. Não existe medidor universal de FPS do jogo.
-- Ainda faltam galeria por controle, seleção da saída de áudio, pareamento, gestão
+- Ainda faltam galeria por controle, pareamento, gestão
   completa de jogos/volumes, provisionamento de conta e
   retomada de jogos suspensos. Esta entrega não fecha o roadmap de console.
 
@@ -103,3 +103,21 @@ Atualização por slots e reversão estão implementadas após 1.7.0; detalhes e
 em [ATUALIZACOES.md](ATUALIZACOES.md). O teste de processos
 artifacts/update-recovery/1788924749754493500/result.json passou em cinco cenários.
 A tela e seus botões passaram em artifacts/system-panel/1788924736899314700/result.json.
+
+## Saída de áudio
+
+Sistema → Áudio lista saídas de reprodução ativas. A seleção afeta jogos e mídia;
+microfone, saída de chamadas e volumes permanecem como estavam. O worker verifica
+a identidade e o estado do endpoint antes de aplicar. Falhas parciais restauram
+os valores anteriores sem sobrescrever uma escolha concorrente de outro app.
+
+A enumeração usa MMDeviceAPI documentada. A troca do padrão usa IPolicyConfig,
+uma interface que não integra o SDK público; sua disponibilidade é verificada
+em runtime. Referência de ABI: [EarTrumpet IPolicyConfig](https://github.com/File-New-Project/EarTrumpet/blob/master/EarTrumpet/Interop/MMDeviceAPI/IPolicyConfig.cs).
+Se não estiver disponível, o menu informa a limitação e não habilita a seleção.
+Alguns jogos não acompanham a troca de saída e precisam ser reabertos.
+
+Validação: --audio-output-check chamou o backend real nesta máquina mantendo os
+valores atuais (1 saída conectada). A troca física entre duas saídas não foi
+exercitada. O teste de UI usou três endpoints simulados e revisou a tela 4K.
+Testes de transação cobrem falha parcial e alteração concorrente.

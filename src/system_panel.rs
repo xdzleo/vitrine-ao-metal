@@ -12,14 +12,16 @@ pub enum Page {
     Storage,
     Boot,
     Updates,
+    Audio,
 }
 impl Page {
-    pub const ALL: [Page; 5] = [
+    pub const ALL: [Page; 6] = [
         Self::Display,
         Self::Network,
         Self::Storage,
         Self::Boot,
         Self::Updates,
+        Self::Audio,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -28,11 +30,13 @@ impl Page {
             Self::Storage => "Armazenamento",
             Self::Boot => "Inicialização",
             Self::Updates => "Atualizações",
+            Self::Audio => "Áudio",
         }
     }
 }
 #[derive(Clone, Debug)]
 pub enum Action {
+    Audio(String),
     Update(crate::updater::Work),
     Boot(bool),
     Display(crate::display_mode::Mode),
@@ -68,6 +72,7 @@ pub struct State {
     pub submit: bool,
 }
 pub enum Command {
+    Audio(String),
     Update(crate::updater::Work),
     UpdateToken(zeroize::Zeroizing<String>),
     Boot(bool),
@@ -101,8 +106,22 @@ impl Service {
                 .is_ok()
             };
             let mut updater = crate::updater::Client::default();
+            let mut fixture_output = "fixture-tv".to_owned();
             for command in commands {
                 let event = match command {
+                    Command::Audio(id) if fixture => {
+                        fixture_output = id;
+                        Event::Snapshot(audio_fixture(&fixture_output))
+                    }
+                    Command::Read(Page::Audio) if fixture => {
+                        Event::Snapshot(audio_fixture(&fixture_output))
+                    }
+                    Command::Audio(id) => {
+                        let result = crate::audio_outputs::select(&id);
+                        let mut snapshot = read(Page::Audio);
+                        snapshot.message = result.unwrap_or_else(|e| e);
+                        Event::Snapshot(snapshot)
+                    }
                     Command::Update(_) | Command::UpdateToken(_) if fixture => Event::Message(
                         Page::Updates,
                         "Teste: atualização simulada; instalação preservada".into(),
@@ -244,6 +263,39 @@ pub fn read(page: Page) -> Snapshot {
         ..Default::default()
     };
     match page {
+        Page::Audio => {
+            snapshot.message="Escolha onde ouvir os jogos e a mídia. Chamadas e microfone permanecem como estão.".into();
+            match crate::audio_outputs::list() {
+                Ok((outputs, can_switch)) => {
+                    if outputs.is_empty() {
+                        snapshot.message = "Nenhuma saída de áudio conectada".into();
+                    } else if !can_switch {
+                        snapshot.message =
+                            "Troca de saída não disponível nesta versão do Windows".into();
+                    }
+                    snapshot.rows = outputs
+                        .into_iter()
+                        .map(|o| Row {
+                            key: o.id.clone(),
+                            label: o.name,
+                            detail: if o.console && o.media {
+                                "Em uso para jogos e mídia"
+                            } else if o.console {
+                                "Em uso para jogos"
+                            } else if o.media {
+                                "Em uso para mídia"
+                            } else {
+                                "Selecionar saída"
+                            }
+                            .into(),
+                            action: Action::Audio(o.id),
+                            enabled: can_switch,
+                        })
+                        .collect();
+                }
+                Err(e) => snapshot.message = e,
+            }
+        }
         Page::Updates => return crate::updater::Client::default().snapshot(None),
         Page::Boot => {
             snapshot.message = crate::console_boot::status();
@@ -576,6 +628,7 @@ fn sample(page: Page) -> Snapshot {
         return s;
     }
     let action = match page {
+        Page::Audio => Action::Audio("fixture-tv".into()),
         Page::Updates => Action::Update(crate::updater::Work::Token),
         Page::Boot => Action::Boot(true),
         Page::Display => Action::Display(crate::display_mode::Mode {
@@ -611,5 +664,31 @@ fn sample(page: Page) -> Snapshot {
             action,
             enabled: true,
         }],
+    }
+}
+
+fn audio_fixture(selected: &str) -> Snapshot {
+    Snapshot {
+        page: Page::Audio,
+        message: "Saídas de teste; áudio real preservado".into(),
+        rows: [
+            ("fixture-tv", "TV · HDMI"),
+            ("fixture-headset", "Headset sem fio"),
+            ("fixture-speakers", "Alto-falantes"),
+        ]
+        .into_iter()
+        .map(|(id, label)| Row {
+            key: id.into(),
+            label: label.into(),
+            detail: if id == selected {
+                "Em uso para jogos e mídia"
+            } else {
+                "Selecionar saída"
+            }
+            .into(),
+            action: Action::Audio(id.into()),
+            enabled: true,
+        })
+        .collect(),
     }
 }

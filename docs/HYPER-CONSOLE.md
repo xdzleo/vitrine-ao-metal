@@ -42,7 +42,7 @@ HYPER SHELL (Rust, DirectX 12)
 | Boot direto → Home, sem Explorer visível | Política CustomShell por conta implementada em desenvolvimento; login real ainda não validado |
 | Home com jogo atual e acesso aos conteúdos | Implementação 1.7.0; histórico persistente e reidentificação de sessão implementados após 1.7.0 |
 | Menu PS/Xbox: retomar, Home, áudio, fechar jogo e energia | Implementação 1.7.0; captura, gravação com áudio e CPU/RAM implementados após 1.7.0 |
-| Configurações nativas de áudio/energia | Volume/mudo e desligar/reiniciar com confirmação na 1.7.0; seleção da saída ainda pendente |
+| Configurações nativas de áudio/energia | Volume/mudo e desligar/reiniciar com confirmação na 1.7.0; seleção da saída implementada após 1.7.0, troca física ainda não validada |
 | Configurações nativas de rede/display | Implementadas após 1.7.0; bancada física adicional pendente |
 | Apps e armazenamento | Assistente de launchers e pasta de downloads existem; gerenciamento completo pendente |
 | Watchdog separado e Recovery | Implementação 1.6.0: recuperação por controle independente do DX12 |

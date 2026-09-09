@@ -24,6 +24,7 @@ mod shell_link;
 mod console_model;
 mod console_layout;
 mod system_audio;
+mod audio_outputs;
 mod console_power;
 mod bridge_model;
 mod bridge_win;
@@ -891,6 +892,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 println!("{}",serde_json::json!({"current_display":display_mode::current().ok(),"pages":output}));
                 if initialized{windows::Win32::System::Com::CoUninitialize();}return Ok(());
             }
+            "--audio-output-check" => {println!("{}",serde_json::json!({"active_outputs":audio_outputs::check_unchanged().map_err(|e|windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),e))?,"roles_unchanged":true}));return Ok(());},
             "--audio-check" => {
                 let snapshot=system_audio::check_native()?;
                 println!("Core Audio: leitura, volume e mudo verificados sem mudar valores; saída={} volume={} mute={}",snapshot.device,snapshot.percent,snapshot.muted);
@@ -2534,6 +2536,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if !ui.system.busy{
                     ui.system.selected=ui.system.selected.saturating_add(pending.down as usize).min(ui.system.snapshot.rows.len().saturating_sub(1)).saturating_sub(pending.up as usize);
                     if pending.accept {if let Some(row)=ui.system.snapshot.rows.get(ui.system.selected).filter(|r|r.enabled){match row.action.clone(){
+                        system_panel::Action::Audio(id)=>{ui.system.busy=system_panel.send(system_panel::Command::Audio(id));},
                         system_panel::Action::Update(work)=>{
                             if work==updater::Work::Token{ui.system.update_token=true;ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
                             else if work.restart(){
