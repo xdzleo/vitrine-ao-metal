@@ -1028,15 +1028,29 @@ async fn agendar(
         .map(|j| j.id)
         .collect();
     for id in sem_arquivo {
+        /* Hospedagem com API pública diz o nome e o tamanho de verdade: o
+         * endereço da página (`/u/abc123`) não tem extensão, e um arquivo sem
+         * `.rar` não é reconhecido por quem extrai. */
+        let native = mundo
+            .fila
+            .get(id)
+            .and_then(|job| queue::resolve_native(&job.uri).map(|_| job.uri.clone()));
+        let info = match native {
+            Some(uri) => native_info(&mundo.http, &uri).await,
+            None => None,
+        };
         if let Some(job) = mundo.fila.get_mut(id) {
-            let nome = nome_de_uri(&job.uri, &job.titulo);
+            let (nome, bytes) = match info {
+                Some((nome, bytes)) => (nome_de_uri(&nome, &job.titulo), bytes),
+                None => (nome_de_uri(&job.uri, &job.titulo), 0),
+            };
             job.slots.push(Slot {
                 nome,
                 // Zero quer dizer "ainda não sei". O `Content-Length` da
                 // resposta preenche, e `resume_action` sabe conviver com o
                 // desconhecido — inventar um tamanho aqui faria a conferência
                 // final reprovar um arquivo que estava certo.
-                bytes: 0,
+                bytes,
                 pronto: false,
                 validador: String::new(),
             });
@@ -1178,8 +1192,9 @@ async fn comecar(
                 }
             }
         }
+        // A página de uma hospedagem com API vira o endereço do arquivo.
         Some(Degrau::Direto) => (
-            uri,
+            queue::resolve_native(&uri).unwrap_or(uri),
             Esperado {
                 bytes: slot.bytes,
                 validador: slot.validador.clone(),
@@ -1487,6 +1502,26 @@ fn nome_de_caminho(caminho: &str) -> String {
 /// de terceiro, pode trazer `?` e `&` — que o Windows recusa — e pode vir
 /// vazio numa URL terminada em barra. Cair no título é melhor que criar um
 /// arquivo sem nome, e melhor que falhar.
+/// Nome e tamanho do arquivo de uma hospedagem com API pública. Hoje só o
+/// PixelDrain (`GET /api/file/{id}/info`). `None` em qualquer falha: o
+/// download segue com o nome do endereço e o tamanho do `Content-Length`.
+async fn native_info(http: &reqwest::Client, uri: &str) -> Option<(String, u64)> {
+    let file = queue::resolve_native(uri)?;
+    let info = file.strip_suffix("?download")?.to_string() + "/info";
+    let response = http
+        .get(&info)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let body: serde_json::Value = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
+    let name = body.get("name")?.as_str()?.trim();
+    let size = body.get("size")?.as_u64()?;
+    (!name.is_empty() && size > 0).then(|| (name.to_string(), size))
+}
+
 fn nome_de_uri(uri: &str, titulo: &str) -> String {
     let sem_consulta = uri.split(['?', '#']).next().unwrap_or(uri);
     let bruto = sem_consulta.rsplit('/').next().unwrap_or("");
@@ -1675,7 +1710,7 @@ async fn transferir(
     let resposta = http
         .get(endereco)
         .header("Range", format!("bytes={local}-"))
-        // MUTACAO: cabecalho identity removido
+        .header("Accept-Encoding", "identity")
         .send()
         .await
         .map_err(|_| Parada::Espera(Why::Rede))?;
@@ -1688,6 +1723,18 @@ async fn transferir(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
+    /* UMA PÁGINA NÃO É O JOGO. Hospedagem desconhecida costuma responder 200
+     * com HTML de espera — tamanho plausível, status certo, nenhum byte do
+     * arquivo. Recusar aqui faz a tarefa cair para o caminho seguinte
+     * (Real-Debrid, ou entregar ao navegador) em vez de gravar a página. */
+    if (200..300).contains(&status)
+        && pegar("content-type").is_some_and(|tipo| tipo.trim_start().to_ascii_lowercase().starts_with("text/html"))
+    {
+        return Err(Parada::Recusada {
+            why: Why::Pagina,
+            frase: "o endereço abriu uma página, não o arquivo",
+        });
+    }
     let content_range = pegar("content-range");
     let content_length = resposta.content_length();
     let content_encoding = pegar("content-encoding");
@@ -1823,7 +1870,7 @@ pub fn baixar_uma_vez(url: &str, alvo: &Path, esperado_bytes: u64) -> Result<u64
         .build()
         .map_err(|e| e.to_string())?;
     let http = reqwest::Client::builder()
-        // MUTACAO no_gzip removido
+        .no_gzip()
         .read_timeout(Duration::from_secs(LEITURA_S))
         .build()
         .map_err(|e| e.to_string())?;
@@ -2344,6 +2391,55 @@ mod tests {
         assert!(livre.is_some(), "subiu ate achar onde medir");
         assert!(livre.unwrap() > 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O transporte DE PRODUÇÃO: manda `identity` de verdade (o teste acima só
+    /// monta um pedido à mão), e uma resposta em HTML vira `Why::Pagina` sem
+    /// gravar um byte — a página de espera de uma hospedagem não pode virar
+    /// o "arquivo do jogo".
+    #[test]
+    fn transporte_manda_identity_e_recusa_pagina_html() {
+        use std::io::{BufRead, BufReader, Write as _};
+        let ouvinte = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let Ok((mut fluxo, _)) = ouvinte.accept() else { return };
+            let mut leitor = BufReader::new(fluxo.try_clone().unwrap());
+            let mut cabecalhos = String::new();
+            loop {
+                let mut linha = String::new();
+                if leitor.read_line(&mut linha).unwrap_or(0) == 0 || linha.trim().is_empty() {
+                    break;
+                }
+                cabecalhos.push_str(&linha.to_ascii_lowercase());
+            }
+            let corpo = b"<html>espere 5 segundos</html>";
+            let _ = write!(
+                fluxo,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                corpo.len()
+            );
+            let _ = fluxo.write_all(corpo);
+            let _ = tx.send(cabecalhos);
+        });
+        let dir = temp("pagina-html");
+        let alvo = dir.join("Jogo.part1.rar");
+        let http = reqwest::Client::builder().no_gzip().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resultado = runtime.block_on(transferir(
+            &http,
+            &format!("http://127.0.0.1:{porta}/u/abc"),
+            &alvo,
+            &Esperado { bytes: 0, validador: String::new() },
+            &Arc::new(AtomicU64::new(0)),
+            &Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(matches!(resultado, Err(Parada::Recusada { why: Why::Pagina, .. })));
+        assert!(!alvo.exists() && !alvo_parcial(&alvo).exists(), "nenhum byte da página no disco");
+        let cabecalhos = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(cabecalhos.contains("accept-encoding: identity"), "{cabecalhos}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Um servidor HTTP mínimo, numa thread, que honra `Range`.

@@ -68,6 +68,45 @@ impl Source {
     }
 }
 
+/// Um arquivo `.json` no disco usado como fonte: `D:\fontes\fitgirl.json` ou
+/// `file:///D:/fontes/fitgirl.json`.
+///
+/// POR QUE EXISTE: parte das fontes mais usadas (as do `hydralinks.cloud`)
+/// fica atrás da verificação anti-robô do Cloudflare, que responde 403 a
+/// qualquer programa. O Hydra 4 não sente porque quem baixa é o servidor dele.
+/// Aqui não se contorna a verificação: a pessoa abre o endereço no navegador,
+/// salva o arquivo e cadastra o caminho. "Atualizar fontes" relê o arquivo.
+pub fn local_path(url: &str) -> Option<PathBuf> {
+    let url = url.trim();
+    let raw = if let Some(rest) = url.strip_prefix("file:///") {
+        rest.replace("%20", " ")
+    } else {
+        let bytes = url.as_bytes();
+        let drive = bytes.len() > 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        if !drive {
+            return None;
+        }
+        url.to_string()
+    };
+    let path = PathBuf::from(raw);
+    let is_json = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    (is_json && path.is_file()).then_some(path)
+}
+
+/// A resposta é a página de verificação do Cloudflare, e não a fonte?
+fn is_bot_challenge(status: u16, body: &[u8]) -> bool {
+    matches!(status, 403 | 503)
+        && body
+            .windows(b"Just a moment".len())
+            .take(64 * 1024)
+            .any(|w| w == b"Just a moment")
+}
+
 /// Onde a lista de fontes e as cópias locais vivem.
 pub struct Catalogue {
     root: PathBuf,
@@ -112,7 +151,7 @@ impl Catalogue {
     /// "essa fonte já está aqui" em vez de fingir que fez alguma coisa.
     pub fn add_url(&self, url: &str) -> std::io::Result<bool> {
         let url = url.trim();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
+        if !url.starts_with("http://") && !url.starts_with("https://") && local_path(url).is_none() {
             return Ok(false);
         }
         if self.urls().iter().any(|existing| existing == url) {
@@ -432,23 +471,45 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
+        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(client) => client,
         Err(_) => return,
     };
 
-    let result = async {
-        let response = client.get(url).send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
+    /* O MOTIVO DA FALHA VAI PARA A TELA. "Não consegui baixar" não distingue
+     * endereço morto, verificação anti-robô e rede caída — e cada um pede uma
+     * coisa diferente da pessoa. */
+    let result: Result<Vec<u8>, String> = if let Some(path) = local_path(url) {
+        std::fs::read(&path).map_err(|e| format!("nao li o arquivo da fonte: {e}"))
+    } else {
+        async {
+            let response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| "nao consegui baixar a fonte: sem resposta do servidor".to_string())?;
+            let status = response.status().as_u16();
+            let body = response
+                .bytes()
+                .await
+                .map_err(|_| "a conexao caiu no meio da fonte".to_string())?;
+            if (200..300).contains(&status) {
+                Ok(body.to_vec())
+            } else if is_bot_challenge(status, &body) {
+                Err("fonte protegida pela verificacao anti-robo do Cloudflare: abra o endereco no navegador, salve o .json e adicione o caminho do arquivo".into())
+            } else if status == 404 || status == 410 {
+                Err(format!("a fonte nao existe mais nesse endereco ({status})"))
+            } else {
+                Err(format!("o servidor da fonte recusou ({status})"))
+            }
         }
-        Some(response.bytes().await.ok()?.to_vec())
-    }
-    .await;
+        .await
+    };
 
     match result {
-        Some(bytes) => {
+        Ok(bytes) => {
             /* Interpretar ANTES de guardar. Gravar um arquivo que depois não
              * abre trocaria uma falha visível agora por uma falha silenciosa
              * na próxima abertura. */
@@ -469,7 +530,7 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
                 }),
             }
         }
-        None => shared.publish(|s| s.status = "nao consegui baixar a fonte".into()),
+        Err(frase) => shared.publish(move |s| s.status = frase),
     }
 
     shared.publish(|s| s.working = false);
@@ -836,3 +897,77 @@ async fn fetch_named_icons(shared: &std::sync::Arc<Shared>, urls: &[String]) {
             println!("source={name} total={} usable={}",source.downloads.len(),source.usable().count());
         }
     }
+
+/// Auditoria das fontes reais da biblioteca do Hydra, com o parser de produção.
+///
+/// `VITRINE_SOURCE_AUDIT_DIR` aponta para uma pasta com os JSON baixados (nunca
+/// os jogos). Para cada arquivo: se o parser aceita, quantos títulos são
+/// baixáveis sem conta, só com Real-Debrid, ou por nenhum caminho nosso — a
+/// mesma classificação que a fila usa (`queue::degraus_de`).
+#[cfg(test)]
+#[test]
+#[ignore = "Lê JSON de fontes baixados à parte; não acessa a rede"]
+fn hydra_library_sources_audit() {
+    let Some(dir) = std::env::var_os("VITRINE_SOURCE_AUDIT_DIR") else { return };
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+    files.sort();
+    for path in files {
+        let bytes = std::fs::read(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        match Source::parse(&bytes) {
+            Err(error) => println!("{name}\tERRO\t{}", error.chars().take(120).collect::<String>()),
+            Ok(source) => {
+                let (mut livre, mut so_rd, mut nenhum) = (0usize, 0usize, 0usize);
+                let mut hosts = std::collections::BTreeMap::<String, usize>::new();
+                for d in source.downloads.iter().filter(|d| !d.title.is_empty()) {
+                    let mut melhor = 0u8; // 0 nenhum, 1 só RD, 2 sem conta
+                    for uri in &d.uris {
+                        let host = if uri.starts_with("magnet:") {
+                            "magnet".to_string()
+                        } else {
+                            reqwest::Url::parse(uri).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "invalido".into())
+                        };
+                        *hosts.entry(host).or_default() += 1;
+                        if !supported_uri(uri) {
+                            continue;
+                        }
+                        let rota = crate::queue::route_of(uri);
+                        use crate::queue::Route;
+                        melhor = melhor.max(match rota {
+                            Route::Torrent | Route::Direct | Route::Native => 2,
+                            Route::DebridOnly => 1,
+                            Route::Unsupported => 0,
+                        });
+                    }
+                    match melhor { 2 => livre += 1, 1 => so_rd += 1, _ => nenhum += 1 }
+                }
+                let mut top: Vec<_> = hosts.into_iter().collect();
+                top.sort_by(|a, b| b.1.cmp(&a.1));
+                let top: Vec<String> = top.iter().take(6).map(|(h, n)| format!("{h}:{n}")).collect();
+                println!("{name}\tOK\t{}\tlivre={livre}\tso_rd={so_rd}\tnenhum={nenhum}\t{}", source.name, top.join(","));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn local_json_sources_and_cloudflare_challenge_are_recognized() {
+    let dir = std::env::temp_dir().join("vitrine-fonte-local");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("fit girl.json");
+    std::fs::write(&file, br#"{"name":"Local","downloads":[{"title":"Jogo","uris":["magnet:?xt=urn:btih:0123456789012345678901234567890123456789"]}]}"#).unwrap();
+    let text = file.to_string_lossy().into_owned();
+    assert_eq!(local_path(&text).as_deref(), Some(file.as_path()));
+    let url = format!("file:///{}", text.replace('\\', "/").replace(' ', "%20"));
+    assert_eq!(local_path(&url).map(|p| p.is_file()), Some(true));
+    assert!(local_path(r"C:\nao\existe.json").is_none());
+    assert!(local_path("https://x/a.json").is_none());
+    assert!(local_path(&dir.join("x.txt").to_string_lossy()).is_none());
+    // Corpo real devolvido pelo hydralinks.cloud em 20/10/2026, encurtado.
+    let challenge = b"<!DOCTYPE html><html lang=\"en-US\"><head><title>Just a moment...</title>";
+    assert!(is_bot_challenge(403, challenge));
+    assert!(!is_bot_challenge(200, challenge));
+    assert!(!is_bot_challenge(403, b"forbidden"));
+    let _ = std::fs::remove_dir_all(dir);
+}
