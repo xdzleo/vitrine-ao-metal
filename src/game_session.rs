@@ -41,7 +41,7 @@ impl Service {
             let mut meter=Meter::default();
             loop {
                 let command = if active.is_some() {
-                    let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|Duration::from_secs(15).saturating_sub(s.opened.elapsed()).min(Duration::from_millis(500)));
+                    let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.opened.elapsed()).min(Duration::from_millis(500)));
                     match commands.recv_timeout(delay) {
                         Ok(c) => Some(c), Err(mpsc::RecvTimeoutError::Timeout) => None,
                         Err(_) => break,
@@ -49,7 +49,15 @@ impl Service {
                 } else { match commands.recv() { Ok(c) => Some(c), Err(_) => break } };
                 match command {
                     Some((_,Command::Shutdown))=>break,
-                    Some((_,Command::ProcessExited))=>{},
+                    Some((_,Command::ProcessExited))=>{
+                        // O jogo morreu (fechou ou caiu): a tela volta para a
+                        // dashboard ANTES da varredura de processos, que custa
+                        // milissegundos com a tela sem dono.
+                        if active.as_ref().is_some_and(|s|s.started&&s.game_processes_ended()) {
+                            let _=events.send(Event::Ended);
+                            if let Some(s)=active.take(){finish(&mut store,&s,&events);}
+                        }
+                    },
                     Some((_,Command::Metrics))=>{let _=events.send(Event::Metrics(meter.sample(active.as_ref())));},
                     Some((_,Command::Capture(kind)))=>{
                         let target=active.as_ref().and_then(Session::window);
@@ -75,7 +83,7 @@ impl Service {
                         }
                         if active.take().is_some() { let _ = events.send(Event::Ended); }
                         waiting_second=None;last_launcher=None;
-                        let _=events.send(Event::Preparing(game.name.clone(),15));
+                        let _=events.send(Event::Preparing(game.name.clone(),launch_deadline(game.steam_id).as_secs() as u8));
                         match Session::launch(game) {
                             Ok(s) => { active = Some(s); }
                             Err(error) => { let _ = events.send(Event::Error(error)); }
@@ -92,7 +100,7 @@ impl Service {
                         if let Some(target)=s.launcher(){
                             if last_launcher.as_ref().is_none_or(|last|!last.same_window(&target)||last.class!=target.class){last_launcher=Some(target.clone());let _=events.send(Event::Launcher(target));}
                         }else{last_launcher=None;}
-                        let remaining=15u64.saturating_sub(s.opened.elapsed().as_secs()) as u8;
+                        let remaining=s.deadline().as_secs().saturating_sub(s.opened.elapsed().as_secs()) as u8;
                         if waiting_second!=Some(remaining){waiting_second=Some(remaining);let _=events.send(Event::Preparing(s.game.name.clone(),remaining));}
                     }
                     if s.playing() && !s.started {
@@ -113,14 +121,14 @@ impl Service {
                         // Closing a launcher before Play is cancellation, not a
                         // ten-minute wait and not a recorded gameplay session.
                         active=None;let _=events.send(Event::Ended);
-                    } else if !s.started && s.opened.elapsed()>=Duration::from_secs(15) {
+                    } else if !s.started && s.opened.elapsed()>=s.deadline() {
                         // Re-check immediately before closing only the processes
                         // owned by this attempt. Shared Steam/EA clients are not
                         // part of the game's tracked installation/process tree.
                         s.refresh();
                         if s.playing(){continue;}
-                        let result=match s.close_launcher(){Ok(false)=>continue,Ok(true)=>Ok(()),Err(e)=>Err(e)};active=None;
-                        let message=match result{Ok(())=>"O jogo não iniciou em 15 segundos. O launcher desta tentativa foi fechado. Você pode tentar novamente.".into(),Err(e)=>format!("O jogo não iniciou em 15 segundos. {e}")};
+                        let wait=s.deadline().as_secs();let result=match s.close_launcher(){Ok(false)=>continue,Ok(true)=>Ok(()),Err(e)=>Err(e)};active=None;
+                        let message=match result{Ok(())=>format!("O jogo não iniciou em {wait} segundos. O launcher desta tentativa foi fechado. Você pode tentar novamente."),Err(e)=>format!("O jogo não iniciou em {wait} segundos. {e}")};
                         let _=events.send(Event::TimedOut(message));
                     } else if s.started&&checkpoint.elapsed()>=Duration::from_secs(15){
                         if let Some(store)=store.as_mut(){
@@ -184,8 +192,19 @@ impl Process {
         }
     }
 }
+/// Quanto esperar o jogo aparecer.
+///
+/// UM JOGO DA STEAM GANHA NOVENTA SEGUNDOS: entre o "Jogar" e a janela, a Steam
+/// pode sincronizar a nuvem, preparar shaders, instalar pré-requisitos ou abrir
+/// o anti-cheat, e nada disso é um launcher desta tentativa para fechar — o
+/// cliente é compartilhado. Com quinze, a sessão desistia de jogos que ainda
+/// abriam; o jogo chegava sem dono e a Vitrine o tratava como janela estranha.
+fn launch_deadline(steam_id: u32) -> Duration {
+    Duration::from_secs(if steam_id != 0 { 90 } else { 15 })
+}
 struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, started:bool, counted:Instant }
 impl Session {
+    fn deadline(&self) -> Duration { launch_deadline(self.game.steam_id) }
     fn launcher(&self)->Option<crate::bridge_model::Target>{
         struct Visit<'a>{processes:&'a[Process],found:Option<crate::bridge_model::Target>}
         unsafe extern "system" fn visit(hwnd:HWND,data:LPARAM)->BOOL{

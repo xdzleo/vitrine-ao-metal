@@ -150,3 +150,42 @@ Heartbeat `concluir-corre-es-da-vitrine` pausado após a publicação em 09/09/2
 Não criar outra continuação nem repetir verificações sem nova solicitação ou
 mudança relevante. Continuam pendentes a chave RD autorizada e o teste físico
 de Guide/Retomar com jogo/monitor. Não se afirma que essas validações passaram.
+
+## Jogo real: menu durante o jogo, travamento e queda — 20/10/2026
+
+Primeiro teste com um jogo comercial de verdade, a pedido do dono da máquina:
+**Sekiro: Shadows Die Twice** (Steam 814380), aberto pela Vitrine pelo mesmo
+caminho do "Jogar" (`steam://rungameid` + pasta de instalação), com a nova
+bandeira `--session-test-steam <appid>`. Roteiro: `scripts/real-game-smoke.ps1`
+(`-Mode hang` ou `-Mode crash`). Ele confere a cada 25 ms quem está em primeiro
+plano; "área de trabalho" é Progman/WorkerW/Shell_TrayWnd/explorer ou nenhuma
+janela.
+
+| Cenário | Resultado |
+|---|---|
+| Jogo abre e vai para a frente | 3,1–4,1 s depois do "Jogar" |
+| Dashboard atrás do jogo | não minimizada; é a janela logo abaixo do jogo na ordem Z |
+| Guide durante o jogo → menu rápido | 71–101 ms (mensagem → janela em primeiro plano) |
+| Guide de novo → mesmo jogo | 68–86 ms |
+| Jogo travado (todas as threads suspensas, "Não respondendo") → Guide | 5 ms até o menu |
+| "Fechar jogo" com o jogo travado | 3,8 s (WM_CLOSE ignorado, depois `TerminateProcess` pelo handle verificado) |
+| Jogo cai (processo morto à força) | dashboard na frente 2,7 ms depois da morte; 1,9–3,2 ms sem janela dona |
+| Win+D no meio do jogo | área de trabalho nunca em primeiro plano |
+| Área de trabalho em primeiro plano em algum momento | **nunca**, nos quatro roteiros |
+
+Corrigido a partir do teste:
+
+- O quadro parado atrás do jogo era o último menu ("Seu jogo continua
+  aberto"): escondida, a janela não desenha. Agora, ao devolver a tela ao jogo,
+  a Home é pintada uma vez atrás dele, já no estado final (sem a entrada pela
+  metade). É ela que aparece se o jogo cair.
+- Queda: a sessão avisa o fim **antes** da varredura de processos.
+- Jogo da Steam ganha 90 s para abrir (15 s para os outros). Com 15, um jogo
+  que demora (shaders, nuvem, anti-cheat) perdia o dono no meio da abertura e
+  depois era tratado como janela estranha.
+- "Sekiro™: Shadows Die Twice" virava "Sekiro : Shadows…": a fonte não tem ™.
+
+Não coberto: o botão Guide FÍSICO (o roteiro entra pelo mesmo tratador, por
+mensagem), jogos em tela cheia exclusiva com anti-cheat, e jogos com launcher
+próprio. A barra de tarefas e o Explorer continuam existindo; a conta dedicada
+sem Explorer (CustomShell) segue em "Boot e recuperação" do HYPER-CONSOLE.md.

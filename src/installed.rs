@@ -288,6 +288,9 @@ fn steam_game(path: &Path) -> Option<Game> {
 
     let install_dir = path.parent()?.join("common").join(&install_dir);
     if !install_dir.is_dir() { return None; }
+    // "Sekiro™: Shadows Die Twice": a fonte não tem o ™, que virava um espaço
+    // antes dos dois-pontos.
+    let name: String = name.chars().filter(|c| !matches!(c, '™' | '®' | '©' | '℠')).collect();
     Some(Game {
         name,
         app_id,

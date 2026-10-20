@@ -1005,7 +1005,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             "--notification-preview" => {},
             "--preview-xbox-session" => { args.next(); },
-            "--notification-json" | "--session-test-first" | "--session-test-second" => { args.next(); },
+            "--notification-json" | "--session-test-first" | "--session-test-second" | "--session-test-steam" => { args.next(); },
             "--controller-icons" => preview_controller = args.next().map(|v| controller_glyphs::Preference::parse(&v)),
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--test-input-only" => {}, // Honored only together with --console-test.
@@ -1103,7 +1103,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--busca" => open_query = args.next(),
             "--teclado" => open_keyboard = true,
             "--foco-cabecalho" => header_focus = args.next().and_then(|v| v.parse().ok()),
-            "--bridge-window" | "--session-test-first" | "--session-test-second" => {let _=args.next();},
+            "--bridge-window" | "--session-test-first" | "--session-test-second" | "--session-test-steam" => {let _=args.next();},
             "--secao" => secao_config = args.next().and_then(|v| v.parse().ok()),
             "--games" => {
                 sample_library = true;
@@ -1942,7 +1942,16 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(target) = bridge_win::target(HWND(handle as *mut _)) { bridge.send(ui_bridge::Command::TestTarget(target)); }
     }
     let test_first = test_target("--session-test-first"); let test_second = test_target("--session-test-second");
-    SESSION_TEST.with(|flag| flag.set(console_test||test_first.is_some()||test_target("--bridge-window").is_some()));
+    // Um jogo DE VERDADE da Steam, pelo mesmo caminho do "Jogar" da ficha:
+    // `steam://rungameid` e a pasta de instalação para achar o processo.
+    let test_steam = test_target("--session-test-steam").and_then(|v| v.parse::<u32>().ok());
+    SESSION_TEST.with(|flag| flag.set(console_test||test_first.is_some()||test_steam.is_some()||test_target("--bridge-window").is_some()));
+    if let Some(app_id) = test_steam {
+        let name = installed::steam_games().into_iter().find(|g| g.app_id == app_id).map(|g| g.name).unwrap_or_else(|| format!("Steam {app_id}"));
+        let target = format!("steam://rungameid/{app_id}");
+        bridge.send(ui_bridge::Command::Watch{name:name.clone(),target:target.clone(),steam_id:app_id});
+        sessions.send(game_session::Command::Launch(game_session::Game { name, target, steam_id: app_id, ..Default::default() }));
+    }
     if let Some(target) = test_first {
         bridge.send(ui_bridge::Command::Watch{name:"Teste de sessão".into(),target:target.clone(),steam_id:0});
         sessions.send(game_session::Command::Launch(game_session::Game { name:"Teste de sessao 1".into(),target,..Default::default() }));
@@ -2188,6 +2197,11 @@ unsafe fn run() -> windows::core::Result<()> {
     let _foreground_watch=console_guard::ForegroundWatch::new(hwnd,background_test);
     let mut game_window:Option<bridge_model::Target>=None;
     let mut resume_request:Option<console_guard::Resume>=None;
+    /* UM QUADRO PINTADO POR TRÁS DO JOGO. Escondida, a janela não desenha (é o
+     * repouso desta casa), e por isso o último menu ficava congelado ali: se o
+     * jogo caísse, o que aparecia por um instante era "Seu jogo continua
+     * aberto". Ao devolver a tela ao jogo, a Home é pintada uma vez atrás dele. */
+    let mut paint_behind = false;
     let mut message_expiry=console_guard::MessageExpiry::default();
     let mut guide_probe=console_guard::GuideProbe::default();
     let mut idle_wakeups = 0u64;
@@ -2224,7 +2238,7 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(request)=resume_request.as_mut(){
             match request.step(hwnd,background_test){
                 console_guard::ResumeState::Waiting=>{},
-                console_guard::ResumeState::Done=>{resume_request=None;park_dashboard(hwnd);},
+                console_guard::ResumeState::Done=>{resume_request=None;park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);paint_behind=true;dirty=true;},
                 console_guard::ResumeState::Cancelled=>{resume_request=None;},
                 console_guard::ResumeState::Failed=>{resume_request=None;ui.console.message="Não foi possível ativar a janela do jogo. Tente retomar novamente.".into();focus_dashboard(hwnd);dirty=true;}
             }
@@ -3708,7 +3722,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        if !background_test && !VISIVEL.with(std::cell::Cell::get) && !launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)) && shot.is_none() {
+        if !background_test && !VISIVEL.with(std::cell::Cell::get) && !launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)) && shot.is_none() && !paint_behind {
             dirty = false;
             continue;
         }
@@ -3877,6 +3891,12 @@ unsafe fn run() -> windows::core::Result<()> {
         let motion_now = Instant::now();
         motion::step(&mut ui, (motion_now - motion_at).as_secs_f32());
         motion_at = motion_now;
+        // O quadro de trás do jogo é o que aparece se ele cair: pronto, sem a
+        // entrada pela metade (cartões ainda transparentes).
+        if paint_behind {
+            ui.motion.screen_in.finish();
+            ui.motion.console_in.finish();
+        }
         // A geometria já recebe os índices associados acima. Inclusive o
         // último lote aparece neste quadro, antes de voltar ao repouso.
         let mut quads = layout::build(
@@ -3989,6 +4009,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
         cpu_times.push(cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
         if !background_test {swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;}
+        paint_behind = false;
         if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick{
             guide_probe.submitted(hwnd,background_test,console_test_dir.as_deref());
         }
