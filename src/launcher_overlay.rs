@@ -67,6 +67,6 @@ pub fn draw(list:&mut crate::layout::QuadList,t:&crate::theme::Theme,atlas:&crat
     list.rect(left,top,width,height,t.dark_background,0.);
     let controls=if stage.mouse{"Analógico: mouse    [A] Clicar    [B] Clique direito    [X] Esc"}else{"Direcional: selecionar    [A] Confirmar    [B] Esc    [X] Espaço"};
     list.prompt(small,ui,x,h-s(112.),controls,t.foreground);
-    let note=if ui.bridge.launch_remaining.is_some(){"O controle volta ao jogo quando ele abrir. Sem iniciar em 15s, o launcher será fechado."}else{"PS / Xbox: voltar à dashboard"};
+    let note=if ui.bridge.launch_remaining.is_some(){"O controle volta ao jogo quando ele abrir. Se não abrir até o fim da contagem, a tentativa é cancelada."}else{"PS / Xbox: voltar à dashboard"};
     crate::console_layout::text(list,small,x,h-s(68.),note,w-2.*x,t.muted_text);
 }
