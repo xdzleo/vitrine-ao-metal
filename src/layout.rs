@@ -583,6 +583,12 @@ pub struct SourceRow {
     pub name: String,
     pub titles: usize,
     pub cached: bool,
+    /// Hora da última atualização bem-sucedida.
+    pub updated: String,
+    /// O que deu errado da última vez.
+    pub problem: String,
+    /// Espera a verificação anti-robô no navegador.
+    pub protected: bool,
 }
 
 pub struct UiState {
@@ -709,6 +715,8 @@ pub struct UiState {
     pub motion: crate::motion::Motion,
     /// Quantas fontes esperam a verificação anti-robô no navegador.
     pub sources_protected: usize,
+    /// A fonte com remoção armada (primeiro X), ou vazio.
+    pub source_remove_armed: String,
 }
 
 impl Default for UiState {
@@ -776,6 +784,7 @@ impl Default for UiState {
             token_draft: String::new(),
             motion: Default::default(),
             sources_protected: 0,
+            source_remove_armed: String::new(),
         }
     }
 }

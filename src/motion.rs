@@ -194,6 +194,8 @@ pub struct Motion {
     /* configurações */
     pub section: Follow,
     pub action: Follow,
+    /// O começo da janela de opções quando ela rola (Fontes com muitas fontes).
+    pub action_scroll: Follow,
     /// 0 com o foco nas categorias, 1 nas opções.
     pub column: Follow,
     pub rail: [Follow; SECTIONS],
@@ -279,7 +281,8 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     } else {
         0.0
     };
-    let action_count = SettingsSection::ALL[section].actions();
+    let action_count = crate::settings_screen::action_count(SettingsSection::ALL[section], ui);
+    let action_scroll = crate::settings_screen::scroll_start(ui.settings_action, action_count) as f32;
     let mut switch_targets = [0.0f32; 4];
     for (i, slot) in switch_targets.iter_mut().enumerate().take(action_count) {
         *slot = crate::settings_screen::switch_state(ui, section, i);
@@ -347,6 +350,7 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                 m.section.snap(section as f32);
                 m.action.snap(action);
                 m.column.snap(column);
+                m.action_scroll.snap(action_scroll);
                 for (i, rail) in m.rail.iter_mut().enumerate() {
                     rail.snap(if i == section { 1.0 } else { 0.0 });
                 }
@@ -376,11 +380,13 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                     s.snap(switch_targets[i]);
                 }
                 m.action.snap(action);
+                m.action_scroll.snap(action_scroll);
             }
             let total = SECTION_IN + STAGGER * (action_count as f32 + 2.0);
             moving |= m.section_in.step(dt, total);
             moving |= m.section.step(section as f32, FOCUS_RATE, dt, 0.002);
             moving |= m.action.step(action, FOCUS_RATE, dt, 0.002);
+            moving |= m.action_scroll.step(action_scroll, SCROLL_RATE, dt, 0.002);
             moving |= m.column.step(column, EMPHASIS_RATE, dt, 0.004);
             for (i, rail) in m.rail.iter_mut().enumerate() {
                 let t = if i == section { 1.0 } else { 0.0 };
