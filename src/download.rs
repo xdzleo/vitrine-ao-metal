@@ -156,6 +156,12 @@ pub enum Command {
         titulo: String,
         uri: String,
     },
+    /// Como `Enfileirar`, com o caminho escolhido no menu da ficha.
+    EnfileirarPor {
+        titulo: String,
+        uri: String,
+        pelo_debrid: bool,
+    },
     Pausar(u64),
     Retomar(u64),
     Cancelar(u64),
@@ -851,22 +857,9 @@ async fn tratar(
     match comando {
         Command::Carregar => {carregar(mundo);validar_conta(mundo).await;},
         Command::TorrentSize(id,total)=>{if let Some(job)=mundo.fila.get_mut(id){job.total=total;}},
-        Command::Enfileirar { titulo, uri } => {
-            if !mundo.dona_da_fila {
-                mundo.status = "outra Vitrine esta com a fila".into();
-                return;
-            }
-            let tem_debrid = mundo
-                .rd
-                .as_ref()
-                .map(|c| c.tem_token() && !c.calado())
-                .unwrap_or(false);
-            let destino = mundo.pasta_destino();
-            let id = mundo
-                .fila
-                .enfileirar(&titulo, &uri, &destino, tem_debrid, agora);
-            mundo.status = format!("{titulo} entrou na fila");
-            gravar_tarefa(mundo, id);
+        Command::Enfileirar { titulo, uri } => enfileirar(mundo, &titulo, &uri, None, agora),
+        Command::EnfileirarPor { titulo, uri, pelo_debrid } => {
+            enfileirar(mundo, &titulo, &uri, Some(pelo_debrid), agora)
         }
         Command::Pausar(id) => {
             marcar_cancelamento(mundo, id);
@@ -927,6 +920,34 @@ async fn tratar(
     }
     let _ = worker;
     let _ = devolver;
+}
+
+/// Põe na fila. `pelo_debrid` é a escolha do menu da ficha; `None` deixa a
+/// fila decidir (Real-Debrid se houver conta, senão torrent ou direto).
+fn enfileirar(mundo: &mut Mundo, titulo: &str, uri: &str, pelo_debrid: Option<bool>, agora: u64) {
+    if !mundo.dona_da_fila {
+        mundo.status = "outra Vitrine esta com a fila".into();
+        return;
+    }
+    let tem_debrid = mundo
+        .rd
+        .as_ref()
+        .map(|c| c.tem_token() && !c.calado())
+        .unwrap_or(false);
+    let destino = mundo.pasta_destino();
+    let id = mundo.fila.enfileirar(titulo, uri, &destino, tem_debrid, agora);
+    /* A escolha só vale para quem ainda não começou: uma tarefa que já anda
+     * (o mesmo endereço pedido de novo) segue pelo degrau em que está. */
+    if let (Some(pelo_debrid), Some(job)) = (pelo_debrid, mundo.fila.get_mut(id)) {
+        if job.state == State::Fila && job.degrau == 0 && job.slots.is_empty() {
+            job.degraus = crate::queue::degraus_por(uri, tem_debrid, pelo_debrid);
+        }
+    }
+    mundo.status = match pelo_debrid {
+        Some(true) if tem_debrid => format!("{titulo} entrou na fila pelo Real-Debrid"),
+        _ => format!("{titulo} entrou na fila"),
+    };
+    gravar_tarefa(mundo, id);
 }
 
 fn marcar_cancelamento(mundo: &mut Mundo, id: u64) {

@@ -1051,6 +1051,31 @@ pub fn degraus_de(uri: &str, tem_debrid: bool) -> Vec<Degrau> {
     degraus
 }
 
+/// Os degraus quando a pessoa escolheu o caminho no menu de download.
+///
+/// Pelo Real-Debrid, ele vai para o topo e os outros ficam de reserva: se a
+/// conta recusar o link, o torrent ou o direto ainda tentam. Sem ele, ele sai
+/// da lista: quem escolheu "sem conta" não quer o link passando pela conta.
+pub fn degraus_por(uri: &str, tem_debrid: bool, pelo_debrid: bool) -> Vec<Degrau> {
+    let mut degraus = degraus_de(uri, tem_debrid);
+    match degraus.iter().position(|d| *d == Degrau::Debrid) {
+        Some(at) if pelo_debrid => {
+            let debrid = degraus.remove(at);
+            degraus.insert(0, debrid);
+        }
+        Some(at) => {
+            degraus.remove(at);
+        }
+        None => {}
+    }
+    degraus
+}
+
+/// O Real-Debrid serve para este endereço? (o menu só oferece quando serve)
+pub fn debrid_serve(uri: &str) -> bool {
+    !matches!(route_of(uri), Route::Unsupported)
+}
+
 /// O nome da pasta de um título, saneado e carimbado com o id.
 ///
 /// O CARIMBO NÃO É ENFEITE: sem ele, dois repacks com noventa caracteres
@@ -2179,6 +2204,21 @@ mod tests {
          * certo, nenhum byte do jogo dentro. */
         let d = degraus_de("https://1fichier.com/?abc", true);
         assert_eq!(d, vec![Degrau::Debrid, Degrau::Entregar]);
+    }
+
+    /// O menu de download escolhe o caminho: pelo Real-Debrid ele vem
+    /// primeiro e os outros ficam de reserva; sem ele, a conta fica de fora.
+    #[test]
+    fn escolha_do_menu_ordena_os_degraus() {
+        let http = "https://algum/jogo.zip";
+        assert_eq!(degraus_por(http, true, true), vec![Degrau::Debrid, Degrau::Direto, Degrau::Entregar]);
+        assert_eq!(degraus_por(http, true, false), vec![Degrau::Direto, Degrau::Entregar]);
+        let magnet = "magnet:?xt=urn:btih:aa";
+        assert_eq!(degraus_por(magnet, true, false), vec![Degrau::Torrent, Degrau::Entregar]);
+        // Pedir o Real-Debrid sem conta não inventa degrau.
+        assert_eq!(degraus_por(magnet, false, true), vec![Degrau::Torrent, Degrau::Entregar]);
+        assert!(debrid_serve("https://1fichier.com/?abc"));
+        assert!(!debrid_serve("https://gofile.io/d/x"));
     }
 
     /// A FILA TRAVANDO ATRÁS DE QUEM NUNCA VAI ANDAR SOZINHO.
