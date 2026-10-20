@@ -153,3 +153,23 @@ instalado; sem casamento, a ficha não inventa dado. As respostas ficam em
 `%LOCALAPPDATA%\Vitrine\detalhes\{appid}.json` por uma semana, e o pedido roda
 numa linha própria. Antes ele esperava atrás do lote de capas do catálogo, e
 a ficha ficava em "Buscando informações…".
+
+### Ficha em palco (arte de fundo)
+
+A ficha agora abre como uma página de console: a arte larga do jogo ocupa o
+topo e o texto fica sobre ela, à esquerda.
+
+- A arte é o `library_hero.jpg` público da Steam (1920×620), baixada uma vez,
+  reduzida para 1536×496 e gravada em BC7 em
+  `%LOCALAPPDATA%\Vitrine\heroes`. Ela vai para uma textura própria (`t8`),
+  desenhada pelo modo `HERO` (13) do mesmo shader: continua um único draw. Sem
+  arte, a ficha usa a capa.
+- O escurecimento é chapado até 22% da largura e vira uma rampa até 46%. A
+  borda fica num pixel inteiro, senão aparecia uma linha vertical.
+- A ordem da leitura: sobretítulo (desenvolvedora · ano), título grande,
+  gêneros, nota Metacritic e avaliações, a frase curta da loja e o estado
+  ("Na sua biblioteca" ou "N opções em M fontes").
+- Botões: o principal é sólido e claro com texto escuro; o secundário é só
+  contorno. O foco é um anel branco, sem brilho colorido.
+- Abas com LB/RB: **Visão geral** (cartões de fatos e, no catálogo, a opção
+  escolhida), **Opções de download** (a lista de fontes) e **Conquistas**.

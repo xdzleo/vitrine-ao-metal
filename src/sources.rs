@@ -801,13 +801,23 @@ impl Service {
         let worker = shared.clone();
         let _ = std::thread::Builder::new().name("vitrine-detalhes".into()).spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            // A arte passa pelo WIC, que exige COM nesta thread.
+            crate::covers::init_com();
             runtime.block_on(async move {
                 let catalogue = Catalogue::open();
                 while let Some(mut appid) = asked.recv().await {
                     // Se a pessoa já trocou de ficha, só a última importa.
                     while let Ok(next) = asked.try_recv() { appid = next; }
-                    let info = game_info(&catalogue, appid).await;
-                    worker.publish(move |s| s.details = info);
+                    let mut info = game_info(&catalogue, appid).await;
+                    // Primeiro o texto (rápido), depois a arte (mais pesada).
+                    let shown = info.clone();
+                    worker.publish(move |s| s.details = shown);
+                    if let Some(i) = info.as_mut() {
+                        i.hero = ensure_hero(&catalogue, appid).await;
+                        if i.hero {
+                            worker.publish(move |s| s.details = info);
+                        }
+                    }
                 }
             });
         });
@@ -1625,6 +1635,9 @@ pub struct GameInfo {
     pub reviews_total: u32,
     /// 0 sem suporte, 1 parcial, 2 total.
     pub controller: u8,
+    /// A arte horizontal (hero) já está no cache `heroes`, pronta para subir.
+    #[serde(skip)]
+    pub hero: bool,
 }
 
 /// Rótulo em português da faixa de avaliações da Steam (`review_score` 1..9).
@@ -1800,4 +1813,51 @@ fn steam_store_details_become_game_info() {
     assert_eq!(info.controller, 2);
     assert_eq!(info.description, "Forje seu caminho em \"Hollow Knight\"!");
     assert!(parse_game_info(1, br#"{"1":{"success":false}}"#, None).is_none());
+}
+
+/// O cache da arte horizontal dos jogos (BC7, 1536×496).
+pub fn hero_cache(catalogue_root: &std::path::Path) -> crate::covers::Cache {
+    crate::covers::Cache::sized(
+        catalogue_root.join("heroes"),
+        (crate::layout::HERO_W * crate::layout::HERO_H) as usize,
+    )
+}
+
+/// A chave da arte de um jogo no cache.
+pub fn hero_key(appid: u32) -> String {
+    format!("steam-hero:{appid}")
+}
+
+/// Garante a arte horizontal do jogo no cache: o `library_hero.jpg` da
+/// Steam, sem texto por cima, reduzido e comprimido uma vez. Devolve se ela
+/// está pronta.
+async fn ensure_hero(catalogue: &Catalogue, appid: u32) -> bool {
+    let cache = hero_cache(catalogue.root());
+    let key = hero_key(appid);
+    if cache.get(&key).is_some() {
+        return true;
+    }
+    let url = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg");
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
+        .build()
+    else {
+        return false;
+    };
+    let Some(bytes) = async {
+        let r = client.get(&url).send().await.ok()?;
+        r.status().is_success().then_some(())?;
+        r.bytes().await.ok()
+    }
+    .await
+    else {
+        return false;
+    };
+    // Reduzir e comprimir custa ~50 ms de processador: fora do laço de
+    // desenho, numa thread que só faz isto.
+    match crate::covers::prepare_sized(&bytes, crate::layout::HERO_W, crate::layout::HERO_H) {
+        Ok(blocks) => cache.put(&key, &blocks).is_ok(),
+        Err(_) => false,
+    }
 }
