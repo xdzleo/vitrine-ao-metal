@@ -113,3 +113,22 @@ São amostras de CPU desta máquina. Não medem GPU, polling do controle nem
 resposta física do monitor. O repouso (laço dormindo depois que o movimento
 encaixa) está coberto por teste unitário; nesta revisão não foi refeita a
 medição de `--idle` em janela real.
+
+## Biblioteca, Catálogo e ficha do jogo
+
+Também no vidro:
+
+- **Cabeçalho e abas:** os botões viram cápsulas e a busca, uma cápsula com
+  lupa. As abas de fonte formam uma barra com a lente na aba aberta, e cada
+  aba acende o fundo com a sua cor (Biblioteca lavanda, Steam azul, Xbox
+  verde, Catálogo ciano, Clássicos laranja). O rodapé é uma cápsula.
+- **Cartão:** a capa é o cartão, com luz difusa por baixo, aro de vidro e a
+  luz da aba no foco. O título aparece uma vez só, embaixo; sobre a capa,
+  apenas quando não há arte.
+- **Ficha:** a arte do jogo de ponta a ponta sob vidro escuro, a capa com aro
+  e luz, uma pílula da loja e os botões em cápsula. As opções de download são
+  lâminas com a lente na escolhida e uma pílula do caminho; estatísticas e
+  conquistas também ficam em vidro.
+
+As posições usadas pela navegação (`grid_of`, a ordem do cabeçalho e as
+abas) não mudaram.

@@ -2075,7 +2075,11 @@ unsafe fn run() -> windows::core::Result<()> {
     if let Some(tab) = open_tab.as_deref() {
         if let Some(index) = layout::SOURCES
             .iter()
-            .position(|(label, _)| label.eq_ignore_ascii_case(tab))
+            // Sem acento também vale: "catalogo", "classicos" chegam assim pelo terminal.
+            .position(|(label, _)| {
+                let fold = |s: &str| s.to_lowercase().replace('á', "a").replace('ó', "o").replace('í', "i");
+                fold(label) == fold(tab)
+            })
         {
             ui.source_filter = index;
         }
@@ -2089,6 +2093,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // Quantos titulos de catalogo ja entraram. Comparar o numero e o que evita
     // remontar a biblioteca em todo retrato que so mudou o texto de estado.
     let mut catalogue_titles = usize::MAX;
+    // As opções de download de cada jogo do catálogo, pelo endereço da primeira.
+    let mut catalogue_options: std::collections::HashMap<String, Vec<sources::DownloadOption>> = Default::default();
 
     let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
     let mut frame_intervals: Vec<f64> = Vec::with_capacity(4096);
@@ -2897,8 +2903,16 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                     layout::DetailAction::Play | layout::DetailAction::Download => {
-                        let uri = lib.target(game).to_string();
                         let installed = lib.source[game] != library::Source::Catalogue;
+                        // No catálogo, a opção escolhida na ficha; sem lista, a primeira.
+                        let uri = if installed {
+                            lib.target(game).to_string()
+                        } else {
+                            ui.detail_options
+                                .get(ui.detail_option)
+                                .map(|o| o.uri.clone())
+                                .unwrap_or_else(|| lib.target(game).to_string())
+                        };
 
                         if uri.is_empty() {
                             ui.status = if installed {
@@ -2907,31 +2921,23 @@ unsafe fn run() -> windows::core::Result<()> {
                                 "esse titulo nao tem endereco de download".into()
                             };
                         } else if !installed {
-                            /* AQUI O CAMINHO BIFURCA, e a bifurcação é a
-                             * consequência declarada de não haver motor de
-                             * torrent embarcado (ver o cabeçalho de
-                             * `download.rs`).
+                            /* SEMPRE PELA FILA, como no Hydra: magnético baixa
+                             * no motor de torrent embutido (aria2) sem conta
+                             * nenhuma. A fila escolhe o caminho — Real-Debrid
+                             * se houver conta, senão torrent ou direto — e só
+                             * entrega ao navegador quando nada mais serve
+                             * (ver `queue::degraus_de`).
                              *
-                             * COM CONTA: entra na fila e a pessoa acompanha o
-                             * progresso sem sair da Vitrine — que é o motivo
-                             * pelo qual este subsistema existe, e é o motivo
-                             * que o comentário de `launch.rs` dizia que ainda
-                             * não havia.
-                             *
-                             * SEM CONTA: exatamente o que já havia antes. Um
-                             * endereço de download vai para outro programa e
-                             * não toma a tela, então sumir da frente seria
-                             * perder o lugar da pessoa por nada. */
-                            if ui.debrid_ok {
-                                downloads.send(download::Command::Enfileirar {
-                                    titulo: lib.title(game).to_string(),
-                                    uri: uri.clone(),
-                                });
-                                ui.status = "entrou na fila de downloads".into();
-                            } else {
-                                launch::hand_to_system(&uri);
-                                ui.status = "mandei o endereco para o sistema".into();
-                            }
+                             * ANTES, sem conta, o endereço ia para o Windows
+                             * ("mandei para o sistema"): sem um cliente de
+                             * torrent instalado, apertar Baixar não fazia
+                             * nada, embora o motor nativo existisse desde a
+                             * 1.8.2. */
+                            downloads.send(download::Command::Enfileirar {
+                                titulo: lib.title(game).to_string(),
+                                uri: uri.clone(),
+                            });
+                            ui.status = "entrou na fila de downloads".into();
                         } else {
                             /* SAIR DA FRENTE FAZ PARTE DE ABRIR O JOGO. A
                              * janela é sem borda e cobre o monitor inteiro; se
@@ -3416,7 +3422,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     println!("capas: vetor cresceu para {} fatias ({wanted} pedidas)", cover_array.capacity());
                 }
 
+                catalogue_options.clear();
                 for entry in &snapshot.titles {
+                    catalogue_options.insert(entry.uri.clone(), entry.options.clone());
                     let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
                     lib.set_cover_key(index, &entry.cover_url);
                     lib.set_target(index, &entry.uri);
@@ -3705,6 +3713,46 @@ unsafe fn run() -> windows::core::Result<()> {
             // A foto do perfil vive no mesmo vetor e e reapontada junto.
             if ui.avatar < 0 && !ui.avatar_url.is_empty() {
                 ui.avatar = icon_array.slice_of(&ui.avatar_url);
+            }
+        }
+
+        /* AS OPÇÕES DE DOWNLOAD DA FICHA, como no Hydra: ao abrir um jogo do
+         * catálogo, a lista de todas as fontes que o têm. Só compara uma
+         * chave por quadro, e só com a ficha aberta. */
+        if ui.screen == layout::Screen::Detail {
+            let catalogue_game = visible
+                .get(ui.detail)
+                .map(|&i| i as usize)
+                .filter(|&g| g < lib.len() && lib.source[g] == library::Source::Catalogue);
+            match catalogue_game {
+                Some(g) if ui.detail_options_key != lib.target(g) => {
+                    ui.detail_options_key = lib.target(g).to_string();
+                    ui.detail_option = 0;
+                    // Catálogo não tem o que sincronizar: o botão (e a posição
+                    // dele na navegação) some junto, como em `DetailAction::visible`.
+                    ui.steam_unlocked.clear();
+                    ui.detail_options = catalogue_options
+                        .get(lib.target(g))
+                        .map(|options| {
+                            options
+                                .iter()
+                                .map(|o| layout::CatalogueOption {
+                                    source: o.source_name.clone(),
+                                    title: o.title.clone(),
+                                    size: o.file_size.clone(),
+                                    date: o.upload_date.chars().take(10).collect(),
+                                    uri: o.uri.clone(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+                Some(_) => {}
+                None if !ui.detail_options_key.is_empty() => {
+                    ui.detail_options.clear();
+                    ui.detail_options_key.clear();
+                }
+                None => {}
             }
         }
 
@@ -4259,9 +4307,16 @@ fn apply_input(
     }
 
     if ui.screen == layout::Screen::Detail {
-        ui.achievement_row = ui.achievement_row.saturating_add(pending.down as usize)
-            .saturating_sub(pending.up as usize)
-            .min(ui.achievements.len().div_ceil(2).saturating_sub(1));
+        if ui.detail_options.is_empty() {
+            ui.achievement_row = ui.achievement_row.saturating_add(pending.down as usize)
+                .saturating_sub(pending.up as usize)
+                .min(ui.achievements.len().div_ceil(2).saturating_sub(1));
+        } else {
+            // Jogo do catálogo: cima e baixo escolhem a opção de download.
+            ui.detail_option = ui.detail_option.saturating_add(pending.down as usize)
+                .saturating_sub(pending.up as usize)
+                .min(ui.detail_options.len() - 1);
+        }
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
          * é o que fazia o foco sumir e o botão parecer morto. */

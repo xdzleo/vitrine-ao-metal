@@ -33,7 +33,7 @@ impl Source {
             Source::Steam => "Steam",
             Source::Local => "Local",
             Source::Classics => "Clássicos",
-            Source::Catalogue => "Catalogo",
+            Source::Catalogue => "Catálogo",
         }
     }
 }
