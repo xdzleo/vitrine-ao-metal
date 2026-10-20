@@ -451,6 +451,8 @@ pub struct Entry {
     /// Todas as opções deste jogo, de todas as fontes — como a lista de
     /// "opções de download" do Hydra. A primeira é a de `uri`.
     pub options: Vec<DownloadOption>,
+    /// O identificador da Steam quando o nome casou; zero quando não.
+    pub appid: u32,
 }
 
 /// Uma opção de download de um jogo do catálogo.
@@ -520,6 +522,7 @@ pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) ->
                             cover_url: appid.map(crate::steam::cover_url).unwrap_or_default(),
                             uri,
                             options: vec![option],
+                            appid: appid.unwrap_or(0),
                         },
                     );
                     order.push(key);
@@ -574,6 +577,8 @@ pub struct Snapshot {
     /// Endereços que responderam com a verificação anti-robô do Cloudflare e
     /// esperam a pessoa passar por ela no navegador (`VerifyProtected`).
     pub protected: Vec<String>,
+    /// As informações de loja do último jogo pedido (`Command::Details`).
+    pub details: Option<GameInfo>,
 }
 
 pub enum Command {
@@ -601,6 +606,8 @@ pub enum Command {
     Remove(String),
     /// Rebaixa uma fonte só.
     Refresh(String),
+    /// Informações de loja de um jogo da Steam: nota, ano, desenvolvedora…
+    Details(u32),
 }
 
 struct Shared {
@@ -631,6 +638,7 @@ impl Shared {
 pub struct Service {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     shared: std::sync::Arc<Shared>,
+    details: tokio::sync::mpsc::UnboundedSender<u32>,
 }
 
 impl Service {
@@ -733,6 +741,10 @@ impl Service {
                                 }
                                 publish_cached(&worker, &catalogue, steam.as_ref());
                             }
+                            Command::Details(appid) => {
+                                let info = game_info(&catalogue, appid).await;
+                                worker.publish(move |s| s.details = info);
+                            }
                             Command::Refresh(url) => {
                                 fetch_one(&worker, &catalogue, &url).await;
                                 publish_cached(&worker, &catalogue, steam.as_ref());
@@ -782,10 +794,33 @@ impl Service {
             })
             .expect("não consegui criar a thread de fontes");
 
-        Self { commands, shared }
+        /* UMA LINHA SÓ PARA OS DETALHES DA FICHA. A linha das fontes faz um
+         * comando por vez e passa minutos baixando capas do catálogo; o pedido
+         * de nota e lançamento esperaria atrás disso com a ficha aberta. */
+        let (details, mut asked) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let worker = shared.clone();
+        let _ = std::thread::Builder::new().name("vitrine-detalhes".into()).spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            runtime.block_on(async move {
+                let catalogue = Catalogue::open();
+                while let Some(mut appid) = asked.recv().await {
+                    // Se a pessoa já trocou de ficha, só a última importa.
+                    while let Ok(next) = asked.try_recv() { appid = next; }
+                    let info = game_info(&catalogue, appid).await;
+                    worker.publish(move |s| s.details = info);
+                }
+            });
+        });
+
+        Self { commands, shared, details }
     }
 
     pub fn send(&self, command: Command) {
+        // Detalhes da ficha não esperam atrás de um lote de capas.
+        if let Command::Details(appid) = command {
+            let _ = self.details.send(appid);
+            return;
+        }
         let _ = self.commands.send(command);
     }
 
@@ -1564,4 +1599,205 @@ fn best_link_wins_over_first_link() {
     let hosters = vec!["https://gofile.io/d/x".to_string(), "https://pixeldrain.com/u/abc123".to_string()];
     assert_eq!(best_uri(&hosters).as_deref(), Some("https://pixeldrain.com/u/abc123"));
     assert_eq!(best_uri(&["ftp://x".to_string()]), None);
+}
+
+/// O que a ficha mostra de um jogo, vindo da loja Steam: o mesmo tipo de
+/// informação que o Hydra exibe (nota, lançamento, estúdio, gêneros).
+#[derive(Clone, Debug, Default, serde::Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GameInfo {
+    pub appid: u32,
+    pub name: String,
+    pub description: String,
+    pub developers: String,
+    pub publishers: String,
+    /// Como a loja escreve ("24/fev./2017"); vazio se não houver.
+    pub release: String,
+    /// "2017", tirado da data.
+    pub year: String,
+    pub genres: String,
+    /// 0 quando não há nota do Metacritic.
+    pub metacritic: u8,
+    /// "Extremamente positivas"; vazio sem avaliações.
+    pub reviews: String,
+    /// Porcentagem de avaliações positivas e o total.
+    pub reviews_pct: u8,
+    pub reviews_total: u32,
+    /// 0 sem suporte, 1 parcial, 2 total.
+    pub controller: u8,
+}
+
+/// Rótulo em português da faixa de avaliações da Steam (`review_score` 1..9).
+pub fn review_label(score: u64) -> &'static str {
+    match score {
+        9 => "Extremamente positivas",
+        8 => "Muito positivas",
+        7 => "Positivas",
+        6 => "Ligeiramente positivas",
+        5 => "Neutras",
+        4 => "Ligeiramente negativas",
+        3 => "Negativas",
+        2 => "Muito negativas",
+        1 => "Extremamente negativas",
+        _ => "",
+    }
+}
+
+/// Lê a resposta de `appdetails` e a de `appreviews`. Puro, para testar.
+pub fn parse_game_info(appid: u32, details: &[u8], reviews: Option<&[u8]>) -> Option<GameInfo> {
+    let root: serde_json::Value = serde_json::from_slice(details).ok()?;
+    let entry = root.get(appid.to_string())?;
+    if !entry.get("success").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let data = entry.get("data")?;
+    let text = |key: &str| data.get(key).and_then(serde_json::Value::as_str).unwrap_or("").trim().to_string();
+    let join = |key: &str| {
+        data.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default()
+    };
+    let release = data
+        .get("release_date")
+        .and_then(|r| r.get("date"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    // O ano é o último grupo de quatro dígitos da data, em qualquer idioma.
+    let year = release
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| p.len() == 4)
+        .last()
+        .unwrap_or("")
+        .to_string();
+    let genres = data
+        .get("genres")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|g| g.get("description").and_then(serde_json::Value::as_str))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+        .unwrap_or_default();
+    let categories: Vec<u64> = data
+        .get("categories")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(|c| c.get("id").and_then(serde_json::Value::as_u64)).collect())
+        .unwrap_or_default();
+    let controller = if categories.contains(&28) { 2 } else if categories.contains(&18) { 1 } else { 0 };
+    let mut info = GameInfo {
+        appid,
+        name: text("name"),
+        description: decode_entities(&text("short_description")),
+        developers: join("developers"),
+        publishers: join("publishers"),
+        release,
+        year,
+        genres,
+        metacritic: data
+            .get("metacritic")
+            .and_then(|m| m.get("score"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .min(100) as u8,
+        controller,
+        ..Default::default()
+    };
+    if let Some(summary) = reviews
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+        .and_then(|v| v.get("query_summary").cloned())
+    {
+        let total = summary.get("total_reviews").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let positive = summary.get("total_positive").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if total > 0 {
+            info.reviews = review_label(summary.get("review_score").and_then(serde_json::Value::as_u64).unwrap_or(0)).to_string();
+            info.reviews_pct = ((positive * 100 + total / 2) / total).min(100) as u8;
+            info.reviews_total = total.min(u32::MAX as u64) as u32;
+        }
+    }
+    Some(info)
+}
+
+/// As entidades que a loja deixa no texto curto.
+fn decode_entities(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+/// Detalhes de um jogo: o disco primeiro (uma semana), a loja depois. Falha
+/// de rede devolve o que houver no disco, mesmo velho.
+async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
+    if appid == 0 {
+        return None;
+    }
+    let dir = catalogue.root().join("detalhes");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{appid}.json"));
+    let cached: Option<GameInfo> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < 7 * 24 * 3600);
+    if fresh && cached.is_some() {
+        return cached;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    let details = async {
+        let r = client
+            .get(format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=brazilian&cc=BR"))
+            .send()
+            .await
+            .ok()?;
+        r.status().is_success().then_some(())?;
+        r.bytes().await.ok()
+    }
+    .await;
+    let reviews = async {
+        let r = client
+            .get(format!("https://store.steampowered.com/appreviews/{appid}?json=1&language=all&purchase_type=all&num_per_page=0"))
+            .send()
+            .await
+            .ok()?;
+        r.bytes().await.ok()
+    }
+    .await;
+    match details.as_deref().and_then(|d| parse_game_info(appid, d, reviews.as_deref())) {
+        Some(info) => {
+            let _ = std::fs::write(&path, serde_json::to_vec(&info).unwrap_or_default());
+            Some(info)
+        }
+        None => cached,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn steam_store_details_become_game_info() {
+    let details = r#"{"367520":{"success":true,"data":{"name":"Hollow Knight","short_description":"Forje seu caminho em &quot;Hollow Knight&quot;!",
+        "developers":["Team Cherry"],"publishers":["Team Cherry"],"release_date":{"coming_soon":false,"date":"24/fev./2017"},
+        "genres":[{"id":"1","description":"Ação"},{"id":"25","description":"Aventura"},{"id":"23","description":"Indie"},{"id":"9","description":"Extra"}],
+        "metacritic":{"score":87},"categories":[{"id":2},{"id":28}]}}}"#;
+    let reviews = br#"{"success":1,"query_summary":{"review_score":9,"total_positive":548367,"total_negative":17475,"total_reviews":565842}}"#;
+    let info = parse_game_info(367520, details.as_bytes(), Some(reviews)).unwrap();
+    assert_eq!(info.year, "2017");
+    assert_eq!(info.genres, "Ação · Aventura · Indie");
+    assert_eq!(info.metacritic, 87);
+    assert_eq!(info.reviews, "Extremamente positivas");
+    assert_eq!(info.reviews_pct, 97);
+    assert_eq!(info.controller, 2);
+    assert_eq!(info.description, "Forje seu caminho em \"Hollow Knight\"!");
+    assert!(parse_game_info(1, br#"{"1":{"success":false}}"#, None).is_none());
 }
