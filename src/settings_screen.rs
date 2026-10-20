@@ -187,10 +187,16 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::ADD,
             End::Arrow,
         ),
-        (Section::Fontes, _) => (
+        (Section::Fontes, 1) => (
             "Atualizar fontes",
             "Busque os jogos mais recentes das suas listas.",
             icon::REFRESH,
+            End::Arrow,
+        ),
+        (Section::Fontes, _) => (
+            "Verificar fontes protegidas",
+            "Abre no navegador as fontes com verificação anti-robô e importa o arquivo salvo.",
+            icon::SEARCH,
             End::Arrow,
         ),
         (Section::Debrid, 0) => (
@@ -451,11 +457,19 @@ pub fn draw(
     let (eyebrow, status, detail) = match section {
         Section::Fontes => {
             let _ = write!(value, "{} fontes adicionadas", ui.sources.len());
-            let _ = write!(
-                meta,
-                "{} jogos disponíveis nos catálogos",
-                ui.sources.iter().map(|v| v.titles).sum::<usize>()
-            );
+            if ui.sources_protected > 0 {
+                let _ = write!(
+                    meta,
+                    "{} fonte(s) pedem verificação no navegador: use Verificar fontes protegidas",
+                    ui.sources_protected
+                );
+            } else {
+                let _ = write!(
+                    meta,
+                    "{} jogos disponíveis nos catálogos",
+                    ui.sources.iter().map(|v| v.titles).sum::<usize>()
+                );
+            }
             (
                 "SEUS CATÁLOGOS",
                 if ui.sources.is_empty() {

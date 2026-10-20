@@ -3215,8 +3215,11 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.keyboard =
                             Some(layout::Keyboard::new(layout::Typing::SourceUrl));
                     }
-                    (layout::SettingsSection::Fontes, _) => {
+                    (layout::SettingsSection::Fontes, 1) => {
                         sources.send(sources::Command::RefreshAll);
+                    }
+                    (layout::SettingsSection::Fontes, _) => {
+                        sources.send(sources::Command::VerifyProtected);
                     }
 
                     /* LIGAR PELO CELULAR É A PRIMEIRA AÇÃO, e a ordem aqui é a
@@ -3327,6 +3330,7 @@ unsafe fn run() -> windows::core::Result<()> {
             icons_dirty = true;
             ui.catalogue_status = snapshot.status.clone();
             ui.catalogue_working = snapshot.working;
+            ui.sources_protected = snapshot.protected.len();
 
             /* ARTE NOVA NO DISCO PRECISA SER RELIDA, e este é o único gatilho
              * que existe quando não há conta do Xbox conectada.
