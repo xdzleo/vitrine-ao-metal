@@ -225,7 +225,11 @@ impl Session {
             let v=&mut *(data.0 as *mut Visit);let mut pid=0;GetWindowThreadProcessId(hwnd,Some(&mut pid));
             if !IsWindowVisible(hwnd).as_bool()||GetWindowLongW(hwnd,GWL_EXSTYLE) as u32&WS_EX_TOOLWINDOW.0!=0{return BOOL(1);}
             if let Some(p)=v.processes.iter().find(|p|p.pid==pid&&p.alive()&&game_window(p,hwnd)){
-                let mut rect=RECT::default();let _=GetClientRect(hwnd,&mut rect);let area=(rect.right as i64)*(rect.bottom as i64);
+                // Minimizada, ou em tela cheia exclusiva depois de perder o
+                // foco (Lies of P, Unreal), a janela informa 0×0 e fica fora da
+                // tela — e continua sendo A janela do jogo. Com área zero ela
+                // era descartada e "Retomar" dizia que o jogo não tinha janela.
+                let mut rect=RECT::default();let _=GetClientRect(hwnd,&mut rect);let area=((rect.right as i64)*(rect.bottom as i64)).max(1);
                 if area>v.area {if let Some(target)=crate::bridge_win::target(hwnd){
                     if process_times(p).is_some_and(|(born,_)|born==target.born){v.area=area;v.found=Some(target);}
                 }}
@@ -449,7 +453,11 @@ pub unsafe fn foreground(hwnd: HWND) {foreground_at(hwnd,next_focus());}
 pub unsafe fn foreground_at(hwnd:HWND,ticket:u64) {
     if !current_focus(ticket){return;}
     let local=GetWindowThreadProcessId(hwnd,None)==GetCurrentThreadId();
-    if IsIconic(hwnd).as_bool()||!IsWindowVisible(hwnd).as_bool(){
+    // Tela cheia exclusiva sem foco: não é "minimizada" para o Windows, mas o
+    // retângulo vira um ponto fora da tela (32767,0,32767,0). Restaurar também.
+    let mut rect=RECT::default();let _=GetWindowRect(hwnd,&mut rect);
+    let collapsed=rect.right<=rect.left||rect.bottom<=rect.top;
+    if IsIconic(hwnd).as_bool()||!IsWindowVisible(hwnd).as_bool()||collapsed{
         if local {let _=ShowWindow(hwnd,SW_RESTORE);}
         else {let _=ShowWindowAsync(hwnd,SW_RESTORE);}
     }
