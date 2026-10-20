@@ -98,6 +98,109 @@ pub fn local_path(url: &str) -> Option<PathBuf> {
     (is_json && path.is_file()).then_some(path)
 }
 
+/// A frase da verificação anti-robô. Também é a marca de "protegida".
+const CHALLENGE: &str = "fonte protegida pela verificacao anti-robo do Cloudflare: use Verificar fontes protegidas";
+
+/// O nome que o navegador dá ao arquivo salvo: o último pedaço do endereço,
+/// sem `.json`, em minúsculas (`.../sources/fitgirl.json` → `fitgirl`).
+fn saved_stem(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let last = path.rsplit('/').next().unwrap_or("").replace("%20", " ");
+    let lower = last.to_ascii_lowercase();
+    lower.strip_suffix(".json").unwrap_or(&lower).to_string()
+}
+
+/// Qual fonte pendente este arquivo salvo é. O navegador acrescenta ` (1)`
+/// quando o nome já existe; por isso o começo do nome, não o nome inteiro.
+/// Dois endereços com o mesmo nome de arquivo: o primeiro pendente leva.
+fn match_saved(pending: &[String], file_stem: &str) -> Option<usize> {
+    let file = file_stem.to_ascii_lowercase();
+    pending.iter().position(|url| {
+        let stem = saved_stem(url);
+        !stem.is_empty()
+            && file.starts_with(&stem)
+            && file[stem.len()..].trim().trim_start_matches('(').trim_end_matches(')').trim().chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+fn downloads_folder() -> Option<PathBuf> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+    unsafe {
+        let value = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+        let path = value.to_string().ok();
+        CoTaskMemFree(Some(value.0.cast()));
+        path.map(PathBuf::from)
+    }
+}
+
+/// Espera, por até quinze minutos, os `.json` que a pessoa salvar depois de
+/// abrir as fontes no navegador. Cada arquivo é interpretado ANTES de virar a
+/// cópia daquela fonte — um HTML salvo por engano não substitui nada.
+async fn watch_downloads(
+    shared: std::sync::Arc<Shared>,
+    pending: Vec<String>,
+    since: std::time::SystemTime,
+    resend: tokio::sync::mpsc::UnboundedSender<Command>,
+) {
+    let Some(folder) = downloads_folder() else {
+        shared.publish(|s| s.status = "nao achei a pasta Downloads; adicione o caminho do arquivo salvo".into());
+        return;
+    };
+    watch_folder(shared, pending, since, resend, folder, Catalogue::open()).await;
+}
+
+async fn watch_folder(
+    shared: std::sync::Arc<Shared>,
+    mut pending: Vec<String>,
+    since: std::time::SystemTime,
+    resend: tokio::sync::mpsc::UnboundedSender<Command>,
+    folder: PathBuf,
+    catalogue: Catalogue,
+) {
+    let mut tried = std::collections::HashSet::<(PathBuf, std::time::SystemTime)>::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+    let earliest = since - std::time::Duration::from_secs(2);
+    while !pending.is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                continue;
+            }
+            let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok()) else { continue };
+            if modified < earliest || !tried.insert((path.clone(), modified)) {
+                continue;
+            }
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(at) = match_saved(&pending, &stem) else { continue };
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Ok(source) = Source::parse(&bytes) else {
+                shared.publish(move |s| s.status = format!("{stem}.json nao e uma fonte valida; salve de novo pelo navegador"));
+                continue;
+            };
+            let count = source.usable().count();
+            if count == 0 {
+                continue;
+            }
+            let url = pending.remove(at);
+            if catalogue.store(&url, &bytes).is_ok() {
+                let name = source.name.clone();
+                let done = url.clone();
+                shared.publish(move |s| {
+                    s.protected.retain(|u| *u != done);
+                    s.status = format!("{name} importada: {count} titulos");
+                });
+                let _ = resend.send(Command::LoadCached);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let left = pending.len();
+        shared.publish(move |s| s.status = format!("{left} fonte(s) ainda sem arquivo salvo; tente Verificar fontes protegidas de novo"));
+    }
+}
+
 /// A resposta é a página de verificação do Cloudflare, e não a fonte?
 fn is_bot_challenge(status: u16, body: &[u8]) -> bool {
     matches!(status, 403 | 503)
@@ -118,6 +221,13 @@ impl Catalogue {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("Vitrine");
+        let _ = std::fs::create_dir_all(root.join("fontes"));
+        Self { root }
+    }
+
+    /// Um catálogo noutra raiz. Para testes, que não tocam o perfil real.
+    #[cfg(test)]
+    fn at(root: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(root.join("fontes"));
         Self { root }
     }
@@ -292,6 +402,9 @@ pub struct Snapshot {
     pub status: String,
     pub rows: Vec<Row>,
     pub titles: Vec<Entry>,
+    /// Endereços que responderam com a verificação anti-robô do Cloudflare e
+    /// esperam a pessoa passar por ela no navegador (`VerifyProtected`).
+    pub protected: Vec<String>,
 }
 
 pub enum Command {
@@ -311,6 +424,10 @@ pub enum Command {
     /// Baixa arte pequena — icone de conquista, foto de perfil — no cache dos
     /// icones, que e o de 128 por 128.
     Icons(Vec<String>),
+    /// Abre no navegador as fontes protegidas pelo Cloudflare e importa o
+    /// `.json` que a pessoa salvar na pasta Downloads. A verificação é feita
+    /// por gente, num navegador de verdade — que é para o que ela existe.
+    VerifyProtected,
 }
 
 struct Shared {
@@ -352,6 +469,8 @@ impl Service {
         });
 
         let worker = shared.clone();
+        // O observador da pasta Downloads pede a republicação por aqui.
+        let resend = commands.clone();
         std::thread::Builder::new()
             .name("vitrine-fontes".into())
             .spawn(move || {
@@ -422,6 +541,36 @@ impl Service {
                                         s.status = format!("nao gravei a lista: {error}")
                                     }),
                                 }
+                            }
+                            Command::VerifyProtected => {
+                                let urls = worker
+                                    .snapshot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .protected
+                                    .clone();
+                                if urls.is_empty() {
+                                    worker.publish(|s| {
+                                        s.status = "nenhuma fonte pede verificacao agora".into()
+                                    });
+                                    continue;
+                                }
+                                let since = std::time::SystemTime::now();
+                                for url in &urls {
+                                    crate::launch::hand_to_system(url);
+                                }
+                                let count = urls.len();
+                                worker.publish(move |s| {
+                                    s.status = format!(
+                                        "abri {count} fonte(s) no navegador: salve cada uma com Ctrl+S na pasta Downloads e a Vitrine importa sozinha"
+                                    )
+                                });
+                                tokio::spawn(watch_downloads(
+                                    worker.clone(),
+                                    urls,
+                                    since,
+                                    resend.clone(),
+                                ));
                             }
                             Command::RefreshAll => {
                                 for url in catalogue.urls() {
@@ -498,7 +647,7 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
             if (200..300).contains(&status) {
                 Ok(body.to_vec())
             } else if is_bot_challenge(status, &body) {
-                Err("fonte protegida pela verificacao anti-robo do Cloudflare: abra o endereco no navegador, salve o .json e adicione o caminho do arquivo".into())
+                Err(CHALLENGE.into())
             } else if status == 404 || status == 410 {
                 Err(format!("a fonte nao existe mais nesse endereco ({status})"))
             } else {
@@ -507,6 +656,15 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
         }
         .await
     };
+
+    let challenged = matches!(&result, Err(frase) if frase == CHALLENGE);
+    let marked = url.to_string();
+    shared.publish(move |s| {
+        s.protected.retain(|u| *u != marked);
+        if challenged {
+            s.protected.push(marked);
+        }
+    });
 
     match result {
         Ok(bytes) => {
@@ -529,6 +687,13 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
                     s.status = format!("a fonte nao e um JSON valido: {error}")
                 }),
             }
+        }
+        // A cópia importada pelo navegador continua valendo; só não atualiza.
+        Err(_) if challenged && catalogue.cached(url).is_some() => {
+            let name = catalogue.cached(url).map(|s| s.name).unwrap_or_default();
+            shared.publish(move |s| {
+                s.status = format!("{name}: usando a copia importada; o site pede verificacao para atualizar")
+            });
         }
         Err(frase) => shared.publish(move |s| s.status = frase),
     }
@@ -970,4 +1135,62 @@ fn local_json_sources_and_cloudflare_challenge_are_recognized() {
     assert!(!is_bot_challenge(200, challenge));
     assert!(!is_bot_challenge(403, b"forbidden"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+#[test]
+fn saved_browser_files_match_the_protected_source() {
+    let pending = vec![
+        "https://hydralinks.cloud/sources/fitgirl.json".to_string(),
+        "https://hydralinks.cloud/sources/atop-games.json".to_string(),
+        "https://trash-xrl.github.io/Fonte%20teste.json".to_string(),
+    ];
+    assert_eq!(saved_stem(&pending[0]), "fitgirl");
+    assert_eq!(match_saved(&pending, "fitgirl"), Some(0));
+    assert_eq!(match_saved(&pending, "FitGirl (1)"), Some(0), "nome repetido no Downloads");
+    assert_eq!(match_saved(&pending, "atop-games"), Some(1));
+    assert_eq!(match_saved(&pending, "Fonte teste"), Some(2));
+    assert_eq!(match_saved(&pending, "fitgirl-old"), None, "outro arquivo com o mesmo começo");
+    assert_eq!(match_saved(&pending, "dodi"), None);
+}
+
+/// O caminho inteiro da importação, com pastas temporárias: a fonte está
+/// protegida, um HTML salvo por engano NÃO vira a fonte, o `.json` salvo
+/// pelo navegador (com o ` (1)` que ele acrescenta) vira, a marca de
+/// protegida sai e a republicação é pedida.
+#[cfg(test)]
+#[test]
+fn browser_saved_file_becomes_the_protected_source() {
+    let base = std::env::temp_dir().join(format!("vitrine-importa-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let downloads = base.join("Downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let catalogue = Catalogue::at(base.join("perfil"));
+    let url = "https://hydralinks.cloud/sources/fitgirl.json".to_string();
+    let shared = std::sync::Arc::new(Shared {
+        version: std::sync::atomic::AtomicU64::new(0),
+        snapshot: std::sync::Mutex::new(Snapshot { protected: vec![url.clone()], ..Default::default() }),
+    });
+    let (resend, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let since = std::time::SystemTime::now();
+        let watcher = tokio::spawn(watch_folder(
+            shared.clone(), vec![url.clone()], since, resend, downloads.clone(), Catalogue::at(base.join("perfil")),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::fs::write(downloads.join("fitgirl.json"), b"<html>Just a moment...</html>").unwrap();
+        std::fs::write(
+            downloads.join("fitgirl (1).json"),
+            br#"{"name":"FitGirl","downloads":[{"title":"Jogo","uris":["magnet:?xt=urn:btih:0123456789012345678901234567890123456789"],"fileSize":"1 GB"}]}"#,
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), watcher).await.unwrap().unwrap();
+    });
+    let snapshot = shared.snapshot.lock().unwrap().clone();
+    assert!(snapshot.protected.is_empty(), "{:?}", snapshot.protected);
+    assert!(snapshot.status.contains("FitGirl importada: 1 titulos"), "{}", snapshot.status);
+    assert_eq!(catalogue.cached(&url).map(|s| s.name), Some("FitGirl".into()));
+    assert!(matches!(inbox.try_recv(), Ok(Command::LoadCached)));
+    let _ = std::fs::remove_dir_all(base);
 }

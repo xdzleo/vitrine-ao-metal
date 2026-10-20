@@ -21,11 +21,29 @@ que bloqueia um programa comum bloqueia a Vitrine, mas não o Hydra.
 As 17 bloqueadas incluem as mais populares, todas em `hydralinks.cloud`:
 FitGirl, DODI, SteamRIP, Online-Fix, Free GOG, Xatab, Empress, KaOsKrew,
 Tiny-Repacks, AtopGames, Gamebounty, RexaGames, PsxRoms, ROMs Português e
-Dyren, além da David Kazumi. A verificação não é contornada. A pessoa abre
-o endereço no navegador, salva o `.json` e cadastra o **caminho do arquivo**
-(`D:\fontes\fitgirl.json` ou `file:///...`). A mensagem na tela explica isso.
-FitGirl e SteamRIP também têm cópias públicas no GitHub (por Vinikjkkj) que
-respondem normalmente.
+Dyren, além da David Kazumi. Todas respondem `cf-mitigated: challenge`, a
+verificação gerenciada do Cloudflare, que só passa com uma pessoa num
+navegador. **A verificação não é contornada**, nem por API de terceiros:
+
+1. A fonte é cadastrada normalmente. A Vitrine detecta a verificação e marca
+   a fonte como protegida, e o cartão de Fontes mostra quantas são.
+2. **Configurações → Fontes → Verificar fontes protegidas** abre cada uma no
+   navegador padrão, onde a verificação normalmente passa sozinha.
+3. A pessoa salva o `.json` (Ctrl+S) na pasta Downloads. A Vitrine observa a
+   pasta por 15 minutos, aceita o ` (1)` que o navegador acrescenta, recusa
+   um HTML salvo por engano e importa o arquivo **ligado ao endereço
+   original**.
+4. "Atualizar fontes" tenta a rede primeiro. Se o site pedir verificação de
+   novo, mantém a cópia importada em uso e avisa.
+
+Também é possível cadastrar direto um arquivo local (`D:\fontes\fitgirl.json`
+ou `file:///...`). FitGirl e SteamRIP têm ainda cópias públicas no GitHub
+(por Vinikjkkj), que respondem normalmente.
+
+As 18 fontes mortas respondem 404, 451 ou não respondem a ninguém, e isso
+vale também para a sincronização do servidor da Hydra. Se ainda aparecem
+jogos delas no Hydra, é a cópia que o servidor guardou quando o endereço
+existia.
 
 Nenhuma das 44 fontes alcançáveis foi recusada por tipo de campo.
 

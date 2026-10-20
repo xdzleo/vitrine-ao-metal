@@ -707,6 +707,8 @@ pub struct UiState {
     pub token_draft: String,
     /// Os canais de movimento. Só o desenho lê; ver `motion.rs`.
     pub motion: crate::motion::Motion,
+    /// Quantas fontes esperam a verificação anti-robô no navegador.
+    pub sources_protected: usize,
 }
 
 impl Default for UiState {
@@ -773,6 +775,7 @@ impl Default for UiState {
             device_code: String::new(),
             token_draft: String::new(),
             motion: Default::default(),
+            sources_protected: 0,
         }
     }
 }
@@ -1855,7 +1858,7 @@ impl SettingsSection {
     /// desenhados e o foco sumia numa posição que não existe.
     pub fn actions(self) -> usize {
         match self {
-            SettingsSection::Fontes => 2,
+            SettingsSection::Fontes => 3,
             SettingsSection::Debrid => 2,
             SettingsSection::Downloads => 1,
             SettingsSection::Som => 2,
