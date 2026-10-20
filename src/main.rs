@@ -2240,7 +2240,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 console_guard::ResumeState::Waiting=>{},
                 console_guard::ResumeState::Done=>{resume_request=None;park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);paint_behind=true;dirty=true;},
                 console_guard::ResumeState::Cancelled=>{resume_request=None;},
-                console_guard::ResumeState::Failed=>{resume_request=None;ui.console.message="Não foi possível ativar a janela do jogo. Tente retomar novamente.".into();focus_dashboard(hwnd);dirty=true;}
+                console_guard::ResumeState::Failed=>{
+                    let hung=resume_request.as_ref().is_some_and(|r|r.game_hung());resume_request=None;
+                    ui.console.message=if hung{"O jogo parou de responder. Espere um pouco e tente retomar, ou use Fechar jogo.".into()}else{"Não foi possível ativar a janela do jogo. Tente retomar novamente.".into()};
+                    focus_dashboard(hwnd);dirty=true;
+                }
             }
         }
         if message_expiry.step(&mut ui.console.message,Instant::now()) {dirty=true;}

@@ -189,3 +189,31 @@ Não coberto: o botão Guide FÍSICO (o roteiro entra pelo mesmo tratador, por
 mensagem), jogos em tela cheia exclusiva com anti-cheat, e jogos com launcher
 próprio. A barra de tarefas e o Explorer continuam existindo; a conta dedicada
 sem Explorer (CustomShell) segue em "Boot e recuperação" do HYPER-CONSOLE.md.
+
+### Tela cheia exclusiva: Lies of P (teste do dono, controle DualSense)
+
+No teste com o controle físico, Guide abriu o menu, mas "Retomar" disse que a
+janela do jogo não estava disponível. Lida ao vivo, a janela do Lies of P
+(Unreal 4, tela cheia exclusiva) estava com cliente 0×0, retângulo
+(32767,0,32767,0) e "não respondendo": é como o jogo fica ao perder o foco. A
+busca da janela descartava área zero. Corrigido:
+
+- a janela do jogo vale mesmo com 0×0 (minimizada ou em tela cheia exclusiva);
+- retângulo colapsado também é restaurado antes de ativar;
+- o "Ghost" do DWM (a janela de "não respondendo") conta como o próprio jogo
+  para o guarda de foco e para a confirmação de retomar
+  (`HungWindowFromGhostWindow`, resolvido em tempo de execução);
+- retomar espera 3 s (antes 0,8 s): a troca de modo de vídeo leva esse tempo;
+- jogo travado ao retomar mostra "O jogo parou de responder…" em vez de erro
+  genérico.
+
+Reteste com `real-game-smoke.ps1 -AppId 1627720`: o jogo **caiu sozinho** ao
+perder o foco — "Fatal error!", acesso a endereço nulo, com a MESMA pilha de
+três quedas anteriores do próprio dono (01:30, 01:33 e 01:39 do mesmo dia,
+antes destes testes). O ReShade.log mostra a queda em
+`SetFullscreenState(FALSE)` seguida de "ReLimiter Degraded": o ReShade com o
+complemento ReLimiter instalado no jogo não sobrevive à saída da tela cheia
+(qualquer Alt+Tab faz isso). Mesmo assim: Retomar alcançou a janela do jogo, o
+diálogo de erro apareceu no assistente pelo controle e a área de trabalho
+nunca ficou em primeiro plano. Sekiro passou de novo pelos mesmos roteiros com
+a correção.

@@ -51,13 +51,44 @@ unsafe extern "system" fn foreground_changed(
     }
 }
 
+/// `user32!HungWindowFromGhostWindow` is exported but absent from the import
+/// library, so it is resolved once at run time. Missing, ghosts stay foreign.
+unsafe fn hung_window_from_ghost(ghost: HWND) -> HWND {
+    type Lookup = unsafe extern "system" fn(HWND) -> HWND;
+    static LOOKUP: std::sync::OnceLock<Option<Lookup>> = std::sync::OnceLock::new();
+    let lookup = LOOKUP.get_or_init(|| {
+        use windows::{core::{s, w}, Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress}};
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        GetProcAddress(user32, s!("HungWindowFromGhostWindow")).map(|f| std::mem::transmute::<_, Lookup>(f))
+    });
+    lookup.map_or(HWND::default(), |f| f(ghost))
+}
+
+/// The foreground root window, seen through a DWM ghost. A game leaving
+/// exclusive fullscreen stops pumping messages until it is active again, and
+/// Windows covers it with a "Ghost" window from another process. That ghost IS
+/// the game for focus decisions: treating it as foreign made the guard pull the
+/// dashboard back over the game being resumed.
+pub unsafe fn foreground_root() -> HWND {
+    let foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+    let mut class = [0u16; 16];
+    let n = GetClassNameW(foreground, &mut class).max(0) as usize;
+    if String::from_utf16_lossy(&class[..n]) == "Ghost" {
+        let hung = hung_window_from_ghost(foreground);
+        if !hung.0.is_null() {
+            return hung;
+        }
+    }
+    foreground
+}
+
 /// Inspect only on an OS foreground event, never in a frame/polling loop.
 pub unsafe fn allows_foreground(
     dashboard: HWND,
     game: Option<&crate::bridge_model::Target>,
     launcher: Option<&crate::bridge_model::Target>,
 ) -> bool {
-    let foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+    let foreground = foreground_root();
     if foreground == dashboard || foreground.0.is_null() {
         return true;
     }
@@ -84,11 +115,20 @@ pub struct Resume {
     until: Instant,
 }
 impl Resume {
+    /// The game stopped pumping messages ("Not responding"). It cannot take
+    /// the screen back, and the dashboard should say so instead of a generic
+    /// activation failure.
+    pub unsafe fn game_hung(&self) -> bool {
+        IsHungAppWindow(crate::bridge_win::hwnd(&self.target)).as_bool()
+    }
     pub fn new(target: crate::bridge_model::Target, ticket: u64) -> Self {
         Self {
             target,
             ticket,
-            until: Instant::now() + Duration::from_millis(800),
+            // Exclusive fullscreen games switch the display mode back on
+            // activation; 800 ms reported failure while Lies of P was still
+            // coming back.
+            until: Instant::now() + Duration::from_millis(3000),
         }
     }
     pub unsafe fn step(&mut self, dashboard: HWND, background: bool) -> ResumeState {
@@ -99,7 +139,7 @@ impl Resume {
             return ResumeState::Failed;
         }
         let game = crate::bridge_win::hwnd(&self.target);
-        let foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        let foreground = foreground_root();
         if foreground == game && !IsIconic(game).as_bool() {
             return ResumeState::Done;
         }
