@@ -54,6 +54,9 @@ pub const PRESS: f32 = 0.16;
 pub const KEYBOARD_IN: f32 = 0.18;
 /// O foco da grade acende.
 pub const CARD_FOCUS: f32 = 0.14;
+/// O menu de download da ficha sobe; e some, mais depressa.
+pub const SHEET_IN: f32 = 0.24;
+pub const SHEET_OUT: f32 = 0.12;
 
 /// O maior passo de tempo que um quadro aplica. Ver "o quadro de acordar".
 pub const MAX_DT: f32 = 1.0 / 60.0;
@@ -236,6 +239,17 @@ pub struct Motion {
     /* teclado */
     pub key_x: Follow,
     pub key_y: Follow,
+
+    /* menu de download da ficha */
+    pub sheet_in: Clock,
+    pub sheet_out: Clock,
+    seen_sheet: bool,
+    /// A placa de foco, que desliza de uma opção para a outra.
+    pub sheet_row: Follow,
+    /// O começo da janela de opções.
+    pub sheet_scroll: Follow,
+    /// 1 com o Real-Debrid escolhido, 0 sem ele.
+    pub sheet_via: Follow,
 }
 
 impl Motion {
@@ -302,6 +316,10 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     let selected = ui.selected;
     let grid_focus = ui.focus == Focus::Grid;
     let filter = (ui.mode as u8, ui.source_filter, ui.query.len());
+    let sheet = ui.download_sheet && screen == Screen::Detail;
+    let sheet_row = ui.detail_option as f32;
+    let sheet_start = crate::layout::sheet_start(ui.detail_option, ui.detail_options.len()) as f32;
+    let sheet_via = if crate::layout::sheet_via_debrid(ui) { 1.0 } else { 0.0 };
 
     let m = &mut ui.motion;
     if m.reduced {
@@ -496,6 +514,31 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
             moving |= m.scroll.step(scroll, SCROLL_RATE, dt, 0.25);
         }
         _ => {}
+    }
+
+    /* ---------------- menu de download ----------------
+     * Abre no lugar certo: foco, janela e caminho encaixam no quadro da
+     * abertura, e só a entrada anima. Fechar não espera: o estado já é
+     * "fechado", e o menu só termina de sumir por cima. */
+    if sheet != m.seen_sheet {
+        if sheet {
+            m.sheet_in.restart();
+            m.sheet_out.finish();
+            m.sheet_row.snap(sheet_row);
+            m.sheet_scroll.snap(sheet_start);
+            m.sheet_via.snap(sheet_via);
+        } else {
+            m.sheet_in.finish();
+            m.sheet_out.restart();
+        }
+        m.seen_sheet = sheet;
+    }
+    moving |= m.sheet_in.step(dt, SHEET_IN);
+    moving |= m.sheet_out.step(dt, SHEET_OUT);
+    if sheet {
+        moving |= m.sheet_row.step(sheet_row, FOCUS_RATE, dt, 0.002);
+        moving |= m.sheet_scroll.step(sheet_start, SCROLL_RATE, dt, 0.002);
+        moving |= m.sheet_via.step(sheet_via, SWITCH_RATE, dt, 0.002);
     }
 
     m.active = moving;

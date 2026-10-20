@@ -322,7 +322,10 @@ impl<'a> QuadList<'a> {
     pub fn icon(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, radius: f32) {
         self.push(Quad {
             rect: [x, y, w, h],
-            fill: TRANSPARENT,
+            // O shader multiplica a cobertura pelo alfa daqui (é o que deixa
+            // `shift_fade` esmaecer o ícone). Transparente, ele sumia inteiro:
+            // as conquistas da ficha desenhavam só a moldura.
+            fill: crate::glass::WHITE,
             border: TRANSPARENT,
             params: [radius, 0.0, mode::ICON, slice as f32],
             uv: [0.0, 0.0, 1.0, 1.0],
@@ -512,6 +515,10 @@ pub enum DetailAction {
     /// botao nenhum.
     SyncXbox,
     Back,
+    /// O "Baixar" de dentro do menu de download: põe a opção escolhida na
+    /// fila, pelo caminho escolhido. Não é botão da ficha, então não entra em
+    /// `visible`.
+    ConfirmDownload,
 }
 
 impl DetailAction {
@@ -764,8 +771,13 @@ pub struct UiState {
     pub detail_appid: u32,
     /// A arte horizontal do jogo aberto já está na memória de vídeo.
     pub detail_hero: bool,
-    /// A aba de baixo da ficha: 0 visão geral, 1 opções de download ou conquistas.
+    /// A aba de baixo da ficha: 0 visão geral, 1 conquistas.
     pub detail_tab: usize,
+    /// O menu de download da ficha está aberto: o "Baixar" de um jogo do
+    /// catálogo abre a lista de fontes, como no Hydra, em vez de baixar direto.
+    pub download_sheet: bool,
+    /// No menu, baixar pelo Real-Debrid (quando há conta e o link serve).
+    pub download_via_debrid: bool,
 }
 
 /// Uma opção de download na ficha de um jogo do catálogo.
@@ -851,6 +863,8 @@ impl Default for UiState {
             detail_appid: 0,
             detail_hero: false,
             detail_tab: 0,
+            download_sheet: false,
+            download_via_debrid: false,
         }
     }
 }
@@ -1114,6 +1128,8 @@ fn detail(
     let lead = atlas.font(fonts.chip);
     let icons = atlas.font(fonts.system_icons);
     let hero_font = atlas.font(fonts.hero_title);
+    // Onde a ficha começa na lista: o menu de download a faz recuar.
+    let page = list.mark();
 
     /* ---------------- arte de fundo ---------------- */
     list.rect(0.0, 0.0, width, height, ink, 0.0);
@@ -1293,31 +1309,29 @@ fn detail(
             Some(p) => format!("Última vez: {} · {} sessões", p.label, p.sessions),
             None => format!("{} · {}", source.label(), "pronto para jogar"),
         }
+    } else if ui.detail_options.is_empty() {
+        String::new()
+    } else if ui.debrid_ok {
+        "Escolha a versão e o caminho ao baixar · Real-Debrid conectado".to_string()
     } else {
-        match ui.detail_options.get(ui.detail_option) {
-            Some(o) => {
-                let route = match crate::queue::route_of(&o.uri) {
-                    crate::queue::Route::Torrent => "torrent, sem conta",
-                    crate::queue::Route::Direct | crate::queue::Route::Native => "download direto",
-                    crate::queue::Route::DebridOnly => "precisa de Real-Debrid",
-                    crate::queue::Route::Unsupported => "abre no navegador",
-                };
-                [o.source.as_str(), o.size.as_str(), route].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" · ")
-            }
-            None => String::new(),
-        }
+        "Escolha a versão e o caminho ao baixar".to_string()
     };
     list.text(micro, left, y_buttons + button_h + s(12.0), &micro.elide(&caption, column), faint);
 
-    /* ---------------- abas ---------------- */
+    /* ---------------- abas ----------------
+     * As opções de download saíram daqui: elas abrem no menu do "Baixar",
+     * como no Hydra. A visão geral já mostra as conquistas; a aba é a lista
+     * inteira. */
+    let unlocked = ui.achievements.iter().filter(|a| a.unlocked).count();
+    let store_total = info.map(|i| i.achievements_total as usize).unwrap_or(0);
     let tabs: [String; 2] = [
         "Visão geral".to_string(),
-        if !installed {
-            format!("Opções de download ({})", ui.detail_options.len())
-        } else if ui.achievements.is_empty() {
-            "Conquistas".to_string()
+        if installed && !ui.achievements.is_empty() {
+            format!("Conquistas ({unlocked}/{})", ui.achievements.len())
+        } else if store_total > 0 {
+            format!("Conquistas ({store_total})")
         } else {
-            format!("Conquistas ({}/{})", ui.achievements.iter().filter(|a| a.unlocked).count(), ui.achievements.len())
+            "Conquistas".to_string()
         },
     ];
     let tab_y = panel_top;
@@ -1338,9 +1352,24 @@ fn detail(
     let area_h = height - area_y - s(28.0);
     let area_w = width - left * 2.0;
     match ui.detail_tab {
-        0 => overview_cards(list, atlas, fonts, library, game, ui, left, area_y, area_w, area_h, light, scale),
-        _ if !installed => download_options(list, atlas, fonts, ui, left, area_y, area_w, area_h, light, scale),
-        _ => detail_achievements(list, theme, atlas, fonts, ui, left, area_y, area_w, area_h, light, scale),
+        0 => overview_cards(list, theme, atlas, fonts, library, game, ui, left, area_y, area_w, area_h, light, scale),
+        _ => detail_achievements(list, theme, atlas, fonts, ui, installed, left, area_y, area_w, area_h, light, scale),
+    }
+
+    /* ---------------- menu de download ----------------
+     * Abre por cima da ficha, que recua um pouco — a profundidade de um menu
+     * de console. Fechando, termina de sumir sem segurar a entrada. */
+    let motion = &ui.motion;
+    let open = if ui.download_sheet {
+        motion.sheet_in.ease(0.0, crate::motion::SHEET_IN)
+    } else if motion.sheet_out.running() {
+        1.0 - motion.sheet_out.linear(0.0, crate::motion::SHEET_OUT)
+    } else {
+        0.0
+    };
+    if open > 0.0 && !installed {
+        list.scale_from(page, width * 0.5, height * 0.5, 1.0 - 0.025 * open);
+        download_sheet(list, atlas, fonts, library, game, ui, width, height, light, scale, open);
     }
 }
 
@@ -1400,10 +1429,12 @@ fn store_button(
     w
 }
 
-/// Os cartões da visão geral: o que importa num relance.
+/// A visão geral: os cartões do que importa num relance e, ao lado, as
+/// conquistas — o progresso e os ícones, sem precisar trocar de aba.
 #[allow(clippy::too_many_arguments)]
 fn overview_cards(
     list: &mut QuadList,
+    theme: &Theme,
     atlas: &Atlas,
     fonts: &Fonts,
     library: &Library,
@@ -1428,14 +1459,16 @@ fn overview_cards(
     if installed {
         let minutes = library.minutes[game];
         cards.push((crate::system_icons::SPEED, "Sua jornada", if minutes >= 60 { format!("{} h", minutes / 60) } else { format!("{minutes} min") }, "Tempo de jogo".into(), -1.0));
-        let (done, total) = if !ui.achievements.is_empty() {
-            (ui.achievements.iter().filter(|a| a.unlocked).count() as u32, ui.achievements.len() as u32)
-        } else {
-            (library.unlocked[game] as u32, library.total[game] as u32)
-        };
-        if total > 0 {
-            cards.push((crate::system_icons::CHECK, "Conquistas", format!("{done} / {total}"), String::new(), done as f32 / total as f32));
+    } else if !ui.detail_options.is_empty() {
+        // De onde dá para baixar: quantas fontes, e quais.
+        let mut names: Vec<&str> = Vec::new();
+        for option in &ui.detail_options {
+            if !names.contains(&option.source.as_str()) {
+                names.push(&option.source);
+            }
         }
+        let value = format!("{} {}", names.len(), if names.len() == 1 { "fonte" } else { "fontes" });
+        cards.push((crate::system_icons::DOWNLOAD, "Disponível em", value, names.join(", "), -1.0));
     }
     if let Some(i) = info {
         if !installed && !i.release.is_empty() {
@@ -1447,31 +1480,31 @@ fn overview_cards(
         if i.metacritic > 0 {
             cards.push((crate::system_icons::MONITOR, "Metacritic", i.metacritic.to_string(), "Nota da crítica".into(), i.metacritic as f32 / 100.0));
         }
-        // Catálogo: a opção que o Baixar vai usar, e por onde.
-        if !installed {
-            if let Some(o) = ui.detail_options.get(ui.detail_option) {
-                let route = match crate::queue::route_of(&o.uri) {
-                    crate::queue::Route::Torrent => "Torrent, sem conta",
-                    crate::queue::Route::Direct | crate::queue::Route::Native => "Download direto",
-                    crate::queue::Route::DebridOnly => "Precisa de Real-Debrid",
-                    crate::queue::Route::Unsupported => "Abre no navegador",
-                };
-                let sub = [o.size.as_str(), route].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" · ");
-                cards.insert(0, (crate::system_icons::DOWNLOAD, "Opção escolhida", o.source.clone(), sub, -1.0));
-            }
-        }
-        if !i.developers.is_empty() && cards.len() < 4 {
+        if !i.developers.is_empty() {
             let by = if i.publishers.is_empty() || i.publishers == i.developers { String::new() } else { format!("Distribuição: {}", i.publishers) };
             cards.push((crate::system_icons::APPS, "Estúdio", i.developers.clone(), by, -1.0));
         }
     }
-    if cards.is_empty() {
+    // As conquistas: as lidas do jogo, os números da biblioteca, ou a loja.
+    let (done, total) = if installed {
+        if ui.achievements.is_empty() {
+            (library.unlocked[game] as usize, library.total[game] as usize)
+        } else {
+            (ui.achievements.iter().filter(|a| a.unlocked).count(), ui.achievements.len())
+        }
+    } else {
+        (0, info.map(|i| i.achievements_total as usize).unwrap_or(0).max(ui.achievements.len()))
+    };
+    let panel = total > 0;
+    if cards.is_empty() && !panel {
         list.text(body, x, y + s(10.0), "Sem informações de loja para este título.", crate::glass::SOFT);
         return;
     }
-    cards.truncate(4);
+    // Cinco colunas com o painel (ele ocupa duas), quatro sem.
+    let slots = if panel { 5 } else { 4 };
+    cards.truncate(if panel { 3 } else { 4 });
     let gap = s(16.0);
-    let card_w = (w - gap * 3.0) / 4.0;
+    let card_w = (w - gap * (slots - 1) as f32) / slots as f32;
     let card_h = h.min(s(150.0));
     for (n, (glyph, label, value, sub, progress)) in cards.iter().enumerate() {
         let cx = x + n as f32 * (card_w + gap);
@@ -1492,15 +1525,25 @@ fn overview_cards(
             list.text(body, cx + pad, y + card_h - s(26.0) - body.line_height * 0.5, &body.elide(sub, card_w - pad * 2.0), crate::glass::SOFT);
         }
     }
+    if panel {
+        let px = x + (slots - 2) as f32 * (card_w + gap);
+        achievements_panel(list, theme, atlas, fonts, ui, installed, done, total, px, y, card_w * 2.0 + gap, card_h, light, scale);
+    }
 }
 
-/// A lista de opções de download, como no Hydra, na faixa de baixo.
+/// O cartão largo das conquistas na visão geral: placar, ícones e progresso.
+/// Instalado: as obtidas primeiro, as outras apagadas. Catálogo: os
+/// destaques da loja, acesos, porque não há o que obter ainda.
 #[allow(clippy::too_many_arguments)]
-fn download_options(
+fn achievements_panel(
     list: &mut QuadList,
+    theme: &Theme,
     atlas: &Atlas,
     fonts: &Fonts,
     ui: &UiState,
+    installed: bool,
+    done: usize,
+    total: usize,
     x: f32,
     y: f32,
     w: f32,
@@ -1511,49 +1554,337 @@ fn download_options(
     let s = |v: f32| v * scale;
     let micro = atlas.font(fonts.micro);
     let bold = atlas.font(fonts.chip_bold);
-    if ui.detail_options.is_empty() {
-        list.text(atlas.font(fonts.sub), x, y + s(10.0), "Nenhuma fonte tem este jogo.", crate::glass::SOFT);
-        return;
-    }
-    let row_h = s(56.0);
-    let gap = s(8.0);
-    let rows = ((h + gap) / (row_h + gap)).floor().max(1.0) as usize;
-    let start = ui.detail_option.saturating_sub(rows - 1).min(ui.detail_options.len().saturating_sub(rows));
-    for (at, option) in ui.detail_options.iter().enumerate().skip(start).take(rows) {
-        let ry = y + (at - start) as f32 * (row_h + gap);
-        let chosen = at == ui.detail_option;
-        list.rect(x, ry, w, row_h, alpha(crate::glass::WHITE, if chosen { 0.10 } else { 0.035 }), s(12.0));
-        list.bordered(x, ry, w, row_h, TRANSPARENT, if chosen { crate::glass::WHITE } else { alpha(crate::glass::WHITE, 0.08) }, if chosen { s(2.0) } else { s(1.0) }, s(12.0));
-        if chosen {
-            list.rect(x + s(10.0), ry + s(14.0), s(4.0), row_h - s(28.0), light, s(2.0));
+    let value_font = atlas.font(fonts.empty_title);
+    let icons = atlas.font(fonts.system_icons);
+    let (white, soft, faint) = (crate::glass::WHITE, crate::glass::SOFT, crate::glass::FAINT);
+    let pad = s(22.0);
+    list.rect(x, y, w, h, alpha(white, 0.045), s(14.0));
+    list.bordered(x, y, w, h, TRANSPARENT, alpha(white, 0.10), s(1.0), s(14.0));
+    crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, x + pad, y + s(20.0), s(20.0), soft);
+    list.text(micro, x + pad + s(30.0), y + s(20.0), "Conquistas", soft);
+    let score = if installed {
+        format!("{done} de {total}  ·  {}%", (done * 100 + total / 2) / total.max(1))
+    } else {
+        format!("{total} na Steam")
+    };
+    list.text(bold, x + w - pad - bold.measure(&score), y + s(20.0) + (micro.line_height - bold.line_height) * 0.5, &score, white);
+
+    let badge_y = y + s(52.0);
+    let floor_y = if installed { y + h - s(30.0) } else { y + h - s(16.0) - micro.line_height };
+    let badge = (floor_y - badge_y - s(12.0)).clamp(s(24.0), s(54.0));
+    let gap = s(10.0);
+    if ui.achievements.is_empty() {
+        // Só os números: a lista ainda não chegou, ou a loja não destaca nenhuma.
+        let value = if installed { format!("{done} / {total}") } else { total.to_string() };
+        list.text(value_font, x + pad, badge_y, &value, white);
+    } else {
+        let fit = (((w - pad * 2.0 + gap) / (badge + gap)).floor() as usize).max(1);
+        let count = if ui.achievements.len() > fit { fit - 1 } else { ui.achievements.len() };
+        for (n, a) in ui.achievements.iter().take(count).enumerate() {
+            let bx = x + pad + n as f32 * (badge + gap);
+            let lit = a.unlocked || !installed;
+            if a.icon >= 0 && !(a.secret && !a.unlocked) {
+                list.icon(bx, badge_y, badge, badge, a.icon as u32, s(10.0));
+                if !lit {
+                    list.rect(bx, badge_y, badge, badge, alpha(theme.background, 0.66), s(10.0));
+                }
+            } else {
+                list.rect(bx, badge_y, badge, badge, alpha(light, if lit { 0.28 } else { 0.08 }), s(10.0));
+                crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, bx + badge * 0.3, badge_y + badge * 0.3, badge * 0.4, if lit { white } else { faint });
+            }
         }
-        let (route, tone) = match crate::queue::route_of(&option.uri) {
-            crate::queue::Route::Torrent => ("Torrent · sem conta", rgb_of(0x4fc36b)),
-            crate::queue::Route::Direct | crate::queue::Route::Native => ("Download direto", rgb_of(0x4fc36b)),
-            crate::queue::Route::DebridOnly => ("Precisa de Real-Debrid", rgb_of(0xe0b341)),
-            crate::queue::Route::Unsupported => ("Abre no navegador", rgb_of(0xe0675c)),
-        };
-        let col_source = x + s(30.0);
-        let col_title = x + s(250.0);
-        let col_meta = x + w - s(470.0);
-        let col_route = x + w - s(230.0);
-        list.text_centered_y(bold, col_source, ry, row_h, &bold.elide(&option.source, s(200.0)), crate::glass::WHITE);
-        list.text_centered_y(atlas.font(fonts.sub), col_title, ry, row_h, &atlas.font(fonts.sub).elide(&option.title, col_meta - col_title - s(20.0)), crate::glass::TEXT);
-        let meta = [option.size.as_str(), option.date.as_str()].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("  ·  ");
-        list.text_centered_y(micro, col_meta, ry, row_h, &meta, crate::glass::SOFT);
-        list.rect(col_route, ry + (row_h - s(8.0)) * 0.5, s(8.0), s(8.0), tone, s(4.0));
-        list.text_centered_y(micro, col_route + s(16.0), ry, row_h, route, crate::glass::TEXT);
+        let rest = ui.achievements.len() - count;
+        if rest > 0 {
+            let bx = x + pad + count as f32 * (badge + gap);
+            let label = format!("+{rest}");
+            list.rect(bx, badge_y, badge, badge, alpha(white, 0.06), s(10.0));
+            list.text_centered_y(bold, bx + (badge - bold.measure(&label)) * 0.5, badge_y, badge, &label, soft);
+        }
     }
-    if ui.detail_options.len() > rows {
-        let track = rows as f32 * (row_h + gap) - gap;
-        let thumb = (track * rows as f32 / ui.detail_options.len() as f32).max(s(20.0));
-        let offset = (track - thumb) * start as f32 / (ui.detail_options.len() - rows) as f32;
-        list.rect(x + w + s(10.0), y, s(3.0), track, alpha(crate::glass::WHITE, 0.1), s(1.5));
-        list.rect(x + w + s(10.0), y + offset, s(3.0), thumb, light, s(1.5));
+    if installed {
+        let progress = done as f32 / total.max(1) as f32;
+        list.rect(x + pad, floor_y, w - pad * 2.0, s(5.0), alpha(white, 0.12), s(2.5));
+        list.rect(x + pad, floor_y, (w - pad * 2.0) * progress.clamp(0.0, 1.0), s(5.0), light, s(2.5));
+    } else {
+        let line = if ui.achievements.is_empty() { "Conquistas listadas na loja Steam" } else { "Destaques da loja Steam" };
+        list.text(micro, x + pad, floor_y, line, faint);
     }
 }
 
-/// As conquistas na faixa de baixo, em quatro colunas.
+/// Quantas opções o menu de download mostra de uma vez.
+pub const SHEET_ROWS: usize = 5;
+
+/// O começo da janela de opções do menu: o foco fica no meio enquanto dá.
+pub fn sheet_start(selected: usize, count: usize) -> usize {
+    selected.saturating_sub(SHEET_ROWS / 2).min(count.saturating_sub(SHEET_ROWS))
+}
+
+/// O Real-Debrid serve para a opção em foco? Precisa da conta e de um link
+/// que ele aceite.
+pub fn sheet_debrid_available(ui: &UiState) -> bool {
+    ui.debrid_ok
+        && ui
+            .detail_options
+            .get(ui.detail_option)
+            .is_some_and(|o| crate::queue::debrid_serve(&o.uri))
+}
+
+/// O caminho que o menu vai usar de fato: a escolha, quando ela é possível.
+pub fn sheet_via_debrid(ui: &UiState) -> bool {
+    ui.download_via_debrid && sheet_debrid_available(ui)
+}
+
+/// Como uma opção baixa sem o Real-Debrid: (nome, explicação, ícone, cor).
+fn plain_route(uri: &str) -> (&'static str, &'static str, char, Color) {
+    match crate::queue::route_of(uri) {
+        crate::queue::Route::Torrent => ("Torrent", "Motor embutido · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x4fc36b)),
+        crate::queue::Route::Direct | crate::queue::Route::Native => {
+            ("Download direto", "Do servidor da fonte · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x4fc36b))
+        }
+        crate::queue::Route::DebridOnly => ("Navegador", "Este servidor exige conta premium", crate::system_icons::LINK, rgb_of(0xe0b341)),
+        crate::queue::Route::Unsupported => ("Navegador", "Abre a página da fonte", crate::system_icons::LINK, rgb_of(0xe0675c)),
+    }
+}
+
+/// O menu do "Baixar", como no Hydra: as versões de todas as fontes e, embaixo,
+/// por onde baixar — Real-Debrid quando há conta, torrent ou direto sem ela.
+///
+/// DESENHADO NO LUGAR FINAL e empurrado depois (`scale_from` + `shift_fade`):
+/// a entrada sobe 28 px e cresce de 96,5% enquanto acende. A placa de foco e
+/// o seletor do caminho deslizam pelos canais de `motion`; a entrada nunca
+/// espera por eles.
+#[allow(clippy::too_many_arguments)]
+fn download_sheet(
+    list: &mut QuadList,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    library: &Library,
+    game: usize,
+    ui: &UiState,
+    width: f32,
+    height: f32,
+    light: Color,
+    scale: f32,
+    open: f32,
+) {
+    let s = |v: f32| v * scale;
+    let (ink, white, text_c, soft, faint) = (crate::glass::INK, crate::glass::WHITE, crate::glass::TEXT, crate::glass::SOFT, crate::glass::FAINT);
+    let micro = atlas.font(fonts.micro);
+    let bold = atlas.font(fonts.chip_bold);
+    let body = atlas.font(fonts.sub);
+    let title_font = atlas.font(fonts.brand);
+    let icons = atlas.font(fonts.system_icons);
+    let rd_tone = crate::glass::tint(1);
+
+    // A ficha escurece por trás.
+    list.rect(0.0, 0.0, width, height, alpha(ink, 0.74 * open), 0.0);
+
+    let n = ui.detail_options.len();
+    let rows = n.clamp(1, SHEET_ROWS);
+    let pw = s(1080.0).min(width - s(96.0));
+    let side = s(36.0);
+    let head_h = s(160.0);
+    let label_h = micro.line_height + s(12.0);
+    let row_h = s(68.0);
+    let pitch = row_h + s(8.0);
+    let list_h = rows as f32 * pitch - s(8.0);
+    let seg_h = s(80.0);
+    let foot_h = s(106.0);
+    let ph = head_h + label_h + list_h + s(28.0) + label_h + seg_h + foot_h;
+    let px = ((width - pw) * 0.5).round();
+    let py = ((height - ph) * 0.5).round();
+    let radius = s(24.0);
+    let body_c: Color = [0.055, 0.063, 0.086, 0.985];
+    let lx = px + side;
+    let lw = pw - side * 2.0;
+
+    // A transformação da entrada, que a faixa de recorte da lista também segue.
+    let k = 0.965 + 0.035 * open;
+    let dy = (1.0 - open) * s(28.0);
+    let (cx, cy) = (px + pw * 0.5, py + ph * 0.5);
+    let moved = |v: f32| cy + (v - cy) * k + dy;
+    let mark = list.mark();
+
+    /* ---------------- placa e cabeçalho ---------------- */
+    list.rect(px, py, pw, ph, body_c, radius);
+    if ui.detail_hero {
+        // A arte do jogo no topo, fundindo no corpo — o menu é DESTE jogo.
+        list.hero(px, py, pw, head_h, 1.0, 0.72, radius);
+        list.ramp(px, py, pw * 0.78, head_h, alpha(body_c, 0.94), alpha(body_c, 0.0), radius);
+        list.shade(px, py + head_h * 0.30, pw, head_h * 0.70 + 1.0, body_c, radius);
+    } else {
+        list.ramp(px, py, pw, head_h, alpha(light, 0.20), alpha(light, 0.0), radius);
+    }
+    list.bordered(px, py, pw, ph, TRANSPARENT, alpha(white, 0.14), s(1.0), radius);
+
+    let eyebrow_w = list.tracked_text(micro, lx, py + s(36.0), "BAIXAR", light, s(4.0));
+    let sources: std::collections::BTreeSet<&str> = ui.detail_options.iter().map(|o| o.source.as_str()).collect();
+    let summary = format!(
+        "{n} {} em {} {}",
+        if n == 1 { "versão" } else { "versões" },
+        sources.len(),
+        if sources.len() == 1 { "fonte" } else { "fontes" }
+    );
+    list.text(micro, lx + eyebrow_w + s(14.0), py + s(36.0), &format!("·   {summary}"), soft);
+    let at = list.mark();
+    let close_w = list.prompt(micro, ui, 0.0, py + s(36.0), "[B] Fechar", soft);
+    list.shift_fade(at, lx + lw - close_w, 0.0, 1.0);
+    list.text(title_font, lx, py + s(66.0), &title_font.elide(library.title(game), lw), white);
+
+    /* ---------------- versões ---------------- */
+    let mut yy = py + head_h;
+    list.tracked_text(micro, lx, yy, "VERSÃO", faint, s(3.0));
+    yy += label_h;
+    let list_top = yy;
+    let via_debrid = sheet_via_debrid(ui);
+    if n == 0 {
+        list.text(body, lx, list_top + s(18.0), "Nenhuma fonte tem este jogo.", soft);
+    } else {
+        let scroll = ui.motion.sheet_scroll.get(sheet_start(ui.detail_option, n) as f32);
+        let focus = ui.motion.sheet_row.get(ui.detail_option as f32);
+        list.set_clip_band(moved(list_top), moved(list_top + list_h));
+        list.clipped(|l| {
+            let first = scroll.floor().max(0.0) as usize;
+            let last = ((scroll + rows as f32).ceil() as usize + 1).min(n);
+            for i in first..last {
+                let ry = list_top + (i as f32 - scroll) * pitch;
+                l.rect(lx, ry, lw, row_h, alpha(white, 0.035), s(14.0));
+            }
+            // A placa de foco desliza de uma linha para a outra.
+            let hy = list_top + (focus - scroll) * pitch;
+            l.rect(lx, hy, lw, row_h, alpha(white, 0.10), s(14.0));
+            l.bordered(lx, hy, lw, row_h, TRANSPARENT, alpha(white, 0.92), s(2.0), s(14.0));
+            for i in first..last {
+                let option = &ui.detail_options[i];
+                let ry = list_top + (i as f32 - scroll) * pitch;
+                let focused = i == ui.detail_option;
+                // Um monograma por fonte, com cor própria tirada do nome.
+                let hue = option.source.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize;
+                let tone = crate::glass::tint(hue);
+                let tile = s(42.0);
+                let tx = lx + s(14.0);
+                let ty = ry + (row_h - tile) * 0.5;
+                l.rect(tx, ty, tile, tile, alpha(tone, 0.20), s(11.0));
+                let letter: String = option.source.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
+                l.text_centered_y(bold, tx + (tile - bold.measure(&letter)) * 0.5, ty, tile, &letter, tone);
+
+                // À direita, por onde esta versão vai baixar com o caminho escolhido.
+                let (route, route_tone) = if via_debrid && crate::queue::debrid_serve(&option.uri) {
+                    ("Real-Debrid", rd_tone)
+                } else {
+                    let (name, _, _, tone) = plain_route(&option.uri);
+                    (name, tone)
+                };
+                let pill_h = s(30.0);
+                let pill_w = micro.measure(route) + s(36.0);
+                let pill_x = lx + lw - s(16.0) - pill_w;
+                let pill_y = ry + (row_h - pill_h) * 0.5;
+                l.rect(pill_x, pill_y, pill_w, pill_h, alpha(route_tone, 0.14), pill_h * 0.5);
+                l.rect(pill_x + s(13.0), pill_y + (pill_h - s(8.0)) * 0.5, s(8.0), s(8.0), route_tone, s(4.0));
+                l.text_centered_y(micro, pill_x + s(27.0), pill_y, pill_h, route, text_c);
+
+                // Tamanho e data, alinhados à direita antes da rota.
+                let block = bold.line_height + s(2.0) + micro.line_height;
+                let by = ry + (row_h - block) * 0.5;
+                let meta_r = pill_x - s(24.0);
+                let size = if option.size.is_empty() { "—" } else { option.size.as_str() };
+                l.text(bold, meta_r - bold.measure(size), by, size, white);
+                if !option.date.is_empty() {
+                    l.text(micro, meta_r - micro.measure(&option.date), by + bold.line_height + s(2.0), &option.date, faint);
+                }
+                // A fonte e o nome da versão.
+                let name_x = tx + tile + s(16.0);
+                let name_w = (meta_r - s(140.0) - name_x).max(s(80.0));
+                l.text(bold, name_x, by, &bold.elide(&option.source, name_w), if focused { white } else { text_c });
+                l.text(micro, name_x, by + bold.line_height + s(2.0), &micro.elide(&option.title, name_w), soft);
+            }
+        });
+        if n > rows {
+            let track = list_h;
+            let thumb = (track * rows as f32 / n as f32).max(s(24.0));
+            let offset = (track - thumb) * scroll / (n - rows) as f32;
+            list.rect(lx + lw + s(14.0), list_top, s(3.0), track, alpha(white, 0.10), s(1.5));
+            list.rect(lx + lw + s(14.0), list_top + offset, s(3.0), thumb, light, s(1.5));
+        }
+    }
+
+    /* ---------------- por onde baixar ---------------- */
+    yy = list_top + list_h + s(28.0);
+    list.tracked_text(micro, lx, yy, "BAIXAR POR", faint, s(3.0));
+    let at = list.mark();
+    let swap_w = list.prompt(micro, ui, 0.0, yy, "[LB] [RB] Trocar", faint);
+    list.shift_fade(at, lx + lw - swap_w, 0.0, 1.0);
+    yy += label_h;
+    let seg_y = yy;
+    let inner = s(5.0);
+    let seg_w = (lw - inner * 2.0) * 0.5;
+    list.rect(lx, seg_y, lw, seg_h, alpha(white, 0.045), s(18.0));
+    let via = ui.motion.sheet_via.get(if via_debrid { 1.0 } else { 0.0 });
+    let knob_x = lx + inner + (1.0 - via) * seg_w;
+    list.rect(knob_x, seg_y + inner, seg_w, seg_h - inner * 2.0, alpha(white, 0.11), s(14.0));
+    list.bordered(knob_x, seg_y + inner, seg_w, seg_h - inner * 2.0, TRANSPARENT, alpha(white, 0.90), s(1.5), s(14.0));
+    let rd_ok = sheet_debrid_available(ui);
+    let rd_sub = if !ui.debrid_ok {
+        "Conecte a conta em Configurações"
+    } else if !rd_ok {
+        "Não serve para esta versão"
+    } else {
+        "Servidor premium · o mais rápido"
+    };
+    let (plain_name, plain_sub, plain_glyph, plain_tone) = ui
+        .detail_options
+        .get(ui.detail_option)
+        .map(|o| plain_route(&o.uri))
+        .unwrap_or(("Torrent", "Motor embutido · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x4fc36b)));
+    let segments = [
+        (crate::system_icons::CLOUD, "Real-Debrid", rd_sub, rd_ok, rd_tone, via),
+        (plain_glyph, plain_name, plain_sub, true, plain_tone, 1.0 - via),
+    ];
+    for (n, (glyph, name, sub, enabled, tone, lit)) in segments.iter().enumerate() {
+        let sx = lx + inner + n as f32 * seg_w;
+        let icon = s(42.0);
+        let ix = sx + s(20.0);
+        let iy = seg_y + (seg_h - icon) * 0.5;
+        let lit = if *enabled { *lit } else { 0.0 };
+        list.rect(ix, iy, icon, icon, alpha(*tone, if *enabled { 0.12 + 0.22 * lit } else { 0.05 }), icon * 0.5);
+        let glyph_c = if *enabled { crate::motion::mix_color(soft, *tone, lit) } else { faint };
+        crate::settings_screen::symbol(list, icons, *glyph, ix + icon * 0.26, iy + icon * 0.26, icon * 0.48, glyph_c);
+        let tx = ix + icon + s(16.0);
+        let block = bold.line_height + s(2.0) + micro.line_height;
+        let ty = seg_y + (seg_h - block) * 0.5;
+        list.text(bold, tx, ty, name, if *enabled { crate::motion::mix_color(text_c, white, lit) } else { faint });
+        list.text(micro, tx, ty + bold.line_height + s(2.0), &micro.elide(sub, seg_w - (tx - sx) - s(16.0)), if *enabled { soft } else { faint });
+    }
+
+    /* ---------------- rodapé ---------------- */
+    let foot_y = seg_y + seg_h + s(24.0);
+    list.rect(lx, foot_y, lw, 1.0, alpha(white, 0.08), 0.0);
+    let button_h = s(56.0);
+    let button_y = foot_y + s(22.0);
+    let chosen = ui.detail_options.get(ui.detail_option);
+    let label = match chosen.map(|o| o.size.as_str()).filter(|s| !s.is_empty()) {
+        Some(size) => format!("Baixar  ·  {size}"),
+        None => "Baixar".to_string(),
+    };
+    let at = list.mark();
+    let button_w = store_button(list, atlas, fonts, 0.0, button_y, button_h, crate::system_icons::DOWNLOAD, &label, true, true, if via_debrid { rd_tone } else { light }, scale);
+    list.shift_fade(at, lx + lw - button_w, 0.0, 1.0);
+    let place = if ui.download_pasta.is_empty() {
+        "Salvar na pasta de downloads".to_string()
+    } else if ui.download_livre.is_empty() {
+        format!("Salvar em {}", ui.download_pasta)
+    } else {
+        format!("Salvar em {}   ·   {}", ui.download_pasta, ui.download_livre)
+    };
+    list.text(micro, lx, button_y + s(4.0), &micro.elide(&place, lw - button_w - s(32.0)), soft);
+    list.prompt(micro, ui, lx, button_y + button_h - micro.line_height - s(2.0), "[A] Baixar      [B] Voltar", faint);
+
+    list.scale_from(mark, cx, cy, k);
+    list.shift_fade(mark, 0.0, dy, open);
+}
+
+/// As conquistas na faixa de baixo, em três colunas. No catálogo são os
+/// destaques da loja: acesos, porque ainda não há o que obter.
 #[allow(clippy::too_many_arguments)]
 fn detail_achievements(
     list: &mut QuadList,
@@ -1561,6 +1892,7 @@ fn detail_achievements(
     atlas: &Atlas,
     fonts: &Fonts,
     ui: &UiState,
+    installed: bool,
     x: f32,
     y: f32,
     w: f32,
@@ -1572,7 +1904,13 @@ fn detail_achievements(
     let micro = atlas.font(fonts.micro);
     let name_font = atlas.font(fonts.chip);
     if ui.achievements.is_empty() {
-        list.text(atlas.font(fonts.sub), x, y + s(10.0), "Sem conquistas conhecidas para este título.", crate::glass::SOFT);
+        let total = ui.detail_info.as_ref().map(|i| i.achievements_total).unwrap_or(0);
+        let line = if total > 0 {
+            format!("{total} conquistas na Steam.")
+        } else {
+            "Sem conquistas conhecidas para este título.".to_string()
+        };
+        list.text(atlas.font(fonts.sub), x, y + s(10.0), &line, crate::glass::SOFT);
         return;
     }
     let columns = 3usize;
@@ -1586,27 +1924,30 @@ fn detail_achievements(
         let local = index - first_row * columns;
         let ax = x + (local % columns) as f32 * (col_w + gap);
         let ay = y + (local / columns) as f32 * (row_h + gap);
-        list.rect(ax, ay, col_w, row_h, alpha(if a.unlocked { light } else { crate::glass::WHITE }, if a.unlocked { 0.12 } else { 0.035 }), s(12.0));
+        let lit = a.unlocked || !installed;
+        list.rect(ax, ay, col_w, row_h, alpha(if a.unlocked { light } else { crate::glass::WHITE }, if a.unlocked { 0.12 } else { 0.045 }), s(12.0));
         let badge = s(40.0);
         let bx = ax + s(10.0);
         let by = ay + (row_h - badge) * 0.5;
         if a.icon >= 0 {
             list.icon(bx, by, badge, badge, a.icon as u32, s(8.0));
-            if !a.unlocked {
+            if !lit {
                 list.rect(bx, by, badge, badge, alpha(theme.background, 0.62), s(8.0));
             }
         } else {
-            list.rect(bx, by, badge, badge, alpha(light, if a.unlocked { 0.35 } else { 0.10 }), s(8.0));
+            list.rect(bx, by, badge, badge, alpha(light, if lit { 0.35 } else { 0.10 }), s(8.0));
         }
         // Secreta e não obtida não revela o nome.
         let (name, line) = if a.secret && !a.unlocked {
             ("Conquista secreta".to_string(), String::new())
+        } else if !installed {
+            (a.name.clone(), "Destaque na loja Steam".to_string())
         } else {
             (a.name.clone(), if a.unlocked && !a.unlocked_on.is_empty() { format!("Obtida em {}", a.unlocked_on) } else { a.description.clone() })
         };
         let tx = bx + badge + s(12.0);
         let tw = col_w - (tx - ax) - s(12.0);
-        list.text(name_font, tx, ay + s(8.0), &name_font.elide(&name, tw), if a.unlocked { crate::glass::WHITE } else { crate::glass::SOFT });
+        list.text(name_font, tx, ay + s(8.0), &name_font.elide(&name, tw), if lit { crate::glass::WHITE } else { crate::glass::SOFT });
         if !line.is_empty() {
             list.text(micro, tx, ay + s(8.0) + name_font.line_height + s(2.0), &micro.elide(&line, tw), crate::glass::FAINT);
         }

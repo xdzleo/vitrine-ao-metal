@@ -581,6 +581,12 @@ pub struct Snapshot {
     pub details: Option<GameInfo>,
 }
 
+/// O que a ficha aberta pede, numa linha própria (ver `Service::send`).
+enum Ficha {
+    Details(u32),
+    Icons(Vec<String>),
+}
+
 pub enum Command {
     /// Cadastra um endereço e baixa a fonte dele.
     Add(String),
@@ -638,7 +644,7 @@ impl Shared {
 pub struct Service {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     shared: std::sync::Arc<Shared>,
-    details: tokio::sync::mpsc::UnboundedSender<u32>,
+    details: tokio::sync::mpsc::UnboundedSender<Ficha>,
 }
 
 impl Service {
@@ -794,10 +800,11 @@ impl Service {
             })
             .expect("não consegui criar a thread de fontes");
 
-        /* UMA LINHA SÓ PARA OS DETALHES DA FICHA. A linha das fontes faz um
-         * comando por vez e passa minutos baixando capas do catálogo; o pedido
-         * de nota e lançamento esperaria atrás disso com a ficha aberta. */
-        let (details, mut asked) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        /* UMA LINHA SÓ PARA A FICHA ABERTA: detalhes e ícones de conquistas.
+         * A linha das fontes faz um comando por vez e passa minutos baixando
+         * capas do catálogo; a nota, o lançamento e os ícones esperariam atrás
+         * disso com a ficha aberta — os ícones ficavam na marca provisória. */
+        let (details, mut asked) = tokio::sync::mpsc::unbounded_channel::<Ficha>();
         let worker = shared.clone();
         let _ = std::thread::Builder::new().name("vitrine-detalhes".into()).spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
@@ -805,15 +812,33 @@ impl Service {
             crate::covers::init_com();
             runtime.block_on(async move {
                 let catalogue = Catalogue::open();
-                while let Some(mut appid) = asked.recv().await {
-                    // Se a pessoa já trocou de ficha, só a última importa.
-                    while let Ok(next) = asked.try_recv() { appid = next; }
-                    let mut info = game_info(&catalogue, appid).await;
-                    // Primeiro o texto (rápido), depois a arte (mais pesada).
-                    let shown = info.clone();
-                    worker.publish(move |s| s.details = shown);
-                    if let Some(i) = info.as_mut() {
-                        i.hero = ensure_hero(&catalogue, appid).await;
+                while let Some(first) = asked.recv().await {
+                    // Se a pessoa já trocou de ficha, só a última importa; os
+                    // ícones pedidos no caminho vão todos.
+                    let (mut appid, mut icons) = (None, Vec::new());
+                    let mut next = Some(first);
+                    while let Some(now) = next.take() {
+                        match now {
+                            Ficha::Details(id) => appid = Some(id),
+                            Ficha::Icons(urls) => icons.extend(urls),
+                        }
+                        next = asked.try_recv().ok();
+                    }
+                    // Primeiro o texto (rápido), depois os ícones, por último
+                    // a arte (mais pesada).
+                    let mut info = match appid {
+                        Some(id) => game_info(&catalogue, id).await,
+                        None => None,
+                    };
+                    if appid.is_some() {
+                        let shown = info.clone();
+                        worker.publish(move |s| s.details = shown);
+                    }
+                    if !icons.is_empty() {
+                        fetch_named_icons(&worker, &icons).await;
+                    }
+                    if let (Some(id), Some(i)) = (appid, info.as_mut()) {
+                        i.hero = ensure_hero(&catalogue, id).await;
                         if i.hero {
                             worker.publish(move |s| s.details = info);
                         }
@@ -826,12 +851,18 @@ impl Service {
     }
 
     pub fn send(&self, command: Command) {
-        // Detalhes da ficha não esperam atrás de um lote de capas.
-        if let Command::Details(appid) = command {
-            let _ = self.details.send(appid);
-            return;
+        // O que a ficha aberta pede não espera atrás de um lote de capas.
+        match command {
+            Command::Details(appid) => {
+                let _ = self.details.send(Ficha::Details(appid));
+            }
+            Command::Icons(urls) => {
+                let _ = self.details.send(Ficha::Icons(urls));
+            }
+            command => {
+                let _ = self.commands.send(command);
+            }
         }
-        let _ = self.commands.send(command);
     }
 
     pub fn poll(&self, seen: &mut u64) -> Option<Snapshot> {
@@ -1635,6 +1666,10 @@ pub struct GameInfo {
     pub reviews_total: u32,
     /// 0 sem suporte, 1 parcial, 2 total.
     pub controller: u8,
+    /// Quantas conquistas a loja lista; 0 sem conquistas.
+    pub achievements_total: u32,
+    /// As conquistas em destaque na página da loja: (nome, endereço do ícone).
+    pub achievements: Vec<(String, String)>,
     /// A arte horizontal (hero) já está no cache `heroes`, pronta para subir.
     #[serde(skip)]
     pub hero: bool,
@@ -1717,6 +1752,26 @@ pub fn parse_game_info(appid: u32, details: &[u8], reviews: Option<&[u8]>) -> Op
             .unwrap_or(0)
             .min(100) as u8,
         controller,
+        achievements_total: data
+            .get("achievements")
+            .and_then(|a| a.get("total"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32,
+        achievements: data
+            .get("achievements")
+            .and_then(|a| a.get("highlighted"))
+            .and_then(serde_json::Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|a| {
+                        let name = a.get("name")?.as_str()?.trim();
+                        let icon = a.get("path").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+                        (!name.is_empty()).then(|| (decode_entities(name), icon.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         ..Default::default()
     };
     if let Some(summary) = reviews
@@ -1751,7 +1806,9 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
     if appid == 0 {
         return None;
     }
-    let dir = catalogue.root().join("detalhes");
+    // "-v2": as fichas guardadas antes das conquistas não têm o campo e
+    // ficariam uma semana sem ele.
+    let dir = catalogue.root().join("detalhes-v2");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("{appid}.json"));
     let cached: Option<GameInfo> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
@@ -1802,7 +1859,8 @@ fn steam_store_details_become_game_info() {
     let details = r#"{"367520":{"success":true,"data":{"name":"Hollow Knight","short_description":"Forje seu caminho em &quot;Hollow Knight&quot;!",
         "developers":["Team Cherry"],"publishers":["Team Cherry"],"release_date":{"coming_soon":false,"date":"24/fev./2017"},
         "genres":[{"id":"1","description":"Ação"},{"id":"25","description":"Aventura"},{"id":"23","description":"Indie"},{"id":"9","description":"Extra"}],
-        "metacritic":{"score":87},"categories":[{"id":2},{"id":28}]}}}"#;
+        "metacritic":{"score":87},"categories":[{"id":2},{"id":28}],
+        "achievements":{"total":63,"highlighted":[{"name":"Falso Cavaleiro","path":"https://cdn/a.jpg"},{"name":"","path":"x"}]}}}}"#;
     let reviews = br#"{"success":1,"query_summary":{"review_score":9,"total_positive":548367,"total_negative":17475,"total_reviews":565842}}"#;
     let info = parse_game_info(367520, details.as_bytes(), Some(reviews)).unwrap();
     assert_eq!(info.year, "2017");
@@ -1812,6 +1870,8 @@ fn steam_store_details_become_game_info() {
     assert_eq!(info.reviews_pct, 97);
     assert_eq!(info.controller, 2);
     assert_eq!(info.description, "Forje seu caminho em \"Hollow Knight\"!");
+    assert_eq!(info.achievements_total, 63);
+    assert_eq!(info.achievements, vec![("Falso Cavaleiro".to_string(), "https://cdn/a.jpg".to_string())]);
     assert!(parse_game_info(1, br#"{"1":{"success":false}}"#, None).is_none());
 }
 

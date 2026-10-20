@@ -171,5 +171,33 @@ topo e o texto fica sobre ela, à esquerda.
   ("Na sua biblioteca" ou "N opções em M fontes").
 - Botões: o principal é sólido e claro com texto escuro; o secundário é só
   contorno. O foco é um anel branco, sem brilho colorido.
-- Abas com LB/RB: **Visão geral** (cartões de fatos e, no catálogo, a opção
-  escolhida), **Opções de download** (a lista de fontes) e **Conquistas**.
+- Abas com LB/RB: **Visão geral** e **Conquistas**. A visão geral já traz as
+  conquistas num cartão largo: placar, os ícones (as obtidas primeiro, as
+  outras apagadas) e a barra de progresso. No catálogo são os destaques da
+  loja Steam (`achievements.highlighted` do `appdetails`), acesos.
+
+### Menu de download
+
+Como no Hydra, o "Baixar" de um jogo do catálogo abre um menu sobre a ficha,
+em vez de baixar direto:
+
+- **Versão**: todas as opções de todas as fontes, com monograma da fonte,
+  nome do repack, tamanho, data e por onde aquela versão vai baixar.
+- **Baixar por**: Real-Debrid ou o caminho sem conta (torrent no motor
+  embutido, download direto, ou navegador quando nada mais serve).
+  Esquerda/LB escolhe o Real-Debrid, direita/RB o outro. Sem conta, ou com um
+  link que ele não abre, o Real-Debrid aparece apagado e diz por quê.
+- **A** põe na fila (`Command::EnfileirarPor`); **B** fecha e fica na ficha.
+
+Pelo Real-Debrid, ele vai para o primeiro degrau e os outros ficam de reserva.
+Sem ele, ele sai da lista: o link não passa pela conta
+(`queue::degraus_por`). A escolha fica gravada na tarefa.
+
+Movimento: a ficha recua para 97,5% e escurece. O menu sobe 28 px, cresce
+de 96,5% e acende em 0,24 s (`out_expo`); some em 0,12 s. A placa de foco
+desliza entre as versões e o seletor do caminho desliza entre os dois lados.
+Nada disso segura a entrada: o estado muda no quadro do toque.
+
+Os ícones das conquistas e os detalhes da loja vão por uma linha própria. Na
+linha das fontes, eles esperavam atrás das capas do catálogo, e a ficha ficava
+com a marca provisória.

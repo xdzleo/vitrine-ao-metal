@@ -930,6 +930,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut console_test_dir:Option<std::path::PathBuf>=None;
     let mut preview_size: Option<(i32, i32)> = None;
     let mut open_detail = false;
+    let mut open_sheet = false;
+    // Captura do menu com a conta: só vale junto de --shot.
+    let mut simulate_debrid = false;
     let mut preview_game: Option<u32> = None;
     let mut open_downloads = false;
     /* Quantas tarefas sinteticas encher a tela de downloads. Zero e o normal. */
@@ -941,6 +944,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Para conferir cada secao das configuracoes sem controle na mao.
     let mut secao_config: Option<usize> = None;
     let mut open_tab: Option<String> = None;
+    let mut open_query: Option<String> = None;
     let mut idle_seconds = 0u64;
     // Para medir os dois caminhos de leitura na mesma maquina.
     let mut no_dstorage = false;
@@ -1091,8 +1095,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 return Ok(());
             }
             "--detail" => open_detail = true,
+            // Abre a ficha com o menu de download aberto (para capturas).
+            "--menu-baixar" => { open_detail = true; open_sheet = true; }
+            "--simular-debrid" => simulate_debrid = true,
             "--preview-game" => { preview_game = args.next().and_then(|v|v.parse().ok()); open_detail = true; }
             "--tab" => open_tab = args.next(),
+            "--busca" => open_query = args.next(),
             "--teclado" => open_keyboard = true,
             "--foco-cabecalho" => header_focus = args.next().and_then(|v| v.parse().ok()),
             "--bridge-window" | "--session-test-first" | "--session-test-second" => {let _=args.next();},
@@ -2012,13 +2020,17 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         ui.screen = layout::Screen::Detail;
+        ui.download_sheet = open_sheet;
+        ui.download_via_debrid = open_sheet && simulate_debrid;
 
         /* COM JOGO DE VERDADE NA GRADE, A FICHA PEDE AS CONQUISTAS DE VERDADE.
          *
          * As de exemplo abaixo nasceram de quando não havia biblioteca nenhuma
          * e a ficha não tinha o que mostrar. Agora há: manter o exemplo por
-         * cima do real faria esta bandeira conferir uma tela que ninguém vê. */
-        if !installed.is_empty() {
+         * cima do real faria esta bandeira conferir uma tela que ninguém vê.
+         * Com --tab, a ficha aberta é de outra aba (o catálogo não lê a Steam):
+         * pedir aqui traria a lista do primeiro jogo instalado. */
+        if !installed.is_empty() && open_tab.is_none() {
             let app_id = visible.get(ui.detail).map(|&i|lib.title_id[i as usize] as u32).unwrap_or(installed[0].app_id);
             steam_service.send(steam_account::Command::List(app_id));
             ui.achievements_app = app_id;
@@ -2099,6 +2111,9 @@ unsafe fn run() -> windows::core::Result<()> {
         {
             ui.source_filter = index;
         }
+    }
+    if let Some(query) = open_query.take() {
+        ui.query = query;
     }
     // CLI preview tabs and the optional search keyboard must also filter the
     // initial list, before a worker happens to publish its first snapshot.
@@ -2709,7 +2724,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.query.clear();ui.mode=library::Mode::All;ui.source_filter=0;
                         visible=lib.filtered(&order,&ui.query,ui.mode,None);
                         if let Some(index)=visible.iter().position(|&i|i==game){
-                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.achievement_row=0;ui.achievements.clear();
+                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.achievement_row=0;ui.achievements.clear();
                             ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
                         }
                     }
@@ -2938,6 +2953,13 @@ unsafe fn run() -> windows::core::Result<()> {
                             } else {
                                 "esse titulo nao tem endereco de download".into()
                             };
+                        } else if !installed && !ui.detail_options.is_empty() {
+                            /* O "BAIXAR" ABRE O MENU DE VERSÕES, como no Hydra:
+                             * a pessoa vê todas as fontes e escolhe por onde
+                             * baixar. O caminho começa no Real-Debrid quando
+                             * há conta — é o mais rápido. */
+                            ui.download_sheet = true;
+                            ui.download_via_debrid = ui.debrid_ok;
                         } else if !installed {
                             /* SEMPRE PELA FILA, como no Hydra: magnético baixa
                              * no motor de torrent embutido (aria2) sem conta
@@ -2972,6 +2994,23 @@ unsafe fn run() -> windows::core::Result<()> {
                             last_game=Some(game.clone());
                             sessions.send(game_session::Command::Launch(game));
                         }
+                    }
+                    layout::DetailAction::ConfirmDownload => {
+                        if let Some(option) = ui.detail_options.get(ui.detail_option).cloned() {
+                            let pelo_debrid = layout::sheet_via_debrid(&ui);
+                            downloads.send(download::Command::EnfileirarPor {
+                                titulo: lib.title(game).to_string(),
+                                uri: option.uri,
+                                pelo_debrid,
+                            });
+                            ui.status = if pelo_debrid {
+                                format!("{} entrou na fila pelo Real-Debrid", option.source)
+                            } else {
+                                format!("{} entrou na fila", option.source)
+                            };
+                            ui.motion.press();
+                        }
+                        ui.download_sheet = false;
                     }
                     layout::DetailAction::Back => ui.screen = layout::Screen::Library,
                 }
@@ -3384,7 +3423,28 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.catalogue_working = snapshot.working;
             ui.sources_protected = snapshot.protected.len();
             if let Some(info) = snapshot.details.as_ref().filter(|i| i.appid == ui.detail_appid && ui.detail_appid > 0) {
-                if ui.detail_info.as_ref() != Some(info) { ui.detail_info = Some(info.clone()); }
+                if ui.detail_info.as_ref() != Some(info) {
+                    ui.detail_info = Some(info.clone());
+                    /* JOGO DO CATÁLOGO NÃO TEM CONQUISTAS LIDAS: a ficha mostra
+                     * as que a loja destaca, com os ícones dela, pelo mesmo
+                     * caminho de ícones das conquistas de verdade. */
+                    let catalogue_open = ui.screen == layout::Screen::Detail
+                        && visible.get(ui.detail).is_some_and(|&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Catalogue);
+                    if catalogue_open && ui.achievements.is_empty() && !info.achievements.is_empty() {
+                        ui.achievements = info.achievements.iter().map(|(name, icon)| layout::AchievementRow {
+                            name: name.clone(),
+                            description: String::new(),
+                            unlocked: false,
+                            unlocked_on: String::new(),
+                            gamerscore: 0,
+                            secret: false,
+                            icon_url: icon.clone(),
+                            icon: -1,
+                        }).collect();
+                        let urls: Vec<String> = info.achievements.iter().map(|(_, icon)| icon.clone()).filter(|u| !u.is_empty()).collect();
+                        if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
+                    }
+                }
             }
 
             /* ARTE NOVA NO DISCO PRECISA SER RELIDA, e este é o único gatilho
@@ -3501,7 +3561,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 .collect();
             ui.downloads_ativos = snapshot.ativos;
             ui.downloads_falhas = snapshot.falhas;
-            ui.debrid_ok = snapshot.debrid_ok;
+            ui.debrid_ok = snapshot.debrid_ok || (simulate_debrid && shot.is_some());
             ui.download_status = snapshot.status.clone();
             ui.download_conta = snapshot.conta.clone();
             ui.download_livre = snapshot.livre.clone();
@@ -4343,6 +4403,11 @@ fn apply_input(
 
     if pending.back {
         if ui.screen == layout::Screen::Settings && settings_screen::back(ui) { return; }
+        // B fecha o menu de download e fica na ficha.
+        if ui.screen == layout::Screen::Detail && ui.download_sheet {
+            ui.download_sheet = false;
+            return;
+        }
         // Esc fecha o que estiver na frente antes de fechar o programa. Sair
         // direto de uma tela aberta seria perder o lugar de quem só queria
         // voltar.
@@ -4367,22 +4432,36 @@ fn apply_input(
     }
 
     if ui.screen == layout::Screen::Detail {
-        // LB/RB trocam a aba de baixo: visão geral, ou a lista.
+        /* O MENU DE DOWNLOAD, QUANDO ABERTO, É DONO DA ENTRADA: cima e baixo
+         * escolhem a versão; esquerda/LB vai para o Real-Debrid, direita/RB
+         * para o caminho sem conta; A baixa. O B que fecha está lá em cima,
+         * antes do B que sai da ficha. */
+        if ui.download_sheet {
+            if let Some(last) = ui.detail_options.len().checked_sub(1) {
+                ui.detail_option = ui.detail_option.saturating_add(pending.down as usize)
+                    .saturating_sub(pending.up as usize)
+                    .min(last);
+            }
+            if pending.left > 0 || pending.tab_prev {
+                ui.download_via_debrid = true;
+            }
+            if pending.right > 0 || pending.tab_next {
+                ui.download_via_debrid = false;
+            }
+            if pending.accept && !ui.detail_options.is_empty() {
+                *detail_action = Some(layout::DetailAction::ConfirmDownload);
+            }
+            return;
+        }
+        // LB/RB trocam a aba de baixo: visão geral, ou as conquistas.
         if pending.tab_prev || pending.tab_next {
             ui.detail_tab = 1 - ui.detail_tab.min(1);
         }
         if ui.detail_tab == 1 {
-            if ui.detail_options.is_empty() {
-                // Três colunas na faixa de baixo: uma linha tem três conquistas.
-                ui.achievement_row = ui.achievement_row.saturating_add(pending.down as usize)
-                    .saturating_sub(pending.up as usize)
-                    .min(ui.achievements.len().div_ceil(3).saturating_sub(1));
-            } else {
-                // Jogo do catálogo: cima e baixo escolhem a opção de download.
-                ui.detail_option = ui.detail_option.saturating_add(pending.down as usize)
-                    .saturating_sub(pending.up as usize)
-                    .min(ui.detail_options.len() - 1);
-            }
+            // Três colunas na faixa de baixo: uma linha tem três conquistas.
+            ui.achievement_row = ui.achievement_row.saturating_add(pending.down as usize)
+                .saturating_sub(pending.up as usize)
+                .min(ui.achievements.len().div_ceil(3).saturating_sub(1));
         }
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
@@ -4623,6 +4702,7 @@ fn apply_input(
         ui.detail = ui.selected;
         ui.detail_action = 0;
         ui.detail_tab = 0;
+        ui.download_sheet = false;
         ui.achievement_row = 0;
         ui.screen = layout::Screen::Detail;
         // A lista velha sai na hora: mostrar as conquistas do jogo anterior
