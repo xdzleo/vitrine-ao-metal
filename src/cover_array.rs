@@ -199,6 +199,15 @@ impl CoverArray {
         self.capacity
     }
 
+    /// Esquece tudo o que está residente e na fila. Para o vetor de uma
+    /// fatia só (a arte da ficha), é o que deixa a arte do próximo jogo subir
+    /// no lugar da anterior. A textura fica; só o mapa recomeça.
+    pub fn forget(&mut self) {
+        self.resident.clear();
+        self.queued.clear();
+        self.next_slice = 0;
+    }
+
     pub fn resident_count(&self) -> usize {
         self.resident.len()
     }

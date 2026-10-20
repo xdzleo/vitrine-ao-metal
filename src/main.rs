@@ -312,6 +312,7 @@ Texture2DArray<float4> symbols : register(t4);
 Texture2DArray<float4> brand : register(t5);
 Texture2DArray<float4> controller_glyphs : register(t6);
 Texture2DArray<float4> notification_art : register(t7);
+Texture2DArray<float4> hero : register(t8);
 SamplerState atlas_sampler : register(s0);
 
 struct VSIn {
@@ -379,6 +380,14 @@ float4 ps(VSOut i) : SV_TARGET {
         return controller_glyphs.Sample(atlas_sampler, float3(i.uv,0)) * i.fill.a;
     }
 
+    // Arte do jogo (hero da Steam): a faixa de `uv` recorta para cobrir, o
+    // canto arredondado recorta a borda e `fill.a` é a opacidade.
+    if (mode > 12.5 && mode < 13.5) {
+        float hr = min(i.params.x, min(i.half_size.x, i.half_size.y));
+        float ha = saturate(0.5 - sd_round_box(i.local, i.half_size, hr)) * i.fill.a;
+        float3 art = hero.Sample(atlas_sampler, float3(i.uv, 0)).rgb;
+        return float4(art * ha, ha);
+    }
     // Brilho: luz difusa elíptica, sem borda. O fundo ambiente e o halo do
     // foco são isto — o efeito de desfoque sem passo de desfoque.
     if (mode > 11.5 && mode < 12.5) {
@@ -455,7 +464,8 @@ float4 ps(VSOut i) : SV_TARGET {
     if (mode > 1.5 && mode < 2.5) {
         col = float4(i.fill.rgb, i.fill.a * i.t.y);   // degradê vertical
     } else if (mode > 2.5) {
-        col = float4(lerp(i.fill.rgb, i.border.rgb, i.t.x), i.fill.a);
+        // A opacidade também atravessa: é o que escurece só um lado da arte.
+        col = lerp(i.fill, i.border, i.t.x);
     } else {
         col = i.fill;
     }
@@ -1378,7 +1388,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 8,
+        NumDescriptors: 9,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -1492,7 +1502,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 8,
+        NumDescriptors: 9,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -1768,6 +1778,12 @@ unsafe fn run() -> windows::core::Result<()> {
         console_textures.push(texture);
     }
     println!("arte do console             {} em {:.1} ms", if console_ready { "residente" } else { "sem pacote de arte" }, input::ticks_to_ms(input::qpc()-art_start));
+    // A arte horizontal da ficha (hero da Steam), no descritor 8.
+    let mut hero_array = cover_array::CoverArray::fixed(&device,
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 8 },
+        1, layout::HERO_W, layout::HERO_H)?;
+    let hero_cache = sources::hero_cache(&std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine"));
+    let mut hero_key_now: Option<String> = None;
 
     let boot_device = since_process_start_ms();
     /* ---------------- estado ---------------- */
@@ -2693,7 +2709,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.query.clear();ui.mode=library::Mode::All;ui.source_filter=0;
                         visible=lib.filtered(&order,&ui.query,ui.mode,None);
                         if let Some(index)=visible.iter().position(|&i|i==game){
-                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.achievement_row=0;ui.achievements.clear();
+                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.achievement_row=0;ui.achievements.clear();
                             ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
                         }
                     }
@@ -3710,6 +3726,17 @@ unsafe fn run() -> windows::core::Result<()> {
          * quatro por quadro. A fila deles só tem alguma coisa nos segundos
          * seguintes a abrir uma ficha de jogo pela primeira vez. */
         let _ = icon_array.flush(&cmd_list);
+        /* A ARTE HORIZONTAL DA FICHA: uma fatia só, trocada quando o jogo muda.
+         * Esquecer a residente e pôr a nova na frente da fila faz ela subir
+         * neste mesmo quadro, pelo caminho das capas. */
+        let hero_wanted = ui.detail_info.as_ref().filter(|i| i.hero && ui.screen == layout::Screen::Detail).map(|i| sources::hero_key(i.appid));
+        if hero_wanted != hero_key_now {
+            hero_array.forget();
+            if let Some(key) = hero_wanted.as_deref() { hero_array.prioritize(&hero_cache, key); }
+            hero_key_now = hero_wanted;
+        }
+        let _ = hero_array.flush(&cmd_list);
+        ui.detail_hero = hero_key_now.as_deref().is_some_and(|k| hero_array.slice_of(k) >= 0);
         {
             for row in ui.achievements.iter_mut() {
                 if row.icon < 0 && !row.icon_url.is_empty() {
@@ -4116,6 +4143,8 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
         FontKey { px:(14.0*(width/1920.0).clamp(1.0,3.0)).round() as u32, weight:Weight::Bold, family:Some("Noto Sans") },
         FontKey::new(ui_px(44.0), Weight::DemiBold),
         FontKey { px: ui_px(32.0), weight: Weight::Normal, family: Some(system_icons::FONT) },
+        // O título grande da ficha, sobre a arte do jogo.
+        FontKey::new(detail_px(width, 76.0), Weight::Bold),
     ];
 
     let fonts = Fonts {
@@ -4137,6 +4166,7 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
         empty_mark: 12,
         detail_title: 13,
         detail_value: 14,
+        hero_title: 19,
     };
 
     // Sans-serif nativa, rasterizada uma vez por tamanho: sem fonte remota
@@ -4337,15 +4367,22 @@ fn apply_input(
     }
 
     if ui.screen == layout::Screen::Detail {
-        if ui.detail_options.is_empty() {
-            ui.achievement_row = ui.achievement_row.saturating_add(pending.down as usize)
-                .saturating_sub(pending.up as usize)
-                .min(ui.achievements.len().div_ceil(2).saturating_sub(1));
-        } else {
-            // Jogo do catálogo: cima e baixo escolhem a opção de download.
-            ui.detail_option = ui.detail_option.saturating_add(pending.down as usize)
-                .saturating_sub(pending.up as usize)
-                .min(ui.detail_options.len() - 1);
+        // LB/RB trocam a aba de baixo: visão geral, ou a lista.
+        if pending.tab_prev || pending.tab_next {
+            ui.detail_tab = 1 - ui.detail_tab.min(1);
+        }
+        if ui.detail_tab == 1 {
+            if ui.detail_options.is_empty() {
+                // Três colunas na faixa de baixo: uma linha tem três conquistas.
+                ui.achievement_row = ui.achievement_row.saturating_add(pending.down as usize)
+                    .saturating_sub(pending.up as usize)
+                    .min(ui.achievements.len().div_ceil(3).saturating_sub(1));
+            } else {
+                // Jogo do catálogo: cima e baixo escolhem a opção de download.
+                ui.detail_option = ui.detail_option.saturating_add(pending.down as usize)
+                    .saturating_sub(pending.up as usize)
+                    .min(ui.detail_options.len() - 1);
+            }
         }
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
@@ -4585,6 +4622,7 @@ fn apply_input(
         // Confirmar na grade abre a ficha do jogo, como no original.
         ui.detail = ui.selected;
         ui.detail_action = 0;
+        ui.detail_tab = 0;
         ui.achievement_row = 0;
         ui.screen = layout::Screen::Detail;
         // A lista velha sai na hora: mostrar as conquistas do jogo anterior
