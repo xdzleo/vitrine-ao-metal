@@ -217,3 +217,16 @@ complemento ReLimiter instalado no jogo não sobrevive à saída da tela cheia
 diálogo de erro apareceu no assistente pelo controle e a área de trabalho
 nunca ficou em primeiro plano. Sekiro passou de novo pelos mesmos roteiros com
 a correção.
+
+Reteste nos dois modos, com a correção (`GameUserSettings.ini` trocado e depois
+devolvido idêntico ao original; nenhum complemento do ReShade mexido):
+
+| Lies of P | Guide → menu | Retomar | Fechar travado | Queda do jogo |
+|---|---:|---:|---:|---|
+| Tela cheia sem bordas | 90 ms | 98 ms | 3,8 s | não |
+| Tela cheia exclusiva | 76 ms | 321 ms (troca de modo) | 4,0 s | não, desta vez |
+
+A queda com ReLimiter é intermitente: na rodada exclusiva ele registrou
+"STALL" na transição e o jogo sobreviveu. Ao retomar o Lies of P, há 33–45 ms
+sem janela ativa enquanto a thread do jogo aceita o foco; a dashboard continua
+desenhada durante esse tempo. Nos dois modos a área de trabalho não apareceu.
