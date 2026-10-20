@@ -1,0 +1,115 @@
+# Movimento e vidro
+
+A estrutura vem do console: trilho de categorias, foco que desliza, tipo
+grande, ícones planos, tudo alcançável pelo direcional. O acabamento vem do
+vidro líquido: lâminas translúcidas sobre luz colorida, aro aceso em cima,
+cápsulas em vez de retângulos, e o foco como uma lente mais clara que passa
+por cima das opções.
+
+Cobertura: Configurações, Configurações do console, Home, menu rápido,
+energia/confirmação, desempenho, teclado na tela, grade da biblioteca e a
+troca entre telas.
+
+## A regra do movimento
+
+A entrada muda o estado no quadro em que chega, exatamente como antes. O
+movimento só decide por onde os pixels passam até lá. Nenhuma ação espera uma
+animação terminar, nenhum tratador lê valor animado, e segurar o direcional
+anda na velocidade da repetição, não na da animação.
+
+- **Curva exponencial, não mola.** O primeiro quadro é o maior passo. Uma mola
+  criticamente amortecida parte com velocidade zero, e o primeiro quadro quase
+  não mexe — latência percebida sem motivo. A exponencial também é
+  reapontável: trocar o alvo no meio não tem salto nem velocidade guardada.
+- **Quadro de acordar limitado a 1/60 s.** Depois do repouso, o primeiro quadro
+  já percorre ~43% do caminho do foco, nunca 0% e nunca 100%.
+- **Repouso exato.** Cada canal encaixa no alvo abaixo de um limiar e para de
+  pedir quadros. O laço volta a dormir no quadro seguinte.
+- **Sem animação ociosa.** Nada pulsa, nada respira. As luzes do fundo só se
+  deslocam enquanto o foco anda.
+- **Desenho no lugar final.** As funções de desenho montam a tela parada; o
+  movimento empurra blocos inteiros depois (`QuadList::shift_fade`,
+  `scale_from`). As letras nunca são ampliadas, só reposicionadas: um glifo
+  ampliado do atlas ficaria borrado no cartão em foco.
+
+| Canal | Valor |
+|---|---|
+| Foco (lente, trilho, abas, linhas) | 1 − e^(−34·dt); 43% no primeiro quadro de 60 Hz, 95% em 88 ms |
+| Cor e ênfase | 1 − e^(−40·dt) |
+| Rolagem (grade, listas) | 1 − e^(−24·dt) |
+| Alternador | 1 − e^(−30·dt) |
+| Entrada de tela | 200 ms, ease-out exponencial |
+| Entrada do conteúdo da categoria | 170 ms por bloco, 26 ms entre blocos |
+| Confirmar (afundar e voltar) | 160 ms |
+| Teclado subindo | 180 ms |
+
+### Onde aparece
+
+- **Configurações.** A lente desliza no trilho e nas opções; a cor da
+  categoria atravessa o fundo junto com ela (a mistura das duas vizinhas sob o
+  foco fracionário, sem estado extra). Trocar de categoria faz o conteúdo
+  entrar em blocos escalonados, no sentido da troca. Alternadores deslizam o
+  pino; a escolha única acende. A legenda vira junto com a coluna.
+- **Configurações do console.** Lente nas abas e nas linhas. A lista rola de
+  verdade: o começo da janela é fracionário durante o deslize e uma faixa de
+  recorte esconde o que passa da borda.
+- **Home.** Lente no menu, destaque que acende o aro, cartões que se erguem
+  6% em foco. Menu rápido com rolagem real recortada e lente.
+- **Biblioteca.** Rolagem suave da grade; o foco acende no cartão novo
+  enquanto apaga no anterior, e o cartão em foco cresce 4%.
+- **Teclado.** A tecla em foco é uma lente que desliza entre as teclas.
+
+## O vidro, sem desfoque
+
+Desfoque e refração exigem ler a imagem já desenhada — um segundo passo de
+tela inteira por quadro. A leitura de vidro sai de dois modos novos no mesmo
+pixel shader, na mesma chamada de desenho:
+
+- `GLOW` (12): luz difusa elíptica, sem borda. É o fundo ambiente e o halo do
+  foco — o efeito de desfoque sem passo de desfoque.
+- `GLASS` (11): corpo translúcido, reflexo especular no alto e um aro de luz
+  que acende em cima e some embaixo.
+
+A luz da categoria é desenhada *atrás* das lâminas: é ela que faz o vidro
+parecer vidro. Não há textura nova, nem alvo intermediário, nem rasterização
+durante a navegação. O material compartilhado fica em `src/glass.rs`.
+
+## Faixa de recorte por tela
+
+O recorte vertical que antes servia só à grade passou a ser decidido por quem
+desenha (`QuadList::set_clip_band`). A grade usa a faixa dela; a lista do
+painel do sistema e o menu rápido usam a sua. Continua sendo um par de
+constantes por quadro aplicado no vertex shader.
+
+## Acessibilidade e reprodutibilidade
+
+- Com **Mostrar animações** desligado no Windows
+  (`SPI_GETCLIENTAREAANIMATION`), todos os canais encaixam no ato.
+- Capturas (`--shot`), bancadas (`--frames`) e testes de console desenham sem
+  movimento, porque comparam quadros. `VITRINE_MOTION=1` liga mesmo assim;
+  `VITRINE_MOTION=0` desliga sempre.
+
+## Verificação
+
+`motion.rs` tem testes para: primeiro quadro como maior passo e passos sempre
+decrescentes; repouso exato; assentamento abaixo de 320 ms a 60, 144 e 360 Hz;
+reapontar no meio sem salto; canais intocados desenhando o alvo; movimento
+reduzido sem pedir quadros; e nenhuma tela em repouso pedindo quadro.
+
+`--bench-settings N` agora também mede, em 4K, o passo dos canais e a montagem
+da tela com o movimento sempre a caminho.
+
+### Medição desta versão — 20/10/2026
+
+`--bench-settings 3000`, executável de produção, 3840×2160, sem PGO:
+
+- Montagem das nove categorias em repouso: medianas de 13,7 a 15,6 µs, de
+  408 a 496 instâncias. A medição anterior do projeto nesta bancada era de
+  13,7 a 15,7 µs: o vidro e a luz difusa não mudaram o custo.
+- Passo de todos os canais de movimento: mediana 0,1 µs, p95 0,2 µs.
+- Montagem com o movimento sempre a caminho: mediana 14,6 µs, p95 16,2 µs.
+
+São amostras de CPU desta máquina. Não medem GPU, polling do controle nem
+resposta física do monitor. O repouso (laço dormindo depois que o movimento
+encaixa) está coberto por teste unitário; nesta revisão não foi refeita a
+medição de `--idle` em janela real.

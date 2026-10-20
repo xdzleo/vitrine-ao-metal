@@ -51,6 +51,10 @@ pub mod mode {
     pub const COVER: f32 = 4.0;
     /// Icone de conquista: mesma ideia da capa, noutro vetor e noutro tamanho.
     pub const ICON: f32 = 5.0;
+    /// Vidro: corpo translúcido `fill`, aro e reflexo na cor de `border`.
+    pub const GLASS: f32 = 11.0;
+    /// Luz difusa elíptica, sem borda: fundo ambiente e halo de foco.
+    pub const GLOW: f32 = 12.0;
 }
 
 /// A lista em construção. Escreve direto na memória do quadro; quando enche,
@@ -61,6 +65,10 @@ pub struct QuadList<'a> {
     len: usize,
     dropped: usize,
     clip_grid: bool,
+    /// A faixa vertical do recorte, em pixels: `[topo, base]`. A grade da
+    /// biblioteca, a lista rolável do console — uma faixa por quadro, decidida
+    /// por quem desenha, aplicada pelo vertex shader sem custo extra.
+    clip_band: [f32; 2],
 }
 
 impl<'a> QuadList<'a> {
@@ -106,6 +114,60 @@ impl<'a> QuadList<'a> {
             len: 0,
             dropped: 0,
             clip_grid: false,
+            clip_band: [-1.0e9, 1.0e9],
+        }
+    }
+
+    pub fn clip_band(&self) -> [f32; 2] {
+        self.clip_band
+    }
+
+    pub fn set_clip_band(&mut self, top: f32, bottom: f32) {
+        self.clip_band = [top, bottom];
+    }
+
+    /// Tudo o que `draw` desenhar fica recortado pela faixa do quadro.
+    pub fn clipped(&mut self, draw: impl FnOnce(&mut Self)) {
+        self.with_grid_clip(draw);
+    }
+
+    /// Onde a lista está agora: o começo de um bloco que o movimento vai mexer.
+    pub fn mark(&self) -> usize {
+        self.len
+    }
+
+    /// Desloca e esmaece o bloco desenhado desde `from`. É assim que o
+    /// movimento entra sem que nenhuma função de desenho saiba dele: desenha-se
+    /// no lugar final, e o bloco inteiro é empurrado depois. A capa ignora a
+    /// opacidade (o shader dela não lê `fill`), então só se move.
+    pub fn shift_fade(&mut self, from: usize, dx: f32, dy: f32, opacity: f32) {
+        if dx == 0.0 && dy == 0.0 && opacity >= 1.0 {
+            return;
+        }
+        for quad in &mut self.slots[from.min(self.len)..self.len] {
+            quad.rect[0] += dx;
+            quad.rect[1] += dy;
+            quad.fill[3] *= opacity;
+            quad.border[3] *= opacity;
+        }
+    }
+
+    /// Escala o bloco em torno de `(cx, cy)`. AS LETRAS SÓ ANDAM, NÃO CRESCEM:
+    /// um glifo ampliado do atlas ficaria borrado no repouso, e o cartão em
+    /// foco passa o tempo todo ampliado. Placas, capas e bordas crescem.
+    pub fn scale_from(&mut self, from: usize, cx: f32, cy: f32, k: f32) {
+        if k == 1.0 {
+            return;
+        }
+        for quad in &mut self.slots[from.min(self.len)..self.len] {
+            let [x, y, w, h] = quad.rect;
+            if quad.params[2] % mode::CLIP_GRID == mode::GLYPH {
+                quad.rect[0] = cx + (x + w * 0.5 - cx) * k - w * 0.5;
+                quad.rect[1] = cy + (y + h * 0.5 - cy) * k - h * 0.5;
+            } else {
+                quad.rect = [cx + (x - cx) * k, cy + (y - cy) * k, w * k, h * k];
+                quad.params[0] *= k;
+            }
         }
     }
 
@@ -194,6 +256,31 @@ impl<'a> QuadList<'a> {
             fill: from,
             border: to,
             params: [radius, 0.0, mode::RAMP, 0.0],
+            uv: [0.0; 4],
+        });
+    }
+
+    /// Uma lâmina de vidro: corpo `tint`, aro e reflexo `light`.
+    pub fn glass(&mut self, x: f32, y: f32, w: f32, h: f32, tint: Color, light: Color, rim: f32, radius: f32) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill: tint,
+            border: light,
+            params: [radius, rim, mode::GLASS, 0.0],
+            uv: [0.0; 4],
+        });
+    }
+
+    /// Luz difusa centrada em `(cx, cy)`, com raios `rx`, `ry`.
+    pub fn glow(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
+        if color[3] <= 0.0 {
+            return;
+        }
+        self.push(Quad {
+            rect: [cx - rx, cy - ry, rx * 2.0, ry * 2.0],
+            fill: color,
+            border: TRANSPARENT,
+            params: [0.0, 0.0, mode::GLOW, 0.0],
             uv: [0.0; 4],
         });
     }
@@ -618,6 +705,8 @@ pub struct UiState {
     pub device_code: String,
     /// O texto que digitar o token esta montando.
     pub token_draft: String,
+    /// Os canais de movimento. Só o desenho lê; ver `motion.rs`.
+    pub motion: crate::motion::Motion,
 }
 
 impl Default for UiState {
@@ -683,6 +772,7 @@ impl Default for UiState {
             debrid_ok: false,
             device_code: String::new(),
             token_draft: String::new(),
+            motion: Default::default(),
         }
     }
 }
@@ -748,6 +838,10 @@ pub fn grid_of(width: f32, height: f32, count: usize) -> Grid {
 }
 
 /// Monta a tela inteira.
+///
+/// Três camadas, nesta ordem: a tela no estado final, o movimento de entrada
+/// aplicado por cima do bloco já desenhado, e o teclado — sempre o último,
+/// porque é o que está na frente de tudo enquanto existe.
 pub fn build<'a>(
     arena: &'a Arena,
     capacity: usize,
@@ -762,22 +856,62 @@ pub fn build<'a>(
 ) -> Option<QuadList<'a>> {
     let slots = arena.alloc_filled(capacity, Quad::default())?;
     let mut list = QuadList::new(slots);
+    let typing = compose(&mut list, theme, atlas, fonts, library, visible, ui, width, height);
+    let unit = (width / 1600.0).min(height / 900.0);
+
+    /* A ENTRADA DE UMA TELA: o conteúdo sobe alguns pixels e sai de um véu
+     * escuro. Os fundos de tela inteira ficam parados — mexê-los revelaria a
+     * cor de limpeza na borda. A tela nova já está no primeiro quadro, quase
+     * metade revelada; o véu é acabamento, não espera. */
+    let p = ui.motion.screen_in.ease(0.0, crate::motion::SCREEN_IN);
+    if p < 1.0 {
+        let rise = (1.0 - p) * 22.0 * unit;
+        for quad in &mut list.slots[..list.len] {
+            let full = quad.rect[2] >= width * 0.98 && quad.rect[3] >= height * 0.5;
+            if !full {
+                quad.rect[1] += rise;
+            }
+        }
+        list.rect(0.0, 0.0, width, height, alpha(crate::glass::INK, 0.62 * (1.0 - p)), 0.0);
+    }
+
+    if typing {
+        if let Some(board) = ui.keyboard.as_ref() {
+            let at = list.mark();
+            keyboard(&mut list, atlas, fonts, theme, ui, board, typing_text(ui, board.target), width, height);
+            // O teclado sobe do pé e aparece; o véu dele acompanha a opacidade.
+            let k = ui.motion.keyboard_in.ease(0.0, crate::motion::KEYBOARD_IN);
+            list.shift_fade(at, 0.0, (1.0 - k) * 56.0 * unit, k);
+        }
+    }
+    Some(list)
+}
+
+/// A tela, sem teclado. Devolve se esta tela aceita o teclado por cima.
+#[allow(clippy::too_many_arguments)]
+fn compose(
+    list: &mut QuadList,
+    theme: &Theme,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    library: &Library,
+    visible: &[u32],
+    ui: &UiState,
+    width: f32,
+    height: f32,
+) -> bool {
     if ui.screen==Screen::SystemPanel {
-        crate::system_panel::draw(&mut list,theme,atlas,fonts,ui,width,height);
-        if let Some(board)=&ui.keyboard{keyboard(&mut list,atlas,fonts,theme,ui,board,typing_text(ui,board.target),width,height);}
-        return Some(list);
+        crate::system_panel::draw(list,theme,atlas,fonts,ui,width,height);
+        return true;
     }
     if ui.screen==Screen::Console {
-        crate::console_layout::draw(&mut list,theme,atlas,fonts,library,ui,width,height);
-        return Some(list);
+        crate::console_layout::draw(list,theme,atlas,fonts,library,ui,width,height);
+        return false;
     }
 
     if ui.screen == Screen::Settings {
-        crate::settings_screen::draw(&mut list, atlas, fonts, ui, width, height);
-        if let Some(board) = ui.keyboard.as_ref() {
-            keyboard(&mut list, atlas, fonts, theme, ui, board, typing_text(ui, board.target), width, height);
-        }
-        return Some(list);
+        crate::settings_screen::draw(list, atlas, fonts, ui, width, height);
+        return true;
     }
 
     /* A ficha é uma tela inteira e substitui a biblioteca, ao contrário das
@@ -790,9 +924,9 @@ pub fn build<'a>(
             .unwrap_or(0);
         if game < library.len() {
             detail(
-                &mut list, theme, atlas, fonts, library, game, ui, width, height,
+                list, theme, atlas, fonts, library, game, ui, width, height,
             );
-            return Some(list);
+            return false;
         }
     }
 
@@ -803,16 +937,13 @@ pub fn build<'a>(
     }
 
     if ui.screen == Screen::UiBridge {
-        bridge_screen(&mut list, theme, atlas, fonts, ui, width, height);
-        if let Some(board) = ui.keyboard.as_ref() {
-            keyboard(&mut list, atlas, fonts, theme, ui, board, typing_text(ui,board.target), width, height);
-        }
-        return Some(list);
+        bridge_screen(list, theme, atlas, fonts, ui, width, height);
+        return true;
     }
     let side = m::page_side(width);
-    header(&mut list, theme, atlas, fonts, ui, width, side);
+    header(list, theme, atlas, fonts, ui, width, side);
     if ui.screen == Screen::Library {
-        source_row(&mut list, theme, atlas, fonts, ui, library, visible, width, side);
+        source_row(list, theme, atlas, fonts, ui, library, visible, width, side);
     }
 
     /* AS CONFIGURAÇÕES SÃO UMA ABA, NÃO UMA JANELA POR CIMA.
@@ -825,48 +956,28 @@ pub fn build<'a>(
      *
      * O cabeçalho fica — é o que diz onde a pessoa está e como voltar. O que
      * some é a grade. */
-    /* A FILA DE DOWNLOADS É ABA PELO MESMO MOTIVO DAS CONFIGURAÇÕES. Numa tela
-     * de televisão, com um controle na mão, sobreposição é o pior dos dois
-     * mundos: a grade continua atrás disputando a atenção, e não fica claro se
-     * o direcional anda nela ou na caixa da frente. */
+    /* A FILA DE DOWNLOADS É ABA PELO MESMO MOTIVO DAS CONFIGURAÇÕES. */
     if ui.screen == Screen::Downloads {
-        downloads(&mut list, theme, atlas, fonts, ui, width, height);
-        if let Some(board) = ui.keyboard.as_ref() {
-            let text = typing_text(ui, board.target);
-            keyboard(&mut list, atlas, fonts, theme, ui, board, text, width, height);
-        }
-        return Some(list);
+        downloads(list, theme, atlas, fonts, ui, width, height);
+        return true;
     }
-
 
     let grid = grid_of(width, height, visible.len());
+    list.set_clip_band(grid.y, grid.y + grid.height);
     if visible.is_empty() {
-        empty_state(&mut list, theme, atlas, fonts, &grid, ui);
+        empty_state(list, theme, atlas, fonts, &grid, ui);
     } else {
+        /* A grade desenha na rolagem ANIMADA; a entrada e o recorte decidem
+         * com a real. O alvo já está certo neste quadro, só os pixels chegam. */
+        let view = ui.motion.scroll.get(ui.scroll);
         list.with_grid_clip(|list| cards(
-            list, theme, atlas, fonts, library, visible, ui, &grid,
+            list, theme, atlas, fonts, library, visible, ui, &grid, view,
         ));
-        scrollbar(&mut list, theme, &grid, ui.scroll, width, side);
+        scrollbar(list, theme, &grid, view, width, side);
     }
 
-    library_footer(&mut list, theme, atlas, fonts, ui, width, height);
-
-    /* As configurações desenham POR CIMA da biblioteca, não no lugar dela.
-     *
-     * É o que o Omakade faz, e o motivo é bom: a pessoa continua vendo onde
-     * estava, e fechar a sobreposição não custa remontar a tela de trás. Como
-     * tudo aqui é uma lista plana desenhada em ordem, "por cima" é literalmente
-     * "depois" — não há camada nem alvo intermediário. */
-    /* O TECLADO É A ÚLTIMA COISA, sempre. Ele é o que está na frente de tudo
-     * enquanto existe — inclusive das configurações, que é de onde ele é aberto
-     * para cadastrar fonte. Desenhá-lo antes o deixaria por baixo da tela que o
-     * chamou. */
-    if let Some(board) = ui.keyboard.as_ref() {
-        let text = typing_text(ui, board.target);
-        keyboard(&mut list, atlas, fonts, theme, ui, board, text, width, height);
-    }
-
-    Some(list)
+    library_footer(list, theme, atlas, fonts, ui, width, height);
+    true
 }
 
 /* ------------------------------------------------------------------ */
@@ -1828,7 +1939,8 @@ fn header(
     // nem invade a marca, inclusive em 720p e com uma gamertag longa.
     let font = atlas.font(fonts.chip_bold);
     let downloads_label = downloads_text(ui);
-    let symbol_space = if ui.console_art { 38.0 * scale } else { 0.0 };
+    // Espaço do pictograma: sempre presente agora que ele vem da fonte do sistema.
+    let symbol_space = 38.0 * scale;
     let downloads_w = chip_width(font, "Downloads 99", true, scale) + symbol_space;
     let settings_w = chip_width(font, "Ajustes", true, scale) + symbol_space;
     let account_w = (width * 0.19).clamp(180.0 * scale, 330.0 * scale);
@@ -1845,7 +1957,7 @@ fn header(
         chip_min(list, theme, atlas, fonts, x, center, "", account_w, false, focused, false);
         let photo = 44.0 * scale;
         if ui.avatar >= 0 { list.icon(x+7.0*scale, center-photo*0.5, photo, photo, ui.avatar as u32, photo*0.5); }
-        else if ui.console_art { list.console_image(x+7.0*scale, center-24.0*scale, 36.0*scale, 48.0*scale, Some(6),0.8); }
+        else { crate::settings_screen::symbol(list, atlas.font(fonts.system_icons), crate::system_icons::ACCOUNT, x+13.0*scale, center-16.0*scale, 32.0*scale, if focused {theme.dark_background} else {theme.foreground}); }
         let name = atlas.font(fonts.micro_bold);
         let score = atlas.font(fonts.micro);
         let color = if focused {theme.dark_background} else {theme.foreground};
@@ -1882,17 +1994,23 @@ fn header(
 /// A mesma geometria interativa, com arte decorativa separada do texto.
 #[allow(clippy::too_many_arguments)]
 fn console_chip(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
-    ui: &UiState, symbol: u32, x: f32, center: f32, label: &str,
+    _ui: &UiState, symbol: u32, x: f32, center: f32, label: &str,
     width: f32, active: bool, focused: bool) -> f32 {
-    if !ui.console_art {
-        return chip_min(list, theme, atlas, fonts, x, center, label, width, active, focused, false);
-    }
+    /* O mesmo pictograma Fluent das telas de sistema, e não mais a arte 3D:
+     * uma família de ícones só, do cabeçalho às configurações. */
     chip_min(list, theme, atlas, fonts, x, center, "", width, active, focused, false);
     let scale = fonts.spacing_scale;
-    list.console_image(x + 8.0*scale, center - 24.0*scale, 36.0*scale, 48.0*scale, Some(symbol), 0.9);
+    let glyph = match symbol {
+        2 => crate::system_icons::DOWNLOAD,
+        5 => crate::system_icons::SETTINGS,
+        _ => crate::system_icons::ACCOUNT,
+    };
+    let ink = if focused {theme.dark_background} else {theme.foreground};
+    crate::settings_screen::symbol(list, atlas.font(fonts.system_icons), glyph,
+        x + 14.0*scale, center - 12.0*scale, 24.0*scale, ink);
     let font = atlas.font(fonts.chip_bold);
     list.text_centered_y(font, x + 48.0*scale, center - m::BUTTON_H_COMPACT * scale * 0.5,
-        m::BUTTON_H_COMPACT * scale, label, if focused {theme.dark_background} else {theme.foreground});
+        m::BUTTON_H_COMPACT * scale, label, ink);
     width
 }
 
@@ -2160,11 +2278,15 @@ fn cards(
     visible: &[u32],
     ui: &UiState,
     grid: &Grid,
+    scroll: f32,
 ) {
     // Só as linhas que a janela mostra, mais uma de folga de cada lado para a
     // rolagem não revelar buraco no meio de um quadro.
-    let first_row = ((ui.scroll / grid.cell_h).floor() as i32 - 1).max(0) as u32;
-    let last_row = (((ui.scroll + grid.height) / grid.cell_h).ceil() as u32 + 1).min(grid.rows);
+    let first_row = ((scroll / grid.cell_h).floor() as i32 - 1).max(0) as u32;
+    let last_row = (((scroll + grid.height) / grid.cell_h).ceil() as u32 + 1).min(grid.rows);
+    // O foco acende no cartão novo enquanto apaga no anterior: os dois juntos.
+    let arriving = ui.motion.card_focus.ease(0.0, crate::motion::CARD_FOCUS);
+    let grid_focus = ui.focus == Focus::Grid;
 
     for row in first_row..last_row {
         for column in 0..grid.columns {
@@ -2175,7 +2297,16 @@ fn cards(
             let game = visible[slot] as usize;
 
             let cell_x = grid.x + column as f32 * grid.cell_w;
-            let cell_y = grid.y + row as f32 * grid.cell_h - ui.scroll;
+            let cell_y = grid.y + row as f32 * grid.cell_h - scroll;
+            let focus = if !grid_focus {
+                0.0
+            } else if slot == ui.selected {
+                arriving
+            } else if slot == ui.motion.card_from {
+                1.0 - arriving
+            } else {
+                0.0
+            };
 
             card(
                 list,
@@ -2187,7 +2318,7 @@ fn cards(
                 cell_x,
                 cell_y,
                 grid,
-                ui.focus == Focus::Grid && slot == ui.selected,
+                focus,
                 !ui.running_target.is_empty() && ui.running_target == library.target(game),
             );
         }
@@ -2205,7 +2336,7 @@ fn card(
     cell_x: f32,
     cell_y: f32,
     grid: &Grid,
-    current: bool,
+    focus: f32,
     playing: bool,
 ) {
     let x = cell_x + m::CARD_INSET_X;
@@ -2213,16 +2344,25 @@ fn card(
     let w = grid.cell_w - m::CARD_INSET_X * 2.0;
     let cover_h = (w * 1.5).round();
     let radius = theme.corner_radius.max(5.0);
+    let start = list.mark();
 
-    // 1. Halo do foco: um retângulo maior por trás, como no original.
-    if current {
+    // 1. Halo do foco: luz difusa por trás e uma moldura que cresce ao chegar.
+    if focus > 0.001 {
+        list.glow(
+            x + w * 0.5,
+            y + cover_h * 0.55,
+            w * 0.80,
+            cover_h * 0.66,
+            alpha(theme.accent, 0.30 * focus),
+        );
+        let grow = 5.0 * focus;
         list.bordered(
-            x - 5.0,
-            y - 5.0,
-            w + 10.0,
-            cover_h + 10.0,
-            alpha(theme.accent, 0.16),
-            theme.accent,
+            x - grow,
+            y - grow,
+            w + grow * 2.0,
+            cover_h + grow * 2.0,
+            alpha(theme.accent, 0.16 * focus),
+            alpha(theme.accent, focus),
             2.0,
             radius + 4.0,
         );
@@ -2255,12 +2395,8 @@ fn card(
         w,
         cover_h,
         TRANSPARENT,
-        if current {
-            theme.accent
-        } else {
-            alpha(theme.foreground, 0.15)
-        },
-        if current { 3.0 } else { 1.0 },
+        crate::motion::mix_color(alpha(theme.foreground, 0.15), theme.accent, focus),
+        crate::motion::mix(1.0, 3.0, focus),
         radius,
     );
 
@@ -2454,6 +2590,8 @@ fn card(
         alpha(theme.foreground, 0.32),
     ) + m::CARD_SUB_GAP;
     list.text(sub_font, sub_x, sub_y, &hours, theme.muted_text);
+    // O cartão em foco se ergue: placas e capa crescem, as letras só acompanham.
+    list.scale_from(start, x + w * 0.5, y + cover_h * 0.5, 1.0 + 0.04 * focus);
 }
 
 /// Duas cores estáveis derivadas do título, para a capa provisória.
@@ -2709,9 +2847,10 @@ pub fn keyboard(
     let field_h = s(72.0);
     let field_y = top - field_h - s(40.0);
     // Superfície opaca: a categoria atrás não compete com o campo em edição.
-    list.bordered(left - s(28.0), field_y - s(76.0), board_w + s(56.0),
-        board_h + field_h + s(190.0), theme.dark_background,
-        alpha(theme.foreground, 0.12), 1.0, s(22.0));
+    // Uma lâmina quase opaca: o vidro aparece no aro e no reflexo, não na leitura.
+    list.glass(left - s(28.0), field_y - s(76.0), board_w + s(56.0),
+        board_h + field_h + s(190.0), alpha(theme.dark_background, 0.94),
+        alpha(crate::glass::WHITE, 0.24), s(1.3), s(28.0));
     let heading = match board.target {
         Typing::SystemText => if ui.system.update_token{"Chave do GitHub"}else{"Senha do Wi-Fi"},
         Typing::BridgeText => "Teclado do aplicativo",
@@ -2765,23 +2904,26 @@ pub fn keyboard(
     );
 
     let face = atlas.font(fonts.detail_value);
+    // As teclas em repouso, depois a lente que desliza, depois as letras.
+    let key_xy = |col: f32, row: f32| (left + col * (key_w + gap), top + row * (key_h + gap));
+    for (row_index, row) in board.rows().iter().enumerate() {
+        for col_index in 0..row.chars().count() {
+            let (x, y) = key_xy(col_index as f32, row_index as f32);
+            list.glass(x, y, key_w, key_h, alpha(theme.lighter_background, 0.55),
+                alpha(theme.foreground, 0.16), 1.0, s(12.0));
+        }
+    }
+    let cursor_x = ui.motion.key_x.get(board.col as f32);
+    let cursor_y = ui.motion.key_y.get(board.row as f32);
+    let (lx, ly) = key_xy(cursor_x, cursor_y);
+    let press = crate::motion::bump(ui.motion.press.linear(0.0, crate::motion::PRESS));
+    crate::glass::lens(list, lx + s(3.0) * press, ly + s(3.0) * press, key_w - s(6.0) * press,
+        key_h - s(6.0) * press, s(12.0), 1.0, crate::glass::tint(0), width / 1600.0);
     for (row_index, row) in board.rows().iter().enumerate() {
         for (col_index, ch) in row.chars().enumerate() {
-            let x = left + col_index as f32 * (key_w + gap);
-            let y = top + row_index as f32 * (key_h + gap);
-            let focused = row_index == board.row && col_index == board.col;
-
-            list.bordered(
-                x,
-                y,
-                key_w,
-                key_h,
-                if focused { theme.accent } else { theme.lighter_background },
-                alpha(theme.accent, if focused { 0.9 } else { 0.0 }),
-                if focused { 2.0 } else { 0.0 },
-                s(6.0),
-            );
-
+            let (x, y) = key_xy(col_index as f32, row_index as f32);
+            let near = (1.0 - (col_index as f32 - cursor_x).abs()).max(0.0)
+                * (1.0 - (row_index as f32 - cursor_y).abs()).max(0.0);
             let mut label = [0u8; 4];
             let shown = if board.shift {
                 ch.to_ascii_uppercase()
@@ -2795,7 +2937,7 @@ pub fn keyboard(
                 y,
                 key_h,
                 label,
-                if focused { theme.dark_background } else { theme.foreground },
+                crate::motion::mix_color(alpha(theme.foreground, 0.82), crate::glass::TEXT, near),
             );
         }
     }

@@ -42,11 +42,26 @@ Os 2.916.352 bytes acima não incluem alinhamento da GPU nem buffers de upload.
 
 ## Marca e ícone do aplicativo
 
-`brand.png` foi criada com ChatGPT Images. O ícone `app.ico` é uma conversão
-da mesma arte, com tamanhos 16, 24, 32, 48, 64, 128 e 256. `app.rc` incorpora
-o recurso 101 ao executável; a classe da janela também usa esse recurso.
-O cabeçalho usa sua versão BC7 residente, sem decodificar o PNG ao abrir.
+Desde a revisão de vidro, `brand.png` e `app.ico` são desenhados por código:
+`scripts/make-app-icon.ps1` (GDI+, vetorial, sem imagem de terceiros). O
+emblema mantém a ideia anterior — portal aberto, janela iluminada, caminho
+para frente — em vidro líquido: dois arcos translúcidos sobrepostos, luz
+atravessando o da frente, placa escura com luz violeta e ciano, reflexo no
+alto. Os tamanhos 16, 24 e 32 usam margem menor para o portal ler na barra de
+tarefas. `brand.png` sai de ponta a ponta, porque o shader arredonda os cantos
+do cabeçalho.
 
-Prompt original de `brand.png`:
+```
+powershell -ExecutionPolicy Bypass -File scripts\make-app-icon.ps1
+vitrine.exe --prepare-console-art assets/console
+```
+
+`app.rc` incorpora o recurso 101 ao executável; a classe da janela também usa
+esse recurso. O cabeçalho usa a versão BC7 residente, sem decodificar o PNG ao
+abrir. Os pictogramas da Home, do menu rápido e do cabeçalho da biblioteca
+passaram a ser os mesmos Segoe Fluent Icons das configurações; a arte 3D de
+`symbols.png` continua no repositório, mas não é mais usada nos chips.
+
+Prompt da marca anterior (substituída), mantido como registro:
 
 > Create a finished square Windows application icon for Vitrine, a premium native PC gaming console dashboard. One centered distinctive abstract emblem: two interlocking architectural portals / folded metallic ribbons forming a dimensional open doorway, suggesting a luminous display window and a forward path. NOT a letter V, no letters, no words, no generic controller, no Xbox or PlayStation branding. Bold simple silhouette that reads at 24 pixels. Polished satin titanium and frosted pale lavender glass, restrained violet rim light, crisp geometric bevels. Background is perfectly uniform very dark midnight navy #0b0f18 filling the entire square edge to edge. Emblem fills about 76% of width and height with generous even safe margins; frontal view with very slight dimensional depth, visually centered, no external shadow outside the square, no rounded outer app tile, no checkerboard. Tasteful industrial hardware identity with high contrast and elegant negative space. Single icon only, no mockup, no presentation sheet, no surrounding interface. 1024x1024.

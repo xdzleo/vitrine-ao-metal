@@ -73,6 +73,8 @@ mod presence;
 mod queue;
 mod reflex;
 mod settings;
+mod glass;
+mod motion;
 mod settings_screen;
 mod system_icons;
 mod sound;
@@ -377,6 +379,36 @@ float4 ps(VSOut i) : SV_TARGET {
         return controller_glyphs.Sample(atlas_sampler, float3(i.uv,0)) * i.fill.a;
     }
 
+    // Brilho: luz difusa elíptica, sem borda. O fundo ambiente e o halo do
+    // foco são isto — o efeito de desfoque sem passo de desfoque.
+    if (mode > 11.5 && mode < 12.5) {
+        float2 q = i.local / max(i.half_size, 1.0);
+        float fall = saturate(1.0 - dot(q, q));
+        float a = fall * fall * i.fill.a;
+        return float4(i.fill.rgb * a, a);
+    }
+    // Vidro: corpo translúcido, reflexo especular no alto e um aro de luz
+    // que acende em cima e some embaixo, como uma lâmina iluminada de cima.
+    // Não há refração: o que dá a leitura de vidro é a camada translúcida
+    // sobre um fundo colorido, mais a luz da borda.
+    if (mode > 10.5 && mode < 11.5) {
+        float gr = min(i.params.x, min(i.half_size.x, i.half_size.y));
+        float gd = sd_round_box(i.local, i.half_size, gr);
+        float gaa = saturate(0.5 - gd);
+        if (gaa <= 0.0) { return float4(0, 0, 0, 0); }
+        float top = 1.0 - i.t.y;
+        float rim_w = max(i.params.y, 1.0);
+        float rim = saturate((gd + rim_w) / rim_w);
+        float sheen = saturate((gd + rim_w * 5.0) / (rim_w * 5.0)) * top * top;
+        float light = lerp(0.28, 1.0, top * top);
+        float3 gcol = i.fill.rgb + i.border.rgb * (0.07 * top + 0.10 * sheen) * i.border.a;
+        float ga = i.fill.a + 0.05 * top * i.border.a;
+        float edge = rim * light * i.border.a;
+        gcol = lerp(gcol, i.border.rgb, saturate(edge / max(ga + edge, 0.001)));
+        ga = saturate(ga + edge * (1.0 - ga));
+        float alpha_out = ga * gaa;
+        return float4(gcol * alpha_out, alpha_out);
+    }
     // Glifo: a cobertura vem do atlas, a cor vem do preenchimento.
     if (mode > 0.5 && mode < 1.5) {
         float coverage = atlas.Sample(atlas_sampler, i.uv);
@@ -1822,6 +1854,14 @@ unsafe fn run() -> windows::core::Result<()> {
     if open_quick {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);}
     ui.console_art = console_ready;
     ui.controller_art = controller_art_ready;
+    /* Sem movimento quando a pessoa desligou animacoes no Windows, e nas
+     * bancadas e capturas: elas comparam quadros, e um quadro no meio de um
+     * deslize nao e reproduzivel. `VITRINE_MOTION=1` liga mesmo assim. */
+    ui.motion.reduced = match std::env::var("VITRINE_MOTION").as_deref() {
+        Ok("1") => false,
+        Ok("0") => true,
+        _ => motion::system_prefers_reduced() || shot.is_some() || background_test || console_test || frame_limit.is_some(),
+    };
 
     /* O SOM DA NAVEGAÇÃO. `None` quando a máquina não tem saída de áudio, e
      * isso não é erro: o menu abre igual, calado.
@@ -2075,6 +2115,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut input_latencies: Vec<f64> = Vec::with_capacity(1024);
     let mut peak_quads = 0usize;
     let mut last_present = Instant::now();
+    let mut motion_at = Instant::now();
     let mut msg = MSG::default();
     let mut running = true;
     let console_test_dir=console_test_dir.filter(|_|console_test);
@@ -3131,6 +3172,8 @@ unsafe fn run() -> windows::core::Result<()> {
             sources.send(sources::Command::Add(url));
         }
 
+        // Confirmar afunda o elemento em foco; o efeito nao atrasa a acao.
+        if pending.accept && !keyboard_was_open && ui.keyboard.is_none() { ui.motion.press(); }
         if ui.screen == layout::Screen::Settings
             && input_screen == layout::Screen::Settings
             && !keyboard_was_open && ui.keyboard.is_none()
@@ -3625,6 +3668,10 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        // O movimento le o estado que a entrada deste quadro acabou de mudar.
+        let motion_now = Instant::now();
+        motion::step(&mut ui, (motion_now - motion_at).as_secs_f32());
+        motion_at = motion_now;
         // A geometria já recebe os índices associados acima. Inclusive o
         // último lote aparece neste quadro, antes de voltar ao repouso.
         let mut quads = layout::build(
@@ -3654,8 +3701,9 @@ unsafe fn run() -> windows::core::Result<()> {
         cmd_list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
         cmd_list.SetGraphicsRootDescriptorTable(1, srv_heap.GetGPUDescriptorHandleForHeapStart());
 
-        let clip_grid = layout::grid_of(width as f32, height as f32, visible.len());
-        let constants = [width as f32, height as f32, clip_grid.y, clip_grid.y + clip_grid.height];
+        // A faixa de recorte vem de quem desenhou: a grade, ou a lista rolavel.
+        let band = quads.clip_band();
+        let constants = [width as f32, height as f32, band[0], band[1]];
         cmd_list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr() as *const _, 0);
         cmd_list.RSSetViewports(&[viewport]);
         cmd_list.RSSetScissorRects(&[scissor]);
@@ -3835,8 +3883,9 @@ unsafe fn run() -> windows::core::Result<()> {
             if let (Some(into),serde_json::Value::Object(from))=(state.as_object_mut(),library_state){into.extend(from);}
             if std::fs::write(dir.join("state.tmp"),state.to_string()).is_ok(){let _=std::fs::rename(dir.join("state.tmp"),dir.join("state.json"));}
         }
-        // O quadro foi desenhado; so um evento novo justifica o proximo.
-        dirty = false;
+        // O quadro foi desenhado; so um evento novo justifica o proximo — ou um
+        // movimento ainda a caminho. Quando ele encaixa, o laco volta a dormir.
+        dirty = ui.motion.active;
         if idle_seconds > 0 && wall_at_first_frame.elapsed().as_secs() >= idle_seconds {
             running = false;
         }
@@ -4707,6 +4756,37 @@ fn bench_settings(iterations: usize) -> windows::core::Result<()> {
             "iterations":iterations,"quads":quads,"cpu_layout_median_us":samples[iterations/2],
             "cpu_layout_p95_us":samples[iterations*95/100],"measurement":"CPU layout only; no input/display latency"}));
     }
+    /* O MOVIMENTO EM CURSO: a categoria troca a cada 24 quadros de 360 Hz, de
+     * modo que lente, cor, entrada escalonada e alternadores estão sempre a
+     * caminho. Mede o passo dos canais e a montagem da tela animada. */
+    ui.motion = Default::default();
+    let mut steps = Vec::with_capacity(iterations);
+    samples.clear();
+    let mut moving = 0usize;
+    for i in 0..iterations+64 {
+        if i % 24 == 0 {
+            ui.settings_section = (ui.settings_section + 1) % layout::SettingsSection::ALL.len();
+            ui.settings_action = 0;
+        }
+        arena.reset();
+        let start=input::qpc();
+        let active = motion::step(&mut ui, 1.0 / 360.0);
+        let mid=input::qpc();
+        let list=layout::build(&arena,MAX_QUADS,&theme,&atlas,&fonts,&lib,&[],&ui,width,height).unwrap();
+        let end=input::qpc();
+        std::hint::black_box(list.as_slice());
+        if i>=64 {
+            steps.push(input::ticks_to_ms(mid-start)*1000.0);
+            samples.push(input::ticks_to_ms(end-mid)*1000.0);
+            moving += active as usize;
+        }
+    }
+    steps.sort_by(f64::total_cmp);
+    samples.sort_by(f64::total_cmp);
+    println!("{}",serde_json::json!({"motion":"settings, always in flight","resolution":[3840,2160],
+        "iterations":iterations,"frames_moving":moving,"motion_step_median_us":steps[iterations/2],
+        "motion_step_p95_us":steps[iterations*95/100],"cpu_layout_animating_median_us":samples[iterations/2],
+        "cpu_layout_animating_p95_us":samples[iterations*95/100],"measurement":"CPU only; no input/display latency"}));
     Ok(())
 }
 

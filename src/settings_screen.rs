@@ -5,7 +5,9 @@ use crate::{
     layout::{Fonts, QuadList, SettingsSection as Section, UiState},
     system_icons as icon,
     text::{Atlas, Font},
-    theme::{alpha, rgb, Color, TRANSPARENT},
+    glass,
+    motion::{self, mix_color},
+    theme::{alpha, Color},
 };
 use std::fmt::Write;
 
@@ -79,9 +81,6 @@ pub fn back(ui: &mut UiState) -> bool {
     }
 }
 
-const WHITE: Color = [0.953, 0.969, 0.992, 1.0];
-const MUTED: Color = [0.659, 0.710, 0.788, 1.0];
-const ACCENT: Color = [0.631, 0.780, 1.0, 1.0];
 
 pub fn symbol(
     list: &mut QuadList,
@@ -305,8 +304,31 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
     }
 }
 
+/// 0..1 do alternador ou da escolha única desta opção; 0 para as demais.
+/// É o alvo do pino animado: o movimento lê daqui, o desenho também.
+pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
+    let section = Section::ALL[section.min(Section::ALL.len() - 1)];
+    if index >= section.actions() {
+        return 0.0;
+    }
+    match action(section, index, ui).end {
+        End::Toggle(true) | End::Radio(true) => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// A cor da categoria sob um foco fracionário: no meio do deslize, a mistura
+/// das duas vizinhas. A luz do fundo atravessa junto com a lente, sem estado.
+fn tint_at(position: f32, palette: impl Fn(usize) -> Color) -> Color {
+    let base = position.max(0.0).floor();
+    mix_color(palette(base as usize), palette(base as usize + 1), position - base)
+}
+
 /// Native-resolution geometry anchored to a 1600×900 TV safe area. On wider
 /// displays only the margins grow; on 16:10 displays the columns remain aligned.
+///
+/// Tudo é desenhado no lugar FINAL; o movimento entra depois, empurrando
+/// blocos inteiros (`shift_fade`). A entrada nunca espera por ele.
 pub fn draw(
     list: &mut QuadList,
     atlas: &Atlas,
@@ -325,149 +347,89 @@ pub fn draw(
     let heading = atlas.font(fonts.brand);
     let title = atlas.font(fonts.settings_title);
     let icons = atlas.font(fonts.system_icons);
-    let section = Section::ALL[ui.settings_section.min(Section::ALL.len() - 1)];
+    let index = ui.settings_section.min(Section::ALL.len() - 1);
+    let section = Section::ALL[index];
     let in_actions = ui.settings_focus == Focus::Actions;
+    let m = &ui.motion;
+    let column = m.column.get(if in_actions { 1.0 } else { 0.0 });
+    let rail_at = m.section.get(index as f32);
+    let color = tint_at(rail_at, glass::tint);
+    let bright = mix_color(color, glass::WHITE, 0.45);
+    // Bloco k do conteúdo: progresso da entrada e deslocamento no sentido da troca.
+    let enter = |k: usize| m.section_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
+    let lift = |p: f32| (1.0 - p) * s(30.0) * m.section_dir;
 
-    list.ramp(0.0, 0.0, width, height, rgb(0x090f1a), rgb(0x131e30), 0.0);
-    list.shade(
-        0.0,
-        height * 0.4,
-        width,
-        height * 0.6,
-        alpha(rgb(0x060b13), 0.65),
-        0.0,
-    );
-    list.text(title, x(64.0), s(58.0), "Configurações", WHITE);
-    list.text(
-        label,
-        x(66.0),
-        s(112.0),
-        "Seu console, do seu jeito.",
-        MUTED,
-    );
-    // Profile and clock are useful status, not another un-navigable toolbar.
-    let avatar_x = x(1230.0);
+    glass::backdrop(list, width, height, color, rail_at / (Section::ALL.len() - 1) as f32);
+
+    /* ---------------- cabeçalho ---------------- */
+    list.text(title, x(64.0), s(46.0), "Configurações", glass::TEXT);
+    let crumb = list.tracked_text(label, x(66.0), s(108.0), "CONSOLE", glass::FAINT, s(1.4));
+    symbol(list, icons, icon::CHEVRON, x(74.0) + crumb, s(108.0) + (label.line_height - s(13.0)) * 0.5, s(13.0), glass::FAINT);
+    list.text(label, x(98.0) + crumb, s(108.0), section.title(), bright);
+
+    // Perfil e relógio numa cápsula: informação, não mais uma barra a navegar.
+    glass::panel(list, x(1168.0), s(46.0), s(368.0), s(68.0), s(34.0), scale);
     if ui.avatar >= 0 {
-        list.icon(
-            avatar_x,
-            s(63.0),
-            s(40.0),
-            s(40.0),
-            ui.avatar as u32,
-            s(20.0),
-        );
+        list.icon(x(1178.0), s(54.0), s(52.0), s(52.0), ui.avatar as u32, s(26.0));
     } else {
-        symbol(
-            list,
-            icons,
-            icon::ACCOUNT,
-            avatar_x,
-            s(69.0),
-            s(28.0),
-            MUTED,
-        );
+        glass::orb(list, x(1178.0), s(54.0), s(52.0), color, scale);
+        symbol(list, icons, icon::ACCOUNT, x(1190.0), s(66.0), s(28.0), glass::TEXT);
     }
+    let has_score = !ui.gamerscore.is_empty();
     line(
         list,
         body,
-        x(1285.0),
-        s(67.0),
+        x(1242.0),
+        if has_score { s(54.0) } else { s(80.0) - body.line_height * 0.5 },
         ui.gamertag.as_deref().unwrap_or("Perfil local"),
-        s(155.0),
-        WHITE,
+        s(170.0),
+        glass::TEXT,
     );
-    if !ui.gamerscore.is_empty() {
+    if has_score {
         let mut score = Label::new();
         let _ = write!(score, "{} G", ui.gamerscore);
-        line(
-            list,
-            label,
-            x(1285.0),
-            s(100.0),
-            score.text(),
-            s(155.0),
-            MUTED,
-        );
+        line(list, label, x(1242.0), s(86.0), score.text(), s(170.0), glass::SOFT);
     }
-    line(
-        list,
-        label,
-        x(1470.0),
-        s(72.0),
-        &ui.console_clock,
-        s(75.0),
-        MUTED,
-    );
-    list.rect(
-        x(64.0),
-        s(151.0),
-        s(1472.0),
-        s(1.0),
-        alpha(WHITE, 0.10),
-        0.0,
-    );
+    list.rect(x(1426.0), s(62.0), s(1.0), s(36.0), alpha(glass::WHITE, 0.16), 0.0);
+    list.text_centered_y(body, x(1444.0), s(46.0), s(68.0), &ui.console_clock, glass::TEXT);
 
-    for (index, item) in Section::ALL.iter().enumerate() {
-        let y = s(183.0 + index as f32 * 65.0);
-        let selected = index == ui.settings_section;
-        let focused = selected && !in_actions;
-        if selected {
-            list.bordered(
-                x(62.0),
-                y,
-                s(316.0),
-                s(58.0),
-                if focused {
-                    rgb(0xe9f0fa)
-                } else {
-                    rgb(0x24334a)
-                },
-                if focused { WHITE } else { TRANSPARENT },
-                s(1.5),
-                s(7.0),
-            );
-            if in_actions {
-                list.rect(x(62.0), y + s(17.0), s(3.0), s(24.0), ACCENT, s(1.5));
-            }
-        }
-        let color = if focused {
-            rgb(0x111c2d)
-        } else if selected {
-            WHITE
-        } else {
-            MUTED
-        };
+    /* ---------------- trilho de categorias ---------------- */
+    glass::panel(list, x(48.0), s(164.0), s(348.0), s(604.0), s(32.0), scale);
+    // A lente desliza; acesa quando o trilho tem o foco, discreta quando não.
+    glass::lens(
+        list,
+        x(60.0),
+        s(176.0 + rail_at * 64.0),
+        s(324.0),
+        s(56.0),
+        s(28.0),
+        motion::mix(1.0, 0.40, column),
+        color,
+        scale,
+    );
+    for (i, item) in Section::ALL.iter().enumerate() {
+        let y = s(176.0 + i as f32 * 64.0);
+        let e = m.rail[i].get(if i == index { 1.0 } else { 0.0 });
+        let ink = mix_color(glass::SOFT, glass::TEXT, e);
         symbol(
             list,
             icons,
             section_icon(*item),
-            x(83.0),
-            y + s(15.0),
+            x(82.0) + s(4.0) * e,
+            y + s(14.0),
             s(28.0),
-            color,
+            mix_color(glass::FAINT, mix_color(glass::TEXT, glass::tint(i), 0.30), e),
         );
-        list.text_centered_y(body, x(130.0), y, s(58.0), item.title(), color);
-        if focused {
-            symbol(
-                list,
-                icons,
-                icon::CHEVRON,
-                x(345.0),
-                y + s(20.0),
-                s(18.0),
-                color,
-            );
+        list.text_centered_y(body, x(128.0) + s(4.0) * e, y, s(56.0), item.title(), ink);
+        let chevron = e * (1.0 - column);
+        if chevron > 0.01 {
+            symbol(list, icons, icon::CHEVRON, x(344.0) + s(6.0) * (1.0 - chevron), y + s(19.0), s(18.0), alpha(glass::TEXT, chevron));
         }
     }
-    list.rect(
-        x(412.0),
-        s(188.0),
-        s(1.0),
-        s(570.0),
-        alpha(WHITE, 0.09),
-        0.0,
-    );
-    list.text(heading, x(461.0), s(188.0), section.title(), WHITE);
+
+    /* ---------------- bloco 0: título da categoria ---------------- */
+    let at = list.mark();
+    list.text(heading, x(432.0), s(170.0), section.title(), glass::TEXT);
     let description = match section {
         Section::Fontes => "Explore catálogos e encontre seu próximo jogo.",
         Section::Debrid => "Conecte sua conta para baixar por links diretos.",
@@ -479,16 +441,11 @@ pub fn draw(
         Section::Sistema => "Tudo pronto para a próxima sessão de jogo.",
         Section::Emulators => "Seus jogos instalados de outras gerações, em um só lugar.",
     };
-    line(
-        list,
-        body,
-        x(461.0),
-        s(234.0),
-        description,
-        s(1068.0),
-        MUTED,
-    );
+    line(list, body, x(432.0), s(216.0), description, s(1100.0), glass::SOFT);
+    let p = enter(0);
+    list.shift_fade(at, 0.0, lift(p), p);
 
+    /* ---------------- bloco 1: cartão de estado ---------------- */
     let mut value = Label::new();
     let mut meta = Label::new();
     let (eyebrow, status, detail) = match section {
@@ -582,158 +539,121 @@ pub fn draw(
             "Somente jogos das pastas instaladas entram na biblioteca.",
         ),
     };
-    list.bordered(
-        x(461.0),
-        s(294.0),
-        s(1075.0),
-        s(137.0),
-        rgb(0x1a293e),
-        alpha(WHITE, 0.09),
-        s(1.0),
-        s(10.0),
-    );
+    let at = list.mark();
+    // A luz da categoria fica ATRÁS da lâmina: é ela que faz o vidro parecer vidro.
+    list.glow(x(540.0), s(346.0), s(360.0), s(150.0), alpha(color, 0.42));
+    glass::panel(list, x(428.0), s(270.0), s(1108.0), s(152.0), s(32.0), scale);
     if section == Section::Xbox && ui.avatar >= 0 {
-        list.icon(
-            x(487.0),
-            s(333.0),
-            s(56.0),
-            s(56.0),
-            ui.avatar as u32,
-            s(28.0),
-        );
+        list.icon(x(458.0), s(308.0), s(76.0), s(76.0), ui.avatar as u32, s(38.0));
     } else {
-        symbol(
-            list,
-            icons,
-            section_icon(section),
-            x(495.0),
-            s(341.0),
-            s(40.0),
-            ACCENT,
-        );
+        glass::orb(list, x(458.0), s(308.0), s(76.0), color, scale);
+        symbol(list, icons, section_icon(section), x(478.0), s(328.0), s(36.0), glass::TEXT);
     }
-    list.tracked_text(label, x(574.0), s(312.0), eyebrow, MUTED, s(0.7));
-    line(list, heading, x(574.0), s(340.0), status, s(932.0), WHITE);
-    line(list, label, x(574.0), s(384.0), detail, s(932.0), MUTED);
+    list.tracked_text(label, x(562.0), s(294.0), eyebrow, bright, s(1.4));
+    line(list, heading, x(562.0), s(322.0), status, s(950.0), glass::TEXT);
+    line(list, label, x(562.0), s(374.0), detail, s(950.0), glass::SOFT);
+    let p = enter(1);
+    list.shift_fade(at, 0.0, lift(p), p);
 
-    for index in 0..section.actions() {
-        let row = action(section, index, ui);
-        let y = s(457.0 + index as f32 * 96.0);
-        let focused = in_actions && index == ui.settings_action;
-        let fill = if focused {
-            rgb(0x263e5d)
-        } else {
-            alpha(rgb(0x1b293b), 0.70)
-        };
-        list.bordered(
-            x(461.0),
-            y,
-            s(1075.0),
-            s(84.0),
-            fill,
-            if focused { WHITE } else { alpha(WHITE, 0.075) },
-            if focused { s(2.0) } else { s(1.0) },
-            s(7.0),
-        );
-        let color = if matches!(row.end, End::Exit) {
-            rgb(0xffb0ae)
-        } else {
-            WHITE
-        };
+    /* ---------------- blocos 2..: opções ---------------- */
+    let count = section.actions();
+    let row_y = |i: f32| s(446.0 + i * 92.0);
+    for i in 0..count {
+        let at = list.mark();
+        glass::panel(list, x(428.0), row_y(i as f32), s(1108.0), s(80.0), s(40.0), scale);
+        let p = enter(2 + i);
+        list.shift_fade(at, 0.0, lift(p), p);
+    }
+    // A lente das opções: desliza entre as linhas e afunda ao confirmar.
+    let action_at = m.action.get(ui.settings_action as f32);
+    let near = (action_at.round().max(0.0) as usize).min(count - 1);
+    let press = if in_actions {
+        motion::bump(m.press.linear(0.0, motion::PRESS))
+    } else {
+        0.0
+    };
+    let inset = s(6.0) * press;
+    let at = list.mark();
+    glass::lens(
+        list,
+        x(428.0) + inset,
+        row_y(action_at) + inset,
+        s(1108.0) - inset * 2.0,
+        s(80.0) - inset * 2.0,
+        s(40.0),
+        column,
+        color,
+        scale,
+    );
+    let p = enter(2 + near);
+    list.shift_fade(at, 0.0, lift(p), p);
+    for i in 0..count {
+        let row = action(section, i, ui);
+        let y = row_y(i as f32);
+        let focused = in_actions && i == ui.settings_action;
+        let e = m.rows[i].get(if focused { 1.0 } else { 0.0 });
+        let exit = matches!(row.end, End::Exit);
+        let ink = if exit { glass::DANGER } else { glass::TEXT };
+        let at = list.mark();
         symbol(
             list,
             icons,
             row.glyph,
-            x(487.0),
-            y + s(27.0),
+            x(462.0) + s(4.0) * e,
+            y + s(25.0),
             s(30.0),
-            if focused { color } else { MUTED },
+            mix_color(glass::SOFT, ink, e),
         );
-        line(
-            list,
-            bold,
-            x(542.0),
-            y + s(14.0),
-            row.label,
-            s(832.0),
-            color,
-        );
-        line(
-            list,
-            label,
-            x(542.0),
-            y + s(49.0),
-            row.detail,
-            s(832.0),
-            MUTED,
-        );
-        let ex = x(1464.0);
+        line(list, bold, x(518.0) + s(4.0) * e, y + s(12.0), row.label, s(800.0), ink);
+        line(list, label, x(518.0) + s(4.0) * e, y + s(46.0), row.detail, s(800.0), glass::SOFT);
+        let ex = x(1460.0);
         match row.end {
             End::Toggle(on) => {
-                list.bordered(
-                    ex - s(13.0),
-                    y + s(27.0),
-                    s(53.0),
-                    s(29.0),
-                    if on { ACCENT } else { rgb(0x39485c) },
-                    alpha(WHITE, 0.3),
-                    s(1.0),
-                    s(14.5),
-                );
-                list.rect(
-                    ex + if on { s(15.0) } else { -s(9.0) },
-                    y + s(31.0),
-                    s(21.0),
-                    s(21.0),
-                    if on { rgb(0x12213a) } else { WHITE },
-                    s(10.5),
-                );
+                let v = m.switches[i].get(if on { 1.0 } else { 0.0 });
+                glass::switch(list, ex - s(16.0), y + s(24.0), v, color, scale);
             }
             End::Radio(on) => {
+                let v = m.switches[i].get(if on { 1.0 } else { 0.0 });
                 list.bordered(
-                    ex + s(3.0),
-                    y + s(27.0),
+                    ex + s(2.0),
+                    y + s(26.0),
                     s(28.0),
                     s(28.0),
-                    if on { ACCENT } else { TRANSPARENT },
-                    if on { ACCENT } else { MUTED },
-                    s(1.5),
+                    alpha(color, 0.92 * v),
+                    mix_color(glass::SOFT, color, v),
+                    s(1.6),
                     s(14.0),
                 );
-                if on {
-                    symbol(
-                        list,
-                        icons,
-                        icon::CHECK,
-                        ex + s(8.0),
-                        y + s(32.0),
-                        s(18.0),
-                        rgb(0x12213a),
-                    );
+                if v > 0.01 {
+                    symbol(list, icons, icon::CHECK, ex + s(7.0), y + s(31.0), s(18.0), alpha(glass::INK, v));
                 }
             }
             _ => symbol(
                 list,
                 icons,
                 icon::CHEVRON,
-                ex + s(5.0),
-                y + s(31.0),
-                s(21.0),
-                if focused { WHITE } else { MUTED },
+                ex + s(4.0) + s(6.0) * e,
+                y + s(30.0),
+                s(20.0),
+                alpha(glass::TEXT, motion::mix(0.45, 1.0, e)),
             ),
         }
+        let p = enter(2 + i);
+        list.shift_fade(at, 0.0, lift(p), p);
     }
+
     // Account expiry is unknown for memory-scan login; never invent a countdown.
-    let message_y = s(457.0 + section.actions() as f32 * 96.0 + 10.0);
+    let at = list.mark();
+    let message_y = s(446.0 + count as f32 * 92.0 + 8.0);
     if section == Section::Xbox {
         line(
             list,
             label,
-            x(463.0),
+            x(446.0),
             message_y,
             "Validade do token: não informada pelo login atual.",
-            s(1068.0),
-            MUTED,
+            s(1080.0),
+            glass::FAINT,
         );
         let checked = if ui.xbox_session.validated_at.is_empty() {
             "Última validação: ainda não realizada"
@@ -741,25 +661,20 @@ pub fn draw(
             let _ = write!(meta, "Última validação: {}", ui.xbox_session.validated_at);
             meta.text()
         };
-        line(
-            list,
-            label,
-            x(463.0),
-            message_y + s(29.0),
-            checked,
-            s(1068.0),
-            MUTED,
-        );
+        line(list, label, x(446.0), message_y + s(29.0), checked, s(1080.0), glass::FAINT);
     } else if section == Section::Controle {
         list.prompt(
             label,
             ui,
-            x(463.0),
+            x(446.0),
             message_y,
             "[A] Selecionar     [B] Voltar     [X] Alternativa     [Y] Buscar",
-            MUTED,
+            glass::FAINT,
         );
     }
+    let p = enter(2 + count);
+    list.shift_fade(at, 0.0, lift(p), p);
+
     let status = match section {
         Section::Fontes => ui.catalogue_status.as_str(),
         Section::Debrid | Section::Downloads => ui.download_status.as_str(),
@@ -768,48 +683,32 @@ pub fn draw(
         _ => "",
     };
     if !status.is_empty() {
-        line(
-            list,
-            label,
-            x(463.0),
-            height - s(103.0),
-            status,
-            s(1068.0),
-            ACCENT,
-        );
+        line(list, label, x(446.0), height - s(112.0), status, s(1080.0), bright);
     }
-    list.rect(
-        x(64.0),
-        height - s(76.0),
-        s(1472.0),
-        s(1.0),
-        alpha(WHITE, 0.10),
-        0.0,
-    );
+
+    /* ---------------- legendas ---------------- */
+    let bar_y = height - s(80.0);
+    glass::footer(list, x(48.0), bar_y, s(1488.0), s(54.0), scale);
+    let text_y = bar_y + (s(54.0) - label.line_height) * 0.5;
+    // A legenda vira junto com a coluna: some no meio, volta com o texto novo.
+    let flip = (column * 2.0 - 1.0).abs();
     list.prompt(
         label,
         ui,
-        x(66.0),
-        height - s(53.0),
-        if in_actions {
+        x(76.0),
+        text_y,
+        if column > 0.5 {
             "[A] Selecionar     [B] Categorias     [DPAD] Navegar"
         } else {
             "[A] Abrir categoria     [B] Voltar     [DPAD] Navegar"
         },
-        WHITE,
+        alpha(glass::TEXT, flip),
     );
-    list.prompt(
-        label,
-        ui,
-        x(1255.0),
-        height - s(53.0),
-        "[LB] [RB] Trocar categoria",
-        MUTED,
-    );
+    list.prompt(label, ui, x(1262.0), text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
 }
 
-/// The native system pages share the same materials, typography and focus
-/// treatment. Existing workers and confirmations remain the source of truth.
+/// As páginas nativas do sistema: mesmo vidro, mesma lente, mesma tipografia.
+/// Os trabalhadores e confirmações existentes continuam a fonte da verdade.
 pub fn draw_system(
     list: &mut QuadList,
     atlas: &Atlas,
@@ -836,188 +735,157 @@ pub fn draw_system(
         Page::Updates => icon::REFRESH,
         Page::Emulators => icon::LIBRARY,
     };
-    list.ramp(0.0, 0.0, width, height, rgb(0x090f1a), rgb(0x131e30), 0.0);
-    list.shade(
-        0.0,
-        height * 0.4,
-        width,
-        height * 0.6,
-        alpha(rgb(0x060b13), 0.65),
-        0.0,
-    );
-    list.text(title, x(64.0), s(58.0), "Configurações do console", WHITE);
+    let palette = |i: usize| {
+        glass::tint(match Page::ALL.get(i).copied().unwrap_or(Page::Emulators) {
+            Page::Display => 7,
+            Page::Network => 2,
+            Page::Storage => 5,
+            Page::Boot => 4,
+            Page::Updates => 1,
+            Page::Audio => 3,
+            Page::Emulators => 8,
+        })
+    };
+    let m = &ui.motion;
+    let page = Page::ALL.iter().position(|p| *p == ui.system.page).unwrap_or(0);
+    let tab_at = m.tab.get(page as f32);
+    let color = tint_at(tab_at, palette);
+    glass::backdrop(list, width, height, color, tab_at / (Page::ALL.len() - 1) as f32);
+
+    list.text(title, x(64.0), s(46.0), "Configurações do console", glass::TEXT);
     list.text(
         small,
         x(66.0),
-        s(112.0),
+        s(108.0),
         "Imagem, conexão e tudo o que faz seu console funcionar.",
-        MUTED,
+        glass::SOFT,
     );
-    let tab_w = 1472.0 / Page::ALL.len() as f32;
-    for (at, page) in Page::ALL.iter().enumerate() {
-        let left = x(64.0 + at as f32 * tab_w);
-        let selected = ui.system.page == *page;
-        let color = if selected { WHITE } else { MUTED };
-        if selected {
-            list.rect(
-                left,
-                s(167.0),
-                s(tab_w - 6.0),
-                s(64.0),
-                rgb(0x24334a),
-                s(6.0),
-            );
-        }
-        symbol(
-            list,
-            icons,
-            glyph(*page),
-            left + s(13.0),
-            s(186.0),
-            s(26.0),
-            color,
-        );
-        line(
-            list,
-            small,
-            left + s(51.0),
-            s(188.0),
-            page.label(),
-            s(tab_w - 62.0),
-            color,
-        );
-        if selected {
-            list.rect(
-                left + s(12.0),
-                s(236.0),
-                s(tab_w - 30.0),
-                s(3.0),
-                ACCENT,
-                s(1.5),
-            );
-        }
+
+    // Abas numa cápsula de vidro, com a lente deslizando por cima.
+    let tab_w = 1488.0 / Page::ALL.len() as f32;
+    glass::panel(list, x(48.0), s(154.0), s(1488.0), s(76.0), s(38.0), scale);
+    glass::lens(
+        list,
+        x(48.0 + tab_at * tab_w) + s(6.0),
+        s(160.0),
+        s(tab_w - 12.0),
+        s(64.0),
+        s(32.0),
+        1.0,
+        color,
+        scale,
+    );
+    for (at, item) in Page::ALL.iter().enumerate() {
+        let left = x(48.0 + at as f32 * tab_w);
+        let e = m.tabs[at].get(if at == page { 1.0 } else { 0.0 });
+        let ink = mix_color(glass::SOFT, glass::TEXT, e);
+        symbol(list, icons, glyph(*item), left + s(20.0), s(179.0), s(26.0), mix_color(glass::FAINT, ink, e));
+        line(list, small, left + s(56.0), s(181.0), item.label(), s(tab_w - 68.0), ink);
     }
+
     let message = if ui.system.busy && ui.system.page != Page::Updates {
         "Consultando o sistema…"
     } else {
         &ui.system.snapshot.message
     };
-    line(list, small, x(66.0), s(263.0), message, s(1470.0), MUTED);
+    line(list, small, x(66.0), s(250.0), message, s(1470.0), glass::SOFT);
+
+    // A lista rola de verdade: o começo da janela é fracionário durante o
+    // deslize, e a faixa de recorte esconde o que passa da borda.
     let rows = &ui.system.snapshot.rows;
-    let start = ui.system.selected.saturating_sub(5);
-    for (at, row) in rows.iter().enumerate().skip(start).take(6) {
-        let y = s(310.0 + (at - start) as f32 * 82.0);
-        let focused = at == ui.system.selected;
-        list.bordered(
-            x(64.0),
-            y,
-            s(1472.0),
-            s(70.0),
-            if focused {
-                rgb(0x263e5d)
-            } else {
-                alpha(rgb(0x1b293b), 0.70)
-            },
-            if focused { WHITE } else { alpha(WHITE, 0.075) },
-            if focused { s(2.0) } else { s(1.0) },
-            s(7.0),
-        );
-        symbol(
-            list,
-            icons,
-            glyph(ui.system.page),
-            x(87.0),
-            y + s(22.0),
-            s(26.0),
-            MUTED,
-        );
-        line(
-            list,
-            body,
-            x(138.0),
-            y + s(9.0),
-            &row.label,
-            s(1310.0),
-            if row.enabled { WHITE } else { MUTED },
-        );
-        line(
-            list,
-            small,
-            x(138.0),
-            y + s(42.0),
-            &row.detail,
-            s(1310.0),
-            MUTED,
-        );
-        if row.enabled {
+    let start_at = m.sys_scroll.get(ui.system.selected.saturating_sub(5) as f32);
+    let row_at = m.sys_row.get(ui.system.selected as f32);
+    let top = s(292.0);
+    list.set_clip_band(top, top + s(6.0 * 82.0) - s(4.0));
+    let row_y = |at: f32| top + s(4.0) + s((at - start_at) * 82.0);
+    let first = (start_at.floor() as usize).saturating_sub(1);
+    let last = (start_at.ceil() as usize + 7).min(rows.len());
+    let enter = |at: usize| {
+        let k = at.saturating_sub(first) as f32;
+        m.page_in.ease(k * motion::STAGGER, motion::SECTION_IN)
+    };
+    list.clipped(|list| {
+        for at in first..last {
+            let mark = list.mark();
+            glass::panel(list, x(48.0), row_y(at as f32), s(1488.0), s(70.0), s(35.0), scale);
+            let p = enter(at);
+            list.shift_fade(mark, 0.0, (1.0 - p) * s(26.0), p);
+        }
+        if !rows.is_empty() {
+            let mark = list.mark();
+            glass::lens(list, x(48.0), row_y(row_at), s(1488.0), s(70.0), s(35.0), 1.0, color, scale);
+            let p = enter(ui.system.selected);
+            list.shift_fade(mark, 0.0, (1.0 - p) * s(26.0), p);
+        }
+        for (at, row) in rows.iter().enumerate().take(last).skip(first) {
+            let y = row_y(at as f32);
+            let e = (1.0 - (at as f32 - row_at).abs()).clamp(0.0, 1.0);
+            let mark = list.mark();
             symbol(
                 list,
                 icons,
-                icon::CHEVRON,
-                x(1490.0),
-                y + s(25.0),
-                s(20.0),
-                MUTED,
+                glyph(ui.system.page),
+                x(76.0) + s(4.0) * e,
+                y + s(22.0),
+                s(26.0),
+                mix_color(glass::FAINT, glass::TEXT, e),
             );
+            line(
+                list,
+                body,
+                x(126.0) + s(4.0) * e,
+                y + s(9.0),
+                &row.label,
+                s(1310.0),
+                if row.enabled { glass::TEXT } else { glass::FAINT },
+            );
+            line(list, small, x(126.0) + s(4.0) * e, y + s(42.0), &row.detail, s(1310.0), glass::SOFT);
+            if row.enabled {
+                symbol(
+                    list,
+                    icons,
+                    icon::CHEVRON,
+                    x(1490.0) + s(6.0) * e,
+                    y + s(25.0),
+                    s(20.0),
+                    alpha(glass::TEXT, motion::mix(0.45, 1.0, e)),
+                );
+            }
+            let p = enter(at);
+            list.shift_fade(mark, 0.0, (1.0 - p) * s(26.0), p);
         }
-    }
+    });
     if rows.is_empty() && !ui.system.busy {
-        symbol(
-            list,
-            icons,
-            glyph(ui.system.page),
-            x(756.0),
-            s(430.0),
-            s(48.0),
-            MUTED,
-        );
-        list.text(body, x(640.0), s(507.0), "Nenhuma opção disponível", WHITE);
+        glass::orb(list, x(766.0), s(420.0), s(68.0), color, scale);
+        symbol(list, icons, glyph(ui.system.page), x(782.0), s(436.0), s(36.0), glass::TEXT);
+        list.text(body, x(640.0), s(510.0), "Nenhuma opção disponível", glass::TEXT);
         list.text(
             small,
             x(612.0),
             s(552.0),
             "Atualize a lista ou escolha outra categoria.",
-            MUTED,
+            glass::SOFT,
         );
     }
     if rows.len() > 6 {
         let track = s(480.0);
         let thumb = (track * 6.0 / rows.len() as f32).max(s(24.0));
-        let offset = (track - thumb) * start as f32 / (rows.len() - 6) as f32;
-        list.rect(
-            x(1548.0),
-            s(310.0),
-            s(3.0),
-            track,
-            alpha(WHITE, 0.1),
-            s(1.5),
-        );
-        list.rect(x(1548.0), s(310.0) + offset, s(3.0), thumb, ACCENT, s(1.5));
+        let offset = (track - thumb) * (start_at / (rows.len() - 6) as f32).clamp(0.0, 1.0);
+        list.rect(x(1550.0), s(300.0), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
+        list.rect(x(1550.0), s(300.0) + offset, s(4.0), thumb, mix_color(color, glass::WHITE, 0.4), s(2.0));
     }
-    list.rect(
-        x(64.0),
-        height - s(76.0),
-        s(1472.0),
-        s(1.0),
-        alpha(WHITE, 0.10),
-        0.0,
-    );
+    let bar_y = height - s(80.0);
+    glass::footer(list, x(48.0), bar_y, s(1488.0), s(54.0), scale);
+    let text_y = bar_y + (s(54.0) - small.line_height) * 0.5;
     list.prompt(
         small,
         ui,
-        x(66.0),
-        height - s(53.0),
+        x(76.0),
+        text_y,
         "[A] Selecionar     [B] Voltar     [X] Atualizar     [DPAD] Navegar",
-        WHITE,
+        glass::TEXT,
     );
-    list.prompt(
-        small,
-        ui,
-        x(1255.0),
-        height - s(53.0),
-        "[LB] [RB] Trocar categoria",
-        MUTED,
-    );
+    list.prompt(small, ui, x(1262.0), text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
 }
 
 #[cfg(test)]
@@ -1110,6 +978,10 @@ mod tests {
                 draw(&mut list, &atlas, &fonts, &ui, width, height);
                 assert_eq!(list.dropped(), 0);
                 for q in list.as_slice() {
+                    // Luz difusa não é conteúdo: o fundo ambiente passa da borda de propósito.
+                    if q.params[2] == crate::layout::mode::GLOW {
+                        continue;
+                    }
                     let [x, y, w, h] = q.rect;
                     assert!(
                         x >= -0.1 && y >= -0.1 && x + w <= width + 0.1 && y + h <= height + 0.1,
