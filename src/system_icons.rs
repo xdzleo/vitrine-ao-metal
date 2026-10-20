@@ -34,8 +34,10 @@ pub const VIDEO: char = '\u{e714}';
 pub const STOP: char = '\u{e71a}';
 pub const SPEED: char = '\u{ec4a}';
 pub const SEARCH: char = '\u{e721}';
+pub const HEART: char = '\u{eb51}';
+pub const HEART_FILL: char = '\u{eb52}';
 pub const GLYPHS: &[char] = &[
     LINK, CLOUD, DOWNLOAD, VOLUME, GAME, APPS, ACCOUNT, SETTINGS, LIBRARY, ADD, REFRESH, PHONE,
     KEY, FOLDER, MONITOR, POWER, CHEVRON, CHECK, BACK, PLAY, RESTORE, WIFI, SHOP, HOME, MUTE,
-    CLOSE, CAMERA, VIDEO, STOP, SPEED, SEARCH,
+    CLOSE, CAMERA, VIDEO, STOP, SPEED, SEARCH, HEART, HEART_FILL,
 ];

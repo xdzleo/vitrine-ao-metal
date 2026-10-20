@@ -723,6 +723,10 @@ pub struct UiState {
     pub detail_option: usize,
     /// De qual título as opções acima são.
     pub detail_options_key: String,
+    /// Nota, lançamento, estúdio e gêneros do jogo aberto (loja Steam).
+    pub detail_info: Option<crate::sources::GameInfo>,
+    /// O identificador da Steam pedido para a ficha aberta; zero sem casamento.
+    pub detail_appid: u32,
 }
 
 /// Uma opção de download na ficha de um jogo do catálogo.
@@ -804,6 +808,8 @@ impl Default for UiState {
             detail_options: Vec::new(),
             detail_option: 0,
             detail_options_key: String::new(),
+            detail_info: None,
+            detail_appid: 0,
         }
     }
 }
@@ -1072,9 +1078,9 @@ fn detail(
         "[B] Voltar",theme.foreground);
 
     /* ---------------- capa grande ---------------- */
-    let cover_x = s(97.0);
-    let cover_y = s(90.0);
-    let cover_w = s(497.0);
+    let cover_x = s(80.0);
+    let cover_y = s(92.0);
+    let cover_w = s(470.0);
     let cover_h = cover_w * 1.5;
     let radius = s(26.0);
 
@@ -1092,30 +1098,27 @@ fn detail(
     }
     list.glass(cover_x, cover_y, cover_w, cover_h, crate::glass::INK_CLEAR, alpha(crate::glass::WHITE, 0.55), s(1.6), radius);
 
-    /* ---------------- coluna da direita ---------------- */
-    let right = s(657.0);
-    let column = width - right - s(97.0);
-    let mut y = s(96.0);
+    /* ---------------- coluna da direita ----------------
+     *
+     * COMO O HYDRA: título, uma linha de contexto (ano · estúdio · gêneros),
+     * selos de nota (Metacritic, avaliações da Steam, controle), a descrição,
+     * os botões e uma faixa de informações. Os dados vêm da loja Steam pelo
+     * identificador casado; sem casamento, a ficha mostra o que o programa
+     * sabe e não inventa nada. */
+    let right = s(612.0);
+    let column = width - right - s(80.0);
+    let mut y = s(84.0);
+    let info = ui.detail_info.as_ref();
+    let micro = atlas.font(fonts.micro);
+    let bold = atlas.font(fonts.chip_bold);
+    let icons = atlas.font(fonts.system_icons);
+    let white = crate::glass::WHITE;
+    let soft = crate::glass::SOFT;
 
     let title_font = atlas.font(fonts.detail_title);
     let title = library.title(game).to_owned();
-    list.tracked_text(
-        title_font,
-        right,
-        y,
-        &title_font.elide(&title, column),
-        crate::glass::WHITE,
-        s(1.0),
-    );
-    y += title_font.line_height + s(14.0);
-
-    // A loja numa pílula de vidro tingida.
-    let pill_label = source.label().to_uppercase();
-    let pill_w = tiny.measure(&pill_label) + s(28.0);
-    let pill_h = tiny.line_height + s(12.0);
-    list.glass(right, y, pill_w, pill_h, alpha(light, 0.30), alpha(crate::glass::WHITE, 0.45), s(1.0), pill_h * 0.5);
-    list.text_centered_y(tiny, right + s(14.0), y, pill_h, &pill_label, crate::glass::TEXT);
-    y += pill_h + s(16.0);
+    list.tracked_text(title_font, right, y, &title_font.elide(&title, column), white, s(1.0));
+    y += title_font.line_height + s(4.0);
 
     // Uma frase que diz o que este jogo é para o programa.
     let sentence = match source {
@@ -1125,88 +1128,149 @@ fn detail(
         Source::Local => "Instalado localmente.",
         Source::Classics => "Jogo clássico instalado. Executado pelo emulador configurado.",
     };
-    list.text(body, right, y, sentence, crate::glass::SOFT);
-    y += body.line_height + s(8.0);
-    if let Some(played)=ui.play_history.get(library.target(game)){
-        list.text(tiny,right,y,&format!("Última execução: {} · {} sessões",played.label,played.sessions),crate::glass::FAINT);
-        y+=tiny.line_height+s(6.0);
+    let context = match info {
+        Some(i) => [i.year.as_str(), i.developers.as_str(), i.genres.as_str()]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("   ·   "),
+        None if ui.detail_appid > 0 => "Buscando informações na loja Steam…".to_string(),
+        None => sentence.to_string(),
+    };
+    list.text(body, right, y, &body.elide(&context, column), soft);
+    y += body.line_height + s(20.0);
+
+    /* ---------------- selos ---------------- */
+    let badge_h = s(56.0);
+    let gap = s(12.0);
+    let mut bx = right;
+    // A loja.
+    {
+        let label = source.label().to_uppercase();
+        let w = bold.measure(&label) + s(36.0);
+        list.glass(bx, y, w, badge_h, alpha(light, 0.32), alpha(white, 0.45), s(1.2), badge_h * 0.5);
+        list.text_centered_y(bold, bx + s(18.0), y, badge_h, &label, white);
+        bx += w + gap;
     }
-    y += s(14.0);
+    if let Some(i) = info {
+        // Metacritic: o número num quadrado com a cor da faixa, como no site.
+        if i.metacritic > 0 {
+            let score = i.metacritic.to_string();
+            let tone = if i.metacritic >= 75 { theme.green } else if i.metacritic >= 50 { theme.yellow } else { theme.red };
+            let label_w = micro.measure("METACRITIC");
+            let w = badge_h + label_w + s(30.0);
+            crate::glass::panel(list, bx, y, w, badge_h, badge_h * 0.5, scale);
+            let sq = badge_h - s(12.0);
+            list.glass(bx + s(6.0), y + s(6.0), sq, sq, alpha(tone, 0.85), alpha(white, 0.5), s(1.0), sq * 0.5);
+            list.text_centered_y(bold, bx + s(6.0) + (sq - bold.measure(&score)) * 0.5, y + s(6.0), sq, &score, white);
+            list.text_centered_y(micro, bx + badge_h + s(10.0), y, badge_h, "METACRITIC", soft);
+            bx += w + gap;
+        }
+        // Avaliações dos jogadores na Steam.
+        if !i.reviews.is_empty() {
+            let top = format!("{}%  ·  {} avaliações", i.reviews_pct, thousands(i.reviews_total));
+            let w = bold.measure(&i.reviews).max(micro.measure(&top)) + s(40.0);
+            let tone = if i.reviews_pct >= 70 { theme.green } else if i.reviews_pct >= 40 { theme.yellow } else { theme.red };
+            list.glass(bx, y, w, badge_h, alpha(tone, 0.22), alpha(white, 0.40), s(1.2), badge_h * 0.5);
+            let pad = s(20.0);
+            let block = micro.line_height + bold.line_height;
+            let ty = y + (badge_h - block) * 0.5;
+            list.text(micro, bx + pad, ty, &top, soft);
+            list.text(bold, bx + pad, ty + micro.line_height, &i.reviews, white);
+            bx += w + gap;
+        }
+        // Controle: o que importa num console.
+        if i.controller > 0 && bx + s(200.0) < right + column {
+            let label = if i.controller == 2 { "Controle total" } else { "Controle parcial" };
+            let glyph = s(26.0);
+            let w = glyph + bold.measure(label) + s(46.0);
+            crate::glass::panel(list, bx, y, w, badge_h, badge_h * 0.5, scale);
+            crate::settings_screen::symbol(list, icons, crate::system_icons::GAME, bx + s(18.0), y + (badge_h - glyph) * 0.5, glyph, white);
+            list.text_centered_y(bold, bx + s(26.0) + glyph, y, badge_h, label, white);
+        }
+    }
+    y += badge_h + s(22.0);
 
-    /* ---------------- ações ---------------- */
-    let action_center = y + m::BUTTON_H_COMPACT * fonts.spacing_scale * 0.5;
-    let mut x = right;
+    /* ---------------- descrição ---------------- */
+    if let Some(desc) = info.map(|i| i.description.as_str()).filter(|d| !d.is_empty()) {
+        let lines = body.wrap(desc, column, 3);
+        // Cortada na terceira linha, termina em reticências — não no meio do nada.
+        let shown: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
+        let cut = shown < desc.chars().count();
+        for (n, line) in lines.iter().enumerate() {
+            let text = if cut && n + 1 == lines.len() { body.elide(&format!("{line}…"), column) } else { line.clone() };
+            list.text(body, right, y, &text, crate::glass::TEXT);
+            y += body.line_height;
+        }
+        y += s(18.0);
+    } else if info.is_some() || ui.detail_appid == 0 {
+        y += s(4.0);
+    }
+    if let Some(played) = ui.play_history.get(library.target(game)) {
+        list.text(tiny, right, y, &format!("Última execução: {} · {} sessões", played.label, played.sessions), crate::glass::FAINT);
+        y += tiny.line_height + s(12.0);
+    }
 
-    // O verbo muda com a fonte: o que está no catálogo se baixa, o que está
-    // instalado se joga. É o mesmo botão, e é a ação principal dos dois casos.
-    let primary_label = if !ui.running_target.is_empty() && ui.running_target == library.target(game) { "CONTINUAR JOGO" } else { match source {
+    /* ---------------- botões ----------------
+     *
+     * O principal é grande, com ícone e a cor da loja; os outros são
+     * cápsulas de vidro com ícone. A ordem é a de `DetailAction::visible`:
+     * principal, favoritar e, quando existe, sincronizar. */
+    let running = !ui.running_target.is_empty() && ui.running_target == library.target(game);
+    let primary_label = if running { "CONTINUAR JOGO" } else { match source {
         Source::Catalogue => "BAIXAR",
         /* O QUE A VITRINE BAIXOU NEM SEMPRE SE JOGA, E O BOTÃO TEM QUE DIZER
-         * ISSO. Um repack cujo conteúdo é `.rar` termina numa pasta, e um chip
-         * dizendo "JOGAR" que abre o Explorer é pior que um chip honesto.
-         *
-         * DERIVADO DO ALVO, sem estado novo: o marcador `vitrine.jogo` já
-         * escolheu o alvo quando o download terminou, e a extensão dele é a
-         * mesma informação. Devolve `&'static str`; nada aloca aqui.
-         *
-         * A LIMITAÇÃO FICA DITA NA TELA: "ABRIR A PASTA" é a única parte deste
-         * fluxo que não se completa com o controle, porque o Explorer não se
-         * opera com um. Não extraímos — ver a nota em `download::varrer_pasta`. */
+         * ISSO: um repack em `.rar` termina numa pasta. Derivado do alvo, sem
+         * estado novo; ver `rotulo_local`. */
         Source::Local => rotulo_local(library.target(game)),
-        _ => "\u{25b6} JOGAR",
+        _ => "JOGAR",
     }};
-    x += chip(
-        list,
-        theme,
-        atlas,
-        fonts,
-        x,
-        action_center,
-        primary_label,
-        false,
-        ui.detail_action == 0,
-        true,
-    ) + s(8.0);
-
-    let favorite_label = if library.favorite[game] {
-        "\u{2665} Favorito"
-    } else {
-        "Favoritar"
+    let primary_label = primary_label.trim_start_matches('\u{25b6}').trim();
+    let primary_glyph = match (source, primary_label) {
+        (Source::Catalogue, _) => crate::system_icons::DOWNLOAD,
+        (_, "ABRIR A PASTA") => crate::system_icons::FOLDER,
+        _ => crate::system_icons::PLAY,
     };
-    x += chip(
-        list,
-        theme,
-        atlas,
-        fonts,
-        x,
-        action_center,
-        favorite_label,
-        library.favorite[game],
-        ui.detail_action == 1,
-        false,
-    ) + s(8.0);
-
-    /* O BOTÃO DE SINCRONIZAR SÓ EXISTE QUANDO HÁ O QUE SINCRONIZAR.
-     *
-     * Ele aparece para jogo da Steam com conquistas já obtidas, e some no resto
-     * — num jogo do Xbox não há de onde puxar, e num jogo sem nada obtido não
-     * há o que puxar. Um botão que existe e não faz nada é pior que botão
-     * nenhum: ele ensina a pessoa a apertar e não confiar. */
+    let button_h = s(64.0);
+    let mut x = right;
+    x += action_button(list, atlas, fonts, x, y, button_h, primary_glyph, primary_label, ui.detail_action == 0, true, light, scale) + s(14.0);
+    let (fav_glyph, fav_label) = if library.favorite[game] {
+        (crate::system_icons::HEART_FILL, "Favorito")
+    } else {
+        (crate::system_icons::HEART, "Favoritar")
+    };
+    x += action_button(list, atlas, fonts, x, y, button_h, fav_glyph, fav_label, ui.detail_action == 1, false, light, scale) + s(14.0);
+    /* O BOTÃO DE SINCRONIZAR SÓ EXISTE QUANDO HÁ O QUE SINCRONIZAR: um botão
+     * que existe e não faz nada ensina a pessoa a não confiar. */
     if !ui.steam_unlocked.is_empty() {
-        chip(
-            list,
-            theme,
-            atlas,
-            fonts,
-            x,
-            action_center,
-            "Sincronizar Xbox",
-            false,
-            ui.detail_action == 2,
-            false,
-        );
+        action_button(list, atlas, fonts, x, y, button_h, crate::system_icons::REFRESH, "Sincronizar Xbox", ui.detail_action == 2, false, light, scale);
     }
-    y += m::BUTTON_H_COMPACT * fonts.spacing_scale + s(30.0);
+    y += button_h + s(24.0);
+
+    /* ---------------- faixa de informações (catálogo) ---------------- */
+    if let Some(i) = info.filter(|_| source == Source::Catalogue) {
+        let tiles: Vec<(&str, String)> = [
+            ("LANÇAMENTO", i.release.clone()),
+            ("DESENVOLVEDORA", i.developers.clone()),
+            ("DISTRIBUIDORA", i.publishers.clone()),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+        if !tiles.is_empty() {
+            let tile_h = s(72.0);
+            let tile_gap = s(12.0);
+            let tile_w = (column - tile_gap * (tiles.len() - 1) as f32) / tiles.len() as f32;
+            for (n, (label, value)) in tiles.iter().enumerate() {
+                let tx = right + n as f32 * (tile_w + tile_gap);
+                crate::glass::panel(list, tx, y, tile_w, tile_h, s(22.0), scale);
+                list.text(micro, tx + s(20.0), y + s(13.0), label, soft);
+                list.text(bold, tx + s(20.0), y + s(34.0), &bold.elide(value, tile_w - s(40.0)), white);
+            }
+            y += tile_h + s(26.0);
+        }
+    }
 
     /* ---------------- opções de download (catálogo) ----------------
      *
@@ -2906,4 +2970,68 @@ pub fn typing_text(ui: &UiState, target: Typing) -> &str {
 /// A cor da loja, um pouco mais clara: rótulos sobre vidro escuro.
 fn mix_tone(light: Color) -> Color {
     crate::motion::mix_color(light, crate::glass::WHITE, 0.45)
+}
+
+/// Um botão de ação da ficha: ícone e rótulo numa cápsula.
+///
+/// O PRINCIPAL é preenchido com a cor da loja e é o mais largo; os outros são
+/// vidro. No foco, qualquer um vira a lente. Devolve a largura.
+#[allow(clippy::too_many_arguments)]
+fn action_button(
+    list: &mut QuadList,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    x: f32,
+    y: f32,
+    h: f32,
+    glyph: char,
+    label: &str,
+    focused: bool,
+    primary: bool,
+    light: Color,
+    scale: f32,
+) -> f32 {
+    let font = atlas.font(fonts.chip_bold);
+    let icon = h * 0.40;
+    let pad = h * 0.42;
+    let w = (pad + icon + h * 0.22 + font.measure(label) + pad).max(if primary { h * 3.6 } else { h * 2.4 });
+    if focused {
+        crate::glass::lens(list, x, y, w, h, h * 0.5, 1.0, light, scale);
+        if primary {
+            list.glass(x, y, w, h, alpha(light, 0.45), alpha(crate::glass::WHITE, 0.9), 2.0 * scale, h * 0.5);
+        }
+    } else if primary {
+        list.glow(x + w * 0.5, y + h * 0.5, w * 0.6, h * 1.1, alpha(light, 0.22));
+        list.glass(x, y, w, h, alpha(light, 0.62), alpha(crate::glass::WHITE, 0.55), 1.4 * scale, h * 0.5);
+    } else {
+        crate::glass::panel(list, x, y, w, h, h * 0.5, scale);
+    }
+    let content = icon + h * 0.22 + font.measure(label);
+    let cx = x + (w - content) * 0.5;
+    let ink = if focused || primary { crate::glass::WHITE } else { crate::glass::TEXT };
+    crate::settings_screen::symbol(list, atlas.font(fonts.system_icons), glyph, cx, y + (h - icon) * 0.5, icon, ink);
+    list.text_centered_y(font, cx + icon + h * 0.22, y, h, label, ink);
+    w
+}
+
+/// 565842 → "565.842", como se escreve no Brasil.
+pub fn thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn thousands_use_brazilian_separator() {
+    assert_eq!(thousands(565_842), "565.842");
+    assert_eq!(thousands(1_234_567), "1.234.567");
+    assert_eq!(thousands(999), "999");
+    assert_eq!(thousands(0), "0");
 }

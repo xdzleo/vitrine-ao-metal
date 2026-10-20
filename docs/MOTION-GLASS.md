@@ -132,3 +132,24 @@ Também no vidro:
 
 As posições usadas pela navegação (`grid_of`, a ordem do cabeçalho e as
 abas) não mudaram.
+
+### Ficha com informações de loja
+
+A ficha mostra o que o Hydra mostra de um jogo, a partir das APIs públicas da
+loja Steam: `appdetails` em português e `appreviews`, sem chave.
+
+- Uma linha de contexto: **ano · desenvolvedora · gêneros**.
+- Selos: a loja, a nota **Metacritic** num quadrado com a cor da faixa
+  (verde ≥ 75, amarelo ≥ 50, vermelho), as **avaliações da Steam** (rótulo,
+  porcentagem positiva e total) e o suporte a **controle**.
+- A descrição curta em até três linhas, com reticências quando corta.
+- Botões novos: o principal grande, com ícone e a cor da loja; os outros são
+  cápsulas de vidro com ícone. A ordem continua a de `DetailAction::visible`.
+- Para jogos do catálogo, a faixa **Lançamento · Desenvolvedora ·
+  Distribuidora**; para os instalados, tempo de jogo, conquistas e conclusão.
+
+O identificador da Steam vem do casamento do catálogo ou do próprio jogo Steam
+instalado; sem casamento, a ficha não inventa dado. As respostas ficam em
+`%LOCALAPPDATA%\Vitrine\detalhes\{appid}.json` por uma semana, e o pedido roda
+numa linha própria. Antes ele esperava atrás do lote de capas do catálogo, e
+a ficha ficava em "Buscando informações…".

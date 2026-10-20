@@ -2095,6 +2095,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut catalogue_titles = usize::MAX;
     // As opções de download de cada jogo do catálogo, pelo endereço da primeira.
     let mut catalogue_options: std::collections::HashMap<String, Vec<sources::DownloadOption>> = Default::default();
+    // E o identificador da Steam de cada um, para a ficha pedir nota e lançamento.
+    let mut catalogue_appids: std::collections::HashMap<String, u32> = Default::default();
 
     let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
     let mut frame_intervals: Vec<f64> = Vec::with_capacity(4096);
@@ -3365,6 +3367,9 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.catalogue_status = snapshot.status.clone();
             ui.catalogue_working = snapshot.working;
             ui.sources_protected = snapshot.protected.len();
+            if let Some(info) = snapshot.details.as_ref().filter(|i| i.appid == ui.detail_appid && ui.detail_appid > 0) {
+                if ui.detail_info.as_ref() != Some(info) { ui.detail_info = Some(info.clone()); }
+            }
 
             /* ARTE NOVA NO DISCO PRECISA SER RELIDA, e este é o único gatilho
              * que existe quando não há conta do Xbox conectada.
@@ -3423,8 +3428,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
 
                 catalogue_options.clear();
+                catalogue_appids.clear();
                 for entry in &snapshot.titles {
                     catalogue_options.insert(entry.uri.clone(), entry.options.clone());
+                    if entry.appid > 0 { catalogue_appids.insert(entry.uri.clone(), entry.appid); }
                     let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
                     lib.set_cover_key(index, &entry.cover_url);
                     lib.set_target(index, &entry.uri);
@@ -3719,6 +3726,29 @@ unsafe fn run() -> windows::core::Result<()> {
         /* AS OPÇÕES DE DOWNLOAD DA FICHA, como no Hydra: ao abrir um jogo do
          * catálogo, a lista de todas as fontes que o têm. Só compara uma
          * chave por quadro, e só com a ficha aberta. */
+        /* AS INFORMAÇÕES DE LOJA DA FICHA (nota, lançamento, estúdio): o
+         * identificador da Steam vem do casamento do catálogo ou do próprio
+         * jogo instalado pela Steam. Pedido uma vez por ficha aberta; a
+         * resposta chega pelo retrato das fontes. */
+        if ui.screen == layout::Screen::Detail {
+            let appid = visible
+                .get(ui.detail)
+                .map(|&i| i as usize)
+                .filter(|&g| g < lib.len())
+                .map(|g| match lib.source[g] {
+                    library::Source::Catalogue => catalogue_appids.get(lib.target(g)).copied().unwrap_or(0),
+                    library::Source::Steam => lib.title_id[g] as u32,
+                    _ => 0,
+                })
+                .unwrap_or(0);
+            if appid != ui.detail_appid {
+                ui.detail_appid = appid;
+                ui.detail_info = None;
+                if appid > 0 {
+                    sources.send(sources::Command::Details(appid));
+                }
+            }
+        }
         if ui.screen == layout::Screen::Detail {
             let catalogue_game = visible
                 .get(ui.detail)
