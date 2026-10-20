@@ -98,6 +98,9 @@ pub enum Why {
     SemSeeders,
     ArquivoSumiu,
     SemCaminho,
+    /// A resposta era uma página HTML, não o arquivo. Não volta sozinho:
+    /// cai para o próximo caminho.
+    Pagina,
     Cancelada,
 }
 
@@ -112,6 +115,7 @@ impl Why {
             Why::SemSeeders => "ninguem tem isso para te dar",
             Why::ArquivoSumiu => "o arquivo sumiu do disco",
             Why::SemCaminho => "acabaram os caminhos",
+            Why::Pagina => "o endereco abriu uma pagina, nao o arquivo",
             Why::Cancelada => "voce cancelou",
         }
     }
@@ -139,6 +143,7 @@ impl Why {
             Why::SemSeeders => "sem_seeders".into(),
             Why::ArquivoSumiu => "arquivo_sumiu".into(),
             Why::SemCaminho => "sem_caminho".into(),
+            Why::Pagina => "pagina".into(),
             Why::Cancelada => "cancelada".into(),
         }
     }
@@ -155,6 +160,7 @@ impl Why {
             "sem_seeders" => Why::SemSeeders,
             "arquivo_sumiu" => Why::ArquivoSumiu,
             "sem_caminho" => Why::SemCaminho,
+            "pagina" => Why::Pagina,
             "cancelada" => Why::Cancelada,
             _ => return None,
         })
@@ -279,6 +285,7 @@ fn why_ord(why: Why) -> u64 {
         Why::ArquivoSumiu => 7,
         Why::SemCaminho => 8,
         Why::Cancelada => 9,
+        Why::Pagina => 10,
     }
 }
 
@@ -934,25 +941,112 @@ fn base32_para_hex(texto: &str) -> Option<String> {
     (saida.len() == 40).then_some(saida)
 }
 
+/// O que um endereço de fonte consegue fazer aqui. Uma decisão só, usada pela
+/// fila e pela auditoria das fontes, para as duas nunca discordarem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Magnético, `btih:` ou `.torrent`: torrent nativo, e Real-Debrid se houver conta.
+    Torrent,
+    /// Hospedagem que o Real-Debrid abre e que direto devolve página de espera.
+    DebridOnly,
+    /// Hospedagem com resolvedor nativo (`resolve_native`): vira arquivo direto.
+    Native,
+    /// Página de hospedagem sem resolvedor e fora do Real-Debrid. Baixar
+    /// direto gravaria HTML com nome de jogo; só resta entregar ao navegador.
+    Unsupported,
+    /// Endereço HTTP comum. A transferência ainda recusa resposta em HTML.
+    Direct,
+}
+
+/// Domínios que o Real-Debrid aceita em `unrestrict/link`, dos que aparecem
+/// nas fontes. Conferido em `GET /rest/1.0/hosts/domains` (público) em 20/10/2026.
+const DEBRID_HOSTS: &[&str] = &[
+    "1fichier.com", "megadl.fr", "mediafire.com", "mega.nz", "mega.co.nz",
+    "rapidgator.net", "rapidgator.asia", "send.cm", "uptobox.com", "uptobox.eu", "uptobox.fr",
+];
+
+/// Hospedagens de página que o Real-Debrid NÃO aceita e que não têm
+/// resolvedor aqui. O Hydra resolve algumas pelo próprio servidor (datanodes,
+/// vikingfile) ou com o token ofuscado do site (gofile) — caminhos que não
+/// estão abertos a outro cliente.
+const LANDING_HOSTS: &[&str] = &[
+    "gofile.io", "datanodes.to", "vikingfile.com", "vik1ngfile.site", "rootz.so",
+    "buzzheavier.com", "bzzhr.to", "qiwi.gg", "krakenfiles.com", "megaup.net", "upload.ee",
+    "akirabox.com", "megadb.net", "filekeeper.net", "files.fm", "filecrypt.co",
+    "fuckingfast.co", "pixeldrain.com", "t.me", "1337x.to", "tapochek.net", "rutor.info",
+];
+
+fn host_matches(host: &str, list: &[&str]) -> bool {
+    list.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+pub fn route_of(uri: &str) -> Route {
+    let baixo = uri.trim().to_ascii_lowercase();
+    if baixo.starts_with("magnet:")
+        || baixo.starts_with("btih:")
+        || baixo.split(['?', '#']).next().unwrap_or("").ends_with(".torrent")
+    {
+        return Route::Torrent;
+    }
+    let Some(host) = reqwest::Url::parse(&baixo)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .and_then(|u| u.host_str().map(str::to_string))
+    else {
+        return Route::Unsupported;
+    };
+    if host_matches(&host, DEBRID_HOSTS) {
+        Route::DebridOnly
+    } else if resolve_native(uri).is_some() {
+        Route::Native
+    } else if host_matches(&host, LANDING_HOSTS) || host.starts_with("paste") {
+        Route::Unsupported
+    } else {
+        Route::Direct
+    }
+}
+
+/// Hospedagens cujo arquivo sai do endereço da página sem rede nenhuma.
+/// PixelDrain publica a API: `/u/{id}` é a página, `/api/file/{id}?download`
+/// é o arquivo.
+pub fn resolve_native(uri: &str) -> Option<String> {
+    let url = reqwest::Url::parse(uri.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host == "pixeldrain.com" || host == "www.pixeldrain.com" {
+        let mut parts = url.path_segments()?;
+        if parts.next()? == "u" {
+            let id = parts.next()?;
+            if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Some(format!("https://pixeldrain.com/api/file/{id}?download"));
+            }
+        }
+    }
+    None
+}
+
 /// Que caminhos existem para este endereço.
 pub fn degraus_de(uri: &str, tem_debrid: bool) -> Vec<Degrau> {
-    let baixo = uri.to_ascii_lowercase();
-    let torrent = baixo.starts_with("magnet:") || baixo.starts_with("btih:") || baixo.split('?').next().unwrap_or("").ends_with(".torrent");
-    /* Hospedagens que só o Real-Debrid abre. Baixar direto delas devolve uma
-     * página de espera em HTML — que teria o tamanho certo, o status 200 e
-     * nenhum byte do jogo dentro. */
-    let hospedagem = ["1fichier.com", "mediafire.com", "gofile.io", "rapidgator."]
-        .iter()
-        .any(|host| baixo.contains(host));
-
     let mut degraus = Vec::with_capacity(3);
-    if !torrent && !hospedagem && (baixo.starts_with("http://") || baixo.starts_with("https://")) {
-        degraus.push(Degrau::Direto);
+    match route_of(uri) {
+        Route::Direct | Route::Native => {
+            degraus.push(Degrau::Direto);
+            if tem_debrid {
+                degraus.push(Degrau::Debrid);
+            }
+        }
+        Route::DebridOnly => {
+            if tem_debrid {
+                degraus.push(Degrau::Debrid);
+            }
+        }
+        Route::Torrent => {
+            if tem_debrid {
+                degraus.push(Degrau::Debrid);
+            }
+            degraus.push(Degrau::Torrent);
+        }
+        Route::Unsupported => {}
     }
-    if tem_debrid {
-        degraus.push(Degrau::Debrid);
-    }
-    if torrent {degraus.push(Degrau::Torrent);}
     degraus.push(Degrau::Entregar);
     degraus
 }
@@ -2035,6 +2129,38 @@ mod tests {
     }
 
     /* ---------------- degraus ---------------- */
+
+    /// As hospedagens que aparecem nas fontes da biblioteca do Hydra, cada
+    /// uma no caminho que de fato funciona. Gofile não é aceito pelo
+    /// Real-Debrid (conferido em `/hosts/domains`): mandar para lá era falha
+    /// garantida; agora vai direto para o navegador.
+    #[test]
+    fn rotas_das_hospedagens_das_fontes() {
+        assert_eq!(route_of("magnet:?xt=urn:btih:aa"), Route::Torrent);
+        assert_eq!(route_of("https://x.org/a.torrent?dl=1"), Route::Torrent);
+        assert_eq!(route_of("https://1fichier.com/?abc"), Route::DebridOnly);
+        assert_eq!(route_of("https://www.mediafire.com/file/x/a.rar"), Route::DebridOnly);
+        assert_eq!(route_of("https://mega.nz/file/x"), Route::DebridOnly);
+        assert_eq!(route_of("https://pixeldrain.com/u/AbC123"), Route::Native);
+        assert_eq!(route_of("https://pixeldrain.com/l/AbC123"), Route::Unsupported);
+        for page in [
+            "https://gofile.io/d/x", "https://datanodes.to/x", "https://vikingfile.com/f/x",
+            "https://www.rootz.so/d/x", "https://buzzheavier.com/x", "https://qiwi.gg/file/x",
+            "https://akirabox.com/x", "https://paste.fitgirl-repacks.site/?x", "ftp://a/b",
+        ] {
+            assert_eq!(route_of(page), Route::Unsupported, "{page}");
+        }
+        assert_eq!(route_of("https://archive.org/download/x/a.zip"), Route::Direct);
+        assert_eq!(
+            resolve_native("https://pixeldrain.com/u/AbC123").as_deref(),
+            Some("https://pixeldrain.com/api/file/AbC123?download")
+        );
+        assert_eq!(resolve_native("https://pixeldrain.com/u/../x"), None);
+        assert_eq!(degraus_de("https://gofile.io/d/x", true), vec![Degrau::Entregar]);
+        assert_eq!(degraus_de("https://pixeldrain.com/u/AbC123", false), vec![Degrau::Direto, Degrau::Entregar]);
+        assert_eq!(Why::de_tag(&Why::Pagina.tag()), Some(Why::Pagina));
+        assert!(!Why::Pagina.espera(), "página não volta sozinha: cai de degrau");
+    }
 
     /// Um magnético não tem caminho direto: baixar `magnet:` por HTTP é um
     /// erro garantido, e tentar seria gastar um degrau à toa.

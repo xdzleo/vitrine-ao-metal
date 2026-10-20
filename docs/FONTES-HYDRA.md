@@ -1,0 +1,75 @@
+# Fontes do Hydra e Real-Debrid — auditoria de 20/10/2026
+
+Referência: Hydra v4.2.0 (15/10/2026). A versão não mudou o formato das fontes.
+
+## O que o Hydra 4 faz de diferente
+
+No Hydra 4, o cliente **não lê** o JSON da fonte: envia o endereço ao servidor
+da Hydra (`POST /download-sources`), que baixa, interpreta e casa os títulos
+com os jogos. A Vitrine baixa e interpreta localmente, no mesmo formato
+(`{name, downloads:[{title, uris, uploadDate, fileSize}]}`). Consequência: o
+que bloqueia um programa comum bloqueia a Vitrine, mas não o Hydra.
+
+## As 79 fontes da biblioteca oficial (library.hydra.wiki)
+
+| Resultado | Fontes |
+|---|---:|
+| Baixaram e o parser de produção aceitou | 44 |
+| Bloqueadas pela verificação anti-robô do Cloudflare (403) | 17 |
+| Mortas para qualquer cliente (404, 451, sem resposta) | 18 |
+
+As 17 bloqueadas incluem as mais populares, todas em `hydralinks.cloud`:
+FitGirl, DODI, SteamRIP, Online-Fix, Free GOG, Xatab, Empress, KaOsKrew,
+Tiny-Repacks, AtopGames, Gamebounty, RexaGames, PsxRoms, ROMs Português e
+Dyren, além da David Kazumi. A verificação não é contornada. A pessoa abre
+o endereço no navegador, salva o `.json` e cadastra o **caminho do arquivo**
+(`D:\fontes\fitgirl.json` ou `file:///...`). A mensagem na tela explica isso.
+FitGirl e SteamRIP também têm cópias públicas no GitHub (por Vinikjkkj) que
+respondem normalmente.
+
+Nenhuma das 44 fontes alcançáveis foi recusada por tipo de campo.
+
+## Para onde cada link vai (`queue::route_of`)
+
+| Rota | Exemplos |
+|---|---|
+| Torrent (nativo; RD se houver conta) | `magnet:`, `.torrent` |
+| Só Real-Debrid | 1fichier, mediafire, mega, rapidgator, send.cm, uptobox |
+| Nativo | pixeldrain `/u/{id}` → `/api/file/{id}?download`, nome e tamanho por `/info` |
+| Sem caminho (vai ao navegador) | gofile, datanodes, vikingfile, rootz, buzzheavier, qiwi, akirabox, megadb, filekeeper, files.fm, páginas de paste |
+| Direto | o resto; uma resposta `text/html` é recusada e cai para o próximo caminho |
+
+A lista do RD foi conferida em `GET /rest/1.0/hosts/domains`, que é público.
+Gofile **não** está lá. Antes desta revisão ele ia só para o RD, que é
+falha garantida. Pixeldrain ia como "direto" e gravaria a página HTML.
+
+Nas 44 fontes há 728.315 títulos:
+
+- 89,9% baixam sem conta.
+- 4,7% só com Real-Debrid.
+- 5,5% não têm caminho e abrem no navegador.
+
+## Real-Debrid
+
+Fluxo: `device/code` → `device/credentials` → `token` (client_id público);
+`torrents/addMagnet` → `selectFiles` → `info` → `unrestrict/link`. Antes de
+adicionar, procura o torrent pelo hash e confere `activeCount`. O token
+também pode ser colado ou digitado.
+
+Conferido ao vivo, sem conta:
+
+- O pedido de código responde com o client_id público (código de 8 caracteres, 15 min).
+- "Ainda não autorizado" volta como espera, não como erro.
+- Um token inválido vira `SemToken`, que trava novas chamadas e protege a conta de bloqueio.
+
+Com conta Premium real (magnet → link → download), o fluxo **não** foi
+exercitado nesta auditoria. Os testes locais usam um servidor de fixture.
+
+## Reproduzir
+
+Baixe os JSON numa pasta (sem baixar jogos) e rode:
+
+```
+VITRINE_SOURCE_AUDIT_DIR=<pasta> cargo test --release --bin vitrine hydra_library_sources_audit -- --ignored --nocapture
+cargo test --release --bin vitrine real_debrid_live -- --ignored --nocapture
+```

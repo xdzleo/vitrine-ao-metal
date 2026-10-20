@@ -1370,4 +1370,29 @@ mod tests {
         assert_eq!(requests[5].1,b"files=all");
     }
 
+
+    /// CONTRA O SERVIDOR DE VERDADE, sem conta: o pedido do código que a
+    /// pessoa digita no celular (o client_id público que o código dizia nunca
+    /// ter sido verificado) e um `/user` com token obviamente falso, que tem
+    /// de virar falha de CONTA (`SemToken`) e não um erro genérico.
+    #[test]
+    #[ignore = "Acessa api.real-debrid.com; não usa conta nem token real"]
+    fn real_debrid_live_device_code_and_bad_token() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
+            let device = device_code(&http).await.expect("device/code com o client_id aberto");
+            assert!(!device.user_code.is_empty() && !device.device_code.is_empty());
+            assert!(device.intervalo >= 1 && device.expira_em > 0);
+            println!("device_code ok: user_code tem {} caracteres, intervalo {}s, expira em {}s",
+                device.user_code.len(), device.intervalo, device.expira_em);
+            // Ninguém autorizou: "ainda não" e nunca erro.
+            assert_eq!(device_credentials(&http, &device.device_code).await, Ok(None));
+            let client = Client::new("token-falso-de-teste-vitrine".into());
+            let conta = client.user().await;
+            println!("user com token falso: {conta:?}");
+            assert!(matches!(conta, Err(Erro::SemToken)), "{conta:?}");
+        });
+    }
+
 }
