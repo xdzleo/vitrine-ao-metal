@@ -38,6 +38,17 @@ const UPLOADS_PER_FRAME: usize = 4;
 /// Capacidade mínima. Reservar para menos que isto obrigaria a crescer logo na
 /// primeira sincronização de qualquer conta com jogos.
 const MIN_CAPACITY: u32 = 256;
+/// O teto do Direct3D 12 para um vetor de texturas
+/// (`D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION`). Pedir mais faz a criação do
+/// recurso falhar com "parâmetro incorreto" — e esse erro derrubava o app
+/// inteiro quando uma fonte grande trazia mais de 2048 capas para o cache.
+/// Cheio, o vetor só para de atribuir fatias: o resto desenha o degradê.
+pub const MAX_SLICES: u32 = 2048;
+
+/// Quantas fatias pedir de fato.
+pub fn capped(wanted: u32) -> u32 {
+    wanted.min(MAX_SLICES)
+}
 
 pub struct CoverArray {
     texture: Option<ID3D12Resource>,
@@ -100,7 +111,7 @@ impl CoverArray {
         device: &ID3D12Device, descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
         capacity: u32, width: u32, height: u32,
     ) -> windows::core::Result<Self> {
-        let capacity = capacity.max(1);
+        let capacity = capped(capacity.max(1));
         let item_bytes = (width * height) as usize;
 
         let upload =
@@ -867,6 +878,7 @@ impl CoverArray {
         device: &ID3D12Device,
         wanted: u32,
     ) -> windows::core::Result<bool> {
+        let wanted = capped(wanted);
         if wanted <= self.capacity {
             return Ok(false);
         }
@@ -881,3 +893,15 @@ impl CoverArray {
 // O ponteiro mapeado pertence a este objeto e ninguém mais o toca; o recurso do
 // DirectX já é seguro de mover entre threads.
 unsafe impl Send for CoverArray {}
+
+#[cfg(test)]
+mod limit_tests {
+    /// Um catálogo de dezenas de milhares de títulos não pode pedir ao
+    /// Direct3D um vetor maior que o teto dele.
+    #[test]
+    fn cover_array_never_exceeds_the_d3d12_array_limit() {
+        assert_eq!(super::capped(43_000), super::MAX_SLICES);
+        assert_eq!(super::capped(1_009), 1_009);
+        assert!(super::MAX_SLICES <= u16::MAX as u32);
+    }
+}

@@ -33,6 +33,7 @@ pub fn navigate(
 ) -> Option<usize> {
     ui.settings_section = ui.settings_section.min(Section::ALL.len() - 1);
     if previous || next {
+        ui.source_remove_armed.clear();
         let n = Section::ALL.len();
         ui.settings_section = (ui.settings_section + if next { 1 } else { n - 1 }) % n;
         ui.settings_action = 0;
@@ -46,6 +47,7 @@ pub fn navigate(
             .min(Section::ALL.len() - 1);
         if old != ui.settings_section {
             ui.settings_action = 0;
+            ui.source_remove_armed.clear();
         }
         if right > 0 || accept {
             ui.settings_focus = Focus::Actions;
@@ -56,15 +58,21 @@ pub fn navigate(
         ui.settings_focus = Focus::Categories;
         return None;
     }
-    let count = Section::ALL[ui.settings_section].actions();
+    let section = Section::ALL[ui.settings_section];
+    let count = action_count(section, ui);
+    let before = ui.settings_action;
     ui.settings_action = ui
         .settings_action
         .saturating_add(down as usize)
         .saturating_sub(up as usize)
         .min(count - 1);
+    // Andar desarma a remoção: o segundo X tem de cair na mesma fonte.
+    if ui.settings_action != before {
+        ui.source_remove_armed.clear();
+    }
     if accept {
         Some(ui.settings_action)
-    } else if alternate && count > 1 {
+    } else if alternate && count > 1 && section != Section::Fontes {
         ui.settings_action = 1;
         Some(1)
     } else {
@@ -73,6 +81,11 @@ pub fn navigate(
 }
 
 pub fn back(ui: &mut UiState) -> bool {
+    // B primeiro cancela uma remoção armada; não sai da coluna por engano.
+    if !ui.source_remove_armed.is_empty() {
+        ui.source_remove_armed.clear();
+        return true;
+    }
     if ui.settings_focus == Focus::Actions {
         ui.settings_focus = Focus::Categories;
         true
@@ -183,7 +196,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
     let (label, detail, glyph, end) = match (section, index) {
         (Section::Fontes, 0) => (
             "Adicionar fonte",
-            "Insira o endereço da lista usando o controle.",
+            "Copie o endereço e aperte A: o campo abre preenchido. Ou digite com o controle.",
             icon::ADD,
             End::Arrow,
         ),
@@ -321,6 +334,93 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
         End::Toggle(true) | End::Radio(true) => 1.0,
         _ => 0.0,
     }
+}
+
+/// Quantas linhas de opção cabem sem rolar.
+pub const VISIBLE_ROWS: usize = 4;
+/// As ações fixas de Fontes; as fontes salvas vêm depois delas.
+pub const FONTES_ACTIONS: usize = 3;
+
+/// Quantas linhas a categoria tem. Fontes cresce com a lista salva.
+pub fn action_count(section: Section, ui: &UiState) -> usize {
+    match section {
+        Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
+        _ => section.actions(),
+    }
+}
+
+/// A primeira linha visível para manter `action` na janela.
+pub fn scroll_start(action: usize, count: usize) -> usize {
+    action
+        .saturating_sub(VISIBLE_ROWS - 1)
+        .min(count.saturating_sub(VISIBLE_ROWS))
+}
+
+/// Uma fonte salva: nome, jogos, última atualização ou o problema — e o
+/// aviso de remoção armada, que espera o segundo aperto de X.
+#[allow(clippy::too_many_arguments)]
+fn source_row(
+    list: &mut QuadList,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    index: usize,
+    x0: f32,
+    y: f32,
+    e: f32,
+    color: Color,
+    scale: f32,
+) {
+    let s = |v: f32| v * scale;
+    let Some(row) = ui.sources.get(index) else { return };
+    let icons = atlas.font(fonts.system_icons);
+    let bold = atlas.font(fonts.chip_bold);
+    let small = atlas.font(fonts.micro);
+    let armed = !ui.source_remove_armed.is_empty() && ui.source_remove_armed == row.url;
+    let short;
+    let name = if row.name.is_empty() {
+        short = crate::sources::short_name(&row.url);
+        short.as_str()
+    } else {
+        row.name.as_str()
+    };
+    let mut detail = Label::new();
+    let (text, tone) = if armed {
+        ("Aperte X de novo para remover esta fonte · B cancela", glass::DANGER)
+    } else if row.protected {
+        let _ = if row.cached {
+            write!(detail, "{} jogos · protegida pelo Cloudflare: use Verificar fontes protegidas", row.titles)
+        } else {
+            write!(detail, "Protegida pelo Cloudflare: use Verificar fontes protegidas")
+        };
+        (detail.text(), mix_color(color, glass::WHITE, 0.45))
+    } else if !row.problem.is_empty() {
+        let _ = write!(detail, "Falhou: {}", row.problem);
+        (detail.text(), glass::DANGER)
+    } else if row.cached {
+        let _ = if row.updated.is_empty() {
+            write!(detail, "{} jogos", row.titles)
+        } else {
+            write!(detail, "{} jogos · atualizada {}", row.titles, row.updated)
+        };
+        (detail.text(), glass::SOFT)
+    } else {
+        ("Ainda não baixada: use Atualizar fontes", glass::SOFT)
+    };
+    let glyph = if armed { icon::CLOSE } else { icon::LINK };
+    let ink = if armed { glass::DANGER } else { glass::TEXT };
+    symbol(list, icons, glyph, x0 + s(4.0) * e, y + s(25.0), s(30.0), mix_color(glass::SOFT, ink, e));
+    line(list, bold, x0 + s(56.0) + s(4.0) * e, y + s(12.0), name, s(800.0), ink);
+    line(list, small, x0 + s(56.0) + s(4.0) * e, y + s(46.0), text, s(880.0), tone);
+    symbol(
+        list,
+        icons,
+        icon::CHEVRON,
+        x0 + s(1002.0) + s(6.0) * e,
+        y + s(30.0),
+        s(20.0),
+        alpha(glass::TEXT, motion::mix(0.45, 1.0, e)),
+    );
 }
 
 /// A cor da categoria sob um foco fracionário: no meio do deslize, a mistura
@@ -570,95 +670,115 @@ pub fn draw(
     list.shift_fade(at, 0.0, lift(p), p);
 
     /* ---------------- blocos 2..: opções ---------------- */
-    let count = section.actions();
-    let row_y = |i: f32| s(446.0 + i * 92.0);
-    for i in 0..count {
-        let at = list.mark();
-        glass::panel(list, x(428.0), row_y(i as f32), s(1108.0), s(80.0), s(40.0), scale);
-        let p = enter(2 + i);
-        list.shift_fade(at, 0.0, lift(p), p);
-    }
-    // A lente das opções: desliza entre as linhas e afunda ao confirmar.
+    /* Em Fontes, depois das três ações vêm as fontes salvas, uma por linha,
+     * como a lista do Hydra. Passando de quatro linhas, a janela rola de
+     * verdade: começo fracionário durante o deslize, recortado na faixa. */
+    let count = action_count(section, ui);
+    let scroll = m.action_scroll.get(scroll_start(ui.settings_action, count) as f32);
+    let row_y = |i: f32| s(446.0 + (i - scroll) * 92.0);
+    let first = (scroll.floor() as usize).saturating_sub(1);
+    let last = (scroll.ceil() as usize + VISIBLE_ROWS + 1).min(count);
+    let enter_row = |i: usize| enter(2 + i.saturating_sub(first));
     let action_at = m.action.get(ui.settings_action as f32);
-    let near = (action_at.round().max(0.0) as usize).min(count - 1);
     let press = if in_actions {
         motion::bump(m.press.linear(0.0, motion::PRESS))
     } else {
         0.0
     };
-    let inset = s(6.0) * press;
-    let at = list.mark();
-    glass::lens(
-        list,
-        x(428.0) + inset,
-        row_y(action_at) + inset,
-        s(1108.0) - inset * 2.0,
-        s(80.0) - inset * 2.0,
-        s(40.0),
-        column,
-        color,
-        scale,
-    );
-    let p = enter(2 + near);
-    list.shift_fade(at, 0.0, lift(p), p);
-    for i in 0..count {
-        let row = action(section, i, ui);
-        let y = row_y(i as f32);
-        let focused = in_actions && i == ui.settings_action;
-        let e = m.rows[i].get(if focused { 1.0 } else { 0.0 });
-        let exit = matches!(row.end, End::Exit);
-        let ink = if exit { glass::DANGER } else { glass::TEXT };
+    list.set_clip_band(s(440.0), s(446.0 + VISIBLE_ROWS as f32 * 92.0 - 6.0));
+    list.clipped(|list| {
+        for i in first..last {
+            let at = list.mark();
+            glass::panel(list, x(428.0), row_y(i as f32), s(1108.0), s(80.0), s(40.0), scale);
+            let p = enter_row(i);
+            list.shift_fade(at, 0.0, lift(p), p);
+        }
+        // A lente das opções: desliza entre as linhas e afunda ao confirmar.
+        let near = (action_at.round().max(0.0) as usize).min(count - 1);
+        let inset = s(6.0) * press;
         let at = list.mark();
-        symbol(
+        glass::lens(
             list,
-            icons,
-            row.glyph,
-            x(462.0) + s(4.0) * e,
-            y + s(25.0),
-            s(30.0),
-            mix_color(glass::SOFT, ink, e),
+            x(428.0) + inset,
+            row_y(action_at) + inset,
+            s(1108.0) - inset * 2.0,
+            s(80.0) - inset * 2.0,
+            s(40.0),
+            column,
+            color,
+            scale,
         );
-        line(list, bold, x(518.0) + s(4.0) * e, y + s(12.0), row.label, s(800.0), ink);
-        line(list, label, x(518.0) + s(4.0) * e, y + s(46.0), row.detail, s(800.0), glass::SOFT);
-        let ex = x(1460.0);
-        match row.end {
-            End::Toggle(on) => {
-                let v = m.switches[i].get(if on { 1.0 } else { 0.0 });
-                glass::switch(list, ex - s(16.0), y + s(24.0), v, color, scale);
-            }
-            End::Radio(on) => {
-                let v = m.switches[i].get(if on { 1.0 } else { 0.0 });
-                list.bordered(
-                    ex + s(2.0),
-                    y + s(26.0),
-                    s(28.0),
-                    s(28.0),
-                    alpha(color, 0.92 * v),
-                    mix_color(glass::SOFT, color, v),
-                    s(1.6),
-                    s(14.0),
+        let p = enter_row(near);
+        list.shift_fade(at, 0.0, lift(p), p);
+        for i in first..last {
+            let y = row_y(i as f32);
+            let e = if in_actions { (1.0 - (i as f32 - action_at).abs()).clamp(0.0, 1.0) } else { 0.0 };
+            let at = list.mark();
+            if section == Section::Fontes && i >= FONTES_ACTIONS {
+                source_row(list, atlas, fonts, ui, i - FONTES_ACTIONS, x(462.0), y, e, color, scale);
+            } else {
+                let row = action(section, i, ui);
+                let exit = matches!(row.end, End::Exit);
+                let ink = if exit { glass::DANGER } else { glass::TEXT };
+                symbol(
+                    list,
+                    icons,
+                    row.glyph,
+                    x(462.0) + s(4.0) * e,
+                    y + s(25.0),
+                    s(30.0),
+                    mix_color(glass::SOFT, ink, e),
                 );
-                if v > 0.01 {
-                    symbol(list, icons, icon::CHECK, ex + s(7.0), y + s(31.0), s(18.0), alpha(glass::INK, v));
+                line(list, bold, x(518.0) + s(4.0) * e, y + s(12.0), row.label, s(800.0), ink);
+                line(list, label, x(518.0) + s(4.0) * e, y + s(46.0), row.detail, s(800.0), glass::SOFT);
+                let ex = x(1460.0);
+                let switch = |on: bool| m.switches.get(i).map_or(if on { 1.0 } else { 0.0 }, |f| f.get(if on { 1.0 } else { 0.0 }));
+                match row.end {
+                    End::Toggle(on) => {
+                        glass::switch(list, ex - s(16.0), y + s(24.0), switch(on), color, scale);
+                    }
+                    End::Radio(on) => {
+                        let v = switch(on);
+                        list.bordered(
+                            ex + s(2.0),
+                            y + s(26.0),
+                            s(28.0),
+                            s(28.0),
+                            alpha(color, 0.92 * v),
+                            mix_color(glass::SOFT, color, v),
+                            s(1.6),
+                            s(14.0),
+                        );
+                        if v > 0.01 {
+                            symbol(list, icons, icon::CHECK, ex + s(7.0), y + s(31.0), s(18.0), alpha(glass::INK, v));
+                        }
+                    }
+                    _ => symbol(
+                        list,
+                        icons,
+                        icon::CHEVRON,
+                        ex + s(4.0) + s(6.0) * e,
+                        y + s(30.0),
+                        s(20.0),
+                        alpha(glass::TEXT, motion::mix(0.45, 1.0, e)),
+                    ),
                 }
             }
-            _ => symbol(
-                list,
-                icons,
-                icon::CHEVRON,
-                ex + s(4.0) + s(6.0) * e,
-                y + s(30.0),
-                s(20.0),
-                alpha(glass::TEXT, motion::mix(0.45, 1.0, e)),
-            ),
+            let p = enter_row(i);
+            list.shift_fade(at, 0.0, lift(p), p);
         }
-        let p = enter(2 + i);
-        list.shift_fade(at, 0.0, lift(p), p);
+    });
+    if count > VISIBLE_ROWS {
+        let track = s(VISIBLE_ROWS as f32 * 92.0 - 12.0);
+        let thumb = (track * VISIBLE_ROWS as f32 / count as f32).max(s(24.0));
+        let offset = (track - thumb) * (scroll / (count - VISIBLE_ROWS) as f32).clamp(0.0, 1.0);
+        list.rect(x(1550.0), s(446.0), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
+        list.rect(x(1550.0), s(446.0) + offset, s(4.0), thumb, mix_color(color, glass::WHITE, 0.4), s(2.0));
     }
 
     // Account expiry is unknown for memory-scan login; never invent a countdown.
     let at = list.mark();
-    let message_y = s(446.0 + count as f32 * 92.0 + 8.0);
+    let message_y = s(446.0 + count.min(VISIBLE_ROWS) as f32 * 92.0 + 8.0);
     if section == Section::Xbox {
         line(
             list,
@@ -697,7 +817,8 @@ pub fn draw(
         _ => "",
     };
     if !status.is_empty() {
-        line(list, label, x(446.0), height - s(112.0), status, s(1080.0), bright);
+        // No cabeçalho, ao lado do título: a lista de Fontes rola até o pé da tela.
+        line(list, label, x(452.0), s(68.0), status, s(690.0), bright);
     }
 
     /* ---------------- legendas ---------------- */
@@ -711,7 +832,9 @@ pub fn draw(
         ui,
         x(76.0),
         text_y,
-        if column > 0.5 {
+        if column > 0.5 && section == Section::Fontes && ui.settings_action >= FONTES_ACTIONS {
+            "[A] Atualizar fonte     [X] Remover     [B] Categorias     [DPAD] Navegar"
+        } else if column > 0.5 {
             "[A] Selecionar     [B] Categorias     [DPAD] Navegar"
         } else {
             "[A] Abrir categoria     [B] Voltar     [DPAD] Navegar"
@@ -982,21 +1105,39 @@ mod tests {
                 download_pasta: format!("D:\\{}", "Pasta longa dos jogos\\".repeat(35)),
                 download_conta: "Mensagem de acesso com acentos e caminhos".repeat(30),
                 download_status: "Mensagem de transferência".repeat(50),
+                // Doze fontes salvas: a lista de Fontes rola e cada linha mostra estado.
+                sources: (0..12)
+                    .map(|i| crate::layout::SourceRow {
+                        url: format!("https://exemplo.org/{i}/{}.json", "fonte-longa".repeat(20)),
+                        name: if i % 3 == 0 { String::new() } else { "Fonte com nome muito comprido".repeat(8) },
+                        titles: 99_999,
+                        cached: i % 3 != 0,
+                        updated: "20/10 14:32".into(),
+                        problem: if i % 4 == 1 { "a fonte nao existe mais nesse endereco (404)".repeat(4) } else { String::new() },
+                        protected: i % 5 == 2,
+                    })
+                    .collect(),
+                source_remove_armed: format!("https://exemplo.org/11/{}.json", "fonte-longa".repeat(20)),
                 ..Default::default()
             };
             let mut slots = vec![Quad::default(); 4096];
             for index in 0..Section::ALL.len() {
                 ui.settings_section = index;
-                ui.settings_action = Section::ALL[index].actions() - 1;
+                ui.settings_action = action_count(Section::ALL[index], &ui) - 1;
                 let mut list = QuadList::new(&mut slots);
                 draw(&mut list, &atlas, &fonts, &ui, width, height);
                 assert_eq!(list.dropped(), 0);
                 for q in list.as_slice() {
                     // Luz difusa não é conteúdo: o fundo ambiente passa da borda de propósito.
-                    if q.params[2] == crate::layout::mode::GLOW {
+                    if q.params[2] % crate::layout::mode::CLIP_GRID == crate::layout::mode::GLOW {
                         continue;
                     }
                     let [x, y, w, h] = q.rect;
+                    // Linhas da lista rolável passam da faixa e são recortadas pelo shader.
+                    if q.params[2] >= crate::layout::mode::CLIP_GRID {
+                        assert!(x >= -0.1 && x + w <= width + 0.1, "Settings {index} @ {width}: {:?}", q.rect);
+                        continue;
+                    }
                     assert!(
                         x >= -0.1 && y >= -0.1 && x + w <= width + 0.1 && y + h <= height + 0.1,
                         "Settings {index} @ {width}: {:?}",

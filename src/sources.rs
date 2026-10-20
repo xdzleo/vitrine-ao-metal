@@ -185,6 +185,7 @@ async fn watch_folder(
             }
             let url = pending.remove(at);
             if catalogue.store(&url, &bytes).is_ok() {
+                catalogue.record(&url, None);
                 let name = source.name.clone();
                 let done = url.clone();
                 shared.publish(move |s| {
@@ -276,6 +277,70 @@ impl Catalogue {
         list.push('\n');
         std::fs::write(self.list_path(), list)?;
         Ok(true)
+    }
+
+    /// Tira um endereço da lista e apaga a cópia e o estado dele. Linhas de
+    /// comentário e as outras fontes ficam exatamente como estavam.
+    pub fn remove_url(&self, url: &str) -> std::io::Result<bool> {
+        let url = url.trim();
+        let list = std::fs::read_to_string(self.list_path()).unwrap_or_default();
+        let mut found = false;
+        let kept: Vec<&str> = list
+            .lines()
+            .filter(|line| {
+                let same = line.trim() == url;
+                found |= same;
+                !same
+            })
+            .collect();
+        if !found {
+            return Ok(false);
+        }
+        let mut text = kept.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        std::fs::write(self.list_path(), text)?;
+        let _ = std::fs::remove_file(self.cache_path(url));
+        let mut states = self.states();
+        if states.remove(url).is_some() {
+            let _ = self.write_states(&states);
+        }
+        Ok(true)
+    }
+
+    fn states_path(&self) -> PathBuf {
+        self.root.join("fontes-estado.json")
+    }
+
+    /// Quando cada fonte foi atualizada e o que deu errado da última vez.
+    pub fn states(&self) -> std::collections::BTreeMap<String, SourceState> {
+        std::fs::read(self.states_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_states(&self, states: &std::collections::BTreeMap<String, SourceState>) -> std::io::Result<()> {
+        let path = self.states_path();
+        let temporary = path.with_extension("parcial");
+        std::fs::write(&temporary, serde_json::to_vec_pretty(states).unwrap_or_default())?;
+        std::fs::rename(&temporary, &path)
+    }
+
+    /// Registra o resultado de uma busca. Sucesso carimba a hora e limpa o
+    /// problema; falha guarda a frase e mantém a última hora boa.
+    pub fn record(&self, url: &str, problem: Option<&str>) {
+        let mut states = self.states();
+        let entry = states.entry(url.to_string()).or_default();
+        match problem {
+            None => {
+                entry.updated = now_label();
+                entry.problem.clear();
+            }
+            Some(frase) => entry.problem = frase.to_string(),
+        }
+        let _ = self.write_states(&states);
     }
 
     fn cache_path(&self, url: &str) -> PathBuf {
@@ -385,6 +450,22 @@ pub struct Entry {
     pub uri: String,
 }
 
+/// O que se sabe de uma fonte entre uma abertura e outra.
+#[derive(Clone, Debug, Default, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceState {
+    /// "20/10 14:32", na hora local da última busca bem-sucedida.
+    pub updated: String,
+    /// A frase da última falha; vazia quando a última busca deu certo.
+    pub problem: String,
+}
+
+/// "20/10 14:32" na hora local.
+fn now_label() -> String {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}/{:02} {:02}:{:02}", now.wDay, now.wMonth, now.wHour, now.wMinute)
+}
+
 /// Uma linha da lista de fontes, como as configuracoes mostram.
 #[derive(Clone, Debug, Default)]
 pub struct Row {
@@ -394,6 +475,12 @@ pub struct Row {
     /// Falso quando o endereco esta cadastrado mas a copia local nao existe —
     /// nunca baixou, ou o download falhou.
     pub cached: bool,
+    /// Hora da última atualização bem-sucedida, ou vazio.
+    pub updated: String,
+    /// O que deu errado da última vez, ou vazio.
+    pub problem: String,
+    /// Espera a verificação anti-robô no navegador.
+    pub protected: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -428,6 +515,10 @@ pub enum Command {
     /// `.json` que a pessoa salvar na pasta Downloads. A verificação é feita
     /// por gente, num navegador de verdade — que é para o que ela existe.
     VerifyProtected,
+    /// Tira a fonte da lista, com a cópia e o estado dela.
+    Remove(String),
+    /// Rebaixa uma fonte só.
+    Refresh(String),
 }
 
 struct Shared {
@@ -523,24 +614,47 @@ impl Service {
                             Command::Icons(urls) => {
                                 fetch_named_icons(&worker, &urls).await;
                             }
+                            /* VALIDAR ANTES DE SALVAR, como o "Validar" do Hydra:
+                             * endereço morto ou JSON que não é fonte não entra
+                             * na lista. A exceção é a protegida pelo Cloudflare,
+                             * que entra marcada para a verificação no navegador. */
                             Command::Add(url) => {
-                                match catalogue.add_url(&url) {
-                                    Ok(true) => {
-                                        worker.publish(|s| {
-                                            s.status = "fonte cadastrada".into()
-                                        });
-                                        fetch_one(&worker, &catalogue, &url).await;
-                                        ensure_steam(&worker, &catalogue, &mut steam).await;
-                                        publish_cached(&worker, &catalogue, steam.as_ref());
-                                        fetch_catalogue_covers(&worker, &catalogue).await;
-                                    }
-                                    Ok(false) => worker.publish(|s| {
-                                        s.status = "essa fonte ja esta cadastrada".into()
-                                    }),
-                                    Err(error) => worker.publish(move |s| {
-                                        s.status = format!("nao gravei a lista: {error}")
-                                    }),
+                                let url = url.trim().to_string();
+                                if catalogue.urls().iter().any(|u| *u == url) {
+                                    worker.publish(|s| s.status = "essa fonte ja esta cadastrada".into());
+                                    continue;
                                 }
+                                if !url.starts_with("http://") && !url.starts_with("https://") && local_path(&url).is_none() {
+                                    worker.publish(|s| s.status = "endereco invalido: use https://... ou o caminho de um .json".into());
+                                    continue;
+                                }
+                                worker.publish(|s| {
+                                    s.working = true;
+                                    s.status = "validando a fonte".into();
+                                });
+                                let added = add_validated(&worker, &catalogue, &url).await;
+                                worker.publish(|s| s.working = false);
+                                if added {
+                                    ensure_steam(&worker, &catalogue, &mut steam).await;
+                                    publish_cached(&worker, &catalogue, steam.as_ref());
+                                    fetch_catalogue_covers(&worker, &catalogue).await;
+                                }
+                            }
+                            Command::Remove(url) => {
+                                match catalogue.remove_url(&url) {
+                                    Ok(true) => {
+                                        let name = short_name(&url);
+                                        worker.publish(move |s| s.status = format!("{name} removida"));
+                                    }
+                                    Ok(false) => worker.publish(|s| s.status = "essa fonte ja nao estava na lista".into()),
+                                    Err(error) => worker.publish(move |s| s.status = format!("nao gravei a lista: {error}")),
+                                }
+                                publish_cached(&worker, &catalogue, steam.as_ref());
+                            }
+                            Command::Refresh(url) => {
+                                fetch_one(&worker, &catalogue, &url).await;
+                                publish_cached(&worker, &catalogue, steam.as_ref());
+                                fetch_catalogue_covers(&worker, &catalogue).await;
                             }
                             Command::VerifyProtected => {
                                 let urls = worker
@@ -612,52 +726,40 @@ impl Service {
     }
 }
 
-async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: &str) {
-    shared.publish(|s| {
-        s.working = true;
-        s.status = "baixando a fonte".into();
-    });
-
-    let client = match reqwest::Client::builder()
+/// Busca os bytes de uma fonte (rede ou arquivo local), com o MOTIVO da falha
+/// pronto para a tela: endereço morto, verificação anti-robô e rede caída
+/// pedem coisas diferentes da pessoa.
+async fn get_source(url: &str) -> Result<Vec<u8>, String> {
+    if let Some(path) = local_path(url) {
+        return std::fs::read(&path).map_err(|e| format!("nao li o arquivo da fonte: {e}"));
+    }
+    let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
         .build()
-    {
-        Ok(client) => client,
-        Err(_) => return,
-    };
-
-    /* O MOTIVO DA FALHA VAI PARA A TELA. "Não consegui baixar" não distingue
-     * endereço morto, verificação anti-robô e rede caída — e cada um pede uma
-     * coisa diferente da pessoa. */
-    let result: Result<Vec<u8>, String> = if let Some(path) = local_path(url) {
-        std::fs::read(&path).map_err(|e| format!("nao li o arquivo da fonte: {e}"))
-    } else {
-        async {
-            let response = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| "nao consegui baixar a fonte: sem resposta do servidor".to_string())?;
-            let status = response.status().as_u16();
-            let body = response
-                .bytes()
-                .await
-                .map_err(|_| "a conexao caiu no meio da fonte".to_string())?;
-            if (200..300).contains(&status) {
-                Ok(body.to_vec())
-            } else if is_bot_challenge(status, &body) {
-                Err(CHALLENGE.into())
-            } else if status == 404 || status == 410 {
-                Err(format!("a fonte nao existe mais nesse endereco ({status})"))
-            } else {
-                Err(format!("o servidor da fonte recusou ({status})"))
-            }
-        }
+        .map_err(|_| "nao consegui preparar a conexao".to_string())?;
+    let response = client
+        .get(url)
+        .send()
         .await
-    };
+        .map_err(|_| "nao consegui baixar a fonte: sem resposta do servidor".to_string())?;
+    let status = response.status().as_u16();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|_| "a conexao caiu no meio da fonte".to_string())?;
+    if (200..300).contains(&status) {
+        Ok(body.to_vec())
+    } else if is_bot_challenge(status, &body) {
+        Err(CHALLENGE.into())
+    } else if status == 404 || status == 410 {
+        Err(format!("a fonte nao existe mais nesse endereco ({status})"))
+    } else {
+        Err(format!("o servidor da fonte recusou ({status})"))
+    }
+}
 
-    let challenged = matches!(&result, Err(frase) if frase == CHALLENGE);
+fn mark_protected(shared: &std::sync::Arc<Shared>, url: &str, challenged: bool) {
     let marked = url.to_string();
     shared.publish(move |s| {
         s.protected.retain(|u| *u != marked);
@@ -665,6 +767,66 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
             s.protected.push(marked);
         }
     });
+}
+
+/// Como o "Validar" e o "Importar" do Hydra num passo só. Devolve se a fonte
+/// entrou na lista.
+async fn add_validated(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: &str) -> bool {
+    match get_source(url).await {
+        Ok(bytes) => match Source::parse(&bytes) {
+            Ok(source) => {
+                let count = source.usable().count();
+                if count == 0 {
+                    shared.publish(|s| s.status = "a fonte nao tem nenhum jogo baixavel; nao foi salva".into());
+                    return false;
+                }
+                let name = source.name.clone();
+                match catalogue.add_url(url).and_then(|_| catalogue.store(url, &bytes)) {
+                    Ok(()) => {
+                        catalogue.record(url, None);
+                        shared.publish(move |s| s.status = format!("{name} adicionada: {count} jogos"));
+                        true
+                    }
+                    Err(error) => {
+                        shared.publish(move |s| s.status = format!("nao gravei a fonte: {error}"));
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                let error: String = error.chars().take(80).collect();
+                shared.publish(move |s| s.status = format!("nao e uma fonte valida ({error}); nao foi salva"));
+                false
+            }
+        },
+        Err(frase) if frase == CHALLENGE => {
+            if catalogue.add_url(url).is_err() {
+                shared.publish(|s| s.status = "nao gravei a lista de fontes".into());
+                return false;
+            }
+            catalogue.record(url, Some(CHALLENGE));
+            mark_protected(shared, url, true);
+            shared.publish(|s| {
+                s.status = "fonte salva, mas o site pede verificacao anti-robo: use Verificar fontes protegidas".into()
+            });
+            true
+        }
+        Err(frase) => {
+            shared.publish(move |s| s.status = format!("{frase}; nao foi salva"));
+            false
+        }
+    }
+}
+
+async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: &str) {
+    shared.publish(|s| {
+        s.working = true;
+        s.status = "baixando a fonte".into();
+    });
+
+    let result = get_source(url).await;
+    let challenged = matches!(&result, Err(frase) if frase == CHALLENGE);
+    mark_protected(shared, url, challenged);
 
     match result {
         Ok(bytes) => {
@@ -678,24 +840,31 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
                     if let Err(error) = catalogue.store(url, &bytes) {
                         shared.publish(move |s| s.status = format!("nao gravei: {error}"));
                     } else {
+                        catalogue.record(url, None);
                         shared.publish(move |s| {
                             s.status = format!("{name}: {count} titulos")
                         });
                     }
                 }
-                Err(error) => shared.publish(move |s| {
-                    s.status = format!("a fonte nao e um JSON valido: {error}")
-                }),
+                Err(error) => {
+                    let frase = format!("a fonte nao e um JSON valido: {error}");
+                    catalogue.record(url, Some(&frase));
+                    shared.publish(move |s| s.status = frase);
+                }
             }
         }
         // A cópia importada pelo navegador continua valendo; só não atualiza.
         Err(_) if challenged && catalogue.cached(url).is_some() => {
+            catalogue.record(url, Some(CHALLENGE));
             let name = catalogue.cached(url).map(|s| s.name).unwrap_or_default();
             shared.publish(move |s| {
                 s.status = format!("{name}: usando a copia importada; o site pede verificacao para atualizar")
             });
         }
-        Err(frase) => shared.publish(move |s| s.status = frase),
+        Err(frase) => {
+            catalogue.record(url, Some(&frase));
+            shared.publish(move |s| s.status = frase);
+        }
     }
 
     shared.publish(|s| s.working = false);
@@ -710,24 +879,38 @@ fn publish_cached(
      * pessoa precisa ver que a fonte está lá e não veio; sem essa linha, a
      * única pista de um download que falhou seria a ausência de títulos, e
      * ausência não distingue "falhou" de "essa fonte é pequena". */
+    let states = catalogue.states();
     let rows: Vec<Row> = catalogue
         .urls()
         .into_iter()
-        .map(|url| match catalogue.cached(&url) {
-            Some(source) => Row {
-                name: source.name.clone(),
-                titles: source.usable().count(),
-                cached: true,
-                url,
-            },
-            None => Row {
-                name: String::new(),
-                titles: 0,
-                cached: false,
-                url,
-            },
+        .map(|url| {
+            let state = states.get(&url).cloned().unwrap_or_default();
+            let protected = state.problem == CHALLENGE;
+            match catalogue.cached(&url) {
+                Some(source) => Row {
+                    name: source.name.clone(),
+                    titles: source.usable().count(),
+                    cached: true,
+                    updated: state.updated,
+                    problem: state.problem,
+                    protected,
+                    url,
+                },
+                None => Row {
+                    name: String::new(),
+                    titles: 0,
+                    cached: false,
+                    updated: state.updated,
+                    problem: state.problem,
+                    protected,
+                    url,
+                },
+            }
         })
         .collect();
+    // A marca sobrevive a fechar e abrir: vem do estado gravado, não da memória.
+    let protected: Vec<String> = rows.iter().filter(|r| r.protected).map(|r| r.url.clone()).collect();
+    shared.publish(move |s| s.protected = protected);
 
     let sources = catalogue.all_cached();
 
@@ -1192,5 +1375,57 @@ fn browser_saved_file_becomes_the_protected_source() {
     assert!(snapshot.status.contains("FitGirl importada: 1 titulos"), "{}", snapshot.status);
     assert_eq!(catalogue.cached(&url).map(|s| s.name), Some("FitGirl".into()));
     assert!(matches!(inbox.try_recv(), Ok(Command::LoadCached)));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Um nome curto para a tela quando a fonte nunca baixou: o arquivo do
+/// endereço (`fitgirl.json`) ou o próprio endereço.
+pub fn short_name(url: &str) -> String {
+    let stem = saved_stem(url);
+    if stem.is_empty() { url.to_string() } else { format!("{stem}.json") }
+}
+
+/// Como o Hydra: só entra na lista o que valida. Fonte válida entra com a
+/// cópia e o estado; sem jogos, JSON inválido ou repetida não entram; remover
+/// tira a linha, a cópia e o estado sem mexer em comentários nem nas outras.
+#[cfg(test)]
+#[test]
+fn sources_are_validated_before_saving_and_can_be_removed() {
+    let base = std::env::temp_dir().join(format!("vitrine-gerencia-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let catalogue = Catalogue::at(base.join("perfil"));
+    let shared = std::sync::Arc::new(Shared {
+        version: std::sync::atomic::AtomicU64::new(0),
+        snapshot: std::sync::Mutex::new(Snapshot::default()),
+    });
+    let write = |name: &str, body: &[u8]| {
+        let path = base.join(name);
+        std::fs::write(&path, body).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let good = write("boa.json", br#"{"name":"Boa","downloads":[{"title":"Jogo","uris":["magnet:?xt=urn:btih:0123456789012345678901234567890123456789"]}]}"#);
+    let empty = write("vazia.json", br#"{"name":"Vazia","downloads":[{"title":"Sem link","uris":[]}]}"#);
+    let broken = write("quebrada.json", b"<html>nao e json</html>");
+    std::fs::write(catalogue.list_path(), "# minhas fontes\nhttps://outra.example/x.json\n").unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        assert!(add_validated(&shared, &catalogue, &good).await);
+        assert!(shared.snapshot.lock().unwrap().status.contains("Boa adicionada: 1 jogos"));
+        assert!(!add_validated(&shared, &catalogue, &empty).await);
+        assert!(shared.snapshot.lock().unwrap().status.contains("nao foi salva"));
+        assert!(!add_validated(&shared, &catalogue, &broken).await);
+        assert!(!add_validated(&shared, &catalogue, "https://127.0.0.1:9/nao-existe.json").await);
+    });
+    assert_eq!(catalogue.urls(), vec!["https://outra.example/x.json".to_string(), good.clone()]);
+    assert_eq!(catalogue.cached(&good).map(|s| s.name), Some("Boa".into()));
+    assert!(!catalogue.states()[&good].updated.is_empty());
+
+    assert!(catalogue.remove_url(&good).unwrap());
+    assert!(!catalogue.remove_url(&good).unwrap(), "segunda remoção não acha nada");
+    assert!(catalogue.cached(&good).is_none() && !catalogue.states().contains_key(&good));
+    let list = std::fs::read_to_string(catalogue.list_path()).unwrap();
+    assert_eq!(list, "# minhas fontes\nhttps://outra.example/x.json\n");
     let _ = std::fs::remove_dir_all(base);
 }

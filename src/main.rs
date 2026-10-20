@@ -3178,6 +3178,26 @@ unsafe fn run() -> windows::core::Result<()> {
             && input_screen == layout::Screen::Settings
             && !keyboard_was_open && ui.keyboard.is_none()
         {
+            /* REMOVER UMA FONTE: X sobre ela arma, o segundo X remove, B cancela.
+             * Dois apertos, como cancelar um download — tirar uma fonte por
+             * engano custaria procurar o endereço de novo. */
+            if pending.favorite
+                && layout::SettingsSection::ALL[ui.settings_section] == layout::SettingsSection::Fontes
+                && ui.settings_focus == settings_screen::Focus::Actions
+            {
+                if let Some(source) = ui
+                    .settings_action
+                    .checked_sub(settings_screen::FONTES_ACTIONS)
+                    .and_then(|row| ui.sources.get(row))
+                {
+                    if ui.source_remove_armed == source.url {
+                        sources.send(sources::Command::Remove(source.url.clone()));
+                        ui.source_remove_armed.clear();
+                    } else {
+                        ui.source_remove_armed = source.url.clone();
+                    }
+                }
+            }
             let escolhida = settings_screen::navigate(&mut ui, pending.up, pending.down,
                 pending.left, pending.right, pending.accept, pending.favorite, pending.tab_prev, pending.tab_next);
             let secao = layout::SettingsSection::ALL[ui.settings_section];
@@ -3211,15 +3231,23 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                     (layout::SettingsSection::Fontes, 0) => {
-                        ui.source_draft.clear();
+                        /* COLAR É O CAMINHO DO HYDRA: copie o endereço no site da
+                         * biblioteca e o campo já abre preenchido; MENU salva. */
+                        ui.source_draft = sources::clipboard_url().unwrap_or_default();
                         ui.keyboard =
                             Some(layout::Keyboard::new(layout::Typing::SourceUrl));
                     }
                     (layout::SettingsSection::Fontes, 1) => {
                         sources.send(sources::Command::RefreshAll);
                     }
-                    (layout::SettingsSection::Fontes, _) => {
+                    (layout::SettingsSection::Fontes, 2) => {
                         sources.send(sources::Command::VerifyProtected);
+                    }
+                    (layout::SettingsSection::Fontes, row) => {
+                        if let Some(source) = ui.sources.get(row - settings_screen::FONTES_ACTIONS) {
+                            ui.source_remove_armed.clear();
+                            sources.send(sources::Command::Refresh(source.url.clone()));
+                        }
                     }
 
                     /* LIGAR PELO CELULAR É A PRIMEIRA AÇÃO, e a ordem aqui é a
@@ -3357,8 +3385,16 @@ unsafe fn run() -> windows::core::Result<()> {
                     name: row.name.clone(),
                     titles: row.titles,
                     cached: row.cached,
+                    updated: row.updated.clone(),
+                    problem: row.problem.clone(),
+                    protected: row.protected,
                 })
                 .collect();
+            // A lista pode ter encolhido (fonte removida): o foco fica numa linha que existe.
+            if layout::SettingsSection::ALL[ui.settings_section.min(layout::SettingsSection::ALL.len() - 1)] == layout::SettingsSection::Fontes {
+                let count = settings_screen::action_count(layout::SettingsSection::Fontes, &ui);
+                ui.settings_action = ui.settings_action.min(count - 1);
+            }
 
             if catalogue_titles != snapshot.titles.len() {
                 catalogue_titles = snapshot.titles.len();
@@ -3377,7 +3413,7 @@ unsafe fn run() -> windows::core::Result<()> {
                  * e o cartão dela ficaria com degradê para sempre. */
                 let wanted = (lib.len() + snapshot.titles.len()) as u32;
                 if cover_array.grow_to(&device, wanted)? {
-                    println!("capas: vetor cresceu para {wanted} fatias");
+                    println!("capas: vetor cresceu para {} fatias ({wanted} pedidas)", cover_array.capacity());
                 }
 
                 for entry in &snapshot.titles {
@@ -3552,7 +3588,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if installed_xbox_count > 0 {
                 let wanted = (lib.len() + installed_xbox_count) as u32;
                 if cover_array.grow_to(&device, wanted)? {
-                    println!("capas: vetor cresceu para {wanted} fatias");
+                    println!("capas: vetor cresceu para {} fatias ({wanted} pedidas)", cover_array.capacity());
                 }
                 cover_array.scan(&cover_cache);
                 assign_placeholder_covers = false;

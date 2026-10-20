@@ -91,3 +91,38 @@ Baixe os JSON numa pasta (sem baixar jogos) e rode:
 VITRINE_SOURCE_AUDIT_DIR=<pasta> cargo test --release --bin vitrine hydra_library_sources_audit -- --ignored --nocapture
 cargo test --release --bin vitrine real_debrid_live -- --ignored --nocapture
 ```
+
+## Cadastrar e gerenciar fontes, como no Hydra
+
+Configurações → Fontes:
+
+- **Adicionar fonte**: copie o endereço (o botão "Copy" da biblioteca serve) e
+  aperte A; o campo abre preenchido. MENU salva. Também dá para digitar com o
+  controle ou usar o caminho de um `.json` local.
+- **Validar antes de salvar**, como o "Validar" do Hydra. A fonte é baixada e
+  interpretada antes de entrar na lista. Endereço morto, JSON inválido ou
+  fonte sem jogo baixável não são salvos, e a tela diz o motivo. Uma fonte
+  repetida também não entra. A exceção é a protegida pelo Cloudflare: ela
+  entra marcada para a verificação no navegador.
+- **Lista das fontes salvas**, abaixo das ações. Cada linha mostra o nome, os
+  jogos e a hora da última atualização, ou o problema da última busca. A
+  lista rola com o direcional.
+- **A** sobre uma fonte atualiza só ela. **X** arma a remoção e o segundo X
+  remove; B cancela.
+
+Tudo fica em `%LOCALAPPDATA%\Vitrine`:
+
+- `fontes.txt`: um endereço por linha, editável no Bloco de Notas.
+- `fontes\`: a cópia de cada fonte.
+- `fontes-estado.json`: a última atualização e o último problema de cada fonte.
+
+O estado sobrevive a fechar e abrir o app, inclusive a marca de "protegida".
+
+## Capas de catálogos grandes
+
+Com fontes grandes, o catálogo passa de 40 mil títulos. O vetor de capas
+tentava crescer até esse número, mas o Direct3D 12 aceita no máximo 2048
+fatias. A criação da textura falhava com "parâmetro incorreto" e **o app
+fechava**. Isso aconteceu também na v1.9.0, conferido com o executável
+publicado. Agora o vetor para em 2048 fatias e as capas além disso desenham o
+degradê.
