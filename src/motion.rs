@@ -1,0 +1,618 @@
+//! Movimento que não atrasa nada.
+//!
+//! A REGRA: a entrada muda o ESTADO no quadro em que chega — foco, seção,
+//! alternador, tela — exatamente como antes. O movimento só decide por onde os
+//! pixels passam até lá. Nenhuma ação espera uma animação terminar, nenhum
+//! tratador de entrada lê um valor animado, e segurar o direcional continua
+//! andando na velocidade da repetição, não na da animação.
+//!
+//! A CURVA É A APROXIMAÇÃO EXPONENCIAL, e não uma mola. Ela é a única curva
+//! cujo PRIMEIRO quadro é o maior passo: o olho vê a resposta no mesmo quadro
+//! do toque, e o resto do caminho é acabamento. Uma mola criticamente
+//! amortecida parte com velocidade zero — o primeiro quadro quase não mexe, e
+//! isso é latência percebida comprada de graça. A exponencial também é
+//! reapontável: trocar o alvo no meio do caminho não tem salto nem velocidade
+//! guardada para desfazer, então segurar o direcional produz um deslizar
+//! contínuo em vez de uma fila de animações.
+//!
+//! O QUADRO DE ACORDAR: depois do repouso, o intervalo desde o último quadro
+//! são segundos. Ele é limitado a um quadro de 60 Hz: a primeira imagem depois
+//! do toque já percorre ~43% do caminho de foco, e nunca o caminho inteiro de
+//! uma vez — que seria o mesmo que não ter movimento.
+//!
+//! O REPOUSO: cada canal termina num valor EXATO (encaixa abaixo de um limiar)
+//! e `step` devolve `false`. O laço volta a dormir no quadro seguinte. Não
+//! existe animação ociosa — nenhum brilho pulsando, nenhum fundo respirando —
+//! porque cada uma custaria quadros permanentes, e repouso é a medida desta
+//! casa. Um canal que nunca deu passo (`live == false`) devolve o próprio alvo:
+//! testes, bancadas e capturas desenham o estado final sem saber que existe
+//! movimento.
+//!
+//! O CUSTO: tudo aqui é aritmética sobre algumas dezenas de `f32` num struct
+//! fixo, sem alocação e sem ramo por quadro além dos canais em uso.
+
+use crate::layout::{Focus, Screen, SettingsSection, UiState};
+
+/// Foco: 1 − e^(−34·dt). Primeiro quadro de 60 Hz: 43%. 95% em 88 ms.
+pub const FOCUS_RATE: f32 = 34.0;
+/// Ênfase de cor e brilho: um pouco mais rápida que a posição, para a cor
+/// chegar junto do destaque e não depois dele.
+pub const EMPHASIS_RATE: f32 = 40.0;
+/// Rolagem: distâncias maiores, curva um pouco mais longa.
+pub const SCROLL_RATE: f32 = 24.0;
+/// Alternadores: o pino atravessa em ~120 ms.
+pub const SWITCH_RATE: f32 = 30.0;
+
+/// Entrada de uma tela inteira.
+pub const SCREEN_IN: f32 = 0.20;
+/// Entrada do conteúdo de uma categoria; cada bloco atrasa `STAGGER`.
+pub const SECTION_IN: f32 = 0.17;
+pub const STAGGER: f32 = 0.026;
+/// Afundar e voltar de um botão confirmado.
+pub const PRESS: f32 = 0.16;
+/// O teclado sobe.
+pub const KEYBOARD_IN: f32 = 0.18;
+/// O foco da grade acende.
+pub const CARD_FOCUS: f32 = 0.14;
+
+/// O maior passo de tempo que um quadro aplica. Ver "o quadro de acordar".
+pub const MAX_DT: f32 = 1.0 / 60.0;
+
+/// Ease-out exponencial normalizado: 0 → 0, 1 → 1, e o começo é o mais
+/// inclinado possível.
+pub fn out_expo(x: f32) -> f32 {
+    if x >= 1.0 {
+        1.0
+    } else if x <= 0.0 {
+        0.0
+    } else {
+        // 2^(−10x) escrito como e^(−6,93x): a mesma curva.
+        (1.0 - (-6.931_472 * x).exp()) / (1.0 - 1.0 / 1024.0)
+    }
+}
+
+/// Sobe e desce em `[0, 1]`: 0 nas pontas, 1 no meio. Para "afundar e voltar".
+pub fn bump(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    4.0 * x * (1.0 - x)
+}
+
+pub fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+pub fn mix_color(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        mix(a[0], b[0], t),
+        mix(a[1], b[1], t),
+        mix(a[2], b[2], t),
+        mix(a[3], b[3], t),
+    ]
+}
+
+/// Um valor que persegue o alvo.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Follow {
+    value: f32,
+    live: bool,
+}
+
+impl Follow {
+    /// O valor a desenhar. Antes do primeiro passo, o próprio alvo.
+    pub fn get(&self, target: f32) -> f32 {
+        if self.live {
+            self.value
+        } else {
+            target
+        }
+    }
+
+    pub fn snap(&mut self, target: f32) {
+        self.value = target;
+        self.live = true;
+    }
+
+    /// Devolve se ainda está a caminho. O encaixe final é exato, para o
+    /// repouso desenhar exatamente o que desenharia sem movimento.
+    pub fn step(&mut self, target: f32, rate: f32, dt: f32, eps: f32) -> bool {
+        if !self.live {
+            self.snap(target);
+            return false;
+        }
+        self.value += (target - self.value) * (1.0 - (-rate * dt).exp());
+        if (target - self.value).abs() <= eps {
+            self.value = target;
+            return false;
+        }
+        true
+    }
+}
+
+/// Tempo desde um acontecimento, até uma duração.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Clock {
+    t: f32,
+    live: bool,
+}
+
+impl Clock {
+    pub fn restart(&mut self) {
+        self.t = 0.0;
+        self.live = true;
+    }
+
+    pub fn finish(&mut self) {
+        self.live = false;
+    }
+
+    pub fn running(&self) -> bool {
+        self.live
+    }
+
+    fn step(&mut self, dt: f32, total: f32) -> bool {
+        if !self.live {
+            return false;
+        }
+        self.t += dt;
+        if self.t >= total {
+            self.live = false;
+        }
+        self.live
+    }
+
+    /// Progresso com curva de um bloco que começa `delay` depois e dura
+    /// `duration`. Parado, 1: o estado final.
+    pub fn ease(&self, delay: f32, duration: f32) -> f32 {
+        out_expo(self.linear(delay, duration))
+    }
+
+    pub fn linear(&self, delay: f32, duration: f32) -> f32 {
+        if !self.live {
+            return 1.0;
+        }
+        ((self.t - delay) / duration).clamp(0.0, 1.0)
+    }
+}
+
+const SECTIONS: usize = SettingsSection::ALL.len();
+const PAGES: usize = crate::system_panel::Page::ALL.len();
+
+/// Todos os canais da interface, num lugar só.
+#[derive(Clone, Debug, Default)]
+pub struct Motion {
+    /// Sem movimento: preferência do Windows ("Mostrar animações") ou bancada.
+    pub reduced: bool,
+    /// O último `step` ainda estava a caminho.
+    pub active: bool,
+
+    seen_screen: Option<Screen>,
+    seen_keyboard: bool,
+    pub screen_in: Clock,
+    pub keyboard_in: Clock,
+    pub press: Clock,
+
+    /* configurações */
+    pub section: Follow,
+    pub action: Follow,
+    /// 0 com o foco nas categorias, 1 nas opções.
+    pub column: Follow,
+    pub rail: [Follow; SECTIONS],
+    pub rows: [Follow; 4],
+    pub switches: [Follow; 4],
+    pub section_in: Clock,
+    /// De qual categoria o conteúdo está saindo, e em que sentido.
+    pub section_from: usize,
+    pub section_dir: f32,
+    seen_section: usize,
+
+    /* configurações do console */
+    pub tab: Follow,
+    pub tabs: [Follow; PAGES],
+    pub sys_row: Follow,
+    pub sys_scroll: Follow,
+    pub page_in: Clock,
+    seen_page: usize,
+
+    /* home e menu rápido */
+    pub console_in: Clock,
+    seen_console: Option<crate::console_model::Page>,
+    pub home_row: Follow,
+    pub nav: Follow,
+    nav_target: f32,
+    pub shelf: [Follow; 6],
+    pub hero: Follow,
+    pub list: Follow,
+    pub list_scroll: Follow,
+
+    /* biblioteca */
+    pub scroll: Follow,
+    pub card_focus: Clock,
+    pub card_from: usize,
+    seen_selected: usize,
+    seen_filter: (u8, usize, usize),
+
+    /* teclado */
+    pub key_x: Follow,
+    pub key_y: Follow,
+}
+
+impl Motion {
+    /// Um toque de confirmação: o elemento em foco afunda e volta.
+    pub fn press(&mut self) {
+        if !self.reduced {
+            self.press.restart();
+        }
+    }
+}
+
+/// `SPI_GETCLIENTAREAANIMATION`: a pessoa desligou animações no Windows.
+pub fn system_prefers_reduced() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut enabled = windows::Win32::Foundation::BOOL(1);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && !enabled.as_bool()
+    }
+}
+
+/// Um quadro de movimento. Lê o estado já atualizado pela entrada deste
+/// quadro e avança os canais da tela visível. Devolve se há outro quadro a
+/// desenhar por causa do movimento.
+pub fn step(ui: &mut UiState, dt: f32) -> bool {
+    let dt = dt.clamp(0.0, MAX_DT);
+
+    /* Os alvos são lidos antes de qualquer empréstimo mutável do movimento. */
+    let screen = ui.screen;
+    let keyboard = ui.keyboard.as_ref().map(|k| (k.row as f32, k.col as f32));
+    let section = ui.settings_section.min(SECTIONS - 1);
+    let action = ui.settings_action as f32;
+    let column = if ui.settings_focus == crate::settings_screen::Focus::Actions {
+        1.0
+    } else {
+        0.0
+    };
+    let action_count = SettingsSection::ALL[section].actions();
+    let mut switch_targets = [0.0f32; 4];
+    for (i, slot) in switch_targets.iter_mut().enumerate().take(action_count) {
+        *slot = crate::settings_screen::switch_state(ui, section, i);
+    }
+    let page = crate::system_panel::Page::ALL
+        .iter()
+        .position(|p| *p == ui.system.page)
+        .unwrap_or(0);
+    let sys_selected = ui.system.selected as f32;
+    let sys_start = ui.system.selected.saturating_sub(5) as f32;
+    let console_page = ui.console.page;
+    let console_row = ui.console.row;
+    let console_selected = ui.console.selected;
+    let confirm_yes = ui.console.confirm_yes;
+    let home_count = ui.home_count;
+    let scroll = ui.scroll;
+    let selected = ui.selected;
+    let grid_focus = ui.focus == Focus::Grid;
+    let filter = (ui.mode as u8, ui.source_filter, ui.query.len());
+
+    let m = &mut ui.motion;
+    if m.reduced {
+        *m = Motion {
+            reduced: true,
+            ..Motion::default()
+        };
+        return false;
+    }
+
+    let mut moving = false;
+
+    /* ---------------- tela e teclado ---------------- */
+    let entered = m.seen_screen != Some(screen);
+    if entered {
+        // A primeira tela da sessão já está lá; não entra de lugar nenhum.
+        if m.seen_screen.is_some() {
+            m.screen_in.restart();
+        }
+        m.seen_screen = Some(screen);
+    }
+    moving |= m.screen_in.step(dt, SCREEN_IN);
+    let typing = keyboard.is_some();
+    if typing != m.seen_keyboard {
+        if typing {
+            m.keyboard_in.restart();
+        } else {
+            m.keyboard_in.finish();
+        }
+        m.seen_keyboard = typing;
+    }
+    moving |= m.keyboard_in.step(dt, KEYBOARD_IN);
+    if let Some((row, col)) = keyboard {
+        if m.keyboard_in.running() && m.keyboard_in.linear(0.0, 1.0) == 0.0 {
+            m.key_x.snap(col);
+            m.key_y.snap(row);
+        }
+        moving |= m.key_x.step(col, FOCUS_RATE * 1.3, dt, 0.002);
+        moving |= m.key_y.step(row, FOCUS_RATE * 1.3, dt, 0.002);
+    }
+    moving |= m.press.step(dt, PRESS);
+
+    match screen {
+        Screen::Settings => {
+            if entered {
+                m.section.snap(section as f32);
+                m.action.snap(action);
+                m.column.snap(column);
+                for (i, rail) in m.rail.iter_mut().enumerate() {
+                    rail.snap(if i == section { 1.0 } else { 0.0 });
+                }
+                for (i, row) in m.rows.iter_mut().enumerate() {
+                    row.snap(if column > 0.5 && i as f32 == action { 1.0 } else { 0.0 });
+                }
+                for (i, s) in m.switches.iter_mut().enumerate() {
+                    s.snap(switch_targets[i]);
+                }
+                m.seen_section = section;
+                m.section_from = section;
+                m.section_in.finish();
+            }
+            if section != m.seen_section {
+                m.section_from = m.seen_section;
+                m.section_dir = if section > m.seen_section { 1.0 } else { -1.0 };
+                // LB/RB dão a volta: do último para o primeiro ainda é "para baixo".
+                if m.seen_section == SECTIONS - 1 && section == 0 {
+                    m.section_dir = 1.0;
+                } else if m.seen_section == 0 && section == SECTIONS - 1 {
+                    m.section_dir = -1.0;
+                }
+                m.seen_section = section;
+                m.section_in.restart();
+                // O conteúdo novo nasce no estado dele, não no da categoria anterior.
+                for (i, s) in m.switches.iter_mut().enumerate() {
+                    s.snap(switch_targets[i]);
+                }
+                m.action.snap(action);
+            }
+            let total = SECTION_IN + STAGGER * (action_count as f32 + 2.0);
+            moving |= m.section_in.step(dt, total);
+            moving |= m.section.step(section as f32, FOCUS_RATE, dt, 0.002);
+            moving |= m.action.step(action, FOCUS_RATE, dt, 0.002);
+            moving |= m.column.step(column, EMPHASIS_RATE, dt, 0.004);
+            for (i, rail) in m.rail.iter_mut().enumerate() {
+                let t = if i == section { 1.0 } else { 0.0 };
+                moving |= rail.step(t, EMPHASIS_RATE, dt, 0.004);
+            }
+            for (i, row) in m.rows.iter_mut().enumerate() {
+                let t = if column > 0.5 && i as f32 == action { 1.0 } else { 0.0 };
+                moving |= row.step(t, EMPHASIS_RATE, dt, 0.004);
+            }
+            for (i, s) in m.switches.iter_mut().enumerate() {
+                moving |= s.step(switch_targets[i], SWITCH_RATE, dt, 0.003);
+            }
+        }
+        Screen::SystemPanel => {
+            if entered || page != m.seen_page {
+                if !entered {
+                    m.page_in.restart();
+                }
+                m.seen_page = page;
+                m.sys_row.snap(sys_selected);
+                m.sys_scroll.snap(sys_start);
+            }
+            if entered {
+                m.tab.snap(page as f32);
+                for (i, tab) in m.tabs.iter_mut().enumerate() {
+                    tab.snap(if i == page { 1.0 } else { 0.0 });
+                }
+            }
+            moving |= m.page_in.step(dt, SECTION_IN + STAGGER * 7.0);
+            moving |= m.tab.step(page as f32, FOCUS_RATE, dt, 0.002);
+            for (i, tab) in m.tabs.iter_mut().enumerate() {
+                let t = if i == page { 1.0 } else { 0.0 };
+                moving |= tab.step(t, EMPHASIS_RATE, dt, 0.004);
+            }
+            moving |= m.sys_row.step(sys_selected, FOCUS_RATE, dt, 0.002);
+            moving |= m.sys_scroll.step(sys_start, SCROLL_RATE, dt, 0.002);
+        }
+        Screen::Console => {
+            use crate::console_model::Page;
+            let list_target = match console_page {
+                Page::Confirm(_) => {
+                    if confirm_yes {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                _ => console_selected as f32,
+            };
+            let list_start = match console_page {
+                Page::Quick => console_selected.saturating_sub(6) as f32,
+                _ => 0.0,
+            };
+            if console_row == 0 && console_page == Page::Home {
+                m.nav_target = console_selected as f32;
+            }
+            let page_changed = m.seen_console != Some(console_page);
+            if entered || page_changed {
+                if page_changed && !entered && m.seen_console.is_some() {
+                    m.console_in.restart();
+                }
+                m.seen_console = Some(console_page);
+                m.list.snap(list_target);
+                m.list_scroll.snap(list_start);
+                m.home_row.snap(console_row as f32);
+                m.nav.snap(m.nav_target);
+                m.hero.snap(if console_row == 1 { 1.0 } else { 0.0 });
+                for (i, card) in m.shelf.iter_mut().enumerate() {
+                    card.snap(if console_row == 2 && i == console_selected { 1.0 } else { 0.0 });
+                }
+            }
+            moving |= m.console_in.step(dt, SCREEN_IN + STAGGER * 6.0);
+            moving |= m.list.step(list_target, FOCUS_RATE, dt, 0.002);
+            moving |= m.list_scroll.step(list_start, SCROLL_RATE, dt, 0.002);
+            moving |= m.home_row.step(console_row as f32, FOCUS_RATE, dt, 0.002);
+            let nav_target = m.nav_target;
+            moving |= m.nav.step(nav_target, FOCUS_RATE, dt, 0.002);
+            moving |= m
+                .hero
+                .step(if console_row == 1 { 1.0 } else { 0.0 }, EMPHASIS_RATE, dt, 0.004);
+            for (i, card) in m.shelf.iter_mut().enumerate() {
+                let t = if console_row == 2 && i == console_selected && i < home_count {
+                    1.0
+                } else {
+                    0.0
+                };
+                moving |= card.step(t, EMPHASIS_RATE, dt, 0.004);
+            }
+        }
+        Screen::Library => {
+            if entered || filter != m.seen_filter {
+                // Conteúdo novo não rola: ele aparece no lugar.
+                m.scroll.snap(scroll);
+                m.seen_filter = filter;
+                m.seen_selected = selected;
+                m.card_from = selected;
+                m.card_focus.finish();
+            }
+            if selected != m.seen_selected {
+                m.card_from = m.seen_selected;
+                m.seen_selected = selected;
+                if grid_focus {
+                    m.card_focus.restart();
+                }
+            }
+            moving |= m.card_focus.step(dt, CARD_FOCUS);
+            moving |= m.scroll.step(scroll, SCROLL_RATE, dt, 0.25);
+        }
+        _ => {}
+    }
+
+    m.active = moving;
+    moving
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settle(ui: &mut UiState, hz: f32) -> (usize, f32) {
+        let mut frames = 0;
+        let mut first = f32::NAN;
+        while step(ui, 1.0 / hz) {
+            if first.is_nan() {
+                first = ui.motion.section.get(0.0);
+            }
+            frames += 1;
+            assert!(frames < 10_000, "movimento sem fim: o laço nunca dormiria");
+        }
+        (frames, first)
+    }
+
+    #[test]
+    fn first_frame_is_the_biggest_step_and_motion_ends_exactly() {
+        let mut ui = UiState {
+            screen: Screen::Settings,
+            ..Default::default()
+        };
+        assert!(!step(&mut ui, MAX_DT), "a primeira tela não anima do nada");
+        ui.settings_section = 1;
+        assert!(step(&mut ui, 10.0), "um toque pede quadro");
+        // Acordar depois de 10 s conta como um quadro de 60 Hz: nem zero, nem tudo.
+        let after_wake = ui.motion.section.get(0.0);
+        assert!(after_wake > 0.40 && after_wake < 0.50, "{after_wake}");
+        let mut previous = after_wake;
+        let mut last_step = after_wake;
+        while step(&mut ui, MAX_DT) {
+            let now = ui.motion.section.get(0.0);
+            // O encaixe final (abaixo de 0,002 índice, ~0,3 px) é a única exceção.
+            assert!(now - previous <= last_step + 0.002, "ease-out: passos só diminuem");
+            last_step = now - previous;
+            previous = now;
+        }
+        assert_eq!(ui.motion.section.get(0.0), 1.0, "repouso é exato");
+        assert!(!ui.motion.active);
+    }
+
+    #[test]
+    fn settles_fast_at_any_refresh_rate() {
+        for hz in [60.0, 144.0, 360.0] {
+            let mut ui = UiState {
+                screen: Screen::Settings,
+                ..Default::default()
+            };
+            step(&mut ui, 0.0);
+            ui.settings_section = 4;
+            let (frames, _) = settle(&mut ui, hz);
+            let ms = frames as f32 * 1000.0 / hz;
+            assert!(ms < 320.0, "{hz} Hz levou {ms} ms");
+        }
+    }
+
+    #[test]
+    fn retargeting_mid_flight_never_jumps() {
+        let mut ui = UiState {
+            screen: Screen::Settings,
+            ..Default::default()
+        };
+        step(&mut ui, 0.0);
+        ui.settings_section = 3;
+        step(&mut ui, 1.0 / 144.0);
+        let before = ui.motion.section.get(0.0);
+        ui.settings_section = 0;
+        step(&mut ui, 1.0 / 144.0);
+        let after = ui.motion.section.get(0.0);
+        assert!((after - before).abs() < 0.6 && after < before);
+    }
+
+    #[test]
+    fn untouched_channels_draw_the_target_and_reduced_motion_never_wakes() {
+        let ui = UiState::default();
+        assert_eq!(ui.motion.section.get(7.0), 7.0);
+        assert_eq!(ui.motion.screen_in.ease(0.0, SCREEN_IN), 1.0);
+        let mut ui = UiState {
+            screen: Screen::Library,
+            ..Default::default()
+        };
+        ui.motion.reduced = true;
+        step(&mut ui, 0.0);
+        ui.screen = Screen::Settings;
+        ui.settings_section = 5;
+        ui.motion.press();
+        assert!(!step(&mut ui, MAX_DT));
+        assert_eq!(ui.motion.section.get(5.0), 5.0);
+    }
+
+    #[test]
+    fn idle_screen_requests_no_frames() {
+        for screen in [Screen::Settings, Screen::SystemPanel, Screen::Console, Screen::Library] {
+            let mut ui = UiState {
+                screen,
+                ..Default::default()
+            };
+            step(&mut ui, 0.0);
+            for _ in 0..3 {
+                assert!(!step(&mut ui, MAX_DT), "{screen:?} em repouso pediu quadro");
+            }
+        }
+    }
+
+    #[test]
+    fn screen_change_plays_entry_then_rests() {
+        let mut ui = UiState {
+            screen: Screen::Library,
+            ..Default::default()
+        };
+        step(&mut ui, 0.0);
+        ui.screen = Screen::Settings;
+        assert!(step(&mut ui, MAX_DT));
+        let p = ui.motion.screen_in.ease(0.0, SCREEN_IN);
+        assert!(p > 0.3 && p < 1.0, "{p}");
+        let (frames, _) = settle(&mut ui, 60.0);
+        assert!(frames as f32 / 60.0 <= SECTION_IN + SCREEN_IN);
+    }
+}

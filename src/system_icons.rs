@@ -25,7 +25,17 @@ pub const BACK: char = '\u{e72b}';
 pub const PLAY: char = '\u{e768}';
 pub const RESTORE: char = '\u{e777}';
 pub const WIFI: char = '\u{e701}';
+pub const SHOP: char = '\u{e719}';
+pub const HOME: char = '\u{e80f}';
+pub const MUTE: char = '\u{e74f}';
+pub const CLOSE: char = '\u{e711}';
+pub const CAMERA: char = '\u{e722}';
+pub const VIDEO: char = '\u{e714}';
+pub const STOP: char = '\u{e71a}';
+pub const SPEED: char = '\u{ec4a}';
+pub const SEARCH: char = '\u{e721}';
 pub const GLYPHS: &[char] = &[
     LINK, CLOUD, DOWNLOAD, VOLUME, GAME, APPS, ACCOUNT, SETTINGS, LIBRARY, ADD, REFRESH, PHONE,
-    KEY, FOLDER, MONITOR, POWER, CHEVRON, CHECK, BACK, PLAY, RESTORE, WIFI,
+    KEY, FOLDER, MONITOR, POWER, CHEVRON, CHECK, BACK, PLAY, RESTORE, WIFI, SHOP, HOME, MUTE,
+    CLOSE, CAMERA, VIDEO, STOP, SPEED, SEARCH,
 ];
