@@ -448,6 +448,88 @@ pub struct Entry {
     pub cover_url: String,
     /// O primeiro endereço de download. E o que o botao da ficha abre.
     pub uri: String,
+    /// Todas as opções deste jogo, de todas as fontes — como a lista de
+    /// "opções de download" do Hydra. A primeira é a de `uri`.
+    pub options: Vec<DownloadOption>,
+}
+
+/// Uma opção de download de um jogo do catálogo.
+#[derive(Clone, Debug, Default)]
+pub struct DownloadOption {
+    pub source_name: String,
+    /// O nome do repack como a fonte publica ("Hollow Knight v1.5.78 [DODI]").
+    pub title: String,
+    pub file_size: String,
+    pub upload_date: String,
+    pub uri: String,
+}
+
+/// O melhor endereço de um repack, não o primeiro: a FitGirl publica a página
+/// de paste ANTES do magnético, e pegar o primeiro mandava a pessoa ao
+/// navegador com um torrent ali do lado. Ordem: torrent (sem conta), nativo,
+/// direto, só com Real-Debrid, e por último o que só abre no navegador.
+pub fn best_uri(uris: &[String]) -> Option<String> {
+    use crate::queue::Route;
+    let rank = |uri: &String| match crate::queue::route_of(uri) {
+        Route::Torrent => 0,
+        Route::Native => 1,
+        Route::Direct => 2,
+        Route::DebridOnly => 3,
+        Route::Unsupported => 4,
+    };
+    uris.iter().filter(|u| supported_uri(u)).min_by_key(|u| rank(u)).cloned()
+}
+
+/// Agrupa os títulos das fontes por jogo, como o Hydra: o mesmo jogo em
+/// várias fontes (ou várias vezes na mesma) vira UM cartão com várias opções.
+/// A chave é o identificador da Steam quando o nome casa; sem casamento, o
+/// nome limpo (sem versão, edição e etiqueta de repack).
+pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) -> Vec<Entry> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
+    for source in sources {
+        for download in source.usable() {
+            let Some(uri) = best_uri(&download.uris) else { continue };
+            let appid = steam.and_then(|index| index.find(&download.title));
+            let cleaned = crate::steam::strip_repack_noise(&download.title);
+            let cleaned = cleaned.trim();
+            let key = match appid {
+                Some(id) => format!("steam:{id}"),
+                None => format!("nome:{}", crate::steam::normalize(cleaned)),
+            };
+            let option = DownloadOption {
+                source_name: source.name.clone(),
+                title: download.title.clone(),
+                file_size: download.file_size.clone().unwrap_or_default(),
+                upload_date: download.upload_date.clone().unwrap_or_default(),
+                uri: uri.clone(),
+            };
+            match groups.get_mut(&key) {
+                Some(entry) => entry.options.push(option),
+                None => {
+                    let title = appid
+                        .and_then(|id| steam.and_then(|index| index.name(id)))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| if cleaned.is_empty() { download.title.clone() } else { cleaned.to_string() });
+                    groups.insert(
+                        key.clone(),
+                        Entry {
+                            title,
+                            source_name: source.name.clone(),
+                            file_size: option.file_size.clone(),
+                            cover_url: appid.map(crate::steam::cover_url).unwrap_or_default(),
+                            uri,
+                            options: vec![option],
+                        },
+                    );
+                    order.push(key);
+                }
+            }
+        }
+    }
+    let mut titles: Vec<Entry> = order.into_iter().filter_map(|k| groups.remove(&k)).collect();
+    titles.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    titles
 }
 
 /// O que se sabe de uma fonte entre uma abertura e outra.
@@ -914,31 +996,10 @@ fn publish_cached(
 
     let sources = catalogue.all_cached();
 
-    let mut titles: Vec<Entry> = Vec::new();
-    for source in &sources {
-        for download in source.usable() {
-            // A arte vem do catálogo da Steam, casada pelo nome. Sem
-            // casamento, o cartão desenha o degradê derivado do título.
-            let cover_url = steam
-                .and_then(|index| index.find(&download.title))
-                .map(crate::steam::cover_url)
-                .unwrap_or_default();
-
-            titles.push(Entry {
-                title: download.title.clone(),
-                source_name: source.name.clone(),
-                file_size: download.file_size.clone().unwrap_or_default(),
-                cover_url,
-                uri: download.uris.iter().find(|u|supported_uri(u)).cloned().unwrap_or_default(),
-            });
-        }
-    }
-
-    /* O mesmo jogo aparece em várias fontes, e às vezes várias vezes na mesma.
-     * Sem isto a grade viraria uma lista de repetições. A primeira ocorrência
-     * vence, que é a da fonte que a pessoa cadastrou primeiro. */
-    titles.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-    titles.dedup_by(|a, b| a.title.eq_ignore_ascii_case(&b.title));
+    /* UM CARTÃO POR JOGO, com as opções de todas as fontes dentro — o mesmo
+     * jogo aparece em várias fontes e às vezes várias vezes na mesma. A arte
+     * vem do catálogo da Steam, casada pelo nome; sem casamento, degradê. */
+    let titles = group_by_game(&sources, steam);
 
     let total = titles.len();
     shared.publish(move |s| {
@@ -1078,16 +1139,24 @@ async fn ensure_steam(
         s.status = "baixando o catalogo da Steam".into();
     });
 
+    // O primeiro endereço que responder com uma lista que interpreta, vence.
     let downloaded = async {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
+            .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
             .build()
             .ok()?;
-        let response = client.get(crate::steam::APP_LIST_URL).send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
+        for url in crate::steam::APP_LIST_URLS {
+            let Ok(response) = client.get(*url).send().await else { continue };
+            if !response.status().is_success() {
+                continue;
+            }
+            let Ok(bytes) = response.bytes().await else { continue };
+            if crate::steam::Index::parse(&bytes).is_ok_and(|i| !i.is_empty()) {
+                return Some(bytes.to_vec());
+            }
         }
-        Some(response.bytes().await.ok()?.to_vec())
+        None
     }
     .await;
 
@@ -1428,4 +1497,71 @@ fn sources_are_validated_before_saving_and_can_be_removed() {
     let list = std::fs::read_to_string(catalogue.list_path()).unwrap();
     assert_eq!(list, "# minhas fontes\nhttps://outra.example/x.json\n");
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// Com dados reais: quantos títulos das fontes casam com a Steam (capa e nome
+/// oficiais) e em quantos jogos eles se agrupam. `VITRINE_APPLIST` aponta
+/// para a lista da Steam; `VITRINE_SOURCE_AUDIT_DIR`, para os JSON das fontes.
+#[cfg(test)]
+#[test]
+#[ignore = "Lê a lista da Steam e fontes baixadas à parte"]
+fn real_catalogue_groups_by_game() {
+    let (Some(applist), Some(dir)) = (std::env::var_os("VITRINE_APPLIST"), std::env::var_os("VITRINE_SOURCE_AUDIT_DIR")) else { return };
+    let index = crate::steam::Index::parse(&std::fs::read(applist).unwrap()).unwrap();
+    let mut sources = Vec::new();
+    for name in ["65.json", "07.json", "22.json", "45.json"] {
+        sources.push(Source::parse(&std::fs::read(std::path::Path::new(&dir).join(name)).unwrap()).unwrap());
+    }
+    let repacks: usize = sources.iter().map(|s| s.usable().count()).sum();
+    let matched = sources.iter().flat_map(|s| s.usable()).filter(|d| index.find(&d.title).is_some()).count();
+    let games = group_by_game(&sources, Some(&index));
+    let with_cover = games.iter().filter(|g| !g.cover_url.is_empty()).count();
+    let multi = games.iter().filter(|g| g.options.len() > 1).count();
+    println!("indice steam: {} nomes", index.len());
+    println!("repacks: {repacks}; casados com a Steam: {matched} ({:.1}%)", matched as f32 * 100.0 / repacks as f32);
+    println!("jogos depois de agrupar: {}; com capa: {with_cover} ({:.1}%); com mais de uma opcao: {multi}", games.len(), with_cover as f32 * 100.0 / games.len() as f32);
+    for g in games.iter().filter(|g| g.options.len() > 2).take(5) {
+        println!("  {} -> {} opcoes: {}", g.title, g.options.len(), g.options.iter().map(|o| o.source_name.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    for g in games.iter().filter(|g| g.cover_url.is_empty()).take(8) {
+        println!("  sem casamento: {}", g.options[0].title);
+    }
+}
+
+/// Um jogo, várias fontes: vira UM cartão com o nome e a capa da Steam e uma
+/// opção por repack, na ordem das fontes. Sem casamento, o nome limpo agrupa.
+#[cfg(test)]
+#[test]
+fn same_game_from_many_sources_becomes_one_card_with_options() {
+    let index = crate::steam::Index::parse(br#"[{"appid":367520,"name":"Hollow Knight"}]"#).unwrap();
+    let a = Source::parse(br#"{"name":"FitGirl","downloads":[
+        {"title":"Hollow Knight v1.5.78 [FitGirl Repack]","uris":["magnet:?xt=urn:btih:0123456789012345678901234567890123456789"],"fileSize":"1.1 GB","uploadDate":"2024-01-02T00:00:00Z"},
+        {"title":"Jogo Indie Sem Steam v2.0","uris":["https://pixeldrain.com/u/abc123"]}]}"#).unwrap();
+    let b = Source::parse(br#"{"name":"SteamRIP","downloads":[
+        {"title":"Hollow Knight Free Download (Build 9999)","uris":["https://gofile.io/d/x"],"fileSize":"2 GB"},
+        {"title":"Jogo Indie Sem Steam - Free Download","uris":["magnet:?xt=urn:btih:9876543210987654321098765432109876543210"]}]}"#).unwrap();
+    let games = group_by_game(&[a, b], Some(&index));
+    assert_eq!(games.len(), 2, "{:?}", games.iter().map(|g| &g.title).collect::<Vec<_>>());
+    let hk = games.iter().find(|g| g.title == "Hollow Knight").unwrap();
+    assert_eq!(hk.cover_url, crate::steam::cover_url(367520));
+    assert_eq!(hk.options.iter().map(|o| o.source_name.as_str()).collect::<Vec<_>>(), ["FitGirl", "SteamRIP"]);
+    assert_eq!(hk.options[0].upload_date, "2024-01-02T00:00:00Z");
+    assert_eq!(hk.uri, hk.options[0].uri);
+    let indie = games.iter().find(|g| g.title == "Jogo Indie Sem Steam").unwrap();
+    assert!(indie.cover_url.is_empty());
+    assert_eq!(indie.options.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn best_link_wins_over_first_link() {
+    let uris = vec![
+        "https://paste.fitgirl-repacks.site/?abc".to_string(),
+        "https://1fichier.com/?x".to_string(),
+        "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".to_string(),
+    ];
+    assert!(best_uri(&uris).unwrap().starts_with("magnet:"));
+    let hosters = vec!["https://gofile.io/d/x".to_string(), "https://pixeldrain.com/u/abc123".to_string()];
+    assert_eq!(best_uri(&hosters).as_deref(), Some("https://pixeldrain.com/u/abc123"));
+    assert_eq!(best_uri(&["ftp://x".to_string()]), None);
 }

@@ -126,3 +126,55 @@ fatias. A criação da textura falhava com "parâmetro incorreto" e **o app
 fechava**. Isso aconteceu também na v1.9.0, conferido com o executável
 publicado. Agora o vetor para em 2048 fatias e as capas além disso desenham o
 degradê.
+
+## Catálogo como o Hydra: um jogo, várias opções
+
+Antes, cada repack virava um cartão, com o nome cru da fonte ("#BLUD Free
+Download", "#BLUD Build 16031108 + …"). Agora o catálogo agrupa por jogo:
+
+- A chave é o identificador da Steam, casado pelo nome limpo. O limpador tira
+  versão, build, "Free Download", etiquetas e grupos ("-TENOKE", "-GOG"…).
+  Sem casamento, o nome limpo agrupa sozinho.
+- O cartão leva o nome e a capa oficiais da Steam.
+- A ficha lista as **opções de download** de todas as fontes: fonte, nome do
+  repack, tamanho, data e por onde vai baixar (torrent sem conta, direto, só
+  com Real-Debrid ou navegador). Cima/baixo escolhe; Baixar usa a escolhida.
+- Cada opção usa o **melhor** link do repack, não o primeiro. A FitGirl
+  publica a página de paste antes do magnet.
+
+Medido com quatro fontes reais (FitGirl, SteamGG, Shisuy, SteamRIP): 43.647
+repacks viram **22.154 jogos**. 80,5% dos repacks casam com a Steam, 72% dos
+jogos ficam com capa oficial, e 8.764 jogos têm mais de uma opção.
+
+**A lista da Steam mudou.** A Valve removeu `ISteamApps/GetAppList/v2`, que
+agora responde 404. Era de lá que vinham nome e capa, e por isso as capas do
+catálogo estavam quebradas. O índice agora tenta o endereço antigo e depois o
+espelho público `jsnli/steamappidlist`, que é regenerado todo dia.
+
+## Downloads conferidos de verdade
+
+Os testes ao vivo passam pela fila real, a partir de uma fonte no formato do
+Hydra, **sem conta Real-Debrid**. O conteúdo é legal: domínio público no
+archive.org e a imagem do Debian.
+
+| Rota | Resultado |
+|---|---|
+| Link direto (archive.org) | pronto em 10 s, tamanho conferido, marcador escrito |
+| `.torrent` (archive.org, 35 arquivos, 9,4 MB) | pronto em 220 s pelo motor nativo |
+| Magnet (Debian 13.7 netinst) | metadados em ~4 s, 40,9 MB de 756 MB em 8 s |
+
+Nenhum jogo das fontes foi baixado nesses testes.
+
+**Corrigido no caminho:** sem conta Real-Debrid, o botão Baixar entregava o
+magnet ao Windows e não fazia nada sem um cliente de torrent instalado, embora
+o motor nativo existisse desde a 1.8.2. Agora tudo passa pela fila, que
+escolhe o caminho.
+
+Também corrigido: a normalização de nomes cortava texto no meio de um
+caractere acentuado antes de " edition", e o programa cairia assim que o
+índice da Steam voltasse a carregar (`panic = "abort"`).
+
+```
+cargo test --release --bin vitrine fonte_real_baixa -- --ignored --nocapture
+cargo test --release --bin vitrine magnet_real_obtem -- --ignored --nocapture
+```

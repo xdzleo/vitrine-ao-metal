@@ -30,10 +30,14 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-/// A lista de aplicativos da Steam, como a API dela devolve.
+/// A lista de aplicativos da Steam. Dois formatos: o da API antiga
+/// (`{"applist":{"apps":[...]}}`) e o do espelho comunitário, uma lista simples
+/// (`[{"appid":..,"name":..}]`).
 #[derive(Deserialize)]
-struct AppList {
-    applist: Apps,
+#[serde(untagged)]
+enum AppList {
+    Wrapped { applist: Apps },
+    Plain(Vec<App>),
 }
 
 #[derive(Deserialize)]
@@ -47,8 +51,17 @@ struct App {
     name: String,
 }
 
-/// O endereço público da lista inteira. São alguns megabytes e muda devagar.
-pub const APP_LIST_URL: &str = "https://api.steampowered.com/ISteamApps/GetAppList/v2/";
+/// De onde vem a lista inteira, na ordem em que se tenta.
+///
+/// A Valve REMOVEU `ISteamApps/GetAppList/v2` (responde 404); o substituto
+/// oficial, `IStoreService/GetAppList`, exige chave de API. O espelho público
+/// `jsnli/steamappidlist` é regenerado todo dia a partir da lista oficial
+/// (conferido em 20/10/2026: atualizado no mesmo dia, 19,7 MB). O endereço
+/// antigo continua primeiro, caso a Valve o devolva.
+pub const APP_LIST_URLS: &[&str] = &[
+    "https://api.steampowered.com/ISteamApps/GetAppList/v2/",
+    "https://raw.githubusercontent.com/jsnli/steamappidlist/master/data/games_appid.json",
+];
 
 /// A arte de capa em retrato, 600x900 — exatamente a proporção do cartão.
 ///
@@ -108,10 +121,13 @@ pub fn normalize(name: &str) -> String {
         }
     }
     // "1998 Edition", "2016 Edition" — ano seguido de edição.
+    /* POR CARACTERE, NÃO POR BYTE: um nome com acento antes de " edition"
+     * ("Pokémon … Edition", "Über … Edition") cortava um `ü` ao meio e o
+     * programa caía — com `panic = "abort"`, o app inteiro. Os quatro últimos
+     * caracteres só podem ser um ano se forem dígitos ASCII, que têm um byte. */
     while let Some(at) = out.find(" edition") {
         let before = out[..at].trim_end();
-        let is_year = before.len() >= 4
-            && before[before.len() - 4..].chars().all(|c| c.is_ascii_digit());
+        let is_year = before.chars().rev().take(4).filter(|c| c.is_ascii_digit()).count() == 4;
         if !is_year {
             break;
         }
@@ -161,11 +177,19 @@ fn fold(ch: char) -> char {
 /// nome de quem empacotou. Nada disso existe no nome da Steam, e tudo isso
 /// impede o casamento. O corte é no primeiro marcador reconhecido.
 pub fn strip_repack_noise(title: &str) -> String {
-    let lower = title.to_lowercase();
+    /* MINÚSCULAS ASCII, NÃO UNICODE: o corte é feito no texto original pelo
+     * índice achado na cópia, e só a versão ASCII garante que os dois têm os
+     * mesmos bytes nas mesmas posições. Com `to_lowercase`, uma letra que muda
+     * de tamanho ao virar minúscula deslocava o corte para o meio de um
+     * caractere — e o programa caía. */
+    let lower = title.to_ascii_lowercase();
 
-    const MARKERS: [&str; 14] = [
-        " v1.", " v2.", " v3.", " v4.", " v5.", " build ", " repack", " multi",
-        " + ", " incl ", " [", " (", " update ", " dlc",
+    /* O que as fontes penduram depois do nome: versão, build, etiqueta de
+     * repack, DLCs, e o "Free Download" das fontes de sites de download. */
+    const MARKERS: [&str; 18] = [
+        " build ", " build-", " repack", " multi", " + ", " incl ", " [", " (",
+        " update ", " dlc", " free download", " – ", " — ", " - ", " early access",
+        " portable", " pre-installed", " preinstalled",
     ];
 
     let mut cut = title.len();
@@ -174,22 +198,54 @@ pub fn strip_repack_noise(title: &str) -> String {
             cut = cut.min(at);
         }
     }
+    // " v" seguido de dígito: "v1.5.78", "v612342", "v2.0.1".
+    let bytes = lower.as_bytes();
+    for at in 0..bytes.len().saturating_sub(2) {
+        if bytes[at] == b' ' && bytes[at + 1] == b'v' && bytes[at + 2].is_ascii_digit() {
+            cut = cut.min(at);
+            break;
+        }
+    }
 
-    title[..cut].trim().to_string()
+    let mut name = title[..cut]
+        .trim()
+        .trim_end_matches(['-', '–', '—', ':', ',', '.'])
+        .trim();
+    /* O grupo grudado no fim com hífen, sem espaço: "1000xRESIST-GOG",
+     * "Hades-TiNYiSO". Só grupos conhecidos: "Spider-Man" fica inteiro. */
+    const GROUPS: [&str; 20] = [
+        "gog", "tinyiso", "tenoke", "rune", "flt", "codex", "skidrow", "plaza", "doge",
+        "empress", "razor1911", "darksiders", "elamigos", "p2p", "reloaded", "cpy",
+        "hoodlum", "goldberg", "fitgirl", "dodi",
+    ];
+    if let Some((head, tail)) = name.rsplit_once('-') {
+        if GROUPS.iter().any(|g| tail.trim().eq_ignore_ascii_case(g)) && !head.trim().is_empty() {
+            name = head.trim();
+        }
+    }
+    name.to_string()
 }
 
 /// O índice de nome normalizado para identificador da Steam.
 pub struct Index {
     by_name: HashMap<String, u32>,
+    /// O nome oficial de cada identificador escolhido, para o cartão do
+    /// catálogo dizer "Hollow Knight" e não o nome cru do repack.
+    names: HashMap<u32, String>,
 }
 
 impl Index {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let list: AppList =
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let apps = match list {
+            AppList::Wrapped { applist } => applist.apps,
+            AppList::Plain(apps) => apps,
+        };
 
-        let mut by_name = HashMap::with_capacity(list.applist.apps.len());
-        for app in list.applist.apps {
+        let mut by_name = HashMap::with_capacity(apps.len());
+        let mut names = HashMap::new();
+        for app in apps {
             let key = normalize(&app.name);
             if key.is_empty() {
                 continue;
@@ -203,9 +259,18 @@ impl Index {
                 .entry(key)
                 .and_modify(|existing: &mut u32| *existing = (*existing).min(app.appid))
                 .or_insert(app.appid);
+            names.entry(app.appid).or_insert(app.name);
         }
+        // Só os nomes dos identificadores que venceram ficam: o resto é memória à toa.
+        let winners: std::collections::HashSet<u32> = by_name.values().copied().collect();
+        names.retain(|id, _| winners.contains(id));
 
-        Ok(Self { by_name })
+        Ok(Self { by_name, names })
+    }
+
+    /// O nome oficial na Steam de um identificador casado.
+    pub fn name(&self, appid: u32) -> Option<&str> {
+        self.names.get(&appid).map(String::as_str)
     }
 
     pub fn len(&self) -> usize {
@@ -269,6 +334,15 @@ mod tests {
         );
         // Titulo limpo passa inteiro.
         assert_eq!(strip_repack_noise("Hollow Knight"), "Hollow Knight");
+        // O que as fontes reais penduram (SteamRIP, SteamGG, Shisuy, FitGirl).
+        assert_eq!(strip_repack_noise("$1 Ride Free Download (Build 1248738)"), "$1 Ride");
+        assert_eq!(strip_repack_noise("#BLUD   Build 16031108 + Claws for Alarm DLC"), "#BLUD");
+        assert_eq!(strip_repack_noise("1000 Deaths (Thousand Deaths) – v1.0.5.20250809"), "1000 Deaths");
+        assert_eq!(strip_repack_noise("Aarklash Legacy v612342"), "Aarklash Legacy");
+        assert_eq!(strip_repack_noise("100 Wars- Free Download (TENOKE)"), "100 Wars");
+        assert_eq!(strip_repack_noise("1000xRESIST-TiNYiSO Free Download"), "1000xRESIST");
+        assert_eq!(strip_repack_noise("Marvel's Spider-Man Remastered"), "Marvel's Spider-Man Remastered");
+        assert_eq!(strip_repack_noise("Çağrı – v1.0"), "Çağrı", "acento não desloca o corte");
     }
 
     #[test]
@@ -286,6 +360,26 @@ mod tests {
             Some(1091500)
         );
         assert_eq!(index.find("Um Jogo Que Nao Existe"), None);
+    }
+
+    /// Nome com acento antes de " edition" derrubava o programa (corte de
+    /// texto no meio de um caractere). A lista real da Steam tem vários.
+    #[test]
+    fn acento_antes_de_edition_nao_derruba() {
+        assert_eq!(normalize("Mädchen Für Alles Edition"), normalize("Mädchen Für Alles Edition"));
+        assert_eq!(normalize("Pokémon Über 2016 Edition"), normalize("Pokémon Über"));
+        let _ = Index::parse(r#"[{"appid":1,"name":"Brütal Legend Ünique Edition"}]"#.as_bytes()).unwrap();
+    }
+
+    /// O formato do espelho comunitário (lista simples, com campos a mais),
+    /// que substitui o endpoint que a Valve removeu.
+    #[test]
+    fn le_a_lista_simples_do_espelho() {
+        let json = br#"[{"appid":367520,"name":"Hollow Knight","last_modified":1,"price_change_number":2},
+            {"appid":1245620,"name":"ELDEN RING","last_modified":3,"price_change_number":4}]"#;
+        let index = Index::parse(json).unwrap();
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.find("Hollow Knight v1.5.78 [DODI Repack]"), Some(367520));
     }
 
     #[test]

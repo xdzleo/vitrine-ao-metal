@@ -2627,4 +2627,123 @@ mod tests {
         );
         assert!(por_segundo < 1.0, "e com folga de mais de dez vezes");
     }
+
+    /// DOWNLOAD DE VERDADE, pela fila real, a partir de uma FONTE no formato do
+    /// Hydra interpretada pelo parser de produção. Conteúdo de domínio público
+    /// (Project Gutenberg no archive.org): o caminho é o mesmo de qualquer
+    /// título de fonte, só o conteúdo é legal de baixar num teste.
+    ///
+    /// Três rotas: link direto, `.torrent` e magnético (motor nativo, sem
+    /// conta). Confere que cada tarefa chega a `Pronta`, que o arquivo está no
+    /// disco com o tamanho publicado e que o marcador foi escrito.
+    #[test]
+    #[ignore = "Baixa ~10 MB de archive.org (domínio público); exige internet"]
+    fn fonte_real_baixa_pela_fila_direto_torrent_e_magnet() {
+        let fonte = br#"{"name":"Teste de dominio publico","downloads":[
+            {"title":"Under Sail (direto)","uris":["https://archive.org/download/undersail46694gut/pg46694.mobi"],"fileSize":"861 KB"},
+            {"title":"Under Sail (torrent)","uris":["https://archive.org/download/undersail46694gut/undersail46694gut_archive.torrent"],"fileSize":"9.4 MB"},
+            {"title":"Under Sail (magnet)","uris":["MAGNET"],"fileSize":"9.4 MB"}
+        ]}"#;
+        // O hash do info do `undersail46694gut_archive.torrent` (SHA-1, conferido
+        // em 20/10/2026). Os rastreadores são os do próprio archive.org.
+        let hash = "3cf78f1846521b8f809caf90185d993f07cb533a";
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{hash}&dn=undersail46694gut&tr=http%3A%2F%2Fbt1.archive.org%3A6969%2Fannounce&tr=http%3A%2F%2Fbt2.archive.org%3A6969%2Fannounce"
+        );
+        let texto = String::from_utf8_lossy(fonte).replace("MAGNET", &magnet);
+        let source = crate::sources::Source::parse(texto.as_bytes()).expect("fonte no formato do Hydra");
+        let titulos: Vec<_> = source.usable().cloned().collect();
+        assert_eq!(titulos.len(), 3);
+
+        for (n, item) in titulos.into_iter().enumerate() {
+            let uri = item.uris[0].clone();
+            println!("--- {} via {:?}", item.title, queue::route_of(&uri));
+            let raiz = temp(&format!("fonte-real-{n}"));
+            let servico = Service::start(raiz.clone());
+            servico.send(Command::Carregar);
+            servico.send(Command::Enfileirar { titulo: item.title.clone(), uri: uri.clone() });
+            let (mut visto, mut pronto, mut ultimo) = (0u64, None, String::new());
+            let comeco = std::time::Instant::now();
+            while comeco.elapsed().as_secs() < 600 {
+                if let Some(retrato) = servico.poll(&mut visto) {
+                    if let Some(linha) = retrato.linhas.first() {
+                        let agora = format!("{} {}", linha.rotulo, linha.tamanho);
+                        if agora != ultimo {
+                            println!("    {agora}");
+                            ultimo = agora;
+                        }
+                    }
+                    if let Some(p) = retrato.prontos.first() {
+                        pronto = Some(p.clone());
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            let pronto = pronto.unwrap_or_else(|| panic!("{} nunca ficou pronto; ultimo estado: {ultimo}", item.title));
+            assert_eq!(pronto.titulo, item.title, "o pronto e desta tarefa, nao de outra");
+            let pasta = PathBuf::from(&pronto.alvo);
+            let pasta = if pasta.is_dir() { pasta } else { pasta.parent().unwrap().to_path_buf() };
+            let mobi = walk(&pasta).into_iter().find(|p| p.file_name().is_some_and(|n| n == "pg46694.mobi"))
+                .unwrap_or_else(|| panic!("pg46694.mobi nao esta em {pasta:?}"));
+            assert_eq!(std::fs::metadata(&mobi).unwrap().len(), 882_059, "tamanho publicado pelo archive.org");
+            assert!(pasta.join("vitrine.jogo").exists() || pasta.parent().unwrap().join("vitrine.jogo").exists());
+            println!("    pronto em {:.1} s: {} ({})", comeco.elapsed().as_secs_f32(), mobi.display(), pronto.estado);
+            drop(servico);
+            let _ = std::fs::remove_dir_all(&raiz);
+        }
+
+        fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if p.is_dir() { out.extend(walk(&p)); } else { out.push(p); }
+            }
+            out
+        }
+    }
+
+    /// MAGNÉTICO DE VERDADE, pela fila, sem conta: um torrent legal e muito
+    /// semeado (a imagem netinst do Debian 13.7). Passa quando o motor nativo
+    /// obtém os metadados pelos pares e começa a receber bytes; então cancela,
+    /// sem baixar os 700 MB. (O teste com o archive.org não serve para magnet:
+    /// lá as sementes são HTTP e vêm só dentro do `.torrent`.)
+    #[test]
+    #[ignore = "Conecta ao enxame BitTorrent do Debian; exige internet"]
+    fn magnet_real_obtem_metadados_e_comeca_a_baixar() {
+        let magnet = "magnet:?xt=urn:btih:7acf8fb590b2060dd9c3146ef770169d593433b0&dn=debian-13.7.0-amd64-netinst.iso&tr=http%3A%2F%2Fbttracker.debian.org%3A6969%2Fannounce";
+        assert_eq!(queue::route_of(magnet), queue::Route::Torrent);
+        let raiz = temp("magnet-debian");
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Enfileirar { titulo: "Debian netinst (magnet)".into(), uri: magnet.into() });
+        let (mut visto, mut ultimo, mut recebendo) = (0u64, String::new(), None);
+        let comeco = std::time::Instant::now();
+        while comeco.elapsed().as_secs() < 300 && recebendo.is_none() {
+            if let Some(retrato) = servico.poll(&mut visto) {
+                if let Some(linha) = retrato.linhas.first() {
+                    let agora = format!("{} {} {}", linha.rotulo, linha.tamanho, linha.velocidade);
+                    if agora != ultimo {
+                        println!("    {:>5.1} s  {agora}", comeco.elapsed().as_secs_f32());
+                        ultimo = agora;
+                    }
+                    // "12,3 MB de 754,0 MB": o total já é o da ISO (não os 60 KB dos
+                    // metadados) e ao menos 1 MB dela chegou.
+                    let (feito, total) = linha.tamanho.split_once(" de ").unwrap_or(("", ""));
+                    let grande = |t: &str| t.ends_with("MB") || t.ends_with("GB");
+                    if linha.rotulo == "BAIXANDO" && grande(total.trim()) && grande(feito.trim()) && !feito.trim().starts_with("0,") {
+                        recebendo = Some(linha.id);
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let id = recebendo.unwrap_or_else(|| panic!("o magnet nao comecou a baixar em 5 min; ultimo estado: {ultimo}"));
+        println!("    metadados e bytes chegando em {:.1} s; cancelando", comeco.elapsed().as_secs_f32());
+        servico.send(Command::Cancelar(id));
+        servico.send(Command::Cancelar(id));
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
 }
