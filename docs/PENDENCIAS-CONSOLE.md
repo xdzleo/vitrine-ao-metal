@@ -230,3 +230,93 @@ A queda com ReLimiter é intermitente: na rodada exclusiva ele registrou
 "STALL" na transição e o jogo sobreviveu. Ao retomar o Lies of P, há 33–45 ms
 sem janela ativa enquanto a thread do jogo aceita o foco; a dashboard continua
 desenhada durante esse tempo. Nos dois modos a área de trabalho não apareceu.
+
+## Tela do console (Configurações → Tela) — 21/10/2026
+
+Nova categoria **Tela** (a décima, no fim do trilho, para não deslocar os
+índices usados por roteiros). Lista os monitores ligados com nome, resolução,
+frequência e qual é a principal do Windows; um alternador **Jogos sempre nesta
+tela** (ligado por padrão).
+
+- **Escolher um monitor** grava o caminho dele (`monitorDevicePath` do
+  DisplayConfig, estável entre reinícios; `\.\DISPLAYn` muda) e reinicia a
+  Vitrine nele: o swap chain e o atlas são do tamanho da tela. Monitor
+  desligado: a Vitrine abre na principal e volta quando ele voltar.
+- **Jogos sempre nesta tela** torna o monitor a principal do Windows
+  (`ChangeDisplaySettingsEx` com `CDS_SET_PRIMARY`, todo o arranjo deslocado
+  junto): é onde jogos em tela cheia exclusiva abrem, e esses não podem ser
+  movidos depois. Janelas de jogo — da sessão, ou de qualquer processo com
+  executável numa pasta de jogos instalados (Steam, Xbox, pasta da Vitrine),
+  inclusive aberto por fora — que aparecem em outra tela são levadas para a do
+  console (sem borda cobrindo a tela: cobre a nova; comum: mesmo tamanho e
+  posição relativa; `SWP_ASYNCWINDOWPOS`, jogo travado não trava a Vitrine).
+- **A outra tela fica livre**: a guarda de foco só age na tela do console. Na
+  área de trabalho, que cobre todas as telas, vale a tela sob o cursor.
+- Jogo aberto por fora na tela do console não é mais "janela estranha": a
+  guarda não puxa a Vitrine por cima dele.
+- Resolução e frequência (Configurações do console → Tela) agora mudam o
+  monitor do console, não sempre a principal; trocar o modo não mexe na
+  posição dele no arranjo.
+- Monitor ligado/desligado (`WM_DISPLAYCHANGE`): a janela volta para a tela do
+  console; com outro tamanho a Vitrine reinicia — nunca no meio de um jogo.
+
+Verificado nesta máquina com **um** monitor (Odyssey G60SD, 2560×1440, 360 Hz):
+seção desenhada em 1080p, 298 testes (3 novos: listagem real, escolha ausente
+cai na principal, cálculo do retângulo ao mover) e Sekiro de novo pelos
+roteiros (Guide 96 ms, retomar 95 ms, queda 11,7 ms, área de trabalho nunca).
+**Não verificado: duas telas ligadas** — trocar de monitor, tornar principal e
+mover janela de jogo dependem da segunda tela conectada.
+
+### Duas telas de verdade (Odyssey G60SD + TV Samsung S90F) — 22/10/2026
+
+Com a TV ligada, a seção Tela foi usada pelo dono com o controle e conferida
+por `--telas` (diagnóstico que só valida, `SDC_VALIDATE`) e por
+`scripts/tv-popup-smoke.ps1` (capturas só da tela do console).
+
+Corrigido a partir do uso real:
+
+- **Tornar principal não fazia nada.** Movia tela por tela com
+  `ChangeDisplaySettingsEx`, começando pela principal atual, e o Windows recusa
+  tirá-la de (0, 0) (DISP_CHANGE_FAILED) — a operação parava antes da TV.
+  Agora o arranjo inteiro vai numa chamada (`SetDisplayConfig`). Trocar
+  TV ↔ monitor funcionou nos dois sentidos.
+- **O erro sumia**: a seção Tela não mostrava a linha de estado. Mostra o
+  resultado ("S90F agora é a tela principal do Windows") ou o erro.
+- **Reiniciar na outra tela** precisa do `vitrine_shell.exe` ao lado (o
+  instalador já leva; a cópia de teste só tinha o `vitrine.exe`).
+- **O controle não vinha junto**: com o foco na outra tela, a Vitrine não lia
+  o controle. Ela abre com o foco, e sem jogo aberto um botão do controle traz
+  a Vitrine para a frente (o primeiro toque só acorda).
+- **A Vitrine parava de desenhar** com o foco na outra tela, e a **barra de
+  tarefas cobria a TV**. Ela desenha enquanto estiver à vista na tela dela e
+  fica "sempre no topo" só enquanto é o conteúdo da tela (nunca sobre jogo).
+- **A janela principal da Steam** (loja) vinha para a frente ao abrir um jogo e
+  ficava por cima sem como fechar no controle: na tela do console ela é
+  minimizada.
+- **Tela cheia exclusiva não se move**: o Shadow of the Tomb Raider (exclusiva
+  no monitor 0) caiu quando a janela foi levada para a TV. Janela que cobre a
+  tela inteira não anda mais; com "Jogos sempre nesta tela", a Vitrine devolve
+  a principal do Windows para a tela do console ao abrir (nunca nos testes).
+
+### Nada prende a tela: janelas por cima, LB + RB fecha
+
+Qualquer janela que aparece por cima na tela do console — caixa de erro, o
+"Iniciando..." da Steam (trazido da outra tela durante a abertura), um
+launcher — vem para o meio da Vitrine, como ela mesma, com o controle:
+direcional = setas, analógico = cursor, A = Enter depois do direcional (clique
+depois do cursor), B = Esc/voltar, e **"LB + RB  Fechar janela"** sempre à vista
+no alto. LB+RB pede para a janela fechar; se ela ignorar, em 1,5 s sai da frente
+minimizada, e a Vitrine volta ao menu (rápido, se há jogo aberto). LB ou RB
+sozinho espera o par por 400 ms e, sem par, vale como toque normal. Diálogos de
+processos de jogo que abrem na outra tela também são trazidos; as janelas da
+pessoa na outra tela não. Usar a outra tela não desfaz a apresentação.
+
+Shadow of the Tomb Raider (build 492): launcher e jogo usam a mesma classe de
+janela (`TR11NxApp`); só o título do jogo tem "build". O perfil ganhou
+`game_titles` — antes o jogo era tratado como launcher e fechado aos 90 s.
+
+Conferido na TV (com o jogo apontado para ela pela própria configuração dele,
+devolvida depois): caixa de teste no meio e fechada por LB+RB; "Iniciando..."
+apresentado; launcher do Shadow of the Tomb Raider no meio, com o direcional
+movendo de "Jogar" para "Opções" e de volta, A em "Jogar" e o jogo rodando na
+TV em 4K. 298 testes.

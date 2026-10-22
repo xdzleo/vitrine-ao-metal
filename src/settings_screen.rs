@@ -176,6 +176,7 @@ fn section_icon(section: Section) -> char {
         Section::Xbox => icon::ACCOUNT,
         Section::Sistema => icon::SETTINGS,
         Section::Emulators => icon::LIBRARY,
+        Section::Tela => icon::MONITOR,
     }
 }
 
@@ -314,6 +315,19 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::LIBRARY,
             End::Arrow,
         ),
+        // Um monitor por linha: nome e modo vêm de `ui.monitors` no desenho.
+        (Section::Tela, i) if i < ui.monitors.len() => (
+            "",
+            "",
+            icon::MONITOR,
+            End::Radio(crate::monitors::index_of(&ui.monitors, &ui.monitor_id) == Some(i)),
+        ),
+        (Section::Tela, _) => (
+            "Jogos sempre nesta tela",
+            "Ela vira a tela principal do Windows, e janelas de jogo abertas em outra tela vêm para cá.",
+            icon::GAME,
+            End::Toggle(ui.games_follow),
+        ),
     };
     Action {
         label,
@@ -327,7 +341,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
 /// É o alvo do pino animado: o movimento lê daqui, o desenho também.
 pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
     let section = Section::ALL[section.min(Section::ALL.len() - 1)];
-    if index >= section.actions() {
+    if index >= action_count(section, ui) {
         return 0.0;
     }
     match action(section, index, ui).end {
@@ -335,6 +349,10 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
         _ => 0.0,
     }
 }
+
+/// O passo entre as categorias do trilho. 64 cabia nove; com a décima (Tela)
+/// a última saía do painel de 604 px.
+const RAIL_PITCH: f32 = 58.0;
 
 /// Quantas linhas de opção cabem sem rolar.
 pub const VISIBLE_ROWS: usize = 4;
@@ -345,6 +363,7 @@ pub const FONTES_ACTIONS: usize = 3;
 pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
+        Section::Tela => ui.monitors.len() + 1,
         _ => section.actions(),
     }
 }
@@ -505,7 +524,7 @@ pub fn draw(
     glass::lens(
         list,
         x(60.0),
-        s(176.0 + rail_at * 64.0),
+        s(176.0 + rail_at * RAIL_PITCH),
         s(324.0),
         s(56.0),
         s(28.0),
@@ -514,7 +533,7 @@ pub fn draw(
         scale,
     );
     for (i, item) in Section::ALL.iter().enumerate() {
-        let y = s(176.0 + i as f32 * 64.0);
+        let y = s(176.0 + i as f32 * RAIL_PITCH);
         let e = m.rail[i].get(if i == index { 1.0 } else { 0.0 });
         let ink = mix_color(glass::SOFT, glass::TEXT, e);
         symbol(
@@ -546,6 +565,7 @@ pub fn draw(
         Section::Xbox => "Seu perfil e suas conquistas, conectados ao console.",
         Section::Sistema => "Tudo pronto para a próxima sessão de jogo.",
         Section::Emulators => "Seus jogos instalados de outras gerações, em um só lugar.",
+        Section::Tela => "Uma tela para o console e os jogos; a outra fica livre.",
     };
     line(list, body, x(432.0), s(216.0), description, s(1100.0), glass::SOFT);
     let p = enter(0);
@@ -652,6 +672,21 @@ pub fn draw(
             "Uma biblioteca, várias gerações",
             "Somente jogos das pastas instaladas entram na biblioteca.",
         ),
+        Section::Tela => match crate::monitors::index_of(&ui.monitors, &ui.monitor_id).map(|i| &ui.monitors[i]) {
+            Some(screen) => {
+                let _ = write!(
+                    meta,
+                    "{} × {} · {} Hz{}{}",
+                    screen.width(),
+                    screen.height(),
+                    screen.hz,
+                    if screen.primary { " · principal do Windows" } else { "" },
+                    if ui.games_follow { " · jogos sempre aqui" } else { "" }
+                );
+                ("TELA DO CONSOLE", screen.name.as_str(), meta.text())
+            }
+            None => ("TELA DO CONSOLE", "Nenhum monitor encontrado", "Ligue um monitor para escolher a tela do console."),
+        },
     };
     let at = list.mark();
     // A luz da categoria fica ATRÁS da lâmina: é ela que faz o vidro parecer vidro.
@@ -718,6 +753,22 @@ pub fn draw(
                 source_row(list, atlas, fonts, ui, i - FONTES_ACTIONS, x(462.0), y, e, color, scale);
             } else {
                 let row = action(section, i, ui);
+                // Monitores: o nome e o modo são de agora, não texto fixo.
+                let mut screen_detail = Label::new();
+                let (title, detail) = match (section, ui.monitors.get(i)) {
+                    (Section::Tela, Some(screen)) => {
+                        let _ = write!(
+                            screen_detail,
+                            "{} × {} · {} Hz{}",
+                            screen.width(),
+                            screen.height(),
+                            screen.hz,
+                            if screen.primary { " · principal do Windows" } else { "" }
+                        );
+                        (screen.name.as_str(), screen_detail.text())
+                    }
+                    _ => (row.label, row.detail),
+                };
                 let exit = matches!(row.end, End::Exit);
                 let ink = if exit { glass::DANGER } else { glass::TEXT };
                 symbol(
@@ -729,8 +780,8 @@ pub fn draw(
                     s(30.0),
                     mix_color(glass::SOFT, ink, e),
                 );
-                line(list, bold, x(518.0) + s(4.0) * e, y + s(12.0), row.label, s(800.0), ink);
-                line(list, label, x(518.0) + s(4.0) * e, y + s(46.0), row.detail, s(800.0), glass::SOFT);
+                line(list, bold, x(518.0) + s(4.0) * e, y + s(12.0), title, s(800.0), ink);
+                line(list, label, x(518.0) + s(4.0) * e, y + s(46.0), detail, s(800.0), glass::SOFT);
                 let ex = x(1460.0);
                 let switch = |on: bool| m.switches.get(i).map_or(if on { 1.0 } else { 0.0 }, |f| f.get(if on { 1.0 } else { 0.0 }));
                 match row.end {
@@ -813,7 +864,7 @@ pub fn draw(
         Section::Fontes => ui.catalogue_status.as_str(),
         Section::Debrid | Section::Downloads => ui.download_status.as_str(),
         Section::Xbox => ui.status.as_str(),
-        Section::Sistema | Section::Som => ui.catalogue_status.as_str(),
+        Section::Sistema | Section::Som | Section::Tela => ui.catalogue_status.as_str(),
         _ => "",
     };
     if !status.is_empty() {

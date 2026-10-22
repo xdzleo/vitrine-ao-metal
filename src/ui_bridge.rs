@@ -35,6 +35,11 @@ pub enum Command {
     },
     End,
     Launcher(Target),
+    /// Any window that came up over the console screen (an error box, Steam's
+    /// "Launching..." dialog): shown centered and driven by the controller, so
+    /// nothing on that screen can trap someone holding only a controller. A
+    /// window just closed with LB+RB stays suppressed and is not reopened.
+    Present(Target),
     Manual,
     Inspect,
     Act {
@@ -313,6 +318,9 @@ struct Worker {
     scope: Option<Scope>,
     helper: Option<Helper>,
     axis: (f32, f32),
+    /// The last navigation in mouse mode came from the D-pad (arrow keys):
+    /// A then means Enter and B means Esc, instead of clicks.
+    keys_nav: bool,
     fraction: (f32, f32),
     last_motion: Instant,
     suppressed: u64,
@@ -343,6 +351,7 @@ impl Worker {
             scope: None,
             helper: None,
             axis: (0., 0.),
+            keys_nav: false,
             fraction: (0., 0.),
             last_motion: Instant::now(),
             suppressed: 0,
@@ -505,6 +514,27 @@ impl Worker {
         ));
         self.inspect();
     }
+    /// A window that came up over the console screen: the original window,
+    /// centered on the dashboard, in mouse mode (stick = cursor, A = click),
+    /// the same presentation a console launch uses. An error box or a Steam
+    /// dialog is shown as itself, not as a list of controls.
+    unsafe fn present(&mut self, t: Target) {
+        if let Err(e) = crate::bridge_win::check(&t) {
+            self.emit(Event::Message(e));
+            return;
+        }
+        self.reset();
+        self.helper = None;
+        self.pending = None;
+        self.parent = GetWindow(bridge_win::hwnd(&t), GW_OWNER)
+            .ok()
+            .and_then(|h| bridge_win::target(h))
+            .filter(|p| p.pid == t.pid && p.born == t.born);
+        self.active = Some(t.clone());
+        self.kind = Mode::Mouse;
+        self.mode.store(2, Ordering::Release);
+        self.emit(Event::Fallback(Mode::Mouse, t));
+    }
     unsafe fn observe(&mut self, h: u64) {
         if self.active.as_ref().is_some_and(|a| a.hwnd == h)
             && !IsWindow(HWND(h as usize as *mut _)).as_bool()
@@ -540,6 +570,16 @@ impl Worker {
         // Losing foreground always stops synthetic input, even for an unrelated app.
         if self.kind != Mode::Actions {
             self.reset();
+        }
+        // Two screens: someone using the other screen does not undo what is
+        // presented on the console screen. Only a window on the SAME screen as
+        // the presented one counts as switching away from it.
+        if let Some(active) = self.active.as_ref() {
+            use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+            let here = MonitorFromWindow(bridge_win::hwnd(active), MONITOR_DEFAULTTONEAREST);
+            if MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) != here {
+                return;
+            }
         }
         let in_scope = self
             .scope
@@ -654,6 +694,11 @@ impl Worker {
                             self.emit(Event::Message(
                                 "Nenhum aplicativo externo disponível.".into(),
                             ));
+                        }
+                    }
+                    Command::Present(t) => {
+                        if t.hwnd != self.suppressed && self.active.as_ref().is_none_or(|a| !a.same_window(&t)) {
+                            self.present(t);
                         }
                     }
                     Command::TestTarget(t) => {
@@ -812,6 +857,35 @@ impl Worker {
             self.reset();
             return;
         }
+        /* D-PAD IN MOUSE MODE: arrow keys. Launchers drawn by the game (Shadow
+         * of the Tomb Raider) answer to arrows + Enter, and a controller has a
+         * D-pad. The stick also produces `Move`, so a `Move` only counts as an
+         * arrow while the stick is centered (then it came from the D-pad). */
+        if self.kind == Mode::Mouse {
+            if let Kind::Move(direction) = k {
+                if self.axis != (0., 0.) || !self.guarded() {
+                    return;
+                }
+                let arrow = match direction {
+                    Direction::Up => VK_UP,
+                    Direction::Down => VK_DOWN,
+                    Direction::Left => VK_LEFT,
+                    Direction::Right => VK_RIGHT,
+                };
+                self.keys_nav = true;
+                if !key(arrow, false) {
+                    self.reset();
+                }
+                return;
+            }
+            // After D-pad navigation, A confirms (Enter) and B goes back (Esc).
+            if self.keys_nav && matches!(k, Kind::Accept | Kind::Back) && self.guarded() {
+                if !key(if k == Kind::Accept { VK_RETURN } else { VK_ESCAPE }, false) {
+                    self.reset();
+                }
+                return;
+            }
+        }
         if self.kind == Mode::Mouse
             && matches!(
                 k,
@@ -832,6 +906,8 @@ impl Worker {
         let result = match k {
             Kind::Axis { x, y } => {
                 self.axis = (deadzone(x), deadzone(y));
+                // Mexer o analógico volta para o cursor: A clica de novo.
+                if self.axis != (0., 0.) { self.keys_nav = false; }
                 self.last_motion = Instant::now();
                 return;
             }

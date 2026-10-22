@@ -778,6 +778,12 @@ pub struct UiState {
     pub download_sheet: bool,
     /// No menu, baixar pelo Real-Debrid (quando há conta e o link serve).
     pub download_via_debrid: bool,
+    /// Os monitores ligados, para a seção Tela das Configurações.
+    pub monitors: Vec<crate::monitors::Monitor>,
+    /// A tela do console escolhida (caminho do monitor); vazia, a principal.
+    pub monitor_id: String,
+    /// Jogos sempre na tela do console.
+    pub games_follow: bool,
 }
 
 /// Uma opção de download na ficha de um jogo do catálogo.
@@ -865,6 +871,9 @@ impl Default for UiState {
             detail_tab: 0,
             download_sheet: false,
             download_via_debrid: false,
+            monitors: Vec::new(),
+            monitor_id: String::new(),
+            games_follow: true,
         }
     }
 }
@@ -2296,10 +2305,12 @@ pub enum SettingsSection {
     Xbox,
     Sistema,
     Emulators,
+    /// Qual monitor é o do console, e jogos sempre nele.
+    Tela,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 9] = [
+    pub const ALL: [SettingsSection; 10] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
@@ -2309,6 +2320,7 @@ impl SettingsSection {
         SettingsSection::Xbox,
         SettingsSection::Sistema,
         SettingsSection::Emulators,
+        SettingsSection::Tela,
     ];
 
     pub fn title(self) -> &'static str {
@@ -2322,6 +2334,7 @@ impl SettingsSection {
             SettingsSection::Xbox => "Xbox",
             SettingsSection::Sistema => "Sistema",
             SettingsSection::Emulators => "Clássicos",
+            SettingsSection::Tela => "Tela",
         }
     }
 
@@ -2338,6 +2351,7 @@ impl SettingsSection {
             SettingsSection::Xbox => "Conta e validade da sessão",
             SettingsSection::Sistema => "Diagnóstico e recuperação do painel",
             SettingsSection::Emulators => "Emuladores e jogos instalados",
+            SettingsSection::Tela => "Onde o console e os jogos aparecem",
         }
     }
 
@@ -2357,6 +2371,8 @@ impl SettingsSection {
             SettingsSection::Xbox => 2,
             SettingsSection::Sistema => 3,
             SettingsSection::Emulators => 1,
+            // Mais um por monitor ligado: ver `settings_screen::action_count`.
+            SettingsSection::Tela => 1,
         }
     }
 }
@@ -2367,6 +2383,7 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
     let left=m::page_side(width);let gap=s(40.0);let pane=width*0.38;
     let title=atlas.font(fonts.detail_title);let body=atlas.font(fonts.chip);let small=atlas.font(fonts.micro);
     let snapshot=&ui.bridge.snapshot;
+    crate::launcher_overlay::close_hint(list,atlas,fonts,ui,width,s(70.0),(width/1920.0).min(height/1080.0));
     list.tracked_text(small,left,s(95.0),"ASSISTENTE DE APLICATIVOS",theme.accent,1.4);
     let heading=if ui.bridge.crash {"O jogo encontrou um problema"} else {&snapshot.target.title};
     let mut y=s(150.0);

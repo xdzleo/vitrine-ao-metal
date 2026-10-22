@@ -57,6 +57,7 @@ mod update_store;
 mod updater;
 mod secrets;
 mod display_mode;
+mod monitors;
 mod console_boot;
 mod achievement_watch;
 mod achievement_overlay;
@@ -127,6 +128,94 @@ thread_local! {static FOCUS_RETURN:std::cell::Cell<Option<(Instant,usize)>>=cons
 thread_local! {static DASHBOARD_REQUESTED:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};}
 thread_local! {static CONSOLE_MINUTE:std::cell::Cell<u32>=const{std::cell::Cell::new(u32::MAX)};}
 
+/// A janela é de um jogo: o da sessão, ou um processo com executável numa
+/// pasta de jogos — inclusive aberto por fora da Vitrine. Só roda num evento
+/// de primeiro plano, nunca por quadro.
+unsafe fn is_game_window(window: HWND, game: Option<&bridge_model::Target>, roots: &[std::path::PathBuf]) -> bool {
+    let Some(target) = bridge_win::target(window) else { return false };
+    if target.pid == std::process::id() {
+        return false;
+    }
+    if game.is_some_and(|g| g.pid == target.pid) {
+        return true;
+    }
+    let exe = target.exe.to_lowercase();
+    roots.iter().any(|root| {
+        let root = root.to_string_lossy().to_lowercase();
+        let root = root.trim_end_matches('\\');
+        !root.is_empty() && exe.len() > root.len() && exe.starts_with(root) && exe.as_bytes()[root.len()] == b'\\'
+    })
+}
+
+/// Torna a tela `id` a principal do Windows e diz o resultado na seção Tela
+/// (e no registro de diagnóstico). Lê o arranjo de agora: a lista da tela pode
+/// ser de antes de alguém mexer nas Configurações do Windows.
+fn apply_primary(id: &str, ui: &mut layout::UiState) {
+    let now = monitors::list();
+    let result = match monitors::chosen(&now, id).filter(|m| m.id.eq_ignore_ascii_case(id)) {
+        Some(screen) if screen.primary => Ok(format!("{} já é a tela principal do Windows", screen.name)),
+        Some(screen) => monitors::make_primary(&screen).map(|()| format!("{} agora é a tela principal do Windows", screen.name)),
+        None => Err("Essa tela não está mais ligada".to_string()),
+    };
+    match result {
+        Ok(message) => {
+            eprintln!("tela principal: {message}");
+            ui.catalogue_status = message;
+        }
+        Err(error) => {
+            eprintln!("tela principal: ERRO {error}");
+            ui.catalogue_status = error;
+        }
+    }
+    ui.monitors = monitors::list();
+}
+
+/// Uma janela que apareceu por cima na tela do console e deve ser mostrada no
+/// meio da Vitrine, pelo controle, com LB+RB para fechar: caixa de erro, o
+/// "Iniciando..." da Steam, um aviso qualquer.
+///
+/// NÃO É: o próprio jogo (a janela dele, ou qualquer janela não-diálogo de um
+/// processo de jogo), algo em tela cheia (jogo ou app ocupando a tela), a área
+/// de trabalho e a interface do Windows (Iniciar, busca, teclado de toque),
+/// janelas de ferramenta minúsculas e a janela principal da Steam (minimizada).
+unsafe fn presentable_popup(window: HWND, game: Option<&bridge_model::Target>, is_game: bool) -> Option<bridge_model::Target> {
+    let target = bridge_win::target(window)?;
+    if target.pid == std::process::id() || game.is_some_and(|g| g.hwnd == target.hwnd) {
+        return None;
+    }
+    if is_game && target.class != "#32770" {
+        return None;
+    }
+    const SYSTEM: [&str; 9] = [
+        "Windows.UI.Core.CoreWindow", "ForegroundStaging", "XamlExplorerHostIslandWindow", "CEF-OSC-WIDGET",
+        "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow", "#32768", "tooltips_class32", "Shell_Flyout",
+    ];
+    if monitors::is_shell(window) || SYSTEM.contains(&target.class.as_str()) || console_guard::is_steam_client(window) {
+        return None;
+    }
+    if GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    GetWindowRect(window, &mut rect).ok()?;
+    if rect.right - rect.left < 120 || rect.bottom - rect.top < 60 {
+        return None;
+    }
+    let screen = monitors::rect_of(monitors::of_window(window))?;
+    let covers = rect.left <= screen.left && rect.top <= screen.top && rect.right >= screen.right && rect.bottom >= screen.bottom;
+    (!covers).then_some(target)
+}
+
+/// Grava as preferências com o estado atual da interface.
+fn save_prefs(ui: &layout::UiState) {
+    settings::save(&settings::Settings {
+        sound: ui.sound_on,
+        controller_icons: ui.controller_icons,
+        bridge_auto: ui.bridge_auto,
+        monitor: ui.monitor_id.clone(),
+        games_follow: ui.games_follow,
+    });
+}
 unsafe fn focus_dashboard(hwnd:HWND) {
     DASHBOARD_REQUESTED.with(|v|v.set(true));
     if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
@@ -181,6 +270,8 @@ struct Pending {
     guide: bool,
     guide_at:Option<u64>,
     foreground_changed:bool,
+    /// Monitor ligado, desligado, reposicionado ou com outra resolução.
+    display_changed:bool,
     test_switch: bool,
     bridge_test:Option<input::Kind>,
     diagnostic_sequence:u64,
@@ -510,6 +601,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 11=>Kind::Axis{x:(l.0 as i16) as f32/32767.,y:((l.0>>16) as i16) as f32/32767.},_=>return LRESULT(0)};
             PENDING.with(|p|{let mut p=p.borrow_mut();p.bridge_test=Some(kind);
                 if w.0!=11 && l.0>0 {p.diagnostic_sequence=l.0 as u64;}});LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            PENDING.with(|p| p.borrow_mut().display_changed = true);
+            DefWindowProcW(hwnd, msg, w, l)
         }
         WM_TIMECHANGE | WM_POWERBROADCAST => {
             CONSOLE_MINUTE.with(|v|v.set(u32::MAX));
@@ -1078,6 +1173,25 @@ unsafe fn run() -> windows::core::Result<()> {
                 imprimir_fila();
                 return Ok(());
             }
+            "--telas" => {
+                /* Diagnóstico: as telas como a Vitrine as vê e se cada uma
+                 * PODERIA virar a principal (`SDC_VALIDATE`). Não muda nada. */
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let chosen = settings::load().monitor;
+                for screen in monitors::list() {
+                    let verdict = if screen.primary {
+                        "principal agora".to_string()
+                    } else {
+                        match monitors::validate_primary(&screen) {
+                            Ok(()) => "pode virar a principal".to_string(),
+                            Err(error) => error,
+                        }
+                    };
+                    let mark = if screen.id.eq_ignore_ascii_case(&chosen) { " [tela do console]" } else { "" };
+                    println!("{} | {} | {} | ({},{}) | {}{} | {}", screen.name, screen.mode_label(), screen.gdi, screen.rect.left, screen.rect.top, verdict, mark, screen.id);
+                }
+                return Ok(());
+            }
             "--baixar" => {
                 /* Roda o roteador de degraus uma vez e diz o caminho escolhido.
                  * Sem janela, sem rede, sem conta. */
@@ -1242,9 +1356,19 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+    /* A TELA DO CONSOLE: a escolhida em Configurações → Tela, se estiver
+     * ligada; senão a principal. A janela nasce nela e do tamanho dela — o
+     * swap chain e o atlas de fontes são feitos para essa resolução, por isso
+     * trocar de tela reinicia a Vitrine em vez de redimensionar. */
+    let screens = monitors::list();
+    let console_screen = monitors::chosen(&screens, &settings::load().monitor);
+    if let Some(screen) = &console_screen { display_mode::set_device(&screen.gdi); }
     if !console_test{display_mode::recover();}
-    let (width, height) = preview_size.filter(|_| shot.is_some()||console_test).unwrap_or_else(||
-        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
+    let (left, top, width, height) = match (preview_size.filter(|_| shot.is_some()||console_test), &console_screen) {
+        (Some((w, h)), _) => (0, 0, w, h),
+        (None, Some(screen)) => (screen.rect.left, screen.rect.top, screen.width(), screen.height()),
+        (None, None) => (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)),
+    };
     println!("resolucao de renderizacao    {width} x {height} (pixels nativos)");
 
     /* ---------------- janela ---------------- */
@@ -1272,8 +1396,8 @@ unsafe fn run() -> windows::core::Result<()> {
         class_name,
         windows::core::w!("Vitrine"),
         if background_test {WS_POPUP} else {WS_POPUP | WS_VISIBLE},
-        0,
-        0,
+        left,
+        top,
         width,
         height,
         None,
@@ -1825,6 +1949,16 @@ unsafe fn run() -> windows::core::Result<()> {
         std::path::PathBuf::from(prefs_download.pasta.trim())
     };
     let installed = installed::scan_com(Some(&pasta_download));
+    /* AS PASTAS DE JOGOS: um processo com executável dentro delas é jogo,
+     * mesmo aberto por fora da Vitrine (pela Steam, por atalho). É o que deixa
+     * trazer a janela dele para a tela do console e não tratá-lo como janela
+     * estranha. Cada biblioteca da Steam entra inteira (`steamapps\common`). */
+    let game_roots: Vec<std::path::PathBuf> = installed
+        .iter()
+        .map(|g| g.install_dir.clone())
+        .chain(installed::steam_root().map(|root| installed::steam_libraries(&root)).unwrap_or_default().into_iter().map(|l| l.join("common")))
+        .filter(|dir| dir.components().count() > 2)
+        .collect();
     let installed_ms = input::ticks_to_ms(input::qpc() - installed_start);
 
     let sample_library = sample_library && (shot.is_some() || scroll_seconds > 0 || idle_seconds > 0 || frame_limit.is_some());
@@ -1895,6 +2029,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let preferences = settings::load();
     ui.controller_icons = preferences.controller_icons;
     ui.bridge_auto = preferences.bridge_auto;
+    ui.monitors = screens.clone();
+    ui.monitor_id = preferences.monitor.clone();
+    ui.games_follow = preferences.games_follow;
     if shot.is_some()||console_test { if let Some(preference) = preview_controller { ui.controller_icons = preference; } }
     let mut sound = sound::Sound::new();
     match sound.as_mut() {
@@ -1946,6 +2083,15 @@ unsafe fn run() -> windows::core::Result<()> {
     // `steam://rungameid` e a pasta de instalação para achar o processo.
     let test_steam = test_target("--session-test-steam").and_then(|v| v.parse::<u32>().ok());
     SESSION_TEST.with(|flag| flag.set(console_test||test_first.is_some()||test_steam.is_some()||test_target("--bridge-window").is_some()));
+    /* JOGOS SEMPRE NESTA TELA: a tela do console continua sendo a principal do
+     * Windows. Jogo em tela cheia (exclusiva ou sem bordas) abre na principal e
+     * não pode ser movido depois; se alguém trocou a principal (nas
+     * Configurações do Windows), a Vitrine devolve ao abrir. Nunca nos testes. */
+    if ui.games_follow && !console_test && !background_test && !SESSION_TEST.with(std::cell::Cell::get) {
+        if let Some(screen) = monitors::chosen(&ui.monitors, &ui.monitor_id) {
+            if !screen.primary && screen.id.eq_ignore_ascii_case(&ui.monitor_id) { apply_primary(&screen.id, &mut ui); }
+        }
+    }
     if let Some(app_id) = test_steam {
         let name = installed::steam_games().into_iter().find(|g| g.app_id == app_id).map(|g| g.name).unwrap_or_else(|| format!("Steam {app_id}"));
         let target = format!("steam://rungameid/{app_id}");
@@ -2202,6 +2348,14 @@ unsafe fn run() -> windows::core::Result<()> {
      * jogo caísse, o que aparecia por um instante era "Seu jogo continua
      * aberto". Ao devolver a tela ao jogo, a Home é pintada uma vez atrás dele. */
     let mut paint_behind = false;
+    /* LB + RB FECHA A JANELA DA FRENTE. Os dois toques chegam como eventos
+     * separados; contam juntos se vierem a menos de 400 ms um do outro. E se a
+     * janela não fechar (ignorou o pedido), em 1,5 s ela sai da frente
+     * minimizada: nada prende a tela de quem só tem o controle. */
+    // O primeiro toque (LB ou RB) espera o par por até 400 ms.
+    let mut held_tab:Option<input::InputEvent>=None;
+    let mut vitrine_topmost=false;
+    let mut closing:Option<(bridge_model::Target,Instant)>=None;
     let mut message_expiry=console_guard::MessageExpiry::default();
     let mut guide_probe=console_guard::GuideProbe::default();
     let mut idle_wakeups = 0u64;
@@ -2211,8 +2365,44 @@ unsafe fn run() -> windows::core::Result<()> {
     println!("vitrine — {width}x{height}, atlas em {atlas_ms:.1} ms");
     println!("setas navegam · enter abre · F2 busca · F5 conecta o Xbox · esc volta");
 
+    /* Abrir a Vitrine é pedir a tela do console: ela começa com o foco, mesmo
+     * reaberta pelo auxiliar depois de trocar de tela (quando o Windows não
+     * passa o foco sozinho). Um jogo recuperado mantém a frente. */
+    if !background_test && !console_test && active_game.is_none() {
+        focus_dashboard(hwnd);
+    }
+
     while running {
         let filters_before = (ui.source_filter, ui.mode);
+        /* À VISTA NA TELA DELA, SEM O FOCO. Com duas telas, o foco do Windows
+         * pode estar na outra (a pessoa usando o monitor) e a Vitrine continua
+         * inteira na tela do console: ela segue desenhando — a janela por cima
+         * com o "Fechar", o relógio, os downloads. Coberta por um jogo, não. */
+        let shown_elsewhere = !background_test
+            && !VISIVEL.with(std::cell::Cell::get)
+            && !IsIconic(hwnd).as_bool()
+            && (active_game.is_none() || launcher_stage.is_some())
+            && {
+                let foreground = console_guard::foreground_root();
+                !foreground.0.is_null() && !monitors::is_shell(foreground) && !monitors::on_console_screen(foreground, hwnd)
+            };
+        /* A BARRA DE TAREFAS NÃO COBRE A TELA DO CONSOLE. Sem o foco (a pessoa
+         * na outra tela), o Windows põe a barra da tela do console por cima da
+         * Vitrine. Enquanto a Vitrine é o conteúdo da tela dela, ela fica
+         * "sempre no topo"; ao ganhar o foco, ou com um jogo ou uma janela na
+         * frente, volta ao normal logo atrás do que estiver na frente. */
+        let want_top = active_game.is_none() && (launcher_stage.is_some() || shown_elsewhere);
+        if want_top != vitrine_topmost {
+            let below = if want_top { HWND_TOPMOST } else {
+                let front = console_guard::foreground_root();
+                if front.0.is_null() || front == hwnd { HWND_NOTOPMOST } else { front }
+            };
+            if !want_top { let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+            let _ = SetWindowPos(hwnd, below, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            vitrine_topmost = want_top;
+            // A janela apresentada fica por cima da Vitrine "sempre no topo".
+            if want_top { if let Some(stage) = launcher_stage.as_ref() { stage.raise(); } }
+        }
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
                 running = false;
@@ -2254,7 +2444,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
             if ui.audio!=snapshot {ui.audio=snapshot;if ui.screen==layout::Screen::Console{dirty=true;}}
         }
-        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings) && (background_test || VISIVEL.with(std::cell::Cell::get)) {
+        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
             let now=windows::Win32::System::SystemInformation::GetLocalTime();
             clock_at=Instant::now()+std::time::Duration::from_millis(wake::next_minute_ms(now.wSecond,now.wMilliseconds));
             // No formatting/allocation unless the displayed minute changes.
@@ -2315,12 +2505,19 @@ unsafe fn run() -> windows::core::Result<()> {
             MsgWaitForMultipleObjectsEx(None,50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);continue;
         }
         while let Some(event) = sessions.poll() {
+            if SESSION_TEST.with(std::cell::Cell::get){match &event {game_session::Event::History(_)|game_session::Event::Metrics(_)|game_session::Event::Preparing(..)=>{},other=>eprintln!("sessão: {other:?}")}}
             dirty = true;
             let recovered=matches!(&event,game_session::Event::Recovered(_));
             let timed_out=matches!(&event,game_session::Event::TimedOut(_));
             match event {
                 game_session::Event::ResumeTarget(target,ticket)=>{
-                    if game_session::current_focus(ticket){game_window=Some(target.clone());resume_request=Some(console_guard::Resume::new(target,ticket));}
+                    if game_session::current_focus(ticket){
+                        // O jogo vai para a tela do console antes de ganhar a frente.
+                        if ui.games_follow && !background_test {
+                            monitors::move_into(bridge_win::hwnd(&target), monitors::of_window(hwnd));
+                        }
+                        game_window=Some(target.clone());resume_request=Some(console_guard::Resume::new(target,ticket));
+                    }
                 },
                 game_session::Event::Launcher(target)=>{bridge.send(ui_bridge::Command::Launcher(target));},
                 game_session::Event::Preparing(name,remaining)=>{ui.bridge.launch_name=name;ui.bridge.launch_remaining=Some(remaining);},
@@ -2406,13 +2603,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.screen=layout::Screen::UiBridge; ui.focus=Focus::Grid;
                 }
                 ui_bridge::Event::Fallback(mode,target) => {
+                    if SESSION_TEST.with(std::cell::Cell::get){eprintln!("bridge fallback: {:?} {} [{}] {:?}",mode,target.exe,target.class,target.title);}
                     ui.bridge.message=if mode==ui_bridge::Mode::Mouse {"Analógico: mouse · A/RT: clicar · B: clique direito · X: Esc · PS/Xbox: voltar"} else {"Direcional: Tab · A: Enter · B: Esc · X: espaço · PS/Xbox: voltar"}.into();
                     launcher_stage=None;ui.bridge.stage=None;
                     ui.bridge.snapshot.target=target.clone();ui.screen=layout::Screen::UiBridge;
                     if console_test&&std::env::args().any(|a|a=="--test-input-only"){focus_dashboard(hwnd);}
                     FOCUS_RETURN.with(|v|v.set(None));
                     match launcher_overlay::Stage::attach(hwnd,target,mode==ui_bridge::Mode::Mouse){
-                        Ok(stage)=>{ui.bridge.stage=Some(stage.view.clone());launcher_stage=Some(stage);},
+                        Ok(stage)=>{if vitrine_topmost{stage.raise();}ui.bridge.stage=Some(stage.view.clone());launcher_stage=Some(stage);},
                         Err(e)=>{ui.bridge.message=e;park_dashboard(hwnd);}
                     }
                 }
@@ -2447,7 +2645,64 @@ unsafe fn run() -> windows::core::Result<()> {
             // windows. During normal console/game operation, foreign windows
             // cannot leave the user on the desktop. UAC remains OS-owned.
             let native_workflow=ui.screen==layout::Screen::UiBridge || ui.screen==layout::Screen::SystemPanel || ui.bridge.launch_remaining.is_some() || ui.connecting;
-            if !native_workflow && !console_guard::allows_foreground(hwnd,game_window.as_ref(),None){focus_dashboard(hwnd);dirty=true;}
+            let foreground=console_guard::foreground_root();
+            /* A OUTRA TELA É LIVRE: o que a pessoa abre lá (navegador, Discord,
+             * a área de trabalho dela) não puxa a Vitrine de volta. A guarda só
+             * vale na tela do console. */
+            let console_screen=foreground.0.is_null()||monitors::on_console_screen(foreground,hwnd);
+            if SESSION_TEST.with(std::cell::Cell::get) { if let Some(t)=bridge_win::target(foreground) { eprintln!("foreground: {} [{}] {:?} console={} steam={} game={}", t.exe, t.class, t.title, console_screen, console_guard::is_steam_client(foreground), is_game_window(foreground,game_window.as_ref(),&game_roots)); } }
+            /* JOGO É JOGO, aberto por onde for. Na outra tela ele é trazido para
+             * a do console; na do console, não é janela estranha. */
+            /* A JANELA PRINCIPAL DA STEAM NÃO COBRE O CONSOLE. Abrir um jogo pela
+             * Steam traz a loja para a frente, e durante a abertura a guarda
+             * espera (o jogo ainda vai aparecer) — a loja ficava por cima,
+             * sem como fechar no controle. Na tela do console ela é
+             * minimizada (a Steam continua na bandeja) e a tela volta para o
+             * jogo ou para a Vitrine. Diálogos da Steam e a outra tela não
+             * são tocados, nem o assistente de aplicativos. */
+            if console_screen && !foreground.0.is_null() && ui.screen!=layout::Screen::UiBridge && !bridge.fallback() && console_guard::is_steam_client(foreground) {
+                let _=ShowWindowAsync(foreground,SW_MINIMIZE);
+                if active_game.is_some(){sessions.send(game_session::Command::Resume);}else{focus_dashboard(hwnd);}
+                dirty=true;
+            }
+            let game=!foreground.0.is_null()&&foreground!=hwnd&&is_game_window(foreground,game_window.as_ref(),&game_roots);
+            if game && ui.games_follow && !console_screen {
+                monitors::move_into(foreground,monitors::of_window(hwnd));
+            }
+            /* JANELA POR CIMA, NO MEIO E PELO CONTROLE. Antes, uma janela de fora
+             * na tela do console era escondida atrás da Vitrine: não aparecia,
+             * mas também não fechava. Agora ela vem para o meio da tela, dentro
+             * da Vitrine, com o controle e com "LB + RB  Fechar janela" à
+             * vista. O que não é janela por cima segue a guarda de antes. */
+            // Na outra tela, só diálogos de processos de jogo vêm para cá; as janelas da pessoa ficam.
+            let launching_steam=ui.bridge.launch_remaining.is_some()&&!foreground.0.is_null()&&console_guard::is_steam_window(foreground);
+            let popup=if (console_screen||game||launching_steam) && !foreground.0.is_null() && foreground!=hwnd && ui.screen!=layout::Screen::SystemPanel && !ui.connecting {
+                presentable_popup(foreground,game_window.as_ref(),game)
+            } else { None };
+            if let Some(target)=popup {
+                if SESSION_TEST.with(std::cell::Cell::get){eprintln!("janela por cima: {} [{}] {:?}",target.exe,target.class,target.title);}
+                bridge.send(ui_bridge::Command::Present(target));dirty=true;
+            } else if !native_workflow && console_screen && !game && !console_guard::allows_foreground(hwnd,game_window.as_ref(),None){focus_dashboard(hwnd);dirty=true;}
+        }
+        if PENDING.with(|p|std::mem::take(&mut p.borrow_mut().display_changed)) && !background_test {
+            /* MONITOR LIGADO, DESLIGADO OU REARRUMADO. A janela volta para a tela
+             * do console (a escolhida, ou a principal se ela sumiu). Mesmo
+             * tamanho: só anda. Outro tamanho: o swap chain é do tamanho antigo,
+             * então a Vitrine reinicia na tela certa — mas nunca no meio de um
+             * jogo, que continuaria sem dashboard por baixo. */
+            ui.monitors=monitors::list();
+            if let Some(screen)=monitors::chosen(&ui.monitors,&ui.monitor_id) {
+                display_mode::set_device(&screen.gdi);
+                let mut rect=RECT::default();let _=GetWindowRect(hwnd,&mut rect);
+                if rect!=screen.rect {
+                    if rect.right-rect.left==screen.width()&&rect.bottom-rect.top==screen.height() {
+                        let _=SetWindowPos(hwnd,HWND::default(),screen.rect.left,screen.rect.top,screen.width(),screen.height(),SWP_NOZORDER|SWP_NOACTIVATE);
+                    } else if active_game.is_none() {
+                        restart_requested=true;running=false;
+                    }
+                }
+            }
+            dirty=true;
         }
         let mut earned_events = Vec::new();
         if let Some(watch) = achievement_watch.as_ref() {
@@ -2543,7 +2798,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 sources_version,
                 &downloads,
                 downloads_version,
-                background_test || VISIVEL.with(std::cell::Cell::get) || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)),
+                background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)),
                 cover_array.pending() + icon_array.pending(),
             );
         }
@@ -2556,9 +2811,11 @@ unsafe fn run() -> windows::core::Result<()> {
             let mut wait=wake::Deadlines::new(now);
             wait.at(message_expiry.deadline());
             if resume_request.is_some(){wait.after(std::time::Duration::from_millis(8));}
+            if closing.is_some(){wait.after(std::time::Duration::from_millis(100));}
+            if held_tab.is_some(){wait.after(std::time::Duration::from_millis(400));}
             wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
             wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
-            if matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings) && (background_test || VISIVEL.with(std::cell::Cell::get)) {
+            if matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
                 wait.at(Some(clock_at));
                 if ui.screen==layout::Screen::Console && ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
             }
@@ -2589,7 +2846,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * proposital: ela devolve no instante em que começar o quadro ainda dá
          * tempo de terminar. Tudo o que vem depois — inclusive a leitura da
          * entrada — acontece com o mundo o mais atual possível. */
-        if (background_test || VISIVEL.with(std::cell::Cell::get) || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd))) && !IsIconic(hwnd).as_bool() || shot.is_some() {
+        if (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd))) && !IsIconic(hwnd).as_bool() || shot.is_some() {
             // Input is consumed first; the pacing sleep is placed at render submission.
         }
 
@@ -2623,11 +2880,45 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut oldest_event: Option<u64> = None;
         let mut diagnostic_event=pending.bridge_test.take().map(|kind|input::InputEvent {kind,at:input::qpc()});
         if diagnostic_event.is_some(){eprintln!("bridge input: screen={:?} selected={} visible={} fallback={}",ui.screen,ui.bridge.selected,VISIVEL.with(std::cell::Cell::get),bridge.fallback());}
-        while let Some(event) = diagnostic_event.take().or_else(||events.pop()) {
+        let mut close_popup=false;
+        /* UM LB OU RB SOZINHO NÃO SE PERDE: no assistente eles também trocam
+         * para teclado e mouse. O toque espera o par por 400 ms; sem par, ele
+         * volta para a fila como toque normal. */
+        let mut replay=held_tab.filter(|e|input::ticks_to_ms(input::qpc().saturating_sub(e.at))>=400.0);
+        if replay.is_some(){held_tab=None;}
+        while let Some((event,replayed)) = replay.take().map(|e|(e,true)).or_else(||diagnostic_event.take().or_else(||events.pop()).map(|e|(e,false))) {
+            let presenting=ui.screen==layout::Screen::UiBridge||launcher_stage.is_some()||bridge.fallback();
+            if presenting && !replayed && matches!(event.kind,input::Kind::TabPrev|input::Kind::TabNext) {
+                match held_tab {
+                    Some(first) if first.kind!=event.kind && input::ticks_to_ms(event.at.abs_diff(first.at))<400.0 => {
+                        held_tab=None;close_popup=true;
+                    }
+                    _ => held_tab=Some(event),
+                }
+                continue;
+            }
             if bridge.fallback() && !matches!(event.kind,input::Kind::Guide|input::Kind::ControllerChanged(_)) {
                 bridge.send(if matches!(event.kind,input::Kind::Search){ui_bridge::Command::BeginText}else{ui_bridge::Command::Input(event.kind)}); continue;
             }
-            if !background_test && !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) { continue; }
+            if !background_test && !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) {
+                /* O CONTROLE É DO CONSOLE. Com duas telas, o foco do Windows
+                 * pode estar na outra (mouse e teclado lá) enquanto a Vitrine
+                 * está na tela dela: sem jogo aberto, um botão do controle traz
+                 * a Vitrine para a frente. Esse primeiro toque só acorda, como
+                 * num console. Nunca rouba de um jogo, de um launcher ou do que
+                 * estiver por cima da Vitrine na própria tela do console, e o
+                 * analógico parado com folga não conta. */
+                let discrete = !matches!(event.kind, input::Kind::Axis { .. });
+                if discrete && active_game.is_none() && ui.screen != layout::Screen::UiBridge && ui.bridge.launch_remaining.is_none() {
+                    let foreground = console_guard::foreground_root();
+                    let elsewhere = foreground.0.is_null() || monitors::is_shell(foreground) || !monitors::on_console_screen(foreground, hwnd);
+                    if elsewhere && !is_game_window(foreground, None, &game_roots) {
+                        focus_dashboard(hwnd);
+                        dirty = true;
+                    }
+                }
+                continue;
+            }
             /* Só ação conta para a latência. A posição contínua do analógico é
              * publicada a cada relatório e não produz mudança nenhuma na tela;
              * incluí-la mediria o tempo desde a leitura inicial da abertura,
@@ -2672,6 +2963,26 @@ unsafe fn run() -> windows::core::Result<()> {
                 3..=9 | 11 => pending.down += 1,
                 10 => pending.up += 1,
                 _ => {}
+            }
+        }
+        if close_popup {
+            let target=launcher_stage.as_ref().map(|s|s.target().clone())
+                .or_else(||(ui.screen==layout::Screen::UiBridge).then(||ui.bridge.snapshot.target.clone()))
+                .filter(|t|t.hwnd!=0);
+            if let Some(t)=&target { if bridge_win::check(t).is_ok() { let _=PostMessageW(bridge_win::hwnd(t),WM_CLOSE,WPARAM(0),LPARAM(0)); } }
+            if SESSION_TEST.with(std::cell::Cell::get){eprintln!("LB+RB: fechar {:?}",target.as_ref().map(|t|t.title.clone()));}
+            closing=target.map(|t|(t,Instant::now()+std::time::Duration::from_millis(1500)));
+            launcher_stage=None;ui.bridge.stage=None;bridge.send(ui_bridge::Command::Dismiss);
+            ui.keyboard=None;ui.bridge.editing=None;ui.bridge.draft.clear();
+            // De volta ao menu: o rápido se há jogo aberto (dali se retoma), senão a Home.
+            ui.screen=layout::Screen::Console;ui.console.open(if active_game.is_some(){console_model::Page::Quick}else{console_model::Page::Home});
+            focus_dashboard(hwnd);dirty=true;
+        }
+        if closing.as_ref().is_some_and(|(_,at)|Instant::now()>=*at) {
+            if let Some((t,_))=closing.take() {
+                if bridge_win::check(&t).is_ok()&&IsWindowVisible(bridge_win::hwnd(&t)).as_bool() {
+                    let _=ShowWindowAsync(bridge_win::hwnd(&t),SW_MINIMIZE);
+                }
             }
         }
         if pending.quit {
@@ -3367,11 +3678,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         if let Some(engine) = sound.as_mut() {
                             engine.set_enabled(!engine.enabled());
                             ui.sound_on = engine.enabled();
-                            settings::save(&settings::Settings {
-                                sound: ui.sound_on,
-                                controller_icons: ui.controller_icons,
-                                bridge_auto: ui.bridge_auto,
-                            });
+                            save_prefs(&ui);
                         } else {
                             ui.catalogue_status =
                                 "esta maquina nao tem saida de audio".into();
@@ -3382,7 +3689,30 @@ unsafe fn run() -> windows::core::Result<()> {
                         else {
                             ui.bridge_auto=!ui.bridge_auto;
                             bridge.send(ui_bridge::Command::Auto(ui.bridge_auto));
-                            settings::save(&settings::Settings {sound:ui.sound_on,controller_icons:ui.controller_icons,bridge_auto:ui.bridge_auto});
+                            save_prefs(&ui);
+                        }
+                    }
+                    /* A TELA DO CONSOLE. Trocar de monitor reinicia a Vitrine nele
+                     * (o swap chain é do tamanho da tela). Com "jogos sempre
+                     * nesta tela", ela vira também a principal do Windows: é
+                     * onde jogos em tela cheia exclusiva abrem. */
+                    (layout::SettingsSection::Tela, row) if row < ui.monitors.len() => {
+                        let target = ui.monitors[row].clone();
+                        let current = monitors::index_of(&ui.monitors, &ui.monitor_id);
+                        ui.monitor_id = target.id.clone();
+                        save_prefs(&ui);
+                        if ui.games_follow {
+                            apply_primary(&target.id, &mut ui);
+                        }
+                        if current != Some(row) { restart_requested = true; running = false; }
+                    }
+                    (layout::SettingsSection::Tela, _) => {
+                        ui.games_follow = !ui.games_follow;
+                        save_prefs(&ui);
+                        if ui.games_follow {
+                            if let Some(screen) = monitors::chosen(&ui.monitors, &ui.monitor_id) {
+                                apply_primary(&screen.id, &mut ui);
+                            }
                         }
                     }
                     (layout::SettingsSection::Controle, action) => {
@@ -3391,7 +3721,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             2 => controller_glyphs::Preference::PlayStation,
                             _ => controller_glyphs::Preference::Auto,
                         };
-                        settings::save(&settings::Settings { sound: ui.sound_on, controller_icons: ui.controller_icons, bridge_auto: ui.bridge_auto });
+                        save_prefs(&ui);
                     }
                 }
             }
@@ -3726,7 +4056,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        if !background_test && !VISIVEL.with(std::cell::Cell::get) && !launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)) && shot.is_none() && !paint_behind {
+        if !background_test && !VISIVEL.with(std::cell::Cell::get) && !shown_elsewhere && !launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)) && shot.is_none() && !paint_behind {
             dirty = false;
             continue;
         }

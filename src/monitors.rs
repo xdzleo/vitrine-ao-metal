@@ -1,0 +1,378 @@
+//! A tela do console: qual monitor é dela, e como manter jogos nele.
+//!
+//! A IDENTIDADE É O CAMINHO DO MONITOR (`monitorDevicePath` do DisplayConfig),
+//! não `\\.\DISPLAY1`: o número GDI muda quando uma tela é ligada ou desligada,
+//! e a escolha da pessoa iria parar no monitor errado. O caminho junta o
+//! monitor e a saída de vídeo, e sobrevive a reinícios e a religar o cabo.
+//!
+//! POR QUE TORNAR A TELA PRINCIPAL DO WINDOWS: um jogo em tela cheia exclusiva
+//! escolhe a saída sozinho, quase sempre a principal, e janela nenhuma pode
+//! ser movida depois disso. Ser a principal é o único jeito documentado de
+//! garantir onde esses jogos abrem. As janelas sem borda e com borda, que podem
+//! ser movidas, são levadas para cá quando aparecem na outra tela.
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Devices::Display::*,
+        Foundation::*,
+        Graphics::Gdi::*,
+        UI::WindowsAndMessaging::*,
+    },
+};
+
+/// Um monitor ligado agora.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Monitor {
+    /// Identidade estável (caminho do monitor). Vazia se o driver não informa.
+    pub id: String,
+    /// "Odyssey G60SD"; o nome GDI quando o monitor não tem nome.
+    pub name: String,
+    /// `\\.\DISPLAY1`: só para falar com o GDI agora, nunca para guardar.
+    pub gdi: String,
+    /// Área do monitor em pixels físicos (o processo é DPI por monitor).
+    pub rect: RECT,
+    pub hz: u32,
+    pub primary: bool,
+}
+
+impl Monitor {
+    pub fn width(&self) -> i32 {
+        self.rect.right - self.rect.left
+    }
+    pub fn height(&self) -> i32 {
+        self.rect.bottom - self.rect.top
+    }
+    /// "2560 × 1440 · 144 Hz".
+    pub fn mode_label(&self) -> String {
+        if self.hz > 1 {
+            format!("{} × {} · {} Hz", self.width(), self.height(), self.hz)
+        } else {
+            format!("{} × {}", self.width(), self.height())
+        }
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn narrow(buffer: &[u16]) -> String {
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..end])
+}
+
+/// Nome amigável e caminho de cada saída ativa, por nome GDI.
+fn display_config_names() -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let (mut paths, mut modes) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != ERROR_SUCCESS {
+            return out;
+        }
+        let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths,
+            path_info.as_mut_ptr(),
+            &mut modes,
+            mode_info.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return out;
+        }
+        for path in path_info.iter().take(paths as usize) {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 {
+                continue;
+            }
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            target.header.adapterId = path.targetInfo.adapterId;
+            target.header.id = path.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut target.header) != 0 {
+                continue;
+            }
+            out.push((
+                narrow(&source.viewGdiDeviceName),
+                narrow(&target.monitorFriendlyDeviceName),
+                narrow(&target.monitorDevicePath),
+            ));
+        }
+    }
+    out
+}
+
+/// Os monitores ligados, o principal primeiro.
+pub fn list() -> Vec<Monitor> {
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let found = &mut *(data.0 as *mut Vec<(RECT, String, bool)>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            found.push((info.monitorInfo.rcMonitor, narrow(&info.szDevice), info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0));
+        }
+        BOOL(1)
+    }
+    let mut found: Vec<(RECT, String, bool)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(visit), LPARAM(&mut found as *mut _ as isize));
+    }
+    let names = display_config_names();
+    let mut monitors: Vec<Monitor> = found
+        .into_iter()
+        .map(|(rect, gdi, primary)| {
+            let (name, id) = names
+                .iter()
+                .find(|(g, _, _)| g.eq_ignore_ascii_case(&gdi))
+                .map(|(_, n, p)| (n.clone(), p.clone()))
+                .unwrap_or_default();
+            let hz = unsafe {
+                let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+                let device = wide(&gdi);
+                if EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+                    dm.dmDisplayFrequency
+                } else {
+                    0
+                }
+            };
+            Monitor {
+                name: if name.is_empty() { gdi.trim_start_matches("\\\\.\\").to_string() } else { name },
+                id: if id.is_empty() { gdi.clone() } else { id },
+                gdi,
+                rect,
+                hz,
+                primary,
+            }
+        })
+        .collect();
+    monitors.sort_by_key(|m| (!m.primary, m.rect.left, m.rect.top));
+    monitors
+}
+
+/// O monitor escolhido, se estiver ligado; senão o principal.
+///
+/// MONITOR DESLIGADO NÃO É ERRO: a TV da sala desligada não pode impedir a
+/// Vitrine de abrir. Ela abre na principal e volta para a TV quando a TV voltar
+/// (a escolha continua gravada).
+pub fn chosen(monitors: &[Monitor], id: &str) -> Option<Monitor> {
+    index_of(monitors, id).map(|i| monitors[i].clone())
+}
+
+/// A posição do monitor do console na lista (a mesma regra de `chosen`), sem
+/// copiar nada: o desenho das Configurações chama isto a cada quadro.
+pub fn index_of(monitors: &[Monitor], id: &str) -> Option<usize> {
+    monitors
+        .iter()
+        .position(|m| !id.is_empty() && m.id.eq_ignore_ascii_case(id))
+        .or_else(|| monitors.iter().position(|m| m.primary))
+        .or(if monitors.is_empty() { None } else { Some(0) })
+}
+
+/// O monitor onde a janela está (o de maior interseção).
+pub unsafe fn of_window(hwnd: HWND) -> HMONITOR {
+    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+}
+
+pub unsafe fn rect_of(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)
+}
+
+/// Torna `target` a tela principal do Windows, mantendo o arranjo: todas as
+/// telas andam pelo mesmo deslocamento, e a escolhida cai em (0, 0) — que é o
+/// que define a principal. É o "Tornar esta minha tela principal" das
+/// Configurações do Windows, gravado no banco de configurações de vídeo.
+///
+/// O ARRANJO INTEIRO NUMA CHAMADA SÓ (`SetDisplayConfig`). A primeira versão
+/// movia tela por tela com `ChangeDisplaySettingsEx`, começando pela principal
+/// atual — e o Windows recusa tirar a principal de (0, 0) enquanto ela ainda é
+/// a principal (DISP_CHANGE_FAILED). Nada mudava, nem a TV.
+pub fn make_primary(target: &Monitor) -> Result<(), String> {
+    set_primary(target, false)
+}
+
+/// O mesmo pedido, só validado (`SDC_VALIDATE`): nenhuma tela muda.
+pub fn validate_primary(target: &Monitor) -> Result<(), String> {
+    set_primary(target, true)
+}
+
+fn set_primary(target: &Monitor, validate_only: bool) -> Result<(), String> {
+    if target.primary {
+        return Ok(());
+    }
+    let (dx, dy) = (target.rect.left, target.rect.top);
+    unsafe {
+        let (mut path_count, mut mode_count) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) != ERROR_SUCCESS {
+            return Err("Não foi possível ler o arranjo das telas".into());
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut path_count, paths.as_mut_ptr(), &mut mode_count, modes.as_mut_ptr(), None)
+            != ERROR_SUCCESS
+        {
+            return Err("Não foi possível ler o arranjo das telas".into());
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        for mode in modes.iter_mut() {
+            if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                let position = &mut mode.Anonymous.sourceMode.position;
+                position.x -= dx;
+                position.y -= dy;
+            }
+        }
+        let flags = if validate_only {
+            SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+        } else {
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES
+        };
+        let result = SetDisplayConfig(Some(&paths), Some(&modes), flags);
+        if result != 0 {
+            return Err(format!("O Windows recusou tornar {} a tela principal (código {result})", target.name));
+        }
+    }
+    Ok(())
+}
+
+/// Onde uma janela deve ficar ao mudar de `from` para `to`.
+///
+/// Sem borda cobrindo a tela de origem (o "tela cheia sem bordas" dos jogos):
+/// cobre a tela nova inteira. Janela comum: mesmo tamanho (cortado à tela
+/// nova), na mesma posição relativa.
+pub fn moved_rect(window: RECT, from: RECT, to: RECT) -> RECT {
+    let (fw, fh) = (from.right - from.left, from.bottom - from.top);
+    let (tw, th) = (to.right - to.left, to.bottom - to.top);
+    let covers = window.left <= from.left && window.top <= from.top && window.right >= from.right && window.bottom >= from.bottom;
+    if covers || fw <= 0 || fh <= 0 {
+        return to;
+    }
+    let w = (window.right - window.left).min(tw);
+    let h = (window.bottom - window.top).min(th);
+    let rx = (window.left - from.left).clamp(0, (fw - (window.right - window.left)).max(0));
+    let ry = (window.top - from.top).clamp(0, (fh - (window.bottom - window.top)).max(0));
+    // Mesma proporção do espaço livre na tela nova.
+    let fx = if fw - (window.right - window.left) > 0 { rx as f32 / (fw - (window.right - window.left)) as f32 } else { 0.5 };
+    let fy = if fh - (window.bottom - window.top) > 0 { ry as f32 / (fh - (window.bottom - window.top)) as f32 } else { 0.5 };
+    let left = to.left + ((tw - w) as f32 * fx).round() as i32;
+    let top = to.top + ((th - h) as f32 * fy).round() as i32;
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// Leva a janela de outro processo para o monitor `to`, sem esperar por ela:
+/// um jogo travado não pode travar a Vitrine (`SWP_ASYNCWINDOWPOS`).
+/// Devolve se moveu.
+pub unsafe fn move_into(hwnd: HWND, to: HMONITOR) -> bool {
+    let from = of_window(hwnd);
+    if from == to {
+        return false;
+    }
+    let (Some(from_rect), Some(to_rect)) = (rect_of(from), rect_of(to)) else { return false };
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_err() {
+        return false;
+    }
+    /* JANELA QUE COBRE A TELA INTEIRA NÃO ANDA. É um jogo em tela cheia, e
+     * quando a janela nasce não dá para saber se é exclusiva: movê-la de saída
+     * de vídeo derrubou o Shadow of the Tomb Raider (tela cheia exclusiva no
+     * monitor 0). Jogos em tela cheia abrem na tela principal do Windows —
+     * por isso "Jogos sempre nesta tela" mantém a tela do console como a
+     * principal. Só janelas comuns são trazidas. */
+    if window.left <= from_rect.left && window.top <= from_rect.top && window.right >= from_rect.right && window.bottom >= from_rect.bottom {
+        return false;
+    }
+    let zoomed = IsZoomed(hwnd).as_bool();
+    if zoomed {
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+    }
+    let r = moved_rect(window, from_rect, to_rect);
+    let ok = SetWindowPos(
+        hwnd,
+        HWND::default(),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+    )
+    .is_ok();
+    if zoomed {
+        let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+    }
+    ok
+}
+
+/// A janela é da área de trabalho ou da barra de tarefas (de qualquer tela)?
+pub unsafe fn is_shell(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+    matches!(
+        String::from_utf16_lossy(&class[..n]).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+/// A janela em primeiro plano está na tela do console?
+///
+/// A área de trabalho cobre TODAS as telas, então para ela vale a tela sob o
+/// cursor: clicar na área de trabalho da outra tela é usar a outra tela.
+pub unsafe fn on_console_screen(foreground: HWND, dashboard: HWND) -> bool {
+    let console = of_window(dashboard);
+    if is_shell(foreground) {
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_ok() {
+            return MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) == console;
+        }
+        return true;
+    }
+    of_window(foreground) == console
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn janela_sem_borda_cobre_a_tela_nova_e_comum_mantem_tamanho() {
+        let tv = r(-1920, 0, 0, 1080);
+        let monitor = r(0, 0, 2560, 1440);
+        // Sem borda ocupando a TV inteira: cobre o monitor inteiro.
+        assert_eq!(moved_rect(tv, tv, monitor), monitor);
+        // Janela de 1280×720 no canto da TV: mesmo tamanho, mesmo canto.
+        assert_eq!(moved_rect(r(-1920, 0, -640, 720), tv, monitor), r(0, 0, 1280, 720));
+        // Centralizada na TV: centralizada no monitor.
+        assert_eq!(moved_rect(r(-1600, 180, -320, 900), tv, monitor), r(640, 360, 1920, 1080));
+        // Maior que a tela nova: cortada a ela.
+        assert_eq!(moved_rect(r(0, 0, 3840, 2160), r(0, 0, 3840, 2160), r(3840, 0, 5760, 1080)), r(3840, 0, 5760, 1080));
+    }
+
+    #[test]
+    fn escolha_ausente_cai_na_principal() {
+        let a = Monitor { id: "A".into(), primary: false, ..Default::default() };
+        let b = Monitor { id: "B".into(), primary: true, ..Default::default() };
+        let all = vec![b.clone(), a.clone()];
+        assert_eq!(chosen(&all, "a").map(|m| m.id), Some("A".into()));
+        assert_eq!(chosen(&all, "desligado").map(|m| m.id), Some("B".into()));
+        assert_eq!(chosen(&all, "").map(|m| m.id), Some("B".into()));
+        assert!(chosen(&[], "A").is_none());
+    }
+
+    #[test]
+    fn lista_os_monitores_ligados() {
+        let monitors = list();
+        assert!(!monitors.is_empty(), "nenhum monitor ligado");
+        assert!(monitors[0].primary, "a principal vem primeiro");
+        assert!(monitors.iter().all(|m| m.width() > 0 && m.height() > 0 && !m.id.is_empty()));
+    }
+}

@@ -419,7 +419,10 @@ unsafe fn game_window(p:&Process,hwnd:HWND)->bool {
     let mut class=[0u16;256];let n=GetClassNameW(hwnd,&mut class).max(0) as usize;
     if n==0{return false;}
     let class=String::from_utf16_lossy(&class[..n]);
-    class!="#32770" && launcher_profile(p).is_none_or(|profile|!profile.matches_class(&class))
+    // Mesma classe para launcher e jogo (Shadow of the Tomb Raider): o título decide.
+    let mut title=[0u16;256];let t=GetWindowTextW(hwnd,&mut title).max(0) as usize;
+    let title=String::from_utf16_lossy(&title[..t]);
+    class!="#32770" && launcher_profile(p).is_none_or(|profile|!profile.matches_class(&class)||profile.is_game_title(&title))
 }
 fn is_game_process(p:&Process)->bool {
     if !p.alive()||p.path().is_none(){return false;}

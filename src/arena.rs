@@ -293,8 +293,12 @@ mod tests {
     #[test]
     fn recusa_em_vez_de_crescer() {
         let arena = Arena::with_capacity(64);
-        assert!(arena.alloc_uninit::<u8>(65).is_none());
-        assert!(arena.alloc_uninit::<u8>(64).is_some());
+        // Com o privilégio de travar memória, o bloco vem em páginas grandes,
+        // arredondado para 2 MB. A regra vale para o tamanho que existe.
+        let real = arena.capacity;
+        assert!(arena.backing() == Backing::LargePages || real == 64);
+        assert!(arena.alloc_uninit::<u8>(real + 1).is_none());
+        assert!(arena.alloc_uninit::<u8>(real).is_some());
     }
 
     #[test]
