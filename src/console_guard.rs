@@ -82,6 +82,25 @@ pub unsafe fn foreground_root() -> HWND {
     foreground
 }
 
+/// The Steam client's main window (store/library), not one of its dialogs.
+/// Launching `steam://rungameid` brings it forward; on the console screen it
+/// only covers the dashboard, and a controller cannot dismiss it.
+pub unsafe fn is_steam_client(window: HWND) -> bool {
+    let Some(target) = crate::bridge_win::target(window) else {
+        return false;
+    };
+    target.class == "SDL_app"
+        && target.title == "Steam"
+        && target.exe.to_ascii_lowercase().ends_with("\\steamwebhelper.exe")
+}
+
+/// Any Steam client window ("Launching...", update and cloud dialogs). While
+/// the dashboard is opening a game they belong on the console screen, even
+/// though Steam creates them on the screen where its own client lives.
+pub unsafe fn is_steam_window(window: HWND) -> bool {
+    crate::bridge_win::target(window).is_some_and(|t| t.exe.to_ascii_lowercase().ends_with("\\steamwebhelper.exe"))
+}
+
 /// Inspect only on an OS foreground event, never in a frame/polling loop.
 pub unsafe fn allows_foreground(
     dashboard: HWND,

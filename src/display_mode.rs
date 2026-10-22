@@ -29,13 +29,28 @@ fn mode(dm: &DEVMODEW) -> Mode {
         hz: dm.dmDisplayFrequency,
     }
 }
+/// O monitor que as funções abaixo leem e mudam: a tela do console. Vazio, a
+/// principal do Windows (o comportamento de antes de existir a escolha).
+static DEVICE: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+pub fn set_device(gdi: &str) {
+    if let Ok(mut device) = DEVICE.lock() {
+        *device = gdi.encode_utf16().chain(std::iter::once(0)).collect();
+    }
+}
+fn device() -> Vec<u16> {
+    DEVICE.lock().map(|d| d.clone()).unwrap_or_default()
+}
+fn name(device: &[u16]) -> PCWSTR {
+    if device.is_empty() { PCWSTR::null() } else { PCWSTR(device.as_ptr()) }
+}
 pub fn current() -> Result<Mode, String> {
     unsafe {
         let mut dm = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        if !EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+        let device = device();
+        if !EnumDisplaySettingsW(name(&device), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
             return Err("Não foi possível ler a tela principal".into());
         }
         Ok(mode(&dm))
@@ -44,12 +59,13 @@ pub fn current() -> Result<Mode, String> {
 fn enumerate() -> Vec<DEVMODEW> {
     unsafe {
         let mut all = Vec::new();
+        let device = device();
         for index in 0..4096 {
             let mut dm = DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 ..Default::default()
             };
-            if !EnumDisplaySettingsW(PCWSTR::null(), ENUM_DISPLAY_SETTINGS_MODE(index), &mut dm)
+            if !EnumDisplaySettingsW(name(&device), ENUM_DISPLAY_SETTINGS_MODE(index), &mut dm)
                 .as_bool()
             {
                 break;
@@ -72,12 +88,15 @@ pub fn list() -> Vec<Mode> {
     modes
 }
 pub fn apply(value: Mode, flags: CDS_TYPE) -> Result<(), String> {
-    let dm = enumerate()
+    let mut dm = enumerate()
         .into_iter()
         .find(|dm| mode(dm) == value)
         .ok_or("O modo deixou de estar disponível no monitor")?;
+    // Trocar o modo não muda o lugar da tela no arranjo.
+    dm.dmFields &= !DM_POSITION;
+    let device = device();
     let result = unsafe {
-        ChangeDisplaySettingsExW(PCWSTR::null(), Some(&dm), HWND::default(), flags, None)
+        ChangeDisplaySettingsExW(name(&device), Some(&dm), HWND::default(), flags, None)
     };
     if result == DISP_CHANGE_SUCCESSFUL {
         Ok(())

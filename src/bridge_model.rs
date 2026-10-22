@@ -79,12 +79,19 @@ pub struct Profile {
     /// Owner-drawn launchers without UIA actions use controller mouse input.
     #[serde(default)]
     pub mouse_classes: Vec<String>,
+    /// Title fragments that mark the GAME window when launcher and game share a
+    /// window class. Shadow of the Tomb Raider build 492 draws both in
+    /// `TR11NxApp`; only the game's title carries "build". Without this the
+    /// game was presented as a launcher and closed after the launch deadline.
+    #[serde(default)]
+    pub game_titles: Vec<String>,
 }
 impl Profile {
     pub fn matches_class(&self, class: &str) -> bool {
         self.window_classes.is_empty() || self.window_classes.iter().any(|c|c==class)
     }
     pub fn controller_mouse(&self, class: &str) -> bool { self.mouse_classes.iter().any(|c|c==class) }
+    pub fn is_game_title(&self, title: &str) -> bool { self.game_titles.iter().any(|t| !t.is_empty() && title.contains(t.as_str())) }
 }
 pub fn profiles() -> Vec<Profile> {
     serde_json::from_str(include_str!("../launcher_profiles/builtin.json"))
@@ -124,7 +131,7 @@ pub fn classify<'a>(profiles: &'a [Profile], exe: &str) -> Option<&'a Profile> {
         .find(|p| p.executables.iter().any(|v| v.eq_ignore_ascii_case(file)))
 }
 pub fn classify_window<'a>(profiles: &'a [Profile], target: &Target) -> Option<&'a Profile> {
-    classify(profiles,&target.exe).filter(|p|p.matches_class(&target.class))
+    classify(profiles,&target.exe).filter(|p|p.matches_class(&target.class)&&!p.is_game_title(&target.title))
 }
 pub fn bounded(text: &str, count: usize) -> String {
     text.chars()
@@ -151,6 +158,9 @@ mod tests {
         t.class="#32770".into();assert!(classify_window(&p,&t).is_some());
         assert!(!classify_window(&p,&t).unwrap().controller_mouse(&t.class));
         t.class="cdcSystemWindowClass".into();assert!(classify_window(&p,&t).is_none());
+        // Build 492: same class, the game title carries "build".
+        t.class="TR11NxApp".into();t.title="Shadow of the Tomb Raider v1.0 build 492.0_64".into();assert!(classify_window(&p,&t).is_none());
+        t.title="Shadow of the Tomb Raider".into();assert!(classify_window(&p,&t).is_some());
         t.class="TR11NxApp".into();t.exe="D:/Other/FakeSOTTR.exe".into();assert!(classify_window(&p,&t).is_none());
         assert!(classify(&p,"REDlauncher.exe").unwrap().matches_class("Anything"));
     }

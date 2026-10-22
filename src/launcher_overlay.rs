@@ -26,6 +26,13 @@ impl Stage {
         let view=View{rect:[x as f32,y as f32,w as f32,h as f32],title:target.title.clone(),mouse};
         Ok(Self{target,original,view})
     }
+    /// The presented native window (for closing it with LB+RB).
+    pub fn target(&self)->&Target{&self.target}
+    /// Keep the presented window above a topmost dashboard (which is topmost
+    /// so the taskbar does not cover the console screen). Undone on drop.
+    pub unsafe fn raise(&self){
+        if self.valid(){let _=SetWindowPos(crate::bridge_win::hwnd(&self.target),HWND_TOPMOST,0,0,0,0,SWP_ASYNCWINDOWPOS|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+    }
     pub unsafe fn request_close(&self){
         // For a shared launcher this closes its current window, never kills the
         // shared client or its downloads. A newly created game window is not it.
@@ -45,7 +52,11 @@ impl Stage {
     }
 }
 impl Drop for Stage {fn drop(&mut self){unsafe{
-    if self.valid(){let _=SetWindowPos(crate::bridge_win::hwnd(&self.target),HWND::default(),self.original.left,self.original.top,0,0,SWP_ASYNCWINDOWPOS|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);}
+    if self.valid(){
+        let source=crate::bridge_win::hwnd(&self.target);
+        let _=SetWindowPos(source,HWND_NOTOPMOST,0,0,0,0,SWP_ASYNCWINDOWPOS|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        let _=SetWindowPos(source,HWND::default(),self.original.left,self.original.top,0,0,SWP_ASYNCWINDOWPOS|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    }
 }}}
 pub fn draw(list:&mut crate::layout::QuadList,t:&crate::theme::Theme,atlas:&crate::text::Atlas,fonts:&crate::layout::Fonts,ui:&crate::layout::UiState,w:f32,h:f32){
     use crate::theme::alpha;
@@ -62,11 +73,29 @@ pub fn draw(list:&mut crate::layout::QuadList,t:&crate::theme::Theme,atlas:&crat
         list.bordered(bx,s(65.),s(150.),s(70.),alpha(t.accent,0.12),alpha(t.accent,0.40),1.,s(18.));
         list.text_centered_y(body,bx+s(35.),s(65.),s(70.),&label,t.foreground);
     }
+    close_hint(list,atlas,fonts,ui,w,if ui.bridge.launch_remaining.is_some(){s(150.)}else{s(65.)},scale);
     let [left,top,width,height]=stage.rect;let p=s(14.);
     list.bordered(left-p,top-p,width+p*2.,height+p*2.,alpha(t.lighter_background,0.94),alpha(t.foreground,0.20),1.,s(16.));
     list.rect(left,top,width,height,t.dark_background,0.);
-    let controls=if stage.mouse{"Analógico: mouse    [A] Clicar    [B] Clique direito    [X] Esc"}else{"Direcional: selecionar    [A] Confirmar    [B] Esc    [X] Espaço"};
+    let controls=if stage.mouse{"Direcional: setas    Analógico: mouse    [A] Confirmar / clicar    [B] Voltar    [X] Esc"}else{"Direcional: selecionar    [A] Confirmar    [B] Esc    [X] Espaço"};
     list.prompt(small,ui,x,h-s(112.),controls,t.foreground);
     let note=if ui.bridge.launch_remaining.is_some(){"O controle volta ao jogo quando ele abrir. Se não abrir até o fim da contagem, a tentativa é cancelada."}else{"PS / Xbox: voltar à dashboard"};
     crate::console_layout::text(list,small,x,h-s(68.),note,w-2.*x,t.muted_text);
+}
+
+/// "LB + RB  Fechar janela", sempre à vista no canto de cima enquanto uma janela
+/// de fora estiver na frente: nada nesta tela pode prender quem só tem o
+/// controle. A largura é somada à mão (o texto e os dois botões) para a cápsula
+/// ser desenhada antes do texto, por baixo dele.
+pub fn close_hint(list:&mut crate::layout::QuadList,atlas:&crate::text::Atlas,fonts:&crate::layout::Fonts,ui:&crate::layout::UiState,w:f32,y:f32,scale:f32){
+    use crate::theme::alpha;
+    let s=|v:f32|v*scale;
+    let body=atlas.font(fonts.sub);
+    let hint="[LB] + [RB]  Fechar janela";
+    let buttons=if ui.controller_art{body.line_height*1.2*2.}else{body.measure("LBRB")};
+    let pw=buttons+body.measure(" +   Fechar janela")+s(56.);
+    let ph=s(70.);
+    let px=w-s(90.)-pw;
+    list.bordered(px,y,pw,ph,alpha(crate::glass::WHITE,0.10),alpha(crate::glass::WHITE,0.55),s(1.5),ph*0.5);
+    list.prompt(body,ui,px+s(28.),y+(ph-body.line_height)*0.5,hint,crate::glass::WHITE);
 }
