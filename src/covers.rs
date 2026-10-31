@@ -406,6 +406,14 @@ where
  * acontece quando a capa chega da rede, numa thread de fundo, e nunca no
  * caminho de abertura. */
 
+/// Se há alguma arte comprimida (`.bc7g`) na pasta. Só `--recomprimir` grava
+/// assim; o normal é cru, e aí o DirectStorage não precisa descomprimir nada.
+pub fn has_packed(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| e.path().extension().is_some_and(|x| x == "bc7g"))
+    })
+}
+
 /// Se as capas novas vão comprimidas para o disco. Falso pela medida acima.
 const GRAVAR_COMPRIMIDO: bool = false;
 fn codec() -> Option<&'static std::sync::Mutex<crate::dstorage::Codec>> {

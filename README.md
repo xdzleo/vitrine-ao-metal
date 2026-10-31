@@ -27,6 +27,11 @@ Sem passo de desfoque: dois modos novos no mesmo shader, a mesma chamada de
 desenho. Respeita "Mostrar animações" do Windows.
 Detalhes e medidas: [movimento e vidro](docs/MOTION-GLASS.md).
 
+Biblioteca, Catálogo e Downloads usam a mesma moldura da Home: barra de abas
+com lente, destaque do jogo em foco, grade de capas com anel que anda de capa
+em capa e entrada em cascata. Em 4K, o processo caiu de 260 MB para 133 MB
+residentes. Detalhes: [Biblioteca de console](docs/BIBLIOTECA-CONSOLE.md).
+
 ## Números
 
 A validação atual, sem PGO, está em [Home e menu rápido](docs/CONSOLE-MENU.md):

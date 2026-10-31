@@ -91,10 +91,17 @@ pub struct Font {
     pub ascent: f32,
     glyphs: HashMap<char, Glyph>,
     fallback: Glyph,
+    /// Latin-1 inteiro numa tabela direta. É quase todo texto da interface em
+    /// português, e cada letra desenhada passava por um hash; aqui é um índice.
+    latin: Box<[Glyph; 256]>,
 }
 
 impl Font {
     pub fn glyph(&self, ch: char) -> Glyph {
+        let code = ch as u32;
+        if code < 256 {
+            return self.latin[code as usize];
+        }
         *self.glyphs.get(&ch).unwrap_or(&self.fallback)
     }
 
@@ -326,12 +333,19 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
             shelf = shelf.max(cell_h);
         }
 
+        let mut latin = Box::new([fallback; 256]);
+        for (code, slot) in latin.iter_mut().enumerate() {
+            if let Some(glyph) = char::from_u32(code as u32).and_then(|c| glyphs.get(&c)) {
+                *slot = *glyph;
+            }
+        }
         fonts.push(Font {
             px: key.px,
             line_height: metrics.tmHeight as f32,
             ascent: metrics.tmAscent as f32,
             glyphs,
             fallback,
+            latin,
         });
 
         SelectObject(HDC(dc.0), previous_font);

@@ -153,6 +153,16 @@ const ENQUEUE_FLAG_NONE: u32 = 0;
  * erros dá aviso de compilação, e o segundo nem sequer daria erro em execução —
  * daria leitura silenciosamente errada. */
 
+/// Quem descomprime o que o DirectStorage lê.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decompression {
+    /// Cache cru: nada a descomprimir. Sem a memória da descompressão na placa
+    /// e sem as threads da CPU.
+    None,
+    Cpu,
+    Gpu,
+}
+
 /// `DSTORAGE_CONFIGURATION1`, 32 bytes. Vale para o processo inteiro e tem que
 /// ser dita ANTES de a fábrica existir — depois disso a biblioteca já decidiu.
 #[repr(C)]
@@ -502,7 +512,7 @@ impl DirectStorage {
         device: &ID3D12Device,
         capacity: u16,
         staging_mb: u32,
-        force_cpu_decompression: bool,
+        decompression: Decompression,
         allow_batch: bool,
         submit_threads: u32,
     ) -> Option<Self> {
@@ -547,7 +557,10 @@ impl DirectStorage {
                 let config = Configuration1 {
                     num_submit_threads: submit_threads,
                     disable_telemetry: 1,
-                    disable_gpu_decompression: force_cpu_decompression as i32,
+                    disable_gpu_decompression: (decompression != Decompression::Gpu) as i32,
+                    // `DSTORAGE_DISABLE_BUILTIN_CPU_DECOMPRESSION`: sem threads
+                    // de descompressão quando não há o que descomprimir.
+                    num_builtin_cpu_decompression_threads: if decompression == Decompression::None { -1 } else { 0 },
                     ..Default::default()
                 };
                 let _ = configure(&config);

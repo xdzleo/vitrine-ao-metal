@@ -69,6 +69,7 @@ mod installed_package;
 #[cfg(test)]
 mod scroll_regression_tests;
 mod layout;
+mod library_screen;
 mod library;
 mod presence;
 mod queue;
@@ -1055,9 +1056,14 @@ unsafe fn run() -> windows::core::Result<()> {
      * paralelismo e a fila, nao o estagio. Empate no tempo, entao ganha o que
      * reserva menos — parte do estagio sai da memoria de video. */
     let mut dstorage_staging: u32 = 4;
-    // Diagnostico: forca a descompressao pela CPU para saber se a placa estava
-    // mesmo descomprimindo. Se o tempo nao mudar, ela nunca esteve.
-    let mut dstorage_cpu_decomp = false;
+    /* QUEM DESCOMPRIME: `None` decide pelo cache. As capas ficam no disco sem
+     * compressão (o GDeflate foi medido e descartado, ver `dstorage.rs`), e
+     * então ninguém precisa descomprimir — mas a descompressão pela placa,
+     * ligada à toa, custava ~95 MB residentes a sessão inteira, e a da CPU
+     * deixava threads acordadas (repouso de 0,3% para 1,3% de um núcleo).
+     * Com o cache cru as duas ficam desligadas; com `.bc7g` (`--recomprimir`)
+     * volta a placa, que é a mais rápida medida. */
+    let mut dstorage_cpu_decomp: Option<bool> = None;
     /* O envio em lote do DirectStorage 1.3: mil e nove pedidos numa travessia
      * de COM em vez de mil e nove. A opcao desliga para medir contra o antigo. */
     let mut dstorage_batch = true;
@@ -1133,7 +1139,8 @@ unsafe fn run() -> windows::core::Result<()> {
             "--dstorage-staging" => {
                 dstorage_staging = args.next().and_then(|v| v.parse().ok()).unwrap_or(4);
             }
-            "--dstorage-cpu-decomp" => dstorage_cpu_decomp = true,
+            "--dstorage-cpu-decomp" => dstorage_cpu_decomp = Some(true),
+            "--dstorage-gpu-decomp" => dstorage_cpu_decomp = Some(false),
             "--dstorage-no-batch" => dstorage_batch = false,
             "--dstorage-threads" => {
                 dstorage_submit_threads =
@@ -1436,7 +1443,9 @@ unsafe fn run() -> windows::core::Result<()> {
         };
 
     let mut device: Option<ID3D12Device> = None;
+    mem_mark("antes do dispositivo");
     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+    mem_mark("dispositivo D3D12");
     let device = device.unwrap();
 
     /* Reflex, quando a placa é NVIDIA. `None` em qualquer outro caso, e isso
@@ -1457,7 +1466,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
     // O atlas já deve estar pronto; se não estiver, esperar aqui ainda é menos
     // do que ter feito os dois em sequência.
-    let (atlas, fonts) = atlas_thread
+    let (mut atlas, fonts) = atlas_thread
         .join()
         .expect("a thread do atlas caiu")?;
     let atlas_ms = atlas_start.elapsed().as_secs_f64() * 1000.0;
@@ -1488,6 +1497,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let swap_chain: IDXGISwapChain3 = factory
         .CreateSwapChainForHwnd(&queue, hwnd, &swap_desc, None, None)?
         .cast()?;
+    mem_mark("cadeia de troca");
     swap_chain.SetMaximumFrameLatency(1)?;
     let waitable: HANDLE = swap_chain.GetFrameLatencyWaitableObject();
 
@@ -1579,6 +1589,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * compressão. Ver `cover_array.rs`. */
     let descriptor_size =
         device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+    mem_mark("antes das capas");
     let mut cover_array = cover_array::CoverArray::new(
         &device,
         D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1591,6 +1602,7 @@ unsafe fn run() -> windows::core::Result<()> {
         cover_cache.len(),
         cover_array.capacity()
     );
+    mem_mark("vetor de capas");
 
     /* O VETOR DOS ÍCONES DE CONQUISTA, no terceiro descritor.
      *
@@ -1613,11 +1625,13 @@ unsafe fn run() -> windows::core::Result<()> {
         covers::ICON_SIDE,
         covers::ICON_SIDE,
     )?;
+    mem_mark("vetor de icones");
 
     // A cópia para a memória de vídeo passa por um buffer intermediário com o
     // passo de linha alinhado em 256 bytes, que é o que o DirectX exige.
     let row_pitch = (atlas.side as usize + 255) & !255;
     let upload_bytes = row_pitch * atlas.side as usize;
+    mem_mark("antes do envio do atlas");
     let atlas_upload = create_upload_buffer(&device, upload_bytes as u64)?;
 
     let mut mapped = std::ptr::null_mut();
@@ -1773,6 +1787,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- buffers de instância ---------------- */
     let quad_bytes = size_of::<Quad>();
     let region_bytes = MAX_QUADS * quad_bytes;
+    mem_mark("antes do buffer de instancias");
     let instance_buffer = create_upload_buffer(&device, (region_bytes * FRAME_COUNT as usize) as u64)?;
 
     // Mapeado uma vez e nunca desmapeado: mapear por quadro é uma ida ao
@@ -1801,14 +1816,14 @@ unsafe fn run() -> windows::core::Result<()> {
             RowPitch: row_pitch as u32,
         },
     };
-    let source = D3D12_TEXTURE_COPY_LOCATION {
+    let mut source = D3D12_TEXTURE_COPY_LOCATION {
         pResource: std::mem::ManuallyDrop::new(Some(atlas_upload.clone().into())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: footprint,
         },
     };
-    let destination = D3D12_TEXTURE_COPY_LOCATION {
+    let mut destination = D3D12_TEXTURE_COPY_LOCATION {
         pResource: std::mem::ManuallyDrop::new(Some(atlas_texture.clone().into())),
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
@@ -1832,6 +1847,17 @@ unsafe fn run() -> windows::core::Result<()> {
     fence.SetEventOnCompletion(fence_value, fence_event)?;
     WaitForSingleObjectEx(fence_event, INFINITE, false);
     fence_value += 1;
+
+    /* O ATLAS JÁ ESTÁ NA PLACA: as duas cópias dele na RAM saem agora.
+     *
+     * A região de envio (16 MB num monte de upload) e a cobertura na CPU
+     * (outros 16 MB) ficavam vivas a sessão inteira sem nunca mais serem
+     * lidas. As referências guardadas em `ManuallyDrop` para a cópia também
+     * seguravam a região: sem soltá-las, `drop` não liberava nada. */
+    std::mem::ManuallyDrop::drop(&mut source.pResource);
+    std::mem::ManuallyDrop::drop(&mut destination.pResource);
+    drop(atlas_upload);
+    atlas.coverage = Vec::new();
 
     let viewport = D3D12_VIEWPORT {
         Width: width as f32,
@@ -1863,6 +1889,12 @@ unsafe fn run() -> windows::core::Result<()> {
      * caminho comum quando não. Os dois entregam o mesmo resultado — a arte
      * inteira residente antes do primeiro quadro — e a única diferença é por
      * onde o dado passa. Qual valeu sai no relatório. */
+    let decompression = match dstorage_cpu_decomp {
+        Some(true) => dstorage::Decompression::Cpu,
+        Some(false) => dstorage::Decompression::Gpu,
+        None if covers::has_packed(cover_cache.root()) || covers::has_packed(icon_cache.root()) => dstorage::Decompression::Gpu,
+        None => dstorage::Decompression::None,
+    };
     let storage = if no_dstorage {
         None
     } else {
@@ -1870,12 +1902,13 @@ unsafe fn run() -> windows::core::Result<()> {
             &device,
             dstorage_capacity,
             dstorage_staging,
-            dstorage_cpu_decomp,
+            decompression,
             dstorage_batch,
             dstorage_submit_threads,
         )
     };
 
+    mem_mark("directstorage");
     let (preloaded, preload_ms) = match storage.as_ref() {
         Some(storage) => cover_array.preload_direct(&device, &queue, &cover_cache, storage)?,
         None => cover_array.preload_all(&device, &queue, &cover_cache)?,
@@ -1892,6 +1925,7 @@ unsafe fn run() -> windows::core::Result<()> {
         );
     }
 
+    mem_mark("capas carregadas");
     let mut console_textures = Vec::with_capacity(4);
     let mut console_ready = true;
     let mut controller_art_ready = false;
@@ -1910,7 +1944,13 @@ unsafe fn run() -> windows::core::Result<()> {
         console_textures.push(texture);
     }
     println!("arte do console             {} em {:.1} ms", if console_ready { "residente" } else { "sem pacote de arte" }, input::ticks_to_ms(input::qpc()-art_start));
+    /* O DIRECTSTORAGE SÓ SERVE À ABERTURA. Tudo o que estava em disco já subiu
+     * por ele; as capas que chegarem depois sobem pelo envio por quadro. Vivo,
+     * ele segurava a fila, as threads e a área intermediária — MEDIDO: 113 MB
+     * residentes a sessão inteira, quase metade do processo, para nada. */
+    drop(storage);
     // A arte horizontal da ficha (hero da Steam), no descritor 8.
+    mem_mark("arte do console");
     let mut hero_array = cover_array::CoverArray::fixed(&device,
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 8 },
         1, layout::HERO_W, layout::HERO_H)?;
@@ -1933,6 +1973,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * A lista de exemplo continua existindo para quem não tem loja nenhuma
      * instalada, e para `--games N`, que é como o custo por quadro é medido em
      * bibliotecas que ninguém tem. */
+    mem_mark("arte horizontal");
     let installed_start = input::qpc();
     /* A PASTA DE DOWNLOADS ENTRA NA VARREDURA, e é isto que faz um jogo baixado
      * ontem continuar na biblioteca hoje. As preferências do subsistema são
@@ -2053,6 +2094,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let input_thread = (!background_test && !(console_test && std::env::args().any(|a|a=="--test-input-only")))
         .then(||input::spawn(events.clone(), input_stats.clone()));
 
+    mem_mark("antes dos servicos");
     let service = xbox::Service::start();
     let mut xbox_version = 0u64;
 
@@ -2113,6 +2155,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * vira uma linha explicando — a regra da casa é que erro nunca derruba a
      * abertura. */
     let downloads = download::Service::start(catalogue.root().to_path_buf());
+    mem_mark("servicos iniciados");
     let mut downloads_version = 0u64;
     downloads.send(download::Command::Carregar);
     /* A VARIÁVEL DE BORDA, e não uma linha incondicional: mandar
@@ -2150,7 +2193,10 @@ unsafe fn run() -> windows::core::Result<()> {
         sources.send(sources::Command::Covers(art));
     }
 
-    if !sample_library { sources.send(sources::Command::LoadCached); }
+    if !sample_library {
+        sources.send(sources::Command::LoadCached);
+        ui.catalogue_sources = catalogue.urls().len();
+    }
     ui.sources_path = catalogue.list_path().to_string_lossy().to_string();
     if open_settings {
         ui.screen = layout::Screen::Settings;
@@ -2305,6 +2351,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut last_stats: Option<(u32, u32)> = None;
 
     let mut cpu_at_first_frame = 0f64;
+    mem_mark("antes do primeiro quadro");
     let mut wall_at_first_frame = Instant::now();
     let mut input_latencies: Vec<f64> = Vec::with_capacity(1024);
     let mut peak_quads = 0usize;
@@ -2444,7 +2491,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
             if ui.audio!=snapshot {ui.audio=snapshot;if ui.screen==layout::Screen::Console{dirty=true;}}
         }
-        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
+        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings|layout::Screen::Library|layout::Screen::Downloads) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
             let now=windows::Win32::System::SystemInformation::GetLocalTime();
             clock_at=Instant::now()+std::time::Duration::from_millis(wake::next_minute_ms(now.wSecond,now.wMilliseconds));
             // No formatting/allocation unless the displayed minute changes.
@@ -2815,7 +2862,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if held_tab.is_some(){wait.after(std::time::Duration::from_millis(400));}
             wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
             wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
-            if matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
+            if matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings|layout::Screen::Library|layout::Screen::Downloads) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
                 wait.at(Some(clock_at));
                 if ui.screen==layout::Screen::Console && ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
             }
@@ -3825,6 +3872,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     protected: row.protected,
                 })
                 .collect();
+            if !ui.sources.is_empty() || !snapshot.working {
+                ui.catalogue_sources = ui.sources.len();
+            }
             // A lista pode ter encolhido (fonte removida): o foco fica numa linha que existe.
             if layout::SettingsSection::ALL[ui.settings_section.min(layout::SettingsSection::ALL.len() - 1)] == layout::SettingsSection::Fontes {
                 let count = settings_screen::action_count(layout::SettingsSection::Fontes, &ui);
@@ -4222,6 +4272,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         // O movimento le o estado que a entrada deste quadro acabou de mudar.
+        ui.grid_columns = layout::grid_of(width as f32, height as f32, visible.len()).columns as usize;
         let motion_now = Instant::now();
         motion::step(&mut ui, (motion_now - motion_at).as_secs_f32());
         motion_at = motion_now;
@@ -4534,7 +4585,7 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
     let ui_px = |pixels: f32| (pixels * (width / 1920.0).max(0.75)).round() as u32;
     // O título sobre a capa acompanha a largura do cartão, que depende do
     // monitor; os outros tamanhos são fixos, como no original.
-    let cover_px = (card_width_for(width) * 0.078).max(12.0).round() as u32;
+    let cover_px = (card_width_for(width) * 0.105).max(14.0).round() as u32;
 
     let keys = [
         FontKey::new(ui_px(32.0), Weight::Bold),
@@ -4593,13 +4644,12 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
 /// A largura de um cartão para o monitor atual, usada só para escolher o
 /// tamanho da fonte do título sobre a capa antes de o atlas existir.
 fn card_width_for(width: f32) -> f32 {
-    let side = theme::metrics::page_side(width);
-    let grid = width - side * 2.0 - theme::metrics::GRID_RIGHT;
-    let columns = ((grid / theme::metrics::GRID_COLUMN_TARGET).floor() as u32).clamp(
-        theme::metrics::GRID_MIN_COLUMNS,
-        theme::metrics::GRID_MAX_COLUMNS,
-    );
-    grid / columns as f32 - theme::metrics::CARD_INSET_X * 2.0
+    library_screen::cover_width(width, width * 9.0 / 16.0)
+}
+
+/// A posição do filtro aberto na fileira de filtros.
+fn mode_slot(mode: library::Mode) -> usize {
+    layout::H_MODOS + library::Mode::ALL.iter().position(|m| *m == mode).unwrap_or(0)
 }
 
 /// Traduz o que chegou da janela em movimento de foco e rolagem.
@@ -4850,23 +4900,37 @@ fn apply_input(
      * todo console faz. Esquerda e direita andam entre as seis coisas, e `A`
      * age na que estiver em foco. */
     if let Focus::Header(at) = ui.focus {
-        let mut at = at.min(layout::HEADER_ITEMS - 1);
+        /* DUAS FILEIRAS NA BIBLIOTECA: no alto, downloads, ajustes e conta;
+         * acima da grade, os filtros e a busca. Esquerda e direita andam DENTRO
+         * da fileira — atravessar de uma para a outra de lado era o foco pular
+         * para o outro canto da tela. Nas outras abas só a do alto existe. */
+        let library_screen = ui.screen == layout::Screen::Library;
+        let at = at.min(layout::HEADER_ITEMS - 1);
+        let (low, high) = if at >= layout::H_DOWNLOADS || !library_screen {
+            (layout::H_DOWNLOADS, layout::HEADER_ITEMS - 1)
+        } else {
+            (0, layout::H_BUSCA)
+        };
+        let mut at = at.clamp(low, high);
         for _ in 0..pending.right {
-            at = (at + 1).min(layout::HEADER_ITEMS - 1);
+            at = (at + 1).min(high);
         }
         for _ in 0..pending.left {
-            at = at.saturating_sub(1);
+            at = at.saturating_sub(1).max(low);
         }
 
-        if pending.up > 0 && ui.screen == layout::Screen::Library {
-            ui.focus = Focus::Header(layout::H_DOWNLOADS + at.min(2));
-            return;
-        }
-        if pending.down > 0 {
-            ui.focus = if ui.screen == layout::Screen::Library {
-                if at >= layout::H_DOWNLOADS { Focus::Header(at - layout::H_DOWNLOADS) }
-                else { Focus::Sources(ui.source_filter) }
-            } else { Focus::Grid };
+        if library_screen && at < layout::H_DOWNLOADS {
+            // Filtros e busca: para cima as abas, para baixo a grade.
+            if pending.up > 0 {
+                ui.focus = Focus::Sources(ui.source_filter);
+                return;
+            }
+            if pending.down > 0 {
+                ui.focus = Focus::Grid;
+                return;
+            }
+        } else if pending.down > 0 {
+            ui.focus = if library_screen { Focus::Sources(ui.source_filter) } else { Focus::Grid };
             return;
         }
 
@@ -5000,8 +5064,9 @@ fn apply_input(
             ui.selected = 0;
             ui.scroll = 0.0;
         }
-        if pending.up > 0 { ui.focus = Focus::Header(0); }
-        if pending.down > 0 { ui.focus = Focus::Grid; }
+        // Para cima a barra do alto; para baixo, os filtros acima da grade.
+        if pending.up > 0 { ui.focus = Focus::Header(layout::H_DOWNLOADS); }
+        if pending.down > 0 { ui.focus = Focus::Header(mode_slot(ui.mode)); }
         return;
     }
 
@@ -5013,7 +5078,7 @@ fn apply_input(
          * direcional inteiro — e a tela vazia é exatamente onde a pessoa mais
          * precisa alcançar a busca para desfazer o filtro que a esvaziou. */
         if pending.up > 0 {
-            ui.focus = Focus::Sources(ui.source_filter);
+            ui.focus = Focus::Header(mode_slot(ui.mode));
         }
         return;
     }
@@ -5046,7 +5111,7 @@ fn apply_input(
     for _ in 0..pending.up {
         let next = grid_up(ui.selected, columns);
         if next == ui.selected && ui.selected < columns {
-            ui.focus = Focus::Sources(ui.source_filter);
+            ui.focus = Focus::Header(mode_slot(ui.mode));
             return;
         }
         ui.selected = next;
@@ -6021,15 +6086,27 @@ mod download_fiacao {
     #[test]
     fn fontes_sao_alcancaveis_mesmo_com_biblioteca_vazia() {
         let mut ui = UiState::default();
+        // Da grade vazia sobe para os filtros, e deles para as abas.
+        rodar(&tecla(|p| p.up = 1), &mut ui);
+        assert_eq!(ui.focus, Focus::Header(0));
         rodar(&tecla(|p| p.up = 1), &mut ui);
         assert_eq!(ui.focus, Focus::Sources(0));
         rodar(&tecla(|p| p.right = 1), &mut ui);
         rodar(&tecla(|p| p.accept = true), &mut ui);
         assert_eq!(layout::SOURCES[ui.source_filter].1, Some(library::Source::Steam));
         rodar(&tecla(|p| p.up = 1), &mut ui);
-        assert_eq!(ui.focus, Focus::Header(0));
-        rodar(&tecla(|p| p.up = 1), &mut ui);
         assert_eq!(ui.focus, Focus::Header(layout::H_DOWNLOADS));
+        // Andar de lado não atravessa para a outra fileira.
+        rodar(&tecla(|p| p.left = 3), &mut ui);
+        assert_eq!(ui.focus, Focus::Header(layout::H_DOWNLOADS));
+        rodar(&tecla(|p| p.down = 1), &mut ui);
+        assert_eq!(ui.focus, Focus::Sources(1));
+        rodar(&tecla(|p| p.down = 1), &mut ui);
+        assert_eq!(ui.focus, Focus::Header(0));
+        rodar(&tecla(|p| p.right = 9), &mut ui);
+        assert_eq!(ui.focus, Focus::Header(layout::H_BUSCA));
+        rodar(&tecla(|p| p.down = 1), &mut ui);
+        assert_eq!(ui.focus, Focus::Grid);
     }
 
     #[test]
@@ -6304,30 +6381,6 @@ mod download_fiacao {
         assert!(ui.token_draft.is_empty(), "o rascunho nao fica para tras");
         assert!(ui.query.is_empty(), "e nao foi parar na busca");
         assert!(ui.keyboard.is_none());
-    }
-
-    /// O CABEÇALHO INTEIRO ESCORREGANDO quando o segundo download entra na
-    /// fila. O rótulo muda de texto; a largura reservada, não.
-    #[test]
-    fn o_rotulo_do_chip_nao_muda_de_largura_reservada() {
-        let mut ui = UiState::default();
-        assert_eq!(layout::downloads_text(&ui), "Downloads");
-        ui.downloads_ativos = 3;
-        assert_eq!(layout::downloads_text(&ui), "Downloads 3");
-        ui.downloads_ativos = 99;
-        let maior = layout::downloads_text(&ui);
-        assert_eq!(maior, "Downloads 99");
-        /* A largura é reservada com ESTE texto — o mais largo possível — e os
-         * curtos são centralizados dentro dela. O teste do desenho seria uma
-         * medição de fonte; o que dá para afirmar aqui é que nenhum rótulo
-         * possível é mais comprido que o reservado. */
-        for n in 0..=99u8 {
-            ui.downloads_ativos = n;
-            assert!(
-                layout::downloads_text(&ui).len() <= maior.len(),
-                "com {n} o rotulo passou do reservado"
-            );
-        }
     }
 
     /// Um chip dizendo "JOGAR" que abre o Explorer é pior que um chip honesto.
@@ -6628,5 +6681,28 @@ mod ficha {
             .contains(&layout::DetailAction::SyncXbox));
         assert!(layout::DetailAction::visible(true)
             .contains(&layout::DetailAction::SyncXbox));
+    }
+}
+
+
+/// Memória privada e residente do processo, quando `VITRINE_MEM` está definida.
+/// Serve para achar quem ocupa RAM na abertura sem ferramenta externa.
+fn mem_mark(label: &str) {
+    if std::env::var_os("VITRINE_MEM").is_none() {
+        return;
+    }
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            &mut counters as *mut _ as *mut _,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+        .is_ok()
+    };
+    if ok {
+        eprintln!("memoria {label:<32} privada {:>7.1} MB  residente {:>7.1} MB",
+            counters.PrivateUsage as f64 / 1048576.0, counters.WorkingSetSize as f64 / 1048576.0);
     }
 }

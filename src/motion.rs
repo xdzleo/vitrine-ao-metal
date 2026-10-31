@@ -235,6 +235,24 @@ pub struct Motion {
     pub card_from: usize,
     seen_selected: usize,
     seen_filter: (u8, usize, usize),
+    /// A lente da barra de abas, a força dela e a cor que atravessa de aba.
+    pub tab_lens: Follow,
+    pub tab_on: Follow,
+    pub tab_color: Follow,
+    /// A lente dos filtros (todos, favoritos, recentes) e a força dela.
+    pub mode_lens: Follow,
+    pub mode_on: Follow,
+    /// O anel de foco da grade, em coluna e linha, e o quanto está aceso.
+    pub grid_col: Follow,
+    pub grid_row: Follow,
+    pub grid_on: Follow,
+    /// A cascata das capas ao entrar ou trocar de aba, e para que lado.
+    pub grid_in: Clock,
+    pub grid_dir: f32,
+    seen_shelf: (u8, usize),
+
+    /* downloads */
+    pub dl_row: Follow,
 
     /* teclado */
     pub key_x: Follow,
@@ -316,6 +334,22 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     let selected = ui.selected;
     let grid_focus = ui.focus == Focus::Grid;
     let filter = (ui.mode as u8, ui.source_filter, ui.query.len());
+    let source = ui.source_filter;
+    let shelf = (ui.mode as u8, ui.source_filter);
+    let tab_target = match ui.focus {
+        Focus::Sources(i) => i as f32,
+        _ => source as f32,
+    };
+    let tab_on = if matches!(ui.focus, Focus::Sources(_)) { 1.0 } else { 0.0 };
+    let mode_index = crate::library::Mode::ALL.iter().position(|m| *m == ui.mode).unwrap_or(0);
+    let (mode_target, mode_on) = match ui.focus {
+        Focus::Header(i) | Focus::Modes(i) if i < 3 => (i as f32, 1.0),
+        _ => (mode_index as f32, 0.0),
+    };
+    let columns = ui.grid_columns.max(1);
+    let ring_col = (ui.selected % columns) as f32;
+    let ring_row = (ui.selected / columns) as f32;
+    let download_sel = ui.download_sel as f32;
     let sheet = ui.download_sheet && screen == Screen::Detail;
     let sheet_row = ui.detail_option as f32;
     let sheet_start = crate::layout::sheet_start(ui.detail_option, ui.detail_options.len()) as f32;
@@ -333,6 +367,7 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     let mut moving = false;
 
     /* ---------------- tela e teclado ---------------- */
+    let first_screen = m.seen_screen.is_none();
     let entered = m.seen_screen != Some(screen);
     if entered {
         // A primeira tela da sessão já está lá; não entra de lugar nenhum.
@@ -495,6 +530,14 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
             }
         }
         Screen::Library => {
+            if entered {
+                m.tab_lens.snap(tab_target);
+                m.tab_on.snap(tab_on);
+                m.tab_color.snap(source as f32);
+                m.mode_lens.snap(mode_target);
+                m.mode_on.snap(mode_on);
+                m.grid_on.snap(if grid_focus { 1.0 } else { 0.0 });
+            }
             if entered || filter != m.seen_filter {
                 // Conteúdo novo não rola: ele aparece no lugar.
                 m.scroll.snap(scroll);
@@ -502,7 +545,31 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                 m.seen_selected = selected;
                 m.card_from = selected;
                 m.card_focus.finish();
+                m.grid_col.snap(ring_col);
+                m.grid_row.snap(ring_row);
             }
+            /* A CASCATA: ao chegar na Biblioteca ou trocar de aba ou filtro,
+             * as capas entram uma depois da outra, vindo do lado para onde a
+             * aba andou. Digitar na busca não dispara: cada letra seria uma
+             * onda. A primeira tela da sessão já está lá, como todas. */
+            if (entered && !first_screen) || (!entered && shelf != m.seen_shelf) {
+                m.grid_dir = if !entered && source != m.seen_shelf.1 {
+                    if source > m.seen_shelf.1 { 1.0 } else { -1.0 }
+                } else {
+                    0.0
+                };
+                m.grid_in.restart();
+            }
+            m.seen_shelf = shelf;
+            moving |= m.grid_in.step(dt, SECTION_IN + crate::library_screen::CASCADE_STEP * crate::library_screen::CASCADE_MAX);
+            moving |= m.tab_lens.step(tab_target, FOCUS_RATE, dt, 0.002);
+            moving |= m.tab_on.step(tab_on, EMPHASIS_RATE, dt, 0.004);
+            moving |= m.tab_color.step(source as f32, FOCUS_RATE * 0.6, dt, 0.002);
+            moving |= m.mode_lens.step(mode_target, FOCUS_RATE, dt, 0.002);
+            moving |= m.mode_on.step(mode_on, EMPHASIS_RATE, dt, 0.004);
+            moving |= m.grid_col.step(ring_col, FOCUS_RATE, dt, 0.002);
+            moving |= m.grid_row.step(ring_row, FOCUS_RATE, dt, 0.002);
+            moving |= m.grid_on.step(if grid_focus { 1.0 } else { 0.0 }, EMPHASIS_RATE, dt, 0.004);
             if selected != m.seen_selected {
                 m.card_from = m.seen_selected;
                 m.seen_selected = selected;
@@ -512,6 +579,12 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
             }
             moving |= m.card_focus.step(dt, CARD_FOCUS);
             moving |= m.scroll.step(scroll, SCROLL_RATE, dt, 0.25);
+        }
+        Screen::Downloads => {
+            if entered {
+                m.dl_row.snap(download_sel);
+            }
+            moving |= m.dl_row.step(download_sel, FOCUS_RATE, dt, 0.002);
         }
         _ => {}
     }
