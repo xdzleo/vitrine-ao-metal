@@ -1057,7 +1057,7 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
         let dy = ty + body.line_height + 4.0 * s;
         let max = f.x + f.w - 50.0 * s - tx;
         if !row.motivo.is_empty() {
-            text(list, micro, tx, dy, &row.motivo, max, theme.yellow);
+            text(list, micro, tx, dy, &row.motivo, max, if row.cor == 2 { theme.yellow } else { glass::SOFT });
         } else {
             let mut a = [0u8; 10];
             let mut b = [0u8; 10];

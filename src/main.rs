@@ -69,6 +69,8 @@ mod installed_package;
 #[cfg(test)]
 mod scroll_regression_tests;
 mod layout;
+mod hatch;
+mod instalador;
 mod library_screen;
 mod library;
 mod presence;
@@ -837,6 +839,8 @@ fn imprimir_fila() {
 fn fila_de_exemplo(n: usize) -> Vec<layout::DownloadRow> {
     let estados = [
         ("BAIXANDO", 0u8, 0.42, "18,4 MB/s", "faltam 51 min", ""),
+        ("DESCOMPACTANDO", 0, 0.63, "", "", "o arquivo encolhe enquanto o jogo sai: só precisa do espaço do jogo"),
+        ("INSTALANDO", 0, 0.5, "", "", "6 partes já lidas e apagadas · 14,2 GB liberados"),
         ("PREPARANDO NO REAL-DEBRID", 0, 0.0, "", "", ""),
         ("NA FILA", 3, 0.0, "", "", ""),
         (
@@ -3354,6 +3358,17 @@ unsafe fn run() -> windows::core::Result<()> {
                                 uri: uri.clone(),
                             });
                             ui.status = "entrou na fila de downloads".into();
+                        } else if installed::is_installer_target(&uri) {
+                            /* INSTALAR É PELA FILA, EM SILÊNCIO: nada de tela de
+                             * setup para operar com mouse. O jogo vai para a
+                             * pasta de downloads e cada parte do repack já lida
+                             * é apagada no caminho. A sessão de jogo não serve:
+                             * ela fecharia o "launcher" em 15 segundos. */
+                            downloads.send(download::Command::Instalar {
+                                titulo: lib.title(game).to_string(),
+                                setup: uri.clone(),
+                            });
+                            ui.status = format!("instalando {} — acompanhe em Downloads", lib.title(game));
                         } else {
                             /* SAIR DA FRENTE FAZ PARTE DE ABRIR O JOGO. A
                              * janela é sem borda e cobre o monitor inteiro; se
@@ -3407,7 +3422,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         Some("BAIXANDO") | Some("PREPARANDO NO REAL-DEBRID") | Some("NA FILA") => {
                             download::Command::Pausar(id)
                         }
-                        Some("PRONTA") => download::Command::Esquecer(id),
+                        Some("PRONTA") | Some("INSTALADO") => download::Command::Esquecer(id),
                         Some("ENTREGUE AO SISTEMA") => download::Command::Esquecer(id),
                         _ => download::Command::TentarAgora(id),
                     };
@@ -4008,9 +4023,11 @@ unsafe fn run() -> windows::core::Result<()> {
              * vez que a pessoa mexer no filtro, que é quando ela já está
              * esperando a tela mudar. */
             for pronto in snapshot.prontos.iter().skip(prontos_vistos) {
-                if !installed::is_playable_local_target(&pronto.alvo) { continue; }
+                if !installed::is_local_target(&pronto.alvo) { continue; }
+                // Depois de instalar, o cartão aponta para o setup; é ele que muda.
                 if let Some(i) = (0..lib.len())
-                    .find(|&i| !lib.target(i).is_empty() && lib.target(i) == pronto.uri)
+                    .find(|&i| !lib.target(i).is_empty()
+                        && (lib.target(i) == pronto.uri || (!pronto.antes.is_empty() && lib.target(i) == pronto.antes)))
                 {
                     lib.source[i] = library::Source::Local;
                     lib.set_target(i, &pronto.alvo);

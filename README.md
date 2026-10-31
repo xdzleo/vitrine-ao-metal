@@ -32,6 +32,16 @@ com lente, destaque do jogo em foco, grade de capas com anel que anda de capa
 em capa e entrada em cascata. Em 4K, o processo caiu de 260 MB para 133 MB
 residentes. Detalhes: [Biblioteca de console](docs/BIBLIOTECA-CONSOLE.md).
 
+## Do download ao jogo
+
+`.zip`, `.7z` e `.rar` descompactam sozinhos com o
+[HatchZip](https://github.com/xevrion/hatchzip), que corta o arquivo enquanto
+extrai: só precisa do espaço do jogo. Repacks com autoinstalador (FitGirl, DODI)
+viram um cartão "Instalar": a instalação é silenciosa, cada `.bin` já lido é
+apagado no caminho e o jogo entra na biblioteca. Se o instalador falhar depois de
+partes apagadas, o repack precisa ser baixado de novo.
+Detalhes e limites: [HatchZip e repacks](docs/HATCHZIP-E-REPACKS.md).
+
 ## Números
 
 A validação atual, sem PGO, está em [Home e menu rápido](docs/CONSOLE-MENU.md):

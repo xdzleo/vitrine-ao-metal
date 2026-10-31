@@ -2073,7 +2073,8 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
 pub fn rotulo_local(alvo: &str) -> &'static str {
     let baixo = alvo.to_ascii_lowercase();
     let nome = baixo.rsplit(['/', '\\']).next().unwrap_or(&baixo);
-    if nome.ends_with(".msi") || (nome.ends_with(".exe") && nome.starts_with("setup")) {
+    let parece_setup = (nome.contains("setup") || nome.contains("install")) && !nome.contains("unins");
+    if nome.ends_with(".msi") || (nome.ends_with(".exe") && parece_setup) {
         // O instalador roda porque ALGUÉM ESCOLHEU E APERTOU. Nada automático.
         return "INSTALAR";
     }

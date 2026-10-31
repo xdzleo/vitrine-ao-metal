@@ -56,6 +56,8 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/aria2");
     std::fs::create_dir_all(destination.join("media")).expect("criar pasta dos componentes");
     std::fs::copy("vendor/aria2/aria2c.exe",destination.join("media/aria2c.exe")).expect("copiar motor torrent verificado");
+    println!("cargo:rerun-if-changed=vendor/hatchzip");
+    std::fs::copy("vendor/hatchzip/hatchzip.exe",destination.join("media/hatchzip.exe")).expect("copiar extrator verificado");
     for name in ["ambient", "symbols", "brand", "controllers"] {
         let source = std::path::Path::new("assets/console").join(name);
         let target = destination.join("assets/console").join(name);

@@ -96,6 +96,8 @@ features = [
   # XAudio2: o som da navegacao. E a API que os jogos usam para exatamente
   # isto — latencia baixa, mistura de vozes, e nada acontecendo quando calado.
   "Win32_Media_Audio_XAudio2",
+  # Quem está com um .bin aberto, sem abrir o arquivo: o vigia da instalação.
+  "Win32_System_RestartManager",
   "Win32_Media_Audio",
 ]
 

@@ -118,6 +118,9 @@ pub struct Pronto {
     pub alvo: String,
     /// "jogavel" | "instalar" | "arquivos".
     pub estado: String,
+    /// O alvo que este pronto substitui (o `setup.exe`, quando a instalação
+    /// termina). Vazio quando o jogo acabou de sair da fila.
+    pub antes: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -179,6 +182,21 @@ pub enum Command {
     /// Troca a pasta de destino. Uma lista fechada de unidades, sem digitar.
     Pasta(String),
     TorrentSize(u64,u64),
+    /// Instala em silêncio o repack baixado, apagando cada parte já lida.
+    Instalar {
+        titulo: String,
+        setup: String,
+    },
+    /// INTERNO: a descompactação terminou.
+    ExtracaoFim {
+        id: u64,
+        fim: crate::hatch::Fim,
+    },
+    /// INTERNO: o instalador terminou.
+    InstalacaoFim {
+        n: u64,
+        resultado: crate::instalador::Resultado,
+    },
     /// INTERNO: a tarefa de transferência avisando o laço. Nunca vem de fora.
     Fim {
         id: u64,
@@ -459,7 +477,34 @@ struct Mundo {
     /// Só a segunda instância mostra isto; a primeira segura a trava.
     dona_da_fila: bool,
     inicio: std::time::Instant,
+    /// O próprio canal, para as threads de descompactar e instalar avisarem.
+    eu: tokio::sync::mpsc::UnboundedSender<Command>,
+    /// Descompactações em andamento, por tarefa.
+    extracoes: std::collections::HashMap<u64, Arc<crate::hatch::Progresso>>,
+    /// O motivo de uma descompactação que não terminou, por tarefa.
+    extracao_erro: std::collections::HashMap<u64, String>,
+    /// Instalações desta sessão. Linhas próprias na tela, fora da fila.
+    instalacoes: Vec<Instalacao>,
+    /// Repacks que falharam depois de perder partes: não adianta instalar de novo.
+    incompletos: std::collections::HashSet<PathBuf>,
 }
+
+/// Uma instalação silenciosa e o vigia dela.
+struct Instalacao {
+    n: u64,
+    titulo: String,
+    setup: PathBuf,
+    /// A tarefa da fila de onde o repack veio, quando ainda existe.
+    tarefa: Option<u64>,
+    uri: String,
+    destino: PathBuf,
+    progresso: Arc<crate::instalador::Progresso>,
+    /// `Some` quando terminou: deu certo? e a frase para a tela.
+    fim: Option<(bool, String)>,
+}
+
+/// Ids das linhas de instalação: fora do espaço dos ids da fila.
+const LINHA_INSTALACAO: u64 = 1 << 62;
 
 impl Mundo {
     fn agora(&self) -> u64 {
@@ -551,6 +596,11 @@ impl Service {
                         prontos_pendentes: Vec::new(),
                         dona_da_fila: true,
                         inicio: std::time::Instant::now(),
+                        eu: devolver.clone(),
+                        extracoes: std::collections::HashMap::new(),
+                        extracao_erro: std::collections::HashMap::new(),
+                        instalacoes: Vec::new(),
+                        incompletos: std::collections::HashSet::new(),
                     };
 
                     /* A TRAVA. Duas Vitrines abertas seriam dois escritores no
@@ -628,7 +678,18 @@ fn proximo_prazo(mundo: &Mundo) -> Option<Duration> {
         menor = Some(menor.map_or(em_segundos, |m| m.min(em_segundos)));
     }
 
+    /* DESCOMPACTAR E INSTALAR ANDAM SEM A FILA: o relógio fica armado
+     * enquanto um dos dois estiver vivo, e só enquanto. */
+    if trabalhando(mundo) {
+        menor = Some(menor.map_or(1, |m| m.min(1)));
+    }
+
     menor.map(|s| Duration::from_millis(if mundo.olhando&&mundo.fila.should_tick(){(s*1000).min(PUBLICA_MS)}else{(s*1000).max(PUBLICA_MS.min(1000))}))
+}
+
+/// Há descompactação ou instalação em andamento?
+fn trabalhando(mundo: &Mundo) -> bool {
+    !mundo.extracoes.is_empty() || mundo.instalacoes.iter().any(|i| i.fim.is_none())
 }
 
 /// Um giro dos relógios.
@@ -642,7 +703,9 @@ async fn tique(
     for (&id,cancel) in &mundo.cancelar{if mundo.fila.get(id).is_none_or(|j|j.state!=State::Transferindo){cancel.store(true,Ordering::Release);}}
     poll_debrid(mundo).await;
     poll_device(mundo).await;
-    publicar(mundo, worker, false);
+    // O progresso de descompactar e instalar não muda o resumo da fila.
+    let forcar = trabalhando(mundo);
+    publicar(mundo, worker, forcar);
     agendar(mundo, worker, devolver).await;
 }
 
@@ -679,6 +742,8 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
         .iter()
         .filter(|j| j.state.ativa())
         .count()
+        .saturating_add(mundo.extracoes.len())
+        .saturating_add(mundo.instalacoes.iter().filter(|i| i.fim.is_none()).count())
         .min(99) as u8;
     let falhas = mundo
         .fila
@@ -818,6 +883,22 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             String::new()
         };
 
+        /* DESCOMPACTANDO: a tarefa já está pronta na fila, e o que anda é o
+         * HatchZip. A barra é quanto do arquivo já foi consumido. */
+        let (rotulo, cor, fracao, motivo, tamanho) = if let Some(p) = mundo.extracoes.get(&id) {
+            (
+                "DESCOMPACTANDO",
+                0u8,
+                p.milesimos.load(Ordering::Relaxed) as f32 / 1000.0,
+                "o arquivo encolhe enquanto o jogo sai: só precisa do espaço do jogo".to_string(),
+                String::new(),
+            )
+        } else if let Some(erro) = mundo.extracao_erro.get(&id) {
+            ("NÃO DESCOMPACTOU", 2u8, fracao, format!("{erro} · A tenta de novo"), tamanho)
+        } else {
+            (rotulo, cor, fracao, motivo, tamanho)
+        };
+
         linhas.push(Linha {
             id,
             titulo: job.titulo.clone(),
@@ -838,9 +919,53 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             ),
         });
     }
-    // A velocidade é uma diferença entre duas leituras; a leitura de agora
-    // vira a base da próxima. Guardada aqui e não no laço do quadro.
-    linhas
+    // As instalações vêm primeiro: são o que a pessoa acabou de pedir.
+    let mut instalando: Vec<Linha> = mundo.instalacoes.iter().rev().map(linha_da_instalacao).collect();
+    instalando.append(&mut linhas);
+    instalando
+}
+
+fn partes_apagadas(n: u32) -> String {
+    if n == 1 { "1 parte já lida e apagada".into() } else { format!("{n} partes já lidas e apagadas") }
+}
+
+fn linha_da_instalacao(i: &Instalacao) -> Linha {
+    let p = &i.progresso;
+    let partes = p.partes.load(Ordering::Relaxed);
+    let atual = p.atual.load(Ordering::Relaxed);
+    let apagadas = p.apagadas.load(Ordering::Relaxed);
+    let liberados = p.liberados.load(Ordering::Relaxed);
+    let (rotulo, cor) = match &i.fim {
+        None => ("INSTALANDO", 0u8),
+        Some((true, _)) => ("INSTALADO", 1),
+        Some((false, _)) => ("FALHOU", 2),
+    };
+    let motivo = match &i.fim {
+        Some((_, frase)) => frase.clone(),
+        None if apagadas > 0 => format!(
+            "{} · {} liberados",
+            partes_apagadas(apagadas),
+            queue::tamanho(liberados)
+        ),
+        None => format!("instalando em {}", i.destino.display()),
+    };
+    Linha {
+        id: LINHA_INSTALACAO | i.n,
+        titulo: i.titulo.clone(),
+        rotulo: rotulo.into(),
+        tamanho: if partes > 0 && atual > 0 { format!("parte {atual} de {partes}") } else { String::new() },
+        velocidade: String::new(),
+        falta: String::new(),
+        motivo,
+        caminho: "instalação silenciosa".into(),
+        fracao: match &i.fim {
+            Some(_) => 1.0,
+            None if partes > 0 => (atual.saturating_sub(1) as f32 / partes as f32).clamp(0.0, 1.0),
+            None => 0.0,
+        },
+        cor,
+        arquivos: (0, 0),
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -855,12 +980,24 @@ async fn tratar(
 ) {
     let agora = mundo.agora();
     match comando {
-        Command::Carregar => {carregar(mundo);validar_conta(mundo).await;},
+        Command::Carregar => {carregar(mundo);retomar_extracoes(mundo);retomar_instalacoes(mundo);validar_conta(mundo).await;},
         Command::TorrentSize(id,total)=>{if let Some(job)=mundo.fila.get_mut(id){job.total=total;}},
         Command::Enfileirar { titulo, uri } => enfileirar(mundo, &titulo, &uri, None, agora),
         Command::EnfileirarPor { titulo, uri, pelo_debrid } => {
             enfileirar(mundo, &titulo, &uri, Some(pelo_debrid), agora)
         }
+        /* LINHAS QUE NÃO SÃO TAREFAS DA FILA. Instalação: `A` só tira da lista o
+         * que já terminou, e `X` não finge cancelar. Descompactação: `A` não
+         * recoloca na fila o que já baixou; depois de um erro, tenta de novo. */
+        Command::Retomar(id) | Command::TentarAgora(id) | Command::Esquecer(id) if id & LINHA_INSTALACAO != 0 => {
+            mundo.instalacoes.retain(|i| (LINHA_INSTALACAO | i.n) != id || i.fim.is_none());
+        }
+        Command::Cancelar(id) if id & LINHA_INSTALACAO != 0 => {
+            mundo.status = "a instalação não pode ser interrompida daqui: pela metade, nem jogo nem repack ficariam inteiros".into();
+        }
+        Command::Pausar(id) if id & LINHA_INSTALACAO != 0 => {}
+        Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracoes.contains_key(&id) => {}
+        Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracao_erro.contains_key(&id) => iniciar_extracao(mundo, id),
         Command::Pausar(id) => {
             marcar_cancelamento(mundo, id);
             mundo.fila.ceder_a_vaga(id, State::Pausada, agora);
@@ -875,6 +1012,10 @@ async fn tratar(
         }
         Command::Cancelar(id) => {
             marcar_cancelamento(mundo, id);
+            if let Some(extracao) = mundo.extracoes.get(&id) {
+                extracao.parar.store(true, Ordering::Release);
+            }
+            mundo.extracao_erro.remove(&id);
             /* CANCELAR DEIXA OS BYTES NO DISCO e diz a pasta. Apagar 40 GB num
              * aperto é a única coisa irreversível daqui, e a regra desta casa
              * — a mesma da sincronização com o Xbox — é que o irreversível se
@@ -917,6 +1058,9 @@ async fn tratar(
             }
         }
         Command::Fim { id, resultado } => terminou(mundo, id, resultado).await,
+        Command::ExtracaoFim { id, fim } => extracao_terminou(mundo, id, fim),
+        Command::Instalar { titulo, setup } => instalar(mundo, titulo, PathBuf::from(setup)),
+        Command::InstalacaoFim { n, resultado } => instalacao_terminou(mundo, n, resultado),
     }
     let _ = worker;
     let _ = devolver;
@@ -1012,6 +1156,12 @@ fn concluir(mundo: &mut Mundo, id: u64) {
     let Some(job) = mundo.fila.get(id).cloned() else {
         return;
     };
+    /* COMPACTADO: o HatchZip descompacta antes de o jogo virar jogo. O
+     * marcador sai só no fim, com o que a pasta tiver de verdade. */
+    if !crate::hatch::conjuntos(&job.pasta).is_empty() {
+        iniciar_extracao(mundo, id);
+        return;
+    }
     let pronto = escrever_marcador(&job);
     mundo.status = format!("{} terminou", job.titulo);
     mundo.prontos_pendentes.push(pronto);
@@ -2039,6 +2189,308 @@ fn carregar(mundo: &mut Mundo) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Descompactar (HatchZip)                                            */
+/* ------------------------------------------------------------------ */
+
+/// Descompacta, numa thread, todos os conjuntos da pasta da tarefa.
+fn iniciar_extracao(mundo: &mut Mundo, id: u64) {
+    let Some(job) = mundo.fila.get(id) else { return };
+    if mundo.extracoes.contains_key(&id) {
+        return;
+    }
+    let pasta = job.pasta.clone();
+    let progresso = Arc::new(crate::hatch::Progresso::default());
+    mundo.extracoes.insert(id, progresso.clone());
+    mundo.extracao_erro.remove(&id);
+    mundo.status = format!("descompactando {}", job.titulo);
+    let eu = mundo.eu.clone();
+    let _ = std::thread::Builder::new().name("vitrine-hatchzip".into()).spawn(move || {
+        let mut fim = crate::hatch::Fim::Ok;
+        // Um conjunto por vez; o primeiro que não termina para os outros.
+        for conjunto in crate::hatch::conjuntos(&pasta) {
+            progresso.milesimos.store(0, Ordering::Relaxed);
+            fim = crate::hatch::extrair(&conjunto, &pasta, &progresso);
+            if fim != crate::hatch::Fim::Ok {
+                break;
+            }
+        }
+        let _ = eu.send(Command::ExtracaoFim { id, fim });
+    });
+}
+
+fn extracao_terminou(mundo: &mut Mundo, id: u64, fim: crate::hatch::Fim) {
+    mundo.extracoes.remove(&id);
+    let Some(job) = mundo.fila.get(id).cloned() else { return };
+    if fim != crate::hatch::Fim::Ok {
+        mundo.status = format!("{}: {}", job.titulo, fim.frase());
+        mundo.extracao_erro.insert(id, fim.frase());
+        return;
+    }
+    let pronto = escrever_marcador(&job);
+    mundo.status = format!("{} pronto", job.titulo);
+    mundo.prontos_pendentes.push(pronto);
+}
+
+/// Na abertura: o que ficou pela metade continua. Tarefa pronta sem marcador
+/// é tarefa que não chegou ao fim: ou ainda há o que descompactar, ou a
+/// Vitrine fechou no instante entre terminar e escrever o marcador.
+fn retomar_extracoes(mundo: &mut Mundo) {
+    let pendentes: Vec<Job> = mundo
+        .fila
+        .jobs()
+        .iter()
+        .filter(|j| j.state == State::Pronta && j.pasta.is_dir())
+        .filter(|j| crate::hatch::tem_diario(&j.pasta) || !j.pasta.join("vitrine.jogo").exists())
+        .cloned()
+        .collect();
+    for job in pendentes {
+        if crate::hatch::tem_diario(&job.pasta) || !crate::hatch::conjuntos(&job.pasta).is_empty() {
+            iniciar_extracao(mundo, job.id);
+        } else {
+            let pronto = escrever_marcador(&job);
+            mundo.prontos_pendentes.push(pronto);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Instalar                                                           */
+/* ------------------------------------------------------------------ */
+
+/// Nome de pasta a partir do título: sem o que o Windows recusa.
+fn pasta_do_titulo(titulo: &str) -> String {
+    let limpo: String = titulo
+        .chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { ' ' } else { c })
+        .collect();
+    let limpo = limpo.split_whitespace().collect::<Vec<_>>().join(" ");
+    let limpo = limpo.trim_end_matches(['.', ' ']).to_string();
+    if limpo.is_empty() { "Jogo".into() } else { limpo }
+}
+
+fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
+    if mundo.instalacoes.iter().any(|i| i.fim.is_none() && i.setup == setup) {
+        mundo.status = format!("{titulo} ja esta instalando");
+        return;
+    }
+    if mundo.incompletos.contains(&setup) {
+        mundo.status = format!("{titulo}: partes do repack já foram apagadas; baixe de novo");
+        return;
+    }
+    if !setup.is_file() {
+        mundo.status = "o instalador não está mais na pasta".into();
+        return;
+    }
+    let tarefa = mundo.fila.jobs().iter().find(|j| crate::instalador::dentro(&j.pasta, &setup)).cloned();
+    /* O JOGO VAI PARA A MESMA PASTA DE DOWNLOADS, ao lado do repack: mesmo
+     * disco, então cada parte apagada vira espaço para o jogo que está saindo. */
+    let mut destino = mundo.pasta_destino().join(pasta_do_titulo(&titulo));
+    if tarefa.as_ref().is_some_and(|j| j.pasta == destino) {
+        destino = mundo.pasta_destino().join(format!("{} (instalado)", pasta_do_titulo(&titulo)));
+    }
+    let progresso = Arc::new(crate::instalador::Progresso::default());
+    let uri = tarefa.as_ref().map(|j| j.uri.clone()).unwrap_or_else(|| uri_do_marcador(&setup));
+    let n = registrar_instalacao(mundo, &titulo, &setup, tarefa.as_ref().map(|j| j.id), &uri, &destino, progresso.clone());
+    mundo.status = format!("instalando {titulo}");
+
+    /* O INSTALADOR NÃO DEPENDE DA VITRINE: se ela fechar, ele continua. Este
+     * bilhete é o que deixa a próxima abertura descobrir como terminou. */
+    let log = crate::instalador::novo_log();
+    if let Some(baixado) = pasta_do_repack(mundo, &setup) {
+        let partes = crate::instalador::partes_principais(setup.parent().unwrap_or(Path::new("."))).len();
+        let _ = std::fs::write(baixado.join(BILHETE), format!(
+            "titulo={}\nuri={uri}\nsetup={}\ndestino={}\nlog={}\npartes={partes}\n",
+            titulo.replace('\n', " "), setup.display(), destino.display(), log.display()
+        ));
+    }
+    let eu = mundo.eu.clone();
+    let _ = std::thread::Builder::new().name("vitrine-instalador".into()).spawn(move || {
+        let resultado = crate::instalador::instalar(&setup, &destino, &log, true, &progresso);
+        let _ = eu.send(Command::InstalacaoFim { n, resultado });
+    });
+}
+
+/// O bilhete de uma instalação em andamento, na pasta do repack.
+const BILHETE: &str = "vitrine.instalando";
+
+#[allow(clippy::too_many_arguments)]
+fn registrar_instalacao(
+    mundo: &mut Mundo,
+    titulo: &str,
+    setup: &Path,
+    tarefa: Option<u64>,
+    uri: &str,
+    destino: &Path,
+    progresso: Arc<crate::instalador::Progresso>,
+) -> u64 {
+    let n = mundo.instalacoes.iter().map(|i| i.n).max().unwrap_or(0) + 1;
+    mundo.instalacoes.push(Instalacao {
+        n,
+        titulo: titulo.to_string(),
+        setup: setup.to_path_buf(),
+        tarefa,
+        uri: uri.to_string(),
+        destino: destino.to_path_buf(),
+        progresso,
+        fim: None,
+    });
+    n
+}
+
+/// A pasta que a Vitrine criou para este repack: a filha direta da pasta de
+/// downloads onde o setup está, mesmo que ele more mais fundo nela.
+fn pasta_do_repack(mundo: &Mundo, setup: &Path) -> Option<PathBuf> {
+    let raiz = mundo.pasta_destino();
+    let mut atual = setup.parent()?;
+    while let Some(pai) = atual.parent() {
+        if pai == raiz {
+            return Some(atual.to_path_buf());
+        }
+        atual = pai;
+    }
+    None
+}
+
+/// O endereço de origem, para o cartão do catálogo: está no marcador do repack.
+fn uri_do_marcador(setup: &Path) -> String {
+    let mut pasta = setup.parent();
+    while let Some(p) = pasta {
+        if let Ok(texto) = std::fs::read_to_string(p.join("vitrine.jogo")) {
+            return texto.lines().find_map(|l| l.strip_prefix("uri=")).unwrap_or("").to_string();
+        }
+        pasta = p.parent();
+    }
+    String::new()
+}
+
+/// Na abertura: instalação que terminou (ou morreu) com a Vitrine fechada.
+fn retomar_instalacoes(mundo: &mut Mundo) {
+    let Ok(entradas) = std::fs::read_dir(mundo.pasta_destino()) else { return };
+    let bilhetes: Vec<(PathBuf, String)> = entradas
+        .flatten()
+        .map(|e| e.path())
+        .filter_map(|d| std::fs::read_to_string(d.join(BILHETE)).ok().map(|t| (d, t)))
+        .collect();
+    for (pasta, texto) in bilhetes {
+        let valor = |chave: &str| {
+            texto.lines().find_map(|l| l.strip_prefix(chave).and_then(|r| r.strip_prefix('='))).unwrap_or("").to_string()
+        };
+        let setup = PathBuf::from(valor("setup"));
+        let destino = PathBuf::from(valor("destino"));
+        let log = std::fs::read_to_string(valor("log")).unwrap_or_default();
+        let sucesso = crate::instalador::sucesso_no_log(&log);
+        // Ainda instalando: quem decide é a próxima abertura.
+        if !sucesso && crate::instalador::em_uso(&setup) == Some(true) {
+            continue;
+        }
+        let partes: u32 = valor("partes").parse().unwrap_or(0);
+        let restam = crate::instalador::partes_principais(setup.parent().unwrap_or(&pasta)).len() as u32;
+        let progresso = Arc::new(crate::instalador::Progresso::default());
+        progresso.partes.store(partes, Ordering::Relaxed);
+        progresso.apagadas.store(partes.saturating_sub(restam), Ordering::Relaxed);
+        let tarefa = mundo.fila.jobs().iter().find(|j| j.pasta == pasta).map(|j| j.id);
+        let n = registrar_instalacao(mundo, &valor("titulo"), &setup, tarefa, &valor("uri"), &destino, progresso);
+        let resultado = crate::instalador::Resultado {
+            ok: sucesso,
+            codigo: None,
+            pasta: crate::instalador::pasta_do_log(&log).or_else(|| destino.is_dir().then(|| destino.clone())),
+            motivo: "a instalação não terminou enquanto a Vitrine estava fechada".into(),
+        };
+        instalacao_terminou(mundo, n, resultado);
+    }
+}
+
+fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::Resultado) {
+    let raiz = mundo.pasta_destino();
+    let Some(idx) = mundo.instalacoes.iter().position(|i| i.n == n) else { return };
+    let apagadas = mundo.instalacoes[idx].progresso.apagadas.load(Ordering::Relaxed);
+    let titulo = mundo.instalacoes[idx].titulo.clone();
+    let setup_agora = mundo.instalacoes[idx].setup.clone();
+    let repack = pasta_do_repack(mundo, &setup_agora);
+    if let Some(pasta) = repack.as_deref() {
+        let _ = std::fs::remove_file(pasta.join(BILHETE));
+    }
+    if !resultado.ok {
+        let mut frase = resultado.motivo.clone();
+        if apagadas > 0 {
+            /* SEM AS PARTES, O "INSTALAR" NUNCA MAIS FUNCIONA. Sem marcador e
+             * sem tarefa, a próxima abertura mostra o jogo como "Baixar" de
+             * novo. O que restou no disco fica: é o que um torrent reaproveita. */
+            frase.push_str(&format!(" · {}: baixe de novo", partes_apagadas(apagadas)));
+            if let Some(pasta) = repack.as_deref() {
+                let _ = std::fs::remove_file(pasta.join("vitrine.jogo"));
+            }
+            if let Some(id) = mundo.instalacoes[idx].tarefa {
+                mundo.fila.remover(id);
+                apagar_tarefa(mundo, id);
+            }
+            mundo.incompletos.insert(setup_agora);
+        }
+        mundo.status = format!("{titulo}: a instalação não terminou");
+        mundo.instalacoes[idx].fim = Some((false, frase));
+        return;
+    }
+    let setup = mundo.instalacoes[idx].setup.clone();
+    let uri = mundo.instalacoes[idx].uri.clone();
+    let tarefa = mundo.instalacoes[idx].tarefa;
+    let baixado = tarefa.and_then(|id| mundo.fila.get(id)).map(|j| j.pasta.clone()).or(repack);
+    let pasta = resultado.pasta.clone();
+
+    /* SEM ACHAR O JOGO, NADA MUDA E NADA SAI. Apagar o repack de um jogo que
+     * não se sabe onde foi parar é o pior erro possível aqui. */
+    let Some((pasta, exe)) = pasta.and_then(|p| crate::instalador::executavel(&p).map(|e| (p, e))) else {
+        mundo.status = format!("{titulo}: instalador terminou");
+        mundo.instalacoes[idx].fim = Some((
+            true,
+            "o instalador terminou, mas não sei onde o jogo foi parar · repack mantido".to_string(),
+        ));
+        return;
+    };
+
+    /* O MARCADOR VAI PARA A PASTA DO JOGO quando ela está na pasta de
+     * downloads — é lá que a abertura procura. Senão fica na do download, que
+     * então não pode ser apagada. */
+    let marcador_no_jogo = pasta.parent().is_some_and(|p| p == raiz);
+    let alvo = exe.to_string_lossy().to_string();
+    let corpo = format!(
+        "# O que a Vitrine instalou aqui. E isto que faz o jogo continuar na\n\
+         # biblioteca depois de fechar e abrir.\n\
+         titulo={}\nuri={}\nalvo={}\nestado=jogavel\n",
+        titulo.replace('\n', " "), uri, alvo
+    );
+    let onde = if marcador_no_jogo { pasta.clone() } else { baixado.clone().unwrap_or_else(|| pasta.clone()) };
+    let _ = std::fs::write(onde.join("vitrine.jogo"), corpo);
+
+    // O repack sai inteiro, com as travas: na dúvida, fica.
+    let frase_limpeza = match baixado.as_deref() {
+        Some(baixado) if marcador_no_jogo => match crate::instalador::recusa_apagar(baixado, &raiz, Some(&pasta)) {
+            None => {
+                if std::fs::remove_dir_all(baixado).is_ok() {
+                    if let Some(id) = tarefa {
+                        mundo.fila.remover(id);
+                        apagar_tarefa(mundo, id);
+                    }
+                    "repack apagado".to_string()
+                } else {
+                    "não consegui apagar o resto do repack".to_string()
+                }
+            }
+            Some(motivo) => format!("repack mantido: {motivo}"),
+        },
+        _ => "repack mantido: o jogo foi instalado fora da pasta de downloads".to_string(),
+    };
+    mundo.status = format!("{titulo} instalado");
+    mundo.instalacoes[idx].fim = Some((true, format!("instalado em {} · {frase_limpeza}", pasta.display())));
+    mundo.prontos_pendentes.push(Pronto {
+        uri,
+        titulo,
+        alvo,
+        estado: "jogavel".into(),
+        antes: setup.to_string_lossy().to_string(),
+    });
+}
+
 /// Escreve `vitrine.jogo` e devolve o que a interface precisa saber.
 ///
 /// É ISTO QUE FECHA O CICLO: sem o marcador, o subsistema deposita um arquivo
@@ -2062,19 +2514,15 @@ fn escrever_marcador(job: &Job) -> Pronto {
         titulo: job.titulo.clone(),
         alvo,
         estado,
+        antes: String::new(),
     }
 }
 
 /// Olha a pasta uma vez, no fim, e decide o que a ficha oferece.
 ///
-/// A LIMITAÇÃO QUE ACEITO, ESCRITA: um repack cujo conteúdo é `.rar` termina
-/// em "ABRIR A PASTA", e abrir pasta é Explorer, que não se opera com
-/// controle. Não extraio — é onde moram os defeitos mais sutis do subsistema
-/// equivalente da referência (a pasta renomeada pela extração invalidando o
-/// registro lido antes; o `statSync` estourando entre o `existsSync` e ele
-/// porque o antivírus segurou o arquivo; o instalador disparado sobre pasta
-/// pela metade). O que este desenho garante é que a PESSOA SAIBA DISSO pelo
-/// cartão e pela ficha, em vez de descobrir sozinha.
+/// Roda DEPOIS da descompactação (`hatch.rs`). Compactado que sobrou é extração
+/// que não terminou (sem espaço, com senha), e aí nada abaixo da pasta é
+/// oferecido: um instalador numa pasta pela metade é o defeito clássico.
 pub fn varrer_pasta(pasta: &Path) -> (String, String) {
     let mut instalador = None;
     let mut jogavel = None;
@@ -2105,13 +2553,21 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
         }
     }
 
-    if let Some(exe) = jogavel {
+    /* O INSTALADOR RECONHECIDO PELO BINÁRIO GANHA: a pasta de um repack tem
+     * outros `.exe` (o QuickSFV da FitGirl) que não são o jogo. Depois da
+     * descompactação o jogo costuma estar uma pasta abaixo, e a busca desce. */
+    if !tem_arquivo {
+        if let Some(setup) = crate::instalador::achar(pasta) {
+            return (setup.to_string_lossy().to_string(), "instalar".into());
+        }
+    }
+    let abaixo = (!tem_arquivo).then(|| crate::instalador::executavel(pasta)).flatten();
+    if let Some(exe) = jogavel.or(abaixo) {
         return (exe.to_string_lossy().to_string(), "jogavel".into());
     }
     if let Some(setup) = instalador {
         return (setup.to_string_lossy().to_string(), "instalar".into());
     }
-    let _ = tem_arquivo;
     (pasta.to_string_lossy().to_string(), "arquivos".into())
 }
 
@@ -2517,6 +2973,264 @@ mod tests {
             }
         });
         porta
+    }
+
+    fn zip_de(arquivos: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut bytes);
+            let op = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (nome, corpo) in arquivos {
+                z.start_file(*nome, op).unwrap();
+                std::io::Write::write_all(&mut z, corpo).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        bytes.into_inner()
+    }
+
+    fn esperar_pronto(servico: &Service, visto: &mut u64, segundos: u64) -> Option<Pronto> {
+        let comeco = std::time::Instant::now();
+        while comeco.elapsed().as_secs() < segundos {
+            if let Some(retrato) = servico.poll(visto) {
+                if let Some(p) = retrato.prontos.first() {
+                    return Some(p.clone());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// Um jogo portátil em `.zip`: o HatchZip descompacta, o arquivo some e o
+    /// executável é achado uma pasta abaixo.
+    #[test]
+    fn zip_baixado_vira_jogo_e_o_arquivo_some() {
+        let raiz = temp("zip-vira-jogo");
+        let zip = zip_de(&[
+            ("Jogo/Jogo.exe", b"MZ".iter().copied().chain(std::iter::repeat_n(7u8, 1024 * 1024)).collect()),
+            ("Jogo/dados.pak", vec![9u8; 2 * 1024 * 1024]),
+            ("Jogo/_CommonRedist/vcredist_x64.exe", vec![1u8; 4 * 1024 * 1024]),
+        ]);
+        let porta = servidor_de_teste(zip);
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Enfileirar {
+            titulo: "Jogo Compactado".into(),
+            uri: format!("http://127.0.0.1:{porta}/Jogo.zip"),
+        });
+        let mut visto = 0u64;
+        let pronto = esperar_pronto(&servico, &mut visto, 60).expect("nao ficou pronto");
+        assert_eq!(pronto.estado, "jogavel", "alvo: {}", pronto.alvo);
+        assert!(pronto.alvo.ends_with("Jogo.exe"), "{}", pronto.alvo);
+        let alvo = PathBuf::from(&pronto.alvo);
+        let pasta = alvo.parent().unwrap().parent().unwrap();
+        assert!(!pasta.join("Jogo.zip").exists(), "o arquivo compactado tinha que ter sumido");
+        assert_eq!(std::fs::metadata(alvo.parent().unwrap().join("dados.pak")).unwrap().len(), 2 * 1024 * 1024);
+        assert!(pasta.join("vitrine.jogo").exists());
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Nome de pasta a partir de título: o que o Windows recusa sai.
+    #[test]
+    fn pasta_do_titulo_e_valida() {
+        assert_eq!(pasta_do_titulo("Hades II: Edição <Final>?"), "Hades II Edição Final");
+        assert_eq!(pasta_do_titulo("  A/B\\C.  "), "A B C");
+        assert_eq!(pasta_do_titulo("???"), "Jogo");
+    }
+
+    fn repack_de_teste(setup: &Path) -> Vec<u8> {
+        let mut arquivos: Vec<(String, Vec<u8>)> = vec![("setup.exe".into(), std::fs::read(setup).unwrap())];
+        for i in 1..=4 {
+            arquivos.push((format!("fg-0{i}.bin"), vec![i as u8; 1024 * 1024]));
+        }
+        arquivos.push(("fg-optional-bonus.bin".into(), vec![9u8; 1024]));
+        arquivos.push(("MD5/QuickSFV.EXE".into(), b"MZ nao sou o jogo".to_vec()));
+        let refs: Vec<(&str, Vec<u8>)> = arquivos.iter().map(|(n, c)| (n.as_str(), c.clone())).collect();
+        zip_de(&refs)
+    }
+
+    /// O ciclo que a pessoa vê: baixa em `.zip`, o HatchZip descompacta, o
+    /// cartão vira "Instalar", o instalador roda em silêncio, as partes já
+    /// lidas somem NO CAMINHO, o jogo entra na biblioteca e o repack sai.
+    #[test]
+    #[ignore = "scripts/repack-smoke.py compila o instalador de teste"]
+    fn repack_da_fila_ao_jogo_instalado() {
+        let setup = PathBuf::from(std::env::var("VITRINE_REPACK_SETUP").unwrap());
+        let raiz = PathBuf::from(std::env::var("VITRINE_REPACK_ROOT").unwrap()).join("ok");
+        let _ = std::fs::remove_dir_all(&raiz);
+        std::fs::create_dir_all(&raiz).unwrap();
+        let porta = servidor_de_teste(repack_de_teste(&setup));
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Enfileirar {
+            titulo: "Repack de Teste".into(),
+            uri: format!("http://127.0.0.1:{porta}/Repack.zip"),
+        });
+        let mut visto = 0u64;
+        let pronto = esperar_pronto(&servico, &mut visto, 60).expect("o repack nao ficou pronto");
+        assert_eq!(pronto.estado, "instalar", "o QuickSFV nao e o jogo; alvo: {}", pronto.alvo);
+        assert!(pronto.alvo.to_ascii_lowercase().ends_with("setup.exe"), "{}", pronto.alvo);
+        assert!(crate::installed::is_installer_target(&pronto.alvo));
+        let setup_baixado = PathBuf::from(&pronto.alvo);
+        let pasta = setup_baixado.parent().unwrap().to_path_buf();
+        assert!(!pasta.join("Repack.zip").exists());
+        assert_eq!(crate::installed::vitrine_games(&raiz.join("Jogos")).len(), 1, "o cartao 'Instalar' volta na abertura");
+
+        servico.send(Command::Instalar { titulo: "Repack de Teste".into(), setup: pronto.alvo.clone() });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(pasta.join(BILHETE).exists(), "o bilhete deixa a proxima abertura saber como terminou");
+        let (mut sumiu_durante, mut ultima, mut instalado) = (Vec::new(), String::new(), None);
+        let comeco = std::time::Instant::now();
+        while comeco.elapsed().as_secs() < 180 {
+            for i in 1..=4 {
+                let nome = format!("fg-0{i}.bin");
+                // Com o setup fora, já é a limpeza final, e não o vigia.
+                let ainda_instalando = ultima == "INSTALANDO" && pasta.join("setup.exe").exists();
+                if ainda_instalando && !pasta.join(&nome).exists() && !sumiu_durante.contains(&nome) {
+                    println!("  {:>5.1} s  {nome} apagada durante a instalacao", comeco.elapsed().as_secs_f32());
+                    sumiu_durante.push(nome);
+                }
+            }
+            if let Some(retrato) = servico.poll(&mut visto) {
+                if let Some(l) = retrato.linhas.iter().find(|l| l.caminho == "instalação silenciosa") {
+                    if l.rotulo != ultima {
+                        println!("  {:>5.1} s  {} {}", comeco.elapsed().as_secs_f32(), l.rotulo, l.motivo);
+                        ultima = l.rotulo.clone();
+                    }
+                    if l.rotulo != "INSTALANDO" {
+                        instalado = retrato.prontos.iter().find(|p| !p.antes.is_empty()).cloned();
+                        assert_eq!(l.rotulo, "INSTALADO", "{}", l.motivo);
+                        assert!(l.motivo.contains("repack apagado"), "{}", l.motivo);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(sumiu_durante, ["fg-01.bin", "fg-02.bin", "fg-03.bin"], "a ultima parte so sai no fim");
+
+        let instalado = instalado.expect("a instalacao nao avisou a biblioteca");
+        assert_eq!(instalado.estado, "jogavel");
+        assert_eq!(instalado.antes, pronto.alvo, "o cartao troca o setup pelo jogo");
+        assert!(instalado.alvo.ends_with("Jogo.exe"), "{}", instalado.alvo);
+        let destino = raiz.join("Jogos").join("Repack de Teste");
+        assert_eq!(PathBuf::from(&instalado.alvo).parent().unwrap(), destino);
+        assert!(!pasta.exists(), "o repack tinha que ter saido");
+        let achados = crate::installed::vitrine_games(&raiz.join("Jogos"));
+        assert_eq!(achados.len(), 1, "o jogo volta na proxima abertura");
+        assert_eq!(achados[0].target, instalado.alvo);
+        drop(servico);
+        // Desfaz o registro de desinstalação que o instalador de teste criou.
+        let _ = std::process::Command::new(destino.join("unins000.exe")).args(["/VERYSILENT", "/SUPPRESSMSGBOXES"]).status();
+    }
+
+    /// Se o instalador falhar no meio, a tela diz que o repack ficou
+    /// incompleto, nada mais é apagado e o resto continua lá.
+    #[test]
+    #[ignore = "scripts/repack-smoke.py compila o instalador de teste"]
+    fn repack_que_falha_no_meio_nao_apaga_o_resto() {
+        let setup = PathBuf::from(std::env::var("VITRINE_REPACK_SETUP_FALHA").unwrap());
+        let raiz = PathBuf::from(std::env::var("VITRINE_REPACK_ROOT").unwrap()).join("falha");
+        let _ = std::fs::remove_dir_all(&raiz);
+        std::fs::create_dir_all(&raiz).unwrap();
+        let porta = servidor_de_teste(repack_de_teste(&setup));
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Enfileirar {
+            titulo: "Repack Quebrado".into(),
+            uri: format!("http://127.0.0.1:{porta}/Repack.zip"),
+        });
+        let mut visto = 0u64;
+        let pronto = esperar_pronto(&servico, &mut visto, 60).expect("o repack nao ficou pronto");
+        let pasta = PathBuf::from(&pronto.alvo).parent().unwrap().to_path_buf();
+        servico.send(Command::Instalar { titulo: "Repack Quebrado".into(), setup: pronto.alvo.clone() });
+        let comeco = std::time::Instant::now();
+        let mut fim = None;
+        while comeco.elapsed().as_secs() < 120 && fim.is_none() {
+            if let Some(retrato) = servico.poll(&mut visto) {
+                fim = retrato.linhas.iter()
+                    .find(|l| l.caminho == "instalação silenciosa" && l.rotulo != "INSTALANDO")
+                    .cloned();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let fim = fim.expect("a falha nunca apareceu na tela");
+        println!("  {} {}", fim.rotulo, fim.motivo);
+        assert_eq!(fim.rotulo, "FALHOU", "{}", fim.motivo);
+        assert!(pasta.join("setup.exe").exists(), "o repack fica");
+        assert!(pasta.join("fg-03.bin").exists() && pasta.join("fg-04.bin").exists(), "o que nao foi lido fica");
+        assert!(fim.motivo.contains("baixe de novo"), "{}", fim.motivo);
+        // Sem a parte apagada o setup não instala mais: o cartão volta a "Baixar".
+        assert!(crate::installed::vitrine_games(&raiz.join("Jogos")).is_empty());
+        assert!(!pasta.join(BILHETE).exists());
+    }
+
+    /// A Vitrine fechou com o instalador rodando e ele terminou sozinho: a
+    /// abertura seguinte acha o bilhete, confere o log e fecha o ciclo.
+    #[test]
+    fn instalacao_que_terminou_com_a_vitrine_fechada() {
+        let raiz = temp("retoma-instalacao");
+        let jogos = raiz.join("Jogos");
+        let repack = jogos.join("Hades [abc]");
+        let destino = jogos.join("Hades");
+        std::fs::create_dir_all(&repack).unwrap();
+        std::fs::create_dir_all(&destino).unwrap();
+        std::fs::write(destino.join("Hades.exe"), b"MZ").unwrap();
+        std::fs::write(repack.join("setup.exe"), b"MZ").unwrap();
+        let log = raiz.join("instalacao.log");
+        std::fs::write(&log, "Installation process succeeded.\n").unwrap();
+        std::fs::write(repack.join(BILHETE), format!(
+            "titulo=Hades\nuri=magnet:x\nsetup={}\ndestino={}\nlog={}\npartes=0\n",
+            repack.join("setup.exe").display(), destino.display(), log.display()
+        )).unwrap();
+
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        let mut visto = 0u64;
+        let pronto = esperar_pronto(&servico, &mut visto, 20).expect("a abertura nao fechou o ciclo");
+        assert!(pronto.alvo.ends_with("Hades.exe"), "{}", pronto.alvo);
+        assert_eq!(pronto.uri, "magnet:x");
+        assert!(pronto.antes.ends_with("setup.exe"));
+        assert!(destino.join("vitrine.jogo").exists());
+        assert!(!repack.exists(), "o repack sai depois de instalar");
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Instalador que terminou sem deixar o jogo achável: o repack FICA.
+    #[test]
+    fn sem_achar_o_jogo_o_repack_fica() {
+        let raiz = temp("sem-jogo");
+        let jogos = raiz.join("Jogos");
+        let repack = jogos.join("Misterio [abc]");
+        let destino = jogos.join("Misterio");
+        std::fs::create_dir_all(&repack).unwrap();
+        std::fs::create_dir_all(&destino).unwrap();
+        std::fs::write(repack.join("setup.exe"), b"MZ").unwrap();
+        let log = raiz.join("instalacao.log");
+        std::fs::write(&log, "Installation process succeeded.\n").unwrap();
+        std::fs::write(repack.join(BILHETE), format!(
+            "titulo=Misterio\nuri=magnet:y\nsetup={}\ndestino={}\nlog={}\npartes=0\n",
+            repack.join("setup.exe").display(), destino.display(), log.display()
+        )).unwrap();
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        let mut visto = 0u64;
+        let comeco = std::time::Instant::now();
+        let mut linha = None;
+        while comeco.elapsed().as_secs() < 20 && linha.is_none() {
+            if let Some(retrato) = servico.poll(&mut visto) {
+                linha = retrato.linhas.iter().find(|l| l.rotulo == "INSTALADO").cloned();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let linha = linha.expect("a linha nao apareceu");
+        assert!(linha.motivo.contains("repack mantido"), "{}", linha.motivo);
+        assert!(repack.join("setup.exe").exists());
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     /// O CAMINHO INTEIRO, DA FILA AO MARCADOR.

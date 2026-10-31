@@ -379,7 +379,7 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
         }
         /* Marcador sem nome ou sem alvo é marcador estragado, e ele descarta
          * SÓ ESTA pasta. Erro nunca derruba a abertura. */
-        if nome.is_empty() || !is_playable_local_target(&alvo) {
+        if nome.is_empty() || !is_local_target(&alvo) {
             continue;
         }
         out.push(Game {
@@ -404,6 +404,18 @@ pub fn scan() -> Vec<Game> {
 }
 
 /// Um download completo ainda pode ser só um instalador ou arquivo compactado.
+/// Um alvo que a biblioteca mostra: jogo para jogar ou instalador para
+/// instalar (o botão vira "Instalar").
+pub fn is_local_target(target: &str) -> bool {
+    is_playable_local_target(target) || is_installer_target(target)
+}
+
+pub fn is_installer_target(target: &str) -> bool {
+    let path = Path::new(target);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    path.is_file() && crate::layout::rotulo_local(target) == "INSTALAR"
+}
+
 pub fn is_playable_local_target(target: &str) -> bool {
     let path = Path::new(target);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();

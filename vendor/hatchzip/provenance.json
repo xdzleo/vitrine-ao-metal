@@ -1,0 +1,24 @@
+{
+  "version": "0.1.8",
+  "project": "https://github.com/xevrion/hatchzip",
+  "binary_url": "https://github.com/xevrion/hatchzip/releases/download/v0.1.8/hatchzip-x86_64-windows.zip",
+  "archive_sha256": "8b90782629930e25f336246024e178dbdcb6087d346d386e6a6fdccef0948764",
+  "files": {
+    "hatchzip.exe": {
+      "bytes": 4468224,
+      "sha256": "d03cbb5c8576dc327f79eae304a5078af17a64e9e3669b1eacc08c5bcf3801b8"
+    },
+    "LICENSE-APACHE.txt": {
+      "bytes": 9723,
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    },
+    "LICENSE-MIT.txt": {
+      "bytes": 1070,
+      "sha256": "371b44349d190536b657a4e126de275d04234d562234b339ffd792a2bded3518"
+    },
+    "LICENSE-UNRAR.txt": {
+      "bytes": 1976,
+      "sha256": "6ecc1687808b7d66b24f874755abfed7464d9751ed0001cd4e8e5d9bf397ff8a"
+    }
+  }
+}

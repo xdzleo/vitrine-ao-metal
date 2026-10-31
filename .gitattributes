@@ -10,3 +10,4 @@ vendor/gameinput/GameInput.lib binary
 
 # Preserve upstream hashes on Windows checkouts.
 /vendor/aria2/** -text
+/vendor/hatchzip/** -text

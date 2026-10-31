@@ -65,6 +65,14 @@ def main():
     if hashlib.sha256(source.read_bytes()).hexdigest()!=torrent['source_sha256']: raise SystemExit('Unverified torrent source archive')
     for name in ['aria2-1.37.0.tar.xz','provenance.json','NOTICES.md']:
         add(ROOT/'vendor/aria2'/name,'licenses/aria2/'+name)
+    hatchzip=json.loads((ROOT/'vendor/hatchzip/provenance.json').read_text())
+    for name,expected in hatchzip['files'].items():
+        path=ROOT/'target/release/media'/name if name=='hatchzip.exe' else ROOT/'vendor/hatchzip'/name
+        data=path.read_bytes()
+        if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified extractor: '+name)
+        payload['media/'+name if name=='hatchzip.exe' else 'licenses/hatchzip/'+name]=data
+    for name in ['provenance.json','NOTICES.md']:
+        add(ROOT/'vendor/hatchzip'/name,'licenses/hatchzip/'+name)
     media=json.loads((ROOT/'vendor/media/provenance.json').read_text())
     for name,expected in media['files'].items():
         data=(ROOT/'target/release/media'/name).read_bytes()
