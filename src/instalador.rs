@@ -67,6 +67,316 @@ pub fn familia(caminho: &Path) -> Familia {
     }
 }
 
+/// Repack da DODI: `data*.doi` ao lado do instalador. Reconhecido pelo formato, não
+/// pelo nome da pasta, como no fork do Hydra (`installer/dodi.ts`).
+pub fn e_dodi(setup: &Path) -> bool {
+    !arquivos_dodi(setup).is_empty()
+}
+
+/// `data1.doi`, `data2.doi`... em ordem natural. Os outros `.doi` (a trilha
+/// sonora, por exemplo) são componentes opcionais e ficam de fora.
+fn arquivos_dodi(setup: &Path) -> Vec<PathBuf> {
+    let Some(pasta) = setup.parent() else { return Vec::new() };
+    let Ok(entradas) = std::fs::read_dir(pasta) else { return Vec::new() };
+    let mut lista: Vec<PathBuf> = entradas
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            n.len() > 8 && n.starts_with("data") && n.ends_with(".doi") && n[4..n.len() - 4].bytes().all(|b| b.is_ascii_digit())
+        })
+        .collect();
+    lista.sort_by_cached_key(|p| chave_natural(&p.file_name().unwrap_or_default().to_string_lossy()));
+    lista
+}
+
+/* ------------------------------------------------------------------ */
+/* DODI pelo caminho direto                                           */
+/* ------------------------------------------------------------------ */
+
+/* O SETUP DA DODI NÃO INSTALA EM SILÊNCIO: é Inno por fora, mas abre uma tela
+ * própria que ignora `/VERYSILENT` e espera para sempre (medido no Hollow Knight
+ * da DODI: 12 min parado, nem clique nem tecla). O conteúdo está em arquivos
+ * FreeArc comuns, e o fork do Hydra (`installer/dodi.ts`) mostrou o caminho:
+ * chamar o `unarc.dll` direto.
+ *
+ * O `unarc.dll` é GPL e NÃO vem com a Vitrine. Ele está dentro do próprio
+ * `Setup.exe`, junto com o `arc.ini` e os descompactadores externos (srep, lolz,
+ * xtool); o innoextract os tira de lá sem rodar o setup. Como o `unarc.dll` é de
+ * 32 bits, quem o carrega é o `unarc_host.exe`, um processo à parte.
+ *
+ * IGUAL AO HATCHZIP, que não lê FreeArc: o disco nunca precisa de mais que o
+ * espaço do jogo. O `.doi` que não vai ser instalado (a trilha sonora) sai antes
+ * de começar; o que está sendo lido devolve ao disco, enquanto é lido, o trecho
+ * que já ficou para trás (arquivo esparso do NTFS: `FSCTL_SET_ZERO_DATA` desaloca
+ * o começo); e cada `.doi` sai inteiro quando termina. O risco é o mesmo das
+ * partes `.bin`: se a instalação falhar no meio, o repack precisa ser baixado de
+ * novo. */
+
+/// Quanto fica para trás da posição de leitura antes de ser liberado. O FreeArc
+/// lê o índice no fim do arquivo e depois os blocos em ordem; a margem cobre o
+/// que estiver em trânsito entre o descompactador e os auxiliares.
+const MARGEM_LEITURA: u64 = 32 << 20;
+/// De quanto em quanto liberar: uma chamada por passo, não por evento.
+const PASSO_LIBERAR: u64 = 16 << 20;
+
+/// Marca o arquivo como esparso. Antes de o descompactador abrir: aqui o arquivo
+/// ainda é só nosso.
+fn tornar_esparso(caminho: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    use windows::Win32::System::IO::DeviceIoControl;
+    let Ok(arquivo) = std::fs::OpenOptions::new().read(true).write(true).open(caminho) else { return false };
+    let mut devolvidos = 0u32;
+    unsafe { DeviceIoControl(HANDLE(arquivo.as_raw_handle()), FSCTL_SET_SPARSE, None, 0, None, 0, Some(&mut devolvidos), None).is_ok() }
+}
+
+/// Devolve ao disco os primeiros `ate` bytes do arquivo. O tamanho do arquivo não
+/// muda e o resto continua legível; o que foi liberado passa a ler como zeros.
+fn liberar_ate(caminho: &Path, ate: u64) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
+    use windows::Win32::System::IO::DeviceIoControl;
+    // Compartilha tudo: o descompactador está com o arquivo aberto agora.
+    let Ok(arquivo) = std::fs::OpenOptions::new().write(true).share_mode(7).open(caminho) else { return false };
+    let faixa = FILE_ZERO_DATA_INFORMATION { FileOffset: 0, BeyondFinalZero: ate as i64 };
+    let mut devolvidos = 0u32;
+    unsafe {
+        DeviceIoControl(
+            HANDLE(arquivo.as_raw_handle()),
+            FSCTL_SET_ZERO_DATA,
+            Some(&faixa as *const _ as *const _),
+            std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            None,
+            0,
+            Some(&mut devolvidos),
+            None,
+        )
+        .is_ok()
+    }
+}
+
+/// Até onde liberar, dado o que já foi lido: nunca a margem final, sempre em MB
+/// inteiros, e só quando andou um passo desde a última vez.
+fn proxima_liberacao(lido: u64, liberado: u64) -> Option<u64> {
+    let alvo = lido.checked_sub(MARGEM_LEITURA)? & !((1 << 20) - 1);
+    (alvo >= liberado + PASSO_LIBERAR).then_some(alvo)
+}
+
+/// Os `.doi` que não são `data*.doi`: componentes opcionais que o caminho direto
+/// não instala.
+fn opcionais_dodi(setup: &Path) -> Vec<PathBuf> {
+    let dados = arquivos_dodi(setup);
+    let Some(pasta) = setup.parent() else { return Vec::new() };
+    std::fs::read_dir(pasta)
+        .map(|e| {
+            e.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("doi")) && !dados.contains(p))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// O componente em `media`, só se for byte a byte o de `provenance.json`.
+fn componente(nome: &str, procedencia: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let exe = std::env::current_exe().ok()?;
+    let caminho = exe
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .map(|p| p.join("media").join(nome))
+        .find(|p| p.is_file())?;
+    let esperado: serde_json::Value = serde_json::from_str(procedencia).ok()?;
+    let hash = format!("{:x}", Sha256::digest(std::fs::read(&caminho).ok()?));
+    (hash == esperado["files"][nome]["sha256"].as_str()?).then_some(caminho)
+}
+
+fn innoextract() -> Option<PathBuf> {
+    componente("innoextract.exe", include_str!("../vendor/innoextract/provenance.json"))
+}
+
+fn unarc_host() -> Option<PathBuf> {
+    componente("unarc_host.exe", include_str!("../vendor/unarc-host/provenance.json"))
+}
+
+/// A Vitrine tem com o que instalar DODI pelo caminho direto?
+pub fn dodi_direto_disponivel() -> bool {
+    innoextract().is_some() && unarc_host().is_some()
+}
+
+/// Instala um repack da DODI sem o setup dele.
+///
+/// CADA `.doi` SAI ASSIM QUE TERMINA DE SER DESEMPACOTADO, e aqui isso é certeza,
+/// não dedução: é o próprio descompactador que diz que passou para o próximo.
+/// Se a Vitrine fechar no meio, os que já saíram estão inteiros no destino; a
+/// próxima abertura desempacota só os que restam.
+pub fn instalar_dodi(setup: &Path, destino: &Path, apagar_partes: bool, progresso: &Arc<Progresso>) -> Resultado {
+    use std::io::BufRead;
+    use std::os::windows::process::CommandExt;
+    let falha = |motivo: String| {
+        progresso.fase.store(2, Ordering::Release);
+        Resultado { motivo, ..Default::default() }
+    };
+    let (Some(innoextract), Some(unarc_host)) = (innoextract(), unarc_host()) else {
+        return falha("faltam componentes da Vitrine para instalar DODI".into());
+    };
+    let arquivos = arquivos_dodi(setup);
+    if arquivos.is_empty() {
+        return falha("os arquivos data*.doi não estão mais na pasta".into());
+    }
+    let trabalho = std::env::temp_dir().join(format!(
+        "vitrine-dodi-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+    ));
+    let resultado = (|| -> Result<(), String> {
+        let ferramentas = std::process::Command::new(&innoextract)
+            .args(["-e", "-q", "-s", "-I", "tmp", "-d"])
+            .arg(&trabalho)
+            .arg(setup)
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|_| "o innoextract não abriu".to_string())?;
+        let dll = trabalho.join("tmp").join("unarc.dll");
+        if !ferramentas.success() || !dll.is_file() {
+            return Err("o setup deste repack não traz o descompactador (unarc.dll)".into());
+        }
+        let _ = std::fs::create_dir_all(destino);
+        if apagar_partes {
+            // O que não vai ser instalado não ocupa espaço durante a instalação.
+            for opcional in opcionais_dodi(setup) {
+                let bytes = std::fs::metadata(&opcional).map_or(0, |m| m.len());
+                if std::fs::remove_file(&opcional).is_ok() {
+                    progresso.liberados.fetch_add(bytes, Ordering::Relaxed);
+                }
+            }
+        }
+        let esparsos: Vec<bool> = arquivos.iter().map(|a| apagar_partes && tornar_esparso(a)).collect();
+        let temporario = trabalho.join("w");
+        let _ = std::fs::create_dir_all(&temporario);
+        let tamanhos: Vec<u64> = arquivos.iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).collect();
+        progresso.partes.store(arquivos.len() as u32, Ordering::Relaxed);
+        progresso.total.store(tamanhos.iter().sum(), Ordering::Relaxed);
+        /* ELEVADO, COMO O PRÓPRIO SETUP DA DODI (que pede administrador no
+         * manifesto): o `cls-lolz` cria memória compartilhada em `Global\`, e sem
+         * elevação ele para numa caixa "Can't create read mapping!". Medido. O
+         * progresso vem por arquivo: elevado, ele não devolve a saída padrão. */
+        let progresso_arquivo = trabalho.join("progresso.jsonl");
+        let aspas = |p: &Path| format!("\"{}\"", p.display());
+        let mut parametros = format!(
+            "--dll {} --dest {} --temp {} --progresso {}",
+            aspas(&dll),
+            aspas(destino),
+            aspas(&temporario),
+            aspas(&progresso_arquivo)
+        );
+        for arquivo in &arquivos {
+            parametros.push(' ');
+            parametros.push_str(&aspas(arquivo));
+        }
+        let filho = abrir_como(&unarc_host, &parametros, dll.parent().unwrap_or(&trabalho), "runas", false)
+            .ok_or("o Windows não deixou o desempacotador rodar como administrador")?;
+        // Quanto de cada arquivo já voltou ao disco antes de ele sair inteiro.
+        let mut liberado = vec![0u64; arquivos.len()];
+        let mut atual = 0usize;
+        // Só libera um arquivo cujo total, segundo o FreeArc, é o tamanho dele no
+        // disco: aí o "lido" é posição no arquivo, e o que ficou para trás não
+        // volta a ser lido.
+        let mut confere = vec![false; arquivos.len()];
+        let mut apagar = |i: usize, liberado: &[u64]| {
+            if apagar_partes && std::fs::remove_file(&arquivos[i]).is_ok() {
+                progresso.apagadas.fetch_add(1, Ordering::Relaxed);
+                progresso.liberados.fetch_add(tamanhos[i].saturating_sub(liberado[i]), Ordering::Relaxed);
+            }
+        };
+        let mut erro = None;
+        let mut terminou = false;
+        let mut lidos = 0usize;
+        let mut codigo = None;
+        let mut pendentes: std::collections::VecDeque<String> = Default::default();
+        loop {
+            if progresso.parar.load(Ordering::Acquire) {
+                filho.matar();
+                return Err(String::new());
+            }
+            if pendentes.is_empty() {
+                if codigo.is_some() {
+                    break;
+                }
+                codigo = filho.esperar(250);
+                // Lê só linhas inteiras: a última pode estar no meio da escrita.
+                let texto = std::fs::read_to_string(&progresso_arquivo).unwrap_or_default();
+                let inteiras = texto.rfind('\n').map_or(0, |i| i + 1);
+                if inteiras > lidos {
+                    pendentes.extend(texto[lidos..inteiras].lines().map(str::to_string));
+                    lidos = inteiras;
+                }
+                continue;
+            }
+            let linha = pendentes.pop_front().unwrap_or_default();
+            let Ok(valor) = serde_json::from_str::<serde_json::Value>(&linha) else { continue };
+            match valor["event"].as_str() {
+                Some("archive") => {
+                    let i = valor["index"].as_u64().unwrap_or(0) as usize;
+                    atual = i.min(arquivos.len() - 1);
+                    progresso.atual.store(i as u32 + 1, Ordering::Relaxed);
+                    // Começou o próximo: o anterior já saiu inteiro.
+                    if i > 0 {
+                        apagar(i - 1, &liberado);
+                    }
+                }
+                Some("total") => {
+                    let bytes = valor["bytes"].as_u64().unwrap_or(0);
+                    confere[atual] = bytes == tamanhos[atual];
+                }
+                Some("progress") => {
+                    let lido = valor["read"].as_u64().unwrap_or(0);
+                    progresso.lido.store(lido, Ordering::Relaxed);
+                    let antes: u64 = tamanhos[..atual].iter().sum();
+                    let dentro = lido.saturating_sub(antes).min(tamanhos[atual]);
+                    if esparsos[atual] && confere[atual] {
+                        if let Some(ate) = proxima_liberacao(dentro, liberado[atual]) {
+                            if liberar_ate(&arquivos[atual], ate) {
+                                progresso.liberados.fetch_add(ate - liberado[atual], Ordering::Relaxed);
+                                liberado[atual] = ate;
+                            }
+                        }
+                    }
+                }
+                Some("file") => {
+                    progresso.arquivos.fetch_add(1, Ordering::Relaxed);
+                }
+                Some("error") => erro = Some(valor["message"].as_str().unwrap_or("o desempacotador falhou").to_string()),
+                Some("done") => terminou = true,
+                _ => {}
+            }
+        }
+        if !terminou || codigo != Some(0) {
+            return Err(erro.unwrap_or_else(|| "o desempacotador parou no meio".into()));
+        }
+        apagar(arquivos.len() - 1, &liberado);
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&trabalho);
+    match resultado {
+        Ok(()) => {
+            progresso.fase.store(1, Ordering::Release);
+            Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), motivo: String::new() }
+        }
+        // A Vitrine fechando não é falha: a próxima abertura continua.
+        Err(motivo) if motivo.is_empty() => Resultado { motivo: FECHOU.into(), ..Default::default() },
+        Err(motivo) => falha(motivo),
+    }
+}
+
 /// Nomes que jamais rodam sozinhos. `unins000.exe` É Inno e aceita
 /// `/VERYSILENT` com prazer — num desinstalador, isso é desinstalar calado.
 fn recusado(nome: &str) -> bool {
@@ -170,7 +480,8 @@ pub fn partes_principais(pasta: &Path) -> Vec<PathBuf> {
     let mut bins: Vec<PathBuf> = entradas
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin")))
+        // `.bin` da FitGirl, `.doi` da DODI.
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin") || e.eq_ignore_ascii_case("doi")))
         .filter(|p| {
             let n = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
             !n.contains("optional") && !n.contains("selective")
@@ -312,6 +623,10 @@ impl Largo for std::ffi::OsStr {
 /* Instalar                                                           */
 /* ------------------------------------------------------------------ */
 
+/// O motivo de quando a Vitrine fecha no meio: não é falha, é pausa. Quem recebe
+/// não mexe em nada, e a próxima abertura continua pelo bilhete.
+pub const FECHOU: &str = "a Vitrine fechou durante a instalação";
+
 /// O que a tela lê enquanto instala.
 #[derive(Default)]
 pub struct Progresso {
@@ -322,6 +637,10 @@ pub struct Progresso {
     pub apagadas: AtomicU32,
     pub liberados: AtomicU64,
     pub arquivos: AtomicU32,
+    /// Bytes já lidos dos `.doi` e o total deles. Só no caminho direto da DODI,
+    /// onde o próprio descompactador conta; zero nos outros.
+    pub lido: AtomicU64,
+    pub total: AtomicU64,
     pub parar: AtomicBool,
 }
 
@@ -348,6 +667,119 @@ pub fn novo_log() -> PathBuf {
 /// depois morre, então o código de saída sozinho não decide.
 pub fn sucesso_no_log(log: &str) -> bool {
     log.contains("Installation process succeeded")
+}
+
+/* ------------------------------------------------------------------ */
+/* Depois de instalar: os extras do script                            */
+/* ------------------------------------------------------------------ */
+
+/* O JOGO JÁ ESTÁ INSTALADO E O SETUP AINDA NÃO SAIU. Depois do "Installation
+ * process succeeded", o script da FitGirl roda extras com tela e ESPERA cada um:
+ * o QuickSFV conferindo os arquivos (não fecha sozinho quando termina) e o
+ * `dxwebsetup.exe` sem `/Q` (fica no contrato). Medido no Hollow Knight da
+ * FitGirl: o setup ficaria parado para sempre atrás da janela.
+ *
+ * Quem diz o que está rodando é o próprio log ("-- Run entry --", com o arquivo e
+ * os parâmetros). O conferidor e os redistribuíveis (DirectX, Visual C++) são
+ * fechados e NADA roda no lugar, por escolha do dono: o jogo já está no disco, e o
+ * Windows dele já tem o que precisa. O resto fica como está. */
+
+/// O que fazer com um passo pós-instalação do script.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Extra {
+    /// Conferência ou redistribuível: fecha, e nada no lugar.
+    Fechar,
+    /// Desconhecido: fica.
+    Deixar,
+}
+
+pub fn extra(arquivo: &str) -> Extra {
+    let nome = arquivo.rsplit(['\\', '/']).next().unwrap_or(arquivo).to_ascii_lowercase();
+    let fechar = nome.starts_with("quicksfv")
+        || nome == "dxwebsetup.exe"
+        || nome == "dxsetup.exe"
+        || nome.starts_with("vcredist")
+        || nome.starts_with("vc_redist");
+    if fechar { Extra::Fechar } else { Extra::Deixar }
+}
+
+/// O último passo pós-instalação do log: (arquivo, parâmetros).
+pub fn ultimo_extra(log: &str) -> Option<(String, String)> {
+    let depois = &log[log.find("Installation process succeeded")?..];
+    let bloco = depois.rsplit("-- Run entry --").next().filter(|_| depois.contains("-- Run entry --"))?;
+    let valor = |chave: &str| {
+        bloco.lines().find_map(|l| l.split_once(chave).map(|(_, v)| v.trim().to_string())).unwrap_or_default()
+    };
+    let arquivo = valor("Filename:");
+    (!arquivo.is_empty()).then(|| (arquivo, valor("Parameters:")))
+}
+
+/// Os processos que descendem de `raiz`: (pid, nome do executável).
+fn descendentes(raiz: u32) -> Vec<(u32, String)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut todos = Vec::new();
+    unsafe {
+        let Ok(foto) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(foto, &mut e).is_ok() {
+            loop {
+                let fim = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                todos.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..fim])));
+                if Process32NextW(foto, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(foto);
+    }
+    let mut achados: Vec<(u32, String)> = Vec::new();
+    let mut fila = vec![raiz];
+    while let Some(pai) = fila.pop() {
+        for (pid, ppid, nome) in &todos {
+            if *ppid == pai && *pid != raiz && !achados.iter().any(|(p, _)| p == pid) {
+                achados.push((*pid, nome.clone()));
+                fila.push(*pid);
+            }
+        }
+    }
+    achados
+}
+
+fn encerrar(pid: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 0);
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
+    }
+}
+
+/// Cuida do passo pós-instalação que estiver rodando agora, uma vez por passo.
+fn cuidar_dos_extras(setup_pid: u32, log: &str, tratado: &mut String) {
+    let Some((arquivo, parametros)) = ultimo_extra(log) else { return };
+    let chave = format!("{arquivo}|{parametros}|{}", log.matches("-- Run entry --").count());
+    if *tratado == chave {
+        return;
+    }
+    let acao = extra(&arquivo);
+    if acao == Extra::Deixar {
+        *tratado = chave;
+        return;
+    }
+    let nome = Path::new(&arquivo).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let filhos: Vec<u32> = descendentes(setup_pid).into_iter().filter(|(_, n)| n.to_ascii_lowercase() == nome).map(|(p, _)| p).collect();
+    if filhos.is_empty() {
+        // Ainda não abriu: a próxima volta pega.
+        return;
+    }
+    for pid in descendentes(setup_pid).into_iter().filter(|(p, _)| filhos.contains(p) || descendentes(filhos[0]).iter().any(|(d, _)| d == p)).map(|(p, _)| p) {
+        encerrar(pid);
+    }
+    for pid in &filhos {
+        encerrar(*pid);
+    }
+    *tratado = chave;
 }
 
 /// Instala em silêncio e acompanha até o fim. BLOQUEIA: roda numa thread.
@@ -388,6 +820,8 @@ pub fn instalar(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, p
 
     let inicio = std::time::Instant::now();
     let mut consumo = Consumo::new(partes.len());
+    let setup_pid = unsafe { windows::Win32::System::Threading::GetProcessId(processo.0) };
+    let mut extra_tratado = String::new();
     let codigo = loop {
         if let Some(codigo) = processo.esperar(1000) {
             break Some(codigo);
@@ -417,6 +851,9 @@ pub fn instalar(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, p
         }
         if let Ok(texto) = std::fs::read_to_string(log) {
             progresso.arquivos.store(texto.matches("Successfully installed the file").count() as u32, Ordering::Relaxed);
+            if sucesso_no_log(&texto) {
+                cuidar_dos_extras(setup_pid, &texto, &mut extra_tratado);
+            }
         }
     };
 
@@ -435,7 +872,7 @@ pub fn instalar(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, p
         motivo: if ok {
             String::new()
         } else if codigo.is_none() {
-            "a Vitrine fechou durante a instalação".into()
+            FECHOU.into()
         } else {
             format!("o instalador saiu com o código {} (log em {})", codigo.unwrap_or(0), log.display())
         },
@@ -447,6 +884,11 @@ pub fn instalar(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, p
 struct Processo(windows::Win32::Foundation::HANDLE);
 
 impl Processo {
+    fn matar(&self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::TerminateProcess(self.0, 1);
+        }
+    }
     fn esperar(&self, ms: u32) -> Option<u32> {
         use windows::Win32::Foundation::WAIT_OBJECT_0;
         use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -470,13 +912,18 @@ impl Drop for Processo {
 }
 
 fn abrir(setup: &Path, args: &str, pasta: &Path) -> Option<Processo> {
+    abrir_como(setup, args, pasta, "open", true)
+}
+
+/// `runas` pede a elevação (o aviso do UAC, onde o Windows mostra um).
+fn abrir_como(setup: &Path, args: &str, pasta: &Path, verbo: &str, visivel: bool) -> Option<Processo> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
     let arquivo = setup.as_os_str().encode_wide_nul();
     let parametros = std::ffi::OsStr::new(args).encode_wide_nul();
     let diretorio = pasta.as_os_str().encode_wide_nul();
-    let verbo = std::ffi::OsStr::new("open").encode_wide_nul();
+    let verbo = std::ffi::OsStr::new(verbo).encode_wide_nul();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -486,7 +933,7 @@ fn abrir(setup: &Path, args: &str, pasta: &Path) -> Option<Processo> {
         // O diretório de trabalho é a pasta do instalador: SFX sem destino
         // extrai no diretório de trabalho, que poderia ser qualquer lugar.
         lpDirectory: PCWSTR(diretorio.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
+        nShow: if visivel { SW_SHOWNORMAL.0 } else { SW_HIDE.0 },
         ..Default::default()
     };
     unsafe {
@@ -600,6 +1047,153 @@ mod tests {
         }
         let nomes: Vec<String> = partes_principais(&dir).iter().map(|p| p.file_name().unwrap().to_string_lossy().into()).collect();
         assert_eq!(nomes, ["fg-01.bin", "fg-2.bin", "fg-10.bin"]);
+    }
+
+    /// Um repack da DODI de verdade, pelo caminho direto, numa pasta temporária e
+    /// sem apagar nada. `VITRINE_DODI_SETUP` aponta para o `Setup.exe` dele.
+    #[test]
+    #[ignore = "VITRINE_DODI_SETUP aponta para o Setup.exe de um repack da DODI"]
+    fn dodi_real_pelo_caminho_direto() {
+        let setup = PathBuf::from(std::env::var("VITRINE_DODI_SETUP").unwrap());
+        assert!(dodi_direto_disponivel(), "innoextract e unarc_host em media/");
+        let destino = std::env::temp_dir().join(format!("vitrine-dodi-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&destino);
+        let progresso = Arc::new(Progresso::default());
+        let r = instalar_dodi(&setup, &destino, false, &progresso);
+        let exe = executavel(&destino);
+        println!("{r:?} | exe {exe:?} | {} de {} bytes | {} arquivos", progresso.lido.load(Ordering::Relaxed), progresso.total.load(Ordering::Relaxed), progresso.arquivos.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&destino);
+        assert!(r.ok, "{}", r.motivo);
+        assert!(exe.is_some(), "o jogo instalado tem executável");
+        assert_eq!(progresso.lido.load(Ordering::Relaxed), progresso.total.load(Ordering::Relaxed));
+        assert!(!arquivos_dodi(&setup).is_empty(), "sem apagar_partes, nada sai");
+    }
+
+    /// A procedência abre e bate com o binário. Um BOM no JSON já fez a Vitrine
+    /// achar que o componente não era confiável e não instalar nada.
+    #[test]
+    fn componentes_da_dodi_batem_com_a_procedencia() {
+        use sha2::{Digest, Sha256};
+        for (pasta, nome, texto) in [
+            ("innoextract", "innoextract.exe", include_str!("../vendor/innoextract/provenance.json")),
+            ("unarc-host", "unarc_host.exe", include_str!("../vendor/unarc-host/provenance.json")),
+        ] {
+            let esperado: serde_json::Value = serde_json::from_str(texto).unwrap_or_else(|e| panic!("{pasta}: {e}"));
+            let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor").join(pasta).join(nome)).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(bytes)), esperado["files"][nome]["sha256"].as_str().unwrap(), "{nome}");
+        }
+    }
+
+    /// O CENÁRIO DO HATCHZIP: disco com pouco mais que o espaço do jogo final, e o
+    /// repack apagado enquanto instala. `VITRINE_DODI_SETUP` aponta para o
+    /// `Setup.exe` de um repack que PODE SER APAGADO, `VITRINE_DODI_DESTINO` para a
+    /// pasta do jogo no mesmo disco. Imprime o menor espaço livre visto.
+    #[test]
+    #[ignore = "VITRINE_DODI_SETUP e VITRINE_DODI_DESTINO; apaga o repack"]
+    fn dodi_real_com_o_disco_cheio() {
+        let setup = PathBuf::from(std::env::var("VITRINE_DODI_SETUP").unwrap());
+        let destino = PathBuf::from(std::env::var("VITRINE_DODI_DESTINO").unwrap());
+        let livre = || crate::download::livre_no_volume(&setup.parent().unwrap().to_path_buf()).unwrap_or(0);
+        let inicio = livre();
+        let menor = Arc::new(AtomicU64::new(inicio));
+        let fim = Arc::new(AtomicBool::new(false));
+        let vigia = {
+            let (menor, fim, setup) = (menor.clone(), fim.clone(), setup.clone());
+            std::thread::spawn(move || {
+                while !fim.load(Ordering::Relaxed) {
+                    let agora = crate::download::livre_no_volume(&setup.parent().unwrap().to_path_buf()).unwrap_or(0);
+                    menor.fetch_min(agora, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+        };
+        let progresso = Arc::new(Progresso::default());
+        let r = instalar_dodi(&setup, &destino, true, &progresso);
+        fim.store(true, Ordering::Relaxed);
+        let _ = vigia.join();
+        println!(
+            "{r:?}\nlivre no inicio {} MB, menor {} MB, no fim {} MB | liberados durante {} MB | arquivos {}",
+            inicio >> 20,
+            menor.load(Ordering::Relaxed) >> 20,
+            livre() >> 20,
+            progresso.liberados.load(Ordering::Relaxed) >> 20,
+            progresso.arquivos.load(Ordering::Relaxed)
+        );
+        assert!(r.ok, "{}", r.motivo);
+        assert!(executavel(&destino).is_some());
+        assert!(arquivos_dodi(&setup).is_empty(), "os data*.doi saem");
+    }
+
+    /// O log de verdade do Hollow Knight da FitGirl, no trecho que importa.
+    #[test]
+    fn extras_depois_de_instalar_saem_da_frente() {
+        let log = "x Dest filename: C:\\J\\_Redist\\QuickSFV.EXE\n\
+            2026 Installation process succeeded.\n\
+            2026   -- Run entry --\n2026   Run as: Original user\n2026   Type: Exec\n\
+            2026   Filename: C:\\J\\_Redist\\QuickSFV.exe\n2026   Parameters: fitgirl.md5\n";
+        assert_eq!(ultimo_extra(log), Some(("C:\\J\\_Redist\\QuickSFV.exe".into(), "fitgirl.md5".into())));
+        let depois = format!("{log}2026   -- Run entry --\n2026   Filename: C:\\J\\_Redist\\dxwebsetup.exe\n");
+        assert_eq!(ultimo_extra(&depois), Some(("C:\\J\\_Redist\\dxwebsetup.exe".into(), String::new())));
+        assert_eq!(ultimo_extra("2026   -- Run entry --\nFilename: antes.exe\nInstallation process succeeded."), None, "antes do sucesso não conta");
+        // Nenhum redistribuível roda: nem com tela, nem em silêncio.
+        for arquivo in ["C:\\J\\_Redist\\QuickSFV.exe", "C:\\J\\dxwebsetup.exe", "C:\\J\\DXSETUP.exe", "C:\\J\\VC_redist.x64.exe", "C:\\J\\vcredist_x86.exe"] {
+            assert_eq!(extra(arquivo), Extra::Fechar, "{arquivo}");
+        }
+        assert_eq!(extra("C:\\J\\Jogo.exe"), Extra::Deixar);
+    }
+
+    #[test]
+    fn libera_so_o_que_ficou_para_tras_da_margem() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(proxima_liberacao(20 * MB, 0), None, "dentro da margem nada sai");
+        assert_eq!(proxima_liberacao(40 * MB, 0), None, "menos de um passo além da margem");
+        assert_eq!(proxima_liberacao(50 * MB, 0), Some(18 * MB));
+        assert_eq!(proxima_liberacao(50 * MB + 12345, 0), Some(18 * MB), "sempre em MB inteiros");
+        assert_eq!(proxima_liberacao(60 * MB, 18 * MB), None, "ainda não andou um passo");
+        assert_eq!(proxima_liberacao(70 * MB, 18 * MB), Some(38 * MB));
+    }
+
+    /// O NTFS devolve o começo e o resto continua legível, com o arquivo aberto por
+    /// outro processo, como o descompactador estaria.
+    #[test]
+    fn arquivo_esparso_devolve_o_comeco_e_o_resto_fica() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let caminho = std::env::temp_dir().join(format!("vitrine-esparso-{}.doi", std::process::id()));
+        let mut f = std::fs::File::create(&caminho).unwrap();
+        for i in 0..8u8 {
+            f.write_all(&vec![i + 1; 1 << 20]).unwrap();
+        }
+        drop(f);
+        assert!(tornar_esparso(&caminho));
+        let mut leitor = std::fs::File::open(&caminho).unwrap();
+        assert!(liberar_ate(&caminho, 4 << 20));
+        let mut byte = [0u8; 1];
+        leitor.seek(SeekFrom::Start((4 << 20) + 10)).unwrap();
+        leitor.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], 5, "o que não foi liberado continua igual");
+        leitor.seek(SeekFrom::Start(10)).unwrap();
+        leitor.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], 0, "o começo foi devolvido");
+        assert_eq!(std::fs::metadata(&caminho).unwrap().len(), 8 << 20, "o tamanho não muda");
+        drop(leitor);
+        let _ = std::fs::remove_file(&caminho);
+    }
+
+    #[test]
+    fn partes_da_dodi_tambem_contam() {
+        let dir = std::env::temp_dir().join(format!("vitrine-dodi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["data2.doi", "data1.doi", "OST.doi", "Setup.exe"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let nomes: Vec<String> = partes_principais(&dir).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let dodi = e_dodi(&dir.join("Setup.exe"));
+        let dados: Vec<String> = arquivos_dodi(&dir.join("Setup.exe")).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(dados, ["data1.doi", "data2.doi"], "a trilha sonora é opcional");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(nomes, ["data1.doi", "data2.doi", "OST.doi"]);
+        assert!(dodi, "data*.doi ao lado do Setup.exe e repack da DODI");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

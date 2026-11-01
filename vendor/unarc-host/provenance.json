@@ -1,0 +1,11 @@
+{
+  "source": "native/unarc-host (copia de xdzleo/Hydra-xbox-steam native/hydra-unarc, branch release/v4.31.36, mais a opcao --progresso)",
+  "build": "cargo build --release --target i686-pc-windows-msvc --manifest-path native/unarc-host/Cargo.toml",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "files": {
+    "unarc_host.exe": {
+      "bytes": 118784,
+      "sha256": "20bc885f5aac9fe32a76b7cf8793a94f1bd4a01c73192de3c03a9d115aef99cd"
+    }
+  }
+}

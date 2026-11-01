@@ -1,0 +1,47 @@
+{
+  "version": "1.9",
+  "project": "https://constexpr.org/innoextract/",
+  "source": "https://github.com/dscharrer/innoextract",
+  "binary_url": "https://github.com/dscharrer/innoextract/releases/download/1.9/innoextract-1.9-windows.zip",
+  "archive_sha256": "6989342c9b026a00a72a38f23b62a8e6a22cc5de69805cf47d68ac2fec993065",
+  "signature": "innoextract-1.9-windows.zip.sig, good signature from Daniel Scharrer <daniel@constexpr.org>, key ADE9653703D4ADE0E997758128555A66D7E1DEC9",
+  "license": "zlib (innoextract); Boost, liblzma, libstdc++ in license/",
+  "files": {
+    "innoextract.exe": {
+      "bytes": 1218560,
+      "sha256": "946bd06d8b3722a791fea4d84f496139eef6faef61640924cb72f5f1998a68e1"
+    },
+    "README.txt": {
+      "bytes": 2223,
+      "sha256": "d290df89480edc84a84ce7d1f6362232dd7aafffb6d361d353aac8425b108c70"
+    },
+    "VERSION.txt": {
+      "bytes": 141,
+      "sha256": "ffa7b631d35d7846b18a8a45afeda97dcdaebfa82335de65851232c19f65089e"
+    },
+    "CHANGELOG.txt": {
+      "bytes": 8310,
+      "sha256": "28feefaea34514fbee0ef30d1f506fcedcdc2658277ec0f4f01717b4a8832508"
+    },
+    "license/Boost.LICENSE_1_0.txt": {
+      "bytes": 1361,
+      "sha256": "beb8e42e9d6b4284e03304d05a81a0755200a965fc8d0a5e0aea1e84cf805d6e"
+    },
+    "license/innoextract.LICENSE.txt": {
+      "bytes": 904,
+      "sha256": "66da6bdfddeed23a35f1d947f8a985772dd4a5f4eb0109ee2ebf2c9205187017"
+    },
+    "license/liblzma.COPYING.txt": {
+      "bytes": 2839,
+      "sha256": "54eacb8b8530b44c47b2d16b9a3f8fe32ac585cb1093ab2a251460bc411b32c3"
+    },
+    "license/libstdc++.COPYING.RUNTIME.txt": {
+      "bytes": 3397,
+      "sha256": "90077ba306ee9d8ed966cab1b4abd69b6e728acf08777283cc50283cd9503fa6"
+    },
+    "license/libstdc++.COPYING3.txt": {
+      "bytes": 35821,
+      "sha256": "0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b"
+    }
+  }
+}

@@ -991,6 +991,7 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
     let atual = p.atual.load(Ordering::Relaxed);
     let apagadas = p.apagadas.load(Ordering::Relaxed);
     let liberados = p.liberados.load(Ordering::Relaxed);
+    let (lido, total) = (p.lido.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
     let (rotulo, cor) = match &i.fim {
         None => ("INSTALANDO", 0u8),
         Some((true, _)) => ("INSTALADO", 1),
@@ -1009,14 +1010,21 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
         id: LINHA_INSTALACAO | i.n,
         titulo: i.titulo.clone(),
         rotulo: rotulo.into(),
-        tamanho: if partes > 0 && atual > 0 { format!("parte {atual} de {partes}") } else { String::new() },
-        percentual: String::new(),
+        tamanho: if total > 0 && i.fim.is_none() {
+            format!("{} de {} · parte {atual} de {partes}", queue::tamanho(lido), queue::tamanho(total))
+        } else if partes > 0 && atual > 0 {
+            format!("parte {atual} de {partes}")
+        } else {
+            String::new()
+        },
+        percentual: if total > 0 && i.fim.is_none() { percentual_texto(lido as f32 / total as f32) } else { String::new() },
         velocidade: String::new(),
         falta: String::new(),
         motivo,
         caminho: "instalação silenciosa".into(),
         fracao: match &i.fim {
             Some(_) => 1.0,
+            None if total > 0 => (lido as f32 / total as f32).clamp(0.0, 1.0),
             None if partes > 0 => (atual.saturating_sub(1) as f32 / partes as f32).clamp(0.0, 1.0),
             None => 0.0,
         },
@@ -1037,7 +1045,7 @@ async fn tratar(
 ) {
     let agora = mundo.agora();
     match comando {
-        Command::Carregar => {carregar(mundo);retomar_extracoes(mundo);retomar_instalacoes(mundo);validar_conta(mundo).await;},
+        Command::Carregar => {carregar(mundo);retomar_extracoes(mundo);retomar_instalacoes(mundo);instalar_pendentes(mundo);validar_conta(mundo).await;},
         Command::TorrentSize(id,total)=>{if let Some(job)=mundo.fila.get_mut(id){job.total=total;}},
         Command::Enfileirar { titulo, uri } => enfileirar(mundo, &titulo, &uri, None, agora),
         Command::EnfileirarPor { titulo, uri, pelo_debrid } => {
@@ -1227,6 +1235,7 @@ fn concluir(mundo: &mut Mundo, id: u64) {
     }
     let pronto = escrever_marcador(&job);
     mundo.status = format!("{} terminou", job.titulo);
+    instalar_sozinho(mundo, &pronto);
     mundo.prontos_pendentes.push(pronto);
     let saiu = mundo.fila.podar_prontas();
     for id in saiu {
@@ -2296,6 +2305,7 @@ fn extracao_terminou(mundo: &mut Mundo, id: u64, fim: crate::hatch::Fim) {
     }
     let pronto = escrever_marcador(&job);
     mundo.status = format!("{} pronto", job.titulo);
+    instalar_sozinho(mundo, &pronto);
     mundo.prontos_pendentes.push(pronto);
 }
 
@@ -2316,7 +2326,60 @@ fn retomar_extracoes(mundo: &mut Mundo) {
             iniciar_extracao(mundo, job.id);
         } else {
             let pronto = escrever_marcador(&job);
+            instalar_sozinho(mundo, &pronto);
             mundo.prontos_pendentes.push(pronto);
+        }
+    }
+}
+
+/// Marca no `vitrine.jogo` que a instalação deste repack já foi tentada.
+const TENTOU: &str = "instalacao=tentada";
+
+/* O REPACK INSTALA SOZINHO, como no fork do Hydra (`auto-install.ts`): baixou,
+ * achou instalador de família conhecida, instala em silêncio. O A do cartão
+ * continua servindo para tentar de novo. Família desconhecida não roda sozinha:
+ * sem modo silencioso confiável, abriria uma janela que o controle não fecha.
+ * Uma tentativa por repack: a que falhou com as partes inteiras não entra num
+ * laço a cada abertura; fica o cartão, e o A. */
+fn instalar_sozinho(mundo: &mut Mundo, pronto: &Pronto) {
+    if pronto.estado != "instalar" {
+        return;
+    }
+    let setup = PathBuf::from(&pronto.alvo);
+    if crate::instalador::familia(&setup) == crate::instalador::Familia::Desconhecida {
+        return;
+    }
+    /* DODI SÓ PELO CAMINHO DIRETO. O Setup.exe dela abre uma tela própria que
+     * ignora o modo silencioso e espera para sempre; sem os componentes do
+     * caminho direto, fica o cartão "Instalar". */
+    if crate::instalador::e_dodi(&setup) && !crate::instalador::dodi_direto_disponivel() {
+        return;
+    }
+    let ja_tentou = pasta_do_repack(mundo, &setup)
+        .and_then(|p| std::fs::read_to_string(p.join("vitrine.jogo")).ok())
+        .is_some_and(|t| t.lines().any(|l| l.trim() == TENTOU));
+    if !ja_tentou {
+        instalar(mundo, pronto.titulo.clone(), setup);
+    }
+}
+
+/// Na abertura: repack baixado que ainda espera no cartão "Instalar" (de uma
+/// versão que não instalava sozinha, ou fechada antes de começar) instala agora.
+fn instalar_pendentes(mundo: &mut Mundo) {
+    let Ok(entradas) = std::fs::read_dir(mundo.pasta_destino()) else { return };
+    let marcadores: Vec<String> = entradas
+        .flatten()
+        .map(|e| e.path())
+        .filter(|d| !d.join(BILHETE).exists())
+        .filter_map(|d| std::fs::read_to_string(d.join("vitrine.jogo")).ok())
+        .collect();
+    for texto in marcadores {
+        let valor = |chave: &str| {
+            texto.lines().find_map(|l| l.strip_prefix(chave).and_then(|r| r.strip_prefix('='))).unwrap_or("").trim().to_string()
+        };
+        let pronto = Pronto { uri: valor("uri"), titulo: valor("titulo"), alvo: valor("alvo"), estado: valor("estado"), antes: String::new() };
+        if !pronto.titulo.is_empty() {
+            instalar_sozinho(mundo, &pronto);
         }
     }
 }
@@ -2352,10 +2415,15 @@ fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
     let tarefa = mundo.fila.jobs().iter().find(|j| crate::instalador::dentro(&j.pasta, &setup)).cloned();
     /* O JOGO VAI PARA A MESMA PASTA DE DOWNLOADS, ao lado do repack: mesmo
      * disco, então cada parte apagada vira espaço para o jogo que está saindo. */
-    let mut destino = mundo.pasta_destino().join(pasta_do_titulo(&titulo));
-    if tarefa.as_ref().is_some_and(|j| j.pasta == destino) {
-        destino = mundo.pasta_destino().join(format!("{} (instalado)", pasta_do_titulo(&titulo)));
-    }
+    /* NUNCA POR CIMA DE OUTRO JOGO: o mesmo título vindo de dois repacks (DODI e
+     * FitGirl) caía na mesma pasta, e o segundo instalava por cima do primeiro. */
+    let livre = |p: &PathBuf| !tarefa.as_ref().is_some_and(|j| j.pasta == *p) && std::fs::read_dir(p).map_or(true, |mut e| e.next().is_none());
+    let base = pasta_do_titulo(&titulo);
+    let destino = std::iter::once(base.clone())
+        .chain((2..100).map(|n| format!("{base} ({n})")))
+        .map(|nome| mundo.pasta_destino().join(nome))
+        .find(livre)
+        .unwrap_or_else(|| mundo.pasta_destino().join(format!("{base} (instalado)")));
     let progresso = Arc::new(crate::instalador::Progresso::default());
     let uri = tarefa.as_ref().map(|j| j.uri.clone()).unwrap_or_else(|| uri_do_marcador(&setup));
     let n = registrar_instalacao(mundo, &titulo, &setup, tarefa.as_ref().map(|j| j.id), &uri, &destino, progresso.clone());
@@ -2365,6 +2433,13 @@ fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
      * bilhete é o que deixa a próxima abertura descobrir como terminou. */
     let log = crate::instalador::novo_log();
     if let Some(baixado) = pasta_do_repack(mundo, &setup) {
+        let marcador = baixado.join("vitrine.jogo");
+        if let Ok(texto) = std::fs::read_to_string(&marcador) {
+            if !texto.lines().any(|l| l.trim() == TENTOU) {
+                let _ = std::fs::write(&marcador, format!("{texto}{TENTOU}
+"));
+            }
+        }
         let partes = crate::instalador::partes_principais(setup.parent().unwrap_or(Path::new("."))).len();
         let _ = std::fs::write(baixado.join(BILHETE), format!(
             "titulo={}\nuri={uri}\nsetup={}\ndestino={}\nlog={}\npartes={partes}\n",
@@ -2373,7 +2448,11 @@ fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
     }
     let eu = mundo.eu.clone();
     let _ = std::thread::Builder::new().name("vitrine-instalador".into()).spawn(move || {
-        let resultado = crate::instalador::instalar(&setup, &destino, &log, true, &progresso);
+        let resultado = if crate::instalador::e_dodi(&setup) && crate::instalador::dodi_direto_disponivel() {
+            crate::instalador::instalar_dodi(&setup, &destino, true, &progresso)
+        } else {
+            crate::instalador::instalar(&setup, &destino, &log, true, &progresso)
+        };
         let _ = eu.send(Command::InstalacaoFim { n, resultado });
     });
 }
@@ -2445,6 +2524,13 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
         };
         let setup = PathBuf::from(valor("setup"));
         let destino = PathBuf::from(valor("destino"));
+        /* DODI PELO CAMINHO DIRETO NÃO DEIXA LOG: quem desempacota é a Vitrine. Os
+         * `.doi` que já saíram estão inteiros no destino; continua dos que restam. */
+        if crate::instalador::e_dodi(&setup) && crate::instalador::dodi_direto_disponivel() {
+            let _ = std::fs::remove_file(pasta.join(BILHETE));
+            instalar(mundo, valor("titulo"), setup);
+            continue;
+        }
         let log = std::fs::read_to_string(valor("log")).unwrap_or_default();
         let sucesso = crate::instalador::sucesso_no_log(&log);
         // Ainda instalando: quem decide é a próxima abertura.
@@ -2471,6 +2557,10 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
 fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::Resultado) {
     let raiz = mundo.pasta_destino();
     let Some(idx) = mundo.instalacoes.iter().position(|i| i.n == n) else { return };
+    // Fechando: o bilhete fica, nada é dado por perdido.
+    if !resultado.ok && resultado.motivo == crate::instalador::FECHOU {
+        return;
+    }
     let apagadas = mundo.instalacoes[idx].progresso.apagadas.load(Ordering::Relaxed);
     let titulo = mundo.instalacoes[idx].titulo.clone();
     let setup_agora = mundo.instalacoes[idx].setup.clone();

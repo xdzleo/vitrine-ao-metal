@@ -60,6 +60,10 @@ fn main() {
     std::fs::copy("vendor/hatchzip/hatchzip.exe",destination.join("media/hatchzip.exe")).expect("copiar extrator verificado");
     println!("cargo:rerun-if-changed=vendor/hydra-torrent");
     std::fs::copy("vendor/hydra-torrent/hydra_torrent_bridge.dll",destination.join("media/hydra_torrent_bridge.dll")).expect("copiar motor de magnets verificado");
+    println!("cargo:rerun-if-changed=vendor/innoextract");
+    std::fs::copy("vendor/innoextract/innoextract.exe",destination.join("media/innoextract.exe")).expect("copiar innoextract verificado");
+    println!("cargo:rerun-if-changed=vendor/unarc-host");
+    std::fs::copy("vendor/unarc-host/unarc_host.exe",destination.join("media/unarc_host.exe")).expect("copiar desempacotador da DODI verificado");
     for name in ["ambient", "symbols", "brand", "controllers"] {
         let source = std::path::Path::new("assets/console").join(name);
         let target = destination.join("assets/console").join(name);

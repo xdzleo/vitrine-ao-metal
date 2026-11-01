@@ -1,0 +1,24 @@
+# O desempacotador dos repacks da DODI: chama o `unarc.dll` (FreeArc) do próprio
+# repack. Vem do fork `xdzleo/Hydra-xbox-steam` (`native/hydra-unarc`, branch
+# release/v4.31.36), sem mudança no código.
+#
+# 32 BITS DE PROPÓSITO: o `unarc.dll` dos repacks é PE32, e um processo x64 não
+# carrega DLL x86. Fora do workspace da Vitrine porque o alvo é outro:
+#   cargo build --release --target i686-pc-windows-msvc --manifest-path native/unarc-host/Cargo.toml
+# e o binário vai para `vendor/unarc-host` com o SHA-256 em `provenance.json`.
+[package]
+name = "unarc_host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Sem dependências: LoadLibrary, GetProcAddress e SetCurrentDirectory bastam, e
+# este processo carrega DLL de terceiro.
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -12,3 +12,5 @@ vendor/gameinput/GameInput.lib binary
 /vendor/aria2/** -text
 /vendor/hatchzip/** -text
 /vendor/hydra-torrent/** -text
+/vendor/innoextract/** -text
+/vendor/unarc-host/** -text

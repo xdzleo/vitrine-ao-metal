@@ -81,6 +81,15 @@ def main():
         payload['media/'+name if name=='hydra_torrent_bridge.dll' else 'licenses/hydra-torrent/'+name]=data
     for name in ['provenance.json','NOTICES.md']:
         add(ROOT/'vendor/hydra-torrent'/name,'licenses/hydra-torrent/'+name)
+    for pasta,nome in [('innoextract','innoextract.exe'),('unarc-host','unarc_host.exe')]:
+        origem=json.loads((ROOT/'vendor'/pasta/'provenance.json').read_text())
+        for name,expected in origem['files'].items():
+            path=ROOT/'target/release/media'/name if name==nome else ROOT/'vendor'/pasta/name
+            data=path.read_bytes()
+            if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified DODI tool: '+name)
+            payload['media/'+name if name==nome else 'licenses/'+pasta+'/'+name]=data
+        add(ROOT/'vendor'/pasta/'provenance.json','licenses/'+pasta+'/provenance.json')
+    add(ROOT/'vendor/innoextract/NOTICES.md','licenses/innoextract/NOTICES.md')
     media=json.loads((ROOT/'vendor/media/provenance.json').read_text())
     for name,expected in media['files'].items():
         data=(ROOT/'target/release/media'/name).read_bytes()

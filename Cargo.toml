@@ -5,7 +5,7 @@
 [workspace]
 # `vendor/xau-rs` tem workspace proprio; excluir daqui faz o Cargo resolver a
 # heranca `.workspace = true` dele contra o manifesto dele, e nao contra este.
-exclude = ["vendor/xau-rs"]
+exclude = ["vendor/xau-rs", "native/unarc-host"]
 
 [package]
 name = "vitrine"
@@ -83,6 +83,7 @@ features = [
   "Win32_Storage_FileSystem",
   "Win32_Storage_Packaging_Appx",
   "Win32_System_IO",
+  "Win32_System_Ioctl",
   "Win32_System_SystemInformation",
   "Win32_System_Memory",
   "Win32_Graphics_Imaging",

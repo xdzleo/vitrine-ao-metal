@@ -63,6 +63,60 @@ Partes `optional` e `selective` só saem no fim, com o resto do repack.
 **O risco:** se o instalador falhar depois que partes saíram, o repack precisa ser
 baixado de novo. A linha diz isso, e o cartão volta a "Baixar" na próxima abertura.
 
+### Depois de instalar: extras do script
+
+Depois de "Installation process succeeded", o script da FitGirl roda extras com tela e
+espera cada um: o QuickSFV conferindo os arquivos (não fecha sozinho) e o
+`dxwebsetup.exe` parado no contrato. A Vitrine lê no log do Inno qual passo está
+rodando ("-- Run entry --") e fecha o QuickSFV, o DirectX e o Visual C++. Nada roda
+no lugar: o jogo já está no disco. Medido no Hollow Knight da FitGirl, onde o setup
+ficaria parado para sempre.
+
+Instalar o mesmo título de dois repacks não junta as pastas: o segundo vai para
+"Jogo (2)".
+
+### DODI: sem o setup dela
+
+O `Setup.exe` da DODI é Inno por fora, mas abre uma tela própria que ignora o modo
+silencioso e espera para sempre (medido no Hollow Knight da DODI: 12 minutos parado,
+sem reagir a clique nem tecla). A receita vem do fork do Hydra (`installer/dodi.ts`,
+`native/hydra-unarc`): os `data*.doi` são arquivos FreeArc comuns, e o `unarc.dll`
+os desempacota direto.
+
+1. O innoextract tira do próprio `Setup.exe` o `unarc.dll`, o `arc.ini` e os
+   descompactadores externos (srep, lolz, xtool). O `unarc.dll` é GPL e não vem com a
+   Vitrine: vem do repack baixado.
+2. O `unarc_host.exe` (32 bits, porque o `unarc.dll` é) desempacota os `data*.doi`
+   em ordem no destino. Os outros `.doi`, como a trilha sonora, são opcionais e
+   ficam de fora.
+3. **Igual ao HatchZip, que não lê FreeArc: o disco nunca precisa de mais que o
+   espaço do jogo.** O `.doi` que não vai ser instalado sai antes de começar. O que
+   está sendo lido devolve ao disco o trecho que já ficou para trás: o arquivo vira
+   esparso (NTFS) e `FSCTL_SET_ZERO_DATA` desaloca o começo, a cada 16 MB, mantendo
+   32 MB atrás da posição de leitura. Cada `.doi` sai inteiro quando termina. Só
+   libera se o total que o FreeArc informa é o tamanho do arquivo no disco (aí o
+   "lido" é posição no arquivo e o que ficou para trás não volta a ser lido).
+
+**Pede administrador**, como o próprio setup da DODI: o `cls-lolz` cria memória
+compartilhada em `Global\`, e sem elevação para numa caixa "Can't create read
+mapping!". Onde o Windows mostra o aviso do UAC, ele aparece uma vez por instalação.
+
+Fechar a Vitrine no meio não perde nada: os `.doi` que já saíram estão inteiros no
+destino, e a próxima abertura desempacota os que restam.
+
+Conferido em 01/11/2026 com Hollow Knight da DODI (repack 1,14 GB → jogo 7,6 GB):
+
+| Teste | Resultado |
+|---|---|
+| Vitrine aberta com o repack baixado | Instalou sozinho em 19 s; `.doi` e repack apagados; jogo na biblioteca |
+| Disco virtual com o repack e só 100 MB além do jogo final | Instalou; menor espaço livre 14 MB; 1.085 MB devolvidos durante |
+| Arquivos instalados contra uma extração sem liberar nada | 1.746 de 1.746 idênticos (SHA-256) |
+
+Do jeito antigo (repack inteiro até o fim) o mesmo disco precisaria de ~1,1 GB a mais.
+
+O que fica fora da conta: o `srep` de alguns repacks grava temporários na pasta da
+Vitrine em `%TEMP%`. No Hollow Knight não apareceu; num jogo grande, pode.
+
 ### Apagar o repack no fim
 
 Só se o jogo foi achado, e com as travas de `recusa_apagar`: nunca se o destino for
@@ -96,10 +150,10 @@ Conferido em 31/10/2026:
 
 ## O que não foi conferido
 
-- **Nenhum repack real de FitGirl ou DODI passou por este código.** Os argumentos
-  silenciosos foram verificados no fork do Hydra; a regra de apagar `.bin` só rodou
-  contra o instalador de teste. Um repack que volte a uma parte já largada falharia.
-  Vale começar por um jogo pequeno.
+- **Nenhum repack real da FitGirl passou por este código.** Os argumentos silenciosos
+  foram verificados no fork do Hydra; a regra de apagar `.bin` só rodou contra o
+  instalador de teste. Um repack que volte a uma parte já largada falharia. Da DODI,
+  só o Hollow Knight. Vale começar por um jogo pequeno.
 - **Aviso do UAC:** o instalador de teste não pede administrador. Um repack que peça
   mostra a janela do Windows, que não responde ao controle.
 - O HatchZip é um projeto novo (primeira versão em outubro de 2026) e sem assinatura
