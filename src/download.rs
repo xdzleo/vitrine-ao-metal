@@ -90,6 +90,8 @@ pub struct Linha {
     pub rotulo: String,
     /// "4,2 de 61,0 GB".
     pub tamanho: String,
+    /// "13,8%". Vazio enquanto o tamanho não é conhecido.
+    pub percentual: String,
     /// "18,4 MB/s". VAZIA quando parada ou quando ninguém está olhando —
     /// mostrar um número de dez minutos atrás seria mentir.
     pub velocidade: String,
@@ -455,6 +457,11 @@ struct Mundo {
     progresso: std::collections::HashMap<u64, Arc<AtomicU64>>,
     /// A bandeira que a transferência lê entre pedaços.
     cancelar: std::collections::HashMap<u64, Arc<AtomicBool>>,
+    /// Fase, pares e velocidade de cada torrent vivo.
+    vivos: std::collections::HashMap<u64, Arc<crate::torrent::Vivo>>,
+    /// Quanto um torrent tinha quando o motor parou (pausa, espera). Torrent não
+    /// tem partes prontas na tarefa; sem isto a linha pausada voltaria a 0%.
+    torrent_parado: std::collections::HashMap<u64, u64>,
     /// Quando o último byte chegou, em segundos desde a abertura.
     ultimo_byte: u64,
     /// A tela de downloads está na frente?
@@ -503,10 +510,16 @@ struct Instalacao {
     fim: Option<(bool, String)>,
 }
 
-/// Ids das linhas de instalação: fora do espaço dos ids da fila.
+/// Ids das linhas de instalação. NÃO DÁ PARA RECONHECER PELO BIT: os ids da fila
+/// são hashes de 64 bits, e metade deles tem este bit ligado. Testar o bit fazia
+/// pausar, retomar e cancelar sumirem em metade dos downloads. Quem diz se é
+/// instalação é `e_instalacao`.
 const LINHA_INSTALACAO: u64 = 1 << 62;
 
 impl Mundo {
+    fn e_instalacao(&self, id: u64) -> bool {
+        self.fila.get(id).is_none() && self.instalacoes.iter().any(|i| LINHA_INSTALACAO | i.n == id)
+    }
     fn agora(&self) -> u64 {
         self.inicio.elapsed().as_secs()
     }
@@ -584,6 +597,8 @@ impl Service {
                             .unwrap_or_default(),
                         progresso: std::collections::HashMap::new(),
                         cancelar: std::collections::HashMap::new(),
+                        vivos: std::collections::HashMap::new(),
+                        torrent_parado: std::collections::HashMap::new(),
                         ultimo_byte: 0,
                         olhando: false,
                         ultimo_digest: 0,
@@ -721,10 +736,12 @@ async fn tique(
 /// Vitrine baixando na tela da biblioteca desenha os MESMOS quadros que uma
 /// Vitrine parada.
 fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
+    // Um torrent procurando pares não recebe bytes, mas a linha dele muda.
     let feitos: Vec<(u64, u64)> = mundo
         .progresso
         .iter()
         .map(|(id, bytes)| (*id, bytes.load(Ordering::Relaxed)))
+        .chain(mundo.vivos.iter().map(|(id, vivo)| (!*id, vivo.assinatura())))
         .collect();
     let digest = if mundo.olhando {
         mundo.fila.digest_visivel(&feitos)
@@ -800,6 +817,15 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
     });
 }
 
+fn pares_texto(pares: u32) -> String {
+    if pares == 1 { "1 par".into() } else { format!("{pares} pares") }
+}
+
+/// "13,8%": num jogo de 60 GB, uma casa decimal é a diferença entre parado e andando.
+fn percentual_texto(fracao: f32) -> String {
+    format!("{:.1}%", fracao.clamp(0.0, 1.0) * 100.0).replace('.', ",")
+}
+
 fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
     let agora = mundo.agora();
     let mut linhas = Vec::with_capacity(mundo.fila.jobs().len());
@@ -811,6 +837,7 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             .progresso
             .get(&id)
             .map(|b| b.load(Ordering::Relaxed))
+            .or_else(|| mundo.torrent_parado.get(&id).copied())
             .unwrap_or(0);
         let feitos = job.feitos() + no_disco;
         let fracao = if job.total > 0 {
@@ -840,13 +867,16 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
          * aparecem no primeiro quadro, e a velocidade entra meio segundo
          * depois SEM MEXER NO LUGAR DE NADA, porque as colunas numéricas são
          * ancoradas em x fixo. */
+        let vivo = mundo.vivos.get(&id).filter(|_| job.state == State::Transferindo);
         let (velocidade, falta) = if mundo.olhando && job.state == State::Transferindo {
-            let bps = mundo
-                .velocidade
-                .get(&id)
-                .map(|(bytes, quando)| {
-                    let dt = agora.saturating_sub(*quando).max(1);
-                    feitos.saturating_sub(*bytes) / dt
+            // O torrent diz a própria velocidade; a conta por bytes serve ao resto.
+            let bps = vivo
+                .map(|v| v.velocidade.load(Ordering::Relaxed))
+                .or_else(|| {
+                    mundo.velocidade.get(&id).map(|(bytes, quando)| {
+                        let dt = agora.saturating_sub(*quando).max(1);
+                        feitos.saturating_sub(*bytes) / dt
+                    })
                 })
                 .unwrap_or(0);
             (
@@ -869,6 +899,22 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             ),
             State::Travada { why } | State::Falhou { why } => why.frase().to_string(),
             _ => String::new(),
+        };
+
+        /* O TORRENT NÃO FICA MUDO: antes dos metadados não há tamanho nem barra, e
+         * é aí que a linha mais precisa dizer o que está acontecendo. */
+        let pares = vivo.map_or(0, |v| v.pares.load(Ordering::Relaxed));
+        let (rotulo, motivo) = match vivo.map(|v| v.fase.load(Ordering::Relaxed)) {
+            Some(crate::torrent::FASE_BUSCANDO) => (
+                "BUSCANDO O TORRENT",
+                if pares == 0 {
+                    "procurando quem tem este jogo".to_string()
+                } else {
+                    format!("pedindo os dados do torrent a {}", pares_texto(pares))
+                },
+            ),
+            Some(crate::torrent::FASE_CONFERINDO) => ("CONFERINDO", "conferindo o que já foi baixado".to_string()),
+            _ => (rotulo, motivo),
         };
 
         let tamanho = if job.total > 0 {
@@ -898,19 +944,29 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
         } else {
             (rotulo, cor, fracao, motivo, tamanho)
         };
+        let percentual = if mundo.extracoes.contains_key(&id) || (job.total > 0 && !matches!(job.state, State::Pronta | State::Entregue)) {
+            percentual_texto(fracao)
+        } else {
+            String::new()
+        };
 
         linhas.push(Linha {
             id,
             titulo: job.titulo.clone(),
             rotulo: rotulo.into(),
             tamanho,
+            percentual,
             velocidade,
             falta,
             motivo,
-            caminho: job
-                .degrau_atual()
-                .map(|d| d.frase().to_string())
-                .unwrap_or_default(),
+            caminho: {
+                let caminho = job.degrau_atual().map(|d| d.frase().to_string()).unwrap_or_default();
+                if vivo.is_some() && pares > 0 {
+                    format!("{caminho} · {}", pares_texto(pares))
+                } else {
+                    caminho
+                }
+            },
             fracao,
             cor,
             arquivos: (
@@ -954,6 +1010,7 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
         titulo: i.titulo.clone(),
         rotulo: rotulo.into(),
         tamanho: if partes > 0 && atual > 0 { format!("parte {atual} de {partes}") } else { String::new() },
+        percentual: String::new(),
         velocidade: String::new(),
         falta: String::new(),
         motivo,
@@ -989,13 +1046,13 @@ async fn tratar(
         /* LINHAS QUE NÃO SÃO TAREFAS DA FILA. Instalação: `A` só tira da lista o
          * que já terminou, e `X` não finge cancelar. Descompactação: `A` não
          * recoloca na fila o que já baixou; depois de um erro, tenta de novo. */
-        Command::Retomar(id) | Command::TentarAgora(id) | Command::Esquecer(id) if id & LINHA_INSTALACAO != 0 => {
+        Command::Retomar(id) | Command::TentarAgora(id) | Command::Esquecer(id) if mundo.e_instalacao(id) => {
             mundo.instalacoes.retain(|i| (LINHA_INSTALACAO | i.n) != id || i.fim.is_none());
         }
-        Command::Cancelar(id) if id & LINHA_INSTALACAO != 0 => {
+        Command::Cancelar(id) if mundo.e_instalacao(id) => {
             mundo.status = "a instalação não pode ser interrompida daqui: pela metade, nem jogo nem repack ficariam inteiros".into();
         }
-        Command::Pausar(id) if id & LINHA_INSTALACAO != 0 => {}
+        Command::Pausar(id) if mundo.e_instalacao(id) => {}
         Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracoes.contains_key(&id) => {}
         Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracao_erro.contains_key(&id) => iniciar_extracao(mundo, id),
         Command::Pausar(id) => {
@@ -1103,9 +1160,15 @@ fn marcar_cancelamento(mundo: &mut Mundo, id: u64) {
 /// O que fazer quando uma transferência acabou.
 async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
     let agora = mundo.agora();
-    mundo.progresso.remove(&id);
+    let bytes = mundo.progresso.remove(&id).map(|b| b.load(Ordering::Relaxed));
     mundo.cancelar.remove(&id);
     mundo.velocidade.remove(&id);
+    if mundo.vivos.remove(&id).is_some() {
+        match (&resultado, bytes) {
+            (Fim::TorrentPronto(_), _) | (_, None) => mundo.torrent_parado.remove(&id),
+            (_, Some(n)) => mundo.torrent_parado.insert(id, n),
+        };
+    }
 
     match resultado {
         Fim::TorrentPronto(files)=>{
@@ -1279,17 +1342,21 @@ async fn comecar(
     if job.degrau_atual()==Some(Degrau::Torrent) {
         let uri=job.uri.clone();let pasta=job.pasta.clone();
         if !mundo.fila.tomar_a_vaga(id){return false;}
-        let progresso=Arc::new(AtomicU64::new(0));let cancelar=Arc::new(AtomicBool::new(false));
-        mundo.progresso.insert(id,progresso.clone());mundo.cancelar.insert(id,cancelar.clone());mundo.velocidade.insert(id,(0,agora));
+        // Recomeça do que tinha: a linha não pisca em 0% enquanto o motor confere o disco.
+        let ja=mundo.torrent_parado.get(&id).copied().unwrap_or(0);
+        let progresso=Arc::new(AtomicU64::new(ja));let cancelar=Arc::new(AtomicBool::new(false));
+        mundo.progresso.insert(id,progresso.clone());mundo.cancelar.insert(id,cancelar.clone());mundo.velocidade.insert(id,(ja,agora));
+        let vivo=Arc::new(crate::torrent::Vivo::default());mundo.vivos.insert(id,vivo.clone());
         let devolver=devolver.clone();
         tokio::spawn(async move{
-            let result=crate::torrent::transfer(&uri,&pasta,&progresso,&cancelar,|total|{let _=devolver.send(Command::TorrentSize(id,total));}).await;
+            let result=crate::torrent::transfer(&uri,&pasta,&progresso,&cancelar,&vivo,|total|{let _=devolver.send(Command::TorrentSize(id,total));}).await;
             let resultado=match result {
                 Ok(files)=>Fim::TorrentPronto(files),
                 Err(crate::torrent::Error::Cancelled)=>Fim::Cancelada,
                 Err(crate::torrent::Error::Disk)=>Fim::Espera(Why::SemEspaco),
                 Err(crate::torrent::Error::Missing|crate::torrent::Error::Invalid)=>Fim::Degrau(Why::SemCaminho),
                 Err(crate::torrent::Error::Network)=>Fim::Espera(Why::Rede),
+                Err(crate::torrent::Error::SemPares)=>Fim::Espera(Why::SemSeeders),
             };
             let _=devolver.send(Command::Fim{id,resultado});
         });
@@ -3478,6 +3545,86 @@ mod tests {
         servico.send(Command::Cancelar(id));
         servico.send(Command::Cancelar(id));
         std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Metade dos ids da fila tem o bit 62 ligado; nenhum deles é instalação.
+    #[test]
+    fn id_com_bit_62_nao_e_instalacao() {
+        let raiz = temp("bit62");
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Enfileirar { titulo: "Jogo".into(), uri: "https://127.0.0.1:9/jogo.zip".into() });
+        let mut visto = 0;
+        let comeco = std::time::Instant::now();
+        let id = loop {
+            if let Some(l) = servico.poll(&mut visto).and_then(|r| r.linhas.first().cloned()) {
+                break l.id;
+            }
+            assert!(comeco.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // O mesmo teste vale com o bit ligado ou não: o que conta é pausar de fato.
+        servico.send(Command::Pausar(id));
+        let comeco = std::time::Instant::now();
+        loop {
+            if servico.poll(&mut visto).is_some_and(|r| r.linhas.first().is_some_and(|l| l.rotulo == "PAUSADA")) {
+                break;
+            }
+            assert!(comeco.elapsed().as_secs() < 10, "o pedido de pausa foi ignorado (id {id:x})");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// A viagem inteira de um magnet pelo motor novo: pausa no meio, retoma sem
+    /// perder o que veio, mostra o percentual e chega a PRONTA com o arquivo inteiro.
+    #[test]
+    #[ignore = "Baixa a imagem netinst do Debian (cerca de 750 MB); exige internet"]
+    fn magnet_real_pausa_retoma_e_termina() {
+        let magnet = "magnet:?xt=urn:btih:7acf8fb590b2060dd9c3146ef770169d593433b0&dn=debian-13.7.0-amd64-netinst.iso&tr=http%3A%2F%2Fbttracker.debian.org%3A6969%2Fannounce";
+        let raiz = temp("magnet-inteiro");
+        let saida = raiz.join("jogos");
+        Prefs { pasta: saida.to_string_lossy().into_owned(), simultaneos: 1, ..Default::default() }.gravar(&raiz).unwrap();
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Olhando(true));
+        servico.send(Command::Enfileirar { titulo: "Debian netinst (magnet)".into(), uri: magnet.into() });
+        let (mut visto, mut ultimo, mut pausou, mut retomou, mut antes, mut pronta) = (0u64, String::new(), false, false, 0.0f32, false);
+        let mut pausa_em = std::time::Instant::now();
+        let comeco = std::time::Instant::now();
+        while comeco.elapsed().as_secs() < 1500 && !pronta {
+            if let Some(retrato) = servico.poll(&mut visto) {
+                if let Some(linha) = retrato.linhas.first() {
+                    let agora = format!("{} {} {} {} | {}", linha.rotulo, linha.percentual, linha.tamanho, linha.velocidade, linha.caminho);
+                    if agora != ultimo {
+                        println!("    {:>6.1} s  {agora}", comeco.elapsed().as_secs_f32());
+                        ultimo = agora;
+                    }
+                    assert!(!matches!(linha.rotulo.as_str(), "FALHOU" | "ENTREGUE AO SISTEMA"), "{}", linha.motivo);
+                    if !pausou && linha.rotulo == "BAIXANDO" && linha.fracao > 0.05 {
+                        assert!(linha.percentual.ends_with('%'), "percentual: {:?}", linha.percentual);
+                        antes = linha.fracao;
+                        servico.send(Command::Pausar(linha.id));
+                        pausou = true;
+                        pausa_em = std::time::Instant::now();
+                    }
+                    if pausou && !retomou && linha.rotulo == "PAUSADA" && pausa_em.elapsed().as_secs() >= 2 {
+                        servico.send(Command::Retomar(linha.id));
+                        retomou = true;
+                        println!("    retomando; tinha {:.1}%", antes * 100.0);
+                    }
+                    pronta = linha.rotulo == "PRONTA";
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(retomou, "nao chegou a pausar e retomar");
+        assert!(pronta, "nao terminou; ultimo estado: {ultimo}");
+        let iso = std::fs::read_dir(&saida).unwrap().flatten().map(|d| d.path().join("debian-13.7.0-amd64-netinst.iso")).find(|p| p.is_file()).expect("a imagem");
+        assert!(std::fs::metadata(iso).unwrap().len() > 500_000_000);
         drop(servico);
         let _ = std::fs::remove_dir_all(&raiz);
     }

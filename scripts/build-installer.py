@@ -52,7 +52,7 @@ def main():
     payload = {}
     def add(source, name):
         payload[name] = Path(source).read_bytes()
-    for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'dstorage.dll', 'dstoragecore.dll']:
+    for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'torrent_host.exe', 'dstorage.dll', 'dstoragecore.dll']:
         add(ROOT/'target/release'/name, name)
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
     torrent=json.loads((ROOT/'vendor/aria2/provenance.json').read_text())
@@ -73,6 +73,14 @@ def main():
         payload['media/'+name if name=='hatchzip.exe' else 'licenses/hatchzip/'+name]=data
     for name in ['provenance.json','NOTICES.md']:
         add(ROOT/'vendor/hatchzip'/name,'licenses/hatchzip/'+name)
+    magnets=json.loads((ROOT/'vendor/hydra-torrent/provenance.json').read_text())
+    for name,expected in magnets['files'].items():
+        path=ROOT/'target/release/media'/name if name=='hydra_torrent_bridge.dll' else ROOT/'vendor/hydra-torrent'/name
+        data=path.read_bytes()
+        if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified magnet engine: '+name)
+        payload['media/'+name if name=='hydra_torrent_bridge.dll' else 'licenses/hydra-torrent/'+name]=data
+    for name in ['provenance.json','NOTICES.md']:
+        add(ROOT/'vendor/hydra-torrent'/name,'licenses/hydra-torrent/'+name)
     media=json.loads((ROOT/'vendor/media/provenance.json').read_text())
     for name,expected in media['files'].items():
         data=(ROOT/'target/release/media'/name).read_bytes()

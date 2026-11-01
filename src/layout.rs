@@ -589,6 +589,7 @@ pub struct DownloadRow {
     pub titulo: String,
     pub rotulo: String,
     pub tamanho: String,
+    pub percentual: String,
     pub velocidade: String,
     pub falta: String,
     pub motivo: String,

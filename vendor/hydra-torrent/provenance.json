@@ -1,0 +1,31 @@
+{
+  "project": "https://github.com/hydralauncher/hydra",
+  "license": "MIT",
+  "source_commit": "17158ab3e3ef33a1b5b23fd4fe3100360b4ee692",
+  "prebuilt_commit": "608cc6a7a8d51932b6aaf211ae222403aff5e091",
+  "prebuilt_path": "native/torrent-bridge/prebuilt/x64-windows-static/bin/hydra_torrent_bridge.dll",
+  "inputs_sha256": "86b1c3a5e1117e2d99f54008299fe810c5a6b58c926697360ff181cce8956a8b",
+  "libtorrent": "2.1.1",
+  "files": {
+    "hydra_torrent_bridge.dll": {
+      "bytes": 11809280,
+      "sha256": "d8b4ee8e9c4195d4d594c4df18de98fe98c5f8a391a907d7159111c94c1de0a4"
+    },
+    "bridge.h": {
+      "bytes": 2087,
+      "sha256": "676d5b61471ac730cceca3e716f61ae28b439a08b67b706d8b0b5b7b89cd5e02"
+    },
+    "trackers.json": {
+      "bytes": 4110,
+      "sha256": "79fc700d60d3687e4725b63a0b513111f1fae8acb573fdc10579e385b9eaae0c"
+    },
+    "LICENSE-Hydra-MIT.txt": {
+      "bytes": 1067,
+      "sha256": "32619612c2e0223e86c4908747ec14bef64c3c423fee80910c1aa944769b66f9"
+    },
+    "THIRD_PARTY_NOTICES.txt": {
+      "bytes": 46106,
+      "sha256": "556a0ccc80aece6a3abe5c859ff2fc98e17bb1e25f266ee8cf832f1b12966d03"
+    }
+  }
+}

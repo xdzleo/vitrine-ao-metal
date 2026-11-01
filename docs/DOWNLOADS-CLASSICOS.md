@@ -20,10 +20,17 @@ credencial de renovação. O aplicativo não insiste indefinidamente com a chave
 ## Torrent e fila
 
 Magnets e URLs `.torrent` também baixam dentro da Vitrine sem Real-Debrid.
-O transporte usa o executável oficial aria2 em processo separado, sem terminal,
-com comunicação local autenticada. Ele só é iniciado quando há transferência.
-O encerramento da Vitrine encerra o transporte; os blocos verificados e os
-arquivos de retomada permanecem no destino. A semeadura termina ao concluir.
+Magnet usa a libtorrent, pela mesma ponte do Hydra, e URL `.torrent` usa o
+executável oficial aria2 com comunicação local autenticada. Os dois rodam em processo
+separado, sem terminal, e só são iniciados quando há transferência. O encerramento da
+Vitrine encerra o transporte; os blocos verificados permanecem no destino. A
+semeadura termina ao concluir. Retomar um magnet confere o disco antes de continuar,
+e a linha mostra CONFERINDO enquanto isso.
+
+Antes dos metadados não há tamanho: a linha mostra BUSCANDO O TORRENT e quantos pares
+respondem. Depois, percentual, tamanho, velocidade, tempo e pares. Sem receber nada
+por 15 minutos, a tarefa libera a vaga e tenta de novo mais tarde, sem perder o que
+veio.
 
 A tela de Downloads recebe progresso a cada 500 ms enquanto está aberta.
 Pausa/retomada não cria dois escritores para o mesmo arquivo. Baixar novamente

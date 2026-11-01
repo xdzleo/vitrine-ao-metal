@@ -1,7 +1,22 @@
 # Vitrine 1.9.4 — Install do site, HatchZip e repacks
 
-O botão Install da biblioteca do Hydra agora funciona na Vitrine. E o download vai
-até o jogo pronto: descompacta sozinho e instala repacks pelo controle.
+O botão Install da biblioteca do Hydra agora funciona na Vitrine, magnets baixam de
+verdade e o download vai até o jogo pronto: descompacta sozinho e instala repacks
+pelo controle.
+
+**Magnets baixam de verdade**
+
+- Magnet agora usa a libtorrent, pela mesma ponte do Hydra. Antes o aria2 podia ficar
+  em "BAIXANDO" com a barra vazia sem nunca começar: no mesmo magnet real, ao mesmo
+  tempo, a libtorrent trouxe os metadados em 1,5 s e o aria2 não trouxe em 150 s.
+- A fila mostra o que está acontecendo: BUSCANDO O TORRENT com os pares, CONFERINDO ao
+  retomar e, baixando, percentual, velocidade, tempo e pares. O percentual vale para
+  todo download.
+- Pausar, retomar e cancelar eram ignorados em cerca de metade dos downloads: o id da
+  tarefa era confundido com o de uma linha de instalação. Corrigido. Um torrent
+  pausado guarda o que veio e mostra o percentual onde parou.
+- Na primeira vez, o Windows pode perguntar se `torrent_host.exe` pode usar a rede.
+  Sem permissão ele ainda baixa, mas recebe menos conexões.
 
 **Botão Install**
 

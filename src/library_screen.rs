@@ -1045,7 +1045,10 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
         let ty = y + 18.0 * s;
         text(list, body, tx, ty, &row.titulo, col_label - tx - 24.0 * s, mix_color(glass::SOFT, glass::TEXT, 0.6 + 0.4 * e));
         let ph = micro_bold.line_height + 8.0 * s;
-        pill(list, micro_bold, col_label, ty + (body.line_height - ph) * 0.5, ph, &row.rotulo, alpha(color, 0.9), s);
+        let pw = pill(list, micro_bold, col_label, ty + (body.line_height - ph) * 0.5, ph, &row.rotulo, alpha(color, 0.9), s);
+        if !row.percentual.is_empty() {
+            list.text(body, col_label + pw + 14.0 * s, ty, &row.percentual, glass::TEXT);
+        }
         if !row.velocidade.is_empty() {
             list.text(body, col_speed, ty, &row.velocidade, glass::TEXT);
         }
