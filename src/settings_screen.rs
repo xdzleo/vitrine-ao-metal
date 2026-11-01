@@ -413,6 +413,10 @@ fn source_row(
             write!(detail, "Protegida pelo Cloudflare: use Verificar fontes protegidas")
         };
         (detail.text(), mix_color(color, glass::WHITE, 0.45))
+    } else if row.problem == crate::sources::AVISO_COPIA {
+        // A fonte funciona: os jogos vieram da cópia. É aviso, não falha.
+        let _ = write!(detail, "{} jogos · cópia pública do GitHub, pode estar desatualizada", row.titles);
+        (detail.text(), mix_color(color, glass::WHITE, 0.45))
     } else if !row.problem.is_empty() {
         let _ = write!(detail, "Falhou: {}", row.problem);
         (detail.text(), glass::DANGER)

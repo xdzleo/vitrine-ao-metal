@@ -609,6 +609,8 @@ unsafe fn run() -> windows::core::Result<()> {
         if !fontes.is_empty() {
             let _ = deep_link::deixar(&root(), &fontes);
         }
+        // O rastro diz, sem adivinhar, se o navegador chegou a chamar a Vitrine.
+        record(&root(), if fontes.is_empty() { "link-recusado" } else { "link-recebido" }, std::process::id(), None);
         args.clear();
     }
     let test = args.iter().any(|a| a == "--test");

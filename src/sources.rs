@@ -726,6 +726,13 @@ impl Service {
                                 if !catalogue.urls().is_empty() {
                                     ensure_steam(&worker, &catalogue, &mut steam).await;
                                 }
+                                /* Fonte bloqueada que ficou sem jogos e agora tem
+                                 * para onde ir: uma tentativa por abertura. */
+                                for url in catalogue.urls() {
+                                    if copia_publica(&url).is_some() && catalogue.cached(&url).is_none() {
+                                        fetch_one(&worker, &catalogue, &url).await;
+                                    }
+                                }
                                 publish_cached(&worker, &catalogue, steam.as_ref());
                                 quer_capas = true;
                             }
@@ -742,7 +749,16 @@ impl Service {
                             Command::Add(url) => {
                                 let url = url.trim().to_string();
                                 if catalogue.urls().iter().any(|u| *u == url) {
-                                    worker.publish(|s| s.status = "essa fonte ja esta cadastrada".into());
+                                    /* CADASTRADA, MAS VAZIA: clicar de novo é pedir
+                                     * os jogos que ainda não vieram. */
+                                    if catalogue.cached(&url).is_none() {
+                                        fetch_one(&worker, &catalogue, &url).await;
+                                        ensure_steam(&worker, &catalogue, &mut steam).await;
+                                        publish_cached(&worker, &catalogue, steam.as_ref());
+                                        quer_capas = true;
+                                    } else {
+                                        worker.publish(|s| s.status = "essa fonte ja esta cadastrada".into());
+                                    }
                                     continue;
                                 }
                                 if !url.starts_with("http://") && !url.starts_with("https://") && local_path(&url).is_none() {
@@ -912,6 +928,39 @@ impl Service {
 /// Busca os bytes de uma fonte (rede ou arquivo local), com o MOTIVO da falha
 /// pronto para a tela: endereço morto, verificação anti-robô e rede caída
 /// pedem coisas diferentes da pessoa.
+/// A cópia pública de uma fonte do `hydralinks.cloud`, que responde 403 a todo
+/// programa (verificação do Cloudflare). O Hydra não sofre com isso porque quem
+/// baixa é o servidor dele; aqui, quando há cópia pública da mesma fonte, é ela
+/// que vale. NÃO É CONTORNAR A VERIFICAÇÃO: é outro endereço, público.
+fn copia_publica(url: &str) -> Option<String> {
+    let nome = url.strip_prefix("https://hydralinks.cloud/sources/")?;
+    let base = nome.strip_suffix(".json")?;
+    (!base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .then(|| format!("https://raw.githubusercontent.com/ArnamentGames/HydraLinks/refs/heads/main/{nome}"))
+}
+
+/// O aviso que fica na linha da fonte: a cópia não acompanha a original.
+pub const AVISO_COPIA: &str ="usando a copia publica do GitHub, parada desde fev/2025: pode estar desatualizada";
+
+/// Baixa a fonte; bloqueada pelo Cloudflare, tenta a cópia pública. O segundo
+/// valor diz se veio da cópia.
+async fn baixar_fonte(url: &str) -> Result<(Vec<u8>, bool), String> {
+    match get_source(url).await {
+        Ok(bytes) => Ok((bytes, false)),
+        Err(frase) if frase == CHALLENGE => {
+            if let Some(copia) = copia_publica(url) {
+                if let Ok(bytes) = get_source(&copia).await {
+                    if Source::parse(&bytes).is_ok() {
+                        return Ok((bytes, true));
+                    }
+                }
+            }
+            Err(frase)
+        }
+        Err(frase) => Err(frase),
+    }
+}
+
 async fn get_source(url: &str) -> Result<Vec<u8>, String> {
     if let Some(path) = local_path(url) {
         return std::fs::read(&path).map_err(|e| format!("nao li o arquivo da fonte: {e}"));
@@ -955,8 +1004,8 @@ fn mark_protected(shared: &std::sync::Arc<Shared>, url: &str, challenged: bool) 
 /// Como o "Validar" e o "Importar" do Hydra num passo só. Devolve se a fonte
 /// entrou na lista.
 async fn add_validated(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: &str) -> bool {
-    match get_source(url).await {
-        Ok(bytes) => match Source::parse(&bytes) {
+    match baixar_fonte(url).await {
+        Ok((bytes, da_copia)) => match Source::parse(&bytes) {
             Ok(source) => {
                 let count = source.usable().count();
                 if count == 0 {
@@ -966,8 +1015,9 @@ async fn add_validated(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, u
                 let name = source.name.clone();
                 match catalogue.add_url(url).and_then(|_| catalogue.store(url, &bytes)) {
                     Ok(()) => {
-                        catalogue.record(url, None);
-                        shared.publish(move |s| s.status = format!("{name} adicionada: {count} jogos"));
+                        catalogue.record(url, da_copia.then_some(AVISO_COPIA));
+                        let copia = if da_copia { " (copia publica do GitHub)" } else { "" };
+                        shared.publish(move |s| s.status = format!("{name} adicionada: {count} jogos{copia}"));
                         true
                     }
                     Err(error) => {
@@ -1007,12 +1057,12 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
         s.status = "baixando a fonte".into();
     });
 
-    let result = get_source(url).await;
+    let result = baixar_fonte(url).await;
     let challenged = matches!(&result, Err(frase) if frase == CHALLENGE);
     mark_protected(shared, url, challenged);
 
     match result {
-        Ok(bytes) => {
+        Ok((bytes, da_copia)) => {
             /* Interpretar ANTES de guardar. Gravar um arquivo que depois não
              * abre trocaria uma falha visível agora por uma falha silenciosa
              * na próxima abertura. */
@@ -1023,7 +1073,7 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
                     if let Err(error) = catalogue.store(url, &bytes) {
                         shared.publish(move |s| s.status = format!("nao gravei: {error}"));
                     } else {
-                        catalogue.record(url, None);
+                        catalogue.record(url, da_copia.then_some(AVISO_COPIA));
                         shared.publish(move |s| {
                             s.status = format!("{name}: {count} titulos")
                         });
@@ -1505,6 +1555,29 @@ fn saved_browser_files_match_the_protected_source() {
     assert_eq!(match_saved(&pending, "Fonte teste"), Some(2));
     assert_eq!(match_saved(&pending, "fitgirl-old"), None, "outro arquivo com o mesmo começo");
     assert_eq!(match_saved(&pending, "dodi"), None);
+}
+
+/// Só o endereço exato de uma fonte vira cópia: um link forjado não aponta a
+/// busca para outro caminho do repositório.
+#[cfg(test)]
+#[test]
+fn copia_publica_so_do_endereco_exato() {
+    assert_eq!(
+        copia_publica("https://hydralinks.cloud/sources/fitgirl.json").as_deref(),
+        Some("https://raw.githubusercontent.com/ArnamentGames/HydraLinks/refs/heads/main/fitgirl.json")
+    );
+    assert!(copia_publica("https://hydralinks.cloud/sources/atop-games.json").is_some());
+    for url in [
+        "https://hydralinks.cloud/sources/../x.json",
+        "https://hydralinks.cloud/sources/a/b.json",
+        "https://hydralinks.cloud/sources/.json",
+        "https://hydralinks.cloud/sources/x.txt",
+        "https://hydralinks.cloud.mal.com/sources/x.json",
+        "http://hydralinks.cloud/sources/x.json",
+        "https://exemplo.com/fitgirl.json",
+    ] {
+        assert!(copia_publica(url).is_none(), "{url}");
+    }
 }
 
 /// O caminho inteiro da importação, com pastas temporárias: a fonte está

@@ -3,13 +3,15 @@
 //! `library.hydra.wiki` abre `hydralauncher://install-source?urls=<endereço>`.
 //! O supervisor é quem recebe o link, porque é ele que os atalhos abrem e é ele
 //! que sabe se a Vitrine já está aberta. Ele grava o endereço numa pasta e avisa
-//! a janela; a Vitrine abre Ajustes → Fontes com o campo preenchido.
+//! a janela; a Vitrine cadastra a fonte e vai para Ajustes → Fontes.
 //!
-//! O LINK VEM DE QUALQUER PÁGINA DA INTERNET, e isso decide o desenho:
+//! SEM PASSO DE CONFIRMAÇÃO, por escolha do dono. O Hydra abre um modal; aqui o
+//! clique basta. O custo é real: qualquer página pode cadastrar uma fonte, e
+//! uma fonte é uma lista de endereços de download. Ela aparece em Fontes e sai
+//! com dois X, e só vale se o serviço a aceitar como fonte de verdade.
 //!
-//! - nada é cadastrado sem a pessoa confirmar na tela, como no próprio Hydra.
-//!   Uma fonte é uma lista de endereços de download: cadastrar em silêncio daria
-//!   a qualquer site o poder de pôr links no catálogo;
+//! O LINK VEM DE QUALQUER PÁGINA DA INTERNET, e isso decide o resto:
+//!
 //! - só `http(s)`. Fonte em arquivo local existe para quem a digita, nunca para
 //!   uma página da internet apontar um caminho do disco;
 //! - o resto da linha de comando não é lido quando há `--link`, para um link

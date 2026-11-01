@@ -185,11 +185,30 @@ cargo test --release --bin vitrine magnet_real_obtem -- --ignored --nocapture
 abrir, o supervisor registra esse protocolo para o usuário, sem tomar o lugar de
 um Hydra instalado: quem tiver os dois continua com o Hydra respondendo ao botão.
 
-O clique leva a Ajustes → Fontes com o campo preenchido, e abre a Vitrine se ela
-estiver fechada. **Enter** ou **MENU** adiciona; **B** cancela. A confirmação é de
-propósito, e o Hydra faz igual: o link vem de qualquer página, e cadastrar em
-silêncio daria a ela o poder de pôr endereços de download no catálogo. Só
-`http(s)` é aceito, e o resto da linha de comando é ignorado (`src/deep_link.rs`).
+O clique cadastra a fonte de uma vez e leva a Ajustes → Fontes, abrindo a Vitrine
+se ela estiver fechada. O Hydra pede confirmação num modal; aqui, por escolha, não
+há esse passo. O custo: qualquer página pode cadastrar uma fonte. Ela aparece em
+Fontes, sai com dois X e só entra se for uma fonte válida. Só `http(s)` é aceito, e
+o resto da linha de comando é ignorado (`src/deep_link.rs`). Cada link recebido
+deixa `link-recebido` ou `link-recusado` em `%LOCALAPPDATA%\Vitrine\recovery.jsonl`:
+se o clique não deixar rastro, o navegador nem chamou a Vitrine.
+
+No Firefox, a primeira vez pergunta: marque "sempre permitir" e os cliques seguintes
+vão direto. Quem pede é o navegador, e a Vitrine não tem como pular esse passo.
+
+**Testar exige abrir a Vitrine fora de contêiner.** Aberta por um app empacotado em
+MSIX (o Claude Desktop, por exemplo), ela grava o protocolo e o perfil num registro e
+numa pasta privados desse app: `reg query` e `rundll32` de dentro dele veem tudo
+funcionando, mas o Explorer e o navegador não veem, e o clique termina em "We can't
+open this link" ou em nada. O Firefox pede ao Explorer para abrir o link, então é
+esse o caminho a testar. Instalada normalmente, a Vitrine não passa por isso.
+
+O Hydra não baixa a fonte: manda o endereço para o servidor dele
+(`POST /download-sources`), que busca do lado de lá, e por isso o Cloudflare não o
+atrapalha. A Vitrine baixa direto. Bloqueada em `hydralinks.cloud`, ela usa a cópia
+pública de mesmo nome em `ArnamentGames/HydraLinks`, quando existe, e avisa na
+linha da fonte. Essa cópia está parada desde fevereiro de 2025. Sem cópia, vale a
+verificação no navegador descrita acima.
 
 Desinstalar a Vitrine deixa a chave em `HKCU\Software\Classes\hydralauncher`
 apontando para um arquivo que não existe mais; o Hydra, se instalado depois,

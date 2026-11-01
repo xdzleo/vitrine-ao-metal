@@ -266,9 +266,6 @@ unsafe fn try_focus_dashboard(hwnd:HWND) {
 /// O que a janela coletou desde o quadro anterior. O laço lê e zera.
 #[derive(Default)]
 struct Pending {
-    /// O Enter do teclado físico. Também é `accept`; separado porque, no campo
-    /// aberto por um link do site, ele confirma em vez de digitar uma letra.
-    enter: bool,
     /// O supervisor deixou um endereço de fonte na pasta de links.
     link: bool,
     left: u32,
@@ -634,10 +631,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     VK_RIGHT => p.right += 1,
                     VK_UP => p.up += 1,
                     VK_DOWN => p.down += 1,
-                    VK_RETURN => {
-                        p.accept = true;
-                        p.enter = true;
-                    }
+                    VK_RETURN => p.accept = true,
                     VK_ESCAPE => p.back = true,
                     VK_BACK => p.backspace += 1,
                     VK_F2 => p.toggle_search = true,
@@ -3648,26 +3642,29 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(url) = ui.source_submit.take() {
             sources.send(sources::Command::Add(url));
         }
-        /* O "INSTALL" DO SITE: leva para Ajustes → Fontes com o campo preenchido.
-         * Confirmar continua sendo da pessoa: o link vem de qualquer página, e
-         * cadastrar em silêncio daria a ela o poder de pôr links no catálogo. */
-        if ui.keyboard.is_none() {
-            if let Some(url) = fontes_do_site.pop_front() {
-                /* O CLIQUE VEM DE UMA JANELA DE FORA: o navegador. Na tela do
-                 * console, é ela que costuma estar no modo de janela externa. */
-                if ui.screen == layout::Screen::UiBridge {
-                    bridge.send(ui_bridge::Command::Dismiss);
-                }
-                ui.screen = layout::Screen::Settings;
-                ui.focus = Focus::Grid;
-                ui.settings_section = layout::SettingsSection::ALL.iter().position(|s| *s == layout::SettingsSection::Fontes).unwrap_or(0);
-                ui.settings_focus = settings_screen::Focus::Actions;
-                ui.settings_action = 0;
-                ui.source_draft = url;
-                ui.source_from_link = true;
-                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::SourceUrl));
-                sources.send(sources::Command::LoadCached);
+        /* O "INSTALL" DO SITE INSTALA DE UMA VEZ: a fonte é cadastrada e a tela vai
+         * para Ajustes → Fontes, onde a linha dela aparece. Quem valida é o serviço:
+         * o que não for uma fonte de verdade não entra. */
+        if !fontes_do_site.is_empty() {
+            for url in fontes_do_site.drain(..) {
+                sources.send(sources::Command::Add(url));
             }
+            // O navegador costuma estar no palco, em cima da Vitrine: precisa sair
+            // dele aqui, porque o `Closed` só limpa o palco na tela do assistente,
+            // e um palco que fica devolve o foco ao navegador a cada volta.
+            if ui.screen == layout::Screen::UiBridge || launcher_stage.is_some() {
+                launcher_stage = None;
+                ui.bridge.stage = None;
+                bridge.send(ui_bridge::Command::Dismiss);
+            }
+            ui.keyboard = None;
+            ui.screen = layout::Screen::Settings;
+            ui.focus = Focus::Grid;
+            ui.settings_section = layout::SettingsSection::ALL.iter().position(|s| *s == layout::SettingsSection::Fontes).unwrap_or(0);
+            ui.settings_focus = settings_screen::Focus::Categories;
+            ui.settings_action = 0;
+            focus_dashboard(hwnd);
+            dirty = true;
         }
 
         // Confirmar afunda o elemento em foco; o efeito nao atrasa a acao.
@@ -4760,17 +4757,14 @@ fn apply_input(
 
         if pending.tab_next {board.symbols=!board.symbols;}
         let target = board.target;
-        // No campo aberto pelo site, o Enter confirma: a pessoa veio do navegador,
-        // com o teclado na mão, e o endereço já está pronto.
-        let enter_confirma = pending.enter && target == layout::Typing::SourceUrl && ui.source_from_link;
-        let typed = (pending.accept && !enter_confirma).then(|| board.key());
+        let typed = pending.accept.then(|| board.key());
         // `LB` é espaço: é a tecla mais usada e a que mais custaria alcançar
         // numa grade, então ela sai da grade e vira botão.
         let space = pending.tab_prev;
         // `X` apaga, e o teclado do sistema faz igual.
         let erase = pending.favorite || pending.backspace > 0;
         // O `MENU` confirma; o `B` cancela sem gravar.
-        let confirm = pending.settings || enter_confirma;
+        let confirm = pending.settings;
         let cancel = pending.back;
 
         let field: &mut String = match target {
@@ -4803,7 +4797,6 @@ fn apply_input(
             let mut end=bridge_model::MAX_TEXT;while !field.is_char_boundary(end){end-=1;}field.truncate(end);
         }
         if confirm || cancel {
-            ui.source_from_link = false;
             if cancel {
                 match target {
                     layout::Typing::SystemText => {use zeroize::Zeroize;ui.system.draft.zeroize();ui.system.typing=None;ui.system.update_token=false;},
@@ -6172,30 +6165,6 @@ mod download_fiacao {
         assert_eq!(ui.focus, Focus::Header(layout::H_BUSCA));
         rodar(&tecla(|p| p.down = 1), &mut ui);
         assert_eq!(ui.focus, Focus::Grid);
-    }
-
-    /// O campo aberto pelo site: Enter confirma sem digitar letra, e fora dele o
-    /// Enter continua digitando a tecla em foco. Cancelar não cadastra nada.
-    #[test]
-    fn enter_confirma_so_o_campo_aberto_pelo_site() {
-        let endereco = "https://example.org/games.json";
-        let mut ui = UiState { screen: layout::Screen::Settings, source_draft: endereco.into(), source_from_link: true,
-            keyboard: Some(layout::Keyboard::new(layout::Typing::SourceUrl)), ..Default::default() };
-        rodar(&tecla(|p| { p.accept = true; p.enter = true; }), &mut ui);
-        assert_eq!(ui.source_submit.as_deref(), Some(endereco));
-        assert!(ui.keyboard.is_none() && !ui.source_from_link);
-
-        let mut ui = UiState { screen: layout::Screen::Settings, source_draft: endereco.into(), source_from_link: true,
-            keyboard: Some(layout::Keyboard::new(layout::Typing::SourceUrl)), ..Default::default() };
-        rodar(&tecla(|p| p.back = true), &mut ui);
-        assert_eq!(ui.source_submit, None, "cancelar nao cadastra");
-        assert!(ui.source_draft.is_empty() && !ui.source_from_link);
-
-        let mut ui = UiState { screen: layout::Screen::Settings, source_draft: "x".into(),
-            keyboard: Some(layout::Keyboard::new(layout::Typing::SourceUrl)), ..Default::default() };
-        rodar(&tecla(|p| { p.accept = true; p.enter = true; }), &mut ui);
-        assert_eq!(ui.source_submit, None, "digitando a mao, o Enter nao confirma");
-        assert!(ui.keyboard.is_some() && ui.source_draft.len() > 1);
     }
 
     #[test]
