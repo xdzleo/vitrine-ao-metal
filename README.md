@@ -77,7 +77,7 @@ As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build 
 copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
 três vezes mais lenta.
 
-Para instalar, execute **`Vitrine-1.9.5-Setup.exe`**. Ele instala em
+Para instalar, execute **`Vitrine-1.9.6-Setup.exe`**. Ele instala em
 `C:\Program Files\Vitrine`, cria os atalhos e registra a Vitrine e o
 desinstalador no Windows. Inclui as DLLs, o auxiliar Steam, as artes e o
 runtime Visual C++ quando necessário. A versão instalada abre sem terminal.
