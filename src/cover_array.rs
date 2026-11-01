@@ -22,11 +22,23 @@
 //! enquanto está sendo lida. Quatro por quadro a 360 quadros por segundo são
 //! mil e quatrocentas capas por segundo — o download nunca chega perto disso, e
 //! o teto existe só para nenhuma rajada estourar o orçamento de um quadro.
+//!
+//! QUANDO HÁ MAIS CAPAS NO DISCO QUE VAGAS NA PLACA, que é o normal com fontes
+//! grandes: a placa guarda só o que está perto da tela. Quem aparece pede a capa
+//! (`pedir`), e a vaga vem de quem está há mais tempo sem aparecer. Antes o vetor
+//! enchia na ordem dos arquivos e parava: com 5.300 capas no disco, mais de 3.000
+//! nunca eram desenhadas, e quais dependia só do nome do arquivo.
+//!
+//! O DISCO NÃO ENTRA NO QUADRO: quem lê é uma thread só dela (`Leitor`), que dorme
+//! quando não há pedido. O laço de desenho só copia o que já está na memória. Um disco
+//! ocupado atrasa uma capa, que entra com o degradê e aparece aos poucos; ler dentro do
+//! quadro atrasava a rolagem inteira.
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -50,6 +62,77 @@ pub fn capped(wanted: u32) -> u32 {
     wanted.min(MAX_SLICES)
 }
 
+/// Vagas para capas: 256 de 512 por 768 são 100 MB na placa. A tela mostra no máximo 45
+/// de cada vez, a janela do que está perto dela é de 108 e o leitor traz centenas por
+/// segundo, então mais que isso é memória de vídeo sem uso.
+pub const VAGAS_DE_CAPAS: u32 = 256;
+/// Capas lidas e ainda não copiadas para a placa: 3 MB de memória no pior caso. Cheio,
+/// o leitor espera, e é assim que uma rolagem longa não enche a RAM.
+const LIDAS_EM_ESPERA: usize = 8;
+
+/// A vaga de quem está há mais tempo sem aparecer. Quem apareceu neste ciclo não sai.
+fn vaga_mais_antiga(usado: &[u64], ciclo: u64) -> Option<usize> {
+    usado
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| **u < ciclo)
+        .min_by_key(|(_, u)| **u)
+        .map(|(i, _)| i)
+}
+
+/// A thread que lê capas do disco. Ver a nota no topo do arquivo.
+struct Leitor {
+    fila: Arc<(Mutex<VecDeque<String>>, Condvar)>,
+    /// O nome da capa e os blocos dela; sem blocos, é porque não existe no disco.
+    prontas: mpsc::Receiver<(String, Option<Vec<u8>>)>,
+    /// Os buffers de volta para o leitor: abrir espaço novo a cada capa zeraria 393 KB.
+    sobras: mpsc::Sender<Vec<u8>>,
+}
+
+impl Leitor {
+    fn ligar(raiz: PathBuf, item_bytes: usize) -> Option<Self> {
+        let fila: Arc<(Mutex<VecDeque<String>>, Condvar)> = Arc::default();
+        let (entrega, prontas) = mpsc::sync_channel(LIDAS_EM_ESPERA);
+        let (sobras, devolvidas) = mpsc::channel::<Vec<u8>>();
+        let dela = fila.clone();
+        std::thread::Builder::new()
+            .name("vitrine-capas".into())
+            .spawn(move || loop {
+                let nome = {
+                    let (pedidos, chegou) = &*dela;
+                    let mut pedidos = pedidos.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(nome) = pedidos.pop_front() {
+                            break nome;
+                        }
+                        pedidos = chegou.wait(pedidos).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let buffer = devolvidas.try_recv().unwrap_or_default();
+                let blocos = ler_capa(&raiz, &nome, item_bytes, buffer);
+                if entrega.send((nome, blocos)).is_err() {
+                    return;
+                }
+            })
+            .ok()?;
+        Some(Self { fila, prontas, sobras })
+    }
+}
+
+/// Uma capa do disco, comprimida ou não. Reaproveita `buffer` no caso comum.
+fn ler_capa(raiz: &Path, nome: &str, item_bytes: usize, mut buffer: Vec<u8>) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if let Ok(mut arquivo) = std::fs::File::open(raiz.join(format!("{nome}.bc7"))) {
+        if arquivo.metadata().ok()?.len() != item_bytes as u64 {
+            return None;
+        }
+        buffer.resize(item_bytes, 0);
+        arquivo.read_exact(&mut buffer).ok()?;
+        return Some(buffer);
+    }
+    covers::read_any(&raiz.join(format!("{nome}.bc7g")), item_bytes)
+}
+
 pub struct CoverArray {
     texture: Option<ID3D12Resource>,
     upload: ID3D12Resource,
@@ -69,6 +152,23 @@ pub struct CoverArray {
     /// Capas prontas no disco esperando lugar no vetor.
     queued: Vec<(String, PathBuf)>,
     descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// O máximo que `grow_to` pode pedir.
+    limite: u32,
+    /// Quem lê do disco; só o vetor das capas tem. Os outros usam `queued`.
+    leitor: Option<Leitor>,
+    /// Pedidos feitos ao leitor e ainda não respondidos.
+    esperando: usize,
+    /// O leitor já disse que não existem. Só `arte_nova` volta a perguntar.
+    ausentes: HashSet<String>,
+    /// Capas refeitas no disco: a fatia da versão velha, que fica na tela até a nova subir.
+    velhas: HashMap<String, i32>,
+    /// A versão velha e a nova de cada capa que acabou de ser trocada.
+    trocadas: Vec<(i32, i32)>,
+    /// Em que ciclo cada fatia apareceu pela última vez.
+    usado: Vec<u64>,
+    ciclo: u64,
+    /// Fatias que trocaram de dono: quem apontava para elas precisa soltar.
+    tomadas: Vec<i32>,
 }
 
 impl CoverArray {
@@ -82,13 +182,15 @@ impl CoverArray {
         descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
         wanted: u32,
     ) -> windows::core::Result<Self> {
-        Self::sized(
+        let mut array = Self::sized(
             device,
             descriptor,
-            wanted,
+            wanted.min(VAGAS_DE_CAPAS),
             covers::COVER_WIDTH,
             covers::COVER_HEIGHT,
-        )
+        )?;
+        array.limite = VAGAS_DE_CAPAS;
+        Ok(array)
     }
 
     /// O mesmo vetor, num tamanho de arte qualquer.
@@ -131,6 +233,15 @@ impl CoverArray {
             next_slice: 0,
             queued: Vec::new(),
             descriptor,
+            limite: MAX_SLICES,
+            leitor: None,
+            esperando: 0,
+            ausentes: HashSet::new(),
+            velhas: HashMap::new(),
+            trocadas: Vec::new(),
+            usado: Vec::new(),
+            ciclo: 1,
+            tomadas: Vec::new(),
         };
         array.create_texture(device, capacity)?;
         Ok(array)
@@ -192,6 +303,7 @@ impl CoverArray {
 
         self.texture = texture;
         self.capacity = capacity;
+        self.usado = vec![0; capacity as usize];
         Ok(())
     }
 
@@ -213,7 +325,81 @@ impl CoverArray {
     }
 
     pub fn pending(&self) -> usize {
-        self.queued.len()
+        self.queued.len() + self.esperando
+    }
+
+    /// A tela mudou: começa a contar de novo quem está nela. Os pedidos antigos saem:
+    /// numa rolagem rápida, seriam capas de fileiras que já foram embora, na frente
+    /// das que estão chegando.
+    pub fn novo_ciclo(&mut self) {
+        self.ciclo += 1;
+        if let Some(leitor) = &self.leitor {
+            let mut fila = leitor.fila.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.esperando = self.esperando.saturating_sub(fila.len());
+            fila.clear();
+        }
+    }
+
+    /// Daqui em diante as capas pedidas vêm do disco por uma thread própria.
+    pub fn ler_em_segundo_plano(&mut self, cache: &covers::Cache) {
+        self.leitor = Leitor::ligar(cache.root().to_path_buf(), self.item_bytes);
+    }
+
+    /// Chegou arte no disco: quem não existia pode existir agora.
+    pub fn arte_nova(&mut self) {
+        self.ausentes.clear();
+    }
+
+    /// A capa deste nome foi refeita no disco. Se ela está na placa, a versão nova é lida
+    /// e a velha continua desenhada até lá; fora da placa, a próxima leitura já é a nova.
+    pub fn trocar(&mut self, stem: String) {
+        let Some(velha) = self.resident.remove(&stem) else { return };
+        // Nem a vaga mais antiga do ciclo: a velha não sai antes de a nova chegar.
+        if let Some(u) = self.usado.get_mut(velha as usize) {
+            *u = u64::MAX;
+        }
+        if let Some(leitor) = &self.leitor {
+            leitor.fila.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(stem.clone());
+            leitor.fila.1.notify_one();
+            self.esperando += 1;
+        }
+        self.velhas.insert(stem, velha);
+    }
+
+    /// A fatia velha e a nova de cada capa refeita que subiu desde a última vez.
+    pub fn trocadas(&mut self) -> Vec<(i32, i32)> {
+        std::mem::take(&mut self.trocadas)
+    }
+
+    /// Esta fatia está na tela ou perto dela.
+    pub fn usar(&mut self, slice: i32) {
+        if let Some(u) = self.usado.get_mut(slice as usize) {
+            *u = self.ciclo;
+        }
+    }
+
+    /// A tela precisa desta capa. Devolve a fatia, se já está na placa; senão, pede ao
+    /// leitor e devolve -1. Não custa ida ao disco nenhuma aqui.
+    pub fn pedir(&mut self, key: &str) -> i32 {
+        let stem = covers::Cache::file_name(key);
+        if let Some(slice) = self.resident.get(&stem).copied() {
+            self.usar(slice);
+            return slice;
+        }
+        if self.ausentes.contains(&stem) {
+            return -1;
+        }
+        if let Some(leitor) = &self.leitor {
+            leitor.fila.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(stem);
+            leitor.fila.1.notify_one();
+            self.esperando += 1;
+        }
+        -1
+    }
+
+    /// As fatias que trocaram de dono desde a última vez.
+    pub fn tomadas(&mut self) -> Vec<i32> {
+        std::mem::take(&mut self.tomadas)
     }
 
     /// Onde a arte desta chave está, ou -1 quando ainda não subiu.
@@ -243,18 +429,35 @@ impl CoverArray {
     }
 
     pub fn scan(&mut self, cache: &covers::Cache) {
+        let na_fila: HashSet<String> = self.queued.iter().map(|(nome, _)| nome.clone()).collect();
+        // Sem vaga livre não há o que enfileirar: uma fila que nunca esvazia também
+        // impediria a Vitrine de repousar.
+        if self.next_slice >= self.capacity {
+            self.queued.clear();
+            return;
+        }
         for path in cache.files() {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if self.resident.contains_key(stem) {
-                continue;
-            }
-            if self.queued.iter().any(|(name, _)| name == stem) {
+            if self.resident.contains_key(stem) || na_fila.contains(stem) {
                 continue;
             }
             self.queued.push((stem.to_string(), path));
         }
+    }
+
+    /// Onde a próxima capa vai morar: vaga livre, ou a de quem está há mais tempo sem
+    /// aparecer. Sem nenhuma das duas, tudo está na tela, e a próxima volta tenta.
+    fn vaga_para_capa(&mut self) -> Option<u32> {
+        if self.next_slice < self.capacity {
+            self.next_slice += 1;
+            return Some(self.next_slice - 1);
+        }
+        let vaga = vaga_mais_antiga(&self.usado, self.ciclo)? as i32;
+        self.resident.retain(|_, fatia| *fatia != vaga);
+        self.tomadas.push(vaga);
+        Some(vaga as u32)
     }
 
     /// Grava as cópias das próximas fatias na lista de comandos do quadro.
@@ -266,37 +469,67 @@ impl CoverArray {
         let Some(texture) = self.texture.clone() else {
             return 0;
         };
-        if self.queued.is_empty() || self.next_slice >= self.capacity {
+        if self.esperando == 0 && (self.queued.is_empty() || self.next_slice >= self.capacity) {
             return 0;
         }
 
-        let batch: Vec<(String, PathBuf)> = self
-            .queued
-            .drain(..self.queued.len().min(UPLOADS_PER_FRAME))
-            .collect();
-
         let mut uploaded = 0usize;
-        let mut slices = Vec::with_capacity(batch.len());
+        let mut slices = Vec::with_capacity(UPLOADS_PER_FRAME);
 
-        for (stem, path) in batch {
-            if self.next_slice >= self.capacity {
-                break;
+        // O que o leitor já trouxe: daqui para baixo não há disco.
+        if let Some(leitor) = self.leitor.take() {
+            while uploaded < UPLOADS_PER_FRAME {
+                let Ok((stem, blocks)) = leitor.prontas.try_recv() else { break };
+                self.esperando = self.esperando.saturating_sub(1);
+                let Some(blocks) = blocks else {
+                    self.ausentes.insert(stem);
+                    continue;
+                };
+                if !self.resident.contains_key(&stem) {
+                    if let Some(slice) = self.vaga_para_capa() {
+                        std::ptr::copy_nonoverlapping(
+                            blocks.as_ptr(),
+                            self.upload_ptr.add(uploaded * self.item_bytes),
+                            self.item_bytes,
+                        );
+                        if let Some(velha) = self.velhas.remove(&stem) {
+                            // A velha volta a ser uma vaga qualquer depois deste ciclo.
+                            self.usado[velha as usize] = self.ciclo;
+                            self.trocadas.push((velha, slice as i32));
+                        }
+                        self.resident.insert(stem, slice as i32);
+                        self.usado[slice as usize] = self.ciclo;
+                        slices.push((uploaded, slice));
+                        uploaded += 1;
+                    }
+                }
+                let _ = leitor.sobras.send(blocks);
             }
-            let Some(blocks) = covers::read_any(&path, self.item_bytes) else {
-                continue;
-            };
-
-            std::ptr::copy_nonoverlapping(
-                blocks.as_ptr(),
-                self.upload_ptr.add(uploaded * self.item_bytes),
-                self.item_bytes,
-            );
-
-            let slice = self.next_slice;
-            self.next_slice += 1;
-            self.resident.insert(stem, slice as i32);
-            slices.push((uploaded, slice));
-            uploaded += 1;
+            self.leitor = Some(leitor);
+        } else {
+            // Ícones e arte de interface: pequenos, poucos e só na abertura da tela.
+            let cabem = UPLOADS_PER_FRAME
+                .min(self.queued.len())
+                .min((self.capacity - self.next_slice) as usize);
+            let batch: Vec<(String, PathBuf)> = self.queued.drain(..cabem).collect();
+            for (stem, path) in batch {
+                if self.resident.contains_key(&stem) {
+                    continue;
+                }
+                let Some(blocks) = covers::read_any(&path, self.item_bytes) else {
+                    continue;
+                };
+                let slice = self.next_slice;
+                self.next_slice += 1;
+                std::ptr::copy_nonoverlapping(
+                    blocks.as_ptr(),
+                    self.upload_ptr.add(uploaded * self.item_bytes),
+                    self.item_bytes,
+                );
+                self.resident.insert(stem, slice as i32);
+                slices.push((uploaded, slice));
+                uploaded += 1;
+            }
         }
 
         if uploaded == 0 {
@@ -559,6 +792,42 @@ impl CoverArray {
 }
 
 impl CoverArray {
+    /// O vetor nasce em comum, e quem o deixa pronto para leitura é a residência total.
+    /// Sem ela, é isto, uma vez, antes do primeiro quadro.
+    pub unsafe fn pronta_para_ler(
+        &mut self,
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+    ) -> windows::core::Result<()> {
+        let Some(texture) = self.texture.clone() else {
+            return Ok(());
+        };
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        list.ResourceBarrier(&[crate::barrier(
+            &texture,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
+        list.Close()?;
+        use windows::core::Interface;
+        queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+        queue.Signal(&fence, 1)?;
+        if fence.GetCompletedValue() < 1 {
+            fence.SetEventOnCompletion(1, event)?;
+            windows::Win32::System::Threading::WaitForSingleObject(
+                event,
+                windows::Win32::System::Threading::INFINITE,
+            );
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        Ok(())
+    }
+
     /// Sobe TODAS as capas do cache antes do primeiro quadro.
     ///
     /// POR QUE ISTO EXISTE: subir quatro por quadro é certo quando a arte chega
@@ -887,7 +1156,7 @@ impl CoverArray {
         device: &ID3D12Device,
         wanted: u32,
     ) -> windows::core::Result<bool> {
-        let wanted = capped(wanted);
+        let wanted = capped(wanted).min(self.limite);
         if wanted <= self.capacity {
             return Ok(false);
         }
@@ -895,6 +1164,7 @@ impl CoverArray {
         self.resident.clear();
         self.next_slice = 0;
         self.queued.clear();
+        self.tomadas.clear();
         Ok(true)
     }
 }
@@ -905,6 +1175,26 @@ unsafe impl Send for CoverArray {}
 
 #[cfg(test)]
 mod limit_tests {
+    /// O leitor acha a capa, reaproveita o buffer e diz quando ela não existe.
+    #[test]
+    fn o_leitor_traz_a_capa_e_avisa_a_que_nao_existe() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-leitor-{}", std::process::id()));
+        std::fs::create_dir_all(&raiz).unwrap();
+        std::fs::write(raiz.join("boa.bc7"), [7u8; 16]).unwrap();
+        std::fs::write(raiz.join("torta.bc7"), [7u8; 5]).unwrap();
+        let leitor = super::Leitor::ligar(raiz.clone(), 16).unwrap();
+        for nome in ["boa", "torta", "sumida"] {
+            leitor.fila.0.lock().unwrap().push_back(nome.to_string());
+            leitor.fila.1.notify_one();
+        }
+        let espera = std::time::Duration::from_secs(5);
+        let (nome, blocos) = leitor.prontas.recv_timeout(espera).unwrap();
+        assert_eq!((nome.as_str(), blocos), ("boa", Some(vec![7u8; 16])));
+        assert_eq!(leitor.prontas.recv_timeout(espera).unwrap(), ("torta".to_string(), None));
+        assert_eq!(leitor.prontas.recv_timeout(espera).unwrap(), ("sumida".to_string(), None));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
     /// Um catálogo de dezenas de milhares de títulos não pode pedir ao
     /// Direct3D um vetor maior que o teto dele.
     #[test]
@@ -912,5 +1202,15 @@ mod limit_tests {
         assert_eq!(super::capped(43_000), super::MAX_SLICES);
         assert_eq!(super::capped(1_009), 1_009);
         assert!(super::MAX_SLICES <= u16::MAX as u32);
+        assert!(super::VAGAS_DE_CAPAS <= super::MAX_SLICES);
+    }
+
+    /// Sai quem está há mais tempo sem aparecer, e nunca quem está na tela.
+    #[test]
+    fn a_vaga_vem_de_quem_esta_longe_da_tela() {
+        assert_eq!(super::vaga_mais_antiga(&[5, 2, 9], 10), Some(1));
+        assert_eq!(super::vaga_mais_antiga(&[10, 2, 10], 10), Some(1));
+        assert_eq!(super::vaga_mais_antiga(&[10, 10], 10), None, "tudo na tela: ninguém sai");
+        assert_eq!(super::vaga_mais_antiga(&[], 10), None);
     }
 }

@@ -197,8 +197,47 @@ pub fn prepare(bytes: &[u8]) -> windows::core::Result<Vec<u8>> {
 /// no tamanho de saida. Duplicar isso seria manter dois lugares para o mesmo
 /// defeito.
 pub fn prepare_sized(bytes: &[u8], width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
+    if (width, height) == (COVER_WIDTH, COVER_HEIGHT) {
+        let rgba = decode_cover(bytes)?;
+        return Ok(crate::bc7::encode(&rgba, width as usize, height as usize));
+    }
     let rgba = decode_to_rgba(bytes, width, height)?;
     Ok(crate::bc7::encode(&rgba, width as usize, height as usize))
+}
+
+/// Uma capa a partir de qualquer arte, sem esticar nada.
+///
+/// ARTE HORIZONTAL (o cabeçalho de 460 por 215 que a loja dá quando não há retrato)
+/// entrava esticada para 512 por 768. Agora ela é composta numa capa de verdade, e a
+/// capa em retrato que a própria loja gerou com borrão também (ver `capa_bonita`).
+fn decode_cover(bytes: &[u8]) -> windows::core::Result<Vec<u8>> {
+    let (w, h) = image_size(bytes)?;
+    // Mais larga que 4:5 não é retrato: esticar para 2:3 deformaria.
+    if w * 5 > h * 4 {
+        let alta = ((COVER_WIDTH as u64 * h as u64 + w as u64 / 2) / w as u64).clamp(4, COVER_HEIGHT as u64) as u32;
+        let arte = decode_to_rgba(bytes, COVER_WIDTH, alta)?;
+        let arte = crate::capa_bonita::Arte { rgba: &arte, w: COVER_WIDTH as usize, h: alta as usize };
+        return Ok(crate::capa_bonita::compor(&arte));
+    }
+    let rgba = decode_to_rgba(bytes, COVER_WIDTH, COVER_HEIGHT)?;
+    Ok(crate::capa_bonita::consertar(&rgba).unwrap_or(rgba))
+}
+
+/// O tamanho da imagem, sem decodificar os pixels.
+fn image_size(bytes: &[u8]) -> windows::core::Result<(u32, u32)> {
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        let mut owned = bytes.to_vec();
+        stream.InitializeFromMemory(&mut owned)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        decoder.GetFrame(0)?.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        Ok((w, h))
+    }
 }
 
 /// Prepara muitas capas de uma vez, uma por núcleo.
@@ -287,6 +326,33 @@ where
 /// trabalho de processador e travaria as threads que cuidam da rede.
 ///
 /// Devolve quantas capas novas ficaram prontas.
+async fn arte_pela_loja(client: &reqwest::Client, urls: &[String]) -> Vec<(String, Vec<u8>)> {
+    let ids: Vec<(u32, &String)> = urls.iter().filter_map(|u| crate::steam::appid_da_capa(u).map(|id| (id, u))).collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let numeros: Vec<u32> = ids.iter().map(|(id, _)| *id).collect();
+    let resposta = client
+        .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+        .query(&[("input_json", crate::steam::pedido_de_capas(&numeros))])
+        .send()
+        .await;
+    let Ok(resposta) = resposta else { return Vec::new() };
+    let Ok(corpo) = resposta.bytes().await else { return Vec::new() };
+    let enderecos = crate::steam::enderecos_de_capa(&corpo);
+    let mut saida = Vec::new();
+    for (id, chave) in ids {
+        let Some(endereco) = enderecos.get(&id) else { continue };
+        let Ok(arte) = client.get(endereco).send().await else { continue };
+        if arte.status().is_success() {
+            if let Ok(bytes) = arte.bytes().await {
+                saida.push((chave.clone(), bytes.to_vec()));
+            }
+        }
+    }
+    saida
+}
+
 pub async fn fetch_and_store<F>(
     urls: &[String],
     cache_root: std::path::PathBuf,
@@ -325,18 +391,30 @@ where
             let url = (*url).clone();
             downloads.spawn(async move {
                 let response = client.get(&url).send().await.ok()?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Some((url, None));
+                }
                 if !response.status().is_success() {
                     return None;
                 }
-                Some((url, response.bytes().await.ok()?.to_vec()))
+                Some((url, Some(response.bytes().await.ok()?.to_vec())))
             });
         }
 
         let mut sources: Vec<(String, Vec<u8>)> = Vec::with_capacity(chunk.len());
+        let mut sem_arte: Vec<String> = Vec::new();
         while let Some(download) = downloads.join_next().await {
-            if let Ok(Some(pair)) = download {
-                sources.push(pair);
+            match download {
+                Ok(Some((url, Some(bytes)))) => sources.push((url, bytes)),
+                Ok(Some((url, None))) => sem_arte.push(url),
+                _ => {}
             }
+        }
+        /* O ENDEREÇO FIXO NÃO É A ÚNICA CASA DA ARTE. Quem deu 404 pergunta à loja
+         * onde ela está; a capa continua guardada com a chave de sempre, que é o
+         * que a grade procura. */
+        for (url, bytes) in arte_pela_loja(&client, &sem_arte).await {
+            sources.push((url, bytes));
         }
 
         let root = cache_root.clone();

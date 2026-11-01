@@ -33,6 +33,7 @@ mod ui_bridge;
 mod launcher_overlay;
 mod arena;
 mod bc7;
+mod capa_bonita;
 mod cover_array;
 mod covers;
 mod console_art;
@@ -121,6 +122,8 @@ use theme::Theme;
 const FRAME_COUNT: u32 = 2;
 /// Teto de retângulos por quadro. Só o que está na janela é desenhado, então
 /// isto depende do tamanho da tela e não do tamanho da biblioteca.
+/// Os jogos de fora do catálogo que ficam prontos para a Home, além dos da tela.
+const CAPAS_FORA_DO_CATALOGO: usize = 64;
 const MAX_QUADS: usize = 16384;
 /// Reserva da memória do quadro. O pico real é impresso na saída.
 const ARENA_BYTES: usize = 8 * 1024 * 1024;
@@ -393,7 +396,7 @@ thread_local! {
 }
 
 const SHADER: &str = r#"
-cbuffer Frame : register(b0) { float2 viewport; float2 grid_clip_y; };
+cbuffer Frame : register(b0) { float2 viewport; float2 grid_clip_y; float2 grid_feather; };
 
 Texture2D<float> atlas : register(t0);
 // As capas vivem num vetor de texturas em vez de num atlas: cada uma ocupa uma
@@ -421,13 +424,19 @@ struct VSIn {
     float4 uv : UV;
 };
 
+// O que não muda dentro de um quadrilátero vai sem interpolação: a placa não gasta
+// conta nenhuma por pixel para chegar no valor que os seis vértices já têm igual.
 struct VSOut {
     float4 pos : SV_POSITION;
-    float4 fill : FILL;
-    float4 border : BORDER;
-    float4 params : PARAMS;
+    nointerpolation float4 fill : FILL;
+    nointerpolation float4 border : BORDER;
+    nointerpolation float4 params : PARAMS;
+    // Nesta ordem de propósito: os valores fixos juntos, antes dos que variam. O FXC
+    // empacota a saída do vértice sem olhar a interpolação e a entrada do pixel olhando,
+    // e fora de ordem as duas assinaturas não casam e o pipeline não é criado.
+    nointerpolation float2 half_size : HALFSIZE;
+    nointerpolation float in_grid : INGRID;
     float2 local : LOCAL;
-    float2 half_size : HALFSIZE;
     float2 uv : TEXCOORD0;
     float2 t : T;
     float2 clip_y : SV_ClipDistance0;
@@ -452,6 +461,7 @@ VSOut vs(VSIn input) {
     // exige máscara, textura extra ou uma chamada de desenho por região.
     bool in_grid = input.params.z >= 16.0;
     o.params.z -= in_grid ? 16.0 : 0.0;
+    o.in_grid = in_grid ? 1.0 : 0.0;
     o.clip_y = in_grid ? float2(px.y - grid_clip_y.x, grid_clip_y.y - px.y) : float2(1.0, 1.0);
     o.half_size = input.rect.zw * 0.5;
     o.local = (c - 0.5) * input.rect.zw;
@@ -468,8 +478,34 @@ float sd_round_box(float2 p, float2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
-float4 ps(VSOut i) : SV_TARGET {
+// Uma luz difusa como a do modo de brilho, sobre `c`: a mesma conta, sem quadrilátero.
+float3 glow_over(float3 c, float2 p, float2 center, float2 radius, float3 color, float alpha) {
+    float2 q = (p - center) / radius;
+    float fall = saturate(1.0 - dot(q, q));
+    float a = fall * fall * alpha;
+    return color * a + c * (1.0 - a);
+}
+
+float4 shade(VSOut i) {
     float mode = i.params.z;
+    // O fundo inteiro numa passada (ver `glass::backdrop_with_art`): as cinco camadas
+    // que eram quadriláteros, na mesma ordem e com as mesmas contas.
+    if (mode > 13.5 && mode < 14.5) {
+        float2 p = i.t * viewport;
+        float d = i.params.x;
+        float3 light = i.fill.rgb;
+        float3 c = i.border.rgb;
+        c = glow_over(c, p, viewport * float2(lerp(0.12, 0.30, d), lerp(0.05, 0.30, d)), viewport * float2(0.62, 0.80), light, 0.34);
+        c = glow_over(c, p, viewport * float2(lerp(1.02, 0.86, d), lerp(1.00, 0.82, d)), viewport * float2(0.55, 0.70), lerp(light, 1.0, 0.15), 0.20);
+        c = glow_over(c, p, viewport * float2(0.55, 0.45), viewport * 0.40, 1.0, 0.025);
+        float sa = 0.55 * saturate((i.t.y - 0.55) / 0.45);
+        c = i.border.rgb * sa + c * (1.0 - sa);
+        if (i.params.y > 0.0) {
+            float3 art = ambiance.Sample(atlas_sampler, float3(i.t, 0)).rgb;
+            c = art * i.params.y + c * (1.0 - i.params.y);
+        }
+        return float4(c, 1.0);
+    }
     if (mode > 9.5 && mode < 10.5) { return notification_art.Sample(atlas_sampler,float3(i.uv,0)) * i.fill.a; }
     if (mode > 8.5 && mode < 9.5) {
         // Imported colored PNGs, premultiplied offline. Theme RGB must never
@@ -547,8 +583,8 @@ float4 ps(VSOut i) : SV_TARGET {
         return float4(art * coverage, coverage);
     }
     if (i.params.z > 3.5) {
-        float coverage = saturate(0.5 - d);
-        float3 art = covers.Sample(atlas_sampler, float3(i.t, i.params.w)).rgb;
+        float coverage = saturate(0.5 - d) * i.fill.a;
+        float3 art = covers.Sample(atlas_sampler, float3(i.uv, i.params.w)).rgb;
         return float4(art * coverage, coverage);
     }
     // Meio pixel de cada lado da borda: suavização sem passo extra.
@@ -577,7 +613,35 @@ float4 ps(VSOut i) : SV_TARGET {
     float a = col.a * aa;
     return float4(col.rgb * a, a);
 }
+
+// A grade some aos poucos nas bordas da faixa em vez de ser cortada. É uma conta por
+// pixel só para o que está na grade, sem máscara, sem passo e sem camada a mais.
+float4 ps(VSOut i) : SV_TARGET {
+    float4 color = shade(i);
+    if (i.in_grid > 0.5) {
+        float top = (i.pos.y - grid_clip_y.x) / max(grid_feather.x, 0.001);
+        float bottom = (grid_clip_y.y - i.pos.y) / max(grid_feather.y, 0.001);
+        float k = saturate(min(top, bottom));
+        color *= k * k * (3.0 - 2.0 * k);
+    }
+    return color;
+}
 "#;
+
+/// A repetição do teclado do Windows chega a trinta por segundo, três vezes a do
+/// direcional: segurar a seta jogava o foco para fora da tela antes de a câmera chegar.
+fn tecla_cedo_demais(l: LPARAM) -> bool {
+    thread_local!(static ULTIMA: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+    let repetida = (l.0 >> 30) & 1 == 1;
+    let agora = Instant::now();
+    ULTIMA.with(|u| {
+        if repetida && u.get().is_some_and(|t| agora - t < std::time::Duration::from_millis(input::repeat_after(u32::MAX))) {
+            return true;
+        }
+        u.set(Some(agora));
+        false
+    })
+}
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -627,6 +691,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             PENDING.with(|pending| {
                 let mut p = pending.borrow_mut();
                 match VIRTUAL_KEY(w.0 as u16) {
+                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if tecla_cedo_demais(l) => {}
                     VK_LEFT => p.left += 1,
                     VK_RIGHT => p.right += 1,
                     VK_UP => p.up += 1,
@@ -1080,6 +1145,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * e a orientacao oficial diz que o padrao dela e UMA. Varrido abaixo. */
     let mut dstorage_submit_threads: u32 = 0;
     let mut scroll_seconds = 0u64;
+    let mut segurar = false;
     let mut library_size = PLACEHOLDER_GAMES;
     let mut sample_library = false;
     let mut repro_scroll = false;
@@ -1245,6 +1311,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 /* Mede rolando, que e o estado em que a pessoa de fato usa a
                  * tela. Repouso e um numero; rolagem e o outro, e so os dois
                  * juntos dizem o que o programa custa. */
+                scroll_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
+            }
+            "--segurar" => {
+                segurar = true;
                 scroll_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
             }
             "--repro-scroll" => repro_scroll = true,
@@ -1670,10 +1740,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 4,
+                    Num32BitValues: 8, // O cbuffer conta em blocos de 16 bytes.
                 },
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -1918,10 +1988,28 @@ unsafe fn run() -> windows::core::Result<()> {
     };
 
     mem_mark("directstorage");
-    let (preloaded, preload_ms) = match storage.as_ref() {
-        Some(storage) => cover_array.preload_direct(&device, &queue, &cover_cache, storage)?,
-        None => cover_array.preload_all(&device, &queue, &cover_cache)?,
+    /* SUBIR TUDO NA ABERTURA SÓ QUANDO TUDO CABE. Com mais capas no disco que vagas, o
+     * que subiria são as primeiras na ordem dos nomes dos arquivos, que nada têm a ver
+     * com a tela: leitura e cópia jogadas fora, e elas sairiam na primeira rolagem. */
+    let (preloaded, preload_ms) = if cover_cache.len() as u32 > cover_array.capacity() {
+        (0, 0.0)
+    } else {
+        match storage.as_ref() {
+            Some(storage) => cover_array.preload_direct(&device, &queue, &cover_cache, storage)?,
+            None => cover_array.preload_all(&device, &queue, &cover_cache)?,
+        }
     };
+    if preloaded == 0 {
+        cover_array.pronta_para_ler(&device, &queue)?;
+    }
+    cover_array.ler_em_segundo_plano(&cover_cache);
+    /* AS CAPAS QUE A LOJA GEROU COM BORRÃO são refeitas uma vez, ao fundo, e cada uma
+     * troca na tela assim que fica pronta (ver `capa_bonita.rs`). */
+    let (capa_refeita, capas_refeitas) = std::sync::mpsc::channel::<String>();
+    capa_bonita::consertar_o_cache(cover_cache.root().to_path_buf(), move |nome| {
+        let _ = capa_refeita.send(nome);
+        wake::notify();
+    });
 
     if preloaded > 0 {
         println!(
@@ -1965,6 +2053,10 @@ unsafe fn run() -> windows::core::Result<()> {
         1, layout::HERO_W, layout::HERO_H)?;
     let hero_cache = sources::hero_cache(&std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine"));
     let mut hero_key_now: Option<String> = None;
+    /* AS FICHAS JÁ BUSCADAS, por appid. Abrir um jogo que o foco já visitou (ou que já
+     * foi aberto) mostra tudo no primeiro quadro, sem esperar ida nenhuma à rede. */
+    let mut fichas: std::collections::HashMap<u32, sources::GameInfo> = Default::default();
+    let mut ultimo_foco = 0u32;
 
     let boot_device = since_process_start_ms();
     /* ---------------- estado ---------------- */
@@ -2053,6 +2145,9 @@ unsafe fn run() -> windows::core::Result<()> {
     /* A fila dos icones precisa de uma varredura. Comeca verdadeiro para a
      * primeira ficha aberta encontrar o que ja estiver em cache. */
     let mut icons_dirty = true;
+    // Quem precisa de capa agora, e o que da tela define isso.
+    let mut capas_perto: Vec<u32> = Vec::new();
+    let mut capas_tela = (usize::MAX, 0u32, 0usize, 0usize);
     /* O mesmo para as capas: a primeira volta do laco tem que casar a arte ja
      * residente com os cartoes, porque ela chegou antes de o laco existir. */
     let mut covers_dirty = true;
@@ -2340,13 +2435,29 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut xbox_games: Option<Vec<xbox::Entry>> = None;
     // Quantos titulos de catalogo ja entraram. Comparar o numero e o que evita
     // remontar a biblioteca em todo retrato que so mudou o texto de estado.
-    let mut catalogue_titles = usize::MAX;
+    let mut catalogue_titles = (usize::MAX, 0usize);
     // As opções de download de cada jogo do catálogo, pelo endereço da primeira.
-    let mut catalogue_options: std::collections::HashMap<String, Vec<sources::DownloadOption>> = Default::default();
+    // Os mesmos títulos do retrato, sem cópia, e onde achar cada um pelo endereço.
+    let mut catalogo: std::sync::Arc<Vec<sources::Entry>> = Default::default();
+    let mut catalogo_por_uri: std::collections::HashMap<String, u32> = Default::default();
     // E o identificador da Steam de cada um, para a ficha pedir nota e lançamento.
-    let mut catalogue_appids: std::collections::HashMap<String, u32> = Default::default();
 
     let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
+    /* O TEMPO NA PLACA, só nos testes: duas marcas por quadro e a conta de quantas telas
+     * de pixels foram pintadas. É o número que diz se a mudança economizou de verdade. */
+    let medidor_da_placa: Option<(ID3D12QueryHeap, ID3D12Resource)> = if background_test {
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap)?;
+        heap.map(|h| create_readback_buffer(&device, 16).map(|saida| (h, saida))).transpose()?
+    } else {
+        None
+    };
+    let frequencia_da_placa = queue.GetTimestampFrequency()? as f64;
+    let mut gpu_times: Vec<f64> = Vec::new();
+    let mut pico_de_pintura = 0f32;
+    let mut por_modo = [0f32; 16];
+    let mut proxima_fileira = Instant::now();
+    let mut repeticoes = 0u32;
     let mut frame_intervals: Vec<f64> = Vec::with_capacity(4096);
     /* Quantos quadros o compositor recusou, e quantos ele engoliu.
      *
@@ -2832,7 +2943,15 @@ unsafe fn run() -> windows::core::Result<()> {
             if wall_at_first_frame.elapsed().as_secs() >= scroll_seconds {
                 running = false;
             }
-            if !visible.is_empty() {
+            /* `--segurar` é o dedo no direcional: uma fileira no ritmo da repetição, e não
+             * uma por quadro. É o que a pessoa faz, e é onde a fluidez aparece. */
+            let agora = Instant::now();
+            let anda = !segurar || agora >= proxima_fileira;
+            if anda && segurar {
+                proxima_fileira = agora + std::time::Duration::from_millis(input::repeat_after(repeticoes));
+                repeticoes += 1;
+            }
+            if anda && !visible.is_empty() {
                 let columns = layout::grid_of(width as f32, height as f32, visible.len()).columns
                     as usize;
                 if scroll_down {
@@ -2852,6 +2971,10 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         if steam_service.has_update(steam_version) { dirty = true; }
+        while let Ok(nome) = capas_refeitas.try_recv() {
+            cover_array.trocar(nome);
+            dirty = true;
+        }
         if !dirty {
             dirty = wants_frame(
                 &events,
@@ -3122,7 +3245,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.query.clear();ui.mode=library::Mode::All;ui.source_filter=0;
                         visible=lib.filtered(&order,&ui.query,ui.mode,None);
                         if let Some(index)=visible.iter().position(|&i|i==game){
-                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.achievement_row=0;ui.achievements.clear();
+                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.achievement_row=0;ui.achievements.clear();ui.steam_unlocked.clear();
                             ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
                         }
                     }
@@ -3874,28 +3997,19 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.catalogue_status = snapshot.status.clone();
             ui.catalogue_working = snapshot.working;
             ui.sources_protected = snapshot.protected.len();
+            if let Some(info) = snapshot.details.as_ref() {
+                if fichas.len() >= 512 {
+                    fichas.clear();
+                }
+                fichas.insert(info.appid, info.clone());
+            }
             if let Some(info) = snapshot.details.as_ref().filter(|i| i.appid == ui.detail_appid && ui.detail_appid > 0) {
                 if ui.detail_info.as_ref() != Some(info) {
                     ui.detail_info = Some(info.clone());
-                    /* JOGO DO CATÁLOGO NÃO TEM CONQUISTAS LIDAS: a ficha mostra
-                     * as que a loja destaca, com os ícones dela, pelo mesmo
-                     * caminho de ícones das conquistas de verdade. */
                     let catalogue_open = ui.screen == layout::Screen::Detail
                         && visible.get(ui.detail).is_some_and(|&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Catalogue);
-                    if catalogue_open && ui.achievements.is_empty() && !info.achievements.is_empty() {
-                        ui.achievements = info.achievements.iter().map(|(name, icon)| layout::AchievementRow {
-                            name: name.clone(),
-                            description: String::new(),
-                            unlocked: false,
-                            unlocked_on: String::new(),
-                            gamerscore: 0,
-                            secret: false,
-                            icon_url: icon.clone(),
-                            icon: -1,
-                        }).collect();
-                        let urls: Vec<String> = info.achievements.iter().map(|(_, icon)| icon.clone()).filter(|u| !u.is_empty()).collect();
-                        if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
-                    }
+                    let urls = conquistas_da_loja(&mut ui, info, catalogue_open);
+                    if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
                 }
             }
 
@@ -3912,10 +4026,9 @@ unsafe fn run() -> windows::core::Result<()> {
              * O retrato das fontes muda a cada lote comprimido, que é
              * exatamente quando há arte nova, então o gatilho cai no lugar
              * certo sem custar uma ida ao disco por quadro. */
-            if cover_array.grow_to(&device, cover_cache.len() as u32)? {
-                println!("capas: vetor cresceu para {} fatias", cover_array.capacity());
-            }
-            cover_array.scan(&cover_cache);
+            cover_array.arte_nova();
+            // Capa nova no disco pode ser de quem já está na tela.
+            capas_tela.0 = usize::MAX;
             ui.sources = snapshot
                 .rows
                 .iter()
@@ -3938,9 +4051,15 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.settings_action = ui.settings_action.min(count - 1);
             }
 
-            if catalogue_titles != snapshot.titles.len() {
-                catalogue_titles = snapshot.titles.len();
+            /* O NÚMERO DE JOGOS NÃO BASTA: quando a busca da loja acha um jogo, ele
+             * ganha capa e o total continua igual, e a capa nunca chegaria à grade. */
+            let assinatura = (snapshot.titles.len(), snapshot.titles.iter().filter(|e| !e.cover_url.is_empty()).count());
+            if catalogue_titles != assinatura {
+                catalogue_titles = assinatura;
 
+                // O jogo selecionado e o da ficha, pelo endereço: a posição muda.
+                let alvo_selecao = visible.get(ui.selected).map(|&i| lib.target(i as usize).to_string());
+                let alvo_ficha = visible.get(ui.detail).map(|&i| lib.target(i as usize).to_string());
                 // Tira os do catálogo e recoloca; os instalados ficam.
                 /* A chave da capa viaja junto. Sem ela, um título instalado
                  * perderia o vínculo com a arte dele toda vez que o catálogo
@@ -3950,19 +4069,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     if lib.source[i] != library::Source::Catalogue { lib.copy_entry(i, &mut updated); }
                 }
                 lib = updated;
-                /* O vetor de texturas precisa caber a biblioteca inteira antes
-                 * de qualquer capa subir, senão a última fatia não teria lugar
-                 * e o cartão dela ficaria com degradê para sempre. */
-                let wanted = (lib.len() + snapshot.titles.len()) as u32;
-                if cover_array.grow_to(&device, wanted)? {
-                    println!("capas: vetor cresceu para {} fatias ({wanted} pedidas)", cover_array.capacity());
-                }
-
-                catalogue_options.clear();
-                catalogue_appids.clear();
-                for entry in &snapshot.titles {
-                    catalogue_options.insert(entry.uri.clone(), entry.options.clone());
-                    if entry.appid > 0 { catalogue_appids.insert(entry.uri.clone(), entry.appid); }
+                catalogo = snapshot.titles.clone();
+                catalogo_por_uri.clear();
+                for (numero, entry) in snapshot.titles.iter().enumerate() {
+                    catalogo_por_uri.insert(entry.uri.clone(), numero as u32);
                     let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
                     lib.set_cover_key(index, &entry.cover_url);
                     lib.set_target(index, &entry.uri);
@@ -3972,8 +4082,6 @@ unsafe fn run() -> windows::core::Result<()> {
                         cover_array.slice_of(&entry.cover_url)
                     };
                 }
-
-                cover_array.scan(&cover_cache);
 
                 for i in 0..lib.len(){if let Some(p)=ui.play_history.get(lib.target(i)){
                     lib.last_played[i]=p.last_played;lib.minutes[i]=lib.minutes[i].max((p.seconds/60).min(u32::MAX as u64) as u32);
@@ -3987,6 +4095,13 @@ unsafe fn run() -> windows::core::Result<()> {
                     layout::SOURCES[ui.source_filter].1,
                 );
                 ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                let posicao = |alvo: &Option<String>| alvo.as_deref().and_then(|a| visible.iter().position(|&i| lib.target(i as usize) == a));
+                if let Some(p) = posicao(&alvo_selecao) {
+                    ui.selected = p;
+                }
+                if let Some(p) = posicao(&alvo_ficha) {
+                    ui.detail = p;
+                }
             }
         }
 
@@ -4135,11 +4250,8 @@ unsafe fn run() -> windows::core::Result<()> {
              * uma ida ao disco por quadro para nada. */
             let installed_xbox_count = snapshot.games.iter().filter(|g| !g.launch_target.is_empty()).count();
             if installed_xbox_count > 0 {
-                let wanted = (lib.len() + installed_xbox_count) as u32;
-                if cover_array.grow_to(&device, wanted)? {
-                    println!("capas: vetor cresceu para {} fatias ({wanted} pedidas)", cover_array.capacity());
-                }
-                cover_array.scan(&cover_cache);
+                cover_array.arte_nova();
+                covers_dirty = true;
                 assign_placeholder_covers = false;
             }
 
@@ -4180,6 +4292,9 @@ unsafe fn run() -> windows::core::Result<()> {
         let allocator = &allocators[index];
         allocator.Reset()?;
         cmd_list.Reset(allocator, &pipeline)?;
+        if let Some((heap, _)) = medidor_da_placa.as_ref() {
+            cmd_list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        }
 
         /* As capas prontas sobem antes do desenho, no máximo quatro por quadro.
          * No caso comum a fila está vazia e isto é uma comparação. */
@@ -4195,25 +4310,75 @@ unsafe fn run() -> windows::core::Result<()> {
          *
          * Uma vez no começo resolve, e o `||` mantém o caso de quem chega
          * depois pela rede. */
-        if std::mem::take(&mut covers_dirty) | (cover_array.flush(&cmd_list) > 0) {
-            /* Uma fatia nova mudou o mapa, então quem aponta para ela precisa
-             * ser reapontado. Percorrer a biblioteca inteira aqui é aceitável
-             * porque só acontece nos quadros em que uma capa chegou, e o custo
-             * some assim que o download termina. */
-            /* Uma fatia nova mudou o mapa; quem ainda aponta para lugar nenhum
-             * é reapontado. Percorrer a biblioteca aqui só acontece nos quadros
-             * em que uma capa chegou, e para de acontecer quando o download
-             * termina. */
-            for index in 0..lib.len() {
-                if lib.cover[index] >= 0 {
-                    continue;
+        /* SÓ O QUE ESTÁ PERTO DA TELA PEDE CAPA: a placa tem menos vagas que o disco
+         * tem capas (ver `cover_array.rs`). A ordem é a da pressa: o que está na tela,
+         * depois para onde a grade anda, por último de onde ela veio. Os jogos de fora
+         * do catálogo também pedem, porque a Home mostra eles. */
+        {
+            let g = library_screen::grid(width as f32, height as f32, visible.len());
+            let linha = (ui.scroll / g.cell_h.max(1.0)) as usize;
+            let tela = (visible.len(), visible.first().copied().unwrap_or(0), ui.source_filter, linha);
+            if tela != capas_tela || covers_dirty {
+                let descendo = linha >= capas_tela.3;
+                capas_tela = tela;
+                let colunas = g.columns as usize;
+                let na_tela = (g.height / g.cell_h.max(1.0)).ceil() as usize + 1;
+                let (abaixo, acima) = if descendo { (6, 2) } else { (2, 6) };
+                capas_perto.clear();
+                let fileiras_abaixo = (linha + na_tela..linha + na_tela + abaixo).map(Some);
+                let fileiras_acima = (1..=acima).map(|k| linha.checked_sub(k));
+                let fileiras: [Option<usize>; 8] = if descendo {
+                    let mut f = fileiras_abaixo.chain(fileiras_acima);
+                    std::array::from_fn(|_| f.next().flatten())
+                } else {
+                    let mut f = fileiras_acima.chain(fileiras_abaixo);
+                    std::array::from_fn(|_| f.next().flatten())
+                };
+                for r in (linha..linha + na_tela).map(Some).chain(fileiras).flatten() {
+                    capas_perto.extend(visible.iter().skip(r * colunas).take(colunas).copied());
                 }
-                let key = lib.cover_key(index);
-                if key.is_empty() {
-                    continue;
+                capas_perto.extend((0..lib.len() as u32).filter(|&i| lib.source[i as usize] != library::Source::Catalogue).take(CAPAS_FORA_DO_CATALOGO));
+                cover_array.novo_ciclo();
+                for i in 0..capas_perto.len() {
+                    let index = capas_perto[i] as usize;
+                    if lib.cover[index] >= 0 {
+                        cover_array.usar(lib.cover[index]);
+                    } else if !lib.cover_key(index).is_empty() {
+                        lib.cover[index] = cover_array.pedir(lib.cover_key(index));
+                    }
                 }
-                let slice = cover_array.slice_of(key);
-                lib.cover[index] = slice;
+            }
+        }
+        let subiram = cover_array.flush(&cmd_list);
+        if std::mem::take(&mut covers_dirty) | (subiram > 0) {
+            // A vaga mudou de dono: quem apontava para ela volta a não ter capa.
+            // Capa refeita no disco: quem mostrava a velha passa para a nova, se dissolvendo.
+            for (velha, nova) in cover_array.trocadas() {
+                for i in 0..lib.len() {
+                    if lib.cover[i] == velha {
+                        lib.cover[i] = nova;
+                        ui.motion.arte.chegou(i as u32, velha);
+                    }
+                }
+            }
+            let tomadas = cover_array.tomadas();
+            if !tomadas.is_empty() {
+                for slice in lib.cover.iter_mut() {
+                    if tomadas.contains(slice) {
+                        *slice = -1;
+                    }
+                }
+            }
+            /* Quem está perto da tela e ainda não tem capa é reapontado. Só eles: a
+             * biblioteca inteira seriam milhares de contas a cada capa que sobe. */
+            for i in 0..capas_perto.len() {
+                let index = capas_perto[i] as usize;
+                if index < lib.len() && lib.cover[index] < 0 && !lib.cover_key(index).is_empty() {
+                    lib.cover[index] = cover_array.slice_of(lib.cover_key(index));
+                    if subiram > 0 && lib.cover[index] >= 0 {
+                        ui.motion.arte.chegou(index as u32, -1);
+                    }
+                }
             }
 
             if assign_placeholder_covers && xbox_games.is_none() {
@@ -4244,17 +4409,6 @@ unsafe fn run() -> windows::core::Result<()> {
          * quatro por quadro. A fila deles só tem alguma coisa nos segundos
          * seguintes a abrir uma ficha de jogo pela primeira vez. */
         let _ = icon_array.flush(&cmd_list);
-        /* A ARTE HORIZONTAL DA FICHA: uma fatia só, trocada quando o jogo muda.
-         * Esquecer a residente e pôr a nova na frente da fila faz ela subir
-         * neste mesmo quadro, pelo caminho das capas. */
-        let hero_wanted = ui.detail_info.as_ref().filter(|i| i.hero && ui.screen == layout::Screen::Detail).map(|i| sources::hero_key(i.appid));
-        if hero_wanted != hero_key_now {
-            hero_array.forget();
-            if let Some(key) = hero_wanted.as_deref() { hero_array.prioritize(&hero_cache, key); }
-            hero_key_now = hero_wanted;
-        }
-        let _ = hero_array.flush(&cmd_list);
-        ui.detail_hero = hero_key_now.as_deref().is_some_and(|k| hero_array.slice_of(k) >= 0);
         {
             for row in ui.achievements.iter_mut() {
                 if row.icon < 0 && !row.icon_url.is_empty() {
@@ -4275,22 +4429,40 @@ unsafe fn run() -> windows::core::Result<()> {
          * identificador da Steam vem do casamento do catálogo ou do próprio
          * jogo instalado pela Steam. Pedido uma vez por ficha aberta; a
          * resposta chega pelo retrato das fontes. */
-        if ui.screen == layout::Screen::Detail {
-            let appid = visible
-                .get(ui.detail)
+        let appid_de = |posicao: usize| {
+            visible
+                .get(posicao)
                 .map(|&i| i as usize)
                 .filter(|&g| g < lib.len())
                 .map(|g| match lib.source[g] {
-                    library::Source::Catalogue => catalogue_appids.get(lib.target(g)).copied().unwrap_or(0),
+                    library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map_or(0, |&n| catalogo[n as usize].appid),
                     library::Source::Steam => lib.title_id[g] as u32,
                     _ => 0,
                 })
-                .unwrap_or(0);
+                .unwrap_or(0)
+        };
+        if ui.screen == layout::Screen::Detail {
+            let appid = appid_de(ui.detail);
             if appid != ui.detail_appid {
                 ui.detail_appid = appid;
-                ui.detail_info = None;
+                // A já buscada entra neste mesmo quadro; a rede só confirma e traz a arte.
+                ui.detail_info = fichas.get(&appid).cloned();
+                if let Some(info) = ui.detail_info.clone() {
+                    let catalogue_open = visible.get(ui.detail).is_some_and(|&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Catalogue);
+                    let urls = conquistas_da_loja(&mut ui, &info, catalogue_open);
+                    if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
+                }
                 if appid > 0 {
                     sources.send(sources::Command::Details(appid));
+                }
+            }
+        } else if ui.screen == layout::Screen::Library && ui.focus == layout::Focus::Grid {
+            // O foco na grade adianta a ficha (ver `Ficha::Prefetch`).
+            let appid = appid_de(ui.selected);
+            if appid != ultimo_foco {
+                ultimo_foco = appid;
+                if appid > 0 && !fichas.get(&appid).is_some_and(|i| i.hero) {
+                    sources.send(sources::Command::Prefetch(appid));
                 }
             }
         }
@@ -4306,10 +4478,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     // Catálogo não tem o que sincronizar: o botão (e a posição
                     // dele na navegação) some junto, como em `DetailAction::visible`.
                     ui.steam_unlocked.clear();
-                    ui.detail_options = catalogue_options
+                    ui.detail_options = catalogo_por_uri
                         .get(lib.target(g))
-                        .map(|options| {
-                            options
+                        .map(|&n| {
+                            catalogo[n as usize].options
                                 .iter()
                                 .map(|o| layout::CatalogueOption {
                                     source: o.source_name.clone(),
@@ -4330,6 +4502,20 @@ unsafe fn run() -> windows::core::Result<()> {
                 None => {}
             }
         }
+
+        /* A ARTE HORIZONTAL DA FICHA: uma fatia só, trocada quando o jogo muda.
+         * DEPOIS de saber qual é o jogo: decidida antes, o primeiro quadro da ficha
+         * nova mostrava a arte da ficha anterior.
+         * Esquecer a residente e pôr a nova na frente da fila faz ela subir
+         * neste mesmo quadro, pelo caminho das capas. */
+        let hero_wanted = ui.detail_info.as_ref().filter(|i| i.hero && ui.screen == layout::Screen::Detail).map(|i| sources::hero_key(i.appid));
+        if hero_wanted != hero_key_now {
+            hero_array.forget();
+            if let Some(key) = hero_wanted.as_deref() { hero_array.prioritize(&hero_cache, key); }
+            hero_key_now = hero_wanted;
+        }
+        let _ = hero_array.flush(&cmd_list);
+        ui.detail_hero = hero_key_now.as_deref().is_some_and(|k| hero_array.slice_of(k) >= 0);
 
         // O movimento le o estado que a entrada deste quadro acabou de mudar.
         ui.grid_columns = layout::grid_of(width as f32, height as f32, visible.len()).columns as usize;
@@ -4365,7 +4551,17 @@ unsafe fn run() -> windows::core::Result<()> {
             ptr: rtv_start.ptr + index * rtv_size,
         };
         cmd_list.OMSetRenderTargets(1, Some(&handle), false, None);
-        cmd_list.ClearRenderTargetView(handle, &theme.background, None);
+        /* O FUNDO LISO VIRA O `CLEAR`: a tela inteira de um retângulo opaco custa uma
+         * mistura por pixel, e limpar com a mesma cor custa quase nada na placa. */
+        let fundo_liso = quads.as_slice().first().filter(|q| {
+            q.params == [0.0, 0.0, layout::mode::SOLID, 0.0] && q.fill[3] >= 1.0
+                && q.rect == [0.0, 0.0, width as f32, height as f32]
+        });
+        let (cor_de_fundo, primeiro_quad) = match fundo_liso {
+            Some(q) => (q.fill, 1u32),
+            None => (theme.background, 0),
+        };
+        cmd_list.ClearRenderTargetView(handle, &cor_de_fundo, None);
 
         cmd_list.SetGraphicsRootSignature(&root_signature);
         cmd_list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
@@ -4373,8 +4569,9 @@ unsafe fn run() -> windows::core::Result<()> {
 
         // A faixa de recorte vem de quem desenhou: a grade, ou a lista rolavel.
         let band = quads.clip_band();
-        let constants = [width as f32, height as f32, band[0], band[1]];
-        cmd_list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr() as *const _, 0);
+        let feather = quads.clip_feather();
+        let constants = [width as f32, height as f32, band[0], band[1], feather[0], feather[1], 0.0, 0.0];
+        cmd_list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr() as *const _, 0);
         cmd_list.RSSetViewports(&[viewport]);
         cmd_list.RSSetScissorRects(&[scissor]);
         cmd_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -4388,7 +4585,29 @@ unsafe fn run() -> windows::core::Result<()> {
         );
 
         // UMA chamada de desenho para a tela inteira: cartões, texto e tudo.
-        cmd_list.DrawInstanced(6, quads.len() as u32, 0, 0);
+        cmd_list.DrawInstanced(6, quads.len() as u32 - primeiro_quad.min(quads.len() as u32), 0, primeiro_quad);
+        if let Some((heap, saida)) = medidor_da_placa.as_ref() {
+            cmd_list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            cmd_list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, saida, 0);
+            let tela = width as f32 * height as f32;
+            let pintura: f32 = quads.as_slice().iter().skip(primeiro_quad as usize).map(|q| {
+                let [mut y0, mut y1] = [q.rect[1], q.rect[1] + q.rect[3]];
+                if q.params[2] >= layout::mode::CLIP_GRID { y0 = y0.max(band[0]); y1 = y1.min(band[1]); }
+                let x = (q.rect[0] + q.rect[2]).min(width as f32) - q.rect[0].max(0.0);
+                let y = y1.min(height as f32) - y0.max(0.0);
+                x.max(0.0) * y.max(0.0)
+            }).sum();
+            if pintura / tela > pico_de_pintura {
+                pico_de_pintura = pintura / tela;
+                por_modo = [0.0; 16];
+                for q in quads.as_slice().iter().skip(primeiro_quad as usize) {
+                    let modo = (q.params[2] % layout::mode::CLIP_GRID) as usize;
+                    let x = (q.rect[0] + q.rect[2]).min(width as f32) - q.rect[0].max(0.0);
+                    let y = (q.rect[1] + q.rect[3]).min(height as f32) - q.rect[1].max(0.0);
+                    por_modo[modo.min(15)] += x.max(0.0) * y.max(0.0) / tela;
+                }
+            }
+        }
 
         /* Captura: copiar o alvo TEM que acontecer nesta mesma lista, antes da
          * apresentação. Depois do `Present` com `FLIP_DISCARD` o conteúdo do
@@ -4520,6 +4739,13 @@ unsafe fn run() -> windows::core::Result<()> {
             fence.SetEventOnCompletion(value, fence_event)?;
             WaitForSingleObjectEx(fence_event, INFINITE, false);
         }
+        if let Some((_, saida)) = medidor_da_placa.as_ref() {
+            let mut marcas = std::ptr::null_mut();
+            saida.Map(0, None, Some(&mut marcas))?;
+            let [inicio, fim] = *(marcas as *const [u64; 2]);
+            saida.Unmap(0, None);
+            gpu_times.push(fim.saturating_sub(inicio) as f64 / frequencia_da_placa * 1000.0);
+        }
 
         // A cada trinta quadros: os contadores são acumulados, então amostrar o
         // último basta, e perguntar todo quadro seria uma ida ao driver por nada.
@@ -4589,6 +4815,17 @@ unsafe fn run() -> windows::core::Result<()> {
     let cpu_used = process_cpu_ms() - cpu_at_first_frame;
     let wall = wall_at_first_frame.elapsed().as_secs_f64() * 1000.0;
 
+    if frame_limit.is_some() || scroll_seconds > 0 {
+        let mut piores: Vec<(usize, f64)> = cpu_times.iter().copied().enumerate().collect();
+        piores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        piores.truncate(5);
+        println!("piores quadros (indice, ms)  {piores:.1?}");
+        let mut na_placa: Vec<(usize, f64)> = gpu_times.iter().copied().enumerate().collect();
+        na_placa.sort_by(|a, b| b.1.total_cmp(&a.1));
+        na_placa.truncate(5);
+        println!("piores na placa (indice, ms) {na_placa:.1?}");
+    }
+    mem_mark("fim");
     let cpu = report(&mut cpu_times);
     let interval = report(&mut frame_intervals);
 
@@ -4596,6 +4833,13 @@ unsafe fn run() -> windows::core::Result<()> {
     println!("quadros                     {frame}");
     println!("retangulos por quadro       pico {peak_quads} de {MAX_QUADS}");
     println!("chamadas de desenho/quadro  1");
+    if !gpu_times.is_empty() {
+        let gpu = report(&mut gpu_times);
+        println!("placa/quadro                mediana {:.3} ms | p95 {:.3} ms | pior {:.3} ms", gpu.0, gpu.1, gpu.2);
+        println!("pixels pintados/tela        pico {pico_de_pintura:.2} telas");
+        let modos: Vec<String> = por_modo.iter().enumerate().filter(|(_, v)| **v > 0.05).map(|(m, v)| format!("modo {m}: {v:.2}")).collect();
+        println!("  por tipo                  {}", modos.join(" | "));
+    }
     println!(
         "trabalho/quadro sem espera  mediana {:.3} ms | p95 {:.3} ms | pior {:.3} ms",
         cpu.0, cpu.1, cpu.2
@@ -4713,6 +4957,25 @@ fn mode_slot(mode: library::Mode) -> usize {
 }
 
 /// Traduz o que chegou da janela em movimento de foco e rolagem.
+/// As conquistas que a loja destaca, na ficha de um jogo do catálogo (que não tem as
+/// lidas do jogo). Devolve os ícones a buscar.
+fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalogo_aberto: bool) -> Vec<String> {
+    if !catalogo_aberto || !ui.achievements.is_empty() || info.achievements.is_empty() {
+        return Vec::new();
+    }
+    ui.achievements = info.achievements.iter().map(|(name, icon)| layout::AchievementRow {
+        name: name.clone(),
+        description: String::new(),
+        unlocked: false,
+        unlocked_on: String::new(),
+        gamerscore: 0,
+        secret: false,
+        icon_url: icon.clone(),
+        icon: -1,
+    }).collect();
+    info.achievements.iter().map(|(_, icon)| icon.clone()).filter(|u| !u.is_empty()).collect()
+}
+
 fn apply_input(
     pending: &Pending,
     ui: &mut UiState,
@@ -5188,24 +5451,32 @@ fn apply_input(
         // A lista velha sai na hora: mostrar as conquistas do jogo anterior
         // enquanto as novas chegam seria pior que mostrar nada.
         ui.achievements.clear();
+        ui.steam_unlocked.clear();
         *wants_achievements = visible.get(ui.selected).map(|&i| lib.title_id[i as usize]);
     }
 
+    /* A RODA ANDA A SELEÇÃO, um dente por fileira. Antes ela mexia só na rolagem, e a
+     * regra abaixo puxava de volta para a seleção: a roda parava depois de uma fileira
+     * e nunca passava dali. Trackpad manda frações, que se acumulam. */
     if pending.wheel != 0.0 {
-        ui.scroll -= pending.wheel * grid.cell_h * 0.5;
+        ui.wheel_rest += pending.wheel;
+        let dentes = ui.wheel_rest.trunc();
+        ui.wheel_rest -= dentes;
+        for _ in 0..dentes.abs() as u32 {
+            ui.selected = if dentes < 0.0 {
+                grid_down(ui.selected, columns, count)
+            } else {
+                grid_up(ui.selected, columns)
+            };
+        }
     }
 
-    // A seleção sempre fica visível, como o `positionViewAtIndex(Contain)` do
-    // original: rolar só o necessário, nunca centralizar à força.
+    /* O FOCO FICA NO MEIO, COMO NUM CONSOLE: quem anda é a grade, por baixo dele, com as
+     * fileiras vizinhas aparecendo em cima e embaixo. Rolar "só o necessário" fazia o
+     * anel andar duas casas com a grade parada e, na terceira, a grade dar um pulo. */
     let row = (ui.selected / columns) as f32;
-    let top = row * grid.cell_h;
-    let bottom = top + grid.cell_h;
-    if top < ui.scroll {
-        ui.scroll = top;
-    } else if bottom > ui.scroll + grid.height {
-        ui.scroll = bottom - grid.height;
-    }
-    ui.scroll = ui.scroll.clamp(0.0, grid.max_scroll());
+    let centro = ((grid.height - grid.cell_h) * 0.5).max(0.0);
+    ui.scroll = (row * grid.cell_h - centro).clamp(0.0, grid.max_scroll());
 }
 
 /// Os carimbos do relatório do driver vêm em microssegundos, não em ciclos do

@@ -124,8 +124,32 @@ Com fontes grandes, o catálogo passa de 40 mil títulos. O vetor de capas
 tentava crescer até esse número, mas o Direct3D 12 aceita no máximo 2048
 fatias. A criação da textura falhava com "parâmetro incorreto" e **o app
 fechava**. Isso aconteceu também na v1.9.0, conferido com o executável
-publicado. Agora o vetor para em 2048 fatias e as capas além disso desenham o
-degradê.
+publicado. O vetor passou a parar em 2048 fatias, e as capas além disso ficavam no
+degradê: com 5.300 capas no disco, mais de 3.000 nunca eram desenhadas, e quais
+dependia só do nome do arquivo.
+
+Agora a placa guarda só o que está perto da tela (`cover_array.rs`): 1.024 vagas,
+cerca de 400 MB. Quem aparece pede a capa, e a vaga vem de quem está há mais tempo
+sem aparecer. Rolando o catálogo real de ponta a ponta, o quadro levou 0,56 ms de
+trabalho (mediana), com pico de 200 MB de RAM.
+
+De onde vem a capa de cada jogo, nesta ordem:
+
+1. **Lista da Steam.** O título é tentado em várias formas (`steam::candidatos`):
+   inteiro, sem versão ("Valheim 0.218.21"), sem pacote (": Digital Deluxe Edition").
+   A comparação ignora espaço e trata "II" como "2". Nome igual ganha de nome parecido.
+2. **Busca da loja**, para o que a lista espelhada não tem (DiRT Rally, Blood Bowl 3).
+   Uma pergunta a cada 1,6 s, uma vez por título; o resultado fica em
+   `steam-busca.json`. Só vale nome igual: capa nenhuma é melhor que a de outro jogo.
+3. **Arte de verdade da loja**, quando `library_600x900.jpg` dá 404 (jogos antigos
+   usam `portrait.png`, novos têm hash no caminho). A API `IStoreBrowseService/GetItems`
+   é pública e diz o arquivo certo.
+
+Medido em três fontes reais (FitGirl, DODI e uma terceira): de 4.357 jogos com capa
+em 6.954 (63%) para 5.340 em 6.198 (86%). O total caiu porque o mesmo jogo em duas
+fontes agora vira um cartão só. Os que sobram quase sempre não estão na Steam
+(emuladores de Switch, Battle.net, Microsoft Store) e ficam com a capa provisória.
+A auditoria é o teste `auditoria_das_capas`.
 
 ## Catálogo como o Hydra: um jogo, várias opções
 

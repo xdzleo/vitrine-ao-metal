@@ -47,24 +47,17 @@ pub fn tint(index: usize) -> Color {
 /// O fundo: tinta quase preta e duas luzes difusas na cor da categoria.
 /// `drift` (0..1) é o foco do trilho: as luzes acompanham a navegação.
 pub fn backdrop(list: &mut QuadList, w: f32, h: f32, color: Color, drift: f32) {
-    list.rect(0.0, 0.0, w, h, INK, 0.0);
-    let warm = mix_color(color, rgb(0xffffff), 0.15);
-    list.glow(
-        w * mix(0.12, 0.30, drift),
-        h * mix(0.05, 0.30, drift),
-        w * 0.62,
-        h * 0.80,
-        alpha(color, 0.34),
-    );
-    list.glow(
-        w * mix(1.02, 0.86, drift),
-        h * mix(1.00, 0.82, drift),
-        w * 0.55,
-        h * 0.70,
-        alpha(warm, 0.20),
-    );
-    list.glow(w * 0.55, h * 0.45, w * 0.40, h * 0.40, alpha(WHITE, 0.025));
-    list.shade(0.0, h * 0.55, w, h * 0.45, alpha(INK, 0.55), 0.0);
+    backdrop_with_art(list, w, h, color, drift, 0.0);
+}
+
+/// O fundo com a arte ambiente do console por cima, na opacidade dada.
+///
+/// UMA PASSADA SÓ. Eram cinco camadas de tela inteira (o fundo, três luzes e a sombra,
+/// mais a arte): cada pixel era lido e misturado de novo em cada uma, 4,6 telas de
+/// pixels por quadro só de fundo. Agora o shader faz a mesma conta das cinco, na mesma
+/// ordem, num pixel só, e escreve uma vez (`mode::BACKDROP`). O resultado é o mesmo.
+pub fn backdrop_with_art(list: &mut QuadList, w: f32, h: f32, color: Color, drift: f32, art: f32) {
+    list.backdrop(w, h, color, INK, drift, art);
 }
 
 /// Uma lâmina em repouso.

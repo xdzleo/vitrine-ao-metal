@@ -22,6 +22,12 @@
 //! POR QUE AS MESMAS REGRAS E NÃO REGRAS MELHORES: porque as fontes foram
 //! escritas por gente que testou contra o Hydra. Uma normalização "melhor" que
 //! discorde da dele casaria menos, não mais.
+//!
+//! MAS SÓ ELAS NÃO BASTAM, E ISSO FOI MEDIDO: o Hydra casa do lado do servidor
+//! dele, e aqui, com as regras sozinhas, 2.450 de 6.954 jogos de três fontes
+//! reais (35%) ficavam sem capa. Por isso `find` tenta várias formas do nome
+//! (`candidatos`), da mais fiel para a mais curta, e a chave de comparação
+//! (`chave`) ignora espaço e trata "II" como "2".
 
 #![allow(dead_code)]
 
@@ -145,6 +151,9 @@ pub fn normalize(name: &str) -> String {
             cleaned.push(' ');
         } else if ch.is_ascii_alphanumeric() || ch == ' ' {
             cleaned.push(ch);
+        } else if matches!(ch, '\u{2019}' | '\u{2018}' | '\u{b4}' | '\u{2bc}') {
+            // Apóstrofo curvo some como o reto. Virar espaço fazia "Widower's Sky"
+            // da fonte, com o curvo, não casar com o da Steam.
         } else if !ch.is_ascii() {
             // Acentuado vira a letra sem acento quando é fácil, e some quando
             // não é. Nome de jogo com acento é raro e a Steam costuma publicar
@@ -177,6 +186,12 @@ fn fold(ch: char) -> char {
 /// nome de quem empacotou. Nada disso existe no nome da Steam, e tudo isso
 /// impede o casamento. O corte é no primeiro marcador reconhecido.
 pub fn strip_repack_noise(title: &str) -> String {
+    cortar(title, true)
+}
+
+/// `corta_traco` falso mantém o que vem depois de um travessão: em "Monster Energy
+/// Supercross - The Official Videogame 4" ele é o nome, não o barulho.
+fn cortar(title: &str, corta_traco: bool) -> String {
     /* MINÚSCULAS ASCII, NÃO UNICODE: o corte é feito no texto original pelo
      * índice achado na cópia, e só a versão ASCII garante que os dois têm os
      * mesmos bytes nas mesmas posições. Com `to_lowercase`, uma letra que muda
@@ -194,14 +209,22 @@ pub fn strip_repack_noise(title: &str) -> String {
 
     let mut cut = title.len();
     for marker in MARKERS {
+        if !corta_traco && matches!(marker, " \u{2013} " | " \u{2014} " | " - ") {
+            continue;
+        }
         if let Some(at) = lower.find(marker) {
             cut = cut.min(at);
         }
     }
-    // " v" seguido de dígito: "v1.5.78", "v612342", "v2.0.1".
+    // " v" seguido de dígito: "v1.5.78", "v612342", "v2.0.1". Com dois-pontos
+    // colado é nome: "Danganronpa V3: Killing Harmony".
     let bytes = lower.as_bytes();
     for at in 0..bytes.len().saturating_sub(2) {
         if bytes[at] == b' ' && bytes[at + 1] == b'v' && bytes[at + 2].is_ascii_digit() {
+            let token = lower[at + 1..].split(' ').next().unwrap_or("");
+            if token.contains(':') {
+                continue;
+            }
             cut = cut.min(at);
             break;
         }
@@ -226,9 +249,176 @@ pub fn strip_repack_noise(title: &str) -> String {
     name.to_string()
 }
 
+/// A chave de comparação: o nome normalizado, sem espaços e com o romano virando
+/// número. "Pillars of Eternity II" = "Pillars of Eternity 2", "Worms W.M.D" =
+/// "Worms WMD", "Warhammer 40,000" = "Warhammer 40 000".
+///
+/// O X FICA DE FORA: "Mega Man X" e "Mega Man 10" são jogos diferentes.
+pub fn chave(nome: &str) -> String {
+    let mut saida = String::new();
+    for palavra in normalize(nome).split(' ') {
+        saida.push_str(match palavra {
+            "ii" => "2",
+            "iii" => "3",
+            "iv" => "4",
+            "v" => "5",
+            "vi" => "6",
+            "vii" => "7",
+            "viii" => "8",
+            "ix" => "9",
+            outra => outra,
+        });
+    }
+    saida
+}
+
+/// Versão pendurada no fim sem o "v": "Valheim 0.218.21", "Hacktag 1.1.9f9",
+/// "Serious Sam Fusion 2017 440323". Número curto sem ponto é nome ("Portal 2").
+fn sem_versao(nome: &str) -> Option<&str> {
+    let (cabeca, ultima) = nome.trim_end().rsplit_once(' ')?;
+    let u = ultima.as_bytes();
+    let versao = u[0].is_ascii_digit()
+        && u.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.')
+        && (u.contains(&b'.') || (u.len() >= 5 && u.iter().all(u8::is_ascii_digit)));
+    versao.then(|| cabeca.trim_end())
+}
+
+/// Adjetivo de edição: "Digital Deluxe Edition" e "Ultimate Digital Edition" saem
+/// inteiros, mesmo sem dois-pontos antes.
+fn e_adjetivo(palavra: &str) -> bool {
+    const ADJETIVOS: [&str; 6] = ["digital", "deluxe", "super", "ultimate", "gold", "premium"];
+    ADJETIVOS.iter().any(|a| palavra.eq_ignore_ascii_case(a))
+}
+
+/// O nome sem o pacote: ": Digital Deluxe Edition", "Complete Edition", " Bundle".
+/// Da forma mais longa para a mais curta.
+fn sem_pacote(nome: &str) -> Vec<String> {
+    const FINAIS: [&str; 6] = ["edition", "collection", "bundle", "pack", "cut", "version"];
+    let palavras: Vec<&str> = nome.split_whitespace().collect();
+    let Some(ultima) = palavras.last() else { return Vec::new() };
+    if !FINAIS.iter().any(|f| ultima.eq_ignore_ascii_case(f)) {
+        return Vec::new();
+    }
+    let mut saida = Vec::new();
+    for tira in 1..=4.min(palavras.len().saturating_sub(1)) {
+        let antes = &palavras[..palavras.len() - tira];
+        // O que vem depois de dois-pontos ou travessão é o pacote inteiro: nada
+        // além dele sai do nome.
+        let fim = antes.last().copied().unwrap_or("");
+        let separa = fim.ends_with(':') || fim.ends_with(',') || matches!(fim, "-" | "\u{2013}" | "\u{2014}");
+        let limpo = antes.join(" ");
+        let limpo = limpo.trim_end_matches([':', ',', '-', '\u{2013}', '\u{2014}', ' ']);
+        // Sem separador, no máximo duas palavras além do "Edition" ("Digital Deluxe
+        // Edition"): mais que isso come o nome, e "Anno 1701 History Edition" virava
+        // "Anno". Com separador, "Northgard: The Viking Age Edition" sai inteiro.
+        let tirou = &palavras[palavras.len() - tira..palavras.len() - 1];
+        let so_adjetivos = tirou.iter().all(|p| e_adjetivo(p));
+        if !limpo.is_empty() && (separa || tira <= 2 || so_adjetivos) {
+            saida.push(limpo.to_string());
+        }
+        if separa {
+            break;
+        }
+    }
+    saida
+}
+
+/// As formas de um título de fonte para procurar na Steam, da mais fiel para a mais
+/// curta. A primeira que casar vence, então "Danganronpa V3: Killing Harmony" é
+/// tentado inteiro antes de qualquer corte.
+pub fn candidatos(titulo: &str) -> Vec<String> {
+    let mut saida: Vec<String> = Vec::new();
+    // Colchete colado ("Deluxe Edition[All DLCs") e nome duplo ("RESIDENT EVIL 2 /
+    // BIOHAZARD RE: 2") também acabam o nome, mas só depois de tentar sem cortar:
+    // "ExeLate[st]" é nome de jogo.
+    let cortado = |base: String| -> String {
+        let fim = [base.find('['), base.find(" / ")].into_iter().flatten().min().unwrap_or(base.len());
+        base[..fim].trim().to_string()
+    };
+    let bases = [cortar(titulo, false), cortar(titulo, true), cortado(cortar(titulo, false)), cortado(cortar(titulo, true))];
+    for base in bases {
+        let curto = sem_versao(&base).map(str::to_string);
+        for nome in std::iter::once(base).chain(curto) {
+            let pacotes = sem_pacote(&nome);
+            for forma in std::iter::once(nome).chain(pacotes) {
+                if !saida.contains(&forma) {
+                    saida.push(forma);
+                }
+            }
+        }
+    }
+    saida
+}
+
+/// O nome da loja é este título? Exige nome igual, em alguma das formas dos dois
+/// lados. "DiRT Rally" não casa com "DiRT Rally 2.0": capa nenhuma é melhor que a
+/// de outro jogo.
+pub fn mesmo_jogo(titulo: &str, nome_na_loja: &str) -> bool {
+    let chaves: Vec<String> = candidatos(titulo).iter().map(|c| chave(c)).filter(|c| !c.is_empty()).collect();
+    formas_na_loja(nome_na_loja).iter().any(|c| chaves.contains(&chave(c)))
+}
+
+/// As formas do nome oficial. SEM TIRAR VERSÃO: na loja, o "2.0" de "DiRT Rally 2.0"
+/// é parte do nome.
+fn formas_na_loja(nome: &str) -> Vec<String> {
+    let mut formas = vec![nome.to_string()];
+    formas.extend(sem_pacote(nome));
+    formas
+}
+
+/// O identificador de um endereço de `cover_url`.
+pub fn appid_da_capa(url: &str) -> Option<u32> {
+    let resto = url.strip_prefix("https://cdn.cloudflare.steamstatic.com/steam/apps/")?;
+    let (id, arquivo) = resto.split_once('/')?;
+    (arquivo == "library_600x900.jpg").then(|| id.parse().ok()).flatten()
+}
+
+/// Onde está a arte de cada jogo, segundo a própria loja. API pública, sem chave.
+///
+/// `library_600x900.jpg` no endereço fixo responde 404 em jogo antigo (a arte chama
+/// `portrait.png`) e em jogo novo (o caminho leva um hash). Sem arte em retrato,
+/// vale o cabeçalho.
+pub fn enderecos_de_capa(resposta: &[u8]) -> HashMap<u32, String> {
+    const BASE: &str = "https://shared.cloudflare.steamstatic.com/store_item_assets/";
+    let mut saida = HashMap::new();
+    let Ok(raiz) = serde_json::from_slice::<serde_json::Value>(resposta) else { return saida };
+    for item in raiz["response"]["store_items"].as_array().into_iter().flatten() {
+        let (Some(id), assets) = (item["appid"].as_u64(), &item["assets"]) else { continue };
+        let Some(formato) = assets["asset_url_format"].as_str() else { continue };
+        let formato = formato.split('?').next().unwrap_or(formato);
+        let arquivo = ["library_capsule_2x", "library_capsule", "header"].iter().find_map(|k| assets[*k].as_str());
+        if let Some(arquivo) = arquivo {
+            saida.insert(id as u32, format!("{BASE}{}", formato.replace("${FILENAME}", arquivo)));
+        }
+    }
+    saida
+}
+
+pub fn pedido_de_capas(ids: &[u32]) -> String {
+    let lista: Vec<_> = ids.iter().map(|id| serde_json::json!({ "appid": id })).collect();
+    serde_json::json!({
+        "ids": lista,
+        "context": { "language": "english", "country_code": "US" },
+        "data_request": { "include_assets": true }
+    })
+    .to_string()
+}
+
+/// O que a busca da loja achou para este título, só se for o mesmo jogo.
+pub fn achado_na_busca(resposta: &[u8], titulo: &str) -> Option<(u32, String)> {
+    let raiz: serde_json::Value = serde_json::from_slice(resposta).ok()?;
+    raiz["items"].as_array()?.iter().find_map(|item| {
+        let nome = item["name"].as_str()?;
+        mesmo_jogo(titulo, nome).then(|| (item["id"].as_u64().unwrap_or(0) as u32, nome.to_string()))
+    }).filter(|(id, _)| *id != 0)
+}
+
 /// O índice de nome normalizado para identificador da Steam.
 pub struct Index {
     by_name: HashMap<String, u32>,
+    /// Só os nomes cuja `chave` empata com a de outro jogo ("Storyteller" e "Story
+    /// Teller"): quem escreve igual ganha. Poucos nomes, então pouca memória.
+    exatos: HashMap<String, u32>,
     /// O nome oficial de cada identificador escolhido, para o cartão do
     /// catálogo dizer "Hollow Knight" e não o nome cru do repack.
     names: HashMap<u32, String>,
@@ -245,10 +435,27 @@ impl Index {
 
         let mut by_name = HashMap::with_capacity(apps.len());
         let mut names = HashMap::new();
+        let mut primeiro: HashMap<String, (String, u32)> = HashMap::with_capacity(apps.len());
+        let mut exatos: HashMap<String, u32> = HashMap::new();
         for app in apps {
-            let key = normalize(&app.name);
+            let key = chave(&app.name);
             if key.is_empty() {
                 continue;
+            }
+            let escrito = normalize(&app.name);
+            match primeiro.get(&key) {
+                Some((outro, id)) if *outro != escrito => {
+                    exatos.entry(outro.clone()).and_modify(|e| *e = (*e).min(*id)).or_insert(*id);
+                    exatos.entry(escrito).and_modify(|e| *e = (*e).min(app.appid)).or_insert(app.appid);
+                }
+                Some(_) => {
+                    if let Some(e) = exatos.get_mut(&escrito) {
+                        *e = (*e).min(app.appid);
+                    }
+                }
+                None => {
+                    primeiro.insert(key.clone(), (escrito, app.appid));
+                }
             }
             /* O MENOR identificador vence em caso de empate. A Steam publica o
              * jogo principal antes das demos, dos pacotes de trilha sonora e
@@ -262,10 +469,10 @@ impl Index {
             names.entry(app.appid).or_insert(app.name);
         }
         // Só os nomes dos identificadores que venceram ficam: o resto é memória à toa.
-        let winners: std::collections::HashSet<u32> = by_name.values().copied().collect();
+        let winners: std::collections::HashSet<u32> = by_name.values().chain(exatos.values()).copied().collect();
         names.retain(|id, _| winners.contains(id));
 
-        Ok(Self { by_name, names })
+        Ok(Self { by_name, exatos, names })
     }
 
     /// O nome oficial na Steam de um identificador casado.
@@ -283,12 +490,21 @@ impl Index {
 
     /// O identificador de um título de fonte, se houver um que case.
     pub fn find(&self, title: &str) -> Option<u32> {
-        let cleaned = strip_repack_noise(title);
-        let key = normalize(&cleaned);
-        if key.is_empty() {
-            return None;
+        candidatos(title).iter().find_map(|nome| {
+            self.exatos.get(&normalize(nome)).or_else(|| self.by_name.get(&chave(nome))).copied()
+        })
+    }
+
+    /// Guarda o que a busca da loja achou: a lista espelhada não tem tudo (faltam
+    /// DiRT Rally, Blood Bowl 3, Ravenlok...).
+    pub fn aprender(&mut self, titulo: &str, appid: u32, nome: &str) {
+        for forma in candidatos(titulo).iter().take(1).cloned().chain(formas_na_loja(nome)) {
+            let key = chave(&forma);
+            if !key.is_empty() {
+                self.by_name.entry(key).or_insert(appid);
+            }
         }
-        self.by_name.get(&key).copied()
+        self.names.entry(appid).or_insert_with(|| nome.to_string());
     }
 
     /// Onde a cópia local da lista fica.
@@ -392,6 +608,99 @@ mod tests {
         ]}}"#;
         let index = Index::parse(json).unwrap();
         assert_eq!(index.find("Half-Life"), Some(70));
+    }
+
+    /// Títulos reais que ficavam sem capa, com o nome que a Steam dá a eles.
+    #[test]
+    fn titulos_reais_que_nao_casavam() {
+        let casos = [
+            ("Valheim", "Valheim 0.218.21"),
+            ("PAYDAY 2", "PAYDAY 2 1.143.230"),
+            ("Hacktag", "Hacktag 1.1.9f9"),
+            ("RWBY: Grimm Eclipse", "RWBY Grimm Eclipse 1.9.03r"),
+            ("Serious Sam Fusion 2017", "Serious Sam Fusion 2017 440323"),
+            ("Widower's Sky", "Widower\u{2019}s Sky"),
+            ("Tom Clancy's Rainbow Six\u{ae}: Vegas", "Tom Clancy\u{2019}s Rainbow Six: Vegas (v1.06.215 / 1.03) \u{2013} [DODI Repack]"),
+            ("Danganronpa V3: Killing Harmony", "Danganronpa V3: Killing Harmony"),
+            ("Pillars of Eternity II: Deadfire", "Pillars of Eternity 2: Deadfire \u{2013} v4.0.0.0034 + All DLCs"),
+            ("Worms W.M.D", "Worms WMD Build 23062019"),
+            ("Warhammer 40,000: Rogue Trader", "Warhammer 40 000 Rogue Trader 1.1.46"),
+            ("Battlefield\u{2122} 1", "Battlefield 1: Digital Deluxe Edition [Update 3 +All DLCs + MULTi12] - [DODI Repack]"),
+            ("Mass Effect 3 (2012 Edition)", "Mass Effect 3: Digital Deluxe Edition \u{2013} v1.05.5427.124 + All DLCs"),
+            ("Crusader Kings III", "Crusader Kings III: Royal Edition (v1.13.0.1 - Basileus Update + All DLCs + MULTi8)"),
+            ("Borderlands 3", "Borderlands 3: Super Deluxe Edition (Build 5382210 + All DLCs + MULTi11) (Fast Install)"),
+            ("Company of Heroes 2", "Company of Heroes 2: Master Collection \u{2013} v4.0.0.21748 + All DLCs"),
+            ("This War of Mine", "This War of Mine: Final Cut (v20191213 + All DLCs + OST + MULTi12) \u{2013} [DODI Repack]"),
+            ("GRID Autosport", "GRID Autosport Complete Edition"),
+            ("Total War: NAPOLEON \u{2013} Definitive Edition", "Total War NAPOLEON Definitive Edition 1.3.0.1754.335753"),
+            ("Monster Energy Supercross - The Official Videogame 4", "Monster Energy Supercross - The Official Videogame 4 (DLCs + MULTi7) - [DODI Repack]"),
+        ];
+        for (i, (na_steam, _)) in casos.iter().enumerate() {
+            let json = format!(r#"[{{"appid":{},"name":{}}}]"#, i + 1, serde_json::to_string(na_steam).unwrap());
+            let index = Index::parse(json.as_bytes()).unwrap();
+            assert_eq!(index.find(casos[i].1), Some(i as u32 + 1), "{:?} -> {:?}", casos[i].1, na_steam);
+        }
+    }
+
+    /// Casar mais não pode virar casar errado: capa de outro jogo é pior que nenhuma.
+    #[test]
+    fn nao_casa_jogo_diferente() {
+        let json = br#"[{"appid":1,"name":"Mega Man 10"},{"appid":2,"name":"DiRT Rally 2.0"},{"appid":3,"name":"Portal"},{"appid":4,"name":"Doom"}]"#;
+        let index = Index::parse(json).unwrap();
+        assert_eq!(index.find("Mega Man X"), None);
+        assert_eq!(index.find("DiRT Rally \u{2013} v1.23"), None);
+        assert_eq!(index.find("Portal 2"), None);
+        assert_eq!(index.find("Doom Eternal"), None);
+        assert!(!mesmo_jogo("DiRT Rally \u{2013} v1.23", "DiRT Rally 2.0"));
+        assert!(!mesmo_jogo("Stela (MULTi16) - [DODI Repack]", "STELA BOSS"));
+        assert!(mesmo_jogo("Worms WMD Build 23062019", "Worms W.M.D"));
+        assert!(mesmo_jogo("Blood Bowl 3: Brutal Edition \u{2013} Build 50513 + 6 DLCs", "Blood Bowl 3"));
+        // Tirar o pacote não pode comer o nome.
+        assert!(!mesmo_jogo("Anno: History Collection", "Anno 1701 History Edition"));
+        assert!(mesmo_jogo("Anno 1701 History Edition 1.0", "Anno 1701 History Edition"));
+        assert!(mesmo_jogo("Northgard: The Viking Age Edition (v2.7.2 + All DLCs)", "Northgard"));
+        assert!(mesmo_jogo("Battlefield Bad Company 2 Ultimate Digital Edition", "Battlefield Bad Company 2"));
+        // Sem espaço e com espaço podem ser dois jogos: quem escreve igual ganha.
+        let json = br#"[{"appid":1,"name":"Story Teller"},{"appid":2,"name":"Storyteller"},{"appid":3,"name":"Way Down"}]"#;
+        let index = Index::parse(json).unwrap();
+        assert_eq!(index.find("Storyteller: Soundtrack Edition (v1.0.8 + Bonus OST, MULTi17) [FitGirl Repack]"), Some(2));
+        assert_eq!(index.find("Story Teller"), Some(1));
+        assert_eq!(index.find("WayDown"), Some(3), "sem empate, o espaço não importa");
+        // Colchete colado e nome duplo, sem estragar o colchete que é nome.
+        let json = br#"[{"appid":1,"name":"Devil May Cry 5"},{"appid":2,"name":"RESIDENT EVIL 2"},{"appid":3,"name":"UNDER NIGHT IN-BIRTH Exe:Late[st]"}]"#;
+        let index = Index::parse(json).unwrap();
+        assert_eq!(index.find("Devil May Cry 5: Deluxe Edition[All DLCs + Bonus + MULTi12] - [DODI Repack]"), Some(1));
+        assert_eq!(index.find("RESIDENT EVIL 2 / BIOHAZARD RE: 2 \u{2013} Deluxe Edition [V1.04 / Update 5]"), Some(2));
+        assert_eq!(index.find("UNDER NIGHT IN-BIRTH ExeLate[st] (+ All DLCs & OST, MULTi4) [DODI Repack]"), Some(3));
+    }
+
+    #[test]
+    fn a_loja_diz_onde_esta_a_arte() {
+        let r = br#"{"response":{"store_items":[
+          {"appid":239250,"assets":{"asset_url_format":"steam/apps/239250/${FILENAME}?t=1","library_capsule":"portrait.png","header":"header.jpg"}},
+          {"appid":3837340,"assets":{"asset_url_format":"steam/apps/3837340/${FILENAME}?t=2","library_capsule":"3b50/library_capsule.jpg"}},
+          {"appid":7,"assets":{"asset_url_format":"steam/apps/7/${FILENAME}?t=3","header":"header.jpg"}},
+          {"appid":8}
+        ]}}"#;
+        let e = enderecos_de_capa(r);
+        assert_eq!(e[&239250], "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/239250/portrait.png");
+        assert_eq!(e[&3837340], "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/3837340/3b50/library_capsule.jpg");
+        assert_eq!(e[&7], "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/7/header.jpg");
+        assert!(!e.contains_key(&8));
+        assert_eq!(appid_da_capa(&cover_url(239250)), Some(239250));
+        assert_eq!(appid_da_capa("https://exemplo.com/x.jpg"), None);
+    }
+
+    #[test]
+    fn busca_da_loja_so_aceita_o_mesmo_jogo() {
+        let r = br#"{"items":[{"id":690790,"name":"DiRT Rally 2.0"},{"id":310560,"name":"DiRT Rally"}]}"#;
+        assert_eq!(achado_na_busca(r, "DiRT Rally \u{2013} v1.23"), Some((310560, "DiRT Rally".to_string())));
+        let r = br#"{"items":[{"id":690790,"name":"DiRT Rally 2.0"}]}"#;
+        assert_eq!(achado_na_busca(r, "DiRT Rally \u{2013} v1.23"), None);
+        let mut index = Index::parse(b"[]").unwrap();
+        index.aprender("DiRT Rally \u{2013} v1.23", 310560, "DiRT Rally");
+        assert_eq!(index.find("DiRT Rally \u{2013} v1.23"), Some(310560));
+        assert_eq!(index.name(310560), Some("DiRT Rally"));
     }
 
     #[test]

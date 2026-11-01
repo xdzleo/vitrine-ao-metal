@@ -68,6 +68,18 @@ const LIFT: f32 = 0.06;
 /// Folga do recorte acima e abaixo da grade: o anel e a capa ampliada da
 /// primeira linha não podem ser cortados rente.
 const CLIP_SLACK: f32 = 18.0;
+/// Quanto a grade leva para sumir sob o cabeçalho e o rodapé quando há mais dela ali.
+const FEATHER: f32 = 96.0;
+/// Encostada numa ponta da lista, só o bastante para não ter fio duro.
+const FEATHER_REST: f32 = 10.0;
+const FEATHER_START: f32 = 36.0;
+/// Quanto a capa encolhe ao sair pela borda: ela recua, em vez de ser cortada.
+const EDGE_SHRINK: f32 = 0.07;
+/// Quanto a grade inteira recua em plena velocidade, como uma câmera puxando.
+const SPEED_SHRINK: f32 = 0.022;
+/// A onda: as colunas longe do foco vão até este tempo atrás na rolagem.
+const WAVE_SECONDS: f32 = 0.012;
+const WAVE_MAX: f32 = 18.0;
 /// A cascata: atraso por capa, e quantas capas atrasam antes de entrarem todas juntas.
 pub const CASCADE_STEP: f32 = 0.016;
 pub const CASCADE_MAX: f32 = 14.0;
@@ -328,10 +340,7 @@ pub fn draw_library(
     // A luz do fundo e a cor da aba atravessam junto com a troca de aba.
     let color_at = m.tab_color.get(ui.source_filter as f32);
     let light = tint_at(color_at);
-    glass::backdrop(list, width, height, light, color_at / last);
-    if ui.console_art {
-        list.console_image(0.0, 0.0, width, height, None, 0.16);
-    }
+    glass::backdrop_with_art(list, width, height, light, color_at / last, if ui.console_art { 0.16 } else { 0.0 });
 
     top_bar(list, theme, atlas, fonts, ui, f);
     tabs(list, atlas, fonts, ui, f);
@@ -342,6 +351,11 @@ pub fn draw_library(
         empty_state(list, atlas, fonts, ui, &g, light, s);
     } else {
         let view = m.scroll.get(ui.scroll);
+        let above = (view / (g.cell_h * 0.5)).clamp(0.0, 1.0);
+        let below = ((g.max_scroll() - view) / (g.cell_h * 0.5)).clamp(0.0, 1.0);
+        // No topo da lista a segunda fileira cabe inteira: só a ponta da terceira some.
+        let under = mix(FEATHER_START, FEATHER, above);
+        list.set_clip_feather(mix(FEATHER_REST, FEATHER, above) * s, mix(FEATHER_REST, under, below) * s);
         list.clipped(|list| tiles(list, theme, atlas, fonts, library, visible, ui, &g, view, light, s));
         scrollbar(list, &g, view, f, light);
     }
@@ -611,8 +625,13 @@ fn tiles(
     visible: &[u32], ui: &UiState, g: &Grid, view: f32, light: Color, s: f32,
 ) {
     let m = &ui.motion;
-    let first_row = ((view / g.cell_h).floor() as i32 - 1).max(0) as u32;
-    let last_row = (((view + g.height) / g.cell_h).ceil() as u32 + 1).min(g.rows);
+    let velocity = m.scroll.velocity();
+    let wave_max = WAVE_MAX * s;
+    let reach = (CLIP_SLACK + WAVE_MAX) * s;
+    let first_row = (((view - reach) / g.cell_h).floor() as i32).max(0) as u32;
+    let last_row = (((view + g.height + reach) / g.cell_h).ceil().max(0.0) as u32).min(g.rows);
+    let focus_col = m.grid_col.get((ui.selected % g.columns.max(1) as usize) as f32);
+    let pull = 1.0 - SPEED_SHRINK * (velocity.abs() / (g.cell_h * 8.0)).min(1.0);
     let top_row = (view / g.cell_h).floor().max(0.0) as u32;
     let arriving = m.card_focus.ease(0.0, motion::CARD_FOCUS);
     let grid_focus = ui.focus == Focus::Grid;
@@ -628,7 +647,9 @@ fn tiles(
             }
             let game = visible[slot] as usize;
             let x = g.x + column as f32 * g.cell_w + PAD_X * s;
-            let y = g.y + row as f32 * g.cell_h - view + PAD_Y * s;
+            let away = (column as f32 - focus_col).abs() / g.columns as f32;
+            let wave = (velocity * WAVE_SECONDS * away).clamp(-wave_max, wave_max);
+            let y = g.y + row as f32 * g.cell_h - view + PAD_Y * s + wave;
             let focus = if !grid_focus {
                 0.0
             } else if slot == ui.selected {
@@ -640,7 +661,14 @@ fn tiles(
             };
             let at = list.mark();
             let playing = !ui.running_target.is_empty() && ui.running_target == library.target(game);
-            tile(list, theme, atlas, fonts, library, game, x, y, cover_w, cover_h, s, focus, playing, light);
+            let art = (m.arte.opacidade(game as u32), m.arte.antes(game as u32));
+            tile(list, theme, atlas, fonts, library, game, x, y, cover_w, cover_h, s, focus, playing, light, art);
+            // Sem custo guardado: sai da posição, e parada não muda nada.
+            let out = ((g.y - y).max(y + cover_h - (g.y + g.height)) / cover_h).clamp(0.0, 1.0);
+            let k = (1.0 - EDGE_SHRINK * out) * pull;
+            if focus <= 0.001 {
+                list.scale_from(at, x + cover_w * 0.5, y + cover_h * 0.5, k);
+            }
             if cascading {
                 let k = (row.saturating_sub(top_row) * g.columns + column) as f32;
                 let p = m.grid_in.ease(k.min(CASCADE_MAX) * CASCADE_STEP, motion::SECTION_IN);
@@ -685,19 +713,27 @@ fn tiles(
 #[allow(clippy::too_many_arguments)]
 fn tile(
     list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, library: &Library, game: usize,
-    x: f32, y: f32, w: f32, h: f32, s: f32, focus: f32, playing: bool, light: Color,
+    x: f32, y: f32, w: f32, h: f32, s: f32, focus: f32, playing: bool, light: Color, (art, antes): (f32, i32),
 ) {
     let r = 14.0 * s;
     let start = list.mark();
-    list.glow(x + w * 0.5, y + h * 0.64, w * 0.70, h * 0.56, alpha(glass::INK, 0.60));
+    // Só a capa em foco tem sombra e luz. Uma sombra por capa pintava uma tela e meia de
+    // pixels por quadro em 4K, quase invisível sobre o fundo escuro.
     if focus > 0.001 {
+        list.glow(x + w * 0.5, y + h * 0.64, w * 0.70, h * 0.56, alpha(glass::INK, 0.60 * focus));
         list.glow(x + w * 0.5, y + h * 0.5, w * 1.15, h * 0.80, alpha(light, 0.62 * focus));
     }
     let has_art = library.cover[game] >= 0;
-    if has_art {
-        list.cover(x, y, w, h, library.cover[game] as u32, r);
-    } else {
+    if has_art && art < 1.0 && antes >= 0 {
+        // A capa foi refeita: a nova se dissolve sobre a velha, sem passar pelo degradê.
+        list.cover(x, y, w, h, antes as u32, r);
+    } else if !has_art || art < 1.0 {
         placeholder(list, atlas, fonts, library, game, x, y, w, h, r, s);
+    }
+    if has_art {
+        let at = list.mark();
+        list.cover(x, y, w, h, library.cover[game] as u32, r);
+        list.shift_fade(at, 0.0, 0.0, art);
     }
     // Aro fino em repouso; no foco quem desenha a borda é o anel.
     list.glass(x, y, w, h, [0.0; 4], alpha(glass::WHITE, mix(0.18, 0.05, focus)), 1.1 * s, r);
@@ -940,10 +976,7 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
     let f = frame(width, height);
     let s = f.s;
     let accent = glass::tint(2);
-    glass::backdrop(list, width, height, accent, 0.35);
-    if ui.console_art {
-        list.console_image(0.0, 0.0, width, height, None, 0.16);
-    }
+    glass::backdrop_with_art(list, width, height, accent, 0.35, if ui.console_art { 0.16 } else { 0.0 });
     top_bar(list, theme, atlas, fonts, ui, f);
 
     let title = atlas.font(fonts.settings_title);

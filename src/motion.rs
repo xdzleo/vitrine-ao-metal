@@ -40,6 +40,15 @@ pub const FOCUS_RATE: f32 = 34.0;
 pub const EMPHASIS_RATE: f32 = 40.0;
 /// Rolagem: distâncias maiores, curva um pouco mais longa.
 pub const SCROLL_RATE: f32 = 24.0;
+/// A rolagem da grade. Ver `Mola`: 22 assenta em cerca de 300 ms e, com a repetição
+/// mais rápida do direcional, a câmera fica no máximo uma fileira atrás do foco.
+pub const GRID_SPRING: f32 = 22.0;
+/// A capa que chegou do disco aparece em 160 ms, em vez de surgir de um quadro para o outro.
+pub const ART_IN: f32 = 0.16;
+/// A informação da loja chegando na ficha: sobe um pouco e aparece.
+pub const INFO_IN: f32 = 0.30;
+/// A arte grande da ficha: entra ampliada e assenta, como a do PS5.
+pub const HERO_IN: f32 = 0.60;
 /// Alternadores: o pino atravessa em ~120 ms.
 pub const SWITCH_RATE: f32 = 30.0;
 
@@ -131,6 +140,117 @@ impl Follow {
     }
 }
 
+/// Um valor que persegue o alvo guardando o embalo: uma mola sem sobra.
+///
+/// POR QUE A ROLAGEM NÃO USA `Follow`: o `Follow` parte sempre com a maior velocidade e
+/// a perde depressa. Segurando o direcional chega um alvo novo a cada 90 ms, e cada um
+/// dava um tranco: a velocidade pulsava oito vezes de cima a baixo por fileira, que é o
+/// que o olho lê como engasgo mesmo com todos os quadros em dia. Aqui a velocidade é
+/// contínua, e a fila de alvos vira um deslizar só (o teste no fim do arquivo mede).
+///
+/// A conta é a solução exata da equação, e não um passo aproximado: vale igual a 60 e a
+/// 360 quadros por segundo, e não explode em nenhum.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mola {
+    value: f32,
+    velocity: f32,
+    live: bool,
+}
+
+impl Mola {
+    pub fn get(&self, target: f32) -> f32 {
+        if self.live { self.value } else { target }
+    }
+
+    /// Em unidades por segundo; positiva quando o valor sobe.
+    pub fn velocity(&self) -> f32 {
+        self.velocity
+    }
+
+    pub fn snap(&mut self, target: f32) {
+        self.value = target;
+        self.velocity = 0.0;
+        self.live = true;
+    }
+
+    pub fn step(&mut self, target: f32, rate: f32, dt: f32, eps: f32) -> bool {
+        if !self.live {
+            self.snap(target);
+            return false;
+        }
+        let x = self.value - target;
+        let e = (-rate * dt).exp();
+        let t = (self.velocity + rate * x) * dt;
+        self.value = target + (x + t) * e;
+        self.velocity = (self.velocity - rate * t) * e;
+        if (target - self.value).abs() <= eps && self.velocity.abs() <= eps * rate {
+            self.snap(target);
+            return false;
+        }
+        true
+    }
+}
+
+/// As capas que acabaram de chegar do disco, cada uma com a sua idade.
+///
+/// Um vetor fixo e não um campo por jogo: quem está chegando são poucas de cada vez, e
+/// os milhares de jogos do catálogo não precisam pagar um número por isso.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArteChegando {
+    jogos: [u32; 32],
+    idades: [f32; 32],
+    /// A capa que estava antes (fatia), ou -1 quando antes era o degradê.
+    antes: [i32; 32],
+    n: usize,
+}
+
+impl ArteChegando {
+    pub fn chegou(&mut self, jogo: u32, antes: i32) {
+        if self.n == self.jogos.len() {
+            // Mais de 32 ao mesmo tempo: a mais antiga termina antes da hora.
+            self.jogos.copy_within(1.., 0);
+            self.idades.copy_within(1.., 0);
+            self.antes.copy_within(1.., 0);
+            self.n -= 1;
+        }
+        self.jogos[self.n] = jogo;
+        self.idades[self.n] = 0.0;
+        self.antes[self.n] = antes;
+        self.n += 1;
+    }
+
+    /// O que aparece por baixo enquanto a capa nova chega: a velha, ou -1 (o degradê).
+    pub fn antes(&self, jogo: u32) -> i32 {
+        self.jogos[..self.n].iter().position(|&j| j == jogo).map_or(-1, |i| self.antes[i])
+    }
+
+    pub fn opacidade(&self, jogo: u32) -> f32 {
+        match self.jogos[..self.n].iter().position(|&j| j == jogo) {
+            Some(i) => {
+                let t = (self.idades[i] / ART_IN).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            }
+            None => 1.0,
+        }
+    }
+
+    fn passo(&mut self, dt: f32) -> bool {
+        let mut i = 0;
+        while i < self.n {
+            self.idades[i] += dt;
+            if self.idades[i] >= ART_IN {
+                self.n -= 1;
+                self.jogos[i] = self.jogos[self.n];
+                self.idades[i] = self.idades[self.n];
+                self.antes[i] = self.antes[self.n];
+            } else {
+                i += 1;
+            }
+        }
+        self.n > 0
+    }
+}
+
 /// Tempo desde um acontecimento, até uma duração.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Clock {
@@ -191,6 +311,13 @@ pub struct Motion {
     seen_screen: Option<Screen>,
     seen_keyboard: bool,
     pub screen_in: Clock,
+
+    /* ficha do jogo */
+    pub info_in: Clock,
+    pub hero_in: Clock,
+    seen_ficha: (usize, u32),
+    seen_info: bool,
+    seen_arte: bool,
     pub keyboard_in: Clock,
     pub press: Clock,
 
@@ -230,7 +357,8 @@ pub struct Motion {
     pub list_scroll: Follow,
 
     /* biblioteca */
-    pub scroll: Follow,
+    pub scroll: Mola,
+    pub arte: ArteChegando,
     pub card_focus: Clock,
     pub card_from: usize,
     seen_selected: usize,
@@ -377,6 +505,30 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
         m.seen_screen = Some(screen);
     }
     moving |= m.screen_in.step(dt, SCREEN_IN);
+
+    /* A FICHA: o que já estava pronto ao abrir entra junto com a tela; o que chega
+     * depois (a nota da loja, a arte grande) entra com movimento próprio, em vez de
+     * aparecer de um quadro para o outro. */
+    if screen == Screen::Detail {
+        let ficha = (ui.detail, ui.detail_appid);
+        let (tem_info, tem_arte) = (ui.detail_info.is_some(), ui.detail_hero);
+        if entered || ficha != m.seen_ficha {
+            m.seen_ficha = ficha;
+            m.info_in.finish();
+            m.seen_info = tem_info;
+            m.seen_arte = false;
+        }
+        if tem_info && !m.seen_info {
+            m.info_in.restart();
+        }
+        if tem_arte && !m.seen_arte {
+            m.hero_in.restart();
+        }
+        m.seen_info = tem_info;
+        m.seen_arte = tem_arte;
+    }
+    moving |= m.info_in.step(dt, INFO_IN);
+    moving |= m.hero_in.step(dt, HERO_IN);
     let typing = keyboard.is_some();
     if typing != m.seen_keyboard {
         if typing {
@@ -578,7 +730,7 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                 }
             }
             moving |= m.card_focus.step(dt, CARD_FOCUS);
-            moving |= m.scroll.step(scroll, SCROLL_RATE, dt, 0.25);
+            moving |= m.scroll.step(scroll, GRID_SPRING, dt, 0.25);
         }
         Screen::Downloads => {
             if entered {
@@ -614,6 +766,8 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
         moving |= m.sheet_via.step(sheet_via, SWITCH_RATE, dt, 0.002);
     }
 
+    moving |= m.arte.passo(dt);
+
     m.active = moving;
     moving
 }
@@ -621,6 +775,79 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Segurando para descer, a mola desliza; o `Follow` antigo dava trancos.
+    /// A conta é a razão entre o passo maior e o menor de cada quadro em regime.
+    #[test]
+    fn segurar_para_descer_nao_pulsa() {
+        const HZ: f32 = 359.0;
+        const FILEIRA: f32 = 640.0;
+        fn pulso(mut quadro: impl FnMut(f32, f32) -> f32) -> f32 {
+            let (mut alvo, mut antes, mut proximo, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut menor, mut maior) = (f32::MAX, 0.0f32);
+            while t < 3.0 {
+                if t >= proximo {
+                    alvo += FILEIRA;
+                    proximo += 0.09;
+                }
+                let agora = quadro(alvo, 1.0 / HZ);
+                if t > 2.0 {
+                    menor = menor.min(agora - antes);
+                    maior = maior.max(agora - antes);
+                }
+                antes = agora;
+                t += 1.0 / HZ;
+            }
+            maior / menor
+        }
+        let mut mola = Mola::default();
+        mola.snap(0.0);
+        let suave = pulso(|alvo, dt| {
+            mola.step(alvo, GRID_SPRING, dt, 0.25);
+            mola.get(alvo)
+        });
+        let mut antigo = Follow::default();
+        antigo.snap(0.0);
+        let aos_trancos = pulso(|alvo, dt| {
+            antigo.step(alvo, SCROLL_RATE, dt, 0.25);
+            antigo.get(alvo)
+        });
+        assert!(suave < 2.0, "a mola pulsou {suave}"); // medido: 1,61
+        assert!(aos_trancos > 5.0, "o antigo pulsava {aos_trancos}");
+    }
+
+    /// Parou de apertar: a mola chega no alvo exato, sem passar dele, e o laço dorme.
+    #[test]
+    fn a_mola_assenta_sem_passar_do_alvo() {
+        let mut mola = Mola::default();
+        mola.snap(0.0);
+        let mut quadros = 0;
+        while mola.step(640.0, GRID_SPRING, 1.0 / 120.0, 0.25) {
+            assert!(mola.get(640.0) <= 640.0);
+            quadros += 1;
+            assert!(quadros < 120, "mais de um segundo para assentar");
+        }
+        assert_eq!(mola.get(640.0), 640.0);
+        assert_eq!(mola.velocity(), 0.0);
+    }
+
+    #[test]
+    fn a_arte_nova_aparece_e_sai_da_lista() {
+        let mut a = ArteChegando::default();
+        a.chegou(7, 3);
+        assert_eq!(a.opacidade(7), 0.0);
+        assert_eq!(a.antes(7), 3, "a capa velha fica por baixo");
+        assert_eq!(a.antes(8), -1);
+        assert_eq!(a.opacidade(8), 1.0, "quem não chegou agora está inteira");
+        assert!(a.passo(ART_IN * 0.5));
+        assert!(a.opacidade(7) > 0.0 && a.opacidade(7) < 1.0);
+        assert!(!a.passo(ART_IN), "acabou: o laço pode dormir");
+        assert_eq!(a.opacidade(7), 1.0);
+        for j in 0..40 {
+            a.chegou(j, -1);
+        }
+        assert_eq!(a.opacidade(39), 0.0, "cheia, a mais nova ainda entra");
+    }
 
     fn settle(ui: &mut UiState, hz: f32) -> (usize, f32) {
         let mut frames = 0;

@@ -57,8 +57,14 @@ const STICK_DEADZONE: f32 = 0.24;
 /// de movimentos e a seleção atravessa a tela.
 const STICK_RELEASE: f32 = 0.16;
 /// Segurando a direção, a repetição começa depois disto e então acelera.
-const REPEAT_FIRST_MS: u64 = 380;
+const REPEAT_FIRST_MS: u64 = 320;
 const REPEAT_NEXT_MS: u64 = 90;
+
+/// O intervalo até a próxima repetição: começa dando tempo de ler a fileira e pega
+/// velocidade aos poucos, como a lista de um console, em vez de disparar de uma vez.
+pub fn repeat_after(repeats: u32) -> u64 {
+    150u64.saturating_sub(repeats as u64 * 10).max(REPEAT_NEXT_MS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -610,6 +616,8 @@ struct Navigator {
     last: u64,
     /// Já passou da primeira repetição? Depois dela o intervalo encurta.
     repeating: bool,
+    /// Quantas repetições este aperto já deu.
+    repeats: u32,
     buttons: u32,
     /// Última posição de analógico publicada, para não republicar tremor.
     published_axis: (f32, f32),
@@ -668,7 +676,7 @@ impl Navigator {
 
         let fresh = self.latched != Some(direction);
         let due = if self.repeating {
-            elapsed_ms >= REPEAT_NEXT_MS
+            elapsed_ms >= repeat_after(self.repeats)
         } else {
             elapsed_ms >= REPEAT_FIRST_MS
         };
@@ -676,10 +684,12 @@ impl Navigator {
         if fresh {
             self.latched = Some(direction);
             self.repeating = false;
+            self.repeats = 0;
             self.last = at;
             queue.push(InputEvent::new(Kind::Move(direction), at));
         } else if due {
             self.repeating = true;
+            self.repeats += 1;
             self.last = at;
             queue.push(InputEvent::new(Kind::Move(direction), at));
         }

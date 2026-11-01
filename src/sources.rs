@@ -573,7 +573,9 @@ pub struct Snapshot {
     pub working: bool,
     pub status: String,
     pub rows: Vec<Row>,
-    pub titles: Vec<Entry>,
+    /// Compartilhada: a tela pega o retrato a cada aviso, e copiar 5.000 títulos com as
+    /// opções de download dentro travava o quadro em que isso caía.
+    pub titles: std::sync::Arc<Vec<Entry>>,
     /// Endereços que responderam com a verificação anti-robô do Cloudflare e
     /// esperam a pessoa passar por ela no navegador (`VerifyProtected`).
     pub protected: Vec<String>,
@@ -584,6 +586,8 @@ pub struct Snapshot {
 /// O que a ficha aberta pede, numa linha própria (ver `Service::send`).
 enum Ficha {
     Details(u32),
+    /// O jogo em foco na grade: a ficha dele fica pronta antes de ser aberta.
+    Prefetch(u32),
     Icons(Vec<String>),
 }
 
@@ -614,6 +618,8 @@ pub enum Command {
     Refresh(String),
     /// Informações de loja de um jogo da Steam: nota, ano, desenvolvedora…
     Details(u32),
+    /// O mesmo, para o jogo em foco na grade, se o foco parar nele um instante.
+    Prefetch(u32),
 }
 
 struct Shared {
@@ -686,7 +692,7 @@ impl Service {
                     let mut quer_capas = false;
                     loop {
                         let chegou = if quer_capas {
-                            let mut capas = std::pin::pin!(fetch_catalogue_covers(&worker, &catalogue));
+                            let mut capas = std::pin::pin!(capas_e_busca(&worker, &catalogue, &mut steam));
                             std::future::poll_fn(|cx| {
                                 if let std::task::Poll::Ready(comando) = inbox.poll_recv(cx) {
                                     return std::task::Poll::Ready(Some(comando));
@@ -788,7 +794,7 @@ impl Service {
                                 }
                                 publish_cached(&worker, &catalogue, steam.as_ref());
                             }
-                            Command::Details(appid) => {
+                            Command::Details(appid) | Command::Prefetch(appid) => {
                                 let info = game_info(&catalogue, appid).await;
                                 worker.publish(move |s| s.details = info);
                             }
@@ -853,17 +859,36 @@ impl Service {
             crate::covers::init_com();
             runtime.block_on(async move {
                 let catalogue = Catalogue::open();
-                while let Some(first) = asked.recv().await {
+                let mut adiado: Option<Ficha> = None;
+                loop {
+                    let first = match adiado.take() {
+                        Some(f) => f,
+                        None => match asked.recv().await {
+                            Some(f) => f,
+                            None => break,
+                        },
+                    };
                     // Se a pessoa já trocou de ficha, só a última importa; os
                     // ícones pedidos no caminho vão todos.
-                    let (mut appid, mut icons) = (None, Vec::new());
+                    let (mut appid, mut icons, mut so_foco) = (None, Vec::new(), false);
                     let mut next = Some(first);
                     while let Some(now) = next.take() {
                         match now {
-                            Ficha::Details(id) => appid = Some(id),
+                            Ficha::Details(id) => (appid, so_foco) = (Some(id), false),
+                            Ficha::Prefetch(id) => (appid, so_foco) = (Some(id), true),
                             Ficha::Icons(urls) => icons.extend(urls),
                         }
                         next = asked.try_recv().ok();
+                    }
+                    /* O FOCO SÓ PASSANDO não pede nada: rolando a grade, a loja da Steam
+                     * receberia um pedido por capa e começaria a recusar. Parado um
+                     * instante, a ficha é buscada e já está pronta quando abre. */
+                    if so_foco && icons.is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        if let Ok(outro) = asked.try_recv() {
+                            adiado = Some(outro);
+                            continue;
+                        }
                     }
                     // Primeiro o texto (rápido), depois os ícones, por último
                     // a arte (mais pesada).
@@ -878,11 +903,17 @@ impl Service {
                     if !icons.is_empty() {
                         fetch_named_icons(&worker, &icons).await;
                     }
-                    if let (Some(id), Some(i)) = (appid, info.as_mut()) {
-                        i.hero = ensure_hero(&catalogue, id).await;
-                        if i.hero {
-                            worker.publish(move |s| s.details = info);
-                        }
+                    /* A ARTE NÃO SEGURA A FILA: ela baixa à parte, e o próximo jogo pedido
+                     * não espera o download da arte do anterior. */
+                    if let (Some(id), Some(mut i)) = (appid, info) {
+                        let pasta = catalogue.root().to_path_buf();
+                        let worker = worker.clone();
+                        tokio::spawn(async move {
+                            if ensure_hero(&pasta, id).await {
+                                i.hero = true;
+                                worker.publish(move |s| s.details = Some(i));
+                            }
+                        });
                     }
                 }
             });
@@ -896,6 +927,9 @@ impl Service {
         match command {
             Command::Details(appid) => {
                 let _ = self.details.send(Ficha::Details(appid));
+            }
+            Command::Prefetch(appid) => {
+                let _ = self.details.send(Ficha::Prefetch(appid));
             }
             Command::Icons(urls) => {
                 let _ = self.details.send(Ficha::Icons(urls));
@@ -1155,7 +1189,7 @@ fn publish_cached(
     let total = titles.len();
     shared.publish(move |s| {
         s.rows = rows;
-        s.titles = titles;
+        s.titles = std::sync::Arc::new(titles);
         s.status = if total == 0 {
             String::new()
         } else {
@@ -1275,6 +1309,140 @@ async fn ensure_steam(
     if index.is_some() {
         return;
     }
+    carregar_lista_da_steam(shared, catalogue, index).await;
+    if let Some(index) = index.as_mut() {
+        aprender_buscas(index, catalogue.root());
+    }
+}
+
+/// O que a busca da loja já respondeu: `{"chave do título": [appid, "nome"]}`, com
+/// appid 0 para "não achou", para não perguntar de novo a cada abertura.
+fn caminho_das_buscas(raiz: &std::path::Path) -> std::path::PathBuf {
+    raiz.join("steam-busca.json")
+}
+
+fn ler_buscas(raiz: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read(caminho_das_buscas(raiz))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn gravar_buscas(raiz: &std::path::Path, buscas: &serde_json::Map<String, serde_json::Value>) {
+    let caminho = caminho_das_buscas(raiz);
+    let temporario = caminho.with_extension("parcial");
+    if serde_json::to_vec(buscas).is_ok_and(|b| std::fs::write(&temporario, b).is_ok()) {
+        let _ = std::fs::rename(&temporario, &caminho);
+    }
+}
+
+fn aprender_buscas(index: &mut crate::steam::Index, raiz: &std::path::Path) {
+    for (titulo, achado) in ler_buscas(raiz) {
+        if let (Some(id), Some(nome)) = (achado[0].as_u64(), achado[1].as_str()) {
+            if id != 0 {
+                index.aprender(&titulo, id as u32, nome);
+            }
+        }
+    }
+}
+
+/// Uma pergunta a cada 1,6 s: a busca da loja aceita cerca de 200 a cada 5 minutos.
+const INTERVALO_BUSCA: std::time::Duration = std::time::Duration::from_millis(1600);
+
+/* OS JOGOS QUE A LISTA NÃO TEM. A lista espelhada está incompleta (DiRT Rally, Blood
+ * Bowl 3, Ravenlok, Trash Sailors): quem sobrou sem casar pergunta à busca pública da
+ * loja, uma vez na vida. Só vale resposta com o MESMO nome: capa de outro jogo é pior
+ * que nenhuma. Devolve quantos achou. */
+async fn procurar_na_loja(
+    shared: &std::sync::Arc<Shared>,
+    catalogue: &Catalogue,
+    steam: &mut Option<crate::steam::Index>,
+) -> usize {
+    let Some(index) = steam.as_mut() else { return 0 };
+    let mut buscas = ler_buscas(catalogue.root());
+    let pendentes: Vec<String> = {
+        let snapshot = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot
+            .titles
+            .iter()
+            .filter(|e| e.appid == 0)
+            .filter_map(|e| e.options.first().map(|o| o.title.clone()))
+            .filter(|t| !buscas.contains_key(t))
+            .collect()
+    };
+    if pendentes.is_empty() {
+        return 0;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
+        .build()
+    else {
+        return 0;
+    };
+    let total = pendentes.len();
+    let mut achados = 0;
+    for (feitos, titulo) in pendentes.into_iter().enumerate() {
+        // Cada aviso faz a tela reler a pasta de capas: de 25 em 25 basta.
+        if feitos % 25 == 0 {
+            shared.publish(move |s| s.status = format!("procurando capas na loja {feitos} de {total}"));
+        }
+        let termo = crate::steam::candidatos(&titulo).pop().unwrap_or_else(|| titulo.clone());
+        let resposta = client
+            .get("https://store.steampowered.com/api/storesearch/")
+            .query(&[("l", "english"), ("cc", "US"), ("term", termo.as_str())])
+            .send()
+            .await;
+        let Ok(resposta) = resposta else { break };
+        // Limite da loja ou rede fora: para aqui, e a próxima abertura continua.
+        if !resposta.status().is_success() {
+            break;
+        }
+        let Ok(corpo) = resposta.bytes().await else { break };
+        match crate::steam::achado_na_busca(&corpo, &titulo) {
+            Some((id, nome)) => {
+                index.aprender(&titulo, id, &nome);
+                buscas.insert(titulo, serde_json::json!([id, nome]));
+                achados += 1;
+            }
+            None => {
+                buscas.insert(titulo, serde_json::json!([0, ""]));
+            }
+        }
+        if feitos % 10 == 9 {
+            gravar_buscas(catalogue.root(), &buscas);
+        }
+        // Um lote achado já vira capa, em vez de esperar a lista inteira.
+        if achados == 25 {
+            break;
+        }
+        tokio::time::sleep(INTERVALO_BUSCA).await;
+    }
+    gravar_buscas(catalogue.root(), &buscas);
+    shared.publish(|s| s.status.clear());
+    achados
+}
+
+/// As capas, e depois a busca dos que ficaram sem casar, até não achar mais nada.
+async fn capas_e_busca(
+    shared: &std::sync::Arc<Shared>,
+    catalogue: &Catalogue,
+    steam: &mut Option<crate::steam::Index>,
+) {
+    loop {
+        fetch_catalogue_covers(shared, catalogue).await;
+        if procurar_na_loja(shared, catalogue, steam).await == 0 {
+            return;
+        }
+        publish_cached(shared, catalogue, steam.as_ref());
+    }
+}
+
+async fn carregar_lista_da_steam(
+    shared: &std::sync::Arc<Shared>,
+    catalogue: &Catalogue,
+    index: &mut Option<crate::steam::Index>,
+) {
 
     let path = crate::steam::Index::cache_path(catalogue.root());
 
@@ -1702,6 +1870,35 @@ fn real_catalogue_groups_by_game() {
     }
 }
 
+/// A AUDITORIA DAS CAPAS: `VITRINE_PERFIL` é uma pasta da Vitrine (`fontes`, `capas`,
+/// `steam-applist.json`); escreve em `VITRINE_AUDITORIA` uma linha por jogo do
+/// catálogo: appid, se a capa está no cache, nome no cartão, título cru.
+#[cfg(test)]
+#[test]
+#[ignore = "VITRINE_PERFIL e VITRINE_AUDITORIA"]
+fn auditoria_das_capas() {
+    use std::io::Write;
+    let perfil = std::path::PathBuf::from(std::env::var_os("VITRINE_PERFIL").unwrap());
+    let mut index = crate::steam::Index::parse(&std::fs::read(crate::steam::Index::cache_path(&perfil)).unwrap()).unwrap();
+    aprender_buscas(&mut index, &perfil);
+    let mut sources = Vec::new();
+    for entrada in std::fs::read_dir(perfil.join("fontes")).unwrap().flatten() {
+        if let Ok(fonte) = Source::parse(&std::fs::read(entrada.path()).unwrap()) {
+            sources.push(fonte);
+        }
+    }
+    let games = group_by_game(&sources, Some(&index));
+    let cache = crate::covers::Cache::at(perfil.join("capas"));
+    let mut saida = std::fs::File::create(std::env::var_os("VITRINE_AUDITORIA").unwrap()).unwrap();
+    let mut com_capa = 0;
+    for g in &games {
+        let tem = !g.cover_url.is_empty() && cache.get(&g.cover_url).is_some();
+        com_capa += usize::from(tem);
+        writeln!(saida, "{}\t{}\t{}\t{}", g.appid, u8::from(tem), g.title, g.options[0].title).unwrap();
+    }
+    println!("fontes {} | jogos {} | casados {} | com capa no cache {}", sources.len(), games.len(), games.iter().filter(|g| g.appid != 0).count(), com_capa);
+}
+
 /// Um jogo, várias fontes: vira UM cartão com o nome e a capa da Steam e uma
 /// opção por repack, na ordem das fontes. Sem casamento, o nome limpo agrupa.
 #[cfg(test)]
@@ -1989,8 +2186,8 @@ pub fn hero_key(appid: u32) -> String {
 /// Garante a arte horizontal do jogo no cache: o `library_hero.jpg` da
 /// Steam, sem texto por cima, reduzido e comprimido uma vez. Devolve se ela
 /// está pronta.
-async fn ensure_hero(catalogue: &Catalogue, appid: u32) -> bool {
-    let cache = hero_cache(catalogue.root());
+async fn ensure_hero(raiz: &std::path::Path, appid: u32) -> bool {
+    let cache = hero_cache(raiz);
     let key = hero_key(appid);
     if cache.get(&key).is_some() {
         return true;

@@ -126,8 +126,8 @@ impl Overlay {
         self.list.OMSetRenderTargets(1,Some(&rtv),false,None); self.list.ClearRenderTargetView(rtv,&[0.0;4],None);
         self.list.SetGraphicsRootSignature(&self.root); self.list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
         self.list.SetGraphicsRootDescriptorTable(1,self.heap.GetGPUDescriptorHandleForHeapStart());
-        let constants = [self.width as f32,self.height as f32,0.0,self.height as f32];
-        self.list.SetGraphicsRoot32BitConstants(0,4,constants.as_ptr().cast(),0);
+        let constants = [self.width as f32,self.height as f32,0.0,self.height as f32,0.0,0.0,0.0,0.0];
+        self.list.SetGraphicsRoot32BitConstants(0,8,constants.as_ptr().cast(),0);
         self.list.RSSetViewports(&[D3D12_VIEWPORT { Width:self.width as f32,Height:self.height as f32,MaxDepth:1.0,..Default::default() }]);
         self.list.RSSetScissorRects(&[RECT { left:0,top:0,right:self.width as i32,bottom:self.height as i32 }]);
         self.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
