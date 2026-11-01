@@ -69,6 +69,7 @@ mod installed_package;
 #[cfg(test)]
 mod scroll_regression_tests;
 mod layout;
+mod deep_link;
 mod hatch;
 mod instalador;
 mod library_screen;
@@ -265,6 +266,11 @@ unsafe fn try_focus_dashboard(hwnd:HWND) {
 /// O que a janela coletou desde o quadro anterior. O laço lê e zera.
 #[derive(Default)]
 struct Pending {
+    /// O Enter do teclado físico. Também é `accept`; separado porque, no campo
+    /// aberto por um link do site, ele confirma em vez de digitar uma letra.
+    enter: bool,
+    /// O supervisor deixou um endereço de fonte na pasta de links.
+    link: bool,
     left: u32,
     right: u32,
     up: u32,
@@ -584,6 +590,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             if w.0<100{PENDING.with(|p|p.borrow_mut().console_capture=Some(w.0 as u32));}LRESULT(0)
         }
         console_guard::WM_FOREGROUND_CHANGED=>{PENDING.with(|p|p.borrow_mut().foreground_changed=true);LRESULT(0)},
+        deep_link::WM_LINK=>{PENDING.with(|p|{let mut p=p.borrow_mut();p.link=true;p.restored=true;});LRESULT(0)},
         WM_HOTKEY if w.0==DASHBOARD_HOTKEY as usize=>{
             use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
             let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);
@@ -627,7 +634,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     VK_RIGHT => p.right += 1,
                     VK_UP => p.up += 1,
                     VK_DOWN => p.down += 1,
-                    VK_RETURN => p.accept = true,
+                    VK_RETURN => {
+                        p.accept = true;
+                        p.enter = true;
+                    }
                     VK_ESCAPE => p.back = true,
                     VK_BACK => p.backspace += 1,
                     VK_F2 => p.toggle_search = true,
@@ -2197,6 +2207,13 @@ unsafe fn run() -> windows::core::Result<()> {
         sources.send(sources::Command::Covers(art));
     }
 
+    /* Os endereços vindos do botão "Install" do site, um campo de cada vez. O
+     * clique pode ter sido o que abriu a Vitrine: daí recolher já na abertura. */
+    let mut fontes_do_site: std::collections::VecDeque<String> = if sample_library || shot.is_some() {
+        Default::default()
+    } else {
+        deep_link::recolher(&raiz_vitrine).into()
+    };
     if !sample_library {
         sources.send(sources::Command::LoadCached);
         ui.catalogue_sources = catalogue.urls().len();
@@ -2916,6 +2933,12 @@ unsafe fn run() -> windows::core::Result<()> {
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
         let mut pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        /* LIDO AQUI, antes dos caminhos que zeram `pending` (menu rápido, janela
+         * por cima): um clique no site não pode se perder por causa deles. */
+        if pending.link && !sample_library {
+            fontes_do_site.extend(deep_link::recolher(&raiz_vitrine));
+            focus_dashboard(hwnd);
+        }
         if pending.diagnostic_sequence>0 {diagnostic_ack=pending.diagnostic_sequence;}
         if let (Some(id),Some(dir))=(pending.console_capture.take(),&console_test_dir){console_capture=Some(dir.join(format!("capture-{id}.bmp")).to_string_lossy().into_owned());eprintln!("console capture requested: {id} foreground={:?} visible={}",GetForegroundWindow(),VISIVEL.with(std::cell::Cell::get));}
 
@@ -3624,6 +3647,27 @@ unsafe fn run() -> windows::core::Result<()> {
          * está de teclado — uma coisa não substitui a outra. */
         if let Some(url) = ui.source_submit.take() {
             sources.send(sources::Command::Add(url));
+        }
+        /* O "INSTALL" DO SITE: leva para Ajustes → Fontes com o campo preenchido.
+         * Confirmar continua sendo da pessoa: o link vem de qualquer página, e
+         * cadastrar em silêncio daria a ela o poder de pôr links no catálogo. */
+        if ui.keyboard.is_none() {
+            if let Some(url) = fontes_do_site.pop_front() {
+                /* O CLIQUE VEM DE UMA JANELA DE FORA: o navegador. Na tela do
+                 * console, é ela que costuma estar no modo de janela externa. */
+                if ui.screen == layout::Screen::UiBridge {
+                    bridge.send(ui_bridge::Command::Dismiss);
+                }
+                ui.screen = layout::Screen::Settings;
+                ui.focus = Focus::Grid;
+                ui.settings_section = layout::SettingsSection::ALL.iter().position(|s| *s == layout::SettingsSection::Fontes).unwrap_or(0);
+                ui.settings_focus = settings_screen::Focus::Actions;
+                ui.settings_action = 0;
+                ui.source_draft = url;
+                ui.source_from_link = true;
+                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::SourceUrl));
+                sources.send(sources::Command::LoadCached);
+            }
         }
 
         // Confirmar afunda o elemento em foco; o efeito nao atrasa a acao.
@@ -4716,14 +4760,17 @@ fn apply_input(
 
         if pending.tab_next {board.symbols=!board.symbols;}
         let target = board.target;
-        let typed = pending.accept.then(|| board.key());
+        // No campo aberto pelo site, o Enter confirma: a pessoa veio do navegador,
+        // com o teclado na mão, e o endereço já está pronto.
+        let enter_confirma = pending.enter && target == layout::Typing::SourceUrl && ui.source_from_link;
+        let typed = (pending.accept && !enter_confirma).then(|| board.key());
         // `LB` é espaço: é a tecla mais usada e a que mais custaria alcançar
         // numa grade, então ela sai da grade e vira botão.
         let space = pending.tab_prev;
         // `X` apaga, e o teclado do sistema faz igual.
         let erase = pending.favorite || pending.backspace > 0;
         // O `MENU` confirma; o `B` cancela sem gravar.
-        let confirm = pending.settings;
+        let confirm = pending.settings || enter_confirma;
         let cancel = pending.back;
 
         let field: &mut String = match target {
@@ -4756,6 +4803,7 @@ fn apply_input(
             let mut end=bridge_model::MAX_TEXT;while !field.is_char_boundary(end){end-=1;}field.truncate(end);
         }
         if confirm || cancel {
+            ui.source_from_link = false;
             if cancel {
                 match target {
                     layout::Typing::SystemText => {use zeroize::Zeroize;ui.system.draft.zeroize();ui.system.typing=None;ui.system.update_token=false;},
@@ -6124,6 +6172,30 @@ mod download_fiacao {
         assert_eq!(ui.focus, Focus::Header(layout::H_BUSCA));
         rodar(&tecla(|p| p.down = 1), &mut ui);
         assert_eq!(ui.focus, Focus::Grid);
+    }
+
+    /// O campo aberto pelo site: Enter confirma sem digitar letra, e fora dele o
+    /// Enter continua digitando a tecla em foco. Cancelar não cadastra nada.
+    #[test]
+    fn enter_confirma_so_o_campo_aberto_pelo_site() {
+        let endereco = "https://example.org/games.json";
+        let mut ui = UiState { screen: layout::Screen::Settings, source_draft: endereco.into(), source_from_link: true,
+            keyboard: Some(layout::Keyboard::new(layout::Typing::SourceUrl)), ..Default::default() };
+        rodar(&tecla(|p| { p.accept = true; p.enter = true; }), &mut ui);
+        assert_eq!(ui.source_submit.as_deref(), Some(endereco));
+        assert!(ui.keyboard.is_none() && !ui.source_from_link);
+
+        let mut ui = UiState { screen: layout::Screen::Settings, source_draft: endereco.into(), source_from_link: true,
+            keyboard: Some(layout::Keyboard::new(layout::Typing::SourceUrl)), ..Default::default() };
+        rodar(&tecla(|p| p.back = true), &mut ui);
+        assert_eq!(ui.source_submit, None, "cancelar nao cadastra");
+        assert!(ui.source_draft.is_empty() && !ui.source_from_link);
+
+        let mut ui = UiState { screen: layout::Screen::Settings, source_draft: "x".into(),
+            keyboard: Some(layout::Keyboard::new(layout::Typing::SourceUrl)), ..Default::default() };
+        rodar(&tecla(|p| { p.accept = true; p.enter = true; }), &mut ui);
+        assert_eq!(ui.source_submit, None, "digitando a mao, o Enter nao confirma");
+        assert!(ui.keyboard.is_some() && ui.source_draft.len() > 1);
     }
 
     #[test]

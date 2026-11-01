@@ -178,3 +178,19 @@ caractere acentuado antes de " edition", e o programa cairia assim que o
 cargo test --release --bin vitrine fonte_real_baixa -- --ignored --nocapture
 cargo test --release --bin vitrine magnet_real_obtem -- --ignored --nocapture
 ```
+
+## O botão "Install" da biblioteca
+
+`library.hydra.wiki` abre `hydralauncher://install-source?urls=<endereço>`. Ao
+abrir, o supervisor registra esse protocolo para o usuário, sem tomar o lugar de
+um Hydra instalado: quem tiver os dois continua com o Hydra respondendo ao botão.
+
+O clique leva a Ajustes → Fontes com o campo preenchido, e abre a Vitrine se ela
+estiver fechada. **Enter** ou **MENU** adiciona; **B** cancela. A confirmação é de
+propósito, e o Hydra faz igual: o link vem de qualquer página, e cadastrar em
+silêncio daria a ela o poder de pôr endereços de download no catálogo. Só
+`http(s)` é aceito, e o resto da linha de comando é ignorado (`src/deep_link.rs`).
+
+Desinstalar a Vitrine deixa a chave em `HKCU\Software\Classes\hydralauncher`
+apontando para um arquivo que não existe mais; o Hydra, se instalado depois,
+assume o protocolo normalmente.

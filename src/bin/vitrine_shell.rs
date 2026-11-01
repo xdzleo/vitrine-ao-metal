@@ -2,6 +2,8 @@
 //! Deliberately does not link the dashboard renderer, account or download code.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
+#[path = "../deep_link.rs"]
+mod deep_link;
 #[path = "../controller_family.rs"]
 mod controller_family;
 mod controller_glyphs {
@@ -598,7 +600,17 @@ fn main() {
     }
 }
 unsafe fn run() -> windows::core::Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    /* LINK DO SITE: o que vem depois de `--link` é da internet e não é opção.
+     * Sem esvaziar a lista, um link forjado passaria `--recovery` ou `--`. */
+    let veio_de_link = args.first().is_some_and(|a| a == deep_link::OPCAO);
+    if veio_de_link {
+        let fontes = args.get(1).map(|l| deep_link::fontes_do_link(&l.to_string_lossy())).unwrap_or_default();
+        if !fontes.is_empty() {
+            let _ = deep_link::deixar(&root(), &fontes);
+        }
+        args.clear();
+    }
     let test = args.iter().any(|a| a == "--test");
     let value = |flag: &str| args.windows(2).find(|a| a[0] == flag).map(|a| a[1].clone());
     let exe = if test {
@@ -620,6 +632,11 @@ unsafe fn run() -> windows::core::Result<()> {
         .unwrap_or_default();
     let recovery = args.iter().any(|a| a == "--recovery");
     let console_mode=args.iter().any(|a|a=="--console-shell");
+    if !test {
+        if let Ok(eu) = std::env::current_exe() {
+            deep_link::registrar(&eu);
+        }
+    }
     UI.with(|v|v.borrow_mut().console_mode=console_mode);
     let (system_tx,system_rx)=std::sync::mpsc::channel::<(String,bool)>();
     let startup = if test {
@@ -678,6 +695,17 @@ unsafe fn run() -> windows::core::Result<()> {
                 recovery_event.set();
             } else {
                 activate_event.set();
+            }
+            if veio_de_link {
+                // A Vitrine já está aberta: ela recolhe o endereço e vem para a frente.
+                if let Ok(janela) = FindWindowW(windows::core::w!("vitrine"), None) {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(janela, Some(&mut pid));
+                    if pid != 0 {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
+                    let _ = PostMessageW(janela, deep_link::WM_LINK, WPARAM(0), LPARAM(0));
+                }
             }
             return Ok(());
         }

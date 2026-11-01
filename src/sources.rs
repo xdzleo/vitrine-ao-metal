@@ -676,7 +676,32 @@ impl Service {
                      * muda. */
                     let mut steam: Option<crate::steam::Index> = None;
 
-                    while let Some(command) = inbox.recv().await {
+                    /* AS CAPAS NÃO SEGURAM A FILA. Baixá-las leva minutos, e a linha faz
+                     * um comando por vez: clicar em "Install" em várias fontes
+                     * seguidas deixava cada uma esperando as capas da anterior,
+                     * e a fonte confirmada demorava a aparecer. Agora um comando
+                     * novo interrompe o download, que volta depois dele. Nada se
+                     * perde: o que já está no cache não é baixado de novo, e a
+                     * gravação de cada capa é atômica. */
+                    let mut quer_capas = false;
+                    loop {
+                        let chegou = if quer_capas {
+                            let mut capas = std::pin::pin!(fetch_catalogue_covers(&worker, &catalogue));
+                            std::future::poll_fn(|cx| {
+                                if let std::task::Poll::Ready(comando) = inbox.poll_recv(cx) {
+                                    return std::task::Poll::Ready(Some(comando));
+                                }
+                                std::future::Future::poll(capas.as_mut(), cx).map(|()| None)
+                            })
+                            .await
+                        } else {
+                            Some(inbox.recv().await)
+                        };
+                        let Some(comando) = chegou else {
+                            quer_capas = false;
+                            continue;
+                        };
+                        let Some(command) = comando else { break };
                         match command {
                             Command::LoadCached => {
                                 /* O CATÁLOGO DA STEAM SÓ BAIXA SE HOUVER FONTE
@@ -702,7 +727,7 @@ impl Service {
                                     ensure_steam(&worker, &catalogue, &mut steam).await;
                                 }
                                 publish_cached(&worker, &catalogue, steam.as_ref());
-                                fetch_catalogue_covers(&worker, &catalogue).await;
+                                quer_capas = true;
                             }
                             Command::Covers(urls) => {
                                 fetch_named_covers(&worker, &catalogue, &urls).await;
@@ -733,7 +758,7 @@ impl Service {
                                 if added {
                                     ensure_steam(&worker, &catalogue, &mut steam).await;
                                     publish_cached(&worker, &catalogue, steam.as_ref());
-                                    fetch_catalogue_covers(&worker, &catalogue).await;
+                                    quer_capas = true;
                                 }
                             }
                             Command::Remove(url) => {
@@ -754,7 +779,7 @@ impl Service {
                             Command::Refresh(url) => {
                                 fetch_one(&worker, &catalogue, &url).await;
                                 publish_cached(&worker, &catalogue, steam.as_ref());
-                                fetch_catalogue_covers(&worker, &catalogue).await;
+                                quer_capas = true;
                             }
                             Command::VerifyProtected => {
                                 let urls = worker
@@ -792,7 +817,7 @@ impl Service {
                                 }
                                 ensure_steam(&worker, &catalogue, &mut steam).await;
                                 publish_cached(&worker, &catalogue, steam.as_ref());
-                                fetch_catalogue_covers(&worker, &catalogue).await;
+                                quer_capas = true;
                             }
                         }
                     }

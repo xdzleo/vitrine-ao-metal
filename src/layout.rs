@@ -690,6 +690,8 @@ pub struct UiState {
     pub keyboard: Option<Keyboard>,
     /// O endereco sendo digitado nas configuracoes.
     pub source_draft: String,
+    /// O campo foi aberto pelo botão "Install" do site: o endereço já está lá.
+    pub source_from_link: bool,
     /// Um endereco de fonte terminado de digitar, esperando quem o cadastre.
     ///
     /// O tratador de entrada nao fala com o servico de fontes; quem fala e o
@@ -841,6 +843,7 @@ impl Default for UiState {
             achievements: Vec::new(),
             keyboard: None,
             source_draft: String::new(),
+            source_from_link: false,
             source_submit: None,
             sound_on: true,
             achievements_app: 0,
@@ -2368,7 +2371,11 @@ pub fn keyboard(
      * dizer qual botão apaga é um teclado onde a pessoa fica presa no primeiro
      * erro de digitação. */
     let hint = atlas.font(fonts.micro);
-    let legend = "[A] Digitar   [X] Apagar   [Y] Maiúsculas   [LB] Espaço   [RB] Símbolos   [MENU] Confirmar   [B] Cancelar";
+    let legend = if ui.source_from_link {
+        "Enter ou [MENU] Adicionar esta fonte   [X] Apagar   [B] Cancelar"
+    } else {
+        "[A] Digitar   [X] Apagar   [Y] Maiúsculas   [LB] Espaço   [RB] Símbolos   [MENU] Confirmar   [B] Cancelar"
+    };
     list.prompt(
         hint, ui,
         left,
