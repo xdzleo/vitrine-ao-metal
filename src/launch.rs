@@ -166,6 +166,12 @@ fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
     unsafe {
         let verb = HSTRING::from("open");
         let file = HSTRING::from(uri);
+        /* O JOGO COMEÇA NA PASTA DELE. Sem isto ele herdava a pasta da Vitrine, e jogo
+         * que lê os próprios arquivos por caminho relativo não achava nada e fechava. */
+        let pasta = std::path::Path::new(uri)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(|p| HSTRING::from(p.as_os_str()));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             // Sem esta bandeira o campo do processo volta vazio, e é a única
@@ -173,6 +179,7 @@ fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
+            lpDirectory: pasta.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };

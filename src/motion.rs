@@ -49,6 +49,10 @@ pub const ART_IN: f32 = 0.16;
 pub const INFO_IN: f32 = 0.30;
 /// A arte grande da ficha: entra ampliada e assenta, como a do PS5.
 pub const HERO_IN: f32 = 0.60;
+/// A capa voando da grade até o pôster da ficha, como a transição do PS5.
+pub const VOO: f32 = 0.42;
+/// O conteúdo de uma aba da ficha entrando pelo lado da aba nova.
+pub const ABA_IN: f32 = 0.24;
 /// Alternadores: o pino atravessa em ~120 ms.
 pub const SWITCH_RATE: f32 = 30.0;
 
@@ -315,6 +319,14 @@ pub struct Motion {
     /* ficha do jogo */
     pub info_in: Clock,
     pub hero_in: Clock,
+    /// A capa saindo da grade: de onde (x, y, largura, altura), e quanto já voou.
+    pub voo: Clock,
+    pub voo_de: [f32; 4],
+    /// A lente das abas da ficha e o conteúdo trocando de aba.
+    pub detail_tab: Follow,
+    pub aba_in: Clock,
+    pub aba_dir: f32,
+    seen_aba: usize,
     seen_ficha: (usize, u32),
     seen_info: bool,
     seen_arte: bool,
@@ -517,7 +529,16 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
             m.info_in.finish();
             m.seen_info = tem_info;
             m.seen_arte = false;
+            m.detail_tab.snap(ui.detail_tab as f32);
+            m.seen_aba = ui.detail_tab;
+            m.aba_in.finish();
         }
+        if ui.detail_tab != m.seen_aba {
+            m.aba_dir = if ui.detail_tab > m.seen_aba { 1.0 } else { -1.0 };
+            m.seen_aba = ui.detail_tab;
+            m.aba_in.restart();
+        }
+        moving |= m.detail_tab.step(ui.detail_tab as f32, FOCUS_RATE, dt, 0.002);
         if tem_info && !m.seen_info {
             m.info_in.restart();
         }
@@ -529,6 +550,8 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     }
     moving |= m.info_in.step(dt, INFO_IN);
     moving |= m.hero_in.step(dt, HERO_IN);
+    moving |= m.voo.step(dt, VOO);
+    moving |= m.aba_in.step(dt, ABA_IN);
     let typing = keyboard.is_some();
     if typing != m.seen_keyboard {
         if typing {

@@ -122,6 +122,8 @@ use theme::Theme;
 const FRAME_COUNT: u32 = 2;
 /// Teto de retângulos por quadro. Só o que está na janela é desenhado, então
 /// isto depende do tamanho da tela e não do tamanho da biblioteca.
+/// Ícones de conquista na placa ao mesmo tempo (ver `icon_array`).
+const ICONES_NA_PLACA: u32 = 512;
 /// Os jogos de fora do catálogo que ficam prontos para a Home, além dos da tela.
 const CAPAS_FORA_DO_CATALOGO: usize = 64;
 const MAX_QUADS: usize = 16384;
@@ -1100,6 +1102,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut console_test_dir:Option<std::path::PathBuf>=None;
     let mut preview_size: Option<(i32, i32)> = None;
     let mut open_detail = false;
+    let mut open_achievements = false;
     let mut open_sheet = false;
     // Captura do menu com a conta: só vale junto de --shot.
     let mut simulate_debrid = false;
@@ -1146,6 +1149,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut dstorage_submit_threads: u32 = 0;
     let mut scroll_seconds = 0u64;
     let mut segurar = false;
+    let mut clicar_depois: Option<u64> = None;
     let mut library_size = PLACEHOLDER_GAMES;
     let mut sample_library = false;
     let mut repro_scroll = false;
@@ -1291,6 +1295,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 return Ok(());
             }
             "--detail" => open_detail = true,
+            "--conquistas" => { open_detail = true; open_achievements = true; }
             // Abre a ficha com o menu de download aberto (para capturas).
             "--menu-baixar" => { open_detail = true; open_sheet = true; }
             "--simular-debrid" => simulate_debrid = true,
@@ -1312,6 +1317,10 @@ unsafe fn run() -> windows::core::Result<()> {
                  * tela. Repouso e um numero; rolagem e o outro, e so os dois
                  * juntos dizem o que o programa custa. */
                 scroll_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
+            }
+            "--clicar-depois" => {
+                // Teste: o foco fica na grade este tanto de milissegundos e então o jogo é aberto.
+                clicar_depois = args.next().and_then(|v| v.parse().ok());
             }
             "--segurar" => {
                 segurar = true;
@@ -1695,15 +1704,19 @@ unsafe fn run() -> windows::core::Result<()> {
      * abertos, e reservar pelo cache é o que faz a segunda visita a uma ficha
      * não ter nada para carregar. */
     let icon_cache = covers::Cache::icons();
-    let mut icon_array = cover_array::CoverArray::sized(
+    /* 512 ÍCONES FIXOS (8 MB), com rodízio: a tela mostra no máximo umas cem conquistas,
+     * e o vetor do tamanho do cache crescia apagando tudo, com as conquistas na tela
+     * apontando para posições que tinham mudado de dono. */
+    let mut icon_array = cover_array::CoverArray::fixed(
         &device,
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 2,
         },
-        icon_cache.len() as u32,
+        ICONES_NA_PLACA,
         covers::ICON_SIDE,
         covers::ICON_SIDE,
     )?;
+    icon_array.ler_em_segundo_plano(&icon_cache);
     mem_mark("vetor de icones");
 
     // A cópia para a memória de vídeo passa por um buffer intermediário com o
@@ -2050,13 +2063,30 @@ unsafe fn run() -> windows::core::Result<()> {
     mem_mark("arte do console");
     let mut hero_array = cover_array::CoverArray::fixed(&device,
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 8 },
-        1, layout::HERO_W, layout::HERO_H)?;
+        2, layout::HERO_W, layout::HERO_H)?;
     let hero_cache = sources::hero_cache(&std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine"));
+    // A arte da ficha também vem pela thread de leitura: 762 KB lidos no quadro do clique
+    // custavam 1,4 ms. Duas vagas: a do jogo aberto e a do jogo em foco.
+    hero_array.ler_em_segundo_plano(&hero_cache);
     let mut hero_key_now: Option<String> = None;
     /* AS FICHAS JÁ BUSCADAS, por appid. Abrir um jogo que o foco já visitou (ou que já
      * foi aberto) mostra tudo no primeiro quadro, sem esperar ida nenhuma à rede. */
     let mut fichas: std::collections::HashMap<u32, sources::GameInfo> = Default::default();
     let mut ultimo_foco = 0u32;
+    /* AS FICHAS DO DISCO VÃO PARA A MEMÓRIA na abertura, fora do laço: abrir um jogo já
+     * visto vira uma consulta, sem ler nem interpretar arquivo no quadro do clique. */
+    let fichas_do_disco = {
+        let (envia, recebe) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("vitrine-fichas".into()).spawn(move || {
+            let _ = envia.send(sources::fichas_guardadas());
+            wake::notify();
+        }).ok();
+        recebe
+    };
+    // Só no modo de teste: do jogo trocar na ficha até a informação e os ícones estarem na tela.
+    let mut cronometro_da_ficha: Option<(Instant, bool)> = None;
+    let mut quadro_do_clique = false;
+    let mut info_em = 0f64;
 
     let boot_device = since_process_start_ms();
     /* ---------------- estado ---------------- */
@@ -2333,6 +2363,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         ui.screen = layout::Screen::Detail;
         ui.download_sheet = open_sheet;
+        if open_achievements { ui.detail_tab = 1; }
         ui.download_via_debrid = open_sheet && simulate_debrid;
 
         /* COM JOGO DE VERDADE NA GRADE, A FICHA PEDE AS CONQUISTAS DE VERDADE.
@@ -2971,6 +3002,19 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         if steam_service.has_update(steam_version) { dirty = true; }
+        // As fichas que a busca ao fundo trouxe: o próximo clique nelas é instantâneo.
+        for info in sources.aquecidas() {
+            if info.appid == ui.detail_appid && ui.detail_info.is_none() {
+                ui.detail_info = Some(info.clone());
+                dirty = true;
+            }
+            fichas.insert(info.appid, info);
+        }
+        if let Ok(guardadas) = fichas_do_disco.try_recv() {
+            for info in guardadas {
+                fichas.entry(info.appid).or_insert(info);
+            }
+        }
         while let Ok(nome) = capas_refeitas.try_recv() {
             cover_array.trocar(nome);
             dirty = true;
@@ -3051,6 +3095,13 @@ unsafe fn run() -> windows::core::Result<()> {
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
         let mut pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        // O clique do teste: só depois de o catálogo chegar e o foco ter parado no jogo.
+        if let Some(ms) = clicar_depois {
+            if ultimo_foco > 0 && wall_at_first_frame.elapsed().as_millis() as u64 >= ms && ui.screen == layout::Screen::Library {
+                pending.accept = true;
+                clicar_depois = None;
+            }
+        }
         /* LIDO AQUI, antes dos caminhos que zeram `pending` (menu rápido, janela
          * por cima): um clique no site não pode se perder por causa deles. */
         if pending.link && !sample_library {
@@ -3334,6 +3385,12 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut token_submit,
             &mut folder_submit,
         );
+        // A ficha abriu pela grade: a capa sai voando de onde estava.
+        if input_screen == layout::Screen::Library && ui.screen == layout::Screen::Detail {
+            let view = ui.motion.scroll.get(ui.scroll);
+            ui.motion.voo_de = library_screen::tile_rect(width as f32, height as f32, visible.len(), ui.detail, view);
+            ui.motion.voo.restart();
+        }
 
         if ui.system.submit{
             ui.system.submit=false;
@@ -3994,6 +4051,20 @@ unsafe fn run() -> windows::core::Result<()> {
          * distinção faria "sua biblioteca" mentir. */
         if let Some(snapshot) = sources.poll(&mut sources_version).filter(|_|!sample_library) {
             icons_dirty = true;
+            /* OS ÍCONES DO JOGO EM FOCO JÁ VÃO PARA A PLACA: quando a ficha abrir, eles só
+             * são consultados, sem ler disco no quadro do clique. */
+            icon_array.arte_nova();
+            hero_array.arte_nova();
+            if ui.screen == layout::Screen::Library {
+                if let Some(info) = fichas.get(&ultimo_foco) {
+                    for (_, url) in info.achievements.iter().take(12) {
+                        icon_array.pedir(url);
+                    }
+                    if info.hero {
+                        hero_array.pedir(&sources::hero_key(info.appid));
+                    }
+                }
+            }
             ui.catalogue_status = snapshot.status.clone();
             ui.catalogue_working = snapshot.working;
             ui.sources_protected = snapshot.protected.len();
@@ -4337,6 +4408,19 @@ unsafe fn run() -> windows::core::Result<()> {
                 for r in (linha..linha + na_tela).map(Some).chain(fileiras).flatten() {
                     capas_perto.extend(visible.iter().skip(r * colunas).take(colunas).copied());
                 }
+                // As fichas destes vêm antes das do resto do catálogo (ver `sources::aquecer`).
+                let na_tela: Vec<u32> = capas_perto
+                    .iter()
+                    .map(|&i| i as usize)
+                    .filter(|&g| g < lib.len())
+                    .filter_map(|g| match lib.source[g] {
+                        library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map(|&n| catalogo[n as usize].appid),
+                        library::Source::Steam => Some(lib.title_id[g] as u32),
+                        _ => None,
+                    })
+                    .filter(|id| *id > 0 && !fichas.contains_key(id))
+                    .collect();
+                sources.perto(na_tela);
                 capas_perto.extend((0..lib.len() as u32).filter(|&i| lib.source[i as usize] != library::Source::Catalogue).take(CAPAS_FORA_DO_CATALOGO));
                 cover_array.novo_ciclo();
                 for i in 0..capas_perto.len() {
@@ -4393,34 +4477,6 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        /* RELER O DIRETÓRIO DOS ÍCONES SÓ QUANDO ALGO INDICA QUE MUDOU, que é
-         * a mesma regra das capas: uma ida ao disco por quadro para descobrir
-         * que nada mudou seria trabalho em repouso.
-         *
-         * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
-         * mudou porque um lote de arte terminou de comprimir. */
-        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty()) {
-            icon_array.grow_to(&device, icon_cache.len() as u32)?;
-            icon_array.scan(&icon_cache);
-            icons_dirty = false;
-        }
-
-        /* Os ícones das conquistas sobem pelo mesmo caminho, no mesmo teto de
-         * quatro por quadro. A fila deles só tem alguma coisa nos segundos
-         * seguintes a abrir uma ficha de jogo pela primeira vez. */
-        let _ = icon_array.flush(&cmd_list);
-        {
-            for row in ui.achievements.iter_mut() {
-                if row.icon < 0 && !row.icon_url.is_empty() {
-                    row.icon = icon_array.slice_of(&row.icon_url);
-                }
-            }
-
-            // A foto do perfil vive no mesmo vetor e e reapontada junto.
-            if ui.avatar < 0 && !ui.avatar_url.is_empty() {
-                ui.avatar = icon_array.slice_of(&ui.avatar_url);
-            }
-        }
 
         /* AS OPÇÕES DE DOWNLOAD DA FICHA, como no Hydra: ao abrir um jogo do
          * catálogo, a lista de todas as fontes que o têm. Só compara uma
@@ -4445,15 +4501,34 @@ unsafe fn run() -> windows::core::Result<()> {
             let appid = appid_de(ui.detail);
             if appid != ui.detail_appid {
                 ui.detail_appid = appid;
+                let desde = Instant::now();
                 // A já buscada entra neste mesmo quadro; a rede só confirma e traz a arte.
-                ui.detail_info = fichas.get(&appid).cloned();
+                // A guardada no disco também, no mesmo quadro: só um jogo nunca visto espera a rede.
+                ui.detail_info = fichas.get(&appid).cloned().or_else(|| sources::ficha_guardada(appid));
+                if let Some(info) = ui.detail_info.as_ref() {
+                    fichas.insert(appid, info.clone());
+                }
+                // Os ícones já no disco sobem neste mesmo quadro.
+                icons_dirty = true;
+                let catalogue_open = visible.get(ui.detail).is_some_and(|&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Catalogue);
+                /* As conquistas de um jogo do catálogo vêm da loja e são deste appid: as do
+                 * jogo anterior saem aqui, também quando a ficha troca sem clique. */
+                if catalogue_open {
+                    ui.achievements.clear();
+                }
                 if let Some(info) = ui.detail_info.clone() {
-                    let catalogue_open = visible.get(ui.detail).is_some_and(|&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Catalogue);
                     let urls = conquistas_da_loja(&mut ui, &info, catalogue_open);
                     if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
                 }
                 if appid > 0 {
                     sources.send(sources::Command::Details(appid));
+                }
+                if background_test && appid > 0 {
+                    if ui.detail_info.is_some() {
+                        info_em = desde.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    cronometro_da_ficha = Some((desde, ui.detail_info.is_some()));
+                    quadro_do_clique = true;
                 }
             }
         } else if ui.screen == layout::Screen::Library && ui.focus == layout::Focus::Grid {
@@ -4510,13 +4585,74 @@ unsafe fn run() -> windows::core::Result<()> {
          * neste mesmo quadro, pelo caminho das capas. */
         let hero_wanted = ui.detail_info.as_ref().filter(|i| i.hero && ui.screen == layout::Screen::Detail).map(|i| sources::hero_key(i.appid));
         if hero_wanted != hero_key_now {
-            hero_array.forget();
-            if let Some(key) = hero_wanted.as_deref() { hero_array.prioritize(&hero_cache, key); }
+            // Adiantada pelo foco, já está na placa; senão a thread de leitura traz.
+            if let Some(key) = hero_wanted.as_deref() { hero_array.pedir(key); }
             hero_key_now = hero_wanted;
         }
         let _ = hero_array.flush(&cmd_list);
         ui.detail_hero = hero_key_now.as_deref().is_some_and(|k| hero_array.slice_of(k) >= 0);
 
+        /* OS ÍCONES DEPOIS DE A FICHA SABER QUAL É O JOGO: antes deste ponto, os do jogo
+         * clicado só subiam no quadro seguinte. */
+        /* RELER O DIRETÓRIO DOS ÍCONES SÓ QUANDO ALGO INDICA QUE MUDOU, que é
+         * a mesma regra das capas: uma ida ao disco por quadro para descobrir
+         * que nada mudou seria trabalho em repouso.
+         *
+         * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
+         * mudou porque um lote de arte terminou de comprimir. */
+        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty()) {
+            // Só o que a tela mostra sobe, na ordem em que aparece.
+            for row in ui.achievements.iter_mut() {
+                if row.icon < 0 && !row.icon_url.is_empty() {
+                    row.icon = icon_array.pedir(&row.icon_url);
+                }
+            }
+            if ui.avatar < 0 && !ui.avatar_url.is_empty() {
+                ui.avatar = icon_array.pedir(&ui.avatar_url);
+            }
+            icons_dirty = false;
+        }
+
+        /* Os ícones das conquistas sobem pelo mesmo caminho, no mesmo teto de
+         * quatro por quadro. A fila deles só tem alguma coisa nos segundos
+         * seguintes a abrir uma ficha de jogo pela primeira vez. */
+        let icones_subiram = icon_array.flush(&cmd_list);
+        {
+            // Um ícone que saiu da placa leva junto quem apontava para a vaga dele.
+            if icones_subiram > 0 && !icon_array.tomadas().is_empty() {
+                for row in ui.achievements.iter_mut() {
+                    row.icon = icon_array.slice_of(&row.icon_url);
+                }
+                ui.avatar = icon_array.slice_of(&ui.avatar_url);
+            }
+            for row in ui.achievements.iter_mut() {
+                if row.icon < 0 && !row.icon_url.is_empty() {
+                    row.icon = icon_array.slice_of(&row.icon_url);
+                }
+            }
+
+            // A foto do perfil vive no mesmo vetor e e reapontada junto.
+            if ui.avatar < 0 && !ui.avatar_url.is_empty() {
+                ui.avatar = icon_array.slice_of(&ui.avatar_url);
+            }
+        }
+        if std::mem::take(&mut quadro_do_clique) {
+            if let Some((desde, _)) = cronometro_da_ficha.as_ref() {
+                let pronto = desde.elapsed().as_secs_f64() * 1000.0;
+                let icones = ui.achievements.iter().filter(|a| a.icon >= 0).count();
+                println!("ficha: informacao em {info_em:.4} ms | quadro do clique pronto em {pronto:.4} ms | {icones}/{} icones ja na placa | arte grande na placa: {}", ui.achievements.len(), ui.detail_hero);
+            }
+        }
+        if let Some((desde, info_vista)) = cronometro_da_ficha.as_mut() {
+            if !*info_vista && ui.detail_info.is_some() {
+                *info_vista = true;
+                println!("ficha: informacao em {:.3} ms", desde.elapsed().as_secs_f64() * 1000.0);
+            }
+            if *info_vista && !ui.achievements.is_empty() && ui.achievements.iter().all(|a| a.icon >= 0) {
+                println!("ficha: {} icones em {:.3} ms", ui.achievements.len(), desde.elapsed().as_secs_f64() * 1000.0);
+                cronometro_da_ficha = None;
+            }
+        }
         // O movimento le o estado que a entrada deste quadro acabou de mudar.
         ui.grid_columns = layout::grid_of(width as f32, height as f32, visible.len()).columns as usize;
         let motion_now = Instant::now();

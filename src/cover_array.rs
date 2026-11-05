@@ -47,6 +47,9 @@ use crate::covers;
 
 /// Fatias enviadas por quadro. Ver a nota no topo do arquivo.
 const UPLOADS_PER_FRAME: usize = 4;
+/// Ícones são 16 KB: dezesseis por quadro ainda é menos que uma capa, e as
+/// conquistas de uma ficha chegam todas no primeiro quadro.
+const ICONES_POR_QUADRO: usize = 16;
 /// Capacidade mínima. Reservar para menos que isto obrigaria a crescer logo na
 /// primeira sincronização de qualquer conta com jogos.
 const MIN_CAPACITY: u32 = 256;
@@ -69,6 +72,11 @@ pub const VAGAS_DE_CAPAS: u32 = 256;
 /// Capas lidas e ainda não copiadas para a placa: 3 MB de memória no pior caso. Cheio,
 /// o leitor espera, e é assim que uma rolagem longa não enche a RAM.
 const LIDAS_EM_ESPERA: usize = 8;
+
+/// Quantas sobem por quadro: ícones são pequenos e vão muitos de uma vez.
+fn por_quadro(item_bytes: usize) -> usize {
+    if item_bytes <= 64 * 1024 { ICONES_POR_QUADRO } else { UPLOADS_PER_FRAME }
+}
 
 /// A vaga de quem está há mais tempo sem aparecer. Quem apareceu neste ciclo não sai.
 fn vaga_mais_antiga(usado: &[u64], ciclo: u64) -> Option<usize> {
@@ -164,6 +172,9 @@ pub struct CoverArray {
     velhas: HashMap<String, i32>,
     /// A versão velha e a nova de cada capa que acabou de ser trocada.
     trocadas: Vec<(i32, i32)>,
+    /// Ícones e arte da ficha: cada lote é um ciclo, e cheio sai o mais antigo. As capas
+    /// da grade não: lá quem diz o que está em uso é a tela (`novo_ciclo`, `usar`).
+    rodizio: bool,
     /// Em que ciclo cada fatia apareceu pela última vez.
     usado: Vec<u64>,
     ciclo: u64,
@@ -190,6 +201,7 @@ impl CoverArray {
             covers::COVER_HEIGHT,
         )?;
         array.limite = VAGAS_DE_CAPAS;
+        array.rodizio = false;
         Ok(array)
     }
 
@@ -217,7 +229,7 @@ impl CoverArray {
         let item_bytes = (width * height) as usize;
 
         let upload =
-            crate::create_upload_buffer(device, (UPLOADS_PER_FRAME * item_bytes) as u64)?;
+            crate::create_upload_buffer(device, (por_quadro(item_bytes) * item_bytes) as u64)?;
         let mut mapped = std::ptr::null_mut();
         upload.Map(0, None, Some(&mut mapped))?;
 
@@ -239,6 +251,7 @@ impl CoverArray {
             ausentes: HashSet::new(),
             velhas: HashMap::new(),
             trocadas: Vec::new(),
+            rodizio: true,
             usado: Vec::new(),
             ciclo: 1,
             tomadas: Vec::new(),
@@ -469,16 +482,20 @@ impl CoverArray {
         let Some(texture) = self.texture.clone() else {
             return 0;
         };
-        if self.esperando == 0 && (self.queued.is_empty() || self.next_slice >= self.capacity) {
+        if self.esperando == 0 && self.queued.is_empty() {
             return 0;
         }
 
         let mut uploaded = 0usize;
-        let mut slices = Vec::with_capacity(UPLOADS_PER_FRAME);
+        let limite = por_quadro(self.item_bytes);
+        let mut slices = Vec::with_capacity(limite);
+        if self.rodizio {
+            self.ciclo += 1;
+        }
 
         // O que o leitor já trouxe: daqui para baixo não há disco.
         if let Some(leitor) = self.leitor.take() {
-            while uploaded < UPLOADS_PER_FRAME {
+            while uploaded < limite {
                 let Ok((stem, blocks)) = leitor.prontas.try_recv() else { break };
                 self.esperando = self.esperando.saturating_sub(1);
                 let Some(blocks) = blocks else {
@@ -506,12 +523,13 @@ impl CoverArray {
                 let _ = leitor.sobras.send(blocks);
             }
             self.leitor = Some(leitor);
-        } else {
-            // Ícones e arte de interface: pequenos, poucos e só na abertura da tela.
-            let cabem = UPLOADS_PER_FRAME
-                .min(self.queued.len())
-                .min((self.capacity - self.next_slice) as usize);
-            let batch: Vec<(String, PathBuf)> = self.queued.drain(..cabem).collect();
+        }
+        /* O que foi pedido direto (a notificação de conquista, a arte de interface): pelo
+         * caminho de sempre, lendo aqui. CHEIO, SAI O MAIS ANTIGO: antes o vetor parava
+         * de aceitar, e os ícones de todo jogo aberto depois disso nunca chegavam. */
+        if !self.queued.is_empty() && uploaded < limite {
+            let n = (limite - uploaded).min(self.queued.len());
+            let batch: Vec<(String, PathBuf)> = self.queued.drain(..n).collect();
             for (stem, path) in batch {
                 if self.resident.contains_key(&stem) {
                     continue;
@@ -519,14 +537,14 @@ impl CoverArray {
                 let Some(blocks) = covers::read_any(&path, self.item_bytes) else {
                     continue;
                 };
-                let slice = self.next_slice;
-                self.next_slice += 1;
+                let Some(slice) = self.vaga_para_capa() else { break };
                 std::ptr::copy_nonoverlapping(
                     blocks.as_ptr(),
                     self.upload_ptr.add(uploaded * self.item_bytes),
                     self.item_bytes,
                 );
                 self.resident.insert(stem, slice as i32);
+                self.usado[slice as usize] = self.ciclo;
                 slices.push((uploaded, slice));
                 uploaded += 1;
             }

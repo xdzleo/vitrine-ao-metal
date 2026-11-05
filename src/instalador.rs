@@ -969,11 +969,28 @@ const EXE_REDIST: [&str; 11] = ["vcredist", "vc_redist", "dotnetfx", "dxsetup", 
     "xnafx", "physx", "ue4prereqsetup", "uninstall"];
 const EXE_AUXILIAR: [&str; 10] = ["quicksfv.exe", "unitycrashhandler32.exe", "unitycrashhandler64.exe", "crashreportclient.exe",
     "crashpad_handler.exe", "unrealcefsubprocess.exe", "epicwebhelper.exe", "dotnet.exe", "javaw.exe", "java.exe"];
+/// Pastas que nunca têm o jogo: anti-cheat (o crack roda o jogo sem ele), os cracks
+/// alternativos que a FitGirl deixa ao lado (`NoDVD`) e as ferramentas do motor.
+const PASTAS_NAO_JOGO: [&str; 7] = ["easyanticheat", "battleye", "nodvd", "crack", "cracks", "thirdparty", "__installer"];
+/// Começos de nome de executável que não são o jogo.
+const EXE_NAO_JOGO: [&str; 9] = ["easyanticheat", "eac_", "battleye", "beservice", "be_service", "language selector",
+    "languageselector", "language changer", "start_protected_game"];
 
-/// O executável do jogo numa pasta instalada: o mais raso, e entre os mais
-/// rasos o maior — o jogo pesa mais que o lançador de configurações ao lado.
+/// O nome (em minúsculas) é de um executável que com certeza não é o jogo.
+pub fn nao_e_o_jogo(nome: &str) -> bool {
+    recusado(nome) || nome.starts_with("setup") || nome.starts_with("install")
+        || EXE_AUXILIAR.contains(&nome) || EXE_REDIST.iter().any(|r| nome.starts_with(r))
+        || EXE_NAO_JOGO.iter().any(|r| nome.starts_with(r))
+}
+
+/// O executável do jogo numa pasta instalada.
+///
+/// O DA UNREAL GANHA (`*-Win64-Shipping.exe`): é o jogo, e o lançador da raiz só o abre.
+/// Depois, o MAIOR: o jogo pesa mais que o lançador de configurações ao lado. A regra
+/// antiga era "o mais raso primeiro", e com ela o Dragon Ball FighterZ abria o
+/// instalador do EasyAntiCheat (0,8 MB, uma pasta abaixo) no lugar do jogo (178 MB, três).
 pub fn executavel(pasta: &Path) -> Option<PathBuf> {
-    let mut melhor: Option<(usize, u64, PathBuf)> = None;
+    let mut melhor: Option<(bool, u64, std::cmp::Reverse<usize>, PathBuf)> = None;
     let mut pilha = vec![(pasta.to_path_buf(), 0usize)];
     while let Some((dir, nivel)) = pilha.pop() {
         let Ok(entradas) = std::fs::read_dir(&dir) else { continue };
@@ -981,24 +998,23 @@ pub fn executavel(pasta: &Path) -> Option<PathBuf> {
             let p = entrada.path();
             let nome = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
             if p.is_dir() {
-                if nivel < 4 && !PASTAS_REDIST.contains(&nome.as_str()) {
+                if nivel < 4 && !PASTAS_REDIST.contains(&nome.as_str()) && !PASTAS_NAO_JOGO.contains(&nome.as_str()) {
                     pilha.push((p, nivel + 1));
                 }
                 continue;
             }
-            if !nome.ends_with(".exe") || recusado(&nome) || nome.starts_with("setup") || nome.starts_with("install")
-                || EXE_AUXILIAR.contains(&nome.as_str()) || EXE_REDIST.iter().any(|r| nome.starts_with(r))
-            {
+            if !nome.ends_with(".exe") || nao_e_o_jogo(&nome) {
                 continue;
             }
+            let unreal = nome.ends_with("-shipping.exe");
             let bytes = entrada.metadata().map(|m| m.len()).unwrap_or(0);
-            let melhor_que = |(n, b, _): &(usize, u64, PathBuf)| nivel < *n || (nivel == *n && bytes > *b);
-            if melhor.as_ref().is_none_or(melhor_que) {
-                melhor = Some((nivel, bytes, p));
+            let chave = (unreal, bytes, std::cmp::Reverse(nivel));
+            if melhor.as_ref().is_none_or(|(u, b, n, _)| chave > (*u, *b, *n)) {
+                melhor = Some((unreal, bytes, std::cmp::Reverse(nivel), p));
             }
         }
     }
-    melhor.map(|(_, _, p)| p)
+    melhor.map(|(_, _, _, p)| p)
 }
 
 /* ------------------------------------------------------------------ */
@@ -1036,6 +1052,33 @@ pub fn recusa_apagar(baixado: &Path, raiz: &Path, instalado: Option<&Path>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O Dragon Ball FighterZ da FitGirl, na forma: o jogo três pastas abaixo, o
+    /// instalador do anti-cheat uma abaixo e um crack alternativo em `NoDVD`.
+    #[test]
+    fn o_executavel_e_o_jogo_e_nao_o_anti_cheat() {
+        let dir = std::env::temp_dir().join(format!("vitrine-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let arquivo = |rel: &str, bytes: usize| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0u8; bytes]).unwrap();
+        };
+        arquivo("EasyAntiCheat/EasyAntiCheat_Setup.exe", 800);
+        arquivo("NoDVD/Steamworks Fix/RED/Binaries/Win64/RED-Win64-Shipping.exe", 9000);
+        arquivo("RED/Binaries/Win64/RED-Win64-Shipping.exe", 9000);
+        arquivo("Engine/Binaries/ThirdParty/Steamworks/Steamv141/Win64/Language Selector.exe", 20000);
+        arquivo("unins000.exe", 30000);
+        let exe = executavel(&dir).unwrap();
+        assert!(exe.ends_with("RED/Binaries/Win64/RED-Win64-Shipping.exe"), "{exe:?}");
+        assert!(!exe.to_string_lossy().contains("NoDVD"));
+        // Sem Unreal: o maior, mesmo mais fundo que um lançador pequeno na raiz.
+        let _ = std::fs::remove_dir_all(&dir);
+        arquivo("Launcher.exe", 500);
+        arquivo("bin/x64/Game.exe", 7000);
+        assert!(executavel(&dir).unwrap().ends_with("bin/x64/Game.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn partes_em_ordem_natural_sem_opcionais() {

@@ -103,7 +103,6 @@ impl Overlay {
         let animated = t<1.4 || t>=4.0;
         let mut upload = false;
         if active.icon < 0 && !active.earned.icon_url.is_empty() && Instant::now() >= active.next_icon {
-            icons.grow_to(&self.device, icons.resident_count() as u32 + 1)?;
             upload = icons.prioritize(cache, &active.earned.icon_url);
             active.icon = icons.slice_of(&active.earned.icon_url);
             active.next_icon = Instant::now()+Duration::from_millis(500);

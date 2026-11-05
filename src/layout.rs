@@ -1162,7 +1162,8 @@ fn detail(
         let pw = (ph * 2.0 / 3.0).round();
         let px = width - s(150.0) - pw;
         let py = s(112.0);
-        let fade = 1.0 - hero_p;
+        // Enquanto a capa voa da grade, quem desenha o pôster é ela (no fim da ficha).
+        let fade = if m.voo.running() { 0.0 } else { 1.0 - hero_p };
         let at = list.mark();
         list.glow(px + pw * 0.5, py + ph * 0.45, pw * 1.25, ph * 0.80, alpha(crate::motion::mix_color(from, to, 0.5), 0.55));
         list.glow(px + pw * 0.5, py + ph * 0.96, pw * 0.85, ph * 0.16, alpha(ink, 0.85));
@@ -1397,21 +1398,36 @@ fn detail(
             "Conquistas".to_string()
         },
     ];
-    let tab_y = panel_top;
-    let mut tx = left;
+    /* AS ABAS: uma lâmina de vidro com a lente da cor da loja deslizando entre elas,
+     * como as abas da biblioteca. O conteúdo troca deslizando para o lado da aba nova. */
+    let tab_y = panel_top - s(2.0);
+    let tab_h = s(50.0);
+    let glyph = s(20.0);
+    let pad = s(22.0);
+    let widths: Vec<f32> = tabs.iter().map(|l| pad * 2.0 + glyph + s(10.0) + bold.measure(l)).collect();
+    let inner = s(5.0);
+    let bar_w = widths.iter().sum::<f32>() + inner * 2.0;
+    crate::glass::panel(list, left, tab_y, bar_w, tab_h, tab_h * 0.5, scale);
+    let at_tab = m.detail_tab.get(ui.detail_tab as f32).clamp(0.0, (tabs.len() - 1) as f32);
+    let starts: Vec<f32> = widths.iter().scan(left + inner, |x, w| { let here = *x; *x += w; Some(here) }).collect();
+    let i0 = at_tab.floor() as usize;
+    let i1 = (i0 + 1).min(tabs.len() - 1);
+    let f = at_tab - i0 as f32;
+    let lens_x = crate::motion::mix(starts[i0], starts[i1], f);
+    let lens_w = crate::motion::mix(widths[i0], widths[i1], f);
+    let lens_h = tab_h - inner * 2.0;
+    crate::glass::lens(list, lens_x, tab_y + inner, lens_w, lens_h, lens_h * 0.5, 1.0, light, scale);
     for (n, label) in tabs.iter().enumerate() {
-        let active = ui.detail_tab == n;
-        list.text(bold, tx, tab_y, label, if active { white } else { soft });
-        if active {
-            list.rect(tx, tab_y + bold.line_height + s(8.0), bold.measure(label), s(3.0), light, s(1.5));
-        }
-        tx += bold.measure(label) + s(40.0);
+        let lit = (1.0 - (n as f32 - at_tab).abs()).clamp(0.0, 1.0);
+        let color = crate::motion::mix_color(soft, white, lit);
+        let gx = starts[n] + pad;
+        let mark = if n == 0 { crate::system_icons::APPS } else { crate::system_icons::CHECK };
+        crate::settings_screen::symbol(list, icons, mark, gx, tab_y + (tab_h - glyph) * 0.5, glyph, color);
+        list.text_centered_y(bold, gx + glyph + s(10.0), tab_y, tab_h, label, color);
     }
-    list.prompt(micro, ui, width - s(96.0) - s(150.0), tab_y + s(4.0), "[LB] [RB] Abas", faint);
-    let line_y = tab_y + bold.line_height + s(11.0);
-    list.rect(left, line_y, width - left * 2.0, 1.0, alpha(white, 0.10), 0.0);
+    list.prompt(micro, ui, width - s(96.0) - s(150.0), tab_y + (tab_h - micro.line_height) * 0.5, "[LB] [RB] Abas", faint);
 
-    let area_y = line_y + s(18.0);
+    let area_y = tab_y + tab_h + s(18.0);
     let area_h = height - area_y - s(28.0);
     let area_w = width - left * 2.0;
     let at_area = list.mark();
@@ -1419,7 +1435,8 @@ fn detail(
         0 => overview_cards(list, theme, atlas, fonts, library, game, ui, left, area_y, area_w, area_h, light, scale),
         _ => detail_achievements(list, theme, atlas, fonts, ui, installed, left, area_y, area_w, area_h, light, scale),
     }
-    list.shift_fade(at_area, 0.0, rise, info_p);
+    let aba_p = m.aba_in.ease(0.0, crate::motion::ABA_IN);
+    list.shift_fade(at_area, m.aba_dir * (1.0 - aba_p) * s(48.0), rise, info_p * aba_p);
 
     /* ---------------- menu de download ----------------
      * Abre por cima da ficha, que recua um pouco — a profundidade de um menu
@@ -1432,6 +1449,28 @@ fn detail(
     } else {
         0.0
     };
+    /* A CAPA VOANDO: sai do lugar dela na grade e pousa no pôster. Com a arte grande
+     * da loja já na tela, ela some no fim do voo em vez de pousar. */
+    if motion.voo.running() {
+        let p = motion.voo.ease(0.0, crate::motion::VOO);
+        let ph = height * 0.60;
+        let pw = (ph * 2.0 / 3.0).round();
+        let alvo = [width - s(150.0) - pw, s(112.0), pw, ph];
+        let de = motion.voo_de;
+        let r: [f32; 4] = std::array::from_fn(|k| crate::motion::mix(de[k], alvo[k], p));
+        let some = if ui.detail_hero { 1.0 - ((p - 0.6) / 0.4).clamp(0.0, 1.0) } else { 1.0 };
+        let at = list.mark();
+        list.glow(r[0] + r[2] * 0.5, r[1] + r[3] * 0.62, r[2] * 0.85, r[3] * 0.62, alpha(ink, 0.70));
+        if library.cover[game] >= 0 {
+            list.cover(r[0], r[1], r[2], r[3], library.cover[game] as u32, crate::motion::mix(s(14.0), s(20.0), p));
+        } else {
+            let (from, to) = cover_colors(library.title(game));
+            list.ramp(r[0], r[1], r[2], r[3], from, to, crate::motion::mix(s(14.0), s(20.0), p));
+        }
+        list.glass(r[0], r[1], r[2], r[3], crate::glass::INK_CLEAR, alpha(white, 0.28), s(1.3), crate::motion::mix(s(14.0), s(20.0), p));
+        list.shift_fade(at, 0.0, 0.0, some);
+    }
+
     if open > 0.0 && !installed {
         list.scale_from(page, width * 0.5, height * 0.5, 1.0 - 0.025 * open);
         download_sheet(list, atlas, fonts, library, game, ui, width, height, light, scale, open);
@@ -1992,11 +2031,12 @@ fn detail_achievements(
         list.text(atlas.font(fonts.sub), x, y + s(10.0), &line, crate::glass::SOFT);
         return;
     }
-    let columns = 3usize;
+    // Duas fileiras baixas cabem onde caberia uma alta: mostra o dobro sem rolar.
+    let columns = if w > s(1100.0) { 5usize } else { 3 };
     let gap = s(12.0);
-    let row_h = s(60.0);
+    let row_h = ((h - gap) * 0.5).clamp(s(50.0), s(64.0));
     let col_w = (w - gap * (columns - 1) as f32) / columns as f32;
-    let rows = ((h + gap) / (row_h + gap)).floor().max(1.0) as usize;
+    let rows = ((h + gap) / (row_h + gap) + 0.01).floor().max(1.0) as usize;
     let total_rows = ui.achievements.len().div_ceil(columns);
     let first_row = ui.achievement_row.min(total_rows.saturating_sub(rows));
     for (index, a) in ui.achievements.iter().enumerate().skip(first_row * columns).take(rows * columns) {
@@ -2004,8 +2044,15 @@ fn detail_achievements(
         let ax = x + (local % columns) as f32 * (col_w + gap);
         let ay = y + (local / columns) as f32 * (row_h + gap);
         let lit = a.unlocked || !installed;
-        list.rect(ax, ay, col_w, row_h, alpha(if a.unlocked { light } else { crate::glass::WHITE }, if a.unlocked { 0.12 } else { 0.045 }), s(12.0));
-        let badge = s(40.0);
+        let rim = alpha(crate::glass::WHITE, if a.unlocked { 0.30 } else { 0.14 });
+        list.glass(ax, ay, col_w, row_h, alpha(if a.unlocked { light } else { crate::glass::WHITE }, if a.unlocked { 0.14 } else { 0.04 }), rim, s(1.1), s(14.0));
+        if a.unlocked {
+            list.rect(ax + s(1.5), ay + s(14.0), s(3.0), row_h - s(28.0), light, s(1.5));
+            let mark = s(18.0);
+            crate::settings_screen::symbol(list, atlas.font(fonts.system_icons), crate::system_icons::CHECK,
+                ax + col_w - mark - s(14.0), ay + (row_h - mark) * 0.5, mark, light);
+        }
+        let badge = (row_h - s(12.0)).min(s(44.0));
         let bx = ax + s(10.0);
         let by = ay + (row_h - badge) * 0.5;
         if a.icon >= 0 {
@@ -2025,10 +2072,11 @@ fn detail_achievements(
             (a.name.clone(), if a.unlocked && !a.unlocked_on.is_empty() { format!("Obtida em {}", a.unlocked_on) } else { a.description.clone() })
         };
         let tx = bx + badge + s(12.0);
-        let tw = col_w - (tx - ax) - s(12.0);
-        list.text(name_font, tx, ay + s(8.0), &name_font.elide(&name, tw), if lit { crate::glass::WHITE } else { crate::glass::SOFT });
+        let tw = col_w - (tx - ax) - if a.unlocked { s(44.0) } else { s(12.0) };
+        let ty = ay + ((row_h - name_font.line_height - if line.is_empty() { 0.0 } else { micro.line_height + s(2.0) }) * 0.5).max(0.0);
+        list.text(name_font, tx, ty, &name_font.elide(&name, tw), if lit { crate::glass::WHITE } else { crate::glass::SOFT });
         if !line.is_empty() {
-            list.text(micro, tx, ay + s(8.0) + name_font.line_height + s(2.0), &micro.elide(&line, tw), crate::glass::FAINT);
+            list.text(micro, tx, ty + name_font.line_height + s(2.0), &micro.elide(&line, tw), crate::glass::FAINT);
         }
     }
 }

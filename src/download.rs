@@ -2682,7 +2682,7 @@ fn escrever_marcador(job: &Job) -> Pronto {
 /// oferecido: um instalador numa pasta pela metade é o defeito clássico.
 pub fn varrer_pasta(pasta: &Path) -> (String, String) {
     let mut instalador = None;
-    let mut jogavel = None;
+    let mut jogavel: Option<(u64, PathBuf)> = None;
     let mut tem_arquivo = false;
 
     if let Ok(entradas) = std::fs::read_dir(pasta) {
@@ -2704,8 +2704,12 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
                 instalador = Some(caminho.clone());
                 continue;
             }
-            if ext == "exe" && !nome.starts_with("unins") && !nome.contains("redist") {
-                jogavel = Some(caminho.clone());
+            // O maior dos que podem ser o jogo, e não o último que a pasta listou.
+            if ext == "exe" && !nome.contains("redist") && !crate::instalador::nao_e_o_jogo(&nome) {
+                let bytes = entrada.metadata().map(|m| m.len()).unwrap_or(0);
+                if jogavel.as_ref().is_none_or(|(b, _)| bytes > *b) {
+                    jogavel = Some((bytes, caminho.clone()));
+                }
             }
         }
     }
@@ -2719,7 +2723,7 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
         }
     }
     let abaixo = (!tem_arquivo).then(|| crate::instalador::executavel(pasta)).flatten();
-    if let Some(exe) = jogavel.or(abaixo) {
+    if let Some(exe) = jogavel.map(|(_, p)| p).or(abaixo) {
         return (exe.to_string_lossy().to_string(), "jogavel".into());
     }
     if let Some(setup) = instalador {

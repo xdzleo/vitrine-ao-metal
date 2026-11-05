@@ -16,7 +16,7 @@
 //! navega (seguem o foco) e param exatamente quando o foco para.
 
 use crate::layout::QuadList;
-use crate::motion::{mix, mix_color};
+use crate::motion::mix_color;
 use crate::theme::{alpha, rgb, Color};
 
 pub const INK: Color = [0.027, 0.035, 0.059, 1.0];

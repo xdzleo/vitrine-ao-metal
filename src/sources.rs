@@ -651,6 +651,10 @@ pub struct Service {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     shared: std::sync::Arc<Shared>,
     details: tokio::sync::mpsc::UnboundedSender<Ficha>,
+    /// Os jogos que estão na tela, para a busca ao fundo começar por eles.
+    perto: std::sync::mpsc::Sender<Vec<u32>>,
+    /// As fichas que a busca ao fundo acabou de trazer.
+    aquecidas: std::sync::mpsc::Receiver<GameInfo>,
 }
 
 impl Service {
@@ -860,6 +864,11 @@ impl Service {
             runtime.block_on(async move {
                 let catalogue = Catalogue::open();
                 let mut adiado: Option<Ficha> = None;
+                /* A REDE NÃO SEGURA A FILA: cada ficha busca à parte, e a do jogo
+                 * anterior é cancelada quando outro é pedido. Antes o jogo clicado
+                 * esperava o download inteiro (texto, cada ícone e a arte) do jogo por
+                 * onde o foco tinha passado. */
+                let mut em_curso: Option<tokio::task::JoinHandle<()>> = None;
                 loop {
                     let first = match adiado.take() {
                         Some(f) => f,
@@ -884,15 +893,23 @@ impl Service {
                      * receberia um pedido por capa e começaria a recusar. Parado um
                      * instante, a ficha é buscada e já está pronta quando abre. */
                     if so_foco && icons.is_empty() {
-                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                         if let Ok(outro) = asked.try_recv() {
                             adiado = Some(outro);
                             continue;
                         }
                     }
+                    if appid.is_some() {
+                        if let Some(antes) = em_curso.take() {
+                            antes.abort();
+                        }
+                    }
+                    let catalogue = Catalogue { root: catalogue.root().to_path_buf() };
+                    let worker = worker.clone();
+                    let tarefa = tokio::spawn(async move {
                     // Primeiro o texto (rápido), depois os ícones, por último
                     // a arte (mais pesada).
-                    let mut info = match appid {
+                    let info = match appid {
                         Some(id) => game_info(&catalogue, id).await,
                         None => None,
                     };
@@ -900,26 +917,40 @@ impl Service {
                         let shown = info.clone();
                         worker.publish(move |s| s.details = shown);
                     }
+                    /* O FOCO TAMBÉM ADIANTA OS ÍCONES: os primeiros já estão no disco quando a
+                     * ficha abre, e sobem para a placa no mesmo quadro. */
+                    if so_foco {
+                        if let Some(i) = info.as_ref() {
+                            icons.extend(i.achievements.iter().take(12).map(|(_, url)| url.clone()));
+                        }
+                    }
                     if !icons.is_empty() {
                         fetch_named_icons(&worker, &icons).await;
                     }
                     /* A ARTE NÃO SEGURA A FILA: ela baixa à parte, e o próximo jogo pedido
                      * não espera o download da arte do anterior. */
                     if let (Some(id), Some(mut i)) = (appid, info) {
-                        let pasta = catalogue.root().to_path_buf();
-                        let worker = worker.clone();
-                        tokio::spawn(async move {
-                            if ensure_hero(&pasta, id).await {
-                                i.hero = true;
-                                worker.publish(move |s| s.details = Some(i));
-                            }
-                        });
+                        if ensure_hero(catalogue.root(), id).await {
+                            i.hero = true;
+                            worker.publish(move |s| s.details = Some(i));
+                        }
+                    }
+                    });
+                    if appid.is_some() {
+                        em_curso = Some(tarefa);
                     }
                 }
             });
         });
 
-        Self { commands, shared, details }
+        let (perto, perto_rx) = std::sync::mpsc::channel::<Vec<u32>>();
+        let (pronta, aquecidas) = std::sync::mpsc::channel::<GameInfo>();
+        let todos = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("vitrine-aquecer".into())
+            .spawn(move || aquecer(todos, perto_rx, pronta));
+
+        Self { commands, shared, details, perto, aquecidas }
     }
 
     pub fn send(&self, command: Command) {
@@ -938,6 +969,18 @@ impl Service {
                 let _ = self.commands.send(command);
             }
         }
+    }
+
+    /// Estes jogos estão na tela: as fichas deles vêm antes do resto do catálogo.
+    pub fn perto(&self, appids: Vec<u32>) {
+        if !appids.is_empty() {
+            let _ = self.perto.send(appids);
+        }
+    }
+
+    /// As fichas que a busca ao fundo trouxe desde a última vez.
+    pub fn aquecidas(&self) -> impl Iterator<Item = GameInfo> + '_ {
+        self.aquecidas.try_iter()
     }
 
     pub fn poll(&self, seen: &mut u64) -> Option<Snapshot> {
@@ -1942,6 +1985,8 @@ fn best_link_wins_over_first_link() {
 #[derive(Clone, Debug, Default, serde::Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GameInfo {
+    /// Veio do lote (sem conquistas nem Metacritic): a busca de um em um completa.
+    pub parcial: bool,
     pub appid: u32,
     pub name: String,
     pub description: String,
@@ -2097,6 +2142,307 @@ fn decode_entities(text: &str) -> String {
 
 /// Detalhes de um jogo: o disco primeiro (uma semana), a loja depois. Falha
 /// de rede devolve o que houver no disco, mesmo velho.
+/// Todas as fichas guardadas no disco, para a memória (ver `fichas` no laço).
+pub fn fichas_guardadas() -> Vec<GameInfo> {
+    let Some(raiz) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join("Vitrine")) else {
+        return Vec::new();
+    };
+    let artes = hero_cache(&raiz);
+    std::fs::read_dir(raiz.join("detalhes-v2"))
+        .map(|e| e.flatten().filter_map(|e| std::fs::read(e.path()).ok()).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|b| serde_json::from_slice::<GameInfo>(b).ok())
+        .map(|mut i| {
+            i.hero = artes.get_exists(&hero_key(i.appid));
+            i
+        })
+        .collect()
+}
+
+/// A ficha guardada no disco, sem rede e sem fila: é o que a tela lê no quadro do
+/// clique. Dois kilobytes de JSON, dezenas de microssegundos.
+pub fn ficha_guardada(appid: u32) -> Option<GameInfo> {
+    if appid == 0 {
+        return None;
+    }
+    let raiz = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?.join("Vitrine");
+    let bytes = std::fs::read(raiz.join("detalhes-v2").join(format!("{appid}.json"))).ok()?;
+    let mut info: GameInfo = serde_json::from_slice(&bytes).ok()?;
+    info.hero = hero_cache(&raiz).get_exists(&hero_key(appid));
+    Some(info)
+}
+
+/// O que a loja respondeu sobre um jogo.
+enum Baixada {
+    Ficha(GameInfo),
+    /// A loja não tem a página (tirado de venda, ou appid de pacote).
+    NaoExiste,
+    /// Rede caída ou a loja recusou (429): tentar de novo mais tarde.
+    Falhou,
+}
+
+async fn baixar_ficha(client: &reqwest::Client, appid: u32) -> Baixada {
+    let Ok(r) = client
+        .get(format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=brazilian&cc=BR"))
+        .send()
+        .await
+    else {
+        return Baixada::Falhou;
+    };
+    if !r.status().is_success() {
+        return Baixada::Falhou;
+    }
+    let Ok(details) = r.bytes().await else { return Baixada::Falhou };
+    let reviews = async {
+        let r = client
+            .get(format!("https://store.steampowered.com/appreviews/{appid}?json=1&language=all&purchase_type=all&num_per_page=0"))
+            .send()
+            .await
+            .ok()?;
+        r.bytes().await.ok()
+    }
+    .await;
+    match parse_game_info(appid, &details, reviews.as_deref()) {
+        Some(info) => Baixada::Ficha(info),
+        None => Baixada::NaoExiste,
+    }
+}
+
+/// Os nomes das tags da loja, em português (`IStoreService/GetTagList`). Uma vez por
+/// sessão: são os gêneros das fichas em lote.
+async fn nomes_das_tags(client: &reqwest::Client) -> std::collections::HashMap<u64, String> {
+    let resposta = async {
+        let r = client
+            .get("https://api.steampowered.com/IStoreService/GetTagList/v1/?language=brazilian")
+            .send()
+            .await
+            .ok()?;
+        r.bytes().await.ok()
+    }
+    .await;
+    let raiz: serde_json::Value = resposta.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    raiz["response"]["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((t["tagid"].as_u64()?, t["name"].as_str()?.trim().to_string())))
+        .collect()
+}
+
+/// "1/out./2020", como a loja escreve, a partir do instante Unix.
+fn data_da_loja(segundos: i64) -> (String, String) {
+    // Dias desde 1970 para ano, mês e dia (algoritmo de Howard Hinnant).
+    let z = segundos.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dia = doy - (153 * mp + 2) / 5 + 1;
+    let mes = if mp < 10 { mp + 3 } else { mp - 9 };
+    let ano = yoe + era * 400 + if mes <= 2 { 1 } else { 0 };
+    const MESES: [&str; 12] = ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."];
+    (format!("{dia}/{}/{ano}", MESES[(mes - 1) as usize]), ano.to_string())
+}
+
+/// As fichas de muitos jogos num pedido só (`IStoreBrowseService/GetItems`, até 150 por
+/// vez, em português). Sem conquistas nem Metacritic, que só a página de cada jogo traz.
+async fn fichas_em_lote(
+    client: &reqwest::Client,
+    appids: &[u32],
+    tags: &std::collections::HashMap<u64, String>,
+) -> Option<Vec<GameInfo>> {
+    let lista: Vec<_> = appids.iter().map(|id| serde_json::json!({ "appid": id })).collect();
+    let pedido = serde_json::json!({
+        "ids": lista,
+        "context": { "language": "brazilian", "country_code": "BR" },
+        "data_request": { "include_basic_info": true, "include_release": true, "include_reviews": true, "include_tag_count": 3 }
+    })
+    .to_string();
+    let r = client
+        .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+        .query(&[("input_json", pedido)])
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let raiz: serde_json::Value = serde_json::from_slice(&r.bytes().await.ok()?).ok()?;
+    Some(fichas_do_lote(&raiz, tags))
+}
+
+fn fichas_do_lote(raiz: &serde_json::Value, tags: &std::collections::HashMap<u64, String>) -> Vec<GameInfo> {
+    let nomes = |v: &serde_json::Value| {
+        v.as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()).collect::<Vec<_>>().join(", ")
+    };
+    let mut saida = Vec::new();
+    for item in raiz["response"]["store_items"].as_array().into_iter().flatten() {
+        let Some(appid) = item["appid"].as_u64() else { continue };
+        if item["success"].as_u64() != Some(1) {
+            continue;
+        }
+        let basico = &item["basic_info"];
+        let (release, year) = item["release"]["steam_release_date"].as_i64().map(data_da_loja).unwrap_or_default();
+        let resumo = &item["reviews"]["summary_filtered"];
+        let controles: Vec<u64> = item["categories"]["controller_categoryids"].as_array().into_iter().flatten().filter_map(|c| c.as_u64()).collect();
+        let genres = item["tagids"].as_array().into_iter().flatten().filter_map(|t| tags.get(&t.as_u64()?)).take(3).cloned().collect::<Vec<_>>().join(" · ");
+        saida.push(GameInfo {
+            parcial: true,
+            appid: appid as u32,
+            name: item["name"].as_str().unwrap_or_default().to_string(),
+            description: decode_entities(basico["short_description"].as_str().unwrap_or_default()),
+            developers: nomes(&basico["developers"]),
+            publishers: nomes(&basico["publishers"]),
+            release,
+            year,
+            genres,
+            reviews: resumo["review_score"].as_u64().filter(|s| *s > 0).map(review_label).unwrap_or_default().to_string(),
+            reviews_pct: resumo["percent_positive"].as_u64().unwrap_or(0) as u8,
+            reviews_total: resumo["review_count"].as_u64().unwrap_or(0) as u32,
+            controller: if controles.contains(&28) { 2 } else if controles.contains(&18) { 1 } else { 0 },
+            ..Default::default()
+        });
+    }
+    saida
+}
+
+/// A BUSCA AO FUNDO: a ficha de todo jogo do catálogo vai para o disco antes de alguém
+/// abrir, para abrir ser só uma consulta. Primeiro os jogos que estão na tela (e os
+/// ícones das conquistas deles), depois o resto. Um jogo a cada 1,2 s, porque a loja
+/// da Steam passa a recusar quem pede rápido demais; recusou, espera cinco minutos.
+/// O que a loja não tem fica anotado e não é pedido de novo.
+fn aquecer(
+    shared: std::sync::Arc<Shared>,
+    perto: std::sync::mpsc::Receiver<Vec<u32>>,
+    prontas: std::sync::mpsc::Sender<GameInfo>,
+) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    // Os ícones passam pelo WIC, que exige COM nesta thread.
+    crate::covers::init_com();
+    runtime.block_on(async move {
+        let pasta = Catalogue::open().root().join("detalhes-v2");
+        let _ = std::fs::create_dir_all(&pasta);
+        let anotados = pasta.join("sem-ficha.txt");
+        let mut sem_ficha: std::collections::HashSet<u32> = std::fs::read_to_string(&anotados)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
+            .build()
+        else {
+            return;
+        };
+        let mut fila: std::collections::VecDeque<(u32, bool)> = Default::default();
+        let mut feitos: std::collections::HashSet<u32> = Default::default();
+        let mut falhas = 0u32;
+        let mut tags: std::collections::HashMap<u64, String> = Default::default();
+        let mut no_lote: std::collections::HashSet<u32> = Default::default();
+        loop {
+            /* PRIMEIRO, TODO JOGO DO CATÁLOGO GANHA FICHA, EM LOTE: 150 por pedido, o
+             * catálogo inteiro em menos de um minuto. Jogo novo (de uma fonte nova) entra
+             * no próximo lote. A busca de um em um, abaixo, só completa. */
+            let titulos = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.clone();
+            let faltam: Vec<u32> = titulos
+                .iter()
+                .map(|e| e.appid)
+                .filter(|id| *id > 0 && !no_lote.contains(id) && !sem_ficha.contains(id))
+                .filter(|id| !pasta.join(format!("{id}.json")).exists())
+                .collect();
+            if !faltam.is_empty() {
+                if tags.is_empty() {
+                    tags = nomes_das_tags(&client).await;
+                }
+                for lote in faltam.chunks(150) {
+                    match fichas_em_lote(&client, lote, &tags).await {
+                        Some(fichas) => {
+                            for info in fichas {
+                                let _ = std::fs::write(pasta.join(format!("{}.json", info.appid)), serde_json::to_vec(&info).unwrap_or_default());
+                                let _ = prontas.send(info);
+                            }
+                            crate::wake::notify();
+                            no_lote.extend(lote.iter().copied());
+                        }
+                        None => {
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                continue;
+            }
+            // A tela manda: o que está nela passa na frente.
+            for lista in perto.try_iter() {
+                for id in lista.into_iter().rev() {
+                    fila.push_front((id, true));
+                }
+            }
+            fila.truncate(20_000);
+            if fila.is_empty() {
+                let titulos = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.clone();
+                fila.extend(titulos.iter().map(|e| e.appid).filter(|id| *id > 0 && !feitos.contains(id)).map(|id| (id, false)));
+                if fila.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
+                }
+            }
+            let Some((id, urgente)) = fila.pop_front() else { continue };
+            if sem_ficha.contains(&id) || (!urgente && feitos.contains(&id)) {
+                continue;
+            }
+            let arquivo = pasta.join(format!("{id}.json"));
+            let guardada: Option<GameInfo> = std::fs::read(&arquivo).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|g| !g.parcial);
+            let info = match guardada {
+                Some(info) => info,
+                None => {
+                    let resposta = baixar_ficha(&client, id).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    match resposta {
+                        Baixada::Ficha(info) => {
+                            falhas = 0;
+                            let _ = std::fs::write(&arquivo, serde_json::to_vec(&info).unwrap_or_default());
+                            let _ = prontas.send(info.clone());
+                            crate::wake::notify();
+                            info
+                        }
+                        Baixada::NaoExiste => {
+                            sem_ficha.insert(id);
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&anotados) {
+                                let _ = writeln!(f, "{id}");
+                            }
+                            continue;
+                        }
+                        Baixada::Falhou => {
+                            falhas += 1;
+                            fila.push_back((id, false));
+                            if falhas >= 3 {
+                                falhas = 0;
+                                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+            feitos.insert(id);
+            // Os ícones das conquistas só para quem está na tela: 16 KB cada, e o disco
+            // não precisa guardar os de seis mil jogos.
+            if urgente {
+                let icones: Vec<String> = info.achievements.iter().take(10).map(|(_, url)| url.clone()).collect();
+                if !icones.is_empty() {
+                    fetch_named_icons(&shared, &icones).await;
+                }
+            }
+        }
+    });
+}
+
 async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
     if appid == 0 {
         return None;
@@ -2112,7 +2458,7 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age.as_secs() < 7 * 24 * 3600);
-    if fresh && cached.is_some() {
+    if fresh && cached.as_ref().is_some_and(|c| !c.parcial) {
         return cached;
     }
     let client = reqwest::Client::builder()
@@ -2120,32 +2466,39 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
         .build()
         .ok()?;
-    let details = async {
-        let r = client
-            .get(format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=brazilian&cc=BR"))
-            .send()
-            .await
-            .ok()?;
-        r.status().is_success().then_some(())?;
-        r.bytes().await.ok()
-    }
-    .await;
-    let reviews = async {
-        let r = client
-            .get(format!("https://store.steampowered.com/appreviews/{appid}?json=1&language=all&purchase_type=all&num_per_page=0"))
-            .send()
-            .await
-            .ok()?;
-        r.bytes().await.ok()
-    }
-    .await;
-    match details.as_deref().and_then(|d| parse_game_info(appid, d, reviews.as_deref())) {
-        Some(info) => {
+    match baixar_ficha(&client, appid).await {
+        Baixada::Ficha(info) => {
             let _ = std::fs::write(&path, serde_json::to_vec(&info).unwrap_or_default());
             Some(info)
         }
-        None => cached,
+        Baixada::NaoExiste | Baixada::Falhou => cached,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_ficha_do_lote_sai_em_portugues() {
+    let raiz: serde_json::Value = serde_json::from_str(r#"{"response":{"store_items":[
+        {"appid":739650,"success":1,"name":"Drake Hollow","tagids":[1695,1662,21,3810],
+         "categories":{"controller_categoryids":[28]},
+         "reviews":{"summary_filtered":{"review_count":1162,"percent_positive":77,"review_score":6}},
+         "basic_info":{"short_description":"Forme equipes &amp; amigos","publishers":[{"name":"CD PROJEKT RED"}],"developers":[{"name":"The Molasses Flood"}]},
+         "release":{"steam_release_date":1601571420}},
+        {"appid":1,"success":2}]}}"#).unwrap();
+    let tags = [(1695, "Mundo Aberto"), (1662, "Sobrevivência"), (21, "Aventura")].map(|(k, v)| (k, v.to_string())).into_iter().collect();
+    let f = fichas_do_lote(&raiz, &tags);
+    assert_eq!(f.len(), 1, "o que a loja não tem não vira ficha");
+    let i = &f[0];
+    assert!(i.parcial);
+    assert_eq!(i.release, "1/out./2020");
+    assert_eq!(i.year, "2020");
+    assert_eq!(i.genres, "Mundo Aberto · Sobrevivência · Aventura");
+    assert_eq!(i.developers, "The Molasses Flood");
+    assert_eq!(i.controller, 2);
+    assert_eq!((i.reviews_pct, i.reviews_total), (77, 1162));
+    assert_eq!(i.description, "Forme equipes & amigos");
+    assert_eq!(data_da_loja(0).0, "1/jan./1970");
+    assert_eq!(data_da_loja(951_782_400).0, "29/fev./2000");
 }
 
 #[cfg(test)]

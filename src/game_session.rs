@@ -14,6 +14,21 @@ pub enum Command { Launch(Game), Resume, ProcessExited, Shutdown, Close, Capture
 #[derive(Debug)]
 pub enum Event { ResumeTarget(crate::bridge_model::Target,u64), Launcher(crate::bridge_model::Target), TimedOut(String), Preparing(String,u8), Notice(String), Capture(crate::bridge_model::Target,crate::game_capture::Kind), Metrics(Metrics), Started(Game), Recovered(Game), History(std::collections::BTreeMap<String,crate::session_store::Played>), Ended, Error(String) }
 static FOCUS_EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+/// O que a tela diz quando o jogo morre logo ao abrir.
+fn fechou_ao_abrir(nome: &str, code: u32) -> String {
+    let nome = if nome.is_empty() { "O jogo" } else { nome };
+    format!("{nome} fechou ao abrir (código 0x{code:08X}). Os arquivos podem estar incompletos, \
+        ou o jogo não roda nesta versão do Windows.")
+}
+
+#[cfg(test)]
+#[test]
+fn a_mensagem_de_queda_diz_o_jogo_e_o_codigo() {
+    let m = fechou_ao_abrir("DRAGON BALL FighterZ", 0x05B2_1F34);
+    assert!(m.starts_with("DRAGON BALL FighterZ fechou ao abrir (código 0x05B21F34)"), "{m}");
+    assert!(fechou_ao_abrir("", 1).starts_with("O jogo fechou"));
+}
+
 fn next_focus()->u64 {FOCUS_EPOCH.fetch_add(1,std::sync::atomic::Ordering::AcqRel)+1}
 pub fn current_focus(ticket:u64)->bool {FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)==ticket}
 pub struct Service { tx: mpsc::Sender<(u64,Command)>, rx: mpsc::Receiver<Event> }
@@ -120,7 +135,17 @@ impl Service {
                     } else if !s.started && !s.processes.is_empty() && !s.alive() && s.last_alive.elapsed()>Duration::from_secs(3) {
                         // Closing a launcher before Play is cancellation, not a
                         // ten-minute wait and not a recorded gameplay session.
-                        active=None;let _=events.send(Event::Ended);
+                        /* SÓ QUE UM JOGO QUE MORRE AO ABRIR NÃO É LANÇADOR FECHADO: com
+                         * código de erro e em poucos segundos, a tela diz isso, em vez
+                         * de "o launcher foi fechado" e de nada ter acontecido. */
+                        let caiu = s.processes.first().and_then(Process::exit_code)
+                            .filter(|&code| code != 0 && s.opened.elapsed() < Duration::from_secs(20));
+                        let nome = s.game.name.clone();
+                        active=None;
+                        match caiu {
+                            Some(code) => { let _=events.send(Event::Error(fechou_ao_abrir(&nome, code))); }
+                            None => { let _=events.send(Event::Ended); }
+                        }
                     } else if !s.started && s.opened.elapsed()>=s.deadline() {
                         // Re-check immediately before closing only the processes
                         // owned by this attempt. Shared Steam/EA clients are not
@@ -176,6 +201,13 @@ impl Process {
         Self {handle,pid,exe,was_game:false,exit_watch:None}
     }
     fn alive(&self) -> bool { unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT } }
+    /// O código com que o processo saiu, se já saiu.
+    fn exit_code(&self) -> Option<u32> {
+        if self.alive() { return None; }
+        let mut code = 0u32;
+        unsafe { windows::Win32::System::Threading::GetExitCodeProcess(self.handle, &mut code).ok()?; }
+        Some(code)
+    }
     fn path(&self) -> Option<&Path> {self.exe.as_deref()}
     fn terminate(&self) -> Result<(), String> {
         if !self.alive() { return Ok(()); }

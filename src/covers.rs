@@ -653,6 +653,11 @@ impl Cache {
         self.root.join(format!("{}.bc7g", Self::file_name(key)))
     }
 
+    /// A arte desta chave está no disco? Sem ler os bytes.
+    pub fn get_exists(&self, key: &str) -> bool {
+        self.path_for_packed(key).exists() || self.path_for(key).exists()
+    }
+
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let packed = self.path_for_packed(key);
         if packed.exists() {

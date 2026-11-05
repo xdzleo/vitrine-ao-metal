@@ -377,6 +377,18 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
                 _ => {}
             }
         }
+        /* ALVO QUE NÃO É O JOGO, gravado por uma versão com a regra antiga (o
+         * instalador do anti-cheat, por exemplo): escolhe de novo e corrige o
+         * marcador, para o jogo abrir sem reinstalar. */
+        let nome_do_alvo = std::path::Path::new(&alvo).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if texto.contains("estado=jogavel") && crate::instalador::nao_e_o_jogo(&nome_do_alvo) {
+            if let Some(certo) = crate::instalador::executavel(&dir) {
+                let certo = certo.to_string_lossy().to_string();
+                let novo = texto.replace(&format!("alvo={alvo}"), &format!("alvo={certo}"));
+                let _ = std::fs::write(dir.join("vitrine.jogo"), novo);
+                alvo = certo;
+            }
+        }
         /* Marcador sem nome ou sem alvo é marcador estragado, e ele descarta
          * SÓ ESTA pasta. Erro nunca derruba a abertura. */
         if nome.is_empty() || !is_local_target(&alvo) {

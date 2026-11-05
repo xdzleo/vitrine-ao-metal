@@ -107,6 +107,20 @@ pub fn grid(width: f32, height: f32, count: usize) -> Grid {
     }
 }
 
+/// Onde a capa `index` está na tela, com a rolagem `view`, já do tamanho que o foco
+/// dá a ela: é de onde ela sai voando quando a ficha abre.
+pub fn tile_rect(width: f32, height: f32, count: usize, index: usize, view: f32) -> [f32; 4] {
+    let s = frame(width, height).s;
+    let g = grid(width, height, count);
+    let columns = g.columns.max(1) as usize;
+    let (col, row) = ((index % columns) as f32, (index / columns) as f32);
+    let w = g.cell_w - PAD_X * 2.0 * s;
+    let h = (w * 1.5).round();
+    let (x, y) = (g.x + col * g.cell_w + PAD_X * s, g.y + row * g.cell_h - view + PAD_Y * s);
+    let k = 1.0 + LIFT;
+    [x + w * 0.5 * (1.0 - k), y + h * 0.5 * (1.0 - k), w * k, h * k]
+}
+
 /// A largura de uma capa, para escolher o tamanho do título da capa provisória
 /// antes de o atlas existir.
 pub fn cover_width(width: f32, height: f32) -> f32 {
