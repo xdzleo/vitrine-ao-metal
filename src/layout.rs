@@ -548,6 +548,8 @@ pub enum Screen {
     /// A fila de downloads. ABA, como as configurações: o cabeçalho fica,
     /// porque é ele que diz onde a pessoa está e como voltar.
     Downloads,
+    /// Os amigos do Xbox e a conversa com eles.
+    Social,
 }
 
 /// O que a ficha de um jogo pode fazer.
@@ -564,6 +566,11 @@ pub enum DetailAction {
     /// Xbox nao ha de onde sincronizar, e um botao que nao faz nada e pior que
     /// botao nenhum.
     SyncXbox,
+    /// Troca a origem do save que o jogo vai usar: Xbox, PC, Steam, Hydra.
+    Save,
+    /// Apaga do disco um jogo da conta Microsoft (baixado ou pela metade).
+    /// DOIS APERTOS: o primeiro só arma.
+    Delete,
     Back,
     /// O "Baixar" de dentro do menu de download: põe a opção escolhida na
     /// fila, pelo caminho escolhido. Não é botão da ficha, então não entra em
@@ -592,7 +599,23 @@ impl DetailAction {
     /// Duas listas que precisam concordar e não concordam é a forma mais comum
     /// de interface quebrar em silêncio. Agora é uma só.
     pub fn visible(has_sync: bool) -> Vec<DetailAction> {
+        Self::visible_com(has_sync, false)
+    }
+
+    /// Como `visible`, com o "Apagar" dos jogos da conta Microsoft no disco.
+    pub fn visible_com(has_sync: bool, has_delete: bool) -> Vec<DetailAction> {
+        Self::visible_todas(has_sync, has_delete, false)
+    }
+
+    /// Como `visible_com`, com o "Save: …" que escolhe de onde vem o save.
+    pub fn visible_todas(has_sync: bool, has_delete: bool, has_save: bool) -> Vec<DetailAction> {
         let mut out = vec![DetailAction::Play, DetailAction::Favorite];
+        if has_delete {
+            out.push(DetailAction::Delete);
+        }
+        if has_save {
+            out.push(DetailAction::Save);
+        }
         if has_sync {
             out.push(DetailAction::SyncXbox);
         }
@@ -649,6 +672,8 @@ pub struct DownloadRow {
     pub cor: u8,
     /// (o que está na vez, quantos).
     pub arquivos: (u8, u8),
+    /// O alvo do jogo na biblioteca, para a linha mostrar a capa dele.
+    pub alvo: String,
 }
 
 /// O que a tela de downloads pede ao laço.
@@ -718,8 +743,27 @@ pub struct UiState {
     /// Gamertag da conta conectada, quando há uma.
     pub gamertag: Option<String>,
     pub xbox_xuid: String,
+    /// As contas Xbox guardadas (saves, conquistas) e a ativa.
+    pub xbox_contas: Vec<String>,
+    pub xbox_conta_ativa: String,
+    /// A conta da loja com a remoção armada: o segundo aperto remove.
+    pub loja_remover: String,
+    /// As origens de save do jogo da ficha ("Xbox · hoje", "PC · 28/07/2024") e a escolhida.
+    pub save_opcoes: Vec<String>,
+    pub save_escolha: usize,
     pub xbox_session: crate::xbox_session::Status,
     pub connecting: bool,
+    /// O login do Xbox em andamento: o código e onde digitá-lo.
+    pub xbox_codigo: String,
+    pub xbox_link: String,
+    /// A conta da Microsoft Store (ver `xbox_loja.rs`). Vazia sem login.
+    pub loja_conta: String,
+    /// As contas da loja guardadas para alternar (inclui a ativa).
+    pub loja_contas: Vec<String>,
+    pub loja_ocupada: bool,
+    /// A conta Steam da web (ver `steam_loja.rs`). Vazia sem login.
+    pub steam_conta: String,
+    pub steam_ocupada: bool,
     pub status: String,
     /// As fontes de catálogo cadastradas.
     pub sources: Vec<SourceRow>,
@@ -732,6 +776,14 @@ pub struct UiState {
     pub detail: usize,
     /// Qual ação da ficha está em foco.
     pub detail_action: usize,
+    /// A tela de amigos do Xbox.
+    pub social: crate::xbox_social::Tela,
+    /// Os produtos da conta Microsoft com o download pausado.
+    pub loja_pausados: std::collections::HashSet<String>,
+    /// A ficha aberta é de um jogo da conta Microsoft que tem arquivos no disco.
+    pub detail_apagavel: bool,
+    /// O "Apagar" da ficha foi apertado uma vez e espera a confirmação.
+    pub apagar_armado: bool,
     /// As conquistas do título que a ficha mostra.
     pub achievements: Vec<AchievementRow>,
     /// O teclado na tela, quando esta aberto.
@@ -882,8 +934,20 @@ impl Default for UiState {
             focus: Focus::Grid,
             gamertag: None,
             xbox_xuid: String::new(),
+            xbox_contas: Vec::new(),
+            xbox_conta_ativa: String::new(),
+            loja_remover: String::new(),
+            save_opcoes: Vec::new(),
+            save_escolha: 0,
             xbox_session: Default::default(),
             connecting: false,
+            xbox_codigo: String::new(),
+            xbox_link: String::new(),
+            loja_conta: String::new(),
+            loja_contas: Vec::new(),
+            loja_ocupada: false,
+            steam_conta: String::new(),
+            steam_ocupada: false,
             status: String::new(),
             sources: Vec::new(),
             catalogue_status: String::new(),
@@ -891,6 +955,10 @@ impl Default for UiState {
             sources_path: String::new(),
             detail: 0,
             detail_action: 0,
+            social: Default::default(),
+            loja_pausados: Default::default(),
+            detail_apagavel: false,
+            apagar_armado: false,
             achievements: Vec::new(),
             keyboard: None,
             source_draft: String::new(),
@@ -1009,6 +1077,13 @@ pub fn build<'a>(
         list.rect(0.0, 0.0, width, height, alpha(crate::glass::INK, 0.62 * (1.0 - p)), 0.0);
     }
 
+    /* O LOGIN DO XBOX POR CIMA DE QUALQUER TELA: o botão de entrar existe na Home do
+     * console e na biblioteca, e o código tem que aparecer onde a pessoa estiver. */
+    if !ui.xbox_codigo.is_empty() {
+        let s = crate::library_screen::frame(width, height).s;
+        crate::library_screen::login_xbox(&mut list, atlas, fonts, ui, width, height, s, source_tint(3));
+    }
+
     if typing {
         if let Some(board) = ui.keyboard.as_ref() {
             let at = list.mark();
@@ -1047,6 +1122,10 @@ fn compose(
         crate::settings_screen::draw(list, atlas, fonts, ui, width, height);
         return true;
     }
+    if ui.screen == Screen::Social {
+        crate::social_screen::draw(list, theme, atlas, fonts, ui, width, height);
+        return true;
+    }
 
     /* A ficha é uma tela inteira e substitui a biblioteca, ao contrário das
      * configurações, que são uma sobreposição. Desenhar a grade atrás dela
@@ -1074,7 +1153,7 @@ fn compose(
     /* A FILA DE DOWNLOADS É ABA, COMO AS CONFIGURAÇÕES: a barra do alto fica,
      * porque é ela que diz onde a pessoa está e como voltar. */
     if ui.screen == Screen::Downloads {
-        crate::library_screen::draw_downloads(list, theme, atlas, fonts, ui, width, height);
+        crate::library_screen::draw_downloads(list, theme, atlas, fonts, library, ui, width, height);
         return true;
     }
 
@@ -1264,6 +1343,7 @@ fn detail(
     if facts.is_empty() {
         facts.push(match source {
             Source::Catalogue => "Disponível nas suas fontes".into(),
+            Source::Xbox if library.target(game).starts_with(crate::xbox_loja::PREFIXO) => "Na sua conta Microsoft · a Vitrine baixa direto do Xbox".into(),
             Source::Xbox => "Instalado pelo Xbox".into(),
             Source::Steam => "Instalado pela Steam".into(),
             Source::Local => "Instalado localmente".into(),
@@ -1342,8 +1422,20 @@ fn detail(
      * Principal sólido, secundários só com contorno — como nas lojas dos
      * consoles. A ordem é a de `DetailAction::visible`. */
     let running = !ui.running_target.is_empty() && ui.running_target == library.target(game);
+    let pela_loja = library.target(game).starts_with(crate::xbox_loja::PREFIXO);
+    let baixando_loja = pela_loja && library.baixando.get(game).is_some_and(|&b| b <= 100);
+    let pausado_loja = pela_loja && ui.loja_pausados.contains(&library.target(game)[crate::xbox_loja::PREFIXO.len()..]);
+    // Um jogo da conta Steam que ainda não está instalado: quem baixa é o cliente Steam.
+    let pela_steam = library.target(game).starts_with(crate::steam_loja::PREFIXO);
+    let baixando_steam = pela_steam && library.baixando.get(game).is_some_and(|&b| b <= 100);
     let primary_label = if running { "Continuar jogo" } else { match source {
         Source::Catalogue => "Baixar",
+        Source::Xbox if baixando_loja && pausado_loja => "Retomar",
+        Source::Xbox if baixando_loja => "Pausar",
+        Source::Xbox if pela_loja && library.baixando.get(game) == Some(&crate::library::INSTALADO) => "Jogar",
+        Source::Xbox if pela_loja => "Baixar",
+        Source::Steam if baixando_steam => "Baixando…",
+        Source::Steam if pela_steam => "Baixar",
         Source::Local => match rotulo_local(library.target(game)) {
             "INSTALAR" => "Instalar",
             "ABRIR A PASTA" => "Abrir a pasta",
@@ -1354,21 +1446,50 @@ fn detail(
     let primary_glyph = match primary_label {
         "Baixar" => crate::system_icons::DOWNLOAD,
         "Abrir a pasta" => crate::system_icons::FOLDER,
+        "Retomar" => crate::system_icons::DOWNLOAD,
+        "Pausar" => crate::system_icons::STOP,
         _ => crate::system_icons::PLAY,
     };
     let mut x = left;
-    x += store_button(list, atlas, fonts, x, y_buttons, button_h, primary_glyph, primary_label, ui.detail_action == 0, true, light, scale) + s(14.0);
+    let primary_w = store_button(list, atlas, fonts, x, y_buttons, button_h, primary_glyph, primary_label, ui.detail_action == 0, true, light, scale);
+    // O download da conta Microsoft: a barra corre por baixo do próprio botão.
+    let pct_loja = library.baixando.get(game).copied().filter(|_| baixando_loja || baixando_steam);
+    if let Some(pct) = pct_loja {
+        let (bh, inset) = (s(5.0), s(14.0));
+        let (bx, by, bw) = (x + inset, y_buttons + button_h - bh - s(8.0), primary_w - inset * 2.0);
+        list.rect(bx, by, bw, bh, alpha(ink, 0.25), bh * 0.5);
+        list.rect(bx, by, bw * pct as f32 / 100.0, bh, ink, bh * 0.5);
+    }
+    x += primary_w + s(14.0);
     let (fav_glyph, fav_label) = if library.favorite[game] {
         (crate::system_icons::HEART_FILL, "Favorito")
     } else {
         (crate::system_icons::HEART, "Favoritar")
     };
     x += store_button(list, atlas, fonts, x, y_buttons, button_h, fav_glyph, fav_label, ui.detail_action == 1, false, light, scale) + s(14.0);
+    let mut proximo = 2;
+    if ui.detail_apagavel {
+        let rotulo = if ui.apagar_armado { "Apertar de novo para apagar" } else { "Apagar" };
+        x += store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::CLOSE, rotulo, ui.detail_action == proximo, false, light, scale) + s(14.0);
+        proximo += 1;
+    }
+    // De onde vem o save: só com duas origens ou mais para escolher.
+    if ui.save_opcoes.len() >= 2 {
+        let rotulo = format!("Save: {}", ui.save_opcoes.get(ui.save_escolha).map_or("", String::as_str));
+        x += store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::REFRESH, &rotulo, ui.detail_action == proximo, false, light, scale) + s(14.0);
+        proximo += 1;
+    }
     if !ui.steam_unlocked.is_empty() {
-        store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::REFRESH, "Sincronizar Xbox", ui.detail_action == 2, false, light, scale);
+        store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::REFRESH, "Sincronizar Xbox", ui.detail_action == proximo, false, light, scale);
     }
     // Uma legenda curta sob os botões: o que o principal vai fazer.
-    let caption = if installed {
+    let caption = if let Some(pct) = pct_loja {
+        format!("{} {} · {pct}%", if pausado_loja { "Pausado" } else { "Baixando" }, if pela_steam { "pela Steam" } else { "direto do Xbox" })
+    } else if pela_steam {
+        "Na sua conta Steam · a Steam baixa e instala".to_string()
+    } else if pela_loja && library.baixando.get(game) != Some(&crate::library::INSTALADO) {
+        "Na sua conta Microsoft · ainda não baixado".to_string()
+    } else if installed {
         match ui.play_history.get(library.target(game)) {
             Some(p) => format!("Última vez: {} · {} sessões", p.label, p.sessions),
             None => format!("{} · {}", source.label(), "pronto para jogar"),
@@ -2174,7 +2295,8 @@ impl SettingsSection {
             SettingsSection::Som => 2,
             SettingsSection::Controle => 3,
             SettingsSection::Aplicativos => 2,
-            SettingsSection::Xbox => 2,
+            // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
+            SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
             SettingsSection::Sistema => 3,
             SettingsSection::Emulators => 1,
             // Mais um por monitor ligado: ver `settings_screen::action_count`.
@@ -2348,6 +2470,10 @@ pub enum Typing {
     /// mouse: recusar o teclado que a Vitrine já construiu e mandar largar um
     /// arquivo na pasta seria exigir o Explorer, que é o que a regra proíbe.
     DebridToken,
+    /// Uma mensagem para um amigo do Xbox.
+    Chat,
+    /// O gamertag de alguém para adicionar como amigo.
+    BuscarAmigo,
 }
 
 /// O estado do teclado enquanto ele está aberto.
@@ -2449,6 +2575,8 @@ pub fn keyboard(
         Typing::SourceUrl => "Adicionar fonte",
         Typing::DebridToken => "Chave do Real-Debrid",
         Typing::DownloadFolder => "Pasta dos downloads",
+        Typing::Chat => "Mensagem",
+        Typing::BuscarAmigo => "Adicionar amigo",
     };
     list.text(atlas.font(fonts.brand), left, field_y - s(56.0), heading, theme.bright_foreground);
     list.bordered(
@@ -2471,6 +2599,8 @@ pub fn keyboard(
             Typing::SourceUrl => "https://...",
             Typing::DebridToken => "Digite sua chave de API...",
             Typing::DownloadFolder => "Exemplo: D:\\Jogos",
+            Typing::Chat => "Escreva e aperte Enter (ou Menu) para enviar...",
+            Typing::BuscarAmigo => "Gamertag...",
         }
     } else {
         text
@@ -2561,6 +2691,8 @@ pub fn typing_text(ui: &UiState, target: Typing) -> &str {
         Typing::SourceUrl => &ui.source_draft,
         Typing::DebridToken => &ui.token_draft,
         Typing::DownloadFolder => &ui.folder_draft,
+        Typing::Chat => &ui.social.rascunho,
+        Typing::BuscarAmigo => &ui.social.busca_texto,
     }
 }
 

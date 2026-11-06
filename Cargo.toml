@@ -1,15 +1,15 @@
 # `[workspace]` vazio faz deste crate a raiz do proprio workspace. A dependencia
-# por caminho em vendor/xau-rs continua resolvendo as heranças `.workspace = true`
+# por caminho em vendor/xau-rs continua resolvendo as heranÃ§as `.workspace = true`
 # contra o workspace do PROPRIO xau-rs, entao nao arrastamos os outros membros
 # dele nem precisamos toca-lo.
 [workspace]
 # `vendor/xau-rs` tem workspace proprio; excluir daqui faz o Cargo resolver a
 # heranca `.workspace = true` dele contra o manifesto dele, e nao contra este.
-exclude = ["vendor/xau-rs", "native/unarc-host"]
+exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.9.7"
+version = "1.9.8"
 edition = "2021"
 rust-version = "1.75"
 publish = false
@@ -27,7 +27,7 @@ xau-core = { path = "vendor/xau-rs/crates/xau-core" }
 
 # O trabalho de rede do Xbox e assincrono e roda numa thread propria; o laco de
 # desenho nunca espera por ele.
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "net", "macros"] }
 
 # Baixar a arte de capa. As mesmas opcoes do xau-core, para as duas versoes se
 # unificarem numa so no grafo de dependencias em vez de compilarem duas vezes.
@@ -40,6 +40,19 @@ reqwest = { version = "0.12", default-features = false, features = [
 # arvore pelo xau-core; declarar aqui so torna o uso direto explicito.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# O manifesto do Ludusavi (saves de PC por jogo, o mesmo que o Hydra usa) é YAML.
+serde_yaml = "0.9"
+
+# O login de PC Windows, o Ãºnico que faz o Xbox aceitar a presenÃ§a (ver `src/xbox_windows.rs`):
+# o registro do dispositivo e o RST2 vÃªm do xau-web (que os trouxe do Xodus), e a pÃ¡gina de
+# login da Microsoft roda numa janela WebView2, nas mesmas versÃµes que o xau-web usa.
+msa-device = { path = "vendor/msa-device" }
+wry = "0.48.1"
+tao = "0.36.0"
+# Quando o WebView2 nÃ£o existe (Edge removido), a mesma pÃ¡gina roda no Chrome instalado,
+# controlado pelo protocolo DevTools, como o xau-web faz nos servidores.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 
 # Sem engine: Win32, GDI (so para rasterizar as fontes uma vez) e DirectX 12.
 [dependencies.windows]
@@ -95,9 +108,9 @@ features = [
   # Para `ShellExecuteExW`, que e o `ShellExecute` que devolve o processo.
   "Win32_System_Registry",
   # XAudio2: o som da navegacao. E a API que os jogos usam para exatamente
-  # isto — latencia baixa, mistura de vozes, e nada acontecendo quando calado.
+  # isto â€” latencia baixa, mistura de vozes, e nada acontecendo quando calado.
   "Win32_Media_Audio_XAudio2",
-  # Quem está com um .bin aberto, sem abrir o arquivo: o vigia da instalação.
+  # Quem estÃ¡ com um .bin aberto, sem abrir o arquivo: o vigia da instalaÃ§Ã£o.
   "Win32_System_RestartManager",
   "Win32_Media_Audio",
 ]

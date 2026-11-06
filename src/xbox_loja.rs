@@ -1,0 +1,745 @@
+//! Os jogos da Microsoft Store e do Game Pass, baixados pela Vitrine.
+//!
+//! O CAMINHO É O DO XODUS NEXUS: sem Microsoft Store, sem Gaming Services e sem o app
+//! Xbox, quem faz o trabalho é o backend dele (`xodus-cli`, portado para Windows em
+//! `native/nexus-backend`): login na conta Microsoft que tem os jogos, a lista de direitos
+//! da conta (comprados e Game Pass), e o download do pacote `msixvc` do CDN do Xbox, já
+//! descriptografado e extraído numa pasta comum.
+//!
+//! ESTA É A FASE 1: o jogo chega inteiro ao disco. Abrir um jogo do Game Pass sem o Gaming
+//! Services do Windows ainda não está feito (precisa do `nexus-xgameruntime` no lugar dele).
+//!
+//! UM PROCESSO POR PEDIDO, escondido, falando JSON. Os tokens ficam no Gerenciador de
+//! Credenciais do Windows, do lado do `xodus-cli`: a Vitrine nunca os vê.
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+
+/// O alvo de um jogo da Microsoft Store que ainda não está neste PC.
+pub const PREFIXO: &str = "xbox-loja:";
+/// O alvo de sessão de um jogo da conta já preparado: o executável descriptografado,
+/// aberto pelo `xodus-service --jogar`, que liga a ponte do `xgameruntime.dll`.
+pub const JOGAR: &str = "xbox-jogar:";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MERCADO: &str = "BR";
+
+/// Um jogo da conta: comprado ou do Game Pass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Produto {
+    pub id: String,
+    pub titulo: String,
+    /// A arte em retrato do catálogo, que é também a chave da capa.
+    pub capa: String,
+    pub game_pass: bool,
+    /// A conta da loja que tem o jogo (a biblioteca junta todas).
+    pub conta: String,
+}
+
+/// Onde um download está.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Andamento {
+    pub pct: f32,
+    pub etapa: String,
+    pub bytes_por_segundo: u64,
+    pub pausado: bool,
+    /// `Some(Ok(pasta))` no disco; `Some(Err(motivo))`; `None` andando.
+    pub fim: Option<Result<PathBuf, String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Retrato {
+    /// A conta da Microsoft Store, quando entrou.
+    pub conta: Option<String>,
+    /// As contas da loja guardadas para alternar (inclui a ativa).
+    pub contas: Vec<String>,
+    pub ocupado: bool,
+    pub aviso: String,
+    pub produtos: Vec<Produto>,
+    pub downloads: HashMap<String, Andamento>,
+    /// O último jogo pronto para abrir: (pedido, id do produto, executável). A tela
+    /// entrega à sessão de jogo, que cuida da janela, da presença e do fim.
+    pub jogar: Option<(u64, String, PathBuf)>,
+}
+
+pub enum Comando {
+    Estado,
+    Entrar,
+    /// Abre o login para mais uma conta da loja (jogos de PC e Game Pass). Todas ficam
+    /// guardadas e os jogos delas entram juntos na biblioteca. A conta de jogador do Xbox
+    /// (gamertag, conquistas, saves) não muda.
+    AdicionarConta,
+    /// Tira uma conta da loja; os jogos dela saem da biblioteca.
+    RemoverConta(String),
+    Biblioteca,
+    Baixar { id: String, titulo: String, pasta: PathBuf },
+    Pausar(String, bool),
+    /// Para o download e esquece a linha (o que já baixou fica, e retoma depois).
+    Cancelar(String),
+    /// Some com a linha de um download que terminou ou falhou.
+    Esquecer(String),
+    /// Para o download, se houver, e apaga a pasta do jogo.
+    Apagar { id: String, titulo: String },
+    /// Descriptografa e prepara o jogo baixado; o resultado volta em `Retrato::jogar`.
+    Jogar { id: String, titulo: String },
+}
+
+/// A pasta onde a Vitrine põe os jogos (a mesma dos downloads).
+pub fn pasta_de_jogos() -> PathBuf {
+    let raiz = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Vitrine");
+    let prefs = crate::download::Prefs::ler(&raiz);
+    if prefs.pasta.trim().is_empty() { raiz.join("Jogos") } else { PathBuf::from(prefs.pasta.trim()) }
+}
+
+/// A pasta de um jogo da conta.
+pub fn pasta_do_jogo(titulo: &str) -> PathBuf {
+    pasta_de_jogos().join(nome_de_pasta(titulo))
+}
+
+/// Terminou de baixar: o pacote final existe e nenhuma atualização ficou pela metade.
+pub fn instalado(titulo: &str) -> bool {
+    let pasta = pasta_do_jogo(titulo);
+    pasta.join(".xodus-streaming.msixvc").is_file() && !pasta.join(".nexus-update-incomplete-v1").exists()
+}
+
+/// Abre o jogo preparado pelo `xodus-service --jogar` e devolve o processo DO JOGO.
+///
+/// POR QUE O JOGO E NÃO O SERVIÇO: a sessão de jogo só adota filhos que moram na pasta
+/// do pai, e o serviço mora em `media\`. Acompanhando o serviço, o jogo nunca era
+/// confirmado, e sem confirmação não havia presença online nem conquistas. O serviço
+/// diz o PID do jogo numa linha e sai sozinho quando o jogo sai.
+pub fn abrir(exe: &str) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+    let servico = ferramenta()?.with_file_name("xodus-service.exe");
+    let mut c = std::process::Command::new(servico);
+    let conta = EXE_DONO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(Path::new(exe)).cloned());
+    if let Some(conta) = conta { c.env(CONTA_ENV, conta); }
+    let mut filho = c
+        .arg("--jogar").arg(exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
+        .spawn().ok()?;
+    let saida = std::io::BufReader::new(filho.stdout.take()?);
+    let pid = saida.lines().map_while(Result::ok)
+        .find_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok().and_then(|v| v["pid"].as_u64()))? as u32;
+    unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() }
+}
+
+/// O título do Xbox que o pacote declara (`<TitleId>` hexadecimal em
+/// `MicrosoftGame.Config`): é o número da presença online e das conquistas.
+pub fn title_id(exe: &Path) -> Option<u64> {
+    let texto = std::fs::read_to_string(exe.parent()?.join("MicrosoftGame.Config")).ok()?;
+    let depois = &texto[texto.find("<TitleId>")? + 9..];
+    u64::from_str_radix(depois[..depois.find('<')?].trim(), 16).ok().filter(|id| *id != 0)
+}
+
+/// Descriptografa o executável com a licença da conta e monta a pasta de execução.
+fn preparar(cli: &Path, id: &str, titulo: &str) -> Result<PathBuf, String> {
+    let pasta = pasta_do_jogo(titulo);
+    let runtime = cli.with_file_name("xbox-runtime");
+    let v = json_cmd(comando_de(cli, id), &["prepare-launch", &pasta.to_string_lossy(), "--market", MERCADO, "--runtime", &runtime.to_string_lossy()])?;
+    let exe = v["exe"].as_str().ok_or("o jogo não declara um executável")?;
+    let exe = PathBuf::from(exe.strip_prefix(r"\\?\").unwrap_or(exe));
+    if let Some(conta) = dono(id) {
+        EXE_DONO.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(exe.clone(), conta);
+    }
+    Ok(exe)
+}
+
+pub struct Servico {
+    comandos: mpsc::Sender<Comando>,
+    retrato: Arc<Mutex<(u64, Retrato)>>,
+}
+
+/// O `xodus-cli.exe` ao lado da Vitrine, em `media/`.
+pub(crate) fn ferramenta() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let pasta = exe.parent()?;
+    [pasta.join("media/xodus-cli.exe"), pasta.join("xodus-cli.exe")].into_iter().find(|p| p.is_file())
+}
+
+fn comando(ferramenta: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(ferramenta);
+    c.creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    c
+}
+
+/* A BIBLIOTECA É UMA SÓ, com os jogos de todas as contas da loja guardadas. Cada jogo
+ * lembra a conta que o tem, e tudo o que precisa da licença dele (pacote, download,
+ * descriptografar, abrir) roda com `XODUS_STORE_ACCOUNT=<essa conta>`: a conta ativa do
+ * `xodus-cli` nunca é trocada para isso. */
+const CONTA_ENV: &str = "XODUS_STORE_ACCOUNT";
+static DONOS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static EXE_DONO: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+
+fn dono(id: &str) -> Option<String> {
+    DONOS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(id).cloned())
+}
+
+/// O comando já com a conta dona do produto, quando se sabe qual é.
+fn comando_de(ferramenta: &Path, id: &str) -> std::process::Command {
+    let mut c = comando(ferramenta);
+    if let Some(conta) = dono(id) { c.env(CONTA_ENV, conta); }
+    c
+}
+
+/// Roda um comando que responde JSON numa linha e espera ele terminar.
+fn json(ferramenta: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
+    json_cmd(comando(ferramenta), args)
+}
+
+fn json_cmd(mut c: std::process::Command, args: &[&str]) -> Result<serde_json::Value, String> {
+    let saida = c.args(args).output().map_err(|e| e.to_string())?;
+    let texto = String::from_utf8_lossy(&saida.stdout);
+    let linha = texto.lines().rev().find(|l| l.trim_start().starts_with('{'));
+    match linha.and_then(|l| serde_json::from_str(l).ok()) {
+        Some(v) if saida.status.success() => Ok(v),
+        _ => {
+            let erro = String::from_utf8_lossy(&saida.stderr);
+            Err(erro.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("a Microsoft não respondeu").trim().to_string())
+        }
+    }
+}
+
+impl Servico {
+    pub fn start() -> Self {
+        let (comandos, entrada) = mpsc::channel::<Comando>();
+        let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();
+        let compartilhado = retrato.clone();
+        let processos: Arc<Mutex<HashMap<String, (std::process::ChildStdin, u32)>>> = Arc::default();
+        let _ = std::thread::Builder::new().name("vitrine-loja".into()).spawn(move || {
+            let publicar = |muda: &dyn Fn(&mut Retrato)| {
+                let mut r = compartilhado.lock().unwrap_or_else(|e| e.into_inner());
+                muda(&mut r.1);
+                r.0 += 1;
+                drop(r);
+                crate::wake::notify();
+            };
+            let Some(cli) = ferramenta() else {
+                publicar(&|r| r.aviso = "falta o media\\xodus-cli.exe; reinstale a Vitrine".into());
+                return;
+            };
+            for pedido in entrada {
+                match pedido {
+                    Comando::Estado => estado(&cli, &publicar),
+                    Comando::Entrar => {
+                        // Com a conta de PC Windows da Vitrine, nem precisa de janela.
+                        if importar_conta_do_pc(&cli) {
+                            estado(&cli, &publicar);
+                            continue;
+                        }
+                        login_na_janela(&cli, &publicar);
+                        estado(&cli, &publicar);
+                    }
+                    Comando::AdicionarConta => {
+                        publicar(&|r| { r.ocupado = true; r.aviso = "preparando mais uma conta Microsoft…".into(); });
+                        // O cofre: ligado, a conta atual e cada uma que entrar ficam guardadas.
+                        if comando(&cli).args(["saved-accounts", "--enable"]).output().map_or(true, |s| !s.status.success()) {
+                            publicar(&|r| { r.ocupado = false; r.aviso = "não consegui guardar a conta atual".into(); });
+                            continue;
+                        }
+                        if login_na_janela(&cli, &publicar) { marcar_conta_manual(); }
+                        estado(&cli, &publicar);
+                    }
+                    Comando::RemoverConta(nome) => {
+                        let ok = comando(&cli).args(["saved-accounts", "--forget", &nome]).output().is_ok_and(|s| s.status.success());
+                        if ok {
+                            // Tirada à mão: a conta do Windows não volta sozinha.
+                            marcar_conta_manual();
+                            // Se era a ativa, outra guardada assume esse lugar.
+                            let (contas, ativa) = contas_guardadas(&cli);
+                            if ativa.is_none() {
+                                if let Some(outra) = contas.first() {
+                                    let _ = comando(&cli).args(["saved-accounts", "--use", outra]).output();
+                                }
+                            }
+                        }
+                        publicar(&|r| r.aviso = if ok { format!("{nome} removida das contas da loja") } else { format!("não consegui remover {nome}") });
+                        estado(&cli, &publicar);
+                    }
+                    Comando::Biblioteca => biblioteca(&cli, &publicar),
+                    // NUMA LINHA PRÓPRIA: baixando aqui, o laço parava e nem o pausar
+                    // nem o cancelar chegavam enquanto o download andava.
+                    Comando::Baixar { id, titulo, pasta } => {
+                        let (cli, compartilhado, processos) = (cli.clone(), compartilhado.clone(), processos.clone());
+                        let _ = std::thread::Builder::new().name("vitrine-loja-download".into())
+                            .spawn(move || baixar(&cli, &id, &titulo, &pasta, &compartilhado, &processos));
+                    }
+                    Comando::Cancelar(id) => {
+                        let pid = processos.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).map(|p| p.1);
+                        publicar(&|r| { r.downloads.remove(&id); });
+                        if let Some(pid) = pid { matar(pid); }
+                    }
+                    Comando::Esquecer(id) => publicar(&|r| { r.downloads.remove(&id); }),
+                    Comando::Apagar { id, titulo } => {
+                        let pid = processos.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).map(|p| p.1);
+                        publicar(&|r| { r.downloads.remove(&id); });
+                        if let Some(pid) = pid {
+                            matar(pid);
+                            // O processo solta os arquivos logo depois de morrer.
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                        }
+                        let aviso = match apagar(&titulo) {
+                            Ok(()) => format!("{titulo} apagado do disco"),
+                            Err(e) => format!("não consegui apagar {titulo}: {e}"),
+                        };
+                        publicar(&|r| r.aviso = aviso.clone());
+                    }
+                    Comando::Jogar { id, titulo } => {
+                        publicar(&|r| r.aviso = format!("preparando {titulo}…"));
+                        match preparar(&cli, &id, &titulo) {
+                            Ok(exe) => publicar(&|r| {
+                                let n = r.jogar.as_ref().map_or(1, |j| j.0 + 1);
+                                r.aviso = String::new();
+                                r.jogar = Some((n, id.clone(), exe.clone()));
+                            }),
+                            Err(motivo) => publicar(&|r| r.aviso = format!("{titulo}: {motivo}")),
+                        }
+                    }
+                    Comando::Pausar(id, pausar) => {
+                        if let Some((stdin, _)) = processos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+                            let linha = serde_json::json!({ "schema": 1, "command": if pausar { "pause" } else { "resume" } });
+                            let _ = writeln!(stdin, "{linha}");
+                        }
+                    }
+                }
+            }
+        });
+        let servico = Self { comandos, retrato };
+        servico.send(Comando::Estado);
+        servico
+    }
+
+    pub fn send(&self, c: Comando) {
+        let _ = self.comandos.send(c);
+    }
+
+    /// O retrato, quando mudou desde `visto`.
+    pub fn poll(&self, visto: &mut u64) -> Option<Retrato> {
+        let r = self.retrato.lock().unwrap_or_else(|e| e.into_inner());
+        (r.0 != *visto).then(|| {
+            *visto = r.0;
+            r.1.clone()
+        })
+    }
+}
+
+fn conta_guardada(cli: &Path) -> Option<String> {
+    json(cli, &["account", "--json"]).ok().and_then(|v| {
+        v["stored"].as_bool().filter(|s| *s).map(|_| v["username"].as_str().unwrap_or("conta Microsoft").to_string())
+    })
+}
+
+/// A janela de login do próprio `xodus-cli` (WebView2), para qualquer conta Microsoft.
+fn login_na_janela(cli: &Path, publicar: &dyn Fn(&dyn Fn(&mut Retrato))) -> bool {
+    publicar(&|r| { r.ocupado = true; r.aviso = "entre na sua conta Microsoft na janela que abriu (não precisa da Microsoft Store)".into(); });
+    // A janela precisa aparecer: sem CREATE_NO_WINDOW.
+    let ok = std::process::Command::new(cli).arg("login").status().is_ok_and(|s| s.success());
+    publicar(&|r| { r.ocupado = false; r.aviso = if ok { String::new() } else { "o login na conta Microsoft não terminou".into() }; });
+    ok
+}
+
+/// As contas da loja no cofre do `xodus-cli` e a ativa.
+fn contas_guardadas(cli: &Path) -> (Vec<String>, Option<String>) {
+    let Ok(v) = json(cli, &["saved-accounts", "--json"]) else { return (Vec::new(), None) };
+    let contas = v["accounts"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
+    (contas, v["active"].as_str().map(str::to_string))
+}
+
+/// Marca de que a conta da loja foi escolhida à mão ("Trocar conta Microsoft"). Com ela,
+/// a Vitrine para de importar sozinha a conta do Windows, que desfaria a troca.
+fn marca_conta_manual() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Vitrine").join("loja-conta-manual")
+}
+
+fn marcar_conta_manual() {
+    let marca = marca_conta_manual();
+    if let Some(pasta) = marca.parent() { let _ = std::fs::create_dir_all(pasta); }
+    let _ = std::fs::write(marca, b"1");
+}
+
+/// A conta de PC Windows que a Vitrine já tem (`xbox_windows::conta_json`) entregue ao
+/// `xodus-cli` pelo stdin: o dispositivo registrado e o STS do usuário. É o mesmo
+/// protocolo dos dois lados, e assim não há um segundo login. Não guarda nada além do que
+/// o próprio `xodus-cli` guardaria. Como conta da loja só sem a marca de escolha manual.
+fn importar_conta_do_pc(cli: &Path) -> bool {
+    if marca_conta_manual().exists() { return false; }
+    importar(cli, false)
+}
+
+/// A conta Xbox ativa da Vitrine vira a conta de jogador do `xodus-cli` (saves na nuvem,
+/// amigos, conversas), sem tocar nas contas da loja.
+pub fn importar_jogador() -> bool {
+    ferramenta().is_some_and(|cli| importar(&cli, true))
+}
+
+fn importar(cli: &Path, so_jogador: bool) -> bool {
+    let Some(json) = crate::xbox_windows::conta_json() else { return false };
+    let mut c = comando(cli);
+    c.arg("import-account");
+    if so_jogador { c.arg("--player"); }
+    let filho = c
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut filho) = filho else { return false };
+    if let Some(mut stdin) = filho.stdin.take() {
+        let _ = stdin.write_all(&json);
+    }
+    filho.wait().is_ok_and(|s| s.success())
+}
+
+fn estado(cli: &Path, publicar: &dyn Fn(&dyn Fn(&mut Retrato))) {
+    let mut conta = conta_guardada(cli);
+    if conta.is_none() && importar_conta_do_pc(cli) {
+        conta = conta_guardada(cli);
+    }
+    let tem = conta.is_some();
+    // Com uma conta da loja, o cofre fica ligado: ela e as próximas ficam guardadas.
+    if tem { let _ = comando(cli).args(["saved-accounts", "--enable"]).output(); }
+    let contas = contas_guardadas(cli).0;
+    publicar(&move |r| { r.conta = conta.clone(); r.contas = contas.clone(); if conta.is_none() { r.produtos.clear(); } });
+    if tem {
+        biblioteca(cli, publicar);
+    }
+}
+
+/// Os jogos de TODAS as contas da loja guardadas, numa lista só, cada um com a conta que o
+/// tem. Nome e capa vêm do catálogo da Microsoft.
+fn biblioteca(cli: &Path, publicar: &dyn Fn(&dyn Fn(&mut Retrato))) {
+    publicar(&|r| { r.ocupado = true; r.aviso = "lendo seus jogos de PC das contas Microsoft".into(); });
+    let (mut contas, ativa) = contas_guardadas(cli);
+    // Fora do cofre (ainda não guardada), a conta é lida como a ativa, sem escolher por nome.
+    let no_cofre = !contas.is_empty();
+    if contas.is_empty() { contas.extend(ativa.clone()); }
+    // A ativa primeiro: um jogo que duas contas têm fica com ela.
+    contas.sort_by_key(|c| Some(c) != ativa.as_ref());
+    let do_windows = crate::xbox_windows::contas().1;
+    let mut ids: Vec<(String, bool)> = Vec::new();
+    let mut donos: HashMap<String, String> = HashMap::new();
+    let mut falhas = Vec::new();
+    for conta in &contas {
+        let ler = || { let mut c = comando(cli); if no_cofre { c.env(CONTA_ENV, conta); } json_cmd(c, &["library", "--json", "--market", MERCADO]) };
+        let mut lido = ler();
+        /* A VITRINE RENOVA O STS da conta de PC a cada quatro horas, e a cópia no `xodus-cli`
+         * fica com o antigo. Costuma continuar valendo; recusado, essa conta é importada de
+         * novo e a leitura tenta mais uma vez. */
+        if lido.is_err() && do_windows.as_ref() == Some(conta) && importar(cli, false) {
+            lido = ler();
+        }
+        match lido {
+            Ok(v) => for (id, gp) in direitos_ativos(&v) {
+                if !donos.contains_key(&id) {
+                    donos.insert(id.clone(), conta.clone());
+                    ids.push((id, gp));
+                }
+            },
+            Err(e) => falhas.push(format!("{conta}: {e}")),
+        }
+    }
+    if ids.is_empty() && !falhas.is_empty() {
+        let aviso = format!("conta Microsoft: {}", falhas.join("; "));
+        publicar(&move |r| { r.ocupado = false; r.aviso = aviso.clone(); });
+        return;
+    }
+    let mut produtos = catalogo(&ids);
+    for p in &mut produtos { p.conta = donos.get(&p.id).cloned().unwrap_or_default(); }
+    *DONOS.lock().unwrap_or_else(|e| e.into_inner()) = no_cofre.then_some(donos);
+    let n = produtos.len();
+    let aviso = match (contas.len(), falhas.is_empty()) {
+        (1, true) => format!("{n} jogos de PC na sua conta Microsoft"),
+        (k, true) => format!("{n} jogos de PC em {k} contas Microsoft"),
+        (_, false) => format!("{n} jogos de PC; não li {}", falhas.join("; ")),
+    };
+    publicar(&move |r| { r.ocupado = false; r.aviso = aviso.clone(); r.produtos = produtos.clone(); });
+}
+
+/// Os direitos ativos: uma lista de `{productId, status, sharingSource, ...}`. Sem
+/// repetir produto, e com a marca de Game Pass quando a conta tem o jogo por ele.
+fn direitos_ativos(lista: &serde_json::Value) -> Vec<(String, bool)> {
+    let mut vistos = std::collections::HashSet::new();
+    lista["entitlements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["status"].as_str() == Some("Active"))
+        .filter_map(|e| {
+            let id = e["productId"].as_str()?.to_string();
+            let game_pass = e["isPositron"].as_bool().unwrap_or(false)
+                || e["sharingSource"].as_str().is_some_and(|s| s.contains("GamePass"));
+            vistos.insert(id.clone()).then_some((id, game_pass))
+        })
+        .collect()
+}
+
+/// Nome e arte de cada produto, vinte por pedido. Só o que é jogo para PC.
+fn catalogo(ids: &[(String, bool)]) -> Vec<Produto> {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return Vec::new() };
+    let Ok(cliente) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build() else { return Vec::new() };
+    let game_pass: HashMap<&str, bool> = ids.iter().map(|(id, g)| (id.as_str(), *g)).collect();
+    let mut saida = Vec::new();
+    for lote in ids.chunks(20) {
+        let big: Vec<&str> = lote.iter().map(|(id, _)| id.as_str()).collect();
+        let url = format!(
+            "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={}&market={MERCADO}&languages=pt-br&fieldsTemplate=details",
+            big.join(",")
+        );
+        let resposta = rt.block_on(async { cliente.get(&url).send().await.ok()?.json::<serde_json::Value>().await.ok() });
+        let Some(raiz) = resposta else { continue };
+        saida.extend(produtos_do_catalogo(&raiz, &game_pass));
+    }
+    saida.sort_by(|a, b| a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase()));
+    saida
+}
+
+fn produtos_do_catalogo(raiz: &serde_json::Value, game_pass: &HashMap<&str, bool>) -> Vec<Produto> {
+    let mut saida = Vec::new();
+    for p in raiz["Products"].as_array().into_iter().flatten() {
+        let id = p["ProductId"].as_str().unwrap_or_default();
+        if p["ProductType"].as_str() != Some("Game") {
+            continue;
+        }
+        // Só o que tem pacote para Windows de mesa: o resto é jogo de console.
+        let no_pc = p["DisplaySkuAvailabilities"].as_array().into_iter().flatten().any(|d| {
+            d["Sku"]["Properties"]["Packages"].as_array().into_iter().flatten().any(|pk| {
+                pk["PlatformDependencies"].as_array().into_iter().flatten()
+                    .any(|pd| pd["PlatformName"].as_str() == Some("Windows.Desktop"))
+            })
+        });
+        if !no_pc {
+            continue;
+        }
+        let local = &p["LocalizedProperties"][0];
+        let titulo = local["ProductTitle"].as_str().unwrap_or(id).to_string();
+        let imagens: Vec<&serde_json::Value> = local["Images"].as_array().into_iter().flatten().collect();
+        let capa = ["Poster", "BoxArt", "Tile"]
+            .iter()
+            .find_map(|tipo| imagens.iter().find(|i| i["ImagePurpose"].as_str() == Some(tipo)))
+            .and_then(|i| i["Uri"].as_str())
+            .map(|u| if u.starts_with("//") { format!("https:{u}") } else { u.to_string() })
+            .unwrap_or_default();
+        saida.push(Produto { id: id.to_string(), titulo, capa, game_pass: game_pass.get(id).copied().unwrap_or(false), conta: String::new() });
+    }
+    saida
+}
+
+/// O pacote para PC do produto, e o download dele, com progresso.
+fn baixar(
+    cli: &Path,
+    id: &str,
+    titulo: &str,
+    pasta: &Path,
+    retrato: &Arc<Mutex<(u64, Retrato)>>,
+    processos: &Arc<Mutex<HashMap<String, (std::process::ChildStdin, u32)>>>,
+) {
+    let mudar = |muda: &dyn Fn(&mut Andamento)| {
+        let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
+        muda(r.1.downloads.entry(id.to_string()).or_default());
+        r.0 += 1;
+        drop(r);
+        crate::wake::notify();
+    };
+    if !id.chars().all(|c| c.is_ascii_alphanumeric()) || id.is_empty() {
+        mudar(&|a| a.fim = Some(Err("produto inválido".into())));
+        return;
+    }
+    mudar(&|a| { *a = Andamento { etapa: "achando o pacote para PC".into(), ..Default::default() }; });
+    let escolha = json_cmd(comando_de(cli, id), &["resolve-package", id, "--json", "--market", MERCADO]).ok().and_then(|v| {
+        v["choices"].as_array()?.iter()
+            .find(|c| c["supported"].as_bool() == Some(true) && c["platform"].as_str() == Some("Windows.Desktop"))
+            .and_then(|c| c["contentId"].as_str().map(str::to_string))
+    });
+    let Some(conteudo) = escolha else {
+        mudar(&|a| a.fim = Some(Err("a Microsoft não tem pacote para PC desse jogo".into())));
+        return;
+    };
+    let destino = pasta.join(nome_de_pasta(titulo));
+    if let Err(e) = std::fs::create_dir_all(&destino) {
+        let motivo = format!("não consegui criar a pasta: {e}");
+        mudar(&move |a| a.fim = Some(Err(motivo.clone())));
+        return;
+    }
+    let filho = comando_de(cli, id)
+        .arg("streaming").arg(id).arg(&destino)
+        .args(["--selected-content-id", &conteudo, "--progress-json", "--control-stdin", "--market", MERCADO])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    let mut filho = match filho {
+        Ok(f) => f,
+        Err(e) => {
+            let motivo = e.to_string();
+            mudar(&move |a| a.fim = Some(Err(motivo.clone())));
+            return;
+        }
+    };
+    if let Some(stdin) = filho.stdin.take() {
+        processos.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), (stdin, filho.id()));
+    }
+    let mut ultima_fase = String::new();
+    if let Some(saida) = filho.stdout.take() {
+        for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
+            let Some(json) = linha.strip_prefix("NEXUS_PROGRESS ") else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { continue };
+            let (feito, total) = (v["completedBytes"].as_u64().unwrap_or(0), v["totalBytes"].as_u64().unwrap_or(0));
+            let fase = v["phase"].as_str().unwrap_or_default().to_string();
+            let pct = if total > 0 { feito as f32 / total as f32 * 100.0 } else { 0.0 };
+            let (rate, pausado) = (v["bytesPerSecond"].as_u64().unwrap_or(0), v["paused"].as_bool().unwrap_or(false));
+            let etapa = etapa(&fase).to_string();
+            mudar(&move |a| { a.pct = pct.clamp(0.0, 100.0); a.etapa = etapa.clone(); a.bytes_por_segundo = rate; a.pausado = pausado; });
+            ultima_fase = fase;
+        }
+    }
+    // Cancelado: a linha já sumiu da tela e não deve voltar como erro.
+    let cancelado = processos.lock().unwrap_or_else(|e| e.into_inner()).remove(id).is_none();
+    if cancelado {
+        let _ = filho.wait();
+        return;
+    }
+    let ok = filho.wait().is_ok_and(|s| s.success()) && ultima_fase == "complete";
+    if ok {
+        mudar(&move |a| { a.pct = 100.0; a.fim = Some(Ok(destino.clone())); });
+    } else {
+        let erro = filho.stderr.take().map(|mut e| { let mut s = String::new(); let _ = std::io::Read::read_to_string(&mut e, &mut s); s }).unwrap_or_default();
+        let motivo = erro.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("o download parou").trim().to_string();
+        mudar(&move |a| a.fim = Some(Err(motivo.clone())));
+    }
+}
+
+/// Apaga a pasta de um jogo da conta, e só ela.
+///
+/// A PASTA TEM QUE SER FILHA DIRETA da pasta de jogos e ter o nome que a própria
+/// Vitrine dá: um título estranho nunca vira `..` nem a pasta de jogos inteira.
+fn apagar(titulo: &str) -> std::io::Result<()> {
+    let raiz = pasta_de_jogos();
+    let pasta = pasta_do_jogo(titulo);
+    let filha = pasta.parent() == Some(raiz.as_path())
+        && pasta.file_name().is_some_and(|n| !n.is_empty() && n != "." && n != "..");
+    if !filha {
+        return Err(std::io::Error::other("pasta fora da pasta de jogos"));
+    }
+    match std::fs::remove_dir_all(&pasta) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// Encerra o `xodus-cli streaming` de um download cancelado.
+fn matar(pid: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
+    }
+}
+
+fn etapa(fase: &str) -> &'static str {
+    match fase {
+        "initializing" => "preparando",
+        "downloading" => "baixando",
+        "extracting" | "verifying" => "conferindo e extraindo",
+        "complete" => "no disco",
+        "failed" => "falhou",
+        _ => "baixando",
+    }
+}
+
+/// Um nome de pasta a partir do título: sem o que o Windows recusa.
+fn nome_de_pasta(titulo: &str) -> String {
+    let limpo: String = titulo.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { ' ' } else { c }).collect();
+    let limpo = limpo.trim().trim_end_matches('.').trim().to_string();
+    if limpo.is_empty() { "Jogo da Microsoft Store".into() } else { limpo }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn so_jogos_de_pc_entram_com_a_capa_em_retrato() {
+        let raiz: serde_json::Value = serde_json::from_str(r#"{"Products":[
+            {"ProductId":"9NNX1VVR3KNQ","ProductType":"Game",
+             "LocalizedProperties":[{"ProductTitle":"Forza Horizon 5","Images":[
+                {"ImagePurpose":"Tile","Uri":"//store-images.s-microsoft.com/tile"},
+                {"ImagePurpose":"Poster","Uri":"//store-images.s-microsoft.com/poster"}]}],
+             "DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"PlatformDependencies":[{"PlatformName":"Windows.Desktop"}]}]}}}]},
+            {"ProductId":"9CONSOLE0001","ProductType":"Game","LocalizedProperties":[{"ProductTitle":"Só console"}],
+             "DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"PlatformDependencies":[{"PlatformName":"Windows.Xbox"}]}]}}}]},
+            {"ProductId":"9APP00000001","ProductType":"Application","LocalizedProperties":[{"ProductTitle":"App"}]}]}"#).unwrap();
+        let gp = HashMap::from([("9NNX1VVR3KNQ", true)]);
+        let p = produtos_do_catalogo(&raiz, &gp);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].titulo, "Forza Horizon 5");
+        assert_eq!(p[0].capa, "https://store-images.s-microsoft.com/poster");
+        assert!(p[0].game_pass);
+    }
+
+    /// O formato de verdade (medido com uma conta de 223 direitos): uma lista.
+    #[test]
+    fn os_direitos_vem_numa_lista() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"schema":1,"entitlements":[
+            {"productId":"9NNX1VVR3KNQ","status":"Active","isPositron":false,"sharingSource":"None"},
+            {"productId":"9NNX1VVR3KNQ","status":"Active","isPositron":false,"sharingSource":"None"},
+            {"productId":"9XXXXXXXXXXX","status":"Revoked","isPositron":false,"sharingSource":"None"},
+            {"productId":"9GAMEPASS001","status":"Active","isPositron":true,"sharingSource":"None"}]}"#).unwrap();
+        assert_eq!(direitos_ativos(&v), vec![("9NNX1VVR3KNQ".to_string(), false), ("9GAMEPASS001".to_string(), true)]);
+    }
+
+    #[test]
+    fn o_title_id_sai_do_microsoftgame_config() {
+        let pasta = std::env::temp_dir().join(format!("vitrine-titleid-{}", std::process::id()));
+        std::fs::create_dir_all(&pasta).unwrap();
+        std::fs::write(pasta.join("MicrosoftGame.Config"), "<Game><TitleId>3F327694</TitleId></Game>").unwrap();
+        assert_eq!(title_id(&pasta.join("JOGO.exe")), Some(0x3F32_7694));
+        std::fs::remove_dir_all(&pasta).unwrap();
+    }
+
+    #[test]
+    fn a_pasta_do_jogo_nao_leva_o_que_o_windows_recusa() {
+        assert_eq!(nome_de_pasta("Halo: The Master Chief Collection"), "Halo  The Master Chief Collection");
+        assert_eq!(nome_de_pasta(" ..."), "Jogo da Microsoft Store");
+    }
+}
+
+#[cfg(test)]
+mod conta_do_pc {
+    /// Roda a importação da conta de PC Windows e mostra só o erro do `xodus-cli`, nunca
+    /// o conteúdo da conta.
+    #[test]
+    #[ignore = "usa a conta de verdade"]
+    fn importa_e_mostra_o_erro() {
+        let cli = std::path::PathBuf::from(r"C:\Users\admin\.vt0\release\media\xodus-cli.exe");
+        let json = crate::xbox_windows::conta_json().expect("conta de PC");
+        let v: serde_json::Value = serde_json::from_slice(&json).expect("json");
+        let chaves = |x: &serde_json::Value| x.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        println!("chaves: raiz {:?} | device {:?} | user {:?} | sts {:?}", chaves(&v), chaves(&v["device"]), chaves(&v["user"]), chaves(&v["user"]["sts"]));
+        let mut filho = std::process::Command::new(&cli).arg("import-account")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        use std::io::Write;
+        filho.stdin.take().unwrap().write_all(&json).unwrap();
+        let saida = filho.wait_with_output().unwrap();
+        println!("status {:?}\nstdout {}\nstderr {}", saida.status, String::from_utf8_lossy(&saida.stdout), String::from_utf8_lossy(&saida.stderr));
+    }
+}
+
+#[cfg(test)]
+mod biblioteca_real {
+    /// A biblioteca de verdade, até os produtos com nome e capa. Imprime só contagens e
+    /// três títulos.
+    #[test]
+    #[ignore = "usa a conta de verdade"]
+    fn a_biblioteca_vira_jogos_de_pc() {
+        let cli = std::path::PathBuf::from(r"C:\Users\admin\.vt0\release\media\xodus-cli.exe");
+        let lista = super::json(&cli, &["library", "--json", "--market", super::MERCADO]).expect("biblioteca");
+        let ids = super::direitos_ativos(&lista);
+        let produtos = super::catalogo(&ids);
+        println!("direitos {} | jogos de PC {} | com capa {}", ids.len(), produtos.len(), produtos.iter().filter(|p| !p.capa.is_empty()).count());
+        for p in produtos.iter().take(3) { println!("  {} {}", p.id, p.titulo); }
+        assert!(!produtos.is_empty());
+    }
+}

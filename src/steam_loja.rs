@@ -1,0 +1,610 @@
+//! A conta Steam pela web, a biblioteca comprada e o download pelo cliente Steam —
+//! o mesmo desenho do Hydra-xbox-steam (`src/main/services/steam-account`).
+//!
+//! O LOGIN acontece na PÁGINA REAL da Valve, num Chrome com perfil próprio da Vitrine
+//! (`vitrine.exe --login-steam`). A Vitrine nunca vê senha nem Steam Guard: depois do
+//! login, ela lê o `webapi_token` que a própria página expõe em
+//! `#application_config` (o mecanismo do Playnite). O token dura poucas horas, o
+//! cookie do perfil dura muito mais: quando o token vence, `--login-steam --silencioso`
+//! abre a mesma página sem janela e lê um token novo.
+//!
+//! A BIBLIOTECA vem de `IPlayerService/GetOwnedGames` e, junto, dos jogos da família
+//! (`IFamilyGroupsService`), e fica em cache no disco para aparecer já na abertura.
+//!
+//! O DOWNLOAD é do cliente Steam: os bytes vêm dos CDNs da Valve, cifrados por depot,
+//! e só o cliente autenticado sabe montá-los. O auxiliar `steam_achievements` chama
+//! `IClientAppManager::InstallApp` (o botão "Instalar" da Steam, sem abrir a janela
+//! dela) e lê o progresso por byte de `GetUpdateInfo`. Se o auxiliar falhar, cai no
+//! `steam://install/<appid>`, que sempre funciona, só que abrindo o diálogo.
+use std::collections::HashMap;
+use std::io::BufRead;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const PREFIXO: &str = "steam-loja:";
+const LOGIN_URL: &str = "https://store.steampowered.com/login/?redir=explore%2F";
+const EXPLORE_URL: &str = "https://store.steampowered.com/explore/";
+
+/// Um jogo da conta Steam.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Jogo {
+    pub appid: u32,
+    pub titulo: String,
+    /// Veio da família (Family Sharing), e não de compra própria.
+    #[serde(default)]
+    pub familia: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Andamento {
+    pub pct: f32,
+    pub etapa: String,
+    pub bytes_por_segundo: u64,
+    pub pausado: bool,
+    /// `Some(Ok)` instalado; `Some(Err)`; `None` andando.
+    pub fim: Option<Result<(), String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Retrato {
+    /// O nome da conta (ou o SteamID). `None` sem login.
+    pub conta: Option<String>,
+    pub ocupado: bool,
+    pub aviso: String,
+    pub jogos: Vec<Jogo>,
+    pub downloads: HashMap<u32, Andamento>,
+}
+
+pub enum Comando {
+    /// Abre a sessão guardada e a biblioteca em cache, e atualiza por trás.
+    Estado,
+    Entrar,
+    Biblioteca,
+    Baixar(u32),
+    Esquecer(u32),
+}
+
+pub struct Servico {
+    comandos: mpsc::Sender<Comando>,
+    retrato: Arc<Mutex<(u64, Retrato)>>,
+}
+
+impl Servico {
+    pub fn start() -> Self {
+        let (comandos, entrada) = mpsc::channel::<Comando>();
+        let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();
+        let compartilhado = retrato.clone();
+        let _ = std::thread::Builder::new().name("vitrine-steam-loja".into()).spawn(move || laco(entrada, compartilhado));
+        let servico = Self { comandos, retrato };
+        servico.send(Comando::Estado);
+        servico
+    }
+
+    pub fn send(&self, comando: Comando) {
+        let _ = self.comandos.send(comando);
+    }
+
+    pub fn poll(&self, visto: &mut u64) -> Option<Retrato> {
+        let r = self.retrato.lock().unwrap_or_else(|e| e.into_inner());
+        if r.0 == *visto {
+            return None;
+        }
+        *visto = r.0;
+        Some(r.1.clone())
+    }
+}
+
+type Compartilhado = Arc<Mutex<(u64, Retrato)>>;
+
+fn publicar(r: &Compartilhado, muda: impl FnOnce(&mut Retrato)) {
+    let mut g = r.lock().unwrap_or_else(|e| e.into_inner());
+    muda(&mut g.1);
+    g.0 += 1;
+    drop(g);
+    crate::wake::notify();
+}
+
+fn raiz() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine")
+}
+
+/// O token e o SteamID, cifrados pelo DPAPI do usuário.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Sessao {
+    steamid: String,
+    token: String,
+}
+
+fn ler_sessao() -> Option<Sessao> {
+    let texto = crate::secrets::load(&raiz().join("steam-sessao.bin")).ok()?;
+    serde_json::from_str(&texto).ok()
+}
+
+fn salvar_sessao(s: &Sessao) -> Result<(), String> {
+    let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+    crate::secrets::save_account(&raiz().join("steam-sessao.bin"), &json).map_err(|e| e.to_string())
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Cache {
+    conta: String,
+    jogos: Vec<Jogo>,
+}
+
+fn ler_cache() -> Option<Cache> {
+    serde_json::from_slice(&std::fs::read(raiz().join("steam-jogos.json")).ok()?).ok()
+}
+
+fn salvar_cache(c: &Cache) {
+    if let Ok(json) = serde_json::to_vec(c) {
+        let _ = std::fs::create_dir_all(raiz());
+        let _ = std::fs::write(raiz().join("steam-jogos.json"), json);
+    }
+}
+
+fn laco(entrada: mpsc::Receiver<Comando>, r: Compartilhado) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    let mut sessao = ler_sessao();
+    for pedido in entrada {
+        match pedido {
+            Comando::Estado => {
+                if let Some(c) = ler_cache().filter(|_| sessao.is_some()) {
+                    publicar(&r, |x| {
+                        x.conta = Some(c.conta.clone()).filter(|c| !c.is_empty());
+                        x.jogos = c.jogos.clone();
+                    });
+                }
+                if sessao.is_some() {
+                    biblioteca(&rt, &mut sessao, &r);
+                }
+            }
+            Comando::Entrar => {
+                publicar(&r, |x| { x.ocupado = true; x.aviso = "entre na sua conta Steam na janela que abriu".into(); });
+                let ok = login(false);
+                sessao = ler_sessao();
+                publicar(&r, |x| {
+                    x.ocupado = false;
+                    x.aviso = if ok && sessao.is_some() { String::new() } else { "o login da Steam não terminou".into() };
+                });
+                if ok && sessao.is_some() {
+                    biblioteca(&rt, &mut sessao, &r);
+                }
+            }
+            Comando::Biblioteca => biblioteca(&rt, &mut sessao, &r),
+            Comando::Baixar(appid) => {
+                let r = r.clone();
+                let _ = std::thread::Builder::new().name("vitrine-steam-download".into()).spawn(move || baixar(appid, &r));
+            }
+            Comando::Esquecer(appid) => publicar(&r, |x| { x.downloads.remove(&appid); }),
+        }
+    }
+}
+
+/// Abre `vitrine.exe --login-steam` e espera. `silencioso`: sem janela, só pelo cookie.
+fn login(silencioso: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut c = std::process::Command::new(exe);
+    c.arg("--login-steam");
+    if silencioso {
+        c.arg("--silencioso").creation_flags(CREATE_NO_WINDOW);
+    }
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c.status().is_ok_and(|s| s.success())
+}
+
+#[derive(Debug)]
+enum Falha {
+    /// O token venceu ou foi recusado: renovar pelo cookie e tentar de novo.
+    Sessao,
+    Outra(String),
+}
+
+async fn get_json(client: &reqwest::Client, url: &str, params: &[(&str, &str)]) -> Result<serde_json::Value, Falha> {
+    // A Steam devolve 429 mesmo sem uso recente; o Playnite tenta de novo, e aqui também.
+    for tentativa in 0..4 {
+        let resposta = client.get(url).query(params).timeout(Duration::from_secs(30)).send().await
+            .map_err(|e| Falha::Outra(format!("a Steam não respondeu ({e})")))?;
+        match resposta.status().as_u16() {
+            200..=299 => {
+                let corpo = resposta.bytes().await.map_err(|_| Falha::Outra("a Steam cortou a resposta".into()))?;
+                return serde_json::from_slice(&corpo).map_err(|_| Falha::Outra("a Steam respondeu algo ilegível".into()));
+            }
+            401 | 403 => return Err(Falha::Sessao),
+            429 if tentativa < 3 => tokio::time::sleep(Duration::from_secs(4)).await,
+            s => return Err(Falha::Outra(format!("a Steam recusou (HTTP {s})"))),
+        }
+    }
+    Err(Falha::Outra("a Steam pediu para esperar um pouco".into()))
+}
+
+/// Os jogos comprados e os da família, sem repetir.
+async fn jogos_da_conta(s: &Sessao) -> Result<(Vec<Jogo>, Option<String>), Falha> {
+    let client = reqwest::Client::new();
+    let dono = get_json(&client, "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/", &[
+        ("access_token", &s.token), ("steamid", &s.steamid), ("format", "json"),
+        ("include_appinfo", "true"), ("include_played_free_games", "true"),
+    ]).await?;
+    let mut jogos: Vec<Jogo> = dono["response"]["games"].as_array().into_iter().flatten().filter_map(|g| {
+        let appid = g["appid"].as_u64()? as u32;
+        let titulo = g["name"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| format!("Steam {appid}"));
+        Some(Jogo { appid, titulo, familia: false })
+    }).collect();
+    if jogos.is_empty() {
+        // Conta válida sem jogo nenhum quase sempre é perfil privado.
+        return Err(Falha::Outra("a Steam não devolveu nenhum jogo (o perfil está privado?)".into()));
+    }
+    // A família vem junto: um jogo dela é tão jogável quanto um comprado.
+    if let Ok(grupo) = get_json(&client, "https://api.steampowered.com/IFamilyGroupsService/GetFamilyGroupForUser/v1/", &[
+        ("access_token", &s.token), ("steamid", &s.steamid),
+    ]).await {
+        if let Some(id) = grupo["response"]["family_groupid"].as_str().filter(|_| grupo["response"]["is_not_member_of_any_group"] != true) {
+            if let Ok(lista) = get_json(&client, "https://api.steampowered.com/IFamilyGroupsService/GetSharedLibraryApps/v1/", &[
+                ("access_token", &s.token), ("steamid", &s.steamid), ("family_groupid", id),
+            ]).await {
+                let meus: std::collections::HashSet<u32> = jogos.iter().map(|j| j.appid).collect();
+                for a in lista["response"]["apps"].as_array().into_iter().flatten() {
+                    let Some(appid) = a["appid"].as_u64().map(|v| v as u32) else { continue };
+                    if meus.contains(&appid) {
+                        continue;
+                    }
+                    let titulo = a["name"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| format!("Steam {appid}"));
+                    jogos.push(Jogo { appid, titulo, familia: true });
+                }
+            }
+        }
+    }
+    jogos.sort_by(|a, b| a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase()));
+    let nome = get_json(&client, "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/", &[
+        ("access_token", &s.token), ("steamids", &s.steamid),
+    ]).await.ok().and_then(|v| v["response"]["players"][0]["personaname"].as_str().map(str::to_string));
+    Ok((jogos, nome))
+}
+
+fn biblioteca(rt: &tokio::runtime::Runtime, sessao: &mut Option<Sessao>, r: &Compartilhado) {
+    let Some(s) = sessao.clone() else {
+        publicar(r, |x| x.aviso = "entre com a Steam em Configurações → Xbox".into());
+        return;
+    };
+    publicar(r, |x| { x.ocupado = true; x.aviso = "lendo sua biblioteca da Steam".into(); });
+    let mut resultado = rt.block_on(jogos_da_conta(&s));
+    if matches!(resultado, Err(Falha::Sessao)) {
+        // O token venceu: um novo pelo cookie, sem janela, e mais uma tentativa.
+        if login(true) {
+            *sessao = ler_sessao();
+            if let Some(nova) = sessao.clone() {
+                resultado = rt.block_on(jogos_da_conta(&nova));
+            }
+        }
+    }
+    match resultado {
+        Ok((jogos, nome)) => {
+            let conta = nome.unwrap_or_else(|| s.steamid.clone());
+            salvar_cache(&Cache { conta: conta.clone(), jogos: jogos.clone() });
+            let n = jogos.len();
+            publicar(r, |x| {
+                x.ocupado = false;
+                x.conta = Some(conta);
+                x.jogos = jogos;
+                x.aviso = format!("{n} jogos da Steam na sua conta");
+            });
+        }
+        Err(Falha::Sessao) => publicar(r, |x| {
+            x.ocupado = false;
+            x.conta = None;
+            x.aviso = "a sessão da Steam venceu: entre de novo em Configurações → Xbox".into();
+        }),
+        Err(Falha::Outra(motivo)) => publicar(r, |x| { x.ocupado = false; x.aviso = motivo; }),
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* O download, pelo cliente Steam                                            */
+/* ------------------------------------------------------------------------ */
+
+fn auxiliar() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let pasta = exe.parent()?;
+    [pasta.join("steam_achievements.exe"), pasta.join("media/steam_achievements.exe")].into_iter().find(|p| p.is_file())
+}
+
+/// Pede a instalação ao cliente Steam e acompanha até ficar jogável.
+fn baixar(appid: u32, r: &Compartilhado) {
+    let mudar = |muda: &dyn Fn(&mut Andamento)| publicar(r, |x| muda(x.downloads.entry(appid).or_default()));
+    mudar(&|a| *a = Andamento { etapa: "pedindo à Steam".into(), ..Default::default() });
+    let Some(steam) = crate::installed::steam_root() else {
+        mudar(&|a| a.fim = Some(Err("o cliente Steam não está instalado: é ele quem baixa".into())));
+        return;
+    };
+    let steam = steam.to_string_lossy().into_owned();
+    let aux = auxiliar();
+    // 1. Pelo auxiliar: a Steam baixa quieta, sem roubar a tela.
+    let sem_dialogo = aux.as_ref().and_then(|aux| {
+        let saida = std::process::Command::new(aux).args([&steam, &appid.to_string(), "install"])
+            .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .output().ok()?;
+        let v: serde_json::Value = serde_json::from_slice(String::from_utf8_lossy(&saida.stdout).lines().last()?.as_bytes()).ok()?;
+        (v["status"] == "app" && v["result"] == 0).then_some(())
+    }).is_some();
+    // 2. Senão, o diálogo da própria Steam.
+    if !sem_dialogo {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &format!("steam://install/{appid}")])
+            .creation_flags(CREATE_NO_WINDOW).status();
+        mudar(&|a| a.etapa = "confirme a instalação na janela da Steam".into());
+    }
+    acompanhar(appid, &steam, aux.as_deref(), r);
+}
+
+/// Lê o progresso até o jogo estar instalado. O FIM é decidido pelo ESTADO, nunca por a
+/// barra ter chegado a 100%: depois do último byte ainda há descompactação.
+fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compartilhado) {
+    let mudar = |muda: &dyn Fn(&mut Andamento)| publicar(r, |x| muda(x.downloads.entry(appid).or_default()));
+    let inicio = Instant::now();
+    // Carência: logo depois do pedido, a Steam ainda mostra o estado ANTERIOR, que
+    // para um app já instalado parece "concluído".
+    let carencia = Duration::from_secs(5);
+    let filho = aux.and_then(|aux| std::process::Command::new(aux).args([steam, &appid.to_string(), "watch-install", "1000"])
+        .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null()).spawn().ok());
+    if let Some(mut filho) = filho {
+        let _entrada = filho.stdin.take(); // fechar a entrada encerra o auxiliar
+        if let Some(saida) = filho.stdout.take() {
+            let mut anterior: Option<(u64, u64)> = None;
+            for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&linha) else { continue };
+                if v["status"] != "tick" {
+                    continue;
+                }
+                let app = &v["apps"][0];
+                let p = &app["progress"];
+                let n = |k: &str| p[k].as_u64().unwrap_or(0);
+                let (dl, to_dl, st, to_st) = (n("bytes_downloaded"), n("bytes_to_download"), n("bytes_staged"), n("bytes_to_stage"));
+                let usavel = p["trusted"] == true && (to_dl > 0 || to_st > 0);
+                let instalado = app["installed"] == true;
+                let baixando = app["downloading"] == true;
+                let pausado = app["paused"] == true;
+                let pendente = usavel && (dl < to_dl || st < to_st);
+                let pronto = inicio.elapsed() > carencia && instalado && !baixando && !pausado && !pendente;
+                let at = v["at"].as_u64().unwrap_or(0);
+                let velocidade = anterior.filter(|(t, _)| at > *t).map(|(t, b)| dl.saturating_sub(b) * 1000 / (at - t)).unwrap_or(0);
+                anterior = Some((at, dl));
+                let pct = if pronto { 100.0 } else if usavel && to_dl > 0 { dl as f32 / to_dl as f32 * 100.0 } else { 0.0 };
+                let etapa = if pausado { "pausado na Steam" } else if usavel && dl >= to_dl && st < to_st { "instalando" } else if baixando { "baixando" } else { "na fila da Steam" };
+                mudar(&|a| {
+                    a.pct = pct;
+                    a.bytes_por_segundo = velocidade;
+                    a.pausado = pausado;
+                    a.etapa = etapa.into();
+                    if pronto {
+                        a.fim = Some(Ok(()));
+                    }
+                });
+                if pronto || inicio.elapsed() > Duration::from_secs(12 * 3600) {
+                    break;
+                }
+            }
+        }
+        let _ = filho.kill();
+        let _ = filho.wait();
+        if r.lock().unwrap_or_else(|e| e.into_inner()).1.downloads.get(&appid).is_some_and(|a| a.fim.is_some()) {
+            return;
+        }
+    }
+    // Reserva: o `appmanifest` no disco, de 3 em 3 segundos.
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        if let Some((pct, pronto)) = manifesto(appid) {
+            let pronto = pronto && inicio.elapsed() > carencia;
+            mudar(&|a| {
+                a.pct = if pronto { 100.0 } else { pct };
+                a.etapa = "baixando".into();
+                if pronto {
+                    a.fim = Some(Ok(()));
+                }
+            });
+            if pronto {
+                return;
+            }
+        }
+        if inicio.elapsed() > Duration::from_secs(12 * 3600) {
+            return;
+        }
+    }
+}
+
+/// (porcentagem, instalado por inteiro) a partir do `appmanifest_<appid>.acf`.
+fn manifesto(appid: u32) -> Option<(f32, bool)> {
+    let raiz = crate::installed::steam_root()?;
+    let arquivo = crate::installed::steam_libraries(&raiz).into_iter()
+        .map(|l| l.join(format!("appmanifest_{appid}.acf"))).find(|p| p.is_file())?;
+    let texto = std::fs::read_to_string(arquivo).ok()?;
+    let pares = crate::installed::parse_vdf(&texto);
+    let valor = |k: &str| pares.iter().find(|p| p.key == k).and_then(|p| p.value.parse::<u64>().ok()).unwrap_or(0);
+    let (feito, total, flags) = (valor("BytesDownloaded"), valor("BytesToDownload"), valor("StateFlags"));
+    let pct = if total > 0 { feito as f32 / total as f32 * 100.0 } else { 0.0 };
+    // 4 = totalmente instalado; 1024/256 = atualização em andamento.
+    Some((pct, flags & 4 != 0 && flags & (256 | 1024) == 0))
+}
+
+/* ------------------------------------------------------------------------ */
+/* `vitrine.exe --login-steam`: a página da Valve num Chrome com perfil próprio */
+/* ------------------------------------------------------------------------ */
+
+/// O processo do login. Saída: 0 entrou (sessão salva), 1 a pessoa fechou ou o cookie
+/// morreu (no silencioso), 2 erro.
+pub fn run_login(silencioso: bool) -> ! {
+    let codigo = match tokio::runtime::Runtime::new() {
+        Ok(rt) => match rt.block_on(login_cdp(silencioso)) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("{e}");
+                2
+            }
+        },
+        Err(_) => 2,
+    };
+    std::process::exit(codigo)
+}
+
+fn navegador() -> Option<PathBuf> {
+    let raizes: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        .iter().filter_map(|v| std::env::var_os(v).map(PathBuf::from)).collect();
+    [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe", r"BraveSoftware\Brave-Browser\Application\brave.exe"]
+        .iter().flat_map(|c| raizes.iter().map(move |r| r.join(c))).find(|p| p.is_file())
+}
+
+/// O que a página expõe para si mesma em `#application_config`.
+const LER_TOKEN: &str = r#"(() => {
+  const n = document.querySelector('#application_config');
+  return JSON.stringify({ url: location.href,
+    cfg: n ? n.getAttribute('data-store_user_config') : null,
+    info: n ? n.getAttribute('data-userinfo') : null });
+})()"#;
+
+/// O token da página, se ela estiver logada.
+fn token_da_pagina(valor: &str) -> (String, Option<Sessao>) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(valor) else { return (String::new(), None) };
+    let url = v["url"].as_str().unwrap_or("").to_string();
+    let cfg: serde_json::Value = v["cfg"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    let info: serde_json::Value = v["info"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    let sessao = match (info["logged_in"].as_bool(), info["steamid"].as_str(), cfg["webapi_token"].as_str()) {
+        (Some(true), Some(id), Some(t)) if !id.is_empty() && !t.is_empty() => Some(Sessao { steamid: id.into(), token: t.into() }),
+        _ => None,
+    };
+    (url, sessao)
+}
+
+async fn login_cdp(silencioso: bool) -> Result<i32, String> {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let exe = navegador().ok_or("a Vitrine precisa do Chrome (ou Edge) para mostrar a página da Steam")?;
+    let perfil = raiz().join("steam-chrome");
+    let _ = std::fs::create_dir_all(&perfil);
+    let porta = perfil.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&porta);
+    let mut args = vec![
+        "--remote-debugging-port=0".to_string(),
+        format!("--user-data-dir={}", perfil.display()),
+        "--no-first-run".into(), "--no-default-browser-check".into(), "--disable-extensions".into(),
+        "--disable-sync".into(), "--disable-default-apps".into(),
+    ];
+    if silencioso {
+        args.push("--headless=new".into());
+        args.push(EXPLORE_URL.into());
+    } else {
+        args.push("--window-size=520,780".into());
+        args.push(format!("--app={LOGIN_URL}"));
+    }
+    let mut filho = tokio::process::Command::new(&exe).args(&args)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .kill_on_drop(true).spawn().map_err(|e| format!("não abri o navegador: {e}"))?;
+
+    let inicio = Instant::now();
+    let ws_url = loop {
+        if let Ok(texto) = std::fs::read_to_string(&porta) {
+            let mut l = texto.lines();
+            if let (Some(p), Some(c)) = (l.next(), l.next()) {
+                break format!("ws://127.0.0.1:{}{}", p.trim(), c.trim());
+            }
+        }
+        if inicio.elapsed() > Duration::from_secs(30) {
+            return Err("o navegador não respondeu".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.map_err(|e| format!("DevTools: {e}"))?;
+    let (mut sink, mut stream) = ws.split();
+    let mut proximo = 0u64;
+    let mut sessao_cdp: Option<String> = None;
+
+    // Manda e espera a resposta daquele pedido. `None`: o navegador fechou.
+    macro_rules! pedir {
+        ($metodo:expr, $params:expr) => {{
+            proximo += 1;
+            let id = proximo;
+            let mut msg = json!({ "id": id, "method": $metodo, "params": $params });
+            if let Some(s) = &sessao_cdp {
+                msg["sessionId"] = json!(s);
+            }
+            if sink.send(Message::Text(msg.to_string())).await.is_err() {
+                None
+            } else {
+                let mut resposta = None;
+                while let Some(m) = stream.next().await {
+                    let Ok(Message::Text(t)) = m else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                    if v["id"].as_u64() == Some(id) {
+                        resposta = Some(v);
+                        break;
+                    }
+                }
+                resposta
+            }
+        }};
+    }
+
+    // A página que o navegador abriu.
+    let alvos = pedir!("Target.getTargets", json!({})).ok_or("o navegador fechou")?;
+    let alvo = alvos["result"]["targetInfos"].as_array()
+        .and_then(|a| a.iter().find(|t| t["type"] == "page")).and_then(|t| t["targetId"].as_str())
+        .ok_or("o navegador não abriu uma página")?.to_string();
+    let anexo = pedir!("Target.attachToTarget", json!({ "targetId": alvo, "flatten": true })).ok_or("o navegador fechou")?;
+    sessao_cdp = Some(anexo["result"]["sessionId"].as_str().ok_or("sem sessão da página")?.to_string());
+
+    let limite = if silencioso { Duration::from_secs(25) } else { Duration::from_secs(20 * 60) };
+    let mut mandou_explorar = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let Some(v) = pedir!("Runtime.evaluate", json!({ "expression": LER_TOKEN, "returnByValue": true })) else {
+            return Ok(1); // a pessoa fechou a janela
+        };
+        let (url, achou) = token_da_pagina(v["result"]["result"]["value"].as_str().unwrap_or(""));
+        if let Some(s) = achou {
+            salvar_sessao(&s)?;
+            let _ = pedir!("Browser.close", json!({}));
+            let _ = filho.kill().await;
+            return Ok(0);
+        }
+        if silencioso && url.contains("/login") {
+            // O cookie também morreu: só com a pessoa.
+            let _ = pedir!("Browser.close", json!({}));
+            return Ok(1);
+        }
+        // Logado numa página da loja que não traz a configuração: vai para a que traz.
+        if !mandou_explorar && url.starts_with("https://store.steampowered.com") && !url.contains("/login") && !url.contains("/explore") {
+            mandou_explorar = true;
+            let _ = pedir!("Page.navigate", json!({ "url": EXPLORE_URL }));
+        }
+        if inicio.elapsed() > limite {
+            let _ = pedir!("Browser.close", json!({}));
+            return Ok(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn le_o_token_so_com_a_pagina_logada() {
+        let logado = serde_json::json!({
+            "url": "https://store.steampowered.com/explore/",
+            "cfg": r#"{"webapi_token":"abc123"}"#,
+            "info": r#"{"logged_in":true,"steamid":"76561198000000000"}"#,
+        }).to_string();
+        let (url, s) = token_da_pagina(&logado);
+        assert!(url.contains("explore"));
+        let s = s.expect("logado");
+        assert_eq!(s.steamid, "76561198000000000");
+        assert_eq!(s.token, "abc123");
+        let deslogado = serde_json::json!({ "url": "https://store.steampowered.com/login/", "cfg": null, "info": null }).to_string();
+        assert!(token_da_pagina(&deslogado).1.is_none());
+        let sem_token = serde_json::json!({ "url": "x", "cfg": "{}", "info": r#"{"logged_in":true,"steamid":"1"}"# }).to_string();
+        assert!(token_da_pagina(&sem_token).1.is_none());
+    }
+}

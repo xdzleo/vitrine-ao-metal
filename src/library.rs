@@ -108,6 +108,9 @@ pub struct Library {
 /// Nao ha download deste titulo. Escolhido fora da faixa 0..=100 de propósito:
 /// zero seria "baixando, 0%", que e um estado de verdade e diferente.
 pub const SEM_DOWNLOAD: u8 = 255;
+/// Jogo da conta Microsoft que já está no disco (`xbox_loja`): o botão vira Jogar. Fica
+/// fora de 0..=100, então nada o desenha como progresso.
+pub const INSTALADO: u8 = 254;
 
 impl Library {
     /// Copia um registro preservando favoritos, alvos e estado local.

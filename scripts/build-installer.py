@@ -81,15 +81,20 @@ def main():
         payload['media/'+name if name=='hydra_torrent_bridge.dll' else 'licenses/hydra-torrent/'+name]=data
     for name in ['provenance.json','NOTICES.md']:
         add(ROOT/'vendor/hydra-torrent'/name,'licenses/hydra-torrent/'+name)
-    for pasta,nome in [('innoextract','innoextract.exe'),('unarc-host','unarc_host.exe')]:
+    for pasta,nome in [('innoextract','innoextract.exe'),('unarc-host','unarc_host.exe'),('xodus','xodus-cli.exe')]:
         origem=json.loads((ROOT/'vendor'/pasta/'provenance.json').read_text())
+        # O Xodus leva o serviço e o runtime aberto do Nexus para dentro de media/.
+        destinos={nome:'media/'+nome}
+        if pasta=='xodus': destinos.update({'xodus-service.exe':'media/xodus-service.exe','xgameruntime.dll':'media/xbox-runtime/xgameruntime.dll','gamingtcui.dll':'media/xbox-runtime/gamingtcui.dll'})
         for name,expected in origem['files'].items():
-            path=ROOT/'target/release/media'/name if name==nome else ROOT/'vendor'/pasta/name
+            path=ROOT/'target/release'/destinos[name] if name in destinos else ROOT/'vendor'/pasta/name
             data=path.read_bytes()
             if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified DODI tool: '+name)
-            payload['media/'+name if name==nome else 'licenses/'+pasta+'/'+name]=data
+            payload[destinos.get(name,'licenses/'+pasta+'/'+name)]=data
         add(ROOT/'vendor'/pasta/'provenance.json','licenses/'+pasta+'/provenance.json')
     add(ROOT/'vendor/innoextract/NOTICES.md','licenses/innoextract/NOTICES.md')
+    add(ROOT/'vendor/xodus/LICENSE-GPL-3.0.txt','licenses/xodus/LICENSE-GPL-3.0.txt')
+    add(ROOT/'vendor/xodus/LICENSE-xgameruntime-LGPL-2.1.txt','licenses/xodus/LICENSE-xgameruntime-LGPL-2.1.txt')
     media=json.loads((ROOT/'vendor/media/provenance.json').read_text())
     for name,expected in media['files'].items():
         data=(ROOT/'target/release/media'/name).read_bytes()

@@ -222,6 +222,62 @@ impl XboxSignedClient {
         Ok((xauth, sisu))
     }
 
+    // Trazido do xau-web: o login de PC Windows (ver `src/xbox_windows.rs` da Vitrine).
+    /// `POST https://device.auth.xboxlive.com/device/authenticate` with
+    /// `AuthMethod: RPS`: the device token of a registered Windows device,
+    /// from the device ticket of its MSA device account (see the
+    /// `msa-device` crate). Same request as xal's `get_device_token_rps`.
+    pub async fn request_device_token_rps(&self, rps_ticket: &str) -> Result<XboxAuthResponse> {
+        let body = RpsDeviceTokenRequestBody {
+            relying_party: consts::XBOX_AUTH_RELYING_PARTY,
+            token_type: "JWT",
+            properties: RpsDeviceTokenProperties {
+                auth_method: "RPS",
+                rps_ticket: rps_ticket.to_string(),
+                site_name: "user.auth.xboxlive.com",
+                version: "10.0.22621",
+                proof_key: self.signer.proof_key().clone(),
+            },
+        };
+        self.signed_post(consts::XBOX_DEVICE_AUTH_URL, "", &body)
+            .await
+    }
+
+    /// `POST https://sisu.xboxlive.com/authorize` for an RST2 user ticket,
+    /// which goes in as-is (no `t=` prefix). Same request as xal's
+    /// `sisu_authorize_rps`; an RPS device token is refused with a plain
+    /// MSA access token (401), it needs this device-bound ticket.
+    pub async fn sisu_auth_rps(
+        &self,
+        user_ticket: &str,
+        client_id: &str,
+        device_token: &str,
+    ) -> Result<XboxSisuResponse> {
+        self.sisu_auth_rps_for(user_ticket, client_id, device_token, None)
+            .await
+    }
+
+    /// As [`Self::sisu_auth_rps`], with the `AuthorizationToken` issued
+    /// for `relying_party` instead of Xbox Live.
+    pub async fn sisu_auth_rps_for(
+        &self,
+        user_ticket: &str,
+        client_id: &str,
+        device_token: &str,
+        relying_party: Option<&str>,
+    ) -> Result<XboxSisuResponse> {
+        let body = RpsSisuRequestBody {
+            access_token: user_ticket.to_string(),
+            app_id: client_id.to_string(),
+            device_token: device_token.to_string(),
+            sandbox: "RETAIL",
+            site_name: "user.auth.xboxlive.com",
+            relying_party: relying_party.map(str::to_string),
+            proof_key: self.signer.proof_key().clone(),
+        };
+        self.signed_post(consts::SISU_AUTH_URL, "", &body).await
+    }
+
     async fn signed_post<B: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         url: &str,
@@ -318,6 +374,49 @@ struct SisuAuthRequestBody {
     site_name: &'static str,
     #[serde(rename = "RelyingParty")]
     relying_party: String,
+    #[serde(rename = "ProofKey")]
+    proof_key: ProofKey,
+}
+
+#[derive(Debug, Serialize)]
+struct RpsDeviceTokenRequestBody {
+    #[serde(rename = "RelyingParty")]
+    relying_party: &'static str,
+    #[serde(rename = "TokenType")]
+    token_type: &'static str,
+    #[serde(rename = "Properties")]
+    properties: RpsDeviceTokenProperties,
+}
+
+#[derive(Debug, Serialize)]
+struct RpsDeviceTokenProperties {
+    #[serde(rename = "AuthMethod")]
+    auth_method: &'static str,
+    #[serde(rename = "RpsTicket")]
+    rps_ticket: String,
+    #[serde(rename = "SiteName")]
+    site_name: &'static str,
+    #[serde(rename = "Version")]
+    version: &'static str,
+    #[serde(rename = "ProofKey")]
+    proof_key: ProofKey,
+}
+
+#[derive(Debug, Serialize)]
+struct RpsSisuRequestBody {
+    #[serde(rename = "AccessToken")]
+    access_token: String,
+    #[serde(rename = "AppId")]
+    app_id: String,
+    #[serde(rename = "DeviceToken")]
+    device_token: String,
+    #[serde(rename = "Sandbox")]
+    sandbox: &'static str,
+    #[serde(rename = "SiteName")]
+    site_name: &'static str,
+    /// Absent: the Xbox Live token. Set: a token for that party.
+    #[serde(rename = "RelyingParty", skip_serializing_if = "Option::is_none")]
+    relying_party: Option<String>,
     #[serde(rename = "ProofKey")]
     proof_key: ProofKey,
 }

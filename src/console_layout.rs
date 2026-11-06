@@ -180,6 +180,7 @@ pub fn draw(
                 "Catálogo",
                 "Downloads",
                 "Aplicativos",
+                "Amigos",
                 "Configurações",
                 "Energia",
             ];
@@ -189,7 +190,7 @@ pub fn draw(
             let gap = s(8.);
             let nav_y = s(130.);
             let bar_h = s(76.);
-            let bw = (s(1760.) - s(12.) - gap * 5.) / 6.;
+            let bw = (s(1760.) - s(12.) - gap * 6.) / 7.;
             glass::panel(list, x, nav_y, s(1760.), bar_h, bar_h * 0.5, scale);
             // A lente do menu: acesa com o foco na fileira, um marcador quando não.
             glass::lens(
@@ -203,7 +204,7 @@ pub fn draw(
                 color,
                 scale,
             );
-            let glyphs = [icon::LIBRARY, icon::SHOP, icon::DOWNLOAD, icon::APPS, icon::SETTINGS, icon::POWER];
+            let glyphs = [icon::LIBRARY, icon::SHOP, icon::DOWNLOAD, icon::APPS, icon::ACCOUNT, icon::SETTINGS, icon::POWER];
             for (i, label) in labels.iter().enumerate() {
                 let e = (1. - (i as f32 - nav_at).abs()).clamp(0., 1.);
                 let lx = x + s(6.) + i as f32 * (bw + gap);
@@ -435,6 +436,7 @@ pub fn draw(
                 "Capturar imagem",
                 if ui.capture.recording {"Parar gravação"}else{"Gravar vídeo"},
                 "Desempenho",
+                "Amigos",
             ];
             // A janela de sete opções rola de verdade, recortada na própria faixa.
             let start_at = m.list_scroll.get(ui.console.selected.saturating_sub(6) as f32);
@@ -467,7 +469,8 @@ pub fn draw(
                         6 => icon::POWER,
                         7 => icon::CAMERA,
                         8 => if ui.capture.recording { icon::STOP } else { icon::VIDEO },
-                        _ => icon::SPEED,
+                        9 => icon::SPEED,
+                        _ => icon::ACCOUNT,
                     };
                     let ink = if enabled { mix_color(glass::SOFT, glass::TEXT, e) } else { glass::FAINT };
                     symbol(list, icons, glyph, bx + bh * 0.40 + s(4.) * e, y + (bh - s(30.)) * 0.5, s(30.), ink);

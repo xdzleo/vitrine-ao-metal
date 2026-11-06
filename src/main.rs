@@ -91,6 +91,14 @@ mod text;
 mod theme;
 mod xbox;
 mod xbox_session;
+mod xbox_conta;
+mod xbox_loja;
+mod saves;
+mod xbox_social;
+mod steam_loja;
+mod social_screen;
+mod xbox_windows;
+mod login_janela;
 
 use std::cell::RefCell;
 use std::mem::{size_of, transmute};
@@ -278,6 +286,8 @@ struct Pending {
     up: u32,
     down: u32,
     accept: bool,
+    /// O Enter do teclado de verdade (também vira `accept`). No chat, ele envia.
+    enter: bool,
     guide: bool,
     guide_at:Option<u64>,
     foreground_changed:bool,
@@ -698,7 +708,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     VK_RIGHT => p.right += 1,
                     VK_UP => p.up += 1,
                     VK_DOWN => p.down += 1,
-                    VK_RETURN => p.accept = true,
+                    VK_RETURN => { p.accept = true; p.enter = true; }
                     VK_ESCAPE => p.back = true,
                     VK_BACK => p.backspace += 1,
                     VK_F2 => p.toggle_search = true,
@@ -907,6 +917,90 @@ fn imprimir_fila() {
 }
 
 /// Uma fila sintética, para conferir a tela sem conta paga e sem rede.
+/// As linhas da tela de Downloads para os jogos da conta Microsoft, na ordem do id.
+///
+/// O ID DA LINHA tem o bit alto ligado: os da fila de torrents são contadores
+/// pequenos, então os dois nunca se cruzam.
+fn xbox_loja_linhas(
+    downloads: &std::collections::HashMap<String, xbox_loja::Andamento>,
+    titulo: impl Fn(&str) -> Option<String>,
+) -> Vec<layout::DownloadRow> {
+    let mut ids: Vec<&String> = downloads.keys().collect();
+    ids.sort();
+    ids.into_iter().map(|id| {
+        let a = &downloads[id];
+        let nome = titulo(id).unwrap_or_else(|| id.clone());
+        let numero = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1 << 63;
+        let (rotulo, cor, motivo) = match &a.fim {
+            None if a.pausado => ("PAUSADA", 3, String::new()),
+            None => ("BAIXANDO", 0, String::new()),
+            Some(Ok(_)) => ("PRONTA", 1, "baixado: abra a ficha para jogar".to_string()),
+            Some(Err(m)) => ("FALHOU", 2, m.clone()),
+        };
+        let andando = a.fim.is_none() && !a.pausado;
+        layout::DownloadRow {
+            id: numero,
+            caminho: xbox_loja::pasta_do_jogo(&nome).display().to_string(),
+            titulo: nome,
+            rotulo: rotulo.into(),
+            tamanho: "Xbox · conta Microsoft".into(),
+            percentual: format!("{:.0}%", a.pct),
+            velocidade: if andando && a.bytes_por_segundo > 0 { format!("{:.1} MB/s", a.bytes_por_segundo as f64 / 1_048_576.0) } else { String::new() },
+            falta: if andando { a.etapa.clone() } else { String::new() },
+            motivo,
+            fracao: (a.pct / 100.0).clamp(0.0, 1.0),
+            cor,
+            arquivos: (0, 0),
+            alvo: format!("{}{id}", xbox_loja::PREFIXO),
+        }
+    }).collect()
+}
+
+/// As linhas da tela de Downloads para os jogos que a Steam está instalando.
+/// O id tem o bit 62 ligado (as da loja Xbox usam o 63, a fila de torrents nenhum).
+fn steam_loja_linhas(
+    downloads: &std::collections::HashMap<u32, steam_loja::Andamento>,
+    titulo: impl Fn(u32) -> Option<String>,
+) -> Vec<layout::DownloadRow> {
+    let mut ids: Vec<u32> = downloads.keys().copied().collect();
+    ids.sort_unstable();
+    ids.into_iter().map(|appid| {
+        let a = &downloads[&appid];
+        let (rotulo, cor, motivo) = match &a.fim {
+            None if a.pausado => ("PAUSADA", 3, "pausado na Steam".to_string()),
+            None => ("BAIXANDO", 0, String::new()),
+            Some(Ok(())) => ("PRONTA", 1, "instalado: abra a ficha para jogar".to_string()),
+            Some(Err(m)) => ("FALHOU", 2, m.clone()),
+        };
+        let andando = a.fim.is_none() && !a.pausado;
+        layout::DownloadRow {
+            id: (1u64 << 62) | appid as u64,
+            titulo: titulo(appid).unwrap_or_else(|| format!("Steam {appid}")),
+            rotulo: rotulo.into(),
+            tamanho: "Steam · instala pelo cliente Steam".into(),
+            percentual: format!("{:.0}%", a.pct),
+            velocidade: if andando && a.bytes_por_segundo > 0 { format!("{:.1} MB/s", a.bytes_por_segundo as f64 / 1_048_576.0) } else { String::new() },
+            falta: if andando { a.etapa.clone() } else { String::new() },
+            motivo,
+            caminho: String::new(),
+            fracao: (a.pct / 100.0).clamp(0.0, 1.0),
+            cor,
+            arquivos: (0, 0),
+            alvo: format!("{}{appid}", steam_loja::PREFIXO),
+        }
+    }).collect()
+}
+
+/// Junta as duas filas na tela e mantém a seleção na mesma tarefa.
+fn juntar_downloads(ui: &mut UiState, fila: &[layout::DownloadRow], loja: &[layout::DownloadRow], steam: &[layout::DownloadRow], fila_ativos: u8) {
+    ui.downloads = fila.iter().chain(loja).chain(steam).cloned().collect();
+    let loja_ativos = loja.iter().chain(steam).filter(|l| l.rotulo == "BAIXANDO" || l.rotulo == "PAUSADA").count() as u8;
+    ui.downloads_ativos = fila_ativos.saturating_add(loja_ativos);
+    ui.download_sel = ui.downloads.iter().position(|l| l.id == ui.download_pick)
+        .unwrap_or(ui.download_sel)
+        .min(ui.downloads.len().saturating_sub(1));
+}
+
 fn fila_de_exemplo(n: usize) -> Vec<layout::DownloadRow> {
     let estados = [
         ("BAIXANDO", 0u8, 0.42, "18,4 MB/s", "faltam 51 min", ""),
@@ -941,6 +1035,7 @@ fn fila_de_exemplo(n: usize) -> Vec<layout::DownloadRow> {
                 fracao,
                 cor,
                 arquivos: (2, 3),
+                alvo: String::new(),
             }
         })
         .collect()
@@ -1074,6 +1169,13 @@ fn process_cpu_ms() -> f64 {
 }
 
 fn main() -> windows::core::Result<()> {
+    // A janela do login de PC Windows é um processo à parte: ver login_janela.rs.
+    if std::env::args().any(|a| a == "--login-xbox") {
+        login_janela::run();
+    }
+    if std::env::args().any(|a| a == "--login-steam") {
+        steam_loja::run_login(std::env::args().any(|a| a == "--silencioso"));
+    }
     unsafe { run() }
 }
 
@@ -2230,6 +2332,36 @@ unsafe fn run() -> windows::core::Result<()> {
 
     mem_mark("antes dos servicos");
     let service = xbox::Service::start();
+    // Os jogos da Microsoft Store e do Game Pass, pelo backend do Xodus Nexus.
+    let loja = xbox_loja::Servico::start();
+    /* OS SAVES: de onde vem o save que o jogo usa (Xbox, PC, Steam, Hydra), escolhido na
+     * ficha, aplicado antes de abrir e sincronizado quando o jogo fecha (ver `saves.rs`). */
+    let saves = saves::Servico::start();
+    let mut save_pedido = String::new();
+    let mut save_lev: Option<saves::Levantamento> = None;
+    let mut save_pendente: Option<game_session::Game> = None;
+    let mut save_jogando: Option<saves::Jogo> = None;
+    let mut loja_versao = 0u64;
+    let steam = steam_loja::Servico::start();
+    let mut steam_versao = 0u64;
+    let mut steam_jogos: Vec<steam_loja::Jogo> = Vec::new();
+    let mut steam_linhas: Vec<layout::DownloadRow> = Vec::new();
+    let social = xbox_social::Servico::start();
+    let mut social_versao = 0u64;
+    let mut social_aberto = false;
+    let mut loja_jogado = 0u64;
+    // A tela de Downloads mostra as duas filas juntas: a dos torrents e a da conta Microsoft.
+    let mut fila_linhas: Vec<layout::DownloadRow> = Vec::new();
+    let mut fila_ativos = 0u8;
+    let mut loja_linhas: Vec<layout::DownloadRow> = Vec::new();
+    let mut loja_ids: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    // (alvo, a pasta existe): o que a ficha aberta já olhou no disco.
+    let mut pasta_vista: Option<(String, bool)> = None;
+    let mut loja_produtos: Vec<xbox_loja::Produto> = Vec::new();
+    // Com a conta guardada, entra sozinho ao abrir, como um console já logado.
+    if (xbox_windows::tem_conta() || xbox_conta::tem_conta()) && !std::env::args().any(|a| a == "--background-test") {
+        service.send(xbox::Command::Connect);
+    }
     let mut xbox_version = 0u64;
 
     /* O catálogo. A leitura do que já está em disco é pedida na abertura, então
@@ -2364,6 +2496,11 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.screen = layout::Screen::Detail;
         ui.download_sheet = open_sheet;
         if open_achievements { ui.detail_tab = 1; }
+    }
+    // Teste: o painel do login do Xbox com um código de exemplo.
+    if std::env::args().any(|a| a == "--login-xbox-exemplo") {
+        ui.xbox_codigo = "ABCD-1234".into();
+        ui.xbox_link = "https://www.microsoft.com/link".into();
         ui.download_via_debrid = open_sheet && simulate_debrid;
 
         /* COM JOGO DE VERDADE NA GRADE, A FICHA PEDE AS CONQUISTAS DE VERDADE.
@@ -2771,6 +2908,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     else {park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                 }
                 game_session::Event::Ended => {
+                    // Sincroniza sozinho: o save da versão jogada vai para as outras origens.
+                    if let Some(jogo) = save_jogando.take() { saves.send(saves::Comando::Sincronizar(jogo)); }
                     game_window=None;resume_request=None;
                     launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
                     let was_playing=active_game.is_some();
@@ -3002,6 +3141,169 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         if steam_service.has_update(steam_version) { dirty = true; }
+        /* OS AMIGOS DO XBOX: o retrato, e o serviço só trabalha com a tela aberta. */
+        if let Some(r) = social.poll(&mut social_versao) {
+            dirty = true;
+            if ui.social.trocar(r) { icons_dirty = true; }
+        }
+        if (ui.screen == layout::Screen::Social) != social_aberto {
+            social_aberto = !social_aberto;
+            social.send(if social_aberto { xbox_social::Comando::Abrir } else { xbox_social::Comando::Fechar });
+            if social_aberto { icons_dirty = true; }
+        }
+        // A conversa de quem está selecionado já vem carregando, sem esperar o A.
+        if social_aberto && ui.social.aba == 0 {
+            if let Some(p) = ui.social.selecionada() {
+                if ui.social.retrato.conversa_com != p.xuid && ui.social.pedida != p.xuid {
+                    let xuid = p.xuid.clone();
+                    ui.social.pedida = xuid.clone();
+                    social.send(xbox_social::Comando::Conversa(xuid));
+                }
+            }
+        }
+        /* A MICROSOFT STORE: a conta, a biblioteca (na aba Xbox) e os downloads. */
+        if let Some(r) = loja.poll(&mut loja_versao) {
+            dirty = true;
+            ui.loja_conta = r.conta.clone().unwrap_or_default();
+            ui.loja_contas = r.contas.clone();
+            ui.loja_ocupada = r.ocupado;
+            if !r.aviso.is_empty() { ui.status = r.aviso.clone(); }
+            if r.produtos != loja_produtos {
+                loja_produtos = r.produtos.clone();
+                let mut nova = library::Library::default();
+                for i in 0..lib.len() {
+                    if !lib.target(i).starts_with(xbox_loja::PREFIXO) { lib.copy_entry(i, &mut nova); }
+                }
+                // Um jogo que já está instalado pelo Xbox não aparece duas vezes.
+                let instalados: std::collections::HashSet<String> = (0..nova.len())
+                    .filter(|&i| nova.source[i] == library::Source::Xbox).map(|i| nova.title(i).to_lowercase()).collect();
+                for p in loja_produtos.iter().filter(|p| !instalados.contains(&p.titulo.to_lowercase())) {
+                    let i = nova.push(&p.titulo, library::Source::Xbox, 0, 0);
+                    nova.set_target(i, &format!("{}{}", xbox_loja::PREFIXO, p.id));
+                    nova.set_cover_key(i, &p.capa);
+                    if xbox_loja::instalado(&p.titulo) { nova.baixando[i] = library::INSTALADO; }
+                }
+                lib = nova;
+                order = lib.sorted_by_title();
+                visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                let capas: Vec<String> = loja_produtos.iter().map(|p| p.capa.clone()).filter(|c| !c.is_empty()).collect();
+                if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
+                covers_dirty = true;
+            }
+            /* PRONTO PARA JOGAR: o executável já descriptografado vai para a mesma
+             * sessão de jogo dos outros, que tira a Vitrine da frente, acompanha o
+             * processo e manda a presença online com o título do pacote. */
+            if let Some((n, id, exe)) = r.jogar.clone().filter(|j| j.0 != loja_jogado) {
+                loja_jogado = n;
+                let alvo = format!("{}{id}", xbox_loja::PREFIXO);
+                if let Some(i) = (0..lib.len()).find(|&i| lib.target(i) == alvo) {
+                    let xbox_id = xbox_loja::title_id(&exe);
+                    if let Some(t) = xbox_id { lib.title_id[i] = t; }
+                    let game = game_session::Game {
+                        target: format!("{}{}", xbox_loja::JOGAR, exe.display()),
+                        name: lib.title(i).to_owned(),
+                        steam_id: 0,
+                        xbox_id,
+                        xbox_account: service.account_id(),
+                    };
+                    ui.status = format!("Abrindo {}...", game.name);
+                    bridge.send(ui_bridge::Command::Watch { name: game.name.clone(), target: game.target.clone(), steam_id: 0 });
+                    last_game = Some(game.clone());
+                    // O save escolhido vai para a nuvem do Xbox antes: o jogo lê de lá.
+                    save_jogando = save_lev.as_ref().filter(|l| l.jogo.alvo == alvo && !l.fontes.is_empty()).map(|l| l.jogo.clone());
+                    match save_a_aplicar(save_lev.as_ref(), &alvo, ui.save_escolha) {
+                        Some(jogo) => {
+                            ui.status = format!("enviando o save de {} para a nuvem do Xbox…", game.name);
+                            save_pendente = Some(game);
+                            saves.send(saves::Comando::Aplicar { jogo, escolha: ui.save_escolha });
+                        }
+                        None => sessions.send(game_session::Command::Launch(game)),
+                    }
+                }
+            }
+            for (id, a) in &r.downloads {
+                let alvo = format!("{}{id}", xbox_loja::PREFIXO);
+                let Some(i) = (0..lib.len()).find(|&i| lib.target(i) == alvo) else { continue };
+                match &a.fim {
+                    None => {
+                        lib.baixando[i] = a.pct.round().clamp(0.0, 100.0) as u8;
+                        ui.status = format!("{}: {} {:.0}%{}", lib.title(i), a.etapa, a.pct, if a.pausado { " (pausado)" } else { "" });
+                    }
+                    Some(Ok(pasta)) => {
+                        lib.baixando[i] = library::INSTALADO;
+                        ui.status = format!("{} baixado em {}", lib.title(i), pasta.display());
+                    }
+                    Some(Err(motivo)) => {
+                        lib.baixando[i] = library::SEM_DOWNLOAD;
+                        ui.status = format!("{}: {motivo}", lib.title(i));
+                    }
+                }
+            }
+            ui.loja_pausados = r.downloads.iter().filter(|(_, a)| a.fim.is_none() && a.pausado).map(|(id, _)| id.clone()).collect();
+            loja_ids.clear();
+            loja_linhas = xbox_loja_linhas(&r.downloads, |id| {
+                let alvo = format!("{}{id}", xbox_loja::PREFIXO);
+                (0..lib.len()).find(|&i| lib.target(i) == alvo).map(|i| lib.title(i).to_owned())
+            });
+            for (row, id) in loja_linhas.iter().zip({ let mut v: Vec<&String> = r.downloads.keys().collect(); v.sort(); v }) {
+                loja_ids.insert(row.id, id.clone());
+            }
+            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, fila_ativos);
+        }
+        /* A CONTA STEAM DA WEB: os jogos comprados (e da família) entram na aba Steam;
+         * os instalados já estão lá pelo `appmanifest` e não aparecem duas vezes. */
+        if let Some(r) = steam.poll(&mut steam_versao) {
+            dirty = true;
+            ui.steam_conta = r.conta.clone().unwrap_or_default();
+            ui.steam_ocupada = r.ocupado;
+            if !r.aviso.is_empty() { ui.status = r.aviso.clone(); }
+            if r.jogos != steam_jogos {
+                steam_jogos = r.jogos.clone();
+                let mut nova = library::Library::default();
+                for i in 0..lib.len() {
+                    if !lib.target(i).starts_with(steam_loja::PREFIXO) { lib.copy_entry(i, &mut nova); }
+                }
+                let instalados: std::collections::HashSet<u64> = (0..nova.len())
+                    .filter(|&i| nova.source[i] == library::Source::Steam).map(|i| nova.title_id[i]).collect();
+                let mut capas = Vec::new();
+                for j in steam_jogos.iter().filter(|j| !instalados.contains(&(j.appid as u64))) {
+                    let i = nova.push(&j.titulo, library::Source::Steam, 0, j.appid as u64);
+                    nova.set_target(i, &format!("{}{}", steam_loja::PREFIXO, j.appid));
+                    let capa = steam::cover_url(j.appid);
+                    nova.set_cover_key(i, &capa);
+                    capas.push(capa);
+                }
+                lib = nova;
+                order = lib.sorted_by_title();
+                visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
+                covers_dirty = true;
+            }
+            for (appid, a) in &r.downloads {
+                let alvo = format!("{}{appid}", steam_loja::PREFIXO);
+                let Some(i) = (0..lib.len()).find(|&i| lib.target(i) == alvo) else { continue };
+                match &a.fim {
+                    None => {
+                        lib.baixando[i] = a.pct.round().clamp(0.0, 100.0) as u8;
+                        ui.status = format!("{}: {} {:.0}%", lib.title(i), a.etapa, a.pct);
+                    }
+                    Some(Ok(())) => {
+                        // Instalado: vira jogo da Steam como os outros, e o "Jogar" abre pela Steam.
+                        lib.set_target(i, &format!("steam://rungameid/{appid}"));
+                        lib.baixando[i] = library::SEM_DOWNLOAD;
+                        ui.status = format!("{} instalado pela Steam", lib.title(i));
+                    }
+                    Some(Err(motivo)) => {
+                        lib.baixando[i] = library::SEM_DOWNLOAD;
+                        ui.status = format!("{}: {motivo}", lib.title(i));
+                    }
+                }
+            }
+            steam_linhas = steam_loja_linhas(&r.downloads, |appid| steam_jogos.iter().find(|j| j.appid == appid).map(|j| j.titulo.clone()));
+            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, fila_ativos);
+        }
         // As fichas que a busca ao fundo trouxe: o próximo clique nelas é instantâneo.
         for info in sources.aquecidas() {
             if info.appid == ui.detail_appid && ui.detail_info.is_none() {
@@ -3281,6 +3583,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
                 }
                 Action::Downloads=>{ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
+                Action::Friends=>{
+                    ui.social.voltar=Some((layout::Screen::Console,ui.console.page));
+                    ui.social.no_chat=false;ui.social.recusar_armado.clear();
+                    ui.screen=layout::Screen::Social;icons_dirty=true;
+                }
                 Action::Settings|Action::Apps=>{
                     ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;ui.settings_focus=settings_screen::Focus::Categories;
                     if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
@@ -3370,6 +3677,10 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             pending=Pending{quit:pending.quit,..Default::default()};
         }
+        if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
+            social_input(&pending, &mut ui, &social, &mut icons_dirty);
+            pending = Pending { quit: pending.quit, ..Default::default() };
+        }
         let input_screen = ui.screen;
         let keyboard_was_open = ui.keyboard.is_some();
         apply_input(
@@ -3385,6 +3696,14 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut token_submit,
             &mut folder_submit,
         );
+        if let Some(texto) = ui.social.enviar.take() {
+            if let Some(p) = ui.social.selecionada() {
+                social.send(xbox_social::Comando::Enviar { xuid: p.xuid.clone(), texto });
+            }
+        }
+        if let Some(texto) = ui.social.buscar.take() {
+            social.send(xbox_social::Comando::Buscar(texto));
+        }
         // A ficha abriu pela grade: a capa sai voando de onde estava.
         if input_screen == layout::Screen::Library && ui.screen == layout::Screen::Detail {
             let view = ui.motion.scroll.get(ui.scroll);
@@ -3479,6 +3798,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     layout::DetailAction::Favorite => {
                         lib.favorite[game] = !lib.favorite[game]
                     }
+                    // A próxima origem de save; o Jogar usa a que estiver marcada.
+                    layout::DetailAction::Save => {
+                        if !ui.save_opcoes.is_empty() {
+                            ui.save_escolha = (ui.save_escolha + 1) % ui.save_opcoes.len();
+                        }
+                    }
                     /* SINCRONIZAR PARA O XBOX, e só a partir da Steam.
                      *
                      * O QUE ISTO ESCREVE NÃO TEM DESFAZER: o Xbox não oferece
@@ -3511,6 +3836,34 @@ unsafe fn run() -> windows::core::Result<()> {
                                         "este jogo nao tem par na sua conta do Xbox".into()
                                 }
                             }
+                        }
+                    }
+                    layout::DetailAction::Play | layout::DetailAction::Download
+                        if lib.target(game).starts_with(steam_loja::PREFIXO) =>
+                    {
+                        if let Ok(appid) = lib.target(game)[steam_loja::PREFIXO.len()..].parse::<u32>() {
+                            if lib.baixando[game] > 100 {
+                                steam.send(steam_loja::Comando::Baixar(appid));
+                                lib.baixando[game] = 0;
+                                ui.status = format!("{}: pedindo à Steam", lib.title(game));
+                            }
+                        }
+                    }
+                    layout::DetailAction::Play | layout::DetailAction::Download
+                        if lib.target(game).starts_with(xbox_loja::PREFIXO) =>
+                    {
+                        let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
+                        if lib.baixando[game] == library::INSTALADO {
+                            loja.send(xbox_loja::Comando::Jogar { id, titulo: lib.title(game).to_string() });
+                            ui.status = format!("Abrindo {}...", lib.title(game));
+                        } else if lib.baixando[game] <= 100 {
+                            let pausar = !ui.loja_pausados.contains(&id);
+                            ui.status = format!("{}: {}", lib.title(game), if pausar { "pausando" } else { "retomando" });
+                            loja.send(xbox_loja::Comando::Pausar(id, pausar));
+                        } else if lib.baixando[game] > 100 {
+                            loja.send(xbox_loja::Comando::Baixar { id, titulo: lib.title(game).to_string(), pasta: xbox_loja::pasta_de_jogos() });
+                            lib.baixando[game] = 0;
+                            ui.status = format!("{}: baixando direto do Xbox", lib.title(game));
                         }
                     }
                     layout::DetailAction::Play | layout::DetailAction::Download => {
@@ -3572,6 +3925,7 @@ unsafe fn run() -> windows::core::Result<()> {
                              * janela é sem borda e cobre o monitor inteiro; se
                              * continuasse ali, o jogo abriria atrás dela e a
                              * pessoa veria o menu. */
+                            let alvo_lib = lib.target(game).to_owned();
                             let game = game_session::Game {
                                 target: uri.clone(), name: lib.title(game).to_owned(),
                                 steam_id: if lib.source[game] == library::Source::Steam { lib.title_id[game] as u32 } else { 0 },
@@ -3581,7 +3935,15 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.status = format!("Abrindo {}...", game.name);
                             bridge.send(ui_bridge::Command::Watch {name:game.name.clone(),target:game.target.clone(),steam_id:game.steam_id});
                             last_game=Some(game.clone());
-                            sessions.send(game_session::Command::Launch(game));
+                            save_jogando = save_lev.as_ref().filter(|l| l.jogo.alvo == alvo_lib && !l.fontes.is_empty()).map(|l| l.jogo.clone());
+                            match save_a_aplicar(save_lev.as_ref(), &alvo_lib, ui.save_escolha) {
+                                Some(jogo) => {
+                                    ui.status = format!("preparando o save de {}…", game.name);
+                                    save_pendente = Some(game);
+                                    saves.send(saves::Comando::Aplicar { jogo, escolha: ui.save_escolha });
+                                }
+                                None => sessions.send(game_session::Command::Launch(game)),
+                            }
                         }
                     }
                     layout::DetailAction::ConfirmDownload => {
@@ -3601,6 +3963,15 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                         ui.download_sheet = false;
                     }
+                    layout::DetailAction::Delete if lib.target(game).starts_with(xbox_loja::PREFIXO) => {
+                        let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
+                        loja.send(xbox_loja::Comando::Apagar { id, titulo: lib.title(game).to_string() });
+                        lib.baixando[game] = library::SEM_DOWNLOAD;
+                        pasta_vista = Some((lib.target(game).to_owned(), false));
+                        ui.detail_action = 0;
+                        ui.status = format!("apagando {}...", lib.title(game));
+                    }
+                    layout::DetailAction::Delete => {}
                     layout::DetailAction::Back => ui.screen = layout::Screen::Library,
                 }
             }
@@ -3610,6 +3981,23 @@ unsafe fn run() -> windows::core::Result<()> {
          * mundo de fora. O tratador decidiu num quadro; aqui se faz. */
         if let Some(acao) = download_action {
             match acao {
+                layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if id >> 62 == 1 => {
+                    let feito = ui.downloads.iter().find(|l| l.id == id).is_some_and(|l| l.rotulo != "BAIXANDO");
+                    if feito || matches!(acao, layout::DownloadAction::Cancelar(_)) {
+                        steam.send(steam_loja::Comando::Esquecer((id & 0xFFFF_FFFF) as u32));
+                    }
+                }
+                layout::DownloadAction::Principal(id) if loja_ids.contains_key(&id) => {
+                    let produto = loja_ids[&id].clone();
+                    match ui.downloads.iter().find(|l| l.id == id).map(|l| l.rotulo.as_str()) {
+                        Some("BAIXANDO") => loja.send(xbox_loja::Comando::Pausar(produto, true)),
+                        Some("PAUSADA") => loja.send(xbox_loja::Comando::Pausar(produto, false)),
+                        _ => loja.send(xbox_loja::Comando::Esquecer(produto)),
+                    }
+                }
+                layout::DownloadAction::Cancelar(id) if loja_ids.contains_key(&id) => {
+                    loja.send(xbox_loja::Comando::Cancelar(loja_ids[&id].clone()));
+                }
                 layout::DownloadAction::Principal(id) => {
                     /* `A` FAZ O QUE A LINHA PEDE, e o rótulo dela no rodapé diz
                      * o quê: pausar o que está andando, tentar de novo o que
@@ -3898,6 +4286,51 @@ unsafe fn run() -> windows::core::Result<()> {
                             Err(_) => ui.catalogue_status="Não foi possível abrir a recuperação. Repare a instalação da Vitrine.".into(),
                         }
                     }
+                    (layout::SettingsSection::Xbox, 2) => {
+                        if !ui.loja_ocupada {
+                            loja.send(if ui.loja_conta.is_empty() { xbox_loja::Comando::Entrar } else { xbox_loja::Comando::Biblioteca });
+                        }
+                    }
+                    (layout::SettingsSection::Xbox, 4) => {
+                        if !ui.loja_ocupada {
+                            loja.send(xbox_loja::Comando::AdicionarConta);
+                        }
+                    }
+                    (layout::SettingsSection::Xbox, 5) => {
+                        if !ui.xbox_session.checking && !ui.connecting {
+                            ui.xbox_session.checking = true;
+                            ui.connecting = true;
+                            service.send(xbox::Command::AddAccount);
+                        }
+                    }
+                    (layout::SettingsSection::Xbox, i) if i >= settings_screen::XBOX_ACTIONS => {
+                        match settings_screen::linha_conta(&ui, i) {
+                            Some(settings_screen::LinhaConta::Loja(c)) => {
+                                let c = c.to_string();
+                                if ui.loja_remover == c {
+                                    ui.loja_remover.clear();
+                                    if !ui.loja_ocupada { loja.send(xbox_loja::Comando::RemoverConta(c)); }
+                                } else {
+                                    ui.loja_remover = c;
+                                }
+                            }
+                            Some(settings_screen::LinhaConta::Xbox(c)) => {
+                                let c = c.to_string();
+                                ui.loja_remover.clear();
+                                if c != ui.xbox_conta_ativa && !ui.xbox_session.checking && !ui.connecting {
+                                    ui.xbox_session.checking = true;
+                                    ui.connecting = true;
+                                    service.send(xbox::Command::UseAccount(c));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    (layout::SettingsSection::Xbox, 3) => {
+                        if !ui.steam_ocupada {
+                            steam.send(if ui.steam_conta.is_empty() { steam_loja::Comando::Entrar } else { steam_loja::Comando::Biblioteca });
+                        }
+                    }
                     (layout::SettingsSection::Xbox, action) => {
                         if !ui.xbox_session.checking && !ui.connecting {
                             let reconnect = action == 1 || ui.xbox_xuid.is_empty() || ui.xbox_session.needs_login();
@@ -4183,7 +4616,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * (normalmente vazia) apagaria justamente o que se quer olhar. O resto
          * do bloco continua rodando, porque nada dele depende das linhas. */
         if let Some(snapshot) = downloads.poll(&mut downloads_version).filter(|_| fila_falsa == 0 && !sample_library) {
-            ui.downloads = snapshot
+            fila_linhas = snapshot
                 .linhas
                 .iter()
                 .map(|linha| layout::DownloadRow {
@@ -4199,9 +4632,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     fracao: linha.fracao,
                     cor: linha.cor,
                     arquivos: linha.arquivos,
+                    alvo: (0..lib.len())
+                        .find(|&i| !lib.target(i).is_empty() && queue::identidade(lib.target(i)).0 == linha.id)
+                        .map(|i| lib.target(i).to_owned())
+                        .unwrap_or_default(),
                 })
                 .collect();
-            ui.downloads_ativos = snapshot.ativos;
+            fila_ativos = snapshot.ativos;
+            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, fila_ativos);
             ui.downloads_falhas = snapshot.falhas;
             ui.debrid_ok = snapshot.debrid_ok || (simulate_debrid && shot.is_some());
             ui.download_status = snapshot.status.clone();
@@ -4218,19 +4656,16 @@ unsafe fn run() -> windows::core::Result<()> {
              * varredura linear de no máximo dezesseis linhas. Uma tarefa que
              * termina reordena a lista; com índice guardado, o dedo mira uma
              * coisa e o `A` acerta outra. */
-            ui.download_sel = ui
-                .downloads
-                .iter()
-                .position(|l| l.id == ui.download_pick)
-                .unwrap_or(ui.download_sel)
-                .min(ui.downloads.len().saturating_sub(1));
-
             /* A BARRA DO CARTÃO. Um `u8` por jogo, escrito no lugar em vez de
              * remontar a lista de visíveis. */
+            // Os jogos da conta Microsoft têm a barra escrita pela loja (e o "Jogar"
+            // do instalado): zerá-los aqui apagava os dois a cada volta da fila.
             for i in 0..lib.len() {
-                lib.baixando[i] = library::SEM_DOWNLOAD;
+                if !lib.target(i).starts_with(xbox_loja::PREFIXO) && !lib.target(i).starts_with(steam_loja::PREFIXO) {
+                    lib.baixando[i] = library::SEM_DOWNLOAD;
+                }
             }
-            for linha in &ui.downloads {
+            for linha in &fila_linhas {
                 if matches!(linha.rotulo.as_str(), "PRONTA" | "ENTREGUE AO SISTEMA") {
                     continue;
                 }
@@ -4276,8 +4711,12 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(snapshot) = service.poll(&mut xbox_version).filter(|_|!sample_library) {
             let same_account = ui.xbox_xuid == snapshot.xuid;
             ui.xbox_xuid = snapshot.xuid.clone();
+            ui.xbox_contas = snapshot.contas.clone();
+            ui.xbox_conta_ativa = snapshot.conta_ativa.clone();
             ui.gamertag = snapshot.gamertag.clone();
             ui.connecting = snapshot.connecting;
+            ui.xbox_codigo = snapshot.codigo.clone();
+            ui.xbox_link = snapshot.link.clone();
             ui.xbox_session = snapshot.session_status.clone();
             ui.status = snapshot.status.clone();
             ui.gamerscore = snapshot.gamerscore.clone();
@@ -4600,7 +5039,11 @@ unsafe fn run() -> windows::core::Result<()> {
          *
          * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
          * mudou porque um lote de arte terminou de comprimir. */
-        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty()) {
+        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social) {
+            /* Arte nova pode ter chegado por qualquer serviço (a foto do perfil vem pelo do
+             * Xbox): o que estava marcado como ausente é perguntado de novo. Antes só o
+             * aviso das fontes limpava isso, e a foto esperava o catálogo publicar algo. */
+            icon_array.arte_nova();
             // Só o que a tela mostra sobe, na ordem em que aparece.
             for row in ui.achievements.iter_mut() {
                 if row.icon < 0 && !row.icon_url.is_empty() {
@@ -4609,6 +5052,9 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             if ui.avatar < 0 && !ui.avatar_url.is_empty() {
                 ui.avatar = icon_array.pedir(&ui.avatar_url);
+            }
+            if ui.screen == layout::Screen::Social {
+                fotos_sociais(&mut ui.social, &mut icon_array, true);
             }
             icons_dirty = false;
         }
@@ -4635,6 +5081,13 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.avatar < 0 && !ui.avatar_url.is_empty() {
                 ui.avatar = icon_array.slice_of(&ui.avatar_url);
             }
+            // E as fotos dos amigos na tela também.
+            if ui.screen == layout::Screen::Social {
+                if icones_subiram > 0 && !icon_array.tomadas().is_empty() {
+                    ui.social.fotos.iter_mut().for_each(|f| *f = -1);
+                }
+                fotos_sociais(&mut ui.social, &mut icon_array, false);
+            }
         }
         if std::mem::take(&mut quadro_do_clique) {
             if let Some((desde, _)) = cronometro_da_ficha.as_ref() {
@@ -4654,6 +5107,60 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         // O movimento le o estado que a entrada deste quadro acabou de mudar.
+        // O "Apagar" da ficha: jogo da conta Microsoft baixado ou baixando.
+        // Um download pela metade de outra vez também conta: a pasta é olhada uma
+        // vez por ficha aberta, não a cada quadro.
+        ui.detail_apagavel = ui.screen == layout::Screen::Detail
+            && visible.get(ui.detail).is_some_and(|&g| {
+                let g = g as usize;
+                if g >= lib.len() || !lib.target(g).starts_with(xbox_loja::PREFIXO) { return false; }
+                if lib.baixando[g] != library::SEM_DOWNLOAD { return true; }
+                if pasta_vista.as_ref().is_none_or(|p| p.0 != lib.target(g)) {
+                    pasta_vista = Some((lib.target(g).to_owned(), xbox_loja::pasta_do_jogo(lib.title(g)).is_dir()));
+                }
+                pasta_vista.as_ref().is_some_and(|p| p.1)
+            });
+        if !ui.detail_apagavel { ui.apagar_armado = false; }
+        // Os saves do jogo da ficha: lidos uma vez por ficha aberta, fora do quadro.
+        if ui.screen == layout::Screen::Detail {
+            if let Some(&g) = visible.get(ui.detail) {
+                let g = g as usize;
+                if g < lib.len() && lib.source[g] != library::Source::Catalogue && lib.target(g) != save_pedido {
+                    save_pedido = lib.target(g).to_owned();
+                    ui.save_opcoes.clear();
+                    ui.save_escolha = 0;
+                    save_lev = None;
+                    saves.send(saves::Comando::Levantar(jogo_de_save(&lib, g, xbox_title_for(&lib, g, xbox_games.as_deref()))));
+                }
+            }
+        }
+        while let Some(evento) = saves.poll() {
+            dirty = true;
+            match evento {
+                saves::Evento::Levantado(l) => {
+                    if l.jogo.alvo == save_pedido {
+                        ui.save_opcoes = l.fontes.iter().map(|f| f.rotulo.clone()).collect();
+                        ui.save_escolha = l.sugerida();
+                        save_lev = Some(l);
+                    }
+                }
+                saves::Evento::Pronto { alvo: _, mensagem } => {
+                    match &mensagem {
+                        Ok(m) if !m.is_empty() => ui.status = format!("save: {m}"),
+                        Err(e) => ui.status = format!("save não aplicado ({e}); abrindo com o que já estava"),
+                        _ => {}
+                    }
+                    if let Some(game) = save_pendente.take() {
+                        sessions.send(game_session::Command::Launch(game));
+                    }
+                }
+                saves::Evento::Sincronizado(r) => match r {
+                    Ok(m) if !m.is_empty() => ui.status = format!("saves sincronizados: {m}"),
+                    Err(e) => ui.status = format!("saves: {e}"),
+                    _ => {}
+                },
+            }
+        }
         ui.grid_columns = layout::grid_of(width as f32, height as f32, visible.len()).columns as usize;
         let motion_now = Instant::now();
         motion::step(&mut ui, (motion_now - motion_at).as_secs_f32());
@@ -5112,6 +5619,107 @@ fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalo
     info.achievements.iter().map(|(_, icon)| icon.clone()).filter(|u| !u.is_empty()).collect()
 }
 
+/// A entrada da tela de amigos (com o teclado fechado).
+fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, icons_dirty: &mut bool) {
+    use xbox_social::Comando;
+    let t = &mut ui.social;
+    if p.tab_prev || p.tab_next || p.filter_prev || p.filter_next {
+        let n = xbox_social::ABAS.len();
+        t.trocar_aba(if p.tab_next || p.filter_next { t.aba + 1 } else { t.aba + n - 1 });
+        *icons_dirty = true;
+        return;
+    }
+    if t.no_chat {
+        if p.back || p.left > 0 {
+            t.no_chat = false;
+            t.rolagem = 0;
+            return;
+        }
+        t.rolagem = (t.rolagem + p.up as usize).saturating_sub(p.down as usize).min(t.retrato.mensagens.len().saturating_sub(1));
+        if p.accept || !p.typed.is_empty() {
+            t.rascunho.push_str(&p.typed);
+            ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+        }
+        return;
+    }
+    if p.back {
+        if !t.recusar_armado.is_empty() {
+            t.recusar_armado.clear();
+            return;
+        }
+        let (tela, pagina) = t.voltar.take().unwrap_or((layout::Screen::Console, console_model::Page::Home));
+        ui.screen = tela;
+        if tela == layout::Screen::Console {
+            ui.console.open(pagina);
+            // O foco volta para onde a pessoa entrou: a aba Amigos, ou o item do guia.
+            ui.console.selected = if pagina == console_model::Page::Quick { 10 } else { 4 };
+        }
+        return;
+    }
+    if p.toggle_search || (t.aba == 2 && !p.typed.is_empty()) {
+        t.trocar_aba(2);
+        t.busca_texto.clear();
+        t.busca_texto.push_str(&p.typed);
+        ui.keyboard = Some(layout::Keyboard::new(layout::Typing::BuscarAmigo));
+        return;
+    }
+    let antes = t.sel;
+    t.sel = (t.sel + p.down as usize).saturating_sub(p.up as usize).min(t.total().saturating_sub(1));
+    if t.sel != antes {
+        t.recusar_armado.clear();
+        *icons_dirty = true;
+    }
+    let Some(xuid) = t.selecionada().map(|x| x.xuid.clone()) else { return };
+    match t.aba {
+        0 => {
+            if p.accept || p.right > 0 || !p.typed.is_empty() {
+                if t.retrato.conversa_com != xuid {
+                    t.rascunho.clear();
+                }
+                t.no_chat = true;
+                t.rolagem = 0;
+                if !p.typed.is_empty() {
+                    t.rascunho.push_str(&p.typed);
+                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+                }
+            }
+        }
+        1 => {
+            if p.accept {
+                social.send(Comando::Aceitar(xuid));
+            } else if p.favorite {
+                // Recusar é com dois apertos.
+                if t.recusar_armado == xuid {
+                    social.send(Comando::Recusar(xuid));
+                    t.recusar_armado.clear();
+                } else {
+                    t.recusar_armado = xuid;
+                }
+            }
+        }
+        _ => {
+            if p.accept {
+                social.send(Comando::Pedir(xuid));
+            }
+        }
+    }
+}
+
+/// Pede (ou reaponta) a foto das linhas perto da seleção, no vetor de ícones.
+fn fotos_sociais(t: &mut xbox_social::Tela, icons: &mut cover_array::CoverArray, pedir: bool) {
+    let n = t.linhas().len().min(t.fotos.len());
+    for i in t.sel.saturating_sub(10)..(t.sel + 12).min(n) {
+        if t.fotos[i] >= 0 {
+            continue;
+        }
+        let url = t.linhas()[i].foto.clone();
+        if url.is_empty() {
+            continue;
+        }
+        t.fotos[i] = if pedir { icons.pedir(&url) } else { icons.slice_of(&url) };
+    }
+}
+
 fn apply_input(
     pending: &Pending,
     ui: &mut UiState,
@@ -5158,14 +5766,16 @@ fn apply_input(
 
         if pending.tab_next {board.symbols=!board.symbols;}
         let target = board.target;
-        let typed = pending.accept.then(|| board.key());
+        // No chat e na busca de amigo, o Enter do teclado de verdade envia.
+        let envia_com_enter = matches!(target, layout::Typing::Chat | layout::Typing::BuscarAmigo) && pending.enter;
+        let typed = (pending.accept && !envia_com_enter).then(|| board.key());
         // `LB` é espaço: é a tecla mais usada e a que mais custaria alcançar
         // numa grade, então ela sai da grade e vira botão.
         let space = pending.tab_prev;
         // `X` apaga, e o teclado do sistema faz igual.
         let erase = pending.favorite || pending.backspace > 0;
         // O `MENU` confirma; o `B` cancela sem gravar.
-        let confirm = pending.settings;
+        let confirm = pending.settings || envia_com_enter;
         let cancel = pending.back;
 
         let field: &mut String = match target {
@@ -5175,6 +5785,8 @@ fn apply_input(
             layout::Typing::SourceUrl => &mut ui.source_draft,
             layout::Typing::DebridToken => &mut ui.token_draft,
             layout::Typing::DownloadFolder => &mut ui.folder_draft,
+            layout::Typing::Chat => &mut ui.social.rascunho,
+            layout::Typing::BuscarAmigo => &mut ui.social.busca_texto,
         };
 
         if let Some(ch) = typed {
@@ -5193,6 +5805,7 @@ fn apply_input(
             field.push_str(&pending.typed);
         }
 
+        if target==layout::Typing::Chat&&field.chars().count()>xbox_social::LIMITE_MENSAGEM{*field=field.chars().take(xbox_social::LIMITE_MENSAGEM).collect();}
         if target==layout::Typing::SystemText&&field.len()>256{let mut end=256;while !field.is_char_boundary(end){end-=1;}field.truncate(end);}
         if target==layout::Typing::BridgeText && field.len()>bridge_model::MAX_TEXT {
             let mut end=bridge_model::MAX_TEXT;while !field.is_char_boundary(end){end-=1;}field.truncate(end);
@@ -5206,7 +5819,17 @@ fn apply_input(
                     layout::Typing::SourceUrl => ui.source_draft.clear(),
                     layout::Typing::DebridToken => ui.token_draft.clear(),
                     layout::Typing::DownloadFolder => ui.folder_draft.clear(),
+                    // O rascunho da mensagem fica: B só fecha o teclado.
+                    layout::Typing::Chat => {}
+                    layout::Typing::BuscarAmigo => {}
                 }
+            }
+            if confirm && target == layout::Typing::Chat && !ui.social.rascunho.trim().is_empty() {
+                ui.social.enviar = Some(std::mem::take(&mut ui.social.rascunho));
+            }
+            if confirm && target == layout::Typing::BuscarAmigo && !ui.social.busca_texto.trim().is_empty() {
+                ui.social.buscar = Some(ui.social.busca_texto.clone());
+                ui.social.trocar_aba(2);
             }
             if confirm && target == layout::Typing::SourceUrl && !ui.source_draft.is_empty() {
                 ui.source_submit = Some(std::mem::take(&mut ui.source_draft));
@@ -5330,7 +5953,10 @@ fn apply_input(
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
          * é o que fazia o foco sumir e o botão parecer morto. */
-        let acoes = layout::DetailAction::visible(!ui.steam_unlocked.is_empty());
+        let acoes = layout::DetailAction::visible_todas(!ui.steam_unlocked.is_empty(), ui.detail_apagavel, ui.save_opcoes.len() >= 2);
+        if pending.right > 0 || pending.left > 0 {
+            ui.apagar_armado = false;
+        }
         for _ in 0..pending.right {
             ui.detail_action = (ui.detail_action + 1) % acoes.len();
         }
@@ -5342,7 +5968,14 @@ fn apply_input(
         ui.detail_action = ui.detail_action.min(acoes.len() - 1);
 
         if pending.accept {
-            *detail_action = Some(acoes[ui.detail_action]);
+            let acao = acoes[ui.detail_action];
+            if acao == layout::DetailAction::Delete && !ui.apagar_armado {
+                // Apagar dezenas de gigas não pode ser um toque.
+                ui.apagar_armado = true;
+            } else {
+                ui.apagar_armado = false;
+                *detail_action = Some(acao);
+            }
         }
         return;
     }
@@ -7000,6 +7633,33 @@ fn xbox_title_for(
 ///
 /// SEM PAR NÃO ACONTECE NADA. O perfil do Xbox é público para os amigos da
 /// pessoa; afirmar ali um jogo errado é pior que não afirmar nada.
+/// O jogo da biblioteca como o serviço de saves o conhece.
+fn jogo_de_save(lib: &library::Library, g: usize, xbox_title: Option<u64>) -> saves::Jogo {
+    let alvo = lib.target(g).to_owned();
+    let pasta = if alvo.starts_with(xbox_loja::PREFIXO) {
+        Some(xbox_loja::pasta_do_jogo(lib.title(g)))
+    } else {
+        // Um executável local (Hydra, repack): a pasta dele.
+        let caminho = std::path::Path::new(&alvo);
+        caminho.is_file().then(|| caminho.parent().map(std::path::Path::to_path_buf)).flatten()
+    };
+    saves::Jogo {
+        nome: lib.title(g).to_owned(),
+        steam_id: if lib.source[g] == library::Source::Steam { lib.title_id[g] as u32 } else { 0 },
+        xbox_title: xbox_title.or_else(|| (lib.title_id[g] != 0 && lib.source[g] == library::Source::Xbox).then_some(lib.title_id[g])),
+        pasta,
+        alvo,
+    }
+}
+
+/// O jogo precisa trocar de save antes de abrir? Só quando a origem escolhida não é a que a
+/// versão que vai abrir lê.
+fn save_a_aplicar(lev: Option<&saves::Levantamento>, alvo: &str, escolha: usize) -> Option<saves::Jogo> {
+    let lev = lev.filter(|l| l.jogo.alvo == alvo)?;
+    let fonte = lev.fontes.get(escolha)?;
+    (Some(fonte.origem) != lev.destino).then(|| lev.jogo.clone())
+}
+
 fn presence_title_for(
     lib: &library::Library,
     game: usize,

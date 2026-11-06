@@ -33,6 +33,8 @@ pub enum Action {
     Downloads,
     Settings,
     Apps,
+    /// Os amigos do Xbox e o chat.
+    Friends,
     Resume,
     Game(usize),
     Volume(i8),
@@ -97,20 +99,20 @@ impl State {
                     self.selected = 0;
                 }
                 let count = match self.row {
-                    0 => 6,
+                    0 => 7,
                     1 => 1,
                     _ => games,
                 };
                 self.selected = (self.selected.saturating_add(input.right as usize))
                     .min(count.saturating_sub(1))
                     .saturating_sub(input.left as usize);
-                if input.accept && self.row == 0 && self.selected == 5 {
+                if input.accept && self.row == 0 && self.selected == 6 {
                     self.open(Page::Power);
                     return None;
                 }
                 if input.accept {
                     return match self.row {
-                        0 => [Library, Catalogue, Downloads, Apps, Settings, None][self.selected],
+                        0 => [Library, Catalogue, Downloads, Apps, Friends, Settings, None][self.selected],
                         1 => {
                             if playing {
                                 Resume
@@ -126,7 +128,7 @@ impl State {
             }
             Page::Quick => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
-                    .min(9)
+                    .min(10)
                     .saturating_sub(input.up as usize);
                 if self.selected == 2 {
                     let delta = (input.right.min(20) as i32 - input.left.min(20) as i32) * 5;
@@ -149,6 +151,7 @@ impl State {
                         7 if playing=>return Screenshot,
                         8 if playing=>return Record,
                         9=>self.open(Page::Performance),
+                        10=>return Friends,
                         _=>{},
                     }
                 }
@@ -189,7 +192,7 @@ impl State {
                 }
             }
         }
-        if self.page == Page::Home && self.row == 0 && self.selected == 5 && input.accept {
+        if self.page == Page::Home && self.row == 0 && self.selected == 6 && input.accept {
             self.open(Page::Power);
         }
         None
@@ -218,7 +221,9 @@ mod tests {
         assert_eq!(s.step(accept,0,false),Action::None);
         assert_eq!(s.step(accept,0,true),Action::Screenshot);
         s.selected=8;assert_eq!(s.step(accept,0,true),Action::Record);
-        s.step(Input{down:100,..Default::default()},0,true);assert_eq!(s.selected,9);
+        s.step(Input{down:100,..Default::default()},0,true);assert_eq!(s.selected,10);
+        assert_eq!(s.step(accept,0,true),Action::Friends,"o último item do guia abre os amigos");
+        s.selected=9;
         assert_eq!(s.step(accept,0,true),Action::None);assert_eq!(s.page,Page::Performance);
         s.step(Input{back:true,..Default::default()},0,true);assert_eq!(s.page,Page::Quick);
     }
@@ -364,6 +369,19 @@ mod tests {
             ),
             Action::Game(5)
         );
+    }
+    #[test]
+    fn a_home_tem_amigos_antes_das_configuracoes_e_energia_no_fim() {
+        let mut s = State::default();
+        let accept = Input { accept: true, ..Default::default() };
+        s.selected = 4;
+        assert_eq!(s.step(accept, 0, false), Action::Friends);
+        s.selected = 5;
+        assert_eq!(s.step(accept, 0, false), Action::Settings);
+        s.step(Input { right: 100, ..Default::default() }, 0, false);
+        assert_eq!(s.selected, 6);
+        s.step(accept, 0, false);
+        assert_eq!(s.page, Page::Power);
     }
     #[test]
     fn volume_is_an_explicit_bounded_command() {

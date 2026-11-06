@@ -105,6 +105,11 @@ impl Font {
         *self.glyphs.get(&ch).unwrap_or(&self.fallback)
     }
 
+    /// O atlas tem desenho para este caractere (emoji, por exemplo, não tem).
+    pub fn has(&self, ch: char) -> bool {
+        (ch as u32) < 256 || self.glyphs.contains_key(&ch)
+    }
+
     /// Largura do texto inteiro, sem desenhar nada. É o que decide elipse e
     /// quebra de linha, então precisa concordar exatamente com o desenho.
     pub fn measure(&self, text: &str) -> f32 {

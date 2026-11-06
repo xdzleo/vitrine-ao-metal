@@ -1,4 +1,4 @@
-//! A Biblioteca, o Catálogo e a fila de downloads com a cara do console.
+﻿//! A Biblioteca, o Catálogo e a fila de downloads com a cara do console.
 //!
 //! A MESMA MOLDURA DA HOME: 1760 de largura em 1920×1080, centrada e escalada
 //! pela menor proporção, marca à esquerda, perfil e relógio numa cápsula à
@@ -53,8 +53,8 @@ const TABS_Y: f32 = 130.0;
 const TABS_H: f32 = 76.0;
 const BAR_Y: f32 = 232.0;
 const GRID_Y: f32 = 344.0;
-const FOOT_H: f32 = 56.0;
-const FOOT_GAP: f32 = 26.0;
+pub(crate) const FOOT_H: f32 = 56.0;
+pub(crate) const FOOT_GAP: f32 = 26.0;
 /// Calha da barra de rolagem, à direita da grade.
 const GUTTER: f32 = 26.0;
 /// Largura-alvo de uma coluna: oito capas em 1760.
@@ -378,6 +378,33 @@ pub fn draw_library(
     toolbar(list, theme, atlas, fonts, ui, f, light);
     footer(list, atlas, fonts, ui, f, height, light,
         "[A] Abrir   [X] Favoritar   [Y] Buscar   [LB] [RB] Abas   [MENU] Ajustes");
+}
+
+/// O login do Xbox pelo código, como num console: o endereço e o código, grandes, no
+/// meio da tela. Nada abre sozinho: a pessoa digita no celular ou no PC.
+#[allow(clippy::too_many_arguments)]
+pub fn login_xbox(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32, s: f32, light: Color) {
+    let title = atlas.font(fonts.settings_title);
+    let body = atlas.font(fonts.sub);
+    let code = atlas.font(fonts.hero_title);
+    let w = 760.0 * s;
+    // A altura sai do conteúdo: título, frase, código e a nota de baixo, sem encostar.
+    let h = 40.0 * s + title.line_height + 18.0 * s + body.line_height + 34.0 * s + code.line_height + 20.0 * s + 34.0 * s + 52.0 * s;
+    let (x, y) = ((width - w) * 0.5, (height - h) * 0.5);
+    list.rect(0.0, 0.0, width, height, alpha(glass::INK, 0.78), 0.0);
+    list.glow(x + w * 0.5, y + h * 0.5, w * 0.8, h * 0.9, alpha(light, 0.35));
+    list.glass(x, y, w, h, alpha(glass::INK, 0.97), alpha(glass::WHITE, 0.30), 1.4 * s, 28.0 * s);
+    let centro = |list: &mut QuadList, font: &Font, ty: f32, t: &str, cor: Color| {
+        list.text(font, x + (w - font.measure(t)) * 0.5, ty, t, cor);
+    };
+    centro(list, title, y + 40.0 * s, "Entrar na conta do Xbox", glass::WHITE);
+    let link = ui.xbox_link.trim_start_matches("https://").trim_start_matches("www.").to_string();
+    centro(list, body, y + 40.0 * s + title.line_height + 18.0 * s, &format!("No celular ou no PC, acesse {link} e digite:"), glass::SOFT);
+    let cy = y + 40.0 * s + title.line_height + 18.0 * s + body.line_height + 34.0 * s + 10.0 * s;
+    list.glass(x + w * 0.5 - (code.measure(&ui.xbox_codigo) * 0.5 + 34.0 * s), cy - 10.0 * s,
+        code.measure(&ui.xbox_codigo) + 68.0 * s, code.line_height + 20.0 * s, alpha(light, 0.22), alpha(glass::WHITE, 0.45), 1.2 * s, 18.0 * s);
+    centro(list, code, cy, &ui.xbox_codigo, glass::WHITE);
+    centro(list, atlas.font(fonts.micro), y + h - 34.0 * s, "Uma vez só: depois a Vitrine entra sozinha.", glass::FAINT);
 }
 
 /// A barra das abas: Biblioteca, Steam, Xbox, Catálogo, Clássicos.
@@ -947,7 +974,7 @@ fn empty_state(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, 
 
 /// A barra de legendas, igual à da Home; à direita, o jogo aberto ou o estado.
 #[allow(clippy::too_many_arguments)]
-fn footer(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Frame, height: f32, light: Color, hints: &str) {
+pub(crate) fn footer(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Frame, height: f32, light: Color, hints: &str) {
     let s = f.s;
     let h = FOOT_H * s;
     let y = height - FOOT_GAP * s - h;
@@ -986,7 +1013,7 @@ fn footer(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Fr
 /// AS COLUNAS NUMÉRICAS SÃO ANCORADAS EM X FIXO, fração do painel: "9,8 MB/s"
 /// virando "12,3 MB/s" não empurra a coluna do tempo.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
+pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, library: &crate::library::Library, ui: &UiState, width: f32, height: f32) {
     let f = frame(width, height);
     let s = f.s;
     let accent = glass::tint(2);
@@ -1080,10 +1107,30 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
             3 => glass::FAINT,
             _ => accent,
         };
-        let d = 64.0 * s;
-        let ox = f.x + 26.0 * s;
-        glass::orb(list, ox, y + (row_h - d) * 0.5, d, color, s);
-        symbol(list, icons, if row.cor == 1 { icon::CHECK } else { icon::DOWNLOAD }, ox + d * 0.25, y + (row_h - d) * 0.5 + d * 0.25, d * 0.5, glass::TEXT);
+        let mut d = 64.0 * s;
+        let ox = f.x + 30.0 * s;
+        // A CAPA DO JOGO no lugar do ícone, quando a biblioteca tem: a pessoa acha
+        // o download pela arte, como acha o jogo na grade.
+        let capa = (!row.alvo.is_empty())
+            .then(|| (0..library.len()).find(|&i| library.target(i) == row.alvo))
+            .flatten()
+            .map(|i| library.cover[i])
+            .filter(|&c| c >= 0);
+        if let Some(c) = capa {
+            let ch = row_h - 24.0 * s;
+            let cw = ch * 0.75;
+            list.cover(ox, y + (row_h - ch) * 0.5, cw, ch, c as u32, 12.0 * s);
+            if row.cor == 1 {
+                let b = 30.0 * s;
+                let (bx, by) = (ox + cw - b * 0.6, y + (row_h + ch) * 0.5 - b * 0.6);
+                glass::orb(list, bx, by, b, color, s);
+                symbol(list, icons, icon::CHECK, bx + b * 0.2, by + b * 0.2, b * 0.6, glass::TEXT);
+            }
+            d = cw;
+        } else {
+            glass::orb(list, ox, y + (row_h - d) * 0.5, d, color, s);
+            symbol(list, icons, if row.cor == 1 { icon::CHECK } else { icon::DOWNLOAD }, ox + d * 0.25, y + (row_h - d) * 0.5 + d * 0.25, d * 0.5, glass::TEXT);
+        }
 
         let tx = ox + d + 24.0 * s;
         let col_left = f.x + f.w * 0.88;

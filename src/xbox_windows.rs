@@ -1,0 +1,301 @@
+//! A conta Xbox como num PC Windows: o login que faz a presença ser aceita.
+//!
+//! POR QUE NÃO SÓ O LOGIN POR CÓDIGO: medido com uma conta de verdade (Forza Motorsport, do
+//! próprio histórico), o `presence-heartbeat` responde 403 ao token do login por código. O Xbox
+//! só aceita presença de um token cujo dispositivo é um Windows registrado. É o login que o
+//! Xodus Nexus usa e que o xau-web trouxe para a crate `msa-device` (em `vendor/`).
+//!
+//! O CAMINHO:
+//! 1. a cada login, um dispositivo novo é registrado na conta Microsoft
+//!    (`deviceaddcredential.srf`), como um PC Windows novo;
+//! 2. a página de login "inline" do Windows, numa janela da própria Vitrine
+//!    (`vitrine.exe --login-xbox`, ver `login_janela.rs`), entrega um token DA, trocado por
+//!    RST2 pelo token STS do usuário, de longa duração e preso a esse dispositivo;
+//! 3. sempre que preciso, tickets RST2 silenciosos (dispositivo e usuário), um token de
+//!    dispositivo com `AuthMethod: RPS` e o SISU: o token do Xbox Live sai sem tela nenhuma.
+//!
+//! O dispositivo e o STS ficam em `%LOCALAPPDATA%\Vitrine\xbox-windows.bin`, criptografados
+//! pelo Windows (DPAPI): só este usuário nesta máquina abre.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use msa_device::{Device, LoginStep, PageMessage, StsToken, UserSession, XBOX_APP_CLIENT_ID};
+use xau_core::error::{Error, Result};
+use xau_core::oauth::XboxSignedClient;
+
+/// O objeto JavaScript para o qual a página manda as mensagens.
+pub const BRIDGE: &str = "XauLogin";
+/// A página chega aqui quando o login termina; aí a janela roda `finish_script`.
+pub const FINISH_URL_PREFIX: &str = "https://login.live.com/ppsecure/post.srf";
+
+/// O que a janela precisa para abrir o login como o Windows abre.
+pub struct LoginPage {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub user_agent: String,
+    pub init_script: String,
+    pub finish_script: String,
+}
+
+/// O que a janela faz com uma mensagem da página.
+pub enum PageReply {
+    Ignore,
+    Eval(String),
+    Open(String),
+    /// Entrou: a conta já está guardada.
+    Done,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Conta {
+    device: Device,
+    user: UserSession,
+}
+
+/// O login em andamento: um por vez, numa janela só.
+struct Pending {
+    device: Device,
+    device_sts: StsToken,
+    finish: bool,
+    busy: bool,
+}
+
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+fn err(e: msa_device::Error) -> Error {
+    Error::other(e.to_string())
+}
+
+fn http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?)
+}
+
+fn caminho() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Vitrine").join("xbox-windows.bin"))
+}
+
+/// Há uma conta de PC Windows guardada?
+pub fn tem_conta() -> bool {
+    caminho().is_some_and(|p| p.exists())
+}
+
+/// O COFRE: uma cópia de cada conta Xbox que já entrou, em `contas-xbox\`, para trocar de
+/// conta sem apagar nenhuma. `xbox-windows.bin` continua sendo a ativa.
+fn cofre() -> Option<PathBuf> {
+    caminho().and_then(|p| p.parent().map(|d| d.join("contas-xbox")))
+}
+
+fn arquivo_no_cofre(nome: &str) -> Option<PathBuf> {
+    let seguro: String = nome.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.@".contains(c) { c } else { '_' }).collect();
+    cofre().map(|d| d.join(format!("{seguro}.bin")))
+}
+
+fn gravar(caminho: &std::path::Path, conta: &Conta) -> Result<()> {
+    if let Some(pasta) = caminho.parent() {
+        std::fs::create_dir_all(pasta)?;
+    }
+    let json = serde_json::to_vec(conta)?;
+    let blob = xau_core::oauth::dpapi::protect(&json)?;
+    let temporario = caminho.with_extension("parcial");
+    std::fs::write(&temporario, blob)?;
+    std::fs::rename(&temporario, caminho)?;
+    Ok(())
+}
+
+fn ler_de(caminho: &std::path::Path) -> Result<Option<Conta>> {
+    let Ok(blob) = std::fs::read(caminho) else { return Ok(None) };
+    let json = xau_core::oauth::dpapi::unprotect(&blob)?;
+    Ok(Some(serde_json::from_slice(&json)?))
+}
+
+fn guardar(conta: &Conta) -> Result<()> {
+    let caminho = caminho().ok_or_else(|| Error::other("sem LOCALAPPDATA"))?;
+    // A conta que estava ativa vai para o cofre antes de dar lugar a outra.
+    if let Ok(Some(antiga)) = ler() {
+        if antiga.user.username != conta.user.username {
+            if let Some(c) = arquivo_no_cofre(&antiga.user.username) { let _ = gravar(&c, &antiga); }
+        }
+    }
+    gravar(&caminho, conta)?;
+    if let Some(c) = arquivo_no_cofre(&conta.user.username) { let _ = gravar(&c, conta); }
+    Ok(())
+}
+
+fn ler() -> Result<Option<Conta>> {
+    let Some(caminho) = caminho() else { return Ok(None) };
+    ler_de(&caminho)
+}
+
+/// As contas Xbox guardadas (e-mail), em ordem, e a ativa.
+pub fn contas() -> (Vec<String>, Option<String>) {
+    let ativa = ler().ok().flatten();
+    // A ativa de antes do cofre existir entra nele aqui.
+    if let Some(a) = &ativa {
+        if let Some(c) = arquivo_no_cofre(&a.user.username).filter(|c| !c.exists()) { let _ = gravar(&c, a); }
+    }
+    let mut nomes: Vec<String> = cofre()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
+        .filter_map(|e| ler_de(&e.path()).ok().flatten().map(|c| c.user.username))
+        .collect();
+    nomes.sort();
+    nomes.dedup();
+    (nomes, ativa.map(|a| a.user.username))
+}
+
+/// Torna ativa uma conta do cofre.
+pub fn usar(nome: &str) -> Result<()> {
+    let origem = arquivo_no_cofre(nome).ok_or_else(|| Error::other("sem LOCALAPPDATA"))?;
+    let conta = ler_de(&origem)?.ok_or_else(|| Error::other("essa conta não está guardada"))?;
+    guardar(&conta)
+}
+
+/// Tira uma conta do cofre. A ativa não sai por aqui: troque antes.
+pub fn esquecer(nome: &str) -> Result<()> {
+    if ler().ok().flatten().is_some_and(|a| a.user.username == nome) {
+        return Err(Error::other("é a conta ativa; troque para outra antes"));
+    }
+    if let Some(c) = arquivo_no_cofre(nome) { let _ = std::fs::remove_file(c); }
+    Ok(())
+}
+
+/// A conta guardada em claro, como JSON `{device, user: {username, puid, sts}}`: o que o
+/// `xodus-cli import-account` recebe (ver `xbox_loja.rs`), para os jogos da Microsoft Store
+/// usarem o mesmo login, sem um segundo. Nada sai do processo além do que quem chama mandar.
+pub fn conta_json() -> Option<Vec<u8>> {
+    let conta = ler().ok()??;
+    serde_json::to_vec(&conta).ok()
+}
+
+/// Esquece a conta de PC Windows.
+pub fn sair() {
+    if let Some(caminho) = caminho() {
+        let _ = std::fs::remove_file(caminho);
+    }
+}
+
+/// Registra o dispositivo deste login e devolve a página.
+pub async fn start() -> Result<LoginPage> {
+    let http = http()?;
+    /* O MESMO DISPOSITIVO PARA TODAS AS CONTAS, como num PC Windows com vários usuários: o
+     * STS de cada conta fica preso ao dispositivo que a registrou, e as contas da loja no
+     * `xodus-cli` usam o dispositivo da primeira. Um dispositivo novo só sem nenhuma conta. */
+    let existente = ler().ok().flatten().map(|c| c.device).or_else(|| {
+        contas().0.first().and_then(|n| arquivo_no_cofre(n)).and_then(|c| ler_de(&c).ok().flatten()).map(|c| c.device)
+    });
+    let device = match existente {
+        Some(d) => d,
+        None => msa_device::provision_device(&http).await.map_err(err)?,
+    };
+    let device_sts = msa_device::authenticate_device(&http, &device).await.map_err(err)?;
+    *PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(Pending { device, device_sts, finish: false, busy: false });
+    let correlation = msa_device::new_correlation_id();
+    Ok(LoginPage {
+        url: msa_device::inline_login_url(XBOX_APP_CLIENT_ID),
+        headers: msa_device::inline_login_headers(&correlation).into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        user_agent: msa_device::INLINE_LOGIN_USER_AGENT.to_string(),
+        init_script: msa_device::inline_login_init_script(BRIDGE),
+        finish_script: msa_device::inline_login_finish_script(BRIDGE),
+    })
+}
+
+/// Uma mensagem da página.
+pub async fn on_message(body: &str) -> Result<PageReply> {
+    let da = match msa_device::parse_page_message(body) {
+        PageMessage::ContextRequest(ctx) => return Ok(PageReply::Eval(msa_device::host_context_reply_script(&ctx))),
+        PageMessage::Other => return Ok(PageReply::Ignore),
+        PageMessage::Token(da) => da,
+    };
+    let (device, device_sts, finish) = {
+        let mut guarda = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = guarda.as_mut().ok_or_else(|| Error::other("nenhum login em andamento"))?;
+        // Um `ServerData` repetido (a página recarregou) não troca de novo um token já gasto.
+        if p.busy {
+            return Ok(PageReply::Ignore);
+        }
+        p.busy = true;
+        (p.device.clone(), p.device_sts.clone(), p.finish)
+    };
+    match msa_device::exchange_login(&http()?, &device_sts, da, finish).await.map_err(err)? {
+        LoginStep::Finalize(url) => {
+            if let Some(p) = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+                p.finish = true;
+                p.busy = false;
+            }
+            Ok(PageReply::Open(url))
+        }
+        LoginStep::Done(mut user) => {
+            *PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            // Confere já que o Xbox aceita, antes de dar o login por feito.
+            issue_xauth(&device, &mut user).await?;
+            guardar(&Conta { device, user })?;
+            Ok(PageReply::Done)
+        }
+    }
+}
+
+/// Um token do Xbox Live novo, sem tela, do dispositivo e do STS guardados.
+async fn issue_xauth(device: &Device, user: &mut UserSession) -> Result<String> {
+    let http = http()?;
+    let device_sts = msa_device::authenticate_device(&http, device).await.map_err(err)?;
+    let tickets = msa_device::xbox_tickets(&http, &device_sts, user, XBOX_APP_CLIENT_ID).await.map_err(err)?;
+    if let Some(sts) = tickets.renewed_sts {
+        user.sts = sts;
+    }
+    let signed = XboxSignedClient::new()?;
+    let dev = signed.request_device_token_rps(&tickets.device_rps).await?;
+    let sisu = signed.sisu_auth_rps_for(&tickets.user_ticket, XBOX_APP_CLIENT_ID, &dev.token, None).await?;
+    sisu.xauth_header().ok_or_else(|| Error::other("SISU sem AuthorizationToken"))
+}
+
+/// Com a conta guardada: um token novo, e o STS renovado guardado de volta.
+pub async fn renovar() -> Result<Option<String>> {
+    let Some(mut conta) = ler()? else { return Ok(None) };
+    let xauth = issue_xauth(&conta.device, &mut conta.user).await?;
+    guardar(&conta)?;
+    Ok(Some(xauth))
+}
+
+/// Abre a janela do login (`vitrine.exe --login-xbox`) e espera ela fechar. Devolve o token
+/// quando a pessoa entrou.
+pub async fn entrar_pela_janela() -> Result<Option<String>> {
+    let exe = std::env::current_exe()?;
+    let saida = tokio::task::spawn_blocking(move || std::process::Command::new(exe).arg("--login-xbox").status())
+        .await
+        .map_err(|e| Error::other(e.to_string()))??;
+    if !saida.success() {
+        return Ok(None);
+    }
+    renovar().await
+}
+
+#[cfg(test)]
+mod tests {
+    /// A presença do Xbox aceita o token desta conta? Usa a conta guardada (sem login),
+    /// manda uma presença de um jogo do próprio histórico e a encerra.
+    #[test]
+    #[ignore = "usa a conta de PC Windows guardada e fala com o Xbox"]
+    fn a_presenca_aceita_a_conta_de_pc_windows() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Sem regravar a conta: daqui ela só é lida.
+            let mut conta = super::ler().unwrap().expect("sem conta de PC Windows guardada");
+            let xauth = super::issue_xauth(&conta.device, &mut conta.user).await.unwrap();
+            let (xauth, perfil) = xau_core::xbox::validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().unwrap();
+            let xuid = perfil.xuid.unwrap();
+            let client = xau_core::xbox::XboxClient::new(xau_core::xbox::client::XboxClientOptions { xauth, ..Default::default() }).unwrap();
+            let lista = client.get_games_list(&xuid).await.unwrap();
+            let titulo = lista.titles.iter().find_map(|t| t.title_id.clone().zip(t.name.clone())).unwrap();
+            let r = client.send_heartbeat(&xuid, &titulo.0).await;
+            println!("conta de PC Windows, {} ({}): {:?}", titulo.1, titulo.0, r.as_ref().map(|_| "aceito").map_err(|e| e.to_string()));
+            let _ = client.stop_heartbeat(&xuid).await;
+            assert!(r.is_ok());
+        });
+    }
+}

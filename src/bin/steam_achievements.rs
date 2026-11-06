@@ -371,6 +371,346 @@ impl Drop for SteamClient {
 }
 
 
+// ---------------------------------------------------------------- instalar pela Steam
+//
+// Trazido do auxiliar do Hydra-xbox-steam (`native/hydra-steam-achievements`),
+// onde os indices foram medidos neste build do cliente. Comentarios completos la.
+
+/// `IClientEngine`, a interface INTERNA do cliente. O AppManager e o 43 (achado por
+/// RTTI: `.?AVIClientAppManagerMap@@`).
+mod engine_vtable {
+    pub const GET_ICLIENT_APP_MANAGER: usize = 43;
+}
+
+/// `IClientAppManager`, o que a propria Steam usa quando voce clica "Instalar".
+mod app_manager_vtable {
+    pub const INSTALL_APP: usize = 0;
+    pub const UNINSTALL_APP: usize = 1;
+    pub const GET_APP_INSTALL_STATE: usize = 4;
+    pub const GET_UPDATE_INFO: usize = 20;
+    pub const GET_DOWNLOADING_APP_ID: usize = 42;
+}
+
+/// Onde ficam os bytes dentro dos 248 que `GetUpdateInfo` preenche: o registro
+/// em 0x78 e o download (rede, comprimido) e o em 0x90 o staging (disco).
+mod update_info {
+    pub const SIZE: usize = 248;
+    pub const BYTES_DOWNLOADED: usize = 0x80;
+    pub const BYTES_TO_DOWNLOAD: usize = 0x88;
+    pub const BYTES_STAGED: usize = 0x98;
+    pub const BYTES_TO_STAGE: usize = 0xA0;
+    /// Sentinela depois do buffer: se a struct crescer, vira aviso e nao memoria corrompida.
+    pub const GUARD: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    pub const GUARD_QWORDS: usize = 8;
+    /// Acima disto (2 PiB) o numero so pode ser layout mudado.
+    pub const SANE_MAX: u64 = 1 << 51;
+}
+
+/// Bits de `EAppState`.
+mod app_state {
+    pub const FULLY_INSTALLED: u32 = 4;
+    pub const UPDATE_RUNNING: u32 = 256;
+    pub const UPDATE_PAUSED: u32 = 512;
+    pub const UPDATE_STARTED: u32 = 1024;
+}
+
+/// Progresso por byte, do jeito que o cliente Steam ve AGORA (o `appmanifest` e
+/// so um ponto de checagem gravado de tempos em tempos).
+#[derive(serde::Serialize, Clone, Copy, Default)]
+struct Progress {
+    live: bool,
+    bytes_downloaded: u64,
+    bytes_to_download: u64,
+    bytes_staged: u64,
+    bytes_to_stage: u64,
+    overflow: bool,
+    /// `false` manda quem chamou ignorar os numeros e cair no disco.
+    trusted: bool,
+}
+
+#[derive(serde::Serialize)]
+struct WatchedApp {
+    app_id: u32,
+    state: u32,
+    installed: bool,
+    downloading: bool,
+    paused: bool,
+    progress: Progress,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum AppOutput {
+    /// Resultado de `install` / `uninstall` / `state`.
+    App {
+        app_id: u32,
+        /// `EAppUpdateError` cru (0 = deu certo). `null` no `state`.
+        result: Option<i32>,
+        state: u32,
+        installed: bool,
+        downloading: bool,
+        paused: bool,
+        progress: Progress,
+        downloading_app_id: u32,
+    },
+    /// Uma amostra do modo `watch`.
+    Tick {
+        at: u64,
+        downloading_app_id: u32,
+        apps: Vec<WatchedApp>,
+    },
+}
+
+fn print_app(output: &AppOutput) {
+    use std::io::Write;
+    println!("{}", serde_json::to_string(output).unwrap_or_default());
+    let _ = std::io::stdout().flush();
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Instalar sem abrir a janela da Steam: a MESMA funcao que o botao "Instalar" chama.
+///
+/// `SteamClientLaunch=1` e obrigatorio: sem ele o processo tenta virar servidor de
+/// IPC e o `ConnectToGlobalUser` devolve um handle morto.
+struct SteamAppManager {
+    manager: *mut c_void,
+    client: *mut c_void,
+    pipe: i32,
+    user: i32,
+}
+
+/// Devolve o canal: a Steam tem teto de canais e nao recolhe os de processo morto.
+impl Drop for SteamAppManager {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.client.is_null() {
+                if self.user != 0 {
+                    let release_user: unsafe extern "C" fn(*mut c_void, i32, i32) =
+                        std::mem::transmute(vtable_fn(self.client, client_vtable::RELEASE_USER));
+                    release_user(self.client, self.pipe, self.user);
+                }
+                if self.pipe != 0 {
+                    let release_pipe: unsafe extern "C" fn(*mut c_void, i32) -> bool =
+                        std::mem::transmute(vtable_fn(self.client, client_vtable::RELEASE_STEAM_PIPE));
+                    release_pipe(self.client, self.pipe);
+                }
+            }
+        }
+    }
+}
+
+impl SteamAppManager {
+    unsafe fn connect(steam_path: &str, app_id: u32) -> Result<Self, String> {
+        let app = CString::new("SteamAppId").unwrap();
+        let app_value = CString::new(app_id.to_string()).unwrap();
+        SetEnvironmentVariableA(app.as_ptr() as *const u8, app_value.as_ptr() as *const u8);
+        let launch = CString::new("SteamClientLaunch").unwrap();
+        let launch_value = CString::new("1").unwrap();
+        SetEnvironmentVariableA(launch.as_ptr() as *const u8, launch_value.as_ptr() as *const u8);
+
+        let dirs: Vec<u16> = format!("{steam_path};{steam_path}\\bin").encode_utf16().chain(std::iter::once(0)).collect();
+        SetDllDirectoryW(dirs.as_ptr());
+
+        let dll = steamclient_path(steam_path);
+        if !dll.exists() {
+            return Err(format!("{} nao encontrada em {steam_path}", dll.display()));
+        }
+        let wide: Vec<u16> = dll.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+        if module.is_null() {
+            return Err(format!("nao consegui carregar {}", dll.display()));
+        }
+        let create_interface = GetProcAddress(module, c"CreateInterface".as_ptr() as *const u8)
+            .ok_or("a steamclient.dll nao exporta CreateInterface")?;
+        let create_interface: unsafe extern "C" fn(*const c_char, *mut c_void) -> *mut c_void =
+            std::mem::transmute(create_interface);
+
+        let client_version = CString::new("SteamClient021").unwrap();
+        let client = create_interface(client_version.as_ptr(), std::ptr::null_mut());
+        if client.is_null() {
+            return Err("nao consegui criar o SteamClient021".into());
+        }
+        let create_pipe: unsafe extern "C" fn(*mut c_void) -> i32 =
+            std::mem::transmute(vtable_fn(client, client_vtable::CREATE_STEAM_PIPE));
+        let pipe = create_pipe(client);
+        if pipe == 0 {
+            return Err("o cliente Steam nao abriu o canal. Ele esta aberto e logado?".into());
+        }
+        let connect_user: unsafe extern "C" fn(*mut c_void, i32) -> i32 =
+            std::mem::transmute(vtable_fn(client, client_vtable::CONNECT_TO_GLOBAL_USER));
+        let user = connect_user(client, pipe);
+        if user == 0 {
+            return Err("nao ha usuario logado no cliente Steam".into());
+        }
+        let mut this = Self { manager: std::ptr::null_mut(), client, pipe, user };
+
+        // A PROVA de que conectou na Steam de verdade.
+        let get_user: unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char) -> *mut c_void =
+            std::mem::transmute(vtable_fn(client, client_vtable::GET_ISTEAM_USER));
+        let user_version = CString::new("SteamUser023").unwrap();
+        let steam_user = get_user(client, user, pipe, user_version.as_ptr());
+        if steam_user.is_null() {
+            return Err("nao consegui abrir o ISteamUser".into());
+        }
+        let logged_on: unsafe extern "C" fn(*mut c_void) -> bool =
+            std::mem::transmute(vtable_fn(steam_user, user_vtable::B_LOGGED_ON));
+        if !logged_on(steam_user) {
+            return Err("o cliente Steam nao esta logado".into());
+        }
+
+        let engine_version = CString::new("CLIENTENGINE_INTERFACE_VERSION005").unwrap();
+        let engine = create_interface(engine_version.as_ptr(), std::ptr::null_mut());
+        if engine.is_null() {
+            return Err("nao consegui criar o IClientEngine".into());
+        }
+        let get_manager: unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char) -> *mut c_void =
+            std::mem::transmute(vtable_fn(engine, engine_vtable::GET_ICLIENT_APP_MANAGER));
+        let manager_version = CString::new("IClientAppManager").unwrap();
+        let manager = get_manager(engine, user, pipe, manager_version.as_ptr());
+        if manager.is_null() {
+            return Err("nao consegui abrir o IClientAppManager".into());
+        }
+        this.manager = manager;
+        Ok(this)
+    }
+
+    unsafe fn state(&self, app_id: u32) -> u32 {
+        let get_state: unsafe extern "C" fn(*mut c_void, u32) -> u32 =
+            std::mem::transmute(vtable_fn(self.manager, app_manager_vtable::GET_APP_INSTALL_STATE));
+        get_state(self.manager, app_id)
+    }
+
+    /// `folder = -1` = pasta padrao da Steam.
+    unsafe fn install(&self, app_id: u32, folder: i32) -> i32 {
+        let install: unsafe extern "C" fn(*mut c_void, u32, i32, bool) -> i32 =
+            std::mem::transmute(vtable_fn(self.manager, app_manager_vtable::INSTALL_APP));
+        install(self.manager, app_id, folder, false)
+    }
+
+    unsafe fn uninstall(&self, app_id: u32) -> i32 {
+        let uninstall: unsafe extern "C" fn(*mut c_void, u32, bool) -> i32 =
+            std::mem::transmute(vtable_fn(self.manager, app_manager_vtable::UNINSTALL_APP));
+        uninstall(self.manager, app_id, false)
+    }
+
+    unsafe fn downloading_app_id(&self) -> u32 {
+        let call: unsafe extern "C" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtable_fn(self.manager, app_manager_vtable::GET_DOWNLOADING_APP_ID));
+        call(self.manager)
+    }
+
+    unsafe fn progress(&self, app_id: u32) -> Progress {
+        const QWORDS: usize = update_info::SIZE / 8;
+        let mut buffer = [0u64; QWORDS + update_info::GUARD_QWORDS];
+        for slot in buffer.iter_mut().skip(QWORDS) {
+            *slot = update_info::GUARD;
+        }
+        let call: unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> bool =
+            std::mem::transmute(vtable_fn(self.manager, app_manager_vtable::GET_UPDATE_INFO));
+        let live = call(self.manager, app_id, buffer.as_mut_ptr() as *mut c_void);
+        let overflow = buffer[QWORDS..].iter().any(|slot| *slot != update_info::GUARD);
+        let bytes = |offset: usize| buffer[offset / 8];
+        let bytes_downloaded = bytes(update_info::BYTES_DOWNLOADED);
+        let bytes_to_download = bytes(update_info::BYTES_TO_DOWNLOAD);
+        let bytes_staged = bytes(update_info::BYTES_STAGED);
+        let bytes_to_stage = bytes(update_info::BYTES_TO_STAGE);
+        let sane = |done: u64, total: u64| done <= update_info::SANE_MAX && total <= update_info::SANE_MAX && done <= total;
+        let trusted = live && !overflow && sane(bytes_downloaded, bytes_to_download) && sane(bytes_staged, bytes_to_stage);
+        Progress { live, bytes_downloaded, bytes_to_download, bytes_staged, bytes_to_stage, overflow, trusted }
+    }
+
+    unsafe fn watched(&self, app_id: u32) -> WatchedApp {
+        let state = self.state(app_id);
+        WatchedApp {
+            app_id,
+            state,
+            installed: state & app_state::FULLY_INSTALLED != 0,
+            downloading: state & (app_state::UPDATE_RUNNING | app_state::UPDATE_STARTED) != 0,
+            paused: state & app_state::UPDATE_PAUSED != 0,
+            progress: self.progress(app_id),
+        }
+    }
+
+    unsafe fn report(&self, app_id: u32, result: Option<i32>) -> AppOutput {
+        let app = self.watched(app_id);
+        AppOutput::App {
+            app_id,
+            result,
+            state: app.state,
+            installed: app.installed,
+            downloading: app.downloading,
+            paused: app.paused,
+            progress: app.progress,
+            downloading_app_id: self.downloading_app_id(),
+        }
+    }
+}
+
+/// Um processo vivo com UM canal, sondando os apps pedidos. Linhas na entrada:
+/// `watch <appid>`, `unwatch <appid>`, `quit`. O fim da entrada encerra (e o `Drop`
+/// devolve o canal). Sem nada para olhar por 2 minutos, sai sozinho.
+unsafe fn watch(manager: &SteamAppManager, first: u32, interval_ms: u64) {
+    use std::collections::BTreeSet;
+    use std::io::BufRead;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let pending: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed = Arc::new(AtomicBool::new(false));
+    {
+        let pending = Arc::clone(&pending);
+        let closed = Arc::clone(&closed);
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                match line {
+                    Ok(line) => pending.lock().unwrap_or_else(|e| e.into_inner()).push(line),
+                    Err(_) => break,
+                }
+            }
+            closed.store(true, Ordering::SeqCst);
+        });
+    }
+    let mut apps: BTreeSet<u32> = BTreeSet::new();
+    if first != 0 {
+        apps.insert(first);
+    }
+    let idle_limit = std::time::Duration::from_secs(120);
+    let mut idle_since = std::time::Instant::now();
+    loop {
+        for line in pending.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            let mut parts = line.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some("watch"), Some(id)) => { if let Ok(id) = id.parse::<u32>() { apps.insert(id); } }
+                (Some("unwatch"), Some(id)) => { if let Ok(id) = id.parse::<u32>() { apps.remove(&id); } }
+                (Some("quit"), _) => return,
+                _ => {}
+            }
+        }
+        if closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if apps.is_empty() {
+            if idle_since.elapsed() > idle_limit {
+                return;
+            }
+        } else {
+            idle_since = std::time::Instant::now();
+            print_app(&AppOutput::Tick {
+                at: now_ms(),
+                downloading_app_id: manager.downloading_app_id(),
+                apps: apps.iter().map(|id| manager.watched(*id)).collect(),
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+    }
+}
+
 fn print(output: &Output) {
     println!("{}", serde_json::to_string(output).unwrap_or_default());
 }
@@ -391,6 +731,29 @@ fn main() {
         fail("appid invalido");
     };
     let command = args[2].clone();
+
+    // Instalar, desinstalar e o progresso usam uma conexao PROPRIA (IClientAppManager)
+    // e precisam funcionar para jogo que ainda nem esta instalado.
+    if matches!(command.as_str(), "install" | "uninstall" | "state" | "progress" | "watch-install") {
+        let manager = match unsafe { SteamAppManager::connect(&steam_path, app_id) } {
+            Ok(manager) => manager,
+            Err(message) => fail(message),
+        };
+        if command == "watch-install" {
+            let interval = args.get(3).and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000).clamp(250, 10_000);
+            unsafe { watch(&manager, app_id, interval) };
+            return;
+        }
+        let result = unsafe {
+            match command.as_str() {
+                "install" => Some(manager.install(app_id, args.get(3).and_then(|v| v.parse::<i32>().ok()).unwrap_or(-1))),
+                "uninstall" => Some(manager.uninstall(app_id)),
+                _ => None,
+            }
+        };
+        print_app(&unsafe { manager.report(app_id, result) });
+        return;
+    }
 
     let client = match unsafe { SteamClient::connect(&steam_path, app_id) } {
         Ok(client) => client,

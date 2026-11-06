@@ -285,6 +285,36 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::ACCOUNT,
             End::Arrow,
         ),
+        (Section::Xbox, 2) => (
+            if ui.loja_ocupada { "Conta Microsoft…" } else if ui.loja_conta.is_empty() { "Entrar com a conta Microsoft" } else { "Atualizar meus jogos de PC" },
+            if ui.loja_conta.is_empty() { "Baixa seus jogos e o Game Pass direto, sem Microsoft Store nem app Xbox." } else { "Conta conectada: seus jogos e o Game Pass aparecem na aba Xbox." },
+            icon::SHOP,
+            End::Arrow,
+        ),
+        (Section::Xbox, 4) => (
+            if ui.loja_ocupada { "Conta Microsoft…" } else { "Adicionar conta da loja" },
+            "Os jogos de PC e o Game Pass de todas as contas aparecem juntos na aba Xbox.",
+            icon::SHOP,
+            End::Arrow,
+        ),
+        (Section::Xbox, 5) => (
+            "Adicionar conta Xbox",
+            "Outra conta para saves, conquistas e amigos. As guardadas aparecem abaixo para trocar.",
+            icon::ACCOUNT,
+            End::Arrow,
+        ),
+        (Section::Xbox, i) if i >= XBOX_ACTIONS => (
+            "",
+            "",
+            if matches!(linha_conta(ui, i), Some(LinhaConta::Loja(_))) { icon::SHOP } else { icon::ACCOUNT },
+            End::Arrow,
+        ),
+        (Section::Xbox, 3) => (
+            if ui.steam_ocupada { "Conta Steam…" } else if ui.steam_conta.is_empty() { "Entrar com a Steam" } else { "Atualizar meus jogos da Steam" },
+            if ui.steam_conta.is_empty() { "Seus jogos comprados e os da família na aba Steam; a Steam baixa e instala." } else { "Conta Steam conectada: seus jogos aparecem na aba Steam." },
+            icon::SHOP,
+            End::Arrow,
+        ),
         (Section::Xbox, _) => (
             "Conectar novamente",
             "Renove o acesso usando sua conta Xbox.",
@@ -360,9 +390,25 @@ pub const VISIBLE_ROWS: usize = 4;
 pub const FONTES_ACTIONS: usize = 3;
 
 /// Quantas linhas a categoria tem. Fontes cresce com a lista salva.
+/// As linhas fixas da seção Xbox; depois delas, uma por conta da loja e uma por conta Xbox.
+pub const XBOX_ACTIONS: usize = 6;
+
+/// O que é a linha `i` da seção Xbox, além das fixas.
+pub enum LinhaConta<'a> {
+    Loja(&'a str),
+    Xbox(&'a str),
+}
+
+pub fn linha_conta(ui: &UiState, i: usize) -> Option<LinhaConta<'_>> {
+    let k = i.checked_sub(XBOX_ACTIONS)?;
+    if let Some(c) = ui.loja_contas.get(k) { return Some(LinhaConta::Loja(c)); }
+    ui.xbox_contas.get(k - ui.loja_contas.len()).map(|c| LinhaConta::Xbox(c))
+}
+
 pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
+        Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
         Section::Tela => ui.monitors.len() + 1,
         _ => section.actions(),
     }
@@ -771,6 +817,20 @@ pub fn draw(
                         );
                         (screen.name.as_str(), screen_detail.text())
                     }
+                    // As contas guardadas: o e-mail e o que apertar faz.
+                    (Section::Xbox, _) if i >= XBOX_ACTIONS => match linha_conta(ui, i) {
+                        Some(LinhaConta::Loja(c)) => (c, if ui.loja_remover == c {
+                            "Aperte de novo para remover esta conta da loja · os jogos dela saem da biblioteca"
+                        } else {
+                            "Conta da loja · aperte para remover"
+                        }),
+                        Some(LinhaConta::Xbox(c)) => (c, if ui.xbox_conta_ativa == c {
+                            "Conta Xbox ativa · saves, conquistas e amigos"
+                        } else {
+                            "Conta Xbox guardada · aperte para usar esta"
+                        }),
+                        None => (row.label, row.detail),
+                    },
                     _ => (row.label, row.detail),
                 };
                 let exit = matches!(row.end, End::Exit);

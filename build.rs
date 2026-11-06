@@ -64,6 +64,14 @@ fn main() {
     std::fs::copy("vendor/innoextract/innoextract.exe",destination.join("media/innoextract.exe")).expect("copiar innoextract verificado");
     println!("cargo:rerun-if-changed=vendor/unarc-host");
     std::fs::copy("vendor/unarc-host/unarc_host.exe",destination.join("media/unarc_host.exe")).expect("copiar desempacotador da DODI verificado");
+    println!("cargo:rerun-if-changed=vendor/xodus");
+    std::fs::copy("vendor/xodus/xodus-cli.exe",destination.join("media/xodus-cli.exe")).expect("copiar o backend do Xodus Nexus verificado");
+    std::fs::copy("vendor/xodus/xodus-service.exe",destination.join("media/xodus-service.exe")).expect("copiar o serviço do Xodus Nexus verificado");
+    // O xgameruntime.dll aberto do Nexus: vai ao lado do executável de cada jogo da conta.
+    std::fs::create_dir_all(destination.join("media/xbox-runtime")).expect("criar media/xbox-runtime");
+    for dll in ["xgameruntime.dll", "gamingtcui.dll"] {
+        std::fs::copy(std::path::Path::new("vendor/xodus").join(dll),destination.join("media/xbox-runtime").join(dll)).expect("copiar o runtime do Nexus verificado");
+    }
     for name in ["ambient", "symbols", "brand", "controllers"] {
         let source = std::path::Path::new("assets/console").join(name);
         let target = destination.join("assets/console").join(name);

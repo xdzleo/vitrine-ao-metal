@@ -99,6 +99,17 @@ pub struct Snapshot {
     /// trabalho; a interface pede o titulo que esta na frente.
     pub achievements_of: u64,
     pub achievements: Vec<Achievement>,
+    /// O código do login em andamento e onde digitá-lo. Vazio sem login em andamento.
+    pub codigo: String,
+    pub link: String,
+    /// As contas Xbox guardadas (e-mail) e a ativa, para trocar sem apagar.
+    pub contas: Vec<String>,
+    pub conta_ativa: String,
+}
+
+fn publicar_contas(shared: &Shared) {
+    let (contas, ativa) = crate::xbox_windows::contas();
+    shared.publish(move |s| { s.contas = contas; s.conta_ativa = ativa.unwrap_or_default(); });
 }
 
 pub enum Command {
@@ -106,8 +117,16 @@ pub enum Command {
     CheckSession,
     Bridge(crate::achievement_watch::Earned),
     WatchAchievements(u64),
-    /// Entra pela varredura de memória do aplicativo Xbox aberto.
+    /// Entra: a conta guardada, senão o login pelo código, senão o app Xbox aberto.
     Connect,
+    /// Esquece a conta guardada.
+    SignOut,
+    /// Entra com mais uma conta Xbox na janela da Microsoft; a atual fica guardada.
+    AddAccount,
+    /// Torna ativa uma conta Xbox guardada (saves, conquistas, presença).
+    UseAccount(String),
+    /// Tira do cofre uma conta Xbox que não é a ativa.
+    ForgetAccount(String),
     /// Consulta as conquistas do título; usa o índice local como alternativa.
     Achievements(u64),
     /// Recarrega títulos, tempo jogado e conquistas da conta já conectada.
@@ -226,8 +245,76 @@ impl Service {
                         crate::presence::Vigia::new();
 
                     let mut achievement_task: Option<tokio::task::JoinHandle<()>> = None;
-                    while let Some(command) = inbox.recv().await {
+                    /* O TOKEN DO XBOX LIVE VENCE EM CERCA DE DEZESSEIS HORAS: a cada quatro,
+                     * com a conta guardada, ele é refeito em silêncio. Um temporizador
+                     * de horas não acorda nada no meio do caminho. */
+                    const RENOVAR: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
+                    let mut renovar_em = tokio::time::Instant::now() + RENOVAR;
+                    loop {
+                        let command = tokio::select! {
+                            command = inbox.recv() => match command { Some(c) => c, None => break },
+                            _ = tokio::time::sleep_until(renovar_em) => {
+                                renovar_em = tokio::time::Instant::now() + RENOVAR;
+                                if let Some(session) = session.as_mut() {
+                                    if let Ok(Some(xauth)) = crate::xbox_conta::renovar().await {
+                                        if let Ok(client) = XboxClient::new(XboxClientOptions { xauth, ..Default::default() }) {
+                                            session.client = Arc::new(client);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        };
                         match command {
+                            Command::SignOut => {
+                                crate::xbox_conta::sair();
+                                crate::xbox_windows::sair();
+                                presence.parar();
+                                if let Some(task) = achievement_task.take() { task.abort(); }
+                                session = None;
+                                index.clear();
+                                worker.publish(|s| { *s = Snapshot::default(); s.status = "conta do Xbox esquecida".into(); });
+                                publicar_contas(&worker);
+                            }
+                            Command::ForgetAccount(nome) => {
+                                let r = crate::xbox_windows::esquecer(&nome);
+                                worker.publish(move |s| s.status = match r { Ok(()) => format!("{nome} tirada das contas Xbox"), Err(e) => short(&e) });
+                                publicar_contas(&worker);
+                            }
+                            Command::AddAccount | Command::UseAccount(_) => {
+                                if let Some(task) = achievement_task.take() { task.abort(); }
+                                worker.publish(|s| { s.connecting = true; s.session_status.checking = true; s.status = "trocando a conta do Xbox".into(); });
+                                let resultado = match &command {
+                                    Command::UseAccount(nome) => match crate::xbox_windows::usar(nome) {
+                                        Ok(()) => match crate::xbox_windows::renovar().await {
+                                            Ok(Some(xauth)) => sessao_de(&worker, xauth).await,
+                                            Ok(None) => Err(xau_core::Error::other("essa conta não está guardada")),
+                                            Err(e) => Err(e),
+                                        },
+                                        Err(e) => Err(e),
+                                    },
+                                    _ => {
+                                        worker.publish(|s| s.status = "entre com a outra conta na janela da Microsoft".into());
+                                        match crate::xbox_windows::entrar_pela_janela().await {
+                                            Ok(Some(xauth)) => sessao_de(&worker, xauth).await,
+                                            Ok(None) => Err(xau_core::Error::other("login cancelado")),
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                };
+                                match resultado {
+                                    Ok(new) => {
+                                        presence.parar();
+                                        index.clear();
+                                        // Saves na nuvem e amigos (`xodus-cli`) seguem a conta nova.
+                                        let _ = tokio::task::spawn_blocking(crate::xbox_loja::importar_jogador).await;
+                                        load(&worker, &new, &mut index).await;
+                                        session = Some(new);
+                                    }
+                                    Err(error) => worker.publish(move |s| { s.connecting = false; s.session_status.checking = false; s.status = short(&error); }),
+                                }
+                                publicar_contas(&worker);
+                            }
                             Command::CheckSession => {
                                 if let Some(session) = session.as_ref() {
                                     worker.publish(|s| s.session_status.checking = true);
@@ -285,7 +372,7 @@ impl Service {
                                 worker.publish(|s| {
                                     s.connecting = true;
                                     s.session_status.checking = true;
-                                    s.status = "procurando o app do Xbox".into();
+                                    s.status = "entrando na conta do Xbox".into();
                                 });
                                 match connect(&worker).await {
                                     Ok(new) => {
@@ -300,6 +387,7 @@ impl Service {
                                         s.status = short(&error);
                                     }),
                                 }
+                                publicar_contas(&worker);
                             }
                             Command::Refresh => {
                                 if let Some(session) = session.as_ref() {
@@ -549,6 +637,42 @@ impl crate::presence::Batida for Heartbeat {
 /// restos. Doze é o teto do que vale tentar — passar disso é gastar segundos
 /// para achar um token que já teria aparecido.
 async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
+    /* A CONTA DE PC WINDOWS PRIMEIRO: é a única com que o Xbox aceita a presença (o login por
+     * código leva 403 nela). Guardada, entra sem tela nenhuma; senão, a janela do login da
+     * Microsoft abre uma vez (ver `xbox_windows.rs`). */
+    match crate::xbox_windows::renovar().await {
+        Ok(Some(xauth)) => return sessao_de(shared, xauth).await,
+        Ok(None) => {}
+        Err(error) => shared.publish(move |s| s.status = format!("a conta do Xbox não renovou ({}), entre de novo", short(&error))),
+    }
+    shared.publish(|s| s.status = "entre na conta na janela da Microsoft".into());
+    match crate::xbox_windows::entrar_pela_janela().await {
+        Ok(Some(xauth)) => {
+            // A conta por código, de antes, fica sem uso.
+            crate::xbox_conta::sair();
+            return sessao_de(shared, xauth).await;
+        }
+        Ok(None) => shared.publish(|s| s.status = "login cancelado".into()),
+        Err(error) => shared.publish(move |s| s.status = format!("o login não terminou ({})", short(&error))),
+    }
+    // A conta por código de antes ainda serve para tudo menos a presença.
+    match crate::xbox_conta::renovar().await {
+        Ok(Some(xauth)) => return sessao_de(shared, xauth).await,
+        Ok(None) => {}
+        Err(error) => shared.publish(move |s| s.status = format!("a conta guardada não renovou ({}), entre de novo", short(&error))),
+    }
+    // Por último, a reserva mais antiga: o token do app Xbox aberto. Não se renova.
+    connect_pela_memoria(shared).await
+}
+
+/// Uma sessão a partir de um token do Xbox Live já pronto.
+async fn sessao_de(shared: &Arc<Shared>, xauth: String) -> Result<Session, xau_core::Error> {
+    let validated = validate::validate_candidates(std::iter::once(xauth), 1).await?;
+    let (token, profile) = validated.ok_or_else(|| xau_core::Error::memory("o Xbox recusou o token da conta"))?;
+    abrir_sessao(shared, token, profile).await
+}
+
+async fn connect_pela_memoria(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
     let candidates = xau_core::memory::extract_all_candidates_off_runtime(false).await?;
     if candidates.is_empty() {
         return Err(xau_core::Error::memory(
@@ -563,6 +687,14 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
     let (token, profile) = validated.ok_or_else(|| {
         xau_core::Error::memory("achei tokens mas nenhum valeu — reabra o app do Xbox")
     })?;
+    abrir_sessao(shared, token, profile).await
+}
+
+async fn abrir_sessao(
+    shared: &Arc<Shared>,
+    token: String,
+    profile: validate::ValidatedProfile,
+) -> Result<Session, xau_core::Error> {
 
     let xuid = profile
         .xuid
@@ -607,7 +739,8 @@ pub fn merge_library(lib: &mut crate::library::Library, games: &[Entry], same_ac
     let previous: std::collections::HashMap<u64, usize> = (0..lib.len())
         .filter(|&i|lib.source[i] == Source::Xbox).map(|i|(lib.title_id[i],i)).collect();
     let mut updated = Library::default();
-    for i in 0..lib.len() { if lib.source[i] != Source::Xbox { lib.copy_entry(i,&mut updated); } }
+    // Os da Microsoft Store (ver `xbox_loja.rs`) vêm de outro serviço e ficam.
+    for i in 0..lib.len() { if lib.source[i] != Source::Xbox || lib.target(i).starts_with(crate::xbox_loja::PREFIXO) { lib.copy_entry(i,&mut updated); } }
     for game in games.iter().filter(|game| !game.launch_target.is_empty()) {
         let i = updated.push(&game.name,Source::Xbox,game.minutes,game.title_id);
         updated.unlocked[i] = game.unlocked; updated.total[i] = game.total;
