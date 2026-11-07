@@ -122,6 +122,7 @@ mod steam_loja;
 mod social_screen;
 mod xbox_windows;
 mod login_janela;
+mod party_xbox;
 
 use std::cell::RefCell;
 use std::mem::{size_of, transmute};
@@ -1241,6 +1242,10 @@ fn main() -> windows::core::Result<()> {
     // A janela do login de PC Windows é um processo à parte: ver login_janela.rs.
     if std::env::args().any(|a| a == "--login-xbox") {
         login_janela::run();
+    }
+    // A party do Xbox com voz: o WebView2 do WebRTC num processo à parte (party_xbox.rs).
+    if std::env::args().any(|a| a == "--party-voz") {
+        party_xbox::run();
     }
     if std::env::args().any(|a| a == "--login-steam") {
         steam_loja::run_login(std::env::args().any(|a| a == "--silencioso"));
