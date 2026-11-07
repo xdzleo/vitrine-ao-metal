@@ -33,6 +33,8 @@ use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod cls_shim;
+
 type Callback = extern "system" fn(*const c_char, c_int, c_int, *const c_char) -> c_int;
 
 // `extern "C"` = cdecl. Dez argumentos porque é a forma que todo script de
@@ -185,6 +187,22 @@ extern "system" fn callback(
                 ));
             }
         }
+        "error" => {
+            /* A MENSAGEM DO PRÓPRIO UNARC ("unsupported compression method",
+             * "archive data corrupted"). Para "error", o quarto parâmetro É a
+             * mensagem — medido no unarc.dll da FitGirl. Sem isso, toda falha
+             * virava "falhou com código -1" e a causa se perdia. O ponteiro
+             * baixo demais é tratado como ausente. */
+            let texto = if !str_param.is_null() && (str_param as usize) > 0x10000 {
+                unsafe { CStr::from_ptr(str_param) }.to_string_lossy().chars().take(300).collect::<String>()
+            } else {
+                String::new()
+            };
+            emit(&format!(
+                r#"{{"event":"unarc_error","code":{i1},"message":"{}"}}"#,
+                json_escape(&texto)
+            ));
+        }
         _ => {}
     }
 
@@ -244,6 +262,8 @@ fn parse_args() -> Args {
 
 fn main() {
     let args = parse_args();
+    // Os descompactadores que as pontes lançam morrem junto com este processo.
+    cls_shim::kill_children_on_exit();
     if let Some(caminho) = &args.progresso {
         if let Ok(mut arquivo) = PROGRESSO.lock() {
             *arquivo = std::fs::File::create(caminho).ok();
@@ -267,9 +287,9 @@ fn main() {
 
     let dll_c = CString::new(args.dll.clone()).unwrap_or_else(|_| fail("caminho da dll inválido"));
 
-    // O DIRETÓRIO DE TRABALHO VAI PRA PASTA DA DLL, e não é detalhe: é lá que o
-    // unarc procura o `arc.ini` e os compressores externos (`cls-srep`,
-    // `cls-lolz`). Sem isso ele não acha, e o arquivo falha no meio.
+    // O DIRETÓRIO DE TRABALHO VAI PRA PASTA DA DLL, e não é detalhe: é lá que
+    // os compressores externos (`cls-srep`, `cls-lolz`, `xtool`) são achados.
+    // O `arc.ini` em si vai por `-cfg` (abaixo): o diretório não basta para ele.
     if let Some(folder) = std::path::Path::new(&args.dll).parent() {
         if let Ok(folder_c) = CString::new(folder.to_string_lossy().as_ref()) {
             unsafe { SetCurrentDirectoryA(folder_c.as_ptr()) };
@@ -289,6 +309,11 @@ fn main() {
         fail(&format!("não consegui carregar {}: erro {code}{hint}", args.dll));
     }
 
+    // As pontes CLS da pasta, ajustadas antes de o unarc carregá-las (ver `cls_shim`).
+    if let Some(folder) = std::path::Path::new(&args.dll).parent() {
+        cls_shim::prepare(folder);
+    }
+
     let symbol = CString::new("FreeArcExtract").unwrap();
     let address = unsafe { GetProcAddress(module, symbol.as_ptr()) };
     if address.is_null() {
@@ -304,6 +329,17 @@ fn main() {
         .temp
         .as_ref()
         .and_then(|folder| CString::new(format!("-w{folder}")).ok());
+
+    /* `-cfg<arc.ini>`: É ASSIM QUE O UNARC CONHECE OS COMPRESSORES EXTERNOS.
+     * O diretório de trabalho na pasta da dll NÃO basta: medido no 9 Monkeys of
+     * Shaolin (FitGirl), sem `-cfg` o primeiro bloco falha com "unsupported
+     * compression method"; com ele, desempacota. É o que o ISDone do setup
+     * passa. Só quando há `arc.ini` ao lado da dll. */
+    let cfg_arg = std::path::Path::new(&args.dll)
+        .parent()
+        .map(|folder| folder.join("arc.ini"))
+        .filter(|ini| ini.is_file())
+        .and_then(|ini| CString::new(format!("-cfg{}", ini.display())).ok());
 
     let command = CString::new("x").unwrap();
     // `-o+` sobrescreve sem perguntar. Sem isso o descompactador para na
@@ -325,19 +361,17 @@ fn main() {
             .unwrap_or_else(|_| fail("caminho de arquivo inválido"));
 
         let temp_ptr = temp_arg.as_ref().map_or(null, |value| value.as_ptr());
+        // A lista é terminada pelo primeiro nulo: o `-cfg`, quando existe, entra
+        // antes do destino; sem ele, a ordem é a de sempre.
+        let mut argv: Vec<*const c_char> = vec![command.as_ptr(), overwrite.as_ptr()];
+        if let Some(cfg) = &cfg_arg { argv.push(cfg.as_ptr()); }
+        argv.push(dest_arg.as_ptr());
+        if !temp_ptr.is_null() { argv.push(temp_ptr); }
+        argv.push(archive_c.as_ptr());
+        argv.resize(10, null);
 
         let code = extract(
-            callback,
-            command.as_ptr(),
-            overwrite.as_ptr(),
-            dest_arg.as_ptr(),
-            temp_ptr,
-            archive_c.as_ptr(),
-            null,
-            null,
-            null,
-            null,
-            null,
+            callback, argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8], argv[9],
         );
 
         if code != 0 {

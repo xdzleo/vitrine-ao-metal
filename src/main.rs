@@ -62,10 +62,16 @@ mod monitors;
 mod console_boot;
 mod achievement_watch;
 mod achievement_overlay;
+mod launcher_detect;
+mod easyfps_shared;
+mod easyfps;
 mod input;
 mod installed;
 mod emulators;
 mod emu_baixar;
+mod camada;
+mod toast_estilos;
+mod discord;
 mod retro;
 mod conquistas_extra;
 mod classic_art;
@@ -204,7 +210,8 @@ unsafe fn presentable_popup(window: HWND, game: Option<&bridge_model::Target>, i
     if target.pid == std::process::id() || game.is_some_and(|g| g.hwnd == target.hwnd) {
         return None;
     }
-    if is_game && target.class != "#32770" {
+    // Do jogo, só vem a interface: diálogo ou launcher (ver `launcher_detect`).
+    if is_game && target.class != "#32770" && !launcher_detect::looks_like_launcher(window, &target.exe) {
         return None;
     }
     const SYSTEM: [&str; 9] = [
@@ -236,6 +243,8 @@ fn save_prefs(ui: &layout::UiState) {
         monitor: ui.monitor_id.clone(),
         games_follow: ui.games_follow,
         animations_always: ui.animations_always,
+        easyfps: ui.easyfps_on,
+        notificacao: ui.notificacao.chave().into(),
     });
 }
 unsafe fn focus_dashboard(hwnd:HWND) {
@@ -1312,8 +1321,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 return Ok(());
             }
             "--notification-preview" => {},
+            "--easyfps-preview" => {},
             "--preview-xbox-session" => { args.next(); },
-            "--notification-json" | "--session-test-first" | "--session-test-second" | "--session-test-steam" => { args.next(); },
+            "--notification-json" | "--notification-t" | "--notification-estilo" | "--notification-seq" | "--session-test-first" | "--session-test-second" | "--session-test-steam" => { args.next(); },
             "--controller-icons" => preview_controller = args.next().map(|v| controller_glyphs::Preference::parse(&v)),
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--test-input-only" => {}, // Honored only together with --console-test.
@@ -1577,7 +1587,43 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let boot_entry = since_process_start_ms();
 
+    /* ---------------- dispositivo, desde o primeiro instante ----------------
+     *
+     * Criar o dispositivo D3D12 é carregar e inicializar o driver da placa:
+     * ~120 ms que não dependem de nada do programa. Ele nasce numa thread
+     * própria logo aqui, e a thread principal faz em paralelo tudo o que não
+     * precisa dele — janela, telas, configurações, caches. O D3D12 é livre
+     * de thread: o dispositivo e a fila criados lá servem igual aqui. */
+    let device_thread = std::thread::Builder::new()
+        .name("vitrine-d3d".into())
+        .spawn(move || -> windows::core::Result<(IDXGIFactory6, ID3D12Device)> {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            boot_mark("[d3d] fabrica dxgi");
+            let adapter: IDXGIAdapter1 =
+                if safe_graphics { factory.EnumWarpAdapter()? } else {
+                    factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?
+                };
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            boot_mark("[d3d] D3D12CreateDevice");
+            Ok((factory, device.unwrap()))
+        })
+        .expect("não consegui criar a thread do dispositivo");
+
+    /* O SOM, também desde o início: abrir o XAudio2 e a saída de áudio custa
+     * ~16 ms e não depende de nada da tela. A thread entra no apartamento
+     * multithread do COM e não sai dele — o motor continua valendo depois que
+     * ela termina, como valeria criado na thread principal (que também é MTA). */
+    struct SoundOnThread(Option<sound::Sound>);
+    // XAudio2 aceita chamadas de qualquer thread, fora dos retornos dele.
+    unsafe impl Send for SoundOnThread {}
+    let sound_thread = std::thread::Builder::new()
+        .name("vitrine-som".into())
+        .spawn(|| { covers::init_com(); let sound = SoundOnThread(sound::Sound::new()); boot_mark("[som] pronto"); sound })
+        .expect("não consegui criar a thread do som");
+
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    boot_mark("dpi");
 
     /* A TELA DO CONSOLE: a escolhida em Configurações → Tela, se estiver
      * ligada; senão a principal. A janela nasce nela e do tamanho dela — o
@@ -1585,14 +1631,22 @@ unsafe fn run() -> windows::core::Result<()> {
      * trocar de tela reinicia a Vitrine em vez de redimensionar. */
     let screens = monitors::list();
     let console_screen = monitors::chosen(&screens, &settings::load().monitor);
+    boot_mark("monitores+config");
     if let Some(screen) = &console_screen { display_mode::set_device(&screen.gdi); }
     if !console_test{display_mode::recover();}
+    boot_mark("display_mode");
     let (left, top, width, height) = match (preview_size.filter(|_| shot.is_some()||console_test), &console_screen) {
         (Some((w, h)), _) => (0, 0, w, h),
         (None, Some(screen)) => (screen.rect.left, screen.rect.top, screen.width(), screen.height()),
         (None, None) => (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)),
     };
     println!("resolucao de renderizacao    {width} x {height} (pixels nativos)");
+    let atlas_start = Instant::now();
+    let atlas_thread = std::thread::Builder::new()
+        .name("vitrine-atlas".into())
+        .spawn(move || build_atlas(width as f32))
+        .expect("não consegui criar a thread do atlas");
+    boot_mark("thread atlas");
 
     /* ---------------- janela ---------------- */
     let instance = GetModuleHandleW(None)?;
@@ -1610,6 +1664,7 @@ unsafe fn run() -> windows::core::Result<()> {
         ..Default::default()
     };
     RegisterClassExW(&wc);
+    boot_mark("classe");
 
     // Sem borda e do tamanho do monitor: é o requisito para o Windows promover
     // a janela a Independent Flip e entregar o quadro direto ao controlador de
@@ -1628,6 +1683,7 @@ unsafe fn run() -> windows::core::Result<()> {
         instance,
         None,
     )?;
+    boot_mark("janela");
 
     /* ---------------- fontes, em paralelo com o driver ----------------
      *
@@ -1644,30 +1700,63 @@ unsafe fn run() -> windows::core::Result<()> {
     // into a bounded queue that was subsequently discarded without use.
     covers::init_com();
     let cover_cache = covers::Cache::open();
+    boot_mark("com+cache capas");
 
-    let atlas_start = Instant::now();
-    let atlas_thread = std::thread::Builder::new()
-        .name("vitrine-atlas".into())
-        .spawn(move || build_atlas(width as f32))
-        .expect("não consegui criar a thread do atlas");
+
 
     /* ---------------- dispositivo ---------------- */
-    let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-    let adapter: IDXGIAdapter1 =
-        if safe_graphics { factory.EnumWarpAdapter()? } else {
-            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?
-        };
-
-    let mut device: Option<ID3D12Device> = None;
     mem_mark("antes do dispositivo");
-    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+    let (factory, device) = device_thread.join().expect("a thread do dispositivo caiu")?;
     mem_mark("dispositivo D3D12");
-    let device = device.unwrap();
+
+    /* A FILA E O DIRECTSTORAGE, AO LADO. Criar a fila de comandos custa ~23 ms
+     * (o driver sobe as threads dele; a prioridade não muda nada, medido) e o
+     * DirectStorage outros ~18. Nenhum dos dois é preciso para criar as
+     * texturas, o atlas e o pipeline, que é o que a thread principal faz
+     * enquanto isso. A fila é recolhida antes da cadeia de troca; o
+     * DirectStorage, antes de subir as capas.
+     *
+     * MEDIDO TAMBÉM O CONTRÁRIO — fila sozinha logo depois do dispositivo e
+     * a cadeia em seguida: a fila sai mais rápida (~23 contra ~32 ms), mas as
+     * capas e a arte passam a esperar atrás do primeiro `Present` na mesma
+     * fila, e a abertura fica ~12 ms mais lenta. */
+    let queue_thread = {
+        let device = device.clone();
+        std::thread::Builder::new().name("vitrine-fila".into()).spawn(move || -> windows::core::Result<ID3D12CommandQueue> {
+            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                NodeMask: 0,
+            });
+            boot_mark("[fila] criada");
+            queue
+        }).expect("não consegui criar a thread da fila")
+    };
+    let icon_cache = covers::Cache::icons();
+    let storage_thread = {
+        let device = device.clone();
+        let (covers_root, icons_root) = (cover_cache.root().to_path_buf(), icon_cache.root().to_path_buf());
+        std::thread::Builder::new().name("vitrine-dstorage".into()).spawn(move || {
+            let decompression = match dstorage_cpu_decomp {
+                Some(true) => dstorage::Decompression::Cpu,
+                Some(false) => dstorage::Decompression::Gpu,
+                None if covers::has_packed(&covers_root) || covers::has_packed(&icons_root) => dstorage::Decompression::Gpu,
+                None => dstorage::Decompression::None,
+            };
+            let storage = if no_dstorage { None } else {
+                dstorage::DirectStorage::new(&device, dstorage_capacity, dstorage_staging, decompression, dstorage_batch, dstorage_submit_threads)
+            };
+            boot_mark("[dstorage] pronto");
+            storage
+        }).expect("não consegui criar a thread do DirectStorage")
+    };
 
     /* Reflex, quando a placa é NVIDIA. `None` em qualquer outro caso, e isso
      * não é falha: é uma otimização de fabricante, e o programa tem que rodar
      * igual sem ela. */
     let mut reflex = if safe_graphics || background_test { None } else { reflex::Reflex::new(&device) };
+    boot_mark("reflex");
     if safe_graphics { println!("recuperação: DX12 WARP, DirectStorage e Reflex desativados nesta execução"); }
     println!(
         "reflex                      {}",
@@ -1687,60 +1776,10 @@ unsafe fn run() -> windows::core::Result<()> {
         .expect("a thread do atlas caiu")?;
     let atlas_ms = atlas_start.elapsed().as_secs_f64() * 1000.0;
     let boot_atlas = since_process_start_ms();
+    boot_mark("atlas recebido");
 
-    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-        Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-        NodeMask: 0,
-    })?;
 
-    let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
-        BufferCount: FRAME_COUNT,
-        Width: width as u32,
-        Height: height as u32,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-        ..Default::default()
-    };
 
-    let swap_chain: IDXGISwapChain3 = factory
-        .CreateSwapChainForHwnd(&queue, hwnd, &swap_desc, None, None)?
-        .cast()?;
-    mem_mark("cadeia de troca");
-    swap_chain.SetMaximumFrameLatency(1)?;
-    let waitable: HANDLE = swap_chain.GetFrameLatencyWaitableObject();
-
-    let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-        NumDescriptors: FRAME_COUNT,
-        ..Default::default()
-    })?;
-    let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
-    let rtv_start = rtv_heap.GetCPUDescriptorHandleForHeapStart();
-
-    let mut targets: Vec<ID3D12Resource> = Vec::new();
-    for i in 0..FRAME_COUNT {
-        let buffer: ID3D12Resource = swap_chain.GetBuffer(i)?;
-        device.CreateRenderTargetView(
-            &buffer,
-            None,
-            D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: rtv_start.ptr + i as usize * rtv_size,
-            },
-        );
-        targets.push(buffer);
-    }
-
-    // Buffer de leitura de volta, só quando há captura pedida.
-    let shot_pitch = (width as usize * 4 + 255) & !255;
-    let readback = create_readback_buffer(&device, (shot_pitch * height as usize) as u64)?;
 
     /* ---------------- atlas na memória de vídeo ---------------- */
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
@@ -1831,7 +1870,6 @@ unsafe fn run() -> windows::core::Result<()> {
      * conquistas de um jogo por vez, mas o cache guarda as de todos os jogos já
      * abertos, e reservar pelo cache é o que faz a segunda visita a uma ficha
      * não ter nada para carregar. */
-    let icon_cache = covers::Cache::icons();
     /* 512 ÍCONES FIXOS (8 MB), com rodízio: a tela mostra no máximo umas cem conquistas,
      * e o vetor do tamanho do cache crescia apagando tudo, com as conquistas na tela
      * apontando para posições que tinham mudado de dono. */
@@ -1864,6 +1902,7 @@ unsafe fn run() -> windows::core::Result<()> {
         );
     }
     atlas_upload.Unmap(0, None);
+    boot_mark("atlas copiado");
 
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
@@ -2003,6 +2042,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let boot_shaders = since_process_start_ms();
 
     let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso_desc)?;
+    boot_mark("PSO");
 
     /* ---------------- buffers de instância ---------------- */
     let quad_bytes = size_of::<Quad>();
@@ -2016,6 +2056,96 @@ unsafe fn run() -> windows::core::Result<()> {
     instance_buffer.Map(0, None, Some(&mut instance_ptr))?;
     let instance_ptr = instance_ptr as *mut u8;
     let instance_base = instance_buffer.GetGPUVirtualAddress();
+
+
+    /* ---------------- cadeia de troca ----------------
+     * Aqui, e não logo depois do dispositivo: ela precisa da fila, e a fila
+     * nasce ao lado enquanto o que vem acima é feito. */
+    let queue = queue_thread.join().expect("a thread da fila caiu")?;
+    boot_mark("fila recebida");
+    let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
+        BufferCount: FRAME_COUNT,
+        Width: width as u32,
+        Height: height as u32,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+        ..Default::default()
+    };
+
+    let swap_chain: IDXGISwapChain3 = factory
+        .CreateSwapChainForHwnd(&queue, hwnd, &swap_desc, None, None)?
+        .cast()?;
+    mem_mark("cadeia de troca");
+    swap_chain.SetMaximumFrameLatency(1)?;
+    let waitable: HANDLE = swap_chain.GetFrameLatencyWaitableObject();
+
+    let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        NumDescriptors: FRAME_COUNT,
+        ..Default::default()
+    })?;
+    let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+    let rtv_start = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+
+    let mut targets: Vec<ID3D12Resource> = Vec::new();
+    for i in 0..FRAME_COUNT {
+        let buffer: ID3D12Resource = swap_chain.GetBuffer(i)?;
+        device.CreateRenderTargetView(
+            &buffer,
+            None,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: rtv_start.ptr + i as usize * rtv_size,
+            },
+        );
+        targets.push(buffer);
+    }
+
+    // Buffer de leitura de volta, só quando há captura pedida.
+    let shot_pitch = (width as usize * 4 + 255) & !255;
+    let readback = create_readback_buffer(&device, (shot_pitch * height as usize) as u64)?;
+
+    /* O PRIMEIRO PRESENT, PAGO AO LADO. O primeiro `Present` de uma cadeia custa
+     * ~33 ms fixos (medido: a GPU já terminou o quadro, e o intervalo de
+     * sincronização não muda nada) — é o DXGI e o compositor ligando a cadeia
+     * à janela, uma vez só. Uma thread apresenta aqui um quadro PRETO, que é
+     * exatamente o que a janela recém-criada já mostra: nada muda na tela, e
+     * o custo corre enquanto a thread principal sobe capas e arte. O quadro de
+     * verdade vira o segundo `Present`, que é barato. Ela espera o objeto de
+     * latência antes, como o laço faz, para a contagem dele seguir igual. */
+    let warm_present = (!background_test).then(|| {
+        let (device, queue, swap_chain) = (device.clone(), queue.clone(), swap_chain.clone());
+        let targets = targets.clone();
+        let waitable_raw = waitable.0 as isize;
+        let rtv = (rtv_start.ptr, rtv_size);
+        std::thread::Builder::new().name("vitrine-present0".into()).spawn(move || -> windows::core::Result<()> {
+            let waitable = HANDLE(waitable_raw as *mut core::ffi::c_void);
+            let index = swap_chain.GetCurrentBackBufferIndex() as usize;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            list.ResourceBarrier(&[barrier(&targets[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            list.ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv.0 + index * rtv.1 }, &[0.0, 0.0, 0.0, 1.0], None);
+            list.ResourceBarrier(&[barrier(&targets[index], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+            list.Close()?;
+            WaitForSingleObjectEx(waitable, 1000, false);
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+            swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+            boot_mark("[present0] quadro preto apresentado");
+            // A lista e o alocador só saem depois que a GPU os usou.
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+            queue.Signal(&fence, 1)?;
+            fence.SetEventOnCompletion(1, event)?;
+            WaitForSingleObjectEx(event, INFINITE, false);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            Ok(())
+        }).expect("não consegui criar a thread do primeiro present")
+    });
 
     /* ---------------- comandos ---------------- */
     let allocators: Vec<ID3D12CommandAllocator> = (0..FRAME_COUNT)
@@ -2109,24 +2239,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * caminho comum quando não. Os dois entregam o mesmo resultado — a arte
      * inteira residente antes do primeiro quadro — e a única diferença é por
      * onde o dado passa. Qual valeu sai no relatório. */
-    let decompression = match dstorage_cpu_decomp {
-        Some(true) => dstorage::Decompression::Cpu,
-        Some(false) => dstorage::Decompression::Gpu,
-        None if covers::has_packed(cover_cache.root()) || covers::has_packed(icon_cache.root()) => dstorage::Decompression::Gpu,
-        None => dstorage::Decompression::None,
-    };
-    let storage = if no_dstorage {
-        None
-    } else {
-        dstorage::DirectStorage::new(
-            &device,
-            dstorage_capacity,
-            dstorage_staging,
-            decompression,
-            dstorage_batch,
-            dstorage_submit_threads,
-        )
-    };
+    let storage = storage_thread.join().expect("a thread do DirectStorage caiu");
 
     mem_mark("directstorage");
     /* SUBIR TUDO NA ABERTURA SÓ QUANDO TUDO CABE. Com mais capas no disco que vagas, o
@@ -2231,6 +2344,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut info_em = 0f64;
 
     let boot_device = since_process_start_ms();
+    boot_mark("fim do preparo");
     /* ---------------- estado ---------------- */
     let theme = Theme::omakade_dark();
 
@@ -2274,6 +2388,7 @@ unsafe fn run() -> windows::core::Result<()> {
         .filter(|dir| dir.components().count() > 2)
         .collect();
     let installed_ms = input::ticks_to_ms(input::qpc() - installed_start);
+    boot_mark("instalados varridos");
 
     let sample_library = sample_library && (shot.is_some() || scroll_seconds > 0 || idle_seconds > 0 || frame_limit.is_some());
     let mut lib = if sample_library {
@@ -2336,7 +2451,9 @@ unsafe fn run() -> windows::core::Result<()> {
      * preferência do Windows: há quem desligue as animações do sistema inteiro e queira
      * o console animado. Bancadas e capturas continuam paradas. */
     let preferences = settings::load();
+    boot_mark("preferencias");
     ui.animations_always = preferences.animations_always;
+    ui.notificacao = toast_estilos::Estilo::de_chave(&preferences.notificacao);
     let bancada = shot.is_some() || background_test || console_test || frame_limit.is_some();
     ui.motion.reduced = match std::env::var("VITRINE_MOTION").as_deref() {
         Ok("1") => false,
@@ -2354,8 +2471,29 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.monitors = screens.clone();
     ui.monitor_id = preferences.monitor.clone();
     ui.games_follow = preferences.games_follow;
+    /* EASYFPS: o ajudante elevado só é iniciado aqui se já estiver instalado e
+     * for desta versão — a abertura nunca pede o aviso do Windows. */
+    let mut easy = easyfps::EasyFps::new(preferences.easyfps && !background_test);
+    ui.easyfps_on = easy.enabled;
+    ui.easyfps_status = easy.status_label();
+    let mut easy_hud: Option<easyfps::Hud> = None;
+    /* PRÉVIA para captura (`--shot ... --easyfps-preview`): a página de desempenho
+     * com leituras de exemplo e a plaquinha desenhada no canto do quadro. */
+    let easyfps_preview = std::env::args().any(|a| a == "--easyfps-preview");
+    if easyfps_preview {
+        ui.screen = layout::Screen::Console;
+        ui.console.open(console_model::Page::Performance);
+        ui.running_name = "Jogo de exemplo".into();
+        ui.metrics.cpu = "12,4%".into();
+        ui.metrics.memory = "4096 MB".into();
+        ui.easyfps_on = true;
+        ui.easyfps_status = "Ligado".into();
+        ui.easyfps = easyfps::Readout { fps: "144".into(), fps_value: 144.0, detail: "1% 121 · 6,9 ms".into(),
+            gpu: "GPU 62°C 87%".into(), cpu: "CPU 71°C 34%".into() };
+    }
     if shot.is_some()||console_test { if let Some(preference) = preview_controller { ui.controller_icons = preference; } }
-    let mut sound = sound::Sound::new();
+    let mut sound = sound_thread.join().map(|s| s.0).unwrap_or(None);
+    boot_mark("som");
     match sound.as_mut() {
         Some(engine) => {
             engine.set_enabled(preferences.sound);
@@ -2366,6 +2504,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut order = lib.sorted_by_title();
     console_layout::refresh_home(&mut ui,&lib,&order);
     let mut visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+    boot_mark("biblioteca ordenada");
 
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
     let events = input::EventQueue::new();
@@ -2394,6 +2533,10 @@ unsafe fn run() -> windows::core::Result<()> {
     let social = xbox_social::Servico::start();
     let mut social_versao = 0u64;
     let mut social_aberto = false;
+    // O Discord, na quarta aba da mesma tela. Só conecta quando a aba abre.
+    let discord = discord::Servico::start();
+    let mut discord_versao = 0u64;
+    let mut discord_aberto = false;
     let mut loja_jogado = 0u64;
     // A tela de Downloads mostra as duas filas juntas: a dos torrents e a da conta Microsoft.
     let mut fila_linhas: Vec<layout::DownloadRow> = Vec::new();
@@ -2549,6 +2692,58 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.download_sheet = open_sheet;
         if open_achievements { ui.detail_tab = 1; }
     }
+    /* CAPTURAS DO DISCORD: `--discord` abre a aba; `--discord-qr` já pede o QR de
+     * verdade; `--discord-exemplo` (só com --shot) põe conversas inventadas na
+     * tela, para conferir o desenho sem conta nenhuma. */
+    if std::env::args().any(|a| a == "--discord" || a == "--discord-qr" || a == "--discord-exemplo") {
+        ui.screen = layout::Screen::Social;
+        ui.social.aba = xbox_social::ABA_DISCORD;
+        if std::env::args().any(|a| a == "--discord-qr") {
+            discord.send(discord::Comando::Entrar);
+        }
+        if shot.is_some() && std::env::args().any(|a| a == "--discord-exemplo") {
+            use xbox_social::{Mensagem, Pessoa};
+            discord_aberto = true;
+            let pessoa = |k: &str, n: &str, sub: &str, on: bool, lida: bool| Pessoa { xuid: k.into(), gamertag: n.into(), presenca: sub.into(), online: on, nao_lida: !lida, ..Default::default() };
+            let msg = |t: &str, eu: bool, quem: &str, h: &str| Mensagem { texto: t.into(), minha: eu, autor: quem.into(), hora: h.into() };
+            let grupo = std::env::args().any(|a| a == "--discord-canal");
+            ui.social.discord = discord::Retrato {
+                estado: discord::Estado::Pronto,
+                eu: "props".into(),
+                titulo: if grupo { "Clã dos Clássicos".into() } else { "Conversas".into() },
+                no_servidor: grupo,
+                lista: if grupo {
+                    vec![
+                        pessoa("voltar", "Voltar às conversas", "Clã dos Clássicos", false, true),
+                        pessoa("c:1", "# avisos", "Informações", false, true),
+                        pessoa("c:2", "# geral", "Bate-papo", false, false),
+                        pessoa("c:3", "# prints-e-clipes", "Bate-papo", false, true),
+                        pessoa("c:4", "# procurando-grupo", "Jogar junto", false, true),
+                    ]
+                } else {
+                    vec![
+                        pessoa("dm:1", "Ana", "Online", true, false),
+                        pessoa("dm:2", "Squad da Sexta", "Grupo · 5 pessoas", false, false),
+                        pessoa("dm:3", "Bruno", "Ausente", true, true),
+                        pessoa("dm:4", "Carla", "Offline", false, true),
+                        pessoa("g:1", "Clã dos Clássicos", "Servidor · 12 canais", false, true),
+                        pessoa("g:2", "Speedrun Brasil", "Servidor · 31 canais", false, true),
+                    ]
+                },
+                conversa_com: if grupo { "c:2".into() } else { "dm:2".into() },
+                mensagens: vec![
+                    msg("Bora jogar hoje à noite?", false, "Ana", "21:02"),
+                    msg("Bora! Que horas?", true, "props", "21:03"),
+                    msg("Umas 22h, eu monto a party no Xbox", false, "Bruno", "21:04"),
+                    msg("Fechou. Vou deixar o jogo baixando pela Vitrine.", true, "props", "21:05"),
+                    msg("Chego às 22h15, tô terminando de jantar", false, "Carla", "21:07"),
+                ],
+                ..Default::default()
+            };
+            ui.social.sel = if grupo { 2 } else { 1 };
+            ui.social.no_chat = true;
+        }
+    }
     // Teste: o painel do login do Xbox com um código de exemplo.
     if std::env::args().any(|a| a == "--login-xbox-exemplo") {
         ui.xbox_codigo = "ABCD-1234".into();
@@ -2698,6 +2893,10 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut last_stats: Option<(u32, u32)> = None;
 
     let mut cpu_at_first_frame = 0f64;
+    if let Some(warm) = warm_present {
+        // Falhar aqui não impede nada: o quadro de verdade só paga o custo inteiro.
+        if let Ok(Err(error)) = warm.join() { eprintln!("primeiro present ao lado falhou: {error}"); }
+    }
     mem_mark("antes do primeiro quadro");
     let mut wall_at_first_frame = Instant::now();
     let mut input_latencies: Vec<f64> = Vec::with_capacity(1024);
@@ -2729,7 +2928,18 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
     }
+    // `--notification-t 1.2`: o instante da animação que a prévia mostra (capturas).
+    /* `--notification-seq pasta`: grava a animação inteira, um quadro a cada 1/30 s
+     * depois de 60 quadros de aquecimento (o ícone sobe), só o recorte da notificação. */
+    let sequencia: Option<String> = std::env::args().collect::<Vec<_>>().windows(2).find(|v|v[0]=="--notification-seq").map(|v|v[1].clone());
+    const SEQ_INICIO: u64 = 60;
+    let preview_t: f32 = std::env::args().collect::<Vec<_>>().windows(2).find(|v|v[0]=="--notification-t").and_then(|v|v[1].parse().ok()).unwrap_or(2.6);
+    // `--notification-estilo aurora`: o estilo que a prévia desenha (capturas).
+    if let Some(e)=std::env::args().collect::<Vec<_>>().windows(2).find(|v|v[0]=="--notification-estilo").map(|v|v[1].clone()) { ui.notificacao=toast_estilos::Estilo::de_chave(&e); }
     let mut preview_sent = false;
+    // Configurações → Notificações → Testar: uma conquista de exemplo no próximo quadro.
+    let mut testar_notificacao = false;
+    let mut testes_feitos = 0u32;
     if let Some(index)=std::env::args().collect::<Vec<_>>().windows(2).find(|v|v[0]=="--system-panel").and_then(|v|v[1].parse::<usize>().ok()){
         ui.screen=layout::Screen::SystemPanel;ui.system.page=system_panel::Page::ALL[index.min(system_panel::Page::ALL.len()-1)];ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
     }
@@ -2767,6 +2977,7 @@ unsafe fn run() -> windows::core::Result<()> {
     }
 
     while running {
+        if frame == 0 { boot_mark("laco: inicio"); }
         let filters_before = (ui.source_filter, ui.mode);
         /* À VISTA NA TELA DELA, SEM O FOCO. Com duas telas, o foco do Windows
          * pode estar na outra (a pessoa usando o monitor) e a Vitrine continua
@@ -2853,7 +3064,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         while let Some(snapshot)=capture.poll(){ui.capture=snapshot;dirty=true;}
-        if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Performance&&VISIVEL.with(std::cell::Cell::get)&&metric_at.elapsed()>=std::time::Duration::from_secs(1){
+        if ((ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Performance&&VISIVEL.with(std::cell::Cell::get))||(easy.enabled&&active_game.is_some()))&&metric_at.elapsed()>=std::time::Duration::from_secs(1){
             metric_at=Instant::now();sessions.send(game_session::Command::Metrics);
         }
         while let Some(event)=system_panel.poll(){
@@ -3154,7 +3365,19 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             earned_events.push(earned);
         }
-        if preview_notification && !preview_sent { earned_events.push(preview_earned.clone()); preview_sent = true; }
+        /* Na captura, a prévia fica só no quadro. A janela própria da notificação (swap chain de
+         * composição) derruba o dispositivo com DXGI_ERROR_ACCESS_DENIED no Windows 26300 assim que
+         * a janela principal já apresentou no mesmo processo: reproduzido numa sonda mínima. */
+        if preview_notification && !preview_sent && shot.is_none() { earned_events.push(preview_earned.clone()); preview_sent = true; }
+        if std::mem::take(&mut testar_notificacao) {
+            testes_feitos += 1;
+            // Um ícone de verdade quando a ficha aberta tem conquistas; senão, o troféu.
+            let icone = ui.achievements.iter().find(|a| !a.icon_url.is_empty() && !a.icon_url.starts_with("exemplo:")).map(|a| a.icon_url.clone()).unwrap_or_default();
+            earned_events.push(achievement_watch::Earned { key: format!("teste-{testes_feitos}"), title: "Primeira vitória".into(),
+                description: "Assim a Vitrine avisa uma conquista nova.".into(), icon_url: icone, xbox_title: None,
+                xbox_account: String::new(), xbox_confirmed: true, gamerscore: 25 });
+        }
+        if let Some(overlay) = achievement_overlay.as_mut() { overlay.estilo = ui.notificacao; }
         for earned in earned_events {
             if !earned.icon_url.is_empty() { sources.send(sources::Command::Icons(vec![earned.icon_url.clone()])); }
             if achievement_overlay.is_none() {
@@ -3163,13 +3386,47 @@ unsafe fn run() -> windows::core::Result<()> {
                     Err(e) => { ui.status = format!("Notificacao indisponivel: {e}"); eprintln!("{}",ui.status); }
                 }
             }
-            if let Some(overlay) = achievement_overlay.as_mut() { overlay.push(earned); }
+            if let Some(overlay) = achievement_overlay.as_mut() { overlay.estilo = ui.notificacao; overlay.push(earned); }
         }
         if let Some(overlay) = achievement_overlay.as_mut() {
             match overlay.tick(&atlas,&fonts,&mut icon_array,&icon_cache) {
                 Ok(true) => if let Some(engine) = sound.as_ref() { engine.play(sound::Cue::Launch); },
                 Ok(false) => {}, Err(e) => { eprintln!("notificacao: {e}"); achievement_overlay = None; }
             }
+        }
+
+        /* ---------------- EasyFPS ----------------
+         * O ajudante publica duas vezes por segundo; aqui só se lê. O mostrador
+         * aparece com um jogo aberto e a Vitrine fora da frente (o jogo à vista),
+         * e some quando a Vitrine volta — a página de desempenho mostra o mesmo. */
+        if !easyfps_preview {
+            let performance_open = ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Performance&&VISIVEL.with(std::cell::Cell::get);
+            let changed = easy.poll();
+            if ui.easyfps_on != easy.enabled { ui.easyfps_on = easy.enabled; save_prefs(&ui); dirty = true; }
+            let status = easy.status_label();
+            if ui.easyfps_status != status { ui.easyfps_status = status; dirty = true; }
+            let readout = easy.snapshot().map(|snapshot| {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+                easyfps::readout(snapshot, pid, &ui.metrics.pids)
+            });
+            match &readout {
+                Some(r) if ui.easyfps != *r => { ui.easyfps = r.clone(); dirty |= performance_open; }
+                None if ui.easyfps != easyfps::Readout::default() => { ui.easyfps = Default::default(); dirty |= performance_open; }
+                _ => {}
+            }
+            dirty |= changed && performance_open;
+            let hud_wanted = readout.is_some() && active_game.is_some() && !VISIVEL.with(std::cell::Cell::get) && !background_test;
+            if hud_wanted && easy_hud.is_none() {
+                match easyfps::Hud::new(&device,&queue,&pipeline,&root_signature,&srv_heap,notification_scale) {
+                    Ok(hud) => easy_hud = Some(hud),
+                    Err(e) => eprintln!("easyfps: mostrador indisponivel: {e}"),
+                }
+            }
+            if let Some(hud) = easy_hud.as_mut() {
+                if let Err(e) = hud.tick(&atlas,&fonts,readout.as_ref().filter(|_| hud_wanted)) { eprintln!("easyfps: {e}"); easy_hud = None; }
+            }
+            if !easy.enabled { easy_hud = None; }
         }
 
         /* ---------------- dormir quando nada muda ----------------
@@ -3249,6 +3506,15 @@ unsafe fn run() -> windows::core::Result<()> {
             social.send(if social_aberto { xbox_social::Comando::Abrir } else { xbox_social::Comando::Fechar });
             if social_aberto { icons_dirty = true; }
         }
+        if let Some(r) = discord.poll(&mut discord_versao) {
+            dirty = true;
+            if ui.social.trocar_discord(r) { icons_dirty = true; }
+        }
+        let quer_discord = social_aberto && ui.social.aba == xbox_social::ABA_DISCORD;
+        if quer_discord && !discord_aberto {
+            discord.send(discord::Comando::Abrir);
+        }
+        discord_aberto = quer_discord;
         // A conversa de quem está selecionado já vem carregando, sem esperar o A.
         if social_aberto && ui.social.aba == 0 {
             if let Some(p) = ui.social.selecionada() {
@@ -3457,6 +3723,8 @@ unsafe fn run() -> windows::core::Result<()> {
             if preview_pendente { wait.at(Some(foco_desde + PREVIEW_DEPOIS)); }
             wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
             wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
+            wait.at(easy.deadline().filter(|_| active_game.is_some() || ui.console.page==console_model::Page::Performance || easy.status!=easyfps::Status::On));
+            if easy.enabled && active_game.is_some() { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
             if matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings|layout::Screen::Library|layout::Screen::Downloads) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
                 wait.at(Some(clock_at));
                 if ui.screen==layout::Screen::Console && ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
@@ -3687,6 +3955,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     else if active_game.is_some()&&!ui.capture.busy{sessions.send(game_session::Command::Capture(if console_action==Action::Screenshot{game_capture::Kind::Screenshot}else{game_capture::Kind::Record}));}
                 },
                 Action::None=>{},
+                Action::EasyFps=>{
+                    easy.toggle();
+                    ui.easyfps_on=easy.enabled;ui.easyfps_status=easy.status_label();
+                    save_prefs(&ui);
+                    if !easy.enabled { easy_hud=None; ui.easyfps=Default::default(); }
+                },
                 Action::Library|Action::Catalogue=>{
                     ui.screen=layout::Screen::Library;ui.source_filter=if console_action==Action::Catalogue{3}else{0};ui.query.clear();ui.mode=library::Mode::All;
                     ui.selected=0;ui.scroll=0.;ui.focus=Focus::Grid;
@@ -3789,7 +4063,7 @@ unsafe fn run() -> windows::core::Result<()> {
             pending=Pending{quit:pending.quit,..Default::default()};
         }
         if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
-            social_input(&pending, &mut ui, &social, &mut icons_dirty);
+            social_input(&pending, &mut ui, &social, &discord, &mut icons_dirty);
             pending = Pending { quit: pending.quit, ..Default::default() };
         }
         let input_screen = ui.screen;
@@ -3809,7 +4083,11 @@ unsafe fn run() -> windows::core::Result<()> {
         );
         if let Some(texto) = ui.social.enviar.take() {
             if let Some(p) = ui.social.selecionada() {
-                social.send(xbox_social::Comando::Enviar { xuid: p.xuid.clone(), texto });
+                if ui.social.aba == xbox_social::ABA_DISCORD {
+                    discord.send(discord::Comando::Enviar { chave: p.xuid.clone(), texto });
+                } else {
+                    social.send(xbox_social::Comando::Enviar { xuid: p.xuid.clone(), texto });
+                }
             }
         }
         if let Some(texto) = ui.social.buscar.take() {
@@ -4494,6 +4772,15 @@ unsafe fn run() -> windows::core::Result<()> {
                      * botão não passa por nenhum "sair", e uma preferência
                      * gravada só na saída limpa se perde justamente no caso em
                      * que ela mais importa. */
+                    /* NOTIFICAÇÕES: escolher um estilo grava e já mostra ele no canto;
+                     * a última linha mostra de novo, no estilo atual. */
+                    (layout::SettingsSection::Notificacoes, i) => {
+                        if let Some(e) = toast_estilos::Estilo::TODOS.get(i) {
+                            ui.notificacao = *e;
+                            save_prefs(&ui);
+                        }
+                        testar_notificacao = true;
+                    }
                     (layout::SettingsSection::Som, 2) => {
                         // Animações sempre ligadas: vale na hora, sem reabrir, e fica gravado.
                         ui.animations_always = !ui.animations_always;
@@ -4925,7 +5212,9 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         let pacing_start=Instant::now();
         if let Some(reflex)=reflex.as_mut(){reflex.begin_frame();}
+        if frame == 0 { boot_mark("antes da espera da cadeia"); }
         if !background_test && WaitForSingleObjectEx(waitable, 50, false) == windows::Win32::Foundation::WAIT_TIMEOUT { continue; }
+        if frame == 0 { boot_mark("cadeia liberou"); }
         let pacing_wait=pacing_start.elapsed();
         let index = swap_chain.GetCurrentBackBufferIndex() as usize;
         let region = index * region_bytes;
@@ -5446,8 +5735,10 @@ unsafe fn run() -> windows::core::Result<()> {
             width as f32, height as f32,
         ).expect("a arena não coube o quadro");
         if preview_notification {
-            achievement_overlay::draw(&mut quads,&atlas,&fonts,&preview_earned,icon_array.slice_of(&preview_earned.icon_url),2.0,notification_scale);
+            let t_previa = if sequencia.is_some() { frame.saturating_sub(SEQ_INICIO) as f32 / 30.0 } else { preview_t };
+            achievement_overlay::desenhar(ui.notificacao,&mut quads,&atlas,&fonts,&preview_earned,icon_array.slice_of(&preview_earned.icon_url),t_previa,notification_scale);
         }
+        if easyfps_preview { easyfps::draw(&mut quads,&atlas,&fonts,&ui.easyfps,notification_scale); }
         peak_quads = peak_quads.max(quads.len());
         std::ptr::copy_nonoverlapping(quads.as_slice().as_ptr() as *const u8,
             instance_ptr.add(region), quads.len() * quad_bytes);
@@ -5523,7 +5814,8 @@ unsafe fn run() -> windows::core::Result<()> {
         /* Captura: copiar o alvo TEM que acontecer nesta mesma lista, antes da
          * apresentação. Depois do `Present` com `FLIP_DISCARD` o conteúdo do
          * buffer é indefinido por contrato, e a imagem sairia lixo. */
-        let capturing = console_capture.is_some() || (shot.is_some() && frame + 1 == frame_limit.unwrap_or(u64::MAX));
+        let capturing = console_capture.is_some() || (shot.is_some() && frame + 1 == frame_limit.unwrap_or(u64::MAX))
+            || (sequencia.is_some() && frame >= SEQ_INICIO);
         if capturing {
             cmd_list.ResourceBarrier(&[barrier(
                 &targets[index],
@@ -5583,7 +5875,9 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         cpu_times.push(cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
+        if frame == 0 { boot_mark("quadro 0 gravado"); }
         if !background_test {swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;}
+        if frame == 0 { boot_mark("Present voltou"); }
         paint_behind = false;
         if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick{
             guide_probe.submitted(hwnd,background_test,console_test_dir.as_deref());
@@ -5607,34 +5901,27 @@ unsafe fn run() -> windows::core::Result<()> {
              * até o primeiro quadro entregue. Impressa uma vez, no primeiro
              * quadro, porque é a única vez em que ela existe. */
             let first_frame = since_process_start_ms();
-            println!("\n=== abertura ===");
-            println!("carregador do Windows       {boot_entry:.1} ms");
-            println!(
-                "  adaptador e dispositivo   {:.1} ms",
-                boot_d3d_device - boot_entry
-            );
-            println!(
-                "  esperar o atlas           {:.1} ms  (levou {atlas_ms:.1} ms, em paralelo)",
-                boot_atlas - boot_d3d_device
-            );
-            println!(
-                "  cadeia, alvos e capas     {:.1} ms",
-                boot_swapchain - boot_d3d_device
-            );
-            println!(
-                "  compilar os shaders       {:.1} ms",
-                boot_shaders - boot_swapchain
-            );
-            println!(
-                "  pipeline e comandos       {:.1} ms",
-                boot_device - boot_shaders
-            );
-            println!(
-                "primeiro quadro             {:.1} ms",
-                first_frame - boot_device
-            );
-            if background_test {println!("primeiro quadro fora da tela {first_frame:.1} ms");}
-            else {println!("TOTAL ate o primeiro pixel  {first_frame:.1} ms");}
+            let mut abertura = String::new();
+            {
+                use std::fmt::Write as _;
+                let _ = writeln!(abertura, "=== abertura ===");
+                { let mut marks = BOOT_MARKS.lock().unwrap().clone(); marks.sort_by(|a, b| a.1.total_cmp(&b.1)); let mut prev = boot_entry; for (name, t) in &marks { let _ = writeln!(abertura, "  {t:6.1}  +{:5.1}  {name}", t - prev); prev = *t; } }
+                let _ = writeln!(abertura, "carregador do Windows       {boot_entry:.1} ms");
+                let _ = writeln!(abertura, "  adaptador e dispositivo   {:.1} ms", boot_d3d_device - boot_entry);
+                let _ = writeln!(abertura, "  esperar o atlas           {:.1} ms  (levou {atlas_ms:.1} ms, em paralelo)", boot_atlas - boot_d3d_device);
+                let _ = writeln!(abertura, "  cadeia, alvos e capas     {:.1} ms", boot_swapchain - boot_d3d_device);
+                let _ = writeln!(abertura, "  compilar os shaders       {:.1} ms", boot_shaders - boot_swapchain);
+                let _ = writeln!(abertura, "  pipeline e comandos       {:.1} ms", boot_device - boot_shaders);
+                let _ = writeln!(abertura, "primeiro quadro             {:.1} ms", first_frame - boot_device);
+                if background_test { let _ = writeln!(abertura, "primeiro quadro fora da tela {first_frame:.1} ms"); }
+                else { let _ = writeln!(abertura, "TOTAL ate o primeiro pixel  {first_frame:.1} ms"); }
+            }
+            println!("\n{abertura}");
+            /* TAMBÉM NO DISCO: aberta pelo Explorer, a Vitrine não tem onde imprimir, e
+             * esta é a única medida do tempo de abertura de verdade, na máquina de quem usa. */
+            if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Vitrine")) {
+                let _ = std::fs::write(dir.join("abertura.txt"), &abertura);
+            }
             cpu_at_first_frame = process_cpu_ms();
             wall_at_first_frame = Instant::now();
         }
@@ -5671,6 +5958,15 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        if let Some(dir) = sequencia.as_ref().filter(|_| frame >= SEQ_INICIO) {
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped))?;
+            let pixels = std::slice::from_raw_parts(mapped as *const u8, shot_pitch * height as usize);
+            let w = ((achievement_overlay::LARGURA * notification_scale) as usize).min(width as usize);
+            let h = ((achievement_overlay::ALTURA * notification_scale) as usize).min(height as usize);
+            let _ = write_bmp(&format!("{dir}/q{:04}.bmp", frame - SEQ_INICIO), pixels, w, h, shot_pitch);
+            readback.Unmap(0, None);
+        }
         frame += 1;
         if let Some(path)=console_capture.take(){
             let mut mapped=std::ptr::null_mut();readback.Map(0,None,Some(&mut mapped))?;
@@ -5693,7 +5989,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         // O quadro foi desenhado; so um evento novo justifica o proximo — ou um
         // movimento ainda a caminho. Quando ele encaixa, o laco volta a dormir.
-        dirty = ui.motion.active;
+        dirty = ui.motion.active || sequencia.is_some();
         if idle_seconds > 0 && wall_at_first_frame.elapsed().as_secs() >= idle_seconds {
             running = false;
         }
@@ -5796,7 +6092,9 @@ unsafe fn run() -> windows::core::Result<()> {
 /// Fica separado do laço porque a bancada de medição precisa exatamente do
 /// mesmo atlas: comparar montagens com fontes diferentes não compararia nada.
 fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
+    boot_mark("[atlas] inicio");
     achievement_overlay::register_fonts();
+    boot_mark("[atlas] fontes registradas");
     let ui_px = |pixels: f32| (pixels * (width / 1920.0).max(0.75)).round() as u32;
     // O título sobre a capa acompanha a largura do cartão, que depende do
     // monitor; os outros tamanhos são fixos, como no original.
@@ -5852,7 +6150,8 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
 
     // Sans-serif nativa, rasterizada uma vez por tamanho: sem fonte remota
     // ou rasterização adicional no caminho de navegação.
-    let atlas = text::build(&["Segoe UI", "Arial"], &keys)?;
+    let cache = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Vitrine").join("atlas.bin"));
+    let atlas = text::load_or_build(&["Segoe UI", "Arial"], &keys, cache.as_deref())?;
     Ok((atlas, fonts))
 }
 
@@ -5888,9 +6187,10 @@ fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalo
 }
 
 /// A entrada da tela de amigos (com o teclado fechado).
-fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, icons_dirty: &mut bool) {
+fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, icons_dirty: &mut bool) {
     use xbox_social::Comando;
     let t = &mut ui.social;
+    let no_discord = t.aba == xbox_social::ABA_DISCORD;
     if p.tab_prev || p.tab_next || p.filter_prev || p.filter_next {
         let n = xbox_social::ABAS.len();
         t.trocar_aba(if p.tab_next || p.filter_next { t.aba + 1 } else { t.aba + n - 1 });
@@ -5903,7 +6203,8 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, ic
             t.rolagem = 0;
             return;
         }
-        t.rolagem = (t.rolagem + p.up as usize).saturating_sub(p.down as usize).min(t.retrato.mensagens.len().saturating_sub(1));
+        let total_msgs = t.conversa().1.len();
+        t.rolagem = (t.rolagem + p.up as usize).saturating_sub(p.down as usize).min(total_msgs.saturating_sub(1));
         if p.accept || !p.typed.is_empty() {
             t.rascunho.push_str(&p.typed);
             ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
@@ -5915,6 +6216,11 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, ic
             t.recusar_armado.clear();
             return;
         }
+        // Dentro de um servidor, o B volta para as conversas antes de sair da tela.
+        if no_discord && t.discord.no_servidor {
+            discord.send(discord::Comando::Item("voltar".into()));
+            return;
+        }
         let (tela, pagina) = t.voltar.take().unwrap_or((layout::Screen::Console, console_model::Page::Home));
         ui.screen = tela;
         if tela == layout::Screen::Console {
@@ -5924,7 +6230,14 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, ic
         }
         return;
     }
-    if p.toggle_search || (t.aba == 2 && !p.typed.is_empty()) {
+    // O Discord, enquanto não entrou: A mostra o QR code.
+    if no_discord && t.discord.estado != discord::Estado::Pronto {
+        if p.accept && matches!(t.discord.estado, discord::Estado::Desconectado) {
+            discord.send(discord::Comando::Entrar);
+        }
+        return;
+    }
+    if !no_discord && (p.toggle_search || (t.aba == 2 && !p.typed.is_empty())) {
         t.trocar_aba(2);
         t.busca_texto.clear();
         t.busca_texto.push_str(&p.typed);
@@ -5939,6 +6252,34 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, ic
     }
     let Some(xuid) = t.selecionada().map(|x| x.xuid.clone()) else { return };
     match t.aba {
+        xbox_social::ABA_DISCORD => {
+            if p.favorite && !t.discord.no_servidor {
+                // Sair da conta é com dois apertos.
+                if t.recusar_armado == "sair-discord" {
+                    discord.send(discord::Comando::Sair);
+                    t.recusar_armado.clear();
+                } else {
+                    t.recusar_armado = "sair-discord".into();
+                }
+                return;
+            }
+            if xuid == "voltar" || xuid.starts_with("g:") {
+                if p.accept || p.right > 0 {
+                    discord.send(discord::Comando::Item(xuid));
+                }
+            } else if p.accept || p.right > 0 || !p.typed.is_empty() {
+                if t.discord.conversa_com != xuid {
+                    t.rascunho.clear();
+                    discord.send(discord::Comando::Conversa(xuid));
+                }
+                t.no_chat = true;
+                t.rolagem = 0;
+                if !p.typed.is_empty() {
+                    t.rascunho.push_str(&p.typed);
+                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+                }
+            }
+        }
         0 => {
             if p.accept || p.right > 0 || !p.typed.is_empty() {
                 if t.retrato.conversa_com != xuid {
@@ -6073,7 +6414,7 @@ fn apply_input(
             field.push_str(&pending.typed);
         }
 
-        if target==layout::Typing::Chat&&field.chars().count()>xbox_social::LIMITE_MENSAGEM{*field=field.chars().take(xbox_social::LIMITE_MENSAGEM).collect();}
+        let limite=if ui.social.aba==xbox_social::ABA_DISCORD{discord::LIMITE_MENSAGEM}else{xbox_social::LIMITE_MENSAGEM};if target==layout::Typing::Chat&&field.chars().count()>limite{*field=field.chars().take(limite).collect();}
         if target==layout::Typing::SystemText&&field.len()>256{let mut end=256;while !field.is_char_boundary(end){end-=1;}field.truncate(end);}
         if target==layout::Typing::BridgeText && field.len()>bridge_model::MAX_TEXT {
             let mut end=bridge_model::MAX_TEXT;while !field.is_char_boundary(end){end-=1;}field.truncate(end);
@@ -7192,7 +7533,7 @@ pub unsafe fn create_upload_buffer(
     Ok(buffer.unwrap())
 }
 
-unsafe fn create_readback_buffer(
+pub(crate) unsafe fn create_readback_buffer(
     device: &ID3D12Device,
     bytes: u64,
 ) -> windows::core::Result<ID3D12Resource> {
@@ -8093,7 +8434,14 @@ mod ficha {
 
 /// Memória privada e residente do processo, quando `VITRINE_MEM` está definida.
 /// Serve para achar quem ocupa RAM na abertura sem ferramenta externa.
+/// Marcos da abertura, com o instante de cada um, para o `abertura.txt`.
+static BOOT_MARKS: std::sync::Mutex<Vec<(String, f64)>> = std::sync::Mutex::new(Vec::new());
+fn boot_mark(label: &str) {
+    if let Ok(mut marks) = BOOT_MARKS.lock() { if marks.len() < 64 { marks.push((label.to_string(), since_process_start_ms())); } }
+}
+
 fn mem_mark(label: &str) {
+    boot_mark(label);
     if std::env::var_os("VITRINE_MEM").is_none() {
         return;
     }

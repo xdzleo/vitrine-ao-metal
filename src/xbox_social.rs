@@ -43,6 +43,8 @@ pub struct Mensagem {
     pub minha: bool,
     /// "14:32", na hora deste PC.
     pub hora: String,
+    /// Quem escreveu, nos grupos e canais do Discord. Vazio numa conversa a dois.
+    pub autor: String,
 }
 
 /// Um convite para jogo ou para party que chegou.
@@ -547,6 +549,7 @@ fn ler_conversa(comum: &Comum, canal: &mut Canal, cache: &mut HashMap<String, Ve
                 .unwrap_or("(conteúdo que a Vitrine ainda não mostra)").to_string(),
             minha: m["mine"].as_bool().unwrap_or(false),
             hora: m["timestamp"].as_str().map(hora_local).unwrap_or_default(),
+            autor: String::new(),
         }).collect()
     });
     if let Some(m) = &mensagens {
@@ -674,7 +677,9 @@ pub fn hora_local(ts: &str) -> String {
 /* ------------------------------------------------------------------------ */
 
 /// As abas da tela de amigos.
-pub const ABAS: [&str; 3] = ["Amigos", "Pedidos e convites", "Adicionar amigo"];
+pub const ABAS: [&str; 4] = ["Amigos", "Pedidos e convites", "Adicionar amigo", "Discord"];
+/// A aba do Discord: conversas, grupos e servidores, no mesmo desenho.
+pub const ABA_DISCORD: usize = 3;
 
 /// O que a tela de amigos guarda entre um quadro e outro.
 #[derive(Clone, Debug, Default)]
@@ -699,6 +704,8 @@ pub struct Tela {
     pub voltar: Option<(crate::layout::Screen, crate::console_model::Page)>,
     /// A última conversa pedida ao serviço, para não pedir de novo a cada quadro.
     pub pedida: String,
+    /// O Discord, que mora na quarta aba.
+    pub discord: crate::discord::Retrato,
 }
 
 impl Tela {
@@ -707,8 +714,46 @@ impl Tela {
         match self.aba {
             0 => &self.retrato.amigos,
             1 => &self.retrato.pedidos,
+            ABA_DISCORD => &self.discord.lista,
             _ => &self.retrato.busca,
         }
+    }
+
+    /// As mensagens da conversa aberta na aba atual: (com quem, mensagens, carregando, enviando).
+    pub fn conversa(&self) -> (&str, &[Mensagem], bool, bool) {
+        if self.aba == ABA_DISCORD {
+            let d = &self.discord;
+            (&d.conversa_com, &d.mensagens, d.conversa_carregando, d.enviando)
+        } else {
+            let r = &self.retrato;
+            (&r.conversa_com, &r.mensagens, r.conversa_carregando, r.enviando)
+        }
+    }
+
+    /// Troca o retrato do Discord mantendo a seleção. Devolve se as fotos mudaram.
+    pub fn trocar_discord(&mut self, novo: crate::discord::Retrato) -> bool {
+        let no_discord = self.aba == ABA_DISCORD;
+        let antes = no_discord.then(|| self.selecionada().map(|p| p.xuid.clone())).flatten();
+        let fotos_novas = novo.fotos != self.discord.fotos;
+        let mudou = self.discord.lista.iter().map(|p| &p.xuid).ne(novo.lista.iter().map(|p| &p.xuid));
+        let entrou_ou_saiu = self.discord.no_servidor != novo.no_servidor;
+        self.discord = novo;
+        if !no_discord {
+            return false;
+        }
+        if entrou_ou_saiu {
+            self.sel = 0;
+        } else if let Some(x) = antes {
+            if let Some(i) = self.linhas().iter().position(|p| p.xuid == x) {
+                self.sel = i;
+            }
+        }
+        self.sel = self.sel.min(self.total().saturating_sub(1));
+        if mudou || fotos_novas || self.fotos.len() != self.linhas().len() {
+            self.fotos = vec![-1; self.linhas().len()];
+            return true;
+        }
+        false
     }
 
     /// Quantas linhas a aba tem, contando os convites (só leitura) depois dos pedidos.
@@ -723,6 +768,10 @@ impl Tela {
     /// Troca o retrato mantendo a seleção na mesma pessoa. Devolve se as fotos
     /// precisam ser pedidas de novo.
     pub fn trocar(&mut self, novo: Retrato) -> bool {
+        if self.aba == ABA_DISCORD {
+            self.retrato = novo;
+            return false;
+        }
         let antes = self.selecionada().map(|p| p.xuid.clone());
         let fotos_novas = novo.fotos != self.retrato.fotos;
         let mudou_lista = self.linhas().iter().map(|p| &p.xuid).ne(match self.aba {

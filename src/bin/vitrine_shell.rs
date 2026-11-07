@@ -25,6 +25,7 @@ mod display_prompt;
 #[path = "../update_store.rs"] mod update_store;
 #[path = "../console_model.rs"] mod console_model;
 #[path = "../console_power.rs"] mod console_power;
+#[path = "../elevacao.rs"] mod elevacao;
 
 use shell_link::{wide, Event};
 use std::{
@@ -570,6 +571,13 @@ unsafe fn save_capture(hwnd: HWND) -> std::io::Result<()> {
 
 fn main() {
     let args:Vec<_>=std::env::args().collect();
+    /* A TAREFA QUE ABRE A VITRINE ELEVADA: registrada pelo instalador (que já é
+     * administrador) e removida pelo desinstalador. Ver `elevacao.rs`. */
+    if args.iter().any(|s|s=="--registrar-elevacao"){
+        let shell=std::env::current_exe().unwrap_or_default();
+        std::process::exit(match elevacao::registrar(&shell){Ok(())=>0,Err(e)=>{eprintln!("elevacao: {e}");1}});
+    }
+    if args.iter().any(|s|s=="--remover-elevacao"){elevacao::remover();std::process::exit(0);}
     if let Some(index)=args.iter().position(|s|s=="--display-preview"){
         let values:Option<Vec<u32>>=args.iter().skip(index+1).take(3).map(|s|s.parse().ok()).collect();
         if let Some(v)=values.filter(|v|v.len()==3){
@@ -612,6 +620,17 @@ unsafe fn run() -> windows::core::Result<()> {
         // O rastro diz, sem adivinhar, se o navegador chegou a chamar a Vitrine.
         record(&root(), if fontes.is_empty() { "link-recusado" } else { "link-recebido" }, std::process::id(), None);
         args.clear();
+    }
+    /* SEMPRE COMO ADMINISTRADOR, SEM AVISO. Aberta sem elevação (atalho, login
+     * no modo console), a Vitrine pede ao Agendador a cópia elevada e sai. A cópia
+     * aberta pela tarefa traz `--elevado` e não tenta de novo, mesmo que a
+     * elevação não tenha vindo (conta sem administrador): segue como está.
+     * Só a abertura comum: `--recovery`, testes e afins ficam como pedidos. */
+    let pela_tarefa = args.iter().any(|a| a == elevacao::ARG_ELEVADO);
+    args.retain(|a| a != elevacao::ARG_ELEVADO);
+    if args.is_empty() && !pela_tarefa && !elevacao::elevado() && elevacao::abrir_elevado() {
+        record(&root(), "aberta-elevada", std::process::id(), None);
+        return Ok(());
     }
     let test = args.iter().any(|a| a == "--test");
     let value = |flag: &str| args.windows(2).find(|a| a[0] == flag).map(|a| a[1].clone());

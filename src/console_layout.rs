@@ -693,16 +693,36 @@ pub fn draw(
             text(list,title,x,s(270.),&ui.running_name,s(1720.),glass::TEXT);
             let p = enter(0);
             list.shift_fade(at, 0., lift(p), p);
-            for (i,(label,value)) in [("CPU · capacidade total do PC",ui.metrics.cpu.as_str()),("RAM · conjunto de trabalho",ui.metrics.memory.as_str()),("Sessão acompanhada",ui.metrics.processes.as_str())].iter().enumerate(){
+            /* O EASYFPS é a única coisa selecionável aqui: A liga e desliga. As
+             * leituras abaixo vêm dele (FPS e temperaturas) e da sessão (CPU e
+             * RAM do jogo). O mostrador sobre o jogo aparece quando se volta a ele. */
+            let at = list.mark();
+            let (ty, th) = (s(400.), s(110.));
+            glass::panel(list,x,ty,s(1760.),th,th*0.5,scale);
+            let press = motion::bump(m.press.linear(0., motion::PRESS));
+            let inset = s(5.) * press;
+            glass::lens(list,x+inset,ty+inset,s(1760.)-inset*2.,th-inset*2.,th*0.5,1.,color,scale);
+            text(list,body,x+s(44.),ty+s(34.),"EasyFPS · FPS e temperaturas sobre o jogo",s(1050.),glass::TEXT);
+            let status_ink = if ui.easyfps_on { color } else { glass::SOFT };
+            text(list,body,x+s(1160.),ty+s(34.),&ui.easyfps_status,s(560.),status_ink);
+            let p = enter(1);
+            list.shift_fade(at, 0., lift(p), p);
+            let game = format!("{} · {}", ui.metrics.cpu, ui.metrics.memory);
+            let (fps, temps) = if ui.easyfps_on && !ui.easyfps.fps.is_empty() {
+                (format!("{} FPS · {}", ui.easyfps.fps, ui.easyfps.detail), format!("{} · {}", ui.easyfps.gpu, ui.easyfps.cpu))
+            } else {
+                ("Ligue o EasyFPS".to_string(), "Ligue o EasyFPS".to_string())
+            };
+            for (i,(label,value)) in [("FPS do jogo",fps.as_str()),("Temperatura e uso",temps.as_str()),("Jogo · CPU do PC e RAM",game.as_str())].iter().enumerate(){
                 let at = list.mark();
-                let cy=s(440.+i as f32*145.);
-                glass::panel(list,x,cy,s(1760.),s(120.),s(36.),scale);
-                text(list,body,x+s(36.),cy+s(38.),label,s(1050.),glass::SOFT);
-                text(list,body,x+s(1160.),cy+s(38.),value,s(550.),glass::TEXT);
-                let p = enter(1 + i);
+                let cy=s(530.+i as f32*125.);
+                glass::panel(list,x,cy,s(1760.),s(105.),s(36.),scale);
+                text(list,body,x+s(36.),cy+s(31.),label,s(1050.),glass::SOFT);
+                text(list,body,x+s(760.),cy+s(31.),value,s(960.),glass::TEXT);
+                let p = enter(2 + i);
                 list.shift_fade(at, 0., lift(p), p);
             }
-            text(list,small,x,s(920.),"Atualizado uma vez por segundo enquanto esta tela está aberta.",s(1700.),glass::FAINT);
+            text(list,small,x,s(935.),"A liga e desliga. Ligado, o FPS e as temperaturas ficam no canto do jogo quando você volta para ele.",s(1700.),glass::FAINT);
         }
         Page::Power | Page::Confirm(_) => {
             let at = list.mark();

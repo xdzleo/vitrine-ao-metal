@@ -1,37 +1,52 @@
-//! A small DX12 surface above the game, with no activation or input interception.
-//! Hydra's default notification: #121212, 64px art, 320px expanded card, 4 seconds.
+//! A notificação de conquista: uma gota de vidro líquido no canto da tela.
+//!
+//! A COREOGRAFIA (em segundos desde que aparece):
+//!   0,00–0,62  a gota cai: cresce com mola, estica e achata como líquido, duas ondas
+//!              se espalham dela.
+//!   0,72–1,57  a gota escorre para a esquerda e vira uma cápsula. Enquanto corre, o
+//!              corpo afina (a velocidade estica o líquido) e se recompõe ao parar.
+//!   0,95–1,55  o troféu dá lugar ao ícone da conquista, que entra com mola.
+//!   1,12–1,70  "CONQUISTA DESBLOQUEADA", o nome e a descrição sobem em cascata.
+//!   1,35–2,00  o selo de gamerscore pinga do topo da cápsula e conta até o valor.
+//!   1,55–2,40  um reflexo atravessa o vidro.
+//!   2,20–4,45  luz líquida se move por dentro; um fio embaixo marca o tempo restante.
+//!   4,45–5,30  o texto some, a cápsula se recolhe para a gota, a gota sobe e se
+//!              dissolve numa última onda.
+//!
+//! A IDEIA VEM DO HYDRA (quadrado que nasce, espera, abre para o lado; texto em
+//! cascata; brilho que atravessa), refeita em vidro e mola.
+//!
+//! A JANELA é uma `Camada` (ver `camada.rs`): sem swap chain de composição, que
+//! derrubava o dispositivo neste Windows.
 use std::{collections::VecDeque, time::{Duration, Instant}};
-use windows::{core::{Interface, Result}, Win32::{Foundation::*, Graphics::{Direct3D::*, Direct3D12::*, DirectComposition::*, Dxgi::{*, Common::*}}, System::Threading::*, UI::WindowsAndMessaging::*}};
-use crate::{achievement_watch::Earned, layout::{Quad, QuadList, Fonts}, text::Atlas, theme::{rgb, alpha}};
+use windows::core::Result;
+use windows::Win32::Graphics::{Direct3D12::*, Direct3D::*};
+use crate::toast_estilos::Estilo;
+use crate::{achievement_watch::Earned, glass, layout::{Quad, QuadList, Fonts}, motion::mix_color, text::Atlas, theme::{rgb, alpha, Color}};
 
-struct Active { shown: bool, earned: Earned, started: Instant, changed: bool, icon: i32, next_icon: Instant }
+/// O tamanho da janela, em pixels de 1080p (multiplicado pela escala).
+pub const LARGURA: f32 = 440.0;
+pub const ALTURA: f32 = 170.0;
+/// Quando a saída começa e quando tudo termina.
+const SAIDA: f32 = 4.45;
+const FIM: f32 = 5.30;
+const QUADS: usize = 2048;
+
+struct Active { shown: bool, earned: Earned, started: Instant, changed: bool, icon: i32, next_icon: Instant, estilo: Estilo }
+
 pub struct Overlay {
+    /// O estilo da próxima notificação (Configurações → Notificações).
+    pub estilo: Estilo,
     _art: crate::cover_array::CoverArray,
-    hwnd: HWND, swap: IDXGISwapChain3, _composition: IDCompositionDevice,
-    _target: IDCompositionTarget, _visual: IDCompositionVisual,
-    device: ID3D12Device, queue: ID3D12CommandQueue, pipeline: ID3D12PipelineState,
-    root: ID3D12RootSignature, heap: ID3D12DescriptorHeap,
-    targets: Vec<ID3D12Resource>, rtvs: ID3D12DescriptorHeap,
-    allocator: ID3D12CommandAllocator, list: ID3D12GraphicsCommandList,
-    buffer: ID3D12Resource, mapped: *mut Quad,
-    fence: ID3D12Fence, event: HANDLE, serial: u64,
-    width: u32, height: u32, scale: f32,
+    camada: crate::camada::Camada,
+    scale: f32,
     current: Option<Active>, pending: VecDeque<Earned>, seen: std::collections::HashSet<String>,
     last_frame: Instant,
 }
-unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg { WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize), WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        _ => DefWindowProcW(hwnd, msg, w, l) }
-}
+
 impl Overlay {
     pub unsafe fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, pipeline: &ID3D12PipelineState,
         root: &ID3D12RootSignature, heap: &ID3D12DescriptorHeap, scale: f32) -> Result<Self> {
-        let class = windows::core::w!("Vitrine.AchievementOverlay");
-        let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
-        RegisterClassW(&WNDCLASSW { lpfnWndProc:Some(proc), hInstance:instance.into(), lpszClassName:class, ..Default::default() });
-        let width = (360.0*scale).round() as u32; let height = (140.0*scale).round() as u32;
-        let hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
-            class, windows::core::w!("Conquista desbloqueada"), WS_POPUP, 0,0,width as i32,height as i32,None,None,instance,None)?;
         let art_cache = crate::covers::Cache::sized(crate::covers::Cache::icons().root().join("notification-theme-v1"),512*256);
         if art_cache.get("notification-theme-v1").is_none() {
             art_cache.put("notification-theme-v1",include_bytes!("../assets/notifications/notification-art.bc7"))
@@ -41,32 +56,10 @@ impl Overlay {
             + 7*device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize };
         let mut art = crate::cover_array::CoverArray::fixed(device,descriptor,1,512,256)?;
         art.preload_all(device,queue,&art_cache)?;
-        let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-        let swap: IDXGISwapChain3 = factory.CreateSwapChainForComposition(queue, &DXGI_SWAP_CHAIN_DESC1 {
-            Width:width, Height:height, Format:DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count:1, Quality:0 }, BufferUsage:DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount:2, SwapEffect:DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, Scaling:DXGI_SCALING_STRETCH,
-            AlphaMode:DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
-        }, None)?.cast()?;
-        let composition: IDCompositionDevice = DCompositionCreateDevice(None::<&IDXGIDevice>)?;
-        let target = composition.CreateTargetForHwnd(hwnd, true)?;
-        let visual = composition.CreateVisual()?; visual.SetContent(&swap)?; target.SetRoot(&visual)?; composition.Commit()?;
-        let rtvs: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type:D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors:2, ..Default::default()
-        })?;
-        let start = rtvs.GetCPUDescriptorHandleForHeapStart();
-        let stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
-        let mut targets = Vec::new();
-        for i in 0..2 { let buffer: ID3D12Resource = swap.GetBuffer(i)?;
-            device.CreateRenderTargetView(&buffer,None,D3D12_CPU_DESCRIPTOR_HANDLE { ptr:start.ptr+i as usize*stride }); targets.push(buffer); }
-        let allocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,pipeline)?; list.Close()?;
-        let buffer = crate::create_upload_buffer(device, 2048*std::mem::size_of::<Quad>() as u64)?;
-        let mut mapped = std::ptr::null_mut(); buffer.Map(0,None,Some(&mut mapped))?;
-        Ok(Self { _art:art, hwnd, swap, _composition:composition, _target:target, _visual:visual, device:device.clone(), queue:queue.clone(),
-            pipeline:pipeline.clone(), root:root.clone(), heap:heap.clone(), targets, rtvs, allocator, list, buffer, mapped:mapped.cast(),
-            fence:device.CreateFence(0,D3D12_FENCE_FLAG_NONE)?, event:CreateEventW(None,false,false,None)?, serial:0,
-            width,height,scale,current:None,pending:VecDeque::new(),seen:Default::default(),last_frame:Instant::now() })
+        let width = (LARGURA*scale).round() as u32; let height = (ALTURA*scale).round() as u32;
+        let camada = crate::camada::Camada::new(device,queue,pipeline,root,heap,
+            windows::core::w!("Vitrine.AchievementOverlay"),windows::core::w!("Conquista desbloqueada"),width,height,QUADS)?;
+        Ok(Self { estilo:Estilo::default(), _art:art, camada, scale, current:None, pending:VecDeque::new(), seen:Default::default(), last_frame:Instant::now() })
     }
     pub fn push(&mut self, earned: Earned) {
         if let Some(active) = self.current.as_mut().filter(|a|a.earned.key == earned.key) {
@@ -85,22 +78,30 @@ impl Overlay {
     pub unsafe fn tick(&mut self, atlas: &Atlas, fonts: &Fonts, icons: &mut crate::cover_array::CoverArray,
         cache: &crate::covers::Cache) -> Result<bool> {
         let mut started = false;
-        if self.current.as_ref().is_some_and(|a|a.shown && a.started.elapsed() >= Duration::from_millis(4450)) {
-            self.current = None; let _ = ShowWindow(self.hwnd,SW_HIDE);
+        if self.current.as_ref().is_some_and(|a|a.shown && a.started.elapsed() >= Duration::from_secs_f32(a.estilo.duracao())) {
+            self.current = None; self.camada.esconder();
         }
         if self.current.is_none() {
-            if let Some(earned) = self.pending.pop_front() {
-                self.current = Some(Active { shown: false, earned, started:Instant::now(),changed:true,icon:-1,next_icon:Instant::now() });
-
-            } else { return Ok(false); }
+            let Some(earned) = self.pending.pop_front() else { return Ok(false) };
+            self.current = Some(Active { shown:false, earned, started:Instant::now(), changed:true, icon:-1, next_icon:Instant::now(), estilo:self.estilo });
         }
         let active = self.current.as_mut().unwrap();
+        /* OS ESTILOS DO RUNE rodam no ajudante `vitrine_toast.exe`, que desenha, anima e sai
+         * sozinho. Aqui só se espera a duração dele, para a próxima não sobrepor. Sem o
+         * ajudante, a gota líquida assume. */
+        if active.estilo.rune() {
+            if active.shown { return Ok(false); }
+            if mostrar_rune(active.estilo, &active.earned) {
+                active.shown = true; active.started = Instant::now();
+                self.last_frame = Instant::now();
+                return Ok(true);
+            }
+            active.estilo = Estilo::Gota;
+        }
+        // Esperando a arte da conquista, no máximo 15 s. Sem endereço de arte, o troféu basta.
         if !active.shown && active.started.elapsed() >= Duration::from_secs(15) {
-            // A missing provider image is not replaced by unrelated artwork.
             eprintln!("conquista sem imagem disponivel: {}",active.earned.key); self.current = None; return Ok(false);
         }
-        let mut t = active.started.elapsed().as_secs_f32();
-        let animated = t<1.4 || t>=4.0;
         let mut upload = false;
         if active.icon < 0 && !active.earned.icon_url.is_empty() && Instant::now() >= active.next_icon {
             upload = icons.prioritize(cache, &active.earned.icon_url);
@@ -108,54 +109,27 @@ impl Overlay {
             active.next_icon = Instant::now()+Duration::from_millis(500);
             active.changed |= active.icon >= 0 || upload;
         }
-        if !active.shown && active.icon < 0 && !upload { return Ok(false); }
-        if !active.changed && !(animated && self.last_frame.elapsed() >= Duration::from_millis(16)) { return Ok(started); }
+        if !active.shown && active.icon < 0 && !upload && !active.earned.icon_url.is_empty() { return Ok(false); }
+        // Do começo ao fim tudo se mexe (a luz por dentro também): um quadro a cada 16 ms.
+        if !active.changed && self.last_frame.elapsed() < Duration::from_millis(16) { return Ok(false); }
         active.changed = false;
-        self.allocator.Reset()?; self.list.Reset(&self.allocator,&self.pipeline)?;
-        if upload { icons.flush(&self.list); active.icon = icons.slice_of(&active.earned.icon_url); }
-        if !active.shown { active.shown = true; active.started = Instant::now(); started = true; t = 0.0; }
-        let mut quads = [Quad::default(); 2048];
+        if upload {
+            // O ícone sobe antes do desenho, na mesma fila.
+            self.camada.preparar(|list| { icons.flush(list); })?;
+            active.icon = icons.slice_of(&active.earned.icon_url);
+        }
+        if !active.shown { active.shown = true; active.started = Instant::now(); started = true; }
+        let t = active.started.elapsed().as_secs_f32();
+        let mut quads = vec![Quad::default(); QUADS];
         let mut list = QuadList::new(&mut quads);
-        draw(&mut list,atlas,fonts,&active.earned,active.icon,t,self.scale);
-        std::ptr::copy_nonoverlapping(list.as_slice().as_ptr(),self.mapped,list.len());
-        let index = self.swap.GetCurrentBackBufferIndex() as usize;
-        let buffer = &self.targets[index];
-        self.list.ResourceBarrier(&[crate::barrier(buffer,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-        let rtv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr:self.rtvs.GetCPUDescriptorHandleForHeapStart().ptr + index*self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize };
-        self.list.OMSetRenderTargets(1,Some(&rtv),false,None); self.list.ClearRenderTargetView(rtv,&[0.0;4],None);
-        self.list.SetGraphicsRootSignature(&self.root); self.list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
-        self.list.SetGraphicsRootDescriptorTable(1,self.heap.GetGPUDescriptorHandleForHeapStart());
-        let constants = [self.width as f32,self.height as f32,0.0,self.height as f32,0.0,0.0,0.0,0.0];
-        self.list.SetGraphicsRoot32BitConstants(0,8,constants.as_ptr().cast(),0);
-        self.list.RSSetViewports(&[D3D12_VIEWPORT { Width:self.width as f32,Height:self.height as f32,MaxDepth:1.0,..Default::default() }]);
-        self.list.RSSetScissorRects(&[RECT { left:0,top:0,right:self.width as i32,bottom:self.height as i32 }]);
-        self.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        self.list.IASetVertexBuffers(0,Some(&[D3D12_VERTEX_BUFFER_VIEW { BufferLocation:self.buffer.GetGPUVirtualAddress(), SizeInBytes:(list.len()*std::mem::size_of::<Quad>()) as u32,StrideInBytes:std::mem::size_of::<Quad>() as u32 }]));
-        self.list.DrawInstanced(6,list.len() as u32,0,0);
-        self.list.ResourceBarrier(&[crate::barrier(buffer,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT)]);
-        self.list.Close()?; self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-        self.swap.Present(0,DXGI_PRESENT(0)).ok()?;
-        self.serial += 1; self.queue.Signal(&self.fence,self.serial)?;
-        if self.fence.GetCompletedValue() < self.serial {
-            self.fence.SetEventOnCompletion(self.serial,self.event)?;
-            if WaitForSingleObject(self.event,5000) != WAIT_OBJECT_0 {
-                return Err(windows::core::Error::new(windows::core::HRESULT(0x800705B4_u32 as i32), "Achievement GPU fence timed out"));
-            }
-        }
-        if started {
-            use windows::Win32::Graphics::Gdi::*;
-            let monitor = MonitorFromWindow(GetForegroundWindow(),MONITOR_DEFAULTTOPRIMARY);
-            let mut info = MONITORINFO { cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default() };
-            let _ = GetMonitorInfoW(monitor,&mut info);
-            SetWindowPos(self.hwnd,HWND_TOPMOST,info.rcMonitor.right-self.width as i32,
-                info.rcMonitor.bottom-self.height as i32,width_i(self.width),width_i(self.height),SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
-        }
+        desenhar(active.estilo,&mut list,atlas,fonts,&active.earned,active.icon,t,self.scale);
+        let n = list.len();
+        let (x, y) = self.camada.canto(true, 0);
+        self.camada.mostrar(&quads[..n], x, y)?;
         self.last_frame = Instant::now();
         Ok(started)
     }
 }
-fn width_i(value: u32) -> i32 { value as i32 }
-impl Drop for Overlay { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.hwnd); self.buffer.Unmap(0,None); let _ = CloseHandle(self.event); } } }
 
 /// The same Noto Sans WOFF2 faces bundled by Hydra, converted losslessly to
 /// sfnt at build time. Private registration changes no system font setting.
@@ -170,18 +144,29 @@ pub fn register_fonts() {
         }
     });
 }
-// CSS ease-in-out: cubic-bezier(.42,0,.58,1), inverted in x.
-fn ease(x: f32) -> f32 {
-    let x=x.clamp(0.0,1.0); let (mut lo,mut hi)=(0.0,1.0);
-    for _ in 0..16 { let t=(lo+hi)*0.5; let u=1.0-t;
-        if 3.0*u*u*t*0.42+3.0*u*t*t*0.58+t*t*t < x { lo=t; } else { hi=t; } }
-    let t=(lo+hi)*0.5; 3.0*(1.0-t)*t*t+t*t*t
+
+/* ------------------------------------------------------------------------ */
+/* As curvas                                                                 */
+/* ------------------------------------------------------------------------ */
+
+/// Mola amortecida: 0 em 0, passa ~12% do alvo e assenta em 1. É o que dá peso de líquido.
+pub(crate) fn mola(x: f32) -> f32 {
+    if x <= 0.0 { 0.0 } else if x >= 1.8 { 1.0 } else { 1.0 - (-6.5 * x).exp() * (9.5 * x).cos() }
 }
-fn art(list:&mut QuadList, slot:u32, rect:[f32;4], opacity:f32) {
+/// Velocidade da mola, normalizada para ~1 no pico.
+fn mola_vel(x: f32) -> f32 {
+    if !(0.0..1.8).contains(&x) { return 0.0; }
+    let e = (-6.5 * x).exp();
+    (e * (6.5 * (9.5 * x).cos() + 9.5 * (9.5 * x).sin()) / 9.0).clamp(-1.0, 1.0)
+}
+pub(crate) fn liso(x: f32) -> f32 { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) }
+pub(crate) fn entre(t: f32, a: f32, b: f32) -> f32 { ((t - a) / (b - a)).clamp(0.0, 1.0) }
+
+pub(crate) fn art(list:&mut QuadList, slot:u32, rect:[f32;4], opacity:f32) {
     list.push(Quad { rect, fill:[1.0,1.0,1.0,opacity],params:[0.0,0.0,10.0,0.0],
         uv:[slot as f32/4.0+0.5/512.0,0.5/256.0,(slot+1) as f32/4.0-0.5/512.0,0.5-0.5/256.0],..Default::default() });
 }
-fn clipped_text(list:&mut QuadList,font:&crate::text::Font,x:f32,y:f32,text:&str,color:[f32;4],clip:[f32;4], scale:f32) {
+pub(crate) fn clipped_text(list:&mut QuadList,font:&crate::text::Font,x:f32,y:f32,text:&str,color:[f32;4],clip:[f32;4], scale:f32) {
     let mut pen=x;
     for ch in text.chars() {
         let g=font.glyph(ch); let rect=[pen+g.left*scale,y+g.top*scale,g.w*scale,g.h*scale]; pen+=g.advance*scale;
@@ -193,84 +178,247 @@ fn clipped_text(list:&mut QuadList,font:&crate::text::Font,x:f32,y:f32,text:&str
         list.push(Quad { rect:[l,t,r-l,b-t],fill:color,params:[0.0,0.0,1.0,0.0],uv:[u(l),v(t),u(r),v(b)],..Default::default() });
     }
 }
-pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned, icon: i32, t: f32, scale: f32) {
-    // The outer container is right aligned, with 40px right / 28px bottom
-    // margins, square corners and a 1px border. These are the Hydra CSS values.
-    let enter=ease(t/0.45); let expand=ease((t-0.9)/0.45); let exit=ease((t-4.0)/0.45);
-    let opacity=enter*(1.0-exit); let width=(80.0+240.0*expand)*scale;
-    let x=320.0*scale-width; let y=(30.0-20.0*exit)*scale;
-    // A few translucent contours approximate the CSS 16px box shadow.
-    for i in (1..=8).rev() { let spread=i as f32*scale;
-        list.rect(x-spread,y+2.0*scale-spread,width+spread*2.0,82.0*scale+spread*2.0,alpha(rgb(0),opacity*0.012),spread); }
-    list.bordered(x,y,width,82.0*scale,alpha(rgb(0x121212),opacity),alpha(rgb(0xffffff),0.1*opacity),scale,0.0);
-    if icon>=0 { list.push(Quad { rect:[x+9.0*scale,y+9.0*scale,64.0*scale,64.0*scale], fill:[1.0,1.0,1.0,opacity],
-        params:[2.0*scale,0.0,crate::layout::mode::ICON,icon as f32],..Default::default() }); }
-    let title_font=atlas.font(fonts.notification_bold); let body_font=atlas.font(fonts.notification);
-    let text_scale=14.0*scale/title_font.px as f32; let body_scale=14.0*scale/body_font.px as f32;
-    let title=title_font.elide(&earned.title,224.0*scale/text_scale);
-    let desc=body_font.wrap(&earned.description,224.0*scale/body_scale,2);
-    let line=19.0*scale; let block=(1+desc.len()) as f32*line+4.0*scale;
-    let top=y+9.0*scale+(64.0*scale-block)*0.5;
-    let clip=[x+scale,y+scale,x+width-scale,y+81.0*scale];
-    let text_opacity=expand*opacity;
-    clipped_text(list,title_font,x+81.0*scale,top+10.0*scale*(1.0-expand),&title,alpha(rgb(0xf0f1f7),text_opacity),clip,text_scale);
-    for (i,line_text) in desc.iter().enumerate() {
-        clipped_text(list,body_font,x+81.0*scale,top+line+4.0*scale+20.0*scale*(1.0-expand)+i as f32*line,
-            line_text,alpha(rgb(0xd0d1d7),text_opacity),clip,body_scale);
-    }
-    let trophy=1.0-ease((t-0.45)/0.45);
-    if trophy>0.001 {
-        list.rect(x+9.0*scale,y+9.0*scale,64.0*scale,64.0*scale,alpha(rgb(0),0.7*trophy*opacity),0.0);
-        art(list,0,[x+23.0*scale,y+23.0*scale,36.0*scale,36.0*scale],trophy*opacity);
-        let ring=64.0*(1.0+0.5*ease(t/0.9))*scale;
-        art(list,1,[x+41.0*scale-ring/2.0,y+41.0*scale-ring/2.0,ring,ring],(1.0-ease(t/0.9))*opacity);
-    }
-    if earned.xbox_confirmed {
-        let label=format!("{}G",earned.gamerscore); let label_w=title_font.measure(&label)*text_scale;
-        let w=36.0*scale+label_w; let chip_x=312.0*scale-w; let chip_y=(18.0+20.0*(1.0-expand)-20.0*exit)*scale;
-        list.rect(chip_x,chip_y,w,24.0*scale,alpha(rgb(0x107c10),text_opacity),12.0*scale);
-        art(list,2,[chip_x+8.0*scale,chip_y+4.0*scale,16.0*scale,16.0*scale],text_opacity);
-        list.text_scaled(title_font,chip_x+28.0*scale,chip_y+2.0*scale,&label,alpha(rgb(0xffffff),text_opacity),text_scale);
+
+/* ------------------------------------------------------------------------ */
+/* O desenho                                                                 */
+/* ------------------------------------------------------------------------ */
+
+/// O quadro de qualquer estilo nativo. Os do Rune não desenham aqui (rodam no ajudante);
+/// numa prévia dentro da Vitrine, aparecem como a gota.
+#[allow(clippy::too_many_arguments)]
+pub fn desenhar(estilo: Estilo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned, icon: i32, t: f32, scale: f32) {
+    match estilo {
+        Estilo::Hydra => crate::toast_estilos::hydra(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Aurora => crate::toast_estilos::aurora(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Anel => crate::toast_estilos::anel(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Prisma => crate::toast_estilos::prisma(list, atlas, fonts, earned, icon, t, scale),
+        _ => draw(list, atlas, fonts, earned, icon, t, scale),
     }
 }
 
-/// No active notification means no timer. Waiting for provider art and a static
-/// expanded card have deadlines of their own, not the animation frame cadence.
+/// Chama o ajudante do Rune ao lado do executável. Devolve se ele abriu.
+fn mostrar_rune(estilo: Estilo, earned: &Earned) -> bool {
+    use std::os::windows::process::CommandExt;
+    let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("vitrine_toast.exe"))) else { return false };
+    if !exe.is_file() { return false; }
+    // O ajudante conhece o estilo pelo nome sem o prefixo ("rune-lava" → "lava").
+    let nome = estilo.chave().trim_start_matches("rune-");
+    std::process::Command::new(exe)
+        .args(["--estilo", nome, "--titulo", &earned.title, "--descricao", &earned.description,
+            "--pontos", &earned.gamerscore.to_string(), "--xbox", if earned.xbox_confirmed { "1" } else { "0" }])
+        .args(if earned.icon_url.starts_with("http") { vec!["--icone", earned.icon_url.as_str()] } else { vec![] })
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .is_ok()
+}
+
+/// A gota líquida no instante `t` (segundos desde que apareceu), em coordenadas da janela.
+pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned, icon: i32, t: f32, scale: f32) {
+    let s = |v: f32| v * scale;
+    let accent: Color = crate::layout::HOME_ACCENT;
+    let xbox = rgb(0x107c10);
+    let ink = glass::INK;
+    let white = glass::WHITE;
+
+    /* ---------------- o tempo ---------------- */
+    let saindo = t >= SAIDA;
+    // A gota: cresce com mola; no fim, sobe e se dissolve.
+    let entrada = mola(t / 0.62);
+    let dissolve = liso(entre(t, SAIDA + 0.55, FIM));
+    let op = 1.0 - dissolve;
+    // A cápsula: abre com mola; na saída, recolhe (suave, sem passar do ponto).
+    let xa = (t - 0.72) / 0.85;
+    let (abre, vel) = if saindo {
+        let r = entre(t, SAIDA + 0.12, SAIDA + 0.58);
+        (1.0 - liso(r), 6.0 * r * (1.0 - r) * 0.9)
+    } else {
+        (mola(xa), mola_vel(xa))
+    };
+    let texto_sai = 1.0 - liso(entre(t, SAIDA, SAIDA + 0.24));
+
+    /* ---------------- a geometria ---------------- */
+    let d = s(84.0);
+    let largura_cheia = s(372.0);
+    let direita = s(LARGURA - 28.0);
+    let topo = s(ALTURA - 30.0) - d;
+    let w = d + (largura_cheia - d) * abre.max(0.0);
+    let x0 = direita - w;
+    let sobe = s(16.0) * dissolve;
+    // O corpo afina com a velocidade: o líquido estica quando corre.
+    let hb = d * (1.0 - 0.17 * vel.abs());
+    let yb = topo + (d - hb) * 0.5 - sobe;
+    let cx = x0 + d * 0.5;
+    let cy = topo + d * 0.5 - sobe;
+    // A gota achata e estica enquanto assenta.
+    let balanco = (t * 15.0).sin() * (-4.5 * t).exp();
+    let k = entrada * (1.0 + 0.08 * dissolve);
+    let (dw, dh) = (d * k * (1.0 + 0.11 * balanco), d * k * (1.0 - 0.11 * balanco));
+    let pulso = 0.75 + 0.25 * (t * 2.6).sin();
+
+    /* ---------------- sombra e aura ---------------- */
+    list.glow(x0 + w * 0.5, topo + d + s(6.0) - sobe, w * 0.5 + s(18.0), s(24.0), alpha(ink, 0.60 * op * entrada.min(1.0)));
+    list.glow(cx, cy, d * 1.25 * k.max(0.0), d * 1.05 * k.max(0.0), alpha(accent, 0.30 * op * pulso));
+
+    /* ---------------- o corpo líquido ---------------- */
+    if w > d + s(1.0) {
+        let corpo_op = op * liso((w - d) / s(40.0));
+        // Base escura: o texto lê sobre qualquer jogo, claro ou escuro.
+        list.rect(x0, yb, w, hb, alpha(ink, 0.72 * corpo_op), hb * 0.5);
+        list.glass(x0, yb, w, hb, alpha(mix_color(ink, accent, 0.10), 0.84 * corpo_op), alpha(white, 0.30 * corpo_op), s(1.2), hb * 0.5);
+        // A cor se acumula perto da gota, como tinta na água.
+        list.ramp(x0, yb, w, hb, alpha(accent, 0.30 * corpo_op), alpha(accent, 0.0), hb * 0.5);
+        // O brilho de cima do vidro.
+        list.rect(x0 + hb * 0.38, yb + s(4.0), (w - hb * 0.76).max(0.0), hb * 0.32, alpha(white, 0.07 * corpo_op), hb * 0.16);
+        list.rect(x0 + hb * 0.5, yb + s(1.5), (w - hb).max(0.0), s(1.2), alpha(white, 0.22 * corpo_op), s(0.6));
+        // Luz líquida passeando por dentro.
+        let miolo = (w - d - s(40.0)).max(0.0);
+        for i in 0..3 {
+            let f = i as f32;
+            let gx = x0 + d + s(10.0) + miolo * (0.5 + 0.45 * (t * (0.7 + 0.23 * f) + f * 2.1).sin());
+            let gy = yb + hb * (0.5 + 0.22 * (t * (1.1 + 0.3 * f) + f).cos());
+            let cor = if i == 1 { white } else { mix_color(accent, white, 0.2 * f) };
+            list.glow(gx, gy, s(52.0 - 8.0 * f), hb * 0.42, alpha(cor, (0.11 - 0.03 * f) * corpo_op * abre.clamp(0.0, 1.0)));
+        }
+        // O reflexo que atravessa.
+        let p = entre(t, 1.55, 2.40);
+        if p > 0.0 && p < 1.0 {
+            let forca = (p * std::f32::consts::PI).sin();
+            let sx = x0 + w * (p * 1.2 - 0.1);
+            list.glow(sx, yb + hb * 0.5, s(15.0), hb * 0.64, alpha(white, 0.22 * forca * corpo_op));
+            list.glow(sx - s(26.0), yb + hb * 0.5, s(6.0), hb * 0.52, alpha(white, 0.12 * forca * corpo_op));
+        }
+        // O tempo que falta.
+        if t > 2.2 && !saindo {
+            let q = entre(t, 2.2, SAIDA);
+            let fio = (w - hb) * (1.0 - q);
+            let a = liso(entre(t, 2.2, 2.5));
+            list.rect(x0 + hb * 0.5, yb + hb - s(6.0), fio, s(2.0), alpha(accent, 0.55 * a * corpo_op), s(1.0));
+            list.glow(x0 + hb * 0.5 + fio, yb + hb - s(5.0), s(6.0), s(4.0), alpha(accent, 0.8 * a * corpo_op));
+        }
+    }
+
+    /* ---------------- as ondas ---------------- */
+    for (inicio, forca) in [(0.10, 0.65), (0.28, 0.45), (SAIDA + 0.55, 0.50)] {
+        let r = entre(t, inicio, inicio + 0.85);
+        if r > 0.0 && r < 1.0 {
+            let raio = d * 0.5 * (1.0 + 1.25 * liso(r));
+            list.bordered(cx - raio, cy - raio, raio * 2.0, raio * 2.0, glass::INK_CLEAR,
+                alpha(accent, forca * (1.0 - r) * (1.0 - r)), s(2.2) * (1.0 - 0.6 * r), raio);
+        }
+    }
+
+    /* ---------------- a gota ---------------- */
+    if k > 0.001 {
+        list.glow(cx, cy, dw * 0.78, dh * 0.78, alpha(accent, 0.42 * op));
+        list.rect(cx - dw * 0.5, cy - dh * 0.5, dw, dh, alpha(ink, 0.80 * op), dh * 0.5);
+        list.glass(cx - dw * 0.5, cy - dh * 0.5, dw, dh, alpha(mix_color(ink, accent, 0.22), 0.94 * op), alpha(white, 0.55 * op), s(1.4), dh * 0.5);
+        // O troféu, que dá lugar ao ícone.
+        let troca = if icon >= 0 { liso(entre(t, 0.95, 1.35)) } else { 0.0 };
+        if troca < 1.0 {
+            let anel = liso(entre(t, 0.0, 0.95));
+            let ra = dw * (0.92 + 0.40 * anel);
+            art(list, 1, [cx - ra * 0.5, cy - ra * 0.5, ra, ra], (1.0 - anel) * 0.9 * op);
+            let ti = dw * 0.44 * (1.0 - 0.35 * troca);
+            art(list, 0, [cx - ti * 0.5, cy - ti * 0.5, ti, ti], (1.0 - troca) * op);
+        }
+        if icon >= 0 && troca > 0.0 {
+            let ki = mola((t - 0.95) / 0.62).max(0.0);
+            let di = (dw - s(14.0)) * ki;
+            list.push(Quad { rect: [cx - di * 0.5, cy - di * 0.5, di, di], fill: [1.0, 1.0, 1.0, troca * op],
+                params: [di * 0.5, 0.0, crate::layout::mode::ICON, icon as f32], uv: [0.0, 0.0, 1.0, 1.0], ..Default::default() });
+            // O vidro por cima do ícone: um aro claro e o reflexo.
+            list.glass(cx - di * 0.5, cy - di * 0.5, di, di, glass::INK_CLEAR, alpha(white, 0.35 * troca * op), s(1.0), di * 0.5);
+        }
+        list.glow(cx - dw * 0.17, cy - dh * 0.25, dw * 0.22, dh * 0.11, alpha(white, 0.32 * op));
+    }
+
+    /* ---------------- o texto ---------------- */
+    let titulo = atlas.font(fonts.notification_bold);
+    let corpo = atlas.font(fonts.notification);
+    let px_titulo = 16.0 * scale / titulo.px as f32;
+    let px_rotulo = 10.5 * scale / titulo.px as f32;
+    let px_corpo = 13.5 * scale / corpo.px as f32;
+    let tx = x0 + d + s(14.0);
+    let max = (largura_cheia - d - s(36.0)) / px_corpo;
+    let clip = [x0 + d * 0.62, yb, x0 + w - s(14.0), yb + hb];
+    let bloco = s(14.0 + 21.0 + 18.0);
+    let y_texto = yb + (hb - bloco) * 0.5;
+    let p1 = liso(entre(t, 1.12, 1.52)) * texto_sai * op;
+    let p2 = liso(entre(t, 1.20, 1.60)) * texto_sai * op;
+    let p3 = liso(entre(t, 1.28, 1.70)) * texto_sai * op;
+    clipped_text(list, titulo, tx, y_texto + s(10.0) * (1.0 - p1), "CONQUISTA DESBLOQUEADA",
+        alpha(mix_color(accent, white, 0.25), 0.95 * p1), clip, px_rotulo);
+    let nome = titulo.elide(&earned.title, max * px_corpo / px_titulo);
+    clipped_text(list, titulo, tx, y_texto + s(14.0) + s(12.0) * (1.0 - p2), &nome, alpha(rgb(0xf4f6fb), p2), clip, px_titulo);
+    let descricao = corpo.elide(&earned.description, max);
+    clipped_text(list, corpo, tx, y_texto + s(36.0) + s(14.0) * (1.0 - p3), &descricao, alpha(rgb(0xc9d1dc), p3), clip, px_corpo);
+
+    /* ---------------- o selo do gamerscore ---------------- */
+    if earned.xbox_confirmed {
+        let cp = mola((t - 1.35) / 0.55).max(0.0);
+        if cp > 0.0 {
+            let conta = (earned.gamerscore as f32 * liso(entre(t, 1.45, 2.05))).round() as u32;
+            let rotulo = format!("{conta}G");
+            let lw = titulo.measure(&format!("{}G", earned.gamerscore)) * px_titulo * 0.88;
+            let cw = s(34.0) + lw;
+            let ch = s(26.0);
+            let chx = direita - cw - s(18.0);
+            let chy = topo - ch * 0.5 - sobe;
+            let a = texto_sai * op;
+            let marca = list.mark();
+            list.glow(chx + cw * 0.5, chy + ch * 0.5, cw * 0.75, ch, alpha(xbox, 0.55 * a));
+            list.glass(chx, chy, cw, ch, alpha(xbox, 0.96 * a), alpha(white, 0.55 * a), s(1.0), ch * 0.5);
+            art(list, 2, [chx + s(7.0), chy + s(5.0), s(16.0), s(16.0)], a);
+            list.text_scaled(titulo, chx + s(27.0), chy + s(3.0), &rotulo, alpha(white, a), px_titulo * 0.88);
+            list.scale_from(marca, chx + cw * 0.5, chy + ch, cp);
+        }
+    }
+}
+
+/// Sem notificação, sem relógio. Esperando a arte da conquista, o prazo é o da
+/// próxima tentativa; na tela, um quadro a cada 16 ms até o fim.
 fn next_frame(active: Option<&Active>, pending: bool, last_frame: Instant, now: Instant) -> Option<Instant> {
     let Some(active)=active else { return pending.then_some(now); };
     if !active.shown {
         let expiry=active.started+Duration::from_secs(15);
-        return Some(if active.earned.icon_url.is_empty(){expiry}else{active.next_icon.min(expiry)});
+        return Some(if active.earned.icon_url.is_empty(){now}else{active.next_icon.min(expiry)});
     }
-    let end=active.started+Duration::from_millis(4450);
-    let elapsed=now.saturating_duration_since(active.started);
-    if elapsed<Duration::from_millis(1400)||elapsed>=Duration::from_secs(4) {
-        Some((last_frame+Duration::from_millis(16)).min(end))
-    } else { Some(active.started+Duration::from_secs(4)) }
+    let end=active.started+Duration::from_secs_f32(active.estilo.duracao());
+    if active.estilo.rune() { return Some(end); }
+    Some((last_frame+Duration::from_millis(16)).min(end))
 }
+
 #[cfg(test)]
-mod scheduling_tests {
+mod tests {
     use super::*;
     fn active(started: Instant) -> Active { Active { shown:true, earned:Earned {
         key:"test".into(),title:String::new(),description:String::new(),icon_url:"cached-art".into(),
         xbox_title:None,xbox_account:String::new(),xbox_confirmed:false,gamerscore:0,
-    },started,changed:false,icon:0,next_icon:started } }
+    },started,changed:false,icon:0,next_icon:started,estilo:Estilo::Gota } }
     #[test]
-    fn absent_or_static_notifications_do_not_poll() {
+    fn sem_notificacao_nao_ha_relogio() {
         let start=Instant::now();let now=start+Duration::from_secs(2);
         assert_eq!(next_frame(None,false,start,now),None);
         assert_eq!(next_frame(None,true,start,now),Some(now));
-        assert_eq!(next_frame(Some(&active(start)),false,now,now),Some(start+Duration::from_secs(4)));
     }
     #[test]
-    fn animation_and_missing_art_keep_bounded_deadlines() {
+    fn na_tela_anima_ate_o_fim_e_para() {
         let start=Instant::now();let mut a=active(start);
         assert_eq!(next_frame(Some(&a),false,start,start),Some(start+Duration::from_millis(16)));
-        let end=start+Duration::from_millis(4450);let now=end-Duration::from_millis(2);
+        let end=start+Duration::from_secs_f32(FIM);let now=end-Duration::from_millis(2);
         assert_eq!(next_frame(Some(&a),false,now,now),Some(end));
         a.shown=false;a.icon=-1;a.next_icon=start+Duration::from_millis(500);
         assert_eq!(next_frame(Some(&a),false,start,start),Some(a.next_icon));
+        // Sem arte para esperar, aparece já com o troféu.
         a.earned.icon_url.clear();
-        assert_eq!(next_frame(Some(&a),false,start,start),Some(start+Duration::from_secs(15)));
+        assert_eq!(next_frame(Some(&a),false,start,start),Some(start));
+    }
+    #[test]
+    fn a_mola_comeca_em_zero_passa_do_alvo_e_assenta() {
+        assert_eq!(mola(0.0), 0.0);
+        let pico = (1..100).map(|i| mola(i as f32 / 100.0)).fold(0.0f32, f32::max);
+        assert!(pico > 1.05 && pico < 1.2, "pico {pico}");
+        assert!((mola(1.5) - 1.0).abs() < 0.002);
+        assert_eq!(mola(2.0), 1.0);
     }
 }

@@ -697,7 +697,9 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                 m.action.snap(action);
                 m.action_scroll.snap(action_scroll);
             }
-            let total = SECTION_IN + STAGGER * (action_count as f32 + 2.0);
+            // Só as linhas visíveis entram em cascata: com 14 opções, a conta pelas
+            // escondidas segurava o movimento por 800 ms.
+            let total = SECTION_IN + STAGGER * (action_count.min(crate::settings_screen::VISIBLE_ROWS) as f32 + 2.0);
             moving |= m.section_in.step(dt, total);
             moving |= m.section.step(section as f32, FOCUS_RATE, dt, 0.002);
             moving |= m.action.step(action, FOCUS_RATE, dt, 0.002);
@@ -1017,6 +1019,16 @@ mod tests {
         assert!(!ui.motion.active);
     }
 
+    #[test]
+    fn diag_tempo_por_secao() {
+        for alvo in 0..SECTIONS {
+            let mut ui = UiState { screen: Screen::Settings, ..Default::default() };
+            step(&mut ui, 0.0);
+            ui.settings_section = alvo;
+            let (frames, _) = settle(&mut ui, 60.0);
+            eprintln!("DIAG secao {alvo} {:?}: {} ms", SettingsSection::ALL[alvo], frames as f32 * 1000.0 / 60.0);
+        }
+    }
     #[test]
     fn settles_fast_at_any_refresh_rate() {
         for hz in [60.0, 144.0, 360.0] {

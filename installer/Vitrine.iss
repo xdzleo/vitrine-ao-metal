@@ -1,4 +1,4 @@
-; Build with scripts/build-installer.py. Only the explicit staged payload is shipped.
+﻿; Build with scripts/build-installer.py. Only the explicit staged payload is shipped.
 #ifndef AppVersion
   #error AppVersion is required
 #endif
@@ -53,7 +53,7 @@ DisableWelcomePage=no
 Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
-CloseApplicationsFilter=vitrine_shell.exe,vitrine.exe,steam_achievements.exe,ui_bridge.exe
+CloseApplicationsFilter=vitrine_shell.exe,vitrine.exe,steam_achievements.exe,ui_bridge.exe,vitrine_sensor.exe,vitrine_toast.exe
 RestartApplications=no
 ChangesAssociations=yes
 
@@ -87,7 +87,15 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPa
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: ""; ValueData: "{app}\vitrine_shell.exe"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletevalue
 
+[UninstallRun]
+; EasyFPS: tira a tarefa agendada elevada e a copia do ajudante em {app}\EasyFPS.
+Filename: "{app}\vitrine_shell.exe"; Parameters: "--remover-elevacao"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "Elevacao"
+Filename: "{app}\vitrine_sensor.exe"; Parameters: "--desinstalar"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "EasyFPS"
+
 [Run]
+; A Vitrine sempre como administrador, sem aviso: o instalador (já elevado)
+; registra a tarefa "Vitrine\Abrir". Ver src/elevacao.rs.
+Filename: "{app}\vitrine_shell.exe"; Parameters: "--registrar-elevacao"; Flags: runhidden waituntilterminated; StatusMsg: "Preparando a Vitrine para abrir como administrador..."
 Filename: "{app}\vitrine_shell.exe"; Description: "Abrir a Vitrine"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]

@@ -596,14 +596,16 @@ impl Worker {
                         || GetWindow(bridge_win::hwnd(a), GW_OWNER)
                             .is_ok_and(|w| w == bridge_win::hwnd(&t)))
             });
-        let known = profile.is_some_and(|p| !p.crash || self.owned(&t.exe));
+        // Um launcher do jogo sem perfil conta como conhecido (ver `launcher_detect`).
+        let launcher = self.owned(&t.exe) && profile.is_none() && crate::launcher_detect::looks_like_launcher(bridge_win::hwnd(&t), &t.exe);
+        let known = profile.is_some_and(|p| !p.crash || self.owned(&t.exe)) || launcher;
         if t.hwnd != self.suppressed
             && ((self.auto && in_scope && (known || dialog)) || (dialog && self.active.is_some()))
         {
             self.open(t);
             return;
         }
-        let game = self.owned(&t.exe) && profile.is_none() && t.class != "#32770";
+        let game = self.owned(&t.exe) && profile.is_none() && t.class != "#32770" && !launcher;
         if game || self.active.is_some() {
             self.close();
         }

@@ -43,6 +43,8 @@ pub enum Action {
     Record,
     Power(PowerAction),
     Previous,
+    /// Liga ou desliga o EasyFPS (página de desempenho).
+    EasyFps,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Input {
@@ -163,7 +165,9 @@ impl State {
                     }
                 }
             }
-            Page::Performance => {},
+            Page::Performance => {
+                if input.accept { return EasyFps; }
+            },
             Page::Power => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
                     .min(2)
@@ -232,6 +236,7 @@ mod tests {
         assert_eq!(s.step(accept,0,true),Action::Friends,"o último item do guia abre os amigos");
         s.selected=9;
         assert_eq!(s.step(accept,0,true),Action::None);assert_eq!(s.page,Page::Performance);
+        assert_eq!(s.step(accept,0,true),Action::EasyFps,"A na página de desempenho liga o EasyFPS");
         s.step(Input{back:true,..Default::default()},0,true);assert_eq!(s.page,Page::Quick);
     }
     #[test]

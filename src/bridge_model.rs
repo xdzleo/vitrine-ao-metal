@@ -150,6 +150,11 @@ mod tests {
         assert!(classify(&p, "fakeREDlauncher.exe").is_none());
         assert!(classify(&p, "Launcher.exe").is_none());
         assert!(classify(&p, "Cyberpunk2077.exe").is_none());
+        // Batman: Arkham Asylum/City GOTY: o launcher é um executável próprio
+        // (WinForms) e o jogo é outro; nada do launcher pode contar como jogo.
+        let batman = classify(&p, "C:\\Steam\\steamapps\\common\\Batman Arkham Asylum GOTY\\Binaries\\BmLauncher.exe").expect("BmLauncher");
+        assert!(batman.window_classes.is_empty(), "launcher dedicado: toda janela dele é launcher");
+        assert!(classify(&p, "ShippingPC-BmGame.exe").is_none());
     }
     #[test]
     fn one_executable_can_host_a_launcher_and_the_game() {

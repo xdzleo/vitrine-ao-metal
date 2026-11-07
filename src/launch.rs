@@ -108,6 +108,9 @@ pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
 /// na tela, não capacidade.
 pub fn hand_to_system(uri: &str) {
     use windows::Win32::UI::Shell::ShellExecuteW;
+    if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri) {
+        return;
+    }
 
     unsafe {
         ShellExecuteW(
@@ -118,6 +121,50 @@ pub fn hand_to_system(uri: &str) {
             None,
             SW_SHOWNORMAL,
         );
+    }
+}
+
+/// `steam://`, `https://`, `magnet:`... e não um caminho (`C:\\jogo.exe`).
+pub fn e_endereco(uri: &str) -> bool {
+    match uri.split_once(':') {
+        Some((esquema, _)) => esquema.len() > 1
+            && esquema.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && esquema.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')),
+        None => false,
+    }
+}
+
+/* SEM HERDAR O ADMINISTRADOR. A Vitrine abre sempre elevada (ver `elevacao.rs`),
+ * e tudo o que ela abre herda isso — inclusive a Steam, se estiver fechada, que
+ * reclama e se comporta mal elevada; o navegador e o cliente de torrent também
+ * não têm por que ser administradores. O caminho documentado é pedir ao Explorer
+ * da área de trabalho (que não é elevado) que abra o endereço: a janela da área
+ * de trabalho → o navegador de topo → a vista → o `IShellDispatch2` dela. É a
+ * técnica que a própria Microsoft descreve (Raymond Chen, "How can I launch an
+ * unelevated process from my elevated process"). */
+fn abrir_pela_area_de_trabalho(uri: &str) -> bool {
+    use windows::core::{Interface, BSTR, VARIANT};
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let feito = (|| -> windows::core::Result<()> {
+            let janelas: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+            let area = VARIANT::from(0i32); // CSIDL_DESKTOP
+            let vazio = VARIANT::default();
+            let mut janela = 0i32;
+            let despacho = janelas.FindWindowSW(&area, &vazio, SWC_DESKTOP, &mut janela, SWFO_NEEDDISPATCH)?;
+            let provedor: IServiceProvider = despacho.cast()?;
+            let navegador: IShellBrowser = provedor.QueryService(&SID_STopLevelBrowser)?;
+            let vista = navegador.QueryActiveShellView()?;
+            let fundo: IDispatch = vista.GetItemObject(SVGIO_BACKGROUND)?;
+            let pasta: IShellFolderViewDual = fundo.cast()?;
+            let shell: IShellDispatch2 = pasta.Application()?.cast()?;
+            shell.ShellExecute(&BSTR::from(uri), &VARIANT::from(BSTR::new()), &vazio, &VARIANT::from(BSTR::from("open")), &VARIANT::from(1i32))?;
+            Ok(())
+        })();
+        if let Err(e) = &feito { eprintln!("abrir sem elevação falhou ({e}); abrindo direto"); }
+        feito.is_ok()
     }
 }
 
@@ -164,6 +211,11 @@ fn run_and_get_process(uri: &str) -> Option<u32> {
     unsafe { let pid = if handle.is_invalid() { 0 } else { GetProcessId(handle) }; let _ = CloseHandle(handle); Some(pid) }
 }
 fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
+    // A Vitrine elevada não passa o administrador à Steam, ao navegador ou ao
+    // cliente de torrent: endereço vai pelo Explorer da área de trabalho.
+    if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri) {
+        return Some(HANDLE::default());
+    }
     unsafe {
         let verb = HSTRING::from("open");
         let file = HSTRING::from(uri);
@@ -324,6 +376,21 @@ mod tests {
             let _ = std::fs::remove_file(&script);
 
             assert!(chegou, "a vigia nao avisou que o processo tinha terminado");
+        }
+    }
+}
+
+#[cfg(test)]
+mod endereco_tests {
+    use super::e_endereco;
+
+    #[test]
+    fn endereco_vai_pela_area_de_trabalho_e_caminho_nao() {
+        for uri in ["steam://rungameid/35140", "https://fitgirl-repacks.site", "magnet:?xt=urn:btih:B4AA", "com.epicgames.launcher://apps/x"] {
+            assert!(e_endereco(uri), "{uri}");
+        }
+        for uri in [r"C:\Jogos\Batman\Binaries\BmLauncher.exe", r"D:\x.lnk", "jogo.exe", ""] {
+            assert!(!e_endereco(uri), "{uri}");
         }
     }
 }

@@ -795,6 +795,10 @@ pub struct UiState {
     pub audio: crate::system_audio::Snapshot,
     pub capture: crate::game_capture::Snapshot,
     pub metrics: crate::game_session::Metrics,
+    /// EasyFPS: ligado na preferência, o texto do botão e as leituras atuais.
+    pub easyfps_on: bool,
+    pub easyfps_status: String,
+    pub easyfps: crate::easyfps::Readout,
     pub bridge: crate::ui_bridge::View,
     pub bridge_auto: bool,
     pub system: crate::system_panel::State,
@@ -883,6 +887,8 @@ pub struct UiState {
     pub sound_on: bool,
     /// Configurações → Som e movimento: animar mesmo com as animações do Windows desligadas.
     pub animations_always: bool,
+    /// O estilo da notificação de conquista (Configurações → Notificações).
+    pub notificacao: crate::toast_estilos::Estilo,
     /// De qual jogo da Steam a lista de conquistas na tela e. Zero quando a
     /// lista veio do Xbox.
     pub achievements_app: u32,
@@ -995,7 +1001,7 @@ impl Default for UiState {
             home_games:[u32::MAX;6],home_count:0,home_installed:0,home_running:u32::MAX,
             home_feature:u32::MAX,home_info:None,home_hero:false,hero_slice:-1,hero_prev_slice:-1,
             media_index:0,media_count:0,media_has_trailer:false,media_ready:false,media_status:0,grid_preview:None,
-            console_clock:String::new(),audio:Default::default(),capture:Default::default(),metrics:Default::default(),
+            console_clock:String::new(),audio:Default::default(),capture:Default::default(),metrics:Default::default(),easyfps_on:false,easyfps_status:String::new(),easyfps:Default::default(),
             bridge: Default::default(),
             bridge_auto: true,
             system: Default::default(),
@@ -1049,6 +1055,7 @@ impl Default for UiState {
             source_submit: None,
             sound_on: true,
             animations_always: false,
+            notificacao: Default::default(),
             achievements_app: 0,
             steam_unlocked: Vec::new(),
             wants_connect: false,
@@ -2563,6 +2570,8 @@ pub enum SettingsSection {
     Debrid,
     Downloads,
     Som,
+    /// O estilo da notificação de conquista.
+    Notificacoes,
     Controle,
     Aplicativos,
     Xbox,
@@ -2573,11 +2582,12 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 10] = [
+    pub const ALL: [SettingsSection; 11] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
         SettingsSection::Som,
+        SettingsSection::Notificacoes,
         SettingsSection::Controle,
         SettingsSection::Aplicativos,
         SettingsSection::Xbox,
@@ -2592,6 +2602,7 @@ impl SettingsSection {
             SettingsSection::Debrid => "Real-Debrid",
             SettingsSection::Downloads => "Downloads",
             SettingsSection::Som => "Som e movimento",
+            SettingsSection::Notificacoes => "Notificações",
             SettingsSection::Controle => "Controle",
             SettingsSection::Aplicativos => "Aplicativos",
             SettingsSection::Xbox => "Xbox",
@@ -2609,6 +2620,7 @@ impl SettingsSection {
             SettingsSection::Debrid => "A conta que baixa por link direto",
             SettingsSection::Downloads => "Onde os arquivos sao gravados",
             SettingsSection::Som => "O clique e o movimento da navegacao",
+            SettingsSection::Notificacoes => "O estilo da conquista desbloqueada",
             SettingsSection::Controle => "Símbolos dos botões na interface",
             SettingsSection::Aplicativos => "Use launchers com o controle",
             SettingsSection::Xbox => "Conta e validade da sessão",
@@ -2629,6 +2641,8 @@ impl SettingsSection {
             SettingsSection::Debrid => 2,
             SettingsSection::Downloads => 1,
             SettingsSection::Som => 3,
+            // Um estilo por linha, e o teste.
+            SettingsSection::Notificacoes => crate::toast_estilos::Estilo::TODOS.len() + 1,
             SettingsSection::Controle => 3,
             SettingsSection::Aplicativos => 2,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.

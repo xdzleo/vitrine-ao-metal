@@ -20,6 +20,8 @@ def powershell(script):
 def quoted(path):
     return "'" + str(path).replace("'", "''") + "'"
 
+RELEASE = ROOT/'target/release'
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--iscc', type=Path, default=ROOT/'artifacts/installer-tools/InnoSetup/ISCC.exe')
@@ -27,11 +29,15 @@ def main():
     p.add_argument('--gameinput-redist', type=Path, default=ROOT/'artifacts/gameinput-sdk/redist/GameInputRedist.msi')
     p.add_argument('--output-dir',type=Path,help='Optional separate directory for local installer QA')
     p.add_argument('--smoke-test', action='store_true', help='Use a disjoint installation and registry identity')
+    # Pasta de build curta: o repositorio fundo demais estoura os 260 caracteres do cl.exe.
+    p.add_argument('--target-dir', type=Path, default=ROOT/'target', help='CARGO_TARGET_DIR do build a empacotar')
     p.add_argument('--allow-dirty', action='store_true', help='Development verification only; marks the build manifest')
     args = p.parse_args()
     dirty = bool(command('git', 'status', '--porcelain'))
     if dirty and not args.allow_dirty:
         raise SystemExit('Commit the validated source before building a release installer.')
+    global RELEASE
+    RELEASE = args.target_dir.resolve()/'release'
     version = tomllib.loads((ROOT/'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
     out = (args.output_dir or ROOT/'artifacts/releases'/version).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -52,12 +58,15 @@ def main():
     payload = {}
     def add(source, name):
         payload[name] = Path(source).read_bytes()
-    for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'torrent_host.exe', 'dstorage.dll', 'dstoragecore.dll']:
-        add(ROOT/'target/release'/name, name)
+    for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'torrent_host.exe', 'vitrine_sensor.exe', 'vitrine_toast.exe', 'dstorage.dll', 'dstoragecore.dll']:
+        add(RELEASE/name, name)
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
+    # EasyFPS: o PawnIO e o modulo AMDFamily17 vao embutidos no vitrine_sensor.exe.
+    for name in ['NOTICES.md','PawnIO.Modules-COPYING.txt']:
+        add(ROOT/'assets/easyfps'/name,'licenses/easyfps/'+name)
     torrent=json.loads((ROOT/'vendor/aria2/provenance.json').read_text())
     for name,expected in torrent['files'].items():
-        path=ROOT/'target/release/media'/name if name=='aria2c.exe' else ROOT/'vendor/aria2'/name
+        path=RELEASE/'media'/name if name=='aria2c.exe' else ROOT/'vendor/aria2'/name
         data=path.read_bytes()
         if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified torrent runtime: '+name)
         payload['media/'+name if name=='aria2c.exe' else 'licenses/aria2/'+name]=data
@@ -67,7 +76,7 @@ def main():
         add(ROOT/'vendor/aria2'/name,'licenses/aria2/'+name)
     hatchzip=json.loads((ROOT/'vendor/hatchzip/provenance.json').read_text())
     for name,expected in hatchzip['files'].items():
-        path=ROOT/'target/release/media'/name if name=='hatchzip.exe' else ROOT/'vendor/hatchzip'/name
+        path=RELEASE/'media'/name if name=='hatchzip.exe' else ROOT/'vendor/hatchzip'/name
         data=path.read_bytes()
         if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified extractor: '+name)
         payload['media/'+name if name=='hatchzip.exe' else 'licenses/hatchzip/'+name]=data
@@ -75,7 +84,7 @@ def main():
         add(ROOT/'vendor/hatchzip'/name,'licenses/hatchzip/'+name)
     magnets=json.loads((ROOT/'vendor/hydra-torrent/provenance.json').read_text())
     for name,expected in magnets['files'].items():
-        path=ROOT/'target/release/media'/name if name=='hydra_torrent_bridge.dll' else ROOT/'vendor/hydra-torrent'/name
+        path=RELEASE/'media'/name if name=='hydra_torrent_bridge.dll' else ROOT/'vendor/hydra-torrent'/name
         data=path.read_bytes()
         if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified magnet engine: '+name)
         payload['media/'+name if name=='hydra_torrent_bridge.dll' else 'licenses/hydra-torrent/'+name]=data
@@ -87,7 +96,7 @@ def main():
         destinos={nome:'media/'+nome}
         if pasta=='xodus': destinos.update({'xodus-service.exe':'media/xodus-service.exe','xgameruntime.dll':'media/xbox-runtime/xgameruntime.dll','gamingtcui.dll':'media/xbox-runtime/gamingtcui.dll'})
         for name,expected in origem['files'].items():
-            path=ROOT/'target/release'/destinos[name] if name in destinos else ROOT/'vendor'/pasta/name
+            path=RELEASE/destinos[name] if name in destinos else ROOT/'vendor'/pasta/name
             data=path.read_bytes()
             if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified DODI tool: '+name)
             payload[destinos.get(name,'licenses/'+pasta+'/'+name)]=data
@@ -97,7 +106,7 @@ def main():
     add(ROOT/'vendor/xodus/LICENSE-xgameruntime-LGPL-2.1.txt','licenses/xodus/LICENSE-xgameruntime-LGPL-2.1.txt')
     media=json.loads((ROOT/'vendor/media/provenance.json').read_text())
     for name,expected in media['files'].items():
-        data=(ROOT/'target/release/media'/name).read_bytes()
+        data=(RELEASE/'media'/name).read_bytes()
         if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified media runtime: '+name)
         payload['media/'+name]=data
     add(ROOT/'vendor/media/provenance.json','licenses/media/provenance.json')
@@ -108,13 +117,13 @@ def main():
     image = payload['vitrine.exe']; pe = struct.unpack_from('<I', image, 60)[0]
     if struct.unpack_from('<H', image, pe+24+68)[0] != 2:
         raise SystemExit('vitrine.exe must use Windows GUI subsystem, without a console.')
-    binary_version = powershell(f"(Get-Item -LiteralPath {quoted(ROOT/'target/release/vitrine.exe')}).VersionInfo.ProductVersion")
+    binary_version = powershell(f"(Get-Item -LiteralPath {quoted(RELEASE/'vitrine.exe')}).VersionInfo.ProductVersion")
     if binary_version != version+'.0': raise SystemExit('Stale executable version: '+binary_version)
-    supervisor_version = powershell(f"(Get-Item -LiteralPath {quoted(ROOT/'target/release/vitrine_shell.exe')}).VersionInfo.ProductVersion")
+    supervisor_version = powershell(f"(Get-Item -LiteralPath {quoted(RELEASE/'vitrine_shell.exe')}).VersionInfo.ProductVersion")
     if supervisor_version != version+'.0': raise SystemExit('Stale supervisor version: '+supervisor_version)
     for name in ['ambient', 'symbols', 'brand', 'controllers']:
         rel = f'assets/console/{name}/61a273e74ec6fc88.bc7'
-        add(ROOT/'target/release'/rel, rel)
+        add(RELEASE/rel, rel)
         if payload[rel] != (ROOT/rel).read_bytes(): raise SystemExit('Stale art: '+name)
     for name in ['CONTROLLER-NOTICES.md', 'controller-provenance.json']:
         add(ROOT/'assets/console'/name, 'licenses/controllers/'+name)

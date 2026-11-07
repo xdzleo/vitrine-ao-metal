@@ -166,6 +166,100 @@ fn proxima_liberacao(lido: u64, liberado: u64) -> Option<u64> {
     (alvo >= liberado + PASSO_LIBERAR).then_some(alvo)
 }
 
+/* ------------------------------------------------------------------ */
+/* FitGirl pelo caminho direto                                        */
+/* ------------------------------------------------------------------ */
+
+/* O SETUP DA FITGIRL TAMBÉM NÃO SERVE EM SILÊNCIO: ele marca por padrão
+ * componentes que BAIXA da internet (Visual C++, .NET) numa página do
+ * assistente que o modo silencioso pula, e aborta quando o arquivo não chega
+ * (medido no 9 Monkeys of Shaolin: "vc_redist.x86.exe does not exist", 11 ms
+ * depois de começar). E esses componentes nunca valem nada aqui. Os `fg-NN.bin`
+ * são FreeArc comuns, como os `.doi` da DODI, desempacotados pelo mesmo
+ * `unarc.dll` que vem dentro do `setup.exe` — o mesmo caminho direto. */
+
+/// Partes principais da FitGirl: `fg-01.bin`, `fg-02.bin`...
+fn principal_fitgirl(nome: &str) -> bool {
+    let n = nome.to_ascii_lowercase();
+    n.len() > 7 && n.starts_with("fg-") && n.ends_with(".bin") && n[3..n.len() - 4].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Idioma ou conteúdo escolhido no download (`fg-selective-english.bin`): se veio, entra.
+fn selecionavel_fitgirl(nome: &str) -> bool {
+    let n = nome.to_ascii_lowercase();
+    n.starts_with("fg-selective-") && n.ends_with(".bin")
+}
+
+/// Bônus (`fg-optional-bonus.bin`, trilha sonora): fica de fora, como os `.doi` opcionais.
+fn opcional_fitgirl(nome: &str) -> bool {
+    let n = nome.to_ascii_lowercase();
+    n.starts_with("fg-optional-") && n.ends_with(".bin")
+}
+
+fn e_freearc(caminho: &Path) -> bool {
+    use std::io::Read;
+    let mut cabeca = [0u8; 4];
+    std::fs::File::open(caminho).and_then(|mut f| f.read_exact(&mut cabeca)).is_ok() && &cabeca == b"ArC\x01"
+}
+
+/// Os `.bin` da FitGirl a desempacotar, em ordem: principais, depois os
+/// escolhidos. Vazio se não é FitGirl ou se alguma parte não é FreeArc (aí
+/// vale o setup).
+fn arquivos_fitgirl(setup: &Path) -> Vec<PathBuf> {
+    let Some(pasta) = setup.parent() else { return Vec::new() };
+    let Ok(entradas) = std::fs::read_dir(pasta) else { return Vec::new() };
+    let todos: Vec<PathBuf> = entradas.flatten().map(|e| e.path()).collect();
+    let nome = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut principais: Vec<PathBuf> = todos.iter().filter(|p| principal_fitgirl(&nome(p))).cloned().collect();
+    let mut escolhidos: Vec<PathBuf> = todos.iter().filter(|p| selecionavel_fitgirl(&nome(p))).cloned().collect();
+    if principais.is_empty() { return Vec::new(); }
+    principais.sort_by_cached_key(|p| chave_natural(&nome(p)));
+    escolhidos.sort_by_cached_key(|p| chave_natural(&nome(p)));
+    principais.extend(escolhidos);
+    if !principais.iter().all(|p| e_freearc(p)) { return Vec::new(); }
+    principais
+}
+
+/// Repack da FitGirl que o caminho direto sabe desempacotar.
+pub fn e_fitgirl(setup: &Path) -> bool {
+    !arquivos_fitgirl(setup).is_empty()
+}
+
+/// DODI ou FitGirl: os dois vão pelo caminho direto.
+pub fn e_direto(setup: &Path) -> bool {
+    e_dodi(setup) || e_fitgirl(setup)
+}
+
+fn arquivos_diretos(setup: &Path) -> Vec<PathBuf> {
+    if e_dodi(setup) { arquivos_dodi(setup) } else { arquivos_fitgirl(setup) }
+}
+
+/// O que veio no download mas o caminho direto não instala.
+fn opcionais_diretos(setup: &Path) -> Vec<PathBuf> {
+    if e_dodi(setup) { return opcionais_dodi(setup); }
+    let Some(pasta) = setup.parent() else { return Vec::new() };
+    std::fs::read_dir(pasta)
+        .map(|e| e.flatten().map(|e| e.path()).filter(|p| opcional_fitgirl(&p.file_name().unwrap_or_default().to_string_lossy())).collect())
+        .unwrap_or_default()
+}
+
+/// O setup expande `{app}` e `{tmp}` nos `.ini` dos descompactadores antes de
+/// chamá-los (o `CLS.ini` da FitGirl tem `TempPath={app}`); sem o setup, quem
+/// expande é a Vitrine, para a pasta de trabalho.
+fn expandir_constantes(pasta_ferramentas: &Path, trabalho: &Path) {
+    let Ok(entradas) = std::fs::read_dir(pasta_ferramentas) else { return };
+    let alvo = trabalho.display().to_string();
+    for caminho in entradas.flatten().map(|e| e.path()) {
+        if !caminho.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini")) { continue; }
+        let Ok(bytes) = std::fs::read(&caminho) else { continue };
+        // Latin-1 de ida e volta: o .ini não é necessariamente UTF-8.
+        let texto: String = bytes.iter().map(|&b| b as char).collect();
+        if !texto.contains("{app}") && !texto.contains("{tmp}") { continue; }
+        let novo = texto.replace("{app}", &alvo).replace("{tmp}", &alvo);
+        let _ = std::fs::write(&caminho, novo.chars().map(|c| c as u32).map(|c| if c < 256 { c as u8 } else { b'?' }).collect::<Vec<u8>>());
+    }
+}
+
 /// Os `.doi` que não são `data*.doi`: componentes opcionais que o caminho direto
 /// não instala.
 fn opcionais_dodi(setup: &Path) -> Vec<PathBuf> {
@@ -204,18 +298,18 @@ fn unarc_host() -> Option<PathBuf> {
     componente("unarc_host.exe", include_str!("../vendor/unarc-host/provenance.json"))
 }
 
-/// A Vitrine tem com o que instalar DODI pelo caminho direto?
-pub fn dodi_direto_disponivel() -> bool {
+/// A Vitrine tem com o que instalar pelo caminho direto (DODI e FitGirl)?
+pub fn direto_disponivel() -> bool {
     innoextract().is_some() && unarc_host().is_some()
 }
 
-/// Instala um repack da DODI sem o setup dele.
+/// Instala um repack da DODI ou da FitGirl sem o setup dele.
 ///
 /// CADA `.doi` SAI ASSIM QUE TERMINA DE SER DESEMPACOTADO, e aqui isso é certeza,
 /// não dedução: é o próprio descompactador que diz que passou para o próximo.
 /// Se a Vitrine fechar no meio, os que já saíram estão inteiros no destino; a
 /// próxima abertura desempacota só os que restam.
-pub fn instalar_dodi(setup: &Path, destino: &Path, apagar_partes: bool, progresso: &Arc<Progresso>) -> Resultado {
+pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progresso: &Arc<Progresso>) -> Resultado {
     use std::io::BufRead;
     use std::os::windows::process::CommandExt;
     let falha = |motivo: String| {
@@ -223,11 +317,11 @@ pub fn instalar_dodi(setup: &Path, destino: &Path, apagar_partes: bool, progress
         Resultado { motivo, ..Default::default() }
     };
     let (Some(innoextract), Some(unarc_host)) = (innoextract(), unarc_host()) else {
-        return falha("faltam componentes da Vitrine para instalar DODI".into());
+        return falha("faltam componentes da Vitrine para instalar pelo caminho direto".into());
     };
-    let arquivos = arquivos_dodi(setup);
+    let arquivos = arquivos_diretos(setup);
     if arquivos.is_empty() {
-        return falha("os arquivos data*.doi não estão mais na pasta".into());
+        return falha("as partes do repack não estão mais na pasta".into());
     }
     let trabalho = std::env::temp_dir().join(format!(
         "vitrine-dodi-{}-{}",
@@ -252,7 +346,7 @@ pub fn instalar_dodi(setup: &Path, destino: &Path, apagar_partes: bool, progress
         let _ = std::fs::create_dir_all(destino);
         if apagar_partes {
             // O que não vai ser instalado não ocupa espaço durante a instalação.
-            for opcional in opcionais_dodi(setup) {
+            for opcional in opcionais_diretos(setup) {
                 let bytes = std::fs::metadata(&opcional).map_or(0, |m| m.len());
                 if std::fs::remove_file(&opcional).is_ok() {
                     progresso.liberados.fetch_add(bytes, Ordering::Relaxed);
@@ -262,6 +356,7 @@ pub fn instalar_dodi(setup: &Path, destino: &Path, apagar_partes: bool, progress
         let esparsos: Vec<bool> = arquivos.iter().map(|a| apagar_partes && tornar_esparso(a)).collect();
         let temporario = trabalho.join("w");
         let _ = std::fs::create_dir_all(&temporario);
+        expandir_constantes(&trabalho.join("tmp"), &temporario);
         let tamanhos: Vec<u64> = arquivos.iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).collect();
         progresso.partes.store(arquivos.len() as u32, Ordering::Relaxed);
         progresso.total.store(tamanhos.iter().sum(), Ordering::Relaxed);
@@ -298,6 +393,7 @@ pub fn instalar_dodi(setup: &Path, destino: &Path, apagar_partes: bool, progress
             }
         };
         let mut erro = None;
+        let mut causa: Option<String> = None;
         let mut terminou = false;
         let mut lidos = 0usize;
         let mut codigo = None;
@@ -355,12 +451,18 @@ pub fn instalar_dodi(setup: &Path, destino: &Path, apagar_partes: bool, progress
                     progresso.arquivos.fetch_add(1, Ordering::Relaxed);
                 }
                 Some("error") => erro = Some(valor["message"].as_str().unwrap_or("o desempacotador falhou").to_string()),
+                // A causa dita pelo próprio unarc ("unsupported compression method"):
+                // a primeira é a que vale, as seguintes são consequência dela.
+                Some("unarc_error") => if causa.is_none() {
+                    causa = valor["message"].as_str().filter(|m| !m.is_empty()).map(|m| m.trim_start_matches("ERROR: ").to_string());
+                },
                 Some("done") => terminou = true,
                 _ => {}
             }
         }
         if !terminou || codigo != Some(0) {
-            return Err(erro.unwrap_or_else(|| "o desempacotador parou no meio".into()));
+            let geral = erro.unwrap_or_else(|| "o desempacotador parou no meio".into());
+            return Err(match causa { Some(causa) => format!("{geral}: {causa}"), None => geral });
         }
         apagar(arquivos.len() - 1, &liberado);
         Ok(())
@@ -429,10 +531,14 @@ pub fn achar(pasta: &Path) -> Option<PathBuf> {
 fn argumentos(familia: Familia, setup: &Path, destino: &Path, log: &Path) -> Option<(PathBuf, String)> {
     let aspas = |p: &Path| format!("\"{}\"", p.display());
     match familia {
+        // `/SAVEINF`: o Inno grava ali as escolhas (os componentes inclusive)
+        // ANTES de copiar o primeiro arquivo — é o que permite uma segunda
+        // tentativa sem os componentes de download (ver `sem_extras_de_sistema`).
         Familia::Inno => Some((setup.to_path_buf(), format!(
-            "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG={} /DIR={}",
+            "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG={} /DIR={} /SAVEINF={}",
             aspas(log),
-            aspas(destino)
+            aspas(destino),
+            aspas(&log.with_extension("inf"))
         ))),
         // `/D=` do NSIS: último argumento e SEM aspas, mesmo com espaço.
         Familia::Nsis => Some((setup.to_path_buf(), format!("/S /D={}", destino.display()))),
@@ -814,9 +920,69 @@ pub fn instalar(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, p
     let tamanhos: Vec<u64> = partes.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
     progresso.partes.store(partes.len() as u32, Ordering::Relaxed);
 
-    let Some(processo) = abrir(&programa, &args, &pasta_repack) else {
+    let Some((mut codigo, mut consumidas)) = executar(&programa, &args, &pasta_repack, log, &partes, &tamanhos, apagar_partes, progresso) else {
         return Resultado { motivo: "o Windows não abriu o instalador (permissão recusada?)".into(), ..Default::default() };
     };
+    let mut log = log.to_path_buf();
+    let mut texto = std::fs::read_to_string(&log).unwrap_or_default();
+
+    /* SEGUNDA TENTATIVA, SEM OS COMPONENTES DE DOWNLOAD. Repacks da FitGirl
+     * marcam por padrão componentes que o setup BAIXA da internet (Visual C++,
+     * .NET) numa página do assistente; em silêncio a página não existe, o
+     * arquivo não chega à pasta temporária e o Inno aborta na hora (medido no
+     * 9 Monkeys of Shaolin: "vc_redist.x86.exe does not exist", 11 ms depois de
+     * começar). Os componentes vêm do `/SAVEINF`, gravado antes da cópia; sai só
+     * o que é redistribuível do sistema — o mesmo que a Vitrine já não roda depois
+     * de instalar. Só tenta de novo se nenhuma parte do repack foi apagada. */
+    let ok_primeira = matches!(codigo, Some(0) | Some(3010) | Some(1641)) || sucesso_no_log(&texto);
+    if !ok_primeira && codigo.is_some() && consumidas == 0 && familia == Familia::Inno && faltou_arquivo_temporario(&texto) {
+        let inf = std::fs::read_to_string(log.with_extension("inf")).unwrap_or_default();
+        if let Some(manter) = componentes_do_inf(&inf).and_then(|todos| sem_extras_de_sistema(&todos)) {
+            let segundo = log.with_file_name(format!("{}-sem-extras.log", log.file_stem().unwrap_or_default().to_string_lossy()));
+            if let Some((programa, args)) = argumentos(familia, setup, destino, &segundo) {
+                let args = format!("{args} /COMPONENTS=\"{}\"", manter.join(","));
+                progresso.fase.store(0, Ordering::Release);
+                if let Some((c, a)) = executar(&programa, &args, &pasta_repack, &segundo, &partes, &tamanhos, apagar_partes, progresso) {
+                    codigo = c;
+                    consumidas = a;
+                    log = segundo;
+                    texto = std::fs::read_to_string(&log).unwrap_or_default();
+                }
+            }
+        }
+    }
+    let _ = consumidas;
+
+    let ok = matches!(codigo, Some(0) | Some(3010) | Some(1641)) || sucesso_no_log(&texto);
+    let pasta = pasta_do_log(&texto).or_else(|| destino.is_dir().then(|| destino.to_path_buf()));
+    progresso.fase.store(if ok { 1 } else { 2 }, Ordering::Release);
+    // O log fica quando deu errado: é o único rastro de onde o instalador parou.
+    if ok {
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(log.with_extension("inf"));
+    }
+    Resultado {
+        ok,
+        codigo,
+        pasta,
+        motivo: if ok {
+            String::new()
+        } else if codigo.is_none() {
+            FECHOU.into()
+        } else if faltou_arquivo_temporario(&texto) {
+            format!("o instalador precisava baixar um componente e não conseguiu em modo silencioso (log em {})", log.display())
+        } else {
+            format!("o instalador saiu com o código {} (log em {})", codigo.unwrap_or(0), log.display())
+        },
+    }
+}
+
+/// Roda o instalador e vigia as partes até ele sair. `None` se não abriu;
+/// senão (código de saída, ou `None` se a Vitrine parou de vigiar; partes apagadas).
+#[allow(clippy::too_many_arguments)]
+fn executar(programa: &Path, args: &str, pasta_repack: &Path, log: &Path, partes: &[PathBuf], tamanhos: &[u64],
+    apagar_partes: bool, progresso: &Arc<Progresso>) -> Option<(Option<u32>, usize)> {
+    let processo = abrir(programa, args, pasta_repack)?;
 
     let inicio = std::time::Instant::now();
     let mut consumo = Consumo::new(partes.len());
@@ -856,27 +1022,42 @@ pub fn instalar(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, p
             }
         }
     };
+    Some((codigo, consumo.apagadas()))
+}
 
-    let texto = std::fs::read_to_string(log).unwrap_or_default();
-    let ok = matches!(codigo, Some(0) | Some(3010) | Some(1641)) || sucesso_no_log(&texto);
-    let pasta = pasta_do_log(&texto).or_else(|| destino.is_dir().then(|| destino.to_path_buf()));
-    progresso.fase.store(if ok { 1 } else { 2 }, Ordering::Release);
-    // O log fica quando deu errado: é o único rastro de onde o instalador parou.
-    if ok {
-        let _ = std::fs::remove_file(log);
-    }
-    Resultado {
-        ok,
-        codigo,
-        pasta,
-        motivo: if ok {
-            String::new()
-        } else if codigo.is_none() {
-            FECHOU.into()
-        } else {
-            format!("o instalador saiu com o código {} (log em {})", codigo.unwrap_or(0), log.display())
-        },
-    }
+/// O setup abortou porque um arquivo da pasta temporária dele (`is-XXXX.tmp`)
+/// não existia: o sintoma de um componente que seria baixado numa página do
+/// assistente que o modo silencioso pula.
+pub fn faltou_arquivo_temporario(log: &str) -> bool {
+    log.contains("User canceled the installation process")
+        && log.lines().any(|l| l.contains("does not exist") && l.contains("\\is-") && l.contains(".tmp\\"))
+}
+
+/// A linha `Components=` do INF do `/SAVEINF`.
+pub fn componentes_do_inf(inf: &str) -> Option<Vec<String>> {
+    let linha = inf.lines().find_map(|l| l.trim().strip_prefix("Components="))?;
+    let todos: Vec<String> = linha.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+    (!todos.is_empty()).then_some(todos)
+}
+
+/// Componente que é redistribuível do sistema (Visual C++, DirectX, .NET,
+/// PhysX, XNA, OpenAL, pré-requisitos da Unreal), pelo nome.
+pub fn extra_de_sistema(nome: &str) -> bool {
+    let nome = nome.to_ascii_lowercase();
+    nome.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).any(|t| {
+        let digitos = |resto: &str| !resto.is_empty() && resto.chars().all(|c| c.is_ascii_digit());
+        matches!(t, "vc" | "vcredist" | "vcrt" | "msvc" | "redist" | "redists" | "redistributable" | "directx" | "dx"
+            | "dotnet" | "netfx" | "physx" | "xna" | "openal" | "prereq" | "prereqs" | "ue4prereq" | "ue5prereq")
+            || t.starts_with("vcredist") || t.starts_with("directx") || t.starts_with("dotnet") || t.starts_with("physx")
+            || t.strip_prefix("dx").is_some_and(digitos) || t.strip_prefix("net").is_some_and(digitos)
+            || t.strip_prefix("vc").is_some_and(digitos)
+    })
+}
+
+/// Os componentes sem os extras de sistema; `None` se não sobra nada ou se nada sai.
+pub fn sem_extras_de_sistema(todos: &[String]) -> Option<Vec<String>> {
+    let manter: Vec<String> = todos.iter().filter(|c| !extra_de_sistema(c)).cloned().collect();
+    (!manter.is_empty() && manter.len() < todos.len()).then_some(manter)
 }
 
 /// O processo do instalador. `ShellExecuteEx`, e não `CreateProcess`: repack
@@ -1053,6 +1234,60 @@ pub fn recusa_apagar(baixado: &Path, raiz: &Path, instalado: Option<&Path>) -> O
 mod tests {
     use super::*;
 
+    fn pasta_de_teste(nome: &str) -> PathBuf {
+        let pasta = std::env::temp_dir().join(format!("vitrine-teste-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pasta);
+        std::fs::create_dir_all(&pasta).unwrap();
+        pasta
+    }
+
+    #[test]
+    fn fitgirl_vai_pelo_caminho_direto_e_deixa_os_bonus() {
+        let pasta = pasta_de_teste("fitgirl");
+        let arc = |nome: &str| std::fs::write(pasta.join(nome), b"ArC\x01resto").unwrap();
+        std::fs::write(pasta.join("setup.exe"), b"MZ").unwrap();
+        for nome in ["fg-10.bin", "fg-02.bin", "fg-01.bin", "fg-selective-english.bin", "fg-optional-bonus.bin"] { arc(nome); }
+        let setup = pasta.join("setup.exe");
+        let nomes: Vec<String> = arquivos_fitgirl(&setup).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(nomes, ["fg-01.bin", "fg-02.bin", "fg-10.bin", "fg-selective-english.bin"], "ordem natural, escolhidos depois, bônus fora");
+        assert!(e_fitgirl(&setup) && e_direto(&setup) && !e_dodi(&setup));
+        let opcionais: Vec<String> = opcionais_diretos(&setup).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(opcionais, ["fg-optional-bonus.bin"]);
+        // Uma parte que não é FreeArc: o caminho direto não sabe, vale o setup.
+        std::fs::write(pasta.join("fg-03.bin"), b"Rar!").unwrap();
+        assert!(!e_fitgirl(&setup));
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn constantes_do_inno_nos_ini_viram_a_pasta_de_trabalho() {
+        let pasta = pasta_de_teste("cls-ini");
+        std::fs::write(pasta.join("CLS.ini"), concat!("[Srep]\n", "TempPath={app}\n", "[x]\n", "ldmfTempPath={tmp}\n")).unwrap();
+        std::fs::write(pasta.join("arc.ini"), "sem constante").unwrap();
+        let trabalho = Path::new(r"C:\T\w");
+        expandir_constantes(&pasta, trabalho);
+        let texto = std::fs::read_to_string(pasta.join("CLS.ini")).unwrap_or_default();
+        assert!(texto.contains(r"TempPath=C:\T\w") && texto.contains(r"ldmfTempPath=C:\T\w") && !texto.contains("{app}"));
+        assert_eq!(std::fs::read_to_string(pasta.join("arc.ini")).unwrap(), "sem constante");
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn download_que_o_silencio_pulou_e_os_componentes_de_sistema() {
+        // O log real do 9 Monkeys of Shaolin (FitGirl), trecho do aborto.
+        let log = concat!(
+            "2026-11-07 04:14:48.284   Defaulting to Abort for suppressed message box (Abort/Retry/Ignore):\n",
+            "                          The source file \"C:\\Users\\admin\\AppData\\Local\\Temp\\is-GGIB8.tmp\\vc_redist.x86.exe\" does not exist.\n",
+            "2026-11-07 04:14:48.284   User canceled the installation process.\n");
+        assert!(faltou_arquivo_temporario(log));
+        assert!(!faltou_arquivo_temporario("Installation process succeeded"));
+        let todos = componentes_do_inf("[Setup]\nLang=en\nComponents=text,directx,vc_2019_x86,vc_2019_x64,dotnet471\n").unwrap();
+        assert_eq!(sem_extras_de_sistema(&todos).unwrap(), ["text"]);
+        for nome in ["vcredist2015", "dx9", "net48", "physx", "ue4prereq", "redist\\vc"] { assert!(extra_de_sistema(nome), "{nome}"); }
+        for nome in ["text", "english", "bonus", "hd_textures", "dlc_voices", "vcomic"] { assert!(!extra_de_sistema(nome), "{nome}"); }
+        assert!(sem_extras_de_sistema(&["text".to_string()]).is_none(), "nada a tirar: sem segunda tentativa");
+    }
+
     /// O Dragon Ball FighterZ da FitGirl, na forma: o jogo três pastas abaixo, o
     /// instalador do anti-cheat uma abaixo e um crack alternativo em `NoDVD`.
     #[test]
@@ -1098,11 +1333,11 @@ mod tests {
     #[ignore = "VITRINE_DODI_SETUP aponta para o Setup.exe de um repack da DODI"]
     fn dodi_real_pelo_caminho_direto() {
         let setup = PathBuf::from(std::env::var("VITRINE_DODI_SETUP").unwrap());
-        assert!(dodi_direto_disponivel(), "innoextract e unarc_host em media/");
+        assert!(direto_disponivel(), "innoextract e unarc_host em media/");
         let destino = std::env::temp_dir().join(format!("vitrine-dodi-real-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&destino);
         let progresso = Arc::new(Progresso::default());
-        let r = instalar_dodi(&setup, &destino, false, &progresso);
+        let r = instalar_direto(&setup, &destino, false, &progresso);
         let exe = executavel(&destino);
         println!("{r:?} | exe {exe:?} | {} de {} bytes | {} arquivos", progresso.lido.load(Ordering::Relaxed), progresso.total.load(Ordering::Relaxed), progresso.arquivos.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(&destino);
@@ -1151,7 +1386,7 @@ mod tests {
             })
         };
         let progresso = Arc::new(Progresso::default());
-        let r = instalar_dodi(&setup, &destino, true, &progresso);
+        let r = instalar_direto(&setup, &destino, true, &progresso);
         fim.store(true, Ordering::Relaxed);
         let _ = vigia.join();
         println!(
@@ -1164,7 +1399,7 @@ mod tests {
         );
         assert!(r.ok, "{}", r.motivo);
         assert!(executavel(&destino).is_some());
-        assert!(arquivos_dodi(&setup).is_empty(), "os data*.doi saem");
+        assert!(arquivos_diretos(&setup).is_empty(), "as partes do repack saem");
     }
 
     /// O log de verdade do Hollow Knight da FitGirl, no trecho que importa.

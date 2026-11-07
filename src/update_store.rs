@@ -13,8 +13,23 @@ pub type Result<T> = std::result::Result<T, String>;
 pub const PROTOCOL: u32 = 1;
 pub const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 pub const MAX_PAYLOAD: u64 = 1024 * 1024 * 1024;
-/// User-writable slots must never inherit an elevated supervisor token.
+/// User-writable slots must never inherit an elevated supervisor token. Elevated
+/// (the Vitrine always opens elevated, see `elevacao.rs`), slots live under the
+/// install folder in Program Files, which only an administrator can change.
 pub fn can_run_slots() -> bool {
+    !elevated() || protected(&root())
+}
+
+/// `path` is inside Program Files (64-bit), where only an administrator writes.
+fn protected(path: &Path) -> bool {
+    let base = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"))
+        .map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_else(|| "c:\\program files".into());
+    let base = base.trim_end_matches('\\');
+    let target = path.to_string_lossy().to_lowercase();
+    target.len() > base.len() && target.starts_with(base) && target.as_bytes()[base.len()] == b'\\'
+}
+
+pub fn elevated() -> bool {
     use windows::Win32::{Foundation::*, Security::*, System::Threading::*};
     unsafe {
         let mut token = HANDLE::default();
@@ -32,7 +47,7 @@ pub fn can_run_slots() -> bool {
         )
         .is_ok();
         let _ = CloseHandle(token);
-        valid && elevation.TokenIsElevated == 0
+        valid && elevation.TokenIsElevated != 0
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,7 +71,14 @@ pub struct State {
     pub attempted: bool,
     pub note: String,
 }
+/// Where slots live: the install folder when elevated (protected), the user's
+/// folder otherwise. Both the supervisor and the dashboard compute the same one.
 pub fn root() -> PathBuf {
+    if elevated() { installed_root().join("updates") } else { user_root() }
+}
+
+/// The user's own Vitrine folder for updates (and per-user secrets).
+pub fn user_root() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -236,6 +258,9 @@ pub fn file_name(s: &str) -> bool {
         "vitrine.exe"
             | "steam_achievements.exe"
             | "ui_bridge.exe"
+            | "torrent_host.exe"
+            | "vitrine_sensor.exe"
+            | "vitrine_toast.exe"
             | "dstorage.dll"
             | "dstoragecore.dll"
             | "BUILD.json"
@@ -702,4 +727,23 @@ mod tests {
         println!("verified_release_package={} files={} minimum_supervisor={} activated=false",manifest.version,manifest.files.len(),manifest.minimum_supervisor);
     }
 
+}
+
+#[cfg(test)]
+mod pacote_tests {
+    /// Todo executável que o instalador empacota cabe num pacote de atualização. O
+    /// `torrent_host.exe` ia no pacote e a lista o recusava: a atualização pelo menu
+    /// falharia inteira com "manifesto inválido".
+    #[test]
+    fn todo_executavel_do_instalador_cabe_no_pacote() {
+        let script = include_str!("../scripts/build-installer.py");
+        let inicio = script.find("for name in ['vitrine.exe'").expect("lista de executáveis no build-installer.py");
+        let lista = &script[inicio..inicio + script[inicio..].find(']').unwrap()];
+        let nomes: Vec<&str> = lista.split('\'').skip(1).step_by(2).collect();
+        assert!(nomes.len() >= 8, "{nomes:?}");
+        for nome in nomes {
+            if nome == "vitrine_shell.exe" { continue; } // o supervisor nunca vai no pacote
+            assert!(super::file_name(nome), "{nome} não cabe num pacote de atualização");
+        }
+    }
 }

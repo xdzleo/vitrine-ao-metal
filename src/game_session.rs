@@ -59,7 +59,7 @@ impl Service {
             let mut meter=Meter::default();
             loop {
                 let command = if active.is_some() {
-                    let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.opened.elapsed()).min(Duration::from_millis(500)));
+                    let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.waiting.elapsed()).min(Duration::from_millis(500)));
                     match commands.recv_timeout(delay) {
                         Ok(c) => Some(c), Err(mpsc::RecvTimeoutError::Timeout) => None,
                         Err(_) => break,
@@ -120,11 +120,24 @@ impl Service {
                     for p in &mut s.processes {
                         if p.exit_watch.is_none() && p.alive() {p.exit_watch=crate::process_exit::Watch::new(p.handle,exit_tx.clone());}
                     }
-                    if !s.started {
+                    /* LAUNCHER EM QUALQUER MOMENTO, não só antes do jogo: um jogo que
+                     * abre um launcher, depois o jogo, depois outro launcher (ou volta
+                     * a ele ao sair) tem cada um apresentado pelo controle, com LB+RB.
+                     * Só enquanto nenhuma janela de jogo está à vista. */
+                    if !s.started || !s.playing() {
                         if let Some(target)=s.launcher(){
+                            /* O PRAZO PAUSA COM UM LAUNCHER À VISTA. Ele é de quanto
+                             * esperar o jogo aparecer; um launcher aberto está
+                             * esperando a pessoa (configurações, leia-me), não
+                             * travado. Fechá-lo aos 90 s jogava fora o que ela
+                             * estava fazendo. Some o launcher (Play), o prazo
+                             * recomeça inteiro para o jogo abrir. */
+                            if !s.started { s.waiting=Instant::now(); }
                             if last_launcher.as_ref().is_none_or(|last|!last.same_window(&target)||last.class!=target.class){last_launcher=Some(target.clone());let _=events.send(Event::Launcher(target));}
                         }else{last_launcher=None;}
-                        let remaining=s.deadline().as_secs().saturating_sub(s.opened.elapsed().as_secs()) as u8;
+                    } else { last_launcher=None; }
+                    if !s.started {
+                        let remaining=s.deadline().as_secs().saturating_sub(s.waiting.elapsed().as_secs()) as u8;
                         if waiting_second!=Some(remaining){waiting_second=Some(remaining);let _=events.send(Event::Preparing(s.game.name.clone(),remaining));}
                     }
                     if s.playing() && !s.started {
@@ -136,7 +149,10 @@ impl Service {
                         checkpoint=Instant::now();let _=events.send(Event::Started(s.game.clone()));
                         s.resume(next_focus(),&events);
                     }
-                    if s.started && !s.playing() && (s.game_processes_ended() || s.last_alive.elapsed() > Duration::from_secs(3)) {
+                    /* A janela do jogo sumiu mas um launcher da sessão está aberto (o
+                     * jogo voltou para ele, ou abriu outro): a sessão continua, e o
+                     * launcher está na tela pelo controle. Fechado ele, a sessão acaba. */
+                    if s.started && !s.playing() && last_launcher.is_none() && (s.game_processes_ended() || s.last_alive.elapsed() > Duration::from_secs(3)) {
                         // Restore the shell before journal I/O; disk latency must
                         // never delay recovery after a crashed game.
                         let _ = events.send(Event::Ended);
@@ -155,7 +171,7 @@ impl Service {
                             Some(code) => { let _=events.send(Event::Error(fechou_ao_abrir(&nome, code))); }
                             None => { let _=events.send(Event::Ended); }
                         }
-                    } else if !s.started && s.opened.elapsed()>=s.deadline() {
+                    } else if !s.started && s.waiting.elapsed()>=s.deadline() {
                         // Re-check immediately before closing only the processes
                         // owned by this attempt. Shared Steam/EA clients are not
                         // part of the game's tracked installation/process tree.
@@ -243,7 +259,9 @@ impl Process {
 fn launch_deadline(steam_id: u32) -> Duration {
     Duration::from_secs(if steam_id != 0 { 90 } else { 15 })
 }
-struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, started:bool, counted:Instant }
+/// `waiting` é de onde o prazo de abertura conta: recomeça enquanto um launcher
+/// visível espera a pessoa (Batman: Arkham, configurações antes do Play).
+struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, waiting:Instant, started:bool, counted:Instant }
 impl Session {
     fn deadline(&self) -> Duration { launch_deadline(self.game.steam_id) }
     fn launcher(&self)->Option<crate::bridge_model::Target>{
@@ -296,7 +314,7 @@ impl Session {
         if !processes.iter().any(is_game_process){return None;}
         let root=if saved.steam_id!=0{crate::installed::steam_games().into_iter().find(|g|g.app_id==saved.steam_id).map(|g|g.install_dir)}else{None};
         Some(Self{game:Game{target:saved.target.clone(),name:saved.name.clone(),steam_id:saved.steam_id,xbox_id:saved.xbox_id,..Default::default()},
-            root,processes,last_alive:Instant::now(),opened:Instant::now(),started:true,counted:Instant::now()})
+            root,processes,last_alive:Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:true,counted:Instant::now()})
     }
     fn launch(game: Game) -> Result<Self, String> {
         let root = if game.steam_id != 0 {
@@ -306,7 +324,7 @@ impl Session {
             None // Local targets are tracked by returned handle, never by a broad folder.
         };
         let handle = if game.target.starts_with(crate::emulators::PREFIX){crate::emulators::start(&game.target)?}else{crate::launch::start_tracked(&game.target).ok_or("Nao consegui abrir esse jogo")?};
-        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),started:false,counted:Instant::now() };
+        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:false,counted:Instant::now() };
         // Steam's returned process is the client or a temporary launcher, never the game.
         if !handle.is_invalid() {
             if session.game.steam_id == 0 {
@@ -463,7 +481,11 @@ unsafe fn game_window(p:&Process,hwnd:HWND)->bool {
     // Mesma classe para launcher e jogo (Shadow of the Tomb Raider): o título decide.
     let mut title=[0u16;256];let t=GetWindowTextW(hwnd,&mut title).max(0) as usize;
     let title=String::from_utf16_lossy(&title[..t]);
-    class!="#32770" && launcher_profile(p).is_none_or(|profile|!profile.matches_class(&class)||profile.is_game_title(&title))
+    let profile=launcher_profile(p);
+    // Com perfil, o perfil decide. Sem perfil, a forma da janela decide: um
+    // launcher de qualquer jogo (WinForms, MFC, diálogo…) não é a tela do jogo.
+    class!="#32770" && profile.is_none_or(|profile|!profile.matches_class(&class)||profile.is_game_title(&title))
+        && (profile.is_some() || !p.path().is_some_and(|exe|crate::launcher_detect::looks_like_launcher(hwnd,&exe.to_string_lossy())))
 }
 fn is_game_process(p:&Process)->bool {
     if !p.alive()||p.path().is_none(){return false;}
@@ -512,6 +534,31 @@ pub unsafe fn foreground_at(hwnd:HWND,ticket:u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Com o Batman: Arkham Asylum GOTY instalado pela Steam: o BmLauncher
+    /// aberto é launcher (a sessão não começa) e a janela dele é encontrada.
+    /// `cargo test -- --ignored launcher_do_batman`.
+    #[test]
+    #[ignore]
+    fn launcher_do_batman_nao_conta_como_jogo() {
+        let dir = PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Batman Arkham Asylum GOTY\Binaries");
+        let mut child = std::process::Command::new(dir.join("BmLauncher.exe")).current_dir(&dir).spawn().expect("BmLauncher");
+        let process = Process::open(child.id()).expect("abrir o processo");
+        let session = Session { game: Game { name: "Batman".into(), steam_id: 35140, ..Default::default() }, root: Some(dir.parent().unwrap().to_path_buf()),
+            processes: vec![process], last_alive: Instant::now(), opened: Instant::now(), waiting: Instant::now(), started: false, counted: Instant::now() };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut found = None;
+        while found.is_none() && Instant::now() < deadline { found = session.launcher(); std::thread::sleep(Duration::from_millis(200)); }
+        let playing = session.playing();
+        let window = session.window();
+        // Sem perfil nenhum: só a forma da janela tem de bastar.
+        let generic = found.as_ref().map(|t| unsafe { crate::launcher_detect::looks_like_launcher(crate::bridge_win::hwnd(t), &t.exe) });
+        let _ = child.kill();
+        assert_eq!(generic, Some(true), "o detector genérico tem de reconhecer o launcher sem o perfil");
+        let target = found.expect("a janela do launcher não foi encontrada");
+        eprintln!("launcher: {:?} classe={}", target.title, target.class);
+        assert!(!playing, "o BmLauncher não pode contar como o jogo");
+        assert!(window.is_none(), "nenhuma janela do launcher é janela de jogo");
+    }
     #[test]
     fn process_exit_wakes_actor_without_polling_or_touching_foreground(){
         use std::os::windows::process::CommandExt;
@@ -557,27 +604,29 @@ mod tests {
 
 }
 
-#[derive(Clone,Debug,Default)]pub struct Metrics{pub cpu:String,pub memory:String,pub processes:String}
+#[derive(Clone,Debug,Default)]pub struct Metrics{pub cpu:String,pub memory:String,pub processes:String,
+    /// Os processos do jogo, para o EasyFPS achar o FPS certo.
+    pub pids:Vec<u32>}
 #[derive(Default)]struct Meter{last:Option<Instant>,times:std::collections::HashMap<(u32,u64),u64>}
 impl Meter{
     fn sample(&mut self,session:Option<&Session>)->Metrics{
         use windows::Win32::System::ProcessStatus::*;
         let mut ticks=0u64;let mut bytes=0usize;let mut count=0;
         let now=Instant::now();let elapsed=self.last.replace(now).map(|t|now.duration_since(t).as_secs_f64());
-        let mut current=std::collections::HashMap::new();
+        let mut current=std::collections::HashMap::new();let mut pids=Vec::new();
         if let Some(session)=session{for p in &session.processes{if !is_game_process(p){continue;}
             let (mut c,mut e,mut k,mut u)=(FILETIME::default(),FILETIME::default(),FILETIME::default(),FILETIME::default());
             unsafe{if GetProcessTimes(p.handle,&mut c,&mut e,&mut k,&mut u).is_err(){continue;}}
             let value=|v:FILETIME|((v.dwHighDateTime as u64)<<32)|v.dwLowDateTime as u64;
             let key=(p.pid,value(c));let total=value(k).saturating_add(value(u));
             if let Some(old)=self.times.get(&key){ticks=ticks.saturating_add(total.saturating_sub(*old));}
-            current.insert(key,total);count+=1;
+            current.insert(key,total);count+=1;pids.push(p.pid);
             let mut memory=PROCESS_MEMORY_COUNTERS{cb:std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,..Default::default()};
             unsafe{if K32GetProcessMemoryInfo(p.handle,&mut memory,std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32).as_bool(){bytes=bytes.saturating_add(memory.WorkingSetSize);}}
         }}
         self.times=current;
         let cores=std::thread::available_parallelism().map_or(1,|v|v.get()) as f64;
         Metrics{cpu:elapsed.filter(|e|*e>0.).map(|e|format!("{:.1}%",(ticks as f64/10_000_000./e/cores*100.).clamp(0.,100.))).unwrap_or("Medindo…".into()),
-            memory:format!("{:.0} MB",bytes as f64/1048576.),processes:if count==1{"1 processo do jogo".into()}else{format!("{count} processos do jogo")}}
+            memory:format!("{:.0} MB",bytes as f64/1048576.),processes:if count==1{"1 processo do jogo".into()}else{format!("{count} processos do jogo")},pids}
     }
 }

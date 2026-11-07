@@ -76,6 +76,16 @@
     ]
   },
   {
+    "name": "Batman: Arkham (BmLauncher)",
+    "executables": [
+      "BmLauncher.exe"
+    ],
+    "preferred_names": [
+      "Play",
+      "Jogar"
+    ]
+  },
+  {
     "name": "Relatório de falha",
     "executables": [
       "CrashReportClient.exe",

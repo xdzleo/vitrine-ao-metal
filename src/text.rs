@@ -338,20 +338,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
             shelf = shelf.max(cell_h);
         }
 
-        let mut latin = Box::new([fallback; 256]);
-        for (code, slot) in latin.iter_mut().enumerate() {
-            if let Some(glyph) = char::from_u32(code as u32).and_then(|c| glyphs.get(&c)) {
-                *slot = *glyph;
-            }
-        }
-        fonts.push(Font {
-            px: key.px,
-            line_height: metrics.tmHeight as f32,
-            ascent: metrics.tmAscent as f32,
-            glyphs,
-            fallback,
-            latin,
-        });
+        fonts.push(Font::from_parts(key.px, metrics.tmHeight as f32, metrics.tmAscent as f32, glyphs, fallback));
 
         SelectObject(HDC(dc.0), previous_font);
         let _ = DeleteObject(HGDIOBJ(font.0));
@@ -415,4 +402,252 @@ unsafe fn pick_family(dc: HDC, families: &[&str]) -> Vec<u16> {
     // Nenhuma das preferidas existe: o GDI escolhe, e o nome vazio faz isso.
     let _ = PCWSTR::null();
     vec![0]
+}
+
+/* ======================= cache do atlas no disco =======================
+ *
+ * Rasterizar as vinte variantes custa quase trezentos milissegundos de GDI, e
+ * o resultado é sempre o mesmo para as mesmas entradas. Guardar o atlas pronto
+ * e relê-lo custa poucos milissegundos — e a releitura roda em paralelo com o
+ * driver, então sai da abertura por inteiro.
+ *
+ * SEM TROCA DE QUALIDADE: o atlas lido é idêntico byte a byte ao rasterizado
+ * (há teste para isso). A cópia só vale se a IMPRESSÃO DIGITAL bater, e ela
+ * cobre tudo o que pode mudar um pixel ou uma medida: as variantes pedidas, o
+ * conjunto de caracteres, o executável (o código que rasteriza), a tabela
+ * `head` de cada fonte que o GDI de fato escolheu (versão e checksum do
+ * arquivo), as pastas de fontes do sistema e do usuário (instalar ou remover
+ * uma fonte muda a substituição) e a suavização do sistema. Qualquer diferença
+ * e o atlas é rasterizado de novo e regravado. */
+
+const CACHE_MAGIC: &[u8; 8] = b"VTATLAS2";
+
+/// O atlas do cache se a impressão digital bater; senão rasteriza e grava.
+pub fn load_or_build(families: &[&str], keys: &[FontKey], path: Option<&std::path::Path>) -> windows::core::Result<Atlas> {
+    let Some(path) = path else { return build(families, keys) };
+    let print = unsafe { fingerprint(families, keys) };
+    crate::boot_mark("[atlas] impressao digital");
+    let bytes = std::fs::read(path).ok();
+    crate::boot_mark("[atlas] arquivo lido");
+    if let Some(atlas) = bytes.and_then(|bytes| decode(&bytes, &print)) {
+        crate::boot_mark("[atlas] decodificado");
+        return Ok(atlas);
+    }
+    let atlas = build(families, keys)?;
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    // Renomear é atômico, escrever não: um arquivo pela metade nunca é lido.
+    let temporary = path.with_extension("parcial");
+    if std::fs::write(&temporary, encode(&atlas, &print)).is_ok() {
+        let _ = std::fs::rename(&temporary, path);
+    }
+    Ok(atlas)
+}
+
+unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(CACHE_MAGIC);
+    h.update(ATLAS_SIDE.to_le_bytes());
+    h.update(PAD.to_le_bytes());
+    for family in families { h.update(family.as_bytes()); h.update([0]); }
+    for ch in charset() { h.update((ch as u32).to_le_bytes()); }
+    h.update([0xff]);
+    for ch in crate::system_icons::GLYPHS { h.update((*ch as u32).to_le_bytes()); }
+    // O executável é o código que rasteriza: outra compilação, outro atlas.
+    if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
+        h.update(meta.len().to_le_bytes());
+        if let Ok(t) = meta.modified() {
+            h.update(t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes());
+        }
+    }
+    // Instalar ou remover fonte muda a data da pasta, e com ela a substituição.
+    let dirs = [
+        std::env::var_os("WINDIR").map(|d| std::path::PathBuf::from(d).join("Fonts")),
+        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Microsoft").join("Windows").join("Fonts")),
+    ];
+    for dir in dirs.into_iter().flatten() {
+        let t = std::fs::metadata(&dir).and_then(|m| m.modified()).ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+        h.update(t.to_le_bytes());
+    }
+    {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        for action in [SPI_GETFONTSMOOTHING, SPI_GETFONTSMOOTHINGTYPE, SPI_GETFONTSMOOTHINGCONTRAST] {
+            let mut value: u32 = 0;
+            let _ = SystemParametersInfoW(action, 0, Some(&mut value as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            h.update(value.to_le_bytes());
+        }
+    }
+    // A fonte que o GDI escolhe para cada variante, pelo nome e pelo arquivo.
+    let screen = GetDC(None);
+    let dc = CreateCompatibleDC(screen);
+    ReleaseDC(None, screen);
+    let family = pick_family(dc, families);
+    let symbols = pick_family(dc, &[crate::system_icons::FONT, "Segoe MDL2 Assets"]);
+    h.update(units_bytes(&family));
+    h.update(units_bytes(&symbols));
+    for key in keys {
+        h.update(key.px.to_le_bytes());
+        h.update(key.weight.gdi().to_le_bytes());
+        h.update(key.family.unwrap_or("").as_bytes());
+        h.update([0]);
+        let override_family = key.family.map(|name| name.encode_utf16().collect::<Vec<_>>());
+        let is_symbol = key.family == Some(crate::system_icons::FONT);
+        let face = if is_symbol { &symbols } else { override_family.as_ref().unwrap_or(&family) };
+        let mut logfont = LOGFONTW { lfHeight: -(key.px as i32), lfWeight: key.weight.gdi(), lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
+        for (i, unit) in face.iter().enumerate().take(31) { logfont.lfFaceName[i] = *unit; }
+        let font = CreateFontIndirectW(&logfont);
+        let previous = SelectObject(dc, HGDIOBJ(font.0));
+        let mut name = [0u16; 64];
+        let length = GetTextFaceW(dc, Some(&mut name)) as usize;
+        h.update(units_bytes(&name[..length.min(64)]));
+        let mut head = [0u8; 54];
+        let got = GetFontData(dc, u32::from_le_bytes(*b"head"), 0, Some(head.as_mut_ptr().cast()), head.len() as u32);
+        h.update(got.to_le_bytes());
+        h.update(head);
+        let mut metrics = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut metrics);
+        h.update(metrics.tmHeight.to_le_bytes());
+        h.update(metrics.tmAscent.to_le_bytes());
+        SelectObject(dc, previous);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+    let _ = DeleteDC(dc);
+    h.finalize().into()
+}
+
+fn units_bytes(units: &[u16]) -> Vec<u8> { units.iter().flat_map(|u| u.to_le_bytes()).collect() }
+
+fn put_glyph(out: &mut Vec<u8>, g: &Glyph) {
+    for v in [g.u0, g.v0, g.u1, g.v1, g.w, g.h, g.left, g.top, g.advance] { out.extend(v.to_bits().to_le_bytes()); }
+}
+
+fn encode(atlas: &Atlas, print: &[u8; 32]) -> Vec<u8> {
+    let side = atlas.side as usize;
+    // Só as linhas que têm tinta: o resto da textura é zero e volta como zero.
+    let used = (0..side).rev()
+        .find(|&row| atlas.coverage[row * side..(row + 1) * side].iter().any(|&v| v != 0))
+        .map_or(0, |r| r + 1);
+    let mut out = Vec::with_capacity(64 + used * side);
+    out.extend(CACHE_MAGIC);
+    out.extend(print);
+    out.extend(atlas.side.to_le_bytes());
+    out.extend((used as u32).to_le_bytes());
+    out.extend((atlas.fonts.len() as u32).to_le_bytes());
+    for font in &atlas.fonts {
+        out.extend(font.px.to_le_bytes());
+        out.extend(font.line_height.to_bits().to_le_bytes());
+        out.extend(font.ascent.to_bits().to_le_bytes());
+        put_glyph(&mut out, &font.fallback);
+        let mut glyphs: Vec<_> = font.glyphs.iter().collect();
+        glyphs.sort_by_key(|(c, _)| **c);
+        out.extend((glyphs.len() as u32).to_le_bytes());
+        for (ch, g) in glyphs { out.extend((*ch as u32).to_le_bytes()); put_glyph(&mut out, g); }
+    }
+    out.extend(&atlas.coverage[..used * side]);
+    out
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n { return None; }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn u32(&mut self) -> Option<u32> { Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?)) }
+    fn f32(&mut self) -> Option<f32> { Some(f32::from_bits(self.u32()?)) }
+    fn glyph(&mut self) -> Option<Glyph> {
+        Some(Glyph { u0: self.f32()?, v0: self.f32()?, u1: self.f32()?, v1: self.f32()?,
+            w: self.f32()?, h: self.f32()?, left: self.f32()?, top: self.f32()?, advance: self.f32()? })
+    }
+}
+
+fn decode(bytes: &[u8], print: &[u8; 32]) -> Option<Atlas> {
+    let mut r = Reader(bytes);
+    if r.take(8)? != CACHE_MAGIC || r.take(32)? != print { return None; }
+    let side = r.u32()?;
+    if side != ATLAS_SIDE { return None; }
+    let used = r.u32()? as usize;
+    if used > side as usize { return None; }
+    let count = r.u32()? as usize;
+    if count > 1024 { return None; }
+    let mut fonts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let px = r.u32()?;
+        let line_height = r.f32()?;
+        let ascent = r.f32()?;
+        let fallback = r.glyph()?;
+        let n = r.u32()? as usize;
+        if n > 65536 { return None; }
+        let mut glyphs = HashMap::with_capacity(n);
+        for _ in 0..n {
+            let ch = char::from_u32(r.u32()?)?;
+            glyphs.insert(ch, r.glyph()?);
+        }
+        fonts.push(Font::from_parts(px, line_height, ascent, glyphs, fallback));
+    }
+    let side_us = side as usize;
+    let rows = r.take(used * side_us)?;
+    if !r.0.is_empty() { return None; }
+    let mut coverage = vec![0u8; side_us * side_us];
+    coverage[..rows.len()].copy_from_slice(rows);
+    Some(Atlas { side, coverage, fonts })
+}
+
+impl Font {
+    fn from_parts(px: u32, line_height: f32, ascent: f32, glyphs: HashMap<char, Glyph>, fallback: Glyph) -> Font {
+        let mut latin = Box::new([fallback; 256]);
+        for (code, slot) in latin.iter_mut().enumerate() {
+            if let Some(glyph) = char::from_u32(code as u32).and_then(|c| glyphs.get(&c)) {
+                *slot = *glyph;
+            }
+        }
+        Font { px, line_height, ascent, glyphs, fallback, latin }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn same_glyph(a: &Glyph, b: &Glyph) -> bool {
+        let x = [a.u0, a.v0, a.u1, a.v1, a.w, a.h, a.left, a.top, a.advance];
+        let y = [b.u0, b.v0, b.u1, b.v1, b.w, b.h, b.left, b.top, b.advance];
+        x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+    }
+
+    #[test]
+    fn cached_atlas_is_identical_to_rasterized() {
+        let families = ["Segoe UI", "Arial"];
+        let keys = [
+            FontKey::new(20, Weight::Normal),
+            FontKey::new(42, Weight::Bold),
+            FontKey { px: 32, weight: Weight::Normal, family: Some(crate::system_icons::FONT) },
+        ];
+        let built = build(&families, &keys).unwrap();
+        let print = unsafe { fingerprint(&families, &keys) };
+        let bytes = encode(&built, &print);
+        let back = decode(&bytes, &print).expect("cache válido não leu");
+        assert!(back.coverage == built.coverage, "cobertura diferente");
+        assert_eq!(back.fonts.len(), built.fonts.len());
+        for (a, b) in back.fonts.iter().zip(&built.fonts) {
+            assert_eq!((a.px, a.line_height.to_bits(), a.ascent.to_bits()), (b.px, b.line_height.to_bits(), b.ascent.to_bits()));
+            assert!(same_glyph(&a.fallback, &b.fallback));
+            assert_eq!(a.glyphs.len(), b.glyphs.len());
+            for (ch, g) in &b.glyphs { assert!(same_glyph(&a.glyphs[ch], g), "glifo {ch:?}"); }
+            for i in 0..256 { assert!(same_glyph(&a.latin[i], &b.latin[i])); }
+        }
+        // Outra impressão digital, ou arquivo truncado: nunca é aceito.
+        let mut other = print;
+        other[0] ^= 1;
+        assert!(decode(&bytes, &other).is_none());
+        assert!(decode(&bytes[..bytes.len() - 1], &print).is_none());
+        // A rasterização é determinística, que é o que torna o cache válido.
+        let again = build(&families, &keys).unwrap();
+        assert!(again.coverage == built.coverage, "rasterização não determinística");
+        assert_eq!(unsafe { fingerprint(&families, &keys) }, print);
+    }
 }

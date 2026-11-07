@@ -2368,11 +2368,20 @@ fn aquecer(
         let mut falhas = 0u32;
         let mut tags: std::collections::HashMap<u64, String> = Default::default();
         let mut no_lote: std::collections::HashSet<u32> = Default::default();
+        /* QUANTOS TÍTULOS O CATÁLOGO TINHA NA ÚLTIMA CONFERÊNCIA DO LOTE. Conferir é
+         * copiar o catálogo e perguntar ao disco por milhares de arquivos: só vale de
+         * novo quando entrou jogo (fonte nova). Antes, isso rodava a cada volta. */
+        let mut conferido = usize::MAX;
         loop {
             /* PRIMEIRO, TODO JOGO DO CATÁLOGO GANHA FICHA, EM LOTE: 150 por pedido, o
              * catálogo inteiro em menos de um minuto. Jogo novo (de uma fonte nova) entra
              * no próximo lote. A busca de um em um, abaixo, só completa. */
-            let titulos = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.clone();
+            let total = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.len();
+            let titulos = if total != conferido {
+                shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.clone()
+            } else {
+                Default::default()
+            };
             let faltam: Vec<u32> = titulos
                 .iter()
                 .map(|e| e.appid)
@@ -2402,6 +2411,7 @@ fn aquecer(
                 }
                 continue;
             }
+            conferido = total;
             // A tela manda: o que está nela passa na frente.
             for lista in perto.try_iter() {
                 for id in lista.into_iter().rev() {
@@ -2411,7 +2421,10 @@ fn aquecer(
             fila.truncate(20_000);
             if fila.is_empty() {
                 let titulos = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.clone();
-                fila.extend(titulos.iter().map(|e| e.appid).filter(|id| *id > 0 && !feitos.contains(id)).map(|id| (id, false)));
+                /* SEM OS QUE A LOJA NÃO TEM: eles nunca viram "feitos" pelo caminho normal,
+                 * e voltar com eles para a fila era girar sem pausa (um núcleo inteiro, o
+                 * tempo todo, enquanto a Vitrine estava aberta). */
+                fila.extend(titulos.iter().map(|e| e.appid).filter(|id| *id > 0 && !feitos.contains(id) && !sem_ficha.contains(id)).map(|id| (id, false)));
                 if fila.is_empty() {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     continue;
@@ -2419,6 +2432,7 @@ fn aquecer(
             }
             let Some((id, urgente)) = fila.pop_front() else { continue };
             if sem_ficha.contains(&id) || (!urgente && feitos.contains(&id)) {
+                feitos.insert(id);
                 continue;
             }
             let arquivo = pasta.join(format!("{id}.json"));

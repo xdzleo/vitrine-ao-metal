@@ -480,6 +480,10 @@ impl Codec {
 #[repr(transparent)]
 pub struct BatchEntry(Request);
 
+/// Livre de thread: as interfaces do DirectStorage aceitam chamadas de
+/// qualquer thread, e ele é criado ao lado da thread principal na abertura.
+unsafe impl Send for DirectStorage {}
+
 pub struct DirectStorage {
     factory: Com,
     queue: Com,

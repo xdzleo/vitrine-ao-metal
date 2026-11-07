@@ -11,7 +11,8 @@ use crate::{
     system_icons as icon,
     text::{Atlas, Font},
     theme::{alpha, Color, Theme},
-    xbox_social::{Pessoa, ABAS},
+    discord::Estado,
+    xbox_social::{Pessoa, ABAS, ABA_DISCORD},
 };
 
 /// Chama `cada` com cada linha de `texto` que cabe em `max`, sem alocar.
@@ -105,10 +106,24 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     /* ---------------- título e abas ---------------- */
     let at = list.mark();
     let ty = 136.0 * s;
-    list.tracked_text(micro, f.x + 8.0 * s, ty, "XBOX", mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
-    list.text(title, f.x + 8.0 * s, ty + 30.0 * s, "Amigos", glass::TEXT);
+    let d = &t.discord;
+    let no_discord = t.aba == ABA_DISCORD;
+    list.tracked_text(micro, f.x + 8.0 * s, ty, if no_discord { "DISCORD" } else { "XBOX" }, mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
+    list.text(title, f.x + 8.0 * s, ty + 30.0 * s, if no_discord && !d.titulo.is_empty() { d.titulo.as_str() } else if no_discord { "Discord" } else { "Amigos" }, glass::TEXT);
     let em_linha = r.amigos.iter().filter(|p| p.online).count();
-    let linha_sub = if !r.aviso.is_empty() {
+    let aviso_atual = if no_discord { &d.aviso } else { &r.aviso };
+    let linha_sub = if no_discord {
+        if !d.aviso.is_empty() {
+            d.aviso.clone()
+        } else {
+            match &d.estado {
+                Estado::Pronto if d.no_servidor => format!("{} canais", d.lista.len().saturating_sub(1)),
+                Estado::Pronto => format!("Conectado como {}", d.eu),
+                Estado::Conectando => "Conectando ao Discord...".into(),
+                _ => "Entre com o app do Discord no celular".into(),
+            }
+        }
+    } else if !r.aviso.is_empty() {
         r.aviso.clone()
     } else if r.carregando && r.amigos.is_empty() {
         "Carregando seus amigos do Xbox...".to_string()
@@ -116,11 +131,11 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         format!("{em_linha} online · {} amigos", r.amigos.len())
     };
     text(list, micro, f.x + 8.0 * s, ty + 30.0 * s + title.line_height + 2.0 * s, &linha_sub, 700.0 * s,
-        if r.aviso.is_empty() { glass::SOFT } else { theme.yellow });
+        if aviso_atual.is_empty() { glass::SOFT } else { theme.yellow });
 
     let tab_h = 64.0 * s;
     let tab_y = 158.0 * s;
-    let larguras: [f32; 3] = std::array::from_fn(|i| body.measure(ABAS[i]) + 64.0 * s);
+    let larguras: [f32; ABAS.len()] = std::array::from_fn(|i| body.measure(ABAS[i]) + 64.0 * s);
     let total: f32 = larguras.iter().sum::<f32>() + 12.0 * s;
     let tx0 = f.x + f.w - total - 130.0 * s;
     glass::panel(list, tx0, tab_y, total, tab_h, tab_h * 0.5, s);
@@ -130,7 +145,11 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         if i == t.aba {
             glass::lens(list, tx, tab_y + 6.0 * s, w, tab_h - 12.0 * s, (tab_h - 12.0 * s) * 0.5, 1.0, accent, s);
         }
-        let n = match i { 1 => r.pedidos.len() + r.convites.len(), _ => 0 };
+        let n = match i {
+            1 => r.pedidos.len() + r.convites.len(),
+            ABA_DISCORD => d.lista.iter().filter(|p| p.nao_lida).count(),
+            _ => 0,
+        };
         list.text(body, tx + 32.0 * s, tab_y + (tab_h - body.line_height) * 0.5, nome,
             if i == t.aba { glass::TEXT } else { glass::SOFT });
         if n > 0 {
@@ -162,6 +181,13 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             0 if r.carregando => "Carregando...",
             0 => "Nenhum amigo na conta ainda.",
             1 => "Nenhum pedido ou convite agora.",
+            ABA_DISCORD => match d.estado {
+                Estado::Pronto => "Nenhuma conversa ou servidor ainda.",
+                Estado::Conectando => "Conectando...",
+                Estado::Qr | Estado::Confirme(_) => "Esperando o celular...",
+                Estado::Gerando => "Gerando o código...",
+                _ => "Aperte A para entrar com o QR code.",
+            },
             _ if r.buscando => "Buscando...",
             _ => "Aperte Y e digite um gamertag.",
         };
@@ -232,6 +258,10 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     }
     let selecionada = t.selecionada();
     match (t.aba, selecionada) {
+        (ABA_DISCORD, _) if d.estado != Estado::Pronto => entrar_discord(list, atlas, fonts, ui, px, y0, pw, ph, s),
+        (ABA_DISCORD, Some(p)) if p.xuid.starts_with("dm:") || p.xuid.starts_with("c:") => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
+        (ABA_DISCORD, Some(p)) if p.xuid.starts_with("g:") => cartao(list, atlas, fonts, ui, p, "servidor do Discord", "[A] Abrir os canais", px, y0, pw, ph, s, accent),
+        (ABA_DISCORD, Some(p)) => cartao(list, atlas, fonts, ui, p, "volta para as suas conversas e servidores", "[A] Voltar", px, y0, pw, ph, s, accent),
         (0, Some(p)) => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
         (1, Some(p)) => cartao(list, atlas, fonts, ui, p, "quer ser seu amigo no Xbox", "[A] Aceitar   [X] Recusar", px, y0, pw, ph, s, accent),
         (1, None) if t.sel >= linhas.len() && !r.convites.is_empty() => {
@@ -246,6 +276,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         _ => {
             let dica = match t.aba {
                 0 => "Escolha um amigo para conversar.",
+                ABA_DISCORD => "Escolha uma conversa, um grupo ou um servidor.",
                 1 => "Pedidos de amizade e convites para jogar aparecem aqui.",
                 _ => "Aperte Y para buscar alguém pelo gamertag.",
             };
@@ -256,7 +287,12 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
     let dicas = match (t.aba, t.no_chat) {
-        (0, true) => "[A] Escrever   [DPAD] Rolar   [B] Voltar à lista",
+        (0, true) | (ABA_DISCORD, true) => "[A] Escrever   [DPAD] Rolar   [B] Voltar à lista",
+        (ABA_DISCORD, false) if !t.recusar_armado.is_empty() => "[X] Aperte de novo para sair da conta do Discord   [B] Cancelar",
+        (ABA_DISCORD, false) if d.estado == Estado::Desconectado => "[A] Entrar com QR code   [LB] [RB] Abas   [B] Voltar",
+        (ABA_DISCORD, false) if d.estado != Estado::Pronto => "[LB] [RB] Abas   [B] Voltar",
+        (ABA_DISCORD, false) if d.no_servidor => "[A] Abrir   [B] Voltar às conversas   [LB] [RB] Abas",
+        (ABA_DISCORD, false) => "[A] Abrir   [X] Sair da conta   [LB] [RB] Abas   [B] Voltar",
         (0, false) => "[A] Conversar   [Y] Adicionar amigo   [LB] [RB] Abas   [B] Voltar",
         (1, _) if !t.recusar_armado.is_empty() => "[X] Aperte de novo para recusar   [B] Voltar",
         (1, _) => "[A] Aceitar   [X] Recusar   [LB] [RB] Abas   [B] Voltar",
@@ -293,7 +329,7 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
     let t = &ui.social;
-    let r = &t.retrato;
+    let (conversa_com, mensagens, carregando, enviando) = t.conversa();
     let topo = cabecalho(list, atlas, fonts, ui, p, px, y0, pw, s, accent, theme.green);
     list.rect(px + 32.0 * s, topo - 10.0 * s, pw - 64.0 * s, 1.0 * s, alpha(glass::WHITE, 0.10), 0.0);
 
@@ -303,7 +339,7 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let caixa_x = px + 28.0 * s;
     let caixa_w = pw - 56.0 * s;
     list.glass(caixa_x, caixa_y, caixa_w, caixa_h, alpha(glass::WHITE, 0.06), alpha(glass::WHITE, if t.no_chat { 0.5 } else { 0.18 }), 1.2 * s, caixa_h * 0.5);
-    let (escrito, cor) = if r.enviando {
+    let (escrito, cor) = if enviando {
         ("Enviando...", glass::SOFT)
     } else if t.rascunho.is_empty() {
         ("Escreva uma mensagem", glass::FAINT)
@@ -316,11 +352,15 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     // As mensagens, de baixo para cima, recortadas entre o cabeçalho e a caixa.
     let baixo = caixa_y - 18.0 * s;
-    if r.conversa_com != p.xuid || (r.conversa_carregando && r.mensagens.is_empty()) {
+    if conversa_com != p.xuid && t.aba == ABA_DISCORD && !t.no_chat {
+        text(list, micro, px + 48.0 * s, baixo - micro.line_height - 10.0 * s, "Aperte A para abrir a conversa.", pw - 96.0 * s, glass::SOFT);
+        return;
+    }
+    if conversa_com != p.xuid || (carregando && mensagens.is_empty()) {
         text(list, micro, px + 48.0 * s, baixo - micro.line_height - 10.0 * s, "Carregando a conversa...", pw - 96.0 * s, glass::SOFT);
         return;
     }
-    if r.mensagens.is_empty() {
+    if mensagens.is_empty() {
         text(list, micro, px + 48.0 * s, baixo - micro.line_height - 10.0 * s, "Nenhuma mensagem ainda. Diga oi!", pw - 96.0 * s, glass::SOFT);
         return;
     }
@@ -330,8 +370,8 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     list.set_clip_band(topo, baixo);
     list.clipped(|list| {
         let mut y = baixo;
-        let fim = r.mensagens.len().saturating_sub(t.rolagem.min(r.mensagens.len().saturating_sub(1)));
-        for m in r.mensagens[..fim].iter().rev() {
+        let fim = mensagens.len().saturating_sub(t.rolagem.min(mensagens.len().saturating_sub(1)));
+        for m in mensagens[..fim].iter().rev() {
             if y < topo {
                 break;
             }
@@ -341,7 +381,10 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             let mut largura: f32 = 0.0;
             quebrar(body, texto, max_bolha - pad * 2.0, |l| largura = largura.max(body.measure(l)));
             let w = (largura + pad * 2.0).max(micro.measure(&m.hora) + pad * 2.0).max(90.0 * s);
-            let h = n as f32 * lh + pad * 1.4 + micro.line_height;
+            // Em grupo e canal, o nome de quem escreveu vai em cima do balão.
+            let com_autor = !m.minha && !m.autor.is_empty() && (p.xuid.starts_with("c:") || p.presenca.starts_with("Grupo"));
+            let w = if com_autor { w.max(micro.measure(&m.autor) + pad * 2.0) } else { w };
+            let h = n as f32 * lh + pad * 1.4 + micro.line_height + if com_autor { micro.line_height } else { 0.0 };
             y -= h;
             let x = if m.minha { px + pw - 40.0 * s - w } else { px + 40.0 * s };
             if m.minha {
@@ -350,6 +393,10 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
                 list.glass(x, y, w, h, alpha(glass::WHITE, 0.08), alpha(glass::WHITE, 0.16), 1.0 * s, 22.0 * s);
             }
             let mut ly = y + pad * 0.7;
+            if com_autor {
+                list.text(micro, x + pad, ly, &m.autor, mix_color(accent, glass::WHITE, 0.55));
+                ly += micro.line_height;
+            }
             quebrar(body, texto, max_bolha - pad * 2.0, |l| {
                 list.text(body, x + pad, ly, l, glass::TEXT);
                 ly += lh;
@@ -358,6 +405,59 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             y -= 12.0 * s;
         }
     });
+}
+
+/// O painel de entrar no Discord: o QR code grande, como no app do PC.
+#[allow(clippy::too_many_arguments)]
+fn entrar_discord(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, px: f32, y0: f32, pw: f32, ph: f32, s: f32) {
+    let title = atlas.font(fonts.detail_value);
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let d = &ui.social.discord;
+    let x = px + 48.0 * s;
+    let max = pw - 96.0 * s;
+    match &d.estado {
+        Estado::Qr if d.qr_lado > 0 => {
+            // Quadrado branco com margem de 4 módulos, como a norma pede.
+            let n = d.qr_lado + 8;
+            let lado = (ph - 120.0 * s).min(pw * 0.45).min(520.0 * s);
+            let m = (lado / n as f32).floor().max(1.0);
+            let lado = m * n as f32;
+            let qx = px + pw - 48.0 * s - lado;
+            let qy = y0 + (ph - lado) * 0.5;
+            list.rect(qx, qy, lado, lado, glass::WHITE, 16.0 * s);
+            for (i, &escuro) in d.qr.iter().enumerate() {
+                if escuro {
+                    let (cx, cy) = ((i % d.qr_lado + 4) as f32, (i / d.qr_lado + 4) as f32);
+                    list.rect(qx + cx * m, qy + cy * m, m, m, [0.0, 0.0, 0.0, 1.0], 0.0);
+                }
+            }
+            let tw = qx - x - 40.0 * s;
+            let mut y = y0 + 70.0 * s;
+            text(list, title, x, y, "Entre com o celular", tw, glass::TEXT);
+            y += title.line_height + 20.0 * s;
+            for passo in ["1. Abra o Discord no celular.", "2. Toque na sua foto e em \"Escanear código QR\".", "3. Aponte para o código ao lado e toque em Entrar."] {
+                quebrar(body, passo, tw, |l| {
+                    list.text(body, x, y, l, glass::SOFT);
+                    y += body.line_height;
+                });
+                y += 12.0 * s;
+            }
+            text(list, micro, x, y + 18.0 * s, "Sua senha não passa pela Vitrine.", tw, glass::FAINT);
+        }
+        Estado::Confirme(nome) => {
+            text(list, title, x, y0 + 70.0 * s, &format!("Olá, {nome}"), max, glass::TEXT);
+            text(list, body, x, y0 + 70.0 * s + title.line_height + 20.0 * s, "Toque em Entrar no celular para terminar.", max, glass::SOFT);
+        }
+        Estado::Gerando => text(list, body, x, y0 + ph * 0.5 - body.line_height * 0.5, "Gerando o código...", max, glass::SOFT),
+        Estado::Conectando => text(list, body, x, y0 + ph * 0.5 - body.line_height * 0.5, "Conectando ao Discord...", max, glass::SOFT),
+        _ => {
+            text(list, title, x, y0 + 70.0 * s, "Discord na Vitrine", max, glass::TEXT);
+            text(list, body, x, y0 + 70.0 * s + title.line_height + 20.0 * s,
+                "Suas conversas, grupos e servidores, ao lado dos amigos do Xbox. Você entra lendo um QR code com o app do celular.", max, glass::SOFT);
+            list.prompt(micro, ui, x, y0 + 70.0 * s + title.line_height + body.line_height * 3.0 + 60.0 * s, "[A] Mostrar o QR code", glass::TEXT);
+        }
+    }
 }
 
 #[cfg(test)]

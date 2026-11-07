@@ -2352,7 +2352,7 @@ fn instalar_sozinho(mundo: &mut Mundo, pronto: &Pronto) {
     /* DODI SÓ PELO CAMINHO DIRETO. O Setup.exe dela abre uma tela própria que
      * ignora o modo silencioso e espera para sempre; sem os componentes do
      * caminho direto, fica o cartão "Instalar". */
-    if crate::instalador::e_dodi(&setup) && !crate::instalador::dodi_direto_disponivel() {
+    if crate::instalador::e_dodi(&setup) && !crate::instalador::direto_disponivel() {
         return;
     }
     let ja_tentou = pasta_do_repack(mundo, &setup)
@@ -2448,8 +2448,9 @@ fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
     }
     let eu = mundo.eu.clone();
     let _ = std::thread::Builder::new().name("vitrine-instalador".into()).spawn(move || {
-        let resultado = if crate::instalador::e_dodi(&setup) && crate::instalador::dodi_direto_disponivel() {
-            crate::instalador::instalar_dodi(&setup, &destino, true, &progresso)
+        // DODI e FitGirl: desempacotar direto, sem o setup e sem os componentes dele.
+        let resultado = if crate::instalador::e_direto(&setup) && crate::instalador::direto_disponivel() {
+            crate::instalador::instalar_direto(&setup, &destino, true, &progresso)
         } else {
             crate::instalador::instalar(&setup, &destino, &log, true, &progresso)
         };
@@ -2524,9 +2525,10 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
         };
         let setup = PathBuf::from(valor("setup"));
         let destino = PathBuf::from(valor("destino"));
-        /* DODI PELO CAMINHO DIRETO NÃO DEIXA LOG: quem desempacota é a Vitrine. Os
-         * `.doi` que já saíram estão inteiros no destino; continua dos que restam. */
-        if crate::instalador::e_dodi(&setup) && crate::instalador::dodi_direto_disponivel() {
+        /* O CAMINHO DIRETO (DODI, FitGirl) NÃO DEIXA LOG: quem desempacota é a
+         * Vitrine. As partes que já saíram estão inteiras no destino; continua
+         * das que restam. */
+        if crate::instalador::e_direto(&setup) && crate::instalador::direto_disponivel() {
             let _ = std::fs::remove_file(pasta.join(BILHETE));
             instalar(mundo, valor("titulo"), setup);
             continue;

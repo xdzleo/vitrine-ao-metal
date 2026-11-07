@@ -1,0 +1,22 @@
+# A notificação de conquista feita com o Rune (github.com/anomalyco/rune) e os efeitos
+# de shader do rune-fx. Projeto à parte: o Rune pede o Rust 1.99.1 e um renderizador
+# wgpu próprio, que fica num processo separado do da Vitrine.
+[package]
+name = "vitrine_toast"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# O Rune é pré-lançamento: uma revisão exata do `dev`, que nunca é reescrito.
+rune = { git = "https://github.com/anomalyco/rune", rev = "a9da7e3ebf5a8ab9bf19c3015032674b6e042df2" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "a9da7e3ebf5a8ab9bf19c3015032674b6e042df2" }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "vulkan"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -42,7 +42,8 @@ pub struct Client {
 }
 const REPO: &str = "https://api.github.com/repos/xdzleo/vitrine-ao-metal";
 fn credential() -> PathBuf {
-    store::root().join("github.dpapi")
+    // Segredo da conta: fica sempre na pasta do usuário, nunca em Program Files.
+    store::user_root().join("github.dpapi")
 }
 fn supervisor_version() -> Result<String> {
     let path = store::installed_root().join("BUILD.json");

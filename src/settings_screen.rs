@@ -171,6 +171,7 @@ fn section_icon(section: Section) -> char {
         Section::Debrid => icon::CLOUD,
         Section::Downloads => icon::DOWNLOAD,
         Section::Som => icon::VOLUME,
+        Section::Notificacoes => icon::HEART,
         Section::Controle => icon::GAME,
         Section::Aplicativos => icon::APPS,
         Section::Xbox => icon::ACCOUNT,
@@ -339,6 +340,16 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::POWER,
             End::Exit,
         ),
+        (Section::Notificacoes, i) if i < crate::toast_estilos::Estilo::TODOS.len() => {
+            let e = crate::toast_estilos::Estilo::TODOS[i];
+            (e.nome(), e.frase(), if e.rune() { icon::SPEED } else { icon::HEART }, End::Radio(ui.notificacao == e))
+        }
+        (Section::Notificacoes, _) => (
+            "Testar notificação",
+            "Mostra agora uma conquista de exemplo no canto da tela, no estilo escolhido.",
+            icon::PLAY,
+            End::Arrow,
+        ),
         (Section::Emulators, _) => (
             "Configurar Clássicos",
             "Escolha emuladores e pastas de jogos pelo controle.",
@@ -382,7 +393,7 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
 
 /// O passo entre as categorias do trilho. 64 cabia nove; com a décima (Tela)
 /// a última saía do painel de 604 px.
-const RAIL_PITCH: f32 = 58.0;
+const RAIL_PITCH: f32 = 52.5;
 
 /// Quantas linhas de opção cabem sem rolar.
 pub const VISIBLE_ROWS: usize = 4;
@@ -610,6 +621,7 @@ pub fn draw(
         Section::Debrid => "Conecte sua conta para baixar por links diretos.",
         Section::Downloads => "Organize os arquivos que chegam ao seu console.",
         Section::Som => "Uma experiência que também se sente no som.",
+        Section::Notificacoes => "Escolha como a conquista aparece por cima do jogo.",
         Section::Controle => "Atalhos familiares, qualquer que seja seu controle.",
         Section::Aplicativos => "Do launcher ao jogo, sem sair do sofá.",
         Section::Xbox => "Seu perfil e suas conquistas, conectados ao console.",
@@ -692,6 +704,11 @@ pub fn draw(
                 "Desativados"
             },
             "Ajuste os sons de navegação e o volume do console.",
+        ),
+        Section::Notificacoes => (
+            "NOTIFICAÇÃO DE CONQUISTA",
+            ui.notificacao.nome(),
+            ui.notificacao.frase(),
         ),
         Section::Controle => (
             "SÍMBOLOS DOS BOTÕES",
@@ -921,7 +938,9 @@ pub fn draw(
             glass::FAINT,
         );
     }
-    let p = enter(2 + count);
+    // Depois da última linha VISÍVEL: contar as de fora da tela atrasava o rodapé
+    // (Notificações tem mais estilos do que cabem e assentava em 800 ms).
+    let p = enter(2 + count.min(VISIBLE_ROWS));
     list.shift_fade(at, 0.0, lift(p), p);
 
     let status = match section {
