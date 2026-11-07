@@ -108,6 +108,103 @@ fn diagnostic(stage: &'static str, status: u16) {
     eprintln!("NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 {stage} {status}");
 }
 
+// Only fixed labels and numeric fault codes leave a refused response. Never
+// echo descriptions, tickets, license material, URLs or unrecognized strings.
+fn fault_nodes<'a>(
+    value: &'a serde_json::Value,
+    depth: usize,
+    nodes: &mut Vec<&'a serde_json::Value>,
+) {
+    if depth > 6 || nodes.len() >= 64 {
+        return;
+    }
+    nodes.push(value);
+    match value {
+        serde_json::Value::Object(fields) => {
+            for child in fields.values().take(32) {
+                fault_nodes(child, depth + 1, nodes);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values.iter().take(8) {
+                fault_nodes(child, depth + 1, nodes);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fault_diagnostic(bytes: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return "non-json".into();
+    };
+    let mut labels = Vec::new();
+    let mut nodes = Vec::new();
+    fault_nodes(&value, 0, &mut nodes);
+    for node in nodes {
+        for field in ["code", "errorCode", "hresult"] {
+            let code = &node[field];
+            if let Some(number) = code.as_i64() {
+                labels.push(format!("{field}={number}"));
+            } else if let Some(number) = code.as_u64() {
+                labels.push(format!("{field}={number}"));
+            } else if let Some(code) = code.as_str() {
+                let label = match code {
+                    "ContentIdNotInCatalog" => "content-id-not-in-catalog",
+                    "InvalidContentId" => "invalid-content-id",
+                    "InvalidRequest" | "BadRequest" => "invalid-request",
+                    "InvalidClientChallenge" => "invalid-client-challenge",
+                    "InvalidToken" | "InvalidAuthenticationToken" => "invalid-token",
+                    "InvalidDevice" | "UnsupportedDevice" => "invalid-device",
+                    "DeviceNameNotHexBinary" => "device-name-not-hex-binary",
+                    "UnsupportedLicenseVersion" => "unsupported-license-version",
+                    "NoApplicableLicense" => "no-applicable-license",
+                    "InternalServerError" => "internal-server-error",
+                    _ => "unrecognized-code",
+                };
+                labels.push(format!("{field}={label}"));
+            }
+        }
+    }
+    if labels.is_empty() {
+        "json-no-known-code".into()
+    } else {
+        labels.join(" ")
+    }
+}
+
+async fn refused_diagnostic(response: &mut reqwest::Response) {
+    const MAX_FAULT: usize = 64 * 1024;
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_FAULT as u64)
+    {
+        eprintln!("NEXUS_CONTENT_LICENSE_FAULT_V1 oversized");
+        return;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_FAULT - bytes.len() => {
+                bytes.extend_from_slice(&chunk)
+            }
+            Ok(Some(_)) => {
+                eprintln!("NEXUS_CONTENT_LICENSE_FAULT_V1 oversized");
+                return;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                eprintln!("NEXUS_CONTENT_LICENSE_FAULT_V1 unreadable");
+                return;
+            }
+        }
+    }
+    eprintln!(
+        "NEXUS_CONTENT_LICENSE_FAULT_V1 {}",
+        fault_diagnostic(&bytes)
+    );
+}
+
 pub(super) async fn fetch(
     request: reqwest::RequestBuilder,
 ) -> Result<(LicenseContent, License), LicenseContentError> {
@@ -133,6 +230,16 @@ async fn receive(
     let result = async {
         // A valid-looking license inside a refused HTTP response is not permission.
         if !response.status().is_success() {
+            // Opt in during diagnosis; keep ordinary failures immediate.
+            if std::env::var_os("XODUS_CONTENT_FAULT_DIAGNOSTIC").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    refused_diagnostic(&mut response),
+                )
+                .await;
+            }
             return Err(LicenseContentError::http(status));
         }
         if response
@@ -185,7 +292,9 @@ fn parse(bytes: &[u8]) -> Result<(LicenseContent, License), LicenseContentError>
         serde_json::from_value(value).map_err(|_| LicenseContentError::Schema)?;
     let content = match response {
         LicenseContentResponse::Success { license } => license,
-        LicenseContentResponse::SatisfactionFailure { satisfaction_failure } => {
+        LicenseContentResponse::SatisfactionFailure {
+            satisfaction_failure,
+        } => {
             // This is a licensing reason code, not an HTTP status. Never use
             // provider text, remediation URLs or alternate content as guidance.
             return Err(if satisfaction_failure.code == 501 {

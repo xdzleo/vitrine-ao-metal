@@ -201,3 +201,29 @@ Nada disso segura a entrada: o estado muda no quadro do toque.
 Os ícones das conquistas e os detalhes da loja vão por uma linha própria. Na
 linha das fontes, eles esperavam atrás das capas do catálogo, e a ficha ficava
 com a marca provisória.
+
+## Molas e o laboratório de movimento — 6/11/2026
+
+O que anda (lentes, anéis, listas, abas, rolagem) passou a ser **mola** criticamente
+amortecida (`Mola`), como nos sistemas da Apple: parte do embalo, acelera e freia suave,
+e trocar o alvo no meio guarda a velocidade. A cor e o brilho continuam exponenciais
+(`Follow`): eles confirmam o toque no quadro em que ele chega.
+
+- Foco: `FOCUS_RATE` 18 (meio caminho ~100 ms, pousado ~330 ms, sem quique).
+- Rolagem da grade: `GRID_SPRING` 16. Listas: `SCROLL_RATE` 15.
+- Troca de aba da Biblioteca: a grade desliza do lado da aba nova (`TAB_SLIDE`).
+- Abrir a ficha: a página nasce da capa (90% → 100%, com um clarão curto no toque).
+- Arte de fundo: a do jogo anterior some (`HERO_OUT`) e a nova acende (`HERO_SWAP`),
+  cada uma na sua vaga do vetor; uma vaga reaproveitada sai na hora.
+
+### Testar o movimento sem compilar
+
+    python -I scripts/motion_lab.py                     # medidas, contrato e protótipo
+    python -I scripts/motion_lab.py --set FOCUS_RATE=22 # experimentar um valor
+
+O laboratório lê as constantes de `src/motion.rs` e roda as mesmas equações do app.
+Sai com código 1 se o contrato quebrar: sem quique (> 0,5%), sem tranco (nenhum quadro de
+60 Hz anda mais que 20% de uma casa), meio caminho entre 60 e 140 ms, pousado antes de
+420 ms, embalo guardado com o direcional seguro e repouso exato. Gera
+`artifacts/motion-lab/index.html` com as curvas e um protótipo interativo (lente líquida,
+anel da grade, deslize de aba, ficha nascendo da capa) com os mesmos números.

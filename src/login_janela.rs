@@ -76,7 +76,7 @@ pub fn run() -> ! {
     );
 
     let perfil = std::env::var_os("LOCALAPPDATA")
-        .map(|p| std::path::PathBuf::from(p).join("Vitrine").join("login-webview"))
+        .map(|p| std::path::PathBuf::from(p).join("Vitrine").join(if nova_conta() { perfil_novo("login-webview") } else { "login-webview".to_string() }))
         .unwrap_or_else(std::env::temp_dir);
     let mut ctx = WebContext::new(Some(perfil));
     let handle = rt.handle().clone();
@@ -160,7 +160,7 @@ mod cdp {
     /// 0 entrou, 1 a pessoa fechou a janela.
     pub async fn login(exe: &std::path::Path, page: &LoginPage) -> Result<i32, String> {
         let perfil = std::env::var_os("LOCALAPPDATA")
-            .map(|p| std::path::PathBuf::from(p).join("Vitrine").join("login-chrome"))
+            .map(|p| std::path::PathBuf::from(p).join("Vitrine").join(if super::nova_conta() { super::perfil_novo("login-chrome") } else { "login-chrome".to_string() }))
             .unwrap_or_else(std::env::temp_dir);
         let _ = std::fs::create_dir_all(&perfil);
         let porta = perfil.join("DevToolsActivePort");
@@ -297,7 +297,25 @@ mod cdp {
     }
 }
 
+/// `--nova-conta`: o login de uma conta a mais, num perfil de navegador limpo (sem a sessão
+/// da Microsoft de antes, que entrava direto na conta já logada).
+fn nova_conta() -> bool {
+    std::env::args().any(|a| a == "--nova-conta")
+}
+
+/// Um perfil temporário só para este login, apagado na saída.
+fn perfil_novo(base: &str) -> String {
+    format!("{base}-nova-{}", std::process::id())
+}
+
 fn sair(codigo: i32, motivo: &str) -> ! {
+    if nova_conta() {
+        if let Some(raiz) = std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("Vitrine")) {
+            for base in ["login-chrome", "login-webview"] {
+                let _ = std::fs::remove_dir_all(raiz.join(perfil_novo(base)));
+            }
+        }
+    }
     if !motivo.is_empty() {
         eprintln!("{motivo}");
     }

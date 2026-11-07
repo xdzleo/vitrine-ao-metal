@@ -65,6 +65,9 @@ mod achievement_overlay;
 mod input;
 mod installed;
 mod emulators;
+mod emu_baixar;
+mod retro;
+mod conquistas_extra;
 mod classic_art;
 mod installed_package;
 #[cfg(test)]
@@ -81,6 +84,7 @@ mod reflex;
 mod settings;
 mod glass;
 mod motion;
+mod midia;
 mod settings_screen;
 mod system_icons;
 mod sound;
@@ -231,6 +235,7 @@ fn save_prefs(ui: &layout::UiState) {
         bridge_auto: ui.bridge_auto,
         monitor: ui.monitor_id.clone(),
         games_follow: ui.games_follow,
+        animations_always: ui.animations_always,
     });
 }
 unsafe fn focus_dashboard(hwnd:HWND) {
@@ -407,6 +412,9 @@ thread_local! {
     static VISIVEL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+/// Quanto tempo o foco fica parado numa capa da grade antes de o trailer entrar nela.
+const PREVIEW_DEPOIS: std::time::Duration = std::time::Duration::from_secs(3);
+
 const SHADER: &str = r#"
 cbuffer Frame : register(b0) { float2 viewport; float2 grid_clip_y; float2 grid_feather; };
 
@@ -425,6 +433,8 @@ Texture2DArray<float4> brand : register(t5);
 Texture2DArray<float4> controller_glyphs : register(t6);
 Texture2DArray<float4> notification_art : register(t7);
 Texture2DArray<float4> hero : register(t8);
+// O trailer e as capturas da ficha: uma textura BGRA de 1280x720 reescrita a cada quadro do video.
+Texture2D<float4> media : register(t9);
 SamplerState atlas_sampler : register(s0);
 
 struct VSIn {
@@ -525,12 +535,22 @@ float4 shade(VSOut i) {
         return controller_glyphs.Sample(atlas_sampler, float3(i.uv,0)) * i.fill.a;
     }
 
+    // A midia da ficha (modo 15): o quadro do trailer ou a captura, recortada para cobrir,
+    // com o canto arredondado e `fill.a` como opacidade. O alfa do video e ignorado.
+    if (mode > 14.5 && mode < 15.5) {
+        float mr = min(i.params.x, min(i.half_size.x, i.half_size.y));
+        float ma = saturate(0.5 - sd_round_box(i.local, i.half_size, mr)) * i.fill.a;
+        float3 v = media.Sample(atlas_sampler, i.uv).rgb;
+        return float4(v * ma, ma);
+    }
     // Arte do jogo (hero da Steam): a faixa de `uv` recorta para cobrir, o
     // canto arredondado recorta a borda e `fill.a` é a opacidade.
     if (mode > 12.5 && mode < 13.5) {
         float hr = min(i.params.x, min(i.half_size.x, i.half_size.y));
         float ha = saturate(0.5 - sd_round_box(i.local, i.half_size, hr)) * i.fill.a;
-        float3 art = hero.Sample(atlas_sampler, float3(i.uv, 0)).rgb;
+        // A vaga do vetor vem de `params.w`: com duas ou mais artes na placa, ler sempre a
+        // vaga 0 mostrava a arte de OUTRO jogo quando a certa estava noutra vaga.
+        float3 art = hero.Sample(atlas_sampler, float3(i.uv, i.params.w)).rgb;
         return float4(art * ha, ha);
     }
     // Brilho: luz difusa elíptica, sem borda. O fundo ambiente e o halo do
@@ -1198,6 +1218,10 @@ unsafe fn run() -> windows::core::Result<()> {
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
     let mut open_home = false;
+    // Capturas: a Home com o foco na prateleira, nesta capa.
+    let mut home_shelf: Option<usize> = None;
+    // Capturas: a ficha abre neste item da galeria (0 é o trailer, quando há).
+    let mut midia_inicial: Option<usize> = None;
     let mut open_quick = false;
     let mut open_library = false;
     let mut console_test = false;
@@ -1260,6 +1284,8 @@ unsafe fn run() -> windows::core::Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--home" => open_home=true,
+            "--midia" => midia_inicial = args.next().and_then(|v| v.parse().ok()),
+            "--home-prateleira" => { open_home=true; home_shelf=args.next().and_then(|v|v.parse().ok()); }
             "--quick-menu" => open_quick=true,
             "--library" => open_library=true,
             "--console-test" => console_test=true,
@@ -1720,7 +1746,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 9,
+        NumDescriptors: 10,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -1842,7 +1868,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 9,
+        NumDescriptors: 10,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -2165,16 +2191,30 @@ unsafe fn run() -> windows::core::Result<()> {
     mem_mark("arte do console");
     let mut hero_array = cover_array::CoverArray::fixed(&device,
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 8 },
-        2, layout::HERO_W, layout::HERO_H)?;
+        4, layout::HERO_W, layout::HERO_H)?;
     let hero_cache = sources::hero_cache(&std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine"));
     // A arte da ficha também vem pela thread de leitura: 762 KB lidos no quadro do clique
     // custavam 1,4 ms. Duas vagas: a do jogo aberto e a do jogo em foco.
     hero_array.ler_em_segundo_plano(&hero_cache);
+    // A midia da ficha (trailer e capturas): a textura no decimo descritor e a thread que
+    // baixa e decodifica. Ver `midia.rs`.
+    let mut media_texture = midia::MediaTexture::new(&device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 9 })?;
+    let mut media_player = midia::Player::start();
+    // A ficha cuja galeria está aberta: trocar de jogo volta para o primeiro item.
+    let mut ultima_ficha_midia = 0u32;
     let mut hero_key_now: Option<String> = None;
+    // A arte de fundo que está na tela e a que está saindo, com os donos das vagas.
+    let mut hero_na_tela: Option<String> = None;
+    let mut hero_saindo: Option<String> = None;
     /* AS FICHAS JÁ BUSCADAS, por appid. Abrir um jogo que o foco já visitou (ou que já
      * foi aberto) mostra tudo no primeiro quadro, sem esperar ida nenhuma à rede. */
     let mut fichas: std::collections::HashMap<u32, sources::GameInfo> = Default::default();
     let mut ultimo_foco = 0u32;
+    // Desde quando o foco da grade está nesta capa: 3 s parado e o trailer entra nela.
+    let mut foco_desde = Instant::now();
+    let mut foco_slot = usize::MAX;
+    // O jogo em destaque na Home cuja ficha (e arte grande) já foi pedida.
+    let mut ultimo_destaque = 0u32;
     /* AS FICHAS DO DISCO VÃO PARA A MEMÓRIA na abertura, fora do laço: abrir um jogo já
      * visto vira uma consulta, sem ler nem interpretar arquivo no quadro do clique. */
     let fichas_do_disco = {
@@ -2292,10 +2332,16 @@ unsafe fn run() -> windows::core::Result<()> {
     /* Sem movimento quando a pessoa desligou animacoes no Windows, e nas
      * bancadas e capturas: elas comparam quadros, e um quadro no meio de um
      * deslize nao e reproduzivel. `VITRINE_MOTION=1` liga mesmo assim. */
+    /* "Animações sempre ligadas" (Configurações → Som e movimento) passa por cima da
+     * preferência do Windows: há quem desligue as animações do sistema inteiro e queira
+     * o console animado. Bancadas e capturas continuam paradas. */
+    let preferences = settings::load();
+    ui.animations_always = preferences.animations_always;
+    let bancada = shot.is_some() || background_test || console_test || frame_limit.is_some();
     ui.motion.reduced = match std::env::var("VITRINE_MOTION").as_deref() {
         Ok("1") => false,
         Ok("0") => true,
-        _ => motion::system_prefers_reduced() || shot.is_some() || background_test || console_test || frame_limit.is_some(),
+        _ => bancada || (!ui.animations_always && motion::system_prefers_reduced()),
     };
 
     /* O SOM DA NAVEGAÇÃO. `None` quando a máquina não tem saída de áudio, e
@@ -2303,7 +2349,6 @@ unsafe fn run() -> windows::core::Result<()> {
      *
      * A PREFERÊNCIA É LIDA ANTES DE O SOM SUBIR, para quem desligou não ouvir
      * um clique antes de a escolha ser aplicada. */
-    let preferences = settings::load();
     ui.controller_icons = preferences.controller_icons;
     ui.bridge_auto = preferences.bridge_auto;
     ui.monitors = screens.clone();
@@ -2412,6 +2457,13 @@ unsafe fn run() -> windows::core::Result<()> {
     }
     let mut active_game: Option<game_session::Game> = None;
     let mut achievement_watch: Option<achievement_watch::SteamWatch> = None;
+    // Repacks (emuladores da Steam) e RetroAchievements (log do RetroArch).
+    let mut repack_watch: Option<conquistas_extra::RepackWatch> = None;
+    let mut retro_watch: Option<conquistas_extra::RetroWatch> = None;
+    /* O QUE A PONTE REPACK → XBOX ACABOU DE DESBLOQUEAR: o observador do Xbox
+     * (que consulta a conta a cada 6 s) veria a mesma conquista e a anunciaria
+     * de novo. Nome normalizado → quando passou pela ponte. */
+    let mut bridged: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let steam_service = steam_account::Service::start();
     let mut steam_version = 0u64;
     let mut sources_version = 0u64;
@@ -2826,7 +2878,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     covers_dirty=true;
                     lib=updated;order=lib.sorted_by_title();visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
                     ui.selected=ui.selected.min(visible.len().saturating_sub(1));console_layout::refresh_home(&mut ui,&lib,&order);
-                    ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;
+                    if !snapshot.rows.is_empty()||!snapshot.message.is_empty(){ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;}
                 },
                 Event::EmulatorsBack=>{ui.screen=layout::Screen::Settings;ui.system.busy=false;},
                 Event::Snapshot(snapshot)=>if ui.system.page==snapshot.page{
@@ -2890,6 +2942,17 @@ unsafe fn run() -> windows::core::Result<()> {
                                 Ok(watch) => Some(watch), Err(e) => { eprintln!("conquistas: {e}"); None }
                             }
                         } else { None };
+                        /* QUEM VIGIA AS CONQUISTAS DESTE JOGO: o RetroArch pelo log;
+                         * qualquer outro jogo do PC, os arquivos dos emuladores da
+                         * Steam (é o caso dos repacks). */
+                        match emulators::system_of(&game.target) {
+                            Some(system) if system.is_retro() => {
+                                repack_watch = None;
+                                retro_watch = conquistas_extra::RetroWatch::start(emulators::Config::load().retroarch);
+                            }
+                            Some(_) => { repack_watch = None; retro_watch = None; }
+                            None => { retro_watch = None; repack_watch = Some(conquistas_extra::RepackWatch::start()); }
+                        }
                         if let Some(title_id) = game.xbox_id {
                             service.send(xbox::Command::PresenceStart { title_id });
                             if game.steam_id == 0 { service.send(xbox::Command::WatchAchievements(title_id)); }
@@ -2915,7 +2978,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     let was_playing=active_game.is_some();
                     capture.send(game_capture::Command::Stop);
                     if active_game.as_ref().map(|g|&g.target)==last_game.as_ref().map(|g|&g.target){bridge.send(ui_bridge::Command::End);}
-                    achievement_watch = None; active_game = None;
+                    achievement_watch = None; repack_watch = None; retro_watch = None; active_game = None;
                     ui.running_target.clear(); ui.running_name.clear();
                     console_layout::refresh_home(&mut ui,&lib,&order);
                     service.send(xbox::Command::PresenceStop);
@@ -3052,10 +3115,45 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(watch) = achievement_watch.as_ref() {
             while let Some(earned) = watch.poll() {
                 if earned.xbox_title.is_some() { service.send(xbox::Command::Bridge(earned.clone())); }
+                else if !ui.xbox_xuid.is_empty() {
+                    // Jogo da Steam sem par no histórico: o título do Xbox sai pelo nome.
+                    if let Some(game) = active_game.as_ref() {
+                        let mut e = earned.clone(); e.xbox_account = ui.xbox_xuid.clone();
+                        service.send(xbox::Command::BridgeNamed { game: game.name.clone(), appid: game.steam_id, earned: e });
+                    }
+                }
                 earned_events.push(earned);
             }
         }
-        while let Some(earned) = service.notification() { earned_events.push(earned); }
+        while let Some(mut earned) = repack_watch.as_ref().and_then(|w| w.poll()) {
+            /* PONTE REPACK → XBOX (a do Hydra-xbox-steam): jogo que também existe
+             * no Xbox ganha a mesma conquista na conta, casada pelo nome; a
+             * notificação recebe o selo só depois que o Xbox confirma. */
+            if let Some(game) = active_game.as_ref().filter(|_| !ui.xbox_xuid.is_empty()) {
+                earned.xbox_account = if game.xbox_account.is_empty() { ui.xbox_xuid.clone() } else { game.xbox_account.clone() };
+                bridged.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(300));
+                bridged.insert(steam_account::normalize_achievement(&earned.title), Instant::now());
+                if game.xbox_id.is_some() {
+                    earned.xbox_title = game.xbox_id;
+                    service.send(xbox::Command::Bridge(earned.clone()));
+                } else {
+                    // Sem par no histórico: o título do Xbox sai pelo nome (dbox.tools).
+                    let appid = earned.key.strip_prefix("repack:").and_then(|r| r.split(':').next()).and_then(|a| a.parse().ok()).unwrap_or(0);
+                    service.send(xbox::Command::BridgeNamed { game: game.name.clone(), appid, earned: earned.clone() });
+                }
+            }
+            earned_events.push(earned);
+        }
+        while let Some(earned) = retro_watch.as_ref().and_then(|w| w.poll()) { earned_events.push(earned); }
+        while let Some(earned) = service.notification() {
+            // A mesma conquista vista pelo observador do Xbox depois da ponte: já está na tela.
+            if earned.key.starts_with("xbox:")
+                && bridged.get(&steam_account::normalize_achievement(&earned.title)).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300))
+            {
+                continue;
+            }
+            earned_events.push(earned);
+        }
         if preview_notification && !preview_sent { earned_events.push(preview_earned.clone()); preview_sent = true; }
         for earned in earned_events {
             if !earned.icon_url.is_empty() { sources.send(sources::Command::Icons(vec![earned.icon_url.clone()])); }
@@ -3335,6 +3433,16 @@ unsafe fn run() -> windows::core::Result<()> {
             );
         }
 
+        // Um quadro novo do trailer (ou a captura pronta) pede desenho.
+        if media_player.has_frame() || media_player.status() as u8 != ui.media_status {
+            dirty = true;
+        }
+        // A capa em foco completou os três segundos e o jogo tem trailer: é hora do vídeo.
+        let preview_pendente = ui.screen == layout::Screen::Library && ui.focus == Focus::Grid && ultimo_foco > 0
+            && ui.grid_preview.is_none() && fichas.get(&ultimo_foco).is_some_and(|i| !i.trailer.is_empty());
+        if preview_pendente && foco_desde.elapsed() >= PREVIEW_DEPOIS {
+            dirty = true;
+        }
         if !dirty {
             // Workers publish before signaling an auto-reset event. Check all
             // queues before sleeping: a notification between this check and the
@@ -3345,6 +3453,8 @@ unsafe fn run() -> windows::core::Result<()> {
             if resume_request.is_some(){wait.after(std::time::Duration::from_millis(8));}
             if closing.is_some(){wait.after(std::time::Duration::from_millis(100));}
             if held_tab.is_some(){wait.after(std::time::Duration::from_millis(400));}
+            // O laço dorme, mas acorda no fim dos três segundos da capa em foco.
+            if preview_pendente { wait.at(Some(foco_desde + PREVIEW_DEPOIS)); }
             wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
             wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
             if matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings|layout::Screen::Library|layout::Screen::Downloads) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
@@ -3653,6 +3763,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if !ui.system.busy{
                     ui.system.selected=ui.system.selected.saturating_add(pending.down as usize).min(ui.system.snapshot.rows.len().saturating_sub(1)).saturating_sub(pending.up as usize);
                     if pending.accept {if let Some(row)=ui.system.snapshot.rows.get(ui.system.selected).filter(|r|r.enabled){match row.action.clone(){
+                        system_panel::Action::Emulator(emulators::Work::RaLogin)=>{ui.system.ra_step=1;ui.system.ra_user.clear();ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));},
                         system_panel::Action::Emulator(work)=>{ui.system.selected=0;ui.system.busy=system_panel.send(system_panel::Command::Emulator(work));},
                         system_panel::Action::Audio(id)=>{ui.system.busy=system_panel.send(system_panel::Command::Audio(id));},
                         system_panel::Action::Update(work)=>{
@@ -3713,7 +3824,9 @@ unsafe fn run() -> windows::core::Result<()> {
 
         if ui.system.submit{
             ui.system.submit=false;
-            if ui.system.update_token{ui.system.update_token=false;ui.system.busy=system_panel.send(system_panel::Command::UpdateToken(zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))))}
+            if ui.system.ra_step==1{ui.system.ra_user=std::mem::take(&mut ui.system.draft);ui.system.ra_step=2;ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
+            else if ui.system.ra_step==2{ui.system.ra_step=0;let user=std::mem::take(&mut ui.system.ra_user);ui.system.busy=system_panel.send(system_panel::Command::RaLogin(user,zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))));}
+            else if ui.system.update_token{ui.system.update_token=false;ui.system.busy=system_panel.send(system_panel::Command::UpdateToken(zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))))}
             else if let Some(network)=ui.system.typing.take(){ui.system.busy=system_panel.send(system_panel::Command::Connect(network,zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))));}
         }
         if ui.bridge.submit {
@@ -4292,11 +4405,6 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                     (layout::SettingsSection::Xbox, 4) => {
-                        if !ui.loja_ocupada {
-                            loja.send(xbox_loja::Comando::AdicionarConta);
-                        }
-                    }
-                    (layout::SettingsSection::Xbox, 5) => {
                         if !ui.xbox_session.checking && !ui.connecting {
                             ui.xbox_session.checking = true;
                             ui.connecting = true;
@@ -4386,6 +4494,16 @@ unsafe fn run() -> windows::core::Result<()> {
                      * botão não passa por nenhum "sair", e uma preferência
                      * gravada só na saída limpa se perde justamente no caso em
                      * que ela mais importa. */
+                    (layout::SettingsSection::Som, 2) => {
+                        // Animações sempre ligadas: vale na hora, sem reabrir, e fica gravado.
+                        ui.animations_always = !ui.animations_always;
+                        let reduzir = !ui.animations_always && motion::system_prefers_reduced();
+                        if reduzir != ui.motion.reduced {
+                            ui.motion = motion::Motion::default();
+                            ui.motion.reduced = reduzir;
+                        }
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Som, _) => {
                         if acao==1 {
                             ui.console_previous=layout::Screen::Settings;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.console.selected=2;
@@ -4687,6 +4805,15 @@ unsafe fn run() -> windows::core::Result<()> {
              * vez que a pessoa mexer no filtro, que é quando ela já está
              * esperando a tela mudar. */
             for pronto in snapshot.prontos.iter().skip(prontos_vistos) {
+                /* UMA ROM: o cartão do catálogo para de dizer "baixando" e os
+                 * Clássicos procuram de novo, com o emulador do sistema dela. */
+                if pronto.estado == "classico" {
+                    for i in 0..lib.len() {
+                        if lib.target(i) == pronto.uri { lib.baixando[i] = library::SEM_DOWNLOAD; }
+                    }
+                    let _ = system_panel.send(system_panel::Command::RescanClassics);
+                    continue;
+                }
                 if !installed::is_local_target(&pronto.alvo) { continue; }
                 // Depois de instalar, o cartão aponta para o setup; é ele que muda.
                 if let Some(i) = (0..lib.len())
@@ -4711,6 +4838,10 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(snapshot) = service.poll(&mut xbox_version).filter(|_|!sample_library) {
             let same_account = ui.xbox_xuid == snapshot.xuid;
             ui.xbox_xuid = snapshot.xuid.clone();
+            // Conta Xbox nova também é conta da loja: a loja relê e a importa.
+            if ui.xbox_contas != snapshot.contas && !snapshot.contas.is_empty() && !ui.loja_ocupada {
+                loja.send(xbox_loja::Comando::Estado);
+            }
             ui.xbox_contas = snapshot.contas.clone();
             ui.xbox_conta_ativa = snapshot.conta_ativa.clone();
             ui.gamertag = snapshot.gamertag.clone();
@@ -4973,6 +5104,11 @@ unsafe fn run() -> windows::core::Result<()> {
         } else if ui.screen == layout::Screen::Library && ui.focus == layout::Focus::Grid {
             // O foco na grade adianta a ficha (ver `Ficha::Prefetch`).
             let appid = appid_de(ui.selected);
+            if appid != ultimo_foco || ui.selected != foco_slot {
+                // O relógio do vídeo na capa recomeça a cada capa nova.
+                foco_desde = Instant::now();
+                foco_slot = ui.selected;
+            }
             if appid != ultimo_foco {
                 ultimo_foco = appid;
                 if appid > 0 && !fichas.get(&appid).is_some_and(|i| i.hero) {
@@ -5022,14 +5158,146 @@ unsafe fn run() -> windows::core::Result<()> {
          * nova mostrava a arte da ficha anterior.
          * Esquecer a residente e pôr a nova na frente da fila faz ela subir
          * neste mesmo quadro, pelo caminho das capas. */
-        let hero_wanted = ui.detail_info.as_ref().filter(|i| i.hero && ui.screen == layout::Screen::Detail).map(|i| sources::hero_key(i.appid));
+        /* A HOME TAMBÉM TEM ARTE GRANDE: a do jogo em destaque (o da prateleira em foco,
+         * ou o primeiro). A ficha é pedida como o foco da grade pede (`Prefetch`, que
+         * espera o foco parar), e a arte usa a mesma fatia única da ficha: as duas
+         * telas nunca aparecem juntas. */
+        let na_home = ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Home;
+        if na_home && ui.home_count > 0 {
+            if let Some(n) = home_shelf.take() { ui.console.row = 2; ui.console.selected = n.min(ui.home_count - 1); }
+        }
+        let destaque = if !na_home {
+            u32::MAX
+        } else if ui.console.row == 2 && ui.console.selected < ui.home_count {
+            ui.home_games[ui.console.selected]
+        } else if !ui.running_name.is_empty() && ui.home_running != u32::MAX {
+            ui.home_running
+        } else {
+            ui.home_games[ui.console.pick.min(ui.home_count.saturating_sub(1))]
+        };
+        ui.home_feature = destaque;
+        let appid_destaque = (destaque as usize)
+            .lt(&lib.len())
+            .then(|| match lib.source[destaque as usize] {
+                library::Source::Catalogue => catalogo_por_uri.get(lib.target(destaque as usize)).map_or(0, |&n| catalogo[n as usize].appid),
+                library::Source::Steam => lib.title_id[destaque as usize] as u32,
+                _ => 0,
+            })
+            .unwrap_or(0);
+        if appid_destaque != ultimo_destaque {
+            ultimo_destaque = appid_destaque;
+            if appid_destaque > 0 && !fichas.get(&appid_destaque).is_some_and(|i| i.hero) {
+                if let Some(info) = sources::ficha_guardada(appid_destaque) {
+                    fichas.insert(appid_destaque, info);
+                }
+                if !fichas.get(&appid_destaque).is_some_and(|i| i.hero) {
+                    sources.send(sources::Command::Prefetch(appid_destaque));
+                }
+            }
+        }
+        if ui.home_info.as_ref().map(|i| i.appid) != Some(appid_destaque).filter(|&a| a > 0)
+            || (appid_destaque > 0 && ui.home_info.as_ref() != fichas.get(&appid_destaque))
+        {
+            ui.home_info = (appid_destaque > 0).then(|| fichas.get(&appid_destaque).cloned()).flatten();
+        }
+        // Na Biblioteca, a arte de fundo é a do jogo em foco na grade, como na Home.
+        let na_grade = ui.screen == layout::Screen::Library && ui.focus == Focus::Grid && ultimo_foco > 0;
+        let hero_home = ui.home_info.as_ref().filter(|i| i.hero && na_home).map(|i| sources::hero_key(i.appid))
+            .or_else(|| fichas.get(&ultimo_foco).filter(|i| i.hero && na_grade).map(|i| sources::hero_key(i.appid)));
+        let hero_wanted = ui.detail_info.as_ref().filter(|i| i.hero && ui.screen == layout::Screen::Detail).map(|i| sources::hero_key(i.appid)).or(hero_home);
         if hero_wanted != hero_key_now {
             // Adiantada pelo foco, já está na placa; senão a thread de leitura traz.
             if let Some(key) = hero_wanted.as_deref() { hero_array.pedir(key); }
             hero_key_now = hero_wanted;
+            /* O JOGO MUDOU: a arte que está na tela começa a sumir AGORA, em vez de ficar
+             * parada até a nova chegar. Era isso que deixava a arte de um jogo atrás de
+             * outro por segundos. A nova entra quando estiver na placa. */
+            if ui.hero_slice >= 0 {
+                ui.hero_prev_slice = ui.hero_slice;
+                hero_saindo = hero_na_tela.take();
+                ui.motion.hero_out.restart();
+            }
+            ui.hero_slice = -1;
+            dirty = true;
         }
         let _ = hero_array.flush(&cmd_list);
-        ui.detail_hero = hero_key_now.as_deref().is_some_and(|k| hero_array.slice_of(k) >= 0);
+        // A nova chegou à placa: entra acendendo, na vaga DELA.
+        if ui.hero_slice < 0 {
+            let vaga = hero_key_now.as_deref().map_or(-1, |k| hero_array.slice_of(k));
+            if vaga >= 0 {
+                ui.hero_slice = vaga;
+                hero_na_tela = hero_key_now.clone();
+                if !ui.motion.reduced { ui.motion.hero_swap.restart(); }
+                dirty = true;
+            }
+        }
+        /* NUNCA A ARTE DE OUTRO JOGO: cada vaga mostrada é conferida contra o dono dela a
+         * cada quadro. Se o vetor reaproveitou a vaga para outra arte, ela sai na hora. A
+         * que está saindo some de vez quando o fade termina. */
+        if ui.hero_slice >= 0 && hero_na_tela.as_deref().is_none_or(|k| hero_array.slice_of(k) != ui.hero_slice) {
+            ui.hero_slice = -1;
+            hero_na_tela = None;
+        }
+        if ui.hero_prev_slice >= 0
+            && (!ui.motion.hero_out.running() || hero_saindo.as_deref().is_none_or(|k| hero_array.slice_of(k) != ui.hero_prev_slice))
+        {
+            ui.hero_prev_slice = -1;
+            hero_saindo = None;
+        }
+        // As duas vagas na tela são as últimas que o rodízio pode tirar.
+        if ui.hero_slice >= 0 { hero_array.usar(ui.hero_slice); }
+        if ui.hero_prev_slice >= 0 { hero_array.usar(ui.hero_prev_slice); }
+        ui.detail_hero = ui.hero_slice >= 0;
+        let home_hero = (na_home || na_grade) && ui.detail_hero;
+        if home_hero != ui.home_hero { ui.home_hero = home_hero; dirty = true; }
+
+        /* A GALERIA DA FICHA: o trailer (item 0, quando a loja tem) e as capturas. LB/RB
+         * mudam `media_index`; aqui só se decide o item e se recolhe o quadro pronto. A
+         * thread da mídia baixa, decodifica e entrega; nada disso acontece no quadro. */
+        if ui.screen == layout::Screen::Detail && ui.detail_appid != ultima_ficha_midia {
+            ultima_ficha_midia = ui.detail_appid;
+            ui.media_index = midia_inicial.take().unwrap_or(0);
+        }
+        let (media_count, media_trailer, media_wanted) = match ui.detail_info.as_ref().filter(|_| ui.screen == layout::Screen::Detail) {
+            Some(info) => {
+                let trailer = !info.trailer.is_empty();
+                let count = trailer as usize + info.screenshots.len();
+                let at = ui.media_index.min(count.saturating_sub(1));
+                let item = if count == 0 {
+                    None
+                } else if trailer && at == 0 {
+                    Some(midia::Item::Trailer(info.trailer.clone()))
+                } else {
+                    info.screenshots.get(at - trailer as usize).cloned().map(midia::Item::Shot)
+                };
+                (count, trailer, item)
+            }
+            None => (0, false, None),
+        };
+        /* O TRAILER NA CAPA: o foco parado três segundos numa capa da grade troca a capa
+         * pelo trailer daquele jogo (a ficha já foi adiantada pelo foco). Andar para outra
+         * capa para o vídeo na hora, e o relógio recomeça. */
+        let preview = (ui.screen == layout::Screen::Library && ui.focus == Focus::Grid && ultimo_foco > 0
+            && foco_slot == ui.selected && foco_desde.elapsed() >= PREVIEW_DEPOIS)
+            .then(|| fichas.get(&ultimo_foco))
+            .flatten()
+            .filter(|i| !i.trailer.is_empty())
+            .map(|i| midia::Item::Trailer(i.trailer.clone()));
+        ui.grid_preview = preview.as_ref().map(|_| ui.selected);
+        let media_wanted = media_wanted.or(preview);
+        ui.media_count = media_count;
+        ui.media_has_trailer = media_trailer;
+        ui.media_index = ui.media_index.min(media_count.saturating_sub(1));
+        if media_player.show(media_wanted) {
+            ui.media_ready = false;
+            dirty = true;
+        }
+        ui.media_status = media_player.status() as u8;
+        if let Some(frame) = media_player.take() {
+            media_texture.upload(&cmd_list, &frame);
+            ui.media_ready = true;
+            dirty = true;
+        }
 
         /* OS ÍCONES DEPOIS DE A FICHA SABER QUAL É O JOGO: antes deste ponto, os do jogo
          * clicado só subiam no quadro seguinte. */
@@ -5813,7 +6081,7 @@ fn apply_input(
         if confirm || cancel {
             if cancel {
                 match target {
-                    layout::Typing::SystemText => {use zeroize::Zeroize;ui.system.draft.zeroize();ui.system.typing=None;ui.system.update_token=false;},
+                    layout::Typing::SystemText => {use zeroize::Zeroize;ui.system.draft.zeroize();ui.system.typing=None;ui.system.update_token=false;ui.system.ra_step=0;ui.system.ra_user.clear();},
                     layout::Typing::BridgeText => {ui.bridge.draft.clear();ui.bridge.editing=None;},
                     layout::Typing::Search => ui.query.clear(),
                     layout::Typing::SourceUrl => ui.source_draft.clear(),
@@ -5940,15 +6208,26 @@ fn apply_input(
             }
             return;
         }
-        // LB/RB trocam a aba de baixo: visão geral, ou as conquistas.
-        if pending.tab_prev || pending.tab_next {
+        /* LB/RB andam pela galeria (o trailer e as capturas da loja), circulando; os
+         * gatilhos (LT/RT) trocam a aba de baixo: visão geral, ou as conquistas. */
+        if ui.media_count > 0 {
+            if pending.tab_next {
+                ui.media_index = (ui.media_index + 1) % ui.media_count;
+            }
+            if pending.tab_prev {
+                ui.media_index = (ui.media_index + ui.media_count - 1) % ui.media_count;
+            }
+        }
+        if pending.filter_prev || pending.filter_next {
             ui.detail_tab = 1 - ui.detail_tab.min(1);
         }
         if ui.detail_tab == 1 {
-            // Três colunas na faixa de baixo: uma linha tem três conquistas.
-            ui.achievement_row = ui.achievement_row.saturating_add(pending.down as usize)
+            // Três colunas: uma fileira tem três conquistas. Para na última janela cheia,
+            // a mesma em que o desenho para de rolar.
+            let fim = ui.achievements.len().div_ceil(3).saturating_sub(ui.achievement_rows_fit.get().max(1));
+            ui.achievement_row = ui.achievement_row.min(fim).saturating_add(pending.down as usize)
                 .saturating_sub(pending.up as usize)
-                .min(ui.achievements.len().div_ceil(3).saturating_sub(1));
+                .min(fim);
         }
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
@@ -6030,7 +6309,7 @@ fn apply_input(
             match layout::HeaderAction::at(at) {
                 layout::HeaderAction::Mode(index) => {
                     ui.screen = layout::Screen::Library;
-                    ui.mode = library::Mode::ALL[index.min(2)];
+                    ui.mode = library::Mode::ALL[index.min(library::Mode::ALL.len() - 1)];
                     // Trocar de filtro muda quem está visível; o item em foco
                     // pode ter saído da lista.
                     ui.selected = 0;

@@ -2717,6 +2717,11 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
     /* O INSTALADOR RECONHECIDO PELO BINÁRIO GANHA: a pasta de um repack tem
      * outros `.exe` (o QuickSFV da FitGirl) que não são o jogo. Depois da
      * descompactação o jogo costuma estar uma pasta abaixo, e a busca desce. */
+    /* ROM DE CONSOLE NÃO É JOGO DE PC: vai para os Clássicos, com o emulador
+     * do sistema dela, e não para a Biblioteca como um executável que não há. */
+    if !tem_arquivo && crate::emulators::has_rom(pasta).is_some() {
+        return (pasta.to_string_lossy().to_string(), "classico".into());
+    }
     if !tem_arquivo {
         if let Some(setup) = crate::instalador::achar(pasta) {
             return (setup.to_string_lossy().to_string(), "instalar".into());

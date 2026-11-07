@@ -1,4 +1,4 @@
-﻿//! A Biblioteca, o Catálogo e a fila de downloads com a cara do console.
+//! A Biblioteca, o Catálogo e a fila de downloads com a cara do console.
 //!
 //! A MESMA MOLDURA DA HOME: 1760 de largura em 1920×1080, centrada e escalada
 //! pela menor proporção, marca à esquerda, perfil e relógio numa cápsula à
@@ -301,16 +301,19 @@ fn action(
     x: f32, y: f32, w: f32, h: f32, glyph: char, label: &str,
     active: bool, focused: bool, badge: u32, color: Color, s: f32,
 ) {
+    // Como na Home: no foco a pílula fica branca, com texto escuro, e afunda no toque.
+    let _ = color;
     if focused {
         let press = motion::bump(ui.motion.press.linear(0.0, motion::PRESS));
         let inset = 4.0 * s * press;
-        glass::lens(list, x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, h * 0.5 - inset, 1.0, color, s);
+        list.glow(x + w * 0.5, y + h * 0.5, w * 0.6, h * 1.3, alpha(glass::WHITE, 0.14));
+        list.glass(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, alpha(glass::WHITE, 0.96), glass::WHITE, 1.2 * s, h * 0.5 - inset);
     } else if active {
-        glass::lens(list, x, y, w, h, h * 0.5, 0.45, color, s);
+        glass::lens(list, x, y, w, h, h * 0.5, 0.45, layout::HOME_ACCENT, s);
     } else {
         glass::panel(list, x, y, w, h, h * 0.5, s);
     }
-    let ink = if focused || active { glass::TEXT } else { glass::SOFT };
+    let ink = if focused { glass::INK } else if active { glass::TEXT } else { glass::SOFT };
     let size = 26.0 * s;
     symbol(list, atlas.font(fonts.system_icons), glyph, x + h * 0.40, y + (h - size) * 0.5, size, ink);
     let body = atlas.font(fonts.sub);
@@ -351,10 +354,23 @@ pub fn draw_library(
     let s = f.s;
     let m = &ui.motion;
     let last = (SOURCES.len() - 1) as f32;
-    // A luz do fundo e a cor da aba atravessam junto com a troca de aba.
+    // A cor de destaque é a da Home; as luzes do fundo ainda andam com a troca de aba.
     let color_at = m.tab_color.get(ui.source_filter as f32);
-    let light = tint_at(color_at);
-    glass::backdrop_with_art(list, width, height, light, color_at / last, if ui.console_art { 0.16 } else { 0.0 });
+    let light = layout::HOME_ACCENT;
+    glass::backdrop_with_art(list, width, height, light, color_at / last, if ui.console_art { 0.10 } else { 0.0 });
+    /* A ARTE DO JOGO EM FOCO NO FUNDO, como na Home: ocupa o alto da tela, apagada e
+     * fundindo no preto antes da grade, e troca (com o fade) a cada capa em que o foco para. */
+    if ui.home_hero || ui.hero_prev_slice >= 0 {
+        let art_h = (height * 0.62).round();
+        // A arte anterior sumindo e a do jogo em foco acendendo, cada uma na sua vaga.
+        let _ = list.hero_art(ui, 0.0, 0.0, width, art_h, 0.55, 0.70, 0.0);
+        let ink = glass::INK;
+        list.ramp(0.0, 0.0, (width * 0.55).round(), art_h, alpha(ink, 0.80), alpha(ink, 0.0), 0.0);
+        list.shade(0.0, art_h * 0.30, width, art_h * 0.70 + 1.0, ink, 0.0);
+        // Abaixo da arte, o mesmo preto em que ela funde: sem isso a borda dela virava
+        // uma linha contra as luzes do fundo.
+        list.rect(0.0, art_h, width, height - art_h, ink, 0.0);
+    }
 
     top_bar(list, theme, atlas, fonts, ui, f);
     tabs(list, atlas, fonts, ui, f);
@@ -421,12 +437,17 @@ fn tabs(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Fram
         _ => (ui.source_filter, 0.0),
     };
     let at = m.tab_lens.get(target as f32);
-    let strength = mix(0.42, 1.0, m.tab_on.get(on));
+    let lens_on = m.tab_on.get(on);
     glass::panel(list, f.x, y, f.w, h, h * 0.5, s);
     let press = if on > 0.5 { motion::bump(m.press.linear(0.0, motion::PRESS)) } else { 0.0 };
     let inset = 5.0 * s * press;
-    glass::lens(list, f.x + 6.0 * s + at * (bw + gap) + inset, y + 6.0 * s + inset,
-        bw - inset * 2.0, h - 12.0 * s - inset * 2.0, (h - 12.0 * s) * 0.5, strength, tint_at(at), s);
+    // A lente branca da Home: sólida com o foco nas abas, um marcador de vidro quando não.
+    let (lx, ly, lw, lh) = (f.x + 6.0 * s + at * (bw + gap) + inset, y + 6.0 * s + inset, bw - inset * 2.0, h - 12.0 * s - inset * 2.0);
+    // Líquida: estica no caminho e afina, e volta ao tamanho quando chega.
+    let (sx, sy) = motion::stretch(target as f32 - at);
+    let (lx, ly, lw, lh) = (lx - lw * (sx - 1.0) * 0.5, ly - lh * (sy - 1.0) * 0.5, lw * sx, lh * sy);
+    list.glow(lx + lw * 0.5, ly + lh * 0.5, lw * 0.6, lh * 1.3, alpha(glass::WHITE, 0.14 * lens_on));
+    list.glass(lx, ly, lw, lh, alpha(glass::WHITE, mix(0.12, 0.96, lens_on)), alpha(glass::WHITE, mix(0.30, 1.0, lens_on)), 1.2 * s, lh * 0.5);
 
     let body = atlas.font(fonts.sub);
     let icons = atlas.font(fonts.system_icons);
@@ -438,12 +459,12 @@ fn tabs(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Fram
         let room = bw - 32.0 * s - glyph - 12.0 * s;
         let lw = body.measure(label).min(room);
         let start = lx + (bw - glyph - 12.0 * s - lw) * 0.5;
-        let tint = layout::source_tint(i);
+        let tint = layout::HOME_ACCENT;
         let lit = if open { 1.0 } else { e };
-        symbol(list, icons, source_glyph(i), start, y + (h - glyph) * 0.5, glyph,
-            mix_color(glass::FAINT, mix_color(glass::TEXT, tint, 0.35), lit));
-        text(list, body, start + glyph + 12.0 * s, y + (h - body.line_height) * 0.5, label, room,
-            mix_color(glass::SOFT, glass::TEXT, lit));
+        // Sob a lente branca acesa, as letras escurecem.
+        let ink = mix_color(mix_color(glass::SOFT, glass::TEXT, lit), glass::INK, e * lens_on);
+        symbol(list, icons, source_glyph(i), start, y + (h - glyph) * 0.5, glyph, ink);
+        text(list, body, start + glyph + 12.0 * s, y + (h - body.line_height) * 0.5, label, room, ink);
         // A aba aberta guarda um traço de luz quando o foco anda por outra.
         if open && (at - i as f32).abs() > 0.5 {
             let bar = 36.0 * s;
@@ -463,7 +484,8 @@ fn spotlight(
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
     let x = f.x + 8.0 * s;
-    let max = f.w - 1000.0 * s;
+    // À esquerda dos filtros e da busca (que agora têm um lugar para cada filtro).
+    let max = f.w - 1120.0 * s;
     let ty = BAR_Y * s + 2.0 * s;
     let my = ty + title.line_height + 6.0 * s;
     let ph = micro_bold.line_height + 8.0 * s;
@@ -536,10 +558,16 @@ fn spotlight(
             run(list, micro, pen + w, my, x + max - pen - w, &[noun, mode, status], glass::SOFT);
         }
     }
-    // O nome novo chega deslizando, junto com o anel.
-    let p = ui.motion.card_focus.ease(0.0, motion::CARD_FOCUS);
-    if p < 1.0 {
-        list.shift_fade(at, 0.0, (1.0 - p) * 10.0 * s, mix(0.25, 1.0, p));
+    // O nome novo chega deslizando, junto com o anel; na troca de aba, vem do lado dela.
+    let m = &ui.motion;
+    if m.grid_in.running() && m.grid_dir != 0.0 {
+        let p = m.grid_in.spring(0.0, motion::TAB_SLIDE - 0.10);
+        list.shift_fade(at, (1.0 - p) * m.grid_dir * 120.0 * s, 0.0, p);
+    } else {
+        let p = m.card_focus.spring(0.0, motion::CARD_FOCUS);
+        if p < 1.0 {
+            list.shift_fade(at, 0.0, (1.0 - p) * 12.0 * s, mix(0.2, 1.0, p));
+        }
     }
 }
 
@@ -606,33 +634,40 @@ fn toolbar(list: &mut QuadList, _theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let m = &ui.motion;
     let h = 64.0 * s;
     let y = BAR_Y * s + 8.0 * s;
-    let search_w = 400.0 * s;
-    let seg_w = 168.0 * s;
-    let seg_total = seg_w * 3.0 + 12.0 * s;
+    let search_w = 340.0 * s;
+    let body = atlas.font(fonts.sub);
+    // Um lugar para CADA filtro: eram três vagas para quatro, e o quarto ("Recentes")
+    // caía dentro da busca.
+    let modes = Mode::ALL.len();
+    let seg_w = Mode::ALL.iter().map(|m| body.measure(m.label())).fold(0.0f32, f32::max) + 44.0 * s;
+    let seg_total = seg_w * modes as f32 + 12.0 * s;
     let search_x = f.x + f.w - search_w;
     let seg_x = search_x - 18.0 * s - seg_total;
-    let body = atlas.font(fonts.sub);
 
-    // Os três filtros num trilho só, com a lente que desliza entre eles.
+    // Os filtros num trilho só, com a lente branca que desliza entre eles.
     let mode_index = Mode::ALL.iter().position(|mode| *mode == ui.mode).unwrap_or(0);
     let (target, on) = match ui.focus {
-        Focus::Header(i) | Focus::Modes(i) if i < 3 => (i, 1.0),
+        Focus::Header(i) | Focus::Modes(i) if i < modes => (i, 1.0),
         _ => (mode_index, 0.0),
     };
     let at = m.mode_lens.get(target as f32);
+    let lens_on = m.mode_on.get(on);
     glass::panel(list, seg_x, y, seg_total, h, h * 0.5, s);
     let press = if on > 0.5 { motion::bump(m.press.linear(0.0, motion::PRESS)) } else { 0.0 };
     let inset = 4.0 * s * press;
-    glass::lens(list, seg_x + 6.0 * s + at * seg_w + inset, y + 6.0 * s + inset,
-        seg_w - inset * 2.0, h - 12.0 * s - inset * 2.0, (h - 12.0 * s) * 0.5,
-        mix(0.38, 1.0, m.mode_on.get(on)), light, s);
+    let (lx, ly, lw, lh) = (seg_x + 6.0 * s + at * seg_w + inset, y + 6.0 * s + inset, seg_w - inset * 2.0, h - 12.0 * s - inset * 2.0);
+    let (sx, sy) = motion::stretch(target as f32 - at);
+    let (lx, ly, lw, lh) = (lx - lw * (sx - 1.0) * 0.5, ly - lh * (sy - 1.0) * 0.5, lw * sx, lh * sy);
+    list.glow(lx + lw * 0.5, ly + lh * 0.5, lw * 0.6, lh * 1.3, alpha(glass::WHITE, 0.14 * lens_on));
+    list.glass(lx, ly, lw, lh, alpha(glass::WHITE, mix(0.12, 0.96, lens_on)), alpha(glass::WHITE, mix(0.30, 1.0, lens_on)), 1.2 * s, lh * 0.5);
     for (i, mode) in Mode::ALL.iter().enumerate() {
         let e = (1.0 - (i as f32 - at).abs()).clamp(0.0, 1.0);
         let lit = if i == mode_index { 1.0 } else { e };
         let label = mode.label();
         let lw = body.measure(label);
+        let ink = mix_color(mix_color(glass::SOFT, glass::TEXT, lit), glass::INK, e * lens_on);
         list.text(body, seg_x + 6.0 * s + i as f32 * seg_w + (seg_w - lw) * 0.5,
-            y + (h - body.line_height) * 0.5, label, mix_color(glass::SOFT, glass::TEXT, lit));
+            y + (h - body.line_height) * 0.5, label, ink);
     }
 
     // A busca.
@@ -703,7 +738,11 @@ fn tiles(
             let at = list.mark();
             let playing = !ui.running_target.is_empty() && ui.running_target == library.target(game);
             let art = (m.arte.opacidade(game as u32), m.arte.antes(game as u32));
-            tile(list, theme, atlas, fonts, library, game, x, y, cover_w, cover_h, s, focus, playing, light, art);
+            // O trailer no lugar da capa: só na capa em foco, depois dos três segundos.
+            let video = (grid_focus && ui.grid_preview == Some(slot) && slot == ui.selected && ui.media_ready)
+                .then(|| m.media_in.ease(0.0, motion::MEDIA_IN))
+                .unwrap_or(0.0);
+            tile(list, theme, atlas, fonts, library, game, x, y, cover_w, cover_h, s, focus, playing, light, art, video);
             // Sem custo guardado: sai da posição, e parada não muda nada.
             let out = ((g.y - y).max(y + cover_h - (g.y + g.height)) / cover_h).clamp(0.0, 1.0);
             let k = (1.0 - EDGE_SHRINK * out) * pull;
@@ -711,10 +750,21 @@ fn tiles(
                 list.scale_from(at, x + cover_w * 0.5, y + cover_h * 0.5, k);
             }
             if cascading {
-                let k = (row.saturating_sub(top_row) * g.columns + column) as f32;
-                let p = m.grid_in.ease(k.min(CASCADE_MAX) * CASCADE_STEP, motion::SECTION_IN);
-                if p < 1.0 {
-                    list.shift_fade(at, (1.0 - p) * m.grid_dir * 56.0 * s, (1.0 - p) * 34.0 * s, p);
+                if m.grid_dir != 0.0 {
+                    /* TROCA DE ABA: a grade inteira desliza do lado da aba nova, como uma
+                     * página, com a curva de mola; cada coluna um tiquinho atrás da outra
+                     * dá a leitura de material, sem virar onda. */
+                    let lag = column as f32 * 0.012;
+                    let p = m.grid_in.spring(lag, motion::TAB_SLIDE - 0.10);
+                    if p < 1.0 {
+                        list.shift_fade(at, (1.0 - p) * m.grid_dir * 340.0 * s, 0.0, p.min(1.0));
+                    }
+                } else {
+                    let k = (row.saturating_sub(top_row) * g.columns + column) as f32;
+                    let p = m.grid_in.ease(k.min(CASCADE_MAX) * CASCADE_STEP, motion::SECTION_IN);
+                    if p < 1.0 {
+                        list.shift_fade(at, 0.0, (1.0 - p) * 34.0 * s, p);
+                    }
                 }
             }
         }
@@ -755,6 +805,7 @@ fn tiles(
 fn tile(
     list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, library: &Library, game: usize,
     x: f32, y: f32, w: f32, h: f32, s: f32, focus: f32, playing: bool, light: Color, (art, antes): (f32, i32),
+    video: f32,
 ) {
     let r = 14.0 * s;
     let start = list.mark();
@@ -775,6 +826,20 @@ fn tile(
         let at = list.mark();
         list.cover(x, y, w, h, library.cover[game] as u32, r);
         list.shift_fade(at, 0.0, 0.0, art);
+    }
+    // O trailer por cima da capa, recortado no formato dela (o meio do quadro), e o nome
+    // do jogo no pé, porque a capa com o título sumiu.
+    if video > 0.0 {
+        list.media(x, y, w, h, video, 0.5, r);
+        list.shade(x, y + h * 0.55, w, h * 0.45, alpha(glass::INK, 0.90 * video), r);
+        let font = atlas.font(fonts.micro_bold);
+        let at = list.mark();
+        wrap_bottom(list, font, x + 12.0 * s, y + h - 12.0 * s, library.title(game), w - 24.0 * s, 2, glass::TEXT);
+        list.shift_fade(at, 0.0, 0.0, video);
+        // Um selo pequeno de "tocando", no canto.
+        let d = 28.0 * s;
+        list.glass(x + w - d - 9.0 * s, y + 9.0 * s, d, d, alpha(glass::INK, 0.6 * video), alpha(glass::WHITE, 0.5 * video), 1.0 * s, d * 0.5);
+        symbol(list, atlas.font(fonts.system_icons), icon::PLAY, x + w - d - 9.0 * s + d * 0.26, y + 9.0 * s + d * 0.24, d * 0.52, alpha(light, video));
     }
     // Aro fino em repouso; no foco quem desenha a borda é o anel.
     list.glass(x, y, w, h, [0.0; 4], alpha(glass::WHITE, mix(0.18, 0.05, focus)), 1.1 * s, r);

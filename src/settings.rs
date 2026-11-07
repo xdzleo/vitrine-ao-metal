@@ -27,13 +27,15 @@ pub struct Settings {
     /// Jogos sempre na tela do console: ela vira a principal do Windows e
     /// janelas de jogo que aparecem em outra tela são trazidas para ela.
     pub games_follow: bool,
+    /// Animar mesmo com as animações do Windows desligadas ("animacoes=sempre").
+    pub animations_always: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { bridge_auto:true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true }
+        Self { bridge_auto:true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false }
     }
 }
 
@@ -68,6 +70,7 @@ fn parse(text: &str) -> Settings {
             out.sound = matches!(value.trim(), "1" | "sim" | "true");
         }
         if key.trim() == "tela" { out.monitor = value.trim().to_string(); }
+        if key.trim() == "animacoes" { out.animations_always = matches!(value.trim(), "sempre" | "1" | "sim"); }
         if key.trim() == "jogos_na_tela" { out.games_follow = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "icones_controle" {
             out.controller_icons = crate::controller_glyphs::Preference::parse(value.trim());
@@ -94,8 +97,8 @@ pub fn save(settings: &Settings) {
 }
 
 fn serialize(settings: &Settings) -> String {
-    format!("# Preferencias da Vitrine. Uma por linha, chave=valor.\nsom={}\nicones_controle={}\nassistente_apps={}\ntela={}\njogos_na_tela={}\n",
-        u8::from(settings.sound),settings.controller_icons.key(),u8::from(settings.bridge_auto),settings.monitor,u8::from(settings.games_follow))
+    format!("# Preferencias da Vitrine. Uma por linha, chave=valor.\nsom={}\nicones_controle={}\nassistente_apps={}\ntela={}\njogos_na_tela={}\nanimacoes={}\n",
+        u8::from(settings.sound),settings.controller_icons.key(),u8::from(settings.bridge_auto),settings.monitor,u8::from(settings.games_follow),if settings.animations_always { "sempre" } else { "windows" })
 }
 
 #[cfg(test)]
@@ -135,10 +138,12 @@ mod tests {
 
     #[test]
     fn a_volta_preserva_a_escolha() {
-        for preference in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation] {
-            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false };
+        for (n, preference) in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation].into_iter().enumerate() {
+            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0 };
             assert_eq!(parse(&serialize(&original)),original);
         }
+        assert!(!parse("som=1\n").animations_always, "sem a linha, segue o Windows");
+        assert!(parse("animacoes=sempre\n").animations_always);
         assert_eq!(parse("som=1\n").controller_icons,crate::controller_glyphs::Preference::Auto);
         assert_eq!(parse("icones_controle=corrompido\n").controller_icons,crate::controller_glyphs::Preference::Auto);
     }

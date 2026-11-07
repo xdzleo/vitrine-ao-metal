@@ -97,6 +97,371 @@ pub(crate) fn button(
     );
 }
 
+/// Uma etiqueta pequena (Instalado, a loja, a nota). Devolve a largura.
+fn chip(list: &mut QuadList, f: &Font, x: f32, y: f32, h: f32, label: &str, fill: Color, rim: Color, ink: Color) -> f32 {
+    let w = f.measure(label) + h * 0.9;
+    list.glass(x, y, w, h, fill, rim, h * 0.03, h * 0.32);
+    list.text(f, x + h * 0.45, y + (h - f.line_height) * 0.5, label, ink);
+    w
+}
+
+/// A HOME.
+///
+/// A arte do jogo em destaque ocupa a tela inteira, e o destaque é sempre o jogo em
+/// foco: andar na prateleira troca a arte, o título e a ficha, como num console. O
+/// menu é uma barra de pílulas com uma lente branca que desliza; os cartões se erguem,
+/// ganham um anel que anda de capa em capa e afundam no toque. A navegação é a de
+/// antes (fileira 0 menu, 1 destaque, 2 prateleira): só o desenho mudou.
+#[allow(clippy::too_many_arguments)]
+fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Library, ui: &UiState, w: f32, h: f32) {
+    use crate::theme::rgb;
+    let scale = (w / 1920.).min(h / 1080.);
+    let s = |v: f32| v * scale;
+    let x0 = (w - s(1760.)) * 0.5;
+    let m = &ui.motion;
+    let accent = crate::layout::HOME_ACCENT;
+    let ink = glass::INK;
+    let white = glass::WHITE;
+    let body = atlas.font(fonts.sub);
+    let small = atlas.font(fonts.micro);
+    let small_b = atlas.font(fonts.micro_bold);
+    let tiny_b = atlas.font(fonts.tiny_bold);
+    let big = atlas.font(fonts.hero_title);
+    let mid = atlas.font(fonts.detail_title);
+    let icons = atlas.font(fonts.system_icons);
+    let row = ui.console.row;
+    let enter = |k: usize| m.console_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
+    let lift = |p: f32| (1.0 - p) * s(28.);
+    let press = motion::bump(m.press.linear(0., motion::PRESS));
+    let row_at = m.home_row.get(row as f32);
+
+    let feature = ui.home_feature as usize;
+    let game = (feature < lib.len()).then_some(feature);
+    let info = ui.home_info.as_ref().filter(|_| game.is_some());
+
+    /* ---------------- fundo: a arte do jogo em destaque ---------------- */
+    glass::backdrop(list, w, h, accent, 0.0);
+    // A arte larga é 1536×496: cobrindo a tela inteira ela seria ampliada mais de duas
+    // vezes e ficaria borrada. Ocupando o alto da tela, a ampliação cai para ~1,5×, e a
+    // base funde no preto, onde fica a prateleira.
+    let art_h = (h * 0.74).round();
+    // Enquanto a arte larga do jogo novo não chegou (ou acende), a capa DELE faz a base:
+    // o fundo nunca fica com a arte do jogo anterior parada.
+    if !ui.home_hero || m.hero_swap.running() {
+        if let Some(i) = game.filter(|&i| lib.cover[i] >= 0) {
+            list.cover_fill(w * 0.46, 0., w * 0.54, art_h, lib.cover[i] as u32, 0.);
+        }
+    }
+    // A arte anterior sumindo e a do jogo em destaque acendendo, cada uma na sua vaga.
+    let _ = list.hero_art(ui, 0., 0., w, art_h, 1.0, 0.70, 0.);
+    // Leitura: escuro à esquerda, desvanecendo até o meio; base fundindo no preto.
+    let split = (w * 0.16).round();
+    list.rect(0., 0., split, art_h, alpha(ink, 0.88), 0.);
+    list.ramp(split, 0., (w * 0.52).round(), art_h, alpha(ink, 0.88), alpha(ink, 0.0), 0.);
+    list.shade(0., art_h * 0.42, w, art_h * 0.58 + 1., ink, 0.);
+    list.rect(0., art_h, w, h - art_h, ink, 0.);
+    list.glow(x0 + s(260.), s(560.), s(760.), s(420.), alpha(accent, 0.10 + 0.06 * (1.0 - row_at.min(1.0))));
+
+    /* ---------------- topo: marca, pílulas, perfil ---------------- */
+    let at_top = list.mark();
+    let top = s(38.);
+    let bar_h = s(64.);
+    let brand = atlas.font(fonts.brand);
+    if ui.console_art {
+        list.push(Quad { rect: [x0, top + s(8.), s(48.), s(48.)], fill: [1.; 4], params: [s(12.), 0., 8., 0.], uv: [0., 0., 1., 1.], ..Default::default() });
+    }
+    list.tracked_text(brand, x0 + s(64.), top + (bar_h - brand.line_height) * 0.5, "VITRINE", glass::TEXT, s(3.));
+
+    // Perfil e relógio à direita.
+    let clock_w = body.measure(&ui.console_clock);
+    let tag = ui.gamertag.as_deref().unwrap_or("Convidado");
+    let tag_w = small_b.measure(tag).min(s(220.));
+    let pill_w = s(8.) + s(48.) + s(14.) + tag_w + s(22.) + s(1.) + s(20.) + clock_w + s(26.);
+    let pill_x = x0 + s(1760.) - pill_w;
+    list.glass(pill_x, top, pill_w, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
+    if ui.avatar >= 0 {
+        list.icon(pill_x + s(8.), top + s(8.), s(48.), s(48.), ui.avatar as u32, s(24.));
+        list.glass(pill_x + s(8.), top + s(8.), s(48.), s(48.), glass::INK_CLEAR, alpha(accent, 0.9), s(2.), s(24.));
+    } else {
+        glass::orb(list, pill_x + s(8.), top + s(8.), s(48.), accent, scale);
+    }
+    let tag_x = pill_x + s(70.);
+    text(list, small_b, tag_x, top + (bar_h - small_b.line_height) * 0.5, tag, tag_w, glass::TEXT);
+    let div_x = tag_x + tag_w + s(22.);
+    list.rect(div_x, top + s(18.), s(1.), bar_h - s(36.), alpha(white, 0.18), 0.);
+    list.text_centered_y(body, div_x + s(20.), top, bar_h, &ui.console_clock, glass::TEXT);
+
+    // As sete entradas do menu: cinco pílulas com rótulo e, junto do perfil, duas
+    // redondas só com ícone (Configurações e Energia), como num console.
+    let labels = ["Biblioteca", "Catálogo", "Downloads", "Aplicativos", "Amigos", "Configurações", "Energia"];
+    let glyphs = [icon::LIBRARY, icon::SHOP, icon::DOWNLOAD, icon::APPS, icon::ACCOUNT, icon::SETTINGS, icon::POWER];
+    let glyph = s(24.);
+    let pad = s(24.);
+    let inner = bar_h - s(12.);
+    let mut xs = [0f32; 7];
+    let mut ws = [0f32; 7];
+    let tabs_x = x0 + s(300.);
+    let mut pen = tabs_x + s(6.);
+    for i in 0..5 {
+        xs[i] = pen;
+        ws[i] = pad + glyph + s(10.) + body.measure(labels[i]) + pad;
+        pen += ws[i] + s(4.);
+    }
+    let tabs_w = pen - s(4.) + s(6.) - tabs_x;
+    ws[6] = bar_h;
+    xs[6] = pill_x - s(14.) - bar_h;
+    ws[5] = bar_h;
+    xs[5] = xs[6] - s(10.) - bar_h;
+    list.glass(tabs_x, top, tabs_w, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
+    for i in 5..7 {
+        list.glass(xs[i], top, bar_h, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
+    }
+    // A lente: anda entre posições de larguras diferentes e muda de forma no caminho
+    // (pílula ↔ círculo). Acesa e branca com o foco no menu; um marcador quando não.
+    let nav_on = (1. - row_at).clamp(0., 1.);
+    let nav_at = m.nav.get(if row == 0 { ui.console.selected as f32 } else { 0. }).clamp(0., 6.);
+    let i0 = (nav_at.floor() as usize).min(6);
+    let i1 = (i0 + 1).min(6);
+    let f = nav_at - i0 as f32;
+    let geo = |i: usize| if i < 5 { (xs[i], top + s(6.), ws[i], inner) } else { (xs[i], top, ws[i], bar_h) };
+    let (ax, ay, aw, ah) = geo(i0);
+    let (bx, by, bw, bh) = geo(i1);
+    let (mut lx, mut ly, mut lw, mut lh) = (motion::mix(ax, bx, f), motion::mix(ay, by, f), motion::mix(aw, bw, f), motion::mix(ah, bh, f));
+    if row == 0 {
+        let inset = s(3.) * press;
+        lx += inset; ly += inset; lw -= inset * 2.; lh -= inset * 2.;
+        // Líquida: estica no caminho e afina, e volta ao tamanho quando chega.
+        let (sx, sy) = motion::stretch(ui.console.selected as f32 - nav_at);
+        let (nw, nh) = (lw * sx, lh * sy);
+        lx -= (nw - lw) * 0.5; ly -= (nh - lh) * 0.5; lw = nw; lh = nh;
+    }
+    list.glow(lx + lw * 0.5, ly + lh * 0.5, lw * 0.7, lh * 1.4, alpha(white, 0.16 * nav_on));
+    list.glass(lx, ly, lw, lh, alpha(white, motion::mix(0.12, 0.96, nav_on)), alpha(white, motion::mix(0.30, 1.0, nav_on)), s(1.2), lh * 0.5);
+    for i in 0..7 {
+        let e = (1. - (i as f32 - nav_at).abs()).clamp(0., 1.);
+        let lit = mix_color(glass::SOFT, glass::TEXT, e);
+        let color = mix_color(lit, ink, e * nav_on);
+        let (gx, gy, gw, gh) = geo(i);
+        if i < 5 {
+            symbol(list, icons, glyphs[i], gx + pad, gy + (gh - glyph) * 0.5, glyph, color);
+            list.text(body, gx + pad + glyph + s(10.), gy + (gh - body.line_height) * 0.5, labels[i], color);
+        } else {
+            symbol(list, icons, glyphs[i], gx + (gw - glyph) * 0.5, gy + (gh - glyph) * 0.5, glyph, color);
+        }
+    }
+    let p = m.console_in.ease(0., motion::SECTION_IN);
+    list.shift_fade(at_top, 0., -(1.0 - p) * s(16.), p);
+
+    /* ---------------- destaque ---------------- */
+    let fp = m.feature_in.ease(0., motion::FEATURE_IN);
+    let at = list.mark();
+    let tx = x0;
+    let mut y = s(196.);
+    let running = !ui.running_name.is_empty() && ui.home_feature == ui.home_running;
+    let eyebrow = if running {
+        "JOGANDO AGORA"
+    } else if game.is_none() {
+        "BEM-VINDO À VITRINE"
+    } else if (if row == 2 { ui.console.selected } else { ui.console.pick }) > 0 {
+        "NA SUA BIBLIOTECA"
+    } else {
+        "CONTINUE DE ONDE PAROU"
+    };
+    list.glow(tx + s(5.), y + small_b.line_height * 0.5, s(14.), s(14.), alpha(accent, 0.8));
+    list.rect(tx, y + small_b.line_height * 0.5 - s(5.), s(10.), s(10.), accent, s(5.));
+    list.tracked_text(small_b, tx + s(22.), y, eyebrow, accent, s(2.5));
+    y += s(40.);
+    let name = if running {
+        ui.running_name.as_str()
+    } else {
+        game.map(|i| lib.title(i)).unwrap_or("Seu próximo jogo começa aqui")
+    };
+    let limit = s(1060.);
+    if big.measure(name) <= limit {
+        list.text(big, tx - s(4.), y, name, glass::TEXT);
+        y += big.line_height * 0.98;
+    } else {
+        for line in mid.wrap(name, limit, 2).iter() {
+            list.text(mid, tx - s(2.), y, line, glass::TEXT);
+            y += mid.line_height;
+        }
+        y += s(10.);
+    }
+    // Ano · estúdio · gêneros, quando a loja já respondeu.
+    if let Some(info) = info {
+        let mut meta = String::new();
+        for part in [info.year.as_str(), info.developers.as_str(), info.genres.as_str()] {
+            if part.is_empty() { continue; }
+            if !meta.is_empty() { meta.push_str("  ·  "); }
+            meta.push_str(part);
+        }
+        if !meta.is_empty() {
+            text(list, tiny_b, tx, y, &meta, s(980.), glass::SOFT);
+            y += s(44.);
+        }
+    }
+    // Etiquetas.
+    if let Some(i) = game {
+        let ch = s(36.);
+        let mut cx = tx;
+        cx += chip(list, small_b, cx, y, ch, if running { "Em execução" } else { "Instalado" }, alpha(accent, 0.18), alpha(accent, 0.55), accent) + s(10.);
+        cx += chip(list, small_b, cx, y, ch, lib.source[i].label(), alpha(white, 0.10), alpha(white, 0.22), glass::TEXT) + s(10.);
+        if let Some(info) = info {
+            if info.metacritic > 0 {
+                let mut nota = [0u8; 16];
+                let txt = {
+                    use std::io::Write;
+                    let mut c = std::io::Cursor::new(&mut nota[..]);
+                    let _ = write!(c, "Metacritic {}", info.metacritic);
+                    let n = c.position() as usize;
+                    std::str::from_utf8(&nota[..n]).unwrap_or("")
+                };
+                let (fill, rim) = match info.metacritic { 75.. => (rgb(0x2fbf71), rgb(0x6fe3a1)), 50.. => (rgb(0xc9a227), rgb(0xf0d06a)), _ => (rgb(0xc8483f), rgb(0xf08a80)) };
+                cx += chip(list, small_b, cx, y, ch, txt, alpha(fill, 0.30), alpha(rim, 0.6), glass::TEXT) + s(10.);
+            }
+            if info.controller == 2 {
+                chip(list, small_b, cx, y, ch, "Suporte a controle", alpha(white, 0.10), alpha(white, 0.22), glass::TEXT);
+            }
+        }
+        y += ch + s(22.);
+    }
+    // A frase da loja, em até duas linhas.
+    let blurb = if running {
+        "O jogo continua aberto. Volte quando quiser."
+    } else if let Some(info) = info.filter(|i| !i.description.is_empty()) {
+        info.description.as_str()
+    } else if game.is_some() {
+        "Instalado neste PC e pronto para jogar."
+    } else {
+        "Seus jogos instalados aparecem aqui automaticamente."
+    };
+    for line in body.wrap(blurb, s(860.), 2).iter() {
+        list.text(body, tx, y, line, glass::SOFT);
+        y += body.line_height;
+    }
+    let fade_block = list.mark();
+    list.shift_fade(at, (1.0 - fp) * s(40.) * m.feature_dir, 0., fp);
+    let _ = fade_block;
+
+    // O botão principal: vidro em repouso, sólido e branco com o foco, afunda no toque.
+    let at_btn = list.mark();
+    let hero_on = m.hero.get(if row == 1 { 1. } else { 0. });
+    let action = if running { "[A] Retomar" } else if game.is_some() { "[A] Ver jogo" } else { "[A] Abrir biblioteca" };
+    let by = (y + s(26.)).max(s(548.)).min(s(580.));
+    let bh = s(64.);
+    let bw = s(260.);
+    list.glow(tx + bw * 0.5, by + bh * 0.6, bw * 0.75, bh * 1.2, alpha(accent, 0.35 * hero_on));
+    list.glass(tx, by, bw, bh, mix_color(alpha(white, 0.10), alpha(white, 0.97), hero_on), alpha(white, motion::mix(0.30, 1.0, hero_on)), s(1.3), bh * 0.5);
+    let tc = mix_color(glass::TEXT, ink, hero_on);
+    list.prompt(chip_font(atlas, fonts), ui, tx + s(30.), by + (bh - chip_font(atlas, fonts).line_height) * 0.5, action, tc);
+    let k = 1.0 + 0.05 * hero_on - if row == 1 { 0.07 * press } else { 0. };
+    list.scale_from(at_btn, tx + bw * 0.5, by + bh * 0.5, k);
+    // Ao lado, o que a ficha oferece.
+    if game.is_some() && !running {
+        let at_hint = list.mark();
+        list.text(small, tx + bw + s(28.), by + (bh - small.line_height) * 0.5, "Ficha, conquistas e saves", glass::SOFT);
+        list.shift_fade(at_hint, 0., 0., 0.55 + 0.45 * hero_on);
+    }
+    let p = enter(0);
+    list.shift_fade(at, 0., lift(p), p);
+
+    /* ---------------- prateleira ---------------- */
+    let at = list.mark();
+    let label_y = s(664.);
+    list.tracked_text(small_b, x0, label_y, "JOGADOS RECENTEMENTE", alpha(glass::TEXT, 0.72), s(2.5));
+    let p = enter(1);
+    list.shift_fade(at, 0., lift(p), p);
+    let cards_y = s(708.);
+    let cw = s(196.);
+    let ch = s(294.);
+    let gap = s(30.);
+    let radius = s(20.);
+    let shelf_on = (row_at - 1.0).clamp(0., 1.);
+    for (pos, &id) in ui.home_games[..ui.home_count].iter().enumerate() {
+        let i = id as usize;
+        if i >= lib.len() { continue; }
+        let at = list.mark();
+        let cx = x0 + pos as f32 * (cw + gap);
+        let focused = row == 2 && ui.console.selected == pos;
+        let e = m.shelf[pos].get(if focused { 1. } else { 0. });
+        list.glow(cx + cw * 0.5, cards_y + ch + s(8.), cw * 0.55, s(26.), alpha(ink, 0.8));
+        list.glow(cx + cw * 0.5, cards_y + ch * 0.55, cw * 0.95, ch * 0.70, alpha(accent, 0.26 * e));
+        if lib.cover[i] >= 0 {
+            list.cover_fill(cx, cards_y, cw, ch, lib.cover[i] as u32, radius);
+        } else {
+            list.ramp(cx, cards_y, cw, ch, t.selection, t.dark_background, radius);
+            for (n, line) in small_b.wrap(lib.title(i), cw - s(28.), 3).iter().enumerate() {
+                list.text(small_b, cx + s(14.), cards_y + ch - s(18.) - small_b.line_height * (3 - n) as f32, line, glass::TEXT);
+            }
+        }
+        // Com o foco na prateleira, as outras capas recuam.
+        list.rect(cx, cards_y, cw, ch, alpha(ink, 0.42 * shelf_on * (1.0 - e)), radius);
+        list.glass(cx, cards_y, cw, ch, glass::INK_CLEAR, alpha(white, 0.14 + 0.30 * e), s(1.2), radius);
+        let k = 1.0 + 0.09 * e - if focused { 0.06 * press } else { 0. };
+        list.scale_from(at, cx + cw * 0.5, cards_y + ch * 0.5, k);
+        let p = enter(2 + pos);
+        list.shift_fade(at, 0., lift(p), p);
+    }
+    // Fora da prateleira, um traço de luz marca de qual capa é o destaque.
+    if row != 2 && ui.home_count > 0 && ui.running_name.is_empty() {
+        let pick = ui.console.pick.min(ui.home_count - 1) as f32;
+        let bx = x0 + pick * (cw + gap) + cw * 0.36;
+        let p = enter(2);
+        list.glow(bx + cw * 0.14, cards_y + ch + s(14.), cw * 0.30, s(10.), alpha(accent, 0.6 * p));
+        list.rect(bx, cards_y + ch + s(12.), cw * 0.28, s(4.), alpha(accent, p), s(2.));
+    }
+    // O anel de foco anda de capa em capa, por cima do cartão erguido.
+    if row == 2 && ui.home_count > 0 {
+        let ring = m.shelf_ring.get(ui.console.selected as f32);
+        let k = 1.09 - 0.06 * press;
+        let rw = cw * k + s(14.);
+        let rh = ch * k + s(14.);
+        let rx = x0 + ring * (cw + gap) + cw * 0.5 - rw * 0.5;
+        let ry = cards_y + ch * 0.5 - rh * 0.5;
+        list.bordered(rx, ry, rw, rh, crate::theme::TRANSPARENT, alpha(white, 0.95 * shelf_on), s(3.), radius * k + s(7.));
+    }
+    // Depois das capas, a entrada da biblioteca inteira.
+    let n = ui.home_count;
+    if n > 0 {
+        let at = list.mark();
+        let tile_x = x0 + n as f32 * (cw + gap);
+        if tile_x + cw <= x0 + s(1760.) {
+            list.glass(tile_x, cards_y, cw, ch, alpha(white, 0.05), alpha(white, 0.16), s(1.2), radius);
+            glass::orb(list, tile_x + (cw - s(72.)) * 0.5, cards_y + s(84.), s(72.), accent, scale);
+            symbol(list, icons, icon::LIBRARY, tile_x + (cw - s(30.)) * 0.5, cards_y + s(105.), s(30.), glass::TEXT);
+            let label = "Biblioteca";
+            list.text(body, tile_x + (cw - body.measure(label)) * 0.5, cards_y + s(178.), label, glass::TEXT);
+            let mut buf = [0u8; 24];
+            let count = {
+                use std::io::Write;
+                let mut c = std::io::Cursor::new(&mut buf[..]);
+                let _ = write!(c, "{} jogos", ui.home_installed);
+                let k = c.position() as usize;
+                std::str::from_utf8(&buf[..k]).unwrap_or("")
+            };
+            list.text(small, tile_x + (cw - small.measure(count)) * 0.5, cards_y + s(214.), count, glass::SOFT);
+        }
+        let p = enter(8);
+        list.shift_fade(at, 0., lift(p), p);
+    } else {
+        text(list, body, x0, cards_y + s(20.), "Nenhum jogo instalado ainda. Abra o Catálogo para encontrar o próximo.", s(1500.), glass::SOFT);
+    }
+
+    /* ---------------- legendas ---------------- */
+    let at = list.mark();
+    let fy = h - s(48.);
+    let mut px = x0;
+    px += list.prompt(small, ui, px, fy, "[A] Abrir", alpha(glass::TEXT, 0.8)) + s(28.);
+    px += list.prompt(small, ui, px, fy, "[B] Voltar", alpha(glass::TEXT, 0.8)) + s(28.);
+    list.prompt(small, ui, px, fy, "Menu rápido: botão Xbox / PS", alpha(glass::TEXT, 0.55));
+    let p = enter(9);
+    list.shift_fade(at, 0., 0., p);
+}
+
+fn chip_font<'a>(atlas: &'a Atlas, fonts: &Fonts) -> &'a Font {
+    atlas.font(fonts.chip_bold)
+}
+
 /// A cor de cada página do console: a luz do fundo muda junto com ela.
 fn page_tint(page: Page) -> Color {
     glass::tint(match page {
@@ -117,6 +482,9 @@ pub fn draw(
     w: f32,
     h: f32,
 ) {
+    if ui.console.page == Page::Home {
+        return home(list, t, atlas, fonts, lib, ui, w, h);
+    }
     let scale = (w / 1920.).min(h / 1080.);
     let s = |x: f32| x * scale;
     let x = (w - s(1760.)) * 0.5;
@@ -174,217 +542,8 @@ pub fn draw(
     list.text_centered_y(body, pill_x + s(336.), s(38.), s(70.), &ui.console_clock, glass::TEXT);
 
     match ui.console.page {
-        Page::Home => {
-            let labels = [
-                "Biblioteca",
-                "Catálogo",
-                "Downloads",
-                "Aplicativos",
-                "Amigos",
-                "Configurações",
-                "Energia",
-            ];
-            let row_at = m.home_row.get(ui.console.row as f32);
-            let nav_on = (1. - row_at).clamp(0., 1.);
-            let nav_at = m.nav.get(if ui.console.row == 0 { ui.console.selected as f32 } else { 0. });
-            let gap = s(8.);
-            let nav_y = s(130.);
-            let bar_h = s(76.);
-            let bw = (s(1760.) - s(12.) - gap * 6.) / 7.;
-            glass::panel(list, x, nav_y, s(1760.), bar_h, bar_h * 0.5, scale);
-            // A lente do menu: acesa com o foco na fileira, um marcador quando não.
-            glass::lens(
-                list,
-                x + s(6.) + nav_at * (bw + gap),
-                nav_y + s(6.),
-                bw,
-                bar_h - s(12.),
-                (bar_h - s(12.)) * 0.5,
-                motion::mix(0.35, 1.0, nav_on),
-                color,
-                scale,
-            );
-            let glyphs = [icon::LIBRARY, icon::SHOP, icon::DOWNLOAD, icon::APPS, icon::ACCOUNT, icon::SETTINGS, icon::POWER];
-            for (i, label) in labels.iter().enumerate() {
-                let e = (1. - (i as f32 - nav_at).abs()).clamp(0., 1.);
-                let lx = x + s(6.) + i as f32 * (bw + gap);
-                // Ícone e rótulo centrados juntos; o ícone acende com a lente.
-                let glyph = s(26.);
-                let room = bw - s(32.) - glyph - s(12.);
-                let lw = body.measure(label).min(room);
-                let start = lx + (bw - glyph - s(12.) - lw) * 0.5;
-                symbol(
-                    list,
-                    icons,
-                    glyphs[i],
-                    start,
-                    nav_y + (bar_h - glyph) * 0.5,
-                    glyph,
-                    mix_color(glass::FAINT, mix_color(glass::TEXT, color, 0.25), e),
-                );
-                text(
-                    list,
-                    body,
-                    start + glyph + s(12.),
-                    nav_y + (bar_h - body.line_height) * 0.5,
-                    label,
-                    room,
-                    mix_color(glass::SOFT, glass::TEXT, e),
-                );
-            }
-
-            /* ---------------- destaque ---------------- */
-            let at = list.mark();
-            let hero_y = s(236.);
-            let hero_h = s(420.);
-            let hero_w = s(1760.);
-            let hero_on = m.hero.get(if ui.console.row == 1 { 1. } else { 0. });
-            list.glow(x + s(380.), hero_y + hero_h * 0.5, s(700.), s(300.), alpha(color, 0.30 + 0.16 * hero_on));
-            list.glass(
-                x,
-                hero_y,
-                hero_w,
-                hero_h,
-                alpha(glass::WHITE, 0.045 + 0.03 * hero_on),
-                alpha(glass::WHITE, 0.20 + 0.55 * hero_on),
-                s(1.3 + 0.6 * hero_on),
-                s(40.),
-            );
-            let current = if ui.running_name.is_empty() {
-                ui.home_games[0]
-            } else {
-                ui.home_running
-            } as usize;
-            let game = (current < lib.len()).then_some(current);
-            if let Some(i) = game {
-                let cw = s(235.);
-                let cx = x + hero_w - cw - s(48.);
-                let cy = hero_y + s(34.);
-                list.glow(cx + cw * 0.5, cy + s(190.), cw * 0.9, s(240.), alpha(glass::INK, 0.6));
-                if lib.cover[i] >= 0 {
-                    list.cover(cx, cy, cw, s(352.), lib.cover[i] as u32, s(18.));
-                } else {
-                    list.ramp(cx, cy, cw, s(352.), t.selection, t.dark_background, s(18.));
-                }
-                list.glass(cx, cy, cw, s(352.), glass::INK_CLEAR, alpha(glass::WHITE, 0.45), s(1.2), s(18.));
-            }
-            let tx = x + s(56.);
-            let limit = hero_w - s(430.);
-            list.tracked_text(
-                small,
-                tx,
-                hero_y + s(44.),
-                if !ui.running_name.is_empty() {
-                    "CONTINUE JOGANDO"
-                } else if game.is_some() {
-                    "PRONTO PARA JOGAR"
-                } else {
-                    "BEM-VINDO AO SEU CONSOLE"
-                },
-                bright,
-                s(2.),
-            );
-            let name = if !ui.running_name.is_empty() {
-                ui.running_name.as_str()
-            } else {
-                game.map(|i| lib.title(i))
-                    .unwrap_or("Seu próximo jogo começa aqui")
-            };
-            text(list, title, tx, hero_y + s(100.), name, limit, glass::TEXT);
-            text(
-                list,
-                body,
-                tx,
-                hero_y + s(220.),
-                if !ui.running_name.is_empty() {
-                    "O jogo continua aberto. Volte quando quiser."
-                } else if game.is_some() {
-                    "Instalado neste PC · abra a ficha para jogar"
-                } else {
-                    "Seus jogos instalados aparecerão aqui automaticamente."
-                },
-                limit,
-                glass::SOFT,
-            );
-            // A ação principal é uma cápsula: a lente aparece quando o destaque tem foco.
-            let action = if !ui.running_name.is_empty() {
-                "[A] Retomar jogo"
-            } else if game.is_some() {
-                "[A] Ver jogo"
-            } else {
-                "[A] Abrir biblioteca"
-            };
-            let cap_y = hero_y + s(292.);
-            let cap_w = s(340.);
-            let press = if ui.console.row == 1 { motion::bump(m.press.linear(0., motion::PRESS)) } else { 0. };
-            let inset = s(5.) * press;
-            glass::panel(list, tx, cap_y, cap_w, s(64.), s(32.), scale);
-            glass::lens(list, tx + inset, cap_y + inset, cap_w - inset * 2., s(64.) - inset * 2., s(32.), hero_on, color, scale);
-            list.prompt(body, ui, tx + s(28.), cap_y + (s(64.) - body.line_height) * 0.5, action, glass::TEXT);
-            let p = enter(0);
-            list.shift_fade(at, 0., lift(p), p);
-
-            /* ---------------- prateleira ---------------- */
-            let at = list.mark();
-            list.tracked_text(small, x + s(8.), s(688.), "NA SUA BIBLIOTECA", glass::FAINT, s(2.));
-            let p = enter(1);
-            list.shift_fade(at, 0., lift(p), p);
-            let cards_y = s(730.);
-            let card_w = (s(1760.) - s(20.) * 5.) / 6.;
-            let card_h = s(256.);
-            for (pos, &id) in ui.home_games[..ui.home_count].iter().enumerate() {
-                let i = id as usize;
-                if i >= lib.len() {
-                    continue;
-                }
-                let at = list.mark();
-                let cx = x + pos as f32 * (card_w + s(20.));
-                let focused = ui.console.row == 2 && ui.console.selected == pos;
-                let e = m.shelf[pos].get(if focused { 1. } else { 0. });
-                list.glow(cx + card_w * 0.5, cards_y + card_h * 0.5, card_w * 0.75, card_h * 0.7, alpha(color, 0.34 * e));
-                list.glass(
-                    cx,
-                    cards_y,
-                    card_w,
-                    card_h,
-                    alpha(glass::WHITE, 0.05 + 0.07 * e),
-                    alpha(glass::WHITE, 0.22 + 0.58 * e),
-                    s(1.3 + 0.5 * e),
-                    s(28.),
-                );
-                let cw = s(120.);
-                let ch = s(180.);
-                if lib.cover[i] >= 0 {
-                    list.cover(cx + (card_w - cw) * 0.5, cards_y + s(16.), cw, ch, lib.cover[i] as u32, s(12.));
-                } else {
-                    list.ramp(cx + (card_w - cw) * 0.5, cards_y + s(16.), cw, ch, t.selection, t.dark_background, s(12.));
-                }
-                text(
-                    list,
-                    small,
-                    cx + s(18.),
-                    cards_y + s(212.),
-                    lib.title(i),
-                    card_w - s(36.),
-                    mix_color(glass::SOFT, glass::TEXT, e),
-                );
-                // Em foco o cartão se ergue; as letras acompanham sem crescer.
-                list.scale_from(at, cx + card_w * 0.5, cards_y + card_h * 0.5, 1. + 0.06 * e);
-                let p = enter(2 + pos);
-                list.shift_fade(at, 0., lift(p), p);
-            }
-            if ui.home_count == 0 {
-                text(
-                    list,
-                    body,
-                    x + s(8.),
-                    cards_y,
-                    "Nenhum jogo instalado. Acesse o catálogo para encontrar seus jogos.",
-                    s(1650.),
-                    glass::SOFT,
-                );
-            }
-        }
+        // A Home tem tela própria: ver home.
+        Page::Home => {}
         Page::Quick => {
             let at = list.mark();
             list.tracked_text(small, x, s(190.), "MENU RÁPIDO", bright, s(2.));

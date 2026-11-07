@@ -1,0 +1,934 @@
+//! Conquistas fora da Steam e do Xbox, em tempo real: repacks e RetroAchievements.
+//!
+//! REPACKS: o jogo crackeado roda com um emulador da Steam (CODEX, RUNE,
+//! OnlineFix, Goldberg/GSE, RLD!, EMPRESS, SKIDROW, CreamAPI, SmartSteamEmu,
+//! Razor1911) que grava as conquistas num arquivo próprio, numa pasta por
+//! appid. Os caminhos e os formatos são os do Hydra
+//! (`services/achievements/find-achievement-files.ts` e
+//! `parse-achievement-formats.ts`). Enquanto há jogo aberto, a Vitrine olha a
+//! data desses arquivos a cada 1,5 s; mudou, relê, e o que apareceu de novo
+//! vira notificação. O que já estava lá na abertura é a linha de base: nunca
+//! se notifica o histórico.
+//!
+//! O NOME, A DESCRIÇÃO E O ÍCONE vêm da página pública de conquistas da
+//! comunidade Steam, que traz embutido o `api_name` (o mesmo que o emulador
+//! grava) para qualquer jogo, comprado ou não; em português quando há.
+//!
+//! RETROACHIEVEMENTS: quem conquista é o próprio RetroArch (rcheevos), com a
+//! conta da pessoa. Ele escreve no log `[RCHEEVOS] Game N loaded` e
+//! `[RCHEEVOS] Achievement N awarded` (texto do `rc_client.c`) assim que o
+//! servidor confirma; a Vitrine lê o log em tempo real e busca título,
+//! descrição e emblema no servidor do RetroAchievements com o token da conta.
+use crate::achievement_watch::Earned;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, SystemTime};
+
+fn http_get(url: &str) -> Option<Vec<u8>> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(20))
+            .build()
+            .ok()?;
+        let response = client.get(url).send().await.ok()?.error_for_status().ok()?;
+        response.bytes().await.ok().map(|b| b.to_vec())
+    })
+}
+
+const USER_AGENT: &str = concat!("Vitrine/", env!("CARGO_PKG_VERSION"), " (Windows; rcheevos)");
+
+fn percent(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(b) {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn dir() -> PathBuf {
+    crate::emulators::directory().join("conquistas-dados")
+}
+
+/* ------------------------------------------------------------------ */
+/* Repacks: onde cada emulador grava                                  */
+/* ------------------------------------------------------------------ */
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    /// `[NOME] Achieved=1` (CODEX, RUNE, SmartSteamEmu).
+    Default,
+    OnlineFix,
+    /// JSON: `{"NOME":{"earned":true}}` ou `[{"name":..,"earned":true}]`.
+    Goldberg,
+    /// `State=` em hexadecimal little-endian.
+    Rld,
+    /// `[Achievements] NOME=1@...`.
+    Skidrow,
+    CreamApi,
+    /// Linhas `NOME 1 tempo`.
+    Razor,
+}
+
+/// (pasta-base, partes do caminho depois do appid, formato).
+fn locations() -> Vec<(PathBuf, &'static [&'static str], Format)> {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_default();
+    let appdata = env("APPDATA");
+    let local = env("LOCALAPPDATA");
+    let programdata = std::env::var_os("PROGRAMDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
+    let public = std::env::var_os("PUBLIC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Users\\Public")).join("Documents");
+    let documents = env("USERPROFILE").join("Documents");
+    use Format::*;
+    vec![
+        (public.join("Steam").join("CODEX"), &["achievements.ini"], Default),
+        (appdata.join("Steam").join("CODEX"), &["achievements.ini"], Default),
+        (public.join("Steam").join("RUNE"), &["achievements.ini"], Default),
+        (public.join("OnlineFix"), &["Stats", "Achievements.ini"], OnlineFix),
+        (public.join("OnlineFix"), &["Achievements.ini"], OnlineFix),
+        (appdata.join("Goldberg SteamEmu Saves"), &["achievements.json"], Goldberg),
+        (appdata.join("GSE Saves"), &["achievements.json"], Goldberg),
+        (programdata.join("RLD!"), &["achievements.ini"], Rld),
+        (programdata.join("Steam").join("Player"), &["stats", "achievements.ini"], Rld),
+        (programdata.join("Steam").join("RLD!"), &["stats", "achievements.ini"], Rld),
+        (programdata.join("Steam").join("dodi"), &["stats", "achievements.ini"], Rld),
+        (appdata.join("EMPRESS").join("remote"), &["achievements.json"], Goldberg),
+        (documents.join("SKIDROW"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
+        (documents.join("Player"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
+        (local.join("SKIDROW"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
+        (appdata.join("CreamAPI"), &["stats", "CreamAPI.Achievements.cfg"], CreamApi),
+        (appdata.join("SmartSteamEmu"), &["User", "Achievements.ini"], Default),
+        (appdata.join(".1911"), &["achievement"], Razor),
+    ]
+}
+
+/// Todos os arquivos de conquistas que existem agora: (caminho, appid, formato).
+fn achievement_files() -> Vec<(PathBuf, u32, Format)> {
+    let mut out = Vec::new();
+    for (base, rest, format) in locations() {
+        let Ok(entries) = std::fs::read_dir(&base) else { continue };
+        for entry in entries.flatten().take(2000) {
+            let Some(appid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let mut path = entry.path();
+            for part in rest {
+                path.push(part);
+            }
+            if path.is_file() {
+                out.push((path, appid, format));
+            }
+        }
+    }
+    out
+}
+
+fn ini(text: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut section = String::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_string();
+            out.entry(section.clone()).or_default();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            out.entry(section.clone()).or_default().insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    out
+}
+
+fn hex_le_u32(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.len() < 8 {
+        return None;
+    }
+    let mut bytes = [0u8; 4];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Os nomes (api_name) das conquistas obtidas no arquivo.
+fn unlocked(path: &Path, format: Format) -> HashSet<String> {
+    let Ok(bytes) = std::fs::read(path) else { return HashSet::new() };
+    if bytes.len() > 8 * 1024 * 1024 {
+        return HashSet::new();
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let truthy = |v: Option<&String>| v.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let mut out = HashSet::new();
+    match format {
+        Format::Default => {
+            for (name, keys) in ini(&text) {
+                if name != "Steam" && keys.get("Achieved").is_some_and(|v| v == "1") {
+                    out.insert(name);
+                }
+            }
+        }
+        Format::OnlineFix | Format::CreamApi => {
+            for (name, keys) in ini(&text) {
+                if truthy(keys.get("achieved")) || truthy(keys.get("Achieved")) {
+                    out.insert(name);
+                }
+            }
+        }
+        Format::Rld => {
+            for (name, keys) in ini(&text) {
+                if name != "Steam" && keys.get("State").and_then(|s| hex_le_u32(s)) == Some(1) {
+                    out.insert(name);
+                }
+            }
+        }
+        Format::Skidrow => {
+            if let Some(keys) = ini(&text).remove("Achievements") {
+                for (name, value) in keys {
+                    if value.split('@').next() == Some("1") {
+                        out.insert(name);
+                    }
+                }
+            }
+        }
+        Format::Goldberg => {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else {
+                return out;
+            };
+            let earned = |v: &serde_json::Value| v["earned"].as_bool().unwrap_or(false) || v["earned"].as_i64() == Some(1);
+            if let Some(list) = value.as_array() {
+                for a in list {
+                    if earned(a) {
+                        if let Some(n) = a["name"].as_str() {
+                            out.insert(n.to_string());
+                        }
+                    }
+                }
+            } else if let Some(map) = value.as_object() {
+                for (n, a) in map {
+                    if earned(a) {
+                        out.insert(n.clone());
+                    }
+                }
+            }
+        }
+        Format::Razor => {
+            for line in text.lines() {
+                let mut parts = line.split(' ');
+                if let (Some(n), Some("1")) = (parts.next(), parts.next()) {
+                    out.insert(n.to_string());
+                }
+            }
+        }
+    }
+    out.retain(|n| !n.trim().is_empty());
+    out
+}
+
+/* ------------------------------------------------------------------ */
+/* Nome, descrição e ícone: a página da comunidade Steam              */
+/* ------------------------------------------------------------------ */
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Info {
+    pub title: String,
+    pub description: String,
+    pub icon: String,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// Lê um valor de string JSON escapado dentro do HTML (`\"chave\":\"valor\"`).
+fn escaped_field(chunk: &str, key: &str) -> Option<String> {
+    let start = chunk.find(&format!("\\\"{key}\\\":\\\""))? + key.len() + 7;
+    let rest = &chunk[start..];
+    /* O VALOR TERMINA NA ASPA PRECEDIDA POR UMA SEQUÊNCIA DE BARRAS COM RESTO 1
+     * NA DIVISÃO POR 4: dois níveis de escape (JSON dentro de uma string
+     * JavaScript). `\"` fecha; `\\\"` é uma aspa dentro do texto. */
+    let bytes = rest.as_bytes();
+    let mut end = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'"' {
+            continue;
+        }
+        let run = bytes[..i].iter().rev().take_while(|&&c| c == b'\\').count();
+        if run % 4 == 1 {
+            end = Some(i - 1);
+            break;
+        }
+    }
+    let raw = &rest[..end?];
+    // Dois níveis de escape: o do JSON dentro da string JavaScript.
+    let once = raw.replace("\\\\", "\u{0}").replace("\\\"", "\"").replace('\u{0}', "\\");
+    serde_json::from_str::<String>(&format!("\"{once}\"")).ok().or(Some(once))
+}
+
+/// `api_name` → informação, para o jogo inteiro.
+fn parse_community(appid: u32, html: &str) -> HashMap<String, Info> {
+    let mut out = HashMap::new();
+    for chunk in html.split("\\\"api_name\\\":").skip(1) {
+        let chunk = format!("\\\"api_name\\\":{chunk}");
+        let chunk = &chunk[..chunk.len().min(4000)];
+        let Some(api) = escaped_field(chunk, "api_name") else { continue };
+        let title = escaped_field(chunk, "name").unwrap_or_default();
+        let description = escaped_field(chunk, "description").unwrap_or_default();
+        let icon = escaped_field(chunk, "icon_achieved")
+            .filter(|h| h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
+            .map(|h| format!("https://shared.fastly.steamstatic.com/community_assets/images/apps/{appid}/{h}"))
+            .unwrap_or_default();
+        let hidden = chunk
+            .find("\\\"hidden\\\":")
+            .is_some_and(|i| chunk[i + 11..].starts_with("true"));
+        out.entry(api).or_insert(Info { title, description, icon, hidden });
+    }
+    out
+}
+
+/// As conquistas de um appid num idioma da Steam, direto da página (sem cache).
+pub fn steam_schema_lang(appid: u32, lang: &str) -> HashMap<String, Info> {
+    http_get(&format!("https://steamcommunity.com/stats/{appid}/achievements/?l={lang}"))
+        .map(|html| parse_community(appid, &String::from_utf8_lossy(&html)))
+        .unwrap_or_default()
+}
+
+/// As conquistas de um appid, guardadas no disco por uma semana.
+pub fn steam_schema(appid: u32) -> HashMap<String, Info> {
+    let file = dir().join(format!("steam-{appid}.json"));
+    let fresh = file
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age < Duration::from_secs(7 * 24 * 3600));
+    if fresh {
+        if let Some(map) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            return map;
+        }
+    }
+    let Some(html) = http_get(&format!("https://steamcommunity.com/stats/{appid}/achievements/?l=brazilian")) else {
+        return HashMap::new();
+    };
+    let map = parse_community(appid, &String::from_utf8_lossy(&html));
+    if !map.is_empty() {
+        let _ = std::fs::create_dir_all(dir());
+        let _ = std::fs::write(&file, serde_json::to_vec(&map).unwrap_or_default());
+    }
+    map
+}
+
+/// "ACH_FIRST_ARREST" → "First arrest", quando a Steam não diz o nome.
+fn pretty(api: &str) -> String {
+    let words: Vec<String> = api
+        .trim_start_matches("ACHIEVEMENT_")
+        .trim_start_matches("ACH_")
+        .split(['_', '-'])
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    let mut text = words.join(" ");
+    if let Some(first) = text.get(..1) {
+        text = first.to_uppercase() + &text[1..];
+    }
+    text
+}
+
+/* ------------------------------------------------------------------ */
+/* Goldberg sem lista de conquistas                                   */
+/* ------------------------------------------------------------------ */
+
+/* O GOLDBERG SÓ CONQUISTA O QUE ESTÁ NA LISTA: `SetAchievement` casa o nome
+ * pedido pelo jogo com `steam_settings/achievements.json`; sem o arquivo, nada
+ * desbloqueia, e muitos repacks vêm sem ele. Antes de abrir o jogo, a Vitrine
+ * escreve a lista com os nomes da Steam. Regras do Hydra-xbox-steam
+ * (`emu-schema/goldberg-*`):
+ * - só quando a DLL da Steam ao lado do jogo é mesmo o Goldberg (as marcas
+ *   "GSE Saves"/"Goldberg SteamEmu Saves"/"GseSavePath" dentro dela);
+ * - nunca por cima de uma lista que já existe;
+ * - `hidden` é TEXTO ("0"/"1"): o emulador lê como string e um booleano
+ *   derrubaria o processo do jogo;
+ * - ícone vazio: lá é caminho relativo, não URL, e só o overlay do emulador o usa. */
+
+const GOLDBERG_MARKERS: [&[u8]; 3] = [b"GSE Saves", b"Goldberg SteamEmu Saves", b"GseSavePath"];
+
+fn is_goldberg(dll: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(dll) else { return false };
+    let mut buffer = vec![0u8; 1024 * 1024 + 32];
+    let mut carried = 0usize;
+    let mut total = 0usize;
+    while total < 128 * 1024 * 1024 {
+        let Ok(n) = file.read(&mut buffer[carried..carried + 1024 * 1024]) else { return false };
+        if n == 0 {
+            return false;
+        }
+        let filled = carried + n;
+        if GOLDBERG_MARKERS.iter().any(|m| buffer[..filled].windows(m.len()).any(|w| w == *m)) {
+            return true;
+        }
+        let tail = filled.min(32);
+        buffer.copy_within(filled - tail..filled, 0);
+        carried = tail;
+        total += n;
+    }
+    false
+}
+
+/// A pasta da DLL da Steam do jogo: a do executável, ou a mais rasa abaixo da raiz.
+fn steam_api_dir(exe: &Path) -> Option<PathBuf> {
+    let has_dll = |dir: &Path| -> Option<PathBuf> {
+        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("steam_api64.dll") || n.eq_ignore_ascii_case("steam_api.dll"))
+        })
+    };
+    let dir = exe.parent()?;
+    if let Some(dll) = has_dll(dir) {
+        return Some(dll);
+    }
+    // Unreal: o executável fica em Binaries/Win64 e a DLL junto; outros, um nível acima.
+    let mut stack = vec![(dir.parent().unwrap_or(dir).to_path_buf(), 0)];
+    while let Some((d, depth)) = stack.pop() {
+        if let Some(dll) = has_dll(&d) {
+            return Some(dll);
+        }
+        if depth < 4 {
+            for e in std::fs::read_dir(&d).ok()?.flatten().take(200) {
+                if e.path().is_dir() {
+                    stack.push((e.path(), depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_appid(file: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let digits: String = text.trim_start_matches('\u{feff}').chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok().filter(|&n| n > 0)
+}
+
+/// A lista no formato que o Goldberg lê.
+fn goldberg_schema_json(schema: &HashMap<String, Info>) -> String {
+    let mut names: Vec<&String> = schema.keys().collect();
+    names.sort();
+    let list: Vec<serde_json::Value> = names
+        .into_iter()
+        .map(|name| {
+            let i = &schema[name];
+            serde_json::json!({
+                "name": name,
+                "displayName": i.title,
+                "description": i.description,
+                "hidden": if i.hidden { "1" } else { "0" },
+                "icon": "",
+                "icongray": "",
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+}
+
+/// Antes de abrir um jogo do PC: se é um repack com Goldberg sem a lista de
+/// conquistas, escreve a lista. Devolve o caminho escrito, quando escreveu.
+pub fn prepare_goldberg(exe: &Path) -> Option<PathBuf> {
+    let dll = steam_api_dir(exe)?;
+    let dir = dll.parent()?.to_path_buf();
+    let settings = dir.join("steam_settings");
+    let target = settings.join("achievements.json");
+    if target.metadata().is_ok_and(|m| m.len() > 2) {
+        return None;
+    }
+    if !is_goldberg(&dll) {
+        return None;
+    }
+    let appid = read_appid(&settings.join("steam_appid.txt")).or_else(|| read_appid(&dir.join("steam_appid.txt")))?;
+    let schema = steam_schema(appid);
+    if schema.is_empty() {
+        return None;
+    }
+    std::fs::create_dir_all(&settings).ok()?;
+    if target.is_file() {
+        let _ = std::fs::copy(&target, settings.join("achievements.json.vitrine-backup"));
+    }
+    std::fs::write(&target, goldberg_schema_json(&schema)).ok()?;
+    Some(target)
+}
+
+/* ------------------------------------------------------------------ */
+/* O observador dos repacks                                           */
+/* ------------------------------------------------------------------ */
+
+pub struct RepackWatch {
+    rx: mpsc::Receiver<Earned>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RepackWatch {
+    pub fn start() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let _ = std::thread::Builder::new().name("vitrine-conquistas-repack".into()).spawn(move || {
+            // A linha de base: o que já estava obtido quando o jogo abriu.
+            let mut known: HashMap<PathBuf, (Option<SystemTime>, HashSet<String>)> = HashMap::new();
+            for (path, _, format) in achievement_files() {
+                let stamp = path.metadata().and_then(|m| m.modified()).ok();
+                known.insert(path.clone(), (stamp, unlocked(&path, format)));
+            }
+            let mut schemas: HashMap<u32, HashMap<String, Info>> = HashMap::new();
+            while !quit.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1500));
+                for (path, appid, format) in achievement_files() {
+                    let stamp = path.metadata().and_then(|m| m.modified()).ok();
+                    // Arquivo que surgiu depois da abertura: tudo nele é novo.
+                    let entry = known.entry(path.clone()).or_insert((None, HashSet::new()));
+                    if entry.0 == stamp && stamp.is_some() {
+                        continue;
+                    }
+                    let now = unlocked(&path, format);
+                    let fresh: Vec<String> = now.difference(&entry.1).cloned().collect();
+                    *entry = (stamp, now);
+                    for api in fresh {
+                        if !schemas.get(&appid).is_some_and(|m| m.contains_key(&api)) {
+                            schemas.insert(appid, steam_schema(appid));
+                        }
+                        let info = schemas.get(&appid).and_then(|m| m.get(&api)).cloned().unwrap_or_default();
+                        let event = Earned {
+                            key: format!("repack:{appid}:{api}"),
+                            title: if info.title.is_empty() { pretty(&api) } else { info.title },
+                            description: info.description,
+                            icon_url: info.icon,
+                            xbox_title: None,
+                            xbox_account: String::new(),
+                            xbox_confirmed: false,
+                            gamerscore: 0,
+                        };
+                        if tx.send(event).is_err() {
+                            return;
+                        }
+                        crate::wake::notify();
+                    }
+                }
+            }
+        });
+        Self { rx, stop }
+    }
+    pub fn poll(&self) -> Option<Earned> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for RepackWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* RetroAchievements                                                  */
+/* ------------------------------------------------------------------ */
+
+const RA: &str = "https://retroachievements.org/dorequest.php";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RaSession {
+    pub user: String,
+    pub token: String,
+}
+
+fn ra_file() -> PathBuf {
+    crate::emulators::directory().join("retroachievements.dpapi")
+}
+
+/// A conta guardada (protegida pelo Windows), se houver.
+pub fn ra_session() -> Option<RaSession> {
+    let text = crate::secrets::load(&ra_file()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Entra com usuário e senha: guarda só o token, nunca a senha.
+pub fn ra_login(user: &str, password: &str) -> Result<RaSession, String> {
+    let user = user.trim();
+    if user.is_empty() || password.is_empty() {
+        return Err("Informe o usuário e a senha do RetroAchievements".into());
+    }
+    let body = format!("r=login2&u={}&p={}", percent(user), percent(password));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let bytes = runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let response = client
+            .post(RA)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| "Sem conexão com o RetroAchievements".to_string())?;
+        response.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+    })?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "Resposta inesperada do RetroAchievements")?;
+    if json["Success"].as_bool() != Some(true) {
+        let why = if json["Code"].as_str() == Some("invalid_credentials") {
+            "usuário ou senha incorretos"
+        } else {
+            json["Error"].as_str().unwrap_or("usuário ou senha incorretos")
+        };
+        return Err(format!("RetroAchievements: {why}"));
+    }
+    let token = json["Token"].as_str().filter(|t| !t.is_empty()).ok_or("RetroAchievements não devolveu o token")?;
+    let session = RaSession { user: json["User"].as_str().unwrap_or(user).to_string(), token: token.to_string() };
+    crate::secrets::save_account(&ra_file(), &serde_json::to_string(&session).map_err(|e| e.to_string())?)?;
+    Ok(session)
+}
+
+pub fn ra_logout() {
+    let _ = std::fs::remove_file(ra_file());
+}
+
+/// Liga as conquistas e o log no retroarch.cfg, com a conta (se houver).
+pub fn configure_retroarch(retroarch: &Path) {
+    let Some(dir) = retroarch.parent() else { return };
+    let cfg = dir.join("retroarch.cfg");
+    let set = |k: &str, v: &str| crate::emu_baixar::set_cfg(&cfg, k, v);
+    // O log é o canal das conquistas para a Vitrine: um arquivo só, refeito a cada abertura.
+    set("log_to_file", "true");
+    set("log_to_file_timestamp", "false");
+    set("log_verbosity", "true");
+    set("frontend_log_level", "1");
+    match ra_session() {
+        Some(s) => {
+            set("cheevos_enable", "true");
+            set("cheevos_username", &s.user);
+            set("cheevos_token", &s.token);
+            set("cheevos_password", "");
+        }
+        None => {
+            set("cheevos_enable", "false");
+            set("cheevos_token", "");
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RaAchievement {
+    title: String,
+    description: String,
+    badge: String,
+    points: u32,
+}
+
+fn ra_game(session: &RaSession, game: u32) -> HashMap<u32, RaAchievement> {
+    let url = format!("{RA}?r=patch&u={}&t={}&g={game}", percent(&session.user), percent(&session.token));
+    let Some(json) = http_get(&url).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+        return HashMap::new();
+    };
+    json["PatchData"]["Achievements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            Some((
+                a["ID"].as_u64()? as u32,
+                RaAchievement {
+                    title: a["Title"].as_str().unwrap_or("").to_string(),
+                    description: a["Description"].as_str().unwrap_or("").to_string(),
+                    badge: a["BadgeName"].as_str().unwrap_or("").to_string(),
+                    points: a["Points"].as_u64().unwrap_or(0) as u32,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// O número logo depois de `prefix` e antes de `suffix`, na linha.
+fn number_between(line: &str, prefix: &str, suffix: &str) -> Option<u32> {
+    let start = line.find(prefix)? + prefix.len();
+    let rest = &line[start..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || !rest[digits.len()..].starts_with(suffix) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// O que uma linha do log diz: jogo carregado ou conquista confirmada.
+#[derive(Debug, PartialEq, Eq)]
+enum RaLine {
+    Game(u32),
+    Award(u32),
+}
+
+fn ra_line(line: &str) -> Option<RaLine> {
+    if !line.contains("RCHEEVOS") {
+        return None;
+    }
+    if let Some(id) = number_between(line, "Game ", " loaded") {
+        return Some(RaLine::Game(id));
+    }
+    number_between(line, "Achievement ", " awarded").map(RaLine::Award)
+}
+
+pub struct RetroWatch {
+    rx: mpsc::Receiver<Earned>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RetroWatch {
+    pub fn start(retroarch: PathBuf) -> Option<Self> {
+        let session = ra_session()?;
+        let log = retroarch.parent()?.join("logs").join("retroarch.log");
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let started = SystemTime::now();
+        let _ = std::thread::Builder::new().name("vitrine-conquistas-retro".into()).spawn(move || {
+            use std::io::{Read, Seek, SeekFrom};
+            /* O LOG DA SESSÃO ANTERIOR NÃO CONTA: se o arquivo é de antes desta
+             * abertura, começa do fim; o RetroArch o refaz ao abrir, e aí o
+             * tamanho cai e a leitura volta para o começo. */
+            let old = log
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t + Duration::from_secs(2) < started);
+            let mut pos = if old { log.metadata().map(|m| m.len()).unwrap_or(0) } else { 0 };
+            let mut pending = String::new();
+            let mut game = 0u32;
+            let mut list: HashMap<u32, RaAchievement> = HashMap::new();
+            let mut seen = HashSet::new();
+            while !quit.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(700));
+                let Ok(len) = log.metadata().map(|m| m.len()) else { continue };
+                if len < pos {
+                    pos = 0;
+                    pending.clear();
+                }
+                if len == pos {
+                    continue;
+                }
+                let Ok(mut file) = std::fs::File::open(&log) else { continue };
+                if file.seek(SeekFrom::Start(pos)).is_err() {
+                    continue;
+                }
+                let mut chunk = Vec::new();
+                if file.take(4 * 1024 * 1024).read_to_end(&mut chunk).is_err() {
+                    continue;
+                }
+                pos += chunk.len() as u64;
+                pending.push_str(&String::from_utf8_lossy(&chunk));
+                let complete = pending.rfind('\n').map(|i| i + 1).unwrap_or(0);
+                let lines: Vec<String> = pending[..complete].lines().map(str::to_string).collect();
+                pending.drain(..complete);
+                for line in lines {
+                    match ra_line(&line) {
+                        Some(RaLine::Game(id)) => {
+                            game = id;
+                            list = ra_game(&session, id);
+                        }
+                        Some(RaLine::Award(id)) => {
+                            if !seen.insert(id) {
+                                continue;
+                            }
+                            if !list.contains_key(&id) && game != 0 {
+                                list = ra_game(&session, game);
+                            }
+                            let a = list.get(&id).cloned();
+                            let event = Earned {
+                                key: format!("ra:{id}"),
+                                title: a.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| "Conquista desbloqueada".into()),
+                                description: a
+                                    .as_ref()
+                                    .map(|a| {
+                                        if a.points > 0 {
+                                            format!("{} · {} pontos", a.description, a.points)
+                                        } else {
+                                            a.description.clone()
+                                        }
+                                    })
+                                    .unwrap_or_default(),
+                                icon_url: a
+                                    .as_ref()
+                                    .filter(|a| !a.badge.is_empty())
+                                    .map(|a| format!("https://media.retroachievements.org/Badge/{}.png", a.badge))
+                                    .unwrap_or_default(),
+                                xbox_title: None,
+                                xbox_account: String::new(),
+                                xbox_confirmed: false,
+                                gamerscore: 0,
+                            };
+                            if tx.send(event).is_err() {
+                                return;
+                            }
+                            crate::wake::notify();
+                        }
+                        None => {}
+                    }
+                }
+            }
+        });
+        Some(Self { rx, stop })
+    }
+    pub fn poll(&self) -> Option<Earned> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for RetroWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("vitrine-conq-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn each_cracker_format_lists_only_unlocked() {
+        let d = temp("formats");
+        let w = |n: &str, t: &str| {
+            let p = d.join(n);
+            std::fs::write(&p, t).unwrap();
+            p
+        };
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        assert_eq!(
+            unlocked(&w("codex.ini", "\u{feff}[Steam]\nAppId=1\n[ACH_A]\nAchieved=1\nUnlockTime=1\n[ACH_B]\nAchieved=0\n"), Format::Default),
+            set(&["ACH_A"])
+        );
+        assert_eq!(unlocked(&w("of.ini", "[A]\nachieved=true\n[B]\nAchieved=true\n[C]\nachieved=false\n"), Format::OnlineFix), set(&["A", "B"]));
+        assert_eq!(unlocked(&w("gb.json", r#"{"A":{"earned":true,"earned_time":1},"B":{"earned":false}}"#), Format::Goldberg), set(&["A"]));
+        assert_eq!(unlocked(&w("gb2.json", r#"[{"name":"A","earned":true},{"name":"B","earned":false}]"#), Format::Goldberg), set(&["A"]));
+        assert_eq!(unlocked(&w("rld.ini", "[Steam]\nx=1\n[A]\nState=0101000000\nTime=00000000\n[B]\nState=00000000\n"), Format::Rld), set(&[]));
+        assert_eq!(unlocked(&w("rld2.ini", "[A]\nState=01000000\n[B]\nState=00000000\n"), Format::Rld), set(&["A"]));
+        assert_eq!(unlocked(&w("sk.ini", "[Achievements]\nA=1@0@0@123\nB=0@0@0@0\n"), Format::Skidrow), set(&["A"]));
+        assert_eq!(unlocked(&w("cr.cfg", "[A]\nachieved=true\n[B]\nachieved=false\n"), Format::CreamApi), set(&["A"]));
+        assert_eq!(unlocked(&w("rz", "A 1 100\nB 0 0\n"), Format::Razor), set(&["A"]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn community_page_gives_name_description_and_icon() {
+        let html = r#"x data-props="{\"achievements\":[{\"internal_key\":1,\"api_name\":\"ACH_FIRST_ARREST\",\"name\":\"Primeira prisão\",\"description\":\"Prenda um \\\"suspeito\\\" \\u00e9 isso\",\"hidden\":false,\"icon_achieved\":\"0003116331dc9fa164a519f692d30d12fec3dde9.jpg\",\"icon_unachieved\":\"x.jpg\"},{\"internal_key\":2,\"api_name\":\"B\",\"name\":\"Bê\",\"description\":\"\",\"icon_achieved\":\"b.jpg\"}]}""#;
+        let map = parse_community(1144200, html);
+        let a = &map["ACH_FIRST_ARREST"];
+        assert_eq!(a.title, "Primeira prisão");
+        assert_eq!(a.description, "Prenda um \"suspeito\" é isso");
+        assert!(a.icon.ends_with("/apps/1144200/0003116331dc9fa164a519f692d30d12fec3dde9.jpg"));
+        assert_eq!(map["B"].title, "Bê");
+        assert_eq!(pretty("ACH_FIRST_ARREST"), "First arrest");
+    }
+
+    #[test]
+    fn goldberg_gets_a_schema_only_when_missing_and_only_for_goldberg() {
+        let d = temp("goldberg");
+        let game = d.join("Jogo");
+        std::fs::create_dir_all(&game).unwrap();
+        let exe = game.join("Game.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        // DLL da Steam de verdade (sem as marcas): não mexe.
+        std::fs::write(game.join("steam_api64.dll"), b"MZ steam original").unwrap();
+        std::fs::write(game.join("steam_appid.txt"), "\u{feff}413150\n").unwrap();
+        assert_eq!(steam_api_dir(&exe), Some(game.join("steam_api64.dll")));
+        assert!(!is_goldberg(&game.join("steam_api64.dll")));
+        assert!(prepare_goldberg(&exe).is_none());
+        // Goldberg: a marca dentro da DLL.
+        let mut dll = vec![0u8; 3 * 1024 * 1024];
+        dll[1024 * 1024 - 4..1024 * 1024 + 5].copy_from_slice(b"GSE Saves");
+        std::fs::write(game.join("steam_api64.dll"), &dll).unwrap();
+        assert!(is_goldberg(&game.join("steam_api64.dll")), "marca na divisa entre blocos");
+        assert_eq!(read_appid(&game.join("steam_appid.txt")), Some(413150));
+        let mut schema = HashMap::new();
+        schema.insert("ACH_A".to_string(), Info { title: "Á".into(), description: "d".into(), icon: "https://x/y.jpg".into(), hidden: true });
+        let json: serde_json::Value = serde_json::from_str(&goldberg_schema_json(&schema)).unwrap();
+        assert_eq!(json[0]["name"], "ACH_A");
+        assert_eq!(json[0]["displayName"], "Á");
+        assert_eq!(json[0]["hidden"], "1", "hidden é texto, nunca booleano");
+        assert_eq!(json[0]["icon"], "");
+        // Lista existente nunca é trocada.
+        std::fs::create_dir_all(game.join("steam_settings")).unwrap();
+        std::fs::write(game.join("steam_settings/achievements.json"), "[{\"name\":\"X\"}]").unwrap();
+        assert!(prepare_goldberg(&exe).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn retroarch_log_lines_from_rc_client() {
+        assert_eq!(ra_line("[INFO] [RCHEEVOS] Game 1446 loaded, hardcore enabled"), Some(RaLine::Game(1446)));
+        assert_eq!(ra_line("[INFO] [RCHEEVOS] Achievement 9001 awarded, new score: 120"), Some(RaLine::Award(9001)));
+        assert_eq!(ra_line("[INFO] [RCHEEVOS] Achievement 9001 awarded after 2 attempts, new score: 5"), Some(RaLine::Award(9001)));
+        assert_eq!(ra_line("[INFO] [RCHEEVOS] Error awarding achievement 5: x"), None);
+        assert_eq!(ra_line("[INFO] Game 5 loaded"), None);
+    }
+
+    /// `VITRINE_CONQ_REAL=1 APPDATA=<pasta descartável> LOCALAPPDATA=<outra>`.
+    #[test]
+    #[ignore = "imita um repack com Goldberg e busca os nomes na Steam"]
+    fn repack_watch_notifies_only_new_unlocks() {
+        assert!(std::env::var_os("VITRINE_CONQ_REAL").is_some());
+        let saves = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("GSE Saves");
+        let ready = saves.join("1144200");
+        std::fs::create_dir_all(&ready).unwrap();
+        std::fs::write(ready.join("achievements.json"), r#"{"ACHIEVEMENT_A1":{"earned":true,"earned_time":1}}"#).unwrap();
+        let watch = RepackWatch::start();
+        std::thread::sleep(Duration::from_millis(2000));
+        assert!(watch.poll().is_none(), "o histórico não pode virar notificação");
+        std::fs::write(
+            ready.join("achievements.json"),
+            r#"{"ACHIEVEMENT_A1":{"earned":true,"earned_time":1},"ACH_FIRST_ARREST":{"earned":true,"earned_time":2}}"#,
+        )
+        .unwrap();
+        let other = saves.join("413150");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("achievements.json"), r#"[{"name":"ACH_UNKNOWN_THING","earned":true}]"#).unwrap();
+        let mut got = Vec::new();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while got.len() < 2 && std::time::Instant::now() < until {
+            if let Some(e) = watch.poll() {
+                eprintln!("NOTIFICACAO {} | {} | {} | {}", e.key, e.title, e.description, e.icon_url);
+                got.push(e);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(got.len(), 2);
+        let arrest = got.iter().find(|e| e.key.ends_with("ACH_FIRST_ARREST")).unwrap();
+        assert_eq!(arrest.title, "First Arrest");
+        assert!(arrest.icon_url.ends_with(".jpg"));
+    }
+
+    /// Rede de verdade: `VITRINE_CONQ_REAL=1`.
+    #[test]
+    #[ignore = "lê a página de conquistas real da comunidade Steam"]
+    fn real_community_schema() {
+        assert!(std::env::var_os("VITRINE_CONQ_REAL").is_some());
+        let html = http_get("https://steamcommunity.com/stats/1144200/achievements/?l=brazilian").unwrap();
+        let map = parse_community(1144200, &String::from_utf8_lossy(&html));
+        eprintln!("{} conquistas; ACH_FIRST_ARREST = {:?}; chaves {:?}", map.len(), map.get("ACH_FIRST_ARREST"), map.keys().take(4).collect::<Vec<_>>());
+        assert!(map.len() > 20);
+        assert!(!map["ACH_FIRST_ARREST"].icon.is_empty());
+        let icon = http_get(&map["ACH_FIRST_ARREST"].icon).unwrap();
+        assert!(icon.starts_with(&[0xff, 0xd8]));
+    }
+}

@@ -222,6 +222,7 @@ impl Library {
                     Mode::All => true,
                     Mode::Favorites => self.favorite[i],
                     Mode::Recent => self.last_played[i] > 0 || self.minutes[i] > 0,
+                    Mode::Installed => self.instalado(i),
                 };
                 let by_text = needle.is_empty()
                     || self.title(i).to_ascii_lowercase().contains(&needle);
@@ -232,6 +233,25 @@ impl Library {
             .collect();
         if mode==Mode::Recent{visible.sort_by_key(|&i|std::cmp::Reverse(self.last_played[i as usize]));}
         visible
+    }
+
+    /// O jogo está no disco e abre? Steam instalada, jogo da conta Microsoft baixado,
+    /// aplicativo Xbox instalado, executável local (não o instalador de um repack) e clássicos.
+    pub fn instalado(&self, i: usize) -> bool {
+        let alvo = self.target(i);
+        match self.source[i] {
+            Source::Catalogue => false,
+            Source::Steam => !alvo.is_empty() && !alvo.starts_with(crate::steam_loja::PREFIXO),
+            Source::Xbox if alvo.starts_with(crate::xbox_loja::PREFIXO) => self.baixando.get(i) == Some(&INSTALADO),
+            Source::Xbox => !alvo.is_empty(),
+            Source::Local => {
+                let nome = alvo.to_ascii_lowercase();
+                let nome = nome.rsplit(['/', '\\']).next().unwrap_or("");
+                let instalador = nome.ends_with(".msi") || ((nome.contains("setup") || nome.contains("install")) && !nome.contains("unins"));
+                !alvo.is_empty() && !instalador
+            }
+            Source::Classics => !alvo.is_empty(),
+        }
     }
 
     pub fn names_bytes(&self) -> usize {
@@ -250,16 +270,19 @@ pub enum Mode {
     All,
     Favorites,
     Recent,
+    /// Só o que está no disco e abre: de qualquer loja.
+    Installed,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::All, Mode::Favorites, Mode::Recent];
+    pub const ALL: [Mode; 4] = [Mode::All, Mode::Installed, Mode::Favorites, Mode::Recent];
 
     pub fn label(self) -> &'static str {
         match self {
             Mode::All => "Todos",
             Mode::Favorites => "Favoritos",
             Mode::Recent => "Recentes",
+            Mode::Installed => "Instalados",
         }
     }
 }

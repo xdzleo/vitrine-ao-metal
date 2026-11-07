@@ -88,8 +88,12 @@ fn normalise_title_ids(v: &mut Value) {
         let Some(hex) = tid_val.as_str() else {
             continue;
         };
-        // Decimal? Skip — already in the right form.
-        if hex.chars().all(|c| c.is_ascii_digit()) {
+        // dbox.tools ALWAYS answers in hex (8 digits). An all-digit value is
+        // still hex: Cuphead is "25273293" = 0x25273293 = 623325843. The old
+        // "all digits means decimal" shortcut sent such titles to the wrong
+        // ID (Vitrine fix). Only a value too long for 8 hex digits is
+        // treated as already-decimal.
+        if hex.len() > 8 && hex.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
         match u32::from_str_radix(hex.trim_start_matches("0x"), 16) {
@@ -142,5 +146,15 @@ mod tests {
         assert_eq!(items[0]["title_id"], "1144039928");
         // No hex added — already decimal.
         assert!(items[0].get("title_id_hex").is_none());
+    }
+
+    #[test]
+    fn all_digit_hex_title_ids_are_still_hex() {
+        // dbox answers Cuphead as "25273293": that is 0x25273293, not decimal.
+        let mut v: Value =
+            serde_json::from_str(r#"{"items": [{"title_id": "25273293", "name": "Cuphead"}]}"#).unwrap();
+        normalise_title_ids(&mut v);
+        assert_eq!(v["items"][0]["title_id"], "623325843");
+        assert_eq!(v["items"][0]["title_id_hex"], "25273293");
     }
 }

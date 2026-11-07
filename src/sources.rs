@@ -2013,6 +2013,10 @@ pub struct GameInfo {
     /// A arte horizontal (hero) já está no cache `heroes`, pronta para subir.
     #[serde(skip)]
     pub hero: bool,
+    /// As capturas de tela da loja (1920×1080), na ordem da página.
+    pub screenshots: Vec<String>,
+    /// O manifesto DASH (H.264) do trailer em destaque; vazio sem trailer.
+    pub trailer: String,
 }
 
 /// Rótulo em português da faixa de avaliações da Steam (`review_score` 1..9).
@@ -2112,6 +2116,28 @@ pub fn parse_game_info(appid: u32, details: &[u8], reviews: Option<&[u8]>) -> Op
                     .collect()
             })
             .unwrap_or_default(),
+        screenshots: data
+            .get("screenshots")
+            .and_then(serde_json::Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|s| s.get("path_full").and_then(serde_json::Value::as_str))
+                    .filter(|u| u.starts_with("https://"))
+                    .take(16)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        // O trailer em destaque (o primeiro marcado como `highlight`, ou o primeiro).
+        trailer: data
+            .get("movies")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|list| {
+                let url = |m: &serde_json::Value| m.get("dash_h264").and_then(serde_json::Value::as_str).filter(|u| u.starts_with("https://")).map(str::to_string);
+                list.iter().filter(|m| m.get("highlight").and_then(serde_json::Value::as_bool).unwrap_or(false)).find_map(url)
+                    .or_else(|| list.iter().find_map(url))
+            })
+            .unwrap_or_default(),
         ..Default::default()
     };
     if let Some(summary) = reviews
@@ -2148,7 +2174,7 @@ pub fn fichas_guardadas() -> Vec<GameInfo> {
         return Vec::new();
     };
     let artes = hero_cache(&raiz);
-    std::fs::read_dir(raiz.join("detalhes-v2"))
+    std::fs::read_dir(raiz.join("detalhes-v3"))
         .map(|e| e.flatten().filter_map(|e| std::fs::read(e.path()).ok()).collect::<Vec<_>>())
         .unwrap_or_default()
         .iter()
@@ -2167,7 +2193,7 @@ pub fn ficha_guardada(appid: u32) -> Option<GameInfo> {
         return None;
     }
     let raiz = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?.join("Vitrine");
-    let bytes = std::fs::read(raiz.join("detalhes-v2").join(format!("{appid}.json"))).ok()?;
+    let bytes = std::fs::read(raiz.join("detalhes-v3").join(format!("{appid}.json"))).ok()?;
     let mut info: GameInfo = serde_json::from_slice(&bytes).ok()?;
     info.hero = hero_cache(&raiz).get_exists(&hero_key(appid));
     Some(info)
@@ -2322,7 +2348,7 @@ fn aquecer(
     // Os ícones passam pelo WIC, que exige COM nesta thread.
     crate::covers::init_com();
     runtime.block_on(async move {
-        let pasta = Catalogue::open().root().join("detalhes-v2");
+        let pasta = Catalogue::open().root().join("detalhes-v3");
         let _ = std::fs::create_dir_all(&pasta);
         let anotados = pasta.join("sem-ficha.txt");
         let mut sem_ficha: std::collections::HashSet<u32> = std::fs::read_to_string(&anotados)
@@ -2449,7 +2475,7 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
     }
     // "-v2": as fichas guardadas antes das conquistas não têm o campo e
     // ficariam uma semana sem ele.
-    let dir = catalogue.root().join("detalhes-v2");
+    let dir = catalogue.root().join("detalhes-v3");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("{appid}.json"));
     let cached: Option<GameInfo> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());

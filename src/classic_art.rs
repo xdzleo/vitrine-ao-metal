@@ -25,6 +25,288 @@ enum Artwork {
         modified: u128,
     },
     Xbox360(u32),
+    /// Uma imagem pública (GameTDB), só HTTPS.
+    Url(String),
+    /// Capa do libretro-thumbnails: o nome certo sai da lista do console.
+    Libretro { repo: String, name: String },
+    /// Switch pelo Title ID do jogo base: Nintendo e GameTDB (ver `switch_cover`).
+    Switch(u64),
+    /// Candidatas em ordem: a primeira que vier é a capa. Nunca aninhado.
+    Any(Vec<Artwork>),
+}
+
+const LIBRETRO: &str = "https://raw.githubusercontent.com/libretro-thumbnails";
+const GAMETDB: &str = "https://art.gametdb.com";
+
+/// O nome do arquivo como o libretro grava: estes caracteres viram `_`.
+fn libretro_clean(name: &str) -> String {
+    name.chars()
+        .map(|c| if "&*/:`<>?\\|\"".contains(c) { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn percent(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(b) {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn unpercent(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Só letras e números, minúsculos: "NiGHTS into Dreams..." == "nights into dreams".
+fn loose(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// O título sem as marcas entre parênteses e colchetes.
+fn bare_title(name: &str) -> &str {
+    name.split(" (").next().unwrap_or(name).split(" [").next().unwrap_or(name).trim()
+}
+
+/* O NOME DAS ROMS SEGUE O NO-INTRO/REDUMP ("Crash Bandicoot (USA)"), o mesmo do
+ * libretro, mas nem sempre letra por letra ("Nights" x "NiGHTS", marcas a mais
+ * como "[!]"). Por isso a candidata é o NOME, e o arquivo certo sai da lista
+ * do console (`resolve_libretro`). */
+fn libretro(repo: &str, name: &str) -> Vec<Artwork> {
+    if name.trim().is_empty() {
+        return Vec::new();
+    }
+    vec![Artwork::Libretro { repo: repo.to_string(), name: name.trim().to_string() }]
+}
+
+/// O nome que existe no banco para este, ou `None`.
+fn resolve_libretro(index: &[String], name: &str) -> Option<String> {
+    let clean = libretro_clean(name);
+    if let Some(hit) = index.iter().find(|n| **n == clean) {
+        return Some(hit.clone());
+    }
+    let lower = clean.to_lowercase();
+    if let Some(hit) = index.iter().find(|n| n.to_lowercase() == lower) {
+        return Some(hit.clone());
+    }
+    let l = loose(&clean);
+    if let Some(hit) = index.iter().find(|n| loose(n) == l) {
+        return Some(hit.clone());
+    }
+    /* SÓ O TÍTULO: entre as versões do mesmo jogo, a da região da ROM, depois
+     * USA, World, Europe, Japan; e a mais curta (sem Rev, Beta, Demo). */
+    let title = loose(bare_title(&clean));
+    if title.len() < 3 {
+        return None;
+    }
+    let region = clean.find(" (").map(|i| clean[i..].to_lowercase()).unwrap_or_default();
+    let mut options: Vec<&String> = index.iter().filter(|n| loose(bare_title(n)) == title).collect();
+    let rank = |n: &String| -> (usize, usize) {
+        let tags = n.find(" (").map(|i| n[i..].to_lowercase()).unwrap_or_default();
+        let mut score = 9;
+        for (i, r) in ["usa", "world", "europe", "japan"].iter().enumerate() {
+            if tags.contains(r) {
+                score = score.min(i + 1);
+            }
+        }
+        if !region.is_empty() && region.split(['(', ')', ',']).map(str::trim).filter(|t| t.len() > 1).any(|t| tags.contains(t)) {
+            score = 0;
+        }
+        let bad = ["beta", "demo", "proto", "sample", "kiosk"].iter().any(|b| tags.contains(b)) as usize;
+        (score + bad * 10, n.len())
+    };
+    options.sort_by_key(|n| rank(n));
+    options.first().map(|n| (*n).clone())
+}
+
+/// A lista de capas de um console, do servidor do libretro, guardada uma semana.
+async fn libretro_index(client: &reqwest::Client, root: &Path, repo: &str) -> Option<Vec<String>> {
+    let file = root.join(format!("libretro-{repo}.txt"));
+    let fresh = file
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age < Duration::from_secs(7 * 24 * 3600));
+    if fresh {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            return Some(text.lines().map(str::to_string).collect());
+        }
+    }
+    let folder = repo.replace("_-_", " - ").replace('_', " ");
+    let url = format!("{LIBRETRO_INDEX}/{}/Named_Boxarts/", percent(&folder));
+    let html = bounded_get(client, url, 32 * 1024 * 1024).await?;
+    let html = String::from_utf8_lossy(&html);
+    let names: Vec<String> = html
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|part| part.split('"').next())
+        .filter(|href| href.ends_with(".png") && !href.contains('/'))
+        .map(|href| unpercent(href.trim_end_matches(".png")))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(root);
+    let _ = std::fs::write(&file, names.join("\n"));
+    Some(names)
+}
+
+const LIBRETRO_INDEX: &str = "https://thumbnails.libretro.com";
+
+/// `TITLE_ID` e `TITLE` do PARAM.SFO de um jogo de PS3.
+fn param_sfo(path: &Path) -> Option<(String, String)> {
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > 64 * 1024 {
+        return None;
+    }
+    let data = read_at(&mut file, 0, size as usize, 64 * 1024)?;
+    if data.get(..4)? != b"\0PSF" {
+        return None;
+    }
+    let keys = le(&data, 8)? as usize;
+    let values = le(&data, 12)? as usize;
+    let count = le(&data, 16)? as usize;
+    let (mut id, mut title) = (None, None);
+    for n in 0..count.min(256) {
+        let entry = data.get(20 + n * 16..20 + n * 16 + 16)?;
+        let key_at = keys + u16::from_le_bytes([entry[0], entry[1]]) as usize;
+        let len = le(entry, 4)? as usize;
+        let value_at = values + le(entry, 12)? as usize;
+        let key_end = data.get(key_at..)?.iter().position(|&b| b == 0)? + key_at;
+        let value = data.get(value_at..value_at.checked_add(len)?)?;
+        let text = String::from_utf8_lossy(value).trim_end_matches('\0').trim().to_string();
+        match &data[key_at..key_end] {
+            b"TITLE_ID" => id = Some(text),
+            b"TITLE" => title = Some(text),
+            _ => {}
+        }
+    }
+    let id = id.filter(|i| i.len() == 9 && i.bytes().all(|b| b.is_ascii_alphanumeric()))?;
+    Some((id, title.unwrap_or_default()))
+}
+
+/// Title ID de um jogo de Switch: o `[0100…]` do nome do arquivo (o padrão de
+/// quem distribui) ou, num NSP, o ticket dentro dele (`<rights id>.tik`, cujos
+/// 16 primeiros dígitos são o Title ID). Atualização vira o jogo base.
+fn switch_title_id(path: &Path) -> Option<u64> {
+    let hex16 = |text: &str| -> Option<u64> {
+        let bytes = text.as_bytes();
+        (0..bytes.len().saturating_sub(15)).find_map(|i| {
+            let part = text.get(i..i + 16)?;
+            let starts = i == 0 || !bytes[i - 1].is_ascii_hexdigit();
+            let ends = bytes.get(i + 16).is_none_or(|b| !b.is_ascii_hexdigit());
+            (starts && ends && part.starts_with("01") && part.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u64::from_str_radix(part, 16).ok())
+                .flatten()
+        })
+    };
+    let base = |id: u64| id & !0xFFF;
+    let name = path.file_name()?.to_string_lossy();
+    if let Some(id) = hex16(&name) {
+        return Some(base(id));
+    }
+    let mut file = File::open(path).ok()?;
+    let head = read_at(&mut file, 0, 16, 16)?;
+    if &head[..4] != b"PFS0" {
+        return None;
+    }
+    let count = le(&head, 4)? as usize;
+    let table = le(&head, 8)? as usize;
+    if count > 4096 || table > 1024 * 1024 {
+        return None;
+    }
+    let names = read_at(&mut file, 16 + count as u64 * 24, table, 1024 * 1024)?;
+    String::from_utf8_lossy(&names)
+        .split('\0')
+        .filter(|n| n.to_ascii_lowercase().ends_with(".tik") && n.len() == 36)
+        .find_map(|n| hex16(&n[..16]))
+        .map(base)
+}
+
+/* A CAPA DO SWITCH, na ordem do que é mais bonito e mais certo:
+ * 1. a busca oficial da Nintendo Europa pelo Title ID: quando o jogo tem a
+ *    foto da caixa ("05_packshots"), é ela — a capa em pé, oficial;
+ * 2. o GameTDB pelo código de produto que a própria Nintendo informou
+ *    (HAC-P-AAAAA → AAAAA): capa de caixa, e 404 quando não tem;
+ * 3. a arte quadrada oficial da Nintendo, encaixada sem cortar.
+ * O documento do Switch 2 do mesmo jogo fica por último: a capa é outra. */
+async fn switch_cover(client: &reqwest::Client, id: u64) -> Option<Vec<u8>> {
+    let query = format!(
+        "{NINTENDO_SEARCH}?q=*&fq=application_id_s:{id:016x}%20AND%20type:GAME&rows=8&wt=json"
+    );
+    let data = bounded_get(client, query, 1024 * 1024).await?;
+    let json: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    let mut docs: Vec<&serde_json::Value> = json["response"]["docs"].as_array()?.iter().collect();
+    docs.sort_by_key(|d| d["system_type"].to_string().contains("nintendoswitch2"));
+    let image = |d: &serde_json::Value, field: &str| -> Option<String> {
+        d[field].as_str().filter(|u| u.starts_with("https://www.nintendo.com/")).map(str::to_string)
+    };
+    let picture = |b: Vec<u8>| (b.starts_with(b"\x89PNG") || b.starts_with(&[0xff, 0xd8])).then_some(b);
+    for doc in &docs {
+        if let Some(url) = image(doc, "image_url").filter(|u| u.contains("/05_packshots/")) {
+            if let Some(b) = bounded_get(client, url, MAX_IMAGE).await.and_then(picture) {
+                return Some(b);
+            }
+        }
+    }
+    for doc in &docs {
+        let codes = doc["product_code_txt"].as_array().into_iter().flatten().filter_map(|c| c.as_str());
+        for code in codes.filter(|c| c.len() == 9 && c.starts_with("HAC")) {
+            let short = &code[4..];
+            if !short.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                continue;
+            }
+            for region in ["US", "EN", "JA"] {
+                let url = format!("{GAMETDB}/switch/cover/{region}/{short}.jpg");
+                if let Some(b) = bounded_get(client, url, MAX_IMAGE).await.and_then(picture) {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    for doc in &docs {
+        for field in ["image_url_sq_s", "image_url"] {
+            if let Some(url) = image(doc, field) {
+                if let Some(b) = bounded_get(client, url, MAX_IMAGE).await.and_then(picture) {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    None
+}
+
+const NINTENDO_SEARCH: &str = "https://searching.nintendo-europe.com/en/select";
+
+/// Região do GameTDB pelo prefixo do código do disco.
+fn gametdb_region(serial: &str) -> &'static str {
+    match serial.as_bytes().get(2..4) {
+        Some(b"ES") | Some(b"EM") => "EN",
+        Some(b"JS") | Some(b"JM") | Some(b"AS") | Some(b"KS") => "JA",
+        _ => "US",
+    }
 }
 
 pub fn is_key(key: &str) -> bool {
@@ -99,18 +381,57 @@ pub fn key(game: &crate::emulators::Game) -> String {
                 return encode(&art);
             }
         }
-        if game.system == System::Ps3 {
-            if let Some(art) = local(&root.join("ICON0.PNG")) {
-                return encode(&art);
+    }
+    /* SEM IMAGEM LOCAL, A CAPA OFICIAL DA INTERNET, por código antes de nome:
+     * - Xbox 360: XboxUnity pelo Title ID (o mesmo do Aurora), depois libretro;
+     * - PS3: GameTDB pelo TITLE_ID do PARAM.SFO, depois libretro, e o ICON0
+     *   do próprio jogo só por último (é um ícone deitado, não uma capa);
+     * - PS1 e PS2: libretro pelo nome da ROM;
+     * - Switch: Nintendo e GameTDB pelo Title ID (ver `switch_cover`). */
+    let stem = game.rom.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut any = Vec::new();
+    match game.system {
+        System::Xbox360 => {
+            if let Some(id) = title_id(&game.rom) {
+                any.push(Artwork::Xbox360(id));
+            }
+            let name = if per_game.is_some() { game.name.clone() } else { stem };
+            any.extend(libretro("Microsoft_-_Xbox_360", &name));
+        }
+        System::Ps3 => {
+            let root = per_game.unwrap_or(parent);
+            let sfo = param_sfo(&root.join("PARAM.SFO"));
+            if let Some((serial, _)) = &sfo {
+                any.push(Artwork::Url(format!(
+                    "{GAMETDB}/ps3/cover/{}/{serial}.jpg",
+                    gametdb_region(serial)
+                )));
+            }
+            let title = sfo.map(|(_, t)| t).filter(|t| !t.is_empty()).unwrap_or_else(|| game.name.clone());
+            any.extend(libretro("Sony_-_PlayStation_3", &title));
+            if let Some(icon) = local(&root.join("ICON0.PNG")) {
+                any.push(icon);
+            }
+        }
+        System::Ps1 => any.extend(libretro("Sony_-_PlayStation", &stem)),
+        System::Ps2 => any.extend(libretro("Sony_-_PlayStation_2", &stem)),
+        System::Switch => {
+            if let Some(id) = switch_title_id(&game.rom) {
+                any.push(Artwork::Switch(id));
+            }
+        }
+        // Os retrô: o banco do próprio RetroArch, pelo nome da ROM (No-Intro/Redump).
+        retro => {
+            if let Some(info) = crate::retro::info(retro) {
+                any.extend(libretro(info.thumbnails, &stem));
             }
         }
     }
-    if game.system == System::Xbox360 {
-        if let Some(id) = title_id(&game.rom) {
-            return encode(&Artwork::Xbox360(id));
-        }
+    match any.len() {
+        0 => String::new(),
+        1 => encode(&any.remove(0)),
+        _ => encode(&Artwork::Any(any)),
     }
-    String::new()
 }
 
 fn be(bytes: &[u8], at: usize) -> Option<u32> {
@@ -274,6 +595,62 @@ async fn bounded_get(client: &reqwest::Client, url: String, limit: usize) -> Opt
     Some(bytes)
 }
 
+/// Uma candidata: os bytes e se é a capa dobrada do Xbox 360 (frente à direita).
+async fn one(
+    art: &Artwork,
+    client: Option<&reqwest::Client>,
+    root: &Path,
+    indexes: &mut std::collections::HashMap<String, Vec<String>>,
+) -> Option<(Vec<u8>, bool)> {
+    match art {
+        Artwork::Libretro { repo, name } => {
+            let client = client?;
+            if !indexes.contains_key(repo) {
+                let list = libretro_index(client, root, repo).await.unwrap_or_default();
+                indexes.insert(repo.clone(), list);
+            }
+            let exact = resolve_libretro(indexes.get(repo)?, name)?;
+            let url = format!("{LIBRETRO}/{repo}/master/Named_Boxarts/{}.png", percent(&exact));
+            let bytes = bounded_get(client, url, MAX_IMAGE).await?;
+            bytes.starts_with(b"\x89PNG").then_some((bytes, false))
+        }
+        Artwork::Local { path, bytes, modified } => {
+            let (path_copy, bytes, modified) = (path.clone(), *bytes, *modified);
+            tokio::task::spawn_blocking(move || {
+                // Revalidate the stamp: never publish newer bytes under an old key.
+                let Artwork::Local { bytes: current, modified: stamp, .. } = local(&path_copy)? else {
+                    return None;
+                };
+                if current != bytes || stamp != modified {
+                    return None;
+                }
+                let mut out = Vec::new();
+                File::open(path_copy).ok()?.take(MAX_IMAGE as u64 + 1).read_to_end(&mut out).ok()?;
+                (out.len() as u64 == bytes).then_some((out, false))
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        Artwork::Xbox360(id) => {
+            let client = client?;
+            let cover = bounded_get(client, format!("{UNITY}/CoverInfo.php?titleid={id:08X}"), 1024 * 1024)
+                .await
+                .and_then(|b| pick_cover(&b))?;
+            bounded_get(client, format!("{UNITY}/Cover.php?size=large&cid={cover}"), MAX_IMAGE)
+                .await
+                .map(|b| (b, true))
+        }
+        Artwork::Switch(id) => switch_cover(client?, *id).await.map(|b| (b, false)),
+        Artwork::Url(url) if url.starts_with(LIBRETRO) || url.starts_with(GAMETDB) => {
+            let bytes = bounded_get(client?, url.clone(), MAX_IMAGE).await?;
+            // Só imagem de verdade: PNG ou JPEG pela assinatura.
+            (bytes.starts_with(b"\x89PNG") || bytes.starts_with(&[0xff, 0xd8])).then_some((bytes, false))
+        }
+        _ => None,
+    }
+}
+
 /// Runs on the sources worker, uses the same raw BC7 cache consumed by DX12 /
 /// DirectStorage. Cached items do not create HTTP requests or decode images.
 pub async fn fetch<F: FnMut(usize, usize)>(
@@ -295,7 +672,8 @@ pub async fn fetch<F: FnMut(usize, usize)>(
                 && attempt.url().scheme() == "https"
                 && matches!(
                     attempt.url().host_str(),
-                    Some("xboxunity.net" | "www.xboxunity.net")
+                    Some("xboxunity.net" | "www.xboxunity.net" | "raw.githubusercontent.com" | "art.gametdb.com" | "thumbnails.libretro.com"
+                        | "searching.nintendo-europe.com" | "www.nintendo.com")
                 )
             {
                 attempt.follow()
@@ -306,84 +684,48 @@ pub async fn fetch<F: FnMut(usize, usize)>(
         .build()
         .ok();
     let mut ready = 0;
+    let mut indexes = std::collections::HashMap::new();
     for key in &pending {
         let Some(art) = decode(key) else { continue };
         let miss = root.join(format!(
             "{}.unity-retry",
             crate::covers::Cache::file_name(key)
         ));
-        let bytes = match art {
-            Artwork::Local {
-                path,
-                bytes,
-                modified,
-            } => {
-                // Revalidate the stamp: never publish newer bytes under an old key.
-                let path_copy = path.clone();
-                tokio::task::spawn_blocking(move || {
-                    let Artwork::Local {
-                        bytes: current,
-                        modified: stamp,
-                        ..
-                    } = local(&path_copy)?
-                    else {
-                        return None;
-                    };
-                    if current != bytes || stamp != modified {
-                        return None;
-                    }
-                    let mut out = Vec::new();
-                    File::open(path_copy)
-                        .ok()?
-                        .take(MAX_IMAGE as u64 + 1)
-                        .read_to_end(&mut out)
-                        .ok()?;
-                    (out.len() as u64 == bytes).then_some(out)
-                })
-                .await
+        let remote = !matches!(art, Artwork::Local { .. });
+        /* A falta de capa também se lembra: 15 minutos para o XboxUnity, que às
+         * vezes demora; um dia para os bancos estáticos, onde a falta é falta. */
+        let wait = if matches!(art, Artwork::Xbox360(_)) { 15 * 60 } else { 24 * 60 * 60 };
+        if remote
+            && miss
+                .metadata()
+                .and_then(|m| m.modified())
                 .ok()
-                .flatten()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_some_and(|elapsed| elapsed < Duration::from_secs(wait))
+        {
+            continue;
+        }
+        let candidates = match art {
+            Artwork::Any(list) => list,
+            single => vec![single],
+        };
+        let mut found = None;
+        for candidate in &candidates {
+            if let Some(hit) = one(candidate, client.as_ref(), &root, &mut indexes).await {
+                found = Some(hit);
+                break;
             }
-            Artwork::Xbox360(id) => {
-                if miss
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| SystemTime::now().duration_since(t).ok())
-                    .is_some_and(|elapsed| elapsed < Duration::from_secs(15 * 60))
-                {
-                    continue;
-                }
-                if let Some(client) = &client {
-                    if let Some(id) = bounded_get(
-                        client,
-                        format!("{UNITY}/CoverInfo.php?titleid={id:08X}"),
-                        1024 * 1024,
-                    )
-                    .await
-                    .and_then(|b| pick_cover(&b))
-                    {
-                        bounded_get(
-                            client,
-                            format!("{UNITY}/Cover.php?size=large&cid={id}"),
-                            MAX_IMAGE,
-                        )
-                        .await
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
+        }
+        let (bytes, jacket) = match found {
+            Some((b, j)) => (Some(b), j),
+            None => (None, false),
         };
         let Some(bytes) = bytes else {
-            if matches!(decode(key), Some(Artwork::Xbox360(_))) {
+            if remote {
                 let _ = std::fs::write(&miss, []);
             }
             continue;
         };
-        let jacket = matches!(decode(key), Some(Artwork::Xbox360(_)));
         let key_owned = (*key).clone();
         let cache_root = root.clone();
         let stored = tokio::task::spawn_blocking(move || {
@@ -412,7 +754,7 @@ pub async fn fetch<F: FnMut(usize, usize)>(
             ready += 1;
             let _ = std::fs::remove_file(&miss);
             progress(ready, pending.len());
-        } else if jacket {
+        } else if remote {
             let _ = std::fs::write(&miss, []);
         }
     }
@@ -460,6 +802,14 @@ mod tests {
         h[28..32].copy_from_slice(&64u32.to_be_bytes());
         h[76..80].copy_from_slice(&id.to_be_bytes());
         h
+    }
+    /// Sem imagem local: a chave só aponta para a internet.
+    fn remote_only(key: &str) -> bool {
+        match decode(key) {
+            Some(Artwork::Any(list)) => list.iter().all(|a| matches!(a, Artwork::Url(_) | Artwork::Xbox360(_) | Artwork::Libretro { .. })),
+            Some(Artwork::Url(_) | Artwork::Xbox360(_) | Artwork::Libretro { .. }) => true,
+            _ => false,
+        }
     }
     fn game(path: PathBuf, system: System) -> Game {
         Game {
@@ -539,7 +889,7 @@ mod tests {
         let g = game(t.write("shared/A.chd", b"fixture"), System::Ps2);
         let launch = crate::emulators::target(&g);
         t.write("shared/cover.jpg", b"not for every ROM");
-        assert!(key(&g).is_empty());
+        assert!(remote_only(&key(&g)));
         t.write("shared/A.png", b"first");
         let first = key(&g);
         assert!(is_key(&first));
@@ -547,7 +897,7 @@ mod tests {
         assert_ne!(first, key(&g));
         assert_eq!(launch, crate::emulators::target(&g));
         let other = game(t.write("shared/B.chd", b"fixture"), System::Ps2);
-        assert!(key(&other).is_empty());
+        assert!(remote_only(&key(&other)));
         std::fs::remove_file(&g.rom).unwrap();
         assert!(key(&g).is_empty());
     }
@@ -560,12 +910,15 @@ mod tests {
             System::Ps3,
         );
         t.write("One/PS3_GAME/ICON0.PNG", b"game icon");
-        assert!(matches!(decode(&key(&g)), Some(Artwork::Local { .. })));
+        // O ícone fica por último: antes dele, as capas de verdade da internet.
+        let Some(Artwork::Any(list)) = decode(&key(&g)) else { panic!("cadeia") };
+        assert!(matches!(list.last(), Some(Artwork::Local { .. })));
+        assert!(matches!(list.first(), Some(Artwork::Url(_) | Artwork::Libretro { .. })));
         let other = game(
             t.write("Two/PS3_GAME/USRDIR/EBOOT.BIN", b"fixture"),
             System::Ps3,
         );
-        assert!(key(&other).is_empty());
+        assert!(remote_only(&key(&other)));
     }
 
     #[test]
@@ -630,5 +983,111 @@ mod tests {
             crate::covers::Cache::at(cache).get(&key).unwrap().len(),
             crate::covers::COVER_BYTES
         );
+    }
+
+    fn sfo(id: &str, title: &str) -> Vec<u8> {
+        // Duas entradas: TITLE_ID e TITLE, chaves e valores logo depois.
+        let keys = b"TITLE_ID\0TITLE\0";
+        let (key_at, val_at) = (20 + 32, 20 + 32 + keys.len());
+        let mut d = vec![0u8; val_at + 16 + 128];
+        d[..4].copy_from_slice(b"\0PSF");
+        d[8..12].copy_from_slice(&(key_at as u32).to_le_bytes());
+        d[12..16].copy_from_slice(&(val_at as u32).to_le_bytes());
+        d[16..20].copy_from_slice(&2u32.to_le_bytes());
+        d[key_at..val_at].copy_from_slice(keys);
+        for (n, (koff, voff, value)) in [(0u16, 0u32, id), (9, 16, title)].into_iter().enumerate() {
+            let e = 20 + n * 16;
+            d[e..e + 2].copy_from_slice(&koff.to_le_bytes());
+            d[e + 4..e + 8].copy_from_slice(&(value.len() as u32 + 1).to_le_bytes());
+            d[e + 12..e + 16].copy_from_slice(&voff.to_le_bytes());
+            d[val_at + voff as usize..val_at + voff as usize + value.len()].copy_from_slice(value.as_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn param_sfo_gives_serial_and_title() {
+        let t = Temp::new();
+        let path = t.write("PARAM.SFO", &sfo("BLUS30443", "Demon's Souls"));
+        assert_eq!(param_sfo(&path), Some(("BLUS30443".into(), "Demon's Souls".into())));
+        assert_eq!(gametdb_region("BLES00932"), "EN");
+        assert_eq!(gametdb_region("BLJM60066"), "JA");
+    }
+
+    #[test]
+    fn libretro_names_resolve_without_exact_spelling() {
+        let index: Vec<String> = [
+            "NiGHTS into Dreams... (USA)",
+            "NiGHTS into Dreams... (Japan)",
+            "Christmas NiGHTS into Dreams... (USA)",
+            "Sonic The Hedgehog (USA, Europe)",
+            "Sonic The Hedgehog (Japan, Korea)",
+            "Sonic The Hedgehog (USA, Europe) (Beta)",
+            "Pokemon - Emerald Version (USA, Europe)",
+        ]
+        .map(String::from)
+        .to_vec();
+        let r = |n: &str| resolve_libretro(&index, n);
+        assert_eq!(r("Nights into Dreams... (USA)").as_deref(), Some("NiGHTS into Dreams... (USA)"));
+        assert_eq!(r("NiGHTS into Dreams (Japan)").as_deref(), Some("NiGHTS into Dreams... (Japan)"));
+        assert_eq!(r("Sonic the Hedgehog").as_deref(), Some("Sonic The Hedgehog (USA, Europe)"));
+        assert_eq!(r("Sonic The Hedgehog (Japan) [!]").as_deref(), Some("Sonic The Hedgehog (Japan, Korea)"));
+        assert_eq!(r("Pokemon: Emerald Version (USA, Europe)").as_deref(), Some("Pokemon - Emerald Version (USA, Europe)"));
+        assert_eq!(unpercent("Pok%C3%A9mon%2"), "Pokémon%2");
+        assert_eq!(r("Jogo Que Nao Existe"), None);
+        assert_eq!(unpercent("NiGHTS%20into%20Dreams...%20%28USA%29"), "NiGHTS into Dreams... (USA)");
+    }
+
+    #[test]
+    fn switch_title_id_from_name_or_ticket() {
+        let t = Temp::new();
+        let named = t.write("Zelda BotW [01007EF00011E800][v1.6.0].nsp", b"x");
+        assert_eq!(switch_title_id(&named), Some(0x01007EF00011E000));
+        assert_eq!(switch_title_id(&t.write("Jogo sem id.xci", b"x")), None);
+        // NSP: cabeçalho PFS0 com um .tik na tabela de nomes.
+        let names = b"abc.nca\x000100225000FEE0000000000000000000.tik\x00";
+        let mut nsp = Vec::new();
+        nsp.extend_from_slice(b"PFS0");
+        nsp.extend_from_slice(&2u32.to_le_bytes());
+        nsp.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        nsp.extend_from_slice(&0u32.to_le_bytes());
+        nsp.extend_from_slice(&[0u8; 48]);
+        nsp.extend_from_slice(names);
+        assert_eq!(switch_title_id(&t.write("Blaster.nsp", &nsp)), Some(0x0100225000FEE000));
+        // Nunca um hexadecimal no meio de outro maior.
+        assert_eq!(switch_title_id(&t.write("x 0100225000FEE000AB.nsp", b"x")), None);
+    }
+
+    /// Rede de verdade: `VITRINE_CAPAS_REAL=1`.
+    #[test]
+    #[ignore = "busca capas reais no libretro e no GameTDB"]
+    fn real_covers_for_each_system() {
+        assert!(std::env::var_os("VITRINE_CAPAS_REAL").is_some());
+        let t = Temp::new();
+        let mut cases = vec![
+            game(t.write("Crash Bandicoot (USA).chd", b"x"), System::Ps1),
+            game(t.write("Crash Bandicoot (USA) (Rev 1) [!].cue", b"x"), System::Ps1),
+            game(t.write("Shadow of the Colossus (USA).iso", b"x"), System::Ps2),
+            game(t.write("Shadow of the Colossus.chd", b"x"), System::Ps2),
+        ];
+        let ps3 = game(t.write("Demons/PS3_GAME/USRDIR/EBOOT.BIN", b"x"), System::Ps3);
+        t.write("Demons/PS3_GAME/PARAM.SFO", &sfo("BLUS30443", "Demon's Souls"));
+        cases.push(ps3);
+        // Switch: com caixa na Nintendo (BotW), pelo GameTDB (Blaster Master
+        // Zero) e só com a arte quadrada (Tears of the Kingdom).
+        cases.push(game(t.write("BotW [01007EF00011E000].nsp", b"x"), System::Switch));
+        cases.push(game(t.write("Blaster Master Zero [0100225000FEE000].nsp", b"x"), System::Switch));
+        cases.push(game(t.write("TotK [0100F2C0115B6000].xci", b"x"), System::Switch));
+        let keys: Vec<String> = cases.iter().map(key).collect();
+        for (g, k) in cases.iter().zip(&keys) {
+            eprintln!("{:?} {} -> {}", g.system, g.rom.display(), match decode(k) { Some(Artwork::Any(l)) => l.len(), Some(_) => 1, None => 0 });
+        }
+        let cache = t.0.join("cache");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let got = runtime.block_on(fetch(&keys, cache.clone(), |a, b| eprintln!("capa {a}/{b}")));
+        for (g, k) in cases.iter().zip(&keys) {
+            eprintln!("{} : {}", g.rom.display(), if crate::covers::Cache::at(cache.clone()).get(k).is_some() { "CAPA" } else { "sem capa" });
+        }
+        assert_eq!(got, keys.len());
     }
 }

@@ -67,11 +67,9 @@ pub struct Retrato {
 pub enum Comando {
     Estado,
     Entrar,
-    /// Abre o login para mais uma conta da loja (jogos de PC e Game Pass). Todas ficam
-    /// guardadas e os jogos delas entram juntos na biblioteca. A conta de jogador do Xbox
-    /// (gamertag, conquistas, saves) não muda.
-    AdicionarConta,
-    /// Tira uma conta da loja; os jogos dela saem da biblioteca.
+    /// Tira uma conta da loja; os jogos dela saem da biblioteca. As contas entram na loja
+    /// sozinhas: toda conta Xbox guardada (Ajustes › Xbox › Adicionar conta Xbox) vale também
+    /// como conta da loja (ver `estado`).
     RemoverConta(String),
     Biblioteca,
     Baixar { id: String, titulo: String, pasta: PathBuf },
@@ -233,19 +231,11 @@ impl Servico {
                         login_na_janela(&cli, &publicar);
                         estado(&cli, &publicar);
                     }
-                    Comando::AdicionarConta => {
-                        publicar(&|r| { r.ocupado = true; r.aviso = "preparando mais uma conta Microsoft…".into(); });
-                        // O cofre: ligado, a conta atual e cada uma que entrar ficam guardadas.
-                        if comando(&cli).args(["saved-accounts", "--enable"]).output().map_or(true, |s| !s.status.success()) {
-                            publicar(&|r| { r.ocupado = false; r.aviso = "não consegui guardar a conta atual".into(); });
-                            continue;
-                        }
-                        if login_na_janela(&cli, &publicar) { marcar_conta_manual(); }
-                        estado(&cli, &publicar);
-                    }
                     Comando::RemoverConta(nome) => {
                         let ok = comando(&cli).args(["saved-accounts", "--forget", &nome]).output().is_ok_and(|s| s.status.success());
                         if ok {
+                            // Tirada à mão: a conta Xbox dela não a traz de volta para a loja.
+                            lembrar_removida(&nome, true);
                             // Tirada à mão: a conta do Windows não volta sozinha.
                             marcar_conta_manual();
                             // Se era a ativa, outra guardada assume esse lugar.
@@ -354,6 +344,26 @@ fn marca_conta_manual() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Vitrine").join("loja-conta-manual")
 }
 
+/// As contas tiradas da loja à mão, uma por linha.
+fn arquivo_removidas() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Vitrine").join("loja-removidas.txt")
+}
+
+fn removidas() -> Vec<String> {
+    std::fs::read_to_string(arquivo_removidas()).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+/// Marca (ou desmarca) uma conta como tirada da loja à mão. Adicionar a conta Xbox de novo
+/// desmarca: aí ela volta para a loja.
+pub fn lembrar_removida(nome: &str, removida: bool) {
+    let mut lista = removidas();
+    lista.retain(|n| n != nome);
+    if removida { lista.push(nome.to_string()); }
+    let arquivo = arquivo_removidas();
+    if let Some(p) = arquivo.parent() { let _ = std::fs::create_dir_all(p); }
+    let _ = std::fs::write(arquivo, lista.join("\n"));
+}
+
 fn marcar_conta_manual() {
     let marca = marca_conta_manual();
     if let Some(pasta) = marca.parent() { let _ = std::fs::create_dir_all(pasta); }
@@ -377,9 +387,14 @@ pub fn importar_jogador() -> bool {
 
 fn importar(cli: &Path, so_jogador: bool) -> bool {
     let Some(json) = crate::xbox_windows::conta_json() else { return false };
+    importar_json(cli, &json, if so_jogador { "--player" } else { "" })
+}
+
+/// `xodus-cli import-account [papel]` com a conta pelo stdin.
+fn importar_json(cli: &Path, json: &[u8], papel: &str) -> bool {
     let mut c = comando(cli);
     c.arg("import-account");
-    if so_jogador { c.arg("--player"); }
+    if !papel.is_empty() { c.arg(papel); }
     let filho = c
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -396,6 +411,17 @@ fn estado(cli: &Path, publicar: &dyn Fn(&dyn Fn(&mut Retrato))) {
     if conta.is_none() && importar_conta_do_pc(cli) {
         conta = conta_guardada(cli);
     }
+    // UMA CONTA SÓ VALE PARA AS DUAS COISAS: toda conta Xbox guardada na Vitrine entra
+    // também como conta da loja, menos as que a pessoa tirou da loja de propósito.
+    let guardadas = contas_guardadas(cli).0;
+    let removidas = removidas();
+    for nome in crate::xbox_windows::contas().0 {
+        if guardadas.contains(&nome) || removidas.contains(&nome) { continue; }
+        if let Some(json) = crate::xbox_windows::conta_json_de(&nome) {
+            let _ = importar_json(cli, &json, "--store");
+        }
+    }
+    if conta.is_none() { conta = conta_guardada(cli); }
     let tem = conta.is_some();
     // Com uma conta da loja, o cofre fica ligado: ela e as próximas ficam guardadas.
     if tem { let _ = comando(cli).args(["saved-accounts", "--enable"]).output(); }
@@ -439,6 +465,20 @@ fn biblioteca(cli: &Path, publicar: &dyn Fn(&dyn Fn(&mut Retrato))) {
             Err(e) => falhas.push(format!("{conta}: {e}")),
         }
     }
+    /* O GAME PASS NÃO ESTÁ NA LISTA DE DIREITOS: ela só traz o que a conta comprou ou já
+     * resgatou. Com a assinatura ativa (Ultimate ou PC Game Pass), o catálogo inteiro do PC
+     * Game Pass entra, ligado à conta assinante: é a licença dela que o download usa. */
+    if let Some(assinante) = contas.iter().find(|c| assinatura_ativa(cli, c, no_cofre)) {
+        let catalogo_gp = catalogo_game_pass();
+        let antes = ids.len();
+        for id in catalogo_gp {
+            if !donos.contains_key(&id) {
+                donos.insert(id.clone(), assinante.clone());
+                ids.push((id, true));
+            }
+        }
+        println!("Game Pass de {assinante}: {} jogos do catálogo", ids.len() - antes);
+    }
     if ids.is_empty() && !falhas.is_empty() {
         let aviso = format!("conta Microsoft: {}", falhas.join("; "));
         publicar(&move |r| { r.ocupado = false; r.aviso = aviso.clone(); });
@@ -454,6 +494,30 @@ fn biblioteca(cli: &Path, publicar: &dyn Fn(&dyn Fn(&mut Retrato))) {
         (_, false) => format!("{n} jogos de PC; não li {}", falhas.join("; ")),
     };
     publicar(&move |r| { r.ocupado = false; r.aviso = aviso.clone(); r.produtos = produtos.clone(); });
+}
+
+/// A conta da loja tem Game Pass (Ultimate ou PC) ativo? `xodus-cli profile --license`
+/// consulta a assinatura com a licença da conta.
+fn assinatura_ativa(cli: &Path, conta: &str, por_nome: bool) -> bool {
+    let mut c = comando(cli);
+    if por_nome { c.env(CONTA_ENV, conta); }
+    json_cmd(c, &["profile", "--license", "--json"]).is_ok_and(|v| v["subscription"]["status"] == "active")
+}
+
+/// Os produtos do catálogo "Todos os jogos para PC" do PC Game Pass.
+const GAME_PASS_PC: &str = "fdd9e2a7-0fee-49f6-ad69-4354098401ff";
+
+fn catalogo_game_pass() -> Vec<String> {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return Vec::new() };
+    let url = format!("https://catalog.gamepass.com/sigls/v2?id={GAME_PASS_PC}&language=pt-br&market={MERCADO}");
+    let lista = rt.block_on(async {
+        let c = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
+        c.get(&url).send().await.ok()?.json::<serde_json::Value>().await.ok()
+    });
+    lista.and_then(|v| v.as_array().cloned()).into_iter().flatten()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
+        .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect()
 }
 
 /// Os direitos ativos: uma lista de `{productId, status, sharingSource, ...}`. Sem
@@ -658,6 +722,23 @@ fn nome_de_pasta(titulo: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conta Xbox guardada entra como conta da loja (`import-account --store`): fica no
+    /// cofre e lê a biblioteca escolhida pelo nome. Com a conta que já é a da loja, não muda nada.
+    #[test]
+    #[ignore = "usa a conta de PC Windows guardada e o xodus-cli de VITRINE_XODUS_CLI"]
+    fn a_conta_entra_como_conta_da_loja() {
+        let cli = PathBuf::from(std::env::var("VITRINE_XODUS_CLI").expect("VITRINE_XODUS_CLI"));
+        let json = crate::xbox_windows::conta_json().expect("sem conta guardada");
+        let nome = serde_json::from_slice::<serde_json::Value>(&json).unwrap()["user"]["username"].as_str().unwrap().to_string();
+        assert!(importar_json(&cli, &json, "--store"), "import-account --store falhou");
+        let (contas, _) = contas_guardadas(&cli);
+        assert!(contas.contains(&nome), "{nome} não ficou no cofre: {contas:?}");
+        let mut c = comando(&cli);
+        c.env(CONTA_ENV, &nome);
+        let v = json_cmd(c, &["library", "--json", "--market", MERCADO]).unwrap();
+        println!("{nome}: {} direitos ativos pela conta escolhida", direitos_ativos(&v).len());
+    }
 
     #[test]
     fn so_jogos_de_pc_entram_com_a_capa_em_retrato() {

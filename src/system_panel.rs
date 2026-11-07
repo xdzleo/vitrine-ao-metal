@@ -65,6 +65,9 @@ pub struct Snapshot {
 pub struct State {
     pub update_confirmation: Option<crate::updater::Work>,
     pub update_token: bool,
+    /// Login do RetroAchievements: 1 digitando o usuário, 2 a senha.
+    pub ra_step: u8,
+    pub ra_user: String,
     pub confirmation: Option<bool>,
     pub approve: bool,
     pub page: Page,
@@ -84,6 +87,10 @@ pub enum Command {
     Read(Page),
     Connect(crate::system_network::Network, zeroize::Zeroizing<String>),
     Display(crate::display_mode::Mode),
+    /// Um download terminou com uma ROM: procura os Clássicos de novo.
+    RescanClassics,
+    /// Usuário e senha do RetroAchievements (a senha não fica guardada).
+    RaLogin(String, zeroize::Zeroizing<String>),
 }
 pub enum Event {
     Classics(Vec<crate::installed::Game>,Snapshot),
@@ -118,9 +125,30 @@ impl Service {
             for command in commands {
                 let event = match command {
                     Command::Read(Page::Emulators)=>{emulation=crate::emulators::Browser::default();match emulation.run(crate::emulators::Work::Home){Ok(out)=>Event::Snapshot(out.snapshot),Err(e)=>Event::Message(Page::Emulators,e)}},
-                    Command::Emulator(work)=>match emulation.run(work){
+                    Command::Emulator(work)=>match emulation.run_with(work,&|message|{
+                        let _=events.send(Event::Progress(Page::Emulators,message));
+                        unsafe{let _=PostMessageW(HWND(hwnd as *mut _),WM_UPDATE,windows::Win32::Foundation::WPARAM(0),windows::Win32::Foundation::LPARAM(0));}
+                    }){
                         Ok(out) if out.exit=>Event::EmulatorsBack,
                         Ok(out)=>if let Some(games)=out.games{Event::Classics(games,out.snapshot)}else{Event::Snapshot(out.snapshot)},
+                        Err(error)=>Event::Message(Page::Emulators,error),
+                    },
+                    Command::RaLogin(user,password)=>{
+                        let message=match crate::conquistas_extra::ra_login(&user,&password){
+                            Ok(s)=>{
+                                let config=crate::emulators::Config::load();
+                                if config.retroarch.is_file(){crate::conquistas_extra::configure_retroarch(&config.retroarch);}
+                                format!("Conectado ao RetroAchievements como {}.",s.user)
+                            }
+                            Err(e)=>e,
+                        };
+                        match emulation.run(crate::emulators::Work::Retro){
+                            Ok(mut out)=>{out.snapshot.message=message;Event::Snapshot(out.snapshot)}
+                            Err(e)=>Event::Message(Page::Emulators,e),
+                        }
+                    },
+                    Command::RescanClassics=>match crate::emulators::rescan(){
+                        Ok(games)=>Event::Classics(games,Snapshot::default()),
                         Err(error)=>Event::Message(Page::Emulators,error),
                     },
                     Command::Audio(id) if fixture => {

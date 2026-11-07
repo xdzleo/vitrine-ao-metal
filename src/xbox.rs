@@ -107,6 +107,18 @@ pub struct Snapshot {
     pub conta_ativa: String,
 }
 
+/* UMA CONTA XBOX SÓ. A tela inicial mostra a sessão desta thread; o jogo aberto pela loja
+ * manda presença e conquistas pela conta de jogador do `xodus-cli`. Eram acertadas em
+ * passos separados, e a do `xodus-cli` só ao adicionar ou trocar: a tela mostrava xDzLeoz
+ * enquanto o jogo aparecia jogando em outra conta. Agora toda conexão (abrir a Vitrine,
+ * adicionar, trocar) põe no `xodus-cli` a mesma conta da sessão, e diz quando não deu. */
+async fn alinhar_jogador(shared: &Shared) {
+    let ok = tokio::task::spawn_blocking(crate::xbox_loja::importar_jogador).await.unwrap_or(false);
+    if !ok {
+        shared.publish(|s| s.status = "a conta do Xbox não foi ligada aos jogos da loja: presença e conquistas podem ir para outra conta".into());
+    }
+}
+
 fn publicar_contas(shared: &Shared) {
     let (contas, ativa) = crate::xbox_windows::contas();
     shared.publish(move |s| { s.contas = contas; s.conta_ativa = ativa.unwrap_or_default(); });
@@ -116,6 +128,8 @@ pub enum Command {
     /// Read-only validation of this exact session, without reloading the catalogue.
     CheckSession,
     Bridge(crate::achievement_watch::Earned),
+    /// Como `Bridge`, para jogo sem par no histórico: o título sai do dbox.tools pelo nome.
+    BridgeNamed { game: String, appid: u32, earned: crate::achievement_watch::Earned },
     WatchAchievements(u64),
     /// Entra: a conta guardada, senão o login pelo código, senão o app Xbox aberto.
     Connect,
@@ -295,7 +309,7 @@ impl Service {
                                     },
                                     _ => {
                                         worker.publish(|s| s.status = "entre com a outra conta na janela da Microsoft".into());
-                                        match crate::xbox_windows::entrar_pela_janela().await {
+                                        match crate::xbox_windows::entrar_pela_janela_com(true).await {
                                             Ok(Some(xauth)) => sessao_de(&worker, xauth).await,
                                             Ok(None) => Err(xau_core::Error::other("login cancelado")),
                                             Err(e) => Err(e),
@@ -306,8 +320,11 @@ impl Service {
                                     Ok(new) => {
                                         presence.parar();
                                         index.clear();
-                                        // Saves na nuvem e amigos (`xodus-cli`) seguem a conta nova.
-                                        let _ = tokio::task::spawn_blocking(crate::xbox_loja::importar_jogador).await;
+                                        // Adicionada de novo, a conta volta para a loja também.
+                                        if matches!(command, Command::AddAccount) {
+                                            if let Some(ativa) = crate::xbox_windows::contas().1 { crate::xbox_loja::lembrar_removida(&ativa, false); }
+                                        }
+                                        alinhar_jogador(&worker).await;
                                         load(&worker, &new, &mut index).await;
                                         session = Some(new);
                                     }
@@ -345,27 +362,29 @@ impl Service {
                                                 drop(queue);
                                                 if !ids.is_empty() { crate::wake::notify(); }
                                             }
-                                            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                                            // Perto do tempo real sem passar do limite de consultas do Xbox Live.
+                                            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
                                         }
                                     }));
                                 }
                             }
-                            Command::Bridge(mut earned) => {
-                                let (Some(session), Some(title_id)) = (session.as_ref(), earned.xbox_title) else { continue; };
-                                if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid { continue; }
-                                refresh_achievements(&worker, session, &mut index, title_id).await;
-                                let report = sync_from_steam(&worker, session, &index, title_id, &[earned.title.clone()]).await;
-                                if let Some(confirmed) = report.confirmed.first() {
-                                    earned.xbox_confirmed = true; earned.gamerscore = confirmed.gamerscore;
-                                    if earned.icon_url.is_empty() { earned.icon_url = confirmed.icon_url.clone(); }
-                                    if let Some(list) = index.get_mut(&title_id) {
-                                        for a in list { if a.id == confirmed.id { a.unlocked = true; } }
-                                    }
-                                    worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(earned);
-                                    crate::wake::notify();
-                                } else if !report.failed.is_empty() {
-                                    worker.publish(|s|s.status = format!("Xbox nao confirmou a conquista: {}",report.failed.join(", ")));
-                                }
+                            Command::BridgeNamed { game, appid, mut earned } => {
+                                if session.is_none() { continue; }
+                                let official = if appid != 0 { steam_store_name(appid).await } else { None };
+                                let mut title = None;
+                                for name in official.iter().chain(std::iter::once(&game)) { title = resolve_title(name).await; if title.is_some() { break; } }
+                                let Some(title_id) = title else {
+                                    worker.publish(|s| s.status = format!("{game}: sem versão no Xbox para levar a conquista"));
+                                    continue;
+                                };
+                                earned.xbox_title = Some(title_id);
+                                let session = session.as_ref().unwrap();
+                                if earned.xbox_account.is_empty() { earned.xbox_account = session.xuid.clone(); }
+                                bridge_one(&worker, session, &mut index, earned).await;
+                            }
+                            Command::Bridge(earned) => {
+                                let Some(session) = session.as_ref() else { continue; };
+                                bridge_one(&worker, session, &mut index, earned).await;
                             }
                             Command::Connect => {
                                 if let Some(task) = achievement_task.take() { task.abort(); }
@@ -378,6 +397,7 @@ impl Service {
                                     Ok(new) => {
                                         presence.parar();
                                         index.clear();
+                                        alinhar_jogador(&worker).await;
                                         load(&worker, &new, &mut index).await;
                                         session = Some(new);
                                     }
@@ -690,6 +710,32 @@ async fn connect_pela_memoria(shared: &Arc<Shared>) -> Result<Session, xau_core:
     abrir_sessao(shared, token, profile).await
 }
 
+/// O pacote de moldes de eventos do XAU oficial (`Events-Data/Events.zip`),
+/// em `%LOCALAPPDATA%\\Vitrine\\xbox-eventos`, renovado uma vez por semana.
+async fn events_bundle() -> Option<Arc<xau_core::events::EventsBundle>> {
+    let dir = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?.join("Vitrine").join("xbox-eventos");
+    let velho = dir
+        .join("Data.json")
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age > std::time::Duration::from_secs(7 * 24 * 3600));
+    if velho {
+        // Baixa o novo à parte: sem rede, o antigo continua valendo.
+        let novo = dir.with_extension("novo");
+        let _ = std::fs::remove_dir_all(&novo);
+        if xau_core::events::EventsBundle::load_or_download(&novo).await.is_ok() {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::rename(&novo, &dir);
+        }
+    }
+    match xau_core::events::EventsBundle::load_or_download(&dir).await {
+        Ok(bundle) => Some(Arc::new(bundle)),
+        Err(error) => { eprintln!("xbox: moldes de eventos indisponíveis ({error})"); None }
+    }
+}
+
 async fn abrir_sessao(
     shared: &Arc<Shared>,
     token: String,
@@ -701,8 +747,23 @@ async fn abrir_sessao(
         .clone()
         .ok_or_else(|| xau_core::Error::memory("token validado sem xuid"))?;
 
+    /* CONQUISTAS POR EVENTOS: com o pacote de moldes do XAU oficial e o token
+     * de eventos, o `unlock_achievement` do xau-core manda telemetria nos jogos
+     * que só aceitam assim, e o desbloqueio comum nos outros. Sem um dos dois,
+     * só o comum (como antes). */
+    let events_bundle = events_bundle().await;
+    let events_token = match crate::xbox_windows::token_de_eventos().await {
+        Ok(token) => token,
+        Err(error) => { eprintln!("xbox: token de eventos indisponível ({error})"); None }
+    };
+    if events_bundle.is_some() && events_token.is_some() {
+        let n = events_bundle.as_ref().map_or(0, |b| b.supported_titles().len());
+        shared.publish(move |s| s.status = format!("conquistas por eventos ativas ({n} jogos)"));
+    }
     let client = XboxClient::new(XboxClientOptions {
         xauth: token,
+        events_bundle,
+        events_token,
         ..Default::default()
     })?;
 
@@ -764,6 +825,141 @@ fn map_achievement(a: xau_core::models::Achievement) -> Achievement {
         .map(|t|t.split('T').next().unwrap_or("").to_owned()).unwrap_or_default() } else { String::new() };
     Achievement { id:a.id, name:a.name, description:a.description.unwrap_or_default(),
         unlocked, unlocked_on, gamerscore, secret:a.is_secret && !unlocked, icon_url }
+}
+
+/// Leva UMA conquista ganha fora do Xbox para a conta, casada pelo nome; a
+/// notificação ganha o selo só depois da confirmação do servidor.
+async fn bridge_one(
+    worker: &Arc<Shared>,
+    session: &Session,
+    index: &mut std::collections::HashMap<u64, Vec<Achievement>>,
+    mut earned: crate::achievement_watch::Earned,
+) {
+    let Some(title_id) = earned.xbox_title else { return };
+    if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid { return; }
+    refresh_achievements(worker, session, index, title_id).await;
+    let report = sync_from_steam(worker, session, index, title_id, &[earned.title.clone()]).await;
+    if let Some(confirmed) = report.confirmed.first() {
+        earned.xbox_confirmed = true;
+        earned.gamerscore = confirmed.gamerscore;
+        if earned.icon_url.is_empty() { earned.icon_url = confirmed.icon_url.clone(); }
+        if let Some(list) = index.get_mut(&title_id) {
+            for a in list { if a.id == confirmed.id { a.unlocked = true; } }
+        }
+        worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(earned);
+        crate::wake::notify();
+    } else if !report.failed.is_empty() {
+        worker.publish(|s| s.status = format!("Xbox nao confirmou a conquista: {}", report.failed.join(", ")));
+    }
+}
+
+/* O TÍTULO DO XBOX DE QUALQUER JOGO, PELO NOME: o dbox.tools (o mesmo do
+ * `xau search`) conhece todo título com Xbox Live, jogado ou não. Vale só o que
+ * tem SCID (Xbox Live de verdade: tira os "Guide for ...") e cujo nome é o do
+ * jogo ou começa por ele (as edições: "Sekiro: Shadows Die Twice - GOTY
+ * Edition"). Guardado em `xbox-titulos.json`; o que não achou tenta de novo
+ * depois de uma semana. */
+fn titles_file() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Vitrine").join("xbox-titulos.json")
+}
+
+/// A melhor entrada da busca do dbox para este nome (normalizado), ou nada.
+pub(crate) fn pick_title(items: &[serde_json::Value], wanted: &str) -> Option<u64> {
+    let mut best: Option<(u8, usize, u64)> = None;
+    for it in items {
+        if it["service_config_id"].as_str().is_none_or(str::is_empty) { continue; }
+        let name = normalize(it["name"].as_str().unwrap_or(""));
+        if name.contains("guide") || name.contains("walkthrough") { continue; }
+        let grade = if name == wanted { 0 } else if name.starts_with(wanted) && wanted.len() >= 4 { 1 } else { continue };
+        // dbox devolve `title_id` em decimal depois do `normalise_title_ids` do xau.
+        let Some(id) = it["title_id"].as_str().and_then(|t| t.parse::<u64>().ok()).or_else(|| it["title_id"].as_u64()) else { continue };
+        if best.is_none_or(|b| (grade, name.len()) < (b.0, b.1)) { best = Some((grade, name.len(), id)); }
+    }
+    best.map(|b| b.2)
+}
+
+/// O nome oficial de um appid na loja Steam (o do repack pode vir com sobras da fonte).
+async fn steam_store_name(appid: u32) -> Option<String> {
+    let url = format!("https://store.steampowered.com/api/appdetails?appids={appid}&filters=basic");
+    let v: serde_json::Value = reqwest::Client::new().get(url).timeout(std::time::Duration::from_secs(10)).send().await.ok()?.json().await.ok()?;
+    v[appid.to_string()]["data"]["name"].as_str().map(str::to_string)
+}
+
+/// A loja escolhe pelo nome: jogo (não complemento), nome igual ou edição dele.
+pub(crate) fn pick_store_product(products: &[serde_json::Value], wanted: &str) -> Option<String> {
+    let mut best: Option<(u8, usize, String)> = None;
+    for p in products {
+        if p["Type"].as_str() != Some("Game") { continue; }
+        let name = normalize(p["Title"].as_str().unwrap_or(""));
+        if ["upgrade", "soundtrack", "artbook", "bundle", "pass"].iter().any(|w| name.contains(w)) { continue; }
+        let grade = if name == wanted { 0 } else if name.starts_with(wanted) && wanted.len() >= 4 { 1 } else { continue };
+        let Some(id) = p["ProductId"].as_str() else { continue };
+        if best.as_ref().is_none_or(|b| (grade, name.len()) < (b.0, b.1)) { best = Some((grade, name.len(), id.to_string())); }
+    }
+    best.map(|b| b.2)
+}
+
+/// O Xbox Title ID de um produto da loja, só se ele tem Xbox Live.
+pub(crate) fn store_xbox_title(product: &serde_json::Value) -> Option<u64> {
+    if product["Properties"]["XboxLiveTier"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("None")) { return None; }
+    product["AlternateIds"].as_array()?.iter()
+        .find(|a| a["IdType"].as_str() == Some("XboxTitleId"))
+        .and_then(|a| a["Value"].as_str()?.parse::<u64>().ok())
+        .filter(|&id| id != 0)
+}
+
+async fn store_title(game: &str, wanted: &str) -> Option<u64> {
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().ok()?;
+    let query: String = game.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
+    let suggest: serde_json::Value = http
+        .get("https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest")
+        .query(&[("market", "US"), ("languages", "en-US"), ("query", query.split_whitespace().collect::<Vec<_>>().join(" ").as_str()), ("productFamilyNames", "Games")])
+        .send().await.ok()?.json().await.ok()?;
+    let products: Vec<serde_json::Value> = suggest["Results"].as_array()?.iter()
+        .flat_map(|r| r["Products"].as_array().cloned().unwrap_or_default()).collect();
+    let id = pick_store_product(&products, wanted)?;
+    let details: serde_json::Value = http
+        .get("https://displaycatalog.mp.microsoft.com/v7.0/products")
+        .query(&[("bigIds", id.as_str()), ("market", "US"), ("languages", "en-US")])
+        .send().await.ok()?.json().await.ok()?;
+    store_xbox_title(details["Products"].get(0)?)
+}
+
+pub(crate) async fn resolve_title(game: &str) -> Option<u64> {
+    let wanted = normalize(game);
+    if wanted.is_empty() { return None; }
+    let file = titles_file();
+    let mut cache: std::collections::HashMap<String, (u64, u64)> =
+        std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if let Some(&(id, when)) = cache.get(&wanted) {
+        if id != 0 || now.saturating_sub(when) < 7 * 24 * 3600 { return (id != 0).then_some(id); }
+    }
+    let dbox = xau_core::dbox::DBoxClient::new().ok()?;
+    // Sem pontuação, e só o começo do nome: o dbox procura texto, e "Sekiro:
+    // Shadows..." não acha "Sekiro: Shadows ... - GOTY Edition".
+    let clean: String = game.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
+    let head = game.split([':', '-', '–']).next().unwrap_or(game).trim().to_string();
+    let first = clean.split_whitespace().next().unwrap_or("").to_string();
+    let mut found = None;
+    for query in [head, clean.split_whitespace().collect::<Vec<_>>().join(" "), first] {
+        if query.chars().count() < 3 { continue; }
+        if let Ok(v) = dbox.search(&query).await {
+            if let Some(id) = pick_title(v["items"].as_array().map(Vec::as_slice).unwrap_or(&[]), &wanted) {
+                found = Some(id);
+                break;
+            }
+        }
+    }
+    /* O DBOX ATRASA nos lançamentos recentes (Black Myth: Wukong saiu no Xbox
+     * em 2025 e lá só existe a trilha sonora). A fonte que nunca atrasa é o
+     * catálogo da própria Microsoft Store: o produto traz `XboxTitleId`. */
+    if found.is_none() {
+        found = store_title(game, &wanted).await;
+    }
+    cache.insert(wanted, (found.unwrap_or(0), now));
+    let _ = std::fs::write(&file, serde_json::to_vec(&cache).unwrap_or_default());
+    found
 }
 
 async fn refresh_achievements(shared: &Arc<Shared>, session: &Session,
@@ -1076,8 +1272,13 @@ async fn sync_from_steam(
                 // POST accepted is not enough for an "unlocked" badge. Read back
                 // the exact achievement from the same authenticated account.
                 let mut confirmed = None;
-                for attempt in 0..3 {
-                    if attempt > 0 { tokio::time::sleep(std::time::Duration::from_secs(2)).await; }
+                /* EVENTO DEMORA MAIS: a telemetria passa por uma fila antes de virar
+                 * conquista, e o servidor responde 200 até para evento ignorado.
+                 * Então espera mais (cerca de 30 s) e o selo continua só na releitura. */
+                let event_based = session.client.is_event_based_title(&title_id.to_string());
+                let (attempts, pause) = if event_based { (11, 3) } else { (3, 2) };
+                for attempt in 0..attempts {
+                    if attempt > 0 { tokio::time::sleep(std::time::Duration::from_secs(pause)).await; }
                     session.client.clear_achievements_cache();
                     if let Ok(response) = session.client.get_achievements_for_title(&session.xuid,&title_id.to_string()).await {
                         confirmed = response.achievements.into_iter().map(map_achievement).find(|a|a.id == target.id && a.unlocked);
@@ -1121,5 +1322,39 @@ mod bridge_regressions {
         let list = vec![Achievement { id:"1".into(), name:"Vitoria!".into(), ..Default::default() },
             Achievement { id:"2".into(), name:"Vitoria".into(), ..Default::default() }];
         assert!(unique_achievement_names(&list)["vitoria"].is_none());
+    }
+}
+
+#[cfg(test)]
+mod titulo_por_nome {
+    use super::*;
+    #[test]
+    fn escolhe_o_jogo_com_xbox_live_e_nao_os_guias() {
+        let items: Vec<serde_json::Value> = serde_json::from_str(r#"[
+            {"title_id":"1940516407","name":"Guide For Sekiro Shadows Die Twice","service_config_id":null},
+            {"title_id":"790047319","name":"Sekiro: Shadows Die Twice - GOTY Edition","service_config_id":"0cc30100-99e4-4e69-88ec-330e2f172a57"},
+            {"title_id":"5","name":"Cuphead jump game","service_config_id":null},
+            {"title_id":"623325843","name":"Cuphead","service_config_id":"07340100-90e7-4da5-8ca0-e0d225273293"}
+        ]"#).unwrap();
+        assert_eq!(pick_title(&items, &normalize("Sekiro: Shadows Die Twice")), Some(790047319));
+        assert_eq!(pick_title(&items, &normalize("Cuphead")), Some(623325843));
+        assert_eq!(pick_title(&items, &normalize("Batman: Arkham Asylum GOTY Edition")), None);
+    }
+
+    #[test]
+    fn a_loja_escolhe_o_jogo_e_le_o_title_id() {
+        let products: Vec<serde_json::Value> = serde_json::from_str(r#"[
+            {"ProductId":"9N1FHD9S3FP3","Title":"Black Myth: Wukong Deluxe Edition Upgrade","Type":"Game"},
+            {"ProductId":"9P5VV5ZP5CSD","Title":"Black Myth: Wukong Deluxe Edition Upgrade","Type":"Durable"},
+            {"ProductId":"9MV90FHCV6LZ","Title":"Black Myth: Wukong Digital Deluxe Edition","Type":"Game"},
+            {"ProductId":"9NWQ1Q1FR0C9","Title":"Black Myth: Wukong","Type":"Game"}
+        ]"#).unwrap();
+        assert_eq!(pick_store_product(&products, &normalize("Black Myth: Wukong")).as_deref(), Some("9NWQ1Q1FR0C9"));
+        let product: serde_json::Value = serde_json::from_str(r#"{"Properties":{"XboxLiveTier":"Full"},
+            "AlternateIds":[{"IdType":"LegacyXboxProductId","Value":"x"},{"IdType":"XboxTitleId","Value":"1955966351"}]}"#).unwrap();
+        assert_eq!(store_xbox_title(&product), Some(1955966351));
+        let sem_live: serde_json::Value = serde_json::from_str(r#"{"Properties":{"XboxLiveTier":"None"},
+            "AlternateIds":[{"IdType":"XboxTitleId","Value":"5"}]}"#).unwrap();
+        assert_eq!(store_xbox_title(&sem_live), None);
     }
 }

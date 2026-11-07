@@ -30,7 +30,7 @@ fn conta(texto: &str) -> Option<Conta> {
     })
 }
 
-pub async fn run(client: &reqwest::Client, tokens: &TokenManager, so_jogador: bool) -> ExitCode {
+pub async fn run(client: &reqwest::Client, tokens: &TokenManager, so_jogador: bool, so_loja: bool) -> ExitCode {
     let mut entrada = String::new();
     if std::io::stdin().take(1024 * 1024).read_to_string(&mut entrada).is_err() {
         eprintln!("Could not read the account.");
@@ -59,7 +59,18 @@ pub async fn run(client: &reqwest::Client, tokens: &TokenManager, so_jogador: bo
             return ExitCode::FAILURE;
         }
     }
-    let papeis: &[AccountRole] = if so_jogador { &[AccountRole::Xbox] } else { &[AccountRole::License, AccountRole::Xbox] };
+    let papeis: &[AccountRole] = if so_jogador {
+        &[AccountRole::Xbox]
+    } else if so_loja {
+        // Só a loja, guardada no cofre: a biblioteca unificada junta todas as guardadas.
+        if let Err(error) = tokens.enable_saved_accounts() {
+            error.report();
+            return ExitCode::FAILURE;
+        }
+        &[AccountRole::License]
+    } else {
+        &[AccountRole::License, AccountRole::Xbox]
+    };
     for &papel in papeis {
         let tentativa = match tokens.begin_role_login(papel) {
             Ok((tentativa, _)) => tentativa,

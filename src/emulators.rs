@@ -17,9 +17,54 @@ pub enum System {
     Ps3,
     Xbox360,
     Switch,
+    // Pelo RetroArch (ver `retro.rs`).
+    Atari2600,
+    Atari7800,
+    Lynx,
+    Jaguar,
+    Coleco,
+    Intellivision,
+    Nes,
+    Fds,
+    Snes,
+    N64,
+    VirtualBoy,
+    GameBoy,
+    GameBoyColor,
+    GameBoyAdvance,
+    Nds,
+    Sg1000,
+    MasterSystem,
+    GameGear,
+    Genesis,
+    Sega32x,
+    SegaCd,
+    Saturn,
+    Dreamcast,
+    PcEngine,
+    PcEngineCd,
+    NeoGeoPocket,
+    NeoGeoPocketColor,
+    WonderSwan,
+    WonderSwanColor,
+    ThreeDo,
 }
 impl System {
-    pub const ALL: [Self; 5] = [Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch];
+    /// Os de emulador próprio. Os outros são do RetroArch.
+    pub const STANDALONE: [Self; 5] = [Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch];
+    pub const ALL: [Self; 35] = [
+        Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch,
+        Self::Atari2600, Self::Atari7800, Self::Lynx, Self::Jaguar, Self::Coleco, Self::Intellivision,
+        Self::Nes, Self::Fds, Self::Snes, Self::N64, Self::VirtualBoy,
+        Self::GameBoy, Self::GameBoyColor, Self::GameBoyAdvance, Self::Nds,
+        Self::Sg1000, Self::MasterSystem, Self::GameGear, Self::Genesis, Self::Sega32x,
+        Self::SegaCd, Self::Saturn, Self::Dreamcast,
+        Self::PcEngine, Self::PcEngineCd, Self::NeoGeoPocket, Self::NeoGeoPocketColor,
+        Self::WonderSwan, Self::WonderSwanColor, Self::ThreeDo,
+    ];
+    pub fn is_retro(self) -> bool {
+        crate::retro::info(self).is_some()
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Ps1 => "PlayStation",
@@ -27,6 +72,36 @@ impl System {
             Self::Ps3 => "PlayStation 3",
             Self::Xbox360 => "Xbox 360",
             Self::Switch => "Nintendo Switch",
+            Self::Atari2600 => "Atari 2600",
+            Self::Atari7800 => "Atari 7800",
+            Self::Lynx => "Atari Lynx",
+            Self::Jaguar => "Atari Jaguar",
+            Self::Coleco => "ColecoVision",
+            Self::Intellivision => "Intellivision",
+            Self::Nes => "NES",
+            Self::Fds => "Famicom Disk System",
+            Self::Snes => "Super Nintendo",
+            Self::N64 => "Nintendo 64",
+            Self::VirtualBoy => "Virtual Boy",
+            Self::GameBoy => "Game Boy",
+            Self::GameBoyColor => "Game Boy Color",
+            Self::GameBoyAdvance => "Game Boy Advance",
+            Self::Nds => "Nintendo DS",
+            Self::Sg1000 => "SG-1000",
+            Self::MasterSystem => "Master System",
+            Self::GameGear => "Game Gear",
+            Self::Genesis => "Mega Drive",
+            Self::Sega32x => "Sega 32X",
+            Self::SegaCd => "Sega CD",
+            Self::Saturn => "Sega Saturn",
+            Self::Dreamcast => "Dreamcast",
+            Self::PcEngine => "PC Engine",
+            Self::PcEngineCd => "PC Engine CD",
+            Self::NeoGeoPocket => "Neo Geo Pocket",
+            Self::NeoGeoPocketColor => "Neo Geo Pocket Color",
+            Self::WonderSwan => "WonderSwan",
+            Self::WonderSwanColor => "WonderSwan Color",
+            Self::ThreeDo => "3DO",
         }
     }
     pub fn emulator(self) -> &'static str {
@@ -36,6 +111,7 @@ impl System {
             Self::Ps3 => "RPCS3",
             Self::Xbox360 => "Xenia",
             Self::Switch => "Ryujinx",
+            _ => "RetroArch",
         }
     }
 }
@@ -48,6 +124,9 @@ pub struct Setup {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     pub setups: Vec<Setup>,
+    /// O RetroArch, que serve a todos os consoles retrô.
+    #[serde(default)]
+    pub retroarch: PathBuf,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Game {
@@ -56,7 +135,7 @@ pub struct Game {
     pub rom: PathBuf,
 }
 pub const PREFIX: &str = "vitrine-emu:";
-fn directory() -> PathBuf {
+pub(crate) fn directory() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -69,6 +148,13 @@ fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 impl Config {
+    /// Pronto para abrir jogos deste console?
+    pub fn ready(&self, system: System) -> bool {
+        match crate::retro::info(system) {
+            Some(r) => self.retroarch.is_file() && crate::retro::core_path(&self.retroarch, r.core).is_file(),
+            None => self.setups.iter().any(|s| s.system == system && s.executable.is_file()),
+        }
+    }
     pub fn load() -> Self {
         read_json(&directory().join("emulators.json"))
     }
@@ -135,6 +221,14 @@ pub fn profile(path: &Path) -> Option<System> {
     .then_some(system)
 }
 pub fn arguments(system: System, executable: &Path, rom: &Path) -> Vec<std::ffi::OsString> {
+    if let Some(r) = crate::retro::info(system) {
+        return vec![
+            "-L".into(),
+            crate::retro::core_path(executable, r.core).into_os_string(),
+            "-f".into(),
+            rom.as_os_str().to_owned(),
+        ];
+    }
     let mut args: Vec<std::ffi::OsString> = match system {
         System::Ps1 => ["-batch", "-fullscreen", "--"].map(Into::into).to_vec(),
         System::Ps2
@@ -155,6 +249,7 @@ pub fn arguments(system: System, executable: &Path, rom: &Path) -> Vec<std::ffi:
         System::Ps3 => vec!["--no-gui".into()],
         System::Xbox360 => vec!["--fullscreen=true".into()],
         System::Switch => vec!["--fullscreen".into()],
+        _ => Vec::new(),
     };
     args.push(rom.as_os_str().to_owned());
     args
@@ -178,9 +273,15 @@ fn decode(uri: &str) -> Result<Game, String> {
         .map_err(|_| "Alvo inválido")?;
     serde_json::from_slice(&bytes).map_err(|_| "Alvo de emulador inválido".into())
 }
+/// O console de um alvo de emulador, para escolher quem vigia as conquistas.
+pub fn system_of(uri: &str) -> Option<System> {
+    decode(uri).ok().map(|g| g.system)
+}
 pub fn configured_executable(uri:&str)->Option<PathBuf>{
     let game=decode(uri).ok()?;
-    Config::load().setups.into_iter().find(|s|s.system==game.system&&profile(&s.executable)==Some(game.system)).map(|s|s.executable)
+    let config=Config::load();
+    if game.system.is_retro(){return config.ready(game.system).then_some(config.retroarch);}
+    config.setups.into_iter().find(|s|s.system==game.system&&profile(&s.executable)==Some(game.system)).map(|s|s.executable)
 }
 pub fn start(uri: &str) -> Result<windows::Win32::Foundation::HANDLE, String> {
     start_with(uri, &Config::load())
@@ -188,35 +289,38 @@ pub fn start(uri: &str) -> Result<windows::Win32::Foundation::HANDLE, String> {
 fn start_with(uri: &str, config: &Config) -> Result<windows::Win32::Foundation::HANDLE, String> {
     use std::os::windows::{io::IntoRawHandle, process::CommandExt};
     let game = decode(uri)?;
-    let setup = config
-        .setups
-        .iter()
-        .find(|s| s.system == game.system)
-        .ok_or("Configure o emulador em Configurações > Clássicos")?;
-    if profile(&setup.executable) != Some(game.system) {
-        return Err(
-            "Executável do emulador indisponível. Confira as configurações de Clássicos.".into(),
-        );
-    }
+    let (executable, roots) = if game.system.is_retro() {
+        if !config.ready(game.system) {
+            return Err("Baixe o RetroArch em Configurações > Emuladores".into());
+        }
+        (config.retroarch.clone(), Vec::new())
+    } else {
+        let setup = config
+            .setups
+            .iter()
+            .find(|s| s.system == game.system)
+            .ok_or("Configure o emulador em Configurações > Emuladores")?;
+        if profile(&setup.executable) != Some(game.system) {
+            return Err(
+                "Executável do emulador indisponível. Confira as configurações de Emuladores.".into(),
+            );
+        }
+        (setup.executable.clone(), setup.roots.clone())
+    };
     let rom = std::fs::canonicalize(&game.rom)
         .map_err(|_| "O arquivo do jogo não está mais instalado")?;
-    if !setup
-        .roots
-        .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .any(|root| rom.starts_with(root))
-        || !is_rom(game.system, &rom, true)
-    {
+    /* AS MESMAS PASTAS DA BUSCA: as cadastradas (regra aberta) e a de
+     * downloads da Vitrine (regra estrita). Sem a segunda, o jogo baixado
+     * aparecia nos Clássicos e não abria. */
+    let inside = |root: &Path| std::fs::canonicalize(root).is_ok_and(|r| rom.starts_with(r));
+    let allowed = roots.iter().any(|r| inside(r) && is_rom(game.system, &rom, true))
+        || (inside(&downloads_root()) && is_rom(game.system, &rom, false));
+    if !allowed {
         return Err("Jogo fora das pastas configuradas".into());
     }
-    let child = std::process::Command::new(&setup.executable)
-        .args(arguments(game.system, &setup.executable, &game.rom))
-        .current_dir(
-            setup
-                .executable
-                .parent()
-                .ok_or("Pasta do emulador inválida")?,
-        )
+    let child = std::process::Command::new(&executable)
+        .args(arguments(game.system, &executable, &game.rom))
+        .current_dir(executable.parent().ok_or("Pasta do emulador inválida")?)
         .creation_flags(0x08000000)
         .spawn()
         .map_err(|e| format!("Não foi possível iniciar o emulador: {e}"))?;
@@ -234,11 +338,29 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
         .to_string_lossy()
         .to_ascii_lowercase();
     match system {
-        System::Ps1 => matches!(ext.as_str(), "cue" | "chd" | "m3u" | "pbp"),
-        System::Ps2 => {
-            matches!(ext.as_str(), "chd" | "cso")
-                || (explicit && matches!(ext.as_str(), "iso" | "mdf"))
-        }
+        /* CHD SERVE AOS DOIS PLAYSTATIONS: o metadado diz se é CD (PS1) ou DVD
+         * (PS2). Sem dar para ler, só numa pasta escolhida pela pessoa. */
+        System::Ps1 => match ext.as_str() {
+            "m3u" | "pbp" => true,
+            // Disco de outro console (Saturn, Sega CD...) não é PS1.
+            "cue" => matches!(crate::retro::disc_system(path), None | Some(System::Ps1))
+                && crate::retro::path_hint(path).is_none(),
+            "chd" => match chd_kind(path) {
+                Some(Chd::Cd) => crate::retro::path_hint(path).is_none(),
+                Some(_) => false,
+                None => explicit,
+            },
+            _ => false,
+        },
+        System::Ps2 => match ext.as_str() {
+            "cso" => true,
+            "chd" => chd_kind(path).map_or(explicit, |k| k == Chd::Dvd),
+            /* ISO DE PS2 SE PROVA: o volume ISO 9660 do disco diz "PLAYSTATION".
+             * Na pasta de downloads, um ISO de jogo de PC nunca vira PS2. */
+            "iso" => iso_playstation(path) || explicit,
+            "mdf" => explicit,
+            _ => false,
+        },
         System::Ps3 => {
             name == "eboot.bin"
                 && path.parent().is_some_and(|p| {
@@ -294,8 +416,73 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
                 })
         }
         System::Switch => matches!(ext.as_str(), "nsp" | "xci"),
+        retro => {
+            let Some(info) = crate::retro::info(retro) else { return false };
+            if info.extensions.contains(&ext.as_str()) {
+                return true;
+            }
+            use crate::retro::{disc_system, path_hint};
+            match (retro, ext.as_str()) {
+                (System::Genesis, "bin") => crate::retro::genesis_bin(path),
+                (System::SegaCd | System::Saturn | System::ThreeDo | System::PcEngineCd, "cue" | "iso") => {
+                    disc_system(path) == Some(retro)
+                        || (disc_system(path).is_none() && path_hint(path) == Some(retro))
+                }
+                (System::SegaCd | System::Saturn | System::ThreeDo | System::PcEngineCd, "chd") => {
+                    chd_kind(path) == Some(Chd::Cd) && path_hint(path) == Some(retro)
+                }
+                (System::Dreamcast, "chd") => {
+                    chd_kind(path) == Some(Chd::Gd)
+                        || (chd_kind(path) == Some(Chd::Cd) && path_hint(path) == Some(retro))
+                }
+                _ => false,
+            }
+        }
     }
 }
+/// O identificador de sistema do volume ISO 9660 (setor 16, byte 8).
+fn iso_playstation(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut id = [0u8; 11];
+    file.seek(SeekFrom::Start(0x8008)).is_ok() && file.read_exact(&mut id).is_ok() && &id == b"PLAYSTATION"
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Chd {
+    Cd,
+    Dvd,
+    /// GD-ROM: Dreamcast.
+    Gd,
+}
+
+/// O tipo de mídia do CHD pelo metadado, `None` quando não dá para ler.
+fn chd_kind(path: &Path) -> Option<Chd> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 56];
+    file.read_exact(&mut header).ok()?;
+    if &header[..8] != b"MComprHD" {
+        return None;
+    }
+    let version = u32::from_be_bytes(header[12..16].try_into().ok()?);
+    let at = if version >= 5 { 48 } else { 36 };
+    let mut offset = u64::from_be_bytes(header[at..at + 8].try_into().ok()?);
+    for _ in 0..32 {
+        if offset == 0 {
+            break;
+        }
+        let mut entry = [0u8; 16];
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut entry).ok()?;
+        match &entry[..4] {
+            b"DVD " => return Some(Chd::Dvd),
+            b"CHGT" | b"CHGD" => return Some(Chd::Gd),
+            b"CHT2" | b"CHTR" | b"CHCD" => return Some(Chd::Cd),
+            _ => offset = u64::from_be_bytes(entry[8..16].try_into().ok()?),
+        }
+    }
+    None
+}
+
 fn walk(root: &Path, depth: usize, budget: &mut usize, visit: &mut impl FnMut(&Path)) {
     if depth > 8 || *budget == 0 {
         return;
@@ -337,49 +524,85 @@ fn walk(root: &Path, depth: usize, budget: &mut usize, visit: &mut impl FnMut(&P
         }
     }
 }
+/// A pasta onde a Vitrine grava os downloads: o que se baixa de ROM cai aqui.
+pub fn downloads_root() -> PathBuf {
+    let prefs = crate::download::Prefs::ler(&directory());
+    if prefs.pasta.trim().is_empty() {
+        directory().join("Jogos")
+    } else {
+        PathBuf::from(prefs.pasta.trim())
+    }
+}
+
+/// Há uma ROM de algum sistema nesta pasta? É o que tira um download dos
+/// "arquivos soltos" e o põe nos Clássicos.
+pub fn has_rom(folder: &Path) -> Option<System> {
+    let mut found = None;
+    let mut budget = 4000;
+    walk(folder, 0, &mut budget, &mut |path| {
+        if found.is_none() {
+            found = System::ALL.into_iter().find(|&s| is_rom(s, path, false));
+        }
+    });
+    found
+}
+
+/// O nome do jogo: o da pasta quando o arquivo é genérico (default.xex, EBOOT.BIN).
+fn game_name(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    if stem.eq_ignore_ascii_case("default") || stem.eq_ignore_ascii_case("eboot") {
+        let mut dir = path.parent();
+        while dir.is_some_and(|p| {
+            p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("USRDIR") || n.eq_ignore_ascii_case("PS3_GAME"))
+        }) {
+            dir = dir.and_then(Path::parent);
+        }
+        dir.and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned()
+    } else {
+        stem.into_owned()
+    }
+}
+
 pub fn scan(config: &Config) -> Vec<Game> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    /* CADA PASTA É PERCORRIDA UMA VEZ, testando os consoles dela: a pasta de
+     * downloads vale para todo console pronto (35 passadas por ela seria
+     * ler o disco 35 vezes). Lá dentro a regra é a estrita (`explicit =
+     * false`), porque a pasta também tem jogo de PC. */
+    let downloads = downloads_root();
+    let mut plan: Vec<(PathBuf, bool, Vec<System>)> = Vec::new();
     for setup in &config.setups {
         for root in &setup.roots {
-            let mut budget = 30000;
-            walk(root, 0, &mut budget, &mut |path| {
-                if out.len() < 10000 && is_rom(setup.system, path, true) {
-                    let key = path.to_string_lossy().to_ascii_lowercase();
-                    if seen.insert(key) {
-                        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                        let name = if stem.eq_ignore_ascii_case("default")
-                            || stem.eq_ignore_ascii_case("eboot")
-                        {
-                            let mut dir = path.parent();
-                            while dir.is_some_and(|p| {
-                                p.file_name().is_some_and(|n| {
-                                    n.eq_ignore_ascii_case("USRDIR")
-                                        || n.eq_ignore_ascii_case("PS3_GAME")
-                                })
-                            }) {
-                                dir = dir.and_then(Path::parent);
-                            }
-                            dir.and_then(Path::file_name)
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned()
-                        } else {
-                            stem.into_owned()
-                        };
-                        out.push(Game {
-                            name,
-                            system: setup.system,
-                            rom: path.to_owned(),
-                        });
-                    }
-                }
-            });
+            plan.push((root.clone(), true, vec![setup.system]));
         }
+    }
+    let ready: Vec<System> = System::ALL
+        .into_iter()
+        .filter(|&s| config.ready(s))
+        .filter(|&s| !config.setups.iter().any(|x| x.system == s && x.roots.iter().any(|r| r == &downloads)))
+        .collect();
+    if !ready.is_empty() {
+        plan.push((downloads, false, ready));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (root, explicit, systems) in &plan {
+        let mut budget = 30000;
+        walk(root, 0, &mut budget, &mut |path| {
+            if out.len() >= 10000 {
+                return;
+            }
+            let Some(system) = systems.iter().copied().find(|&s| is_rom(s, path, *explicit)) else {
+                return;
+            };
+            if seen.insert(path.to_string_lossy().to_ascii_lowercase()) {
+                out.push(Game { name: game_name(path), system, rom: path.to_owned() });
+            }
+        });
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
 }
+
 fn installed(games: Vec<Game>) -> Vec<crate::installed::Game> {
     games
         .into_iter()
@@ -396,6 +619,17 @@ fn installed(games: Vec<Game>) -> Vec<crate::installed::Game> {
         }})
         .collect()
 }
+/// Procura de novo e grava o resultado: o que um download que terminou chama.
+pub fn rescan() -> Result<Vec<crate::installed::Game>, String> {
+    let found = scan(&Config::load());
+    std::fs::create_dir_all(directory()).map_err(|e| e.to_string())?;
+    crate::update_store::atomic(
+        &directory().join("classics.json"),
+        &serde_json::to_vec(&found).map_err(|e| e.to_string())?,
+    )?;
+    Ok(installed(found))
+}
+
 pub fn cached() -> Vec<crate::installed::Game> {
     installed(read_json(&directory().join("classics.json")))
 }
@@ -420,6 +654,17 @@ pub enum Work {
         path: PathBuf,
     },
     Scan,
+    /// Baixa (ou atualiza) o emulador oficial e o configura.
+    Install(System),
+    /// Todos os que ainda não estão configurados.
+    InstallAll,
+    /// A página do RetroArch: os consoles retrô e as BIOS.
+    Retro,
+    /// Baixa (ou atualiza) o RetroArch e todos os núcleos.
+    InstallRetroArch,
+    /// Pede usuário e senha do RetroAchievements (o teclado é da tela).
+    RaLogin,
+    RaLogout,
     Back,
 }
 #[derive(Default)]
@@ -442,7 +687,10 @@ fn row(key: String, label: String, detail: String, work: Work) -> Row {
     }
 }
 impl Browser {
-    pub fn run(&mut self, mut work: Work) -> Result<Outcome, String> {
+    pub fn run(&mut self, work: Work) -> Result<Outcome, String> {
+        self.run_with(work, &|_| {})
+    }
+    pub fn run_with(&mut self, mut work: Work, aviso: &dyn Fn(String)) -> Result<Outcome, String> {
         let mut config = Config::load();
         let mut games = None;
         let mut message = String::new();
@@ -474,6 +722,13 @@ impl Browser {
                 let mut roots = vec![home.join("Downloads"), home.join("Emulators")];
                 if let Some(roaming) = std::env::var_os("APPDATA") {
                     roots.push(PathBuf::from(roaming).join("hydra/emulators"));
+                }
+                for root in &roots {
+                    if !config.retroarch.is_file() {
+                        if let Some(exe) = crate::retro::find_retroarch(root) {
+                            config.retroarch = exe;
+                        }
+                    }
                 }
                 for root in roots {
                     let mut budget = 12000;
@@ -552,6 +807,77 @@ impl Browser {
                 work = Work::System(*system);
                 message = "Pasta removida da busca. Os arquivos permanecem no disco.".into();
             }
+            Work::Install(_) | Work::InstallAll | Work::InstallRetroArch => {
+                let systems: Vec<System> = match &work {
+                    Work::Install(system) => vec![*system],
+                    Work::InstallRetroArch => Vec::new(),
+                    _ => System::STANDALONE
+                        .into_iter()
+                        .filter(|&s| !config.ready(s))
+                        .collect(),
+                };
+                let mut feitos = Vec::new();
+                let mut erros = Vec::new();
+                let mut falta = Vec::new();
+                let retro_missing = !config.retroarch.is_file()
+                    || System::ALL.into_iter().any(|s| s.is_retro() && !config.ready(s));
+                if matches!(work, Work::InstallRetroArch) || (matches!(work, Work::InstallAll) && retro_missing) {
+                    match crate::emu_baixar::instalar_retroarch(aviso) {
+                        Ok(exe) => {
+                            config.retroarch = exe;
+                            config.save()?;
+                            feitos.push("RetroArch");
+                        }
+                        Err(e) => erros.push(e),
+                    }
+                }
+                for system in &systems {
+                    match crate::emu_baixar::instalar(*system, aviso) {
+                        Ok(exe) => {
+                            let bios = crate::emu_baixar::frase_bios(*system, &exe);
+                            if !bios.is_empty() {
+                                falta.push(bios);
+                            }
+                            config.setup(*system).executable = exe;
+                            config.save()?;
+                            feitos.push(system.emulator());
+                        }
+                        Err(e) => erros.push(e),
+                    }
+                }
+                let found = scan(&config);
+                crate::update_store::atomic(
+                    &directory().join("classics.json"),
+                    &serde_json::to_vec(&found).map_err(|e| e.to_string())?,
+                )?;
+                games = Some(installed(found));
+                message = if feitos.is_empty() && erros.is_empty() {
+                    "Todos os emuladores já estão configurados.".into()
+                } else {
+                    let mut partes = Vec::new();
+                    if !feitos.is_empty() {
+                        partes.push(format!("Pronto: {}.", feitos.join(", ")));
+                    }
+                    partes.extend(erros);
+                    partes.extend(falta);
+                    partes.join(" ")
+                };
+                self.history = vec![Work::Home];
+                work = match work {
+                    Work::Install(system) => Work::System(system),
+                    Work::InstallRetroArch => Work::Retro,
+                    _ => Work::Home,
+                };
+            }
+            Work::RaLogout => {
+                crate::conquistas_extra::ra_logout();
+                if config.retroarch.is_file() {
+                    crate::conquistas_extra::configure_retroarch(&config.retroarch);
+                }
+                message = "Você saiu do RetroAchievements.".into();
+                self.history = vec![Work::Home];
+                work = Work::Retro;
+            }
             Work::Scan => {
                 let found = scan(&config);
                 message = format!("{} jogos instalados encontrados", found.len());
@@ -568,11 +894,8 @@ impl Browser {
         let mut rows = Vec::new();
         match &work {
             Work::Home => {
-                for system in System::ALL {
-                    let configured = config
-                        .setups
-                        .iter()
-                        .any(|s| s.system == system && s.executable.is_file());
+                for system in System::STANDALONE {
+                    let configured = config.ready(system);
                     rows.push(row(
                         format!("emu-{system:?}"),
                         system.label().into(),
@@ -582,10 +905,30 @@ impl Browser {
                             if configured {
                                 "Configurado"
                             } else {
-                                "Selecionar emulador"
+                                "Não instalado: abra para baixar"
                             }
                         ),
                         Work::System(system),
+                    ));
+                }
+                let retro_total = System::ALL.into_iter().filter(|s| s.is_retro()).count();
+                let retro_ready = System::ALL.into_iter().filter(|&s| s.is_retro() && config.ready(s)).count();
+                rows.push(row(
+                    "emu-retroarch".into(),
+                    "Consoles retrô".into(),
+                    if retro_ready == 0 {
+                        format!("RetroArch · {retro_total} consoles · Não instalado: abra para baixar")
+                    } else {
+                        format!("RetroArch · {retro_ready} de {retro_total} consoles prontos")
+                    },
+                    Work::Retro,
+                ));
+                if System::ALL.into_iter().any(|s| !config.ready(s)) {
+                    rows.push(row(
+                        "install-all".into(),
+                        "Baixar todos os emuladores".into(),
+                        "Versões oficiais mais recentes, já configuradas".into(),
+                        Work::InstallAll,
                     ));
                 }
                 rows.push(row(
@@ -601,8 +944,70 @@ impl Browser {
                     Work::Scan,
                 ));
             }
+            Work::Retro => {
+                let pronto = config.retroarch.is_file();
+                rows.push(match crate::conquistas_extra::ra_session() {
+                    Some(s) => row(
+                        "ra-logout".into(),
+                        format!("RetroAchievements: {}", s.user),
+                        "Conectado · aperte para sair".into(),
+                        Work::RaLogout,
+                    ),
+                    None => row(
+                        "ra-login".into(),
+                        "Entrar no RetroAchievements".into(),
+                        "Conquistas e notificações nos jogos retrô".into(),
+                        Work::RaLogin,
+                    ),
+                });
+                rows.push(row(
+                    "install-retroarch".into(),
+                    format!("{} RetroArch e núcleos", if pronto { "Atualizar" } else { "Baixar" }),
+                    "Versão estável oficial e um núcleo por console".into(),
+                    Work::InstallRetroArch,
+                ));
+                rows.push(row(
+                    "scan".into(),
+                    "Atualizar biblioteca".into(),
+                    "Os jogos baixados pela Vitrine aparecem sozinhos".into(),
+                    Work::Scan,
+                ));
+                let mut faltas = Vec::new();
+                for system in System::ALL.into_iter().filter(|s| s.is_retro()) {
+                    let info = crate::retro::info(system).unwrap();
+                    let bios = if pronto { crate::retro::missing_bios(system, &config.retroarch) } else { String::new() };
+                    let detail = if !pronto {
+                        format!("núcleo {}", info.core)
+                    } else if !config.ready(system) {
+                        format!("núcleo {} ausente: atualize o RetroArch", info.core)
+                    } else if !bios.is_empty() {
+                        faltas.push(bios);
+                        "Pronto · falta a BIOS".into()
+                    } else {
+                        "Pronto".into()
+                    };
+                    rows.push(row(format!("retro-{system:?}"), system.label().into(), detail, Work::Retro));
+                }
+                if message.is_empty() {
+                    message = if !pronto {
+                        "Baixe o RetroArch para jogar Atari, Nintendo, Sega, NEC, SNK, Bandai e 3DO.".into()
+                    } else if faltas.is_empty() {
+                        "Todos os consoles prontos.".into()
+                    } else {
+                        let dir = config.retroarch.parent().map(|d| d.join("system").display().to_string()).unwrap_or_default();
+                        format!("{} consoles precisam da BIOS do seu aparelho, na pasta {dir}.", faltas.len())
+                    };
+                }
+            }
             Work::System(system) => {
                 let setup = config.setup(*system);
+                let instalado = setup.executable.is_file();
+                rows.push(row(
+                    "install".into(),
+                    format!("{} {}", if instalado { "Atualizar" } else { "Baixar" }, system.emulator()),
+                    "Versão oficial mais recente, configurada sozinha".into(),
+                    Work::Install(*system),
+                ));
                 rows.push(row(
                     "exe".into(),
                     format!("Selecionar {}", system.emulator()),
@@ -640,9 +1045,12 @@ impl Browser {
                         },
                     ));
                 }
-                message = if message.is_empty() {
+                let bios = if instalado { crate::emu_baixar::frase_bios(*system, &setup.executable) } else { String::new() };
+                message = if message.is_empty() && !bios.is_empty() {
+                    bios
+                } else if message.is_empty() {
                     format!(
-                        "{} · BIOS, firmware e controles são os configurados no emulador.",
+                        "{} · Os jogos baixados pela Vitrine aparecem sozinhos nos Clássicos.",
                         system.label()
                     )
                 } else {
@@ -793,7 +1201,7 @@ mod tests {
         std::fs::write(&rom, b"XEX2fixture").unwrap();
         let pc = dir.join("PC installer.iso");
         std::fs::write(&pc, b"ordinary PC data").unwrap();
-        let config = Config {
+        let config = Config { retroarch: PathBuf::new(),
             setups: vec![Setup {
                 system: System::Xbox360,
                 executable: executable.clone(),
@@ -811,6 +1219,50 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
         std::fs::remove_dir(dir).unwrap();
+    }
+    fn chd(dir: &Path, name: &str, tag: &[u8; 4]) -> PathBuf {
+        // Cabeçalho v5 com um único metadado logo depois dele.
+        let mut b = vec![0u8; 124 + 16];
+        b[..8].copy_from_slice(b"MComprHD");
+        b[8..12].copy_from_slice(&124u32.to_be_bytes());
+        b[12..16].copy_from_slice(&5u32.to_be_bytes());
+        b[48..56].copy_from_slice(&124u64.to_be_bytes());
+        b[124..128].copy_from_slice(tag);
+        let path = dir.join(name);
+        std::fs::write(&path, b).unwrap();
+        path
+    }
+    #[test]
+    fn downloads_folder_only_takes_roms_that_prove_their_system() {
+        let dir = std::env::temp_dir().join(format!("vitrine-rom-proof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ps2 = vec![0u8; 0x8020];
+        ps2[0x8001..0x8006].copy_from_slice(b"CD001");
+        ps2[0x8008..0x8013].copy_from_slice(b"PLAYSTATION");
+        std::fs::write(dir.join("Jogo PS2.iso"), &ps2).unwrap();
+        let mut pc = vec![0u8; 0x8020];
+        pc[0x8001..0x8006].copy_from_slice(b"CD001");
+        pc[0x8008..0x800f].copy_from_slice(b"WIN32  ");
+        std::fs::write(dir.join("Instalador PC.iso"), &pc).unwrap();
+        assert!(is_rom(System::Ps2, &dir.join("Jogo PS2.iso"), false));
+        assert!(!is_rom(System::Ps2, &dir.join("Instalador PC.iso"), false));
+        assert!(!is_rom(System::Xbox360, &dir.join("Instalador PC.iso"), false));
+        let dvd = chd(&dir, "dvd.chd", b"DVD ");
+        let cd = chd(&dir, "cd.chd", b"CHT2");
+        assert!(is_rom(System::Ps2, &dvd, false) && !is_rom(System::Ps1, &dvd, false));
+        assert!(is_rom(System::Ps1, &cd, false) && !is_rom(System::Ps2, &cd, false));
+        let odd = dir.join("odd.chd");
+        std::fs::write(&odd, b"not a chd").unwrap();
+        assert!(!is_rom(System::Ps1, &odd, false) && !is_rom(System::Ps2, &odd, false));
+        assert!(is_rom(System::Ps2, &odd, true));
+        assert!(has_rom(&dir).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let pc_only = std::env::temp_dir().join(format!("vitrine-pc-only-{}", std::process::id()));
+        std::fs::create_dir_all(&pc_only).unwrap();
+        std::fs::write(pc_only.join("Instalador PC.iso"), &pc).unwrap();
+        std::fs::write(pc_only.join("game.exe"), b"MZ").unwrap();
+        assert_eq!(has_rom(&pc_only), None);
+        std::fs::remove_dir_all(&pc_only).unwrap();
     }
     #[test]
     fn legacy_pcsx2_does_not_receive_modern_qt_flags() {
@@ -881,7 +1333,7 @@ mod tests {
                 system,
                 rom: rom.clone(),
             };
-            let config = Config {
+            let config = Config { retroarch: PathBuf::new(),
                 setups: vec![Setup {
                     system,
                     executable: exe.clone(),

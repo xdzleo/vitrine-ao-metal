@@ -58,6 +58,9 @@ pub struct State {
     pub page: Page,
     pub row: usize,
     pub selected: usize,
+    /// A capa da prateleira que ficou em destaque ao sair dela: o destaque da Home
+    /// continua nela, e o A do destaque abre esse jogo.
+    pub pick: usize,
     pub confirm_yes: bool,
     pub busy: bool,
     pub message: String,
@@ -67,6 +70,7 @@ impl State {
         self.page = page;
         self.row = 0;
         self.selected = 0;
+        self.pick = 0;
         self.confirm_yes = false;
         self.busy = false;
         self.message.clear();
@@ -96,7 +100,10 @@ impl State {
                     .min(if games > 0 { 2 } else { 1 })
                     .saturating_sub(input.up as usize);
                 if self.row != previous {
-                    self.selected = 0;
+                    if previous == 2 {
+                        self.pick = self.selected;
+                    }
+                    self.selected = if self.row == 2 { self.pick.min(games.saturating_sub(1)) } else { 0 };
                 }
                 let count = match self.row {
                     0 => 7,
@@ -117,7 +124,7 @@ impl State {
                             if playing {
                                 Resume
                             } else if games > 0 {
-                                Game(0)
+                                Game(self.pick.min(games - 1))
                             } else {
                                 Library
                             }

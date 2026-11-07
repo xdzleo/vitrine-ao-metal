@@ -13,6 +13,71 @@ fn success() -> serde_json::Value {
 }
 
 #[test]
+fn content_license_fault_diagnostics_never_echo_arbitrary_provider_text() {
+    let bytes = serde_json::to_vec(&json!({"error":{
+        "code":"ContentIdNotInCatalog", "message":"private@example.test t=SECRET",
+        "innerError":{"hresult":-2147024809,"code":"SECRET"}},
+        "license":{"keys":[{"value":"SECRET"}]}}))
+    .unwrap();
+    let diagnostic = fault_diagnostic(&bytes);
+    assert!(diagnostic.contains("content-id-not-in-catalog"));
+    assert!(diagnostic.contains("hresult=-2147024809"));
+    assert!(diagnostic.contains("unrecognized-code"));
+    assert!(!diagnostic.contains("SECRET"));
+    assert!(!diagnostic.contains("private"));
+    assert_eq!(fault_diagnostic(b"<html>SECRET</html>"), "non-json");
+    assert_eq!(
+        fault_diagnostic(br#"{"message":"SECRET"}"#),
+        "json-no-known-code"
+    );
+}
+
+#[test]
+fn content_license_fault_diagnostics_find_console_error_inside_details() {
+    let bytes = serde_json::to_vec(&json!({"code":"InvalidRequest", "message":"SECRET",
+        "data":{},"details":[{"code":"DeviceNameNotHexBinary", "message":"SECRET",
+            "data":{"deviceName":"PRIVATE"},"target":"SECRET"}]}))
+    .unwrap();
+    assert_eq!(
+        fault_diagnostic(&bytes),
+        "code=invalid-request code=device-name-not-hex-binary"
+    );
+    let mut deeply_nested = json!({"code":"SECRET"});
+    for _ in 0..20 {
+        deeply_nested = json!({"details":[deeply_nested]});
+    }
+    assert_eq!(
+        fault_diagnostic(&serde_json::to_vec(&deeply_nested).unwrap()),
+        "json-no-known-code"
+    );
+}
+
+#[tokio::test]
+async fn content_license_refused_diagnostics_bound_bodies_and_leave_status_denied() {
+    let bytes = serde_json::to_vec(&json!({"code":"InvalidRequest", "details":[
+        {"code":"DeviceNameNotHexBinary", "message":"SECRET"}]}))
+    .unwrap();
+    for (length, body) in [(bytes.len(), bytes), (65_537, vec![])] {
+        let (url, server) = server(
+            format!(
+                "HTTP/1.1 400 Fixture\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            ),
+            body,
+        )
+        .await;
+        let mut response = reqwest::Client::new().get(url).send().await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            refused_diagnostic(&mut response),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(server.await.unwrap(), 1);
+    }
+}
+
+#[test]
 fn content_ticket_content_request_preserves_jwe_and_other_license_fields() {
     let raw = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0..aXY.Y2lwaGVy_dGV4dA.dGFn";
     for (input, expected) in [(format!("d={raw}"), raw), ("d=opaque".into(), "t=opaque"),

@@ -6,14 +6,17 @@
 //! tratador de entrada lê um valor animado, e segurar o direcional continua
 //! andando na velocidade da repetição, não na da animação.
 //!
-//! A CURVA É A APROXIMAÇÃO EXPONENCIAL, e não uma mola. Ela é a única curva
-//! cujo PRIMEIRO quadro é o maior passo: o olho vê a resposta no mesmo quadro
-//! do toque, e o resto do caminho é acabamento. Uma mola criticamente
-//! amortecida parte com velocidade zero — o primeiro quadro quase não mexe, e
-//! isso é latência percebida comprada de graça. A exponencial também é
-//! reapontável: trocar o alvo no meio do caminho não tem salto nem velocidade
-//! guardada para desfazer, então segurar o direcional produz um deslizar
-//! contínuo em vez de uma fila de animações.
+//! DUAS CURVAS, UMA PARA CADA COISA.
+//!
+//! O QUE ANDA (lentes, anéis, listas, abas, rolagem) É MOLA (`Mola`), como nos
+//! sistemas da Apple: parte do embalo que tinha, acelera suave, freia suave e assenta
+//! sem sobra. A exponencial saía no maior passo e só freava, e o olho lia isso como um
+//! tranco seguido de deslize: "rápido", mas não fluido. A mola também é reapontável,
+//! e melhor: trocar o alvo no meio GUARDA a velocidade, então segurar o direcional
+//! vira um deslizar contínuo, sem um recomeço a cada casa.
+//!
+//! O QUE ACENDE (cor, brilho, ênfase) continua exponencial (`Follow`): a cor chega no
+//! quadro do toque, e é ela que confirma a entrada enquanto a lente ainda viaja.
 //!
 //! O QUADRO DE ACORDAR: depois do repouso, o intervalo desde o último quadro
 //! são segundos. Ele é limitado a um quadro de 60 Hz: a primeira imagem depois
@@ -33,16 +36,19 @@
 
 use crate::layout::{Focus, Screen, SettingsSection, UiState};
 
-/// Foco: 1 − e^(−34·dt). Primeiro quadro de 60 Hz: 43%. 95% em 88 ms.
-pub const FOCUS_RATE: f32 = 34.0;
-/// Ênfase de cor e brilho: um pouco mais rápida que a posição, para a cor
-/// chegar junto do destaque e não depois dele.
-pub const EMPHASIS_RATE: f32 = 40.0;
-/// Rolagem: distâncias maiores, curva um pouco mais longa.
-pub const SCROLL_RATE: f32 = 24.0;
-/// A rolagem da grade. Ver `Mola`: 22 assenta em cerca de 300 ms e, com a repetição
-/// mais rápida do direcional, a câmera fica no máximo uma fileira atrás do foco.
-pub const GRID_SPRING: f32 = 22.0;
+/// A mola do foco (ω, criticamente amortecida): meio caminho em ~95 ms, visualmente
+/// pousada em ~300 ms, encaixe exato em ~470 ms. É a "resposta" de 0,35 s das molas
+/// padrão da Apple, sem quique.
+pub const FOCUS_RATE: f32 = 18.0;
+/// Ênfase de cor e brilho (exponencial): chega antes da lente, e é ela que confirma o toque.
+pub const EMPHASIS_RATE: f32 = 26.0;
+/// Rolagem de listas: a mesma mola, um pouco mais macia para distâncias maiores.
+pub const SCROLL_RATE: f32 = 15.0;
+/// A rolagem da grade. Ver `Mola`: 16 desce uma fileira deslizando em ~0,4 s e, com a
+/// repetição do direcional, a câmera vai junto do foco num movimento contínuo.
+pub const GRID_SPRING: f32 = 16.0;
+/// O conteúdo da biblioteca deslizando para o lado da aba nova.
+pub const TAB_SLIDE: f32 = 0.46;
 /// A capa que chegou do disco aparece em 160 ms, em vez de surgir de um quadro para o outro.
 pub const ART_IN: f32 = 0.16;
 /// A informação da loja chegando na ficha: sobe um pouco e aparece.
@@ -57,16 +63,27 @@ pub const ABA_IN: f32 = 0.24;
 pub const SWITCH_RATE: f32 = 30.0;
 
 /// Entrada de uma tela inteira.
-pub const SCREEN_IN: f32 = 0.20;
+pub const SCREEN_IN: f32 = 0.30;
 /// Entrada do conteúdo de uma categoria; cada bloco atrasa `STAGGER`.
-pub const SECTION_IN: f32 = 0.17;
-pub const STAGGER: f32 = 0.026;
+pub const SECTION_IN: f32 = 0.26;
+pub const STAGGER: f32 = 0.034;
 /// Afundar e voltar de um botão confirmado.
 pub const PRESS: f32 = 0.16;
+/// O texto do destaque da Home entrando quando o jogo em foco troca.
+pub const FEATURE_IN: f32 = 0.42;
+/// A arte de fundo do jogo novo acendendo e assentando do zoom, e a do anterior sumindo.
+pub const HERO_SWAP: f32 = 0.55;
+pub const HERO_OUT: f32 = 0.32;
+/// A arte grande da Home acendendo e assentando do leve zoom.
+pub const HOME_ART_IN: f32 = 0.55;
+/// A página de conquistas: o anel de progresso se enche e os cartões entram nesse tempo.
+pub const CONQUISTAS_IN: f32 = 0.95;
+/// O item da galeria da ficha acendendo.
+pub const MEDIA_IN: f32 = 0.40;
 /// O teclado sobe.
 pub const KEYBOARD_IN: f32 = 0.18;
 /// O foco da grade acende.
-pub const CARD_FOCUS: f32 = 0.14;
+pub const CARD_FOCUS: f32 = 0.22;
 /// O menu de download da ficha sobe; e some, mais depressa.
 pub const SHEET_IN: f32 = 0.24;
 pub const SHEET_OUT: f32 = 0.12;
@@ -87,10 +104,35 @@ pub fn out_expo(x: f32) -> f32 {
     }
 }
 
+/// A curva das transições de lugar (deslize de aba, entrada da ficha): a resposta de
+/// uma mola criticamente amortecida com ω·duração = 7, normalizada para chegar em 1 no
+/// fim. Sai já em movimento e pousa sem tranco — a forma das molas do sistema da Apple,
+/// em duração fixa. `scripts/motion_lab.py` reproduz esta mesma conta.
+pub fn spring_ease(x: f32) -> f32 {
+    if x >= 1.0 {
+        return 1.0;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let w = 7.0 * x;
+    let end = 1.0 - (1.0 + 7.0) * (-7.0f32).exp();
+    (1.0 - (1.0 + w) * (-w).exp()) / end
+}
+
 /// Sobe e desce em `[0, 1]`: 0 nas pontas, 1 no meio. Para "afundar e voltar".
 pub fn bump(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     4.0 * x * (1.0 - x)
+}
+
+/// A lente líquida: com `gap` (alvo − posição) ainda por andar, quanto ela estica na
+/// largura e afina na altura. Parada (gap 0) é 1 e 1: o repouso desenha o mesmo de antes.
+pub fn stretch(gap: f32) -> (f32, f32) {
+    let d = gap.abs().min(1.0);
+    // Mais esticada no meio do caminho que no começo: a curva sobe e desce com a distância.
+    let k = d * (2.0 - d);
+    (1.0 + 0.16 * k, 1.0 - 0.07 * k)
 }
 
 pub fn mix(a: f32, b: f32, t: f32) -> f32 {
@@ -293,6 +335,11 @@ impl Clock {
         out_expo(self.linear(delay, duration))
     }
 
+    /// Progresso com a curva de mola (`spring_ease`). Parado, 1.
+    pub fn spring(&self, delay: f32, duration: f32) -> f32 {
+        spring_ease(self.linear(delay, duration))
+    }
+
     pub fn linear(&self, delay: f32, duration: f32) -> f32 {
         if !self.live {
             return 1.0;
@@ -319,12 +366,21 @@ pub struct Motion {
     /* ficha do jogo */
     pub info_in: Clock,
     pub hero_in: Clock,
+    /// A mídia da galeria acendendo: cada item novo entra por cima da arte.
+    pub media_in: Clock,
+    seen_media: (bool, usize),
+    /// A troca da arte de fundo: a nova entrando e a anterior saindo. Quem reinicia é o
+    /// laço, que é quem sabe quando a arte de um jogo chegou à placa ou deixou de valer.
+    pub hero_swap: Clock,
+    pub hero_out: Clock,
     /// A capa saindo da grade: de onde (x, y, largura, altura), e quanto já voou.
     pub voo: Clock,
     pub voo_de: [f32; 4],
     /// A lente das abas da ficha e o conteúdo trocando de aba.
-    pub detail_tab: Follow,
+    pub detail_tab: Mola,
     pub aba_in: Clock,
+    /// A página de conquistas chegando: o anel se enche e os cartões entram em cascata.
+    pub conquistas_in: Clock,
     pub aba_dir: f32,
     seen_aba: usize,
     seen_ficha: (usize, u32),
@@ -334,10 +390,10 @@ pub struct Motion {
     pub press: Clock,
 
     /* configurações */
-    pub section: Follow,
-    pub action: Follow,
+    pub section: Mola,
+    pub action: Mola,
     /// O começo da janela de opções quando ela rola (Fontes com muitas fontes).
-    pub action_scroll: Follow,
+    pub action_scroll: Mola,
     /// 0 com o foco nas categorias, 1 nas opções.
     pub column: Follow,
     pub rail: [Follow; SECTIONS],
@@ -350,23 +406,33 @@ pub struct Motion {
     seen_section: usize,
 
     /* configurações do console */
-    pub tab: Follow,
+    pub tab: Mola,
     pub tabs: [Follow; PAGES],
-    pub sys_row: Follow,
-    pub sys_scroll: Follow,
+    pub sys_row: Mola,
+    pub sys_scroll: Mola,
     pub page_in: Clock,
     seen_page: usize,
 
     /* home e menu rápido */
     pub console_in: Clock,
     seen_console: Option<crate::console_model::Page>,
-    pub home_row: Follow,
-    pub nav: Follow,
+    pub home_row: Mola,
+    pub nav: Mola,
     nav_target: f32,
     pub shelf: [Follow; 6],
+    /// O anel da prateleira, que anda de capa em capa.
+    pub shelf_ring: Mola,
+    /// O jogo em destaque trocou: o texto entra de novo, do lado para onde o foco andou.
+    pub feature_in: Clock,
+    pub feature_dir: f32,
+    seen_feature: u32,
+    seen_feature_slot: usize,
+    /// A arte grande da Home chegou: acende e assenta.
+    pub home_art_in: Clock,
+    seen_home_art: bool,
     pub hero: Follow,
-    pub list: Follow,
-    pub list_scroll: Follow,
+    pub list: Mola,
+    pub list_scroll: Mola,
 
     /* biblioteca */
     pub scroll: Mola,
@@ -376,15 +442,15 @@ pub struct Motion {
     seen_selected: usize,
     seen_filter: (u8, usize, usize),
     /// A lente da barra de abas, a força dela e a cor que atravessa de aba.
-    pub tab_lens: Follow,
+    pub tab_lens: Mola,
     pub tab_on: Follow,
     pub tab_color: Follow,
     /// A lente dos filtros (todos, favoritos, recentes) e a força dela.
-    pub mode_lens: Follow,
+    pub mode_lens: Mola,
     pub mode_on: Follow,
     /// O anel de foco da grade, em coluna e linha, e o quanto está aceso.
-    pub grid_col: Follow,
-    pub grid_row: Follow,
+    pub grid_col: Mola,
+    pub grid_row: Mola,
     pub grid_on: Follow,
     /// A cascata das capas ao entrar ou trocar de aba, e para que lado.
     pub grid_in: Clock,
@@ -392,20 +458,20 @@ pub struct Motion {
     seen_shelf: (u8, usize),
 
     /* downloads */
-    pub dl_row: Follow,
+    pub dl_row: Mola,
 
     /* teclado */
-    pub key_x: Follow,
-    pub key_y: Follow,
+    pub key_x: Mola,
+    pub key_y: Mola,
 
     /* menu de download da ficha */
     pub sheet_in: Clock,
     pub sheet_out: Clock,
     seen_sheet: bool,
     /// A placa de foco, que desliza de uma opção para a outra.
-    pub sheet_row: Follow,
+    pub sheet_row: Mola,
     /// O começo da janela de opções.
-    pub sheet_scroll: Follow,
+    pub sheet_scroll: Mola,
     /// 1 com o Real-Debrid escolhido, 0 sem ele.
     pub sheet_via: Follow,
 }
@@ -468,8 +534,12 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     let console_page = ui.console.page;
     let console_row = ui.console.row;
     let console_selected = ui.console.selected;
+    let console_pick = ui.console.pick;
     let confirm_yes = ui.console.confirm_yes;
     let home_count = ui.home_count;
+    let home_feature = ui.home_feature;
+    let home_art = ui.home_hero;
+    let media_seen = (ui.media_ready, ui.media_index);
     let scroll = ui.scroll;
     let selected = ui.selected;
     let grid_focus = ui.focus == Focus::Grid;
@@ -483,7 +553,7 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     let tab_on = if matches!(ui.focus, Focus::Sources(_)) { 1.0 } else { 0.0 };
     let mode_index = crate::library::Mode::ALL.iter().position(|m| *m == ui.mode).unwrap_or(0);
     let (mode_target, mode_on) = match ui.focus {
-        Focus::Header(i) | Focus::Modes(i) if i < 3 => (i as f32, 1.0),
+        Focus::Header(i) | Focus::Modes(i) if i < crate::library::Mode::ALL.len() => (i as f32, 1.0),
         _ => (mode_index as f32, 0.0),
     };
     let columns = ui.grid_columns.max(1);
@@ -537,8 +607,12 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
             m.aba_dir = if ui.detail_tab > m.seen_aba { 1.0 } else { -1.0 };
             m.seen_aba = ui.detail_tab;
             m.aba_in.restart();
+            if ui.detail_tab == 1 {
+                m.conquistas_in.restart();
+            }
         }
         moving |= m.detail_tab.step(ui.detail_tab as f32, FOCUS_RATE, dt, 0.002);
+        moving |= m.conquistas_in.step(dt, CONQUISTAS_IN);
         if tem_info && !m.seen_info {
             m.info_in.restart();
         }
@@ -549,6 +623,19 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
         m.seen_arte = tem_arte;
     }
     moving |= m.info_in.step(dt, INFO_IN);
+    if matches!(screen, Screen::Detail | Screen::Library) && media_seen != m.seen_media {
+        if media_seen.0 && !m.reduced { m.media_in.restart(); }
+        m.seen_media = media_seen;
+    }
+    moving |= m.media_in.step(dt, MEDIA_IN);
+    moving |= m.hero_swap.step(dt, HERO_SWAP);
+    moving |= m.hero_out.step(dt, HERO_OUT);
+    // A arte de fundo da Home e da Biblioteca acende quando chega (ou troca de jogo).
+    if home_art && !m.seen_home_art {
+        m.home_art_in.restart();
+    }
+    m.seen_home_art = home_art;
+    moving |= m.home_art_in.step(dt, HOME_ART_IN);
     moving |= m.hero_in.step(dt, HERO_IN);
     moving |= m.voo.step(dt, VOO);
     moving |= m.aba_in.step(dt, ABA_IN);
@@ -685,7 +772,23 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                 for (i, card) in m.shelf.iter_mut().enumerate() {
                     card.snap(if console_row == 2 && i == console_selected { 1.0 } else { 0.0 });
                 }
+                m.shelf_ring.snap(if console_row == 2 { console_selected as f32 } else { 0.0 });
+                m.seen_feature = home_feature;
+                m.seen_home_art = home_art;
             }
+            if console_page == Page::Home {
+                let slot = if console_row == 2 { console_selected } else { console_pick };
+                if home_feature != m.seen_feature {
+                    m.feature_dir = if slot >= m.seen_feature_slot { 1.0 } else { -1.0 };
+                    m.seen_feature = home_feature;
+                    m.feature_in.restart();
+                }
+                m.seen_feature_slot = slot;
+                if console_row == 2 {
+                    moving |= m.shelf_ring.step(console_selected as f32, FOCUS_RATE, dt, 0.002);
+                }
+            }
+            moving |= m.feature_in.step(dt, FEATURE_IN);
             moving |= m.console_in.step(dt, SCREEN_IN + STAGGER * 6.0);
             moving |= m.list.step(list_target, FOCUS_RATE, dt, 0.002);
             moving |= m.list_scroll.step(list_start, SCROLL_RATE, dt, 0.002);
@@ -736,7 +839,9 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                 m.grid_in.restart();
             }
             m.seen_shelf = shelf;
-            moving |= m.grid_in.step(dt, SECTION_IN + crate::library_screen::CASCADE_STEP * crate::library_screen::CASCADE_MAX);
+            // A troca de aba é um deslize inteiro para o lado (TAB_SLIDE); a chegada, a cascata.
+            let grid_total = if m.grid_dir != 0.0 { TAB_SLIDE } else { SECTION_IN + crate::library_screen::CASCADE_STEP * crate::library_screen::CASCADE_MAX };
+            moving |= m.grid_in.step(dt, grid_total);
             moving |= m.tab_lens.step(tab_target, FOCUS_RATE, dt, 0.002);
             moving |= m.tab_on.step(tab_on, EMPHASIS_RATE, dt, 0.004);
             moving |= m.tab_color.step(source as f32, FOCUS_RATE * 0.6, dt, 0.002);
@@ -832,7 +937,8 @@ mod tests {
         let mut antigo = Follow::default();
         antigo.snap(0.0);
         let aos_trancos = pulso(|alvo, dt| {
-            antigo.step(alvo, SCROLL_RATE, dt, 0.25);
+            // A taxa da exponencial antiga (24): é com ela que a comparação faz sentido.
+            antigo.step(alvo, 24.0, dt, 0.25);
             antigo.get(alvo)
         });
         assert!(suave < 2.0, "a mola pulsou {suave}"); // medido: 1,61
@@ -894,16 +1000,17 @@ mod tests {
         assert!(!step(&mut ui, MAX_DT), "a primeira tela não anima do nada");
         ui.settings_section = 1;
         assert!(step(&mut ui, 10.0), "um toque pede quadro");
-        // Acordar depois de 10 s conta como um quadro de 60 Hz: nem zero, nem tudo.
+        // Acordar depois de 10 s conta como um quadro de 60 Hz. A mola parte do embalo que
+        // tinha (zero): o primeiro quadro já anda, sem tranco. Mesmo contrato de
+        // `scripts/motion_lab.py`: nenhum quadro de 60 Hz anda mais que 20% de uma casa.
         let after_wake = ui.motion.section.get(0.0);
-        assert!(after_wake > 0.40 && after_wake < 0.50, "{after_wake}");
+        assert!(after_wake > 0.0 && after_wake < 0.12, "{after_wake}");
         let mut previous = after_wake;
-        let mut last_step = after_wake;
         while step(&mut ui, MAX_DT) {
             let now = ui.motion.section.get(0.0);
-            // O encaixe final (abaixo de 0,002 índice, ~0,3 px) é a única exceção.
-            assert!(now - previous <= last_step + 0.002, "ease-out: passos só diminuem");
-            last_step = now - previous;
+            assert!(now - previous <= 0.20, "sem tranco: um quadro andou {}", now - previous);
+            assert!(now >= previous - 1e-6, "nunca volta para trás");
+            assert!(now <= 1.005, "sem quique: passou do alvo ({now})");
             previous = now;
         }
         assert_eq!(ui.motion.section.get(0.0), 1.0, "repouso é exato");
@@ -921,7 +1028,9 @@ mod tests {
             ui.settings_section = 4;
             let (frames, _) = settle(&mut ui, hz);
             let ms = frames as f32 * 1000.0 / hz;
-            assert!(ms < 320.0, "{hz} Hz levou {ms} ms");
+            // Quatro posições de distância até o encaixe EXATO (o pouso visual vem bem antes,
+            // ver `scripts/motion_lab.py`): o deslize é para ser visto, mas não pode arrastar.
+            assert!(ms < 650.0, "{hz} Hz levou {ms} ms");
         }
     }
 
@@ -938,7 +1047,16 @@ mod tests {
         ui.settings_section = 0;
         step(&mut ui, 1.0 / 144.0);
         let after = ui.motion.section.get(0.0);
-        assert!((after - before).abs() < 0.6 && after < before);
+        // A mola guarda o embalo: no quadro da troca ela não salta (nem para trás, nem
+        // para a frente); faz a curva e volta, e assenta EXATO no alvo novo sem passar dele.
+        assert!((after - before).abs() < 0.1, "saltou de {before} para {after}");
+        let mut quadros = 0;
+        while step(&mut ui, 1.0 / 144.0) {
+            assert!(ui.motion.section.get(0.0) >= -0.005, "passou do alvo novo");
+            quadros += 1;
+            assert!(quadros < 2000);
+        }
+        assert_eq!(ui.motion.section.get(0.0), 0.0);
     }
 
     #[test]

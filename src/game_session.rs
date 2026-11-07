@@ -40,7 +40,10 @@ impl Service {
         std::thread::spawn(move || {
             use crate::session_store::{Store,now};
             let mut store=match Store::open(crate::session_store::directory()) {
-                Ok(store)=>Some(store),Err(e)=>{let _=events.send(Event::Error(format!("Histórico indisponível: {e}")));None}
+                // Aviso, não erro: `Event::Error` é "a abertura do jogo falhou" e leva a pessoa
+                // para a Home. Sem o histórico (preso por outra instância, por exemplo) os jogos
+                // abrem do mesmo jeito; tirar a pessoa da ficha ou da biblioteca por isso era o defeito.
+                Ok(store)=>Some(store),Err(e)=>{let _=events.send(Event::Notice(format!("Histórico indisponível: {e}")));None}
             };
             let mut active=store.as_ref().and_then(|s|s.active()).and_then(Session::restore);
             if let Some(store)=store.as_mut(){
@@ -99,6 +102,12 @@ impl Service {
                         if active.take().is_some() { let _ = events.send(Event::Ended); }
                         waiting_second=None;last_launcher=None;
                         let _=events.send(Event::Preparing(game.name.clone(),launch_deadline(game.steam_id).as_secs() as u8));
+                        /* REPACK COM GOLDBERG SEM LISTA DE CONQUISTAS: escrever a lista
+                         * ANTES de abrir, porque o emulador só a lê ao iniciar. */
+                        let exe=Path::new(&game.target);
+                        if game.steam_id==0&&exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe"))&&exe.is_file(){
+                            if let Some(path)=crate::conquistas_extra::prepare_goldberg(exe){eprintln!("conquistas: lista do Goldberg escrita em {}",path.display());}
+                        }
                         match Session::launch(game) {
                             Ok(s) => { active = Some(s); }
                             Err(error) => { let _ = events.send(Event::Error(error)); }

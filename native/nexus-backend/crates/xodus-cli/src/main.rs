@@ -154,8 +154,12 @@ enum SubCommand {
     ImportAccount {
         /// Store it only as the Xbox player account (saves, achievements, social);
         /// the Store/Game Pass accounts stay as they are.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "store")]
         player: bool,
+        /// Store it only as a Store/Game Pass account, kept in the saved accounts for the
+        /// unified library; the Xbox player account stays as it is.
+        #[arg(long)]
+        store: bool,
     },
     #[command(about = "Vitrine: decrypt a downloaded game into a launch folder and print {exe, dir}")]
     PrepareLaunch {
@@ -455,7 +459,7 @@ async fn main() -> ExitCode {
         SubCommand::Achievements { title_id, json } => commands::achievements::run(&tokens, title_id, json).await,
         SubCommand::Login { player } => commands::login::run(&client, &tokens, player).await,
         SubCommand::Logout { device, player } => commands::logout::run(&tokens, device, player).await,
-        SubCommand::ImportAccount { player } => commands::import_account::run(&client, &tokens, player).await,
+        SubCommand::ImportAccount { player, store } => commands::import_account::run(&client, &tokens, player, store).await,
         SubCommand::PrepareLaunch { source, market, runtime } => commands::prepare_launch::run(&client, &tokens, source, market, runtime).await,
         SubCommand::Extract {
             path,

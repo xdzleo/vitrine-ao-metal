@@ -172,6 +172,13 @@ pub fn conta_json() -> Option<Vec<u8>> {
     serde_json::to_vec(&conta).ok()
 }
 
+/// Uma conta do cofre como o JSON que o `xodus-cli import-account` lê: é assim que cada conta
+/// Xbox guardada vira também conta da loja.
+pub fn conta_json_de(nome: &str) -> Option<Vec<u8>> {
+    let conta = ler_de(&arquivo_no_cofre(nome)?).ok()??;
+    serde_json::to_vec(&conta).ok()
+}
+
 /// Esquece a conta de PC Windows.
 pub fn sair() {
     if let Some(caminho) = caminho() {
@@ -242,6 +249,17 @@ pub async fn on_message(body: &str) -> Result<PageReply> {
 
 /// Um token do Xbox Live novo, sem tela, do dispositivo e do STS guardados.
 async fn issue_xauth(device: &Device, user: &mut UserSession) -> Result<String> {
+    issue_for(device, user, None).await
+}
+
+/* O TOKEN DE EVENTOS: as conquistas "por eventos" (as que o Xbox só aceita
+ * como telemetria do jogo, ver `xau_core::events`) exigem um token emitido para
+ * `http://events.xboxlive.com`, e não o do Xbox Live comum. É a mesma chamada
+ * SISU com outro relying party: sem administrador, sem outro app. O XAU oficial
+ * não consegue isso e o captura do tráfego do Solitaire; o `xau-rs` recomenda
+ * este caminho. Um token de outro tipo é aceito com 200 e IGNORADO pelo
+ * servidor, então só serve o que `is_events_rp_token` reconhece. */
+async fn issue_for(device: &Device, user: &mut UserSession, relying_party: Option<&str>) -> Result<String> {
     let http = http()?;
     let device_sts = msa_device::authenticate_device(&http, device).await.map_err(err)?;
     let tickets = msa_device::xbox_tickets(&http, &device_sts, user, XBOX_APP_CLIENT_ID).await.map_err(err)?;
@@ -250,7 +268,7 @@ async fn issue_xauth(device: &Device, user: &mut UserSession) -> Result<String> 
     }
     let signed = XboxSignedClient::new()?;
     let dev = signed.request_device_token_rps(&tickets.device_rps).await?;
-    let sisu = signed.sisu_auth_rps_for(&tickets.user_ticket, XBOX_APP_CLIENT_ID, &dev.token, None).await?;
+    let sisu = signed.sisu_auth_rps_for(&tickets.user_ticket, XBOX_APP_CLIENT_ID, &dev.token, relying_party).await?;
     sisu.xauth_header().ok_or_else(|| Error::other("SISU sem AuthorizationToken"))
 }
 
@@ -262,11 +280,26 @@ pub async fn renovar() -> Result<Option<String>> {
     Ok(Some(xauth))
 }
 
+/// O token de eventos da conta guardada, só quando é mesmo um token de eventos.
+pub async fn token_de_eventos() -> Result<Option<String>> {
+    let Some(mut conta) = ler()? else { return Ok(None) };
+    let token = issue_for(&conta.device, &mut conta.user, Some(xau_core::oauth::consts::XBOX_EVENTS_RELYING_PARTY)).await?;
+    guardar(&conta)?;
+    Ok(xau_core::events::etw::is_events_rp_token(&token).then_some(token))
+}
+
 /// Abre a janela do login (`vitrine.exe --login-xbox`) e espera ela fechar. Devolve o token
 /// quando a pessoa entrou.
 pub async fn entrar_pela_janela() -> Result<Option<String>> {
+    entrar_pela_janela_com(false).await
+}
+
+/// `nova`: um perfil de navegador limpo, sem a sessão da Microsoft de antes. Sem isso, a
+/// página entra direto na conta que já estava logada e "Adicionar conta Xbox" trazia a
+/// mesma conta de novo.
+pub async fn entrar_pela_janela_com(nova: bool) -> Result<Option<String>> {
     let exe = std::env::current_exe()?;
-    let saida = tokio::task::spawn_blocking(move || std::process::Command::new(exe).arg("--login-xbox").status())
+    let saida = tokio::task::spawn_blocking(move || std::process::Command::new(exe).arg("--login-xbox").args(nova.then_some("--nova-conta")).status())
         .await
         .map_err(|e| Error::other(e.to_string()))??;
     if !saida.success() {
@@ -277,6 +310,108 @@ pub async fn entrar_pela_janela() -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Para cada jogo instalado na Steam: há par no histórico do Xbox, e as
+    /// conquistas casam pelo nome? SÓ LÊ: não regrava a conta, não desbloqueia nada.
+    #[test]
+    #[ignore = "usa a conta de PC Windows guardada e a Steam desta máquina"]
+    fn diagnostico_ponte_steam_xbox() {
+        use crate::steam_account::normalize_achievement as norm;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut conta = super::ler().unwrap().expect("sem conta de PC Windows guardada");
+            let xauth = super::issue_xauth(&conta.device, &mut conta.user).await.unwrap();
+            let (xauth, perfil) = xau_core::xbox::validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().unwrap();
+            let xuid = perfil.xuid.unwrap();
+            let client = xau_core::xbox::XboxClient::new(xau_core::xbox::client::XboxClientOptions { xauth, ..Default::default() }).unwrap();
+            let lista = client.get_games_list(&xuid).await.unwrap();
+            let xbox: Vec<(String, String)> = lista.titles.iter().filter_map(|t| t.title_id.clone().zip(t.name.clone())).collect();
+            println!("XBOX: {} jogos no historico", xbox.len());
+            for (id, n) in &xbox { println!("HIST|{id}|{n}|{}", norm(n)); }
+            let mut steam = crate::installed::steam_games();
+            steam.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            println!("STEAM: {} jogos instalados", steam.len());
+            for game in steam {
+                let wanted = norm(&game.name);
+                // 1) o histórico; 2) o dbox.tools, que conhece todo jogo com Xbox Live.
+                let mut title = xbox.iter().find(|(_, n)| norm(n) == wanted).map(|(id, _)| id.clone());
+                let mut origem = "historico";
+                if title.is_none() {
+                    origem = "dbox";
+                    title = crate::xbox::resolve_title(&game.name).await.map(|id| id.to_string());
+                }
+                let Some(title) = title else {
+                    println!("LINHA|{}|{}|sem par no Xbox||||", game.name, game.app_id);
+                    continue;
+                };
+                let xa = client.get_achievements_for_title(&xuid, &title).await;
+                let xnames: Vec<String> = match xa {
+                    Ok(r) => r.achievements.into_iter().map(|a| a.name).collect(),
+                    Err(e) => { println!("LINHA|{}|{}|par {} mas erro ao ler conquistas: {}||||", game.name, game.app_id, title, e); continue; }
+                };
+                let xset: std::collections::HashSet<String> = xnames.iter().map(|n| norm(n)).collect();
+                let app = game.app_id;
+                let (pt, en) = tokio::task::spawn_blocking(move || {
+                    (crate::conquistas_extra::steam_schema_lang(app, "brazilian"), crate::conquistas_extra::steam_schema_lang(app, "english"))
+                }).await.unwrap();
+                let casa = |m: &std::collections::HashMap<String, crate::conquistas_extra::Info>| m.values().filter(|i| xset.contains(&norm(&i.title))).count();
+                let exemplo_x = xnames.first().cloned().unwrap_or_default();
+                let exemplo_s = en.values().next().map(|i| i.title.clone()).unwrap_or_default();
+                println!("LINHA|{}|{}|par {} ({origem})|{}|{}|{}|{} | xbox ex: {} | steam ex: {}",
+                    game.name, game.app_id, title, en.len().max(pt.len()), xnames.len(), casa(&pt), casa(&en), exemplo_x, exemplo_s);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "usa a conta de PC Windows guardada; so le"]
+    fn diagnostico_contrato_conquistas() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut conta = super::ler().unwrap().expect("sem conta");
+            let xauth = super::issue_xauth(&conta.device, &mut conta.user).await.unwrap();
+            let (xauth, perfil) = xau_core::xbox::validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().unwrap();
+            let xuid = perfil.xuid.unwrap();
+            let http = reqwest::Client::new();
+            for versao in ["1", "2", "4"] {
+                let url = format!("https://achievements.xboxlive.com/users/xuid({xuid})/achievements?titleId=25273293&maxItems=1000");
+                let r = http.get(&url).header("Authorization", &xauth).header("x-xbl-contract-version", versao).header("Accept-Language", "pt-BR").send().await.unwrap();
+                let status = r.status();
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                let lista = v["achievements"].as_array().cloned().unwrap_or_default();
+                println!("CONTRATO {versao}: {status} {} conquistas; ex: {:?}", lista.len(), lista.first().map(|a| a["name"].clone()));
+            }
+        });
+    }
+
+    /// O token de eventos sai pela conta guardada e é mesmo de eventos; o pacote
+    /// de moldes do XAU carrega e monta um evento. SÓ LÊ: nada é enviado.
+    #[test]
+    #[ignore = "usa a conta de PC Windows guardada; nada e enviado ao Xbox"]
+    fn eventos_token_e_moldes() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut conta = super::ler().unwrap().expect("sem conta");
+            let token = super::issue_for(&conta.device, &mut conta.user, Some(xau_core::oauth::consts::XBOX_EVENTS_RELYING_PARTY)).await.unwrap();
+            let comum = super::issue_xauth(&conta.device, &mut conta.user).await.unwrap();
+            println!("EVENTOS token de eventos reconhecido: {}", xau_core::events::etw::is_events_rp_token(&token));
+            println!("EVENTOS token comum reconhecido como de eventos: {}", xau_core::events::etw::is_events_rp_token(&comum));
+            assert!(xau_core::events::etw::is_events_rp_token(&token));
+            assert!(!xau_core::events::etw::is_events_rp_token(&comum));
+            let dir = std::env::temp_dir().join(format!("vitrine-eventos-{}", std::process::id()));
+            let bundle = xau_core::events::EventsBundle::load_or_download(&dir).await.unwrap();
+            println!("EVENTOS {} jogos com moldes", bundle.supported_titles().len());
+            let mut titulos: Vec<&String> = bundle.supported_titles().iter().collect();
+            titulos.sort();
+            let titulo = titulos[0].clone();
+            let data: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("Data.json")).unwrap()).unwrap();
+            let conquista = data[&titulo]["Achievements"].as_object().unwrap().keys().next().unwrap().clone();
+            let corpo = bundle.render_event(&titulo, &conquista, "2535400000000000").unwrap();
+            println!("EVENTOS molde {titulo}/{conquista}: {} bytes, sobrou REPLACE: {}", corpo.len(), corpo.contains("REPLACE"));
+            assert!(!corpo.contains("REPLACEXUID") && !corpo.contains("REPLACESEQ"));
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
     /// A presença do Xbox aceita o token desta conta? Usa a conta guardada (sem login),
     /// manda uma presença de um jogo do próprio histórico e a encerra.
     #[test]

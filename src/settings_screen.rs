@@ -237,11 +237,17 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::VOLUME,
             End::Toggle(ui.sound_on),
         ),
-        (Section::Som, _) => (
+        (Section::Som, 1) => (
             "Volume do console",
             "Ajuste o volume da saída de áudio atual.",
             icon::VOLUME,
             End::Arrow,
+        ),
+        (Section::Som, _) => (
+            "Animações sempre ligadas",
+            "Movimento fluido no console mesmo com as animações do Windows desligadas.",
+            icon::SPEED,
+            End::Toggle(ui.animations_always),
         ),
         (Section::Controle, 0) => (
             "Detectar automaticamente",
@@ -292,14 +298,8 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             End::Arrow,
         ),
         (Section::Xbox, 4) => (
-            if ui.loja_ocupada { "Conta Microsoft…" } else { "Adicionar conta da loja" },
-            "Os jogos de PC e o Game Pass de todas as contas aparecem juntos na aba Xbox.",
-            icon::SHOP,
-            End::Arrow,
-        ),
-        (Section::Xbox, 5) => (
             "Adicionar conta Xbox",
-            "Outra conta para saves, conquistas e amigos. As guardadas aparecem abaixo para trocar.",
+            "Vale para o perfil (saves, conquistas, amigos) e para a loja: os jogos de PC e o Game Pass de todas entram juntos.",
             icon::ACCOUNT,
             End::Arrow,
         ),
@@ -391,7 +391,7 @@ pub const FONTES_ACTIONS: usize = 3;
 
 /// Quantas linhas a categoria tem. Fontes cresce com a lista salva.
 /// As linhas fixas da seção Xbox; depois delas, uma por conta da loja e uma por conta Xbox.
-pub const XBOX_ACTIONS: usize = 6;
+pub const XBOX_ACTIONS: usize = 5;
 
 /// O que é a linha `i` da seção Xbox, além das fixas.
 pub enum LinhaConta<'a> {
