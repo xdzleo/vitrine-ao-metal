@@ -41,6 +41,7 @@ fn main() {
     for _ in 0..3 {
         destination.pop();
     }
+    background_components(&destination, std::path::Path::new(&out));
 
     println!("cargo:rerun-if-changed=runtime/media");
     for name in ["ffmpeg.exe","ffprobe.exe","avformat-63.dll","avcodec-63.dll","avdevice-63.dll","avfilter-12.dll","avutil-61.dll","swscale-10.dll","swresample-7.dll","LICENSE.txt"] {
@@ -89,5 +90,59 @@ fn main() {
     for name in ["CONTROLLER-NOTICES.md", "controller-provenance.json"] {
         std::fs::copy(std::path::Path::new("assets/console").join(name),notices.join(name))
             .expect("copiar origem e licença dos ícones");
+    }
+}
+
+fn background_components(destination: &std::path::Path, out: &std::path::Path) {
+    use std::path::Path;
+    println!("cargo:rerun-if-changed=native/background");
+    println!("cargo:rerun-if-changed=vendor/minhook");
+    let source = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let generated = out.join("background");
+    std::fs::create_dir_all(&generated).expect("background build directory");
+    let mut header = String::from("#pragma once\n");
+    for (file, array) in [("profiles.txt", "BACKGROUND_PROFILES"), ("protected.txt", "PROTECTED_MARKERS")] {
+        let text = std::fs::read_to_string(source.join("native/background").join(file)).unwrap();
+        header.push_str(&format!("static const wchar_t* {array}[] = {{\n"));
+        for name in text.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+            assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c)));
+            header.push_str(&format!("L\"{name}\",\n"));
+        }
+        header.push_str("};\n");
+    }
+    std::fs::write(generated.join("policy.generated.h"), header).unwrap();
+    for (arch, target, decoder) in [("x64", "x86_64-pc-windows-msvc", "hde64.c"), ("x86", "i686-pc-windows-msvc", "hde32.c")] {
+        let work = generated.join(arch);
+        let shipping = destination.join("media/background").join(arch);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&shipping).unwrap();
+        let compiler = cc::Build::new().target(target).get_compiler();
+        let compile = |name: &str, files: &[&Path], dll: bool| {
+            let output = work.join(name);
+            let mut cmd = compiler.to_command();
+            cmd.current_dir(&work).args(["/nologo", "/O2", "/MT", "/EHsc", "/std:c++17", "/utf-8", "/DUNICODE", "/D_UNICODE"])
+                .arg(format!("/I{}", generated.display())).arg(format!("/I{}", source.join("vendor/minhook/include").display()));
+            if dll { cmd.arg("/LD"); }
+            for file in files { cmd.arg(file); }
+            cmd.arg(format!("/Fe:{}", output.display())).args(["/link", "user32.lib"])
+                .arg(format!("/IMPLIB:{}", work.join(format!("{name}.lib")).display()));
+            let status = cmd.status().expect("run MSVC background compiler");
+            assert!(status.success(), "compiling {arch}/{name}");
+            output
+        };
+        let native = source.join("native/background");
+        let minhook = source.join("vendor/minhook/src");
+        let dll = compile("vitrine_background.dll", &[
+            &native.join("background.cpp"), &minhook.join("buffer.c"), &minhook.join("hook.c"),
+            &minhook.join("trampoline.c"), &minhook.join("hde").join(decoder),
+        ], true);
+        let host = compile("vitrine_background_host.exe", &[&native.join("injector.cpp")], false);
+        for binary in [dll, host] { std::fs::copy(&binary, shipping.join(binary.file_name().unwrap())).unwrap(); }
+        // Native smoke-test fixtures stay in OUT_DIR and never enter the payload.
+        compile("Cuphead.exe", &[
+            &native.join("fixture.cpp"), &minhook.join("buffer.c"), &minhook.join("hook.c"),
+            &minhook.join("trampoline.c"), &minhook.join("hde").join(decoder),
+        ], false);
+        compile("xinput1_3.dll", &[&native.join("xinput_fixture.cpp")], true);
     }
 }

@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.11.0"
+version = "1.12.0"
 edition = "2021"
 rust-version = "1.75"
 publish = false
@@ -108,6 +108,7 @@ features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Accessibility",
   "Win32_System_StationsAndDesktops",
+  "Win32_UI_Input",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Input_XboxController",
   "Win32_Devices_HumanInterfaceDevice",

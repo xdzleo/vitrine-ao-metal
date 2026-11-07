@@ -590,19 +590,20 @@ pub fn draw(
             let bw = s(860.);
             let bh = s(92.);
             let pitch = s(110.);
-            let labels = [
-                "Retomar jogo",
-                "Ir para Home",
-                "Volume",
-                "Silenciar áudio",
-                "Configurações",
-                "Fechar jogo",
-                "Energia",
-                "Capturar imagem",
-                if ui.capture.recording {"Parar gravação"}else{"Gravar vídeo"},
-                "Desempenho",
-                "Amigos",
-            ];
+            use crate::console_model::{QuickItem, QUICK_ITEMS};
+            let label_of = |item: QuickItem| match item {
+                QuickItem::Resume => "Retomar jogo",
+                QuickItem::Home => "Ir para Home",
+                QuickItem::Volume => "Volume",
+                QuickItem::Mute => if ui.audio.muted { "Reativar áudio" } else { "Silenciar áudio" },
+                QuickItem::EasyFps => "EasyFPS",
+                QuickItem::Social => "Social · amigos, Discord e WhatsApp",
+                QuickItem::Settings => "Configurações",
+                QuickItem::CloseGame => "Fechar jogo",
+                QuickItem::Power => "Energia",
+                QuickItem::Screenshot => "Capturar imagem",
+                QuickItem::Record => if ui.capture.recording { "Parar gravação" } else { "Gravar vídeo" },
+            };
             // A janela de sete opções rola de verdade, recortada na própria faixa.
             let start_at = m.list_scroll.get(ui.console.selected.saturating_sub(6) as f32);
             let sel_at = m.list.get(ui.console.selected as f32);
@@ -611,31 +612,31 @@ pub fn draw(
             let row_y = |i: f32| by + (i - start_at) * pitch;
             let press = motion::bump(m.press.linear(0., motion::PRESS));
             list.clipped(|list| {
-                for i in first..labels.len().min(first + 9) {
+                for i in first..QUICK_ITEMS.len().min(first + 9) {
                     glass::panel(list, bx, row_y(i as f32), bw, bh, bh * 0.5, scale);
                 }
                 let inset = s(5.) * press;
                 glass::lens(list, bx + inset, row_y(sel_at) + inset, bw - inset * 2., bh - inset * 2., bh * 0.5, 1., color, scale);
-                for (i, label) in labels.iter().enumerate().skip(first).take(9) {
+                for (i, &item) in QUICK_ITEMS.iter().enumerate().skip(first).take(9) {
                     let y = row_y(i as f32);
-                    let enabled = match i {
-                        0 | 5 | 7 | 8 => !ui.running_name.is_empty()&&!ui.capture.busy,
-                        2 | 3 => ui.audio.available,
+                    let enabled = match item {
+                        QuickItem::Resume | QuickItem::CloseGame | QuickItem::Screenshot | QuickItem::Record => !ui.running_name.is_empty() && !ui.capture.busy,
+                        QuickItem::Volume | QuickItem::Mute => ui.audio.available,
                         _ => true,
                     };
                     let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
-                    let glyph = match i {
-                        0 => icon::PLAY,
-                        1 => icon::HOME,
-                        2 => icon::VOLUME,
-                        3 => if ui.audio.muted { icon::VOLUME } else { icon::MUTE },
-                        4 => icon::SETTINGS,
-                        5 => icon::CLOSE,
-                        6 => icon::POWER,
-                        7 => icon::CAMERA,
-                        8 => if ui.capture.recording { icon::STOP } else { icon::VIDEO },
-                        9 => icon::SPEED,
-                        _ => icon::ACCOUNT,
+                    let glyph = match item {
+                        QuickItem::Resume => icon::PLAY,
+                        QuickItem::Home => icon::HOME,
+                        QuickItem::Volume => icon::VOLUME,
+                        QuickItem::Mute => if ui.audio.muted { icon::VOLUME } else { icon::MUTE },
+                        QuickItem::Settings => icon::SETTINGS,
+                        QuickItem::CloseGame => icon::CLOSE,
+                        QuickItem::Power => icon::POWER,
+                        QuickItem::Screenshot => icon::CAMERA,
+                        QuickItem::Record => if ui.capture.recording { icon::STOP } else { icon::VIDEO },
+                        QuickItem::EasyFps => icon::SPEED,
+                        QuickItem::Social => icon::ACCOUNT,
                     };
                     let ink = if enabled { mix_color(glass::SOFT, glass::TEXT, e) } else { glass::FAINT };
                     symbol(list, icons, glyph, bx + bh * 0.40 + s(4.) * e, y + (bh - s(30.)) * 0.5, s(30.), ink);
@@ -644,11 +645,11 @@ pub fn draw(
                         body,
                         bx + bh * 0.40 + s(52.) + s(4.) * e,
                         y + (bh - body.line_height) * 0.5,
-                        if i == 3 && ui.audio.muted { "Reativar áudio" } else { label },
-                        if i == 2 { s(190.) } else { s(640.) },
+                        label_of(item),
+                        if item == QuickItem::Volume { s(190.) } else { s(640.) },
                         ink,
                     );
-                    if i == 2 {
+                    if item == QuickItem::Volume {
                         let track_x = bx + s(290.);
                         let track_w = s(360.);
                         list.glass(track_x, y + s(38.), track_w, s(16.), alpha(glass::WHITE, 0.08), alpha(glass::WHITE, 0.25), s(1.), s(8.));

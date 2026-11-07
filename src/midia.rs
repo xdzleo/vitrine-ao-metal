@@ -15,6 +15,12 @@
 //!
 //! O DISCO GUARDA O QUE JÁ VEIO (`%LOCALAPPDATA%\Vitrine\midia`): a segunda visita a uma
 //! ficha toca na hora, sem rede.
+//!
+//! A MESMA TEXTURA ABRE A FOTO E O VÍDEO DO WHATSAPP (`Item::Foto`, `Item::Video`), da
+//! tela cheia da conversa. Esse vídeo tem SOM (um segundo leitor do mesmo arquivo
+//! entrega PCM ao alto-falante pelo `cpal`), toca uma vez e pausa. Nada é esticado: o
+//! quadro entra inteiro na textura de 16:9, com barras pretas, e o vídeo gravado em pé
+//! no celular (girado nos metadados) é desvirado.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -39,6 +45,10 @@ const MAX_CHUNKS: u32 = 160;
 pub enum Item {
     Trailer(String),
     Shot(String),
+    /// Uma foto do disco.
+    Foto(PathBuf),
+    /// Um vídeo do disco, com som, uma vez.
+    Video(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +57,8 @@ pub enum Status {
     Loading,
     Showing,
     Failed,
+    /// O vídeo chegou ao fim (o último quadro fica na tela).
+    Ended,
 }
 
 struct Frame {
@@ -58,6 +70,8 @@ struct Shared {
     frame: Mutex<Option<Frame>>,
     status: AtomicU8,
     generation: AtomicU64,
+    /// O vídeo do WhatsApp parado pela pessoa.
+    paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Shared {
@@ -98,7 +112,7 @@ pub struct Player {
 impl Player {
     pub fn start() -> Self {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared { frame: Mutex::new(None), status: AtomicU8::new(0), generation: AtomicU64::new(0) });
+        let shared = Arc::new(Shared { frame: Mutex::new(None), status: AtomicU8::new(0), generation: AtomicU64::new(0), paused: Default::default() });
         let worker = shared.clone();
         let _ = std::thread::Builder::new().name("midia".into()).spawn(move || run(rx, worker));
         Self { tx, shared, current: None }
@@ -110,6 +124,7 @@ impl Player {
             return false;
         }
         self.current = item.clone();
+        self.shared.paused.store(false, Ordering::Release);
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut slot) = self.shared.frame.lock() {
             *slot = None;
@@ -143,7 +158,24 @@ impl Player {
             1 => Status::Loading,
             2 => Status::Showing,
             3 => Status::Failed,
+            4 => Status::Ended,
             _ => Status::Idle,
+        }
+    }
+
+    /// Pausa ou continua o vídeo (o som junto).
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
+    }
+
+    /// Toca de novo o item atual, do começo.
+    pub fn restart(&mut self) {
+        if let Some(item) = self.current.take() {
+            self.show(Some(item));
         }
     }
 }
@@ -199,6 +231,15 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
         let result = match &item {
             Item::Shot(url) => show_shot(&rt, &client, &dir, url).map(|bgra| shared.publish(generation, bgra)),
             Item::Trailer(url) => play_trailer(&rt, &client, &dir, url, generation, &shared, &rx, &mut next),
+            Item::Foto(path) => std::fs::read(path)
+                .map_err(|e| format!("foto: {e}"))
+                .and_then(|bytes| fit_image(&bytes))
+                .map(|bgra| shared.publish(generation, bgra)),
+            Item::Video(path) => decode_once(path, generation, &shared, &rx, &mut next, true).map(|interrupted| {
+                if !interrupted {
+                    shared.set_status(generation, Status::Ended);
+                }
+            }),
         };
         if let Err(error) = result {
             eprintln!("midia: {error}");
@@ -238,6 +279,36 @@ fn show_shot(rt: &tokio::runtime::Runtime, client: &reqwest::Client, dir: &Path,
         px.swap(0, 2);
     }
     Ok(pixels)
+}
+
+/// O maior retângulo com a proporção da imagem dentro de W×H, centrado (lados pares).
+fn fit(w: usize, h: usize) -> (usize, usize, usize, usize) {
+    if w == 0 || h == 0 {
+        return (0, 0, W as usize, H as usize);
+    }
+    let (mut tw, mut th) = (W as usize, H as usize);
+    if w * th > h * tw {
+        th = (tw * h / w).max(2) & !1;
+    } else {
+        tw = (th * w / h).max(2) & !1;
+    }
+    ((W as usize - tw) / 2, (H as usize - th) / 2, tw, th)
+}
+
+/// Uma foto qualquer inteira na textura, com barras pretas, sem esticar.
+fn fit_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (w, h) = crate::covers::image_size(bytes).map_err(|e| format!("imagem: {e}"))?;
+    let (x0, y0, tw, th) = fit(w as usize, h as usize);
+    let rgba = crate::covers::decode_to_rgba(bytes, tw as u32, th as u32).map_err(|e| format!("imagem: {e}"))?;
+    let mut out = vec![0u8; PITCH * H as usize];
+    for y in 0..th {
+        let src = &rgba[y * tw * 4..(y + 1) * tw * 4];
+        let dst = &mut out[(y0 + y) * PITCH + x0 * 4..(y0 + y) * PITCH + (x0 + tw) * 4];
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+        }
+    }
+    Ok(out)
 }
 
 /* ---------------- trailer: DASH para MP4 ---------------- */
@@ -350,14 +421,15 @@ fn play_trailer(
     }
     // Toca em laço até outro pedido.
     loop {
-        if decode_once(&path, generation, shared, rx, next)? {
+        if decode_once(&path, generation, shared, rx, next, false)? {
             return Ok(());
         }
     }
 }
 
 /// Toca o arquivo uma vez. Devolve `true` se foi interrompido por outro pedido.
-fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receiver<Cmd>, next: &mut Option<Cmd>) -> Result<bool, String> {
+/// Com `sound`, o som do arquivo sai no alto-falante junto.
+fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receiver<Cmd>, next: &mut Option<Cmd>, sound: bool) -> Result<bool, String> {
     let mf = |e: windows::core::Error| format!("vídeo: {e}");
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
@@ -369,18 +441,46 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
         let first_video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).map_err(mf)?;
         reader.SetStreamSelection(first_video, true).map_err(mf)?;
+        // O tamanho e o giro gravados: o quadro entra inteiro, sem esticar.
+        let native = reader.GetNativeMediaType(first_video, 0).map_err(mf)?;
+        let native_size = native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(((W as u64) << 32) | H as u64);
+        let (nw, nh) = ((native_size >> 32) as usize, (native_size & 0xffff_ffff) as usize);
+        // O MF conta o giro no sentido anti-horário; para mostrar, gira-se no horário.
+        let turn = (360 - native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) % 360) % 360;
+        let (dw, dh) = if turn % 180 == 90 { (nh, nw) } else { (nw, nh) };
+        let rect = fit(dw, dh);
         let wanted = MFCreateMediaType().map_err(mf)?;
         wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf)?;
         wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(mf)?;
-        wanted.SetUINT64(&MF_MT_FRAME_SIZE, ((W as u64) << 32) | H as u64).map_err(mf)?;
+        // Sem giro, o processador do Windows já reduz com filtro bom; com giro, vem no
+        // tamanho gravado e a cópia gira e reduz.
+        let ask = if turn == 0 { (rect.2, rect.3) } else { (nw, nh) };
+        wanted.SetUINT64(&MF_MT_FRAME_SIZE, ((ask.0 as u64) << 32) | ask.1 as u64).map_err(mf)?;
         reader.SetCurrentMediaType(first_video, None, &wanted).map_err(mf)?;
         let actual = reader.GetCurrentMediaType(first_video).map_err(mf)?;
-        let size = actual.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(((W as u64) << 32) | H as u64);
+        let size = actual.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(((ask.0 as u64) << 32) | ask.1 as u64);
         let (fw, fh) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
         let default_stride = actual.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(fw as i32 * 4);
-        let started = Instant::now();
+        let place = Place { x0: rect.0, y0: rect.1, w: rect.2, h: rect.3, turn };
+        let _audio = if sound { Some(crate::midia_som::Som::abrir(path, shared.paused.clone())) } else { None };
+        let mut started = Instant::now();
         let mut first_ts: Option<i64> = None;
         loop {
+            // Parado: o relógio do vídeo para junto (o som para sozinho).
+            if shared.paused.load(Ordering::Acquire) {
+                let parou = Instant::now();
+                while shared.paused.load(Ordering::Acquire) {
+                    match rx.recv_timeout(Duration::from_millis(40)) {
+                        Ok(cmd) => {
+                            *next = Some(cmd);
+                            return Ok(true);
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(true),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                started += parou.elapsed();
+            }
             let mut flags = 0u32;
             let mut ts = 0i64;
             let mut sample: Option<IMFSample> = None;
@@ -415,7 +515,7 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
                 let mut scan0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 two_d.Lock2D(&mut scan0, &mut pitch).map_err(mf)?;
-                copy_frame(scan0, pitch as isize, fw, fh, &mut out);
+                copy_frame(scan0, pitch as isize, fw, fh, &mut out, place);
                 let _ = two_d.Unlock2D();
             } else {
                 let mut ptr = std::ptr::null_mut();
@@ -424,7 +524,7 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
                 let stride = default_stride as isize;
                 let start = if stride < 0 { ptr.offset((-stride) * (fh as isize - 1)) } else { ptr };
                 if len as usize >= fw * fh * 4 {
-                    copy_frame(start, stride, fw, fh, &mut out);
+                    copy_frame(start, stride, fw, fh, &mut out, place);
                 }
                 let _ = buffer.Unlock();
             }
@@ -433,25 +533,45 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
     }
 }
 
-/// Copia um quadro BGRX para a saída de W×H. No tamanho certo, linha a linha; noutro,
-/// pelo vizinho mais próximo (o processador de vídeo costuma entregar o tamanho pedido).
-unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: &mut [u8]) {
-    if scan0.is_null() || fw == 0 || fh == 0 {
+/// Onde o quadro entra na textura, e quanto ele gira (graus, horário).
+#[derive(Clone, Copy)]
+struct Place {
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    turn: u32,
+}
+
+/// Copia um quadro BGRX para o retângulo da saída de W×H (o resto fica preto). No
+/// tamanho certo e sem giro, linha a linha; senão, pelo vizinho mais próximo.
+unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: &mut [u8], at: Place) {
+    if scan0.is_null() || fw == 0 || fh == 0 || at.w == 0 || at.h == 0 {
         return;
     }
-    if fw == W as usize && fh == H as usize {
+    let opaque = |px: &mut [u8]| px[3] = 255;
+    if at.turn == 0 && fw == at.w && fh == at.h {
         for y in 0..fh {
             let src = scan0.offset(pitch * y as isize);
-            std::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(y * PITCH), PITCH);
+            let row = &mut out[(at.y0 + y) * PITCH + at.x0 * 4..(at.y0 + y) * PITCH + (at.x0 + fw) * 4];
+            std::ptr::copy_nonoverlapping(src, row.as_mut_ptr(), fw * 4);
+            row.chunks_exact_mut(4).for_each(opaque);
         }
         return;
     }
-    for y in 0..H as usize {
-        let sy = y * fh / H as usize;
-        let row = scan0.offset(pitch * sy as isize);
-        for x in 0..W as usize {
-            let sx = x * fw / W as usize;
-            std::ptr::copy_nonoverlapping(row.add(sx * 4), out.as_mut_ptr().add(y * PITCH + x * 4), 4);
+    for y in 0..at.h {
+        for x in 0..at.w {
+            // (u, v) no quadro mostrado → (sx, sy) no quadro gravado.
+            let (sx, sy) = match at.turn {
+                90 => (y * fw / at.h, fh - 1 - (x * fh / at.w).min(fh - 1)),
+                180 => (fw - 1 - (x * fw / at.w).min(fw - 1), fh - 1 - (y * fh / at.h).min(fh - 1)),
+                270 => (fw - 1 - (y * fw / at.h).min(fw - 1), x * fh / at.w),
+                _ => (x * fw / at.w, y * fh / at.h),
+            };
+            let (sx, sy) = (sx.min(fw - 1), sy.min(fh - 1));
+            let dst = (at.y0 + y) * PITCH + (at.x0 + x) * 4;
+            std::ptr::copy_nonoverlapping(scan0.offset(pitch * sy as isize).add(sx * 4), out.as_mut_ptr().add(dst), 4);
+            out[dst + 3] = 255;
         }
     }
 }

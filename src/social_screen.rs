@@ -95,6 +95,62 @@ fn foto(list: &mut QuadList, x: f32, y: f32, d: f32, slot: i32, cor: Color, s: f
     }
 }
 
+/// A foto ou o vídeo aberto, na tela cheia, por cima de tudo.
+fn visor(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, v: &crate::xbox_social::Visor, width: f32, height: f32, s: f32) {
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let micro_bold = atlas.font(fonts.micro_bold);
+    let icons = atlas.font(fonts.system_icons);
+    list.rect(0.0, 0.0, width, height, alpha(glass::INK, 1.0), 0.0);
+    // O quadro de 16:9 inteiro (as barras pretas já vêm na textura).
+    let rodape = 96.0 * s;
+    let (mw, mh) = (width - 80.0 * s, height - rodape - 80.0 * s);
+    let (w, h) = if mw / mh > 16.0 / 9.0 { (mh * 16.0 / 9.0, mh) } else { (mw, mw * 9.0 / 16.0) };
+    let (x, y) = ((width - w) * 0.5, 40.0 * s + (mh - h) * 0.5);
+    let falhou = ui.social.whatsapp.midias_falharam.contains(&v.arte);
+    let mostrando = v.no_disco && ui.media_ready && (v.status == 2 || v.status == 4);
+    if mostrando {
+        list.media(x, y, w, h, 1.0, 0.5, 0.0);
+    }
+    let centro = |list: &mut QuadList, texto: &str| {
+        let tw = body.measure(texto);
+        list.text(body, (width - tw) * 0.5, y + (h - body.line_height) * 0.5, texto, glass::SOFT);
+    };
+    if falhou && !v.no_disco {
+        centro(list, "Não deu para baixar. O WhatsApp apaga do servidor a mídia antiga.");
+    } else if !v.no_disco {
+        centro(list, if v.video { "Baixando o vídeo..." } else { "Baixando a foto..." });
+    } else if v.status == 3 {
+        centro(list, "Não deu para abrir este arquivo.");
+    } else if !mostrando {
+        centro(list, "Carregando...");
+    }
+    // Parado ou no fim: o botão de play no meio.
+    if mostrando && v.video && (v.pausado || v.status == 4) {
+        let d = 96.0 * s;
+        glass::orb(list, (width - d) * 0.5, y + (h - d) * 0.5, d, glass::WHITE, s);
+        crate::settings_screen::symbol(list, icons, crate::system_icons::PLAY, (width - d) * 0.5 + d * 0.3, y + (h - d) * 0.5 + d * 0.3, d * 0.4, glass::TEXT);
+    }
+    // O rodapé: quem mandou, a legenda e os botões.
+    let ry = height - rodape;
+    let quem = if v.hora.is_empty() { v.autor.clone() } else if v.autor.is_empty() { v.hora.clone() } else { format!("{} · {}", v.autor, v.hora) };
+    list.text(micro_bold, 48.0 * s, ry + 8.0 * s, &quem, glass::TEXT);
+    if !v.legenda.is_empty() {
+        text(list, body, 48.0 * s, ry + 8.0 * s + micro_bold.line_height + 4.0 * s, &v.legenda, width * 0.55, glass::SOFT);
+    }
+    let dica = if !v.video || !v.no_disco {
+        "[B] Fechar".to_string()
+    } else if v.status == 4 {
+        "[A] Ver de novo   [B] Fechar".to_string()
+    } else if v.pausado {
+        "[A] Continuar   [B] Fechar".to_string()
+    } else {
+        "[A] Pausar   [B] Fechar".to_string()
+    };
+    let dw = micro.measure(&dica.replace("[A]", "AA").replace("[B]", "BB"));
+    list.prompt(micro, ui, width - 48.0 * s - dw, ry + 16.0 * s, &dica, glass::TEXT);
+}
+
 pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
     let f = frame(width, height);
     let s = f.s;
@@ -305,7 +361,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
     let dicas = match (t.aba, t.no_chat) {
-        (ABA_WHATSAPP, true) => "[A] Escrever   [Y] Ligar   [DPAD] Rolar   [B] Voltar à lista",
+        (ABA_WHATSAPP, true) => "[A] Escrever   [X] Abrir foto ou vídeo   [Y] Ligar   [DPAD] Rolar   [B] Voltar à lista",
         (0, true) | (ABA_DISCORD, true) => "[A] Escrever   [DPAD] Rolar   [B] Voltar à lista",
         (ABA_WHATSAPP, false) if !t.recusar_armado.is_empty() => "[X] Aperte de novo para desconectar este PC do WhatsApp   [B] Cancelar",
         (ABA_WHATSAPP, false) if d.estado == Estado::Desconectado => "[A] Conectar com QR code   [LB] [RB] Abas   [B] Voltar",
@@ -322,6 +378,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         _ => "[Y] Buscar gamertag   [A] Enviar pedido   [LB] [RB] Abas   [B] Voltar",
     };
     footer(list, atlas, fonts, ui, f, height, accent, dicas);
+    if let Some(v) = &t.visor {
+        visor(list, atlas, fonts, ui, v, width, height, s);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,7 +410,10 @@ fn cartao(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, p: &P
 fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, p: &Pessoa, px: f32, y0: f32, pw: f32, ph: f32, s: f32, accent: Color) {
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
+    let micro_bold = atlas.font(fonts.micro_bold);
+    let icons = atlas.font(fonts.system_icons);
     let t = &ui.social;
+    let servico_whatsapp = t.aba == crate::xbox_social::ABA_WHATSAPP;
     let (conversa_com, mensagens, carregando, enviando) = t.conversa();
     let topo = cabecalho(list, atlas, fonts, ui, p, px, y0, pw, s, accent, theme.green);
     list.rect(px + 32.0 * s, topo - 10.0 * s, pw - 64.0 * s, 1.0 * s, alpha(glass::WHITE, 0.10), 0.0);
@@ -394,9 +456,90 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     list.clipped(|list| {
         let mut y = baixo;
         let fim = mensagens.len().saturating_sub(t.rolagem.min(mensagens.len().saturating_sub(1)));
-        for m in mensagens[..fim].iter().rev() {
+        for (k, m) in mensagens[..fim].iter().rev().enumerate() {
             if y < topo {
                 break;
+            }
+            let no_pe = k == 0;
+            // Em grupo e canal, o nome de quem escreveu vai em cima do balão e,
+            // no WhatsApp, a foto da pessoa ao lado.
+            let em_grupo = p.xuid.starts_with("c:") || p.presenca.starts_with("Grupo");
+            let com_autor = !m.minha && !m.autor.is_empty() && em_grupo;
+            let avatar = 40.0 * s;
+            let recuo = if em_grupo && !m.minha && servico_whatsapp { avatar + 12.0 * s } else { 0.0 };
+            let arte = t.imagens.get(&m.imagem).copied().filter(|f| !m.imagem.is_empty() && *f >= 0);
+            if recuo > 0.0 {
+                // A foto da pessoa rente ao pé da mensagem; sem foto, a inicial.
+                let ax = px + 40.0 * s;
+                let ay = y - avatar - if arte.is_some() && !m.foto { micro.line_height + 6.0 * s } else { 0.0 };
+                match t.imagens.get(&m.foto_autor).copied().filter(|f| !m.foto_autor.is_empty() && *f >= 0) {
+                    Some(fatia) => list.icon(ax, ay, avatar, avatar, fatia as u32, avatar * 0.5),
+                    None => {
+                        glass::orb(list, ax, ay, avatar, mix_color(accent, glass::WHITE, 0.25), s);
+                        let inicial: String = m.autor.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                        if inicial.chars().next().is_some_and(|c| micro_bold.has(c)) {
+                            let iw = micro_bold.measure(&inicial);
+                            list.text(micro_bold, ax + (avatar - iw) * 0.5, ay + (avatar - micro_bold.line_height) * 0.5, &inicial, glass::TEXT);
+                        }
+                    }
+                }
+            }
+            // A foto ou o vídeo mandado: num balão, quadrado, com quem mandou em
+            // cima e a legenda embaixo. O vídeo sem miniatura ganha um quadro escuro.
+            if m.video || (m.foto && arte.is_some()) {
+                let lado = 220.0 * s;
+                let largura_texto = lado;
+                let n = if m.legenda.is_empty() { 0 } else { contar_linhas(body, &m.legenda, largura_texto) };
+                let w = lado + pad;
+                let h = pad * 0.5 + if com_autor { micro.line_height + 4.0 * s } else { 0.0 } + lado + n as f32 * lh + micro.line_height + pad * 0.8;
+                y -= h;
+                let x = if m.minha { px + pw - 40.0 * s - w } else { px + 40.0 * s + recuo };
+                if m.minha {
+                    list.glass(x, y, w, h, alpha(accent, 0.55), alpha(glass::WHITE, 0.30), 1.0 * s, 22.0 * s);
+                } else {
+                    list.glass(x, y, w, h, alpha(glass::WHITE, 0.08), alpha(glass::WHITE, 0.16), 1.0 * s, 22.0 * s);
+                }
+                let mut ly = y + pad * 0.5;
+                if com_autor {
+                    list.text(micro, x + pad, ly, &m.autor, mix_color(accent, glass::WHITE, 0.55));
+                    ly += micro.line_height + 4.0 * s;
+                }
+                let (ix, iy) = (x + pad * 0.5, ly);
+                match arte {
+                    Some(fatia) => list.icon(ix, iy, lado, lado, fatia as u32, 16.0 * s),
+                    None => list.rect(ix, iy, lado, lado, alpha(glass::INK, 0.85), 16.0 * s),
+                }
+                if m.video {
+                    let d = 64.0 * s;
+                    glass::orb(list, ix + (lado - d) * 0.5, iy + (lado - d) * 0.5, d, glass::WHITE, s);
+                    crate::settings_screen::symbol(list, icons, crate::system_icons::PLAY, ix + (lado - d) * 0.5 + d * 0.3, iy + (lado - d) * 0.5 + d * 0.3, d * 0.4, glass::TEXT);
+                }
+                // A mensagem no pé da conversa abre com X.
+                if no_pe && t.no_chat {
+                    list.prompt(micro, ui, ix + 10.0 * s, iy + lado - micro.line_height - 10.0 * s, "[X] Abrir", glass::TEXT);
+                }
+                ly += lado + 4.0 * s;
+                if !m.legenda.is_empty() {
+                    quebrar(body, &m.legenda, largura_texto, |l| {
+                        list.text(body, x + pad * 0.5 + 6.0 * s, ly, l, glass::TEXT);
+                        ly += lh;
+                    });
+                }
+                list.text(micro, x + w - pad - micro.measure(&m.hora), ly, &m.hora, glass::SOFT);
+                y -= 12.0 * s;
+                continue;
+            }
+            // A figurinha já baixada aparece desenhada, sem balão, como no celular.
+            if let Some(fatia) = arte {
+                let lado = 170.0 * s;
+                let h = lado + micro.line_height + 6.0 * s;
+                y -= h;
+                let x = if m.minha { px + pw - 40.0 * s - lado } else { px + 40.0 * s + recuo };
+                list.icon(x, y, lado, lado, fatia as u32, 18.0 * s);
+                let hx = if m.minha { x + lado - micro.measure(&m.hora) } else { x };
+                list.text(micro, hx, y + lado + 4.0 * s, &m.hora, glass::SOFT);
+                y -= 12.0 * s;
+                continue;
             }
             // Só emoji (sem desenho na fonte) não vira balão vazio.
             let texto = if m.texto.chars().any(|c| !c.is_whitespace() && body.has(c)) { m.texto.as_str() } else { "(emoji ou figurinha)" };
@@ -404,12 +547,10 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             let mut largura: f32 = 0.0;
             quebrar(body, texto, max_bolha - pad * 2.0, |l| largura = largura.max(body.measure(l)));
             let w = (largura + pad * 2.0).max(micro.measure(&m.hora) + pad * 2.0).max(90.0 * s);
-            // Em grupo e canal, o nome de quem escreveu vai em cima do balão.
-            let com_autor = !m.minha && !m.autor.is_empty() && (p.xuid.starts_with("c:") || p.presenca.starts_with("Grupo"));
             let w = if com_autor { w.max(micro.measure(&m.autor) + pad * 2.0) } else { w };
             let h = n as f32 * lh + pad * 1.4 + micro.line_height + if com_autor { micro.line_height } else { 0.0 };
             y -= h;
-            let x = if m.minha { px + pw - 40.0 * s - w } else { px + 40.0 * s };
+            let x = if m.minha { px + pw - 40.0 * s - w } else { px + 40.0 * s + recuo };
             if m.minha {
                 list.glass(x, y, w, h, alpha(accent, 0.55), alpha(glass::WHITE, 0.30), 1.0 * s, 22.0 * s);
             } else {

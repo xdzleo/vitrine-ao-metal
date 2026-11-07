@@ -45,6 +45,19 @@ pub struct Mensagem {
     pub hora: String,
     /// Quem escreveu, nos grupos e canais do Discord. Vazio numa conversa a dois.
     pub autor: String,
+    /// A chave de uma imagem no cache de ícones (a figurinha ou a foto do WhatsApp), ou vazio.
+    pub imagem: String,
+    /// A imagem é uma foto mandada (vai num balão, com a legenda), não figurinha.
+    pub foto: bool,
+    /// A legenda da foto, sem o "[Foto]".
+    pub legenda: String,
+    /// A chave da foto de perfil de quem escreveu (grupos), ou vazio.
+    pub foto_autor: String,
+    /// Vídeo mandado: `imagem` é a miniatura e `arquivo` o vídeo.
+    pub video: bool,
+    /// Onde o original (foto ou vídeo) fica no disco depois de baixado; vazio
+    /// para o que não abre.
+    pub arquivo: String,
 }
 
 /// Um convite para jogo ou para party que chegou.
@@ -550,6 +563,7 @@ fn ler_conversa(comum: &Comum, canal: &mut Canal, cache: &mut HashMap<String, Ve
             minha: m["mine"].as_bool().unwrap_or(false),
             hora: m["timestamp"].as_str().map(hora_local).unwrap_or_default(),
             autor: String::new(),
+            ..Default::default()
         }).collect()
     });
     if let Some(m) = &mensagens {
@@ -684,8 +698,33 @@ pub const ABA_DISCORD: usize = 3;
 pub const ABA_WHATSAPP: usize = 4;
 
 /// O que a tela de amigos guarda entre um quadro e outro.
+/// A foto ou o vídeo da conversa aberto na tela cheia.
+#[derive(Clone, Debug, Default)]
+pub struct Visor {
+    /// A conversa e a chave da arte: com elas o WhatsApp acha o que baixar.
+    pub conversa: String,
+    pub arte: String,
+    /// Onde o original fica no disco.
+    pub arquivo: String,
+    pub video: bool,
+    pub legenda: String,
+    pub autor: String,
+    pub hora: String,
+    /// O download já foi pedido.
+    pub pedido: bool,
+    /// O arquivo está no disco.
+    pub no_disco: bool,
+    /// O estado do tocador (`midia::Status`) e se está pausado.
+    pub status: u8,
+    pub pausado: bool,
+    /// A pessoa apertou A: pausar, continuar ou ver de novo.
+    pub alternar: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Tela {
+    /// A foto ou o vídeo aberto por cima de tudo.
+    pub visor: Option<Visor>,
     pub aba: usize,
     pub sel: usize,
     /// O foco está no painel da conversa (à direita) e não na lista.
@@ -693,6 +732,8 @@ pub struct Tela {
     pub retrato: Retrato,
     /// A fatia da foto de cada linha da aba aberta no vetor de ícones, ou -1.
     pub fotos: Vec<i32>,
+    /// A fatia de cada imagem da conversa aberta (figurinhas), pela chave.
+    pub imagens: HashMap<String, i32>,
     pub rascunho: String,
     pub busca_texto: String,
     /// Quantas mensagens acima da última a conversa rolou.

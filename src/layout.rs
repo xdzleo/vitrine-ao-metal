@@ -976,12 +976,22 @@ pub struct UiState {
     pub download_via_debrid: bool,
     /// Os monitores ligados, para a seção Tela das Configurações.
     pub monitors: Vec<crate::monitors::Monitor>,
+    /// Inclui telas conectadas por cabo, mas desativadas no Windows.
+    pub monitor_choices: Vec<crate::monitors::Monitor>,
     /// A tela do console escolhida (caminho do monitor); vazia, a principal.
     pub monitor_id: String,
     /// Jogos sempre na tela do console.
     pub games_follow: bool,
     /// Jogos sempre em tela cheia, ocupando a tela inteira (`tela_cheia`).
     pub fullscreen_always: bool,
+    pub games_background: bool,
+    /// Overlay da Steam desligado (`steam_overlay`).
+    pub steam_overlay_off: bool,
+    /// Conquistas de repack e do Xbox também na Steam (`ponte_steam`).
+    pub steam_bridge: bool,
+    /// Os teclados, mouses e controles ligados, e a tela de cada um (`aparelhos`).
+    pub aparelhos: Vec<crate::aparelhos::Aparelho>,
+    pub aparelho_escolhas: crate::aparelhos::Escolhas,
     /// Colunas da grade no quadro atual. O movimento precisa delas para o
     /// anel de foco andar em linha e coluna; quem preenche é o laço.
     pub grid_columns: usize,
@@ -1099,9 +1109,15 @@ impl Default for UiState {
             download_sheet: false,
             download_via_debrid: false,
             monitors: Vec::new(),
+            monitor_choices: Vec::new(),
             monitor_id: String::new(),
             games_follow: true,
             fullscreen_always: true,
+            games_background: false,
+            steam_overlay_off: false,
+            steam_bridge: false,
+            aparelhos: Vec::new(),
+            aparelho_escolhas: Default::default(),
             grid_columns: 1,
             catalogue_sources: 0,
         }
@@ -1187,6 +1203,8 @@ pub fn build<'a>(
     /* A CHAMADA DO WHATSAPP E A MENSAGEM NOVA, por cima de qualquer tela: quem liga
      * não espera a pessoa abrir a aba de amigos. */
     crate::social_screen::por_cima(&mut list, theme, atlas, fonts, ui, width, height);
+    // O download do perfil, com a porcentagem, em qualquer tela.
+    crate::perfil_screen::aviso_download(&mut list, theme, atlas, fonts, ui, width, height);
 
     if typing {
         if let Some(board) = ui.keyboard.as_ref() {
@@ -2629,7 +2647,7 @@ impl SettingsSection {
             SettingsSection::Downloads => "Downloads",
             SettingsSection::Som => "Som e movimento",
             SettingsSection::Notificacoes => "Notificações",
-            SettingsSection::Controle => "Controle",
+            SettingsSection::Controle => "Controle e aparelhos",
             SettingsSection::Aplicativos => "Aplicativos",
             SettingsSection::Xbox => "Xbox",
             SettingsSection::Sistema => "Sistema",
@@ -2647,7 +2665,7 @@ impl SettingsSection {
             SettingsSection::Downloads => "Onde os arquivos sao gravados",
             SettingsSection::Som => "O clique e o movimento da navegacao",
             SettingsSection::Notificacoes => "O estilo da conquista desbloqueada",
-            SettingsSection::Controle => "Símbolos dos botões na interface",
+            SettingsSection::Controle => "Botões, e cada aparelho na sua tela",
             SettingsSection::Aplicativos => "Use launchers com o controle",
             SettingsSection::Xbox => "Conta e validade da sessão",
             SettingsSection::Sistema => "Diagnóstico e recuperação do painel",
@@ -2669,8 +2687,8 @@ impl SettingsSection {
             SettingsSection::Som => 3,
             // Um estilo por linha, e o teste.
             SettingsSection::Notificacoes => crate::toast_estilos::Estilo::TODOS.len() + 1,
-            SettingsSection::Controle => 3,
-            SettingsSection::Aplicativos => 2,
+            SettingsSection::Controle => 4,
+            SettingsSection::Aplicativos => 4,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
             SettingsSection::Sistema => 3,

@@ -12,6 +12,8 @@ use crate::{
     library_screen::{footer, frame, top_bar, FOOT_GAP, FOOT_H},
     motion::{self, mix_color},
     perfil::{Conquista, Jogo, Perfil},
+    settings_screen::symbol,
+    system_icons as icon,
     text::Atlas,
     theme::{alpha, Color, Theme},
 };
@@ -38,6 +40,69 @@ pub struct Tela {
     pub voltar: Option<(Screen, crate::console_model::Page)>,
     /// Jogos cuja lista já foi pedida nesta sessão (os que vieram sem ela).
     pub pedidos: HashSet<u64>,
+    /// Quando o último download terminou bem: o aviso "Perfil baixado" fica alguns segundos.
+    pub concluido: Option<std::time::Instant>,
+    /// O aviso de download está valendo: só quando a pessoa abriu o perfil ainda não baixado.
+    pub aviso: bool,
+}
+
+/// Quanto tempo o aviso de download concluído fica na tela.
+pub const AVISO_CONCLUIDO: f32 = 4.5;
+
+/// O DOWNLOAD DO PERFIL EM QUALQUER TELA: a primeira vez leva minutos (mais de mil
+/// jogos), e quem sai do painel no meio não tinha como saber que ainda baixava. Um
+/// cartão no canto de cima, abaixo da pílula do perfil, com a porcentagem e a barra;
+/// ao terminar, "Perfil baixado" por alguns segundos, e some. SÓ QUANDO A PESSOA PEDIU:
+/// abrir o perfil ainda não baixado liga `aviso`; as atualizações em segundo plano
+/// (perfil já baixado) não mostram nada.
+pub fn aviso_download(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
+    let t = &ui.perfil;
+    if !t.aviso {
+        return;
+    }
+    let (titulo, sub, pct, a) = if let Some(pct) = t.pct {
+        let sub = if t.etapa.is_empty() { "Os jogos e conquistas aparecem no perfil ao terminar.".to_string() } else { t.etapa.clone() };
+        (format!("Baixando o seu perfil  ·  {pct}%"), sub, Some(pct), 1.0)
+    } else if let Some(fim) = t.concluido {
+        let e = fim.elapsed().as_secs_f32();
+        if e >= AVISO_CONCLUIDO {
+            return;
+        }
+        let n = t.dados.as_ref().map_or(0, |p| p.jogos.len() + p.retro.len());
+        let sub = if n > 0 { format!("{n} jogos com conquistas. Abra pela foto no topo.") } else { "Abra pela foto no topo.".to_string() };
+        ("Perfil baixado".to_string(), sub, Some(100), ((AVISO_CONCLUIDO - e) / 0.5).min(1.0))
+    } else {
+        return;
+    };
+    let f = frame(width, height);
+    let s = f.s;
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let icons = atlas.font(fonts.system_icons);
+    let accent = theme.green;
+    let (w, h) = (560.0 * s, 118.0 * s);
+    // No painel, o alto é do nome e das abas: o cartão fica embaixo, acima do rodapé.
+    let y = if ui.screen == Screen::Perfil { height - FOOT_GAP * s - FOOT_H * s - 20.0 * s - h } else { 118.0 * s };
+    let x = f.x + f.w - w;
+    let m = list.mark();
+    list.glass(x, y, w, h, alpha(glass::INK, 0.96), alpha(accent, 0.6), 1.4 * s, 26.0 * s);
+    let d = 52.0 * s;
+    let (ox, oy) = (x + 22.0 * s, y + 22.0 * s);
+    list.rect(ox, oy, d, d, alpha(accent, 0.9), d * 0.5);
+    let glifo = if t.pct.is_some() { icon::DOWNLOAD } else { icon::CHECK };
+    symbol(list, icons, glifo, ox + d * 0.24, oy + d * 0.24, d * 0.52, glass::TEXT);
+    let tx = ox + d + 18.0 * s;
+    let max = x + w - 24.0 * s - tx;
+    text(list, body, tx, y + 18.0 * s, &titulo, max, glass::TEXT);
+    text(list, micro, tx, y + 18.0 * s + body.line_height + 2.0 * s, &sub, max, glass::SOFT);
+    if let Some(pct) = pct {
+        let by = y + h - 22.0 * s;
+        list.rect(tx, by, max, 8.0 * s, alpha(glass::WHITE, 0.12), 4.0 * s);
+        list.rect(tx, by, max * pct.min(100) as f32 / 100.0, 8.0 * s, accent, 4.0 * s);
+    }
+    if a < 1.0 {
+        list.shift_fade(m, 0.0, (1.0 - a) * -10.0 * s, a);
+    }
 }
 
 /// O que a navegação pede para o laço fazer.
@@ -286,7 +351,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     // O download em andamento: a barra e a etapa, logo abaixo.
     let mut y0 = ty + d + 34.0 * s;
-    if let Some(pct) = t.pct {
+    if t.pct.is_some() && t.aviso {
+        // O cartão do aviso já mostra a barra e a etapa.
+    } else if let Some(pct) = t.pct {
         let bw = f.w;
         list.rect(f.x, y0, bw, 8.0 * s, alpha(glass::WHITE, 0.10), 4.0 * s);
         list.rect(f.x, y0, bw * pct as f32 / 100.0, 8.0 * s, accent, 4.0 * s);

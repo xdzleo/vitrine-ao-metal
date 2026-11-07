@@ -69,6 +69,8 @@ pub struct Retrato {
     pub enviando: bool,
     pub aviso: String,
     pub fotos: u64,
+    /// As mídias (pela chave da arte) que não deu para baixar.
+    pub midias_falharam: std::collections::HashSet<String>,
 }
 
 pub enum Comando {
@@ -469,6 +471,7 @@ impl Mundo {
             minha: s(&m["author"]["id"]) == self.eu_id,
             hora: crate::xbox_social::hora_local(&s(&m["timestamp"])),
             autor: nome_de(&m["author"]),
+            ..Default::default()
         }
     }
 

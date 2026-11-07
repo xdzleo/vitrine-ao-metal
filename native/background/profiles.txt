@@ -1,0 +1,13 @@
+# Initial opt-in profiles. Compatibility still needs validation in each game.
+# Unlisted executables never receive the DLL. Anti-cheat markers override this list.
+ShippingPC-BmGame.exe
+BatmanAC.exe
+BatmanAK.exe
+BatmanOrigins.exe
+Cuphead.exe
+hollow_knight.exe
+Hollow Knight.exe
+Celeste.exe
+Stardew Valley.exe
+UNDERTALE.exe
+retroarch.exe

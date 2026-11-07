@@ -48,6 +48,40 @@ pub enum Action {
     /// Liga ou desliga o EasyFPS (página de desempenho).
     EasyFps,
 }
+/// As opções do menu rápido, na ordem da tela. EasyFPS e Social sobem para
+/// logo depois do som: com sete linhas à vista, no fim da lista eles ficavam
+/// escondidos atrás da rolagem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickItem {
+    Resume,
+    Home,
+    Volume,
+    Mute,
+    EasyFps,
+    Social,
+    Settings,
+    CloseGame,
+    Power,
+    Screenshot,
+    Record,
+}
+pub const QUICK_ITEMS: [QuickItem; 11] = [
+    QuickItem::Resume,
+    QuickItem::Home,
+    QuickItem::Volume,
+    QuickItem::Mute,
+    QuickItem::EasyFps,
+    QuickItem::Social,
+    QuickItem::Settings,
+    QuickItem::CloseGame,
+    QuickItem::Power,
+    QuickItem::Screenshot,
+    QuickItem::Record,
+];
+/// A posição de uma opção no menu rápido.
+pub fn quick_index(item: QuickItem) -> usize {
+    QUICK_ITEMS.iter().position(|i| *i == item).unwrap_or(0)
+}
 #[derive(Default, Clone, Copy)]
 pub struct Input {
     pub up: u32,
@@ -139,31 +173,32 @@ impl State {
             }
             Page::Quick => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
-                    .min(10)
+                    .min(QUICK_ITEMS.len() - 1)
                     .saturating_sub(input.up as usize);
-                if self.selected == 2 {
+                let item = QUICK_ITEMS[self.selected];
+                if item == QuickItem::Volume {
                     let delta = (input.right.min(20) as i32 - input.left.min(20) as i32) * 5;
                     if delta != 0 {
                         return Volume(delta.clamp(-100, 100) as i8);
                     }
                 }
                 if input.accept {
-                    match self.selected {
-                        0 => return if playing { Resume } else { None },
-                        1 => self.open(Page::Home),
-                        2 | 3 => return Mute,
-                        4 => return Settings,
-                        5 => {
+                    match item {
+                        QuickItem::Resume => return if playing { Resume } else { None },
+                        QuickItem::Home => self.open(Page::Home),
+                        QuickItem::Volume | QuickItem::Mute => return Mute,
+                        QuickItem::Settings => return Settings,
+                        QuickItem::CloseGame => {
                             if playing {
                                 self.open(Page::Confirm(PowerAction::CloseGame));
                             }
                         }
-                        6 => self.open(Page::Power),
-                        7 if playing=>return Screenshot,
-                        8 if playing=>return Record,
-                        9=>self.open(Page::Performance),
-                        10=>return Friends,
-                        _=>{},
+                        QuickItem::Power => self.open(Page::Power),
+                        QuickItem::Screenshot if playing => return Screenshot,
+                        QuickItem::Record if playing => return Record,
+                        QuickItem::EasyFps => self.open(Page::Performance),
+                        QuickItem::Social => return Friends,
+                        _ => {}
                     }
                 }
             }
@@ -229,17 +264,25 @@ mod tests {
     }
     #[test]
     fn capture_and_metrics_require_an_explicit_selection(){
-        let mut s=State::default();s.open(Page::Quick);s.selected=7;
+        let mut s=State::default();s.open(Page::Quick);s.selected=quick_index(QuickItem::Screenshot);
         let accept=Input{accept:true,..Default::default()};
         assert_eq!(s.step(accept,0,false),Action::None);
         assert_eq!(s.step(accept,0,true),Action::Screenshot);
-        s.selected=8;assert_eq!(s.step(accept,0,true),Action::Record);
-        s.step(Input{down:100,..Default::default()},0,true);assert_eq!(s.selected,10);
-        assert_eq!(s.step(accept,0,true),Action::Friends,"o último item do guia abre os amigos");
-        s.selected=9;
+        s.selected=quick_index(QuickItem::Record);assert_eq!(s.step(accept,0,true),Action::Record);
+        s.step(Input{down:100,..Default::default()},0,true);assert_eq!(s.selected,QUICK_ITEMS.len()-1);
+        s.selected=quick_index(QuickItem::Social);
+        assert_eq!(s.step(accept,0,true),Action::Friends,"Social no guia abre os amigos");
+        s.selected=quick_index(QuickItem::EasyFps);
         assert_eq!(s.step(accept,0,true),Action::None);assert_eq!(s.page,Page::Performance);
         assert_eq!(s.step(accept,0,true),Action::EasyFps,"A na página de desempenho liga o EasyFPS");
         s.step(Input{back:true,..Default::default()},0,true);assert_eq!(s.page,Page::Quick);
+    }
+    #[test]
+    fn easyfps_e_social_aparecem_sem_rolar_o_menu_rapido() {
+        // Sete linhas ficam à vista; os dois têm de estar entre elas.
+        assert!(quick_index(QuickItem::EasyFps) < 7);
+        assert!(quick_index(QuickItem::Social) < 7);
+        assert_eq!(quick_index(QuickItem::Volume), 2, "a configuração de som abre o guia no volume");
     }
     #[test]
     fn power_needs_separate_explicit_confirmation_and_dispatches_once() {

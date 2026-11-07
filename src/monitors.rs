@@ -319,6 +319,14 @@ pub unsafe fn is_shell(hwnd: HWND) -> bool {
     )
 }
 
+/// O monitor do cursor, quando não é o do console: alguém usando a outra tela com o mouse.
+pub unsafe fn cursor_elsewhere(dashboard: HWND) -> Option<HMONITOR> {
+    let mut cursor = POINT::default();
+    GetCursorPos(&mut cursor).ok()?;
+    let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    (monitor != of_window(dashboard)).then_some(monitor)
+}
+
 /// A janela em primeiro plano está na tela do console?
 ///
 /// A área de trabalho cobre TODAS as telas, então para ela vale a tela sob o

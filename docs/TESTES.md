@@ -9,6 +9,13 @@ roubar foco nem capturar o controle físico do usuário durante trabalho automá
   em 3840×2160. Confere que nenhuma janela ficou visível ou tomou o foco.
 - `python scripts/idle-smoke.py`: repouso e pulsos do renderer para o supervisor,
   com perfis isolados e sem janela visível.
+- `python scripts/game-background-smoke.py --target-dir C:/Users/admin/.vt2`:
+  DLL e auxiliar reais de 32 e 64 bits em executáveis Win32 sintéticos ocultos.
+  Confere identidade, recusa de anti-cheat e de executável sem perfil, ativação,
+  mensagens de foco, XInput carregado depois, desativação, lease e saída do dono.
+  Precisa de duas telas; `--simulate-second-monitor` permite substituir apenas a
+  consulta de monitor dentro do executável de teste quando só há uma. O relatório
+  distingue `physical` de `simulated`. Não instala monitor virtual nem toca em jogos.
 - O teste do instalador usa identidade separada, instalação silenciosa e render
   oculto do aplicativo instalado. Não inicia a interface Recovery na área de trabalho.
 

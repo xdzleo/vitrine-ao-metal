@@ -61,6 +61,12 @@ def main():
     for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'torrent_host.exe', 'vitrine_sensor.exe', 'vitrine_toast.exe', 'dstorage.dll', 'dstoragecore.dll']:
         add(RELEASE/name, name)
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
+    # Compatibilidade sem foco: cada arquitetura leva somente a DLL e seu auxiliar.
+    for arch in ['x64', 'x86']:
+        for name in ['vitrine_background.dll', 'vitrine_background_host.exe']:
+            add(RELEASE/'media/background'/arch/name, 'media/background/'+arch+'/'+name)
+    for name in ['LICENSE.txt', 'provenance.json']:
+        add(ROOT/'vendor/minhook'/name, 'licenses/minhook/'+name)
     # EasyFPS: o PawnIO e o modulo AMDFamily17 vao embutidos no vitrine_sensor.exe.
     for name in ['NOTICES.md','PawnIO.Modules-COPYING.txt']:
         add(ROOT/'assets/easyfps'/name,'licenses/easyfps/'+name)
@@ -138,6 +144,7 @@ def main():
     add(ROOT/'docs/CLASSICS-ART.md', 'docs/CLASSICS-ART.md')
     add(ROOT/'docs/ASSISTENTE.md', 'docs/ASSISTENTE.md')
     add(ROOT/'docs/TESTES.md', 'docs/TESTES.md')
+    add(ROOT/'docs/DUAS-TELAS.md', 'docs/DUAS-TELAS.md')
     add(ROOT/'docs/DOWNLOADS-CLASSICOS.md', 'docs/DOWNLOADS-CLASSICOS.md')
     add(ROOT/'docs/PENDENCIAS-CONSOLE.md', 'docs/PENDENCIAS-CONSOLE.md')
     add(ROOT/'docs/HYPER-CONSOLE.md', 'docs/HYPER-CONSOLE.md')

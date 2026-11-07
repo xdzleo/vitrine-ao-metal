@@ -59,6 +59,7 @@ impl Service {
             let mut meter=Meter::default();
             let mut guarda=crate::tela_cheia::Guarda::default();
             let mut marcados=std::collections::HashSet::<PathBuf>::new();
+            let mut sem_foco = crate::jogo_sem_foco::Sessao::default();
             loop {
                 let command = if active.is_some() {
                     let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.waiting.elapsed()).min(Duration::from_millis(500)));
@@ -102,6 +103,7 @@ impl Service {
                             finish(&mut store,s,&events);
                         }
                         if active.take().is_some() { let _ = events.send(Event::Ended); }
+                        sem_foco = crate::jogo_sem_foco::Sessao::default();
                         waiting_second=None;last_launcher=None;
                         let _=events.send(Event::Preparing(game.name.clone(),launch_deadline(game.steam_id).as_secs() as u8));
                         /* REPACK COM GOLDBERG SEM LISTA DE CONQUISTAS: escrever a lista
@@ -123,6 +125,9 @@ impl Service {
                             }
                         }
                         guarda=crate::tela_cheia::Guarda::default();
+                        /* OVERLAY DA STEAM DESLIGADO: conferido antes de abrir; se alguém
+                         * o religou, a Steam é fechada e o `steam://` a abre já sem ele. */
+                        if let Err(e)=crate::steam_overlay::antes_do_jogo(&game.target){let _=events.send(Event::Notice(e));}
                         match Session::launch(game) {
                             Ok(s) => { active = Some(s); }
                             Err(error) => { let _ = events.send(Event::Error(error)); }
@@ -132,6 +137,14 @@ impl Service {
                 }
                 if let Some(s) = active.as_mut() {
                     s.refresh();
+                    if sem_foco.necessaria() {
+                        if let Some(target) = s.window() {
+                            let paths: Vec<_> = s.processes.iter().filter_map(|p| p.path().map(Path::to_path_buf)).collect();
+                            if let Some(message) = sem_foco.atualizar(&target, s.root.as_deref(), &s.game.target, &paths) {
+                                let _ = events.send(Event::Notice(message));
+                            }
+                        } else { sem_foco.suspender(); }
+                    }
                     for p in &mut s.processes {
                         if p.exit_watch.is_none() && p.alive() {p.exit_watch=crate::process_exit::Watch::new(p.handle,exit_tx.clone());}
                     }
@@ -213,7 +226,9 @@ impl Service {
                         checkpoint=Instant::now();
                     }
                 }
+                if active.is_none() { sem_foco = crate::jogo_sem_foco::Sessao::default(); }
             }
+            drop(sem_foco);
             if let (Some(store),Some(s))=(store.as_mut(),active.as_ref()){
                 if s.started{let _=store.elapsed(s.identities(),now(),s.counted.elapsed().as_secs());}
             }

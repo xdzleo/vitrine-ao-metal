@@ -22,6 +22,7 @@
 
 mod shell_link;
 mod wake;
+mod midia_som;
 mod console_model;
 mod console_layout;
 mod system_audio;
@@ -72,6 +73,12 @@ mod emu_baixar;
 mod camada;
 mod tela_cheia;
 mod perfil;
+mod aparelhos;
+mod jogo_sem_foco;
+mod steam_overlay;
+mod ponte_steam;
+mod monitor_activation;
+mod interception;
 mod perfil_screen;
 mod toast_estilos;
 mod discord;
@@ -201,6 +208,7 @@ fn apply_primary(id: &str, ui: &mut layout::UiState) {
         }
     }
     ui.monitors = monitors::list();
+    ui.monitor_choices = monitor_activation::available(&ui.monitors);
 }
 
 /// Uma janela que apareceu por cima na tela do console e deve ser mostrada no
@@ -240,6 +248,12 @@ unsafe fn presentable_popup(window: HWND, game: Option<&bridge_model::Target>, i
     (!covers).then_some(target)
 }
 
+/// Os controles mandados para outra tela deixam de comandar a Vitrine. Chamado ao abrir,
+/// ao trocar a escolha e quando os monitores ou os aparelhos mudam.
+fn aplicar_aparelhos(ui: &layout::UiState) {
+    input::bloquear_controles(&ui.aparelho_escolhas.controles_fora(&ui.aparelhos, &ui.monitors, &ui.monitor_id));
+}
+
 /// Grava as preferências com o estado atual da interface.
 fn save_prefs(ui: &layout::UiState) {
     settings::save(&settings::Settings {
@@ -249,14 +263,33 @@ fn save_prefs(ui: &layout::UiState) {
         monitor: ui.monitor_id.clone(),
         games_follow: ui.games_follow,
         fullscreen_always: ui.fullscreen_always,
+        games_background: ui.games_background,
+        steam_overlay_off: ui.steam_overlay_off,
+        steam_bridge: ui.steam_bridge,
+        aparelhos: ui.aparelho_escolhas.clone(),
         animations_always: ui.animations_always,
         easyfps: ui.easyfps_on,
         notificacao: ui.notificacao.chave().into(),
     });
 }
+/// Alguém está usando a outra tela: o foco do Windows está numa janela dela (a área de
+/// trabalho conta pela tela do cursor). Com um monitor só, nunca.
+unsafe fn outra_tela_em_uso(hwnd:HWND)->bool{
+    let foreground=console_guard::foreground_root();
+    !foreground.0.is_null()&&foreground!=hwnd&&!monitors::on_console_screen(foreground,hwnd)
+}
 unsafe fn focus_dashboard(hwnd:HWND) {
     DASHBOARD_REQUESTED.with(|v|v.set(true));
     if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
+    /* DUAS TELAS, DUAS PESSOAS. Com alguém usando a outra tela (o foco do Windows lá),
+     * a Vitrine não toma o foco: o teclado e o mouse dela continuam com ela. A Vitrine
+     * só sobe para a frente na própria tela, e o controle funciona sem o foco (a
+     * leitura dele é em segundo plano). */
+    if outra_tela_em_uso(hwnd){
+        if IsIconic(hwnd).as_bool(){let _=ShowWindow(hwnd,SW_SHOWNOACTIVATE);}
+        let _=SetWindowPos(hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        return;
+    }
     let previous=GetAncestor(GetForegroundWindow(),GA_ROOT);
     if SESSION_TEST.with(std::cell::Cell::get){eprintln!("dashboard focus: target={:?} previous={:?}",hwnd,previous);}
     if previous!=hwnd&&!previous.0.is_null(){FOCUS_RETURN.with(|v|v.set(Some((Instant::now()+std::time::Duration::from_millis(500),previous.0 as usize))));}
@@ -1233,6 +1266,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // Abrir direto nas configuracoes. Serve para quem so quer cadastrar uma
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
+    // `--settings-secao N [--settings-linha N]`: abre as Configurações nessa seção (para `--shot`).
+    let mut settings_secao: Option<(usize, usize)> = None;
     // `--perfil [--perfil-jogo N] [--perfil-sel N] [--perfil-aba N]`: abre o painel do perfil (para `--shot`).
     let mut open_perfil: Option<(Option<usize>, usize, usize)> = None;
     let mut open_home = false;
@@ -1353,6 +1388,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 });
             }
             "--settings" => open_settings = true,
+            "--settings-secao" => { open_settings = true; settings_secao.get_or_insert((0, 0)).0 = args.next().and_then(|v| v.parse().ok()).unwrap_or(0); }
+            "--settings-linha" => { settings_secao.get_or_insert((0, 0)).1 = args.next().and_then(|v| v.parse().ok()).unwrap_or(0); }
             "--perfil" => { open_perfil.get_or_insert((None, 0, 0)); }
             "--perfil-jogo" => { open_perfil.get_or_insert((None, 0, 0)).0 = args.next().and_then(|v| v.parse().ok()); }
             "--perfil-sel" => { open_perfil.get_or_insert((None, 0, 0)).1 = args.next().and_then(|v| v.parse().ok()).unwrap_or(0); }
@@ -1525,6 +1562,84 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 return Ok(());
             }
+            "--whatsapp-ligar" => {
+                /* TESTE DE CHAMADA DE VERDADE: liga para o contato (pelo nome) e, quando a
+                 * chamada fica em curso, toca a fala do WAV (16 kHz mono 16 bits) no lugar do
+                 * microfone; desliga alguns segundos depois. A Vitrine principal tem que estar
+                 * fechada: duas conexões com o mesmo aparelho derrubam uma à outra. */
+                let nome = args.next().unwrap_or_default().to_lowercase();
+                let wav = args.next().unwrap_or_default();
+                let bytes = match std::fs::read(&wav) { Ok(b) => b, Err(e) => { println!("{wav}: {e}"); return Ok(()); } };
+                let dados = bytes.windows(4).position(|w| w == b"data").map(|p| p + 8).unwrap_or(44);
+                let fala: Vec<i16> = bytes[dados..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                let segundos = fala.len() as f32 / 16_000.0;
+                println!("fala: {segundos:.1} s");
+                let zap = whatsapp::Servico::start();
+                zap.send(whatsapp::Comando::Abrir);
+                let espera = |s: u64| std::thread::sleep(std::time::Duration::from_millis(s));
+                let (mut visto, inicio) = (0u64, Instant::now());
+                let mut alvo: Option<(String, String)> = None;
+                while alvo.is_none() && inicio.elapsed().as_secs() < 90 {
+                    if let Some(r) = zap.poll(&mut visto) {
+                        let achados: Vec<_> = r.lista.iter().filter(|p| p.gamertag.to_lowercase().contains(&nome)).collect();
+                        if !achados.is_empty() {
+                            for p in &achados { println!("contato: {} ({})", p.gamertag, p.xuid); }
+                            let p = achados.iter().find(|p| p.gamertag.to_lowercase() == nome).unwrap_or(&achados[0]);
+                            alvo = Some((p.xuid.clone(), p.gamertag.clone()));
+                        }
+                    }
+                    espera(250);
+                }
+                let Some((jid, quem)) = alvo else { println!("contato \"{nome}\" não apareceu na lista do WhatsApp"); return Ok(()); };
+                espera(1500);
+                println!("ligando para {quem}...");
+                zap.send(whatsapp::Comando::Ligar(jid));
+                let (mut vista, mut fase, mut falou) = (0u64, whatsapp::Fase::Nenhuma, None::<Instant>);
+                let comeco = Instant::now();
+                loop {
+                    if let Some(c) = zap.poll_chamada(&mut vista) {
+                        if c.fase != fase {
+                            fase = c.fase;
+                            println!("[{:>5.1} s] fase: {:?} {}", comeco.elapsed().as_secs_f32(), fase, c.aviso);
+                        }
+                        if fase == whatsapp::Fase::EmCurso && falou.is_none() {
+                            espera(700);
+                            whatsapp_audio::falar(fala.clone());
+                            falou = Some(Instant::now());
+                            println!("[{:>5.1} s] tocando a fala na chamada", comeco.elapsed().as_secs_f32());
+                        }
+                        if fase == whatsapp::Fase::Encerrada { break; }
+                    }
+                    if let Some(t) = falou {
+                        if !whatsapp_audio::falando() && t.elapsed().as_secs_f32() > segundos + 8.0 {
+                            println!("[{:>5.1} s] fala tocada; desligando", comeco.elapsed().as_secs_f32());
+                            zap.send(whatsapp::Comando::Desligar);
+                            espera(3000);
+                            break;
+                        }
+                    } else if comeco.elapsed().as_secs() > 75 {
+                        println!("ninguém atendeu em 75 s; cancelando");
+                        zap.send(whatsapp::Comando::Desligar);
+                        espera(3000);
+                        break;
+                    }
+                    espera(100);
+                }
+                return Ok(());
+            }
+            "--ponte-steam-conferir" => {
+                let jogo = args.next().unwrap_or_default();
+                let conquista = args.next().unwrap_or_default();
+                println!("{}", ponte_steam::conferir(&jogo, &conquista));
+                return Ok(());
+            }
+            "--overlay-steam" => {
+                /* Liga (1) ou desliga (0) o overlay da Steam pelo mesmo código da
+                 * opção das Configurações, fechando e reabrindo a Steam se preciso. */
+                let desligar = args.next().as_deref() == Some("0");
+                println!("overlay da steam -> {}: {:?}", if desligar { "desligado" } else { "ligado" }, steam_overlay::aplicar(desligar, true));
+                return Ok(());
+            }
             "--abrir" => {
                 /* Prova o caminho de abrir um jogo sem a janela no meio.
                  *
@@ -1642,8 +1757,14 @@ unsafe fn run() -> windows::core::Result<()> {
      * ligada; senão a principal. A janela nasce nela e do tamanho dela — o
      * swap chain e o atlas de fontes são feitos para essa resolução, por isso
      * trocar de tela reinicia a Vitrine em vez de redimensionar. */
+    let boot_preferences = settings::load();
+    if !background_test && !console_test && shot.is_none() && frame_limit.is_none() {
+        if let Err(error) = monitor_activation::enable(&boot_preferences.monitor, false) {
+            eprintln!("reativar tela do console: {error}");
+        }
+    }
     let screens = monitors::list();
-    let console_screen = monitors::chosen(&screens, &settings::load().monitor);
+    let console_screen = monitors::chosen(&screens, &boot_preferences.monitor);
     boot_mark("monitores+config");
     if let Some(screen) = &console_screen { display_mode::set_device(&screen.gdi); }
     if !console_test{display_mode::recover();}
@@ -2482,9 +2603,18 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.controller_icons = preferences.controller_icons;
     ui.bridge_auto = preferences.bridge_auto;
     ui.monitors = screens.clone();
+    ui.monitor_choices = monitor_activation::available(&ui.monitors);
     ui.monitor_id = preferences.monitor.clone();
     ui.games_follow = preferences.games_follow;
     ui.fullscreen_always = preferences.fullscreen_always;
+    ui.games_background = preferences.games_background;
+    ui.steam_overlay_off = preferences.steam_overlay_off;
+    steam_overlay::escolher(ui.steam_overlay_off);
+    ui.steam_bridge = preferences.steam_bridge;
+    ponte_steam::escolher(ui.steam_bridge);
+    ui.aparelho_escolhas = preferences.aparelhos.clone();
+    ui.aparelhos = aparelhos::listar();
+    aplicar_aparelhos(&ui);
     tela_cheia::ligar(preferences.fullscreen_always);
     /* EASYFPS: o ajudante elevado só é iniciado aqui se já estiver instalado e
      * for desta versão — a abertura nunca pede o aviso do Windows. */
@@ -2633,6 +2763,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * (que consulta a conta a cada 6 s) veria a mesma conquista e a anunciaria
      * de novo. Nome normalizado → quando passou pela ponte. */
     let mut bridged: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
+    /* PONTE REPACK/XBOX → STEAM: com a opção ligada, a conquista vai também para a conta Steam. */
+    let ponte_steam = ponte_steam::Ponte::start();
     let steam_service = steam_account::Service::start();
     let mut steam_version = 0u64;
     let mut sources_version = 0u64;
@@ -2694,7 +2826,15 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.sources_path = catalogue.list_path().to_string_lossy().to_string();
     if open_settings {
         ui.screen = layout::Screen::Settings;
+        if let Some((secao, linha)) = settings_secao {
+            ui.settings_section = secao;
+            ui.settings_action = linha;
+            ui.settings_focus = settings_screen::Focus::Actions;
+        }
     }
+    /* TESTE DO AVISO DE DOWNLOAD DO PERFIL (captura): VITRINE_TESTE_AVISO_PERFIL=42 finge
+     * o download em 42%; "fim" mostra o "Perfil baixado". Reaplicado a cada retrato do Xbox. */
+    let aviso_perfil_teste = std::env::var("VITRINE_TESTE_AVISO_PERFIL").ok();
     if let Some((jogo, sel, aba)) = open_perfil {
         ui.perfil.abrir((layout::Screen::Console, console_model::Page::Home));
         ui.perfil.aba = aba.min(1);
@@ -2738,7 +2878,7 @@ unsafe fn run() -> windows::core::Result<()> {
             use xbox_social::{Mensagem, Pessoa};
             discord_aberto = true;
             let pessoa = |k: &str, n: &str, sub: &str, on: bool, lida: bool| Pessoa { xuid: k.into(), gamertag: n.into(), presenca: sub.into(), online: on, nao_lida: !lida, ..Default::default() };
-            let msg = |t: &str, eu: bool, quem: &str, h: &str| Mensagem { texto: t.into(), minha: eu, autor: quem.into(), hora: h.into() };
+            let msg = |t: &str, eu: bool, quem: &str, h: &str| Mensagem { texto: t.into(), minha: eu, autor: quem.into(), hora: h.into(), ..Default::default() };
             let grupo = std::env::args().any(|a| a == "--discord-canal");
             ui.social.discord = discord::Retrato {
                 estado: discord::Estado::Pronto,
@@ -2802,7 +2942,7 @@ unsafe fn run() -> windows::core::Result<()> {
             use xbox_social::{Mensagem, Pessoa};
             whatsapp_aberto = true;
             let pessoa = |k: &str, n: &str, sub: &str, ultima: &str, lida: bool| Pessoa { xuid: k.into(), gamertag: n.into(), presenca: sub.into(), ultima: ultima.into(), nao_lida: !lida, ..Default::default() };
-            let msg = |t: &str, eu: bool, quem: &str, h: &str| Mensagem { texto: t.into(), minha: eu, autor: quem.into(), hora: h.into() };
+            let msg = |t: &str, eu: bool, quem: &str, h: &str| Mensagem { texto: t.into(), minha: eu, autor: quem.into(), hora: h.into(), ..Default::default() };
             ui.social.whatsapp = discord::Retrato {
                 estado: discord::Estado::Pronto,
                 eu: "props".into(),
@@ -2819,9 +2959,78 @@ unsafe fn run() -> windows::core::Result<()> {
                     msg("Tem sim, 22h no Xbox", true, "", "20:43"),
                     msg("[Foto] Olha o setup novo", false, "Bruno", "20:50"),
                     msg("Ficou top! Vou deixar o jogo baixando pela Vitrine.", true, "", "20:52"),
+                    msg("Bora!", false, "Carla", "20:53"),
                 ],
                 ..Default::default()
             };
+            /* Imagens inventadas no cache de ícones: uma foto larga (para ver o
+             * corte do meio, sem esticar) e as fotos de perfil; a Carla fica sem,
+             * para ver a inicial. */
+            let bmp = |w: u32, h: u32, cor: &dyn Fn(u32, u32) -> [u8; 3]| -> Vec<u8> {
+                let linha = (w * 3 + 3) & !3;
+                let mut v = Vec::with_capacity(54 + (linha * h) as usize);
+                v.extend_from_slice(b"BM");
+                v.extend_from_slice(&(54 + linha * h).to_le_bytes());
+                v.extend_from_slice(&[0; 4]);
+                v.extend_from_slice(&54u32.to_le_bytes());
+                v.extend_from_slice(&40u32.to_le_bytes());
+                v.extend_from_slice(&w.to_le_bytes());
+                v.extend_from_slice(&h.to_le_bytes());
+                v.extend_from_slice(&1u16.to_le_bytes());
+                v.extend_from_slice(&24u16.to_le_bytes());
+                v.extend_from_slice(&[0; 24]);
+                for y in (0..h).rev() {
+                    for x in 0..w {
+                        let [r, g, b] = cor(x, y);
+                        v.extend_from_slice(&[b, g, r]);
+                    }
+                    v.resize(v.len() + (linha - w * 3) as usize, 0);
+                }
+                v
+            };
+            covers::init_com();
+            let icones = covers::Cache::icons();
+            let foto = bmp(640, 360, &|x, y| {
+                // Céu, sol e chão: quem olha percebe se esticou ou cortou.
+                let (dx, dy) = (x as f32 - 320.0, y as f32 - 150.0);
+                if dx * dx + dy * dy < 50.0 * 50.0 { [255, 210, 90] } else if y > 250 { [40, 120 + (x % 40) as u8, 60] } else { [70, 130, 200 + (y / 8) as u8 % 50] }
+            });
+            let rosto = |r: u8, g: u8, b: u8| bmp(96, 96, &move |x, y| {
+                let (dx, dy) = (x as f32 - 48.0, y as f32 - 40.0);
+                if dx * dx + dy * dy < 22.0 * 22.0 || (y > 70 && (x as f32 - 48.0).abs() < 36.0) { [240, 220, 200] } else { [r, g, b] }
+            });
+            for (chave, bytes) in [("whatsapp-foto:exemplo", foto), ("whatsapp-foto:exemplo-ana", rosto(200, 80, 140)), ("whatsapp-foto:exemplo-bruno", rosto(60, 90, 200))] {
+                if let Ok(b) = covers::prepare_square(&bytes, covers::ICON_SIDE) {
+                    let _ = icones.put(chave, &b);
+                }
+            }
+            for m in &mut ui.social.whatsapp.mensagens {
+                match m.autor.as_str() {
+                    "Ana" => m.foto_autor = "whatsapp-foto:exemplo-ana".into(),
+                    "Bruno" => m.foto_autor = "whatsapp-foto:exemplo-bruno".into(),
+                    _ => {}
+                }
+                if m.texto.starts_with("[Foto]") {
+                    m.imagem = "whatsapp-foto:exemplo".into();
+                    m.foto = true;
+                    m.legenda = "Olha o setup novo".into();
+                    m.arquivo = "exemplo.jpg".into();
+                }
+            }
+            // Um vídeo sem miniatura no pé da conversa (o quadro escuro com o play).
+            ui.social.whatsapp.mensagens.push(Mensagem { texto: "[Vídeo] A jogada de ontem".into(), autor: "Ana".into(), hora: "20:55".into(),
+                video: true, legenda: "A jogada de ontem".into(), imagem: "whatsapp-video:exemplo".into(), arquivo: "exemplo.mp4".into(),
+                foto_autor: "whatsapp-foto:exemplo-ana".into(), ..Default::default() });
+            // `--whatsapp-visor <arquivo>`: abre o arquivo (foto ou vídeo) na tela cheia.
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(arquivo) = args.iter().position(|a| a == "--whatsapp-visor").and_then(|i| args.get(i + 1)) {
+                let video = arquivo.to_ascii_lowercase().ends_with(".mp4");
+                ui.social.visor = Some(xbox_social::Visor {
+                    arquivo: arquivo.clone(), video, autor: "Ana".into(), hora: "20:55".into(),
+                    legenda: if video { "A jogada de ontem".into() } else { "Olha o setup novo".into() },
+                    ..Default::default()
+                });
+            }
             ui.social.sel = 2;
             ui.social.no_chat = true;
         }
@@ -3083,6 +3292,8 @@ unsafe fn run() -> windows::core::Result<()> {
     while running {
         if frame == 0 { boot_mark("laco: inicio"); }
         let filters_before = (ui.source_filter, ui.mode);
+        jogo_sem_foco::permitir(ui.games_background && ui.monitors.len() > 1 && !background_test && !console_test
+            && !DASHBOARD_REQUESTED.with(std::cell::Cell::get));
         /* À VISTA NA TELA DELA, SEM O FOCO. Com duas telas, o foco do Windows
          * pode estar na outra (a pessoa usando o monitor) e a Vitrine continua
          * inteira na tela do console: ela segue desenhando — a janela por cima
@@ -3372,6 +3583,17 @@ unsafe fn run() -> windows::core::Result<()> {
              * a área de trabalho dela) não puxa a Vitrine de volta. A guarda só
              * vale na tela do console. */
             let console_screen=foreground.0.is_null()||monitors::on_console_screen(foreground,hwnd);
+            /* JANELA DE QUEM USA A OUTRA TELA. A tela do console é a principal do Windows
+             * (por causa dos jogos em tela cheia), e janela nova sem posição guardada abre
+             * nela. Se o mouse está na outra tela, a janela é da pessoa de lá: vai para a
+             * tela do mouse, em vez de entrar na Vitrine. O que a Vitrine abriu (jogo,
+             * launcher, Steam na abertura, assistente) fica. */
+            let levada=console_screen && !native_workflow && launcher_stage.is_none()
+                && !foreground.0.is_null() && foreground!=hwnd && !monitors::is_shell(foreground)
+                && !is_game_window(foreground,game_window.as_ref(),&game_roots)
+                && monitors::cursor_elsewhere(hwnd).is_some_and(|m|monitors::move_into(foreground,m));
+            if levada && SESSION_TEST.with(std::cell::Cell::get) { eprintln!("janela levada para a tela do mouse"); }
+            let console_screen=console_screen&&!levada;
             if SESSION_TEST.with(std::cell::Cell::get) { if let Some(t)=bridge_win::target(foreground) { eprintln!("foreground: {} [{}] {:?} console={} steam={} game={}", t.exe, t.class, t.title, console_screen, console_guard::is_steam_client(foreground), is_game_window(foreground,game_window.as_ref(),&game_roots)); } }
             /* JOGO É JOGO, aberto por onde for. Na outra tela ele é trazido para
              * a do console; na do console, não é janela estranha. */
@@ -3413,6 +3635,8 @@ unsafe fn run() -> windows::core::Result<()> {
              * então a Vitrine reinicia na tela certa — mas nunca no meio de um
              * jogo, que continuaria sem dashboard por baixo. */
             ui.monitors=monitors::list();
+            ui.monitor_choices=monitor_activation::available(&ui.monitors);
+            aplicar_aparelhos(&ui);
             if let Some(screen)=monitors::chosen(&ui.monitors,&ui.monitor_id) {
                 display_mode::set_device(&screen.gdi);
                 let mut rect=RECT::default();let _=GetWindowRect(hwnd,&mut rect);
@@ -3427,6 +3651,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
         }
         let mut earned_events = Vec::new();
+        while let Some(aviso) = ponte_steam.aviso() { ui.status = aviso; dirty = true; }
         if let Some(watch) = achievement_watch.as_ref() {
             while let Some(earned) = watch.poll() {
                 if earned.xbox_title.is_some() { service.send(xbox::Command::Bridge(earned.clone())); }
@@ -3457,6 +3682,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     service.send(xbox::Command::BridgeNamed { game: game.name.clone(), appid, earned: earned.clone() });
                 }
             }
+            ponte_steam.conquista(&earned, "", 0);
             earned_events.push(earned);
         }
         while let Some(earned) = retro_watch.as_ref().and_then(|w| w.poll()) { earned_events.push(earned); }
@@ -3466,6 +3692,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 && bridged.get(&steam_account::normalize_achievement(&earned.title)).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300))
             {
                 continue;
+            }
+            // Jogo do Xbox (não da Steam, não repack): a mesma conquista na Steam.
+            if let Some(game) = active_game.as_ref().filter(|g| g.steam_id == 0 && earned.key.starts_with("xbox:")) {
+                ponte_steam.conquista(&earned, &game.name, 0);
             }
             earned_events.push(earned);
         }
@@ -3685,6 +3915,11 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if let Some((_, _, desde)) = &ui.social.banner {
             if desde.elapsed().as_secs_f32() >= 4.5 { ui.social.banner = None; }
+            dirty = true;
+        }
+        // O aviso "Perfil baixado" anima e some.
+        if let Some(fim) = ui.perfil.concluido {
+            if fim.elapsed().as_secs_f32() >= perfil_screen::AVISO_CONCLUIDO { ui.perfil.concluido = None; ui.perfil.aviso = false; }
             dirty = true;
         }
         // A conversa de quem está selecionado já vem carregando, sem esperar o A.
@@ -3998,7 +4233,14 @@ unsafe fn run() -> windows::core::Result<()> {
             if bridge.fallback() && !matches!(event.kind,input::Kind::Guide|input::Kind::ControllerChanged(_)) {
                 bridge.send(if matches!(event.kind,input::Kind::Search){ui_bridge::Command::BeginText}else{ui_bridge::Command::Input(event.kind)}); continue;
             }
-            if !background_test && !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) {
+            /* COM A OUTRA TELA EM USO, o controle vale sem o foco: os botões andam na
+             * Vitrine e o foco do Windows fica com quem está lá. Com um jogo aberto, só
+             * quando o menu foi chamado por cima dele (o resto é do jogo). */
+            let sem_foco_ok = !background_test && !VISIVEL.with(std::cell::Cell::get)
+                && ui.screen != layout::Screen::UiBridge && !bridge.fallback()
+                && (active_game.is_none() || DASHBOARD_REQUESTED.with(std::cell::Cell::get))
+                && outra_tela_em_uso(hwnd);
+            if !sem_foco_ok && !background_test && !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) {
                 /* O CONTROLE É DO CONSOLE. Com duas telas, o foco do Windows
                  * pode estar na outra (mouse e teclado lá) enquanto a Vitrine
                  * está na tela dela: sem jogo aberto, um botão do controle traz
@@ -4097,7 +4339,8 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut console_action=console_model::Action::None;
         if pending.guide {
             guide_probe.begin(pending.guide_at.unwrap_or_else(input::qpc));
-            if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick&&GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd&&!IsIconic(hwnd).as_bool() {
+            let na_frente=GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd||(outra_tela_em_uso(hwnd)&&DASHBOARD_REQUESTED.with(std::cell::Cell::get));
+            if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick&&na_frente&&!IsIconic(hwnd).as_bool() {
                 console_action=if active_game.is_some(){console_model::Action::Resume}else{console_model::Action::Previous};
             } else {
                 ui.console_previous=ui.screen;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.keyboard=None;
@@ -4147,6 +4390,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.screen=layout::Screen::Perfil;icons_dirty=true;
                     // Nunca baixado, ou há mais de meia hora: baixa de novo, por cima do que aparece.
                     if ui.perfil.pct.is_none() && (ui.perfil.dados.is_none() || perfil::idade().is_none_or(|s| s > 1800)) {
+                        // Ainda não baixado: o aviso com a barra acompanha o download, em qualquer tela.
+                        if ui.perfil.dados.is_none() { ui.perfil.aviso = true; ui.perfil.concluido = None; }
                         service.send(xbox::Command::BaixarPerfil);
                     }
                 }
@@ -4155,6 +4400,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.screen=layout::Screen::Perfil;icons_dirty=true;
                     // Nunca baixado, ou há mais de meia hora: baixa de novo, por cima do que aparece.
                     if ui.perfil.pct.is_none() && (ui.perfil.dados.is_none() || perfil::idade().is_none_or(|s| s > 1800)) {
+                        // Ainda não baixado: o aviso com a barra acompanha o download, em qualquer tela.
+                        if ui.perfil.dados.is_none() { ui.perfil.aviso = true; ui.perfil.concluido = None; }
                         service.send(xbox::Command::BaixarPerfil);
                     }
                 }
@@ -4164,6 +4411,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.screen=layout::Screen::Social;icons_dirty=true;
                 }
                 Action::Settings|Action::Apps=>{
+                    // Os aparelhos ligados agora, para a seção Controle e aparelhos.
+                    ui.aparelhos=aparelhos::listar();aplicar_aparelhos(&ui);
                     ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;ui.settings_focus=settings_screen::Focus::Categories;
                     if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
                     sources.send(sources::Command::LoadCached);
@@ -5046,7 +5295,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     (layout::SettingsSection::Som, _) => {
                         if acao==1 {
-                            ui.console_previous=layout::Screen::Settings;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.console.selected=2;
+                            ui.console_previous=layout::Screen::Settings;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.console.selected=console_model::quick_index(console_model::QuickItem::Volume);
                             if let Some(audio)=&system_audio{audio.send(system_audio::Command::Refresh);}
                             continue;
                         }
@@ -5061,6 +5310,22 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     (layout::SettingsSection::Aplicativos, action) => {
                         if action==0 {bridge.send(ui_bridge::Command::Manual);}
+                        /* OVERLAY DA STEAM: com jogo aberto a Steam não é fechada;
+                         * a mudança vale no próximo jogo (ver `steam_overlay::antes_do_jogo`). */
+                        else if action==3 {
+                            ui.steam_bridge=!ui.steam_bridge;
+                            ponte_steam::escolher(ui.steam_bridge);
+                            save_prefs(&ui);
+                        }
+                        else if action==2 {
+                            ui.steam_overlay_off=!ui.steam_overlay_off;
+                            steam_overlay::escolher(ui.steam_overlay_off);
+                            save_prefs(&ui);
+                            if ui.running_name.is_empty() {
+                                let desligar=ui.steam_overlay_off;
+                                std::thread::spawn(move || if let Err(e)=steam_overlay::aplicar(desligar,true) { eprintln!("overlay da steam: {e}"); });
+                            }
+                        }
                         else {
                             ui.bridge_auto=!ui.bridge_auto;
                             bridge.send(ui_bridge::Command::Auto(ui.bridge_auto));
@@ -5071,19 +5336,25 @@ unsafe fn run() -> windows::core::Result<()> {
                      * (o swap chain é do tamanho da tela). Com "jogos sempre
                      * nesta tela", ela vira também a principal do Windows: é
                      * onde jogos em tela cheia exclusiva abrem. */
-                    (layout::SettingsSection::Tela, row) if row < ui.monitors.len() => {
-                        let target = ui.monitors[row].clone();
-                        let current = monitors::index_of(&ui.monitors, &ui.monitor_id);
+                    (layout::SettingsSection::Tela, row) if row < settings_screen::screen_choices(&ui).len() => {
+                        let target = settings_screen::screen_choices(&ui)[row].clone();
+                        let current = monitors::chosen(&ui.monitors, &ui.monitor_id).map(|m|m.id);
+                        if let Err(error) = monitor_activation::enable(&target.id, false) {
+                            ui.catalogue_status = error;
+                            continue;
+                        }
+                        ui.monitors = monitors::list();
+                        ui.monitor_choices = monitor_activation::available(&ui.monitors);
                         ui.monitor_id = target.id.clone();
                         save_prefs(&ui);
                         if ui.games_follow {
                             apply_primary(&target.id, &mut ui);
                         }
-                        if current != Some(row) { restart_requested = true; running = false; }
+                        if current.as_deref() != Some(target.id.as_str()) { restart_requested = true; running = false; }
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
-                    (layout::SettingsSection::Tela, row) if row > ui.monitors.len() => {
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() => {
                         ui.fullscreen_always = !ui.fullscreen_always;
                         tela_cheia::ligar(ui.fullscreen_always);
                         save_prefs(&ui);
@@ -5097,6 +5368,19 @@ unsafe fn run() -> windows::core::Result<()> {
                                 apply_primary(&screen.id, &mut ui);
                             }
                         }
+                    }
+                    /* CADA APARELHO NA SUA TELA: A manda para o próximo monitor. */
+                    (layout::SettingsSection::Controle, action) if action >= 4 => {
+                        ui.aparelhos = aparelhos::listar();
+                        if let Some(a) = ui.aparelhos.get(action - 4).cloned() {
+                            ui.aparelho_escolhas.trocar(&a, &ui.monitors, &ui.monitor_id);
+                            save_prefs(&ui);
+                            aplicar_aparelhos(&ui);
+                        }
+                    }
+                    (layout::SettingsSection::Controle, 3) => {
+                        ui.games_background = !ui.games_background;
+                        save_prefs(&ui);
                     }
                     (layout::SettingsSection::Controle, action) => {
                         ui.controller_icons = match action {
@@ -5403,8 +5687,19 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.status = snapshot.status.clone();
             ui.gamerscore = snapshot.gamerscore.clone();
             ui.perfil.dados = snapshot.perfil.clone();
+            // Terminou bem (sem erro na etapa): o aviso "Perfil baixado" aparece por alguns segundos.
+            if ui.perfil.aviso && ui.perfil.pct.is_some() && snapshot.perfil_pct.is_none() {
+                // Terminou: bem, o "Perfil baixado" fica alguns segundos; com erro, o aviso sai
+                // (o erro continua escrito no painel).
+                if snapshot.perfil_etapa.is_empty() { ui.perfil.concluido = Some(Instant::now()); } else { ui.perfil.aviso = false; }
+            }
             ui.perfil.pct = snapshot.perfil_pct;
             ui.perfil.etapa = snapshot.perfil_etapa.clone();
+            match aviso_perfil_teste.as_deref() {
+                Some("fim") => { ui.perfil.aviso = true; ui.perfil.pct = None; ui.perfil.concluido = Some(Instant::now() - std::time::Duration::from_secs(1)); }
+                Some(v) => if let Ok(p) = v.parse() { ui.perfil.aviso = true; ui.perfil.pct = Some(p); ui.perfil.etapa = "Jogos de Xbox 360: 128 de 324".into(); },
+                None => {}
+            }
             /* CONTA NOVA NA SESSÃO: o perfil inteiro é baixado sozinho, em segundo plano,
              * se nunca foi ou se a última vez tem mais de seis horas. */
             if !same_account && !snapshot.xuid.is_empty() && snapshot.perfil_pct.is_none()
@@ -5899,6 +6194,22 @@ unsafe fn run() -> windows::core::Result<()> {
             .map(|i| midia::Item::Trailer(i.trailer.clone()));
         ui.grid_preview = preview.as_ref().map(|_| ui.selected);
         let media_wanted = media_wanted.or(preview);
+        /* A FOTO OU O VÍDEO DO WHATSAPP NA TELA CHEIA usa o mesmo tocador. Ainda não
+         * baixado: pede uma vez e espera o arquivo aparecer no disco. */
+        let media_wanted = match ui.social.visor.as_mut().filter(|_| ui.screen == layout::Screen::Social) {
+            Some(v) => {
+                let caminho = std::path::PathBuf::from(&v.arquivo);
+                if !v.no_disco {
+                    v.no_disco = caminho.exists();
+                }
+                if !v.no_disco && !v.pedido {
+                    v.pedido = true;
+                    whatsapp.send(whatsapp::Comando::BaixarMidia(v.conversa.clone(), v.arte.clone()));
+                }
+                v.no_disco.then(|| if v.video { midia::Item::Video(caminho) } else { midia::Item::Foto(caminho) })
+            }
+            None => media_wanted,
+        };
         ui.media_count = media_count;
         ui.media_has_trailer = media_trailer;
         ui.media_index = ui.media_index.min(media_count.saturating_sub(1));
@@ -5907,6 +6218,18 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
         }
         ui.media_status = media_player.status() as u8;
+        if let Some(v) = ui.social.visor.as_mut() {
+            if std::mem::take(&mut v.alternar) && v.no_disco {
+                if media_player.status() == midia::Status::Ended {
+                    media_player.restart();
+                } else {
+                    media_player.set_paused(!media_player.paused());
+                }
+                dirty = true;
+            }
+            v.status = media_player.status() as u8;
+            v.pausado = media_player.paused();
+        }
         if let Some(frame) = media_player.take() {
             media_texture.upload(&cmd_list, &frame);
             ui.media_ready = true;
@@ -5988,6 +6311,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.screen == layout::Screen::Social {
                 if trocaram {
                     ui.social.fotos.iter_mut().for_each(|f| *f = -1);
+                    ui.social.imagens.clear();
                 }
                 fotos_sociais(&mut ui.social, &mut icon_array, false);
             }
@@ -6323,7 +6647,7 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(dir)=&console_test_dir {
             let mut state=serde_json::json!({"input_ack":diagnostic_ack,"frame":frame,"screen":format!("{:?}",ui.screen),"page":format!("{:?}",ui.console.page),"row":ui.console.row,"selected":ui.console.selected,
                 "capture_busy":ui.capture.busy,"capture_recording":ui.capture.recording,"capture_message":ui.capture.message,"metric_cpu":ui.metrics.cpu,"confirm_yes":ui.console.confirm_yes,"busy":ui.console.busy,"message":ui.console.message,"volume":ui.audio.percent,"mute":ui.audio.muted,"source":ui.source_filter,
-                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_row_labels":ui.system.snapshot.rows.iter().map(|r|&r.label).collect::<Vec<_>>(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"settings_focus":format!("{:?}",ui.settings_focus),"sound_on":ui.sound_on,"controller_icons":format!("{:?}",ui.controller_icons),"bridge_auto":ui.bridge_auto,"launcher_stage":ui.bridge.stage.is_some(),"launch_remaining":ui.bridge.launch_remaining,"bridge_target":ui.bridge.snapshot.target.title,"bridge_rows":ui.bridge.snapshot.rows.len(),"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
+                "update_confirm":ui.system.update_confirmation.is_some(),"system_message":ui.system.snapshot.message,"system_confirm":ui.system.confirmation,"system_approve":ui.system.approve,"system_page":format!("{:?}",ui.system.page),"system_busy":ui.system.busy,"system_rows":ui.system.snapshot.rows.len(),"system_row_labels":ui.system.snapshot.rows.iter().map(|r|&r.label).collect::<Vec<_>>(),"system_selected":ui.system.selected,"settings_section":ui.settings_section,"settings_action":ui.settings_action,"settings_focus":format!("{:?}",ui.settings_focus),"games_background":ui.games_background,"sound_on":ui.sound_on,"controller_icons":format!("{:?}",ui.controller_icons),"bridge_auto":ui.bridge_auto,"launcher_stage":ui.bridge.stage.is_some(),"launch_remaining":ui.bridge.launch_remaining,"bridge_target":ui.bridge.snapshot.target.title,"bridge_rows":ui.bridge.snapshot.rows.len(),"running_game":ui.running_name,"home_count":ui.home_count,"keyboard":ui.keyboard.is_some()});
             let library_state=serde_json::json!({
                 "library_focus":format!("{:?}",ui.focus),"library_selected":ui.selected,
                 "visible_titles":visible.iter().map(|&i|lib.title(i as usize)).collect::<Vec<_>>(),
@@ -6563,6 +6887,16 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         *icons_dirty = true;
         return;
     }
+    /* A FOTO OU O VÍDEO ABERTO COME A ENTRADA: B fecha, A pausa, continua ou vê
+     * de novo. */
+    if let Some(v) = t.visor.as_mut() {
+        if p.back {
+            t.visor = None;
+        } else if p.accept {
+            v.alternar = true;
+        }
+        return;
+    }
     if t.no_chat {
         if p.back || p.left > 0 {
             t.no_chat = false;
@@ -6571,6 +6905,25 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         let total_msgs = t.conversa().1.len();
         t.rolagem = (t.rolagem + p.up as usize).saturating_sub(p.down as usize).min(total_msgs.saturating_sub(1));
+        /* X ABRE A FOTO OU O VÍDEO da mensagem no pé da conversa (a que a rolagem
+         * deixou embaixo), na tela cheia. */
+        if p.favorite && no_zap {
+            let (conversa_com, mensagens, _, _) = t.conversa();
+            let m = total_msgs.checked_sub(1 + t.rolagem).and_then(|i| mensagens.get(i));
+            if let Some(m) = m.filter(|m| !m.arquivo.is_empty()) {
+                t.visor = Some(xbox_social::Visor {
+                    conversa: conversa_com.to_string(),
+                    arte: m.imagem.clone(),
+                    arquivo: m.arquivo.clone(),
+                    video: m.video,
+                    legenda: m.legenda.clone(),
+                    autor: if m.minha { "Você".into() } else { m.autor.clone() },
+                    hora: m.hora.clone(),
+                    ..Default::default()
+                });
+                return;
+            }
+        }
         if p.accept || !p.typed.is_empty() {
             t.rascunho.push_str(&p.typed);
             ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
@@ -6592,7 +6945,7 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         if tela == layout::Screen::Console {
             ui.console.open(pagina);
             // O foco volta para onde a pessoa entrou: a aba Amigos, ou o item do guia.
-            ui.console.selected = if pagina == console_model::Page::Quick { 10 } else { 4 };
+            ui.console.selected = if pagina == console_model::Page::Quick { console_model::quick_index(console_model::QuickItem::Social) } else { 4 };
         }
         return;
     }
@@ -6739,6 +7092,23 @@ fn fotos_sociais(t: &mut xbox_social::Tela, icons: &mut cover_array::CoverArray,
             continue;
         }
         t.fotos[i] = if pedir { icons.pedir(&url) } else { icons.slice_of(&url) };
+    }
+    // As figurinhas, fotos e fotos de quem escreveu, do fim da conversa aberta,
+    // no mesmo vetor.
+    let (_, mensagens, _, _) = t.conversa();
+    let chaves: Vec<String> = mensagens
+        .iter()
+        .rev()
+        .take(40)
+        .flat_map(|m| [&m.imagem, &m.foto_autor])
+        .filter(|k| !k.is_empty())
+        .cloned()
+        .collect();
+    for chave in chaves {
+        let slot = t.imagens.entry(chave.clone()).or_insert(-1);
+        if *slot < 0 {
+            *slot = if pedir { icons.pedir(&chave) } else { icons.slice_of(&chave) };
+        }
     }
 }
 

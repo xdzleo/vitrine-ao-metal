@@ -205,6 +205,36 @@ pub fn prepare_sized(bytes: &[u8], width: u32, height: u32) -> windows::core::Re
     Ok(crate::bc7::encode(&rgba, width as usize, height as usize))
 }
 
+/// Um quadrado do meio da imagem, sem esticar: a foto mandada no WhatsApp vem
+/// em qualquer proporção e o vetor de ícones é quadrado.
+pub fn prepare_square(bytes: &[u8], side: u32) -> windows::core::Result<Vec<u8>> {
+    let rgba = unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        let mut owned = bytes.to_vec();
+        stream.InitializeFromMemory(&mut owned)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        let lado = w.min(h);
+        let corte = WICRect { X: ((w - lado) / 2) as i32, Y: ((h - lado) / 2) as i32, Width: lado as i32, Height: lado as i32 };
+        let clipper = factory.CreateBitmapClipper()?;
+        clipper.Initialize(&frame, &corte)?;
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&clipper, side, side, WICBitmapInterpolationModeHighQualityCubic)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(&scaler, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let mut pixels = vec![0u8; (side * side * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), side * 4, &mut pixels)?;
+        pixels
+    };
+    Ok(crate::bc7::encode(&rgba, side as usize, side as usize))
+}
+
 /// Uma capa a partir de qualquer arte, sem esticar nada.
 ///
 /// ARTE HORIZONTAL (o cabeçalho de 460 por 215 que a loja dá quando não há retrato)
@@ -224,7 +254,7 @@ fn decode_cover(bytes: &[u8]) -> windows::core::Result<Vec<u8>> {
 }
 
 /// O tamanho da imagem, sem decodificar os pixels.
-fn image_size(bytes: &[u8]) -> windows::core::Result<(u32, u32)> {
+pub fn image_size(bytes: &[u8]) -> windows::core::Result<(u32, u32)> {
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let stream = factory.CreateStream()?;

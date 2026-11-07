@@ -1,7 +1,11 @@
 // The official SDK supplies COM layouts and its version-aware static loader.
 #include <windows.h>
 #include <atomic>
+#include <mutex>
 #include <new>
+#include <vector>
+#include <array>
+#include <cstring>
 #include "GameInput.h"
 using namespace GameInput::v3;
 
@@ -18,12 +22,31 @@ struct VgiState {
     float left_trigger, right_trigger, x, y;
     uint32_t sony;
 };
+/* CONTROLES POR TELA. Os controles mandados para outra tela (Configurações > Controle e
+ * aparelhos) não comandam a Vitrine: a leitura os pula, e o Guia deles não abre o menu.
+ * A lista é do processo, trocada pela interface a qualquer momento. */
+static std::mutex g_blocked_mutex;
+static std::vector<std::array<uint8_t,32>> g_blocked;
+static bool blocked(IGameInputDevice* device) {
+    if(!device)return false;
+    const GameInputDeviceInfo* info=nullptr;device->GetDeviceInfo(&info);
+    if(!info)return false;
+    std::lock_guard<std::mutex> lock(g_blocked_mutex);
+    for(auto& id:g_blocked) if(std::memcmp(id.data(),info->deviceId.value,32)==0) return true;
+    return false;
+}
+extern "C" void vgi_block(const uint8_t* ids,uint32_t count) {
+    std::lock_guard<std::mutex> lock(g_blocked_mutex);
+    g_blocked.clear();
+    for(uint32_t i=0;i<count;i++){std::array<uint8_t,32> id;std::memcpy(id.data(),ids+i*32,32);g_blocked.push_back(id);}
+}
 static void CALLBACK reading_changed(GameInputCallbackToken,void* context,IGameInputReading*) {
     SetEvent(static_cast<BridgeInput*>(context)->wake);
 }
-static void CALLBACK system_changed(GameInputCallbackToken,void* context,IGameInputDevice*,uint64_t,
+static void CALLBACK system_changed(GameInputCallbackToken,void* context,IGameInputDevice* device,uint64_t,
                                    GameInputSystemButtons now,GameInputSystemButtons before) {
     auto* c=static_cast<BridgeInput*>(context);
+    if(blocked(device))return;
     if ((now & GameInputSystemButtonGuide) && !(before & GameInputSystemButtonGuide)) c->guide.fetch_add(1,std::memory_order_release);
     SetEvent(c->wake);
 }
@@ -67,7 +90,40 @@ extern "C" BridgeInput* vgi_open() {
 extern "C" void vgi_wait(BridgeInput* c,uint32_t ms){WaitForSingleObject(c->wake,ms);}
 extern "C" uint32_t vgi_guide(BridgeInput* c){return c->guide.exchange(0,std::memory_order_acquire);}
 extern "C" uint64_t vgi_now(BridgeInput* c){return c->api->GetCurrentTimestamp();}
+/* Os controles ligados, para a lista das Configurações. */
+struct VgiDevice { uint8_t id[32]; uint16_t vendor, product; char name[128]; };
+struct DeviceList { std::vector<VgiDevice> items; };
+static void CALLBACK device_found(GameInputCallbackToken,void* context,IGameInputDevice* device,uint64_t,
+                                  GameInputDeviceStatus now,GameInputDeviceStatus) {
+    if(!(now & GameInputDeviceConnected)||!device)return;
+    const GameInputDeviceInfo* info=nullptr;device->GetDeviceInfo(&info);
+    if(!info)return;
+    VgiDevice d{};std::memcpy(d.id,info->deviceId.value,32);d.vendor=info->vendorId;d.product=info->productId;
+    if(info->displayName)strncpy_s(d.name,info->displayName,_TRUNCATE);
+    static_cast<DeviceList*>(context)->items.push_back(d);
+}
+static int vgi_read_one(BridgeInput* c,VgiState* out);
+extern "C" uint32_t vgi_devices(VgiDevice* out,uint32_t max) {
+    IGameInput* api=retained_api();
+    if(!api)return 0;
+    DeviceList list;GameInputCallbackToken token{};
+    if(SUCCEEDED(api->RegisterDeviceCallback(nullptr,GameInputKindGamepad,GameInputDeviceConnected,GameInputBlockingEnumeration,&list,device_found,&token))){
+        api->UnregisterCallback(token);
+    }
+    api->Release();
+    uint32_t n=0;
+    for(auto& d:list.items){if(n>=max)break;out[n++]=d;}
+    return n;
+}
 extern "C" int vgi_read(BridgeInput* c,VgiState* out) {
+    // Leituras de controles de outra tela são puladas aqui mesmo, sem virar evento.
+    for(int skipped=0;skipped<256;skipped++){
+    int r=vgi_read_one(c,out);
+    if(r!=2)return r;
+    }
+    return 0;
+}
+static int vgi_read_one(BridgeInput* c,VgiState* out) {
     if(c->last) {
         IGameInputDevice* previous=nullptr;c->last->GetDevice(&previous);
         bool connected=previous && (previous->GetDeviceStatus() & GameInputDeviceConnected);
@@ -86,6 +142,7 @@ extern "C" int vgi_read(BridgeInput* c,VgiState* out) {
     IGameInputDevice* device=nullptr;reading->GetDevice(&device);
     if(!device){reading->Release();return -1;}
     if(!(device->GetDeviceStatus() & GameInputDeviceConnected)){device->Release();reading->Release();return -1;}
+    if(blocked(device)){device->Release();if(c->last)c->last->Release();c->last=reading;return 2;}
     GameInputGamepadState state{};
     if(!reading->GetGamepadState(&state)){device->Release();reading->Release();return -1;}
     const GameInputDeviceInfo* info=nullptr;device->GetDeviceInfo(&info);

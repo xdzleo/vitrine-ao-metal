@@ -100,9 +100,53 @@ fn reamostrar(src: &[i16], de: u32, para: u32, pos: &mut f64, out: &mut Vec<i16>
 }
 
 /// O microfone padrão do Windows, em quadros de 960 amostras a 16 kHz.
+/// Diagnóstico: uma fala (16 kHz mono) que vai para a chamada no lugar do microfone,
+/// e a posição nela. Vazia, o microfone passa normal.
+static FALA: std::sync::Mutex<Option<(Vec<i16>, usize)>> = std::sync::Mutex::new(None);
+
+/// Toca `amostras` na chamada no lugar do microfone, até acabar (`--whatsapp-ligar`).
+pub fn falar(amostras: Vec<i16>) {
+    *FALA.lock().unwrap_or_else(|e| e.into_inner()) = Some((amostras, 0));
+}
+
+/// A fala de `falar` ainda está tocando.
+pub fn falando() -> bool {
+    FALA.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Troca o quadro do microfone pelo próximo pedaço da fala, se há uma tocando.
+fn trocar_pela_fala(quadro: &mut [i16]) {
+    let mut fala = FALA.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((amostras, pos)) = fala.as_mut() else { return };
+    let fim = (*pos + quadro.len()).min(amostras.len());
+    let n = fim - *pos;
+    quadro[..n].copy_from_slice(&amostras[*pos..fim]);
+    quadro[n..].fill(0);
+    *pos = fim;
+    if *pos >= amostras.len() {
+        *fala = None;
+    }
+}
+
 pub fn microfone(eco: Eco) -> Resultado<async_channel::Receiver<Vec<i16>>> {
     let host = cpal::default_host();
-    let device = host.default_input_device().ok_or("Nenhum microfone encontrado no Windows.")?;
+    /* SEM MICROFONE A CHAMADA SAI DO MESMO JEITO, mandando silêncio: a pessoa ouve o
+     * outro lado (e a fala do diagnóstico entra no lugar do silêncio). Recusar a chamada
+     * inteira por falta de microfone tirava até o ouvir. */
+    let Some(device) = host.default_input_device() else {
+        eprintln!("whatsapp: nenhum microfone no Windows; a chamada vai sem voz deste lado");
+        let (tx, rx) = async_channel::bounded::<Vec<i16>>(3);
+        tokio::spawn(async move {
+            let mut passo = tokio::time::interval(Duration::from_millis((QUADRO as u64 * 1000) / TAXA as u64));
+            while !tx.is_closed() {
+                passo.tick().await;
+                let mut quadro = vec![0i16; QUADRO];
+                trocar_pela_fala(&mut quadro);
+                let _ = tx.try_send(quadro);
+            }
+        });
+        return Ok(rx);
+    };
     let suportado = device.default_input_config().map_err(|e| format!("O microfone não abriu: {e}"))?;
     let formato = suportado.sample_format();
     let config: cpal::StreamConfig = suportado.into();
@@ -134,6 +178,7 @@ pub fn microfone(eco: Eco) -> Resultado<async_channel::Receiver<Vec<i16>>> {
                     let mut quadro = std::mem::replace(&mut acc, resto);
                     pico.fetch_max(quadro.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0), Ordering::Relaxed);
                     suprimir_eco(&mut quadro, eco.recente());
+                    trocar_pela_fala(&mut quadro);
                     // Cheio: o motor não deu conta; perder um quadro é o comportamento certo em voz.
                     let _ = tx.try_send(quadro);
                 }

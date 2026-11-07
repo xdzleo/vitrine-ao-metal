@@ -427,6 +427,39 @@ extern "C" {
     fn vgi_wait(p:*mut std::ffi::c_void,ms:u32);
     fn vgi_guide(p:*mut std::ffi::c_void)->u32;
     fn vgi_now(p:*mut std::ffi::c_void)->u64;
+    fn vgi_devices(out:*mut VgiDevice,max:u32)->u32;
+    fn vgi_block(ids:*const u8,count:u32);
+}
+
+#[repr(C)]
+#[derive(Clone,Copy)]
+struct VgiDevice {id:[u8;32],vendor:u16,product:u16,name:[u8;128]}
+
+/// Um controle ligado: o `deviceId` do GameInput em hexadecimal e o nome dele.
+pub struct Controle { pub id: String, pub nome: String }
+
+/// Os controles ligados agora (GameInput).
+pub fn controles() -> Vec<Controle> {
+    let mut buf = [VgiDevice{id:[0;32],vendor:0,product:0,name:[0;128]}; 16];
+    let n = unsafe { vgi_devices(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    buf[..n.min(16)].iter().map(|d| {
+        let fim = d.name.iter().position(|c| *c == 0).unwrap_or(d.name.len());
+        Controle { id: d.id.iter().map(|b| format!("{b:02x}")).collect(), nome: String::from_utf8_lossy(&d.name[..fim]).trim().to_owned() }
+    }).collect()
+}
+
+/// Há controle bloqueado: a leitura fica no GameInput mesmo sem controle livre, em vez de
+/// cair no XInput (que não sabe qual aparelho é qual e obedeceria a todos).
+static ALGUM_BLOQUEADO: AtomicBool = AtomicBool::new(false);
+
+/// Os controles (ids de `controles`) que não comandam a Vitrine: estão em outra tela.
+pub fn bloquear_controles(ids: &[String]) {
+    let bytes: Vec<u8> = ids.iter().filter_map(|h| {
+        let h = h.trim_start_matches("gi:");
+        (h.len() == 64).then(|| (0..32).map(|i| u8::from_str_radix(&h[i*2..i*2+2], 16).unwrap_or(0)).collect::<Vec<u8>>())
+    }).flatten().collect();
+    ALGUM_BLOQUEADO.store(!bytes.is_empty(), Ordering::Release);
+    unsafe { vgi_block(bytes.as_ptr(), (bytes.len() / 32) as u32) };
 }
 unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut Navigator)->bool {
     let p=vgi_open();if p.is_null(){return false;}
@@ -434,7 +467,8 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
     if vgi_read(p,&mut state)!=1 {
         // The device enumeration callback may not have delivered its initial report yet.
         vgi_wait(p,250);
-        if vgi_read(p,&mut state)!=1 {vgi_close(p);return false;}
+        // Só controles de outra tela ligados: fica aqui, parado, sem cair no XInput.
+        if vgi_read(p,&mut state)!=1 && !ALGUM_BLOQUEADO.load(Ordering::Acquire) {vgi_close(p);return false;}
     }
     stats.set_source(Source::GameInput);
     let mut sony=u32::MAX;let mut at_previous=0;let mut fresh=true;

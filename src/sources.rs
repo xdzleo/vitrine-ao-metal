@@ -1503,7 +1503,7 @@ async fn procurar_na_loja(
 }
 
 /// Uma busca só na loja da Steam, pelo nome de um jogo.
-async fn buscar_na_loja(titulo: &str) -> Option<(u32, String)> {
+pub(crate) async fn buscar_na_loja(titulo: &str) -> Option<(u32, String)> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))

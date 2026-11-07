@@ -1,6 +1,6 @@
 # Configurações para o sofá
 
-As nove categorias usam uma tela própria, fundo discreto, tipografia sem serifa,
+As onze categorias usam uma tela própria, fundo discreto, tipografia sem serifa,
 ícones consistentes e contraste de foco para leitura na televisão. Os submenus
 de tela, rede, armazenamento, inicialização, atualizações, áudio e Clássicos
 compartilham o mesmo acabamento. O teclado de configuração acompanha a paleta.
@@ -12,6 +12,9 @@ compartilham o mesmo acabamento. O teclado de configuração acompanha a paleta.
 - LB/RB mudam de categoria. Os botões PlayStation correspondentes aparecem
   automaticamente ou conforme a preferência escolhida.
 - Alternadores mostram o estado atual; a escolha do controle usa seleção única.
+- Controle e aparelhos também oferece **Jogo da TV sem foco**, desligado inicialmente.
+  Em duas telas, permite que jogos com perfil continuem lendo o controle enquanto
+  a outra pessoa usa o PC. Consulte [Duas telas](DUAS-TELAS.md) para os perfis e limites.
 - Conta Xbox mantém retrato, gamertag, Gamerscore e informação honesta sobre a
   validade da sessão. O método atual não fornece uma data de expiração.
 

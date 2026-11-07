@@ -11,7 +11,18 @@
 //!   novas chegam ao vivo. Como o WhatsApp não manda o histórico de novo, as
 //!   conversas ficam guardadas aqui, cifradas com DPAPI só para este usuário do
 //!   Windows — sem isso, a lista nasceria vazia a cada vez que a Vitrine abre.
-//! - ENVIAR é texto. Mídia aparece como "[Foto]", "[Áudio]"..., com a legenda.
+//! - ENVIAR é texto. Mídia aparece como "[Áudio]", "[Documento]"..., com a
+//!   legenda; a FIGURINHA, a FOTO e o VÍDEO aparecem desenhados (o vídeo pela
+//!   miniatura que vem na própria mensagem). Tudo é baixado em segundo plano, de
+//!   todas as conversas: a arte pequena no cache de ícones e o original em
+//!   `whatsapp\midia`, para abrir na tela cheia (o vídeo com som). A conversa
+//!   aberta passa na frente da fila; vídeo grande só baixa quando é aberto.
+//! - FOTOS DE PERFIL, das conversas e de quem escreve nos grupos, vêm uma por
+//!   uma, numa fila que respeita o limite do servidor, e ficam no cache de
+//!   ícones; mudam quando a pessoa troca a foto.
+//! - NOMES: o da agenda do celular primeiro, depois o do perfil, depois o número.
+//!   Quem aparece só pelo LID (o endereço novo, sem número) tem o número achado
+//!   pelo mapeamento que o próprio WhatsApp manda.
 //! - CHAMADAS DE VOZ, a dois e em grupo, pela fachada `client.voip()` da
 //!   biblioteca: ela cuida da sinalização, da chave da chamada, do relay e do
 //!   codec; a Vitrine entrega o microfone e o alto-falante (`whatsapp_audio`),
@@ -32,12 +43,20 @@ use tokio::sync::mpsc;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::voip::{CallEvent, CallHandle};
 use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
+use whatsapp_rust::download::DownloadLimits;
+use whatsapp_rust::{ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 use crate::whatsapp_audio as som;
 
 pub const LIMITE_MENSAGEM: usize = 4096;
 /// Quantas mensagens cada conversa guarda, e quantas conversas a lista mostra.
 const POR_CONVERSA: usize = 120;
 const CONVERSAS: usize = 300;
+/// O maior arquivo de foto ou figurinha que vale baixar.
+const MIDIA_MAX: u64 = 32 << 20;
+/// O maior vídeo que abre (ele passa pela memória ao baixar).
+const VIDEO_MAX: u64 = 256 << 20;
+/// O maior vídeo baixado sozinho, em segundo plano; maior que isso, só ao abrir.
+const VIDEO_FUNDO: u64 = 48 << 20;
 
 pub enum Comando {
     /// A aba abriu: conecta se já há aparelho pareado.
@@ -51,6 +70,8 @@ pub enum Comando {
     /// Abre a conversa (o JID) e marca como lida.
     Conversa(String),
     Enviar { chave: String, texto: String },
+    /// Baixa já a foto ou o vídeo que a pessoa abriu: (conversa, chave da arte).
+    BaixarMidia(String, String),
     /// Liga para a conversa (pessoa ou grupo).
     Ligar(String),
     Atender,
@@ -185,6 +206,55 @@ struct Msg {
     autor: String,
     /// O JID de quem escreveu: a confirmação de leitura de grupo vai por ele.
     de: String,
+    /// A figurinha ou a foto desta mensagem, para baixar em segundo plano.
+    #[serde(default, alias = "figurinha", skip_serializing_if = "Option::is_none")]
+    midia: Option<Midia>,
+}
+
+/// O que é preciso para baixar uma figurinha ou foto de novo do servidor do WhatsApp.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct Midia {
+    caminho: String,
+    chave: Vec<u8>,
+    enc: Vec<u8>,
+    sha: Vec<u8>,
+    tamanho: u64,
+    /// Foto mandada; falso: figurinha (ou vídeo).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    foto: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    video: bool,
+}
+
+impl Midia {
+    /// A chave no cache de ícones, pelo conteúdo: a mesma imagem em várias
+    /// conversas baixa uma vez só.
+    fn arte(&self) -> String {
+        let base = if self.sha.is_empty() { &self.enc } else { &self.sha };
+        let tipo = if self.video { "video" } else if self.foto { "foto" } else { "figurinha" };
+        format!("whatsapp-{tipo}:{}", base.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    /// Onde o original fica depois de baixado.
+    fn arquivo(&self) -> PathBuf {
+        let ext = if self.video { "mp4" } else if self.foto { "jpg" } else { "webp" };
+        pasta_midia().join(format!("{}.{ext}", crate::covers::Cache::file_name(&self.arte())))
+    }
+
+    fn limite(&self) -> u64 {
+        if self.video { VIDEO_MAX } else { MIDIA_MAX }
+    }
+}
+
+/// "[Foto] legenda" → "legenda" (e o mesmo com "[Vídeo]").
+fn legenda(texto: &str) -> String {
+    let t = texto.strip_prefix("[Foto]").or_else(|| texto.strip_prefix("[Vídeo]")).unwrap_or(texto);
+    t.trim().to_string()
+}
+
+/// A chave da foto de perfil no cache de ícones: muda quando a foto muda.
+fn chave_foto(jid: &str, id: &str) -> String {
+    format!("whatsapp-foto:{jid}:{id}")
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -206,6 +276,15 @@ struct Arquivo {
     /// Os nomes que as pessoas puseram no próprio perfil, por JID.
     nomes: HashMap<String, String>,
     chats: HashMap<String, Chat>,
+    /// Os nomes salvos na agenda do celular, por JID (número e LID).
+    #[serde(default)]
+    agenda: HashMap<String, String>,
+    /// O número de quem aparece só pelo LID: "123@lid" → "5511...@s.whatsapp.net".
+    #[serde(default)]
+    numeros: HashMap<String, String>,
+    /// O id da foto de perfil já baixada de cada conversa; vazio: não tem foto.
+    #[serde(default)]
+    fotos: HashMap<String, String>,
 }
 
 fn pasta() -> PathBuf {
@@ -216,6 +295,10 @@ fn arquivo_sessao() -> PathBuf {
 }
 fn arquivo_conversas() -> PathBuf {
     pasta().join("conversas.dpapi")
+}
+/// Os originais das fotos, figurinhas e vídeos.
+fn pasta_midia() -> PathBuf {
+    pasta().join("midia")
 }
 
 fn ler_arquivo() -> Arquivo {
@@ -242,7 +325,21 @@ enum Ev {
     Caiu(String),
     Desconectado(String),
     Mensagens(Vec<(String, Msg, String)>),
-    Historico(Vec<(String, Chat)>, Vec<(String, String)>),
+    Historico(Vec<(String, Chat)>, Vec<(String, String)>, Vec<(String, String)>),
+    /// Um contato da agenda do celular: os JIDs dele e o nome salvo.
+    Contato(Vec<String>, String),
+    /// LID → número.
+    Numeros(Vec<(String, String)>),
+    /// A foto de perfil baixada (o id), ou `None` quando não há foto para ver.
+    Foto(String, Option<String>),
+    /// A pessoa ou o grupo trocou a foto.
+    FotoMudou(String),
+    /// Uma figurinha, foto ou vídeo chegou ao cache.
+    Arte,
+    /// As miniaturas que vieram dentro das mensagens: (chave da arte, JPEG).
+    Miniaturas(Vec<(String, Vec<u8>)>),
+    /// Não deu para baixar esta mídia (pela chave da arte).
+    MidiaFalhou(String),
     NomeGrupo(String, String),
     Enviada(String, Result<String, String>),
     /// Uma chamada chegando.
@@ -294,6 +391,70 @@ fn texto_de(m: &wa::Message) -> Option<String> {
     })
 }
 
+/// A figurinha ou a foto da mensagem, com o que é preciso para baixá-la depois.
+fn midia_de(m: &wa::Message) -> Option<Midia> {
+    let b = m.get_base_message();
+    let midia = if let Some(f) = b.sticker_message.as_option() {
+        Midia {
+            caminho: f.direct_path.clone().filter(|c| !c.is_empty())?,
+            chave: f.media_key.as_deref()?.to_vec(),
+            enc: f.file_enc_sha256.as_deref().map(<[u8]>::to_vec).unwrap_or_default(),
+            sha: f.file_sha256.as_deref().map(<[u8]>::to_vec).unwrap_or_default(),
+            tamanho: f.file_length.unwrap_or(0),
+            foto: false,
+            ..Default::default()
+        }
+    } else if let Some(f) = b.video_message.as_option() {
+        Midia {
+            caminho: f.direct_path.clone().filter(|c| !c.is_empty())?,
+            chave: f.media_key.as_deref()?.to_vec(),
+            enc: f.file_enc_sha256.as_deref().map(<[u8]>::to_vec).unwrap_or_default(),
+            sha: f.file_sha256.as_deref().map(<[u8]>::to_vec).unwrap_or_default(),
+            tamanho: f.file_length.unwrap_or(0),
+            video: true,
+            ..Default::default()
+        }
+    } else {
+        let f = b.image_message.as_option()?;
+        Midia {
+            caminho: f.direct_path.clone().filter(|c| !c.is_empty())?,
+            chave: f.media_key.as_deref()?.to_vec(),
+            enc: f.file_enc_sha256.as_deref().map(<[u8]>::to_vec).unwrap_or_default(),
+            sha: f.file_sha256.as_deref().map(<[u8]>::to_vec).unwrap_or_default(),
+            tamanho: f.file_length.unwrap_or(0),
+            foto: true,
+            ..Default::default()
+        }
+    };
+    let cabe = midia.tamanho <= midia.limite();
+    ((!midia.sha.is_empty() || !midia.enc.is_empty()) && cabe).then_some(midia)
+}
+
+/// A miniatura que a foto e o vídeo trazem dentro da própria mensagem: aparece
+/// na hora, antes de baixar qualquer coisa (e fica, se o original sumir do
+/// servidor). A chave é a mesma da arte; o original baixado a substitui.
+fn miniatura_de(m: &wa::Message) -> Option<(String, Vec<u8>)> {
+    let midia = midia_de(m)?;
+    let b = m.get_base_message();
+    let mini = if midia.video {
+        b.video_message.as_option()?.jpeg_thumbnail.as_deref()?
+    } else if midia.foto {
+        b.image_message.as_option()?.jpeg_thumbnail.as_deref()?
+    } else {
+        return None;
+    };
+    (!mini.is_empty()).then(|| (midia.arte(), mini.to_vec()))
+}
+
+/// As miniaturas de um lote do histórico.
+fn miniaturas_do_historico(h: &wa::HistorySync) -> Vec<(String, Vec<u8>)> {
+    h.conversations
+        .iter()
+        .flat_map(|c| c.messages.iter())
+        .filter_map(|hm| miniatura_de(hm.message.as_option()?.message.as_option()?))
+        .collect()
+}
+
 /// Status, listas de transmissão e canais não são conversa.
 fn conversa_valida(jid: &str) -> bool {
     !jid.is_empty() && !jid.ends_with("@broadcast") && !jid.ends_with("@newsletter")
@@ -301,6 +462,10 @@ fn conversa_valida(jid: &str) -> bool {
 
 fn eh_grupo(jid: &str) -> bool {
     jid.ends_with("@g.us")
+}
+
+fn eh_lid(jid: &str) -> bool {
+    jid.ends_with("@lid")
 }
 
 /// "5511987654321@s.whatsapp.net" → "+55 11 98765-4321"; o que não for número fica vazio.
@@ -341,20 +506,31 @@ fn agora() -> u64 {
 }
 
 /// Lê um lote do histórico: as conversas e os nomes de perfil.
-fn ler_historico(h: &wa::HistorySync) -> (Vec<(String, Chat)>, Vec<(String, String)>) {
+fn ler_historico(h: &wa::HistorySync) -> (Vec<(String, Chat)>, Vec<(String, String)>, Vec<(String, String)>) {
     let mut chats = Vec::new();
+    let mut numeros: Vec<(String, String)> = h
+        .phone_number_to_lid_mappings
+        .iter()
+        .filter_map(|m| Some((m.lid_jid.clone().filter(|j| eh_lid(j))?, m.pn_jid.clone().filter(|j| !j.is_empty())?)))
+        .collect();
     for c in &h.conversations {
         let id = c.id.clone();
         if !conversa_valida(&id) {
             continue;
         }
         let grupo = eh_grupo(&id);
+        if eh_lid(&id) {
+            if let Some(pn) = c.pn_jid.clone().filter(|j| !j.is_empty()) {
+                numeros.push((id.clone(), pn));
+            }
+        }
         let mut msgs: Vec<Msg> = c
             .messages
             .iter()
             .filter_map(|hm| {
                 let w = hm.message.as_option()?;
-                let texto = texto_de(w.message.as_option()?)?;
+                let mensagem = w.message.as_option()?;
+                let texto = texto_de(mensagem)?;
                 let key = w.key.as_option();
                 let minha = key.and_then(|k| k.from_me).unwrap_or(false);
                 let de = w.participant.clone().or_else(|| key.and_then(|k| k.participant.clone())).unwrap_or_else(|| id.clone());
@@ -365,6 +541,7 @@ fn ler_historico(h: &wa::HistorySync) -> (Vec<(String, Chat)>, Vec<(String, Stri
                     ts: w.message_timestamp.unwrap_or(0),
                     autor: if grupo && !minha { w.push_name.clone().unwrap_or_default() } else { String::new() },
                     de,
+                    midia: midia_de(mensagem),
                 })
             })
             .collect();
@@ -387,7 +564,7 @@ fn ler_historico(h: &wa::HistorySync) -> (Vec<(String, Chat)>, Vec<(String, Stri
         .iter()
         .filter_map(|p| Some((p.id.clone()?, p.pushname.clone().filter(|n| !n.is_empty())?)))
         .collect();
-    (chats, nomes)
+    (chats, nomes, numeros)
 }
 
 /// O tradutor de eventos: roda nas tarefas da biblioteca e só repassa.
@@ -422,6 +599,8 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
         }
         Event::Messages(lote) => {
             let mut novas = Vec::new();
+            let mut numeros = Vec::new();
+            let mut minis = Vec::new();
             for m in lote.messages.iter() {
                 let i = &m.info;
                 let chat = i.source.chat.to_non_ad_string();
@@ -432,6 +611,17 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
                 let grupo = i.source.is_group;
                 let de = i.source.sender.to_non_ad_string();
                 let nome = i.push_name.to_string();
+                // Quem fala pelo LID costuma vir com o número junto.
+                let alt = if i.source.is_from_me { i.source.recipient_alt.as_ref() } else { i.source.sender_alt.as_ref() };
+                if let Some(pn) = alt.map(|j| j.to_non_ad_string()).filter(|j| j.ends_with("@s.whatsapp.net")) {
+                    if !grupo && eh_lid(&chat) {
+                        numeros.push((chat.clone(), pn.clone()));
+                    }
+                    if !i.source.is_from_me && eh_lid(&de) && de != chat {
+                        numeros.push((de.clone(), pn));
+                    }
+                }
+                minis.extend(miniatura_de(&m.message));
                 novas.push((
                     chat,
                     Msg {
@@ -441,13 +631,40 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
                         ts: i.timestamp.timestamp().max(0) as u64,
                         autor: if grupo && !i.source.is_from_me { nome.clone() } else { String::new() },
                         de,
+                        midia: midia_de(&m.message),
                     },
                     nome,
                 ));
             }
+            if !numeros.is_empty() {
+                let _ = ev.send(Ev::Numeros(numeros));
+            }
+            if !minis.is_empty() {
+                let _ = ev.send(Ev::Miniaturas(minis));
+            }
             if !novas.is_empty() {
                 let _ = ev.send(Ev::Mensagens(novas));
             }
+        }
+        Event::ContactUpdate(c) => {
+            let a = &c.action;
+            let jid = c.jid.to_non_ad_string();
+            let lid = a.lid_jid.clone().filter(|j| eh_lid(j)).or_else(|| eh_lid(&jid).then(|| jid.clone()));
+            let pn = a.pn_jid.clone().filter(|j| !j.is_empty()).or_else(|| (!eh_lid(&jid)).then(|| jid.clone()));
+            if let (Some(l), Some(n)) = (&lid, &pn) {
+                let _ = ev.send(Ev::Numeros(vec![(l.clone(), n.clone())]));
+            }
+            let nome = [&a.full_name, &a.first_name].into_iter().flatten().map(|n| n.trim()).find(|n| !n.is_empty()).map(str::to_string);
+            if let Some(nome) = nome {
+                let mut jids = vec![jid];
+                jids.extend(lid);
+                jids.extend(pn);
+                jids.dedup();
+                let _ = ev.send(Ev::Contato(jids, nome));
+            }
+        }
+        Event::PictureUpdate(p) => {
+            let _ = ev.send(Ev::FotoMudou(p.jid.to_non_ad_string()));
         }
         Event::IncomingCall(c) => match &c.action {
             CallAction::Offer { .. } => {
@@ -466,8 +683,12 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
         }
         Event::HistorySync(h) => {
             if let Some(h) = h.get() {
-                let (chats, nomes) = ler_historico(h);
-                let _ = ev.send(Ev::Historico(chats, nomes));
+                let (chats, nomes, numeros) = ler_historico(h);
+                let minis = miniaturas_do_historico(h);
+                if !minis.is_empty() {
+                    let _ = ev.send(Ev::Miniaturas(minis));
+                }
+                let _ = ev.send(Ev::Historico(chats, nomes, numeros));
             }
         }
         _ => {}
@@ -495,6 +716,42 @@ struct Mundo {
     toque: Option<som::Tocando>,
     avisos: std::sync::mpsc::Sender<Aviso>,
     geracao: u64,
+    /// As filas das fotos de perfil, enquanto conectado.
+    fotos_fila: Option<Filas<String>>,
+    /// Os JIDs cuja foto já foi posta na fila de fundo / na da frente nesta conexão.
+    fotos_vistas: std::collections::HashSet<String>,
+    fotos_ja: std::collections::HashSet<String>,
+    /// As filas das figurinhas e fotos mandadas, enquanto conectado.
+    midias_fila: Option<Filas<Midia>>,
+    /// As imagens já postas na fila de fundo / na da frente nesta conexão.
+    midias_pedidas: std::collections::HashSet<String>,
+    midias_ja: std::collections::HashSet<String>,
+}
+
+/// Duas filas para o mesmo trabalhador: a da frente (o que está na tela) passa
+/// antes da de fundo (todo o resto, para já estar no cache depois).
+struct Filas<T> {
+    ja: mpsc::UnboundedSender<T>,
+    fundo: mpsc::UnboundedSender<T>,
+}
+
+fn filas<T>() -> (Filas<T>, mpsc::UnboundedReceiver<T>, mpsc::UnboundedReceiver<T>) {
+    let (ja, rja) = mpsc::unbounded_channel();
+    let (fundo, rfundo) = mpsc::unbounded_channel();
+    (Filas { ja, fundo }, rja, rfundo)
+}
+
+/// O próximo da fila: a da frente primeiro.
+async fn proximo<T>(ja: &mut mpsc::UnboundedReceiver<T>, fundo: &mut mpsc::UnboundedReceiver<T>) -> Option<T> {
+    if let Ok(x) = ja.try_recv() {
+        return Some(x);
+    }
+    tokio::select! {
+        biased;
+        Some(x) = ja.recv() => Some(x),
+        Some(x) = fundo.recv() => Some(x),
+        else => None,
+    }
 }
 
 impl Mundo {
@@ -516,6 +773,12 @@ impl Mundo {
             toque: None,
             avisos,
             geracao: 0,
+            fotos_fila: None,
+            fotos_vistas: Default::default(),
+            fotos_ja: Default::default(),
+            midias_fila: None,
+            midias_pedidas: Default::default(),
+            midias_ja: Default::default(),
         }
     }
 
@@ -531,11 +794,38 @@ impl Mundo {
     fn quem(&self, jid: &str) -> String {
         match self.a.chats.get(jid) {
             Some(c) => self.nome(jid, c),
-            None => self.a.nomes.get(jid).cloned().unwrap_or_else(|| {
-                let n = numero(jid);
-                if n.is_empty() { if eh_grupo(jid) { "Grupo".into() } else { "Contato".into() } } else { n }
-            }),
+            None => self.nome_de(jid, eh_grupo(jid)),
         }
+    }
+
+    /// O JID e, para quem só aparece pelo LID, o JID do número.
+    fn ids<'a>(&'a self, jid: &'a str) -> impl Iterator<Item = &'a str> + Clone {
+        std::iter::once(jid).chain(self.a.numeros.get(jid).map(String::as_str))
+    }
+
+    /// O nome sem a conversa: agenda, perfil, número.
+    fn nome_de(&self, jid: &str, grupo: bool) -> String {
+        let ids = self.ids(jid);
+        ids.clone()
+            .find_map(|id| self.a.agenda.get(id))
+            .or_else(|| ids.clone().find_map(|id| self.a.nomes.get(id)))
+            .cloned()
+            .or_else(|| ids.map(numero).find(|n| !n.is_empty()))
+            .unwrap_or_else(|| if grupo { "Grupo".into() } else { "Contato".into() })
+    }
+
+    /// Quem escreveu, num grupo: o nome da agenda vence o do perfil.
+    fn autor(&self, m: &Msg) -> String {
+        if m.de.is_empty() {
+            return m.autor.clone();
+        }
+        if let Some(n) = self.ids(&m.de).find_map(|id| self.a.agenda.get(id)) {
+            return n.clone();
+        }
+        if !m.autor.is_empty() {
+            return m.autor.clone();
+        }
+        self.nome_de(&m.de, false)
     }
 
     /// Uma linha na conversa: "[Chamada de voz · 02:31]", "[Chamada de voz perdida]"...
@@ -545,7 +835,7 @@ impl Mundo {
         }
         let ts = agora();
         let grupo = eh_grupo(jid);
-        let msg = Msg { id: format!("vitrine-chamada-{ts}-{}", self.geracao), texto, minha, ts, autor: String::new(), de: String::new() };
+        let msg = Msg { id: format!("vitrine-chamada-{ts}-{}", self.geracao), texto, minha, ts, ..Default::default() };
         self.juntar(jid.to_string(), Chat { grupo, ts, msgs: vec![msg], ..Default::default() });
         self.sujo = true;
     }
@@ -781,20 +1071,100 @@ impl Mundo {
         p.0 += 1;
         drop(p);
         crate::wake::notify();
+        self.pedir_fotos();
+        self.pedir_midias();
+    }
+
+    /// A foto de perfil já guardada de alguém (pelo JID ou pelo número dele).
+    fn foto_de(&self, jid: &str) -> String {
+        self.ids(jid)
+            .find_map(|id| self.a.fotos.get(id).filter(|f| !f.is_empty()).map(|f| chave_foto(id, f)))
+            .unwrap_or_default()
+    }
+
+    /// Põe na fila a foto de perfil de todas as conversas e de quem escreve nos
+    /// grupos, quando ainda não está no cache. A conversa aberta vai na frente.
+    /// Cada JID é olhado uma vez por conexão.
+    fn pedir_fotos(&mut self) {
+        if self.r.estado != Estado::Pronto {
+            return;
+        }
+        let Some(fila) = self.fotos_fila.as_ref() else { return };
+        let icones = crate::covers::Cache::icons();
+        let fotos = &self.a.fotos;
+        let falta = |jid: &str| !fotos.get(jid).is_some_and(|id| id.is_empty() || icones.get_exists(&chave_foto(jid, id)));
+        if let Some(c) = self.a.chats.get(&self.aberta) {
+            for jid in std::iter::once(self.aberta.as_str()).chain(autores(c)) {
+                if !self.fotos_ja.contains(jid) {
+                    self.fotos_ja.insert(jid.to_string());
+                    if falta(jid) {
+                        let _ = fila.ja.send(jid.to_string());
+                    }
+                }
+            }
+        }
+        let chats = &self.a.chats;
+        let fundo = self.r.lista.iter().map(|p| p.xuid.as_str())
+            .chain(self.r.lista.iter().filter_map(|p| chats.get(&p.xuid)).flat_map(autores));
+        for jid in fundo {
+            if self.fotos_ja.contains(jid) || self.fotos_vistas.contains(jid) {
+                continue;
+            }
+            self.fotos_vistas.insert(jid.to_string());
+            if falta(jid) {
+                let _ = fila.fundo.send(jid.to_string());
+            }
+        }
+    }
+
+    /// Põe na fila as figurinhas e fotos que ainda não estão no cache: as da
+    /// conversa aberta na frente, as de todas as outras no fundo.
+    fn pedir_midias(&mut self) {
+        if self.r.estado != Estado::Pronto {
+            return;
+        }
+        let Some(fila) = self.midias_fila.as_ref() else { return };
+        // A conversa aberta: as imagens na frente; o vídeo, só a miniatura (que já
+        // veio) até a pessoa abrir.
+        if let Some(c) = self.a.chats.get(&self.aberta) {
+            for f in c.msgs.iter().rev().filter_map(|m| m.midia.as_ref()).filter(|f| !f.video) {
+                let arte = f.arte();
+                if !self.midias_ja.contains(&arte) {
+                    if !f.arquivo().exists() {
+                        let _ = fila.ja.send(f.clone());
+                    }
+                    self.midias_ja.insert(arte);
+                }
+            }
+        }
+        let mut ordem: Vec<&Chat> = self.a.chats.values().collect();
+        ordem.sort_by(|a, b| b.ts.cmp(&a.ts));
+        for c in ordem {
+            for f in c.msgs.iter().rev().filter_map(|m| m.midia.as_ref()) {
+                let arte = f.arte();
+                if self.midias_ja.contains(&arte) || self.midias_pedidas.contains(&arte) {
+                    continue;
+                }
+                let grande = f.video && f.tamanho > VIDEO_FUNDO;
+                if !grande && !f.arquivo().exists() {
+                    let _ = fila.fundo.send(f.clone());
+                }
+                self.midias_pedidas.insert(arte);
+            }
+        }
     }
 
     fn nome(&self, jid: &str, chat: &Chat) -> String {
+        // Numa conversa a dois, o nome salvo na agenda é o que a pessoa reconhece.
+        if !chat.grupo {
+            if let Some(n) = self.ids(jid).find_map(|id| self.a.agenda.get(id)) {
+                return n.clone();
+            }
+        }
         if !chat.nome.is_empty() {
             return chat.nome.clone();
         }
-        if let Some(n) = self.a.nomes.get(jid) {
-            return n.clone();
-        }
-        let n = numero(jid);
-        if !n.is_empty() {
-            return n;
-        }
-        if chat.grupo { "Grupo".into() } else { "Contato".into() }
+        self.nome_de(jid, chat.grupo)
     }
 
     /// O retrato da tela a partir do que está guardado.
@@ -809,13 +1179,14 @@ impl Mundo {
                     let quem = if m.minha { "Você: ".to_string() } else if c.grupo && !m.autor.is_empty() { format!("{}: ", m.autor) } else { String::new() };
                     format!("{quem}{}", m.texto.lines().next().unwrap_or(""))
                 }).unwrap_or_default();
-                let tel = numero(jid);
+                let tel = self.ids(jid).map(numero).find(|n| !n.is_empty()).unwrap_or_default();
+                let foto = self.a.fotos.get(*jid).filter(|id| !id.is_empty()).map(|id| chave_foto(jid, id)).unwrap_or_default();
                 Pessoa {
                     xuid: (*jid).clone(),
                     gamertag: self.nome(jid, c),
                     online: false,
                     presenca: if c.grupo { "Grupo".into() } else if tel.is_empty() { "Conversa".into() } else { tel },
-                    foto: String::new(),
+                    foto,
                     favorito: false,
                     nao_lida: c.nao_lidas > 0,
                     ultima,
@@ -832,7 +1203,18 @@ impl Mundo {
             .map(|c| {
                 c.msgs
                     .iter()
-                    .map(|m| Mensagem { texto: m.texto.clone(), minha: m.minha, hora: crate::xbox_social::hora_local(&iso(m.ts)), autor: m.autor.clone() })
+                    .map(|m| Mensagem {
+                        texto: m.texto.clone(),
+                        minha: m.minha,
+                        hora: crate::xbox_social::hora_local(&iso(m.ts)),
+                        autor: if c.grupo && !m.minha { self.autor(m) } else { m.autor.clone() },
+                        imagem: m.midia.as_ref().map(Midia::arte).unwrap_or_default(),
+                        foto: m.midia.as_ref().is_some_and(|f| f.foto),
+                        video: m.midia.as_ref().is_some_and(|f| f.video),
+                        legenda: if m.midia.as_ref().is_some_and(|f| f.foto || f.video) { legenda(&m.texto) } else { String::new() },
+                        foto_autor: if c.grupo && !m.minha { self.foto_de(&m.de) } else { String::new() },
+                        arquivo: m.midia.as_ref().filter(|f| f.foto || f.video).map(|f| f.arquivo().to_string_lossy().into_owned()).unwrap_or_default(),
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -875,6 +1257,13 @@ impl Mundo {
         match bot {
             Ok(bot) => {
                 let h = bot.spawn();
+                let (fila, ja, fundo) = filas();
+                tokio::spawn(baixar_fotos(h.client(), ja, fundo, self.ev.clone()));
+                self.fotos_fila = Some(fila);
+                let (fila, ja, fundo) = filas();
+                tokio::spawn(baixar_midias(h.client(), ja, fundo, self.ev.clone()));
+                self.midias_fila = Some(fila);
+                self.limpar_filas();
                 self.cliente = Some(h.client());
                 self.bot = Some(h);
             }
@@ -888,6 +1277,9 @@ impl Mundo {
 
     async fn desligar(&mut self) {
         self.cliente = None;
+        self.fotos_fila = None;
+        self.midias_fila = None;
+        self.limpar_filas();
         if let Some(h) = self.bot.take() {
             let _ = tokio::time::timeout(Duration::from_secs(5), h.shutdown()).await;
         }
@@ -914,6 +1306,29 @@ impl Mundo {
         c.msgs.sort_by_key(|m| m.ts);
         let sobra = c.msgs.len().saturating_sub(POR_CONVERSA);
         c.msgs.drain(..sobra);
+    }
+
+    /// As conversas que só têm LID: o número pode estar no mapeamento que a
+    /// biblioteca guardou (ela aprende com cada mensagem e com o histórico).
+    fn procurar_numeros(&mut self) {
+        let Some(cliente) = self.cliente.clone() else { return };
+        let faltam: Vec<String> = self.a.chats.keys().filter(|j| eh_lid(j) && !self.a.numeros.contains_key(*j)).cloned().collect();
+        if faltam.is_empty() {
+            return;
+        }
+        let ev = self.ev.clone();
+        tokio::spawn(async move {
+            let mut achados = Vec::new();
+            for lid in faltam {
+                let Ok(j) = lid.parse::<Jid>() else { continue };
+                if let Ok(Some(e)) = cliente.get_lid_pn_entry(&j).await {
+                    achados.push((lid, format!("{}@s.whatsapp.net", e.phone_number)));
+                }
+            }
+            if !achados.is_empty() {
+                let _ = ev.send(Ev::Numeros(achados));
+            }
+        });
     }
 
     fn pedir_nome_do_grupo(&mut self, jid: &str) {
@@ -960,6 +1375,34 @@ impl Mundo {
         });
     }
 
+    /// A pessoa abriu uma foto ou vídeo: baixa agora, na frente de tudo, mesmo
+    /// que tenha falhado antes.
+    fn baixar_agora(&mut self, jid: &str, arte: &str) {
+        let Some(f) = self.a.chats.get(jid).and_then(|c| c.msgs.iter().filter_map(|m| m.midia.as_ref()).find(|f| f.arte() == arte)).cloned() else { return };
+        if f.arquivo().exists() {
+            return;
+        }
+        if self.r.midias_falharam.remove(arte) {
+            self.publicar();
+        }
+        match &self.midias_fila {
+            Some(fila) => {
+                let _ = fila.ja.send(f.clone());
+            }
+            None => {
+                self.r.midias_falharam.insert(arte.to_string());
+                self.publicar();
+            }
+        }
+    }
+
+    fn limpar_filas(&mut self) {
+        self.fotos_vistas.clear();
+        self.fotos_ja.clear();
+        self.midias_pedidas.clear();
+        self.midias_ja.clear();
+    }
+
     fn enviar(&mut self, jid: String, texto: String) {
         let texto = texto.trim().to_string();
         if texto.is_empty() {
@@ -980,6 +1423,119 @@ impl Mundo {
             };
             let _ = ev.send(Ev::Enviada(format!("{jid}\n{texto}"), r));
         });
+    }
+}
+
+/// Comprime a imagem para o cache de ícones, com a chave dada: o quadrado do
+/// meio, sem esticar.
+async fn guardar_arte(bytes: Vec<u8>, chave: String, raiz: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || {
+        crate::covers::init_com();
+        let cache = crate::covers::Cache::sized(raiz, crate::covers::ICON_BYTES);
+        crate::covers::prepare_square(&bytes, crate::covers::ICON_SIDE).is_ok_and(|b| cache.put(&chave, &b).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Quem escreveu numa conversa de grupo, das mensagens mais novas para as
+/// mais velhas, sem repetir.
+fn autores(c: &Chat) -> impl Iterator<Item = &str> + '_ {
+    let mut vistos = std::collections::HashSet::new();
+    c.msgs.iter().rev().filter(move |m| c.grupo && !m.minha && !m.de.is_empty() && vistos.insert(m.de.as_str())).map(|m| m.de.as_str())
+}
+
+/// Baixa as figurinhas, fotos e vídeos um por vez, a fila da frente primeiro.
+/// O original vai para `whatsapp\midia` e a arte pequena para o cache de
+/// ícones. O que já está no disco (pedido nas duas filas) é pulado.
+async fn baixar_midias(cliente: Arc<Client>, mut ja: mpsc::UnboundedReceiver<Midia>, mut fundo: mpsc::UnboundedReceiver<Midia>, ev: mpsc::UnboundedSender<Ev>) {
+    let raiz = crate::covers::Cache::icons().root().to_path_buf();
+    let _ = std::fs::create_dir_all(pasta_midia());
+    while let Some(f) = proximo(&mut ja, &mut fundo).await {
+        let arte = f.arte();
+        let destino = f.arquivo();
+        if destino.exists() {
+            continue;
+        }
+        let limite = DownloadLimits::new(f.limite(), f.limite());
+        let espera = Duration::from_secs(if f.video { 600 } else { 60 });
+        let enc = (!f.enc.is_empty()).then(|| f.enc.clone().into());
+        let sha = (!f.sha.is_empty()).then(|| f.sha.clone().into());
+        let tamanho = (f.tamanho > 0).then_some(f.tamanho);
+        let baixado = if f.video {
+            let mut pedido = wa::message::VideoMessage::default();
+            pedido.direct_path = Some(f.caminho.clone());
+            pedido.media_key = Some(f.chave.clone().into());
+            pedido.file_enc_sha256 = enc;
+            pedido.file_sha256 = sha;
+            pedido.file_length = tamanho;
+            tokio::time::timeout(espera, cliente.download(&pedido, limite)).await
+        } else if f.foto {
+            let mut pedido = wa::message::ImageMessage::default();
+            pedido.direct_path = Some(f.caminho.clone());
+            pedido.media_key = Some(f.chave.clone().into());
+            pedido.file_enc_sha256 = enc;
+            pedido.file_sha256 = sha;
+            pedido.file_length = tamanho;
+            tokio::time::timeout(espera, cliente.download(&pedido, limite)).await
+        } else {
+            let mut pedido = wa::message::StickerMessage::default();
+            pedido.direct_path = Some(f.caminho.clone());
+            pedido.media_key = Some(f.chave.clone().into());
+            pedido.file_enc_sha256 = enc;
+            pedido.file_sha256 = sha;
+            pedido.file_length = tamanho;
+            tokio::time::timeout(espera, cliente.download(&pedido, limite)).await
+        };
+        // Mídia velha some do servidor: fica a miniatura (ou o texto "[Foto]").
+        let Ok(Ok(bytes)) = baixado else {
+            let _ = ev.send(Ev::MidiaFalhou(arte));
+            continue;
+        };
+        let parcial = destino.with_extension("parcial");
+        let gravou = tokio::fs::write(&parcial, &bytes).await.is_ok() && tokio::fs::rename(&parcial, &destino).await.is_ok();
+        // O vídeo fica com a miniatura que veio na mensagem.
+        if !f.video {
+            guardar_arte(bytes, arte.clone(), raiz.clone()).await;
+        }
+        let _ = ev.send(if gravou { Ev::Arte } else { Ev::MidiaFalhou(arte) });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+/// A fila das fotos de perfil: uma por vez, com folga entre elas. Um "devagar"
+/// do servidor (429) pausa a fila em vez de insistir.
+async fn baixar_fotos(cliente: Arc<Client>, mut ja: mpsc::UnboundedReceiver<String>, mut fundo: mpsc::UnboundedReceiver<String>, ev: mpsc::UnboundedSender<Ev>) {
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default();
+    let raiz = crate::covers::Cache::icons().root().to_path_buf();
+    while let Some(jid) = proximo(&mut ja, &mut fundo).await {
+        let Ok(j) = jid.parse::<Jid>() else { continue };
+        let alvo = if eh_grupo(&jid) { ProfilePictureTarget::Group(&j) } else { ProfilePictureTarget::Contact(&j) };
+        let pedido = ProfilePictureRequest::new(alvo, ProfilePictureType::Full).timeout(Some(Duration::from_secs(15)));
+        match cliente.pictures().lookup(pedido).await {
+            Ok(ProfilePictureLookup::Found(f)) => {
+                let chave = chave_foto(&jid, &f.id);
+                let mut pronta = crate::covers::Cache::icons().get_exists(&chave);
+                if !pronta {
+                    if let Ok(r) = http.get(&f.url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(b) = r.bytes().await {
+                                pronta = guardar_arte(b.to_vec(), chave, raiz.clone()).await;
+                            }
+                        }
+                    }
+                }
+                if pronta {
+                    let _ = ev.send(Ev::Foto(jid, Some(f.id)));
+                }
+            }
+            // Sem foto, ou a privacidade da pessoa não deixa ver.
+            Ok(_) => {
+                let _ = ev.send(Ev::Foto(jid, None));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(20)).await,
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
     }
 }
 
@@ -1034,6 +1590,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                     }
                     Comando::Conversa(jid) => m.abrir_conversa(jid).await,
                     Comando::Enviar { chave, texto } => m.enviar(chave, texto),
+                    Comando::BaixarMidia(jid, arte) => m.baixar_agora(&jid, &arte),
                     Comando::Ligar(jid) => m.ligar_para(jid),
                     Comando::Atender => m.atender(),
                     Comando::Recusar => m.recusar(),
@@ -1072,6 +1629,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.r.estado = Estado::Pronto;
                         m.r.aviso.clear();
                         m.publicar();
+                        m.procurar_numeros();
                     }
                     Ev::Caiu(aviso) => {
                         m.r.aviso = aviso;
@@ -1110,12 +1668,68 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.sujo = true;
                         m.publicar();
                     }
-                    Ev::Historico(chats, nomes) => {
+                    Ev::Historico(chats, nomes, numeros) => {
                         m.a.nomes.extend(nomes);
+                        m.a.numeros.extend(numeros);
                         for (jid, c) in chats {
                             m.juntar(jid, c);
                         }
                         m.sujo = true;
+                        m.publicar();
+                    }
+                    Ev::Contato(jids, nome) => {
+                        for jid in jids {
+                            m.a.agenda.insert(jid, nome.clone());
+                        }
+                        m.sujo = true;
+                        m.publicar();
+                    }
+                    Ev::Numeros(pares) => {
+                        let novos = pares.into_iter().filter(|(lid, pn)| m.a.numeros.insert(lid.clone(), pn.clone()).as_ref() != Some(pn)).count();
+                        if novos > 0 {
+                            m.sujo = true;
+                            m.publicar();
+                        }
+                    }
+                    Ev::Foto(jid, id) => {
+                        m.a.fotos.insert(jid, id.unwrap_or_default());
+                        m.sujo = true;
+                        m.r.fotos += 1;
+                        m.publicar();
+                    }
+                    Ev::FotoMudou(jid) => {
+                        let conhecida = m.a.fotos.remove(&jid).is_some() || m.a.chats.contains_key(&jid);
+                        m.fotos_ja.remove(&jid);
+                        m.fotos_vistas.remove(&jid);
+                        if let Some(fila) = &m.fotos_fila {
+                            if conhecida {
+                                m.fotos_vistas.insert(jid.clone());
+                                let _ = fila.fundo.send(jid);
+                            }
+                        }
+                    }
+                    Ev::Arte => {
+                        m.r.fotos += 1;
+                        m.publicar();
+                    }
+                    Ev::Miniaturas(minis) => {
+                        let raiz = crate::covers::Cache::icons().root().to_path_buf();
+                        let ev = m.ev.clone();
+                        tokio::spawn(async move {
+                            let icones = crate::covers::Cache::icons();
+                            let mut novas = false;
+                            for (arte, jpeg) in minis {
+                                if !icones.get_exists(&arte) {
+                                    novas |= guardar_arte(jpeg, arte, raiz.clone()).await;
+                                }
+                            }
+                            if novas {
+                                let _ = ev.send(Ev::Arte);
+                            }
+                        });
+                    }
+                    Ev::MidiaFalhou(arte) => {
+                        m.r.midias_falharam.insert(arte);
                         m.publicar();
                     }
                     Ev::NomeGrupo(jid, nome) => {
@@ -1179,7 +1793,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         match r {
                             Ok(id) => {
                                 let grupo = eh_grupo(&jid);
-                                let msg = Msg { id, texto, minha: true, ts: agora(), autor: String::new(), de: String::new() };
+                                let msg = Msg { id, texto, minha: true, ts: agora(), ..Default::default() };
                                 m.juntar(jid, Chat { grupo, ts: msg.ts, msgs: vec![msg], ..Default::default() });
                                 m.sujo = true;
                             }
@@ -1241,5 +1855,176 @@ mod tests {
         m.juntar("a".into(), Chat { msgs: muitas, ..Default::default() });
         assert_eq!(m.a.chats["a"].msgs.len(), POR_CONVERSA);
         assert_eq!(m.a.chats["a"].msgs.last().unwrap().ts, 10 + POR_CONVERSA as u64 + 9);
+    }
+
+    fn mundo() -> Mundo {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (avisos, _a) = std::sync::mpsc::channel();
+        Mundo::novo(Arc::default(), Arc::default(), tx, avisos, Arquivo::default())
+    }
+
+    #[test]
+    fn quem_so_tem_lid_aparece_pelo_numero_e_pela_agenda() {
+        let mut m = mundo();
+        let lid = "987654321012345@lid";
+        let pn = "5511987654321@s.whatsapp.net";
+        m.juntar(lid.into(), Chat { msgs: vec![Msg { id: "1".into(), texto: "oi".into(), ts: 1, ..Default::default() }], ..Default::default() });
+        m.montar();
+        assert_eq!(m.r.lista[0].gamertag, "Contato", "sem mapeamento não há o que mostrar");
+        m.a.numeros.insert(lid.into(), pn.into());
+        m.montar();
+        assert_eq!(m.r.lista[0].gamertag, "+55 11 98765-4321");
+        assert_eq!(m.r.lista[0].presenca, "+55 11 98765-4321");
+        m.a.nomes.insert(pn.into(), "Perfil".into());
+        m.montar();
+        assert_eq!(m.r.lista[0].gamertag, "Perfil");
+        m.a.agenda.insert(pn.into(), "Mãe".into());
+        m.montar();
+        assert_eq!(m.r.lista[0].gamertag, "Mãe", "a agenda vence o nome do perfil");
+    }
+
+    #[test]
+    fn agenda_vence_o_nome_do_historico_so_em_conversa_a_dois() {
+        let mut m = mundo();
+        m.juntar("5511@s.whatsapp.net".into(), Chat { nome: "Antigo".into(), ts: 2, msgs: vec![Msg { id: "1".into(), ts: 2, ..Default::default() }], ..Default::default() });
+        m.juntar("1203@g.us".into(), Chat { nome: "Família".into(), grupo: true, ts: 1, msgs: vec![Msg { id: "2".into(), ts: 1, ..Default::default() }], ..Default::default() });
+        m.a.agenda.insert("5511@s.whatsapp.net".into(), "Novo".into());
+        m.a.agenda.insert("1203@g.us".into(), "Não usar".into());
+        m.montar();
+        assert_eq!(m.r.lista[0].gamertag, "Novo");
+        assert_eq!(m.r.lista[1].gamertag, "Família");
+    }
+
+    #[test]
+    fn autor_do_grupo_usa_a_agenda_e_a_foto_usa_o_id_guardado() {
+        let mut m = mundo();
+        let g = "1203@g.us";
+        let de = "111@lid";
+        m.a.numeros.insert(de.into(), "5511999998888@s.whatsapp.net".into());
+        m.a.agenda.insert("5511999998888@s.whatsapp.net".into(), "Tia".into());
+        m.a.fotos.insert(g.into(), "abc".into());
+        m.juntar(g.into(), Chat { grupo: true, msgs: vec![Msg { id: "1".into(), texto: "oi".into(), ts: 1, autor: "~tia".into(), de: de.into(), ..Default::default() }], ..Default::default() });
+        m.aberta = g.into();
+        m.montar();
+        assert_eq!(m.r.mensagens[0].autor, "Tia");
+        assert_eq!(m.r.lista[0].foto, chave_foto(g, "abc"));
+        m.a.fotos.insert(g.into(), String::new());
+        m.montar();
+        assert_eq!(m.r.lista[0].foto, "", "sem foto, sem chave");
+    }
+
+    #[test]
+    fn figurinha_vira_imagem_pela_chave_do_conteudo() {
+        let mut m = mundo();
+        let f = Midia { caminho: "/v/t62".into(), chave: vec![1; 32], enc: vec![2; 32], sha: vec![0xab, 0x01], tamanho: 10, ..Default::default() };
+        assert_eq!(f.arte(), "whatsapp-figurinha:ab01");
+        m.juntar("a@s.whatsapp.net".into(), Chat { msgs: vec![Msg { id: "1".into(), texto: "[Figurinha]".into(), ts: 1, midia: Some(f.clone()), ..Default::default() }], ..Default::default() });
+        m.aberta = "a@s.whatsapp.net".into();
+        m.montar();
+        assert_eq!(m.r.mensagens[0].imagem, f.arte());
+        assert_eq!(m.r.mensagens[0].texto, "[Figurinha]", "o texto fica para quando a imagem não baixar");
+        // E sobrevive ao arquivo guardado.
+        let json = serde_json::to_vec(&m.a).unwrap();
+        let volta: Arquivo = serde_json::from_slice(&json).unwrap();
+        assert_eq!(volta.chats["a@s.whatsapp.net"].msgs[0].midia.as_ref(), Some(&f));
+    }
+
+    #[test]
+    fn arquivo_antigo_sem_campos_novos_ainda_abre() {
+        let a: Arquivo = serde_json::from_str(r#"{"eu":"x","nomes":{},"chats":{"a":{"nome":"","grupo":false,"ts":1,"nao_lidas":0,"msgs":[{"id":"1","texto":"oi","minha":false,"ts":1,"autor":"","de":""}]}}}"#).unwrap();
+        assert!(a.agenda.is_empty() && a.numeros.is_empty() && a.fotos.is_empty());
+        assert!(a.chats["a"].msgs[0].midia.is_none());
+        // E a figurinha guardada antes do nome novo do campo.
+        let a: Arquivo = serde_json::from_str(r#"{"eu":"x","nomes":{},"chats":{"a":{"nome":"","grupo":false,"ts":1,"nao_lidas":0,"msgs":[{"id":"1","texto":"[Figurinha]","minha":false,"ts":1,"autor":"","de":"","figurinha":{"caminho":"/v","chave":[1],"enc":[],"sha":[171],"tamanho":1}}]}}}"#).unwrap();
+        let f = a.chats["a"].msgs[0].midia.as_ref().unwrap();
+        assert!(!f.foto);
+        assert_eq!(f.arte(), "whatsapp-figurinha:ab");
+    }
+
+    #[test]
+    fn foto_mandada_vai_no_balao_com_a_legenda() {
+        let mut m = mundo();
+        let f = Midia { caminho: "/v".into(), chave: vec![1], sha: vec![0xcd], tamanho: 10, foto: true, ..Default::default() };
+        assert_eq!(f.arte(), "whatsapp-foto:cd");
+        m.juntar("a@s.whatsapp.net".into(), Chat { msgs: vec![
+            Msg { id: "1".into(), texto: "[Foto] na praia".into(), ts: 1, midia: Some(f.clone()), ..Default::default() },
+            Msg { id: "2".into(), texto: "[Foto]".into(), ts: 2, midia: Some(f.clone()), ..Default::default() },
+        ], ..Default::default() });
+        m.aberta = "a@s.whatsapp.net".into();
+        m.montar();
+        assert!(m.r.mensagens[0].foto);
+        assert_eq!(m.r.mensagens[0].legenda, "na praia");
+        assert_eq!(m.r.mensagens[1].legenda, "");
+        assert_eq!(m.r.mensagens[0].foto_autor, "", "conversa a dois não tem foto ao lado");
+    }
+
+    #[test]
+    fn video_mostra_a_miniatura_e_abre_o_original() {
+        let mut m = mundo();
+        let v = Midia { caminho: "/v".into(), chave: vec![1], sha: vec![0xee], tamanho: 10, video: true, ..Default::default() };
+        let f = Midia { foto: true, video: false, ..v.clone() };
+        let g = Midia { video: false, ..v.clone() };
+        assert_eq!(v.arte(), "whatsapp-video:ee");
+        assert!(v.arquivo().to_string_lossy().ends_with(".mp4"));
+        assert!(f.arquivo().to_string_lossy().ends_with(".jpg"));
+        assert_ne!(v.arquivo(), f.arquivo(), "o mesmo conteúdo em tipos diferentes não se mistura");
+        m.juntar("a@s.whatsapp.net".into(), Chat { msgs: vec![
+            Msg { id: "1".into(), texto: "[Vídeo] gol".into(), ts: 1, midia: Some(v.clone()), ..Default::default() },
+            Msg { id: "2".into(), texto: "[Figurinha]".into(), ts: 2, midia: Some(g), ..Default::default() },
+        ], ..Default::default() });
+        m.aberta = "a@s.whatsapp.net".into();
+        m.montar();
+        let r = &m.r.mensagens;
+        assert!(r[0].video && !r[0].foto);
+        assert_eq!(r[0].legenda, "gol");
+        assert_eq!(r[0].imagem, v.arte());
+        assert_eq!(r[0].arquivo, v.arquivo().to_string_lossy());
+        assert_eq!(r[1].arquivo, "", "figurinha não abre na tela cheia");
+    }
+
+    #[test]
+    fn video_grande_demais_nem_entra() {
+        let v = Midia { tamanho: VIDEO_MAX + 1, video: true, ..Default::default() };
+        assert!(v.tamanho > v.limite());
+        assert!(VIDEO_FUNDO < VIDEO_MAX && MIDIA_MAX < VIDEO_MAX);
+    }
+
+    #[test]
+    fn no_grupo_cada_um_tem_a_propria_foto() {
+        let mut m = mundo();
+        let g = "1203@g.us";
+        m.a.numeros.insert("111@lid".into(), "5511999998888@s.whatsapp.net".into());
+        m.a.fotos.insert("5511999998888@s.whatsapp.net".into(), "f1".into());
+        m.a.fotos.insert("222@lid".into(), String::new());
+        m.juntar(g.into(), Chat { grupo: true, msgs: vec![
+            Msg { id: "1".into(), texto: "oi".into(), ts: 1, de: "111@lid".into(), ..Default::default() },
+            Msg { id: "2".into(), texto: "olá".into(), ts: 2, de: "222@lid".into(), ..Default::default() },
+            Msg { id: "3".into(), texto: "eu".into(), ts: 3, minha: true, de: "eu@lid".into(), ..Default::default() },
+        ], ..Default::default() });
+        m.aberta = g.into();
+        m.montar();
+        assert_eq!(m.r.mensagens[0].foto_autor, chave_foto("5511999998888@s.whatsapp.net", "f1"), "a foto achada pelo número de quem só tem LID");
+        assert_eq!(m.r.mensagens[1].foto_autor, "", "sem foto (ou escondida): fica a inicial");
+        assert_eq!(m.r.mensagens[2].foto_autor, "");
+        let quem: Vec<&str> = autores(&m.a.chats[g]).collect();
+        assert_eq!(quem, ["222@lid", "111@lid"], "os autores, sem a gente e sem repetir");
+    }
+
+    #[test]
+    fn proximo_da_fila_da_frente_primeiro() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let (f, mut ja, mut fundo) = filas::<u32>();
+            f.fundo.send(1).unwrap();
+            f.fundo.send(2).unwrap();
+            f.ja.send(9).unwrap();
+            assert_eq!(proximo(&mut ja, &mut fundo).await, Some(9));
+            assert_eq!(proximo(&mut ja, &mut fundo).await, Some(1));
+            f.ja.send(8).unwrap();
+            assert_eq!(proximo(&mut ja, &mut fundo).await, Some(8));
+            assert_eq!(proximo(&mut ja, &mut fundo).await, Some(2));
+            drop(f);
+            assert_eq!(proximo(&mut ja, &mut fundo).await, None);
+        });
     }
 }

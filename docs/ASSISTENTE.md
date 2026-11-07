@@ -65,6 +65,8 @@ Janelas com privilégios superiores aos da Vitrine e áreas de trabalho protegid
 inclusive UAC, são recusadas. A Vitrine não se eleva automaticamente.
 O aplicativo precisa rodar na sessão normal para receber entrada. O assistente não
 injeta DLLs em jogos, não modifica anti-cheats e não impede atalhos do sistema.
+O modo opcional [Jogo da TV sem foco](DUAS-TELAS.md) é um componente separado do
+assistente e usa uma DLL apenas nos perfis admitidos pelas verificações de compatibilidade.
 GameInput pode coexistir com atalhos do Windows; o botão Guide depende também do
 controle, driver e configuração do sistema. Não há garantia de 1000 Hz para todo controle.
 

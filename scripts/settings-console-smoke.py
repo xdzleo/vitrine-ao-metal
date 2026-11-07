@@ -70,23 +70,28 @@ try:
                 assert im.size == (width,height)
                 im.save(OUT/f'capture-{number}.png')
                 im.thumbnail((1920,1080)); im.save(OUT/f'preview-{number}.png')
-        counts = [2,2,1,2,3,2,2,3,1]
         checks = []
         def category(index):
             if not a.legacy and state()['settings_focus']=='Actions': send(8, settings_focus='Categories')
             while state()['settings_section'] != index:
                 current = state()['settings_section']
                 send(7 if current < index else 6, settings_section=current+(1 if current<index else -1))
-        for index,count in enumerate(counts):
+        action_positions = 0
+        for index in range(11):
             category(index); capture(index)
             if not a.legacy:
                 send(0,settings_focus='Actions',keyboard=False)
-                for at in range(count):
-                    if at: send(7,settings_action=at)
+                for _ in range(128):
+                    at = state()['settings_action']
+                    action_positions += 1
                     assert state()['settings_section']==index
+                    send(7)
+                    if state()['settings_action'] == at: break
+                    assert state()['settings_action'] == at + 1
+                else: raise AssertionError('Unbounded settings action list')
                 capture(20+index)
                 send(1,screen='Settings',settings_focus='Categories')
-        checks.append('all 9 categories and 18 action positions captured')
+        checks.append(f'all 11 categories and {action_positions} action positions inspected')
         if not a.legacy:
             def select(section, action):
                 category(section);send(9,settings_focus='Actions')
@@ -100,19 +105,22 @@ try:
             select(3,0);old=state()['sound_on'];send(0,sound_on=not old);capture(43)
             send(0,sound_on=old);checks.append('sound toggle applied and restored')
             for action,pref in [(1,'Xbox'),(2,'PlayStation'),(0,'Auto')]:
-                select(4,action);send(0,controller_icons=pref);capture(44+action)
+                select(5,action);send(0,controller_icons=pref);capture(44+action)
             checks.append('Xbox, PlayStation and automatic glyphs applied')
-            select(5,1);old=state()['bridge_auto'];send(0,bridge_auto=not old);send(0,bridge_auto=old)
+            select(5,3);old=state()['games_background'];send(0,games_background=not old)
+            capture(47);send(0,games_background=old)
+            checks.append('background-game toggle applied and restored without activating native injection')
+            select(6,1);old=state()['bridge_auto'];send(0,bridge_auto=not old);send(0,bridge_auto=old)
             checks.append('launcher assistant toggle applied and restored')
-            select(7,1);send(0,screen='SystemPanel');wait(lambda s:not s.get('system_busy',True));capture(50)
+            select(8,1);send(0,screen='SystemPanel');wait(lambda s:not s.get('system_busy',True));capture(50)
             # The fixture worker handles system operations, never host hardware.
             for page in ['Network','Storage','Boot','Updates','Audio']:
                 send(5,system_page=page);wait(lambda s:not s.get('system_busy',True))
             capture(51);send(1,screen='Settings')
-            select(8,0);send(0,screen='SystemPanel',system_page='Emulators')
+            select(9,0);send(0,screen='SystemPanel',system_page='Emulators')
             wait(lambda s:not s.get('system_busy',True));capture(52);send(1,screen='Settings')
             checks.append('system pages and Classics open and return')
-            select(7,2);send(0,page='Confirm(Exit)');send(1,page='Power')
+            select(8,2);send(0,page='Confirm(Exit)');send(1,page='Power')
             for _ in range(100): send(1)
             checks.append('explicit exit confirmation and 100 Back presses preserve process')
         report = {'size':[width,height], 'binary':str(a.binary), 'hidden_throughout':True,

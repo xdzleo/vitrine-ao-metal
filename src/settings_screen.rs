@@ -250,6 +250,17 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::SPEED,
             End::Toggle(ui.animations_always),
         ),
+        // Um aparelho por linha, depois dos símbolos e da opção de jogo sem foco.
+        (Section::Controle, i) if i >= 4 => (
+            "",
+            "",
+            match ui.aparelhos.get(i - 4).map(|a| a.tipo) {
+                Some(crate::aparelhos::Tipo::Controle) => icon::GAME,
+                Some(crate::aparelhos::Tipo::Mouse) => icon::APPS,
+                _ => icon::KEY,
+            },
+            End::Arrow,
+        ),
         (Section::Controle, 0) => (
             "Detectar automaticamente",
             "Os atalhos acompanham o controle conectado.",
@@ -262,6 +273,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::GAME,
             End::Radio(ui.controller_icons == Preference::Xbox),
         ),
+        (Section::Controle, 3) => (
+            "Jogo da TV sem foco",
+            "Em duas telas, mantém jogos compatíveis no controle enquanto o PC é usado.",
+            icon::GAME,
+            End::Toggle(ui.games_background),
+        ),
         (Section::Controle, _) => (
             "PlayStation",
             "Exibir os símbolos coloridos dos botões PlayStation.",
@@ -273,6 +290,18 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             "Controle o launcher usando o assistente da Vitrine.",
             icon::PLAY,
             End::Arrow,
+        ),
+        (Section::Aplicativos, 3) => (
+            "Conquistas também na Steam",
+            "Conquista de repack ou do Xbox é desbloqueada no mesmo jogo da sua conta Steam.",
+            icon::GAME,
+            End::Toggle(ui.steam_bridge),
+        ),
+        (Section::Aplicativos, 2) => (
+            "Overlay da Steam desligado",
+            "Sem Shift+Tab nem avisos da Steam no jogo. Fecha e reabre a Steam para aplicar.",
+            icon::GAME,
+            End::Toggle(ui.steam_overlay_off),
         ),
         (Section::Aplicativos, _) => (
             "Assistente automático",
@@ -356,14 +385,14 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::LIBRARY,
             End::Arrow,
         ),
-        // Um monitor por linha: nome e modo vêm de `ui.monitors` no desenho.
-        (Section::Tela, i) if i < ui.monitors.len() => (
+        // Inclui saídas conectadas que o Windows desativou em "Somente 1".
+        (Section::Tela, i) if i < screen_choices(ui).len() => (
             "",
             "",
             icon::MONITOR,
-            End::Radio(crate::monitors::index_of(&ui.monitors, &ui.monitor_id) == Some(i)),
+            End::Radio(crate::monitors::index_of(screen_choices(ui), &ui.monitor_id) == Some(i)),
         ),
-        (Section::Tela, i) if i == ui.monitors.len() => (
+        (Section::Tela, i) if i == screen_choices(ui).len() => (
             "Jogos sempre nesta tela",
             "Ela vira a tela principal do Windows, e janelas de jogo abertas em outra tela vêm para cá.",
             icon::GAME,
@@ -422,11 +451,16 @@ pub fn linha_conta(ui: &UiState, i: usize) -> Option<LinhaConta<'_>> {
     ui.xbox_contas.get(k - ui.loja_contas.len()).map(|c| LinhaConta::Xbox(c))
 }
 
+pub fn screen_choices(ui: &UiState) -> &[crate::monitors::Monitor] {
+    if ui.monitor_choices.is_empty() { &ui.monitors } else { &ui.monitor_choices }
+}
+
 pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => ui.monitors.len() + 2,
+        Section::Tela => screen_choices(ui).len() + 2,
+        Section::Controle => section.actions() + ui.aparelhos.len(),
         _ => section.actions(),
     }
 }
@@ -828,8 +862,27 @@ pub fn draw(
                 let row = action(section, i, ui);
                 // Monitores: o nome e o modo são de agora, não texto fixo.
                 let mut screen_detail = Label::new();
-                let (title, detail) = match (section, ui.monitors.get(i)) {
+                let mut aparelho_titulo = Label::new();
+                let (title, detail) = match (section, screen_choices(ui).get(i)) {
+                    (Section::Controle, _) if i >= 4 && i - 4 < ui.aparelhos.len() => {
+                        let a = &ui.aparelhos[i - 4];
+                        let _ = write!(aparelho_titulo, "{} · {}", a.tipo.nome(), a.nome);
+                        let console = crate::monitors::index_of(&ui.monitors, &ui.monitor_id).map(|k| ui.monitors[k].id.clone()).unwrap_or_default();
+                        match ui.aparelho_escolhas.tela_de(a, &ui.monitors, &ui.monitor_id) {
+                            _ if ui.monitors.len() < 2 => { let _ = write!(screen_detail, "Ligue uma segunda tela para separar os aparelhos"); }
+                            Some(m) if m.id == console && a.tipo != crate::aparelhos::Tipo::Controle && !crate::interception::pronto() => {
+                                let _ = write!(screen_detail, "Na tela do console ({}) · precisa do driver de teclado e mouse", m.name);
+                            }
+                            Some(m) if m.id == console => { let _ = write!(screen_detail, "Na tela do console ({}) · aperte para trocar", m.name); }
+                            Some(m) => { let _ = write!(screen_detail, "Na tela {} (Windows) · aperte para trocar", m.name); }
+                            None => {}
+                        }
+                        (aparelho_titulo.text(), screen_detail.text())
+                    }
                     (Section::Tela, Some(screen)) => {
+                        if screen.width() == 0 || screen.height() == 0 {
+                            let _ = write!(screen_detail, "Conectada, mas desativada no Windows · aperte para ativar e usar no console");
+                        } else {
                         let _ = write!(
                             screen_detail,
                             "{} × {} · {} Hz{}",
@@ -838,6 +891,7 @@ pub fn draw(
                             screen.hz,
                             if screen.primary { " · principal do Windows" } else { "" }
                         );
+                        }
                         (screen.name.as_str(), screen_detail.text())
                     }
                     // As contas guardadas: o e-mail e o que apertar faz.
