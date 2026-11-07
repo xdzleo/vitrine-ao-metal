@@ -1,0 +1,568 @@
+//! O PAINEL DO PERFIL, aberto pela foto no topo da tela inicial: a pessoa, os números
+//! dela e a lista de TODOS os jogos com conquistas, como a aba de jogos do perfil num
+//! console. Uma aba para o Xbox e outra para o RetroAchievements; A num jogo abre a
+//! lista de conquistas dele. Os dados vêm de `perfil.rs`, baixados pela thread do Xbox.
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::{
+    console_layout::text,
+    glass,
+    layout::{Fonts, QuadList, Screen, UiState},
+    library_screen::{footer, frame, top_bar, FOOT_GAP, FOOT_H},
+    motion::{self, mix_color},
+    perfil::{Conquista, Jogo, Perfil},
+    text::Atlas,
+    theme::{alpha, Color, Theme},
+};
+
+pub const ABAS: [&str; 2] = ["Xbox", "RetroAchievements"];
+
+/// O estado da tela. Os dados são o retrato da thread do Xbox; o resto é navegação.
+#[derive(Clone, Default)]
+pub struct Tela {
+    pub dados: Option<Arc<Perfil>>,
+    /// 0..=100 enquanto baixa.
+    pub pct: Option<u8>,
+    /// A etapa do download, ou o erro do último.
+    pub etapa: String,
+    pub aba: usize,
+    /// O jogo em foco em cada aba.
+    pub sel: [usize; 2],
+    /// O jogo aberto (índice na aba), com a lista de conquistas na frente.
+    pub jogo: Option<usize>,
+    pub sel_conquista: usize,
+    /// Endereço da arte → fatia no vetor de ícones (-1 enquanto não subiu).
+    pub icones: HashMap<String, i32>,
+    /// De onde a pessoa veio, para o B voltar.
+    pub voltar: Option<(Screen, crate::console_model::Page)>,
+    /// Jogos cuja lista já foi pedida nesta sessão (os que vieram sem ela).
+    pub pedidos: HashSet<u64>,
+}
+
+/// O que a navegação pede para o laço fazer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pedido {
+    Nada,
+    Sair,
+    Atualizar,
+    /// A lista de um jogo que veio sem ela.
+    Lista { title_id: u64, x360: bool },
+}
+
+/// A entrada do controle, já reduzida ao que esta tela usa.
+#[derive(Default, Clone, Copy)]
+pub struct Entrada {
+    pub up: u32,
+    pub down: u32,
+    pub left: u32,
+    pub right: u32,
+    pub accept: bool,
+    pub back: bool,
+    pub tab_prev: bool,
+    pub tab_next: bool,
+    pub atualizar: bool,
+}
+
+impl Tela {
+    pub fn jogos(&self) -> &[Jogo] {
+        match &self.dados {
+            Some(p) if self.aba == 1 => &p.retro,
+            Some(p) => &p.jogos,
+            None => &[],
+        }
+    }
+
+    pub fn jogo_aberto(&self) -> Option<&Jogo> {
+        self.jogo.and_then(|i| self.jogos().get(i))
+    }
+
+    /// Ao abrir: começa pela aba que tem jogos, no topo da lista.
+    pub fn abrir(&mut self, voltar: (Screen, crate::console_model::Page)) {
+        self.voltar = Some(voltar);
+        self.jogo = None;
+        self.sel_conquista = 0;
+        if let Some(p) = &self.dados {
+            if p.jogos.is_empty() && !p.retro.is_empty() {
+                self.aba = 1;
+            }
+        }
+    }
+
+    pub fn entrada(&mut self, e: Entrada) -> Pedido {
+        if self.jogo.is_some() {
+            if e.back {
+                self.jogo = None;
+                return Pedido::Nada;
+            }
+            let n = self.jogo_aberto().map_or(0, |j| j.conquistas.len());
+            // Esquerda e direita pulam de oito em oito (uma tela).
+            let passo = e.down as usize + e.right as usize * 8;
+            let volta = e.up as usize + e.left as usize * 8;
+            self.sel_conquista = (self.sel_conquista + passo).saturating_sub(volta).min(n.saturating_sub(1));
+            if e.atualizar {
+                return Pedido::Atualizar;
+            }
+            return Pedido::Nada;
+        }
+        if e.back {
+            return Pedido::Sair;
+        }
+        if e.tab_prev || e.tab_next {
+            self.aba = 1 - self.aba;
+            return Pedido::Nada;
+        }
+        if e.atualizar {
+            return Pedido::Atualizar;
+        }
+        let n = self.jogos().len();
+        // Sem jogos ainda (o perfil não chegou), nada a mover: a posição pedida fica.
+        if n == 0 {
+            return Pedido::Nada;
+        }
+        let aba = self.aba;
+        let passo = e.down as usize + e.right as usize * 5;
+        let volta = e.up as usize + e.left as usize * 5;
+        self.sel[aba] = (self.sel[aba] + passo).saturating_sub(volta).min(n.saturating_sub(1));
+        if e.accept && n > 0 {
+            let i = self.sel[aba];
+            self.jogo = Some(i);
+            self.sel_conquista = 0;
+            let j = &self.jogos()[i];
+            let (id, x360, vazio) = (j.title_id, j.x360, j.conquistas.is_empty());
+            if aba == 0 && vazio && self.pedidos.insert(id) {
+                return Pedido::Lista { title_id: id, x360 };
+            }
+        }
+        Pedido::Nada
+    }
+
+    /// Os endereços de arte que a tela mostra agora (e um pouco em volta), na ordem.
+    pub fn artes_visiveis(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.dados {
+            if !p.avatar.is_empty() {
+                out.push(p.avatar.clone());
+            }
+        }
+        if let Some(j) = self.jogo_aberto() {
+            if !j.imagem.is_empty() {
+                out.push(j.imagem.clone());
+            }
+            let ini = self.sel_conquista.saturating_sub(10);
+            out.extend(j.conquistas.iter().skip(ini).take(24).map(|c| c.icone.clone()).filter(|u| !u.is_empty()));
+        } else {
+            let sel = self.sel[self.aba];
+            let ini = sel.saturating_sub(8);
+            out.extend(self.jogos().iter().skip(ini).take(20).map(|j| j.imagem.clone()).filter(|u| !u.is_empty()));
+        }
+        out
+    }
+
+    pub fn slot(&self, url: &str) -> i32 {
+        if url.is_empty() {
+            return -1;
+        }
+        self.icones.get(url).copied().unwrap_or(-1)
+    }
+}
+
+/// 485899 → "485.899".
+pub fn milhar(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "2025-03-14" → "14/03/2025".
+fn data_br(iso: &str) -> String {
+    let p: Vec<&str> = iso.split('-').collect();
+    if p.len() == 3 { format!("{}/{}/{}", p[2], p[1], p[0]) } else { iso.to_owned() }
+}
+
+/// Um troféu pequeno, desenhado (a fonte de ícones não tem um).
+fn trofeu(list: &mut QuadList, x: f32, y: f32, h: f32, cor: Color) {
+    let w = h * 0.8;
+    list.rect(x + w * 0.12, y, w * 0.76, h * 0.5, cor, h * 0.22);
+    list.rect(x, y + h * 0.06, w * 0.18, h * 0.26, cor, h * 0.08);
+    list.rect(x + w * 0.82, y + h * 0.06, w * 0.18, h * 0.26, cor, h * 0.08);
+    list.rect(x + w * 0.42, y + h * 0.48, w * 0.16, h * 0.26, cor, 0.0);
+    list.rect(x + w * 0.22, y + h * 0.74, w * 0.56, h * 0.2, cor, h * 0.05);
+}
+
+/// O selo do placar: "G" num círculo, como no console; "P" para os pontos do RetroAchievements.
+fn selo(list: &mut QuadList, font: &crate::text::Font, x: f32, y: f32, d: f32, letra: &str, cor: Color) {
+    list.rect(x, y, d, d, cor, d * 0.5);
+    list.text(font, x + (d - font.measure(letra)) * 0.5, y + (d - font.line_height) * 0.5, letra, glass::INK);
+}
+
+fn capa(list: &mut QuadList, x: f32, y: f32, d: f32, slot: i32, raio: f32, cor: Color) {
+    if slot >= 0 {
+        list.icon(x, y, d, d, slot as u32, raio);
+    } else {
+        list.rect(x, y, d, d, alpha(mix_color(glass::INK, cor, 0.35), 0.9), raio);
+    }
+}
+
+pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
+    let f = frame(width, height);
+    let s = f.s;
+    let accent = glass::tint(2);
+    glass::backdrop_with_art(list, width, height, accent, 0.45, if ui.console_art { 0.16 } else { 0.0 });
+    top_bar(list, theme, atlas, fonts, ui, f);
+    let t = &ui.perfil;
+    let enter = |k: usize| ui.motion.screen_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
+    let title = atlas.font(fonts.settings_title);
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let micro_bold = atlas.font(fonts.micro_bold);
+    let big = atlas.font(fonts.detail_value);
+    let foot_y = height - FOOT_GAP * s - FOOT_H * s;
+    let retro = t.aba == 1;
+    let ponto = if retro { "P" } else { "G" };
+
+    /* ---------------- quem é: foto, nome e os números ---------------- */
+    let at = list.mark();
+    let ty = 132.0 * s;
+    let d = 104.0 * s;
+    let p = t.dados.as_deref();
+    let avatar = p.map(|p| t.slot(&p.avatar)).unwrap_or(ui.avatar);
+    if avatar >= 0 {
+        list.icon(f.x, ty, d, d, avatar as u32, d * 0.5);
+        list.glass(f.x, ty, d, d, glass::INK_CLEAR, alpha(accent, 0.9), 2.5 * s, d * 0.5);
+    } else {
+        glass::orb(list, f.x, ty, d, accent, s);
+    }
+    let nx = f.x + d + 28.0 * s;
+    let nome = if retro {
+        p.map(|p| p.retro_usuario.as_str()).filter(|n| !n.is_empty()).unwrap_or("RetroAchievements")
+    } else {
+        p.map(|p| p.gamertag.as_str()).filter(|n| !n.is_empty()).or(ui.gamertag.as_deref()).unwrap_or("Seu perfil")
+    };
+    text(list, title, nx, ty + 4.0 * s, nome, 760.0 * s, glass::TEXT);
+    let jogos = t.jogos();
+    let obtidas: u64 = jogos.iter().map(|j| j.obtidas as u64).sum();
+    let completos = jogos.iter().filter(|j| j.total > 0 && j.obtidas >= j.total).count();
+    let pontos: u64 = if retro {
+        jogos.iter().map(|j| j.gs as u64).sum()
+    } else {
+        p.and_then(|p| p.gamerscore.parse().ok()).unwrap_or_else(|| jogos.iter().map(|j| j.gs as u64).sum())
+    };
+    let ly = ty + 4.0 * s + title.line_height + 6.0 * s;
+    let mut lx = nx;
+    let sd = 30.0 * s;
+    selo(list, micro_bold, lx, ly + (body.line_height - sd) * 0.5, sd, ponto, glass::TEXT);
+    lx += sd + 10.0 * s;
+    let txt = milhar(pontos);
+    list.text(body, lx, ly, &txt, glass::TEXT);
+    lx += body.measure(&txt) + 34.0 * s;
+    trofeu(list, lx, ly + (body.line_height - 26.0 * s) * 0.5, 26.0 * s, glass::TEXT);
+    lx += 32.0 * s;
+    let resumo = format!("{}   ·   {} jogos   ·   {} completos", milhar(obtidas), milhar(jogos.len() as u64), milhar(completos as u64));
+    list.text(body, lx, ly, &resumo, glass::SOFT);
+
+    // As abas, à direita, como na tela de amigos.
+    let tab_h = 64.0 * s;
+    let tab_y = ty + (d - tab_h) * 0.5;
+    let larguras: [f32; 2] = std::array::from_fn(|i| body.measure(ABAS[i]) + 64.0 * s);
+    let total: f32 = larguras.iter().sum::<f32>() + 12.0 * s;
+    let tx0 = f.x + f.w - total - 130.0 * s;
+    glass::panel(list, tx0, tab_y, total, tab_h, tab_h * 0.5, s);
+    let mut tx = tx0 + 6.0 * s;
+    for (i, nome) in ABAS.iter().enumerate() {
+        if i == t.aba {
+            glass::lens(list, tx, tab_y + 6.0 * s, larguras[i], tab_h - 12.0 * s, (tab_h - 12.0 * s) * 0.5, 1.0, accent, s);
+        }
+        list.text(body, tx + 32.0 * s, tab_y + (tab_h - body.line_height) * 0.5, nome, if i == t.aba { glass::TEXT } else { glass::SOFT });
+        tx += larguras[i];
+    }
+    list.prompt(micro, ui, tx0 + total + 18.0 * s, tab_y + (tab_h - micro.line_height) * 0.5, "[LB] [RB]", glass::SOFT);
+
+    // O download em andamento: a barra e a etapa, logo abaixo.
+    let mut y0 = ty + d + 34.0 * s;
+    if let Some(pct) = t.pct {
+        let bw = f.w;
+        list.rect(f.x, y0, bw, 8.0 * s, alpha(glass::WHITE, 0.10), 4.0 * s);
+        list.rect(f.x, y0, bw * pct as f32 / 100.0, 8.0 * s, accent, 4.0 * s);
+        let linha = format!("Baixando o perfil  {pct}%   ·   {}", t.etapa);
+        text(list, micro, f.x, y0 + 16.0 * s, &linha, bw, glass::SOFT);
+        y0 += 16.0 * s + micro.line_height + 18.0 * s;
+    } else if !t.etapa.is_empty() {
+        text(list, micro, f.x, y0, &format!("O perfil não foi atualizado: {}", t.etapa), f.w, theme.yellow);
+        y0 += micro.line_height + 18.0 * s;
+    } else if let Some(p) = p {
+        if !p.baixado_em.is_empty() {
+            text(list, micro, f.x, y0, &format!("Atualizado em {}", p.baixado_em), f.w, glass::FAINT);
+            y0 += micro.line_height + 18.0 * s;
+        }
+    }
+    let e = enter(0);
+    list.shift_fade(at, 0.0, (1.0 - e) * 28.0 * s, e);
+
+    let at = list.mark();
+    match t.jogo_aberto() {
+        Some(j) => conquistas(list, theme, atlas, fonts, t, j, f.x, y0, f.w, foot_y - 20.0 * s - y0, s, accent, ponto),
+        None => lista(list, atlas, fonts, ui, t, f.x, y0, f.w, foot_y - 20.0 * s - y0, s, accent, ponto, big),
+    }
+    let e = enter(1);
+    list.shift_fade(at, 0.0, (1.0 - e) * 28.0 * s, e);
+
+    let dicas = if t.jogo.is_some() {
+        "[DPAD] Rolar   [X] Atualizar   [B] Voltar aos jogos"
+    } else {
+        "[A] Ver conquistas   [X] Atualizar perfil   [LB] [RB] Xbox / RetroAchievements   [B] Voltar"
+    };
+    footer(list, atlas, fonts, ui, f, height, accent, dicas);
+}
+
+/// A lista dos jogos: capa, nome, conquistas, placar, barra e porcentagem.
+#[allow(clippy::too_many_arguments)]
+fn lista(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, t: &Tela, x: f32, y0: f32, w: f32, h: f32, s: f32, accent: Color, ponto: &str, big: &crate::text::Font) {
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let micro_bold = atlas.font(fonts.micro_bold);
+    let jogos = t.jogos();
+    if jogos.is_empty() {
+        glass::panel(list, x, y0, w, 220.0 * s, 40.0 * s, s);
+        let msg = match (t.aba, t.pct.is_some(), t.dados.as_ref()) {
+            (_, true, _) => "Baixando o seu perfil. Os jogos aparecem aqui quando terminar.",
+            (1, _, Some(p)) if p.retro_usuario.is_empty() => "Entre no RetroAchievements (Configurações → Emuladores) e aperte X para trazer seus jogos retrô.",
+            (1, _, _) => "Nenhum jogo com conquista no RetroAchievements ainda.",
+            (_, _, None) if ui.gamertag.is_none() => "Entre na conta do Xbox ou no RetroAchievements e aperte X para baixar o seu perfil.",
+            _ => "Aperte X para baixar o seu perfil.",
+        };
+        text(list, body, x + 44.0 * s, y0 + 110.0 * s - body.line_height * 0.5, msg, w - 88.0 * s, glass::SOFT);
+        return;
+    }
+    let row_h = 128.0 * s;
+    let pitch = 140.0 * s;
+    let cabem = ((h + (pitch - row_h)) / pitch).floor().max(1.0) as usize;
+    let sel = t.sel[t.aba].min(jogos.len() - 1);
+    // O foco fica a uma linha do pé enquanto dá, para ver o próximo.
+    let primeira = sel.saturating_sub(cabem.saturating_sub(2)).min(jogos.len().saturating_sub(cabem));
+    let lw = w - 24.0 * s;
+    for (pos, i) in (primeira..jogos.len()).take(cabem).enumerate() {
+        let j = &jogos[i];
+        let y = y0 + pos as f32 * pitch;
+        let foco = i == sel;
+        let r = 22.0 * s;
+        if foco {
+            glass::lens(list, x, y, lw, row_h, r, 1.0, accent, s);
+            list.glass(x, y, lw, row_h, [0.0; 4], alpha(accent, 0.95), 3.0 * s, r);
+        } else {
+            glass::panel(list, x, y, lw, row_h, r, s);
+        }
+        capa(list, x, y, row_h, t.slot(&j.imagem), r, accent);
+        let tx = x + row_h + 30.0 * s;
+        let pct = j.porcento();
+        let pct_txt = format!("{pct}%");
+        let pct_w = big.measure(&pct_txt);
+        let fim = x + lw - 30.0 * s;
+        text(list, body, tx, y + 18.0 * s, &j.nome, fim - tx - 20.0 * s, glass::TEXT);
+        // Segunda linha: troféu + obtidas, selo + placar, e o console nos retrô.
+        let ly = y + 18.0 * s + body.line_height + 10.0 * s;
+        let mut lx = tx;
+        trofeu(list, lx, ly + (micro.line_height - 22.0 * s) * 0.5, 22.0 * s, glass::TEXT);
+        lx += 30.0 * s;
+        let n = format!("{}/{}", j.obtidas, j.total);
+        list.text(micro, lx, ly, &n, glass::TEXT);
+        lx += micro.measure(&n).max(110.0 * s) + 36.0 * s;
+        let sd = 24.0 * s;
+        selo(list, micro_bold, lx, ly + (micro.line_height - sd) * 0.5, sd, ponto, glass::TEXT);
+        lx += sd + 10.0 * s;
+        let g = format!("{}/{}", milhar(j.gs as u64), milhar(j.gs_total as u64));
+        list.text(micro, lx, ly, &g, glass::TEXT);
+        lx += micro.measure(&g) + 36.0 * s;
+        if !j.plataforma.is_empty() {
+            text(list, micro, lx, ly, &j.plataforma, fim - pct_w - lx - 30.0 * s, glass::SOFT);
+        }
+        // A barra de progresso no pé da linha e a porcentagem grande à direita.
+        let by = y + row_h - 26.0 * s;
+        let bw = fim - tx - pct_w - 30.0 * s;
+        list.rect(tx, by, bw, 6.0 * s, alpha(glass::WHITE, 0.14), 3.0 * s);
+        if pct > 0 {
+            list.rect(tx, by, (bw * pct as f32 / 100.0).max(6.0 * s), 6.0 * s, accent, 3.0 * s);
+        }
+        let cor = if pct >= 100 { mix_color(accent, glass::WHITE, 0.35) } else { glass::TEXT };
+        list.text(big, fim - pct_w, y + row_h - 18.0 * s - big.line_height, &pct_txt, cor);
+    }
+    if jogos.len() > cabem {
+        let trilho = cabem as f32 * pitch - (pitch - row_h);
+        let alto = (trilho * cabem as f32 / jogos.len() as f32).max(30.0 * s);
+        let topo = y0 + (trilho - alto) * (sel as f32 / (jogos.len() - 1).max(1) as f32);
+        list.rect(x + w - 8.0 * s, y0, 4.0 * s, trilho, alpha(glass::WHITE, 0.08), 2.0 * s);
+        list.rect(x + w - 8.0 * s, topo, 4.0 * s, alto, alpha(glass::WHITE, 0.45), 2.0 * s);
+    }
+}
+
+/// Um jogo aberto: o resumo à esquerda e a lista de conquistas à direita.
+#[allow(clippy::too_many_arguments)]
+fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, t: &Tela, j: &Jogo, x: f32, y0: f32, w: f32, h: f32, s: f32, accent: Color, ponto: &str) {
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let micro_bold = atlas.font(fonts.micro_bold);
+    let big = atlas.font(fonts.detail_value);
+
+    // O resumo.
+    let lw = 440.0 * s;
+    glass::panel(list, x, y0, lw, h, 32.0 * s, s);
+    let cd = lw - 64.0 * s;
+    capa(list, x + 32.0 * s, y0 + 32.0 * s, cd, t.slot(&j.imagem), 20.0 * s, accent);
+    let mut y = y0 + 32.0 * s + cd + 22.0 * s;
+    let tw = lw - 64.0 * s;
+    let mut linhas = 0;
+    crate::social_screen::quebrar(body, &j.nome, tw, |l| {
+        if linhas < 2 {
+            list.text(body, x + 32.0 * s, y, l, glass::TEXT);
+            y += body.line_height;
+        }
+        linhas += 1;
+    });
+    if !j.plataforma.is_empty() {
+        list.text(micro, x + 32.0 * s, y, &j.plataforma, glass::SOFT);
+        y += micro.line_height;
+    }
+    y += 14.0 * s;
+    let pct = j.porcento();
+    list.text(big, x + 32.0 * s, y, &format!("{pct}%"), glass::TEXT);
+    y += big.line_height + 6.0 * s;
+    list.rect(x + 32.0 * s, y, tw, 8.0 * s, alpha(glass::WHITE, 0.14), 4.0 * s);
+    if pct > 0 {
+        list.rect(x + 32.0 * s, y, (tw * pct as f32 / 100.0).max(8.0 * s), 8.0 * s, accent, 4.0 * s);
+    }
+    y += 26.0 * s;
+    trofeu(list, x + 32.0 * s, y + (micro.line_height - 22.0 * s) * 0.5, 22.0 * s, glass::TEXT);
+    list.text(micro, x + 62.0 * s, y, &format!("{} de {} conquistas", j.obtidas, j.total), glass::TEXT);
+    y += micro.line_height + 8.0 * s;
+    selo(list, micro_bold, x + 32.0 * s, y + (micro.line_height - 22.0 * s) * 0.5, 22.0 * s, ponto, glass::TEXT);
+    list.text(micro, x + 62.0 * s, y, &format!("{} de {}", milhar(j.gs as u64), milhar(j.gs_total as u64)), glass::TEXT);
+
+    // A lista.
+    let rx = x + lw + 28.0 * s;
+    let rw = w - lw - 28.0 * s;
+    let lista = &j.conquistas;
+    if lista.is_empty() {
+        glass::panel(list, rx, y0, rw, 200.0 * s, 32.0 * s, s);
+        let msg = if j.x360 && j.obtidas == 0 { "Jogo de Xbox 360: a lista mostra só as conquistas obtidas, e ainda não há nenhuma." } else { "Baixando as conquistas deste jogo..." };
+        text(list, body, rx + 40.0 * s, y0 + 100.0 * s - body.line_height * 0.5, msg, rw - 80.0 * s, glass::SOFT);
+        return;
+    }
+    let row_h = 100.0 * s;
+    let pitch = 110.0 * s;
+    let cabem = ((h + (pitch - row_h)) / pitch).floor().max(1.0) as usize;
+    let sel = t.sel_conquista.min(lista.len() - 1);
+    let primeira = sel.saturating_sub(cabem.saturating_sub(2)).min(lista.len().saturating_sub(cabem));
+    let lw2 = rw - 24.0 * s;
+    for (pos, i) in (primeira..lista.len()).take(cabem).enumerate() {
+        let c: &Conquista = &lista[i];
+        let y = y0 + pos as f32 * pitch;
+        let r = 20.0 * s;
+        if i == sel {
+            glass::lens(list, rx, y, lw2, row_h, r, 1.0, accent, s);
+        } else {
+            glass::panel(list, rx, y, lw2, row_h, r, s);
+        }
+        let d = row_h - 24.0 * s;
+        let ox = rx + 12.0 * s;
+        let slot = t.slot(&c.icone);
+        if slot >= 0 {
+            list.icon(ox, y + 12.0 * s, d, d, slot as u32, 14.0 * s);
+            if !c.obtida {
+                // A que falta: a arte apagada.
+                list.rect(ox, y + 12.0 * s, d, d, alpha(glass::INK, 0.62), 14.0 * s);
+            }
+        } else {
+            list.rect(ox, y + 12.0 * s, d, d, alpha(glass::WHITE, 0.08), 14.0 * s);
+            trofeu(list, ox + d * 0.3, y + 12.0 * s + d * 0.28, d * 0.44, if c.obtida { glass::TEXT } else { glass::FAINT });
+        }
+        let tx = ox + d + 22.0 * s;
+        let dir = 250.0 * s;
+        let max = lw2 - (tx - rx) - dir;
+        let (nome, desc) = if c.secreta { ("Conquista secreta", "Continue jogando para descobrir.") } else { (c.nome.as_str(), c.descricao.as_str()) };
+        text(list, body, tx, y + 14.0 * s, nome, max, if c.obtida { glass::TEXT } else { glass::SOFT });
+        text(list, micro, tx, y + 14.0 * s + body.line_height + 4.0 * s, desc, max, glass::SOFT);
+        // À direita: o placar e a data (ou o cadeado).
+        let fim = rx + lw2 - 26.0 * s;
+        let g = c.gs.to_string();
+        let sd = 24.0 * s;
+        let gw = micro_bold.measure(&g);
+        list.text(micro_bold, fim - gw, y + 18.0 * s, &g, glass::TEXT);
+        selo(list, micro_bold, fim - gw - 10.0 * s - sd, y + 18.0 * s + (micro_bold.line_height - sd) * 0.5, sd, ponto, glass::TEXT);
+        let segunda = if c.obtida {
+            if c.data.is_empty() { "Obtida".to_owned() } else { format!("Obtida em {}", data_br(&c.data)) }
+        } else if c.raridade >= 0.0 {
+            format!("Bloqueada · {:.1}% têm", c.raridade)
+        } else {
+            "Bloqueada".to_owned()
+        };
+        let cor = if c.obtida { mix_color(theme.green, glass::WHITE, 0.3) } else { glass::FAINT };
+        let sw = micro.measure(&segunda);
+        list.text(micro, fim - sw, y + row_h - 18.0 * s - micro.line_height, &segunda, cor);
+    }
+    if lista.len() > cabem {
+        let trilho = cabem as f32 * pitch - (pitch - row_h);
+        let alto = (trilho * cabem as f32 / lista.len() as f32).max(30.0 * s);
+        let topo = y0 + (trilho - alto) * (sel as f32 / (lista.len() - 1).max(1) as f32);
+        list.rect(rx + rw - 8.0 * s, y0, 4.0 * s, trilho, alpha(glass::WHITE, 0.08), 2.0 * s);
+        list.rect(rx + rw - 8.0 * s, topo, 4.0 * s, alto, alpha(glass::WHITE, 0.45), 2.0 * s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tela() -> Tela {
+        let jogo = |id: u64, n: usize| Jogo { title_id: id, total: n as u32, conquistas: (0..n).map(|_| Conquista::default()).collect(), ..Default::default() };
+        let mut sem_lista = jogo(3, 0);
+        sem_lista.total = 10;
+        Tela {
+            dados: Some(Arc::new(Perfil { jogos: vec![jogo(1, 30), jogo(2, 5), sem_lista], retro: vec![jogo(9, 4)], ..Default::default() })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn navega_abre_e_volta() {
+        let mut t = tela();
+        assert_eq!(t.entrada(Entrada { down: 9, ..Default::default() }), Pedido::Nada);
+        assert_eq!(t.sel[0], 2, "para no último");
+        // Jogo sem lista: abrir pede a lista uma vez só.
+        assert_eq!(t.entrada(Entrada { accept: true, ..Default::default() }), Pedido::Lista { title_id: 3, x360: false });
+        t.entrada(Entrada { back: true, ..Default::default() });
+        assert_eq!(t.entrada(Entrada { accept: true, ..Default::default() }), Pedido::Nada);
+        t.entrada(Entrada { back: true, ..Default::default() });
+        assert!(t.jogo.is_none());
+        t.entrada(Entrada { up: 9, accept: true, ..Default::default() });
+        assert_eq!(t.jogo, Some(0));
+        t.entrada(Entrada { right: 1, down: 1, ..Default::default() });
+        assert_eq!(t.sel_conquista, 9, "direita pula uma tela");
+        assert_eq!(t.entrada(Entrada { back: true, ..Default::default() }), Pedido::Nada);
+        assert_eq!(t.entrada(Entrada { back: true, ..Default::default() }), Pedido::Sair);
+    }
+
+    #[test]
+    fn abas_trocam_e_guardam_a_posicao() {
+        let mut t = tela();
+        t.entrada(Entrada { down: 1, ..Default::default() });
+        t.entrada(Entrada { tab_next: true, ..Default::default() });
+        assert_eq!((t.aba, t.jogos().len()), (1, 1));
+        t.entrada(Entrada { tab_prev: true, ..Default::default() });
+        assert_eq!(t.sel[0], 1);
+        assert_eq!(t.entrada(Entrada { atualizar: true, ..Default::default() }), Pedido::Atualizar);
+    }
+
+    #[test]
+    fn numeros_e_datas() {
+        assert_eq!(milhar(485899), "485.899");
+        assert_eq!(milhar(1173), "1.173");
+        assert_eq!(milhar(12), "12");
+        assert_eq!(data_br("2025-03-14"), "14/03/2025");
+    }
+}

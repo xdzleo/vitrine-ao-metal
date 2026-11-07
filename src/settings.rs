@@ -33,13 +33,15 @@ pub struct Settings {
     pub notificacao: String,
     /// EasyFPS: FPS e temperaturas sobre o jogo ("easyfps=1").
     pub easyfps: bool,
+    /// Jogos sempre em tela cheia, ocupando a tela inteira ("tela_cheia=1"). Ver `tela_cheia`.
+    pub fullscreen_always: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { bridge_auto:true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new() }
+        Self { bridge_auto:true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true }
     }
 }
 
@@ -77,6 +79,7 @@ fn parse(text: &str) -> Settings {
         if key.trim() == "notificacao" { out.notificacao = value.trim().to_string(); }
         if key.trim() == "animacoes" { out.animations_always = matches!(value.trim(), "sempre" | "1" | "sim"); }
         if key.trim() == "easyfps" { out.easyfps = matches!(value.trim(), "1" | "sim" | "true"); }
+        if key.trim() == "tela_cheia" { out.fullscreen_always = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "jogos_na_tela" { out.games_follow = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "icones_controle" {
             out.controller_icons = crate::controller_glyphs::Preference::parse(value.trim());
@@ -103,8 +106,8 @@ pub fn save(settings: &Settings) {
 }
 
 fn serialize(settings: &Settings) -> String {
-    format!("# Preferencias da Vitrine. Uma por linha, chave=valor.\nsom={}\nicones_controle={}\nassistente_apps={}\ntela={}\njogos_na_tela={}\nanimacoes={}\neasyfps={}\nnotificacao={}\n",
-        u8::from(settings.sound),settings.controller_icons.key(),u8::from(settings.bridge_auto),settings.monitor,u8::from(settings.games_follow),if settings.animations_always { "sempre" } else { "windows" },u8::from(settings.easyfps),settings.notificacao)
+    format!("# Preferencias da Vitrine. Uma por linha, chave=valor.\nsom={}\nicones_controle={}\nassistente_apps={}\ntela={}\njogos_na_tela={}\nanimacoes={}\neasyfps={}\nnotificacao={}\ntela_cheia={}\n",
+        u8::from(settings.sound),settings.controller_icons.key(),u8::from(settings.bridge_auto),settings.monitor,u8::from(settings.games_follow),if settings.animations_always { "sempre" } else { "windows" },u8::from(settings.easyfps),settings.notificacao,u8::from(settings.fullscreen_always))
 }
 
 #[cfg(test)]
@@ -145,7 +148,7 @@ mod tests {
     #[test]
     fn a_volta_preserva_a_escolha() {
         for (n, preference) in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation].into_iter().enumerate() {
-            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() } };
+            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1 };
             assert_eq!(parse(&serialize(&original)),original);
         }
         assert!(!parse("som=1\n").animations_always, "sem a linha, segue o Windows");

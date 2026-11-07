@@ -581,6 +581,9 @@ pub struct Snapshot {
     pub protected: Vec<String>,
     /// As informações de loja do último jogo pedido (`Command::Details`).
     pub details: Option<GameInfo>,
+    /// Nome de jogo → appid da Steam (0: a loja não tem), para a ficha de jogos que
+    /// não vêm da Steam (os do Xbox e da Microsoft Store). Ver `Command::Resolver`.
+    pub nomes_steam: std::collections::HashMap<String, u32>,
 }
 
 /// O que a ficha aberta pede, numa linha própria (ver `Service::send`).
@@ -592,6 +595,11 @@ enum Ficha {
 }
 
 pub enum Command {
+    /// Acha o appid da Steam destes nomes (índice local, depois a busca da loja), para
+    /// a ficha de um jogo do Xbox ter descrição, arte e galeria. Resposta em `nomes_steam`.
+    /// `loja`: também procura na loja da Steam o que o índice não tem (um pedido por nome,
+    /// com intervalo). O lote da biblioteca inteira vai sem; o jogo aberto, com.
+    Resolver { nomes: Vec<String>, loja: bool },
     /// Cadastra um endereço e baixa a fonte dele.
     Add(String),
     /// Rebaixa tudo o que está cadastrado.
@@ -797,6 +805,34 @@ impl Service {
                                     Err(error) => worker.publish(move |s| s.status = format!("nao gravei a lista: {error}")),
                                 }
                                 publish_cached(&worker, &catalogue, steam.as_ref());
+                            }
+                            Command::Resolver { nomes, loja } => {
+                                ensure_steam(&worker, &catalogue, &mut steam).await;
+                                let mut buscas = ler_buscas(catalogue.root());
+                                for nome in nomes {
+                                    let mut appid = steam.as_ref().and_then(|i| i.find(&nome)).unwrap_or(0);
+                                    if appid == 0 {
+                                        // Já buscado antes: a resposta guardada vale.
+                                        if let Some(v) = buscas.get(&nome) {
+                                            appid = v[0].as_u64().unwrap_or(0) as u32;
+                                        } else if !loja {
+                                            // Sem a loja agora: fica sem resposta, e a ficha aberta pede de novo.
+                                            continue;
+                                        } else if let Some((id, achado)) = {
+                                            tokio::time::sleep(INTERVALO_BUSCA).await;
+                                            buscar_na_loja(&nome).await
+                                        } {
+                                            appid = id;
+                                            if let Some(i) = steam.as_mut() { i.aprender(&nome, id, &achado); }
+                                            buscas.insert(nome.clone(), serde_json::json!([id, achado]));
+                                            gravar_buscas(catalogue.root(), &buscas);
+                                        } else {
+                                            buscas.insert(nome.clone(), serde_json::json!([0, ""]));
+                                            gravar_buscas(catalogue.root(), &buscas);
+                                        }
+                                    }
+                                    worker.publish(move |s| { s.nomes_steam.insert(nome, appid); });
+                                }
                             }
                             Command::Details(appid) | Command::Prefetch(appid) => {
                                 let info = game_info(&catalogue, appid).await;
@@ -1464,6 +1500,26 @@ async fn procurar_na_loja(
     gravar_buscas(catalogue.root(), &buscas);
     shared.publish(|s| s.status.clear());
     achados
+}
+
+/// Uma busca só na loja da Steam, pelo nome de um jogo.
+async fn buscar_na_loja(titulo: &str) -> Option<(u32, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    let termo = crate::steam::candidatos(titulo).pop().unwrap_or_else(|| titulo.to_string());
+    let resposta = client
+        .get("https://store.steampowered.com/api/storesearch/")
+        .query(&[("l", "english"), ("cc", "US"), ("term", termo.as_str())])
+        .send()
+        .await
+        .ok()?;
+    if !resposta.status().is_success() {
+        return None;
+    }
+    crate::steam::achado_na_busca(&resposta.bytes().await.ok()?, titulo)
 }
 
 /// As capas, e depois a busca dos que ficaram sem casar, até não achar mais nada.
@@ -2376,15 +2432,20 @@ fn aquecer(
             /* PRIMEIRO, TODO JOGO DO CATÁLOGO GANHA FICHA, EM LOTE: 150 por pedido, o
              * catálogo inteiro em menos de um minuto. Jogo novo (de uma fonte nova) entra
              * no próximo lote. A busca de um em um, abaixo, só completa. */
-            let total = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.len();
-            let titulos = if total != conferido {
-                shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.clone()
-            } else {
-                Default::default()
+            /* OS JOGOS DO XBOX ENTRAM NO MESMO LOTE: o appid de cada um (achado pelo nome,
+             * `Command::Resolver`) vira ficha junto com as do catálogo, antes de alguém abrir. */
+            let (total, titulos, do_xbox) = {
+                let s = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let total = s.titles.len() + s.nomes_steam.len();
+                if total != conferido {
+                    (total, s.titles.iter().map(|e| e.appid).collect::<Vec<u32>>(), s.nomes_steam.values().copied().collect::<Vec<u32>>())
+                } else {
+                    (total, Vec::new(), Vec::new())
+                }
             };
             let faltam: Vec<u32> = titulos
-                .iter()
-                .map(|e| e.appid)
+                .into_iter()
+                .chain(do_xbox)
                 .filter(|id| *id > 0 && !no_lote.contains(id) && !sem_ficha.contains(id))
                 .filter(|id| !pasta.join(format!("{id}.json")).exists())
                 .collect();
@@ -2607,5 +2668,22 @@ async fn ensure_hero(raiz: &std::path::Path, appid: u32) -> bool {
     match crate::covers::prepare_sized(&bytes, crate::layout::HERO_W, crate::layout::HERO_H) {
         Ok(blocks) => cache.put(&key, &blocks).is_ok(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod testes_nome_xbox {
+    /// Rede de verdade: `VITRINE_REDE=1`.
+    #[test]
+    #[ignore = "consulta a loja da Steam e o dbox.tools"]
+    fn jogos_do_xbox_acham_ficha_e_titulo_pelo_nome() {
+        assert!(std::env::var_os("VITRINE_REDE").is_some());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for nome in ["Saints Row The Third Remastered", "Cuphead", "Forza Horizon 5", "Hollow Knight"] {
+            let steam = rt.block_on(super::buscar_na_loja(nome));
+            let xbox = rt.block_on(crate::xbox::resolve_title(nome));
+            eprintln!("{nome}: steam {steam:?} xbox {xbox:?}");
+            assert!(steam.is_some(), "{nome} sem appid");
+        }
     }
 }

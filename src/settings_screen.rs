@@ -363,11 +363,17 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::MONITOR,
             End::Radio(crate::monitors::index_of(&ui.monitors, &ui.monitor_id) == Some(i)),
         ),
-        (Section::Tela, _) => (
+        (Section::Tela, i) if i == ui.monitors.len() => (
             "Jogos sempre nesta tela",
             "Ela vira a tela principal do Windows, e janelas de jogo abertas em outra tela vêm para cá.",
             icon::GAME,
             End::Toggle(ui.games_follow),
+        ),
+        (Section::Tela, _) => (
+            "Jogos sempre em tela cheia",
+            "Na resolução da tela e sem cortes da escala do Windows; jogo aberto em janela ocupa o monitor inteiro.",
+            icon::MONITOR,
+            End::Toggle(ui.fullscreen_always),
         ),
     };
     Action {
@@ -420,7 +426,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => ui.monitors.len() + 1,
+        Section::Tela => ui.monitors.len() + 2,
         _ => section.actions(),
     }
 }

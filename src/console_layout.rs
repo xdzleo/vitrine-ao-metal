@@ -179,17 +179,6 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     let pill_w = s(8.) + s(48.) + s(14.) + tag_w + s(22.) + s(1.) + s(20.) + clock_w + s(26.);
     let pill_x = x0 + s(1760.) - pill_w;
     list.glass(pill_x, top, pill_w, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
-    if ui.avatar >= 0 {
-        list.icon(pill_x + s(8.), top + s(8.), s(48.), s(48.), ui.avatar as u32, s(24.));
-        list.glass(pill_x + s(8.), top + s(8.), s(48.), s(48.), glass::INK_CLEAR, alpha(accent, 0.9), s(2.), s(24.));
-    } else {
-        glass::orb(list, pill_x + s(8.), top + s(8.), s(48.), accent, scale);
-    }
-    let tag_x = pill_x + s(70.);
-    text(list, small_b, tag_x, top + (bar_h - small_b.line_height) * 0.5, tag, tag_w, glass::TEXT);
-    let div_x = tag_x + tag_w + s(22.);
-    list.rect(div_x, top + s(18.), s(1.), bar_h - s(36.), alpha(white, 0.18), 0.);
-    list.text_centered_y(body, div_x + s(20.), top, bar_h, &ui.console_clock, glass::TEXT);
 
     // As sete entradas do menu: cinco pílulas com rótulo e, junto do perfil, duas
     // redondas só com ícone (Configurações e Energia), como num console.
@@ -198,8 +187,9 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     let glyph = s(24.);
     let pad = s(24.);
     let inner = bar_h - s(12.);
-    let mut xs = [0f32; 7];
-    let mut ws = [0f32; 7];
+    // A oitava posição é a cápsula do perfil: A nela abre o painel do perfil.
+    let mut xs = [0f32; 8];
+    let mut ws = [0f32; 8];
     let tabs_x = x0 + s(300.);
     let mut pen = tabs_x + s(6.);
     for i in 0..5 {
@@ -212,6 +202,8 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     xs[6] = pill_x - s(14.) - bar_h;
     ws[5] = bar_h;
     xs[5] = xs[6] - s(10.) - bar_h;
+    xs[7] = pill_x;
+    ws[7] = pill_w;
     list.glass(tabs_x, top, tabs_w, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
     for i in 5..7 {
         list.glass(xs[i], top, bar_h, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
@@ -219,9 +211,9 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     // A lente: anda entre posições de larguras diferentes e muda de forma no caminho
     // (pílula ↔ círculo). Acesa e branca com o foco no menu; um marcador quando não.
     let nav_on = (1. - row_at).clamp(0., 1.);
-    let nav_at = m.nav.get(if row == 0 { ui.console.selected as f32 } else { 0. }).clamp(0., 6.);
-    let i0 = (nav_at.floor() as usize).min(6);
-    let i1 = (i0 + 1).min(6);
+    let nav_at = m.nav.get(if row == 0 { ui.console.selected as f32 } else { 0. }).clamp(0., 7.);
+    let i0 = (nav_at.floor() as usize).min(7);
+    let i1 = (i0 + 1).min(7);
     let f = nav_at - i0 as f32;
     let geo = |i: usize| if i < 5 { (xs[i], top + s(6.), ws[i], inner) } else { (xs[i], top, ws[i], bar_h) };
     let (ax, ay, aw, ah) = geo(i0);
@@ -249,6 +241,20 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
             symbol(list, icons, glyphs[i], gx + (gw - glyph) * 0.5, gy + (gh - glyph) * 0.5, glyph, color);
         }
     }
+    // O conteúdo da cápsula do perfil por cima da lente: escuro quando ela está acesa.
+    let e7 = (1. - (7. - nav_at).abs()).clamp(0., 1.) * nav_on;
+    let pill_text = mix_color(glass::TEXT, ink, e7);
+    if ui.avatar >= 0 {
+        list.icon(pill_x + s(8.), top + s(8.), s(48.), s(48.), ui.avatar as u32, s(24.));
+        list.glass(pill_x + s(8.), top + s(8.), s(48.), s(48.), glass::INK_CLEAR, alpha(accent, 0.9), s(2.), s(24.));
+    } else {
+        glass::orb(list, pill_x + s(8.), top + s(8.), s(48.), accent, scale);
+    }
+    let tag_x = pill_x + s(70.);
+    text(list, small_b, tag_x, top + (bar_h - small_b.line_height) * 0.5, tag, tag_w, pill_text);
+    let div_x = tag_x + tag_w + s(22.);
+    list.rect(div_x, top + s(18.), s(1.), bar_h - s(36.), alpha(mix_color(white, ink, e7), 0.18), 0.);
+    list.text_centered_y(body, div_x + s(20.), top, bar_h, &ui.console_clock, pill_text);
     let p = m.console_in.ease(0., motion::SECTION_IN);
     list.shift_fade(at_top, 0., -(1.0 - p) * s(16.), p);
 

@@ -7,7 +7,10 @@ use windows::{
 };
 use zeroize::{Zeroize, Zeroizing};
 fn transform(data: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
-    if data.is_empty() || data.len() > 16384 {
+    transform_ate(data, protect, 16384)
+}
+fn transform_ate(data: &[u8], protect: bool, limite: usize) -> Result<Zeroizing<Vec<u8>>> {
+    if data.is_empty() || data.len() > limite {
         return Err("Credencial inválida".into());
     }
     let input = CRYPT_INTEGER_BLOB {
@@ -74,6 +77,20 @@ pub fn save_account(path:&Path,json:&str)->Result<()> {
     let data=transform(json.as_bytes(),true)?;
     std::fs::create_dir_all(path.parent().ok_or("Destino inválido")?).map_err(|e|e.to_string())?;
     atomic(path,&data)
+}
+/// Um arquivo grande (o histórico de conversas do WhatsApp), com a mesma proteção
+/// por usuário. Até 64 MB: a credencial comum para em 16 KB de propósito.
+const GRANDE: usize = 64 << 20;
+pub fn save_large(path: &Path, bytes: &[u8]) -> Result<()> {
+    let data = transform_ate(bytes, true, GRANDE)?;
+    std::fs::create_dir_all(path.parent().ok_or("Destino inválido")?).map_err(|e| e.to_string())?;
+    atomic(path, &data)
+}
+pub fn load_large(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    if !path.exists() {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+    transform_ate(&read_bounded(path, GRANDE as u64 + 4096)?, false, GRANDE + 4096)
 }
 #[cfg(test)]
 mod tests {

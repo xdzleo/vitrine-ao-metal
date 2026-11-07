@@ -605,6 +605,8 @@ pub enum Screen {
     Downloads,
     /// Os amigos do Xbox e a conversa com eles.
     Social,
+    /// O perfil: todos os jogos e conquistas (Xbox e RetroAchievements).
+    Perfil,
 }
 
 /// O que a ficha de um jogo pode fazer.
@@ -861,6 +863,8 @@ pub struct UiState {
     pub detail_action: usize,
     /// A tela de amigos do Xbox.
     pub social: crate::xbox_social::Tela,
+    /// O painel do perfil (ver `perfil_screen`).
+    pub perfil: crate::perfil_screen::Tela,
     /// Os produtos da conta Microsoft com o download pausado.
     pub loja_pausados: std::collections::HashSet<String>,
     /// A ficha aberta é de um jogo da conta Microsoft que tem arquivos no disco.
@@ -976,6 +980,8 @@ pub struct UiState {
     pub monitor_id: String,
     /// Jogos sempre na tela do console.
     pub games_follow: bool,
+    /// Jogos sempre em tela cheia, ocupando a tela inteira (`tela_cheia`).
+    pub fullscreen_always: bool,
     /// Colunas da grade no quadro atual. O movimento precisa delas para o
     /// anel de foco andar em linha e coluna; quem preenche é o laço.
     pub grid_columns: usize,
@@ -1046,6 +1052,7 @@ impl Default for UiState {
             detail: 0,
             detail_action: 0,
             social: Default::default(),
+            perfil: Default::default(),
             loja_pausados: Default::default(),
             detail_apagavel: false,
             apagar_armado: false,
@@ -1094,6 +1101,7 @@ impl Default for UiState {
             monitors: Vec::new(),
             monitor_id: String::new(),
             games_follow: true,
+            fullscreen_always: true,
             grid_columns: 1,
             catalogue_sources: 0,
         }
@@ -1176,6 +1184,10 @@ pub fn build<'a>(
         crate::library_screen::login_xbox(&mut list, atlas, fonts, ui, width, height, s, source_tint(3));
     }
 
+    /* A CHAMADA DO WHATSAPP E A MENSAGEM NOVA, por cima de qualquer tela: quem liga
+     * não espera a pessoa abrir a aba de amigos. */
+    crate::social_screen::por_cima(&mut list, theme, atlas, fonts, ui, width, height);
+
     if typing {
         if let Some(board) = ui.keyboard.as_ref() {
             let at = list.mark();
@@ -1216,6 +1228,10 @@ fn compose(
     }
     if ui.screen == Screen::Social {
         crate::social_screen::draw(list, theme, atlas, fonts, ui, width, height);
+        return true;
+    }
+    if ui.screen == Screen::Perfil {
+        crate::perfil_screen::draw(list, theme, atlas, fonts, ui, width, height);
         return true;
     }
 
@@ -1554,7 +1570,13 @@ fn detail(
     // Um jogo da conta Steam que ainda não está instalado: quem baixa é o cliente Steam.
     let pela_steam = library.target(game).starts_with(crate::steam_loja::PREFIXO);
     let baixando_steam = pela_steam && library.baixando.get(game).is_some_and(|&b| b <= 100);
+    /* UM JOGO DO CATÁLOGO NA FILA: a tarefa entra com o título da ficha (ver o
+     * `Enfileirar` em main.rs), então é por ele que se acha. Verde (1) é pronta. */
+    let fila_catalogo = (source == Source::Catalogue)
+        .then(|| ui.downloads.iter().find(|d| d.cor != 1 && d.titulo.eq_ignore_ascii_case(library.title(game))))
+        .flatten();
     let primary_label = if running { "Continuar jogo" } else { match source {
+        Source::Catalogue if fila_catalogo.is_some_and(|d| d.cor == 0) => "Baixando…",
         Source::Catalogue => "Baixar",
         Source::Xbox if baixando_loja && pausado_loja => "Retomar",
         Source::Xbox if baixando_loja => "Pausar",
@@ -1580,11 +1602,12 @@ fn detail(
     let primary_w = store_button(list, atlas, fonts, x, y_buttons, button_h, primary_glyph, primary_label, ui.detail_action == 0, true, light, scale, pop);
     // O download da conta Microsoft: a barra corre por baixo do próprio botão.
     let pct_loja = library.baixando.get(game).copied().filter(|_| baixando_loja || baixando_steam);
-    if let Some(pct) = pct_loja {
+    let fracao_barra = pct_loja.map(|p| p as f32 / 100.0).or(fila_catalogo.map(|d| d.fracao.clamp(0.0, 1.0)));
+    if let Some(fracao) = fracao_barra {
         let (bh, inset) = (s(5.0), s(14.0));
         let (bx, by, bw) = (x + inset, y_buttons + button_h - bh - s(8.0), primary_w - inset * 2.0);
         list.rect(bx, by, bw, bh, alpha(ink, 0.25), bh * 0.5);
-        list.rect(bx, by, bw * pct as f32 / 100.0, bh, ink, bh * 0.5);
+        list.rect(bx, by, bw * fracao, bh, ink, bh * 0.5);
     }
     x += primary_w + s(14.0);
     let (fav_glyph, fav_label) = if library.favorite[game] {
@@ -1611,6 +1634,9 @@ fn detail(
     // Uma legenda curta sob os botões: o que o principal vai fazer.
     let caption = if let Some(pct) = pct_loja {
         format!("{} {} · {pct}%", if pausado_loja { "Pausado" } else { "Baixando" }, if pela_steam { "pela Steam" } else { "direto do Xbox" })
+    } else if let Some(d) = fila_catalogo {
+        [d.rotulo.as_str(), d.percentual.as_str(), d.velocidade.as_str(), d.falta.as_str()]
+            .iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ")
     } else if pela_steam {
         "Na sua conta Steam · a Steam baixa e instala".to_string()
     } else if pela_loja && library.baixando.get(game) != Some(&crate::library::INSTALADO) {

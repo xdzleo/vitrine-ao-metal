@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.10.0"
+version = "1.11.0"
 edition = "2021"
 rust-version = "1.75"
 publish = false
@@ -56,6 +56,17 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 rsa = "0.9"
 rand = "0.8"
 qrcodegen = "1.8"
+# WhatsApp na tela de amigos: o protocolo do WhatsApp Web (parear como aparelho
+# conectado, cifra ponta a ponta, histórico). Mesma revisão do ZapFast
+# (github.com/crmne/zapfast): a 0.7.0 do crates.io liga `simd` e pede nightly.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip"] }
+# Chamadas do WhatsApp: microfone e alto-falante pelo WASAPI, e a fila entre o
+# áudio e o motor da chamada (os mesmos do exemplo de VoIP da biblioteca).
+cpal = "0.18"
+async-channel = "2.5"
+ringbuf = "0.6"
+# A sessão do WhatsApp mora num SQLite: compilado junto, porque o Windows não traz `sqlite3.lib`.
+libsqlite3-sys = { version = "0.38", features = ["bundled"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 
 # Sem engine: Win32, GDI (so para rasterizar as fontes uma vez) e DirectX 12.
@@ -127,6 +138,10 @@ features = [
   "Win32_Media_MediaFoundation",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",
+  # As notificações do Windows (mensagem e chamada do WhatsApp) e o clique nos botões delas.
+  "UI_Notifications",
+  "Data_Xml_Dom",
+  "Foundation",
 ]
 
 # O auxiliar de conquistas da Steam usa a variante "sys" porque ele fala com a

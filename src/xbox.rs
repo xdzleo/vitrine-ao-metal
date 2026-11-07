@@ -99,12 +99,21 @@ pub struct Snapshot {
     /// trabalho; a interface pede o titulo que esta na frente.
     pub achievements_of: u64,
     pub achievements: Vec<Achievement>,
+    /// Nome de jogo → título do Xbox achado pelo nome (0: não achou).
+    pub titulos_por_nome: Vec<(String, u64)>,
     /// O código do login em andamento e onde digitá-lo. Vazio sem login em andamento.
     pub codigo: String,
     pub link: String,
     /// As contas Xbox guardadas (e-mail) e a ativa, para trocar sem apagar.
     pub contas: Vec<String>,
     pub conta_ativa: String,
+    /// O perfil inteiro baixado (Xbox e RetroAchievements). `Arc` porque o retrato é
+    /// clonado a cada mudança e o perfil tem dezenas de milhares de conquistas.
+    pub perfil: Option<Arc<crate::perfil::Perfil>>,
+    /// 0..=100 enquanto o perfil está baixando; `None` parado.
+    pub perfil_pct: Option<u8>,
+    /// O que o download está fazendo, ou o erro do último.
+    pub perfil_etapa: String,
 }
 
 /* UMA CONTA XBOX SÓ. A tela inicial mostra a sessão desta thread; o jogo aberto pela loja
@@ -143,6 +152,9 @@ pub enum Command {
     ForgetAccount(String),
     /// Consulta as conquistas do título; usa o índice local como alternativa.
     Achievements(u64),
+    /// Como `Achievements`, para jogo sem título conhecido (os da Microsoft Store):
+    /// o título sai do nome (`resolve_title`) e volta em `titulos_por_nome`.
+    AchievementsNamed(String),
     /// Recarrega títulos, tempo jogado e conquistas da conta já conectada.
     Refresh,
     /// Destranca no Xbox as conquistas que a Steam já tem destrancadas.
@@ -169,6 +181,12 @@ pub enum Command {
     PresenceStart { title_id: u64 },
     /// Para de dizer. O registro morre pelo TTL do lado do Xbox.
     PresenceStop,
+    /// Baixa o perfil inteiro: todos os jogos e todas as conquistas (Xbox e RetroAchievements).
+    BaixarPerfil,
+    /// A lista de um jogo do perfil que veio sem ela (nada obtido ainda).
+    ListaPerfil { title_id: u64, x360: bool },
+    /// Baixa a arte destes endereços para o vetor de ícones (capas e conquistas do perfil).
+    IconesPerfil(Vec<String>),
 }
 
 /// Como terminou uma sincronização.
@@ -186,6 +204,10 @@ pub struct SyncReport {
 }
 
 struct Shared {
+    /// O runtime da thread do Xbox: as capas do perfil são baixadas nele direto, sem
+    /// esperar a fila de comandos (que fica parada enquanto a conta conecta).
+    rt: Mutex<Option<tokio::runtime::Handle>>,
+    icones: Mutex<Option<tokio::task::JoinHandle<()>>>,
     version: AtomicU64,
     snapshot: Mutex<Snapshot>,
     notifications: Mutex<std::collections::VecDeque<crate::achievement_watch::Earned>>,
@@ -215,6 +237,8 @@ impl Service {
     pub fn start() -> Self {
         let (commands, mut inbox) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            rt: Mutex::new(None),
+            icones: Mutex::new(None),
             version: AtomicU64::new(0),
             snapshot: Mutex::new(Snapshot::default()),
             notifications: Mutex::new(std::collections::VecDeque::new()),
@@ -239,6 +263,7 @@ impl Service {
                     }
                 };
 
+                *worker.rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runtime.handle().clone());
                 runtime.block_on(async move {
                     let mut session: Option<Session> = None;
                     /* O índice inteiro de conquistas vive AQUI, na thread de
@@ -259,6 +284,11 @@ impl Service {
                         crate::presence::Vigia::new();
 
                     let mut achievement_task: Option<tokio::task::JoinHandle<()>> = None;
+                    let mut perfil_task: Option<tokio::task::JoinHandle<()>> = None;
+                    // O perfil guardado aparece já, antes de qualquer conta conectar.
+                    if let Some(p) = crate::perfil::carregar("") {
+                        worker.publish(move |s| s.perfil = Some(Arc::new(p)));
+                    }
                     /* O TOKEN DO XBOX LIVE VENCE EM CERCA DE DEZESSEIS HORAS: a cada quatro,
                      * com a conta guardada, ele é refeito em silêncio. Um temporizador
                      * de horas não acorda nada no meio do caminho. */
@@ -409,6 +439,58 @@ impl Service {
                                 }
                                 publicar_contas(&worker);
                             }
+                            Command::BaixarPerfil => {
+                                if perfil_task.as_ref().is_some_and(|t| !t.is_finished()) { continue; }
+                                let xbox = session.as_ref().map(|s| (s.client.clone(), s.xuid.clone()));
+                                let worker = worker.clone();
+                                worker.publish(|s| { s.perfil_pct = Some(0); s.perfil_etapa = "começando".into(); });
+                                perfil_task = Some(tokio::spawn(async move {
+                                    let w = worker.clone();
+                                    let ultimo = Arc::new(std::sync::atomic::AtomicU8::new(0));
+                                    let progresso = move |pct: u8, etapa: &str| {
+                                        // Só publica quando a porcentagem anda: o retrato é clonado a cada publicação.
+                                        if ultimo.swap(pct, Ordering::Relaxed) != pct || pct == 100 {
+                                            let etapa = etapa.to_owned();
+                                            w.publish(move |s| { s.perfil_pct = Some(pct); s.perfil_etapa = etapa; });
+                                        }
+                                    };
+                                    match crate::perfil::baixar_tudo(xbox, progresso).await {
+                                        Ok(p) => {
+                                            // As capas, as dos jogos jogados por último primeiro.
+                                            let capas: Vec<String> = p.jogos.iter().chain(p.retro.iter()).map(|j| j.imagem.clone()).filter(|u| !u.is_empty()).collect();
+                                            let p = Arc::new(p);
+                                            worker.publish(move |s| { s.perfil = Some(p); s.perfil_pct = None; s.perfil_etapa.clear(); });
+                                            let root = crate::covers::Cache::icons().root().to_path_buf();
+                                            let w = worker.clone();
+                                            crate::covers::fetch_and_store(&capas, root, crate::covers::ICON_SIDE, crate::covers::ICON_SIDE, move |feitas, total| {
+                                                if feitas % 16 == 0 || feitas == total { w.publish(|_| {}); }
+                                            }).await;
+                                            worker.publish(|_| {});
+                                        }
+                                        Err(e) => worker.publish(move |s| { s.perfil_pct = None; s.perfil_etapa = e; }),
+                                    }
+                                }));
+                            }
+                            Command::ListaPerfil { title_id, x360 } => {
+                                let Some(session) = session.as_ref() else { continue };
+                                let lista = crate::perfil::lista_do_jogo(&session.client, &session.xuid, title_id, x360).await;
+                                if lista.is_empty() { continue; }
+                                let icones: Vec<String> = lista.iter().map(|c| c.icone.clone()).filter(|u| !u.is_empty()).collect();
+                                let atual = worker.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).perfil.clone();
+                                if let Some(atual) = atual {
+                                    let mut novo = (*atual).clone();
+                                    if let Some(j) = novo.jogos.iter_mut().find(|j| j.title_id == title_id) {
+                                        j.conquistas = lista;
+                                    }
+                                    crate::perfil::guardar(&novo);
+                                    let novo = Arc::new(novo);
+                                    worker.publish(move |s| s.perfil = Some(novo));
+                                }
+                                let root = crate::covers::Cache::icons().root().to_path_buf();
+                                crate::covers::fetch_and_store(&icones, root, crate::covers::ICON_SIDE, crate::covers::ICON_SIDE, |_, _| {}).await;
+                                worker.publish(|_| {});
+                            }
+                            Command::IconesPerfil(urls) => baixar_icones_perfil(&worker, urls),
                             Command::Refresh => {
                                 if let Some(session) = session.as_ref() {
                                     refresh_profile(&worker, &session.client, &session.xuid).await;
@@ -520,7 +602,20 @@ impl Service {
                                  * outro programa da máquina. */
                                 presence.parar();
                             }
-                            Command::Achievements(title_id) => {
+                            pedido @ (Command::Achievements(_) | Command::AchievementsNamed(_)) => {
+                                let title_id = match pedido {
+                                    Command::AchievementsNamed(nome) => {
+                                        let id = resolve_title(&nome).await.unwrap_or(0);
+                                        worker.publish(move |s| {
+                                            s.titulos_por_nome.retain(|(n, _)| *n != nome);
+                                            s.titulos_por_nome.push((nome, id));
+                                        });
+                                        id
+                                    }
+                                    Command::Achievements(id) => id,
+                                    _ => 0,
+                                };
+                                if title_id != 0 {
                                 if let Some(session) = session.as_ref() {
                                     refresh_achievements(&worker, session, &mut index, title_id).await;
                                 }
@@ -556,6 +651,7 @@ impl Service {
                                 if !icons.is_empty() {
                                     fetch_icons(&worker, &icons).await;
                                 }
+                                }
                             }
                         }
                     }
@@ -573,7 +669,12 @@ impl Service {
         self.shared.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop_front()
     }
     pub fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        match command {
+            Command::IconesPerfil(urls) => baixar_icones_perfil(&self.shared, urls),
+            command => {
+                let _ = self.commands.send(command);
+            }
+        }
     }
 
     /// Devolve o retrato só quando ele mudou desde a última chamada. No caso
@@ -591,6 +692,21 @@ impl Service {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         )
+    }
+}
+
+/// Baixa as capas e ícones que o painel do perfil mostra agora. Só o pedido mais novo
+/// importa: a pessoa já passou do anterior.
+fn baixar_icones_perfil(shared: &Arc<Shared>, urls: Vec<String>) {
+    let Some(rt) = shared.rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else { return };
+    let w = shared.clone();
+    let tarefa = rt.spawn(async move {
+        let root = crate::covers::Cache::icons().root().to_path_buf();
+        let p = w.clone();
+        crate::covers::fetch_and_store(&urls, root, crate::covers::ICON_SIDE, crate::covers::ICON_SIDE, move |_, _| p.publish(|_| {})).await;
+    });
+    if let Some(velha) = shared.icones.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(tarefa) {
+        velha.abort();
     }
 }
 
@@ -769,8 +885,20 @@ async fn abrir_sessao(
 
     let gamertag = profile.gamertag.clone();
     let connected_xuid = xuid.clone();
+    // O perfil baixado é da conta, não da sessão: o desta conta continua (ou volta do disco).
+    let atual = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).perfil.clone();
+    let perfil = match atual {
+        Some(p) if p.xuid == connected_xuid || p.xuid.is_empty() => Some(p),
+        _ => crate::perfil::carregar(&connected_xuid).filter(|p| p.xuid == connected_xuid || p.xuid.is_empty()).map(Arc::new),
+    };
     shared.publish(move |s| {
-        if s.xuid != connected_xuid { *s = Snapshot::default(); }
+        if s.xuid != connected_xuid {
+            let (pct, etapa) = (s.perfil_pct, std::mem::take(&mut s.perfil_etapa));
+            *s = Snapshot::default();
+            s.perfil_pct = pct;
+            s.perfil_etapa = etapa;
+        }
+        s.perfil = perfil;
         s.xuid = connected_xuid;
         s.gamertag = gamertag;
         s.connecting = false;

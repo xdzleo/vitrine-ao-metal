@@ -57,6 +57,8 @@ impl Service {
             let mut waiting_second=None;
             let mut checkpoint=Instant::now();
             let mut meter=Meter::default();
+            let mut guarda=crate::tela_cheia::Guarda::default();
+            let mut marcados=std::collections::HashSet::<PathBuf>::new();
             loop {
                 let command = if active.is_some() {
                     let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.waiting.elapsed()).min(Duration::from_millis(500)));
@@ -108,6 +110,19 @@ impl Service {
                         if game.steam_id==0&&exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe"))&&exe.is_file(){
                             if let Some(path)=crate::conquistas_extra::prepare_goldberg(exe){eprintln!("conquistas: lista do Goldberg escrita em {}",path.display());}
                         }
+                        /* TELA CHEIA DE VERDADE: antes de abrir, o Windows para de
+                         * aplicar a escala nos executáveis do jogo e a resolução
+                         * salva vira a da tela (ver `tela_cheia`). */
+                        if crate::tela_cheia::ligada() && !game.target.starts_with(crate::emulators::PREFIX) {
+                            let alvo=exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe")).then(||exe.to_path_buf());
+                            let raiz=if game.steam_id!=0{crate::installed::steam_games().into_iter().find(|g|g.app_id==game.steam_id).map(|g|g.install_dir)}
+                                else{alvo.as_deref().map(crate::tela_cheia::raiz_do_exe)};
+                            if let Some(raiz)=raiz{
+                                let nativa=crate::display_mode::current().map(|m|(m.width,m.height)).unwrap_or((0,0));
+                                crate::tela_cheia::preparar(&raiz,alvo.as_deref(),nativa);
+                            }
+                        }
+                        guarda=crate::tela_cheia::Guarda::default();
                         match Session::launch(game) {
                             Ok(s) => { active = Some(s); }
                             Err(error) => { let _ = events.send(Event::Error(error)); }
@@ -139,6 +154,15 @@ impl Service {
                     if !s.started {
                         let remaining=s.deadline().as_secs().saturating_sub(s.waiting.elapsed().as_secs()) as u8;
                         if waiting_second!=Some(remaining){waiting_second=Some(remaining);let _=events.send(Event::Preparing(s.game.name.clone(),remaining));}
+                    }
+                    /* JANELA COM BORDA VIRA TELA CHEIA, e o executável que de fato é
+                     * o jogo (achado só agora, fora da pasta prevista) fica marcado
+                     * para a próxima abertura. */
+                    if s.started && crate::tela_cheia::ligada() {
+                        if let Some(t)=s.window(){guarda.conferir(crate::bridge_win::hwnd(&t));}
+                        for p in s.processes.iter().filter(|p|p.was_game) {
+                            if let Some(exe)=p.path(){ if marcados.insert(exe.to_path_buf()){crate::tela_cheia::marcar_dpi(exe);} }
+                        }
                     }
                     if s.playing() && !s.started {
                         s.started=true;s.counted=Instant::now();

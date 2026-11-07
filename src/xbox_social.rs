@@ -677,9 +677,11 @@ pub fn hora_local(ts: &str) -> String {
 /* ------------------------------------------------------------------------ */
 
 /// As abas da tela de amigos.
-pub const ABAS: [&str; 4] = ["Amigos", "Pedidos e convites", "Adicionar amigo", "Discord"];
+pub const ABAS: [&str; 5] = ["Amigos", "Pedidos e convites", "Adicionar amigo", "Discord", "WhatsApp"];
 /// A aba do Discord: conversas, grupos e servidores, no mesmo desenho.
 pub const ABA_DISCORD: usize = 3;
+/// A aba do WhatsApp: conversas e grupos, com o mesmo retrato do Discord.
+pub const ABA_WHATSAPP: usize = 4;
 
 /// O que a tela de amigos guarda entre um quadro e outro.
 #[derive(Clone, Debug, Default)]
@@ -706,6 +708,12 @@ pub struct Tela {
     pub pedida: String,
     /// O Discord, que mora na quarta aba.
     pub discord: crate::discord::Retrato,
+    /// O WhatsApp, na quinta.
+    pub whatsapp: crate::discord::Retrato,
+    /// A chamada do WhatsApp: desenhada por cima de qualquer tela.
+    pub chamada: crate::whatsapp::Chamada,
+    /// Mensagem nova com a Vitrine na frente: (título, texto, desde quando).
+    pub banner: Option<(String, String, std::time::Instant)>,
 }
 
 impl Tela {
@@ -715,14 +723,14 @@ impl Tela {
             0 => &self.retrato.amigos,
             1 => &self.retrato.pedidos,
             ABA_DISCORD => &self.discord.lista,
+            ABA_WHATSAPP => &self.whatsapp.lista,
             _ => &self.retrato.busca,
         }
     }
 
     /// As mensagens da conversa aberta na aba atual: (com quem, mensagens, carregando, enviando).
     pub fn conversa(&self) -> (&str, &[Mensagem], bool, bool) {
-        if self.aba == ABA_DISCORD {
-            let d = &self.discord;
+        if let Some(d) = self.servico() {
             (&d.conversa_com, &d.mensagens, d.conversa_carregando, d.enviando)
         } else {
             let r = &self.retrato;
@@ -730,15 +738,34 @@ impl Tela {
         }
     }
 
+    /// O retrato do serviço de conversa da aba aberta (Discord ou WhatsApp).
+    pub fn servico(&self) -> Option<&crate::discord::Retrato> {
+        match self.aba {
+            ABA_DISCORD => Some(&self.discord),
+            ABA_WHATSAPP => Some(&self.whatsapp),
+            _ => None,
+        }
+    }
+
     /// Troca o retrato do Discord mantendo a seleção. Devolve se as fotos mudaram.
     pub fn trocar_discord(&mut self, novo: crate::discord::Retrato) -> bool {
-        let no_discord = self.aba == ABA_DISCORD;
-        let antes = no_discord.then(|| self.selecionada().map(|p| p.xuid.clone())).flatten();
-        let fotos_novas = novo.fotos != self.discord.fotos;
-        let mudou = self.discord.lista.iter().map(|p| &p.xuid).ne(novo.lista.iter().map(|p| &p.xuid));
-        let entrou_ou_saiu = self.discord.no_servidor != novo.no_servidor;
-        self.discord = novo;
-        if !no_discord {
+        self.trocar_servico(ABA_DISCORD, novo)
+    }
+
+    /// Troca o retrato do WhatsApp mantendo a seleção. Devolve se as fotos mudaram.
+    pub fn trocar_whatsapp(&mut self, novo: crate::discord::Retrato) -> bool {
+        self.trocar_servico(ABA_WHATSAPP, novo)
+    }
+
+    fn trocar_servico(&mut self, aba: usize, novo: crate::discord::Retrato) -> bool {
+        let nesta = self.aba == aba;
+        let antes = nesta.then(|| self.selecionada().map(|p| p.xuid.clone())).flatten();
+        let atual = if aba == ABA_WHATSAPP { &mut self.whatsapp } else { &mut self.discord };
+        let fotos_novas = novo.fotos != atual.fotos;
+        let mudou = atual.lista.iter().map(|p| &p.xuid).ne(novo.lista.iter().map(|p| &p.xuid));
+        let entrou_ou_saiu = atual.no_servidor != novo.no_servidor;
+        *atual = novo;
+        if !nesta {
             return false;
         }
         if entrou_ou_saiu {
@@ -768,7 +795,7 @@ impl Tela {
     /// Troca o retrato mantendo a seleção na mesma pessoa. Devolve se as fotos
     /// precisam ser pedidas de novo.
     pub fn trocar(&mut self, novo: Retrato) -> bool {
-        if self.aba == ABA_DISCORD {
+        if self.servico().is_some() {
             self.retrato = novo;
             return false;
         }
@@ -819,6 +846,21 @@ mod tests {
         assert_eq!(t.selecionada().unwrap().xuid, "3");
         t.trocar(Retrato { amigos: vec![amigo("1")], ..Default::default() });
         assert_eq!(t.sel, 0, "a seleção não passa do fim da lista");
+    }
+
+    #[test]
+    fn a_selecao_do_whatsapp_segue_a_conversa() {
+        let mut t = Tela::default();
+        t.trocar_aba(ABA_WHATSAPP);
+        let lista = |ids: &[&str]| crate::discord::Retrato { lista: ids.iter().map(|x| amigo(x)).collect(), ..Default::default() };
+        t.trocar_whatsapp(lista(&["a", "b", "c"]));
+        t.sel = 1;
+        // Mensagem nova em "c": ela sobe para o topo, e a seleção fica em "b".
+        t.trocar_whatsapp(lista(&["c", "a", "b"]));
+        assert_eq!(t.selecionada().unwrap().xuid, "b");
+        // O Discord muda por trás sem mexer na aba do WhatsApp.
+        t.trocar_discord(lista(&["x"]));
+        assert_eq!(t.selecionada().unwrap().xuid, "b");
     }
 
     #[test]

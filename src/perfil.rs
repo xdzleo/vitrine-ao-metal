@@ -1,0 +1,716 @@
+//! O PERFIL DO XBOX INTEIRO, BAIXADO: todos os jogos da conta e todas as conquistas de
+//! cada um, como a aba "Jogos" do perfil no console.
+//!
+//! COMO BAIXA (o mesmo caminho do `xau scan`): a lista de títulos do histórico (TitleHub)
+//! dá, por jogo, conquistas obtidas e totais e o placar; a varredura do perfil
+//! (`achievements?unlockedOnly=false`, paginada e em paralelo pelo xau-core) traz TODAS
+//! as conquistas de TODOS os jogos de uma vez — as obtidas com data, as que faltam também.
+//! São poucas páginas de mil em vez de uma consulta por jogo.
+//!
+//! O QUE FICA GUARDADO: `%LOCALAPPDATA%\Vitrine\perfil-xbox.json`. O painel abre na hora
+//! com o que já foi baixado e se atualiza por cima quando a varredura nova termina.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Uma conquista no perfil.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Conquista {
+    pub id: String,
+    pub nome: String,
+    pub descricao: String,
+    pub obtida: bool,
+    /// "2025-03-14" quando obtida.
+    pub data: String,
+    pub gs: u32,
+    pub secreta: bool,
+    pub icone: String,
+    /// Quantos por cento dos jogadores têm, quando o Xbox diz.
+    pub raridade: f32,
+}
+
+/// Um jogo do perfil, com o resumo e a lista inteira de conquistas.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Jogo {
+    pub title_id: u64,
+    pub nome: String,
+    pub imagem: String,
+    pub obtidas: u32,
+    pub total: u32,
+    pub gs: u32,
+    pub gs_total: u32,
+    /// "2025-03-14T20:11:00Z": a última vez que jogou. Ordena a lista.
+    pub ultimo: String,
+    /// O console, nos jogos do RetroAchievements ("Super Nintendo"). Vazio no Xbox.
+    pub plataforma: String,
+    /// Jogo de Xbox 360: a lista vem do serviço antigo, só com as obtidas.
+    pub x360: bool,
+    pub conquistas: Vec<Conquista>,
+}
+
+impl Jogo {
+    /// 0 a 100, pelo placar (como o console); sem placar, pelas conquistas.
+    pub fn porcento(&self) -> u32 {
+        if self.gs_total > 0 {
+            (self.gs as u64 * 100 / self.gs_total as u64) as u32
+        } else if self.total > 0 {
+            (self.obtidas as u64 * 100 / self.total as u64) as u32
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Perfil {
+    pub xuid: String,
+    pub gamertag: String,
+    pub gamerscore: String,
+    pub avatar: String,
+    /// Quando foi baixado, "07/11/2026 14:02".
+    pub baixado_em: String,
+    pub jogos: Vec<Jogo>,
+    /// A conta do RetroAchievements e os jogos dela. Vazios sem conta.
+    pub retro_usuario: String,
+    pub retro: Vec<Jogo>,
+}
+
+impl Perfil {
+    pub fn conquistas_obtidas(&self) -> u32 {
+        self.jogos.iter().map(|j| j.obtidas).sum()
+    }
+    pub fn completos(&self) -> usize {
+        self.jogos.iter().filter(|j| j.total > 0 && j.obtidas >= j.total).count()
+    }
+}
+
+fn arquivo() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine").join("perfil-xbox.json")
+}
+
+fn arquivo_varredura() -> PathBuf {
+    arquivo().with_extension("scan_cache")
+}
+
+/// O perfil guardado. Com `xuid`, só se for desta conta.
+pub fn carregar(xuid: &str) -> Option<Perfil> {
+    let texto = std::fs::read_to_string(arquivo()).ok()?;
+    let p: Perfil = serde_json::from_str(&texto).ok()?;
+    (xuid.is_empty() || p.xuid.is_empty() || p.xuid == xuid).then_some(p)
+}
+
+pub fn guardar(p: &Perfil) {
+    let caminho = arquivo();
+    if let Some(pasta) = caminho.parent() {
+        let _ = std::fs::create_dir_all(pasta);
+    }
+    if let Ok(json) = serde_json::to_vec(p) {
+        let tmp = caminho.with_extension("tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(tmp, caminho);
+        }
+    }
+}
+
+/// Idade do arquivo guardado, em segundos; `None` se não existe.
+pub fn idade() -> Option<u64> {
+    let m = std::fs::metadata(arquivo()).ok()?.modified().ok()?;
+    Some(m.elapsed().map(|d| d.as_secs()).unwrap_or(0))
+}
+
+pub fn conquista_de(a: &xau_core::models::Achievement) -> Conquista {
+    let obtida = a.progress_state.eq_ignore_ascii_case("Achieved");
+    let gs = a
+        .rewards
+        .iter()
+        .find(|r| r.ty.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("Gamerscore")))
+        .and_then(|r| r.value.as_deref())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let icone = a
+        .media_assets
+        .iter()
+        .find(|m| m.ty.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("Icon")) && m.url.is_some())
+        .or_else(|| a.media_assets.iter().find(|m| m.url.is_some()))
+        .and_then(|m| m.url.clone())
+        .unwrap_or_default();
+    let data = if obtida {
+        a.progression.as_ref().and_then(|p| p.time_unlocked.as_deref()).map(|t| t.split('T').next().unwrap_or("").to_owned()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let secreta = a.is_secret && !obtida;
+    Conquista {
+        id: a.id.clone(),
+        nome: a.name.clone(),
+        descricao: if obtida { a.description.clone() } else { a.locked_description.clone().filter(|d| !d.is_empty()).or_else(|| a.description.clone()) }.unwrap_or_default(),
+        obtida,
+        // A data "0001-01-01" é como o Xbox diz "sem data".
+        data: if data.starts_with("0001") { String::new() } else { data },
+        gs,
+        secreta,
+        icone,
+        raridade: a.rarity.as_ref().and_then(|r| r.current_percentage.as_deref()).and_then(|p| p.parse().ok()).unwrap_or(-1.0),
+    }
+}
+
+/// Junta o resumo dos títulos com as conquistas da varredura.
+///
+/// O resumo manda nas contagens (é o que o console mostra); a varredura entra com a lista.
+/// Jogo que só aparece na varredura (sem resumo) entra com as contagens tiradas dela.
+/// Fica fora o que não tem conquista nenhuma (aplicativos, demos).
+pub fn montar(titulos: Vec<Jogo>, varredura: Vec<(u64, String, Conquista)>) -> Vec<Jogo> {
+    let mut por_titulo: HashMap<u64, (String, Vec<Conquista>)> = HashMap::new();
+    for (id, nome, c) in varredura {
+        let e = por_titulo.entry(id).or_insert_with(|| (nome, Vec::new()));
+        e.1.push(c);
+    }
+    let mut jogos = Vec::with_capacity(titulos.len());
+    for mut j in titulos {
+        if let Some((_, lista)) = por_titulo.remove(&j.title_id) {
+            j.conquistas = lista;
+        }
+        if j.total == 0 && !j.conquistas.is_empty() {
+            j.total = j.conquistas.len() as u32;
+            j.obtidas = j.conquistas.iter().filter(|c| c.obtida).count() as u32;
+            j.gs_total = j.conquistas.iter().map(|c| c.gs).sum();
+            j.gs = j.conquistas.iter().filter(|c| c.obtida).map(|c| c.gs).sum();
+        }
+        jogos.push(j);
+    }
+    for (id, (nome, lista)) in por_titulo {
+        if id == 0 || lista.is_empty() {
+            continue;
+        }
+        let ultimo = lista.iter().filter(|c| c.obtida).map(|c| c.data.clone()).max().unwrap_or_default();
+        jogos.push(Jogo {
+            title_id: id,
+            nome,
+            obtidas: lista.iter().filter(|c| c.obtida).count() as u32,
+            total: lista.len() as u32,
+            gs: lista.iter().filter(|c| c.obtida).map(|c| c.gs).sum(),
+            gs_total: lista.iter().map(|c| c.gs).sum(),
+            ultimo,
+            conquistas: lista,
+            ..Default::default()
+        });
+    }
+    jogos.retain(|j| j.total > 0);
+    for j in &mut jogos {
+        ordenar_conquistas(&mut j.conquistas);
+    }
+    // Como no console: o jogado por último no alto.
+    jogos.sort_by(|a, b| b.ultimo.cmp(&a.ultimo).then_with(|| a.nome.cmp(&b.nome)));
+    jogos
+}
+
+/// As obtidas primeiro, a mais recente na frente; depois as que faltam, as secretas no fim.
+pub fn ordenar_conquistas(lista: &mut [Conquista]) {
+    lista.sort_by(|a, b| b.obtida.cmp(&a.obtida).then(b.data.cmp(&a.data)).then(a.secreta.cmp(&b.secreta)));
+}
+
+/// A capa da loja Microsoft em 256 px (26 KB em vez de ~100 KB) e por https.
+pub fn miniatura(url: &str) -> String {
+    if url.contains("store-images.s-microsoft.com") && !url.contains('?') {
+        format!("{}?w=256&h=256&q=90&format=jpg", url.replacen("http://", "https://", 1))
+    } else {
+        url.to_owned()
+    }
+}
+
+/// Os jogos do resumo de títulos (TitleHub).
+pub fn jogos_dos_titulos(lista: &xau_core::models::TitlesList) -> Vec<Jogo> {
+    lista
+        .titles
+        .iter()
+        .filter_map(|t| {
+            let id: u64 = t.title_id.as_deref()?.parse().ok()?;
+            let a = t.achievement.as_ref();
+            Some(Jogo {
+                title_id: id,
+                nome: t.name.clone().unwrap_or_default(),
+                imagem: miniatura(t.display_image.as_deref().unwrap_or("")),
+                obtidas: a.map_or(0, |a| a.current_achievements.max(0) as u32),
+                total: a.map_or(0, |a| a.total_achievements.max(0) as u32),
+                gs: a.map_or(0, |a| a.current_gamerscore.max(0) as u32),
+                gs_total: a.map_or(0, |a| a.total_gamerscore.max(0) as u32),
+                ultimo: t.title_history.as_ref().and_then(|h| h.last_time_played.clone()).unwrap_or_default(),
+                conquistas: Vec::new(),
+                plataforma: String::new(),
+                x360: t.devices.iter().any(|d| d.eq_ignore_ascii_case("Xbox360")),
+            })
+        })
+        .collect()
+}
+
+/// Baixa o perfil inteiro: o Xbox (com sessão) e o RetroAchievements (com conta).
+/// `progresso(0..=100, etapa)` é chamado a cada passo. O que já estava guardado de uma
+/// parte fica quando a outra não pôde ser baixada.
+pub async fn baixar_tudo(
+    xbox: Option<(std::sync::Arc<xau_core::xbox::XboxClient>, String)>,
+    progresso: impl Fn(u8, &str) + Send + Sync + Clone + 'static,
+) -> Result<Perfil, String> {
+    let xuid = xbox.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+    let mut perfil = carregar(&xuid).unwrap_or_default();
+    let mut erro = None;
+    let ra = crate::conquistas_extra::ra_session();
+    // Com as duas contas, o Xbox vai de 0 a 80% e o RetroAchievements de 80 a 100.
+    let teto = if ra.is_some() { 80u8 } else { 100 };
+    if let Some((client, xuid)) = xbox {
+        let p = progresso.clone();
+        match baixar(&client, &xuid, move |pct, etapa| p((pct as u32 * teto as u32 / 100) as u8, etapa)).await {
+            Ok(x) => {
+                let (retro_usuario, retro) = (std::mem::take(&mut perfil.retro_usuario), std::mem::take(&mut perfil.retro));
+                perfil = Perfil { retro_usuario, retro, ..x };
+            }
+            Err(e) => erro = Some(format!("Xbox: {e}")),
+        }
+    }
+    match ra {
+        Some(sessao) => {
+            let p = progresso.clone();
+            match baixar_retro(&sessao, move |pct, etapa| p(teto + (pct as u32 * (100 - teto) as u32 / 100) as u8, etapa)).await {
+                Ok(jogos) => {
+                    perfil.retro_usuario = sessao.user.clone();
+                    perfil.retro = jogos;
+                }
+                Err(e) => erro = Some(e),
+            }
+        }
+        None => {
+            perfil.retro_usuario.clear();
+            perfil.retro.clear();
+        }
+    }
+    if perfil.jogos.is_empty() && perfil.retro.is_empty() {
+        return Err(erro.unwrap_or_else(|| "entre na conta do Xbox ou do RetroAchievements".into()));
+    }
+    if let Some(e) = erro {
+        eprintln!("perfil: {e}");
+    }
+    perfil.baixado_em = agora();
+    guardar(&perfil);
+    progresso(100, "pronto");
+    Ok(perfil)
+}
+
+/// Só o Xbox.
+async fn baixar(
+    client: &xau_core::xbox::XboxClient,
+    xuid: &str,
+    progresso: impl Fn(u8, &str) + Send + Sync + Clone + 'static,
+) -> Result<Perfil, xau_core::Error> {
+    progresso(2, "lendo o perfil");
+    let mut perfil = Perfil { xuid: xuid.to_owned(), ..Default::default() };
+    if let Ok(p) = client.get_profile(xuid).await {
+        if let Some(pessoa) = p.people.iter().find(|p| p.xuid.as_deref() == Some(xuid)) {
+            perfil.gamertag = pessoa.gamertag.clone().or_else(|| pessoa.unique_modern_gamertag.clone()).unwrap_or_default();
+            perfil.gamerscore = pessoa.gamer_score.clone().unwrap_or_default();
+            perfil.avatar = pessoa.display_pic_raw.clone().unwrap_or_default();
+        }
+    }
+    progresso(5, "lendo a lista de jogos");
+    let titulos = jogos_dos_titulos(&client.get_games_list(xuid).await?);
+
+    progresso(10, "baixando as conquistas");
+    // A varredura ocupa 10..80%; o que ela não traz (jogos de 360, jogos sem nada obtido)
+    // vem jogo a jogo em 80..98%.
+    let p2 = progresso.clone();
+    let todas = client
+        .get_all_unlocked_achievements_with_progress_resumable(
+            xuid,
+            false,
+            Some(move |feitas: usize, total: Option<i64>| {
+                if let Some(total) = total.filter(|t| *t > 0) {
+                    let pct = 10 + (feitas as u64 * 70 / total as u64).min(70) as u8;
+                    p2(pct, "baixando as conquistas");
+                }
+            }),
+            Some(arquivo_varredura()),
+        )
+        .await?;
+    progresso(92, "organizando");
+    let varredura: Vec<(u64, String, Conquista)> = todas
+        .iter()
+        .map(|a| {
+            let t = a.title_associations.first();
+            let id = t.and_then(|t| t.id.as_deref()).and_then(|i| i.parse().ok()).unwrap_or(0);
+            (id, t.and_then(|t| t.name.clone()).unwrap_or_default(), conquista_de(a))
+        })
+        .collect();
+    drop(todas);
+    perfil.jogos = montar(titulos, varredura);
+    reaproveitar(&mut perfil.jogos, carregar(xuid).map(|p| p.jogos).unwrap_or_default());
+    completar(client, xuid, &mut perfil.jogos, &progresso).await;
+    progresso(100, "pronto");
+    Ok(perfil)
+}
+
+/// Conquista de Xbox 360 (serviço antigo: só as obtidas, sem ícone próprio).
+fn conquista_360(a: &xau_core::models::Xbox360Achievement) -> Conquista {
+    let data = a.time_unlocked.split('T').next().unwrap_or("").to_owned();
+    Conquista {
+        id: a.id.to_string(),
+        nome: a.name.clone(),
+        descricao: if a.description.is_empty() { a.locked_description.clone() } else { a.description.clone() },
+        obtida: true,
+        data: if data.starts_with("0001") { String::new() } else { data },
+        gs: a.gamerscore.max(0) as u32,
+        secreta: false,
+        icone: String::new(),
+        raridade: a.rarity.as_ref().and_then(|r| r.current_percentage.as_deref()).and_then(|p| p.parse().ok()).unwrap_or(-1.0),
+    }
+}
+
+/// Os jogos que a varredura deixou sem lista, um a um: o serviço novo (lista inteira,
+/// com as que faltam) e, vazio, o do Xbox 360 (as obtidas).
+async fn completar(client: &xau_core::xbox::XboxClient, xuid: &str, jogos: &mut [Jogo], progresso: &(impl Fn(u8, &str) + Send + Sync)) {
+    // Sem nada obtido, a lista vem quando a pessoa abrir o jogo (`lista_do_jogo`).
+    let faltam: Vec<usize> = (0..jogos.len()).filter(|&i| jogos[i].conquistas.is_empty() && jogos[i].obtidas > 0).collect();
+    let total = faltam.len().max(1);
+    let mut feitos = 0usize;
+    // Seis de cada vez: o serviço de conquistas conta pedidos por conta.
+    for lote in faltam.chunks(6) {
+        let pedidos = lote.iter().map(|&i| lista_do_jogo(client, xuid, jogos[i].title_id, jogos[i].x360));
+        let listas = join_all(pedidos).await;
+        for (&i, lista) in lote.iter().zip(listas) {
+            jogos[i].conquistas = lista;
+        }
+        feitos += lote.len();
+        progresso(80 + (feitos * 18 / total) as u8, "completando os jogos de 360 e os sem conquista");
+    }
+}
+
+/// Jogo sem lista na varredura cuja contagem não mudou desde o último download: a lista
+/// guardada vale (é o caso de quase todo jogo de 360, que só vem um a um).
+pub fn reaproveitar(jogos: &mut [Jogo], antes: Vec<Jogo>) {
+    let mut antes: HashMap<u64, Jogo> = antes.into_iter().map(|j| (j.title_id, j)).collect();
+    for j in jogos.iter_mut().filter(|j| j.conquistas.is_empty()) {
+        if let Some(velho) = antes.remove(&j.title_id) {
+            if velho.obtidas == j.obtidas && velho.gs == j.gs && !velho.conquistas.is_empty() {
+                j.conquistas = velho.conquistas;
+            }
+        }
+    }
+}
+
+/// A lista de um jogo, sozinha: o serviço certo primeiro, o outro se vier vazio.
+pub async fn lista_do_jogo(client: &xau_core::xbox::XboxClient, xuid: &str, title_id: u64, x360: bool) -> Vec<Conquista> {
+    let id = title_id.to_string();
+    for antigo in if x360 { [true, false] } else { [false, true] } {
+        let lista: Vec<Conquista> = if antigo {
+            client.get_achievements_for_360_title(xuid, &id).await.map(|r| r.achievements.iter().map(conquista_360).collect()).unwrap_or_default()
+        } else {
+            client.get_achievements_for_title(xuid, &id).await.map(|r| r.achievements.iter().map(conquista_de).collect()).unwrap_or_default()
+        };
+        if !lista.is_empty() {
+            let mut lista = lista;
+            ordenar_conquistas(&mut lista);
+            return lista;
+        }
+    }
+    Vec::new()
+}
+
+/// Espera todos os futuros, na ordem (sem o crate `futures`).
+async fn join_all<F: std::future::Future>(futuros: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut fixados: Vec<std::pin::Pin<Box<F>>> = futuros.map(Box::pin).collect();
+    let mut saidas: Vec<Option<F::Output>> = (0..fixados.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pronto = true;
+        for (f, saida) in fixados.iter_mut().zip(saidas.iter_mut()) {
+            if saida.is_none() {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(v) => *saida = Some(v),
+                    std::task::Poll::Pending => pronto = false,
+                }
+            }
+        }
+        if pronto { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await;
+    saidas.into_iter().map(|s| s.expect("pronto")).collect()
+}
+
+/* ------------------------------------------------------------ RetroAchievements
+ *
+ * Pela mesma porta do RetroArch (`dorequest.php`, usuário + token da conta guardada),
+ * sem a chave da API web: `allprogress` diz, console a console, quantas conquistas a
+ * pessoa tem em cada jogo; `patch` traz o jogo (nome, ícone) e a lista; `unlocks` diz
+ * quais foram obtidas (normal e hardcore). O `startsession`, que traria as datas, fica
+ * de fora: ele marca a pessoa como jogando aquele jogo no site. */
+
+const RA: &str = "https://retroachievements.org/dorequest.php";
+const RA_MIDIA: &str = "https://media.retroachievements.org";
+
+/// Os consoles do RetroAchievements (identificador e nome).
+pub const RA_CONSOLES: &[(u32, &str)] = &[
+    (1, "Mega Drive"), (2, "Nintendo 64"), (3, "Super Nintendo"), (4, "Game Boy"), (5, "Game Boy Advance"),
+    (6, "Game Boy Color"), (7, "NES"), (8, "PC Engine"), (9, "Sega CD"), (10, "32X"), (11, "Master System"),
+    (12, "PlayStation"), (13, "Atari Lynx"), (14, "Neo Geo Pocket"), (15, "Game Gear"), (16, "GameCube"),
+    (17, "Atari Jaguar"), (18, "Nintendo DS"), (19, "Wii"), (21, "PlayStation 2"), (23, "Odyssey 2"),
+    (24, "Pokémon Mini"), (25, "Atari 2600"), (27, "Arcade"), (28, "Virtual Boy"), (29, "MSX"),
+    (33, "SG-1000"), (37, "Amstrad CPC"), (38, "Apple II"), (39, "Saturn"), (40, "Dreamcast"), (41, "PSP"),
+    (43, "3DO"), (44, "ColecoVision"), (45, "Intellivision"), (46, "Vectrex"), (47, "PC-8800"), (49, "PC-FX"),
+    (51, "Atari 7800"), (53, "WonderSwan"), (56, "Neo Geo CD"), (57, "Channel F"), (63, "Supervision"),
+    (69, "Mega Duck"), (71, "Arduboy"), (72, "WASM-4"), (73, "Arcadia 2001"), (74, "VC 4000"),
+    (75, "Elektor TV Games"), (76, "PC Engine CD"), (77, "Atari Jaguar CD"), (78, "Nintendo DSi"), (80, "Uzebox"),
+];
+
+fn ra_url(s: &crate::conquistas_extra::RaSession, pedido: &str) -> String {
+    let cod = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    format!("{RA}?r={pedido}&u={}&t={}", cod(&s.user), cod(&s.token))
+}
+
+async fn ra_json(http: &reqwest::Client, url: &str) -> Result<serde_json::Value, String> {
+    let mut ultima = String::new();
+    // O servidor recusa quem pede rápido demais (429): espera e tenta de novo.
+    for tentativa in 0..4u64 {
+        match http.get(url).send().await {
+            Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => {
+                ultima = format!("RetroAchievements respondeu {}", r.status().as_u16());
+                tokio::time::sleep(std::time::Duration::from_millis(800 * (tentativa + 1))).await;
+            }
+            Ok(r) => {
+                let bytes = r.bytes().await.map_err(|_| "sem conexão com o RetroAchievements".to_string())?;
+                let j: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "resposta inesperada do RetroAchievements".to_string())?;
+                if j["Success"].as_bool() == Some(false) {
+                    return Err(format!("RetroAchievements: {}", j["Error"].as_str().unwrap_or("recusou o pedido")));
+                }
+                return Ok(j);
+            }
+            Err(_) => {
+                ultima = "sem conexão com o RetroAchievements".into();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    }
+    Err(ultima)
+}
+
+/// `allprogress`: jogo → (conquistas, obtidas, obtidas no hardcore). O PHP manda `[]`
+/// quando não há nada e um objeto chaveado pelo jogo quando há.
+pub fn ra_progresso(j: &serde_json::Value) -> Vec<(u32, u32, u32, u32)> {
+    let num = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0) as u32;
+    let mut out = Vec::new();
+    if let Some(mapa) = j["Response"].as_object() {
+        for (id, v) in mapa {
+            let Ok(id) = id.parse::<u32>() else { continue };
+            let (total, normal, hard) = (num(&v["Achievements"]), num(&v["Unlocked"]), num(&v["UnlockedHardcore"]));
+            if normal.max(hard) > 0 {
+                out.push((id, total, normal, hard));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `patch` + os desbloqueios → o jogo com a lista. Só as conquistas oficiais (Flags 3).
+pub fn ra_jogo(patch: &serde_json::Value, obtidas: &std::collections::HashSet<u64>, plataforma: &str) -> Jogo {
+    let d = &patch["PatchData"];
+    let mut conquistas: Vec<Conquista> = d["Achievements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["Flags"].as_u64().is_none_or(|f| f == 3))
+        .map(|a| {
+            let id = a["ID"].as_u64().unwrap_or(0);
+            let obtida = obtidas.contains(&id);
+            let badge = a["BadgeName"].as_str().unwrap_or("");
+            Conquista {
+                id: id.to_string(),
+                nome: a["Title"].as_str().unwrap_or("").to_owned(),
+                descricao: a["Description"].as_str().unwrap_or("").to_owned(),
+                obtida,
+                gs: a["Points"].as_u64().unwrap_or(0) as u32,
+                icone: if badge.is_empty() { String::new() } else { format!("{RA_MIDIA}/Badge/{badge}{}.png", if obtida { "" } else { "_lock" }) },
+                raridade: -1.0,
+                ..Default::default()
+            }
+        })
+        .collect();
+    ordenar_conquistas(&mut conquistas);
+    let icone = d["ImageIcon"].as_str().unwrap_or("");
+    Jogo {
+        title_id: d["ID"].as_u64().unwrap_or(0),
+        nome: d["Title"].as_str().unwrap_or("").to_owned(),
+        imagem: if icone.is_empty() { String::new() } else if icone.starts_with("http") { icone.to_owned() } else { format!("{RA_MIDIA}{icone}") },
+        obtidas: conquistas.iter().filter(|c| c.obtida).count() as u32,
+        total: conquistas.len() as u32,
+        gs: conquistas.iter().filter(|c| c.obtida).map(|c| c.gs).sum(),
+        gs_total: conquistas.iter().map(|c| c.gs).sum(),
+        plataforma: plataforma.to_owned(),
+        conquistas,
+        ..Default::default()
+    }
+}
+
+async fn baixar_retro(
+    sessao: &crate::conquistas_extra::RaSession,
+    progresso: impl Fn(u8, &str) + Send + Sync + Clone + 'static,
+) -> Result<Vec<Jogo>, String> {
+    use std::sync::Arc;
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"), " (Windows; rcheevos)"))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    // Quatro pedidos de cada vez: o servidor do RetroAchievements é pequeno.
+    let vagas = Arc::new(tokio::sync::Semaphore::new(4));
+    progresso(1, "RetroAchievements: procurando seus jogos");
+    let base = ra_url(sessao, "allprogress");
+    let mut tarefas = tokio::task::JoinSet::new();
+    for &(c, nome) in RA_CONSOLES {
+        let (http, url, vagas) = (http.clone(), format!("{base}&c={c}"), vagas.clone());
+        tarefas.spawn(async move {
+            let _vaga = vagas.acquire_owned().await;
+            (nome, ra_json(&http, &url).await)
+        });
+    }
+    let mut jogados: Vec<(u32, &'static str)> = Vec::new();
+    while let Some(r) = tarefas.join_next().await {
+        let Ok((nome, r)) = r else { continue };
+        // Conta recusada: o mesmo erro em todo console; para no primeiro.
+        let j = r?;
+        jogados.extend(ra_progresso(&j).into_iter().map(|(id, ..)| (id, nome)));
+    }
+    let total = jogados.len().max(1);
+    let feitos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut tarefas = tokio::task::JoinSet::new();
+    for (id, plataforma) in jogados {
+        let (http, feitos, progresso, vagas) = (http.clone(), feitos.clone(), progresso.clone(), vagas.clone());
+        let urls = (ra_url(sessao, &format!("patch&g={id}")), ra_url(sessao, &format!("unlocks&g={id}&h=0")), ra_url(sessao, &format!("unlocks&g={id}&h=1")));
+        tarefas.spawn(async move {
+            let _vaga = vagas.acquire_owned().await;
+            let patch = ra_json(&http, &urls.0).await.ok();
+            let mut obtidas = std::collections::HashSet::new();
+            for url in [&urls.1, &urls.2] {
+                if let Ok(j) = ra_json(&http, url).await {
+                    obtidas.extend(j["UserUnlocks"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()));
+                }
+            }
+            let n = feitos.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            progresso((10 + n * 90 / total).min(99) as u8, "RetroAchievements: baixando as conquistas");
+            patch.map(|p| ra_jogo(&p, &obtidas, plataforma))
+        });
+    }
+    let mut jogos = Vec::new();
+    while let Some(r) = tarefas.join_next().await {
+        if let Ok(Some(j)) = r {
+            if j.total > 0 {
+                jogos.push(j);
+            }
+        }
+    }
+    // Sem datas pela porta do RetroArch: os mais completos no alto.
+    jogos.sort_by(|a, b| b.porcento().cmp(&a.porcento()).then(b.obtidas.cmp(&a.obtidas)).then_with(|| a.nome.cmp(&b.nome)));
+    progresso(100, "RetroAchievements: pronto");
+    Ok(jogos)
+}
+
+fn agora() -> String {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let t = unsafe { GetLocalTime() };
+    format!("{:02}/{:02}/{} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(obtida: bool, data: &str, gs: u32) -> Conquista {
+        Conquista { obtida, data: data.into(), gs, ..Default::default() }
+    }
+
+    #[test]
+    fn junta_resumo_e_varredura() {
+        let titulos = vec![
+            Jogo { title_id: 1, nome: "Rally".into(), obtidas: 1, total: 2, gs: 600, gs_total: 1000, ultimo: "2025-01-01".into(), ..Default::default() },
+            Jogo { title_id: 2, nome: "App".into(), ..Default::default() },
+            Jogo { title_id: 3, nome: "COD".into(), obtidas: 1, total: 1, gs: 1000, gs_total: 1000, ultimo: "2025-06-01".into(), ..Default::default() },
+        ];
+        let varredura = vec![
+            (1, "Rally".into(), c(false, "", 400)),
+            (1, "Rally".into(), c(true, "2025-01-01", 600)),
+            (9, "Só na varredura".into(), c(true, "2024-01-01", 50)),
+        ];
+        let jogos = montar(titulos, varredura);
+        let nomes: Vec<_> = jogos.iter().map(|j| j.nome.as_str()).collect();
+        assert_eq!(nomes, ["COD", "Rally", "Só na varredura"], "o jogado por último no alto; o app sem conquista sai");
+        let rally = &jogos[1];
+        assert_eq!(rally.porcento(), 60);
+        assert!(rally.conquistas[0].obtida, "a obtida vem primeiro");
+        let so = &jogos[2];
+        assert_eq!((so.obtidas, so.total, so.gs), (1, 1, 50));
+    }
+
+    #[test]
+    fn lista_guardada_so_vale_com_a_mesma_contagem() {
+        let lista = vec![c(true, "2010-01-01", 10)];
+        let mut jogos = vec![
+            Jogo { title_id: 1, obtidas: 1, gs: 10, ..Default::default() },
+            Jogo { title_id: 2, obtidas: 2, gs: 20, ..Default::default() },
+        ];
+        let antes = vec![
+            Jogo { title_id: 1, obtidas: 1, gs: 10, conquistas: lista.clone(), ..Default::default() },
+            Jogo { title_id: 2, obtidas: 1, gs: 10, conquistas: lista.clone(), ..Default::default() },
+        ];
+        reaproveitar(&mut jogos, antes);
+        assert_eq!(jogos[0].conquistas, lista);
+        assert!(jogos[1].conquistas.is_empty(), "ganhou conquista: baixa de novo");
+    }
+
+    #[test]
+    fn porcentagem_pelo_placar_ou_pelas_conquistas() {
+        assert_eq!(Jogo { gs: 1000, gs_total: 1000, ..Default::default() }.porcento(), 100);
+        assert_eq!(Jogo { obtidas: 3, total: 12, ..Default::default() }.porcento(), 25);
+        assert_eq!(Jogo::default().porcento(), 0);
+    }
+
+    #[test]
+    fn retroachievements_progresso_e_jogo() {
+        let vazio: serde_json::Value = serde_json::from_str(r#"{"Success":true,"Response":[]}"#).unwrap();
+        assert!(ra_progresso(&vazio).is_empty());
+        let j: serde_json::Value = serde_json::from_str(r#"{"Success":true,"Response":{"228":{"Achievements":47,"Unlocked":5,"UnlockedHardcore":0},"1":{"Achievements":20,"Unlocked":0,"UnlockedHardcore":0}}}"#).unwrap();
+        assert_eq!(ra_progresso(&j), vec![(228, 47, 5, 0)], "jogo sem nada obtido fica fora");
+        let patch: serde_json::Value = serde_json::from_str(r#"{"Success":true,"PatchData":{"ID":228,"Title":"Super Metroid","ImageIcon":"/Images/000001.png","Achievements":[
+            {"ID":1,"Title":"A","Description":"d","Points":10,"BadgeName":"111","Flags":3},
+            {"ID":2,"Title":"B","Description":"d","Points":5,"BadgeName":"222","Flags":3},
+            {"ID":3,"Title":"Nao oficial","Points":5,"BadgeName":"333","Flags":5}]}}"#).unwrap();
+        let jogo = ra_jogo(&patch, &[2u64].into_iter().collect(), "Super Nintendo");
+        assert_eq!((jogo.obtidas, jogo.total, jogo.gs, jogo.gs_total), (1, 2, 5, 15));
+        assert_eq!(jogo.imagem, "https://media.retroachievements.org/Images/000001.png");
+        assert_eq!(jogo.conquistas[0].nome, "B", "a obtida primeiro");
+        assert!(jogo.conquistas[1].icone.ends_with("111_lock.png"), "a que falta tem o emblema apagado");
+    }
+
+    /// Com a conta guardada: baixa o perfil inteiro e conta o que veio.
+    #[test]
+    #[ignore = "usa a conta guardada e fala com o Xbox"]
+    fn baixa_o_perfil_de_verdade() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let xauth = crate::xbox_windows::renovar().await.unwrap().expect("sem conta guardada");
+            let (xauth, perfil) = xau_core::xbox::validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().unwrap();
+            let xuid = perfil.xuid.unwrap();
+            let client = xau_core::xbox::XboxClient::new(xau_core::xbox::client::XboxClientOptions { xauth, ..Default::default() }).unwrap();
+            let inicio = std::time::Instant::now();
+            let p = baixar_tudo(Some((std::sync::Arc::new(client), xuid)), |pct, etapa| eprintln!("{pct:3}% {etapa}")).await.unwrap();
+            let total: usize = p.jogos.iter().map(|j| j.conquistas.len()).sum();
+            println!("{} ({} G): {} jogos, {} conquistas na lista, {} obtidas, {} completos, em {:.1}s",
+                p.gamertag, p.gamerscore, p.jogos.len(), total, p.conquistas_obtidas(), p.completos(), inicio.elapsed().as_secs_f32());
+            for j in p.jogos.iter().take(8) {
+                println!("  {:<50} {:>3}/{:<3} {:>5}/{:<5} {:>3}%  lista {}", j.nome, j.obtidas, j.total, j.gs, j.gs_total, j.porcento(), j.conquistas.len());
+            }
+            let sem_lista = p.jogos.iter().filter(|j| j.conquistas.is_empty()).count();
+            let sem_lista_com_obtidas = p.jogos.iter().filter(|j| j.conquistas.is_empty() && j.obtidas > 0).count();
+            println!("jogos sem lista: {sem_lista} ({sem_lista_com_obtidas} com obtidas); de 360: {}", p.jogos.iter().filter(|j| j.x360).count());
+        });
+    }
+}

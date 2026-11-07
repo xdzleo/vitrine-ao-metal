@@ -35,6 +35,8 @@ pub enum Action {
     Apps,
     /// Os amigos do Xbox e o chat.
     Friends,
+    /// O painel do perfil: todos os jogos e conquistas (a foto no topo).
+    Profile,
     Resume,
     Game(usize),
     Volume(i8),
@@ -108,7 +110,7 @@ impl State {
                     self.selected = if self.row == 2 { self.pick.min(games.saturating_sub(1)) } else { 0 };
                 }
                 let count = match self.row {
-                    0 => 7,
+                    0 => 8,
                     1 => 1,
                     _ => games,
                 };
@@ -121,7 +123,7 @@ impl State {
                 }
                 if input.accept {
                     return match self.row {
-                        0 => [Library, Catalogue, Downloads, Apps, Friends, Settings, None][self.selected],
+                        0 => [Library, Catalogue, Downloads, Apps, Friends, Settings, None, Profile][self.selected],
                         1 => {
                             if playing {
                                 Resume
@@ -383,15 +385,18 @@ mod tests {
         );
     }
     #[test]
-    fn a_home_tem_amigos_antes_das_configuracoes_e_energia_no_fim() {
+    fn a_home_tem_amigos_antes_das_configuracoes_energia_e_o_perfil_no_fim() {
         let mut s = State::default();
         let accept = Input { accept: true, ..Default::default() };
         s.selected = 4;
         assert_eq!(s.step(accept, 0, false), Action::Friends);
         s.selected = 5;
         assert_eq!(s.step(accept, 0, false), Action::Settings);
+        // O último item é a foto do perfil: A abre o painel do perfil.
         s.step(Input { right: 100, ..Default::default() }, 0, false);
-        assert_eq!(s.selected, 6);
+        assert_eq!(s.selected, 7);
+        assert_eq!(s.step(accept, 0, false), Action::Profile);
+        s.selected = 6;
         s.step(accept, 0, false);
         assert_eq!(s.page, Page::Power);
     }

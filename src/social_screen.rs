@@ -12,7 +12,7 @@ use crate::{
     text::{Atlas, Font},
     theme::{alpha, Color, Theme},
     discord::Estado,
-    xbox_social::{Pessoa, ABAS, ABA_DISCORD},
+    xbox_social::{Pessoa, ABAS, ABA_DISCORD, ABA_WHATSAPP},
 };
 
 /// Chama `cada` com cada linha de `texto` que cabe em `max`, sem alocar.
@@ -71,6 +71,15 @@ fn palavra_a_palavra(s: &str) -> impl Iterator<Item = (usize, &str)> {
     }).filter(|(_, p)| !p.is_empty())
 }
 
+/// Escreve `texto` quebrando as linhas em `max`; devolve o `y` de baixo.
+fn paragrafo(list: &mut QuadList, font: &Font, x: f32, mut y: f32, texto: &str, max: f32, cor: Color) -> f32 {
+    quebrar(font, texto, max, |l| {
+        list.text(font, x, y, l, cor);
+        y += font.line_height;
+    });
+    y
+}
+
 fn contar_linhas(font: &Font, texto: &str, max: f32) -> usize {
     let mut n = 0;
     quebrar(font, texto, max, |_| n += 1);
@@ -106,10 +115,14 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     /* ---------------- título e abas ---------------- */
     let at = list.mark();
     let ty = 136.0 * s;
-    let d = &t.discord;
-    let no_discord = t.aba == ABA_DISCORD;
-    list.tracked_text(micro, f.x + 8.0 * s, ty, if no_discord { "DISCORD" } else { "XBOX" }, mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
-    list.text(title, f.x + 8.0 * s, ty + 30.0 * s, if no_discord && !d.titulo.is_empty() { d.titulo.as_str() } else if no_discord { "Discord" } else { "Amigos" }, glass::TEXT);
+    // Discord e WhatsApp dividem o desenho: `d` é o retrato do que está aberto.
+    let d = t.servico().unwrap_or(&t.discord);
+    let no_discord = t.servico().is_some();
+    let no_zap = t.aba == ABA_WHATSAPP;
+    let servico = if no_zap { "WhatsApp" } else { "Discord" };
+    let selo = if no_zap { "WHATSAPP" } else if no_discord { "DISCORD" } else { "XBOX" };
+    list.tracked_text(micro, f.x + 8.0 * s, ty, selo, mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
+    list.text(title, f.x + 8.0 * s, ty + 30.0 * s, if no_discord && !d.titulo.is_empty() { d.titulo.as_str() } else if no_discord { servico } else { "Amigos" }, glass::TEXT);
     let em_linha = r.amigos.iter().filter(|p| p.online).count();
     let aviso_atual = if no_discord { &d.aviso } else { &r.aviso };
     let linha_sub = if no_discord {
@@ -119,7 +132,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             match &d.estado {
                 Estado::Pronto if d.no_servidor => format!("{} canais", d.lista.len().saturating_sub(1)),
                 Estado::Pronto => format!("Conectado como {}", d.eu),
-                Estado::Conectando => "Conectando ao Discord...".into(),
+                Estado::Conectando => format!("Conectando ao {servico}..."),
+                _ if no_zap => "Conecte este PC pelo WhatsApp do celular".into(),
                 _ => "Entre com o app do Discord no celular".into(),
             }
         }
@@ -130,14 +144,14 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     } else {
         format!("{em_linha} online · {} amigos", r.amigos.len())
     };
-    text(list, micro, f.x + 8.0 * s, ty + 30.0 * s + title.line_height + 2.0 * s, &linha_sub, 700.0 * s,
-        if aviso_atual.is_empty() { glass::SOFT } else { theme.yellow });
-
+    // As abas primeiro: a legenda para antes delas, em vez de passar por baixo.
     let tab_h = 64.0 * s;
     let tab_y = 158.0 * s;
     let larguras: [f32; ABAS.len()] = std::array::from_fn(|i| body.measure(ABAS[i]) + 64.0 * s);
     let total: f32 = larguras.iter().sum::<f32>() + 12.0 * s;
     let tx0 = f.x + f.w - total - 130.0 * s;
+    text(list, micro, f.x + 8.0 * s, ty + 30.0 * s + title.line_height + 2.0 * s, &linha_sub, (tx0 - f.x - 40.0 * s).clamp(240.0 * s, 700.0 * s),
+        if aviso_atual.is_empty() { glass::SOFT } else { theme.yellow });
     glass::panel(list, tx0, tab_y, total, tab_h, tab_h * 0.5, s);
     let mut tx = tx0 + 6.0 * s;
     for (i, nome) in ABAS.iter().enumerate() {
@@ -147,7 +161,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         }
         let n = match i {
             1 => r.pedidos.len() + r.convites.len(),
-            ABA_DISCORD => d.lista.iter().filter(|p| p.nao_lida).count(),
+            ABA_DISCORD => t.discord.lista.iter().filter(|p| p.nao_lida).count(),
+            ABA_WHATSAPP => t.whatsapp.lista.iter().filter(|p| p.nao_lida).count(),
             _ => 0,
         };
         list.text(body, tx + 32.0 * s, tab_y + (tab_h - body.line_height) * 0.5, nome,
@@ -181,7 +196,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             0 if r.carregando => "Carregando...",
             0 => "Nenhum amigo na conta ainda.",
             1 => "Nenhum pedido ou convite agora.",
-            ABA_DISCORD => match d.estado {
+            ABA_DISCORD | ABA_WHATSAPP => match d.estado {
+                Estado::Pronto if no_zap => "Nenhuma conversa ainda. O histórico chega do celular em alguns instantes.",
                 Estado::Pronto => "Nenhuma conversa ou servidor ainda.",
                 Estado::Conectando => "Conectando...",
                 Estado::Qr | Estado::Confirme(_) => "Esperando o celular...",
@@ -258,7 +274,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     }
     let selecionada = t.selecionada();
     match (t.aba, selecionada) {
-        (ABA_DISCORD, _) if d.estado != Estado::Pronto => entrar_discord(list, atlas, fonts, ui, px, y0, pw, ph, s),
+        (ABA_DISCORD | ABA_WHATSAPP, _) if d.estado != Estado::Pronto => entrar_discord(list, atlas, fonts, ui, px, y0, pw, ph, s),
+        (ABA_WHATSAPP, Some(p)) => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
         (ABA_DISCORD, Some(p)) if p.xuid.starts_with("dm:") || p.xuid.starts_with("c:") => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
         (ABA_DISCORD, Some(p)) if p.xuid.starts_with("g:") => cartao(list, atlas, fonts, ui, p, "servidor do Discord", "[A] Abrir os canais", px, y0, pw, ph, s, accent),
         (ABA_DISCORD, Some(p)) => cartao(list, atlas, fonts, ui, p, "volta para as suas conversas e servidores", "[A] Voltar", px, y0, pw, ph, s, accent),
@@ -277,6 +294,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             let dica = match t.aba {
                 0 => "Escolha um amigo para conversar.",
                 ABA_DISCORD => "Escolha uma conversa, um grupo ou um servidor.",
+                ABA_WHATSAPP => "Escolha uma conversa.",
                 1 => "Pedidos de amizade e convites para jogar aparecem aqui.",
                 _ => "Aperte Y para buscar alguém pelo gamertag.",
             };
@@ -287,7 +305,12 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
     let dicas = match (t.aba, t.no_chat) {
+        (ABA_WHATSAPP, true) => "[A] Escrever   [Y] Ligar   [DPAD] Rolar   [B] Voltar à lista",
         (0, true) | (ABA_DISCORD, true) => "[A] Escrever   [DPAD] Rolar   [B] Voltar à lista",
+        (ABA_WHATSAPP, false) if !t.recusar_armado.is_empty() => "[X] Aperte de novo para desconectar este PC do WhatsApp   [B] Cancelar",
+        (ABA_WHATSAPP, false) if d.estado == Estado::Desconectado => "[A] Conectar com QR code   [LB] [RB] Abas   [B] Voltar",
+        (ABA_WHATSAPP, false) if d.estado != Estado::Pronto => "[LB] [RB] Abas   [B] Voltar",
+        (ABA_WHATSAPP, false) => "[A] Abrir   [Y] Ligar   [X] Desconectar   [LB] [RB] Abas   [B] Voltar",
         (ABA_DISCORD, false) if !t.recusar_armado.is_empty() => "[X] Aperte de novo para sair da conta do Discord   [B] Cancelar",
         (ABA_DISCORD, false) if d.estado == Estado::Desconectado => "[A] Entrar com QR code   [LB] [RB] Abas   [B] Voltar",
         (ABA_DISCORD, false) if d.estado != Estado::Pronto => "[LB] [RB] Abas   [B] Voltar",
@@ -352,7 +375,7 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     // As mensagens, de baixo para cima, recortadas entre o cabeçalho e a caixa.
     let baixo = caixa_y - 18.0 * s;
-    if conversa_com != p.xuid && t.aba == ABA_DISCORD && !t.no_chat {
+    if conversa_com != p.xuid && t.servico().is_some() && !t.no_chat {
         text(list, micro, px + 48.0 * s, baixo - micro.line_height - 10.0 * s, "Aperte A para abrir a conversa.", pw - 96.0 * s, glass::SOFT);
         return;
     }
@@ -413,7 +436,8 @@ fn entrar_discord(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
     let title = atlas.font(fonts.detail_value);
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
-    let d = &ui.social.discord;
+    let d = ui.social.servico().unwrap_or(&ui.social.discord);
+    let zap = ui.social.aba == ABA_WHATSAPP;
     let x = px + 48.0 * s;
     let max = pw - 96.0 * s;
     match &d.estado {
@@ -436,21 +460,35 @@ fn entrar_discord(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
             let mut y = y0 + 70.0 * s;
             text(list, title, x, y, "Entre com o celular", tw, glass::TEXT);
             y += title.line_height + 20.0 * s;
-            for passo in ["1. Abra o Discord no celular.", "2. Toque na sua foto e em \"Escanear código QR\".", "3. Aponte para o código ao lado e toque em Entrar."] {
+            let passos = if zap {
+                ["1. Abra o WhatsApp no celular.", "2. Toque em Mais opções (ou Configurações) e em Dispositivos conectados.", "3. Toque em Conectar dispositivo e aponte para o código ao lado."]
+            } else {
+                ["1. Abra o Discord no celular.", "2. Toque na sua foto e em \"Escanear código QR\".", "3. Aponte para o código ao lado e toque em Entrar."]
+            };
+            for passo in passos {
                 quebrar(body, passo, tw, |l| {
                     list.text(body, x, y, l, glass::SOFT);
                     y += body.line_height;
                 });
                 y += 12.0 * s;
             }
-            text(list, micro, x, y + 18.0 * s, "Sua senha não passa pela Vitrine.", tw, glass::FAINT);
+            paragrafo(list, micro, x, y + 18.0 * s, if zap { "Este PC entra como um aparelho conectado; o celular continua sendo o principal." } else { "Sua senha não passa pela Vitrine." }, tw, glass::FAINT);
         }
         Estado::Confirme(nome) => {
             text(list, title, x, y0 + 70.0 * s, &format!("Olá, {nome}"), max, glass::TEXT);
             text(list, body, x, y0 + 70.0 * s + title.line_height + 20.0 * s, "Toque em Entrar no celular para terminar.", max, glass::SOFT);
         }
         Estado::Gerando => text(list, body, x, y0 + ph * 0.5 - body.line_height * 0.5, "Gerando o código...", max, glass::SOFT),
-        Estado::Conectando => text(list, body, x, y0 + ph * 0.5 - body.line_height * 0.5, "Conectando ao Discord...", max, glass::SOFT),
+        Estado::Conectando => {
+            paragrafo(list, body, x, y0 + ph * 0.5 - body.line_height * 0.5, if zap { "Conectando ao WhatsApp... na primeira vez, o histórico demora um pouco." } else { "Conectando ao Discord..." }, max, glass::SOFT);
+        }
+        _ if zap => {
+            text(list, title, x, y0 + 70.0 * s, "WhatsApp na Vitrine", max, glass::TEXT);
+            let y = y0 + 70.0 * s + title.line_height + 20.0 * s;
+            let y = paragrafo(list, body, x, y, "Suas conversas e grupos, ao lado dos amigos do Xbox. Este PC entra como um aparelho conectado, lendo um QR code com o WhatsApp do celular.", max, glass::SOFT);
+            let y = paragrafo(list, micro, x, y + 20.0 * s, "A Vitrine é um cliente não oficial: usar um pode ir contra os termos do WhatsApp e levar à suspensão da conta.", max, glass::FAINT);
+            list.prompt(micro, ui, x, y + 30.0 * s, "[A] Mostrar o QR code", glass::TEXT);
+        }
         _ => {
             text(list, title, x, y0 + 70.0 * s, "Discord na Vitrine", max, glass::TEXT);
             text(list, body, x, y0 + 70.0 * s + title.line_height + 20.0 * s,
@@ -458,6 +496,148 @@ fn entrar_discord(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
             list.prompt(micro, ui, x, y0 + 70.0 * s + title.line_height + body.line_height * 3.0 + 60.0 * s, "[A] Mostrar o QR code", glass::TEXT);
         }
     }
+}
+
+/// Mede um `prompt` (ele só sabe a largura desenhando): desenha e desfaz.
+fn largura_do_prompt(list: &mut QuadList, font: &Font, ui: &UiState, texto: &str) -> f32 {
+    let m = list.mark();
+    let w = list.prompt(font, ui, 0.0, 0.0, texto, glass::WHITE);
+    list.truncate(m);
+    w
+}
+
+/// A chamada do WhatsApp e a mensagem nova, por cima de qualquer tela.
+///
+/// CHEGANDO, a chamada toma a tela: véu, cartão no meio, A atende e B recusa
+/// (o laço desvia os botões enquanto toca). DEPOIS, vira uma pílula no alto, que
+/// fica em todas as telas até a chamada acabar; os controles (Y desliga, X
+/// silencia) moram na aba do WhatsApp, para não roubar botões das outras telas.
+pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
+    use crate::whatsapp::Fase;
+    let s = frame(width, height).s;
+    let c = &ui.social.chamada;
+    let verde = theme.green;
+    let title = atlas.font(fonts.settings_title);
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let micro_bold = atlas.font(fonts.micro_bold);
+    let icons = atlas.font(fonts.system_icons);
+    let no_zap = ui.screen == crate::layout::Screen::Social && ui.social.aba == ABA_WHATSAPP;
+    // A pílula e o cartão moram embaixo, logo acima do rodapé: o alto é da barra e das abas.
+    let pe = height - FOOT_GAP * s - FOOT_H * s - 20.0 * s;
+    let mut base_banner = pe;
+
+    match c.fase {
+        Fase::Nenhuma => {}
+        Fase::Chegando => {
+            list.rect(0.0, 0.0, width, height, alpha(glass::INK, 0.62), 0.0);
+            let (w, h) = (780.0 * s, 440.0 * s);
+            let (x, y) = ((width - w) * 0.5, (height - h) * 0.5);
+            // Fundo firme: o vidro sozinho deixa a tela de trás atravessar o texto.
+            list.rect(x, y, w, h, alpha(glass::INK, 0.94), 48.0 * s);
+            glass::panel(list, x, y, w, h, 48.0 * s, s);
+            let d = 128.0 * s;
+            let (ox, oy) = (x + (w - d) * 0.5, y + 46.0 * s);
+            for (k, a) in [(34.0, 0.10), (18.0, 0.20)] {
+                let e = k * s;
+                list.rect(ox - e, oy - e, d + e * 2.0, d + e * 2.0, alpha(verde, a), (d + e * 2.0) * 0.5);
+            }
+            glass::orb(list, ox, oy, d, verde, s);
+            symbol(list, icons, icon::PHONE, ox + d * 0.27, oy + d * 0.27, d * 0.46, glass::TEXT);
+            let centro = |f: &Font, t: &str| x + (w - f.measure(t)) * 0.5;
+            let rotulo = if c.grupo { "CHAMADA DE VOZ EM GRUPO · WHATSAPP" } else { "CHAMADA DE VOZ · WHATSAPP" };
+            let mut ty = oy + d + 40.0 * s;
+            list.text(micro_bold, centro(micro_bold, rotulo), ty, rotulo, mix_color(verde, glass::WHITE, 0.4));
+            ty += micro_bold.line_height + 8.0 * s;
+            let nome = micro_elide(title, &c.com, w - 80.0 * s);
+            list.text(title, centro(title, &nome), ty, &nome, glass::TEXT);
+            ty += title.line_height + 6.0 * s;
+            let sub = if c.grupo && !c.participantes.is_empty() {
+                format!("{} chamou o grupo", c.participantes[0])
+            } else if c.video {
+                "Chamada de vídeo: a Vitrine atende só com voz".to_string()
+            } else {
+                String::new()
+            };
+            if !sub.is_empty() {
+                list.text(body, centro(body, &sub), ty, &sub, glass::SOFT);
+            }
+            let dica = "[A] Atender      [B] Recusar";
+            let dw = largura_do_prompt(list, micro, ui, dica);
+            list.prompt(micro, ui, x + (w - dw) * 0.5, y + h - 44.0 * s - micro.line_height, dica, glass::TEXT);
+        }
+        _ => {
+            let texto = match c.fase {
+                Fase::Chamando if c.grupo => format!("Chamando o grupo {}...", c.com),
+                Fase::Chamando => format!("Chamando {}...", c.com),
+                Fase::Conectando => format!("Conectando com {}...", c.com),
+                Fase::EmCurso => {
+                    let t = crate::whatsapp::duracao(c.inicio.map(|i| i.elapsed()).unwrap_or_default());
+                    if c.grupo {
+                        let n = c.participantes.len() + 1;
+                        format!("{} · {n} na chamada · {t}", c.com)
+                    } else {
+                        format!("{} · {t}", c.com)
+                    }
+                }
+                _ if c.aviso.is_empty() => "Chamada encerrada".to_string(),
+                _ => c.aviso.clone(),
+            };
+            let dica = match c.fase {
+                Fase::Encerrada => "",
+                _ if !no_zap => "Amigos › WhatsApp para desligar",
+                _ if c.mudo => "[Y] Desligar   [X] Ativar microfone",
+                _ => "[Y] Desligar   [X] Silenciar",
+            };
+            let h = 68.0 * s;
+            let dot = 40.0 * s;
+            let tw = body.measure(&texto).min(560.0 * s);
+            let dw = if dica.is_empty() { 0.0 } else if no_zap { largura_do_prompt(list, micro, ui, dica) } else { micro.measure(dica) };
+            let w = 14.0 * s + dot + 16.0 * s + tw + if dw > 0.0 { 28.0 * s + dw } else { 0.0 } + 26.0 * s;
+            let (x, y) = ((width - w) * 0.5, pe - h);
+            let cor = if c.fase == Fase::Encerrada { theme.red } else { verde };
+            list.glass(x, y, w, h, alpha(glass::INK, 0.82), alpha(cor, 0.75), 1.6 * s, h * 0.5);
+            let (bx, by) = (x + 14.0 * s, y + (h - dot) * 0.5);
+            list.rect(bx, by, dot, dot, alpha(cor, 0.9), dot * 0.5);
+            symbol(list, icons, if c.mudo { icon::MUTE } else { icon::PHONE }, bx + dot * 0.22, by + dot * 0.22, dot * 0.56, glass::TEXT);
+            let tx = bx + dot + 16.0 * s;
+            text(list, body, tx, y + (h - body.line_height) * 0.5, &texto, tw + 1.0, glass::TEXT);
+            if dw > 0.0 {
+                let dx = tx + tw + 28.0 * s;
+                let dy = y + (h - micro.line_height) * 0.5;
+                if no_zap {
+                    list.prompt(micro, ui, dx, dy, dica, glass::SOFT);
+                } else {
+                    list.text(micro, dx, dy, dica, glass::SOFT);
+                }
+            }
+            base_banner = y - 14.0 * s;
+        }
+    }
+
+    // A mensagem nova: um cartão no canto, que some sozinho.
+    if let Some((quem, msg, desde)) = &ui.social.banner {
+        let t = desde.elapsed().as_secs_f32();
+        if t < 4.5 {
+            let a = (t / 0.25).min(1.0) * ((4.5 - t) / 0.5).min(1.0);
+            let (w, h) = (560.0 * s, 104.0 * s);
+            let (x, y) = (width - w - 40.0 * s, base_banner - h + (1.0 - a) * 12.0 * s);
+            let m = list.mark();
+            list.glass(x, y, w, h, alpha(glass::INK, 0.86), alpha(verde, 0.6), 1.4 * s, 28.0 * s);
+            let d = 52.0 * s;
+            list.rect(x + 22.0 * s, y + (h - d) * 0.5, d, d, alpha(verde, 0.9), d * 0.5);
+            symbol(list, icons, icon::PHONE, x + 22.0 * s + d * 0.24, y + (h - d) * 0.5 + d * 0.24, d * 0.52, glass::TEXT);
+            let tx = x + 22.0 * s + d + 18.0 * s;
+            let max = w - (tx - x) - 24.0 * s;
+            text(list, micro_bold, tx, y + 20.0 * s, quem, max, mix_color(verde, glass::WHITE, 0.45));
+            text(list, body, tx, y + 20.0 * s + micro_bold.line_height + 4.0 * s, msg, max, glass::TEXT);
+            list.shift_fade(m, 0.0, 0.0, a);
+        }
+    }
+}
+
+fn micro_elide(font: &Font, texto: &str, max: f32) -> String {
+    if font.measure(texto) <= max { texto.to_string() } else { font.elide(texto, max) }
 }
 
 #[cfg(test)]

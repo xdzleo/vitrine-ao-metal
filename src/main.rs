@@ -70,8 +70,14 @@ mod installed;
 mod emulators;
 mod emu_baixar;
 mod camada;
+mod tela_cheia;
+mod perfil;
+mod perfil_screen;
 mod toast_estilos;
 mod discord;
+mod whatsapp;
+mod whatsapp_audio;
+mod notificacoes;
 mod retro;
 mod conquistas_extra;
 mod classic_art;
@@ -242,6 +248,7 @@ fn save_prefs(ui: &layout::UiState) {
         bridge_auto: ui.bridge_auto,
         monitor: ui.monitor_id.clone(),
         games_follow: ui.games_follow,
+        fullscreen_always: ui.fullscreen_always,
         animations_always: ui.animations_always,
         easyfps: ui.easyfps_on,
         notificacao: ui.notificacao.chave().into(),
@@ -1226,6 +1233,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // Abrir direto nas configuracoes. Serve para quem so quer cadastrar uma
     // fonte, e para conferir a tela sem depender de apertar tecla.
     let mut open_settings = false;
+    // `--perfil [--perfil-jogo N] [--perfil-sel N] [--perfil-aba N]`: abre o painel do perfil (para `--shot`).
+    let mut open_perfil: Option<(Option<usize>, usize, usize)> = None;
     let mut open_home = false;
     // Capturas: a Home com o foco na prateleira, nesta capa.
     let mut home_shelf: Option<usize> = None;
@@ -1344,6 +1353,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 });
             }
             "--settings" => open_settings = true,
+            "--perfil" => { open_perfil.get_or_insert((None, 0, 0)); }
+            "--perfil-jogo" => { open_perfil.get_or_insert((None, 0, 0)).0 = args.next().and_then(|v| v.parse().ok()); }
+            "--perfil-sel" => { open_perfil.get_or_insert((None, 0, 0)).1 = args.next().and_then(|v| v.parse().ok()).unwrap_or(0); }
+            "--perfil-aba" => { open_perfil.get_or_insert((None, 0, 0)).2 = args.next().and_then(|v| v.parse().ok()).unwrap_or(0); }
             "--no-dstorage" => no_dstorage = true,
             "--safe-graphics" => { safe_graphics=true; no_dstorage=true; open_settings=true; },
             "--dstorage-capacity" => {
@@ -2471,6 +2484,8 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.monitors = screens.clone();
     ui.monitor_id = preferences.monitor.clone();
     ui.games_follow = preferences.games_follow;
+    ui.fullscreen_always = preferences.fullscreen_always;
+    tela_cheia::ligar(preferences.fullscreen_always);
     /* EASYFPS: o ajudante elevado só é iniciado aqui se já estiver instalado e
      * for desta versão — a abertura nunca pede o aviso do Windows. */
     let mut easy = easyfps::EasyFps::new(preferences.easyfps && !background_test);
@@ -2537,6 +2552,15 @@ unsafe fn run() -> windows::core::Result<()> {
     let discord = discord::Servico::start();
     let mut discord_versao = 0u64;
     let mut discord_aberto = false;
+    let whatsapp = whatsapp::Servico::start();
+    let mut whatsapp_versao = 0u64;
+    let mut whatsapp_aberto = false;
+    let mut whatsapp_chamada_v = 0u64;
+    let mut chamada_segundo = u64::MAX;
+    // Nas capturas com dados inventados, o retrato de verdade (vazio) não os substitui.
+    let whatsapp_exemplo = shot.is_some() && std::env::args().any(|a| a.starts_with("--whatsapp") && a.ends_with("exemplo"));
+    // As notificações do Windows: mensagem e chamada do WhatsApp com a Vitrine atrás.
+    let mut avisos = notificacoes::Avisos::new();
     let mut loja_jogado = 0u64;
     // A tela de Downloads mostra as duas filas juntas: a dos torrents e a da conta Microsoft.
     let mut fila_linhas: Vec<layout::DownloadRow> = Vec::new();
@@ -2551,6 +2575,8 @@ unsafe fn run() -> windows::core::Result<()> {
         service.send(xbox::Command::Connect);
     }
     let mut xbox_version = 0u64;
+    // As artes do painel do perfil já pedidas à thread do Xbox (as que a tela mostra).
+    let mut perfil_artes: Vec<String> = Vec::new();
 
     /* O catálogo. A leitura do que já está em disco é pedida na abertura, então
      * os títulos aparecem sem esperar rede nenhuma. */
@@ -2669,6 +2695,13 @@ unsafe fn run() -> windows::core::Result<()> {
     if open_settings {
         ui.screen = layout::Screen::Settings;
     }
+    if let Some((jogo, sel, aba)) = open_perfil {
+        ui.perfil.abrir((layout::Screen::Console, console_model::Page::Home));
+        ui.perfil.aba = aba.min(1);
+        ui.perfil.sel[ui.perfil.aba] = sel;
+        ui.perfil.jogo = jogo;
+        ui.screen = layout::Screen::Perfil;
+    }
     if open_downloads {
         ui.screen = layout::Screen::Downloads;
     }
@@ -2742,6 +2775,68 @@ unsafe fn run() -> windows::core::Result<()> {
             };
             ui.social.sel = if grupo { 2 } else { 1 };
             ui.social.no_chat = true;
+        }
+    }
+    /* CAPTURAS DO WHATSAPP: `--whatsapp` abre a aba; `--whatsapp-qr` pede o QR de
+     * verdade; com --shot, `--whatsapp-exemplo` põe conversas inventadas e
+     * `--whatsapp-qr-exemplo` um QR qualquer, para conferir o desenho sem conta. */
+    if std::env::args().any(|a| a.starts_with("--whatsapp")) {
+        ui.screen = layout::Screen::Social;
+        ui.social.aba = xbox_social::ABA_WHATSAPP;
+        if std::env::args().any(|a| a == "--whatsapp-qr") {
+            whatsapp.send(whatsapp::Comando::Entrar);
+        }
+        if shot.is_some() && std::env::args().any(|a| a == "--whatsapp-qr-exemplo") {
+            whatsapp_aberto = true;
+            if let Ok(q) = qrcodegen::QrCode::encode_text(&"2@exemplo-de-qr-do-whatsapp,chave,identidade,segredo".repeat(4), qrcodegen::QrCodeEcc::Low) {
+                let lado = q.size() as usize;
+                ui.social.whatsapp = discord::Retrato {
+                    estado: discord::Estado::Qr,
+                    qr: (0..lado * lado).map(|i| q.get_module((i % lado) as i32, (i / lado) as i32)).collect(),
+                    qr_lado: lado,
+                    ..Default::default()
+                };
+            }
+        }
+        if shot.is_some() && std::env::args().any(|a| a == "--whatsapp-exemplo") {
+            use xbox_social::{Mensagem, Pessoa};
+            whatsapp_aberto = true;
+            let pessoa = |k: &str, n: &str, sub: &str, ultima: &str, lida: bool| Pessoa { xuid: k.into(), gamertag: n.into(), presenca: sub.into(), ultima: ultima.into(), nao_lida: !lida, ..Default::default() };
+            let msg = |t: &str, eu: bool, quem: &str, h: &str| Mensagem { texto: t.into(), minha: eu, autor: quem.into(), hora: h.into() };
+            ui.social.whatsapp = discord::Retrato {
+                estado: discord::Estado::Pronto,
+                eu: "props".into(),
+                titulo: "WhatsApp".into(),
+                lista: vec![
+                    pessoa("1@g.us", "Família", "Grupo", "Mãe: Domingo tem almoço aqui", false),
+                    pessoa("5511987654321@s.whatsapp.net", "Ana", "+55 11 98765-4321", "Você: Fechou, até mais tarde", true),
+                    pessoa("2@g.us", "Squad da Sexta", "Grupo", "Bruno: [Foto]", false),
+                    pessoa("5521912345678@s.whatsapp.net", "Carla", "+55 21 91234-5678", "Valeu!", true),
+                ],
+                conversa_com: "2@g.us".into(),
+                mensagens: vec![
+                    msg("Hoje tem partida?", false, "Ana", "20:41"),
+                    msg("Tem sim, 22h no Xbox", true, "", "20:43"),
+                    msg("[Foto] Olha o setup novo", false, "Bruno", "20:50"),
+                    msg("Ficou top! Vou deixar o jogo baixando pela Vitrine.", true, "", "20:52"),
+                ],
+                ..Default::default()
+            };
+            ui.social.sel = 2;
+            ui.social.no_chat = true;
+        }
+        // A chamada por cima: tocando, ou em curso num grupo (com o cartão de mensagem).
+        if shot.is_some() && std::env::args().any(|a| a == "--whatsapp-chamando-exemplo") {
+            ui.social.chamada = whatsapp::Chamada { fase: whatsapp::Fase::Chegando, com: "Ana".into(), chave: "5511987654321@s.whatsapp.net".into(), ..Default::default() };
+        }
+        if shot.is_some() && std::env::args().any(|a| a == "--whatsapp-em-chamada-exemplo") {
+            ui.social.chamada = whatsapp::Chamada {
+                fase: whatsapp::Fase::EmCurso, com: "Squad da Sexta".into(), grupo: true, mudo: true,
+                inicio: Some(Instant::now() - std::time::Duration::from_secs(151)),
+                participantes: vec!["Ana".into(), "Bruno".into()],
+                ..Default::default()
+            };
+            ui.social.banner = Some(("Família · Mãe".into(), "Domingo tem almoço aqui, vem?".into(), Instant::now() - std::time::Duration::from_millis(800)));
         }
     }
     // Teste: o painel do login do Xbox com um código de exemplo.
@@ -2939,6 +3034,15 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut preview_sent = false;
     // Configurações → Notificações → Testar: uma conquista de exemplo no próximo quadro.
     let mut testar_notificacao = false;
+    // Jogos do Xbox → appid da Steam, achados pelo nome (ficha, arte e galeria).
+    let mut nomes_steam: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut nomes_pedidos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut xbox_conferido = usize::MAX;
+    /* A LISTA COMPLETA DE CONQUISTAS de um jogo sem conta ligada (catálogo, não instalado):
+     * a loja só dá uns dez destaques; a página da comunidade Steam tem todas. Busca numa
+     * linha à parte e chega por aqui. */
+    let (conquistas_tx, conquistas_rx) = std::sync::mpsc::channel::<(u32, Vec<layout::AchievementRow>)>();
+    let mut nomes_na_loja: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut testes_feitos = 0u32;
     if let Some(index)=std::env::args().collect::<Vec<_>>().windows(2).find(|v|v[0]=="--system-panel").and_then(|v|v[1].parse::<usize>().ok()){
         ui.screen=layout::Screen::SystemPanel;ui.system.page=system_panel::Page::ALL[index.min(system_panel::Page::ALL.len()-1)];ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
@@ -3515,6 +3619,74 @@ unsafe fn run() -> windows::core::Result<()> {
             discord.send(discord::Comando::Abrir);
         }
         discord_aberto = quer_discord;
+        /* O WHATSAPP: mesma ideia. Fechar a aba volta a contar como não lida a
+         * mensagem que chega na conversa que estava aberta. */
+        if let Some(r) = whatsapp.poll(&mut whatsapp_versao).filter(|_| !whatsapp_exemplo) {
+            dirty = true;
+            if ui.social.trocar_whatsapp(r) { icons_dirty = true; }
+        }
+        let quer_whatsapp = social_aberto && ui.social.aba == xbox_social::ABA_WHATSAPP;
+        if quer_whatsapp != whatsapp_aberto {
+            whatsapp.send(if quer_whatsapp { whatsapp::Comando::Abrir } else { whatsapp::Comando::Fechar });
+        }
+        whatsapp_aberto = quer_whatsapp;
+        /* A CHAMADA E AS NOTIFICAÇÕES. Com a Vitrine na frente, a mensagem vira um
+         * cartão no canto (menos na própria conversa) e a chamada toma a tela; com
+         * ela atrás (num jogo), vão para a central de notificações do Windows. */
+        if let Some(c) = whatsapp.poll_chamada(&mut whatsapp_chamada_v).filter(|_| !whatsapp_exemplo) {
+            ui.social.chamada = c;
+            dirty = true;
+        }
+        let na_frente = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd };
+        while let Some(aviso) = whatsapp.aviso() {
+            let olhando_zap = ui.screen == layout::Screen::Social && ui.social.aba == xbox_social::ABA_WHATSAPP;
+            match aviso {
+                whatsapp::Aviso::Mensagem { chave, quem, texto } => {
+                    if !na_frente {
+                        avisos.mensagem(&chave, &quem, &texto);
+                    } else if !olhando_zap {
+                        ui.social.banner = Some((quem, texto, Instant::now()));
+                    }
+                }
+                whatsapp::Aviso::Chamada { quem, grupo } => {
+                    if !na_frente { avisos.chamada(&quem, grupo); }
+                }
+                whatsapp::Aviso::Perdida { quem } => {
+                    if na_frente {
+                        ui.social.banner = Some(("Chamada perdida".into(), quem, Instant::now()));
+                    } else {
+                        avisos.perdida(&quem);
+                    }
+                }
+                whatsapp::Aviso::FimDaChamada => avisos.fim_da_chamada(),
+            }
+            dirty = true;
+        }
+        while let Some(clique) = avisos.clique() {
+            match clique {
+                notificacoes::Clique::Recusar => whatsapp.send(whatsapp::Comando::Recusar),
+                notificacoes::Clique::Atender => {
+                    whatsapp.send(whatsapp::Comando::Atender);
+                    abrir_whatsapp(&mut ui, "");
+                    unsafe { focus_dashboard(hwnd) };
+                }
+                notificacoes::Clique::Abrir(chave) => {
+                    abrir_whatsapp(&mut ui, &chave);
+                    unsafe { focus_dashboard(hwnd) };
+                }
+            }
+            icons_dirty = true;
+            dirty = true;
+        }
+        // O relógio da chamada anda de segundo em segundo; o cartão de mensagem anima e some.
+        if ui.social.chamada.fase == whatsapp::Fase::EmCurso {
+            let seg = ui.social.chamada.inicio.map_or(0, |i| i.elapsed().as_secs());
+            if seg != chamada_segundo { chamada_segundo = seg; dirty = true; }
+        }
+        if let Some((_, _, desde)) = &ui.social.banner {
+            if desde.elapsed().as_secs_f32() >= 4.5 { ui.social.banner = None; }
+            dirty = true;
+        }
         // A conversa de quem está selecionado já vem carregando, sem esperar o A.
         if social_aberto && ui.social.aba == 0 {
             if let Some(p) = ui.social.selecionada() {
@@ -3716,6 +3888,9 @@ unsafe fn run() -> windows::core::Result<()> {
             let now=Instant::now();
             let mut wait=wake::Deadlines::new(now);
             wait.at(message_expiry.deadline());
+            // A chamada (o relógio) e o cartão de mensagem (a animação) pedem quadros.
+            if ui.social.banner.is_some() { wait.after(std::time::Duration::from_millis(16)); }
+            else if ui.social.chamada.fase != whatsapp::Fase::Nenhuma { wait.after(std::time::Duration::from_millis(250)); }
             if resume_request.is_some(){wait.after(std::time::Duration::from_millis(8));}
             if closing.is_some(){wait.after(std::time::Duration::from_millis(100));}
             if held_tab.is_some(){wait.after(std::time::Duration::from_millis(400));}
@@ -3967,6 +4142,22 @@ unsafe fn run() -> windows::core::Result<()> {
                     visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
                 }
                 Action::Downloads=>{ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
+                Action::Profile=>{
+                    ui.perfil.abrir((layout::Screen::Console,ui.console.page));
+                    ui.screen=layout::Screen::Perfil;icons_dirty=true;
+                    // Nunca baixado, ou há mais de meia hora: baixa de novo, por cima do que aparece.
+                    if ui.perfil.pct.is_none() && (ui.perfil.dados.is_none() || perfil::idade().is_none_or(|s| s > 1800)) {
+                        service.send(xbox::Command::BaixarPerfil);
+                    }
+                }
+                Action::Profile=>{
+                    ui.perfil.abrir((layout::Screen::Console,ui.console.page));
+                    ui.screen=layout::Screen::Perfil;icons_dirty=true;
+                    // Nunca baixado, ou há mais de meia hora: baixa de novo, por cima do que aparece.
+                    if ui.perfil.pct.is_none() && (ui.perfil.dados.is_none() || perfil::idade().is_none_or(|s| s > 1800)) {
+                        service.send(xbox::Command::BaixarPerfil);
+                    }
+                }
                 Action::Friends=>{
                     ui.social.voltar=Some((layout::Screen::Console,ui.console.page));
                     ui.social.no_chat=false;ui.social.recusar_armado.clear();
@@ -4062,9 +4253,48 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             pending=Pending{quit:pending.quit,..Default::default()};
         }
-        if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
-            social_input(&pending, &mut ui, &social, &discord, &mut icons_dirty);
+        /* CHAMADA TOCANDO, EM QUALQUER TELA: A atende e B recusa, antes da tela
+         * ver os botões. O resto do controle continua com a tela. */
+        if ui.social.chamada.fase == whatsapp::Fase::Chegando && ui.keyboard.is_none() && (pending.accept || pending.back) {
+            whatsapp.send(if pending.accept { whatsapp::Comando::Atender } else { whatsapp::Comando::Recusar });
             pending = Pending { quit: pending.quit, ..Default::default() };
+        }
+        if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
+            social_input(&pending, &mut ui, &social, &discord, &whatsapp, &mut icons_dirty);
+            pending = Pending { quit: pending.quit, ..Default::default() };
+        }
+        if ui.screen == layout::Screen::Perfil && ui.keyboard.is_none() {
+            let entrada = perfil_screen::Entrada {
+                up: pending.up, down: pending.down, left: pending.left, right: pending.right,
+                accept: pending.accept, back: pending.back,
+                tab_prev: pending.tab_prev || pending.filter_prev, tab_next: pending.tab_next || pending.filter_next,
+                atualizar: pending.favorite,
+            };
+            match ui.perfil.entrada(entrada) {
+                perfil_screen::Pedido::Sair => {
+                    let (tela, pagina) = ui.perfil.voltar.take().unwrap_or((layout::Screen::Console, console_model::Page::Home));
+                    ui.screen = tela;
+                    if tela == layout::Screen::Console {
+                        ui.console.open(pagina);
+                        // O foco volta para a foto, de onde a pessoa entrou.
+                        ui.console.selected = 7;
+                    }
+                }
+                perfil_screen::Pedido::Atualizar => service.send(xbox::Command::BaixarPerfil),
+                perfil_screen::Pedido::Lista { title_id, x360 } => service.send(xbox::Command::ListaPerfil { title_id, x360 }),
+                perfil_screen::Pedido::Nada => {}
+            }
+            pending = Pending { quit: pending.quit, ..Default::default() };
+        }
+        /* AS ARTES DO PAINEL DO PERFIL: só as que a tela mostra (e um pouco em volta) são
+         * baixadas, quando a pessoa chega nelas; as já guardadas saem do disco. */
+        if ui.screen == layout::Screen::Perfil {
+            let artes = ui.perfil.artes_visiveis();
+            if artes != perfil_artes {
+                service.send(xbox::Command::IconesPerfil(artes.clone()));
+                perfil_artes = artes;
+                icons_dirty = true;
+            }
         }
         let input_screen = ui.screen;
         let keyboard_was_open = ui.keyboard.is_some();
@@ -4083,7 +4313,9 @@ unsafe fn run() -> windows::core::Result<()> {
         );
         if let Some(texto) = ui.social.enviar.take() {
             if let Some(p) = ui.social.selecionada() {
-                if ui.social.aba == xbox_social::ABA_DISCORD {
+                if ui.social.aba == xbox_social::ABA_WHATSAPP {
+                    whatsapp.send(whatsapp::Comando::Enviar { chave: p.xuid.clone(), texto });
+                } else if ui.social.aba == xbox_social::ABA_DISCORD {
                     discord.send(discord::Comando::Enviar { chave: p.xuid.clone(), texto });
                 } else {
                     social.send(xbox_social::Comando::Enviar { xuid: p.xuid.clone(), texto });
@@ -4122,6 +4354,27 @@ unsafe fn run() -> windows::core::Result<()> {
          * nele é o appid, e pedir conquistas do Xbox por um appid seria pedir
          * de um título que não existe — que era exatamente o que acontecia, e
          * por isso a ficha de todo jogo instalado dizia "conecte a conta". */
+        /* A lista completa chegou: substitui os destaques da loja, só se for do jogo aberto
+         * e ninguém tiver posto a lista da conta no lugar. */
+        while let Ok((appid, todas)) = conquistas_rx.try_recv() {
+            let ainda_loja = ui.achievements_app == 0 && ui.achievements.iter().all(|a| !a.unlocked);
+            if ui.screen == layout::Screen::Detail && appid == ui.detail_appid && ainda_loja && todas.len() >= ui.achievements.len() {
+                let urls: Vec<String> = todas.iter().map(|a| a.icon_url.clone()).filter(|u| !u.is_empty()).collect();
+                ui.achievements = todas;
+                ui.achievement_row = 0;
+                if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
+                icons_dirty = true;
+                dirty = true;
+            }
+        }
+        /* JOGO DO XBOX SEM TÍTULO (os da Microsoft Store entram com zero): o título
+         * sai do nome, e as conquistas chegam pelo mesmo caminho dos outros. */
+        if wants_achievements == Some(0) {
+            if let Some(&g) = visible.get(ui.detail).filter(|&&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Xbox) {
+                service.send(xbox::Command::AchievementsNamed(lib.title(g as usize).to_string()));
+                ui.achievements_app = 0;
+            }
+        }
         if let Some(id) = wants_achievements.filter(|id| *id != 0) {
             let from_steam = visible
                 .get(ui.detail)
@@ -4828,6 +5081,14 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                         if current != Some(row) { restart_requested = true; running = false; }
                     }
+                    /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
+                     * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > ui.monitors.len() => {
+                        ui.fullscreen_always = !ui.fullscreen_always;
+                        tela_cheia::ligar(ui.fullscreen_always);
+                        save_prefs(&ui);
+                        if !ui.fullscreen_always { std::thread::spawn(tela_cheia::desmarcar_todos); }
+                    }
                     (layout::SettingsSection::Tela, _) => {
                         ui.games_follow = !ui.games_follow;
                         save_prefs(&ui);
@@ -4904,6 +5165,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             ui.catalogue_status = snapshot.status.clone();
+            if snapshot.nomes_steam.len() != nomes_steam.len() {
+                nomes_steam = snapshot.nomes_steam.clone();
+            }
             ui.catalogue_working = snapshot.working;
             ui.sources_protected = snapshot.protected.len();
             if let Some(info) = snapshot.details.as_ref() {
@@ -5138,6 +5402,15 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.xbox_session = snapshot.session_status.clone();
             ui.status = snapshot.status.clone();
             ui.gamerscore = snapshot.gamerscore.clone();
+            ui.perfil.dados = snapshot.perfil.clone();
+            ui.perfil.pct = snapshot.perfil_pct;
+            ui.perfil.etapa = snapshot.perfil_etapa.clone();
+            /* CONTA NOVA NA SESSÃO: o perfil inteiro é baixado sozinho, em segundo plano,
+             * se nunca foi ou se a última vez tem mais de seis horas. */
+            if !same_account && !snapshot.xuid.is_empty() && snapshot.perfil_pct.is_none()
+                && perfil::idade().is_none_or(|s| s > 6 * 3600) {
+                service.send(xbox::Command::BaixarPerfil);
+            }
 
             /* A FOTO DO PERFIL PASSA PELO MESMO CAMINHO DA ARTE DE CONQUISTA:
              * mesmo cache em disco, mesmo tamanho, mesmo vetor de texturas. Ela
@@ -5149,6 +5422,15 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.avatar = -1;
             }
 
+            // O título achado pelo nome vira o do jogo: a lista abaixo passa a valer
+            // para ele, e a próxima abertura já pede direto.
+            for (nome, id) in snapshot.titulos_por_nome.iter().filter(|(_, id)| *id != 0) {
+                for g in 0..lib.len() {
+                    if lib.source[g] == library::Source::Xbox && lib.title_id[g] == 0 && lib.title(g) == nome {
+                        lib.title_id[g] = *id;
+                    }
+                }
+            }
             // As conquistas do título que a ficha está mostrando.
             let current_xbox_title = visible.get(ui.detail).and_then(|&i| {
                 (ui.screen == layout::Screen::Detail && lib.source[i as usize] == library::Source::Xbox)
@@ -5352,10 +5634,38 @@ unsafe fn run() -> windows::core::Result<()> {
                 .map(|g| match lib.source[g] {
                     library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map_or(0, |&n| catalogo[n as usize].appid),
                     library::Source::Steam => lib.title_id[g] as u32,
+                    // Jogo do Xbox: o mesmo jogo na loja da Steam, achado pelo nome.
+                    library::Source::Xbox => nomes_steam.get(lib.title(g)).copied().unwrap_or(0),
                     _ => 0,
                 })
                 .unwrap_or(0)
         };
+        /* TODA A BIBLIOTECA DO XBOX DE UMA VEZ, como o catálogo: quando ela muda, os nomes
+         * ainda não casados vão juntos ao serviço das fontes, e as fichas são buscadas em
+         * lote antes de alguém abrir. */
+        if lib.len() != xbox_conferido {
+            xbox_conferido = lib.len();
+            let nomes: Vec<String> = (0..lib.len())
+                .filter(|&g| lib.source[g] == library::Source::Xbox)
+                .map(|g| lib.title(g).to_string())
+                .filter(|n| !nomes_steam.contains_key(n) && nomes_pedidos.insert(n.clone()))
+                .collect();
+            if !nomes.is_empty() {
+                sources.send(sources::Command::Resolver { nomes, loja: false });
+            }
+        }
+        /* Ficha ou foco num jogo do Xbox ainda sem appid: pede uma vez ao serviço das
+         * fontes, que acha pelo nome e responde em `nomes_steam`. */
+        {
+            let posicao = if ui.screen == layout::Screen::Detail { Some(ui.detail) } else if ui.screen == layout::Screen::Library { Some(ui.selected) } else { None };
+            if let Some(&g) = posicao.and_then(|p| visible.get(p)).filter(|&&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Xbox) {
+                let nome = lib.title(g as usize).to_string();
+                // O lote pode ter deixado sem resposta (fora do índice): aqui vale a loja.
+                if !nomes_steam.contains_key(&nome) && nomes_na_loja.insert(nome.clone()) {
+                    sources.send(sources::Command::Resolver { nomes: vec![nome], loja: true });
+                }
+            }
+        }
         if ui.screen == layout::Screen::Detail {
             let appid = appid_de(ui.detail);
             if appid != ui.detail_appid {
@@ -5374,6 +5684,21 @@ unsafe fn run() -> windows::core::Result<()> {
                  * jogo anterior saem aqui, também quando a ficha troca sem clique. */
                 if catalogue_open {
                     ui.achievements.clear();
+                    if appid > 0 {
+                        let tx = conquistas_tx.clone();
+                        let _ = std::thread::Builder::new().name("vitrine-conquistas-todas".into()).spawn(move || {
+                            let mut todas: Vec<layout::AchievementRow> = conquistas_extra::steam_schema(appid).into_values().map(|c| layout::AchievementRow {
+                                name: c.title, description: c.description, unlocked: false, unlocked_on: String::new(),
+                                gamerscore: 0, secret: c.hidden, icon_url: c.icon, icon: -1,
+                            }).collect();
+                            // As secretas por último; o resto em ordem de nome.
+                            todas.sort_by(|a, b| a.secret.cmp(&b.secret).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+                            if !todas.is_empty() {
+                                let _ = tx.send((appid, todas));
+                                wake::notify();
+                            }
+                        });
+                    }
                 }
                 if let Some(info) = ui.detail_info.clone() {
                     let urls = conquistas_da_loja(&mut ui, &info, catalogue_open);
@@ -5596,7 +5921,7 @@ unsafe fn run() -> windows::core::Result<()> {
          *
          * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
          * mudou porque um lote de arte terminou de comprimir. */
-        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social) {
+        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social || ui.screen == layout::Screen::Perfil) {
             /* Arte nova pode ter chegado por qualquer serviço (a foto do perfil vem pelo do
              * Xbox): o que estava marcado como ausente é perguntado de novo. Antes só o
              * aviso das fontes limpava isso, e a foto esperava o catálogo publicar algo. */
@@ -5613,6 +5938,15 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.screen == layout::Screen::Social {
                 fotos_sociais(&mut ui.social, &mut icon_array, true);
             }
+            if ui.screen == layout::Screen::Perfil {
+                for url in ui.perfil.artes_visiveis() {
+                    let slot = ui.perfil.icones.entry(url).or_insert(-1);
+                    if *slot < 0 { *slot = -2; }
+                }
+                for (url, slot) in ui.perfil.icones.iter_mut() {
+                    if *slot == -2 { *slot = icon_array.pedir(url); }
+                }
+            }
             icons_dirty = false;
         }
 
@@ -5622,7 +5956,9 @@ unsafe fn run() -> windows::core::Result<()> {
         let icones_subiram = icon_array.flush(&cmd_list);
         {
             // Um ícone que saiu da placa leva junto quem apontava para a vaga dele.
-            if icones_subiram > 0 && !icon_array.tomadas().is_empty() {
+            // Lidas uma vez só: `tomadas` esvazia a lista.
+            let trocaram = icones_subiram > 0 && !icon_array.tomadas().is_empty();
+            if trocaram {
                 for row in ui.achievements.iter_mut() {
                     row.icon = icon_array.slice_of(&row.icon_url);
                 }
@@ -5638,9 +5974,19 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.avatar < 0 && !ui.avatar_url.is_empty() {
                 ui.avatar = icon_array.slice_of(&ui.avatar_url);
             }
+            // E as artes do painel do perfil.
+            if ui.screen == layout::Screen::Perfil {
+                if trocaram {
+                    ui.perfil.icones.clear();
+                    icons_dirty = true;
+                }
+                for (url, slot) in ui.perfil.icones.iter_mut() {
+                    if *slot < 0 { *slot = icon_array.slice_of(url); }
+                }
+            }
             // E as fotos dos amigos na tela também.
             if ui.screen == layout::Screen::Social {
-                if icones_subiram > 0 && !icon_array.tomadas().is_empty() {
+                if trocaram {
                     ui.social.fotos.iter_mut().for_each(|f| *f = -1);
                 }
                 fotos_sociais(&mut ui.social, &mut icon_array, false);
@@ -6187,10 +6533,30 @@ fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalo
 }
 
 /// A entrada da tela de amigos (com o teclado fechado).
-fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, icons_dirty: &mut bool) {
+fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, icons_dirty: &mut bool) {
     use xbox_social::Comando;
     let t = &mut ui.social;
     let no_discord = t.aba == xbox_social::ABA_DISCORD;
+    let no_zap = t.aba == xbox_social::ABA_WHATSAPP;
+    /* NA ABA DO WHATSAPP, Y LIGA PARA A CONVERSA SELECIONADA (pessoa ou grupo) e
+     * desliga a chamada em curso; X silencia o microfone durante a chamada. */
+    if no_zap && t.whatsapp.estado == discord::Estado::Pronto {
+        let em_chamada = t.chamada.ativa() && t.chamada.fase != whatsapp::Fase::Chegando;
+        if p.toggle_search {
+            if em_chamada {
+                whatsapp.send(whatsapp::Comando::Desligar);
+            } else if !t.chamada.ativa() {
+                if let Some(x) = t.selecionada() {
+                    whatsapp.send(whatsapp::Comando::Ligar(x.xuid.clone()));
+                }
+            }
+            return;
+        }
+        if p.favorite && em_chamada {
+            whatsapp.send(whatsapp::Comando::Mudo);
+            return;
+        }
+    }
     if p.tab_prev || p.tab_next || p.filter_prev || p.filter_next {
         let n = xbox_social::ABAS.len();
         t.trocar_aba(if p.tab_next || p.filter_next { t.aba + 1 } else { t.aba + n - 1 });
@@ -6230,6 +6596,13 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         return;
     }
+    // O WhatsApp, enquanto não pareou: A mostra o QR code.
+    if no_zap && t.whatsapp.estado != discord::Estado::Pronto {
+        if p.accept && matches!(t.whatsapp.estado, discord::Estado::Desconectado) {
+            whatsapp.send(whatsapp::Comando::Entrar);
+        }
+        return;
+    }
     // O Discord, enquanto não entrou: A mostra o QR code.
     if no_discord && t.discord.estado != discord::Estado::Pronto {
         if p.accept && matches!(t.discord.estado, discord::Estado::Desconectado) {
@@ -6237,7 +6610,7 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         return;
     }
-    if !no_discord && (p.toggle_search || (t.aba == 2 && !p.typed.is_empty())) {
+    if !no_discord && !no_zap && (p.toggle_search || (t.aba == 2 && !p.typed.is_empty())) {
         t.trocar_aba(2);
         t.busca_texto.clear();
         t.busca_texto.push_str(&p.typed);
@@ -6252,6 +6625,30 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
     }
     let Some(xuid) = t.selecionada().map(|x| x.xuid.clone()) else { return };
     match t.aba {
+        xbox_social::ABA_WHATSAPP => {
+            if p.favorite {
+                // Desconectar este PC é com dois apertos.
+                if t.recusar_armado == "sair-whatsapp" {
+                    whatsapp.send(whatsapp::Comando::Sair);
+                    t.recusar_armado.clear();
+                } else {
+                    t.recusar_armado = "sair-whatsapp".into();
+                }
+                return;
+            }
+            if p.accept || p.right > 0 || !p.typed.is_empty() {
+                if t.whatsapp.conversa_com != xuid {
+                    t.rascunho.clear();
+                    whatsapp.send(whatsapp::Comando::Conversa(xuid));
+                }
+                t.no_chat = true;
+                t.rolagem = 0;
+                if !p.typed.is_empty() {
+                    t.rascunho.push_str(&p.typed);
+                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+                }
+            }
+        }
         xbox_social::ABA_DISCORD => {
             if p.favorite && !t.discord.no_servidor {
                 // Sair da conta é com dois apertos.
@@ -6311,6 +6708,22 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
                 social.send(Comando::Pedir(xuid));
             }
         }
+    }
+}
+
+/// Vai para a aba do WhatsApp (de uma notificação), com a conversa `chave` selecionada.
+fn abrir_whatsapp(ui: &mut UiState, chave: &str) {
+    if ui.screen != layout::Screen::Social {
+        ui.social.voltar = Some((ui.screen, ui.console.page));
+        ui.screen = layout::Screen::Social;
+    }
+    ui.keyboard = None;
+    if ui.social.aba != xbox_social::ABA_WHATSAPP {
+        ui.social.trocar_aba(xbox_social::ABA_WHATSAPP);
+    }
+    if let Some(i) = ui.social.whatsapp.lista.iter().position(|p| p.xuid == chave) {
+        ui.social.sel = i;
+        ui.social.no_chat = false;
     }
 }
 
@@ -6414,7 +6827,7 @@ fn apply_input(
             field.push_str(&pending.typed);
         }
 
-        let limite=if ui.social.aba==xbox_social::ABA_DISCORD{discord::LIMITE_MENSAGEM}else{xbox_social::LIMITE_MENSAGEM};if target==layout::Typing::Chat&&field.chars().count()>limite{*field=field.chars().take(limite).collect();}
+        let limite=if ui.social.aba==xbox_social::ABA_WHATSAPP{whatsapp::LIMITE_MENSAGEM}else if ui.social.aba==xbox_social::ABA_DISCORD{discord::LIMITE_MENSAGEM}else{xbox_social::LIMITE_MENSAGEM};if target==layout::Typing::Chat&&field.chars().count()>limite{*field=field.chars().take(limite).collect();}
         if target==layout::Typing::SystemText&&field.len()>256{let mut end=256;while !field.is_char_boundary(end){end-=1;}field.truncate(end);}
         if target==layout::Typing::BridgeText && field.len()>bridge_model::MAX_TEXT {
             let mut end=bridge_model::MAX_TEXT;while !field.is_char_boundary(end){end-=1;}field.truncate(end);
@@ -8458,5 +8871,32 @@ fn mem_mark(label: &str) {
     if ok {
         eprintln!("memoria {label:<32} privada {:>7.1} MB  residente {:>7.1} MB",
             counters.PrivateUsage as f64 / 1048576.0, counters.WorkingSetSize as f64 / 1048576.0);
+    }
+}
+
+#[cfg(test)]
+mod navegar_conquistas {
+    use super::*;
+
+    #[test]
+    fn baixo_percorre_todas_as_fileiras_da_ficha() {
+        let mut lib = library::Library::default();
+        lib.push("Jogo", library::Source::Steam, 0, 10);
+        let visible = vec![0u32];
+        let grid = layout::Grid { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, columns: 6, cell_w: 200.0, cell_h: 300.0, rows: 3, ..unsafe { std::mem::zeroed() } };
+        let mut ui = layout::UiState { screen: layout::Screen::Detail, detail_tab: 1, ..Default::default() };
+        for i in 0..29 {
+            ui.achievements.push(layout::AchievementRow { name: format!("c{i}"), description: String::new(), unlocked: false, unlocked_on: String::new(), gamerscore: 0, secret: false, icon_url: String::new(), icon: -1 });
+        }
+        ui.achievement_rows_fit.set(3);
+        let mut vistos = vec![ui.achievement_row];
+        for _ in 0..12 {
+            let p = Pending { down: 1, ..Default::default() };
+            let (mut r, mut d, mut w, mut dl, mut tk, mut f) = (true, None, None, None, None, None);
+            apply_input(&p, &mut ui, &mut lib, &visible, &grid, &mut r, &mut d, &mut w, &mut dl, &mut tk, &mut f);
+            vistos.push(ui.achievement_row);
+        }
+        eprintln!("fileiras: {vistos:?}");
+        assert_eq!(*vistos.last().unwrap(), 29usize.div_ceil(3) - 3, "chega na última janela");
     }
 }
