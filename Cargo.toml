@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.9.8"
+version = "1.9.9"
 edition = "2021"
 rust-version = "1.75"
 publish = false
@@ -113,6 +113,11 @@ features = [
   # Quem estÃ¡ com um .bin aberto, sem abrir o arquivo: o vigia da instalaÃ§Ã£o.
   "Win32_System_RestartManager",
   "Win32_Media_Audio",
+  # O trailer da ficha: Media Foundation decodifica o MP4 (H.264) do proprio Windows,
+  # sem codec embarcado. PROPVARIANT para voltar ao comeco quando o video acaba.
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
 ]
 
 # O auxiliar de conquistas da Steam usa a variante "sys" porque ele fala com a
