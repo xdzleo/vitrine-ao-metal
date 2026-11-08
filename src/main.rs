@@ -123,6 +123,7 @@ mod social_screen;
 mod xbox_windows;
 mod login_janela;
 mod party_xbox;
+mod party_screen;
 
 use std::cell::RefCell;
 use std::mem::{size_of, transmute};
@@ -2688,6 +2689,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut discord_versao = 0u64;
     let mut discord_aberto = false;
     let whatsapp = whatsapp::Servico::start();
+    // A party do Xbox: o processo da voz abre no primeiro uso (party_xbox.rs).
+    let mut party = party_xbox::Party::default();
+    let mut party_versao = 0u64;
     let mut whatsapp_versao = 0u64;
     let mut whatsapp_aberto = false;
     let mut whatsapp_chamada_v = 0u64;
@@ -3856,6 +3860,10 @@ unsafe fn run() -> windows::core::Result<()> {
         discord_aberto = quer_discord;
         /* O WHATSAPP: mesma ideia. Fechar a aba volta a contar como não lida a
          * mensagem que chega na conversa que estava aberta. */
+        if let Some(e) = party.poll(&mut party_versao) {
+            ui.party = e;
+            dirty = true;
+        }
         if let Some(r) = whatsapp.poll(&mut whatsapp_versao).filter(|_| !whatsapp_exemplo) {
             dirty = true;
             if ui.social.trocar_whatsapp(r) { icons_dirty = true; }
@@ -4514,7 +4522,7 @@ unsafe fn run() -> windows::core::Result<()> {
             pending = Pending { quit: pending.quit, ..Default::default() };
         }
         if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
-            social_input(&pending, &mut ui, &social, &discord, &whatsapp, &mut icons_dirty);
+            social_input(&pending, &mut ui, &social, &discord, &whatsapp, &mut party, &mut icons_dirty);
             pending = Pending { quit: pending.quit, ..Default::default() };
         }
         if ui.screen == layout::Screen::Perfil && ui.keyboard.is_none() {
@@ -6862,7 +6870,7 @@ fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalo
 }
 
 /// A entrada da tela de amigos (com o teclado fechado).
-fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, icons_dirty: &mut bool) {
+fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
     use xbox_social::Comando;
     let t = &mut ui.social;
     let no_discord = t.aba == xbox_social::ABA_DISCORD;
@@ -6968,6 +6976,11 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         return;
     }
+    /* A PARTY DO XBOX: com ela ativa, Y sai (no lugar da busca de amigos). */
+    if !no_discord && !no_zap && p.toggle_search && ui.party.ativa() {
+        party.sair();
+        return;
+    }
     if !no_discord && !no_zap && (p.toggle_search || (t.aba == 2 && !p.typed.is_empty())) {
         t.trocar_aba(2);
         t.busca_texto.clear();
@@ -6981,7 +6994,24 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         t.recusar_armado.clear();
         *icons_dirty = true;
     }
+    // Convite de party (depois dos pedidos, na aba 1): A aceita e entra com voz.
+    if t.aba == 1 && p.accept && t.sel >= t.linhas().len() {
+        if let Some(c) = t.retrato.convites.get(t.sel - t.linhas().len()).filter(|c| c.party && !c.handle.is_empty()) {
+            party.aceitar(&c.handle);
+        }
+        return;
+    }
     let Some(xuid) = t.selecionada().map(|x| x.xuid.clone()) else { return };
+    if t.aba == 0 && p.favorite {
+        if ui.party.fase == party_xbox::Fase::Conectada && ui.party.membros.contains(&xuid) {
+            party.mudo(!(ui.party.mudo || ui.party.sem_mic));
+        } else if ui.party.ativa() {
+            party.convidar(&xuid);
+        } else {
+            party.criar(Some(&xuid));
+        }
+        return;
+    }
     match t.aba {
         xbox_social::ABA_WHATSAPP => {
             if p.favorite {

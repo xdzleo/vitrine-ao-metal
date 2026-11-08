@@ -863,6 +863,8 @@ pub struct UiState {
     pub detail_action: usize,
     /// A tela de amigos do Xbox.
     pub social: crate::xbox_social::Tela,
+    /// A party do Xbox (`party_xbox`), desenhada por `party_screen`.
+    pub party: crate::party_xbox::Estado,
     /// O painel do perfil (ver `perfil_screen`).
     pub perfil: crate::perfil_screen::Tela,
     /// Os produtos da conta Microsoft com o download pausado.
@@ -1062,6 +1064,7 @@ impl Default for UiState {
             detail: 0,
             detail_action: 0,
             social: Default::default(),
+            party: Default::default(),
             perfil: Default::default(),
             loja_pausados: Default::default(),
             detail_apagavel: false,
@@ -1203,6 +1206,7 @@ pub fn build<'a>(
     /* A CHAMADA DO WHATSAPP E A MENSAGEM NOVA, por cima de qualquer tela: quem liga
      * não espera a pessoa abrir a aba de amigos. */
     crate::social_screen::por_cima(&mut list, theme, atlas, fonts, ui, width, height);
+    crate::party_screen::por_cima(&mut list, theme, atlas, fonts, ui, width, height);
     // O download do perfil, com a porcentagem, em qualquer tela.
     crate::perfil_screen::aviso_download(&mut list, theme, atlas, fonts, ui, width, height);
 

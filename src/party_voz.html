@@ -27,7 +27,7 @@ const xuidValido = v => typeof v === 'string' && /^[1-9][0-9]{0,19}$/.test(v);
 
 class XboxVoice {
   constructor(changed) { this.changed = changed; this.audio = new Map(); this.peers = new Map(); this.mutedPeers = new Set();
-    this.generation = 0; this.relayConnected = false; this.confirming = false; this.state = {connected: false, muted: true, error: null, falando: false}; }
+    this.generation = 0; this.relayConnected = false; this.confirming = false; this.state = {connected: false, muted: true, error: null, falando: false, semMic: false}; }
   update(patch) { this.state = Object.assign({}, this.state, patch); this.changed(Object.assign({peers: [...this.peers.keys()]}, this.state)); }
   send(type, content) { if (this.channel && this.channel.readyState === 'open') this.channel.send(JSON.stringify({type, channelVersion: 1, contentMessage: JSON.stringify(content)})); }
   applyPeer(xuid) {
@@ -122,8 +122,8 @@ class XboxVoice {
     if (!this.state.connected || !this.sender) return;
     try {
       const mic = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}, video: false});
-      await this.sender.replaceTrack(mic.getAudioTracks()[0]); this.microphone = mic; this.update({muted: false});
-    } catch (e) { this.update({muted: true, error: 'Sem microfone: a party continua, mas ninguém ouve você.'}); }
+      await this.sender.replaceTrack(mic.getAudioTracks()[0]); this.microphone = mic; this.update({muted: false, semMic: false});
+    } catch (e) { this.update({muted: true, semMic: true}); }
   }
   /* Um áudio gravado (WAV em base64) vai para a party no lugar do microfone, uma vez. */
   async falar(base64) {

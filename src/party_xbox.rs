@@ -40,6 +40,8 @@ pub struct Estado {
     /// Quem está com o áudio ligado no relay agora.
     pub falando_com: Vec<String>,
     pub mudo: bool,
+    /// O Windows não tem microfone: a party segue, só ouvindo.
+    pub sem_mic: bool,
     pub tocando_audio: bool,
     pub erro: String,
 }
@@ -179,6 +181,7 @@ fn estado_de(v: &Value) -> Estado {
         membros: lista("membros"),
         falando_com: lista("audio"),
         mudo: v["mudo"].as_bool().unwrap_or(true),
+        sem_mic: v["sem_mic"].as_bool().unwrap_or(false),
         tocando_audio: v["tocando"].as_bool().unwrap_or(false),
         erro: v["erro"].as_str().unwrap_or_default().to_owned(),
     }
@@ -486,6 +489,7 @@ struct Sessao {
     conectada: bool,
     conectando: bool,
     mudo: bool,
+    sem_mic: bool,
     tocando: bool,
     erro: String,
     convidar: Vec<String>,
@@ -496,7 +500,7 @@ impl Sessao {
     fn publicar(&self) {
         let fase = if self.conectada { "conectada" } else if self.conectando { "conectando" } else if !self.erro.is_empty() { "erro" } else { "nenhuma" };
         emitir(&json!({"fase": fase, "id": self.party, "membros": self.membros.iter().filter(|m| **m != self.eu).collect::<Vec<_>>(),
-            "audio": self.audio, "mudo": self.mudo, "tocando": self.tocando, "erro": self.erro}));
+            "audio": self.audio, "mudo": self.mudo, "sem_mic": self.sem_mic, "tocando": self.tocando, "erro": self.erro}));
     }
     fn limpar(&mut self) {
         if let Some(t) = self.chat.take() {
@@ -597,6 +601,7 @@ async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: t
                         let e = &v["estado"];
                         s.mudo = e["muted"].as_bool().unwrap_or(true);
                         s.tocando = e["falando"].as_bool().unwrap_or(false);
+                        s.sem_mic = e["semMic"].as_bool().unwrap_or(false);
                         s.audio = e["peers"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                         if let Some(erro) = e["error"].as_str() { s.erro = erro.to_owned(); s.conectando = false; s.conectada = false; }
                         s.publicar();
@@ -664,6 +669,8 @@ async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: t
                         s.erro.clear();
                         s.publicar();
                         responder(id, true, json!(true));
+                        // O microfone liga ao entrar, como na party do console; sem microfone, só avisa.
+                        eval("voz.setMuted(false)".into());
                         for x in std::mem::take(&mut s.convidar) {
                             if let Err(e) = party_rpc(s.conta.clone(), json!({"operation": "invite", "partyId": s.party, "xuid": x})).await {
                                 s.erro = format!("O convite não foi: {e}");
