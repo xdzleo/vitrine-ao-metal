@@ -123,6 +123,8 @@ pub struct Chamada {
     pub camera: bool,
     /// Há vídeo para mostrar (de alguém ou da câmera daqui): a tela da chamada vira vídeo.
     pub tela: bool,
+    /// Esta conta está transmitindo a tela (Go Live, Discord).
+    pub transmitindo: bool,
 }
 
 impl Chamada {

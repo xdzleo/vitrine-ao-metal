@@ -3054,7 +3054,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // A vídeo-chamada do Discord (com --discord-exemplo): dois vídeos e a câmera daqui no canto.
     if shot.is_some() && std::env::args().any(|a| a == "--discord-video-exemplo") {
         ui.social.chamada = whatsapp::Chamada {
-            fase: whatsapp::Fase::EmCurso, com: "Squad da Sexta".into(), grupo: true, discord: true, tela: true, camera: true,
+            fase: whatsapp::Fase::EmCurso, com: "Squad da Sexta".into(), grupo: true, discord: true, tela: true, camera: true, transmitindo: true,
             inicio: Some(Instant::now() - std::time::Duration::from_secs(95)),
             participantes: vec!["Ana".into(), "Bruno".into()],
             ..Default::default()
@@ -6942,9 +6942,13 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             discord.send(discord::Comando::Mudo);
             return;
         }
-        // O botão de menu liga e desliga a câmera.
+        // O botão de menu liga e desliga a câmera; o RT transmite a tela (Go Live).
         if p.settings && do_discord {
             discord.send(discord::Comando::Camera);
+            return;
+        }
+        if p.filter_next && do_discord {
+            discord.send(discord::Comando::Transmitir);
             return;
         }
     }

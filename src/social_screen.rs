@@ -743,17 +743,22 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
                 _ if c.aviso.is_empty() => "Chamada encerrada".to_string(),
                 _ => c.aviso.clone(),
             };
+            let dica_discord = format!(
+                "[Y] Desligar   [X] {}   [MENU] {}   [RT] {}",
+                if c.mudo { "Ativar microfone" } else { "Silenciar" },
+                if c.camera { "Desligar câmera" } else { "Câmera" },
+                if c.transmitindo { "Parar transmissão" } else { "Transmitir tela" },
+            );
             let dica = match c.fase {
                 Fase::Encerrada => "",
                 _ if !no_zap && c.discord => "Amigos › Discord para desligar",
                 _ if !no_zap => "Amigos › WhatsApp para desligar",
-                _ if c.discord && c.mudo && c.camera => "[Y] Desligar   [X] Ativar microfone   [MENU] Desligar câmera",
-                _ if c.discord && c.mudo => "[Y] Desligar   [X] Ativar microfone   [MENU] Câmera",
-                _ if c.discord && c.camera => "[Y] Desligar   [X] Silenciar   [MENU] Desligar câmera",
-                _ if c.discord => "[Y] Desligar   [X] Silenciar   [MENU] Câmera",
+                _ if c.discord => dica_discord.as_str(),
                 _ if c.mudo => "[Y] Desligar   [X] Ativar microfone",
                 _ => "[Y] Desligar   [X] Silenciar",
             };
+            // Transmitindo a tela: a pílula diz, como o "AO VIVO" do Discord.
+            let texto = if c.transmitindo && c.fase != Fase::Encerrada { format!("{texto} · AO VIVO") } else { texto };
             // O aviso da câmera (sem câmera, câmera ocupada...) vai junto do tempo.
             let texto = if c.fase != Fase::Encerrada && !c.aviso.is_empty() { format!("{texto} · {}", c.aviso) } else { texto };
             // O vídeo, por cima da aba do Discord: os outros em grade e esta câmera no canto.

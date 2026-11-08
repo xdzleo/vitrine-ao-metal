@@ -96,6 +96,8 @@ pub enum Comando {
     Mudo,
     /// Liga ou desliga a câmera.
     Camera,
+    /// Começa ou para a transmissão da tela (Go Live).
+    Transmitir,
 }
 
 pub struct Servico {
@@ -196,6 +198,21 @@ enum Ev {
     Voz(u64, crate::discord_voz::Aviso),
     /// Tira da tela a chamada encerrada, se nada mudou desde então.
     LimparChamada(u64),
+    /// Da conexão da transmissão da tela (pela geração dela).
+    Transmissao(u64, crate::discord_voz::Aviso),
+}
+
+/// A transmissão da tela (Go Live): uma segunda conexão de voz, só com o vídeo.
+struct Transmissao {
+    geracao: u64,
+    /// "call:CANAL:EU" ou "guild:SERVIDOR:CANAL:EU".
+    chave: String,
+    /// Do STREAM_CREATE: onde a transmissão mora.
+    servidor: String,
+    canal: String,
+    /// Do STREAM_SERVER_UPDATE: (token, servidor de voz).
+    rede: Option<(String, String)>,
+    ordens: Option<mpsc::UnboundedSender<crate::discord_voz::Ordem>>,
 }
 
 /// A chamada em que esta conta está (ou entrando).
@@ -242,6 +259,7 @@ struct Mundo {
     chamada_partilha: Arc<Mutex<(u64, Chamada)>>,
     /// O toque que está tocando (chegando ou chamando), pela fase.
     toque: Option<(Fase, crate::whatsapp_audio::Tocando)>,
+    transmissao: Option<Transmissao>,
 }
 
 fn arquivo_token() -> std::path::PathBuf {
@@ -829,6 +847,8 @@ impl Mundo {
             servidor: v.guild.clone().unwrap_or_else(|| v.canal.clone()),
             canal: v.canal.clone(),
             eu,
+            dave_canal: v.canal.parse().unwrap_or(0),
+            transmissao: false,
         };
         let (otx, orx) = mpsc::unbounded_channel();
         let (atx, mut arx) = mpsc::unbounded_channel();
@@ -858,6 +878,7 @@ impl Mundo {
 
     /// Larga a conexão de voz; `sair` também avisa o gateway (opcode 4 sem canal).
     fn desligar_voz(&mut self, sair: bool) {
+        self.parar_transmissao(sair);
         if let Some(v) = self.voz.take() {
             if let Some(o) = &v.ordens {
                 let _ = o.send(crate::discord_voz::Ordem::Sair);
@@ -962,6 +983,39 @@ impl Mundo {
                     self.publicar_chamada();
                 }
             }
+            "STREAM_CREATE" | "STREAM_UPDATE" => {
+                let Some(t) = self.transmissao.as_mut().filter(|t| t.chave == s(&d["stream_key"])) else { return };
+                t.servidor = s(&d["rtc_server_id"]);
+                t.canal = s(&d["rtc_channel_id"]);
+                self.tentar_transmitir();
+            }
+            "STREAM_SERVER_UPDATE" => {
+                let Some(t) = self.transmissao.as_mut().filter(|t| t.chave == s(&d["stream_key"])) else { return };
+                let endpoint = s(&d["endpoint"]);
+                if let Some(o) = t.ordens.take() {
+                    // Trocou de servidor (ou ele foi embora): a conexão velha sai.
+                    let _ = o.send(crate::discord_voz::Ordem::Sair);
+                }
+                t.rede = if endpoint.is_empty() { None } else { Some((s(&d["token"]), endpoint)) };
+                self.geracao += 1;
+                let g = self.geracao;
+                if let Some(t) = self.transmissao.as_mut() {
+                    t.geracao = g;
+                }
+                self.tentar_transmitir();
+            }
+            "STREAM_DELETE" => {
+                if self.transmissao.as_ref().is_some_and(|t| t.chave == s(&d["stream_key"])) {
+                    self.parar_transmissao(false);
+                    self.chamada.aviso = match s(&d["reason"]).as_str() {
+                        "user_requested" | "stream_ended" => String::new(),
+                        "unauthorized" => "Sem permissão para transmitir aqui.".into(),
+                        "invalid_channel" => "Este canal não aceita transmissão.".into(),
+                        outro => format!("A transmissão acabou ({outro})."),
+                    };
+                    self.publicar_chamada();
+                }
+            }
             "CALL_DELETE" => {
                 let cid = s(&d["channel_id"]);
                 let chave = format!("dm:{cid}");
@@ -975,6 +1029,96 @@ impl Mundo {
             }
             _ => {}
         }
+    }
+
+    /// Pede ao Discord para transmitir a tela na chamada em curso.
+    fn transmitir(&mut self) {
+        let Some(v) = self.voz.as_ref().filter(|v| !v.sessao.is_empty()) else { return };
+        let (guild, canal) = (v.guild.clone(), v.canal.clone());
+        let chave = match &guild {
+            Some(g) => format!("guild:{g}:{canal}:{}", self.eu_id),
+            None => format!("call:{canal}:{}", self.eu_id),
+        };
+        if let Some(tx) = &self.saida_gw {
+            let tipo = if guild.is_some() { "guild" } else { "call" };
+            let _ = tx.send(json!({"op": 18, "d": {"type": tipo, "guild_id": guild, "channel_id": canal, "preferred_region": null}}).to_string());
+            let _ = tx.send(json!({"op": 22, "d": {"stream_key": chave, "paused": false}}).to_string());
+        }
+        self.geracao += 1;
+        self.transmissao = Some(Transmissao { geracao: self.geracao, chave, servidor: String::new(), canal: String::new(), rede: None, ordens: None });
+        self.chamada.transmitindo = true;
+        self.chamada.aviso.clear();
+        self.publicar_chamada();
+    }
+
+    /// Com o lugar (STREAM_CREATE) e o servidor (STREAM_SERVER_UPDATE), sobe a conexão
+    /// da transmissão: a mesma sessão de voz, mas no servidor e no grupo do DAVE dela.
+    fn tentar_transmitir(&mut self) {
+        let eu = self.eu_id.parse::<u64>().unwrap_or(0);
+        let sessao = self.voz.as_ref().map(|v| v.sessao.clone()).unwrap_or_default();
+        let ev = self.ev.clone();
+        let Some(t) = self.transmissao.as_mut() else { return };
+        if t.ordens.is_some() || t.servidor.is_empty() || sessao.is_empty() {
+            return;
+        }
+        let Some((token, endpoint)) = t.rede.clone() else { return };
+        let destino = crate::discord_voz::Destino {
+            endpoint,
+            token,
+            sessao,
+            servidor: t.servidor.clone(),
+            canal: t.canal.clone(),
+            eu,
+            // O grupo do DAVE da transmissão é o id da sessão de mídia: o do servidor menos 1.
+            dave_canal: t.servidor.parse::<u64>().unwrap_or(1).saturating_sub(1),
+            transmissao: true,
+        };
+        let (otx, orx) = mpsc::unbounded_channel();
+        let (atx, mut arx) = mpsc::unbounded_channel();
+        let g = t.geracao;
+        tokio::spawn(async move {
+            while let Some(a) = arx.recv().await {
+                if ev.send(Ev::Transmissao(g, a)).is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(crate::discord_voz::rodar(destino, orx, atx, true));
+        t.ordens = Some(otx);
+    }
+
+    /// Para a transmissão; `avisar` também diz ao Discord que ela acabou.
+    fn parar_transmissao(&mut self, avisar: bool) {
+        let Some(t) = self.transmissao.take() else { return };
+        if let Some(o) = &t.ordens {
+            let _ = o.send(crate::discord_voz::Ordem::Sair);
+        }
+        if avisar {
+            if let Some(tx) = &self.saida_gw {
+                let _ = tx.send(json!({"op": 19, "d": {"stream_key": t.chave}}).to_string());
+            }
+        }
+        self.chamada.transmitindo = false;
+    }
+
+    fn aviso_da_transmissao(&mut self, g: u64, aviso: crate::discord_voz::Aviso) {
+        use crate::discord_voz::Aviso;
+        if self.transmissao.as_ref().is_none_or(|t| t.geracao != g) {
+            return;
+        }
+        match aviso {
+            Aviso::Camera(Err(e)) => {
+                self.parar_transmissao(true);
+                self.chamada.aviso = e;
+            }
+            Aviso::Fim(motivo) => {
+                self.parar_transmissao(true);
+                self.chamada.aviso = if motivo.is_empty() { String::new() } else { format!("Transmissão: {motivo}") };
+            }
+            Aviso::Camera(Ok(true)) => self.chamada.aviso.clear(),
+            _ => return,
+        }
+        self.publicar_chamada();
     }
 
     /// O que a conexão de voz conta.
@@ -1185,6 +1329,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
         chamada: Chamada::default(),
         chamada_partilha,
         toque: None,
+        transmissao: None,
     };
     let mut tentativas = 0u32;
     loop {
@@ -1259,6 +1404,14 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                             let _ = o.send(crate::discord_voz::Ordem::Camera(!m.chamada.camera));
                         }
                     }
+                    Comando::Transmitir => {
+                        if m.transmissao.is_some() {
+                            m.parar_transmissao(true);
+                            m.publicar_chamada();
+                        } else {
+                            m.transmitir();
+                        }
+                    }
                 }
             }
             ev = ev_rx.recv() => {
@@ -1308,6 +1461,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.despacho_de_voz(&t, &d).await;
                     }
                     Ev::Voz(g, aviso) => m.aviso_de_voz(g, aviso).await,
+                    Ev::Transmissao(g, aviso) => m.aviso_da_transmissao(g, aviso),
                     Ev::LimparChamada(g) => {
                         if g == m.geracao && m.chamada.fase == Fase::Encerrada {
                             m.chamada = Chamada::default();
@@ -1578,6 +1732,7 @@ mod tests {
             chamada: Chamada::default(),
             chamada_partilha: Arc::default(),
             toque: None,
+            transmissao: None,
         };
         (m, ev_rx)
     }
@@ -1660,6 +1815,44 @@ mod tests {
             assert_eq!(m.chamada.participantes, ["Ana"]);
             m.despacho_de_voz("CALL_UPDATE", &json!({"channel_id": "20", "ringing": []})).await;
             assert_eq!(m.chamada.fase, Fase::Nenhuma);
+        });
+    }
+
+    /// Transmitir a tela: pede ao gateway (18 e 22), sobe com STREAM_CREATE e
+    /// STREAM_SERVER_UPDATE, e para quando o Discord apaga a transmissão.
+    #[test]
+    fn transmissao_pelo_gateway() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut m, _ev) = mundo_de_teste();
+            let (gw, mut gw_rx) = mpsc::unbounded_channel::<String>();
+            m.saida_gw = Some(gw);
+            m.eu_id = "1".into();
+            m.r.estado = Estado::Pronto;
+            m.geracao = 1;
+            m.voz = Some(VozAtiva { geracao: 1, guild: None, canal: "20".into(), sessao: "s1".into(), servidor: None, ordens: None, tocou: true });
+
+            m.transmitir();
+            let op: Value = serde_json::from_str(&gw_rx.try_recv().unwrap()).unwrap();
+            assert_eq!(op["op"], 18);
+            assert_eq!(op["d"]["type"], "call");
+            assert_eq!(op["d"]["channel_id"], "20");
+            let op: Value = serde_json::from_str(&gw_rx.try_recv().unwrap()).unwrap();
+            assert_eq!((op["op"].as_u64(), op["d"]["stream_key"].as_str()), (Some(22), Some("call:20:1")));
+            assert!(m.chamada.transmitindo);
+
+            // De outra pessoa: não mexe.
+            m.despacho_de_voz("STREAM_CREATE", &json!({"stream_key": "call:20:9", "rtc_server_id": "500", "rtc_channel_id": "501"})).await;
+            assert!(m.transmissao.as_ref().unwrap().servidor.is_empty());
+            m.despacho_de_voz("STREAM_CREATE", &json!({"stream_key": "call:20:1", "rtc_server_id": "500", "rtc_channel_id": "501"})).await;
+            assert!(m.transmissao.as_ref().unwrap().ordens.is_none(), "falta o servidor de voz");
+            m.despacho_de_voz("STREAM_SERVER_UPDATE", &json!({"stream_key": "call:20:1", "token": "t", "endpoint": "127.0.0.1:9"})).await;
+            assert!(m.transmissao.as_ref().unwrap().ordens.is_some(), "a conexão da transmissão sobe");
+
+            m.despacho_de_voz("STREAM_DELETE", &json!({"stream_key": "call:20:1", "reason": "unauthorized"})).await;
+            assert!(m.transmissao.is_none());
+            assert!(!m.chamada.transmitindo);
+            assert_eq!(m.chamada.aviso, "Sem permissão para transmitir aqui.");
         });
     }
 

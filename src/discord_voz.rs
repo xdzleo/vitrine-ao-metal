@@ -67,6 +67,10 @@ pub struct Destino {
     pub servidor: String,
     pub canal: String,
     pub eu: u64,
+    /// O grupo do DAVE: o canal, numa chamada; numa transmissão, o id do servidor dela menos 1.
+    pub dave_canal: u64,
+    /// É a transmissão da tela (Go Live): só manda vídeo, sem microfone nem alto-falante.
+    pub transmissao: bool,
 }
 
 pub enum Ordem {
@@ -452,7 +456,7 @@ impl Voz {
             "session_id": self.d.sessao,
             "token": self.d.token,
             "video": true,
-            "streams": [{"type": "video", "rid": "100", "quality": 100}],
+            "streams": [{"type": if self.d.transmissao { "screen" } else { "video" }, "rid": "100", "quality": 100}],
             "max_dave_protocol_version": davey::DAVE_PROTOCOL_VERSION,
         }}))
     }
@@ -509,7 +513,7 @@ impl Voz {
                 o = ordens.recv() => {
                     match o {
                         Some(Ordem::Mudo(m)) => { self.comum.mudo.store(m, Ordering::Relaxed); continue; }
-                        Some(Ordem::Camera(ligar)) => { self.camera(ligar); continue; }
+                        Some(Ordem::Camera(ligar)) => { self.fonte(ligar, self.d.transmissao); continue; }
                         Some(Ordem::Sair) | None => {
                             let _ = ws.close(None).await;
                             return Ok(());
@@ -682,6 +686,14 @@ impl Voz {
             }
             let cifra = Arc::new(cifra);
             self.cifra = Some(cifra.clone());
+            if self.d.transmissao {
+                // A transmissão só manda a tela; a recepção fica para o RTCP (quem assiste
+                // pede quadro-chave por ali).
+                self.tarefas.push(tokio::spawn(receber(self.comum.clone(), udp, cifra)));
+                let _ = self.avisos.send(Aviso::Conectada);
+                self.fonte(true, true);
+                return;
+            }
             let (vtx, vrx) = std_mpsc::channel::<Entrada>();
             *travar(&self.comum.video) = Some(vtx);
             let (c, a, cf) = (self.comum.clone(), self.avisos.clone(), cifra.clone());
@@ -769,7 +781,7 @@ impl Voz {
     /// zera o grupo e deixa passar o que chega sem DAVE.
     fn reiniciar_dave(&mut self) {
         let versao = self.comum.versao.load(Ordering::Relaxed);
-        let canal = self.d.canal.parse::<u64>().unwrap_or(0);
+        let canal = self.d.dave_canal;
         let mut g = travar(&self.comum.dave);
         if let Some(v) = NonZeroU16::new(versao) {
             let pronta = match g.as_mut() {
@@ -821,8 +833,9 @@ impl Voz {
         self.ver_privacidade();
     }
 
-    /// Liga a câmera numa linha própria (ela lê, codifica e manda), ou pede para parar.
-    fn camera(&mut self, ligar: bool) {
+    /// Liga a câmera (ou a tela, numa transmissão) numa linha própria, que lê, codifica
+    /// e manda; ou pede para parar.
+    fn fonte(&mut self, ligar: bool, tela: bool) {
         if !ligar {
             self.comum.camera.store(false, Ordering::Relaxed);
             return;
@@ -835,7 +848,7 @@ impl Voz {
             return;
         }
         let (c, a) = (self.comum.clone(), self.avisos.clone());
-        let _ = std::thread::Builder::new().name("vitrine-discord-camera".into()).spawn(move || linha_da_camera(c, udp, cifra, a));
+        let _ = std::thread::Builder::new().name("vitrine-discord-camera".into()).spawn(move || linha_da_camera(c, udp, cifra, a, tela));
     }
 
     fn ver_privacidade(&mut self) {
@@ -1138,7 +1151,7 @@ fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::
 const EXTENSAO_VIDEO: [u8; 8] = [0x62, 0, 0, 0, 0xB2, b'1', b'0', b'0'];
 
 /// A câmera desta conta: lê, mostra a prévia, codifica, cifra e manda.
-fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>) {
+fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>, tela: bool) {
     video::iniciar();
     let falhou = |e: String| {
         c.camera.store(false, Ordering::Relaxed);
@@ -1149,12 +1162,15 @@ fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifr
     if vs == 0 {
         return falhou("O servidor desta chamada não abriu vídeo.".into());
     }
-    let mut cam = match video::Camera::abrir() {
+    let aberta = if tela { video::CapturaTela::abrir().map(video::Fonte::Tela) } else { video::Camera::abrir().map(video::Fonte::Camera) };
+    let mut cam = match aberta {
         Ok(cam) => cam,
         Err(e) => return falhou(e),
     };
-    let bits = ((cam.w * cam.h * cam.fps) / 18).clamp(300_000, 2_500_000);
-    let mut cod = match video::Codificador::novo(cam.w, cam.h, cam.fps, bits) {
+    let (cw, ch, cfps) = cam.dimensoes();
+    // A tela tem texto: vai com mais bits que a câmera.
+    let bits = if tela { 2_500_000 } else { ((cw * ch * cfps) / 18).clamp(300_000, 2_500_000) };
+    let mut cod = match video::Codificador::novo(cw, ch, cfps, bits) {
         Ok(cod) => cod,
         Err(e) => return falhou(e),
     };
@@ -1162,8 +1178,8 @@ fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifr
     let _ = c.ws.send(texto(json!({"op": 12, "d": {
         "audio_ssrc": audio, "video_ssrc": vs, "rtx_ssrc": rtx,
         "streams": [{"type": "video", "rid": "100", "ssrc": vs, "rtx_ssrc": rtx, "active": true, "quality": 100,
-            "max_bitrate": bits, "max_framerate": cam.fps,
-            "max_resolution": {"type": "fixed", "width": cam.w, "height": cam.h}}],
+            "max_bitrate": bits, "max_framerate": cfps,
+            "max_resolution": {"type": "fixed", "width": cw, "height": ch}}],
     }})));
     let _ = avisos.send(Aviso::Camera(Ok(true)));
     let tx_video = travar(&c.video).clone();
