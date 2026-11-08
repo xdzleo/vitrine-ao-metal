@@ -94,6 +94,8 @@ pub enum Comando {
     Desligar,
     /// Liga ou desliga o microfone.
     Mudo,
+    /// Liga ou desliga a câmera.
+    Camera,
 }
 
 pub struct Servico {
@@ -752,12 +754,12 @@ impl Mundo {
     }
 
     /// O Update Voice State: entra (`canal`), muda o mudo ou sai (`None`).
-    fn estado_de_voz(&self, guild: Option<String>, canal: Option<String>, mudo: bool) {
+    fn estado_de_voz(&self, guild: Option<String>, canal: Option<String>, mudo: bool, video: bool) {
         if let Some(tx) = &self.saida_gw {
             let _ = tx.send(
                 json!({"op": 4, "d": {
                     "guild_id": guild, "channel_id": canal,
-                    "self_mute": mudo, "self_deaf": false, "self_video": false,
+                    "self_mute": mudo, "self_deaf": false, "self_video": video,
                 }})
                 .to_string(),
             );
@@ -797,7 +799,7 @@ impl Mundo {
             ordens: None,
             tocou: atendendo || num_servidor,
         });
-        self.estado_de_voz(guild, Some(canal), false);
+        self.estado_de_voz(guild, Some(canal), false, false);
         self.chamada = Chamada {
             fase: if atendendo || num_servidor { Fase::Conectando } else { Fase::Chamando },
             chave: chave.to_string(),
@@ -861,7 +863,7 @@ impl Mundo {
                 let _ = o.send(crate::discord_voz::Ordem::Sair);
             }
             if sair {
-                self.estado_de_voz(v.guild, None, false);
+                self.estado_de_voz(v.guild, None, false, false);
             }
         }
     }
@@ -1018,6 +1020,26 @@ impl Mundo {
                 self.publicar_chamada();
             }
             Aviso::Falando { .. } => {}
+            Aviso::Video(ha) => {
+                self.chamada.tela = ha;
+                self.publicar_chamada();
+            }
+            Aviso::Camera(r) => {
+                match r {
+                    Ok(ligada) => {
+                        self.chamada.camera = ligada;
+                        self.chamada.aviso.clear();
+                    }
+                    Err(e) => {
+                        self.chamada.camera = false;
+                        self.chamada.aviso = e;
+                    }
+                }
+                // O Discord mostra o ícone de câmera de quem está com ela ligada.
+                let (guild, canal) = (v.guild.clone(), v.canal.clone());
+                self.estado_de_voz(guild, Some(canal), self.chamada.mudo, self.chamada.camera);
+                self.publicar_chamada();
+            }
             Aviso::Privacidade(codigo) => eprintln!("discord voz: código de privacidade {codigo}"),
             Aviso::Fim(motivo) => {
                 self.desligar_voz(true);
@@ -1227,9 +1249,14 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                             let mudo = m.chamada.mudo;
                             if let Some(v) = &m.voz {
                                 if let Some(o) = &v.ordens { let _ = o.send(crate::discord_voz::Ordem::Mudo(mudo)); }
-                                m.estado_de_voz(v.guild.clone(), Some(v.canal.clone()), mudo);
+                                m.estado_de_voz(v.guild.clone(), Some(v.canal.clone()), mudo, m.chamada.camera);
                             }
                             m.publicar_chamada();
+                        }
+                    }
+                    Comando::Camera => {
+                        if let Some(o) = m.voz.as_ref().and_then(|v| v.ordens.clone()) {
+                            let _ = o.send(crate::discord_voz::Ordem::Camera(!m.chamada.camera));
                         }
                     }
                 }

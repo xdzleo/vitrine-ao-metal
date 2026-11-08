@@ -83,6 +83,7 @@ mod perfil_screen;
 mod toast_estilos;
 mod discord;
 mod discord_voz;
+mod discord_video;
 mod whatsapp;
 mod whatsapp_audio;
 mod notificacoes;
@@ -3050,6 +3051,23 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.social.banner = Some(("Família · Mãe".into(), "Domingo tem almoço aqui, vem?".into(), Instant::now() - std::time::Duration::from_millis(800)));
         }
     }
+    // A vídeo-chamada do Discord (com --discord-exemplo): dois vídeos e a câmera daqui no canto.
+    if shot.is_some() && std::env::args().any(|a| a == "--discord-video-exemplo") {
+        ui.social.chamada = whatsapp::Chamada {
+            fase: whatsapp::Fase::EmCurso, com: "Squad da Sexta".into(), grupo: true, discord: true, tela: true, camera: true,
+            inicio: Some(Instant::now() - std::time::Duration::from_secs(95)),
+            participantes: vec!["Ana".into(), "Bruno".into()],
+            ..Default::default()
+        };
+        let degrade = |w: usize, h: usize, u: u8, v: u8| {
+            let mut d = vec![0u8; w * h * 3 / 2];
+            for y in 0..h { for x in 0..w { d[y * w + x] = (40 + (x + y) * 180 / (w + h)) as u8; } }
+            for i in 0..w * h / 4 { d[w * h + i * 2] = u; d[w * h + i * 2 + 1] = v; }
+            discord_video::Nv12 { w, h, pitch: w, linhas: h, dados: d }
+        };
+        let (a, b, eu) = (degrade(640, 360, 90, 200), degrade(640, 480, 200, 110), degrade(640, 360, 128, 128));
+        discord_video::publicar(discord_video::compor(&[&a, &b], Some(&eu)));
+    }
     // Teste: o painel do login do Xbox com um código de exemplo.
     if std::env::args().any(|a| a == "--login-xbox-exemplo") {
         ui.xbox_codigo = "ABCD-1234".into();
@@ -3873,7 +3891,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty = true;
             }
         }
-        if let Some(c) = discord.poll_chamada(&mut discord_chamada_v).filter(|_| !whatsapp_exemplo) {
+        if let Some(c) = discord.poll_chamada(&mut discord_chamada_v).filter(|_| !whatsapp_exemplo && !(shot.is_some() && std::env::args().any(|a| a == "--discord-video-exemplo"))) {
             if c.fase != whatsapp::Fase::Nenhuma || ui.social.chamada.discord || !ui.social.chamada.ativa() {
                 ui.social.chamada = c;
                 dirty = true;
@@ -6212,7 +6230,11 @@ unsafe fn run() -> windows::core::Result<()> {
         let media_wanted = media_wanted.or(preview);
         /* A FOTO OU O VÍDEO DO WHATSAPP NA TELA CHEIA usa o mesmo tocador. Ainda não
          * baixado: pede uma vez e espera o arquivo aparecer no disco. */
-        let media_wanted = match ui.social.visor.as_mut().filter(|_| ui.screen == layout::Screen::Social) {
+        /* A VÍDEO-CHAMADA DO DISCORD USA A MESMA TEXTURA DA MÍDIA: enquanto ela está na
+         * tela, o tocador para e os quadros vêm da chamada. */
+        let video_da_chamada = social_screen::video_da_chamada(&ui);
+        let media_wanted = if video_da_chamada { None } else { media_wanted };
+        let media_wanted = match ui.social.visor.as_mut().filter(|_| ui.screen == layout::Screen::Social && !video_da_chamada) {
             Some(v) => {
                 let caminho = std::path::PathBuf::from(&v.arquivo);
                 if !v.no_disco {
@@ -6246,7 +6268,12 @@ unsafe fn run() -> windows::core::Result<()> {
             v.status = media_player.status() as u8;
             v.pausado = media_player.paused();
         }
-        if let Some(frame) = media_player.take() {
+        if video_da_chamada {
+            if let Some(frame) = discord_video::quadro().filter(|f| !f.is_empty()) {
+                media_texture.upload(&cmd_list, &frame);
+                dirty = true;
+            }
+        } else if let Some(frame) = media_player.take() {
             media_texture.upload(&cmd_list, &frame);
             ui.media_ready = true;
             dirty = true;
@@ -6913,6 +6940,11 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         if p.favorite && do_discord {
             discord.send(discord::Comando::Mudo);
+            return;
+        }
+        // O botão de menu liga e desliga a câmera.
+        if p.settings && do_discord {
+            discord.send(discord::Comando::Camera);
             return;
         }
     }

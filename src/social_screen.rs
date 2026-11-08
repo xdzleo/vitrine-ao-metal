@@ -647,6 +647,13 @@ fn largura_do_prompt(list: &mut QuadList, font: &Font, ui: &UiState, texto: &str
     w
 }
 
+/// A vídeo-chamada do Discord está na tela: na aba dele, com vídeo para mostrar.
+pub fn video_da_chamada(ui: &UiState) -> bool {
+    let c = &ui.social.chamada;
+    c.discord && c.tela && matches!(c.fase, crate::whatsapp::Fase::EmCurso | crate::whatsapp::Fase::Chamando | crate::whatsapp::Fase::Conectando)
+        && ui.screen == crate::layout::Screen::Social && ui.social.aba == ABA_DISCORD
+}
+
 /// O roxo do Discord, para a chamada dele.
 const DISCORD_COR: [f32; 4] = [0.345, 0.396, 0.949, 1.0];
 
@@ -738,9 +745,22 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
                 Fase::Encerrada => "",
                 _ if !no_zap && c.discord => "Amigos › Discord para desligar",
                 _ if !no_zap => "Amigos › WhatsApp para desligar",
+                _ if c.discord && c.mudo && c.camera => "[Y] Desligar   [X] Ativar microfone   [MENU] Desligar câmera",
+                _ if c.discord && c.mudo => "[Y] Desligar   [X] Ativar microfone   [MENU] Câmera",
+                _ if c.discord && c.camera => "[Y] Desligar   [X] Silenciar   [MENU] Desligar câmera",
+                _ if c.discord => "[Y] Desligar   [X] Silenciar   [MENU] Câmera",
                 _ if c.mudo => "[Y] Desligar   [X] Ativar microfone",
                 _ => "[Y] Desligar   [X] Silenciar",
             };
+            // O aviso da câmera (sem câmera, câmera ocupada...) vai junto do tempo.
+            let texto = if c.fase != Fase::Encerrada && !c.aviso.is_empty() { format!("{texto} · {}", c.aviso) } else { texto };
+            // O vídeo, por cima da aba do Discord: os outros em grade e esta câmera no canto.
+            if video_da_chamada(ui) {
+                let (vw, vh) = (1120.0 * s, 630.0 * s);
+                let (vx, vy) = ((width - vw) * 0.5, (pe - 68.0 * s - 24.0 * s - vh).max(80.0 * s));
+                list.rect(vx - 6.0 * s, vy - 6.0 * s, vw + 12.0 * s, vh + 12.0 * s, alpha(glass::INK, 0.9), 30.0 * s);
+                list.media(vx, vy, vw, vh, 1.0, 0.5, 24.0 * s);
+            }
             let h = 68.0 * s;
             let dot = 40.0 * s;
             let tw = body.measure(&texto).min(560.0 * s);

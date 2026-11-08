@@ -28,9 +28,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use futures_util::{SinkExt, StreamExt};
@@ -39,6 +39,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::discord_video as video;
 use crate::whatsapp_audio as som;
 
 const VERSAO_GATEWAY: u8 = 8;
@@ -70,6 +71,8 @@ pub struct Destino {
 
 pub enum Ordem {
     Mudo(bool),
+    /// Liga ou desliga a câmera desta conta.
+    Camera(bool),
     Sair,
 }
 
@@ -83,6 +86,10 @@ pub enum Aviso {
     Falando { usuario: u64, falando: bool },
     /// O código de verificação da cifra de ponta a ponta (o mesmo do Discord).
     Privacidade(String),
+    /// Há (ou deixou de haver) vídeo para mostrar: de alguém ou desta câmera.
+    Video(bool),
+    /// A câmera ligou (`Ok(true)`), desligou (`Ok(false)`) ou não deu.
+    Camera(Result<bool, String>),
     /// A conexão acabou: vazio quando foi a pessoa que saiu.
     Fim(String),
 }
@@ -159,26 +166,45 @@ fn escolher_modo(modos: &[String]) -> &'static str {
 /* ------------------------------------------------------------------------ */
 
 fn cabecalho_rtp(seq: u16, carimbo: u32, ssrc: u32) -> [u8; 12] {
+    cabecalho(PT_OPUS, false, seq, carimbo, ssrc)
+}
+
+fn cabecalho(pt: u8, marca: bool, seq: u16, carimbo: u32, ssrc: u32) -> [u8; 12] {
     let mut h = [0u8; 12];
     h[0] = 0x80;
-    h[1] = PT_OPUS;
+    h[1] = pt | if marca { 0x80 } else { 0 };
     h[2..4].copy_from_slice(&seq.to_be_bytes());
     h[4..8].copy_from_slice(&carimbo.to_be_bytes());
     h[8..12].copy_from_slice(&ssrc.to_be_bytes());
     h
 }
 
-/// Um pacote de voz que chegou: (SSRC, Opus), já sem a cifra do transporte e sem
-/// as extensões do cabeçalho.
+/// Um pacote RTP que chegou, já sem a cifra do transporte e sem as extensões.
+struct Rtp {
+    pt: u8,
+    marca: bool,
+    seq: u16,
+    carimbo: u32,
+    ssrc: u32,
+    carga: Vec<u8>,
+}
+
+/// Um pacote de voz que chegou: (SSRC, Opus).
+#[cfg(test)]
 fn abrir_rtp(cifra: &Cifra, p: &[u8]) -> Option<(u32, Vec<u8>)> {
+    ler_rtp(cifra, p).filter(|r| r.pt == PT_OPUS).map(|r| (r.ssrc, r.carga))
+}
+
+fn ler_rtp(cifra: &Cifra, p: &[u8]) -> Option<Rtp> {
     if p.len() < 12 || p[0] >> 6 != 2 {
         return None; // a resposta do ping e o que não é RTP
     }
     if (200..=206).contains(&p[1]) {
         return None; // RTCP
     }
-    if p[1] & 0x7F != PT_OPUS {
-        return None; // vídeo e o resto
+    let pt = p[1] & 0x7F;
+    if pt != PT_OPUS && pt != video::PT_H264 {
+        return None; // a retransmissão e o resto
     }
     let cc = (p[0] & 0x0F) as usize;
     let extensao = p[0] & 0x10 != 0;
@@ -200,7 +226,24 @@ fn abrir_rtp(cifra: &Cifra, p: &[u8]) -> Option<(u32, Vec<u8>)> {
         return None;
     }
     claro.drain(..pular);
-    Some((ssrc, claro))
+    Some(Rtp { pt, marca: p[1] & 0x80 != 0, seq: u16::from_be_bytes([p[2], p[3]]), carimbo: u32::from_be_bytes([p[4], p[5], p[6], p[7]]), ssrc, carga: claro })
+}
+
+/// Um RTCP que chegou pede quadro-chave (PLI ou FIR)?
+fn rtcp_pede_chave(cifra: &Cifra, p: &[u8]) -> bool {
+    if p.len() < 8 + 16 + 4 || p[0] >> 6 != 2 || p[1] != 206 {
+        return false;
+    }
+    let fmt = p[0] & 0x1F;
+    // No "rtpsize", o cabeçalho e o SSRC de quem manda (8 bytes) ficam às claras.
+    (fmt == 1 || fmt == 4) && cifra.abrir(&p[..8], &p[8..p.len() - 4], &p[p.len() - 4..]).is_some()
+}
+
+/// O PLI: pede a `para` um quadro-chave.
+fn rtcp_pli(cifra: &Cifra, contador: u32, de: u32, para: u32) -> Option<Vec<u8>> {
+    let mut h = [0x81u8, 206, 0, 2, 0, 0, 0, 0];
+    h[4..8].copy_from_slice(&de.to_be_bytes());
+    cifra.selar(&h, &para.to_be_bytes(), contador)
 }
 
 /// O pedido de descoberta do IP: tipo 1, tamanho 70, o SSRC e 66 zeros.
@@ -249,6 +292,28 @@ struct Comum {
     filas: Mutex<HashMap<u32, VecDeque<i16>>>,
     /// Para o WebSocket (o Speaking sai da tarefa do microfone).
     ws: mpsc::UnboundedSender<Message>,
+    /// O contador que faz de nonce na cifra do transporte. Um só para áudio, vídeo e
+    /// RTCP: a chave é a mesma, então nonce nenhum pode repetir.
+    contador: AtomicU32,
+    ssrc: AtomicU32,
+    /// Os SSRCs de vídeo que o Ready deu a esta conta.
+    video_ssrc: AtomicU32,
+    rtx_ssrc: AtomicU32,
+    /// A câmera desta conta está ligada (a linha dela roda enquanto isto vale).
+    camera: AtomicBool,
+    /// O servidor pediu quadro-chave (PLI/FIR).
+    pedir_chave: AtomicBool,
+    /// Para a linha do vídeo (os pacotes de vídeo que chegam).
+    video: Mutex<Option<std_mpsc::Sender<Entrada>>>,
+}
+
+/// O que a linha do vídeo recebe.
+enum Entrada {
+    Rtp(Rtp),
+    /// A prévia da câmera desta conta (ou `None`: desligou).
+    Eu(Option<video::Nv12>),
+    /// Este usuário desligou a câmera.
+    SemVideo(u64),
 }
 
 impl Comum {
@@ -321,6 +386,13 @@ pub async fn rodar(d: Destino, ordens: mpsc::UnboundedReceiver<Ordem>, avisos: m
         donos: Mutex::default(),
         filas: Mutex::default(),
         ws: ws_tx,
+        contador: AtomicU32::new(rand::random()),
+        ssrc: AtomicU32::new(0),
+        video_ssrc: AtomicU32::new(0),
+        rtx_ssrc: AtomicU32::new(0),
+        camera: AtomicBool::new(false),
+        pedir_chave: AtomicBool::new(false),
+        video: Mutex::new(None),
     });
     let mut v = Voz {
         reconhecidos: HashSet::from([d.eu]),
@@ -331,12 +403,17 @@ pub async fn rodar(d: Destino, ordens: mpsc::UnboundedReceiver<Ordem>, avisos: m
         pendentes: HashMap::new(),
         ssrc: 0,
         udp: None,
+        udp_std: None,
+        cifra: None,
         intervalo: Duration::from_millis(13_750),
         privacidade: String::new(),
         tarefas: Vec::new(),
     };
     let motivo = v.laco(ordens, ws_rx).await.err().unwrap_or_default();
     comum.vivo.store(false, Ordering::Relaxed);
+    comum.camera.store(false, Ordering::Relaxed);
+    *travar(&comum.video) = None;
+    video::publicar(Vec::new());
     for t in v.tarefas.drain(..) {
         t.abort();
     }
@@ -354,6 +431,9 @@ struct Voz {
     pendentes: HashMap<u16, u16>,
     ssrc: u32,
     udp: Option<Arc<UdpSocket>>,
+    /// O mesmo socket, para as linhas do vídeo (que não são tarefas do tokio).
+    udp_std: Option<Arc<std::net::UdpSocket>>,
+    cifra: Option<Arc<Cifra>>,
     intervalo: Duration,
     privacidade: String,
     tarefas: Vec<tokio::task::JoinHandle<()>>,
@@ -371,7 +451,8 @@ impl Voz {
             "user_id": self.d.eu.to_string(),
             "session_id": self.d.sessao,
             "token": self.d.token,
-            "video": false,
+            "video": true,
+            "streams": [{"type": "video", "rid": "100", "quality": 100}],
             "max_dave_protocol_version": davey::DAVE_PROTOCOL_VERSION,
         }}))
     }
@@ -428,6 +509,7 @@ impl Voz {
                 o = ordens.recv() => {
                     match o {
                         Some(Ordem::Mudo(m)) => { self.comum.mudo.store(m, Ordering::Relaxed); continue; }
+                        Some(Ordem::Camera(ligar)) => { self.camera(ligar); continue; }
                         Some(Ordem::Sair) | None => {
                             let _ = ws.close(None).await;
                             return Ok(());
@@ -466,9 +548,26 @@ impl Voz {
                 }
             }
             12 => {
-                if let (Some(ssrc), Some(uid)) = (d["audio_ssrc"].as_u64(), d["user_id"].as_str().and_then(|u| u.parse::<u64>().ok())) {
-                    if ssrc != 0 {
-                        travar(&self.comum.donos).insert(ssrc as u32, uid);
+                let Some(uid) = d["user_id"].as_str().and_then(|u| u.parse::<u64>().ok()) else { return Ok(()) };
+                let mut donos = travar(&self.comum.donos);
+                if let Some(ssrc) = d["audio_ssrc"].as_u64().filter(|s| *s != 0) {
+                    donos.insert(ssrc as u32, uid);
+                }
+                // As camadas de vídeo (e a principal) também são dele.
+                let mut ativo = d["video_ssrc"].as_u64().unwrap_or(0) != 0;
+                if let Some(ssrc) = d["video_ssrc"].as_u64().filter(|s| *s != 0) {
+                    donos.insert(ssrc as u32, uid);
+                }
+                for st in d["streams"].as_array().into_iter().flatten() {
+                    if let Some(ssrc) = st["ssrc"].as_u64().filter(|s| *s != 0) {
+                        donos.insert(ssrc as u32, uid);
+                        ativo |= st["active"].as_bool().unwrap_or(false);
+                    }
+                }
+                drop(donos);
+                if !ativo {
+                    if let Some(tx) = travar(&self.comum.video).as_ref() {
+                        let _ = tx.send(Entrada::SemVideo(uid));
                     }
                 }
             }
@@ -520,8 +619,19 @@ impl Voz {
         let ip = d["ip"].as_str().unwrap_or("").to_string();
         let porta = d["port"].as_u64().unwrap_or(0) as u16;
         let modos: Vec<String> = d["modes"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)).collect();
-        let udp = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| format!("O UDP da voz não abriu ({e})."))?;
-        udp.connect((ip.as_str(), porta)).await.map_err(|e| format!("O servidor de voz não responde por UDP ({e})."))?;
+        // Os SSRCs do vídeo desta conta (a camada "100" que o Identify ofereceu).
+        if let Some(st) = d["streams"].as_array().and_then(|a| a.first()) {
+            self.comum.video_ssrc.store(st["ssrc"].as_u64().unwrap_or(0) as u32, Ordering::Relaxed);
+            self.comum.rtx_ssrc.store(st["rtx_ssrc"].as_u64().unwrap_or(0) as u32, Ordering::Relaxed);
+        }
+        self.comum.ssrc.store(self.ssrc, Ordering::Relaxed);
+        // Um socket só, em duas alças: a do tokio (voz) e a padrão (vídeo, em linhas próprias).
+        let padrao = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("O UDP da voz não abriu ({e})."))?;
+        padrao.connect((ip.as_str(), porta)).map_err(|e| format!("O servidor de voz não responde por UDP ({e})."))?;
+        padrao.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let copia = padrao.try_clone().map_err(|e| e.to_string())?;
+        let udp = UdpSocket::from_std(padrao).map_err(|e| format!("O UDP da voz não abriu ({e})."))?;
+        self.udp_std = Some(Arc::new(copia));
         let mut fora = None;
         for _ in 0..3 {
             let _ = udp.send(&pedido_descoberta(self.ssrc)).await;
@@ -540,7 +650,10 @@ impl Voz {
         self.mandar(texto(json!({"op": 1, "d": {
             "protocol": "udp",
             "data": {"address": meu_ip, "port": minha_porta, "mode": escolher_modo(&modos)},
-            "codecs": [{"name": "opus", "type": "audio", "priority": 1000, "payload_type": PT_OPUS}],
+            "codecs": [
+                {"name": "opus", "type": "audio", "priority": 1000, "payload_type": PT_OPUS},
+                {"name": "H264", "type": "video", "priority": 1000, "payload_type": video::PT_H264, "rtx_payload_type": video::PT_RTX, "encode": true, "decode": true},
+            ],
         }})));
         Ok(())
     }
@@ -559,11 +672,20 @@ impl Voz {
         self.reiniciar_dave();
         // Sem um Speaking antes, o servidor derruba por SSRC inválido.
         self.mandar(texto(json!({"op": 5, "d": {"speaking": 0, "delay": 0, "ssrc": self.ssrc}})));
-        if let Some(udp) = self.udp.clone() {
+        // Sem um Video antes, o servidor não entrega o vídeo dos outros; e o Media Sink
+        // Wants pede todos na melhor camada.
+        self.mandar(texto(json!({"op": 12, "d": {"audio_ssrc": self.ssrc, "video_ssrc": 0, "rtx_ssrc": 0, "streams": []}})));
+        self.mandar(texto(json!({"op": 15, "d": {"any": 100}})));
+        if let (Some(udp), Some(padrao)) = (self.udp.clone(), self.udp_std.clone()) {
             for t in self.tarefas.drain(..) {
                 t.abort();
             }
             let cifra = Arc::new(cifra);
+            self.cifra = Some(cifra.clone());
+            let (vtx, vrx) = std_mpsc::channel::<Entrada>();
+            *travar(&self.comum.video) = Some(vtx);
+            let (c, a, cf) = (self.comum.clone(), self.avisos.clone(), cifra.clone());
+            let _ = std::thread::Builder::new().name("vitrine-discord-video".into()).spawn(move || linha_do_video(c, vrx, padrao, cf, a));
             let eco = som::Eco::default();
             self.tarefas.push(tokio::spawn(receber(self.comum.clone(), udp.clone(), cifra.clone())));
             self.tarefas.push(tokio::spawn(misturar(self.comum.clone(), eco.clone())));
@@ -699,6 +821,23 @@ impl Voz {
         self.ver_privacidade();
     }
 
+    /// Liga a câmera numa linha própria (ela lê, codifica e manda), ou pede para parar.
+    fn camera(&mut self, ligar: bool) {
+        if !ligar {
+            self.comum.camera.store(false, Ordering::Relaxed);
+            return;
+        }
+        let (Some(udp), Some(cifra)) = (self.udp_std.clone(), self.cifra.clone()) else {
+            let _ = self.avisos.send(Aviso::Camera(Err("A chamada ainda está conectando.".into())));
+            return;
+        };
+        if self.comum.camera.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (c, a) = (self.comum.clone(), self.avisos.clone());
+        let _ = std::thread::Builder::new().name("vitrine-discord-camera".into()).spawn(move || linha_da_camera(c, udp, cifra, a));
+    }
+
     fn ver_privacidade(&mut self) {
         let codigo = travar(&self.comum.dave).as_ref().and_then(|s| s.voice_privacy_code().map(String::from)).unwrap_or_default();
         if !codigo.is_empty() && codigo != self.privacidade {
@@ -719,7 +858,20 @@ async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
     let mut pcm = vec![0i16; TAXA as usize / 10];
     while c.vivo.load(Ordering::Relaxed) {
         let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), udp.recv(&mut b)).await else { continue };
-        let Some((ssrc, mut quadro)) = abrir_rtp(&cifra, &b[..n]) else { continue };
+        if n >= 2 && (200..=206).contains(&b[1]) {
+            if c.camera.load(Ordering::Relaxed) && rtcp_pede_chave(&cifra, &b[..n]) {
+                c.pedir_chave.store(true, Ordering::Relaxed);
+            }
+            continue;
+        }
+        let Some(rtp) = ler_rtp(&cifra, &b[..n]) else { continue };
+        if rtp.pt == video::PT_H264 {
+            if let Some(tx) = travar(&c.video).as_ref() {
+                let _ = tx.send(Entrada::Rtp(rtp));
+            }
+            continue;
+        }
+        let (ssrc, mut quadro) = (rtp.ssrc, rtp.carga);
         if quadro == SILENCIO || quadro.is_empty() {
             continue;
         }
@@ -803,19 +955,18 @@ async fn enviar(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>, ssrc: u32
     };
     let mut seq: u16 = rand::random();
     let mut carimbo: u32 = rand::random();
-    let mut contador: u32 = rand::random();
     let mut resto: Vec<i16> = Vec::with_capacity(QUADRO * 4);
     let mut opus_buf = vec![0u8; 1500];
     let mut segura = 0u32;
     let mut falando = false;
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     let mut ping_seq = 0u32;
-    let mandar = |seq: &mut u16, carimbo: &mut u32, contador: &mut u32, carga: &[u8]| -> Option<Vec<u8>> {
+    let contador = &c.contador;
+    let mandar = |seq: &mut u16, carimbo: &mut u32, carga: &[u8]| -> Option<Vec<u8>> {
         let h = cabecalho_rtp(*seq, *carimbo, ssrc);
-        let p = cifra.selar(&h, carga, *contador);
+        let p = cifra.selar(&h, carga, contador.fetch_add(1, Ordering::Relaxed));
         *seq = seq.wrapping_add(1);
         *carimbo = carimbo.wrapping_add(PASSO_RTP);
-        *contador = contador.wrapping_add(1);
         p
     };
     while c.vivo.load(Ordering::Relaxed) {
@@ -861,13 +1012,13 @@ async fn enviar(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>, ssrc: u32
                         }
                     }
                 }
-                if let Some(p) = mandar(&mut seq, &mut carimbo, &mut contador, &carga) {
+                if let Some(p) = mandar(&mut seq, &mut carimbo, &carga) {
                     let _ = udp.send(&p).await;
                 }
             } else if falando {
                 falando = false;
                 for _ in 0..5 {
-                    if let Some(p) = mandar(&mut seq, &mut carimbo, &mut contador, &SILENCIO) {
+                    if let Some(p) = mandar(&mut seq, &mut carimbo, &SILENCIO) {
                         let _ = udp.send(&p).await;
                     }
                 }
@@ -877,9 +1028,255 @@ async fn enviar(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>, ssrc: u32
     }
 }
 
+/* ------------------------------------------------------------------------ */
+/* As linhas do vídeo                                                         */
+/* ------------------------------------------------------------------------ */
+
+/// Abre o DAVE de um quadro de vídeo; `None` quando não dá (e o quadro sai).
+fn abrir_dave_video(c: &Comum, dono: Option<u64>, quadro: Vec<u8>) -> Option<Vec<u8>> {
+    let mut g = travar(&c.dave);
+    let Some(s) = g.as_mut() else { return Some(quadro) };
+    match dono {
+        Some(uid) if s.is_ready() && (c.dave_pronto(s) || s.can_passthrough(uid)) => s.decrypt(uid, davey::MediaType::VIDEO, &quadro).ok(),
+        None if c.dave_pronto(s) => None,
+        _ => Some(quadro),
+    }
+}
+
+/// Os pacotes de vídeo que chegam viram quadros na tela: remonta, abre o DAVE,
+/// decodifica e compõe com a prévia da câmera daqui.
+fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>) {
+    video::iniciar();
+    struct Fluxo {
+        montador: video::Montador,
+        dec: Option<video::Decodificador>,
+        pli: Option<Instant>,
+    }
+    let mut fluxos: HashMap<u32, Fluxo> = HashMap::new();
+    let mut telas: HashMap<u64, (video::Nv12, Instant)> = HashMap::new();
+    let mut eu: Option<video::Nv12> = None;
+    let mut sujo = false;
+    let mut composto = Instant::now();
+    let mut havia = false;
+    let pli = |para: u32| {
+        let de = c.video_ssrc.load(Ordering::Relaxed).max(c.ssrc.load(Ordering::Relaxed));
+        if let Some(p) = rtcp_pli(&cifra, c.contador.fetch_add(1, Ordering::Relaxed), de, para) {
+            let _ = udp.send(&p);
+        }
+    };
+    while c.vivo.load(Ordering::Relaxed) {
+        let mut chegou = match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(e) => vec![e],
+            Err(std_mpsc::RecvTimeoutError::Timeout) => Vec::new(),
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        chegou.extend(rx.try_iter().take(512));
+        for e in chegou {
+            match e {
+                Entrada::Rtp(r) => {
+                    let novo = !fluxos.contains_key(&r.ssrc);
+                    let f = fluxos.entry(r.ssrc).or_insert_with(|| Fluxo { montador: video::Montador::default(), dec: None, pli: None });
+                    if novo {
+                        // Começou a chegar: pede um quadro-chave para não esperar o próximo.
+                        pli(r.ssrc);
+                        f.pli = Some(Instant::now());
+                    }
+                    let m = f.montador.pacote(r.seq, r.carimbo, r.marca, &r.carga);
+                    if m.perda && f.pli.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
+                        pli(r.ssrc);
+                        f.pli = Some(Instant::now());
+                    }
+                    let Some(q) = m.quadro else { continue };
+                    let dono = travar(&c.donos).get(&r.ssrc).copied();
+                    let Some(q) = abrir_dave_video(&c, dono, q) else { continue };
+                    if f.dec.is_none() {
+                        match video::Decodificador::novo() {
+                            Ok(d) => f.dec = Some(d),
+                            Err(e) => {
+                                eprintln!("discord vídeo: {e}");
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ultimo) = f.dec.as_mut().and_then(|d| d.decodificar(&q).pop()) {
+                        telas.insert(dono.unwrap_or(r.ssrc as u64), (ultimo, Instant::now()));
+                        sujo = true;
+                    }
+                }
+                Entrada::Eu(q) => {
+                    eu = q;
+                    sujo = true;
+                }
+                Entrada::SemVideo(uid) => {
+                    sujo |= telas.remove(&uid).is_some();
+                }
+            }
+        }
+        // Quem parou de mandar há 3 s sai da tela.
+        let antes = telas.len();
+        telas.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(3));
+        sujo |= telas.len() != antes;
+        let ha = !telas.is_empty() || eu.is_some();
+        if ha != havia {
+            havia = ha;
+            let _ = avisos.send(Aviso::Video(ha));
+        }
+        if sujo && ha && composto.elapsed() >= Duration::from_millis(33) {
+            let mut ordem: Vec<(&u64, &(video::Nv12, Instant))> = telas.iter().collect();
+            ordem.sort_by_key(|(k, _)| **k);
+            let remotos: Vec<&video::Nv12> = ordem.iter().map(|(_, (q, _))| q).collect();
+            video::publicar(video::compor(&remotos, eu.as_ref()));
+            composto = Instant::now();
+            sujo = false;
+        }
+    }
+    let _ = avisos.send(Aviso::Video(false));
+}
+
+/// O que vai no cabeçalho de todo pacote de vídeo: playout-delay zerado (id 6, o
+/// Discord espera em todo vídeo) e o RID "100" (id 11), numa extensão de 2 palavras.
+const EXTENSAO_VIDEO: [u8; 8] = [0x62, 0, 0, 0, 0xB2, b'1', b'0', b'0'];
+
+/// A câmera desta conta: lê, mostra a prévia, codifica, cifra e manda.
+fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>) {
+    video::iniciar();
+    let falhou = |e: String| {
+        c.camera.store(false, Ordering::Relaxed);
+        let _ = avisos.send(Aviso::Camera(Err(e)));
+    };
+    let vs = c.video_ssrc.load(Ordering::Relaxed);
+    let rtx = c.rtx_ssrc.load(Ordering::Relaxed);
+    if vs == 0 {
+        return falhou("O servidor desta chamada não abriu vídeo.".into());
+    }
+    let mut cam = match video::Camera::abrir() {
+        Ok(cam) => cam,
+        Err(e) => return falhou(e),
+    };
+    let bits = ((cam.w * cam.h * cam.fps) / 18).clamp(300_000, 2_500_000);
+    let mut cod = match video::Codificador::novo(cam.w, cam.h, cam.fps, bits) {
+        Ok(cod) => cod,
+        Err(e) => return falhou(e),
+    };
+    let audio = c.ssrc.load(Ordering::Relaxed);
+    let _ = c.ws.send(texto(json!({"op": 12, "d": {
+        "audio_ssrc": audio, "video_ssrc": vs, "rtx_ssrc": rtx,
+        "streams": [{"type": "video", "rid": "100", "ssrc": vs, "rtx_ssrc": rtx, "active": true, "quality": 100,
+            "max_bitrate": bits, "max_framerate": cam.fps,
+            "max_resolution": {"type": "fixed", "width": cam.w, "height": cam.h}}],
+    }})));
+    let _ = avisos.send(Aviso::Camera(Ok(true)));
+    let tx_video = travar(&c.video).clone();
+    let inicio = Instant::now();
+    let base: u32 = rand::random();
+    let mut seq: u16 = rand::random();
+    let mut primeiro = true;
+    let mut previa = Instant::now() - Duration::from_secs(1);
+    let mut relatorio = Instant::now();
+    let (mut pacotes, mut bytes) = (0u32, 0u32);
+    let mut ultimo_carimbo: u32;
+    while c.vivo.load(Ordering::Relaxed) && c.camera.load(Ordering::Relaxed) {
+        let q = match cam.ler() {
+            Ok(Some(q)) => q,
+            Ok(None) => continue,
+            Err(e) => {
+                falhou(e);
+                break;
+            }
+        };
+        // A prévia daqui, a uns 15 quadros por segundo (é só o canto da tela).
+        if previa.elapsed() >= Duration::from_millis(66) {
+            if let Some(tx) = &tx_video {
+                let _ = tx.send(Entrada::Eu(Some(q.clone())));
+            }
+            previa = Instant::now();
+        }
+        let chave = primeiro || c.pedir_chave.swap(false, Ordering::Relaxed);
+        primeiro = false;
+        let carimbo = base.wrapping_add((inicio.elapsed().as_micros() * 90 / 1000) as u32);
+        ultimo_carimbo = carimbo;
+        for f in cod.codificar(&q.dados, chave) {
+            let mut f = f;
+            {
+                let mut g = travar(&c.dave);
+                if let Some(s) = g.as_mut().filter(|s| c.dave_pronto(s)) {
+                    if !s.can_encrypt() {
+                        continue;
+                    }
+                    match s.encrypt(davey::MediaType::VIDEO, davey::Codec::H264, &f) {
+                        Ok(cifrado) => f = cifrado.into_owned(),
+                        Err(_) => continue,
+                    }
+                }
+            }
+            let partes = video::empacotar(&f, video::MTU);
+            for (k, parte) in partes.iter().enumerate() {
+                let mut h = cabecalho(video::PT_H264, k + 1 == partes.len(), seq, carimbo, vs).to_vec();
+                h[0] |= 0x10;
+                h.extend_from_slice(&[0xBE, 0xDE, 0, (EXTENSAO_VIDEO.len() / 4) as u8]);
+                let mut corpo = EXTENSAO_VIDEO.to_vec();
+                corpo.extend_from_slice(parte);
+                if let Some(p) = cifra.selar(&h, &corpo, c.contador.fetch_add(1, Ordering::Relaxed)) {
+                    let _ = udp.send(&p);
+                }
+                seq = seq.wrapping_add(1);
+                pacotes = pacotes.wrapping_add(1);
+                bytes = bytes.wrapping_add(parte.len() as u32);
+            }
+        }
+        // O relatório de quem manda (RTCP SR), a cada 5 s.
+        if relatorio.elapsed() >= Duration::from_secs(5) {
+            relatorio = Instant::now();
+            let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let ntp_s = agora.as_secs() + 2_208_988_800;
+            let ntp_f = ((agora.subsec_nanos() as u64) << 32) / 1_000_000_000;
+            let mut h = [0x80u8, 200, 0, 6, 0, 0, 0, 0];
+            h[4..8].copy_from_slice(&vs.to_be_bytes());
+            let mut corpo = Vec::with_capacity(20);
+            corpo.extend_from_slice(&(ntp_s as u32).to_be_bytes());
+            corpo.extend_from_slice(&(ntp_f as u32).to_be_bytes());
+            corpo.extend_from_slice(&ultimo_carimbo.to_be_bytes());
+            corpo.extend_from_slice(&pacotes.to_be_bytes());
+            corpo.extend_from_slice(&bytes.to_be_bytes());
+            if let Some(p) = cifra.selar(&h, &corpo, c.contador.fetch_add(1, Ordering::Relaxed)) {
+                let _ = udp.send(&p);
+            }
+        }
+    }
+    let _ = c.ws.send(texto(json!({"op": 12, "d": {"audio_ssrc": audio, "video_ssrc": 0, "rtx_ssrc": 0, "streams": []}})));
+    if let Some(tx) = &tx_video {
+        let _ = tx.send(Entrada::Eu(None));
+    }
+    c.camera.store(false, Ordering::Relaxed);
+    let _ = avisos.send(Aviso::Camera(Ok(false)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_com_extensao_volta_pelo_rtp() {
+        let cifra = Cifra::nova("aead_aes256_gcm_rtpsize", &[9u8; 32]).unwrap();
+        let mut h = cabecalho(video::PT_H264, true, 7, 90_000, 55).to_vec();
+        h[0] |= 0x10;
+        h.extend_from_slice(&[0xBE, 0xDE, 0, 2]);
+        let mut corpo = EXTENSAO_VIDEO.to_vec();
+        corpo.extend_from_slice(&[0x65, 1, 2, 3]);
+        let p = cifra.selar(&h, &corpo, 3).unwrap();
+        let r = ler_rtp(&cifra, &p).unwrap();
+        assert_eq!((r.pt, r.marca, r.seq, r.carimbo, r.ssrc), (video::PT_H264, true, 7, 90_000, 55));
+        assert_eq!(r.carga, [0x65, 1, 2, 3]);
+    }
+
+    #[test]
+    fn pli_e_reconhecido() {
+        let cifra = Cifra::nova("aead_xchacha20_poly1305_rtpsize", &[4u8; 32]).unwrap();
+        let p = rtcp_pli(&cifra, 1, 10, 20).unwrap();
+        assert_eq!(&p[..2], &[0x81, 206]);
+        assert!(rtcp_pede_chave(&cifra, &p));
+        assert!(ler_rtp(&cifra, &p).is_none(), "RTCP não passa por RTP");
+    }
 
     #[test]
     fn rtp_vai_e_volta_pelas_duas_cifras() {
