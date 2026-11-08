@@ -73,6 +73,8 @@ pub struct Convite {
     pub de: String,
     pub party: bool,
     pub jogo: String,
+    /// O `handle` (mpsd) do convite de party: é o que se aceita.
+    pub handle: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -518,6 +520,7 @@ fn atualizar(comum: &Comum, canais: &mut [Canal; 3]) -> Vec<String> {
         .map(|c| Convite {
             de: c["gamertag"].as_str().unwrap_or("Jogador Xbox").to_string(),
             party: c["kind"] == "party",
+            handle: c["handle"].as_str().unwrap_or("").to_string(),
             jogo: c["titleName"].as_str().unwrap_or("").to_string(),
         }).collect();
     let aviso = amigos.as_ref().err().map(|c| frase_de_erro(c)).unwrap_or_default();
