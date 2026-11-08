@@ -86,6 +86,8 @@ mod recomp;
 mod recomp_screen;
 mod toast_estilos;
 mod discord;
+mod discord_voz;
+mod discord_video;
 mod whatsapp;
 mod whatsapp_audio;
 mod notificacoes;
@@ -2697,6 +2699,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut whatsapp_versao = 0u64;
     let mut whatsapp_aberto = false;
     let mut whatsapp_chamada_v = 0u64;
+    let mut discord_chamada_v = 0u64;
     let mut chamada_segundo = u64::MAX;
     // Nas capturas com dados inventados, o retrato de verdade (vazio) não os substitui.
     let whatsapp_exemplo = shot.is_some() && std::env::args().any(|a| a.starts_with("--whatsapp") && a.ends_with("exemplo"));
@@ -3090,6 +3093,23 @@ unsafe fn run() -> windows::core::Result<()> {
             };
             ui.social.banner = Some(("Família · Mãe".into(), "Domingo tem almoço aqui, vem?".into(), Instant::now() - std::time::Duration::from_millis(800)));
         }
+    }
+    // A vídeo-chamada do Discord (com --discord-exemplo): dois vídeos e a câmera daqui no canto.
+    if shot.is_some() && std::env::args().any(|a| a == "--discord-video-exemplo") {
+        ui.social.chamada = whatsapp::Chamada {
+            fase: whatsapp::Fase::EmCurso, com: "Squad da Sexta".into(), grupo: true, discord: true, tela: true, camera: true,
+            inicio: Some(Instant::now() - std::time::Duration::from_secs(95)),
+            participantes: vec!["Ana".into(), "Bruno".into()],
+            ..Default::default()
+        };
+        let degrade = |w: usize, h: usize, u: u8, v: u8| {
+            let mut d = vec![0u8; w * h * 3 / 2];
+            for y in 0..h { for x in 0..w { d[y * w + x] = (40 + (x + y) * 180 / (w + h)) as u8; } }
+            for i in 0..w * h / 4 { d[w * h + i * 2] = u; d[w * h + i * 2 + 1] = v; }
+            discord_video::Nv12 { w, h, pitch: w, linhas: h, dados: d }
+        };
+        let (a, b, eu) = (degrade(640, 360, 90, 200), degrade(640, 480, 200, 110), degrade(640, 360, 128, 128));
+        discord_video::publicar(discord_video::compor(&[&a, &b], Some(&eu)));
     }
     // Teste: o painel do login do Xbox com um código de exemplo.
     if std::env::args().any(|a| a == "--login-xbox-exemplo") {
@@ -3997,9 +4017,19 @@ unsafe fn run() -> windows::core::Result<()> {
         /* A CHAMADA E AS NOTIFICAÇÕES. Com a Vitrine na frente, a mensagem vira um
          * cartão no canto (menos na própria conversa) e a chamada toma a tela; com
          * ela atrás (num jogo), vão para a central de notificações do Windows. */
+        /* UMA CHAMADA POR VEZ NA TELA: a do WhatsApp ou a do Discord. Cada serviço só
+         * troca a que está na tela quando tem chamada ou quando a da tela é dele. */
         if let Some(c) = whatsapp.poll_chamada(&mut whatsapp_chamada_v).filter(|_| !whatsapp_exemplo) {
-            ui.social.chamada = c;
-            dirty = true;
+            if c.fase != whatsapp::Fase::Nenhuma || !ui.social.chamada.discord {
+                ui.social.chamada = c;
+                dirty = true;
+            }
+        }
+        if let Some(c) = discord.poll_chamada(&mut discord_chamada_v).filter(|_| !whatsapp_exemplo && !(shot.is_some() && std::env::args().any(|a| a == "--discord-video-exemplo"))) {
+            if c.fase != whatsapp::Fase::Nenhuma || ui.social.chamada.discord || !ui.social.chamada.ativa() {
+                ui.social.chamada = c;
+                dirty = true;
+            }
         }
         let na_frente = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd };
         while let Some(aviso) = whatsapp.aviso() {
@@ -4644,7 +4674,11 @@ unsafe fn run() -> windows::core::Result<()> {
         /* CHAMADA TOCANDO, EM QUALQUER TELA: A atende e B recusa, antes da tela
          * ver os botões. O resto do controle continua com a tela. */
         if ui.social.chamada.fase == whatsapp::Fase::Chegando && ui.keyboard.is_none() && (pending.accept || pending.back) {
-            whatsapp.send(if pending.accept { whatsapp::Comando::Atender } else { whatsapp::Comando::Recusar });
+            if ui.social.chamada.discord {
+                discord.send(if pending.accept { discord::Comando::Atender } else { discord::Comando::Recusar });
+            } else {
+                whatsapp.send(if pending.accept { whatsapp::Comando::Atender } else { whatsapp::Comando::Recusar });
+            }
             pending = Pending { quit: pending.quit, ..Default::default() };
         }
         if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
@@ -6342,7 +6376,11 @@ unsafe fn run() -> windows::core::Result<()> {
         let media_wanted = media_wanted.or(preview);
         /* A FOTO OU O VÍDEO DO WHATSAPP NA TELA CHEIA usa o mesmo tocador. Ainda não
          * baixado: pede uma vez e espera o arquivo aparecer no disco. */
-        let media_wanted = match ui.social.visor.as_mut().filter(|_| ui.screen == layout::Screen::Social) {
+        /* A VÍDEO-CHAMADA DO DISCORD USA A MESMA TEXTURA DA MÍDIA: enquanto ela está na
+         * tela, o tocador para e os quadros vêm da chamada. */
+        let video_da_chamada = social_screen::video_da_chamada(&ui);
+        let media_wanted = if video_da_chamada { None } else { media_wanted };
+        let media_wanted = match ui.social.visor.as_mut().filter(|_| ui.screen == layout::Screen::Social && !video_da_chamada) {
             Some(v) => {
                 let caminho = std::path::PathBuf::from(&v.arquivo);
                 if !v.no_disco {
@@ -6376,7 +6414,12 @@ unsafe fn run() -> windows::core::Result<()> {
             v.status = media_player.status() as u8;
             v.pausado = media_player.paused();
         }
-        if let Some(frame) = media_player.take() {
+        if video_da_chamada {
+            if let Some(frame) = discord_video::quadro().filter(|f| !f.is_empty()) {
+                media_texture.upload(&cmd_list, &frame);
+                dirty = true;
+            }
+        } else if let Some(frame) = media_player.take() {
             media_texture.upload(&cmd_list, &frame);
             ui.media_ready = true;
             dirty = true;
@@ -7027,6 +7070,30 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             return;
         }
     }
+    /* NA ABA DO DISCORD, O MESMO: Y liga para a DM (ou entra no canal de voz)
+     * selecionada e desliga; X silencia durante a chamada. */
+    if no_discord && t.discord.estado == discord::Estado::Pronto && !t.no_chat {
+        let do_discord = t.chamada.discord && t.chamada.ativa() && t.chamada.fase != whatsapp::Fase::Chegando;
+        if p.toggle_search {
+            if do_discord {
+                discord.send(discord::Comando::Desligar);
+            } else if !t.chamada.ativa() {
+                if let Some(x) = t.selecionada().filter(|x| x.xuid.starts_with("dm:") || x.xuid.starts_with("v:")) {
+                    discord.send(discord::Comando::Ligar(x.xuid.clone()));
+                }
+            }
+            return;
+        }
+        if p.favorite && do_discord {
+            discord.send(discord::Comando::Mudo);
+            return;
+        }
+        // O botão de menu liga e desliga a câmera.
+        if p.settings && do_discord {
+            discord.send(discord::Comando::Camera);
+            return;
+        }
+    }
     if p.tab_prev || p.tab_next || p.filter_prev || p.filter_next {
         let n = xbox_social::ABAS.len();
         t.trocar_aba(if p.tab_next || p.filter_next { t.aba + 1 } else { t.aba + n - 1 });
@@ -7202,6 +7269,11 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             if xuid == "voltar" || xuid.starts_with("g:") {
                 if p.accept || p.right > 0 {
                     discord.send(discord::Comando::Item(xuid));
+                }
+            } else if xuid.starts_with("v:") {
+                // Canal de voz: A entra (como no Discord); Y também.
+                if p.accept && !t.chamada.ativa() {
+                    discord.send(discord::Comando::Ligar(xuid));
                 }
             } else if p.accept || p.right > 0 || !p.typed.is_empty() {
                 if t.discord.conversa_com != xuid {

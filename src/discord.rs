@@ -21,6 +21,7 @@
 //! O FORMATO DO `READY` VARIA com as "capabilities" e com o tempo; a leitura
 //! aceita as duas formas que a documentação descreve (objetos completos ou
 //! `users`/`merged_members` à parte) e ignora o que não reconhece.
+use crate::whatsapp::{Chamada, Fase};
 use crate::xbox_social::{Mensagem, Pessoa};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -87,23 +88,46 @@ pub enum Comando {
     /// Carrega a conversa de `dm:`/`c:`.
     Conversa(String),
     Enviar { chave: String, texto: String },
+    /// Liga para a DM (`dm:`) ou entra no canal de voz (`v:`).
+    Ligar(String),
+    Atender,
+    Recusar,
+    /// Sai da chamada, ou cancela a que está chamando.
+    Desligar,
+    /// Liga ou desliga o microfone.
+    Mudo,
+    /// Liga ou desliga a câmera.
+    Camera,
 }
 
 pub struct Servico {
     comandos: mpsc::UnboundedSender<Comando>,
     retrato: Arc<Mutex<(u64, Retrato)>>,
+    chamada: Arc<Mutex<(u64, Chamada)>>,
 }
 
 impl Servico {
     pub fn start() -> Self {
         let (comandos, entrada) = mpsc::unbounded_channel::<Comando>();
         let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();
+        let chamada: Arc<Mutex<(u64, Chamada)>> = Arc::default();
         let compartilhado = retrato.clone();
+        let chamada_partilha = chamada.clone();
         let _ = std::thread::Builder::new().name("vitrine-discord".into()).spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-            rt.block_on(laco(entrada, compartilhado));
+            rt.block_on(laco(entrada, compartilhado, chamada_partilha));
         });
-        Self { comandos, retrato }
+        Self { comandos, retrato, chamada }
+    }
+
+    /// A chamada do Discord, quando mudou (a tela usa a mesma da do WhatsApp).
+    pub fn poll_chamada(&self, visto: &mut u64) -> Option<Chamada> {
+        let r = self.chamada.lock().unwrap_or_else(|e| e.into_inner());
+        if r.0 == *visto {
+            return None;
+        }
+        *visto = r.0;
+        Some(r.1.clone())
     }
 
     pub fn send(&self, comando: Comando) {
@@ -170,6 +194,25 @@ enum Ev {
     Pronto(Value),
     Despacho(String, Value),
     Caiu(Option<u16>),
+    /// Da conexão de voz (pela geração dela).
+    Voz(u64, crate::discord_voz::Aviso),
+    /// Tira da tela a chamada encerrada, se nada mudou desde então.
+    LimparChamada(u64),
+}
+
+/// A chamada em que esta conta está (ou entrando).
+struct VozAtiva {
+    geracao: u64,
+    /// O servidor, num canal de voz; `None` numa DM.
+    guild: Option<String>,
+    canal: String,
+    /// Do VOICE_STATE_UPDATE desta conta.
+    sessao: String,
+    /// Do VOICE_SERVER_UPDATE: (token, servidor de voz).
+    servidor: Option<(String, String)>,
+    ordens: Option<mpsc::UnboundedSender<crate::discord_voz::Ordem>>,
+    /// Já tocou para os outros da DM.
+    tocou: bool,
 }
 
 struct Mundo {
@@ -190,6 +233,17 @@ struct Mundo {
     qr: Option<tokio::task::JoinHandle<()>>,
     fotos: std_mpsc::Sender<Vec<String>>,
     fotos_pedidas: HashSet<String>,
+    /// Para o gateway: o que esta conta manda (o Update Voice State).
+    saida_gw: Option<mpsc::UnboundedSender<String>>,
+    ev: mpsc::UnboundedSender<Ev>,
+    voz: Option<VozAtiva>,
+    geracao: u64,
+    /// Quem está em qual canal de voz (usuário → canal), para a lista.
+    na_voz: HashMap<String, String>,
+    chamada: Chamada,
+    chamada_partilha: Arc<Mutex<(u64, Chamada)>>,
+    /// O toque que está tocando (chegando ou chamando), pela fase.
+    toque: Option<(Fase, crate::whatsapp_audio::Tocando)>,
 }
 
 fn arquivo_token() -> std::path::PathBuf {
@@ -311,13 +365,26 @@ impl Mundo {
             });
             let categorias: HashMap<&str, (&str, i64)> =
                 g.canais.iter().filter(|c| c.tipo == 4).map(|c| (c.id.as_str(), (c.nome.as_str(), c.posicao))).collect();
-            let mut canais: Vec<&Canal> = g.canais.iter().filter(|c| matches!(c.tipo, 0 | 5) && pode_ver(&g, c, &self.eu_id)).collect();
+            // Texto (0), anúncios (5) e voz (2): A num canal de voz entra nele.
+            let mut canais: Vec<&Canal> = g.canais.iter().filter(|c| matches!(c.tipo, 0 | 2 | 5) && pode_ver(&g, c, &self.eu_id)).collect();
             canais.sort_by_key(|c| {
                 let cat = categorias.get(c.pai.as_str()).map(|x| x.1 + 1).unwrap_or(0);
                 (cat, c.posicao, snow(&Value::String(c.id.clone())))
             });
             for c in canais {
                 let cat = categorias.get(c.pai.as_str()).map(|x| x.0.to_string());
+                if c.tipo == 2 {
+                    let n = self.na_voz.values().filter(|v| **v == c.id).count();
+                    let quem = match n { 0 => "vazio".to_string(), 1 => "1 pessoa".to_string(), n => format!("{n} pessoas") };
+                    lista.push(Pessoa {
+                        xuid: format!("v:{}", c.id),
+                        gamertag: c.nome.clone(),
+                        presenca: format!("Canal de voz · {quem}"),
+                        online: n > 0,
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 let lida = self.lidas.get(&c.id).copied();
                 lista.push(Pessoa {
                     xuid: format!("c:{}", c.id),
@@ -395,6 +462,7 @@ impl Mundo {
                 });
             sv.meus_cargos = meus.map(|m| m["roles"].as_array().into_iter().flatten().map(s).collect());
             self.servidores.push(sv);
+            self.ler_vozes(&g["voice_states"]);
         }
         self.dms.clear();
         for c in d["private_channels"].as_array().into_iter().flatten() {
@@ -532,7 +600,13 @@ impl Mundo {
                 }
                 true
             }
+            "VOICE_STATE_UPDATE" if !d["guild_id"].is_null() => {
+                let (uid, cid) = (s(&d["user_id"]), s(&d["channel_id"]));
+                if cid.is_empty() { self.na_voz.remove(&uid); } else { self.na_voz.insert(uid, cid); }
+                self.aberto.is_some()
+            }
             "GUILD_CREATE" => {
+                self.ler_vozes(&d["voice_states"]);
                 let sv = servidor(d);
                 self.servidores.retain(|g| g.id != sv.id);
                 self.servidores.push(sv);
@@ -617,9 +691,16 @@ impl Mundo {
     }
 
     fn sair(&mut self) {
+        self.desligar_voz(true);
+        if self.chamada.fase != Fase::Nenhuma {
+            self.chamada = Chamada::default();
+            self.publicar_chamada();
+        }
         if let Some(g) = self.gateway.take() {
             g.abort();
         }
+        self.saida_gw = None;
+        self.na_voz.clear();
         self.token = None;
         let _ = std::fs::remove_file(arquivo_token());
         let fotos = self.r.fotos;
@@ -628,6 +709,345 @@ impl Mundo {
         self.dms.clear();
         self.aberto = None;
         self.conversa.clear();
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* As chamadas (voz)                                                         */
+/* ------------------------------------------------------------------------ */
+
+/* UMA CHAMADA NO DISCORD é "estar num canal de voz": numa DM, o próprio canal da
+ * conversa; num servidor, um canal de voz. Esta conta pede para entrar pelo
+ * gateway (opcode 4), o gateway responde com a sessão (VOICE_STATE_UPDATE) e o
+ * servidor de voz (VOICE_SERVER_UPDATE), e com os dois a `discord_voz` conecta.
+ * Quem entra primeiro numa DM cria a chamada (CALL_CREATE) e toca para os outros. */
+impl Mundo {
+    fn ligar_gateway(&mut self, espera: Duration) {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        self.saida_gw = Some(tx);
+        let token = self.token.clone().unwrap_or_default();
+        let props = self.props.clone();
+        let ev = self.ev.clone();
+        self.gateway = Some(tokio::spawn(async move {
+            if !espera.is_zero() {
+                tokio::time::sleep(espera).await;
+            }
+            gateway(token, props, ev, rx).await;
+        }));
+    }
+
+    fn publicar_chamada(&mut self) {
+        // O toque segue a fase: dois bipes chegando, o "tuu... tuu" chamando, nada depois.
+        use crate::whatsapp_audio::{tocar, Toque};
+        let fase = self.chamada.fase;
+        let quer = match fase {
+            Fase::Chegando => Some(Toque::Chegando),
+            Fase::Chamando => Some(Toque::Chamando),
+            _ => None,
+        };
+        if self.toque.as_ref().map(|t| t.0) != quer.map(|_| fase) {
+            self.toque = quer.filter(|_| !cfg!(test)).and_then(tocar).map(|t| (fase, t));
+        }
+        let mut p = self.chamada_partilha.lock().unwrap_or_else(|e| e.into_inner());
+        p.1 = self.chamada.clone();
+        p.0 += 1;
+        drop(p);
+        crate::wake::notify();
+    }
+
+    /// O Update Voice State: entra (`canal`), muda o mudo ou sai (`None`).
+    fn estado_de_voz(&self, guild: Option<String>, canal: Option<String>, mudo: bool, video: bool) {
+        if let Some(tx) = &self.saida_gw {
+            let _ = tx.send(
+                json!({"op": 4, "d": {
+                    "guild_id": guild, "channel_id": canal,
+                    "self_mute": mudo, "self_deaf": false, "self_video": video,
+                }})
+                .to_string(),
+            );
+        }
+    }
+
+    /// (nome, grupo, servidor, canal) de `dm:` ou `v:`.
+    fn alvo(&self, chave: &str) -> Option<(String, bool, Option<String>, String)> {
+        if let Some(id) = chave.strip_prefix("dm:") {
+            let dm = self.dms.iter().find(|d| d.id == id)?;
+            return Some((dm.nome.clone(), dm.grupo, None, dm.id.clone()));
+        }
+        let id = chave.strip_prefix("v:")?;
+        let g = self.servidores.iter().find(|g| g.canais.iter().any(|c| c.id == id))?;
+        let c = g.canais.iter().find(|c| c.id == id)?;
+        Some((format!("{} · {}", c.nome, g.nome), true, Some(g.id.clone()), c.id.clone()))
+    }
+
+    fn ligar(&mut self, chave: &str, atendendo: bool) {
+        if self.r.estado != Estado::Pronto || self.saida_gw.is_none() {
+            return;
+        }
+        let Some((nome, grupo, guild, canal)) = self.alvo(chave) else { return };
+        if self.voz.as_ref().is_some_and(|v| v.canal == canal) {
+            return;
+        }
+        // Já numa chamada: o pedido novo muda de canal sem sair antes.
+        self.desligar_voz(false);
+        self.geracao += 1;
+        let num_servidor = guild.is_some();
+        self.voz = Some(VozAtiva {
+            geracao: self.geracao,
+            guild: guild.clone(),
+            canal: canal.clone(),
+            sessao: String::new(),
+            servidor: None,
+            ordens: None,
+            tocou: atendendo || num_servidor,
+        });
+        self.estado_de_voz(guild, Some(canal), false, false);
+        self.chamada = Chamada {
+            fase: if atendendo || num_servidor { Fase::Conectando } else { Fase::Chamando },
+            chave: chave.to_string(),
+            com: nome,
+            grupo,
+            minha: !atendendo,
+            discord: true,
+            ..Default::default()
+        };
+        self.publicar_chamada();
+    }
+
+    /// Com a sessão e o servidor de voz em mãos, sobe a conexão de voz.
+    fn tentar_conectar(&mut self) {
+        let eu = self.eu_id.parse::<u64>().unwrap_or(0);
+        let mudo = self.chamada.mudo;
+        let ev = self.ev.clone();
+        let Some(v) = self.voz.as_mut() else { return };
+        if v.ordens.is_some() || v.sessao.is_empty() {
+            return;
+        }
+        let Some((token, endpoint)) = v.servidor.clone() else { return };
+        let destino = crate::discord_voz::Destino {
+            endpoint,
+            token,
+            sessao: v.sessao.clone(),
+            servidor: v.guild.clone().unwrap_or_else(|| v.canal.clone()),
+            canal: v.canal.clone(),
+            eu,
+        };
+        let (otx, orx) = mpsc::unbounded_channel();
+        let (atx, mut arx) = mpsc::unbounded_channel();
+        let g = v.geracao;
+        tokio::spawn(async move {
+            while let Some(a) = arx.recv().await {
+                if ev.send(Ev::Voz(g, a)).is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(crate::discord_voz::rodar(destino, orx, atx, mudo));
+        v.ordens = Some(otx);
+    }
+
+    /// Larga a conexão de voz atual, para trocar de servidor de voz ou de sessão.
+    fn trocar_conexao(&mut self) {
+        self.geracao += 1;
+        let g = self.geracao;
+        if let Some(v) = self.voz.as_mut() {
+            if let Some(o) = v.ordens.take() {
+                let _ = o.send(crate::discord_voz::Ordem::Sair);
+            }
+            v.geracao = g;
+        }
+    }
+
+    /// Larga a conexão de voz; `sair` também avisa o gateway (opcode 4 sem canal).
+    fn desligar_voz(&mut self, sair: bool) {
+        if let Some(v) = self.voz.take() {
+            if let Some(o) = &v.ordens {
+                let _ = o.send(crate::discord_voz::Ordem::Sair);
+            }
+            if sair {
+                self.estado_de_voz(v.guild, None, false, false);
+            }
+        }
+    }
+
+    /// A chamada acabou: o motivo fica uns segundos na pílula.
+    fn encerrar(&mut self, motivo: &str) {
+        self.geracao += 1;
+        self.chamada.fase = Fase::Encerrada;
+        self.chamada.aviso = motivo.to_string();
+        self.chamada.inicio = None;
+        self.publicar_chamada();
+        let (g, ev) = (self.geracao, self.ev.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let _ = ev.send(Ev::LimparChamada(g));
+        });
+    }
+
+    async fn tocar(&mut self, cid: &str) {
+        let _ = self.pedido(reqwest::Method::POST, &format!("/channels/{cid}/call/ring")).json(&json!({"recipients": null})).send().await;
+    }
+
+    /// Para de tocar para esta conta: recusa a chamada que chega.
+    async fn parar_de_tocar(&mut self, cid: &str) {
+        let _ = self.pedido(reqwest::Method::POST, &format!("/channels/{cid}/call/stop-ringing")).json(&json!({})).send().await;
+    }
+
+    fn nome(&self, uid: &str) -> String {
+        self.usuarios.get(uid).map(|u| u.nome.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Alguém".into())
+    }
+
+    fn ler_vozes(&mut self, estados: &Value) {
+        for e in estados.as_array().into_iter().flatten() {
+            let (uid, cid) = (s(&e["user_id"]), s(&e["channel_id"]));
+            if !uid.is_empty() && !cid.is_empty() {
+                self.na_voz.insert(uid, cid);
+            }
+        }
+    }
+
+    /// Os eventos do gateway que mexem na chamada.
+    async fn despacho_de_voz(&mut self, t: &str, d: &Value) {
+        match t {
+            "VOICE_STATE_UPDATE" => {
+                let (uid, cid) = (s(&d["user_id"]), s(&d["channel_id"]));
+                if uid != self.eu_id {
+                    return;
+                }
+                let Some(v) = self.voz.as_mut() else { return };
+                if cid == v.canal {
+                    let sessao = s(&d["session_id"]);
+                    let nova = sessao != v.sessao && v.ordens.is_some();
+                    v.sessao = sessao;
+                    if nova {
+                        // Sessão nova: a conexão velha não vale mais.
+                        self.trocar_conexao();
+                    }
+                    self.tentar_conectar();
+                } else if cid.is_empty() && !v.sessao.is_empty() {
+                    // Tirada da chamada (por outro aparelho, por alguém do servidor...).
+                    self.desligar_voz(false);
+                    self.encerrar("Chamada encerrada");
+                }
+            }
+            "VOICE_SERVER_UPDATE" => {
+                let id = if d["guild_id"].is_null() { s(&d["channel_id"]) } else { s(&d["guild_id"]) };
+                let token = s(&d["token"]);
+                let endpoint = s(&d["endpoint"]);
+                let Some(v) = self.voz.as_ref() else { return };
+                if v.guild.as_deref().unwrap_or(&v.canal) != id {
+                    return;
+                }
+                let rodando = v.ordens.is_some();
+                if rodando || endpoint.is_empty() {
+                    self.trocar_conexao();
+                }
+                if let Some(v) = self.voz.as_mut() {
+                    // Sem servidor: o de antes foi embora, espera o próximo.
+                    v.servidor = if endpoint.is_empty() { None } else { Some((token, endpoint)) };
+                }
+                self.tentar_conectar();
+            }
+            "CALL_CREATE" | "CALL_UPDATE" => {
+                let cid = s(&d["channel_id"]);
+                let tocando = d["ringing"].as_array().into_iter().flatten().any(|u| s(u) == self.eu_id);
+                let chave = format!("dm:{cid}");
+                let estou = self.voz.as_ref().is_some_and(|v| v.canal == cid);
+                if tocando && !estou && !self.chamada.ativa() {
+                    let (nome, grupo) = self.dms.iter().find(|x| x.id == cid).map(|x| (x.nome.clone(), x.grupo)).unwrap_or_else(|| ("Discord".into(), false));
+                    let quem: Vec<String> = d["voice_states"].as_array().into_iter().flatten().map(|e| self.nome(&s(&e["user_id"]))).collect();
+                    self.chamada = Chamada { fase: Fase::Chegando, chave, com: nome, grupo, participantes: quem, discord: true, ..Default::default() };
+                    self.publicar_chamada();
+                } else if !tocando && self.chamada.fase == Fase::Chegando && self.chamada.chave == chave {
+                    // Atendeu em outro aparelho, ou quem ligou desistiu.
+                    self.chamada = Chamada::default();
+                    self.publicar_chamada();
+                }
+            }
+            "CALL_DELETE" => {
+                let cid = s(&d["channel_id"]);
+                let chave = format!("dm:{cid}");
+                if self.chamada.fase == Fase::Chegando && self.chamada.chave == chave {
+                    self.chamada = Chamada::default();
+                    self.publicar_chamada();
+                } else if self.voz.as_ref().is_some_and(|v| v.canal == cid) {
+                    self.desligar_voz(true);
+                    self.encerrar("Chamada encerrada");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// O que a conexão de voz conta.
+    async fn aviso_de_voz(&mut self, g: u64, aviso: crate::discord_voz::Aviso) {
+        use crate::discord_voz::Aviso;
+        let Some(v) = self.voz.as_mut().filter(|v| v.geracao == g) else { return };
+        match aviso {
+            Aviso::Conectada => {
+                if !v.tocou {
+                    v.tocou = true;
+                    let cid = v.canal.clone();
+                    self.tocar(&cid).await;
+                }
+                if self.chamada.fase == Fase::Conectando {
+                    self.chamada.fase = Fase::EmCurso;
+                    self.chamada.inicio = Some(std::time::Instant::now());
+                }
+                self.publicar_chamada();
+            }
+            Aviso::Entrou(uid) => {
+                if uid.to_string() == self.eu_id {
+                    return;
+                }
+                let nome = self.nome(&uid.to_string());
+                if !self.chamada.participantes.contains(&nome) {
+                    self.chamada.participantes.push(nome);
+                }
+                if matches!(self.chamada.fase, Fase::Chamando | Fase::Conectando) {
+                    self.chamada.fase = Fase::EmCurso;
+                    self.chamada.inicio = Some(std::time::Instant::now());
+                }
+                self.publicar_chamada();
+            }
+            Aviso::Saiu(uid) => {
+                let nome = self.nome(&uid.to_string());
+                self.chamada.participantes.retain(|p| *p != nome);
+                // Numa DM a dois, quando o outro desliga a chamada acaba aqui também.
+                if !self.chamada.grupo && self.chamada.participantes.is_empty() {
+                    self.desligar_voz(true);
+                    self.encerrar(&format!("{nome} desligou"));
+                    return;
+                }
+                self.publicar_chamada();
+            }
+            Aviso::Falando { .. } => {}
+            Aviso::Video(ha) => {
+                self.chamada.tela = ha;
+                self.publicar_chamada();
+            }
+            Aviso::Camera(r) => {
+                match r {
+                    Ok(ligada) => {
+                        self.chamada.camera = ligada;
+                        self.chamada.aviso.clear();
+                    }
+                    Err(e) => {
+                        self.chamada.camera = false;
+                        self.chamada.aviso = e;
+                    }
+                }
+                // O Discord mostra o ícone de câmera de quem está com ela ligada.
+                let (guild, canal) = (v.guild.clone(), v.canal.clone());
+                self.estado_de_voz(guild, Some(canal), self.chamada.mudo, self.chamada.camera);
+                self.publicar_chamada();
+            }
+            Aviso::Privacidade(codigo) => eprintln!("discord voz: código de privacidade {codigo}"),
+            Aviso::Fim(motivo) => {
+                self.desligar_voz(true);
+                self.encerrar(if motivo.is_empty() { "Chamada encerrada" } else { &motivo });
+            }
+        }
     }
 }
 
@@ -738,7 +1158,7 @@ fn linha_das_fotos(partilha: Arc<Mutex<(u64, Retrato)>>) -> std_mpsc::Sender<Vec
     tx
 }
 
-async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex<(u64, Retrato)>>) {
+async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex<(u64, Retrato)>>, chamada_partilha: Arc<Mutex<(u64, Chamada)>>) {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     let mut m = Mundo {
@@ -759,6 +1179,14 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
         gateway: None,
         qr: None,
         fotos_pedidas: HashSet::new(),
+        saida_gw: None,
+        ev: ev_tx.clone(),
+        voz: None,
+        geracao: 0,
+        na_voz: HashMap::new(),
+        chamada: Chamada::default(),
+        chamada_partilha,
+        toque: None,
     };
     let mut tentativas = 0u32;
     loop {
@@ -770,7 +1198,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         if m.token.is_some() && m.gateway.is_none() {
                             if m.props.is_null() { m.props = propriedades(&m.http).await; }
                             m.r.estado = Estado::Conectando;
-                            m.gateway = Some(tokio::spawn(gateway(m.token.clone().unwrap_or_default(), m.props.clone(), ev_tx.clone())));
+                            m.ligar_gateway(Duration::ZERO);
                             m.publicar();
                         } else if m.token.is_none() && m.r.estado == Estado::Desconectado {
                             m.publicar();
@@ -795,6 +1223,44 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                     }
                     Comando::Conversa(chave) => m.abrir_conversa(&chave).await,
                     Comando::Enviar { chave, texto } => m.enviar(&chave, &texto).await,
+                    Comando::Ligar(chave) => m.ligar(&chave, false),
+                    Comando::Atender => {
+                        if m.chamada.fase == Fase::Chegando {
+                            let chave = m.chamada.chave.clone();
+                            m.ligar(&chave, true);
+                        }
+                    }
+                    Comando::Recusar => {
+                        if m.chamada.fase == Fase::Chegando {
+                            let cid = m.chamada.chave.trim_start_matches("dm:").to_string();
+                            m.parar_de_tocar(&cid).await;
+                            m.chamada = Chamada::default();
+                            m.publicar_chamada();
+                        }
+                    }
+                    Comando::Desligar => {
+                        if m.voz.is_some() {
+                            let cancelada = m.chamada.fase == Fase::Chamando;
+                            m.desligar_voz(true);
+                            m.encerrar(if cancelada { "Chamada cancelada" } else { "Chamada encerrada" });
+                        }
+                    }
+                    Comando::Mudo => {
+                        if m.voz.is_some() {
+                            m.chamada.mudo = !m.chamada.mudo;
+                            let mudo = m.chamada.mudo;
+                            if let Some(v) = &m.voz {
+                                if let Some(o) = &v.ordens { let _ = o.send(crate::discord_voz::Ordem::Mudo(mudo)); }
+                                m.estado_de_voz(v.guild.clone(), Some(v.canal.clone()), mudo, m.chamada.camera);
+                            }
+                            m.publicar_chamada();
+                        }
+                    }
+                    Comando::Camera => {
+                        if let Some(o) = m.voz.as_ref().and_then(|v| v.ordens.clone()) {
+                            let _ = o.send(crate::discord_voz::Ordem::Camera(!m.chamada.camera));
+                        }
+                    }
                 }
             }
             ev = ev_rx.recv() => {
@@ -825,7 +1291,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.r.qr.clear();
                         m.r.estado = Estado::Conectando;
                         m.r.aviso.clear();
-                        m.gateway = Some(tokio::spawn(gateway(m.token.clone().unwrap_or_default(), m.props.clone(), ev_tx.clone())));
+                        m.ligar_gateway(Duration::ZERO);
                         m.publicar();
                     }
                     Ev::Pronto(d) => {
@@ -840,6 +1306,14 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         if m.despacho(&t, &d) {
                             m.montar_lista();
                             m.publicar();
+                        }
+                        m.despacho_de_voz(&t, &d).await;
+                    }
+                    Ev::Voz(g, aviso) => m.aviso_de_voz(g, aviso).await,
+                    Ev::LimparChamada(g) => {
+                        if g == m.geracao && m.chamada.fase == Fase::Encerrada {
+                            m.chamada = Chamada::default();
+                            m.publicar_chamada();
                         }
                     }
                     Ev::Caiu(codigo) => {
@@ -856,13 +1330,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.r.aviso = "Reconectando ao Discord...".into();
                         m.publicar();
                         let espera = Duration::from_secs((2u64 << tentativas.min(5)).min(60));
-                        let tx = ev_tx.clone();
-                        let token = m.token.clone().unwrap_or_default();
-                        let props = m.props.clone();
-                        m.gateway = Some(tokio::spawn(async move {
-                            tokio::time::sleep(espera).await;
-                            gateway(token, props, tx).await;
-                        }));
+                        m.ligar_gateway(espera);
                     }
                 }
             }
@@ -874,7 +1342,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
 /* O gateway                                                                 */
 /* ------------------------------------------------------------------------ */
 
-async fn gateway(token: Zeroizing<String>, props: Value, ev: mpsc::UnboundedSender<Ev>) {
+async fn gateway(token: Zeroizing<String>, props: Value, ev: mpsc::UnboundedSender<Ev>, mut saida: mpsc::UnboundedReceiver<String>) {
     let Ok(mut pedido) = "wss://gateway.discord.gg/?v=9&encoding=json".into_client_request() else { return };
     pedido.headers_mut().insert("User-Agent", UA.parse().unwrap());
     pedido.headers_mut().insert("Origin", "https://discord.com".parse().unwrap());
@@ -919,6 +1387,9 @@ async fn gateway(token: Zeroizing<String>, props: Value, ev: mpsc::UnboundedSend
                     }
                     _ => {}
                 }
+            }
+            Some(texto) = saida.recv() => {
+                if tx.send(Message::Text(texto)).await.is_err() { let _ = ev.send(Ev::Caiu(None)); return; }
             }
             _ = tokio::time::sleep_until(proxima) => {
                 if !ack { let _ = ev.send(Ev::Caiu(None)); return; }
@@ -1080,10 +1551,10 @@ mod tests {
         assert!(pode_ver(&Servidor::default(), &fechado, "eu"));
     }
 
-    #[test]
-    fn ready_nas_duas_formas_vira_a_mesma_lista() {
+    fn mundo_de_teste() -> (Mundo, mpsc::UnboundedReceiver<Ev>) {
         let (tx, _rx) = std_mpsc::channel();
-        let mut m = Mundo {
+        let (ev, ev_rx) = mpsc::unbounded_channel();
+        let m = Mundo {
             partilha: Arc::default(),
             r: Retrato::default(),
             token: None,
@@ -1101,7 +1572,21 @@ mod tests {
             qr: None,
             fotos: tx,
             fotos_pedidas: HashSet::new(),
+            saida_gw: None,
+            ev,
+            voz: None,
+            geracao: 0,
+            na_voz: HashMap::new(),
+            chamada: Chamada::default(),
+            chamada_partilha: Arc::default(),
+            toque: None,
         };
+        (m, ev_rx)
+    }
+
+    #[test]
+    fn ready_nas_duas_formas_vira_a_mesma_lista() {
+        let (mut m, _ev) = mundo_de_teste();
         let ready = json!({
             "user": {"id": "1", "username": "eu"},
             "users": [{"id": "2", "username": "ana", "global_name": "Ana"}],
@@ -1109,7 +1594,8 @@ mod tests {
                 "roles": [{"id": "9", "permissions": "1024"}],
                 "channels": [{"id": "10", "type": 4, "name": "Geral", "position": 0},
                              {"id": "11", "type": 0, "name": "chat", "position": 1, "parent_id": "10", "last_message_id": "50"},
-                             {"id": "12", "type": 2, "name": "voz", "position": 2}]}],
+                             {"id": "12", "type": 2, "name": "voz", "position": 2}],
+                "voice_states": [{"user_id": "2", "channel_id": "12"}]}],
             "merged_members": [[{"user_id": "1", "roles": []}]],
             "private_channels": [{"id": "20", "type": 1, "recipient_ids": ["2"], "last_message_id": "99"}],
             "read_state": {"entries": [{"id": "20", "last_message_id": "90"}, {"id": "11", "last_message_id": "50"}]}
@@ -1123,9 +1609,60 @@ mod tests {
         m.aberto = Some("9".into());
         m.montar_lista();
         let nomes: Vec<_> = m.r.lista.iter().map(|p| p.gamertag.as_str()).collect();
-        assert_eq!(nomes, ["Voltar às conversas", "# chat"]);
-        assert_eq!(m.r.lista[1].presenca, "Geral");
-        assert!(!m.r.lista[1].nao_lida);
+        // Sem categoria vem antes, como no Discord.
+        assert_eq!(nomes, ["Voltar às conversas", "voz", "# chat"]);
+        assert_eq!(m.r.lista[2].presenca, "Geral");
+        assert!(!m.r.lista[2].nao_lida);
+        assert_eq!(m.r.lista[1].xuid, "v:12");
+        assert_eq!(m.r.lista[1].presenca, "Canal de voz · 1 pessoa");
+    }
+
+    /// Ligar pede a voz ao gateway (opcode 4); a chamada que chega toca; desligar
+    /// sai do canal.
+    #[test]
+    fn chamada_pelo_gateway() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut m, _ev) = mundo_de_teste();
+            let (gw, mut gw_rx) = mpsc::unbounded_channel::<String>();
+            m.saida_gw = Some(gw);
+            m.ler_pronto(&json!({
+                "user": {"id": "1", "username": "eu"},
+                "users": [{"id": "2", "username": "ana", "global_name": "Ana"}],
+                "private_channels": [{"id": "20", "type": 1, "recipient_ids": ["2"]}],
+            }));
+            m.r.estado = Estado::Pronto;
+
+            m.ligar("dm:20", false);
+            let op: Value = serde_json::from_str(&gw_rx.try_recv().unwrap()).unwrap();
+            assert_eq!(op["op"], 4);
+            assert_eq!(op["d"]["channel_id"], "20");
+            assert!(op["d"]["guild_id"].is_null());
+            assert_eq!(m.chamada.fase, Fase::Chamando);
+            assert_eq!(m.chamada.com, "Ana");
+            assert!(m.chamada.discord);
+
+            // A sessão chega antes do servidor de voz: ainda não conecta.
+            m.despacho_de_voz("VOICE_STATE_UPDATE", &json!({"user_id": "1", "channel_id": "20", "session_id": "s1"})).await;
+            assert!(m.voz.as_ref().unwrap().ordens.is_none());
+            m.despacho_de_voz("VOICE_SERVER_UPDATE", &json!({"channel_id": "20", "guild_id": null, "token": "t", "endpoint": "127.0.0.1:9"})).await;
+            assert!(m.voz.as_ref().unwrap().ordens.is_some(), "com sessão e servidor, a voz sobe");
+
+            m.desligar_voz(true);
+            m.encerrar("Chamada encerrada");
+            let op: Value = serde_json::from_str(&gw_rx.try_recv().unwrap()).unwrap();
+            assert!(op["d"]["channel_id"].is_null());
+            assert_eq!(m.chamada.fase, Fase::Encerrada);
+
+            // Alguém liga: a chamada toca; atendida em outro aparelho, some.
+            m.chamada = Chamada::default();
+            m.despacho_de_voz("CALL_CREATE", &json!({"channel_id": "20", "ringing": ["1"], "voice_states": [{"user_id": "2"}]})).await;
+            assert_eq!(m.chamada.fase, Fase::Chegando);
+            assert_eq!(m.chamada.chave, "dm:20");
+            assert_eq!(m.chamada.participantes, ["Ana"]);
+            m.despacho_de_voz("CALL_UPDATE", &json!({"channel_id": "20", "ringing": []})).await;
+            assert_eq!(m.chamada.fase, Fase::Nenhuma);
+        });
     }
 
     /// Rede de verdade: chega até o QR e para. `VITRINE_DISCORD_REAL=1`.

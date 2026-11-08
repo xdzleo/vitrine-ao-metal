@@ -118,6 +118,12 @@ pub struct Chamada {
     /// Quem está na chamada em grupo, além desta conta.
     pub participantes: Vec<String>,
     pub aviso: String,
+    /// A chamada é do Discord (a tela e os botões são os mesmos).
+    pub discord: bool,
+    /// A câmera desta conta está ligada (Discord).
+    pub camera: bool,
+    /// Há vídeo para mostrar (de alguém ou da câmera daqui): a tela da chamada vira vídeo.
+    pub tela: bool,
 }
 
 impl Chamada {

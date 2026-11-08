@@ -5,7 +5,7 @@ use crate::{
     console_layout::text,
     glass,
     layout::{Fonts, QuadList, UiState},
-    library_screen::{footer, frame, top_bar, FOOT_GAP, FOOT_H},
+    library_screen::{footer, frame, FOOT_GAP, FOOT_H},
     motion::{self, mix_color},
     settings_screen::symbol,
     system_icons as icon,
@@ -182,7 +182,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let s = f.s;
     let accent = glass::tint(5);
     glass::backdrop_with_art(list, width, height, accent, 0.55, if ui.console_art { 0.16 } else { 0.0 });
-    top_bar(list, theme, atlas, fonts, ui, f);
+    /* SEM A BARRA DO ALTO (Downloads, Ajustes e a conta): aqui o espaço é das
+     * conversas. O título, as abas e os painéis sobem o que ela ocupava. */
+    let sobe = 88.0 * s;
 
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
@@ -196,7 +198,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     /* ---------------- título e abas ---------------- */
     let at = list.mark();
-    let ty = 136.0 * s;
+    let ty = 136.0 * s - sobe;
     // Discord e WhatsApp dividem o desenho: `d` é o retrato do que está aberto.
     let d = t.servico().unwrap_or(&t.discord);
     let no_discord = t.servico().is_some();
@@ -228,7 +230,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     };
     // As abas primeiro: a legenda para antes delas, em vez de passar por baixo.
     let tab_h = 64.0 * s;
-    let tab_y = 158.0 * s;
+    let tab_y = 158.0 * s - sobe;
     let larguras: [f32; ABAS.len()] = std::array::from_fn(|i| body.measure(ABAS[i]) + 64.0 * s);
     let total: f32 = larguras.iter().sum::<f32>() + 12.0 * s;
     let tx0 = f.x + f.w - total - 130.0 * s;
@@ -262,7 +264,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
     /* ---------------- a lista ---------------- */
-    let y0 = 270.0 * s;
+    let y0 = 270.0 * s - sobe;
     let foot_y = height - FOOT_GAP * s - FOOT_H * s;
     let lista_w = 700.0 * s;
     let row_h = 96.0 * s;
@@ -725,7 +727,17 @@ fn largura_do_prompt(list: &mut QuadList, font: &Font, ui: &UiState, texto: &str
     w
 }
 
-/// A chamada do WhatsApp e a mensagem nova, por cima de qualquer tela.
+/// A vídeo-chamada do Discord está na tela: na aba dele, com vídeo para mostrar.
+pub fn video_da_chamada(ui: &UiState) -> bool {
+    let c = &ui.social.chamada;
+    c.discord && c.tela && matches!(c.fase, crate::whatsapp::Fase::EmCurso | crate::whatsapp::Fase::Chamando | crate::whatsapp::Fase::Conectando)
+        && ui.screen == crate::layout::Screen::Social && ui.social.aba == ABA_DISCORD
+}
+
+/// O roxo do Discord, para a chamada dele.
+const DISCORD_COR: [f32; 4] = [0.345, 0.396, 0.949, 1.0];
+
+/// A chamada (do WhatsApp ou do Discord) e a mensagem nova, por cima de qualquer tela.
 ///
 /// CHEGANDO, a chamada toma a tela: véu, cartão no meio, A atende e B recusa
 /// (o laço desvia os botões enquanto toca). DEPOIS, vira uma pílula no alto, que
@@ -735,13 +747,19 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
     use crate::whatsapp::Fase;
     let s = frame(width, height).s;
     let c = &ui.social.chamada;
-    let verde = theme.green;
+    let mut verde = theme.green;
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
     let icons = atlas.font(fonts.system_icons);
-    let no_zap = ui.screen == crate::layout::Screen::Social && ui.social.aba == ABA_WHATSAPP;
+    // A aba da chamada: a do WhatsApp ou a do Discord, conforme de quem ela é.
+    let aba_da_chamada = if c.discord { ABA_DISCORD } else { ABA_WHATSAPP };
+    let no_zap = ui.screen == crate::layout::Screen::Social && ui.social.aba == aba_da_chamada;
+    let servico = if c.discord { "DISCORD" } else { "WHATSAPP" };
+    if c.discord {
+        verde = DISCORD_COR;
+    }
     // A pílula e o cartão moram embaixo, logo acima do rodapé: o alto é da barra e das abas.
     let pe = height - FOOT_GAP * s - FOOT_H * s - 20.0 * s;
     let mut base_banner = pe;
@@ -764,7 +782,8 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             glass::orb(list, ox, oy, d, verde, s);
             symbol(list, icons, icon::PHONE, ox + d * 0.27, oy + d * 0.27, d * 0.46, glass::TEXT);
             let centro = |f: &Font, t: &str| x + (w - f.measure(t)) * 0.5;
-            let rotulo = if c.grupo { "CHAMADA DE VOZ EM GRUPO · WHATSAPP" } else { "CHAMADA DE VOZ · WHATSAPP" };
+            let rotulo = if c.grupo { format!("CHAMADA DE VOZ EM GRUPO · {servico}") } else { format!("CHAMADA DE VOZ · {servico}") };
+            let rotulo = rotulo.as_str();
             let mut ty = oy + d + 40.0 * s;
             list.text(micro_bold, centro(micro_bold, rotulo), ty, rotulo, mix_color(verde, glass::WHITE, 0.4));
             ty += micro_bold.line_height + 8.0 * s;
@@ -804,10 +823,24 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             };
             let dica = match c.fase {
                 Fase::Encerrada => "",
+                _ if !no_zap && c.discord => "Amigos › Discord para desligar",
                 _ if !no_zap => "Amigos › WhatsApp para desligar",
+                _ if c.discord && c.mudo && c.camera => "[Y] Desligar   [X] Ativar microfone   [MENU] Desligar câmera",
+                _ if c.discord && c.mudo => "[Y] Desligar   [X] Ativar microfone   [MENU] Câmera",
+                _ if c.discord && c.camera => "[Y] Desligar   [X] Silenciar   [MENU] Desligar câmera",
+                _ if c.discord => "[Y] Desligar   [X] Silenciar   [MENU] Câmera",
                 _ if c.mudo => "[Y] Desligar   [X] Ativar microfone",
                 _ => "[Y] Desligar   [X] Silenciar",
             };
+            // O aviso da câmera (sem câmera, câmera ocupada...) vai junto do tempo.
+            let texto = if c.fase != Fase::Encerrada && !c.aviso.is_empty() { format!("{texto} · {}", c.aviso) } else { texto };
+            // O vídeo, por cima da aba do Discord: os outros em grade e esta câmera no canto.
+            if video_da_chamada(ui) {
+                let (vw, vh) = (1120.0 * s, 630.0 * s);
+                let (vx, vy) = ((width - vw) * 0.5, (pe - 68.0 * s - 24.0 * s - vh).max(80.0 * s));
+                list.rect(vx - 6.0 * s, vy - 6.0 * s, vw + 12.0 * s, vh + 12.0 * s, alpha(glass::INK, 0.9), 30.0 * s);
+                list.media(vx, vy, vw, vh, 1.0, 0.5, 24.0 * s);
+            }
             let h = 68.0 * s;
             let dot = 40.0 * s;
             let tw = body.measure(&texto).min(560.0 * s);
