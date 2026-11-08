@@ -388,6 +388,29 @@ pub fn clipboard_url() -> Option<String> {
     (texto.starts_with("http://") || texto.starts_with("https://")).then_some(texto)
 }
 
+/// Põe texto na área de transferência. `false` se o Windows recusar.
+pub fn set_clipboard_text(text: &str) -> bool {
+    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() { return false; }
+        let ok = (|| {
+            EmptyClipboard().ok()?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).ok()?;
+            let pointer = GlobalLock(memory) as *mut u16;
+            if pointer.is_null() { return None; }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer, wide.len());
+            let _ = GlobalUnlock(memory);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(memory.0)).ok()
+        })().is_some();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 /// O texto da área de transferência, seja ele o que for.
 ///
 /// POR QUE GENERALIZADA: o token do Real-Debrid também é colado daqui, e ele
@@ -1263,7 +1286,21 @@ fn publish_cached(
     /* UM CARTÃO POR JOGO, com as opções de todas as fontes dentro — o mesmo
      * jogo aparece em várias fontes e às vezes várias vezes na mesma. A arte
      * vem do catálogo da Steam, casada pelo nome; sem casamento, degradê. */
-    let titles = group_by_game(&sources, steam);
+    let mut titles = group_by_game(&sources, steam);
+    // Quem a Steam não casou tenta a caixa do LaunchBox (ver launchbox.rs).
+    if titles.iter().any(|t| t.cover_url.is_empty()) {
+        if let Some(caixas) = crate::launchbox::Index::load(catalogue.root()) {
+            for t in titles.iter_mut().filter(|t| t.cover_url.is_empty()) {
+                if let Some(url) = t.options.first().and_then(|o| caixas.cover(&o.title)).or_else(|| caixas.cover(&t.title)) {
+                    t.cover_url = url;
+                }
+            }
+        }
+    }
+    /* SWITCH 2: o nome sozinho casa com o jogo antigo de mesmo nome (o Ocarina
+     * vinha com a arte do N64). A ordem: a caixa de Switch 2 do LaunchBox (em pé,
+     * como o cartão), a imagem da Nintendo (quadrada) e só então o que o nome casou. */
+    aplicar_capas_switch_2(&mut titles, catalogue.root());
 
     let total = titles.len();
     shared.publish(move |s| {
@@ -1523,17 +1560,96 @@ pub(crate) async fn buscar_na_loja(titulo: &str) -> Option<(u32, String)> {
 }
 
 /// As capas, e depois a busca dos que ficaram sem casar, até não achar mais nada.
+/// A capa certa dos jogos de Switch 2 (ver a ordem em `publish_cached`).
+fn aplicar_capas_switch_2(titles: &mut [Entry], raiz: &std::path::Path) {
+    if !titles.iter().any(e_switch_2) {
+        return;
+    }
+    let caixas_ns2 = crate::launchbox::Switch2::load(raiz);
+    let nintendo = capas_switch_2(raiz);
+    for t in titles.iter_mut().filter(|t| e_switch_2(t)) {
+        let caixa = t.options.first().and_then(|o| caixas_ns2.cover(&o.title)).or_else(|| caixas_ns2.cover(&t.title));
+        if let Some(url) = caixa.or_else(|| nintendo.get(&t.title).filter(|u| !u.is_empty()).cloned()) {
+            t.cover_url = url;
+        }
+    }
+}
+
+/// Jogo de Switch 2 numa fonte: o pacote vem marcado `[NUP]`, o formato do console.
+fn e_switch_2(t: &Entry) -> bool {
+    t.options.iter().any(|o| o.title.to_ascii_uppercase().contains("[NUP]"))
+}
+
+/// Nome do jogo -> capa do Switch 2 na Nintendo ("" = a Nintendo não tem).
+fn capas_switch_2(raiz: &std::path::Path) -> std::collections::HashMap<String, String> {
+    std::fs::read(raiz.join("capas-switch2.json")).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Pergunta à Nintendo a capa dos jogos de Switch 2 que ainda não têm resposta.
+/// Quem a Nintendo não tem é perguntado de novo depois de um dia.
+async fn buscar_capas_switch_2(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue) -> bool {
+    let arquivo = catalogue.root().join("capas-switch2.json");
+    let velho = arquivo.metadata().and_then(|m| m.modified()).ok()
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .is_some_and(|d| d > std::time::Duration::from_secs(24 * 60 * 60));
+    let mut mapa = capas_switch_2(catalogue.root());
+    let faltam: Vec<String> = {
+        let snapshot = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.titles.iter().filter(|t| e_switch_2(t))
+            .filter(|t| match mapa.get(&t.title) { None => true, Some(u) => u.is_empty() && velho })
+            .map(|t| t.title.clone()).collect()
+    };
+    if faltam.is_empty() {
+        return false;
+    }
+    let mut mudou = false;
+    for titulo in faltam.into_iter().take(200) {
+        match crate::classic_art::capa_switch_2_por_nome(&titulo).await {
+            Ok(url) => {
+                mudou |= url.is_some();
+                mapa.insert(titulo, url.unwrap_or_default());
+            }
+            Err(()) => break,
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec(&mapa) {
+        let _ = crate::update_store::atomic(&arquivo, &bytes);
+    }
+    mudou
+}
+
 async fn capas_e_busca(
     shared: &std::sync::Arc<Shared>,
     catalogue: &Catalogue,
     steam: &mut Option<crate::steam::Index>,
 ) {
+    if buscar_capas_switch_2(shared, catalogue).await {
+        publish_cached(shared, catalogue, steam.as_ref());
+    }
     loop {
         fetch_catalogue_covers(shared, catalogue).await;
         if procurar_na_loja(shared, catalogue, steam).await == 0 {
-            return;
+            break;
         }
         publish_cached(shared, catalogue, steam.as_ref());
+    }
+    /* A Steam não tem mais nada: o LaunchBox, uma vez (e a cada 30 dias), só se
+     * ainda houver cartão sem capa. */
+    let faltam = {
+        let snapshot = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.titles.iter().any(|t| t.cover_url.is_empty())
+    };
+    if faltam && crate::launchbox::stale(catalogue.root()) {
+        shared.publish(|s| s.working = true);
+        let aviso = shared.clone();
+        let pronto = crate::launchbox::refresh(catalogue.root(), move |m| aviso.publish(move |s| s.status = m)).await;
+        shared.publish(|s| { s.working = false; s.status.clear(); });
+        if pronto {
+            publish_cached(shared, catalogue, steam.as_ref());
+            fetch_catalogue_covers(shared, catalogue).await;
+        }
     }
 }
 
@@ -1967,6 +2083,16 @@ fn real_catalogue_groups_by_game() {
     for g in games.iter().filter(|g| g.cover_url.is_empty()).take(8) {
         println!("  sem casamento: {}", g.options[0].title);
     }
+}
+
+/// O catálogo agrupado de uma pasta da Vitrine, como a tela o monta. Só testes.
+#[cfg(test)]
+pub fn auditoria_titulos(perfil: &std::path::Path) -> Vec<Entry> {
+    let mut index = crate::steam::Index::parse(&std::fs::read(crate::steam::Index::cache_path(perfil)).unwrap()).unwrap();
+    aprender_buscas(&mut index, perfil);
+    let sources: Vec<Source> = std::fs::read_dir(perfil.join("fontes")).unwrap().flatten()
+        .filter_map(|e| Source::parse(&std::fs::read(e.path()).ok()?).ok()).collect();
+    group_by_game(&sources, Some(&index))
 }
 
 /// A AUDITORIA DAS CAPAS: `VITRINE_PERFIL` é uma pasta da Vitrine (`fontes`, `capas`,
@@ -2684,6 +2810,47 @@ mod testes_nome_xbox {
             let xbox = rt.block_on(crate::xbox::resolve_title(nome));
             eprintln!("{nome}: steam {steam:?} xbox {xbox:?}");
             assert!(steam.is_some(), "{nome} sem appid");
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes_capas_switch_2 {
+    use super::*;
+
+    /// As capas dos jogos de Switch 2 das fontes em cache. `-- --ignored capas_switch_2_nas_fontes`.
+    #[test]
+    #[ignore]
+    fn capas_switch_2_nas_fontes() {
+        let cat = Catalogue::open();
+        let fontes = cat.all_cached();
+        let raiz = std::env::temp_dir().join("vitrine-capas-ns2");
+        std::fs::create_dir_all(&raiz).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        if crate::launchbox::stale(&raiz) {
+            assert!(rt.block_on(crate::launchbox::refresh(&raiz, |m| println!("{m}"))), "launchbox");
+        }
+        let mut titles = group_by_game(&fontes, None);
+        if let Some(caixas) = crate::launchbox::Index::load(&raiz) {
+            for t in titles.iter_mut().filter(|t| t.cover_url.is_empty()) {
+                if let Some(u) = t.options.first().and_then(|o| caixas.cover(&o.title)).or_else(|| caixas.cover(&t.title)) { t.cover_url = u; }
+            }
+        }
+        // O pedido à Nintendo, como o trabalhador faz.
+        let mut mapa = capas_switch_2(&raiz);
+        for t in titles.iter().filter(|t| e_switch_2(t)) {
+            if !mapa.contains_key(&t.title) {
+                let u = rt.block_on(crate::classic_art::capa_switch_2_por_nome(&t.title)).unwrap_or(None);
+                mapa.insert(t.title.clone(), u.unwrap_or_default());
+            }
+        }
+        std::fs::write(raiz.join("capas-switch2.json"), serde_json::to_vec(&mapa).unwrap()).unwrap();
+        let ns2 = crate::launchbox::Switch2::load(&raiz);
+        aplicar_capas_switch_2(&mut titles, &raiz);
+        for t in titles.iter().filter(|t| e_switch_2(t)) {
+            let origem = if t.options.first().and_then(|o| ns2.cover(&o.title)).or_else(|| ns2.cover(&t.title)).is_some() { "caixa NS2 LaunchBox" }
+                else if t.cover_url.contains("nintendo.com") { "Nintendo" } else if t.cover_url.is_empty() { "SEM CAPA" } else { "LaunchBox por nome" };
+            println!("{} | {} | {}", t.title, origem, t.cover_url);
         }
     }
 }

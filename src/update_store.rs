@@ -256,6 +256,7 @@ pub fn file_name(s: &str) -> bool {
     matches!(
         s,
         "vitrine.exe"
+            | "vitrine_cli.exe"
             | "steam_achievements.exe"
             | "ui_bridge.exe"
             | "torrent_host.exe"

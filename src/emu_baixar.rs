@@ -5,7 +5,8 @@
 //! - PCSX2: `PCSX2/pcsx2`, a última estável, o `.7z` Qt de Windows;
 //! - RPCS3: `RPCS3/rpcs3-binaries-win`, a última, o `.7z`;
 //! - Xenia Canary: `xenia-canary/xenia-canary-releases`, a última, o `.zip`;
-//! - Ryujinx: o mesmo endereço que o atualizador do próprio Ryujinx consulta.
+//! - Ryujinx: o mesmo endereço que o atualizador do próprio Ryujinx consulta;
+//! - Lichii (Switch 2): `zortos293/Lichii`, a última, o `lichii-windows-x86_64.zip`.
 //!
 //! O QUE A VITRINE NÃO BAIXA: BIOS do PlayStation e chaves/firmware do Switch.
 //! São da Sony e da Nintendo e precisam vir do console de quem joga; a tela diz
@@ -57,6 +58,7 @@ fn pacote(system: System) -> Result<(String, String), String> {
         System::Ps2 => "PCSX2/pcsx2",
         System::Ps3 => "RPCS3/rpcs3-binaries-win",
         System::Xbox360 => "xenia-canary/xenia-canary-releases",
+        System::Switch2 => "zortos293/Lichii",
         _ => return Err("este console é do RetroArch".into()),
     };
     let json: serde_json::Value =
@@ -69,6 +71,7 @@ fn pacote(system: System) -> Result<(String, String), String> {
             System::Ps2 => n.ends_with("-windows-x64-qt.7z"),
             System::Ps3 => n.ends_with(".7z") && n.contains("win64"),
             System::Xbox360 => n.starts_with("xenia_canary_windows") && n.ends_with(".zip"),
+            System::Switch2 => n == "lichii-windows-x86_64.zip",
             _ => false,
         }
     };
@@ -132,6 +135,7 @@ pub fn pasta_bios(system: System, exe: &Path) -> Option<PathBuf> {
     match system {
         System::Ps1 | System::Ps2 => Some(dir.join("bios")),
         System::Switch => Some(dir.join("portable").join("system")),
+        System::Switch2 => Some(dir.join("user").join("keys")),
         _ => None,
     }
 }
@@ -140,7 +144,7 @@ pub fn pasta_bios(system: System, exe: &Path) -> Option<PathBuf> {
 pub fn bios_pronta(system: System, exe: &Path) -> Option<bool> {
     let pasta = pasta_bios(system, exe)?;
     Some(match system {
-        System::Switch => pasta.join("prod.keys").is_file(),
+        System::Switch | System::Switch2 => pasta.join("prod.keys").is_file(),
         _ => std::fs::read_dir(&pasta).is_ok_and(|mut e| e.any(|f| f.is_ok_and(|f| f.path().is_file()))),
     })
 }
@@ -151,6 +155,10 @@ pub fn frase_bios(system: System, exe: &Path) -> String {
         (_, Some(true)) => String::new(),
         (System::Switch, _) => format!(
             "Falta o prod.keys (e o firmware) do seu Switch em {}.",
+            pasta.display()
+        ),
+        (System::Switch2, _) => format!(
+            "Falta o prod.keys do seu Switch 2 em {} (o firmware entra pelo Lichii, em Tools). Os jogos ficam numa pasta chamada \"Switch 2\".",
             pasta.display()
         ),
         _ => format!("Falta a BIOS do seu {}: coloque o arquivo em {}.", system.label(), pasta.display()),
@@ -191,6 +199,10 @@ pub fn instalar(system: System, aviso: &dyn Fn(String)) -> Result<PathBuf, Strin
         }
         System::Switch => {
             let _ = std::fs::create_dir_all(dir.join("portable").join("system"));
+        }
+        // Lichii: a pasta `user` ao lado do executável deixa tudo portátil.
+        System::Switch2 => {
+            let _ = std::fs::create_dir_all(dir.join("user").join("keys"));
         }
         _ => {}
     }
@@ -267,6 +279,27 @@ fn firmware_ps3(exe: &Path, aviso: &dyn Fn(String)) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Baixa o Lichii de verdade (release oficial) numa pasta temporária e confere o
+    /// executável e o modo portátil. `-- --ignored lichii_de_verdade`.
+    #[test]
+    #[ignore]
+    fn lichii_de_verdade() {
+        let (url, arquivo) = pacote(System::Switch2).expect("pacote");
+        println!("{url}");
+        assert!(url.ends_with("/lichii-windows-x86_64.zip"));
+        let raiz = std::env::temp_dir().join(format!("vitrine-lichii-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        std::fs::create_dir_all(&raiz).unwrap();
+        let zip = raiz.join(&arquivo);
+        crate::download::baixar_uma_vez(&url, &zip, 0).unwrap();
+        let fim = crate::hatch::extrair(&zip, &raiz, &Arc::new(crate::hatch::Progresso::default()));
+        assert!(fim == crate::hatch::Fim::Ok);
+        let exe = achar_executavel(&raiz, System::Switch2).expect("lichii.exe");
+        println!("{}", exe.display());
+        assert!(exe.file_name().unwrap().eq_ignore_ascii_case("lichii.exe"));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
 
     /// Rede de verdade: `VITRINE_RETRO_REAL=1 LOCALAPPDATA=<pasta fora da Temp>`.
     #[test]

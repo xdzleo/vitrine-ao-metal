@@ -58,7 +58,7 @@ def main():
     payload = {}
     def add(source, name):
         payload[name] = Path(source).read_bytes()
-    for name in ['vitrine.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'torrent_host.exe', 'vitrine_sensor.exe', 'vitrine_toast.exe', 'dstorage.dll', 'dstoragecore.dll']:
+    for name in ['vitrine.exe', 'vitrine_cli.exe', 'vitrine_shell.exe', 'steam_achievements.exe', 'ui_bridge.exe', 'torrent_host.exe', 'vitrine_sensor.exe', 'vitrine_toast.exe', 'dstorage.dll', 'dstoragecore.dll']:
         add(RELEASE/name, name)
         if not payload[name].startswith(b'MZ'): raise SystemExit(f'Invalid PE: {name}')
     # Compatibilidade sem foco: cada arquitetura leva somente a DLL e seu auxiliar.

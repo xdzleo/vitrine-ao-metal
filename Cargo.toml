@@ -11,7 +11,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 name = "vitrine"
 version = "1.12.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.95"
 publish = false
 description = "Biblioteca de jogos nativa: Win32 + DirectX 12, com conta e conquistas do Xbox"
 
@@ -20,6 +20,12 @@ base64 = "0.22"
 windows-core = "0.58"
 zeroize = "1"
 sha2 = "0.10"
+# Protocolo Parsec, captura/encode e cliente do lowlat. Uma revisão para todas
+# as partes: a API Rust interna ainda acompanha a pré-release do projeto.
+lowlat-host = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414a0cbb1c696a07479ef6421ffb7f" }
+lowlat-client = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414a0cbb1c696a07479ef6421ffb7f" }
+lowlat-kessel = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414a0cbb1c696a07479ef6421ffb7f" }
+lowlat-audio = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414a0cbb1c696a07479ef6421ffb7f" }
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 # A camada Xbox inteira: login por varredura de memoria, perfil, lista de
 # titulos, conquistas e tempo jogado. Biblioteca, nao servico: sem HTTP no meio.
@@ -85,6 +91,7 @@ features = [
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Direct3D_Fxc",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",

@@ -77,6 +77,24 @@ As duas DLLs do DirectStorage precisam ficar ao lado do executável — o build 
 copia sozinho. Sem elas o programa abre igual e a leitura das capas fica quase
 três vezes mais lenta.
 
+### Terminal
+
+Com a Vitrine aberta, `vitrine_cli.exe` envia downloads para a mesma fila e
+consulta o progresso em JSON:
+
+```powershell
+.\vitrine_cli.exe download 'https://servidor/jogo.zip' --title 'Meu jogo'
+.\vitrine_cli.exe download --source 'https://servidor/fonte.json' --match 'Título e versão'
+.\vitrine_cli.exe queue
+```
+
+`--match` precisa encontrar exatamente uma entrada utilizável da fonte; em caso
+de ambiguidade, o comando mostra os títulos encontrados. Magnets também são
+aceitos. Repetir um endereço usa a identidade da tarefa existente. A confirmação
+inclui o ID e a pasta, depois de a Vitrine gravar a tarefa no disco. Se estiver
+fechada ou numa versão anterior sem CLI, o pedido fica salvo e o comando informa
+a falta de confirmação. Ele será processado ao abrir a versão atualizada.
+
 Para instalar, execute **`Vitrine-1.9.8-Setup.exe`**. Ele instala em
 `C:\Program Files\Vitrine`, cria os atalhos e registra a Vitrine e o
 desinstalador no Windows. Inclui as DLLs, o auxiliar Steam, as artes e o

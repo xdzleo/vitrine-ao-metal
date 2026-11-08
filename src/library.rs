@@ -24,6 +24,8 @@ pub enum Source {
     /// Titulo de uma fonte de catalogo: ainda nao esta instalado, esta
     /// disponivel para baixar.
     Catalogue,
+    /// Port por recompilação (aba Recomp), já construído a partir da cópia da pessoa.
+    Recomp,
 }
 
 impl Source {
@@ -33,6 +35,7 @@ impl Source {
             Source::Steam => "Steam",
             Source::Local => "Local",
             Source::Classics => "Clássicos",
+            Source::Recomp => "Recomp",
             Source::Catalogue => "Catálogo",
         }
     }
@@ -251,6 +254,7 @@ impl Library {
                 !alvo.is_empty() && !instalador
             }
             Source::Classics => !alvo.is_empty(),
+            Source::Recomp => !alvo.is_empty(),
         }
     }
 

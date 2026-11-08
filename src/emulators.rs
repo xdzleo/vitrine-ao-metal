@@ -17,6 +17,8 @@ pub enum System {
     Ps3,
     Xbox360,
     Switch,
+    /// Pelo Lichii. Jogos numa pasta com "Switch 2" no caminho (ver `pasta_switch2`).
+    Switch2,
     // Pelo RetroArch (ver `retro.rs`).
     Atari2600,
     Atari7800,
@@ -51,9 +53,10 @@ pub enum System {
 }
 impl System {
     /// Os de emulador próprio. Os outros são do RetroArch.
-    pub const STANDALONE: [Self; 5] = [Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch];
-    pub const ALL: [Self; 35] = [
-        Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch,
+    pub const STANDALONE: [Self; 6] = [Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch, Self::Switch2];
+    /// O Switch 2 vem antes do Switch: a pasta dele decide antes da extensão comum.
+    pub const ALL: [Self; 36] = [
+        Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch2, Self::Switch,
         Self::Atari2600, Self::Atari7800, Self::Lynx, Self::Jaguar, Self::Coleco, Self::Intellivision,
         Self::Nes, Self::Fds, Self::Snes, Self::N64, Self::VirtualBoy,
         Self::GameBoy, Self::GameBoyColor, Self::GameBoyAdvance, Self::Nds,
@@ -72,6 +75,7 @@ impl System {
             Self::Ps3 => "PlayStation 3",
             Self::Xbox360 => "Xbox 360",
             Self::Switch => "Nintendo Switch",
+            Self::Switch2 => "Nintendo Switch 2",
             Self::Atari2600 => "Atari 2600",
             Self::Atari7800 => "Atari 7800",
             Self::Lynx => "Atari Lynx",
@@ -111,6 +115,7 @@ impl System {
             Self::Ps3 => "RPCS3",
             Self::Xbox360 => "Xenia",
             Self::Switch => "Ryujinx",
+            Self::Switch2 => "Lichii",
             _ => "RetroArch",
         }
     }
@@ -197,6 +202,8 @@ pub fn profile(path: &Path) -> Option<System> {
         System::Xbox360
     } else if stem == "ryujinx" || stem.starts_with("ryujinx-") {
         System::Switch
+    } else if stem == "lichii" || stem.starts_with("lichii-") {
+        System::Switch2
     } else {
         return None;
     };
@@ -249,6 +256,8 @@ pub fn arguments(system: System, executable: &Path, rom: &Path) -> Vec<std::ffi:
         System::Ps3 => vec!["--no-gui".into()],
         System::Xbox360 => vec!["--fullscreen=true".into()],
         System::Switch => vec!["--fullscreen".into()],
+        // Lichii (família do yuzu): `-f` tela cheia, `-g` o jogo.
+        System::Switch2 => vec!["-f".into(), "-g".into()],
         _ => Vec::new(),
     };
     args.push(rom.as_os_str().to_owned());
@@ -305,7 +314,7 @@ fn start_with(uri: &str, config: &Config) -> Result<windows::Win32::Foundation::
                 "Executável do emulador indisponível. Confira as configurações de Emuladores.".into(),
             );
         }
-        (setup.executable.clone(), setup.roots.clone())
+        (setup.executable.clone(), raizes(setup))
     };
     let rom = std::fs::canonicalize(&game.rom)
         .map_err(|_| "O arquivo do jogo não está mais instalado")?;
@@ -326,6 +335,52 @@ fn start_with(uri: &str, config: &Config) -> Result<windows::Win32::Foundation::
         .map_err(|e| format!("Não foi possível iniciar o emulador: {e}"))?;
     Ok(windows::Win32::Foundation::HANDLE(child.into_raw_handle()))
 }
+/// O jogo está numa pasta de Switch 2: "Switch 2", "Switch2", "Switch_2", "NS2" ou
+/// "Nintendo Switch 2" em algum nível do caminho. Os dois consoles usam `.nsp`/`.xci`,
+/// e o ID do título no nome não separa os dois com certeza: a pasta separa.
+pub fn pasta_switch2(path: &Path) -> bool {
+    path.ancestors().skip(1).take(6).any(|d| {
+        let nome: String = d.file_name().unwrap_or_default().to_string_lossy().to_lowercase()
+            .chars().filter(|c| c.is_alphanumeric()).collect();
+        nome == "switch2" || nome == "ns2" || nome == "nintendoswitch2" || nome.ends_with("switch2")
+    })
+}
+
+/// As pastas de jogos que o próprio Lichii tem cadastradas (`user/config/qt-config.ini`,
+/// `Paths\gamedirs\N\path=`). As internas dele (SDMC, NAND) ficam de fora.
+pub fn pastas_do_lichii(exe: &Path) -> Vec<PathBuf> {
+    let Some(dir) = exe.parent() else { return Vec::new() };
+    let ini = dir.join("user").join("config").join("qt-config.ini");
+    let Ok(texto) = crate::update_store::read_bounded(&ini, 4 * 1024 * 1024) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for linha in String::from_utf8_lossy(&texto).lines() {
+        let Some((chave, valor)) = linha.split_once('=') else { continue };
+        let chave = chave.trim();
+        if !(chave.starts_with("Paths\\gamedirs\\") && chave.ends_with("\\path")) {
+            continue;
+        }
+        let p = PathBuf::from(valor.trim().replace('/', "\\"));
+        if p.is_absolute() && p.is_dir() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// As pastas onde procurar os jogos deste emulador: as cadastradas na Vitrine e, no
+/// Lichii, as dele também.
+fn raizes(setup: &Setup) -> Vec<PathBuf> {
+    let mut out = setup.roots.clone();
+    if setup.system == System::Switch2 {
+        for p in pastas_do_lichii(&setup.executable) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
     let name = path
         .file_name()
@@ -415,7 +470,12 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
                         && magic == *b"MICROSOFT*XBOX*MEDIA"
                 })
         }
-        System::Switch => matches!(ext.as_str(), "nsp" | "xci"),
+        // A mesma extensão nos dois: quem decide é a pasta. Sem a pasta do Switch 2,
+        // segue no Ryujinx, como sempre foi.
+        // `.nup` é só do Switch 2. Numa pasta cadastrada para ele (ou nas pastas do
+        // próprio Lichii), o `.nsp`/`.xci` também é dele.
+        System::Switch2 => ext == "nup" || (matches!(ext.as_str(), "nsp" | "xci") && (explicit || pasta_switch2(path))),
+        System::Switch => matches!(ext.as_str(), "nsp" | "xci") && !pasta_switch2(path),
         retro => {
             let Some(info) = crate::retro::info(retro) else { return false };
             if info.extensions.contains(&ext.as_str()) {
@@ -558,6 +618,20 @@ fn game_name(path: &Path) -> String {
             dir = dir.and_then(Path::parent);
         }
         dir.and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned()
+    } else if path.extension().is_some_and(|e| ["nsp", "xci", "nup"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
+        // "Zelda [0400486024DEC000][v131072]" vira "Zelda".
+        let mut nome = String::new();
+        let mut fundo = 0usize;
+        for c in stem.chars() {
+            match c {
+                '[' => fundo += 1,
+                ']' if fundo > 0 => fundo -= 1,
+                _ if fundo == 0 => nome.push(c),
+                _ => {}
+            }
+        }
+        let nome = nome.split_whitespace().collect::<Vec<_>>().join(" ");
+        if nome.is_empty() { stem.into_owned() } else { nome }
     } else {
         stem.into_owned()
     }
@@ -571,8 +645,8 @@ pub fn scan(config: &Config) -> Vec<Game> {
     let downloads = downloads_root();
     let mut plan: Vec<(PathBuf, bool, Vec<System>)> = Vec::new();
     for setup in &config.setups {
-        for root in &setup.roots {
-            plan.push((root.clone(), true, vec![setup.system]));
+        for root in raizes(setup) {
+            plan.push((root, true, vec![setup.system]));
         }
     }
     let ready: Vec<System> = System::ALL
@@ -594,7 +668,7 @@ pub fn scan(config: &Config) -> Vec<Game> {
             let Some(system) = systems.iter().copied().find(|&s| is_rom(s, path, *explicit)) else {
                 return;
             };
-            if seen.insert(path.to_string_lossy().to_ascii_lowercase()) {
+            if seen.insert(path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()) {
                 out.push(Game { name: game_name(path), system, rom: path.to_owned() });
             }
         });
@@ -1308,6 +1382,74 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
     #[test]
+    fn switch_2_vai_pela_pasta() {
+        let p = |s: &str| PathBuf::from(s);
+        for caminho in [
+            r"D:\Jogos\Switch 2\Mario Kart World.xci",
+            r"D:\Jogos\Switch2\DK Bananza.nsp",
+            r"D:\NS2\Jogo.nsp",
+            r"D:\Nintendo Switch 2\RPG\Jogo.xci",
+            r"D:\roms\nintendo_switch_2\Jogo.nsp",
+        ] {
+            assert!(is_rom(System::Switch2, &p(caminho), false), "{caminho}");
+            assert!(!is_rom(System::Switch, &p(caminho), false), "{caminho}");
+        }
+        for caminho in [r"D:\Jogos\Switch\Zelda.nsp", r"D:\Switch 2 jogos antigos\x.txt", r"D:\Jogos\Zelda.xci"] {
+            assert!(!is_rom(System::Switch2, &p(caminho), false), "{caminho}");
+        }
+        assert!(is_rom(System::Switch, &p(r"D:\Jogos\Switch\Zelda.nsp"), false));
+        // O nome do jogo não conta, só as pastas.
+        assert!(is_rom(System::Switch, &p(r"D:\Jogos\Switch2.nsp"), false));
+        // Avaliado antes do Switch na varredura.
+        let ordem = System::ALL;
+        assert!(ordem.iter().position(|&s| s == System::Switch2) < ordem.iter().position(|&s| s == System::Switch));
+        assert_eq!(System::Switch2.label(), "Nintendo Switch 2");
+        assert_eq!(System::Switch2.emulator(), "Lichii");
+        let rom = p(r"D:\Switch 2\Jogo.xci");
+        let args: Vec<String> = arguments(System::Switch2, &p(r"C:\Lichii\lichii.exe"), &rom)
+            .iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["-f", "-g", r"D:\Switch 2\Jogo.xci"]);
+        // .nup é sempre Switch 2, em qualquer pasta (inclusive a de downloads).
+        let nup = p(r"C:\Vitrine\Jogos\Zelda [NUP]\The Legend of Zelda Ocarina of Time [0400486024DEC000][v131072].nup");
+        assert!(is_rom(System::Switch2, &nup, false));
+        assert!(!is_rom(System::Switch, &nup, false));
+        assert_eq!(game_name(&nup), "The Legend of Zelda Ocarina of Time");
+        // Numa pasta cadastrada para o Switch 2, o .nsp é dele.
+        assert!(is_rom(System::Switch2, &p(r"D:\Jogos\Mario.nsp"), true));
+    }
+
+    /// Com o Lichii de verdade da máquina: `VITRINE_LICHII_EXE=... -- --ignored lichii_da_maquina`.
+    #[test]
+    #[ignore]
+    fn lichii_da_maquina() {
+        let exe = PathBuf::from(std::env::var_os("VITRINE_LICHII_EXE").expect("VITRINE_LICHII_EXE"));
+        assert_eq!(profile(&exe), Some(System::Switch2));
+        println!("pastas: {:?}", pastas_do_lichii(&exe));
+        let config = Config { retroarch: PathBuf::new(), setups: vec![Setup { system: System::Switch2, executable: exe, roots: Vec::new() }] };
+        let jogos = scan(&config);
+        for j in &jogos { println!("{:?} | {} | {}", j.system, j.name, j.rom.display()); }
+        assert!(jogos.iter().any(|j| j.system == System::Switch2));
+    }
+
+    #[test]
+    fn le_as_pastas_do_lichii() {
+        let base = std::env::temp_dir().join(format!("vitrine-lichii-ini-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let jogos = base.join("Meus jogos");
+        std::fs::create_dir_all(&jogos).unwrap();
+        std::fs::create_dir_all(base.join("emu/user/config")).unwrap();
+        let ini = format!(
+            "[UI]\nPaths\\gamedirs\\size=3\nPaths\\gamedirs\\1\\path=SDMC\nPaths\\gamedirs\\1\\deep_scan=false\nPaths\\gamedirs\\2\\path={}\nPaths\\gamedirs\\2\\path\\default=false\nPaths\\gamedirs\\3\\path=C:/nao/existe\nPaths\\romsPath=C:/outra\n",
+            jogos.to_string_lossy().replace('\\', "/")
+        );
+        std::fs::write(base.join("emu/user/config/qt-config.ini"), ini).unwrap();
+        let achadas = pastas_do_lichii(&base.join("emu/lichii.exe"));
+        assert_eq!(achadas.len(), 1);
+        assert_eq!(std::fs::canonicalize(&achadas[0]).unwrap(), std::fs::canonicalize(&jogos).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     #[ignore = "Runs only with the disposable hidden fixture compiled by emulator-background-smoke.py"]
     fn launches_hidden_fixture_for_all_profiles_and_tracks_exit() {
         use windows::Win32::{Foundation::*, System::Threading::*};
@@ -1320,6 +1462,7 @@ mod tests {
             (System::Ps3, "rpcs3.exe", "USRDIR/EBOOT.BIN"),
             (System::Xbox360, "xenia.exe", "default.xex"),
             (System::Switch, "Ryujinx.exe", "Test & game.nsp"),
+            (System::Switch2, "lichii.exe", "Switch 2/Test & game.nsp"),
         ] {
             let dir = root.join(system.emulator());
             std::fs::create_dir_all(&dir).unwrap();

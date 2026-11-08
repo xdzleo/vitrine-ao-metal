@@ -217,7 +217,7 @@ fn switch_title_id(path: &Path) -> Option<u64> {
             let part = text.get(i..i + 16)?;
             let starts = i == 0 || !bytes[i - 1].is_ascii_hexdigit();
             let ends = bytes.get(i + 16).is_none_or(|b| !b.is_ascii_hexdigit());
-            (starts && ends && part.starts_with("01") && part.bytes().all(|b| b.is_ascii_hexdigit()))
+            (starts && ends && (part.starts_with("01") || part.starts_with("04")) && part.bytes().all(|b| b.is_ascii_hexdigit()))
                 .then(|| u64::from_str_radix(part, 16).ok())
                 .flatten()
         })
@@ -299,6 +299,39 @@ async fn switch_cover(client: &reqwest::Client, id: u64) -> Option<Vec<u8>> {
 }
 
 const NINTENDO_SEARCH: &str = "https://searching.nintendo-europe.com/en/select";
+
+/// Só letras e números, minúsculas: "The Legend of Zelda: Ocarina of Time" casa com
+/// "the legend of zelda ocarina of time".
+fn chave_nome(t: &str) -> String {
+    t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// A capa de um jogo de Switch 2 pelo NOME, na busca da Nintendo (só entradas
+/// `nintendoswitch2`). Devolve o endereço da imagem (caixa, senão a quadrada).
+/// `Err`: a Nintendo não respondeu. `Ok(None)`: respondeu e não tem o jogo.
+pub async fn capa_switch_2_por_nome(titulo: &str) -> Result<Option<String>, ()> {
+    let alvo = chave_nome(titulo);
+    if alvo.len() < 3 {
+        return Ok(None);
+    }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|_| ())?;
+    let url = format!(
+        "{NINTENDO_SEARCH}?q={}&fq=type:GAME%20AND%20system_type:nintendoswitch2&rows=20&wt=json",
+        percent(titulo)
+    );
+    let data = bounded_get(&client, url, 2 * 1024 * 1024).await.ok_or(())?;
+    let json: serde_json::Value = serde_json::from_slice(&data).map_err(|_| ())?;
+    let docs: Vec<&serde_json::Value> = json["response"]["docs"].as_array().ok_or(())?.iter().collect();
+    let nome = |d: &serde_json::Value| chave_nome(d["title"].as_str().unwrap_or_default());
+    // Nome igual primeiro; senão um que contenha o outro (subtítulos, "Edition").
+    let doc = docs.iter().find(|d| nome(d) == alvo)
+        .or_else(|| docs.iter().find(|d| { let n = nome(d); !n.is_empty() && (n.contains(&alvo) || alvo.contains(&n)) }));
+    let Some(doc) = doc else { return Ok(None) };
+    let imagem = |campo: &str| doc[campo].as_str().filter(|u| u.starts_with("https://www.nintendo.com/")).map(str::to_string);
+    Ok(imagem("image_url").filter(|u| u.contains("/05_packshots/"))
+        .or_else(|| imagem("image_url_sq_s"))
+        .or_else(|| imagem("image_url")))
+}
 
 /// Região do GameTDB pelo prefixo do código do disco.
 fn gametdb_region(serial: &str) -> &'static str {
@@ -415,7 +448,7 @@ pub fn key(game: &crate::emulators::Game) -> String {
         }
         System::Ps1 => any.extend(libretro("Sony_-_PlayStation", &stem)),
         System::Ps2 => any.extend(libretro("Sony_-_PlayStation_2", &stem)),
-        System::Switch => {
+        System::Switch | System::Switch2 => {
             if let Some(id) = switch_title_id(&game.rom) {
                 any.push(Artwork::Switch(id));
             }
@@ -1036,6 +1069,23 @@ mod tests {
         assert_eq!(unpercent("Pok%C3%A9mon%2"), "Pokémon%2");
         assert_eq!(r("Jogo Que Nao Existe"), None);
         assert_eq!(unpercent("NiGHTS%20into%20Dreams...%20%28USA%29"), "NiGHTS into Dreams... (USA)");
+    }
+
+    /// Baixa de verdade a capa do Ocarina de Switch 2 (ID 04…) da busca da Nintendo.
+    /// `-- --ignored capa_switch_2_de_verdade`.
+    #[test]
+    #[ignore]
+    fn capa_switch_2_de_verdade() {
+        let t = Temp::new();
+        let rom = t.write("The Legend of Zelda Ocarina of Time [0400486024DEC000][v131072].nup", b"x");
+        assert_eq!(switch_title_id(&rom), Some(0x0400486024DEC000));
+        let jogo = game(rom, System::Switch2);
+        assert!(!key(&jogo).is_empty(), "a chave da capa");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = reqwest::Client::new();
+        let capa = rt.block_on(switch_cover(&client, 0x0400486024DEC000)).expect("capa");
+        println!("{} bytes, png={} jpg={}", capa.len(), capa.starts_with(b"\x89PNG"), capa.starts_with(&[0xff, 0xd8]));
+        std::fs::write(std::env::temp_dir().join("vitrine-capa-ocarina-ns2.jpg"), &capa).unwrap();
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub(crate) fn start_process(uri: &str) -> Option<u32> {
 
 /// Preserve the actual launch handle so termination cannot target a reused PID.
 pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
+    if crate::recomp::e_ocarina(uri) { return crate::recomp::abrir_ocarina(uri).map_err(|e| eprintln!("ocarina: {e}")).ok(); }
     if uri.starts_with(crate::emulators::PREFIX){return crate::emulators::start(uri).map_err(|e|eprintln!("emulador: {e}")).ok();}
     if let Some(exe) = uri.strip_prefix(crate::xbox_loja::JOGAR) { return crate::xbox_loja::abrir(exe); }
     if let Some(aumid) = uri.strip_prefix(PACKAGE_PREFIX) {

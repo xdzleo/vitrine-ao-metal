@@ -1,0 +1,100 @@
+[
+  {
+    "repo": "HarbourMasters/Shipwright",
+    "title": "Zelda: Ocarina of Time (Ship of Harkinian)",
+    "platform": "N64",
+    "asset": "Win64.zip",
+    "exe": "soh.exe",
+    "files": ["*.z64|*.n64|*.v64"],
+    "precisa": "A ROM de Ocarina of Time do N64",
+    "palavras": "Ocarina of Time",
+    "copiar_rom": true,
+    "situacao": "Estável",
+    "nota": "Port nativo da HarbourMasters: widescreen, 60 FPS, alta resolução, randomizer e mods. Na primeira abertura ele gera os arquivos do jogo a partir da sua ROM (as versões aceitas estão em ship.equipment)."
+  },
+  {
+    "repo": "sostenesfreitas/ocarina-recomp",
+    "tag": "v0.2.6",
+    "title": "Zelda: Ocarina of Time (Switch 2 · Ocarina Recomp)",
+    "platform": "Switch 2",
+    "asset": "-windows.zip",
+    "exe": "jogo/build/oot111/ocarina.exe",
+    "files": ["*.nup|exefs/main|base/exefs/main", "*.nup|romfs|base/romfs"],
+    "precisa": "Sua cópia de Switch 2, versão 1.1.1 (.nup ou pasta com exefs e romfs)",
+    "palavras": "Ocarina of Time",
+    "situacao": "Experimental",
+    "nota": "Ocarina Recomp de sostenesfreitas, para Switch 2. A Vitrine baixa o instalador oficial com ferramentas portáteis e acompanha a compilação a partir da sua cópia 1.1.1. Reserve 40 GB livres e de 30 minutos a 2 horas. Requer AVX2 e Vulkan 1.3 com mesh shaders; o projeto recomenda 16 GB de RAM ou mais."
+  },
+  {
+    "repo": "2ship2harkinian/2ship2harkinian",
+    "title": "Zelda: Majora's Mask (2 Ship 2 Harkinian)",
+    "platform": "N64",
+    "asset": "Win64.zip",
+    "exe": "2ship.exe",
+    "files": ["*.z64|*.n64|*.v64"],
+    "precisa": "A ROM de Majora's Mask do N64",
+    "palavras": "Majora's Mask",
+    "copiar_rom": true,
+    "situacao": "Estável",
+    "nota": "O irmão do Ship of Harkinian para Majora's Mask: widescreen, alta resolução e mods. Na primeira abertura ele gera os arquivos do jogo a partir da sua ROM (as versões aceitas estão em 2ship.equipment)."
+  },
+  {
+    "repo": "Zelda64Recomp/Zelda64Recomp",
+    "title": "Zelda: Majora's Mask (Zelda64Recomp)",
+    "platform": "N64",
+    "asset": "Windows.zip",
+    "exe": "Zelda64Recompiled.exe",
+    "files": ["*.z64|*.n64|*.v64"],
+    "precisa": "A ROM americana de Majora's Mask",
+    "palavras": "Majora's Mask",
+    "portatil": true,
+    "situacao": "Estável",
+    "nota": "Recompilação estática (N64: Recompiled): roda nativo, com ray tracing opcional, alta taxa de quadros e giroscópio. Na primeira abertura, escolha a ROM no menu do jogo; ele aceita só a versão americana."
+  },
+  {
+    "repo": "novapowers0/DB-Final-Bout-Recomp",
+    "title": "Dragon Ball GT: Final Bout",
+    "platform": "PS1",
+    "asset": "windows-x64.zip",
+    "exe": "DBFinalBout_Recompiled.exe",
+    "files": ["*.cue|*.bin"],
+    "precisa": "O disco americano de Final Bout (SLUS-00493)",
+    "palavras": "Final Bout",
+    "situacao": "Experimental",
+    "nota": "Recompilação estática (PSXRecomp), já compilada. Na primeira abertura, aponte para o seu disco (o arquivo .cue); ele não é copiado."
+  },
+  {
+    "repo": "z3xox/BT3-Recomp",
+    "title": "Dragon Ball Z: Budokai Tenkaichi 3",
+    "platform": "PS2",
+    "asset": "win-x86_64.zip",
+    "exe": "*Recompiled.exe",
+    "files": ["*.iso"],
+    "precisa": "A ISO americana de Budokai Tenkaichi 3 (SLUS-21678)",
+    "palavras": "Budokai Tenkaichi",
+    "situacao": "Experimental",
+    "nota": "Recompilação estática (PS2Recomp). Na primeira abertura, o instalador dele lê a sua ISO; nada do jogo vem no pacote."
+  },
+  {
+    "repo": "gnome41/dbz-budokai-hd",
+    "title": "Dragon Ball Z: Budokai HD Collection",
+    "platform": "PS3",
+    "asset": "",
+    "files": ["EBOOT.elf"],
+    "precisa": "O EBOOT.elf decifrado da versão europeia (BLES01658)",
+    "palavras": "Budokai HD",
+    "situacao": "Em desenvolvimento: ainda sem versão pronta",
+    "nota": "Recompilação estática do PS3 (ps3recomp) em andamento. Quando o projeto publicar uma versão para Windows, ela aparece aqui para instalar."
+  },
+  {
+    "repo": "Gui-Tora/dmc-recomp",
+    "title": "Devil May Cry",
+    "platform": "PS2",
+    "asset": "",
+    "files": ["*.iso"],
+    "precisa": "A ISO europeia de Devil May Cry (SLES_503.58)",
+    "palavras": "Devil May Cry",
+    "situacao": "Experimental: ainda não jogável (alfa 0.1.0)",
+    "nota": "Recompilação estática do original de 2001 (PS2Recomp). Hoje chega à tela de título e é lento; quando sair uma versão jogável para Windows, ela aparece aqui."
+  }
+]

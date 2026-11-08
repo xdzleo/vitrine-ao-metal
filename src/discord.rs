@@ -67,6 +67,8 @@ pub struct Retrato {
     pub mensagens: Vec<Mensagem>,
     pub conversa_carregando: bool,
     pub enviando: bool,
+    /// A linha sob o nome na conversa aberta: "online", "digitando...", "visto por último..." (WhatsApp).
+    pub presenca: String,
     pub aviso: String,
     pub fotos: u64,
     /// As mídias (pela chave da arte) que não deu para baixar.

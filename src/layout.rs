@@ -863,6 +863,13 @@ pub struct UiState {
     pub detail_action: usize,
     /// A tela de amigos do Xbox.
     pub social: crate::xbox_social::Tela,
+    /// A aba Recomp: o retrato do serviço, a linha em foco, a confirmação de
+    /// instalar aberta, o caminho digitado da cópia e o pedido para o laço.
+    pub recomp: crate::recomp::Retrato,
+    pub recomp_sel: usize,
+    pub recomp_aviso: bool,
+    pub recomp_caminho: String,
+    pub recomp_pedido: Option<crate::recomp_screen::Pedido>,
     /// O painel do perfil (ver `perfil_screen`).
     pub perfil: crate::perfil_screen::Tela,
     /// Os produtos da conta Microsoft com o download pausado.
@@ -1062,6 +1069,7 @@ impl Default for UiState {
             detail: 0,
             detail_action: 0,
             social: Default::default(),
+            recomp: Default::default(), recomp_sel: 0, recomp_aviso: false, recomp_caminho: String::new(), recomp_pedido: None,
             perfil: Default::default(),
             loja_pausados: Default::default(),
             detail_apagavel: false,
@@ -1508,6 +1516,7 @@ fn detail(
             Source::Steam => "Instalado pela Steam".into(),
             Source::Local => "Instalado localmente".into(),
             Source::Classics => "Clássico, pelo emulador configurado".into(),
+            Source::Recomp => "Port recompilado a partir da sua cópia".into(),
         });
     }
     if loading {
@@ -2770,12 +2779,14 @@ pub fn rotulo_local(alvo: &str) -> &'static str {
 }
 
 /// As abas de fonte, e o que cada uma filtra. `None` e "todas".
-pub const SOURCES: [(&str, Option<Source>); 5] = [
+pub const SOURCES: [(&str, Option<Source>); 6] = [
     ("Biblioteca", None),
     ("Steam", Some(Source::Steam)),
     ("Xbox", Some(Source::Xbox)),
     ("Catálogo", Some(Source::Catalogue)),
     ("Clássicos", Some(Source::Classics)),
+    // A aba Recomp desenha a lista de ports (ver `recomp_screen`); o filtro é dos já instalados.
+    ("Recomp", Some(Source::Recomp)),
 ];
 
 /// A luz de cada aba: Biblioteca lavanda, Steam azul, Xbox verde, Catálogo
@@ -2786,7 +2797,8 @@ pub fn source_tint(index: usize) -> Color {
         1 => 0,
         2 => 6,
         3 => 2,
-        _ => 8,
+        4 => 8,
+        _ => 3,
     })
 }
 
@@ -2868,6 +2880,8 @@ pub enum Typing {
     Chat,
     /// O gamertag de alguém para adicionar como amigo.
     BuscarAmigo,
+    /// Onde está a cópia do jogo para um port da aba Recomp.
+    RecompCaminho,
 }
 
 /// O estado do teclado enquanto ele está aberto.
@@ -2941,7 +2955,9 @@ pub fn keyboard(
     /* O FUNDO ESCURECE A TELA INTEIRA. Sem isso a grade continua legível atrás
      * e disputa a atenção com o que a pessoa está digitando — e o teclado passa
      * a parecer um pedaço da tela em vez de a coisa que está na frente. */
-    list.rect(0.0, 0.0, width, height, alpha(theme.background, 0.88), 0.0);
+    // No chat, a conversa continua aparecendo em cima: o teclado fica no pé da tela.
+    let no_chat = board.target == Typing::Chat;
+    list.rect(0.0, 0.0, width, height, alpha(theme.background, if no_chat { 0.55 } else { 0.88 }), 0.0);
 
     let key_w = s(76.0);
     let key_h = s(64.0);
@@ -2951,7 +2967,7 @@ pub fn keyboard(
     let board_h = KEYS.len() as f32 * key_h + (KEYS.len() as f32 - 1.0) * gap;
 
     let left = (width - board_w) * 0.5;
-    let top = (height - board_h) * 0.5 + s(56.0);
+    let top = if no_chat { height - board_h - s(104.0) } else { (height - board_h) * 0.5 + s(56.0) };
 
     // O que já foi digitado, acima do teclado e no tamanho de título: é o que a
     // pessoa está conferindo, não o teclado.
@@ -2963,6 +2979,8 @@ pub fn keyboard(
         board_h + field_h + s(190.0), alpha(theme.dark_background, 0.94),
         alpha(crate::glass::WHITE, 0.24), s(1.3), s(28.0));
     let heading = match board.target {
+        Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.title(),
+        Typing::SystemText if ui.system.remote_peer => "ID do outro computador",
         Typing::SystemText => match ui.system.ra_step { 1 => "Usuário do RetroAchievements", 2 => "Senha do RetroAchievements", _ => if ui.system.update_token{"Chave do GitHub"}else{"Senha do Wi-Fi"} },
         Typing::BridgeText => "Teclado do aplicativo",
         Typing::Search => "Buscar jogos",
@@ -2971,8 +2989,13 @@ pub fn keyboard(
         Typing::DownloadFolder => "Pasta dos downloads",
         Typing::Chat => "Mensagem",
         Typing::BuscarAmigo => "Adicionar amigo",
+        Typing::RecompCaminho => "Onde está a sua cópia do jogo",
     };
-    list.text(atlas.font(fonts.brand), left, field_y - s(56.0), heading, theme.bright_foreground);
+    // Respondendo: o título diz a quem e o começo da mensagem citada.
+    let resposta = ui.social.respondendo.as_ref().filter(|_| no_chat).map(|(_, autor, citado)| {
+        atlas.font(fonts.brand).elide(&format!("Respondendo a {autor}: {}", citado.lines().next().unwrap_or("")), board_w)
+    });
+    list.text(atlas.font(fonts.brand), left, field_y - s(56.0), resposta.as_deref().unwrap_or(heading), theme.bright_foreground);
     list.bordered(
         left,
         field_y,
@@ -2987,6 +3010,8 @@ pub fn keyboard(
     let title = atlas.font(fonts.detail_value);
     let shown = if text.is_empty() {
         match board.target {
+            Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.hint(),
+            Typing::SystemText if ui.system.remote_peer => "Peer ID mostrado no Parsec...",
             Typing::SystemText => match ui.system.ra_step { 1 => "Seu usuário...", 2 => "Sua senha (só o token fica guardado)...", _ => if ui.system.update_token{"Token com acesso de leitura ao repositório..."}else{"Digite a senha da rede..."} },
             Typing::BridgeText => "Digite para o aplicativo...",
             Typing::Search => "buscar...",
@@ -2995,16 +3020,36 @@ pub fn keyboard(
             Typing::DownloadFolder => "Exemplo: D:\\Jogos",
             Typing::Chat => "Escreva e aperte Enter (ou Menu) para enviar...",
             Typing::BuscarAmigo => "Gamertag...",
+            Typing::RecompCaminho => "Exemplo: D:\\ROMs\\racer.z64 ou D:\\Jogos\\RA2",
         }
     } else {
         text
     };
     let hidden;
-    let shown = if ((board.target == Typing::SystemText && ui.system.ra_step != 1) || board.target == Typing::DebridToken || (board.target == Typing::BridgeText && ui.bridge.editing.as_ref().is_some_and(|v|v.3))) && !text.is_empty() {
+    let shown = if ((board.target == Typing::SystemText && ui.system.ra_step != 1 && !ui.system.remote_peer && !matches!(ui.system.remote_login.step, 1 | 3)) || board.target == Typing::DebridToken || (board.target == Typing::BridgeText && ui.bridge.editing.as_ref().is_some_and(|v|v.3))) && !text.is_empty() {
         hidden = "•".repeat(text.chars().count());
         hidden.as_str()
     } else { shown };
-    let shown = title.elide(shown, board_w - s(40.0));
+    /* O FIM DO TEXTO É O QUE IMPORTA AO DIGITAR: texto longo mostra o final, com
+     * "…" no começo, e o cursor fica logo depois da última letra — espaço incluído,
+     * para o espaço digitado aparecer andando. */
+    let limite = board_w - s(60.0);
+    let shown = if text.is_empty() || title.measure(shown) <= limite {
+        shown.to_string()
+    } else {
+        let reticencias = title.glyph('…').advance;
+        let mut largura = 0.0;
+        let mut inicio = shown.len();
+        for (i, c) in shown.char_indices().rev() {
+            let a = title.glyph(c).advance;
+            if largura + a + reticencias > limite {
+                break;
+            }
+            largura += a;
+            inicio = i;
+        }
+        format!("…{}", &shown[inicio..])
+    };
     list.text_centered_y(
         title,
         left + s(20.0),
@@ -3017,6 +3062,9 @@ pub fn keyboard(
             theme.bright_foreground
         },
     );
+    let cursor_x = left + s(20.0) + if text.is_empty() { 0.0 } else { title.measure(&shown) + s(2.0) };
+    let cursor_h = title.line_height * 0.78;
+    list.rect(cursor_x, field_y + (field_h - cursor_h) * 0.5, s(3.0), cursor_h, theme.accent, s(1.5));
 
     let face = atlas.font(fonts.detail_value);
     // As teclas em repouso, depois a lente que desliza, depois as letras.
@@ -3087,6 +3135,7 @@ pub fn typing_text(ui: &UiState, target: Typing) -> &str {
         Typing::DownloadFolder => &ui.folder_draft,
         Typing::Chat => &ui.social.rascunho,
         Typing::BuscarAmigo => &ui.social.busca_texto,
+        Typing::RecompCaminho => &ui.recomp_caminho,
     }
 }
 

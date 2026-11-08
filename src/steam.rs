@@ -220,6 +220,11 @@ fn cortar(title: &str, corta_traco: bool) -> String {
     // colado é nome: "Danganronpa V3: Killing Harmony".
     let bytes = lower.as_bytes();
     for at in 0..bytes.len().saturating_sub(2) {
+        // "Royal Edition -v1.13.0.1": o hífen grudado no "v" também é versão.
+        if bytes[at] == b' ' && bytes[at + 1] == b'-' && at + 3 < bytes.len() && bytes[at + 2] == b'v' && bytes[at + 3].is_ascii_digit() {
+            cut = cut.min(at);
+            break;
+        }
         if bytes[at] == b' ' && bytes[at + 1] == b'v' && bytes[at + 2].is_ascii_digit() {
             let token = lower[at + 1..].split(' ').next().unwrap_or("");
             if token.contains(':') {
@@ -278,29 +283,63 @@ fn sem_versao(nome: &str) -> Option<&str> {
     let (cabeca, ultima) = nome.trim_end().rsplit_once(' ')?;
     let u = ultima.as_bytes();
     let versao = u[0].is_ascii_digit()
-        && u.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.')
-        && (u.contains(&b'.') || (u.len() >= 5 && u.iter().all(u8::is_ascii_digit)));
+        && u.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_'))
+        // "Lost Castle 2 0.4.2.1_8"; "Battle Cry of Freedom 222004B": cinco
+        // dígitos seguidos já são build, com ou sem letra no fim.
+        && (u.contains(&b'.') || u.iter().take_while(|b| b.is_ascii_digit()).count() >= 5);
     versao.then(|| cabeca.trim_end())
+}
+
+/// "Cooking Simulator Beta" depois de tirar o "1.0": a fase não é nome.
+fn sem_fase(nome: &str) -> Option<&str> {
+    let (cabeca, ultima) = nome.trim_end().rsplit_once(' ')?;
+    (["beta", "alpha", "demo"].iter().any(|f| ultima.eq_ignore_ascii_case(f)) && !cabeca.trim().is_empty()).then(|| cabeca.trim_end())
+}
+
+/// Trecho repetido no fim: "Borderlands GOTY Enhanced GOTY Enhanced".
+fn sem_repeticao(nome: &str) -> Option<String> {
+    let p: Vec<&str> = nome.split_whitespace().collect();
+    (1..=3).find(|&k| p.len() > 2 * k && p[p.len() - 2 * k..p.len() - k].iter().zip(&p[p.len() - k..]).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+        .map(|k| p[..p.len() - k].join(" "))
+}
+
+/// A Steam escreve por extenso: "Borderlands Game of the Year Enhanced".
+fn goty_por_extenso(nome: &str) -> Option<String> {
+    let p: Vec<&str> = nome.split_whitespace().collect();
+    p.iter().any(|w| w.eq_ignore_ascii_case("goty"))
+        .then(|| p.iter().map(|w| if w.eq_ignore_ascii_case("goty") { "Game of the Year" } else { w }).collect::<Vec<_>>().join(" "))
 }
 
 /// Adjetivo de edição: "Digital Deluxe Edition" e "Ultimate Digital Edition" saem
 /// inteiros, mesmo sem dois-pontos antes.
 fn e_adjetivo(palavra: &str) -> bool {
-    const ADJETIVOS: [&str; 6] = ["digital", "deluxe", "super", "ultimate", "gold", "premium"];
+    const ADJETIVOS: [&str; 20] = [
+        "digital", "deluxe", "super", "ultimate", "gold", "premium", "day", "one", "royal",
+        "complete", "anniversary", "special", "legendary", "definitive", "enhanced", "standard",
+        "extended", "goty", "limited", "platinum",
+    ];
     ADJETIVOS.iter().any(|a| palavra.eq_ignore_ascii_case(a))
 }
 
 /// O nome sem o pacote: ": Digital Deluxe Edition", "Complete Edition", " Bundle".
 /// Da forma mais longa para a mais curta.
 fn sem_pacote(nome: &str) -> Vec<String> {
-    const FINAIS: [&str; 6] = ["edition", "collection", "bundle", "pack", "cut", "version"];
+    const FINAIS: [&str; 7] = ["edition", "collection", "bundle", "pack", "cut", "version", "remastered"];
     let palavras: Vec<&str> = nome.split_whitespace().collect();
     let Some(ultima) = palavras.last() else { return Vec::new() };
     if !FINAIS.iter().any(|f| ultima.eq_ignore_ascii_case(f)) {
         return Vec::new();
     }
+    // "Remastered" sai sozinho: com ele a regra dos dois-pontos comia o
+    // subtítulo, e "Need for Speed: Undercover Remastered" virava "Need for Speed".
+    if ultima.eq_ignore_ascii_case("remastered") {
+        let limpo = palavras[..palavras.len() - 1].join(" ");
+        return if limpo.is_empty() { Vec::new() } else { vec![limpo] };
+    }
     let mut saida = Vec::new();
-    for tira in 1..=4.min(palavras.len().saturating_sub(1)) {
+    // Até seis palavras, mas da quinta em diante só até um separador:
+    // "Cult of the Lamb: The One Who Waits Bundle".
+    for tira in 1..=6.min(palavras.len().saturating_sub(1)) {
         let antes = &palavras[..palavras.len() - tira];
         // O que vem depois de dois-pontos ou travessão é o pacote inteiro: nada
         // além dele sai do nome.
@@ -313,7 +352,7 @@ fn sem_pacote(nome: &str) -> Vec<String> {
         // "Anno". Com separador, "Northgard: The Viking Age Edition" sai inteiro.
         let tirou = &palavras[palavras.len() - tira..palavras.len() - 1];
         let so_adjetivos = tirou.iter().all(|p| e_adjetivo(p));
-        if !limpo.is_empty() && (separa || tira <= 2 || so_adjetivos) {
+        if !limpo.is_empty() && (separa || ((tira <= 2 || so_adjetivos) && tira <= 4)) {
             saida.push(limpo.to_string());
         }
         if separa {
@@ -338,7 +377,13 @@ pub fn candidatos(titulo: &str) -> Vec<String> {
     let bases = [cortar(titulo, false), cortar(titulo, true), cortado(cortar(titulo, false)), cortado(cortar(titulo, true))];
     for base in bases {
         let curto = sem_versao(&base).map(str::to_string);
-        for nome in std::iter::once(base).chain(curto) {
+        let fase = curto.as_deref().and_then(sem_fase).map(str::to_string);
+        let mut nomes = vec![base];
+        nomes.extend(curto);
+        nomes.extend(fase);
+        for extra in nomes.iter().filter_map(|n| sem_repeticao(n)).collect::<Vec<_>>() { nomes.push(extra); }
+        for extra in nomes.iter().filter_map(|n| goty_por_extenso(n)).collect::<Vec<_>>() { nomes.push(extra); }
+        for nome in nomes {
             let pacotes = sem_pacote(&nome);
             for forma in std::iter::once(nome).chain(pacotes) {
                 if !saida.contains(&forma) {
@@ -516,6 +561,32 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Títulos reais do catálogo que ficavam sem capa (auditoria de 2026-11-08).
+    #[test]
+    fn titulos_que_ficavam_sem_capa_casam() {
+        let index = Index::parse(br#"[{"appid":1358710,"name":"Battle Cry of Freedom"},{"appid":2445690,"name":"Lost Castle 2"},
+            {"appid":1158310,"name":"Crusader Kings III"},{"appid":373930,"name":"Sudden Strike 4"},{"appid":220240,"name":"Far Cry 3"},
+            {"appid":729040,"name":"Borderlands Game of the Year Enhanced"},{"appid":1313140,"name":"Cult of the Lamb"},
+            {"appid":641320,"name":"Cooking Simulator"},{"appid":49520,"name":"Borderlands 2"}]"#).unwrap();
+        for (titulo, id) in [
+            ("Battle Cry of Freedom 222004B", 1358710),
+            ("Lost Castle 2 0.4.2.1_8", 2445690),
+            ("Crusader Kings III: Royal Edition -v1.13.0.1 (Basileus) + 16 DLCs + Windows 7 Fix", 1158310),
+            ("Sudden Strike 4 Day One Edition (v1.12.28520 + DLCs) - [DODI Repack]", 373930),
+            ("Far Cry 3 Remastered (v1.05 + All DLCs + Ultra HD Textures Pack) - [DODI Repack]", 220240),
+            ("Borderlands GOTY Enhanced GOTY Enhanced v1.0", 729040),
+            ("Cult of the Lamb: The One Who Waits Bundle – v1.4.3.588 + 24 DLCs/Bonuses", 1313140),
+            ("Cooking Simulator Beta 1.0", 641320),
+        ] {
+            assert_eq!(index.find(titulo), Some(id), "{titulo}");
+        }
+        // Continua sem comer nome: número curto é nome e "2" não vira outro jogo.
+        assert_eq!(index.find("Borderlands 2 Remastered"), Some(49520));
+        assert_eq!(index.find("Anno 1701 History Edition"), None);
+        let nfs = Index::parse(br#"[{"appid":1262540,"name":"Need for Speed"}]"#).unwrap();
+        assert_eq!(nfs.find("Need for Speed: Undercover Remastered - [DODI Repack]"), None);
+    }
 
     #[test]
     fn normaliza_como_o_hydra() {

@@ -10,6 +10,13 @@
 //! A ausência não é erro de build: quem clonar sem os binários compila e roda,
 //! e o relatório diz por qual caminho a leitura foi.
 fn main() {
+    println!("cargo:rerun-if-changed=src/remote_play/view.cpp");
+    cc::Build::new().cpp(true).file("src/remote_play/view.cpp")
+        .flag_if_supported("/std:c++17").flag_if_supported("/EHsc").flag_if_supported("/utf-8")
+        .compile("vitrine_remote_view");
+    println!("cargo:rustc-link-lib=d3d11");
+    println!("cargo:rustc-link-lib=dxgi");
+    println!("cargo:rustc-link-lib=d3dcompiler");
     println!("cargo:rerun-if-changed=src/capture_audio.cpp");
     cc::Build::new().cpp(true).file("src/capture_audio.cpp").flag_if_supported("/std:c++17").flag_if_supported("/EHsc").compile("vitrine_capture_audio");
     println!("cargo:rustc-link-lib=Mmdevapi");

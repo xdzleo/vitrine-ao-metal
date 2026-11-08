@@ -14,9 +14,10 @@ pub enum Page {
     Updates,
     Audio,
     Emulators,
+    Remote,
 }
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Self::Display,
         Self::Network,
         Self::Storage,
@@ -24,6 +25,7 @@ impl Page {
         Self::Updates,
         Self::Audio,
         Self::Emulators,
+        Self::Remote,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +36,7 @@ impl Page {
             Self::Updates => "Atualizações",
             Self::Audio => "Áudio",
             Self::Emulators => "Clássicos",
+            Self::Remote => "Jogo remoto",
         }
     }
 }
@@ -46,6 +49,8 @@ pub enum Action {
     Display(crate::display_mode::Mode),
     Network(crate::system_network::Network),
     Folder(String),
+    /// Tratada pelo serviço do jogo remoto, não por esta fila.
+    Remote(crate::remote_play::Action),
 }
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -68,6 +73,9 @@ pub struct State {
     /// Login do RetroAchievements: 1 digitando o usuário, 2 a senha.
     pub ra_step: u8,
     pub ra_user: String,
+    /// Login do Parsec em três passos; a senha some ao cancelar.
+    pub remote_login: crate::remote_play::LoginForm,
+    pub remote_peer: bool,
     pub confirmation: Option<bool>,
     pub approve: bool,
     pub page: Page,
@@ -305,6 +313,7 @@ pub fn read(page: Page) -> Snapshot {
         ..Default::default()
     };
     match page {
+        Page::Remote=>return crate::remote_play::initial_snapshot(),
         Page::Emulators=>return crate::emulators::Browser::default().run(crate::emulators::Work::Home).map(|v|v.snapshot).unwrap_or_default(),
         Page::Audio => {
             snapshot.message="Escolha onde ouvir os jogos e a mídia. Chamadas e microfone permanecem como estão.".into();
@@ -581,8 +590,10 @@ fn sample(page: Page) -> Snapshot {
         return s;
     }
     if page==Page::Emulators{return crate::emulators::Browser::default().run(crate::emulators::Work::Home).map(|v|v.snapshot).unwrap_or_default();}
+    if page==Page::Remote{return crate::remote_play::fixture_snapshot();}
     let action = match page {
         Page::Emulators=>Action::Emulator(crate::emulators::Work::Home),
+        Page::Remote=>Action::Remote(crate::remote_play::Action::Refresh),
         Page::Audio => Action::Audio("fixture-tv".into()),
         Page::Updates => Action::Update(crate::updater::Work::Token),
         Page::Boot => Action::Boot(true),

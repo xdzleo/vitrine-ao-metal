@@ -69,7 +69,8 @@ pub enum Comando {
     Sair,
     /// Abre a conversa (o JID) e marca como lida.
     Conversa(String),
-    Enviar { chave: String, texto: String },
+    /// `responde`: o id da mensagem citada (resposta), se houver.
+    Enviar { chave: String, texto: String, responde: Option<String> },
     /// Baixa já a foto ou o vídeo que a pessoa abriu: (conversa, chave da arte).
     BaixarMidia(String, String),
     /// Liga para a conversa (pessoa ou grupo).
@@ -209,6 +210,39 @@ struct Msg {
     /// A figurinha ou a foto desta mensagem, para baixar em segundo plano.
     #[serde(default, alias = "figurinha", skip_serializing_if = "Option::is_none")]
     midia: Option<Midia>,
+    /// Nas minhas: 1 enviada, 2 entregue, 3 lida (0: sem informação).
+    #[serde(default, skip_serializing_if = "zero")]
+    estado: u8,
+    /// A mensagem que esta responde: o id, o JID de quem a escreveu e o começo do texto.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cita_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cita_de: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cita_texto: String,
+}
+
+fn zero(v: &u8) -> bool {
+    *v == 0
+}
+
+/// O status guardado no histórico → o estado das minhas (1 enviada, 2 entregue, 3 lida).
+fn estado_do_status(s: Option<i32>) -> u8 {
+    match s {
+        Some(1 | 2) => 1,
+        Some(3) => 2,
+        Some(4 | 5) => 3,
+        _ => 0,
+    }
+}
+
+/// A mensagem citada numa resposta: (id, JID de quem escreveu, texto).
+fn citacao_de(m: &wa::Message) -> (String, String, String) {
+    use whatsapp_rust::wacore::proto_helpers::MessageExt;
+    let Some(ctx) = m.get_base_message().context_info() else { return Default::default() };
+    let Some(citada) = ctx.quoted_message.as_option() else { return Default::default() };
+    let texto = texto_de(citada).unwrap_or_default();
+    (ctx.stanza_id.clone().unwrap_or_default(), ctx.participant.clone().unwrap_or_default(), texto.chars().take(200).collect())
 }
 
 /// O que é preciso para baixar uma figurinha ou foto de novo do servidor do WhatsApp.
@@ -341,7 +375,14 @@ enum Ev {
     /// Não deu para baixar esta mídia (pela chave da arte).
     MidiaFalhou(String),
     NomeGrupo(String, String),
+    /// Enviada: (conversa, id citado, texto) e o id que o servidor deu.
     Enviada(String, Result<String, String>),
+    /// Confirmação de entrega ou leitura de mensagens minhas: (conversa, ids, estado).
+    Recibo(String, Vec<String>, u8),
+    /// Alguém ficou online ou saiu: (JID, online, visto por último em segundos Unix).
+    Presenca(String, bool, u64),
+    /// Digitando (1) ou gravando áudio (2) numa conversa, ou parou (0): (conversa, quem, tipo).
+    Digitando(String, String, u8),
     /// Uma chamada chegando.
     Oferta(Box<IncomingCall>),
     /// A chamada que tocava parou: (id, atendida em outro aparelho).
@@ -501,6 +542,20 @@ fn iso(ts: u64) -> String {
     format!("{ano:04}-{mes:02}-{dia:02}T{:02}:{:02}", resto / 3600, resto % 3600 / 60)
 }
 
+/// "visto por último hoje às 14:32", "ontem às 09:10", "em 03/11 às 22:05".
+fn visto_por_ultimo(visto: u64, agora: u64) -> String {
+    let hora = crate::xbox_social::hora_local(&iso(visto));
+    // `hora_local` devolve "14:32" para hoje e "03/11 14:32" para outro dia.
+    match hora.split_once(' ') {
+        None => format!("visto por último hoje às {hora}"),
+        Some((dia, h)) if agora.saturating_sub(visto) < 2 * 86_400 && crate::xbox_social::hora_local(&iso(visto + 86_400)).split_once(' ').is_none() => {
+            let _ = dia;
+            format!("visto por último ontem às {h}")
+        }
+        Some((dia, h)) => format!("visto por último em {dia} às {h}"),
+    }
+}
+
 fn agora() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -534,6 +589,7 @@ fn ler_historico(h: &wa::HistorySync) -> (Vec<(String, Chat)>, Vec<(String, Stri
                 let key = w.key.as_option();
                 let minha = key.and_then(|k| k.from_me).unwrap_or(false);
                 let de = w.participant.clone().or_else(|| key.and_then(|k| k.participant.clone())).unwrap_or_else(|| id.clone());
+                let (cita_id, cita_de, cita_texto) = citacao_de(mensagem);
                 Some(Msg {
                     id: key.and_then(|k| k.id.clone()).unwrap_or_default(),
                     texto,
@@ -542,6 +598,10 @@ fn ler_historico(h: &wa::HistorySync) -> (Vec<(String, Chat)>, Vec<(String, Stri
                     autor: if grupo && !minha { w.push_name.clone().unwrap_or_default() } else { String::new() },
                     de,
                     midia: midia_de(mensagem),
+                    estado: if minha { estado_do_status(w.status.map(|s| s as i32)).max(1) } else { 0 },
+                    cita_id,
+                    cita_de,
+                    cita_texto,
                 })
             })
             .collect();
@@ -622,6 +682,7 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
                     }
                 }
                 minis.extend(miniatura_de(&m.message));
+                let (cita_id, cita_de, cita_texto) = citacao_de(&m.message);
                 novas.push((
                     chat,
                     Msg {
@@ -632,6 +693,10 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
                         autor: if grupo && !i.source.is_from_me { nome.clone() } else { String::new() },
                         de,
                         midia: midia_de(&m.message),
+                        estado: if i.source.is_from_me { 1 } else { 0 },
+                        cita_id,
+                        cita_de,
+                        cita_texto,
                     },
                     nome,
                 ));
@@ -665,6 +730,33 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
         }
         Event::PictureUpdate(p) => {
             let _ = ev.send(Ev::FotoMudou(p.jid.to_non_ad_string()));
+        }
+        Event::Receipt(r) => {
+            use whatsapp_rust::wacore::types::presence::ReceiptType;
+            let estado = match r.r#type {
+                ReceiptType::Delivered => 2,
+                ReceiptType::Read | ReceiptType::Played => 3,
+                _ => 0,
+            };
+            // `is_from_me`: a confirmação é deste mesmo usuário (leu no celular), não da outra pessoa.
+            if estado > 0 && !r.source.is_from_me {
+                let ids = r.message_ids.iter().map(|i| i.to_string()).collect();
+                let _ = ev.send(Ev::Recibo(r.source.chat.to_non_ad_string(), ids, estado));
+            }
+        }
+        Event::Presence(p) => {
+            use whatsapp_rust::wacore::types::presence::PresenceStatus;
+            let visto = p.last_seen.map(|t| t.timestamp().max(0) as u64).unwrap_or(0);
+            let _ = ev.send(Ev::Presenca(p.from.to_non_ad_string(), p.status == PresenceStatus::Available, visto));
+        }
+        Event::ChatPresence(c) => {
+            use whatsapp_rust::wacore::types::presence::ChatActivity;
+            let tipo = match c.state {
+                ChatActivity::Typing => 1,
+                ChatActivity::RecordingAudio => 2,
+                _ => 0,
+            };
+            let _ = ev.send(Ev::Digitando(c.source.chat.to_non_ad_string(), c.source.sender.to_non_ad_string(), tipo));
         }
         Event::IncomingCall(c) => match &c.action {
             CallAction::Offer { .. } => {
@@ -726,6 +818,12 @@ struct Mundo {
     /// As imagens já postas na fila de fundo / na da frente nesta conexão.
     midias_pedidas: std::collections::HashSet<String>,
     midias_ja: std::collections::HashSet<String>,
+    /// Online e visto por último (segundos Unix) por JID, desta conexão.
+    presencas: HashMap<String, (bool, u64)>,
+    /// Quem está digitando (1) ou gravando (2) em cada conversa.
+    digitando: HashMap<String, (String, u8)>,
+    /// As conversas cuja presença já foi pedida nesta conexão.
+    presenca_pedida: std::collections::HashSet<String>,
 }
 
 /// Duas filas para o mesmo trabalhador: a da frente (o que está na tela) passa
@@ -779,7 +877,41 @@ impl Mundo {
             midias_fila: None,
             midias_pedidas: Default::default(),
             midias_ja: Default::default(),
+            presencas: Default::default(),
+            digitando: Default::default(),
+            presenca_pedida: Default::default(),
         }
+    }
+
+    /// "online", "digitando...", "visto por último hoje às 14:32"... para a conversa.
+    fn linha_de_presenca(&self, jid: &str, grupo: bool) -> String {
+        if let Some((quem, tipo)) = self.digitando.get(jid).filter(|d| d.1 > 0) {
+            let acao = if *tipo == 2 { "gravando áudio..." } else { "digitando..." };
+            if grupo {
+                let nome = self.nome_de(quem, false);
+                return format!("{nome} está {acao}");
+            }
+            return acao.to_string();
+        }
+        if grupo {
+            return String::new();
+        }
+        let p = self.ids(jid).find_map(|id| self.presencas.get(id)).copied();
+        match p {
+            Some((true, _)) => "online".into(),
+            Some((false, visto)) if visto > 0 => visto_por_ultimo(visto, agora()),
+            _ => String::new(),
+        }
+    }
+
+    /// Esta conta aparece online enquanto a aba do WhatsApp está aberta, como o WhatsApp Web:
+    /// é o que faz o WhatsApp mandar a presença dos outros.
+    fn presenca_propria(&self, online: bool) {
+        let Some(cliente) = self.cliente.clone() else { return };
+        tokio::spawn(async move {
+            use whatsapp_rust::wacore::types::presence::PresenceStatus;
+            let _ = cliente.presence().set(if online { PresenceStatus::Available } else { PresenceStatus::Unavailable }).await;
+        });
     }
 
     fn publicar_chamada(&mut self) {
@@ -1184,7 +1316,7 @@ impl Mundo {
                 Pessoa {
                     xuid: (*jid).clone(),
                     gamertag: self.nome(jid, c),
-                    online: false,
+                    online: !c.grupo && self.ids(jid).any(|id| self.presencas.get(id).is_some_and(|p| p.0)),
                     presenca: if c.grupo { "Grupo".into() } else if tel.is_empty() { "Conversa".into() } else { tel },
                     foto,
                     favorito: false,
@@ -1196,6 +1328,7 @@ impl Mundo {
         self.r.titulo = "WhatsApp".into();
         self.r.eu = self.a.eu.clone();
         self.r.conversa_com = self.aberta.clone();
+        self.r.presenca = self.linha_de_presenca(&self.aberta, eh_grupo(&self.aberta));
         self.r.mensagens = self
             .a
             .chats
@@ -1214,10 +1347,28 @@ impl Mundo {
                         legenda: if m.midia.as_ref().is_some_and(|f| f.foto || f.video) { legenda(&m.texto) } else { String::new() },
                         foto_autor: if c.grupo && !m.minha { self.foto_de(&m.de) } else { String::new() },
                         arquivo: m.midia.as_ref().filter(|f| f.foto || f.video).map(|f| f.arquivo().to_string_lossy().into_owned()).unwrap_or_default(),
+                        id: m.id.clone(),
+                        estado: if m.minha { m.estado } else { 0 },
+                        cita_autor: if m.cita_texto.is_empty() { String::new() } else { self.autor_citado(c, m) },
+                        cita_texto: m.cita_texto.clone(),
                     })
                     .collect()
             })
             .unwrap_or_default();
+    }
+
+    /// Quem escreveu a mensagem citada: "Você", o autor guardado ou o nome pelo JID.
+    fn autor_citado(&self, c: &Chat, m: &Msg) -> String {
+        if let Some(q) = c.msgs.iter().find(|q| !m.cita_id.is_empty() && q.id == m.cita_id) {
+            return if q.minha { "Você".into() } else if c.grupo { self.autor(q) } else { self.nome_de(&q.de, false) };
+        }
+        if m.cita_de.is_empty() {
+            return String::new();
+        }
+        if !c.grupo && !self.ids(&self.aberta).any(|id| id == m.cita_de) {
+            return "Você".into();
+        }
+        self.nome_de(&m.cita_de, false)
     }
 
     fn guardar(&mut self) {
@@ -1299,8 +1450,10 @@ impl Mundo {
         }
         c.ts = c.ts.max(novo.ts);
         for m in novo.msgs {
-            if m.id.is_empty() || !c.msgs.iter().any(|x| x.id == m.id) {
-                c.msgs.push(m);
+            match c.msgs.iter_mut().find(|x| !m.id.is_empty() && x.id == m.id) {
+                // Já guardada: só o estado de entrega pode ter andado.
+                Some(x) => x.estado = x.estado.max(m.estado),
+                None => c.msgs.push(m),
             }
         }
         c.msgs.sort_by_key(|m| m.ts);
@@ -1347,6 +1500,13 @@ impl Mundo {
 
     async fn abrir_conversa(&mut self, jid: String) {
         self.aberta = jid.clone();
+        if !eh_grupo(&jid) && self.presenca_pedida.insert(jid.clone()) {
+            if let (Some(cliente), Ok(alvo)) = (self.cliente.clone(), jid.parse::<Jid>()) {
+                tokio::spawn(async move {
+                    let _ = cliente.presence().subscribe(alvo).await;
+                });
+            }
+        }
         let Some(c) = self.a.chats.get_mut(&jid) else {
             self.publicar();
             return;
@@ -1403,11 +1563,24 @@ impl Mundo {
         self.midias_ja.clear();
     }
 
-    fn enviar(&mut self, jid: String, texto: String) {
+    fn enviar(&mut self, jid: String, texto: String, responde: Option<String>) {
         let texto = texto.trim().to_string();
         if texto.is_empty() {
             return;
         }
+        // A mensagem citada: o id, quem escreveu (eu, no meu número) e o texto.
+        let citada = responde.and_then(|id| {
+            let c = self.a.chats.get(&jid)?;
+            let q = c.msgs.iter().find(|q| q.id == id)?;
+            let de = if q.minha {
+                self.cliente.as_ref().and_then(|c| c.persistence_manager().get_device_snapshot().pn.clone()).map(|j| j.to_non_ad_string()).unwrap_or_default()
+            } else if c.grupo {
+                q.de.clone()
+            } else {
+                jid.clone()
+            };
+            Some((q.id.clone(), de, q.texto.clone()))
+        });
         let (Some(cliente), Ok(destino)) = (self.cliente.clone(), jid.parse::<Jid>()) else {
             self.r.aviso = "Sem conexão com o WhatsApp agora.".into();
             self.publicar();
@@ -1416,12 +1589,28 @@ impl Mundo {
         self.r.enviando = true;
         self.publicar();
         let ev = self.ev.clone();
+        let cita_id = citada.as_ref().map(|c| c.0.clone()).unwrap_or_default();
         tokio::spawn(async move {
-            let r = match cliente.send_text(destino, texto.clone()).await {
+            let envio = match citada {
+                Some((id, de, citado)) => {
+                    use whatsapp_rust::waproto::buffa::MessageField;
+                    let mut original = wa::Message::default();
+                    original.conversation = Some(citado);
+                    let contexto = whatsapp_rust::wacore::proto_helpers::build_quote_context(id, de, &original);
+                    let mut corpo = wa::message::ExtendedTextMessage::default();
+                    corpo.text = Some(texto.clone());
+                    corpo.context_info = MessageField::some(contexto);
+                    let mut msg = wa::Message::default();
+                    msg.extended_text_message = MessageField::some(corpo);
+                    cliente.send_message(destino, msg).await
+                }
+                None => cliente.send_text(destino, texto.clone()).await,
+            };
+            let r = match envio {
                 Ok(feito) => Ok(feito.message_id.to_string()),
                 Err(e) => Err(format!("Não enviou: {e}")),
             };
-            let _ = ev.send(Ev::Enviada(format!("{jid}\n{texto}"), r));
+            let _ = ev.send(Ev::Enviada(format!("{jid}\n{cita_id}\n{texto}"), r));
         });
     }
 }
@@ -1553,6 +1742,9 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                 match cmd {
                     Comando::Abrir => {
                         aba_aberta = true;
+                        if m.r.estado == Estado::Pronto {
+                            m.presenca_propria(true);
+                        }
                         let pareado = !m.a.eu.is_empty() && arquivo_sessao().exists();
                         if pareado && m.bot.is_none() {
                             m.r.estado = Estado::Conectando;
@@ -1566,6 +1758,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                     Comando::Fechar => {
                         aba_aberta = false;
                         m.aberta.clear();
+                        m.presenca_propria(false);
                         m.publicar();
                     }
                     Comando::Entrar => {
@@ -1589,7 +1782,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.publicar();
                     }
                     Comando::Conversa(jid) => m.abrir_conversa(jid).await,
-                    Comando::Enviar { chave, texto } => m.enviar(chave, texto),
+                    Comando::Enviar { chave, texto, responde } => m.enviar(chave, texto, responde),
                     Comando::BaixarMidia(jid, arte) => m.baixar_agora(&jid, &arte),
                     Comando::Ligar(jid) => m.ligar_para(jid),
                     Comando::Atender => m.atender(),
@@ -1628,8 +1821,45 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.sujo = true;
                         m.r.estado = Estado::Pronto;
                         m.r.aviso.clear();
+                        m.presenca_pedida.clear();
                         m.publicar();
                         m.procurar_numeros();
+                        if aba_aberta {
+                            m.presenca_propria(true);
+                        }
+                    }
+                    Ev::Recibo(chat, ids, estado) => {
+                        // A conversa pode estar guardada pelo número e o recibo vir pelo LID (ou o contrário).
+                        let alvos: Vec<String> = m.ids(&chat).map(str::to_string).chain(m.a.numeros.iter().filter(|(_, n)| **n == chat).map(|(l, _)| l.clone())).collect();
+                        let mut mudou = false;
+                        for alvo in alvos {
+                            if let Some(c) = m.a.chats.get_mut(&alvo) {
+                                for msg in c.msgs.iter_mut().filter(|x| x.minha && ids.contains(&x.id)) {
+                                    if estado > msg.estado {
+                                        msg.estado = estado;
+                                        mudou = true;
+                                    }
+                                }
+                            }
+                        }
+                        if mudou {
+                            m.sujo = true;
+                            m.publicar();
+                        }
+                    }
+                    Ev::Presenca(jid, online, visto) => {
+                        let anterior = m.presencas.get(&jid).copied();
+                        let visto = if visto == 0 && !online { anterior.map_or(0, |p| if p.0 { agora() } else { p.1 }) } else { visto };
+                        m.presencas.insert(jid, (online, visto));
+                        m.publicar();
+                    }
+                    Ev::Digitando(chat, quem, tipo) => {
+                        if tipo == 0 {
+                            m.digitando.remove(&chat);
+                        } else {
+                            m.digitando.insert(chat, (quem, tipo));
+                        }
+                        m.publicar();
                     }
                     Ev::Caiu(aviso) => {
                         m.r.aviso = aviso;
@@ -1789,11 +2019,14 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                     }
                     Ev::Enviada(chave, r) => {
                         m.r.enviando = false;
-                        let (jid, texto) = chave.split_once('\n').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+                        let mut partes = chave.splitn(3, '\n');
+                        let (jid, cita_id, texto) = (partes.next().unwrap_or("").to_string(), partes.next().unwrap_or("").to_string(), partes.next().unwrap_or("").to_string());
                         match r {
                             Ok(id) => {
                                 let grupo = eh_grupo(&jid);
-                                let msg = Msg { id, texto, minha: true, ts: agora(), ..Default::default() };
+                                let citada = m.a.chats.get(&jid).and_then(|c| c.msgs.iter().find(|q| !cita_id.is_empty() && q.id == cita_id)).map(|q| (q.de.clone(), q.texto.chars().take(200).collect::<String>()));
+                                let (cita_de, cita_texto) = citada.unwrap_or_default();
+                                let msg = Msg { id, texto, minha: true, ts: agora(), estado: 1, cita_id, cita_de, cita_texto, ..Default::default() };
                                 m.juntar(jid, Chat { grupo, ts: msg.ts, msgs: vec![msg], ..Default::default() });
                                 m.sujo = true;
                             }
@@ -1840,6 +2073,29 @@ mod tests {
         assert!(!conversa_valida("status@broadcast"));
         assert!(!conversa_valida("123@newsletter"));
         assert!(conversa_valida("5511@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn sinais_de_entrega_nunca_voltam_para_tras() {
+        assert_eq!((estado_do_status(Some(2)), estado_do_status(Some(3)), estado_do_status(Some(4)), estado_do_status(Some(5)), estado_do_status(None)), (1, 2, 3, 3, 0));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (avisos, _a) = std::sync::mpsc::channel();
+        let mut m = Mundo::novo(Arc::default(), Arc::default(), tx, avisos, Arquivo::default());
+        let msg = |estado| Msg { id: "x".into(), texto: "oi".into(), minha: true, ts: 1, estado, ..Default::default() };
+        m.juntar("a".into(), Chat { msgs: vec![msg(3)], ..Default::default() });
+        // O histórico chega depois com um status mais velho: a lida continua lida.
+        m.juntar("a".into(), Chat { msgs: vec![msg(1)], ..Default::default() });
+        assert_eq!(m.a.chats["a"].msgs[0].estado, 3);
+        m.juntar("b".into(), Chat { msgs: vec![msg(1)], ..Default::default() });
+        m.juntar("b".into(), Chat { msgs: vec![msg(2)], ..Default::default() });
+        assert_eq!(m.a.chats["b"].msgs[0].estado, 2);
+    }
+
+    #[test]
+    fn visto_por_ultimo_diz_hoje_ou_a_data() {
+        let agora = agora();
+        assert!(visto_por_ultimo(agora - 60, agora).starts_with("visto por último hoje às "));
+        assert!(visto_por_ultimo(agora - 9 * 86_400, agora).starts_with("visto por último em "));
     }
 
     #[test]

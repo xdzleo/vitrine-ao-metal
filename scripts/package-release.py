@@ -29,7 +29,7 @@ def main():
     out = ROOT / "artifacts/releases" / version
     out.mkdir(parents=True, exist_ok=True)
     payload = {}
-    for name in ["vitrine.exe", "steam_achievements.exe", "dstorage.dll", "dstoragecore.dll"]:
+    for name in ["vitrine.exe", "vitrine_cli.exe", "steam_achievements.exe", "dstorage.dll", "dstoragecore.dll"]:
         data = (built / name).read_bytes()
         assert data[:2] == b"MZ" and len(data) > 4096, name
         payload[name] = data

@@ -58,6 +58,13 @@ pub struct Mensagem {
     /// Onde o original (foto ou vídeo) fica no disco depois de baixado; vazio
     /// para o que não abre.
     pub arquivo: String,
+    /// O id da mensagem no serviço (para responder citando).
+    pub id: String,
+    /// Nas minhas, no WhatsApp: 1 enviada, 2 entregue, 3 lida (0: não mostra).
+    pub estado: u8,
+    /// A mensagem que esta responde: quem escreveu e o começo do texto.
+    pub cita_autor: String,
+    pub cita_texto: String,
 }
 
 /// Um convite para jogo ou para party que chegou.
@@ -738,6 +745,10 @@ pub struct Tela {
     pub busca_texto: String,
     /// Quantas mensagens acima da última a conversa rolou.
     pub rolagem: usize,
+    /// No chat, o seletor está numa mensagem (a `rolagem` diz qual, contando do pé).
+    pub selecionando: bool,
+    /// Respondendo a uma mensagem: (id, quem escreveu, texto).
+    pub respondendo: Option<(String, String, String)>,
     /// O pedido de recusa armado (dois apertos).
     pub recusar_armado: String,
     /// O que o teclado confirmou, para o laço mandar ao serviço.

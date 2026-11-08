@@ -43,6 +43,7 @@ mod controller_glyphs;
 mod steam_art;
 mod debrid;
 mod download;
+mod download_cli;
 mod torrent;
 mod dstorage;
 mod launch;
@@ -55,6 +56,7 @@ mod capture_pipe;
 mod session_store;
 mod system_network;
 mod system_panel;
+mod remote_play;
 mod update_store;
 mod updater;
 mod secrets;
@@ -80,6 +82,8 @@ mod ponte_steam;
 mod monitor_activation;
 mod interception;
 mod perfil_screen;
+mod recomp;
+mod recomp_screen;
 mod toast_estilos;
 mod discord;
 mod whatsapp;
@@ -108,6 +112,7 @@ mod settings_screen;
 mod system_icons;
 mod sound;
 mod sources;
+mod launchbox;
 mod steam;
 mod steam_account;
 mod text;
@@ -1245,6 +1250,11 @@ fn main() -> windows::core::Result<()> {
     if std::env::args().any(|a| a == "--login-steam") {
         steam_loja::run_login(std::env::args().any(|a| a == "--silencioso"));
     }
+    // A sessão cliente do jogo remoto: processo próprio, credencial pelo stdin.
+    if std::env::args().nth(1).as_deref() == Some("--remote-client") {
+        let code = match remote_play::client_main() { Ok(()) => 0, Err(e) => { eprintln!("jogo remoto: {e}"); 1 } };
+        std::process::exit(code);
+    }
     unsafe { run() }
 }
 
@@ -1489,6 +1499,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--simular-debrid" => simulate_debrid = true,
             "--preview-game" => { preview_game = args.next().and_then(|v|v.parse().ok()); open_detail = true; }
             "--tab" => open_tab = args.next(),
+            "--recomp-sel" => { args.next(); },
             "--busca" => open_query = args.next(),
             "--teclado" => open_keyboard = true,
             "--foco-cabecalho" => header_focus = args.next().and_then(|v| v.parse().ok()),
@@ -2714,6 +2725,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let sources = sources::Service::start();
     let sessions = game_session::Service::start();
     let system_panel=system_panel::Service::start(hwnd,console_test);
+    // Só nasce quando a página abre: não pesa na abertura da Vitrine.
+    let mut remote:Option<remote_play::Service>=None;
+    let mut remote_last:Option<system_panel::Snapshot>=None;
     let capture=game_capture::Service::start(hwnd);
     let mut metric_at=Instant::now()-std::time::Duration::from_secs(2);
     let mut display_modal=false;
@@ -2777,6 +2791,7 @@ unsafe fn run() -> windows::core::Result<()> {
     mem_mark("servicos iniciados");
     let mut downloads_version = 0u64;
     downloads.send(download::Command::Carregar);
+    let mut cli_inbox = download_cli::Inbox::open(catalogue.root()).ok();
     /* A VARIÁVEL DE BORDA, e não uma linha incondicional: mandar
      * `Olhando(tela == Downloads)` a cada passagem seriam centenas de comandos
      * por segundo num canal ilimitado acordando a thread — a regressão de
@@ -3033,6 +3048,34 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             ui.social.sel = 2;
             ui.social.no_chat = true;
+            /* `--whatsapp-conversa-exemplo`: a conversa a dois com a Ana, online, com os
+             * sinais de entrega e uma resposta citada; `--whatsapp-selecao` escolhe a
+             * penúltima mensagem; `--whatsapp-responder` abre o teclado respondendo. */
+            if std::env::args().any(|a| a == "--whatsapp-conversa-exemplo") {
+                let w = &mut ui.social.whatsapp;
+                w.conversa_com = "5511987654321@s.whatsapp.net".into();
+                w.presenca = "online".into();
+                w.lista[1].online = true;
+                let m = |t: &str, eu: bool, h: &str, estado: u8, id: &str| Mensagem { texto: t.into(), minha: eu, hora: h.into(), estado, id: id.into(), ..Default::default() };
+                w.mensagens = vec![
+                    m("Oi! Vai jogar hoje?", false, "20:30", 0, "a1"),
+                    m("Vou sim, lá pelas 22h", true, "20:31", 3, "a2"),
+                    m("Instalei o jogo novo pela Vitrine", true, "20:32", 3, "a3"),
+                    Mensagem { texto: "Qual? O de corrida?".into(), hora: "20:40".into(), id: "a4".into(), cita_autor: "Você".into(), cita_texto: "Instalei o jogo novo pela Vitrine".into(), ..Default::default() },
+                    m("Esse mesmo, chama o pessoal", true, "20:41", 2, "a5"),
+                    m("Fechou, até mais tarde", true, "20:42", 1, "a6"),
+                ];
+                ui.social.sel = 1;
+                if std::env::args().any(|a| a == "--whatsapp-selecao") {
+                    ui.social.selecionando = true;
+                    ui.social.rolagem = 2;
+                }
+                if std::env::args().any(|a| a == "--whatsapp-responder") {
+                    ui.social.respondendo = Some(("a4".into(), "Ana".into(), "Qual? O de corrida?".into()));
+                    ui.social.rascunho = "Esse mesmo, bora ".into();
+                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+                }
+            }
         }
         // A chamada por cima: tocando, ou em curso num grupo (com o cartão de mensagem).
         if shot.is_some() && std::env::args().any(|a| a == "--whatsapp-chamando-exemplo") {
@@ -3213,6 +3256,34 @@ unsafe fn run() -> windows::core::Result<()> {
     if let Some(dir)=&console_test_dir{let _=std::fs::create_dir_all(dir);}
     let mut console_capture:Option<String>=None;
     let mut frame = 0u64;
+    /* A ABA RECOMP: o serviço nasce depois do primeiro quadro (nada dele pesa na
+     * abertura), relê as cópias ao entrar na aba e manda o retrato quando muda. */
+    let mut recomp_srv: Option<recomp::Servico> = None;
+    let mut recomp_visto = 0u64;
+    let mut recomp_na_aba = false;
+    /* CAPTURA DA ABA RECOMP: o catalogo chega pelo servico em outra thread, e a
+     * captura sai no segundo quadro. Aqui, so na captura, espera o primeiro retrato
+     * (ate 90 s, com o catalogo do GitHub) para a foto mostrar a lista de verdade. */
+    if shot.is_some() && ui.screen == layout::Screen::Library && ui.source_filter == recomp_screen::ABA {
+        let srv = recomp::Servico::iniciar();
+        srv.enviar(recomp::Comando::Carregar { candidatos: recomp_candidatos(&lib), raiz: pasta_download.join("Recomp"), atualizar: false });
+        let fim = Instant::now() + std::time::Duration::from_secs(90);
+        while Instant::now() < fim {
+            if let Some(r) = srv.poll(&mut recomp_visto) {
+                let pronto = !r.jogos.is_empty() && !r.carregando;
+                ui.recomp = r;
+                if pronto { break; }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // `--recomp-sel <texto>`: a captura já com o port que tem esse nome em foco.
+        if let Some(alvo) = std::env::args().skip_while(|a| a != "--recomp-sel").nth(1) {
+            let alvo = alvo.to_lowercase();
+            if let Some(i) = ui.recomp.jogos.iter().position(|l| l.titulo.to_lowercase().contains(&alvo)) { ui.recomp_sel = i; }
+        }
+        recomp_srv = Some(srv);
+        recomp_na_aba = true;
+    }
     /* O primeiro quadro sempre desenha; dai em diante so quando algo muda.
      * Ver a nota no laco. */
     let notification_scale = (width as f32 / 1920.0).clamp(1.0,3.0);
@@ -3291,6 +3362,12 @@ unsafe fn run() -> windows::core::Result<()> {
 
     while running {
         if frame == 0 { boot_mark("laco: inicio"); }
+        if let Some(inbox) = cli_inbox.as_mut() {
+            match inbox.take() {
+                Ok(requests) => for request in requests { downloads.send(download::Command::Cli(request)); },
+                Err(error) => { eprintln!("CLI: {error}"); cli_inbox=None; },
+            }
+        }
         let filters_before = (ui.source_filter, ui.mode);
         jogo_sem_foco::permitir(ui.games_background && ui.monitors.len() > 1 && !background_test && !console_test
             && !DASHBOARD_REQUESTED.with(std::cell::Cell::get));
@@ -3379,6 +3456,52 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         while let Some(snapshot)=capture.poll(){ui.capture=snapshot;dirty=true;}
+        {
+            let na_aba = ui.screen == layout::Screen::Library && ui.source_filter == recomp_screen::ABA;
+            let iniciar = recomp_srv.is_none() && frame > 0 && !background_test;
+            if iniciar { recomp_srv = Some(recomp::Servico::iniciar()); }
+            if iniciar || (na_aba && !recomp_na_aba) {
+                if let Some(srv) = recomp_srv.as_ref() {
+                    srv.enviar(recomp::Comando::Carregar { candidatos: recomp_candidatos(&lib), raiz: pasta_download.join("Recomp"), atualizar: false });
+                }
+            }
+            recomp_na_aba = na_aba;
+            if let Some(r) = recomp_srv.as_ref().and_then(|s| s.poll(&mut recomp_visto)) {
+                ui.recomp = r;
+                ui.recomp_sel = ui.recomp_sel.min(ui.recomp.jogos.len().saturating_sub(1));
+                if recomp_na_biblioteca(&mut lib, &ui.recomp) {
+                    covers_dirty = true;
+                    order = lib.sorted_by_title();
+                    visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                    ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                    console_layout::refresh_home(&mut ui, &lib, &order);
+                }
+                dirty = true;
+            }
+            if let (Some(pedido), Some(srv)) = (ui.recomp_pedido.take(), recomp_srv.as_ref()) {
+                match pedido {
+                    recomp_screen::Pedido::Construir(repo) => srv.enviar(recomp::Comando::Construir(repo)),
+                    recomp_screen::Pedido::Cancelar(repo) => srv.enviar(recomp::Comando::Cancelar(repo)),
+                    recomp_screen::Pedido::Caminho(repo, caminho) => srv.enviar(recomp::Comando::Caminho(repo, caminho)),
+                    recomp_screen::Pedido::Atualizar => srv.enviar(recomp::Comando::Carregar {
+                        candidatos: recomp_candidatos(&lib), raiz: pasta_download.join("Recomp"), atualizar: true }),
+                    /* JOGAR É O MESMO CAMINHO DE QUALQUER JOGO: a sessão tira a Vitrine
+                     * da frente, acompanha o processo e conta o tempo de jogo. */
+                    recomp_screen::Pedido::Jogar(repo) => {
+                        if let Some((nome, alvo)) = ui.recomp.jogos.iter().find(|l| l.repo == repo)
+                            .and_then(|l| l.jogar.first().map(|j| (l.titulo.clone(), j.1.clone())))
+                        {
+                            let game = game_session::Game { name: nome, target: alvo, ..Default::default() };
+                            ui.status = format!("Abrindo {}...", game.name);
+                            bridge.send(ui_bridge::Command::Watch { name: game.name.clone(), target: game.target.clone(), steam_id: 0 });
+                            last_game = Some(game.clone());
+                            sessions.send(game_session::Command::Launch(game));
+                        }
+                    }
+                }
+                dirty = true;
+            }
+        }
         if ((ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Performance&&VISIVEL.with(std::cell::Cell::get))||(easy.enabled&&active_game.is_some()))&&metric_at.elapsed()>=std::time::Duration::from_secs(1){
             metric_at=Instant::now();sessions.send(game_session::Command::Metrics);
         }
@@ -3408,6 +3531,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 },
                 Event::EmulatorsBack=>{ui.screen=layout::Screen::Settings;ui.system.busy=false;},
                 Event::Snapshot(snapshot)=>if ui.system.page==snapshot.page{
+                    let snapshot=if snapshot.page==system_panel::Page::Remote{remote_last.clone().unwrap_or(snapshot)}else{snapshot};
                     let key=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.key.clone());
                     ui.system.selected=key.and_then(|key|snapshot.rows.iter().position(|r|r.key==key)).unwrap_or(0);
                     ui.system.snapshot=snapshot;ui.system.busy=false;
@@ -3418,6 +3542,16 @@ unsafe fn run() -> windows::core::Result<()> {
                     if kept{restart_requested=true;running=false;}else{focus_dashboard(hwnd);}
                 }
             }
+        }
+        if ui.screen==layout::Screen::SystemPanel&&ui.system.page==system_panel::Page::Remote&&remote.is_none(){remote=Some(remote_play::Service::start(console_test));}
+        while let Some(snapshot)=remote.as_ref().and_then(|r|r.poll()){
+            dirty=true;
+            if ui.system.page==system_panel::Page::Remote{
+                let key=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.key.clone());
+                ui.system.selected=key.and_then(|key|snapshot.rows.iter().position(|r|r.key==key)).unwrap_or(0);
+                ui.system.snapshot=snapshot.clone();ui.system.busy=false;
+            }
+            remote_last=Some(snapshot);
         }
         if display_modal{
             while events.pop().is_some(){}
@@ -4142,8 +4276,8 @@ unsafe fn run() -> windows::core::Result<()> {
             // Foreground handoff retries are bounded to 500 ms after Guide.
             if FOCUS_RETURN.with(|v|v.get().is_some()) { wait.after(std::time::Duration::from_millis(50)); }
             if idle_seconds>0 { wait.at(wall_at_first_frame.checked_add(std::time::Duration::from_secs(idle_seconds))); }
-            let mut handles=[HANDLE::default();2];let mut count=0;
-            for handle in [Some(events.wake_handle()),worker_wake].into_iter().flatten() {
+            let mut handles=[HANDLE::default();3];let mut count=0;
+            for handle in [Some(events.wake_handle()),worker_wake,cli_inbox.as_ref().map(download_cli::Inbox::handle)].into_iter().flatten() {
                 if !handle.is_invalid() { handles[count]=handle;count+=1; }
             }
             // Preserve correctness if the OS could not allocate either event.
@@ -4496,6 +4630,11 @@ unsafe fn run() -> windows::core::Result<()> {
                             if network.needs_password(){ui.system.typing=Some(network);ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
                             else{ui.system.busy=system_panel.send(system_panel::Command::Connect(network,zeroize::Zeroizing::new(String::new())));}
                         },
+                        system_panel::Action::Remote(remote_play::Action::Login)=>{ui.system.remote_login.begin();ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));},
+                        system_panel::Action::Remote(remote_play::Action::ConnectId)=>{ui.system.remote_peer=true;ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));},
+                        system_panel::Action::Remote(remote_play::Action::CopyId(peer))=>{ui.system.snapshot.message=if sources::set_clipboard_text(&peer){format!("ID {peer} copiado. Mande para quem vai se conectar.")}else{"Não foi possível copiar o ID.".into()};},
+                        system_panel::Action::Remote(remote_play::Action::PasteId)=>{match sources::clipboard_text().map(|t|t.trim().to_owned()).filter(|t|!t.is_empty()){Some(peer)=>{if let Some(r)=&remote{r.send(remote_play::Action::Connect(peer));}},None=>ui.system.snapshot.message="Copie primeiro o ID do outro computador.".into()}},
+                        system_panel::Action::Remote(action)=>{if !remote.as_ref().is_some_and(|r|r.send(action)){ui.system.snapshot.message="O jogo remoto está ocupado; tente de novo.".into();}},
                         system_panel::Action::Folder(path)=>{downloads.send(download::Command::Pasta(path.clone()));ui.system.snapshot.message=format!("Destino selecionado: {path}");},
                     }}}
                 }
@@ -4561,9 +4700,10 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut folder_submit,
         );
         if let Some(texto) = ui.social.enviar.take() {
+            let responde = ui.social.respondendo.take().map(|r| r.0);
             if let Some(p) = ui.social.selecionada() {
                 if ui.social.aba == xbox_social::ABA_WHATSAPP {
-                    whatsapp.send(whatsapp::Comando::Enviar { chave: p.xuid.clone(), texto });
+                    whatsapp.send(whatsapp::Comando::Enviar { chave: p.xuid.clone(), texto, responde });
                 } else if ui.social.aba == xbox_social::ABA_DISCORD {
                     discord.send(discord::Comando::Enviar { chave: p.xuid.clone(), texto });
                 } else {
@@ -4585,6 +4725,12 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.system.submit=false;
             if ui.system.ra_step==1{ui.system.ra_user=std::mem::take(&mut ui.system.draft);ui.system.ra_step=2;ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
             else if ui.system.ra_step==2{ui.system.ra_step=0;let user=std::mem::take(&mut ui.system.ra_user);ui.system.busy=system_panel.send(system_panel::Command::RaLogin(user,zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))));}
+            else if ui.system.remote_login.step>0{
+                let value=std::mem::take(&mut ui.system.draft);
+                if let Some(login)=ui.system.remote_login.submit(value){if !remote.as_ref().is_some_and(|r|r.login(login)){ui.system.snapshot.message="O jogo remoto está ocupado; tente de novo.".into();}}
+                else{ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
+            }
+            else if ui.system.remote_peer{ui.system.remote_peer=false;let peer=std::mem::take(&mut ui.system.draft);if let Some(r)=&remote{r.send(remote_play::Action::Connect(peer));}}
             else if ui.system.update_token{ui.system.update_token=false;ui.system.busy=system_panel.send(system_panel::Command::UpdateToken(zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))))}
             else if let Some(network)=ui.system.typing.take(){ui.system.busy=system_panel.send(system_panel::Command::Connect(network,zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))));}
         }
@@ -5025,7 +5171,7 @@ unsafe fn run() -> windows::core::Result<()> {
             && input_screen == layout::Screen::Library
             && !keyboard_was_open && ui.keyboard.is_none()
         {
-            if pending.favorite {
+            if pending.favorite && ui.source_filter != recomp_screen::ABA {
                 if let Some(&game) = visible.get(ui.selected) {
                     let game = game as usize;
                     lib.favorite[game] = !lib.favorite[game];
@@ -6898,13 +7044,53 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         return;
     }
     if t.no_chat {
-        if p.back || p.left > 0 {
-            t.no_chat = false;
+        if p.back && (t.selecionando || t.respondendo.is_some()) {
+            // B primeiro tira a seleção (e a resposta armada); de novo, sai da conversa.
+            t.selecionando = false;
+            t.respondendo = None;
             t.rolagem = 0;
             return;
         }
+        if p.back || p.left > 0 {
+            t.no_chat = false;
+            t.rolagem = 0;
+            t.selecionando = false;
+            t.respondendo = None;
+            return;
+        }
         let total_msgs = t.conversa().1.len();
-        t.rolagem = (t.rolagem + p.up as usize).saturating_sub(p.down as usize).min(total_msgs.saturating_sub(1));
+        /* O SELETOR: cima entra nas mensagens pela mais nova e sobe; baixo desce e,
+         * passando da mais nova, solta a seleção. A selecionada fica no pé. */
+        for _ in 0..p.up {
+            if !t.selecionando {
+                t.selecionando = total_msgs > 0;
+                t.rolagem = 0;
+            } else {
+                t.rolagem = (t.rolagem + 1).min(total_msgs.saturating_sub(1));
+            }
+        }
+        for _ in 0..p.down {
+            if t.rolagem == 0 {
+                t.selecionando = false;
+            } else {
+                t.rolagem -= 1;
+            }
+        }
+        /* A COM UMA MENSAGEM SELECIONADA RESPONDE A ELA (WhatsApp): a citação vai
+         * junto do que for escrito. */
+        if p.accept && t.selecionando && no_zap {
+            let (_, mensagens, _, _) = t.conversa();
+            let alvo = total_msgs.checked_sub(1 + t.rolagem).and_then(|i| mensagens.get(i)).filter(|m| !m.id.is_empty());
+            if let Some(m) = alvo {
+                let autor = if m.minha { "Você".to_string() } else if m.autor.is_empty() { t.selecionada().map(|x| x.gamertag.clone()).unwrap_or_default() } else { m.autor.clone() };
+                let texto = if !m.legenda.is_empty() { m.legenda.clone() } else { m.texto.clone() };
+                t.respondendo = Some((m.id.clone(), autor, texto));
+                t.selecionando = false;
+                t.rolagem = 0;
+                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+                return;
+            }
+        }
         /* X ABRE A FOTO OU O VÍDEO da mensagem no pé da conversa (a que a rolagem
          * deixou embaixo), na tela cheia. */
         if p.favorite && no_zap {
@@ -7179,6 +7365,7 @@ fn apply_input(
             layout::Typing::DownloadFolder => &mut ui.folder_draft,
             layout::Typing::Chat => &mut ui.social.rascunho,
             layout::Typing::BuscarAmigo => &mut ui.social.busca_texto,
+            layout::Typing::RecompCaminho => &mut ui.recomp_caminho,
         };
 
         if let Some(ch) = typed {
@@ -7205,7 +7392,7 @@ fn apply_input(
         if confirm || cancel {
             if cancel {
                 match target {
-                    layout::Typing::SystemText => {use zeroize::Zeroize;ui.system.draft.zeroize();ui.system.typing=None;ui.system.update_token=false;ui.system.ra_step=0;ui.system.ra_user.clear();},
+                    layout::Typing::SystemText => {use zeroize::Zeroize;ui.system.draft.zeroize();ui.system.typing=None;ui.system.update_token=false;ui.system.ra_step=0;ui.system.ra_user.clear();ui.system.remote_login.cancel();ui.system.remote_peer=false;},
                     layout::Typing::BridgeText => {ui.bridge.draft.clear();ui.bridge.editing=None;},
                     layout::Typing::Search => ui.query.clear(),
                     layout::Typing::SourceUrl => ui.source_draft.clear(),
@@ -7214,6 +7401,7 @@ fn apply_input(
                     // O rascunho da mensagem fica: B só fecha o teclado.
                     layout::Typing::Chat => {}
                     layout::Typing::BuscarAmigo => {}
+                    layout::Typing::RecompCaminho => ui.recomp_caminho.clear(),
                 }
             }
             if confirm && target == layout::Typing::Chat && !ui.social.rascunho.trim().is_empty() {
@@ -7243,6 +7431,11 @@ fn apply_input(
             {
                 *folder_submit = Some(std::mem::take(&mut ui.folder_draft));
             }
+            if confirm && target == layout::Typing::RecompCaminho && !ui.recomp_caminho.trim().is_empty() {
+                if let Some(l) = ui.recomp.jogos.get(ui.recomp_sel) {
+                    ui.recomp_pedido = Some(recomp_screen::Pedido::Caminho(l.repo.clone(), std::mem::take(&mut ui.recomp_caminho)));
+                }
+            }
             if confirm && target==layout::Typing::SystemText {ui.system.submit=true;}
             if confirm && target==layout::Typing::BridgeText {ui.bridge.submit=true;}
             ui.keyboard = None;
@@ -7258,6 +7451,18 @@ fn apply_input(
     }
 
     if matches!(ui.screen,layout::Screen::UiBridge|layout::Screen::Console|layout::Screen::SystemPanel) {return;}
+    /* A ABA RECOMP tem lista própria: cima e baixo andam nos ports, A instala ou
+     * joga, Y diz onde está a cópia, X atualiza o catálogo (ou cancela a instalação).
+     * Da primeira linha, cima vai para as abas, como na grade. */
+    if ui.screen == layout::Screen::Library && ui.source_filter == recomp_screen::ABA && ui.focus == Focus::Grid {
+        if recomp_screen::entrada(ui, pending.up, pending.down, pending.accept, pending.favorite, pending.toggle_search, pending.back) {
+            return;
+        }
+        if pending.up > 0 {
+            ui.focus = Focus::Sources(ui.source_filter);
+            return;
+        }
+    }
     if pending.toggle_search && ui.screen == layout::Screen::Library {
         /* `Y` ABRE O TECLADO, e não só o foco no campo. Focar um campo de texto
          * sem teclado é o que existia antes, e com um controle na mão isso é um
@@ -9269,4 +9474,49 @@ mod navegar_conquistas {
         eprintln!("fileiras: {vistos:?}");
         assert_eq!(*vistos.last().unwrap(), 29usize.div_ceil(3) - 3, "chega na última janela");
     }
+}
+
+/// O que a biblioteca tem, para a aba Recomp achar a cópia: (nome, caminho) de cada
+/// jogo com um caminho de verdade no disco (instalados e ROMs dos Clássicos).
+fn recomp_candidatos(lib: &library::Library) -> Vec<(String, std::path::PathBuf)> {
+    (0..lib.len())
+        .filter(|&i| !matches!(lib.source[i], library::Source::Catalogue | library::Source::Recomp))
+        .filter(|&i| { let t = lib.target(i); t.len() > 3 && t.as_bytes()[1] == b':' })
+        .map(|i| (lib.title(i).to_owned(), std::path::PathBuf::from(lib.target(i))))
+        .collect()
+}
+
+/// Os ports instalados entram na biblioteca como jogos (`Source::Recomp`), com o atalho
+/// de jogar como alvo: aparecem na Home, contam tempo de jogo e abrem como qualquer
+/// outro. Devolve se a biblioteca mudou.
+fn recomp_na_biblioteca(lib: &mut library::Library, r: &recomp::Retrato) -> bool {
+    let mut quer: Vec<(String, String)> = r.jogos.iter().filter(|l| l.instalado())
+        .filter_map(|l| l.jogar.first().map(|j| (l.titulo.clone(), j.1.clone()))).collect();
+    let mut tem: Vec<(String, String)> = (0..lib.len()).filter(|&i| lib.source[i] == library::Source::Recomp)
+        .map(|i| (lib.title(i).to_owned(), lib.target(i).to_owned())).collect();
+    quer.sort();
+    tem.sort();
+    if quer == tem {
+        return false;
+    }
+    let antigos: std::collections::HashMap<String, usize> = (0..lib.len())
+        .filter(|&i| lib.source[i] == library::Source::Recomp).map(|i| (lib.target(i).to_owned(), i)).collect();
+    let mut novo = library::Library::default();
+    for i in 0..lib.len() {
+        if lib.source[i] != library::Source::Recomp {
+            lib.copy_entry(i, &mut novo);
+        }
+    }
+    for (nome, alvo) in quer {
+        match antigos.get(&alvo) {
+            Some(&i) => lib.copy_entry(i, &mut novo),
+            None => {
+                let n = novo.len();
+                novo.push(&nome, library::Source::Recomp, 0, 0);
+                novo.set_target(n, &alvo);
+            }
+        }
+    }
+    *lib = novo;
+    true
 }

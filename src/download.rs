@@ -155,6 +155,8 @@ pub struct Snapshot {
 /* ------------------------------------------------------------------ */
 
 pub enum Command {
+    /// Pedido local do cliente de terminal, confirmado após persistir a fila.
+    Cli(crate::download_cli::Pending),
     /// Conciliação de abertura: lê o disco e monta a fila.
     Carregar,
     Enfileirar {
@@ -1045,6 +1047,45 @@ async fn tratar(
 ) {
     let agora = mundo.agora();
     match comando {
+        Command::Cli(pending) => {
+            let response = match &pending.request {
+                crate::download_cli::Request::Download { title, uri } => {
+                    if let Err(error) = pending.request.validate() {
+                        serde_json::json!({"ok":false,"error":error})
+                    } else if !mundo.dona_da_fila {
+                        serde_json::json!({"ok":false,"error":"Outra Vitrine está com a fila."})
+                    } else {
+                        let id = queue::identidade(uri).0;
+                        let existing = mundo.fila.get(id).is_some();
+                        enfileirar(mundo, title, uri, None, agora);
+                        let persisted = std::fs::read_to_string(caminho_da_tarefa(mundo,id)).ok()
+                            .and_then(|s|queue::parse(&s).ok()).is_some_and(|j|j.id==id && queue::identidade(&j.uri).0==id);
+                        if persisted {
+                            serde_json::json!({"ok":true,"id":format!("{id:016x}"),"title":title,
+                                "already_queued":existing,"folder":mundo.fila.get(id).map(|j|j.pasta.to_string_lossy().into_owned())})
+                        } else {
+                            serde_json::json!({"ok":false,"error":"Não foi possível confirmar a gravação da tarefa."})
+                        }
+                    }
+                }
+                crate::download_cli::Request::Queue => {
+                    let lines = montar_linhas(mundo);
+                    let jobs:Vec<_> = mundo.fila.jobs().iter().map(|job| {
+                        let line = lines.iter().find(|l|l.id==job.id);
+                        let done = job.feitos() + mundo.progresso.get(&job.id).map(|v|v.load(Ordering::Relaxed))
+                            .or_else(||mundo.torrent_parado.get(&job.id).copied()).unwrap_or(0);
+                        let live = mundo.vivos.get(&job.id).filter(|_|job.state==State::Transferindo);
+                        serde_json::json!({"id":format!("{:016x}",job.id),"title":job.titulo,"folder":job.pasta,
+                            "status":line.map(|l|l.rotulo.as_str()).unwrap_or(""),"reason":line.map(|l|l.motivo.as_str()).unwrap_or(""),
+                            "downloaded_bytes":done,"total_bytes":job.total,
+                            "bytes_per_second":live.map(|v|v.velocidade.load(Ordering::Relaxed)).unwrap_or(0),
+                            "peers":live.map(|v|v.pares.load(Ordering::Relaxed)).unwrap_or(0)})
+                    }).collect();
+                    serde_json::json!({"ok":true,"owns_queue":mundo.dona_da_fila,"jobs":jobs})
+                }
+            };
+            if let Err(error) = pending.reply(response) { mundo.status=format!("Não confirmei o pedido CLI: {error}"); }
+        }
         Command::Carregar => {carregar(mundo);retomar_extracoes(mundo);retomar_instalacoes(mundo);instalar_pendentes(mundo);validar_conta(mundo).await;},
         Command::TorrentSize(id,total)=>{if let Some(job)=mundo.fila.get_mut(id){job.total=total;}},
         Command::Enfileirar { titulo, uri } => enfileirar(mundo, &titulo, &uri, None, agora),
@@ -2745,6 +2786,60 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_download_persists_deduplicates_and_reports_real_progress() {
+        use crate::download_cli::{Inbox, Request};
+        use std::io::{Read, Write};
+        use std::time::Instant;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://127.0.0.1:{}/cli-payload.bin", listener.local_addr().unwrap().port());
+        let payload = vec![0x5au8; 256 * 1024];
+        let expected = payload.clone();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = [0u8; 8192];
+            let _ = socket.read(&mut request).unwrap();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).unwrap();
+            socket.write_all(&payload).unwrap();
+        });
+        let root = temp("cli-roundtrip");
+        let service = Service::start(root.clone());
+        service.send(Command::Carregar);
+        let mut inbox = Inbox::open(&root).unwrap();
+        let send = |inbox: &mut Inbox, request: Request| {
+            let ticket = crate::download_cli::submit(&root, &request).unwrap();
+            assert_eq!(unsafe { windows::Win32::System::Threading::WaitForSingleObject(inbox.handle(), 2000) }, windows::Win32::Foundation::WAIT_OBJECT_0);
+            for pending in inbox.take().unwrap() { service.send(Command::Cli(pending)); }
+            ticket.wait(Duration::from_secs(5)).unwrap()
+        };
+        let request = Request::Download { title:"CLI local fixture".into(), uri };
+        let first = send(&mut inbox, request.clone());
+        assert_eq!(first["ok"],true);
+        let id = first["id"].as_str().unwrap();
+        let saved = std::fs::read_to_string(root.join("baixando").join(format!("{id}.tarefa"))).unwrap();
+        assert_eq!(format!("{:016x}", queue::parse(&saved).unwrap().id), id);
+        let repeated = send(&mut inbox, request);
+        assert_eq!(repeated["id"],first["id"]);
+        assert_eq!(repeated["already_queued"],true);
+        let until = Instant::now()+Duration::from_secs(5);
+        loop {
+            let queue = send(&mut inbox, Request::Queue);
+            assert_eq!(queue["ok"],true);
+            assert_eq!(queue["jobs"].as_array().unwrap().len(),1);
+            let job = &queue["jobs"][0];
+            if job["status"]=="PRONTA" {
+                assert_eq!(job["downloaded_bytes"].as_u64(),Some(expected.len() as u64));
+                let folder = std::path::PathBuf::from(job["folder"].as_str().unwrap());
+                assert_eq!(std::fs::read(folder.join("cli-payload.bin")).unwrap(),expected);
+                break;
+            }
+            assert!(Instant::now()<until,"{}",queue);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        server.join().unwrap();
+    }
+
     #[test]
     #[ignore = "scripts/torrent-local-smoke.py supplies an isolated local peer"]
     fn torrent_queue_local_peer(){

@@ -182,6 +182,7 @@ fn source_word(source: Source) -> &'static str {
         Source::Local => "NESTE PC",
         Source::Classics => "CLÁSSICO",
         Source::Catalogue => "CATÁLOGO",
+        Source::Recomp => "RECOMP",
     }
 }
 
@@ -191,6 +192,7 @@ fn source_glyph(index: usize) -> char {
         1 => icon::GAME,
         2 => icon::CLOUD,
         3 => icon::SHOP,
+        5 => icon::GAME,
         _ => icon::RESTORE,
     }
 }
@@ -374,6 +376,14 @@ pub fn draw_library(
 
     top_bar(list, theme, atlas, fonts, ui, f);
     tabs(list, atlas, fonts, ui, f);
+
+    /* A ABA RECOMP não é grade: é a lista dos ports e o painel do que está em foco. */
+    if ui.source_filter == crate::recomp_screen::ABA {
+        crate::recomp_screen::draw(list, atlas, fonts, ui, f, height, light);
+        let legendas = crate::recomp_screen::legendas(ui);
+        footer(list, atlas, fonts, ui, f, height, light, &legendas);
+        return;
+    }
 
     let g = grid(width, height, visible.len());
     list.set_clip_band(g.y - CLIP_SLACK * s, g.y + g.height + CLIP_SLACK * s);
@@ -900,6 +910,7 @@ fn placeholder(
         Source::Xbox => 2,
         Source::Catalogue => 3,
         Source::Classics => 4,
+        Source::Recomp => 5,
         Source::Local => 0,
     };
     let size = w * 0.30;

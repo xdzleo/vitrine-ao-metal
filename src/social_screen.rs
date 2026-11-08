@@ -80,6 +80,32 @@ fn paragrafo(list: &mut QuadList, font: &Font, x: f32, mut y: f32, texto: &str, 
     y
 }
 
+/// Os sinais de entrega de uma mensagem minha, a partir de `x`: um tique (enviada),
+/// dois (entregue), dois azuis (lida). Devolve a largura ocupada.
+fn sinais(list: &mut QuadList, icons: &Font, x: f32, y: f32, linha: f32, estado: u8, s: f32) -> f32 {
+    if estado == 0 {
+        return 0.0;
+    }
+    let g = 19.0 * s;
+    let cor = if estado >= 3 { crate::theme::rgb(0x4fc3f7) } else { alpha(glass::WHITE, 0.85) };
+    let gy = y + (linha - g) * 0.5;
+    crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, x, gy, g, cor);
+    if estado >= 2 {
+        crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, x + 8.0 * s, gy, g, cor);
+        return g + 8.0 * s;
+    }
+    g
+}
+
+/// Largura que os sinais vão ocupar (para o balão reservar o lugar).
+fn largura_sinais(estado: u8, s: f32) -> f32 {
+    match estado {
+        0 => 0.0,
+        1 => 19.0 * s + 6.0 * s,
+        _ => 27.0 * s + 6.0 * s,
+    }
+}
+
 fn contar_linhas(font: &Font, texto: &str, max: f32) -> usize {
     let mut n = 0;
     quebrar(font, texto, max, |_| n += 1);
@@ -361,7 +387,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
     let dicas = match (t.aba, t.no_chat) {
-        (ABA_WHATSAPP, true) => "[A] Escrever   [X] Abrir foto ou vídeo   [Y] Ligar   [DPAD] Rolar   [B] Voltar à lista",
+        (ABA_WHATSAPP, true) if t.selecionando => "[A] Responder   [X] Abrir foto ou vídeo   [DPAD] Escolher   [B] Soltar a mensagem",
+        (ABA_WHATSAPP, true) => "[A] Escrever   [DPAD] Escolher mensagem   [Y] Ligar   [B] Voltar à lista",
         (0, true) | (ABA_DISCORD, true) => "[A] Escrever   [DPAD] Rolar   [B] Voltar à lista",
         (ABA_WHATSAPP, false) if !t.recusar_armado.is_empty() => "[X] Aperte de novo para desconectar este PC do WhatsApp   [B] Cancelar",
         (ABA_WHATSAPP, false) if d.estado == Estado::Desconectado => "[A] Conectar com QR code   [LB] [RB] Abas   [B] Voltar",
@@ -392,8 +419,15 @@ fn cabecalho(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, p:
     foto(list, px + 32.0 * s, y0 + 28.0 * s, d, slot, accent, s);
     let tx = px + 32.0 * s + d + 22.0 * s;
     text(list, title, tx, y0 + 30.0 * s, &p.gamertag, pw - (tx - px) - 40.0 * s, glass::TEXT);
-    text(list, micro, tx, y0 + 30.0 * s + title.line_height + 4.0 * s, &p.presenca, pw - (tx - px) - 40.0 * s,
-        if p.online { mix_color(online, glass::WHITE, 0.35) } else { glass::SOFT });
+    // No WhatsApp, a conversa aberta mostra "online", "digitando..." ou "visto por último...".
+    let zap = &ui.social.whatsapp;
+    let (linha, ativa) = if ui.social.aba == ABA_WHATSAPP && zap.conversa_com == p.xuid && !zap.presenca.is_empty() {
+        (zap.presenca.as_str(), zap.presenca == "online" || zap.presenca.ends_with("..."))
+    } else {
+        (p.presenca.as_str(), p.online)
+    };
+    text(list, micro, tx, y0 + 30.0 * s + title.line_height + 4.0 * s, linha, pw - (tx - px) - 40.0 * s,
+        if ativa { mix_color(online, glass::WHITE, 0.35) } else { glass::SOFT });
     y0 + 28.0 * s + d + 24.0 * s
 }
 
@@ -432,11 +466,22 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         (t.rascunho.as_str(), glass::TEXT)
     };
     text(list, body, caixa_x + 30.0 * s, caixa_y + (caixa_h - body.line_height) * 0.5, escrito, caixa_w - 220.0 * s, cor);
-    list.prompt(micro, ui, caixa_x + caixa_w - 170.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5,
-        if t.no_chat { "[A] Escrever" } else { "[DPAD] Abrir" }, glass::SOFT);
+    let dica = if !t.no_chat { "[DPAD] Abrir" } else if t.selecionando && servico_whatsapp { "[A] Responder" } else { "[A] Escrever" };
+    list.prompt(micro, ui, caixa_x + caixa_w - 190.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5, dica, glass::SOFT);
 
-    // As mensagens, de baixo para cima, recortadas entre o cabeçalho e a caixa.
-    let baixo = caixa_y - 18.0 * s;
+    // Respondendo a uma mensagem: a citação numa faixa logo acima da caixa.
+    let mut baixo = caixa_y - 18.0 * s;
+    if let (Some((_, autor, citado)), true) = (t.respondendo.as_ref(), servico_whatsapp) {
+        let fh = micro_bold.line_height + micro.line_height + 18.0 * s;
+        let fy = caixa_y - 10.0 * s - fh;
+        list.glass(caixa_x, fy, caixa_w, fh, alpha(glass::WHITE, 0.07), alpha(accent, 0.7), 1.2 * s, 18.0 * s);
+        list.rect(caixa_x + 14.0 * s, fy + 10.0 * s, 4.0 * s, fh - 20.0 * s, accent, 2.0 * s);
+        text(list, micro_bold, caixa_x + 30.0 * s, fy + 9.0 * s, &format!("Respondendo a {autor}"), caixa_w - 200.0 * s, mix_color(accent, glass::WHITE, 0.55));
+        let linha = citado.lines().next().unwrap_or("");
+        text(list, micro, caixa_x + 30.0 * s, fy + 9.0 * s + micro_bold.line_height, linha, caixa_w - 200.0 * s, glass::SOFT);
+        list.prompt(micro, ui, caixa_x + caixa_w - 170.0 * s, fy + (fh - micro.line_height) * 0.5, "[B] Cancelar", glass::SOFT);
+        baixo = fy - 14.0 * s;
+    }
     if conversa_com != p.xuid && t.servico().is_some() && !t.no_chat {
         text(list, micro, px + 48.0 * s, baixo - micro.line_height - 10.0 * s, "Aperte A para abrir a conversa.", pw - 96.0 * s, glass::SOFT);
         return;
@@ -454,13 +499,23 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let lh = body.line_height;
     list.set_clip_band(topo, baixo);
     list.clipped(|list| {
-        let mut y = baixo;
+        // Com o seletor, a conversa sobe um pouco para o contorno da escolhida caber inteiro.
+        let mut y = baixo - if t.selecionando && t.no_chat { 12.0 * s } else { 0.0 };
         let fim = mensagens.len().saturating_sub(t.rolagem.min(mensagens.len().saturating_sub(1)));
         for (k, m) in mensagens[..fim].iter().rev().enumerate() {
             if y < topo {
                 break;
             }
             let no_pe = k == 0;
+            let escolhida = no_pe && t.no_chat && t.selecionando;
+            let realce = |list: &mut QuadList, x: f32, y: f32, w: f32, h: f32| {
+                // O seletor: só um contorno em volta do balão, afastado dele, sem brilho por cima.
+                if escolhida {
+                    let folga = 7.0 * s;
+                    list.bordered(x - folga, y - folga, w + folga * 2.0, h + folga * 2.0, [0.0; 4], glass::WHITE, 3.0 * s, 22.0 * s + folga);
+                }
+            };
+            let tw = if m.minha { largura_sinais(m.estado, s) } else { 0.0 };
             // Em grupo e canal, o nome de quem escreveu vai em cima do balão e,
             // no WhatsApp, a foto da pessoa ao lado.
             let em_grupo = p.xuid.starts_with("c:") || p.presenca.starts_with("Grupo");
@@ -525,7 +580,9 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
                         ly += lh;
                     });
                 }
-                list.text(micro, x + w - pad - micro.measure(&m.hora), ly, &m.hora, glass::SOFT);
+                list.text(micro, x + w - pad - tw - micro.measure(&m.hora), ly, &m.hora, glass::SOFT);
+                sinais(list, icons, x + w - pad - tw + 6.0 * s, ly, micro.line_height, m.estado, s);
+                realce(list, x, y, w, h);
                 y -= 12.0 * s;
                 continue;
             }
@@ -536,8 +593,12 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
                 y -= h;
                 let x = if m.minha { px + pw - 40.0 * s - lado } else { px + 40.0 * s + recuo };
                 list.icon(x, y, lado, lado, fatia as u32, 18.0 * s);
-                let hx = if m.minha { x + lado - micro.measure(&m.hora) } else { x };
+                let hx = if m.minha { x + lado - tw - micro.measure(&m.hora) } else { x };
                 list.text(micro, hx, y + lado + 4.0 * s, &m.hora, glass::SOFT);
+                if m.minha {
+                    sinais(list, icons, x + lado - tw + 6.0 * s, y + lado + 4.0 * s, micro.line_height, m.estado, s);
+                }
+                realce(list, x, y, lado, h);
                 y -= 12.0 * s;
                 continue;
             }
@@ -546,9 +607,16 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             let n = contar_linhas(body, texto, max_bolha - pad * 2.0);
             let mut largura: f32 = 0.0;
             quebrar(body, texto, max_bolha - pad * 2.0, |l| largura = largura.max(body.measure(l)));
-            let w = (largura + pad * 2.0).max(micro.measure(&m.hora) + pad * 2.0).max(90.0 * s);
+            let w = (largura + pad * 2.0).max(micro.measure(&m.hora) + tw + pad * 2.0).max(90.0 * s);
             let w = if com_autor { w.max(micro.measure(&m.autor) + pad * 2.0) } else { w };
-            let h = n as f32 * lh + pad * 1.4 + micro.line_height + if com_autor { micro.line_height } else { 0.0 };
+            // A mensagem citada (resposta), num quadro dentro do balão.
+            let cita = !m.cita_texto.is_empty();
+            let cita_h = if cita { micro_bold.line_height + micro.line_height + 16.0 * s } else { 0.0 };
+            let w = if cita {
+                let cw = micro_bold.measure(&m.cita_autor).max(micro.measure(m.cita_texto.lines().next().unwrap_or(""))) + pad * 2.0 + 24.0 * s;
+                w.max(cw.min(max_bolha))
+            } else { w };
+            let h = n as f32 * lh + pad * 1.4 + micro.line_height + if com_autor { micro.line_height } else { 0.0 } + if cita { cita_h + 8.0 * s } else { 0.0 };
             y -= h;
             let x = if m.minha { px + pw - 40.0 * s - w } else { px + 40.0 * s + recuo };
             if m.minha {
@@ -561,11 +629,21 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
                 list.text(micro, x + pad, ly, &m.autor, mix_color(accent, glass::WHITE, 0.55));
                 ly += micro.line_height;
             }
+            if cita {
+                let (cx, cwid) = (x + pad * 0.6, w - pad * 1.2);
+                list.rect(cx, ly, cwid, cita_h, alpha(glass::INK, 0.30), 12.0 * s);
+                list.rect(cx, ly, 4.0 * s, cita_h, mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
+                text(list, micro_bold, cx + 14.0 * s, ly + 8.0 * s, &m.cita_autor, cwid - 24.0 * s, mix_color(accent, glass::WHITE, 0.55));
+                text(list, micro, cx + 14.0 * s, ly + 8.0 * s + micro_bold.line_height, m.cita_texto.lines().next().unwrap_or(""), cwid - 24.0 * s, glass::SOFT);
+                ly += cita_h + 8.0 * s;
+            }
             quebrar(body, texto, max_bolha - pad * 2.0, |l| {
                 list.text(body, x + pad, ly, l, glass::TEXT);
                 ly += lh;
             });
-            list.text(micro, x + w - pad - micro.measure(&m.hora), ly, &m.hora, glass::SOFT);
+            list.text(micro, x + w - pad - tw - micro.measure(&m.hora), ly, &m.hora, glass::SOFT);
+            sinais(list, icons, x + w - pad - tw + 6.0 * s, ly, micro.line_height, m.estado, s);
+            realce(list, x, y, w, h);
             y -= 12.0 * s;
         }
     });

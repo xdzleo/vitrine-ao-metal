@@ -1065,6 +1065,7 @@ pub fn draw_system(
         Page::Boot => icon::POWER,
         Page::Updates => icon::REFRESH,
         Page::Emulators => icon::LIBRARY,
+        Page::Remote => icon::GAME,
     };
     let palette = |i: usize| {
         glass::tint(match Page::ALL.get(i).copied().unwrap_or(Page::Emulators) {
@@ -1075,6 +1076,7 @@ pub fn draw_system(
             Page::Updates => 1,
             Page::Audio => 3,
             Page::Emulators => 8,
+            Page::Remote => 6,
         })
     };
     let m = &ui.motion;
