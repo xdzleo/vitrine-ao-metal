@@ -812,6 +812,132 @@ impl CapturaTela {
     }
 }
 
+/* ------------------------------------------------------------------------ */
+/* O som do PC, para a transmissão                                            */
+/* ------------------------------------------------------------------------ */
+
+/// 48 kHz estéreo: o Opus do som da transmissão, como o do Discord.
+pub const TAXA_TELA: u32 = 48_000;
+
+#[windows::core::implement(windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler, windows::Win32::System::Com::IAgileObject)]
+struct Ativou(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+
+impl windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler_Impl for Ativou_Impl {
+    fn ActivateCompleted(&self, _: Option<&windows::Win32::Media::Audio::IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        if let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+}
+
+impl windows::Win32::System::Com::IAgileObject_Impl for Ativou_Impl {}
+
+/// Tudo o que o PC toca, MENOS a própria Vitrine (e o que ela abriu): é o "som do
+/// app" do Go Live do Discord. Sem isso, quem está na chamada ouviria a própria voz
+/// de volta, saindo da caixa daqui para dentro da transmissão. É a captura por
+/// processo do WASAPI (Windows 10 2004 em diante).
+pub struct SomDoPc {
+    cliente: windows::Win32::Media::Audio::IAudioClient,
+    captura: windows::Win32::Media::Audio::IAudioCaptureClient,
+    evento: windows::Win32::Foundation::HANDLE,
+}
+
+// O cliente de áudio mora na linha que o abriu, mas é ágil: pode ir para outra.
+unsafe impl Send for SomDoPc {}
+
+impl SomDoPc {
+    pub fn abrir() -> Result<Self, String> {
+        use windows::Win32::Media::Audio::*;
+        use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
+        unsafe {
+            let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                        TargetProcessId: GetCurrentProcessId(),
+                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    },
+                },
+            };
+            // Um PROPVARIANT do tipo VT_BLOB apontando para os parâmetros.
+            #[repr(C)]
+            struct Blob {
+                vt: u16,
+                reservado: [u16; 3],
+                tamanho: u32,
+                _alinha: u32,
+                dados: *const u8,
+            }
+            let blob = Blob { vt: 65, reservado: [0; 3], tamanho: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, _alinha: 0, dados: &params as *const _ as *const u8 };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let aviso: IActivateAudioInterfaceCompletionHandler = Ativou(Mutex::new(Some(tx))).into();
+            let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&blob as *const Blob as *const windows::core::PROPVARIANT), &aviso)
+                .map_err(|e| format!("O som do PC não abriu ({e})."))?;
+            rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|_| "O som do PC não respondeu.".to_string())?;
+            let mut hr = windows::core::HRESULT(0);
+            let mut unk: Option<windows::core::IUnknown> = None;
+            op.GetActivateResult(&mut hr, &mut unk).map_err(|e| e.to_string())?;
+            hr.ok().map_err(|e| format!("O som do PC não abriu ({e})."))?;
+            let cliente: IAudioClient = unk.ok_or("sem cliente de áudio")?.cast().map_err(|e| e.to_string())?;
+            let formato = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 2,
+                nSamplesPerSec: TAXA_TELA,
+                nAvgBytesPerSec: TAXA_TELA * 4,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            cliente
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2_000_000, 0, &formato, None)
+                .map_err(|e| format!("O som do PC não abriu ({e})."))?;
+            let evento = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
+            cliente.SetEventHandle(evento).map_err(|e| e.to_string())?;
+            let captura: IAudioCaptureClient = cliente.GetService().map_err(|e| e.to_string())?;
+            cliente.Start().map_err(|e| e.to_string())?;
+            Ok(Self { cliente, captura, evento })
+        }
+    }
+
+    /// Espera até `ms` e devolve o que chegou: 48 kHz estéreo, amostras intercaladas.
+    /// Com nada tocando no PC, pode voltar vazio.
+    pub fn ler(&mut self, ms: u32) -> Result<Vec<i16>, String> {
+        use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
+        let mut saida = Vec::new();
+        unsafe {
+            let _ = windows::Win32::System::Threading::WaitForSingleObject(self.evento, ms);
+            loop {
+                let n = self.captura.GetNextPacketSize().map_err(|e| format!("O som do PC parou ({e})."))?;
+                if n == 0 {
+                    break;
+                }
+                let mut p = std::ptr::null_mut();
+                let mut quadros = 0u32;
+                let mut flags = 0u32;
+                self.captura.GetBuffer(&mut p, &mut quadros, &mut flags, None, None).map_err(|e| e.to_string())?;
+                let amostras = quadros as usize * 2;
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null() {
+                    saida.extend(std::iter::repeat_n(0i16, amostras));
+                } else {
+                    saida.extend_from_slice(std::slice::from_raw_parts(p as *const i16, amostras));
+                }
+                let _ = self.captura.ReleaseBuffer(quadros);
+            }
+        }
+        Ok(saida)
+    }
+}
+
+impl Drop for SomDoPc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.cliente.Stop();
+            let _ = windows::Win32::Foundation::CloseHandle(self.evento);
+        }
+    }
+}
+
 /// De onde vem o vídeo que esta conta manda.
 pub enum Fonte {
     Camera(Camera),
@@ -937,6 +1063,25 @@ mod tests {
         let px = |x: usize, y: usize| &tela[(y * W + x) * 4..(y * W + x) * 4 + 3];
         assert!(px(W / 2, H / 2).iter().all(|c| (120..140).contains(c)), "o vídeo de quem fala no meio");
         assert!(px(W - 40, H - 40).iter().all(|c| *c > 240), "a câmera daqui no canto");
+    }
+
+    /// O som do PC de verdade (sem a Vitrine): abre e lê um segundo. Com nada tocando,
+    /// chega silêncio (ou nada). `cargo test som_do_pc -- --ignored`.
+    #[test]
+    #[ignore = "abre o som do PC de verdade"]
+    fn som_do_pc_abre_e_le() {
+        iniciar();
+        let mut som = SomDoPc::abrir().expect("som do PC");
+        let mut total = 0usize;
+        let mut pico = 0i16;
+        let inicio = std::time::Instant::now();
+        while inicio.elapsed() < std::time::Duration::from_secs(1) {
+            let a = som.ler(50).expect("leitura");
+            pico = pico.max(a.iter().map(|s| s.saturating_abs()).max().unwrap_or(0));
+            total += a.len();
+        }
+        eprintln!("{total} amostras em 1 s (48 kHz estéreo = 96000), pico {pico}");
+        assert!(total % 2 == 0);
     }
 
     /// A tela de verdade: captura, codifica como a transmissão, empacota e decodifica.

@@ -311,6 +311,8 @@ struct Comum {
     pedir_chave: AtomicBool,
     /// Para a linha do vídeo (os pacotes de vídeo que chegam).
     video: Mutex<Option<std_mpsc::Sender<Entrada>>>,
+    /// O som que chega é de uma transmissão (48 kHz estéreo), não de voz.
+    estereo: bool,
 }
 
 /// O que a linha do vídeo recebe.
@@ -399,6 +401,7 @@ pub async fn rodar(d: Destino, ordens: mpsc::UnboundedReceiver<Ordem>, avisos: m
         camera: AtomicBool::new(false),
         pedir_chave: AtomicBool::new(false),
         video: Mutex::new(None),
+        estereo: d.assistir,
     });
     let mut v = Voz {
         reconhecidos: HashSet::from([d.eu]),
@@ -853,6 +856,11 @@ impl Voz {
             return;
         }
         let (c, a) = (self.comum.clone(), self.avisos.clone());
+        if tela {
+            // Junto da tela vai o som do PC (sem a própria Vitrine), como no Discord.
+            let (c2, u2, cf2) = (self.comum.clone(), udp.clone(), cifra.clone());
+            let _ = std::thread::Builder::new().name("vitrine-discord-som-tela".into()).spawn(move || linha_do_som_da_tela(c2, u2, cf2));
+        }
         let _ = std::thread::Builder::new().name("vitrine-discord-camera".into()).spawn(move || linha_da_camera(c, udp, cifra, a, tela));
     }
 
@@ -873,7 +881,8 @@ impl Voz {
 async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
     let mut b = vec![0u8; 2048];
     let mut decodificadores: HashMap<u32, opus::Decoder> = HashMap::new();
-    let mut pcm = vec![0i16; TAXA as usize / 10];
+    let (taxa, canais, opus_canais) = if c.estereo { (48_000u32, 2usize, opus::Channels::Stereo) } else { (TAXA, 1, opus::Channels::Mono) };
+    let mut pcm = vec![0i16; taxa as usize / 5 * canais];
     while c.vivo.load(Ordering::Relaxed) {
         let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), udp.recv(&mut b)).await else { continue };
         if n >= 2 && (200..=206).contains(&b[1]) {
@@ -914,7 +923,7 @@ async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
         }
         let dec = match decodificadores.entry(ssrc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => match opus::Decoder::new(TAXA, opus::Channels::Mono) {
+            std::collections::hash_map::Entry::Vacant(e) => match opus::Decoder::new(taxa, opus_canais) {
                 Ok(d) => e.insert(d),
                 Err(_) => continue,
             },
@@ -922,9 +931,9 @@ async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
         if let Ok(k) = dec.decode(&quadro, &mut pcm, false) {
             let mut filas = travar(&c.filas);
             let fila = filas.entry(ssrc).or_default();
-            fila.extend(&pcm[..k]);
+            fila.extend(&pcm[..k * canais]);
             // Mais de meio segundo atrasado: joga fora o velho (melhor que ficar para trás).
-            while fila.len() > TAXA as usize / 2 {
+            while fila.len() > taxa as usize / 2 * canais {
                 fila.pop_front();
             }
         }
@@ -933,19 +942,21 @@ async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
 
 /// A cada 20 ms, soma o que cada pessoa falou e manda para o alto-falante.
 async fn misturar(c: Arc<Comum>, eco: som::Eco) {
-    let Ok(caixa) = som::alto_falante(eco) else {
+    // Voz: 20 ms de 16 kHz mono. Transmissão: 20 ms de 48 kHz estéreo.
+    let (caixa, quadro_n) = if c.estereo { (som::alto_falante_estereo(), 960 * 2) } else { (som::alto_falante(eco), QUADRO) };
+    let Ok(caixa) = caixa else {
         eprintln!("discord voz: sem alto-falante");
         return;
     };
     let mut passo = tokio::time::interval(Duration::from_millis(20));
     while c.vivo.load(Ordering::Relaxed) {
         passo.tick().await;
-        let mut soma = [0i32; QUADRO];
+        let mut soma = vec![0i32; quadro_n];
         let mut alguem = false;
         {
             let mut filas = travar(&c.filas);
             for fila in filas.values_mut() {
-                if fila.len() < QUADRO {
+                if fila.len() < quadro_n {
                     continue;
                 }
                 alguem = true;
@@ -1278,6 +1289,63 @@ fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifr
     }
     c.camera.store(false, Ordering::Relaxed);
     let _ = avisos.send(Aviso::Camera(Ok(false)));
+}
+
+/// O som do PC na transmissão: captura (sem a Vitrine), Opus de 48 kHz estéreo,
+/// DAVE e RTP, marcado como SOUNDSHARE (o som de contexto do Go Live, sem o anel
+/// de quem fala).
+fn linha_do_som_da_tela(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>) {
+    video::iniciar();
+    let mut pc = match video::SomDoPc::abrir() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("discord transmissão: {e}");
+            return;
+        }
+    };
+    let Ok(mut cod) = opus::Encoder::new(video::TAXA_TELA, opus::Channels::Stereo, opus::Application::Audio) else { return };
+    let _ = cod.set_bitrate(opus::Bitrate::Bits(128_000));
+    let ssrc = c.ssrc.load(Ordering::Relaxed);
+    let _ = c.ws.send(texto(json!({"op": 5, "d": {"speaking": 2, "delay": 0, "ssrc": ssrc}})));
+    let mut seq: u16 = rand::random();
+    let mut carimbo: u32 = rand::random();
+    let mut resto: Vec<i16> = Vec::with_capacity(9600);
+    let mut saida = vec![0u8; 4000];
+    // 20 ms de 48 kHz estéreo.
+    const PASSO: usize = 960 * 2;
+    while c.vivo.load(Ordering::Relaxed) && c.camera.load(Ordering::Relaxed) {
+        match pc.ler(100) {
+            Ok(a) => resto.extend(a),
+            Err(e) => {
+                eprintln!("discord transmissão: {e}");
+                break;
+            }
+        }
+        while resto.len() >= PASSO {
+            let pedaco: Vec<i16> = resto.drain(..PASSO).collect();
+            let Ok(n) = cod.encode(&pedaco, &mut saida) else { continue };
+            let mut carga = saida[..n].to_vec();
+            {
+                let mut g = travar(&c.dave);
+                if let Some(s) = g.as_mut().filter(|s| c.dave_pronto(s)) {
+                    if !s.can_encrypt() {
+                        continue;
+                    }
+                    match s.encrypt_opus(&carga) {
+                        Ok(cifrado) => carga = cifrado.into_owned(),
+                        Err(_) => continue,
+                    }
+                }
+            }
+            let h = cabecalho_rtp(seq, carimbo, ssrc);
+            if let Some(p) = cifra.selar(&h, &carga, c.contador.fetch_add(1, Ordering::Relaxed)) {
+                let _ = udp.send(&p);
+            }
+            seq = seq.wrapping_add(1);
+            carimbo = carimbo.wrapping_add(PASSO_RTP);
+        }
+    }
+    let _ = c.ws.send(texto(json!({"op": 5, "d": {"speaking": 0, "delay": 0, "ssrc": ssrc}})));
 }
 
 #[cfg(test)]

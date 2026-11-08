@@ -293,6 +293,95 @@ pub fn alto_falante(eco: Eco) -> Resultado<async_channel::Sender<Vec<i16>>> {
     Ok(tx)
 }
 
+/// O alto-falante em ESTÉREO, para o som de uma transmissão do Discord: entram
+/// quadros de 48 kHz com as amostras intercaladas (esquerda, direita).
+pub fn alto_falante_estereo() -> Resultado<async_channel::Sender<Vec<i16>>> {
+    const DE: u32 = 48_000;
+    let host = cpal::default_host();
+    let device = host.default_output_device().ok_or("Nenhum alto-falante encontrado no Windows.")?;
+    let suportado = device.default_output_config().map_err(|e| format!("O alto-falante não abriu: {e}"))?;
+    let formato = suportado.sample_format();
+    let config: cpal::StreamConfig = suportado.into();
+    let taxa = config.sample_rate;
+    let canais = config.channels as usize;
+    let anel = HeapRb::<i16>::new(taxa as usize * 2);
+    let (mut prod, mut cons) = anel.split();
+    let _ = prod.push_slice(&vec![0i16; taxa as usize / 5]);
+    let (tx, rx) = async_channel::bounded::<Vec<i16>>(64);
+    let acabou = Arc::new(AtomicBool::new(false));
+    {
+        let acabou = acabou.clone();
+        tokio::spawn(async move {
+            let (mut pe, mut pd) = (0.0f64, 0.0f64);
+            let (mut e, mut d, mut se, mut sd, mut junto) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            while let Ok(quadro) = rx.recv().await {
+                e.clear();
+                d.clear();
+                for par in quadro.chunks_exact(2) {
+                    e.push(par[0]);
+                    d.push(par[1]);
+                }
+                se.clear();
+                sd.clear();
+                reamostrar(&e, DE, taxa, &mut pe, &mut se);
+                reamostrar(&d, DE, taxa, &mut pd, &mut sd);
+                junto.clear();
+                for (l, r) in se.iter().zip(sd.iter()) {
+                    junto.push(*l);
+                    junto.push(*r);
+                }
+                let _ = prod.push_slice(&junto);
+            }
+            acabou.store(true, Ordering::Relaxed);
+        });
+    }
+    let _ = std::thread::Builder::new().name("vitrine-discord-som-tela".into()).spawn(move || {
+        macro_rules! abrir {
+            ($t:ty) => {{
+                device.build_output_stream(
+                    config.clone(),
+                    move |dados: &mut [$t], _| {
+                        for quadro in dados.chunks_mut(canais) {
+                            let l = cons.try_pop().unwrap_or(0);
+                            let r = cons.try_pop().unwrap_or(0);
+                            for (i, s) in quadro.iter_mut().enumerate() {
+                                let v = match (canais, i) {
+                                    (1, _) => ((l as i32 + r as i32) / 2) as i16,
+                                    (_, 0) => l,
+                                    (_, 1) => r,
+                                    _ => ((l as i32 + r as i32) / 2) as i16,
+                                };
+                                *s = <$t>::from_sample(v);
+                            }
+                        }
+                    },
+                    |e| eprintln!("discord: erro no alto-falante: {e}"),
+                    None,
+                )
+            }};
+        }
+        let stream = match formato {
+            SampleFormat::I16 => abrir!(i16),
+            SampleFormat::I32 => abrir!(i32),
+            SampleFormat::U16 => abrir!(u16),
+            SampleFormat::F32 => abrir!(f32),
+            SampleFormat::F64 => abrir!(f64),
+            outro => {
+                eprintln!("discord: alto-falante em formato sem suporte: {outro:?}");
+                return;
+            }
+        };
+        let Ok(stream) = stream else { return };
+        if stream.play().is_err() {
+            return;
+        }
+        while !acabou.load(Ordering::Relaxed) {
+            std::thread::park_timeout(Duration::from_millis(250));
+        }
+    });
+    Ok(tx)
+}
+
 fn fluxo_de_saida<C>(device: &cpal::Device, config: &cpal::StreamConfig, formato: SampleFormat, canais: usize, mut cons: C) -> Resultado<cpal::Stream>
 where
     C: ringbuf::traits::Consumer<Item = i16> + Send + 'static,
