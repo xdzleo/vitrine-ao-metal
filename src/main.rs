@@ -3057,8 +3057,14 @@ unsafe fn run() -> windows::core::Result<()> {
             fase: whatsapp::Fase::EmCurso, com: "Squad da Sexta".into(), grupo: true, discord: true, tela: true, camera: true, transmitindo: true,
             inicio: Some(Instant::now() - std::time::Duration::from_secs(95)),
             participantes: vec!["Ana".into(), "Bruno".into()],
+            ao_vivo: vec!["Ana".into()],
             ..Default::default()
         };
+        // Com --discord-tela-cheia-exemplo: assistindo a Ana, em tela cheia.
+        if std::env::args().any(|a| a == "--discord-tela-cheia-exemplo") {
+            ui.social.chamada.assistindo = "Ana".into();
+            ui.social.tela_cheia = true;
+        }
         let degrade = |w: usize, h: usize, u: u8, v: u8| {
             let mut d = vec![0u8; w * h * 3 / 2];
             for y in 0..h { for x in 0..w { d[y * w + x] = (40 + (x + y) * 180 / (w + h)) as u8; } }
@@ -6232,6 +6238,8 @@ unsafe fn run() -> windows::core::Result<()> {
          * baixado: pede uma vez e espera o arquivo aparecer no disco. */
         /* A VÍDEO-CHAMADA DO DISCORD USA A MESMA TEXTURA DA MÍDIA: enquanto ela está na
          * tela, o tocador para e os quadros vêm da chamada. */
+        // Sem vídeo, a tela cheia fecha sozinha (e não volta quando o vídeo voltar).
+        if !ui.social.chamada.tela { ui.social.tela_cheia = false; }
         let video_da_chamada = social_screen::video_da_chamada(&ui);
         let media_wanted = if video_da_chamada { None } else { media_wanted };
         let media_wanted = match ui.social.visor.as_mut().filter(|_| ui.screen == layout::Screen::Social && !video_da_chamada) {
@@ -6949,6 +6957,15 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         if p.filter_next && do_discord {
             discord.send(discord::Comando::Transmitir);
+            return;
+        }
+        // LT assiste a transmissão de quem está ao vivo; A abre o vídeo em tela cheia.
+        if p.filter_prev && do_discord && (!t.chamada.ao_vivo.is_empty() || !t.chamada.assistindo.is_empty()) {
+            discord.send(discord::Comando::Assistir);
+            return;
+        }
+        if do_discord && t.chamada.tela && (p.accept || (p.back && t.tela_cheia)) {
+            t.tela_cheia = !t.tela_cheia && p.accept;
             return;
         }
     }

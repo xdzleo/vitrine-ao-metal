@@ -71,6 +71,8 @@ pub struct Destino {
     pub dave_canal: u64,
     /// É a transmissão da tela (Go Live): só manda vídeo, sem microfone nem alto-falante.
     pub transmissao: bool,
+    /// É a transmissão de outra pessoa: só recebe (o vídeo e o som dela).
+    pub assistir: bool,
 }
 
 pub enum Ordem {
@@ -456,7 +458,7 @@ impl Voz {
             "session_id": self.d.sessao,
             "token": self.d.token,
             "video": true,
-            "streams": [{"type": if self.d.transmissao { "screen" } else { "video" }, "rid": "100", "quality": 100}],
+            "streams": [{"type": if self.d.transmissao || self.d.assistir { "screen" } else { "video" }, "rid": "100", "quality": 100}],
             "max_dave_protocol_version": davey::DAVE_PROTOCOL_VERSION,
         }}))
     }
@@ -696,12 +698,15 @@ impl Voz {
             }
             let (vtx, vrx) = std_mpsc::channel::<Entrada>();
             *travar(&self.comum.video) = Some(vtx);
-            let (c, a, cf) = (self.comum.clone(), self.avisos.clone(), cifra.clone());
-            let _ = std::thread::Builder::new().name("vitrine-discord-video".into()).spawn(move || linha_do_video(c, vrx, padrao, cf, a));
+            let (c, a, cf, principal) = (self.comum.clone(), self.avisos.clone(), cifra.clone(), self.d.assistir);
+            let _ = std::thread::Builder::new().name("vitrine-discord-video".into()).spawn(move || linha_do_video(c, vrx, padrao, cf, a, principal));
             let eco = som::Eco::default();
             self.tarefas.push(tokio::spawn(receber(self.comum.clone(), udp.clone(), cifra.clone())));
             self.tarefas.push(tokio::spawn(misturar(self.comum.clone(), eco.clone())));
-            self.tarefas.push(tokio::spawn(enviar(self.comum.clone(), udp, cifra, self.ssrc, eco)));
+            // Quem assiste não fala na transmissão: sem microfone.
+            if !self.d.assistir {
+                self.tarefas.push(tokio::spawn(enviar(self.comum.clone(), udp, cifra, self.ssrc, eco)));
+            }
         }
         let _ = self.avisos.send(Aviso::Conectada);
     }
@@ -1058,8 +1063,13 @@ fn abrir_dave_video(c: &Comum, dono: Option<u64>, quadro: Vec<u8>) -> Option<Vec
 
 /// Os pacotes de vídeo que chegam viram quadros na tela: remonta, abre o DAVE,
 /// decodifica e compõe com a prévia da câmera daqui.
-fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>) {
+/// `principal`: é a transmissão que esta conta assiste, e ela toma a tela; o vídeo da
+/// chamada só publica quando ninguém está assistindo uma transmissão.
+fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>, principal: bool) {
     video::iniciar();
+    if principal {
+        video::marcar_assistindo(true);
+    }
     struct Fluxo {
         montador: video::Montador,
         dec: Option<video::Decodificador>,
@@ -1134,7 +1144,7 @@ fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::
             havia = ha;
             let _ = avisos.send(Aviso::Video(ha));
         }
-        if sujo && ha && composto.elapsed() >= Duration::from_millis(33) {
+        if sujo && ha && composto.elapsed() >= Duration::from_millis(33) && (principal || !video::assistindo()) {
             let mut ordem: Vec<(&u64, &(video::Nv12, Instant))> = telas.iter().collect();
             ordem.sort_by_key(|(k, _)| **k);
             let remotos: Vec<&video::Nv12> = ordem.iter().map(|(_, (q, _))| q).collect();
@@ -1142,6 +1152,9 @@ fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::
             composto = Instant::now();
             sujo = false;
         }
+    }
+    if principal {
+        video::marcar_assistindo(false);
     }
     let _ = avisos.send(Aviso::Video(false));
 }

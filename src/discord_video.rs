@@ -36,6 +36,16 @@ pub const MTU: usize = 1000;
 /* ------------------------------------------------------------------------ */
 
 static TELA: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// Assistindo a transmissão de alguém: ela toma a tela, e o vídeo da chamada espera.
+static ASSISTINDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn assistindo() -> bool {
+    ASSISTINDO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn marcar_assistindo(sim: bool) {
+    ASSISTINDO.store(sim, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// O último quadro composto (BGRA 1280×720), se há um novo.
 pub fn quadro() -> Option<Vec<u8>> {

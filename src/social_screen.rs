@@ -686,6 +686,21 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
     let pe = height - FOOT_GAP * s - FOOT_H * s - 20.0 * s;
     let mut base_banner = pe;
 
+    /* TELA CHEIA: o vídeo (a transmissão assistida, ou a grade da chamada) cobre
+     * tudo, com só uma linha de dica embaixo. */
+    if ui.social.tela_cheia && video_da_chamada(ui) {
+        list.rect(0.0, 0.0, width, height, [0.0, 0.0, 0.0, 1.0], 0.0);
+        list.media(0.0, 0.0, width, height, 1.0, 0.5, 0.0);
+        let rotulo = if c.assistindo.is_empty() { c.com.clone() } else { format!("{} · ao vivo", c.assistindo) };
+        let dica = format!("{rotulo}      [A] Sair da tela cheia   [LT] {}", if c.assistindo.is_empty() { "Assistir" } else { "Parar de assistir" });
+        let dica = if c.assistindo.is_empty() && c.ao_vivo.is_empty() { format!("{rotulo}      [A] Sair da tela cheia") } else { dica };
+        let dw = largura_do_prompt(list, micro, ui, &dica);
+        let h = 52.0 * s;
+        let (x, y) = ((width - dw) * 0.5 - 24.0 * s, height - h - 24.0 * s);
+        list.glass(x, y, dw + 48.0 * s, h, alpha(glass::INK, 0.7), alpha(verde, 0.6), 1.4 * s, h * 0.5);
+        list.prompt(micro, ui, x + 24.0 * s, y + (h - micro.line_height) * 0.5, &dica, glass::TEXT);
+        return;
+    }
     match c.fase {
         Fase::Nenhuma => {}
         Fase::Chegando => {
@@ -743,12 +758,20 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
                 _ if c.aviso.is_empty() => "Chamada encerrada".to_string(),
                 _ => c.aviso.clone(),
             };
-            let dica_discord = format!(
-                "[Y] Desligar   [X] {}   [MENU] {}   [RT] {}",
-                if c.mudo { "Ativar microfone" } else { "Silenciar" },
-                if c.camera { "Desligar câmera" } else { "Câmera" },
-                if c.transmitindo { "Parar transmissão" } else { "Transmitir tela" },
+            let mut dica_discord = format!(
+                "[Y] Sair   [X] {}   [MENU] {}   [RT] {}",
+                if c.mudo { "Ativar mic" } else { "Mudo" },
+                if c.camera { "Sem câmera" } else { "Câmera" },
+                if c.transmitindo { "Parar tela" } else { "Tela" },
             );
+            if !c.assistindo.is_empty() {
+                dica_discord.push_str("   [LT] Parar de assistir");
+            } else if let Some(quem) = c.ao_vivo.first() {
+                dica_discord.push_str(&format!("   [LT] Assistir {quem}"));
+            }
+            if c.tela {
+                dica_discord.push_str("   [A] Tela cheia");
+            }
             let dica = match c.fase {
                 Fase::Encerrada => "",
                 _ if !no_zap && c.discord => "Amigos › Discord para desligar",
@@ -759,6 +782,7 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             };
             // Transmitindo a tela: a pílula diz, como o "AO VIVO" do Discord.
             let texto = if c.transmitindo && c.fase != Fase::Encerrada { format!("{texto} · AO VIVO") } else { texto };
+            let texto = if !c.assistindo.is_empty() && c.fase != Fase::Encerrada { format!("{texto} · vendo {}", c.assistindo) } else { texto };
             // O aviso da câmera (sem câmera, câmera ocupada...) vai junto do tempo.
             let texto = if c.fase != Fase::Encerrada && !c.aviso.is_empty() { format!("{texto} · {}", c.aviso) } else { texto };
             // O vídeo, por cima da aba do Discord: os outros em grade e esta câmera no canto.
