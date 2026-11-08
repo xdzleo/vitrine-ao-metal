@@ -82,6 +82,7 @@ mod interception;
 mod perfil_screen;
 mod toast_estilos;
 mod discord;
+mod discord_voz;
 mod whatsapp;
 mod whatsapp_audio;
 mod notificacoes;
@@ -2686,6 +2687,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut whatsapp_versao = 0u64;
     let mut whatsapp_aberto = false;
     let mut whatsapp_chamada_v = 0u64;
+    let mut discord_chamada_v = 0u64;
     let mut chamada_segundo = u64::MAX;
     // Nas capturas com dados inventados, o retrato de verdade (vazio) não os substitui.
     let whatsapp_exemplo = shot.is_some() && std::env::args().any(|a| a.starts_with("--whatsapp") && a.ends_with("exemplo"));
@@ -3863,9 +3865,19 @@ unsafe fn run() -> windows::core::Result<()> {
         /* A CHAMADA E AS NOTIFICAÇÕES. Com a Vitrine na frente, a mensagem vira um
          * cartão no canto (menos na própria conversa) e a chamada toma a tela; com
          * ela atrás (num jogo), vão para a central de notificações do Windows. */
+        /* UMA CHAMADA POR VEZ NA TELA: a do WhatsApp ou a do Discord. Cada serviço só
+         * troca a que está na tela quando tem chamada ou quando a da tela é dele. */
         if let Some(c) = whatsapp.poll_chamada(&mut whatsapp_chamada_v).filter(|_| !whatsapp_exemplo) {
-            ui.social.chamada = c;
-            dirty = true;
+            if c.fase != whatsapp::Fase::Nenhuma || !ui.social.chamada.discord {
+                ui.social.chamada = c;
+                dirty = true;
+            }
+        }
+        if let Some(c) = discord.poll_chamada(&mut discord_chamada_v).filter(|_| !whatsapp_exemplo) {
+            if c.fase != whatsapp::Fase::Nenhuma || ui.social.chamada.discord || !ui.social.chamada.ativa() {
+                ui.social.chamada = c;
+                dirty = true;
+            }
         }
         let na_frente = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd };
         while let Some(aviso) = whatsapp.aviso() {
@@ -4505,7 +4517,11 @@ unsafe fn run() -> windows::core::Result<()> {
         /* CHAMADA TOCANDO, EM QUALQUER TELA: A atende e B recusa, antes da tela
          * ver os botões. O resto do controle continua com a tela. */
         if ui.social.chamada.fase == whatsapp::Fase::Chegando && ui.keyboard.is_none() && (pending.accept || pending.back) {
-            whatsapp.send(if pending.accept { whatsapp::Comando::Atender } else { whatsapp::Comando::Recusar });
+            if ui.social.chamada.discord {
+                discord.send(if pending.accept { discord::Comando::Atender } else { discord::Comando::Recusar });
+            } else {
+                whatsapp.send(if pending.accept { whatsapp::Comando::Atender } else { whatsapp::Comando::Recusar });
+            }
             pending = Pending { quit: pending.quit, ..Default::default() };
         }
         if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
@@ -6881,6 +6897,25 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             return;
         }
     }
+    /* NA ABA DO DISCORD, O MESMO: Y liga para a DM (ou entra no canal de voz)
+     * selecionada e desliga; X silencia durante a chamada. */
+    if no_discord && t.discord.estado == discord::Estado::Pronto && !t.no_chat {
+        let do_discord = t.chamada.discord && t.chamada.ativa() && t.chamada.fase != whatsapp::Fase::Chegando;
+        if p.toggle_search {
+            if do_discord {
+                discord.send(discord::Comando::Desligar);
+            } else if !t.chamada.ativa() {
+                if let Some(x) = t.selecionada().filter(|x| x.xuid.starts_with("dm:") || x.xuid.starts_with("v:")) {
+                    discord.send(discord::Comando::Ligar(x.xuid.clone()));
+                }
+            }
+            return;
+        }
+        if p.favorite && do_discord {
+            discord.send(discord::Comando::Mudo);
+            return;
+        }
+    }
     if p.tab_prev || p.tab_next || p.filter_prev || p.filter_next {
         let n = xbox_social::ABAS.len();
         t.trocar_aba(if p.tab_next || p.filter_next { t.aba + 1 } else { t.aba + n - 1 });
@@ -7016,6 +7051,11 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             if xuid == "voltar" || xuid.starts_with("g:") {
                 if p.accept || p.right > 0 {
                     discord.send(discord::Comando::Item(xuid));
+                }
+            } else if xuid.starts_with("v:") {
+                // Canal de voz: A entra (como no Discord); Y também.
+                if p.accept && !t.chamada.ativa() {
+                    discord.send(discord::Comando::Ligar(xuid));
                 }
             } else if p.accept || p.right > 0 || !p.typed.is_empty() {
                 if t.discord.conversa_com != xuid {

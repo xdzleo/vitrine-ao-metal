@@ -117,6 +117,8 @@ pub struct Chamada {
     /// Quem está na chamada em grupo, além desta conta.
     pub participantes: Vec<String>,
     pub aviso: String,
+    /// A chamada é do Discord (a tela e os botões são os mesmos).
+    pub discord: bool,
 }
 
 impl Chamada {

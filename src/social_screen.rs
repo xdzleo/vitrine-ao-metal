@@ -647,7 +647,10 @@ fn largura_do_prompt(list: &mut QuadList, font: &Font, ui: &UiState, texto: &str
     w
 }
 
-/// A chamada do WhatsApp e a mensagem nova, por cima de qualquer tela.
+/// O roxo do Discord, para a chamada dele.
+const DISCORD_COR: [f32; 4] = [0.345, 0.396, 0.949, 1.0];
+
+/// A chamada (do WhatsApp ou do Discord) e a mensagem nova, por cima de qualquer tela.
 ///
 /// CHEGANDO, a chamada toma a tela: véu, cartão no meio, A atende e B recusa
 /// (o laço desvia os botões enquanto toca). DEPOIS, vira uma pílula no alto, que
@@ -657,13 +660,19 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
     use crate::whatsapp::Fase;
     let s = frame(width, height).s;
     let c = &ui.social.chamada;
-    let verde = theme.green;
+    let mut verde = theme.green;
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
     let icons = atlas.font(fonts.system_icons);
-    let no_zap = ui.screen == crate::layout::Screen::Social && ui.social.aba == ABA_WHATSAPP;
+    // A aba da chamada: a do WhatsApp ou a do Discord, conforme de quem ela é.
+    let aba_da_chamada = if c.discord { ABA_DISCORD } else { ABA_WHATSAPP };
+    let no_zap = ui.screen == crate::layout::Screen::Social && ui.social.aba == aba_da_chamada;
+    let servico = if c.discord { "DISCORD" } else { "WHATSAPP" };
+    if c.discord {
+        verde = DISCORD_COR;
+    }
     // A pílula e o cartão moram embaixo, logo acima do rodapé: o alto é da barra e das abas.
     let pe = height - FOOT_GAP * s - FOOT_H * s - 20.0 * s;
     let mut base_banner = pe;
@@ -686,7 +695,8 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             glass::orb(list, ox, oy, d, verde, s);
             symbol(list, icons, icon::PHONE, ox + d * 0.27, oy + d * 0.27, d * 0.46, glass::TEXT);
             let centro = |f: &Font, t: &str| x + (w - f.measure(t)) * 0.5;
-            let rotulo = if c.grupo { "CHAMADA DE VOZ EM GRUPO · WHATSAPP" } else { "CHAMADA DE VOZ · WHATSAPP" };
+            let rotulo = if c.grupo { format!("CHAMADA DE VOZ EM GRUPO · {servico}") } else { format!("CHAMADA DE VOZ · {servico}") };
+            let rotulo = rotulo.as_str();
             let mut ty = oy + d + 40.0 * s;
             list.text(micro_bold, centro(micro_bold, rotulo), ty, rotulo, mix_color(verde, glass::WHITE, 0.4));
             ty += micro_bold.line_height + 8.0 * s;
@@ -726,6 +736,7 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             };
             let dica = match c.fase {
                 Fase::Encerrada => "",
+                _ if !no_zap && c.discord => "Amigos › Discord para desligar",
                 _ if !no_zap => "Amigos › WhatsApp para desligar",
                 _ if c.mudo => "[Y] Desligar   [X] Ativar microfone",
                 _ => "[Y] Desligar   [X] Silenciar",
