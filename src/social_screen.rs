@@ -5,7 +5,7 @@ use crate::{
     console_layout::text,
     glass,
     layout::{Fonts, QuadList, UiState},
-    library_screen::{footer, frame, top_bar, FOOT_GAP, FOOT_H},
+    library_screen::{footer, frame, FOOT_GAP, FOOT_H},
     motion::{self, mix_color},
     settings_screen::symbol,
     system_icons as icon,
@@ -156,7 +156,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let s = f.s;
     let accent = glass::tint(5);
     glass::backdrop_with_art(list, width, height, accent, 0.55, if ui.console_art { 0.16 } else { 0.0 });
-    top_bar(list, theme, atlas, fonts, ui, f);
+    /* SEM A BARRA DO ALTO (Downloads, Ajustes e a conta): aqui o espaço é das
+     * conversas. O título, as abas e os painéis sobem o que ela ocupava. */
+    let sobe = 88.0 * s;
 
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
@@ -170,7 +172,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     /* ---------------- título e abas ---------------- */
     let at = list.mark();
-    let ty = 136.0 * s;
+    let ty = 136.0 * s - sobe;
     // Discord e WhatsApp dividem o desenho: `d` é o retrato do que está aberto.
     let d = t.servico().unwrap_or(&t.discord);
     let no_discord = t.servico().is_some();
@@ -202,7 +204,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     };
     // As abas primeiro: a legenda para antes delas, em vez de passar por baixo.
     let tab_h = 64.0 * s;
-    let tab_y = 158.0 * s;
+    let tab_y = 158.0 * s - sobe;
     let larguras: [f32; ABAS.len()] = std::array::from_fn(|i| body.measure(ABAS[i]) + 64.0 * s);
     let total: f32 = larguras.iter().sum::<f32>() + 12.0 * s;
     let tx0 = f.x + f.w - total - 130.0 * s;
@@ -236,7 +238,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
     /* ---------------- a lista ---------------- */
-    let y0 = 270.0 * s;
+    let y0 = 270.0 * s - sobe;
     let foot_y = height - FOOT_GAP * s - FOOT_H * s;
     let lista_w = 700.0 * s;
     let row_h = 96.0 * s;
