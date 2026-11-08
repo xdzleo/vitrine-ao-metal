@@ -5,12 +5,12 @@
 //!   `serverNonce` (mensagem `WhoAmI`) e avisa mudanças na party (`ShoulderTap`);
 //! - `xodus-cli native-social party` cria, entra, aceita convite, convida e sai, levando a
 //!   oferta WebRTC; a resposta do relay do Xbox chega no documento da party;
-//! - o WebRTC (um canal `control` e 16 trilhas de áudio Opus) roda no WebView2, que é o
-//!   mesmo Chromium que o Nexus usa no Electron (`party_voz.html`).
+//! - o WebRTC (um canal `control` e 16 trilhas de áudio Opus) é Rust puro, em `party_rtc`
+//!   (webrtc-rs e a libopus), sem navegador.
 //!
-//! UM PROCESSO À PARTE, como o login (`login_janela`): o WebView2 precisa do laço de
-//! janelas dele. A Vitrine manda comandos por linha na entrada (`{"op":"criar"}`...) e lê o
-//! estado por linha na saída.
+//! UM PROCESSO À PARTE: o áudio e a rede da party ficam fora da Vitrine, e uma queda aqui
+//! não leva a tela junto. A Vitrine manda comandos por linha na entrada
+//! (`{"op":"criar"}`...) e lê o estado por linha na saída.
 
 use std::io::{BufRead, Write};
 use std::os::windows::process::CommandExt;
@@ -232,7 +232,7 @@ impl Canal {
 }
 
 /// O que chega ao trabalhador da party.
-enum Pedido {
+pub(crate) enum Pedido {
     /// Uma linha da Vitrine.
     Vitrine(Value),
     /// Uma mensagem da página (WebRTC).
@@ -243,40 +243,11 @@ enum Pedido {
     SocketCaiu,
 }
 
-/// O Chrome (ou Edge, ou Brave) instalado: o WebRTC da party roda nele.
-fn navegador() -> Option<PathBuf> {
-    let raizes: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(|v| std::env::var_os(v).map(PathBuf::from)).collect();
-    [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe", r"BraveSoftware\Brave-Browser\Application\brave.exe"]
-        .iter()
-        .flat_map(|c| raizes.iter().map(move |r| r.join(c)))
-        .find(|p| p.is_file())
-}
-
-/// O endereço da página: `localhost` é contexto seguro (microfone) e o CDP a serve
-/// direto, sem servidor de verdade.
-const PAGINA: &str = "http://localhost:47391/party";
-const PONTE: &str = "__party";
-
-/// O Chrome da party: encerrado em qualquer saída (`process::exit` não roda os `Drop`).
-static CHROME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-fn encerrar(codigo: i32) -> ! {
-    let pid = CHROME.load(std::sync::atomic::Ordering::Relaxed);
-    if pid != 0 {
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(CREATE_NO_WINDOW).output();
-    }
-    std::process::exit(codigo)
-}
-
-/* O WEBVIEW2 NÃO SERVE AQUI: numa máquina sem o Edge ele não abre ("Package dependency
- * criteria could not be resolved"), como no login (login_janela). O Chrome instalado,
- * pelo DevTools, roda o mesmo WebRTC. Com janela (fora da tela e minimizada) e não
- * headless: no headless o Chrome não toca áudio. */
 pub fn run() -> ! {
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() else { std::process::exit(2) };
-    let codigo = rt.block_on(async {
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build() else { std::process::exit(2) };
+    rt.block_on(async {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Pedido>();
-        let (js_tx, js_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (voz_tx, voz_rx) = tokio::sync::mpsc::unbounded_channel::<crate::party_rtc::Ordem>();
         {
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -288,139 +259,13 @@ pub fn run() -> ! {
                 // A Vitrine fechou: sai da party e fecha.
                 let _ = tx.send(Pedido::Vitrine(json!({"op": "sair"})));
                 std::thread::sleep(std::time::Duration::from_millis(2500));
-                encerrar(0);
+                std::process::exit(0);
             });
         }
-        tokio::spawn(trabalhador(rx, tx.clone(), js_tx));
-        match navegar(js_rx, tx).await {
-            Ok(()) => 0,
-            Err(e) => {
-                emitir(&json!({"fase": "erro", "erro": format!("O áudio da party não abriu: {e}")}));
-                2
-            }
-        }
+        tokio::spawn(trabalhador(rx, tx.clone(), voz_tx));
+        crate::party_rtc::rodar(voz_rx, tx).await;
     });
-    encerrar(codigo)
-}
-
-async fn navegar(mut js: tokio::sync::mpsc::UnboundedReceiver<String>, tx: tokio::sync::mpsc::UnboundedSender<Pedido>) -> Result<(), String> {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
-    let exe = navegador().ok_or("não há Chrome, Edge nem Brave instalado")?;
-    let perfil = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine").join("party-chrome");
-    let _ = std::fs::create_dir_all(&perfil);
-    let porta = perfil.join("DevToolsActivePort");
-    let _ = std::fs::remove_file(&porta);
-    let mut filho = tokio::process::Command::new(&exe)
-        .args([
-            "--remote-debugging-port=0".to_string(),
-            format!("--user-data-dir={}", perfil.display()),
-            "--no-first-run".into(),
-            "--no-default-browser-check".into(),
-            "--disable-extensions".into(),
-            "--disable-sync".into(),
-            "--disable-default-apps".into(),
-            "--disable-background-timer-throttling".into(),
-            "--disable-renderer-backgrounding".into(),
-            "--disable-backgrounding-occluded-windows".into(),
-            "--use-fake-ui-for-media-stream".into(),
-            "--autoplay-policy=no-user-gesture-required".into(),
-            "--window-position=-32000,-32000".into(),
-            "--window-size=320,240".into(),
-            "--app=about:blank".into(),
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("não abri o navegador: {e}"))?;
-    CHROME.store(filho.id().unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-    let inicio = std::time::Instant::now();
-    let ws_url = loop {
-        if let Ok(texto) = std::fs::read_to_string(&porta) {
-            let mut l = texto.lines();
-            if let (Some(p), Some(c)) = (l.next(), l.next()) {
-                break format!("ws://127.0.0.1:{}{}", p.trim(), c.trim());
-            }
-        }
-        if inicio.elapsed() > std::time::Duration::from_secs(30) {
-            return Err("o navegador não respondeu".into());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    };
-    let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.map_err(|e| format!("DevTools: {e}"))?;
-    let (mut sink, mut stream) = ws.split();
-    let mut proximo = 1u64;
-    let mut sessao: Option<String> = None;
-    macro_rules! enviar {
-        ($metodo:expr, $params:expr) => {{
-            let id = proximo;
-            proximo += 1;
-            let mut msg = json!({ "id": id, "method": $metodo, "params": $params });
-            if let Some(s) = &sessao { msg["sessionId"] = json!(s); }
-            sink.send(Message::Text(msg.to_string())).await.map_err(|e| e.to_string())?;
-            id
-        }};
-    }
-    let pedido_alvos = enviar!("Target.getTargets", json!({}));
-    let (mut pedido_anexo, mut pedido_janela) = (0u64, 0u64);
-    let html = include_str!("party_voz.html");
-    loop {
-        tokio::select! {
-            m = stream.next() => {
-                let Some(m) = m else { break };
-                let Ok(Message::Text(texto)) = m else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&texto) else { continue };
-                if let Some(id) = v["id"].as_u64() {
-                    if id == pedido_alvos {
-                        let alvo = v["result"]["targetInfos"].as_array().and_then(|a| a.iter().find(|t| t["type"] == "page")).and_then(|t| t["targetId"].as_str()).ok_or("o navegador não abriu uma página")?.to_string();
-                        pedido_anexo = enviar!("Target.attachToTarget", json!({"targetId": alvo, "flatten": true}));
-                        pedido_janela = enviar!("Browser.getWindowForTarget", json!({"targetId": alvo}));
-                    } else if id == pedido_janela {
-                        if let Some(w) = v["result"]["windowId"].as_u64() {
-                            let s = sessao.take();
-                            enviar!("Browser.setWindowBounds", json!({"windowId": w, "bounds": {"windowState": "minimized"}}));
-                            sessao = s;
-                        }
-                    } else if id == pedido_anexo {
-                        sessao = Some(v["result"]["sessionId"].as_str().ok_or("sem sessão da página")?.to_string());
-                        enviar!("Runtime.enable", json!({}));
-                        enviar!("Runtime.addBinding", json!({"name": PONTE}));
-                        enviar!("Fetch.enable", json!({"patterns": [{"urlPattern": format!("{PAGINA}*"), "requestStage": "Request"}]}));
-                        enviar!("Page.navigate", json!({"url": PAGINA}));
-                    }
-                    continue;
-                }
-                let params = &v["params"];
-                match v["method"].as_str().unwrap_or("") {
-                    "Fetch.requestPaused" => {
-                        use base64::Engine;
-                        let rid = params["requestId"].as_str().unwrap_or("").to_string();
-                        enviar!("Fetch.fulfillRequest", json!({"requestId": rid, "responseCode": 200,
-                            "responseHeaders": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
-                            "body": base64::engine::general_purpose::STANDARD.encode(html)}));
-                    }
-                    "Runtime.bindingCalled" if params["name"] == PONTE => {
-                        if let Ok(p) = serde_json::from_str::<Value>(params["payload"].as_str().unwrap_or("")) {
-                            let _ = tx.send(Pedido::Pagina(p));
-                        }
-                    }
-                    "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
-                        eprintln!("party (página): {}", params);
-                    }
-                    "Inspector.detached" | "Target.targetCrashed" => break,
-                    _ => {}
-                }
-            }
-            j = js.recv() => {
-                let Some(j) = j else { break };
-                enviar!("Runtime.evaluate", json!({"expression": j}));
-            }
-        }
-    }
-    let _ = filho.start_kill();
-    Err("o navegador fechou".into())
+    std::process::exit(0)
 }
 
 fn emitir(e: &Value) {
@@ -516,7 +361,7 @@ fn membros_do(doc: &Value) -> Vec<String> {
     doc["members"].as_array().map(|a| a.iter().filter_map(|m| m["xuid"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: tokio::sync::mpsc::UnboundedSender<Pedido>, janela: tokio::sync::mpsc::UnboundedSender<String>) {
+async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: tokio::sync::mpsc::UnboundedSender<Pedido>, voz: tokio::sync::mpsc::UnboundedSender<crate::party_rtc::Ordem>) {
     let Some(cli) = std::env::var_os("VITRINE_XODUS_CLI").map(PathBuf::from).or_else(crate::xbox_loja::ferramenta) else {
         emitir(&json!({"fase": "erro", "erro": "falta o xodus-cli; reinstale a Vitrine"}));
         return;
@@ -539,15 +384,16 @@ async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: t
         let pedir = pedir.clone();
         async move { pedir(vec!["party".into()], Some(entrada)).await.map(|v| v["result"].clone()) }
     };
-    let eval = |js: String| {
-        let _ = janela.send(js);
+    use crate::party_rtc::Ordem;
+    let eval = |o: Ordem| {
+        let _ = voz.send(o);
     };
     let responder = |id: u64, ok: bool, valor: Value| {
-        let _ = janela.send(format!("window.__resposta({id},{ok},{valor})"));
+        let _ = voz.send(Ordem::Resposta { id, ok, valor });
     };
     let mut s = Sessao { mudo: true, ..Default::default() };
     let mut pronta = false;
-    let mut fila: Vec<String> = Vec::new();
+    let mut fila: Vec<Ordem> = Vec::new();
     s.publicar();
 
     while let Some(p) = rx.recv().await {
@@ -556,14 +402,14 @@ async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: t
                 let js = match v["op"].as_str() {
                     Some("criar") => {
                         if let Some(x) = v["convidar"].as_str() { s.convidar.push(x.to_owned()); }
-                        if s.conectada || s.conectando { None } else { s.erro.clear(); s.conectando = true; s.publicar(); Some("voz.start()".to_string()) }
+                        if s.conectada || s.conectando { None } else { s.erro.clear(); s.conectando = true; s.publicar(); Some(Ordem::Iniciar { party: None, convite: None }) }
                     }
                     Some("aceitar") => {
                         let c = v["convite"].as_str().unwrap_or_default();
                         s.limpar();
                         s.conectando = true;
                         s.publicar();
-                        Some(format!("voz.accept({})", json!(c)))
+                        Some(Ordem::Iniciar { party: None, convite: Some(c.to_owned()) })
                     }
                     Some("convidar") => {
                         let x = v["xuid"].as_str().unwrap_or_default().to_owned();
@@ -575,15 +421,12 @@ async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: t
                             None
                         } else {
                             s.convidar.push(x);
-                            if s.conectando { None } else { s.erro.clear(); s.conectando = true; s.publicar(); Some("voz.start()".to_string()) }
+                            if s.conectando { None } else { s.erro.clear(); s.conectando = true; s.publicar(); Some(Ordem::Iniciar { party: None, convite: None }) }
                         }
                     }
-                    Some("sair") => Some("voz.leave()".to_string()),
-                    Some("mudo") => Some(format!("voz.setMuted({})", v["valor"].as_bool().unwrap_or(true))),
-                    Some("falar") => {
-                        use base64::Engine;
-                        v["wav"].as_str().and_then(|w| std::fs::read(w).ok()).map(|b| format!("voz.falar('{}')", base64::engine::general_purpose::STANDARD.encode(b)))
-                    }
+                    Some("sair") => Some(Ordem::Sair),
+                    Some("mudo") => Some(Ordem::Mudo(v["valor"].as_bool().unwrap_or(true))),
+                    Some("falar") => v["wav"].as_str().map(|w| Ordem::Falar(PathBuf::from(w))),
                     _ => None,
                 };
                 if let Some(js) = js {
@@ -670,7 +513,7 @@ async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: t
                         s.publicar();
                         responder(id, true, json!(true));
                         // O microfone liga ao entrar, como na party do console; sem microfone, só avisa.
-                        eval("voz.setMuted(false)".into());
+                        eval(Ordem::Mudo(false));
                         for x in std::mem::take(&mut s.convidar) {
                             if let Err(e) = party_rpc(s.conta.clone(), json!({"operation": "invite", "partyId": s.party, "xuid": x})).await {
                                 s.erro = format!("O convite não foi: {e}");
@@ -705,7 +548,7 @@ async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: t
                 }
             }
             Pedido::Expulso => {
-                eval("voz.closeMedia()".into());
+                eval(Ordem::Fechar);
                 s.limpar();
                 s.erro = "Você saiu da party.".into();
                 s.publicar();

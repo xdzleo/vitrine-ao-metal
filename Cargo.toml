@@ -52,6 +52,12 @@ tao = "0.36.0"
 # Quando o WebView2 nÃ£o existe (Edge removido), a mesma pÃ¡gina roda no Chrome instalado,
 # controlado pelo protocolo DevTools, como o xau-web faz nos servidores.
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+# A voz da party do Xbox: WebRTC em Rust (party_rtc.rs) e Opus (a libopus que o WhatsApp já compila).
+webrtc = "0.21"
+opus = "0.4"
+rtc = "0.21"
+async-trait = "0.1"
+bytes = "1"
 # Discord: login por QR (RSA-OAEP) e o QR na tela.
 rsa = "0.9"
 rand = "0.8"

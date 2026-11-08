@@ -124,6 +124,7 @@ mod xbox_windows;
 mod login_janela;
 mod party_xbox;
 mod party_screen;
+mod party_rtc;
 
 use std::cell::RefCell;
 use std::mem::{size_of, transmute};
@@ -1244,7 +1245,7 @@ fn main() -> windows::core::Result<()> {
     if std::env::args().any(|a| a == "--login-xbox") {
         login_janela::run();
     }
-    // A party do Xbox com voz: o WebView2 do WebRTC num processo à parte (party_xbox.rs).
+    // A party do Xbox com voz num processo à parte: WebRTC em Rust (party_rtc.rs), sem navegador.
     if std::env::args().any(|a| a == "--party-voz") {
         party_xbox::run();
     }
