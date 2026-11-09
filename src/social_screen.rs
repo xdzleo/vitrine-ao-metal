@@ -358,7 +358,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     }
     let selecionada = t.selecionada();
     match (t.aba, selecionada) {
-        (ABA_DISCORD | ABA_WHATSAPP, _) if d.estado != Estado::Pronto => entrar_discord(list, atlas, fonts, ui, px, y0, pw, ph, s),
+        // Conectando com conversas guardadas: elas continuam na tela.
+        (ABA_DISCORD | ABA_WHATSAPP, _) if d.estado != Estado::Pronto && !(d.estado == Estado::Conectando && !d.lista.is_empty()) => entrar_discord(list, atlas, fonts, ui, px, y0, pw, ph, s),
         (ABA_WHATSAPP, Some(p)) => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
         (ABA_DISCORD, Some(p)) if p.xuid.starts_with("dm:") || p.xuid.starts_with("c:") => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
         (ABA_DISCORD, Some(p)) if p.xuid.starts_with("g:") => cartao(list, atlas, fonts, ui, p, "servidor do Discord", "[A] Abrir os canais", px, y0, pw, ph, s, accent),
@@ -371,7 +372,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             list.text(title, px + 48.0 * s, y0 + 60.0 * s, &c.de, glass::TEXT);
             text(list, body, px + 48.0 * s, y0 + 60.0 * s + title.line_height + 8.0 * s, &msg, pw - 96.0 * s, glass::SOFT);
             text(list, micro, px + 48.0 * s, y0 + 60.0 * s + title.line_height + body.line_height + 24.0 * s,
-                "Abra o jogo pela Vitrine: o convite aparece dentro dele.", pw - 96.0 * s, glass::SOFT);
+                "Abra o jogo pelo Tungsten: o convite aparece dentro dele.", pw - 96.0 * s, glass::SOFT);
         }
         (2, Some(p)) => cartao(list, atlas, fonts, ui, p, if r.amigos.iter().any(|a| a.xuid == p.xuid) { "já é seu amigo" } else { "mande um pedido para jogar e conversar juntos" }, "[A] Enviar pedido de amizade", px, y0, pw, ph, s, accent),
         _ => {
@@ -483,10 +484,6 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         text(list, micro, caixa_x + 30.0 * s, fy + 9.0 * s + micro_bold.line_height, linha, caixa_w - 200.0 * s, glass::SOFT);
         list.prompt(micro, ui, caixa_x + caixa_w - 170.0 * s, fy + (fh - micro.line_height) * 0.5, "[B] Cancelar", glass::SOFT);
         baixo = fy - 14.0 * s;
-    }
-    if conversa_com != p.xuid && t.servico().is_some() && !t.no_chat {
-        text(list, micro, px + 48.0 * s, baixo - micro.line_height - 10.0 * s, "Aperte A para abrir a conversa.", pw - 96.0 * s, glass::SOFT);
-        return;
     }
     if conversa_com != p.xuid || (carregando && mensagens.is_empty()) {
         text(list, micro, px + 48.0 * s, baixo - micro.line_height - 10.0 * s, "Carregando a conversa...", pw - 96.0 * s, glass::SOFT);
@@ -693,7 +690,7 @@ fn entrar_discord(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
                 });
                 y += 12.0 * s;
             }
-            paragrafo(list, micro, x, y + 18.0 * s, if zap { "Este PC entra como um aparelho conectado; o celular continua sendo o principal." } else { "Sua senha não passa pela Vitrine." }, tw, glass::FAINT);
+            paragrafo(list, micro, x, y + 18.0 * s, if zap { "Este PC entra como um aparelho conectado; o celular continua sendo o principal." } else { "Sua senha não passa pelo Tungsten." }, tw, glass::FAINT);
         }
         Estado::Confirme(nome) => {
             text(list, title, x, y0 + 70.0 * s, &format!("Olá, {nome}"), max, glass::TEXT);
@@ -704,14 +701,14 @@ fn entrar_discord(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
             paragrafo(list, body, x, y0 + ph * 0.5 - body.line_height * 0.5, if zap { "Conectando ao WhatsApp... na primeira vez, o histórico demora um pouco." } else { "Conectando ao Discord..." }, max, glass::SOFT);
         }
         _ if zap => {
-            text(list, title, x, y0 + 70.0 * s, "WhatsApp na Vitrine", max, glass::TEXT);
+            text(list, title, x, y0 + 70.0 * s, "WhatsApp no Tungsten", max, glass::TEXT);
             let y = y0 + 70.0 * s + title.line_height + 20.0 * s;
             let y = paragrafo(list, body, x, y, "Suas conversas e grupos, ao lado dos amigos do Xbox. Este PC entra como um aparelho conectado, lendo um QR code com o WhatsApp do celular.", max, glass::SOFT);
-            let y = paragrafo(list, micro, x, y + 20.0 * s, "A Vitrine é um cliente não oficial: usar um pode ir contra os termos do WhatsApp e levar à suspensão da conta.", max, glass::FAINT);
+            let y = paragrafo(list, micro, x, y + 20.0 * s, "O Tungsten é um cliente não oficial: usar um pode ir contra os termos do WhatsApp e levar à suspensão da conta.", max, glass::FAINT);
             list.prompt(micro, ui, x, y + 30.0 * s, "[A] Mostrar o QR code", glass::TEXT);
         }
         _ => {
-            text(list, title, x, y0 + 70.0 * s, "Discord na Vitrine", max, glass::TEXT);
+            text(list, title, x, y0 + 70.0 * s, "Discord no Tungsten", max, glass::TEXT);
             text(list, body, x, y0 + 70.0 * s + title.line_height + 20.0 * s,
                 "Suas conversas, grupos e servidores, ao lado dos amigos do Xbox. Você entra lendo um QR code com o app do celular.", max, glass::SOFT);
             list.prompt(micro, ui, x, y0 + 70.0 * s + title.line_height + body.line_height * 3.0 + 60.0 * s, "[A] Mostrar o QR code", glass::TEXT);
@@ -793,7 +790,7 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             let sub = if c.grupo && !c.participantes.is_empty() {
                 format!("{} chamou o grupo", c.participantes[0])
             } else if c.video {
-                "Chamada de vídeo: a Vitrine atende só com voz".to_string()
+                "Chamada de vídeo: o Tungsten atende só com voz".to_string()
             } else {
                 String::new()
             };

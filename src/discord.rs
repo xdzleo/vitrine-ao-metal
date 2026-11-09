@@ -87,6 +87,8 @@ pub enum Comando {
     Item(String),
     /// Carrega a conversa de `dm:`/`c:`.
     Conversa(String),
+    /// Mostra a conversa selecionada na lista, sem abrir: não marca como lida.
+    Espiar(String),
     Enviar { chave: String, texto: String },
     /// Liga para a DM (`dm:`) ou entra no canal de voz (`v:`).
     Ligar(String),
@@ -198,6 +200,33 @@ enum Ev {
     Voz(u64, crate::discord_voz::Aviso),
     /// Tira da tela a chamada encerrada, se nada mudou desde então.
     LimparChamada(u64),
+    /// As mensagens da conversa espiada: (canal, mensagens da mais nova à mais velha).
+    Espiada(String, Vec<Value>),
+}
+
+/* O QUE FICA GUARDADO NESTE PC, cifrado: a lista de conversas e servidores e as
+ * últimas mensagens de cada conversa vista. Abrir a aba mostra tudo na hora; o
+ * Discord atualiza por trás. */
+fn arquivo_conversas() -> std::path::PathBuf {
+    crate::emulators::directory().join("discord-conversas.dpapi")
+}
+
+/// Quantas conversas e quantas mensagens de cada ficam guardadas.
+const GUARDA_CONVERSAS: usize = 40;
+const GUARDA_MENSAGENS: usize = 50;
+/// A conversa espiada guardada há menos disso não é pedida de novo.
+const ESPIADA_FRESCA: u64 = 60;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Guardado {
+    lista: Vec<Pessoa>,
+    /// canal → (quando foi lida, em segundos Unix; mensagens da mais velha à mais nova).
+    conversas: HashMap<String, (u64, Vec<Mensagem>)>,
+}
+
+fn agora_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// A chamada em que esta conta está (ou entrando).
@@ -244,6 +273,13 @@ struct Mundo {
     chamada_partilha: Arc<Mutex<(u64, Chamada)>>,
     /// O toque que está tocando (chegando ou chamando), pela fase.
     toque: Option<(Fase, crate::whatsapp_audio::Tocando)>,
+    /// O guardado no disco (ver `Guardado`) e se mudou desde a última gravação.
+    guardado: Guardado,
+    sujo: bool,
+    /// A conversa na tela foi aberta com A (conta como lida), não só espiada.
+    lendo: bool,
+    /// Sobe a cada conversa espiada: o pedido de quem já saiu da seleção não sai.
+    espiada: Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn arquivo_token() -> std::path::PathBuf {
@@ -438,7 +474,74 @@ impl Mundo {
                 });
             }
         }
+        // Só a lista de verdade (conectado, fora de um servidor) vai para o disco.
+        if self.r.estado == Estado::Pronto && !self.r.no_servidor && self.guardado.lista != lista {
+            self.guardado.lista = lista.clone();
+            self.sujo = true;
+        }
         self.r.lista = lista;
+    }
+
+    /// Grava o guardado, se mudou: só as conversas lidas mais recentemente.
+    fn guardar(&mut self) {
+        if !self.sujo || self.token.is_none() {
+            return;
+        }
+        self.sujo = false;
+        if self.guardado.conversas.len() > GUARDA_CONVERSAS {
+            let mut ordem: Vec<(String, u64)> = self.guardado.conversas.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+            ordem.sort_by(|a, b| b.1.cmp(&a.1));
+            for (k, _) in ordem.into_iter().skip(GUARDA_CONVERSAS) {
+                self.guardado.conversas.remove(&k);
+            }
+        }
+        if let Ok(json) = serde_json::to_vec(&self.guardado) {
+            let _ = crate::secrets::save_large(&arquivo_conversas(), &json);
+        }
+    }
+
+    /// Guarda as mensagens de um canal (as últimas `GUARDA_MENSAGENS`).
+    fn guardar_conversa(&mut self, cid: &str, mensagens: &[Mensagem]) {
+        let corte = mensagens.len().saturating_sub(GUARDA_MENSAGENS);
+        self.guardado.conversas.insert(cid.to_string(), (agora_s(), mensagens[corte..].to_vec()));
+        self.sujo = true;
+    }
+
+    /// Mostra a conversa selecionada na hora, pelo guardado, sem marcar como lida. Se o
+    /// guardado é velho, pede a versão nova depois de a seleção parar um instante.
+    fn espiar(&mut self, chave: &str) {
+        let cid = chave.split_once(':').map(|x| x.1).unwrap_or("").to_string();
+        if cid.is_empty() {
+            return;
+        }
+        let guardada = self.guardado.conversas.get(&cid).cloned();
+        self.conversa = cid.clone();
+        self.lendo = false;
+        self.r.conversa_com = chave.to_string();
+        self.r.conversa_carregando = guardada.is_none() && self.token.is_some();
+        let fresca = guardada.as_ref().is_some_and(|(quando, _)| agora_s().saturating_sub(*quando) < ESPIADA_FRESCA);
+        self.r.mensagens = guardada.map(|(_, m)| m).unwrap_or_default();
+        self.publicar();
+        if fresca || self.token.is_none() || self.props.is_null() {
+            return;
+        }
+        let minha = self.espiada.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let vez = self.espiada.clone();
+        let pedido = self.pedido(reqwest::Method::GET, &format!("/channels/{cid}/messages?limit=50"));
+        let ev = self.ev.clone();
+        tokio::spawn(async move {
+            // Andar pela lista não vira um pedido por linha: só a que fica selecionada.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if vez.load(std::sync::atomic::Ordering::Relaxed) != minha {
+                return;
+            }
+            if let Ok(r) = pedido.send().await {
+                if r.status().is_success() {
+                    let v: Value = r.json().await.unwrap_or(Value::Null);
+                    let _ = ev.send(Ev::Espiada(cid, v.as_array().cloned().unwrap_or_default()));
+                }
+            }
+        });
     }
 
     /* -------------------- o READY e os eventos -------------------- */
@@ -570,10 +673,21 @@ impl Mundo {
                 if minha {
                     self.lidas.insert(cid.clone(), mid);
                 }
-                if cid == self.conversa {
+                let guardada = self.guardado.conversas.contains_key(&cid);
+                if cid == self.conversa || guardada {
                     let m = self.mensagem(d);
-                    self.r.mensagens.push(m);
-                    self.lidas.insert(cid, mid);
+                    if guardada {
+                        let mut lista = self.guardado.conversas.get(&cid).map(|x| x.1.clone()).unwrap_or_default();
+                        lista.push(m.clone());
+                        self.guardar_conversa(&cid, &lista);
+                    }
+                    if cid == self.conversa {
+                        self.r.mensagens.push(m);
+                        // Só a aberta com A conta como lida; a espiada, não.
+                        if self.lendo {
+                            self.lidas.insert(cid, mid);
+                        }
+                    }
                 }
                 true
             }
@@ -629,9 +743,12 @@ impl Mundo {
             return;
         }
         self.conversa = cid.clone();
+        self.lendo = true;
         self.r.conversa_com = chave.to_string();
-        self.r.mensagens.clear();
-        self.r.conversa_carregando = true;
+        // O guardado aparece na hora; a versão nova vem por trás.
+        let guardada = self.guardado.conversas.get(&cid).map(|x| x.1.clone());
+        self.r.conversa_carregando = guardada.is_none();
+        self.r.mensagens = guardada.unwrap_or_default();
         self.publicar();
         let resposta = self.pedido(reqwest::Method::GET, &format!("/channels/{cid}/messages?limit=50")).send().await;
         let mut mensagens = Vec::new();
@@ -653,8 +770,13 @@ impl Mundo {
             Ok(r) => aviso = frase_http(r.status().as_u16(), "abrir este canal"),
             Err(_) => aviso = "Sem conexão com o Discord.".into(),
         }
+        if aviso.is_empty() {
+            self.guardar_conversa(&cid, &mensagens);
+        }
         if self.conversa == cid {
-            self.r.mensagens = mensagens;
+            if aviso.is_empty() {
+                self.r.mensagens = mensagens;
+            }
             self.r.conversa_carregando = false;
             self.r.aviso = aviso;
             self.montar_lista();
@@ -703,6 +825,9 @@ impl Mundo {
         self.na_voz.clear();
         self.token = None;
         let _ = std::fs::remove_file(arquivo_token());
+        let _ = std::fs::remove_file(arquivo_conversas());
+        self.guardado = Guardado::default();
+        self.sujo = false;
         let fotos = self.r.fotos;
         self.r = Retrato { fotos, ..Default::default() };
         self.servidores.clear();
@@ -1187,7 +1312,19 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
         chamada: Chamada::default(),
         chamada_partilha,
         toque: None,
+        guardado: Guardado::default(),
+        sujo: false,
+        lendo: false,
+        espiada: Arc::default(),
     };
+    // O guardado aparece antes de conectar.
+    if m.token.is_some() {
+        m.guardado = crate::secrets::load_large(&arquivo_conversas()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        m.r.lista = m.guardado.lista.clone();
+        m.r.titulo = "Conversas".into();
+    }
+    let mut salvar = tokio::time::interval(Duration::from_secs(10));
+    salvar.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tentativas = 0u32;
     loop {
         tokio::select! {
@@ -1222,6 +1359,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.publicar();
                     }
                     Comando::Conversa(chave) => m.abrir_conversa(&chave).await,
+                    Comando::Espiar(chave) => m.espiar(&chave),
                     Comando::Enviar { chave, texto } => m.enviar(&chave, &texto).await,
                     Comando::Ligar(chave) => m.ligar(&chave, false),
                     Comando::Atender => {
@@ -1263,9 +1401,19 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                     }
                 }
             }
+            _ = salvar.tick() => m.guardar(),
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { continue };
                 match ev {
+                    Ev::Espiada(cid, lista) => {
+                        let mensagens: Vec<Mensagem> = lista.iter().rev().map(|x| m.mensagem(x)).collect();
+                        m.guardar_conversa(&cid, &mensagens);
+                        if m.conversa == cid && !m.lendo {
+                            m.r.mensagens = mensagens;
+                            m.r.conversa_carregando = false;
+                            m.publicar();
+                        }
+                    }
                     Ev::Qr(url) => {
                         if let Ok(q) = qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Medium) {
                             let lado = q.size() as usize;
@@ -1521,6 +1669,25 @@ async fn qr_sessao(http: &reqwest::Client, props: &Value, ev: &mpsc::UnboundedSe
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn espiar_mostra_o_guardado_e_nao_marca_como_lida() {
+        let (mut m, _ev) = mundo_de_teste();
+        m.eu_id = "1".into();
+        let guardadas = vec![Mensagem { texto: "guardada".into(), ..Default::default() }];
+        m.guardar_conversa("20", &guardadas);
+        m.espiar("dm:20");
+        assert_eq!(m.r.conversa_com, "dm:20");
+        assert_eq!(m.r.mensagens, guardadas, "o guardado aparece na hora");
+        assert!(!m.r.conversa_carregando);
+        m.despacho("MESSAGE_CREATE", &json!({"channel_id": "20", "id": "100", "author": {"id": "2", "username": "ana"}, "content": "nova"}));
+        assert_eq!(m.r.mensagens.len(), 2);
+        assert!(!m.lidas.contains_key("20"), "a espiada não conta como lida");
+        assert_eq!(m.guardado.conversas["20"].1.len(), 2, "a nova entra no guardado");
+        let json = serde_json::to_vec(&m.guardado).unwrap();
+        let volta: Guardado = serde_json::from_slice(&json).unwrap();
+        assert_eq!(volta.conversas["20"].1[1].texto, "nova");
+    }
     use super::*;
 
     fn sv(cargos: &[(&str, u64)], meus: &[&str]) -> Servidor {
@@ -1580,6 +1747,10 @@ mod tests {
             chamada: Chamada::default(),
             chamada_partilha: Arc::default(),
             toque: None,
+            guardado: Guardado::default(),
+            sujo: false,
+            lendo: false,
+            espiada: Arc::default(),
         };
         (m, ev_rx)
     }

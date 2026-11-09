@@ -69,6 +69,9 @@ pub enum Comando {
     Sair,
     /// Abre a conversa (o JID) e marca como lida.
     Conversa(String),
+    /// Mostra a conversa selecionada na lista, sem abrir: não marca como lida nem
+    /// manda confirmação de leitura.
+    Espiar(String),
     /// `responde`: o id da mensagem citada (resposta), se houver.
     Enviar { chave: String, texto: String, responde: Option<String> },
     /// Baixa já a foto ou o vídeo que a pessoa abriu: (conversa, chave da arte).
@@ -658,7 +661,7 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
             let _ = ev.send(Ev::Caiu("O WhatsApp suspendeu esta conta temporariamente.".into()));
         }
         Event::ClientOutdated(_) => {
-            let _ = ev.send(Ev::Caiu("O WhatsApp pede uma versão mais nova da Vitrine.".into()));
+            let _ = ev.send(Ev::Caiu("O WhatsApp pede uma versão mais nova do Tungsten.".into()));
         }
         Event::LoggedOut(_) => {
             let _ = ev.send(Ev::Desconectado("Este PC foi desconectado no celular.".into()));
@@ -802,6 +805,8 @@ struct Mundo {
     r: Retrato,
     a: Arquivo,
     aberta: String,
+    /// A conversa na tela (selecionada ou aberta). Vazia: a aberta.
+    vista: String,
     sujo: bool,
     bot: Option<BotHandle>,
     cliente: Option<Arc<Client>>,
@@ -865,6 +870,7 @@ impl Mundo {
             r: Retrato::default(),
             a,
             aberta: String::new(),
+            vista: String::new(),
             sujo: false,
             bot: None,
             cliente: None,
@@ -1231,8 +1237,9 @@ impl Mundo {
         let icones = crate::covers::Cache::icons();
         let fotos = &self.a.fotos;
         let falta = |jid: &str| !fotos.get(jid).is_some_and(|id| id.is_empty() || icones.get_exists(&chave_foto(jid, id)));
-        if let Some(c) = self.a.chats.get(&self.aberta) {
-            for jid in std::iter::once(self.aberta.as_str()).chain(autores(c)) {
+        let vista = if self.vista.is_empty() { self.aberta.clone() } else { self.vista.clone() };
+        if let Some(c) = self.a.chats.get(&vista) {
+            for jid in std::iter::once(vista.as_str()).chain(autores(c)) {
                 if !self.fotos_ja.contains(jid) {
                     self.fotos_ja.insert(jid.to_string());
                     if falta(jid) {
@@ -1262,9 +1269,10 @@ impl Mundo {
             return;
         }
         let Some(fila) = self.midias_fila.as_ref() else { return };
-        // A conversa aberta: as imagens na frente; o vídeo, só a miniatura (que já
+        // A conversa na tela: as imagens na frente; o vídeo, só a miniatura (que já
         // veio) até a pessoa abrir.
-        if let Some(c) = self.a.chats.get(&self.aberta) {
+        let vista = self.na_tela();
+        if let Some(c) = self.a.chats.get(&vista) {
             for f in c.msgs.iter().rev().filter_map(|m| m.midia.as_ref()).filter(|f| !f.video) {
                 let arte = f.arte();
                 if !self.midias_ja.contains(&arte) {
@@ -1305,8 +1313,24 @@ impl Mundo {
         self.nome_de(jid, chat.grupo)
     }
 
+    /// A conversa na tela: a espiada na lista, senão a aberta.
+    fn na_tela(&self) -> String {
+        if self.vista.is_empty() { self.aberta.clone() } else { self.vista.clone() }
+    }
+
+    /// Mostra a conversa selecionada sem abrir: nada vai para o WhatsApp. Se ela não é a
+    /// aberta, a aberta deixa de ser (o que chega nela volta a contar como não lida).
+    fn espiar(&mut self, jid: String) {
+        if self.aberta != jid {
+            self.aberta.clear();
+        }
+        self.vista = jid;
+        self.publicar();
+    }
+
     /// O retrato da tela a partir do que está guardado.
     fn montar(&mut self) {
+        let vista = self.na_tela();
         let mut ordem: Vec<(&String, &Chat)> = self.a.chats.iter().filter(|(_, c)| !c.msgs.is_empty() || !c.nome.is_empty()).collect();
         ordem.sort_by(|a, b| b.1.ts.cmp(&a.1.ts).then_with(|| a.0.cmp(b.0)));
         self.r.lista = ordem
@@ -1333,12 +1357,12 @@ impl Mundo {
             .collect();
         self.r.titulo = "WhatsApp".into();
         self.r.eu = self.a.eu.clone();
-        self.r.conversa_com = self.aberta.clone();
-        self.r.presenca = self.linha_de_presenca(&self.aberta, eh_grupo(&self.aberta));
+        self.r.conversa_com = vista.clone();
+        self.r.presenca = self.linha_de_presenca(&vista, eh_grupo(&vista));
         self.r.mensagens = self
             .a
             .chats
-            .get(&self.aberta)
+            .get(&vista)
             .map(|c| {
                 c.msgs
                     .iter()
@@ -1371,7 +1395,7 @@ impl Mundo {
         if m.cita_de.is_empty() {
             return String::new();
         }
-        if !c.grupo && !self.ids(&self.aberta).any(|id| id == m.cita_de) {
+        if !c.grupo && !self.ids(&self.na_tela()).any(|id| id == m.cita_de) {
             return "Você".into();
         }
         self.nome_de(&m.cita_de, false)
@@ -1506,6 +1530,7 @@ impl Mundo {
 
     async fn abrir_conversa(&mut self, jid: String) {
         self.aberta = jid.clone();
+        self.vista = jid.clone();
         if !eh_grupo(&jid) && self.presenca_pedida.insert(jid.clone()) {
             if let (Some(cliente), Ok(alvo)) = (self.cliente.clone(), jid.parse::<Jid>()) {
                 tokio::spawn(async move {
@@ -1783,11 +1808,12 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.desligar().await;
                         apagar_tudo();
                         m.a = Arquivo::default();
-                        m.aberta.clear();
+                        m.aberta.clear(); m.vista.clear();
                         m.r = Retrato { aviso: "Você saiu do WhatsApp neste PC.".into(), ..Default::default() };
                         m.publicar();
                     }
                     Comando::Conversa(jid) => m.abrir_conversa(jid).await,
+                    Comando::Espiar(jid) => m.espiar(jid),
                     Comando::Enviar { chave, texto, responde } => m.enviar(chave, texto, responde),
                     Comando::BaixarMidia(jid, arte) => m.baixar_agora(&jid, &arte),
                     Comando::Ligar(jid) => m.ligar_para(jid),
@@ -1876,7 +1902,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.desligar().await;
                         apagar_tudo();
                         m.a = Arquivo::default();
-                        m.aberta.clear();
+                        m.aberta.clear(); m.vista.clear();
                         m.r = Retrato { aviso, ..Default::default() };
                         m.publicar();
                     }
@@ -2051,6 +2077,21 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn espiar_mostra_a_conversa_sem_marcar_como_lida() {
+        let mut m = mundo();
+        let (a, b) = ("a@s.whatsapp.net", "b@s.whatsapp.net");
+        m.juntar(a.into(), Chat { ts: 1, msgs: vec![Msg { id: "1".into(), texto: "oi".into(), ts: 1, ..Default::default() }], ..Default::default() });
+        m.juntar(b.into(), Chat { ts: 2, msgs: vec![Msg { id: "2".into(), texto: "e aí".into(), ts: 2, ..Default::default() }], ..Default::default() });
+        m.a.chats.get_mut(a).unwrap().nao_lidas = 1;
+        m.aberta = b.into();
+        m.espiar(a.into());
+        assert_eq!(m.r.conversa_com, a);
+        assert_eq!(m.r.mensagens[0].texto, "oi");
+        assert_eq!(m.a.chats[a].nao_lidas, 1, "espiar não lê");
+        assert!(m.aberta.is_empty(), "a aberta deixa de ser: o que chega nela volta a contar como não lida");
+    }
     use super::*;
 
     #[test]

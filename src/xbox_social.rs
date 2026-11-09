@@ -22,7 +22,8 @@ const LISTA_A_CADA: Duration = Duration::from_secs(30);
 const CONVERSA_A_CADA: Duration = Duration::from_secs(4);
 
 /// Uma pessoa: amigo, pedido de amizade ou resultado de busca.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Pessoa {
     pub xuid: String,
     pub gamertag: String,
@@ -37,7 +38,8 @@ pub struct Pessoa {
     pub ultima: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Mensagem {
     pub texto: String,
     pub minha: bool,
@@ -266,6 +268,43 @@ impl Comum {
     }
 }
 
+/* O QUE FICA GUARDADO NESTE PC, cifrado como as conversas do WhatsApp: a lista de
+ * amigos, o que já foi visto e as conversas lidas. Abrir a tela mostra tudo na hora;
+ * o Xbox atualiza por trás. */
+fn arquivo_amigos() -> std::path::PathBuf {
+    crate::emulators::directory().join("xbox-amigos.dpapi")
+}
+fn arquivo_conversas() -> std::path::PathBuf {
+    crate::emulators::directory().join("xbox-conversas.dpapi")
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Amigos {
+    amigos: Vec<Pessoa>,
+    vistas: HashMap<String, String>,
+}
+
+fn ler<T: serde::de::DeserializeOwned + Default>(caminho: &std::path::Path) -> T {
+    crate::secrets::load_large(caminho).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn gravar<T: serde::Serialize>(caminho: &std::path::Path, valor: &T) {
+    if let Ok(json) = serde_json::to_vec(valor) {
+        let _ = crate::secrets::save_large(caminho, &json);
+    }
+}
+
+/// A lista e o que já foi visto, depois de cada volta da lista.
+fn guardar_amigos(comum: &Comum) {
+    let amigos = comum.retrato.lock().unwrap_or_else(|e| e.into_inner()).1.amigos.clone();
+    if amigos.is_empty() {
+        return;
+    }
+    let vistas = comum.vistas.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    gravar(&arquivo_amigos(), &Amigos { amigos, vistas });
+}
+
 /// O que a linha das conversas recebe.
 enum PedidoConversa {
     /// Esquentar a sessão enquanto a lista carrega.
@@ -281,7 +320,7 @@ const PARADO_FECHA: Duration = Duration::from_secs(600);
 fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>) {
     let Some(cli) = crate::xbox_loja::ferramenta() else {
         let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
-        r.1.aviso = "falta o media\\xodus-cli.exe; reinstale a Vitrine".into();
+        r.1.aviso = "falta o media\\xodus-cli.exe; reinstale o Tungsten".into();
         r.0 += 1;
         return;
     };
@@ -294,6 +333,12 @@ fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>) {
         aberto: std::sync::atomic::AtomicBool::new(false),
         fotos_baixadas: Mutex::new(HashSet::new()),
     });
+    // O guardado aparece antes de o Xbox responder.
+    let guardado: Amigos = ler(&arquivo_amigos());
+    if !guardado.amigos.is_empty() {
+        *comum.vistas.lock().unwrap_or_else(|e| e.into_inner()) = guardado.vistas;
+        comum.publicar(|r| r.amigos = guardado.amigos);
+    }
     // A CONVERSA TEM LINHA PRÓPRIA: a volta da lista (quatro leituras) nunca a segura.
     let (para_conversa, conversas) = mpsc::channel::<PedidoConversa>();
     {
@@ -335,6 +380,7 @@ fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>) {
         if lista_em.elapsed() >= LISTA_A_CADA {
             lista_em = Instant::now();
             let primeiros = atualizar(&comum, &mut canais);
+            guardar_amigos(&comum);
             let _ = para_conversa.send(PedidoConversa::PreCarregar(primeiros));
         }
     }
@@ -343,12 +389,20 @@ fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>) {
 /// A linha das conversas: a aberta, o envio, e as dos primeiros amigos já em cache.
 fn laco_conversa(entrada: mpsc::Receiver<PedidoConversa>, comum: &Comum, cli: &Path) {
     let mut canal = Canal::new(cli);
-    let mut cache: HashMap<String, Vec<Mensagem>> = HashMap::new();
+    let mut cache: HashMap<String, Vec<Mensagem>> = ler(&arquivo_conversas());
+    let mut sujo = false;
+    let mut gravado_em = Instant::now();
     let mut aberta = String::new();
     let mut lida_em = Instant::now();
     let mut pre: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     loop {
-        let espera = if comum.aberto() { Duration::from_millis(300) } else { Duration::from_secs(60) };
+        // No máximo uma gravação a cada 5 s: andar pela lista lê uma conversa por amigo.
+        if sujo && gravado_em.elapsed() >= Duration::from_secs(5) {
+            gravar(&arquivo_conversas(), &cache);
+            sujo = false;
+            gravado_em = Instant::now();
+        }
+        let espera = if sujo { Duration::from_secs(5) } else if comum.aberto() { Duration::from_millis(300) } else { Duration::from_secs(60) };
         // A pré-carga só anda quando não há pedido esperando.
         let pedido = if pre.is_empty() || !comum.aberto() { entrada.recv_timeout(espera).ok() } else { entrada.try_recv().ok() };
         // Andar pela lista pede uma conversa por amigo: só a última importa.
@@ -390,12 +444,12 @@ fn laco_conversa(entrada: mpsc::Receiver<PedidoConversa>, comum: &Comum, cli: &P
                     r.mensagens = guardada.unwrap_or_default();
                     r.conversa_carregando = !tem;
                 });
-                ler_conversa(comum, &mut canal, &mut cache, &xuid, true);
+                sujo |= ler_conversa(comum, &mut canal, &mut cache, &xuid, true);
                 lida_em = Instant::now();
             }
             Some(PedidoConversa::Enviar { xuid, texto }) => {
                 enviar(comum, &mut canal, &xuid, &texto);
-                ler_conversa(comum, &mut canal, &mut cache, &xuid, xuid == aberta);
+                sujo |= ler_conversa(comum, &mut canal, &mut cache, &xuid, xuid == aberta);
                 lida_em = Instant::now();
             }
             Some(PedidoConversa::PreCarregar(v)) => {
@@ -410,10 +464,10 @@ fn laco_conversa(entrada: mpsc::Receiver<PedidoConversa>, comum: &Comum, cli: &P
                 if !aberta.is_empty() && lida_em.elapsed() >= CONVERSA_A_CADA {
                     lida_em = Instant::now();
                     let x = aberta.clone();
-                    ler_conversa(comum, &mut canal, &mut cache, &x, true);
+                    sujo |= ler_conversa(comum, &mut canal, &mut cache, &x, true);
                 } else if let Some(x) = pre.pop_front() {
                     if !cache.contains_key(&x) {
-                        ler_conversa(comum, &mut canal, &mut cache, &x, false);
+                        sujo |= ler_conversa(comum, &mut canal, &mut cache, &x, false);
                     }
                 }
             }
@@ -561,7 +615,8 @@ fn linha_das_fotos(retrato: Arc<Mutex<(u64, Retrato)>>) -> mpsc::Sender<Vec<Stri
 }
 
 /// Lê uma conversa e guarda no cache. `mostrar`: é a aberta (publica e conta como lida).
-fn ler_conversa(comum: &Comum, canal: &mut Canal, cache: &mut HashMap<String, Vec<Mensagem>>, xuid: &str, mostrar: bool) {
+/// Devolve se o cache mudou (para gravar no disco).
+fn ler_conversa(comum: &Comum, canal: &mut Canal, cache: &mut HashMap<String, Vec<Mensagem>>, xuid: &str, mostrar: bool) -> bool {
     let resposta = canal.pedir(&["conversation", xuid], None);
     if let Ok(v) = &resposta {
         comum.lembrar_conta(v);
@@ -569,18 +624,22 @@ fn ler_conversa(comum: &Comum, canal: &mut Canal, cache: &mut HashMap<String, Ve
     let mensagens: Option<Vec<Mensagem>> = resposta.as_ref().ok().map(|v| {
         v["items"].as_array().into_iter().flatten().filter(|m| !m["hidden"].as_bool().unwrap_or(false)).map(|m| Mensagem {
             texto: Some(m["text"].as_str().unwrap_or("").trim()).filter(|t| !t.is_empty())
-                .unwrap_or("(conteúdo que a Vitrine ainda não mostra)").to_string(),
+                .unwrap_or("(conteúdo que o Tungsten ainda não mostra)").to_string(),
             minha: m["mine"].as_bool().unwrap_or(false),
             hora: m["timestamp"].as_str().map(hora_local).unwrap_or_default(),
             autor: String::new(),
             ..Default::default()
         }).collect()
     });
+    let mut mudou = false;
     if let Some(m) = &mensagens {
-        cache.insert(xuid.to_string(), m.clone());
+        if cache.get(xuid) != Some(m) {
+            cache.insert(xuid.to_string(), m.clone());
+            mudou = true;
+        }
     }
     if !mostrar {
-        return;
+        return mudou;
     }
     // A conversa aberta conta como lida: a bolinha some da lista.
     if let Some((_, id, _)) = comum.caixa.lock().unwrap_or_else(|e| e.into_inner()).get(xuid) {
@@ -604,6 +663,7 @@ fn ler_conversa(comum: &Comum, canal: &mut Canal, cache: &mut HashMap<String, Ve
             r.aviso = a;
         }
     });
+    mudou
 }
 
 fn enviar(comum: &Comum, canal: &mut Canal, xuid: &str, texto: &str) {
@@ -817,6 +877,10 @@ impl Tela {
         let antes = nesta.then(|| self.selecionada().map(|p| p.xuid.clone())).flatten();
         let atual = if aba == ABA_WHATSAPP { &mut self.whatsapp } else { &mut self.discord };
         let fotos_novas = novo.fotos != atual.fotos;
+        // Outra conversa na tela, ou mensagem nova nela: as imagens e as fotos de quem
+        // escreveu precisam ser pedidas (antes só subiam depois de um A).
+        let conversa_nova = novo.conversa_com != atual.conversa_com
+            || novo.mensagens.iter().map(|m| (&m.imagem, &m.foto_autor)).ne(atual.mensagens.iter().map(|m| (&m.imagem, &m.foto_autor)));
         let mudou = atual.lista.iter().map(|p| &p.xuid).ne(novo.lista.iter().map(|p| &p.xuid));
         let entrou_ou_saiu = atual.no_servidor != novo.no_servidor;
         *atual = novo;
@@ -835,7 +899,7 @@ impl Tela {
             self.fotos = vec![-1; self.linhas().len()];
             return true;
         }
-        false
+        conversa_nova
     }
 
     /// Quantas linhas a aba tem, contando os convites (só leitura) depois dos pedidos.
@@ -878,6 +942,7 @@ impl Tela {
     pub fn trocar_aba(&mut self, aba: usize) {
         self.aba = aba % ABAS.len();
         self.sel = 0;
+        self.pedida.clear();
         self.no_chat = false;
         self.recusar_armado.clear();
         self.fotos = vec![-1; self.linhas().len()];
@@ -886,6 +951,40 @@ impl Tela {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn amigos_e_conversas_voltam_do_guardado() {
+        let guardado = Amigos { amigos: vec![amigo("1")], vistas: [("1".to_string(), "m9".to_string())].into() };
+        let volta: Amigos = serde_json::from_slice(&serde_json::to_vec(&guardado).unwrap()).unwrap();
+        assert_eq!(volta.amigos, guardado.amigos);
+        assert_eq!(volta.vistas["1"], "m9");
+        let conversas: HashMap<String, Vec<Mensagem>> = [("1".to_string(), vec![Mensagem { texto: "oi".into(), minha: true, ..Default::default() }])].into();
+        let volta: HashMap<String, Vec<Mensagem>> = serde_json::from_slice(&serde_json::to_vec(&conversas).unwrap()).unwrap();
+        assert_eq!(volta, conversas);
+    }
+
+    #[test]
+    fn conversa_nova_na_tela_pede_as_imagens() {
+        let mut t = Tela::default();
+        t.trocar_aba(ABA_WHATSAPP);
+        let lista = vec![amigo("a"), amigo("b")];
+        let base = crate::discord::Retrato { lista: lista.clone(), ..Default::default() };
+        t.trocar_whatsapp(base.clone());
+        assert!(!t.trocar_whatsapp(base.clone()), "nada mudou");
+        let espiada = crate::discord::Retrato { conversa_com: "a".into(), mensagens: vec![Mensagem { imagem: "whatsapp-foto:1".into(), ..Default::default() }], ..base.clone() };
+        assert!(t.trocar_whatsapp(espiada.clone()), "outra conversa na tela: as imagens dela sobem sem o A");
+        let mut nova = espiada.clone();
+        nova.mensagens.push(Mensagem { foto_autor: "whatsapp-perfil:2".into(), ..Default::default() });
+        assert!(t.trocar_whatsapp(nova), "mensagem nova com foto");
+    }
+
+    #[test]
+    fn trocar_de_aba_pede_a_conversa_de_novo() {
+        let mut t = Tela::default();
+        t.pedida = "dm:1".into();
+        t.trocar_aba(ABA_DISCORD);
+        assert!(t.pedida.is_empty());
+    }
     use super::*;
 
     fn amigo(x: &str) -> Pessoa {
