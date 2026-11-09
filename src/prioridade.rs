@@ -1,0 +1,119 @@
+//! A prioridade da Vitrine nos dois sentidos: o máximo com ela na tela, o mínimo
+//! com um jogo rodando.
+//!
+//! NA TELA, o laço de desenho entra no MMCSS como "Games" (o escalonador o trata
+//! como trabalho de mídia e não o adia por trás de tarefas comuns) e o processo
+//! pede ao Windows para nunca o economizar (sem EcoQoS, sem clock reduzido).
+//!
+//! COM UM JOGO NA FRENTE, o contrário: o laço sai do MMCSS e o processo entra no
+//! EcoQoS. A Vitrine fica aberta, mas fora do caminho do jogo, que leva a CPU
+//! inteira. A thread do controle (já `TIME_CRITICAL`, ver `input.rs`) e o áudio
+//! das chamadas (MMCSS em tempo real pelo cpal) não mudam.
+//!
+//! O QUE NÃO ENTRA, e por quê: `REALTIME_PRIORITY_CLASS` pode deixar mouse, áudio
+//! e o próprio jogo sem CPU; afinidade fixa ignora a topologia (ver
+//! `pin_to_performance_core`); e subir a classe do processo inteiro subiria junto
+//! as extrações e downloads, que devem esperar a tela.
+
+use windows::core::w;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentProcess, ProcessPowerThrottling,
+    SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modo {
+    /// A Vitrine está na tela.
+    Tela,
+    /// Um jogo está rodando e a Vitrine está escondida.
+    Jogo,
+}
+
+/// Qual modo vale agora.
+pub fn modo(jogo_rodando: bool, vitrine_visivel: bool) -> Modo {
+    if jogo_rodando && !vitrine_visivel { Modo::Jogo } else { Modo::Tela }
+}
+
+/// Guarda o registro no MMCSS da thread do laço. Chamar só da thread do laço.
+#[derive(Default)]
+pub struct Prioridade {
+    atual: Option<Modo>,
+    mmcss: Option<HANDLE>,
+}
+
+impl Prioridade {
+    /// Aplica o modo, se mudou. Barato quando não muda: uma comparação.
+    pub fn aplicar(&mut self, modo: Modo) {
+        if self.atual == Some(modo) {
+            return;
+        }
+        self.atual = Some(modo);
+        unsafe {
+            match modo {
+                Modo::Tela => {
+                    economia(false);
+                    if self.mmcss.is_none() {
+                        let mut tarefa = 0u32;
+                        self.mmcss = AvSetMmThreadCharacteristicsW(w!("Games"), &mut tarefa).ok();
+                    }
+                }
+                Modo::Jogo => {
+                    if let Some(h) = self.mmcss.take() {
+                        let _ = AvRevertMmThreadCharacteristics(h);
+                    }
+                    economia(true);
+                }
+            }
+        }
+    }
+
+    /// O modo aplicado e se a thread está no MMCSS (para conferir).
+    pub fn estado(&self) -> (Option<Modo>, bool) {
+        (self.atual, self.mmcss.is_some())
+    }
+}
+
+/// `true`: EcoQoS (o Windows pode rodar a Vitrine devagar e no núcleo mais econômico).
+/// `false`: nunca economizar a Vitrine.
+unsafe fn economia(ligada: bool) {
+    let estado = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if ligada { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    };
+    let _ = SetProcessInformation(
+        GetCurrentProcess(),
+        ProcessPowerThrottling,
+        &estado as *const _ as *const core::ffi::c_void,
+        std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn so_o_jogo_com_a_vitrine_escondida_economiza() {
+        assert_eq!(modo(false, true), Modo::Tela);
+        assert_eq!(modo(false, false), Modo::Tela, "sem jogo, mesmo escondida, ela não economiza");
+        assert_eq!(modo(true, true), Modo::Tela, "o menu por cima do jogo responde no máximo");
+        assert_eq!(modo(true, false), Modo::Jogo);
+    }
+
+    /// Aplica de verdade nesta thread e confere a volta. O MMCSS precisa do serviço
+    /// do Windows rodando (padrão no Windows 10/11).
+    #[test]
+    fn aplica_e_volta() {
+        let mut p = Prioridade::default();
+        p.aplicar(Modo::Tela);
+        assert_eq!(p.estado(), (Some(Modo::Tela), true), "a thread entrou no MMCSS");
+        p.aplicar(Modo::Jogo);
+        assert_eq!(p.estado(), (Some(Modo::Jogo), false), "saiu do MMCSS com o jogo");
+        p.aplicar(Modo::Tela);
+        assert!(p.estado().1);
+        p.aplicar(Modo::Jogo);
+    }
+}
