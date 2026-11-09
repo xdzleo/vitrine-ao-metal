@@ -795,6 +795,8 @@ pub struct Visor {
 pub struct Tela {
     /// A foto ou o vídeo aberto por cima de tudo.
     pub visor: Option<Visor>,
+    /// A vídeo-chamada (ou a transmissão assistida) do Discord em tela cheia.
+    pub tela_cheia: bool,
     pub aba: usize,
     pub sel: usize,
     /// O foco está no painel da conversa (à direita) e não na lista.

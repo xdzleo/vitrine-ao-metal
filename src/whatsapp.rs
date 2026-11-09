@@ -127,6 +127,12 @@ pub struct Chamada {
     pub camera: bool,
     /// Há vídeo para mostrar (de alguém ou da câmera daqui): a tela da chamada vira vídeo.
     pub tela: bool,
+    /// Esta conta está transmitindo a tela (Go Live, Discord).
+    pub transmitindo: bool,
+    /// Quem mais está transmitindo a tela nesta chamada (Discord).
+    pub ao_vivo: Vec<String>,
+    /// De quem é a transmissão que esta conta está assistindo (vazio: nenhuma).
+    pub assistindo: String,
 }
 
 impl Chamada {

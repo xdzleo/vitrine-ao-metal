@@ -36,6 +36,16 @@ pub const MTU: usize = 1000;
 /* ------------------------------------------------------------------------ */
 
 static TELA: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// Assistindo a transmissão de alguém: ela toma a tela, e o vídeo da chamada espera.
+static ASSISTINDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn assistindo() -> bool {
+    ASSISTINDO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn marcar_assistindo(sim: bool) {
+    ASSISTINDO.store(sim, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// O último quadro composto (BGRA 1280×720), se há um novo.
 pub fn quadro() -> Option<Vec<u8>> {
@@ -673,9 +683,308 @@ impl Camera {
     }
 }
 
+/* ------------------------------------------------------------------------ */
+/* A tela (Go Live)                                                           */
+/* ------------------------------------------------------------------------ */
+
+/// BGRA (com `passo` bytes por linha) → NV12 de `w × h`, reduzindo pelo vizinho mais
+/// próximo. BT.601 de faixa limitada, o que o H.264 espera.
+pub fn bgra_para_nv12(bgra: &[u8], sw: usize, sh: usize, passo: usize, w: usize, h: usize) -> Nv12 {
+    let mut d = vec![0u8; w * h * 3 / 2];
+    let px = |x: usize, y: usize| -> (i32, i32, i32) {
+        let i = (y * sh / h) * passo + (x * sw / w) * 4;
+        match bgra.get(i..i + 3) {
+            Some(p) => (p[2] as i32, p[1] as i32, p[0] as i32),
+            None => (0, 0, 0),
+        }
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b) = px(x, y);
+            d[y * w + x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+        }
+    }
+    let uv = w * h;
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let (r, g, b) = px(x, y);
+            let i = uv + (y / 2) * w + x;
+            d[i] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            d[i + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+        }
+    }
+    Nv12 { w, h, pitch: w, linhas: h, dados: d }
+}
+
+/// O tamanho da transmissão: a tela inteira, reduzida para caber em 1280×720 sem
+/// deformar, com lados múltiplos de 16 (o codificador quer assim).
+pub fn tamanho_da_transmissao(sw: u32, sh: u32) -> (u32, u32) {
+    let escala = (1280.0 / sw.max(1) as f32).min(720.0 / sh.max(1) as f32).min(1.0);
+    let w = ((sw as f32 * escala).round() as u32 & !15).max(16);
+    let h = ((sh as f32 * escala).round() as u32 & !15).max(16);
+    (w, h)
+}
+
+/// A tela principal, pela duplicação da área de trabalho do Windows (DXGI). Entrega
+/// NV12 já reduzido, no máximo 30 vezes por segundo; com a tela parada, repete o
+/// último quadro (quem assiste não fica sem imagem).
+pub struct CapturaTela {
+    ctx: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    dup: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+    copia: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    sw: u32,
+    sh: u32,
+    pub w: u32,
+    pub h: u32,
+    pub fps: u32,
+    ultimo: Option<Nv12>,
+    proximo: std::time::Instant,
+}
+
+impl CapturaTela {
+    pub fn abrir() -> Result<Self, String> {
+        use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::*};
+        unsafe {
+            let mut dev: Option<ID3D11Device> = None;
+            let mut ctx: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))
+                .map_err(|e| format!("A placa de vídeo não abriu para capturar a tela ({e})."))?;
+            let (dev, ctx) = (dev.ok_or("sem Direct3D 11")?, ctx.ok_or("sem Direct3D 11")?);
+            let dxgi: IDXGIDevice = dev.cast().map_err(|e| e.to_string())?;
+            let saida: IDXGIOutput1 = dxgi.GetAdapter().and_then(|a| a.EnumOutputs(0)).and_then(|o| o.cast()).map_err(|e| format!("Nenhuma tela para capturar ({e})."))?;
+            let dup = saida.DuplicateOutput(&dev).map_err(|e| format!("O Windows não deixou capturar a tela ({e})."))?;
+            let desc = dup.GetDesc();
+            let (sw, sh) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
+            let (w, h) = tamanho_da_transmissao(sw, sh);
+            Ok(Self { ctx, dup, copia: None, sw, sh, w, h, fps: 30, ultimo: None, proximo: std::time::Instant::now() })
+        }
+    }
+
+    pub fn ler(&mut self) -> Result<Option<Nv12>, String> {
+        use windows::Win32::Graphics::{Direct3D11::*, Dxgi::*};
+        // No máximo 30 quadros por segundo, mesmo num monitor de 144 Hz.
+        let agora = std::time::Instant::now();
+        if self.proximo > agora {
+            std::thread::sleep(self.proximo - agora);
+        }
+        self.proximo = std::time::Instant::now() + std::time::Duration::from_millis(1000 / self.fps as u64);
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut recurso: Option<IDXGIResource> = None;
+            if let Err(e) = self.dup.AcquireNextFrame(30, &mut info, &mut recurso) {
+                if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    return Ok(self.ultimo.clone());
+                }
+                return Err(if e.code() == DXGI_ERROR_ACCESS_LOST { "A captura da tela foi interrompida (troca de resolução ou tela protegida).".into() } else { format!("A captura da tela parou ({e}).") });
+            }
+            let quadro = (|| -> Result<Option<Nv12>, String> {
+                let tex: ID3D11Texture2D = recurso.ok_or("sem quadro")?.cast().map_err(|e| e.to_string())?;
+                if self.copia.is_none() {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut desc);
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.BindFlags = 0;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    desc.MiscFlags = 0;
+                    desc.MipLevels = 1;
+                    desc.ArraySize = 1;
+                    let mut copia = None;
+                    self.ctx.GetDevice().map_err(|e| e.to_string())?.CreateTexture2D(&desc, None, Some(&mut copia)).map_err(|e| e.to_string())?;
+                    self.copia = copia;
+                }
+                let copia = self.copia.as_ref().ok_or("sem textura")?;
+                self.ctx.CopyResource(copia, &tex);
+                let mut mapa = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx.Map(copia, 0, D3D11_MAP_READ, 0, Some(&mut mapa)).map_err(|e| e.to_string())?;
+                let passo = mapa.RowPitch as usize;
+                let bgra = std::slice::from_raw_parts(mapa.pData as *const u8, passo * self.sh as usize);
+                let q = bgra_para_nv12(bgra, self.sw as usize, self.sh as usize, passo, self.w as usize, self.h as usize);
+                self.ctx.Unmap(copia, 0);
+                Ok(Some(q))
+            })();
+            let _ = self.dup.ReleaseFrame();
+            let q = quadro?;
+            if q.is_some() {
+                self.ultimo = q.clone();
+            }
+            Ok(q)
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* O som do PC, para a transmissão                                            */
+/* ------------------------------------------------------------------------ */
+
+/// 48 kHz estéreo: o Opus do som da transmissão, como o do Discord.
+pub const TAXA_TELA: u32 = 48_000;
+
+#[windows::core::implement(windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler, windows::Win32::System::Com::IAgileObject)]
+struct Ativou(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+
+impl windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler_Impl for Ativou_Impl {
+    fn ActivateCompleted(&self, _: Option<&windows::Win32::Media::Audio::IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        if let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+}
+
+impl windows::Win32::System::Com::IAgileObject_Impl for Ativou_Impl {}
+
+/// Tudo o que o PC toca, MENOS a própria Vitrine (e o que ela abriu): é o "som do
+/// app" do Go Live do Discord. Sem isso, quem está na chamada ouviria a própria voz
+/// de volta, saindo da caixa daqui para dentro da transmissão. É a captura por
+/// processo do WASAPI (Windows 10 2004 em diante).
+pub struct SomDoPc {
+    cliente: windows::Win32::Media::Audio::IAudioClient,
+    captura: windows::Win32::Media::Audio::IAudioCaptureClient,
+    evento: windows::Win32::Foundation::HANDLE,
+}
+
+// O cliente de áudio mora na linha que o abriu, mas é ágil: pode ir para outra.
+unsafe impl Send for SomDoPc {}
+
+impl SomDoPc {
+    pub fn abrir() -> Result<Self, String> {
+        use windows::Win32::Media::Audio::*;
+        use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
+        unsafe {
+            let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                        TargetProcessId: GetCurrentProcessId(),
+                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    },
+                },
+            };
+            // Um PROPVARIANT do tipo VT_BLOB apontando para os parâmetros.
+            #[repr(C)]
+            struct Blob {
+                vt: u16,
+                reservado: [u16; 3],
+                tamanho: u32,
+                _alinha: u32,
+                dados: *const u8,
+            }
+            let blob = Blob { vt: 65, reservado: [0; 3], tamanho: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, _alinha: 0, dados: &params as *const _ as *const u8 };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let aviso: IActivateAudioInterfaceCompletionHandler = Ativou(Mutex::new(Some(tx))).into();
+            let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&blob as *const Blob as *const windows::core::PROPVARIANT), &aviso)
+                .map_err(|e| format!("O som do PC não abriu ({e})."))?;
+            rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|_| "O som do PC não respondeu.".to_string())?;
+            let mut hr = windows::core::HRESULT(0);
+            let mut unk: Option<windows::core::IUnknown> = None;
+            op.GetActivateResult(&mut hr, &mut unk).map_err(|e| e.to_string())?;
+            hr.ok().map_err(|e| format!("O som do PC não abriu ({e})."))?;
+            let cliente: IAudioClient = unk.ok_or("sem cliente de áudio")?.cast().map_err(|e| e.to_string())?;
+            let formato = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 2,
+                nSamplesPerSec: TAXA_TELA,
+                nAvgBytesPerSec: TAXA_TELA * 4,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            cliente
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2_000_000, 0, &formato, None)
+                .map_err(|e| format!("O som do PC não abriu ({e})."))?;
+            let evento = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
+            cliente.SetEventHandle(evento).map_err(|e| e.to_string())?;
+            let captura: IAudioCaptureClient = cliente.GetService().map_err(|e| e.to_string())?;
+            cliente.Start().map_err(|e| e.to_string())?;
+            Ok(Self { cliente, captura, evento })
+        }
+    }
+
+    /// Espera até `ms` e devolve o que chegou: 48 kHz estéreo, amostras intercaladas.
+    /// Com nada tocando no PC, pode voltar vazio.
+    pub fn ler(&mut self, ms: u32) -> Result<Vec<i16>, String> {
+        use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
+        let mut saida = Vec::new();
+        unsafe {
+            let _ = windows::Win32::System::Threading::WaitForSingleObject(self.evento, ms);
+            loop {
+                let n = self.captura.GetNextPacketSize().map_err(|e| format!("O som do PC parou ({e})."))?;
+                if n == 0 {
+                    break;
+                }
+                let mut p = std::ptr::null_mut();
+                let mut quadros = 0u32;
+                let mut flags = 0u32;
+                self.captura.GetBuffer(&mut p, &mut quadros, &mut flags, None, None).map_err(|e| e.to_string())?;
+                let amostras = quadros as usize * 2;
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null() {
+                    saida.extend(std::iter::repeat_n(0i16, amostras));
+                } else {
+                    saida.extend_from_slice(std::slice::from_raw_parts(p as *const i16, amostras));
+                }
+                let _ = self.captura.ReleaseBuffer(quadros);
+            }
+        }
+        Ok(saida)
+    }
+}
+
+impl Drop for SomDoPc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.cliente.Stop();
+            let _ = windows::Win32::Foundation::CloseHandle(self.evento);
+        }
+    }
+}
+
+/// De onde vem o vídeo que esta conta manda.
+pub enum Fonte {
+    Camera(Camera),
+    Tela(CapturaTela),
+}
+
+impl Fonte {
+    pub fn dimensoes(&self) -> (u32, u32, u32) {
+        match self {
+            Fonte::Camera(c) => (c.w, c.h, c.fps),
+            Fonte::Tela(t) => (t.w, t.h, t.fps),
+        }
+    }
+
+    pub fn ler(&mut self) -> Result<Option<Nv12>, String> {
+        match self {
+            Fonte::Camera(c) => c.ler(),
+            Fonte::Tela(t) => t.ler(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tamanho_da_transmissao_cabe_em_720p() {
+        assert_eq!(tamanho_da_transmissao(1920, 1080), (1280, 720));
+        assert_eq!(tamanho_da_transmissao(2560, 1440), (1280, 720));
+        assert_eq!(tamanho_da_transmissao(3440, 1440), (1280, 528));
+        assert_eq!(tamanho_da_transmissao(1280, 720), (1280, 720));
+        assert_eq!(tamanho_da_transmissao(1366, 768), (1280, 720));
+    }
+
+    #[test]
+    fn bgra_vira_nv12() {
+        // Uma tela 4×2: metade branca, metade vermelha.
+        let mut bgra = Vec::new();
+        for _ in 0..2 {
+            bgra.extend_from_slice(&[255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]);
+        }
+        let q = bgra_para_nv12(&bgra, 4, 2, 16, 4, 2);
+        assert_eq!(q.dados[0], 235, "branco: Y no topo da faixa");
+        assert!((80..90).contains(&q.dados[2]), "vermelho: Y baixo");
+        assert!(q.dados[8 + 3] > 200, "vermelho: V alto");
+    }
 
     fn quadro_de_teste() -> Vec<u8> {
         let mut f = vec![0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 1, 0x68, 4, 5];
@@ -754,6 +1063,58 @@ mod tests {
         let px = |x: usize, y: usize| &tela[(y * W + x) * 4..(y * W + x) * 4 + 3];
         assert!(px(W / 2, H / 2).iter().all(|c| (120..140).contains(c)), "o vídeo de quem fala no meio");
         assert!(px(W - 40, H - 40).iter().all(|c| *c > 240), "a câmera daqui no canto");
+    }
+
+    /// O som do PC de verdade (sem a Vitrine): abre e lê um segundo. Com nada tocando,
+    /// chega silêncio (ou nada). `cargo test som_do_pc -- --ignored`.
+    #[test]
+    #[ignore = "abre o som do PC de verdade"]
+    fn som_do_pc_abre_e_le() {
+        iniciar();
+        let mut som = SomDoPc::abrir().expect("som do PC");
+        let mut total = 0usize;
+        let mut pico = 0i16;
+        let inicio = std::time::Instant::now();
+        while inicio.elapsed() < std::time::Duration::from_secs(1) {
+            let a = som.ler(50).expect("leitura");
+            pico = pico.max(a.iter().map(|s| s.saturating_abs()).max().unwrap_or(0));
+            total += a.len();
+        }
+        eprintln!("{total} amostras em 1 s (48 kHz estéreo = 96000), pico {pico}");
+        assert!(total % 2 == 0);
+    }
+
+    /// A tela de verdade: captura, codifica como a transmissão, empacota e decodifica.
+    /// Nada sai do PC. `cargo test captura_a_tela -- --ignored`.
+    #[test]
+    #[ignore = "captura a tela de verdade"]
+    fn captura_a_tela_e_codifica() {
+        iniciar();
+        let mut tela = CapturaTela::abrir().expect("captura da tela");
+        eprintln!("tela {}x{} → transmissão {}x{}", tela.sw, tela.sh, tela.w, tela.h);
+        let mut cod = Codificador::novo(tela.w, tela.h, tela.fps, 2_500_000).expect("codificador");
+        let mut dec = Decodificador::novo().expect("decodificador");
+        let mut m = Montador::default();
+        let (mut seq, mut quadros, mut saidos) = (0u16, 0, Vec::new());
+        let inicio = std::time::Instant::now();
+        for i in 0..30u32 {
+            let Some(q) = tela.ler().expect("quadro da tela") else { continue };
+            quadros += 1;
+            assert_eq!((q.w, q.h), (tela.w as usize, tela.h as usize));
+            for f in cod.codificar(&q.dados, i == 0) {
+                let partes = empacotar(&f, MTU);
+                for (k, p) in partes.iter().enumerate() {
+                    if let Some(f) = m.pacote(seq, i * 3000, k + 1 == partes.len(), p).quadro {
+                        saidos.extend(dec.decodificar(&f));
+                    }
+                    seq = seq.wrapping_add(1);
+                }
+            }
+        }
+        eprintln!("{quadros} quadros capturados, {} decodificados, {:?}", saidos.len(), inicio.elapsed());
+        assert!(quadros > 0, "a primeira captura sempre entrega um quadro");
+        assert!(!saidos.is_empty());
+        assert_eq!((saidos[0].w, saidos[0].h), (tela.w as usize, tela.h as usize));
     }
 
     /// O codificador e o decodificador do Windows, de ponta a ponta, passando pelo RTP.

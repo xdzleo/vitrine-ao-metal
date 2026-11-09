@@ -67,6 +67,12 @@ pub struct Destino {
     pub servidor: String,
     pub canal: String,
     pub eu: u64,
+    /// O grupo do DAVE: o canal, numa chamada; numa transmissão, o id do servidor dela menos 1.
+    pub dave_canal: u64,
+    /// É a transmissão da tela (Go Live): só manda vídeo, sem microfone nem alto-falante.
+    pub transmissao: bool,
+    /// É a transmissão de outra pessoa: só recebe (o vídeo e o som dela).
+    pub assistir: bool,
 }
 
 pub enum Ordem {
@@ -305,6 +311,8 @@ struct Comum {
     pedir_chave: AtomicBool,
     /// Para a linha do vídeo (os pacotes de vídeo que chegam).
     video: Mutex<Option<std_mpsc::Sender<Entrada>>>,
+    /// O som que chega é de uma transmissão (48 kHz estéreo), não de voz.
+    estereo: bool,
 }
 
 /// O que a linha do vídeo recebe.
@@ -393,6 +401,7 @@ pub async fn rodar(d: Destino, ordens: mpsc::UnboundedReceiver<Ordem>, avisos: m
         camera: AtomicBool::new(false),
         pedir_chave: AtomicBool::new(false),
         video: Mutex::new(None),
+        estereo: d.assistir,
     });
     let mut v = Voz {
         reconhecidos: HashSet::from([d.eu]),
@@ -452,7 +461,7 @@ impl Voz {
             "session_id": self.d.sessao,
             "token": self.d.token,
             "video": true,
-            "streams": [{"type": "video", "rid": "100", "quality": 100}],
+            "streams": [{"type": if self.d.transmissao || self.d.assistir { "screen" } else { "video" }, "rid": "100", "quality": 100}],
             "max_dave_protocol_version": davey::DAVE_PROTOCOL_VERSION,
         }}))
     }
@@ -509,7 +518,7 @@ impl Voz {
                 o = ordens.recv() => {
                     match o {
                         Some(Ordem::Mudo(m)) => { self.comum.mudo.store(m, Ordering::Relaxed); continue; }
-                        Some(Ordem::Camera(ligar)) => { self.camera(ligar); continue; }
+                        Some(Ordem::Camera(ligar)) => { self.fonte(ligar, self.d.transmissao); continue; }
                         Some(Ordem::Sair) | None => {
                             let _ = ws.close(None).await;
                             return Ok(());
@@ -682,14 +691,25 @@ impl Voz {
             }
             let cifra = Arc::new(cifra);
             self.cifra = Some(cifra.clone());
+            if self.d.transmissao {
+                // A transmissão só manda a tela; a recepção fica para o RTCP (quem assiste
+                // pede quadro-chave por ali).
+                self.tarefas.push(tokio::spawn(receber(self.comum.clone(), udp, cifra)));
+                let _ = self.avisos.send(Aviso::Conectada);
+                self.fonte(true, true);
+                return;
+            }
             let (vtx, vrx) = std_mpsc::channel::<Entrada>();
             *travar(&self.comum.video) = Some(vtx);
-            let (c, a, cf) = (self.comum.clone(), self.avisos.clone(), cifra.clone());
-            let _ = std::thread::Builder::new().name("vitrine-discord-video".into()).spawn(move || linha_do_video(c, vrx, padrao, cf, a));
+            let (c, a, cf, principal) = (self.comum.clone(), self.avisos.clone(), cifra.clone(), self.d.assistir);
+            let _ = std::thread::Builder::new().name("vitrine-discord-video".into()).spawn(move || linha_do_video(c, vrx, padrao, cf, a, principal));
             let eco = som::Eco::default();
             self.tarefas.push(tokio::spawn(receber(self.comum.clone(), udp.clone(), cifra.clone())));
             self.tarefas.push(tokio::spawn(misturar(self.comum.clone(), eco.clone())));
-            self.tarefas.push(tokio::spawn(enviar(self.comum.clone(), udp, cifra, self.ssrc, eco)));
+            // Quem assiste não fala na transmissão: sem microfone.
+            if !self.d.assistir {
+                self.tarefas.push(tokio::spawn(enviar(self.comum.clone(), udp, cifra, self.ssrc, eco)));
+            }
         }
         let _ = self.avisos.send(Aviso::Conectada);
     }
@@ -769,7 +789,7 @@ impl Voz {
     /// zera o grupo e deixa passar o que chega sem DAVE.
     fn reiniciar_dave(&mut self) {
         let versao = self.comum.versao.load(Ordering::Relaxed);
-        let canal = self.d.canal.parse::<u64>().unwrap_or(0);
+        let canal = self.d.dave_canal;
         let mut g = travar(&self.comum.dave);
         if let Some(v) = NonZeroU16::new(versao) {
             let pronta = match g.as_mut() {
@@ -821,8 +841,9 @@ impl Voz {
         self.ver_privacidade();
     }
 
-    /// Liga a câmera numa linha própria (ela lê, codifica e manda), ou pede para parar.
-    fn camera(&mut self, ligar: bool) {
+    /// Liga a câmera (ou a tela, numa transmissão) numa linha própria, que lê, codifica
+    /// e manda; ou pede para parar.
+    fn fonte(&mut self, ligar: bool, tela: bool) {
         if !ligar {
             self.comum.camera.store(false, Ordering::Relaxed);
             return;
@@ -835,7 +856,12 @@ impl Voz {
             return;
         }
         let (c, a) = (self.comum.clone(), self.avisos.clone());
-        let _ = std::thread::Builder::new().name("vitrine-discord-camera".into()).spawn(move || linha_da_camera(c, udp, cifra, a));
+        if tela {
+            // Junto da tela vai o som do PC (sem a própria Vitrine), como no Discord.
+            let (c2, u2, cf2) = (self.comum.clone(), udp.clone(), cifra.clone());
+            let _ = std::thread::Builder::new().name("vitrine-discord-som-tela".into()).spawn(move || linha_do_som_da_tela(c2, u2, cf2));
+        }
+        let _ = std::thread::Builder::new().name("vitrine-discord-camera".into()).spawn(move || linha_da_camera(c, udp, cifra, a, tela));
     }
 
     fn ver_privacidade(&mut self) {
@@ -855,7 +881,8 @@ impl Voz {
 async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
     let mut b = vec![0u8; 2048];
     let mut decodificadores: HashMap<u32, opus::Decoder> = HashMap::new();
-    let mut pcm = vec![0i16; TAXA as usize / 10];
+    let (taxa, canais, opus_canais) = if c.estereo { (48_000u32, 2usize, opus::Channels::Stereo) } else { (TAXA, 1, opus::Channels::Mono) };
+    let mut pcm = vec![0i16; taxa as usize / 5 * canais];
     while c.vivo.load(Ordering::Relaxed) {
         let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), udp.recv(&mut b)).await else { continue };
         if n >= 2 && (200..=206).contains(&b[1]) {
@@ -896,7 +923,7 @@ async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
         }
         let dec = match decodificadores.entry(ssrc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => match opus::Decoder::new(TAXA, opus::Channels::Mono) {
+            std::collections::hash_map::Entry::Vacant(e) => match opus::Decoder::new(taxa, opus_canais) {
                 Ok(d) => e.insert(d),
                 Err(_) => continue,
             },
@@ -904,9 +931,9 @@ async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
         if let Ok(k) = dec.decode(&quadro, &mut pcm, false) {
             let mut filas = travar(&c.filas);
             let fila = filas.entry(ssrc).or_default();
-            fila.extend(&pcm[..k]);
+            fila.extend(&pcm[..k * canais]);
             // Mais de meio segundo atrasado: joga fora o velho (melhor que ficar para trás).
-            while fila.len() > TAXA as usize / 2 {
+            while fila.len() > taxa as usize / 2 * canais {
                 fila.pop_front();
             }
         }
@@ -915,19 +942,21 @@ async fn receber(c: Arc<Comum>, udp: Arc<UdpSocket>, cifra: Arc<Cifra>) {
 
 /// A cada 20 ms, soma o que cada pessoa falou e manda para o alto-falante.
 async fn misturar(c: Arc<Comum>, eco: som::Eco) {
-    let Ok(caixa) = som::alto_falante(eco) else {
+    // Voz: 20 ms de 16 kHz mono. Transmissão: 20 ms de 48 kHz estéreo.
+    let (caixa, quadro_n) = if c.estereo { (som::alto_falante_estereo(), 960 * 2) } else { (som::alto_falante(eco), QUADRO) };
+    let Ok(caixa) = caixa else {
         eprintln!("discord voz: sem alto-falante");
         return;
     };
     let mut passo = tokio::time::interval(Duration::from_millis(20));
     while c.vivo.load(Ordering::Relaxed) {
         passo.tick().await;
-        let mut soma = [0i32; QUADRO];
+        let mut soma = vec![0i32; quadro_n];
         let mut alguem = false;
         {
             let mut filas = travar(&c.filas);
             for fila in filas.values_mut() {
-                if fila.len() < QUADRO {
+                if fila.len() < quadro_n {
                     continue;
                 }
                 alguem = true;
@@ -1045,8 +1074,13 @@ fn abrir_dave_video(c: &Comum, dono: Option<u64>, quadro: Vec<u8>) -> Option<Vec
 
 /// Os pacotes de vídeo que chegam viram quadros na tela: remonta, abre o DAVE,
 /// decodifica e compõe com a prévia da câmera daqui.
-fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>) {
+/// `principal`: é a transmissão que esta conta assiste, e ela toma a tela; o vídeo da
+/// chamada só publica quando ninguém está assistindo uma transmissão.
+fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>, principal: bool) {
     video::iniciar();
+    if principal {
+        video::marcar_assistindo(true);
+    }
     struct Fluxo {
         montador: video::Montador,
         dec: Option<video::Decodificador>,
@@ -1121,7 +1155,7 @@ fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::
             havia = ha;
             let _ = avisos.send(Aviso::Video(ha));
         }
-        if sujo && ha && composto.elapsed() >= Duration::from_millis(33) {
+        if sujo && ha && composto.elapsed() >= Duration::from_millis(33) && (principal || !video::assistindo()) {
             let mut ordem: Vec<(&u64, &(video::Nv12, Instant))> = telas.iter().collect();
             ordem.sort_by_key(|(k, _)| **k);
             let remotos: Vec<&video::Nv12> = ordem.iter().map(|(_, (q, _))| q).collect();
@@ -1129,6 +1163,9 @@ fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::
             composto = Instant::now();
             sujo = false;
         }
+    }
+    if principal {
+        video::marcar_assistindo(false);
     }
     let _ = avisos.send(Aviso::Video(false));
 }
@@ -1138,7 +1175,7 @@ fn linha_do_video(c: Arc<Comum>, rx: std_mpsc::Receiver<Entrada>, udp: Arc<std::
 const EXTENSAO_VIDEO: [u8; 8] = [0x62, 0, 0, 0, 0xB2, b'1', b'0', b'0'];
 
 /// A câmera desta conta: lê, mostra a prévia, codifica, cifra e manda.
-fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>) {
+fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>, avisos: mpsc::UnboundedSender<Aviso>, tela: bool) {
     video::iniciar();
     let falhou = |e: String| {
         c.camera.store(false, Ordering::Relaxed);
@@ -1149,12 +1186,15 @@ fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifr
     if vs == 0 {
         return falhou("O servidor desta chamada não abriu vídeo.".into());
     }
-    let mut cam = match video::Camera::abrir() {
+    let aberta = if tela { video::CapturaTela::abrir().map(video::Fonte::Tela) } else { video::Camera::abrir().map(video::Fonte::Camera) };
+    let mut cam = match aberta {
         Ok(cam) => cam,
         Err(e) => return falhou(e),
     };
-    let bits = ((cam.w * cam.h * cam.fps) / 18).clamp(300_000, 2_500_000);
-    let mut cod = match video::Codificador::novo(cam.w, cam.h, cam.fps, bits) {
+    let (cw, ch, cfps) = cam.dimensoes();
+    // A tela tem texto: vai com mais bits que a câmera.
+    let bits = if tela { 2_500_000 } else { ((cw * ch * cfps) / 18).clamp(300_000, 2_500_000) };
+    let mut cod = match video::Codificador::novo(cw, ch, cfps, bits) {
         Ok(cod) => cod,
         Err(e) => return falhou(e),
     };
@@ -1162,8 +1202,8 @@ fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifr
     let _ = c.ws.send(texto(json!({"op": 12, "d": {
         "audio_ssrc": audio, "video_ssrc": vs, "rtx_ssrc": rtx,
         "streams": [{"type": "video", "rid": "100", "ssrc": vs, "rtx_ssrc": rtx, "active": true, "quality": 100,
-            "max_bitrate": bits, "max_framerate": cam.fps,
-            "max_resolution": {"type": "fixed", "width": cam.w, "height": cam.h}}],
+            "max_bitrate": bits, "max_framerate": cfps,
+            "max_resolution": {"type": "fixed", "width": cw, "height": ch}}],
     }})));
     let _ = avisos.send(Aviso::Camera(Ok(true)));
     let tx_video = travar(&c.video).clone();
@@ -1249,6 +1289,63 @@ fn linha_da_camera(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifr
     }
     c.camera.store(false, Ordering::Relaxed);
     let _ = avisos.send(Aviso::Camera(Ok(false)));
+}
+
+/// O som do PC na transmissão: captura (sem a Vitrine), Opus de 48 kHz estéreo,
+/// DAVE e RTP, marcado como SOUNDSHARE (o som de contexto do Go Live, sem o anel
+/// de quem fala).
+fn linha_do_som_da_tela(c: Arc<Comum>, udp: Arc<std::net::UdpSocket>, cifra: Arc<Cifra>) {
+    video::iniciar();
+    let mut pc = match video::SomDoPc::abrir() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("discord transmissão: {e}");
+            return;
+        }
+    };
+    let Ok(mut cod) = opus::Encoder::new(video::TAXA_TELA, opus::Channels::Stereo, opus::Application::Audio) else { return };
+    let _ = cod.set_bitrate(opus::Bitrate::Bits(128_000));
+    let ssrc = c.ssrc.load(Ordering::Relaxed);
+    let _ = c.ws.send(texto(json!({"op": 5, "d": {"speaking": 2, "delay": 0, "ssrc": ssrc}})));
+    let mut seq: u16 = rand::random();
+    let mut carimbo: u32 = rand::random();
+    let mut resto: Vec<i16> = Vec::with_capacity(9600);
+    let mut saida = vec![0u8; 4000];
+    // 20 ms de 48 kHz estéreo.
+    const PASSO: usize = 960 * 2;
+    while c.vivo.load(Ordering::Relaxed) && c.camera.load(Ordering::Relaxed) {
+        match pc.ler(100) {
+            Ok(a) => resto.extend(a),
+            Err(e) => {
+                eprintln!("discord transmissão: {e}");
+                break;
+            }
+        }
+        while resto.len() >= PASSO {
+            let pedaco: Vec<i16> = resto.drain(..PASSO).collect();
+            let Ok(n) = cod.encode(&pedaco, &mut saida) else { continue };
+            let mut carga = saida[..n].to_vec();
+            {
+                let mut g = travar(&c.dave);
+                if let Some(s) = g.as_mut().filter(|s| c.dave_pronto(s)) {
+                    if !s.can_encrypt() {
+                        continue;
+                    }
+                    match s.encrypt_opus(&carga) {
+                        Ok(cifrado) => carga = cifrado.into_owned(),
+                        Err(_) => continue,
+                    }
+                }
+            }
+            let h = cabecalho_rtp(seq, carimbo, ssrc);
+            if let Some(p) = cifra.selar(&h, &carga, c.contador.fetch_add(1, Ordering::Relaxed)) {
+                let _ = udp.send(&p);
+            }
+            seq = seq.wrapping_add(1);
+            carimbo = carimbo.wrapping_add(PASSO_RTP);
+        }
+    }
+    let _ = c.ws.send(texto(json!({"op": 5, "d": {"speaking": 0, "delay": 0, "ssrc": ssrc}})));
 }
 
 #[cfg(test)]
