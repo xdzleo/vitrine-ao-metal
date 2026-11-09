@@ -846,6 +846,8 @@ pub struct UiState {
     /// As contas da loja guardadas para alternar (inclui a ativa).
     pub loja_contas: Vec<String>,
     pub loja_ocupada: bool,
+    /// O "baixar todos os saves" da nuvem: andamento da última vez (ou da atual).
+    pub saves_lote: Option<crate::saves::Lote>,
     /// A conta Steam da web (ver `steam_loja.rs`). Vazia sem login.
     pub steam_conta: String,
     pub steam_ocupada: bool,
@@ -900,6 +902,8 @@ pub struct UiState {
     pub sound_on: bool,
     /// Configurações → Som e movimento: animar mesmo com as animações do Windows desligadas.
     pub animations_always: bool,
+    /// A animação de abertura (Ajustes › Som e movimento).
+    pub abertura: bool,
     /// O estilo da notificação de conquista (Configurações → Notificações).
     pub notificacao: crate::toast_estilos::Estilo,
     /// De qual jogo da Steam a lista de conquistas na tela e. Zero quando a
@@ -1061,6 +1065,7 @@ impl Default for UiState {
             loja_conta: String::new(),
             loja_contas: Vec::new(),
             loja_ocupada: false,
+            saves_lote: None,
             steam_conta: String::new(),
             steam_ocupada: false,
             status: String::new(),
@@ -1083,6 +1088,7 @@ impl Default for UiState {
             source_submit: None,
             sound_on: true,
             animations_always: false,
+            abertura: true,
             notificacao: Default::default(),
             achievements_app: 0,
             steam_unlocked: Vec::new(),
@@ -1515,7 +1521,7 @@ fn detail(
     if facts.is_empty() {
         facts.push(match source {
             Source::Catalogue => "Disponível nas suas fontes".into(),
-            Source::Xbox if library.target(game).starts_with(crate::xbox_loja::PREFIXO) => "Na sua conta Microsoft · a Vitrine baixa direto do Xbox".into(),
+            Source::Xbox if library.target(game).starts_with(crate::xbox_loja::PREFIXO) => "Na sua conta Microsoft · o Tungsten baixa direto do Xbox".into(),
             Source::Xbox => "Instalado pelo Xbox".into(),
             Source::Steam => "Instalado pela Steam".into(),
             Source::Local => "Instalado localmente".into(),
@@ -2697,7 +2703,7 @@ impl SettingsSection {
             SettingsSection::Fontes => 3,
             SettingsSection::Debrid => 2,
             SettingsSection::Downloads => 1,
-            SettingsSection::Som => 3,
+            SettingsSection::Som => 4,
             // Um estilo por linha, e o teste.
             SettingsSection::Notificacoes => crate::toast_estilos::Estilo::TODOS.len() + 1,
             SettingsSection::Controle => 4,
@@ -2757,7 +2763,7 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
     if total>0 {list.text(small,x,bottom+s(15.0),&format!("{} / {}{}",ui.bridge.selected+1,total,if snapshot.truncated{" · Lista parcial"}else{""}),theme.muted_text);}
     list.rect(left,height-s(125.0),width-left*2.,1.,alpha(theme.foreground,0.12),0.);
     list.prompt(small,ui,left,height-s(100.0),"[A] Selecionar    [B] Biblioteca    [X] Atualizar",theme.foreground);
-    list.prompt(small,ui,left,height-s(60.0),"[LB] Teclado    [RB] Mouse    PS / Xbox: voltar à Vitrine",theme.muted_text);
+    list.prompt(small,ui,left,height-s(60.0),"[LB] Teclado    [RB] Mouse    PS / Xbox: voltar ao Tungsten",theme.muted_text);
 }
 
 /* ------------------------------------------------------------------ */

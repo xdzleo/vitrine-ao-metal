@@ -778,6 +778,115 @@ pub fn sincronizar(jogo: &Jogo) -> Result<String, String> {
     Ok(feitos.join(" · "))
 }
 
+// ---------------------------------------------------------------- baixar todos
+
+/// Onde o "baixar todos" guarda: uma pasta por jogo, mais o `relatorio.txt`.
+pub fn pasta_todos() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(raiz_vitrine)
+        .join("Documents").join("Saves da nuvem Xbox")
+}
+
+/// Andamento do "baixar todos os saves" da conta Xbox ativa.
+#[derive(Clone, Debug, Default)]
+pub struct Lote {
+    pub total: usize,
+    pub feitos: usize,
+    pub com_save: usize,
+    pub vazios: usize,
+    /// Títulos sem versão de PC/Windows (360, só console): a nuvem não entrega.
+    pub pulados: usize,
+    pub falhas: usize,
+    pub atual: String,
+    pub terminou: bool,
+    pub pasta: PathBuf,
+    /// O lote nem começou (sem conta, sem `xodus-cli`).
+    pub erro: String,
+}
+
+/// Quantos títulos ao mesmo tempo: mais que isso a Microsoft passa a recusar.
+const LOTE_PARALELO: usize = 6;
+
+fn nome_de_pasta(nome: &str) -> String {
+    let s: String = nome.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
+    s.trim().trim_end_matches('.').trim().to_string()
+}
+
+/// Baixa o save da nuvem de todos os títulos da conta para `pasta_todos()`.
+/// O que já tem `index.json` na pasta não é baixado de novo; o que falhou, sim.
+/// `avisar` recebe o andamento a cada título.
+pub fn baixar_todos(avisar: &(dyn Fn(Lote) + Sync)) -> Lote {
+    let pasta = pasta_todos();
+    let mut lote = Lote { pasta: pasta.clone(), ..Default::default() };
+    let Some(nuvem) = Nuvem::abrir() else {
+        lote.erro = "sem acesso à nuvem do Xbox: conecte a conta".into();
+        lote.terminou = true;
+        return lote;
+    };
+    if let Err(e) = std::fs::create_dir_all(&pasta) {
+        lote.erro = format!("não deu para criar {}: {e}", pasta.display());
+        lote.terminou = true;
+        return lote;
+    }
+    lote.total = nuvem.titulos.len();
+    avisar(lote.clone());
+    let estado = std::sync::Mutex::new((lote, Vec::<String>::new()));
+    let proximo = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|escopo| {
+        for _ in 0..LOTE_PARALELO {
+            escopo.spawn(|| loop {
+                let i = proximo.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(t) = nuvem.titulos.get(i) else { break };
+                let nome = t["name"].as_str().filter(|n| !n.is_empty()).or(t["scid"].as_str()).unwrap_or("?").to_string();
+                let scid = t["scid"].as_str().unwrap_or_default();
+                let pfn = t["pfn"].as_str().unwrap_or_default();
+                let dir = pasta.join(nome_de_pasta(&nome));
+                let resultado: Result<(), String> = if scid.is_empty() || pfn.is_empty() {
+                    Err(String::new())
+                } else if dir.join("index.json").is_file() {
+                    Ok(())
+                } else {
+                    let titulo = XboxTitulo { scid: scid.into(), pfn: pfn.into(), nome: nome.clone() };
+                    match nuvem.baixar(&titulo, &dir) {
+                        Ok(_) => Ok(()),
+                        Err(e) => {
+                            // Pasta vazia de uma falha: some, para a próxima vez tentar de novo.
+                            if std::fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) { let _ = std::fs::remove_dir(&dir); }
+                            Err(if e.is_empty() { "falhou".into() } else { e })
+                        }
+                    }
+                };
+                let mut g = estado.lock().unwrap();
+                let (l, rel) = &mut *g;
+                l.feitos += 1;
+                l.atual = nome.clone();
+                match &resultado {
+                    Err(e) if e.is_empty() => { l.pulados += 1; rel.push(format!("{nome}\tsem versão de PC/Windows")); }
+                    Err(e) => { l.falhas += 1; rel.push(format!("{nome}\terro: {e}")); }
+                    // Já baixado antes ou agora: conta pelo que está na pasta.
+                    Ok(_) if arquivos_de(&dir).len() > 1 => {
+                        l.com_save += 1;
+                        rel.push(format!("{nome}\t{} arquivos", arquivos_de(&dir).len() - 1));
+                    }
+                    Ok(_) => { l.vazios += 1; rel.push(format!("{nome}\tnuvem vazia")); }
+                }
+                let copia = l.clone();
+                drop(g);
+                avisar(copia);
+            });
+        }
+    });
+    let (mut lote, mut rel) = estado.into_inner().unwrap();
+    rel.sort();
+    let cabeca = format!(
+        "Conta: {}\n{} títulos · {} com save · {} vazios · {} sem versão de PC · {} falharam\n\n",
+        nuvem.conta, lote.total, lote.com_save, lote.vazios, lote.pulados, lote.falhas
+    );
+    let _ = std::fs::write(pasta.join("relatorio.txt"), cabeca + &rel.join("\n") + "\n");
+    lote.terminou = true;
+    lote.atual.clear();
+    lote
+}
+
 // ---------------------------------------------------------------- serviço
 
 pub enum Comando {
@@ -787,12 +896,16 @@ pub enum Comando {
     Aplicar { jogo: Jogo, escolha: usize },
     /// O jogo fechou: sincroniza as outras origens.
     Sincronizar(Jogo),
+    /// Baixa o save da nuvem de todos os jogos da conta (num fio à parte).
+    BaixarTodos,
 }
 
 pub enum Evento {
     Levantado(Levantamento),
     Pronto { alvo: String, mensagem: Result<String, String> },
     Sincronizado(Result<String, String>),
+    /// Andamento do `BaixarTodos`; o último vem com `terminou`.
+    Lote(Lote),
 }
 
 pub struct Servico {
@@ -806,7 +919,30 @@ impl Servico {
         let (saida, rx) = std::sync::mpsc::channel::<Evento>();
         let _ = std::thread::Builder::new().name("vitrine-saves".into()).spawn(move || {
             let mut ultimo: Option<Levantamento> = None;
+            let lote_rodando = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             for c in entrada {
+                if let Comando::BaixarTodos = c {
+                    // Leva minutos: fora deste fio, para a ficha do jogo seguir respondendo.
+                    if !lote_rodando.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let (saida, rodando) = (saida.clone(), lote_rodando.clone());
+                        let _ = std::thread::Builder::new().name("vitrine-saves-todos".into()).spawn(move || {
+                            let ultimo_aviso = std::sync::Mutex::new(std::time::Instant::now() - Duration::from_secs(1));
+                            let fim = baixar_todos(&|l| {
+                                // No máximo ~8 avisos por segundo: a barra não precisa de mais.
+                                let mut t = ultimo_aviso.lock().unwrap();
+                                if t.elapsed() >= Duration::from_millis(120) {
+                                    *t = std::time::Instant::now();
+                                    let _ = saida.send(Evento::Lote(l));
+                                    crate::wake::notify();
+                                }
+                            });
+                            rodando.store(false, std::sync::atomic::Ordering::SeqCst);
+                            let _ = saida.send(Evento::Lote(fim));
+                            crate::wake::notify();
+                        });
+                    }
+                    continue;
+                }
                 let evento = match c {
                     Comando::Levantar(jogo) => {
                         let lev = levantar(&jogo);
@@ -819,6 +955,7 @@ impl Servico {
                         Evento::Pronto { alvo: jogo.alvo, mensagem }
                     }
                     Comando::Sincronizar(jogo) => Evento::Sincronizado(sincronizar(&jogo)),
+                    Comando::BaixarTodos => continue,
                 };
                 if saida.send(evento).is_err() { break; }
                 crate::wake::notify();
@@ -880,6 +1017,127 @@ mod tests {
         let index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
         let blob = blobs(&index, dir).into_iter().find(|b| b.1 == "cuphead_player_data_v1_slot_0").unwrap();
         assert_eq!(std::fs::read(caixa.join("cuphead_player_data_v1_slot_0.sav")).unwrap(), std::fs::read(&blob.2).unwrap());
+    }
+
+    /// Baixa (só lê) o save da nuvem de um jogo pelo nome exato do título:
+    /// `VITRINE_JOGO="..." -- --ignored baixa_o_save_da_nuvem`. Vai para
+    /// `%LOCALAPPDATA%\Vitrine\saves-nuvem\<nome>`.
+    #[test]
+    #[ignore = "usa a nuvem do Xbox da conta"]
+    fn baixa_o_save_da_nuvem() {
+        let nome = std::env::var("VITRINE_JOGO").expect("VITRINE_JOGO");
+        let nuvem = Nuvem::abrir().expect("sem nuvem");
+        let alvo = nuvem.titulos.iter().find(|t| t["name"].as_str() == Some(nome.as_str()) && t["pfn"].as_str().is_some_and(|p| !p.is_empty())).expect("título não está na conta");
+        let t = XboxTitulo {
+            scid: alvo["scid"].as_str().unwrap().to_string(),
+            pfn: alvo["pfn"].as_str().unwrap_or_default().to_string(),
+            nome: nome.clone(),
+        };
+        let seguro: String = nome.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
+        let dir = crate::emulators::directory().join("saves-nuvem").join(seguro.trim());
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = nuvem.baixar(&t, &dir).expect("baixar");
+        let bl = blobs(&index, &dir);
+        println!("{} · salvo em {:?} · {} blobs em {}", nome, quando_xbox(&index), bl.len(), dir.display());
+        for (c, b, caminho) in &bl {
+            println!("  {c}/{b}: {} bytes", std::fs::metadata(caminho).map(|m| m.len()).unwrap_or(0));
+        }
+    }
+
+    /// Envia para a nuvem o conteúdo de uma pasta baixada (mesmo formato do `baixar`),
+    /// pelo nome exato do título, e baixa de novo para conferir byte a byte.
+    /// `VITRINE_JOGO="..." VITRINE_PASTA="..." -- --ignored envia_pasta_para_a_nuvem`.
+    #[test]
+    #[ignore = "ESCREVE na nuvem do Xbox da conta"]
+    fn envia_pasta_para_a_nuvem() {
+        let nome = std::env::var("VITRINE_JOGO").expect("VITRINE_JOGO");
+        let pasta = PathBuf::from(std::env::var("VITRINE_PASTA").expect("VITRINE_PASTA"));
+        let nuvem = Nuvem::abrir().expect("sem nuvem");
+        let alvo = nuvem.titulos.iter().find(|t| t["name"].as_str() == Some(nome.as_str())).expect("título não está na conta");
+        let t = XboxTitulo { scid: alvo["scid"].as_str().unwrap().into(), pfn: alvo["pfn"].as_str().unwrap_or_default().into(), nome: nome.clone() };
+        let index: serde_json::Value = serde_json::from_slice(&std::fs::read(pasta.join("index.json")).unwrap()).unwrap();
+        let enviar = blobs(&index, &pasta);
+        let mut conteineres: Vec<String> = enviar.iter().map(|b| b.0.clone()).collect();
+        conteineres.dedup();
+        for c in &conteineres { nuvem.enviar(&t, &pasta, c).expect("enviar"); println!("enviado: {c}"); }
+        let volta = std::env::temp_dir().join("vitrine-saves-conferir");
+        let _ = std::fs::remove_dir_all(&volta);
+        let depois = nuvem.baixar(&t, &volta).unwrap();
+        let bd = blobs(&depois, &volta);
+        for (c, b, p) in &enviar {
+            let na_nuvem = bd.iter().find(|x| &x.0 == c && &x.1 == b).map(|x| std::fs::read(&x.2).unwrap());
+            assert_eq!(na_nuvem.as_deref(), Some(std::fs::read(p).unwrap().as_slice()), "{c}/{b} difere na nuvem");
+            println!("  {c}/{b}: igual na nuvem");
+        }
+        println!("nuvem agora: {:?}", quando_xbox(&depois));
+    }
+
+    #[test]
+    fn nome_de_pasta_tira_o_que_o_windows_recusa() {
+        assert_eq!(nome_de_pasta("Call of Duty®: WWII"), "Call of Duty®_ WWII");
+        assert_eq!(nome_de_pasta("Watch Dogs?2 ."), "Watch Dogs_2");
+        assert_eq!(nome_de_pasta(r"A|B/C\D"), "A_B_C_D");
+    }
+
+    /// O "baixar todos" de verdade, para `pasta_todos()` (só lê a nuvem).
+    /// `-- --ignored baixa_todos_os_saves --nocapture`.
+    #[test]
+    #[ignore = "usa a nuvem do Xbox da conta e escreve em Documentos"]
+    fn baixa_todos_os_saves() {
+        let fim = baixar_todos(&|l| println!("{}/{} · {} com save · {} falhas · {}", l.feitos, l.total, l.com_save, l.falhas, l.atual));
+        println!("FIM {fim:?}");
+        assert!(fim.erro.is_empty(), "{}", fim.erro);
+        assert_eq!(fim.feitos, fim.total);
+        assert!(fim.pasta.join("relatorio.txt").is_file());
+    }
+
+    /// Lista os títulos com save na nuvem do Xbox da conta (só lê).
+    /// `-- --ignored lista_a_nuvem_do_xbox`.
+    #[test]
+    #[ignore = "usa a nuvem do Xbox da conta"]
+    fn lista_a_nuvem_do_xbox() {
+        let nuvem = Nuvem::abrir().expect("sem nuvem");
+        println!("{} títulos", nuvem.titulos.len());
+        for t in &nuvem.titulos {
+            println!("TITULO {}", t);
+        }
+    }
+
+    /// PC (o save da Steam) → nuvem do Xbox, de verdade, e confere baixando de novo: cada
+    /// blob que casa tem que ter os bytes do arquivo do PC. `-- --ignored envia_o_save_do_pc_do_cuphead`.
+    #[test]
+    #[ignore = "SOBRESCREVE o save do Cuphead na nuvem do Xbox (com backup antes)"]
+    fn envia_o_save_do_pc_do_cuphead() {
+        let jogo = Jogo { nome: "Cuphead".into(), alvo: "steam://rungameid/268910".into(), steam_id: 268910, ..Default::default() };
+        let lev = levantar(&jogo);
+        for f in &lev.fontes { println!("origem: {} ({} arquivos) {:?}", f.rotulo, f.arquivos, f.raizes); }
+        let pc = lev.fontes.iter().find(|f| f.origem == Origem::Pc).or_else(|| lev.fontes.iter().find(|f| f.origem == Origem::Steam)).expect("sem save do PC/Steam").clone();
+        let xbox = lev.fontes.iter().find(|f| f.origem == Origem::Xbox).expect("sem save do Xbox na nuvem").clone();
+        let nuvem = Nuvem::abrir().expect("sem nuvem");
+        let t = lev.xbox.clone().expect("sem título do Xbox");
+        // Antes: o que a nuvem tinha, para dizer o que mudou.
+        let antes_dir = std::env::temp_dir().join("vitrine-saves-antes");
+        let _ = std::fs::remove_dir_all(&antes_dir);
+        let antes = nuvem.baixar(&t, &antes_dir).unwrap();
+        let msg = transferir(&lev, &pc, &xbox, Some(&nuvem)).expect("envio");
+        println!("{msg}");
+        let depois_dir = std::env::temp_dir().join("vitrine-saves-depois");
+        let _ = std::fs::remove_dir_all(&depois_dir);
+        let depois = nuvem.baixar(&t, &depois_dir).unwrap();
+        let (ba, bd) = (blobs(&antes, &antes_dir), blobs(&depois, &depois_dir));
+        let pares = casar(&bd, &pc.pc_arquivos);
+        assert!(!pares.is_empty());
+        let mut mudaram = 0;
+        for (i, arquivo) in &pares {
+            let (c, nome, caminho) = &bd[*i];
+            let novo = std::fs::read(caminho).unwrap();
+            assert_eq!(novo, std::fs::read(arquivo).unwrap(), "{c}/{nome} na nuvem difere do PC");
+            let velho = ba.iter().find(|b| &b.0 == c && &b.1 == nome).map(|b| std::fs::read(&b.2).unwrap());
+            let mudou = velho.as_ref() != Some(&novo);
+            mudaram += mudou as usize;
+            println!("  {c}/{nome}: {} bytes, igual ao PC{}", novo.len(), if mudou { ", MUDOU na nuvem" } else { ", já era igual" });
+        }
+        println!("nuvem antes {:?}, depois {:?} · {mudaram} de {} blobs mudaram", quando_xbox(&antes), quando_xbox(&depois), pares.len());
     }
 
     /// O envio para a nuvem, sem mudar o save: baixa e manda o MESMO contêiner de volta.

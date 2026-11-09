@@ -244,6 +244,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::VOLUME,
             End::Arrow,
         ),
+        (Section::Som, 3) => (
+            "Animação de abertura",
+            "O filamento do Tungsten acendendo ao abrir. Qualquer botão pula.",
+            icon::SPEED,
+            End::Toggle(ui.abertura),
+        ),
         (Section::Som, _) => (
             "Animações sempre ligadas",
             "Movimento fluido no console mesmo com as animações do Windows desligadas.",
@@ -287,7 +293,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
         ),
         (Section::Aplicativos, 0) => (
             "Abrir último aplicativo",
-            "Controle o launcher usando o assistente da Vitrine.",
+            "Controle o launcher usando o assistente do Tungsten.",
             icon::PLAY,
             End::Arrow,
         ),
@@ -333,6 +339,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::ACCOUNT,
             End::Arrow,
         ),
+        (Section::Xbox, 5) => (
+            "Baixar todos os saves",
+            "Copia o save da nuvem de todos os jogos da conta para a pasta Saves da nuvem Xbox, em Documentos.",
+            icon::DOWNLOAD,
+            End::Arrow,
+        ),
         (Section::Xbox, i) if i >= XBOX_ACTIONS => (
             "",
             "",
@@ -364,7 +376,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             End::Arrow,
         ),
         (Section::Sistema, _) => (
-            "Encerrar Vitrine",
+            "Encerrar Tungsten",
             "Sair do console e voltar ao Windows. Requer confirmação.",
             icon::POWER,
             End::Exit,
@@ -437,7 +449,9 @@ pub const FONTES_ACTIONS: usize = 3;
 
 /// Quantas linhas a categoria tem. Fontes cresce com a lista salva.
 /// As linhas fixas da seção Xbox; depois delas, uma por conta da loja e uma por conta Xbox.
-pub const XBOX_ACTIONS: usize = 5;
+pub const XBOX_ACTIONS: usize = 6;
+/// A linha do "baixar todos os saves" na seção Xbox.
+pub const XBOX_SAVES_TODOS: usize = 5;
 
 /// O que é a linha `i` da seção Xbox, além das fixas.
 pub enum LinhaConta<'a> {
@@ -895,6 +909,25 @@ pub fn draw(
                         (screen.name.as_str(), screen_detail.text())
                     }
                     // As contas guardadas: o e-mail e o que apertar faz.
+                    (Section::Xbox, _) if i == XBOX_SAVES_TODOS && ui.saves_lote.is_some() => {
+                        let l = ui.saves_lote.as_ref().unwrap();
+                        if !l.erro.is_empty() {
+                            let _ = write!(aparelho_titulo, "Baixar todos os saves");
+                            let _ = write!(screen_detail, "Não começou: {}", l.erro);
+                        } else if l.terminou {
+                            let _ = write!(aparelho_titulo, "Saves baixados: {} jogos", l.com_save);
+                            let _ = write!(screen_detail, "{} vazios · {} sem versão de PC · {} falharam · aperte para tentar o que faltou", l.vazios, l.pulados, l.falhas);
+                        } else if l.total == 0 {
+                            let _ = write!(aparelho_titulo, "Baixando saves…");
+                            let _ = write!(screen_detail, "Lendo a lista de jogos da conta");
+                        } else {
+                            let _ = write!(aparelho_titulo, "Baixando saves… {} de {} · faltam {}", l.feitos, l.total, l.total - l.feitos.min(l.total));
+                            let mut atual: String = l.atual.chars().take(48).collect();
+                            if atual.len() < l.atual.len() { atual.push('…'); }
+                            let _ = write!(screen_detail, "{} com save · {} falharam · {}", l.com_save, l.falhas, atual);
+                        }
+                        (aparelho_titulo.text(), screen_detail.text())
+                    }
                     (Section::Xbox, _) if i >= XBOX_ACTIONS => match linha_conta(ui, i) {
                         Some(LinhaConta::Loja(c)) => (c, if ui.loja_remover == c {
                             "Aperte de novo para remover esta conta da loja · os jogos dela saem da biblioteca"
@@ -921,8 +954,21 @@ pub fn draw(
                     s(30.0),
                     mix_color(glass::SOFT, ink, e),
                 );
-                line(list, bold, x(518.0) + s(4.0) * e, y + s(12.0), title, s(800.0), ink);
-                line(list, label, x(518.0) + s(4.0) * e, y + s(46.0), detail, s(800.0), glass::SOFT);
+                // Com a barrinha à direita, o texto para antes dela.
+                let largura = if section == Section::Xbox && i == XBOX_SAVES_TODOS && ui.saves_lote.is_some() { s(620.0) } else { s(800.0) };
+                line(list, bold, x(518.0) + s(4.0) * e, y + s(12.0), title, largura, ink);
+                line(list, label, x(518.0) + s(4.0) * e, y + s(46.0), detail, largura, glass::SOFT);
+                // A barrinha do "baixar todos": quanto já foi, à direita da linha.
+                if section == Section::Xbox && i == XBOX_SAVES_TODOS {
+                    if let Some(l) = ui.saves_lote.as_ref().filter(|l| l.erro.is_empty()) {
+                        let feito = if l.terminou { 1.0 } else if l.total == 0 { 0.0 } else { l.feitos as f32 / l.total as f32 };
+                        let (bx, by, bw, bh) = (x(1150.0), y + s(36.0), s(280.0), s(8.0));
+                        list.rect(bx, by, bw, bh, alpha(glass::WHITE, 0.14), bh * 0.5);
+                        if feito > 0.0 {
+                            list.rect(bx, by, (bw * feito).max(bh), bh, mix_color(color, glass::WHITE, 0.25), bh * 0.5);
+                        }
+                    }
+                }
                 let ex = x(1460.0);
                 let switch = |on: bool| m.switches.get(i).map_or(if on { 1.0 } else { 0.0 }, |f| f.get(if on { 1.0 } else { 0.0 }));
                 match row.end {

@@ -82,9 +82,11 @@ mod ponte_steam;
 mod monitor_activation;
 mod interception;
 mod perfil_screen;
+mod prioridade;
 mod recomp;
 mod recomp_screen;
 mod toast_estilos;
+mod abertura;
 mod discord;
 mod discord_voz;
 mod discord_video;
@@ -264,6 +266,22 @@ fn aplicar_aparelhos(ui: &layout::UiState) {
     input::bloquear_controles(&ui.aparelho_escolhas.controles_fora(&ui.aparelhos, &ui.monitors, &ui.monitor_id));
 }
 
+/// Algum botão, tecla ou rolagem chegou: é o que pula a abertura.
+fn apertou_algo(p: &Pending) -> bool {
+    p.left + p.right + p.up + p.down + p.backspace > 0 || p.accept || p.enter || p.back || p.guide
+        || p.toggle_search || p.settings || p.favorite || p.tab_prev || p.tab_next || p.filter_prev
+        || p.filter_next || !p.typed.is_empty() || p.wheel != 0.0
+}
+
+/// O aperto que pulou a abertura não chega à tela inicial.
+fn engolir_entrada(p: &mut Pending) {
+    p.left = 0; p.right = 0; p.up = 0; p.down = 0; p.backspace = 0;
+    p.accept = false; p.enter = false; p.back = false; p.guide = false; p.guide_at = None;
+    p.toggle_search = false; p.settings = false; p.favorite = false;
+    p.tab_prev = false; p.tab_next = false; p.filter_prev = false; p.filter_next = false;
+    p.typed.clear(); p.wheel = 0.0;
+}
+
 /// Grava as preferências com o estado atual da interface.
 fn save_prefs(ui: &layout::UiState) {
     settings::save(&settings::Settings {
@@ -278,6 +296,7 @@ fn save_prefs(ui: &layout::UiState) {
         steam_bridge: ui.steam_bridge,
         aparelhos: ui.aparelho_escolhas.clone(),
         animations_always: ui.animations_always,
+        abertura: ui.abertura,
         easyfps: ui.easyfps_on,
         notificacao: ui.notificacao.chave().into(),
     });
@@ -494,6 +513,8 @@ Texture2DArray<float4> notification_art : register(t7);
 Texture2DArray<float4> hero : register(t8);
 // O trailer e as capturas da ficha: uma textura BGRA de 1280x720 reescrita a cada quadro do video.
 Texture2D<float4> media : register(t9);
+// A abertura (ver `abertura.rs`): o metal, a luz do filamento e a ordem em que ele acende.
+Texture2DArray<float4> boot : register(t10);
 SamplerState atlas_sampler : register(s0);
 
 struct VSIn {
@@ -569,6 +590,29 @@ float3 glow_over(float3 c, float2 p, float2 center, float2 radius, float3 color,
 
 float4 shade(VSOut i) {
     float mode = i.params.z;
+    // A abertura (modo -1). fill = (progresso do filamento, metal, reflexo, opacidade);
+    // border = (vagas das três camadas, calor). O metal cobre o que está atrás; a luz soma.
+    if (mode < -0.5) {
+        float3 m = boot.Sample(atlas_sampler, float3(i.t, i.border.x)).rgb;
+        float2 l = boot.Sample(atlas_sampler, float3(i.t, i.border.y)).rg;
+        float ordem = boot.Sample(atlas_sampler, float3(i.t, i.border.z)).r;
+        float prog = i.fill.x;
+        float op = i.fill.a;
+        float calor = i.border.a;
+        float aceso = saturate((prog - ordem) / 0.02 + 0.5) * step(0.001, prog);
+        float frente = prog - ordem;
+        float ponta = exp(-(frente * frente) / 0.0016) * step(-0.02, frente) * step(0.001, prog) * step(prog, 0.999);
+        float3 fio = (float3(1.0, 0.36, 0.06) * l.r * 1.6 + float3(1.0, 0.92, 0.78) * l.g * 1.4
+                    + float3(1.0, 0.96, 0.88) * ponta * (l.r * 0.8 + l.g)) * aceso * calor;
+        float onde = saturate(max(m.r, max(m.g, m.b)) * 6.0);
+        // A brasa ilumina o metal perto dela antes de ele aparecer por inteiro.
+        float metal = max(i.fill.y, 0.30 * aceso * saturate(l.r * 3.0));
+        float faixa = (i.t.x - i.t.y * 0.6) - i.fill.z;
+        float brilho = exp(-(faixa * faixa) / 0.002) * i.fill.y;
+        float3 met = m * metal + float3(1.0, 0.92, 0.85) * brilho * onde * 0.55;
+        float a = onde * metal * op;
+        return float4((met + fio) * op, a);
+    }
     // O fundo inteiro numa passada (ver `glass::backdrop_with_art`): as cinco camadas
     // que eram quadriláteros, na mesma ordem e com as mesmas contas.
     if (mode > 13.5 && mode < 14.5) {
@@ -1742,6 +1786,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * própria logo aqui, e a thread principal faz em paralelo tudo o que não
      * precisa dele — janela, telas, configurações, caches. O D3D12 é livre
      * de thread: o dispositivo e a fila criados lá servem igual aqui. */
+    // O som da abertura (alguns milissegundos de síntese) fica pronto em paralelo.
+    let mut abertura_som = std::thread::Builder::new().name("vitrine-abertura-som".into()).spawn(sound::render_abertura).ok();
     let device_thread = std::thread::Builder::new()
         .name("vitrine-d3d".into())
         .spawn(move || -> windows::core::Result<(IDXGIFactory6, ID3D12Device)> {
@@ -1826,7 +1872,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         class_name,
-        windows::core::w!("Vitrine"),
+        windows::core::w!("Tungsten"),
         if background_test {WS_POPUP} else {WS_POPUP | WS_VISIBLE},
         left,
         top,
@@ -1939,7 +1985,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 10,
+        NumDescriptors: 11,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -2061,7 +2107,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 10,
+        NumDescriptors: 11,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -2607,6 +2653,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let preferences = settings::load();
     boot_mark("preferencias");
     ui.animations_always = preferences.animations_always;
+    ui.abertura = preferences.abertura;
     ui.notificacao = toast_estilos::Estilo::de_chave(&preferences.notificacao);
     let bancada = shot.is_some() || background_test || console_test || frame_limit.is_some();
     ui.motion.reduced = match std::env::var("VITRINE_MOTION").as_deref() {
@@ -2782,6 +2829,8 @@ unsafe fn run() -> windows::core::Result<()> {
         sessions.send(game_session::Command::Launch(game_session::Game { name:"Teste de sessao 1".into(),target,..Default::default() }));
     }
     let mut active_game: Option<game_session::Game> = None;
+    // O máximo com a Vitrine na tela, o mínimo com um jogo na frente (ver prioridade.rs).
+    let mut prioridade = prioridade::Prioridade::default();
     let mut achievement_watch: Option<achievement_watch::SteamWatch> = None;
     // Repacks (emuladores da Steam) e RetroAchievements (log do RetroArch).
     let mut repack_watch: Option<conquistas_extra::RepackWatch> = None;
@@ -2936,7 +2985,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     msg("Bora jogar hoje à noite?", false, "Ana", "21:02"),
                     msg("Bora! Que horas?", true, "props", "21:03"),
                     msg("Umas 22h, eu monto a party no Xbox", false, "Bruno", "21:04"),
-                    msg("Fechou. Vou deixar o jogo baixando pela Vitrine.", true, "props", "21:05"),
+                    msg("Fechou. Vou deixar o jogo baixando pelo Tungsten.", true, "props", "21:05"),
                     msg("Chego às 22h15, tô terminando de jantar", false, "Carla", "21:07"),
                 ],
                 ..Default::default()
@@ -2986,7 +3035,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     msg("Hoje tem partida?", false, "Ana", "20:41"),
                     msg("Tem sim, 22h no Xbox", true, "", "20:43"),
                     msg("[Foto] Olha o setup novo", false, "Bruno", "20:50"),
-                    msg("Ficou top! Vou deixar o jogo baixando pela Vitrine.", true, "", "20:52"),
+                    msg("Ficou top! Vou deixar o jogo baixando pelo Tungsten.", true, "", "20:52"),
                     msg("Bora!", false, "Carla", "20:53"),
                 ],
                 ..Default::default()
@@ -3073,8 +3122,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 w.mensagens = vec![
                     m("Oi! Vai jogar hoje?", false, "20:30", 0, "a1"),
                     m("Vou sim, lá pelas 22h", true, "20:31", 3, "a2"),
-                    m("Instalei o jogo novo pela Vitrine", true, "20:32", 3, "a3"),
-                    Mensagem { texto: "Qual? O de corrida?".into(), hora: "20:40".into(), id: "a4".into(), cita_autor: "Você".into(), cita_texto: "Instalei o jogo novo pela Vitrine".into(), ..Default::default() },
+                    m("Instalei o jogo novo pelo Tungsten", true, "20:32", 3, "a3"),
+                    Mensagem { texto: "Qual? O de corrida?".into(), hora: "20:40".into(), id: "a4".into(), cita_autor: "Você".into(), cita_texto: "Instalei o jogo novo pelo Tungsten".into(), ..Default::default() },
                     m("Esse mesmo, chama o pessoal", true, "20:41", 2, "a5"),
                     m("Fechou, até mais tarde", true, "20:42", 1, "a6"),
                 ];
@@ -3286,6 +3335,24 @@ unsafe fn run() -> windows::core::Result<()> {
     if let Some(dir)=&console_test_dir{let _=std::fs::create_dir_all(dir);}
     let mut console_capture:Option<String>=None;
     let mut frame = 0u64;
+    /* A ABERTURA: só numa abertura de verdade (não nos testes nem nas capturas), com a
+     * janela à vista e a opção ligada. A textura dela nasce depois do primeiro quadro
+     * (`boot_array`), para não pesar na abertura medida. */
+    let mut abertura = abertura::Abertura::nova(
+        ui.abertura && shot.is_none() && frame_limit.is_none() && !console_test && !background_test
+            && !std::env::args().any(|a| a == "--notification-preview") && scroll_seconds == 0 && idle_seconds == 0
+            && std::env::var_os("VITRINE_SEM_ABERTURA").is_none() && VISIVEL.with(std::cell::Cell::get),
+    );
+    let mut boot_array: Option<cover_array::CoverArray> = None;
+    // Só na captura: `--abertura-em 1.2` tira a foto da abertura naquele instante.
+    if let Some(t) = shot.as_ref().and(std::env::args().skip_while(|a| a != "--abertura-em").nth(1)).and_then(|v| v.parse::<f32>().ok()) {
+        abertura = abertura::Abertura::congelada(t);
+        let mut b = cover_array::CoverArray::fixed(&device,
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 10 },
+            3, console_art::BOOT_W, console_art::BOOT_H)?;
+        b.preload_all(&device, &queue, &console_art::cache_sized("boot", console_art::BOOT_W, console_art::BOOT_H))?;
+        boot_array = Some(b);
+    }
     /* A ABA RECOMP: o serviço nasce depois do primeiro quadro (nada dele pesa na
      * abertura), relê as cópias ao entrar na aba e manda o retrato quando muda. */
     let mut recomp_srv: Option<recomp::Servico> = None;
@@ -3872,7 +3939,7 @@ unsafe fn run() -> windows::core::Result<()> {
             // Um ícone de verdade quando a ficha aberta tem conquistas; senão, o troféu.
             let icone = ui.achievements.iter().find(|a| !a.icon_url.is_empty() && !a.icon_url.starts_with("exemplo:")).map(|a| a.icon_url.clone()).unwrap_or_default();
             earned_events.push(achievement_watch::Earned { key: format!("teste-{testes_feitos}"), title: "Primeira vitória".into(),
-                description: "Assim a Vitrine avisa uma conquista nova.".into(), icon_url: icone, xbox_title: None,
+                description: "Assim o Tungsten avisa uma conquista nova.".into(), icon_url: icone, xbox_title: None,
                 xbox_account: String::new(), xbox_confirmed: true, gamerscore: 25 });
         }
         if let Some(overlay) = achievement_overlay.as_mut() { overlay.estilo = ui.notificacao; }
@@ -4046,6 +4113,9 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         let na_frente = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd };
+        if !background_test {
+            prioridade.aplicar(prioridade::modo(active_game.is_some(), VISIVEL.with(std::cell::Cell::get)));
+        }
         while let Some(aviso) = whatsapp.aviso() {
             let olhando_zap = ui.screen == layout::Screen::Social && ui.social.aba == xbox_social::ABA_WHATSAPP;
             match aviso {
@@ -4099,6 +4169,25 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(fim) = ui.perfil.concluido {
             if fim.elapsed().as_secs_f32() >= perfil_screen::AVISO_CONCLUIDO { ui.perfil.concluido = None; ui.perfil.aviso = false; }
             dirty = true;
+        }
+        /* NO WHATSAPP E NO DISCORD, A MESMA COISA: a conversa selecionada aparece sem o A
+         * (pelo guardado, na hora). Espiar não marca como lida; só o A abre de verdade. */
+        let aba_servico = ui.social.aba == xbox_social::ABA_DISCORD || ui.social.aba == xbox_social::ABA_WHATSAPP;
+        if social_aberto && aba_servico && !ui.social.no_chat {
+            if let Some(p) = ui.social.selecionada() {
+                let no_zap = ui.social.aba == xbox_social::ABA_WHATSAPP;
+                let conversa = no_zap || p.xuid.starts_with("dm:") || p.xuid.starts_with("c:");
+                let na_tela = ui.social.conversa().0 == p.xuid;
+                if conversa && !na_tela && ui.social.pedida != p.xuid {
+                    let chave = p.xuid.clone();
+                    ui.social.pedida = chave.clone();
+                    if no_zap {
+                        whatsapp.send(whatsapp::Comando::Espiar(chave));
+                    } else {
+                        discord.send(discord::Comando::Espiar(chave));
+                    }
+                }
+            }
         }
         // A conversa de quem está selecionado já vem carregando, sem esperar o A.
         if social_aberto && ui.social.aba == 0 {
@@ -4270,6 +4359,8 @@ unsafe fn run() -> windows::core::Result<()> {
             cover_array.trocar(nome);
             dirty = true;
         }
+        // A abertura anima a cada quadro até sumir.
+        if abertura.ativa() { dirty = true; }
         if !dirty {
             dirty = wants_frame(
                 &events,
@@ -4363,6 +4454,11 @@ unsafe fn run() -> windows::core::Result<()> {
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
         let mut pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        if abertura.cobrindo() && apertou_algo(&pending) {
+            abertura.pular();
+            if let Some(engine) = sound.as_ref() { engine.stop_pcm(); }
+            engolir_entrada(&mut pending);
+        }
         // O clique do teste: só depois de o catálogo chegar e o foco ter parado no jogo.
         if let Some(ms) = clicar_depois {
             if ultimo_foco > 0 && wall_at_first_frame.elapsed().as_millis() as u64 >= ms && ui.screen == layout::Screen::Library {
@@ -5370,7 +5466,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         let helper=update_store::helper();
                         match std::process::Command::new(helper).arg("--recovery").creation_flags(0x08000000).spawn() {
                             Ok(_) => if supervisor.is_none(){running=false;},
-                            Err(_) => ui.catalogue_status="Não foi possível abrir a recuperação. Repare a instalação da Vitrine.".into(),
+                            Err(_) => ui.catalogue_status="Não foi possível abrir a recuperação. Repare a instalação do Tungsten.".into(),
                         }
                     }
                     (layout::SettingsSection::Xbox, 2) => {
@@ -5383,6 +5479,13 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.xbox_session.checking = true;
                             ui.connecting = true;
                             service.send(xbox::Command::AddAccount);
+                        }
+                    }
+                    (layout::SettingsSection::Xbox, i) if i == settings_screen::XBOX_SAVES_TODOS => {
+                        // Rodando, apertar de novo não faz nada; terminado, baixa só o que faltou.
+                        if !ui.saves_lote.as_ref().is_some_and(|l| !l.terminou) {
+                            ui.saves_lote = Some(saves::Lote { pasta: saves::pasta_todos(), ..Default::default() });
+                            saves.send(saves::Comando::BaixarTodos);
                         }
                     }
                     (layout::SettingsSection::Xbox, i) if i >= settings_screen::XBOX_ACTIONS => {
@@ -5476,6 +5579,11 @@ unsafe fn run() -> windows::core::Result<()> {
                             save_prefs(&ui);
                         }
                         testar_notificacao = true;
+                    }
+                    (layout::SettingsSection::Som, 3) => {
+                        // A abertura vale da próxima vez que o Tungsten abrir.
+                        ui.abertura = !ui.abertura;
+                        save_prefs(&ui);
                     }
                     (layout::SettingsSection::Som, 2) => {
                         // Animações sempre ligadas: vale na hora, sem reabrir, e fica gravado.
@@ -6480,6 +6588,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * quatro por quadro. A fila deles só tem alguma coisa nos segundos
          * seguintes a abrir uma ficha de jogo pela primeira vez. */
         let icones_subiram = icon_array.flush(&cmd_list);
+        if let Some(b) = boot_array.as_mut() { b.flush(&cmd_list); }
         {
             // Um ícone que saiu da placa leva junto quem apontava para a vaga dele.
             // Lidas uma vez só: `tomadas` esvazia a lista.
@@ -6584,6 +6693,19 @@ unsafe fn run() -> windows::core::Result<()> {
                         sessions.send(game_session::Command::Launch(game));
                     }
                 }
+                saves::Evento::Lote(l) => {
+                    if l.terminou {
+                        ui.status = if l.erro.is_empty() {
+                            format!("saves: {} jogos com save em {}", l.com_save, l.pasta.display())
+                        } else {
+                            format!("saves: {}", l.erro)
+                        };
+                    }
+                    // Um aviso atrasado do meio não apaga o resultado final.
+                    if !ui.saves_lote.as_ref().is_some_and(|a| a.terminou && !l.terminou) {
+                        ui.saves_lote = Some(l);
+                    }
+                }
                 saves::Evento::Sincronizado(r) => match r {
                     Ok(m) if !m.is_empty() => ui.status = format!("saves sincronizados: {m}"),
                     Err(e) => ui.status = format!("saves: {e}"),
@@ -6612,6 +6734,19 @@ unsafe fn run() -> windows::core::Result<()> {
             achievement_overlay::desenhar(ui.notificacao,&mut quads,&atlas,&fonts,&preview_earned,icon_array.slice_of(&preview_earned.icon_url),t_previa,notification_scale);
         }
         if easyfps_preview { easyfps::draw(&mut quads,&atlas,&fonts,&ui.easyfps,notification_scale); }
+        if abertura.ativa() {
+            let camadas = boot_array.as_ref().and_then(|b| {
+                let v = console_art::BOOT_KEYS.map(|k| b.slice_of(k));
+                v.iter().all(|&x| x >= 0).then_some(v)
+            });
+            if abertura.andar(camadas.is_some()) {
+                // O relógio começou agora: o som entra junto.
+                if let (Some(engine), Some(pcm)) = (sound.as_ref(), abertura_som.take().and_then(|h| h.join().ok())) {
+                    engine.play_pcm(Box::leak(pcm.into_boxed_slice()));
+                }
+            }
+            abertura.desenhar(&mut quads, &atlas, &fonts, width as f32, height as f32, camadas);
+        }
         peak_quads = peak_quads.max(quads.len());
         std::ptr::copy_nonoverlapping(quads.as_slice().as_ptr() as *const u8,
             instance_ptr.add(region), quads.len() * quad_bytes);
@@ -6751,6 +6886,18 @@ unsafe fn run() -> windows::core::Result<()> {
         if frame == 0 { boot_mark("quadro 0 gravado"); }
         if !background_test {swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;}
         if frame == 0 { boot_mark("Present voltou"); }
+        if frame == 0 && abertura.ativa() {
+            match cover_array::CoverArray::fixed(&device,
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 10 },
+                3, console_art::BOOT_W, console_art::BOOT_H) {
+                Ok(mut b) => {
+                    b.ler_em_segundo_plano(&console_art::cache_sized("boot", console_art::BOOT_W, console_art::BOOT_H));
+                    for k in console_art::BOOT_KEYS { b.pedir(k); }
+                    boot_array = Some(b);
+                }
+                Err(e) => eprintln!("abertura: {e}"),
+            }
+        }
         paint_behind = false;
         if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick{
             guide_probe.submitted(hwnd,background_test,console_test_dir.as_deref());
@@ -7246,6 +7393,8 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
     t.sel = (t.sel + p.down as usize).saturating_sub(p.up as usize).min(t.total().saturating_sub(1));
     if t.sel != antes {
         t.recusar_armado.clear();
+        // A conversa da linha nova é pedida de novo (ver o laço: espiar e pré-carregar).
+        t.pedida.clear();
         *icons_dirty = true;
     }
     // Convite de party (depois dos pedidos, na aba 1): A aceita e entra com voz.
