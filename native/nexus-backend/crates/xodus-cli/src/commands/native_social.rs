@@ -494,7 +494,7 @@ async fn listen(tokens:&TokenManager)->ExitCode{
         if count>512*1024||!bytes.ends_with(b"\n"){return ExitCode::FAILURE;}
         let parsed=serde_json::from_slice::<Value>(&bytes).map_err(|_|"social-wire-json").and_then(|v|wire(&v));
         let(id,action,body)=match parsed{Ok(v)=>v,Err(_)=>return ExitCode::FAILURE};
-        let seconds=if matches!(action,Action::SendMessage){55}else{45};
+        let seconds=if matches!(action,Action::CloudSave){900}else if matches!(action,Action::SendMessage){55}else{45}; // save grande (Cyberpunk) não cabe em 45 s
         let response=match tokio::time::timeout(Duration::from_secs(seconds),request(tokens,action,body.as_deref())).await{
             Ok(Ok(value))=>json!({"id":id,"ok":true,"result":value}),
             error=>{let stage=match error{Ok(Err(stage))=>stage,_=>"timeout"};eprintln!("Xbox social unavailable ({stage}).");json!({"id":id,"ok":false,"stage":stage})},
@@ -509,7 +509,7 @@ pub async fn run(tokens: &TokenManager, action: Action) -> ExitCode {
         if io::stdin().take(160*1024+1).read_to_end(&mut bytes).is_err()||bytes.len()>160*1024{return ExitCode::FAILURE;}
         match String::from_utf8(bytes){Ok(body)=>Some(body),Err(_)=>return ExitCode::FAILURE}
     }else{None};
-    let seconds=if matches!(action,Action::SendMessage){55}else{45};
+    let seconds=if matches!(action,Action::CloudSave){900}else if matches!(action,Action::SendMessage){55}else{45}; // save grande (Cyberpunk) não cabe em 45 s
     match tokio::time::timeout(Duration::from_secs(seconds),request(tokens,action,input.as_deref())).await {
         Ok(Ok(value)) => {println!("{value}");ExitCode::SUCCESS},
         Ok(Err(stage)) => {eprintln!("Xbox social unavailable ({stage}).");ExitCode::FAILURE},
