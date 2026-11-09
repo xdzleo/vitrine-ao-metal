@@ -560,8 +560,9 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     let ring_col = (ui.selected % columns) as f32;
     let ring_row = (ui.selected / columns) as f32;
     let download_sel = ui.download_sel as f32;
-    let sheet = ui.download_sheet && screen == Screen::Detail;
-    let sheet_row = ui.detail_option as f32;
+    // O menu de download e os Ajustes do jogo usam a mesma entrada e a mesma moldura de foco.
+    let sheet = (ui.download_sheet || ui.jogo_ajustes) && screen == Screen::Detail;
+    let sheet_row = if ui.jogo_ajustes { ui.ajuste_linha as f32 } else { ui.detail_option as f32 };
     let sheet_start = crate::layout::sheet_start(ui.detail_option, ui.detail_options.len()) as f32;
     let sheet_via = if crate::layout::sheet_via_debrid(ui) { 1.0 } else { 0.0 };
 

@@ -174,6 +174,34 @@ async fn libretro_index(client: &reqwest::Client, root: &Path, repo: &str) -> Op
 
 const LIBRETRO_INDEX: &str = "https://thumbnails.libretro.com";
 
+/// Um campo de texto do PARAM.SFO (ex.: `CATEGORY`).
+pub fn sfo_campo(path: &Path, chave: &[u8]) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > 64 * 1024 {
+        return None;
+    }
+    let data = read_at(&mut file, 0, size as usize, 64 * 1024)?;
+    if data.get(..4)? != b"\0PSF" {
+        return None;
+    }
+    let keys = le(&data, 8)? as usize;
+    let values = le(&data, 12)? as usize;
+    let count = le(&data, 16)? as usize;
+    for n in 0..count.min(256) {
+        let entry = data.get(20 + n * 16..20 + n * 16 + 16)?;
+        let key_at = keys + u16::from_le_bytes([entry[0], entry[1]]) as usize;
+        let len = le(entry, 4)? as usize;
+        let value_at = values + le(entry, 12)? as usize;
+        let key_end = data.get(key_at..)?.iter().position(|&b| b == 0)? + key_at;
+        if &data[key_at..key_end] == chave {
+            let value = data.get(value_at..value_at.checked_add(len)?)?;
+            return Some(String::from_utf8_lossy(value).trim_end_matches('\0').trim().to_string());
+        }
+    }
+    None
+}
+
 /// `TITLE_ID` e `TITLE` do PARAM.SFO de um jogo de PS3.
 fn param_sfo(path: &Path) -> Option<(String, String)> {
     let mut file = File::open(path).ok()?;

@@ -617,14 +617,13 @@ pub enum DetailAction {
     /// Mandar o endereço de download para quem sabe baixar.
     Download,
     Favorite,
-    /// Destrancar no Xbox o que a Steam ja tem destrancado.
-    ///
-    /// SO APARECE PARA JOGO DA STEAM com conquistas lidas: para um jogo do
-    /// Xbox nao ha de onde sincronizar, e um botao que nao faz nada e pior que
-    /// botao nenhum.
+    /// Destrancar no Xbox o que a Steam ja tem destrancado. Sai dos Ajustes do jogo, e só
+    /// aparece lá para jogo da Steam com conquistas lidas.
     SyncXbox,
-    /// Troca a origem do save que o jogo vai usar: Xbox, PC, Steam, Hydra.
-    Save,
+    /// Os Ajustes do jogo instalado: de onde vem o save, o RenoDX, as conquistas.
+    Ajustes,
+    /// Instalar ou remover o RenoDX (dos Ajustes).
+    RenoDx,
     /// Apaga do disco um jogo da conta Microsoft (baixado ou pela metade).
     /// DOIS APERTOS: o primeiro só arma.
     Delete,
@@ -655,29 +654,49 @@ impl DetailAction {
     ///
     /// Duas listas que precisam concordar e não concordam é a forma mais comum
     /// de interface quebrar em silêncio. Agora é uma só.
-    pub fn visible(has_sync: bool) -> Vec<DetailAction> {
-        Self::visible_com(has_sync, false)
+    ///
+    /// O save, o RenoDX e a sincronização de conquistas não são botões da ficha: moram nos
+    /// Ajustes do jogo (`AjusteLinha`), que só existem para jogo instalado.
+    pub fn visible(has_ajustes: bool) -> Vec<DetailAction> {
+        Self::visible_com(has_ajustes, false)
     }
 
     /// Como `visible`, com o "Apagar" dos jogos da conta Microsoft no disco.
-    pub fn visible_com(has_sync: bool, has_delete: bool) -> Vec<DetailAction> {
-        Self::visible_todas(has_sync, has_delete, false)
-    }
-
-    /// Como `visible_com`, com o "Save: …" que escolhe de onde vem o save.
-    pub fn visible_todas(has_sync: bool, has_delete: bool, has_save: bool) -> Vec<DetailAction> {
+    pub fn visible_com(has_ajustes: bool, has_delete: bool) -> Vec<DetailAction> {
         let mut out = vec![DetailAction::Play, DetailAction::Favorite];
         if has_delete {
             out.push(DetailAction::Delete);
         }
-        if has_save {
-            out.push(DetailAction::Save);
-        }
-        if has_sync {
-            out.push(DetailAction::SyncXbox);
+        if has_ajustes {
+            out.push(DetailAction::Ajustes);
         }
         out
     }
+}
+
+/// Uma linha dos Ajustes do jogo, na ordem em que aparecem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AjusteLinha {
+    /// A origem `i` de `save_opcoes`: escolher é marcar a de onde o jogo vai ler.
+    Save(usize),
+    /// Nenhum save achado (só informa).
+    SemSave,
+    /// Por que o save do Xbox não está entre as opções (só informa).
+    AvisoXbox,
+    /// Instalar ou remover o RenoDX.
+    RenoDx,
+    /// Destrancar no Xbox o que a Steam já tem destrancado.
+    SyncXbox,
+}
+
+/// As linhas dos Ajustes do jogo agora. Uma lista só para desenhar e para andar.
+pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
+    let mut v: Vec<AjusteLinha> = (0..ui.save_opcoes.len()).map(AjusteLinha::Save).collect();
+    if v.is_empty() { v.push(AjusteLinha::SemSave); }
+    if !ui.save_aviso.is_empty() && !ui.save_procurando { v.push(AjusteLinha::AvisoXbox); }
+    v.push(AjusteLinha::RenoDx);
+    if !ui.steam_unlocked.is_empty() { v.push(AjusteLinha::SyncXbox); }
+    v
 }
 
 /// Uma conquista, como a ficha a mostra.
@@ -835,6 +854,10 @@ pub struct UiState {
     pub loja_remover: String,
     /// As origens de save do jogo da ficha ("Xbox · hoje", "PC · 28/07/2024") e a escolhida.
     pub save_opcoes: Vec<String>,
+    /// A busca dos saves do jogo da ficha ainda não respondeu.
+    pub save_procurando: bool,
+    /// Por que a nuvem do Xbox ficou de fora dos saves (vazio: não ficou, ou não há par).
+    pub save_aviso: String,
     pub save_escolha: usize,
     pub xbox_session: crate::xbox_session::Status,
     pub connecting: bool,
@@ -985,6 +1008,16 @@ pub struct UiState {
     /// O menu de download da ficha está aberto: o "Baixar" de um jogo do
     /// catálogo abre a lista de fontes, como no Hydra, em vez de baixar direto.
     pub download_sheet: bool,
+    /// Os Ajustes do jogo abertos por cima da ficha (save, RenoDX, conquistas).
+    pub jogo_ajustes: bool,
+    /// A linha em foco nos Ajustes (índice em `ajustes_linhas`).
+    pub ajuste_linha: usize,
+    /// A ficha aberta é de um jogo instalado (tem Ajustes).
+    pub detail_ajustavel: bool,
+    /// O RenoDX do jogo da ficha, como o serviço respondeu.
+    pub renodx: crate::renodx::Estado,
+    /// Esperando resposta do serviço do RenoDX (consulta, instalar, remover).
+    pub renodx_ocupado: bool,
     /// No menu, baixar pelo Real-Debrid (quando há conta e o link serve).
     pub download_via_debrid: bool,
     /// Os monitores ligados, para a seção Tela das Configurações.
@@ -1057,6 +1090,8 @@ impl Default for UiState {
             xbox_conta_ativa: String::new(),
             loja_remover: String::new(),
             save_opcoes: Vec::new(),
+            save_procurando: false,
+            save_aviso: String::new(),
             save_escolha: 0,
             xbox_session: Default::default(),
             connecting: false,
@@ -1124,6 +1159,11 @@ impl Default for UiState {
             detail_hero: false,
             detail_tab: 0,
             download_sheet: false,
+            jogo_ajustes: false,
+            ajuste_linha: 0,
+            detail_ajustavel: false,
+            renodx: Default::default(),
+            renodx_ocupado: false,
             download_via_debrid: false,
             monitors: Vec::new(),
             monitor_choices: Vec::new(),
@@ -1659,14 +1699,9 @@ fn detail(
         x += store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::CLOSE, rotulo, ui.detail_action == proximo, false, light, scale, pop) + s(14.0);
         proximo += 1;
     }
-    // De onde vem o save: só com duas origens ou mais para escolher.
-    if ui.save_opcoes.len() >= 2 {
-        let rotulo = format!("Save: {}", ui.save_opcoes.get(ui.save_escolha).map_or("", String::as_str));
-        x += store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::REFRESH, &rotulo, ui.detail_action == proximo, false, light, scale, pop) + s(14.0);
-        proximo += 1;
-    }
-    if !ui.steam_unlocked.is_empty() {
-        store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::REFRESH, "Sincronizar Xbox", ui.detail_action == proximo, false, light, scale, pop);
+    // Os Ajustes do jogo instalado: de onde vem o save, o RenoDX e as conquistas.
+    if ui.detail_ajustavel {
+        store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::SETTINGS, "Ajustes", ui.detail_action == proximo, false, light, scale, pop);
     }
     // Uma legenda curta sob os botões: o que o principal vai fazer.
     let caption = if let Some(pct) = pct_loja {
@@ -1822,7 +1857,7 @@ fn detail(
      * Abre por cima da ficha, que recua um pouco — a profundidade de um menu
      * de console. Fechando, termina de sumir sem segurar a entrada. */
     let motion = &ui.motion;
-    let open = if ui.download_sheet {
+    let open = if ui.download_sheet || ui.jogo_ajustes {
         motion.sheet_in.ease(0.0, crate::motion::SHEET_IN)
     } else if motion.sheet_out.running() {
         1.0 - motion.sheet_out.linear(0.0, crate::motion::SHEET_OUT)
@@ -1851,10 +1886,177 @@ fn detail(
         list.shift_fade(at, 0.0, 0.0, some);
     }
 
-    if open > 0.0 && !installed {
+    if open > 0.0 && installed && ui.jogo_ajustes {
+        list.scale_from(page, width * 0.5, height * 0.5, 1.0 - 0.025 * open);
+        ajustes_sheet(list, atlas, fonts, library, game, ui, width, height, light, scale, open);
+    } else if open > 0.0 && !installed {
         list.scale_from(page, width * 0.5, height * 0.5, 1.0 - 0.025 * open);
         download_sheet(list, atlas, fonts, library, game, ui, width, height, light, scale, open);
     }
+}
+
+/// O texto de uma linha dos Ajustes: (título, detalhe, ícone, marcada).
+pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, Option<bool>) {
+    use crate::system_icons as ic;
+    match linha {
+        AjusteLinha::Save(i) => {
+            let rotulo = ui.save_opcoes.get(i).cloned().unwrap_or_default();
+            let detalhe = if i == ui.save_escolha { "O jogo abre com este save".to_string() } else { "Aperte A para o jogo abrir com este save".to_string() };
+            (rotulo, detalhe, ic::FOLDER, Some(i == ui.save_escolha))
+        }
+        AjusteLinha::SemSave if ui.save_procurando => (
+            "Procurando os saves…".into(),
+            "No PC, na Steam, na nuvem do Xbox e nas pastas dos emuladores dos repacks".into(),
+            ic::SEARCH,
+            None,
+        ),
+        AjusteLinha::SemSave => (
+            "Nenhum save encontrado".into(),
+            "Procurei no PC, na Steam, na nuvem do Xbox e nas pastas dos emuladores dos repacks".into(),
+            ic::FOLDER,
+            None,
+        ),
+        AjusteLinha::AvisoXbox => ("Save do Xbox indisponível".into(), ui.save_aviso.clone(), ic::CLOSE, None),
+        AjusteLinha::RenoDx => {
+            let r = &ui.renodx;
+            let consultado = !r.alvo.is_empty();
+            let mod_nome = r.mod_nome.clone().unwrap_or_default();
+            let tipo = match r.tipo {
+                Some(crate::renodx::Tipo::Unreal) => " · mod genérico de Unreal",
+                Some(crate::renodx::Tipo::Unity) => " · mod genérico de Unity",
+                _ => "",
+            };
+            let estado_wiki = if r.funciona { "" } else { " · em andamento na wiki" };
+            if ui.renodx_ocupado && consultado {
+                (if r.instalado { "Removendo o RenoDX…" } else { "Instalando o RenoDX…" }.into(), "Baixando e conferindo o ReShade e o mod".into(), ic::DOWNLOAD, None)
+            } else if !consultado {
+                ("RenoDX".into(), "Procurando o mod deste jogo…".into(), ic::SEARCH, None)
+            } else if r.instalado {
+                ("Remover RenoDX".into(), format!("{mod_nome}{tipo} · instalado · no jogo, Home abre o menu"), ic::CLOSE, None)
+            } else if r.mod_nome.is_some() && !r.direto {
+                ("RenoDX".into(), format!("{mod_nome}: só pela página do autor{}", r.pagina.as_deref().map(|p| format!(" ({p})")).unwrap_or_default()), ic::LINK, None)
+            } else if r.mod_nome.is_some() && r.exe.is_some() {
+                ("Instalar RenoDX".into(), format!("HDR de verdade · {mod_nome}{tipo}{estado_wiki}"), ic::DOWNLOAD, None)
+            } else {
+                ("RenoDX".into(), if r.aviso.is_empty() { "Indisponível para este jogo".into() } else { r.aviso.clone() }, ic::MONITOR, None)
+            }
+        }
+        AjusteLinha::SyncXbox => (
+            "Sincronizar conquistas com o Xbox".into(),
+            format!("Destranca no Xbox as {} que a Steam já tem · não dá para desfazer", ui.steam_unlocked.len()),
+            ic::REFRESH,
+            None,
+        ),
+    }
+}
+
+fn ajustes_sheet(
+    list: &mut QuadList,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    library: &Library,
+    game: usize,
+    ui: &UiState,
+    width: f32,
+    height: f32,
+    light: Color,
+    scale: f32,
+    open: f32,
+) {
+    let s = |v: f32| v * scale;
+    let (ink, white, text_c, soft, faint) = (crate::glass::INK, crate::glass::WHITE, crate::glass::TEXT, crate::glass::SOFT, crate::glass::FAINT);
+    let micro = atlas.font(fonts.micro);
+    let bold = atlas.font(fonts.chip_bold);
+    let title_font = atlas.font(fonts.brand);
+    let icons = atlas.font(fonts.system_icons);
+
+    list.rect(0.0, 0.0, width, height, alpha(ink, 0.74 * open), 0.0);
+
+    let linhas = ajustes_linhas(ui);
+    // Uma etiqueta antes de cada grupo (SAVE, RENODX, CONQUISTAS).
+    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox => 0, AjusteLinha::RenoDx => 1, AjusteLinha::SyncXbox => 2 };
+    let grupos = { let mut g: Vec<u8> = linhas.iter().map(grupo).collect(); g.dedup(); g.len() };
+    let pw = s(1000.0).min(width - s(96.0));
+    let side = s(36.0);
+    let head_h = s(150.0);
+    let label_h = micro.line_height + s(14.0);
+    let row_h = s(76.0);
+    let pitch = row_h + s(8.0);
+    let foot_h = s(70.0);
+    let ph = head_h + grupos as f32 * (label_h + s(10.0)) + linhas.len() as f32 * pitch + foot_h;
+    let px = ((width - pw) * 0.5).round();
+    let py = ((height - ph) * 0.5).round().max(s(24.0));
+    let radius = s(24.0);
+    let body_c: Color = [0.055, 0.063, 0.086, 0.985];
+    let lx = px + side;
+    let lw = pw - side * 2.0;
+    let mark = list.mark();
+
+    list.rect(px, py, pw, ph, body_c, radius);
+    if ui.detail_hero {
+        list.hero(px, py, pw, head_h, 1.0, 0.72, radius, ui.hero_slice);
+        list.ramp(px, py, pw * 0.78, head_h, alpha(body_c, 0.94), alpha(body_c, 0.0), radius);
+        list.shade(px, py + head_h * 0.30, pw, head_h * 0.70 + 1.0, body_c, radius);
+    } else {
+        list.ramp(px, py, pw, head_h, alpha(light, 0.20), alpha(light, 0.0), radius);
+    }
+    list.bordered(px, py, pw, ph, TRANSPARENT, alpha(white, 0.14), s(1.0), radius);
+    list.tracked_text(micro, lx, py + s(36.0), "AJUSTES DO JOGO", light, s(4.0));
+    let at = list.mark();
+    let close_w = list.prompt(micro, ui, 0.0, py + s(36.0), "[B] Fechar", soft);
+    list.shift_fade(at, lx + lw - close_w, 0.0, 1.0);
+    list.text(title_font, lx, py + s(66.0), &title_font.elide(library.title(game), lw), white);
+
+    let mut yy = py + head_h;
+    let mut ultimo_grupo = 255u8;
+    let foco = ui.motion.sheet_row.get(ui.ajuste_linha as f32);
+    let mut tops = Vec::with_capacity(linhas.len());
+    for (i, l) in linhas.iter().enumerate() {
+        let g = grupo(l);
+        if g != ultimo_grupo {
+            ultimo_grupo = g;
+            let nome = match g { 0 => "SAVE", 1 => "RENODX · HDR", _ => "CONQUISTAS" };
+            list.tracked_text(micro, lx, yy + s(6.0), nome, faint, s(3.0));
+            yy += label_h + s(10.0);
+        }
+        tops.push(yy);
+        let (titulo, detalhe, glifo, marcada) = ajuste_texto(ui, *l);
+        let focada = i == ui.ajuste_linha;
+        list.rect(lx, yy, lw, row_h, alpha(white, if focada { 0.10 } else { 0.035 }), s(14.0));
+        let tile = s(44.0);
+        let ty = yy + (row_h - tile) * 0.5;
+        list.rect(lx + s(14.0), ty, tile, tile, alpha(light, 0.18), s(12.0));
+        crate::settings_screen::symbol(list, icons, glifo, lx + s(14.0) + s(10.0), ty + s(10.0), tile - s(20.0), text_c);
+        let nx = lx + s(14.0) + tile + s(18.0);
+        let nw = lw - (nx - lx) - s(70.0);
+        let bloco = bold.line_height + s(4.0) + micro.line_height;
+        let by = yy + (row_h - bloco) * 0.5;
+        list.text(bold, nx, by, &bold.elide(&titulo, nw), if focada { white } else { text_c });
+        list.text(micro, nx, by + bold.line_height + s(4.0), &micro.elide(&detalhe, nw), soft);
+        if let Some(on) = marcada {
+            let r = s(26.0);
+            let cx = lx + lw - s(20.0) - r;
+            let cy = yy + (row_h - r) * 0.5;
+            list.bordered(cx, cy, r, r, if on { alpha(light, 0.92) } else { TRANSPARENT }, if on { light } else { soft }, s(1.6), r * 0.5);
+            if on { crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, cx + s(5.0), cy + s(5.0), r - s(10.0), ink); }
+        }
+        yy += pitch;
+    }
+    // A moldura de foco desliza entre as linhas (inclusive por cima das etiquetas).
+    if !tops.is_empty() {
+        let k = foco.clamp(0.0, (tops.len() - 1) as f32);
+        let (a, b) = (k.floor() as usize, k.ceil() as usize);
+        let fy = tops[a] + (tops[b] - tops[a]) * (k - a as f32);
+        list.bordered(lx, fy, lw, row_h, TRANSPARENT, alpha(white, 0.92), s(2.0), s(14.0));
+    }
+    let at = list.mark();
+    list.prompt(micro, ui, lx, py + ph - foot_h + s(22.0), "[A] Escolher     [DPAD] Navegar     [B] Voltar à ficha", faint);
+    list.shift_fade(at, 0.0, 0.0, 1.0);
+
+    let k = 0.965 + 0.035 * open;
+    let dy = (1.0 - open) * s(28.0);
+    list.scale_from(mark, px + pw * 0.5, py + ph * 0.5, k);
+    list.shift_fade(mark, 0.0, dy, open);
 }
 
 /// `0xRRGGBB` opaco.

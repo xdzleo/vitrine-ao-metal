@@ -397,6 +397,8 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
          * (PS2). Sem dar para ler, só numa pasta escolhida pela pessoa. */
         System::Ps1 => match ext.as_str() {
             "m3u" | "pbp" => true,
+            // ISO de PS1 (o SYSTEM.CNF diz `BOOT`, sem o 2): antes ia para o PCSX2.
+            "iso" => iso_playstation_de(path) == Some(System::Ps1),
             // Disco de outro console (Saturn, Sega CD...) não é PS1.
             "cue" => matches!(crate::retro::disc_system(path), None | Some(System::Ps1))
                 && crate::retro::path_hint(path).is_none(),
@@ -412,7 +414,12 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
             "chd" => chd_kind(path).map_or(explicit, |k| k == Chd::Dvd),
             /* ISO DE PS2 SE PROVA: o volume ISO 9660 do disco diz "PLAYSTATION".
              * Na pasta de downloads, um ISO de jogo de PC nunca vira PS2. */
-            "iso" => iso_playstation(path) || explicit,
+            "iso" => match iso_playstation_de(path) {
+                Some(System::Ps2) => true,
+                // Disco de PS1 nunca vai para o PCSX2, nem numa pasta escolhida.
+                Some(_) => false,
+                None => explicit,
+            },
             "mdf" => explicit,
             _ => false,
         },
@@ -421,6 +428,11 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
                 && path.parent().is_some_and(|p| {
                     p.file_name()
                         .is_some_and(|v| v.eq_ignore_ascii_case("USRDIR"))
+                })
+                // A atualização de um jogo de disco (CATEGORY "GD", em dev_hdd0/game)
+                // tem EBOOT.BIN e não abre sozinha: o jogo é o do disco.
+                && !path.parent().and_then(Path::parent).is_some_and(|d| {
+                    crate::classic_art::sfo_campo(&d.join("PARAM.SFO"), b"CATEGORY").as_deref() == Some("GD")
                 })
         }
         System::Xbox360 => {
@@ -474,8 +486,8 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
         // segue no Ryujinx, como sempre foi.
         // `.nup` é só do Switch 2. Numa pasta cadastrada para ele (ou nas pastas do
         // próprio Lichii), o `.nsp`/`.xci` também é dele.
-        System::Switch2 => ext == "nup" || (matches!(ext.as_str(), "nsp" | "xci") && (explicit || pasta_switch2(path))),
-        System::Switch => matches!(ext.as_str(), "nsp" | "xci") && !pasta_switch2(path),
+        System::Switch2 => !switch_extra(&name) && (ext == "nup" || (matches!(ext.as_str(), "nsp" | "xci") && (explicit || pasta_switch2(path)))),
+        System::Switch => matches!(ext.as_str(), "nsp" | "xci") && !pasta_switch2(path) && !switch_extra(&name),
         retro => {
             let Some(info) = crate::retro::info(retro) else { return false };
             if info.extensions.contains(&ext.as_str()) {
@@ -483,6 +495,8 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
             }
             use crate::retro::{disc_system, path_hint};
             match (retro, ext.as_str()) {
+                // ROM de cartucho compactada: o RetroArch abre o .zip direto.
+                (r, "zip") if r != System::Dreamcast => zip_com_rom(path, info.extensions),
                 (System::Genesis, "bin") => crate::retro::genesis_bin(path),
                 (System::SegaCd | System::Saturn | System::ThreeDo | System::PcEngineCd, "cue" | "iso") => {
                     disc_system(path) == Some(retro)
@@ -500,6 +514,83 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
         }
     }
 }
+/// Update (`…800`) ou DLC de Switch, pelo Title ID do nome ou pela marca do repack.
+/// Abertos sozinhos não são jogo: o emulador os aplica sobre o jogo base.
+fn switch_extra(nome: &str) -> bool {
+    let n = nome.to_ascii_lowercase();
+    if ["[upd", "[update", "[dlc", "(update", "(dlc"].iter().any(|m| n.contains(m)) {
+        return true;
+    }
+    let b = n.as_bytes();
+    (0..b.len().saturating_sub(15)).any(|i| {
+        let parte = &n[i..i + 16];
+        let borda = (i == 0 || !b[i - 1].is_ascii_hexdigit()) && b.get(i + 16).is_none_or(|c| !c.is_ascii_hexdigit());
+        borda
+            && (parte.starts_with("01") || parte.starts_with("04"))
+            && parte.bytes().all(|c| c.is_ascii_hexdigit())
+            && u64::from_str_radix(parte, 16).is_ok_and(|id| id & 0xFFF != 0)
+    })
+}
+
+/// Um .zip pequeno (até 4 arquivos) com uma ROM de cartucho deste console dentro.
+fn zip_com_rom(path: &Path, extensoes: &[&str]) -> bool {
+    let Ok(arquivo) = std::fs::File::open(path) else { return false };
+    let Ok(zip) = zip::ZipArchive::new(std::io::BufReader::new(arquivo)) else { return false };
+    zip.len() <= 4
+        && zip.file_names().any(|n| {
+            Path::new(n).extension().is_some_and(|e| extensoes.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+        })
+}
+
+/// De qual PlayStation é um ISO: o volume diz "PLAYSTATION" nos dois, e o
+/// `SYSTEM.CNF` da raiz decide (`BOOT2` no PS2, `BOOT` no PS1). Sem SYSTEM.CNF
+/// legível, vale o que valia antes: PS2.
+fn iso_playstation_de(path: &Path) -> Option<System> {
+    if !iso_playstation(path) {
+        return None;
+    }
+    Some(match iso_system_cnf(path) {
+        Some(cnf) if cnf.contains("BOOT2") => System::Ps2,
+        Some(cnf) if cnf.contains("BOOT") => System::Ps1,
+        _ => System::Ps2,
+    })
+}
+
+/// O começo do `SYSTEM.CNF` da raiz de um ISO 9660 (setores de 2048 bytes).
+fn iso_system_cnf(path: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut pvd = [0u8; 2048];
+    f.seek(SeekFrom::Start(0x8000)).ok()?;
+    f.read_exact(&mut pvd).ok()?;
+    let raiz = &pvd[156..190];
+    let lba = u32::from_le_bytes(raiz[2..6].try_into().ok()?) as u64;
+    let tamanho = (u32::from_le_bytes(raiz[10..14].try_into().ok()?) as usize).min(64 * 1024);
+    let mut dir = vec![0u8; tamanho];
+    f.seek(SeekFrom::Start(lba * 2048)).ok()?;
+    f.read_exact(&mut dir).ok()?;
+    let mut i = 0;
+    while i + 33 < dir.len() {
+        let len = dir[i] as usize;
+        if len == 0 {
+            // O resto do setor está vazio: segue no próximo.
+            i = (i / 2048 + 1) * 2048;
+            continue;
+        }
+        let nome_len = dir[i + 32] as usize;
+        let nome = dir.get(i + 33..i + 33 + nome_len)?;
+        if nome.eq_ignore_ascii_case(b"SYSTEM.CNF;1") || nome.eq_ignore_ascii_case(b"SYSTEM.CNF") {
+            let lba = u32::from_le_bytes(dir[i + 2..i + 6].try_into().ok()?) as u64;
+            let n = (u32::from_le_bytes(dir[i + 10..i + 14].try_into().ok()?) as usize).min(512);
+            let mut cnf = vec![0u8; n];
+            f.seek(SeekFrom::Start(lba * 2048)).ok()?;
+            f.read_exact(&mut cnf).ok()?;
+            return Some(String::from_utf8_lossy(&cnf).to_ascii_uppercase());
+        }
+        i += len;
+    }
+    None
+}
+
 /// O identificador de sistema do volume ISO 9660 (setor 16, byte 8).
 fn iso_playstation(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else { return false };
@@ -672,6 +763,26 @@ pub fn scan(config: &Config) -> Vec<Game> {
                 out.push(Game { name: game_name(path), system, rom: path.to_owned() });
             }
         });
+    }
+    /* JOGO DE VÁRIOS DISCOS: o .m3u é o jogo; os discos que ele lista não aparecem
+     * de novo (eram "Disco 1", "Disco 2" e o .m3u, três cartões para um jogo). */
+    let listados: HashSet<String> = out
+        .iter()
+        .filter(|g| g.rom.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u")))
+        .flat_map(|g| {
+            let dir = g.rom.parent().map(Path::to_path_buf).unwrap_or_default();
+            crate::update_store::read_bounded(&g.rom, 64 * 1024)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|l| dir.join(l).to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !listados.is_empty() {
+        out.retain(|g| !listados.contains(&g.rom.to_string_lossy().replace('/', "\\").to_ascii_lowercase()));
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
@@ -1381,6 +1492,110 @@ mod tests {
         std::fs::remove_dir(dir.join("00007000")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
+    /// Um ISO 9660 mínimo: volume "PLAYSTATION" e um SYSTEM.CNF na raiz.
+    fn iso_com_cnf(caminho: &Path, cnf: &str) {
+        let mut d = vec![0u8; 2048 * 24];
+        d[0x8000] = 1;
+        d[0x8001..0x8006].copy_from_slice(b"CD001");
+        d[0x8008..0x8013].copy_from_slice(b"PLAYSTATION");
+        let raiz = 0x8000 + 156;
+        d[raiz] = 34;
+        d[raiz + 2..raiz + 6].copy_from_slice(&20u32.to_le_bytes());
+        d[raiz + 10..raiz + 14].copy_from_slice(&2048u32.to_le_bytes());
+        let r = 20 * 2048;
+        let nome = b"SYSTEM.CNF;1";
+        d[r] = (33 + nome.len()) as u8 + 1;
+        d[r + 2..r + 6].copy_from_slice(&21u32.to_le_bytes());
+        d[r + 10..r + 14].copy_from_slice(&(cnf.len() as u32).to_le_bytes());
+        d[r + 32] = nome.len() as u8;
+        d[r + 33..r + 33 + nome.len()].copy_from_slice(nome);
+        d[21 * 2048..21 * 2048 + cnf.len()].copy_from_slice(cnf.as_bytes());
+        std::fs::write(caminho, d).unwrap();
+    }
+
+    #[test]
+    fn iso_de_ps1_vai_para_o_ps1_e_o_de_ps2_para_o_ps2() {
+        let dir = std::env::temp_dir().join(format!("vitrine-iso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ps1 = dir.join("Crash.iso");
+        iso_com_cnf(&ps1, "BOOT = cdrom:\\SCUS_949.00;1\r\nTCB = 4\r\n");
+        let ps2 = dir.join("Shadow.iso");
+        iso_com_cnf(&ps2, "BOOT2 = cdrom0:\\SCUS_972.06;1\r\nVER = 1.00\r\n");
+        assert!(is_rom(System::Ps1, &ps1, false));
+        assert!(!is_rom(System::Ps2, &ps1, true), "PS1 nunca no PCSX2, nem em pasta escolhida");
+        assert!(is_rom(System::Ps2, &ps2, false));
+        assert!(!is_rom(System::Ps1, &ps2, false));
+        assert_eq!(has_rom(&dir).is_some(), true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_e_dlc_de_switch_nao_sao_jogos() {
+        let p = |s: &str| PathBuf::from(s);
+        assert!(is_rom(System::Switch, &p(r"D:\Jogos\Zelda [01007EF00011E000][v0].nsp"), false));
+        assert!(!is_rom(System::Switch, &p(r"D:\Jogos\Zelda [01007EF00011E800][v786432].nsp"), false), "update");
+        assert!(!is_rom(System::Switch, &p(r"D:\Jogos\Zelda [01007EF00011F001][DLC].nsp"), false), "DLC");
+        assert!(!is_rom(System::Switch, &p(r"D:\Jogos\Mario Kart [UPD].nsp"), false));
+        assert!(is_rom(System::Switch, &p(r"D:\Jogos\Mario Kart.xci"), false), "sem ID: vale o nome");
+        assert!(!is_rom(System::Switch2, &p(r"D:\Switch 2\Ocarina [0400486024DEC800].nup"), false));
+        assert!(is_rom(System::Switch2, &p(r"D:\Switch 2\Ocarina [0400486024DEC000][v131072].nup"), false));
+    }
+
+    #[test]
+    fn rom_em_zip_e_patch_de_ps3_e_discos_do_m3u() {
+        let dir = std::env::temp_dir().join(format!("vitrine-emu-bugs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // ROM de SNES dentro de um .zip.
+        let zip_path = dir.join("Super Mario World (USA).zip");
+        {
+            use std::io::Write;
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            z.start_file("Super Mario World (USA).sfc", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"rom").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(is_rom(System::Snes, &zip_path, false));
+        assert!(!is_rom(System::GameBoyAdvance, &zip_path, false));
+        // Patch de PS3 (CATEGORY GD) não é jogo; o jogo de HDD (HG) é.
+        let sfo = |cat: &str| {
+            let (chave, valor) = (b"CATEGORY\0", format!("{cat}\0\0"));
+            let mut d = Vec::new();
+            d.extend_from_slice(b"\0PSF");
+            d.extend_from_slice(&0x101u32.to_le_bytes());
+            d.extend_from_slice(&(20u32 + 16).to_le_bytes());
+            d.extend_from_slice(&(20u32 + 16 + chave.len() as u32).to_le_bytes());
+            d.extend_from_slice(&1u32.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes());
+            d.extend_from_slice(&0x0204u16.to_le_bytes());
+            d.extend_from_slice(&(valor.len() as u32).to_le_bytes());
+            d.extend_from_slice(&(valor.len() as u32).to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(chave);
+            d.extend_from_slice(valor.as_bytes());
+            d
+        };
+        for (pasta, cat) in [("BLUS30443", "GD"), ("NPUB30001", "HG")] {
+            let usr = dir.join("dev_hdd0/game").join(pasta).join("USRDIR");
+            std::fs::create_dir_all(&usr).unwrap();
+            std::fs::write(usr.join("EBOOT.BIN"), b"x").unwrap();
+            std::fs::write(usr.parent().unwrap().join("PARAM.SFO"), sfo(cat)).unwrap();
+        }
+        assert!(!is_rom(System::Ps3, &dir.join("dev_hdd0/game/BLUS30443/USRDIR/EBOOT.BIN"), true), "patch");
+        assert!(is_rom(System::Ps3, &dir.join("dev_hdd0/game/NPUB30001/USRDIR/EBOOT.BIN"), true));
+        // Vários discos: só o .m3u aparece.
+        let discos = dir.join("FF7");
+        std::fs::create_dir_all(&discos).unwrap();
+        for n in 1..=3 {
+            std::fs::write(discos.join(format!("FF7 (Disc {n}).cue")), format!("FILE \"FF7 (Disc {n}).bin\" BINARY\n")).unwrap();
+        }
+        std::fs::write(discos.join("FF7.m3u"), "FF7 (Disc 1).cue\nFF7 (Disc 2).cue\nFF7 (Disc 3).cue\n").unwrap();
+        let config = Config { retroarch: PathBuf::new(), setups: vec![Setup { system: System::Ps1, executable: PathBuf::new(), roots: vec![discos.clone()] }] };
+        let jogos: Vec<String> = scan(&config).into_iter().filter(|g| g.rom.starts_with(&discos)).map(|g| g.name).collect();
+        assert_eq!(jogos, ["FF7"], "um cartão para o jogo de três discos");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn switch_2_vai_pela_pasta() {
         let p = |s: &str| PathBuf::from(s);

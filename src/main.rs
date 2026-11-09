@@ -126,6 +126,7 @@ mod xbox_session;
 mod xbox_conta;
 mod xbox_loja;
 mod saves;
+mod renodx;
 mod xbox_social;
 mod steam_loja;
 mod social_screen;
@@ -1344,6 +1345,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut console_test_dir:Option<std::path::PathBuf>=None;
     let mut preview_size: Option<(i32, i32)> = None;
     let mut open_detail = false;
+    let mut open_ajustes = false;
     let mut open_achievements = false;
     let mut open_sheet = false;
     // Captura do menu com a conta: só vale junto de --shot.
@@ -1549,6 +1551,8 @@ unsafe fn run() -> windows::core::Result<()> {
             "--conquistas" => { open_detail = true; open_achievements = true; }
             // Abre a ficha com o menu de download aberto (para capturas).
             "--menu-baixar" => { open_detail = true; open_sheet = true; }
+            // Abre a ficha com os Ajustes do jogo abertos (para capturas).
+            "--ajustes" => { open_detail = true; open_ajustes = true; }
             "--simular-debrid" => simulate_debrid = true,
             "--preview-game" => { preview_game = args.next().and_then(|v|v.parse().ok()); open_detail = true; }
             "--tab" => open_tab = args.next(),
@@ -2733,6 +2737,8 @@ unsafe fn run() -> windows::core::Result<()> {
     /* OS SAVES: de onde vem o save que o jogo usa (Xbox, PC, Steam, Hydra), escolhido na
      * ficha, aplicado antes de abrir e sincronizado quando o jogo fecha (ver `saves.rs`). */
     let saves = saves::Servico::start();
+    // O RenoDX do jogo da ficha (ver `renodx.rs`): consultado ao abrir, junto com os saves.
+    let renodx = renodx::Servico::start();
     let mut save_pedido = String::new();
     let mut save_lev: Option<saves::Levantamento> = None;
     let mut save_pendente: Option<game_session::Game> = None;
@@ -2940,6 +2946,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         ui.screen = layout::Screen::Detail;
         ui.download_sheet = open_sheet;
+        ui.jogo_ajustes = open_ajustes;
         if open_achievements { ui.detail_tab = 1; }
     }
     /* CAPTURAS DO DISCORD: `--discord` abre a aba; `--discord-qr` já pede o QR de
@@ -4707,7 +4714,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.query.clear();ui.mode=library::Mode::All;ui.source_filter=0;
                         visible=lib.filtered(&order,&ui.query,ui.mode,None);
                         if let Some(index)=visible.iter().position(|&i|i==game){
-                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.achievement_row=0;ui.achievements.clear();ui.steam_unlocked.clear();
+                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.jogo_ajustes=false;ui.achievement_row=0;ui.achievements.clear();ui.steam_unlocked.clear();
                             ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
                         }
                     }
@@ -4987,10 +4994,22 @@ unsafe fn run() -> windows::core::Result<()> {
                     layout::DetailAction::Favorite => {
                         lib.favorite[game] = !lib.favorite[game]
                     }
-                    // A próxima origem de save; o Jogar usa a que estiver marcada.
-                    layout::DetailAction::Save => {
-                        if !ui.save_opcoes.is_empty() {
-                            ui.save_escolha = (ui.save_escolha + 1) % ui.save_opcoes.len();
+                    // Os Ajustes abrem pela entrada (ver `handle_input`); aqui não há o que fazer.
+                    layout::DetailAction::Ajustes => {}
+                    /* INSTALAR OU REMOVER O RENODX, conforme o que está na pasta agora. Uma
+                     * coisa por vez: apertar de novo enquanto o serviço trabalha não faz nada. */
+                    layout::DetailAction::RenoDx => {
+                        if !ui.renodx_ocupado && !ui.renodx.alvo.is_empty() {
+                            let jogo = jogo_de_renodx(&lib, game);
+                            if ui.renodx.instalado {
+                                ui.status = format!("removendo o RenoDX de {}…", lib.title(game));
+                                renodx.send(renodx::Comando::Remover(jogo));
+                                ui.renodx_ocupado = true;
+                            } else if ui.renodx.mod_nome.is_some() && ui.renodx.direto && ui.renodx.exe.is_some() {
+                                ui.status = format!("instalando o RenoDX em {}…", lib.title(game));
+                                renodx.send(renodx::Comando::Instalar(jogo));
+                                ui.renodx_ocupado = true;
+                            }
                         }
                     }
                     /* SINCRONIZAR PARA O XBOX, e só a partir da Steam.
@@ -6657,6 +6676,16 @@ unsafe fn run() -> windows::core::Result<()> {
         // O "Apagar" da ficha: jogo da conta Microsoft baixado ou baixando.
         // Um download pela metade de outra vez também conta: a pasta é olhada uma
         // vez por ficha aberta, não a cada quadro.
+        // Os Ajustes do jogo: só para jogo instalado (os da conta Steam ou Microsoft ainda
+        // não baixados não têm save local nem pasta para o RenoDX).
+        ui.detail_ajustavel = ui.screen == layout::Screen::Detail
+            && visible.get(ui.detail).is_some_and(|&g| {
+                let g = g as usize;
+                g < lib.len() && lib.source[g] != library::Source::Catalogue
+                    && !lib.target(g).starts_with(steam_loja::PREFIXO)
+                    && (!lib.target(g).starts_with(xbox_loja::PREFIXO) || lib.baixando[g] == library::INSTALADO)
+            });
+        if !ui.detail_ajustavel { ui.jogo_ajustes = false; }
         ui.detail_apagavel = ui.screen == layout::Screen::Detail
             && visible.get(ui.detail).is_some_and(|&g| {
                 let g = g as usize;
@@ -6676,9 +6705,22 @@ unsafe fn run() -> windows::core::Result<()> {
                     save_pedido = lib.target(g).to_owned();
                     ui.save_opcoes.clear();
                     ui.save_escolha = 0;
+                    ui.save_procurando = true;
+                    ui.save_aviso.clear();
                     save_lev = None;
                     saves.send(saves::Comando::Levantar(jogo_de_save(&lib, g, xbox_title_for(&lib, g, xbox_games.as_deref()))));
+                    ui.renodx = Default::default();
+                    ui.renodx_ocupado = true;
+                    renodx.send(renodx::Comando::Consultar(jogo_de_renodx(&lib, g)));
                 }
+            }
+        }
+        while let Some(estado) = renodx.poll() {
+            dirty = true;
+            if estado.alvo == save_pedido {
+                if !estado.mensagem.is_empty() { ui.status = estado.mensagem.clone(); }
+                ui.renodx = estado;
+                ui.renodx_ocupado = false;
             }
         }
         while let Some(evento) = saves.poll() {
@@ -6686,6 +6728,8 @@ unsafe fn run() -> windows::core::Result<()> {
             match evento {
                 saves::Evento::Levantado(l) => {
                     if l.jogo.alvo == save_pedido {
+                        ui.save_procurando = false;
+                        ui.save_aviso = l.aviso.clone();
                         ui.save_opcoes = l.fontes.iter().map(|f| f.rotulo.clone()).collect();
                         ui.save_escolha = l.sugerida();
                         save_lev = Some(l);
@@ -7391,8 +7435,10 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         return;
     }
-    // O Discord, enquanto não entrou: A mostra o QR code.
-    if no_discord && t.discord.estado != discord::Estado::Pronto {
+    // O Discord, enquanto não entrou: A mostra o QR code. Conectando com a lista guardada
+    // na tela, a aba anda normal (conversas e sair da conta); só a chamada espera.
+    let reconectando = t.discord.estado == discord::Estado::Conectando && !t.discord.lista.is_empty();
+    if no_discord && t.discord.estado != discord::Estado::Pronto && !reconectando {
         if p.accept && matches!(t.discord.estado, discord::Estado::Desconectado) {
             discord.send(discord::Comando::Entrar);
         }
@@ -7770,6 +7816,10 @@ fn apply_input(
             ui.download_sheet = false;
             return;
         }
+        if ui.screen == layout::Screen::Detail && ui.jogo_ajustes {
+            ui.jogo_ajustes = false;
+            return;
+        }
         // Esc fecha o que estiver na frente antes de fechar o programa. Sair
         // direto de uma tela aberta seria perder o lugar de quem só queria
         // voltar.
@@ -7798,6 +7848,23 @@ fn apply_input(
          * escolhem a versão; esquerda/LB vai para o Real-Debrid, direita/RB
          * para o caminho sem conta; A baixa. O B que fecha está lá em cima,
          * antes do B que sai da ficha. */
+        /* OS AJUSTES DO JOGO, quando abertos, são donos da entrada: cima e baixo andam pelas
+         * linhas, A escolhe. Escolher um save só marca (o Jogar aplica); RenoDX e
+         * sincronizar tocam o mundo de fora e saem como ação. */
+        if ui.jogo_ajustes {
+            let linhas = layout::ajustes_linhas(ui);
+            let ultimo = linhas.len().saturating_sub(1);
+            ui.ajuste_linha = ui.ajuste_linha.saturating_add(pending.down as usize).saturating_sub(pending.up as usize).min(ultimo);
+            if pending.accept {
+                match linhas.get(ui.ajuste_linha) {
+                    Some(layout::AjusteLinha::Save(i)) => ui.save_escolha = *i,
+                    Some(layout::AjusteLinha::RenoDx) => *detail_action = Some(layout::DetailAction::RenoDx),
+                    Some(layout::AjusteLinha::SyncXbox) => *detail_action = Some(layout::DetailAction::SyncXbox),
+                    _ => {}
+                }
+            }
+            return;
+        }
         if ui.download_sheet {
             if let Some(last) = ui.detail_options.len().checked_sub(1) {
                 ui.detail_option = ui.detail_option.saturating_add(pending.down as usize)
@@ -7839,7 +7906,7 @@ fn apply_input(
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
          * é o que fazia o foco sumir e o botão parecer morto. */
-        let acoes = layout::DetailAction::visible_todas(!ui.steam_unlocked.is_empty(), ui.detail_apagavel, ui.save_opcoes.len() >= 2);
+        let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel);
         if pending.right > 0 || pending.left > 0 {
             ui.apagar_armado = false;
         }
@@ -7858,6 +7925,11 @@ fn apply_input(
             if acao == layout::DetailAction::Delete && !ui.apagar_armado {
                 // Apagar dezenas de gigas não pode ser um toque.
                 ui.apagar_armado = true;
+            } else if acao == layout::DetailAction::Ajustes {
+                ui.apagar_armado = false;
+                ui.jogo_ajustes = true;
+                // Começa na origem de save marcada, que é a primeira coisa que se olha.
+                ui.ajuste_linha = layout::ajustes_linhas(ui).iter().position(|l| *l == layout::AjusteLinha::Save(ui.save_escolha)).unwrap_or(0);
             } else {
                 ui.apagar_armado = false;
                 *detail_action = Some(acao);
@@ -9538,6 +9610,28 @@ fn jogo_de_save(lib: &library::Library, g: usize, xbox_title: Option<u64>) -> sa
     }
 }
 
+/// O jogo da ficha para o RenoDX: a pasta onde ele está instalado e o executável, quando se sabe.
+fn jogo_de_renodx(lib: &library::Library, g: usize) -> renodx::Jogo {
+    let alvo = lib.target(g).to_owned();
+    let loja_xbox = alvo.starts_with(xbox_loja::PREFIXO) || alvo.starts_with(xbox_loja::JOGAR);
+    let mut steam_id = if lib.source[g] == library::Source::Steam { lib.title_id[g] as u32 } else { 0 };
+    let (pasta, exe) = if lib.source[g] == library::Source::Steam && steam_id != 0 {
+        // Jogo da Steam: a pasta é a do `appmanifest` (o alvo é um `steam://`).
+        (installed::steam_games().into_iter().find(|j| j.app_id == steam_id).map(|j| j.install_dir), None)
+    } else {
+        let caminho = std::path::Path::new(&alvo);
+        if caminho.is_file() {
+            // Um jogo baixado: a pasta de cima (a do `vitrine.jogo`) e o appid dos arquivos do crack.
+            let raiz = caminho.parent().map(saves::raiz_do_jogo);
+            if steam_id == 0 { steam_id = raiz.as_deref().and_then(saves::appid_da_pasta).unwrap_or(0); }
+            (raiz, Some(caminho.to_path_buf()))
+        } else {
+            (None, None)
+        }
+    };
+    renodx::Jogo { nome: lib.title(g).to_owned(), steam_id, alvo, pasta, exe, loja_xbox }
+}
+
 /// O jogo precisa trocar de save antes de abrir? Só quando a origem escolhida não é a que a
 /// versão que vai abrir lê.
 fn save_a_aplicar(lev: Option<&saves::Levantamento>, alvo: &str, escolha: usize) -> Option<saves::Jogo> {
@@ -9687,13 +9781,22 @@ mod ficha {
         );
     }
 
-    /// SINCRONIZAR SO EXISTE QUANDO HA O QUE SINCRONIZAR.
+    /// OS AJUSTES SÓ EXISTEM PARA JOGO INSTALADO, e sincronizar mora dentro deles.
     #[test]
-    fn sincronizar_aparece_e_some_junto_com_o_que_sincronizar() {
-        assert!(!layout::DetailAction::visible(false)
-            .contains(&layout::DetailAction::SyncXbox));
-        assert!(layout::DetailAction::visible(true)
-            .contains(&layout::DetailAction::SyncXbox));
+    fn ajustes_so_no_jogo_instalado_e_sincronizar_dentro_deles() {
+        assert!(!layout::DetailAction::visible(false).contains(&layout::DetailAction::Ajustes));
+        assert!(layout::DetailAction::visible(true).contains(&layout::DetailAction::Ajustes));
+        for v in [false, true] {
+            assert!(!layout::DetailAction::visible(v).contains(&layout::DetailAction::SyncXbox));
+        }
+        let mut ui = layout::UiState::default();
+        // Sem save: uma linha que avisa, e o RenoDX.
+        assert_eq!(layout::ajustes_linhas(&ui), vec![layout::AjusteLinha::SemSave, layout::AjusteLinha::RenoDx]);
+        ui.save_opcoes = vec!["Xbox · hoje".into(), "Steam · ontem".into()];
+        ui.steam_unlocked = vec!["A".into()];
+        assert_eq!(layout::ajustes_linhas(&ui), vec![
+            layout::AjusteLinha::Save(0), layout::AjusteLinha::Save(1), layout::AjusteLinha::RenoDx, layout::AjusteLinha::SyncXbox,
+        ]);
     }
 }
 

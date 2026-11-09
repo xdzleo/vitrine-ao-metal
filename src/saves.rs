@@ -228,7 +228,24 @@ fn entrada<'a>(m: &'a Manifesto, jogo: &Jogo) -> Option<&'a EntradaLudusavi> {
     if jogo.steam_id != 0 {
         if let Some(e) = m.jogos.values().find(|e| e.steam == jogo.steam_id) { return Some(e); }
     }
-    m.jogos.get(&normalizar(&jogo.nome))
+    // O nome da ficha, o mesmo sem o ruído de repack ("v1.2", "DODI", "[FitGirl]") e o nome
+    // da pasta do jogo: o primeiro que o Ludusavi conhece.
+    let pasta = jogo.pasta.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+    [Some(jogo.nome.clone()), Some(crate::steam::strip_repack_noise(&jogo.nome)), pasta.map(|p| crate::steam::strip_repack_noise(&p))]
+        .into_iter().flatten()
+        .find_map(|n| m.jogos.get(&normalizar(&n)))
+}
+
+/// O jogo com a raiz da pasta e, sem appid, o appid achado nos arquivos do crack.
+fn com_pasta_e_appid(jogo: &Jogo) -> Jogo {
+    let mut j = jogo.clone();
+    if !j.alvo.starts_with(crate::xbox_loja::PREFIXO) {
+        j.pasta = j.pasta.as_deref().map(raiz_do_jogo);
+    }
+    if j.steam_id == 0 {
+        if let Some(id) = j.pasta.as_deref().and_then(appid_da_pasta) { j.steam_id = id; }
+    }
+    j
 }
 
 /// Um caminho do Ludusavi com os marcadores do Windows trocados; `*` onde não se sabe.
@@ -345,26 +362,128 @@ fn pastas_hydra(appid: u32) -> Vec<(&'static str, PathBuf)> {
         ("Goldberg", format!("%APPDATA%\\Goldberg SteamEmu Saves\\{appid}")),
         ("GSE", format!("%APPDATA%\\GSE Saves\\{appid}")),
         ("CODEX", format!("%PUBLIC%\\Documents\\Steam\\CODEX\\{appid}")),
-        ("RUNE", format!("%PUBLIC%\\Documents\\Steam\\RUNE\\{appid}")),
         ("CODEX", format!("%APPDATA%\\Steam\\CODEX\\{appid}")),
+        ("CODEX", format!("%USERPROFILE%\\Documents\\Steam\\CODEX\\{appid}")),
+        ("RUNE", format!("%PUBLIC%\\Documents\\Steam\\RUNE\\{appid}")),
+        ("RUNE", format!("%APPDATA%\\Steam\\RUNE\\{appid}")),
         ("OnlineFix", format!("%PUBLIC%\\Documents\\OnlineFix\\{appid}")),
         ("EMPRESS", format!("%APPDATA%\\EMPRESS\\{appid}")),
+        ("EMPRESS", format!("%PUBLIC%\\Documents\\EMPRESS\\{appid}")),
         ("SKIDROW", format!("%LOCALAPPDATA%\\SKIDROW\\{appid}")),
+        ("RLD!", format!("%PROGRAMDATA%\\RLD!\\{appid}")),
+        ("RLD!", format!("%PROGRAMDATA%\\Steam\\RLD!\\{appid}")),
+        ("SmartSteamEmu", format!("%APPDATA%\\SmartSteamEmu\\{appid}")),
+        ("CPY", format!("%PUBLIC%\\Documents\\CPY_SAVES\\{appid}")),
     ]
     .into_iter()
     .map(|(n, p)| (n, expandir(&p)))
     .collect()
 }
 
+/* O SAVE DENTRO DA PASTA DO JOGO. O Goldberg com `local_save.txt` ao lado da DLL grava em
+ * `<pasta da DLL>\<nome escrito no arquivo>\<appid>`; o GSE (o fork atual do Goldberg) tem o
+ * mesmo em `steam_settings\\configs.user.ini` (`local_save_path`) e ainda pode trocar o nome da
+ * pasta global (`saves_folder_name`, em %APPDATA%). Nenhum dos dois aparece nas pastas fixas. */
+fn pastas_hydra_locais(raiz: &Path, appid: u32) -> Vec<(&'static str, PathBuf)> {
+    let mut v = Vec::new();
+    let mut dirs = descendentes(raiz, 4);
+    dirs.push(raiz.to_path_buf());
+    for d in dirs {
+        if let Ok(t) = std::fs::read_to_string(d.join("local_save.txt")) {
+            let nome = t.lines().next().unwrap_or("").trim();
+            let base = d.join(if nome.is_empty() { "SAVE" } else { nome });
+            if appid != 0 { v.push(("Goldberg", base.join(appid.to_string()))); }
+            v.push(("Goldberg", base));
+        }
+        if d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("steam_settings")) {
+            if let Ok(t) = std::fs::read_to_string(d.join("configs.user.ini")) {
+                for linha in t.lines() {
+                    let Some((k, val)) = linha.split_once('=') else { continue };
+                    let val = val.trim().trim_matches('"');
+                    if val.is_empty() { continue; }
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "local_save_path" => {
+                            let base = d.parent().unwrap_or(&d).join(val.trim_start_matches("./").trim_start_matches(".\\"));
+                            if appid != 0 { v.push(("GSE", base.join(appid.to_string()))); }
+                            v.push(("GSE", base));
+                        }
+                        "saves_folder_name" if appid != 0 => v.push(("GSE", expandir(&format!("%APPDATA%\\{val}\\{appid}")))),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
 /// O emulador que o jogo instalado usa, pelos arquivos dele na pasta.
 fn emulador_do_jogo(pasta: &Path) -> Option<&'static str> {
-    let tem = |n: &str| pasta.join(n).exists() || descendentes(pasta, 2).iter().any(|d| d.join(n).exists());
+    let tem = |n: &str| pasta.join(n).exists() || descendentes(pasta, 3).iter().any(|d| d.join(n).exists());
     if tem("OnlineFix.ini") || tem("OnlineFix64.dll") { return Some("OnlineFix"); }
-    if tem("steam_settings") || tem("steam_emu.ini") || tem("steam_interfaces.txt") { return Some("Goldberg"); }
+    if tem("steam_settings") || tem("local_save.txt") || tem("steam_interfaces.txt") { return Some("Goldberg"); }
     if tem("codex.ini") || tem("steam_emu.ini") { return Some("CODEX"); }
     if tem("rune.ini") { return Some("RUNE"); }
     if tem("EMPRESS.ini") || tem("empress.ini") { return Some("EMPRESS"); }
+    if tem("SmartSteamEmu.ini") { return Some("SmartSteamEmu"); }
     None
+}
+
+/// A pasta de cima do jogo baixado: a que tem o `vitrine.jogo` (o `<base>` do Ludusavi). O
+/// executável costuma estar mais fundo (`Binaries\\Win64`, `bin\\x64`).
+pub(crate) fn raiz_do_jogo(pasta: &Path) -> PathBuf {
+    let mut atual = Some(pasta);
+    for _ in 0..6 {
+        let Some(d) = atual else { break };
+        if d.join("vitrine.jogo").is_file() { return d.to_path_buf(); }
+        atual = d.parent();
+    }
+    // Sem marcador: sobe enquanto a pasta é uma das de binário.
+    let mut d = pasta.to_path_buf();
+    while d.file_name().is_some_and(|n| matches!(n.to_string_lossy().to_ascii_lowercase().as_str(), "win64" | "win32" | "x64" | "x86" | "bin" | "binaries" | "binaries_x64" | "retail" | "game")) {
+        match d.parent() { Some(p) => d = p.to_path_buf(), None => break }
+    }
+    d
+}
+
+/* O APPID DE UM JOGO BAIXADO. Sem ele, nenhuma pasta de emulador é procurada e o Ludusavi
+ * só casa pelo nome. Ele está nos arquivos que o crack deixa: `steam_appid.txt` e os `.ini`
+ * dos emuladores. O 480 (Spacewar) é o appid emprestado do OnlineFix e de muito crack: só vale
+ * se não houver outro. */
+pub(crate) fn appid_da_pasta(raiz: &Path) -> Option<u32> {
+    let mut dirs = descendentes(raiz, 4);
+    dirs.push(raiz.to_path_buf());
+    let mut achados: Vec<(u8, u32)> = Vec::new();
+    let num = |s: &str| s.trim().trim_matches('"').parse::<u32>().ok().filter(|n| *n > 0);
+    for d in &dirs {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let nome = e.file_name().to_string_lossy().to_ascii_lowercase();
+            let caminho = e.path();
+            if nome == "steam_appid.txt" {
+                if let Some(n) = std::fs::read_to_string(&caminho).ok().and_then(|t| t.lines().next().and_then(num)) { achados.push((1, n)); }
+                continue;
+            }
+            const INIS: &[&str] = &["onlinefix.ini", "steam_emu.ini", "codex.ini", "rune.ini", "empress.ini", "cream_api.ini", "ali213.ini", "smartsteamemu.ini", "cpy.ini", "3dmgame.ini", "steam_api.ini", "valve.ini", "tenoke.ini", "configs.app.ini"];
+            if !INIS.contains(&nome.as_str()) { continue; }
+            let Ok(bytes) = std::fs::read(&caminho) else { continue };
+            let texto = String::from_utf8_lossy(&bytes);
+            for linha in texto.lines() {
+                let Some((k, v)) = linha.split_once('=') else { continue };
+                let k = k.trim().to_ascii_lowercase();
+                let Some(n) = num(v.split(';').next().unwrap_or("")) else { continue };
+                // O RealAppId do OnlineFix é o do jogo; o FakeAppId é o 480 emprestado.
+                let prioridade = match k.as_str() {
+                    "realappid" => 0,
+                    "appid" | "app_id" | "gameid" => 2,
+                    "id" if nome == "tenoke.ini" => 2,
+                    _ => continue,
+                };
+                achados.push((prioridade, n));
+            }
+        }
+    }
+    achados.sort();
+    achados.iter().find(|(_, n)| *n != 480).or(achados.first()).map(|(_, n)| *n)
 }
 
 // ---------------------------------------------------------------- Xbox (xodus-cli)
@@ -384,14 +503,28 @@ struct Nuvem {
 }
 
 impl Nuvem {
+    /// Três tentativas: com o Tungsten abrindo, os outros serviços do Xbox chamam o mesmo
+    /// cofre de conta ao mesmo tempo e a primeira leitura pode falhar. Uma falha aqui some
+    /// com a origem Xbox de TODOS os jogos, sem aviso nenhum.
     fn abrir() -> Option<Self> {
         let cli = std::env::var_os("VITRINE_XODUS_CLI").map(PathBuf::from).or_else(crate::xbox_loja::ferramenta)?;
-        let saida = comando(&cli).args(["native-social", "profile", "me"]).output().ok()?;
-        let conta = ultima_linha_json(&saida.stdout)?["account"].as_str()?.to_string();
-        let mut n = Nuvem { cli, conta, titulos: Vec::new() };
-        let v = n.pedir(serde_json::json!({"op": "titles"})).ok()?;
-        n.titulos = v["items"].as_array().cloned().unwrap_or_default();
-        Some(n)
+        for tentativa in 0..3 {
+            if tentativa > 0 { std::thread::sleep(Duration::from_millis(1500)); }
+            let Ok(saida) = comando(&cli).args(["native-social", "profile", "me"]).output() else { continue };
+            let Some(conta) = ultima_linha_json(&saida.stdout).and_then(|v| v["account"].as_str().map(str::to_string)) else {
+                if std::env::var_os("TUNGSTEN_DEPURA_SAVES").is_some() { eprintln!("SAVES profile me falhou: {}", String::from_utf8_lossy(&saida.stderr).lines().filter(|l| !l.contains("DIAGNOSTIC")).last().unwrap_or("")); }
+                continue;
+            };
+            let mut n = Nuvem { cli: cli.clone(), conta, titulos: Vec::new() };
+            match n.pedir(serde_json::json!({"op": "titles"})) {
+                Ok(v) => {
+                    n.titulos = v["items"].as_array().cloned().unwrap_or_default();
+                    return Some(n);
+                }
+                Err(e) => if std::env::var_os("TUNGSTEN_DEPURA_SAVES").is_some() { eprintln!("SAVES titles falhou: {e}"); },
+            }
+        }
+        None
     }
 
     fn pedir(&self, mut pedido: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -420,9 +553,13 @@ impl Nuvem {
     /// O título do Xbox do jogo: pelo número, senão pelo nome.
     fn titulo(&self, jogo: &Jogo) -> Option<XboxTitulo> {
         let alvo = normalizar(&jogo.nome);
-        let achado = self.titulos.iter().find(|t| {
+        // Só os títulos com versão de PC (pfn): a conta tem o mesmo jogo duas vezes (o de
+        // console, sem save que dê para baixar, e o de PC), e achar o de console primeiro fazia
+        // o Cyberpunk, o Code Vein e o Guardians of the Galaxy ficarem sem a origem Xbox.
+        let com_pc = || self.titulos.iter().filter(|t| t["pfn"].as_str().is_some_and(|p| !p.is_empty()));
+        let achado = com_pc().find(|t| {
             jogo.xbox_title.is_some_and(|id| t["titleId"].as_str().and_then(|s| s.parse::<u64>().ok()) == Some(id))
-        }).or_else(|| self.titulos.iter().find(|t| t["name"].as_str().is_some_and(|n| normalizar(n) == alvo)))?;
+        }).or_else(|| com_pc().find(|t| t["name"].as_str().is_some_and(|n| normalizar(n) == alvo)))?;
         Some(XboxTitulo {
             scid: achado["scid"].as_str()?.to_string(),
             pfn: achado["pfn"].as_str().filter(|p| !p.is_empty())?.to_string(),
@@ -519,14 +656,157 @@ fn sem_extensao(nome: &str) -> &str {
     nome.rsplit_once('.').map_or(nome, |(a, _)| a)
 }
 
-/// Para cada blob do Xbox, o arquivo do PC que é ele: mesmo nome, ou mesmo nome sem extensão.
+/// Só letras e números, minúsculos: "Save-AutoSave-3" e "Um Nautiloide - 0h" comparam pelo miolo.
+fn miolo(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// O último pedaço do nome do contêiner ("Savegames/Story/Tav-1__AutoSave_0" → "Tav-1__AutoSave_0").
+fn ultimo(conteiner: &str) -> &str {
+    conteiner.rsplit(['/', '\\']).next().unwrap_or(conteiner)
+}
+
+fn nome(f: &Path) -> String { f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() }
+fn pasta_de(f: &Path) -> String { f.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default() }
+
+/// O contêiner do Xbox é esta pasta do PC? Igual pelo miolo, ou com um prefixo na frente
+/// ("Save-AutoSave-3" é a pasta "AutoSave-3" do Cyberpunk).
+fn conteiner_e_pasta(conteiner: &str, pasta: &str) -> bool {
+    let (c, p) = (miolo(ultimo(conteiner)), miolo(pasta));
+    !p.is_empty() && (c == p || c.ends_with(&p) && c.len() - p.len() <= 8)
+}
+
+/* PARA CADA BLOB DO XBOX, O ARQUIVO DO PC QUE É ELE.
+ *
+ * 1. Pelo nome (igual, ou igual sem a extensão: "GameData_Slot0v011" é o `.sav` do Code Vein).
+ *    Com mais de um arquivo do mesmo nome (todo save do Cyberpunk tem um `metadata.9.json`),
+ *    vale o que está na pasta do contêiner; sem pasta que case, é ambíguo e fica de fora.
+ * 2. Na pasta do contêiner, o que sobrou: um arquivo só e um blob com o nome da pasta (ou um
+ *    blob só) são o mesmo — é o `sav.dat` do Cyberpunk, que no Xbox se chama `AutoSave-3`. */
 fn casar(blobs: &[(String, String, PathBuf)], pc: &[PathBuf]) -> Vec<(usize, PathBuf)> {
-    let mut v = Vec::new();
-    for (i, (_, blob, _)) in blobs.iter().enumerate() {
+    let mut v: Vec<(usize, PathBuf)> = Vec::new();
+    let mut usados: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for (i, (c, blob, _)) in blobs.iter().enumerate() {
         let b = blob.to_lowercase();
-        let achado = pc.iter().find(|f| f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == b))
-            .or_else(|| pc.iter().find(|f| f.file_name().is_some_and(|n| sem_extensao(&n.to_string_lossy()).to_lowercase() == b)));
-        if let Some(f) = achado { v.push((i, f.clone())); }
+        let mut por_nome: Vec<&PathBuf> = pc.iter().filter(|f| nome(f).to_lowercase() == b).collect();
+        if por_nome.is_empty() {
+            por_nome = pc.iter().filter(|f| sem_extensao(&nome(f)).to_lowercase() == b).collect();
+        }
+        // Contêiner que é um caminho de pastas ("Savegames/Story/<save>", Baldur's Gate 3): só
+        // vale o arquivo da MESMA pasta. Sem isso, o AutoSave_0 de outro personagem sobrescrevia
+        // o único AutoSave_0 do PC só por ter o mesmo nome.
+        let caminho = c.contains('/') || c.contains('\\');
+        let achado = match por_nome.len() {
+            0 => None,
+            1 if !caminho || conteiner_e_pasta(c, &pasta_de(por_nome[0])) => Some(por_nome[0]),
+            1 => None,
+            _ => {
+                let na_pasta: Vec<&&PathBuf> = por_nome.iter().filter(|f| conteiner_e_pasta(c, &pasta_de(f))).collect();
+                (na_pasta.len() == 1).then(|| *na_pasta[0])
+            }
+        };
+        if let Some(f) = achado.filter(|f| !usados.contains(*f)) {
+            usados.insert(f.clone());
+            v.push((i, f.clone()));
+        }
+    }
+    // 2. O que sobrou dentro da pasta de cada contêiner.
+    let mut conteineres: Vec<&str> = blobs.iter().map(|b| b.0.as_str()).collect();
+    conteineres.dedup();
+    for c in conteineres {
+        let pasta: Option<PathBuf> = v.iter().find(|(i, _)| blobs[*i].0 == c).and_then(|(_, f)| f.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                let mut ps: Vec<PathBuf> = pc.iter().filter(|f| conteiner_e_pasta(c, &pasta_de(f))).filter_map(|f| f.parent().map(Path::to_path_buf)).collect();
+                ps.dedup();
+                (ps.len() == 1).then(|| ps.remove(0))
+            });
+        // Só na pasta que É a do contêiner: num contêiner genérico ("GameSaveContainer") o que
+        // sobra na pasta não tem relação nenhuma com o que sobra no Xbox.
+        let Some(pasta) = pasta.filter(|p| conteiner_e_pasta(c, &nome(p))) else { continue };
+        let sobra_pc: Vec<&PathBuf> = pc.iter().filter(|f| f.parent() == Some(pasta.as_path()) && !usados.contains(*f)).collect();
+        let sobra_bl: Vec<usize> = (0..blobs.len()).filter(|&i| blobs[i].0 == c && !v.iter().any(|(k, _)| *k == i)).collect();
+        if sobra_pc.len() != 1 || sobra_bl.is_empty() { continue; }
+        let pasta_miolo = miolo(&nome(&pasta));
+        let escolhido = if sobra_bl.len() == 1 { Some(sobra_bl[0]) } else {
+            let com_nome: Vec<usize> = sobra_bl.iter().copied().filter(|&i| miolo(&blobs[i].1) == pasta_miolo).collect();
+            (com_nome.len() == 1).then(|| com_nome[0])
+        };
+        if let Some(i) = escolhido {
+            usados.insert(sobra_pc[0].clone());
+            v.push((i, sobra_pc[0].clone()));
+        }
+    }
+    v.sort_by_key(|(i, _)| *i);
+    v
+}
+
+/* CONTÊINERES QUE SÃO CAMINHOS ("Savegames/Story/<save>", Baldur's Gate 3) e não têm par:
+ * viram uma pasta nova dentro da raiz do PC que termina no mesmo caminho ("…\Savegames\Story").
+ * O nome da pasta é o do blob `.dir` vazio que o jogo grava junto (o nome exato, com os espaços
+ * que o Xbox troca por hífen); sem ele, o último pedaço do contêiner. Nada é sobrescrito: são
+ * saves a mais, ao lado dos do PC. */
+fn completar_por_caminho(blobs: &[(String, String, PathBuf)], pares: &[(usize, PathBuf)], raizes: &[PathBuf]) -> Vec<(usize, PathBuf)> {
+    let com_par: std::collections::HashSet<&str> = pares.iter().map(|(i, _)| blobs[*i].0.as_str()).collect();
+    let mut v = Vec::new();
+    let mut conteineres: Vec<&str> = blobs.iter().map(|b| b.0.as_str()).filter(|c| c.contains('/') && !com_par.contains(c)).collect();
+    conteineres.dedup();
+    for c in conteineres {
+        let (mae, _) = c.rsplit_once('/').unwrap();
+        let mae_win = mae.replace('/', "\\").to_lowercase();
+        let Some(raiz) = raizes.iter().find(|r| r.is_dir() && r.to_string_lossy().to_lowercase().ends_with(&mae_win)) else { continue };
+        let dele: Vec<usize> = (0..blobs.len()).filter(|&i| blobs[i].0 == c).collect();
+        let pasta = dele.iter().find_map(|&i| blobs[i].1.strip_suffix(".dir").map(str::to_string)).unwrap_or_else(|| ultimo(c).to_string());
+        if pasta.contains(['\\', '/', ':']) || raiz.join(&pasta).exists() { continue; }
+        for i in dele {
+            let n = &blobs[i].1;
+            if n.ends_with(".dir") || n.contains(['\\', '/', ':', '|']) { continue; }
+            v.push((i, raiz.join(&pasta).join(n)));
+        }
+    }
+    v
+}
+
+/* OS SAVES QUE SÓ EXISTEM NO XBOX. Dos pares achados se aprende o padrão: o prefixo do
+ * contêiner ("Save-"), a pasta-mãe e o nome do arquivo principal ("sav.dat"). Um contêiner sem
+ * par que segue o prefixo vira uma pasta nova ao lado das outras, com o blob do nome da pasta
+ * no arquivo principal e os de nome conhecido com o mesmo nome. O que não se sabe (o
+ * "reserved" do Cyberpunk, que não existe no PC) fica de fora. Sem padrão claro, nada. */
+fn completar(blobs: &[(String, String, PathBuf)], pares: &[(usize, PathBuf)]) -> Vec<(usize, PathBuf)> {
+    let mut prefixos = std::collections::HashSet::new();
+    let mut maes = std::collections::HashSet::new();
+    let mut principal = std::collections::HashSet::new();
+    let mut conhecidos = std::collections::HashSet::new();
+    let mut com_par = std::collections::HashSet::new();
+    let mut aprendidos = 0;
+    for (i, _) in pares { com_par.insert(blobs[*i].0.as_str()); }
+    for (i, f) in pares {
+        let (c, blob, _) = &blobs[*i];
+        let pasta = pasta_de(f);
+        let u = ultimo(c);
+        // Só aprende de quem segue o padrão "prefixo + pasta"; os outros (configurações) não contam.
+        if pasta.is_empty() || !u.to_lowercase().ends_with(&pasta.to_lowercase()) { continue; }
+        aprendidos += 1;
+        prefixos.insert(u[..u.len() - pasta.len()].to_string());
+        if let Some(m) = f.parent().and_then(Path::parent) { maes.insert(m.to_path_buf()); }
+        if miolo(blob) == miolo(&pasta) { principal.insert(nome(f)); } else if nome(f).eq_ignore_ascii_case(blob) { conhecidos.insert(blob.to_lowercase()); }
+    }
+    if aprendidos < 2 || prefixos.len() != 1 || maes.len() != 1 || principal.len() > 1 { return Vec::new(); }
+    let prefixo = prefixos.into_iter().next().unwrap();
+    let mae = maes.into_iter().next().unwrap();
+    let principal = principal.into_iter().next();
+    let mut v = Vec::new();
+    for (i, (c, blob, _)) in blobs.iter().enumerate() {
+        if com_par.contains(c.as_str()) { continue; }
+        let u = ultimo(c);
+        let Some(pasta) = u.strip_prefix(prefixo.as_str()).filter(|p| !p.is_empty()) else { continue };
+        let alvo = if miolo(blob) == miolo(pasta) {
+            principal.as_ref().map(|p| mae.join(pasta).join(p))
+        } else if conhecidos.contains(&blob.to_lowercase()) {
+            Some(mae.join(pasta).join(blob))
+        } else {
+            None
+        };
+        if let Some(a) = alvo { v.push((i, a)); }
     }
     v
 }
@@ -549,8 +829,11 @@ fn nova_fonte(origem: Origem, raizes: Vec<PathBuf>, detalhe: &str) -> Fonte {
 }
 
 /// Lê todas as origens de save do jogo. Faz rede (manifesto, nuvem do Xbox): fora do quadro.
-pub fn levantar(jogo: &Jogo) -> Levantamento {
-    let mut lev = Levantamento { jogo: jogo.clone(), ..Default::default() };
+pub fn levantar(jogo_ficha: &Jogo) -> Levantamento {
+    let mut lev = Levantamento { jogo: jogo_ficha.clone(), ..Default::default() };
+    // O jogo como os saves o veem: a pasta de cima (o `<base>` do Ludusavi) e, num jogo baixado,
+    // o appid tirado dos arquivos do crack. A ficha continua com o original (é a chave dela).
+    let jogo = &com_pasta_e_appid(jogo_ficha);
     let perfil = perfil(&jogo.nome);
     let man = manifesto();
 
@@ -575,15 +858,17 @@ pub fn levantar(jogo: &Jogo) -> Levantamento {
     let pc = nova_fonte(Origem::Pc, pc_raizes.clone(), "");
     let steam = nova_fonte(Origem::Steam, steam_raizes, "");
 
-    // Hydra: as pastas dos emuladores de Steam.
+    // Hydra: as pastas dos emuladores de Steam (as fixas e as de dentro da pasta do jogo).
+    // Mais de uma com save: vale a mais recente, que é a que o jogo usou por último.
     let emulador_instalado = jogo.pasta.as_deref().and_then(emulador_do_jogo);
-    let mut hydra: Option<Fonte> = None;
-    for (emu, pasta) in pastas_hydra(jogo.steam_id) {
-        if pasta.exists() && !arquivos_de(&pasta).is_empty() {
-            hydra = Some(nova_fonte(Origem::Hydra, vec![pasta], emu));
-            break;
-        }
-    }
+    let mut candidatas = jogo.pasta.as_deref().map(|r| pastas_hydra_locais(r, jogo.steam_id)).unwrap_or_default();
+    candidatas.extend(pastas_hydra(jogo.steam_id));
+    let mut hydra: Option<Fonte> = candidatas.into_iter()
+        .filter(|(_, p)| p.is_dir() && !arquivos_de(p).is_empty())
+        // Uma pasta local sem o appid (`SAVE\`) só conta se nada mais específico existir.
+        .map(|(emu, p)| nova_fonte(Origem::Hydra, vec![p], emu))
+        // Empate na data: fica a primeira, que é a mais específica (com o appid no caminho).
+        .fold(None, |melhor: Option<Fonte>, f| if melhor.as_ref().map_or(true, |m| f.quando > m.quando) { Some(f) } else { melhor });
     if hydra.is_none() {
         if let Some(emu) = emulador_instalado {
             if let Some((_, pasta)) = pastas_hydra(jogo.steam_id).into_iter().find(|(n, _)| *n == emu) {
@@ -609,7 +894,8 @@ pub fn levantar(jogo: &Jogo) -> Levantamento {
 
     // Xbox: a nuvem, se o jogo tem par e o formato casa com o do PC.
     let mut xbox_fonte = None;
-    if let Some(nuvem) = Nuvem::abrir() {
+    let nuvem_aberta = Nuvem::abrir();
+    if let Some(nuvem) = nuvem_aberta {
         if let Some(t) = nuvem.titulo(jogo) {
             let dir = std::env::temp_dir().join("vitrine-saves").join(format!("{}-levantar", t.scid));
             let _ = std::fs::remove_dir_all(&dir);
@@ -618,7 +904,9 @@ pub fn levantar(jogo: &Jogo) -> Levantamento {
                     let bl = blobs(&index, &dir);
                     let pc_todos: Vec<PathBuf> = [&pc, &steam].iter().flat_map(|f| f.pc_arquivos.clone())
                         .chain(hydra.iter().flat_map(|f| f.pc_arquivos.clone())).collect();
-                    let casam = !casar(&bl, &pc_todos).is_empty() || perfil.is_some();
+                    let raizes_todas: Vec<PathBuf> = [&pc, &steam].iter().flat_map(|f| f.raizes.clone()).collect();
+                    let casam = !casar(&bl, &pc_todos).is_empty() || perfil.is_some()
+                        || !completar_por_caminho(&bl, &[], &raizes_todas).is_empty();
                     if bl.is_empty() {
                         lev.aviso = format!("{}: nenhum save na nuvem do Xbox", t.nome);
                     } else if casam || destino == Origem::Xbox {
@@ -688,6 +976,11 @@ fn transferir(lev: &Levantamento, de: &Fonte, para: &Fonte, nuvem: Option<&Nuvem
             let index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("index.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             let bl = blobs(&index, dir);
             let mut pares = casar(&bl, &para.pc_arquivos);
+            // Os saves que só existem no Xbox viram pastas novas, pelo padrão dos que casaram.
+            let novos = completar(&bl, &pares);
+            let por_caminho = completar_por_caminho(&bl, &pares, &para.raizes);
+            pares.extend(novos);
+            pares.extend(por_caminho);
             if pares.is_empty() {
                 // Destino vazio: só com perfil se sabe a pasta e a extensão.
                 let p = perfil.ok_or("o save do Xbox não casa com os arquivos do PC")?;
@@ -701,6 +994,9 @@ fn transferir(lev: &Levantamento, de: &Fonte, para: &Fonte, nuvem: Option<&Nuvem
             for (i, arquivo) in &pares {
                 if let Some(p) = arquivo.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
                 std::fs::copy(&bl[*i].2, arquivo).map_err(|e| e.to_string())?;
+                // A cópia leva a data do arquivo do Xbox; com ela, o Steam Cloud acharia a nuvem
+                // dele mais nova e desfaria a troca. O save escolhido é o de agora.
+                let _ = std::fs::File::options().write(true).open(arquivo).and_then(|f| f.set_modified(SystemTime::now()));
             }
             Ok(format!("{} arquivos do Xbox no {}", pares.len(), para.origem.rotulo()))
         }
@@ -1070,6 +1366,137 @@ mod tests {
             println!("  {c}/{b}: igual na nuvem");
         }
         println!("nuvem agora: {:?}", quando_xbox(&depois));
+    }
+
+    #[test]
+    fn casa_pasta_com_conteiner_como_o_cyberpunk() {
+        let pc_raiz = PathBuf::from(r"C:\Saved Games\Cyberpunk 2077");
+        let pc: Vec<PathBuf> = ["AutoSave-0", "AutoSave-1", "ManualSave-0"].iter()
+            .flat_map(|p| ["sav.dat", "metadata.9.json", "screenshot.png"].map(|f| pc_raiz.join(p).join(f)))
+            .collect();
+        let b = |c: &str, n: &str| (c.to_string(), n.to_string(), PathBuf::from(format!("x/{c}/{n}")));
+        let bl = vec![
+            b("Save-AutoSave-0", "AutoSave-0"), b("Save-AutoSave-0", "metadata.9.json"), b("Save-AutoSave-0", "screenshot.png"),
+            b("Save-AutoSave-1", "AutoSave-1"), b("Save-AutoSave-1", "metadata.9.json"), b("Save-AutoSave-1", "reserved"), b("Save-AutoSave-1", "screenshot.png"),
+            b("Save-ManualSave-0", "ManualSave-0"), b("Save-ManualSave-0", "metadata.9.json"), b("Save-ManualSave-0", "screenshot.png"),
+            // Só no Xbox:
+            b("Save-AutoSave-7", "AutoSave-7"), b("Save-AutoSave-7", "metadata.9.json"), b("Save-AutoSave-7", "reserved"),
+        ];
+        let pares = casar(&bl, &pc);
+        let alvo = |i: usize| pares.iter().find(|(k, _)| *k == i).map(|(_, f)| f.clone());
+        assert_eq!(alvo(0), Some(pc_raiz.join(r"AutoSave-0\sav.dat")));
+        assert_eq!(alvo(4), Some(pc_raiz.join(r"AutoSave-1\metadata.9.json")), "metadata da pasta certa");
+        assert_eq!(alvo(3), Some(pc_raiz.join(r"AutoSave-1\sav.dat")), "o blob com o nome da pasta, mesmo com o reserved sobrando");
+        assert_eq!(alvo(5), None, "reserved não existe no PC");
+        assert_eq!(alvo(7), Some(pc_raiz.join(r"ManualSave-0\sav.dat")));
+        let novos = completar(&bl, &pares);
+        assert_eq!(novos, vec![(10, pc_raiz.join(r"AutoSave-7\sav.dat")), (11, pc_raiz.join(r"AutoSave-7\metadata.9.json"))]);
+        // Baldur's Gate 3: a pasta troca espaço por hífen no Xbox.
+        let bg = PathBuf::from(r"C:\BG3\Savegames\Story\Tav-401__Um Nautiloide no Inferno - 0h 14min");
+        let pc2 = vec![bg.join("Um Nautiloide no Inferno - 0h 14min.lsv"), bg.join("Um Nautiloide no Inferno - 0h 14min.WebP")];
+        let bl2 = vec![b("Savegames/Story/Tav-401__Um-Nautiloide-no-Inferno---0h-14min", "Um Nautiloide no Inferno - 0h 14min.lsv")];
+        assert_eq!(casar(&bl2, &pc2), vec![(0, pc2[0].clone())]);
+    }
+
+    /// O plano Xbox → PC de um jogo de verdade, SEM copiar nada: o que iria para onde.
+    /// `VITRINE_JOGO=… VITRINE_STEAM=… VITRINE_XODUS_CLI=… -- --ignored plano_xbox_para_pc --nocapture`.
+    #[test]
+    #[ignore = "usa a rede e a nuvem do Xbox da conta (só lê)"]
+    fn plano_xbox_para_pc() {
+        let nome = std::env::var("VITRINE_JOGO").expect("VITRINE_JOGO");
+        let steam_id = std::env::var("VITRINE_STEAM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let lev = levantar(&Jogo { nome, steam_id, alvo: format!("steam://rungameid/{steam_id}"), ..Default::default() });
+        println!("destino {:?} · aviso {:?} · origens {:?}", lev.destino, lev.aviso, lev.fontes.iter().map(|f| &f.rotulo).collect::<Vec<_>>());
+        let Some(xbox) = lev.fontes.iter().find(|f| f.origem == Origem::Xbox) else { println!("sem origem Xbox"); return };
+        let para = lev.destino_fonte.clone().expect("destino");
+        let dir = &xbox.raizes[0];
+        let index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
+        let bl = blobs(&index, dir);
+        let pares = casar(&bl, &para.pc_arquivos);
+        let mut novos = completar(&bl, &pares);
+        novos.extend(completar_por_caminho(&bl, &pares, &para.raizes));
+        println!("{} blobs no Xbox · {} casam com arquivos do PC · {} viram arquivos novos · {} ficam de fora", bl.len(), pares.len(), novos.len(), bl.len() - pares.len() - novos.len());
+        for (i, f) in pares.iter().chain(&novos).take(12) { println!("  {}/{} → {}", bl[*i].0, bl[*i].1, f.display()); }
+        let fora: Vec<_> = (0..bl.len()).filter(|i| !pares.iter().chain(&novos).any(|(k, _)| k == i)).map(|i| format!("{}/{}", bl[i].0, bl[i].1)).collect();
+        println!("  de fora: {:?}", &fora[..fora.len().min(12)]);
+    }
+
+    /// As origens de um jogo qualquer, medindo o tempo (só lê). `VITRINE_JOGO="Sekiro…"
+    /// VITRINE_STEAM=814380 -- --ignored levanta_um_jogo --nocapture`.
+    #[test]
+    #[ignore = "usa a rede, o manifesto e a nuvem do Xbox da conta"]
+    fn levanta_um_jogo() {
+        let nome = std::env::var("VITRINE_JOGO").expect("VITRINE_JOGO");
+        let steam_id = std::env::var("VITRINE_STEAM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let alvo = std::env::var("VITRINE_ALVO").unwrap_or_else(|_| format!("steam://rungameid/{steam_id}"));
+        let t = std::time::Instant::now();
+        let lev = levantar(&Jogo { nome, steam_id, alvo, ..Default::default() });
+        println!("{:.1} s · destino {:?} · aviso {:?}", t.elapsed().as_secs_f32(), lev.destino, lev.aviso);
+        for f in &lev.fontes { println!("  {} · {} arquivos · {:?}", f.rotulo, f.arquivos, f.raizes); }
+    }
+
+    /// Uma pasta de repack de mentira, em `%TEMP%`.
+    fn repack(nome: &str, arquivos: &[(&str, &str)]) -> PathBuf {
+        let raiz = std::env::temp_dir().join("tungsten-saves-teste").join(nome);
+        let _ = std::fs::remove_dir_all(&raiz);
+        for (rel, conteudo) in arquivos {
+            let p = raiz.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, conteudo).unwrap();
+        }
+        raiz
+    }
+
+    #[test]
+    fn appid_do_crack_e_raiz_do_jogo() {
+        // Unreal: o exe e o crack em Binaries\Win64, o marcador na raiz.
+        let r = repack("ue", &[
+            ("vitrine.jogo", "titulo=Jogo\nalvo=x"),
+            (r"Jogo\Binaries\Win64\Jogo-Win64-Shipping.exe", "MZ"),
+            (r"Jogo\Binaries\Win64\steam_settings\steam_appid.txt", "1091500\n"),
+        ]);
+        assert_eq!(raiz_do_jogo(&r.join(r"Jogo\Binaries\Win64")), r);
+        assert_eq!(appid_da_pasta(&r), Some(1091500));
+        // OnlineFix: o 480 emprestado perde para o RealAppId.
+        let o = repack("onlinefix", &[("OnlineFix.ini", "[Main]\nFakeAppId=480\nRealAppId=1245620\n"), ("steam_appid.txt", "480")]);
+        assert_eq!(appid_da_pasta(&o), Some(1245620));
+        // CODEX / RUNE: AppId= no .ini, com comentário no fim da linha.
+        let c = repack("codex", &[(r"bin\steam_emu.ini", "[Settings]\nAppId=292030 ; o jogo\n")]);
+        assert_eq!(appid_da_pasta(&c), Some(292030));
+        // Sem marcador: sobe das pastas de binário.
+        let s = repack("sem-marcador", &[(r"bin\x64\a.exe", "MZ")]);
+        assert_eq!(raiz_do_jogo(&s.join(r"bin\x64")), s);
+    }
+
+    #[test]
+    fn acha_o_save_que_o_emulador_grava_dentro_da_pasta() {
+        let r = repack("gse-local", &[
+            ("vitrine.jogo", "titulo=Jogo Local\nalvo=x"),
+            (r"Win64\Jogo.exe", "MZ"),
+            (r"Win64\steam_settings\steam_appid.txt", "999001"),
+            (r"Win64\steam_settings\configs.user.ini", "[user::saves]\nlocal_save_path=./meus saves\n"),
+            (r"Win64\meus saves\999001\remote\save1.sav", "progresso"),
+        ]);
+        let jogo = Jogo {
+            nome: "Jogo Local".into(),
+            alvo: r.join(r"Win64\Jogo.exe").to_string_lossy().into(),
+            pasta: Some(r.join("Win64")),
+            ..Default::default()
+        };
+        let lev = levantar(&jogo);
+        let hydra = lev.fontes.iter().find(|f| f.origem == Origem::Hydra).expect("o save local do GSE");
+        assert_eq!(hydra.arquivos, 1);
+        assert!(hydra.raizes[0].ends_with(r"meus saves\999001"), "{:?}", hydra.raizes);
+        assert_eq!(lev.destino, Some(Origem::Hydra));
+        // Goldberg clássico: local_save.txt ao lado da DLL.
+        let g = repack("goldberg-local", &[
+            (r"steam_api64.dll", "MZ"),
+            ("steam_appid.txt", "999002"),
+            ("local_save.txt", "SAVEDATA"),
+            (r"SAVEDATA\999002\slot0.dat", "x"),
+        ]);
+        let locais = pastas_hydra_locais(&g, 999002);
+        assert!(locais.iter().any(|(_, p)| p.ends_with(r"SAVEDATA\999002") && p.is_dir()));
     }
 
     #[test]

@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.14.0"
+version = "1.15.0"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -118,6 +118,7 @@ features = [
   "Win32_Graphics_DirectComposition",
   "Win32_Security",
   "Win32_Security_Cryptography",
+  "Win32_Security_WinTrust",
   # EasyFPS: eventos de apresentacao (ETW) e a lista de acesso da memoria compartilhada.
   "Win32_System_Diagnostics_Etw",
   "Win32_Security_Authorization",

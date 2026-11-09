@@ -345,7 +345,7 @@ fn uuid4() -> String {
 /// As "client properties" de um navegador comum, com o build atual do site.
 async fn propriedades(http: &reqwest::Client) -> Value {
     let build = async {
-        let pagina = http.get("https://discord.com/app").header("User-Agent", UA).send().await.ok()?.text().await.ok()?;
+        let pagina = http.get("https://discord.com/app").header("User-Agent", UA).timeout(Duration::from_secs(6)).send().await.ok()?.text().await.ok()?;
         let resto = pagina.split("\"BUILD_NUMBER\":\"").nth(1)?;
         resto.split('"').next()?.parse::<u64>().ok()
     }
@@ -1591,8 +1591,9 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
         tela_chamada: false,
         tela_assistida: false,
     };
-    // O guardado aparece antes de conectar.
+    // O guardado aparece antes de conectar; com conta salva, a tela nunca mostra o QR.
     if m.token.is_some() {
+        m.r.estado = Estado::Conectando;
         m.guardado = crate::secrets::load_large(&arquivo_conversas()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         m.r.lista = m.guardado.lista.clone();
         m.r.titulo = "Conversas".into();
@@ -1607,21 +1608,25 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                 match c {
                     Comando::Abrir => {
                         if m.token.is_some() && m.gateway.is_none() {
-                            if m.props.is_null() { m.props = propriedades(&m.http).await; }
+                            // "Conectando" vai para a tela ANTES de esperar a rede: antes, quem
+                            // já estava logado via a tela de entrar pelo QR enquanto isso.
                             m.r.estado = Estado::Conectando;
-                            m.ligar_gateway(Duration::ZERO);
                             m.publicar();
+                            if m.props.is_null() { m.props = propriedades(&m.http).await; }
+                            m.ligar_gateway(Duration::ZERO);
                         } else if m.token.is_none() && m.r.estado == Estado::Desconectado {
                             m.publicar();
                         }
                     }
                     Comando::Entrar => {
-                        if m.token.is_none() {
-                            if let Some(q) = m.qr.take() { q.abort(); }
-                            if m.props.is_null() { m.props = propriedades(&m.http).await; }
+                        // Um QR já em andamento não recomeça: o A repetido enquanto a tela
+                        // ainda não mudou derrubava o QR anterior e gerava outro.
+                        let em_andamento = m.qr.as_ref().is_some_and(|q| !q.is_finished());
+                        if m.token.is_none() && !em_andamento {
                             m.r.estado = Estado::Gerando;
                             m.r.aviso.clear();
                             m.publicar();
+                            if m.props.is_null() { m.props = propriedades(&m.http).await; }
                             m.qr = Some(tokio::spawn(entrar_por_qr(m.http.clone(), m.props.clone(), ev_tx.clone())));
                         }
                     }
@@ -1757,19 +1762,23 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                     }
                     Ev::Caiu(codigo) => {
                         m.gateway = None;
-                        if codigo == Some(4004) {
-                            m.sair();
-                            m.r.aviso = "A sessão do Discord expirou: entre de novo pelo QR code.".into();
-                            m.publicar();
-                            continue;
+                        match queda(codigo, tentativas) {
+                            Queda::Sair => {
+                                m.sair();
+                                m.r.aviso = "A sessão do Discord expirou: entre de novo pelo QR code.".into();
+                                m.publicar();
+                            }
+                            _ if m.token.is_none() => {}
+                            // O Discord pediu: reconecta sem aviso e sem tirar a lista da tela.
+                            Queda::Rotina(espera) => m.ligar_gateway(espera),
+                            Queda::Falha(espera) => {
+                                tentativas += 1;
+                                m.r.estado = Estado::Conectando;
+                                m.r.aviso = "Reconectando ao Discord...".into();
+                                m.publicar();
+                                m.ligar_gateway(espera);
+                            }
                         }
-                        if m.token.is_none() { continue; }
-                        tentativas += 1;
-                        m.r.estado = Estado::Conectando;
-                        m.r.aviso = "Reconectando ao Discord...".into();
-                        m.publicar();
-                        let espera = Duration::from_secs((2u64 << tentativas.min(5)).min(60));
-                        m.ligar_gateway(espera);
                     }
                 }
             }
@@ -1780,6 +1789,32 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
 /* ------------------------------------------------------------------------ */
 /* O gateway                                                                 */
 /* ------------------------------------------------------------------------ */
+
+/// Códigos internos de `Ev::Caiu`: o Discord pediu reconexão (op 7) ou disse que a
+/// sessão não vale mais (op 9). Os dois são rotina: acontecem com a conta em ordem.
+const RECONECTAR: u16 = 4900;
+const SESSAO_INVALIDA: u16 = 4901;
+
+/// O que fazer quando o gateway cai.
+#[derive(Debug, PartialEq)]
+enum Queda {
+    /// O token não vale mais (4004): sai da conta.
+    Sair,
+    /// O Discord pediu: reconecta logo, sem aviso na tela.
+    Rotina(Duration),
+    /// Caiu de verdade (rede, sem resposta): avisa e espera cada vez mais, até 1 min.
+    Falha(Duration),
+}
+
+fn queda(codigo: Option<u16>, tentativas: u32) -> Queda {
+    match codigo {
+        Some(4004) => Queda::Sair,
+        Some(RECONECTAR) => Queda::Rotina(Duration::ZERO),
+        // A documentação pede de 1 a 5 s antes de identificar de novo.
+        Some(SESSAO_INVALIDA) => Queda::Rotina(Duration::from_millis(1000 + rand::random::<u64>() % 4000)),
+        _ => Queda::Falha(Duration::from_secs((2u64 << (tentativas + 1).min(5)).min(60))),
+    }
+}
 
 async fn gateway(token: Zeroizing<String>, props: Value, ev: mpsc::UnboundedSender<Ev>, mut saida: mpsc::UnboundedReceiver<String>) {
     let Ok(mut pedido) = "wss://gateway.discord.gg/?v=9&encoding=json".into_client_request() else { return };
@@ -1818,7 +1853,9 @@ async fn gateway(token: Zeroizing<String>, props: Value, ev: mpsc::UnboundedSend
                     }
                     Some(11) => ack = true,
                     Some(1) => { let _ = tx.send(Message::Text(json!({"op": 1, "d": seq}).to_string())).await; }
-                    Some(7) | Some(9) => { let _ = ev.send(Ev::Caiu(Some(4000))); return; }
+                    // Pedido de reconexão (7) e sessão inválida (9) são rotina, não queda.
+                    Some(7) => { let _ = ev.send(Ev::Caiu(Some(RECONECTAR))); return; }
+                    Some(9) => { let _ = ev.send(Ev::Caiu(Some(SESSAO_INVALIDA))); return; }
                     Some(0) => {
                         let t = s(&v["t"]);
                         let d = v["d"].clone();
@@ -1960,6 +1997,18 @@ async fn qr_sessao(http: &reqwest::Client, props: &Value, ev: &mpsc::UnboundedSe
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reconexao_pedida_pelo_discord_nao_e_queda() {
+        assert_eq!(queda(Some(4004), 0), Queda::Sair);
+        assert_eq!(queda(Some(RECONECTAR), 3), Queda::Rotina(Duration::ZERO));
+        match queda(Some(SESSAO_INVALIDA), 0) {
+            Queda::Rotina(d) => assert!(d >= Duration::from_secs(1) && d < Duration::from_secs(5)),
+            q => panic!("{q:?}"),
+        }
+        assert_eq!(queda(None, 0), Queda::Falha(Duration::from_secs(4)));
+        assert_eq!(queda(Some(1006), 9), Queda::Falha(Duration::from_secs(60)), "teto de 1 min");
+    }
 
     #[test]
     fn espiar_mostra_o_guardado_e_nao_marca_como_lida() {
