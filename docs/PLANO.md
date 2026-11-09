@@ -202,6 +202,28 @@ Três conclusões, e as três contrariam o senso comum:
 O build de produção é `scripts/pgo.sh`. O `cargo build --release` comum entrega
 o binário portátil com AVX2, sem o perfil.
 
+### Remedido em 2026-11-08 (rustc 1.99.1), e o PGO entrou nas releases
+
+Da 1.10 à 1.13 as releases saíram sem PGO (`"pgo": false` no `BUILD.json`). A tabela
+foi refeita com o código de hoje, numa cópia congelada, cada configuração seis
+vezes em rodadas alternadas e só com a máquina sem compilação nenhuma. A tela tem
+hoje 726 retângulos (eram 1622), por isso os números absolutos são outros.
+
+| Configuração | Mediana por montagem (biblioteca) | Contra a base |
+| --- | --- | --- |
+| `x86-64-v3` sem PGO (as releases até a 1.13) | 12,3 µs | referência |
+| **PGO + `x86-64-v3`** | **10,6 µs** | **−14%** |
+| PGO + `x86-64-v4` (AVX-512) | 10,75 µs | −13% |
+| PGO + funções alinhadas em 64 bytes | 10,6 µs | −14% (empate) |
+| PGO + funções e blocos alinhados | 10,7 µs | −13% |
+| PGO + `znver5` | — | o `rustc` caiu com `STATUS_ILLEGAL_INSTRUCTION` neste 9800X3D |
+
+Fora do perfil, a montagem das Configurações: 9,7 µs sem PGO, 8,8 µs com (−9%).
+O alinhamento empata e aumenta o executável: não entra. O perfil das releases
+agora colhe as duas montagens (`--bench-layout` e `--bench-settings`), e o
+`build-installer.py` só marca `"pgo": true` quando o `vitrine.exe` é o mesmo que o
+`pgo.sh` gravou em `vitrine.pgo.json`.
+
 ## Apresentação: o que dá para provar de dentro do processo
 
 Toda a arquitetura daqui aposta em Independent Flip. A janela é sem borda e do

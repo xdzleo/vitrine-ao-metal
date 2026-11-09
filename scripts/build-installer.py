@@ -22,6 +22,14 @@ def quoted(path):
 
 RELEASE = ROOT/'target/release'
 
+def pgo_confirmado():
+    # scripts/pgo.sh grava o SHA-256 do vitrine.exe que saiu com PGO; outro exe no lugar nao conta.
+    marca = RELEASE/'vitrine.pgo.json'
+    if not marca.is_file(): return False
+    esperado = json.loads(marca.read_text(encoding='utf-8')).get('sha256')
+    return esperado == hashlib.sha256((RELEASE/'vitrine.exe').read_bytes()).hexdigest()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--iscc', type=Path, default=ROOT/'artifacts/installer-tools/InnoSetup/ISCC.exe')
@@ -131,6 +139,12 @@ def main():
         rel = f'assets/console/{name}/61a273e74ec6fc88.bc7'
         add(RELEASE/rel, rel)
         if payload[rel] != (ROOT/rel).read_bytes(): raise SystemExit('Stale art: '+name)
+    # A abertura: as três camadas (ver src/abertura.rs), pelo nome do arquivo no cache.
+    for path in sorted((ROOT/'assets/console/boot').glob('*.bc7')):
+        rel = 'assets/console/boot/'+path.name
+        add(RELEASE/rel, rel)
+        if payload[rel] != path.read_bytes(): raise SystemExit('Stale art: boot '+path.name)
+    if sum(1 for k in payload if k.startswith('assets/console/boot/')) != 3: raise SystemExit('A abertura precisa das 3 camadas')
     for name in ['CONTROLLER-NOTICES.md', 'controller-provenance.json']:
         add(ROOT/'assets/console'/name, 'licenses/controllers/'+name)
     for name in ['NOTICES.md', 'Hydra-MIT.txt', 'NotoSans-OFL.txt', 'provenance.json']:
@@ -155,7 +169,7 @@ def main():
     add(ROOT/'vendor/gameinput/provenance.json','licenses/GameInput-provenance.json')
     add(ROOT/'runtime_src/DirectStorage-LICENSE.txt', 'licenses/DirectStorage-LICENSE.txt')
     manifest = {'version': version, 'commit': command('git', 'rev-parse', 'HEAD'), 'dirty': dirty,
-        'rustc': command('rustc', '--version'), 'target_cpu': 'x86-64-v3', 'lto': 'fat', 'pgo': False,
+        'rustc': command('rustc', '--version'), 'target_cpu': 'x86-64-v3', 'lto': 'fat', 'pgo': pgo_confirmado(),
         'subsystem': 'Windows GUI', 'scope': 'machine', 'vc_runtime': vc['version'],
         'vc_redist_sha256': hashlib.sha256(args.vc_redist.read_bytes()).hexdigest(),
         'gameinput_version':'3.5.270', 'gameinput_redist_sha256':hashlib.sha256(args.gameinput_redist.read_bytes()).hexdigest(),
