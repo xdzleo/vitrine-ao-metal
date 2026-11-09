@@ -32,7 +32,7 @@ impl Host {
         match Display::capturable() {
             Capturable::Yes => {}
             Capturable::NothingLit => return Err("Ligue uma tela antes de transmitir. Esta integração não instala um monitor virtual.".into()),
-            Capturable::NotReachable => return Err("Abra a Vitrine na sessão local do Windows para transmitir a tela.".into()),
+            Capturable::NotReachable => return Err("Abra o Tungsten na sessão local do Windows para transmitir a tela.".into()),
         }
         if let Some(output) = &config.output { if !Display::outputs().iter().any(|o| &o.id == output) { return Err("A tela escolhida foi desconectada. Selecione outra tela.".into()); } }
         let seam = Admission::new(lowlat_host::Config {
@@ -54,7 +54,7 @@ impl Host {
     fn advertisement(&self) -> ConnUpdate {
         ConnUpdate { loader_v:0,service_v:0,os:"Windows".into(),os_v:"10".into(),platform:"windows".into(),
             app_v:"150-104a".into(),sdk_v:0x0006_0000,device_id:self.config.device_id.clone(),mode:"desktop".into(),
-            name:self.config.name.clone(),desc:"Vitrine · lowlat".into(),game_id:String::new(),secret:String::new(),
+            name:self.config.name.clone(),desc:"Tungsten · lowlat".into(),game_id:String::new(),secret:String::new(),
             max_players:self.config.guests as u32,players:self.seam.guests().len() as u32,is_public:false,guests:Vec::new() }
     }
     fn advertise(&self, signal: &Client) -> Result<()> { signal.send("conn_update",&self.advertisement()).map_err(|_| "A sinalização do host foi interrompida.".into()) }

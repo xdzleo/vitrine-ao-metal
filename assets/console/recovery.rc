@@ -13,12 +13,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Vitrine"
-            VALUE "FileDescription", "Vitrine"
+            VALUE "CompanyName", "Tungsten"
+            VALUE "FileDescription", "Tungsten"
             VALUE "FileVersion", "1.13.0.0"
             VALUE "InternalName", "vitrine_shell"
             VALUE "OriginalFilename", "vitrine_shell.exe"
-            VALUE "ProductName", "Vitrine"
+            VALUE "ProductName", "Tungsten"
             VALUE "ProductVersion", "1.13.0.0"
         END
     END

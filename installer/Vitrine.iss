@@ -10,12 +10,16 @@
 #endif
 #ifdef SmokeTest
   #define AppName "Vitrine Installer Test"
+  #define InstallDirName "Vitrine Installer Test"
   #define ProductKey "VitrineInstallerTest"
   #define ProductId "Vitrine.InstallerTest"
   #define AppPathName "vitrine-installer-test.exe"
   #define OutputName "Vitrine-Installer-Test-Setup"
 #else
-  #define AppName "Vitrine"
+  ; O nome na tela é Tungsten. A pasta, o AppId e a chave do registro continuam os de
+  ; antes: é isso que faz o Setup novo atualizar a instalação existente no lugar.
+  #define AppName "Tungsten"
+  #define InstallDirName "Vitrine"
   #define ProductKey "Vitrine"
   #define ProductId "Vitrine.Dashboard"
   #define AppPathName "vitrine.exe"
@@ -27,14 +31,16 @@ AppId={#ProductId}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=Vitrine
+AppPublisher=Tungsten
 AppPublisherURL=https://github.com/xdzleo/vitrine-ao-metal
 AppSupportURL=https://github.com/xdzleo/vitrine-ao-metal/issues
 AppUpdatesURL=https://github.com/xdzleo/vitrine-ao-metal/releases
 VersionInfoVersion={#AppVersion}.0
-VersionInfoDescription=Instalador da Vitrine
-DefaultDirName={autopf}\{#AppName}
+VersionInfoDescription=Instalador do Tungsten
+DefaultDirName={autopf}\{#InstallDirName}
 DefaultGroupName={#AppName}
+; O grupo antigo ("Vitrine") não é reaproveitado: os atalhos novos se chamam Tungsten.
+UsePreviousGroup=no
 DisableProgramGroupPage=yes
 UsePreviousAppDir=yes
 PrivilegesRequired=admin
@@ -61,8 +67,8 @@ ChangesAssociations=yes
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
 [Messages]
-WelcomeLabel2=Seu painel de jogos, pronto para a sala.%n%nA Vitrine será instalada com os componentes necessários, atalhos e desinstalador.%n%nContas, preferências, capas e jogos permanecem no perfil de cada usuário.
-FinishedLabel=A Vitrine foi instalada no seu computador.%n%nAbra pelo menu Iniciar ou pelo atalho da área de trabalho. Use o controle para navegar.
+WelcomeLabel2=Seu painel de jogos, pronto para a sala.%n%nO Tungsten será instalado com os componentes necessários, atalhos e desinstalador.%n%nContas, preferências, capas e jogos permanecem no perfil de cada usuário.
+FinishedLabel=O Tungsten foi instalado no seu computador.%n%nAbra pelo menu Iniciar ou pelo atalho da área de trabalho. Use o controle para navegar.
 
 [Tasks]
 Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; GroupDescription: "Atalhos:";
@@ -72,17 +78,23 @@ Source: "{#VcRedist}"; Flags: dontcopy
 Source: "{#GameInputRedist}"; Flags: dontcopy
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+; Os atalhos com o nome antigo, de antes do Tungsten.
+Type: filesandordirs; Name: "{commonprograms}\Vitrine"
+Type: files; Name: "{commondesktop}\Vitrine.lnk"
+Type: files; Name: "{userdesktop}\Vitrine.lnk"
+
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\vitrine_shell.exe"; WorkingDir: "{app}"; AppUserModelID: "{#ProductId}"
-Name: "{group}\Recuperação da Vitrine"; Filename: "{app}\vitrine_shell.exe"; Parameters: "--recovery"; WorkingDir: "{app}"
-Name: "{group}\Guia da Vitrine"; Filename: "{app}\docs\GUIA.html"
+Name: "{group}\Recuperação do Tungsten"; Filename: "{app}\vitrine_shell.exe"; Parameters: "--recovery"; WorkingDir: "{app}"
+Name: "{group}\Guia do Tungsten"; Filename: "{app}\docs\GUIA.html"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\vitrine_shell.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "{#ProductId}"
 
 [Registry]
 Root: HKLM; Subkey: "Software\{#ProductKey}"; Flags: uninsdeletekeyifempty
 Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "Version"; ValueData: "{#AppVersion}"; Flags: uninsdeletevalue
-Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "Publisher"; ValueData: "Vitrine"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\{#ProductKey}"; ValueType: string; ValueName: "Publisher"; ValueData: "Tungsten"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; Flags: uninsdeletekeyifempty
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: ""; ValueData: "{app}\vitrine_shell.exe"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletevalue
@@ -95,8 +107,8 @@ Filename: "{app}\vitrine_sensor.exe"; Parameters: "--desinstalar"; Flags: runhid
 [Run]
 ; A Vitrine sempre como administrador, sem aviso: o instalador (já elevado)
 ; registra a tarefa "Vitrine\Abrir". Ver src/elevacao.rs.
-Filename: "{app}\vitrine_shell.exe"; Parameters: "--registrar-elevacao"; Flags: runhidden waituntilterminated; StatusMsg: "Preparando a Vitrine para abrir como administrador..."
-Filename: "{app}\vitrine_shell.exe"; Description: "Abrir a Vitrine"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\vitrine_shell.exe"; Parameters: "--registrar-elevacao"; Flags: runhidden waituntilterminated; StatusMsg: "Preparando o Tungsten para abrir como administrador..."
+Filename: "{app}\vitrine_shell.exe"; Description: "Abrir o Tungsten"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 var RuntimeRestart: Boolean;
@@ -109,14 +121,14 @@ var Previous: String; Have, Offered: Int64;
 begin
   Result := IsProcessorFeaturePresent(40); { PF_AVX2_INSTRUCTIONS_AVAILABLE }
   if not Result then begin
-    SuppressibleMsgBox('Esta versão da Vitrine requer um processador x64 com AVX2.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('Esta versão do Tungsten requer um processador x64 com AVX2.', mbError, MB_OK, IDOK);
     exit;
   end;
   if RegQueryStringValue(HKLM64, 'Software\{#ProductKey}', 'Version', Previous) then
     if StrToVersion(Previous, Have) and StrToVersion('{#AppVersion}', Offered) then
       if ComparePackedVersion(Have, Offered) > 0 then begin
         Result := False;
-        SuppressibleMsgBox('Uma versão mais recente da Vitrine já está instalada.', mbError, MB_OK, IDOK);
+        SuppressibleMsgBox('Uma versão mais recente do Tungsten já está instalada.', mbError, MB_OK, IDOK);
       end;
 end;
 

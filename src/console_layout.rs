@@ -170,7 +170,7 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     if ui.console_art {
         list.push(Quad { rect: [x0, top + s(8.), s(48.), s(48.)], fill: [1.; 4], params: [s(12.), 0., 8., 0.], uv: [0., 0., 1., 1.], ..Default::default() });
     }
-    list.tracked_text(brand, x0 + s(64.), top + (bar_h - brand.line_height) * 0.5, "VITRINE", glass::TEXT, s(3.));
+    list.tracked_text(brand, x0 + s(64.), top + (bar_h - brand.line_height) * 0.5, "TUNGSTEN", glass::TEXT, s(3.));
 
     // Perfil e relógio à direita.
     let clock_w = body.measure(&ui.console_clock);

@@ -169,7 +169,7 @@ fn rollback(key: &str, path: &Path) -> Result<(), String> {
         serde_json::from_slice(&bytes).map_err(|_| "Registro de recuperação inválido")?;
     if read(key)?.as_deref() != Some(r.installed.as_str()) {
         return Err(
-            "Outra política substituiu a configuração da Vitrine. Ela foi preservada.".into(),
+            "Outra política substituiu a configuração do Tungsten. Ela foi preservada.".into(),
         );
     }
     write(key, r.previous.as_deref())?;
@@ -191,7 +191,7 @@ pub fn supported() -> bool {
 }
 pub fn status() -> String {
     if !supported() {
-        return "Esta edição do Windows não oferece a política de interface personalizada usada pela Vitrine.".into();
+        return "Esta edição do Windows não oferece a política de interface personalizada usada pelo Tungsten.".into();
     }
     match read(POLICY) {
         Ok(Some(s)) if s.ends_with(" --console-shell") => {
@@ -214,7 +214,7 @@ pub fn enable() -> Result<String, String> {
         .ok_or("Pasta de programas indisponível")?;
     let program_files = program_files.canonicalize().map_err(|e| e.to_string())?;
     if !current.starts_with(program_files) {
-        return Err("Instale a Vitrine pelo Setup antes de ativar o modo console.".into());
+        return Err("Instale o Tungsten pelo Setup antes de ativar o modo console.".into());
     }
     let supervisor = current.with_file_name("vitrine_shell.exe");
     if !supervisor.is_file() || !current.with_file_name("BUILD.json").is_file() {
@@ -303,7 +303,7 @@ pub fn uninstall_check(install: &Path) -> Result<(), String> {
         let receipt = path.join("AppData/Local/Vitrine/console-boot.json");
         match std::fs::read(&receipt){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-            Err(_)=>return Err("Não foi possível verificar o modo console de todas as contas. Entre na conta do console e restaure o desktop antes de remover a Vitrine.".into()),
+            Err(_)=>return Err("Não foi possível verificar o modo console de todas as contas. Entre na conta do console e restaure o desktop antes de remover o Tungsten.".into()),
             Ok(bytes)=>{
                 let r:Receipt=serde_json::from_slice(&bytes).map_err(|_|"Existe um registro de recuperação inválido; repare a instalação antes de remover")?;
                 if owned_shell(&r.installed,install){return Err("Uma conta ainda possui um registro de modo console. Restaure o desktop nessa conta antes de desinstalar.".into());}

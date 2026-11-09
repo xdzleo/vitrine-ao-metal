@@ -260,7 +260,7 @@ impl Helper {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "Reinstale a Vitrine: auxiliar de acessibilidade ausente.")?;
+            .map_err(|_| "Reinstale o Tungsten: auxiliar de acessibilidade ausente.")?;
         let mut input = child.stdin.take().unwrap();
         let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
         let (tx, commands) = mpsc::sync_channel(1);

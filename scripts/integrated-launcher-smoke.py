@@ -23,7 +23,7 @@ def app_window(pid):
  @CALL
  def visit(h,_):
   p=W.DWORD();text=C.create_unicode_buffer(128);U.GetWindowThreadProcessId(h,C.byref(p));U.GetWindowTextW(h,text,128)
-  if p.value==pid and text.value=='Vitrine':found.append(h)
+  if p.value==pid and text.value=='Tungsten':found.append(h)
   return True
  U.EnumWindows(visit,0);return next(iter(found),None)
 exe=OUT/'SOTTR.exe';records=OUT/'fixture.log';records.write_text('')

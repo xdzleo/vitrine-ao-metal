@@ -561,9 +561,9 @@ fn run() {
         loop {
             let snapshot = sensors.sample();
             shared::publish(mapping.view, &snapshot);
-            if WaitForSingleObject(stop, 500) == WAIT_OBJECT_0 { log("parado pela Vitrine"); break; }
+            if WaitForSingleObject(stop, 500) == WAIT_OBJECT_0 { log("parado pelo Tungsten"); break; }
             if vitrine_alive() { last_alive = Instant::now(); }
-            else if last_alive.elapsed() > Duration::from_secs(5) { log("Vitrine fechou: parando"); break; }
+            else if last_alive.elapsed() > Duration::from_secs(5) { log("Tungsten fechou: parando"); break; }
         }
         stop_session();
         let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: mapping.view.cast() });

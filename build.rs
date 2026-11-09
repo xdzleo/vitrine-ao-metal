@@ -80,7 +80,7 @@ fn main() {
     for dll in ["xgameruntime.dll", "gamingtcui.dll"] {
         std::fs::copy(std::path::Path::new("vendor/xodus").join(dll),destination.join("media/xbox-runtime").join(dll)).expect("copiar o runtime do Nexus verificado");
     }
-    for name in ["ambient", "symbols", "brand", "controllers"] {
+    for name in ["ambient", "symbols", "brand", "controllers", "boot"] {
         let source = std::path::Path::new("assets/console").join(name);
         let target = destination.join("assets/console").join(name);
         if let Ok(entries) = std::fs::read_dir(source) {

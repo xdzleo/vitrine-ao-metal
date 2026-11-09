@@ -68,7 +68,7 @@ fn registrar() -> bool {
             let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
             let _ = RegSetValueExW(chave, &HSTRING::from(nome), 0, REG_SZ, Some(bytes));
         };
-        gravar("DisplayName", "Vitrine");
+        gravar("DisplayName", "Tungsten");
         gravar("IconUri", &icone.to_string_lossy());
         let _ = RegCloseKey(chave);
     }

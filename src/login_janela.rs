@@ -48,7 +48,7 @@ pub fn run() -> ! {
     let event_loop = EventLoopBuilder::<Pedido>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = match WindowBuilder::new()
-        .with_title("Entrar no Xbox — Vitrine")
+        .with_title("Entrar no Xbox — Tungsten")
         .with_inner_size(tao::dpi::LogicalSize::new(480.0, 820.0))
         .build(&event_loop)
     {

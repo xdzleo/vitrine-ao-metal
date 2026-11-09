@@ -481,7 +481,7 @@ async fn login_cdp(silencioso: bool) -> Result<i32, String> {
     use serde_json::{json, Value};
     use tokio_tungstenite::tungstenite::Message;
 
-    let exe = navegador().ok_or("a Vitrine precisa do Chrome (ou Edge) para mostrar a página da Steam")?;
+    let exe = navegador().ok_or("o Tungsten precisa do Chrome (ou Edge) para mostrar a página da Steam")?;
     let perfil = raiz().join("steam-chrome");
     let _ = std::fs::create_dir_all(&perfil);
     let porta = perfil.join("DevToolsActivePort");

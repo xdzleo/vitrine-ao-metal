@@ -363,7 +363,7 @@ fn membros_do(doc: &Value) -> Vec<String> {
 
 async fn trabalhador(mut rx: tokio::sync::mpsc::UnboundedReceiver<Pedido>, tx: tokio::sync::mpsc::UnboundedSender<Pedido>, voz: tokio::sync::mpsc::UnboundedSender<crate::party_rtc::Ordem>) {
     let Some(cli) = std::env::var_os("VITRINE_XODUS_CLI").map(PathBuf::from).or_else(crate::xbox_loja::ferramenta) else {
-        emitir(&json!({"fase": "erro", "erro": "falta o xodus-cli; reinstale a Vitrine"}));
+        emitir(&json!({"fase": "erro", "erro": "falta o xodus-cli; reinstale o Tungsten"}));
         return;
     };
     let canal = Arc::new(Mutex::new(Canal { cli, vivo: None, id: 0 }));

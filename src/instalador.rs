@@ -317,7 +317,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         Resultado { motivo, ..Default::default() }
     };
     let (Some(innoextract), Some(unarc_host)) = (innoextract(), unarc_host()) else {
-        return falha("faltam componentes da Vitrine para instalar pelo caminho direto".into());
+        return falha("faltam componentes do Tungsten para instalar pelo caminho direto".into());
     };
     let arquivos = arquivos_diretos(setup);
     if arquivos.is_empty() {
@@ -731,7 +731,7 @@ impl Largo for std::ffi::OsStr {
 
 /// O motivo de quando a Vitrine fecha no meio: não é falha, é pausa. Quem recebe
 /// não mexe em nada, e a próxima abertura continua pelo bilhete.
-pub const FECHOU: &str = "a Vitrine fechou durante a instalação";
+pub const FECHOU: &str = "o Tungsten fechou durante a instalação";
 
 /// O que a tela lê enquanto instala.
 #[derive(Default)]
@@ -1222,7 +1222,7 @@ pub fn recusa_apagar(baixado: &Path, raiz: &Path, instalado: Option<&Path>) -> O
         return Some("a pasta baixada contém a raiz de downloads");
     }
     if !dentro(raiz, baixado) {
-        return Some("a pasta baixada não está dentro da pasta de downloads da Vitrine");
+        return Some("a pasta baixada não está dentro da pasta de downloads do Tungsten");
     }
     if !baixado.exists() {
         return Some("a pasta já não existe");
@@ -1540,7 +1540,7 @@ mod tests {
             Some("a pasta baixada contém a raiz de downloads"));
         assert!(!dentro(Path::new("D:\\Jogos\\Hades"), Path::new("D:\\Jogos\\Hades2")));
         assert_eq!(recusa_apagar(Path::new("C:\\Windows"), raiz, Some(Path::new("D:\\Games\\X"))),
-            Some("a pasta baixada não está dentro da pasta de downloads da Vitrine"));
+            Some("a pasta baixada não está dentro da pasta de downloads do Tungsten"));
     }
 
     #[test]

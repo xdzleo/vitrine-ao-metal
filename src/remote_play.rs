@@ -36,7 +36,7 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            name: format!("Vitrine · {}", std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())),
+            name: format!("Tungsten · {}", std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())),
             device_id: String::new(), bitrate: 20, fps: 60, hevc: false,
             audio: true, keyboard: true, mouse: true, gamepad: true,
             output: None, port: 9000, guests: 4,
@@ -193,12 +193,12 @@ impl Manager {
                 if active { Action::Stop } else { Action::Start }, signed && !self.stopping && self.client.is_none()),
             row("connect-copied", "Conectar ao ID copiado", "Copie o ID que o seu amigo mandou e escolha esta opção.", Action::PasteId, signed && self.client.is_none() && !active),
             row("computers", "Computadores da conta", "Atualiza a lista de PCs disponíveis no Parsec.", Action::Computers, signed && self.client.is_none()),
-            row("connect", "Conectar pelo ID do computador", "Digite o peer ID do outro PC. A sessão abre em uma janela nativa da Vitrine.", Action::ConnectId, signed && self.client.is_none() && !active),
+            row("connect", "Conectar pelo ID do computador", "Digite o peer ID do outro PC. A sessão abre em uma janela nativa do Tungsten.", Action::ConnectId, signed && self.client.is_none() && !active),
         ];
         if let Some(peer) = self.account.as_ref().and_then(|a| a.peer.clone()) {
             rows.insert(2, row("my-id", format!("ID deste PC: {peer}"), "Copia o ID. Mande para quem vai se conectar; você aprova cada pedido aqui.", Action::CopyId(peer), true));
         }
-        if self.client.is_some() { rows.insert(0, row("disconnect", "Desconectar do outro PC", "Fecha somente a sessão remota aberta pela Vitrine.", Action::Disconnect, true)); }
+        if self.client.is_some() { rows.insert(0, row("disconnect", "Desconectar do outro PC", "Fecha somente a sessão remota aberta pelo Tungsten.", Action::Disconnect, true)); }
         for pending in self.pending.iter().take(4) {
             rows.insert(0, row(format!("reject:{}", pending.id), format!("Recusar {}", pending.name), "A pessoa não terá acesso a este PC.", Action::Reject(pending.id.clone()), true));
             rows.insert(0, row(format!("approve:{}", pending.id), format!("Permitir {}", pending.name), "Compartilha tela, som e as entradas habilitadas abaixo durante esta sessão.", Action::Approve(pending.id.clone()), true));

@@ -207,7 +207,7 @@ pub fn registrar(supervisor: &Path) -> bool {
             let _ = RegCloseKey(chave);
             certo
         };
-        grava(ESQUEMA, "", "URL:Fontes do Hydra (Vitrine)")
+        grava(ESQUEMA, "", "URL:Fontes do Hydra (Tungsten)")
             && grava(ESQUEMA, "URL Protocol", "")
             && grava(&chave_comando, "", &comando)
     }

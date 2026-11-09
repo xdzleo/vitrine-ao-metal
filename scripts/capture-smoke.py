@@ -77,7 +77,7 @@ def encoder_handle():
     return None
 report={'synthetic_activation_for_background_ui_qa':True}
 try:
-    main=wait(lambda:next((w for w in windows() if w[1]==app.pid and w[2]=='Vitrine'),None));h=main[0]
+    main=wait(lambda:next((w for w in windows() if w[1]==app.pid and w[2]=='Tungsten'),None));h=main[0]
     game=wait(lambda:next((w for w in windows() if w[2]=='Vitrine Fixture GameA'),None))
     wait(lambda:USER.IsIconic(h));time.sleep(.25);USER.PostMessageW(h,0x800a,0,0);wait(lambda:not USER.IsIconic(h));USER.PostMessageW(h,0x1c,1,0);check(page='Quick')
     def send(code):

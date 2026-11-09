@@ -495,8 +495,8 @@ unsafe fn render(hwnd: HWND, target: HDC, size: Option<(i32, i32)>) {
         text(dc,rect(64.,535.,510.,68.),p(17.),400,mint,if v.diagnostics{&v.report}else{&v.reason},DT_WORDBREAK);
         let buttons:&[(&str,&str)]=if v.busy{&[("Aguarde um instante","Concluindo a troca de processo do painel")]}else if v.system_confirm.is_some(){&[("Cancelar","Manter o console como está"),("Confirmar ação","Executar a opção escolhida")]}
         else if v.system_menu{&[("Reiniciar console","Reiniciar o Windows com encerramento normal"),("Desligar console","Desligar com encerramento normal"),("Restaurar desktop","Restaurar interface anterior no próximo login"),("Voltar","Retornar à recuperação"),("Versão anterior","Restaurar a versão anterior do painel")]}
-        else if v.confirm_exit{&[("Encerrar Vitrine","O jogo aberto continuará em execução")]}else if v.diagnostics{&[("Salvar relatório","Guardar diagnóstico neste computador")]}else if v.console_mode{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Sistema","Energia e restauração da interface")]}
-        else{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Encerrar Vitrine","Sair do painel com confirmação"),("Sistema","Energia e restauração da interface")]};
+        else if v.confirm_exit{&[("Encerrar Tungsten","O jogo aberto continuará em execução")]}else if v.diagnostics{&[("Salvar relatório","Guardar diagnóstico neste computador")]}else if v.console_mode{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Sistema","Energia e restauração da interface")]}
+        else{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Encerrar Tungsten","Sair do painel com confirmação"),("Sistema","Energia e restauração da interface")]};
         for (i,(title,subtitle)) in buttons.iter().enumerate(){
             let b=button_rect(r,s,i);let selected=i==v.selected;
             let brush=CreateSolidBrush(if selected{color(27,52,58)}else{color(18,26,40)});let pen=CreatePen(PS_SOLID,if selected{p(2.).max(1)}else{1},if selected{mint}else{color(41,52,69)});
@@ -773,7 +773,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         CLASS,
-        w!("Vitrine Recovery"),
+        w!("Tungsten Recovery"),
         WS_POPUP,
         0,
         0,
@@ -1065,7 +1065,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     Err(e) => {
                         if chosen.trial&&update_store::failed(&update_store::root()).unwrap_or(false){restart=Some((Instant::now(),false));record(&data,"update-spawn-rollback",0,e.raw_os_error());}
-                        show(hwnd,"ARQUIVO INDISPONÍVEL","Não foi possível iniciar o painel. Tente novamente ou repare a instalação da Vitrine.");
+                        show(hwnd,"ARQUIVO INDISPONÍVEL","Não foi possível iniciar o painel. Tente novamente ou repare a instalação do Tungsten.");
                         record(&data, "spawn-error", 0, e.raw_os_error());
                     }
                 }

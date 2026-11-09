@@ -278,7 +278,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         }
         text(list, body, px, pe + 26.0 * s, &l.etapa, pw, glass::TEXT);
         text(list, micro, px, pe + 26.0 * s + body.line_height + 6.0 * s,
-            "Dá para sair da aba e até da Vitrine: a instalação continua e o registro fica guardado.", pw, glass::FAINT);
+            "Dá para sair da aba e até do Tungsten: a instalação continua e o registro fica guardado.", pw, glass::FAINT);
     } else if !l.erro.is_empty() {
         for (i, linha) in micro.wrap(&l.erro, pw, 3).iter().enumerate() {
             list.text(micro, px, pe + i as f32 * (micro.line_height + 2.0 * s), linha, glass::DANGER);
@@ -316,11 +316,11 @@ fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &
     let mut ty = y + 44.0 * s + title.line_height + 22.0 * s;
     let partes = [
         if l.instalador_ocarina {
-            format!("A Vitrine baixa o instalador oficial (github.com/{}) e compila o jogo com as ferramentas portáteis do pacote.", l.repo)
+            format!("O Tungsten baixa o instalador oficial (github.com/{}) e compila o jogo com as ferramentas portáteis do pacote.", l.repo)
         } else if l.situacao_port.is_empty() {
-            format!("A Vitrine baixa o código do port (github.com/{}) e roda o script de setup dele, com a permissão de administrador da Vitrine.", l.repo)
+            format!("O Tungsten baixa o código do port (github.com/{}) e roda o script de setup dele, com a permissão de administrador do Tungsten.", l.repo)
         } else {
-            format!("A Vitrine baixa o pacote pronto para Windows da release do projeto (github.com/{}). Nada é compilado.", l.repo)
+            format!("O Tungsten baixa o pacote pronto para Windows da release do projeto (github.com/{}). Nada é compilado.", l.repo)
         },
         if l.instalador_ocarina {
             "Experimental. Usa sua cópia 1.1.1; reserve 40 GB livres e de 30 minutos a 2 horas. A janela do instalador mostra o andamento.".to_string()

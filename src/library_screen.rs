@@ -232,7 +232,7 @@ pub fn top_bar(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
             ..Default::default()
         });
     }
-    list.tracked_text(atlas.font(fonts.brand), f.x + 74.0 * s, 52.0 * s, "VITRINE", glass::TEXT, 3.0 * s);
+    list.tracked_text(atlas.font(fonts.brand), f.x + 74.0 * s, 52.0 * s, "TUNGSTEN", glass::TEXT, 3.0 * s);
 
     let y = TOP_Y * s;
     let h = TOP_H * s;
@@ -430,7 +430,7 @@ pub fn login_xbox(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
     list.glass(x + w * 0.5 - (code.measure(&ui.xbox_codigo) * 0.5 + 34.0 * s), cy - 10.0 * s,
         code.measure(&ui.xbox_codigo) + 68.0 * s, code.line_height + 20.0 * s, alpha(light, 0.22), alpha(glass::WHITE, 0.45), 1.2 * s, 18.0 * s);
     centro(list, code, cy, &ui.xbox_codigo, glass::WHITE);
-    centro(list, atlas.font(fonts.micro), y + h - 34.0 * s, "Uma vez só: depois a Vitrine entra sozinha.", glass::FAINT);
+    centro(list, atlas.font(fonts.micro), y + h - 34.0 * s, "Uma vez só: depois o Tungsten entra sozinho.", glass::FAINT);
 }
 
 /// A barra das abas: Biblioteca, Steam, Xbox, Catálogo, Clássicos.

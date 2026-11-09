@@ -124,6 +124,85 @@ fn render(cue: Cue) -> Vec<i16> {
     out
 }
 
+/* ------------------------------------------------------------------------ */
+/* O som da abertura                                                         */
+/* ------------------------------------------------------------------------ */
+
+/// A duração do som da abertura, em segundos: acompanha `abertura::DURACAO`.
+pub const ABERTURA_S: f32 = 3.4;
+
+/// O som da abertura do Tungsten, sincronizado com a animação (ver `abertura.rs`):
+///
+/// - 0 a 1,4 s: o zumbido elétrico de um filamento recebendo corrente (60 Hz e
+///   harmônicos), crescendo; depois fica baixinho até a saída;
+/// - 0,6 a 1,45 s: o chiado da brasa correndo pelo W (ruído filtrado, baixo);
+/// - 1,40 s: o impacto do metal, grave e seco: um "tum" que cai de 70 para 38 Hz,
+///   sem ressonância nem nota (o sino de antes foi recusado: nada de tom tocando no fim);
+/// - 2,8 s ao fim: um sopro de ar que acompanha a tela inicial aparecendo.
+///
+/// Gerado numa thread na abertura do processo (custa alguns milissegundos), nunca
+/// no caminho do primeiro quadro.
+pub fn render_abertura() -> Vec<i16> {
+    use std::f32::consts::TAU;
+    let total = (RATE as f32 * ABERTURA_S) as usize;
+    let mut out = Vec::with_capacity(total);
+    let rate = RATE as f32;
+    // Ruído determinístico (sem depender de sorteio do sistema).
+    let mut semente = 0x2600_7400u32;
+    let mut ruido = move || {
+        semente ^= semente << 13;
+        semente ^= semente >> 17;
+        semente ^= semente << 5;
+        semente as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    let (mut lp1, mut lp2) = (0.0f32, 0.0f32);
+    let batida = 1.40f32;
+    let saida = 2.80f32;
+    let mut fase_tum = 0.0f32;
+    let (mut ar1, mut ar2) = (0.0f32, 0.0f32);
+    let mut grave = 0.0f32;
+    for n in 0..total {
+        let t = n as f32 / rate;
+        let mut v = 0.0f32;
+        // Zumbido: sobe até a batida, baixa para um fio e some na saída.
+        let sobe = (t / 1.3).min(1.0).powf(1.6);
+        let baixa = 1.0 - 0.75 * ((t - batida) / 0.4).clamp(0.0, 1.0);
+        let some = 1.0 - ((t - saida) / 0.5).clamp(0.0, 1.0);
+        let hum_env = sobe * baixa * some;
+        let hum = (TAU * 60.0 * t).sin() * 0.55 + (TAU * 120.0 * t).sin() * 0.35 + (TAU * 180.0 * t).sin() * 0.12;
+        v += hum * hum_env * 0.16;
+        // Chiado da brasa.
+        let chiado_env = ((t - 0.6) / 0.08).clamp(0.0, 1.0) * (1.0 - ((t - 1.45) / 0.12).clamp(0.0, 1.0));
+        let r = ruido();
+        lp1 += (r - lp1) * 0.35;
+        lp2 += (lp1 - lp2) * 0.35;
+        let crepita = if ruido() > 0.995 { ruido() * 3.0 } else { 0.0 };
+        v += ((lp1 - lp2) * 2.2 + crepita * 0.25) * chiado_env * 0.10;
+        // O impacto: um "tum" grave que cai de tom, mais um estalo abafado de ruído.
+        if t >= batida {
+            let tb = t - batida;
+            let ataque = (tb / 0.003).min(1.0);
+            let hz = 38.0 + 32.0 * (-tb * 18.0).exp();
+            fase_tum += hz / rate;
+            v += (TAU * fase_tum).sin() * (-tb * 6.5).exp() * ataque * 0.55;
+            grave += (ruido() - grave) * 0.04;
+            v += grave * (-tb * 30.0).exp() * ataque * 1.6;
+        }
+        // O sopro da saída: ar filtrado que sobe e some com a tela.
+        if t >= saida {
+            let ts = (t - saida) / (ABERTURA_S - saida);
+            let env = (ts * std::f32::consts::PI).sin().max(0.0);
+            ar1 += (ruido() - ar1) * 0.12;
+            ar2 += (ar1 - ar2) * 0.12;
+            v += ar2 * env * 0.35;
+        }
+        // Começa e termina no zero (ver os testes: degrau é estalo).
+        let borda = (t / 0.01).min(1.0) * ((ABERTURA_S - t) / 0.05).clamp(0.0, 1.0);
+        out.push(((v * borda).clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+    }
+    out
+}
+
 pub struct Sound {
     engine: IXAudio2,
     // A voz principal precisa viver enquanto o motor viver; soltá-la cala tudo.
@@ -133,6 +212,8 @@ pub struct Sound {
     /// As amostras. Elas têm que viver enquanto a voz puder tocá-las, porque o
     /// XAudio2 guarda o PONTEIRO e não uma cópia.
     samples: Vec<Vec<i16>>,
+    /// A voz das amostras de fora (o som da abertura).
+    livre: Option<IXAudio2SourceVoice>,
     enabled: bool,
 }
 
@@ -191,11 +272,19 @@ impl Sound {
                 voices.push(voice);
             }
 
+            let mut livre: Option<IXAudio2SourceVoice> = None;
+            let livre = engine
+                .CreateSourceVoice(&mut livre, &format, 0, 2.0, None, None, None)
+                .ok()
+                .and(livre)
+                .filter(|v| v.Start(0, XAUDIO2_COMMIT_NOW).is_ok());
+
             Some(Self {
                 engine,
                 _master: master,
                 voices,
                 samples,
+                livre,
                 enabled: true,
             })
         }
@@ -264,12 +353,47 @@ impl Sound {
     }
 }
 
+impl Sound {
+    /// Toca amostras de fora (16 bits, um canal, 48 kHz). `'static` porque o XAudio2
+    /// guarda o ponteiro, não uma cópia.
+    pub fn play_pcm(&self, samples: &'static [i16]) {
+        if !self.enabled || samples.is_empty() {
+            return;
+        }
+        let Some(voice) = &self.livre else { return };
+        unsafe {
+            let _ = voice.FlushSourceBuffers();
+            let buffer = XAUDIO2_BUFFER {
+                Flags: XAUDIO2_END_OF_STREAM,
+                AudioBytes: (samples.len() * 2) as u32,
+                pAudioData: samples.as_ptr() as *const u8,
+                PlayBegin: 0,
+                PlayLength: 0,
+                LoopBegin: 0,
+                LoopLength: 0,
+                LoopCount: 0,
+                pContext: std::ptr::null_mut(),
+            };
+            let _ = voice.SubmitSourceBuffer(&buffer, None);
+        }
+    }
+
+    /// Para o som de fora (a abertura pulada).
+    pub fn stop_pcm(&self) {
+        if let Some(voice) = &self.livre {
+            unsafe {
+                let _ = voice.FlushSourceBuffers();
+            }
+        }
+    }
+}
+
 impl Drop for Sound {
     fn drop(&mut self) {
         // As vozes apontam para `samples`; pará-las antes de o vetor sair de
         // cena é o que garante que o motor não leia memória liberada.
         unsafe {
-            for voice in &self.voices {
+            for voice in self.voices.iter().chain(self.livre.iter()) {
                 voice.Stop(0, XAUDIO2_COMMIT_NOW).ok();
                 let _ = voice.FlushSourceBuffers();
             }
@@ -311,6 +435,50 @@ mod tests {
                 "{cue:?} comeca em {first} com pico {peak}: isso estala"
             );
         }
+    }
+
+    #[test]
+    fn o_som_da_abertura_comeca_e_termina_no_zero_e_tem_a_batida() {
+        let s = render_abertura();
+        assert_eq!(s.len(), (RATE as f32 * ABERTURA_S) as usize);
+        let pico = s.iter().map(|v| v.unsigned_abs()).max().unwrap();
+        assert!(pico > 8000, "audível: pico {pico}");
+        assert!(s[0].unsigned_abs() * 20 < pico && s[s.len() - 1].unsigned_abs() * 20 < pico, "sem estalo nas pontas");
+        // O impacto (1,40 s) soa acima do zumbido.
+        let em = |t: f32| (RATE as f32 * t) as usize;
+        let antes = s[em(1.2)..em(1.38)].iter().map(|v| v.unsigned_abs()).max().unwrap();
+        let depois = s[em(1.40)..em(1.5)].iter().map(|v| v.unsigned_abs()).max().unwrap();
+        assert!(depois > antes, "o impacto soa acima do zumbido ({depois} > {antes})");
+        // Sem tom tocando no fim: o último meio segundo é bem mais baixo que o impacto.
+        let fim = s[em(2.9)..].iter().map(|v| v.unsigned_abs()).max().unwrap();
+        assert!(fim * 3 < depois, "o fim é só o sopro ({fim} contra {depois})");
+    }
+
+    /// Grava o som da abertura num WAV, para ouvir fora do app.
+    /// `VITRINE_WAV=caminho.wav cargo test -- --ignored grava_o_som_da_abertura`.
+    #[test]
+    #[ignore]
+    fn grava_o_som_da_abertura() {
+        let caminho = std::env::var_os("VITRINE_WAV").expect("VITRINE_WAV");
+        let s = render_abertura();
+        let dados = (s.len() * 2) as u32;
+        let mut w = Vec::with_capacity(44 + dados as usize);
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + dados).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&RATE.to_le_bytes());
+        w.extend_from_slice(&(RATE * 2).to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&dados.to_le_bytes());
+        for v in s {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(caminho, w).unwrap();
     }
 
     /// E tem que terminar perto do zero, pelo mesmo motivo.

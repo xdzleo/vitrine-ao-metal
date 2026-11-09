@@ -20,7 +20,7 @@ def window(pid):
     @CALL
     def visit(h,_):
         p=W.DWORD();t=C.create_unicode_buffer(256);U.GetWindowThreadProcessId(h,C.byref(p));U.GetWindowTextW(h,t,256)
-        if p.value==pid and t.value=='Vitrine':found.append(h)
+        if p.value==pid and t.value=='Tungsten':found.append(h)
         return True
     U.EnumWindows(visit,0);return next(iter(found),None)
 parser=argparse.ArgumentParser();parser.add_argument('--size',default='3840x2160');a=parser.parse_args()

@@ -791,7 +791,7 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
     let status = if mundo.dona_da_fila {
         mundo.status.clone()
     } else {
-        "outra Vitrine esta com a fila".to_string()
+        "outro Tungsten esta com a fila".to_string()
     };
     let debrid_ok = mundo.rd_checked && mundo
         .rd
@@ -1053,7 +1053,7 @@ async fn tratar(
                     if let Err(error) = pending.request.validate() {
                         serde_json::json!({"ok":false,"error":error})
                     } else if !mundo.dona_da_fila {
-                        serde_json::json!({"ok":false,"error":"Outra Vitrine está com a fila."})
+                        serde_json::json!({"ok":false,"error":"Outro Tungsten está com a fila."})
                     } else {
                         let id = queue::identidade(uri).0;
                         let existing = mundo.fila.get(id).is_some();
@@ -1176,7 +1176,7 @@ async fn tratar(
 /// fila decidir (Real-Debrid se houver conta, senão torrent ou direto).
 fn enfileirar(mundo: &mut Mundo, titulo: &str, uri: &str, pelo_debrid: Option<bool>, agora: u64) {
     if !mundo.dona_da_fila {
-        mundo.status = "outra Vitrine esta com a fila".into();
+        mundo.status = "outro Tungsten esta com a fila".into();
         return;
     }
     let tem_debrid = mundo
@@ -2591,7 +2591,7 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
             ok: sucesso,
             codigo: None,
             pasta: crate::instalador::pasta_do_log(&log).or_else(|| destino.is_dir().then(|| destino.clone())),
-            motivo: "a instalação não terminou enquanto a Vitrine estava fechada".into(),
+            motivo: "a instalação não terminou enquanto o Tungsten estava fechado".into(),
         };
         instalacao_terminou(mundo, n, resultado);
     }

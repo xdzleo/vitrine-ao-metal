@@ -62,7 +62,7 @@ try:
         return next((r['pid'] for r in events[start:] if r['event']=='launch'),None)
     main_pid=wait(launched_pid) if supervised else app.pid
     report["supervised_entrypoint"]=supervised
-    main=wait(lambda:next((w for w in windows() if w[1]==main_pid and w[3]!='Vitrine.AchievementOverlay' and w[2]=='Vitrine'),None))
+    main=wait(lambda:next((w for w in windows() if w[1]==main_pid and w[3]!='Vitrine.AchievementOverlay' and w[2]=='Tungsten'),None))
     game_a=wait(lambda:next((w for w in windows() if w[2]=='Vitrine Fixture GameA'),None))
     wait(lambda:USER.IsIconic(main[0]));report['launch_minimizes_dashboard']=True
     wait(lambda:front_pid()==game_a[1])

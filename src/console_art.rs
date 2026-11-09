@@ -6,6 +6,10 @@ pub const WIDTH: u32 = 1536;
 pub const BACK_HEIGHT: u32 = 864;
 pub const SYMBOL_HEIGHT: u32 = 1024;
 pub const KEY: &str = "console-v1";
+/// A textura da abertura (ver `abertura.rs`): três camadas de 1024x640.
+pub const BOOT_W: u32 = 1024;
+pub const BOOT_H: u32 = 640;
+pub const BOOT_KEYS: [&str; 3] = ["boot-metal", "boot-luz", "boot-ordem"];
 
 pub fn cache(name: &str, height: u32) -> Cache {
     cache_sized(name, WIDTH, height)
@@ -33,5 +37,12 @@ pub fn prepare(root: &Path) -> Result<(), String> {
     let data = std::fs::read(root.join("brand.png")).map_err(|e|e.to_string())?;
     let rgba = crate::covers::decode_to_rgba(&data,128,128).map_err(|e|e.to_string())?;
     Cache::sized(root.join("brand"),128*128).put(KEY,&crate::bc7::encode(&rgba,128,128)).map_err(|e|e.to_string())?;
+    // A abertura: o metal, a luz do filamento e a ordem em que ele acende.
+    let boot = Cache::sized(root.join("boot"), (BOOT_W * BOOT_H) as usize);
+    for key in BOOT_KEYS {
+        let data = std::fs::read(root.join(format!("{key}.png"))).map_err(|e| e.to_string())?;
+        let rgba = crate::covers::decode_to_rgba(&data, BOOT_W, BOOT_H).map_err(|e| e.to_string())?;
+        boot.put(key, &crate::bc7::encode(&rgba, BOOT_W as usize, BOOT_H as usize)).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }

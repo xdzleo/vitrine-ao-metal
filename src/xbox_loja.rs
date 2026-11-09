@@ -216,7 +216,7 @@ impl Servico {
                 crate::wake::notify();
             };
             let Some(cli) = ferramenta() else {
-                publicar(&|r| r.aviso = "falta o media\\xodus-cli.exe; reinstale a Vitrine".into());
+                publicar(&|r| r.aviso = "falta o media\\xodus-cli.exe; reinstale o Tungsten".into());
                 return;
             };
             for pedido in entrada {

@@ -482,12 +482,12 @@ fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &
         }
         for d in std::iter::successors(Some(dir.as_path()), |d| d.parent()).take(3) {
             if confere(d, files) {
-                return Some((d.to_path_buf(), "Biblioteca da Vitrine".into()));
+                return Some((d.to_path_buf(), "Biblioteca do Tungsten".into()));
             }
         }
         for d in subpastas(&dir, 2, 60) {
             if confere(&d, files) {
-                return Some((d, "Biblioteca da Vitrine".into()));
+                return Some((d, "Biblioteca do Tungsten".into()));
             }
         }
     }

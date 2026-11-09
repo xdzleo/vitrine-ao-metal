@@ -65,7 +65,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 /// O ajudante instalado é exatamente o que veio com esta Vitrine.
 fn up_to_date() -> Result<bool, String> {
-    let bundled = bundled_helper().ok_or("vitrine_sensor.exe não está ao lado da Vitrine")?;
+    let bundled = bundled_helper().ok_or("vitrine_sensor.exe não está ao lado do Tungsten")?;
     let installed = installed_helper();
     Ok(installed.is_file() && same_file(&bundled, &installed))
 }
@@ -95,7 +95,7 @@ fn current_sid() -> Option<String> {
 fn install_with_uac() -> Result<(), String> {
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let helper = bundled_helper().ok_or("vitrine_sensor.exe não está ao lado da Vitrine")?;
+    let helper = bundled_helper().ok_or("vitrine_sensor.exe não está ao lado do Tungsten")?;
     let sid = current_sid().ok_or("não consegui ler a conta do Windows")?;
     let file = HSTRING::from(helper.as_os_str());
     let params = HSTRING::from(format!("--instalar {sid}"));

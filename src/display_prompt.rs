@@ -101,7 +101,7 @@ pub fn run(value: crate::display_mode::Mode) -> Result<bool, String> {
         let h = CreateWindowExW(
             WS_EX_TOPMOST,
             CLASS,
-            w!("Vitrine — confirmar tela"),
+            w!("Tungsten — confirmar tela"),
             WS_POPUP,
             0,
             0,

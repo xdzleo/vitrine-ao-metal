@@ -354,7 +354,7 @@ pub fn read(page: Page) -> Snapshot {
             snapshot.rows = vec![
                 Row {
                     key: "enable-shell".into(),
-                    label: "Usar Vitrine como interface desta conta".into(),
+                    label: "Usar o Tungsten como interface desta conta".into(),
                     detail: "Substitui o desktop após login · confirmação obrigatória".into(),
                     action: Action::Boot(true),
                     enabled: true,

@@ -130,7 +130,7 @@ impl Client {
             rows,
             message: message.unwrap_or_else(|| match state {
                 Ok(s) => format!(
-                    "Vitrine {} · {}",
+                    "Tungsten {} · {}",
                     env!("CARGO_PKG_VERSION"),
                     if s.note.is_empty() {
                         "Atualização manual pelo controle"
@@ -151,7 +151,7 @@ impl Client {
         match work {
             Work::Apply => {
                 if !store::can_run_slots() {
-                    return Err("Abra a Vitrine sem Executar como administrador para aplicar uma atualização pelo menu.".into());
+                    return Err("Abra o Tungsten sem Executar como administrador para aplicar uma atualização pelo menu.".into());
                 }
                 store::activate(
                     &store::root(),

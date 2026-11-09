@@ -20,7 +20,7 @@ impl PowerAction {
         match self {
             Self::Shutdown => "Desligar console",
             Self::Restart => "Reiniciar console",
-            Self::Exit => "Encerrar Vitrine",
+            Self::Exit => "Encerrar Tungsten",
             Self::CloseGame => "Fechar jogo",
         }
     }

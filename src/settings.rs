@@ -43,6 +43,8 @@ pub struct Settings {
     pub steam_bridge: bool,
     /// A tela de cada teclado, mouse e controle ("aparelho=<id>|<monitor>", uma linha cada).
     pub aparelhos: Escolhas,
+    /// A animação de abertura ("abertura=0" desliga). Ver `abertura.rs`.
+    pub abertura: bool,
 }
 
 /// Para qual monitor cada aparelho vai: id do aparelho → id do monitor. A lógica (tela de
@@ -71,7 +73,7 @@ impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { bridge_auto:true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default() }
+        Self { bridge_auto:true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true }
     }
 }
 
@@ -110,6 +112,7 @@ fn parse(text: &str) -> Settings {
         if key.trim() == "animacoes" { out.animations_always = matches!(value.trim(), "sempre" | "1" | "sim"); }
         if key.trim() == "easyfps" { out.easyfps = matches!(value.trim(), "1" | "sim" | "true"); }
         if key.trim() == "aparelho" { out.aparelhos.ler_linha(value); }
+        if key.trim() == "abertura" { out.abertura = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "conquistas_steam" { out.steam_bridge = matches!(value.trim(), "1" | "sim" | "true"); }
         if key.trim() == "overlay_steam" { out.steam_overlay_off = matches!(value.trim(), "0" | "nao" | "false"); }
         if key.trim() == "jogo_sem_foco" { out.games_background = matches!(value.trim(), "1" | "sim" | "true"); }
@@ -140,7 +143,7 @@ pub fn save(settings: &Settings) {
 }
 
 fn serialize(settings: &Settings) -> String {
-    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge)) + &settings.aparelhos.linhas()
+    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura)) + &settings.aparelhos.linhas()
 }
 
 fn serialize_base(settings: &Settings) -> String {
@@ -186,7 +189,7 @@ mod tests {
     #[test]
     fn a_volta_preserva_a_escolha() {
         for (n, preference) in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation].into_iter().enumerate() {
-            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
+            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
             assert_eq!(parse(&serialize(&original)),original);
         }
         assert!(!parse("som=1\n").animations_always, "sem a linha, segue o Windows");

@@ -51,7 +51,7 @@ fn binary() -> Result<PathBuf, String> {
     if path.is_file() {
         Ok(path)
     } else {
-        Err("O componente de captura não está instalado. Repare a Vitrine pelo Setup.".into())
+        Err("O componente de captura não está instalado. Repare o Tungsten pelo Setup.".into())
     }
 }
 fn path(kind: Kind) -> Result<PathBuf, String> {
@@ -78,7 +78,7 @@ fn path(kind: Kind) -> Result<PathBuf, String> {
         .unwrap_or_default()
         .as_nanos();
     Ok(root.join(format!(
-        "Vitrine-{time}.{}",
+        "Tungsten-{time}.{}",
         if matches!(kind, Kind::Screenshot) {
             "png"
         } else {

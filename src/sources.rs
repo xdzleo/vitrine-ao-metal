@@ -886,7 +886,7 @@ impl Service {
                                 let count = urls.len();
                                 worker.publish(move |s| {
                                     s.status = format!(
-                                        "abri {count} fonte(s) no navegador: salve cada uma com Ctrl+S na pasta Downloads e a Vitrine importa sozinha"
+                                        "abri {count} fonte(s) no navegador: salve cada uma com Ctrl+S na pasta Downloads e o Tungsten importa sozinho"
                                     )
                                 });
                                 tokio::spawn(watch_downloads(

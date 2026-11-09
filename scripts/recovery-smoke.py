@@ -54,7 +54,7 @@ def dashboard(pid):
     def visit(hwnd,_):
         p=W.DWORD();U.GetWindowThreadProcessId(hwnd,C.byref(p));s=C.create_unicode_buffer(256)
         U.GetWindowTextW(hwnd,s,256)
-        if p.value==pid and s.value=='Vitrine':found.append(hwnd)
+        if p.value==pid and s.value=='Tungsten':found.append(hwnd)
         return True
     U.EnumWindows(visit,0);return next(iter(found),None)
 def action(hwnd,code):
