@@ -1079,22 +1079,40 @@ impl Browser {
         let mut rows = Vec::new();
         match &work {
             Work::Home => {
+                let mut pendentes = Vec::new();
                 for system in System::STANDALONE {
                     let configured = config.ready(system);
+                    let (instalada, nova) = if configured {
+                        crate::emu_baixar::atualizacao(system.emulator(), &config.setup(system).executable)
+                    } else {
+                        Default::default()
+                    };
+                    let estado = match (configured, &nova) {
+                        (false, _) => "Não instalado: abra para baixar".to_string(),
+                        (true, Some(nova)) => {
+                            pendentes.push(system.emulator());
+                            if instalada.is_empty() { format!("Atualização disponível: {nova}") } else { format!("Atualização disponível: {instalada} → {nova}") }
+                        }
+                        (true, None) if instalada.is_empty() => "Configurado".to_string(),
+                        (true, None) => format!("Configurado · {instalada}"),
+                    };
                     rows.push(row(
                         format!("emu-{system:?}"),
                         system.label().into(),
-                        format!(
-                            "{} · {}",
-                            system.emulator(),
-                            if configured {
-                                "Configurado"
-                            } else {
-                                "Não instalado: abra para baixar"
-                            }
-                        ),
+                        format!("{} · {estado}", system.emulator()),
                         Work::System(system),
                     ));
+                }
+                let (retro_instalada, retro_nova) = if config.retroarch.is_file() {
+                    crate::emu_baixar::atualizacao("RetroArch", &config.retroarch)
+                } else {
+                    Default::default()
+                };
+                if retro_nova.is_some() {
+                    pendentes.push("RetroArch");
+                }
+                if message.is_empty() && !pendentes.is_empty() {
+                    message = format!("Atualização pendente: {}. Abra o emulador e escolha Atualizar.", pendentes.join(", "));
                 }
                 let retro_total = System::ALL.into_iter().filter(|s| s.is_retro()).count();
                 let retro_ready = System::ALL.into_iter().filter(|&s| s.is_retro() && config.ready(s)).count();
@@ -1103,8 +1121,12 @@ impl Browser {
                     "Consoles retrô".into(),
                     if retro_ready == 0 {
                         format!("RetroArch · {retro_total} consoles · Não instalado: abra para baixar")
-                    } else {
+                    } else if let Some(nova) = &retro_nova {
+                        format!("RetroArch · {retro_ready} de {retro_total} consoles prontos · Atualização disponível: {nova}")
+                    } else if retro_instalada.is_empty() {
                         format!("RetroArch · {retro_ready} de {retro_total} consoles prontos")
+                    } else {
+                        format!("RetroArch {retro_instalada} · {retro_ready} de {retro_total} consoles prontos")
                     },
                     Work::Retro,
                 ));
@@ -1145,10 +1167,16 @@ impl Browser {
                         Work::RaLogin,
                     ),
                 });
+                let (instalada, nova) = if pronto { crate::emu_baixar::atualizacao("RetroArch", &config.retroarch) } else { Default::default() };
                 rows.push(row(
                     "install-retroarch".into(),
                     format!("{} RetroArch e núcleos", if pronto { "Atualizar" } else { "Baixar" }),
-                    "Versão estável oficial e um núcleo por console".into(),
+                    match (&nova, instalada.is_empty()) {
+                        (Some(nova), true) => format!("Atualização disponível: {nova}"),
+                        (Some(nova), false) => format!("Atualização disponível: {instalada} → {nova}"),
+                        (None, false) => format!("Você tem a versão mais recente ({instalada})"),
+                        (None, true) => "Versão estável oficial e um núcleo por console".into(),
+                    },
                     Work::InstallRetroArch,
                 ));
                 rows.push(row(
@@ -1187,10 +1215,16 @@ impl Browser {
             Work::System(system) => {
                 let setup = config.setup(*system);
                 let instalado = setup.executable.is_file();
+                let (instalada, nova) = if instalado { crate::emu_baixar::atualizacao(system.emulator(), &setup.executable) } else { Default::default() };
                 rows.push(row(
                     "install".into(),
                     format!("{} {}", if instalado { "Atualizar" } else { "Baixar" }, system.emulator()),
-                    "Versão oficial mais recente, configurada sozinha".into(),
+                    match (&nova, instalada.is_empty()) {
+                        (Some(nova), true) => format!("Atualização disponível: {nova}"),
+                        (Some(nova), false) => format!("Atualização disponível: {instalada} → {nova}"),
+                        (None, false) => format!("Você tem a versão mais recente ({instalada})"),
+                        (None, true) => "Versão oficial mais recente, configurada sozinha".into(),
+                    },
                     Work::Install(*system),
                 ));
                 rows.push(row(

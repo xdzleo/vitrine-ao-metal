@@ -114,6 +114,41 @@ pub struct Snapshot {
     pub perfil_pct: Option<u8>,
     /// O que o download está fazendo, ou o erro do último.
     pub perfil_etapa: String,
+    /// O que "Sincronizar conquistas com o Xbox" faria agora, calculado sem destrancar.
+    pub sync_plano: Option<(u64, PlanoSync)>,
+}
+
+/// O que a sincronização Steam → Xbox destrancaria, contado antes de destrancar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanoSync {
+    /// Trancadas no Xbox e com par na Steam: são as que vão ser destrancadas.
+    pub destrancar: usize,
+    /// O gamerscore que elas somam.
+    pub gamerscore: u32,
+    /// Já obtidas no Xbox.
+    pub ja: usize,
+    /// Obtidas na Steam sem par no Xbox (nome que não casa, ou repetido lá).
+    pub sem_par: usize,
+}
+
+/// Conta, sem destrancar nada, o que a sincronização faria com esta lista do Xbox.
+fn planejar(list: &[Achievement], pedidas: &[(String, Option<String>)]) -> PlanoSync {
+    let por_nome = unique_achievement_names(list);
+    let mut p = PlanoSync::default();
+    let mut vistas = std::collections::HashSet::new();
+    for (nome, ingles) in pedidas {
+        match achar_no_xbox(&por_nome, nome, ingles.as_deref()) {
+            // Duas da Steam no mesmo par do Xbox contam uma vez.
+            Some(a) if !vistas.insert(a.id.clone()) => {}
+            Some(a) if a.unlocked => p.ja += 1,
+            Some(a) => {
+                p.destrancar += 1;
+                p.gamerscore += a.gamerscore;
+            }
+            None => p.sem_par += 1,
+        }
+    }
+    p
 }
 
 /* UMA CONTA XBOX SÓ. A tela inicial mostra a sessão desta thread; o jogo aberto pela loja
@@ -173,7 +208,13 @@ pub enum Command {
         title_id: u64,
         /// Os nomes exibidos das conquistas já obtidas na Steam.
         unlocked_names: Vec<String>,
+        /// O appid da Steam e o `apiname` de cada uma (na mesma ordem dos nomes): com eles
+        /// vêm os nomes em inglês, que é como o Xbox responde.
+        app_id: u32,
+        unlocked_ids: Vec<String>,
     },
+    /// Calcula o que `SyncFromSteam` destrancaria, sem destrancar (`Snapshot::sync_plano`).
+    PlanoSync { title_id: u64, unlocked_names: Vec<String>, app_id: u32, unlocked_ids: Vec<String> },
     /// Passa a dizer no perfil que a pessoa está jogando este título.
     ///
     /// A mecânica inteira — por que repete, por que 180 s, por que nunca há
@@ -195,6 +236,9 @@ pub struct SyncReport {
     /// Quantas casaram e o Xbox aceitou.
     pub unlocked: usize,
     pub confirmed: Vec<Achievement>,
+    /// Só as destrancadas AGORA (o Xbox confirmou depois do pedido). `confirmed` também
+    /// leva as que já estavam obtidas, para a ficha; a notificação é só destas.
+    pub novas: Vec<Achievement>,
     /// Quantas já estavam obtidas lá.
     pub already: usize,
     /// Nomes que não têm par no Xbox.
@@ -497,9 +541,22 @@ impl Service {
                                     load(&worker, session, &mut index).await;
                                 }
                             }
+                            Command::PlanoSync { title_id, unlocked_names, app_id, unlocked_ids } => {
+                                let Some(session) = session.as_ref() else { continue };
+                                refresh_achievements(&worker, session, &mut index, title_id).await;
+                                let ingles = nomes_em_ingles(app_id).await;
+                                let pedidas: Vec<(String, Option<String>)> = unlocked_names.iter().enumerate()
+                                    .map(|(i, n)| (n.clone(), unlocked_ids.get(i).and_then(|id| ingles.get(id)).map(|info| info.title.clone())))
+                                    .collect();
+                                let plano = index.get(&title_id).map(|l| planejar(l, &pedidas))
+                                    .unwrap_or(PlanoSync { sem_par: pedidas.len(), ..Default::default() });
+                                worker.publish(move |s| { s.sync_plano = Some((title_id, plano)); if s.status == "lendo conquistas do jogo" { s.status.clear(); } });
+                            }
                             Command::SyncFromSteam {
                                 title_id,
                                 unlocked_names,
+                                app_id,
+                                unlocked_ids,
                             } => {
                                 let Some(session) = session.as_ref() else {
                                     worker.publish(|s| {
@@ -508,12 +565,21 @@ impl Service {
                                     continue;
                                 };
                                 refresh_achievements(&worker, session, &mut index, title_id).await;
+                                /* O XBOX RESPONDE EM INGLÊS (en-US) e a Steam no idioma do
+                                 * cliente: com a Steam em português, nada casava pelo nome.
+                                 * O nome em inglês de cada uma vem da página pública da Steam. */
+                                let ingles = nomes_em_ingles(app_id).await;
+                                let pedidas: Vec<(String, Option<String>)> = unlocked_names
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, n)| (n.clone(), unlocked_ids.get(i).and_then(|id| ingles.get(id)).map(|info| info.title.clone())))
+                                    .collect();
                                 let report = sync_from_steam(
                                     &worker,
                                     session,
                                     &index,
                                     title_id,
-                                    &unlocked_names,
+                                    &pedidas,
                                 )
                                 .await;
 
@@ -521,6 +587,34 @@ impl Service {
                                  * ACONTECEU. Sem isto a ficha continuaria
                                  * mostrando trancado o que acabou de ser
                                  * destrancado, e a pessoa apertaria de novo. */
+                                /* CADA CONQUISTA DESTRANCADA AVISA, como se tivesse sido ganha
+                                 * agora: a mesma notificação do jogo, uma atrás da outra. Antes
+                                 * a sincronização só dizia "N destrancadas" na linha de estado. */
+                                if !report.novas.is_empty() {
+                                    let mut queue = worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    // Até 5 uma a uma; o resto num aviso só (40 em fila levariam minutos).
+                                    const UMA_A_UMA: usize = 5;
+                                    for a in report.novas.iter().take(UMA_A_UMA) {
+                                        queue.push_back(crate::achievement_watch::Earned {
+                                            key: format!("xbox:{title_id}:{}", a.id), title: a.name.clone(), description: a.description.clone(),
+                                            icon_url: a.icon_url.clone(), xbox_title: Some(title_id), xbox_account: session.xuid.clone(),
+                                            xbox_confirmed: true, gamerscore: a.gamerscore,
+                                        });
+                                    }
+                                    let resto = &report.novas[report.novas.len().min(UMA_A_UMA)..];
+                                    if !resto.is_empty() {
+                                        queue.push_back(crate::achievement_watch::Earned {
+                                            key: format!("xbox:{title_id}:sincronizadas"),
+                                            title: format!("Mais {} conquistas destrancadas", resto.len()),
+                                            description: resto.iter().take(3).map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+                                                + if resto.len() > 3 { "…" } else { "" },
+                                            icon_url: resto[0].icon_url.clone(), xbox_title: Some(title_id), xbox_account: session.xuid.clone(),
+                                            xbox_confirmed: true, gamerscore: resto.iter().map(|a| a.gamerscore).sum(),
+                                        });
+                                    }
+                                    drop(queue);
+                                    crate::wake::notify();
+                                }
                                 if report.unlocked > 0 {
                                     if let Some(list) = index.get_mut(&title_id) {
                                         for achievement in list.iter_mut() {
@@ -549,6 +643,10 @@ impl Service {
                                     )
                                 };
                                 worker.publish(move |s| s.status = message);
+                                if let Some(list) = index.get(&title_id) {
+                                    let plano = planejar(list, &pedidas);
+                                    worker.publish(move |s| s.sync_plano = Some((title_id, plano)));
+                                }
                             }
                             Command::PresenceStart { title_id } => {
                                 /* SEM CONTA NÃO ACONTECE NADA, e isso é uma
@@ -955,6 +1053,23 @@ fn map_achievement(a: xau_core::models::Achievement) -> Achievement {
         unlocked, unlocked_on, gamerscore, secret:a.is_secret && !unlocked, icon_url }
 }
 
+/// Os nomes em inglês das conquistas de um jogo da Steam (`apiname` → info), guardados na
+/// memória: a página da Steam é lida uma vez por jogo por sessão.
+async fn nomes_em_ingles(app_id: u32) -> std::collections::HashMap<String, crate::conquistas_extra::Info> {
+    static GUARDADOS: Mutex<Option<std::collections::HashMap<u32, std::collections::HashMap<String, crate::conquistas_extra::Info>>>> = Mutex::new(None);
+    if app_id == 0 {
+        return Default::default();
+    }
+    if let Some(m) = GUARDADOS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|g| g.get(&app_id)) {
+        return m.clone();
+    }
+    let m = tokio::task::spawn_blocking(move || crate::conquistas_extra::steam_schema_lang(app_id, "english")).await.unwrap_or_default();
+    if !m.is_empty() {
+        GUARDADOS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(Default::default).insert(app_id, m.clone());
+    }
+    m
+}
+
 /// Leva UMA conquista ganha fora do Xbox para a conta, casada pelo nome; a
 /// notificação ganha o selo só depois da confirmação do servidor.
 async fn bridge_one(
@@ -966,7 +1081,15 @@ async fn bridge_one(
     let Some(title_id) = earned.xbox_title else { return };
     if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid { return; }
     refresh_achievements(worker, session, index, title_id).await;
-    let report = sync_from_steam(worker, session, index, title_id, &[earned.title.clone()]).await;
+    /* O NOME EM INGLÊS TAMBÉM: a conquista de repack vem com o nome em português (a página
+     * da Steam em `l=brazilian`) e o Xbox responde em inglês. A chave traz appid e apiname. */
+    let mut partes = earned.key.splitn(3, ':');
+    let (origem, app, api) = (partes.next(), partes.next(), partes.next());
+    let ingles = match (origem, app.and_then(|a| a.parse::<u32>().ok()), api) {
+        (Some("repack" | "steam"), Some(app_id), Some(api)) => nomes_em_ingles(app_id).await.get(api).map(|i| i.title.clone()),
+        _ => None,
+    };
+    let report = sync_from_steam(worker, session, index, title_id, &[(earned.title.clone(), ingles)]).await;
     if let Some(confirmed) = report.confirmed.first() {
         earned.xbox_confirmed = true;
         earned.gamerscore = confirmed.gamerscore;
@@ -1351,12 +1474,12 @@ async fn sync_from_steam(
     session: &Session,
     index: &std::collections::HashMap<u64, Vec<Achievement>>,
     title_id: u64,
-    unlocked_names: &[String],
+    unlocked: &[(String, Option<String>)],
 ) -> SyncReport {
     let mut report = SyncReport::default();
 
     let Some(list) = index.get(&title_id) else {
-        report.unmatched = unlocked_names.to_vec();
+        report.unmatched = unlocked.iter().map(|(n, _)| n.clone()).collect();
         return report;
     };
 
@@ -1371,9 +1494,9 @@ async fn sync_from_steam(
         return report;
     };
 
-    let total = unlocked_names.len();
-    for (done, name) in unlocked_names.iter().enumerate() {
-        let Some(Some(target)) = by_name.get(&normalize(name)) else {
+    let total = unlocked.len();
+    for (done, (name, ingles)) in unlocked.iter().enumerate() {
+        let Some(target) = achar_no_xbox(&by_name, name, ingles.as_deref()) else {
             report.unmatched.push(name.clone());
             continue;
         };
@@ -1413,7 +1536,7 @@ async fn sync_from_steam(
                         if confirmed.is_some() { break; }
                     }
                 }
-                if let Some(achievement) = confirmed { report.unlocked += 1; report.confirmed.push(achievement); }
+                if let Some(achievement) = confirmed { report.unlocked += 1; report.novas.push(achievement.clone()); report.confirmed.push(achievement); }
                 else { report.failed.push(format!("{name}: Xbox ainda nao confirmou o desbloqueio")); }
             },
             Err(error) => {
@@ -1428,6 +1551,19 @@ async fn sync_from_steam(
     }
 
     report
+}
+
+/// A conquista do Xbox com esse nome: o da Steam (idioma do cliente) ou, se não casar, o
+/// em inglês. Nome repetido na lista do Xbox (`None` no mapa) não casa: na dúvida, nada.
+fn achar_no_xbox<'a>(
+    by_name: &std::collections::HashMap<String, Option<&'a Achievement>>,
+    nome: &str,
+    ingles: Option<&str>,
+) -> Option<&'a Achievement> {
+    match by_name.get(&normalize(nome)) {
+        Some(achado) => *achado,
+        None => ingles.and_then(|n| by_name.get(&normalize(n)).copied().flatten()),
+    }
 }
 
 fn unique_achievement_names(list: &[Achievement]) -> std::collections::HashMap<String, Option<&Achievement>> {
@@ -1484,5 +1620,47 @@ mod titulo_por_nome {
         let sem_live: serde_json::Value = serde_json::from_str(r#"{"Properties":{"XboxLiveTier":"None"},
             "AlternateIds":[{"IdType":"XboxTitleId","Value":"5"}]}"#).unwrap();
         assert_eq!(store_xbox_title(&sem_live), None);
+    }
+}
+
+#[cfg(test)]
+mod casamento_por_idioma {
+    use super::*;
+
+    #[test]
+    fn casa_pelo_nome_da_steam_ou_em_ingles() {
+        let list = vec![
+            Achievement { id: "1".into(), name: "First Victory".into(), ..Default::default() },
+            Achievement { id: "2".into(), name: "Old Friend".into(), ..Default::default() },
+            Achievement { id: "3".into(), name: "Old Friend".into(), ..Default::default() },
+        ];
+        let por_nome = unique_achievement_names(&list);
+        // Steam em português: o nome não casa, o em inglês casa.
+        assert_eq!(achar_no_xbox(&por_nome, "Primeira vitória", Some("First Victory")).map(|a| a.id.as_str()), Some("1"));
+        // Steam em inglês: casa direto.
+        assert_eq!(achar_no_xbox(&por_nome, "First Victory", None).map(|a| a.id.as_str()), Some("1"));
+        // Sem o nome em inglês, não chuta.
+        assert!(achar_no_xbox(&por_nome, "Primeira vitória", None).is_none());
+        // Nome repetido no Xbox: nunca escolhe um dos dois (destrancar não tem volta).
+        assert!(achar_no_xbox(&por_nome, "Velho amigo", Some("Old Friend")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod plano_de_sincronizar {
+    use super::*;
+
+    #[test]
+    fn conta_o_que_destranca_o_gamerscore_o_que_ja_esta_e_o_sem_par() {
+        let a = |id: &str, nome: &str, obtida: bool, g: u32| Achievement { id: id.into(), name: nome.into(), unlocked: obtida, gamerscore: g, ..Default::default() };
+        let xbox = vec![a("1", "First Victory", false, 10), a("2", "Old Friend", true, 20), a("3", "Hard Mode", false, 50), a("4", "Twin", false, 5), a("5", "Twin", false, 5)];
+        let pedidas = vec![
+            ("Primeira vitória".to_string(), Some("First Victory".to_string())), // casa pelo inglês
+            ("Hard Mode".to_string(), None),                                     // casa direto
+            ("Velho amigo".to_string(), Some("Old Friend".to_string())),         // já obtida
+            ("Gêmeas".to_string(), Some("Twin".to_string())),                    // repetida no Xbox
+            ("Só na Steam".to_string(), None),                                   // sem par
+        ];
+        assert_eq!(planejar(&xbox, &pedidas), PlanoSync { destrancar: 2, gamerscore: 60, ja: 1, sem_par: 2 });
     }
 }

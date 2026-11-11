@@ -517,11 +517,10 @@ pub enum Ajuste {
     Ajustou,
 }
 
-/// Uma janela comum (com título ou borda) que não cobre o monitor.
-fn precisa(janela: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32), com_borda: bool) -> bool {
+/// Uma janela comum (com título ou borda) que não cobre o monitor. `cobre` vem
+/// de `monitors::covers`: maximizada com a barra de título à vista não cobre.
+fn precisa(janela: (i32, i32, i32, i32), cobre: bool, com_borda: bool) -> bool {
     let (l, t, r, b) = janela;
-    let (ml, mt, mr, mb) = monitor;
-    let cobre = l <= ml && t <= mt && r >= mr && b >= mb;
     com_borda && !cobre && r - l >= 480 && b - t >= 270
 }
 
@@ -549,8 +548,8 @@ pub unsafe fn ajustar(hwnd: windows::Win32::Foundation::HWND) -> Ajuste {
     }
     let m = info.rcMonitor;
     let com_borda = estilo & WS_CAPTION.0 == WS_CAPTION.0 || estilo & WS_THICKFRAME.0 != 0;
-    if !precisa((r.left, r.top, r.right, r.bottom), (m.left, m.top, m.right, m.bottom), com_borda) {
-        let cobre = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+    let cobre = crate::monitors::covers(r, crate::monitors::client_on_screen(hwnd), m);
+    if !precisa((r.left, r.top, r.right, r.bottom), cobre, com_borda) {
         return if cobre { Ajuste::Cheia } else { Ajuste::Ignorada };
     }
     // Maximizada, o Windows a prende na área de trabalho: restaura e volta no próximo passo.
@@ -649,12 +648,20 @@ mod tests {
 
     #[test]
     fn so_janela_com_borda_que_nao_cobre_a_tela_e_ajustada() {
-        let tela = (0, 0, 2560, 1440);
-        assert!(precisa((100, 100, 1380, 820), tela, true));
-        assert!(!precisa((0, 0, 2560, 1440), tela, true), "já cobre");
-        assert!(!precisa((-8, -31, 2568, 1448), tela, true), "maior que a tela também cobre");
-        assert!(!precisa((800, 500, 1760, 940), tela, false), "abertura sem borda fica");
-        assert!(!precisa((0, 0, 400, 200), tela, true), "diálogo pequeno fica");
+        use windows::Win32::Foundation::RECT;
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let tela = r(0, 0, 2560, 1440);
+        let cobre = |j: (i32, i32, i32, i32), cliente: RECT| crate::monitors::covers(r(j.0, j.1, j.2, j.3), Some(cliente), tela);
+        assert!(precisa((100, 100, 1380, 820), false, true));
+        let cheia = (0, 0, 2560, 1440);
+        assert!(!precisa(cheia, cobre(cheia, tela), true), "já cobre");
+        let para_fora = (-8, -31, 2568, 1448);
+        assert!(!precisa(para_fora, cobre(para_fora, tela), true), "borda para fora, cliente na tela inteira: cobre");
+        // Maximizada num monitor sem barra de tarefas: a barra de título está à vista.
+        let maximizada = (-8, -8, 2568, 1448);
+        assert!(precisa(maximizada, cobre(maximizada, r(0, 23, 2560, 1440)), true), "maximizada com título não é tela cheia");
+        assert!(!precisa((800, 500, 1760, 940), false, false), "abertura sem borda fica");
+        assert!(!precisa((0, 0, 400, 200), false, true), "diálogo pequeno fica");
     }
 
     #[test]

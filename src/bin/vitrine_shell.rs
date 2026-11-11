@@ -620,6 +620,22 @@ unsafe fn run() -> windows::core::Result<()> {
         // O rastro diz, sem adivinhar, se o navegador chegou a chamar a Vitrine.
         record(&root(), if fontes.is_empty() { "link-recusado" } else { "link-recebido" }, std::process::id(), None);
         args.clear();
+        /* A TUNGSTEN JÁ ABERTA RECEBE DAQUI MESMO. Este processo foi aberto pelo
+         * navegador, que está na frente: é ele quem tem o direito de passar a frente
+         * adiante. Pela tarefa de admin esse direito e o "veio de link" se perdiam, e
+         * o link ficava na pasta até a próxima abertura. (Ela também vigia a pasta.) */
+        if !fontes.is_empty() {
+            if let Ok(janela) = FindWindowW(windows::core::w!("vitrine"), None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(janela, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                    let _ = PostMessageW(janela, deep_link::WM_LINK, WPARAM(0), LPARAM(0));
+                    record(&root(), "link-entregue", std::process::id(), None);
+                    return Ok(());
+                }
+            }
+        }
     }
     /* SEMPRE COMO ADMINISTRADOR, SEM AVISO. Aberta sem elevação (atalho, login
      * no modo console), a Vitrine pede ao Agendador a cópia elevada e sai. A cópia

@@ -78,6 +78,11 @@ pub(super) fn invalidate_social_session(tokens:&TokenManager){
     }
 }
 
+/// O mesmo, escolhendo a conta (jogador ou licença). Usado pela sondagem de compras.
+pub(super) async fn xbox_session_for_role(tokens: &TokenManager, audience: &str, license: bool) -> Result<(reqwest::Client, String, String, Option<String>), &'static str> {
+    xbox_session_role(tokens, audience, license).await
+}
+
 pub(super) async fn xbox_session_for(tokens: &TokenManager, audience: &str) -> Result<(reqwest::Client, String, String, Option<String>), &'static str> {
     xbox_session_role(tokens, audience, false).await
 }

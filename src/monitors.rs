@@ -185,6 +185,31 @@ pub unsafe fn rect_of(monitor: HMONITOR) -> Option<RECT> {
     GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)
 }
 
+/// A janela cobre o monitor inteiro (tela cheia exclusiva ou sem bordas)?
+///
+/// A ÁREA CLIENTE TAMBÉM TEM DE COBRIR. Uma janela MAXIMIZADA COM BORDA num
+/// monitor sem barra de tarefas passa do monitor nos quatro lados (a borda
+/// fica para fora), e só pelo retângulo da janela ela parecia tela cheia: o
+/// jogo ficava com a barra de título, o launcher maximizado era tratado como
+/// jogo e a janela comum não era trazida nem apresentada. A barra de título
+/// está DENTRO do monitor, então a área cliente não o cobre. Um jogo que põe a
+/// borda para fora de propósito (cliente = monitor) continua contando.
+pub fn covers(window: RECT, client: Option<RECT>, monitor: RECT) -> bool {
+    let over = |r: RECT| r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom;
+    over(window) && client.is_none_or(over)
+}
+
+/// A área cliente em coordenadas de tela. `None` se o Windows não informa.
+pub unsafe fn client_on_screen(hwnd: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    GetClientRect(hwnd, &mut client).ok()?;
+    let mut origin = POINT::default();
+    if !ClientToScreen(hwnd, &mut origin).as_bool() {
+        return None;
+    }
+    Some(RECT { left: origin.x, top: origin.y, right: origin.x + client.right, bottom: origin.y + client.bottom })
+}
+
 /// Torna `target` a tela principal do Windows, mantendo o arranjo: todas as
 /// telas andam pelo mesmo deslocamento, e a escolhida cai em (0, 0) — que é o
 /// que define a principal. É o "Tornar esta minha tela principal" das
@@ -285,7 +310,7 @@ pub unsafe fn move_into(hwnd: HWND, to: HMONITOR) -> bool {
      * monitor 0). Jogos em tela cheia abrem na tela principal do Windows —
      * por isso "Jogos sempre nesta tela" mantém a tela do console como a
      * principal. Só janelas comuns são trazidas. */
-    if window.left <= from_rect.left && window.top <= from_rect.top && window.right >= from_rect.right && window.bottom >= from_rect.bottom {
+    if covers(window, client_on_screen(hwnd), from_rect) {
         return false;
     }
     let zoomed = IsZoomed(hwnd).as_bool();
@@ -363,6 +388,22 @@ mod tests {
         assert_eq!(moved_rect(r(-1600, 180, -320, 900), tv, monitor), r(640, 360, 1920, 1080));
         // Maior que a tela nova: cortada a ela.
         assert_eq!(moved_rect(r(0, 0, 3840, 2160), r(0, 0, 3840, 2160), r(3840, 0, 5760, 1080)), r(3840, 0, 5760, 1080));
+    }
+
+    #[test]
+    fn maximizada_com_borda_nao_e_tela_cheia() {
+        let tela = r(0, 0, 3840, 2160);
+        // Tela cheia sem bordas e exclusiva: janela e cliente são o monitor.
+        assert!(covers(tela, Some(tela), tela));
+        // Borda posta para fora de propósito: o cliente é o monitor.
+        assert!(covers(r(-8, -31, 3848, 2168), Some(tela), tela));
+        // Maximizada num monitor sem barra de tarefas: a janela passa dos quatro
+        // lados, mas a barra de título está dentro da tela.
+        assert!(!covers(r(-11, -11, 3851, 2171), Some(r(0, 34, 3840, 2160)), tela));
+        // Com barra de tarefas nem a janela cobre.
+        assert!(!covers(r(-11, -11, 3851, 2099), Some(r(0, 34, 3840, 2088)), tela));
+        // Sem a área cliente, vale a janela (o que valia antes).
+        assert!(covers(tela, None, tela));
     }
 
     #[test]

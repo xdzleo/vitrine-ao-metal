@@ -895,6 +895,17 @@ pub struct UiState {
     pub recomp_aviso: bool,
     pub recomp_caminho: String,
     pub recomp_pedido: Option<crate::recomp_screen::Pedido>,
+    /// O filtro da aba ("" é tudo; "Instalados"; ou o nome de uma plataforma) e a busca.
+    pub recomp_filtro: String,
+    pub recomp_busca: String,
+    /// As cópias que as fontes do Catálogo têm para o port em foco, a escolhida na folha
+    /// de baixar, a folha aberta, e os ports com o jogo a caminho pela fila de downloads.
+    pub recomp_ofertas: Vec<CatalogueOption>,
+    pub recomp_oferta: usize,
+    pub recomp_baixar: bool,
+    pub recomp_esperando: std::collections::HashSet<String>,
+    /// A fatia de cada capa da aba que já está na placa, pelo endereço dela.
+    pub recomp_fatias: std::collections::HashMap<String, i32>,
     /// A party do Xbox (`party_xbox`), desenhada por `party_screen`.
     pub party: crate::party_xbox::Estado,
     /// O painel do perfil (ver `perfil_screen`).
@@ -934,6 +945,10 @@ pub struct UiState {
     pub achievements_app: u32,
     /// Os nomes das conquistas ja obtidas na Steam, para a sincronizacao.
     pub steam_unlocked: Vec<String>,
+    /// O que a sincronização com o Xbox destrancaria (calculado pelo serviço do Xbox).
+    pub sync_plano: Option<crate::xbox::PlanoSync>,
+    /// O `apiname` de cada uma, na mesma ordem (para o nome em inglês).
+    pub steam_unlocked_ids: Vec<String>,
     /// A pessoa pediu para entrar na conta do Xbox pelo cabecalho.
     pub wants_connect: bool,
     /// A pontuacao total da conta do Xbox. Vazia sem conta ligada.
@@ -1112,6 +1127,8 @@ impl Default for UiState {
             detail_action: 0,
             social: Default::default(),
             recomp: Default::default(), recomp_sel: 0, recomp_aviso: false, recomp_caminho: String::new(), recomp_pedido: None,
+            recomp_filtro: String::new(), recomp_busca: String::new(), recomp_fatias: Default::default(),
+            recomp_ofertas: Vec::new(), recomp_oferta: 0, recomp_baixar: false, recomp_esperando: Default::default(),
             party: Default::default(),
             perfil: Default::default(),
             loja_pausados: Default::default(),
@@ -1127,6 +1144,8 @@ impl Default for UiState {
             notificacao: Default::default(),
             achievements_app: 0,
             steam_unlocked: Vec::new(),
+            sync_plano: None,
+            steam_unlocked_ids: Vec::new(),
             wants_connect: false,
             gamerscore: String::new(),
             avatar: -1,
@@ -1942,8 +1961,15 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
             }
         }
         AjusteLinha::SyncXbox => (
-            "Sincronizar conquistas com o Xbox".into(),
-            format!("Destranca no Xbox as {} que a Steam já tem · não dá para desfazer", ui.steam_unlocked.len()),
+            match ui.sync_plano {
+                Some(p) if p.destrancar > 0 => format!("Destrancar {} conquistas no Xbox (+{} G)", p.destrancar, p.gamerscore),
+                _ => "Sincronizar conquistas com o Xbox".into(),
+            },
+            match ui.sync_plano {
+                Some(p) if p.destrancar > 0 => format!("{} já estão no Xbox · {} sem par · não dá para desfazer", p.ja, p.sem_par),
+                Some(p) => format!("Nada a destrancar: {} já estão no Xbox · {} sem par", p.ja, p.sem_par),
+                None => format!("Contando o que destranca das {} obtidas na Steam…", ui.steam_unlocked.len()),
+            },
             ic::REFRESH,
             None,
         ),
@@ -3094,6 +3120,8 @@ pub enum Typing {
     BuscarAmigo,
     /// Onde está a cópia do jogo para um port da aba Recomp.
     RecompCaminho,
+    /// A busca da aba Recomp.
+    RecompBusca,
 }
 
 /// O estado do teclado enquanto ele está aberto.
@@ -3202,6 +3230,7 @@ pub fn keyboard(
         Typing::Chat => "Mensagem",
         Typing::BuscarAmigo => "Adicionar amigo",
         Typing::RecompCaminho => "Onde está a sua cópia do jogo",
+        Typing::RecompBusca => "Buscar ports",
     };
     // Respondendo: o título diz a quem e o começo da mensagem citada.
     let resposta = ui.social.respondendo.as_ref().filter(|_| no_chat).map(|(_, autor, citado)| {
@@ -3233,6 +3262,7 @@ pub fn keyboard(
             Typing::Chat => "Escreva e aperte Enter (ou Menu) para enviar...",
             Typing::BuscarAmigo => "Gamertag...",
             Typing::RecompCaminho => "Exemplo: D:\\ROMs\\racer.z64 ou D:\\Jogos\\RA2",
+            Typing::RecompBusca => "O nome do port, do jogo ou da plataforma...",
         }
     } else {
         text
@@ -3348,6 +3378,7 @@ pub fn typing_text(ui: &UiState, target: Typing) -> &str {
         Typing::Chat => &ui.social.rascunho,
         Typing::BuscarAmigo => &ui.social.busca_texto,
         Typing::RecompCaminho => &ui.recomp_caminho,
+        Typing::RecompBusca => &ui.recomp_busca,
     }
 }
 

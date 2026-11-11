@@ -86,6 +86,8 @@ pub struct Levantamento {
     pub destino: Option<Origem>,
     /// Por que o Xbox ficou de fora, quando ficou.
     pub aviso: String,
+    /// Só o que está neste PC (inclusive o save do Xbox já baixado): a nuvem ainda vem.
+    pub parcial: bool,
     xbox: Option<XboxTitulo>,
     destino_fonte: Option<Fonte>,
 }
@@ -495,7 +497,81 @@ struct XboxTitulo {
     nome: String,
 }
 
+/* A SESSÃO DA NUVEM GUARDADA. Abrir a nuvem (`profile me` e a lista de títulos da conta)
+ * custa ~9 s medidos, e era refeito a cada ficha aberta, mesmo para jogo que nem existe no
+ * Xbox. A conta e os títulos mudam pouco: ficam na memória e no disco (cifrados, 12 h). */
+const SESSAO_VALE: Duration = Duration::from_secs(12 * 3600);
+/// Jogo fora da lista guardada: a lista é buscada de novo se tiver mais que isso.
+const SESSAO_REVER: Duration = Duration::from_secs(30 * 60);
+/// A cópia baixada do save do Xbox mais nova que isso não é baixada de novo.
+const COPIA_FRESCA: Duration = Duration::from_secs(10 * 60);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessaoGuardada {
+    quando: u64,
+    conta: String,
+    titulos: Vec<serde_json::Value>,
+}
+
+static SESSAO: std::sync::Mutex<Option<(SystemTime, Nuvem)>> = std::sync::Mutex::new(None);
+/// Título (scid) cujo download falhou, e quando: não se tenta de novo antes de `PAUSA_FALHA`.
+static FALHOU: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+const PAUSA_FALHA: Duration = Duration::from_secs(30 * 60);
+
+fn falhou_ha_pouco(scid: &str) -> bool {
+    FALHOU.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(s, t)| s == scid && t.elapsed() < PAUSA_FALHA)
+}
+
+fn arquivo_sessao() -> PathBuf {
+    raiz_vitrine().join("xbox-titulos.dpapi")
+}
+
+fn agora_s() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A sessão sem ir à rede: a da memória ou a do disco.
+fn sessao_guardada() -> Option<(SystemTime, Nuvem)> {
+    if let Some(s) = SESSAO.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if s.0.elapsed().unwrap_or_default() < SESSAO_VALE {
+            return Some(s);
+        }
+    }
+    let cli = std::env::var_os("VITRINE_XODUS_CLI").map(PathBuf::from).or_else(crate::xbox_loja::ferramenta)?;
+    let g: SessaoGuardada = crate::secrets::load_large(&arquivo_sessao()).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
+    let quando = SystemTime::UNIX_EPOCH + Duration::from_secs(g.quando);
+    if g.conta.is_empty() || quando.elapsed().unwrap_or(SESSAO_VALE) >= SESSAO_VALE {
+        return None;
+    }
+    let s = (quando, Nuvem { cli, conta: g.conta, titulos: g.titulos });
+    *SESSAO.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+    Some(s)
+}
+
+/// Abre a nuvem de verdade e guarda a sessão.
+fn sessao_nova() -> Option<Nuvem> {
+    let n = Nuvem::abrir()?;
+    let g = SessaoGuardada { quando: agora_s(), conta: n.conta.clone(), titulos: n.titulos.clone() };
+    if let Ok(json) = serde_json::to_vec(&g) {
+        let _ = crate::secrets::save_large(&arquivo_sessao(), &json);
+    }
+    *SESSAO.lock().unwrap_or_else(|e| e.into_inner()) = Some((SystemTime::now(), n.clone()));
+    Some(n)
+}
+
+/// A guardada, senão uma nova.
+fn sessao() -> Option<Nuvem> {
+    sessao_guardada().map(|s| s.1).or_else(sessao_nova)
+}
+
+/// A conta mudou ou a sessão parou de valer: a próxima vez abre de novo.
+fn esquecer_sessao() {
+    *SESSAO.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let _ = std::fs::remove_file(arquivo_sessao());
+}
+
 /// Fala com o `xodus-cli native-social cloud-save`.
+#[derive(Clone)]
 struct Nuvem {
     cli: PathBuf,
     conta: String,
@@ -829,8 +905,23 @@ fn nova_fonte(origem: Origem, raizes: Vec<PathBuf>, detalhe: &str) -> Fonte {
 }
 
 /// Lê todas as origens de save do jogo. Faz rede (manifesto, nuvem do Xbox): fora do quadro.
+/// Até onde o levantamento vai para achar o save do Xbox.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModoXbox {
+    /// Sem rede: só a sessão guardada e o save do Xbox já baixado. É o que a ficha mostra na hora.
+    Local,
+    /// A sessão guardada e a cópia baixada se for recente; senão baixa (para a pasta dos saves).
+    Rede,
+    /// Sempre baixa a versão da nuvem (depois de jogar, a nuvem acabou de mudar).
+    Fresco,
+}
+
 pub fn levantar(jogo_ficha: &Jogo) -> Levantamento {
-    let mut lev = Levantamento { jogo: jogo_ficha.clone(), ..Default::default() };
+    levantar_com(jogo_ficha, ModoXbox::Rede)
+}
+
+pub fn levantar_com(jogo_ficha: &Jogo, modo: ModoXbox) -> Levantamento {
+    let mut lev = Levantamento { jogo: jogo_ficha.clone(), parcial: modo == ModoXbox::Local, ..Default::default() };
     // O jogo como os saves o veem: a pasta de cima (o `<base>` do Ludusavi) e, num jogo baixado,
     // o appid tirado dos arquivos do crack. A ficha continua com o original (é a chave dela).
     let jogo = &com_pasta_e_appid(jogo_ficha);
@@ -894,12 +985,58 @@ pub fn levantar(jogo_ficha: &Jogo) -> Levantamento {
 
     // Xbox: a nuvem, se o jogo tem par e o formato casa com o do PC.
     let mut xbox_fonte = None;
-    let nuvem_aberta = Nuvem::abrir();
-    if let Some(nuvem) = nuvem_aberta {
-        if let Some(t) = nuvem.titulo(jogo) {
-            let dir = std::env::temp_dir().join("vitrine-saves").join(format!("{}-levantar", t.scid));
-            let _ = std::fs::remove_dir_all(&dir);
-            match nuvem.baixar(&t, &dir) {
+    let mut nuvem_aberta = match modo {
+        ModoXbox::Local => sessao_guardada(),
+        _ => sessao_guardada().or_else(|| sessao_nova().map(|n| (SystemTime::now(), n))),
+    };
+    // Jogo fora da lista guardada (comprado depois?): a lista é revista, sem exagero.
+    if modo != ModoXbox::Local {
+        if let Some((quando, n)) = &nuvem_aberta {
+            if n.titulo(jogo).is_none() && quando.elapsed().unwrap_or_default() >= SESSAO_REVER {
+                if let Some(nova) = sessao_nova() { nuvem_aberta = Some((SystemTime::now(), nova)); }
+            }
+        }
+    }
+    let nuvem = nuvem_aberta.as_ref().map(|(_, n)| n);
+    // Sem sessão guardada, na hora: a pasta já baixada com o nome do jogo (sem rede não dá
+    // para saber o título, mas a cópia do "baixar todos" tem o nome dele).
+    let titulo = nuvem.and_then(|n| n.titulo(jogo)).or_else(|| {
+        (modo == ModoXbox::Local).then(|| pasta_baixada_pelo_nome(jogo)).flatten()
+            .map(|nome| XboxTitulo { scid: String::new(), pfn: String::new(), nome })
+    });
+    {
+        if let Some(t) = titulo {
+            /* O SAVE DO XBOX JÁ BAIXADO VALE: é a mesma pasta do "baixar todos". Baixar de
+             * novo só fora do modo local, e só se a cópia não for recente; o novo vai para a
+             * mesma pasta, e a próxima ficha já abre com ele. */
+            let dir = pasta_todos().join(nome_de_pasta(&t.nome));
+            let idade = std::fs::metadata(dir.join("index.json")).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
+            let baixar = match modo {
+                ModoXbox::Local => false,
+                // A nuvem deste jogo estourou o tempo há pouco: vale a cópia, sem esperar de novo.
+                ModoXbox::Rede => idade.is_none_or(|i| i >= COPIA_FRESCA) && !(idade.is_some() && falhou_ha_pouco(&t.scid)),
+                ModoXbox::Fresco => true,
+            };
+            let copia = || std::fs::read(dir.join("index.json")).map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string()))
+                .map(|i| (i, dir.clone()));
+            let resposta = if baixar {
+                match nuvem.ok_or_else(|| "sem a sessão do Xbox".to_string()).and_then(|n| baixar_na_copia(n, &t, &dir)) {
+                    // A nuvem falhou, mas há a cópia baixada antes: ela continua valendo.
+                    Err(e) if idade.is_some() => {
+                        FALHOU.lock().unwrap_or_else(|e| e.into_inner()).push((t.scid.clone(), std::time::Instant::now()));
+                        lev.aviso = format!("não deu para atualizar o save do Xbox agora ({}); vale o baixado antes", e.split(" | ").last().unwrap_or(&e));
+                        copia()
+                    }
+                    r => r,
+                }
+            } else if idade.is_some() {
+                copia()
+            } else {
+                Err(String::new())
+            };
+            let dir = resposta.as_ref().map(|(_, d)| d.clone()).unwrap_or(dir);
+            match resposta.map(|(i, _)| i) {
                 Ok(index) => {
                     let bl = blobs(&index, &dir);
                     let pc_todos: Vec<PathBuf> = [&pc, &steam].iter().flat_map(|f| f.pc_arquivos.clone())
@@ -923,9 +1060,16 @@ pub fn levantar(jogo_ficha: &Jogo) -> Levantamento {
                     } else {
                         lev.aviso = "o save do Xbox deste jogo tem outro formato e não serve no PC".into();
                     }
-                    lev.xbox = Some(t);
+                    // Achado só pelo nome (sem o título): aplicar refaz com a sessão.
+                    if !t.scid.is_empty() { lev.xbox = Some(t); }
                 }
-                Err(e) => lev.aviso = format!("nuvem do Xbox: {e}"),
+                // Modo local sem cópia baixada: a nuvem vem na segunda passada.
+                Err(e) if e.is_empty() => {}
+                Err(e) => {
+                    // Só um erro de conta derruba a sessão guardada; falha de rede, não.
+                    if e.to_lowercase().contains("account") || e.contains("401") || e.contains("403") { esquecer_sessao(); }
+                    lev.aviso = format!("nuvem do Xbox: {e}");
+                }
             }
         }
     }
@@ -944,6 +1088,38 @@ pub fn levantar(jogo_ficha: &Jogo) -> Levantamento {
     fontes.sort_by(|a, b| b.quando.cmp(&a.quando));
     lev.fontes = fontes;
     lev
+}
+
+/// Baixa o save do título para a pasta dos saves baixados, trocando a cópia anterior só
+/// quando o download deu certo (uma falha no meio não apaga a cópia que havia).
+/// A pasta do save do Xbox já baixado (`pasta_todos`) com o nome deste jogo.
+fn pasta_baixada_pelo_nome(jogo: &Jogo) -> Option<String> {
+    let alvos: Vec<String> = [jogo.nome.clone(), crate::steam::strip_repack_noise(&jogo.nome)]
+        .iter().map(|n| normalizar(n)).filter(|n| !n.is_empty()).collect();
+    std::fs::read_dir(pasta_todos()).ok()?.flatten()
+        .filter(|e| e.path().join("index.json").is_file())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .find(|n| alvos.contains(&normalizar(n)))
+}
+
+/// Devolve o índice e a pasta onde o save ficou.
+fn baixar_na_copia(nuvem: &Nuvem, t: &XboxTitulo, dir: &Path) -> Result<(serde_json::Value, PathBuf), String> {
+    let novo = dir.with_extension("baixando");
+    let _ = std::fs::remove_dir_all(&novo);
+    let index = match nuvem.baixar(t, &novo) {
+        Ok(i) => i,
+        Err(e) => {
+            // Uma falha no meio não deixa pasta pela metade ao lado das baixadas.
+            let _ = std::fs::remove_dir_all(&novo);
+            return Err(e);
+        }
+    };
+    let _ = std::fs::remove_dir_all(dir);
+    if std::fs::rename(&novo, dir).is_err() {
+        // A pasta antiga ficou presa (aberta em outro programa): vale a nova onde está.
+        return Ok((index, novo));
+    }
+    Ok((index, dir.to_path_buf()))
 }
 
 // ---------------------------------------------------------------- aplicar e sincronizar
@@ -1051,7 +1227,7 @@ pub fn aplicar(lev: &Levantamento, escolha: usize) -> Result<String, String> {
         origem: destino, rotulo: String::new(), quando: None, arquivos: 0,
         raizes: Vec::new(), pc_arquivos: Vec::new(), pasta_nova: None,
     });
-    let nuvem = if destino == Origem::Xbox { Nuvem::abrir() } else { None };
+    let nuvem = if destino == Origem::Xbox { sessao() } else { None };
     transferir(lev, de, &para, nuvem.as_ref())
 }
 
@@ -1059,10 +1235,10 @@ pub fn aplicar(lev: &Levantamento, escolha: usize) -> Result<String, String> {
 pub fn sincronizar(jogo: &Jogo) -> Result<String, String> {
     // A versão da loja manda o save para a nuvem ao fechar: dá tempo a ela.
     if jogo.alvo.starts_with(crate::xbox_loja::JOGAR) { std::thread::sleep(Duration::from_secs(8)); }
-    let lev = levantar(jogo);
+    let lev = levantar_com(jogo, ModoXbox::Fresco);
     let destino = lev.destino.ok_or("sem destino")?;
     let de = lev.fontes.iter().find(|f| f.origem == destino).cloned().ok_or("o jogo não deixou save")?;
-    let nuvem = Nuvem::abrir();
+    let nuvem = sessao();
     let mut feitos = Vec::new();
     for para in lev.fontes.iter().filter(|f| f.origem != destino) {
         match transferir(&lev, &de, para, nuvem.as_ref()) {
@@ -1113,7 +1289,7 @@ fn nome_de_pasta(nome: &str) -> String {
 pub fn baixar_todos(avisar: &(dyn Fn(Lote) + Sync)) -> Lote {
     let pasta = pasta_todos();
     let mut lote = Lote { pasta: pasta.clone(), ..Default::default() };
-    let Some(nuvem) = Nuvem::abrir() else {
+    let Some(nuvem) = sessao_nova() else {
         lote.erro = "sem acesso à nuvem do Xbox: conecte a conta".into();
         lote.terminou = true;
         return lote;
@@ -1188,8 +1364,9 @@ pub fn baixar_todos(avisar: &(dyn Fn(Lote) + Sync)) -> Lote {
 pub enum Comando {
     /// Lê as origens do jogo (ao abrir a ficha).
     Levantar(Jogo),
-    /// Aplica a escolha e responde `Evento::Pronto` (a sessão abre o jogo depois).
-    Aplicar { jogo: Jogo, escolha: usize },
+    /// Aplica a escolha e responde `Evento::Pronto` (a sessão abre o jogo depois). `origem`
+    /// é a da linha escolhida: a lista pode ter mudado de ordem com a resposta da nuvem.
+    Aplicar { jogo: Jogo, escolha: usize, origem: Option<Origem> },
     /// O jogo fechou: sincroniza as outras origens.
     Sincronizar(Jogo),
     /// Baixa o save da nuvem de todos os jogos da conta (num fio à parte).
@@ -1241,12 +1418,19 @@ impl Servico {
                 }
                 let evento = match c {
                     Comando::Levantar(jogo) => {
-                        let lev = levantar(&jogo);
+                        // Na hora: o que está neste PC, inclusive o save do Xbox já baixado.
+                        let rapido = levantar_com(&jogo, ModoXbox::Local);
+                        ultimo = Some(rapido.clone());
+                        if saida.send(Evento::Levantado(rapido)).is_err() { break; }
+                        crate::wake::notify();
+                        // Depois a nuvem, por trás.
+                        let lev = levantar_com(&jogo, ModoXbox::Rede);
                         ultimo = Some(lev.clone());
                         Evento::Levantado(lev)
                     }
-                    Comando::Aplicar { jogo, escolha } => {
-                        let lev = match ultimo.take().filter(|l| l.jogo == jogo) { Some(l) => l, None => levantar(&jogo) };
+                    Comando::Aplicar { jogo, escolha, origem } => {
+                        let lev = match ultimo.take().filter(|l| l.jogo == jogo && !l.parcial) { Some(l) => l, None => levantar(&jogo) };
+                        let escolha = origem.and_then(|o| lev.fontes.iter().position(|f| f.origem == o)).unwrap_or(escolha);
                         let mensagem = aplicar(&lev, escolha);
                         Evento::Pronto { alvo: jogo.alvo, mensagem }
                     }
@@ -1429,9 +1613,14 @@ mod tests {
         let nome = std::env::var("VITRINE_JOGO").expect("VITRINE_JOGO");
         let steam_id = std::env::var("VITRINE_STEAM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let alvo = std::env::var("VITRINE_ALVO").unwrap_or_else(|_| format!("steam://rungameid/{steam_id}"));
-        let t = std::time::Instant::now();
-        let lev = levantar(&Jogo { nome, steam_id, alvo, ..Default::default() });
-        println!("{:.1} s · destino {:?} · aviso {:?}", t.elapsed().as_secs_f32(), lev.destino, lev.aviso);
+        // As três situações: na hora (só este PC), a nuvem pela primeira vez, a nuvem de novo.
+        let jogo = Jogo { nome, steam_id, alvo, ..Default::default() };
+        for (rotulo, modo) in [("local", ModoXbox::Local), ("rede 1", ModoXbox::Rede), ("rede 2", ModoXbox::Rede)] {
+            let t = std::time::Instant::now();
+            let l = levantar_com(&jogo, modo);
+            println!("{rotulo}: {:.2} s · {} origens {:?} · aviso {:?}", t.elapsed().as_secs_f32(), l.fontes.len(), l.fontes.iter().map(|f| f.rotulo.clone()).collect::<Vec<_>>(), l.aviso);
+        }
+        let lev = levantar_com(&jogo, ModoXbox::Local);
         for f in &lev.fontes { println!("  {} · {} arquivos · {:?}", f.rotulo, f.arquivos, f.raizes); }
     }
 

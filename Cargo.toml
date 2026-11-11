@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.15.0"
+version = "1.16.0"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -108,6 +108,8 @@ features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  # A borda visivel de uma janela de fora (sem a borda invisivel de redimensionar).
+  "Win32_Graphics_Dwm",
   "Win32_Devices_Display",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",

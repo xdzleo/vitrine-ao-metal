@@ -257,8 +257,7 @@ unsafe fn presentable_popup(window: HWND, game: Option<&bridge_model::Target>, i
         return None;
     }
     let screen = monitors::rect_of(monitors::of_window(window))?;
-    let covers = rect.left <= screen.left && rect.top <= screen.top && rect.right >= screen.right && rect.bottom >= screen.bottom;
-    (!covers).then_some(target)
+    (!monitors::covers(rect, monitors::client_on_screen(window), screen)).then_some(target)
 }
 
 /// Os controles mandados para outra tela deixam de comandar a Vitrine. Chamado ao abrir,
@@ -1556,7 +1555,7 @@ unsafe fn run() -> windows::core::Result<()> {
             "--simular-debrid" => simulate_debrid = true,
             "--preview-game" => { preview_game = args.next().and_then(|v|v.parse().ok()); open_detail = true; }
             "--tab" => open_tab = args.next(),
-            "--recomp-sel" => { args.next(); },
+            "--recomp-sel" | "--recomp-busca" | "--recomp-filtro" | "--social-rolando" => { args.next(); },
             "--busca" => open_query = args.next(),
             "--teclado" => open_keyboard = true,
             "--foco-cabecalho" => header_focus = args.next().and_then(|v| v.parse().ok()),
@@ -1888,6 +1887,8 @@ unsafe fn run() -> windows::core::Result<()> {
         None,
     )?;
     boot_mark("janela");
+    // O supervisor aberto pelo navegador roda sem admin; sem isto o Windows barra o aviso dele.
+    let _ = ChangeWindowMessageFilterEx(hwnd, deep_link::WM_LINK, MSGFLT_ALLOW, None);
 
     /* ---------------- fontes, em paralelo com o driver ----------------
      *
@@ -2639,6 +2640,9 @@ unsafe fn run() -> windows::core::Result<()> {
     // Quem precisa de capa agora, e o que da tela define isso.
     let mut capas_perto: Vec<u32> = Vec::new();
     let mut capas_tela = (usize::MAX, 0u32, 0usize, 0usize);
+    /* AS CAPAS DA ABA RECOMP: os endereços já pedidos ao cache (vazio: pedir de novo). */
+    let mut recomp_capas_tela: Vec<String> = Vec::new();
+    let mut recomp_capas_baixando: std::collections::HashSet<String> = Default::default();
     /* O mesmo para as capas: a primeira volta do laco tem que casar a arte ja
      * residente com os cartoes, porque ela chegou antes de o laco existir. */
     let mut covers_dirty = true;
@@ -2659,6 +2663,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.animations_always = preferences.animations_always;
     ui.abertura = preferences.abertura;
     ui.notificacao = toast_estilos::Estilo::de_chave(&preferences.notificacao);
+    let social_rolando: Option<usize> = std::env::args().skip_while(|a| a != "--social-rolando").nth(1).and_then(|v| v.parse().ok());
     let bancada = shot.is_some() || background_test || console_test || frame_limit.is_some();
     ui.motion.reduced = match std::env::var("VITRINE_MOTION").as_deref() {
         Ok("1") => false,
@@ -2860,6 +2865,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut downloads_version = 0u64;
     downloads.send(download::Command::Carregar);
     let mut cli_inbox = download_cli::Inbox::open(catalogue.root()).ok();
+    // A pasta dos links do site: avisa sozinha quando um chega (ver `deep_link::Vigia`).
+    let vigia_links = if sample_library || shot.is_some() { None } else { deep_link::Vigia::abrir(&raiz_vitrine) };
     /* A VARIÁVEL DE BORDA, e não uma linha incondicional: mandar
      * `Olhando(tela == Downloads)` a cada passagem seriam centenas de comandos
      * por segundo num canal ilimitado acordando a thread — a regressão de
@@ -3160,6 +3167,19 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.social.banner = Some(("Família · Mãe".into(), "Domingo tem almoço aqui, vem?".into(), Instant::now() - std::time::Duration::from_millis(800)));
         }
     }
+    /* CAPTURAS DO CONTROLE DA TELA DE AMIGOS (só com --shot, junto de um exemplo):
+     * `--social-lista` deixa o foco na lista, `--social-trilha` na trilha das
+     * abas e `--social-menu` abre o menu de ações do que estiver em foco. */
+    if shot.is_some() && ui.screen == layout::Screen::Social {
+        if std::env::args().any(|a| a == "--social-lista" || a == "--social-trilha") {
+            ui.social.no_chat = false;
+            ui.social.selecionando = false;
+            ui.social.na_trilha = std::env::args().any(|a| a == "--social-trilha");
+        }
+        if std::env::args().any(|a| a == "--social-menu") {
+            ui.social.menu = social_menu(&ui);
+        }
+    }
     // A vídeo-chamada do Discord (com --discord-exemplo): dois vídeos e a câmera daqui no canto.
     if shot.is_some() && std::env::args().any(|a| a == "--discord-video-exemplo") {
         ui.social.chamada = whatsapp::Chamada {
@@ -3287,6 +3307,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // O ultimo retrato da conta, guardado para reapontar as capas quando uma
     // fatia nova sobe sem que a biblioteca tenha mudado.
     let mut xbox_games: Option<Vec<xbox::Entry>> = None;
+    // O título do Xbox do último plano de sincronização pedido (ver `xbox::PlanoSync`).
+    let mut sync_plano_de = 0u64;
     // Quantos titulos de catalogo ja entraram. Comparar o numero e o que evita
     // remontar a biblioteca em todo retrato que so mudou o texto de estado.
     let mut catalogue_titles = (usize::MAX, 0usize);
@@ -3369,6 +3391,16 @@ unsafe fn run() -> windows::core::Result<()> {
     /* A ABA RECOMP: o serviço nasce depois do primeiro quadro (nada dele pesa na
      * abertura), relê as cópias ao entrar na aba e manda o retrato quando muda. */
     let mut recomp_srv: Option<recomp::Servico> = None;
+    /* O JOGO DE UM PORT VEM DAS FONTES DO CATÁLOGO: `recomp_fontes` são os títulos delas,
+     * prontos para a busca; `recomp_ofertas_de`, o port cujas ofertas estão na tela;
+     * `recomp_esperas`, os downloads pedidos (endereço → port), que instalam o port ao
+     * chegar; `recomp_esperas_vistas`, os que a fila já mostrou nesta abertura (um que
+     * some dela sem ficar pronto foi cancelado). */
+    let mut recomp_fontes = recomp::Fontes::default();
+    let mut recomp_ofertas_de = String::new();
+    let mut recomp_esperas = recomp::esperas();
+    let mut recomp_esperas_vistas: std::collections::HashSet<String> = Default::default();
+    let mut recomp_esperas_mudou = true;
     let mut recomp_visto = 0u64;
     let mut recomp_na_aba = false;
     /* CAPTURA DA ABA RECOMP: o catalogo chega pelo servico em outra thread, e a
@@ -3391,6 +3423,10 @@ unsafe fn run() -> windows::core::Result<()> {
             let alvo = alvo.to_lowercase();
             if let Some(i) = ui.recomp.jogos.iter().position(|l| l.titulo.to_lowercase().contains(&alvo)) { ui.recomp_sel = i; }
         }
+        // `--recomp-busca <texto>` e `--recomp-filtro <plataforma>`: a captura já filtrada.
+        if let Some(b) = std::env::args().skip_while(|a| a != "--recomp-busca").nth(1) { ui.recomp_busca = b; ui.recomp_sel = 0; }
+        if let Some(p) = std::env::args().skip_while(|a| a != "--recomp-filtro").nth(1) { ui.recomp_filtro = p; ui.recomp_sel = 0; }
+        if std::env::args().any(|a| a == "--recomp-aviso") { ui.recomp_aviso = true; }
         recomp_srv = Some(srv);
         recomp_na_aba = true;
     }
@@ -3546,7 +3582,11 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if message_expiry.step(&mut ui.console.message,Instant::now()) {dirty=true;}
         guide_probe.foreground(hwnd,background_test);
-        if let Some(stage)=&launcher_stage{stage.settle_focus(hwnd);}
+        if let Some(stage)=launcher_stage.as_mut(){
+            stage.settle_focus(hwnd);
+            // A moldura segue a janela: cresceu, foi arrastada, mudou de escala.
+            if stage.track(hwnd){ui.bridge.stage=Some(stage.view.clone());dirty=true;}
+        }
         if let Some(snapshot)=system_audio.as_ref().and_then(|audio|audio.take()) {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
             if ui.audio!=snapshot {ui.audio=snapshot;if ui.screen==layout::Screen::Console{dirty=true;}}
@@ -3577,8 +3617,13 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             recomp_na_aba = na_aba;
             if let Some(r) = recomp_srv.as_ref().and_then(|s| s.poll(&mut recomp_visto)) {
+                // A lista muda de ordem (um port terminou de instalar, o catálogo chegou):
+                // o foco fica no mesmo port, não na mesma linha.
+                let em_foco = recomp_screen::em_foco(&ui).map(|l| l.chave.clone());
                 ui.recomp = r;
-                ui.recomp_sel = ui.recomp_sel.min(ui.recomp.jogos.len().saturating_sub(1));
+                ui.recomp_sel = ui.recomp_sel.min(recomp_screen::visiveis(&ui).len().saturating_sub(1));
+                if let Some(chave) = em_foco { recomp_screen::focar(&mut ui, &chave); }
+                recomp_capas_tela.clear();
                 if recomp_na_biblioteca(&mut lib, &ui.recomp) {
                     covers_dirty = true;
                     order = lib.sorted_by_title();
@@ -3595,10 +3640,25 @@ unsafe fn run() -> windows::core::Result<()> {
                     recomp_screen::Pedido::Caminho(repo, caminho) => srv.enviar(recomp::Comando::Caminho(repo, caminho)),
                     recomp_screen::Pedido::Atualizar => srv.enviar(recomp::Comando::Carregar {
                         candidatos: recomp_candidatos(&lib), raiz: pasta_download.join("Recomp"), atualizar: true }),
+                    /* BAIXAR É A FILA DE SEMPRE: o mesmo caminho do botão Baixar do
+                     * Catálogo (torrent embutido, Real-Debrid se houver conta). O port
+                     * que só pede a cópia no menu dele é instalado já; o que precisa
+                     * dela antes espera o download chegar (ver os `prontos` da fila). */
+                    recomp_screen::Pedido::Baixar { chave, titulo, uri, instalar } => {
+                        downloads.send(download::Command::Enfileirar { titulo: titulo.clone(), uri: uri.clone() });
+                        if instalar {
+                            srv.enviar(recomp::Comando::Construir(chave));
+                        } else {
+                            recomp_esperas.insert(uri, chave);
+                            recomp::gravar_esperas(&recomp_esperas);
+                            recomp_esperas_mudou = true;
+                        }
+                        ui.status = format!("{titulo} entrou na fila de downloads");
+                    }
                     /* JOGAR É O MESMO CAMINHO DE QUALQUER JOGO: a sessão tira a Vitrine
                      * da frente, acompanha o processo e conta o tempo de jogo. */
                     recomp_screen::Pedido::Jogar(repo) => {
-                        if let Some((nome, alvo)) = ui.recomp.jogos.iter().find(|l| l.repo == repo)
+                        if let Some((nome, alvo)) = ui.recomp.jogos.iter().find(|l| l.chave == repo)
                             .and_then(|l| l.jogar.first().map(|j| (l.titulo.clone(), j.1.clone())))
                         {
                             let game = game_session::Game { name: nome, target: alvo, ..Default::default() };
@@ -3610,6 +3670,28 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
                 dirty = true;
+            }
+            if recomp_esperas_mudou {
+                recomp_esperas_mudou = false;
+                ui.recomp_esperando = recomp_esperas.values().cloned().collect();
+                dirty = true;
+            }
+            /* AS OFERTAS SÃO SÓ AS DA LINHA EM FOCO, e só quando ela não tem a cópia:
+             * procurar para os mil e tantos ports a cada catálogo seria trabalho jogado
+             * fora, e a pessoa só baixa o jogo do port que está olhando. */
+            if na_aba {
+                let quer = recomp_screen::em_foco(&ui)
+                    .filter(|l| l.copia.is_empty() && !l.instalado() && !l.sem_windows && !l.sem_manifesto)
+                    .map(|l| (l.chave.clone(), if l.jogo.is_empty() { l.titulo.clone() } else { l.jogo.clone() }, l.plataforma.clone()));
+                let chave = quer.as_ref().map(|q| q.0.clone()).unwrap_or_default();
+                if chave != recomp_ofertas_de {
+                    ui.recomp_ofertas = quer.map(|(_, jogo, plataforma)| recomp_fontes.ofertas(&jogo, &plataforma, &catalogo)).unwrap_or_default();
+                    ui.recomp_oferta = 0;
+                    recomp_ofertas_de = chave;
+                    // Para a captura de tela (`--shot`): a folha de baixar já aberta.
+                    if shot.is_some() && !ui.recomp_ofertas.is_empty() && std::env::args().any(|a| a == "--recomp-baixar") { ui.recomp_baixar = true; }
+                    dirty = true;
+                }
             }
         }
         if ((ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Performance&&VISIVEL.with(std::cell::Cell::get))||(easy.enabled&&active_game.is_some()))&&metric_at.elapsed()>=std::time::Duration::from_secs(1){
@@ -4267,7 +4349,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         Some(jogo) => {
                             ui.status = format!("enviando o save de {} para a nuvem do Xbox…", game.name);
                             save_pendente = Some(game);
-                            saves.send(saves::Comando::Aplicar { jogo, escolha: ui.save_escolha });
+                            saves.send(saves::Comando::Aplicar { jogo, escolha: ui.save_escolha, origem: save_lev.as_ref().and_then(|l| l.fontes.get(ui.save_escolha)).map(|f| f.origem) });
                         }
                         None => sessions.send(game_session::Command::Launch(game)),
                     }
@@ -4409,6 +4491,8 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.social.banner.is_some() { wait.after(std::time::Duration::from_millis(16)); }
             else if ui.social.chamada.fase != whatsapp::Fase::Nenhuma { wait.after(std::time::Duration::from_millis(250)); }
             if resume_request.is_some(){wait.after(std::time::Duration::from_millis(8));}
+            // Com uma janela de fora enquadrada, o laço acorda para a moldura segui-la.
+            if launcher_stage.is_some(){wait.after(std::time::Duration::from_millis(33));}
             if closing.is_some(){wait.after(std::time::Duration::from_millis(100));}
             if held_tab.is_some(){wait.after(std::time::Duration::from_millis(400));}
             // O laço dorme, mas acorda no fim dos três segundos da capa em foco.
@@ -4424,8 +4508,8 @@ unsafe fn run() -> windows::core::Result<()> {
             // Foreground handoff retries are bounded to 500 ms after Guide.
             if FOCUS_RETURN.with(|v|v.get().is_some()) { wait.after(std::time::Duration::from_millis(50)); }
             if idle_seconds>0 { wait.at(wall_at_first_frame.checked_add(std::time::Duration::from_secs(idle_seconds))); }
-            let mut handles=[HANDLE::default();3];let mut count=0;
-            for handle in [Some(events.wake_handle()),worker_wake,cli_inbox.as_ref().map(download_cli::Inbox::handle)].into_iter().flatten() {
+            let mut handles=[HANDLE::default();4];let mut count=0;
+            for handle in [Some(events.wake_handle()),worker_wake,cli_inbox.as_ref().map(download_cli::Inbox::handle),vigia_links.as_ref().map(deep_link::Vigia::handle)].into_iter().flatten() {
                 if !handle.is_invalid() { handles[count]=handle;count+=1; }
             }
             // Preserve correctness if the OS could not allocate either event.
@@ -4467,6 +4551,9 @@ unsafe fn run() -> windows::core::Result<()> {
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
         let mut pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        if vigia_links.as_ref().is_some_and(deep_link::Vigia::chegou) {
+            pending.link = true;
+        }
         if abertura.cobrindo() && apertou_algo(&pending) {
             abertura.pular();
             if let Some(engine) = sound.as_ref() { engine.stop_pcm(); }
@@ -4482,8 +4569,12 @@ unsafe fn run() -> windows::core::Result<()> {
         /* LIDO AQUI, antes dos caminhos que zeram `pending` (menu rápido, janela
          * por cima): um clique no site não pode se perder por causa deles. */
         if pending.link && !sample_library {
-            fontes_do_site.extend(deep_link::recolher(&raiz_vitrine));
-            focus_dashboard(hwnd);
+            let novas = deep_link::recolher(&raiz_vitrine);
+            // O vigia também acorda quando a própria Tungsten apaga o link lido: aí não há o que trazer à frente.
+            if !novas.is_empty() {
+                fontes_do_site.extend(novas);
+                focus_dashboard(hwnd);
+            }
         }
         if pending.diagnostic_sequence>0 {diagnostic_ack=pending.diagnostic_sequence;}
         if let (Some(id),Some(dir))=(pending.console_capture.take(),&console_test_dir){console_capture=Some(dir.join(format!("capture-{id}.bmp")).to_string_lossy().into_owned());eprintln!("console capture requested: {id} foreground={:?} visible={}",GetForegroundWindow(),VISIVEL.with(std::cell::Cell::get));}
@@ -4714,7 +4805,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.query.clear();ui.mode=library::Mode::All;ui.source_filter=0;
                         visible=lib.filtered(&order,&ui.query,ui.mode,None);
                         if let Some(index)=visible.iter().position(|&i|i==game){
-                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.jogo_ajustes=false;ui.achievement_row=0;ui.achievements.clear();ui.steam_unlocked.clear();
+                            ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.jogo_ajustes=false;ui.achievement_row=0;ui.achievements.clear();ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
                             ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
                         }
                     }
@@ -4981,6 +5072,20 @@ unsafe fn run() -> windows::core::Result<()> {
                     .filter(|a| a.unlocked)
                     .map(|a| a.name.clone())
                     .collect();
+                ui.steam_unlocked_ids = answer.achievements.iter().filter(|a| a.unlocked).map(|a| a.id.clone()).collect();
+                // Quanto a sincronização com o Xbox destrancaria: contado já, sem destrancar.
+                ui.sync_plano = None;
+                if !ui.steam_unlocked.is_empty() {
+                    if let Some(title_id) = visible.get(ui.detail).and_then(|&g| xbox_title_for(&lib, g as usize, xbox_games.as_deref())) {
+                        sync_plano_de = title_id;
+                        service.send(xbox::Command::PlanoSync {
+                            title_id,
+                            unlocked_names: ui.steam_unlocked.clone(),
+                            app_id: ui.achievements_app,
+                            unlocked_ids: ui.steam_unlocked_ids.clone(),
+                        });
+                    }
+                }
             }
         }
 
@@ -5027,12 +5132,16 @@ unsafe fn run() -> windows::core::Result<()> {
                     layout::DetailAction::SyncXbox => {
                         if ui.steam_unlocked.is_empty() {
                             ui.status = "nada obtido na Steam para sincronizar".into();
+                        } else if ui.sync_plano.is_some_and(|p| p.destrancar == 0) {
+                            ui.status = "nada a destrancar no Xbox: as que casam já estão lá".into();
                         } else {
                             match xbox_title_for(&lib, game, xbox_games.as_deref()) {
                                 Some(title_id) => {
                                     service.send(xbox::Command::SyncFromSteam {
                                         title_id,
                                         unlocked_names: ui.steam_unlocked.clone(),
+                                        app_id: ui.achievements_app,
+                                        unlocked_ids: ui.steam_unlocked_ids.clone(),
                                     });
                                     ui.status = format!(
                                         "sincronizando {} conquistas com o Xbox",
@@ -5148,7 +5257,7 @@ unsafe fn run() -> windows::core::Result<()> {
                                 Some(jogo) => {
                                     ui.status = format!("preparando o save de {}…", game.name);
                                     save_pendente = Some(game);
-                                    saves.send(saves::Comando::Aplicar { jogo, escolha: ui.save_escolha });
+                                    saves.send(saves::Comando::Aplicar { jogo, escolha: ui.save_escolha, origem: save_lev.as_ref().and_then(|l| l.fontes.get(ui.save_escolha)).map(|f| f.origem) });
                                 }
                                 None => sessions.send(game_session::Command::Launch(game)),
                             }
@@ -5361,6 +5470,9 @@ unsafe fn run() -> windows::core::Result<()> {
 
             let modes = library::Mode::ALL;
             let at = modes.iter().position(|m| *m == ui.mode).unwrap_or(0);
+            // Na aba Recomp os gatilhos pulam uma página da lista (ver `recomp_screen`).
+            let na_recomp = ui.source_filter == recomp_screen::ABA && !(pending.tab_next || pending.tab_prev);
+            if na_recomp { pending.filter_next = false; pending.filter_prev = false; }
             if pending.filter_next {
                 ui.mode = modes[(at + 1) % modes.len()];
             }
@@ -5813,6 +5925,7 @@ unsafe fn run() -> windows::core::Result<()> {
             cover_array.arte_nova();
             // Capa nova no disco pode ser de quem já está na tela.
             capas_tela.0 = usize::MAX;
+            recomp_capas_tela.clear();
             ui.sources = snapshot
                 .rows
                 .iter()
@@ -5854,6 +5967,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 lib = updated;
                 catalogo = snapshot.titles.clone();
+                recomp_fontes = recomp::Fontes::novo(&catalogo);
+                recomp_ofertas_de.clear();
+                ui.recomp_ofertas.clear();
                 catalogo_por_uri.clear();
                 for (numero, entry) in snapshot.titles.iter().enumerate() {
                     catalogo_por_uri.insert(entry.uri.clone(), numero as u32);
@@ -5967,6 +6083,15 @@ unsafe fn run() -> windows::core::Result<()> {
              * vez que a pessoa mexer no filtro, que é quando ela já está
              * esperando a tela mudar. */
             for pronto in snapshot.prontos.iter().skip(prontos_vistos) {
+                /* O JOGO QUE A ABA RECOMP PEDIU CHEGOU: o serviço acha a cópia dentro
+                 * do que a fila entregou e instala o port com ela. */
+                if let Some(chave) = recomp_esperas.remove(&pronto.uri) {
+                    recomp::gravar_esperas(&recomp_esperas);
+                    recomp_esperas_mudou = true;
+                    if let Some(srv) = recomp_srv.as_ref().filter(|_| !pronto.alvo.is_empty()) {
+                        srv.enviar(recomp::Comando::CopiaBaixada(chave, pronto.alvo.clone()));
+                    }
+                }
                 /* UMA ROM: o cartão do catálogo para de dizer "baixando" e os
                  * Clássicos procuram de novo, com o emulador do sistema dela. */
                 if pronto.estado == "classico" {
@@ -5995,9 +6120,27 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             if prontos_vistos!=snapshot.prontos.len(){console_layout::refresh_home(&mut ui,&lib,&order);}
             prontos_vistos = snapshot.prontos.len();
+            if !recomp_esperas.is_empty() {
+                // Um download que a fila mostrava e não mostra mais, sem ter ficado pronto, foi cancelado.
+                let na_fila: std::collections::HashSet<u64> = snapshot.linhas.iter().map(|l| l.id).collect();
+                let antes = recomp_esperas.len();
+                recomp_esperas.retain(|uri, _| {
+                    let esta = na_fila.contains(&queue::identidade(uri).0);
+                    if esta { recomp_esperas_vistas.insert(uri.clone()); }
+                    esta || !recomp_esperas_vistas.contains(uri)
+                });
+                if recomp_esperas.len() != antes {
+                    recomp::gravar_esperas(&recomp_esperas);
+                    recomp_esperas_mudou = true;
+                }
+            }
         }
 
         if let Some(snapshot) = service.poll(&mut xbox_version).filter(|_|!sample_library) {
+            // O plano da sincronização só vale para o jogo da ficha que o pediu.
+            if let Some((tid, plano)) = snapshot.sync_plano {
+                if sync_plano_de == tid && !ui.steam_unlocked.is_empty() { ui.sync_plano = Some(plano); }
+            }
             let same_account = ui.xbox_xuid == snapshot.xuid;
             ui.xbox_xuid = snapshot.xuid.clone();
             // Conta Xbox nova também é conta da loja: a loja relê e a importa.
@@ -6186,6 +6329,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 sources.perto(na_tela);
                 capas_perto.extend((0..lib.len() as u32).filter(|&i| lib.source[i as usize] != library::Source::Catalogue).take(CAPAS_FORA_DO_CATALOGO));
                 cover_array.novo_ciclo();
+                // O ciclo novo esvazia a fila de leitura: a aba Recomp pede as dela de novo.
+                recomp_capas_tela.clear();
                 for i in 0..capas_perto.len() {
                     let index = capas_perto[i] as usize;
                     if lib.cover[index] >= 0 {
@@ -6196,7 +6341,33 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
         }
+        /* AS CAPAS DA ABA RECOMP vêm do catálogo do RecompLauncher pelo mesmo cache: as
+         * das linhas perto da tela são baixadas (uma vez) e pedidas à placa; a fatia de
+         * cada uma fica em `ui.recomp_fatias`, pelo endereço. */
+        if ui.screen == layout::Screen::Library && ui.source_filter == recomp_screen::ABA && !sample_library {
+            let perto = recomp_screen::capas_perto(&ui);
+            if perto != recomp_capas_tela {
+                // Cada capa é pedida à rede uma vez: a fila de downloads atende outros antes, e
+                // o retrato dela muda (e limpa a lista acima) muitas vezes até a capa chegar.
+                let novas: Vec<String> = perto.iter().filter(|u| !recomp_capas_baixando.contains(*u) && !cover_cache.get_exists(u)).cloned().collect();
+                if !novas.is_empty() {
+                    recomp_capas_baixando.extend(novas.iter().cloned());
+                    sources.send(sources::Command::Covers(novas));
+                }
+                for url in &perto {
+                    let fatia = cover_array.pedir(url);
+                    if fatia >= 0 { ui.recomp_fatias.insert(url.clone(), fatia); }
+                }
+                recomp_capas_tela = perto;
+            }
+        }
         let subiram = cover_array.flush(&cmd_list);
+        if subiram > 0 && !recomp_capas_tela.is_empty() {
+            for url in &recomp_capas_tela {
+                let fatia = cover_array.slice_of(url);
+                if fatia >= 0 && ui.recomp_fatias.insert(url.clone(), fatia) != Some(fatia) { dirty = true; }
+            }
+        }
         if std::mem::take(&mut covers_dirty) | (subiram > 0) {
             // A vaga mudou de dono: quem apontava para ela volta a não ter capa.
             // Capa refeita no disco: quem mostrava a velha passa para a nova, se dissolvendo.
@@ -6210,6 +6381,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             let tomadas = cover_array.tomadas();
             if !tomadas.is_empty() {
+                ui.recomp_fatias.retain(|_, fatia| !tomadas.contains(fatia));
                 for slice in lib.cover.iter_mut() {
                     if tomadas.contains(slice) {
                         *slice = -1;
@@ -6363,7 +6535,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.detail_option = 0;
                     // Catálogo não tem o que sincronizar: o botão (e a posição
                     // dele na navegação) some junto, como em `DetailAction::visible`.
-                    ui.steam_unlocked.clear();
+                    ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
                     ui.detail_options = catalogo_por_uri
                         .get(lib.target(g))
                         .map(|&n| {
@@ -6728,10 +6900,14 @@ unsafe fn run() -> windows::core::Result<()> {
             match evento {
                 saves::Evento::Levantado(l) => {
                     if l.jogo.alvo == save_pedido {
-                        ui.save_procurando = false;
+                        // A primeira resposta (só este PC) já mostra as opções; a da nuvem
+                        // completa a lista sem trocar a origem que a pessoa marcou.
+                        let marcada = save_lev.as_ref().filter(|a| a.jogo == l.jogo && a.parcial)
+                            .and_then(|a| a.fontes.get(ui.save_escolha)).map(|f| f.origem);
+                        ui.save_procurando = l.parcial && l.fontes.is_empty();
                         ui.save_aviso = l.aviso.clone();
                         ui.save_opcoes = l.fontes.iter().map(|f| f.rotulo.clone()).collect();
-                        ui.save_escolha = l.sugerida();
+                        ui.save_escolha = marcada.and_then(|o| l.fontes.iter().position(|f| f.origem == o)).unwrap_or_else(|| l.sugerida());
                         save_lev = Some(l);
                     }
                 }
@@ -6766,6 +6942,19 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         ui.grid_columns = layout::grid_of(width as f32, height as f32, visible.len()).columns as usize;
+        /* `--social-rolando N` (com --shot, --frames e VITRINE_MOTION=1): no terceiro
+         * quadro o seletor anda N mensagens (ou N linhas, com o foco na lista), para a
+         * captura pegar a rolagem no meio do caminho. */
+        if frame == 3 && shot.is_some() && ui.screen == layout::Screen::Social {
+            if let Some(n) = social_rolando {
+                if ui.social.no_chat {
+                    ui.social.selecionando = true;
+                    ui.social.rolagem = n;
+                } else {
+                    ui.social.sel = (ui.social.sel + n).min(ui.social.total().saturating_sub(1));
+                }
+            }
+        }
         let motion_now = Instant::now();
         motion::step(&mut ui, (motion_now - motion_at).as_secs_f32());
         motion_at = motion_now;
@@ -7258,24 +7447,277 @@ fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalo
     info.achievements.iter().map(|(_, icon)| icon.clone()).filter(|u| !u.is_empty()).collect()
 }
 
+/// O menu de ações (X) para o que está em foco na tela de amigos: a linha da
+/// lista ou, dentro da conversa, a mensagem. `None` quando não há o que oferecer.
+fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
+    use system_icons as ic;
+    use xbox_social::{Acao, ItemMenu, Menu, ABA_DISCORD, ABA_WHATSAPP};
+    let t = &ui.social;
+    if let Some(d) = t.servico() {
+        let reconectando = d.estado == discord::Estado::Conectando && !d.lista.is_empty();
+        if d.estado != discord::Estado::Pronto && !reconectando {
+            return None;
+        }
+    }
+    let mut itens: Vec<ItemMenu> = Vec::new();
+    let mut por = |acao: Acao, rotulo: &str, icone: char, perigo: bool| itens.push(ItemMenu { acao, rotulo: rotulo.to_string(), icone, perigo });
+    let pessoa = t.selecionada();
+    let xuid = pessoa.map(|p| p.xuid.as_str()).unwrap_or("");
+    let livre = !t.chamada.ativa();
+    let mut titulo = pessoa.map(|p| p.gamertag.clone()).unwrap_or_default();
+    if t.no_chat {
+        if let Some(m) = t.mensagem_em_foco() {
+            if t.aba == ABA_WHATSAPP && !m.arquivo.is_empty() {
+                por(Acao::AbrirMidia, if m.video { "Ver o vídeo" } else { "Abrir a foto" }, ic::PLAY, false);
+            }
+            if t.aba == ABA_WHATSAPP && !m.id.is_empty() {
+                por(Acao::Responder, "Responder a esta mensagem", ic::BACK, false);
+            }
+        }
+        por(Acao::Escrever, "Escrever mensagem", ic::ADD, false);
+        if livre && (t.aba == ABA_WHATSAPP || (t.aba == ABA_DISCORD && xuid.starts_with("dm:"))) {
+            por(Acao::Ligar, "Ligar", ic::PHONE, false);
+        }
+    } else {
+        match t.aba {
+            0 => {
+                if pessoa.is_some() {
+                    por(Acao::Abrir, "Conversar", ic::ACCOUNT, false);
+                    if ui.party.fase == party_xbox::Fase::Conectada && ui.party.membros.iter().any(|m| m == xuid) {
+                        por(Acao::PartyMudo, if ui.party.mudo || ui.party.sem_mic { "Ativar o microfone na party" } else { "Silenciar o microfone na party" }, ic::MUTE, false);
+                    } else if ui.party.ativa() {
+                        por(Acao::PartyConvidar, "Convidar para a party", ic::VOLUME, false);
+                    } else {
+                        por(Acao::PartyCriar, "Criar party com voz", ic::VOLUME, false);
+                    }
+                }
+                if ui.party.ativa() {
+                    por(Acao::PartySair, "Sair da party", ic::CLOSE, false);
+                }
+                por(Acao::BuscarAmigo, "Adicionar amigo pelo gamertag", ic::SEARCH, false);
+            }
+            1 => {
+                if pessoa.is_some() {
+                    por(Acao::Aceitar, "Aceitar o pedido de amizade", ic::CHECK, false);
+                    por(Acao::Recusar, "Recusar o pedido", ic::CLOSE, true);
+                } else if let Some(c) = t.sel.checked_sub(t.linhas().len()).and_then(|i| t.retrato.convites.get(i)) {
+                    titulo = c.de.clone();
+                    if c.party && !c.handle.is_empty() {
+                        por(Acao::PartyEntrar, "Entrar na party", ic::VOLUME, false);
+                    }
+                }
+            }
+            ABA_DISCORD => {
+                let p = pessoa?;
+                match () {
+                    _ if p.xuid == "voltar" => por(Acao::Abrir, "Voltar às conversas", ic::BACK, false),
+                    _ if p.xuid.starts_with("g:") => por(Acao::Abrir, "Abrir os canais", ic::CHEVRON, false),
+                    _ if p.xuid.starts_with("v:") => {
+                        if livre {
+                            por(Acao::Ligar, "Entrar no canal de voz", ic::VOLUME, false);
+                        }
+                    }
+                    _ => {
+                        por(Acao::Abrir, "Abrir a conversa", ic::CHEVRON, false);
+                        if livre && p.xuid.starts_with("dm:") {
+                            por(Acao::Ligar, "Ligar", ic::PHONE, false);
+                        }
+                    }
+                }
+                if !t.discord.no_servidor {
+                    por(Acao::Desconectar, "Sair da conta do Discord", ic::POWER, true);
+                }
+            }
+            ABA_WHATSAPP => {
+                if pessoa.is_some() {
+                    por(Acao::Abrir, "Abrir a conversa", ic::CHEVRON, false);
+                    if livre {
+                        por(Acao::Ligar, "Ligar", ic::PHONE, false);
+                    }
+                }
+                por(Acao::Desconectar, "Desconectar este PC do WhatsApp", ic::POWER, true);
+            }
+            _ => {
+                if pessoa.is_some() {
+                    por(Acao::PedirAmizade, "Enviar pedido de amizade", ic::ADD, false);
+                }
+                por(Acao::BuscarAmigo, "Buscar outro gamertag", ic::SEARCH, false);
+            }
+        }
+    }
+    if itens.is_empty() {
+        return None;
+    }
+    if titulo.is_empty() {
+        titulo = xbox_social::ABAS[t.aba].to_string();
+    }
+    Some(Menu { titulo, itens, sel: 0, armado: false })
+}
+
+/// Abre a linha em foco: a conversa (o foco passa para ela), o servidor ou o canal de voz.
+fn social_abrir(ui: &mut UiState, discord: &discord::Servico, whatsapp: &whatsapp::Servico, digitado: &str) {
+    let t = &mut ui.social;
+    let Some(xuid) = t.selecionada().map(|x| x.xuid.clone()) else { return };
+    match t.aba {
+        xbox_social::ABA_WHATSAPP => {
+            if t.whatsapp.conversa_com != xuid {
+                t.rascunho.clear();
+                whatsapp.send(whatsapp::Comando::Conversa(xuid));
+            }
+        }
+        xbox_social::ABA_DISCORD => {
+            if xuid == "voltar" || xuid.starts_with("g:") {
+                discord.send(discord::Comando::Item(xuid));
+                return;
+            }
+            if xuid.starts_with("v:") {
+                // Canal de voz: abrir é entrar nele, como no Discord.
+                if !t.chamada.ativa() {
+                    discord.send(discord::Comando::Ligar(xuid));
+                }
+                return;
+            }
+            if t.discord.conversa_com != xuid {
+                t.rascunho.clear();
+                discord.send(discord::Comando::Conversa(xuid));
+            }
+        }
+        0 => {
+            if t.retrato.conversa_com != xuid {
+                t.rascunho.clear();
+            }
+        }
+        _ => return,
+    }
+    t.no_chat = true;
+    t.na_trilha = false;
+    t.rolagem = 0;
+    t.selecionando = false;
+    if !digitado.is_empty() {
+        t.rascunho.push_str(digitado);
+        ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+    }
+}
+
+/// Faz o que o menu (ou o botão direto) escolheu.
+#[allow(clippy::too_many_arguments)]
+fn social_acao(acao: xbox_social::Acao, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
+    use xbox_social::{Acao, Comando};
+    let xuid = ui.social.selecionada().map(|x| x.xuid.clone()).unwrap_or_default();
+    let no_zap = ui.social.aba == xbox_social::ABA_WHATSAPP;
+    match acao {
+        Acao::Abrir => social_abrir(ui, discord, whatsapp, ""),
+        Acao::Escrever => ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat)),
+        Acao::Ligar if xuid.is_empty() => {}
+        Acao::Ligar if no_zap => whatsapp.send(whatsapp::Comando::Ligar(xuid)),
+        Acao::Ligar => discord.send(discord::Comando::Ligar(xuid)),
+        /* RESPONDER (WhatsApp): a citação vai junto do que for escrito. */
+        Acao::Responder => {
+            let t = &mut ui.social;
+            let Some(m) = t.mensagem_em_foco().filter(|m| !m.id.is_empty()) else { return };
+            let autor = if m.minha { "Você".to_string() } else if m.autor.is_empty() { t.selecionada().map(|x| x.gamertag.clone()).unwrap_or_default() } else { m.autor.clone() };
+            let texto = if !m.legenda.is_empty() { m.legenda.clone() } else { m.texto.clone() };
+            t.respondendo = Some((m.id.clone(), autor, texto));
+            t.selecionando = false;
+            t.rolagem = 0;
+            ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+        }
+        /* A FOTO OU O VÍDEO da mensagem em foco, na tela cheia. */
+        Acao::AbrirMidia => {
+            let t = &mut ui.social;
+            let conversa = t.conversa().0.to_string();
+            let Some(m) = t.mensagem_em_foco().filter(|m| !m.arquivo.is_empty()) else { return };
+            t.visor = Some(xbox_social::Visor {
+                conversa,
+                arte: m.imagem.clone(),
+                arquivo: m.arquivo.clone(),
+                video: m.video,
+                legenda: m.legenda.clone(),
+                autor: if m.minha { "Você".into() } else { m.autor.clone() },
+                hora: m.hora.clone(),
+                ..Default::default()
+            });
+        }
+        Acao::PartyCriar => party.criar(Some(&xuid)),
+        Acao::PartyConvidar => party.convidar(&xuid),
+        Acao::PartyMudo => party.mudo(!(ui.party.mudo || ui.party.sem_mic)),
+        Acao::PartySair => party.sair(),
+        Acao::PartyEntrar => {
+            let t = &ui.social;
+            if let Some(c) = t.sel.checked_sub(t.linhas().len()).and_then(|i| t.retrato.convites.get(i)).filter(|c| c.party && !c.handle.is_empty()) {
+                party.aceitar(&c.handle);
+            }
+        }
+        Acao::BuscarAmigo => {
+            ui.social.trocar_aba(2);
+            ui.social.na_trilha = false;
+            ui.social.busca_texto.clear();
+            *icons_dirty = true;
+            ui.keyboard = Some(layout::Keyboard::new(layout::Typing::BuscarAmigo));
+        }
+        Acao::Aceitar if !xuid.is_empty() => social.send(Comando::Aceitar(xuid)),
+        Acao::Recusar if !xuid.is_empty() => social.send(Comando::Recusar(xuid)),
+        Acao::PedirAmizade if !xuid.is_empty() => social.send(Comando::Pedir(xuid)),
+        Acao::Aceitar | Acao::Recusar | Acao::PedirAmizade => {}
+        Acao::Desconectar if no_zap => whatsapp.send(whatsapp::Comando::Sair),
+        Acao::Desconectar => discord.send(discord::Comando::Sair),
+    }
+}
+
+/// Quantas linhas (ou mensagens) os gatilhos pulam de uma vez.
+const SOCIAL_SALTO: usize = 5;
+
 /// A entrada da tela de amigos (com o teclado fechado).
+///
+/// O MAPA É O MESMO NAS CINCO ABAS:
+/// - direcional: esquerda e direita andam entre as três colunas (abas, lista,
+///   conversa); cima e baixo andam dentro da coluna;
+/// - A faz o principal da coisa em foco (abrir, escrever, aceitar); B volta uma coluna;
+/// - X abre o MENU DE AÇÕES com todo o resto, por extenso (ligar, party,
+///   responder, desconectar...), e o que não tem volta pede um segundo A lá dentro;
+/// - LB e RB trocam de aba de qualquer lugar; LT e RT pulam cinco de uma vez;
+/// - Y e X só mudam de papel DURANTE uma chamada (desligar e mudo), com a pílula dizendo.
 fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
-    use xbox_social::Comando;
     let t = &mut ui.social;
     let no_discord = t.aba == xbox_social::ABA_DISCORD;
     let no_zap = t.aba == xbox_social::ABA_WHATSAPP;
-    /* NA ABA DO WHATSAPP, Y LIGA PARA A CONVERSA SELECIONADA (pessoa ou grupo) e
-     * desliga a chamada em curso; X silencia o microfone durante a chamada. */
+    /* A FOTO OU O VÍDEO ABERTO COME A ENTRADA: B fecha, A pausa, continua ou vê
+     * de novo. */
+    if let Some(v) = t.visor.as_mut() {
+        if p.back {
+            t.visor = None;
+        } else if p.accept {
+            v.alternar = true;
+        }
+        return;
+    }
+    /* O MENU DE AÇÕES ABERTO TAMBÉM: cima e baixo escolhem, A faz, B fecha. */
+    if let Some(menu) = t.menu.as_mut() {
+        if p.back || p.favorite {
+            t.menu = None;
+            return;
+        }
+        let antes = menu.sel;
+        menu.sel = (menu.sel + p.down as usize).saturating_sub(p.up as usize).min(menu.itens.len().saturating_sub(1));
+        if menu.sel != antes {
+            menu.armado = false;
+        }
+        if p.accept {
+            let Some(item) = menu.itens.get(menu.sel).cloned() else { return };
+            if item.perigo && !menu.armado {
+                menu.armado = true;
+                return;
+            }
+            t.menu = None;
+            social_acao(item.acao, ui, social, discord, whatsapp, party, icons_dirty);
+        }
+        return;
+    }
+    /* DURANTE UMA CHAMADA DO WHATSAPP, Y desliga e X silencia o microfone. */
     if no_zap && t.whatsapp.estado == discord::Estado::Pronto {
         let em_chamada = t.chamada.ativa() && t.chamada.fase != whatsapp::Fase::Chegando;
-        if p.toggle_search {
-            if em_chamada {
-                whatsapp.send(whatsapp::Comando::Desligar);
-            } else if !t.chamada.ativa() {
-                if let Some(x) = t.selecionada() {
-                    whatsapp.send(whatsapp::Comando::Ligar(x.xuid.clone()));
-                }
-            }
+        if p.toggle_search && em_chamada {
+            whatsapp.send(whatsapp::Comando::Desligar);
             return;
         }
         if p.favorite && em_chamada {
@@ -7283,18 +7725,11 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             return;
         }
     }
-    /* NA ABA DO DISCORD, O MESMO: Y liga para a DM (ou entra no canal de voz)
-     * selecionada e desliga; X silencia durante a chamada. */
+    /* NA DO DISCORD, O MESMO, e mais a câmera, a tela e a transmissão dos outros. */
     if no_discord && t.discord.estado == discord::Estado::Pronto && !t.no_chat {
         let do_discord = t.chamada.discord && t.chamada.ativa() && t.chamada.fase != whatsapp::Fase::Chegando;
-        if p.toggle_search {
-            if do_discord {
-                discord.send(discord::Comando::Desligar);
-            } else if !t.chamada.ativa() {
-                if let Some(x) = t.selecionada().filter(|x| x.xuid.starts_with("dm:") || x.xuid.starts_with("v:")) {
-                    discord.send(discord::Comando::Ligar(x.xuid.clone()));
-                }
-            }
+        if p.toggle_search && do_discord {
+            discord.send(discord::Comando::Desligar);
             return;
         }
         if p.favorite && do_discord {
@@ -7320,25 +7755,20 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             return;
         }
     }
-    if p.tab_prev || p.tab_next || p.filter_prev || p.filter_next {
+    // Os ombros trocam de aba de qualquer coluna. (Os gatilhos, que faziam o mesmo, agora pulam.)
+    if p.tab_prev || p.tab_next {
         let n = xbox_social::ABAS.len();
-        t.trocar_aba(if p.tab_next || p.filter_next { t.aba + 1 } else { t.aba + n - 1 });
+        t.trocar_aba(if p.tab_next { t.aba + 1 } else { t.aba + n - 1 });
         *icons_dirty = true;
         return;
     }
-    /* A FOTO OU O VÍDEO ABERTO COME A ENTRADA: B fecha, A pausa, continua ou vê
-     * de novo. */
-    if let Some(v) = t.visor.as_mut() {
-        if p.back {
-            t.visor = None;
-        } else if p.accept {
-            v.alternar = true;
-        }
-        return;
-    }
+    let sobe = p.up as usize + if p.filter_prev { SOCIAL_SALTO } else { 0 };
+    let desce = p.down as usize + if p.filter_next { SOCIAL_SALTO } else { 0 };
+
+    /* ---------------- a conversa ---------------- */
     if t.no_chat {
         if p.back && (t.selecionando || t.respondendo.is_some()) {
-            // B primeiro tira a seleção (e a resposta armada); de novo, sai da conversa.
+            // B primeiro solta a mensagem (e a resposta armada); de novo, sai da conversa.
             t.selecionando = false;
             t.respondendo = None;
             t.rolagem = 0;
@@ -7352,9 +7782,9 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             return;
         }
         let total_msgs = t.conversa().1.len();
-        /* O SELETOR: cima entra nas mensagens pela mais nova e sobe; baixo desce e,
-         * passando da mais nova, solta a seleção. A selecionada fica no pé. */
-        for _ in 0..p.up {
+        /* O FOCO COMEÇA NA CAIXA DE ESCREVER. Cima entra nas mensagens pela mais
+         * nova e sobe; baixo desce e, passando da mais nova, volta para a caixa. */
+        for _ in 0..sobe {
             if !t.selecionando {
                 t.selecionando = total_msgs > 0;
                 t.rolagem = 0;
@@ -7362,70 +7792,66 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
                 t.rolagem = (t.rolagem + 1).min(total_msgs.saturating_sub(1));
             }
         }
-        for _ in 0..p.down {
+        for _ in 0..desce {
             if t.rolagem == 0 {
                 t.selecionando = false;
             } else {
                 t.rolagem -= 1;
             }
         }
-        /* A COM UMA MENSAGEM SELECIONADA RESPONDE A ELA (WhatsApp): a citação vai
-         * junto do que for escrito. */
-        if p.accept && t.selecionando && no_zap {
-            let (_, mensagens, _, _) = t.conversa();
-            let alvo = total_msgs.checked_sub(1 + t.rolagem).and_then(|i| mensagens.get(i)).filter(|m| !m.id.is_empty());
-            if let Some(m) = alvo {
-                let autor = if m.minha { "Você".to_string() } else if m.autor.is_empty() { t.selecionada().map(|x| x.gamertag.clone()).unwrap_or_default() } else { m.autor.clone() };
-                let texto = if !m.legenda.is_empty() { m.legenda.clone() } else { m.texto.clone() };
-                t.respondendo = Some((m.id.clone(), autor, texto));
-                t.selecionando = false;
-                t.rolagem = 0;
-                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
-                return;
-            }
+        if p.favorite {
+            ui.social.menu = social_menu(ui);
+            return;
         }
-        /* X ABRE A FOTO OU O VÍDEO da mensagem no pé da conversa (a que a rolagem
-         * deixou embaixo), na tela cheia. */
-        if p.favorite && no_zap {
-            let (conversa_com, mensagens, _, _) = t.conversa();
-            let m = total_msgs.checked_sub(1 + t.rolagem).and_then(|i| mensagens.get(i));
-            if let Some(m) = m.filter(|m| !m.arquivo.is_empty()) {
-                t.visor = Some(xbox_social::Visor {
-                    conversa: conversa_com.to_string(),
-                    arte: m.imagem.clone(),
-                    arquivo: m.arquivo.clone(),
-                    video: m.video,
-                    legenda: m.legenda.clone(),
-                    autor: if m.minha { "Você".into() } else { m.autor.clone() },
-                    hora: m.hora.clone(),
-                    ..Default::default()
-                });
-                return;
-            }
+        if p.accept {
+            /* A NA MENSAGEM EM FOCO faz o principal dela: abre a foto ou o vídeo;
+             * senão responde (WhatsApp); senão escreve. Na caixa, escreve. */
+            let acao = match t.mensagem_em_foco() {
+                Some(m) if no_zap && !m.arquivo.is_empty() => xbox_social::Acao::AbrirMidia,
+                Some(m) if no_zap && !m.id.is_empty() => xbox_social::Acao::Responder,
+                _ => xbox_social::Acao::Escrever,
+            };
+            social_acao(acao, ui, social, discord, whatsapp, party, icons_dirty);
+            return;
         }
-        if p.accept || !p.typed.is_empty() {
+        if !p.typed.is_empty() {
             t.rascunho.push_str(&p.typed);
             ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
         }
         return;
     }
-    if p.back {
-        if !t.recusar_armado.is_empty() {
-            t.recusar_armado.clear();
+
+    /* ---------------- a trilha das abas ---------------- */
+    if t.na_trilha {
+        if p.back {
+            t.na_trilha = false;
+            social_sair(ui);
             return;
         }
+        let n = xbox_social::ABAS.len();
+        let nova = (t.aba + p.down as usize).saturating_sub(p.up as usize).min(n - 1);
+        if nova != t.aba {
+            t.trocar_aba(nova);
+            *icons_dirty = true;
+        }
+        if p.accept || p.right > 0 {
+            t.na_trilha = false;
+        }
+        return;
+    }
+
+    /* ---------------- a lista ---------------- */
+    if p.back {
         // Dentro de um servidor, o B volta para as conversas antes de sair da tela.
         if no_discord && t.discord.no_servidor {
             discord.send(discord::Comando::Item("voltar".into()));
             return;
         }
-        let (tela, pagina) = t.voltar.take().unwrap_or((layout::Screen::Console, console_model::Page::Home));
-        ui.screen = tela;
-        if tela == layout::Screen::Console {
-            ui.console.open(pagina);
-            // O foco volta para onde a pessoa entrou: a aba Amigos, ou o item do guia.
-            ui.console.selected = if pagina == console_model::Page::Quick { console_model::quick_index(console_model::QuickItem::Social) } else { 4 };
-        }
+        social_sair(ui);
+        return;
+    }
+    if p.left > 0 {
+        t.na_trilha = true;
         return;
     }
     // O WhatsApp, enquanto não pareou: A mostra o QR code.
@@ -7444,133 +7870,55 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         return;
     }
-    /* A PARTY DO XBOX: com ela ativa, Y sai (no lugar da busca de amigos). */
-    if !no_discord && !no_zap && p.toggle_search && ui.party.ativa() {
-        party.sair();
-        return;
-    }
+    // Nas abas do Xbox, Y é o atalho de buscar um gamertag (digitar também, na aba de adicionar).
     if !no_discord && !no_zap && (p.toggle_search || (t.aba == 2 && !p.typed.is_empty())) {
-        t.trocar_aba(2);
-        t.busca_texto.clear();
-        t.busca_texto.push_str(&p.typed);
-        ui.keyboard = Some(layout::Keyboard::new(layout::Typing::BuscarAmigo));
+        let digitado = p.typed.clone();
+        social_acao(xbox_social::Acao::BuscarAmigo, ui, social, discord, whatsapp, party, icons_dirty);
+        ui.social.busca_texto.push_str(&digitado);
         return;
     }
     let antes = t.sel;
-    t.sel = (t.sel + p.down as usize).saturating_sub(p.up as usize).min(t.total().saturating_sub(1));
+    t.sel = (t.sel + desce).saturating_sub(sobe).min(t.total().saturating_sub(1));
     if t.sel != antes {
-        t.recusar_armado.clear();
         // A conversa da linha nova é pedida de novo (ver o laço: espiar e pré-carregar).
         t.pedida.clear();
         *icons_dirty = true;
     }
-    // Convite de party (depois dos pedidos, na aba 1): A aceita e entra com voz.
-    if t.aba == 1 && p.accept && t.sel >= t.linhas().len() {
-        if let Some(c) = t.retrato.convites.get(t.sel - t.linhas().len()).filter(|c| c.party && !c.handle.is_empty()) {
-            party.aceitar(&c.handle);
-        }
+    if p.favorite {
+        ui.social.menu = social_menu(ui);
         return;
     }
-    let Some(xuid) = t.selecionada().map(|x| x.xuid.clone()) else { return };
-    if t.aba == 0 && p.favorite {
-        if ui.party.fase == party_xbox::Fase::Conectada && ui.party.membros.contains(&xuid) {
-            party.mudo(!(ui.party.mudo || ui.party.sem_mic));
-        } else if ui.party.ativa() {
-            party.convidar(&xuid);
-        } else {
-            party.criar(Some(&xuid));
-        }
-        return;
-    }
+    let abre = p.accept || p.right > 0 || !p.typed.is_empty();
     match t.aba {
-        xbox_social::ABA_WHATSAPP => {
-            if p.favorite {
-                // Desconectar este PC é com dois apertos.
-                if t.recusar_armado == "sair-whatsapp" {
-                    whatsapp.send(whatsapp::Comando::Sair);
-                    t.recusar_armado.clear();
-                } else {
-                    t.recusar_armado = "sair-whatsapp".into();
-                }
-                return;
-            }
-            if p.accept || p.right > 0 || !p.typed.is_empty() {
-                if t.whatsapp.conversa_com != xuid {
-                    t.rascunho.clear();
-                    whatsapp.send(whatsapp::Comando::Conversa(xuid));
-                }
-                t.no_chat = true;
-                t.rolagem = 0;
-                if !p.typed.is_empty() {
-                    t.rascunho.push_str(&p.typed);
-                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
-                }
-            }
-        }
-        xbox_social::ABA_DISCORD => {
-            if p.favorite && !t.discord.no_servidor {
-                // Sair da conta é com dois apertos.
-                if t.recusar_armado == "sair-discord" {
-                    discord.send(discord::Comando::Sair);
-                    t.recusar_armado.clear();
-                } else {
-                    t.recusar_armado = "sair-discord".into();
-                }
-                return;
-            }
-            if xuid == "voltar" || xuid.starts_with("g:") {
-                if p.accept || p.right > 0 {
-                    discord.send(discord::Comando::Item(xuid));
-                }
-            } else if xuid.starts_with("v:") {
-                // Canal de voz: A entra (como no Discord); Y também.
-                if p.accept && !t.chamada.ativa() {
-                    discord.send(discord::Comando::Ligar(xuid));
-                }
-            } else if p.accept || p.right > 0 || !p.typed.is_empty() {
-                if t.discord.conversa_com != xuid {
-                    t.rascunho.clear();
-                    discord.send(discord::Comando::Conversa(xuid));
-                }
-                t.no_chat = true;
-                t.rolagem = 0;
-                if !p.typed.is_empty() {
-                    t.rascunho.push_str(&p.typed);
-                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
-                }
-            }
-        }
-        0 => {
-            if p.accept || p.right > 0 || !p.typed.is_empty() {
-                if t.retrato.conversa_com != xuid {
-                    t.rascunho.clear();
-                }
-                t.no_chat = true;
-                t.rolagem = 0;
-                if !p.typed.is_empty() {
-                    t.rascunho.push_str(&p.typed);
-                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
-                }
+        0 | xbox_social::ABA_DISCORD | xbox_social::ABA_WHATSAPP => {
+            if abre {
+                let digitado = p.typed.clone();
+                social_abrir(ui, discord, whatsapp, &digitado);
             }
         }
         1 => {
             if p.accept {
-                social.send(Comando::Aceitar(xuid));
-            } else if p.favorite {
-                // Recusar é com dois apertos.
-                if t.recusar_armado == xuid {
-                    social.send(Comando::Recusar(xuid));
-                    t.recusar_armado.clear();
-                } else {
-                    t.recusar_armado = xuid;
-                }
+                // Um pedido de amizade é aceito; um convite de party, atendido.
+                let acao = if t.selecionada().is_some() { xbox_social::Acao::Aceitar } else { xbox_social::Acao::PartyEntrar };
+                social_acao(acao, ui, social, discord, whatsapp, party, icons_dirty);
             }
         }
         _ => {
             if p.accept {
-                social.send(Comando::Pedir(xuid));
+                social_acao(xbox_social::Acao::PedirAmizade, ui, social, discord, whatsapp, party, icons_dirty);
             }
         }
+    }
+}
+
+/// B na lista (ou na trilha): sai da tela de amigos para de onde a pessoa veio.
+fn social_sair(ui: &mut UiState) {
+    let (tela, pagina) = ui.social.voltar.take().unwrap_or((layout::Screen::Console, console_model::Page::Home));
+    ui.screen = tela;
+    if tela == layout::Screen::Console {
+        ui.console.open(pagina);
+        // O foco volta para onde a pessoa entrou: a aba Amigos, ou o item do guia.
+        ui.console.selected = if pagina == console_model::Page::Quick { console_model::quick_index(console_model::QuickItem::Social) } else { 4 };
     }
 }
 
@@ -7690,6 +8038,7 @@ fn apply_input(
             layout::Typing::Chat => &mut ui.social.rascunho,
             layout::Typing::BuscarAmigo => &mut ui.social.busca_texto,
             layout::Typing::RecompCaminho => &mut ui.recomp_caminho,
+            layout::Typing::RecompBusca => &mut ui.recomp_busca,
         };
 
         if let Some(ch) = typed {
@@ -7726,6 +8075,7 @@ fn apply_input(
                     layout::Typing::Chat => {}
                     layout::Typing::BuscarAmigo => {}
                     layout::Typing::RecompCaminho => ui.recomp_caminho.clear(),
+                    layout::Typing::RecompBusca => ui.recomp_busca.clear(),
                 }
             }
             if confirm && target == layout::Typing::Chat && !ui.social.rascunho.trim().is_empty() {
@@ -7756,8 +8106,8 @@ fn apply_input(
                 *folder_submit = Some(std::mem::take(&mut ui.folder_draft));
             }
             if confirm && target == layout::Typing::RecompCaminho && !ui.recomp_caminho.trim().is_empty() {
-                if let Some(l) = ui.recomp.jogos.get(ui.recomp_sel) {
-                    ui.recomp_pedido = Some(recomp_screen::Pedido::Caminho(l.repo.clone(), std::mem::take(&mut ui.recomp_caminho)));
+                if let Some(chave) = recomp_screen::em_foco(ui).map(|l| l.chave.clone()) {
+                    ui.recomp_pedido = Some(recomp_screen::Pedido::Caminho(chave, std::mem::take(&mut ui.recomp_caminho)));
                 }
             }
             if confirm && target==layout::Typing::SystemText {ui.system.submit=true;}
@@ -7779,7 +8129,12 @@ fn apply_input(
      * joga, Y diz onde está a cópia, X atualiza o catálogo (ou cancela a instalação).
      * Da primeira linha, cima vai para as abas, como na grade. */
     if ui.screen == layout::Screen::Library && ui.source_filter == recomp_screen::ABA && ui.focus == Focus::Grid {
-        if recomp_screen::entrada(ui, pending.up, pending.down, pending.accept, pending.favorite, pending.toggle_search, pending.back) {
+        let entrada = recomp_screen::Entrada {
+            up: pending.up, down: pending.down, left: pending.left, right: pending.right,
+            pagina_acima: pending.filter_prev, pagina_abaixo: pending.filter_next,
+            accept: pending.accept, x: pending.favorite, y: pending.toggle_search, back: pending.back,
+        };
+        if recomp_screen::entrada(ui, entrada) {
             return;
         }
         if pending.up > 0 {
@@ -8178,7 +8533,7 @@ fn apply_input(
         // A lista velha sai na hora: mostrar as conquistas do jogo anterior
         // enquanto as novas chegam seria pior que mostrar nada.
         ui.achievements.clear();
-        ui.steam_unlocked.clear();
+        ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
         *wants_achievements = visible.get(ui.selected).map(|&i| lib.title_id[i as usize]);
     }
 

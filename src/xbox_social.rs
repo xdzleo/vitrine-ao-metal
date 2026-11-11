@@ -791,8 +791,54 @@ pub struct Visor {
     pub alternar: bool,
 }
 
+/// O que o menu de ações (X) oferece. Cada linha da tela diz as suas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acao {
+    Abrir,
+    Escrever,
+    Ligar,
+    Responder,
+    AbrirMidia,
+    PartyCriar,
+    PartyConvidar,
+    PartyMudo,
+    PartySair,
+    PartyEntrar,
+    BuscarAmigo,
+    Aceitar,
+    Recusar,
+    PedirAmizade,
+    Desconectar,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemMenu {
+    pub acao: Acao,
+    pub rotulo: String,
+    pub icone: char,
+    /// Não tem volta (recusar, desconectar): pede um segundo A.
+    pub perigo: bool,
+}
+
+/// O MENU DE AÇÕES: tudo o que dá para fazer com a linha (ou a mensagem) em foco,
+/// escrito por extenso. Antes cada botão fazia uma coisa diferente em cada aba
+/// (Y ligava no WhatsApp e buscava no Xbox; X desconectava, recusava, abria foto
+/// ou convidava para a party), e só o rodapé dizia qual.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Menu {
+    pub titulo: String,
+    pub itens: Vec<ItemMenu>,
+    pub sel: usize,
+    /// O item perigoso em foco já levou o primeiro A.
+    pub armado: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Tela {
+    /// O foco está na trilha das abas (à esquerda da lista).
+    pub na_trilha: bool,
+    /// O menu de ações aberto por cima da tela.
+    pub menu: Option<Menu>,
     /// A foto ou o vídeo aberto por cima de tudo.
     pub visor: Option<Visor>,
     /// A vídeo-chamada (ou a transmissão assistida) do Discord em tela cheia.
@@ -946,8 +992,21 @@ impl Tela {
         self.sel = 0;
         self.pedida.clear();
         self.no_chat = false;
+        self.menu = None;
+        self.selecionando = false;
+        self.rolagem = 0;
+        self.respondendo = None;
         self.recusar_armado.clear();
         self.fotos = vec![-1; self.linhas().len()];
+    }
+
+    /// A mensagem em foco na conversa (a `rolagem` conta do pé), se o seletor está nelas.
+    pub fn mensagem_em_foco(&self) -> Option<&Mensagem> {
+        if !self.no_chat || !self.selecionando {
+            return None;
+        }
+        let m = self.conversa().1;
+        m.len().checked_sub(1 + self.rolagem).and_then(|i| m.get(i))
     }
 }
 

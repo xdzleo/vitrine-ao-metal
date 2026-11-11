@@ -14,6 +14,11 @@
 //! Área de Trabalho, Documentos e na pasta de jogos; o catálogo vem do GitHub e fica
 //! guardado (abre na hora, sem internet); e o port pronto entra na biblioteca como
 //! qualquer jogo, com capa, tempo de jogo e a Home.
+//!
+//! E O CATÁLOGO DO RECOMPLAUNCHER (`recomp/rl.rs`): mais de mil ports de PC, com capa,
+//! autor e versão, instalados pelo pacote da release de cada projeto. Os que a aba já
+//! tinha por conta própria (os daqui de cima e os de `extras.json`) continuam como eram, e
+//! só ganham a capa e os números de lá.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +27,13 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 mod ocarina;
+mod rl;
+
+/// O port instalado pelo catálogo do RecompLauncher abre com a receita guardada (os
+/// argumentos, as variáveis e a pasta que o projeto pede). `None`: não é um deles.
+pub(crate) fn abrir_port(alvo: &str) -> Option<Result<windows::Win32::Foundation::HANDLE, String>> {
+    rl::receita(alvo).map(|r| rl::abrir(&r))
+}
 
 pub(crate) fn e_ocarina(alvo: &str) -> bool { ocarina::e_alvo(alvo) }
 
@@ -200,6 +212,14 @@ struct Item {
     sem_pacote: bool,
 }
 
+/// O catálogo do RecompLauncher como fica guardado.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct GuardadoPorts {
+    quando: u64,
+    ports: Vec<rl::Port>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Guardado {
@@ -253,6 +273,46 @@ pub struct Linha {
     pub precisa_copia: bool,
     /// O pacote inclui o instalador oficial e as ferramentas para compilar o Ocarina.
     pub instalador_ocarina: bool,
+    /// O nome da linha para o serviço: o repositório, ou o id do catálogo do RecompLauncher.
+    pub chave: String,
+    /// O jogo original, quando o port tem outro nome ("Hookshot" → Ocarina of Time).
+    pub jogo: String,
+    pub autor: String,
+    /// A data da release mais nova (AAAA-MM-DD) e o tamanho do pacote.
+    pub lancado: String,
+    pub tamanho: String,
+    pub estrelas: u32,
+    pub genero: String,
+    pub licenca: String,
+    /// O endereço da capa (a chave dela no cache de capas).
+    pub capa: String,
+    /// O que a pessoa faz à mão, dito pelo catálogo, e as etapas do setup do projeto.
+    pub aviso: String,
+    pub passos: Vec<String>,
+    /// O que instalar quer dizer, para a confirmação.
+    pub modo: Modo,
+    /// Por que não dá para instalar por aqui (com `sem_windows`).
+    pub motivo: String,
+    /// O andamento de 0 a 1, quando a instalação o diz assim (download, `progress`).
+    pub fracao: Option<f32>,
+    /// Título, jogo, plataforma e autor em minúsculas, para a busca.
+    pub busca: String,
+}
+
+/// Como um port se instala (ver a confirmação em `recomp_screen`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Modo {
+    /// Baixa o código e roda o script de setup do repositório (recomp-launcher).
+    #[default]
+    Codigo,
+    /// Baixa o pacote pronto da release.
+    Pacote,
+    /// O instalador oficial do Ocarina Recomp.
+    Ocarina,
+    /// O instalador ou o setup do próprio projeto, com janela.
+    Instalador,
+    /// O preparo sem janela do projeto, a partir da cópia.
+    Preparo,
 }
 
 impl Linha {
@@ -280,6 +340,145 @@ pub enum Comando {
     Caminho(String, String),
     Construir(String),
     Cancelar(String),
+    /// O jogo pedido às fontes terminou de baixar em `alvo`: acha a cópia ali, guarda-a
+    /// como a deste port e instala.
+    CopiaBaixada(String, String),
+}
+
+/* ------------------------------------------------------------ as fontes */
+
+/// Os títulos das fontes do Catálogo, prontos para procurar a cópia de um port: o nome
+/// em minúsculas de cada opção e onde ela está em `catalogo` (jogo, opção). Montado uma
+/// vez por catálogo, porque são dezenas de milhares de títulos e o foco muda a cada linha.
+#[derive(Default)]
+pub struct Fontes {
+    nomes: Vec<(String, u32, u32)>,
+}
+
+impl Fontes {
+    pub fn novo(catalogo: &[crate::sources::Entry]) -> Self {
+        let mut nomes = Vec::new();
+        for (j, e) in catalogo.iter().enumerate() {
+            for (o, op) in e.options.iter().enumerate() {
+                nomes.push((sem_apostrofo(&op.title).to_lowercase(), j as u32, o as u32));
+            }
+        }
+        Fontes { nomes }
+    }
+
+    /// As opções de download que parecem ser a cópia deste jogo, as da plataforma dele
+    /// primeiro. O nome inteiro do jogo tem de estar no título; quem confirma é a pessoa,
+    /// que vê o título, a fonte e o tamanho antes de baixar.
+    pub fn ofertas(&self, jogo: &str, plataforma: &str, catalogo: &[crate::sources::Entry]) -> Vec<crate::layout::CatalogueOption> {
+        let quer = distintivas(jogo);
+        let Some(ancora) = quer.iter().max_by_key(|q| q.len()) else { return Vec::new() };
+        let marcas = marcas_da_plataforma(plataforma);
+        let console = !marcas.is_empty();
+        let mut achadas: Vec<(i32, &crate::sources::DownloadOption)> = Vec::new();
+        for (nome, j, o) in self.nomes.iter().filter(|(n, _, _)| n.contains(ancora.as_str())) {
+            let fichas = fichas_do_nome(nome);
+            if !quer.iter().all(|q| fichas.contains(q)) {
+                continue;
+            }
+            let Some(op) = catalogo.get(*j as usize).and_then(|e| e.options.get(*o as usize)) else { continue };
+            // Duas palavras da plataforma ("xbox 360") valem só juntas.
+            let da_plataforma = marcas.iter().any(|m| m.split(' ').all(|p| fichas.contains(p)));
+            let de_pc = ["fitgirl", "dodi", "repack", "gog", "elamigos", "steamrip", "portable"].iter().any(|m| fichas.contains(*m));
+            let base: i32 = if da_plataforma { 100 } else if console && de_pc { -100 } else { 0 };
+            // O que sobra no título além do jogo: outro jogo da série, uma coletânea.
+            let sobra = (fichas.len().saturating_sub(quer.len()) as i32).min(40);
+            achadas.push((base - sobra, op));
+        }
+        achadas.sort_by(|a, b| b.0.cmp(&a.0));
+        achadas.into_iter().take(24).map(|(_, o)| crate::layout::CatalogueOption {
+            source: o.source_name.clone(),
+            title: o.title.clone(),
+            size: o.file_size.clone(),
+            date: o.upload_date.chars().take(10).collect(),
+            uri: o.uri.clone(),
+        }).collect()
+    }
+}
+
+/// Como os títulos das fontes costumam dizer a plataforma de uma cópia. Vazio: jogo de PC.
+fn marcas_da_plataforma(plataforma: &str) -> Vec<&'static str> {
+    let mut m: Vec<&'static str> = match plataforma {
+        "Nintendo 64" => vec!["n64", "nintendo 64"],
+        "Super Nintendo" => vec!["snes", "super nintendo"],
+        "Game Boy Advance" => vec!["gba"],
+        "Game Boy" | "Game Boy Color" => vec!["gbc", "game boy"],
+        "NES" => vec!["nes"],
+        "Genesis" | "32X" => vec!["genesis", "mega drive"],
+        "Nintendo DS" => vec!["nds", "nintendo ds"],
+        "Nintendo 3DS" => vec!["3ds"],
+        "Nintendo Switch" => vec!["switch", "nsw", "ns"],
+        "Nintendo Switch 2" => vec!["switch 2", "ns2", "switch"],
+        "PlayStation" => vec!["ps1", "psx", "playstation"],
+        "PlayStation 2" => vec!["ps2", "playstation 2"],
+        "PlayStation 3" => vec!["ps3", "playstation 3"],
+        "PlayStation Vita" => vec!["vita", "psvita"],
+        "PSP" => vec!["psp"],
+        "GameCube" => vec!["gamecube", "gc", "ngc"],
+        "Wii" => vec!["wii"],
+        "Wii U" => vec!["wiiu", "wii u"],
+        "Dreamcast" => vec!["dreamcast", "dc"],
+        "Xbox" => vec!["xbox"],
+        "Xbox 360" => vec!["xbox 360", "x360", "xbox360", "xbla"],
+        p if p.is_empty() || p.contains("PC") || p.contains("Windows") || p.contains("DOS") => return Vec::new(),
+        _ => vec!["rom", "iso"],
+    };
+    m.extend(extensoes(plataforma).iter().copied().filter(|e| *e != "bin" && *e != "img"));
+    m
+}
+
+/// A cópia dentro do que as fontes baixaram: `alvo` é o arquivo ou a pasta que a fila
+/// entregou. Para um port que lê um arquivo, o maior com a extensão da plataforma; para
+/// um que lê uma pasta, a primeira que tem o que ele procura.
+fn copia_baixada(p: &rl::Port, alvo: &Path) -> Option<PathBuf> {
+    let exts = extensoes(&p.plataforma);
+    let da_plataforma = |c: &Path| c.extension().is_some_and(|e| exts.contains(&e.to_string_lossy().to_lowercase().as_str()));
+    if alvo.is_file() && p.quer_arquivo() && da_plataforma(alvo) {
+        return Some(alvo.to_path_buf());
+    }
+    let raiz = if alvo.is_dir() { alvo.to_path_buf() } else { alvo.parent()?.to_path_buf() };
+    let pastas = subpastas(&raiz, 4, 600);
+    if p.quer_arquivo() {
+        let maior = pastas.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .map(|e| e.path()).filter(|c| c.is_file() && da_plataforma(c))
+            .max_by_key(|c| c.metadata().map(|m| m.len()).unwrap_or(0));
+        if maior.is_some() {
+            return maior;
+        }
+    }
+    if p.quer_pasta() {
+        // Sem nada para conferir, a pasta que a fila entregou é a melhor aposta.
+        return pastas.iter().find(|d| !p.contem.is_empty() && p.confere_copia(d).is_ok()).cloned()
+            .or_else(|| p.contem.is_empty().then(|| raiz.clone()));
+    }
+    None
+}
+
+/// Os downloads pedidos às fontes que ainda não chegaram: endereço → port. Em disco, para
+/// o port ser instalado mesmo que o jogo termine de baixar noutra abertura do Tungsten.
+pub fn esperas() -> HashMap<String, String> {
+    std::fs::read(pasta().join("baixando.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn gravar_esperas(e: &HashMap<String, String>) {
+    let _ = std::fs::create_dir_all(pasta());
+    let _ = std::fs::write(pasta().join("baixando.json"), serde_json::to_vec(e).unwrap_or_default());
+}
+
+/// As plataformas com o nome por extenso, como no catálogo do RecompLauncher.
+fn plataforma_por_extenso(p: &str) -> &str {
+    match p {
+        "N64" => "Nintendo 64",
+        "PS1" => "PlayStation",
+        "PS2" => "PlayStation 2",
+        "PS3" => "PlayStation 3",
+        "Switch 2" => "Nintendo Switch 2",
+        outro => outro,
+    }
 }
 
 struct Partilha {
@@ -512,6 +711,114 @@ fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &
     None
 }
 
+/* ------------------------------------------- a cópia, para o catálogo grande */
+
+fn sem_apostrofo(t: &str) -> String {
+    t.replace(['\'', '\u{2019}'], "")
+}
+
+/// As palavras que distinguem um jogo: as do subtítulo ("Ocarina of Time"), ou as do nome
+/// todo. Os números contam ("Tenkaichi 3" não é o 2).
+fn distintivas(jogo: &str) -> Vec<String> {
+    const COMUNS: [&str; 12] = ["the", "of", "and", "a", "an", "to", "in", "for", "de", "la", "no", "version"];
+    let fichas = |t: &str| -> Vec<String> {
+        sem_apostrofo(t).split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase)
+            .filter(|p| !p.is_empty() && (p.len() >= 2 || p.chars().all(|c| c.is_ascii_digit())) && !COMUNS.contains(&p.as_str())).collect()
+    };
+    let sub = jogo.rsplit_once(':').map(|(_, s)| s).or_else(|| jogo.rsplit_once(" - ").map(|(_, s)| s)).map(fichas).unwrap_or_default();
+    if sub.is_empty() { fichas(jogo) } else { sub }
+}
+
+fn fichas_do_nome(nome: &str) -> std::collections::HashSet<String> {
+    sem_apostrofo(nome).split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|p| !p.is_empty()).collect()
+}
+
+/// As extensões em que a cópia de cada plataforma costuma vir.
+fn extensoes(plataforma: &str) -> &'static [&'static str] {
+    match plataforma {
+        "Nintendo 64" => &["z64", "n64", "v64"],
+        "Super Nintendo" => &["sfc", "smc"],
+        "Game Boy Advance" => &["gba"],
+        "Game Boy" | "Game Boy Color" => &["gb", "gbc"],
+        "NES" => &["nes"],
+        "Genesis" | "32X" => &["md", "gen", "32x", "bin"],
+        "Nintendo DS" => &["nds"],
+        "Nintendo 3DS" => &["3ds", "cia", "cci", "cxi"],
+        "Nintendo Switch" => &["nsp", "xci"],
+        "Nintendo Switch 2" => &["nup", "nsp", "xci"],
+        "PlayStation" => &["cue", "bin", "iso", "chd", "img"],
+        "GameCube" | "Wii" => &["iso", "rvz", "gcm", "wbfs", "ciso"],
+        "Dreamcast" => &["cdi", "gdi", "chd", "iso"],
+        "PSP" => &["iso", "cso"],
+        _ => &["iso"],
+    }
+}
+
+/// Os arquivos de jogo das pastas de sempre e da biblioteca, lidos uma vez por montagem:
+/// com mais de mil ports, procurar pasta por pasta para cada um não cabe.
+#[derive(Default)]
+struct Indice {
+    /// (caminho, extensão, palavras do nome).
+    arquivos: Vec<(PathBuf, String, std::collections::HashSet<String>)>,
+    /// As pastas dos jogos da biblioteca: (pasta, palavras do nome do jogo).
+    pastas: Vec<(PathBuf, std::collections::HashSet<String>)>,
+}
+
+impl Indice {
+    fn por(&mut self, caminho: PathBuf, nome: &str) {
+        const TODAS: [&str; 32] = ["z64", "n64", "v64", "sfc", "smc", "gba", "gb", "gbc", "nes", "md", "gen", "32x", "bin", "nds", "3ds", "cia", "cci", "cxi",
+            "nsp", "xci", "nup", "cue", "iso", "chd", "img", "rvz", "gcm", "wbfs", "cdi", "cso", "gdi", "ciso"];
+        let ext = caminho.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if TODAS.contains(&ext.as_str()) {
+            let mut f = fichas_do_nome(&caminho.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            f.extend(fichas_do_nome(nome));
+            self.arquivos.push((caminho, ext, f));
+        }
+    }
+
+    fn novo(candidatos: &[(String, PathBuf)], comuns: &[PathBuf]) -> Self {
+        let mut i = Indice::default();
+        for (nome, caminho) in candidatos {
+            if caminho.is_file() {
+                i.por(caminho.clone(), nome);
+                if let Some(d) = caminho.parent() { i.pastas.push((d.to_path_buf(), fichas_do_nome(nome))) }
+            } else {
+                i.pastas.push((caminho.clone(), fichas_do_nome(nome)));
+            }
+        }
+        for raiz in comuns {
+            for d in subpastas(raiz, 2, 200) {
+                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                    i.por(e.path(), "");
+                }
+            }
+        }
+        i
+    }
+
+    /// A cópia para este port: (caminho, de onde veio).
+    fn achar(&self, p: &rl::Port) -> Option<(PathBuf, String)> {
+        let quer = distintivas(&p.jogo);
+        if quer.is_empty() {
+            return None;
+        }
+        if p.quer_arquivo() {
+            let exts = extensoes(&p.plataforma);
+            if let Some((c, _, _)) = self.arquivos.iter().find(|(_, e, f)| exts.contains(&e.as_str()) && quer.iter().all(|q| f.contains(q))) {
+                return Some((c.clone(), "Achada no seu PC".into()));
+            }
+        }
+        if p.quer_pasta() && !p.contem.is_empty() {
+            for (d, _) in self.pastas.iter().filter(|(_, f)| quer.iter().all(|q| f.contains(q))) {
+                if p.confere_copia(d).is_ok() {
+                    return Some((d.clone(), "Biblioteca do Tungsten".into()));
+                }
+            }
+        }
+        None
+    }
+}
+
 /* ------------------------------------------------------------- rede */
 
 fn http() -> reqwest::Client {
@@ -738,6 +1045,10 @@ struct Mundo {
     /// Permite cancelar também o download, antes de existir um processo de setup.
     tarefas: HashMap<String, tokio::task::AbortHandle>,
     ev: mpsc::UnboundedSender<Ev>,
+    /// Os ports do catálogo do RecompLauncher.
+    ports: Vec<rl::Port>,
+    /// Há andamento novo ainda não publicado (as linhas de uma build chegam aos montes).
+    sujo: bool,
 }
 
 enum Ev {
@@ -746,6 +1057,10 @@ enum Ev {
     Fim(String, Result<(), String>),
     Processo(String, u32),
     Catalogo(Vec<Item>, String),
+    /// O andamento de 0 a 1 e o que está sendo feito.
+    Fracao(String, f32, String),
+    /// O catálogo do RecompLauncher chegou (ou não: `None`).
+    Ports(Option<Vec<rl::Port>>),
 }
 
 impl Mundo {
@@ -757,8 +1072,67 @@ impl Mundo {
         crate::wake::notify();
     }
 
-    fn linha(&mut self, repo: &str) -> Option<&mut Linha> {
-        self.r.jogos.iter_mut().find(|l| l.repo == repo)
+    fn linha(&mut self, chave: &str) -> Option<&mut Linha> {
+        self.r.jogos.iter_mut().find(|l| l.chave == chave)
+    }
+
+    /// A linha de um port do catálogo do RecompLauncher.
+    fn linha_do_port(&self, p: &rl::Port, instalados: &std::collections::HashSet<String>, indice: &Indice) -> Linha {
+        let modo = p.modo();
+        let mut l = Linha {
+            chave: p.id.clone(),
+            repo: p.repo.clone(),
+            titulo: p.nome.clone(),
+            plataforma: p.plataforma.clone(),
+            nota: p.resumo.clone(),
+            precisa: p.pede(),
+            tag: p.tag.clone(),
+            jogo: p.jogo.clone(),
+            autor: p.autor.clone(),
+            lancado: p.lancado.clone(),
+            tamanho: p.tamanho.clone(),
+            estrelas: p.estrelas,
+            genero: p.genero.clone(),
+            licenca: p.licenca.clone(),
+            capa: p.capa.clone(),
+            aviso: p.nota.clone(),
+            passos: p.passos.clone(),
+            precisa_copia: p.precisa_copia(),
+            situacao_port: match (p.arquivado, p.situacao.as_str()) {
+                (true, _) => "Projeto arquivado".into(),
+                (_, "ended") => "Projeto encerrado".into(),
+                (_, "paused") => "Projeto em pausa".into(),
+                (_, "complete") => "Completo".into(),
+                _ => String::new(),
+            },
+            modo: match modo {
+                rl::Modo::Instalador => Modo::Instalador,
+                rl::Modo::Preparo => Modo::Preparo,
+                _ => Modo::Pacote,
+            },
+            ..Default::default()
+        };
+        if let rl::Modo::Fora(motivo) = modo {
+            l.sem_windows = true;
+            l.motivo = motivo.into();
+        }
+        // O disco só é lido para quem já foi instalado ou teve a cópia escolhida.
+        if instalados.contains(&p.id.to_lowercase()) {
+            let e = ler_estado(&p.id);
+            l.construido = e.construido.clone();
+            l.jogar = e.jogar.iter().filter(|j| Path::new(j).is_file()).map(|j| (p.nome.clone(), j.clone())).collect();
+            if !e.jogo.is_empty() && Path::new(&e.jogo).exists() {
+                l.copia = e.jogo;
+                l.origem = "Você escolheu".into();
+            }
+        }
+        if l.copia.is_empty() && l.precisa_copia && !l.sem_windows {
+            if let Some((c, origem)) = indice.achar(p) {
+                l.copia = c.to_string_lossy().into_owned();
+                l.origem = origem;
+            }
+        }
+        l
     }
 
     /// Refaz as linhas a partir dos itens, guardando o andamento das builds.
@@ -771,14 +1145,23 @@ impl Mundo {
         };
         let comuns = pastas_comuns(&[self.raiz.parent().map(Path::to_path_buf).unwrap_or_default()]);
         let antes = std::mem::take(&mut self.r.jogos);
+        let em_curso: HashMap<&str, &Linha> = antes.iter().filter(|l| l.construindo).map(|l| (l.chave.as_str(), l)).collect();
+        // O que o catálogo do RecompLauncher sabe dos ports que já estavam na aba: a capa e os números.
+        let por_repo: HashMap<String, &rl::Port> = self.ports.iter().map(|p| (p.repo.to_lowercase(), p)).collect();
         let mut linhas = Vec::new();
         for it in &self.itens {
             let e = ler_estado(&it.entrada.repo);
-            let anterior = antes.iter().find(|l| l.repo == it.entrada.repo);
+            let anterior = em_curso.get(it.entrada.repo.as_str()).copied();
             let mut l = Linha {
+                chave: it.entrada.repo.clone(),
+                modo: match &it.manifesto {
+                    Some(m) if m.ocarina() => Modo::Ocarina,
+                    Some(m) if m.pronto.is_some() => Modo::Pacote,
+                    _ => Modo::Codigo,
+                },
                 repo: it.entrada.repo.clone(),
                 titulo: it.entrada.title.clone(),
-                plataforma: it.entrada.platform.clone(),
+                plataforma: plataforma_por_extenso(&it.entrada.platform).to_string(),
                 tag: it.tag.clone(),
                 construido: e.construido.clone(),
                 sem_manifesto: it.manifesto.is_none(),
@@ -803,15 +1186,49 @@ impl Mundo {
                     l.origem = origem;
                 }
             }
-            if let Some(a) = anterior.filter(|a| a.construindo) {
+            if let Some(p) = por_repo.get(&l.repo.to_lowercase()) {
+                l.capa = p.capa.clone();
+                l.estrelas = p.estrelas;
+                l.autor = p.autor.clone();
+                l.jogo = p.jogo.clone();
+                l.lancado = p.lancado.clone();
+                l.tamanho = p.tamanho.clone();
+                l.genero = p.genero.clone();
+                l.licenca = p.licenca.clone();
+                if l.nota.is_empty() { l.nota = p.resumo.clone() }
+            }
+            if let Some(a) = anterior {
                 l.construindo = true;
                 l.passo = a.passo;
                 l.etapa = a.etapa.clone();
+                l.fracao = a.fracao;
             }
             linhas.push(l);
         }
-        // Instalados primeiro, depois por plataforma e nome.
-        linhas.sort_by(|a, b| b.instalado().cmp(&a.instalado()).then(a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase())));
+        // O catálogo do RecompLauncher, menos o que a aba já tinha por conta própria.
+        if !self.ports.is_empty() {
+            let nossos: std::collections::HashSet<String> = self.itens.iter().map(|i| i.entrada.repo.to_lowercase()).collect();
+            let instalados: std::collections::HashSet<String> = std::fs::read_dir(pasta().join("estado")).into_iter().flatten().flatten()
+                .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(str::to_lowercase)).collect();
+            let indice = Indice::novo(candidatos, &comuns);
+            let mut vistos = std::collections::HashSet::new();
+            for p in self.ports.iter().filter(|p| !nossos.contains(&p.repo.to_lowercase())) {
+                if !vistos.insert(p.id.as_str()) { continue }
+                let mut l = self.linha_do_port(p, &instalados, &indice);
+                if let Some(a) = em_curso.get(p.id.as_str()) {
+                    l.construindo = true;
+                    l.passo = a.passo;
+                    l.etapa = a.etapa.clone();
+                    l.fracao = a.fracao;
+                }
+                linhas.push(l);
+            }
+        }
+        for l in &mut linhas {
+            l.busca = format!("{} {} {} {}", l.titulo, l.jogo, l.plataforma, l.autor).to_lowercase();
+        }
+        // Instalados primeiro; depois os mais conhecidos (as estrelas do projeto) e o nome.
+        linhas.sort_by(|a, b| b.instalado().cmp(&a.instalado()).then(b.estrelas.cmp(&a.estrelas)).then_with(|| a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase())));
         self.r.jogos = linhas;
         self.r.raiz = self.raiz.to_string_lossy().into_owned();
     }
@@ -820,7 +1237,7 @@ impl Mundo {
         if self.tarefas.contains_key(&repo) || self.linha(&repo).is_some_and(|l| l.construindo) {
             return;
         }
-        let Some(it) = self.itens.iter().find(|i| i.entrada.repo == repo).cloned() else { return };
+        let Some(it) = self.itens.iter().find(|i| i.entrada.repo == repo).cloned() else { return self.construir_port(repo) };
         let Some(m) = it.manifesto.clone() else { return };
         let copia = self.linha(&repo).map(|l| l.copia.clone()).unwrap_or_default();
         if m.pronto.is_some() {
@@ -881,6 +1298,58 @@ impl Mundo {
             let _ = ev.send(Ev::Fim(repo, r));
         });
         self.tarefas.insert(chave, tarefa.abort_handle());
+    }
+}
+
+impl Mundo {
+    /// Instala um port do catálogo do RecompLauncher.
+    fn construir_port(&mut self, chave: String) {
+        let Some(p) = self.ports.iter().find(|p| p.id == chave).cloned() else { return };
+        let copia = self.linha(&chave).map(|l| l.copia.clone()).unwrap_or_default();
+        let falta = match p.modo() {
+            rl::Modo::Fora(motivo) => Some(format!("{motivo}.")),
+            _ if p.precisa_copia() && copia.is_empty() => Some(format!("Falta a cópia: {}.", p.pede())),
+            _ => None,
+        };
+        if let Some(erro) = falta {
+            if let Some(l) = self.linha(&chave) { l.erro = erro }
+            return self.publicar();
+        }
+        if let Some(l) = self.linha(&chave) {
+            l.construindo = true;
+            l.passo = (0, 0);
+            l.fracao = Some(0.0);
+            l.etapa = "Procurando o pacote para Windows".into();
+            l.erro.clear();
+        }
+        self.publicar();
+        let (raiz, ev) = (self.raiz.clone(), self.ev.clone());
+        let k = chave.clone();
+        let tarefa = tokio::spawn(async move {
+            let dir = raiz.join(&p.id);
+            let r = rl::instalar(&p, &copia, &dir, &k, &ev).await.map(|f| gravar_estado(&p.id, &Estado { jogo: copia, construido: f.tag, jogar: f.jogar }));
+            let _ = ev.send(Ev::Fim(k, r));
+        });
+        self.tarefas.insert(chave, tarefa.abort_handle());
+    }
+
+    /// A pessoa disse onde está a cópia de um port do catálogo (ou, num port com
+    /// instalador próprio, onde ele pôs o jogo). Devolve o erro para a linha.
+    fn caminho_do_port(&mut self, p: &rl::Port, caminho: &str) -> String {
+        let dir = self.raiz.join(&p.id);
+        if p.modo() == rl::Modo::Instalador && !p.precisa_copia() {
+            if !Path::new(caminho).exists() {
+                return "Esse caminho não existe.".into();
+            }
+            return match rl::adotar(p, &dir, caminho) {
+                Some(f) => { gravar_estado(&p.id, &Estado { jogo: caminho.into(), construido: f.tag, jogar: f.jogar }); String::new() }
+                None => format!("Não achei {} nessa pasta.", if p.depois.is_empty() { "o jogo" } else { &p.depois }),
+            };
+        }
+        let mut e = ler_estado(&p.id);
+        e.jogo = caminho.to_string();
+        gravar_estado(&p.id, &e);
+        p.confere_copia(Path::new(caminho)).err().unwrap_or_default()
     }
 }
 
@@ -1008,11 +1477,21 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
         guardado.itens
     };
     juntar_extras(&mut itens);
-    let mut m = Mundo { partilha, r: Retrato::default(), itens, raiz: pasta().join("jogos"), builds: HashMap::new(), tarefas: HashMap::new(), ev: ev_tx.clone() };
+    let ports_guardados: GuardadoPorts = std::fs::read(pasta().join("recomplauncher.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut ports_quando = ports_guardados.quando;
+    let mut m = Mundo { partilha, r: Retrato::default(), itens, raiz: pasta().join("jogos"), builds: HashMap::new(), tarefas: HashMap::new(), ev: ev_tx.clone(),
+        ports: ports_guardados.ports, sujo: false };
     let mut candidatos: Vec<(String, PathBuf)> = Vec::new();
     let mut baixando = false;
+    let mut baixando_ports = false;
+    let mut relogio = tokio::time::interval(std::time::Duration::from_millis(120));
+    relogio.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = relogio.tick(), if m.sujo => {
+                m.sujo = false;
+                m.publicar();
+            }
             c = rx.recv() => {
                 let Some(c) = c else { break };
                 match c {
@@ -1036,10 +1515,26 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                                 let _ = ev.send(Ev::Catalogo(itens, aviso));
                             });
                         }
+                        // O catálogo do RecompLauncher tem a validade dele: um endereço só, sem o limite do GitHub.
+                        if (atualizar || m.ports.is_empty() || agora().saturating_sub(ports_quando) > VALIDADE) && !baixando_ports {
+                            baixando_ports = true;
+                            m.r.carregando = true;
+                            let (antes, ev) = (m.ports.clone(), ev_tx.clone());
+                            tokio::spawn(async move {
+                                let _ = ev.send(Ev::Ports(rl::baixar(&http(), &antes).await));
+                            });
+                        }
                         m.publicar();
                     }
                     Comando::Caminho(repo, caminho) => {
                         let caminho = caminho.trim().trim_matches('"').to_string();
+                        if let Some(p) = m.ports.iter().find(|p| p.id == repo).cloned().filter(|_| !m.itens.iter().any(|i| i.entrada.repo == repo)) {
+                            let erro = m.caminho_do_port(&p, &caminho);
+                            m.montar(&candidatos);
+                            if let Some(l) = m.linha(&repo) { l.erro = erro }
+                            m.publicar();
+                            continue;
+                        }
                         let mut e = ler_estado(&repo);
                         e.jogo = caminho.clone();
                         gravar_estado(&repo, &e);
@@ -1058,6 +1553,31 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                             } else {
                                 String::new()
                             };
+                        }
+                        m.publicar();
+                    }
+                    Comando::CopiaBaixada(chave, alvo) => {
+                        let alvo = PathBuf::from(alvo);
+                        if let Some(p) = m.ports.iter().find(|p| p.id == chave).cloned().filter(|_| !m.itens.iter().any(|i| i.entrada.repo == chave)) {
+                            let erro = match copia_baixada(&p, &alvo) {
+                                Some(c) => m.caminho_do_port(&p, &c.to_string_lossy()),
+                                None => format!("O download terminou em {}, mas não achei ali a cópia que o port lê ({}). Aperte A para dizer onde ela está.", alvo.display(), p.pede()),
+                            };
+                            m.montar(&candidatos);
+                            if erro.is_empty() {
+                                m.construir(chave);
+                            } else if let Some(l) = m.linha(&chave) {
+                                l.erro = erro;
+                            }
+                        } else {
+                            // Os ports antigos da aba conferem a cópia na remontagem.
+                            let mut e = ler_estado(&chave);
+                            e.jogo = alvo.to_string_lossy().into_owned();
+                            gravar_estado(&chave, &e);
+                            m.montar(&candidatos);
+                            if m.linha(&chave).is_some_and(|l| !l.copia.is_empty()) {
+                                m.construir(chave);
+                            }
                         }
                         m.publicar();
                     }
@@ -1090,7 +1610,33 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                         if let Some(l) = m.linha(&repo) {
                             if t > 0 { l.passo = (n, t); }
                             l.etapa = texto;
+                            l.fracao = None;
                         }
+                        m.sujo = true;
+                    }
+                    Ev::Fracao(chave, f, texto) => {
+                        if let Some(l) = m.linha(&chave) {
+                            l.fracao = Some(f);
+                            if !texto.is_empty() { l.etapa = texto }
+                        }
+                        m.sujo = true;
+                    }
+                    Ev::Ports(novos) => {
+                        baixando_ports = false;
+                        match novos {
+                            Some(ports) => {
+                                ports_quando = agora();
+                                let _ = std::fs::create_dir_all(pasta());
+                                if let Ok(j) = serde_json::to_vec(&GuardadoPorts { quando: ports_quando, ports: ports.clone() }) {
+                                    let _ = std::fs::write(pasta().join("recomplauncher.json"), j);
+                                }
+                                m.ports = ports;
+                            }
+                            None if m.ports.is_empty() => m.r.aviso = "Sem conexão com o catálogo do RecompLauncher: só os ports da própria aba.".into(),
+                            None => {}
+                        }
+                        m.r.carregando = baixando;
+                        m.montar(&candidatos);
                         m.publicar();
                     }
                     Ev::Linha(repo, texto) => {
@@ -1098,7 +1644,7 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                         if let Some(l) = m.linha(&repo) {
                             if l.passo.1 == 0 { l.etapa = texto; }
                         }
-                        m.publicar();
+                        m.sujo = true;
                     }
                     Ev::Fim(repo, r) => {
                         m.builds.remove(&repo);
@@ -1106,6 +1652,7 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                         m.montar(&candidatos);
                         if let Some(l) = m.linha(&repo) {
                             l.construindo = false;
+                            l.fracao = None;
                             if let Err(e) = r { l.erro = e; }
                         }
                         m.publicar();
@@ -1117,7 +1664,7 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                         if let Ok(j) = serde_json::to_vec(&Guardado { quando: agora(), itens: m.itens.clone() }) {
                             let _ = std::fs::write(pasta().join("catalogo.json"), j);
                         }
-                        m.r.carregando = false;
+                        m.r.carregando = baixando_ports;
                         m.r.aviso = aviso;
                         m.montar(&candidatos);
                         m.publicar();
@@ -1142,6 +1689,59 @@ impl SemJanela for std::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn as_fontes_oferecem_a_copia_da_plataforma_primeiro() {
+        let op = |t: &str| crate::sources::DownloadOption { title: t.into(), uri: format!("magnet:?xt={t}"), source_name: "F".into(), ..Default::default() };
+        let catalogo = vec![
+            crate::sources::Entry { title: "Sonic Unleashed".into(), options: vec![op("Sonic Unleashed [FitGirl Repack]"), op("Sonic Unleashed (Xbox 360) [ISO]")], ..Default::default() },
+            crate::sources::Entry { title: "Sonic Generations".into(), options: vec![op("Sonic Generations v1.0")], ..Default::default() },
+            crate::sources::Entry { title: "Zelda".into(), options: vec![op("The Legend of Zelda: Ocarina of Time (2026) [NUP]"), op("The Legend of Zelda Majoras Mask")], ..Default::default() },
+        ];
+        let f = Fontes::novo(&catalogo);
+        let o = f.ofertas("Sonic Unleashed", "Xbox 360", &catalogo);
+        assert_eq!(o.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Sonic Unleashed (Xbox 360) [ISO]", "Sonic Unleashed [FitGirl Repack]"]);
+        let o = f.ofertas("The Legend of Zelda: Ocarina of Time", "Nintendo Switch 2", &catalogo);
+        assert_eq!(o.len(), 1);
+        assert!(o[0].title.contains("[NUP]") && o[0].uri.starts_with("magnet:"));
+        assert!(f.ofertas("Banjo-Kazooie", "Nintendo 64", &catalogo).is_empty());
+    }
+
+    /// As fontes cadastradas neste PC, de verdade: `VITRINE_JOGOS="Jogo|Plataforma;..."`.
+    #[test]
+    #[ignore]
+    fn fontes_de_verdade() {
+        let fontes = crate::sources::Catalogue::open().all_cached();
+        let catalogo = crate::sources::group_by_game(&fontes, None);
+        let f = Fontes::novo(&catalogo);
+        println!("{} fontes · {} jogos · {} opções", fontes.len(), catalogo.len(), f.nomes.len());
+        for s in &fontes { println!("  fonte {} · {} títulos", s.name, s.downloads.len()) }
+        let pedidos = std::env::var("VITRINE_JOGOS").unwrap_or_else(|_| "Sonic Unleashed|Xbox 360;Skate 3|Xbox 360;The Legend of Zelda: Ocarina of Time|Nintendo Switch 2".into());
+        for pedido in pedidos.split(';') {
+            let (jogo, plataforma) = pedido.split_once('|').unwrap_or((pedido, ""));
+            let agora = std::time::Instant::now();
+            let o = f.ofertas(jogo, plataforma, &catalogo);
+            println!("{jogo} ({plataforma}): {} ofertas em {:?}", o.len(), agora.elapsed());
+            for o in o.iter().take(6) { println!("    {} · {} · {} · {}", o.title, o.source, o.size, o.uri.chars().take(28).collect::<String>()) }
+        }
+    }
+
+    #[test]
+    fn a_copia_baixada_e_achada_dentro_da_pasta_da_fila() {
+        let d = std::env::temp_dir().join(format!("vitrine-recomp-baixada-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Jogo [NUP]").join("dentro")).unwrap();
+        std::fs::write(d.join("Jogo [NUP]").join("leia.txt"), b"x").unwrap();
+        std::fs::write(d.join("Jogo [NUP]").join("dentro").join("jogo.nup"), vec![0u8; 64]).unwrap();
+        std::fs::write(d.join("Jogo [NUP]").join("dentro").join("update.nsp"), vec![0u8; 8]).unwrap();
+        let p = rl::Port { plataforma: "Nintendo Switch 2".into(), aceita: "file".into(), ..Default::default() };
+        assert_eq!(copia_baixada(&p, &d.join("Jogo [NUP]")), Some(d.join("Jogo [NUP]").join("dentro").join("jogo.nup")));
+        // A fila às vezes entrega um arquivo da pasta: a busca é na pasta dele.
+        assert_eq!(copia_baixada(&p, &d.join("Jogo [NUP]").join("leia.txt")), Some(d.join("Jogo [NUP]").join("dentro").join("jogo.nup")));
+        let n64 = rl::Port { plataforma: "Nintendo 64".into(), aceita: "file".into(), ..Default::default() };
+        assert_eq!(copia_baixada(&n64, &d.join("Jogo [NUP]")), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn os_ports_prontos_entram_no_catalogo() {
@@ -1232,6 +1832,92 @@ mod tests {
         println!("tag {tag} · jogar {jogar:?}");
         assert!(jogar.iter().any(|(_, p)| p.ends_with("Zelda64Recompiled.exe")));
         assert!(dir.join("portable.txt").is_file());
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn a_copia_certa_para_cada_port_do_catalogo() {
+        assert_eq!(distintivas("The Legend of Zelda: Ocarina of Time"), ["ocarina", "time"]);
+        assert_eq!(distintivas("Dragon Ball Z: Budokai Tenkaichi 3"), ["budokai", "tenkaichi", "3"]);
+        assert_eq!(distintivas("Banjo-Kazooie"), ["banjo", "kazooie"]);
+        assert_eq!(distintivas("The Legend of Zelda: Majora's Mask"), ["majoras", "mask"]);
+        let base = std::env::temp_dir().join(format!("vitrine-recomp-indice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("roms")).unwrap();
+        for n in ["roms/Legend of Zelda, The - Ocarina of Time (USA).z64", "roms/Legend of Zelda, The - Majora's Mask (USA).z64",
+            "Zelda Ocarina of Time NS2.nup", "roms/Budokai Tenkaichi 2 (USA).iso", "leia.txt"] {
+            std::fs::write(base.join(n), b"x").unwrap();
+        }
+        std::fs::create_dir_all(base.join("Bloodborne")).unwrap();
+        std::fs::write(base.join("Bloodborne/eboot.bin"), b"x").unwrap();
+        let candidatos = vec![("Bloodborne".to_string(), base.join("Bloodborne")), ("Outro Jogo".to_string(), base.join("roms"))];
+        let i = Indice::novo(&candidatos, &[base.clone()]);
+        assert_eq!(i.arquivos.len(), 5, "só o que tem cara de ROM ou disco (o eboot.bin conta, o leia.txt não)");
+        let port = |jogo: &str, plataforma: &str, aceita: &str, contem: &[&str]| rl::Port {
+            jogo: jogo.into(), plataforma: plataforma.into(), aceita: aceita.into(), contem: contem.iter().map(|c| c.to_string()).collect(), ..Default::default() };
+        let nome = |a: Option<(PathBuf, String)>| a.map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned());
+        // A mesma história em duas plataformas: cada port pega a cópia da sua.
+        assert_eq!(nome(i.achar(&port("The Legend of Zelda: Ocarina of Time", "Nintendo 64", "file", &[]))).as_deref(), Some("Legend of Zelda, The - Ocarina of Time (USA).z64"));
+        assert_eq!(nome(i.achar(&port("The Legend of Zelda: Ocarina of Time", "Nintendo Switch 2", "file", &[]))).as_deref(), Some("Zelda Ocarina of Time NS2.nup"));
+        assert_eq!(nome(i.achar(&port("The Legend of Zelda: Majora's Mask", "Nintendo 64", "file", &[]))).as_deref(), Some("Legend of Zelda, The - Majora's Mask (USA).z64"));
+        assert_eq!(i.achar(&port("Dragon Ball Z: Budokai Tenkaichi 3", "PlayStation 2", "iso", &[])), None, "o 2 não é o 3");
+        // Pasta de jogo instalado: só com o arquivo que o port procura.
+        assert_eq!(nome(i.achar(&port("Bloodborne", "PlayStation 4", "folder", &["eboot.bin"]))).as_deref(), Some("Bloodborne"));
+        assert_eq!(i.achar(&port("Bloodborne", "PlayStation 4", "folder", &["param.sfo"])), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Baixa o catálogo de verdade do RecompLauncher e confere o Hookshot (o manifesto
+    /// vem do repositório dele). `-- --ignored catalogo_de_verdade --nocapture`.
+    #[test]
+    #[ignore]
+    fn catalogo_de_verdade() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ports = rt.block_on(rl::baixar(&http(), &[])).expect("o catálogo");
+        let conta = |m: fn(&rl::Modo) -> bool| ports.iter().filter(|p| m(&p.modo())).count();
+        println!("{} ports · prontos {} · instalador {} · preparo {} · fora {}", ports.len(),
+            conta(|m| *m == rl::Modo::Pronto), conta(|m| *m == rl::Modo::Instalador), conta(|m| *m == rl::Modo::Preparo), conta(|m| matches!(m, rl::Modo::Fora(_))));
+        println!("precisam da cópia antes: {} · com capa: {}", ports.iter().filter(|p| p.precisa_copia()).count(), ports.iter().filter(|p| !p.capa.is_empty()).count());
+        assert!(ports.len() > 1000);
+        let h = ports.iter().find(|p| p.id == "hookshot").expect("Hookshot");
+        println!("hookshot {} {} {} · {:?} · {}", h.tag, h.arquivo, h.sha256, h.modo(), h.pede());
+        assert_eq!(h.repo, "NotRexed/Hookshot");
+        assert!(h.modo() == rl::Modo::Preparo && h.precisa_copia(), "o manifesto do repositório traz o preparo");
+        assert!(!h.capa.is_empty());
+    }
+
+    /// Instala de verdade um port pronto do catálogo (baixa o pacote real, confere o
+    /// SHA-256, abre e acha o executável). `-- --ignored port_de_verdade --nocapture`;
+    /// `VITRINE_PORT=<id>` escolhe outro.
+    #[test]
+    #[ignore]
+    fn port_de_verdade() {
+        let id = std::env::var("VITRINE_PORT").unwrap_or_else(|_| "banjorecomp".into());
+        let raiz = std::env::temp_dir().join(format!("vitrine-rl-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ports = rt.block_on(rl::baixar(&http(), &[])).expect("o catálogo");
+        let p = ports.iter().find(|p| p.id == id).expect("o port");
+        println!("{} {} · {} · {:?} · precisa da cópia: {}", p.nome, p.tag, if p.arquivo.is_empty() { &p.glob } else { &p.arquivo }, p.modo(), p.precisa_copia());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let dir = raiz.join(&p.id);
+        // `VITRINE_COPIA=<caminho>`: a cópia, para os ports que a pedem antes.
+        let copia = std::env::var("VITRINE_COPIA").unwrap_or_default();
+        let feito = rt.block_on(rl::instalar(p, &copia, &dir, &p.id, &tx));
+        drop(tx);
+        let mut ditos: Vec<String> = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let Ev::Fracao(_, f, texto) = e { ditos.push(format!("{:.0}% {texto}", f * 100.0)); }
+        }
+        ditos.dedup_by(|a, b| a.split(':').next() == b.split(':').next());
+        for d in ditos.iter().rev().take(12).rev() { println!("andamento: {d}"); }
+        let feito = feito.expect("instalação");
+        println!("tag {} · jogar {:?}", feito.tag, feito.jogar);
+        assert!(feito.jogar.iter().all(|j| Path::new(j).is_file()) && !feito.jogar.is_empty());
+        let receita = rl::receita(&feito.jogar[0]).expect("a receita de abrir");
+        println!("receita {receita:?}");
+        let _ = std::fs::remove_file(rl::arquivo_receita(&feito.jogar[0]));
+        assert!(!dir.join(".baixando").exists() && !dir.join(".abrindo").exists());
         let _ = std::fs::remove_dir_all(&raiz);
     }
 

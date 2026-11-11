@@ -10,6 +10,7 @@ pub mod import_account;
 pub mod prepare_launch;
 pub mod package_files;
 pub mod offline_pc;
+pub mod commerce_probe;
 pub mod profile;
 pub mod social;
 pub mod game_activity;

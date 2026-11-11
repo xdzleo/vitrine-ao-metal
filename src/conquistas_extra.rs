@@ -932,3 +932,21 @@ mod tests {
         assert!(icon.starts_with(&[0xff, 0xd8]));
     }
 }
+
+#[cfg(test)]
+mod nomes_por_idioma {
+    /// Só lê a página pública da Steam. `-- --ignored nomes_em_ingles_e_portugues --nocapture`.
+    #[test]
+    #[ignore = "usa a rede"]
+    fn nomes_em_ingles_e_portugues() {
+        let en = super::steam_schema_lang(1091500, "english");
+        let pt = super::steam_schema_lang(1091500, "brazilian");
+        println!("{} em inglês, {} em português", en.len(), pt.len());
+        let mut ids: Vec<_> = en.keys().cloned().collect();
+        ids.sort();
+        for id in ids.iter().take(4) {
+            println!("{id}: {:?} / {:?}", en[id].title, pt.get(id).map(|i| i.title.clone()));
+        }
+        assert!(!en.is_empty() && en.len() == pt.len());
+    }
+}

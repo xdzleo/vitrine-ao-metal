@@ -76,8 +76,7 @@ unsafe fn covers_monitor(hwnd: HWND) -> bool {
     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     if !GetMonitorInfoW(monitor, &mut info).as_bool() { return false; }
-    let m = info.rcMonitor;
-    rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
+    crate::monitors::covers(rect, crate::monitors::client_on_screen(hwnd), info.rcMonitor)
 }
 
 /// As classes das janelas-filhas visíveis (no máximo 64: o bastante para decidir).

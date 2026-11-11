@@ -132,7 +132,23 @@ impl Service {
             let mut fixture_output = "fixture-tv".to_owned();
             for command in commands {
                 let event = match command {
-                    Command::Read(Page::Emulators)=>{emulation=crate::emulators::Browser::default();match emulation.run(crate::emulators::Work::Home){Ok(out)=>Event::Snapshot(out.snapshot),Err(e)=>Event::Message(Page::Emulators,e)}},
+                    Command::Read(Page::Emulators)=>{
+                        emulation=crate::emulators::Browser::default();
+                        let mut primeiro=emulation.run(crate::emulators::Work::Home);
+                        /* AS VERSÕES NOVAS VÊM DA REDE, DEPOIS DA TELA: a lista aparece já,
+                         * com o que se sabia, e é refeita quando os canais oficiais respondem.
+                         * Uma vez a cada seis horas; no resto, é só o arquivo guardado. */
+                        if crate::emu_baixar::versoes_vencidas(){
+                            if let Ok(out)=&primeiro{
+                                let _=events.send(Event::Snapshot(out.snapshot.clone()));
+                                unsafe{let _=PostMessageW(HWND(hwnd as *mut _),WM_UPDATE,windows::Win32::Foundation::WPARAM(0),windows::Win32::Foundation::LPARAM(0));}
+                            }
+                            crate::emu_baixar::conferir_versoes();
+                            emulation=crate::emulators::Browser::default();
+                            primeiro=emulation.run(crate::emulators::Work::Home);
+                        }
+                        match primeiro{Ok(out)=>Event::Snapshot(out.snapshot),Err(e)=>Event::Message(Page::Emulators,e)}
+                    },
                     Command::Emulator(work)=>match emulation.run_with(work,&|message|{
                         let _=events.send(Event::Progress(Page::Emulators,message));
                         unsafe{let _=PostMessageW(HWND(hwnd as *mut _),WM_UPDATE,windows::Win32::Foundation::WPARAM(0),windows::Win32::Foundation::LPARAM(0));}

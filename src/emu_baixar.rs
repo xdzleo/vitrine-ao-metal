@@ -44,14 +44,138 @@ fn http(url: &str) -> Result<Vec<u8>, String> {
     })
 }
 
-/// Endereço do pacote mais recente e um nome para o arquivo.
-fn pacote(system: System) -> Result<(String, String), String> {
+/* --------------------------------------------------------------- versões */
+
+/// Uma versão publicada de um emulador: o nome dela e quando saiu (ISO, "" se o canal
+/// não diz). Os que publicam sempre na mesma etiqueta ("latest") são ditos pela data.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Versao {
+    pub versao: String,
+    pub data: String,
+}
+
+/// O que se sabe das últimas versões, guardado para a tela não esperar a rede.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Ultimas {
+    /// Quando foi conferido, em segundos desde 1970.
+    quando: u64,
+    versoes: std::collections::BTreeMap<String, Versao>,
+}
+
+/// De quanto em quanto tempo as versões são conferidas de novo.
+const VALIDADE: u64 = 6 * 3600;
+
+fn agora() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn ler<T: serde::de::DeserializeOwned + Default>(nome: &str) -> T {
+    std::fs::read(pasta().join(nome)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn gravar<T: serde::Serialize>(nome: &str, v: &T) {
+    let _ = std::fs::create_dir_all(pasta());
+    let _ = std::fs::write(pasta().join(nome), serde_json::to_vec_pretty(v).unwrap_or_default());
+}
+
+/// As versões que o Tungsten instalou, por emulador.
+fn instaladas() -> std::collections::BTreeMap<String, Versao> {
+    ler("instaladas.json")
+}
+
+fn anotar_instalada(nome: &str, v: &Versao) {
+    let mut i = instaladas();
+    i.insert(nome.to_string(), v.clone());
+    gravar("instaladas.json", &i);
+    // O que acabou de ser instalado é, por definição, a última que se conhece.
+    let mut u: Ultimas = ler("ultimas.json");
+    u.versoes.insert(nome.to_string(), v.clone());
+    gravar("ultimas.json", &u);
+}
+
+/// Já passou do prazo de conferir as versões de novo?
+pub fn versoes_vencidas() -> bool {
+    agora().saturating_sub(ler::<Ultimas>("ultimas.json").quando) > VALIDADE
+}
+
+/// Pergunta a cada canal oficial qual é a última versão, todos ao mesmo tempo, e guarda.
+/// Fala com a rede: nunca na thread que desenha.
+pub fn conferir_versoes() {
+    let mut u: Ultimas = ler("ultimas.json");
+    let achadas: Vec<(String, Versao)> = std::thread::scope(|s| {
+        let mut fios: Vec<_> = System::STANDALONE.into_iter()
+            .map(|system| s.spawn(move || publicado(system).ok().map(|(_, _, v)| (system.emulator().to_string(), v))))
+            .collect();
+        fios.push(s.spawn(|| retroarch_version().ok().map(|v| ("RetroArch".to_string(), Versao { versao: v, data: String::new() }))));
+        fios.into_iter().filter_map(|f| f.join().ok().flatten()).collect()
+    });
+    // Sem rede nada chega: a data não anda, e a próxima abertura tenta de novo.
+    if achadas.is_empty() {
+        return;
+    }
+    u.versoes.extend(achadas);
+    u.quando = agora();
+    gravar("ultimas.json", &u);
+}
+
+/// "2026-10-18T09:30:00Z" em segundos desde 1970.
+fn segundos(iso: &str) -> Option<u64> {
+    let n = |a: usize, b: usize| iso.get(a..b)?.parse::<i64>().ok();
+    let (ano, mes, dia) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
+    let (h, m, s) = (n(11, 13).unwrap_or(0), n(14, 16).unwrap_or(0), n(17, 19).unwrap_or(0));
+    // Dias desde 1970 pelo calendário civil (Howard Hinnant).
+    let a = if mes <= 2 { ano - 1 } else { ano };
+    let era = a.div_euclid(400);
+    let yoe = a - era * 400;
+    let doy = (153 * (if mes > 2 { mes - 3 } else { mes + 9 }) + 2) / 5 + dia - 1;
+    let dias = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    u64::try_from(dias * 86400 + h * 3600 + m * 60 + s).ok()
+}
+
+/// A versão instalada de um emulador ("" quando não foi o Tungsten que o instalou) e a
+/// nova, se há uma atualização pendente.
+///
+/// COMO SE SABE, SEM A ANOTAÇÃO: um emulador instalado antes de o Tungsten anotar versões
+/// (ou escolhido à mão) não diz qual é. Aí vale a data: se o executável chegou a este PC
+/// antes de a última versão ser publicada, há uma mais nova.
+pub fn atualizacao(nome: &str, exe: &Path) -> (String, Option<String>) {
+    let ultimas: Ultimas = ler("ultimas.json");
+    let ultima = ultimas.versoes.get(nome);
+    let nossa = exe.starts_with(pasta());
+    let instalada = instaladas().get(nome).filter(|_| nossa).cloned();
+    match (instalada, ultima) {
+        (Some(i), Some(u)) => {
+            let nova = (!u.versao.is_empty() && u.versao != i.versao).then(|| u.versao.clone());
+            (i.versao, nova)
+        }
+        (Some(i), None) => (i.versao, None),
+        (None, Some(u)) => {
+            let chegou = exe.metadata().ok().and_then(|m| m.created().or_else(|_| m.modified()).ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+            let nova = match (chegou, segundos(&u.data)) {
+                (Some(c), Some(p)) if c < p => Some(u.versao.clone()),
+                _ => None,
+            };
+            (String::new(), nova)
+        }
+        (None, None) => (String::new(), None),
+    }
+}
+
+/// Endereço do pacote mais recente, um nome para o arquivo e a versão dele.
+fn publicado(system: System) -> Result<(String, String, Versao), String> {
     if system == System::Switch {
         let json: serde_json::Value =
             serde_json::from_slice(&http("https://update.ryujinx.app/latest/query?os=win&arch=x64&rc=stable")?)
                 .map_err(|_| "resposta inesperada do Ryujinx")?;
         let url = json["download_url"].as_str().ok_or("o Ryujinx não informou o pacote")?;
-        return Ok((url.to_string(), "ryujinx.zip".into()));
+        // A versão vem no campo dela ou, na falta, no nome do pacote ("ryujinx-1.3.3-win_x64.zip").
+        let versao = ["tag", "version", "tag_name"].iter().find_map(|c| json[*c].as_str()).map(str::to_string)
+            .or_else(|| url.rsplit('/').next().and_then(|n| n.split('-').find(|p| p.chars().next().is_some_and(|c| c.is_ascii_digit()))).map(str::to_string))
+            .unwrap_or_default();
+        return Ok((url.to_string(), "ryujinx.zip".into(), Versao { versao, data: String::new() }));
     }
     let repo = match system {
         System::Ps1 => "stenzek/duckstation",
@@ -75,16 +199,28 @@ fn pacote(system: System) -> Result<(String, String), String> {
             _ => false,
         }
     };
-    json["assets"]
+    let etiqueta = json["tag_name"].as_str().unwrap_or_default();
+    let (url, nome, data) = json["assets"]
         .as_array()
         .into_iter()
         .flatten()
         .find_map(|a| {
             let nome = a["name"].as_str()?;
-            serve(nome).then(|| (a["browser_download_url"].as_str().map(str::to_string), nome.to_string()))
+            let data = a["updated_at"].as_str().or(json["published_at"].as_str()).unwrap_or_default();
+            serve(nome).then(|| (a["browser_download_url"].as_str().map(str::to_string), nome.to_string(), data.to_string()))
         })
-        .and_then(|(url, nome)| url.map(|u| (u, nome)))
-        .ok_or_else(|| format!("a última versão do {} não tem pacote para Windows", system.emulator()))
+        .and_then(|(url, nome, data)| url.map(|u| (u, nome, data)))
+        .ok_or_else(|| format!("a última versão do {} não tem pacote para Windows", system.emulator()))?;
+    // Uma etiqueta que nunca muda ("latest", "preview") não diz a versão: a data diz.
+    // Nem uma que é o código inteiro do commit ("build-a90588e7ee8d…", do RPCS3).
+    let fixa = etiqueta.is_empty() || !etiqueta.chars().any(|c| c.is_ascii_digit()) || etiqueta.len() > 16;
+    let versao = if fixa { data.chars().take(10).collect() } else { etiqueta.to_string() };
+    Ok((url, nome, Versao { versao, data }))
+}
+
+/// Endereço do pacote mais recente e um nome para o arquivo.
+fn pacote(system: System) -> Result<(String, String), String> {
+    publicado(system).map(|(url, arquivo, _)| (url, arquivo))
 }
 
 /// Move o conteúdo de `de` para dentro de `para`, substituindo arquivo por
@@ -169,7 +305,7 @@ pub fn frase_bios(system: System, exe: &Path) -> String {
 pub fn instalar(system: System, aviso: &dyn Fn(String)) -> Result<PathBuf, String> {
     let nome = system.emulator();
     aviso(format!("Procurando a versão mais recente do {nome}…"));
-    let (url, arquivo) = pacote(system)?;
+    let (url, arquivo, versao) = publicado(system)?;
     let destino = pasta().join(nome);
     let novo = pasta().join(format!(".{nome}-novo"));
     let _ = std::fs::remove_dir_all(&novo);
@@ -214,6 +350,7 @@ pub fn instalar(system: System, aviso: &dyn Fn(String)) -> Result<PathBuf, Strin
             aviso(format!("RPCS3 instalado, mas o firmware não: {e}"));
         }
     }
+    anotar_instalada(nome, &versao);
     Ok(exe)
 }
 
@@ -279,6 +416,31 @@ fn firmware_ps3(exe: &Path, aviso: &dyn Fn(String)) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_data_iso_vira_segundos() {
+        assert_eq!(segundos("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(segundos("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(segundos("2026-11-11T15:30:10Z"), Some(1_794_411_010));
+        assert_eq!(segundos("2026-11-11"), Some(1_794_355_200));
+        assert_eq!(segundos("latest"), None);
+    }
+
+    /// As versões de verdade, dos canais oficiais (fala com a rede).
+    #[test]
+    #[ignore]
+    fn versoes_de_verdade() {
+        conferir_versoes();
+        let u: Ultimas = ler("ultimas.json");
+        let config = crate::emulators::Config::load();
+        for (nome, v) in &u.versoes { println!("ultima {nome}: {} ({})", v.versao, v.data) }
+        for system in System::STANDALONE {
+            let exe = config.setups.iter().find(|s| s.system == system).map(|s| s.executable.clone()).unwrap_or_default();
+            println!("{} · {} · {:?}", system.emulator(), exe.display(), atualizacao(system.emulator(), &exe));
+        }
+        println!("RetroArch · {:?}", atualizacao("RetroArch", &config.retroarch));
+        assert!(u.versoes.len() >= 5, "quase todos os canais responderam");
+    }
 
     /// Baixa o Lichii de verdade (release oficial) numa pasta temporária e confere o
     /// executável e o modo portátil. `-- --ignored lichii_de_verdade`.
@@ -455,6 +617,7 @@ pub fn instalar_retroarch(aviso: &dyn Fn(String)) -> Result<PathBuf, String> {
     mesclar(&novo, &destino)?;
     let _ = std::fs::remove_dir_all(&novo);
     let exe = crate::retro::find_retroarch(&destino).ok_or("o pacote do RetroArch não trouxe o retroarch.exe")?;
+    anotar_instalada("RetroArch", &Versao { versao: versao.clone(), data: String::new() });
     let dir = exe.parent().unwrap_or(&destino).to_path_buf();
     let cores_dir = dir.join("cores");
     std::fs::create_dir_all(&cores_dir).map_err(|e| e.to_string())?;

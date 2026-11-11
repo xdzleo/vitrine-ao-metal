@@ -110,6 +110,12 @@ enum SubCommand {
         json: bool,
     },
     #[command(about = "Read Xbox gamertag and gamerpic for the stored account")]
+    /// Sondagem só de leitura da API de compras (pedidos e assinaturas).
+    #[command(hide = true)]
+    CommerceProbe {
+        /// Endereços para GET no lugar da lista padrão.
+        urls: Vec<String>,
+    },
     Profile {
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -453,6 +459,13 @@ async fn main() -> ExitCode {
             Err(error)=>{error.report();ExitCode::FAILURE}
         },
         SubCommand::Profile { json, license } => commands::profile::run(&tokens, json, license).await,
+        SubCommand::CommerceProbe { urls } => {
+            // Escrita só com a variável explícita e um único endereço (ver `desligar_renovacao`).
+            match (std::env::var_os("COMMERCE_ALLOW_WRITE"), urls.as_slice()) {
+                (Some(_), [url]) if std::env::var_os("COMMERCE_PUT_BODY").is_some() => commands::commerce_probe::desligar_renovacao(&tokens, url).await,
+                _ => commands::commerce_probe::run(&tokens, &urls).await,
+            }
+        }
         SubCommand::NativeSocial { action } => commands::native_social::run(&tokens,action).await,
         SubCommand::Social { .. } => commands::social::run(&tokens).await,
         SubCommand::GameActivity { title_id, json } => commands::game_activity::run(&tokens, title_id, json).await,

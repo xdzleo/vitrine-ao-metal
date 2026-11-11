@@ -460,6 +460,15 @@ pub struct Motion {
     /* downloads */
     pub dl_row: Mola,
 
+    /* amigos e conversas */
+    /// A linha em foco na lista: a janela da lista desliza atrás dela.
+    pub social_sel: Mola,
+    /// Quantas mensagens novas já saíram por baixo da conversa (a rolagem dela).
+    pub chat: Mola,
+    /// 1 com o seletor nas mensagens, 0 na caixa de escrever.
+    pub chat_sel: Follow,
+    seen_social: (usize, usize),
+
     /* teclado */
     pub key_x: Mola,
     pub key_y: Mola,
@@ -566,6 +575,11 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     let sheet_start = crate::layout::sheet_start(ui.detail_option, ui.detail_options.len()) as f32;
     let sheet_via = if crate::layout::sheet_via_debrid(ui) { 1.0 } else { 0.0 };
 
+    let social_sel = ui.social.sel;
+    let social_aba = ui.social.aba;
+    let chat_sel = ui.social.no_chat && ui.social.selecionando;
+    let chat_alvo = if chat_sel { ui.social.rolagem.saturating_sub(1) as f32 } else { 0.0 };
+
     let m = &mut ui.motion;
     if m.reduced {
         *m = Motion {
@@ -588,6 +602,22 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
         m.seen_screen = Some(screen);
     }
     moving |= m.screen_in.step(dt, SCREEN_IN);
+
+    /* A TELA DE AMIGOS: a lista e a conversa rolam deslizando, com embalo (segurar o
+     * direcional vira um movimento só). Trocar de aba ou de conversa não desliza. */
+    if screen == Screen::Social {
+        if entered || m.seen_social.0 != social_aba {
+            m.social_sel.snap(social_sel as f32);
+        }
+        if entered || m.seen_social != (social_aba, social_sel) {
+            m.chat.snap(chat_alvo);
+            m.chat_sel.snap(if chat_sel { 1.0 } else { 0.0 });
+        }
+        m.seen_social = (social_aba, social_sel);
+        moving |= m.social_sel.step(social_sel as f32, SCROLL_RATE, dt, 0.002);
+        moving |= m.chat.step(chat_alvo, SCROLL_RATE, dt, 0.002);
+        moving |= m.chat_sel.step(if chat_sel { 1.0 } else { 0.0 }, FOCUS_RATE, dt, 0.004);
+    }
 
     /* A FICHA: o que já estava pronto ao abrir entra junto com a tela; o que chega
      * depois (a nota da loja, a arte grande) entra com movimento próprio, em vez de

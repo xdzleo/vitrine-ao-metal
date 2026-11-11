@@ -18,6 +18,7 @@
 //!   forjado não conseguir passar opções ao supervisor;
 //! - tamanho e quantidade limitados, e sem caracteres de controle.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub const ESQUEMA: &str = "hydralauncher";
@@ -112,6 +113,53 @@ pub fn deixar(raiz: &Path, fontes: &[String]) -> std::io::Result<()> {
     let temporario = pasta.join(format!("{nome}.tmp"));
     std::fs::write(&temporario, fontes.join("\n"))?;
     std::fs::rename(&temporario, pasta.join(format!("{nome}.link")))
+}
+
+/* O VIGIA DA PASTA. O supervisor que o navegador abre roda SEM administrador, e a
+ * Tungsten roda COM: o Windows (UIPI) barra mensagem de janela de um para o outro,
+ * e o caminho pela tarefa de admin não carrega o "veio de link". O sistema de
+ * arquivos não tem essa barreira: a pasta avisa sozinha quando um link chega, com
+ * a Tungsten na frente, atrás de outra janela ou minimizada. */
+pub struct Vigia(windows::Win32::Foundation::HANDLE);
+
+impl Vigia {
+    pub fn abrir(raiz: &Path) -> Option<Self> {
+        use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FILE_NOTIFY_CHANGE_FILE_NAME};
+        let pasta = raiz.join(PASTA);
+        std::fs::create_dir_all(&pasta).ok()?;
+        let largo: Vec<u16> = pasta.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        unsafe { FindFirstChangeNotificationW(windows::core::PCWSTR(largo.as_ptr()), false, FILE_NOTIFY_CHANGE_FILE_NAME) }
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .map(Self)
+    }
+
+    /// Para a espera do laço: sinaliza quando um arquivo entra ou sai da pasta.
+    pub fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        self.0
+    }
+
+    /// Mexeram na pasta desde a última vez? Rearma antes de responder, para um link
+    /// que chegue durante a leitura sinalizar de novo.
+    pub fn chegou(&self) -> bool {
+        use windows::Win32::Storage::FileSystem::FindNextChangeNotification;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        unsafe {
+            if WaitForSingleObject(self.0, 0) != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                return false;
+            }
+            let _ = FindNextChangeNotification(self.0);
+        }
+        true
+    }
+}
+
+impl Drop for Vigia {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0);
+        }
+    }
 }
 
 /// Recolhe o que há na pasta, em ordem de chegada, e apaga. Confere de novo:
@@ -252,6 +300,24 @@ mod testes_link {
         }
         let enorme = format!("hydralauncher://install-source?urls=https%3A%2F%2Fa.com%2F{}", "x".repeat(MAX_ENDERECO));
         assert!(fontes_do_link(&enorme).is_empty());
+    }
+
+    #[test]
+    fn o_vigia_avisa_quando_o_link_chega() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-vigia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let vigia = Vigia::abrir(&raiz).expect("vigia");
+        assert!(!vigia.chegou(), "pasta parada não avisa");
+        deixar(&raiz, &["https://exemplo.com/fonte.json".to_string()]).unwrap();
+        let mut avisou = false;
+        for _ in 0..50 {
+            if vigia.chegou() { avisou = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(avisou, "o link novo acorda a Tungsten");
+        assert_eq!(recolher(&raiz), ["https://exemplo.com/fonte.json"]);
+        drop(vigia);
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     #[test]
