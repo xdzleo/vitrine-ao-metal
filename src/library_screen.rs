@@ -246,13 +246,18 @@ pub fn top_bar(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
     let badge = ui.downloads_ativos as u32;
     action(list, theme, atlas, fonts, ui, x, y, downloads_w, h, icon::DOWNLOAD, "Downloads",
         ui.screen == Screen::Downloads, ui.focus == Focus::Header(H_DOWNLOADS), badge, glass::tint(2), s);
+    // Para o mouse: cada coisa do cabeçalho recebe o foco, e o clique é o A nela.
+    let ao_cabecalho: fn(&mut UiState, usize) = |ui, i| ui.focus = Focus::Header(i);
+    list.alvo_foco(x, y, downloads_w, h, ui.focus == Focus::Header(H_DOWNLOADS), ao_cabecalho, H_DOWNLOADS);
     x += downloads_w + gap;
     action(list, theme, atlas, fonts, ui, x, y, settings_w, h, icon::SETTINGS, "Ajustes",
         ui.screen == Screen::Settings, ui.focus == Focus::Header(H_SETTINGS), 0, tint, s);
+    list.alvo_foco(x, y, settings_w, h, ui.focus == Focus::Header(H_SETTINGS), ao_cabecalho, H_SETTINGS);
     x += settings_w + gap;
 
     // A conta e o relógio na cápsula da Home. Em foco, ela vira a lente.
     let focused = ui.focus == Focus::Header(H_CONTA);
+    list.alvo_foco(x, y, account_w, h, focused, ao_cabecalho, H_CONTA);
     if focused {
         glass::lens(list, x, y, account_w, h, h * 0.5, 1.0, glass::tint(6), s);
     } else {
@@ -466,6 +471,7 @@ fn tabs(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Fram
         let e = (1.0 - (i as f32 - at).abs()).clamp(0.0, 1.0);
         let open = i == ui.source_filter;
         let lx = f.x + 6.0 * s + i as f32 * (bw + gap);
+        list.alvo_foco(lx, y, bw, h, ui.focus == Focus::Sources(i), |ui, i| ui.focus = Focus::Sources(i), i);
         let room = bw - 32.0 * s - glyph - 12.0 * s;
         let lw = body.measure(label).min(room);
         let start = lx + (bw - glyph - 12.0 * s - lw) * 0.5;
@@ -673,6 +679,8 @@ fn toolbar(list: &mut QuadList, _theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     for (i, mode) in Mode::ALL.iter().enumerate() {
         let e = (1.0 - (i as f32 - at).abs()).clamp(0.0, 1.0);
         let lit = if i == mode_index { 1.0 } else { e };
+        list.alvo_foco(seg_x + 6.0 * s + i as f32 * seg_w, y, seg_w, h,
+            matches!(ui.focus, Focus::Header(k) | Focus::Modes(k) if k == i), |ui, i| ui.focus = Focus::Header(i), i);
         let label = mode.label();
         let lw = body.measure(label);
         let ink = mix_color(mix_color(glass::SOFT, glass::TEXT, lit), glass::INK, e * lens_on);
@@ -682,6 +690,7 @@ fn toolbar(list: &mut QuadList, _theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     // A busca.
     let focused = ui.focus == Focus::Search || ui.focus == Focus::Header(H_BUSCA);
+    list.alvo_foco(search_x, y, search_w, h, focused, |ui, i| ui.focus = Focus::Header(i), H_BUSCA);
     if focused {
         glass::lens(list, search_x, y, search_w, h, h * 0.5, 1.0, light, s);
     } else {
@@ -753,6 +762,8 @@ fn tiles(
                 .then(|| m.media_in.ease(0.0, motion::MEDIA_IN))
                 .unwrap_or(0.0);
             tile(list, theme, atlas, fonts, library, game, x, y, cover_w, cover_h, s, focus, playing, light, art, video);
+            // A grade rola para manter o foco no meio: só o clique leva o foco.
+            list.alvo_clique(x, y, cover_w, cover_h, grid_focus && slot == ui.selected, |ui, i| { ui.focus = Focus::Grid; ui.selected = i; }, slot);
             // Sem custo guardado: sai da posição, e parada não muda nada.
             let out = ((g.y - y).max(y + cover_h - (g.y + g.height)) / cover_h).clamp(0.0, 1.0);
             let k = (1.0 - EDGE_SHRINK * out) * pull;
@@ -1176,6 +1187,7 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
     }
     for (pos, row) in ui.downloads.iter().enumerate().skip(first).take(visible) {
         let y = y0 + (pos - first) as f32 * pitch;
+        list.alvo_clique(f.x, y, f.w, row_h, on_list && pos == ui.download_sel, |ui, i| { ui.focus = Focus::Grid; ui.download_sel = i; if let Some(id) = ui.downloads.get(i).map(|l| l.id) { ui.download_pick = id; } ui.download_confirm = 0; }, pos);
         let e = if on_list { (1.0 - (pos as f32 - first as f32 - sel_at).abs()).clamp(0.0, 1.0) } else { 0.0 };
         let color = match row.cor {
             1 => theme.green,

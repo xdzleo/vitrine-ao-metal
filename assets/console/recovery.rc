@@ -1,8 +1,8 @@
 101 ICON "assets/console/app.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,16,0,0
-PRODUCTVERSION 1,16,0,0
+FILEVERSION 1,16,1,0
+PRODUCTVERSION 1,16,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Tungsten"
             VALUE "FileDescription", "Tungsten"
-            VALUE "FileVersion", "1.16.0.0"
+            VALUE "FileVersion", "1.16.1.0"
             VALUE "InternalName", "vitrine_shell"
             VALUE "OriginalFilename", "vitrine_shell.exe"
             VALUE "ProductName", "Tungsten"
-            VALUE "ProductVersion", "1.16.0.0"
+            VALUE "ProductVersion", "1.16.1.0"
         END
     END
     BLOCK "VarFileInfo"

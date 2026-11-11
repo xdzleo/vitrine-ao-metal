@@ -459,6 +459,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         let (ch, cw) = (linha_h - 12.0 * s, (linha_h - 12.0 * s) * 2.0 / 3.0);
         capa(list, body, ui, l, f.x + 10.0 * s, y + 6.0 * s, cw, ch, 8.0 * s, light);
         let tx = f.x + 10.0 * s + cw + 18.0 * s;
+        list.alvo_clique(f.x, y, lista_w, linha_h, k == sel && ui.focus == crate::layout::Focus::Grid, |ui, i| { ui.focus = crate::layout::Focus::Grid; ui.recomp_sel = i; }, k);
         let (rotulo, cor) = situacao_em(ui, l);
         let rw = micro_bold.measure(&rotulo);
         let largura = lista_w - (tx - f.x) - rw - 48.0 * s;
@@ -641,6 +642,7 @@ fn folha_baixar(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts
     let primeira = sel.saturating_sub(VISIVEIS / 2).min(n - mostra);
     for (k, o) in ui.recomp_ofertas.iter().enumerate().skip(primeira).take(mostra) {
         glass::panel(list, px, ty, pw, linha_h, 18.0 * s, s);
+        list.alvo_foco(px, ty, pw, linha_h, k == sel, |ui, i| ui.recomp_oferta = i, k);
         if k == sel {
             glass::lens(list, px, ty, pw, linha_h, 18.0 * s, 1.0, light, s);
         }

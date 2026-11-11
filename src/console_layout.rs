@@ -229,6 +229,18 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     }
     list.glow(lx + lw * 0.5, ly + lh * 0.5, lw * 0.7, lh * 1.4, alpha(white, 0.16 * nav_on));
     list.glass(lx, ly, lw, lh, alpha(white, motion::mix(0.12, 0.96, nav_on)), alpha(white, motion::mix(0.30, 1.0, nav_on)), s(1.2), lh * 0.5);
+    /* PARA O MOUSE. A Home tem três fileiras (menu, destaque, prateleira) e o estado
+     * guarda a fileira e a posição nela; sair da prateleira guarda a capa em destaque,
+     * como o direcional faz. */
+    let ao_menu: fn(&mut crate::layout::UiState, usize) = |ui, i| {
+        if ui.console.row == 2 { ui.console.pick = ui.console.selected; }
+        ui.console.row = 0;
+        ui.console.selected = i;
+    };
+    for i in 0..8 {
+        let (gx, gy, gw, gh) = geo(i);
+        list.alvo_foco(gx, gy, gw, gh, row == 0 && ui.console.selected == i, ao_menu, i);
+    }
     for i in 0..7 {
         let e = (1. - (i as f32 - nav_at).abs()).clamp(0., 1.);
         let lit = mix_color(glass::SOFT, glass::TEXT, e);
@@ -360,6 +372,11 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     list.glass(tx, by, bw, bh, mix_color(alpha(white, 0.10), alpha(white, 0.97), hero_on), alpha(white, motion::mix(0.30, 1.0, hero_on)), s(1.3), bh * 0.5);
     let tc = mix_color(glass::TEXT, ink, hero_on);
     list.prompt(chip_font(atlas, fonts), ui, tx + s(30.), by + (bh - chip_font(atlas, fonts).line_height) * 0.5, action, tc);
+    list.alvo_foco(tx, by, bw, bh, row == 1, |ui, _| {
+        if ui.console.row == 2 { ui.console.pick = ui.console.selected; }
+        ui.console.row = 1;
+        ui.console.selected = 0;
+    }, 0);
     let k = 1.0 + 0.05 * hero_on - if row == 1 { 0.07 * press } else { 0. };
     list.scale_from(at_btn, tx + bw * 0.5, by + bh * 0.5, k);
     // Ao lado, o que a ficha oferece.
@@ -389,6 +406,7 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         let at = list.mark();
         let cx = x0 + pos as f32 * (cw + gap);
         let focused = row == 2 && ui.console.selected == pos;
+        list.alvo_foco(cx, cards_y, cw, ch, focused, |ui, i| { ui.console.row = 2; ui.console.selected = i; }, pos);
         let e = m.shelf[pos].get(if focused { 1. } else { 0. });
         list.glow(cx + cw * 0.5, cards_y + ch + s(8.), cw * 0.55, s(26.), alpha(ink, 0.8));
         list.glow(cx + cw * 0.5, cards_y + ch * 0.55, cw * 0.95, ch * 0.70, alpha(accent, 0.26 * e));
@@ -619,6 +637,7 @@ pub fn draw(
                 glass::lens(list, bx + inset, row_y(sel_at) + inset, bw - inset * 2., bh - inset * 2., bh * 0.5, 1., color, scale);
                 for (i, &item) in QUICK_ITEMS.iter().enumerate().skip(first).take(9) {
                     let y = row_y(i as f32);
+                    list.alvo_clique(bx, y, bw, bh, ui.console.selected == i, |ui, i| ui.console.selected = i, i);
                     let enabled = match item {
                         QuickItem::Resume | QuickItem::CloseGame | QuickItem::Screenshot | QuickItem::Record => !ui.running_name.is_empty() && !ui.capture.busy,
                         QuickItem::Volume | QuickItem::Mute => ui.audio.available,
@@ -709,6 +728,7 @@ pub fn draw(
             let press = motion::bump(m.press.linear(0., motion::PRESS));
             let inset = s(5.) * press;
             glass::lens(list,x+inset,ty+inset,s(1760.)-inset*2.,th-inset*2.,th*0.5,1.,color,scale);
+            list.alvo_foco(x,ty,s(1760.),th,true,|_,_|{},0);
             text(list,body,x+s(44.),ty+s(34.),"EasyFPS · FPS e temperaturas sobre o jogo",s(1050.),glass::TEXT);
             let status_ink = if ui.easyfps_on { color } else { glass::SOFT };
             text(list,body,x+s(1160.),ty+s(34.),&ui.easyfps_status,s(560.),status_ink);
@@ -759,6 +779,7 @@ pub fn draw(
                 let (bw, bh, pitch) = (s(500.), s(100.), s(525.));
                 for i in 0..2 {
                     glass::panel(list, x + i as f32 * pitch, s(570.), bw, bh, bh * 0.5, scale);
+                    list.alvo_foco(x + i as f32 * pitch, s(570.), bw, bh, ui.console.confirm_yes == (i == 1), |ui, i| ui.console.confirm_yes = i == 1, i);
                 }
                 glass::lens(list, x + sel_at * pitch + inset, s(570.) + inset, bw - inset * 2., bh - inset * 2., bh * 0.5, 1., color, scale);
                 for (i, label) in ["Cancelar", if ui.console.busy { "Aguarde…" } else { "Confirmar" }].iter().enumerate() {
@@ -781,6 +802,7 @@ pub fn draw(
                 let (bw, bh, pitch) = (s(1050.), s(102.), s(126.));
                 for i in 0..actions.len() {
                     glass::panel(list, x, s(435.) + i as f32 * pitch, bw, bh, bh * 0.5, scale);
+                    list.alvo_foco(x, s(435.) + i as f32 * pitch, bw, bh, ui.console.selected == i, |ui, i| ui.console.selected = i, i);
                 }
                 glass::lens(list, x + inset, s(435.) + sel_at * pitch + inset, bw - inset * 2., bh - inset * 2., bh * 0.5, 1., color, scale);
                 for (i, action) in actions.iter().enumerate() {

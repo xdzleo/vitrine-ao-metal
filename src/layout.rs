@@ -75,6 +75,79 @@ pub const HERO_H: u32 = 496;
 /// A lista em construção. Escreve direto na memória do quadro; quando enche,
 /// para de aceitar em vez de crescer — crescer significaria alocar no meio do
 /// quadro, que é o que a arena existe para evitar.
+/* O MOUSE. A tela é desenhada para o controle: cada tela sabe onde o foco está e anda
+ * com o direcional. Para o mouse, quem desenha um item diz também ONDE ele ficou e
+ * como chegar nele (`QuadList::alvo_*`); o laço principal procura o alvo debaixo do
+ * ponteiro e traduz o gesto na mesma entrada do controle.
+ *
+ * - `Botao`: uma legenda de botão ("[A] Instalar"). O clique é o botão.
+ * - `Foco`: um item com o foco direto no estado (`ir` o põe lá). O clique leva o foco
+ *   e, no quadro seguinte, é o A. Com `passar`, o ponteiro por cima já leva o foco:
+ *   só onde o item não sai do lugar (abas, botões, menus). Numa lista que rola para
+ *   manter o foco no meio, o foco seguindo o ponteiro faria a lista fugir dele.
+ * - `Passos`: um item a tantas casas do foco, pelo direcional. Igual, andando.
+ *
+ * Fica fora do `QuadList` (que é só fatias da arena, sem alocar): uma lista por
+ * thread, esvaziada a cada montagem e que guarda a capacidade. */
+#[derive(Clone, Copy)]
+pub enum Gesto {
+    Botao(Button),
+    Foco { focado: bool, ir: fn(&mut UiState, usize), i: usize, passar: bool },
+    Passos { dx: i32, dy: i32, so_andar: bool },
+    /// Só o clique, e ele faz a coisa direto (trocar de aba): sem foco e sem A.
+    Agir { agir: fn(&mut UiState, usize), i: usize },
+}
+
+#[derive(Clone, Copy)]
+pub struct Alvo {
+    pub rect: [f32; 4],
+    pub gesto: Gesto,
+    /// Quantos retângulos a tela tinha quando o alvo foi dito: o bloco que o
+    /// movimento desloca depois (`shift_fade`) leva os alvos dele junto.
+    quad: usize,
+}
+
+thread_local! {
+    static ALVOS: std::cell::RefCell<Vec<Alvo>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// O tamanho da tela desta montagem, e quantas montagens já houve.
+    static TELA: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
+    static MONTAGEM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn alvos_comecar(width: f32, height: f32) {
+    ALVOS.with(|a| a.borrow_mut().clear());
+    TELA.with(|t| t.set((width, height)));
+    MONTAGEM.with(|m| m.set(m.get() + 1));
+}
+
+/// Uma folha por cima da tela: o que estava por baixo deixa de ser alvo.
+pub fn alvos_cobrir() {
+    ALVOS.with(|a| a.borrow_mut().clear());
+}
+
+/// Um véu que cobre a tela inteira é uma folha por cima: o que veio antes sai.
+fn alvos_veu(x: f32, y: f32, w: f32, h: f32, fill: Color) {
+    let (tw, th) = TELA.with(std::cell::Cell::get);
+    if tw > 0.0 && x <= 0.5 && y <= 0.5 && w >= tw - 0.5 && h >= th - 0.5 && fill[3] > 0.3 && fill[3] < 0.999 {
+        alvos_cobrir();
+    }
+}
+
+/// O alvo debaixo do ponteiro: o de cima (o último desenhado).
+pub fn alvo_em(x: f32, y: f32) -> Option<Alvo> {
+    ALVOS.with(|a| a.borrow().iter().rev().find(|a| x >= a.rect[0] && x < a.rect[0] + a.rect[2] && y >= a.rect[1] && y < a.rect[1] + a.rect[3]).copied())
+}
+
+/// Esta tela disse onde estão os itens dela? (Sem isso, o clique vale o A.)
+pub fn alvos_tem_itens() -> bool {
+    ALVOS.with(|a| a.borrow().iter().any(|a| !matches!(a.gesto, Gesto::Botao(_) | Gesto::Agir { .. })))
+}
+
+/// O número da última montagem: um gesto só vale para a tela que ele viu.
+pub fn alvos_montagem() -> u64 {
+    MONTAGEM.with(std::cell::Cell::get)
+}
+
 pub struct QuadList<'a> {
     slots: &'a mut [Quad],
     len: usize,
@@ -94,16 +167,74 @@ impl<'a> QuadList<'a> {
     }
     pub fn prompt(&mut self, font: &Font, ui: &UiState, x: f32, y: f32, text: &str, color: Color) -> f32 {
         let mut pen=x;
+        /* A LEGENDA É CLICÁVEL: cada botão, com o texto que o segue até o próximo, é
+         * um alvo do mouse que vale o botão. Dois botões seguidos ("[LT][RT] Página"):
+         * o primeiro fica só com o desenho dele. */
+        let mut aberto: Option<(Button, f32)> = None;
+        let pad = font.line_height * 0.35;
         for (plain,button) in controller_glyphs::pieces(text) {
             if let Some(button)=button {
+                if let Some((b, de)) = aberto.take() { self.alvo(de - pad * 0.5, y - pad, pen - de + pad * 0.5, font.line_height + pad * 2.0, Gesto::Botao(b)); }
+                if button != Button::Dpad { aberto = Some((button, pen)); }
                 if ui.controller_art {
                     let size=font.line_height*1.2;
                     self.controller_icon(ui,button,pen,y+(font.line_height-size)*0.5,size,color);
                     pen+=size;
                 } else { pen+=self.text(font,pen,y,button.fallback(ui.controller_icons.resolve(ui.controller)),color); }
-            } else { pen+=self.text(font,pen,y,plain,color); }
+            } else {
+                let antes = pen;
+                pen+=self.text(font,pen,y,plain,color);
+                // O espaço largo entre duas legendas não é de nenhuma.
+                if let Some((b, de)) = aberto.take() {
+                    let fim = antes + font.measure(plain.trim_end());
+                    self.alvo(de - pad * 0.5, y - pad, fim - de + pad, font.line_height + pad * 2.0, Gesto::Botao(b));
+                }
+            }
         }
+        if let Some((b, de)) = aberto.take() { self.alvo(de - pad * 0.5, y - pad, pen - de + pad, font.line_height + pad * 2.0, Gesto::Botao(b)); }
         pen-x
+    }
+
+    /// Diz ao mouse onde um item ficou. Dentro de uma faixa recortada, só a parte à vista.
+    pub fn alvo(&self, x: f32, mut y: f32, w: f32, mut h: f32, gesto: Gesto) {
+        if self.clip_grid {
+            let topo = y.max(self.clip_band[0]);
+            let base = (y + h).min(self.clip_band[1]);
+            y = topo;
+            h = base - topo;
+        }
+        if w > 0.0 && h > 0.0 {
+            ALVOS.with(|a| a.borrow_mut().push(Alvo { rect: [x, y, w, h], gesto, quad: self.len }));
+        }
+    }
+
+    /// Um item parado que recebe o foco direto: `ir(ui, i)` põe o foco nele. O ponteiro
+    /// por cima já leva o foco.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alvo_foco(&self, x: f32, y: f32, w: f32, h: f32, focado: bool, ir: fn(&mut UiState, usize), i: usize) {
+        self.alvo(x, y, w, h, Gesto::Foco { focado, ir, i, passar: true });
+    }
+
+    /// O mesmo para o item de uma lista ou grade que rola: só o clique leva o foco.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alvo_clique(&self, x: f32, y: f32, w: f32, h: f32, focado: bool, ir: fn(&mut UiState, usize), i: usize) {
+        self.alvo(x, y, w, h, Gesto::Foco { focado, ir, i, passar: false });
+    }
+
+    /// Uma coisa que o clique faz direto, sem passar pelo foco (uma aba que só troca).
+    pub fn alvo_agir(&self, x: f32, y: f32, w: f32, h: f32, agir: fn(&mut UiState, usize), i: usize) {
+        self.alvo(x, y, w, h, Gesto::Agir { agir, i });
+    }
+
+    /// Um item a `dx` casas para a direita e `dy` para baixo do foco (0, 0: o próprio foco).
+    pub fn alvo_passos(&self, x: f32, y: f32, w: f32, h: f32, dx: i32, dy: i32) {
+        self.alvo(x, y, w, h, Gesto::Passos { dx, dy, so_andar: false });
+    }
+
+    /// O mesmo, mas o clique só anda até lá (uma aba que troca pelo direcional): sem
+    /// seguir o ponteiro e sem o A depois.
+    pub fn alvo_andar(&self, x: f32, y: f32, w: f32, h: f32, dx: i32, dy: i32) {
+        self.alvo(x, y, w, h, Gesto::Passos { dx, dy, so_andar: true });
     }
     pub fn text_scaled(&mut self, font: &Font, x: f32, y: f32, text: &str, color: Color, scale: f32) {
         let mut pen = x;
@@ -176,6 +307,13 @@ impl<'a> QuadList<'a> {
             quad.fill[3] *= opacity;
             quad.border[3] *= opacity;
         }
+        // Os alvos do mouse ditos neste bloco vão com ele.
+        if dx != 0.0 || dy != 0.0 {
+            ALVOS.with(|a| for alvo in a.borrow_mut().iter_mut().filter(|a| a.quad >= from) {
+                alvo.rect[0] += dx;
+                alvo.rect[1] += dy;
+            });
+        }
     }
 
     /// Escala o bloco em torno de `(cx, cy)`. AS LETRAS SÓ ANDAM, NÃO CRESCEM:
@@ -239,6 +377,7 @@ impl<'a> QuadList<'a> {
 
     /// Retângulo cheio, com borda opcional.
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, radius: f32) {
+        alvos_veu(x, y, w, h, fill);
         self.push(Quad {
             rect: [x, y, w, h],
             fill,
@@ -271,6 +410,7 @@ impl<'a> QuadList<'a> {
     /// Degradê vertical de transparente até `fill`, que é como o Omakade
     /// escurece o pé da capa para o título ficar legível sobre qualquer arte.
     pub fn shade(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, radius: f32) {
+        alvos_veu(x, y, w, h, fill);
         self.push(Quad {
             rect: [x, y, w, h],
             fill,
@@ -1250,6 +1390,7 @@ pub fn build<'a>(
 ) -> Option<QuadList<'a>> {
     let slots = arena.alloc_filled(capacity, Quad::default())?;
     let mut list = QuadList::new(slots);
+    alvos_comecar(width, height);
     let typing = compose(&mut list, theme, atlas, fonts, library, visible, ui, width, height);
     let unit = (width / 1600.0).min(height / 900.0);
 
@@ -1696,6 +1837,9 @@ fn detail(
     };
     let mut x = left;
     let primary_w = store_button(list, atlas, fonts, x, y_buttons, button_h, primary_glyph, primary_label, ui.detail_action == 0, true, light, scale, pop);
+    // Para o mouse: cada botão da ficha recebe o foco, e o clique é o A nele.
+    let ao_botao: fn(&mut UiState, usize) = |ui, i| ui.detail_action = i;
+    list.alvo_foco(x, y_buttons, primary_w, button_h, ui.detail_action == 0, ao_botao, 0);
     // O download da conta Microsoft: a barra corre por baixo do próprio botão.
     let pct_loja = library.baixando.get(game).copied().filter(|_| baixando_loja || baixando_steam);
     let fracao_barra = pct_loja.map(|p| p as f32 / 100.0).or(fila_catalogo.map(|d| d.fracao.clamp(0.0, 1.0)));
@@ -1711,16 +1855,21 @@ fn detail(
     } else {
         (crate::system_icons::HEART, "Favoritar")
     };
-    x += store_button(list, atlas, fonts, x, y_buttons, button_h, fav_glyph, fav_label, ui.detail_action == 1, false, light, scale, pop) + s(14.0);
+    let fav_w = store_button(list, atlas, fonts, x, y_buttons, button_h, fav_glyph, fav_label, ui.detail_action == 1, false, light, scale, pop);
+    list.alvo_foco(x, y_buttons, fav_w, button_h, ui.detail_action == 1, ao_botao, 1);
+    x += fav_w + s(14.0);
     let mut proximo = 2;
     if ui.detail_apagavel {
         let rotulo = if ui.apagar_armado { "Apertar de novo para apagar" } else { "Apagar" };
-        x += store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::CLOSE, rotulo, ui.detail_action == proximo, false, light, scale, pop) + s(14.0);
+        let apagar_w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::CLOSE, rotulo, ui.detail_action == proximo, false, light, scale, pop);
+        list.alvo_foco(x, y_buttons, apagar_w, button_h, ui.detail_action == proximo, ao_botao, proximo);
+        x += apagar_w + s(14.0);
         proximo += 1;
     }
     // Os Ajustes do jogo instalado: de onde vem o save, o RenoDX e as conquistas.
     if ui.detail_ajustavel {
-        store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::SETTINGS, "Ajustes", ui.detail_action == proximo, false, light, scale, pop);
+        let ajustes_w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::SETTINGS, "Ajustes", ui.detail_action == proximo, false, light, scale, pop);
+        list.alvo_foco(x, y_buttons, ajustes_w, button_h, ui.detail_action == proximo, ao_botao, proximo);
     }
     // Uma legenda curta sob os botões: o que o principal vai fazer.
     let caption = if let Some(pct) = pct_loja {
@@ -1852,6 +2001,7 @@ fn detail(
     list.glow(lens_x + lens_w * 0.5, tab_y + inner + lens_dy + lens_h * 0.5, lens_w * 0.7, lens_h * 1.3, alpha(white, 0.14));
     list.glass(lens_x, tab_y + inner + lens_dy, lens_w, lens_h, alpha(white, 0.96), white, 1.2 * scale, lens_h * 0.5);
     for (n, label) in tabs.iter().enumerate() {
+        list.alvo_agir(starts[n], tab_y, widths[n], tab_h, |ui, i| { ui.detail_tab = i; ui.achievement_row = 0; }, n);
         let lit = (1.0 - (n as f32 - at_tab).abs()).clamp(0.0, 1.0);
         let color = crate::motion::mix_color(soft, ink, lit);
         let gx = starts[n] + pad;
@@ -2048,6 +2198,7 @@ fn ajustes_sheet(
         tops.push(yy);
         let (titulo, detalhe, glifo, marcada) = ajuste_texto(ui, *l);
         let focada = i == ui.ajuste_linha;
+        list.alvo_foco(lx, yy, lw, row_h, focada, |ui, i| ui.ajuste_linha = i, i);
         list.rect(lx, yy, lw, row_h, alpha(white, if focada { 0.10 } else { 0.035 }), s(14.0));
         let tile = s(44.0);
         let ty = yy + (row_h - tile) * 0.5;
@@ -2485,6 +2636,7 @@ fn download_sheet(
                 let option = &ui.detail_options[i];
                 let ry = list_top + (i as f32 - scroll) * pitch;
                 let focused = i == ui.detail_option;
+                l.alvo_clique(lx, ry, lw, row_h, focused, |ui, i| ui.detail_option = i, i);
                 // Um monograma por fonte, com cor própria tirada do nome.
                 let hue = option.source.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize;
                 let tone = crate::glass::tint(hue);
@@ -2976,6 +3128,7 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
     let start=ui.bridge.selected.saturating_sub(count-1);
     for index in start..total.min(start+count){
         let y=top+(index-start) as f32*(row_h+s(10.0));let selected=index==ui.bridge.selected;
+        list.alvo_clique(x,y,w,row_h,selected,|ui,i|ui.bridge.selected=i,index);
         let label=if index<special { ["Reiniciar jogo","Voltar à biblioteca","Ver janela original"][index].to_string() }
             else {let row=&snapshot.rows[index-special];match row.action {
                 crate::bridge_model::Action::Toggle=>format!("{}   {}",if row.checked{"Ativado ·"}else{"Desativado ·"},row.name),
@@ -3133,6 +3286,10 @@ pub struct Keyboard {
     /// Maiúsculas ligadas.
     pub shift: bool,
     pub target: Typing,
+    /// A pessoa está digitando no teclado de verdade: o da tela não aparece. No chat,
+    /// nada é desenhado (o texto vai na caixa de escrever da conversa); nos outros
+    /// campos fica só o campo, sem as teclas. Um botão do controle traz as teclas de volta.
+    pub fisico: bool,
 }
 
 impl Keyboard {
@@ -3143,7 +3300,13 @@ impl Keyboard {
             shift: false,
             symbols: false,
             target,
+            fisico: false,
         }
+    }
+
+    /// Aberto por uma tecla do teclado de verdade: as teclas da tela não aparecem.
+    pub fn fisico(target: Typing) -> Self {
+        Self { fisico: true, ..Self::new(target) }
     }
 
     pub fn rows(&self) -> &[&str;5] { if self.symbols {&SYMBOL_KEYS} else {&KEYS} }
@@ -3188,6 +3351,10 @@ pub fn keyboard(
     width: f32,
     height: f32,
 ) {
+    // No chat, com o teclado de verdade, a conversa já mostra o que se escreve: nada por cima.
+    if board.fisico && board.target == Typing::Chat {
+        return;
+    }
     let palette = Theme { accent: crate::theme::rgb(0xe9f0fa), background: crate::theme::rgb(0x090f1a), dark_background: crate::theme::rgb(0x111c2d), lighter_background: crate::theme::rgb(0x233349), ..Theme::omakade_dark() };
     let theme = if matches!(ui.screen, Screen::Settings | Screen::SystemPanel) { &palette } else { theme };
     let s = |value: f32| value * (width / 1600.0);
@@ -3215,8 +3382,9 @@ pub fn keyboard(
     let field_y = top - field_h - s(40.0);
     // Superfície opaca: a categoria atrás não compete com o campo em edição.
     // Uma lâmina quase opaca: o vidro aparece no aro e no reflexo, não na leitura.
+    // Com o teclado de verdade, a lâmina é só a do campo: as teclas não são desenhadas.
     list.glass(left - s(28.0), field_y - s(76.0), board_w + s(56.0),
-        board_h + field_h + s(190.0), alpha(theme.dark_background, 0.94),
+        if board.fisico { field_h + s(76.0 + 74.0) } else { board_h + field_h + s(190.0) }, alpha(theme.dark_background, 0.94),
         alpha(crate::glass::WHITE, 0.24), s(1.3), s(28.0));
     let heading = match board.target {
         Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.title(),
@@ -3308,6 +3476,11 @@ pub fn keyboard(
     let cursor_h = title.line_height * 0.78;
     list.rect(cursor_x, field_y + (field_h - cursor_h) * 0.5, s(3.0), cursor_h, theme.accent, s(1.5));
 
+    if board.fisico {
+        list.text(atlas.font(fonts.micro), left, field_y + field_h + s(22.0),
+            "Enter confirma · Esc cancela · um botão do controle abre o teclado na tela", theme.muted_text);
+        return;
+    }
     let face = atlas.font(fonts.detail_value);
     // As teclas em repouso, depois a lente que desliza, depois as letras.
     let key_xy = |col: f32, row: f32| (left + col * (key_w + gap), top + row * (key_h + gap));
@@ -3316,6 +3489,9 @@ pub fn keyboard(
             let (x, y) = key_xy(col_index as f32, row_index as f32);
             list.glass(x, y, key_w, key_h, alpha(theme.lighter_background, 0.55),
                 alpha(theme.foreground, 0.16), 1.0, s(12.0));
+            // Para o mouse: a tecla recebe o foco e o clique a digita (linha * 100 + coluna).
+            list.alvo_foco(x - gap * 0.5, y - gap * 0.5, key_w + gap, key_h + gap, board.row == row_index && board.col == col_index,
+                |ui, i| if let Some(b) = ui.keyboard.as_mut() { b.row = i / 100; b.col = i % 100; }, row_index * 100 + col_index);
         }
     }
     let cursor_x = ui.motion.key_x.get(board.col as f32);
@@ -3404,4 +3580,62 @@ fn thousands_use_brazilian_separator() {
     assert_eq!(thousands(1_234_567), "1.234.567");
     assert_eq!(thousands(999), "999");
     assert_eq!(thousands(0), "0");
+}
+
+#[cfg(test)]
+mod testes_do_mouse {
+    use super::*;
+
+    fn lista(slots: &mut [Quad]) -> QuadList<'_> {
+        alvos_comecar(1600.0, 900.0);
+        QuadList::new(slots)
+    }
+
+    #[test]
+    fn o_alvo_de_cima_ganha_e_o_veu_cobre_os_de_baixo() {
+        let mut slots = vec![Quad::default(); 64];
+        let mut l = lista(&mut slots);
+        l.alvo_foco(100.0, 100.0, 200.0, 50.0, false, |ui, i| ui.selected = i, 3);
+        l.alvo_clique(150.0, 100.0, 50.0, 50.0, true, |ui, i| ui.selected = i, 7);
+        assert!(alvos_tem_itens());
+        // Onde os dois se cobrem, vale o último desenhado.
+        assert!(matches!(alvo_em(160.0, 120.0).map(|a| a.gesto), Some(Gesto::Foco { i: 7, focado: true, passar: false, .. })));
+        assert!(matches!(alvo_em(110.0, 120.0).map(|a| a.gesto), Some(Gesto::Foco { i: 3, passar: true, .. })));
+        assert!(alvo_em(90.0, 120.0).is_none() && alvo_em(110.0, 150.0).is_none());
+        // `ir` põe o foco no item.
+        let mut ui = UiState::default();
+        if let Some(Gesto::Foco { ir, i, .. }) = alvo_em(110.0, 120.0).map(|a| a.gesto) { ir(&mut ui, i) }
+        assert_eq!(ui.selected, 3);
+        // Um véu fraco (o brilho de uma entrada) não cobre; a folha por cima, sim.
+        l.rect(0.0, 0.0, 1600.0, 900.0, [0.0, 0.0, 0.0, 0.1], 0.0);
+        assert!(alvo_em(110.0, 120.0).is_some());
+        l.rect(0.0, 0.0, 1600.0, 900.0, [0.0, 0.0, 0.0, 0.7], 0.0);
+        assert!(alvo_em(110.0, 120.0).is_none() && !alvos_tem_itens());
+        l.alvo_passos(10.0, 10.0, 20.0, 20.0, 0, 2);
+        assert!(matches!(alvo_em(15.0, 15.0).map(|a| a.gesto), Some(Gesto::Passos { dx: 0, dy: 2, so_andar: false })));
+    }
+
+    #[test]
+    fn o_alvo_some_fora_da_faixa_recortada_e_anda_com_o_bloco() {
+        let mut slots = vec![Quad::default(); 64];
+        let mut l = lista(&mut slots);
+        l.set_clip_band(200.0, 400.0);
+        l.clipped(|l| {
+            l.alvo_passos(0.0, 150.0, 100.0, 100.0, 0, 0);
+            l.alvo_passos(0.0, 500.0, 100.0, 100.0, 0, 1);
+        });
+        // Só a parte dentro da faixa responde; o que está inteiro fora, não.
+        assert!(alvo_em(50.0, 180.0).is_none() && alvo_em(50.0, 220.0).is_some());
+        assert!(alvo_em(50.0, 550.0).is_none());
+        // O bloco deslocado depois leva os alvos dele.
+        let marca = l.mark();
+        l.rect(0.0, 0.0, 10.0, 10.0, [1.0; 4], 0.0);
+        l.alvo_agir(600.0, 600.0, 50.0, 50.0, |_, _| {}, 0);
+        l.shift_fade(marca, 100.0, 0.0, 1.0);
+        assert!(alvo_em(620.0, 620.0).is_none() && alvo_em(720.0, 620.0).is_some());
+        // Uma aba que só troca não conta como item: a tela continua "sem itens".
+        alvos_cobrir();
+        l.alvo_agir(0.0, 0.0, 10.0, 10.0, |_, _| {}, 0);
+        assert!(!alvos_tem_itens());
+    }
 }

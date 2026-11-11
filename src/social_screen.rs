@@ -303,6 +303,14 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         let (ix, iw, ih) = (f.x + 10.0 * s, trilha_w - 20.0 * s, 72.0 * s);
         let cor = cor_da_aba(i);
         let aberta = i == t.aba;
+        /* Para o mouse: na trilha, o clique anda até a aba (cima e baixo, como o
+         * direcional, que é quem pede a lista nova); de outra coluna, primeiro vem
+         * para a trilha (esquerda) e o mesmo clique termina de chegar. */
+        if t.na_trilha {
+            list.alvo_andar(ix, ry, iw, ih, 0, i as i32 - t.aba as i32);
+        } else {
+            list.alvo_andar(ix, ry, iw, ih, -1, 0);
+        }
         if aberta && t.na_trilha {
             glass::lens(list, ix, ry, iw, ih, ih * 0.5, 1.0, cor, s);
         } else if aberta {
@@ -380,6 +388,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             }
             let linha_em = list.mark();
             let foco = i == t.sel;
+            // A lista rola para manter o foco no meio: só o clique leva o foco.
+            list.alvo_clique(lista_x, y, lista_w, row_h, foco && na_lista,
+                |ui, i| { ui.social.sel = i; ui.social.na_trilha = false; ui.social.no_chat = false; ui.social.selecionando = false; }, i);
             if foco && na_lista {
                 glass::lens(list, lista_x, y, lista_w, row_h, raio, 1.0, accent, s);
             } else if foco {
@@ -548,6 +559,10 @@ fn menu(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, m: &cra
     for (i, item) in m.itens.iter().enumerate() {
         let (rx, ry, rw) = (x + 18.0 * s, y + topo + i as f32 * pitch, w - 36.0 * s);
         let foco = i == m.sel;
+        list.alvo_foco(rx, ry, rw, row_h, foco, |ui, i| if let Some(m) = ui.social.menu.as_mut() {
+            if m.sel != i { m.armado = false; }
+            m.sel = i;
+        }, i);
         let cor = if item.perigo { glass::DANGER } else { glass::TEXT };
         if foco {
             glass::lens(list, rx, ry, rw, row_h, row_h * 0.5, 1.0, if item.perigo { glass::DANGER } else { accent }, s);
@@ -623,8 +638,36 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     } else {
         (t.rascunho.as_str(), glass::TEXT)
     };
-    text(list, body, caixa_x + 30.0 * s, caixa_y + (caixa_h - body.line_height) * 0.5, escrito, caixa_w - 240.0 * s, cor);
-    if na_caixa {
+    /* DIGITANDO NO TECLADO DE VERDADE, o teclado da tela não aparece e é aqui que a
+     * pessoa lê o que escreve: o FIM do texto (com "…" no começo quando não cabe) e o
+     * cursor logo depois da última letra. */
+    let digitando = ui.keyboard.as_ref().is_some_and(|k| k.fisico && k.target == crate::layout::Typing::Chat) && !enviando;
+    if digitando {
+        let limite = caixa_w - 240.0 * s;
+        let cabe = body.measure(&t.rascunho) <= limite;
+        let mut inicio = 0;
+        if !cabe {
+            let reticencias = body.measure("…");
+            let mut largura = 0.0;
+            inicio = t.rascunho.len();
+            for (i, c) in t.rascunho.char_indices().rev() {
+                let mut b = [0u8; 4];
+                let a = body.measure(c.encode_utf8(&mut b));
+                if largura + a + reticencias > limite { break; }
+                largura += a;
+                inicio = i;
+            }
+        }
+        let mostrado = if cabe { t.rascunho.clone() } else { format!("…{}", &t.rascunho[inicio..]) };
+        let ty = caixa_y + (caixa_h - body.line_height) * 0.5;
+        let fim = caixa_x + 30.0 * s + list.text(body, caixa_x + 30.0 * s, ty, &mostrado, glass::TEXT);
+        list.rect(fim + 3.0 * s, ty + body.line_height * 0.12, 3.0 * s, body.line_height * 0.76, accent, 1.5 * s);
+        let dica = "Enter envia · Esc fecha";
+        list.text(micro, caixa_x + caixa_w - micro.measure(dica) - 30.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5, dica, glass::FAINT);
+    } else {
+        text(list, body, caixa_x + 30.0 * s, caixa_y + (caixa_h - body.line_height) * 0.5, escrito, caixa_w - 240.0 * s, cor);
+    }
+    if na_caixa && !digitando {
         let dica = "[A] Escrever";
         let dw = largura_do_prompt(list, micro, ui, dica);
         list.prompt(micro, ui, caixa_x + caixa_w - dw - 30.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5, dica, glass::TEXT);

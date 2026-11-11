@@ -270,7 +270,7 @@ fn aplicar_aparelhos(ui: &layout::UiState) {
 fn apertou_algo(p: &Pending) -> bool {
     p.left + p.right + p.up + p.down + p.backspace > 0 || p.accept || p.enter || p.back || p.guide
         || p.toggle_search || p.settings || p.favorite || p.tab_prev || p.tab_next || p.filter_prev
-        || p.filter_next || !p.typed.is_empty() || p.wheel != 0.0
+        || p.filter_next || !p.typed.is_empty() || p.wheel != 0.0 || p.clique.is_some()
 }
 
 /// O aperto que pulou a abertura não chega à tela inicial.
@@ -279,7 +279,7 @@ fn engolir_entrada(p: &mut Pending) {
     p.accept = false; p.enter = false; p.back = false; p.guide = false; p.guide_at = None;
     p.toggle_search = false; p.settings = false; p.favorite = false;
     p.tab_prev = false; p.tab_next = false; p.filter_prev = false; p.filter_next = false;
-    p.typed.clear(); p.wheel = 0.0;
+    p.typed.clear(); p.wheel = 0.0; p.mouse = None; p.clique = None;
 }
 
 /// Grava as preferências com o estado atual da interface.
@@ -405,6 +405,10 @@ struct Pending {
     /// Filtro anterior e próximo — os gatilhos.
     filter_prev: bool,
     filter_next: bool,
+    /// O mouse: onde o ponteiro parou (só quando ele se mexeu de verdade) e onde o
+    /// botão esquerdo desceu, em pixels da janela. O direito é o `back`.
+    mouse: Option<(i32, i32)>,
+    clique: Option<(i32, i32)>,
 }
 
 unsafe fn bridge_input(p:&Pending,ui:&mut UiState,bridge:&ui_bridge::Service,sessions:&game_session::Service,last_game:Option<&game_session::Game>,window:HWND) {
@@ -459,6 +463,8 @@ impl Pending {
             || self.accept
             || self.back
             || self.wheel != 0.0
+            || self.mouse.is_some()
+            || self.clique.is_some()
             || self.quit
             || !self.typed.is_empty()
             || self.backspace > 0
@@ -481,6 +487,8 @@ impl Pending {
 thread_local! {
     static SESSION_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
+    /// Onde o ponteiro do mouse estava da última vez (para descartar o WM_MOUSEMOVE parado).
+    static MOUSE_ONDE: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((i32::MIN, i32::MIN)) };
     /// A janela está na frente?
     ///
     /// FORA DO `Pending` DE PROPÓSITO: o laço consome o `Pending` inteiro com
@@ -857,6 +865,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     }
                 }
             });
+            LRESULT(0)
+        }
+        /* O MOUSE ANDA NA TELA COMO O CONTROLE. A janela só anota onde o ponteiro está e
+         * onde clicou; quem sabe o que há ali é a tela desenhada (`layout::alvo_em`), e o
+         * laço traduz o gesto. O Windows manda WM_MOUSEMOVE também sem movimento (uma
+         * janela que aparece, um quadro novo): só a posição que mudou conta, senão o
+         * foco voltaria para debaixo do ponteiro a cada passo do controle. */
+        WM_MOUSEMOVE => {
+            let ponto = ((l.0 & 0xffff) as i16 as i32, ((l.0 >> 16) & 0xffff) as i16 as i32);
+            if MOUSE_ONDE.with(|m| m.replace(ponto)) != ponto {
+                PENDING.with(|pending| pending.borrow_mut().mouse = Some(ponto));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let ponto = ((l.0 & 0xffff) as i16 as i32, ((l.0 >> 16) & 0xffff) as i16 as i32);
+            MOUSE_ONDE.with(|m| m.set(ponto));
+            PENDING.with(|pending| {
+                let mut p = pending.borrow_mut();
+                p.clique = Some(ponto);
+                p.mouse = None;
+            });
+            LRESULT(0)
+        }
+        // O botão direito volta, como o B.
+        WM_RBUTTONUP => {
+            PENDING.with(|pending| pending.borrow_mut().back = true);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -3391,6 +3426,29 @@ unsafe fn run() -> windows::core::Result<()> {
     /* A ABA RECOMP: o serviço nasce depois do primeiro quadro (nada dele pesa na
      * abertura), relê as cópias ao entrar na aba e manda o retrato quando muda. */
     let mut recomp_srv: Option<recomp::Servico> = None;
+    /* O MOUSE: o clique à espera (ponto e quantas vezes ainda pode levar o foco antes de
+     * desistir), o ponteiro à espera, e a montagem da tela que o último gesto já usou.
+     * Um gesto só vale para uma tela desenhada DEPOIS do anterior: os alvos dizem onde
+     * o foco estava naquele quadro, e aplicar dois gestos no mesmo andaria em dobro. */
+    let mut mouse_clique: Option<(f32, f32, u8)> = None;
+    let mut mouse_aceitar = false;
+    let mut mouse_ponteiro: Option<(f32, f32)> = None;
+    let teclado_bancada: Vec<(String, u64)> = {
+        let args: Vec<String> = std::env::args().collect();
+        args.windows(2).filter(|w| w[0] == "--digitar").filter_map(|w| {
+            let (texto, quadro) = w[1].rsplit_once('@')?;
+            Some((texto.to_string(), quadro.parse().ok()?))
+        }).collect()
+    };
+    let mouse_bancada: Vec<(bool, f32, f32, u64)> = {
+        let args: Vec<String> = std::env::args().collect();
+        args.windows(2).filter(|w| w[0] == "--clique" || w[0] == "--ponteiro").filter_map(|w| {
+            let (ponto, quadro) = w[1].split_once('@')?;
+            let (x, y) = ponto.split_once(',')?;
+            Some((w[0] == "--clique", x.parse().ok()?, y.parse().ok()?, quadro.parse().ok()?))
+        }).collect()
+    };
+    let mut mouse_montagem = 0u64;
     /* O JOGO DE UM PORT VEM DAS FONTES DO CATÁLOGO: `recomp_fontes` são os títulos delas,
      * prontos para a busca; `recomp_ofertas_de`, o port cujas ofertas estão na tela;
      * `recomp_esperas`, os downloads pedidos (endereço → port), que instalam o port ao
@@ -4669,6 +4727,107 @@ unsafe fn run() -> windows::core::Result<()> {
                 // O eixo bruto só interessa para rolagem contínua, que ainda
                 // não existe; contá-lo como movimento faria a seleção correr.
                 input::Kind::Axis { .. } => {}
+            }
+        }
+
+        /* A RODA É O DIRECIONAL PARA CIMA E PARA BAIXO, em qualquer tela: um dente, uma
+         * casa. Trackpad manda frações, que se acumulam. */
+        if pending.wheel != 0.0 {
+            ui.wheel_rest += pending.wheel;
+            let dentes = ui.wheel_rest.trunc();
+            ui.wheel_rest -= dentes;
+            if dentes > 0.0 { pending.up += dentes as u32 } else { pending.down += (-dentes) as u32 }
+            pending.wheel = 0.0;
+        }
+        /* O PONTEIRO E O CLIQUE. Passar por cima de um item leva o foco para ele; o
+         * clique leva e, com o foco já lá, é o A. Clicar numa legenda ("[B] Voltar") é
+         * o botão dela. Numa tela que não diz onde estão os itens, o clique é o A: com a
+         * roda e o botão direito (B), dá para usar qualquer tela. */
+        /* A BANCADA DO MOUSE: `--clique x,y@quadro` e `--ponteiro x,y@quadro` (x e y de
+         * 0 a 1 na tela) entram pelo mesmo caminho do mouse de verdade, para uma
+         * captura (`--shot`) mostrar o que o gesto fez. Podem repetir. */
+        // `--digitar texto@quadro`: letras como as do teclado de verdade.
+        for (texto, _) in teclado_bancada.iter().filter(|g| g.1 == frame) { pending.typed.push_str(texto); }
+        for (clique, fx, fy, _) in mouse_bancada.iter().filter(|g| g.3 == frame) {
+            let ponto = ((fx * width as f32) as i32, (fy * height as f32) as i32);
+            if *clique { pending.clique = Some(ponto); } else { pending.mouse = Some(ponto); }
+        }
+        if let Some((x, y)) = pending.clique.take() {
+            mouse_clique = Some((x as f32, y as f32, 4));
+            mouse_ponteiro = None;
+            mouse_aceitar = false;
+        } else if let Some((x, y)) = pending.mouse.take() {
+            if mouse_clique.is_none() && !mouse_aceitar { mouse_ponteiro = Some((x as f32, y as f32)); }
+        }
+        if mouse_clique.is_some() || mouse_ponteiro.is_some() || mouse_aceitar {
+            if layout::alvos_montagem() == mouse_montagem {
+                // A tela ainda é a do gesto anterior: desenha de novo e volta aqui.
+                dirty = true;
+                wake::notify();
+            } else {
+                let passos = |p: &mut Pending, dx: i32, dy: i32| {
+                    if dx > 0 { p.right += dx as u32 } else { p.left += (-dx) as u32 }
+                    if dy > 0 { p.down += dy as u32 } else { p.up += (-dy) as u32 }
+                };
+                let mut usou = false;
+                if mouse_aceitar {
+                    /* O A DO CLIQUE, um quadro depois de o foco ir: a tela já foi desenhada
+                     * com o foco no item clicado. Não se procura o alvo de novo pelo ponto:
+                     * uma lista que rola para pôr o foco no meio já pôs outro item ali. */
+                    mouse_aceitar = false;
+                    pending.accept = true;
+                    usou = true;
+                } else if let Some((x, y, resta)) = mouse_clique.take() {
+                    match layout::alvo_em(x, y).map(|a| a.gesto) {
+                        Some(layout::Gesto::Botao(b)) => {
+                            use controller_glyphs::Button as B;
+                            match b {
+                                B::Accept => pending.accept = true,
+                                B::Back => pending.back = true,
+                                B::Alternate => pending.favorite = true,
+                                B::Search => pending.toggle_search = true,
+                                B::LeftShoulder => pending.tab_prev = true,
+                                B::RightShoulder => pending.tab_next = true,
+                                B::LeftTrigger => pending.filter_prev = true,
+                                B::RightTrigger => pending.filter_next = true,
+                                B::Menu => pending.settings = true,
+                                B::View | B::Dpad => {}
+                            }
+                        }
+                        /* ANDAR ATÉ LÁ pode levar mais de um quadro (da lista para a trilha das
+                         * abas, e só então até a aba): o clique é conferido de novo no mesmo
+                         * ponto até o alvo dizer que chegou (0, 0), umas poucas vezes. */
+                        Some(layout::Gesto::Passos { dx, dy, so_andar: true }) => {
+                            passos(&mut pending, dx, dy);
+                            if (dx != 0 || dy != 0) && resta > 0 { mouse_clique = Some((x, y, resta - 1)); }
+                        }
+                        Some(layout::Gesto::Foco { focado: true, .. }) | Some(layout::Gesto::Passos { dx: 0, dy: 0, .. }) => pending.accept = true,
+                        // O foco vai primeiro; o A vem no quadro seguinte.
+                        Some(layout::Gesto::Foco { ir, i, .. }) => {
+                            ir(&mut ui, i);
+                            mouse_aceitar = true;
+                        }
+                        Some(layout::Gesto::Passos { dx, dy, .. }) => {
+                            passos(&mut pending, dx, dy);
+                            mouse_aceitar = true;
+                        }
+                        Some(layout::Gesto::Agir { agir, i }) => agir(&mut ui, i),
+                        None if !layout::alvos_tem_itens() => pending.accept = true,
+                        None => {}
+                    }
+                    usou = true;
+                } else if let Some((x, y)) = mouse_ponteiro.take() {
+                    match layout::alvo_em(x, y).map(|a| a.gesto) {
+                        Some(layout::Gesto::Foco { focado: false, ir, i, passar: true }) => { ir(&mut ui, i); usou = true; }
+                        Some(layout::Gesto::Passos { dx, dy, so_andar: false }) if dx != 0 || dy != 0 => { passos(&mut pending, dx, dy); usou = true; }
+                        _ => {}
+                    }
+                }
+                if usou {
+                    mouse_montagem = layout::alvos_montagem();
+                    dirty = true;
+                    if mouse_aceitar || mouse_clique.is_some() { wake::notify(); }
+                }
             }
         }
 
@@ -7595,7 +7754,7 @@ fn social_abrir(ui: &mut UiState, discord: &discord::Servico, whatsapp: &whatsap
     t.selecionando = false;
     if !digitado.is_empty() {
         t.rascunho.push_str(digitado);
-        ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+        ui.keyboard = Some(layout::Keyboard::fisico(layout::Typing::Chat));
     }
 }
 
@@ -7816,7 +7975,7 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         if !p.typed.is_empty() {
             t.rascunho.push_str(&p.typed);
-            ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+            ui.keyboard = Some(layout::Keyboard::fisico(layout::Typing::Chat));
         }
         return;
     }
@@ -7994,6 +8153,22 @@ fn apply_input(
      * jogos; o A digita em vez de abrir. Sem esta saída antecipada os dois
      * responderiam ao mesmo botão e a grade rolaria por baixo do teclado. */
     if let Some(board) = ui.keyboard.as_mut() {
+        /* O TECLADO DE VERDADE ESCONDE O DA TELA. Quem digita numa tecla de verdade não
+         * precisa da grade de letras por cima do que está escrevendo: ela some (no chat,
+         * o texto aparece na caixa da conversa; nos outros campos fica só o campo). Um
+         * botão do controle traz a grade de volta, e esse aperto só faz isso: o A não
+         * digita a tecla de uma grade que a pessoa não estava vendo. */
+        let digitou = !pending.typed.is_empty() || pending.backspace > 0;
+        if digitou {
+            board.fisico = true;
+        } else if board.fisico {
+            let controle = pending.up + pending.down + pending.left + pending.right > 0 || pending.toggle_search
+                || pending.tab_prev || pending.tab_next || pending.favorite || (pending.accept && !pending.enter);
+            if controle {
+                board.fisico = false;
+                return;
+            }
+        }
         for _ in 0..pending.up {
             board.step(input::Direction::Up);
         }
@@ -8017,7 +8192,8 @@ fn apply_input(
         if pending.tab_next {board.symbols=!board.symbols;}
         let target = board.target;
         // No chat e na busca de amigo, o Enter do teclado de verdade envia.
-        let envia_com_enter = matches!(target, layout::Typing::Chat | layout::Typing::BuscarAmigo) && pending.enter;
+        // Com o teclado de verdade em uso, o Enter confirma em qualquer campo.
+        let envia_com_enter = (board.fisico || matches!(target, layout::Typing::Chat | layout::Typing::BuscarAmigo)) && pending.enter;
         let typed = (pending.accept && !envia_com_enter).then(|| board.key());
         // `LB` é espaço: é a tecla mais usada e a que mais custaria alcançar
         // numa grade, então ela sai da grade e vira botão.

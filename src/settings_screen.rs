@@ -649,6 +649,9 @@ pub fn draw(
     );
     for (i, item) in Section::ALL.iter().enumerate() {
         let y = s(176.0 + i as f32 * RAIL_PITCH);
+        // Para o mouse: a categoria recebe o foco, e o clique entra nas opções dela.
+        list.alvo_foco(x(60.0), y, s(324.0), s(RAIL_PITCH), i == index && !in_actions,
+            |ui, i| { if ui.settings_section != i { ui.settings_action = 0; } ui.settings_section = i; ui.settings_focus = Focus::Categories; }, i);
         let e = m.rail[i].get(if i == index { 1.0 } else { 0.0 });
         let ink = mix_color(glass::SOFT, glass::TEXT, e);
         symbol(
@@ -868,6 +871,9 @@ pub fn draw(
         list.shift_fade(at, 0.0, lift(p), p);
         for i in first..last {
             let y = row_y(i as f32);
+            // A lista rola: só o clique leva o foco para a opção.
+            list.alvo_clique(x(428.0), y, s(1108.0), s(80.0), in_actions && i == ui.settings_action,
+                |ui, i| { ui.settings_focus = Focus::Actions; ui.settings_action = i; }, i);
             let e = if in_actions { (1.0 - (i as f32 - action_at).abs()).clamp(0.0, 1.0) } else { 0.0 };
             let at = list.mark();
             if section == Section::Fontes && i >= FONTES_ACTIONS {
@@ -1156,6 +1162,8 @@ pub fn draw_system(
     );
     for (at, item) in Page::ALL.iter().enumerate() {
         let left = x(48.0 + at as f32 * tab_w);
+        // As abas trocam pelos lados do direcional: o clique anda até a aba.
+        list.alvo_andar(left, s(154.0), s(tab_w), s(76.0), at as i32 - page as i32, 0);
         let e = m.tabs[at].get(if at == page { 1.0 } else { 0.0 });
         let ink = mix_color(glass::SOFT, glass::TEXT, e);
         symbol(list, icons, glyph(*item), left + s(20.0), s(179.0), s(26.0), mix_color(glass::FAINT, ink, e));
@@ -1198,6 +1206,7 @@ pub fn draw_system(
         }
         for (at, row) in rows.iter().enumerate().take(last).skip(first) {
             let y = row_y(at as f32);
+            list.alvo_clique(x(48.0), y, s(1488.0), s(70.0), at == ui.system.selected, |ui, i| ui.system.selected = i, at);
             let e = (1.0 - (at as f32 - row_at).abs()).clamp(0.0, 1.0);
             let mark = list.mark();
             symbol(

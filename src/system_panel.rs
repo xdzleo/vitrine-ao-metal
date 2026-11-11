@@ -581,6 +581,9 @@ pub fn draw(
             !ui.system.approve,
             true,
         );
+        // Para o mouse: cada botão recebe o foco, e o clique é o A nele.
+        list.alvo_foco(left + s(40.), top + s(205.), width * 0.42, s(70.), !ui.system.approve, |ui, i| ui.system.approve = i == 1, 0);
+        list.alvo_foco(left + width * 0.52, top + s(205.), width * 0.42, s(70.), ui.system.approve, |ui, i| ui.system.approve = i == 1, 1);
         crate::console_layout::button(
             list,
             t,

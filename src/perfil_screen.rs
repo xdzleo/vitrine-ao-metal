@@ -341,6 +341,10 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     glass::panel(list, tx0, tab_y, total, tab_h, tab_h * 0.5, s);
     let mut tx = tx0 + 6.0 * s;
     for (i, nome) in ABAS.iter().enumerate() {
+        // Para o mouse: o clique troca de aba (com um jogo aberto, as abas não respondem).
+        if t.jogo.is_none() {
+            list.alvo_agir(tx, tab_y, larguras[i], tab_h, |ui, i| ui.perfil.aba = i, i);
+        }
         if i == t.aba {
             glass::lens(list, tx, tab_y + 6.0 * s, larguras[i], tab_h - 12.0 * s, (tab_h - 12.0 * s) * 0.5, 1.0, accent, s);
         }
@@ -418,6 +422,9 @@ fn lista(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, t: &Te
         let j = &jogos[i];
         let y = y0 + pos as f32 * pitch;
         let foco = i == sel;
+        if t.jogo.is_none() {
+            list.alvo_clique(x, y, lw, row_h, foco, |ui, i| { let aba = ui.perfil.aba.min(1); ui.perfil.sel[aba] = i; }, i);
+        }
         let r = 22.0 * s;
         if foco {
             glass::lens(list, x, y, lw, row_h, r, 1.0, accent, s);
@@ -529,6 +536,7 @@ fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
     for (pos, i) in (primeira..lista.len()).take(cabem).enumerate() {
         let c: &Conquista = &lista[i];
         let y = y0 + pos as f32 * pitch;
+        list.alvo_agir(rx, y, lw2, row_h, |ui, i| ui.perfil.sel_conquista = i, i);
         let r = 20.0 * s;
         if i == sel {
             glass::lens(list, rx, y, lw2, row_h, r, 1.0, accent, s);
