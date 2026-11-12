@@ -7037,6 +7037,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.save_opcoes.clear();
                     ui.save_escolha = 0;
                     ui.save_procurando = true;
+                    ui.save_nuvem_pendente = true;
+                    ui.save_nuvem_andamento = None;
                     ui.save_aviso.clear();
                     save_lev = None;
                     saves.send(saves::Comando::Levantar(jogo_de_save(&lib, g, xbox_title_for(&lib, g, xbox_games.as_deref()))));
@@ -7064,11 +7066,28 @@ unsafe fn run() -> windows::core::Result<()> {
                         let marcada = save_lev.as_ref().filter(|a| a.jogo == l.jogo && a.parcial)
                             .and_then(|a| a.fontes.get(ui.save_escolha)).map(|f| f.origem);
                         ui.save_procurando = l.parcial && l.fontes.is_empty();
+                        ui.save_nuvem_pendente = l.parcial;
+                        if !l.parcial { ui.save_nuvem_andamento = None; }
+                        // A lista mudou de tamanho debaixo do foco: ele fica numa linha que existe.
+                        let foco_antes = layout::ajustes_linhas(&ui).get(ui.ajuste_linha).copied();
                         ui.save_aviso = l.aviso.clone();
                         ui.save_opcoes = l.fontes.iter().map(|f| f.rotulo.clone()).collect();
                         ui.save_escolha = marcada.and_then(|o| l.fontes.iter().position(|f| f.origem == o)).unwrap_or_else(|| l.sugerida());
                         save_lev = Some(l);
+                        if ui.jogo_ajustes {
+                            let linhas = layout::ajustes_linhas(&ui);
+                            // Quem estava no RenoDX ou nas conquistas continua lá; quem estava num save vai para o marcado.
+                            ui.ajuste_linha = foco_antes
+                                .filter(|f| matches!(f, layout::AjusteLinha::RenoDx | layout::AjusteLinha::SyncXbox))
+                                .and_then(|f| linhas.iter().position(|l| *l == f))
+                                .or_else(|| linhas.iter().position(|l| *l == layout::AjusteLinha::Save(ui.save_escolha)))
+                                .unwrap_or(0)
+                                .min(linhas.len().saturating_sub(1));
+                        }
                     }
+                }
+                saves::Evento::Andamento { alvo, feito, total } => {
+                    if alvo == save_pedido && ui.save_nuvem_pendente { ui.save_nuvem_andamento = Some((feito, total)); }
                 }
                 saves::Evento::Pronto { alvo: _, mensagem } => {
                     match &mensagem {

@@ -543,7 +543,7 @@ fn sessao_guardada() -> Option<(SystemTime, Nuvem)> {
     if g.conta.is_empty() || quando.elapsed().unwrap_or(SESSAO_VALE) >= SESSAO_VALE {
         return None;
     }
-    let s = (quando, Nuvem { cli, conta: g.conta, titulos: g.titulos });
+    let s = (quando, Nuvem { cli, conta: g.conta, titulos: g.titulos, cancelar: None, andamento: None });
     *SESSAO.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
     Some(s)
 }
@@ -576,6 +576,80 @@ struct Nuvem {
     cli: PathBuf,
     conta: String,
     titulos: Vec<serde_json::Value>,
+    /// Levantada por quem pediu quando a resposta deixou de interessar (a pessoa já está em
+    /// outra ficha): o `xodus-cli` em andamento é encerrado na hora. Só nas leituras.
+    cancelar: Option<Cancelar>,
+    /// Avisado a cada contêiner baixado: (bytes prontos, bytes do save inteiro).
+    andamento: Option<Andamento>,
+}
+
+type Cancelar = std::sync::Arc<std::sync::atomic::AtomicBool>;
+type Andamento = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
+/// A linha que o `xodus-cli` escreve no erro padrão a cada contêiner pronto.
+const MARCA_ANDAMENTO: &str = "NEXUS_CLOUD_SAVE_ANDAMENTO ";
+/// O erro de um pedido interrompido de propósito: não é falha da nuvem.
+const CANCELADO: &str = "pedido interrompido";
+
+fn cancelado(c: &Option<Cancelar>) -> bool {
+    c.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Uma rede por vez: dois levantamentos ao mesmo tempo baixariam para a mesma pasta, e a
+/// Microsoft recusa pedidos demais da mesma conta. Quem espera e foi cancelado sai sem rede.
+static REDE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// O que o `xodus-cli` devolve em inglês e em código, dito para quem está no sofá.
+fn explicar(erro: &str) -> String {
+    let e = erro.to_lowercase();
+    let frase = if e.contains(CANCELADO) { CANCELADO }
+        else if e.contains("sign-in-required") { "o login do Xbox expirou: reconecte a conta em Configurações › Xbox" }
+        else if e.contains("account-changed") { "a conta do Xbox estava sendo trocada; abra a ficha de novo" }
+        else if e.contains("cloud-save-blob-too-large") { "o save tem um arquivo maior que 4 MB, que o Tungsten ainda não envia para o Xbox" }
+        else if e.contains("cloud-save-lock") { "o save está em uso em outro aparelho (feche o jogo no console ou no outro PC)" }
+        else if e.contains("cloud-save-request") || e.contains("cloud-save-response") || e.contains("chat-") { "a nuvem do Xbox não respondeu (rede ou serviço fora do ar)" }
+        else if e.contains("cloud-save-http") { "a nuvem do Xbox recusou este jogo" }
+        else if e.contains("cloud-save-write") { "não deu para gravar o save baixado no disco" }
+        else if e.contains("timed out") || e.contains("timeout") { "a nuvem do Xbox demorou demais" }
+        else { return erro.split(" | ").last().unwrap_or(erro).trim().to_string() };
+    frase.to_string()
+}
+
+fn texto<'a>(v: &'a serde_json::Value, campo: &str) -> &'a str {
+    v[campo].as_str().unwrap_or_default()
+}
+
+/// O `<TitleId>` (hexadecimal) e o `<StoreId>` que o pacote da loja declara em
+/// `MicrosoftGame.Config`: as chaves exatas de um jogo baixado pela conta.
+fn ids_do_pacote(pasta: &Path) -> (Option<u64>, Option<String>) {
+    let Ok(t) = std::fs::read_to_string(pasta.join("MicrosoftGame.Config")) else { return (None, None) };
+    let entre = |abre: &str| { let d = &t[t.find(abre)? + abre.len()..]; Some(d[..d.find('<')?].trim().to_string()) };
+    (
+        entre("<TitleId>").and_then(|h| u64::from_str_radix(&h, 16).ok()).filter(|n| *n != 0),
+        entre("<StoreId>").filter(|s| !s.is_empty()),
+    )
+}
+
+/// Palavras que só dizem a edição ou a plataforma, e não mudam o jogo nem o save.
+const SOBRAS: &[&str] = &[
+    "series", "x", "s", "one", "10", "11", "win10", "game", "preview", "standard", "deluxe", "ultimate",
+    "definitive", "complete", "gold", "goty", "premium", "digital", "bundle", "console", "microsoft",
+    "store", "steam", "version", "and",
+];
+
+/* O MESMO JOGO COM OUTRO SOBRENOME. A Steam e os repacks dizem "Hollow Knight"; a conta do
+ * Xbox diz "Hollow Knight: Voidheart Edition" ou "DRAGON BALL FIGHTERZ (Xbox Series X|S)". Um
+ * nome é o começo do outro, e o que sobra é só edição ou plataforma (`SOBRAS`), ou o nome mais
+ * comprido termina em "Edition". "Hollow Knight: Silksong" sobra "silksong": é outro jogo.
+ * Devolve quantas palavras sobraram (0 = o mesmo nome). */
+fn sobra_do_nome(a: &str, b: &str) -> Option<usize> {
+    let (na, nb) = (normalizar(a), normalizar(b));
+    let pa: Vec<&str> = na.split(' ').filter(|p| !p.is_empty()).collect();
+    let pb: Vec<&str> = nb.split(' ').filter(|p| !p.is_empty()).collect();
+    let (curto, longo, cru) = if pa.len() <= pb.len() { (&pa, &pb, b) } else { (&pb, &pa, a) };
+    if curto.is_empty() || longo[..curto.len()] != curto[..] { return None; }
+    let sobra = &longo[curto.len()..];
+    let sem_parenteses = cru.split('(').next().unwrap_or(cru).trim().trim_end_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    (sobra.iter().all(|p| SOBRAS.contains(p)) || sem_parenteses.ends_with("edition")).then_some(sobra.len())
 }
 
 impl Nuvem {
@@ -591,7 +665,7 @@ impl Nuvem {
                 if std::env::var_os("TUNGSTEN_DEPURA_SAVES").is_some() { eprintln!("SAVES profile me falhou: {}", String::from_utf8_lossy(&saida.stderr).lines().filter(|l| !l.contains("DIAGNOSTIC")).last().unwrap_or("")); }
                 continue;
             };
-            let mut n = Nuvem { cli: cli.clone(), conta, titulos: Vec::new() };
+            let mut n = Nuvem { cli: cli.clone(), conta, titulos: Vec::new(), cancelar: None, andamento: None };
             match n.pedir(serde_json::json!({"op": "titles"})) {
                 Ok(v) => {
                     n.titulos = v["items"].as_array().cloned().unwrap_or_default();
@@ -603,10 +677,14 @@ impl Nuvem {
         None
     }
 
-    fn pedir(&self, mut pedido: serde_json::Value) -> Result<serde_json::Value, String> {
+    fn pedir(&self, pedido: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.pedir_com(&["native-social", "cloud-save"], pedido)
+    }
+
+    fn pedir_com(&self, argumentos: &[&str], mut pedido: serde_json::Value) -> Result<serde_json::Value, String> {
         pedido["account"] = serde_json::json!(self.conta);
         let mut filho = comando(&self.cli)
-            .args(["native-social", "cloud-save"])
+            .args(argumentos)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -614,39 +692,130 @@ impl Nuvem {
         if let Some(mut entrada) = filho.stdin.take() {
             let _ = entrada.write_all(pedido.to_string().as_bytes());
         }
-        let saida = filho.wait_with_output().map_err(|e| e.to_string())?;
-        match ultima_linha_json(&saida.stdout) {
-            Some(v) if saida.status.success() => Ok(v),
+        // Os dois canos são lidos por fora: assim dá para vigiar o cancelamento sem o filho
+        // travar com o cano cheio (um download grande escreve uma linha por pedido).
+        fn ler(cano: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                if let Some(mut c) = cano { let _ = c.read_to_end(&mut v); }
+                v
+            })
+        }
+        // O erro padrão é lido linha a linha: no meio dele vem o andamento do download.
+        let (cano_erro, avisar) = (filho.stderr.take(), self.andamento.clone());
+        let fio_erro = std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut tudo = Vec::new();
+            let Some(cano) = cano_erro else { return tudo };
+            let mut leitor = std::io::BufReader::new(cano);
+            let mut linha = Vec::new();
+            while leitor.read_until(b'\n', &mut linha).is_ok_and(|n| n > 0) {
+                if let (Some(avisar), Some(resto)) = (&avisar, std::str::from_utf8(&linha).ok().and_then(|l| l.trim().strip_prefix(MARCA_ANDAMENTO))) {
+                    let mut n = resto.split(' ').filter_map(|x| x.parse::<u64>().ok());
+                    if let (Some(feito), Some(total)) = (n.next(), n.next()) { avisar(feito, total); }
+                }
+                tudo.append(&mut linha);
+            }
+            tudo
+        });
+        let fio_saida = ler(filho.stdout.take());
+        let status = loop {
+            match filho.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            if cancelado(&self.cancelar) {
+                let _ = filho.kill();
+                let _ = filho.wait();
+                return Err(CANCELADO.into());
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let (stdout, stderr) = (fio_saida.join().unwrap_or_default(), fio_erro.join().unwrap_or_default());
+        match ultima_linha_json(&stdout) {
+            Some(v) if status.success() => Ok(v),
             _ => {
-                let erro = String::from_utf8_lossy(&saida.stderr);
+                let erro = String::from_utf8_lossy(&stderr);
                 let linhas: Vec<&str> = erro.lines().map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.contains("DIAGNOSTIC") && !l.starts_with("note:")).collect();
+                    .filter(|l| !l.is_empty() && !l.contains("DIAGNOSTIC") && !l.starts_with("note:") && !l.starts_with("NEXUS_CLOUD_SAVE_")).collect();
                 Err(if linhas.is_empty() { "a nuvem do Xbox não respondeu".into() } else { linhas[linhas.len().saturating_sub(3)..].join(" | ") })
             }
         }
     }
 
-    /// O título do Xbox do jogo: pelo número, senão pelo nome.
+    /* O TÍTULO DO XBOX DESTE JOGO.
+     *
+     * Só os títulos com versão que a nuvem entrega (pfn e scid): a conta tem o mesmo jogo
+     * duas vezes (o de console antigo, sem save que dê para baixar, e o de PC), e achar o de
+     * console primeiro fazia o Cyberpunk, o Code Vein e o Guardians ficarem sem o Xbox.
+     *
+     * JOGO BAIXADO PELA CONTA: só pelas chaves exatas — o produto da loja (`xbox-loja:<id>`), e
+     * o `<StoreId>` e o `<TitleId>` que o pacote declara. Nunca pelo nome: "ACA NEOGEO METAL
+     * SLUG" (Xbox One) casava com "… for Windows", que é OUTRO título, e a ficha mostrava (e
+     * enviaria) o save de um jogo no lugar do outro.
+     *
+     * OS OUTROS (Steam, repack): o número, se a ficha o sabe; o nome igual; e por fim o mesmo
+     * nome com sobrenome de edição ou plataforma (`sobra_do_nome`). Aqui um par errado não
+     * estraga nada: o save do Xbox só entra na escolha se os arquivos casarem com os do PC. */
     fn titulo(&self, jogo: &Jogo) -> Option<XboxTitulo> {
-        let alvo = normalizar(&jogo.nome);
-        // Só os títulos com versão de PC (pfn): a conta tem o mesmo jogo duas vezes (o de
-        // console, sem save que dê para baixar, e o de PC), e achar o de console primeiro fazia
-        // o Cyberpunk, o Code Vein e o Guardians of the Galaxy ficarem sem a origem Xbox.
-        let com_pc = || self.titulos.iter().filter(|t| t["pfn"].as_str().is_some_and(|p| !p.is_empty()));
-        let achado = com_pc().find(|t| {
-            jogo.xbox_title.is_some_and(|id| t["titleId"].as_str().and_then(|s| s.parse::<u64>().ok()) == Some(id))
-        }).or_else(|| com_pc().find(|t| t["name"].as_str().is_some_and(|n| normalizar(n) == alvo)))?;
-        Some(XboxTitulo {
-            scid: achado["scid"].as_str()?.to_string(),
-            pfn: achado["pfn"].as_str().filter(|p| !p.is_empty())?.to_string(),
-            nome: achado["name"].as_str().unwrap_or_default().to_string(),
-        })
+        type V = serde_json::Value;
+        let validos: Vec<&V> = self.titulos.iter().filter(|t| !texto(t, "pfn").is_empty() && !texto(t, "scid").is_empty()).collect();
+        fn no_pc(t: &V) -> bool { t["devices"].as_array().is_some_and(|d| d.iter().any(|x| x.as_str() == Some("PC"))) }
+        fn numero(t: &V) -> Option<u64> { texto(t, "titleId").parse::<u64>().ok() }
+        // Entre os que valem igual, o de PC primeiro.
+        fn melhor<'a>(c: Vec<&'a V>) -> Option<&'a V> { c.iter().find(|t| no_pc(t)).or(c.first()).copied() }
+        let loja = jogo.alvo.strip_prefix(crate::xbox_loja::PREFIXO);
+        let achado: &V = if loja.is_some() || jogo.alvo.starts_with(crate::xbox_loja::JOGAR) {
+            let pasta = jogo.pasta.clone().or_else(|| {
+                jogo.alvo.strip_prefix(crate::xbox_loja::JOGAR).and_then(|exe| Path::new(exe).parent().map(Path::to_path_buf))
+            });
+            let (titulo_pacote, loja_pacote) = pasta.as_deref().map(ids_do_pacote).unwrap_or_default();
+            let produtos: Vec<&str> = loja.into_iter().chain(loja_pacote.as_deref()).collect();
+            melhor(validos.iter().copied().filter(|t| titulo_pacote.is_some() && numero(t) == titulo_pacote).collect())
+                .or_else(|| melhor(validos.iter().copied().filter(|t| produtos.iter().any(|p| p.eq_ignore_ascii_case(texto(t, "productId")))).collect()))?
+        } else {
+            let nomes = [jogo.nome.clone(), crate::steam::strip_repack_noise(&jogo.nome)];
+            let sobra = |t: &V| nomes.iter().filter(|n| !n.trim().is_empty()).filter_map(|n| sobra_do_nome(n, texto(t, "name"))).min();
+            melhor(validos.iter().copied().filter(|t| jogo.xbox_title.is_some() && numero(t) == jogo.xbox_title).collect())
+                .or_else(|| melhor(validos.iter().copied().filter(|t| sobra(t) == Some(0)).collect()))
+                .or_else(|| {
+                    // O sobrenome mais curto; empate entre títulos diferentes, o de PC.
+                    let menor = validos.iter().filter_map(|t| sobra(t)).min()?;
+                    melhor(validos.iter().copied().filter(|t| sobra(t) == Some(menor)).collect())
+                })?
+        };
+        Some(XboxTitulo { scid: texto(achado, "scid").to_string(), pfn: texto(achado, "pfn").to_string(), nome: texto(achado, "name").to_string() })
+    }
+
+    /// O jogo está na conta, mas só em versões sem save na nuvem (sem pfn)?
+    fn so_conquistas(&self, jogo: &Jogo) -> bool {
+        let nomes = [jogo.nome.clone(), crate::steam::strip_repack_noise(&jogo.nome)];
+        self.titulos.iter().any(|t| nomes.iter().any(|n| !n.trim().is_empty() && sobra_do_nome(n, texto(t, "name")).is_some()))
+    }
+
+    /* A NUVEM MUDOU DESDE A CÓPIA BAIXADA? Uma listagem (um pedido) no lugar de baixar tudo de
+     * novo: o save do Gears levava 97 s a cada ficha aberta, mesmo igual ao que já estava no
+     * disco. Compara os contêineres da nuvem com os do `index.json` pela data de gravação (e
+     * pelo etag, quando a cópia o guardou). */
+    fn mudou(&self, t: &XboxTitulo, dir: &Path) -> Result<bool, String> {
+        let index: serde_json::Value = std::fs::read(dir.join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("cópia ilegível")?;
+        let lista = self.pedir(serde_json::json!({"op": "list", "scid": t.scid, "pfn": t.pfn}))?;
+        Ok(lista_mudou(&index, &lista))
     }
 
     /// Baixa todos os contêineres para `dir` (com `index.json`).
     fn baixar(&self, t: &XboxTitulo, dir: &Path) -> Result<serde_json::Value, String> {
+        self.baixar_sobre(t, dir, None)
+    }
+
+    /// Como `baixar`, mas o que não mudou desde a cópia em `anterior` é copiado dela em vez de
+    /// vir da rede (o `xodus-cli` novo confere contêiner por contêiner; o antigo ignora o campo).
+    fn baixar_sobre(&self, t: &XboxTitulo, dir: &Path, anterior: Option<&Path>) -> Result<serde_json::Value, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        self.pedir(serde_json::json!({"op": "download", "scid": t.scid, "pfn": t.pfn, "dir": dir}))?;
+        let mut pedido = serde_json::json!({"op": "download", "scid": t.scid, "pfn": t.pfn, "dir": dir});
+        if let Some(a) = anterior.filter(|a| a.join("index.json").is_file()) { pedido["reuse"] = serde_json::json!(a); }
+        self.pedir(pedido)?;
         let index = std::fs::read(dir.join("index.json")).map_err(|e| e.to_string())?;
         serde_json::from_slice(&index).map_err(|e| e.to_string())
     }
@@ -654,6 +823,20 @@ impl Nuvem {
     fn enviar(&self, t: &XboxTitulo, dir: &Path, conteiner: &str) -> Result<(), String> {
         self.pedir(serde_json::json!({"op": "upload", "scid": t.scid, "pfn": t.pfn, "dir": dir, "container": conteiner})).map(|_| ())
     }
+}
+
+/// A listagem da nuvem (`op: list`) difere dos contêineres do `index.json` baixado?
+fn lista_mudou(index: &serde_json::Value, lista: &serde_json::Value) -> bool {
+    let guardados = index["containers"].as_array().cloned().unwrap_or_default();
+    // O etag só entra na conta se a cópia inteira o tem (as baixadas antes não têm).
+    let com_etag = !guardados.is_empty() && guardados.iter().all(|c| !texto(c, "etag").is_empty());
+    let chave = |nome: &str, v: &serde_json::Value| (nome.to_string(), texto(v, "clientFileTime").to_string(), if com_etag { texto(v, "etag").to_string() } else { String::new() });
+    let mut daqui: Vec<_> = guardados.iter().map(|c| chave(texto(c, "name"), c)).collect();
+    let mut de_la: Vec<_> = lista["items"].as_array().into_iter().flatten()
+        .filter_map(|c| texto(c, "fileName").strip_suffix(",savedgame").map(|n| chave(n, c))).collect();
+    daqui.sort();
+    de_la.sort();
+    daqui != de_la
 }
 
 fn comando(cli: &Path) -> std::process::Command {
@@ -782,6 +965,19 @@ fn casar(blobs: &[(String, String, PathBuf)], pc: &[PathBuf]) -> Vec<(usize, Pat
             }
         };
         if let Some(f) = achado.filter(|f| !usados.contains(*f)) {
+            usados.insert(f.clone());
+            v.push((i, f.clone()));
+        }
+    }
+    // 1b. O contêiner É o arquivo: um blob só, de nome genérico ("Data"), num contêiner com o
+    // nome do arquivo do PC. É o Code Vein: contêiner `GameData_Slot0v011`, arquivo
+    // `GameData_Slot0v011.sav`, o mesmo GVAS dos dois lados.
+    for (i, (c, _, _)) in blobs.iter().enumerate() {
+        if v.iter().any(|(k, _)| *k == i) || blobs.iter().filter(|b| &b.0 == c).count() != 1 { continue; }
+        let alvo = ultimo(c).to_lowercase();
+        let candidatos: Vec<&PathBuf> = pc.iter()
+            .filter(|f| !usados.contains(*f) && (nome(f).to_lowercase() == alvo || sem_extensao(&nome(f)).to_lowercase() == alvo)).collect();
+        if let [f] = candidatos[..] {
             usados.insert(f.clone());
             v.push((i, f.clone()));
         }
@@ -921,6 +1117,16 @@ pub fn levantar(jogo_ficha: &Jogo) -> Levantamento {
 }
 
 pub fn levantar_com(jogo_ficha: &Jogo, modo: ModoXbox) -> Levantamento {
+    levantar_cancelavel(jogo_ficha, modo, None, None)
+}
+
+/// `cancelar`: levantada por quem pediu quando a resposta não interessa mais; o levantamento
+/// larga a rede na hora e devolve o que tinha (marcado `parcial`).
+fn levantar_cancelavel(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: Option<Cancelar>, andamento: Option<Andamento>) -> Levantamento {
+    let _rede = (modo != ModoXbox::Local).then(|| REDE.lock().unwrap_or_else(|e| e.into_inner()));
+    if cancelado(&cancelar) {
+        return Levantamento { jogo: jogo_ficha.clone(), parcial: true, ..Default::default() };
+    }
     let mut lev = Levantamento { jogo: jogo_ficha.clone(), parcial: modo == ModoXbox::Local, ..Default::default() };
     // O jogo como os saves o veem: a pasta de cima (o `<base>` do Ludusavi) e, num jogo baixado,
     // o appid tirado dos arquivos do crack. A ficha continua com o original (é a chave dela).
@@ -997,13 +1203,18 @@ pub fn levantar_com(jogo_ficha: &Jogo, modo: ModoXbox) -> Levantamento {
             }
         }
     }
+    if let Some((_, n)) = nuvem_aberta.as_mut() { n.cancelar = cancelar.clone(); n.andamento = andamento; }
     let nuvem = nuvem_aberta.as_ref().map(|(_, n)| n);
+    let da_loja = alvo.starts_with(crate::xbox_loja::JOGAR) || alvo.starts_with(crate::xbox_loja::PREFIXO);
     // Sem sessão guardada, na hora: a pasta já baixada com o nome do jogo (sem rede não dá
     // para saber o título, mas a cópia do "baixar todos" tem o nome dele).
     let titulo = nuvem.and_then(|n| n.titulo(jogo)).or_else(|| {
-        (modo == ModoXbox::Local).then(|| pasta_baixada_pelo_nome(jogo)).flatten()
+        // Só sem sessão, e nunca num jogo da loja: com a lista de títulos na mão, "sem par" é
+        // a resposta, e o nome parecido de outra pasta mostraria o save de outro jogo.
+        (modo == ModoXbox::Local && nuvem.is_none() && !da_loja).then(|| pasta_baixada_pelo_nome(jogo)).flatten()
             .map(|nome| XboxTitulo { scid: String::new(), pfn: String::new(), nome })
     });
+    let sem_par = titulo.is_none();
     {
         if let Some(t) = titulo {
             /* O SAVE DO XBOX JÁ BAIXADO VALE: é a mesma pasta do "baixar todos". Baixar de
@@ -1011,26 +1222,38 @@ pub fn levantar_com(jogo_ficha: &Jogo, modo: ModoXbox) -> Levantamento {
              * mesma pasta, e a próxima ficha já abre com ele. */
             let dir = pasta_todos().join(nome_de_pasta(&t.nome));
             let idade = std::fs::metadata(dir.join("index.json")).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
-            let baixar = match modo {
+            let tem_copia = idade.is_some();
+            let consultar = match modo {
                 ModoXbox::Local => false,
-                // A nuvem deste jogo estourou o tempo há pouco: vale a cópia, sem esperar de novo.
-                ModoXbox::Rede => idade.is_none_or(|i| i >= COPIA_FRESCA) && !(idade.is_some() && falhou_ha_pouco(&t.scid)),
+                // A nuvem deste jogo falhou há pouco: vale a cópia, sem esperar de novo.
+                ModoXbox::Rede => idade.is_none_or(|i| i >= COPIA_FRESCA) && !(tem_copia && falhou_ha_pouco(&t.scid)),
                 ModoXbox::Fresco => true,
             };
             let copia = || std::fs::read(dir.join("index.json")).map_err(|e| e.to_string())
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string()))
                 .map(|i| (i, dir.clone()));
-            let resposta = if baixar {
-                match nuvem.ok_or_else(|| "sem a sessão do Xbox".to_string()).and_then(|n| baixar_na_copia(n, &t, &dir)) {
+            let resposta = if consultar {
+                let da_nuvem = nuvem.ok_or_else(|| "sem a sessão do Xbox".to_string()).and_then(|n| {
+                    // Com cópia: primeiro só a listagem. Igual à nuvem, a cópia é a resposta
+                    // (e fica carimbada de agora, para as próximas fichas nem perguntarem).
+                    if tem_copia && !n.mudou(&t, &dir)? {
+                        let _ = std::fs::File::options().write(true).open(dir.join("index.json")).and_then(|f| f.set_modified(SystemTime::now()));
+                        return copia();
+                    }
+                    baixar_na_copia(n, &t, &dir)
+                });
+                match da_nuvem {
                     // A nuvem falhou, mas há a cópia baixada antes: ela continua valendo.
-                    Err(e) if idade.is_some() => {
-                        FALHOU.lock().unwrap_or_else(|e| e.into_inner()).push((t.scid.clone(), std::time::Instant::now()));
-                        lev.aviso = format!("não deu para atualizar o save do Xbox agora ({}); vale o baixado antes", e.split(" | ").last().unwrap_or(&e));
+                    Err(e) if tem_copia => {
+                        if !cancelado(&cancelar) {
+                            FALHOU.lock().unwrap_or_else(|e| e.into_inner()).push((t.scid.clone(), std::time::Instant::now()));
+                            lev.aviso = format!("vale o save baixado antes: {}", explicar(&e));
+                        }
                         copia()
                     }
                     r => r,
                 }
-            } else if idade.is_some() {
+            } else if tem_copia {
                 copia()
             } else {
                 Err(String::new())
@@ -1045,7 +1268,7 @@ pub fn levantar_com(jogo_ficha: &Jogo, modo: ModoXbox) -> Levantamento {
                     let casam = !casar(&bl, &pc_todos).is_empty() || perfil.is_some()
                         || !completar_por_caminho(&bl, &[], &raizes_todas).is_empty();
                     if bl.is_empty() {
-                        lev.aviso = format!("{}: nenhum save na nuvem do Xbox", t.nome);
+                        lev.aviso = format!("{} está na conta, mas sem nenhum save na nuvem do Xbox", t.nome);
                     } else if casam || destino == Origem::Xbox {
                         let quando = quando_xbox(&index);
                         xbox_fonte = Some(Fonte {
@@ -1057,21 +1280,45 @@ pub fn levantar_com(jogo_ficha: &Jogo, modo: ModoXbox) -> Levantamento {
                             pc_arquivos: Vec::new(),
                             pasta_nova: None,
                         });
+                    } else if pc_todos.is_empty() {
+                        // Sem arquivo do PC para comparar, não se sabe onde nem com que nome gravar.
+                        lev.aviso = format!("há save de {} no Xbox, mas o jogo ainda não gravou nada neste PC: jogue uma vez e ele entra na escolha", t.nome);
                     } else {
-                        lev.aviso = "o save do Xbox deste jogo tem outro formato e não serve no PC".into();
+                        lev.aviso = format!("o save de {} no Xbox tem outro formato (nenhum arquivo casa com os do PC) e não serve aqui", t.nome);
                     }
                     // Achado só pelo nome (sem o título): aplicar refaz com a sessão.
                     if !t.scid.is_empty() { lev.xbox = Some(t); }
                 }
                 // Modo local sem cópia baixada: a nuvem vem na segunda passada.
                 Err(e) if e.is_empty() => {}
+                // Interrompido de propósito: quem pediu já não quer a resposta.
+                Err(_) if cancelado(&cancelar) => {}
                 Err(e) => {
                     // Só um erro de conta derruba a sessão guardada; falha de rede, não.
-                    if e.to_lowercase().contains("account") || e.contains("401") || e.contains("403") { esquecer_sessao(); }
-                    lev.aviso = format!("nuvem do Xbox: {e}");
+                    let minusculo = e.to_lowercase();
+                    if minusculo.contains("account") || minusculo.contains("sign-in") || e.contains("401") || e.contains("403") { esquecer_sessao(); }
+                    lev.aviso = explicar(&e);
                 }
             }
         }
+    }
+
+    /* O XBOX FICOU DE FORA SEM NINGUÉM DIZER POR QUÊ: era o caso mais comum (jogo sem par na
+     * conta, conta desconectada) e a ficha só mostrava as outras origens, como se o Xbox não
+     * existisse. Agora sempre há um motivo escrito. */
+    if cancelado(&cancelar) {
+        lev.parcial = true;
+    } else if modo != ModoXbox::Local && xbox_fonte.is_none() && lev.aviso.is_empty() {
+        lev.aviso = match nuvem {
+            None if std::env::var_os("VITRINE_XODUS_CLI").is_none() && crate::xbox_loja::ferramenta().is_none() =>
+                "o xodus-cli não está ao lado do Tungsten: reinstale para ter os saves do Xbox".into(),
+            None => "sem conta do Xbox conectada (ou ela não respondeu): entre em Configurações › Xbox".into(),
+            Some(n) if sem_par && da_loja => format!("este jogo ainda não tem save na nuvem da conta {}: o primeiro save feito aqui sobe sozinho", n.conta),
+            // Na conta, mas só como título de conquistas (jogo de PC de fora da loja, ou de 360).
+            Some(n) if sem_par && n.so_conquistas(jogo) => format!("na conta {}, {} só tem conquistas: esta versão não guarda save na nuvem do Xbox", n.conta, jogo.nome),
+            Some(n) if sem_par => format!("{} não está entre os jogos da conta {}", jogo.nome, n.conta),
+            Some(_) => String::new(),
+        };
     }
 
     let mut fontes: Vec<Fonte> = Vec::new();
@@ -1106,7 +1353,7 @@ fn pasta_baixada_pelo_nome(jogo: &Jogo) -> Option<String> {
 fn baixar_na_copia(nuvem: &Nuvem, t: &XboxTitulo, dir: &Path) -> Result<(serde_json::Value, PathBuf), String> {
     let novo = dir.with_extension("baixando");
     let _ = std::fs::remove_dir_all(&novo);
-    let index = match nuvem.baixar(t, &novo) {
+    let index = match nuvem.baixar_sobre(t, &novo, Some(dir)) {
         Ok(i) => i,
         Err(e) => {
             // Uma falha no meio não deixa pasta pela metade ao lado das baixadas.
@@ -1234,7 +1481,7 @@ pub fn aplicar(lev: &Levantamento, escolha: usize) -> Result<String, String> {
 /// Depois de jogar: o save da versão jogada vai para as outras origens que já tinham save.
 pub fn sincronizar(jogo: &Jogo) -> Result<String, String> {
     // A versão da loja manda o save para a nuvem ao fechar: dá tempo a ela.
-    if jogo.alvo.starts_with(crate::xbox_loja::JOGAR) { std::thread::sleep(Duration::from_secs(8)); }
+    if jogo.alvo.starts_with(crate::xbox_loja::JOGAR) || jogo.alvo.starts_with(crate::xbox_loja::PREFIXO) { std::thread::sleep(Duration::from_secs(8)); }
     let lev = levantar_com(jogo, ModoXbox::Fresco);
     let destino = lev.destino.ok_or("sem destino")?;
     let de = lev.fontes.iter().find(|f| f.origem == destino).cloned().ok_or("o jogo não deixou save")?;
@@ -1375,6 +1622,8 @@ pub enum Comando {
 
 pub enum Evento {
     Levantado(Levantamento),
+    /// O save do Xbox do jogo `alvo` vindo da nuvem: bytes prontos e bytes do save inteiro.
+    Andamento { alvo: String, feito: u64, total: u64 },
     Pronto { alvo: String, mensagem: Result<String, String> },
     Sincronizado(Result<String, String>),
     /// Andamento do `BaixarTodos`; o último vem com `terminou`.
@@ -1391,8 +1640,16 @@ impl Servico {
         let (tx, entrada) = std::sync::mpsc::channel::<Comando>();
         let (saida, rx) = std::sync::mpsc::channel::<Evento>();
         let _ = std::thread::Builder::new().name("vitrine-saves".into()).spawn(move || {
-            let mut ultimo: Option<Levantamento> = None;
+            /* A NUVEM DE CADA FICHA VAI NUM FIO À PARTE. Antes era tudo neste fio, em fila: um
+             * save grande (97 s medidos) segurava os saves de todas as fichas abertas depois,
+             * que ficavam em "Procurando os saves…" por minutos. Agora este fio responde na
+             * hora com o que há no PC, e a ficha que deixou de interessar tem a rede cortada. */
+            let ultimo: std::sync::Arc<std::sync::Mutex<Option<Levantamento>>> = Default::default();
+            let mut voo: Option<(String, Cancelar, std::thread::JoinHandle<()>)> = None;
             let lote_rodando = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let largar = |voo: &mut Option<(String, Cancelar, std::thread::JoinHandle<()>)>| {
+                if let Some((_, c, _)) = voo.take() { c.store(true, std::sync::atomic::Ordering::SeqCst); }
+            };
             for c in entrada {
                 if let Comando::BaixarTodos = c {
                     // Leva minutos: fora deste fio, para a ficha do jogo seguir respondendo.
@@ -1418,23 +1675,48 @@ impl Servico {
                 }
                 let evento = match c {
                     Comando::Levantar(jogo) => {
+                        largar(&mut voo);
                         // Na hora: o que está neste PC, inclusive o save do Xbox já baixado.
                         let rapido = levantar_com(&jogo, ModoXbox::Local);
-                        ultimo = Some(rapido.clone());
+                        *ultimo.lock().unwrap_or_else(|e| e.into_inner()) = Some(rapido.clone());
                         if saida.send(Evento::Levantado(rapido)).is_err() { break; }
                         crate::wake::notify();
-                        // Depois a nuvem, por trás.
-                        let lev = levantar_com(&jogo, ModoXbox::Rede);
-                        ultimo = Some(lev.clone());
-                        Evento::Levantado(lev)
+                        // Depois a nuvem, por trás e sem prender este fio.
+                        let cancelar: Cancelar = Default::default();
+                        let (saida, ultimo, c, alvo) = (saida.clone(), ultimo.clone(), cancelar.clone(), jogo.alvo.clone());
+                        let fio = std::thread::Builder::new().name("vitrine-saves-nuvem".into()).spawn(move || {
+                            let (saida_a, alvo_a, c_a) = (std::sync::Mutex::new(saida.clone()), jogo.alvo.clone(), c.clone());
+                            let avisar: Andamento = std::sync::Arc::new(move |feito, total| {
+                                if c_a.load(std::sync::atomic::Ordering::SeqCst) { return; }
+                                let _ = saida_a.lock().unwrap_or_else(|e| e.into_inner()).send(Evento::Andamento { alvo: alvo_a.clone(), feito, total });
+                                crate::wake::notify();
+                            });
+                            let lev = levantar_cancelavel(&jogo, ModoXbox::Rede, Some(c.clone()), Some(avisar));
+                            if c.load(std::sync::atomic::Ordering::SeqCst) { return; }
+                            *ultimo.lock().unwrap_or_else(|e| e.into_inner()) = Some(lev.clone());
+                            let _ = saida.send(Evento::Levantado(lev));
+                            crate::wake::notify();
+                        });
+                        if let Ok(fio) = fio { voo = Some((alvo, cancelar, fio)); }
+                        continue;
                     }
                     Comando::Aplicar { jogo, escolha, origem } => {
-                        let lev = match ultimo.take().filter(|l| l.jogo == jogo && !l.parcial) { Some(l) => l, None => levantar(&jogo) };
+                        // A nuvem deste mesmo jogo ainda vindo: espera por ela (é a resposta que
+                        // falta). A de outro jogo: larga.
+                        match voo.take() {
+                            Some((alvo, _, fio)) if alvo == jogo.alvo => { let _ = fio.join(); }
+                            outro => { voo = outro; largar(&mut voo); }
+                        }
+                        let guardado = ultimo.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|l| l.jogo == jogo && !l.parcial);
+                        let lev = match guardado { Some(l) => l, None => levantar(&jogo) };
                         let escolha = origem.and_then(|o| lev.fontes.iter().position(|f| f.origem == o)).unwrap_or(escolha);
                         let mensagem = aplicar(&lev, escolha);
                         Evento::Pronto { alvo: jogo.alvo, mensagem }
                     }
-                    Comando::Sincronizar(jogo) => Evento::Sincronizado(sincronizar(&jogo)),
+                    Comando::Sincronizar(jogo) => {
+                        largar(&mut voo);
+                        Evento::Sincronizado(sincronizar(&jogo))
+                    }
                     Comando::BaixarTodos => continue,
                 };
                 if saida.send(evento).is_err() { break; }
@@ -1788,5 +2070,236 @@ mod tests {
         assert_eq!(t.duration_since(UNIX_EPOCH).unwrap().as_secs(), 1722203333);
         assert!(perfil("Cuphead").is_some());
         assert_eq!(normalizar("DRAGON BALL XENOVERSE 2™"), "dragon ball xenoverse 2");
+    }
+
+    /// Uma conta de mentira com os títulos (reais) que davam errado.
+    fn nuvem_de_teste() -> Nuvem {
+        let t = |nome: &str, id: &str, produto: &str, pfn: &str, aparelhos: &[&str]| serde_json::json!({
+            "name": nome, "titleId": id, "productId": produto, "pfn": if pfn.is_empty() { serde_json::Value::Null } else { serde_json::json!(pfn) },
+            "scid": format!("00000000-0000-0000-0000-{:012x}", id.parse::<u64>().unwrap()), "devices": aparelhos,
+        });
+        Nuvem { cli: PathBuf::new(), conta: "teste".into(), cancelar: None, andamento: None, titulos: vec![
+            t("Hollow Knight", "1710147573", "", "", &["Win32"]),
+            t("Hollow Knight: Silksong", "1668241504", "9N116V0599HB", "TeamCherry.HollowKnightSilksong_y4jvztpgccj42", &["PC", "XboxOne"]),
+            t("Hollow Knight: Voidheart Edition", "2059211995", "9MW9469V91LM", "TeamCherry.15373CD61C66B_y4jvztpgccj42", &["PC", "XboxOne"]),
+            t("DRAGON BALL FIGHTERZ (Xbox Series X|S)", "15959542", "9P1BKCL3NVVG", "NAMCOBANDAIGamesInc.DRAGONBALLFighterZXSX_gdy2aq6ez762w", &["XboxSeries"]),
+            t("ACA NEOGEO METAL SLUG for Windows", "2101461383", "9PM9GC921BJM", "HAMSTERCorporation.ACANEOGEOMETALSLUGforWindows_7xd3265gdqs6r", &["PC"]),
+            t("ACA NEOGEO AERO FIGHTERS 2", "1060271764", "C0KSJ5Z8S0BQ", "HAMSTERCorporation.f4f76083_7xd3265gdqs6r", &["PC", "XboxOne"]),
+            t("Saints Row IV: Re-Elected", "964214247", "BVCVS12P1H14", "DeepSilver.console_hmv7qcest37me", &["XboxOne"]),
+            t("Saints Row IV: Re-Elected", "1716433734", "9NFVLZQDZHKW", "DeepSilver.SaintsRowIVRe-Elected_hmv7qcest37me", &["PC"]),
+            t("Gears of War: E-Day", "1810111157", "9N4PT8HGCDHQ", "Microsoft.Fairlightbasegame_8wekyb3d8bbwe", &["PC", "XboxSeries"]),
+            t("Gears of War: E-Day Multiplayer Beta", "2146838759", "9NHLZS3G6D8H", "Microsoft.FairlightBeta_8wekyb3d8bbwe", &["PC"]),
+        ] }
+    }
+
+    #[test]
+    fn o_mesmo_jogo_com_sobrenome_de_edicao_ou_plataforma() {
+        assert_eq!(sobra_do_nome("Hollow Knight", "Hollow Knight"), Some(0));
+        assert_eq!(sobra_do_nome("Hollow Knight", "Hollow Knight: Voidheart Edition"), Some(1));
+        assert_eq!(sobra_do_nome("Hollow Knight", "Hollow Knight: Silksong"), None, "é outro jogo");
+        assert_eq!(sobra_do_nome("DRAGON BALL FighterZ", "DRAGON BALL FIGHTERZ (Xbox Series X|S)"), Some(3));
+        assert_eq!(sobra_do_nome("Forza Horizon 4 Standard Edition", "Forza Horizon 4"), Some(1));
+        assert_eq!(sobra_do_nome("The Witcher 3: Wild Hunt – Complete Edition", "The Witcher 3: Wild Hunt"), Some(1));
+        assert_eq!(sobra_do_nome("Gears of War: E-Day", "Gears of War: E-Day Multiplayer Beta"), None);
+        assert_eq!(sobra_do_nome("Halo", "Halo: The Master Chief Collection"), None);
+        assert_eq!(sobra_do_nome("", "Halo"), None);
+    }
+
+    #[test]
+    fn o_par_do_xbox_de_um_jogo_da_steam_ou_de_repack() {
+        let n = nuvem_de_teste();
+        let par = |nome: &str| n.titulo(&Jogo { nome: nome.into(), alvo: "C:\\Jogos\\x\\x.exe".into(), ..Default::default() }).map(|t| t.nome);
+        assert_eq!(par("Hollow Knight").as_deref(), Some("Hollow Knight: Voidheart Edition"), "o Win32 sem pfn não vale; o Silksong é outro jogo");
+        assert_eq!(par("Hollow Knight (v1.5.68 + 2 Bonus OSTs, MULTi10) [FitGirl Repack]").as_deref(), Some("Hollow Knight: Voidheart Edition"));
+        assert_eq!(par("DRAGON BALL FighterZ").as_deref(), Some("DRAGON BALL FIGHTERZ (Xbox Series X|S)"));
+        assert_eq!(par("Gears of War: E-Day").as_deref(), Some("Gears of War: E-Day"), "o nome igual vence o beta");
+        assert_eq!(par("Jogo Que Não Existe"), None);
+        // O mesmo nome duas vezes na conta: o de PC, não o de console que veio primeiro.
+        let saints = n.titulo(&Jogo { nome: "Saints Row IV: Re-Elected".into(), ..Default::default() }).unwrap();
+        assert_eq!(saints.pfn, "DeepSilver.SaintsRowIVRe-Elected_hmv7qcest37me");
+        // O número que a ficha sabe vence o nome.
+        let pelo_numero = n.titulo(&Jogo { nome: "Qualquer".into(), xbox_title: Some(1668241504), ..Default::default() }).unwrap();
+        assert_eq!(pelo_numero.nome, "Hollow Knight: Silksong");
+    }
+
+    #[test]
+    fn jogo_da_loja_so_casa_pelas_chaves_exatas() {
+        let n = nuvem_de_teste();
+        let loja = |nome: &str, produto: &str, pasta: Option<PathBuf>| n.titulo(&Jogo {
+            nome: nome.into(), alvo: format!("{}{produto}", crate::xbox_loja::PREFIXO), pasta, ..Default::default()
+        }).map(|t| t.nome);
+        // O Metal Slug de Xbox One (outro produto) não pega o save do "for Windows" pelo nome.
+        assert_eq!(loja("ACA NEOGEO METAL SLUG", "C5DB629HCWPK", None), None);
+        assert_eq!(loja("Nome diferente na loja", "c0ksj5z8s0bq", None).as_deref(), Some("ACA NEOGEO AERO FIGHTERS 2"), "pelo produto, sem ligar para o nome");
+        // Comprado num pacote (o produto da biblioteca é o do pacote): vale o que o jogo declara.
+        let pasta = std::env::temp_dir().join("tungsten-saves-teste").join("loja-gears");
+        let _ = std::fs::remove_dir_all(&pasta);
+        std::fs::create_dir_all(&pasta).unwrap();
+        std::fs::write(pasta.join("MicrosoftGame.Config"), "<Game><TitleId>6BE41AB5</TitleId><StoreId>9N4PT8HGCDHQ</StoreId></Game>").unwrap();
+        assert_eq!(ids_do_pacote(&pasta), (Some(0x6BE41AB5), Some("9N4PT8HGCDHQ".into())));
+        assert_eq!(loja("Pacote de Gears", "9ZZZZZZZZZZZ", Some(pasta)).as_deref(), Some("Gears of War: E-Day"));
+    }
+
+    #[test]
+    fn casa_o_conteiner_que_e_o_arquivo_como_o_code_vein() {
+        let b = |c: &str, n: &str| (c.to_string(), n.to_string(), PathBuf::from(format!("x/{c}/{n}")));
+        let bl = vec![b("CommonData_Slot0v008", "Data"), b("GameData_Slot0v011", "Data")];
+        let pasta = PathBuf::from(r"C:\Users\x\AppData\Local\CodeVein\Saved\SaveGames\1605541763");
+        let pc = vec![pasta.join("GameData_Slot0v011.sav"), pasta.join("GameData_Slot1v011.sav"), pasta.join("steam_autocloud.vdf")];
+        assert_eq!(casar(&bl, &pc), vec![(1, pc[0].clone())], "só o slot que existe dos dois lados");
+        // Dois blobs no contêiner: o nome do contêiner não basta para dizer qual é o arquivo.
+        let dois = vec![b("GameData_Slot0v011", "Data"), b("GameData_Slot0v011", "Extra")];
+        assert!(casar(&dois, &pc).is_empty());
+    }
+
+    #[test]
+    fn a_listagem_diz_se_a_nuvem_mudou() {
+        let index = serde_json::json!({"containers": [
+            {"name": "A", "clientFileTime": "2026-10-08T19:28:41.2460000Z", "blobs": []},
+            {"name": "B", "clientFileTime": "2026-10-12T14:18:15.7010000Z", "blobs": []},
+        ]});
+        let lista = |b: &str| serde_json::json!({"items": [
+            {"fileName": "B,savedgame", "clientFileTime": b, "etag": "x"},
+            {"fileName": "A,savedgame", "clientFileTime": "2026-10-08T19:28:41.2460000Z", "etag": "y"},
+            {"fileName": "outra-coisa", "clientFileTime": "2020-01-01T00:00:00Z"},
+        ]});
+        assert!(!lista_mudou(&index, &lista("2026-10-12T14:18:15.7010000Z")), "a ordem e o que não é save não contam");
+        assert!(lista_mudou(&index, &lista("2026-11-11T10:00:00.0000000Z")), "um contêiner regravado");
+        assert!(lista_mudou(&index, &serde_json::json!({"items": []})), "apagado na nuvem");
+        assert!(lista_mudou(&serde_json::json!({"containers": []}), &lista("x")), "save novo onde não havia");
+        // Com o etag guardado, a mesma data com outro etag é mudança.
+        let com_etag = serde_json::json!({"containers": [{"name": "A", "clientFileTime": "t", "etag": "1"}]});
+        assert!(!lista_mudou(&com_etag, &serde_json::json!({"items": [{"fileName": "A,savedgame", "clientFileTime": "t", "etag": "1"}]})));
+        assert!(lista_mudou(&com_etag, &serde_json::json!({"items": [{"fileName": "A,savedgame", "clientFileTime": "t", "etag": "2"}]})));
+    }
+
+    #[test]
+    fn o_erro_do_cli_vira_frase() {
+        assert!(explicar("Xbox social unavailable (sign-in-required).").contains("reconecte"));
+        assert!(explicar("NEXUS x | Xbox social unavailable (cloud-save-response).").contains("não respondeu"));
+        assert_eq!(explicar("a | b | coisa nova"), "coisa nova");
+        assert_eq!(explicar(CANCELADO), CANCELADO);
+    }
+
+    /// Um pedido cancelado larga o processo na hora e não conta como falha da nuvem.
+    #[test]
+    fn pedido_cancelado_encerra_o_processo() {
+        // Qualquer programa que fique vivo serve de `xodus-cli`: o `ping -n 30` ignora o resto.
+        let cli = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32").join("ping.exe");
+        let cancelar: Cancelar = Default::default();
+        let n = Nuvem { cli, conta: "teste".into(), titulos: Vec::new(), cancelar: Some(cancelar.clone()), andamento: None };
+        let t = std::time::Instant::now();
+        let c = cancelar.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); c.store(true, std::sync::atomic::Ordering::SeqCst); });
+        // `ping native-social cloud-save` falha sozinho em instantes; com `-n 30 127.0.0.1` no lugar ficaria 30 s.
+        let r = n.pedir_com(&["-n", "30", "127.0.0.1"], serde_json::json!({}));
+        assert_eq!(r.unwrap_err(), CANCELADO);
+        assert!(t.elapsed() < Duration::from_secs(5), "levou {:?}", t.elapsed());
+        // E o levantamento cancelado antes de começar nem toca na rede.
+        let jogo = Jogo { nome: "Cuphead".into(), alvo: "steam://rungameid/268910".into(), steam_id: 268910, ..Default::default() };
+        let lev = levantar_cancelavel(&jogo, ModoXbox::Rede, Some(cancelar), None);
+        assert!(lev.parcial && lev.fontes.is_empty() && lev.aviso.is_empty());
+    }
+
+    /* APLICAR DE VERDADE, NUMA CÓPIA. O caminho inteiro do "Jogar com o save do Xbox"
+     * (`aplicar`: casar, criar os saves que só existem no Xbox, backup, copiar), com a conta e
+     * os saves reais, mas com o destino trocado por uma cópia das pastas do PC em `%TEMP%`:
+     * nada do jogo de verdade é tocado. Depois confere arquivo por arquivo.
+     * `VITRINE_JOGO=… VITRINE_STEAM=… -- --ignored aplica_o_xbox_numa_copia --nocapture`. */
+    #[test]
+    #[ignore = "usa a rede e a nuvem do Xbox da conta (só lê); escreve em %TEMP% e em saves-backup"]
+    fn aplica_o_xbox_numa_copia() {
+        let nome = std::env::var("VITRINE_JOGO").expect("VITRINE_JOGO");
+        let steam_id = std::env::var("VITRINE_STEAM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut lev = levantar(&Jogo { nome: nome.clone(), steam_id, alvo: format!("steam://rungameid/{steam_id}"), ..Default::default() });
+        println!("origens {:?} · destino {:?} · aviso {:?}", lev.fontes.iter().map(|f| &f.rotulo).collect::<Vec<_>>(), lev.destino, lev.aviso);
+        let escolha = lev.fontes.iter().position(|f| f.origem == Origem::Xbox).expect("sem origem Xbox");
+        let real = lev.destino_fonte.clone().expect("sem destino");
+        // A cópia: cada raiz com os três últimos pedaços do caminho (o BG3 casa por "Savegames\\Story").
+        let caixa = std::env::temp_dir().join("tungsten-aplicar-teste").join(nome_de_pasta(&nome));
+        let _ = std::fs::remove_dir_all(&caixa);
+        let mut raizes = Vec::new();
+        for (i, r) in real.raizes.iter().enumerate() {
+            let cauda: PathBuf = r.components().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
+            let nova = caixa.join(format!("r{i}")).join(cauda);
+            if r.is_dir() {
+                for f in arquivos_de(r) {
+                    let alvo = nova.join(f.strip_prefix(r).unwrap());
+                    std::fs::create_dir_all(alvo.parent().unwrap()).unwrap();
+                    std::fs::copy(&f, alvo).unwrap();
+                }
+                std::fs::create_dir_all(&nova).unwrap();
+            } else if r.is_file() {
+                std::fs::create_dir_all(nova.parent().unwrap()).unwrap();
+                std::fs::copy(r, &nova).unwrap();
+            }
+            raizes.push(nova);
+        }
+        let copia = nova_fonte(real.origem, raizes, "");
+        assert_eq!(copia.arquivos, real.arquivos, "a cópia tem os mesmos arquivos do PC");
+        let antes: HashMap<PathBuf, Vec<u8>> = copia.pc_arquivos.iter().map(|f| (f.clone(), std::fs::read(f).unwrap())).collect();
+        lev.destino_fonte = Some(copia.clone());
+        let t = std::time::Instant::now();
+        let msg = aplicar(&lev, escolha).expect("aplicar");
+        println!("aplicar: \"{msg}\" em {:.2} s", t.elapsed().as_secs_f32());
+        // Confere: cada par tem os bytes do blob; o resto não foi tocado; nada sumiu.
+        let dir = &lev.fontes[escolha].raizes[0];
+        let index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
+        let bl = blobs(&index, dir);
+        let mut pares = casar(&bl, &copia.pc_arquivos);
+        let novos: Vec<_> = completar(&bl, &pares).into_iter().chain(completar_por_caminho(&bl, &pares, &copia.raizes)).collect();
+        let (mut iguais_antes, mut trocados) = (0, 0);
+        for (i, f) in &pares {
+            let blob = std::fs::read(&bl[*i].2).unwrap();
+            assert_eq!(std::fs::read(f).unwrap(), blob, "{} não ficou com o conteúdo do Xbox", f.display());
+            if antes.get(f) == Some(&blob) { iguais_antes += 1 } else { trocados += 1 }
+        }
+        // `completar_por_caminho` só cria o que não existia: depois de aplicar, as pastas já existem.
+        let criados: Vec<PathBuf> = arquivos_de(&caixa).into_iter().filter(|f| !antes.contains_key(f)).collect();
+        for f in &criados {
+            let igual = bl.iter().any(|b| std::fs::read(&b.2).ok() == std::fs::read(f).ok());
+            assert!(igual, "{} foi criado sem ser um blob do Xbox", f.display());
+        }
+        pares.extend(novos);
+        let tocados: std::collections::HashSet<&PathBuf> = pares.iter().map(|(_, f)| f).collect();
+        let mut intactos = 0;
+        for (f, bytes) in &antes {
+            assert!(f.is_file(), "{} sumiu", f.display());
+            if !tocados.contains(f) { assert_eq!(&std::fs::read(f).unwrap(), bytes, "{} mudou sem ter par", f.display()); intactos += 1; }
+        }
+        println!("{} blobs no Xbox · {trocados} arquivos trocados · {iguais_antes} já eram iguais · {} criados · {intactos} do PC intactos (sem par)", bl.len(), criados.len());
+        for f in criados.iter().take(6) { println!("  novo: {}", f.strip_prefix(&caixa).unwrap().display()); }
+        // O backup do que havia antes.
+        let nome_bk: String = lev.jogo.nome.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
+        let bk = raiz_vitrine().join("saves-backup").join(nome_bk.trim());
+        let ultimo = std::fs::read_dir(&bk).unwrap().flatten().map(|e| e.path()).max().expect("sem backup");
+        let guardados = arquivos_de(&ultimo);
+        println!("backup: {} arquivos em {}", guardados.len(), ultimo.display());
+        assert_eq!(guardados.len(), antes.len(), "o backup tem tudo o que havia");
+    }
+
+    /// O par do Xbox de cada jogo instalado neste PC (Steam e a pasta de jogos), com a conta
+    /// de verdade. Só lê a lista de títulos: `-- --ignored pares_dos_instalados --nocapture`.
+    #[test]
+    #[ignore = "usa a conta do Xbox (só a lista de títulos)"]
+    fn pares_dos_instalados() {
+        let nuvem = sessao().expect("sem nuvem");
+        let mut jogos: Vec<Jogo> = crate::installed::steam_games().into_iter()
+            .map(|g| Jogo { nome: g.name, alvo: g.target, steam_id: g.app_id, ..Default::default() }).collect();
+        for e in std::fs::read_dir(crate::xbox_loja::pasta_de_jogos()).into_iter().flatten().flatten() {
+            let pasta = e.path();
+            let nome = e.file_name().to_string_lossy().to_string();
+            if pasta.join("MicrosoftGame.Config").is_file() {
+                let produto = ids_do_pacote(&pasta).1.unwrap_or_default();
+                jogos.push(Jogo { nome, alvo: format!("{}{produto}", crate::xbox_loja::PREFIXO), pasta: Some(pasta), ..Default::default() });
+            } else if pasta.join("vitrine.jogo").is_file() {
+                jogos.push(Jogo { nome, alvo: pasta.join("jogo.exe").to_string_lossy().to_string(), ..Default::default() });
+            }
+        }
+        for j in &jogos {
+            let par = nuvem.titulo(j);
+            println!("{:<10} {:<48} → {}", if j.alvo.starts_with("steam") { "Steam" } else if j.alvo.starts_with("xbox") { "Loja" } else { "Repack" },
+                j.nome, par.map_or("— sem par".to_string(), |t| format!("{} [{}]", t.nome, t.pfn)));
+        }
     }
 }

@@ -311,10 +311,40 @@ pub(super) async fn cloud(tokens: &TokenManager, expected: &str, input: &Value) 
             let (st, b) = s.storage(reqwest::Method::GET, &base, pfn, &[], None).await?;
             if st != 200 && st != 404 { eprintln!("cloud list status {st}"); return Err("cloud-save-http"); }
             let lista: Value = if st == 404 { json!({"blobs":[]}) } else { serde_json::from_slice(&b).map_err(|_| "cloud-save-json")? };
+            // Vitrine: `reuse` é a pasta de um download anterior. O contêiner que não mudou
+            // (mesma data de gravação e, se a cópia o guardou, mesmo etag) é copiado dela em
+            // vez de vir da rede: depois de jogar muda um contêiner, não os dezesseis.
+            let anterior = input["reuse"].as_str().map(std::path::PathBuf::from);
+            let guardado: Value = anterior.as_ref().and_then(|a| std::fs::read(a.join("index.json")).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            // Vitrine: o andamento em bytes, uma linha por contêiner pronto, para a barra da ficha.
+            let total: u64 = lista["blobs"].as_array().into_iter().flatten()
+                .filter(|c| c["fileName"].as_str().is_some_and(|f| f.ends_with(",savedgame")))
+                .filter_map(|c| c["size"].as_u64()).sum();
+            let mut feito = 0u64;
+            eprintln!("NEXUS_CLOUD_SAVE_ANDAMENTO 0 {total}");
             let mut index = Vec::new();
             for c in lista["blobs"].as_array().into_iter().flatten() {
                 let file = c["fileName"].as_str().unwrap_or("");
                 let Some(nome) = file.strip_suffix(",savedgame") else { continue };
+                feito += c["size"].as_u64().unwrap_or(0);
+                let igual = guardado["containers"].as_array().into_iter().flatten().find(|g| {
+                    g["name"] == nome && g["clientFileTime"].is_string() && g["clientFileTime"] == c["clientFileTime"]
+                        && (g["etag"].is_null() || g["etag"] == c["etag"])
+                });
+                if let (Some(g), Some(a)) = (igual, anterior.as_ref()) {
+                    let copiado = (|| -> Option<Value> {
+                        let (de, para) = (a.join(g["folder"].as_str()?), dir.join(safe(nome)));
+                        std::fs::create_dir_all(&para).ok()?;
+                        for b in g["blobs"].as_array()? {
+                            let arquivo = b["file"].as_str().filter(|f| !f.is_empty() && !f.contains(['/', '\\']) && *f != "..")?;
+                            let bytes = std::fs::copy(de.join(arquivo), para.join(arquivo)).ok()?;
+                            if b["size"].as_u64() != Some(bytes) { return None; }
+                        }
+                        Some(json!({"name": nome, "folder": safe(nome), "displayName": c["displayName"], "clientFileTime": c["clientFileTime"], "etag": c["etag"], "blobs": g["blobs"]}))
+                    })();
+                    if let Some(entrada) = copiado { index.push(entrada); eprintln!("NEXUS_CLOUD_SAVE_ANDAMENTO {feito} {total}"); continue; }
+                }
                 let (st, b) = s.storage(reqwest::Method::GET, &format!("{base}/{},savedgame", enc(nome)), pfn, &[], None).await?;
                 if st != 200 { eprintln!("cloud container status {st}"); return Err("cloud-save-http"); }
                 let cont: Value = serde_json::from_slice(&b).map_err(|_| "cloud-save-json")?;
@@ -328,7 +358,8 @@ pub(super) async fn cloud(tokens: &TokenManager, expected: &str, input: &Value) 
                     std::fs::write(pasta.join(safe(blob)), &dados).map_err(|_| "cloud-save-write")?;
                     blobs.push(json!({"name": blob, "file": safe(blob), "size": dados.len()}));
                 }
-                index.push(json!({"name": nome, "folder": safe(nome), "displayName": c["displayName"], "clientFileTime": c["clientFileTime"], "blobs": blobs}));
+                index.push(json!({"name": nome, "folder": safe(nome), "displayName": c["displayName"], "clientFileTime": c["clientFileTime"], "etag": c["etag"], "blobs": blobs}));
+                eprintln!("NEXUS_CLOUD_SAVE_ANDAMENTO {feito} {total}");
             }
             let index = json!({"scid": scid, "pfn": pfn, "containers": index});
             std::fs::write(dir.join("index.json"), serde_json::to_vec_pretty(&index).map_err(|_| "cloud-save-json")?).map_err(|_| "cloud-save-write")?;

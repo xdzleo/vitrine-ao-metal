@@ -518,6 +518,9 @@ pub struct Receita {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: String,
+    /// O caminho da cópia que o próprio jogo pede na primeira abertura: vai para a área
+    /// de transferência uma vez, ao abrir, para a pessoa colar na janela dele.
+    pub colar: String,
 }
 
 pub(super) fn arquivo_receita(alvo: &str) -> PathBuf {
@@ -559,6 +562,13 @@ pub(super) fn abrir(r: &Receita) -> Result<windows::Win32::Foundation::HANDLE, S
         cmd.current_dir(d);
     }
     let filho = cmd.spawn().map_err(|e| format!("Não deu para abrir {}: {e}", r.exe))?;
+    if !r.colar.is_empty() {
+        // Só na primeira abertura: depois o jogo já tem a cópia.
+        if Path::new(&r.colar).exists() {
+            crate::sources::set_clipboard_text(&r.colar);
+        }
+        gravar_receita(&Receita { colar: String::new(), ..r.clone() });
+    }
     Ok(windows::Win32::Foundation::HANDLE(filho.into_raw_handle()))
 }
 
@@ -751,7 +761,7 @@ fn receita_do_lancador(ini: &Inicio, dir: &Path, copia: &str) -> Option<Receita>
             return Some(Receita { exe: jogo.to_string_lossy().into_owned(), cwd: pasta.clone(), env: BTreeMap::from([("HOOKSHOT_NO_UPDATE_CHECK".to_string(), "1".to_string())]), ..Default::default() });
         }
     }
-    Some(Receita { exe: exe.to_string_lossy().into_owned(), args, env, cwd: dir.to_string_lossy().into_owned() })
+    Some(Receita { exe: exe.to_string_lossy().into_owned(), args, env, cwd: dir.to_string_lossy().into_owned(), ..Default::default() })
 }
 
 /// O que ficou pronto: a tag instalada e o que abre o jogo.
@@ -819,7 +829,13 @@ pub(super) async fn instalar(p: &Port, copia: &str, dir: &Path, chave: &str, ev:
         })).or_else(|| super::subpastas(dir, 1, 40).into_iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
             .map(|e| e.path()).find(|x| extensao(&x.to_string_lossy()) == "exe" && nome_de_instalador(&x.to_string_lossy())))
             .ok_or("O pacote abriu, mas não achei o instalador do projeto dentro dele.")?;
-        let _ = ev.send(Ev::Fracao(chave.into(), 0.75, "O instalador do projeto está aberto: siga as etapas na janela dele".into()));
+        // O instalador pede a cópia na janela dele: o caminho achado já fica pronto para colar.
+        let colado = !copia.is_empty() && Path::new(copia).exists() && crate::sources::set_clipboard_text(copia);
+        let _ = ev.send(Ev::Fracao(chave.into(), 0.75, if colado {
+            "O instalador do projeto está aberto. O caminho da sua cópia está copiado: cole (Ctrl+V) quando ele pedir".into()
+        } else {
+            "O instalador do projeto está aberto: siga as etapas na janela dele".into()
+        }));
         rodar_com_janela(&programa, chave, ev).await?;
         if let Some(falta) = p.faz.iter().find(|m| rel(m).is_some_and(|r| !dir.join(r).exists())) {
             return Err(format!("O setup do projeto fechou sem terminar (falta {falta}). Instale de novo para abrir o setup outra vez."));
@@ -849,6 +865,10 @@ pub(super) async fn instalar(p: &Port, copia: &str, dir: &Path, chave: &str, ev:
             _ => {}
         }
         r.args.extend(p.args.split_whitespace().map(str::to_string));
+        // O jogo pede a cópia no menu dele: o caminho achado vai junto na primeira abertura.
+        if !matches!(p.como.as_str(), "folder" | "flag" | "env") && !copia.is_empty() {
+            r.colar = copia.to_string();
+        }
         r
     };
     if extensao(&receita.exe) == "exe" {

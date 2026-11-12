@@ -568,6 +568,12 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
             list.text(micro, px + rotulo_w, y, &l.origem, glass::FAINT);
             y += micro.line_height + 2.0 * s;
         }
+        // Quem pede a cópia é a janela do jogo (ou do instalador): o caminho vai pronto para colar.
+        if !l.precisa_copia && !l.instalado() && y + micro.line_height <= pe - 8.0 * s {
+            let como = if l.modo == Modo::Instalador { "O instalador do projeto pede a cópia: o caminho vai copiado, cole com Ctrl+V" } else { "O jogo pede a cópia na primeira abertura: o caminho vai copiado, cole com Ctrl+V" };
+            text(list, micro, px + rotulo_w, y, como, pw - rotulo_w, glass::FAINT);
+            y += micro.line_height + 2.0 * s;
+        }
         y += 6.0 * s;
     }
     campo(list, &mut y, "SITUAÇÃO", &l.situacao_port, glass::TEXT, 1);
@@ -701,7 +707,13 @@ fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &
     } else if !l.copia.is_empty() {
         // Só o fim do caminho: o nome do arquivo é o que diz qual cópia é.
         let fim: String = { let n = l.copia.chars().count(); if n > 96 { format!("…{}", l.copia.chars().skip(n - 95).collect::<String>()) } else { l.copia.clone() } };
-        format!("Os arquivos do jogo vêm da sua cópia: {fim}")
+        if l.precisa_copia || l.modo == Modo::Ocarina {
+            format!("Os arquivos do jogo vêm da sua cópia: {fim}")
+        } else if l.modo == Modo::Instalador {
+            format!("O instalador do projeto pede a sua cópia na janela dele. Achei esta: {fim}. O caminho vai para a área de transferência: é só colar (Ctrl+V) lá.")
+        } else {
+            format!("O jogo pede a sua cópia no menu dele, na primeira abertura. Achei esta: {fim}. Ao abrir o jogo, o caminho vai para a área de transferência: é só colar (Ctrl+V).")
+        }
     } else if l.modo == Modo::Instalador {
         "O instalador do projeto pede a sua cópia do jogo na janela dele.".to_string()
     } else {

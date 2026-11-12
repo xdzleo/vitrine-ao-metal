@@ -1126,7 +1126,11 @@ impl Mundo {
                 l.origem = "Você escolheu".into();
             }
         }
-        if l.copia.is_empty() && l.precisa_copia && !l.sem_windows {
+        /* A CÓPIA É PROCURADA PARA TODO PORT, e não só para os que a recebem do Tungsten.
+         * Dois terços do catálogo pedem a cópia na janela do próprio jogo (ou do
+         * instalador do projeto): para esses o caminho achado aparece na ficha e vai para
+         * a área de transferência na hora em que a janela pede. */
+        if l.copia.is_empty() && !l.sem_windows {
             if let Some((c, origem)) = indice.achar(p) {
                 l.copia = c.to_string_lossy().into_owned();
                 l.origem = origem;
@@ -1343,6 +1347,13 @@ impl Mundo {
             }
             return match rl::adotar(p, &dir, caminho) {
                 Some(f) => { gravar_estado(&p.id, &Estado { jogo: caminho.into(), construido: f.tag, jogar: f.jogar }); String::new() }
+                // Não é onde o jogo foi instalado: é a cópia, para o instalador do projeto.
+                None if p.confere_copia(Path::new(caminho)).is_ok() && Path::new(caminho).is_file() => {
+                    let mut e = ler_estado(&p.id);
+                    e.jogo = caminho.to_string();
+                    gravar_estado(&p.id, &e);
+                    String::new()
+                }
                 None => format!("Não achei {} nessa pasta.", if p.depois.is_empty() { "o jogo" } else { &p.depois }),
             };
         }

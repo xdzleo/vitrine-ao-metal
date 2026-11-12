@@ -823,6 +823,8 @@ pub enum AjusteLinha {
     SemSave,
     /// Por que o save do Xbox não está entre as opções (só informa).
     AvisoXbox,
+    /// A nuvem do Xbox ainda está sendo consultada (só informa): a lista pode ganhar o Xbox.
+    XboxConsultando,
     /// Instalar ou remover o RenoDX.
     RenoDx,
     /// Destrancar no Xbox o que a Steam já tem destrancado.
@@ -833,7 +835,13 @@ pub enum AjusteLinha {
 pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
     let mut v: Vec<AjusteLinha> = (0..ui.save_opcoes.len()).map(AjusteLinha::Save).collect();
     if v.is_empty() { v.push(AjusteLinha::SemSave); }
-    if !ui.save_aviso.is_empty() && !ui.save_procurando { v.push(AjusteLinha::AvisoXbox); }
+    // O Xbox sempre diz em que pé está: vindo da nuvem, ou por que ficou de fora. Sem save
+    // nenhum ainda, a linha "Procurando os saves…" já diz que a nuvem está vindo.
+    if ui.save_nuvem_pendente {
+        if !ui.save_opcoes.is_empty() { v.push(AjusteLinha::XboxConsultando); }
+    } else if !ui.save_aviso.is_empty() {
+        v.push(AjusteLinha::AvisoXbox);
+    }
     v.push(AjusteLinha::RenoDx);
     if !ui.steam_unlocked.is_empty() { v.push(AjusteLinha::SyncXbox); }
     v
@@ -998,6 +1006,10 @@ pub struct UiState {
     pub save_procurando: bool,
     /// Por que a nuvem do Xbox ficou de fora dos saves (vazio: não ficou, ou não há par).
     pub save_aviso: String,
+    /// A resposta da nuvem do Xbox para este jogo ainda não chegou.
+    pub save_nuvem_pendente: bool,
+    /// O download do save do Xbox deste jogo: (bytes prontos, bytes do save inteiro).
+    pub save_nuvem_andamento: Option<(u64, u64)>,
     pub save_escolha: usize,
     pub xbox_session: crate::xbox_session::Status,
     pub connecting: bool,
@@ -1247,6 +1259,8 @@ impl Default for UiState {
             save_opcoes: Vec::new(),
             save_procurando: false,
             save_aviso: String::new(),
+            save_nuvem_pendente: false,
+            save_nuvem_andamento: None,
             save_escolha: 0,
             xbox_session: Default::default(),
             connecting: false,
@@ -2085,7 +2099,30 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
             ic::FOLDER,
             None,
         ),
-        AjusteLinha::AvisoXbox => ("Save do Xbox indisponível".into(), ui.save_aviso.clone(), ic::CLOSE, None),
+        AjusteLinha::AvisoXbox => {
+            // Com o Xbox na lista, o aviso é sobre a cópia (a nuvem não respondeu); sem ele, é o motivo da falta.
+            let na_lista = ui.save_opcoes.iter().any(|o| o.starts_with("Xbox"));
+            let titulo = if na_lista { "Nuvem do Xbox não conferida" } else { "Sem save do Xbox para escolher" };
+            let mut detalhe = ui.save_aviso.clone();
+            if let Some(c) = detalhe.chars().next() { detalhe = c.to_uppercase().collect::<String>() + &detalhe[c.len_utf8()..]; }
+            (titulo.into(), detalhe, if na_lista { ic::REFRESH } else { ic::CLOSE }, None)
+        }
+        AjusteLinha::XboxConsultando if ui.save_nuvem_andamento.is_some_and(|(_, total)| total > 0) => {
+            let (feito, total) = ui.save_nuvem_andamento.unwrap_or_default();
+            let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0).replace('.', ",");
+            (
+                format!("Baixando o save do Xbox… {:.0}%", feito as f64 * 100.0 / total as f64),
+                format!("{} de {} MB · só o que mudou na nuvem vem pela rede", mb(feito.min(total)), mb(total)),
+                ic::DOWNLOAD,
+                None,
+            )
+        }
+        AjusteLinha::XboxConsultando => (
+            "Consultando a nuvem do Xbox…".into(),
+            "O que há neste PC já está na lista; o save do Xbox entra ou se atualiza quando a nuvem responder".into(),
+            ic::SEARCH,
+            None,
+        ),
         AjusteLinha::RenoDx => {
             let r = &ui.renodx;
             let consultado = !r.alvo.is_empty();
@@ -2150,7 +2187,7 @@ fn ajustes_sheet(
 
     let linhas = ajustes_linhas(ui);
     // Uma etiqueta antes de cada grupo (SAVE, RENODX, CONQUISTAS).
-    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox => 0, AjusteLinha::RenoDx => 1, AjusteLinha::SyncXbox => 2 };
+    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando => 0, AjusteLinha::RenoDx => 1, AjusteLinha::SyncXbox => 2 };
     let grupos = { let mut g: Vec<u8> = linhas.iter().map(grupo).collect(); g.dedup(); g.len() };
     let pw = s(1000.0).min(width - s(96.0));
     let side = s(36.0);
@@ -2210,6 +2247,14 @@ fn ajustes_sheet(
         let by = yy + (row_h - bloco) * 0.5;
         list.text(bold, nx, by, &bold.elide(&titulo, nw), if focada { white } else { text_c });
         list.text(micro, nx, by + bold.line_height + s(4.0), &micro.elide(&detalhe, nw), soft);
+        // A barra do download do save do Xbox, no pé da linha.
+        if let (AjusteLinha::XboxConsultando, Some((feito, total))) = (l, ui.save_nuvem_andamento.filter(|a| a.1 > 0)) {
+            let (bh, bw) = (s(4.0), lw - (nx - lx) - s(20.0));
+            let bary = yy + row_h - s(9.0);
+            list.rect(nx, bary, bw, bh, alpha(white, 0.10), bh * 0.5);
+            let k = (feito as f32 / total as f32).clamp(0.0, 1.0);
+            if k > 0.0 { list.rect(nx, bary, (bw * k).max(bh), bh, light, bh * 0.5); }
+        }
         if let Some(on) = marcada {
             let r = s(26.0);
             let cx = lx + lw - s(20.0) - r;
