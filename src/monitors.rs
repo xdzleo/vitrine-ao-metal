@@ -334,6 +334,71 @@ pub unsafe fn move_into(hwnd: HWND, to: HMONITOR) -> bool {
     ok
 }
 
+/// O que aconteceu ao levar a janela do jogo para outra tela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Levar {
+    /// Já estava na tela pedida.
+    JaEsta,
+    /// Foi levada (o pedido é assíncrono: um jogo travado não trava a Vitrine).
+    Levada,
+    /// Tela cheia que não dá para mover com segurança agora.
+    Presa,
+    Falhou,
+}
+
+/// Onde fica, na tela nova, uma janela que cobre a de origem: cobrindo a nova,
+/// com a mesma sobra de cada lado (a borda que o jogo pôs para fora da tela).
+pub fn covering_rect(window: RECT, from: RECT, to: RECT) -> RECT {
+    RECT {
+        left: to.left + (window.left - from.left),
+        top: to.top + (window.top - from.top),
+        right: to.right + (window.right - from.right),
+        bottom: to.bottom + (window.bottom - from.bottom),
+    }
+}
+
+/// O monitor que contém o retângulo (o da tela do console, pela lista).
+pub unsafe fn monitor_of_rect(rect: RECT) -> HMONITOR {
+    MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST)
+}
+
+/// Leva a janela do JOGO para a tela `to`.
+///
+/// TELA CHEIA SÓ ANDA QUANDO DÁ PARA SABER QUE É SEM BORDAS. Mover de saída de
+/// vídeo um jogo em tela cheia exclusiva derrubou o Shadow of the Tomb Raider
+/// (ver `move_into`). Sem o foco, o DXGI minimiza o jogo em tela cheia exclusiva
+/// (ou o jogo põe a janela num ponto fora da tela): esse fica, `Presa`. Cobrindo
+/// a tela, visível e SEM o foco, ela só pode ser sem bordas: anda e cobre a tela
+/// nova. Na frente e cobrindo a tela não há como distinguir: também fica.
+/// Janela comum anda como em `move_into`.
+pub unsafe fn levar_jogo(hwnd: HWND, to: HMONITOR) -> Levar {
+    let from = of_window(hwnd);
+    if from == to {
+        return Levar::JaEsta;
+    }
+    let (Some(from_rect), Some(to_rect)) = (rect_of(from), rect_of(to)) else { return Levar::Falhou };
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_err() {
+        return Levar::Falhou;
+    }
+    if IsIconic(hwnd).as_bool() || window.right <= window.left || window.bottom <= window.top {
+        return Levar::Presa;
+    }
+    if covers(window, client_on_screen(hwnd), from_rect) {
+        if GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd {
+            return Levar::Presa;
+        }
+        let r = covering_rect(window, from_rect, to_rect);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        return if SetWindowPos(hwnd, HWND::default(), r.left, r.top, r.right - r.left, r.bottom - r.top, flags).is_ok() {
+            Levar::Levada
+        } else {
+            Levar::Falhou
+        };
+    }
+    if move_into(hwnd, to) { Levar::Levada } else { Levar::Falhou }
+}
+
 /// A janela é da área de trabalho ou da barra de tarefas (de qualquer tela)?
 pub unsafe fn is_shell(hwnd: HWND) -> bool {
     let mut class = [0u16; 32];
@@ -388,6 +453,16 @@ mod tests {
         assert_eq!(moved_rect(r(-1600, 180, -320, 900), tv, monitor), r(640, 360, 1920, 1080));
         // Maior que a tela nova: cortada a ela.
         assert_eq!(moved_rect(r(0, 0, 3840, 2160), r(0, 0, 3840, 2160), r(3840, 0, 5760, 1080)), r(3840, 0, 5760, 1080));
+    }
+
+    #[test]
+    fn tela_cheia_levada_cobre_a_tela_nova_com_a_mesma_sobra() {
+        let tv = r(-1920, 0, 0, 1080);
+        let monitor = r(0, 0, 2560, 1440);
+        // Sem bordas, exatamente a tela: exatamente a tela nova.
+        assert_eq!(covering_rect(monitor, monitor, tv), tv);
+        // Com a borda posta para fora (8 px dos lados, 31 em cima): a mesma sobra na nova.
+        assert_eq!(covering_rect(r(-8, -31, 2568, 1448), monitor, tv), r(-1928, -31, 8, 1088));
     }
 
     #[test]

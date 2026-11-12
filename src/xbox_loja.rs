@@ -62,6 +62,8 @@ pub struct Retrato {
     /// O último jogo pronto para abrir: (pedido, id do produto, executável). A tela
     /// entrega à sessão de jogo, que cuida da janela, da presença e do fim.
     pub jogar: Option<(u64, String, PathBuf)>,
+    /// Os jogos instalados que têm versão mais nova na loja: id → (instalada, nova).
+    pub atualizacoes: HashMap<String, (String, String)>,
 }
 
 pub enum Comando {
@@ -72,6 +74,8 @@ pub enum Comando {
     /// como conta da loja (ver `estado`).
     RemoverConta(String),
     Biblioteca,
+    /// Confere, para cada (id, título) instalado, se a loja tem versão mais nova.
+    Atualizacoes(Vec<(String, String)>),
     Baixar { id: String, titulo: String, pasta: PathBuf },
     Pausar(String, bool),
     /// Para o download e esquece a linha (o que já baixou fica, e retoma depois).
@@ -250,6 +254,26 @@ impl Servico {
                         estado(&cli, &publicar);
                     }
                     Comando::Biblioteca => biblioteca(&cli, &publicar),
+                    // Numa linha própria: são dois pedidos à Microsoft por jogo instalado.
+                    Comando::Atualizacoes(jogos) => {
+                        let (cli, compartilhado) = (cli.clone(), compartilhado.clone());
+                        let _ = std::thread::Builder::new().name("vitrine-loja-versoes".into()).spawn(move || {
+                            for (id, titulo) in jogos {
+                                let achada = atualizacao(&cli, &id, &titulo);
+                                let mut r = compartilhado.lock().unwrap_or_else(|e| e.into_inner());
+                                if r.1.atualizacoes.get(&id) == achada.as_ref() {
+                                    continue;
+                                }
+                                match achada {
+                                    Some(v) => { r.1.atualizacoes.insert(id, v); }
+                                    None => { r.1.atualizacoes.remove(&id); }
+                                }
+                                r.0 += 1;
+                                drop(r);
+                                crate::wake::notify();
+                            }
+                        });
+                    }
                     // NUMA LINHA PRÓPRIA: baixando aqui, o laço parava e nem o pausar
                     // nem o cancelar chegavam enquanto o download andava.
                     Comando::Baixar { id, titulo, pasta } => {
@@ -610,12 +634,7 @@ fn baixar(
         return;
     }
     mudar(&|a| { *a = Andamento { etapa: "achando o pacote para PC".into(), ..Default::default() }; });
-    let escolha = json_cmd(comando_de(cli, id), &["resolve-package", id, "--json", "--market", MERCADO]).ok().and_then(|v| {
-        v["choices"].as_array()?.iter()
-            .find(|c| c["supported"].as_bool() == Some(true) && c["platform"].as_str() == Some("Windows.Desktop"))
-            .and_then(|c| c["contentId"].as_str().map(str::to_string))
-    });
-    let Some(conteudo) = escolha else {
+    let Some(conteudo) = pacote_para_pc(cli, id) else {
         mudar(&|a| a.fim = Some(Err("a Microsoft não tem pacote para PC desse jogo".into())));
         return;
     };
@@ -664,12 +683,82 @@ fn baixar(
     }
     let ok = filho.wait().is_ok_and(|s| s.success()) && ultima_fase == "complete";
     if ok {
+        // O que baixou é a versão da loja: a oferta de atualização sai.
+        retrato.lock().unwrap_or_else(|e| e.into_inner()).1.atualizacoes.remove(id);
         mudar(&move |a| { a.pct = 100.0; a.fim = Some(Ok(destino.clone())); });
     } else {
         let erro = filho.stderr.take().map(|mut e| { let mut s = String::new(); let _ = std::io::Read::read_to_string(&mut e, &mut s); s }).unwrap_or_default();
         let motivo = erro.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("o download parou").trim().to_string();
         mudar(&move |a| a.fim = Some(Err(motivo.clone())));
     }
+}
+
+/// O pacote de PC do produto (o `contentId` dele), como a loja o descreve.
+fn pacote_para_pc(cli: &Path, id: &str) -> Option<String> {
+    json_cmd(comando_de(cli, id), &["resolve-package", id, "--json", "--market", MERCADO]).ok().and_then(|v| {
+        v["choices"].as_array()?.iter()
+            .find(|c| c["supported"].as_bool() == Some(true) && c["platform"].as_str() == Some("Windows.Desktop"))
+            .and_then(|c| c["contentId"].as_str().map(str::to_string))
+    })
+}
+
+/* ATUALIZAÇÕES DOS JOGOS DA CONTA. Não havia: um jogo baixado ficava na versão do dia
+ * do download para sempre, sem a ficha dizer nada. A versão instalada está no
+ * `appxmanifest.xml` do próprio jogo; a da loja vem na lista de pacotes do produto
+ * (`package-files`), como "2.2.0.0.<guid>". Atualizar é o mesmo `streaming` na mesma
+ * pasta: o backend troca só os arquivos que mudaram. */
+
+/// A versão do pacote instalado numa pasta de jogo (`Identity Version` do manifesto).
+pub fn versao_instalada(pasta: &Path) -> Option<String> {
+    versao_do_manifesto(&std::fs::read_to_string(pasta.join("appxmanifest.xml")).ok()?)
+}
+
+fn versao_do_manifesto(xml: &str) -> Option<String> {
+    let etiqueta = &xml[xml.find("<Identity")?..];
+    let etiqueta = &etiqueta[..etiqueta.find('>')?];
+    let valor = etiqueta.split(" Version=\"").nth(1)?.split('"').next()?;
+    numeros(valor).map(|_| valor.to_string())
+}
+
+/// A versão que a loja serve, da resposta do `package-files`: o campo `version`
+/// ("1.4.1.0.<guid>") ou, sem ele, o nome do `.msixvc` ("Nome_1.4.1.0_x64__editor").
+fn versao_na_loja(pacotes: &serde_json::Value) -> Option<String> {
+    let quatro = |texto: &str, separador: char| {
+        let partes: Vec<&str> = texto.split(separador).collect();
+        partes.windows(4).map(|p| p.join(".")).find(|v| numeros(v).is_some())
+    };
+    if let Some(v) = pacotes["version"].as_str().and_then(|v| quatro(v, '.').filter(|achada| v.starts_with(achada.as_str()))) {
+        return Some(v);
+    }
+    pacotes["files"].as_array()?.iter().filter_map(|f| f["fileName"].as_str())
+        .filter(|n| n.to_ascii_lowercase().ends_with(".msixvc"))
+        .find_map(|n| n.split('_').find(|parte| numeros(parte).is_some()).map(str::to_string))
+}
+
+/// "1.4.1.0" em números. `None` se não são exatamente quatro.
+fn numeros(versao: &str) -> Option<[u64; 4]> {
+    let mut partes = versao.split('.');
+    let mut n = [0u64; 4];
+    for casa in &mut n {
+        *casa = partes.next()?.parse().ok()?;
+    }
+    partes.next().is_none().then_some(n)
+}
+
+/// A loja tem versão mais nova do que a instalada?
+fn mais_nova(instalada: &str, loja: &str) -> bool {
+    matches!((numeros(instalada), numeros(loja)), (Some(a), Some(b)) if b > a)
+}
+
+/// (instalada, nova) quando o jogo instalado está atrás da loja.
+fn atualizacao(cli: &Path, id: &str, titulo: &str) -> Option<(String, String)> {
+    if !instalado(titulo) {
+        return None;
+    }
+    let instalada = versao_instalada(&pasta_do_jogo(titulo))?;
+    let conteudo = pacote_para_pc(cli, id)?;
+    let loja = versao_na_loja(&json_cmd(comando_de(cli, id), &["package-files", &conteudo]).ok()?)?;
+    mais_nova(&instalada, &loja).then_some((instalada, loja))
 }
 
 /// Apaga a pasta de um jogo da conta, e só ela.
@@ -822,5 +911,58 @@ mod biblioteca_real {
         println!("direitos {} | jogos de PC {} | com capa {}", ids.len(), produtos.len(), produtos.iter().filter(|p| !p.capa.is_empty()).count());
         for p in produtos.iter().take(3) { println!("  {} {}", p.id, p.titulo); }
         assert!(!produtos.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod testes_de_atualizacao {
+    use super::*;
+
+    #[test]
+    fn le_a_versao_instalada_do_manifesto() {
+        let xml = r#"<?xml version="1.0"?><Package IgnorableNamespaces="uap" xmlns="x"><Identity Name="Microsoft.Fairlightbasegame" Publisher="CN=Microsoft Corporation" Version="1.4.1.0" ProcessorArchitecture="x64" /><Dependencies><TargetDeviceFamily MinVersion="10.0.19041.0" /></Dependencies></Package>"#;
+        assert_eq!(versao_do_manifesto(xml).as_deref(), Some("1.4.1.0"));
+        assert_eq!(versao_do_manifesto("<Package></Package>"), None);
+    }
+
+    #[test]
+    fn le_a_versao_da_loja_do_campo_ou_do_nome_do_pacote() {
+        // As duas respostas são reais (Metal Slug e Gears of War: E-Day, em 12/11/2026).
+        let com_campo = serde_json::json!({ "version": "2.2.0.0.e00c69fe-1973-42e3-94e8-3f149a4ff7e4", "files": [] });
+        assert_eq!(versao_na_loja(&com_campo).as_deref(), Some("2.2.0.0"));
+        let so_arquivos = serde_json::json!({ "files": [
+            { "fileName": "update-1.5.12396.0.0178c36c-5011-4e67-99cc-d0eee15238f9.xsp" },
+            { "fileName": "Microsoft.Fairlightbasegame_1.4.1.0_x64__8wekyb3d8bbwe.msixvc" },
+        ] });
+        assert_eq!(versao_na_loja(&so_arquivos).as_deref(), Some("1.4.1.0"));
+        assert_eq!(versao_na_loja(&serde_json::json!({ "files": [] })), None);
+    }
+
+    #[test]
+    fn so_oferece_quando_a_loja_esta_na_frente() {
+        assert!(mais_nova("1.4.1.0", "1.4.2.0"));
+        assert!(mais_nova("1.5.9.0", "1.5.12620.0"), "compara número, não texto");
+        assert!(!mais_nova("1.4.1.0", "1.4.1.0"));
+        assert!(!mais_nova("1.4.2.0", "1.4.1.0"), "versão instalada à frente não é atualização");
+        assert!(!mais_nova("1.4.1", "1.4.2.0"), "versão ilegível não oferece nada");
+    }
+}
+
+#[cfg(test)]
+mod conferencia_real {
+    use super::*;
+
+    /// Com a conta e os jogos deste PC: a versão instalada e a da loja de cada um.
+    /// `cargo test --bin vitrine versoes_dos_jogos_instalados -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn versoes_dos_jogos_instalados() {
+        let cli = ferramenta().or_else(|| Some(PathBuf::from("vendor/xodus/xodus-cli.exe")).filter(|p| p.is_file())).expect("sem xodus-cli");
+        for (id, titulo) in [("C5DB629HCWPK", "ACA NEOGEO METAL SLUG"), ("9N4PT8HGCDHQ", "Gears of War: E-Day")] {
+            let instalada = versao_instalada(&pasta_do_jogo(titulo));
+            let loja = pacote_para_pc(&cli, id).and_then(|c| json_cmd(comando_de(&cli, id), &["package-files", &c]).ok()).and_then(|v| versao_na_loja(&v));
+            println!("{titulo}: instalado={} instalada={instalada:?} loja={loja:?} oferta={:?}", instalado(titulo), atualizacao(&cli, id, titulo));
+            assert!(instalada.is_some() && loja.is_some(), "{titulo}");
+        }
     }
 }

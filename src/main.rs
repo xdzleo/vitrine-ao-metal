@@ -324,6 +324,59 @@ unsafe fn focus_dashboard(hwnd:HWND) {
     if previous!=hwnd&&!previous.0.is_null(){FOCUS_RETURN.with(|v|v.set(Some((Instant::now()+std::time::Duration::from_millis(500),previous.0 as usize))));}
     try_focus_dashboard(hwnd);
 }
+/// O JOGO GANHA A FRENTE MESMO COM OUTRA JANELA NELA. `SetForegroundWindow` só
+/// funciona para quem já está na frente; com a janela de outro programa na
+/// frente (a Steam, um aviso), a Vitrine não podia devolver o foco ao jogo e ele
+/// ficava atrás. O atalho de `try_focus_dashboard` não serve aqui (medido: com
+/// outro programa na frente nem a Vitrine ganhava a frente por ele). A entrada
+/// da Vitrine fica ligada à da janela da frente só durante a troca, e a frente
+/// passa ao jogo. Nunca com a janela da frente travada: ligar a entrada a uma
+/// fila parada prenderia a Vitrine junto.
+unsafe fn pedir_foco_do_jogo(game:HWND,ticket:u64)->bool{
+    if BACKGROUND_TEST.with(std::cell::Cell::get)||!game_session::current_focus(ticket){return false;}
+    use windows::Win32::System::Threading::{AttachThreadInput,GetCurrentThreadId};
+    let frente=GetForegroundWindow();
+    if SESSION_TEST.with(std::cell::Cell::get){eprintln!("foco do jogo: frente={frente:?} travada={}",IsHungAppWindow(frente).as_bool());}
+    if frente.0.is_null()||IsHungAppWindow(frente).as_bool(){return false;}
+    let dela=GetWindowThreadProcessId(frente,None);
+    let minha=GetCurrentThreadId();
+    if dela==0||dela==minha{return false;}
+    let ligou=AttachThreadInput(minha,dela,true).as_bool();
+    game_session::foreground_at(game,ticket);
+    let _=BringWindowToTop(game);
+    if ligou{let _=AttachThreadInput(minha,dela,false);}
+    let pegou=GetAncestor(GetForegroundWindow(),GA_ROOT)==game;
+    if SESSION_TEST.with(std::cell::Cell::get){eprintln!("foco do jogo: entrada ligada={ligou} pegou={pegou}");}
+    pegou
+}
+/// Teclado ou mouse de verdade há pouco: quem trouxe a Vitrine para a frente foi a pessoa (Alt+Tab, um clique).
+unsafe fn entrada_recente(ms:u32)->bool{
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo,LASTINPUTINFO};
+    let mut info=LASTINPUTINFO{cbSize:std::mem::size_of::<LASTINPUTINFO>() as u32,dwTime:0};
+    GetLastInputInfo(&mut info).as_bool()&&windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime)<ms
+}
+/// A dashboard logo atrás da janela do JOGO, e não da que estiver na frente: o
+/// jogo que ainda não ganhou o foco já aparece por cima dela.
+unsafe fn park_dashboard_behind(hwnd:HWND,game:HWND){
+    DASHBOARD_REQUESTED.with(|v|v.set(false));
+    FOCUS_RETURN.with(|v|v.set(None));
+    if BACKGROUND_TEST.with(std::cell::Cell::get)||game.0.is_null()||game==hwnd||!IsWindow(game).as_bool(){return;}
+    let _=SetWindowPos(hwnd,game,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+}
+/// A tela onde os jogos viram tela cheia: a do console, com "jogos sempre nesta tela".
+fn tela_dos_jogos(ui:&layout::UiState){
+    tela_cheia::definir_tela(if ui.games_follow{monitors::chosen(&ui.monitors,&ui.monitor_id).map(|m|m.rect)}else{None});
+}
+/// Leva o jogo para a tela `to` e diz quando ele ficou preso na outra em tela cheia.
+unsafe fn levar_jogo(game:Option<&bridge_model::Target>,to:windows::Win32::Graphics::Gdi::HMONITOR,ui:&mut layout::UiState)->monitors::Levar{
+    let Some(g)=game.filter(|g|bridge_win::check(g).is_ok()) else{return monitors::Levar::Falhou};
+    let r=monitors::levar_jogo(bridge_win::hwnd(g),to);
+    eprintln!("jogo levado para a tela do console: {r:?}");
+    if r==monitors::Levar::Presa{
+        ui.console.message="O jogo está em tela cheia na outra tela e não pode ser movido com segurança. Nas opções de vídeo dele, escolha tela cheia sem bordas: aí ele acompanha a tela do console.".into();
+    }
+    r
+}
 unsafe fn park_dashboard(hwnd:HWND){
     DASHBOARD_REQUESTED.with(|v|v.set(false));
     FOCUS_RETURN.with(|v|v.set(None));
@@ -2817,6 +2870,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // (alvo, a pasta existe): o que a ficha aberta já olhou no disco.
     let mut pasta_vista: Option<(String, bool)> = None;
     let mut loja_produtos: Vec<xbox_loja::Produto> = Vec::new();
+    let mut loja_atualizacoes: std::collections::HashMap<String, (String, String)> = Default::default();
     // Com a conta guardada, entra sozinho ao abrir, como um console já logado.
     if (xbox_windows::tem_conta() || xbox_conta::tem_conta()) && !std::env::args().any(|a| a == "--background-test") {
         service.send(xbox::Command::Connect);
@@ -2864,6 +2918,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if !screen.primary && screen.id.eq_ignore_ascii_case(&ui.monitor_id) { apply_primary(&screen.id, &mut ui); }
         }
     }
+    tela_dos_jogos(&ui);
     if let Some(app_id) = test_steam {
         let name = installed::steam_games().into_iter().find(|g| g.app_id == app_id).map(|g| g.name).unwrap_or_else(|| format!("Steam {app_id}"));
         let target = format!("steam://rungameid/{app_id}");
@@ -3535,6 +3590,12 @@ unsafe fn run() -> windows::core::Result<()> {
     let _foreground_watch=console_guard::ForegroundWatch::new(hwnd,background_test);
     let mut game_window:Option<bridge_model::Target>=None;
     let mut resume_request:Option<console_guard::Resume>=None;
+    /* A RETOMADA AUTOMÁTICA (o jogo acabou de abrir, voltou de uma janela por
+     * cima, a Vitrine reiniciou): falhar não traz a dashboard para a frente,
+     * tenta de novo. Só o "Retomar" da pessoa diz que falhou. */
+    let mut resume_auto=false;
+    let mut resume_tentativas=0u8;
+    let mut resume_de_novo:Option<Instant>=None;
     /* UM QUADRO PINTADO POR TRÁS DO JOGO. Escondida, a janela não desenha (é o
      * repouso desta casa), e por isso o último menu ficava congelado ali: se o
      * jogo caísse, o que aparecia por um instante era "Seu jogo continua
@@ -3626,11 +3687,48 @@ unsafe fn run() -> windows::core::Result<()> {
             continue;
         }
         settle_dashboard_focus(hwnd);
+        if resume_de_novo.is_some_and(|at|Instant::now()>=at){
+            resume_de_novo=None;
+            if active_game.is_some()&&resume_request.is_none()&&!DASHBOARD_REQUESTED.with(std::cell::Cell::get){sessions.send(game_session::Command::Resume);}
+        }
         if let Some(request)=resume_request.as_mut(){
-            match request.step(hwnd,background_test){
+            let game=bridge_win::hwnd(request.target());
+            let frente=console_guard::foreground_root();
+            let alheia=!frente.0.is_null()&&frente!=hwnd&&frente!=game;
+            /* Só a outra tela e uma janela apresentada pelo controle param a
+             * retomada; o resto que estiver na frente perde o lugar para o jogo. */
+            let superseded=alheia&&(!monitors::on_console_screen(frente,hwnd)||launcher_stage.is_some()
+                ||presentable_popup(frente,game_window.as_ref(),is_game_window(frente,game_window.as_ref(),&game_roots)).is_some());
+            let estado=request.step(hwnd,background_test,superseded);
+            if SESSION_TEST.with(std::cell::Cell::get){
+                let nome=match estado{console_guard::ResumeState::Waiting=>"esperando",console_guard::ResumeState::Done=>"feita",console_guard::ResumeState::Failed=>"falhou",console_guard::ResumeState::Cancelled=>"cancelada"};
+                eprintln!("retomada: {nome} alheia={alheia} superseded={superseded} pedida={}",request.pedida_em.is_some());
+            }
+            // Outra janela na frente: o pedido se repete até o jogo ficar lá.
+            if matches!(estado,console_guard::ResumeState::Waiting)&&alheia&&!superseded
+                &&request.pedida_em.is_none_or(|t|t.elapsed()>=std::time::Duration::from_millis(300)){
+                request.pedida_em=Some(Instant::now());
+                pedir_foco_do_jogo(game,request.ticket());
+            }
+            match estado{
                 console_guard::ResumeState::Waiting=>{},
-                console_guard::ResumeState::Done=>{resume_request=None;park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);paint_behind=true;dirty=true;},
+                console_guard::ResumeState::Done=>{
+                    resume_request=None;resume_tentativas=0;park_dashboard(hwnd);
+                    /* NA FRENTE, NA TELA DO CONSOLE. Um jogo que abriu (ou ficou)
+                     * na outra tela vem para cá; em tela cheia na frente, não dá
+                     * para saber se é exclusiva, e ele fica com o aviso. */
+                    if ui.games_follow&&!background_test&&monitors::of_window(game)!=monitors::of_window(hwnd){
+                        levar_jogo(game_window.as_ref(),monitors::of_window(hwnd),&mut ui);
+                    }
+                    ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);paint_behind=true;dirty=true;
+                },
                 console_guard::ResumeState::Cancelled=>{resume_request=None;},
+                console_guard::ResumeState::Failed if resume_auto=>{
+                    // O jogo ainda carregando (sem responder) não ganha a frente agora: ele
+                    // fica por cima da dashboard e a retomada tenta de novo.
+                    resume_request=None;park_dashboard_behind(hwnd,game);
+                    if resume_tentativas<8{resume_tentativas+=1;resume_de_novo=Some(Instant::now()+std::time::Duration::from_millis(1500));}
+                },
                 console_guard::ResumeState::Failed=>{
                     let hung=resume_request.as_ref().is_some_and(|r|r.game_hung());resume_request=None;
                     ui.console.message=if hung{"O jogo parou de responder. Espere um pouco e tente retomar, ou use Fechar jogo.".into()}else{"Não foi possível ativar a janela do jogo. Tente retomar novamente.".into()};
@@ -3820,6 +3918,8 @@ unsafe fn run() -> windows::core::Result<()> {
                         if ui.games_follow && !background_test {
                             monitors::move_into(bridge_win::hwnd(&target), monitors::of_window(hwnd));
                         }
+                        // E fica por cima da dashboard já, antes mesmo de ganhar o foco.
+                        if !background_test { park_dashboard_behind(hwnd, bridge_win::hwnd(&target)); }
                         game_window=Some(target.clone());resume_request=Some(console_guard::Resume::new(target,ticket));
                     }
                 },
@@ -3828,7 +3928,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 game_session::Event::Notice(message)=>{ui.console.message=message.clone();ui.status=message;},
                 game_session::Event::Metrics(metrics)=>ui.metrics=metrics,
                 game_session::Event::Capture(target,kind)=>{
-                    if active_game.is_some(){FOCUS_RETURN.with(|v|v.set(None));sessions.send(game_session::Command::Resume);
+                    if active_game.is_some(){FOCUS_RETURN.with(|v|v.set(None));resume_auto=true;sessions.send(game_session::Command::Resume);
                         if !capture.send(game_capture::Command::Start(target,kind)){ui.capture.message="Captura ocupada. Tente novamente.".into();}}
                 },
                 game_session::Event::History(history)=>{
@@ -3877,13 +3977,16 @@ unsafe fn run() -> windows::core::Result<()> {
                     // a fast child launch can leave the assistant covering the game.
                     bridge.send(ui_bridge::Command::Dismiss);
                     ui.keyboard=None;ui.bridge.editing=None;ui.bridge.draft.clear();
-                    if recovered {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
+                    resume_auto=true;resume_tentativas=0;resume_de_novo=None;
+                    /* A VITRINE REINICIOU COM O JOGO ABERTO (trocou de tela, atualizou,
+                     * caiu): a janela nova dela nasce na frente; o jogo volta para cima. */
+                    if recovered {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);sessions.send(game_session::Command::Resume);}
                     else {park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                 }
                 game_session::Event::Ended => {
                     // Sincroniza sozinho: o save da versão jogada vai para as outras origens.
                     if let Some(jogo) = save_jogando.take() { saves.send(saves::Comando::Sincronizar(jogo)); }
-                    game_window=None;resume_request=None;
+                    game_window=None;resume_request=None;resume_de_novo=None;resume_auto=false;
                     launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
                     let was_playing=active_game.is_some();
                     capture.send(game_capture::Command::Stop);
@@ -3898,7 +4001,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 game_session::Event::Error(error) | game_session::Event::TimedOut(error) => {
                     if timed_out{if let Some(stage)=&launcher_stage{stage.request_close();}}
                     if active_game.is_none(){launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;bridge.send(ui_bridge::Command::Forget);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
-                    ui.console.busy=false;ui.console.message=error.clone();ui.status = error;focus_dashboard(hwnd);
+                    ui.console.busy=false;ui.console.message=error.clone();ui.status = error;
+                    // Com o jogo na frente, o erro espera a pessoa abrir a dashboard: ele não a traz por cima do jogo.
+                    if active_game.is_none()||DASHBOARD_REQUESTED.with(std::cell::Cell::get){focus_dashboard(hwnd);}
                 }
             }
         }
@@ -3939,6 +4044,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 ui_bridge::Event::Closed => if ui.screen==layout::Screen::UiBridge {
                     launcher_stage=None;ui.bridge.stage=None;
+                    if active_game.is_some() && !DASHBOARD_REQUESTED.with(std::cell::Cell::get) { resume_auto=true;resume_tentativas=0;sessions.send(game_session::Command::Resume); }
                     if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge closed");}
                     ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
                     ui.screen=layout::Screen::Library;
@@ -3962,6 +4068,9 @@ unsafe fn run() -> windows::core::Result<()> {
             // windows. During normal console/game operation, foreign windows
             // cannot leave the user on the desktop. UAC remains OS-owned.
             let native_workflow=ui.screen==layout::Screen::UiBridge || ui.screen==layout::Screen::SystemPanel || ui.bridge.launch_remaining.is_some() || ui.connecting;
+            // Jogo aberto e a pessoa não pediu a dashboard: o lugar da frente é do jogo.
+            let em_jogo=active_game.is_some()&&game_window.is_some()&&!DASHBOARD_REQUESTED.with(std::cell::Cell::get);
+            let mut volta_ao_jogo=false;
             let foreground=console_guard::foreground_root();
             /* A OUTRA TELA É LIVRE: o que a pessoa abre lá (navegador, Discord,
              * a área de trabalho dela) não puxa a Vitrine de volta. A guarda só
@@ -4010,7 +4119,21 @@ unsafe fn run() -> windows::core::Result<()> {
             if let Some(target)=popup {
                 if SESSION_TEST.with(std::cell::Cell::get){eprintln!("janela por cima: {} [{}] {:?}",target.exe,target.class,target.title);}
                 bridge.send(ui_bridge::Command::Present(target));dirty=true;
-            } else if !native_workflow && console_screen && !game && !console_guard::allows_foreground(hwnd,game_window.as_ref(),None){focus_dashboard(hwnd);dirty=true;}
+            } else if !native_workflow && console_screen && !game && !console_guard::allows_foreground(hwnd,game_window.as_ref(),None){
+                /* COM JOGO ABERTO, A JANELA ESTRANHA PERDE PARA O JOGO, não para a
+                 * dashboard: antes ela trazia a dashboard e o jogo ficava atrás. */
+                if em_jogo { volta_ao_jogo=true; } else { focus_dashboard(hwnd); }
+                dirty=true;
+            } else if em_jogo && foreground==hwnd && !native_workflow && launcher_stage.is_none() && ui.keyboard.is_none() && resume_request.is_none() {
+                /* A DASHBOARD NA FRENTE SEM NINGUÉM PEDIR (fechou a janela que estava
+                 * por cima, o Windows passou a frente para ela): o jogo volta. Pelo
+                 * teclado ou mouse (Alt+Tab, um clique) foi a pessoa: ela fica. */
+                if entrada_recente(500) { DASHBOARD_REQUESTED.with(|v|v.set(true)); } else { volta_ao_jogo=true; }
+            }
+            if volta_ao_jogo && resume_request.is_none() {
+                resume_auto=true;resume_tentativas=0;
+                sessions.send(game_session::Command::Resume);
+            }
         }
         if PENDING.with(|p|std::mem::take(&mut p.borrow_mut().display_changed)) && !background_test {
             /* MONITOR LIGADO, DESLIGADO OU REARRUMADO. A janela volta para a tela
@@ -4031,7 +4154,12 @@ unsafe fn run() -> windows::core::Result<()> {
                         restart_requested=true;running=false;
                     }
                 }
+                // O jogo aberto acompanha a tela do console (ela voltou, ou o arranjo mudou).
+                if active_game.is_some() && ui.games_follow {
+                    levar_jogo(game_window.as_ref(),monitors::monitor_of_rect(screen.rect),&mut ui);
+                }
             }
+            tela_dos_jogos(&ui);
             dirty=true;
         }
         let mut earned_events = Vec::new();
@@ -4359,8 +4487,13 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.loja_contas = r.contas.clone();
             ui.loja_ocupada = r.ocupado;
             if !r.aviso.is_empty() { ui.status = r.aviso.clone(); }
+            loja_atualizacoes = r.atualizacoes.clone();
             if r.produtos != loja_produtos {
                 loja_produtos = r.produtos.clone();
+                // Os instalados são conferidos com a loja: há versão mais nova?
+                let instalados: Vec<(String, String)> = loja_produtos.iter()
+                    .filter(|p| xbox_loja::instalado(&p.titulo)).map(|p| (p.id.clone(), p.titulo.clone())).collect();
+                if !instalados.is_empty() { loja.send(xbox_loja::Comando::Atualizacoes(instalados)); }
                 let mut nova = library::Library::default();
                 for i in 0..lib.len() {
                     if !lib.target(i).starts_with(xbox_loja::PREFIXO) { lib.copy_entry(i, &mut nova); }
@@ -4549,6 +4682,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.social.banner.is_some() { wait.after(std::time::Duration::from_millis(16)); }
             else if ui.social.chamada.fase != whatsapp::Fase::Nenhuma { wait.after(std::time::Duration::from_millis(250)); }
             if resume_request.is_some(){wait.after(std::time::Duration::from_millis(8));}
+            wait.at(resume_de_novo);
             // Com uma janela de fora enquadrada, o laço acorda para a moldura segui-la.
             if launcher_stage.is_some(){wait.after(std::time::Duration::from_millis(33));}
             if closing.is_some(){wait.after(std::time::Duration::from_millis(100));}
@@ -4954,7 +5088,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
                     sources.send(sources::Command::LoadCached);
                 }
-                Action::Resume=>{if active_game.is_some(){DASHBOARD_REQUESTED.with(|v|v.set(false));let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);FOCUS_RETURN.with(|v|v.set(None));sessions.send(game_session::Command::Resume);}}
+                Action::Resume=>{if active_game.is_some(){resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);FOCUS_RETURN.with(|v|v.set(None));sessions.send(game_session::Command::Resume);}}
                 Action::Previous=>{
                     ui.screen=ui.console_previous;
                     if ui.screen==layout::Screen::Console{ui.console.open(console_model::Page::Home);}
@@ -5448,6 +5582,18 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.status = format!("apagando {}...", lib.title(game));
                     }
                     layout::DetailAction::Delete => {}
+                    /* ATUALIZAR: o mesmo download, na mesma pasta. O backend compara com o
+                     * que está no disco e troca só os arquivos que mudaram. */
+                    layout::DetailAction::Atualizar if lib.target(game).starts_with(xbox_loja::PREFIXO) => {
+                        let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
+                        if lib.baixando[game] == library::INSTALADO {
+                            loja.send(xbox_loja::Comando::Baixar { id, titulo: lib.title(game).to_string(), pasta: xbox_loja::pasta_de_jogos() });
+                            lib.baixando[game] = 0;
+                            ui.detail_action = 0;
+                            ui.status = format!("{}: atualizando direto do Xbox", lib.title(game));
+                        }
+                    }
+                    layout::DetailAction::Atualizar => {}
                     layout::DetailAction::Back => ui.screen = layout::Screen::Library,
                 }
             }
@@ -5948,6 +6094,15 @@ unsafe fn run() -> windows::core::Result<()> {
                         if ui.games_follow {
                             apply_primary(&target.id, &mut ui);
                         }
+                        /* O JOGO VAI JUNTO. Depois de a tela virar a principal (o arranjo
+                         * muda as coordenadas), a janela do jogo anda para ela; a Vitrine
+                         * reinicia lá e o devolve para a frente (`Recovered`). */
+                        if ui.games_follow && active_game.is_some() {
+                            if let Some(tela) = monitors::chosen(&ui.monitors, &target.id) {
+                                levar_jogo(game_window.as_ref(), monitors::monitor_of_rect(tela.rect), &mut ui);
+                            }
+                        }
+                        tela_dos_jogos(&ui);
                         if current.as_deref() != Some(target.id.as_str()) { restart_requested = true; running = false; }
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
@@ -5961,6 +6116,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     (layout::SettingsSection::Tela, _) => {
                         ui.games_follow = !ui.games_follow;
                         save_prefs(&ui);
+                        tela_dos_jogos(&ui);
                         if ui.games_follow {
                             if let Some(screen) = monitors::chosen(&ui.monitors, &ui.monitor_id) {
                                 apply_primary(&screen.id, &mut ui);
@@ -7028,6 +7184,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 pasta_vista.as_ref().is_some_and(|p| p.1)
             });
         if !ui.detail_apagavel { ui.apagar_armado = false; }
+        // A versão nova na loja, só para o jogo da conta Microsoft instalado e parado.
+        ui.detail_atualizacao = (ui.screen == layout::Screen::Detail).then(|| visible.get(ui.detail)).flatten().and_then(|&g| {
+            let g = g as usize;
+            if g >= lib.len() || lib.baixando[g] != library::INSTALADO { return None; }
+            loja_atualizacoes.get(lib.target(g).strip_prefix(xbox_loja::PREFIXO)?).cloned()
+        });
         // Os saves do jogo da ficha: lidos uma vez por ficha aberta, fora do quadro.
         if ui.screen == layout::Screen::Detail {
             if let Some(&g) = visible.get(ui.detail) {
@@ -8456,7 +8618,7 @@ fn apply_input(
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
          * é o que fazia o foco sumir e o botão parecer morto. */
-        let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel);
+        let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some());
         if pending.right > 0 || pending.left > 0 {
             ui.apagar_armado = false;
         }

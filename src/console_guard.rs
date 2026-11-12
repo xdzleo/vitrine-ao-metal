@@ -132,7 +132,17 @@ pub struct Resume {
     target: crate::bridge_model::Target,
     ticket: u64,
     until: Instant,
+    /// A última vez que a frente foi pedida com outra janela nela (ver `main::pedir_foco_do_jogo`).
+    pub pedida_em: Option<Instant>,
+    /// Desde quando o jogo está na frente. A retomada só termina depois de ele
+    /// FICAR lá: o Windows chega a mostrá-lo na frente por 10 ms e desfazer a
+    /// troca (medido), e uma retomada dada por feita nesse instante deixava o
+    /// jogo atrás sem ninguém tentar de novo.
+    na_frente_desde: Option<Instant>,
 }
+
+/// Quanto o jogo precisa ficar na frente para a retomada contar.
+pub const FICAR_NA_FRENTE: Duration = Duration::from_millis(200);
 impl Resume {
     /// The game stopped pumping messages ("Not responding"). It cannot take
     /// the screen back, and the dashboard should say so instead of a generic
@@ -140,17 +150,28 @@ impl Resume {
     pub unsafe fn game_hung(&self) -> bool {
         IsHungAppWindow(crate::bridge_win::hwnd(&self.target)).as_bool()
     }
+    pub fn target(&self) -> &crate::bridge_model::Target {
+        &self.target
+    }
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
     pub fn new(target: crate::bridge_model::Target, ticket: u64) -> Self {
         Self {
             target,
             ticket,
+            pedida_em: None,
+            na_frente_desde: None,
             // Exclusive fullscreen games switch the display mode back on
             // activation; 800 ms reported failure while Lies of P was still
             // coming back.
             until: Instant::now() + Duration::from_millis(3000),
         }
     }
-    pub unsafe fn step(&mut self, dashboard: HWND, background: bool) -> ResumeState {
+    /// `superseded`: a pessoa está em outra coisa (a outra tela, uma janela por
+    /// cima apresentada pelo controle). Qualquer outra janela na frente, na tela
+    /// do console, NÃO para a retomada: o jogo volta para a frente dela.
+    pub unsafe fn step(&mut self, dashboard: HWND, background: bool, superseded: bool) -> ResumeState {
         if background || !crate::game_session::current_focus(self.ticket) {
             return ResumeState::Cancelled;
         }
@@ -160,14 +181,20 @@ impl Resume {
         let game = crate::bridge_win::hwnd(&self.target);
         let foreground = foreground_root();
         if foreground == game && !IsIconic(game).as_bool() {
-            return ResumeState::Done;
+            let desde = *self.na_frente_desde.get_or_insert_with(Instant::now);
+            if desde.elapsed() >= FICAR_NA_FRENTE {
+                return ResumeState::Done;
+            }
+            // Na frente, esperando confirmar: não pede a frente de novo.
+            return ResumeState::Waiting;
         }
+        self.na_frente_desde = None;
         if Instant::now() >= self.until {
             return ResumeState::Failed;
         }
-        // An unrelated user-selected app supersedes a pending resume. Do not
-        // repeatedly steal its focus while waiting for a hung game's UI thread.
-        if foreground != dashboard && foreground != game && !foreground.0.is_null() {
+        // Someone using the other screen, or a presented popup, supersedes a
+        // pending resume. Do not repeatedly steal its focus.
+        if superseded && foreground != dashboard && foreground != game && !foreground.0.is_null() {
             return ResumeState::Cancelled;
         }
         crate::game_session::foreground_at(game, self.ticket);
@@ -279,7 +306,7 @@ mod tests {
     fn hidden_resume_never_touches_even_an_invalid_window() {
         let mut resume = Resume::new(Default::default(), 0);
         assert!(matches!(
-            unsafe { resume.step(HWND::default(), true) },
+            unsafe { resume.step(HWND::default(), true, false) },
             ResumeState::Cancelled
         ));
     }

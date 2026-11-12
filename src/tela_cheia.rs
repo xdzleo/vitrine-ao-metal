@@ -517,6 +517,22 @@ pub enum Ajuste {
     Ajustou,
 }
 
+/// A tela do console, com "jogos sempre nesta tela": é nela que a janela com
+/// borda vira tela cheia, mesmo que tenha aberto na outra. `None`: na tela onde
+/// a janela está.
+static TELA: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
+
+pub fn definir_tela(tela: Option<windows::Win32::Foundation::RECT>) {
+    if let Ok(mut t) = TELA.lock() {
+        *t = tela.map(|r| (r.left, r.top, r.right, r.bottom));
+    }
+}
+
+fn tela_do_console() -> Option<windows::Win32::Foundation::RECT> {
+    let (left, top, right, bottom) = (*TELA.lock().ok()?)?;
+    (right > left && bottom > top).then_some(windows::Win32::Foundation::RECT { left, top, right, bottom })
+}
+
 /// Uma janela comum (com título ou borda) que não cobre o monitor. `cobre` vem
 /// de `monitors::covers`: maximizada com a barra de título à vista não cobre.
 fn precisa(janela: (i32, i32, i32, i32), cobre: bool, com_borda: bool) -> bool {
@@ -557,6 +573,10 @@ pub unsafe fn ajustar(hwnd: windows::Win32::Foundation::HWND) -> Ajuste {
         let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         return Ajuste::Ajustou;
     }
+    /* NA TELA DO CONSOLE: o jogo que abriu numa janela com borda na outra tela
+     * vem para a do console já em tela cheia. (Cobrindo a outra tela ele fica:
+     * pode ser exclusiva, ver `monitors::levar_jogo`.) */
+    let m = tela_do_console().unwrap_or(m);
     let tirar = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
     SetWindowLongPtrW(hwnd, GWL_STYLE, (estilo & !tirar) as isize);
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;

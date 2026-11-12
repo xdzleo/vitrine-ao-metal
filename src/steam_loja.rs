@@ -116,6 +116,10 @@ fn raiz() -> PathBuf {
 struct Sessao {
     steamid: String,
     token: String,
+    /// Os cookies da Valve com que a página entrou. A renovação silenciosa os põe de
+    /// volta antes de abrir a loja (ver `login_cdp`).
+    #[serde(default)]
+    cookies: Vec<serde_json::Value>,
 }
 
 fn ler_sessao() -> Option<Sessao> {
@@ -226,6 +230,9 @@ async fn jogos_da_conta(s: &Sessao) -> Result<(Vec<Jogo>, Option<String>), Falha
     let dono = get_json(&client, "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/", &[
         ("access_token", &s.token), ("steamid", &s.steamid), ("format", "json"),
         ("include_appinfo", "true"), ("include_played_free_games", "true"),
+        // Sem estes dois a Steam omite parte da conta: as licenças gratuitas e os
+        // jogos que ela não "conferiu" para o perfil (o Playnite pede igual).
+        ("include_free_sub", "true"), ("skip_unvetted_apps", "false"),
     ]).await?;
     let mut jogos: Vec<Jogo> = dono["response"]["games"].as_array().into_iter().flatten().filter_map(|g| {
         let appid = g["appid"].as_u64()? as u32;
@@ -371,7 +378,7 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
                 let velocidade = anterior.filter(|(t, _)| at > *t).map(|(t, b)| dl.saturating_sub(b) * 1000 / (at - t)).unwrap_or(0);
                 anterior = Some((at, dl));
                 let pct = if pronto { 100.0 } else if usavel && to_dl > 0 { dl as f32 / to_dl as f32 * 100.0 } else { 0.0 };
-                let etapa = if pausado { "pausado na Steam" } else if usavel && dl >= to_dl && st < to_st { "instalando" } else if baixando { "baixando" } else { "na fila da Steam" };
+                let etapa = etapa_do_download(pausado, usavel && dl >= to_dl && st < to_st, baixando, inicio.elapsed() > carencia, jogo_aberto_na_steam());
                 mudar(&|a| {
                     a.pct = pct;
                     a.bytes_por_segundo = velocidade;
@@ -411,6 +418,39 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
         if inicio.elapsed() > Duration::from_secs(12 * 3600) {
             return;
         }
+    }
+}
+
+/// O que a ficha e a tela de Downloads dizem do download.
+///
+/// PARADO NA FILA TEM MOTIVO, E ELE É DITO. A Steam aceita o pedido de instalar e põe
+/// o jogo na fila, mas não baixa nada enquanto há um jogo aberto (a opção dela de
+/// baixar durante o jogo vem desligada) nem com a fila pausada. Na ficha isso era um
+/// "Baixando… 0%" que não saía do lugar, sem barra e sem explicação.
+fn etapa_do_download(pausado: bool, instalando: bool, baixando: bool, esperou: bool, jogo_aberto: bool) -> &'static str {
+    if pausado {
+        "pausado na Steam"
+    } else if instalando {
+        "instalando"
+    } else if baixando {
+        "baixando"
+    } else if !esperou {
+        "na fila da Steam"
+    } else if jogo_aberto {
+        "a Steam espera o jogo aberto fechar para baixar"
+    } else {
+        "parado na fila da Steam: retome os downloads nela"
+    }
+}
+
+/// A Steam tem um jogo aberto agora (`RunningAppID` no registro dela).
+fn jogo_aberto_na_steam() -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let (mut valor, mut bytes) = (0u32, 4u32);
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from("Software\\Valve\\Steam"), &HSTRING::from("RunningAppID"), RRF_RT_REG_DWORD, None,
+            Some((&mut valor as *mut u32).cast()), Some(&mut bytes)).is_ok() && valor != 0
     }
 }
 
@@ -463,6 +503,30 @@ const LER_TOKEN: &str = r#"(() => {
     info: n ? n.getAttribute('data-userinfo') : null });
 })()"#;
 
+/// Onde a Valve põe os cookies do login: a loja e o servidor que renova o da loja.
+const DOMINIOS_DO_LOGIN: [&str; 3] = ["https://store.steampowered.com/", "https://login.steampowered.com/", "https://steamcommunity.com/"];
+
+/// Os cookies lidos do navegador, só com os campos que ele aceita de volta.
+fn cookies_a_guardar(lidos: &serde_json::Value) -> Vec<serde_json::Value> {
+    lidos.as_array().into_iter().flatten().filter_map(|c| {
+        let (nome, valor, dominio) = (c["name"].as_str()?, c["value"].as_str()?, c["domain"].as_str()?);
+        let mut novo = serde_json::json!({
+            "name": nome, "value": valor, "domain": dominio,
+            "path": c["path"].as_str().unwrap_or("/"),
+            "secure": c["secure"].as_bool().unwrap_or(false),
+            "httpOnly": c["httpOnly"].as_bool().unwrap_or(false),
+        });
+        // Cookie de sessão (sem validade) volta como de sessão.
+        if let Some(validade) = c["expires"].as_f64().filter(|v| *v > 0.0) {
+            novo["expires"] = serde_json::json!(validade);
+        }
+        if let Some(mesmo_site) = c["sameSite"].as_str() {
+            novo["sameSite"] = serde_json::json!(mesmo_site);
+        }
+        Some(novo)
+    }).collect()
+}
+
 /// O token da página, se ela estiver logada.
 fn token_da_pagina(valor: &str) -> (String, Option<Sessao>) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(valor) else { return (String::new(), None) };
@@ -470,7 +534,7 @@ fn token_da_pagina(valor: &str) -> (String, Option<Sessao>) {
     let cfg: serde_json::Value = v["cfg"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     let info: serde_json::Value = v["info"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     let sessao = match (info["logged_in"].as_bool(), info["steamid"].as_str(), cfg["webapi_token"].as_str()) {
-        (Some(true), Some(id), Some(t)) if !id.is_empty() && !t.is_empty() => Some(Sessao { steamid: id.into(), token: t.into() }),
+        (Some(true), Some(id), Some(t)) if !id.is_empty() && !t.is_empty() => Some(Sessao { steamid: id.into(), token: t.into(), cookies: Vec::new() }),
         _ => None,
     };
     (url, sessao)
@@ -555,6 +619,18 @@ async fn login_cdp(silencioso: bool) -> Result<i32, String> {
     let anexo = pedir!("Target.attachToTarget", json!({ "targetId": alvo, "flatten": true })).ok_or("o navegador fechou")?;
     sessao_cdp = Some(anexo["result"]["sessionId"].as_str().ok_or("sem sessão da página")?.to_string());
 
+    /* OS COOKIES SÃO GUARDADOS AQUI, E NÃO SÓ NO PERFIL DO CHROME. O Chrome grava os
+     * cookies no disco de tempos em tempos, e a janela do login era fechada no instante
+     * em que o token aparecia: o login nunca chegava ao disco, a renovação silenciosa
+     * abria a loja deslogada e a biblioteca ficava parada na lista do primeiro dia.
+     * Na renovação eles voltam para o navegador antes de a loja abrir. */
+    if silencioso {
+        let guardados = ler_sessao().map(|s| s.cookies).unwrap_or_default();
+        if !guardados.is_empty() {
+            let _ = pedir!("Network.setCookies", json!({ "cookies": guardados }));
+            let _ = pedir!("Page.navigate", json!({ "url": EXPLORE_URL }));
+        }
+    }
     let limite = if silencioso { Duration::from_secs(25) } else { Duration::from_secs(20 * 60) };
     let mut mandou_explorar = false;
     loop {
@@ -563,10 +639,16 @@ async fn login_cdp(silencioso: bool) -> Result<i32, String> {
             return Ok(1); // a pessoa fechou a janela
         };
         let (url, achou) = token_da_pagina(v["result"]["result"]["value"].as_str().unwrap_or(""));
-        if let Some(s) = achou {
+        if let Some(mut s) = achou {
+            if let Some(c) = pedir!("Network.getCookies", json!({ "urls": DOMINIOS_DO_LOGIN })) {
+                s.cookies = cookies_a_guardar(&c["result"]["cookies"]);
+            }
             salvar_sessao(&s)?;
+            // Fechar com calma: o Chrome ainda grava o perfil ao sair.
             let _ = pedir!("Browser.close", json!({}));
-            let _ = filho.kill().await;
+            if tokio::time::timeout(Duration::from_secs(8), filho.wait()).await.is_err() {
+                let _ = filho.kill().await;
+            }
             return Ok(0);
         }
         if silencioso && url.contains("/login") {
@@ -589,6 +671,37 @@ async fn login_cdp(silencioso: bool) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarda_os_cookies_do_jeito_que_o_navegador_aceita() {
+        let lidos = serde_json::json!([
+            { "name": "steamLoginSecure", "value": "abc", "domain": "store.steampowered.com", "path": "/", "expires": 1900000000.5, "size": 20, "httpOnly": true, "secure": true, "session": false, "sameSite": "None", "priority": "Medium" },
+            { "name": "sessionid", "value": "x", "domain": "store.steampowered.com", "path": "/", "expires": -1, "size": 10, "httpOnly": false, "secure": true, "session": true },
+            { "name": "sem-valor", "domain": "store.steampowered.com" },
+        ]);
+        let guardados = cookies_a_guardar(&lidos);
+        assert_eq!(guardados.len(), 2);
+        assert_eq!(guardados[0]["expires"], 1900000000.5);
+        assert_eq!(guardados[0]["sameSite"], "None");
+        assert!(guardados[0].get("size").is_none() && guardados[0].get("session").is_none());
+        assert!(guardados[1].get("expires").is_none(), "cookie de sessão não ganha validade");
+        // A sessão antiga, sem cookies, continua abrindo.
+        let antiga: Sessao = serde_json::from_str(r#"{"steamid":"1","token":"t"}"#).unwrap();
+        assert!(antiga.cookies.is_empty());
+    }
+
+    #[test]
+    fn download_parado_na_fila_diz_o_motivo() {
+        // Recém-pedido: ainda é só a fila.
+        assert_eq!(etapa_do_download(false, false, false, false, true), "na fila da Steam");
+        // Passada a carência sem baixar: com jogo aberto, é ele; sem, é a fila pausada.
+        assert!(etapa_do_download(false, false, false, true, true).contains("jogo aberto"));
+        assert!(etapa_do_download(false, false, false, true, false).contains("retome"));
+        // Andando, o motivo não aparece (mesmo com jogo aberto: a pessoa pode ter liberado).
+        assert_eq!(etapa_do_download(false, false, true, true, true), "baixando");
+        assert_eq!(etapa_do_download(false, true, true, true, false), "instalando");
+        assert_eq!(etapa_do_download(true, false, false, true, true), "pausado na Steam");
+    }
 
     #[test]
     fn le_o_token_so_com_a_pagina_logada() {

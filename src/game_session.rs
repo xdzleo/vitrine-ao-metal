@@ -236,7 +236,14 @@ impl Service {
         });
         Self { tx, rx }
     }
-    pub fn send(&self, command: Command) {let ticket=if matches!(command,Command::Resume){next_focus()}else{0};let _=self.tx.send((ticket,command));}
+    pub fn send(&self, command: Command) {
+        /* O JOGO PODE TOMAR A FRENTE. Aberto pela Steam (ou por um launcher), o
+         * processo do jogo não é filho de quem está na frente e o Windows não o
+         * deixa ganhar o foco: ele nasce atrás da Vitrine, e um jogo em tela
+         * cheia exclusiva que nasce sem foco cai para janela. Quem está na frente
+         * (a Vitrine, que manda abrir) libera o foco para o próximo que pedir. */
+        if matches!(command,Command::Launch(_)){unsafe{let _=AllowSetForegroundWindow(ASFW_ANY);}}
+        let ticket=if matches!(command,Command::Resume){next_focus()}else{0};let _=self.tx.send((ticket,command));}
     pub fn poll(&self) -> Option<Event> { self.rx.try_recv().ok() }
 }
 

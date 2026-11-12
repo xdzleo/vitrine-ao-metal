@@ -44,6 +44,8 @@ use windows::Win32::System::Threading::*;
 const PAWNIO_SETUP: &[u8] = include_bytes!("../../assets/easyfps/PawnIO_setup.exe");
 const AMD_FAMILY_17: &[u8] = include_bytes!("../../assets/easyfps/AMDFamily17.bin");
 const SESSION: &str = "VitrineEasyFPS";
+/// `FlushTimer` em milissegundos (não está no crate `windows`).
+const EVENT_TRACE_USE_MS_FLUSH_TIMER: u32 = 0x0000_0010;
 
 /// Microsoft-Windows-DXGI: `Present_Start` (42) e `PresentMultiplaneOverlay_Start` (55).
 const DXGI: GUID = GUID::from_u128(0xCA11C036_0102_4A2D_A6AD_F03CFED5D3C9);
@@ -223,20 +225,46 @@ fn stop_running_helper() {
 
 /* ============================== medição ============================== */
 
+/// Os carimbos (QPC) dos `Present` de cada superfície (swap chain) de cada processo.
+///
+/// POR SUPERFÍCIE, NÃO POR PROCESSO: um jogo que apresenta também num launcher,
+/// num vídeo ou numa segunda janela somava os dois (medido: 100 + 30 lia 130).
+/// O FPS do processo é o da superfície que mais apresenta, que é a do jogo.
 #[derive(Default)]
-struct Presents { by_pid: HashMap<u32, VecDeque<i64>> }
+struct Presents { by_pid: HashMap<u32, HashMap<u64, VecDeque<i64>>> }
 static PRESENTS: Mutex<Option<Presents>> = Mutex::new(None);
+
+/// `DXGI_PRESENT_TEST`: o jogo coberto ou minimizado pergunta se pode apresentar.
+/// Não é quadro nenhum, e contava (medido: 100 quadros com um teste cada liam 200).
+const PRESENT_TEST: u32 = 0x1;
+
+/// A superfície e as bandeiras do `Present_Start`: `pIDXGISwapChain` (ou
+/// `pSwapchain` do D3D9) e `Flags`. O ponteiro tem o tamanho do processo que
+/// apresentou (32 bits num jogo de 32 bits).
+fn present_fields(header: &EVENT_HEADER, data: &[u8]) -> Option<(u64, u32)> {
+    let wide = header.Flags as u32 & EVENT_HEADER_FLAG_32_BIT_HEADER == 0;
+    let ptr = if wide { 8 } else { 4 };
+    let chain = if wide { u64::from_le_bytes(data.get(..8)?.try_into().ok()?) } else { u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as u64 };
+    let flags = u32::from_le_bytes(data.get(ptr..ptr + 4)?.try_into().ok()?);
+    Some((chain, flags))
+}
 static ETW_DIAG: Mutex<String> = Mutex::new(String::new());
 
 unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let header = &(*record).EventHeader;
     let id = header.EventDescriptor.Id;
-    let present = (header.ProviderId == DXGI && (id == 42 || id == 55)) || (header.ProviderId == D3D9 && id == 1);
-    if !present { return; }
+    let dxgi = header.ProviderId == DXGI && (id == 42 || id == 55);
+    if !dxgi && !(header.ProviderId == D3D9 && id == 1) { return; }
+    let record = &*record;
+    let data = if record.UserData.is_null() { &[][..] } else { std::slice::from_raw_parts(record.UserData as *const u8, record.UserDataLength as usize) };
+    let (chain, flags) = present_fields(header, data).unwrap_or((0, 0));
+    if dxgi && flags & PRESENT_TEST != 0 { return; }
     if let Ok(mut guard) = PRESENTS.lock() {
         let presents = guard.get_or_insert_with(Presents::default);
         if presents.by_pid.len() > 256 && !presents.by_pid.contains_key(&header.ProcessId) { return; }
-        let list = presents.by_pid.entry(header.ProcessId).or_default();
+        let chains = presents.by_pid.entry(header.ProcessId).or_default();
+        if chains.len() > 16 && !chains.contains_key(&chain) { return; }
+        let list = chains.entry(chain).or_default();
         list.push_back(header.TimeStamp);
         while list.len() > 4096 { list.pop_front(); }
     }
@@ -251,11 +279,14 @@ fn properties_buffer() -> Vec<u8> {
         props.Wnode.BufferSize = size as u32;
         props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         props.Wnode.ClientContext = 1; // carimbo de tempo em QPC
-        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        /* ENTREGA A CADA 100 ms. Com o temporizador em segundos (o padrão), um
+         * buffer pouco cheio só chegava depois de 1 s, e o último segundo de
+         * quadros sempre estava pela metade. */
+        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
         props.BufferSize = 64;
         props.MinimumBuffers = 4;
         props.MaximumBuffers = 32;
-        props.FlushTimer = 1;
+        props.FlushTimer = 100;
         props.LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
     }
     buffer
@@ -289,7 +320,11 @@ fn start_etw() -> Result<(), String> {
         let mut name: Vec<u16> = SESSION.encode_utf16().chain([0]).collect();
         let mut logfile = EVENT_TRACE_LOGFILEW::default();
         logfile.LoggerName = PWSTR(name.as_mut_ptr());
-        logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        /* O CARIMBO EM QPC, COMO ESTÁ NA SESSÃO. Sem o modo cru, o Windows entrega
+         * cada carimbo convertido para a hora do sistema, e a comparação com o QPC
+         * de agora achava todo quadro "recente": nada saía da janela de 1 s e o FPS
+         * só crescia (medido: 100 quadros por segundo liam 156, 269... 651). */
+        logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         logfile.Anonymous2.EventRecordCallback = Some(on_event);
         let trace = OpenTraceW(&mut logfile);
         if trace.Value == u64::MAX { log("OpenTrace falhou"); return; }
@@ -300,28 +335,41 @@ fn start_etw() -> Result<(), String> {
     Ok(())
 }
 
-/// FPS por processo a partir dos carimbos dos últimos 5 s.
+/// O FPS de uma superfície: os quadros do último segundo ATÉ O ÚLTIMO QUE CHEGOU,
+/// e não até agora. Os eventos chegam com atraso (o temporizador do ETW), e a
+/// janela terminada em "agora" estava sempre com a ponta vazia. Uma superfície
+/// que parou de apresentar há mais de 1,5 s não conta.
+fn chain_fps(list: &VecDeque<i64>, now: i64, frequency: i64) -> Option<shared::ProcFps> {
+    let last = *list.back()?;
+    if now - last > frequency * 3 / 2 { return None; }
+    let start = last - frequency;
+    let recent: Vec<i64> = list.iter().copied().filter(|t| *t >= start).collect();
+    if recent.len() < 2 { return None; }
+    let ms = |a: i64, b: i64| (b - a) as f32 * 1000.0 / frequency as f32;
+    let span = ms(recent[0], last);
+    if span <= 0.0 { return None; }
+    let frame_ms = span / (recent.len() - 1) as f32;
+    let mut frames: Vec<f32> = list.iter().zip(list.iter().skip(1)).map(|(a, b)| ms(*a, *b)).collect();
+    let low1 = shared::one_percent_low(&mut frames).unwrap_or(shared::NONE);
+    Some(shared::ProcFps { pid: 0, fps: 1000.0 / frame_ms, low1, frame_ms })
+}
+
+/// FPS por processo a partir dos carimbos dos últimos 5 s: o da superfície que mais apresenta.
 fn fps_table(now: i64, frequency: i64) -> Vec<shared::ProcFps> {
     let Ok(mut guard) = PRESENTS.lock() else { return Vec::new() };
     let Some(presents) = guard.as_mut() else { return Vec::new() };
     let horizon = now - frequency * 5;
-    let second = now - frequency;
-    let mut out = Vec::new();
-    presents.by_pid.retain(|_, list| {
-        while list.front().is_some_and(|t| *t < horizon) { list.pop_front(); }
-        !list.is_empty()
+    presents.by_pid.retain(|_, chains| {
+        chains.retain(|_, list| {
+            while list.front().is_some_and(|t| *t < horizon) { list.pop_front(); }
+            !list.is_empty()
+        });
+        !chains.is_empty()
     });
-    for (pid, list) in &presents.by_pid {
-        let recent: Vec<i64> = list.iter().copied().filter(|t| *t >= second).collect();
-        if recent.is_empty() { continue; }
-        let fps = recent.len() as f32 * frequency as f32 / (now - second).max(1) as f32;
-        let ms = |a: i64, b: i64| (b - a) as f32 * 1000.0 / frequency as f32;
-        let mut frames: Vec<f32> = list.iter().zip(list.iter().skip(1)).map(|(a, b)| ms(*a, *b)).collect();
-        let recent_frames: Vec<f32> = recent.windows(2).map(|w| ms(w[0], w[1])).collect();
-        let frame_ms = if recent_frames.is_empty() { shared::NONE } else { recent_frames.iter().sum::<f32>() / recent_frames.len() as f32 };
-        let low1 = shared::one_percent_low(&mut frames).unwrap_or(shared::NONE);
-        out.push(shared::ProcFps { pid: *pid, fps, low1, frame_ms });
-    }
+    let mut out: Vec<shared::ProcFps> = presents.by_pid.iter().filter_map(|(pid, chains)| {
+        let best = chains.values().filter_map(|list| chain_fps(list, now, frequency)).max_by(|a, b| a.fps.total_cmp(&b.fps))?;
+        Some(shared::ProcFps { pid: *pid, ..best })
+    }).collect();
     out.sort_by(|a, b| b.fps.total_cmp(&a.fps));
     out.truncate(shared::MAX_PROCS);
     out
@@ -595,4 +643,100 @@ fn test_once(output: Option<PathBuf>) {
         s.procs[..s.proc_count as usize].iter().map(|p| format!("  pid {} fps {:.0} 1% {:.0} {:.2} ms", p.pid, p.fps, p.low1, p.frame_ms)).collect::<Vec<_>>().join("\n"));
     if sensors.etw { stop_session(); }
     match output { Some(path) => { let _ = std::fs::write(path, text); } None => println!("{text}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*, Dxgi::*};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    /// Um apresentador de ritmo conhecido numa janela escondida, até `stop`.
+    /// `testes`: uma chamada `Present(DXGI_PRESENT_TEST)` entre cada quadro, como
+    /// um jogo coberto ou minimizado faz (não é quadro nenhum).
+    fn apresentador(hz: f64, testes: bool, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<u64> {
+        std::thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("fps-teste"), WS_POPUP,
+                0, 0, 320, 240, None, None, None, None).expect("janela");
+            let desc = DXGI_SWAP_CHAIN_DESC {
+                BufferDesc: DXGI_MODE_DESC { Width: 320, Height: 240, Format: DXGI_FORMAT_B8G8R8A8_UNORM, ..Default::default() },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                OutputWindow: hwnd,
+                Windowed: true.into(),
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let (mut chain, mut device) = (None, None);
+            D3D11CreateDeviceAndSwapChain(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), None,
+                D3D11_SDK_VERSION, Some(&desc), Some(&mut chain), Some(&mut device), None, None).expect("D3D11");
+            let chain: IDXGISwapChain = chain.unwrap();
+            let periodo = Duration::from_secs_f64(1.0 / hz);
+            let inicio = Instant::now();
+            let mut quadros = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = chain.Present(0, DXGI_PRESENT(0));
+                quadros += 1;
+                if testes { let _ = chain.Present(0, DXGI_PRESENT_TEST); }
+                let alvo = inicio + periodo * quadros as u32;
+                while Instant::now() < alvo {
+                    let falta = alvo.saturating_duration_since(Instant::now());
+                    if falta > Duration::from_millis(2) { std::thread::sleep(falta - Duration::from_millis(1)); } else { std::hint::spin_loop(); }
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            drop(device);
+            quadros
+        })
+    }
+
+    /// Lê o FPS deste processo como o laço do ajudante: uma amostra a cada 500 ms.
+    fn medir(sensors: &mut Sensors, segundos: f64) -> Vec<f32> {
+        let pid = std::process::id();
+        let mut lidas = Vec::new();
+        let fim = Instant::now() + Duration::from_secs_f64(segundos);
+        while Instant::now() < fim {
+            std::thread::sleep(Duration::from_millis(500));
+            lidas.push(sensors.sample().fps_of(pid).map_or(0.0, |p| p.fps));
+        }
+        lidas
+    }
+
+    fn cenario(sensors: &mut Sensors, nome: &str, ritmos: &[(f64, bool)], esperado: f32) -> (f32, f32, f32) {
+        if let Ok(mut g) = PRESENTS.lock() { *g = None; }
+        let stop = Arc::new(AtomicBool::new(false));
+        let fios: Vec<_> = ritmos.iter().map(|&(hz, t)| apresentador(hz, t, stop.clone())).collect();
+        // Os primeiros dois segundos enchem a janela de medida.
+        std::thread::sleep(Duration::from_secs(2));
+        let lidas = medir(sensors, 6.0);
+        stop.store(true, Ordering::Relaxed);
+        for f in fios { let _ = f.join(); }
+        let mut ord = lidas.clone();
+        ord.sort_by(f32::total_cmp);
+        let (min, med, max) = (ord[0], ord[ord.len() / 2], ord[ord.len() - 1]);
+        eprintln!("{nome}: esperado {esperado} · mínimo {min:.1} · mediana {med:.1} · máximo {max:.1} · lidas {lidas:.0?}");
+        (min, med, max)
+    }
+
+    /// Roda à mão (abre uma sessão de ETW, que este PC permite sem elevação):
+    /// `cargo test --bin vitrine_sensor fps_de_ritmo_conhecido -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn fps_de_ritmo_conhecido() {
+        let mut sensors = Sensors::open();
+        assert!(sensors.etw, "ETW indisponível");
+        let a = cenario(&mut sensors, "uma superfície a 100", &[(100.0, false)], 100.0);
+        let b = cenario(&mut sensors, "100 com Present de teste entre os quadros", &[(100.0, true)], 100.0);
+        let c = cenario(&mut sensors, "100 e uma segunda superfície a 30", &[(100.0, false), (30.0, false)], 100.0);
+        let d = cenario(&mut sensors, "30", &[(30.0, false)], 30.0);
+        let e = cenario(&mut sensors, "240", &[(240.0, false)], 240.0);
+        stop_session();
+        for (nome, alvo, (min, med, max)) in [("uma superfície", 100.0, a), ("Present de teste", 100.0, b), ("duas superfícies", 100.0, c), ("30", 30.0, d), ("240", 240.0, e)] {
+            assert!((med - alvo).abs() <= alvo * 0.03, "{nome}: mediana {med}");
+            assert!(min >= alvo * 0.95 && max <= alvo * 1.05, "{nome}: de {min} a {max}");
+        }
+    }
 }
