@@ -186,18 +186,29 @@ async fn baixar(cliente: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     (b.len() > 512).then(|| b.to_vec())
 }
 
+/// O nome do jogo sem o do port entre parênteses ("Zelda: Ocarina of Time (Hookshot)" →
+/// "Zelda: Ocarina of Time"): é por ele que a loja e o LaunchBox acham o jogo.
+pub fn nome_base(nome: &str) -> &str {
+    match nome.rfind(" (") { Some(i) if nome.ends_with(')') && i > 0 => nome[..i].trim(), _ => nome.trim() }
+}
+
 async fn artes(cliente: &reqwest::Client, j: &Jogo) -> Artes {
     let mut a = Artes::default();
-    if j.appid != 0 {
+    // Sem número da Steam: a loja pelo nome (o mesmo casamento estrito das capas).
+    let mut appid = j.appid;
+    if appid == 0 {
+        if let Some((id, _)) = crate::sources::buscar_na_loja(nome_base(&j.nome)).await { appid = id; }
+    }
+    if appid != 0 {
         const BASE: &str = "https://shared.cloudflare.steamstatic.com/store_item_assets/";
-        let pedido = serde_json::json!({ "ids": [{ "appid": j.appid }], "context": { "language": "brazilian", "country_code": "BR" }, "data_request": { "include_assets": true } });
+        let pedido = serde_json::json!({ "ids": [{ "appid": appid }], "context": { "language": "brazilian", "country_code": "BR" }, "data_request": { "include_assets": true } });
         let assets = async {
             let r = cliente.get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/").query(&[("input_json", pedido.to_string())]).send().await.ok()?;
             let v: serde_json::Value = r.json().await.ok()?;
             Some(v["response"]["store_items"][0]["assets"].clone())
         }.await.unwrap_or_default();
         let formato = assets["asset_url_format"].as_str().map(|f| f.split('?').next().unwrap_or(f).to_string())
-            .unwrap_or_else(|| format!("steam/apps/{}/${{FILENAME}}", j.appid));
+            .unwrap_or_else(|| format!("steam/apps/{appid}/${{FILENAME}}"));
         let url = |arquivo: &str| format!("{BASE}{}", formato.replace("${FILENAME}", arquivo));
         let escolha = |chaves: &[&str]| chaves.iter().find_map(|k| assets[*k].as_str().map(|s| s.to_string()));
         if let Some(f) = escolha(&["library_capsule_2x", "library_capsule"]) { a.em_pe = baixar(cliente, &url(&f)).await; }
@@ -205,16 +216,122 @@ async fn artes(cliente: &reqwest::Client, j: &Jogo) -> Artes {
         if let Some(f) = escolha(&["library_hero_2x", "library_hero"]) { a.fundo = baixar(cliente, &url(&f)).await; }
         a.logo = baixar(cliente, &url("logo.png")).await;
         if a.logo.is_none() {
-            a.logo = baixar(cliente, &format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{}/logo.png", j.appid)).await;
+            a.logo = baixar(cliente, &format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/logo.png")).await;
         }
         if let Some(h) = assets["community_icon"].as_str().filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
-            a.icone = baixar(cliente, &format!("https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/{}/{h}.jpg", j.appid)).await;
+            a.icone = baixar(cliente, &format!("https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/{appid}/{h}.jpg")).await;
         }
     }
     if a.em_pe.is_none() && j.capa.starts_with("https://") {
         a.em_pe = baixar(cliente, &j.capa).await;
     }
+    /* O LAUNCHBOX para o que a loja não tem (jogo de Nintendo, tirado da loja, port): o
+     * fundo, o logo e o banner, pelo nome do jogo. A base é pública, sem chave. */
+    let raiz = launchbox_raiz();
+    if a.fundo.is_none() || a.logo.is_none() || a.deitada.is_none() || a.em_pe.is_none() {
+        if let Some(lb) = crate::launchbox::Artes::load(&raiz).and_then(|i| i.de(nome_base(&j.nome))) {
+            if a.fundo.is_none() { if let Some(u) = &lb.fundo { a.fundo = baixar(cliente, u).await; } }
+            if a.logo.is_none() { if let Some(u) = &lb.logo { a.logo = baixar(cliente, u).await; } }
+            if a.deitada.is_none() { if let Some(u) = &lb.banner { a.deitada = baixar(cliente, u).await; } }
+        }
+        if a.em_pe.is_none() {
+            if let Some(u) = crate::launchbox::Index::load(&raiz).and_then(|i| i.cover(nome_base(&j.nome))) { a.em_pe = baixar(cliente, &u).await; }
+        }
+    }
     a
+}
+
+fn launchbox_raiz() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine")
+}
+
+/* ------------------------------ arte montada ------------------------------ */
+
+/// A capa em pé em RGBA, no tamanho pedido.
+fn rgba(bytes: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    crate::covers::init_com();
+    crate::covers::decode_to_rgba(bytes, w, h).ok()
+}
+
+/// Uma imagem RGBA reduzida, esticada com interpolação bilinear para `w`×`h`, cortando o
+/// meio de `(sw, sh)` na proporção de destino ("cobrir"). Escurece por `luz`.
+fn cobrir(src: &[u8], sw: u32, sh: u32, w: u32, h: u32, luz: f32) -> Vec<u8> {
+    let (sw_f, sh_f) = (sw as f32, sh as f32);
+    let escala = (w as f32 / sw_f).max(h as f32 / sh_f);
+    let (ox, oy) = ((sw_f - w as f32 / escala) * 0.5, (sh_f - h as f32 / escala) * 0.5);
+    let mut out = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        let fy = (oy + (y as f32 + 0.5) / escala - 0.5).clamp(0.0, sh_f - 1.0);
+        let (y0, ty) = (fy.floor() as u32, fy.fract());
+        let y1 = (y0 + 1).min(sh - 1);
+        for x in 0..w {
+            let fx = (ox + (x as f32 + 0.5) / escala - 0.5).clamp(0.0, sw_f - 1.0);
+            let (x0, tx) = (fx.floor() as u32, fx.fract());
+            let x1 = (x0 + 1).min(sw - 1);
+            for c in 0..3 {
+                let p = |xx: u32, yy: u32| src[((yy * sw + xx) * 4 + c) as usize] as f32;
+                let v = (p(x0, y0) * (1.0 - tx) + p(x1, y0) * tx) * (1.0 - ty) + (p(x0, y1) * (1.0 - tx) + p(x1, y1) * tx) * ty;
+                out[((y * w + x) * 3 + c as u32) as usize] = (v * luz).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Grava RGB (`w`×`h`) como JPEG, pelo WIC do Windows.
+fn gravar_jpeg(caminho: &Path, w: u32, h: u32, rgb: &[u8]) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::GENERIC_WRITE;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    // O WIC escreve BGR.
+    let mut bgr = rgb.to_vec();
+    for px in bgr.chunks_exact_mut(3) { px.swap(0, 2); }
+    unsafe {
+        crate::covers::init_com();
+        let Ok(factory): windows::core::Result<IWICImagingFactory> = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else { return false };
+        let Ok(stream) = factory.CreateStream() else { return false };
+        if stream.InitializeFromFilename(&HSTRING::from(caminho.as_os_str()), GENERIC_WRITE.0).is_err() { return false; }
+        let Ok(encoder) = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null()) else { return false };
+        if encoder.Initialize(&stream, WICBitmapEncoderNoCache).is_err() { return false; }
+        let mut frame = None;
+        let mut opcoes = None;
+        if encoder.CreateNewFrame(&mut frame, &mut opcoes).is_err() { return false; }
+        let Some(frame) = frame else { return false };
+        if frame.Initialize(opcoes.as_ref()).is_err() || frame.SetSize(w, h).is_err() { return false; }
+        let mut formato = GUID_WICPixelFormat24bppBGR;
+        if frame.SetPixelFormat(&mut formato).is_err() || formato != GUID_WICPixelFormat24bppBGR { return false; }
+        if frame.WritePixels(h, w * 3, &bgr).is_err() { return false; }
+        frame.Commit().is_ok() && encoder.Commit().is_ok()
+    }
+}
+
+/// Fundo e capa deitada montados da capa em pé, para quem a loja e o LaunchBox não têm:
+/// o fundo é a capa cobrindo a faixa, escurecida; a deitada, a capa nítida no meio sobre
+/// ela mesma bem borrada (reduzida a 24×36 e esticada) e escura. É o que a ficha do
+/// Tungsten faz com jogo sem arte horizontal.
+fn montar(grid: &Path, numero: u32, capa: &[u8], fundo: bool, deitada: bool) {
+    if fundo {
+        if let Some(px) = rgba(capa, 600, 900) {
+            let (w, h) = (1920, 620);
+            gravar_jpeg(&grid.join(format!("{numero}_hero.jpg")), w, h, &cobrir(&px, 600, 900, w, h, 0.78));
+        }
+    }
+    if deitada {
+        if let (Some(borrada), Some(nitida)) = (rgba(capa, 24, 36), rgba(capa, 287, 430)) {
+            let (w, h) = (920u32, 430u32);
+            let mut img = cobrir(&borrada, 24, 36, w, h, 0.55);
+            let x0 = (w - 287) / 2;
+            for y in 0..h {
+                for x in 0..287u32 {
+                    let s = ((y * 287 + x) * 4) as usize;
+                    let d = ((y * w + x0 + x) * 3) as usize;
+                    img[d..d + 3].copy_from_slice(&nitida[s..s + 3]);
+                }
+            }
+            gravar_jpeg(&grid.join(format!("{numero}.jpg")), w, h, &img);
+        }
+    }
 }
 
 /// A extensão certa para os bytes (a Steam lê pela extensão).
@@ -234,6 +351,24 @@ fn gravar_artes(grid: &Path, numero: u32, a: &Artes) -> Option<String> {
     gravar(format!("{numero}"), &a.deitada);
     gravar(format!("{numero}_hero"), &a.fundo);
     gravar(format!("{numero}_logo"), &a.logo);
+    /* A POSIÇÃO DO LOGO (`<número>.json`): a Steam atual deixa o logo de um atalho em branco
+     * enquanto este arquivo não existe. É o padrão dela (embaixo à esquerda, metade do
+     * tamanho), como o Steam ROM Manager grava. Um que já exista é da pessoa: fica. */
+    let posicao = grid.join(format!("{numero}.json"));
+    if a.logo.is_some() && !posicao.exists() {
+        let _ = std::fs::write(&posicao, "{
+	\"nVersion\": 1,
+	\"logoPosition\": {
+		\"pinnedPosition\": \"BottomLeft\",
+		\"nWidthPct\": 50,
+		\"nHeightPct\": 50,
+		\"nVersion\": 1
+	}
+}");
+    }
+    if let Some(capa) = &a.em_pe {
+        montar(grid, numero, capa, a.fundo.is_none(), a.deitada.is_none());
+    }
     gravar(format!("{numero}_icon"), &a.icone).map(|p| p.display().to_string())
 }
 
@@ -365,7 +500,44 @@ async fn rodada(cliente: Option<&reqwest::Client>, jogos: &[Jogo], em_jogo: bool
         if atalho_na_area(j).is_ok() { na_area += 1; novas.push(chave("area", j)); }
     }
     let faltam: Vec<&Jogo> = jogos.iter().filter(|j| !feitas.contains(&chave("steam", j))).collect();
+    /* AS ARTES DE NOVO para os que já estão na Steam de uma versão anterior (que só tinha a
+     * loja pelo número): agora também a loja pelo nome, o LaunchBox e a arte montada. */
+    let reparar: Vec<&Jogo> = jogos.iter().filter(|j| feitas.contains(&chave("steam", j)) && !feitas.contains(&chave("arte2", j))).collect();
+    if let Some(cliente) = cliente {
+        let raiz = launchbox_raiz();
+        if (!faltam.is_empty() || !reparar.is_empty()) && crate::launchbox::stale(&raiz) {
+            crate::launchbox::refresh(&raiz, |_| {}).await;
+        }
+    }
     let mut na_steam = 0;
+    let mut reparados = 0;
+    if let (false, Some(raiz), Some(cliente)) = (reparar.is_empty(), crate::installed::steam_root(), cliente) {
+        let contas = contas(&raiz);
+        let mut prontos = Vec::new();
+        for j in &reparar {
+            prontos.push(((*j).clone(), numero_do_atalho(&j.exe, &j.nome), artes(cliente, j).await));
+        }
+        let gravou = crate::steam_overlay::com_steam_fechada(!em_jogo, || {
+            for conta in &contas {
+                let grid = conta.join("grid");
+                let arquivo = conta.join("shortcuts.vdf");
+                let Some(mut raiz_vdf) = std::fs::read(&arquivo).ok().and_then(|b| ler_vdf(&b)) else { continue };
+                let mut mudou = false;
+                for (j, numero, a) in &prontos {
+                    if let Some(icone) = gravar_artes(&grid, *numero, a) { mudou |= trocar_icone(&mut raiz_vdf, &j.exe, &icone); }
+                }
+                if mudou {
+                    let temp = conta.join("shortcuts.vdf.tungsten");
+                    if std::fs::write(&temp, gravar_vdf(&raiz_vdf)).and_then(|_| std::fs::rename(&temp, &arquivo)).is_err() { return false; }
+                }
+            }
+            true
+        });
+        if gravou == Some(true) {
+            reparados = prontos.len();
+            novas.extend(prontos.iter().map(|(j, _, _)| chave("arte2", j)));
+        }
+    }
     if let (false, Some(raiz), Some(cliente)) = (faltam.is_empty(), crate::installed::steam_root(), cliente) {
         let contas = contas(&raiz);
         if !contas.is_empty() {
@@ -399,14 +571,32 @@ async fn rodada(cliente: Option<&reqwest::Client>, jogos: &[Jogo], em_jogo: bool
             if gravou == Some(true) {
                 na_steam = prontos.len();
                 novas.extend(prontos.iter().map(|(j, _, _)| chave("steam", j)));
+                novas.extend(prontos.iter().map(|(j, _, _)| chave("arte2", j)));
             }
         }
     }
     anotar(&novas);
-    match (na_steam, na_area) {
-        (0, 0) => None,
-        (s, a) => Some(format!("Atalhos criados: {s} na Steam, {a} na área de trabalho")),
+    match (na_steam, na_area, reparados) {
+        (0, 0, 0) => None,
+        (0, 0, r) => Some(format!("Artes dos atalhos na Steam atualizadas: {r} jogos")),
+        (s, a, _) => Some(format!("Atalhos criados: {s} na Steam, {a} na área de trabalho")),
     }
+}
+
+/// Troca o ícone do atalho deste executável (o que o Tungsten criou) pelo arquivo novo.
+fn trocar_icone(raiz: &mut [(String, Valor)], exe: &Path, icone: &str) -> bool {
+    let alvo = exe.display().to_string().to_ascii_lowercase();
+    let Some((_, Valor::Mapa(lista))) = raiz.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("shortcuts")) else { return false };
+    let mut mudou = false;
+    for (_, e) in lista.iter_mut() {
+        let Valor::Mapa(campos) = e else { continue };
+        let deste = campos.iter().any(|(k, v)| k.eq_ignore_ascii_case("exe") && matches!(v, Valor::Texto(t) if t.trim_matches('"').to_ascii_lowercase() == alvo));
+        if !deste { continue; }
+        for (k, v) in campos.iter_mut() {
+            if k.eq_ignore_ascii_case("icon") && *v != Valor::Texto(icone.to_string()) { *v = Valor::Texto(icone.to_string()); mudou = true; }
+        }
+    }
+    mudou
 }
 
 #[cfg(test)]
@@ -484,6 +674,23 @@ mod tests {
             vistos += 1;
         }
         println!("contas com shortcuts.vdf: {vistos}");
+    }
+
+    #[test]
+    fn nome_base_tira_o_port() {
+        assert_eq!(nome_base("The Legend of Zelda: Ocarina of Time (Hookshot)"), "The Legend of Zelda: Ocarina of Time");
+        assert_eq!(nome_base("Hollow Knight"), "Hollow Knight");
+    }
+
+    #[test]
+    fn arte_montada_tem_o_tamanho_e_cobre() {
+        // Uma capa 2x3 em RGBA: metade de cima vermelha, de baixo azul.
+        let src = [255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255];
+        let out = cobrir(&src, 2, 3, 8, 2, 1.0);
+        assert_eq!(out.len(), 8 * 2 * 3);
+        assert!(out.iter().all(|&v| v == 0 || v > 0), "sem lixo");
+        let escura = cobrir(&src, 2, 3, 4, 6, 0.5);
+        assert!(escura[0] <= 128, "escurecida");
     }
 
     #[test]

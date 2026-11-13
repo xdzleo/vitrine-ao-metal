@@ -22,13 +22,16 @@ const MAX_ZIP: u64 = 600 << 20;
 const VALIDADE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
 
 pub fn index_path(root: &Path) -> PathBuf { root.join("launchbox-capas.tsv") }
+/// O fundo ("Fanart - Background"), o logo ("Clear Logo") e o banner ("Steam Banner", senão
+/// "Banner") de cada jogo: as artes dos atalhos na Steam (`atalhos.rs`).
+pub fn artes_path(root: &Path) -> PathBuf { root.join("launchbox-artes.tsv") }
 /// Só as caixas de Switch 2: o nome sozinho casa com o jogo antigo de mesmo nome.
 pub fn switch2_path(root: &Path) -> PathBuf { root.join("launchbox-switch2.tsv") }
 
 /// Precisa (re)construir? Sem índice, com um de mais de 30 dias, ou de antes do
 /// índice das caixas de Switch 2.
 pub fn stale(root: &Path) -> bool {
-    !switch2_path(root).is_file()
+    !switch2_path(root).is_file() || !artes_path(root).is_file()
         || std::fs::metadata(index_path(root)).and_then(|m| m.modified()).ok()
             .and_then(|t| t.elapsed().ok()).is_none_or(|age| age > VALIDADE)
 }
@@ -61,6 +64,24 @@ impl Index {
     pub fn cover(&self, titulo: &str) -> Option<String> {
         crate::steam::candidatos(titulo).iter().map(|c| crate::steam::chave(c))
             .find_map(|k| self.0.get(&k)).map(|f| format!("{IMAGES}{f}"))
+    }
+}
+
+/// O fundo, o logo e o banner de um jogo, pelo nome (endereços completos).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArtesDoJogo { pub fundo: Option<String>, pub logo: Option<String>, pub banner: Option<String> }
+
+pub struct Artes(HashMap<String, String>);
+impl Artes {
+    pub fn load(root: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(artes_path(root)).ok()?;
+        let map: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+        (!map.is_empty()).then_some(Self(map))
+    }
+    pub fn de(&self, titulo: &str) -> Option<ArtesDoJogo> {
+        let v = crate::steam::candidatos(titulo).iter().map(|c| crate::steam::chave(c)).find_map(|k| self.0.get(&k))?;
+        let mut partes = v.split('\t').map(|f| arquivo_valido(f).then(|| format!("{IMAGES}{f}")));
+        Some(ArtesDoJogo { fundo: partes.next().flatten(), logo: partes.next().flatten(), banner: partes.next().flatten() })
     }
 }
 
@@ -121,14 +142,28 @@ pub fn build_from_xml(reader: impl BufRead) -> HashMap<String, String> {
     construir(reader).0
 }
 
-/// O índice geral e o das caixas de Switch 2, numa passada só pelo XML.
+/// O tipo de arte que vai para os atalhos: 0 fundo, 1 logo, 2 banner (o "Steam Banner",
+/// do tamanho da capa deitada da Steam, vence o "Banner" comum).
+fn tipo_de_arte(t: &str) -> Option<(usize, u8)> {
+    match t { "Fanart - Background" => Some((0, 0)), "Clear Logo" => Some((1, 0)), "Steam Banner" => Some((2, 0)), "Banner" => Some((2, 1)), _ => None }
+}
+
+/// O índice geral, o das caixas de Switch 2 e o das artes, numa passada só pelo XML.
 fn construir(reader: impl BufRead) -> (HashMap<String, String>, HashMap<String, String>) {
+    let (a, b, _) = construir_tudo(reader);
+    (a, b)
+}
+
+#[allow(clippy::type_complexity)]
+fn construir_tudo(reader: impl BufRead) -> (HashMap<String, String>, HashMap<String, String>, HashMap<String, String>) {
     #[derive(Default)]
     struct Bloco { id: String, nome: String, plataforma: String, tipo: String, arquivo: String, regiao: String }
     let mut jogos: HashMap<String, (String, u8)> = HashMap::new();
     let mut de_switch2: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut nomes_extras: Vec<(String, String)> = Vec::new();
     let mut caixas: HashMap<String, (u8, String)> = HashMap::new();
+    // Por jogo, a melhor de cada tipo: (preferência do tipo, região, arquivo).
+    let mut artes: HashMap<String, [Option<(u8, u8, String)>; 3]> = HashMap::new();
     let mut atual: Option<(u8, Bloco)> = None;
     for linha in reader.split(b'\n') {
         let Ok(linha) = linha else { break };
@@ -149,6 +184,13 @@ fn construir(reader: impl BufRead) -> (HashMap<String, String>, HashMap<String, 
                         2 if b.tipo == "Box - Front" && arquivo_valido(&b.arquivo) => {
                             let r = regiao(&b.regiao);
                             if caixas.get(&b.id).is_none_or(|(atual, _)| r < *atual) { caixas.insert(b.id, (r, b.arquivo)); }
+                        }
+                        2 if arquivo_valido(&b.arquivo) => {
+                            if let Some((qual, pref)) = tipo_de_arte(&b.tipo) {
+                                let r = regiao(&b.regiao);
+                                let slot = &mut artes.entry(b.id).or_default()[qual];
+                                if slot.as_ref().is_none_or(|(p, rr, _)| (pref, r) < (*p, *rr)) { *slot = Some((pref, r, b.arquivo)); }
+                            }
                         }
                         _ => {}
                     }
@@ -191,11 +233,31 @@ fn construir(reader: impl BufRead) -> (HashMap<String, String>, HashMap<String, 
     };
     for id in &de_switch2 { if let Some((nome, _)) = jogos.get(id) { por_ns2(nome, id); } }
     for (id, nome) in &nomes_extras { if de_switch2.contains(id) { por_ns2(nome, id); } }
-    (melhor.into_iter().map(|(k, (_, _, f))| (k, f)).collect(), ns2.into_iter().map(|(k, (_, f))| (k, f)).collect())
+    // As artes: o jogo de PC primeiro, como a caixa; só quem tem fundo ou logo entra.
+    let mut melhores_artes: HashMap<String, (u8, u64, String)> = HashMap::new();
+    let mut por_arte = |nome: &str, id: &str, plat: u8| {
+        let Some(a) = artes.get(id) else { return };
+        if a[0].is_none() && a[1].is_none() { return; }
+        let chave = crate::steam::chave(nome);
+        if chave.is_empty() { return; }
+        let n = id.parse().unwrap_or(u64::MAX);
+        let linha = a.iter().map(|x| x.as_ref().map(|(_, _, f)| f.as_str()).unwrap_or("")).collect::<Vec<_>>().join("\t");
+        if melhores_artes.get(&chave).is_none_or(|(p, m, _)| (plat, n) < (*p, *m)) { melhores_artes.insert(chave, (plat, n, linha)); }
+    };
+    for (id, (nome, plat)) in &jogos { por_arte(nome, id, *plat); }
+    for (id, nome) in &nomes_extras { if let Some((_, plat)) = jogos.get(id) { por_arte(nome, id, *plat); } }
+    (
+        melhor.into_iter().map(|(k, (_, _, f))| (k, f)).collect(),
+        ns2.into_iter().map(|(k, (_, f))| (k, f)).collect(),
+        melhores_artes.into_iter().map(|(k, (_, _, f))| (k, f)).collect(),
+    )
 }
 
 /// Baixa a base, monta o índice e apaga o zip. `true` se um índice novo ficou pronto.
 pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
+    // Um download por vez (as capas do catálogo e os atalhos podem pedir juntos).
+    static UM_POR_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_vez) = UM_POR_VEZ.try_lock() else { return false };
     let zip = root.join("launchbox-metadata.zip");
     let parcial = zip.with_extension("parcial");
     let Ok(client) = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15))
@@ -230,7 +292,7 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
     let pronto = tokio::task::spawn_blocking(move || -> Option<usize> {
         let mut arquivo = zip::ZipArchive::new(std::fs::File::open(&zip_).ok()?).ok()?;
         let xml = arquivo.by_name("Metadata.xml").ok()?;
-        let (mapa, ns2) = construir(BufReader::with_capacity(1 << 20, xml));
+        let (mapa, ns2, artes) = construir_tudo(BufReader::with_capacity(1 << 20, xml));
         if mapa.len() < 1000 { return None; }
         let escrever = |destino: &Path, m: &HashMap<String, String>| -> Option<()> {
             let mut texto = String::with_capacity(m.len() * 64);
@@ -242,6 +304,7 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
         escrever(&alvo, &mapa)?;
         // Vazio também se grava: é o que diz "este índice já sabe do Switch 2".
         escrever(&alvo.with_file_name("launchbox-switch2.tsv"), &ns2)?;
+        escrever(&alvo.with_file_name("launchbox-artes.tsv"), &artes)?;
         Some(mapa.len())
     }).await.ok().flatten();
     let _ = std::fs::remove_file(&zip);
