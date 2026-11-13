@@ -1257,7 +1257,8 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
                 pen += list.text(micro, pen, dy, digits(&mut b, row.arquivos.1 as u32), glass::TEXT);
             }
             if !row.tamanho.is_empty() {
-                pen += list.text(micro, pen, dy, "  ·  ", glass::SOFT);
+                // Sem caminho nem arquivo antes (Steam, mod), o tamanho abre a linha.
+                if pen > tx { pen += list.text(micro, pen, dy, "  ·  ", glass::SOFT); }
                 text(list, micro, pen, dy, &row.tamanho, tx + max - pen, glass::SOFT);
             }
         }

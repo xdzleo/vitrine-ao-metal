@@ -2199,6 +2199,189 @@ pub struct GameInfo {
     pub screenshots: Vec<String>,
     /// O manifesto DASH (H.264) do trailer em destaque; vazio sem trailer.
     pub trailer: String,
+    /// O HowLongToBeat e as notas do Metacritic já foram buscados (ver `buscar_extras`).
+    /// A busca ao fundo não os pede: só a ficha aberta.
+    pub extras: bool,
+    /// Quanto tempo leva para terminar, do HowLongToBeat: (rótulo, duração), até três.
+    /// "História", "12½ h".
+    pub hltb: Vec<(String, String)>,
+    /// O nome do jogo no endereço do Metacritic, tirado do link que a loja dá.
+    pub meta_slug: String,
+    /// Quantas críticas formam a nota do Metacritic.
+    pub meta_criticas: u32,
+    /// A nota dos usuários do Metacritic vezes dez (85 = 8,5); 0 sem nota.
+    pub meta_usuarios: u8,
+    /// Quantas avaliações de usuários.
+    pub meta_avaliacoes: u32,
+    /// "Aclamação universal", "Geralmente favoráveis"…
+    pub meta_frase: String,
+    /// O selo "Must-play" do Metacritic.
+    pub meta_must: bool,
+}
+
+/// A chave que o próprio site do Metacritic usa para ler o servidor dele.
+const METACRITIC_CHAVE: &str = "1MOZgmNFxvmljaQR1X9KAij9Mo4xAY3u";
+
+/// O nome do jogo no Metacritic, a partir do link da loja Steam
+/// (`https://www.metacritic.com/game/pc/sekiro-shadows-die-twice?ftag=…`).
+pub fn metacritic_slug(url: &str) -> String {
+    let caminho = url.split(['?', '#']).next().unwrap_or("");
+    let slug = caminho.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let ok = caminho.contains("metacritic.com/game/") && !slug.is_empty() && slug != "game"
+        && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '!');
+    if ok { slug.to_string() } else { String::new() }
+}
+
+/// O nome que o Metacritic daria a um jogo, pelo título: minúsculas, sem apóstrofo, e
+/// o que não é letra nem número vira hífen ("Lies of P" → "lies-of-p"). É um palpite,
+/// usado quando a loja não traz o link; quem chama confere o título da resposta.
+pub fn slug_do_titulo(titulo: &str) -> String {
+    let mut slug = String::new();
+    for ch in titulo.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if matches!(ch, '\'' | '’' | '™' | '®' | '©') {
+            // some sem deixar hífen: "Baldur's" é "baldurs"
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_end_matches('-').to_string()
+}
+
+/// Só as letras e os números, em minúsculas: para comparar dois títulos.
+fn so_letras(texto: &str) -> String {
+    texto.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// "30 Hours" vira "30 h", "10½ Hours" vira "10½ h", "45 Mins" vira "45 min". O que
+/// não for duração ("--") vira vazio.
+fn duracao_curta(texto: &str) -> String {
+    let mut partes = texto.split_whitespace();
+    let (Some(numero), Some(unidade)) = (partes.next(), partes.next()) else { return String::new() };
+    if !numero.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '½') {
+        return String::new();
+    }
+    let unidade = match unidade.to_ascii_lowercase().as_str() {
+        "hours" | "hour" => "h",
+        "mins" | "min" | "minutes" => "min",
+        _ => return String::new(),
+    };
+    format!("{numero} {unidade}")
+}
+
+/// A resposta do HowLongToBeat (pela API do Hydra, que indexa pelo appid da Steam).
+pub fn parse_hltb(corpo: &[u8]) -> Vec<(String, String)> {
+    let Ok(serde_json::Value::Array(itens)) = serde_json::from_slice::<serde_json::Value>(corpo) else { return Vec::new() };
+    itens.iter().filter_map(|i| {
+        let duracao = duracao_curta(i.get("duration")?.as_str()?);
+        let rotulo = match i.get("title")?.as_str()? {
+            "Main Story" => "História",
+            "Main + Sides" | "Main + Extras" => "Com extras",
+            "Completionist" => "100%",
+            "All Styles" => "Todos os estilos",
+            "Co-Op" => "Co-op",
+            "Vs." => "Versus",
+            "Single-Player" => "Solo",
+            outro => outro,
+        };
+        (!duracao.is_empty()).then(|| (rotulo.to_string(), duracao))
+    }).take(3).collect()
+}
+
+/// A frase do Metacritic, em português.
+fn frase_do_metacritic(frase: &str) -> &str {
+    match frase {
+        "Universal acclaim" => "Aclamação universal",
+        "Generally favorable" => "Geralmente favoráveis",
+        "Mixed or average" => "Mistas ou medianas",
+        "Generally unfavorable" => "Geralmente desfavoráveis",
+        "Overwhelming dislike" => "Rejeição esmagadora",
+        outra => outra,
+    }
+}
+
+/// Põe na ficha a nota da crítica (a da versão de PC, quando existe) e a dos usuários.
+/// `jogo` é a resposta de `games/metacritic/<slug>/web`; `usuarios`, a de
+/// `reviews/metacritic/user/games/<slug>/stats/web`.
+///
+/// `conferir`: o endereço foi adivinhado pelo título (a loja não deu o link), então a
+/// resposta só vale se for do jogo com este nome. Um nome parecido de outro jogo não
+/// empresta a nota.
+pub fn aplicar_metacritic(info: &mut GameInfo, jogo: Option<&[u8]>, usuarios: Option<&[u8]>, conferir: Option<&str>) {
+    let ler = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok().map(|v| v["data"]["item"].clone());
+    if let Some(nome) = conferir {
+        let titulo = jogo.and_then(ler).and_then(|i| i["title"].as_str().map(so_letras)).unwrap_or_default();
+        if titulo.is_empty() || titulo != so_letras(nome) {
+            return;
+        }
+    }
+    if let Some(item) = jogo.and_then(ler) {
+        let pc = item["platforms"].as_array().and_then(|l| l.iter().find(|p| p["name"] == "PC")).map(|p| &p["criticScoreSummary"]);
+        let resumo = pc.filter(|r| r["score"].as_u64().unwrap_or(0) > 0).unwrap_or(&item["criticScoreSummary"]);
+        let nota = resumo["score"].as_u64().unwrap_or(0).min(100) as u8;
+        if nota > 0 {
+            info.metacritic = nota;
+            info.meta_criticas = resumo["reviewCount"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+            info.meta_frase = frase_do_metacritic(resumo["sentiment"].as_str().unwrap_or("")).to_string();
+        }
+        info.meta_must = item["mustPlay"].as_bool().unwrap_or(false);
+    }
+    if let Some(item) = usuarios.and_then(ler) {
+        let total = item["reviewCount"].as_u64().unwrap_or(0);
+        let nota = item["score"].as_f64().unwrap_or(0.0);
+        if total > 0 && nota > 0.0 {
+            info.meta_usuarios = (nota * 10.0).round().clamp(0.0, 100.0) as u8;
+            info.meta_avaliacoes = total.min(u32::MAX as u64) as u32;
+        }
+    }
+}
+
+/// O HowLongToBeat e o Metacritic da ficha ABERTA. Fica fora de `baixar_ficha` de
+/// propósito: a busca ao fundo passa pelo catálogo inteiro, e pedir três serviços por
+/// jogo seria milhares de pedidos por coisas que ninguém abriu. Cada pedido tem seis
+/// segundos; se a rede falhar, `extras` fica desligado e a próxima abertura tenta de novo.
+async fn buscar_extras(client: &reqwest::Client, info: &mut GameInfo) {
+    // `Some(None)`: o serviço respondeu que não tem. `None`: a rede falhou.
+    let pedir = |url: String| async move {
+        let r = client.get(url).timeout(std::time::Duration::from_secs(6)).send().await.ok()?;
+        if !r.status().is_success() {
+            return Some(None);
+        }
+        Some(r.bytes().await.ok())
+    };
+    let hltb = pedir(format!("https://hydra-api-us-east-1.losbroxas.org/games/how-long-to-beat?objectId={}&shop=steam", info.appid));
+    // Sem o link da loja (o Lies of P não tem), o endereço sai do título e é conferido.
+    let adivinhado = info.meta_slug.is_empty();
+    let slug = if adivinhado { slug_do_titulo(&info.name) } else { info.meta_slug.clone() };
+    let tem_meta = !slug.is_empty();
+    let jogo = async {
+        if !tem_meta { return Some(None); }
+        pedir(format!("https://backend.metacritic.com/games/metacritic/{slug}/web?apiKey={METACRITIC_CHAVE}")).await
+    };
+    let usuarios = async {
+        if !tem_meta { return Some(None); }
+        pedir(format!("https://backend.metacritic.com/reviews/metacritic/user/games/{slug}/stats/web?apiKey={METACRITIC_CHAVE}")).await
+    };
+    let (hltb, jogo, usuarios) = tokio::join!(hltb, jogo, usuarios);
+    if let Some(corpo) = hltb.as_ref().and_then(|c| c.as_ref()) {
+        info.hltb = parse_hltb(corpo);
+    }
+    let nome = info.name.clone();
+    aplicar_metacritic(info, jogo.as_ref().and_then(|c| c.as_deref()), usuarios.as_ref().and_then(|c| c.as_deref()), adivinhado.then_some(nome.as_str()));
+    info.extras = hltb.is_some() && jogo.is_some() && usuarios.is_some();
+    /* AS AVALIAÇÕES DOS JOGADORES, quando a ficha veio sem: o `appreviews` da loja passou
+     * a responder com um redirecionamento para a página inicial, e quase toda ficha
+     * ficou sem a nota dos jogadores. O serviço do lote traz o mesmo resumo. */
+    if info.reviews.is_empty() {
+        if let Some(lote) = fichas_em_lote(client, &[info.appid], &std::collections::HashMap::new()).await {
+            if let Some(l) = lote.into_iter().find(|l| l.appid == info.appid && !l.reviews.is_empty()) {
+                info.reviews = l.reviews;
+                info.reviews_pct = l.reviews_pct;
+                info.reviews_total = l.reviews_total;
+            }
+        }
+    }
 }
 
 /// Rótulo em português da faixa de avaliações da Steam (`review_score` 1..9).
@@ -2278,6 +2461,7 @@ pub fn parse_game_info(appid: u32, details: &[u8], reviews: Option<&[u8]>) -> Op
             .unwrap_or(0)
             .min(100) as u8,
         controller,
+        meta_slug: metacritic_slug(data.get("metacritic").and_then(|m| m.get("url")).and_then(serde_json::Value::as_str).unwrap_or("")),
         achievements_total: data
             .get("achievements")
             .and_then(|a| a.get("total"))
@@ -2685,7 +2869,7 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age.as_secs() < 7 * 24 * 3600);
-    if fresh && cached.as_ref().is_some_and(|c| !c.parcial) {
+    if fresh && cached.as_ref().is_some_and(|c| !c.parcial && c.extras) {
         return cached;
     }
     let client = reqwest::Client::builder()
@@ -2693,13 +2877,76 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
         .build()
         .ok()?;
+    /* A FICHA DA LOJA ESTÁ BOA E SÓ FALTAM OS EXTRAS (veio da busca ao fundo): pede só
+     * eles, sem voltar à Steam. A guardada antes de o link do Metacritic ser lido tem
+     * nota e não tem o nome: essa volta à loja uma vez. */
+    if let Some(mut ficha) = cached.clone().filter(|c| fresh && !c.parcial && !c.name.is_empty() && (c.metacritic == 0 || !c.meta_slug.is_empty())) {
+        buscar_extras(&client, &mut ficha).await;
+        // Sem tocar na data do arquivo quando nada veio: a semana da loja não recomeça.
+        if ficha.extras {
+            let _ = std::fs::write(&path, serde_json::to_vec(&ficha).unwrap_or_default());
+        }
+        return Some(ficha);
+    }
     match baixar_ficha(&client, appid).await {
-        Baixada::Ficha(info) => {
+        Baixada::Ficha(mut info) => {
+            buscar_extras(&client, &mut info).await;
             let _ = std::fs::write(&path, serde_json::to_vec(&info).unwrap_or_default());
             Some(info)
         }
         Baixada::NaoExiste | Baixada::Falhou => cached,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn o_tempo_para_terminar_e_as_notas_do_metacritic() {
+    // Corpos reais (encurtados) da API do Hydra e do servidor do Metacritic, 13/11/2026.
+    let hltb = r#"[{"title":"Main Story","accuracy":"100","duration":"10½ Hours"},{"title":"Main + Sides","accuracy":"100","duration":"16 Hours"},{"title":"Completionist","accuracy":"100","duration":"28 Hours"}]"#.as_bytes();
+    assert_eq!(parse_hltb(hltb), vec![
+        ("História".to_string(), "10½ h".to_string()),
+        ("Com extras".to_string(), "16 h".to_string()),
+        ("100%".to_string(), "28 h".to_string()),
+    ]);
+    // Jogo sem tempo registrado, e modos que não são campanha.
+    assert!(parse_hltb(br#"[{"title":"Main Story","accuracy":"00","duration":"--"}]"#).is_empty());
+    assert_eq!(parse_hltb(br#"[{"title":"Co-Op","duration":"16 Hours"},{"title":"Vs.","duration":"45 Mins"}]"#),
+        vec![("Co-op".to_string(), "16 h".to_string()), ("Versus".to_string(), "45 min".to_string())]);
+    assert!(parse_hltb(b"<html>").is_empty());
+
+    assert_eq!(metacritic_slug("https://www.metacritic.com/game/pc/sekiro-shadows-die-twice?ftag=MCD-06-10aaa1f"), "sekiro-shadows-die-twice");
+    assert_eq!(metacritic_slug("https://www.metacritic.com/game/hades/"), "hades");
+    assert_eq!(metacritic_slug("https://exemplo.com/game/pc/x"), "");
+    assert_eq!(metacritic_slug("https://www.metacritic.com/game/pc/a b/../c"), "c");
+    assert_eq!(metacritic_slug(""), "");
+
+    let jogo = br#"{"data":{"item":{"mustPlay":true,"criticScoreSummary":{"score":90,"reviewCount":89,"sentiment":"Universal acclaim"},
+        "platforms":[{"name":"PlayStation 4","criticScoreSummary":{"score":90,"reviewCount":89,"sentiment":"Universal acclaim"}},
+                     {"name":"PC","criticScoreSummary":{"score":88,"reviewCount":27,"sentiment":"Generally favorable"}}]}}}"#;
+    let usuarios = br#"{"data":{"item":{"score":8.6,"reviewCount":7764,"sentiment":"Generally favorable"}}}"#;
+    let mut info = GameInfo { metacritic: 87, ..Default::default() };
+    aplicar_metacritic(&mut info, Some(jogo), Some(usuarios), None);
+    // A nota é a da versão de PC, e não a da plataforma principal.
+    assert_eq!((info.metacritic, info.meta_criticas, info.meta_frase.as_str(), info.meta_must), (88, 27, "Geralmente favoráveis", true));
+    assert_eq!((info.meta_usuarios, info.meta_avaliacoes), (86, 7764));
+    // Sem resposta, a nota da loja fica como estava.
+    let mut info = GameInfo { metacritic: 87, ..Default::default() };
+    aplicar_metacritic(&mut info, Some(br#"{"errors":[{"code":404}]}"#), None, None);
+    assert_eq!((info.metacritic, info.meta_criticas, info.meta_usuarios), (87, 0, 0));
+
+    // Sem o link da loja o endereço sai do título, e a resposta só vale para o mesmo jogo.
+    assert_eq!(slug_do_titulo("Lies of P"), "lies-of-p");
+    assert_eq!(slug_do_titulo("Baldur's Gate 3"), "baldurs-gate-3");
+    assert_eq!(slug_do_titulo("Sekiro™: Shadows Die Twice"), "sekiro-shadows-die-twice");
+    assert_eq!(slug_do_titulo("  DRAGON BALL: Sparking! ZERO "), "dragon-ball-sparking-zero");
+    let lop = br#"{"data":{"item":{"title":"Lies of P","mustPlay":false,"criticScoreSummary":{"score":80,"reviewCount":60,"sentiment":"Generally favorable"},
+        "platforms":[{"name":"PC","criticScoreSummary":{"score":83,"reviewCount":40,"sentiment":"Generally favorable"}}]}}}"#;
+    let mut info = GameInfo::default();
+    aplicar_metacritic(&mut info, Some(lop), Some(usuarios), Some("Lies of P"));
+    assert_eq!((info.metacritic, info.meta_criticas, info.meta_usuarios), (83, 40, 86));
+    let mut info = GameInfo::default();
+    aplicar_metacritic(&mut info, Some(lop), Some(usuarios), Some("Lies of P: Overture"));
+    assert_eq!((info.metacritic, info.meta_usuarios), (0, 0), "nome diferente nao empresta a nota");
 }
 
 #[cfg(test)]

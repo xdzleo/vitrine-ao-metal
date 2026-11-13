@@ -176,7 +176,11 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     let clock_w = body.measure(&ui.console_clock);
     let tag = ui.gamertag.as_deref().unwrap_or("Convidado");
     let tag_w = small_b.measure(tag).min(s(220.));
-    let pill_w = s(8.) + s(48.) + s(14.) + tag_w + s(22.) + s(1.) + s(20.) + clock_w + s(26.);
+    // A bateria do controle vai embaixo do nome: a pílula não cresce e não empurra
+    // Configurações e Energia para cima das abas.
+    let bat_w = bateria_w(small, ui, scale, 0.8);
+    let col_w = tag_w.max(bat_w);
+    let pill_w = s(8.) + s(48.) + s(14.) + col_w + s(22.) + s(1.) + s(20.) + clock_w + s(26.);
     let pill_x = x0 + s(1760.) - pill_w;
     list.glass(pill_x, top, pill_w, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
 
@@ -263,8 +267,13 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         glass::orb(list, pill_x + s(8.), top + s(8.), s(48.), accent, scale);
     }
     let tag_x = pill_x + s(70.);
-    text(list, small_b, tag_x, top + (bar_h - small_b.line_height) * 0.5, tag, tag_w, pill_text);
-    let div_x = tag_x + tag_w + s(22.);
+    if ui.controle_bateria.is_some() {
+        text(list, small_b, tag_x, top + s(8.), tag, tag_w, pill_text);
+        bateria(list, t, small, ui, tag_x, top + s(32.), s(24.), scale, 0.8, pill_text);
+    } else {
+        text(list, small_b, tag_x, top + (bar_h - small_b.line_height) * 0.5, tag, tag_w, pill_text);
+    }
+    let div_x = tag_x + col_w + s(22.);
     list.rect(div_x, top + s(18.), s(1.), bar_h - s(36.), alpha(mix_color(white, ink, e7), 0.18), 0.);
     list.text_centered_y(body, div_x + s(20.), top, bar_h, &ui.console_clock, pill_text);
     let p = m.console_in.ease(0., motion::SECTION_IN);
@@ -492,6 +501,7 @@ fn page_tint(page: Page) -> Color {
         Page::Home => 4,
         Page::Quick => 0,
         Page::Performance => 1,
+        Page::Fans => 2,
         Page::Power | Page::Confirm(_) => 8,
     })
 }
@@ -545,7 +555,8 @@ pub fn draw(
         s(3.),
     );
     // Perfil e relógio numa cápsula de vidro, como nas configurações.
-    let pill_w = s(430.);
+    let bat_w = if ui.controle_bateria.is_some() { bateria_w(body, ui, scale, 1.) + s(18.) } else { 0. };
+    let pill_w = s(430.) + bat_w;
     let pill_x = w - x - pill_w;
     glass::panel(list, pill_x, s(38.), pill_w, s(70.), s(35.), scale);
     if ui.avatar >= 0 {
@@ -563,7 +574,8 @@ pub fn draw(
         glass::SOFT,
     );
     list.rect(pill_x + s(318.), s(56.), s(1.), s(34.), alpha(glass::WHITE, 0.16), 0.);
-    list.text_centered_y(body, pill_x + s(336.), s(38.), s(70.), &ui.console_clock, glass::TEXT);
+    bateria(list, t, body, ui, pill_x + s(336.), s(38.), s(70.), scale, 1., glass::TEXT);
+    list.text_centered_y(body, pill_x + s(336.) + bat_w, s(38.), s(70.), &ui.console_clock, glass::TEXT);
 
     match ui.console.page {
         // A Home tem tela própria: ver home.
@@ -615,6 +627,7 @@ pub fn draw(
                 QuickItem::Volume => "Volume",
                 QuickItem::Mute => if ui.audio.muted { "Reativar áudio" } else { "Silenciar áudio" },
                 QuickItem::EasyFps => "EasyFPS",
+                QuickItem::Fans => "Ventoinhas · bomba e fans",
                 QuickItem::Social => "Social · amigos, Discord e WhatsApp",
                 QuickItem::Settings => "Configurações",
                 QuickItem::CloseGame => "Fechar jogo",
@@ -655,6 +668,7 @@ pub fn draw(
                         QuickItem::Screenshot => icon::CAMERA,
                         QuickItem::Record => if ui.capture.recording { icon::STOP } else { icon::VIDEO },
                         QuickItem::EasyFps => icon::SPEED,
+                        QuickItem::Fans => icon::COOL,
                         QuickItem::Social => icon::ACCOUNT,
                     };
                     let ink = if enabled { mix_color(glass::SOFT, glass::TEXT, e) } else { glass::FAINT };
@@ -750,6 +764,66 @@ pub fn draw(
                 list.shift_fade(at, 0., lift(p), p);
             }
             text(list,small,x,s(935.),"A liga e desliga. Ligado, o FPS e as temperaturas ficam no canto do jogo quando você volta para ele.",s(1700.),glass::FAINT);
+        }
+        Page::Fans=>{
+            /* AS VENTOINHAS: duas linhas, a bomba e os fans. Os lados mudam de 5 em 5 e o
+             * A alterna entre o automático da BIOS e um % fixo. Embaixo, cada canal do
+             * chip com a RPM e o % de agora (o que o ajudante leu). */
+            let fv = &ui.fans_view;
+            let at = list.mark();
+            list.tracked_text(small,x,s(195.),"VENTOINHAS",bright,s(2.));
+            let heading = if fv.chip.is_empty() { "Bomba e fans" } else { fv.chip.as_str() };
+            text(list,title,x,s(270.),heading,s(1720.),glass::TEXT);
+            let p = enter(0);
+            list.shift_fade(at, 0., lift(p), p);
+            let sel_at = m.list.get(ui.console.selected as f32);
+            let press = motion::bump(m.press.linear(0., motion::PRESS));
+            let (ty, th, pitch) = (s(390.), s(104.), s(120.));
+            let rows: [(char, &str, u32); 2] = [
+                (icon::DROP, "Bomba · Water Pump e AIO Pump", ui.fans_choice.pump),
+                (icon::COOL, "Todas as fans", ui.fans_choice.fans),
+            ];
+            let at = list.mark();
+            for i in 0..2 { glass::panel(list,x,ty+i as f32*pitch,s(1760.),th,th*0.5,scale); }
+            let inset = s(5.) * press;
+            glass::lens(list,x+inset,ty+sel_at*pitch+inset,s(1760.)-inset*2.,th-inset*2.,th*0.5,1.,color,scale);
+            for (i,(glyph,label,value)) in rows.iter().enumerate() {
+                let y = ty + i as f32 * pitch;
+                list.alvo_clique(x,y,s(1760.),th,ui.console.selected==i,|ui,i| ui.console.selected=i,i);
+                let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
+                let ink = mix_color(glass::SOFT, glass::TEXT, e);
+                symbol(list,icons,*glyph,x+th*0.40,y+(th-s(30.))*0.5,s(30.),ink);
+                text(list,body,x+th*0.40+s(52.),y+(th-body.line_height)*0.5,label,s(700.),ink);
+                // A trilha: cheia até o %; no automático, apagada.
+                let (track_x, track_w) = (x+s(860.), s(560.));
+                list.glass(track_x,y+(th-s(16.))*0.5,track_w,s(16.),alpha(glass::WHITE,0.08),alpha(glass::WHITE,0.25),s(1.),s(8.));
+                if *value > 0 {
+                    let fill = track_w * (*value).min(100) as f32 / 100.;
+                    list.glass(track_x,y+(th-s(16.))*0.5,fill.max(s(16.)),s(16.),alpha(color,0.9),alpha(glass::WHITE,0.55),s(1.),s(8.));
+                }
+                let v = crate::fans::label(*value);
+                text(list,body,x+s(1450.),y+(th-body.line_height)*0.5,&v,s(290.),if *value > 0 { glass::TEXT } else { glass::SOFT });
+            }
+            let p = enter(1);
+            list.shift_fade(at, 0., lift(p), p);
+            // Os canais do chip, em duas colunas.
+            let at = list.mark();
+            let (cy0, ch, cpitch, cw) = (s(650.), s(58.), s(66.), s(860.));
+            for (k,(name,rpm,pct,pump,ours)) in fv.channels.iter().enumerate() {
+                let (col, row) = (k % 2, k / 2);
+                let (cx, cy) = (x + col as f32 * (cw + s(40.)), cy0 + row as f32 * cpitch);
+                glass::panel(list,cx,cy,cw,ch,ch*0.5,scale);
+                symbol(list,icons,if *pump { icon::DROP } else { icon::COOL },cx+s(24.),cy+(ch-s(22.))*0.5,s(22.),if *ours { color } else { glass::FAINT });
+                text(list,small,cx+s(62.),cy+(ch-small.line_height)*0.5,name,s(380.),glass::TEXT);
+                text(list,small,cx+s(470.),cy+(ch-small.line_height)*0.5,rpm,s(200.),glass::SOFT);
+                text(list,small,cx+s(700.),cy+(ch-small.line_height)*0.5,pct,s(140.),if *ours { color } else { glass::SOFT });
+            }
+            let p = enter(2);
+            list.shift_fade(at, 0., lift(p), p);
+            let (note, ink) = if fv.note.is_empty() {
+                ("Lados: 5% a mais ou a menos · A: automático da BIOS ou fixo · ao fechar o Tungsten, tudo volta ao automático.", glass::FAINT)
+            } else { (fv.note.as_str(), t.yellow) };
+            text(list,small,x,s(935.),note,s(1700.),ink);
         }
         Page::Power | Page::Confirm(_) => {
             let at = list.mark();
@@ -874,4 +948,39 @@ mod tests {
         refresh_home(&mut ui, &lib, &lib.sorted_by_title());
         assert_eq!(ui.home_running, i as u32);
     }
+}
+
+/// Largura da bateria do controle (pilha e "82%"); 0 sem controle GameSir ligado.
+/// `k` é o tamanho da pilha.
+fn bateria_w(f: &Font, ui: &UiState, scale: f32, k: f32) -> f32 {
+    if ui.controle_bateria.is_none() {
+        return 0.;
+    }
+    ((26. + 3.) * k + 8.) * scale + f.measure(&ui.controle_bateria_txt)
+}
+
+/// A pilha desenhada (contorno, polo e carga) e o "82%" ao lado. Verde carregando,
+/// vermelha com 20% ou menos.
+#[allow(clippy::too_many_arguments)]
+fn bateria(list: &mut QuadList, t: &Theme, f: &Font, ui: &UiState, x: f32, top: f32, h: f32, scale: f32, k: f32, ink: Color) {
+    let Some(b) = ui.controle_bateria else { return };
+    let s = |v: f32| v * scale;
+    let (bw, bh) = (s(26. * k), s(13. * k));
+    let y = (top + (h - bh) * 0.5).round();
+    let x = x.round();
+    let l = s(1.6).max(1.);
+    let rim = alpha(ink, 0.85);
+    list.rect(x, y, bw, l, rim, 0.);
+    list.rect(x, y + bh - l, bw, l, rim, 0.);
+    list.rect(x, y, l, bh, rim, 0.);
+    list.rect(x + bw - l, y, l, bh, rim, 0.);
+    list.rect(x + bw, y + bh * 0.3, s(3. * k), bh * 0.4, rim, s(1.));
+    let fill = if b.carregando { t.green } else if b.porcento <= 20 { t.red } else { ink };
+    let inner = bw - l * 2. - s(2.);
+    let cheio = (inner * b.porcento.min(100) as f32 / 100.).max(if b.porcento > 0 { s(2.) } else { 0. });
+    if cheio > 0. {
+        list.rect(x + l + s(1.), y + l + s(1.), cheio, bh - l * 2. - s(2.), fill, s(1.));
+    }
+    let cor = if b.carregando { t.green } else if b.porcento <= 20 { t.red } else { ink };
+    list.text_centered_y(f, x + bw + s(3. * k) + s(8.), top, h, &ui.controle_bateria_txt, cor);
 }

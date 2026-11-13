@@ -26,9 +26,45 @@ pub const INSTANCE_MUTEX: &str = "Local\\VitrineEasyFPS.Instancia";
 /// A tarefa agendada que roda o ajudante elevado sem pedir UAC de novo.
 pub const TASK_NAME: &str = "Vitrine\\EasyFPS";
 /// Muda quando o formato abaixo muda: a Vitrine ignora um ajudante de outra versão.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"EFPS");
 pub const MAX_PROCS: usize = 32;
+/// Os canais de ventoinha do chip da placa (o NCT6701D tem 7).
+pub const MAX_FANS: usize = 8;
+
+/* AS VENTOINHAS: o pedido da Vitrine. Este é o único canal que vai da Vitrine para o
+ * ajudante, e por isso o ajudante não confia nele: os mínimos (bomba e fans) e a
+ * proteção de temperatura são aplicados do lado dele, não daqui. A Vitrine cria a
+ * memória; o ajudante só lê. */
+pub const FANS_MAPPING: &str = "Local\\VitrineEasyFPS.Ventoinhas";
+pub const FANS_MAGIC: u32 = u32::from_le_bytes(*b"FANS");
+/// A bomba nunca fica abaixo disto (sem fluxo, a água do water cooler ferve no bloco).
+pub const PUMP_MIN: u32 = 30;
+/// Os fans nunca ficam abaixo disto.
+pub const FANS_MIN: u32 = 20;
+/// Acima disto (Tctl do Ryzen), tudo vai a 100% até a CPU voltar a `SAFE_BACK_C`.
+pub const SAFE_HOT_C: f32 = 90.0;
+pub const SAFE_BACK_C: f32 = 80.0;
+
+/// O que a Vitrine pede. `pump` e `fans`: 0 = automático da BIOS, 1..=100 = % fixo.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FanCommand {
+    pub magic: u32,
+    pub version: u32,
+    pub seq: u32,
+    pub pump: u32,
+    pub fans: u32,
+    pub _pad: [u32; 3],
+}
+
+pub const FANS_SIZE: usize = std::mem::size_of::<FanCommand>();
+
+/// O pedido como o ajudante deve aplicar: os mínimos garantidos aqui também.
+pub fn clamp_command(c: FanCommand) -> FanCommand {
+    let lim = |v: u32, min: u32| if v == 0 { 0 } else { v.clamp(min, 100) };
+    FanCommand { pump: lim(c.pump, PUMP_MIN), fans: lim(c.fans, FANS_MIN), ..c }
+}
 
 /// Sem leitura: o sensor não existe ou falhou.
 pub const NONE: f32 = f32::NAN;
@@ -66,7 +102,24 @@ pub struct Snapshot {
     pub proc_count: u32,
     pub _pad: u32,
     pub procs: [ProcFps; MAX_PROCS],
+    /// As ventoinhas: o estado do chip (`FANS_*`), quantos canais, as RPM e o PWM de
+    /// cada um (0..100 %), e quais estão em modo manual pela Vitrine (bit por canal).
+    pub fan_state: u32,
+    pub fan_count: u32,
+    pub fan_rpm: [f32; MAX_FANS],
+    pub fan_pwm: [f32; MAX_FANS],
+    pub fan_manual: u32,
+    /// O chip (0xD806 = NCT6701D).
+    pub fan_chip: u32,
 }
+
+/// `fan_state`: ainda não tentou, funcionando, sem chip conhecido, PawnIO/módulo recusou,
+/// e a proteção de temperatura ativa (tudo a 100%).
+pub const FANS_UNKNOWN: u32 = 0;
+pub const FANS_OK: u32 = 1;
+pub const FANS_NO_CHIP: u32 = 2;
+pub const FANS_NO_DRIVER: u32 = 3;
+pub const FANS_SAFETY: u32 = 4;
 
 impl Default for Snapshot {
     fn default() -> Self {
@@ -75,6 +128,7 @@ impl Default for Snapshot {
             cpu_temp: NONE, cpu_usage: NONE, gpu_temp: NONE, gpu_usage: NONE,
             gpu_mem_used_mb: NONE, gpu_mem_total_mb: NONE, gpu_power_w: NONE, gpu_clock_mhz: NONE,
             proc_count: 0, _pad: 0, procs: [ProcFps::default(); MAX_PROCS],
+            fan_state: FANS_UNKNOWN, fan_count: 0, fan_rpm: [NONE; MAX_FANS], fan_pwm: [NONE; MAX_FANS], fan_manual: 0, fan_chip: 0,
         }
     }
 }
@@ -83,6 +137,7 @@ impl Default for Snapshot {
 pub const FLAG_ETW: u32 = 1;
 pub const FLAG_CPU_TEMP: u32 = 2;
 pub const FLAG_GPU: u32 = 4;
+pub const FLAG_FANS: u32 = 8;
 
 pub const SIZE: usize = std::mem::size_of::<Snapshot>();
 
@@ -174,6 +229,16 @@ mod tests {
         data.version = VERSION + 1;
         unsafe { publish(&mut slot, &data) };
         assert!(unsafe { read(&slot) }.is_none());
+    }
+
+    #[test]
+    fn minimos_das_ventoinhas() {
+        let c = |pump, fans| clamp_command(FanCommand { pump, fans, ..Default::default() });
+        assert_eq!((c(0, 0).pump, c(0, 0).fans), (0, 0), "0 é o automático da BIOS");
+        assert_eq!(c(5, 5).pump, PUMP_MIN);
+        assert_eq!(c(5, 5).fans, FANS_MIN);
+        assert_eq!(c(250, 250).pump, 100);
+        assert_eq!(c(70, 55).fans, 55);
     }
 
     #[test]

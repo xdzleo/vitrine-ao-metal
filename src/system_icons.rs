@@ -36,8 +36,18 @@ pub const SPEED: char = '\u{ec4a}';
 pub const SEARCH: char = '\u{e721}';
 pub const HEART: char = '\u{eb51}';
 pub const HEART_FILL: char = '\u{eb52}';
+pub const STAR: char = '\u{e735}';
+pub const CALENDAR: char = '\u{e787}';
+pub const CLOCK: char = '\u{e823}';
+pub const PEOPLE: char = '\u{e716}';
+pub const TAG: char = '\u{e8ec}';
+/// Frio (Segoe "Frigid"): as ventoinhas.
+pub const COOL: char = '\u{e9ca}';
+/// Gota: a bomba do water cooler.
+pub const DROP: char = '\u{eb42}';
 pub const GLYPHS: &[char] = &[
+    COOL, DROP,
     LINK, CLOUD, DOWNLOAD, VOLUME, GAME, APPS, ACCOUNT, SETTINGS, LIBRARY, ADD, REFRESH, PHONE,
     KEY, FOLDER, MONITOR, POWER, CHEVRON, CHECK, BACK, PLAY, RESTORE, WIFI, SHOP, HOME, MUTE,
-    CLOSE, CAMERA, VIDEO, STOP, SPEED, SEARCH, HEART, HEART_FILL,
+    CLOSE, CAMERA, VIDEO, STOP, SPEED, SEARCH, HEART, HEART_FILL, STAR, CALENDAR, CLOCK, PEOPLE, TAG,
 ];

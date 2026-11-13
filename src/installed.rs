@@ -257,6 +257,11 @@ const NOT_GAMES: &[u32] = &[
     858280, 930400, 961940, 1054830, 1113280, 1245040, 1420170, 1580130, 1887720,
 ];
 
+/// Redistribuível, runtime ou Proton: a Steam instala e atualiza, mas não é jogo.
+pub fn steam_ferramenta(app_id: u32) -> bool {
+    NOT_GAMES.contains(&app_id)
+}
+
 /// Lê um `appmanifest_*.acf`.
 fn steam_game(path: &Path) -> Option<Game> {
     let text = std::fs::read_to_string(path).ok()?;

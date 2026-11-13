@@ -77,7 +77,7 @@ impl Default for Settings {
     }
 }
 
-fn path() -> PathBuf {
+pub fn path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)

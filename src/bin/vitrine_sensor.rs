@@ -23,6 +23,8 @@
 
 #[path = "../easyfps_shared.rs"]
 mod shared;
+#[path = "../fan_nct.rs"]
+mod fan_nct;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -43,6 +45,9 @@ use windows::Win32::System::Threading::*;
 
 const PAWNIO_SETUP: &[u8] = include_bytes!("../../assets/easyfps/PawnIO_setup.exe");
 const AMD_FAMILY_17: &[u8] = include_bytes!("../../assets/easyfps/AMDFamily17.bin");
+/// O módulo do PawnIO que dá acesso ao Super I/O da placa (as ventoinhas). Assinado,
+/// embutido sem modificação (PawnIO.Modules 0.2.11, LGPL-2.1).
+const LPC_IO: &[u8] = include_bytes!("../../assets/easyfps/LpcIO.bin");
 const SESSION: &str = "VitrineEasyFPS";
 /// `FlushTimer` em milissegundos (não está no crate `windows`).
 const EVENT_TRACE_USE_MS_FLUSH_TIMER: u32 = 0x0000_0010;
@@ -61,6 +66,9 @@ fn main() {
         },
         Some("--desinstalar") => { uninstall(); 0 }
         Some("--teste") => { test_once(args.get(1).map(PathBuf::from)); 0 }
+        Some("--ventoinhas-teste") => { fans_test(args.get(1).map(PathBuf::from)); 0 }
+        Some("--ventoinhas-escrita") => { fans_write_test(args.get(1).map(PathBuf::from)); 0 }
+        Some("--ventoinhas-grupos") => { fans_group_test(args.get(1).map(PathBuf::from)); 0 }
         _ => { run(); 0 }
     };
     std::process::exit(code);
@@ -495,6 +503,168 @@ impl Drop for Pawn {
     fn drop(&mut self) { unsafe { let _ = (self.close)(self.handle); let _ = CloseHandle(self.pci); } }
 }
 
+/* ------------------------------ ventoinhas ------------------------------ */
+
+/// O módulo `LpcIO` do PawnIO, num identificador próprio (um módulo por identificador).
+struct LpcModule { handle: HANDLE, execute: PawnExecute, close: PawnClose }
+
+impl LpcModule {
+    fn open() -> Result<Self, String> {
+        let dir = pawnio_dir().ok_or("PawnIO não instalado")?;
+        unsafe {
+            let module = LoadLibraryExW(&HSTRING::from(dir.join("PawnIOLib.dll").as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| format!("PawnIOLib: {e}"))?;
+            let get = |name: &str| GetProcAddress(module, windows::core::PCSTR(format!("{name}\0").as_ptr())).ok_or(format!("PawnIOLib sem {name}"));
+            let open: PawnOpen = std::mem::transmute(get("pawnio_open")?);
+            let load: PawnLoad = std::mem::transmute(get("pawnio_load")?);
+            let execute: PawnExecute = std::mem::transmute(get("pawnio_execute")?);
+            let close: PawnClose = std::mem::transmute(get("pawnio_close")?);
+            let mut handle = HANDLE::default();
+            open(&mut handle).ok().map_err(|e| format!("pawnio_open: {e}"))?;
+            if let Err(e) = load(handle, LPC_IO.as_ptr(), LPC_IO.len()).ok() {
+                let _ = close(handle);
+                return Err(format!("módulo LpcIO recusado: {e}"));
+            }
+            Ok(Self { handle, execute, close })
+        }
+    }
+    fn call(&mut self, name: &str, input: &[u64], out: usize) -> Option<[u64; 1]> {
+        let mut output = [0u64; 1];
+        let mut written = 0usize;
+        let name = format!("{name}\0");
+        let result = unsafe { (self.execute)(self.handle, name.as_ptr(), input.as_ptr(), input.len(), output.as_mut_ptr(), out, &mut written) };
+        (result.is_ok() && written == out).then_some(output)
+    }
+}
+
+impl Drop for LpcModule {
+    fn drop(&mut self) { unsafe { let _ = (self.close)(self.handle); } }
+}
+
+impl fan_nct::Lpc for LpcModule {
+    fn select_slot(&mut self, slot: u8) -> bool { self.call("ioctl_select_slot", &[slot as u64], 0).is_some() }
+    fn sio_in(&mut self, reg: u8) -> Option<u8> { self.call("ioctl_superio_inb", &[reg as u64], 1).map(|o| o[0] as u8) }
+    fn sio_out(&mut self, reg: u8, value: u8) -> bool { self.call("ioctl_superio_outb", &[reg as u64, value as u64], 0).is_some() }
+    fn pio_in(&mut self, port: u16) -> Option<u8> { self.call("ioctl_pio_inb", &[port as u64], 1).map(|o| o[0] as u8) }
+    fn pio_out(&mut self, port: u16, value: u8) -> bool { self.call("ioctl_pio_outb", &[port as u64, value as u64], 0).is_some() }
+    fn find_bars(&mut self) -> bool { self.call("ioctl_find_bars", &[], 0).is_some() }
+}
+
+/// As ventoinhas da placa: lê o pedido da Vitrine, aplica com os mínimos e a proteção
+/// de temperatura, e publica RPM e PWM de cada canal. Ao fechar, devolve à BIOS tudo o
+/// que pôs em manual.
+struct Fans {
+    nct: Option<fan_nct::Nct<LpcModule>>,
+    /// O mesmo mutex global do barramento ISA que FanControl, LibreHardwareMonitor e
+    /// HWiNFO usam: ninguém intercala acessos ao chip.
+    isa: HANDLE,
+    state: u32,
+    command: Option<(HANDLE, *const shared::FanCommand)>,
+    applied: Option<(shared::FanCommand, bool)>,
+    applied_at: Instant,
+    safety: bool,
+}
+
+impl Fans {
+    fn open() -> Self {
+        let isa = unsafe { CreateMutexW(None, false, &HSTRING::from("Global\\Access_ISABUS.HTP.Method")) }.unwrap_or_default();
+        let mut me = Self { nct: None, isa, state: shared::FANS_UNKNOWN, command: None, applied: None, applied_at: Instant::now(), safety: false };
+        match LpcModule::open() {
+            Err(e) => { log(&format!("ventoinhas: {e}")); me.state = shared::FANS_NO_DRIVER; }
+            Ok(lpc) => {
+                let opened = me.locked(|| fan_nct::Nct::open(lpc));
+                match opened {
+                    Some(Ok(nct)) => { log(&format!("ventoinhas: {} achado", nct.chip.name())); me.state = shared::FANS_OK; me.nct = Some(nct); }
+                    Some(Err(e)) => { log(&format!("ventoinhas: {e}")); me.state = shared::FANS_NO_CHIP; }
+                    None => { log("ventoinhas: barramento ocupado por outro programa"); me.state = shared::FANS_NO_CHIP; }
+                }
+            }
+        }
+        me
+    }
+
+    fn locked<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        unsafe {
+            let waited = WaitForSingleObject(self.isa, 200);
+            if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED { return None; }
+            let out = f();
+            let _ = ReleaseMutex(self.isa);
+            Some(out)
+        }
+    }
+
+    /// O pedido da Vitrine (sem memória ou sem pedido: tudo no automático).
+    fn read_command(&mut self) -> shared::FanCommand {
+        unsafe {
+            if self.command.is_none() {
+                if let Ok(handle) = OpenFileMappingW(FILE_MAP_READ.0, false, &HSTRING::from(shared::FANS_MAPPING)) {
+                    let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, shared::FANS_SIZE);
+                    if view.Value.is_null() { let _ = CloseHandle(handle); } else { self.command = Some((handle, view.Value as *const shared::FanCommand)); }
+                }
+            }
+            let Some((_, view)) = self.command else { return shared::FanCommand::default() };
+            let c = std::ptr::read_volatile(view);
+            if c.magic != shared::FANS_MAGIC || c.version != shared::VERSION { return shared::FanCommand::default(); }
+            shared::clamp_command(c)
+        }
+    }
+
+    fn tick(&mut self, cpu_temp: f32, out: &mut shared::Snapshot) {
+        out.fan_state = self.state;
+        if self.nct.is_none() { return; }
+        let command = self.read_command();
+        // Proteção: com a CPU quente demais, o que estiver em manual vai a 100%.
+        if cpu_temp.is_finite() {
+            if cpu_temp >= shared::SAFE_HOT_C && !self.safety { self.safety = true; log(&format!("ventoinhas: CPU a {cpu_temp:.0} C, tudo a 100%")); }
+            if cpu_temp <= shared::SAFE_BACK_C && self.safety { self.safety = false; log("ventoinhas: CPU voltou, pedido de volta"); }
+        }
+        let wanted = (command, self.safety);
+        // Reaplica de tempos em tempos: a BIOS ou outro programa pode ter mexido.
+        let due = self.applied != Some(wanted) || self.applied_at.elapsed() > Duration::from_secs(10);
+        let safety = self.safety;
+        let nct = self.nct.as_mut().unwrap();
+        let isa = self.isa;
+        let lock = || unsafe { let w = WaitForSingleObject(isa, 200); w == WAIT_OBJECT_0 || w == WAIT_ABANDONED };
+        if !lock() { return; }
+        if due {
+            for ch in 0..nct.chip.fans {
+                let target = if fan_nct::is_pump(ch) { command.pump } else { command.fans };
+                if target == 0 {
+                    if nct.is_ours(ch) { nct.set_auto(ch); }
+                } else {
+                    nct.set_manual(ch, if safety { 100 } else { target });
+                }
+            }
+            self.applied = Some(wanted);
+            self.applied_at = Instant::now();
+        }
+        out.fan_chip = nct.chip.id as u32;
+        out.fan_count = nct.chip.fans as u32;
+        for ch in 0..nct.chip.fans.min(shared::MAX_FANS) {
+            out.fan_rpm[ch] = nct.fan_rpm(ch).unwrap_or(shared::NONE);
+            out.fan_pwm[ch] = nct.fan_pwm(ch).unwrap_or(shared::NONE);
+            if nct.is_ours(ch) { out.fan_manual |= 1 << ch; }
+        }
+        unsafe { let _ = ReleaseMutex(isa); }
+        out.flags |= shared::FLAG_FANS;
+        if safety { out.fan_state = shared::FANS_SAFETY; }
+    }
+}
+
+impl Drop for Fans {
+    fn drop(&mut self) {
+        if let Some(mut nct) = self.nct.take() {
+            if self.locked(|| nct.restore_all()).is_some() { log("ventoinhas: devolvidas ao automatico da BIOS"); }
+        }
+        unsafe {
+            if let Some((handle, view)) = self.command.take() {
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+                let _ = CloseHandle(handle);
+            }
+            if !self.isa.is_invalid() { let _ = CloseHandle(self.isa); }
+        }
+    }
+}
+
 /* ------------------------------ CPU total ------------------------------ */
 
 #[derive(Default)]
@@ -556,7 +726,7 @@ fn create_mapping() -> Result<Mapping, String> {
     }
 }
 
-struct Sensors { nvml: Option<Nvml>, pawn: Option<Pawn>, cpu: CpuUsage, etw: bool, frequency: i64 }
+struct Sensors { nvml: Option<Nvml>, pawn: Option<Pawn>, cpu: CpuUsage, etw: bool, frequency: i64, fans: Fans }
 
 impl Sensors {
     fn open() -> Self {
@@ -566,7 +736,8 @@ impl Sensors {
         if nvml.is_none() { log("NVML indisponivel (sem placa NVIDIA?)"); }
         let mut frequency = 0i64;
         unsafe { let _ = QueryPerformanceFrequency(&mut frequency); }
-        Self { nvml, pawn, cpu: CpuUsage::default(), etw, frequency: frequency.max(1) }
+        let fans = Fans::open();
+        Self { nvml, pawn, cpu: CpuUsage::default(), etw, frequency: frequency.max(1), fans }
     }
     fn sample(&mut self) -> shared::Snapshot {
         let mut out = shared::Snapshot::default();
@@ -574,6 +745,7 @@ impl Sensors {
         out.cpu_usage = self.cpu.sample();
         if let Some(temp) = self.pawn.as_ref().and_then(Pawn::tctl) { out.cpu_temp = temp; out.flags |= shared::FLAG_CPU_TEMP; }
         if self.nvml.as_ref().is_some_and(|n| n.sample(&mut out)) { out.flags |= shared::FLAG_GPU; }
+        self.fans.tick(out.cpu_temp, &mut out);
         if self.etw {
             out.flags |= shared::FLAG_ETW;
             let mut now = 0i64;
@@ -618,6 +790,107 @@ fn run() {
         let _ = CloseHandle(mapping.handle);
         let _ = CloseHandle(stop);
     }
+}
+
+/// Diagnóstico das ventoinhas, SÓ LEITURA: acha o chip e lê RPM e PWM de cada canal
+/// duas vezes, sem pôr nada em manual. Precisa de administrador (o PawnIO).
+fn fans_test(output: Option<PathBuf>) {
+    let mut text = format!("elevado={}
+", elevated());
+    let mut fans = Fans::open();
+    text.push_str(&format!("estado={}
+", fans.state));
+    for rodada in 0..2 {
+        if let Some(nct) = fans.nct.as_mut() {
+            let isa = fans.isa;
+            let ok = unsafe { let w = WaitForSingleObject(isa, 500); w == WAIT_OBJECT_0 || w == WAIT_ABANDONED };
+            text.push_str(&format!("rodada {rodada} ({}) barramento={ok}
+", nct.chip.name()));
+            if ok {
+                for ch in 0..nct.chip.fans {
+                    let rpm = nct.fan_rpm(ch);
+                    let pwm = nct.fan_pwm(ch);
+                    text.push_str(&format!("  {ch} {:<15} rpm={:?} pwm={:?}
+", fan_nct::CHANNEL_NAMES[ch], rpm.map(|v| v.round()), pwm.map(|v| v.round())));
+                }
+                unsafe { let _ = ReleaseMutex(isa); }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    drop(fans);
+    match output { Some(path) => { let _ = std::fs::write(path, text); } None => println!("{text}") }
+}
+
+/// Teste de ESCRITA, curto: o canal 3 (Extra Flow Fan) a 60% por 5 s, e depois de volta
+/// exatamente ao que estava (modo e valor). A bomba não é tocada.
+fn fans_write_test(output: Option<PathBuf>) {
+    const CH: usize = 3;
+    let mut text = format!("elevado={}
+", elevated());
+    let mut fans = Fans::open();
+    let isa = fans.isa;
+    let lock = || unsafe { let w = WaitForSingleObject(isa, 500); w == WAIT_OBJECT_0 || w == WAIT_ABANDONED };
+    if let Some(nct) = fans.nct.as_mut() {
+        let mut ler = |nct: &mut fan_nct::Nct<LpcModule>, quando: &str, text: &mut String| {
+            if lock() {
+                text.push_str(&format!("{quando}: rpm={:?} pwm={:?}
+", nct.fan_rpm(CH).map(|v| v.round()), nct.fan_pwm(CH).map(|v| v.round())));
+                unsafe { let _ = ReleaseMutex(isa); }
+            }
+        };
+        ler(nct, "antes", &mut text);
+        if lock() { let ok = nct.set_manual(CH, 60); unsafe { let _ = ReleaseMutex(isa); } text.push_str(&format!("set_manual(60)={ok}
+")); }
+        for t in [1, 3, 5] {
+            std::thread::sleep(Duration::from_secs(if t == 1 { 1 } else { 2 }));
+            ler(nct, &format!("{t}s em 60%"), &mut text);
+        }
+        if lock() { let ok = nct.restore_exact(CH); unsafe { let _ = ReleaseMutex(isa); } text.push_str(&format!("devolvido={ok}
+")); }
+        std::thread::sleep(Duration::from_secs(3));
+        ler(nct, "3s depois de devolver", &mut text);
+    } else {
+        text.push_str(&format!("sem chip (estado {})
+", fans.state));
+    }
+    drop(fans);
+    match output { Some(path) => { let _ = std::fs::write(path, text); } None => println!("{text}") }
+}
+
+/// Teste dos dois grupos: todas as fans a 50% por 6 s, depois a bomba a 60% por 6 s,
+/// e tudo de volta exatamente ao que estava.
+fn fans_group_test(output: Option<PathBuf>) {
+    let mut text = format!("elevado={}
+", elevated());
+    let mut fans = Fans::open();
+    let isa = fans.isa;
+    let lock = || unsafe { let w = WaitForSingleObject(isa, 500); w == WAIT_OBJECT_0 || w == WAIT_ABANDONED };
+    let unlock = || unsafe { let _ = ReleaseMutex(isa); };
+    if let Some(nct) = fans.nct.as_mut() {
+        let n = nct.chip.fans;
+        let ler = |nct: &mut fan_nct::Nct<LpcModule>, quando: &str, text: &mut String| {
+            if !lock() { return; }
+            let linha: Vec<String> = (0..n).map(|ch| format!("{}={:.0}rpm/{:.0}%", fan_nct::CHANNEL_NAMES[ch], nct.fan_rpm(ch).unwrap_or(-1.0), nct.fan_pwm(ch).unwrap_or(-1.0))).collect();
+            unlock();
+            text.push_str(&format!("{quando}: {}
+", linha.join("  ")));
+        };
+        ler(nct, "antes", &mut text);
+        for (grupo, pct, bomba) in [("fans", 50u32, false), ("bomba", 60, true)] {
+            if lock() { for ch in 0..n { if fan_nct::is_pump(ch) == bomba { nct.set_manual(ch, pct); } } unlock(); }
+            std::thread::sleep(Duration::from_secs(6));
+            ler(nct, &format!("{grupo} a {pct}% (6s)"), &mut text);
+            if lock() { for ch in 0..n { nct.restore_exact(ch); } unlock(); }
+            std::thread::sleep(Duration::from_secs(4));
+            ler(nct, &format!("{grupo} devolvido (4s)"), &mut text);
+        }
+    } else {
+        text.push_str(&format!("sem chip (estado {})
+", fans.state));
+    }
+    drop(fans);
+    match output { Some(path) => { let _ = std::fs::write(path, text); } None => println!("{text}") }
 }
 
 /// Diagnóstico sem elevação: abre o que der, mede duas vezes e grava em texto.

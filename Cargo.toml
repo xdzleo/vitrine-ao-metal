@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.18.0"
+version = "1.19.0"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -26,6 +26,7 @@ lowlat-host = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414
 lowlat-client = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414a0cbb1c696a07479ef6421ffb7f" }
 lowlat-kessel = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414a0cbb1c696a07479ef6421ffb7f" }
 lowlat-audio = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414a0cbb1c696a07479ef6421ffb7f" }
+roxmltree = "0.21"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 # A camada Xbox inteira: login por varredura de memoria, perfil, lista de
 # titulos, conquistas e tempo jogado. Biblioteca, nao servico: sem HTTP no meio.

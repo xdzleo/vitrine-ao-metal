@@ -132,7 +132,7 @@ pub fn run() -> ! {
 
 /// A página de login no Chrome (ou outro Chromium) instalado, pelo protocolo DevTools.
 /// Enxuto do `cdphost.rs` do xau-web: janela de verdade (modo aplicativo), sem screencast.
-mod cdp {
+pub mod cdp {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 

@@ -6,6 +6,8 @@ pub enum Page {
     Quick,
     Power,
     Performance,
+    /// As ventoinhas: a bomba e os fans (linha 0 e 1).
+    Fans,
     Confirm(PowerAction),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +49,10 @@ pub enum Action {
     Previous,
     /// Liga ou desliga o EasyFPS (página de desempenho).
     EasyFps,
+    /// Ventoinhas: muda o % de uma linha (0 = bomba, 1 = fans) pelos lados.
+    FanAdjust { row: u8, delta: i8 },
+    /// Ventoinhas: o A de uma linha, entre o automático da BIOS e um % fixo.
+    FanToggle(u8),
 }
 /// As opções do menu rápido, na ordem da tela. EasyFPS e Social sobem para
 /// logo depois do som: com sete linhas à vista, no fim da lista eles ficavam
@@ -58,6 +64,7 @@ pub enum QuickItem {
     Volume,
     Mute,
     EasyFps,
+    Fans,
     Social,
     Settings,
     CloseGame,
@@ -65,12 +72,13 @@ pub enum QuickItem {
     Screenshot,
     Record,
 }
-pub const QUICK_ITEMS: [QuickItem; 11] = [
+pub const QUICK_ITEMS: [QuickItem; 12] = [
     QuickItem::Resume,
     QuickItem::Home,
     QuickItem::Volume,
     QuickItem::Mute,
     QuickItem::EasyFps,
+    QuickItem::Fans,
     QuickItem::Social,
     QuickItem::Settings,
     QuickItem::CloseGame,
@@ -82,6 +90,9 @@ pub const QUICK_ITEMS: [QuickItem; 11] = [
 pub fn quick_index(item: QuickItem) -> usize {
     QUICK_ITEMS.iter().position(|i| *i == item).unwrap_or(0)
 }
+/// O passo das ventoinhas nos lados do direcional, em % (o `vitrine_shell` também usa
+/// este arquivo, sem o módulo das ventoinhas).
+pub const FAN_STEP: i32 = 5;
 #[derive(Default, Clone, Copy)]
 pub struct Input {
     pub up: u32,
@@ -123,6 +134,10 @@ impl State {
                 Page::Home => return None,
                 Page::Quick => return if playing { Resume } else { Previous },
                 Page::Power | Page::Performance => self.open(Page::Quick),
+                Page::Fans => {
+                    self.open(Page::Quick);
+                    self.selected = quick_index(QuickItem::Fans);
+                }
                 Page::Confirm(action) => self.open(if action == PowerAction::CloseGame {
                     Page::Quick
                 } else {
@@ -197,6 +212,7 @@ impl State {
                         QuickItem::Screenshot if playing => return Screenshot,
                         QuickItem::Record if playing => return Record,
                         QuickItem::EasyFps => self.open(Page::Performance),
+                        QuickItem::Fans => self.open(Page::Fans),
                         QuickItem::Social => return Friends,
                         _ => {}
                     }
@@ -205,6 +221,15 @@ impl State {
             Page::Performance => {
                 if input.accept { return EasyFps; }
             },
+            Page::Fans => {
+                self.selected = (self.selected.saturating_add(input.down as usize)).min(1).saturating_sub(input.up as usize);
+                let row = self.selected as u8;
+                let delta = (input.right.min(20) as i32 - input.left.min(20) as i32) * FAN_STEP;
+                if delta != 0 {
+                    return FanAdjust { row, delta: delta.clamp(-100, 100) as i8 };
+                }
+                if input.accept { return FanToggle(row); }
+            }
             Page::Power => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
                     .min(2)

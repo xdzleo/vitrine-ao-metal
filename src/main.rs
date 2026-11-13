@@ -22,10 +22,13 @@
 
 mod shell_link;
 mod wake;
+mod fan_nct;
+mod fans;
 mod midia_som;
 mod console_model;
 mod console_layout;
 mod system_audio;
+mod bateria_controle;
 mod audio_outputs;
 mod console_power;
 mod bridge_model;
@@ -85,6 +88,10 @@ mod perfil_screen;
 mod prioridade;
 mod recomp;
 mod recomp_screen;
+mod nexus;
+mod fomod;
+mod nexus_fotos;
+mod mods_screen;
 mod toast_estilos;
 mod abertura;
 mod discord;
@@ -127,6 +134,7 @@ mod xbox_conta;
 mod xbox_loja;
 mod saves;
 mod renodx;
+mod ficha_local;
 mod xbox_social;
 mod steam_loja;
 mod social_screen;
@@ -842,7 +850,7 @@ fn tecla_cedo_demais(l: LPARAM) -> bool {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         game_capture::WM_UPDATE | system_panel::WM_UPDATE => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
-        system_audio::WM_AUDIO => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
+        system_audio::WM_AUDIO | bateria_controle::WM_BATERIA => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
         value if value==WM_APP+31&&SESSION_TEST.with(std::cell::Cell::get)=>{
             if w.0<100{PENDING.with(|p|p.borrow_mut().console_capture=Some(w.0 as u32));}LRESULT(0)
         }
@@ -1171,12 +1179,15 @@ fn xbox_loja_linhas(
 /// O id tem o bit 62 ligado (as da loja Xbox usam o 63, a fila de torrents nenhum).
 fn steam_loja_linhas(
     downloads: &std::collections::HashMap<u32, steam_loja::Andamento>,
-    titulo: impl Fn(u32) -> Option<String>,
+    // O título e o alvo do jogo na biblioteca. O alvo é o que liga a linha à ficha e à
+    // capa: `steam-loja:` no jogo ainda não instalado, `steam://` na atualização.
+    jogo: impl Fn(u32) -> Option<(String, String)>,
 ) -> Vec<layout::DownloadRow> {
     let mut ids: Vec<u32> = downloads.keys().copied().collect();
     ids.sort_unstable();
     ids.into_iter().map(|appid| {
         let a = &downloads[&appid];
+        let (titulo, alvo) = jogo(appid).unzip();
         let (rotulo, cor, motivo) = match &a.fim {
             None if a.pausado => ("PAUSADA", 3, "pausado na Steam".to_string()),
             None => ("BAIXANDO", 0, String::new()),
@@ -1186,9 +1197,10 @@ fn steam_loja_linhas(
         let andando = a.fim.is_none() && !a.pausado;
         layout::DownloadRow {
             id: (1u64 << 62) | appid as u64,
-            titulo: titulo(appid).unwrap_or_else(|| format!("Steam {appid}")),
+            // Fora da biblioteca (baixado pela Steam, de outra conta): o nome do manifesto.
+            titulo: titulo.or_else(|| Some(a.nome.clone()).filter(|n| !n.is_empty())).unwrap_or_else(|| format!("Steam {appid}")),
             rotulo: rotulo.into(),
-            tamanho: "Steam · instala pelo cliente Steam".into(),
+            tamanho: if a.atualizacao { "Steam · atualização pelo cliente Steam" } else { "Steam · instala pelo cliente Steam" }.into(),
             percentual: format!("{:.0}%", a.pct),
             velocidade: if andando && a.bytes_por_segundo > 0 { format!("{:.1} MB/s", a.bytes_por_segundo as f64 / 1_048_576.0) } else { String::new() },
             falta: if andando { a.etapa.clone() } else { String::new() },
@@ -1197,15 +1209,48 @@ fn steam_loja_linhas(
             fracao: (a.pct / 100.0).clamp(0.0, 1.0),
             cor,
             arquivos: (0, 0),
-            alvo: format!("{}{appid}", steam_loja::PREFIXO),
+            alvo: alvo.unwrap_or_else(|| format!("{}{appid}", steam_loja::PREFIXO)),
         }
     }).collect()
 }
 
+/// A linha da tela de Downloads do mod do Nexus sendo instalado (ou do último que acabou,
+/// até a pessoa tirar). O id tem o bit 61 ligado (Steam usa o 62, a loja Xbox o 63).
+/// `tirada`: a instalação (`n`) cuja linha a pessoa tirou da tela.
+fn nexus_linhas(r: &nexus::Retrato, tirada: u64) -> Vec<layout::DownloadRow> {
+    let Some(a) = r.andamento.as_ref().or(r.ultimo.as_ref()).filter(|a| a.n != tirada) else { return Vec::new() };
+    let (rotulo, cor, motivo, fracao) = match &a.fim {
+        None if a.fracao < 0.0 || !a.etapa.contains("Baixando") => ("INSTALANDO", 0, String::new(), a.fracao.max(0.0)),
+        None => ("BAIXANDO", 0, String::new(), a.fracao),
+        Some((true, frase)) => ("PRONTA", 1, frase.clone(), 1.0),
+        Some((false, motivo)) => ("FALHOU", 2, motivo.clone(), a.fracao.max(0.0)),
+    };
+    vec![layout::DownloadRow {
+        id: (1u64 << 61) | a.id as u64,
+        titulo: a.nome.clone(),
+        rotulo: rotulo.into(),
+        tamanho: if a.jogo.is_empty() { "Mod do Nexus".into() } else { format!("Mod do Nexus · {}", a.jogo) },
+        percentual: if a.fim.is_none() && a.fracao >= 0.0 { format!("{:.0}%", a.fracao * 100.0) } else if matches!(a.fim, Some((true, _))) { "100%".into() } else { String::new() },
+        velocidade: if a.fim.is_none() && a.bytes_por_segundo > 0 { format!("{:.1} MB/s", a.bytes_por_segundo as f64 / 1_048_576.0) } else { String::new() },
+        // Baixando, só o tamanho ("1,2 MB de 2,9 MB"): o rótulo e a barra já dizem o resto.
+        falta: match &a.fim {
+            None if rotulo == "BAIXANDO" => a.etapa.rsplit(" · ").next().unwrap_or("").to_string(),
+            None => a.etapa.clone(),
+            Some(_) => String::new(),
+        },
+        motivo,
+        caminho: String::new(),
+        fracao: fracao.clamp(0.0, 1.0),
+        cor,
+        arquivos: (0, 0),
+        alvo: a.alvo.clone(),
+    }]
+}
+
 /// Junta as duas filas na tela e mantém a seleção na mesma tarefa.
-fn juntar_downloads(ui: &mut UiState, fila: &[layout::DownloadRow], loja: &[layout::DownloadRow], steam: &[layout::DownloadRow], fila_ativos: u8) {
-    ui.downloads = fila.iter().chain(loja).chain(steam).cloned().collect();
-    let loja_ativos = loja.iter().chain(steam).filter(|l| l.rotulo == "BAIXANDO" || l.rotulo == "PAUSADA").count() as u8;
+fn juntar_downloads(ui: &mut UiState, fila: &[layout::DownloadRow], loja: &[layout::DownloadRow], steam: &[layout::DownloadRow], mods: &[layout::DownloadRow], fila_ativos: u8) {
+    ui.downloads = fila.iter().chain(loja).chain(steam).chain(mods).cloned().collect();
+    let loja_ativos = loja.iter().chain(steam).chain(mods).filter(|l| l.rotulo == "BAIXANDO" || l.rotulo == "PAUSADA").count() as u8;
     ui.downloads_ativos = fila_ativos.saturating_add(loja_ativos);
     ui.download_sel = ui.downloads.iter().position(|l| l.id == ui.download_pick)
         .unwrap_or(ui.download_sel)
@@ -1380,6 +1425,23 @@ fn process_cpu_ms() -> f64 {
 }
 
 fn main() -> windows::core::Result<()> {
+    // O navegador entregou um link `nxm://` (o clique em "Slow download" no Nexus): guarda
+    // para a instalação que está esperando e sai, sem abrir outra Vitrine.
+    // As fotos da galeria de um mod, lidas da página dele por um navegador sem janela.
+    if std::env::args().nth(1).as_deref() == Some("--nexus-entrar") {
+        nexus_fotos::run_entrar();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--nexus-fotos") {
+        let a: Vec<String> = std::env::args().skip(2).collect();
+        if let [dominio, jogo, id, saida] = a.as_slice() {
+            nexus_fotos::run(dominio, jogo.parse().unwrap_or(0), id.parse().unwrap_or(0), std::path::Path::new(saida));
+        }
+        return Ok(());
+    }
+    if let Some(link) = std::env::args().skip_while(|a| a != "--nxm").nth(1) {
+        nexus::recolher_link(&link);
+        return Ok(());
+    }
     // A janela do login de PC Windows é um processo à parte: ver login_janela.rs.
     if std::env::args().any(|a| a == "--login-xbox") {
         login_janela::run();
@@ -1433,6 +1495,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut preview_size: Option<(i32, i32)> = None;
     let mut open_detail = false;
     let mut open_ajustes = false;
+    let mut open_mods = false;
     let mut open_achievements = false;
     let mut open_sheet = false;
     // Captura do menu com a conta: só vale junto de --shot.
@@ -1640,6 +1703,8 @@ unsafe fn run() -> windows::core::Result<()> {
             "--menu-baixar" => { open_detail = true; open_sheet = true; }
             // Abre a ficha com os Ajustes do jogo abertos (para capturas).
             "--ajustes" => { open_detail = true; open_ajustes = true; }
+            // Abre a ficha e, dela, a tela de mods do Nexus (para capturas).
+            "--mods" => { open_detail = true; open_mods = true; }
             "--simular-debrid" => simulate_debrid = true,
             "--preview-game" => { preview_game = args.next().and_then(|v|v.parse().ok()); open_detail = true; }
             "--tab" => open_tab = args.next(),
@@ -1786,6 +1851,17 @@ unsafe fn run() -> windows::core::Result<()> {
                 let jogo = args.next().unwrap_or_default();
                 let conquista = args.next().unwrap_or_default();
                 println!("{}", ponte_steam::conferir(&jogo, &conquista));
+                return Ok(());
+            }
+            "--ficha-local" => {
+                /* O que a ficha diz do jogo no disco (API gráfica e tamanho), para uma
+                 * pasta: confere a leitura sem abrir a tela. */
+                let pasta = std::path::PathBuf::from(args.next().unwrap_or_default());
+                let nome = pasta.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let exe = renodx::executavel_do_jogo(&pasta, &nome, None);
+                println!("exe      {}", exe.as_ref().map(|e| e.display().to_string()).unwrap_or_else(|| "(nenhum)".into()));
+                println!("api      {}", exe.as_deref().map(ficha_local::api_grafica).filter(|a| !a.is_empty()).unwrap_or("(desconhecida)"));
+                println!("tamanho  {}", queue::tamanho(ficha_local::tamanho_da_pasta(&pasta)));
                 return Ok(());
             }
             "--overlay-steam" => {
@@ -2782,9 +2858,33 @@ unsafe fn run() -> windows::core::Result<()> {
     tela_cheia::ligar(preferences.fullscreen_always);
     /* EASYFPS: o ajudante elevado só é iniciado aqui se já estiver instalado e
      * for desta versão — a abertura nunca pede o aviso do Windows. */
-    let mut easy = easyfps::EasyFps::new(preferences.easyfps && !background_test);
+    /* AS VENTOINHAS usam o mesmo ajudante: com uma escolha guardada (bomba ou fans fora
+     * do automático), ele é iniciado também — e, como o EasyFPS, nunca com o aviso do
+     * Windows na abertura. */
+    let mut ventoinhas = fans::Fans::new(if background_test { fans::Choice::default() } else { fans::load() });
+    let mut easy = easyfps::EasyFps::new(preferences.easyfps && !background_test, ventoinhas.choice.active());
     ui.easyfps_on = easy.enabled;
     ui.easyfps_status = easy.status_label();
+    ui.fans_choice = ventoinhas.choice;
+    let mut fans_rival_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    let mut fans_rival: Option<&'static str> = None;
+    // Captura da página (`--shot ... --ventoinhas-exemplo`): leituras de exemplo do chip.
+    let fans_preview = std::env::args().any(|a| a == "--ventoinhas-exemplo");
+    if fans_preview {
+        ui.screen = layout::Screen::Console;
+        ui.console.open(console_model::Page::Fans);
+        ui.fans_choice = fans::Choice { pump: 70, fans: 0 };
+        let mut s = easyfps_shared::Snapshot::default();
+        s.flags = easyfps_shared::FLAG_FANS;
+        s.fan_state = easyfps_shared::FANS_OK;
+        s.fan_chip = fan_nct::NCT6701D as u32;
+        s.fan_count = 7;
+        for (ch, (rpm, pwm)) in [(1180.0, 41.0), (1320.0, 46.0), (1175.0, 41.0), (0.0, 30.0), (0.0, 30.0), (2790.0, 70.0), (2810.0, 70.0)].iter().enumerate() {
+            s.fan_rpm[ch] = *rpm; s.fan_pwm[ch] = *pwm;
+        }
+        s.fan_manual = (1 << 5) | (1 << 6);
+        ui.fans_view = fans::view(Some(&s), "Ligado", None);
+    }
     let mut easy_hud: Option<easyfps::Hud> = None;
     /* PRÉVIA para captura (`--shot ... --easyfps-preview`): a página de desempenho
      * com leituras de exemplo e a plaquinha desenhada no canto do quadro. */
@@ -2832,6 +2932,12 @@ unsafe fn run() -> windows::core::Result<()> {
     let saves = saves::Servico::start();
     // O RenoDX do jogo da ficha (ver `renodx.rs`): consultado ao abrir, junto com os saves.
     let renodx = renodx::Servico::start();
+    // A API gráfica e o tamanho da pasta do jogo da ficha, lidos do disco fora do quadro.
+    let ficha_local = ficha_local::Servico::start();
+    let nexus_srv = nexus::Servico::start();
+    let mut nexus_visto = 0u64;
+    let mut mods_capas_tela: Vec<String> = Vec::new();
+    let mut mods_capas_baixando: std::collections::HashSet<String> = Default::default();
     let mut save_pedido = String::new();
     let mut save_lev: Option<saves::Levantamento> = None;
     let mut save_pendente: Option<game_session::Game> = None;
@@ -2841,6 +2947,12 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut steam_versao = 0u64;
     let mut steam_jogos: Vec<steam_loja::Jogo> = Vec::new();
     let mut steam_linhas: Vec<layout::DownloadRow> = Vec::new();
+    // A linha do mod do Nexus na tela de Downloads, e a instalação cuja linha a pessoa tirou.
+    let mut mods_linhas: Vec<layout::DownloadRow> = Vec::new();
+    let mut mods_tirada = 0u64;
+    // Os appids com download correndo na última leitura, e os instalados já procurados.
+    let mut steam_andando: std::collections::HashSet<u32> = Default::default();
+    let mut steam_instalados_vistos: std::collections::HashSet<u32> = Default::default();
     let social = xbox_social::Servico::start();
     let mut social_versao = 0u64;
     let mut social_aberto = false;
@@ -2893,10 +3005,13 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut display_modal=false;
     let mut restart_requested=false;
     let system_audio=system_audio::Service::start(hwnd,console_test).ok();
+    bateria_controle::iniciar(hwnd);
     let (power_tx,power_rx)=wake::channel::<Result<(),String>>();
     let mut clock_at=Instant::now();
     let mut diagnostic_ack=0u64;
-    let bridge = ui_bridge::Service::start(preferences.bridge_auto && !background_test);
+    // Uma captura (`--shot`) nunca assume a janela que estiver na frente: sairia a tela
+    // da ponte no lugar da que se quis conferir, e a janela da pessoa seria tomada.
+    let bridge = ui_bridge::Service::start(preferences.bridge_auto && !background_test && shot.is_none());
     let mut launcher_stage:Option<launcher_overlay::Stage>=None;
     let mut last_game: Option<game_session::Game> = None;
     let diagnostic_args: Vec<_> = std::env::args().collect();
@@ -3743,6 +3858,10 @@ unsafe fn run() -> windows::core::Result<()> {
             // A moldura segue a janela: cresceu, foi arrastada, mudou de escala.
             if stage.track(hwnd){ui.bridge.stage=Some(stage.view.clone());dirty=true;}
         }
+        let bateria=bateria_controle::atual();
+        if ui.controle_bateria!=bateria {
+            ui.controle_bateria=bateria;ui.controle_bateria_txt=bateria.map(|b|format!("{}%",b.porcento)).unwrap_or_default();dirty=true;
+        }
         if let Some(snapshot)=system_audio.as_ref().and_then(|audio|audio.take()) {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
             if ui.audio!=snapshot {ui.audio=snapshot;if ui.screen==layout::Screen::Console{dirty=true;}}
@@ -4067,7 +4186,9 @@ unsafe fn run() -> windows::core::Result<()> {
             // Registered launcher/authentication workflows retain their native
             // windows. During normal console/game operation, foreign windows
             // cannot leave the user on the desktop. UAC remains OS-owned.
-            let native_workflow=ui.screen==layout::Screen::UiBridge || ui.screen==layout::Screen::SystemPanel || ui.bridge.launch_remaining.is_some() || ui.connecting;
+            // A janela do login no site do Nexus também é da pessoa enquanto ela está aberta.
+            let entrando_nexus=nexus::ENTRANDO_NO_SITE.load(std::sync::atomic::Ordering::Relaxed);
+            let native_workflow=ui.screen==layout::Screen::UiBridge || ui.screen==layout::Screen::SystemPanel || ui.bridge.launch_remaining.is_some() || ui.connecting || entrando_nexus;
             // Jogo aberto e a pessoa não pediu a dashboard: o lugar da frente é do jogo.
             let em_jogo=active_game.is_some()&&game_window.is_some()&&!DASHBOARD_REQUESTED.with(std::cell::Cell::get);
             let mut volta_ao_jogo=false;
@@ -4113,7 +4234,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * vista. O que não é janela por cima segue a guarda de antes. */
             // Na outra tela, só diálogos de processos de jogo vêm para cá; as janelas da pessoa ficam.
             let launching_steam=ui.bridge.launch_remaining.is_some()&&!foreground.0.is_null()&&console_guard::is_steam_window(foreground);
-            let popup=if (console_screen||game||launching_steam) && !foreground.0.is_null() && foreground!=hwnd && ui.screen!=layout::Screen::SystemPanel && !ui.connecting {
+            let popup=if (console_screen||game||launching_steam) && !foreground.0.is_null() && foreground!=hwnd && ui.screen!=layout::Screen::SystemPanel && !ui.connecting && !entrando_nexus {
                 presentable_popup(foreground,game_window.as_ref(),game)
             } else { None };
             if let Some(target)=popup {
@@ -4273,6 +4394,15 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Err(e) = hud.tick(&atlas,&fonts,readout.as_ref().filter(|_| hud_wanted)) { eprintln!("easyfps: {e}"); easy_hud = None; }
             }
             if !easy.enabled { easy_hud = None; }
+            /* A PÁGINA DAS VENTOINHAS: as leituras do ajudante (ligado por quem for) e se
+             * outro programa de ventoinhas está aberto (conferido a cada 3 s). */
+            let fans_open = ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Fans&&VISIVEL.with(std::cell::Cell::get);
+            if fans_open && !fans_preview {
+                if fans_rival_at.elapsed() >= std::time::Duration::from_secs(3) { fans_rival = fans::rival_open(); fans_rival_at = std::time::Instant::now(); }
+                let helper = if easy.fans || easy.enabled { easy.status_label() } else { String::new() };
+                let v = fans::view(easy.readings(), &helper, fans_rival);
+                if ui.fans_view != v { ui.fans_view = v; dirty = true; }
+            }
         }
 
         /* ---------------- dormir quando nada muda ----------------
@@ -4573,7 +4703,7 @@ unsafe fn run() -> windows::core::Result<()> {
             for (row, id) in loja_linhas.iter().zip({ let mut v: Vec<&String> = r.downloads.keys().collect(); v.sort(); v }) {
                 loja_ids.insert(row.id, id.clone());
             }
-            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, fila_ativos);
+            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
         }
         /* A CONTA STEAM DA WEB: os jogos comprados (e da família) entram na aba Steam;
          * os instalados já estão lá pelo `appmanifest` e não aparecem duas vezes. */
@@ -4605,28 +4735,61 @@ unsafe fn run() -> windows::core::Result<()> {
                 if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                 covers_dirty = true;
             }
+            /* O JOGO É ACHADO PELO APPID, e não pelo alvo `steam-loja:`: o download pode
+             * ser a atualização de um jogo instalado (alvo `steam://`), que a Steam
+             * começou sozinha, e a barra do cartão e da ficha é a mesma. */
+            let na_biblioteca = |lib: &library::Library, appid: u32| (0..lib.len())
+                .find(|&i| lib.source[i] == library::Source::Steam && lib.title_id[i] == appid as u64);
+            let mut andando = std::collections::HashSet::new();
             for (appid, a) in &r.downloads {
-                let alvo = format!("{}{appid}", steam_loja::PREFIXO);
-                let Some(i) = (0..lib.len()).find(|&i| lib.target(i) == alvo) else { continue };
-                match &a.fim {
-                    None => {
+                let achado = na_biblioteca(&lib, *appid);
+                match (&a.fim, achado) {
+                    (None, Some(i)) => {
+                        andando.insert(*appid);
                         lib.baixando[i] = a.pct.round().clamp(0.0, 100.0) as u8;
-                        ui.status = format!("{}: {} {:.0}%", lib.title(i), a.etapa, a.pct);
+                        // A atualização que a Steam faz sozinha não toma a linha de status.
+                        if !a.atualizacao { ui.status = format!("{}: {} {:.0}%", lib.title(i), a.etapa, a.pct); }
                     }
-                    Some(Ok(())) => {
+                    (Some(Ok(())), Some(i)) => {
                         // Instalado: vira jogo da Steam como os outros, e o "Jogar" abre pela Steam.
-                        lib.set_target(i, &format!("steam://rungameid/{appid}"));
+                        if lib.target(i).starts_with(steam_loja::PREFIXO) {
+                            lib.set_target(i, &format!("steam://rungameid/{appid}"));
+                            ui.status = format!("{} instalado pela Steam", lib.title(i));
+                        }
                         lib.baixando[i] = library::SEM_DOWNLOAD;
-                        ui.status = format!("{} instalado pela Steam", lib.title(i));
                     }
-                    Some(Err(motivo)) => {
+                    /* INSTALADO PELA STEAM E FORA DA BIBLIOTECA (a conta da web não está
+                     * ligada aqui): entra agora, sem esperar a próxima abertura. A pasta
+                     * é varrida uma vez por jogo. */
+                    (Some(Ok(())), None) if steam_instalados_vistos.insert(*appid) => {
+                        if let Some(jogo) = installed::steam_games().into_iter().find(|j| j.app_id == *appid) {
+                            let i = lib.push(&jogo.name, library::Source::Steam, 0, jogo.app_id as u64);
+                            lib.set_cover_key(i, &jogo.cover_url);
+                            lib.set_target(i, &jogo.target);
+                            order = lib.sorted_by_title();
+                            visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                            ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                            sources.send(sources::Command::Covers(vec![jogo.cover_url]));
+                            covers_dirty = true;
+                            ui.status = format!("{} instalado pela Steam", jogo.name);
+                        }
+                    }
+                    (Some(Err(motivo)), Some(i)) if lib.baixando[i] <= 100 => {
                         lib.baixando[i] = library::SEM_DOWNLOAD;
                         ui.status = format!("{}: {motivo}", lib.title(i));
                     }
+                    _ => {}
                 }
             }
-            steam_linhas = steam_loja_linhas(&r.downloads, |appid| steam_jogos.iter().find(|j| j.appid == appid).map(|j| j.titulo.clone()));
-            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, fila_ativos);
+            // O download que saiu da lista (atualização terminada, cancelado na Steam).
+            for appid in steam_andando.difference(&andando) {
+                if let Some(i) = na_biblioteca(&lib, *appid).filter(|&i| lib.baixando[i] <= 100) {
+                    lib.baixando[i] = library::SEM_DOWNLOAD;
+                }
+            }
+            steam_andando = andando;
+            steam_linhas = steam_loja_linhas(&r.downloads, |appid| na_biblioteca(&lib, appid).map(|i| (lib.title(i).to_owned(), lib.target(i).to_owned())));
+            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
         }
         // As fichas que a busca ao fundo trouxe: o próximo clique nelas é instantâneo.
         for info in sources.aquecidas() {
@@ -4691,7 +4854,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if preview_pendente { wait.at(Some(foco_desde + PREVIEW_DEPOIS)); }
             wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
             wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
-            wait.at(easy.deadline().filter(|_| active_game.is_some() || ui.console.page==console_model::Page::Performance || easy.status!=easyfps::Status::On));
+            wait.at(easy.deadline().filter(|_| active_game.is_some() || ui.console.page==console_model::Page::Performance || ui.console.page==console_model::Page::Fans || easy.status!=easyfps::Status::On));
             if easy.enabled && active_game.is_some() { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
             if matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings|layout::Screen::Library|layout::Screen::Downloads) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
                 wait.at(Some(clock_at));
@@ -5026,6 +5189,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         let grid = layout::grid_of(width as f32, height as f32, visible.len());
         let mut detail_action = None;
+        if open_mods && frame >= 240 && ui.screen == layout::Screen::Detail && std::mem::take(&mut open_mods) { detail_action = Some(layout::DetailAction::Mods); }
         let mut wants_achievements = None;
         let mut download_action = None;
         let mut token_submit = None;
@@ -5044,6 +5208,20 @@ unsafe fn run() -> windows::core::Result<()> {
                     else if active_game.is_some()&&!ui.capture.busy{sessions.send(game_session::Command::Capture(if console_action==Action::Screenshot{game_capture::Kind::Screenshot}else{game_capture::Kind::Record}));}
                 },
                 Action::None=>{},
+                Action::FanAdjust{row,delta}=>{
+                    let mut c=ventoinhas.choice;
+                    if row==0 { c.pump=fans::Choice::adjust(c.pump,delta as i32,easyfps_shared::PUMP_MIN); } else { c.fans=fans::Choice::adjust(c.fans,delta as i32,easyfps_shared::FANS_MIN); }
+                    ventoinhas.set(c);
+                    ui.fans_choice=ventoinhas.choice;
+                    if !fans_preview { easy.want_fans(ventoinhas.choice.active()); }
+                },
+                Action::FanToggle(row)=>{
+                    let mut c=ventoinhas.choice;
+                    if row==0 { c.pump=fans::Choice::toggle(c.pump,70); } else { c.fans=fans::Choice::toggle(c.fans,60); }
+                    ventoinhas.set(c);
+                    ui.fans_choice=ventoinhas.choice;
+                    if !fans_preview { easy.want_fans(ventoinhas.choice.active()); }
+                },
                 Action::EasyFps=>{
                     easy.toggle();
                     ui.easyfps_on=easy.enabled;ui.easyfps_status=easy.status_label();
@@ -5191,6 +5369,71 @@ unsafe fn run() -> windows::core::Result<()> {
         if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
             social_input(&pending, &mut ui, &social, &discord, &whatsapp, &mut party, &mut icons_dirty);
             pending = Pending { quit: pending.quit, ..Default::default() };
+        }
+        /* A TELA DE MODS DO NEXUS: o retrato do serviço entra, a entrada anda e os pedidos
+         * da tela vão para o serviço. B volta para os Ajustes do jogo, de onde ela abriu. */
+        if let Some(mut r) = nexus_srv.poll(&mut nexus_visto) {
+            // Captura da folha de opções da instalação (`--shot ... --mods --mods-pergunta`).
+            if shot.is_some() && !r.mods.is_empty() && std::env::args().any(|a| a == "--mods-pergunta") {
+                r.pergunta = Some(mods_screen::pergunta_de_exemplo());
+            }
+            // Captura de um mod baixando na própria tela (`--shot ... --mods --mod-baixando-exemplo`).
+            if shot.is_some() && r.mods.len() > 4 && std::env::args().any(|a| a == "--mod-baixando-exemplo") {
+                let m = &r.mods[4];
+                r.andamento = Some(nexus::Andamento { id: m.id, nome: m.nome.clone(), jogo: r.jogo.clone(), alvo: r.alvo.clone(),
+                    etapa: "Baixando · 1,2 MB de 2,9 MB".into(), fracao: 0.42, bytes_por_segundo: 3_355_443, n: 1, ..Default::default() });
+            }
+            ui.mods.receber(r);
+            mods_capas_tela.clear();
+            let linhas = nexus_linhas(&ui.mods.r, mods_tirada);
+            if linhas != mods_linhas {
+                mods_linhas = linhas;
+                juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
+            }
+            dirty = true;
+        }
+        // Captura da linha de um mod baixando na tela de Downloads (`--shot ... --downloads --mod-baixando-exemplo`).
+        if shot.is_some() && frame == 30 && std::env::args().any(|a| a == "--mod-baixando-exemplo") {
+            let r = nexus::Retrato { andamento: Some(nexus::Andamento {
+                id: 39, nome: "Easy Mode (Original Hidden Settings)".into(), jogo: "Lies of P".into(), alvo: "steam://rungameid/1627720".into(),
+                etapa: "Baixando · 1,2 MB de 2,9 MB".into(), fracao: 0.42, bytes_por_segundo: 3_355_443, n: 1, ..Default::default() }), ..Default::default() };
+            mods_linhas = nexus_linhas(&r, 0);
+            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
+            dirty = true;
+        }
+        if ui.screen == layout::Screen::Mods && ui.keyboard.is_none() {
+            // Captura das fotos (--shot ... --mods --mods-foto): desce um mod e pede a galeria.
+            if shot.is_some() && std::env::args().any(|a| a == "--mods-foto") { if frame == 1400 { pending.down = std::env::var("VITRINE_MODS_DESCE").ok().and_then(|v| v.parse().ok()).unwrap_or(2); } if frame == 1500 { pending.right = 1; } }
+            let entrada = mods_screen::Entrada {
+                up: pending.up, down: pending.down, left: pending.left, right: pending.right,
+                pagina_acima: pending.filter_prev, pagina_abaixo: pending.filter_next,
+                ordem_antes: pending.tab_prev, ordem_depois: pending.tab_next,
+                accept: pending.accept, x: pending.favorite, y: pending.toggle_search, back: pending.back,
+                menu: pending.settings,
+            };
+            if let Some(alvo) = ui.mods.entrada(entrada, sources::clipboard_text) {
+                ui.keyboard = Some(layout::Keyboard::new(alvo));
+            }
+            pending = Pending { quit: pending.quit, ..Default::default() };
+        }
+        for pedido in std::mem::take(&mut ui.mods.pedidos) {
+            match pedido {
+                mods_screen::Pedido::Listar { busca, ordem, de } => {
+                    ui.mods.r.carregando = true;
+                    nexus_srv.send(nexus::Comando::Listar { busca, ordem, de });
+                }
+                mods_screen::Pedido::Instalar(id) => nexus_srv.send(nexus::Comando::Instalar(id)),
+                mods_screen::Pedido::Remover(id) => nexus_srv.send(nexus::Comando::Remover(id)),
+                mods_screen::Pedido::Chave(chave) => nexus_srv.send(nexus::Comando::Chave(chave)),
+                mods_screen::Pedido::Fotos(id) => nexus_srv.send(nexus::Comando::Fotos(id)),
+                mods_screen::Pedido::EntrarNoSite => nexus_srv.send(nexus::Comando::EntrarNoSite),
+                mods_screen::Pedido::Responder(n, marcas) => nexus_srv.send(nexus::Comando::Responder(n, marcas)),
+                mods_screen::Pedido::Sair => {
+                    ui.screen = layout::Screen::Detail;
+                    ui.jogo_ajustes = true;
+                }
+            }
+            dirty = true;
         }
         if ui.screen == layout::Screen::Perfil && ui.keyboard.is_none() {
             let entrada = perfil_screen::Entrada {
@@ -5396,6 +5639,16 @@ unsafe fn run() -> windows::core::Result<()> {
                     layout::DetailAction::Ajustes => {}
                     /* INSTALAR OU REMOVER O RENODX, conforme o que está na pasta agora. Uma
                      * coisa por vez: apertar de novo enquanto o serviço trabalha não faz nada. */
+                    /* OS MODS DO NEXUS: a tela é outra, e o jogo vai com a pasta e o
+                     * executável, que é onde os mods são postos. */
+                    layout::DetailAction::Mods => {
+                        ui.mods.abrir();
+                        ui.mods.r.jogo = lib.title(game).to_owned();
+                        nexus_srv.send(nexus::Comando::Abrir(jogo_de_renodx(&lib, game)));
+                        ui.jogo_ajustes = false;
+                        ui.screen = layout::Screen::Mods;
+                        mods_capas_tela.clear();
+                    }
                     layout::DetailAction::RenoDx => {
                         if !ui.renodx_ocupado && !ui.renodx.alvo.is_empty() {
                             let jogo = jogo_de_renodx(&lib, game);
@@ -5603,6 +5856,18 @@ unsafe fn run() -> windows::core::Result<()> {
          * mundo de fora. O tratador decidiu num quadro; aqui se faz. */
         if let Some(acao) = download_action {
             match acao {
+                /* O MOD DO NEXUS: a instalação não para no meio (deixaria o jogo com metade
+                 * dos arquivos); a linha que acabou sai da tela. */
+                layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if id >> 61 == 1 => {
+                    let feita = ui.mods.r.andamento.as_ref().is_none_or(|a| (1u64 << 61) | a.id as u64 != id);
+                    if feita {
+                        if let Some(a) = ui.mods.r.ultimo.as_ref() { mods_tirada = a.n; }
+                        mods_linhas.clear();
+                        juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
+                    } else {
+                        ui.status = "O mod está sendo instalado; a linha sai quando ele terminar.".into();
+                    }
+                }
                 layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if id >> 62 == 1 => {
                     let feito = ui.downloads.iter().find(|l| l.id == id).is_some_and(|l| l.rotulo != "BAIXANDO");
                     if feito || matches!(acao, layout::DownloadAction::Cancelar(_)) {
@@ -6241,6 +6506,7 @@ unsafe fn run() -> windows::core::Result<()> {
             // Capa nova no disco pode ser de quem já está na tela.
             capas_tela.0 = usize::MAX;
             recomp_capas_tela.clear();
+            mods_capas_tela.clear();
             ui.sources = snapshot
                 .rows
                 .iter()
@@ -6350,7 +6616,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 })
                 .collect();
             fila_ativos = snapshot.ativos;
-            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, fila_ativos);
+            juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
             ui.downloads_falhas = snapshot.falhas;
             ui.debrid_ok = snapshot.debrid_ok || (simulate_debrid && shot.is_some());
             ui.download_status = snapshot.status.clone();
@@ -6646,6 +6912,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 cover_array.novo_ciclo();
                 // O ciclo novo esvazia a fila de leitura: a aba Recomp pede as dela de novo.
                 recomp_capas_tela.clear();
+                mods_capas_tela.clear();
                 for i in 0..capas_perto.len() {
                     let index = capas_perto[i] as usize;
                     if lib.cover[index] >= 0 {
@@ -6676,7 +6943,29 @@ unsafe fn run() -> windows::core::Result<()> {
                 recomp_capas_tela = perto;
             }
         }
+        /* AS MINIATURAS DOS MODS, pelo mesmo cache e do mesmo jeito. */
+        if ui.screen == layout::Screen::Mods {
+            let perto = ui.mods.capas_perto();
+            if perto != mods_capas_tela {
+                let novas: Vec<String> = perto.iter().filter(|u| !mods_capas_baixando.contains(*u) && !cover_cache.get_exists(u)).cloned().collect();
+                if !novas.is_empty() {
+                    mods_capas_baixando.extend(novas.iter().cloned());
+                    sources.send(sources::Command::Covers(novas));
+                }
+                for url in &perto {
+                    let fatia = cover_array.pedir(url);
+                    if fatia >= 0 { ui.mods.fatias.insert(url.clone(), fatia); }
+                }
+                mods_capas_tela = perto;
+            }
+        }
         let subiram = cover_array.flush(&cmd_list);
+        if subiram > 0 && !mods_capas_tela.is_empty() {
+            for url in &mods_capas_tela {
+                let fatia = cover_array.slice_of(url);
+                if fatia >= 0 && ui.mods.fatias.insert(url.clone(), fatia) != Some(fatia) { dirty = true; }
+            }
+        }
         if subiram > 0 && !recomp_capas_tela.is_empty() {
             for url in &recomp_capas_tela {
                 let fatia = cover_array.slice_of(url);
@@ -6697,6 +6986,8 @@ unsafe fn run() -> windows::core::Result<()> {
             let tomadas = cover_array.tomadas();
             if !tomadas.is_empty() {
                 ui.recomp_fatias.retain(|_, fatia| !tomadas.contains(fatia));
+                ui.mods.fatias.retain(|_, fatia| !tomadas.contains(fatia));
+                mods_capas_tela.clear();
                 for slice in lib.cover.iter_mut() {
                     if tomadas.contains(slice) {
                         *slice = -1;
@@ -6773,6 +7064,14 @@ unsafe fn run() -> windows::core::Result<()> {
                 if !nomes_steam.contains_key(&nome) && nomes_na_loja.insert(nome.clone()) {
                     sources.send(sources::Command::Resolver { nomes: vec![nome], loja: true });
                 }
+            }
+        }
+        /* `--preview-game` SEGUE O JOGO, e nao o indice: a biblioteca e refeita depois da
+         * abertura (a conta Steam, a aba), e o indice escolhido no comeco passava a
+         * apontar para outro jogo. So nas capturas. */
+        if let Some(app) = preview_game.filter(|_| shot.is_some() && ui.screen == layout::Screen::Detail) {
+            if let Some(at) = visible.iter().position(|&i| lib.title_id[i as usize] == app as u64) {
+                if ui.detail != at { ui.selected = at; ui.detail = at; dirty = true; }
             }
         }
         if ui.screen == layout::Screen::Detail {
@@ -7206,8 +7505,19 @@ unsafe fn run() -> windows::core::Result<()> {
                     saves.send(saves::Comando::Levantar(jogo_de_save(&lib, g, xbox_title_for(&lib, g, xbox_games.as_deref()))));
                     ui.renodx = Default::default();
                     ui.renodx_ocupado = true;
-                    renodx.send(renodx::Comando::Consultar(jogo_de_renodx(&lib, g)));
+                    let jogo = jogo_de_renodx(&lib, g);
+                    ui.detail_api.clear();
+                    ui.detail_tamanho.clear();
+                    ficha_local.send(jogo.clone());
+                    renodx.send(renodx::Comando::Consultar(jogo));
                 }
+            }
+        }
+        while let Some(local) = ficha_local.poll() {
+            if local.alvo == save_pedido {
+                dirty = true;
+                ui.detail_api = local.api.to_string();
+                ui.detail_tamanho = local.bytes.filter(|b| *b > 0).map(queue::tamanho).unwrap_or_default();
             }
         }
         while let Some(estado) = renodx.poll() {
@@ -8396,6 +8706,8 @@ fn apply_input(
             layout::Typing::BuscarAmigo => &mut ui.social.busca_texto,
             layout::Typing::RecompCaminho => &mut ui.recomp_caminho,
             layout::Typing::RecompBusca => &mut ui.recomp_busca,
+            layout::Typing::ModsBusca => &mut ui.mods.rascunho,
+            layout::Typing::NexusChave => &mut ui.mods.chave,
         };
 
         if let Some(ch) = typed {
@@ -8433,6 +8745,8 @@ fn apply_input(
                     layout::Typing::BuscarAmigo => {}
                     layout::Typing::RecompCaminho => ui.recomp_caminho.clear(),
                     layout::Typing::RecompBusca => ui.recomp_busca.clear(),
+                    layout::Typing::ModsBusca => ui.mods.rascunho.clear(),
+                    layout::Typing::NexusChave => ui.mods.chave.clear(),
                 }
             }
             if confirm && target == layout::Typing::Chat && !ui.social.rascunho.trim().is_empty() {
@@ -8467,6 +8781,8 @@ fn apply_input(
                     ui.recomp_pedido = Some(recomp_screen::Pedido::Caminho(chave, std::mem::take(&mut ui.recomp_caminho)));
                 }
             }
+            if confirm && target == layout::Typing::ModsBusca { ui.mods.buscar(); }
+            if confirm && target == layout::Typing::NexusChave { ui.mods.confirmar_chave(); }
             if confirm && target==layout::Typing::SystemText {ui.system.submit=true;}
             if confirm && target==layout::Typing::BridgeText {ui.bridge.submit=true;}
             ui.keyboard = None;
@@ -8571,6 +8887,7 @@ fn apply_input(
                 match linhas.get(ui.ajuste_linha) {
                     Some(layout::AjusteLinha::Save(i)) => ui.save_escolha = *i,
                     Some(layout::AjusteLinha::RenoDx) => *detail_action = Some(layout::DetailAction::RenoDx),
+                    Some(layout::AjusteLinha::Mods) => *detail_action = Some(layout::DetailAction::Mods),
                     Some(layout::AjusteLinha::SyncXbox) => *detail_action = Some(layout::DetailAction::SyncXbox),
                     _ => {}
                 }
@@ -10503,11 +10820,11 @@ mod ficha {
         }
         let mut ui = layout::UiState::default();
         // Sem save: uma linha que avisa, e o RenoDX.
-        assert_eq!(layout::ajustes_linhas(&ui), vec![layout::AjusteLinha::SemSave, layout::AjusteLinha::RenoDx]);
+        assert_eq!(layout::ajustes_linhas(&ui), vec![layout::AjusteLinha::SemSave, layout::AjusteLinha::RenoDx, layout::AjusteLinha::Mods]);
         ui.save_opcoes = vec!["Xbox · hoje".into(), "Steam · ontem".into()];
         ui.steam_unlocked = vec!["A".into()];
         assert_eq!(layout::ajustes_linhas(&ui), vec![
-            layout::AjusteLinha::Save(0), layout::AjusteLinha::Save(1), layout::AjusteLinha::RenoDx, layout::AjusteLinha::SyncXbox,
+            layout::AjusteLinha::Save(0), layout::AjusteLinha::Save(1), layout::AjusteLinha::RenoDx, layout::AjusteLinha::Mods, layout::AjusteLinha::SyncXbox,
         ]);
     }
 }

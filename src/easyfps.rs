@@ -36,6 +36,9 @@ pub enum Status {
 
 pub struct EasyFps {
     pub enabled: bool,
+    /// As ventoinhas também precisam do ajudante (ele é quem fala com o chip da placa):
+    /// com isto ligado, ele fica rodando mesmo com o mostrador desligado.
+    pub fans: bool,
     pub status: Status,
     work: Option<Receiver<Result<(), String>>>,
     view: Option<(HANDLE, *const shared::Snapshot)>,
@@ -135,17 +138,40 @@ fn run_task() -> Result<(), String> {
 
 impl EasyFps {
     /// `enabled` vem das preferências. Na abertura nunca pede UAC.
-    pub fn new(enabled: bool) -> Self {
-        let mut me = Self { enabled, status: Status::Off, work: None, view: None, started: Instant::now(), last: None };
-        if enabled { me.begin(false); }
+    pub fn new(enabled: bool, fans: bool) -> Self {
+        let mut me = Self { enabled, fans, status: Status::Off, work: None, view: None, started: Instant::now(), last: None };
+        if enabled || fans { me.begin(false); }
         me
+    }
+
+    /// Alguém precisa do ajudante: o mostrador ou as ventoinhas.
+    fn wanted(&self) -> bool { self.enabled || self.fans }
+
+    fn running(&self) -> bool { matches!(self.status, Status::Installing | Status::Starting | Status::On) }
+
+    /// As ventoinhas passaram a precisar do ajudante, ou deixaram de precisar. Ligar pode
+    /// abrir o aviso do Windows (instalar ou atualizar): só por um pedido da pessoa.
+    pub fn want_fans(&mut self, on: bool) {
+        if on == self.fans && (!on || self.running()) { return; }
+        self.fans = on;
+        if on {
+            if !self.running() { self.begin(true); }
+        } else if !self.enabled {
+            self.stop();
+        }
     }
 
     /// O botão do menu.
     pub fn toggle(&mut self) {
         if self.status == Status::Installing { return; }
         self.enabled = !self.enabled || matches!(self.status, Status::NeedsUpdate | Status::Failed(_));
-        if self.enabled { self.begin(true); } else { self.stop(); }
+        if self.enabled {
+            if !matches!(self.status, Status::Starting | Status::On) { self.begin(true); }
+        } else if self.fans {
+            // As ventoinhas continuam precisando do ajudante: só o mostrador some.
+        } else {
+            self.stop();
+        }
     }
 
     fn begin(&mut self, allow_uac: bool) {
@@ -207,11 +233,11 @@ impl EasyFps {
                 match result {
                     Ok(()) => { self.status = Status::Starting; self.started = Instant::now(); }
                     Err(e) if e == "atualizar" => self.status = Status::NeedsUpdate,
-                    Err(e) => { self.status = Status::Failed(e); self.enabled = false; }
+                    Err(e) => { self.status = Status::Failed(e); self.enabled = false; self.fans = false; }
                 }
             }
         }
-        if self.enabled && matches!(self.status, Status::Starting | Status::On) {
+        if self.wanted() && matches!(self.status, Status::Starting | Status::On) {
             self.open_view();
             let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
             let fresh = self.view.and_then(|(_, view)| unsafe { shared::read(view) }).filter(|s| now.saturating_sub(s.tick_ms) < 3000);
@@ -224,6 +250,7 @@ impl EasyFps {
                     if self.status == Status::Starting && self.started.elapsed() > Duration::from_secs(10) {
                         self.status = Status::Failed("o ajudante não respondeu".into());
                         self.enabled = false;
+                        self.fans = false;
                     }
                 }
             }
@@ -231,7 +258,11 @@ impl EasyFps {
         before != (self.status.clone(), self.last.map(|s| s.tick_ms))
     }
 
-    pub fn snapshot(&self) -> Option<&shared::Snapshot> { self.last.as_ref().filter(|_| self.status == Status::On) }
+    /// O que o mostrador usa: só com o EasyFPS ligado.
+    pub fn snapshot(&self) -> Option<&shared::Snapshot> { self.last.as_ref().filter(|_| self.status == Status::On && self.enabled) }
+
+    /// A última leitura do ajudante, ligado por quem for (as ventoinhas usam esta).
+    pub fn readings(&self) -> Option<&shared::Snapshot> { self.last.as_ref().filter(|_| self.status == Status::On) }
 
     /// O texto do botão no menu.
     pub fn status_label(&self) -> String {
@@ -247,7 +278,7 @@ impl EasyFps {
 
     /// Quando o laço precisa acordar para o próximo dado.
     pub fn deadline(&self) -> Option<Instant> {
-        (self.enabled && (matches!(self.status, Status::Starting | Status::On) || self.work.is_some()))
+        (self.wanted() && (matches!(self.status, Status::Starting | Status::On) || self.work.is_some()))
             .then(|| Instant::now() + Duration::from_millis(500))
     }
 }
@@ -418,7 +449,7 @@ mod integration {
     #[test]
     #[ignore]
     fn ajudante_de_verdade() {
-        let mut easy = EasyFps { enabled: true, status: Status::Starting, work: None, view: None, started: Instant::now(), last: None };
+        let mut easy = EasyFps { enabled: true, fans: false, status: Status::Starting, work: None, view: None, started: Instant::now(), last: None };
         let deadline = Instant::now() + Duration::from_secs(5);
         while easy.snapshot().is_none() && Instant::now() < deadline {
             easy.poll();

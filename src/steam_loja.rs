@@ -46,6 +46,11 @@ pub struct Andamento {
     pub pausado: bool,
     /// `Some(Ok)` instalado; `Some(Err)`; `None` andando.
     pub fim: Option<Result<(), String>>,
+    /// O nome que o `appmanifest` dá. Só o download achado na Steam (ver `vigiar`) o
+    /// traz: o jogo pode nem estar na biblioteca da conta que a Vitrine conhece.
+    pub nome: String,
+    /// O jogo já estava instalado: é uma atualização, e a linha some quando termina.
+    pub atualizacao: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -78,6 +83,8 @@ impl Servico {
         let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();
         let compartilhado = retrato.clone();
         let _ = std::thread::Builder::new().name("vitrine-steam-loja".into()).spawn(move || laco(entrada, compartilhado));
+        let compartilhado = retrato.clone();
+        let _ = std::thread::Builder::new().name("vitrine-steam-vigia".into()).spawn(move || vigiar(compartilhado));
         let servico = Self { comandos, retrato };
         servico.send(Comando::Estado);
         servico
@@ -179,10 +186,15 @@ fn laco(entrada: mpsc::Receiver<Comando>, r: Compartilhado) {
             }
             Comando::Biblioteca => biblioteca(&rt, &mut sessao, &r),
             Comando::Baixar(appid) => {
+                dispensados().remove(&appid);
                 let r = r.clone();
                 let _ = std::thread::Builder::new().name("vitrine-steam-download".into()).spawn(move || baixar(appid, &r));
             }
-            Comando::Esquecer(appid) => publicar(&r, |x| { x.downloads.remove(&appid); }),
+            Comando::Esquecer(appid) => {
+                // Tirado da tela com o download ainda correndo: a vigia não o traz de volta.
+                dispensados().insert(appid);
+                publicar(&r, |x| { x.downloads.remove(&appid); });
+            }
         }
     }
 }
@@ -341,13 +353,132 @@ fn baixar(appid: u32, r: &Compartilhado) {
             .creation_flags(CREATE_NO_WINDOW).status();
         mudar(&|a| a.etapa = "confirme a instalação na janela da Steam".into());
     }
-    acompanhar(appid, &steam, aux.as_deref(), r);
+    acompanhar(appid, &steam, aux.as_deref(), r, false);
+}
+
+/* ------------------------------------------------------------------------ */
+/* O que a Steam baixa por conta dela                                        */
+/* ------------------------------------------------------------------------ */
+
+/// Os downloads tirados da tela enquanto ainda corriam.
+fn dispensados() -> std::sync::MutexGuard<'static, std::collections::HashSet<u32>> {
+    static CONJUNTO: std::sync::OnceLock<Mutex<std::collections::HashSet<u32>>> = std::sync::OnceLock::new();
+    CONJUNTO.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Quantos downloads a vigia acompanha de uma vez: cada um é um auxiliar com um canal
+/// aberto na Steam, e ela tem teto de canais.
+const VIGIADOS: usize = 4;
+
+/// A BARRA NÃO É SÓ DO DOWNLOAD QUE A VITRINE PEDIU. O jogo instalado pelo cliente
+/// Steam, a atualização que ele começou sozinho e o download que seguiu depois de a
+/// Vitrine fechar e abrir eram invisíveis: a barra só existia para o `Baixar` da ficha,
+/// e o estado dela morria com o processo. Aqui os `appmanifest` são olhados de tempos em
+/// tempos, e o que estiver em andamento ganha o mesmo acompanhamento (`acompanhar`).
+///
+/// SÓ COM A STEAM ABERTA: com ela fechada o manifesto de um download interrompido
+/// continua dizendo "em andamento", e a barra ficaria parada para sempre.
+fn vigiar(r: Compartilhado) {
+    let mut lidos: HashMap<PathBuf, (std::time::SystemTime, Option<Manifesto>)> = HashMap::new();
+    let mut em_curso: std::collections::HashSet<u32> = Default::default();
+    // Os que acabaram de terminar: o manifesto no disco ainda pode dizer "em andamento"
+    // por um instante, e sem a espera a linha voltaria logo depois de sair.
+    let mut recentes: HashMap<u32, Instant> = HashMap::new();
+    loop {
+        let agora: std::collections::HashSet<u32> = r.lock().unwrap_or_else(|e| e.into_inner()).1.downloads.iter()
+            .filter(|(_, a)| a.fim.is_none()).map(|(id, _)| *id).collect();
+        for id in em_curso.difference(&agora) {
+            recentes.insert(*id, Instant::now());
+        }
+        recentes.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+        em_curso = agora;
+        if let Some(steam) = crate::installed::steam_root().filter(|_| steam_aberta()) {
+            let achados = varrer(&steam, &mut lidos);
+            dispensados().retain(|id| achados.iter().any(|m| m.appid == *id));
+            let aux = auxiliar();
+            for m in achados {
+                if em_curso.len() >= VIGIADOS {
+                    break;
+                }
+                if em_curso.contains(&m.appid) || recentes.contains_key(&m.appid) || dispensados().contains(&m.appid) {
+                    continue;
+                }
+                em_curso.insert(m.appid);
+                publicar(&r, |x| {
+                    x.downloads.insert(m.appid, Andamento {
+                        pct: m.pct,
+                        etapa: "na fila da Steam".into(),
+                        pausado: m.pausado(),
+                        nome: m.nome.clone(),
+                        atualizacao: m.instalado(),
+                        ..Default::default()
+                    });
+                });
+                let (r, steam, aux, appid) = (r.clone(), steam.to_string_lossy().into_owned(), aux.clone(), m.appid);
+                let _ = std::thread::Builder::new().name("vitrine-steam-download".into())
+                    .spawn(move || acompanhar(appid, &steam, aux.as_deref(), &r, true));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(4));
+    }
+}
+
+/// Os manifestos com download em andamento, em todas as bibliotecas da Steam. Só o
+/// arquivo que mudou desde a última volta é lido de novo.
+fn varrer(steam: &std::path::Path, lidos: &mut HashMap<PathBuf, (std::time::SystemTime, Option<Manifesto>)>) -> Vec<Manifesto> {
+    let mut vistos = std::collections::HashSet::new();
+    let mut achados = Vec::new();
+    for biblioteca in crate::installed::steam_libraries(steam) {
+        let Ok(entradas) = std::fs::read_dir(&biblioteca) else { continue };
+        for entrada in entradas.flatten() {
+            let caminho = entrada.path();
+            if !caminho.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("appmanifest_") && n.ends_with(".acf")) {
+                continue;
+            }
+            let Ok(mudou) = entrada.metadata().and_then(|m| m.modified()) else { continue };
+            if lidos.get(&caminho).is_none_or(|(quando, _)| *quando != mudou) {
+                let m = std::fs::read_to_string(&caminho).ok().and_then(|t| ler_manifesto(&t));
+                lidos.insert(caminho.clone(), (mudou, m));
+            }
+            if let Some(m) = lidos.get(&caminho).and_then(|(_, m)| m.as_ref()).filter(|m| m.em_andamento() && !crate::installed::steam_ferramenta(m.appid)) {
+                achados.push(m.clone());
+            }
+            vistos.insert(caminho);
+        }
+    }
+    lidos.retain(|caminho, _| vistos.contains(caminho));
+    achados.sort_by_key(|m| m.appid);
+    achados
+}
+
+/// O cliente Steam está aberto (`ActiveProcess\pid` no registro dela; zero ao fechar).
+fn steam_aberta() -> bool {
+    dword_da_steam("Software\\Valve\\Steam\\ActiveProcess", "pid") != 0
 }
 
 /// Lê o progresso até o jogo estar instalado. O FIM é decidido pelo ESTADO, nunca por a
 /// barra ter chegado a 100%: depois do último byte ainda há descompactação.
-fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compartilhado) {
-    let mudar = |muda: &dyn Fn(&mut Andamento)| publicar(r, |x| muda(x.downloads.entry(appid).or_default()));
+///
+/// `externo`: o download não foi pedido pela Vitrine, foi achado na Steam (`vigiar`).
+/// Esse larga o acompanhamento quando a Steam fecha ou desiste do download, em vez de
+/// esperar por ele o dia inteiro.
+fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compartilhado, externo: bool) {
+    // A linha tirada da tela (`Esquecer`) não volta: `false` manda parar de acompanhar.
+    let mudar = |muda: &dyn Fn(&mut Andamento)| {
+        let mut existe = false;
+        publicar(r, |x| if let Some(a) = x.downloads.get_mut(&appid) { muda(a); existe = true; });
+        existe
+    };
+    // A atualização de um jogo instalado some da tela ao terminar; o resto fica "PRONTA".
+    let concluir = || publicar(r, |x| {
+        if x.downloads.get(&appid).is_some_and(|a| a.atualizacao) {
+            x.downloads.remove(&appid);
+        } else if let Some(a) = x.downloads.get_mut(&appid) {
+            a.pct = 100.0;
+            a.fim = Some(Ok(()));
+        }
+    });
+    let largar = || publicar(r, |x| { x.downloads.remove(&appid); });
     let inicio = Instant::now();
     // Carência: logo depois do pedido, a Steam ainda mostra o estado ANTERIOR, que
     // para um app já instalado parece "concluído".
@@ -355,10 +486,12 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
     let filho = aux.and_then(|aux| std::process::Command::new(aux).args([steam, &appid.to_string(), "watch-install", "1000"])
         .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null()).spawn().ok());
+    let mut acabou = false;
     if let Some(mut filho) = filho {
         let _entrada = filho.stdin.take(); // fechar a entrada encerra o auxiliar
         if let Some(saida) = filho.stdout.take() {
             let mut anterior: Option<(u64, u64)> = None;
+            let mut voltas = 0u32;
             for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&linha) else { continue };
                 if v["status"] != "tick" {
@@ -377,41 +510,68 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
                 let at = v["at"].as_u64().unwrap_or(0);
                 let velocidade = anterior.filter(|(t, _)| at > *t).map(|(t, b)| dl.saturating_sub(b) * 1000 / (at - t)).unwrap_or(0);
                 anterior = Some((at, dl));
-                let pct = if pronto { 100.0 } else if usavel && to_dl > 0 { dl as f32 / to_dl as f32 * 100.0 } else { 0.0 };
+                if pronto {
+                    concluir();
+                    acabou = true;
+                    break;
+                }
                 let etapa = etapa_do_download(pausado, usavel && dl >= to_dl && st < to_st, baixando, inicio.elapsed() > carencia, jogo_aberto_na_steam());
-                mudar(&|a| {
-                    a.pct = pct;
+                let existe = mudar(&|a| {
+                    // Sem número confiável: zero no pedido da Vitrine (como era), e o
+                    // último que se sabia (o do manifesto) no download achado na Steam.
+                    if usavel && to_dl > 0 {
+                        a.pct = dl as f32 / to_dl as f32 * 100.0;
+                    } else if !externo {
+                        a.pct = 0.0;
+                    }
                     a.bytes_por_segundo = velocidade;
                     a.pausado = pausado;
                     a.etapa = etapa.into();
-                    if pronto {
-                        a.fim = Some(Ok(()));
-                    }
                 });
-                if pronto || inicio.elapsed() > Duration::from_secs(12 * 3600) {
+                // Cancelado na Steam: o manifesto some (ou deixa de dizer "em andamento").
+                voltas += 1;
+                let desistiu = externo && voltas % 10 == 0 && !baixando && !pausado
+                    && manifesto(appid).is_none_or(|m| !m.em_andamento());
+                if desistiu {
+                    largar();
+                }
+                if !existe || desistiu || inicio.elapsed() > Duration::from_secs(12 * 3600) {
+                    acabou = true;
                     break;
                 }
             }
         }
         let _ = filho.kill();
         let _ = filho.wait();
-        if r.lock().unwrap_or_else(|e| e.into_inner()).1.downloads.get(&appid).is_some_and(|a| a.fim.is_some()) {
+        if acabou {
             return;
         }
     }
     // Reserva: o `appmanifest` no disco, de 3 em 3 segundos.
     loop {
         std::thread::sleep(Duration::from_secs(3));
-        if let Some((pct, pronto)) = manifesto(appid) {
-            let pronto = pronto && inicio.elapsed() > carencia;
-            mudar(&|a| {
-                a.pct = if pronto { 100.0 } else { pct };
-                a.etapa = "baixando".into();
-                if pronto {
-                    a.fim = Some(Ok(()));
-                }
+        let lido = manifesto(appid);
+        // O achado na Steam não espera por ela fechada nem pelo download cancelado.
+        if externo && (!steam_aberta() || lido.is_none()) {
+            largar();
+            return;
+        }
+        if let Some(m) = lido {
+            if m.pronto() && inicio.elapsed() > carencia {
+                concluir();
+                return;
+            }
+            if externo && !m.em_andamento() {
+                largar();
+                return;
+            }
+            let existe = mudar(&|a| {
+                a.pct = m.pct;
+                a.bytes_por_segundo = 0;
+                a.pausado = m.pausado();
+                a.etapa = if m.pausado() { "pausado na Steam" } else { "baixando" }.into();
             });
-            if pronto {
+            if !existe {
                 return;
             }
         }
@@ -445,27 +605,69 @@ fn etapa_do_download(pausado: bool, instalando: bool, baixando: bool, esperou: b
 
 /// A Steam tem um jogo aberto agora (`RunningAppID` no registro dela).
 fn jogo_aberto_na_steam() -> bool {
+    dword_da_steam("Software\\Valve\\Steam", "RunningAppID") != 0
+}
+
+/// Um número do registro da Steam (zero se não houver).
+fn dword_da_steam(chave: &str, nome: &str) -> u32 {
     use windows::core::HSTRING;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let (mut valor, mut bytes) = (0u32, 4u32);
-    unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from("Software\\Valve\\Steam"), &HSTRING::from("RunningAppID"), RRF_RT_REG_DWORD, None,
-            Some((&mut valor as *mut u32).cast()), Some(&mut bytes)).is_ok() && valor != 0
+    let lido = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(chave), &HSTRING::from(nome), RRF_RT_REG_DWORD, None,
+            Some((&mut valor as *mut u32).cast()), Some(&mut bytes)).is_ok()
+    };
+    if lido { valor } else { 0 }
+}
+
+/// O que um `appmanifest_<appid>.acf` diz do download. É um ponto de checagem que a
+/// Steam grava de tempos em tempos: serve para achar o download e de reserva, não para
+/// a barra andar (essa vem do auxiliar, byte a byte).
+#[derive(Clone, Debug, PartialEq)]
+struct Manifesto {
+    appid: u32,
+    nome: String,
+    pct: f32,
+    /// `StateFlags`: 4 instalado por inteiro, 256 atualização correndo, 512 pausada,
+    /// 1024 começada.
+    flags: u64,
+}
+
+impl Manifesto {
+    fn instalado(&self) -> bool {
+        self.flags & 4 != 0
+    }
+    fn pausado(&self) -> bool {
+        self.flags & 512 != 0
+    }
+    fn em_andamento(&self) -> bool {
+        self.flags & (256 | 512 | 1024) != 0
+    }
+    /// Instalado por inteiro e sem atualização no meio.
+    fn pronto(&self) -> bool {
+        self.instalado() && !self.em_andamento()
     }
 }
 
-/// (porcentagem, instalado por inteiro) a partir do `appmanifest_<appid>.acf`.
-fn manifesto(appid: u32) -> Option<(f32, bool)> {
+fn ler_manifesto(texto: &str) -> Option<Manifesto> {
+    let pares = crate::installed::parse_vdf(texto);
+    let texto_de = |k: &str| pares.iter().find(|p| p.key == k).map(|p| p.value.as_str());
+    let valor = |k: &str| texto_de(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let appid = valor("appid") as u32;
+    let (feito, total) = (valor("BytesDownloaded"), valor("BytesToDownload"));
+    (appid != 0).then(|| Manifesto {
+        appid,
+        nome: texto_de("name").unwrap_or_default().chars().filter(|c| !matches!(c, '™' | '®' | '©' | '℠')).collect(),
+        pct: if total > 0 { (feito as f32 / total as f32 * 100.0).clamp(0.0, 100.0) } else { 0.0 },
+        flags: valor("StateFlags"),
+    })
+}
+
+fn manifesto(appid: u32) -> Option<Manifesto> {
     let raiz = crate::installed::steam_root()?;
     let arquivo = crate::installed::steam_libraries(&raiz).into_iter()
         .map(|l| l.join(format!("appmanifest_{appid}.acf"))).find(|p| p.is_file())?;
-    let texto = std::fs::read_to_string(arquivo).ok()?;
-    let pares = crate::installed::parse_vdf(&texto);
-    let valor = |k: &str| pares.iter().find(|p| p.key == k).and_then(|p| p.value.parse::<u64>().ok()).unwrap_or(0);
-    let (feito, total, flags) = (valor("BytesDownloaded"), valor("BytesToDownload"), valor("StateFlags"));
-    let pct = if total > 0 { feito as f32 / total as f32 * 100.0 } else { 0.0 };
-    // 4 = totalmente instalado; 1024/256 = atualização em andamento.
-    Some((pct, flags & 4 != 0 && flags & (256 | 1024) == 0))
+    ler_manifesto(&std::fs::read_to_string(arquivo).ok()?)
 }
 
 /* ------------------------------------------------------------------------ */
@@ -688,6 +890,23 @@ mod tests {
         // A sessão antiga, sem cookies, continua abrindo.
         let antiga: Sessao = serde_json::from_str(r#"{"steamid":"1","token":"t"}"#).unwrap();
         assert!(antiga.cookies.is_empty());
+    }
+
+    #[test]
+    fn o_manifesto_diz_o_que_a_steam_esta_baixando() {
+        let acf = |flags: u32, feito: u64, total: u64| format!(
+            "\"AppState\"\n{{\n\t\"appid\"\t\t\"367520\"\n\t\"name\"\t\t\"Hollow Knight\u{2122}\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"BytesToDownload\"\t\t\"{total}\"\n\t\"BytesDownloaded\"\t\t\"{feito}\"\n}}\n");
+        // Instalação nova, pela metade.
+        let m = ler_manifesto(&acf(1026, 500, 1000)).unwrap();
+        assert_eq!((m.appid, m.nome.as_str(), m.pct), (367_520, "Hollow Knight", 50.0));
+        assert!(m.em_andamento() && !m.instalado() && !m.pausado() && !m.pronto());
+        // Atualização de um jogo instalado, pausada.
+        let m = ler_manifesto(&acf(4 | 2 | 512, 0, 1000)).unwrap();
+        assert!(m.em_andamento() && m.instalado() && m.pausado() && !m.pronto());
+        // Instalado e parado: não é download. Atualização só agendada (6) também não.
+        assert!(ler_manifesto(&acf(4, 1000, 1000)).unwrap().pronto());
+        assert!(!ler_manifesto(&acf(6, 0, 0)).unwrap().em_andamento());
+        assert!(ler_manifesto("lixo").is_none());
     }
 
     #[test]
