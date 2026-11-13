@@ -23,6 +23,7 @@
 mod shell_link;
 mod wake;
 mod fan_nct;
+mod atalhos;
 mod fans;
 mod midia_som;
 mod console_model;
@@ -2861,6 +2862,12 @@ unsafe fn run() -> windows::core::Result<()> {
     /* AS VENTOINHAS usam o mesmo ajudante: com uma escolha guardada (bomba ou fans fora
      * do automático), ele é iniciado também — e, como o EasyFPS, nunca com o aviso do
      * Windows na abertura. */
+    /* OS ATALHOS DOS JOGOS INSTALADOS (Steam e área de trabalho): a lista é conferida a
+     * cada 30 s e mandada ao serviço só quando muda; ele cria o que falta, uma vez por jogo. */
+    let atalhos_srv = (!background_test && shot.is_none()).then(atalhos::Servico::start);
+    let mut atalhos_at = std::time::Instant::now() - std::time::Duration::from_secs(25);
+    let mut atalhos_enviados: Vec<atalhos::Jogo> = Vec::new();
+    let mut atalhos_appids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut ventoinhas = fans::Fans::new(if background_test { fans::Choice::default() } else { fans::load() });
     let mut easy = easyfps::EasyFps::new(preferences.easyfps && !background_test, ventoinhas.choice.active());
     ui.easyfps_on = easy.enabled;
@@ -4394,6 +4401,18 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Err(e) = hud.tick(&atlas,&fonts,readout.as_ref().filter(|_| hud_wanted)) { eprintln!("easyfps: {e}"); easy_hud = None; }
             }
             if !easy.enabled { easy_hud = None; }
+            if let Some(srv) = atalhos_srv.as_ref() {
+                if atalhos_at.elapsed() >= std::time::Duration::from_secs(30) {
+                    atalhos_at = std::time::Instant::now();
+                    let jogos = jogos_para_atalho(&lib, &mut atalhos_appids);
+                    let em_jogo = active_game.is_some();
+                    if jogos != atalhos_enviados || em_jogo {
+                        srv.conferir(jogos.clone(), em_jogo);
+                        atalhos_enviados = jogos;
+                    }
+                }
+                if let Some(frase) = srv.aviso.lock().unwrap_or_else(|e| e.into_inner()).take() { ui.status = frase; dirty = true; }
+            }
             /* A PÁGINA DAS VENTOINHAS: as leituras do ajudante (ligado por quem for) e se
              * outro programa de ventoinhas está aberto (conferido a cada 3 s). */
             let fans_open = ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Fans&&VISIVEL.with(std::cell::Cell::get);
@@ -10637,6 +10656,29 @@ fn jogo_de_save(lib: &library::Library, g: usize, xbox_title: Option<u64>) -> sa
         pasta,
         alvo,
     }
+}
+
+/// Os jogos instalados que abrem por um executável: os que ganham atalho na Steam e na área
+/// de trabalho. O número da Steam vem da capa do catálogo ou dos arquivos do jogo (lidos
+/// uma vez por executável).
+fn jogos_para_atalho(lib: &library::Library, appids: &mut std::collections::HashMap<String, u32>) -> Vec<atalhos::Jogo> {
+    let mut saida = Vec::new();
+    for g in 0..lib.len() {
+        if matches!(lib.source[g], library::Source::Steam | library::Source::Catalogue | library::Source::Xbox) { continue; }
+        let alvo = lib.target(g);
+        if !installed::is_playable_local_target(alvo) { continue; }
+        let capa = lib.cover_key(g);
+        let appid = *appids.entry(alvo.to_ascii_lowercase()).or_insert_with(|| {
+            steam::appid_da_capa(capa).or_else(|| {
+                let pasta = std::path::Path::new(alvo).parent()?;
+                saves::appid_da_pasta(&saves::raiz_do_jogo(pasta))
+            }).unwrap_or(0)
+        });
+        saida.push(atalhos::Jogo { nome: lib.title(g).to_owned(), exe: std::path::PathBuf::from(alvo), appid, capa: capa.to_owned() });
+    }
+    saida.sort_by(|a, b| a.exe.cmp(&b.exe));
+    saida.dedup_by(|a, b| a.exe == b.exe);
+    saida
 }
 
 /// O jogo da ficha para o RenoDX: a pasta onde ele está instalado e o executável, quando se sabe.

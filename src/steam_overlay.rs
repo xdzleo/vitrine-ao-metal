@@ -161,6 +161,28 @@ pub fn aplicar(desligar: bool, reabrir: bool) -> Result<bool, String> {
     erro.map_or(Ok(true), Err)
 }
 
+/// Faz `f` com a Steam fechada, porque ela regrava os arquivos dela ao fechar (ver o topo).
+/// Se ela estiver aberta: com `pode_fechar`, fecha do jeito normal, faz e reabre em segundo
+/// plano; sem, não faz nada (`None`). Também `None` se ela não fechar a tempo.
+pub fn com_steam_fechada<T>(pode_fechar: bool, f: impl FnOnce() -> T) -> Option<T> {
+    let _vez = OCUPADO.lock().unwrap_or_else(|e| e.into_inner());
+    let raiz = crate::installed::steam_root()?;
+    let estava_aberta = steam_aberta();
+    if estava_aberta {
+        if !pode_fechar { return None; }
+        steam(&raiz, &["-shutdown"]);
+        let limite = Instant::now() + Duration::from_secs(40);
+        while steam_aberta() {
+            if Instant::now() > limite { return None; }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let saida = f();
+    if estava_aberta { steam(&raiz, &["-silent"]); }
+    Some(saida)
+}
+
 /// Antes de abrir um jogo pela Steam, com a opção ligada.
 pub fn antes_do_jogo(alvo: &str) -> Result<(), String> {
     if !desligado() || !alvo.to_ascii_lowercase().starts_with("steam://") { return Ok(()); }
