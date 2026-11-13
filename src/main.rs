@@ -3906,7 +3906,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.recomp_sel = ui.recomp_sel.min(recomp_screen::visiveis(&ui).len().saturating_sub(1));
                 if let Some(chave) = em_foco { recomp_screen::focar(&mut ui, &chave); }
                 recomp_capas_tela.clear();
-                if recomp_na_biblioteca(&mut lib, &ui.recomp) {
+                if let Some(capas) = recomp_na_biblioteca(&mut lib, &ui.recomp) {
+                    if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                     covers_dirty = true;
                     order = lib.sorted_by_title();
                     visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
@@ -10938,18 +10939,29 @@ fn recomp_candidatos(lib: &library::Library) -> Vec<(String, std::path::PathBuf)
         .collect()
 }
 
+/// O nome do port na biblioteca: o do jogo, com o do port entre parênteses
+/// ("The Legend of Zelda: Ocarina of Time (Hookshot)"). Só o do port escondia o jogo:
+/// buscar "ocarina" não achava o Hookshot.
+fn nome_do_port(l: &recomp::Linha) -> String {
+    let jogo = l.jogo.trim();
+    let port = l.titulo.trim();
+    if jogo.is_empty() || port.to_lowercase().contains(&jogo.to_lowercase()) { port.to_string() }
+    else if port.is_empty() { jogo.to_string() }
+    else { format!("{jogo} ({port})") }
+}
+
 /// Os ports instalados entram na biblioteca como jogos (`Source::Recomp`), com o atalho
-/// de jogar como alvo: aparecem na Home, contam tempo de jogo e abrem como qualquer
-/// outro. Devolve se a biblioteca mudou.
-fn recomp_na_biblioteca(lib: &mut library::Library, r: &recomp::Retrato) -> bool {
-    let mut quer: Vec<(String, String)> = r.jogos.iter().filter(|l| l.instalado())
-        .filter_map(|l| l.jogar.first().map(|j| (l.titulo.clone(), j.1.clone()))).collect();
-    let mut tem: Vec<(String, String)> = (0..lib.len()).filter(|&i| lib.source[i] == library::Source::Recomp)
-        .map(|i| (lib.title(i).to_owned(), lib.target(i).to_owned())).collect();
+/// de jogar como alvo e a capa do catálogo: aparecem na Home, contam tempo de jogo e
+/// abrem como qualquer outro. Devolve as capas a pedir quando a biblioteca mudou.
+fn recomp_na_biblioteca(lib: &mut library::Library, r: &recomp::Retrato) -> Option<Vec<String>> {
+    let mut quer: Vec<(String, String, String)> = r.jogos.iter().filter(|l| l.instalado())
+        .filter_map(|l| l.jogar.first().map(|j| (nome_do_port(l), j.1.clone(), l.capa.clone()))).collect();
+    let mut tem: Vec<(String, String, String)> = (0..lib.len()).filter(|&i| lib.source[i] == library::Source::Recomp)
+        .map(|i| (lib.title(i).to_owned(), lib.target(i).to_owned(), lib.cover_key(i).to_owned())).collect();
     quer.sort();
     tem.sort();
     if quer == tem {
-        return false;
+        return None;
     }
     let antigos: std::collections::HashMap<String, usize> = (0..lib.len())
         .filter(|&i| lib.source[i] == library::Source::Recomp).map(|i| (lib.target(i).to_owned(), i)).collect();
@@ -10959,16 +10971,27 @@ fn recomp_na_biblioteca(lib: &mut library::Library, r: &recomp::Retrato) -> bool
             lib.copy_entry(i, &mut novo);
         }
     }
-    for (nome, alvo) in quer {
-        match antigos.get(&alvo) {
-            Some(&i) => lib.copy_entry(i, &mut novo),
-            None => {
-                let n = novo.len();
-                novo.push(&nome, library::Source::Recomp, 0, 0);
-                novo.set_target(n, &alvo);
+    let mut capas = Vec::new();
+    for (nome, alvo, capa) in quer {
+        // O tempo de jogo, o favorito e a última vez vêm da entrada de antes (pelo alvo),
+        // mesmo quando o nome ou a capa mudaram.
+        let n = match antigos.get(&alvo) {
+            Some(&i) => {
+                let n = novo.push(&nome, library::Source::Recomp, lib.minutes[i], lib.title_id[i]);
+                novo.last_played[n] = lib.last_played[i];
+                novo.favorite[n] = lib.favorite[i];
+                novo.completion[n] = lib.completion[i];
+                novo.unlocked[n] = lib.unlocked[i];
+                novo.total[n] = lib.total[i];
+                if lib.cover_key(i) == capa { novo.cover[n] = lib.cover[i]; }
+                n
             }
-        }
+            None => novo.push(&nome, library::Source::Recomp, 0, 0),
+        };
+        novo.set_target(n, &alvo);
+        novo.set_cover_key(n, &capa);
+        if !capa.is_empty() { capas.push(capa); }
     }
     *lib = novo;
-    true
+    Some(capas)
 }
