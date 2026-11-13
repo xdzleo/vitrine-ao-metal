@@ -10,7 +10,10 @@ pub struct Game {
     pub xbox_id: Option<u64>,
     pub xbox_account: String,
 }
-pub enum Command { Launch(Game), Resume, ProcessExited, Shutdown, Close, Capture(crate::game_capture::Kind), Metrics }
+pub enum Command { Launch(Game), Resume, ProcessExited, Shutdown, Close, Capture(crate::game_capture::Kind), Metrics,
+    /// Há uma janela desta abertura na tela esperando a pessoa (um launcher que
+    /// a sessão não enxerga, por morar fora da pasta do jogo): o prazo recomeça.
+    Hold }
 #[derive(Debug)]
 pub enum Event { ResumeTarget(crate::bridge_model::Target,u64), Launcher(crate::bridge_model::Target), TimedOut(String), Preparing(String,u8), Notice(String), Capture(crate::bridge_model::Target,crate::game_capture::Kind), Metrics(Metrics), Started(Game), Recovered(Game), History(std::collections::BTreeMap<String,crate::session_store::Played>), Ended, Error(String) }
 static FOCUS_EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -80,6 +83,7 @@ impl Service {
                         }
                     },
                     Some((_,Command::Metrics))=>{let _=events.send(Event::Metrics(meter.sample(active.as_ref())));},
+                    Some((_,Command::Hold))=>{if let Some(s)=active.as_mut(){if !s.started{s.waiting=Instant::now();}}},
                     Some((_,Command::Capture(kind)))=>{
                         let target=active.as_ref().and_then(Session::window);
                         if let Some(target)=target{let _=events.send(Event::Capture(target,kind));}

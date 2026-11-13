@@ -796,6 +796,82 @@ fn eh_reshade_nosso(caminho: &Path) -> bool {
     })
 }
 
+/// Põe uma chave do `ReShade.ini` num valor, trocando a linha se ela já existir.
+fn ini_definir(ini: &Path, secao: &str, chave: &str, valor: &str) {
+    let texto = std::fs::read_to_string(ini).unwrap_or_default();
+    let nova = ini_com(&texto, secao, chave, valor);
+    if nova != texto {
+        let _ = std::fs::write(ini, nova);
+    }
+}
+
+/// O texto do `.ini` com a chave no valor pedido. Puro, para testar.
+fn ini_com(texto: &str, secao: &str, chave: &str, valor: &str) -> String {
+    let quebra = if texto.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut linhas: Vec<String> = texto.lines().map(str::to_string).collect();
+    let cab = format!("[{secao}]");
+    let linha = format!("{chave}={valor}");
+    match linhas.iter().position(|l| l.trim().eq_ignore_ascii_case(&cab)) {
+        Some(i) => {
+            let fim = linhas[i + 1..].iter().position(|l| l.trim_start().starts_with('[')).map_or(linhas.len(), |k| i + 1 + k);
+            match (i + 1..fim).find(|&k| linhas[k].split('=').next().is_some_and(|n| n.trim().eq_ignore_ascii_case(chave))) {
+                Some(k) => linhas[k] = linha,
+                None => {
+                    // Antes das linhas em branco que fecham a seção.
+                    let mut em = fim;
+                    while em > i + 1 && linhas[em - 1].trim().is_empty() { em -= 1; }
+                    linhas.insert(em, linha);
+                }
+            }
+        }
+        None => {
+            if linhas.last().is_some_and(|l| !l.trim().is_empty()) { linhas.push(String::new()); }
+            linhas.push(cab);
+            linhas.push(linha);
+        }
+    }
+    let mut saida = linhas.join(quebra);
+    saida.push_str(quebra);
+    saida
+}
+
+/// A tecla que abre o overlay do ReShade, como o `.ini` guarda: (tecla, Ctrl, Shift, Alt).
+/// Sem a linha, é a Home (36), o padrão dele.
+pub fn tecla_do_overlay(ini: &str) -> [u16; 4] {
+    let valor = ini.lines().find_map(|l| {
+        let (chave, valor) = l.split_once('=')?;
+        chave.trim().eq_ignore_ascii_case("KeyOverlay").then(|| valor.trim().to_string())
+    });
+    let mut combo = [36u16, 0, 0, 0];
+    if let Some(v) = valor {
+        for (k, parte) in v.split(',').take(4).enumerate() {
+            combo[k] = parte.trim().parse().unwrap_or(if k == 0 { 36 } else { 0 });
+        }
+    }
+    if combo[0] == 0 || combo[0] > 254 { combo[0] = 36; }
+    combo
+}
+
+/// O OVERLAY DO JOGO PELO CONTROLE. O RenoDX, o addon de DLSS e os outros moram no
+/// menu do ReShade, dentro do jogo. O ReShade sabe andar por esse menu com o controle
+/// (direcional, A, B; LB+RB+Start abre e fecha), mas isso vem DESLIGADO
+/// (`GamepadNavigation`), e a única porta era a tecla Home do teclado.
+///
+/// Aqui a navegação por controle é ligada no `ReShade.ini` do jogo, e sai a tecla que
+/// abre o menu, para o menu rápido mandá-la. `None`: o jogo não tem ReShade.
+/// O `.ini` é lido pelo ReShade quando o jogo abre: a chave ligada com o jogo já
+/// aberto vale na próxima abertura (por isso também é ligada na instalação e ao abrir
+/// a ficha).
+pub fn overlay_do_jogo(j: &Jogo) -> Option<[u16; 4]> {
+    let pasta = j.pasta.as_deref()?;
+    let exe = j.exe.clone().filter(|e| e.is_file()).or_else(|| executavel_do_jogo(pasta, &j.nome, None))?;
+    let dir = exe.parent()?;
+    na_pasta(dir).reshade.as_ref()?;
+    let ini = dir.join("ReShade.ini");
+    ini_definir(&ini, "INPUT", "GamepadNavigation", "1");
+    Some(tecla_do_overlay(&std::fs::read_to_string(&ini).unwrap_or_default()))
+}
+
 /// Liga uma chave no `ReShade.ini` só se ela ainda não estiver lá.
 fn ini_garantir(ini: &Path, secao: &str, chave: &str, valor: &str) {
     let texto = std::fs::read_to_string(ini).unwrap_or_default();
@@ -851,6 +927,8 @@ pub fn instalar(entrada: &Entrada, exe: &Path) -> Result<String, String> {
             let ini = pasta.join("ReShade.ini");
             ini_garantir(&ini, "ADDON", "DisabledAddons", "Generic Depth,Effect Runtime Sync");
             ini_garantir(&ini, "OVERLAY", "TutorialProgress", "4");
+            // O menu do ReShade (onde o RenoDX se ajusta) anda pelo controle.
+            ini_definir(&ini, "INPUT", "GamepadNavigation", "1");
             nome
         }
     };
@@ -991,7 +1069,12 @@ impl Servico {
                 if !cat.as_ref().is_some_and(|c| c.is_ok()) { cat = Some(catalogo()); }
                 let c_ref = cat.as_ref().unwrap();
                 let estado = match c {
-                    Comando::Consultar(j) => consultar(&j, c_ref).0,
+                    Comando::Consultar(j) => {
+                        // Ficha aberta: se o jogo já tem ReShade, o menu dele anda pelo controle
+                        // na próxima abertura do jogo.
+                        let _ = overlay_do_jogo(&j);
+                        consultar(&j, c_ref).0
+                    }
                     Comando::Instalar(j) => {
                         let (mut e, m) = consultar(&j, c_ref);
                         e.mensagem = match (m, e.exe.clone()) {
@@ -1053,6 +1136,22 @@ mod rede {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn o_overlay_do_reshade_anda_pelo_controle() {
+        // Liga onde não havia, troca onde estava desligado, e não mexe no resto.
+        let novo = super::ini_com("[GENERAL]\r\nEffectSearchPaths=.\\\r\n\r\n[INPUT]\r\nKeyOverlay=36,0,0,0\r\nGamepadNavigation=0\r\n\r\n[OVERLAY]\r\nTutorialProgress=4\r\n", "INPUT", "GamepadNavigation", "1");
+        assert!(novo.contains("[INPUT]\r\nKeyOverlay=36,0,0,0\r\nGamepadNavigation=1\r\n\r\n[OVERLAY]"), "{novo:?}");
+        assert!(!novo.contains("GamepadNavigation=0"));
+        let novo = super::ini_com("[INPUT]\nKeyOverlay=36,0,0,0\n\n[OVERLAY]\nTutorialProgress=4\n", "INPUT", "GamepadNavigation", "1");
+        assert_eq!(novo, "[INPUT]\nKeyOverlay=36,0,0,0\nGamepadNavigation=1\n\n[OVERLAY]\nTutorialProgress=4\n");
+        assert_eq!(super::ini_com("", "INPUT", "GamepadNavigation", "1"), "[INPUT]\nGamepadNavigation=1\n");
+        assert_eq!(super::ini_com("[OVERLAY]\nTutorialProgress=4\n", "INPUT", "GamepadNavigation", "1"), "[OVERLAY]\nTutorialProgress=4\n\n[INPUT]\nGamepadNavigation=1\n");
+        // A tecla do menu: a do .ini, com os modificadores; sem a linha, a Home.
+        assert_eq!(super::tecla_do_overlay("[INPUT]\nKeyOverlay=113,1,0,0\n"), [113, 1, 0, 0]);
+        assert_eq!(super::tecla_do_overlay("[INPUT]\nKeyScreenshot=44,0,0,0\n"), [36, 0, 0, 0]);
+        assert_eq!(super::tecla_do_overlay("KeyOverlay=0,0,0,0"), [36, 0, 0, 0]);
+    }
+
     use super::*;
     use std::path::PathBuf;
 

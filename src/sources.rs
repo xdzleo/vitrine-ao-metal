@@ -35,6 +35,8 @@ pub struct Download {
     pub uris: Vec<String>,
     pub upload_date: Option<String>,
     pub file_size: Option<String>,
+    /// A plataforma, quando a fonte diz ("ps2", "ns", "x360"…; as de PC não dizem).
+    pub platform: String,
 }
 
 /// Uma fonte inteira, como o arquivo dela descreve.
@@ -476,6 +478,8 @@ pub struct Entry {
     pub options: Vec<DownloadOption>,
     /// O identificador da Steam quando o nome casou; zero quando não.
     pub appid: u32,
+    /// A plataforma da primeira opção que diz uma ("ps2"); vazia nas de PC.
+    pub platform: String,
 }
 
 /// Uma opção de download de um jogo do catálogo.
@@ -487,6 +491,8 @@ pub struct DownloadOption {
     pub file_size: String,
     pub upload_date: String,
     pub uri: String,
+    /// A plataforma, como a fonte diz ("ps2"); vazia nas de PC.
+    pub platform: String,
 }
 
 /// O melhor endereço de um repack, não o primeiro: a FitGirl publica a página
@@ -528,9 +534,13 @@ pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) ->
                 file_size: download.file_size.clone().unwrap_or_default(),
                 upload_date: download.upload_date.clone().unwrap_or_default(),
                 uri: uri.clone(),
+                platform: download.platform.clone(),
             };
             match groups.get_mut(&key) {
-                Some(entry) => entry.options.push(option),
+                Some(entry) => {
+                    if entry.platform.is_empty() { entry.platform = option.platform.clone(); }
+                    entry.options.push(option)
+                }
                 None => {
                     let title = appid
                         .and_then(|id| steam.and_then(|index| index.name(id)))
@@ -544,6 +554,7 @@ pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) ->
                             file_size: option.file_size.clone(),
                             cover_url: appid.map(crate::steam::cover_url).unwrap_or_default(),
                             uri,
+                            platform: option.platform.clone(),
                             options: vec![option],
                             appid: appid.unwrap_or(0),
                         },
@@ -607,6 +618,9 @@ pub struct Snapshot {
     /// Nome de jogo → appid da Steam (0: a loja não tem), para a ficha de jogos que
     /// não vêm da Steam (os do Xbox e da Microsoft Store). Ver `Command::Resolver`.
     pub nomes_steam: std::collections::HashMap<String, u32>,
+    /// Nome (e plataforma) → número da ficha do LaunchBox (`launchbox_fichas`), para os jogos
+    /// que a Steam não tem. A chave é `chave_lb(nome, plataforma)`; 0 = não tem.
+    pub nomes_lb: std::collections::HashMap<String, u32>,
 }
 
 /// O que a ficha aberta pede, numa linha própria (ver `Service::send`).
@@ -618,6 +632,8 @@ enum Ficha {
 }
 
 pub enum Command {
+    /// Achar no LaunchBox a ficha de jogos que a Steam não tem: (nome, plataforma da fonte).
+    ResolverLb(Vec<(String, String)>),
     /// Acha o appid da Steam destes nomes (índice local, depois a busca da loja), para
     /// a ficha de um jogo do Xbox ter descrição, arte e galeria. Resposta em `nomes_steam`.
     /// `loja`: também procura na loja da Steam o que o índice não tem (um pedido por nome,
@@ -716,6 +732,8 @@ impl Service {
                      * mapa a cada uso seria pagar de novo por algo que não
                      * muda. */
                     let mut steam: Option<crate::steam::Index> = None;
+                    // O índice das fichas do LaunchBox, carregado no primeiro pedido.
+                    let mut indice_lb: Option<crate::launchbox_fichas::Indice> = None;
 
                     /* AS CAPAS NÃO SEGURAM A FILA. Baixá-las leva minutos, e a linha faz
                      * um comando por vez: clicar em "Install" em várias fontes
@@ -857,6 +875,56 @@ impl Service {
                                     worker.publish(move |s| { s.nomes_steam.insert(nome, appid); });
                                 }
                             }
+                            Command::ResolverLb(pedidos) => {
+                                /* O ÍNDICE DAS FICHAS vem do mesmo download das capas do
+                                 * LaunchBox; sem ele (versão anterior), baixa uma vez. */
+                                if indice_lb.is_none() {
+                                    if !crate::launchbox_fichas::path(catalogue.root()).is_file() && crate::launchbox::stale(catalogue.root()) {
+                                        let aviso = worker.clone();
+                                        crate::launchbox::refresh(catalogue.root(), move |m| aviso.publish(move |s| s.status = m)).await;
+                                        worker.publish(|s| s.status.clear());
+                                    }
+                                    let raiz = catalogue.root().to_path_buf();
+                                    indice_lb = tokio::task::spawn_blocking(move || crate::launchbox_fichas::Indice::load(&raiz)).await.ok().flatten();
+                                }
+                                let mut achados: Vec<(String, u32)> = pedidos.iter().map(|(nome, plataforma)| {
+                                    let id = indice_lb.as_ref()
+                                        .and_then(|i| i.achar(nome, crate::launchbox_fichas::plataforma_do_codigo(plataforma)))
+                                        .map_or(0, |id| crate::launchbox_fichas::PRIMEIRO_NUMERO + id);
+                                    (chave_lb(nome, plataforma), id)
+                                }).collect();
+                                /* JOGO DE PC COM APELIDO NA STEAM: a ficha completa (arte, capturas,
+                                 * conquistas) é a da loja, quando o nome lá é "Nome - Apelido" e o
+                                 * apelido se confirma (ver `steam_pelo_apelido`). Uma busca por
+                                 * jogo, guardada: a resposta, achada ou não, vale para sempre. */
+                                if let Some(indice) = indice_lb.as_ref() {
+                                    let mut buscas = ler_buscas(catalogue.root());
+                                    for ((nome, plataforma), (_, id)) in pedidos.iter().zip(achados.iter_mut()) {
+                                        let pc = plataforma.trim().is_empty() || crate::launchbox_fichas::plataforma_do_codigo(plataforma) == Some("Windows");
+                                        if !pc || *id == 0 {
+                                            continue;
+                                        }
+                                        let marca = format!("apelido:{nome}");
+                                        if let Some(v) = buscas.get(&marca) {
+                                            let guardado = v[0].as_u64().unwrap_or(0) as u32;
+                                            if guardado != 0 { *id = guardado; }
+                                            continue;
+                                        }
+                                        tokio::time::sleep(INTERVALO_BUSCA).await;
+                                        match steam_pelo_apelido(nome, indice, catalogue.root()).await {
+                                            Some((steam_id, achado)) => {
+                                                *id = steam_id;
+                                                if let Some(i) = steam.as_mut() { i.aprender(nome, steam_id, &achado); }
+                                                buscas.insert(nome.clone(), serde_json::json!([steam_id, achado]));
+                                                buscas.insert(marca, serde_json::json!([steam_id, achado]));
+                                            }
+                                            None => { buscas.insert(marca, serde_json::json!([0, ""])); }
+                                        }
+                                        gravar_buscas(catalogue.root(), &buscas);
+                                    }
+                                }
+                                worker.publish(move |s| s.nomes_lb.extend(achados));
+                            }
                             Command::Details(appid) | Command::Prefetch(appid) => {
                                 let info = game_info(&catalogue, appid).await;
                                 worker.publish(move |s| s.details = info);
@@ -989,7 +1057,7 @@ impl Service {
                     /* A ARTE NÃO SEGURA A FILA: ela baixa à parte, e o próximo jogo pedido
                      * não espera o download da arte do anterior. */
                     if let (Some(id), Some(mut i)) = (appid, info) {
-                        if ensure_hero(catalogue.root(), id).await {
+                        if ensure_hero(catalogue.root(), id, &i.fundo).await {
                             i.hero = true;
                             worker.publish(move |s| s.details = Some(i));
                         }
@@ -1537,6 +1605,59 @@ async fn procurar_na_loja(
     gravar_buscas(catalogue.root(), &buscas);
     shared.publish(|s| s.status.clear());
     achados
+}
+
+/// O número na Steam de um jogo de PC cujo nome na loja leva um apelido ("Attack on Titan 2
+/// - A.O.T.2"), só com prova de que é o mesmo jogo:
+///
+/// 1. O APELIDO é um nome alternativo da mesma entrada de PC no LaunchBox ("A.O.T. 2"), ou
+/// 2. a loja diz que é JOGO (não DLC, não vídeo) e o ANO de lançamento bate com o do
+///    LaunchBox. O ano da loja às vezes é o de um relançamento: aí não casa, e a ficha
+///    continua a do LaunchBox. Errar para o lado de não casar é o combinado.
+///
+/// "Attack on Titan - Episode 2" não passa por nenhuma das duas para "Attack on Titan".
+pub(crate) async fn steam_pelo_apelido(titulo: &str, lb: &crate::launchbox_fichas::Indice, raiz: &std::path::Path) -> Option<(u32, String)> {
+    let lb_id = lb.achar(titulo, Some("Windows"))?;
+    let raiz = raiz.to_path_buf();
+    let ficha = tokio::task::spawn_blocking(move || crate::launchbox_fichas::ficha(&raiz, lb_id)).await.ok().flatten()?;
+    if ficha.plataforma != "Windows" {
+        return None;
+    }
+    let ano = ficha.lancamento.get(..4).filter(|a| a.len() == 4 && a.bytes().all(|b| b.is_ascii_digit())).map(str::to_string);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    let termo = crate::steam::candidatos(titulo).pop().unwrap_or_else(|| titulo.to_string());
+    let resposta = client
+        .get("https://store.steampowered.com/api/storesearch/")
+        .query(&[("l", "english"), ("cc", "US"), ("term", termo.as_str())])
+        .send()
+        .await
+        .ok()?;
+    if !resposta.status().is_success() {
+        return None;
+    }
+    let corpo = resposta.bytes().await.ok()?;
+    for (id, nome, apelido) in crate::steam::com_apelido_na_busca(&corpo, titulo) {
+        if lb.e_o_mesmo(&apelido, lb_id) {
+            return Some((id, nome));
+        }
+        let Some(ano) = ano.as_deref() else { continue };
+        let detalhes = client
+            .get("https://store.steampowered.com/api/appdetails")
+            .query(&[("appids", id.to_string().as_str()), ("filters", "basic,release_date")])
+            .send()
+            .await
+            .ok()?;
+        let v: serde_json::Value = detalhes.json().await.ok()?;
+        let d = &v[id.to_string()]["data"];
+        if d["type"].as_str() == Some("game") && d["release_date"]["date"].as_str().is_some_and(|data| data.contains(ano)) {
+            return Some((id, nome));
+        }
+    }
+    None
 }
 
 /// Uma busca só na loja da Steam, pelo nome de um jogo.
@@ -2217,6 +2338,13 @@ pub struct GameInfo {
     pub meta_frase: String,
     /// O selo "Must-play" do Metacritic.
     pub meta_must: bool,
+    /// A arte de fundo quando ela não é a da Steam (ficha do LaunchBox).
+    pub fundo: String,
+    /// A plataforma, no nome do LaunchBox ("Sony Playstation 2"); vazia nas da Steam.
+    pub plataforma: String,
+    /// A lista inteira de conquistas que veio de fora da Steam (Exophase): nome, descrição,
+    /// ícone e quantos por cento dos jogadores têm.
+    pub lista_conquistas: Vec<(String, String, String, f32)>,
 }
 
 /// A chave que o próprio site do Metacritic usa para ler o servidor dele.
@@ -2309,6 +2437,12 @@ fn frase_do_metacritic(frase: &str) -> &str {
 /// resposta só vale se for do jogo com este nome. Um nome parecido de outro jogo não
 /// empresta a nota.
 pub fn aplicar_metacritic(info: &mut GameInfo, jogo: Option<&[u8]>, usuarios: Option<&[u8]>, conferir: Option<&str>) {
+    aplicar_metacritic_em(info, jogo, usuarios, conferir, &["PC"]);
+}
+
+/// A nota da crítica da primeira plataforma da lista que tiver nota (a de PC nos jogos da
+/// Steam; "PlayStation 2" num jogo de PS2), senão a geral.
+pub fn aplicar_metacritic_em(info: &mut GameInfo, jogo: Option<&[u8]>, usuarios: Option<&[u8]>, conferir: Option<&str>, plataformas: &[&str]) {
     let ler = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok().map(|v| v["data"]["item"].clone());
     if let Some(nome) = conferir {
         let titulo = jogo.and_then(ler).and_then(|i| i["title"].as_str().map(so_letras)).unwrap_or_default();
@@ -2317,7 +2451,9 @@ pub fn aplicar_metacritic(info: &mut GameInfo, jogo: Option<&[u8]>, usuarios: Op
         }
     }
     if let Some(item) = jogo.and_then(ler) {
-        let pc = item["platforms"].as_array().and_then(|l| l.iter().find(|p| p["name"] == "PC")).map(|p| &p["criticScoreSummary"]);
+        let pc = plataformas.iter().find_map(|nome| item["platforms"].as_array()
+            .and_then(|l| l.iter().find(|p| p["name"] == *nome && p["criticScoreSummary"]["score"].as_u64().unwrap_or(0) > 0))
+            .map(|p| &p["criticScoreSummary"]));
         let resumo = pc.filter(|r| r["score"].as_u64().unwrap_or(0) > 0).unwrap_or(&item["criticScoreSummary"]);
         let nota = resumo["score"].as_u64().unwrap_or(0).min(100) as u8;
         if nota > 0 {
@@ -2335,6 +2471,36 @@ pub fn aplicar_metacritic(info: &mut GameInfo, jogo: Option<&[u8]>, usuarios: Op
             info.meta_avaliacoes = total.min(u32::MAX as u64) as u32;
         }
     }
+}
+
+/// Os extras de um jogo de console (ficha do LaunchBox): Metacritic da plataforma,
+/// HowLongToBeat pela busca do nome e as conquistas do Exophase (ver `extras_console`).
+pub(crate) async fn extras_de_console(client: &reqwest::Client, info: &mut GameInfo) {
+    let nomes = crate::extras_console::nomes(&info.plataforma);
+    let nome = info.name.clone();
+    let slug = slug_do_titulo(&nome);
+    let pedir = |url: String| async move {
+        let r = client.get(url).timeout(std::time::Duration::from_secs(6)).send().await.ok()?;
+        if !r.status().is_success() { return None; }
+        r.bytes().await.ok()
+    };
+    let jogo = async { if slug.is_empty() { None } else { pedir(format!("https://backend.metacritic.com/games/metacritic/{slug}/web?apiKey={METACRITIC_CHAVE}")).await } };
+    let usuarios = async { if slug.is_empty() { None } else { pedir(format!("https://backend.metacritic.com/reviews/metacritic/user/games/{slug}/stats/web?apiKey={METACRITIC_CHAVE}")).await } };
+    let (jogo, usuarios, hltb, conquistas) = tokio::join!(
+        jogo,
+        usuarios,
+        crate::extras_console::hltb(client, &nome, nomes.hltb),
+        crate::extras_console::conquistas(&nome, nomes.exophase),
+    );
+    // A nota da plataforma do jogo; sem ela, nada (a de outra plataforma enganaria).
+    if !nomes.metacritic.is_empty() {
+        aplicar_metacritic_em(info, jogo.as_deref(), usuarios.as_deref(), Some(&nome), nomes.metacritic);
+    }
+    info.hltb = hltb;
+    info.achievements_total = conquistas.len() as u32;
+    info.achievements = conquistas.iter().take(12).map(|(n, _, i, _)| (n.clone(), i.clone())).collect();
+    info.lista_conquistas = conquistas;
+    info.extras = true;
 }
 
 /// O HowLongToBeat e o Metacritic da ficha ABERTA. Fica fora de `baixar_ficha` de
@@ -2858,6 +3024,28 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
     if appid == 0 {
         return None;
     }
+    if crate::launchbox_fichas::e_do_launchbox(appid) {
+        let raiz = catalogue.root().to_path_buf();
+        let id = appid - crate::launchbox_fichas::PRIMEIRO_NUMERO;
+        /* GUARDADA COMO A DA STEAM, uma semana: a ficha sai do disco, mas os extras
+         * (Metacritic, tempo para zerar, conquistas) vêm da rede. */
+        let pasta = catalogue.root().join("detalhes-v3");
+        let _ = std::fs::create_dir_all(&pasta);
+        let guardada = pasta.join(format!("{appid}.json"));
+        let fresca = std::fs::metadata(&guardada).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|i| i.as_secs() < 7 * 24 * 3600);
+        if fresca {
+            if let Some(info) = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|i| i.extras) {
+                return Some(info);
+            }
+        }
+        let f = tokio::task::spawn_blocking(move || crate::launchbox_fichas::ficha(&raiz, id)).await.ok().flatten()?;
+        let mut info = ficha_do_launchbox(appid, f);
+        if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"))).build() {
+            extras_de_console(&client, &mut info).await;
+        }
+        let _ = std::fs::write(&guardada, serde_json::to_vec(&info).unwrap_or_default());
+        return Some(info);
+    }
     // "-v2": as fichas guardadas antes das conquistas não têm o campo e
     // ficariam uma semana sem ele.
     let dir = catalogue.root().join("detalhes-v3");
@@ -3005,6 +3193,31 @@ pub fn hero_cache(catalogue_root: &std::path::Path) -> crate::covers::Cache {
     )
 }
 
+/// A chave de um jogo em `Snapshot::nomes_lb`.
+pub fn chave_lb(nome: &str, plataforma: &str) -> String {
+    format!("{nome}\u{1}{plataforma}")
+}
+
+/// A ficha da tela a partir da do LaunchBox: descrição, datas, estúdio, gêneros, capturas
+/// e a arte de fundo (a capa de fundo do LaunchBox, senão a primeira captura).
+pub fn ficha_do_launchbox(appid: u32, f: crate::launchbox_fichas::FichaLb) -> GameInfo {
+    let fundo = if f.fundo.is_empty() { f.capturas.first().cloned().unwrap_or_default() } else { f.fundo.clone() };
+    GameInfo {
+        appid,
+        name: f.nome,
+        description: f.resumo,
+        developers: f.desenvolvedora,
+        publishers: f.publicadora,
+        release: crate::launchbox_fichas::data_por_extenso(&f.lancamento),
+        year: f.lancamento.get(..4).unwrap_or("").to_string(),
+        genres: f.generos.split(';').map(str::trim).filter(|g| !g.is_empty()).collect::<Vec<_>>().join(", "),
+        screenshots: f.capturas,
+        plataforma: f.plataforma,
+        fundo,
+        ..Default::default()
+    }
+}
+
 /// A chave da arte de um jogo no cache.
 pub fn hero_key(appid: u32) -> String {
     format!("steam-hero:{appid}")
@@ -3013,13 +3226,19 @@ pub fn hero_key(appid: u32) -> String {
 /// Garante a arte horizontal do jogo no cache: o `library_hero.jpg` da
 /// Steam, sem texto por cima, reduzido e comprimido uma vez. Devolve se ela
 /// está pronta.
-async fn ensure_hero(raiz: &std::path::Path, appid: u32) -> bool {
+async fn ensure_hero(raiz: &std::path::Path, appid: u32, fundo: &str) -> bool {
     let cache = hero_cache(raiz);
     let key = hero_key(appid);
     if cache.get(&key).is_some() {
         return true;
     }
-    let url = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg");
+    // Ficha do LaunchBox: a arte de fundo dela; senão, a da Steam pelo número.
+    let url = if crate::launchbox_fichas::e_do_launchbox(appid) {
+        if fundo.is_empty() { return false; }
+        fundo.to_string()
+    } else {
+        format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg")
+    };
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
@@ -3098,6 +3317,30 @@ mod testes_capas_switch_2 {
             let origem = if t.options.first().and_then(|o| ns2.cover(&o.title)).or_else(|| ns2.cover(&t.title)).is_some() { "caixa NS2 LaunchBox" }
                 else if t.cover_url.contains("nintendo.com") { "Nintendo" } else if t.cover_url.is_empty() { "SEM CAPA" } else { "LaunchBox por nome" };
             println!("{} | {} | {}", t.title, origem, t.cover_url);
+        }
+    }
+}
+
+#[cfg(test)]
+mod apelido_ao_vivo {
+    /// `cargo test apelido_ao_vivo -- --ignored --nocapture`: usa as fichas do LaunchBox
+    /// desta máquina e a loja da Steam de verdade.
+    #[test]
+    #[ignore = "usa a rede e as fichas do LaunchBox guardadas nesta máquina"]
+    fn casa_so_com_prova() {
+        let raiz = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Vitrine");
+        let lb = crate::launchbox_fichas::Indice::load(&raiz).expect("fichas do LaunchBox");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (titulo, esperado) in [
+            ("Attack on Titan 2", Some(601050)),
+            ("Attack on Titan 2 (DODI Repack)", Some(601050)),
+            ("Attack on Titan", None),
+            ("Attack on Titan: Wings of Freedom", None),
+        ] {
+            let achado = rt.block_on(super::steam_pelo_apelido(titulo, &lb, &raiz));
+            println!("{titulo} -> {achado:?}");
+            assert_eq!(achado.map(|(id, _)| id), esperado, "{titulo}");
+            std::thread::sleep(std::time::Duration::from_millis(1600));
         }
     }
 }

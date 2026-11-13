@@ -623,6 +623,7 @@ pub fn draw(
             use crate::console_model::{QuickItem, QUICK_ITEMS};
             let label_of = |item: QuickItem| match item {
                 QuickItem::Resume => "Retomar jogo",
+                QuickItem::Overlay => "Overlay do jogo · RenoDX e DLSS",
                 QuickItem::Home => "Ir para Home",
                 QuickItem::Volume => "Volume",
                 QuickItem::Mute => if ui.audio.muted { "Reativar áudio" } else { "Silenciar áudio" },
@@ -654,11 +655,14 @@ pub fn draw(
                     let enabled = match item {
                         QuickItem::Resume | QuickItem::CloseGame | QuickItem::Screenshot | QuickItem::Record => !ui.running_name.is_empty() && !ui.capture.busy,
                         QuickItem::Volume | QuickItem::Mute => ui.audio.available,
+                        // Só com o jogo aberto e o ReShade na pasta dele.
+                        QuickItem::Overlay => !ui.running_name.is_empty() && ui.overlay_jogo,
                         _ => true,
                     };
                     let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
                     let glyph = match item {
                         QuickItem::Resume => icon::PLAY,
+                        QuickItem::Overlay => icon::MONITOR,
                         QuickItem::Home => icon::HOME,
                         QuickItem::Volume => icon::VOLUME,
                         QuickItem::Mute => if ui.audio.muted { icon::VOLUME } else { icon::MUTE },

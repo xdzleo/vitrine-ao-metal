@@ -40,6 +40,9 @@ pub enum Command {
     /// nothing on that screen can trap someone holding only a controller. A
     /// window just closed with LB+RB stays suppressed and is not reopened.
     Present(Target),
+    /// The presented window is no longer on screen (hidden, minimized, gone):
+    /// same as its destruction. It is not suppressed; it may come back.
+    Lost(Target),
     Manual,
     Inspect,
     Act {
@@ -701,6 +704,14 @@ impl Worker {
                     Command::Present(t) => {
                         if t.hwnd != self.suppressed && self.active.as_ref().is_none_or(|a| !a.same_window(&t)) {
                             self.present(t);
+                        }
+                    }
+                    Command::Lost(t) => {
+                        if self.active.as_ref().is_some_and(|a| a.same_window(&t)) {
+                            match self.parent.take().filter(|p| bridge_win::check(p).is_ok() && IsWindowVisible(bridge_win::hwnd(p)).as_bool()) {
+                                Some(parent) => self.open(parent),
+                                None => self.close(),
+                            }
                         }
                     }
                     Command::TestTarget(t) => {

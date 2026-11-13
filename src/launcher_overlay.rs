@@ -14,7 +14,52 @@ pub struct Stage {
     size:(i32,i32),
     /// Onde o último pedido (assíncrono) vai deixá-la, e até quando esperar por ele.
     expected:Option<([i32;4],std::time::Instant)>,
+    /// Quantas vezes já se pediu "sempre no topo" a ela, e quando foi a última.
+    asked:(u8,Option<std::time::Instant>),
     pub view:View,
+}
+
+/// Quantas vezes pedir "sempre no topo" a uma janela que o derruba. Depois disso
+/// as duas ficam fora do topo (a barra de tarefas pode aparecer, a janela não some).
+const TOPMOST_REQUESTS:u8=6;
+
+unsafe fn topmost(hwnd:HWND)->bool{GetWindowLongPtrW(hwnd,GWL_EXSTYLE) as u32&WS_EX_TOPMOST.0!=0}
+
+/// `source` está por cima de `dashboard` na ordem das janelas do Windows.
+///
+/// Sobe a partir da dashboard: o que está por cima dela são poucas janelas (as
+/// "sempre no topo" e a apresentada). O limite é só para a ordem que muda no
+/// meio da leitura nunca prender o laço.
+unsafe fn above(source:HWND,dashboard:HWND)->bool{
+    let mut at=dashboard;
+    for _ in 0..2048{
+        match GetWindow(at,GW_HWNDPREV){
+            Ok(previous) if !previous.0.is_null()=>{if previous==source{return true;}at=previous;}
+            _=>return false,
+        }
+    }
+    false
+}
+
+/// A janela existe mas o Windows não a mostra (outra área de trabalho, app suspenso).
+unsafe fn cloaked(hwnd:HWND)->bool{
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute,DWMWA_CLOAKED};
+    let mut value=0u32;
+    DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,&mut value as *mut _ as *mut _,4).is_ok()&&value!=0
+}
+
+/// O que fazer com a dashboard para a janela apresentada ficar à vista:
+/// (entrar na faixa "sempre no topo", ir para logo atrás da janela).
+///
+/// A DASHBOARD É A JANELA QUE A GENTE MANDA. Pedir "sempre no topo" à janela dos
+/// outros é só um pedido: o launcher do Cyberpunk (Qt) o desfaz sozinho ao
+/// terminar de carregar, e ficava ATRÁS da dashboard — a moldura cinza vazia no
+/// meio da tela. Então a regra é da dashboard: ela fica logo atrás da janela
+/// apresentada, na faixa em que essa janela estiver. No topo junto com ela (aí a
+/// barra de tarefas não cobre a tela do console), fora do topo junto com ela.
+fn order(is_above:bool,source_top:bool,dashboard_top:bool,want_top:bool)->(bool,bool){
+    let enter=source_top&&!dashboard_top&&(want_top||!is_above);
+    (enter,enter||!is_above)
 }
 
 /// O que se vê da janela, em coordenadas de tela, e o retângulo inteiro dela.
@@ -77,7 +122,7 @@ impl Stage {
         // unrelated foreground app can still cover both; neither is topmost.
         // ASYNCWINDOWPOS keeps a hung external window out of the DX12 thread.
         SetWindowPos(dashboard,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE).map_err(|_|"Não foi possível abrir o painel")?;
-        let mut stage=Self{target:target.clone(),original:(!iconic&&!was_zoomed).then_some(window),was_zoomed,resized:false,size:(0,0),expected:None,
+        let mut stage=Self{target:target.clone(),original:(!iconic&&!was_zoomed).then_some(window),was_zoomed,resized:false,size:(0,0),expected:None,asked:(0,None),
             view:View{rect:[0.;4],title:target.title.clone(),mouse}};
         if iconic||was_zoomed{let _=ShowWindowAsync(source,SW_RESTORE);}
         else if !stage.place(dashboard,true){return Err("Não foi possível posicionar o launcher".into());}
@@ -129,10 +174,43 @@ impl Stage {
     }
     /// The presented native window (for closing it with LB+RB).
     pub fn target(&self)->&Target{&self.target}
-    /// Keep the presented window above a topmost dashboard (which is topmost
-    /// so the taskbar does not cover the console screen). Undone on drop.
-    pub unsafe fn raise(&self){
-        if self.valid(){let _=SetWindowPos(crate::bridge_win::hwnd(&self.target),HWND_TOPMOST,0,0,0,0,SWP_ASYNCWINDOWPOS|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+    /// A JANELA APRESENTADA TEM DE ESTAR À VISTA, conferido a cada volta do laço.
+    ///
+    /// Devolve `false` quando não há o que mostrar: ela fechou, foi escondida
+    /// (launcher que some ao dar Play), minimizada ou está encoberta pelo
+    /// Windows. Quem chama tira a moldura; uma moldura sem janela dentro prende
+    /// quem só tem o controle.
+    ///
+    /// Com a janela lá, a dashboard é posta logo atrás dela (ver `order`).
+    /// `want_top`: a dashboard quer ficar "sempre no topo" (para a barra de
+    /// tarefas não a cobrir); a janela é chamada para o topo junto, algumas
+    /// vezes, e a dashboard só entra no topo depois que ela aceitou.
+    pub unsafe fn guard(&mut self,dashboard:HWND,want_top:bool)->bool{
+        if !self.valid(){return false;}
+        let source=crate::bridge_win::hwnd(&self.target);
+        if !IsWindowVisible(source).as_bool()||IsIconic(source).as_bool()||cloaked(source){return false;}
+        let (source_top,dashboard_top)=(topmost(source),topmost(dashboard));
+        let now=std::time::Instant::now();
+        if want_top&&!source_top&&self.asked.0<TOPMOST_REQUESTS
+            &&self.asked.1.is_none_or(|at|now.duration_since(at)>=std::time::Duration::from_millis(500)){
+            self.asked=(self.asked.0+1,Some(now));
+            let _=SetWindowPos(source,HWND_TOPMOST,0,0,0,0,SWP_ASYNCWINDOWPOS|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        }
+        let (enter,behind)=order(above(source,dashboard),source_top,dashboard_top,want_top);
+        let flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE;
+        if enter{let _=SetWindowPos(dashboard,HWND_TOPMOST,0,0,0,0,flags);}
+        if behind{let _=SetWindowPos(dashboard,source,0,0,0,0,flags);}
+        true
+    }
+    /// A moldura sai da tela enquanto a janela não está à vista.
+    pub fn hide_frame(&mut self)->bool{
+        let shown=self.view.rect!=[0.;4];
+        self.view.rect=[0.;4];self.size=(0,0);self.expected=None;
+        shown
+    }
+    /// Minimiza a janela apresentada (ela continua aberta, na barra de tarefas).
+    pub unsafe fn minimize(&self){
+        if self.valid(){let _=ShowWindowAsync(crate::bridge_win::hwnd(&self.target),SW_MINIMIZE);}
     }
     pub unsafe fn request_close(&self){
         // For a shared launcher this closes its current window, never kills the
@@ -168,7 +246,25 @@ impl Drop for Stage {fn drop(&mut self){unsafe{
 
 #[cfg(test)]
 mod tests {
-    use super::{area,fit};
+    use super::{area,fit,order};
+    #[test]
+    fn a_dashboard_fica_logo_atras_da_janela_na_faixa_dela() {
+        // Tudo certo: nada a fazer, com ou sem topo.
+        assert_eq!(order(true,false,false,false),(false,false));
+        assert_eq!(order(true,true,true,true),(false,false));
+        // O launcher do Cyberpunk: derrubou o topo e ficou atrás da dashboard
+        // (que estava no topo). A dashboard desce para logo atrás dele.
+        assert_eq!(order(false,false,true,true),(false,true));
+        // Ainda fora do topo e à vista: a dashboard espera ele aceitar o pedido.
+        assert_eq!(order(true,false,false,true),(false,false));
+        // Aceitou o topo: a dashboard entra na faixa, logo atrás.
+        assert_eq!(order(true,true,false,true),(true,true));
+        // Uma janela que já é do topo, sem a dashboard querer o topo: fica como está.
+        assert_eq!(order(true,true,false,false),(false,false));
+        // Atrás por qualquer motivo (outra janela passou a frente à dashboard): corrige.
+        assert_eq!(order(false,false,false,false),(false,true));
+        assert_eq!(order(false,true,false,false),(true,true));
+    }
     #[test]
     fn a_janela_fica_no_meio_do_espaco_livre() {
         let a=area(1920,1080);
@@ -199,7 +295,8 @@ pub fn draw(list:&mut crate::layout::QuadList,t:&crate::theme::Theme,atlas:&crat
     let heading=if ui.bridge.launch_remaining.is_some(){"ABRINDO SEU JOGO"}else{"APLICATIVO PELO CONTROLE"};
     list.tracked_text(small,x,s(48.),heading,t.accent,1.3);
     let name=if ui.bridge.launch_remaining.is_none()||ui.bridge.launch_name.is_empty(){&stage.title}else{&ui.bridge.launch_name};
-    crate::console_layout::text(list,title,x,s(94.),name,w-s(430.),t.bright_foreground);
+    // A largura deixa livres as duas cápsulas do canto (Minimizar e Fechar janela).
+    crate::console_layout::text(list,title,x,s(94.),name,w-s(820.),t.bright_foreground);
     if let Some(remaining)=ui.bridge.launch_remaining {
         let label=format!("{remaining}s");let bx=w-s(240.);
         list.bordered(bx,s(65.),s(150.),s(70.),alpha(t.accent,0.12),alpha(t.accent,0.40),1.,s(18.));
@@ -233,4 +330,13 @@ pub fn close_hint(list:&mut crate::layout::QuadList,atlas:&crate::text::Atlas,fo
     let px=w-s(90.)-pw;
     list.bordered(px,y,pw,ph,alpha(crate::glass::WHITE,0.10),alpha(crate::glass::WHITE,0.55),s(1.5),ph*0.5);
     list.prompt(body,ui,px+s(28.),y+(ph-body.line_height)*0.5,hint,crate::glass::WHITE);
+    // Com uma janela enquadrada, fechar não é a única saída: Menu a minimiza.
+    if ui.bridge.stage.is_some(){
+        let hint="[MENU]  Minimizar";
+        let button=if ui.controller_art{body.line_height*1.2}else{body.measure("MENU")};
+        let mw=button+body.measure("  Minimizar")+s(56.);
+        let mx=px-s(18.)-mw;
+        list.bordered(mx,y,mw,ph,alpha(crate::glass::WHITE,0.06),alpha(crate::glass::WHITE,0.32),s(1.5),ph*0.5);
+        list.prompt(body,ui,mx+s(28.),y+(ph-body.line_height)*0.5,hint,crate::glass::WHITE);
+    }
 }

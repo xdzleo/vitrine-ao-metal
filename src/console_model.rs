@@ -45,6 +45,8 @@ pub enum Action {
     Mute,
     Screenshot,
     Record,
+    /// Voltar ao jogo e abrir o menu do ReShade dele.
+    Overlay,
     Power(PowerAction),
     Previous,
     /// Liga ou desliga o EasyFPS (página de desempenho).
@@ -60,6 +62,8 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickItem {
     Resume,
+    /// O menu do ReShade dentro do jogo (RenoDX, DLSS), pelo controle.
+    Overlay,
     Home,
     Volume,
     Mute,
@@ -72,7 +76,7 @@ pub enum QuickItem {
     Screenshot,
     Record,
 }
-pub const QUICK_ITEMS: [QuickItem; 12] = [
+pub const QUICK_ITEMS: [QuickItem; 13] = [
     QuickItem::Resume,
     QuickItem::Home,
     QuickItem::Volume,
@@ -80,6 +84,8 @@ pub const QUICK_ITEMS: [QuickItem; 12] = [
     QuickItem::EasyFps,
     QuickItem::Fans,
     QuickItem::Social,
+    // Depois dos sete de sempre (o som abre no volume, o EasyFPS e o Social ficam à vista).
+    QuickItem::Overlay,
     QuickItem::Settings,
     QuickItem::CloseGame,
     QuickItem::Power,
@@ -209,6 +215,7 @@ impl State {
                             }
                         }
                         QuickItem::Power => self.open(Page::Power),
+                        QuickItem::Overlay if playing => return Overlay,
                         QuickItem::Screenshot if playing => return Screenshot,
                         QuickItem::Record if playing => return Record,
                         QuickItem::EasyFps => self.open(Page::Performance),

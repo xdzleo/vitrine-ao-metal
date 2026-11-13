@@ -106,6 +106,49 @@ pub fn instalado(titulo: &str) -> bool {
     pasta.join(".xodus-streaming.msixvc").is_file() && !pasta.join(".nexus-update-incomplete-v1").exists()
 }
 
+/// O anti-cheat que o jogo baixado traz, se trouxer.
+///
+/// JOGO COM ANTI-CHEAT NÃO ABRE PELA VITRINE: o caminho dela descriptografa o executável
+/// e troca o `xgameruntime.dll` da Microsoft pelo aberto, e o anti-cheat do Windows
+/// (com razão) recusa isso. Esses jogos vão para o app Xbox, que os instala e abre com o
+/// Gaming Services, o runtime e o anti-cheat originais: online funciona e a conta não
+/// corre risco. Basta olhar a raiz e o `MicrosoftGame.Config` (Gears of War: E-Day declara
+/// `start_protected_game.exe` e tem a pasta `EasyAntiCheat` ao lado).
+pub fn anti_cheat(pasta: &Path) -> Option<&'static str> {
+    const MARCAS: [(&str, &str); 4] = [
+        ("easyanticheat", "Easy Anti-Cheat"),
+        ("start_protected_game", "Easy Anti-Cheat"),
+        ("battleye", "BattlEye"),
+        ("eaanticheat", "EA Anti-Cheat"),
+    ];
+    let achar = |texto: &str| {
+        let texto = texto.to_ascii_lowercase();
+        MARCAS.iter().find(|(marca, _)| texto.contains(marca)).map(|(_, nome)| *nome)
+    };
+    if let Some(nome) = std::fs::read_to_string(pasta.join("MicrosoftGame.Config")).ok().as_deref().and_then(achar) {
+        return Some(nome);
+    }
+    std::fs::read_dir(pasta).ok()?.flatten().find_map(|e| achar(&e.file_name().to_string_lossy()))
+}
+
+/// A página do jogo no app Xbox, de onde ele instala e abre do jeito oficial.
+pub fn pagina_no_app_xbox(id: &str) -> String {
+    format!("msxbox://game/?productId={id}")
+}
+
+/// Onde baixar o app Xbox, quando ele não está no PC.
+pub const BAIXAR_APP_XBOX: &str = "https://www.xbox.com/pt-BR/apps/xbox-app-for-pc";
+
+/// O app Xbox está instalado: alguém responde pelo protocolo `msxbox:`.
+pub fn tem_app_xbox() -> bool {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
+    unsafe {
+        RegGetValueW(HKEY_CLASSES_ROOT, &HSTRING::from(r"msxbox\shell\open\command"), PCWSTR::null(), RRF_RT_REG_SZ, None, None, None).is_ok()
+            || RegGetValueW(HKEY_CLASSES_ROOT, &HSTRING::from("msxbox"), &HSTRING::from("URL Protocol"), RRF_RT_REG_SZ, None, None, None).is_ok()
+    }
+}
+
 /// Abre o jogo preparado pelo `xodus-service --jogar` e devolve o processo DO JOGO.
 ///
 /// POR QUE O JOGO E NÃO O SERVIÇO: a sessão de jogo só adota filhos que moram na pasta
@@ -872,6 +915,28 @@ mod tests {
     fn a_pasta_do_jogo_nao_leva_o_que_o_windows_recusa() {
         assert_eq!(nome_de_pasta("Halo: The Master Chief Collection"), "Halo  The Master Chief Collection");
         assert_eq!(nome_de_pasta(" ..."), "Jogo da Microsoft Store");
+    }
+
+    #[test]
+    fn jogo_com_anti_cheat_vai_para_o_app_xbox() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-ac-{}", std::process::id()));
+        let (eac, limpo, be) = (raiz.join("eac"), raiz.join("limpo"), raiz.join("be"));
+        for p in [&eac, &limpo, &be] { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(eac.join("MicrosoftGame.Config"), r#"<Executable Name="start_protected_game.exe" />"#).unwrap();
+        std::fs::write(limpo.join("MicrosoftGame.Config"), r#"<Executable Name="Game.exe" />"#).unwrap();
+        std::fs::create_dir_all(be.join("BattlEye")).unwrap();
+        assert_eq!(anti_cheat(&eac), Some("Easy Anti-Cheat"));
+        assert_eq!(anti_cheat(&be), Some("BattlEye"));
+        assert_eq!(anti_cheat(&limpo), None);
+        assert_eq!(pagina_no_app_xbox("9P4X..."), "msxbox://game/?productId=9P4X...");
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O Gears of War: E-Day baixado de verdade, e se este PC tem o app Xbox.
+    #[test]
+    #[ignore = "usa a pasta real do jogo"]
+    fn o_e_day_baixado_tem_anti_cheat() {
+        println!("anti-cheat: {:?} | app Xbox: {}", anti_cheat(&pasta_do_jogo("Gears of War: E-Day")), tem_app_xbox());
     }
 }
 

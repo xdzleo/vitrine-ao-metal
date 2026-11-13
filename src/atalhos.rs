@@ -196,6 +196,11 @@ async fn artes(cliente: &reqwest::Client, j: &Jogo) -> Artes {
     let mut a = Artes::default();
     // Sem número da Steam: a loja pelo nome (o mesmo casamento estrito das capas).
     let mut appid = j.appid;
+    // Os arquivos do jogo (`steam_appid.txt`, os `.ini` do crack): lidos nesta thread,
+    // nunca na da tela (varrer a pasta de um jogo leva tempo).
+    if appid == 0 {
+        appid = j.exe.parent().and_then(|pasta| crate::saves::appid_da_pasta(&crate::saves::raiz_do_jogo(pasta))).unwrap_or(0);
+    }
     if appid == 0 {
         if let Some((id, _)) = crate::sources::buscar_na_loja(nome_base(&j.nome)).await { appid = id; }
     }

@@ -458,6 +458,30 @@ pub fn achado_na_busca(resposta: &[u8], titulo: &str) -> Option<(u32, String)> {
     }).filter(|(id, _)| *id != 0)
 }
 
+/// Os resultados da busca com um APELIDO no nome da loja: "Attack on Titan 2 - A.O.T.2"
+/// para o título "Attack on Titan 2". Um lado do traço é este título, e o outro é o
+/// apelido: (número, nome na loja, apelido).
+///
+/// NÃO É PROVA SOZINHO: "Attack on Titan - Episode 2" também tem um lado igual a "Attack
+/// on Titan". Quem chama confirma o apelido em outra base (ver `sources::steam_pelo_apelido`).
+pub fn com_apelido_na_busca(resposta: &[u8], titulo: &str) -> Vec<(u32, String, String)> {
+    let Ok(raiz) = serde_json::from_slice::<serde_json::Value>(resposta) else { return Vec::new() };
+    let mut saida = Vec::new();
+    for item in raiz["items"].as_array().into_iter().flatten() {
+        let (Some(nome), Some(id)) = (item["name"].as_str(), item["id"].as_u64().filter(|i| *i != 0)) else { continue };
+        for traco in [" - ", " \u{2013} ", " \u{2014} "] {
+            let Some((a, b)) = nome.split_once(traco) else { continue };
+            let (a, b) = (a.trim(), b.trim());
+            let apelido = if mesmo_jogo(titulo, a) { b } else if mesmo_jogo(titulo, b) { a } else { continue };
+            if !chave(apelido).is_empty() {
+                saida.push((id as u32, nome.to_string(), apelido.to_string()));
+            }
+            break;
+        }
+    }
+    saida
+}
+
 /// O índice de nome normalizado para identificador da Steam.
 pub struct Index {
     by_name: HashMap<String, u32>,
@@ -760,6 +784,15 @@ mod tests {
         assert!(!e.contains_key(&8));
         assert_eq!(appid_da_capa(&cover_url(239250)), Some(239250));
         assert_eq!(appid_da_capa("https://exemplo.com/x.jpg"), None);
+    }
+
+    #[test]
+    fn apelido_no_nome_da_loja() {
+        let r = br#"{"items":[{"id":486005,"name":"Attack on Titan - Episode 2"},{"id":601050,"name":"Attack on Titan 2 - A.O.T.2"},{"id":1001060,"name":"Attack on Titan 2: Final Battle Upgrade Pack"}]}"#;
+        assert_eq!(com_apelido_na_busca(r, "Attack on Titan 2 (DODI Repack)"), vec![(601050, "Attack on Titan 2 - A.O.T.2".to_string(), "A.O.T.2".to_string())]);
+        // O outro jogo também aparece aqui; quem descarta é a confirmação.
+        assert_eq!(com_apelido_na_busca(r, "Attack on Titan").len(), 1);
+        assert_eq!(com_apelido_na_busca(r, "Hollow Knight"), vec![]);
     }
 
     #[test]

@@ -23,6 +23,8 @@
 mod shell_link;
 mod wake;
 mod fan_nct;
+mod launchbox_fichas;
+mod extras_console;
 mod atalhos;
 mod fans;
 mod midia_som;
@@ -136,6 +138,7 @@ mod xbox_loja;
 mod saves;
 mod renodx;
 mod ficha_local;
+mod aviso;
 mod xbox_social;
 mod steam_loja;
 mod social_screen;
@@ -1862,7 +1865,46 @@ unsafe fn run() -> windows::core::Result<()> {
                 let exe = renodx::executavel_do_jogo(&pasta, &nome, None);
                 println!("exe      {}", exe.as_ref().map(|e| e.display().to_string()).unwrap_or_else(|| "(nenhum)".into()));
                 println!("api      {}", exe.as_deref().map(ficha_local::api_grafica).filter(|a| !a.is_empty()).unwrap_or("(desconhecida)"));
+                let jogo = renodx::Jogo { nome: nome.clone(), pasta: Some(pasta.clone()), exe: exe.clone(), ..Default::default() };
+                println!("overlay  {}", match renodx::overlay_do_jogo(&jogo) { Some(t) => format!("ReShade, tecla {:?}, controle ligado no ReShade.ini", t), None => "sem ReShade".into() });
                 println!("tamanho  {}", queue::tamanho(ficha_local::tamanho_da_pasta(&pasta)));
+                return Ok(());
+            }
+            "--aviso-por-cima" => {
+                /* Diz qual aviso do Windows está por cima da dashboard aberta (a janela do
+                 * Tungsten que estiver rodando), e com `fechar` o fecha: confere a rede de
+                 * `aviso.rs` contra as janelas de verdade, sem abrir outra tela. */
+                let fechar = args.next().as_deref() == Some("fechar");
+                unsafe {
+                    let dashboard = FindWindowW(windows::core::w!("vitrine"), None).unwrap_or_default();
+                    if dashboard.0.is_null() { println!("o Tungsten não está aberto"); return Ok(()); }
+                    match aviso::por_cima(dashboard, &[]) {
+                        Some(a) => {
+                            println!("aviso: {:?}", a);
+                            if fechar { aviso::fechar(&a, false); println!("pedido de fechar enviado"); }
+                        }
+                        None => println!("nenhum aviso por cima"),
+                    }
+                }
+                return Ok(());
+            }
+            "--abrir-overlay" => {
+                /* Manda a tecla do overlay do ReShade ao jogo deste processo, quando ele estiver
+                 * na frente: `--abrir-overlay <pid> [tecla]`. É o que o menu rápido faz. */
+                let pid = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let tecla = args.next().and_then(|v| v.parse().ok()).unwrap_or(36);
+                abrir_overlay(pid, [tecla, 0, 0, 0]);
+                println!("tecla {tecla} enviada ao processo {pid} (se ele veio para a frente em 10 s)");
+                return Ok(());
+            }
+            "--calar-gamebar" => {
+                /* Dá ao link `ms-gamebar:` um destino que não faz nada (ver `aviso.rs`), e diz
+                 * como ficou. É o que a abertura normal faz, fora do quadro. */
+                aviso::calar_gamebar();
+                for link in ["ms-gamebar", "ms-gamingoverlay"] {
+                    let tem = std::process::Command::new("reg").args(["query", &format!("HKCR\\{link}\\shell\\open\\command"), "/ve"]).output().is_ok_and(|s| s.status.success());
+                    println!("{link}: {}", if tem { "atendido" } else { "sem destino" });
+                }
                 return Ok(());
             }
             "--overlay-steam" => {
@@ -2815,6 +2857,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut ui = UiState::default();
     if open_home || (!open_library&&!sample_library&&scroll_seconds==0&&!repro_scroll&&header_focus.is_none()) {ui.screen=layout::Screen::Console;}
     if open_quick {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);}
+    // Captura do menu rápido com um jogo de ReShade aberto (`--shot ... --quick-menu --overlay-exemplo`).
+    if open_quick && shot.is_some() && std::env::args().any(|a| a == "--overlay-exemplo") { ui.running_name="Sekiro™: Shadows Die Twice".into(); ui.overlay_jogo=true; ui.console.selected=console_model::quick_index(console_model::QuickItem::Overlay); }
     ui.console_art = console_ready;
     ui.controller_art = controller_art_ready;
     /* Sem movimento quando a pessoa desligou animacoes no Windows, e nas
@@ -2867,7 +2911,6 @@ unsafe fn run() -> windows::core::Result<()> {
     let atalhos_srv = (!background_test && shot.is_none()).then(atalhos::Servico::start);
     let mut atalhos_at = std::time::Instant::now() - std::time::Duration::from_secs(25);
     let mut atalhos_enviados: Vec<atalhos::Jogo> = Vec::new();
-    let mut atalhos_appids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut ventoinhas = fans::Fans::new(if background_test { fans::Choice::default() } else { fans::load() });
     let mut easy = easyfps::EasyFps::new(preferences.easyfps && !background_test, ventoinhas.choice.active());
     ui.easyfps_on = easy.enabled;
@@ -2941,6 +2984,19 @@ unsafe fn run() -> windows::core::Result<()> {
     let renodx = renodx::Servico::start();
     // A API gráfica e o tamanho da pasta do jogo da ficha, lidos do disco fora do quadro.
     let ficha_local = ficha_local::Servico::start();
+    /* O AVISO DO WINDOWS POR CIMA DA TELA (ver `aviso.rs`): o que está à vista agora, quando
+     * foi olhado pela última vez e o último que se pediu para fechar (para o segundo
+     * LB+RB insistir). O do Game Bar é calado na origem, fora do quadro. */
+    /* O OVERLAY DO JOGO (o menu do ReShade, onde o RenoDX e o DLSS se ajustam): se o jogo
+     * aberto tem ReShade, e a tecla que abre o menu dele. Lido do disco fora do quadro. */
+    let (overlay_tx, overlay_rx) = std::sync::mpsc::channel::<(String, Option<[u16; 4]>)>();
+    let mut overlay_tecla: Option<(String, [u16; 4])> = None;
+    let mut aviso_atual: Option<aviso::Aviso> = None;
+    let mut aviso_olhado = Instant::now();
+    let mut aviso_pedido: Option<(isize, Instant)> = None;
+    if !background_test && shot.is_none() {
+        let _ = std::thread::Builder::new().name("vitrine-gamebar".into()).spawn(aviso::calar_gamebar);
+    }
     let nexus_srv = nexus::Servico::start();
     let mut nexus_visto = 0u64;
     let mut mods_capas_tela: Vec<String> = Vec::new();
@@ -3697,6 +3753,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut testar_notificacao = false;
     // Jogos do Xbox → appid da Steam, achados pelo nome (ficha, arte e galeria).
     let mut nomes_steam: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // As fichas do LaunchBox dos jogos que a Steam não tem (ver `launchbox_fichas`), e os já pedidos.
+    let mut nomes_lb: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut pedidos_lb: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut nomes_pedidos: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut xbox_conferido = usize::MAX;
     /* A LISTA COMPLETA DE CONQUISTAS de um jogo sem conta ligada (catálogo, não instalado):
@@ -3730,6 +3789,14 @@ unsafe fn run() -> windows::core::Result<()> {
     // O primeiro toque (LB ou RB) espera o par por até 400 ms.
     let mut held_tab:Option<input::InputEvent>=None;
     let mut vitrine_topmost=false;
+    // Desde quando a janela apresentada não está à vista, e o último "espere" à sessão.
+    let mut stage_missing:Option<Instant>=None;
+    let mut stage_hold:Option<Instant>=None;
+    /* A TELA DE ANTES DA JANELA APRESENTADA. Quando a janela some (o "Iniciando..."
+     * da Steam, um launcher que deu lugar a outro), a tela volta para onde estava,
+     * não para a Biblioteca: montá-la custava um tranco bem na hora em que a
+     * próxima janela do jogo ia aparecer. */
+    let mut stage_return:Option<layout::Screen>=None;
     let mut closing:Option<(bridge_model::Target,Instant)>=None;
     let mut message_expiry=console_guard::MessageExpiry::default();
     let mut guide_probe=console_guard::GuideProbe::default();
@@ -3782,10 +3849,14 @@ unsafe fn run() -> windows::core::Result<()> {
                 if front.0.is_null() || front == hwnd { HWND_NOTOPMOST } else { front }
             };
             if !want_top { let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
-            let _ = SetWindowPos(hwnd, below, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            /* COM UMA JANELA APRESENTADA, A VITRINE NÃO SOBE SOZINHA PARA O TOPO: ela
+             * cobriria a janela (o launcher do Cyberpunk sumia atrás da moldura). Quem
+             * a põe no topo é a guarda da moldura (`Stage::guard`), e só depois que a
+             * janela apresentada estiver lá. */
+            if !want_top || launcher_stage.is_none() {
+                let _ = SetWindowPos(hwnd, below, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             vitrine_topmost = want_top;
-            // A janela apresentada fica por cima da Vitrine "sempre no topo".
-            if want_top { if let Some(stage) = launcher_stage.as_ref() { stage.raise(); } }
         }
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
@@ -3860,10 +3931,47 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if message_expiry.step(&mut ui.console.message,Instant::now()) {dirty=true;}
         guide_probe.foreground(hwnd,background_test);
+        /* A MOLDURA NUNCA FICA VAZIA. A cada volta: a janela apresentada está à
+         * vista e por cima da Vitrine? Atrás, a Vitrine desce para logo atrás dela
+         * na hora. Sumida (fechou, escondeu-se ao dar Play, foi minimizada), a
+         * moldura sai da tela já e, se ela não voltar em 800 ms, a apresentação
+         * acaba — como quando a janela é fechada. */
+        let mut stage_lost=None;
         if let Some(stage)=launcher_stage.as_mut(){
-            stage.settle_focus(hwnd);
-            // A moldura segue a janela: cresceu, foi arrastada, mudou de escala.
-            if stage.track(hwnd){ui.bridge.stage=Some(stage.view.clone());dirty=true;}
+            if stage.guard(hwnd,vitrine_topmost){
+                stage_missing=None;
+                stage.settle_focus(hwnd);
+                // A moldura segue a janela: cresceu, foi arrastada, mudou de escala.
+                if stage.track(hwnd){ui.bridge.stage=Some(stage.view.clone());dirty=true;}
+                /* O PRAZO DE ABERTURA ESPERA A PESSOA. Um launcher que mora fora da
+                 * pasta do jogo (o REDlauncher do Cyberpunk) não é visto pela sessão:
+                 * aos 90 s ela desistia e fechava o launcher com a pessoa nele. */
+                if ui.bridge.launch_remaining.is_some()&&stage_hold.is_none_or(|at:Instant|at.elapsed()>=std::time::Duration::from_secs(1)){
+                    stage_hold=Some(Instant::now());sessions.send(game_session::Command::Hold);
+                }
+            }else{
+                if stage.hide_frame(){ui.bridge.stage=Some(stage.view.clone());dirty=true;}
+                let since=*stage_missing.get_or_insert_with(Instant::now);
+                if since.elapsed()>=std::time::Duration::from_millis(800){stage_lost=Some(stage.target().clone());}
+            }
+        }else{stage_missing=None;}
+        if let Some(target)=stage_lost{
+            if SESSION_TEST.with(std::cell::Cell::get){eprintln!("moldura: a janela sumiu, apresentação encerrada: {} [{}] {:?}",target.exe,target.class,target.title);}
+            launcher_stage=None;ui.bridge.stage=None;stage_missing=None;
+            bridge.send(ui_bridge::Command::Lost(target));
+            if ui.screen==layout::Screen::UiBridge{
+                ui.keyboard=None;ui.bridge.draft.clear();ui.bridge.editing=None;
+                if active_game.is_some()&&!DASHBOARD_REQUESTED.with(std::cell::Cell::get){resume_auto=true;resume_tentativas=0;sessions.send(game_session::Command::Resume);}
+                ui.screen=stage_return.take().unwrap_or(layout::Screen::Library);
+            }
+            /* SEM JANELA APRESENTADA, A VITRINE SAI DO TOPO JÁ, nesta volta: a próxima
+             * janela do jogo (o launcher, o próprio jogo) nasce fora do topo e não
+             * pode encontrar a Vitrine por cima nem por um instante. */
+            if vitrine_topmost&&!shown_elsewhere{
+                let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+                vitrine_topmost=false;
+            }
+            dirty=true;
         }
         let bateria=bateria_controle::atual();
         if ui.controle_bateria!=bateria {
@@ -4073,6 +4181,24 @@ unsafe fn run() -> windows::core::Result<()> {
                 game_session::Event::Started(mut game)|game_session::Event::Recovered(mut game) => {
                     launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
                     if game.xbox_account.is_empty(){game.xbox_account=ui.xbox_xuid.clone();}
+                    /* O JOGO TEM RESHADE? A pasta é varrida numa thread (achar o executável
+                     * lê os `.exe` da pasta), e a resposta liga o item do menu rápido. */
+                    if active_game.as_ref().map(|g| &g.target) != Some(&game.target) {
+                        ui.overlay_jogo = false;
+                        overlay_tecla = None;
+                        let (nome, alvo, steam, tx) = (game.name.clone(), game.target.clone(), game.steam_id, overlay_tx.clone());
+                        let _ = std::thread::Builder::new().name("vitrine-overlay".into()).spawn(move || {
+                            let (pasta, exe) = if steam != 0 {
+                                (installed::steam_games().into_iter().find(|j| j.app_id == steam).map(|j| j.install_dir), None)
+                            } else {
+                                let caminho = std::path::PathBuf::from(&alvo);
+                                if caminho.is_file() { (caminho.parent().map(saves::raiz_do_jogo), Some(caminho)) } else { (None, None) }
+                            };
+                            let jogo = renodx::Jogo { nome, steam_id: steam, alvo: alvo.clone(), pasta, exe, loja_xbox: false };
+                            let _ = tx.send((alvo, renodx::overlay_do_jogo(&jogo)));
+                            wake::notify();
+                        });
+                    }
                     if active_game.as_ref().map(|g| &g.target) != Some(&game.target) {
                         achievement_watch = if game.steam_id != 0 {
                             match achievement_watch::SteamWatch::start(game.clone()) {
@@ -4139,6 +4265,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
             match event {
                 ui_bridge::Event::Snapshot(snapshot, crash) => {
+                    if ui.screen!=layout::Screen::UiBridge{stage_return=None;}
                     launcher_stage=None;ui.bridge.stage=None;
                     if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge snapshot: window={} rows={} error={} foreground={:?}",snapshot.target.hwnd,snapshot.rows.len(),snapshot.error,GetForegroundWindow());}
                     if bridge_win::target(GetForegroundWindow()).is_some_and(|f|f.pid!=std::process::id()&&f.pid!=snapshot.target.pid) {continue;}
@@ -4155,11 +4282,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     if SESSION_TEST.with(std::cell::Cell::get){eprintln!("bridge fallback: {:?} {} [{}] {:?}",mode,target.exe,target.class,target.title);}
                     ui.bridge.message=if mode==ui_bridge::Mode::Mouse {"Analógico: mouse · A/RT: clicar · B: clique direito · X: Esc · PS/Xbox: voltar"} else {"Direcional: Tab · A: Enter · B: Esc · X: espaço · PS/Xbox: voltar"}.into();
                     launcher_stage=None;ui.bridge.stage=None;
+                    if ui.screen!=layout::Screen::UiBridge{stage_return=Some(ui.screen);}
                     ui.bridge.snapshot.target=target.clone();ui.screen=layout::Screen::UiBridge;
                     if console_test&&std::env::args().any(|a|a=="--test-input-only"){focus_dashboard(hwnd);}
                     FOCUS_RETURN.with(|v|v.set(None));
                     match launcher_overlay::Stage::attach(hwnd,target,mode==ui_bridge::Mode::Mouse){
-                        Ok(stage)=>{if vitrine_topmost{stage.raise();}ui.bridge.stage=Some(stage.view.clone());launcher_stage=Some(stage);},
+                        Ok(stage)=>{ui.bridge.stage=Some(stage.view.clone());launcher_stage=Some(stage);stage_missing=None;},
                         Err(e)=>{ui.bridge.message=e;park_dashboard(hwnd);}
                     }
                 }
@@ -4174,7 +4302,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if active_game.is_some() && !DASHBOARD_REQUESTED.with(std::cell::Cell::get) { resume_auto=true;resume_tentativas=0;sessions.send(game_session::Command::Resume); }
                     if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge closed");}
                     ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
-                    ui.screen=layout::Screen::Library;
+                    ui.screen=stage_return.take().unwrap_or(layout::Screen::Library);
                     // Never take foreground away from the game or another application.
                 },
                 ui_bridge::Event::RecoveredError(message)=>{
@@ -4405,7 +4533,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if let Some(srv) = atalhos_srv.as_ref() {
                 if atalhos_at.elapsed() >= std::time::Duration::from_secs(30) {
                     atalhos_at = std::time::Instant::now();
-                    let jogos = jogos_para_atalho(&lib, &mut atalhos_appids);
+                    let jogos = jogos_para_atalho(&lib);
                     let em_jogo = active_game.is_some();
                     if jogos != atalhos_enviados || em_jogo {
                         srv.conferir(jogos.clone(), em_jogo);
@@ -4963,17 +5091,36 @@ unsafe fn run() -> windows::core::Result<()> {
             reflex.mark(reflex::Marker::InputSample);
         }
 
+        /* HÁ UM AVISO DO WINDOWS POR CIMA DA TELA? Olhado no máximo cinco vezes por segundo,
+         * e só com a dashboard à vista e sem janela enquadrada (essa já tem o fechar dela). */
+        if aviso_olhado.elapsed() >= std::time::Duration::from_millis(200) {
+            aviso_olhado = Instant::now();
+            let livre = !background_test && shot.is_none() && launcher_stage.is_none() && ui.screen != layout::Screen::UiBridge
+                && !bridge.fallback() && VISIVEL.with(std::cell::Cell::get) && !IsIconic(hwnd).as_bool();
+            let fora: Vec<HWND> = game_window.iter().map(bridge_win::hwnd).collect();
+            let novo = if livre { aviso::por_cima(hwnd, &fora) } else { None };
+            let rotulo = novo.as_ref().map(aviso::Aviso::rotulo).unwrap_or_default();
+            if ui.aviso_janela != rotulo {
+                if SESSION_TEST.with(std::cell::Cell::get) { eprintln!("aviso por cima: {:?}", novo); }
+                ui.aviso_janela = rotulo;
+                dirty = true;
+            }
+            aviso_atual = novo;
+        }
+
         let mut oldest_event: Option<u64> = None;
         let mut diagnostic_event=pending.bridge_test.take().map(|kind|input::InputEvent {kind,at:input::qpc()});
         if diagnostic_event.is_some(){eprintln!("bridge input: screen={:?} selected={} visible={} fallback={}",ui.screen,ui.bridge.selected,VISIVEL.with(std::cell::Cell::get),bridge.fallback());}
         let mut close_popup=false;
+        let mut minimize_popup=false;
         /* UM LB OU RB SOZINHO NÃO SE PERDE: no assistente eles também trocam
          * para teclado e mouse. O toque espera o par por 400 ms; sem par, ele
          * volta para a fila como toque normal. */
         let mut replay=held_tab.filter(|e|input::ticks_to_ms(input::qpc().saturating_sub(e.at))>=400.0);
         if replay.is_some(){held_tab=None;}
         while let Some((event,replayed)) = replay.take().map(|e|(e,true)).or_else(||diagnostic_event.take().or_else(||events.pop()).map(|e|(e,false))) {
-            let presenting=ui.screen==layout::Screen::UiBridge||launcher_stage.is_some()||bridge.fallback();
+            // Com um aviso do Windows por cima, o LB+RB também vale: é o que o fecha.
+            let presenting=ui.screen==layout::Screen::UiBridge||launcher_stage.is_some()||bridge.fallback()||aviso_atual.is_some();
             if presenting && !replayed && matches!(event.kind,input::Kind::TabPrev|input::Kind::TabNext) {
                 match held_tab {
                     Some(first) if first.kind!=event.kind && input::ticks_to_ms(event.at.abs_diff(first.at))<400.0 => {
@@ -4983,6 +5130,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 continue;
             }
+            /* MENU MINIMIZA A JANELA APRESENTADA. Fechar não pode ser a única saída:
+             * a janela vai para a barra de tarefas, aberta, e a tela volta ao console. */
+            if launcher_stage.is_some() && ui.keyboard.is_none() && event.kind==input::Kind::Menu { minimize_popup=true; continue; }
             if bridge.fallback() && !matches!(event.kind,input::Kind::Guide|input::Kind::ControllerChanged(_)) {
                 bridge.send(if matches!(event.kind,input::Kind::Search){ui_bridge::Command::BeginText}else{ui_bridge::Command::Input(event.kind)}); continue;
             }
@@ -5159,6 +5309,21 @@ unsafe fn run() -> windows::core::Result<()> {
                 _ => {}
             }
         }
+        /* LB+RB COM UM AVISO DO WINDOWS POR CIMA: fecha o aviso, e nada mais. O segundo
+         * aperto no mesmo aviso (ele ignorou o pedido) insiste. */
+        if close_popup && launcher_stage.is_none() && ui.screen != layout::Screen::UiBridge && !bridge.fallback() {
+            close_popup = false;
+            if let Some(a) = aviso_atual.take() {
+                let insistir = aviso_pedido.is_some_and(|(h, quando)| h == a.hwnd && quando.elapsed() < std::time::Duration::from_secs(8));
+                if SESSION_TEST.with(std::cell::Cell::get) { eprintln!("LB+RB: fechar aviso {:?} insistir={insistir}", a); }
+                aviso::fechar(&a, insistir);
+                aviso_pedido = Some((a.hwnd, Instant::now()));
+                // A legenda sai já; se o aviso continuar lá, a próxima olhada a traz de volta.
+                ui.aviso_janela.clear();
+                aviso_olhado = Instant::now() + std::time::Duration::from_millis(500);
+                dirty = true;
+            }
+        }
         if close_popup {
             let target=launcher_stage.as_ref().map(|s|s.target().clone())
                 .or_else(||(ui.screen==layout::Screen::UiBridge).then(||ui.bridge.snapshot.target.clone()))
@@ -5171,6 +5336,16 @@ unsafe fn run() -> windows::core::Result<()> {
             // De volta ao menu: o rápido se há jogo aberto (dali se retoma), senão a Home.
             ui.screen=layout::Screen::Console;ui.console.open(if active_game.is_some(){console_model::Page::Quick}else{console_model::Page::Home});
             focus_dashboard(hwnd);dirty=true;
+        }
+        if minimize_popup {
+            if let Some(stage)=launcher_stage.take() {
+                if SESSION_TEST.with(std::cell::Cell::get){eprintln!("Menu: minimizar {:?}",stage.target().title);}
+                stage.minimize();
+                ui.bridge.stage=None;bridge.send(ui_bridge::Command::Dismiss);
+                ui.keyboard=None;ui.bridge.editing=None;ui.bridge.draft.clear();
+                ui.screen=layout::Screen::Console;ui.console.open(if active_game.is_some(){console_model::Page::Quick}else{console_model::Page::Home});
+                focus_dashboard(hwnd);dirty=true;
+            }
         }
         if closing.as_ref().is_some_and(|(_,at)|Instant::now()>=*at) {
             if let Some((t,_))=closing.take() {
@@ -5286,6 +5461,21 @@ unsafe fn run() -> windows::core::Result<()> {
                     if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
                     sources.send(sources::Command::LoadCached);
                 }
+                /* O OVERLAY DO JOGO: o jogo volta para a frente e, com ele lá, vai a tecla que
+                 * abre o menu do ReShade. Dali em diante o controle é do ReShade. */
+                Action::Overlay=>{
+                    let tecla=overlay_tecla.as_ref().filter(|(alvo,_)|active_game.as_ref().is_some_and(|g|&g.target==alvo)).map(|(_,t)|*t);
+                    match (tecla,game_window.as_ref().map(|j|j.pid)) {
+                        (Some(tecla),Some(pid))=>{
+                            resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);FOCUS_RETURN.with(|v|v.set(None));
+                            sessions.send(game_session::Command::Resume);
+                            let _=std::thread::Builder::new().name("vitrine-overlay-tecla".into()).spawn(move||abrir_overlay(pid,tecla));
+                            ui.status="Overlay do jogo: direcional anda, A escolhe, B volta · LB+RB+Start fecha".into();
+                        }
+                        _=>ui.status="Este jogo não tem ReShade (RenoDX) instalado: não há overlay para abrir".into(),
+                    }
+                    dirty=true;
+                },
                 Action::Resume=>{if active_game.is_some(){resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);FOCUS_RETURN.with(|v|v.set(None));sessions.send(game_session::Command::Resume);}}
                 Action::Previous=>{
                     ui.screen=ui.console_previous;
@@ -5736,7 +5926,18 @@ unsafe fn run() -> windows::core::Result<()> {
                         if lib.target(game).starts_with(xbox_loja::PREFIXO) =>
                     {
                         let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
-                        if lib.baixando[game] == library::INSTALADO {
+                        let anti_cheat = (lib.baixando[game] == library::INSTALADO)
+                            .then(|| xbox_loja::anti_cheat(&xbox_loja::pasta_do_jogo(lib.title(game)))).flatten();
+                        if let Some(ac) = anti_cheat {
+                            // Com anti-cheat, só pelo caminho oficial (ver `xbox_loja::anti_cheat`).
+                            if xbox_loja::tem_app_xbox() {
+                                launch::hand_to_system(&xbox_loja::pagina_no_app_xbox(&id));
+                                ui.status = format!("{} usa {ac}: abrindo no app Xbox, que instala e joga com o anti-cheat original", lib.title(game));
+                            } else {
+                                launch::hand_to_system(xbox_loja::BAIXAR_APP_XBOX);
+                                ui.status = format!("{} usa {ac} e só roda pelo app Xbox: instale o app e jogue por ele", lib.title(game));
+                            }
+                        } else if lib.baixando[game] == library::INSTALADO {
                             loja.send(xbox_loja::Comando::Jogar { id, titulo: lib.title(game).to_string() });
                             ui.status = format!("Abrindo {}...", lib.title(game));
                         } else if lib.baixando[game] <= 100 {
@@ -6488,6 +6689,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             ui.catalogue_status = snapshot.status.clone();
+            if snapshot.nomes_lb.len() != nomes_lb.len() {
+                nomes_lb = snapshot.nomes_lb.clone();
+                dirty = true;
+            }
             if snapshot.nomes_steam.len() != nomes_steam.len() {
                 nomes_steam = snapshot.nomes_steam.clone();
             }
@@ -7052,11 +7257,16 @@ unsafe fn run() -> windows::core::Result<()> {
                 .map(|&i| i as usize)
                 .filter(|&g| g < lib.len())
                 .map(|g| match lib.source[g] {
-                    library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map_or(0, |&n| catalogo[n as usize].appid),
+                    /* SEM A STEAM, O LAUNCHBOX: jogo de console do catálogo (PS2, Switch…)
+                     * não tem número na Steam; a ficha vem do LaunchBox, pela plataforma. */
+                    library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map_or(0, |&n| {
+                        let e = &catalogo[n as usize];
+                        if e.appid > 0 { e.appid } else { nomes_lb.get(&sources::chave_lb(&e.title, &e.platform)).copied().unwrap_or(0) }
+                    }),
                     library::Source::Steam => lib.title_id[g] as u32,
                     // Jogo do Xbox: o mesmo jogo na loja da Steam, achado pelo nome.
                     library::Source::Xbox => nomes_steam.get(lib.title(g)).copied().unwrap_or(0),
-                    _ => 0,
+                    _ => nomes_lb.get(&sources::chave_lb(lib.title(g), "")).copied().unwrap_or(0),
                 })
                 .unwrap_or(0)
         };
@@ -7072,6 +7282,25 @@ unsafe fn run() -> windows::core::Result<()> {
                 .collect();
             if !nomes.is_empty() {
                 sources.send(sources::Command::Resolver { nomes, loja: false });
+            }
+        }
+        /* Ficha ou foco num jogo sem número da Steam (console do catálogo, local, clássico,
+         * port): pede uma vez a ficha do LaunchBox, pelo nome e pela plataforma. */
+        {
+            let posicao = if ui.screen == layout::Screen::Detail { Some(ui.detail) } else if ui.screen == layout::Screen::Library { Some(ui.selected) } else { None };
+            if let Some(g) = posicao.and_then(|p| visible.get(p)).map(|&g| g as usize).filter(|&g| g < lib.len()) {
+                let pedido = match lib.source[g] {
+                    library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map(|&n| &catalogo[n as usize])
+                        .filter(|e| e.appid == 0).map(|e| (e.title.clone(), e.platform.clone())),
+                    library::Source::Steam | library::Source::Xbox => None,
+                    _ => Some((lib.title(g).to_string(), String::new())),
+                };
+                if let Some((nome, plataforma)) = pedido {
+                    let chave = sources::chave_lb(&nome, &plataforma);
+                    if !nomes_lb.contains_key(&chave) && pedidos_lb.insert(chave) {
+                        sources.send(sources::Command::ResolverLb(vec![(nome, plataforma)]));
+                    }
+                }
             }
         }
         /* Ficha ou foco num jogo do Xbox ainda sem appid: pede uma vez ao serviço das
@@ -7112,7 +7341,7 @@ unsafe fn run() -> windows::core::Result<()> {
                  * jogo anterior saem aqui, também quando a ficha troca sem clique. */
                 if catalogue_open {
                     ui.achievements.clear();
-                    if appid > 0 {
+                    if appid > 0 && !launchbox_fichas::e_do_launchbox(appid) {
                         let tx = conquistas_tx.clone();
                         let _ = std::thread::Builder::new().name("vitrine-conquistas-todas".into()).spawn(move || {
                             let mut todas: Vec<layout::AchievementRow> = conquistas_extra::steam_schema(appid).into_values().map(|c| layout::AchievementRow {
@@ -7531,6 +7760,13 @@ unsafe fn run() -> windows::core::Result<()> {
                     ficha_local.send(jogo.clone());
                     renodx.send(renodx::Comando::Consultar(jogo));
                 }
+            }
+        }
+        while let Ok((alvo, tecla)) = overlay_rx.try_recv() {
+            if active_game.as_ref().is_some_and(|g| g.target == alvo) {
+                ui.overlay_jogo = tecla.is_some();
+                overlay_tecla = tecla.map(|t| (alvo, t));
+                dirty = true;
             }
         }
         while let Some(local) = ficha_local.poll() {
@@ -8103,6 +8339,21 @@ fn mode_slot(mode: library::Mode) -> usize {
 fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalogo_aberto: bool) -> Vec<String> {
     if !catalogo_aberto || !ui.achievements.is_empty() || info.achievements.is_empty() {
         return Vec::new();
+    }
+    /* A LISTA INTEIRA DE FORA DA STEAM (troféus e conquistas de console, pelo Exophase),
+     * com a descrição de cada uma. */
+    if !info.lista_conquistas.is_empty() {
+        ui.achievements = info.lista_conquistas.iter().map(|(name, description, icon, _)| layout::AchievementRow {
+            name: name.clone(),
+            description: description.clone(),
+            unlocked: false,
+            unlocked_on: String::new(),
+            gamerscore: 0,
+            secret: false,
+            icon_url: icon.clone(),
+            icon: -1,
+        }).collect();
+        return info.lista_conquistas.iter().map(|(_, _, icon, _)| icon.clone()).filter(|u| !u.is_empty()).collect();
     }
     ui.achievements = info.achievements.iter().map(|(name, icon)| layout::AchievementRow {
         name: name.clone(),
@@ -10660,26 +10911,67 @@ fn jogo_de_save(lib: &library::Library, g: usize, xbox_title: Option<u64>) -> sa
 }
 
 /// Os jogos instalados que abrem por um executável: os que ganham atalho na Steam e na área
-/// de trabalho. O número da Steam vem da capa do catálogo ou dos arquivos do jogo (lidos
-/// uma vez por executável).
-fn jogos_para_atalho(lib: &library::Library, appids: &mut std::collections::HashMap<String, u32>) -> Vec<atalhos::Jogo> {
+/// de trabalho. O número da Steam vem aqui só da capa do catálogo (é ler um texto).
+///
+/// OS ARQUIVOS DO JOGO NÃO SÃO LIDOS AQUI. Procurar o `steam_appid.txt` é varrer a
+/// pasta de cada jogo instalado, e esta lista é montada na thread da tela: cinco
+/// segundos depois de abrir, o Tungsten travava (3,6 s medidos na build de teste),
+/// bem na hora de alguém abrir um jogo. Quem lê os arquivos é a thread dos atalhos
+/// (`atalhos::artes`), e só para o jogo que ainda precisa de arte.
+fn jogos_para_atalho(lib: &library::Library) -> Vec<atalhos::Jogo> {
     let mut saida = Vec::new();
     for g in 0..lib.len() {
         if matches!(lib.source[g], library::Source::Steam | library::Source::Catalogue | library::Source::Xbox) { continue; }
         let alvo = lib.target(g);
         if !installed::is_playable_local_target(alvo) { continue; }
         let capa = lib.cover_key(g);
-        let appid = *appids.entry(alvo.to_ascii_lowercase()).or_insert_with(|| {
-            steam::appid_da_capa(capa).or_else(|| {
-                let pasta = std::path::Path::new(alvo).parent()?;
-                saves::appid_da_pasta(&saves::raiz_do_jogo(pasta))
-            }).unwrap_or(0)
-        });
+        let appid = steam::appid_da_capa(capa).unwrap_or(0);
         saida.push(atalhos::Jogo { nome: lib.title(g).to_owned(), exe: std::path::PathBuf::from(alvo), appid, capa: capa.to_owned() });
     }
     saida.sort_by(|a, b| a.exe.cmp(&b.exe));
     saida.dedup_by(|a, b| a.exe == b.exe);
     saida
+}
+
+/// Espera o jogo (o processo `pid`) estar na frente e manda a tecla que abre o menu do
+/// ReShade: (tecla, Ctrl, Shift, Alt), como o `ReShade.ini` guarda.
+///
+/// A TECLA SÓ VAI COM O JOGO NA FRENTE: mandada antes, cairia na Vitrine ou em quem
+/// estivesse lá. Dez segundos de espera; sem o jogo na frente até lá, nada é mandado.
+fn abrir_overlay(pid: u32, combo: [u16; 4]) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, KEYEVENTF_EXTENDEDKEY, MAPVK_VK_TO_VSC, VIRTUAL_KEY};
+    let na_frente = || unsafe {
+        let mut dono = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut dono));
+        dono == pid
+    };
+    let inicio = Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if inicio.elapsed() > std::time::Duration::from_secs(10) { return; }
+        if !na_frente() { continue; }
+        // O jogo acabou de voltar: meio segundo para ele retomar a leitura do teclado.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if na_frente() { break; }
+    }
+    let tecla = |vk: u16, solta: bool| {
+        // Home, setas e as vizinhas são teclas "estendidas": sem a marca, viram as do teclado numérico.
+        let mut flags = if (33..=46).contains(&vk) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+        if solta { flags |= KEYEVENTF_KEYUP; }
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, ..Default::default() } } }
+    };
+    let modificadores: Vec<u16> = [(combo[1], 0x11u16), (combo[2], 0x10), (combo[3], 0x12)].iter().filter(|(liga, _)| *liga != 0).map(|(_, vk)| *vk).collect();
+    /* A TECLA FICA APERTADA POR ALGUNS QUADROS. O ReShade olha o teclado uma vez por
+     * quadro: apertar e soltar no mesmo instante chega a ele como "já solta", e o menu
+     * não abria (medido no Sekiro). Um décimo de segundo cobre um jogo a 20 quadros. */
+    let mut aperta: Vec<INPUT> = modificadores.iter().map(|&vk| tecla(vk, false)).collect();
+    aperta.push(tecla(combo[0], false));
+    let mut solta = vec![tecla(combo[0], true)];
+    solta.extend(modificadores.iter().rev().map(|&vk| tecla(vk, true)));
+    unsafe { SendInput(&aperta, std::mem::size_of::<INPUT>() as i32); }
+    std::thread::sleep(std::time::Duration::from_millis(110));
+    unsafe { SendInput(&solta, std::mem::size_of::<INPUT>() as i32); }
 }
 
 /// O jogo da ficha para o RenoDX: a pasta onde ele está instalado e o executável, quando se sabe.

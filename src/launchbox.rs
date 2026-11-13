@@ -31,7 +31,7 @@ pub fn switch2_path(root: &Path) -> PathBuf { root.join("launchbox-switch2.tsv")
 /// Precisa (re)construir? Sem índice, com um de mais de 30 dias, ou de antes do
 /// índice das caixas de Switch 2.
 pub fn stale(root: &Path) -> bool {
-    !switch2_path(root).is_file() || !artes_path(root).is_file()
+    !switch2_path(root).is_file() || !artes_path(root).is_file() || !crate::launchbox_fichas::path(root).is_file()
         || std::fs::metadata(index_path(root)).and_then(|m| m.modified()).ok()
             .and_then(|t| t.elapsed().ok()).is_none_or(|age| age > VALIDADE)
 }
@@ -305,6 +305,15 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
         // Vazio também se grava: é o que diz "este índice já sabe do Switch 2".
         escrever(&alvo.with_file_name("launchbox-switch2.tsv"), &ns2)?;
         escrever(&alvo.with_file_name("launchbox-artes.tsv"), &artes)?;
+        drop(arquivo);
+        /* AS FICHAS (descrição, datas, imagens) de quem a Steam não tem: uma segunda
+         * passada, porque a sinopse ocupa várias linhas (ver `launchbox_fichas`). */
+        let mut arquivo = zip::ZipArchive::new(std::fs::File::open(&zip_).ok()?).ok()?;
+        let xml = arquivo.by_name("Metadata.xml").ok()?;
+        let (indice, fichas) = crate::launchbox_fichas::montar(BufReader::with_capacity(1 << 20, xml));
+        if fichas.len() > 1000 {
+            crate::launchbox_fichas::gravar(&crate::launchbox_fichas::path(alvo.parent()?), &indice, &fichas)?;
+        }
         Some(mapa.len())
     }).await.ok().flatten();
     let _ = std::fs::remove_file(&zip);

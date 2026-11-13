@@ -1217,6 +1217,11 @@ pub struct UiState {
     pub detail_ajustavel: bool,
     /// A API gráfica do jogo da ficha ("DX12"); vazio enquanto não se sabe.
     pub detail_api: String,
+    /// O aviso do Windows que está por cima da tela agora (o título dele); vazio sem aviso.
+    /// Com ele, a tela mostra a legenda do LB+RB que o fecha (ver `aviso.rs`).
+    pub aviso_janela: String,
+    /// O jogo aberto tem ReShade na pasta: o menu rápido oferece o overlay dele.
+    pub overlay_jogo: bool,
     /// O tamanho da pasta do jogo da ficha ("59,3 GB"); vazio enquanto soma.
     pub detail_tamanho: String,
     /// O RenoDX do jogo da ficha, como o serviço respondeu.
@@ -1376,6 +1381,8 @@ impl Default for UiState {
             ajuste_linha: 0,
             detail_ajustavel: false,
             detail_api: String::new(),
+            aviso_janela: String::new(),
+            overlay_jogo: false,
             detail_tamanho: String::new(),
             renodx: Default::default(),
             renodx_ocupado: false,
@@ -1449,6 +1456,24 @@ pub fn build<'a>(
     alvos_comecar(width, height);
     let typing = compose(&mut list, theme, atlas, fonts, library, visible, ui, width, height);
     let unit = (width / 1600.0).min(height / 900.0);
+    /* UM AVISO DO WINDOWS ESTÁ POR CIMA DA TELA: a saída pelo controle é dita aqui, em
+     * qualquer tela, numa cápsula no pé (o aviso fica no meio, e o alto é do relógio e
+     * da conta). Sem ela a pessoa via o aviso e não tinha o que apertar. */
+    if !ui.aviso_janela.is_empty() && ui.bridge.stage.is_none() {
+        let fonte = atlas.font(fonts.sub);
+        let s = |v: f32| v * unit;
+        let nome = fonte.elide(&ui.aviso_janela, s(520.0));
+        let texto = format!("[LB] + [RB]  Fechar aviso  ·  {nome}");
+        // A largura das legendas de controle só se sabe desenhando: mede e desfaz.
+        let prova = list.mark();
+        let tw = list.prompt(fonte, ui, 0.0, 0.0, &texto, crate::glass::WHITE);
+        list.truncate(prova);
+        let (pw, ph) = (tw + s(56.0), s(58.0));
+        let (px, py) = ((width - pw) * 0.5, height - ph - s(92.0));
+        list.glow(px + pw * 0.5, py + ph * 0.5, pw * 0.6, ph * 1.4, alpha(crate::glass::INK, 0.85));
+        list.bordered(px, py, pw, ph, alpha(crate::glass::INK, 0.92), alpha(crate::glass::WHITE, 0.60), s(1.5), ph * 0.5);
+        list.prompt(fonte, ui, px + s(28.0), py + (ph - fonte.line_height) * 0.5, &texto, crate::glass::WHITE);
+    }
 
     /* A ENTRADA DE UMA TELA: o conteúdo sobe alguns pixels e sai de um véu
      * escuro. Os fundos de tela inteira ficam parados — mexê-los revelaria a
@@ -2775,7 +2800,8 @@ fn achievements_panel(
     let score = if installed {
         format!("{done} de {total}  ·  {}%", (done * 100 + total / 2) / total.max(1))
     } else {
-        format!("{total} na Steam")
+        // A lista de fora da Steam (console, pelo Exophase) não é "na Steam".
+        if crate::launchbox_fichas::e_do_launchbox(ui.detail_appid) { format!("{total} no total") } else { format!("{total} na Steam") }
     };
     if installed || !ui.achievements.is_empty() {
         let (sw, sh) = (bold.measure(&score) + s(28.0), s(34.0));
@@ -2838,7 +2864,12 @@ fn achievements_panel(
             list.rect(x + pad, floor_y, fim.max(s(5.0)), s(5.0), light, s(2.5));
         }
     } else {
-        let line = if ui.achievements.is_empty() { "Para desbloquear · listadas na loja Steam" } else { "Destaques da loja Steam" };
+        let fora = crate::launchbox_fichas::e_do_launchbox(ui.detail_appid);
+        let line = match (ui.achievements.is_empty(), fora) {
+            (true, false) => "Para desbloquear · listadas na loja Steam",
+            (false, false) => "Destaques da loja Steam",
+            (_, true) => "Troféus e conquistas · Exophase",
+        };
         list.text(micro, x + pad, floor_y, line, faint);
     }
 }
@@ -3236,7 +3267,7 @@ fn detail_achievements(
     if ui.achievements.is_empty() {
         let at = list.mark();
         let msg = if store_total > 0 {
-            format!("{store_total} conquistas na Steam")
+            if crate::launchbox_fichas::e_do_launchbox(ui.detail_appid) { format!("{store_total} conquistas") } else { format!("{store_total} conquistas na Steam") }
         } else {
             "Nenhuma conquista para mostrar".to_string()
         };
