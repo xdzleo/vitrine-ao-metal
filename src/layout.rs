@@ -1004,6 +1004,9 @@ pub struct UiState {
     pub play_history: std::collections::BTreeMap<String,crate::session_store::Played>,
     pub running_target: String,
     pub running_name: String,
+    /// O status do perfil no Xbox para o menu rápido: (online, frase). `None` sem conta
+    /// ou sem resposta (ver `presenca_xbox.rs`).
+    pub xbox_status: Option<(bool, String)>,
     pub controller: Family,
     pub controller_icons: Preference,
     pub controller_art: bool,
@@ -1280,6 +1283,7 @@ impl Default for UiState {
             play_history: Default::default(),
             running_target: String::new(),
             running_name: String::new(),
+            xbox_status: None,
             controller: Family::Xbox,
             controller_icons: Preference::Auto,
             controller_art: false,

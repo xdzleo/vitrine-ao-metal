@@ -94,6 +94,7 @@ mod recomp_screen;
 mod nexus;
 mod fomod;
 mod nexus_fotos;
+mod presenca_xbox;
 mod mods_screen;
 mod toast_estilos;
 mod abertura;
@@ -3007,6 +3008,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut save_jogando: Option<saves::Jogo> = None;
     let mut loja_versao = 0u64;
     let steam = steam_loja::Servico::start();
+    let presenca_xbox = presenca_xbox::Servico::start();
+    let mut presenca_visto = 0u64;
+    let mut presenca_pedida: Option<Instant> = None;
     let mut steam_versao = 0u64;
     let mut steam_jogos: Vec<steam_loja::Jogo> = Vec::new();
     let mut steam_linhas: Vec<layout::DownloadRow> = Vec::new();
@@ -4855,6 +4859,20 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         /* A CONTA STEAM DA WEB: os jogos comprados (e da família) entram na aba Steam;
          * os instalados já estão lá pelo `appmanifest` e não aparecem duas vezes. */
+        /* O STATUS DO PERFIL NO XBOX, só com o menu rápido aberto: lido ao abrir e a cada
+         * `A_CADA` enquanto ele fica na tela. */
+        if ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Quick {
+            if presenca_pedida.is_none_or(|t| t.elapsed() >= presenca_xbox::A_CADA) {
+                presenca_xbox.pedir();
+                presenca_pedida = Some(Instant::now());
+            }
+        } else {
+            presenca_pedida = None;
+        }
+        if let Some(p) = presenca_xbox.poll(&mut presenca_visto) {
+            ui.xbox_status = p.map(|p| (p.online, p.frase));
+            dirty = true;
+        }
         if let Some(r) = steam.poll(&mut steam_versao) {
             dirty = true;
             ui.steam_conta = r.conta.clone().unwrap_or_default();
@@ -6079,7 +6097,12 @@ unsafe fn run() -> windows::core::Result<()> {
             match acao {
                 /* O MOD DO NEXUS: a instalação não para no meio (deixaria o jogo com metade
                  * dos arquivos); a linha que acabou sai da tela. */
-                layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if id >> 61 == 1 => {
+                /* DE QUEM É A LINHA SE SABE PELA LISTA DE ONDE ELA VEIO, NUNCA PELOS BITS DO
+                 * NÚMERO. Os números da fila são hashes de 64 bits: testar `id >> 61 == 1`
+                 * (mods) e `id >> 62 == 1` (Steam) mandava cerca de 3 em cada 8 downloads da
+                 * fila, e as linhas de instalação, para o serviço errado, e o A e o X
+                 * não faziam nada neles. */
+                layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if mods_linhas.iter().any(|l| l.id == id) => {
                     let feita = ui.mods.r.andamento.as_ref().is_none_or(|a| (1u64 << 61) | a.id as u64 != id);
                     if feita {
                         if let Some(a) = ui.mods.r.ultimo.as_ref() { mods_tirada = a.n; }
@@ -6089,7 +6112,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.status = "O mod está sendo instalado; a linha sai quando ele terminar.".into();
                     }
                 }
-                layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if id >> 62 == 1 => {
+                layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if steam_linhas.iter().any(|l| l.id == id) => {
                     let feito = ui.downloads.iter().find(|l| l.id == id).is_some_and(|l| l.rotulo != "BAIXANDO");
                     if feito || matches!(acao, layout::DownloadAction::Cancelar(_)) {
                         steam.send(steam_loja::Comando::Esquecer((id & 0xFFFF_FFFF) as u32));
@@ -6113,9 +6136,9 @@ unsafe fn run() -> windows::core::Result<()> {
                      * uma coisa só obrigaria três botões, e só existe um. */
                     let linha = ui.downloads.iter().find(|l| l.id == id);
                     let comando = match linha.map(|l| l.rotulo.as_str()) {
-                        Some("BAIXANDO") | Some("PREPARANDO NO REAL-DEBRID") | Some("NA FILA") => {
-                            download::Command::Pausar(id)
-                        }
+                        // O torrent andando também diz "buscando" e "conferindo": é pausar.
+                        Some("BAIXANDO") | Some("PREPARANDO NO REAL-DEBRID") | Some("NA FILA")
+                        | Some("BUSCANDO O TORRENT") | Some("CONFERINDO") => download::Command::Pausar(id),
                         Some("PRONTA") | Some("INSTALADO") => download::Command::Esquecer(id),
                         Some("ENTREGUE AO SISTEMA") => download::Command::Esquecer(id),
                         _ => download::Command::TentarAgora(id),

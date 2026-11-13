@@ -613,6 +613,29 @@ pub fn draw(
             text(list, small, x, s(500.), &ui.audio.message, s(760.), t.yellow);
             text(list, small, x, s(550.), &ui.console.message, s(760.), t.yellow);
             text(list,small,x,s(610.),&ui.capture.message,s(760.),if ui.capture.recording{t.red}else{glass::SOFT});
+            /* O SEU PERFIL NO XBOX, como os amigos veem: online ou não, e o jogo em que a
+             * conta aparece. Vem da API de presença do Xbox (ver `presenca_xbox.rs`). */
+            if let Some((online, frase)) = ui.xbox_status.as_ref() {
+                let (cy, ch, cw) = (s(680.), s(112.), s(760.));
+                glass::panel(list, x, cy, cw, ch, s(26.), scale);
+                let d = s(64.);
+                let ay = cy + (ch - d) * 0.5;
+                if ui.avatar >= 0 {
+                    list.icon(x + s(22.), ay, d, d, ui.avatar as u32, d * 0.5);
+                } else {
+                    glass::orb(list, x + s(22.), ay, d, color, scale);
+                }
+                let verde = crate::theme::rgb(0x2fbf71);
+                let ponto = s(18.);
+                let (px, py) = (x + s(22.) + d - ponto * 0.8, ay + d - ponto * 0.8);
+                list.rect(px - s(3.), py - s(3.), ponto + s(6.), ponto + s(6.), glass::INK, (ponto + s(6.)) * 0.5);
+                list.rect(px, py, ponto, ponto, if *online { verde } else { alpha(glass::WHITE, 0.35) }, ponto * 0.5);
+                let tx = x + s(22.) + d + s(22.);
+                let tw = x + cw - s(24.) - tx;
+                let rotulo = match ui.gamertag.as_deref() { Some(g) => format!("XBOX · {g}"), None => "SEU PERFIL NO XBOX".to_string() };
+                list.tracked_text(small, tx, cy + s(26.), &rotulo, if *online { verde } else { glass::SOFT }, s(2.));
+                text(list, body, tx, cy + s(26.) + small.line_height + s(8.), frase, tw, glass::TEXT);
+            }
             let p = enter(0);
             list.shift_fade(at, 0., lift(p), p);
             let bx = x + s(900.);

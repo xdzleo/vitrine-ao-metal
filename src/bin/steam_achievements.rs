@@ -506,10 +506,13 @@ impl Drop for SteamAppManager {
 }
 
 impl SteamAppManager {
-    unsafe fn connect(steam_path: &str, app_id: u32) -> Result<Self, String> {
+    /// SEM `SteamAppId`: com ele a Steam trata este processo como O JOGO ABERTO, e ela
+    /// não baixa enquanto um jogo está aberto (a opção dela vem desligada). Acompanhar o
+    /// download parava o download: a barra congelava e a velocidade ficava em zero até o
+    /// auxiliar fechar. Instalar e ler o progresso não precisam de jogo nenhum.
+    unsafe fn connect(steam_path: &str, _app_id: u32) -> Result<Self, String> {
         let app = CString::new("SteamAppId").unwrap();
-        let app_value = CString::new(app_id.to_string()).unwrap();
-        SetEnvironmentVariableA(app.as_ptr() as *const u8, app_value.as_ptr() as *const u8);
+        SetEnvironmentVariableA(app.as_ptr() as *const u8, std::ptr::null());
         let launch = CString::new("SteamClientLaunch").unwrap();
         let launch_value = CString::new("1").unwrap();
         SetEnvironmentVariableA(launch.as_ptr() as *const u8, launch_value.as_ptr() as *const u8);

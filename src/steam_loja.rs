@@ -490,7 +490,9 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
     if let Some(mut filho) = filho {
         let _entrada = filho.stdin.take(); // fechar a entrada encerra o auxiliar
         if let Some(saida) = filho.stdout.take() {
-            let mut anterior: Option<(u64, u64)> = None;
+            // A Steam atualiza os bytes aos saltos: a velocidade é medida nos últimos
+            // segundos, e não de um tique para o outro (que dava zero na maioria deles).
+            let mut janela: std::collections::VecDeque<(u64, u64)> = Default::default();
             let mut voltas = 0u32;
             for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&linha) else { continue };
@@ -508,8 +510,11 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
                 let pendente = usavel && (dl < to_dl || st < to_st);
                 let pronto = inicio.elapsed() > carencia && instalado && !baixando && !pausado && !pendente;
                 let at = v["at"].as_u64().unwrap_or(0);
-                let velocidade = anterior.filter(|(t, _)| at > *t).map(|(t, b)| dl.saturating_sub(b) * 1000 / (at - t)).unwrap_or(0);
-                anterior = Some((at, dl));
+                janela.push_back((at, dl));
+                while janela.len() > 2 && janela.front().is_some_and(|(t, _)| at.saturating_sub(*t) > 6000) {
+                    janela.pop_front();
+                }
+                let velocidade = velocidade_na_janela(&janela);
                 if pronto {
                     concluir();
                     acabou = true;
@@ -578,6 +583,14 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
         if inicio.elapsed() > Duration::from_secs(12 * 3600) {
             return;
         }
+    }
+}
+
+/// Bytes por segundo entre a primeira e a última leitura da janela (instante em ms, bytes).
+fn velocidade_na_janela(janela: &std::collections::VecDeque<(u64, u64)>) -> u64 {
+    match (janela.front(), janela.back()) {
+        (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => b1.saturating_sub(*b0) * 1000 / (t1 - t0),
+        _ => 0,
     }
 }
 
@@ -893,6 +906,14 @@ mod tests {
     }
 
     #[test]
+    fn a_velocidade_da_steam_nao_some_entre_os_saltos() {
+        // A Steam publica os bytes aos saltos: dois tiques iguais seguidos não são "parado".
+        let j: std::collections::VecDeque<(u64, u64)> = [(0, 0), (1000, 50_000_000), (2000, 50_000_000), (3000, 50_000_000)].into_iter().collect();
+        assert_eq!(velocidade_na_janela(&j), 50_000_000 / 3);
+        assert_eq!(velocidade_na_janela(&std::collections::VecDeque::from([(5, 9)])), 0);
+    }
+
+    #[test]
     fn o_manifesto_diz_o_que_a_steam_esta_baixando() {
         let acf = |flags: u32, feito: u64, total: u64| format!(
             "\"AppState\"\n{{\n\t\"appid\"\t\t\"367520\"\n\t\"name\"\t\t\"Hollow Knight\u{2122}\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"BytesToDownload\"\t\t\"{total}\"\n\t\"BytesDownloaded\"\t\t\"{feito}\"\n}}\n");
@@ -938,5 +959,44 @@ mod tests {
         assert!(token_da_pagina(&deslogado).1.is_none());
         let sem_token = serde_json::json!({ "url": "x", "cfg": "{}", "info": r#"{"logged_in":true,"steamid":"1"}"# }).to_string();
         assert!(token_da_pagina(&sem_token).1.is_none());
+    }
+}
+
+#[cfg(test)]
+mod barra_ao_vivo {
+    /// `cargo test barra_ao_vivo -- --ignored --nocapture` com `VITRINE_TESTE_APPID`: pede
+    /// à Steam a instalação desse jogo como se fosse pelo cliente dela e mostra, segundo a
+    /// segundo, o que a vigia publica e o que o manifesto diz.
+    #[test]
+    #[ignore = "baixa um jogo de verdade pela Steam desta máquina"]
+    fn o_download_achado_na_steam_ganha_barra() {
+        let appid: u32 = std::env::var("VITRINE_TESTE_APPID").expect("VITRINE_TESTE_APPID").parse().unwrap();
+        let steam = crate::installed::steam_root().expect("steam").to_string_lossy().into_owned();
+        let aux = super::auxiliar().expect("steam_achievements.exe ao lado do teste");
+        let servico = super::Servico::start();
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let saida = std::process::Command::new(&aux).args([&steam, &appid.to_string(), "install"]).output().unwrap();
+        println!("install -> {}", String::from_utf8_lossy(&saida.stdout).lines().last().unwrap_or(""));
+        let mut visto = 0u64;
+        let mut ultimo = String::new();
+        for s in 0..900u32 {
+            let m = super::manifesto(appid);
+            let linha = match servico.poll(&mut visto) {
+                Some(r) => format!("{:?}", r.downloads.get(&appid)),
+                None => ultimo.clone(),
+            };
+            let resumo = format!("{linha} | manifesto {:?}", m.as_ref().map(|m| (m.flags, m.pct)));
+            if resumo != ultimo || s % 15 == 0 {
+                println!("{s:>4}s {resumo}");
+            }
+            ultimo = linha;
+            if m.as_ref().is_some_and(|m| m.pronto()) && s > 20 {
+                println!("instalado aos {s}s");
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                if let Some(r) = servico.poll(&mut visto) { println!("depois: {:?}", r.downloads.get(&appid)); }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
 }

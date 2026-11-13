@@ -1109,18 +1109,37 @@ async fn tratar(
             mundo.fila.ceder_a_vaga(id, State::Pausada, agora);
             gravar_tarefa(mundo, id);
         }
+        /* RETOMAR SÓ O QUE ESTÁ PARADO. Mandar para a fila uma tarefa que está
+         * baixando soltava a vaga com o motor ainda rodando: a linha dizia "na
+         * fila", outro download começava junto e o primeiro ficava sem dono. */
         Command::Retomar(id) | Command::TentarAgora(id) => {
-            if let Some(job) = mundo.fila.get_mut(id) {
-                job.tentativas = 0;
+            let parada = mundo.fila.get(id).is_some_and(|j| {
+                matches!(j.state, State::Pausada | State::Esperando { .. } | State::Travada { .. } | State::Falhou { .. })
+            });
+            if parada && !mundo.cancelar.contains_key(&id) {
+                if let Some(job) = mundo.fila.get_mut(id) {
+                    job.tentativas = 0;
+                }
+                mundo.fila.set_state(id, State::Fila);
+                gravar_tarefa(mundo, id);
+            } else if parada {
+                // Ainda soltando o arquivo da pausa: volta para a fila e começa quando ele soltar.
+                mundo.fila.set_state(id, State::Fila);
+                gravar_tarefa(mundo, id);
             }
-            mundo.fila.set_state(id, State::Fila);
-            gravar_tarefa(mundo, id);
         }
-        Command::Cancelar(id) => {
-            marcar_cancelamento(mundo, id);
+        /* CANCELAR NO MEIO DA DESCOMPACTAÇÃO SÓ A PARA. Ela apaga o arquivo baixado à
+         * medida que o jogo sai: tirar a tarefa da fila agora deixaria nem o arquivo
+         * inteiro nem o jogo, e nada para retomar. Parada, a linha fica com "A tenta
+         * de novo", que continua do ponto em que estava. */
+        Command::Cancelar(id) if mundo.extracoes.contains_key(&id) => {
             if let Some(extracao) = mundo.extracoes.get(&id) {
                 extracao.parar.store(true, Ordering::Release);
             }
+            mundo.status = "descompactação parada; o A continua de onde parou (cancelar no meio estragaria o jogo)".into();
+        }
+        Command::Cancelar(id) => {
+            marcar_cancelamento(mundo, id);
             mundo.extracao_erro.remove(&id);
             /* CANCELAR DEIXA OS BYTES NO DISCO e diz a pasta. Apagar 40 GB num
              * aperto é a única coisa irreversível daqui, e a regra desta casa
@@ -3291,6 +3310,107 @@ mod tests {
         assert!(!pasta.join("Jogo.zip").exists(), "o arquivo compactado tinha que ter sumido");
         assert_eq!(std::fs::metadata(alvo.parent().unwrap().join("dados.pak")).unwrap().len(), 2 * 1024 * 1024);
         assert!(pasta.join("vitrine.jogo").exists());
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Um servidor que entrega devagar (64 KB a cada 50 ms), para o download
+    /// continuar "baixando" enquanto o teste mexe nele.
+    fn servidor_lento(tamanho: usize) -> u16 {
+        let ouvinte = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write as _};
+            for fluxo in ouvinte.incoming() {
+                let Ok(mut fluxo) = fluxo else { continue };
+                std::thread::spawn(move || {
+                    let mut leitor = BufReader::new(fluxo.try_clone().unwrap());
+                    let mut de = 0usize;
+                    loop {
+                        let mut linha = String::new();
+                        if leitor.read_line(&mut linha).unwrap_or(0) == 0 || linha.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = linha.trim().strip_prefix("Range: bytes=") {
+                            de = v.split('-').next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        }
+                    }
+                    let de = de.min(tamanho);
+                    let cab = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        tamanho - de, de, tamanho - 1, tamanho);
+                    if fluxo.write_all(cab.as_bytes()).is_err() { return; }
+                    let pedaco = vec![5u8; 64 * 1024];
+                    let mut falta = tamanho - de;
+                    while falta > 0 {
+                        let n = falta.min(pedaco.len());
+                        if fluxo.write_all(&pedaco[..n]).is_err() { return; }
+                        falta -= n;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+            }
+        });
+        porta
+    }
+
+    fn rotulo_de(retrato: &Snapshot, titulo: &str) -> Option<String> {
+        retrato.linhas.iter().find(|l| l.titulo == titulo).map(|l| l.rotulo.clone())
+    }
+
+    /// Espera até a condição valer no retrato publicado.
+    fn esperar_retrato(servico: &Service, visto: &mut u64, segundos: u64, ok: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let comeco = std::time::Instant::now();
+        let mut ultimo = Snapshot::default();
+        while comeco.elapsed().as_secs() < segundos {
+            if let Some(r) = servico.poll(visto) {
+                ultimo = r;
+            }
+            if ok(&ultimo) {
+                return ultimo;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("o retrato nao chegou ao estado esperado: {:?}", ultimo.linhas.iter().map(|l| (l.titulo.clone(), l.rotulo.clone())).collect::<Vec<_>>());
+    }
+
+    /// O A de "tentar de novo" num download que já baixa não pode soltar a vaga:
+    /// antes a linha virava "na fila", o segundo download começava junto e o
+    /// primeiro ficava rodando sem dono. Pausar, retomar e cancelar seguem a fila.
+    #[test]
+    fn tentar_de_novo_nao_mexe_em_quem_ja_baixa() {
+        let raiz = temp("tentar-de-novo");
+        let porta = servidor_lento(64 * 1024 * 1024);
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        for nome in ["Primeiro", "Segundo"] {
+            servico.send(Command::Enfileirar { titulo: nome.into(), uri: format!("http://127.0.0.1:{porta}/{nome}.bin") });
+        }
+        let mut visto = 0u64;
+        let r = esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Primeiro").as_deref() == Some("BAIXANDO"));
+        let primeiro = r.linhas.iter().find(|l| l.titulo == "Primeiro").unwrap().id;
+        let segundo = r.linhas.iter().find(|l| l.titulo == "Segundo").unwrap().id;
+        assert_eq!(rotulo_de(&r, "Segundo").as_deref(), Some("NA FILA"));
+
+        servico.send(Command::TentarAgora(primeiro));
+        servico.send(Command::Retomar(primeiro));
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let r = esperar_retrato(&servico, &mut visto, 5, |_| true);
+        let r = if r.linhas.is_empty() { esperar_retrato(&servico, &mut visto, 5, |r| !r.linhas.is_empty()) } else { r };
+        assert_eq!(rotulo_de(&r, "Primeiro").as_deref(), Some("BAIXANDO"), "continua baixando");
+        assert_eq!(rotulo_de(&r, "Segundo").as_deref(), Some("NA FILA"), "o segundo nao comeca junto");
+
+        // Pausar solta a vaga para o segundo; retomar o primeiro o põe na fila atrás.
+        servico.send(Command::Pausar(primeiro));
+        esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Primeiro").as_deref() == Some("PAUSADA") && rotulo_de(r, "Segundo").as_deref() == Some("BAIXANDO"));
+        servico.send(Command::Retomar(primeiro));
+        esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Primeiro").as_deref() == Some("NA FILA"));
+
+        // Cancelar o que baixa tira a linha e o primeiro volta a baixar.
+        servico.send(Command::Cancelar(segundo));
+        esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Segundo").is_none() && rotulo_de(r, "Primeiro").as_deref() == Some("BAIXANDO"));
+        assert!(!raiz.join("baixando").join(format!("{segundo:016x}.tarefa")).exists(), "a tarefa cancelada sai do disco");
+        servico.send(Command::Cancelar(primeiro));
+        esperar_retrato(&servico, &mut visto, 20, |r| r.linhas.is_empty());
         drop(servico);
         let _ = std::fs::remove_dir_all(&raiz);
     }
