@@ -147,8 +147,10 @@ impl Service {
                             if let Some(message) = sem_foco.atualizar(&target, s.root.as_deref(), &s.game.target, &paths) {
                                 let _ = events.send(Event::Notice(message));
                             }
-                        } else { sem_foco.suspender(); }
-                    }
+                            let pids: Vec<u32> = s.processes.iter().map(|p| p.pid).collect();
+                            crate::guarda_tv::alvo(target.hwnd, &pids);
+                        } else { sem_foco.suspender(); crate::guarda_tv::alvo(0, &[]); }
+                    } else { crate::guarda_tv::alvo(0, &[]); }
                     for p in &mut s.processes {
                         if p.exit_watch.is_none() && p.alive() {p.exit_watch=crate::process_exit::Watch::new(p.handle,exit_tx.clone());}
                     }
@@ -230,8 +232,9 @@ impl Service {
                         checkpoint=Instant::now();
                     }
                 }
-                if active.is_none() { sem_foco = crate::jogo_sem_foco::Sessao::default(); }
+                if active.is_none() { sem_foco = crate::jogo_sem_foco::Sessao::default(); crate::guarda_tv::alvo(0, &[]); }
             }
+            crate::guarda_tv::alvo(0, &[]);
             drop(sem_foco);
             if let (Some(store),Some(s))=(store.as_mut(),active.as_ref()){
                 if s.started{let _=store.elapsed(s.identities(),now(),s.counted.elapsed().as_secs());}

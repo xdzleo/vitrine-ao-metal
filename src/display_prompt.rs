@@ -13,6 +13,12 @@ use windows::{
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
+/* O APERTO QUE PEDIU A TROCA NÃO É A RESPOSTA. Esta janela abre com o A (ou o Enter) que
+ * escolheu o modo ainda apertado: a leitura do controle começa do zero e entrega o botão
+ * já apertado como um aperto novo. Com "Restaurar anterior" em foco, a tela trocava e
+ * voltava na hora, como se a troca não funcionasse. Nada é aceito antes deste prazo. */
+const ARMAR: Duration = Duration::from_millis(900);
+thread_local! {static ARMADA:Cell<bool>=const{Cell::new(false)};}
 thread_local! {static CHOICE:Cell<bool>=const{Cell::new(false)};static DECISION:Cell<i32>=const{Cell::new(-1)};static SECONDS:Cell<u32>=const{Cell::new(15)};}
 const CLASS: PCWSTR = w!("Vitrine.DisplayConfirm");
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -25,6 +31,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             fit(h);
             LRESULT(0)
         }
+        WM_KEYDOWN if !ARMADA.with(Cell::get) => LRESULT(0),
         WM_KEYDOWN => {
             match VIRTUAL_KEY(w.0 as u16) {
                 VK_LEFT | VK_RIGHT => CHOICE.with(|v| v.set(!v.get())),
@@ -134,8 +141,11 @@ pub fn run(value: crate::display_mode::Mode) -> Result<bool, String> {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            let armada = start.elapsed() >= ARMAR;
+            ARMADA.with(|v| v.set(armada));
             while let Some(event) = queue.pop() {
                 use crate::input::{Direction, Kind};
+                if !armada { continue; }
                 match event.kind {
                     Kind::Move(Direction::Left | Direction::Right) => {
                         CHOICE.with(|v| v.set(!v.get()));

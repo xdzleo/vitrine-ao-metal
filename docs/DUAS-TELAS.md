@@ -30,13 +30,11 @@ desativa esse comportamento; não é preciso descarregar a DLL enquanto o jogo r
 São distribuídos componentes próprios para x86 e x64. Não há alteração dos arquivos
 do jogo, instalação de serviço ou driver, nem necessidade de reiniciar o Windows.
 
-## Perfis iniciais e limites
+## Quais jogos e limites
 
-A lista explícita está em `native/background/profiles.txt`: Batman Arkham Asylum,
-City, Origins e Knight, Cuphead, Hollow Knight, Celeste, Stardew Valley, Undertale
-e RetroArch, identificados pelos executáveis listados. Esses perfis delimitam a
-primeira implementação; cada jogo real ainda precisa ser validado. Um nome parecido
-ou um executável não listado não recebe a DLL.
+Vale para todo jogo aberto pela Vitrine que não tenha sinal de anti-cheat. Até a 1.19.6
+valia só para onze executáveis de `native/background/profiles.txt`; a lista não é mais
+consultada.
 
 O auxiliar recusa sinais conhecidos de anti-cheat na origem da sessão, nos caminhos,
 na instalação e nos módulos carregados. Recusa também varredura incompleta, diretório
@@ -46,17 +44,44 @@ entre os bloqueios. Essa detecção não certifica que um jogo é isento de prot
 ela não serve para habilitar o recurso em jogos protegidos ou contornar anti-cheat.
 Um módulo protegido detectado depois desativa o comportamento local e gera aviso.
 
-Prefira tela cheia sem bordas. A implementação cobre consultas e mensagens Win32
-de foco/ativação e `XInputEnable`, inclusive DLLs XInput carregadas mais tarde. Jogos
-que exigem foco por outros caminhos (DirectInput exclusivo, SDL, GameInput ou lógica
-própria) podem continuar pausando. Tela cheia exclusiva pode minimizar. Não se trata
-de duas sessões independentes do Windows.
+Prefira tela cheia sem bordas. O componente cobre, dentro do jogo:
 
-Durante o modo ativo, consultas de estado do teclado e mensagens de teclado/mouse
-para a janela do jogo são neutralizadas, e o jogo não reposiciona nem prende o
-cursor. Isso não substitui o isolamento de dispositivos pelo driver, nem certifica
-todos os caminhos de Raw Input. O filtro de controles da Vitrine também não filtra
-automaticamente os controles que cada jogo enumera.
+- consultas e mensagens Win32 de foco e ativação, e `XInputEnable`, inclusive DLLs XInput
+  carregadas mais tarde;
+- Raw Input: joysticks e gamepads passam a ser registrados com `RIDEV_INPUTSINK`, o que
+  inclui o que o jogo registrou antes de o componente chegar;
+- DirectInput 8: controles pedidos com `DISCL_FOREGROUND` vão para `DISCL_BACKGROUND`, e um
+  controle já aberto é trocado na primeira leitura que falhar sem o foco (nesse caso sem o
+  modo exclusivo, então sem vibração por force feedback);
+- teclado e mouse: consultas de estado, mensagens e leituras DirectInput em segundo plano
+  voltam vazias enquanto o foco está na outra tela.
+
+A área de trabalho e a barra de tarefas em primeiro plano contam como "a outra tela", e o
+instante sem janela em primeiro plano (a cada troca de programa) mantém a última resposta.
+
+Jogos que leem o controle pelo GameInput ou pelo Windows.Gaming.Input podem continuar
+pausando: neles quem decide o foco é um serviço do Windows, fora do jogo. Tela cheia
+exclusiva pode minimizar. Não se trata de duas sessões independentes do Windows.
+
+## A guarda da TV
+
+Fora do jogo, `src/guarda_tv.rs` cuida da tela enquanto o foco está na outra:
+
+- um gancho de mouse de baixo nível recusa todo movimento e clique que cairia na TV, antes
+  de o Windows aplicar; o cursor desliza pela borda. `ClipCursor` fica como segunda
+  barreira (o Windows o desfaz a cada troca de janela, por isso não basta sozinho);
+- os eventos de janela do Windows (aparecer, vir para a frente, mudar de lugar) levam para
+  a tela do mouse, na hora, toda janela comum de outro programa que esteja na TV, inclusive
+  as que já estavam lá; uma varredura repete isso. Tela cheia de outro programa e janelas
+  do sistema (menu Iniciar, busca) não são movidas, e com uma delas na frente o mouse é solto;
+- o jogo NÃO é posto "sempre no topo": isso escondia o menu rápido atrás dele.
+
+A guarda continua valendo com o menu da Vitrine aberto por cima do jogo.
+
+Com o jogo ou a Vitrine em primeiro plano, tudo é devolvido na hora. Limites: o controle
+continua valendo também para apps do Windows que aceitam gamepad (Configurações, Loja) se
+um deles estiver em primeiro plano no monitor; o som dos dois sai pelo mesmo aparelho; e os
+avisos do Windows aparecem na tela principal.
 
 ## Diagnóstico e testes
 

@@ -500,6 +500,20 @@ fn guia(queue: &EventQueue, at: u64, fonte: u8) {
 /// sabe qual aparelho é qual e obedeceria ao guia de todos.
 unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
     let Some(ler) = xinput_extended() else { return };
+    /* ESTA THREAD NUNCA É ECONOMIZADA. Com um jogo aberto o processo inteiro entra no modo de
+     * economia do Windows (ver `prioridade.rs`), e nele uma espera de 8 ms pode virar
+     * centenas: com o Lies of P, de 45 apertos do guia (100 ms cada um) a vigia viu 6. O
+     * menu "não abria" e, de tanto apertar, abria e fechava. Tempo crítico e fora da
+     * economia, como a leitura principal do controle. */
+    {
+        use windows::Win32::System::Threading::*;
+        let thread = GetCurrentThread();
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+        let estado = THREAD_POWER_THROTTLING_STATE { Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED, StateMask: 0 };
+        let _ = SetThreadInformation(thread, ThreadPowerThrottling, &estado as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32);
+    }
     let mut baixo = [false; 4];
     let mut ligado = [false; 4];
     let mut volta = 0u32;

@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.19.6"
+version = "1.19.7"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -188,3 +188,11 @@ panic = "abort"
 [build-dependencies]
 embed-resource = "3.0"
 cc = "1"
+
+# Para o ciclo de teste na máquina (tortura de duas telas): otimizado, mas sem LTO e
+# incremental, para recompilar em menos de um minuto em vez de sete. Nunca é o que se publica.
+[profile.rapido]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

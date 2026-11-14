@@ -83,6 +83,7 @@ mod tela_cheia;
 mod perfil;
 mod aparelhos;
 mod jogo_sem_foco;
+mod guarda_tv;
 mod steam_overlay;
 mod ponte_steam;
 mod monitor_activation;
@@ -332,7 +333,14 @@ unsafe fn focus_dashboard(hwnd:HWND) {
      * leitura dele é em segundo plano). */
     if outra_tela_em_uso(hwnd){
         if IsIconic(hwnd).as_bool(){let _=ShowWindow(hwnd,SW_SHOWNOACTIVATE);}
-        let _=SetWindowPos(hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        /* O MENU ABRE SEM O JOGO PISCAR. Aqui o jogo já está sem o foco de verdade (ele é de
+         * quem está na outra tela) e só continua em tela cheia porque o componente responde
+         * por ele. Antes, pedir o menu desligava essa resposta: o jogo via que não tinha o
+         * foco, saía da tela cheia e voltava ao fechar o menu, com a queda de quadros que
+         * isso dá. Agora ele continua acreditando no foco, lê um controle parado enquanto o
+         * menu está aberto, e o menu sobe ao topo por cima dele. */
+        let finge=jogo_sem_foco::menu(true);
+        let _=SetWindowPos(hwnd,if finge{HWND_TOPMOST}else{HWND_TOP},0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
         return;
     }
     let previous=GetAncestor(GetForegroundWindow(),GA_ROOT);
@@ -895,6 +903,13 @@ fn tecla_cedo_demais(l: LPARAM) -> bool {
     })
 }
 
+/// O teste de tortura do modo de duas telas (`scripts/tortura-duas-telas.py`) aperta o botão
+/// do guia de fora, na Vitrine instalada e com um jogo de verdade. Só vale com o arquivo
+/// `tortura.on` na pasta de dados, lido uma vez na abertura; sem ele a mensagem é ignorada.
+fn tortura()->bool{
+    static T:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *T.get_or_init(||std::env::var_os("LOCALAPPDATA").is_some_and(|d|std::path::Path::new(&d).join("Vitrine").join("tortura.on").is_file()))
+}
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         game_capture::WM_UPDATE | system_panel::WM_UPDATE => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
@@ -911,7 +926,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             if diag(){eprintln!("diag foco: atalho chegou; frente={:?}",GetForegroundWindow());}
             PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)
         },
-        value if value == WM_APP + 10 && SESSION_TEST.with(std::cell::Cell::get) => {
+        value if value == WM_APP + 10 && (SESSION_TEST.with(std::cell::Cell::get) || tortura()) => {
             eprintln!("session guide received: visible={} minimized={}",VISIVEL.with(std::cell::Cell::get),IsIconic(hwnd).as_bool());
             PENDING.with(|p|{let mut p=p.borrow_mut();p.guide=true;p.guide_at=Some(input::qpc());}); LRESULT(0)
         }
@@ -3256,7 +3271,10 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.screen = layout::Screen::Downloads;
     }
     if fila_falsa > 0 {
-        ui.downloads = fila_de_exemplo(fila_falsa);
+        /* Também em `fila_linhas`: é dela que `juntar_downloads` refaz a tela a cada
+         * leitura das outras fontes, e sem isto a fila de exemplo sumia no quadro seguinte. */
+        fila_linhas = fila_de_exemplo(fila_falsa);
+        ui.downloads = fila_linhas.clone();
         ui.downloads_ativos = ui.downloads.len().min(99) as u8;
         ui.downloads_falhas = 1;
         ui.debrid_ok = true;
@@ -3874,8 +3892,15 @@ unsafe fn run() -> windows::core::Result<()> {
         focus_dashboard(hwnd);
     }
 
+    // Uma barra de tarefas que ficou escondida de uma sessão anterior (a Vitrine caiu com um
+    // jogo guardado na TV) volta agora; e volta também quando a Vitrine fecha direito.
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { guarda_tv::restaurar_barras(); } }
+    guarda_tv::restaurar_barras();
+    let _barras = Barras;
     while running {
         if frame == 0 { boot_mark("laco: inicio"); }
+        // A Vitrine roda elevada e o teste não: sem isto o Windows barra a mensagem dele.
+        if frame == 0 && tortura() { let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP + 10, MSGFLT_ALLOW, None); }
         if let Some(inbox) = cli_inbox.as_mut() {
             match inbox.take() {
                 Ok(requests) => for request in requests { downloads.send(download::Command::Cli(request)); },
@@ -3883,8 +3908,11 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         let filters_before = (ui.source_filter, ui.mode, ui.console_classicos);
+        // Com o menu pedido e a outra tela em uso, o jogo continua sem saber que não tem o
+        // foco (ver `focus_dashboard`); só o menu com o foco de verdade desliga a resposta.
         jogo_sem_foco::permitir(ui.games_background && ui.monitors.len() > 1 && !background_test && !console_test
-            && !DASHBOARD_REQUESTED.with(std::cell::Cell::get));
+            && (!DASHBOARD_REQUESTED.with(std::cell::Cell::get) || outra_tela_em_uso(hwnd)));
+        jogo_sem_foco::guardar(ui.games_background && ui.monitors.len() > 1 && !background_test && !console_test);
         /* À VISTA NA TELA DELA, SEM O FOCO. Com duas telas, o foco do Windows
          * pode estar na outra (a pessoa usando o monitor) e a Vitrine continua
          * inteira na tela do console: ela segue desenhando — a janela por cima
@@ -3892,7 +3920,7 @@ unsafe fn run() -> windows::core::Result<()> {
         let shown_elsewhere = !background_test
             && !VISIVEL.with(std::cell::Cell::get)
             && !IsIconic(hwnd).as_bool()
-            && (active_game.is_none() || launcher_stage.is_some())
+            && (active_game.is_none() || launcher_stage.is_some() || DASHBOARD_REQUESTED.with(std::cell::Cell::get))
             && {
                 let foreground = console_guard::foreground_root();
                 !foreground.0.is_null() && !monitors::is_shell(foreground) && !monitors::on_console_screen(foreground, hwnd)
@@ -3927,6 +3955,7 @@ unsafe fn run() -> windows::core::Result<()> {
         let frente_agora=GetAncestor(GetForegroundWindow(),GA_ROOT);
         let pedida=DASHBOARD_REQUESTED.with(std::cell::Cell::get);
         let jogo=game_window.as_ref().filter(|g|bridge_win::check(g).is_ok()).map(bridge_win::hwnd);
+        camada::tela_do_jogo(jogo.filter(|_|active_game.is_some()).filter(|j|!IsIconic(*j).as_bool()).map(|j|monitors::of_window(j)));
         // O componente entra no jogo assim que ele é visto em tela cheia exclusiva ("sempre no
         // topo", cobrindo a tela), para já estar lá no primeiro aperto do botão.
         if active_game.is_none() { jogo_sem_foco::querer_menu(false); }
@@ -3938,10 +3967,12 @@ unsafe fn run() -> windows::core::Result<()> {
         // O topo tomado em `focus_dashboard` é devolvido pelo mesmo caminho do outro.
         if fingindo && !vitrine_topmost && launcher_overlay::topmost(hwnd) { menu_no_topo=true; }
         // O jogo voltou para a frente (ou fechou): ele volta a ver o foco e o controle de verdade.
-        if fingindo && (active_game.is_none() || jogo.is_none() || (!pedida && jogo.is_some_and(|j|console_guard::foreground_root()==j))) { jogo_sem_foco::menu(false); }
+        // Com a outra tela em uso o jogo nunca "volta para a frente": o menu fechado já basta.
+        let outra_em_uso=fingindo && outra_tela_em_uso(hwnd);
+        if fingindo && (active_game.is_none() || jogo.is_none() || (!pedida && (outra_em_uso || jogo.is_some_and(|j|console_guard::foreground_root()==j)))) { jogo_sem_foco::menu(false); }
         // Fingindo, o menu vale também no instante em que o foco ainda não passou do jogo para ele.
         let menu_na_frente = !background_test && active_game.is_some() && launcher_stage.is_none() && pedida && !IsIconic(hwnd).as_bool()
-            && (frente_agora==hwnd || (fingindo && (frente_agora.0.is_null() || jogo.is_some_and(|j|j==frente_agora))));
+            && (frente_agora==hwnd || (fingindo && (outra_em_uso || frente_agora.0.is_null() || jogo.is_some_and(|j|j==frente_agora))));
         if menu_na_frente {
             let desde=if fingindo{MENU_ESPERA_TOPO}else{menu_desde.get_or_insert_with(Instant::now).elapsed()};
             match menu_por_cima(jogo.is_some_and(|j|IsWindowVisible(j).as_bool()&&!IsIconic(j).as_bool()&&launcher_overlay::above(j,hwnd)),
@@ -3955,8 +3986,13 @@ unsafe fn run() -> windows::core::Result<()> {
             // Saiu da frente (o jogo voltou, outra janela chegou): o topo é devolvido na hora.
             if std::mem::take(&mut menu_no_topo) && !vitrine_topmost {
                 let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+                /* ATRÁS DO JOGO, e não de quem está na frente. Com a outra tela em uso, a
+                 * janela da frente é a de quem está no monitor: ir para "logo atrás dela"
+                 * deixava a Vitrine POR CIMA do jogo na TV, cobrindo-o depois de o menu
+                 * fechar (achado pelo teste de tortura, na segunda abertura do menu). */
                 let frente=console_guard::foreground_root();
-                if !frente.0.is_null()&&frente!=hwnd {let _=SetWindowPos(hwnd,frente,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+                let atras_de=jogo.filter(|j|IsWindowVisible(*j).as_bool()&&!IsIconic(*j).as_bool()).unwrap_or(frente);
+                if !atras_de.0.is_null()&&atras_de!=hwnd {let _=SetWindowPos(hwnd,atras_de,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
             }
         }
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -4367,6 +4403,11 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
             match event {
                 ui_bridge::Event::Snapshot(snapshot, crash) => {
+                    if snapshot.target.hwnd!=0 && !monitors::on_console_screen(bridge_win::hwnd(&snapshot.target),hwnd) && ui.screen!=layout::Screen::UiBridge {
+                        if diag(){eprintln!("diag ponte: janela da outra tela recusada: {} [{}]",snapshot.target.exe,snapshot.target.class);}
+                        bridge.send(ui_bridge::Command::Dismiss);
+                        continue;
+                    }
                     if ui.screen!=layout::Screen::UiBridge{stage_return=None;}
                     launcher_stage=None;ui.bridge.stage=None;
                     if SESSION_TEST.with(std::cell::Cell::get) {eprintln!("bridge snapshot: window={} rows={} error={} foreground={:?}",snapshot.target.hwnd,snapshot.rows.len(),snapshot.error,GetForegroundWindow());}
@@ -4381,6 +4422,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.screen=layout::Screen::UiBridge; ui.focus=Focus::Grid;
                 }
                 ui_bridge::Event::Fallback(mode,target) => {
+                    /* O CONTROLE É DA TELA DO CONSOLE. Uma janela conhecida (a Steam, um launcher) que
+                     * ganha o foco NA OUTRA TELA é de quem está no monitor: assumi-la punha o
+                     * controle para mexer o mouse e clicar lá, com o jogo aberto na TV. */
+                    if !monitors::on_console_screen(bridge_win::hwnd(&target),hwnd) {
+                        if diag(){eprintln!("diag ponte: janela da outra tela recusada: {} [{}]",target.exe,target.class);}
+                        bridge.send(ui_bridge::Command::Dismiss);
+                        continue;
+                    }
                     if SESSION_TEST.with(std::cell::Cell::get){eprintln!("bridge fallback: {:?} {} [{}] {:?}",mode,target.exe,target.class,target.title);}
                     ui.bridge.message=if mode==ui_bridge::Mode::Mouse {"Analógico: mouse · A/RT: clicar · B: clique direito · X: Esc · PS/Xbox: voltar"} else {"Direcional: Tab · A: Enter · B: Esc · X: espaço · PS/Xbox: voltar"}.into();
                     launcher_stage=None;ui.bridge.stage=None;
@@ -4445,7 +4494,17 @@ unsafe fn run() -> windows::core::Result<()> {
                 && !is_game_window(foreground,game_window.as_ref(),&game_roots)
                 && monitors::cursor_elsewhere(hwnd).is_some_and(|m|monitors::move_into(foreground,m));
             if levada && SESSION_TEST.with(std::cell::Cell::get) { eprintln!("janela levada para a tela do mouse"); }
-            let console_screen=console_screen&&!levada;
+            /* COM "JOGO DA TV SEM FOCO", JANELA ESTRANHA NA TV NÃO DEVOLVE O FOCO AO JOGO.
+             * A regra de baixo (janela estranha na tela do console perde para o jogo) é de
+             * uma pessoa só no PC. Com duas, a janela é de quem está no monitor e só nasceu
+             * na TV porque ela é a tela principal: devolver a frente ao jogo tirava o teclado
+             * da pessoa a cada programa aberto, fechava a busca e os painéis do Windows na
+             * cara dela e fazia o jogo piscar. A `guarda_tv` leva a janela embora; o que não
+             * pode ser levado fica com o foco, e o jogo segue no controle sem ele. */
+            let guardada=active_game.is_some()&&game_window.is_some()&&jogo_sem_foco::ligado()
+                && !foreground.0.is_null() && foreground!=hwnd
+                && !is_game_window(foreground,game_window.as_ref(),&game_roots);
+            let console_screen=console_screen&&!levada&&!guardada;
             if SESSION_TEST.with(std::cell::Cell::get) { if let Some(t)=bridge_win::target(foreground) { eprintln!("foreground: {} [{}] {:?} console={} steam={} game={}", t.exe, t.class, t.title, console_screen, console_guard::is_steam_client(foreground), is_game_window(foreground,game_window.as_ref(),&game_roots)); } }
             /* JOGO É JOGO, aberto por onde for. Na outra tela ele é trazido para
              * a do console; na do console, não é janela estranha. */
@@ -4781,7 +4840,9 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         let na_frente = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd };
         if !background_test {
-            prioridade.aplicar(prioridade::modo(active_game.is_some(), VISIVEL.with(std::cell::Cell::get)));
+            // O menu pedido por cima do jogo conta como "na tela", mesmo sem o foco (a outra tela em
+            // uso): na economia ele abria e respondia aos trancos.
+            prioridade.aplicar(prioridade::modo(active_game.is_some(), VISIVEL.with(std::cell::Cell::get) || DASHBOARD_REQUESTED.with(std::cell::Cell::get)));
         }
         while let Some(aviso) = whatsapp.aviso() {
             let olhando_zap = ui.screen == layout::Screen::Social && ui.social.aba == xbox_social::ABA_WHATSAPP;

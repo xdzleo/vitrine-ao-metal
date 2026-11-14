@@ -953,10 +953,14 @@ pub(crate) fn footer(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiS
 /* Downloads                                                          */
 /* ------------------------------------------------------------------ */
 
-/// A fila de downloads, com a mesma moldura.
+/// A tela de Downloads: um PALCO à esquerda com o download em foco, grande, e a FILA
+/// compacta à direita.
 ///
-/// AS COLUNAS NUMÉRICAS SÃO ANCORADAS EM X FIXO, fração do painel: "9,8 MB/s"
-/// virando "12,3 MB/s" não empurra a coluna do tempo.
+/// POR QUE DOIS LADOS: antes eram linhas iguais, e o que a pessoa quer saber (quanto falta
+/// do jogo que está descendo) tinha o mesmo tamanho de tudo. Agora o que está em foco
+/// ocupa metade da tela, com a porcentagem lida do sofá, e a fila é só a fila.
+///
+/// NADA É ALOCADO AQUI: os textos vêm prontos do serviço e os números saem de `digits`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, library: &crate::library::Library, ui: &UiState, width: f32, height: f32) {
     let f = frame(width, height);
@@ -969,40 +973,72 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
+    let tiny = atlas.font(fonts.tiny_bold);
+    let grande = atlas.font(fonts.hero_title);
     let icons = atlas.font(fonts.system_icons);
     let enter = |k: usize| ui.motion.screen_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
-
-    // Título e, à direita, a pasta e o espaço livre numa cápsula.
-    let at = list.mark();
-    let ty = 136.0 * s;
-    list.tracked_text(micro, f.x + 8.0 * s, ty, "FILA DE DOWNLOADS", mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
-    list.text(title, f.x + 8.0 * s, ty + 30.0 * s, "Downloads", glass::TEXT);
-    let line = if !ui.download_conta.is_empty() {
-        ui.download_conta.as_str()
-    } else {
-        ui.download_status.as_str()
+    let cor_de = |cor: u8| match cor {
+        1 => theme.green,
+        2 => theme.yellow,
+        3 => glass::FAINT,
+        _ => accent,
     };
-    text(list, micro, f.x + 8.0 * s, ty + 30.0 * s + title.line_height + 2.0 * s, line, 900.0 * s, glass::SOFT);
-    let cap_w = 620.0 * s;
-    let cap_h = 84.0 * s;
+
+    // ------------------------------------------------------------ o alto: título e resumo
+    let at = list.mark();
+    let ty = 132.0 * s;
+    list.tracked_text(micro, f.x + 8.0 * s, ty, "FILA DE DOWNLOADS", mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
+    list.text(title, f.x + 8.0 * s, ty + 28.0 * s, "Downloads", glass::TEXT);
+    // O resumo em pílulas, ao lado do título: quantos em andamento, na fila, prontos e com aviso.
+    let mut contagem = [0u32; 4];
+    for row in &ui.downloads {
+        contagem[(row.cor as usize).min(3)] += 1;
+    }
+    let mut px = f.x + 8.0 * s + title.measure("Downloads") + 36.0 * s;
+    let ph = 40.0 * s;
+    let py = ty + 28.0 * s + (title.line_height - ph) * 0.5 + 4.0 * s;
+    for (indice, rotulo) in [(0usize, "em andamento"), (3, "na fila"), (1, "prontos"), (2, "com aviso")] {
+        let n = contagem[indice];
+        if n == 0 {
+            continue;
+        }
+        let mut buf = [0u8; 10];
+        let numero = digits(&mut buf, n);
+        let cor = cor_de(indice as u8);
+        let w = 18.0 * s + 12.0 * s + 10.0 * s + micro_bold.measure(numero) + 8.0 * s + micro.measure(rotulo) + 20.0 * s;
+        list.glass(px, py, w, ph, alpha(glass::WHITE, 0.05), alpha(glass::WHITE, 0.18), 1.0 * s, ph * 0.5);
+        list.glow(px + 24.0 * s, py + ph * 0.5, 12.0 * s, 12.0 * s, alpha(cor, 0.7));
+        list.rect(px + 18.0 * s, py + ph * 0.5 - 6.0 * s, 12.0 * s, 12.0 * s, cor, 6.0 * s);
+        let nx = px + 40.0 * s;
+        let nw = list.text(micro_bold, nx, py + (ph - micro_bold.line_height) * 0.5, numero, glass::TEXT);
+        list.text(micro, nx + nw + 8.0 * s, py + (ph - micro.line_height) * 0.5, rotulo, glass::SOFT);
+        px += w + 12.0 * s;
+    }
+    let linha = if !ui.download_conta.is_empty() { ui.download_conta.as_str() } else { ui.download_status.as_str() };
+    text(list, micro, f.x + 8.0 * s, ty + 28.0 * s + title.line_height + 4.0 * s, linha, 1000.0 * s, glass::SOFT);
+
+    // A pasta e o espaço livre, numa cápsula à direita.
+    let cap_w = 560.0 * s;
+    let cap_h = 76.0 * s;
     let cx = f.x + f.w - cap_w;
-    let cy = 150.0 * s;
+    let cy = 146.0 * s;
     glass::panel(list, cx, cy, cap_w, cap_h, cap_h * 0.5, s);
-    let d = 56.0 * s;
-    glass::orb(list, cx + 14.0 * s, cy + (cap_h - d) * 0.5, d, accent, s);
-    symbol(list, icons, icon::FOLDER, cx + 14.0 * s + d * 0.25, cy + (cap_h - d) * 0.5 + d * 0.25, d * 0.5, glass::TEXT);
-    let px = cx + 14.0 * s + d + 16.0 * s;
-    let pw = cap_w - (px - cx) - 150.0 * s;
-    let folder = if ui.download_pasta.is_empty() { "Pasta padrão" } else { ui.download_pasta.as_str() };
-    let top = cy + (cap_h - micro_bold.line_height - micro.line_height) * 0.5;
-    text(list, micro_bold, px, top, folder, pw, glass::TEXT);
-    text(list, micro, px, top + micro_bold.line_height, &ui.download_livre, pw, glass::SOFT);
-    list.prompt(micro, ui, cx + cap_w - 130.0 * s, cy + (cap_h - micro.line_height) * 0.5, "[LB] [RB]", glass::SOFT);
+    let d = 52.0 * s;
+    glass::orb(list, cx + 12.0 * s, cy + (cap_h - d) * 0.5, d, accent, s);
+    symbol(list, icons, icon::FOLDER, cx + 12.0 * s + d * 0.25, cy + (cap_h - d) * 0.5 + d * 0.25, d * 0.5, glass::TEXT);
+    let fx = cx + 12.0 * s + d + 16.0 * s;
+    let fw = cap_w - (fx - cx) - 140.0 * s;
+    let pasta = if ui.download_pasta.is_empty() { "Pasta padrão" } else { ui.download_pasta.as_str() };
+    let topo = cy + (cap_h - micro_bold.line_height - micro.line_height) * 0.5;
+    text(list, micro_bold, fx, topo, pasta, fw, glass::TEXT);
+    text(list, micro, fx, topo + micro_bold.line_height, &ui.download_livre, fw, glass::SOFT);
+    list.prompt(micro, ui, cx + cap_w - 124.0 * s, cy + (cap_h - micro.line_height) * 0.5, "[LB] [RB]", glass::SOFT);
     let p = enter(0);
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
-    let y0 = 290.0 * s;
+    let y0 = 270.0 * s;
     let foot_y = height - FOOT_GAP * s - FOOT_H * s;
+    let area_h = foot_y - 26.0 * s - y0;
     let at = list.mark();
     if !ui.debrid_ok && ui.downloads.is_empty() {
         debrid_entry(list, atlas, fonts, ui, f, y0, foot_y);
@@ -1012,127 +1048,212 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
         return;
     }
     if ui.downloads.is_empty() {
-        let w = f.w;
-        let h = 220.0 * s;
-        glass::panel(list, f.x, y0, w, h, 40.0 * s, s);
-        let d = 76.0 * s;
-        glass::orb(list, f.x + 48.0 * s, y0 + (h - d) * 0.5, d, accent, s);
-        symbol(list, icons, icon::DOWNLOAD, f.x + 48.0 * s + d * 0.25, y0 + (h - d) * 0.5 + d * 0.25, d * 0.5, glass::TEXT);
-        let tx = f.x + 48.0 * s + d + 32.0 * s;
-        list.text(title, tx, y0 + h * 0.5 - title.line_height + 6.0 * s, "Nada baixando agora", glass::TEXT);
-        list.text(body, tx, y0 + h * 0.5 + 10.0 * s, "Escolha um jogo no Catálogo e aperte Baixar.", glass::SOFT);
+        // Vazio: o convite no meio da tela, com a luz da cor da aba por trás.
+        let (w, h) = (880.0 * s, 360.0 * s);
+        let (x, y) = (f.x + (f.w - w) * 0.5, y0 + (area_h - h) * 0.42);
+        list.glow(x + w * 0.5, y + h * 0.42, w * 0.55, h * 0.8, alpha(accent, 0.22));
+        glass::panel(list, x, y, w, h, 48.0 * s, s);
+        let d = 104.0 * s;
+        let (ox, oy) = (x + (w - d) * 0.5, y + 48.0 * s);
+        list.glass(ox - 18.0 * s, oy - 18.0 * s, d + 36.0 * s, d + 36.0 * s, alpha(glass::WHITE, 0.02), alpha(glass::WHITE, 0.10), 1.0 * s, (d + 36.0 * s) * 0.5);
+        glass::orb(list, ox, oy, d, accent, s);
+        symbol(list, icons, icon::DOWNLOAD, ox + d * 0.27, oy + d * 0.27, d * 0.46, glass::TEXT);
+        let frase = "Nada baixando agora";
+        list.text(title, x + (w - title.measure(frase)) * 0.5, oy + d + 34.0 * s, frase, glass::TEXT);
+        let convite = "Escolha um jogo no Catálogo e aperte Baixar: ele aparece aqui.";
+        let cw = body.measure(convite).min(w - 80.0 * s);
+        text(list, body, x + (w - cw) * 0.5, oy + d + 34.0 * s + title.line_height + 6.0 * s, convite, w - 80.0 * s, glass::SOFT);
         let p = enter(1);
         list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
         footer(list, atlas, fonts, ui, f, height, accent, "[B] Voltar   [LB] [RB] Pasta");
         return;
     }
 
-    let row_h = 116.0 * s;
-    let pitch = 130.0 * s;
-    let room = (foot_y - 24.0 * s - y0).max(row_h);
-    let visible = ((room + (pitch - row_h)) / pitch).floor().max(1.0) as usize;
-    let first = ui.download_sel.saturating_sub(visible.saturating_sub(1));
+    let capa_de = |alvo: &str| {
+        (!alvo.is_empty())
+            .then(|| (0..library.len()).find(|&i| library.target(i) == alvo))
+            .flatten()
+            .map(|i| library.cover[i])
+            .filter(|&c| c >= 0)
+    };
     let on_list = ui.focus == Focus::Grid;
+    let sel = ui.download_sel.min(ui.downloads.len() - 1);
+
+    // ------------------------------------------------------------ o palco: o download em foco
+    let gap = 28.0 * s;
+    let palco_w = (f.w * 0.47).round();
+    let (sx, sy, sh) = (f.x, y0, area_h);
+    {
+        let row = &ui.downloads[sel];
+        let cor = cor_de(row.cor);
+        list.glow(sx + palco_w * 0.30, sy + sh * 0.36, palco_w * 0.55, sh * 0.55, alpha(cor, 0.20));
+        glass::panel(list, sx, sy, palco_w, sh, 44.0 * s, s);
+        let pad = 40.0 * s;
+        // A capa em pé (ou o selo, sem capa), com a luz da cor do estado por trás.
+        let ch = (sh * 0.56).min(420.0 * s);
+        let cw = ch * 2.0 / 3.0;
+        let (ax, ay) = (sx + pad, sy + pad);
+        list.glow(ax + cw * 0.5, ay + ch * 0.55, cw * 0.75, ch * 0.62, alpha(cor, 0.34));
+        match capa_de(&row.alvo) {
+            Some(c) => list.cover(ax, ay, cw, ch, c as u32, 22.0 * s),
+            None => {
+                list.glass(ax, ay, cw, ch, alpha(mix_color(glass::WHITE, cor, 0.5), 0.07), alpha(glass::WHITE, 0.22), 1.3 * s, 22.0 * s);
+                let d = cw * 0.46;
+                glass::orb(list, ax + (cw - d) * 0.5, ay + (ch - d) * 0.5, d, cor, s);
+                symbol(list, icons, if row.cor == 1 { icon::CHECK } else { icon::DOWNLOAD }, ax + (cw - d * 0.5) * 0.5, ay + (ch - d * 0.5) * 0.5, d * 0.5, glass::TEXT);
+            }
+        }
+        // À direita da capa: o estado, o nome e a porcentagem, grande.
+        let ix = ax + cw + 32.0 * s;
+        let iw = sx + palco_w - pad - ix;
+        let ph = micro_bold.line_height + 12.0 * s;
+        pill(list, micro_bold, ix, ay + 4.0 * s, ph, &row.rotulo, alpha(cor, 0.9), s);
+        let ny = ay + 4.0 * s + ph + 18.0 * s;
+        text(list, title, ix, ny, &row.titulo, iw, glass::TEXT);
+        let gy = ny + title.line_height + 2.0 * s;
+        if !row.percentual.is_empty() && (row.fracao > 0.0 || row.cor == 1) {
+            let (inteiro, resto) = row.percentual.split_at(row.percentual.find(',').unwrap_or(row.percentual.len().saturating_sub(1)));
+            let w = list.text(grande, ix, gy, inteiro, glass::TEXT);
+            // As casas depois da vírgula e o sinal, menores, na base do número.
+            list.text(title, ix + w + 6.0 * s, gy + (grande.line_height - title.line_height) * 0.78, resto, mix_color(cor, glass::WHITE, 0.55));
+        } else {
+            symbol(list, icons, icon::CLOCK, ix, gy + 8.0 * s, 44.0 * s, mix_color(cor, glass::WHITE, 0.5));
+            text(list, body, ix + 58.0 * s, gy + 14.0 * s, if row.cor == 2 { "Esperando para continuar" } else { "Esperando a vez" }, iw - 58.0 * s, glass::SOFT);
+        }
+        // O caminho, o arquivo da vez.
+        let ky = gy + grande.line_height + 6.0 * s;
+        let mut pen = ix;
+        if !row.caminho.is_empty() {
+            let w = micro.measure(&row.caminho).min(iw * 0.7);
+            text(list, micro, pen, ky, &row.caminho, iw * 0.7, glass::SOFT);
+            pen += w;
+        }
+        if row.arquivos.1 > 1 {
+            let (mut a, mut b) = ([0u8; 10], [0u8; 10]);
+            if pen > ix { pen += list.text(micro, pen, ky, "  ·  ", glass::FAINT); }
+            pen += list.text(micro, pen, ky, "arquivo ", glass::SOFT);
+            pen += list.text(micro, pen, ky, digits(&mut a, row.arquivos.0 as u32), glass::TEXT);
+            pen += list.text(micro, pen, ky, " de ", glass::SOFT);
+            list.text(micro, pen, ky, digits(&mut b, row.arquivos.1 as u32), glass::TEXT);
+        }
+
+        // Embaixo, na largura inteira do palco: a barra larga e os três números.
+        let bx = sx + pad;
+        let bw = palco_w - pad * 2.0;
+        let celulas_h = 104.0 * s;
+        let by = (ay + ch + 34.0 * s).min(sy + sh - pad - celulas_h - 54.0 * s);
+        let bh = 14.0 * s;
+        list.rect(bx, by, bw, bh, alpha(glass::WHITE, 0.09), bh * 0.5);
+        if row.fracao > 0.0 {
+            let fw = (bw * row.fracao).max(bh);
+            list.glow(bx + fw * 0.5, by + bh * 0.5, fw * 0.55, 26.0 * s, alpha(cor, 0.30));
+            list.rect(bx, by, fw, bh, cor, bh * 0.5);
+            // O brilho no alto da barra e a ponta acesa.
+            list.rect(bx + 4.0 * s, by + 2.5 * s, (fw - 8.0 * s).max(0.0), 3.0 * s, alpha(glass::WHITE, 0.35), 1.5 * s);
+            list.glow(bx + fw, by + bh * 0.5, 30.0 * s, 20.0 * s, alpha(mix_color(cor, glass::WHITE, 0.5), 0.75));
+        }
+        // O motivo (o aviso em amarelo), logo abaixo da barra.
+        let my = by + bh + 12.0 * s;
+        if !row.motivo.is_empty() {
+            text(list, micro, bx, my, &row.motivo, bw, if row.cor == 2 { theme.yellow } else { glass::SOFT });
+        }
+        let zy = sy + sh - pad - celulas_h;
+        let zw = (bw - 2.0 * 14.0 * s) / 3.0;
+        for (k, (nome, valor, glifo)) in [("VELOCIDADE", row.velocidade.as_str(), icon::SPEED), ("TEMPO", row.falta.as_str(), icon::CLOCK), ("TAMANHO", row.tamanho.as_str(), icon::FOLDER)].into_iter().enumerate() {
+            let zx = bx + k as f32 * (zw + 14.0 * s);
+            list.glass(zx, zy, zw, celulas_h, alpha(glass::WHITE, 0.04), alpha(glass::WHITE, 0.14), 1.0 * s, 22.0 * s);
+            symbol(list, icons, glifo, zx + 18.0 * s, zy + 18.0 * s + (tiny.line_height - 20.0 * s) * 0.5, 20.0 * s, mix_color(cor, glass::WHITE, 0.45));
+            list.tracked_text(tiny, zx + 48.0 * s, zy + 18.0 * s, nome, glass::FAINT, 1.4 * s);
+            let (v, tinta) = if valor.is_empty() { ("—", glass::FAINT) } else { (valor, glass::TEXT) };
+            text(list, body, zx + 18.0 * s, zy + celulas_h - body.line_height - 16.0 * s, v, zw - 30.0 * s, tinta);
+        }
+    }
+    let p = enter(1);
+    list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
+
+    // ------------------------------------------------------------ a fila
+    let at = list.mark();
+    let lx = sx + palco_w + gap;
+    let lw = f.x + f.w - lx;
+    let row_h = 98.0 * s;
+    let pitch = 110.0 * s;
+    let visible = ((area_h + (pitch - row_h)) / pitch).floor().max(1.0) as usize;
+    let first = ui.download_sel.saturating_sub(visible.saturating_sub(1));
     let sel_at = ui.motion.dl_row.get(ui.download_sel as f32) - first as f32;
     for i in 0..visible.min(ui.downloads.len() - first) {
-        glass::panel(list, f.x, y0 + i as f32 * pitch, f.w, row_h, row_h * 0.5, s);
+        list.glass(lx, y0 + i as f32 * pitch, lw, row_h, alpha(glass::WHITE, 0.035), alpha(glass::WHITE, 0.15), 1.2 * s, 30.0 * s);
     }
     if on_list {
         let press = motion::bump(ui.motion.press.linear(0.0, motion::PRESS));
         let inset = 5.0 * s * press;
         let ly = y0 + sel_at.clamp(-0.5, visible as f32 - 0.5) * pitch;
-        glass::lens(list, f.x + inset, ly + inset, f.w - inset * 2.0, row_h - inset * 2.0, row_h * 0.5 - inset, 1.0, accent, s);
+        glass::lens(list, lx + inset, ly + inset, lw - inset * 2.0, row_h - inset * 2.0, 30.0 * s - inset, 1.0, cor_de(ui.downloads[sel].cor), s);
     }
     for (pos, row) in ui.downloads.iter().enumerate().skip(first).take(visible) {
         let y = y0 + (pos - first) as f32 * pitch;
-        list.alvo_clique(f.x, y, f.w, row_h, on_list && pos == ui.download_sel, |ui, i| { ui.focus = Focus::Grid; ui.download_sel = i; if let Some(id) = ui.downloads.get(i).map(|l| l.id) { ui.download_pick = id; } ui.download_confirm = 0; }, pos);
+        list.alvo_clique(lx, y, lw, row_h, on_list && pos == ui.download_sel, |ui, i| { ui.focus = Focus::Grid; ui.download_sel = i; if let Some(id) = ui.downloads.get(i).map(|l| l.id) { ui.download_pick = id; } ui.download_confirm = 0; }, pos);
         let e = if on_list { (1.0 - (pos as f32 - first as f32 - sel_at).abs()).clamp(0.0, 1.0) } else { 0.0 };
-        let color = match row.cor {
-            1 => theme.green,
-            2 => theme.yellow,
-            3 => glass::FAINT,
-            _ => accent,
-        };
-        let mut d = 64.0 * s;
-        let ox = f.x + 30.0 * s;
-        // A CAPA DO JOGO no lugar do ícone, quando a biblioteca tem: a pessoa acha
-        // o download pela arte, como acha o jogo na grade.
-        let capa = (!row.alvo.is_empty())
-            .then(|| (0..library.len()).find(|&i| library.target(i) == row.alvo))
-            .flatten()
-            .map(|i| library.cover[i])
-            .filter(|&c| c >= 0);
-        if let Some(c) = capa {
-            let ch = row_h - 24.0 * s;
-            let cw = ch * 0.75;
-            list.cover(ox, y + (row_h - ch) * 0.5, cw, ch, c as u32, 12.0 * s);
-            if row.cor == 1 {
-                let b = 30.0 * s;
-                let (bx, by) = (ox + cw - b * 0.6, y + (row_h + ch) * 0.5 - b * 0.6);
-                glass::orb(list, bx, by, b, color, s);
-                symbol(list, icons, icon::CHECK, bx + b * 0.2, by + b * 0.2, b * 0.6, glass::TEXT);
+        let cor = cor_de(row.cor);
+        // A miniatura: a capa do jogo, ou o selo do estado.
+        let mh = row_h - 22.0 * s;
+        let mw = mh * 0.72;
+        let (mx, my) = (lx + 16.0 * s, y + 11.0 * s);
+        match capa_de(&row.alvo) {
+            Some(c) => list.cover(mx, my, mw, mh, c as u32, 12.0 * s),
+            None => {
+                list.glass(mx, my, mw, mh, alpha(mix_color(glass::WHITE, cor, 0.5), 0.08), alpha(glass::WHITE, 0.20), 1.0 * s, 12.0 * s);
+                symbol(list, icons, if row.cor == 1 { icon::CHECK } else { icon::DOWNLOAD }, mx + (mw - 24.0 * s) * 0.5, my + (mh - 24.0 * s) * 0.5, 24.0 * s, mix_color(cor, glass::WHITE, 0.6));
             }
-            d = cw;
+        }
+        let tx = mx + mw + 20.0 * s;
+        let direita = lx + lw - 26.0 * s;
+        // À direita: a porcentagem (ou o selo de pronto) e, embaixo, a pílula do estado.
+        let ty = y + 14.0 * s;
+        let pw = if row.cor == 1 {
+            let d = 34.0 * s;
+            glass::orb(list, direita - d, ty - 2.0 * s, d, cor, s);
+            symbol(list, icons, icon::CHECK, direita - d + d * 0.22, ty - 2.0 * s + d * 0.22, d * 0.56, glass::TEXT);
+            d
+        } else if !row.percentual.is_empty() && row.fracao > 0.0 {
+            let w = body.measure(&row.percentual);
+            list.text(body, direita - w, ty, &row.percentual, mix_color(glass::SOFT, glass::TEXT, 0.5 + 0.5 * e));
+            w
         } else {
-            glass::orb(list, ox, y + (row_h - d) * 0.5, d, color, s);
-            symbol(list, icons, if row.cor == 1 { icon::CHECK } else { icon::DOWNLOAD }, ox + d * 0.25, y + (row_h - d) * 0.5 + d * 0.25, d * 0.5, glass::TEXT);
-        }
-
-        let tx = ox + d + 24.0 * s;
-        let col_left = f.x + f.w * 0.88;
-        let col_speed = f.x + f.w * 0.74;
-        let col_label = f.x + f.w * 0.52;
-        let ty = y + 18.0 * s;
-        text(list, body, tx, ty, &row.titulo, col_label - tx - 24.0 * s, mix_color(glass::SOFT, glass::TEXT, 0.6 + 0.4 * e));
-        let ph = micro_bold.line_height + 8.0 * s;
-        let pw = pill(list, micro_bold, col_label, ty + (body.line_height - ph) * 0.5, ph, &row.rotulo, alpha(color, 0.9), s);
-        if !row.percentual.is_empty() {
-            list.text(body, col_label + pw + 14.0 * s, ty, &row.percentual, glass::TEXT);
-        }
-        if !row.velocidade.is_empty() {
-            list.text(body, col_speed, ty, &row.velocidade, glass::TEXT);
+            0.0
+        };
+        text(list, body, tx, ty, &row.titulo, direita - pw - 18.0 * s - tx, mix_color(glass::SOFT, glass::TEXT, 0.6 + 0.4 * e));
+        // A segunda linha: o estado em cor e o que mais importa dele.
+        let dy = ty + body.line_height + 2.0 * s;
+        let rw = list.tracked_text(tiny, tx, dy + (micro.line_height - tiny.line_height) * 0.5, &row.rotulo, mix_color(cor, glass::WHITE, 0.35), 1.2 * s);
+        let detalhe = if !row.velocidade.is_empty() { row.velocidade.as_str() } else if !row.motivo.is_empty() { row.motivo.as_str() } else { row.tamanho.as_str() };
+        let dx = tx + rw + 14.0 * s;
+        if !detalhe.is_empty() {
+            let limite = direita - dx - if row.falta.is_empty() { 0.0 } else { micro.measure(&row.falta) + 18.0 * s };
+            text(list, micro, dx, dy, detalhe, limite.max(0.0), if row.cor == 2 && row.velocidade.is_empty() { theme.yellow } else { glass::SOFT });
         }
         if !row.falta.is_empty() {
-            text(list, micro, col_left, ty + (body.line_height - micro.line_height) * 0.5, &row.falta, f.x + f.w - 40.0 * s - col_left, glass::SOFT);
+            list.text(micro, direita - micro.measure(&row.falta), dy, &row.falta, glass::SOFT);
         }
-
-        // A segunda linha: o motivo, ou o caminho, o arquivo da vez e o tamanho.
-        let dy = ty + body.line_height + 4.0 * s;
-        let max = f.x + f.w - 50.0 * s - tx;
-        if !row.motivo.is_empty() {
-            text(list, micro, tx, dy, &row.motivo, max, if row.cor == 2 { theme.yellow } else { glass::SOFT });
-        } else {
-            let mut a = [0u8; 10];
-            let mut b = [0u8; 10];
-            let mut pen = tx;
-            let w = micro.measure(&row.caminho).min(max * 0.6);
-            text(list, micro, pen, dy, &row.caminho, max * 0.6, glass::SOFT);
-            pen += w;
-            if row.arquivos.1 > 1 {
-                pen += list.text(micro, pen, dy, "  ·  arquivo ", glass::SOFT);
-                pen += list.text(micro, pen, dy, digits(&mut a, row.arquivos.0 as u32), glass::TEXT);
-                pen += list.text(micro, pen, dy, " de ", glass::SOFT);
-                pen += list.text(micro, pen, dy, digits(&mut b, row.arquivos.1 as u32), glass::TEXT);
-            }
-            if !row.tamanho.is_empty() {
-                // Sem caminho nem arquivo antes (Steam, mod), o tamanho abre a linha.
-                if pen > tx { pen += list.text(micro, pen, dy, "  ·  ", glass::SOFT); }
-                text(list, micro, pen, dy, &row.tamanho, tx + max - pen, glass::SOFT);
-            }
-        }
-
-        // A barra existe em todos os estados: só muda de cor e comprimento.
+        // A barra fina, em todos os estados.
         let bx = tx;
-        let bw = f.x + f.w - 50.0 * s - bx;
-        let by = y + row_h - 20.0 * s;
-        list.rect(bx, by, bw, 6.0 * s, alpha(glass::WHITE, 0.10), 3.0 * s);
+        let bw = direita - bx;
+        let by = y + row_h - 16.0 * s;
+        list.rect(bx, by, bw, 5.0 * s, alpha(glass::WHITE, 0.09), 2.5 * s);
         if row.fracao > 0.0 {
-            let fw = (bw * row.fracao).max(6.0 * s);
-            list.glow(bx + fw, by + 3.0 * s, 18.0 * s, 10.0 * s, alpha(color, 0.5));
-            list.rect(bx, by, fw, 6.0 * s, color, 3.0 * s);
+            let fw = (bw * row.fracao).max(5.0 * s);
+            list.glow(bx + fw, by + 2.5 * s, 14.0 * s, 8.0 * s, alpha(cor, 0.5));
+            list.rect(bx, by, fw, 5.0 * s, cor, 2.5 * s);
         }
     }
-    let p = enter(1);
+    // Há mais linhas do que cabem: o trilho à direita diz onde se está.
+    if ui.downloads.len() > visible {
+        let trilho_h = visible as f32 * pitch - (pitch - row_h);
+        let n = ui.downloads.len() as f32;
+        let (kh, ky) = (trilho_h * visible as f32 / n, trilho_h * first as f32 / n);
+        list.rect(lx + lw + 8.0 * s, y0, 4.0 * s, trilho_h, alpha(glass::WHITE, 0.06), 2.0 * s);
+        list.rect(lx + lw + 8.0 * s, y0 + ky, 4.0 * s, kh, alpha(glass::WHITE, 0.40), 2.0 * s);
+    }
+    let p = enter(2);
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
     let hints = if ui.download_confirm != 0 {

@@ -67,6 +67,12 @@ impl Drop for Camada {
     }
 }
 
+static TELA_DO_JOGO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A tela onde o jogo aberto está (ou nenhuma): é nela que as camadas aparecem.
+pub fn tela_do_jogo(tela: Option<HMONITOR>) {
+    TELA_DO_JOGO.store(tela.map_or(0, |t| t.0 as usize), std::sync::atomic::Ordering::Release);
+}
+
 impl Camada {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn new(
@@ -265,7 +271,11 @@ impl Camada {
     /// O canto de baixo à direita (ou de cima à esquerda) do monitor do jogo, para a janela.
     pub fn canto(&self, baixo_direita: bool, margem: i32) -> (i32, i32) {
         unsafe {
-            let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+            /* NA TELA DO JOGO, e não na da janela com o foco. Com o jogo na TV sem o foco (o
+             * foco é de quem está no monitor), o EasyFPS e os avisos de conquista iam
+             * parar no monitor, em cima do trabalho da outra pessoa. */
+            let do_jogo = HMONITOR(TELA_DO_JOGO.load(std::sync::atomic::Ordering::Acquire) as *mut _);
+            let monitor = if do_jogo.0.is_null() { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) } else { do_jogo };
             let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(monitor, &mut info);
             if baixo_direita {

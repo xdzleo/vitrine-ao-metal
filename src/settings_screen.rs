@@ -281,7 +281,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
         ),
         (Section::Controle, 3) => (
             "Jogo da TV sem foco",
-            "Em duas telas, mantém jogos compatíveis no controle enquanto o PC é usado.",
+            "Jogue na TV com o controle enquanto outra pessoa usa mouse e teclado no monitor.",
             icon::GAME,
             End::Toggle(ui.games_background),
         ),

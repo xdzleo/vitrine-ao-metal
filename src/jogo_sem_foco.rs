@@ -1,10 +1,12 @@
-//! Modo sem foco para perfis explícitos, limitado a duas telas e com lease da Vitrine.
+//! Modo sem foco, limitado a duas telas e com lease da Vitrine. Vale para todo jogo
+//! acompanhado que não tenha sinal de anti-cheat; antes valia só para uma lista de onze
+//! executáveis, e na prática quase nenhum jogo da pessoa entrava.
 //! A DLL é carregada só na sessão acompanhada, nunca em processos encontrados pelo nome.
+//! O que acontece FORA do jogo (cursor, janelas da outra pessoa) é da `guarda_tv`.
 use std::{collections::HashSet, path::{Path, PathBuf}, process::{Child, Command},
     os::windows::process::CommandExt, sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering}, time::Instant};
 use windows::{core::HSTRING, Win32::{Foundation::*, System::{Memory::*, SystemInformation::GetTickCount64, Threading::*}}};
 
-const PROFILES: &str = include_str!("../native/background/profiles.txt");
 const PROTECTED: &str = include_str!("../native/background/protected.txt");
 static PERMITIDO: AtomicBool = AtomicBool::new(false);
 
@@ -38,15 +40,19 @@ pub fn menu(aberto: bool) -> bool {
     vale
 }
 fn permitido() -> bool { PERMITIDO.load(Ordering::Acquire) }
+/* A GUARDA NÃO SAI QUANDO O MENU ABRE. `PERMITIDO` cai enquanto o menu da Vitrine está
+ * pedido por cima do jogo (o jogo volta a ver o foco de verdade), mas a pessoa do monitor
+ * continua lá: se a guarda saísse junto, o mouse dela entrava na TV com o menu aberto. */
+static GUARDA: AtomicBool = AtomicBool::new(false);
+pub fn guardar(sim: bool) { GUARDA.store(sim, Ordering::Release); }
+/// A opção está ligada e há duas telas: é o que a `guarda_tv` pergunta.
+pub fn ligado() -> bool { GUARDA.load(Ordering::Acquire) }
 fn entries(text: &str) -> impl Iterator<Item = &str> {
     text.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'))
 }
 fn protegido(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     entries(PROTECTED).any(|s| path.contains(s))
-}
-fn tem_perfil(exe: &Path) -> bool {
-    exe.file_name().is_some_and(|name| entries(PROFILES).any(|p| name.to_string_lossy().eq_ignore_ascii_case(p)))
 }
 fn arquitetura(exe: &Path) -> Option<&'static str> {
     use std::io::{Read, Seek, SeekFrom};
@@ -71,7 +77,8 @@ struct Shared {
 const _: () = assert!(std::mem::size_of::<Shared>() == 64);
 struct Conexao {
     handle: HANDLE, view: *mut Shared, key: (u32, u64), child: Option<Child>, began: Instant, announced: bool, owns: bool,
-    /// Ligado só para o menu (jogo fora da lista de perfis): nunca joga sem o foco, e não avisa nada.
+    /// Ligado com a opção desligada, só para o menu: não avisa nada. Se a pessoa ligar a
+    /// opção com o jogo aberto, o mesmo componente passa a valer para jogar sem o foco.
     so_menu: bool,
 }
 impl Conexao {
@@ -127,7 +134,7 @@ impl Conexao {
         let state = self.state();
         state.window.store(window, Ordering::Release);
         state.heartbeat.store(unsafe { GetTickCount64() }, Ordering::Release);
-        state.enabled.store(i32::from(permitido() && self.announced && !self.so_menu), Ordering::Release);
+        state.enabled.store(i32::from(permitido() && self.announced), Ordering::Release);
         // Pronto para o menu: o componente respondeu e segura ao menos um leitor de controle.
         let pronto = self.announced && state.status.load(Ordering::Acquire) == 1 && state.error.load(Ordering::Acquire) > 0;
         MENU_PRONTO.store(pronto, Ordering::Release);
@@ -189,7 +196,7 @@ unsafe fn creation(process: HANDLE) -> Option<u64> {
 }
 
 #[derive(Default)]
-pub struct Sessao { connection: Option<Conexao>, attempted: HashSet<(u32, u64)>, avisados: HashSet<(u32, u64)> }
+pub struct Sessao { connection: Option<Conexao>, attempted: HashSet<(u32, u64)> }
 impl Sessao {
     pub fn necessaria(&self) -> bool { permitido() || menu_quer() || self.connection.is_some() }
     pub fn atualizar(&mut self, target: &crate::bridge_model::Target, root: Option<&Path>, origem: &str, paths: &[PathBuf]) -> Option<String> {
@@ -197,13 +204,9 @@ impl Sessao {
         if self.connection.as_ref().is_some_and(|c| c.key != key) { self.connection = None; }
         if let Some(c) = self.connection.as_mut() { return c.tick(target.hwnd); }
         let exe = Path::new(&target.exe);
-        // Sem perfil, o componente só entra para o menu por cima da tela cheia exclusiva.
-        let perfil = tem_perfil(exe);
-        let so_menu = !perfil;
-        if !((permitido() && perfil) || menu_quer()) {
-            if permitido() && !perfil && self.avisados.insert(key) { return Some("Este jogo ainda não tem perfil para o modo sem foco.".into()); }
-            return None;
-        }
+        // Com a opção desligada, o componente só entra para o menu por cima da tela cheia exclusiva.
+        let so_menu = !permitido();
+        if !(permitido() || menu_quer()) { return None; }
         if !self.attempted.insert(key) { return None; }
         if protegido(origem) || protegido(&target.exe) || paths.iter().any(|p| protegido(&p.to_string_lossy())) {
             eprintln!("componente do jogo: bloqueado pela proteção");
@@ -227,9 +230,7 @@ impl Sessao {
 mod tests {
     use super::*;
     #[test]
-    fn somente_perfis_explicitos_e_protecao_vence() {
-        assert!(tem_perfil(Path::new(r"C:\Games\Cuphead\CUPHEAD.EXE")));
-        assert!(!tem_perfil(Path::new(r"C:\Games\Unknown.exe")));
+    fn protecao_vence() {
         for path in [r"C:\Gears\start_protected_game.exe", r"C:\Game\EasyAntiCheat\service.exe", r"C:\Battleye\BEClient_x64.dll", r"C:\Game\EAAntiCheat.GameService.exe"] {
             assert!(protegido(path), "{path}");
         }

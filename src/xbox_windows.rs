@@ -68,8 +68,76 @@ fn err(e: msa_device::Error) -> Error {
     Error::other(e.to_string())
 }
 
-fn http() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?)
+const LOGIN: &str = "login.live.com";
+/// O servidor de login que respondeu por último, e quando: vale por dez minutos.
+static LOGIN_BOM: std::sync::Mutex<Option<(std::net::SocketAddr, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/* O LOGIN DA MICROSOFT TEM VÁRIOS SERVIDORES, E NEM TODOS RESPONDEM DE TODA REDE. Medido
+ * nesta máquina atrás de uma VPN: dos 7 endereços que o DNS devolve para `login.live.com`,
+ * 4 aceitam a conexão e fecham no meio do aperto de mão. O cliente tenta o primeiro e
+ * desiste (trocar de endereço só acontece quando a CONEXÃO falha, não o aperto de mão):
+ * a conta do Xbox não renovava e, com ela, sumiam a presença, as conquistas e a lista de
+ * jogos. Agora os endereços são testados juntos, vale o primeiro que responder e o
+ * cliente é preso a ele. Sem nenhum, um resolvedor público dá outros para tentar. */
+async fn http() -> Result<reqwest::Client> {
+    let cliente = |preso: Option<std::net::SocketAddr>| {
+        let b = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        match preso { Some(a) => b.resolve(LOGIN, a), None => b }.build()
+    };
+    let guardado = *LOGIN_BOM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((endereco, quando)) = guardado {
+        if quando.elapsed() < Duration::from_secs(600) { return Ok(cliente(Some(endereco))?); }
+    }
+    let do_sistema: Vec<std::net::SocketAddr> = tokio::net::lookup_host((LOGIN, 443)).await.map(|a| a.collect()).unwrap_or_default();
+    let mut achado = primeiro_que_responde(&do_sistema).await;
+    if achado.is_none() {
+        let de_fora: Vec<_> = enderecos_publicos().await.into_iter().filter(|a| !do_sistema.contains(a)).collect();
+        achado = primeiro_que_responde(&de_fora).await;
+    }
+    if let Some(endereco) = achado {
+        *LOGIN_BOM.lock().unwrap_or_else(|e| e.into_inner()) = Some((endereco, std::time::Instant::now()));
+    }
+    Ok(cliente(achado)?)
+}
+
+/// Testa os endereços ao mesmo tempo e devolve o primeiro que completa o aperto de mão.
+async fn primeiro_que_responde(enderecos: &[std::net::SocketAddr]) -> Option<std::net::SocketAddr> {
+    let mut testes = tokio::task::JoinSet::new();
+    for endereco in enderecos.iter().take(12).copied() {
+        testes.spawn(async move {
+            let cliente = reqwest::Client::builder().timeout(Duration::from_secs(8)).resolve(LOGIN, endereco).build().ok()?;
+            // Qualquer resposta HTTP serve: o que se mede é a conexão segura, não a página.
+            cliente.head(format!("https://{LOGIN}/")).send().await.ok().map(|_| endereco)
+        });
+    }
+    while let Some(fim) = testes.join_next().await {
+        if let Ok(Some(endereco)) = fim { return Some(endereco); }
+    }
+    None
+}
+
+/// Os endereços de `login.live.com` vistos por um resolvedor público (o DNS de uma VPN
+/// costuma devolver só os de uma região).
+async fn enderecos_publicos() -> Vec<std::net::SocketAddr> {
+    let Ok(cliente) = reqwest::Client::builder().timeout(Duration::from_secs(8)).build() else { return Vec::new() };
+    let mut saida = Vec::new();
+    for consulta in [format!("https://dns.google/resolve?name={LOGIN}&type=A"), format!("https://cloudflare-dns.com/dns-query?name={LOGIN}&type=A")] {
+        let Ok(resposta) = cliente.get(&consulta).header("accept", "application/dns-json").send().await else { continue };
+        let Ok(texto) = resposta.text().await else { continue };
+        for endereco in enderecos_do_dns(&texto) {
+            if !saida.contains(&endereco) { saida.push(endereco); }
+        }
+    }
+    saida
+}
+
+/// Os registros A (tipo 1) de uma resposta DNS em JSON.
+fn enderecos_do_dns(texto: &str) -> Vec<std::net::SocketAddr> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(texto) else { return Vec::new() };
+    v["Answer"].as_array().into_iter().flatten()
+        .filter(|a| a["type"].as_u64() == Some(1))
+        .filter_map(|a| a["data"].as_str()?.parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| std::net::SocketAddr::new(ip.into(), 443)).collect()
 }
 
 fn caminho() -> Option<PathBuf> {
@@ -188,7 +256,7 @@ pub fn sair() {
 
 /// Registra o dispositivo deste login e devolve a página.
 pub async fn start() -> Result<LoginPage> {
-    let http = http()?;
+    let http = http().await?;
     /* O MESMO DISPOSITIVO PARA TODAS AS CONTAS, como num PC Windows com vários usuários: o
      * STS de cada conta fica preso ao dispositivo que a registrou, e as contas da loja no
      * `xodus-cli` usam o dispositivo da primeira. Um dispositivo novo só sem nenhuma conta. */
@@ -229,7 +297,7 @@ pub async fn on_message(body: &str) -> Result<PageReply> {
         p.busy = true;
         (p.device.clone(), p.device_sts.clone(), p.finish)
     };
-    match msa_device::exchange_login(&http()?, &device_sts, da, finish).await.map_err(err)? {
+    match msa_device::exchange_login(&http().await?, &device_sts, da, finish).await.map_err(err)? {
         LoginStep::Finalize(url) => {
             if let Some(p) = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
                 p.finish = true;
@@ -260,7 +328,7 @@ async fn issue_xauth(device: &Device, user: &mut UserSession) -> Result<String> 
  * este caminho. Um token de outro tipo é aceito com 200 e IGNORADO pelo
  * servidor, então só serve o que `is_events_rp_token` reconhece. */
 async fn issue_for(device: &Device, user: &mut UserSession, relying_party: Option<&str>) -> Result<String> {
-    let http = http()?;
+    let http = http().await?;
     let device_sts = msa_device::authenticate_device(&http, device).await.map_err(err)?;
     let tickets = msa_device::xbox_tickets(&http, &device_sts, user, XBOX_APP_CLIENT_ID).await.map_err(err)?;
     if let Some(sts) = tickets.renewed_sts {
@@ -409,6 +477,53 @@ mod tests {
             println!("EVENTOS molde {titulo}/{conquista}: {} bytes, sobrou REPLACE: {}", corpo.len(), corpo.contains("REPLACE"));
             assert!(!corpo.contains("REPLACEXUID") && !corpo.contains("REPLACESEQ"));
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn os_enderecos_do_login_saem_da_resposta_do_dns() {
+        let r = r#"{"Status":0,"Answer":[{"name":"login.live.com.","type":5,"data":"login.msa.msidentity.com."},{"name":"x","type":1,"data":"20.190.157.11"},{"name":"x","type":1,"data":"lixo"},{"name":"x","type":28,"data":"2603::1"}]}"#;
+        assert_eq!(super::enderecos_do_dns(r), vec!["20.190.157.11:443".parse::<std::net::SocketAddr>().unwrap()]);
+        assert!(super::enderecos_do_dns("não é json").is_empty());
+    }
+
+    /// O perfil MOSTRA o jogo depois da batida? Manda a presença de um jogo do histórico
+    /// (`VITRINE_PRESENCA_JOGO`, por nome; senão o primeiro), espera e lê o que o Xbox diz
+    /// da própria conta. `VITRINE_PRESENCA_MANTER` deixa a presença no ar em vez de encerrar.
+    #[test]
+    #[ignore = "usa a conta de PC Windows guardada e fala com o Xbox"]
+    fn a_presenca_aparece_no_perfil() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut conta = super::ler().unwrap().expect("sem conta de PC Windows guardada");
+            let xauth = super::issue_xauth(&conta.device, &mut conta.user).await.unwrap();
+            let (xauth, perfil) = xau_core::xbox::validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().unwrap();
+            let xuid = perfil.xuid.unwrap();
+            let cabecalho = xauth.clone();
+            let client = xau_core::xbox::XboxClient::new(xau_core::xbox::client::XboxClientOptions { xauth, ..Default::default() }).unwrap();
+            let lista = client.get_games_list(&xuid).await.unwrap();
+            let quer = std::env::var("VITRINE_PRESENCA_JOGO").unwrap_or_default().to_lowercase();
+            let titulo = lista.titles.iter().filter_map(|t| t.title_id.clone().zip(t.name.clone()))
+                .find(|(_, n)| quer.is_empty() || n.to_lowercase() == quer).expect("jogo fora do histórico");
+            println!("xuid {xuid} · auth com {} caracteres", cabecalho.len());
+            let leitor = reqwest::Client::new();
+            let ler = || async {
+                let r = leitor.get(format!("https://userpresence.xboxlive.com/users/xuid({xuid})?level=all"))
+                    .header("Authorization", &cabecalho).header("x-xbl-contract-version", "3").header("Accept", "application/json").header("Accept-Language", "en-US")
+                    .send().await;
+                match r {
+                    Ok(r) => { let status = r.status(); println!("presença lida ({status}): {}", r.text().await.unwrap_or_default().chars().take(900).collect::<String>()); }
+                    Err(e) => println!("presença lida: ERRO {e}"),
+                }
+            };
+            ler().await;
+            let r = client.send_heartbeat(&xuid, &titulo.0).await;
+            println!("batida de {} ({}): {:?}", titulo.1, titulo.0, r.as_ref().map(|_| "aceita").map_err(|e| e.to_string()));
+            for espera in [3u64, 10, 25] {
+                tokio::time::sleep(std::time::Duration::from_secs(espera)).await;
+                ler().await;
+            }
+            if std::env::var_os("VITRINE_PRESENCA_MANTER").is_none() { let _ = client.stop_heartbeat(&xuid).await; }
         });
     }
 

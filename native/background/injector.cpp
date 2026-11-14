@@ -44,7 +44,7 @@ int wmain(int argc, wchar_t** argv) {
     auto exe = std::filesystem::path(actual);
     try {
         auto relative = std::filesystem::relative(exe, root);
-        if (relative.empty() || *relative.begin() == L".." || (!menu_only && !allowed_exe(exe))
+        if (relative.empty() || *relative.begin() == L".."
             || protected_name(exe.wstring()) || !clean_installation(root) || !clean_modules(pid))
             return fail(L"Background mode blocked by compatibility policy", 5);
     } catch (...) { return 5; }

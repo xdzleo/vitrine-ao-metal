@@ -32,15 +32,27 @@ static bool configured() {
         && InterlockedCompareExchange(&state->enabled, 0, 0) && fresh_lease(state);
 }
 // All spoofing is local to this game. The actual Windows foreground is never changed.
+// ANY OTHER PROGRAM IN FRONT IS "THE OTHER SCREEN", WHEREVER ITS WINDOW IS. The first rule
+// compared monitors, and a program started from the other screen is born on the primary
+// one, which is this game's: for the instant before the dashboard carried that window
+// away, the game was told it had lost the focus, left fullscreen and came back. That was
+// the flicker and the frame drop on every program the other person opened. The Start
+// menu and the search panel, which cannot be moved, did the same for as long as they
+// stayed open. Only the dashboard itself in front ends the pretence here: it turns
+// `enabled` off when its menu is asked for, and its other windows are meant to be used.
+static std::atomic<bool> last_two{false};
 static bool two_screens() {
-    if (!configured()) return false;
+    if (!configured()) { last_two.store(false); return false; }
     HWND window = game_window(), foreground = real_foreground();
     DWORD pid = 0;
-    if (!window || !IsWindow(window) || IsIconic(window) || !foreground) return false;
+    if (!window || !IsWindow(window) || IsIconic(window)) { last_two.store(false); return false; }
+    // Windows has no foreground window for an instant on every switch between two programs
+    // of the other screen. Answering "focus lost" there paused the game on each Alt+Tab.
+    if (!foreground) return last_two.load();
     GetWindowThreadProcessId(foreground, &pid);
-    return pid != GetCurrentProcessId()
-        && MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
-            != MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    bool now = pid != GetCurrentProcessId() && pid != state->owner_pid;
+    last_two.store(now);
+    return now;
 }
 // THE DASHBOARD'S MENU OVER A FULLSCREEN GAME. An exclusive-fullscreen game that loses
 // the focus leaves fullscreen and re-enters it when it comes back: two flickers and a
@@ -84,9 +96,14 @@ static HWND WINAPI fake_set_focus(HWND window) {
 static HWND WINAPI fake_set_active(HWND window) {
     return background() && own_window(window) ? game_window() : real_set_active(window);
 }
-static BOOL WINAPI fake_cursor(int x, int y) { return background() ? TRUE : real_cursor(x, y); }
+// With the mode on, the mouse belongs to the person at the other screen even while this
+// game holds the real focus: a game that recentres or confines the cursor on every frame
+// would drag it back to this screen. The dashboard keeps the cursor out from the outside.
+static bool full_mode();
+static bool hands_off() { return background() || (full_mode() && owner_alive.load() && fresh_lease(state)); }
+static BOOL WINAPI fake_cursor(int x, int y) { return hands_off() ? TRUE : real_cursor(x, y); }
 static BOOL WINAPI fake_clip(const RECT* rect) {
-    if (background() && rect) return TRUE;
+    if (hands_off() && rect) return TRUE;
     auto result = real_clip(rect);
     if (result) {
         AcquireSRWLockExclusive(&clip_lock);
@@ -239,6 +256,149 @@ static void xinput_hooks() {
         }
     }
 }
+// RAW INPUT. A game that reads its controller through WM_INPUT stops receiving it the
+// moment it loses the focus, unless the registration asked for RIDEV_INPUTSINK. Joysticks
+// and gamepads get that flag here; keyboards and mice never do (the other person's typing
+// must not reach the game, and `game_proc` drops what a game registered that way itself).
+static decltype(&RegisterRawInputDevices) real_register_raw = nullptr;
+static bool full_mode() { return ready.load() && state && InterlockedCompareExchange(&state->enabled, 0, 0); }
+static bool pad_usage(const RAWINPUTDEVICE& device) {
+    return device.usUsagePage == 1 && (device.usUsage == 4 || device.usUsage == 5 || device.usUsage == 8)
+        && !(device.dwFlags & (RIDEV_REMOVE | RIDEV_PAGEONLY));
+}
+static bool sink(RAWINPUTDEVICE& device) {
+    if (!pad_usage(device) || (device.dwFlags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return false;
+    if (!device.hwndTarget) device.hwndTarget = game_window();
+    if (!device.hwndTarget) return false;
+    device.dwFlags |= RIDEV_INPUTSINK;
+    return true;
+}
+static BOOL WINAPI fake_register_raw(PCRAWINPUTDEVICE devices, UINT count, UINT size) {
+    RAWINPUTDEVICE copy[32];
+    if (!full_mode() || !devices || !count || count > 32 || size != sizeof(RAWINPUTDEVICE))
+        return real_register_raw(devices, count, size);
+    bool changed = false;
+    for (UINT i = 0; i < count; ++i) { copy[i] = devices[i]; changed |= sink(copy[i]); }
+    if (changed && real_register_raw(copy, count, size)) return TRUE;
+    return real_register_raw(devices, count, size);
+}
+// What the game registered before this DLL arrived.
+static void sink_registered() {
+    RAWINPUTDEVICE devices[32]; UINT count = 32;
+    auto got = GetRegisteredRawInputDevices(devices, &count, sizeof(RAWINPUTDEVICE));
+    if (got == UINT(-1) || !got || got > 32) return;
+    for (UINT i = 0; i < got; ++i) if (sink(devices[i])) real_register_raw(&devices[i], 1, sizeof(RAWINPUTDEVICE));
+}
+
+// DIRECTINPUT. A device acquired with DISCL_FOREGROUND is lost when the window loses the
+// real focus, and that check lives in the kernel: no user32 answer changes it. So
+// controllers (never the keyboard or the mouse) are moved to DISCL_BACKGROUND, both when
+// the game asks for the level and, for devices created before this DLL arrived, the first
+// time a read fails while the other screen is in use. A keyboard or mouse that the game
+// itself opened in the background reads as untouched while this game is in the background.
+struct DiCaps { DWORD size, flags, type, axes, buttons, povs, period, resolution, firmware, hardware, driver; };
+using DiPlainFn = HRESULT (STDMETHODCALLTYPE*)(void*);
+using DiCapsFn = HRESULT (STDMETHODCALLTYPE*)(void*, DiCaps*);
+using DiStateFn = HRESULT (STDMETHODCALLTYPE*)(void*, DWORD, void*);
+using DiDataFn = HRESULT (STDMETHODCALLTYPE*)(void*, DWORD, void*, DWORD*, DWORD);
+using DiLevelFn = HRESULT (STDMETHODCALLTYPE*)(void*, HWND, DWORD);
+static DiPlainFn di_acquire[2], di_poll[2];
+static DiStateFn di_state[2];
+static DiDataFn di_data[2];
+static DiLevelFn di_level[2];
+static std::atomic<ULONGLONG> di_retry{0};
+static constexpr DWORD DI_FOREGROUND = 4, DI_BACKGROUND = 8, DI_NONEXCLUSIVE = 2;
+static void** di_table(void* device) { return *static_cast<void***>(device); }
+// 1: keyboard or mouse; 0: anything else (a controller); -1: unknown, left alone.
+static int di_kind(void* device) {
+    DiCaps caps{}; caps.size = sizeof(caps);
+    if (FAILED(reinterpret_cast<DiCapsFn>(di_table(device)[3])(device, &caps))) return -1;
+    auto type = caps.type & 0xFF;
+    return type == 0x12 || type == 0x13 ? 1 : 0;
+}
+static bool di_lost(HRESULT result) {
+    return result == HRESULT(0x8007001E) || result == HRESULT(0x8007000C) || result == HRESULT(0x80070005);
+}
+template<int V> static bool di_rescue(void* device) {
+    if (!two_screens() || GetTickCount64() < di_retry.load() || di_kind(device) != 0) return false;
+    auto window = game_window();
+    auto level = di_level[V] ? di_level[V] : di_level[0];
+    auto acquire = di_acquire[V] ? di_acquire[V] : di_acquire[0];
+    if (!window || !level || !acquire) return false;
+    reinterpret_cast<DiPlainFn>(di_table(device)[8])(device);
+    if (SUCCEEDED(level(device, window, DI_BACKGROUND | DI_NONEXCLUSIVE)) && SUCCEEDED(acquire(device))) return true;
+    // A device that cannot be moved is not asked again on every frame.
+    di_retry.store(GetTickCount64() + 1000);
+    return false;
+}
+template<int V> static HRESULT STDMETHODCALLTYPE di_fake_level(void* device, HWND window, DWORD flags) {
+    if (full_mode() && (flags & DI_FOREGROUND) && di_kind(device) == 0) {
+        auto result = di_level[V](device, window, (flags & ~DI_FOREGROUND) | DI_BACKGROUND);
+        if (SUCCEEDED(result)) return result;
+    }
+    return di_level[V](device, window, flags);
+}
+template<int V> static HRESULT STDMETHODCALLTYPE di_fake_acquire(void* device) {
+    auto result = di_acquire[V](device);
+    return di_lost(result) && di_rescue<V>(device) ? S_OK : result;
+}
+template<int V> static HRESULT STDMETHODCALLTYPE di_fake_poll(void* device) {
+    auto result = di_poll[V](device);
+    return di_lost(result) && di_rescue<V>(device) ? di_poll[V](device) : result;
+}
+template<int V> static HRESULT STDMETHODCALLTYPE di_fake_state(void* device, DWORD bytes, void* out) {
+    auto result = di_state[V](device, bytes, out);
+    if (di_lost(result)) return di_rescue<V>(device) ? di_state[V](device, bytes, out) : result;
+    if (SUCCEEDED(result) && out && bytes && background() && di_kind(device) == 1) ZeroMemory(out, bytes);
+    return result;
+}
+template<int V> static HRESULT STDMETHODCALLTYPE di_fake_data(void* device, DWORD bytes, void* out, DWORD* count, DWORD flags) {
+    auto result = di_data[V](device, bytes, out, count, flags);
+    if (di_lost(result)) return di_rescue<V>(device) ? di_data[V](device, bytes, out, count, flags) : result;
+    if (SUCCEEDED(result) && count && background() && di_kind(device) == 1) *count = 0;
+    return result;
+}
+template<typename T> static void di_hook(void* target, T replacement, T* original) {
+    // The ANSI and Unicode devices share most of their code: the second request for the
+    // same address is refused by MinHook and the first hook serves both.
+    if (MH_CreateHook(target, reinterpret_cast<void*>(replacement), reinterpret_cast<void**>(original)) != MH_OK) { *original = nullptr; return; }
+    if (MH_EnableHook(target) != MH_OK) { MH_RemoveHook(target); *original = nullptr; }
+}
+template<int V> static void di_install(void** table) {
+    di_hook<DiPlainFn>(table[7], di_fake_acquire<V>, &di_acquire[V]);
+    di_hook<DiStateFn>(table[9], di_fake_state<V>, &di_state[V]);
+    di_hook<DiDataFn>(table[10], di_fake_data<V>, &di_data[V]);
+    di_hook<DiLevelFn>(table[13], di_fake_level<V>, &di_level[V]);
+    di_hook<DiPlainFn>(table[25], di_fake_poll<V>, &di_poll[V]);
+}
+static bool di_done = false;
+static void dinput_hooks() {
+    if (di_done) return;
+    auto module = GetModuleHandleW(L"dinput8.dll");
+    if (!module) return;
+    di_done = true;
+    using CreateFn = HRESULT (WINAPI*)(HINSTANCE, DWORD, const GUID&, void**, void*);
+    using DeviceFn = HRESULT (STDMETHODCALLTYPE*)(void*, const GUID&, void**, void*);
+    auto create = reinterpret_cast<CreateFn>(GetProcAddress(module, "DirectInput8Create"));
+    HMODULE pinned{};
+    if (!create || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(create), &pinned)) return;
+    // IID_IDirectInput8W, IID_IDirectInput8A and GUID_SysKeyboard, which exists on every PC.
+    static const GUID interfaces[2] = {
+        {0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}},
+        {0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}},
+    };
+    static const GUID keyboard = {0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+    for (int v = 0; v < 2; ++v) {
+        void* input = nullptr; void* device = nullptr;
+        if (FAILED(create(GetModuleHandleW(nullptr), 0x0800, interfaces[v], &input, nullptr)) || !input) continue;
+        if (SUCCEEDED(reinterpret_cast<DeviceFn>(di_table(input)[3])(input, keyboard, &device, nullptr)) && device) {
+            if (v == 0) di_install<0>(di_table(device)); else di_install<1>(di_table(device));
+            reinterpret_cast<DiPlainFn>(di_table(device)[2])(device);
+        }
+        reinterpret_cast<DiPlainFn>(di_table(input)[2])(input);
+    }
+}
 static DWORD WINAPI worker(void*) {
     auto pid = GetCurrentProcessId(); auto born = creation_time(GetCurrentProcess());
     wchar_t name[100]{}; mapping_name(name, pid, born);
@@ -261,7 +421,8 @@ static DWORD WINAPI worker(void*) {
         && user_hook("ClipCursor", fake_clip, &real_clip)
         && user_hook("ShowWindow", fake_show, &real_show)
         && user_hook("DefWindowProcW", fake_def_w, &real_def_w)
-        && user_hook("DefWindowProcA", fake_def_a, &real_def_a);
+        && user_hook("DefWindowProcA", fake_def_a, &real_def_a)
+        && user_hook("RegisterRawInputDevices", fake_register_raw, &real_register_raw);
     if (!ok || !subclass(game_window()) || MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         MH_Uninitialize(); InterlockedExchange(&state->status, -1); return 0;
     }
@@ -280,6 +441,8 @@ static DWORD WINAPI worker(void*) {
     HANDLE owner = nullptr; DWORD owner_pid = 0; uint64_t owner_born = 0;
     bool was_background = false;
     bool blocked = false;
+    bool sunk = false;
+    bool was_full = false;
     for (unsigned tick = 0;; ++tick) {
         if (owner_pid != state->owner_pid || owner_born != state->owner_created || !owner) {
             if (owner) CloseHandle(owner);
@@ -290,11 +453,15 @@ static DWORD WINAPI worker(void*) {
         if (!blocked && tick % 20 == 0 && owner_alive.load() && !clean_modules(pid)) {
             blocked = true; ready.store(false);
         }
-        if (tick % 5 == 0) xinput_hooks();
+        if (tick % 5 == 0) { xinput_hooks(); if (!blocked) dinput_hooks(); }
+        if (!sunk && !blocked && full_mode()) { sunk = true; sink_registered(); }
         auto window = game_window();
         if (blocked) InterlockedExchange(&state->status, -2);
         else if (!subclass(window)) { InterlockedExchange(&state->status, -1); owner_alive.store(false); }
         else InterlockedExchange(&state->status, 1);
+        bool full = hands_off();
+        if (full && !was_full) release_game_clip();
+        was_full = full;
         bool now = background();
         if (now != was_background) {
             for (auto& hook : xinput) if (hook.installed) hook.original(now || hook.requested.load());

@@ -190,6 +190,12 @@ def run_arch(arch, target, profile, out, windows, simulate):
         USER.PostMessageW(case.window, 0x8000 + 101, 0, 0)
         wait(lambda: case.read()['xinput'] == 1)
         report['late_loaded_xinput_remains_enabled'] = True
+        USER.PostMessageW(case.window, 0x8000 + 106, 0, 0)
+        wait(lambda: case.read()['dinput'] > 0)
+        wait(lambda: case.read()['dinput_patched'])
+        reads = case.read()['dinput']
+        wait(lambda: case.read()['dinput'] > reads + 3)
+        report['late_loaded_directinput_hooked_and_still_reads'] = True
 
         case.shared.enabled = 0
         wait(case.normal)
@@ -252,9 +258,11 @@ def run_arch(arch, target, profile, out, windows, simulate):
     unknown = Case(out/arch/'unlisted', fixture, 'Unknown.exe', simulate=simulate)
     windows.add(unknown.window)
     try:
-        assert unknown.attach(helper) == 5
+        # No executable list any more: any game without protection markers is accepted.
+        assert unknown.attach(helper) == 0
+        assert unknown.shared.status == 1
         assert unknown.normal()
-        report['unlisted_executable_refused'] = True
+        report['unlisted_executable_accepted'] = True
     finally:
         unknown.close()
     return report
