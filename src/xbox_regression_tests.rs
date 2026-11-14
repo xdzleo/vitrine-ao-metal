@@ -90,7 +90,7 @@ fn biblioteca_favoritos_e_recentes_nao_misturam_catalogo() {
     }
     let order=lib.sorted_by_title();
     for mode in [Mode::All,Mode::Favorites,Mode::Recent] {
-        assert_eq!(lib.filtered(&order,"",mode,None).len(),3);
-        assert_eq!(lib.filtered(&order,"",mode,Some(Source::Catalogue)),vec![3]);
+        assert_eq!(lib.filtered(&order,"",mode,None,None).len(),3);
+        assert_eq!(lib.filtered(&order,"",mode,Some(Source::Catalogue),None),vec![3]);
     }
 }

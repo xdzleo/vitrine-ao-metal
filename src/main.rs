@@ -921,7 +921,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         value if value==WM_APP+12 && SESSION_TEST.with(std::cell::Cell::get)=>{
             use input::{Kind,Direction};
             let kind=match w.0 {0=>Kind::Accept,1=>Kind::Back,2=>Kind::Alternate,3=>Kind::Search,4=>Kind::TabPrev,5=>Kind::TabNext,
-                6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,
+                6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,12=>Kind::FilterPrev,13=>Kind::FilterNext,
                 11=>Kind::Axis{x:(l.0 as i16) as f32/32767.,y:((l.0>>16) as i16) as f32/32767.},_=>return LRESULT(0)};
             PENDING.with(|p|{let mut p=p.borrow_mut();p.bridge_test=Some(kind);
                 if w.0!=11 && l.0>0 {p.diagnostic_sequence=l.0 as u64;}});LRESULT(0)
@@ -1560,6 +1560,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Para conferir cada secao das configuracoes sem controle na mao.
     let mut secao_config: Option<usize> = None;
     let mut open_tab: Option<String> = None;
+    let mut console_inicial: Option<&'static str> = None;
     let mut open_query: Option<String> = None;
     let mut idle_seconds = 0u64;
     // Para medir os dois caminhos de leitura na mesma maquina.
@@ -1757,6 +1758,8 @@ unsafe fn run() -> windows::core::Result<()> {
             "--simular-debrid" => simulate_debrid = true,
             "--preview-game" => { preview_game = args.next().and_then(|v|v.parse().ok()); open_detail = true; }
             "--tab" => open_tab = args.next(),
+            // Abre os Clássicos já filtrados num console, pelo código da fonte ("ps2", "ns"): para capturas.
+            "--console" => { open_tab = Some("classicos".into()); console_inicial = args.next().map(|c| library::console_do_codigo(&c)).filter(|c| !c.is_empty()); }
             "--recomp-sel" | "--recomp-busca" | "--recomp-filtro" | "--social-rolando" => { args.next(); },
             "--busca" => open_query = args.next(),
             "--teclado" => open_keyboard = true,
@@ -3007,7 +3010,7 @@ unsafe fn run() -> windows::core::Result<()> {
     }
     let mut order = lib.sorted_by_title();
     console_layout::refresh_home(&mut ui,&lib,&order);
-    let mut visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+    let mut visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
     boot_mark("biblioteca ordenada");
 
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
@@ -3134,7 +3137,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // Um jogo DE VERDADE da Steam, pelo mesmo caminho do "Jogar" da ficha:
     // `steam://rungameid` e a pasta de instalação para achar o processo.
     let test_steam = test_target("--session-test-steam").and_then(|v| v.parse::<u32>().ok());
-    SESSION_TEST.with(|flag| flag.set(console_test||test_first.is_some()||test_steam.is_some()||test_target("--bridge-window").is_some()));
+    // Numa captura (`--shot`) a porta de teste também vale: é como as capturas apertam botões.
+    SESSION_TEST.with(|flag| flag.set(console_test||shot.is_some()||test_first.is_some()||test_steam.is_some()||test_target("--bridge-window").is_some()));
     /* JOGOS SEMPRE NESTA TELA: a tela do console continua sendo a principal do
      * Windows. Jogo em tela cheia (exclusiva ou sem bordas) abre na principal e
      * não pode ser movido depois; se alguém trocou a principal (nas
@@ -3602,6 +3606,7 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.query = "hollow".into();
         ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Search));
     }
+    ui.console_classicos = console_inicial;
     if let Some(tab) = open_tab.as_deref() {
         if let Some(index) = layout::SOURCES
             .iter()
@@ -3619,7 +3624,7 @@ unsafe fn run() -> windows::core::Result<()> {
     }
     // CLI preview tabs and the optional search keyboard must also filter the
     // initial list, before a worker happens to publish its first snapshot.
-    visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+    visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
     // O ultimo retrato da conta, guardado para reapontar as capas quando uma
     // fatia nova sobe sem que a biblioteca tenha mudado.
     let mut xbox_games: Option<Vec<xbox::Entry>> = None;
@@ -3877,7 +3882,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Err(error) => { eprintln!("CLI: {error}"); cli_inbox=None; },
             }
         }
-        let filters_before = (ui.source_filter, ui.mode);
+        let filters_before = (ui.source_filter, ui.mode, ui.console_classicos);
         jogo_sem_foco::permitir(ui.games_background && ui.monitors.len() > 1 && !background_test && !console_test
             && !DASHBOARD_REQUESTED.with(std::cell::Cell::get));
         /* À VISTA NA TELA DELA, SEM O FOCO. Com duas telas, o foco do Windows
@@ -4114,7 +4119,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                     covers_dirty = true;
                     order = lib.sorted_by_title();
-                    visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                    visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                     ui.selected = ui.selected.min(visible.len().saturating_sub(1));
                     console_layout::refresh_home(&mut ui, &lib, &order);
                 }
@@ -4199,12 +4204,13 @@ unsafe fn run() -> windows::core::Result<()> {
                         let n=updated.len();
                         if let Some(&i)=previous.get(game.target.as_str()){lib.copy_entry(i,&mut updated);}
                         else{updated.push(&game.name,library::Source::Classics,0,0);updated.set_target(n,&game.target);}
+                        updated.plataforma[n]=emulators::system_of(&game.target).map_or("Outros consoles",|s|s.label());
                         if updated.cover_key(n)!=game.cover_url{updated.set_cover_key(n,&game.cover_url);updated.cover[n]=-1;}
                         if !game.cover_url.is_empty(){art.push(game.cover_url);}
                     }
                     if !art.is_empty(){sources.send(sources::Command::Covers(art));}
                     covers_dirty=true;
-                    lib=updated;order=lib.sorted_by_title();visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
+                    lib=updated;order=lib.sorted_by_title();visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(ui.source_filter),layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                     ui.selected=ui.selected.min(visible.len().saturating_sub(1));console_layout::refresh_home(&mut ui,&lib,&order);
                     if !snapshot.rows.is_empty()||!snapshot.message.is_empty(){ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;}
                 },
@@ -4269,7 +4275,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     for i in 0..lib.len(){if let Some(p)=ui.play_history.get(lib.target(i)){
                         lib.last_played[i]=p.last_played;lib.minutes[i]=lib.minutes[i].max((p.seconds/60).min(u32::MAX as u64) as u32);
                     }}
-                    visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
+                    visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(ui.source_filter),layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                     if let Some(i)=selected_game{ui.selected=visible.iter().position(|&v|v==i).unwrap_or(0);}
                     if let Some(i)=detail_game{ui.detail=visible.iter().position(|&v|v==i).unwrap_or(0);}
                     console_layout::refresh_home(&mut ui,&lib,&order);
@@ -4889,7 +4895,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 lib = nova;
                 order = lib.sorted_by_title();
-                visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                 ui.selected = ui.selected.min(visible.len().saturating_sub(1));
                 let capas: Vec<String> = loja_produtos.iter().map(|p| p.capa.clone()).filter(|c| !c.is_empty()).collect();
                 if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
@@ -4994,7 +5000,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 lib = nova;
                 order = lib.sorted_by_title();
-                visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                 ui.selected = ui.selected.min(visible.len().saturating_sub(1));
                 if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                 covers_dirty = true;
@@ -5031,7 +5037,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             lib.set_cover_key(i, &jogo.cover_url);
                             lib.set_target(i, &jogo.target);
                             order = lib.sorted_by_title();
-                            visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                            visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                             ui.selected = ui.selected.min(visible.len().saturating_sub(1));
                             sources.send(sources::Command::Covers(vec![jogo.cover_url]));
                             covers_dirty = true;
@@ -5545,7 +5551,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Action::Library|Action::Catalogue=>{
                     ui.screen=layout::Screen::Library;ui.source_filter=if console_action==Action::Catalogue{3}else{0};ui.query.clear();ui.mode=library::Mode::All;
                     ui.selected=0;ui.scroll=0.;ui.focus=Focus::Grid;
-                    visible=lib.filtered(&order,&ui.query,ui.mode,layout::SOURCES[ui.source_filter].1);
+                    visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(ui.source_filter),layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                 }
                 Action::Downloads=>{ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
                 Action::Profile=>{
@@ -5603,7 +5609,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Action::Game(position)=>{
                     if let Some(&game)=ui.home_games.get(position).filter(|&&i|(i as usize)<lib.len()){
                         ui.query.clear();ui.mode=library::Mode::All;ui.source_filter=0;
-                        visible=lib.filtered(&order,&ui.query,ui.mode,None);
+                        visible=lib.filtered(&order,&ui.query,ui.mode,None,None);
                         if let Some(index)=visible.iter().position(|&i|i==game){
                             ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.jogo_ajustes=false;ui.achievement_row=0;ui.achievements.clear();ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
                             ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
@@ -6366,7 +6372,7 @@ unsafe fn run() -> windows::core::Result<()> {
             && input_screen == layout::Screen::Library
             && !keyboard_was_open && ui.keyboard.is_none()
         {
-            if pending.favorite && ui.source_filter != recomp_screen::ABA {
+            if pending.favorite && ui.source_filter != recomp_screen::ABA && !ui.seletor_console {
                 if let Some(&game) = visible.get(ui.selected) {
                     let game = game as usize;
                     lib.favorite[game] = !lib.favorite[game];
@@ -6378,6 +6384,9 @@ unsafe fn run() -> windows::core::Result<()> {
              * um par de botões, e um par que para no fim obriga a pessoa a
              * lembrar em que ponta ela está. */
             let sources = layout::SOURCES.len();
+            if SESSION_TEST.with(std::cell::Cell::get) && (pending.tab_next || pending.tab_prev || pending.filter_next || pending.filter_prev) {
+                eprintln!("gatilhos: aba={} foco={:?} tab_prev={} tab_next={} lt={} rt={}", ui.source_filter, ui.focus, pending.tab_prev, pending.tab_next, pending.filter_prev, pending.filter_next);
+            }
             if pending.tab_next {
                 ui.source_filter = (ui.source_filter + 1) % sources;
             }
@@ -6385,16 +6394,33 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.source_filter = (ui.source_filter + sources - 1) % sources;
             }
 
-            let modes = library::Mode::ALL;
-            let at = modes.iter().position(|m| *m == ui.mode).unwrap_or(0);
-            // Na aba Recomp os gatilhos pulam uma página da lista (ver `recomp_screen`).
-            let na_recomp = ui.source_filter == recomp_screen::ABA && !(pending.tab_next || pending.tab_prev);
-            if na_recomp { pending.filter_next = false; pending.filter_prev = false; }
-            if pending.filter_next {
-                ui.mode = modes[(at + 1) % modes.len()];
+            // Os gatilhos não trocam mais de filtro (os filtros saíram da tela); na aba Recomp
+            // eles pulam uma página da lista (ver `recomp_screen`).
+            if ui.source_filter == recomp_screen::ABA && !(pending.tab_next || pending.tab_prev) { pending.filter_next = false; pending.filter_prev = false; }
+            /* NA ABA CLÁSSICOS OS GATILHOS ESCOLHEM O CONSOLE: todos, e cada console que a aba
+             * tem, do que tem mais jogos para o que tem menos. */
+            /* NA ABA CLÁSSICOS OS GATILHOS (OU O CLIQUE NA PÍLULA) ABREM A LISTA DE CONSOLES:
+             * todos, e cada console com quantos jogos tem. Com ela aberta, o mesmo gatilho
+             * fecha; trocar de aba também. Quem anda e escolhe nela é `apply_input`. */
+            if ui.seletor_console && (pending.tab_next || pending.tab_prev || ui.source_filter != layout::ABA_CLASSICOS) {
+                ui.seletor_console = false;
             }
-            if pending.filter_prev {
-                ui.mode = modes[(at + modes.len() - 1) % modes.len()];
+            let pediu = std::mem::take(&mut ui.seletor_pedido);
+            if ui.source_filter == layout::ABA_CLASSICOS && !(pending.tab_next || pending.tab_prev) && (pending.filter_next || pending.filter_prev || pediu) {
+                if ui.seletor_console && !pediu {
+                    ui.seletor_console = false;
+                } else {
+                    let consoles = layout::consoles_dos_classicos(&lib);
+                    let total: usize = consoles.iter().map(|(_, n)| n).sum::<usize>()
+                        + (0..lib.len()).filter(|&i| lib.source[i] == library::Source::Classics && lib.plataforma[i].is_empty()).count();
+                    ui.seletor_lista = std::iter::once((None, total)).chain(consoles.into_iter().map(|(p, n)| (Some(p), n))).collect();
+                    ui.seletor_sel = ui.seletor_lista.iter().position(|(p, _)| *p == ui.console_classicos).unwrap_or(0);
+                    ui.seletor_console = true;
+                }
+                if SESSION_TEST.with(std::cell::Cell::get) { eprintln!("lista de consoles: aberta={} linhas={} marcada={}", ui.seletor_console, ui.seletor_lista.len(), ui.seletor_sel); }
+                // Abrir a lista não mexe na grade de trás.
+                pending.filter_next = false;
+                pending.filter_prev = false;
             }
 
             /* Trocar de aba muda quem está visível, e o item em foco pode ter
@@ -6784,12 +6810,16 @@ unsafe fn run() -> windows::core::Result<()> {
 
         // Rebuild só quando o filtro mudou de verdade.
         if ui.screen == layout::Screen::Library
-            && (filters_before != (ui.source_filter, ui.mode)
+            && (filters_before != (ui.source_filter, ui.mode, ui.console_classicos)
                 || !pending.typed.is_empty() || pending.backspace > 0 || pending.accept
                 || (keyboard_was_open && (pending.favorite || pending.tab_prev))
                 || pending.favorite) {
-            visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+            visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
             ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+            if SESSION_TEST.with(std::cell::Cell::get) {
+                let consoles: std::collections::BTreeSet<&str> = visible.iter().map(|&i| lib.plataforma[i as usize]).collect();
+                eprintln!("filtro: aba={} console={:?} visiveis={} consoles na grade={:?}", ui.source_filter, ui.console_classicos, visible.len(), consoles.iter().take(6).collect::<Vec<_>>());
+            }
         }
 
         /* O catálogo mudou: refaz as linhas das configurações e recoloca os
@@ -6906,6 +6936,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 for (numero, entry) in snapshot.titles.iter().enumerate() {
                     catalogo_por_uri.insert(entry.uri.clone(), numero as u32);
                     let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
+                    lib.plataforma[index] = library::console_do_codigo(&entry.platform);
                     lib.set_cover_key(index, &entry.cover_url);
                     lib.set_target(index, &entry.uri);
                     lib.cover[index] = if entry.cover_url.is_empty() {
@@ -6923,8 +6954,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 visible = lib.filtered(
                     &order,
                     &ui.query,
-                    ui.mode,
+                    layout::modo_da_aba(ui.source_filter),
                     layout::SOURCES[ui.source_filter].1,
+                    layout::console_da_aba(&ui),
                 );
                 ui.selected = ui.selected.min(visible.len().saturating_sub(1));
                 let posicao = |alvo: &Option<String>| alvo.as_deref().and_then(|a| visible.iter().position(|&i| lib.target(i as usize) == a));
@@ -7176,7 +7208,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }}
                 order = lib.sorted_by_title();
                 console_layout::refresh_home(&mut ui,&lib,&order);
-                visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+                visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                 let locate = |key| visible.iter().position(|&i|Some((lib.source[i as usize],lib.title_id[i as usize])) == key);
                 ui.selected = locate(selected).unwrap_or(0);
                 if let Some(at) = locate(detail) { ui.detail = at; }
@@ -9212,6 +9244,29 @@ fn apply_input(
             return;
         }
     }
+    /* A LISTA DE CONSOLES, QUANDO ABERTA, É DONA DA ENTRADA: cima e baixo andam, os lados
+     * pulam oito linhas, A escolhe e fecha, B só fecha. A grade de trás não se mexe. */
+    if ui.screen == layout::Screen::Library && ui.seletor_console {
+        let n = ui.seletor_lista.len();
+        if n == 0 {
+            ui.seletor_console = false;
+            return;
+        }
+        let mut at = ui.seletor_sel.min(n - 1);
+        at = at.saturating_add(pending.down as usize).saturating_sub(pending.up as usize);
+        at = at.saturating_add(8 * pending.right as usize).saturating_sub(8 * pending.left as usize);
+        ui.seletor_sel = at.min(n - 1);
+        if pending.accept {
+            ui.console_classicos = ui.seletor_lista[ui.seletor_sel].0;
+            ui.seletor_console = false;
+            ui.selected = 0;
+            ui.scroll = 0.0;
+            if SESSION_TEST.with(std::cell::Cell::get) { eprintln!("console escolhido na lista: {:?}", ui.console_classicos); }
+        } else if pending.back {
+            ui.seletor_console = false;
+        }
+        return;
+    }
     if pending.toggle_search && ui.screen == layout::Screen::Library {
         /* `Y` ABRE O TECLADO, e não só o foco no campo. Focar um campo de texto
          * sem teclado é o que existia antes, e com um controle na mão isso é um
@@ -9380,13 +9435,11 @@ fn apply_input(
          * acima da grade, os filtros e a busca. Esquerda e direita andam DENTRO
          * da fileira — atravessar de uma para a outra de lado era o foco pular
          * para o outro canto da tela. Nas outras abas só a do alto existe. */
+        /* UMA FILEIRA SÓ NO ALTO: a busca (na Biblioteca), os downloads e os ajustes. Os
+         * filtros e a conta saíram da tela. Para baixo, as abas (na Biblioteca) ou o conteúdo. */
         let library_screen = ui.screen == layout::Screen::Library;
-        let at = at.min(layout::HEADER_ITEMS - 1);
-        let (low, high) = if at >= layout::H_DOWNLOADS || !library_screen {
-            (layout::H_DOWNLOADS, layout::HEADER_ITEMS - 1)
-        } else {
-            (0, layout::H_BUSCA)
-        };
+        let low = if library_screen && ui.source_filter != recomp_screen::ABA { layout::H_BUSCA } else { layout::H_DOWNLOADS };
+        let high = layout::H_SETTINGS;
         let mut at = at.clamp(low, high);
         for _ in 0..pending.right {
             at = (at + 1).min(high);
@@ -9395,17 +9448,7 @@ fn apply_input(
             at = at.saturating_sub(1).max(low);
         }
 
-        if library_screen && at < layout::H_DOWNLOADS {
-            // Filtros e busca: para cima as abas, para baixo a grade.
-            if pending.up > 0 {
-                ui.focus = Focus::Sources(ui.source_filter);
-                return;
-            }
-            if pending.down > 0 {
-                ui.focus = Focus::Grid;
-                return;
-            }
-        } else if pending.down > 0 {
+        if pending.down > 0 {
             ui.focus = if library_screen { Focus::Sources(ui.source_filter) } else { Focus::Grid };
             return;
         }
@@ -9540,9 +9583,9 @@ fn apply_input(
             ui.selected = 0;
             ui.scroll = 0.0;
         }
-        // Para cima a barra do alto; para baixo, os filtros acima da grade.
-        if pending.up > 0 { ui.focus = Focus::Header(layout::H_DOWNLOADS); }
-        if pending.down > 0 { ui.focus = Focus::Header(mode_slot(ui.mode)); }
+        // Para cima a barra do alto (a busca primeiro); para baixo, a grade.
+        if pending.up > 0 { ui.focus = Focus::Header(if ui.source_filter == recomp_screen::ABA { layout::H_DOWNLOADS } else { layout::H_BUSCA }); }
+        if pending.down > 0 { ui.focus = Focus::Grid; }
         return;
     }
 
@@ -9554,7 +9597,7 @@ fn apply_input(
          * direcional inteiro — e a tela vazia é exatamente onde a pessoa mais
          * precisa alcançar a busca para desfazer o filtro que a esvaziou. */
         if pending.up > 0 {
-            ui.focus = Focus::Header(mode_slot(ui.mode));
+            ui.focus = Focus::Sources(ui.source_filter);
         }
         return;
     }
@@ -9587,7 +9630,7 @@ fn apply_input(
     for _ in 0..pending.up {
         let next = grid_up(ui.selected, columns);
         if next == ui.selected && ui.selected < columns {
-            ui.focus = Focus::Header(mode_slot(ui.mode));
+            ui.focus = Focus::Sources(ui.source_filter);
             return;
         }
         ui.selected = next;
@@ -9946,7 +9989,7 @@ fn bench_layout(iterations: usize) -> windows::core::Result<()> {
     let lib = library::placeholder(PLACEHOLDER_GAMES);
     let order = lib.sorted_by_title();
     let ui = UiState::default();
-    let visible = lib.filtered(&order, &ui.query, ui.mode, layout::SOURCES[ui.source_filter].1);
+    let visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
 
     // Aquece: a primeira passagem paga falta de página e cache frio, e incluí-la
@@ -10570,25 +10613,21 @@ mod download_fiacao {
     #[test]
     fn fontes_sao_alcancaveis_mesmo_com_biblioteca_vazia() {
         let mut ui = UiState::default();
-        // Da grade vazia sobe para os filtros, e deles para as abas.
-        rodar(&tecla(|p| p.up = 1), &mut ui);
-        assert_eq!(ui.focus, Focus::Header(0));
+        // Da grade vazia sobe para as abas, e delas para o alto (a busca primeiro).
         rodar(&tecla(|p| p.up = 1), &mut ui);
         assert_eq!(ui.focus, Focus::Sources(0));
         rodar(&tecla(|p| p.right = 1), &mut ui);
         rodar(&tecla(|p| p.accept = true), &mut ui);
         assert_eq!(layout::SOURCES[ui.source_filter].1, Some(library::Source::Steam));
         rodar(&tecla(|p| p.up = 1), &mut ui);
-        assert_eq!(ui.focus, Focus::Header(layout::H_DOWNLOADS));
-        // Andar de lado não atravessa para a outra fileira.
+        assert_eq!(ui.focus, Focus::Header(layout::H_BUSCA));
+        // De lado: busca, downloads e ajustes, e para por ali.
         rodar(&tecla(|p| p.left = 3), &mut ui);
-        assert_eq!(ui.focus, Focus::Header(layout::H_DOWNLOADS));
+        assert_eq!(ui.focus, Focus::Header(layout::H_BUSCA));
+        rodar(&tecla(|p| p.right = 9), &mut ui);
+        assert_eq!(ui.focus, Focus::Header(layout::H_SETTINGS));
         rodar(&tecla(|p| p.down = 1), &mut ui);
         assert_eq!(ui.focus, Focus::Sources(1));
-        rodar(&tecla(|p| p.down = 1), &mut ui);
-        assert_eq!(ui.focus, Focus::Header(0));
-        rodar(&tecla(|p| p.right = 9), &mut ui);
-        assert_eq!(ui.focus, Focus::Header(layout::H_BUSCA));
         rodar(&tecla(|p| p.down = 1), &mut ui);
         assert_eq!(ui.focus, Focus::Grid);
     }

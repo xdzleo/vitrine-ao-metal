@@ -47,12 +47,17 @@ pub fn frame(width: f32, height: f32) -> Frame {
 }
 
 /* As faixas da página, em pixels de 1080p. */
-const TOP_Y: f32 = 38.0;
-const TOP_H: f32 = 70.0;
-const TABS_Y: f32 = 130.0;
-const TABS_H: f32 = 76.0;
-const BAR_Y: f32 = 232.0;
-const GRID_Y: f32 = 344.0;
+/* A PÁGINA LIMPA: uma faixa no alto (marca, busca, downloads, ajustes e a hora), as abas
+ * logo abaixo, e o resto é a grade, com TRÊS FILEIRAS INTEIRAS à vista. Antes eram três
+ * faixas de botões (o alto com a conta, as abas e os filtros com o nome do jogo em foco)
+ * e só duas fileiras de jogos. */
+const TOP_Y: f32 = 34.0;
+const TOP_H: f32 = 64.0;
+const TABS_Y: f32 = 114.0;
+const TABS_H: f32 = 60.0;
+const GRID_Y: f32 = 194.0;
+/// Quantas fileiras de capas cabem inteiras na tela.
+const FILEIRAS: f32 = 3.0;
 pub(crate) const FOOT_H: f32 = 56.0;
 pub(crate) const FOOT_GAP: f32 = 26.0;
 /// Calha da barra de rolagem, à direita da grade.
@@ -91,7 +96,13 @@ pub fn grid(width: f32, height: f32, count: usize) -> Grid {
     let y = GRID_Y * s;
     let bottom = height - (FOOT_GAP + FOOT_H + 14.0) * s;
     let w = f.w - GUTTER * s;
-    let columns = ((w / (TILE * s)).floor() as u32).clamp(5, 9);
+    /* AS COLUNAS SAEM DA ALTURA: a capa é a maior que deixa `FILEIRAS` fileiras inteiras
+     * no espaço, e cabem tantas colunas quantas essa capa permite (arredondando para mais,
+     * para a capa nunca passar da altura). */
+    let espaco = bottom - y;
+    let capa_h = espaco / FILEIRAS - ROW_GAP * s;
+    let celula_alvo = capa_h / 1.5 + PAD_X * 2.0 * s;
+    let columns = ((w / celula_alvo.max(TILE * s * 0.5)).ceil() as u32).clamp(5, 12);
     let cell_w = w / columns as f32;
     let cover_w = cell_w - PAD_X * 2.0 * s;
     let cell_h = (cover_w * 1.5).round() + ROW_GAP * s;
@@ -99,7 +110,7 @@ pub fn grid(width: f32, height: f32, count: usize) -> Grid {
         x: f.x,
         y,
         width: w,
-        height: (bottom - y).max(cell_h),
+        height: (cell_h * FILEIRAS).min(bottom - y).max(cell_h),
         columns,
         cell_w,
         cell_h,
@@ -223,120 +234,122 @@ fn pill(list: &mut QuadList, font: &Font, x: f32, y: f32, h: f32, label: &str, c
 /// A barra do alto, igual à da Home. Biblioteca e Downloads usam a mesma.
 pub fn top_bar(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Frame) {
     let s = f.s;
+    let y = TOP_Y * s;
+    let h = TOP_H * s;
     if ui.console_art {
         list.push(layout::Quad {
-            rect: [f.x, 46.0 * s, 54.0 * s, 54.0 * s],
+            rect: [f.x, y + (h - 54.0 * s) * 0.5, 54.0 * s, 54.0 * s],
             fill: [1.0; 4],
             params: [12.0 * s, 0.0, 8.0, 0.0],
             uv: [0.0, 0.0, 1.0, 1.0],
             ..Default::default()
         });
     }
-    list.tracked_text(atlas.font(fonts.brand), f.x + 74.0 * s, 52.0 * s, "TUNGSTEN", glass::TEXT, 3.0 * s);
+    let brand = atlas.font(fonts.brand);
+    list.tracked_text(brand, f.x + 74.0 * s, y + (h - brand.line_height) * 0.5, "TUNGSTEN", glass::TEXT, 3.0 * s);
 
-    let y = TOP_Y * s;
-    let h = TOP_H * s;
-    let gap = 12.0 * s;
-    let account_w = 430.0 * s;
-    let settings_w = 196.0 * s;
-    let downloads_w = 236.0 * s;
-    let tint = layout::source_tint(ui.source_filter);
-    let mut x = f.x + f.w - account_w - settings_w - downloads_w - gap * 2.0;
-
-    let badge = ui.downloads_ativos as u32;
-    action(list, theme, atlas, fonts, ui, x, y, downloads_w, h, icon::DOWNLOAD, "Downloads",
-        ui.screen == Screen::Downloads, ui.focus == Focus::Header(H_DOWNLOADS), badge, glass::tint(2), s);
-    // Para o mouse: cada coisa do cabeçalho recebe o foco, e o clique é o A nela.
-    let ao_cabecalho: fn(&mut UiState, usize) = |ui, i| ui.focus = Focus::Header(i);
-    list.alvo_foco(x, y, downloads_w, h, ui.focus == Focus::Header(H_DOWNLOADS), ao_cabecalho, H_DOWNLOADS);
-    x += downloads_w + gap;
-    action(list, theme, atlas, fonts, ui, x, y, settings_w, h, icon::SETTINGS, "Ajustes",
-        ui.screen == Screen::Settings, ui.focus == Focus::Header(H_SETTINGS), 0, tint, s);
-    list.alvo_foco(x, y, settings_w, h, ui.focus == Focus::Header(H_SETTINGS), ao_cabecalho, H_SETTINGS);
-    x += settings_w + gap;
-
-    // A conta e o relógio na cápsula da Home. Em foco, ela vira a lente.
-    let focused = ui.focus == Focus::Header(H_CONTA);
-    list.alvo_foco(x, y, account_w, h, focused, ao_cabecalho, H_CONTA);
-    if focused {
-        glass::lens(list, x, y, account_w, h, h * 0.5, 1.0, glass::tint(6), s);
-    } else {
-        glass::panel(list, x, y, account_w, h, h * 0.5, s);
-    }
-    let photo = 54.0 * s;
-    let py = y + (h - photo) * 0.5;
-    if ui.avatar >= 0 {
-        list.icon(x + 8.0 * s, py, photo, photo, ui.avatar as u32, photo * 0.5);
-    } else {
-        glass::orb(list, x + 8.0 * s, py, photo, glass::tint(6), s);
-        symbol(list, atlas.font(fonts.system_icons), icon::ACCOUNT, x + 8.0 * s + photo * 0.25, py + photo * 0.25, photo * 0.5, glass::TEXT);
-    }
-    let small = atlas.font(fonts.micro);
-    let bold = atlas.font(fonts.micro_bold);
-    let left = x + 8.0 * s + photo + 14.0 * s;
-    let name_w = 220.0 * s;
-    let ink = if focused { glass::TEXT } else { glass::SOFT };
-    match ui.gamertag.as_deref() {
-        Some(tag) => {
-            let top = y + h * 0.5 - (bold.line_height + small.line_height) * 0.5;
-            text(list, bold, left, top, tag, name_w, glass::TEXT);
-            let line = top + bold.line_height;
-            if ui.gamerscore.is_empty() {
-                text(list, small, left, line, "Xbox conectado", name_w, ink);
-            } else {
-                let w = small.measure(&ui.gamerscore).min(name_w - 20.0 * s);
-                text(list, small, left, line, &ui.gamerscore, name_w - 20.0 * s, ink);
-                list.text(small, left + w + 4.0 * s, line, "G", ink);
-            }
-        }
-        None => {
-            let label = if ui.connecting { "Conectando…" } else { "Entrar no Xbox" };
-            text(list, small, left, y + (h - small.line_height) * 0.5, label, name_w, ink);
-        }
-    }
+    /* DA DIREITA PARA A ESQUERDA: a hora, e os botões redondos só com o ícone. Sem a
+     * conta: o nome e o gamerscore ocupavam o alto inteiro e a conta já está na Home. */
+    let gap = 14.0 * s;
+    let mut right = f.x + f.w;
     if !ui.console_clock.is_empty() {
         let body = atlas.font(fonts.sub);
-        list.rect(x + 318.0 * s, y + 18.0 * s, 1.0 * s.max(1.0), 34.0 * s, alpha(glass::WHITE, 0.16), 0.0);
-        list.text_centered_y(body, x + 336.0 * s, y, h, &ui.console_clock, glass::TEXT);
+        let cw = body.measure(&ui.console_clock);
+        list.text_centered_y(body, right - cw - 6.0 * s, y, h, &ui.console_clock, glass::TEXT);
+        right -= cw + 34.0 * s;
     }
+    let ao_cabecalho: fn(&mut UiState, usize) = |ui, i| ui.focus = Focus::Header(i);
+    right -= h;
+    redondo(list, atlas, fonts, ui, right, y, h, icon::SETTINGS, ui.screen == Screen::Settings,
+        ui.focus == Focus::Header(H_SETTINGS), 0, s);
+    list.alvo_foco(right, y, h, h, ui.focus == Focus::Header(H_SETTINGS), ao_cabecalho, H_SETTINGS);
+    right -= gap + h;
+    redondo(list, atlas, fonts, ui, right, y, h, icon::DOWNLOAD, ui.screen == Screen::Downloads,
+        ui.focus == Focus::Header(H_DOWNLOADS), ui.downloads_ativos as u32, s);
+    list.alvo_foco(right, y, h, h, ui.focus == Focus::Header(H_DOWNLOADS), ao_cabecalho, H_DOWNLOADS);
+    // A busca só na Biblioteca, onde ela filtra a grade.
+    if ui.screen == Screen::Library && ui.source_filter != crate::recomp_screen::ABA {
+        let w = 380.0 * s;
+        right -= gap + w;
+        busca(list, atlas, fonts, ui, right, y, w, h, layout::HOME_ACCENT, s);
+    }
+    // Nos Clássicos, o console escolhido, ao lado da busca: LT e RT trocam.
+    if ui.screen == Screen::Library && ui.source_filter == layout::ABA_CLASSICOS {
+        let body = atlas.font(fonts.sub);
+        let nome = ui.console_classicos.unwrap_or("Todos os consoles");
+        let prova = list.mark();
+        let dica = list.prompt(atlas.font(fonts.micro), ui, 0.0, 0.0, "[RT]", glass::SOFT);
+        list.truncate(prova);
+        let glyph = 24.0 * s;
+        let w = h * 0.38 + glyph + 14.0 * s + body.measure(nome).min(360.0 * s) + 20.0 * s + dica + 24.0 * s;
+        right -= gap + w;
+        let ligado = ui.console_classicos.is_some() || ui.seletor_console;
+        // O clique abre a lista de consoles (o laço a monta).
+        list.alvo_agir(right, y, w, h, |ui, _| ui.seletor_pedido = true, 0);
+        if ligado {
+            glass::lens(list, right, y, w, h, h * 0.5, 0.45, layout::HOME_ACCENT, s);
+        } else {
+            glass::panel(list, right, y, w, h, h * 0.5, s);
+        }
+        symbol(list, atlas.font(fonts.system_icons), icon::GAME, right + h * 0.38, y + (h - glyph) * 0.5, glyph, glass::TEXT);
+        let tx = right + h * 0.38 + glyph + 14.0 * s;
+        text(list, body, tx, y + (h - body.line_height) * 0.5, nome, 360.0 * s, glass::TEXT);
+        let micro = atlas.font(fonts.micro);
+        list.prompt(micro, ui, right + w - dica - 22.0 * s, y + (h - micro.line_height) * 0.5, "[RT]", glass::SOFT);
+    }
+    let _ = theme;
 }
 
-/// Uma ação do alto: ícone, rótulo e, quando há, um contador numa bolinha.
+/// Um botão redondo do alto, só com o ícone. No foco fica branco, como os da Home; o
+/// contador (downloads andando) vai numa bolinha no canto.
 #[allow(clippy::too_many_arguments)]
-fn action(
-    list: &mut QuadList, _theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState,
-    x: f32, y: f32, w: f32, h: f32, glyph: char, label: &str,
-    active: bool, focused: bool, badge: u32, color: Color, s: f32,
-) {
-    // Como na Home: no foco a pílula fica branca, com texto escuro, e afunda no toque.
-    let _ = color;
+fn redondo(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, x: f32, y: f32, d: f32, glyph: char,
+    active: bool, focused: bool, badge: u32, s: f32) {
     if focused {
         let press = motion::bump(ui.motion.press.linear(0.0, motion::PRESS));
         let inset = 4.0 * s * press;
-        list.glow(x + w * 0.5, y + h * 0.5, w * 0.6, h * 1.3, alpha(glass::WHITE, 0.14));
-        list.glass(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, alpha(glass::WHITE, 0.96), glass::WHITE, 1.2 * s, h * 0.5 - inset);
+        list.glow(x + d * 0.5, y + d * 0.5, d * 0.8, d * 0.8, alpha(glass::WHITE, 0.14));
+        list.glass(x + inset, y + inset, d - inset * 2.0, d - inset * 2.0, alpha(glass::WHITE, 0.96), glass::WHITE, 1.2 * s, d * 0.5 - inset);
     } else if active {
-        glass::lens(list, x, y, w, h, h * 0.5, 0.45, layout::HOME_ACCENT, s);
+        glass::lens(list, x, y, d, d, d * 0.5, 0.45, layout::HOME_ACCENT, s);
     } else {
-        glass::panel(list, x, y, w, h, h * 0.5, s);
+        glass::panel(list, x, y, d, d, d * 0.5, s);
     }
     let ink = if focused { glass::INK } else if active { glass::TEXT } else { glass::SOFT };
     let size = 26.0 * s;
-    symbol(list, atlas.font(fonts.system_icons), glyph, x + h * 0.40, y + (h - size) * 0.5, size, ink);
-    let body = atlas.font(fonts.sub);
-    let tx = x + h * 0.40 + size + 12.0 * s;
-    let room = w - (tx - x) - h * 0.3;
-    text(list, body, tx, y + (h - body.line_height) * 0.5, label, room, ink);
+    symbol(list, atlas.font(fonts.system_icons), glyph, x + (d - size) * 0.5, y + (d - size) * 0.5, size, ink);
     if badge > 0 {
-        // Logo depois do rótulo, nunca por cima dele.
-        let d = 30.0 * s;
-        let bx = (tx + body.measure(label).min(room) + 10.0 * s).min(x + w - d - 10.0 * s);
-        let by = y + (h - d) * 0.5;
-        list.glass(bx, by, d, d, alpha(color, 0.92), alpha(glass::WHITE, 0.6), 1.0 * s, d * 0.5);
+        let b = 24.0 * s;
+        let (bx, by) = (x + d - b * 0.8, y - b * 0.2);
+        list.glass(bx, by, b, b, alpha(glass::tint(2), 0.95), alpha(glass::WHITE, 0.6), 1.0 * s, b * 0.5);
         let mut buf = [0u8; 10];
         let n = digits(&mut buf, badge.min(99));
         let micro = atlas.font(fonts.micro_bold);
-        list.text(micro, bx + (d - micro.measure(n)) * 0.5, by + (d - micro.line_height) * 0.5, n, glass::INK);
+        list.text(micro, bx + (b - micro.measure(n)) * 0.5, by + (b - micro.line_height) * 0.5, n, glass::INK);
+    }
+}
+
+/// A caixa de busca do alto.
+#[allow(clippy::too_many_arguments)]
+fn busca(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, x: f32, y: f32, w: f32, h: f32, light: Color, s: f32) {
+    let body = atlas.font(fonts.sub);
+    let focused = ui.focus == Focus::Search || ui.focus == Focus::Header(H_BUSCA);
+    list.alvo_foco(x, y, w, h, focused, |ui, i| ui.focus = Focus::Header(i), H_BUSCA);
+    if focused {
+        glass::lens(list, x, y, w, h, h * 0.5, 1.0, light, s);
+    } else {
+        glass::panel(list, x, y, w, h, h * 0.5, s);
+    }
+    let glyph = 24.0 * s;
+    symbol(list, atlas.font(fonts.system_icons), icon::SEARCH, x + h * 0.38, y + (h - glyph) * 0.5, glyph,
+        if focused { glass::TEXT } else { glass::SOFT });
+    let tx = x + h * 0.38 + glyph + 14.0 * s;
+    let room = w - (tx - x) - 24.0 * s;
+    let (shown, color) = if ui.query.is_empty() { ("Buscar jogos", glass::SOFT) } else { (ui.query.as_str(), glass::TEXT) };
+    text(list, body, tx, y + (h - body.line_height) * 0.5, shown, room, color);
+    if focused {
+        let caret = (tx + body.measure(&ui.query) + 2.0 * s).min(x + w - 22.0 * s);
+        list.rect(caret, y + 16.0 * s, 2.0 * s, h - 32.0 * s, glass::TEXT, 1.0 * s);
     }
 }
 
@@ -405,10 +418,79 @@ pub fn draw_library(
         scrollbar(list, &g, view, f, light);
     }
 
-    spotlight(list, theme, atlas, fonts, library, visible, ui, f, light);
-    toolbar(list, theme, atlas, fonts, ui, f, light);
-    footer(list, atlas, fonts, ui, f, height, light,
-        "[A] Abrir   [X] Favoritar   [Y] Buscar   [LB] [RB] Abas   [MENU] Ajustes");
+    if ui.seletor_console && ui.source_filter == layout::ABA_CLASSICOS {
+        seletor_de_console(list, atlas, fonts, ui, width, height, light, s);
+        footer(list, atlas, fonts, ui, f, height, light, "[A] Escolher   [B] Fechar   [DPAD] Andar   [RT] Fechar");
+        return;
+    }
+    let legendas = if ui.source_filter == layout::ABA_CLASSICOS {
+        "[A] Abrir   [Y] Buscar   [RT] Escolher console   [LB] [RB] Abas   [MENU] Ajustes"
+    } else {
+        "[A] Abrir   [Y] Buscar   [LB] [RB] Abas   [MENU] Ajustes"
+    };
+    footer(list, atlas, fonts, ui, f, height, light, legendas);
+}
+
+/// A lista de consoles da aba Clássicos, por cima da grade: o console e quantos jogos
+/// tem, com a lente na linha em foco. Doze linhas à vista; a janela anda com o foco.
+#[allow(clippy::too_many_arguments)]
+fn seletor_de_console(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32, light: Color, s: f32) {
+    let title = atlas.font(fonts.settings_title);
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let n = ui.seletor_lista.len();
+    let linhas = 12usize.min(n.max(1));
+    let (row_h, pitch) = (54.0 * s, 58.0 * s);
+    let w = 720.0 * s;
+    let top_h = 40.0 * s + title.line_height + 8.0 * s + micro.line_height + 24.0 * s;
+    let h = top_h + pitch * linhas as f32 + 28.0 * s;
+    let (x, y) = ((width - w) * 0.5, ((height - h) * 0.5).max(110.0 * s));
+    // A grade apaga por trás, e o painel acende com a luz da casa.
+    list.rect(0.0, 0.0, width, height, alpha(glass::INK, 0.72), 0.0);
+    list.glow(x + w * 0.5, y + h * 0.5, w * 0.75, h * 0.7, alpha(light, 0.18));
+    list.glass(x, y, w, h, alpha(glass::INK, 0.96), alpha(glass::WHITE, 0.28), 1.4 * s, 30.0 * s);
+    list.text(title, x + 40.0 * s, y + 36.0 * s, "Escolher console", glass::WHITE);
+    let sub = format!("{} consoles · a aba mostra só os jogos do escolhido", n.saturating_sub(1));
+    text(list, micro, x + 40.0 * s, y + 36.0 * s + title.line_height + 6.0 * s, &sub, w - 80.0 * s, glass::SOFT);
+    let sel = ui.seletor_sel.min(n.saturating_sub(1));
+    let primeira = sel.saturating_sub(linhas / 2).min(n.saturating_sub(linhas));
+    let ly0 = y + top_h;
+    for (k, (console, quantos)) in ui.seletor_lista.iter().enumerate().skip(primeira).take(linhas) {
+        let ly = ly0 + (k - primeira) as f32 * pitch;
+        let foco = k == sel;
+        let (rx, rw) = (x + 20.0 * s, w - 40.0 * s);
+        if foco {
+            list.glow(rx + rw * 0.5, ly + row_h * 0.5, rw * 0.55, row_h, alpha(glass::WHITE, 0.12));
+            list.glass(rx, ly, rw, row_h, alpha(glass::WHITE, 0.95), glass::WHITE, 1.2 * s, row_h * 0.5);
+        }
+        list.alvo_agir(rx, ly, rw, row_h, |ui, i| {
+            if let Some(&(c, _)) = ui.seletor_lista.get(i) {
+                ui.console_classicos = c;
+                ui.seletor_console = false;
+                ui.selected = 0;
+                ui.scroll = 0.0;
+            }
+        }, k);
+        let marcado = *console == ui.console_classicos;
+        let tinta = if foco { glass::INK } else if marcado { glass::TEXT } else { glass::SOFT };
+        let nome = console.unwrap_or("Todos os consoles");
+        let glyph = 22.0 * s;
+        let icone = if marcado { icon::CHECK } else { icon::GAME };
+        symbol(list, atlas.font(fonts.system_icons), icone, rx + 24.0 * s, ly + (row_h - glyph) * 0.5, glyph,
+            if foco { glass::INK } else if marcado { light } else { glass::FAINT });
+        text(list, body, rx + 24.0 * s + glyph + 16.0 * s, ly + (row_h - body.line_height) * 0.5, nome, rw - 220.0 * s, tinta);
+        let numero = layout::thousands(*quantos as u32);
+        let nw = micro.measure(&numero);
+        list.text(micro, rx + rw - 28.0 * s - nw, ly + (row_h - micro.line_height) * 0.5, &numero, if foco { glass::INK } else { glass::FAINT });
+    }
+    // Há mais linhas do que cabem: um trilho fino diz onde a janela está.
+    if n > linhas {
+        let trilho_h = pitch * linhas as f32 - 6.0 * s;
+        let barra_h = (trilho_h * linhas as f32 / n as f32).max(24.0 * s);
+        let by = ly0 + (trilho_h - barra_h) * (primeira as f32 / (n - linhas) as f32);
+        list.rect(x + w - 12.0 * s, ly0, 3.0 * s, trilho_h, alpha(glass::WHITE, 0.10), 1.5 * s);
+        list.rect(x + w - 12.0 * s, by, 3.0 * s, barra_h, alpha(light, 0.9), 1.5 * s);
+    }
 }
 
 /// O login do Xbox pelo código, como num console: o endereço e o código, grandes, no
@@ -486,230 +568,6 @@ fn tabs(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Fram
             let bar = 36.0 * s;
             list.rect(lx + (bw - bar) * 0.5, y + h - 14.0 * s, bar, 3.0 * s, alpha(tint, 0.95), 1.5 * s);
         }
-    }
-}
-
-/// O destaque acima da grade: o jogo em foco, grande, ou o nome da aba.
-#[allow(clippy::too_many_arguments)]
-fn spotlight(
-    list: &mut QuadList, _theme: &Theme, atlas: &Atlas, fonts: &Fonts, library: &Library,
-    visible: &[u32], ui: &UiState, f: Frame, light: Color,
-) {
-    let s = f.s;
-    let title = atlas.font(fonts.settings_title);
-    let micro = atlas.font(fonts.micro);
-    let micro_bold = atlas.font(fonts.micro_bold);
-    let x = f.x + 8.0 * s;
-    // À esquerda dos filtros e da busca (que agora têm um lugar para cada filtro).
-    let max = f.w - 1120.0 * s;
-    let ty = BAR_Y * s + 2.0 * s;
-    let my = ty + title.line_height + 6.0 * s;
-    let ph = micro_bold.line_height + 8.0 * s;
-    let at = list.mark();
-
-    let game = (ui.focus == Focus::Grid)
-        .then(|| visible.get(ui.selected).map(|&g| g as usize))
-        .flatten()
-        .filter(|&g| g < library.len());
-    let mut buf_a = [0u8; 10];
-    let mut buf_b = [0u8; 10];
-    match game {
-        Some(g) => {
-            text(list, title, x, ty, library.title(g), max, glass::TEXT);
-            let source = library.source[g];
-            let mut pen = x;
-            pen += pill(list, micro_bold, pen, my - 4.0 * s, ph, source_word(source), light, s) + 16.0 * s;
-            let playing = !ui.running_target.is_empty() && ui.running_target == library.target(g);
-            let baixando = library.baixando.get(g).copied().unwrap_or(crate::library::SEM_DOWNLOAD);
-            let hours = library.hours(g);
-            let mut parts: [&str; 8] = [""; 8];
-            let mut n = 0;
-            if playing {
-                parts[n] = "Em jogo agora";
-                n += 1;
-            }
-            if baixando <= 100 {
-                parts[n] = "Baixando";
-                parts[n + 1] = digits(&mut buf_a, baixando as u32);
-                n += 2;
-            } else if source == Source::Catalogue {
-                parts[n] = "Disponível para baixar";
-                n += 1;
-            } else if hours > 0 {
-                parts[n] = digits(&mut buf_a, hours);
-                parts[n + 1] = if hours == 1 { "hora jogada" } else { "horas jogadas" };
-                n += 2;
-            } else {
-                parts[n] = "Ainda não jogado";
-                n += 1;
-            }
-            let total = library.total.get(g).copied().unwrap_or(0) as u32;
-            if total > 0 {
-                parts[n] = digits(&mut buf_b, library.unlocked.get(g).copied().unwrap_or(0) as u32);
-                parts[n + 1] = "de";
-                n += 2;
-            }
-            if library.favorite[g] {
-                parts[n] = "Favorito";
-            }
-            meta_line(list, micro, pen, my, x + max - pen, &parts, total, glass::SOFT);
-        }
-        None => {
-            let (label, _) = SOURCES[ui.source_filter];
-            text(list, title, x, ty, label, max, glass::TEXT);
-            let mut pen = x;
-            let kicker = match ui.source_filter {
-                0 => "SUA COLEÇÃO",
-                3 => "FONTES DO HYDRA",
-                4 => "EMULADORES",
-                _ => "CONTA",
-            };
-            pen += pill(list, micro_bold, pen, my - 4.0 * s, ph, kicker, light, s) + 16.0 * s;
-            let count = layout::thousands(visible.len() as u32);
-            let mode = if ui.mode == Mode::All { "" } else { ui.mode.label() };
-            let status = if ui.source_filter == 3 { ui.catalogue_status.as_str() } else { "" };
-            let noun = if visible.len() == 1 { "jogo" } else { "jogos" };
-            let w = micro.measure(&count) + 6.0 * s;
-            list.text(micro, pen, my, &count, glass::SOFT);
-            run(list, micro, pen + w, my, x + max - pen - w, &[noun, mode, status], glass::SOFT);
-        }
-    }
-    // O nome novo chega deslizando, junto com o anel; na troca de aba, vem do lado dela.
-    let m = &ui.motion;
-    if m.grid_in.running() && m.grid_dir != 0.0 {
-        let p = m.grid_in.spring(0.0, motion::TAB_SLIDE - 0.10);
-        list.shift_fade(at, (1.0 - p) * m.grid_dir * 120.0 * s, 0.0, p);
-    } else {
-        let p = m.card_focus.spring(0.0, motion::CARD_FOCUS);
-        if p < 1.0 {
-            list.shift_fade(at, 0.0, (1.0 - p) * 12.0 * s, mix(0.2, 1.0, p));
-        }
-    }
-}
-
-/// A linha de informação do jogo em foco. Números e palavras vêm em pares.
-#[allow(clippy::too_many_arguments)]
-fn meta_line(list: &mut QuadList, font: &Font, x: f32, y: f32, max: f32, parts: &[&str; 8], total: u32, color: Color) {
-    let mut pen = x;
-    let end = x + max;
-    let mut i = 0;
-    let mut first = true;
-    let mut buf = [0u8; 10];
-    let total_text = digits(&mut buf, total);
-    while i < parts.len() {
-        let a = parts[i];
-        if a.is_empty() {
-            i += 1;
-            continue;
-        }
-        if !first {
-            if pen + font.measure("  ·  ") > end {
-                return;
-            }
-            pen += list.text(font, pen, y, "  ·  ", alpha(color, 0.6));
-        }
-        first = false;
-        let numeric = a.bytes().all(|b| b.is_ascii_digit());
-        if numeric && i + 1 < parts.len() {
-            let b = parts[i + 1];
-            pen += list.text(font, pen, y, a, glass::TEXT);
-            if b == "de" {
-                pen += list.text(font, pen, y, " de ", color);
-                pen += list.text(font, pen, y, total_text, glass::TEXT);
-                pen += list.text(font, pen, y, " conquistas", color);
-            } else if b.is_empty() {
-                pen += list.text(font, pen, y, "%", glass::TEXT);
-            } else {
-                pen += list.text(font, pen, y, " ", color);
-                let room = end - pen;
-                if room <= 0.0 {
-                    return;
-                }
-                let w = font.measure(b).min(room);
-                text(list, font, pen, y, b, room, color);
-                pen += w;
-            }
-            i += 2;
-        } else {
-            let room = end - pen;
-            if room <= 0.0 {
-                return;
-            }
-            let w = font.measure(a).min(room);
-            text(list, font, pen, y, a, room, color);
-            pen += w;
-            i += 1;
-        }
-    }
-}
-
-/// Filtros e busca, à direita do destaque.
-#[allow(clippy::too_many_arguments)]
-fn toolbar(list: &mut QuadList, _theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Frame, light: Color) {
-    let s = f.s;
-    let m = &ui.motion;
-    let h = 64.0 * s;
-    let y = BAR_Y * s + 8.0 * s;
-    let search_w = 340.0 * s;
-    let body = atlas.font(fonts.sub);
-    // Um lugar para CADA filtro: eram três vagas para quatro, e o quarto ("Recentes")
-    // caía dentro da busca.
-    let modes = Mode::ALL.len();
-    let seg_w = Mode::ALL.iter().map(|m| body.measure(m.label())).fold(0.0f32, f32::max) + 44.0 * s;
-    let seg_total = seg_w * modes as f32 + 12.0 * s;
-    let search_x = f.x + f.w - search_w;
-    let seg_x = search_x - 18.0 * s - seg_total;
-
-    // Os filtros num trilho só, com a lente branca que desliza entre eles.
-    let mode_index = Mode::ALL.iter().position(|mode| *mode == ui.mode).unwrap_or(0);
-    let (target, on) = match ui.focus {
-        Focus::Header(i) | Focus::Modes(i) if i < modes => (i, 1.0),
-        _ => (mode_index, 0.0),
-    };
-    let at = m.mode_lens.get(target as f32);
-    let lens_on = m.mode_on.get(on);
-    glass::panel(list, seg_x, y, seg_total, h, h * 0.5, s);
-    let press = if on > 0.5 { motion::bump(m.press.linear(0.0, motion::PRESS)) } else { 0.0 };
-    let inset = 4.0 * s * press;
-    let (lx, ly, lw, lh) = (seg_x + 6.0 * s + at * seg_w + inset, y + 6.0 * s + inset, seg_w - inset * 2.0, h - 12.0 * s - inset * 2.0);
-    let (sx, sy) = motion::stretch(target as f32 - at);
-    let (lx, ly, lw, lh) = (lx - lw * (sx - 1.0) * 0.5, ly - lh * (sy - 1.0) * 0.5, lw * sx, lh * sy);
-    list.glow(lx + lw * 0.5, ly + lh * 0.5, lw * 0.6, lh * 1.3, alpha(glass::WHITE, 0.14 * lens_on));
-    list.glass(lx, ly, lw, lh, alpha(glass::WHITE, mix(0.12, 0.96, lens_on)), alpha(glass::WHITE, mix(0.30, 1.0, lens_on)), 1.2 * s, lh * 0.5);
-    for (i, mode) in Mode::ALL.iter().enumerate() {
-        let e = (1.0 - (i as f32 - at).abs()).clamp(0.0, 1.0);
-        let lit = if i == mode_index { 1.0 } else { e };
-        list.alvo_foco(seg_x + 6.0 * s + i as f32 * seg_w, y, seg_w, h,
-            matches!(ui.focus, Focus::Header(k) | Focus::Modes(k) if k == i), |ui, i| ui.focus = Focus::Header(i), i);
-        let label = mode.label();
-        let lw = body.measure(label);
-        let ink = mix_color(mix_color(glass::SOFT, glass::TEXT, lit), glass::INK, e * lens_on);
-        list.text(body, seg_x + 6.0 * s + i as f32 * seg_w + (seg_w - lw) * 0.5,
-            y + (h - body.line_height) * 0.5, label, ink);
-    }
-
-    // A busca.
-    let focused = ui.focus == Focus::Search || ui.focus == Focus::Header(H_BUSCA);
-    list.alvo_foco(search_x, y, search_w, h, focused, |ui, i| ui.focus = Focus::Header(i), H_BUSCA);
-    if focused {
-        glass::lens(list, search_x, y, search_w, h, h * 0.5, 1.0, light, s);
-    } else {
-        glass::panel(list, search_x, y, search_w, h, h * 0.5, s);
-    }
-    let glyph = 26.0 * s;
-    symbol(list, atlas.font(fonts.system_icons), icon::SEARCH, search_x + h * 0.40, y + (h - glyph) * 0.5, glyph,
-        if focused { glass::TEXT } else { glass::SOFT });
-    let tx = search_x + h * 0.40 + glyph + 14.0 * s;
-    let room = search_w - (tx - search_x) - 24.0 * s;
-    let (shown, color) = if ui.query.is_empty() {
-        ("Buscar jogos", glass::FAINT)
-    } else {
-        (ui.query.as_str(), glass::TEXT)
-    };
-    text(list, body, tx, y + (h - body.line_height) * 0.5, shown, room, color);
-    if focused {
-        let caret = (tx + body.measure(&ui.query) + 2.0 * s).min(search_x + search_w - 22.0 * s);
-        list.rect(caret, y + 16.0 * s, 2.0 * s, h - 32.0 * s, glass::TEXT, 1.0 * s);
     }
 }
 
@@ -1341,14 +1199,14 @@ mod tests {
         assert_eq!(digits(&mut buf, 4_294_967_295), "4294967295");
     }
 
-    /// A mesma composição em qualquer tela 16:9: oito colunas e duas linhas
-    /// inteiras de capas entre o destaque e a barra de legendas.
+    /// A mesma composição em qualquer tela 16:9: dez colunas e TRÊS fileiras
+    /// inteiras de capas entre as abas e a barra de legendas.
     #[test]
     fn grade_de_console_em_toda_resolucao() {
         for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0), (3840.0, 2160.0)] {
             let g = grid(w, h, 100);
-            assert_eq!(g.columns, 8, "{w}x{h}");
-            assert!(g.height >= g.cell_h * 2.0 - 1.0, "{w}x{h}: duas linhas cabem");
+            assert_eq!(g.columns, 10, "{w}x{h}");
+            assert!(g.height >= g.cell_h * 3.0 - 1.0, "{w}x{h}: tres fileiras cabem");
             let f = frame(w, h);
             assert!(g.x >= f.x && g.x + g.width <= f.x + f.w, "{w}x{h}: dentro da moldura");
             assert!(g.y + g.height <= h - (FOOT_GAP + FOOT_H) * f.s, "{w}x{h}: acima do rodapé");
@@ -1356,7 +1214,7 @@ mod tests {
         // Ultrawide: a moldura centraliza, as capas não esticam.
         let g = grid(3440.0, 1440.0, 10);
         let f = frame(3440.0, 1440.0);
-        assert!(f.x > 0.0 && g.columns == 8);
+        assert!(f.x > 0.0 && g.columns == 10);
     }
 
     #[test]

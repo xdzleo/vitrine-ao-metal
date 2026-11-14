@@ -106,6 +106,54 @@ pub struct Library {
     /// entrada num laco que hoje e linear. `u8` porque a barra do cartao tem
     /// poucos pixels de largura — nenhuma casa decimal apareceria.
     pub baixando: Vec<u8>,
+    /// O console do jogo ("PlayStation 2", "Nintendo Switch"), vazio nos de PC. É o que
+    /// manda o jogo do catálogo para a aba Clássicos e o que o filtro de console dela lê.
+    pub plataforma: Vec<&'static str>,
+}
+
+/// O nome do console a partir do código que a fonte do catálogo usa ("ns", "ps2",
+/// "x360", "Sega Mega Drive/Genesis"…). Vazio para PC. Os nomes são os mesmos dos
+/// emuladores (`emulators::System::label`), para o jogo baixado e o instalado caírem no
+/// mesmo filtro.
+pub fn console_do_codigo(codigo: &str) -> &'static str {
+    let c = codigo.trim().to_ascii_lowercase();
+    match c.as_str() {
+        "" | "pc" | "windows" => "",
+        "ns" | "switch" => "Nintendo Switch",
+        "ns2" => "Nintendo Switch 2",
+        "ps1" | "psx" => "PlayStation",
+        "ps2" => "PlayStation 2",
+        "ps3" => "PlayStation 3",
+        "ps4" => "PlayStation 4",
+        "ps5" => "PlayStation 5",
+        "psp" | "psx_psp" => "PSP",
+        "psv" | "vita" => "PS Vita",
+        "x360" | "xbox 360" => "Xbox 360",
+        "xbox" => "Xbox",
+        "wii" => "Wii",
+        "wiiu" => "Wii U",
+        "gc" | "gamecube" => "GameCube",
+        "nds" => "Nintendo DS",
+        "3ds" => "Nintendo 3DS",
+        "dc" | "dreamcast" => "Dreamcast",
+        "n64" => "Nintendo 64",
+        "snes" => "Super Nintendo",
+        "nes" => "NES",
+        "gba" => "Game Boy Advance",
+        "gb/gbc" | "gb" | "gbc" => "Game Boy",
+        "3do" | "3do m2" => "3DO",
+        "mame" | "arcade" | "hyperspin" => "Arcade",
+        "sega mega drive/genesis" | "genesis" | "megadrive" => "Mega Drive",
+        "sega saturn" | "saturn" => "Sega Saturn",
+        "sega cd/mega cd" | "sega cd" => "Sega CD",
+        "sega game gear" => "Game Gear",
+        "sega master system" => "Master System",
+        "sega sg-1000" => "SG-1000",
+        "atari 2600" => "Atari 2600",
+        "atari jaguar" => "Atari Jaguar",
+        "turbografx" | "nec pce" | "nec pc engine cd-turbografx-cd" => "PC Engine",
+        _ => "Outros consoles",
+    }
 }
 
 /// Nao ha download deste titulo. Escolhido fora da faixa 0..=100 de propósito:
@@ -126,6 +174,7 @@ impl Library {
         out.unlocked[n] = self.unlocked[i]; out.total[n] = self.total[i];
         out.cover[n] = self.cover[i]; out.baixando[n] = self.baixando[i];
         out.set_cover_key(n, self.cover_key(i)); out.set_target(n, self.target(i));
+        out.plataforma[n] = self.plataforma[i];
     }
     pub fn len(&self) -> usize {
         self.title_span.len()
@@ -152,6 +201,7 @@ impl Library {
         self.target_keys.clear();
         self.target_span.clear();
         self.baixando.clear();
+        self.plataforma.clear();
     }
 
     pub fn push(&mut self, title: &str, source: Source, minutes: u32, title_id: u64) -> usize {
@@ -172,6 +222,7 @@ impl Library {
         self.cover_span.push((0, 0));
         self.target_span.push((0, 0));
         self.baixando.push(SEM_DOWNLOAD);
+        self.plataforma.push("");
 
         self.title_span.len() - 1
     }
@@ -214,6 +265,7 @@ impl Library {
         query: &str,
         mode: Mode,
         source: Option<Source>,
+        console: Option<&str>,
     ) -> Vec<u32> {
         let needle = query.trim().to_ascii_lowercase();
         let mut visible: Vec<_> = order
@@ -229,9 +281,18 @@ impl Library {
                 };
                 let by_text = needle.is_empty()
                     || self.title(i).to_ascii_lowercase().contains(&needle);
-                // A biblioteca reúne instalações; o catálogo só entra na sua aba.
-                let by_source = source.map_or(self.source[i] != Source::Catalogue, |wanted| self.source[i] == wanted);
-                by_mode && by_text && by_source
+                /* A biblioteca reúne instalações; o catálogo só entra na sua aba. O JOGO DE
+                 * CONSOLE DAS FONTES vai para os Clássicos, junto dos de emulador: o Catálogo
+                 * fica com os de PC. */
+                let console_do_jogo = self.plataforma[i];
+                let by_source = match source {
+                    None => self.source[i] != Source::Catalogue,
+                    Some(Source::Classics) => self.source[i] == Source::Classics || (self.source[i] == Source::Catalogue && !console_do_jogo.is_empty()),
+                    Some(Source::Catalogue) => self.source[i] == Source::Catalogue && console_do_jogo.is_empty(),
+                    Some(wanted) => self.source[i] == wanted,
+                };
+                let by_console = console.is_none_or(|c| console_do_jogo == c);
+                by_mode && by_text && by_source && by_console
             })
             .collect();
         if mode==Mode::Recent{visible.sort_by_key(|&i|std::cmp::Reverse(self.last_played[i as usize]));}
@@ -393,5 +454,34 @@ impl Library {
     pub fn target(&self, index: usize) -> &str {
         let (start, end) = self.target_span[index];
         &self.target_keys[start as usize..end as usize]
+    }
+}
+
+#[cfg(test)]
+mod consoles {
+    use super::*;
+
+    /// O jogo de console das fontes sai do Catálogo e entra nos Clássicos, e o filtro
+    /// de console junta o baixado e o instalado pelo mesmo nome.
+    #[test]
+    fn console_vai_para_os_classicos_e_o_filtro_separa() {
+        let mut lib = Library::default();
+        let pc = lib.push("Hades", Source::Catalogue, 0, 0);
+        let ps2 = lib.push("Okami", Source::Catalogue, 0, 0);
+        lib.plataforma[ps2] = console_do_codigo("ps2");
+        let ns = lib.push("Zelda", Source::Catalogue, 0, 0);
+        lib.plataforma[ns] = console_do_codigo("ns");
+        let rom = lib.push("Shadow of the Colossus", Source::Classics, 0, 0);
+        lib.set_target(rom, "x");
+        lib.plataforma[rom] = "PlayStation 2";
+        let ordem = lib.sorted_by_title();
+        let ids = |v: Vec<u32>| { let mut v: Vec<usize> = v.into_iter().map(|i| i as usize).collect(); v.sort(); v };
+        assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Catalogue), None)), vec![pc]);
+        assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Classics), None)), vec![ps2, ns, rom]);
+        assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Classics), Some("PlayStation 2"))), vec![ps2, rom]);
+        assert_eq!(console_do_codigo("PC"), "");
+        assert_eq!(console_do_codigo("psx_psp"), "PSP");
+        assert_eq!(console_do_codigo("Sega Mega Drive/Genesis"), "Mega Drive");
+        assert_eq!(console_do_codigo("Tiger Gizmondo"), "Outros consoles");
     }
 }

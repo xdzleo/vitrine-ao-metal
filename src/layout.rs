@@ -718,6 +718,36 @@ pub const H_DOWNLOADS: usize = 5;
 pub const H_SETTINGS: usize = 6;
 pub const H_CONTA: usize = 7;
 
+/// O índice da aba Clássicos em `SOURCES`.
+pub const ABA_CLASSICOS: usize = 4;
+
+/// O filtro de console da aba aberta: só a aba Clássicos tem um.
+pub fn console_da_aba(ui: &UiState) -> Option<&'static str> {
+    (ui.source_filter == ABA_CLASSICOS).then_some(ui.console_classicos).flatten()
+}
+
+/// Os consoles que a aba Clássicos tem, com quantos jogos cada um, do que tem mais jogos
+/// para o que tem menos.
+pub fn consoles_dos_classicos(lib: &crate::library::Library) -> Vec<(&'static str, usize)> {
+    let mut conta: std::collections::HashMap<&'static str, usize> = Default::default();
+    for i in 0..lib.len() {
+        let p = lib.plataforma[i];
+        let entra = !p.is_empty() && matches!(lib.source[i], Source::Classics | Source::Catalogue);
+        if entra { *conta.entry(p).or_default() += 1; }
+    }
+    let mut v: Vec<(&'static str, usize)> = conta.into_iter().collect();
+    // "Outros consoles" sempre por último.
+    v.sort_by(|a, b| (a.0 == "Outros consoles").cmp(&(b.0 == "Outros consoles")).then(b.1.cmp(&a.1)).then(a.0.cmp(b.0)));
+    v
+}
+
+/// O filtro de cada aba. Os filtros (Instalados, Favoritos, Recentes) saíram da tela: a
+/// Biblioteca é o que está INSTALADO (o que abre agora), e as outras abas mostram tudo
+/// da fonte delas, inclusive o que a conta tem e não baixou.
+pub fn modo_da_aba(aba: usize) -> crate::library::Mode {
+    if aba == 0 { crate::library::Mode::Installed } else { crate::library::Mode::All }
+}
+
 /// O que cada posição do cabeçalho faz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderAction {
@@ -1225,6 +1255,15 @@ pub struct UiState {
     /// O aviso do Windows que está por cima da tela agora (o título dele); vazio sem aviso.
     /// Com ele, a tela mostra a legenda do LB+RB que o fecha (ver `aviso.rs`).
     pub aviso_janela: String,
+    /// O console escolhido na aba Clássicos (LT/RT); `None` mostra todos.
+    pub console_classicos: Option<&'static str>,
+    /// A lista de consoles aberta por cima da aba Clássicos (RT, LT ou clique na pílula).
+    pub seletor_console: bool,
+    /// O clique na pílula pede a lista: quem a monta é o laço, que tem a biblioteca.
+    pub seletor_pedido: bool,
+    /// As linhas da lista: o console (`None` é "Todos") e quantos jogos tem.
+    pub seletor_lista: Vec<(Option<&'static str>, usize)>,
+    pub seletor_sel: usize,
     /// O jogo aberto tem ReShade na pasta: o menu rápido oferece o overlay dele.
     pub overlay_jogo: bool,
     /// O tamanho da pasta do jogo da ficha ("59,3 GB"); vazio enquanto soma.
@@ -1388,6 +1427,11 @@ impl Default for UiState {
             detail_ajustavel: false,
             detail_api: String::new(),
             aviso_janela: String::new(),
+            console_classicos: None,
+            seletor_console: false,
+            seletor_pedido: false,
+            seletor_lista: Vec::new(),
+            seletor_sel: 0,
             overlay_jogo: false,
             detail_tamanho: String::new(),
             renodx: Default::default(),
