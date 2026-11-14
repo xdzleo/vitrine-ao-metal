@@ -4519,7 +4519,13 @@ unsafe fn run() -> windows::core::Result<()> {
         while let Some(aviso) = ponte_steam.aviso() { ui.status = aviso; dirty = true; }
         if let Some(watch) = achievement_watch.as_ref() {
             while let Some(earned) = watch.poll() {
-                if earned.xbox_title.is_some() { service.send(xbox::Command::Bridge(earned.clone())); }
+                if earned.xbox_title.is_some() {
+                    // A conta de quem está jogando: a do jogo, ou a conectada (o jogo pode
+                    // ter aberto antes de a conta entrar, e a conquista era largada em silêncio).
+                    let mut e = earned.clone();
+                    if e.xbox_account.is_empty() { e.xbox_account = ui.xbox_xuid.clone(); }
+                    service.send(xbox::Command::Bridge(e));
+                }
                 else if !ui.xbox_xuid.is_empty() {
                     // Jogo da Steam sem par no histórico: o título do Xbox sai pelo nome.
                     if let Some(game) = active_game.as_ref() {

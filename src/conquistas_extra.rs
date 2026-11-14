@@ -164,11 +164,22 @@ fn hex_le_u32(text: &str) -> Option<u32> {
 
 /// Os nomes (api_name) das conquistas obtidas no arquivo.
 fn unlocked(path: &Path, format: Format) -> HashSet<String> {
-    let Ok(bytes) = std::fs::read(path) else { return HashSet::new() };
+    ler_obtidas(path, format).unwrap_or_default()
+}
+
+/// As conquistas obtidas que o arquivo lista, ou `None` quando ele NÃO PÔDE SER LIDO
+/// (trancado pelo jogo que está gravando, grande demais). "Não li" e "li e está vazio"
+/// são coisas diferentes para quem vigia: ver `Base::novas`.
+fn ler_obtidas(path: &Path, format: Format) -> Option<HashSet<String>> {
+    let bytes = std::fs::read(path).ok()?;
     if bytes.len() > 8 * 1024 * 1024 {
-        return HashSet::new();
+        return None;
     }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Some(obtidas_do_texto(&String::from_utf8_lossy(&bytes), format))
+}
+
+fn obtidas_do_texto(text: &str, format: Format) -> HashSet<String> {
+    let text = text.to_string();
     let truthy = |v: Option<&String>| v.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let mut out = HashSet::new();
     match format {
@@ -471,6 +482,46 @@ pub fn prepare_goldberg(exe: &Path) -> Option<PathBuf> {
 /* O observador dos repacks                                           */
 /* ------------------------------------------------------------------ */
 
+/// O que se sabe de um arquivo de conquistas enquanto o jogo roda.
+#[derive(Default)]
+struct Base {
+    stamp: Option<SystemTime>,
+    /// Tudo o que já foi visto como obtido. SÓ CRESCE: ver `novas`.
+    obtidas: HashSet<String>,
+    /// A linha de base foi lida de verdade. Um arquivo que existia e não pôde ser lido
+    /// na abertura ainda não tem linha de base.
+    lida: bool,
+}
+
+impl Base {
+    /// As conquistas que apareceram agora. `lido`: o que o arquivo lista, ou `None` se
+    /// não deu para ler.
+    ///
+    /// TRÊS JEITOS DE UMA CONQUISTA VELHA VIRAR "NOVA", e os três acabavam em aviso na
+    /// tela e em DESBLOQUEIO NO XBOX, que não tem desfazer:
+    /// - o arquivo estava trancado quando o jogo abriu: a linha de base ficava vazia, e
+    ///   na primeira conquista de verdade TODAS as antigas saíam como novas;
+    /// - o arquivo lido no meio da gravação (o emulador trunca e escreve): a leitura
+    ///   curta apagava a memória, e a seguinte devolvia as que "faltavam";
+    /// - o arquivo regravado sem uma conquista e depois com ela de volta.
+    /// Por isso: sem leitura não se muda nada (a data fica a antiga, e a próxima volta
+    /// tenta de novo); a primeira leitura boa de um arquivo que já existia é a linha
+    /// de base; e o que já foi visto obtido nunca mais é novidade.
+    fn novas(&mut self, stamp: Option<SystemTime>, lido: Option<HashSet<String>>) -> Vec<String> {
+        let Some(agora) = lido else { return Vec::new() };
+        self.stamp = stamp;
+        if !self.lida {
+            self.lida = true;
+            self.obtidas = agora;
+            return Vec::new();
+        }
+        let mut novas: Vec<String> = agora.difference(&self.obtidas).cloned().collect();
+        novas.sort();
+        self.obtidas.extend(agora);
+        novas
+    }
+}
+
 pub struct RepackWatch {
     rx: mpsc::Receiver<Earned>,
     stop: Arc<AtomicBool>,
@@ -483,10 +534,12 @@ impl RepackWatch {
         let quit = stop.clone();
         let _ = std::thread::Builder::new().name("vitrine-conquistas-repack".into()).spawn(move || {
             // A linha de base: o que já estava obtido quando o jogo abriu.
-            let mut known: HashMap<PathBuf, (Option<SystemTime>, HashSet<String>)> = HashMap::new();
+            let mut known: HashMap<PathBuf, Base> = HashMap::new();
             for (path, _, format) in achievement_files() {
                 let stamp = path.metadata().and_then(|m| m.modified()).ok();
-                known.insert(path.clone(), (stamp, unlocked(&path, format)));
+                let lido = ler_obtidas(&path, format);
+                // Sem leitura, a data fica vazia: a próxima volta tenta de novo.
+                known.insert(path.clone(), Base { stamp: lido.as_ref().and(stamp), lida: lido.is_some(), obtidas: lido.unwrap_or_default() });
             }
             let mut schemas: HashMap<u32, HashMap<String, Info>> = HashMap::new();
             while !quit.load(Ordering::Relaxed) {
@@ -494,13 +547,11 @@ impl RepackWatch {
                 for (path, appid, format) in achievement_files() {
                     let stamp = path.metadata().and_then(|m| m.modified()).ok();
                     // Arquivo que surgiu depois da abertura: tudo nele é novo.
-                    let entry = known.entry(path.clone()).or_insert((None, HashSet::new()));
-                    if entry.0 == stamp && stamp.is_some() {
+                    let entry = known.entry(path.clone()).or_insert(Base { lida: true, ..Default::default() });
+                    if entry.stamp == stamp && stamp.is_some() {
                         continue;
                     }
-                    let now = unlocked(&path, format);
-                    let fresh: Vec<String> = now.difference(&entry.1).cloned().collect();
-                    *entry = (stamp, now);
+                    let fresh = entry.novas(stamp, ler_obtidas(&path, format));
                     for api in fresh {
                         if !schemas.get(&appid).is_some_and(|m| m.contains_key(&api)) {
                             schemas.insert(appid, steam_schema(appid));
@@ -803,6 +854,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn conquista_antiga_nunca_vira_nova() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let t = |n: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(n));
+        // O arquivo existia e estava trancado na abertura: sem linha de base.
+        let mut b = Base::default();
+        assert!(b.novas(t(1), None).is_empty(), "sem leitura, nada muda");
+        assert_eq!(b.stamp, None, "a data fica a antiga: a proxima volta tenta de novo");
+        // A primeira leitura boa é a linha de base, e não vinte conquistas novas.
+        assert!(b.novas(t(2), Some(set(&["A", "B", "C"]))).is_empty());
+        assert_eq!(b.novas(t(3), Some(set(&["A", "B", "C", "D"]))), vec!["D"]);
+        // Lido no meio da gravação (curto), e depois inteiro: nada volta como novo.
+        assert!(b.novas(t(4), Some(set(&["A"]))).is_empty());
+        assert!(b.novas(t(5), Some(set(&["A", "B", "C", "D"]))).is_empty());
+        assert!(b.novas(t(6), None).is_empty());
+        assert_eq!(b.novas(t(7), Some(set(&["A", "B", "C", "D", "E"]))), vec!["E"]);
+        // Arquivo que surgiu depois de o jogo abrir: o que há nele é novo.
+        let mut novo = Base { lida: true, ..Default::default() };
+        assert_eq!(novo.novas(t(1), Some(set(&["A"]))), vec!["A"]);
     }
 
     #[test]

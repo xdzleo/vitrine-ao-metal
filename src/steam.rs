@@ -392,7 +392,123 @@ pub fn candidatos(titulo: &str) -> Vec<String> {
             }
         }
     }
+    /* AS FORMAS DE RESERVA, DEPOIS DE TODAS AS FIÉIS: só valem quando nada acima casou,
+     * então um nome que já achava a capa certa continua achando a mesma. Vêm das fontes
+     * de console, que escrevem o nome do seu jeito ("[PS VR] Arca's Path VR", "5749 -
+     * Solatorobo", "Raiden Project, The", "Mafia III 3 Definitive Edition"). */
+    if titulo.chars().count() <= 400 {
+        let mut reserva: Vec<String> = Vec::new();
+        if let Some(sem) = sem_prefixo(titulo) {
+            for forma in candidatos(&sem) {
+                reserva.push(forma);
+            }
+        }
+        for nome in saida.clone() {
+            reserva.extend(formas_de_reserva(&nome));
+        }
+        for forma in reserva {
+            let forma = forma.trim().to_string();
+            if forma.chars().filter(|c| c.is_alphanumeric()).count() >= 2 && !saida.contains(&forma) {
+                saida.push(forma);
+            }
+        }
+    }
     saida
+}
+
+/// O título sem o que as fontes põem na frente do nome: etiquetas entre colchetes
+/// ("[PS VR]", "[Kinect]", "[XBOX360E]", "[3 in 1]"), "Download ", e o número de
+/// catálogo das listas de DS ("5749 - Solatorobo", "4738 Super Robot Wars").
+pub fn sem_prefixo(titulo: &str) -> Option<String> {
+    let mut resto = titulo.trim();
+    let mut mudou = false;
+    loop {
+        if let Some(depois) = resto.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(_, d)| d.trim_start()) {
+            if depois.is_empty() { break; }
+            resto = depois;
+            mudou = true;
+            continue;
+        }
+        if resto.len() > 9 && resto.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("download ")) {
+            resto = resto[9..].trim_start();
+            mudou = true;
+            continue;
+        }
+        // Quatro dígitos e depois o nome (com ou sem o traço): o número da lista, não um ano
+        // seguido de subtítulo, porque o nome que sobra começa com letra.
+        let b = resto.as_bytes();
+        if b.len() > 6 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b' ' {
+            let depois = resto[5..].trim_start().trim_start_matches(['-', '\u{2013}']).trim_start();
+            if depois.chars().next().is_some_and(char::is_alphabetic) {
+                resto = depois;
+                mudou = true;
+                continue;
+            }
+        }
+        break;
+    }
+    (mudou && !resto.is_empty()).then(|| resto.to_string())
+}
+
+/// Romano e arábico do mesmo número.
+fn mesmo_numero(a: &str, b: &str) -> bool {
+    const PARES: [(&str, &str); 9] = [("ii", "2"), ("iii", "3"), ("iv", "4"), ("v", "5"), ("vi", "6"), ("vii", "7"), ("viii", "8"), ("ix", "9"), ("x", "10")];
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    PARES.iter().any(|(r, n)| (a == *r && b == *n) || (a == *n && b == *r))
+}
+
+/// Formas de reserva de um nome já limpo.
+fn formas_de_reserva(nome: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let nome = nome.trim();
+    // "Raiden Project, The" -> "The Raiden Project".
+    for artigo in ["The", "A", "An"] {
+        let sufixo = format!(", {artigo}");
+        let corte = nome.len().saturating_sub(sufixo.len());
+        if corte > 0 && nome.get(corte..).is_some_and(|f| f.eq_ignore_ascii_case(&sufixo)) {
+            v.push(format!("{artigo} {}", &nome[..corte]));
+        }
+    }
+    // "Vallery Irons Protection aka V.I.P" -> o primeiro nome.
+    let minusculo = nome.to_ascii_lowercase();
+    if let Some(at) = minusculo.find(" aka ").or_else(|| minusculo.find(" a.k.a. ")) {
+        v.push(nome[..at].to_string());
+    }
+    /* "Spy Hunter/SpyHunter: Nowhere to Run" -> o nome antes da barra, SÓ QUANDO O DEPOIS
+     * É O MESMO NOME escrito de outro jeito: em "Rugby League/Union Team Manager 3" a
+     * barra está no meio do nome, e "Rugby League" é outro jogo. */
+    if let Some((antes, depois)) = nome.split_once('/') {
+        let (a, d) = (chave(antes), chave(depois));
+        if a.chars().count() >= 3 && d.starts_with(&a) {
+            v.push(antes.trim().to_string());
+        }
+    }
+    // Numeral repetido: "Mafia III 3 Definitive Edition", "Industry Giant 2 II".
+    let palavras: Vec<&str> = nome.split_whitespace().collect();
+    if let Some(i) = (1..palavras.len()).find(|&i| mesmo_numero(palavras[i - 1], palavras[i])) {
+        let mut sem: Vec<&str> = palavras.clone();
+        sem.remove(i);
+        let sem = sem.join(" ");
+        v.extend(sem_pacote(&sem));
+        v.push(sem);
+    }
+    // Versão grudada com ponto: "Civilization V.v1.0.3.144", "MetaPhysical B.10.2.4".
+    let b = nome.as_bytes();
+    if let Some(at) = (1..b.len().saturating_sub(2)).find(|&i| b[i] == b'.' && matches!(b[i + 1], b'v' | b'V' | b'b' | b'B') && b[i + 2].is_ascii_digit()) {
+        v.push(nome[..at].to_string());
+    }
+    // O que as fontes de console penduram no fim e o nome da loja não tem.
+    // Sem "Trilogy", "Series" ou "Collection": "Alien Trilogy" sem a palavra é o "Alien",
+    // que é outro jogo. Pacote é pacote; capa de um jogo só não serve.
+    const CAUDA: [&str; 9] = ["complete", "season", "greatest", "hits", "remaster", "undub", "hd", "essentials", "1"];
+    let mut fim = palavras.len();
+    while fim > 1 && CAUDA.iter().any(|c| palavras[fim - 1].trim_end_matches([':', ',']).eq_ignore_ascii_case(c)) {
+        fim -= 1;
+    }
+    if fim < palavras.len() {
+        v.push(palavras[..fim].join(" ").trim_end_matches([':', ',', '-']).trim().to_string());
+    }
+    v
 }
 
 /// O nome da loja é este título? Exige nome igual, em alguma das formas dos dois
@@ -735,6 +851,46 @@ mod tests {
             let index = Index::parse(json.as_bytes()).unwrap();
             assert_eq!(index.find(casos[i].1), Some(i as u32 + 1), "{:?} -> {:?}", casos[i].1, na_steam);
         }
+    }
+
+    /// Os nomes das fontes de console que ficavam sem capa (catálogo real, 14/11/2026).
+    #[test]
+    fn nomes_de_console_que_ficavam_sem_capa() {
+        let casos = [
+            ("Arca's Path VR", "[PS VR] Arca's Path VR [EUR] [MULTI] [1.00]"),
+            ("Rise of Nightmares", "[Kinect] Rise of Nightmares [GOD] [Region Free / ENG]"),
+            ("Solatorobo: Red the Hunter", "5749 - Solatorobo: Red the Hunter [ENG]"),
+            ("Super Robot Wars OG Saga: Endless Frontier Exceed", "4738 Super Robot Wars OG Saga: Endless Frontier Exceed [ENG NDS]"),
+            ("The Raiden Project", "Raiden Project, The [SCUS-94402] [ENG]"),
+            ("Mafia III", "Mafia III 3 Definitive Edition [EUR] [EUR/RUS] [1.12]"),
+            ("Assassin's Creed IV Black Flag", "Assassin's Creed IV 4 Black Flag [EUR/RUS] (v1.04)"),
+            ("Silent Hill 2", "Silent Hill 2 Greatest Hits [NTSC] [ENG/RUS] [1.0] [4:3]"),
+            ("Vallery Irons Protection", "Vallery Irons Protection aka V.I.P. (VIP) [SLUS-01228]"),
+            ("Spy Hunter", "Spy Hunter/SpyHunter: Nowhere to Run [RUS/ENG|PAL]"),
+            ("Knight Squad", "Knight Squad 1 / 2 [NSZ][ENG,RUS]"),
+            ("Sid Meier's Civilization V", "Sid Meier's Civilization V.v1.0.3.144"),
+            ("Tell Me Why", "Tell Me Why: Complete Season (All Chapters 1, 2 & 3) (MULTi8) - [DODI Repack]"),
+            ("The Wolf Among Us", "The Wolf Among Us Complete Season - [DODI Repack]"),
+            ("Bunny The Horror Game", "Download Bunny The Horror Game"),
+            ("Thousand Arms", "Thousand Arms UNDUB [SLUS-00845/00858] [ENG]"),
+            ("Secret of Mana", "Secret of Mana Remaster [EUR/ENG] (v1.00)"),
+        ];
+        for (i, (na_loja, da_fonte)) in casos.iter().enumerate() {
+            let json = format!(r#"[{{"appid":{},"name":{}}}]"#, i + 1, serde_json::to_string(na_loja).unwrap());
+            let index = Index::parse(json.as_bytes()).unwrap();
+            assert_eq!(index.find(da_fonte), Some(i as u32 + 1), "{da_fonte:?} -> {na_loja:?}: {:?}", candidatos(da_fonte));
+        }
+        // A forma fiel continua vencendo: com os dois na loja, o nome inteiro ganha.
+        let index = Index::parse(br#"[{"appid":1,"name":"Silent Hill 2"},{"appid":2,"name":"Silent Hill 2 Greatest Hits"}]"#).unwrap();
+        assert_eq!(index.find("Silent Hill 2 Greatest Hits [NTSC]"), Some(2));
+        // A barra no meio do nome, e o pacote, não viram o primeiro jogo.
+        let index = Index::parse(br#"[{"appid":1,"name":"Rugby League"},{"appid":2,"name":"Alien"},{"appid":3,"name":"Dragon's Lair"}]"#).unwrap();
+        assert_eq!(index.find("Rugby League/Union Team Manager 3 + 2 DLCs"), None);
+        assert_eq!(index.find("Alien Trilogy [NTSC-U] [RUS] [1.00]"), None);
+        assert_eq!(index.find("Dragon's Lair Trilogy [USA] [Multi+RUS] [1.0]"), None);
+        // Ano no começo com subtítulo não é número de lista.
+        assert!(sem_prefixo("1942: Joint Strike").is_none());
+        assert!(sem_prefixo("2064: Read Only Memories").is_none());
     }
 
     /// Casar mais não pode virar casar errado: capa de outro jogo é pior que nenhuma.

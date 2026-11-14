@@ -27,10 +27,35 @@ impl<'a> RSTRequest<'a> {
         .await?;
 
         let response_text = response.text().await?;
-        let envelope: soap::Envelope = quick_xml::de::from_str(&response_text)?;
+        // A login.live.com responde FALHA no mesmo envelope, sem os campos do token: sem
+        // isto o erro era só "missing field TokenType", e o motivo (o código do psf) se perdia.
+        let envelope: soap::Envelope = match quick_xml::de::from_str(&response_text) {
+            Ok(envelope) => envelope,
+            Err(error) => match fault_reason(&response_text) {
+                Some(reason) => return Err(super::RSTError::UnexpectedBody(reason)),
+                None => return Err(error.into()),
+            },
+        };
 
         verify_and_decrypt_envelope(self.signature, response_text, envelope)
     }
+}
+
+/// The reason in a SOAP fault from login.live.com (`psf:code`, `psf:text`, `S:Text`),
+/// without anything else from the body. `None` when the body is not a fault.
+fn fault_reason(body: &str) -> Option<String> {
+    if !body.contains("Fault") && !body.contains("psf:pp") {
+        return None;
+    }
+    let tag = |name: &str| -> Option<String> {
+        let start = body.find(&format!("<{name}"))?;
+        let open_end = start + body[start..].find('>')? + 1;
+        let close = open_end + body[open_end..].find(&format!("</{name}>"))?;
+        Some(body[open_end..close].trim().chars().take(160).collect())
+    };
+    let parts: Vec<String> = ["psf:reqstatus", "psf:code", "psf:text", "S:Value", "S:Text", "faultstring"]
+        .iter().filter_map(|n| tag(n).filter(|t| !t.is_empty()).map(|t| format!("{n}={t}"))).collect();
+    Some(if parts.is_empty() { "SOAP fault without a reason".to_owned() } else { parts.join(" ") })
 }
 
 fn verify_and_decrypt_envelope<'a>(

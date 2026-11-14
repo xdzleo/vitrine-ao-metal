@@ -257,7 +257,14 @@ impl Manager {
                     HostEvent::Connecting => self.status = "Conectando o host ao Parsec…".into(),
                     HostEvent::Online => self.status = format!("{} disponível no Parsec. {} convidado(s) conectado(s).", self.config.name, self.guests.len()),
                     HostEvent::Retrying => self.status = "Sinalização indisponível; tentando novamente. Sessões já conectadas continuam.".into(),
-                    HostEvent::People(guests, pending) => { self.guests = guests; self.pending = pending; }
+                    HostEvent::People(guests, pending) => {
+                        // A linha de status dizia "0 convidado(s)" para sempre: só era escrita ao ficar disponível.
+                        let antes = self.guests.len();
+                        self.guests = guests; self.pending = pending;
+                        if self.guests.len() != antes && self.host.is_some() && !self.stopping {
+                            self.status = format!("{} disponível no Parsec. {} convidado(s) conectado(s).", self.config.name, self.guests.len());
+                        }
+                    }
                     HostEvent::Installed(result) => {
                         self.installing = false; self.vigem = deps::vigem_installed();
                         self.status = match result {

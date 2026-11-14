@@ -205,6 +205,13 @@ impl Tela {
                 self.aviso = if m[o] { "Esta opção é obrigatória.".into() } else { "Esta opção não serve para a sua instalação.".into() };
                 return;
             }
+            /* GRUPO DE UMA SÓ COM UMA OBRIGATÓRIA JÁ MARCADA: marcar outra deixava duas
+             * marcadas, o "Continuar" dizia "falta escolher" para sempre e, sem como
+             * desmarcar, a instalação só saía pelo cancelar. */
+            if matches!(grupo.tipo, Escolha::Uma | Escolha::AteUma) && grupo.opcoes.iter().zip(m.iter()).any(|(op, marcada)| op.travada && *marcada) {
+                self.aviso = "Este grupo só aceita uma opção, e a obrigatória já está marcada.".into();
+                return;
+            }
             self.aviso.clear();
             let livres = |m: &mut Vec<bool>| for (i, x) in m.iter_mut().enumerate() { if !grupo.opcoes[i].travada { *x = false; } };
             match grupo.tipo {

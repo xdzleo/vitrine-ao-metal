@@ -522,7 +522,10 @@ pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) ->
         for download in source.usable() {
             let Some(uri) = best_uri(&download.uris) else { continue };
             let appid = steam.and_then(|index| index.find(&download.title));
-            let cleaned = crate::steam::strip_repack_noise(&download.title);
+            /* O NOME DO CARTÃO SEM O QUE AS FONTES PÕEM NA FRENTE: "5749 - Solatorobo" virava
+             * um cartão chamado "5749", e "[PS VR] Arca's Path VR" ficava com a etiqueta. */
+            let sem_frente = crate::steam::sem_prefixo(&download.title);
+            let cleaned = crate::steam::strip_repack_noise(sem_frente.as_deref().unwrap_or(&download.title));
             let cleaned = cleaned.trim();
             let key = match appid {
                 Some(id) => format!("steam:{id}"),
@@ -1530,6 +1533,10 @@ fn aprender_buscas(index: &mut crate::steam::Index, raiz: &std::path::Path) {
     }
 }
 
+/// A versão das formas de nome usadas na busca. Uma resposta "não achei" de versão
+/// anterior é procurada de novo (as formas novas acham o que as antigas não achavam).
+const BUSCA_VERSAO: u64 = 2;
+
 /// Uma pergunta a cada 1,6 s: a busca da loja aceita cerca de 200 a cada 5 minutos.
 const INTERVALO_BUSCA: std::time::Duration = std::time::Duration::from_millis(1600);
 
@@ -1544,15 +1551,25 @@ async fn procurar_na_loja(
 ) -> usize {
     let Some(index) = steam.as_mut() else { return 0 };
     let mut buscas = ler_buscas(catalogue.root());
+    /* QUEM PROCURAR: só o cartão que ainda está SEM CAPA (o que já tem a do LaunchBox não
+     * gasta pedido da loja, que tem limite), os de PC primeiro (é o que a Steam vende), e
+     * também os que já deram "não achei" com as formas de nome antigas: a resposta
+     * negativa sem a marca `BUSCA_VERSAO` é de antes e vale procurar de novo, uma vez. */
     let pendentes: Vec<String> = {
         let snapshot = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot
+        let mut fila: Vec<(bool, String)> = snapshot
             .titles
             .iter()
-            .filter(|e| e.appid == 0)
-            .filter_map(|e| e.options.first().map(|o| o.title.clone()))
-            .filter(|t| !buscas.contains_key(t))
-            .collect()
+            .filter(|e| e.appid == 0 && e.cover_url.is_empty())
+            .filter_map(|e| e.options.first().map(|o| (!e.platform.is_empty() && e.platform != "pc", o.title.clone())))
+            .filter(|(_, t)| match buscas.get(t) {
+                None => true,
+                Some(v) => v[0].as_u64() == Some(0) && v.get(2).and_then(serde_json::Value::as_u64) != Some(BUSCA_VERSAO),
+            })
+            .collect();
+        fila.sort_by_key(|(console, _)| *console);
+        fila.dedup_by(|a, b| a.1 == b.1);
+        fila.into_iter().map(|(_, t)| t).collect()
     };
     if pendentes.is_empty() {
         return 0;
@@ -1590,7 +1607,7 @@ async fn procurar_na_loja(
                 achados += 1;
             }
             None => {
-                buscas.insert(titulo, serde_json::json!([0, ""]));
+                buscas.insert(titulo, serde_json::json!([0, "", BUSCA_VERSAO]));
             }
         }
         if feitos % 10 == 9 {
@@ -2233,14 +2250,23 @@ fn auditoria_das_capas() {
             sources.push(fonte);
         }
     }
-    let games = group_by_game(&sources, Some(&index));
+    let mut games = group_by_game(&sources, Some(&index));
+    // O mesmo caminho da tela: a caixa do LaunchBox para quem a Steam não casou, e o Switch 2.
+    let steam_sem: usize = games.iter().filter(|g| g.cover_url.is_empty()).count();
+    if let Some(caixas) = crate::launchbox::Index::load(&perfil) {
+        for t in games.iter_mut().filter(|t| t.cover_url.is_empty()) {
+            if let Some(url) = t.options.first().and_then(|o| caixas.cover(&o.title)).or_else(|| caixas.cover(&t.title)) { t.cover_url = url; }
+        }
+    }
+    aplicar_capas_switch_2(&mut games, &perfil);
+    println!("sem capa da Steam {steam_sem} | sem capa depois do LaunchBox {}", games.iter().filter(|g| g.cover_url.is_empty()).count());
     let cache = crate::covers::Cache::at(perfil.join("capas"));
     let mut saida = std::fs::File::create(std::env::var_os("VITRINE_AUDITORIA").unwrap()).unwrap();
     let mut com_capa = 0;
     for g in &games {
         let tem = !g.cover_url.is_empty() && cache.get(&g.cover_url).is_some();
         com_capa += usize::from(tem);
-        writeln!(saida, "{}\t{}\t{}\t{}", g.appid, u8::from(tem), g.title, g.options[0].title).unwrap();
+        writeln!(saida, "{}\t{}\t{}\t{}\t{}\t{}\t{}", g.appid, u8::from(tem), g.title, g.options[0].title, g.platform, g.options[0].source_name, u8::from(!g.cover_url.is_empty())).unwrap();
     }
     println!("fontes {} | jogos {} | casados {} | com capa no cache {}", sources.len(), games.len(), games.iter().filter(|g| g.appid != 0).count(), com_capa);
 }

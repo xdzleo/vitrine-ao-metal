@@ -168,6 +168,9 @@ pub struct Instalado {
     /// Os plugins (.esp/.esm/.esl) ligados no `plugins.txt` do jogo, e em qual arquivo.
     pub plugins: Vec<String>,
     pub plugins_txt: Option<PathBuf>,
+    /// Quando foi instalado (milissegundos Unix); nos registros antigos, a data do arquivo.
+    /// Diz qual de dois mods pôs por último um arquivo que os dois têm.
+    pub quando: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -347,11 +350,21 @@ fn laco(rx: mpsc::Receiver<Comando>, r: Compartilhado) {
                 }
                 let (dominio, jogo_id) = match conhecido {
                     Some(d) => d,
-                    None => {
-                        let d = rt.block_on(achar_jogo(&http, &jogo.nome)).unwrap_or_default();
-                        dominios.insert(jogo.alvo.clone(), d.clone());
-                        d
-                    }
+                    None => match rt.block_on(achar_jogo(&http, &jogo.nome)) {
+                        Ok(achado) => {
+                            let d = achado.unwrap_or_default();
+                            dominios.insert(jogo.alvo.clone(), d.clone());
+                            d
+                        }
+                        /* A REDE CAIU, e não "o jogo não tem página": antes a falha era
+                         * guardada como resposta e o jogo ficava sem mods até reabrir o
+                         * Tungsten. Agora nada é guardado e a próxima abertura procura de novo. */
+                        Err(motivo) => {
+                            *contexto.lock().unwrap_or_else(|e| e.into_inner()) = Contexto { jogo: jogo.clone(), ..Default::default() };
+                            publicar(&r, |x| { x.procurando = false; x.carregando = false; x.aviso = motivo; });
+                            continue;
+                        }
+                    },
                 };
                 *contexto.lock().unwrap_or_else(|e| e.into_inner()) = Contexto { jogo: jogo.clone(), dominio: dominio.clone(), jogo_id };
                 if dominio.is_empty() {
@@ -481,6 +494,11 @@ fn laco(rx: mpsc::Receiver<Comando>, r: Compartilhado) {
                 publicar(&r, |x| if x.pergunta.as_ref().is_some_and(|p| p.n == n) { x.pergunta = None; });
             }
             Comando::Remover(id) => {
+                // A instalação em curso mexe nos mesmos arquivos e registros: uma de cada vez.
+                if r.lock().unwrap_or_else(|e| e.into_inner()).1.andamento.is_some() {
+                    publicar(&r, |x| { x.resultado = "Espere a instalação em curso terminar para remover um mod.".into(); x.erro = true; });
+                    continue;
+                }
                 let dominio = contexto.lock().unwrap_or_else(|e| e.into_inner()).dominio.clone();
                 let fim = remover(&dominio, id);
                 publicar(&r, |x| {
@@ -517,19 +535,19 @@ fn so_letras(texto: &str) -> String {
 
 /// O nome do jogo no Nexus, pelo título. Tenta o título inteiro e depois sem a edição
 /// ("GOTY Edition"); só aceita o jogo de mesmo nome, e não o primeiro parecido.
-async fn achar_jogo(http: &reqwest::Client, titulo: &str) -> Option<(String, u64)> {
+async fn achar_jogo(http: &reqwest::Client, titulo: &str) -> Result<Option<(String, u64)>, String> {
     let limpo: String = titulo.chars().filter(|c| !matches!(c, '™' | '®' | '©')).collect();
     let curto = crate::renodx::sem_edicao(&limpo);
     for nome in [limpo.trim().to_string(), curto.trim().to_string()] {
         if nome.is_empty() {
             continue;
         }
-        let dados = graphql(http, "query($n:String!){games(filter:{name:[{value:$n,op:WILDCARD}]},count:20){nodes{id name domainName}}}", serde_json::json!({ "n": nome })).await.ok()?;
+        let dados = graphql(http, "query($n:String!){games(filter:{name:[{value:$n,op:WILDCARD}]},count:20){nodes{id name domainName}}}", serde_json::json!({ "n": nome })).await?;
         if let Some(d) = escolher_jogo(&dados, &nome) {
-            return Some(d);
+            return Ok(Some(d));
         }
     }
-    None
+    Ok(None)
 }
 
 fn numero(v: &serde_json::Value) -> u64 {
@@ -1128,48 +1146,111 @@ fn plugins_txt(dominio: &str) -> Option<PathBuf> {
     pastas.iter().map(|p| local.join(p)).find(|p| p.is_dir()).map(|p| p.join("plugins.txt"))
 }
 
+/* O `plugins.txt` É LIDO E GRAVADO EM BYTES. O jogo o escreve na página de código do
+ * Windows (um plugin "Señor.esp" não é UTF-8 válido): lido como texto, as letras com
+ * acento viravam o sinal de caractere inválido e eram gravadas assim, e o plugin de OUTRO mod deixava de
+ * carregar. As linhas que não são nossas voltam para o disco byte a byte. */
+fn linhas_do_txt(txt: &Path) -> Vec<Vec<u8>> {
+    let mut linhas: Vec<Vec<u8>> = std::fs::read(txt).map(|b| b.split(|c| *c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l).to_vec()).collect()).unwrap_or_default();
+    while linhas.last().is_some_and(|l| l.is_empty()) {
+        linhas.pop();
+    }
+    linhas
+}
+
+fn gravar_txt(txt: &Path, linhas: &[Vec<u8>]) -> std::io::Result<()> {
+    let mut saida = Vec::new();
+    for l in linhas {
+        saida.extend_from_slice(l);
+        saida.extend_from_slice(b"\r\n");
+    }
+    std::fs::write(txt, saida)
+}
+
+/// (ligado, nome do plugin) de uma linha, sem os espaços e sem a marca de início do arquivo.
+fn plugin_da_linha(linha: &[u8]) -> (bool, &[u8]) {
+    let l = linha.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(linha).trim_ascii();
+    match l.strip_prefix(b"*") {
+        Some(nome) => (true, nome.trim_ascii()),
+        None => (false, l),
+    }
+}
+
 /// Liga os plugins no arquivo; devolve os que ligou (para a remoção desligar só esses).
 fn ligar_em(txt: &Path, nomes: &[String]) -> Vec<String> {
-    let atual = std::fs::read(txt).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let mut linhas: Vec<String> = atual.lines().map(str::to_string).collect();
+    let mut linhas = linhas_do_txt(txt);
     let mut ligados = Vec::new();
     for nome in nomes {
-        if linhas.iter().any(|l| l.trim().strip_prefix('*').is_some_and(|n| n.eq_ignore_ascii_case(nome))) {
+        let e_ele = |l: &Vec<u8>| plugin_da_linha(l).1.eq_ignore_ascii_case(nome.as_bytes());
+        if linhas.iter().any(|l| e_ele(l) && plugin_da_linha(l).0) {
             continue;
         }
-        match linhas.iter_mut().find(|l| l.trim().eq_ignore_ascii_case(nome)) {
-            Some(l) => *l = format!("*{nome}"),
-            None => linhas.push(format!("*{nome}")),
+        let ligada = format!("*{nome}").into_bytes();
+        match linhas.iter_mut().find(|l| e_ele(l)) {
+            Some(l) => *l = ligada,
+            None => linhas.push(ligada),
         }
         ligados.push(nome.clone());
     }
-    if !ligados.is_empty() && std::fs::write(txt, linhas.join("\r\n") + "\r\n").is_err() {
+    if !ligados.is_empty() && gravar_txt(txt, &linhas).is_err() {
         return Vec::new();
     }
     ligados
 }
 
 fn desligar_em(txt: &Path, nomes: &[String]) {
-    let Ok(atual) = std::fs::read(txt).map(|b| String::from_utf8_lossy(&b).into_owned()) else { return };
-    let linhas: Vec<&str> = atual.lines().filter(|l| !l.trim().strip_prefix('*').is_some_and(|n| nomes.iter().any(|m| m.eq_ignore_ascii_case(n)))).collect();
-    let _ = std::fs::write(txt, linhas.join("\r\n") + "\r\n");
+    if !txt.is_file() {
+        return;
+    }
+    let antes = linhas_do_txt(txt);
+    let linhas: Vec<Vec<u8>> = antes.iter().filter(|l| {
+        let (ligado, nome) = plugin_da_linha(l);
+        !(ligado && nomes.iter().any(|m| m.as_bytes().eq_ignore_ascii_case(nome)))
+    }).cloned().collect();
+    if linhas.len() != antes.len() {
+        let _ = gravar_txt(txt, &linhas);
+    }
 }
 
 /// Mod com `.esp`/`.esm`/`.esl` na pasta `Data`: sem a linha no `plugins.txt` o jogo
 /// não o carrega. Fica anotado no registro, para a remoção tirar a linha.
 fn ligar_plugins(dominio: &str, id: u32, feito: &mut Instalado) {
-    if !feito.base.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Data")) {
-        return;
+    let nomes = plugins_de(feito);
+    // Os que a versão anterior deste mod já tinha ligado (ver `aplicar`): continuam na
+    // linha em que estavam; os que a versão nova não traz mais saem do arquivo.
+    let herdados = std::mem::take(&mut feito.plugins);
+    let txt_de_antes = feito.plugins_txt.take();
+    let (ficam, saem): (Vec<String>, Vec<String>) = herdados.into_iter().partition(|h| nomes.iter().any(|n| n.eq_ignore_ascii_case(h)));
+    if let Some(txt) = txt_de_antes.as_deref().filter(|_| !saem.is_empty()) {
+        desligar_em(txt, &saem);
     }
-    let nomes: Vec<String> = feito.arquivos.iter().filter(|a| a.components().count() == 1)
-        .filter(|a| a.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "esp" | "esm" | "esl")))
-        .map(|a| a.to_string_lossy().into_owned()).collect();
-    let Some(txt) = plugins_txt(dominio).filter(|_| !nomes.is_empty()) else { return };
-    feito.plugins = ligar_em(&txt, &nomes);
-    if !feito.plugins.is_empty() {
-        feito.plugins_txt = Some(txt);
+    let txt = plugins_txt(dominio).filter(|_| !nomes.is_empty());
+    let mut ligados = ficam;
+    if let Some(txt) = txt.as_deref() {
+        for novo in ligar_em(txt, &nomes) {
+            if !ligados.iter().any(|l| l.eq_ignore_ascii_case(&novo)) {
+                ligados.push(novo);
+            }
+        }
+    }
+    let mudou = !ligados.is_empty() || !saem.is_empty();
+    if !ligados.is_empty() {
+        feito.plugins_txt = txt.or(txt_de_antes);
+    }
+    feito.plugins = ligados;
+    if mudou {
         let _ = std::fs::write(registro(dominio, id), serde_json::to_vec_pretty(feito).unwrap_or_default());
     }
+}
+
+/// Os plugins que o mod pôs direto na `Data` do jogo. O pacote que traz a pasta `Data`
+/// dentro dele é posto a partir da pasta do jogo (`Data/Mod.esp`): antes só valia o que
+/// tinha a `Data` como base, e o plugin desses mods ficava sem ligar.
+fn plugins_de(feito: &Instalado) -> Vec<String> {
+    feito.arquivos.iter()
+        .filter(|a| a.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "esp" | "esm" | "esl")))
+        .filter(|a| feito.base.join(a).parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("Data")))
+        .filter_map(|a| a.file_name().map(|n| n.to_string_lossy().into_owned())).collect()
 }
 
 fn listar_arquivos(raiz: &Path, pasta: &Path, saida: &mut Vec<String>) {
@@ -1360,11 +1441,20 @@ pub fn planejar(arquivos: &[String], jogo: &Path, exe: Option<&Path>) -> Result<
 /// Põe os arquivos no lugar, guardando o que for sobrescrito, e grava o registro.
 fn aplicar(plano: &Plano, extraido: &Path, dominio: &str, id: u32, nome: &str, versao: &str) -> Result<Instalado, String> {
     // A versão anterior do mesmo mod sai primeiro: os arquivos dela podem ter mudado de nome.
+    // Os plugins dela ficam na linha em que estão no `plugins.txt`: tirar e pôr de novo
+    // jogava o plugin para o fim da ordem de carga a cada atualização.
+    let (mut herdados, mut txt_herdado) = (Vec::new(), None);
     if registro(dominio, id).is_file() {
-        remover(dominio, id)?;
+        if let Some(antes) = std::fs::read(registro(dominio, id)).ok().and_then(|b| serde_json::from_slice::<Instalado>(&b).ok()) {
+            (herdados, txt_herdado) = (antes.plugins, antes.plugins_txt);
+        }
+        remover_de(dominio, id, true)?;
     }
     let guarda = pasta_dos_mods(dominio).join(format!("{id}-guardados"));
-    let mut feito = Instalado { id, nome: nome.to_string(), versao: versao.to_string(), onde: plano.onde.clone(), base: plano.base.clone(), ..Default::default() };
+    let mut feito = Instalado { id, nome: nome.to_string(), versao: versao.to_string(), onde: plano.onde.clone(), base: plano.base.clone(),
+        plugins: herdados, plugins_txt: txt_herdado, quando: agora(), ..Default::default() };
+    // Os destinos já postos NESTA instalação: o segundo arquivo para o mesmo lugar só troca o primeiro.
+    let mut postos: std::collections::HashSet<String> = Default::default();
     let gravar = |feito: &Instalado| {
         let _ = std::fs::create_dir_all(pasta_dos_mods(dominio));
         std::fs::write(registro(dominio, id), serde_json::to_vec_pretty(feito).unwrap_or_default()).map_err(|e| format!("Não consegui gravar o registro do mod: {e}"))
@@ -1385,11 +1475,18 @@ fn aplicar(plano: &Plano, extraido: &Path, dominio: &str, id: u32, nome: &str, v
             novas.push(p.strip_prefix(&plano.base).unwrap_or(p).to_path_buf());
             pai = p.parent();
         }
+        /* DOIS ARQUIVOS DO PACOTE PARA O MESMO LUGAR (`Data/x` e `data/x`, ou duas opções
+         * do instalador): o primeiro era guardado como se fosse do jogo, e a remoção o
+         * "devolvia" para a pasta do jogo, onde ficava para sempre. */
+        let repetido = !postos.insert(para.to_string_lossy().to_lowercase());
+        let existia = para.is_file();
         let passo = (|| -> std::io::Result<()> {
             if let Some(p) = para.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            if para.is_file() {
+            if repetido {
+                let _ = std::fs::remove_file(&para);
+            } else if para.is_file() {
                 let salvo = guarda.join(destino);
                 if let Some(p) = salvo.parent() {
                     std::fs::create_dir_all(p)?;
@@ -1401,31 +1498,99 @@ fn aplicar(plano: &Plano, extraido: &Path, dominio: &str, id: u32, nome: &str, v
         })();
         feito.pastas.extend(novas);
         if let Err(e) = passo {
+            /* O ARQUIVO PELA METADE TAMBÉM É DESFEITO. A cópia que falha no meio (disco
+             * cheio) deixa um pedaço no lugar: fora do registro, ele ficava na pasta do
+             * jogo e ainda impedia a volta do original guardado, que era apagado em seguida. */
+            let guardou = feito.guardados.last() == Some(destino);
+            if !repetido && para.is_file() && (!existia || guardou) {
+                feito.arquivos.push(destino.clone());
+            }
             // O que já foi posto fica registrado, para o desfazer funcionar.
             let _ = gravar(&feito);
             let _ = remover(dominio, id);
             return Err(format!("Não consegui gravar {} na pasta do jogo: {e}. Desfiz o que tinha posto.", destino.display()));
         }
-        feito.arquivos.push(destino.clone());
+        if !repetido {
+            feito.arquivos.push(destino.clone());
+        }
     }
     gravar(&feito)?;
     Ok(feito)
 }
 
+fn agora() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Quando o mod foi instalado: o que o registro diz ou, nos antigos, a data do arquivo dele.
+fn instalado_em(dominio: &str, m: &Instalado) -> u64 {
+    if m.quando > 0 {
+        return m.quando;
+    }
+    std::fs::metadata(registro(dominio, m.id)).and_then(|x| x.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// O mesmo arquivo, escrito de dois jeitos (`Data\x` e `data/X`).
+fn mesmo_lugar(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
 /// Tira os arquivos do mod, devolve os que ele sobrescreveu e apaga as pastas que criou.
 fn remover(dominio: &str, id: u32) -> Result<String, String> {
+    remover_de(dominio, id, false)
+}
+
+/// `atualizando`: a versão nova do mesmo mod vem em seguida, e os plugins dele ficam no
+/// `plugins.txt` onde estão.
+fn remover_de(dominio: &str, id: u32, atualizando: bool) -> Result<String, String> {
     let caminho = registro(dominio, id);
     let feito: Instalado = std::fs::read(&caminho).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("Não achei o registro deste mod: não sei que arquivos ele pôs.")?;
     let guarda = pasta_dos_mods(dominio).join(format!("{id}-guardados"));
     let dentro = |rel: &Path| rel.components().all(|c| matches!(c, Component::Normal(_)));
+    /* O ARQUIVO QUE OUTRO MOD PÔS POR CIMA NÃO É MAIS DESTE. O mod B, instalado depois,
+     * sobrescreveu um arquivo deste e guardou a cópia dele como "o que havia antes".
+     * Tirar este primeiro apagava o arquivo do B; tirar o B depois "devolvia" o arquivo
+     * deste mod, já removido, e o original do jogo se perdia. Agora o arquivo do B fica,
+     * e o que o B guarda passa a ser o que ESTE guardava (ou nada, se o arquivo nasceu
+     * com este mod): a remoção do B deixa o jogo como era. */
+    let meu_tempo = instalado_em(dominio, &feito);
+    let mut depois: Vec<(u64, Instalado)> = ler_registros(dominio).into_values().filter(|o| o.id != id)
+        .map(|o| (instalado_em(dominio, &o), o)).filter(|(t, _)| *t > meu_tempo).collect();
+    depois.sort_by_key(|(t, o)| (*t, o.id));
+    let mut cedidos: std::collections::HashSet<PathBuf> = Default::default();
     let mut falhas = 0usize;
     for rel in feito.arquivos.iter().filter(|r| dentro(r)) {
         let alvo = feito.base.join(rel);
+        let lugar = mesmo_lugar(&alvo);
+        // O primeiro que veio depois e guardou este arquivo: a cópia guardada por ele é a deste mod.
+        let herdeiro = depois.iter_mut().find_map(|(_, o)| {
+            let i = o.guardados.iter().position(|g| dentro(g) && mesmo_lugar(&o.base.join(g)) == lugar)?;
+            Some((o, i))
+        });
+        if let Some((outro, i)) = herdeiro {
+            let dele = pasta_dos_mods(dominio).join(format!("{}-guardados", outro.id)).join(&outro.guardados[i]);
+            let meu = guarda.join(rel);
+            if feito.guardados.contains(rel) && meu.is_file() {
+                let _ = std::fs::remove_file(&dele);
+                if std::fs::rename(&meu, &dele).or_else(|_| std::fs::copy(&meu, &dele).map(|_| ())).is_err() {
+                    falhas += 1;
+                    continue;
+                }
+            } else {
+                let _ = std::fs::remove_file(&dele);
+                outro.guardados.remove(i);
+                outro.quando = instalado_em(dominio, outro);
+                let _ = std::fs::write(registro(dominio, outro.id), serde_json::to_vec_pretty(outro).unwrap_or_default());
+            }
+            cedidos.insert(rel.clone());
+            continue;
+        }
         if alvo.is_file() && std::fs::remove_file(&alvo).is_err() {
             falhas += 1;
         }
     }
-    for rel in feito.guardados.iter().filter(|r| dentro(r)) {
+    for rel in feito.guardados.iter().filter(|r| dentro(r) && !cedidos.contains(*r)) {
         let (salvo, alvo) = (guarda.join(rel), feito.base.join(rel));
         if salvo.is_file() && !alvo.exists() && std::fs::rename(&salvo, &alvo).or_else(|_| std::fs::copy(&salvo, &alvo).map(|_| ())).is_err() {
             falhas += 1;
@@ -1441,7 +1606,7 @@ fn remover(dominio: &str, id: u32) -> Result<String, String> {
     if falhas > 0 {
         return Err(format!("{falhas} arquivos de {} não puderam ser tirados (o jogo está aberto?). Tente de novo.", feito.nome));
     }
-    if let Some(txt) = feito.plugins_txt.as_deref().filter(|_| !feito.plugins.is_empty()) {
+    if let Some(txt) = feito.plugins_txt.as_deref().filter(|_| !feito.plugins.is_empty() && !atualizando) {
         desligar_em(txt, &feito.plugins);
     }
     let _ = std::fs::remove_dir_all(&guarda);
@@ -1612,5 +1777,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(pasta_dos_mods(&dominio));
         let _ = std::fs::remove_dir_all(&jogo);
         let _ = std::fs::remove_dir_all(&extraido);
+    }
+
+    /// Dois mods com o mesmo arquivo: tirados em qualquer ordem, o jogo volta ao original.
+    #[test]
+    fn dois_mods_no_mesmo_arquivo_saem_em_qualquer_ordem() {
+        for (caso, primeiro_a_sair) in [("a-depois-b", 1u32), ("b-depois-a", 2u32)] {
+            let jogo = pasta(&format!("dois-mods-{caso}"));
+            std::fs::create_dir_all(jogo.join("bin")).unwrap();
+            std::fs::write(jogo.join("bin").join("config.ini"), b"original").unwrap();
+            let dominio = format!("teste-dois-{caso}-{}", std::process::id());
+            let por = |id: u32, conteudo: &[u8], extra: &str| {
+                let x = pasta(&format!("dois-mods-{caso}-x{id}"));
+                std::fs::create_dir_all(x.join("bin")).unwrap();
+                std::fs::write(x.join("bin").join("config.ini"), conteudo).unwrap();
+                std::fs::write(x.join("bin").join(extra), conteudo).unwrap();
+                let plano = planejar(&v(&["bin/config.ini", &format!("bin/{extra}")]), &jogo, None).unwrap();
+                aplicar(&plano, &x, &dominio, id, &format!("Mod {id}"), "1.0").unwrap();
+                let _ = std::fs::remove_dir_all(&x);
+                std::thread::sleep(Duration::from_millis(15));
+            };
+            por(1, b"do mod 1", "um.asi");
+            por(2, b"do mod 2", "dois.asi");
+            let ini = jogo.join("bin").join("config.ini");
+            assert_eq!(std::fs::read(&ini).unwrap(), b"do mod 2");
+
+            remover(&dominio, primeiro_a_sair).unwrap();
+            if primeiro_a_sair == 1 {
+                assert_eq!(std::fs::read(&ini).unwrap(), b"do mod 2", "o arquivo que o mod 2 pôs por cima não é apagado com o mod 1");
+                assert!(!jogo.join("bin").join("um.asi").exists() && jogo.join("bin").join("dois.asi").is_file());
+            } else {
+                assert_eq!(std::fs::read(&ini).unwrap(), b"do mod 1", "tirado o de cima, volta o de baixo");
+            }
+            remover(&dominio, 3 - primeiro_a_sair).unwrap();
+            assert_eq!(std::fs::read(&ini).unwrap(), b"original", "{caso}: tirados os dois, o arquivo do jogo volta");
+            assert_eq!(std::fs::read_dir(jogo.join("bin")).unwrap().count(), 1, "{caso}: não sobra arquivo de mod");
+            assert!(ler_registros(&dominio).is_empty());
+            let _ = std::fs::remove_dir_all(pasta_dos_mods(&dominio));
+            let _ = std::fs::remove_dir_all(&jogo);
+        }
+    }
+
+    /// O arquivo que nasceu com o mod 1 e o mod 2 trocou: tirados os dois, ele some.
+    #[test]
+    fn arquivo_novo_trocado_por_outro_mod_nao_fica_no_jogo() {
+        let jogo = pasta("novo-trocado");
+        std::fs::create_dir_all(jogo.join("bin")).unwrap();
+        let dominio = format!("teste-novo-trocado-{}", std::process::id());
+        for id in [1u32, 2] {
+            let x = pasta(&format!("novo-trocado-x{id}"));
+            std::fs::create_dir_all(x.join("bin")).unwrap();
+            std::fs::write(x.join("bin").join("mod.asi"), format!("do mod {id}")).unwrap();
+            aplicar(&planejar(&v(&["bin/mod.asi"]), &jogo, None).unwrap(), &x, &dominio, id, &format!("Mod {id}"), "1.0").unwrap();
+            let _ = std::fs::remove_dir_all(&x);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        remover(&dominio, 1).unwrap();
+        assert_eq!(std::fs::read(jogo.join("bin").join("mod.asi")).unwrap(), b"do mod 2");
+        remover(&dominio, 2).unwrap();
+        assert!(!jogo.join("bin").join("mod.asi").exists(), "o arquivo do mod 1, já removido, não volta");
+        let _ = std::fs::remove_dir_all(pasta_dos_mods(&dominio));
+        let _ = std::fs::remove_dir_all(&jogo);
+    }
+
+    /// Dois arquivos do pacote para o mesmo lugar: o primeiro não vira "arquivo do jogo".
+    #[test]
+    fn destino_repetido_no_pacote_nao_sobra_depois_de_remover() {
+        let jogo = pasta("repetido");
+        std::fs::create_dir_all(jogo.join("bin")).unwrap();
+        let x = pasta("repetido-x");
+        std::fs::write(x.join("a.dll"), b"primeiro").unwrap();
+        std::fs::write(x.join("b.dll"), b"segundo").unwrap();
+        let dominio = format!("teste-repetido-{}", std::process::id());
+        let plano = Plano { base: jogo.clone(), onde: "a pasta do jogo".into(), arquivos: vec![("a.dll".into(), PathBuf::from("bin/mod.dll")), ("b.dll".into(), PathBuf::from("bin/MOD.dll"))] };
+        let feito = aplicar(&plano, &x, &dominio, 9, "Mod", "1.0").unwrap();
+        assert_eq!((feito.arquivos.len(), feito.guardados.len()), (1, 0));
+        assert_eq!(std::fs::read(jogo.join("bin").join("mod.dll")).unwrap(), b"segundo");
+        remover(&dominio, 9).unwrap();
+        assert_eq!(std::fs::read_dir(jogo.join("bin")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(pasta_dos_mods(&dominio));
+        let _ = std::fs::remove_dir_all(&jogo);
+        let _ = std::fs::remove_dir_all(&x);
+    }
+
+    /// O `plugins.txt` do jogo não é UTF-8: os nomes com acento dos outros mods voltam iguais.
+    #[test]
+    fn plugins_txt_guarda_os_bytes_dos_outros_e_acha_o_plugin_na_pasta_data() {
+        let jogo = pasta("plugins-bytes");
+        let txt = jogo.join("plugins.txt");
+        // "Señor.esp" na página de código do Windows: 0xF1 sozinho não é UTF-8.
+        let antes: &[u8] = b"*Se\xF1or.esp\r\n*Outro.esp\r\n";
+        std::fs::write(&txt, antes).unwrap();
+        assert_eq!(ligar_em(&txt, &v(&["Novo.esp"])), v(&["Novo.esp"]));
+        assert_eq!(std::fs::read(&txt).unwrap(), b"*Se\xF1or.esp\r\n*Outro.esp\r\n*Novo.esp\r\n");
+        desligar_em(&txt, &v(&["novo.esp"]));
+        assert_eq!(std::fs::read(&txt).unwrap(), antes);
+
+        // O pacote que traz a pasta Data dentro é posto a partir da pasta do jogo.
+        let da_raiz = Instalado { base: jogo.clone(), arquivos: vec![PathBuf::from("Data").join("Mod.esp"), PathBuf::from("Data").join("textures").join("x.esp"), PathBuf::from("bin").join("y.esp")], ..Default::default() };
+        assert_eq!(plugins_de(&da_raiz), v(&["Mod.esp"]));
+        let da_data = Instalado { base: jogo.join("Data"), arquivos: vec![PathBuf::from("Mod.esm"), PathBuf::from("SKSE").join("z.esl")], ..Default::default() };
+        assert_eq!(plugins_de(&da_data), v(&["Mod.esm"]));
+        let _ = std::fs::remove_dir_all(&jogo);
     }
 }

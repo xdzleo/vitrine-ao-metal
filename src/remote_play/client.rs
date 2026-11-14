@@ -74,13 +74,16 @@ async fn run(request:Request)->Result<()> {
             view.relative(relative&&connected);
             while let Some(received)=client.poll_event(){
                 match received.event {
-                    Event::Candidate{addr,from_stun,lan}=>if signaling{protocol::candidate(&signal,&attempt,&request.peer,addr,lan,from_stun,false)?;},
-                    Event::Ready=>if signaling{protocol::candidate(&signal,&attempt,&request.peer,protocol::MARKER,false,false,true)?;},
+                    // Com a sessão já ligada, o canal do Parsec cair não a encerra: só não há mais o que combinar.
+                    Event::Candidate{addr,from_stun,lan}=>if signaling{if let Err(e)=protocol::candidate(&signal,&attempt,&request.peer,addr,lan,from_stun,false){if !connected{return Err(e);}signaling=false;}},
+                    Event::Ready=>if signaling{if let Err(e)=protocol::candidate(&signal,&attempt,&request.peer,protocol::MARKER,false,false,true){if !connected{return Err(e);}signaling=false;}},
                     Event::Established{..}=>{
                         connected=true;pads=Pads::default();
                         client.send_user_data(9,b"");client.send_user_data(10,b"");
                         if let Some(listening)=client.sound(){match Audio::start(listening){Ok(out)=>audio=Some(out),Err(e)=>eprintln!("remote-audio: {e}")}}
                     }
+                    // Depois de conectada, a sessão que o outro PC encerra é um fim normal, e não uma falha.
+                    Event::Ended{outcome} if connected=>{eprintln!("remote-client: sessão encerrada pelo outro PC: {outcome:?}");return Ok(());}
                     Event::Ended{outcome}=>return Err(format!("A sessão remota foi encerrada: {outcome:?}.")),
                     Event::StreamEnded{status,..}=>return Err(format!("O host encerrou o vídeo (código {status}).")),
                     Event::Rumble{pad,low,high}=>pads.rumble(pad,low,high),

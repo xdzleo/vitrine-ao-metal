@@ -255,6 +255,9 @@ struct Shared {
     version: AtomicU64,
     snapshot: Mutex<Snapshot>,
     notifications: Mutex<std::collections::VecDeque<crate::achievement_watch::Earned>>,
+    /// As conquistas que a ponte está levando ao Xbox: (título, id da conquista). O vigia
+    /// do título não as anuncia de novo (ver `bridge_one`).
+    ponte: Mutex<std::collections::HashSet<(u64, String)>>,
 }
 
 impl Shared {
@@ -286,6 +289,7 @@ impl Service {
             version: AtomicU64::new(0),
             snapshot: Mutex::new(Snapshot::default()),
             notifications: Mutex::new(std::collections::VecDeque::new()),
+            ponte: Mutex::new(Default::default()),
         });
 
         let worker = shared.clone();
@@ -338,17 +342,40 @@ impl Service {
                      * de horas não acorda nada no meio do caminho. */
                     const RENOVAR: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
                     let mut renovar_em = tokio::time::Instant::now() + RENOVAR;
+                    // O título vigiado agora e o que já se viu dele: a renovação troca o
+                    // cliente da tarefa sem perder a linha de base.
+                    let mut vigiado: Option<(u64, Arc<Mutex<crate::achievement_watch::Delta>>)> = None;
+                    /* AS CONQUISTAS QUE O XBOX NÃO ACEITOU NA HORA (rede caída, token vencido,
+                     * conta ainda entrando): ficam aqui e são tentadas de novo, em vez de se
+                     * perderem. (conquista, tentativas já feitas). */
+                    let mut pendentes: Vec<(crate::achievement_watch::Earned, u8)> = Vec::new();
+                    let mut repetir_em: Option<tokio::time::Instant> = None;
                     loop {
                         let command = tokio::select! {
                             command = inbox.recv() => match command { Some(c) => c, None => break },
                             _ = tokio::time::sleep_until(renovar_em) => {
                                 renovar_em = tokio::time::Instant::now() + RENOVAR;
                                 if let Some(session) = session.as_mut() {
-                                    if let Ok(Some(xauth)) = crate::xbox_conta::renovar().await {
-                                        if let Ok(client) = XboxClient::new(XboxClientOptions { xauth, ..Default::default() }) {
-                                            session.client = Arc::new(client);
+                                    if renovar_sessao(session).await {
+                                        // A tarefa que vigia o título tinha o cliente velho.
+                                        if let (Some(task), Some((title_id, delta))) = (achievement_task.take(), vigiado.as_ref()) {
+                                            task.abort();
+                                            achievement_task = Some(vigiar_titulo(session.client.clone(), session.xuid.clone(), worker.clone(), *title_id, delta.clone()));
+                                        }
+                                        repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
+                                    }
+                                }
+                                continue;
+                            }
+                            _ = async { match repetir_em { Some(quando) => tokio::time::sleep_until(quando).await, None => std::future::pending().await } } => {
+                                repetir_em = None;
+                                if let Some(session) = session.as_ref() {
+                                    for (earned, tentativas) in std::mem::take(&mut pendentes) {
+                                        if bridge_one(&worker, session, &mut index, earned.clone()).await == Ponte::Falhou && tentativas < 3 {
+                                            pendentes.push((earned, tentativas + 1));
                                         }
                                     }
+                                    if !pendentes.is_empty() { repetir_em = Some(tokio::time::Instant::now() + REPETIR); }
                                 }
                                 continue;
                             }
@@ -417,29 +444,11 @@ impl Service {
                             }
                             Command::WatchAchievements(title_id) => {
                                 if let Some(task) = achievement_task.take() { task.abort(); }
+                                vigiado = None;
                                 if let Some(session) = session.as_ref() {
-                                    let client = session.client.clone(); let xuid = session.xuid.clone(); let worker = worker.clone();
-                                    achievement_task = Some(tokio::spawn(async move {
-                                        let mut delta = crate::achievement_watch::Delta::default();
-                                        loop {
-                                            client.clear_achievements_cache();
-                                            if let Ok(response) = client.get_achievements_for_title(&xuid, &title_id.to_string()).await {
-                                                let list: Vec<_> = response.achievements.into_iter().map(map_achievement).collect();
-                                                let ids = delta.observe(list.iter().map(|a|(a.id.clone(),a.unlocked)));
-                                                let mut queue = worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                                for a in list.into_iter().filter(|a|ids.contains(&a.id)) {
-                                                    queue.push_back(crate::achievement_watch::Earned {
-                                                        key:format!("xbox:{title_id}:{}",a.id), title:a.name, description:a.description,
-                                                        icon_url:a.icon_url, xbox_title:Some(title_id), xbox_account:xuid.clone(), xbox_confirmed:true, gamerscore:a.gamerscore,
-                                                    });
-                                                }
-                                                drop(queue);
-                                                if !ids.is_empty() { crate::wake::notify(); }
-                                            }
-                                            // Perto do tempo real sem passar do limite de consultas do Xbox Live.
-                                            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-                                        }
-                                    }));
+                                    let delta: Arc<Mutex<crate::achievement_watch::Delta>> = Arc::default();
+                                    achievement_task = Some(vigiar_titulo(session.client.clone(), session.xuid.clone(), worker.clone(), title_id, delta.clone()));
+                                    vigiado = Some((title_id, delta));
                                 }
                             }
                             Command::BridgeNamed { game, appid, mut earned } => {
@@ -454,11 +463,21 @@ impl Service {
                                 earned.xbox_title = Some(title_id);
                                 let session = session.as_ref().unwrap();
                                 if earned.xbox_account.is_empty() { earned.xbox_account = session.xuid.clone(); }
-                                bridge_one(&worker, session, &mut index, earned).await;
+                                if bridge_one(&worker, session, &mut index, earned.clone()).await == Ponte::Falhou {
+                                    guardar_pendente(&mut pendentes, earned);
+                                    repetir_em.get_or_insert(tokio::time::Instant::now() + REPETIR);
+                                }
                             }
                             Command::Bridge(earned) => {
-                                let Some(session) = session.as_ref() else { continue; };
-                                bridge_one(&worker, session, &mut index, earned).await;
+                                // Sem sessão agora (a conta ainda entrando, ou caiu): fica para depois.
+                                let Some(session) = session.as_ref() else {
+                                    if earned.xbox_title.is_some() && !earned.xbox_account.is_empty() { guardar_pendente(&mut pendentes, earned); }
+                                    continue;
+                                };
+                                if bridge_one(&worker, session, &mut index, earned.clone()).await == Ponte::Falhou {
+                                    guardar_pendente(&mut pendentes, earned);
+                                    repetir_em.get_or_insert(tokio::time::Instant::now() + REPETIR);
+                                }
                             }
                             Command::Connect => {
                                 if let Some(task) = achievement_task.take() { task.abort(); }
@@ -474,6 +493,9 @@ impl Service {
                                         alinhar_jogador(&worker).await;
                                         load(&worker, &new, &mut index).await;
                                         session = Some(new);
+                                        renovar_em = tokio::time::Instant::now() + RENOVAR;
+                                        // A conta entrou: o que ficou esperando vai agora.
+                                        repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
                                     }
                                     Err(error) => worker.publish(|s| {
                                         s.connecting = false;
@@ -693,6 +715,7 @@ impl Service {
                             }
                             Command::PresenceStop => {
                                 if let Some(task) = achievement_task.take() { task.abort(); }
+                                vigiado = None;
                                 /* PARAR DE BATER É O DESLIGAMENTO INTEIRO. Não
                                  * há DELETE porque o DELETE do Xbox não tem
                                  * escopo e apagaria a presença de tudo o que
@@ -950,6 +973,142 @@ async fn events_bundle() -> Option<Arc<xau_core::events::EventsBundle>> {
     }
 }
 
+/// O cliente do Xbox Live de uma sessão, com o caminho das conquistas por eventos (os
+/// moldes e o token deles) quando há. Devolve também quantos jogos os moldes cobrem.
+///
+/// UM LUGAR SÓ, PARA A ENTRADA E PARA A RENOVAÇÃO: a renovação montava um cliente
+/// sem os eventos, e depois dela nenhum jogo que só aceita telemetria destrancava mais.
+async fn cliente_da_sessao(xauth: String) -> Result<(XboxClient, Option<usize>), xau_core::Error> {
+    let events_bundle = events_bundle().await;
+    let events_token = match crate::xbox_windows::token_de_eventos().await {
+        Ok(token) => token,
+        Err(error) => { eprintln!("xbox: token de eventos indisponível ({error})"); None }
+    };
+    let eventos = (events_bundle.is_some() && events_token.is_some()).then(|| events_bundle.as_ref().map_or(0, |b| b.supported_titles().len()));
+    let client = XboxClient::new(XboxClientOptions { xauth, events_bundle, events_token, ..Default::default() })?;
+    Ok((client, eventos))
+}
+
+/// Refaz o token da sessão aberta. `true` quando o cliente foi trocado.
+///
+/// PELA MESMA CONTA DA SESSÃO, CONFERIDO. A renovação pedia o token só à conta "por
+/// código" (`xbox_conta`), que é a reserva antiga: quem entrou pela janela da Microsoft
+/// (a conta de PC Windows, o caso normal) NUNCA era renovado, e o token vencia em
+/// cerca de dezesseis horas com o Tungsten aberto — dali em diante nenhuma conquista
+/// ia para o Xbox. E, com um arquivo velho da conta por código no disco, a renovação
+/// trocava o cliente por um DESSA conta: sem presença, sem eventos, e podendo ser outra
+/// pessoa. Agora a ordem é a da entrada (PC Windows primeiro), e o token só entra se o
+/// Xbox disser que é do mesmo xuid.
+async fn renovar_sessao(session: &mut Session) -> bool {
+    // A reserva (a conta por código) só é pedida se a de PC Windows não serviu.
+    for reserva in [false, true] {
+        let pedido = if reserva { crate::xbox_conta::renovar().await } else { crate::xbox_windows::renovar().await };
+        let Ok(Some(xauth)) = pedido else { continue };
+        let Ok(Some((token, perfil))) = validate::validate_candidates(std::iter::once(xauth), 1).await else { continue };
+        if perfil.xuid.as_deref() != Some(session.xuid.as_str()) {
+            continue;
+        }
+        if let Ok((client, _)) = cliente_da_sessao(token).await {
+            session.client = Arc::new(client);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod renovacao {
+    use super::*;
+
+    /// AO VIVO, SÓ LÊ: entra com a conta guardada, renova a sessão e confere que ela
+    /// continua a mesma conta e com o caminho das conquistas por eventos. Não destranca
+    /// nada. `cargo test --bin vitrine renovacao -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn a_sessao_renovada_e_a_mesma_conta_e_guarda_os_eventos() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let xauth = match crate::xbox_windows::renovar().await {
+                Ok(Some(x)) => x,
+                Ok(None) => panic!("sem conta de PC Windows guardada"),
+                Err(e) => panic!("a conta de PC Windows nao renovou: {e}"),
+            };
+            let (token, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().expect("o Xbox recusou o token");
+            let xuid = perfil.xuid.clone().unwrap();
+            let (client, eventos) = cliente_da_sessao(token).await.unwrap();
+            println!("sessao: {} · eventos {:?}", perfil.gamertag.clone().unwrap_or_default(), eventos);
+            let antes = client.has_events_path();
+            let mut session = Session { client: Arc::new(client), xuid: xuid.clone() };
+            let primeiro = Arc::as_ptr(&session.client);
+            assert!(renovar_sessao(&mut session).await, "a renovacao nao trocou o cliente");
+            assert_ne!(primeiro, Arc::as_ptr(&session.client));
+            assert_eq!(session.xuid, xuid);
+            assert_eq!(session.client.has_events_path(), antes, "a renovacao perdeu as conquistas por eventos");
+            // O cliente novo fala com o Xbox como a mesma conta.
+            let lista = session.client.get_achievements_for_title(&xuid, "790047319").await;
+            println!("leitura com o cliente renovado: {}", lista.map(|r| format!("{} conquistas", r.achievements.len())).unwrap_or_else(|e| format!("erro {e}")));
+            // A conta por código guardada (reserva antiga), se há: é a mesma pessoa?
+            match crate::xbox_conta::renovar().await {
+                Ok(Some(x)) => match validate::validate_candidates(std::iter::once(x), 1).await {
+                    Ok(Some((_, p))) => println!("conta por codigo guardada: {} · mesma conta: {}", p.gamertag.unwrap_or_default(), p.xuid.as_deref() == Some(xuid.as_str())),
+                    outro => println!("conta por codigo guardada: token recusado ({})", outro.is_err()),
+                },
+                Ok(None) => println!("conta por codigo guardada: nenhuma"),
+                Err(e) => println!("conta por codigo guardada: nao renova ({e})"),
+            }
+        });
+    }
+}
+
+/// De quanto em quanto tempo as conquistas que o Xbox não aceitou são tentadas de novo.
+const REPETIR: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Guarda uma conquista para tentar de novo. Uma por chave, e no máximo 64: a fila é
+/// para uma queda de rede, não para um histórico.
+fn guardar_pendente(pendentes: &mut Vec<(crate::achievement_watch::Earned, u8)>, earned: crate::achievement_watch::Earned) {
+    if pendentes.len() < 64 && !pendentes.iter().any(|(e, _)| e.key == earned.key) {
+        pendentes.push((earned, 0));
+    }
+}
+
+/// Vigia as conquistas de um título na conta: o que destrancar enquanto o jogo roda
+/// vira aviso. `delta` vem de fora para a linha de base sobreviver à troca do cliente.
+fn vigiar_titulo(
+    client: Arc<XboxClient>,
+    xuid: String,
+    worker: Arc<Shared>,
+    title_id: u64,
+    delta: Arc<Mutex<crate::achievement_watch::Delta>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            client.clear_achievements_cache();
+            if let Ok(response) = client.get_achievements_for_title(&xuid, &title_id.to_string()).await {
+                let list = do_titulo_lista(response.achievements, title_id);
+                let ids = delta.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(list.iter().map(|a| (a.id.clone(), a.unlocked)));
+                /* O QUE A PONTE ESTÁ LEVANDO JÁ TEM AVISO NA TELA (o do jogo, que ganha o
+                 * selo na confirmação). Comparar pelo NOME não bastava: a conquista de
+                 * repack vem em português e a do Xbox em inglês, e saíam dois avisos da
+                 * mesma conquista. Pelo id do Xbox não há idioma. */
+                let levadas = worker.ponte.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                let mut avisou = false;
+                let mut queue = worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for a in list.into_iter().filter(|a| ids.contains(&a.id) && !levadas.contains(&(title_id, a.id.clone()))) {
+                    avisou = true;
+                    queue.push_back(crate::achievement_watch::Earned {
+                        key: format!("xbox:{title_id}:{}", a.id), title: a.name, description: a.description,
+                        icon_url: a.icon_url, xbox_title: Some(title_id), xbox_account: xuid.clone(), xbox_confirmed: true, gamerscore: a.gamerscore,
+                    });
+                }
+                drop(queue);
+                if avisou { crate::wake::notify(); }
+            }
+            // Perto do tempo real sem passar do limite de consultas do Xbox Live.
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        }
+    })
+}
+
 async fn abrir_sessao(
     shared: &Arc<Shared>,
     token: String,
@@ -965,21 +1124,10 @@ async fn abrir_sessao(
      * de eventos, o `unlock_achievement` do xau-core manda telemetria nos jogos
      * que só aceitam assim, e o desbloqueio comum nos outros. Sem um dos dois,
      * só o comum (como antes). */
-    let events_bundle = events_bundle().await;
-    let events_token = match crate::xbox_windows::token_de_eventos().await {
-        Ok(token) => token,
-        Err(error) => { eprintln!("xbox: token de eventos indisponível ({error})"); None }
-    };
-    if events_bundle.is_some() && events_token.is_some() {
-        let n = events_bundle.as_ref().map_or(0, |b| b.supported_titles().len());
+    let (client, eventos) = cliente_da_sessao(token).await?;
+    if let Some(n) = eventos {
         shared.publish(move |s| s.status = format!("conquistas por eventos ativas ({n} jogos)"));
     }
-    let client = XboxClient::new(XboxClientOptions {
-        xauth: token,
-        events_bundle,
-        events_token,
-        ..Default::default()
-    })?;
 
     let gamertag = profile.gamertag.clone();
     let connected_xuid = xuid.clone();
@@ -1041,8 +1189,25 @@ pub fn merge_library(lib: &mut crate::library::Library, games: &[Entry], same_ac
     *lib = updated;
 }
 
+/// A conquista é deste título? O Xbox lista cada uma com os títulos a que pertence; uma
+/// linha de outro título (resposta trocada, cache de outro jogo) não pode valer aqui,
+/// nem como "obtida" nem como alvo de desbloqueio. Como o `xodus-cli` faz.
+fn do_titulo(a: &xau_core::models::Achievement, title_id: u64) -> bool {
+    let id = title_id.to_string();
+    a.title_associations.is_empty() || a.title_associations.iter().any(|t| t.id.as_deref() == Some(id.as_str()))
+}
+
+/// As conquistas de um título, só as que são dele.
+fn do_titulo_lista(list: Vec<xau_core::models::Achievement>, title_id: u64) -> Vec<Achievement> {
+    list.into_iter().filter(|a| do_titulo(a, title_id)).map(map_achievement).collect()
+}
+
 fn map_achievement(a: xau_core::models::Achievement) -> Achievement {
-    let unlocked = a.progress_state.eq_ignore_ascii_case("Achieved");
+    /* REVOGADA NÃO É OBTIDA. O Xbox mantém `Achieved` numa conquista que tirou da conta
+     * (`isRevoked`): contada como obtida, a ponte dizia "já está lá" e nunca a levava de
+     * novo, e o selo aparecia numa conquista que a conta não tem. */
+    let revogada = a.is_revoked.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("true") || r == "1");
+    let unlocked = a.progress_state.eq_ignore_ascii_case("Achieved") && !revogada;
     let gamerscore = a.rewards.iter().find(|r|r.ty.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Gamerscore")))
         .and_then(|r|r.value.as_deref()).and_then(|v|v.parse().ok()).unwrap_or(0);
     let icon_url = a.media_assets.iter().find(|m|m.ty.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Icon")) && m.url.is_some())
@@ -1077,10 +1242,12 @@ async fn bridge_one(
     session: &Session,
     index: &mut std::collections::HashMap<u64, Vec<Achievement>>,
     mut earned: crate::achievement_watch::Earned,
-) {
-    let Some(title_id) = earned.xbox_title else { return };
-    if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid { return; }
+) -> Ponte {
+    let Some(title_id) = earned.xbox_title else { return Ponte::Nada };
+    if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid { return Ponte::Nada; }
     refresh_achievements(worker, session, index, title_id).await;
+    // Sem a lista do título (rede, token): não é "sem par", é "tente de novo".
+    if !index.contains_key(&title_id) { return Ponte::Falhou; }
     /* O NOME EM INGLÊS TAMBÉM: a conquista de repack vem com o nome em português (a página
      * da Steam em `l=brazilian`) e o Xbox responde em inglês. A chave traz appid e apiname. */
     let mut partes = earned.key.splitn(3, ':');
@@ -1089,6 +1256,10 @@ async fn bridge_one(
         (Some("repack" | "steam"), Some(app_id), Some(api)) => nomes_em_ingles(app_id).await.get(api).map(|i| i.title.clone()),
         _ => None,
     };
+    // O vigia do título não anuncia de novo a conquista que está indo por aqui.
+    if let Some(alvo) = index.get(&title_id).and_then(|lista| achar_no_xbox(&unique_achievement_names(lista), &earned.title, ingles.as_deref()).map(|a| a.id.clone())) {
+        worker.ponte.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((title_id, alvo));
+    }
     let report = sync_from_steam(worker, session, index, title_id, &[(earned.title.clone(), ingles)]).await;
     if let Some(confirmed) = report.confirmed.first() {
         earned.xbox_confirmed = true;
@@ -1099,9 +1270,29 @@ async fn bridge_one(
         }
         worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(earned);
         crate::wake::notify();
+        Ponte::Confirmada
     } else if !report.failed.is_empty() {
-        worker.publish(|s| s.status = format!("Xbox nao confirmou a conquista: {}", report.failed.join(", ")));
+        worker.publish(|s| s.status = format!("Xbox nao confirmou a conquista (tento de novo): {}", report.failed.join(", ")));
+        Ponte::Falhou
+    } else {
+        // Antes era silêncio: a conquista saía no jogo, sem selo, e ninguém sabia por quê.
+        let nome = earned.title.clone();
+        worker.publish(move |s| s.status = format!("{nome}: sem conquista de mesmo nome na versão do Xbox, não foi levada"));
+        Ponte::SemPar
     }
+}
+
+/// Como terminou a ida de uma conquista ao Xbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ponte {
+    /// O Xbox confirmou (agora, ou já tinha).
+    Confirmada,
+    /// Não há conquista de mesmo nome lá: tentar de novo não muda nada.
+    SemPar,
+    /// Rede, token ou o Xbox ainda não confirmou: vale tentar de novo.
+    Falhou,
+    /// Não é desta conta ou não tem título: nada a fazer.
+    Nada,
 }
 
 /* O TÍTULO DO XBOX DE QUALQUER JOGO, PELO NOME: o dbox.tools (o mesmo do
@@ -1217,8 +1408,8 @@ async fn refresh_achievements(shared: &Arc<Shared>, session: &Session,
     index: &mut std::collections::HashMap<u64, Vec<Achievement>>, title_id: u64) {
     shared.publish(|s| s.status = "lendo conquistas do jogo".into());
     match session.client.get_achievements_for_title(&session.xuid, &title_id.to_string()).await {
-        Ok(response) if !response.achievements.is_empty() => {
-            index.insert(title_id, response.achievements.into_iter().map(map_achievement).collect());
+        Ok(response) if response.achievements.iter().any(|a| do_titulo(a, title_id)) => {
+            index.insert(title_id, do_titulo_lista(response.achievements, title_id));
             return;
         }
         Err(error) => { let message = short(&error); shared.publish(|s|s.status=message); }
@@ -1532,7 +1723,7 @@ async fn sync_from_steam(
                     if attempt > 0 { tokio::time::sleep(std::time::Duration::from_secs(pause)).await; }
                     session.client.clear_achievements_cache();
                     if let Ok(response) = session.client.get_achievements_for_title(&session.xuid,&title_id.to_string()).await {
-                        confirmed = response.achievements.into_iter().map(map_achievement).find(|a|a.id == target.id && a.unlocked);
+                        confirmed = do_titulo_lista(response.achievements, title_id).into_iter().find(|a|a.id == target.id && a.unlocked);
                         if confirmed.is_some() { break; }
                     }
                 }
@@ -1581,6 +1772,21 @@ fn unique_achievement_names(list: &[Achievement]) -> std::collections::HashMap<S
 #[cfg(test)]
 mod bridge_regressions {
     use super::*;
+    #[test]
+    fn revogada_e_de_outro_titulo_nao_contam() {
+        let linha = |id: &str, estado: &str, revogada: Option<&str>, titulo: u64| -> xau_core::models::Achievement {
+            serde_json::from_value(serde_json::json!({"id": id, "name": format!("Conquista {id}"), "progressState": estado,
+                "isRevoked": revogada, "titleAssociations": [{"id": titulo}]})).unwrap()
+        };
+        let lista = do_titulo_lista(vec![
+            linha("1", "Achieved", None, 42),
+            linha("2", "Achieved", Some("true"), 42),
+            linha("3", "Achieved", None, 43),
+            linha("4", "NotStarted", None, 42),
+        ], 42);
+        let ids: Vec<(&str, bool)> = lista.iter().map(|a| (a.id.as_str(), a.unlocked)).collect();
+        assert_eq!(ids, vec![("1", true), ("2", false), ("4", false)]);
+    }
     #[test]
     fn ambiguous_names_never_choose_the_first_achievement() {
         let list = vec![Achievement { id:"1".into(), name:"Vitoria!".into(), ..Default::default() },

@@ -7,6 +7,13 @@ use serde_json::{json, Value};
 use std::net::{SocketAddr, IpAddr, Ipv6Addr};
 
 pub(super) const MARKER: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+/* A SINALIZAÇÃO CAIR NÃO É O FIM DA SESSÃO. O canal com o Parsec só serve para combinar a
+ * conexão; quem já está conectado fala direto com o outro PC. Um envio que falha porque o
+ * canal caiu tem estas mensagens, e quem chama reconecta em vez de encerrar tudo. */
+pub(super) const SEM_CANDIDATO: &str = "Não foi possível enviar o candidato de conexão.";
+pub(super) const SEM_RESPOSTA: &str = "Não foi possível responder à conexão.";
+pub(super) const SEM_SINAL: &str = "A sinalização do host foi interrompida.";
+pub(super) fn sinal_caiu(erro: &str) -> bool { [SEM_CANDIDATO, SEM_RESPOSTA, SEM_SINAL].contains(&erro) }
 pub(super) async fn servers() -> Vec<SocketAddr> {
     let mut result = Vec::new();
     for name in ["stun.l.google.com:19302", "stun.cloudflare.com:3478"] {
@@ -21,13 +28,13 @@ pub(super) fn candidate(signal: &Client, attempt: &str, to: &str, addr: SocketAd
     signal.send("candex", &Candex { attempt_id: attempt, to, data: CandidateData {
         base: HostDataBase::default(), ip: if ready { "1.2.3.4".into() } else { addr.ip().to_string() },
         port: if ready { 1234 } else { addr.port() }, lan, from_stun: stun, sync: ready,
-    }}).map_err(|_| "Não foi possível enviar o candidato de conexão.".into())
+    }}).map_err(|_| SEM_CANDIDATO.into())
 }
 pub(super) fn answer(signal: &Client, attempt: &str, to: &str, creds: Option<&Credentials>) -> Result<()> {
     let empty = lowlat_kessel::message::no_credentials();
     signal.send("answer", &Answer { approved: creds.is_some(), attempt_id: attempt, to,
         data: AnswerData { base: HostDataBase::default(), creds: creds.unwrap_or(&empty) },
-    }).map_err(|_| "Não foi possível responder à conexão.".into())
+    }).map_err(|_| SEM_RESPOSTA.into())
 }
 
 fn video(seam: &Admission, config: &Config) -> Value {
@@ -63,7 +70,8 @@ pub(super) fn user_data(seam: &mut Admission, config: &Config, guest: u32, id: u
             if let Some(first) = parsed.pointer("/video/0") {
                 if let Some(live) = seam.video() {
                     let mbps = first.get("encoderMaxBitrate").and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(live.bitrate_mbps).clamp(5.0,config.bitrate as f64);
-                    let fps = first.get("encoderFPS").and_then(Value::as_u64).unwrap_or(live.fps as u64).min(if config.fps == 0 { 240 } else { config.fps } as u64) as u32;
+                    // Zero (ou quase) vindo do outro lado pararia o codificador: o mínimo é 15.
+                    let fps = pedido_de_fps(first.get("encoderFPS").and_then(Value::as_u64), live.fps, config.fps);
                     seam.set_video(lowlat_host::stream::LiveVideo { bitrate_mbps: mbps, fps, ..live });
                 }
             }
@@ -71,6 +79,11 @@ pub(super) fn user_data(seam: &mut Admission, config: &Config, guest: u32, id: u
         }
         _ => {} // Clipboard e atenção segura não são habilitados nesta integração.
     }
+}
+/// Os quadros que o dono pediu, dentro do que este PC escolheu (`limite`; 0 = acompanhar a tela).
+fn pedido_de_fps(pedido: Option<u64>, atual: u32, limite: u32) -> u32 {
+    let teto = if limite == 0 { 240 } else { limite.max(15) } as u64;
+    pedido.unwrap_or(atual as u64).clamp(15, teto) as u32
 }
 fn finite(n: f32) -> f32 { if n.is_finite() { n } else { 0.0 } }
 fn metrics(c: &lowlat_host::admission::ChannelMetrics, network: f32, cg: u32) -> Value {
@@ -95,5 +108,14 @@ mod tests {
     fn telemetry_is_json_numeric_even_when_a_peer_has_no_samples() {
         let v = metrics(&Default::default(),f32::NAN,0);
         assert_eq!(v["networkLatency"].as_f64(),Some(0.0)); assert!(v["bitrate"].is_number());
+    }
+    #[test]
+    fn o_pedido_de_quadros_nunca_para_o_codificador_e_a_queda_do_sinal_e_reconhecida() {
+        assert_eq!(pedido_de_fps(Some(0),60,60),15);
+        assert_eq!(pedido_de_fps(Some(500),60,60),60);
+        assert_eq!(pedido_de_fps(Some(500),60,0),240);
+        assert_eq!(pedido_de_fps(None,90,120),90);
+        assert!(sinal_caiu(SEM_SINAL) && sinal_caiu(SEM_CANDIDATO) && sinal_caiu(SEM_RESPOSTA));
+        assert!(!sinal_caiu("O lowlat encerrou a transmissão (código 3)."));
     }
 }

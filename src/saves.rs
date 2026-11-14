@@ -935,6 +935,16 @@ fn conteiner_e_pasta(conteiner: &str, pasta: &str) -> bool {
     !p.is_empty() && (c == p || c.ends_with(&p) && c.len() - p.len() <= 8)
 }
 
+/// O contêiner termina no número da conta ("PlayerProfiles/2535425183097761") e o arquivo do
+/// PC está numa pasta irmã de outro nome ("PlayerProfiles\\Public"): é o perfil do Baldur's
+/// Gate 3, que no Xbox leva o número da conta e no PC se chama `Public`.
+fn pasta_da_conta(conteiner: &str, f: &Path) -> bool {
+    let mut pedacos = conteiner.rsplit(['/', '\\']);
+    let (conta, mae) = (pedacos.next().unwrap_or(""), pedacos.next().unwrap_or(""));
+    conta.len() >= 8 && conta.chars().all(|c| c.is_ascii_digit()) && !mae.is_empty()
+        && f.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| miolo(&n.to_string_lossy()) == miolo(mae))
+}
+
 /* PARA CADA BLOB DO XBOX, O ARQUIVO DO PC QUE É ELE.
  *
  * 1. Pelo nome (igual, ou igual sem a extensão: "GameData_Slot0v011" é o `.sav` do Code Vein).
@@ -957,10 +967,10 @@ fn casar(blobs: &[(String, String, PathBuf)], pc: &[PathBuf]) -> Vec<(usize, Pat
         let caminho = c.contains('/') || c.contains('\\');
         let achado = match por_nome.len() {
             0 => None,
-            1 if !caminho || conteiner_e_pasta(c, &pasta_de(por_nome[0])) => Some(por_nome[0]),
+            1 if !caminho || conteiner_e_pasta(c, &pasta_de(por_nome[0])) || pasta_da_conta(c, por_nome[0]) => Some(por_nome[0]),
             1 => None,
             _ => {
-                let na_pasta: Vec<&&PathBuf> = por_nome.iter().filter(|f| conteiner_e_pasta(c, &pasta_de(f))).collect();
+                let na_pasta: Vec<&&PathBuf> = por_nome.iter().filter(|f| conteiner_e_pasta(c, &pasta_de(f)) || pasta_da_conta(c, f)).collect();
                 (na_pasta.len() == 1).then(|| *na_pasta[0])
             }
         };
@@ -975,8 +985,15 @@ fn casar(blobs: &[(String, String, PathBuf)], pc: &[PathBuf]) -> Vec<(usize, Pat
     for (i, (c, _, _)) in blobs.iter().enumerate() {
         if v.iter().any(|(k, _)| *k == i) || blobs.iter().filter(|b| &b.0 == c).count() != 1 { continue; }
         let alvo = ultimo(c).to_lowercase();
+        /* O NÚMERO NA FRENTE DO CONTÊINER NÃO É DO NOME. O Lies of P grava no Xbox
+         * `2909053857SaveData-1_Character_1` e no PC `SaveData-1_Character_1.sav`, o mesmo
+         * arquivo (conferido: o mesmo cabeçalho GVAS dos dois lados). Sem tirar o número,
+         * nada casava e a ficha dizia "outro formato". */
+        let sem_numero = alvo.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        let sem_numero = if alvo.len() - sem_numero.len() >= 6 && !sem_numero.is_empty() { sem_numero } else { alvo.as_str() };
+        let e_ele = |n: &str| n == alvo || n == sem_numero;
         let candidatos: Vec<&PathBuf> = pc.iter()
-            .filter(|f| !usados.contains(*f) && (nome(f).to_lowercase() == alvo || sem_extensao(&nome(f)).to_lowercase() == alvo)).collect();
+            .filter(|f| !usados.contains(*f) && (e_ele(&nome(f).to_lowercase()) || e_ele(&sem_extensao(&nome(f)).to_lowercase()))).collect();
         if let [f] = candidatos[..] {
             usados.insert(f.clone());
             v.push((i, f.clone()));
@@ -1221,7 +1238,11 @@ fn levantar_cancelavel(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: Option<Cance
              * novo só fora do modo local, e só se a cópia não for recente; o novo vai para a
              * mesma pasta, e a próxima ficha já abre com ele. */
             let dir = pasta_todos().join(nome_de_pasta(&t.nome));
-            let idade = std::fs::metadata(dir.join("index.json")).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
+            /* A CÓPIA BAIXADA É DE UMA CONTA. A pasta leva só o nome do jogo: depois de trocar
+             * de conta do Xbox, o save da conta anterior aparecia como o desta e, com a nuvem
+             * fora do ar, era o que ia para o PC. A cópia de outra conta não conta como cópia. */
+            let de_outra_conta = nuvem.is_some_and(|n| !copia_da_conta(&dir, &n.conta));
+            let idade = std::fs::metadata(dir.join("index.json")).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).filter(|_| !de_outra_conta);
             let tem_copia = idade.is_some();
             let consultar = match modo {
                 ModoXbox::Local => false,
@@ -1238,9 +1259,12 @@ fn levantar_cancelavel(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: Option<Cance
                     // (e fica carimbada de agora, para as próximas fichas nem perguntarem).
                     if tem_copia && !n.mudou(&t, &dir)? {
                         let _ = std::fs::File::options().write(true).open(dir.join("index.json")).and_then(|f| f.set_modified(SystemTime::now()));
+                        carimbar_conta(&dir, &n.conta);
                         return copia();
                     }
-                    baixar_na_copia(n, &t, &dir)
+                    let baixado = baixar_na_copia(n, &t, &dir)?;
+                    carimbar_conta(&baixado.1, &n.conta);
+                    Ok(baixado)
                 });
                 match da_nuvem {
                     // A nuvem falhou, mas há a cópia baixada antes: ela continua valendo.
@@ -1349,6 +1373,27 @@ fn pasta_baixada_pelo_nome(jogo: &Jogo) -> Option<String> {
         .find(|n| alvos.contains(&normalizar(n)))
 }
 
+/// O arquivo que diz de que conta do Xbox é a cópia baixada numa pasta.
+const MARCA_CONTA: &str = "conta.vitrine";
+
+fn carimbar_conta(dir: &Path, conta: &str) {
+    let _ = std::fs::write(dir.join(MARCA_CONTA), conta.trim());
+}
+
+/// A cópia baixada em `dir` é desta conta? Sem a marca (baixada antes de ela existir), vale.
+fn copia_da_conta(dir: &Path, conta: &str) -> bool {
+    std::fs::read_to_string(dir.join(MARCA_CONTA)).map_or(true, |c| c.trim().eq_ignore_ascii_case(conta.trim()))
+}
+
+/// Os dois arquivos têm os mesmos bytes.
+fn iguais(a: &Path, b: &Path) -> bool {
+    let tamanho = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
+    match (tamanho(a), tamanho(b)) {
+        (Some(x), Some(y)) if x == y => std::fs::read(a).ok().zip(std::fs::read(b).ok()).is_some_and(|(x, y)| x == y),
+        _ => false,
+    }
+}
+
 /// Devolve o índice e a pasta onde o save ficou.
 fn baixar_na_copia(nuvem: &Nuvem, t: &XboxTitulo, dir: &Path) -> Result<(serde_json::Value, PathBuf), String> {
     let novo = dir.with_extension("baixando");
@@ -1412,6 +1457,11 @@ fn transferir(lev: &Levantamento, de: &Fonte, para: &Fonte, nuvem: Option<&Nuvem
                     .map(|(i, (_, b, _))| (i, raiz.join(format!("{b}{}", p.extensao)))).collect();
             }
             if pares.is_empty() { return Err("nada do save do Xbox serve no PC".into()); }
+            /* SÓ O QUE MUDOU. Tudo era copiado de novo a cada vez, e cada cópia ganha a data
+             * de agora: o save do PC passava a parecer mais novo que o da nuvem mesmo sem
+             * ninguém ter jogado, e o Steam Cloud via "mudança" em arquivo igual. */
+            pares.retain(|(i, arquivo)| !iguais(&bl[*i].2, arquivo));
+            if pares.is_empty() { return Ok(String::new()); }
             let backup = pasta_backup(&lev.jogo, para.origem);
             copiar_para_backup(&para.pc_arquivos, &para.raizes, &backup).map_err(|e| format!("backup: {e}"))?;
             for (i, arquivo) in &pares {
@@ -1430,39 +1480,66 @@ fn transferir(lev: &Levantamento, de: &Fonte, para: &Fonte, nuvem: Option<&Nuvem
             let dir = std::env::temp_dir().join("vitrine-saves").join(format!("{}-enviar", t.scid));
             let _ = std::fs::remove_dir_all(&dir);
             let index = nuvem.baixar(t, &dir)?;
+            // A pasta de trabalho tem o save inteiro da conta: não fica no disco depois.
+            let limpar = |r: Result<String, String>| { let _ = std::fs::remove_dir_all(&dir); r };
+            let bl = blobs(&index, &dir);
+            let mut pares = casar(&bl, &de.pc_arquivos);
+            if pares.is_empty() { return limpar(Err("o save do PC não casa com o do Xbox (sem contêiner para gravar)".into())); }
+            /* SÓ OS CONTÊINERES QUE MUDARAM. Antes todos os que casavam eram enviados de novo
+             * a cada jogo fechado (dezenas, num Cyberpunk), iguais ou não: minutos de envio e
+             * a data de TODOS os saves da nuvem trocada pela de agora. */
+            pares.retain(|(i, arquivo)| !iguais(arquivo, &bl[*i].2));
+            if pares.is_empty() { return limpar(Ok(String::new())); }
             // O backup do Xbox é o que estava na nuvem.
             let backup = pasta_backup(&lev.jogo, Origem::Xbox);
-            copiar_para_backup(&arquivos_de(&dir), std::slice::from_ref(&dir), &backup).map_err(|e| format!("backup: {e}"))?;
-            let bl = blobs(&index, &dir);
-            let pares = casar(&bl, &de.pc_arquivos);
-            if pares.is_empty() { return Err("o save do PC não casa com o do Xbox (sem contêiner para gravar)".into()); }
+            if let Err(e) = copiar_para_backup(&arquivos_de(&dir), std::slice::from_ref(&dir), &backup) { return limpar(Err(format!("backup: {e}"))); }
             let mut conteineres: Vec<String> = Vec::new();
             for (i, arquivo) in &pares {
-                std::fs::copy(arquivo, &bl[*i].2).map_err(|e| e.to_string())?;
+                if let Err(e) = std::fs::copy(arquivo, &bl[*i].2) { return limpar(Err(e.to_string())); }
                 if !conteineres.contains(&bl[*i].0) { conteineres.push(bl[*i].0.clone()); }
             }
-            for c in &conteineres { nuvem.enviar(t, &dir, c)?; }
-            Ok(format!("{} arquivos do {} na nuvem do Xbox", pares.len(), de.origem.rotulo()))
+            for (n, c) in conteineres.iter().enumerate() {
+                if let Err(e) = nuvem.enviar(t, &dir, c) {
+                    // Parte já subiu: quem lê precisa saber que a nuvem ficou com uma mistura.
+                    return limpar(Err(if n == 0 { e } else { format!("{n} de {} partes do save subiram e o envio parou ({}); o que estava na nuvem ficou guardado em {}", conteineres.len(), explicar(&e), backup.display()) }));
+                }
+            }
+            limpar(Ok(format!("{} arquivos do {} na nuvem do Xbox", pares.len(), de.origem.rotulo())))
         }
         _ => {
             // PC ↔ Steam ↔ Hydra: mesmo nome, mesmo lugar relativo.
             let raiz = para.raizes.first().cloned().or_else(|| para.pasta_nova.clone()).ok_or("sem pasta de destino")?;
             let backup = pasta_backup(&lev.jogo, para.origem);
             copiar_para_backup(&para.pc_arquivos, &para.raizes, &backup).map_err(|e| format!("backup: {e}"))?;
+            let pares = pares_do_pc(de, para, &raiz);
             let mut n = 0;
-            for f in &de.pc_arquivos {
-                let nome = f.file_name().unwrap_or_default();
-                let alvo = para.pc_arquivos.iter().find(|g| g.file_name() == Some(nome)).cloned().unwrap_or_else(|| {
-                    let rel = de.raizes.iter().find_map(|r| f.strip_prefix(r).ok()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(nome));
-                    raiz.join(rel)
-                });
+            for (f, alvo) in &pares {
+                if iguais(f, alvo) { continue; }
                 if let Some(p) = alvo.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
-                std::fs::copy(f, &alvo).map_err(|e| e.to_string())?;
+                std::fs::copy(f, alvo).map_err(|e| e.to_string())?;
                 n += 1;
             }
+            if n == 0 { return Ok(String::new()); }
             Ok(format!("{n} arquivos do {} no {}", de.origem.rotulo(), para.origem.rotulo()))
         }
     }
+}
+
+/* ENTRE DUAS PASTAS DO PC, O ARQUIVO VAI PARA O MESMO LUGAR. Antes valia o primeiro arquivo
+ * de mesmo NOME no destino: num jogo com uma pasta por save e o mesmo nome em todas (o
+ * `sav.dat` do Cyberpunk), todos os saves iam parar em cima de um só. Agora: o mesmo caminho
+ * relativo; o nome sozinho só quando ele é único dos dois lados; senão, um arquivo novo. */
+fn pares_do_pc(de: &Fonte, para: &Fonte, raiz: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let nome_de = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let unico = |lista: &[PathBuf], nome: &str| lista.iter().filter(|g| nome_de(g) == nome).count() == 1;
+    de.pc_arquivos.iter().map(|f| {
+        let rel = de.raizes.iter().find_map(|r| f.strip_prefix(r).ok()).filter(|r| !r.as_os_str().is_empty()).map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(f.file_name().unwrap_or_default()));
+        let nome = nome_de(f);
+        let no_lugar = para.raizes.iter().map(|r| r.join(&rel)).find(|a| para.pc_arquivos.contains(a));
+        let pelo_nome = || (unico(&de.pc_arquivos, &nome) && unico(&para.pc_arquivos, &nome)).then(|| para.pc_arquivos.iter().find(|g| nome_de(g) == nome).cloned()).flatten();
+        (f.clone(), no_lugar.or_else(pelo_nome).unwrap_or_else(|| raiz.join(&rel)))
+    }).collect()
 }
 
 /// Antes de jogar: põe o save escolhido onde a versão que abre lê.
@@ -1478,6 +1555,11 @@ pub fn aplicar(lev: &Levantamento, escolha: usize) -> Result<String, String> {
     transferir(lev, de, &para, nuvem.as_ref())
 }
 
+/// `a` é de depois de `b`? Sem data de um dos lados não se sabe, e a troca segue.
+fn mais_novo(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a > b)
+}
+
 /// Depois de jogar: o save da versão jogada vai para as outras origens que já tinham save.
 pub fn sincronizar(jogo: &Jogo) -> Result<String, String> {
     // A versão da loja manda o save para a nuvem ao fechar: dá tempo a ela.
@@ -1488,6 +1570,14 @@ pub fn sincronizar(jogo: &Jogo) -> Result<String, String> {
     let nuvem = sessao();
     let mut feitos = Vec::new();
     for para in lev.fontes.iter().filter(|f| f.origem != destino) {
+        /* O MAIS NOVO NÃO É TROCADO PELO MAIS VELHO. O save da versão jogada ia para as outras
+         * origens sem olhar a data: abrir o jogo no PC e fechar sem salvar mandava o save
+         * velho do PC por cima do progresso feito no console; e na versão da loja, que sobe
+         * o save sozinha depois de fechar, a nuvem ainda antiga descia por cima do PC. */
+        if mais_novo(para.quando, de.quando) {
+            feitos.push(format!("{}: mantido, o save de lá é mais novo que o desta versão", para.origem.rotulo()));
+            continue;
+        }
         match transferir(&lev, &de, para, nuvem.as_ref()) {
             Ok(m) if !m.is_empty() => feitos.push(m),
             Ok(_) => {}
@@ -1530,6 +1620,11 @@ fn nome_de_pasta(nome: &str) -> String {
     s.trim().trim_end_matches('.').trim().to_string()
 }
 
+/// Quantos arquivos de save a cópia baixada tem (pelo índice; a marca da conta não conta).
+fn n_blobs(dir: &Path) -> usize {
+    std::fs::read(dir.join("index.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map_or(0, |i| blobs(&i, dir).len())
+}
+
 /// Baixa o save da nuvem de todos os títulos da conta para `pasta_todos()`.
 /// O que já tem `index.json` na pasta não é baixado de novo; o que falhou, sim.
 /// `avisar` recebe o andamento a cada título.
@@ -1561,12 +1656,12 @@ pub fn baixar_todos(avisar: &(dyn Fn(Lote) + Sync)) -> Lote {
                 let dir = pasta.join(nome_de_pasta(&nome));
                 let resultado: Result<(), String> = if scid.is_empty() || pfn.is_empty() {
                     Err(String::new())
-                } else if dir.join("index.json").is_file() {
+                } else if dir.join("index.json").is_file() && copia_da_conta(&dir, &nuvem.conta) {
                     Ok(())
                 } else {
                     let titulo = XboxTitulo { scid: scid.into(), pfn: pfn.into(), nome: nome.clone() };
                     match nuvem.baixar(&titulo, &dir) {
-                        Ok(_) => Ok(()),
+                        Ok(_) => { carimbar_conta(&dir, &nuvem.conta); Ok(()) }
                         Err(e) => {
                             // Pasta vazia de uma falha: some, para a próxima vez tentar de novo.
                             if std::fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) { let _ = std::fs::remove_dir(&dir); }
@@ -1582,9 +1677,9 @@ pub fn baixar_todos(avisar: &(dyn Fn(Lote) + Sync)) -> Lote {
                     Err(e) if e.is_empty() => { l.pulados += 1; rel.push(format!("{nome}\tsem versão de PC/Windows")); }
                     Err(e) => { l.falhas += 1; rel.push(format!("{nome}\terro: {e}")); }
                     // Já baixado antes ou agora: conta pelo que está na pasta.
-                    Ok(_) if arquivos_de(&dir).len() > 1 => {
+                    Ok(_) if n_blobs(&dir) > 0 => {
                         l.com_save += 1;
-                        rel.push(format!("{nome}\t{} arquivos", arquivos_de(&dir).len() - 1));
+                        rel.push(format!("{nome}\t{} arquivos", n_blobs(&dir)));
                     }
                     Ok(_) => { l.vazios += 1; rel.push(format!("{nome}\tnuvem vazia")); }
                 }
@@ -2299,7 +2394,127 @@ mod tests {
         for j in &jogos {
             let par = nuvem.titulo(j);
             println!("{:<10} {:<48} → {}", if j.alvo.starts_with("steam") { "Steam" } else if j.alvo.starts_with("xbox") { "Loja" } else { "Repack" },
-                j.nome, par.map_or("— sem par".to_string(), |t| format!("{} [{}]", t.nome, t.pfn)));
+                j.nome, par.as_ref().map_or("— sem par".to_string(), |t| format!("{} [{}]", t.nome, t.pfn)));
+            if par.is_none() {
+                // Os títulos da conta de nome parecido (a primeira palavra comprida), para ver por que não casou.
+                let n = normalizar(&j.nome);
+                let chave = n.split(' ').find(|p| p.len() >= 4).unwrap_or("").to_string();
+                for t in nuvem.titulos.iter().filter(|t| !chave.is_empty() && normalizar(texto(t, "name")).contains(&chave)) {
+                    println!("             ? {} · pfn={} scid={} devices={} titleId={} productId={}", texto(t, "name"), !texto(t, "pfn").is_empty(), !texto(t, "scid").is_empty(), t["devices"], texto(t, "titleId"), texto(t, "productId"));
+                }
+            }
         }
+    }
+
+    /// O que a ficha de cada jogo da Steam instalado mostra, só com o que já está neste PC
+    /// (a sessão guardada e os saves do Xbox já baixados): `-- --ignored fichas_dos_instalados --nocapture`.
+    #[test]
+    #[ignore = "lê os saves deste PC e a sessão guardada do Xbox (sem rede)"]
+    fn fichas_dos_instalados() {
+        for g in crate::installed::steam_games() {
+            let jogo = Jogo { nome: g.name, alvo: g.target, steam_id: g.app_id, pasta: Some(g.install_dir), ..Default::default() };
+            let lev = levantar_com(&jogo, ModoXbox::Local);
+            let fontes: Vec<String> = lev.fontes.iter().map(|f| format!("{} [{}]", f.rotulo, f.arquivos)).collect();
+            println!("{:<34} {} {}", jogo.nome, fontes.join(" | "), if lev.aviso.is_empty() { String::new() } else { format!("· AVISO: {}", lev.aviso) });
+            // Do save do Xbox, quantos arquivos têm par no PC.
+            if let Some(x) = lev.fontes.iter().find(|f| f.origem == Origem::Xbox) {
+                let dir = &x.raizes[0];
+                let index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
+                let bl = blobs(&index, dir);
+                let pc: Vec<PathBuf> = lev.fontes.iter().filter(|f| f.origem != Origem::Xbox).flat_map(|f| f.pc_arquivos.clone()).collect();
+                let pares = casar(&bl, &pc);
+                println!("    Xbox: {} blobs, {} com par no PC ({} arquivos no PC)", bl.len(), pares.len(), pc.len());
+                for (i, (c, b, _)) in bl.iter().enumerate().filter(|(i, _)| !pares.iter().any(|(k, _)| k == i)).take(6) { println!("      sem par #{i}: {c} / {b}"); }
+            }
+        }
+    }
+
+    /// Lies of P: o contêiner traz um número na frente do nome do arquivo do PC.
+    #[test]
+    fn conteiner_com_numero_na_frente_e_perfil_com_o_numero_da_conta() {
+        let bl: Vec<(String, String, PathBuf)> = ["2909053857Account_1", "2909053857OptionSlot", "2909053857SaveData-1_Character_1"]
+            .iter().enumerate().map(|(i, c)| (c.to_string(), "Data".to_string(), PathBuf::from(format!("x{i}")))).collect();
+        let pasta = PathBuf::from(r"C:\Jogo\LiesofP\Saved\SaveGames\1605541763");
+        let pc = vec![pasta.join("Account_1.sav"), pasta.join("OptionSlot.sav"), pasta.join("SaveData-1_Character_1.sav"), pasta.join("SaveData-1_Character_2.sav")];
+        let pares = casar(&bl, &pc);
+        assert_eq!(pares, vec![(0, pc[0].clone()), (1, pc[1].clone()), (2, pc[2].clone())]);
+        // Um número curto faz parte do nome ("2077Save"), e o nome só de números não vira vazio.
+        let bl = vec![("2077Save".to_string(), "Data".to_string(), PathBuf::from("x")), ("1234567890".to_string(), "Data".to_string(), PathBuf::from("y"))];
+        assert!(casar(&bl, &[PathBuf::from(r"C:\a\Save.sav"), PathBuf::from(r"C:\a\outro.sav")]).is_empty());
+
+        // Baldur's Gate 3: o perfil fica na pasta com o número da conta no Xbox e em `Public` no PC.
+        let bl = vec![
+            ("PlayerProfiles/2535425183097761".to_string(), "profile8.lsf".to_string(), PathBuf::from("p")),
+            ("Savegames/Story/Tav-1__AutoSave_0".to_string(), "AutoSave_0.lsv".to_string(), PathBuf::from("q")),
+        ];
+        let raiz = PathBuf::from(r"C:\Users\x\AppData\Local\Larian Studios\Baldur's Gate 3\PlayerProfiles\Public");
+        let pc = vec![raiz.join("profile8.lsf"), raiz.join("Savegames").join("Story").join("Outro-2__AutoSave_0").join("AutoSave_0.lsv")];
+        assert_eq!(casar(&bl, &pc), vec![(0, pc[0].clone())], "o perfil casa; o save de outro personagem continua de fora");
+    }
+
+    fn pasta_de_teste(nome: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vitrine-saves-teste-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Uma pasta por save e o mesmo nome de arquivo em todas: cada um vai para a pasta dele.
+    #[test]
+    fn saves_de_mesmo_nome_em_pastas_diferentes_nao_caem_no_mesmo_arquivo() {
+        let base = pasta_de_teste("mesmo-nome");
+        let (a, b) = (base.join("pc"), base.join("hydra"));
+        for (raiz, slots) in [(&a, vec!["Slot1", "Slot2", "Slot3"]), (&b, vec!["Slot1", "Slot2"])] {
+            for slot in slots {
+                std::fs::create_dir_all(raiz.join(slot)).unwrap();
+                std::fs::write(raiz.join(slot).join("sav.dat"), format!("{slot} de {}", raiz.display())).unwrap();
+            }
+            std::fs::write(raiz.join("opcoes.ini"), b"x").unwrap();
+        }
+        let de = nova_fonte(Origem::Pc, vec![a.clone()], "");
+        let para = nova_fonte(Origem::Hydra, vec![b.clone()], "");
+        let pares = pares_do_pc(&de, &para, &b);
+        let destino = |rel: &str| pares.iter().find(|(f, _)| *f == a.join(rel)).map(|(_, d)| d.clone()).unwrap();
+        assert_eq!(destino("Slot1\\sav.dat"), b.join("Slot1").join("sav.dat"));
+        assert_eq!(destino("Slot2\\sav.dat"), b.join("Slot2").join("sav.dat"));
+        assert_eq!(destino("Slot3\\sav.dat"), b.join("Slot3").join("sav.dat"), "o save que só existe na origem vira uma pasta nova");
+        assert_eq!(destino("opcoes.ini"), b.join("opcoes.ini"));
+        let alvos: std::collections::HashSet<&PathBuf> = pares.iter().map(|(_, d)| d).collect();
+        assert_eq!(alvos.len(), pares.len(), "dois arquivos nunca vão para o mesmo destino");
+
+        // O nome sozinho só vale quando é único dos dois lados (a pasta mudou de nome).
+        let (c, d) = (base.join("um"), base.join("outro"));
+        std::fs::create_dir_all(c.join("perfil-a")).unwrap();
+        std::fs::create_dir_all(d.join("perfil-b")).unwrap();
+        std::fs::write(c.join("perfil-a").join("jogo.sav"), b"1").unwrap();
+        std::fs::write(d.join("perfil-b").join("jogo.sav"), b"2").unwrap();
+        let pares = pares_do_pc(&nova_fonte(Origem::Pc, vec![c.clone()], ""), &nova_fonte(Origem::Steam, vec![d.clone()], ""), &d);
+        assert_eq!(pares, vec![(c.join("perfil-a").join("jogo.sav"), d.join("perfil-b").join("jogo.sav"))]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// O save mais novo de outra origem não é trocado pelo da versão jogada, mais velho.
+    #[test]
+    fn o_mais_novo_fica_e_o_igual_nao_e_copiado_de_novo() {
+        let (cedo, tarde) = (UNIX_EPOCH + Duration::from_secs(1_000), UNIX_EPOCH + Duration::from_secs(2_000));
+        assert!(mais_novo(Some(tarde), Some(cedo)));
+        assert!(!mais_novo(Some(cedo), Some(tarde)));
+        assert!(!mais_novo(Some(cedo), Some(cedo)));
+        // Sem data de um dos lados não dá para dizer: a sincronização segue como antes.
+        assert!(!mais_novo(None, Some(cedo)) && !mais_novo(Some(tarde), None));
+
+        let base = pasta_de_teste("iguais");
+        std::fs::write(base.join("a"), b"mesmo conteudo").unwrap();
+        std::fs::write(base.join("b"), b"mesmo conteudo").unwrap();
+        std::fs::write(base.join("c"), b"outro conteudo").unwrap();
+        assert!(iguais(&base.join("a"), &base.join("b")));
+        assert!(!iguais(&base.join("a"), &base.join("c")), "mesmo tamanho, bytes diferentes");
+        assert!(!iguais(&base.join("a"), &base.join("nao-existe")));
+
+        // A cópia baixada de outra conta não vale; a de antes da marca, sim.
+        assert!(copia_da_conta(&base, "conta-a"));
+        carimbar_conta(&base, "Conta-A");
+        assert!(copia_da_conta(&base, "conta-a") && !copia_da_conta(&base, "conta-b"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

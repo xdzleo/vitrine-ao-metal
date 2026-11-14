@@ -11,7 +11,14 @@ impl Handle {
     pub fn start(config: Config, session: Zeroizing<String>, events: mpsc::UnboundedSender<HostEvent>) -> Self {
         let (tx, rx) = mpsc::channel(16);
         let task = tokio::spawn(async move {
-            let result = run(config,session,rx,&events).await;
+            /* A TRANSMISSÃO QUE CAI POR DENTRO TAMBÉM AVISA. Sem isto, uma falha interna
+             * terminava a tarefa sem dizer "parou": a tela seguia em "Parar transmissão", o
+             * botão respondia "o host já encerrou" e só reabrir o Tungsten resolvia. */
+            let avisos = events.clone();
+            let result = match tokio::spawn(async move { run(config,session,rx,&avisos).await }).await {
+                Ok(result) => result,
+                Err(_) => Err("A transmissão parou por uma falha interna. Inicie de novo.".into()),
+            };
             let _ = events.send(HostEvent::Stopped(result));
         });
         Self { tx, task }
@@ -57,7 +64,7 @@ impl Host {
             name:self.config.name.clone(),desc:"Tungsten · lowlat".into(),game_id:String::new(),secret:String::new(),
             max_players:self.config.guests as u32,players:self.seam.guests().len() as u32,is_public:false,guests:Vec::new() }
     }
-    fn advertise(&self, signal: &Client) -> Result<()> { signal.send("conn_update",&self.advertisement()).map_err(|_| "A sinalização do host foi interrompida.".into()) }
+    fn advertise(&self, signal: &Client) -> Result<()> { signal.send("conn_update",&self.advertisement()).map_err(|_| protocol::SEM_SINAL.into()) }
     fn people(&self, events: &mpsc::UnboundedSender<HostEvent>) {
         let guests = self.seam.guests().iter().map(|g| Guest {number:g.number,name:self.peers.get(&g.attempt).map(|p|p.1.clone()).unwrap_or_else(||format!("convidado {}",g.number)),latency:g.metrics.network_ms}).collect();
         let mut pending:Vec<_> = self.waiting.values().map(|w|Pending {id:w.offer.attempt_id.clone(),name:display_name(&w.offer)}).collect();
@@ -160,17 +167,21 @@ async fn run(config: Config, session: Zeroizing<String>, mut commands: mpsc::Rec
         };
         if let Ok(Err(lowlat_kessel::Error::Upgrade(Some(401|403)))) = &opened { host.stop(None).await; return Err("A sessão Parsec expirou ou foi recusada. Entre novamente na sua conta.".into()); }
         if let Ok(Ok(mut signal)) = opened {
-            backoff.reset(); let _ = signal.send_text("__ping__"); host.advertise(&signal)?;
+            backoff.reset(); let _ = signal.send_text("__ping__");
+            // `Ok(true)`: pediram para parar. `Ok(false)` ou um erro de envio: o canal com o
+            // Parsec caiu, e o laço de fora reconecta com os convidados ainda ligados.
+            let fim: Result<bool> = async {
+            host.advertise(&signal)?;
             let _ = events.send(HostEvent::Online);
             let mut report = Instant::now();
             loop {
                 tokio::select! {
                     command = commands.recv() => {
-                        if command.is_none() || host.command(command.unwrap(),Some(&signal))? { host.stop(Some(&signal)).await; return Ok(()); }
+                        if command.is_none() || host.command(command.unwrap(),Some(&signal))? { host.stop(Some(&signal)).await; return Ok(true); }
                         host.people(events);
                     }
                     message = signal.recv() => {
-                        let Some(message) = message else { break };
+                        let Some(message) = message else { return Ok(false) };
                         match message.action.as_str() {
                             "offer_relay" => if let Ok(offer) = serde_json::from_value::<OfferRelay>(message.payload) {
                                 if host.peers.contains_key(&offer.attempt_id) || host.waiting.contains_key(&offer.attempt_id) { continue; }
@@ -184,7 +195,7 @@ async fn run(config: Config, session: Zeroizing<String>, mut commands: mpsc::Rec
                             "offer_cancel_relay" => if let Ok(cancel) = serde_json::from_value::<CancelRelay>(message.payload) {
                                 host.waiting.remove(&cancel.attempt_id);host.seam.end_connection(&cancel.attempt_id);host.peers.remove(&cancel.attempt_id);host.people(events);
                             },
-                            "close" => break,
+                            "close" => return Ok(false),
                             _ => {}
                         }
                     }
@@ -194,6 +205,13 @@ async fn run(config: Config, session: Zeroizing<String>, mut commands: mpsc::Rec
                 let expired:Vec<_> = host.waiting.iter().filter(|(_,w)| w.at.elapsed()>=Duration::from_secs(30)).map(|(id,_)|id.clone()).collect();
                 for id in expired { host.command(Command::Reject(id),Some(&signal))?;host.people(events); }
                 if report.elapsed()>=Duration::from_secs(2) { protocol::roster(&mut host.seam);host.people(events);report=Instant::now(); }
+            }
+            }.await;
+            match fim {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(erro) if protocol::sinal_caiu(&erro) => {}
+                Err(erro) => return Err(erro),
             }
         }
         host.waiting.clear();host.people(events);
