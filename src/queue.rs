@@ -811,11 +811,15 @@ impl Queue {
     ///
     /// Devolve os ids que saíram, para quem cuida do disco apagar os `.tarefa`
     /// correspondentes. A tela de fila não pode virar um cemitério.
-    pub fn podar_prontas(&mut self) -> Vec<u64> {
+    ///
+    /// `protegidas` NÃO SAEM: uma pronta que ainda descompacta (ou que parou no meio e
+    /// espera o "A tenta de novo") sumiria da tela com o trabalho pela metade, e o jogo
+    /// nunca chegaria à biblioteca.
+    pub fn podar_prontas(&mut self, protegidas: &[u64]) -> Vec<u64> {
         let mut prontas: Vec<(u64, u64)> = self
             .jobs
             .iter()
-            .filter(|job| job.state == State::Pronta)
+            .filter(|job| job.state == State::Pronta && !protegidas.contains(&job.id))
             .map(|job| (job.criada, job.id))
             .collect();
         if prontas.len() <= PRONTAS_GUARDADAS {
@@ -2416,7 +2420,7 @@ mod tests {
             );
             q.set_state(id, State::Pronta);
         }
-        let saiu = q.podar_prontas();
+        let saiu = q.podar_prontas(&[]);
         assert_eq!(saiu.len(), 3, "as tres mais velhas saem");
         assert_eq!(q.jobs().len(), PRONTAS_GUARDADAS);
     }

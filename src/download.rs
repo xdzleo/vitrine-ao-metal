@@ -819,6 +819,10 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
     });
 }
 
+/// O rótulo da tarefa que só pode ser entregue ao sistema. O laço da tela lê este texto
+/// para saber que o A entrega, em vez de pausar.
+pub const ROTULO_ENTREGAR: &str = "NÃO BAIXA POR AQUI";
+
 fn pares_texto(pares: u32) -> String {
     if pares == 1 { "1 par".into() } else { format!("{pares} pares") }
 }
@@ -848,7 +852,12 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             0.0
         };
 
+        /* SEM CAMINHO PARA BAIXAR AQUI: o que sobrou foi entregar ao sistema, e isso
+         * espera um aperto. Dizendo "NA FILA" a linha ficava ali para sempre, sem
+         * explicar nada, e o A só a pausava. */
+        let entregar = job.state == State::Fila && job.degrau_atual() == Some(Degrau::Entregar);
         let (rotulo, cor) = match &job.state {
+            State::Fila if entregar => (ROTULO_ENTREGAR, 2u8),
             State::Fila => ("NA FILA", 3u8),
             State::Preparando { .. } => ("PREPARANDO NO REAL-DEBRID", 0),
             State::Transferindo => ("BAIXANDO", 0),
@@ -900,6 +909,10 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
                 ate.saturating_sub(agora)
             ),
             State::Travada { why } | State::Falhou { why } => why.frase().to_string(),
+            State::Fila if entregar => match job.caiu.last() {
+                Some((_, why)) => format!("{} · A abre no navegador ou no programa de torrent", why.frase()),
+                None => "não dá para baixar por aqui · A abre no navegador ou no programa de torrent".to_string(),
+            },
             _ => String::new(),
         };
 
@@ -1104,6 +1117,12 @@ async fn tratar(
         Command::Pausar(id) if mundo.e_instalacao(id) => {}
         Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracoes.contains_key(&id) => {}
         Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracao_erro.contains_key(&id) => iniciar_extracao(mundo, id),
+        /* PAUSAR SÓ O QUE ANDA. A tela decide pelo rótulo do último retrato, que pode
+         * ter meio segundo: a tarefa que terminou nesse intervalo virava "PAUSADA" já
+         * pronta, e retomada ficava "NA FILA" para sempre, na frente das outras. */
+        Command::Pausar(id) if !mundo.fila.get(id).is_some_and(|j| {
+            matches!(j.state, State::Fila | State::Preparando { .. } | State::Transferindo | State::Esperando { .. })
+        }) => {}
         Command::Pausar(id) => {
             marcar_cancelamento(mundo, id);
             mundo.fila.ceder_a_vaga(id, State::Pausada, agora);
@@ -1238,6 +1257,11 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
         };
     }
 
+    /* O FIM SÓ CONDUZ A TAREFA SE ELA AINDA É DELE. Pausada (ou já devolvida à fila por um
+     * "retomar") enquanto o motor soltava o arquivo, o que ele diz ao sair não manda mais:
+     * um "a rede caiu" atrasado trocava a pausa por uma espera, e a tarefa voltava a baixar
+     * sozinha. A pausa numa conexão parada sai exatamente assim, pelo prazo de leitura. */
+    let conduz = mundo.fila.get(id).is_some_and(|job| job.state == State::Transferindo);
     match resultado {
         Fim::TorrentPronto(files)=>{
             if let Some(job)=mundo.fila.get_mut(id){job.total=files.iter().map(|s|s.bytes).sum();job.slots=files;}
@@ -1259,11 +1283,12 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
             };
             if acabou {
                 concluir(mundo, id);
-            } else {
+            } else if conduz {
                 mundo.fila.ceder_a_vaga(id, State::Fila, agora);
             }
             gravar_tarefa(mundo, id);
         }
+        Fim::Espera(_) | Fim::Degrau(_) if !conduz => {}
         Fim::Espera(why) => {
             mundo.fila.tentar_de_novo(id, why, agora);
             gravar_tarefa(mundo, id);
@@ -1297,7 +1322,8 @@ fn concluir(mundo: &mut Mundo, id: u64) {
     mundo.status = format!("{} terminou", job.titulo);
     instalar_sozinho(mundo, &pronto);
     mundo.prontos_pendentes.push(pronto);
-    let saiu = mundo.fila.podar_prontas();
+    let ocupadas: Vec<u64> = mundo.extracoes.keys().chain(mundo.extracao_erro.keys()).copied().collect();
+    let saiu = mundo.fila.podar_prontas(&ocupadas);
     for id in saiu {
         apagar_tarefa(mundo, id);
     }
@@ -1432,6 +1458,12 @@ async fn comecar(
         gravar_tarefa(mundo,id);return true;
     }
     let Some(indice) = job.atual() else {
+        /* Tudo baixado e ainda na fila: devolver falso aqui deixava a tarefa na frente
+         * das outras para sempre, sem começar nem sair. Ela está pronta. */
+        if !job.slots.is_empty() {
+            concluir(mundo, id);
+            gravar_tarefa(mundo, id);
+        }
         return false;
     };
     let slot = job.slots[indice].clone();
@@ -1734,11 +1766,13 @@ async fn poll_debrid(mundo: &mut Mundo) {
             let nomes: Vec<Slot> = if info.arquivos.iter().filter(|f| f.selected).count()
                 == info.links.len()
             {
-                info.arquivos
+                let escolhidos: Vec<_> = info.arquivos.iter().filter(|f| f.selected).collect();
+                let caminhos: Vec<&str> = escolhidos.iter().map(|f| f.path.as_str()).collect();
+                escolhidos
                     .iter()
-                    .filter(|f| f.selected)
-                    .map(|f| Slot {
-                        nome: nome_de_caminho(&f.path),
+                    .zip(nomes_do_torrent(&caminhos))
+                    .map(|(f, nome)| Slot {
+                        nome,
                         bytes: f.bytes,
                         pronto: false,
                         validador: String::new(),
@@ -1795,12 +1829,47 @@ async fn poll_debrid(mundo: &mut Mundo) {
     }
 }
 
-fn nome_de_caminho(caminho: &str) -> String {
-    caminho
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("arquivo")
-        .to_string()
+/// Onde cada arquivo de um torrent do Real-Debrid vai morar, relativo à pasta da tarefa.
+///
+/// O CAMINHO FICA, só a pasta comum a todos sai. Guardar só o último pedaço achatava o
+/// jogo inteiro numa pasta, e dois arquivos de mesmo nome em pastas diferentes viravam o
+/// MESMO arquivo: o segundo sobrescrevia o primeiro, o "pronto" caía sempre no primeiro, e
+/// a tarefa baixava o segundo de novo para sempre. Cada pedaço é saneado: caminho de
+/// torrent é texto de terceiro, e `..` sairia da pasta.
+fn nomes_do_torrent(caminhos: &[&str]) -> Vec<String> {
+    let limpar = |pedaco: &str| {
+        let limpo: String = pedaco
+            .chars()
+            .map(|ch| if matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (ch as u32) < 0x20 { '-' } else { ch })
+            .collect();
+        let limpo = limpo.replace("..", "-");
+        let limpo = limpo.trim().trim_end_matches(['.', ' ']).trim().to_string();
+        if limpo.is_empty() { String::from("arquivo") } else { limpo }
+    };
+    let partes: Vec<Vec<String>> = caminhos
+        .iter()
+        .map(|c| {
+            let v: Vec<String> = c.split(['/', '\\']).filter(|p| !p.trim().is_empty()).map(limpar).collect();
+            if v.is_empty() { vec![String::from("arquivo")] } else { v }
+        })
+        .collect();
+    // Quantas pastas do começo todos compartilham (o nome do arquivo nunca conta).
+    let mut comum = partes.iter().map(|p| p.len() - 1).min().unwrap_or(0);
+    if let Some(primeiro) = partes.first() {
+        for p in &partes {
+            comum = comum.min(p.iter().zip(primeiro).take(comum).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count());
+        }
+    }
+    let mut vistos = std::collections::HashSet::new();
+    partes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let nome = p[comum..].join("/");
+            // O Windows não distingue maiúsculas: `A.bin` e `a.bin` são o mesmo arquivo.
+            if vistos.insert(nome.to_lowercase()) { nome } else { format!("{}/{nome}", i + 1) }
+        })
+        .collect()
 }
 
 /// O nome do arquivo que um endereço HTTP vai gerar.
@@ -1840,10 +1909,36 @@ fn nome_de_uri(uri: &str, titulo: &str) -> String {
     // O saneador de pasta serve: ele tira exatamente os mesmos caracteres.
     let limpo = queue::folder_name(candidato, 0);
     // ...e devolve o carimbo do id junto, que aqui não faz sentido.
-    limpo
+    let nome = limpo
         .rsplit_once(" [")
         .map(|(nome, _)| nome.to_string())
-        .unwrap_or(limpo)
+        .unwrap_or(limpo);
+    /* A EXTENSÃO SOBREVIVE AO CORTE. O saneador corta em 80 caracteres, e nome de repack
+     * passa disso fácil: sem o `.part01.rar` no fim, ninguém reconhece o arquivo para
+     * descompactar e o download termina como "arquivos". */
+    let cauda = extensao_de(candidato);
+    if cauda.is_empty() || nome.to_ascii_lowercase().ends_with(&cauda.to_ascii_lowercase()) {
+        return nome;
+    }
+    let cabe = 80usize.saturating_sub(cauda.chars().count());
+    let base: String = nome.chars().take(cabe).collect();
+    format!("{}{cauda}", base.trim_end_matches(['.', ' ']))
+}
+
+/// A cauda que diz o que o arquivo é: `.rar`, `.7z.001`, `.part01.rar`. Vazia sem extensão.
+fn extensao_de(nome: &str) -> String {
+    let valido = |e: &str| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric());
+    let Some((resto, ultima)) = nome.trim().rsplit_once('.') else { return String::new() };
+    if !valido(ultima) {
+        return String::new();
+    }
+    // `.part01.rar`, `.7z.001`, `.tar.gz`: a penúltima também faz parte.
+    match resto.rsplit_once('.') {
+        Some((_, antes)) if valido(antes) && (antes.to_ascii_lowercase().starts_with("part") || matches!(antes.to_ascii_lowercase().as_str(), "7z" | "tar" | "zip")) => {
+            format!(".{antes}.{ultima}")
+        }
+        _ => format!(".{ultima}"),
+    }
 }
 
 fn nome_de_link(link: &str, i: usize) -> String {
@@ -3943,5 +4038,163 @@ mod tests {
         assert!(std::fs::metadata(iso).unwrap().len() > 500_000_000);
         drop(servico);
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Manda o cabeçalho e um pedaço, fica mudo até `cortar`, e aí derruba a conexão.
+    fn servidor_que_cai(cortar: Arc<AtomicBool>) -> u16 {
+        let ouvinte = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write as _};
+            for fluxo in ouvinte.incoming() {
+                let Ok(mut fluxo) = fluxo else { continue };
+                let cortar = cortar.clone();
+                std::thread::spawn(move || {
+                    let mut leitor = BufReader::new(fluxo.try_clone().unwrap());
+                    loop {
+                        let mut linha = String::new();
+                        if leitor.read_line(&mut linha).unwrap_or(0) == 0 || linha.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let total = 64 * 1024 * 1024;
+                    let cab = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {total}\r\nContent-Range: bytes 0-{}/{total}\r\nConnection: close\r\n\r\n", total - 1);
+                    if fluxo.write_all(cab.as_bytes()).is_err() || fluxo.write_all(&vec![5u8; 64 * 1024]).is_err() {
+                        return;
+                    }
+                    while !cortar.load(Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let _ = fluxo.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        porta
+    }
+
+    /// Pausar com a conexão parada: o motor só percebe quando a leitura falha, e sai
+    /// dizendo "a rede caiu". Antes isso trocava a pausa por uma espera, e o download
+    /// voltava a andar sozinho segundos depois.
+    #[test]
+    fn a_pausa_sobrevive_ao_erro_de_rede_que_chega_depois() {
+        let cortar = Arc::new(AtomicBool::new(false));
+        let porta = servidor_que_cai(cortar.clone());
+        let raiz = temp("pausa-rede");
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Olhando(true));
+        servico.send(Command::Enfileirar { titulo: "Parado".into(), uri: format!("http://127.0.0.1:{porta}/parado.bin") });
+        let mut visto = 0;
+        let r = esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Parado").as_deref() == Some("BAIXANDO"));
+        let id = r.linhas[0].id;
+        // O primeiro pedaço chega e o motor fica preso esperando o seguinte.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        servico.send(Command::Pausar(id));
+        esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Parado").as_deref() == Some("PAUSADA"));
+        cortar.store(true, Ordering::Release);
+        // Tempo para o erro da leitura voltar ao laço; a linha tem que continuar pausada.
+        let comeco = std::time::Instant::now();
+        let mut ultimo = String::from("PAUSADA");
+        while comeco.elapsed().as_millis() < 2500 {
+            if let Some(r) = servico.poll(&mut visto) {
+                ultimo = rotulo_de(&r, "Parado").unwrap_or_default();
+            }
+            assert_eq!(ultimo, "PAUSADA", "a pausa foi desfeita pelo erro de rede atrasado");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // E retomar depois continua funcionando.
+        cortar.store(false, Ordering::Release);
+        servico.send(Command::Retomar(id));
+        esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Parado").as_deref() == Some("BAIXANDO"));
+        servico.send(Command::Cancelar(id));
+        cortar.store(true, Ordering::Release);
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O A do rótulo velho: a tela ainda mostrava "BAIXANDO" quando o download terminou.
+    /// O pedido de pausa não pode transformar um jogo pronto em tarefa pausada.
+    #[test]
+    fn pausar_o_que_ja_terminou_nao_faz_nada() {
+        let conteudo = vec![7u8; 300_000];
+        let porta = servidor_de_teste(conteudo);
+        let raiz = temp("pausa-pronta");
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Enfileirar { titulo: "Curto".into(), uri: format!("http://127.0.0.1:{porta}/curto.bin") });
+        let mut visto = 0;
+        let r = esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Curto").as_deref() == Some("PRONTA"));
+        let id = r.linhas[0].id;
+        servico.send(Command::Pausar(id));
+        // Um comando qualquer depois, para o laço publicar de novo.
+        servico.send(Command::Olhando(true));
+        let comeco = std::time::Instant::now();
+        let mut ultimo = String::from("PRONTA");
+        while comeco.elapsed().as_millis() < 800 {
+            if let Some(r) = servico.poll(&mut visto) {
+                ultimo = rotulo_de(&r, "Curto").unwrap_or_default();
+            }
+            assert_eq!(ultimo, "PRONTA");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Endereço que não dá para baixar aqui: a linha diz isso e diz o que o A faz, em vez
+    /// de ficar "NA FILA" para sempre.
+    #[test]
+    fn sem_caminho_a_linha_pede_o_aperto() {
+        let raiz = temp("entregar");
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Enfileirar { titulo: "Hospedagem".into(), uri: "https://1fichier.com/?abc".into() });
+        let mut visto = 0;
+        let r = esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Hospedagem").is_some());
+        let linha = r.linhas.iter().find(|l| l.titulo == "Hospedagem").unwrap();
+        assert_eq!(linha.rotulo, ROTULO_ENTREGAR);
+        assert!(linha.motivo.contains("A abre"), "{}", linha.motivo);
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Os arquivos de um torrent do Real-Debrid guardam a pasta em que estão.
+    #[test]
+    fn os_arquivos_do_torrent_nao_colidem_nem_saem_da_pasta() {
+        // Repack comum: a pasta de cima some, os arquivos ficam onde sempre ficaram.
+        assert_eq!(
+            nomes_do_torrent(&["/Jogo-Repack/setup.exe", "/Jogo-Repack/data.bin"]),
+            vec!["setup.exe", "data.bin"]
+        );
+        // Jogo em pastas: mesmo nome em pastas diferentes são arquivos diferentes.
+        assert_eq!(
+            nomes_do_torrent(&["/Jogo/bin/data.pak", "/Jogo/extras/data.pak", "/Jogo/jogo.exe"]),
+            vec!["bin/data.pak", "extras/data.pak", "jogo.exe"]
+        );
+        // Um arquivo só não perde o nome.
+        assert_eq!(nomes_do_torrent(&["/Jogo/jogo.iso"]), vec!["jogo.iso"]);
+        assert_eq!(nomes_do_torrent(&["jogo.iso"]), vec!["jogo.iso"]);
+        // Nome repetido de verdade (só muda a caixa) ganha um lugar próprio.
+        let repetidos = nomes_do_torrent(&["/a/Data.bin", "/a/data.bin"]);
+        assert_ne!(repetidos[0].to_lowercase(), repetidos[1].to_lowercase());
+        // Texto de terceiro não sai da pasta nem cria nome que o Windows recusa.
+        for nome in nomes_do_torrent(&["/x/../../fora.exe", "/x/a:b?.bin", "/x/"]) {
+            assert!(!nome.contains("..") && !nome.contains(':') && !nome.contains('?') && !nome.is_empty(), "{nome}");
+        }
+    }
+
+    /// Nome de repack com mais de 80 caracteres: o corte não pode comer a extensão.
+    #[test]
+    fn o_nome_comprido_mantem_a_extensao() {
+        let longo = format!("https://x/{}.part01.rar", "Um.Jogo.De.Nome.Muito.Comprido".repeat(4));
+        let nome = nome_de_uri(&longo, "T");
+        assert!(nome.ends_with(".part01.rar"), "{nome}");
+        assert!(nome.chars().count() <= 80, "{nome}");
+        assert!(crate::hatch::primeira_parte(&nome.to_ascii_lowercase()));
+        let zip = nome_de_uri(&format!("https://x/{}.zip?t=1", "a".repeat(120)), "T");
+        assert!(zip.ends_with(".zip") && zip.chars().count() <= 80, "{zip}");
+        // Nome curto e nome sem extensão continuam como eram.
+        assert_eq!(nome_de_uri("https://x/Jogo.7z.001", "T"), "Jogo.7z.001");
+        assert_eq!(nome_de_uri("https://x/u/abc123", "T"), "abc123");
     }
 }

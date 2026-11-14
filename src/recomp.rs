@@ -27,12 +27,33 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 mod ocarina;
+mod achar;
+mod ajustes;
+mod disco;
 mod rl;
 
 /// O port instalado pelo catálogo do RecompLauncher abre com a receita guardada (os
 /// argumentos, as variáveis e a pasta que o projeto pede). `None`: não é um deles.
 pub(crate) fn abrir_port(alvo: &str) -> Option<Result<windows::Win32::Foundation::HANDLE, String>> {
     rl::receita(alvo).map(|r| rl::abrir(&r))
+}
+
+pub use ajustes::Folha as FolhaAjustes;
+
+/// Abre os ajustes de um port instalado: o perfil vem do catálogo guardado, e `{install}` é a
+/// pasta do port (ou a do jogo, quando o instalador do projeto o pôs em outro lugar).
+pub fn abrir_ajustes(chave: &str, titulo: &str, jogar: &str, raiz: &str) -> Option<FolhaAjustes> {
+    let guardado: GuardadoPorts = serde_json::from_slice(&std::fs::read(pasta().join("recomplauncher.json")).ok()?).ok()?;
+    let port = guardado.ports.into_iter().find(|p| p.id == chave)?;
+    let perfil = ajustes::ler(port.ajustes.as_ref()?)?;
+    let do_port = Path::new(raiz).join(chave);
+    let exe = Path::new(jogar);
+    let install = if exe.starts_with(&do_port) || jogar.is_empty() { do_port } else { exe.parent().map(Path::to_path_buf).unwrap_or(do_port) };
+    let mut folha = FolhaAjustes::abrir(titulo, perfil, &install, pasta().join("ajustes").join(format!("{}.json", nome_repo(chave))));
+    if !jogar.is_empty() {
+        folha.resolvidos_em = Some(rl::arquivo_args(jogar));
+    }
+    Some(folha)
 }
 
 pub(crate) fn e_ocarina(alvo: &str) -> bool { ocarina::e_alvo(alvo) }
@@ -237,6 +258,10 @@ struct Estado {
     construido: String,
     /// Os atalhos de jogar achados no fim da build.
     jogar: Vec<String>,
+    /// Quando foi instalado (segundos Unix); nos estados antigos, a data do arquivo.
+    instalado_em: u64,
+    /// O jogo (e não só o port) já foi visto no lugar: fica guardado entre atualizações.
+    jogo_visto: bool,
 }
 
 /// Uma linha da aba.
@@ -257,6 +282,12 @@ pub struct Linha {
     pub origem: String,
     /// A tag construída; vazia: não instalado.
     pub construido: String,
+    /// O port está instalado, mas os arquivos do jogo ainda não: ele só abre para pedir a cópia.
+    pub falta_jogo: bool,
+    /// O port tem uma pasta à espera dos arquivos do jogo, e a aba sabe enchê-la com a cópia.
+    pub espera_arquivos: bool,
+    /// O perfil do port traz ajustes (resolução, tela cheia…) que a aba sabe mudar.
+    pub tem_ajustes: bool,
     /// Os atalhos de jogar: (nome, caminho).
     pub jogar: Vec<(String, String)>,
     pub construindo: bool,
@@ -530,8 +561,25 @@ fn nome_repo(repo: &str) -> &str {
     repo.rsplit('/').next().unwrap_or(repo)
 }
 
+/// A pasta em que o port está de verdade. A dos downloads pode ter mudado depois da
+/// instalação: aí vale a pasta de mesmo nome acima do programa de jogar.
+fn pasta_do_port(raiz: &Path, id: &str, jogar: &[String]) -> PathBuf {
+    let aqui = raiz.join(id);
+    if aqui.is_dir() {
+        return aqui;
+    }
+    jogar.iter().find_map(|j| Path::new(j).ancestors().skip(1).find(|a| a.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(id))).map(Path::to_path_buf))
+        .or_else(|| jogar.first().and_then(|j| Path::new(j).parent().map(Path::to_path_buf)))
+        .unwrap_or(aqui)
+}
+
 fn ler_estado(repo: &str) -> Estado {
-    std::fs::read(arquivo_estado(repo)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let arq = arquivo_estado(repo);
+    let mut e: Estado = std::fs::read(&arq).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if e.instalado_em == 0 && !e.construido.is_empty() {
+        e.instalado_em = std::fs::metadata(&arq).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    }
+    e
 }
 
 fn gravar_estado(repo: &str, e: &Estado) {
@@ -1086,6 +1134,7 @@ impl Mundo {
             plataforma: p.plataforma.clone(),
             nota: p.resumo.clone(),
             precisa: p.pede(),
+            tem_ajustes: p.ajustes.is_some(),
             tag: p.tag.clone(),
             jogo: p.jogo.clone(),
             autor: p.autor.clone(),
@@ -1120,7 +1169,17 @@ impl Mundo {
         if instalados.contains(&p.id.to_lowercase()) {
             let e = ler_estado(&p.id);
             l.construido = e.construido.clone();
-            l.jogar = e.jogar.iter().filter(|j| Path::new(j).is_file()).map(|j| (p.nome.clone(), j.clone())).collect();
+            l.jogar = e.jogar.iter().filter(|j| Path::new(j).is_file() && !rl::e_instalador(Path::new(j))).map(|j| (p.nome.clone(), j.clone())).collect();
+            if !l.jogar.is_empty() {
+                let dir = pasta_do_port(&self.raiz, &p.id, &e.jogar);
+                // O jogo que o instalador do projeto pôs em outra pasta não deixa rastro nesta.
+                let fora = rl::so_por_rastro(p) && !e.jogar.iter().any(|j| Path::new(j).starts_with(&dir));
+                l.falta_jogo = !fora && rl::falta_jogo(p, &dir, e.jogo_visto, e.instalado_em);
+                if !fora && !l.falta_jogo && !e.jogo_visto && rl::so_por_rastro(p) && e.instalado_em > 0 && dir.is_dir() {
+                    gravar_estado(&p.id, &Estado { jogo_visto: true, ..e.clone() });
+                }
+                l.espera_arquivos = l.falta_jogo && rl::pasta_de_espera(&dir).is_some();
+            }
             if !e.jogo.is_empty() && Path::new(&e.jogo).exists() {
                 l.copia = e.jogo;
                 l.origem = "Você escolheu".into();
@@ -1267,7 +1326,7 @@ impl Mundo {
                 let r = r.map(|tag| {
                     let dir = raiz.join(nome_repo(&repo));
                     let jogar: Vec<String> = jogaveis(&dir, &m).into_iter().map(|a| a.1).collect();
-                    gravar_estado(&repo, &Estado { jogo: copia, construido: tag, jogar });
+                    gravar_estado(&repo, &Estado { jogo: copia, construido: tag, jogar, instalado_em: agora(), jogo_visto: false });
                 });
                 let _ = ev.send(Ev::Fim(repo, r));
             });
@@ -1297,7 +1356,7 @@ impl Mundo {
             if r.is_ok() {
                 let dir = raiz.join(nome_repo(&repo));
                 let jogar: Vec<String> = jogaveis(&dir, &m).into_iter().map(|a| a.1).collect();
-                gravar_estado(&repo, &Estado { jogo: copia, construido: tag, jogar });
+                gravar_estado(&repo, &Estado { jogo: copia, construido: tag, jogar, instalado_em: agora(), jogo_visto: false });
             }
             let _ = ev.send(Ev::Fim(repo, r));
         });
@@ -1330,8 +1389,16 @@ impl Mundo {
         let (raiz, ev) = (self.raiz.clone(), self.ev.clone());
         let k = chave.clone();
         let tarefa = tokio::spawn(async move {
+            // Já está na pasta, nesta versão, e só falta o jogo: põe a cópia no lugar sem baixar de novo.
+            let e = ler_estado(&p.id);
+            let onde = pasta_do_port(&raiz, &p.id, &e.jogar);
             let dir = raiz.join(&p.id);
-            let r = rl::instalar(&p, &copia, &dir, &k, &ev).await.map(|f| gravar_estado(&p.id, &Estado { jogo: copia, construido: f.tag, jogar: f.jogar }));
+            let so_o_jogo = e.construido == p.tag && !e.jogar.is_empty() && e.jogar.iter().all(|j| Path::new(j).is_file()) && rl::falta_jogo(&p, &onde, e.jogo_visto, e.instalado_em);
+            let r = if so_o_jogo {
+                rl::preparar_jogo(&p, &copia, &onde, &k, &ev).await.map(|()| gravar_estado(&p.id, &Estado { jogo: copia, ..e }))
+            } else {
+                rl::instalar(&p, &copia, &dir, &k, &ev).await.map(|f| gravar_estado(&p.id, &Estado { jogo: copia, construido: f.tag, jogar: f.jogar, instalado_em: agora(), jogo_visto: e.jogo_visto }))
+            };
             let _ = ev.send(Ev::Fim(k, r));
         });
         self.tarefas.insert(chave, tarefa.abort_handle());
@@ -1346,7 +1413,7 @@ impl Mundo {
                 return "Esse caminho não existe.".into();
             }
             return match rl::adotar(p, &dir, caminho) {
-                Some(f) => { gravar_estado(&p.id, &Estado { jogo: caminho.into(), construido: f.tag, jogar: f.jogar }); String::new() }
+                Some(f) => { gravar_estado(&p.id, &Estado { jogo: caminho.into(), construido: f.tag, jogar: f.jogar, instalado_em: agora(), jogo_visto: true }); String::new() }
                 // Não é onde o jogo foi instalado: é a cópia, para o instalador do projeto.
                 None if p.confere_copia(Path::new(caminho)).is_ok() && Path::new(caminho).is_file() => {
                     let mut e = ler_estado(&p.id);
@@ -1489,7 +1556,8 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
     };
     juntar_extras(&mut itens);
     let ports_guardados: GuardadoPorts = std::fs::read(pasta().join("recomplauncher.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut ports_quando = ports_guardados.quando;
+    // O catálogo guardado por uma versão que ainda não lia os ajustes dos ports: vale como vencido.
+    let mut ports_quando = if ports_guardados.ports.iter().any(|p| p.ajustes.is_some()) { ports_guardados.quando } else { 0 };
     let mut m = Mundo { partilha, r: Retrato::default(), itens, raiz: pasta().join("jogos"), builds: HashMap::new(), tarefas: HashMap::new(), ev: ev_tx.clone(),
         ports: ports_guardados.ports, sujo: false };
     let mut candidatos: Vec<(String, PathBuf)> = Vec::new();

@@ -32,7 +32,7 @@ static bool configured() {
         && InterlockedCompareExchange(&state->enabled, 0, 0) && fresh_lease(state);
 }
 // All spoofing is local to this game. The actual Windows foreground is never changed.
-static bool background() {
+static bool two_screens() {
     if (!configured()) return false;
     HWND window = game_window(), foreground = real_foreground();
     DWORD pid = 0;
@@ -42,6 +42,26 @@ static bool background() {
         && MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
             != MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
 }
+// THE DASHBOARD'S MENU OVER A FULLSCREEN GAME. An exclusive-fullscreen game that loses
+// the focus leaves fullscreen and re-enters it when it comes back: two flickers and a
+// pause on every menu. While the dashboard says its window is open (`menu`), and the
+// real foreground is the dashboard itself, this game keeps believing it is focused and
+// never leaves fullscreen. Any other program in front ends the pretence at once.
+static bool menu_flag() {
+    return ready.load() && owner_alive.load() && state
+        && InterlockedCompareExchange(&state->menu, 0, 0) && fresh_lease(state);
+}
+static bool menu() {
+    if (!menu_flag()) return false;
+    HWND window = game_window(), foreground = real_foreground();
+    if (!window || !IsWindow(window) || IsIconic(window)) return false;
+    // No foreground at all happens in the middle of the handoff to the dashboard.
+    if (!foreground) return true;
+    DWORD pid = 0; GetWindowThreadProcessId(foreground, &pid);
+    return pid == state->owner_pid;
+}
+static bool two_screens();
+static bool background() { return two_screens() || menu(); }
 static bool own_window(HWND window) {
     DWORD pid = 0; GetWindowThreadProcessId(window, &pid); return pid == GetCurrentProcessId();
 }
@@ -160,8 +180,48 @@ template<int I> static void WINAPI keep_xinput(BOOL enabled) {
     xinput[I].requested.store(enabled != FALSE);
     xinput[I].original(enabled || background());
 }
+// While the menu is open the game reads a connected, untouched controller: the buttons
+// pressed in the menu must not also play the game. The flag is read on every call, so
+// there is no window between the dashboard opening and the game going quiet.
+using XInputStateFn = DWORD (WINAPI*)(DWORD, void*);
+struct StateHook { XInputStateFn original{}; bool installed = false; };
+static StateHook xstate[5][2];
+template<int I, int J> static DWORD WINAPI quiet_state(DWORD user, void* out) {
+    auto result = xstate[I][J].original(user, out);
+    // XINPUT_STATE: packet number (4 bytes), then the 12-byte XINPUT_GAMEPAD.
+    if (result == ERROR_SUCCESS && out && menu_flag()) ZeroMemory(static_cast<BYTE*>(out) + 4, 12);
+    return result;
+}
+static const XInputStateFn quiet_states[5][2] = {
+    {quiet_state<0, 0>, quiet_state<0, 1>}, {quiet_state<1, 0>, quiet_state<1, 1>}, {quiet_state<2, 0>, quiet_state<2, 1>},
+    {quiet_state<3, 0>, quiet_state<3, 1>}, {quiet_state<4, 0>, quiet_state<4, 1>},
+};
+static LONG state_hooks(const wchar_t* const* names) {
+    LONG installed = 0;
+    for (int i = 0; i < 5; ++i) {
+        auto module = GetModuleHandleW(names[i]);
+        if (!module) continue;
+        // XInputGetState by name; ordinal 100 is the undocumented XInputGetStateEx (1.3 and 1.4).
+        const char* exports[2] = {"XInputGetState", MAKEINTRESOURCEA(100)};
+        for (int j = 0; j < 2; ++j) {
+            if (xstate[i][j].installed) { ++installed; continue; }
+            auto address = GetProcAddress(module, exports[j]);
+            if (!address) continue;
+            HMODULE pinned{};
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(address), &pinned)) continue;
+            if (MH_CreateHook(reinterpret_cast<void*>(address), reinterpret_cast<void*>(quiet_states[i][j]),
+                reinterpret_cast<void**>(&xstate[i][j].original)) == MH_OK) {
+                if (MH_EnableHook(reinterpret_cast<void*>(address)) == MH_OK) { xstate[i][j].installed = true; ++installed; }
+                else MH_RemoveHook(reinterpret_cast<void*>(address));
+            }
+        }
+    }
+    return installed;
+}
 static void xinput_hooks() {
     const wchar_t* names[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll", L"xinput1_2.dll", L"xinput1_1.dll"};
+    if (state) InterlockedExchange(&state->error, state_hooks(names));
     XInputEnableFn replacements[] = {keep_xinput<0>, keep_xinput<1>, keep_xinput<2>, keep_xinput<3>, keep_xinput<4>};
     for (int i = 0; i < 5; ++i) {
         if (xinput[i].installed) continue;

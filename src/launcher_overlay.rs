@@ -23,14 +23,14 @@ pub struct Stage {
 /// as duas ficam fora do topo (a barra de tarefas pode aparecer, a janela não some).
 const TOPMOST_REQUESTS:u8=6;
 
-unsafe fn topmost(hwnd:HWND)->bool{GetWindowLongPtrW(hwnd,GWL_EXSTYLE) as u32&WS_EX_TOPMOST.0!=0}
+pub(crate) unsafe fn topmost(hwnd:HWND)->bool{GetWindowLongPtrW(hwnd,GWL_EXSTYLE) as u32&WS_EX_TOPMOST.0!=0}
 
 /// `source` está por cima de `dashboard` na ordem das janelas do Windows.
 ///
 /// Sobe a partir da dashboard: o que está por cima dela são poucas janelas (as
 /// "sempre no topo" e a apresentada). O limite é só para a ordem que muda no
 /// meio da leitura nunca prender o laço.
-unsafe fn above(source:HWND,dashboard:HWND)->bool{
+pub(crate) unsafe fn above(source:HWND,dashboard:HWND)->bool{
     let mut at=dashboard;
     for _ in 0..2048{
         match GetWindow(at,GW_HWNDPREV){

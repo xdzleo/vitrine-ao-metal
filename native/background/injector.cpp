@@ -14,8 +14,13 @@ struct View {
 static int fail(const wchar_t* reason, int code) { fwprintf(stderr, L"%s\n", reason); return code; }
 
 int wmain(int argc, wchar_t** argv) {
-    // PID, creation FILETIME, canonical exe, window handle, installation root.
-    if (argc != 6) return fail(L"Invalid background helper arguments", 2);
+    // PID, creation FILETIME, canonical exe, window handle, installation root, and optionally
+    // "menu": the dashboard's menu over a fullscreen game. That use is not limited to the
+    // profile list (it does not keep the game playing without focus); every protection
+    // check still applies.
+    if (argc != 6 && argc != 7) return fail(L"Invalid background helper arguments", 2);
+    bool menu_only = argc == 7;
+    if (menu_only && wcscmp(argv[6], L"menu") != 0) return fail(L"Invalid background helper arguments", 2);
     wchar_t* end = nullptr;
     auto pid64 = _wcstoui64(argv[1], &end, 10);
     if (!pid64 || pid64 > MAXDWORD || *end) return 2;
@@ -39,7 +44,7 @@ int wmain(int argc, wchar_t** argv) {
     auto exe = std::filesystem::path(actual);
     try {
         auto relative = std::filesystem::relative(exe, root);
-        if (relative.empty() || *relative.begin() == L".." || !allowed_exe(exe)
+        if (relative.empty() || *relative.begin() == L".." || (!menu_only && !allowed_exe(exe))
             || protected_name(exe.wstring()) || !clean_installation(root) || !clean_modules(pid))
             return fail(L"Background mode blocked by compatibility policy", 5);
     } catch (...) { return 5; }

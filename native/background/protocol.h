@@ -10,7 +10,11 @@ struct alignas(8) VitrineBackground {
     uint32_t magic, version, game_pid, owner_pid;
     uint64_t game_created, owner_created, window;
     volatile LONG64 heartbeat;
-    volatile LONG enabled, status, error, reserved;
+    // `error`: written by the DLL, how many XInput readers it hooked (0: it cannot keep the
+    // controller away from the game). `menu`: written by the dashboard, nonzero while its
+    // own window is open over the game; the game then keeps believing it is focused and
+    // reads a neutral controller. Same 64 bytes as before: `menu` was `reserved`.
+    volatile LONG enabled, status, error, menu;
 };
 static_assert(sizeof(VitrineBackground) == 64, "background protocol ABI");
 constexpr uint32_t BACKGROUND_MAGIC = 0x56424731;

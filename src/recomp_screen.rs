@@ -50,6 +50,10 @@ pub enum Pedido {
 /// A ação de quando a cópia falta e as fontes do Catálogo a têm.
 pub const BAIXAR: &str = "Baixar o jogo";
 const ONDE: &str = "Dizer onde está a cópia";
+/// Só o jogo falta num port já instalado: a cópia vai para a pasta em que ele a espera.
+const PREPARAR: &str = "Preparar o jogo";
+/// O port instalado que ainda não recebeu a cópia e a pede na janela dele.
+const ABRIR: &str = "Abrir e dar a cópia";
 
 const VERDE: Color = [0.55, 0.92, 0.68, 1.0];
 
@@ -66,6 +70,10 @@ pub fn situacao(l: &Linha) -> (String, Color) {
     }
     if !l.erro.is_empty() && !l.instalado() {
         return ("Falhou".into(), glass::DANGER);
+    }
+    // O port está na pasta e o jogo não: dizer "Instalado" aqui é o que parecia mentira.
+    if l.instalado() && l.falta_jogo {
+        return ("Falta o jogo".into(), glass::SOFT);
     }
     if l.atualizar() {
         return ("Atualizar".into(), layout_accent());
@@ -93,8 +101,16 @@ fn layout_accent() -> Color {
 pub fn acao(l: &Linha) -> &'static str {
     if l.construindo {
         ""
+    } else if l.instalado() && l.falta_jogo && l.espera_arquivos && l.copia.is_empty() {
+        // A pasta do jogo está vazia e não há cópia: não há o que jogar ainda.
+        ONDE
+    } else if l.instalado() && l.falta_jogo && l.espera_arquivos {
+        PREPARAR
     } else if l.atualizar() {
         "Atualizar"
+    } else if l.instalado() && l.falta_jogo {
+        // O port pede a cópia na janela dele: abrir é o passo que falta, não "jogar".
+        ABRIR
     } else if l.instalado() {
         "Jogar"
     } else if l.sem_manifesto || l.sem_windows {
@@ -109,12 +125,12 @@ pub fn acao(l: &Linha) -> &'static str {
 /// As fontes têm a cópia deste port, e ele ainda não tem uma? (As ofertas são as da linha
 /// em foco: quem as procura é o laço, a cada troca de foco.)
 fn ha_ofertas(ui: &UiState, l: &Linha) -> bool {
-    l.copia.is_empty() && !l.instalado() && !ui.recomp_ofertas.is_empty() && em_foco(ui).is_some_and(|f| f.chave == l.chave)
+    l.copia.is_empty() && (!l.instalado() || l.falta_jogo) && !ui.recomp_ofertas.is_empty() && em_foco(ui).is_some_and(|f| f.chave == l.chave)
 }
 
 /// O jogo deste port está na fila de downloads, a caminho.
 fn esperando(ui: &UiState, l: &Linha) -> bool {
-    l.copia.is_empty() && !l.construindo && !l.instalado() && ui.recomp_esperando.contains(&l.chave)
+    l.copia.is_empty() && !l.construindo && (!l.instalado() || l.falta_jogo) && ui.recomp_esperando.contains(&l.chave)
 }
 
 /// A ação do A nesta linha, contando com as fontes: baixar o jogo em vez de digitar o caminho.
@@ -226,6 +242,18 @@ pub struct Entrada {
 
 /// O controle da aba. Devolve `true` quando tratou a entrada (o resto da Biblioteca não age).
 pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
+    if let Some(folha) = ui.recomp_ajustes.as_mut() {
+        // Cima e baixo escolhem a linha; esquerda e direita mudam o valor, que já é gravado.
+        folha.mover(e.down as isize - e.up as isize);
+        let lado = e.right as isize - e.left as isize;
+        if lado != 0 {
+            folha.mudar(lado.signum());
+        }
+        if e.back || e.x {
+            ui.recomp_ajustes = None;
+        }
+        return true;
+    }
     if ui.recomp_baixar {
         let foco = em_foco(ui).cloned();
         let n = ui.recomp_ofertas.len();
@@ -304,7 +332,14 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
     ui.recomp_sel = ui.recomp_sel.min(total - 1).saturating_sub(sobe).saturating_add(desce).min(total - 1);
     let l = ui.recomp.jogos[v[ui.recomp_sel]].clone();
     if e.x {
-        ui.recomp_pedido = Some(if l.construindo { Pedido::Cancelar(l.chave.clone()) } else { Pedido::Atualizar });
+        if l.construindo {
+            ui.recomp_pedido = Some(Pedido::Cancelar(l.chave.clone()));
+        } else if tem_ajustes(&l) {
+            // No port instalado, o X abre os ajustes dele (o catálogo se atualiza nas outras linhas).
+            abrir_ajustes(ui, &l);
+        } else {
+            ui.recomp_pedido = Some(Pedido::Atualizar);
+        }
     }
     if e.accept {
         match acao_em(ui, &l) {
@@ -312,8 +347,10 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
                 ui.recomp_baixar = true;
                 ui.recomp_oferta = 0;
             }
-            "Jogar" => ui.recomp_pedido = Some(Pedido::Jogar(l.chave.clone())),
+            "Jogar" | ABRIR => ui.recomp_pedido = Some(Pedido::Jogar(l.chave.clone())),
             "Instalar" | "Atualizar" => ui.recomp_aviso = true,
+            // Só o jogo falta: sem confirmação, nada é baixado de novo.
+            PREPARAR => ui.recomp_pedido = Some(Pedido::Construir(l.chave.clone())),
             "Dizer onde está a cópia" => {
                 ui.recomp_caminho.clear();
                 ui.keyboard = Some(crate::layout::Keyboard::new(crate::layout::Typing::RecompCaminho));
@@ -324,8 +361,25 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
     true
 }
 
+/// Abre a folha de ajustes desta linha.
+pub fn abrir_ajustes(ui: &mut UiState, l: &Linha) {
+    let jogar = l.jogar.first().map(|j| j.1.clone()).unwrap_or_default();
+    ui.recomp_ajustes = crate::recomp::abrir_ajustes(&l.chave, &l.titulo, &jogar, &ui.recomp.raiz);
+    if ui.recomp_ajustes.is_none() {
+        ui.status = "Não achei os ajustes deste port no catálogo guardado; atualize o catálogo e tente de novo.".into();
+    }
+}
+
+/// O port está instalado e o perfil dele diz como mudar os ajustes.
+fn tem_ajustes(l: &Linha) -> bool {
+    l.tem_ajustes && l.instalado()
+}
+
 /// As legendas do rodapé, conforme a linha em foco.
 pub fn legendas(ui: &UiState) -> String {
+    if ui.recomp_ajustes.is_some() {
+        return "[DPAD] Escolher e mudar   [B] Fechar".into();
+    }
     if ui.recomp_baixar {
         return "[A] Baixar e instalar   [DPAD] Escolher   [Y] Já tenho a cópia   [B] Cancelar".into();
     }
@@ -349,7 +403,9 @@ pub fn legendas(ui: &UiState) -> String {
         s.push_str("[B] Limpar a busca   ");
     }
     s.push_str("[DPAD] Lados: plataforma   [LT][RT] Página   ");
-    if !em_foco(ui).is_some_and(|l| l.construindo) {
+    if em_foco(ui).is_some_and(tem_ajustes) {
+        s.push_str("[X] Ajustes do jogo");
+    } else if !em_foco(ui).is_some_and(|l| l.construindo) {
         s.push_str("[X] Atualizar o catálogo");
     }
     s.trim_end().to_string()
@@ -407,7 +463,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
 
     // O cabeçalho da aba: o que é, quantos, o filtro e a busca.
     list.tracked_text(micro_bold, f.x, top, "PORTS E RECOMPILAÇÕES", destaque, 2.0 * s);
-    let instalados = r.jogos.iter().filter(|l| l.instalado()).count();
+    let instalados = r.jogos.iter().filter(|l| l.instalado() && !l.falta_jogo).count();
     let resumo = if r.jogos.is_empty() {
         if r.carregando { "Lendo os catálogos…".to_string() } else { "Catálogo vazio".to_string() }
     } else {
@@ -543,6 +599,10 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     } else if ha_ofertas(ui, l) {
         let n = ui.recomp_ofertas.len();
         format!("Não achada · as suas fontes têm {n} {}", if n == 1 { "opção para baixar" } else { "opções para baixar" })
+    } else if l.instalado() && l.falta_jogo && l.espera_arquivos {
+        "Não achada · o port está pronto e espera os arquivos do jogo; aperte A para dizer onde está".to_string()
+    } else if l.instalado() && l.falta_jogo {
+        "Não achada · o port pede a cópia na janela dele, ao abrir".to_string()
     } else if l.precisa_copia {
         "Não achada · aperte A para dizer onde está".to_string()
     } else if l.modo == Modo::Instalador {
@@ -576,6 +636,9 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         }
         y += 6.0 * s;
     }
+    // O que a pessoa faz à mão antes de jogar, como o RecompLauncher mostra na página do jogo.
+    let passos = l.passos.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join("  ");
+    campo(list, &mut y, "ANTES DE JOGAR", &passos, glass::SOFT, 4);
     campo(list, &mut y, "SITUAÇÃO", &l.situacao_port, glass::TEXT, 1);
     campo(list, &mut y, "ATENÇÃO", &l.aviso, glass::SOFT, 3);
     let mut projeto = vec![format!("github.com/{}", l.repo)];
@@ -605,10 +668,70 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         }
     }
 
-    if ui.recomp_baixar && !ui.recomp_ofertas.is_empty() {
+    if let Some(folha) = ui.recomp_ajustes.as_ref() {
+        folha_ajustes(list, atlas, fonts, folha, f, height, light);
+    } else if ui.recomp_baixar && !ui.recomp_ofertas.is_empty() {
         folha_baixar(list, atlas, fonts, ui, l, f, height, light);
     } else if ui.recomp_aviso {
         aviso(list, atlas, fonts, ui, l, f, height, light);
+    }
+}
+
+/// A folha de ajustes do port: uma linha por ajuste, o valor à direita entre setas, e a
+/// explicação do que está em foco embaixo. Como a página do jogo no RecompLauncher.
+fn folha_ajustes(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, folha: &crate::recomp::FolhaAjustes, f: Frame, height: f32, light: Color) {
+    const VISIVEIS: usize = 7;
+    let s = f.s;
+    let title = atlas.font(fonts.settings_title);
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    list.shade(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.72), 0.0);
+    let w = 1240.0 * s;
+    let linha_h = 64.0 * s;
+    let n = folha.linhas.len();
+    let mostra = n.min(VISIVEIS);
+    let h = 44.0 * s + title.line_height + 26.0 * s + mostra as f32 * (linha_h + 8.0 * s) + 14.0 * s + 3.0 * (micro.line_height + 2.0 * s) + 40.0 * s;
+    let x = f.x + (f.w - w) * 0.5;
+    let y = ((height - h) * 0.5).max(0.0);
+    list.rect(x, y, w, h, alpha(glass::INK, 0.94), 32.0 * s);
+    glass::panel(list, x, y, w, h, 32.0 * s, s);
+    glass::lens(list, x, y, w, h, 32.0 * s, 0.35, light, s);
+    let px = x + 52.0 * s;
+    let pw = w - 104.0 * s;
+    text(list, title, px, y + 44.0 * s, &format!("Ajustes de {}", folha.titulo), pw, glass::TEXT);
+    let mut ly = y + 44.0 * s + title.line_height + 26.0 * s;
+    let primeiro = folha.sel.saturating_sub(VISIVEIS - 1).min(n.saturating_sub(mostra));
+    for (i, l) in folha.linhas.iter().enumerate().skip(primeiro).take(mostra) {
+        let foco = i == folha.sel;
+        glass::panel(list, px, ly, pw, linha_h, 18.0 * s, s);
+        if foco {
+            glass::lens(list, px, ly, pw, linha_h, 18.0 * s, 1.0, light, s);
+        }
+        let cor = if l.ativo { glass::TEXT } else { glass::FAINT };
+        let ty = ly + (linha_h - body.line_height) * 0.5;
+        let rotulo = if l.grupo.is_empty() { l.rotulo.clone() } else { format!("{} · {}", l.grupo, l.rotulo) };
+        text(list, body, px + 24.0 * s, ty, &rotulo, pw * 0.5, cor);
+        let valor = if foco && l.ativo { format!("<  {}  >", l.valor) } else { l.valor.clone() };
+        let valor = body.elide(&valor, pw * 0.44);
+        list.text(body, px + pw - 24.0 * s - body.measure(&valor), ty, &valor, if l.ativo { glass::SOFT } else { glass::FAINT });
+        ly += linha_h + 8.0 * s;
+    }
+    ly += 6.0 * s;
+    let foco = folha.linhas.get(folha.sel);
+    let embaixo = if !folha.aviso.is_empty() {
+        folha.aviso.clone()
+    } else if foco.is_some_and(|l| !l.ativo) {
+        "Este ajuste só vale com outra opção ligada ou desligada (por exemplo, o tamanho da janela fora da tela cheia).".to_string()
+    } else {
+        let ajuda = foco.map(|l| l.ajuda.clone()).unwrap_or_default();
+        if ajuda.is_empty() { "Cada mudança já é gravada no arquivo de ajustes do jogo e vale na próxima abertura.".to_string() } else { ajuda }
+    };
+    for (i, linha) in micro.wrap(&embaixo, pw, 3).iter().enumerate() {
+        list.text(micro, px, ly + i as f32 * (micro.line_height + 2.0 * s), linha, if folha.aviso.is_empty() { glass::FAINT } else { glass::DANGER });
+    }
+    if n > mostra {
+        let lugar = format!("{} de {n}", folha.sel + 1);
+        list.text(micro, px + pw - micro.measure(&lugar), y + 44.0 * s + (title.line_height - micro.line_height) * 0.5, &lugar, glass::FAINT);
     }
 }
 
@@ -738,6 +861,19 @@ mod tests {
     fn linha() -> Linha {
         Linha { chave: "sp00nznet/racer".into(), repo: "sp00nznet/racer".into(), titulo: "Star Wars Episode I: Racer".into(), plataforma: "Nintendo 64".into(),
             busca: "star wars episode i: racer nintendo 64".into(), copia: r"D:\ROMs\racer.z64".into(), tag: "v0.4.0".into(), precisa_copia: true, ..Default::default() }
+    }
+
+    /// O port na pasta sem o jogo não diz "Instalado" nem oferece "Jogar".
+    #[test]
+    fn port_sem_o_jogo_nao_aparece_instalado() {
+        let base = Linha { construido: "v0.4.0".into(), jogar: vec![("x".into(), "x.exe".into())], ..linha() };
+        assert_eq!((situacao(&base).0.as_str(), acao(&base)), ("Instalado", "Jogar"));
+        let sem = Linha { falta_jogo: true, ..base.clone() };
+        assert_eq!((situacao(&sem).0.as_str(), acao(&sem)), ("Falta o jogo", ABRIR));
+        // Com a pasta à espera dos arquivos e a cópia achada sozinha, o A já prepara.
+        let espera = Linha { espera_arquivos: true, ..sem.clone() };
+        assert_eq!(acao(&espera), PREPARAR);
+        assert_eq!(acao(&Linha { copia: String::new(), ..espera }), ONDE);
     }
 
     fn a() -> Entrada {

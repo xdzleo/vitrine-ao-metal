@@ -320,8 +320,11 @@ unsafe fn outra_tela_em_uso(hwnd:HWND)->bool{
     let foreground=console_guard::foreground_root();
     !foreground.0.is_null()&&foreground!=hwnd&&!monitors::on_console_screen(foreground,hwnd)
 }
+/// `VITRINE_DIAG=1`: o caminho do botão do guia e da troca de foco vai para o stderr.
+fn diag()->bool{static D:std::sync::OnceLock<bool>=std::sync::OnceLock::new();*D.get_or_init(||std::env::var_os("VITRINE_DIAG").is_some())}
 unsafe fn focus_dashboard(hwnd:HWND) {
     DASHBOARD_REQUESTED.with(|v|v.set(true));
+    if diag(){eprintln!("diag foco: pedido; frente={:?} outra_tela={} fundo={}",GetForegroundWindow(),outra_tela_em_uso(hwnd),BACKGROUND_TEST.with(std::cell::Cell::get));}
     if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
     /* DUAS TELAS, DUAS PESSOAS. Com alguém usando a outra tela (o foco do Windows lá),
      * a Vitrine não toma o foco: o teclado e o mouse dela continuam com ela. A Vitrine
@@ -334,8 +337,18 @@ unsafe fn focus_dashboard(hwnd:HWND) {
     }
     let previous=GetAncestor(GetForegroundWindow(),GA_ROOT);
     if SESSION_TEST.with(std::cell::Cell::get){eprintln!("dashboard focus: target={:?} previous={:?}",hwnd,previous);}
-    if previous!=hwnd&&!previous.0.is_null(){FOCUS_RETURN.with(|v|v.set(Some((Instant::now()+std::time::Duration::from_millis(500),previous.0 as usize))));}
+    /* 1,5 s, e não 500 ms: o jogo que sai da tela cheia exclusiva troca o modo do monitor e
+     * retoma a frente sozinho no meio da troca (visto no Lies of P, 280 ms depois do pedido);
+     * a tentativa seguinte só pega quando a troca acaba. */
+    if previous!=hwnd&&!previous.0.is_null(){FOCUS_RETURN.with(|v|v.set(Some((Instant::now()+std::time::Duration::from_millis(1500),previous.0 as usize))));}
+    /* TELA CHEIA EXCLUSIVA SEM PISCAR. Com o componente no jogo (ver `jogo_sem_foco::menu`),
+     * ele é avisado ANTES da troca de foco: continua achando que tem o foco, não sai da
+     * tela cheia e para de ler o controle. A janela dele segue "sempre no topo", então a
+     * dashboard sobe ao topo já, por cima dele, em vez de esperar que ele o largue. */
+    let finge=jogo_sem_foco::menu(true);
+    if finge{let _=SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);}
     try_focus_dashboard(hwnd);
+    if diag(){eprintln!("diag foco: finge={finge} pronto={} frente depois={:?} eu={:?}",jogo_sem_foco::menu_pronto(),GetForegroundWindow(),hwnd);}
 }
 /// O JOGO GANHA A FRENTE MESMO COM OUTRA JANELA NELA. `SetForegroundWindow` só
 /// funciona para quem já está na frente; com a janela de outro programa na
@@ -400,6 +413,36 @@ unsafe fn park_dashboard(hwnd:HWND){
         // resident dashboard as soon as that window disappears.
         let _=SetWindowPos(hwnd,game,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
     }
+}
+/// Por quanto tempo, depois de o menu ganhar a frente, a ordem das janelas é conferida de perto.
+const MENU_VIGIA:std::time::Duration=std::time::Duration::from_secs(3);
+/// O jogo que não larga o "sempre no topo" sozinho neste prazo perde o lugar para o menu.
+const MENU_ESPERA_TOPO:std::time::Duration=std::time::Duration::from_millis(600);
+#[derive(Debug,PartialEq,Clone,Copy)]
+enum Subir{Nada,Frente,Topo}
+/// O que o menu pedido faz para aparecer por cima do jogo. `jogo_acima`: a janela do jogo
+/// está à vista e por cima da dashboard na ordem do Windows; `jogo_topo`: ela é "sempre no
+/// topo" (tela cheia exclusiva); `ha`: há quanto tempo a dashboard está na frente.
+fn menu_por_cima(jogo_acima:bool,jogo_topo:bool,menu_no_topo:bool,ha:std::time::Duration)->Subir{
+    if !jogo_acima{return Subir::Nada;}
+    // Janela comum por cima (o jogo acabou de largar o topo): basta subir na ordem.
+    if !jogo_topo{return if menu_no_topo{Subir::Topo}else{Subir::Frente};}
+    // Ainda no topo: o jogo costuma largar em ~300 ms ao perder a frente. Passado o prazo, o menu sobe ao topo.
+    if ha>=MENU_ESPERA_TOPO{Subir::Topo}else{Subir::Nada}
+}
+#[test]
+fn o_menu_pedido_aparece_por_cima_do_jogo_em_tela_cheia_exclusiva(){
+    let ms=std::time::Duration::from_millis;
+    // Sem bordas: o jogo já está atrás, nada a fazer.
+    assert_eq!(menu_por_cima(false,false,false,ms(0)),Subir::Nada);
+    // Exclusiva, logo depois do pedido: o jogo ainda é "sempre no topo" e vai largar sozinho.
+    assert_eq!(menu_por_cima(true,true,false,ms(100)),Subir::Nada);
+    // Largou o topo e caiu por cima da dashboard: ela sobe na ordem (o defeito era ficar atrás).
+    assert_eq!(menu_por_cima(true,false,false,ms(320)),Subir::Frente);
+    // Não largou no prazo: a dashboard vai para o topo, por cima dele.
+    assert_eq!(menu_por_cima(true,true,false,ms(600)),Subir::Topo);
+    // Já por cima, nada se repete a cada volta.
+    assert_eq!(menu_por_cima(false,true,true,ms(900)),Subir::Nada);
 }
 unsafe fn settle_dashboard_focus(hwnd:HWND){
     FOCUS_RETURN.with(|state|if let Some((until,previous))=state.get(){
@@ -865,6 +908,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
             let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);
             if DASHBOARD_REQUESTED.with(std::cell::Cell::get){game_session::foreground(hwnd);}
+            if diag(){eprintln!("diag foco: atalho chegou; frente={:?}",GetForegroundWindow());}
             PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)
         },
         value if value == WM_APP + 10 && SESSION_TEST.with(std::cell::Cell::get) => {
@@ -3722,6 +3766,10 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(b) = std::env::args().skip_while(|a| a != "--recomp-busca").nth(1) { ui.recomp_busca = b; ui.recomp_sel = 0; }
         if let Some(p) = std::env::args().skip_while(|a| a != "--recomp-filtro").nth(1) { ui.recomp_filtro = p; ui.recomp_sel = 0; }
         if std::env::args().any(|a| a == "--recomp-aviso") { ui.recomp_aviso = true; }
+        // `--recomp-ajustes`: a captura com os ajustes do port em foco abertos.
+        if std::env::args().any(|a| a == "--recomp-ajustes") {
+            if let Some(l) = ui.recomp.jogos.get(ui.recomp_sel).cloned() { recomp_screen::abrir_ajustes(&mut ui, &l); }
+        }
         recomp_srv = Some(srv);
         recomp_na_aba = true;
     }
@@ -3804,6 +3852,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut closing:Option<(bridge_model::Target,Instant)>=None;
     let mut message_expiry=console_guard::MessageExpiry::default();
     let mut guide_probe=console_guard::GuideProbe::default();
+    // A dashboard pedida por cima do jogo: desde quando está na frente, e se subiu ao topo (ver `menu_por_cima`).
+    let mut menu_desde:Option<Instant>=None;
+    let mut menu_no_topo=false;
     let mut idle_wakeups = 0u64;
     let mut scroll_down = true;
 
@@ -3861,6 +3912,47 @@ unsafe fn run() -> windows::core::Result<()> {
                 let _ = SetWindowPos(hwnd, below, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             vitrine_topmost = want_top;
+        }
+        /* O MENU PEDIDO FICA POR CIMA DO JOGO, e não só com o foco. Em tela cheia
+         * exclusiva a janela do jogo é "sempre no topo": a Vitrine ganhava a frente
+         * e continuava atrás dela, e quando o jogo largava o topo (uns 300 ms depois)
+         * caía POR CIMA de todas as janelas comuns, a Vitrine inclusive. O menu
+         * estava aberto e com o controle, mas não aparecia. Em tela cheia sem bordas
+         * a janela do jogo é comum e isso não acontece. (Medido com o Lies of P.) */
+        let frente_agora=GetAncestor(GetForegroundWindow(),GA_ROOT);
+        let pedida=DASHBOARD_REQUESTED.with(std::cell::Cell::get);
+        let jogo=game_window.as_ref().filter(|g|bridge_win::check(g).is_ok()).map(bridge_win::hwnd);
+        // O componente entra no jogo assim que ele é visto em tela cheia exclusiva ("sempre no
+        // topo", cobrindo a tela), para já estar lá no primeiro aperto do botão.
+        if active_game.is_none() { jogo_sem_foco::querer_menu(false); }
+        else if !background_test && !console_test && jogo.is_some_and(|j|launcher_overlay::topmost(j)
+            && monitors::rect_of(monitors::of_window(j)).is_some_and(|tela|{let mut r=RECT::default();GetWindowRect(j,&mut r).is_ok()&&r.left<=tela.left&&r.top<=tela.top&&r.right>=tela.right&&r.bottom>=tela.bottom})) {
+            jogo_sem_foco::querer_menu(true);
+        }
+        let fingindo=jogo_sem_foco::menu_aberto();
+        // O topo tomado em `focus_dashboard` é devolvido pelo mesmo caminho do outro.
+        if fingindo && !vitrine_topmost && launcher_overlay::topmost(hwnd) { menu_no_topo=true; }
+        // O jogo voltou para a frente (ou fechou): ele volta a ver o foco e o controle de verdade.
+        if fingindo && (active_game.is_none() || jogo.is_none() || (!pedida && jogo.is_some_and(|j|console_guard::foreground_root()==j))) { jogo_sem_foco::menu(false); }
+        // Fingindo, o menu vale também no instante em que o foco ainda não passou do jogo para ele.
+        let menu_na_frente = !background_test && active_game.is_some() && launcher_stage.is_none() && pedida && !IsIconic(hwnd).as_bool()
+            && (frente_agora==hwnd || (fingindo && (frente_agora.0.is_null() || jogo.is_some_and(|j|j==frente_agora))));
+        if menu_na_frente {
+            let desde=if fingindo{MENU_ESPERA_TOPO}else{menu_desde.get_or_insert_with(Instant::now).elapsed()};
+            match menu_por_cima(jogo.is_some_and(|j|IsWindowVisible(j).as_bool()&&!IsIconic(j).as_bool()&&launcher_overlay::above(j,hwnd)),
+                jogo.is_some_and(|j|launcher_overlay::topmost(j)),menu_no_topo,desde) {
+                Subir::Nada=>{},
+                Subir::Frente=>{let _=SetWindowPos(hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);dirty=true;},
+                Subir::Topo=>{let _=SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);menu_no_topo=true;dirty=true;},
+            }
+        } else {
+            menu_desde=None;
+            // Saiu da frente (o jogo voltou, outra janela chegou): o topo é devolvido na hora.
+            if std::mem::take(&mut menu_no_topo) && !vitrine_topmost {
+                let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+                let frente=console_guard::foreground_root();
+                if !frente.0.is_null()&&frente!=hwnd {let _=SetWindowPos(hwnd,frente,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+            }
         }
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
@@ -4076,7 +4168,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * fora, e a pessoa só baixa o jogo do port que está olhando. */
             if na_aba {
                 let quer = recomp_screen::em_foco(&ui)
-                    .filter(|l| l.copia.is_empty() && !l.instalado() && !l.sem_windows && !l.sem_manifesto)
+                    .filter(|l| l.copia.is_empty() && (!l.instalado() || l.falta_jogo) && !l.sem_windows && !l.sem_manifesto)
                     .map(|l| (l.chave.clone(), if l.jogo.is_empty() { l.titulo.clone() } else { l.jogo.clone() }, l.plataforma.clone()));
                 let chave = quer.as_ref().map(|q| q.0.clone()).unwrap_or_default();
                 if chave != recomp_ofertas_de {
@@ -5026,8 +5118,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 wait.at(Some(clock_at));
                 if ui.screen==layout::Screen::Console && ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
             }
-            // Foreground handoff retries are bounded to 500 ms after Guide.
+            // Foreground handoff retries are bounded to 1.5 s after Guide.
             if FOCUS_RETURN.with(|v|v.get().is_some()) { wait.after(std::time::Duration::from_millis(50)); }
+            // O jogo em tela cheia exclusiva larga o topo sem avisar: a ordem é conferida de perto nos primeiros segundos.
+            if menu_desde.is_some_and(|t|t.elapsed()<MENU_VIGIA) { wait.after(std::time::Duration::from_millis(50)); }
             if idle_seconds>0 { wait.at(wall_at_first_frame.checked_add(std::time::Duration::from_secs(idle_seconds))); }
             let mut handles=[HANDLE::default();4];let mut count=0;
             for handle in [Some(events.wake_handle()),worker_wake,cli_inbox.as_ref().map(download_cli::Inbox::handle),vigia_links.as_ref().map(deep_link::Vigia::handle)].into_iter().flatten() {
@@ -5188,7 +5282,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 oldest_event = Some(oldest_event.map_or(event.at, |at: u64| at.min(event.at)));
             }
             match event.kind {
-                input::Kind::Guide => {pending.guide=true;pending.guide_at=Some(event.at);},
+                input::Kind::Guide => {if diag(){eprintln!("diag guia: evento; tela={:?} pedida={}",ui.screen,DASHBOARD_REQUESTED.with(std::cell::Cell::get));}pending.guide=true;pending.guide_at=Some(event.at);},
                 input::Kind::ControllerChanged(family) => ui.controller = family,
                 input::Kind::Move(input::Direction::Up) => pending.up += 1,
                 input::Kind::Move(input::Direction::Down) => pending.down += 1,
@@ -5385,6 +5479,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         let mut console_action=console_model::Action::None;
         if pending.guide {
+            if diag(){eprintln!("diag guia: tratando; tela={:?} pagina={:?} jogo={}",ui.screen,ui.console.page,active_game.is_some());}
             guide_probe.begin(pending.guide_at.unwrap_or_else(input::qpc));
             let na_frente=GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd||(outra_tela_em_uso(hwnd)&&DASHBOARD_REQUESTED.with(std::cell::Cell::get));
             if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick&&na_frente&&!IsIconic(hwnd).as_bool() {
@@ -6141,6 +6236,8 @@ unsafe fn run() -> windows::core::Result<()> {
                         | Some("BUSCANDO O TORRENT") | Some("CONFERINDO") => download::Command::Pausar(id),
                         Some("PRONTA") | Some("INSTALADO") => download::Command::Esquecer(id),
                         Some("ENTREGUE AO SISTEMA") => download::Command::Esquecer(id),
+                        // Sem caminho para baixar aqui: o A entrega ao navegador ou ao programa de torrent.
+                        Some(download::ROTULO_ENTREGAR) => download::Command::Entregar(id),
                         _ => download::Command::TentarAgora(id),
                     };
                     downloads.send(comando);
@@ -11269,7 +11366,7 @@ fn nome_do_port(l: &recomp::Linha) -> String {
 /// de jogar como alvo e a capa do catálogo: aparecem na Home, contam tempo de jogo e
 /// abrem como qualquer outro. Devolve as capas a pedir quando a biblioteca mudou.
 fn recomp_na_biblioteca(lib: &mut library::Library, r: &recomp::Retrato) -> Option<Vec<String>> {
-    let mut quer: Vec<(String, String, String)> = r.jogos.iter().filter(|l| l.instalado())
+    let mut quer: Vec<(String, String, String)> = r.jogos.iter().filter(|l| l.instalado() && !l.falta_jogo)
         .filter_map(|l| l.jogar.first().map(|j| (nome_do_port(l), j.1.clone(), l.capa.clone()))).collect();
     let mut tem: Vec<(String, String, String)> = (0..lib.len()).filter(|&i| lib.source[i] == library::Source::Recomp)
         .map(|i| (lib.title(i).to_owned(), lib.target(i).to_owned(), lib.cover_key(i).to_owned())).collect();

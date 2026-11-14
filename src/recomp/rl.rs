@@ -14,7 +14,7 @@
 //!
 //! O QUE FICA DE FORA, e a linha diz: pacotes .msi, projetos só no GitLab e imagens de
 //! Xbox que precisariam ser extraídas (aí a pessoa aponta a pasta já extraída).
-use super::{casa, nome_repo, texto, Ev};
+use super::{achar, casa, disco, nome_repo, texto, Ev};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -117,6 +117,8 @@ pub struct Port {
     pub sdk_repo: bool,
     pub lancador: Option<Lancador>,
     pub gitlab: bool,
+    /// `config` + `settings` do perfil: os ajustes que a pessoa muda pela aba (ver `ajustes`).
+    pub ajustes: Option<Value>,
 }
 
 /// O que instalar este port quer dizer.
@@ -198,6 +200,10 @@ pub(super) fn ler(json: &str) -> Vec<Port> {
             sdk_repo: a.get("support").map(|x| s(x, "sdk")) .as_deref() == Some("repo"),
             lancador: a.get("launcher").and_then(|l| serde_json::from_value(l.clone()).ok()),
             gitlab: s(a, "host") == "gitlab",
+            // No perfil de arranque; os projetos que seguem o formato deles trazem no `launcher`.
+            ajustes: boot.get("settings").filter(|x| x.get("settings").is_some()).cloned()
+                .or_else(|| a.get("launcher").filter(|l| l.get("settings").is_some() && l.get("config").is_some())
+                    .map(|l| serde_json::json!({"config": l["config"], "settings": l["settings"]}))),
             id,
         });
     }
@@ -255,8 +261,11 @@ impl Port {
             return Modo::Fora("O pacote não traz o jogo pronto: é ferramenta ou código-fonte");
         }
         let ext = extensao(self.pacote());
-        if !matches!(ext.as_str(), "zip" | "7z" | "rar" | "tgz" | "exe") {
-            return Modo::Fora("O pacote é um instalador que o Tungsten não abre (.msi ou outro); instale pelo site do projeto");
+        if !matches!(ext.as_str(), "zip" | "7z" | "rar" | "tgz" | "exe" | "msi") {
+            return Modo::Fora("O pacote não é para Windows (ou é de um tipo que o Tungsten não abre); instale pelo site do projeto");
+        }
+        if ext == "msi" {
+            return Modo::Instalador;
         }
         if self.lancador.as_ref().is_some_and(|l| l.prepare.is_some()) {
             return Modo::Preparo;
@@ -268,6 +277,20 @@ impl Port {
     }
 
     /// A instalação precisa saber onde está a cópia antes de começar.
+    /// O port pede a cópia na janela dele (ou num builder próprio), e não ao Tungsten: o
+    /// pacote instalado ainda não é o jogo. Sem perfil no catálogo, todo port de console
+    /// é assim; os de PC sem perfil costumam ser jogos livres, que não pedem nada.
+    pub fn pede_sozinho(&self) -> bool {
+        if self.lancador.is_some() {
+            return false;
+        }
+        match self.como.as_str() {
+            "self" | "unknown" | "setup" => true,
+            "" => !matches!(self.plataforma.as_str(), "" | "PC" | "Other"),
+            _ => false,
+        }
+    }
+
     pub fn precisa_copia(&self) -> bool {
         if let Some(l) = &self.lancador {
             if l.usa_copia() { return true }
@@ -279,8 +302,20 @@ impl Port {
     pub fn quer_arquivo(&self) -> bool {
         match self.lancador.as_ref().and_then(|l| l.game.as_ref()) {
             Some(g) => g.kind != "folder",
-            None => self.aceita.contains("file") || self.aceita.contains("iso") || self.aceita.is_empty(),
+            // Quem lê uma pasta mas diz como a imagem se extrai aceita a imagem: o Tungsten a extrai.
+            None => self.aceita.contains("file") || self.aceita.contains("iso") || self.aceita.is_empty() || self.extrai(),
         }
+    }
+
+    /// A imagem do disco é extraída aqui (Xbox, Xbox 360, PS2, PSP).
+    pub fn extrai(&self) -> bool {
+        matches!(self.extrair.as_str(), "xdvdfs" | "iso9660")
+    }
+
+    /// Os nomes pelos quais o programa do jogo é reconhecido.
+    fn nomes(&self) -> Vec<&str> {
+        let repo = self.repo.rsplit('/').next().unwrap_or("");
+        [self.nome.as_str(), self.jogo.as_str(), repo, self.id.as_str()].into_iter().filter(|n| !n.is_empty()).collect()
     }
     pub fn quer_pasta(&self) -> bool {
         match self.lancador.as_ref().and_then(|l| l.game.as_ref()) {
@@ -304,9 +339,6 @@ impl Port {
         }
         if copia.is_dir() && !self.quer_pasta() {
             return Err("Este port lê um arquivo (a ROM ou a imagem do disco), não uma pasta.".into());
-        }
-        if copia.is_file() && self.extrair == "xdvdfs" && self.como == "folder" {
-            return Err("Este port lê os arquivos do disco de Xbox já extraídos: aponte a pasta extraída (a que tem default.xex ou default.xbe).".into());
         }
         if copia.is_dir() {
             if let Some(falta) = self.contem.iter().find(|c| c.contains('.') && !c.contains('*') && rel(c).is_some_and(|r| !copia.join(r).exists())) {
@@ -486,6 +518,171 @@ fn copiar_pasta(de: &Path, para: &Path, contador: &mut (u64, std::time::Instant)
     Ok(())
 }
 
+/// Extrai a imagem do disco da pessoa para `destino`, dizendo o andamento.
+fn extrair_imagem(p: &Port, imagem: &Path, destino: &Path, chave: &str, ev: &mpsc::UnboundedSender<Ev>) -> Result<(), String> {
+    let precisa = disco::size(imagem, &p.extrair).map_err(|e| format!("Não deu para ler a imagem do disco: {e}"))?;
+    if let Some(livre) = crate::download::livre_no_volume(destino) {
+        if livre < precisa.saturating_add(256 << 20) {
+            return Err(format!("Falta espaço para extrair o disco: precisa de {} MB e há {} MB livres.", precisa >> 20, livre >> 20));
+        }
+    }
+    let diz = |feito: u64, total: u64| {
+        let f = if total > 0 { feito as f32 / total as f32 } else { 0.0 };
+        let _ = ev.send(Ev::Fracao(chave.into(), 0.65 + f * 0.3, format!("Extraindo o disco: {} de {} MB", feito >> 20, total >> 20)));
+    };
+    disco::unpack(imagem, &p.extrair, destino, &diz, &|| false).map_err(|e| format!("Não deu para extrair a imagem do disco: {e}"))?;
+    if let Some(falta) = p.contem.iter().find(|c| c.contains('.') && !c.contains('*') && rel(c).is_some_and(|r| !destino.join(r).exists())) {
+        return Err(format!("A imagem foi extraída, mas não tem {falta}, que o port procura: não parece ser o disco certo."));
+    }
+    Ok(())
+}
+
+/* ------------------------------------------- o jogo que o port ainda não tem */
+
+/// A pasta em que o port espera os arquivos do jogo: a que traz o aviso
+/// `PUT_GAME_FILES_HERE` (os ports de Xbox 360 feitos com o ReXGlue a chamam `game_data_root`).
+pub(super) fn pasta_de_espera(dir: &Path) -> Option<PathBuf> {
+    super::subpastas(dir, 1, 60).into_iter().find(|d| {
+        std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("put_game_files_here"))
+    })
+}
+
+/// Um caminho de disco (`C:\...`, `C:/...`) escrito num arquivo de ajustes do jogo aponta para
+/// algo que existe fora da pasta do port: o jogo já sabe onde está a cópia.
+fn copia_nos_ajustes(dir: &Path) -> bool {
+    let mut arquivos: Vec<PathBuf> = Vec::new();
+    for d in pastas_do_port(dir).iter() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let ext = extensao(&p.to_string_lossy());
+            if matches!(ext.as_str(), "toml" | "ini" | "json" | "cfg" | "conf" | "yaml" | "yml") && e.metadata().is_ok_and(|m| m.is_file() && m.len() <= 512 << 10) {
+                arquivos.push(p);
+            }
+        }
+    }
+    arquivos.iter().take(200).any(|f| {
+        let Ok(texto) = std::fs::read_to_string(f) else { return false };
+        let b = texto.as_bytes();
+        (0..b.len().saturating_sub(2)).filter(|&i| b[i].is_ascii_alphabetic() && b[i + 1] == b':' && (b[i + 2] == b'\\' || b[i + 2] == b'/') && (i == 0 || !b[i - 1].is_ascii_alphanumeric())).any(|i| {
+            let fim = texto[i..].find(['"', '\'', '\n', '\r', '\t', '<', '>', '|']).map(|j| i + j).unwrap_or(texto.len());
+            let caminho = PathBuf::from(texto[i..fim].trim().replace("\\\\", "\\").replace('/', "\\"));
+            !caminho.starts_with(dir) && match std::fs::metadata(&caminho) {
+                // Um arquivo grande (a imagem ou a ROM) ou uma pasta: uma cópia, não um atalho qualquer.
+                Ok(m) => m.is_dir() || m.len() >= 1 << 20,
+                Err(_) => false,
+            }
+        })
+    })
+}
+
+/// O port está instalado mas o JOGO não: ele pede a cópia sozinho (`files.how: "self"`), o
+/// perfil diz que arquivos a cópia tem, nenhum deles está na pasta do port e o jogo ainda não
+/// guardou onde a cópia está. É o caso do port que abre só para pedir o disco.
+pub(super) fn falta_jogo(p: &Port, dir: &Path, visto: bool, desde: u64) -> bool {
+    if !p.pede_sozinho() || !dir.is_dir() {
+        return false;
+    }
+    let nomes: Vec<&String> = p.contem.iter().filter(|c| !c.contains(['*', '/', '\\'])).collect();
+    if nomes.is_empty() {
+        /* SEM A LISTA DO QUE A CÓPIA TEM, vale o rastro: o jogo que já recebeu a cópia
+         * guarda o caminho dela nos ajustes, ou deixa dados grandes que não vieram no
+         * pacote (a ROM copiada, o jogo montado pelo builder). Sem data de instalação
+         * não há como comparar, e a dúvida fica a favor de "instalado". */
+        return !visto && desde > 0 && !copia_nos_ajustes(dir) && !dados_depois(dir, desde);
+    }
+    if super::subpastas(dir, 3, 400).iter().any(|d| nomes.iter().all(|n| d.join(n).exists())) {
+        return false;
+    }
+    !copia_nos_ajustes(dir)
+}
+
+/// O "tem o jogo" deste port é decidido só pelo rastro (ver `falta_jogo`): uma vez visto,
+/// fica guardado, porque a atualização do port deixa os dados do jogo mais velhos que ela.
+pub(super) fn so_por_rastro(p: &Port) -> bool {
+    p.pede_sozinho() && !p.contem.iter().any(|c| !c.contains(['*', '/', '\\']))
+}
+
+/// As pastas do port: a dele e as de mesmo nome que o programa no perfil da pessoa
+/// (%APPDATA%\thebigs2).
+fn pastas_do_port(dir: &Path) -> Vec<PathBuf> {
+    let mut pastas = vec![dir.to_path_buf()];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+            if let Some(nome) = p.file_stem() {
+                for base in ["APPDATA", "LOCALAPPDATA"] {
+                    if let Some(b) = std::env::var_os(base) { pastas.push(PathBuf::from(b).join(nome)) }
+                }
+            }
+        }
+    }
+    pastas.truncate(40);
+    pastas
+}
+
+/// Há dados de jogo (1 MB ou mais) gravados depois da instalação: não é programa, registro
+/// nem cache, e não veio no pacote.
+fn dados_depois(dir: &Path, desde: u64) -> bool {
+    let corte = std::time::UNIX_EPOCH + std::time::Duration::from_secs(desde + 60);
+    let mut vistos = 0usize;
+    let mut fila: Vec<(PathBuf, u8)> = pastas_do_port(dir).into_iter().map(|d| (d, 0)).collect();
+    while let Some((d, n)) = fila.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            vistos += 1;
+            if vistos > 30_000 {
+                return false;
+            }
+            let nome = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if nome.starts_with('.') || ["cache", "shader", "log", "crash", "dump"].iter().any(|x| nome.contains(x)) {
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                if n < 4 { fila.push((e.path(), n + 1)) }
+            } else if m.len() >= 1 << 20
+                && !matches!(extensao(&nome).as_str(), "exe" | "dll" | "pdb" | "txt" | "zip" | "7z" | "rar" | "tmp" | "part")
+                && m.modified().is_ok_and(|t| t > corte)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Põe os arquivos da cópia onde o port os espera (`pasta_de_espera`): a pasta do jogo é
+/// copiada, a imagem do disco é extraída. `Ok(false)`: este port não tem pasta de espera, e é
+/// ele mesmo que pede a cópia ao abrir.
+fn entregar_ao_jogo(p: &Port, copia: &Path, dir: &Path, chave: &str, ev: &mpsc::UnboundedSender<Ev>) -> Result<bool, String> {
+    let Some(destino) = pasta_de_espera(dir) else { return Ok(false) };
+    if copia.is_dir() {
+        copiar_pasta(copia, &destino, &mut (0, std::time::Instant::now()), chave, ev)?;
+    } else {
+        let tipo = ["xdvdfs", "iso9660"].into_iter().find(|t| disco::size(copia, t).is_ok())
+            .ok_or("A sua cópia não é uma imagem de disco que dá para extrair (Xbox, Xbox 360, PS2 ou PSP). Abra o jogo: ele mesmo pede a cópia.")?;
+        extrair_imagem(&Port { extrair: tipo.into(), ..p.clone() }, copia, &destino, chave, ev)?;
+    }
+    if let Some(falta) = p.contem.iter().find(|c| !c.contains(['*', '/', '\\']) && !destino.join(c).exists()) {
+        return Err(format!("A cópia foi posta em {}, mas não tem {falta}, que o port procura: não parece ser o jogo certo.", destino.display()));
+    }
+    Ok(true)
+}
+
+/// O port já está na pasta, na versão certa: só falta o jogo. Põe a cópia no lugar.
+pub(super) async fn preparar_jogo(p: &Port, copia: &str, dir: &Path, chave: &str, ev: &mpsc::UnboundedSender<Ev>) -> Result<(), String> {
+    if copia.is_empty() || !Path::new(copia).exists() {
+        return Err(format!("Falta a cópia: {}.", p.pede()));
+    }
+    let _ = ev.send(Ev::Fracao(chave.into(), 0.6, "Preparando o jogo a partir da sua cópia".into()));
+    let (p2, c2, d2, k2, e2) = (p.clone(), PathBuf::from(copia), dir.to_path_buf(), chave.to_string(), ev.clone());
+    let entregue = tokio::task::spawn_blocking(move || entregar_ao_jogo(&p2, &c2, &d2, &k2, &e2)).await.map_err(|e| e.to_string())??;
+    if !entregue {
+        return Err("Este port pede a cópia na janela dele: abra o jogo e escolha a cópia lá (o caminho vai copiado: Ctrl+V).".into());
+    }
+    let _ = ev.send(Ev::Fracao(chave.into(), 1.0, "Pronto".into()));
+    Ok(())
+}
+
 /// Põe a cópia na pasta que o perfil manda (`files.how: "folder"`).
 fn entregar_na_pasta(p: &Port, copia: &Path, dir: &Path, chave: &str, ev: &mpsc::UnboundedSender<Ev>) -> Result<(), String> {
     let destino = match rel(&p.pasta) {
@@ -496,9 +693,9 @@ fn entregar_na_pasta(p: &Port, copia: &Path, dir: &Path, chave: &str, ev: &mpsc:
     if copia.is_dir() {
         return copiar_pasta(copia, &destino, &mut (0, std::time::Instant::now()), chave, ev);
     }
-    // Uma imagem ISO 9660 que o jogo lê como pasta: o tar do Windows a abre.
-    if p.extrair == "iso9660" && p.quer_pasta() {
-        return abrir_com_tar(copia, &destino);
+    // A imagem do disco que o jogo lê como pasta: extraída aqui, só leitura.
+    if p.extrai() && p.quer_pasta() {
+        return extrair_imagem(p, copia, &destino, chave, ev);
     }
     // A ROM que o jogo só lê com um nome (`baserom.u.z64`).
     let nome = match p.contem.as_slice() {
@@ -529,6 +726,11 @@ pub(super) fn arquivo_receita(alvo: &str) -> PathBuf {
     super::pasta().join("abrir").join(format!("{h}.json"))
 }
 
+/// Os argumentos dos ajustes de linha de comando deste alvo, já resolvidos.
+pub(super) fn arquivo_args(alvo: &str) -> PathBuf {
+    arquivo_receita(alvo).with_extension("args.json")
+}
+
 fn gravar_receita(r: &Receita) {
     let p = arquivo_receita(&r.exe);
     if let Some(d) = p.parent() {
@@ -553,7 +755,9 @@ pub(super) fn abrir(r: &Receita) -> Result<windows::Win32::Foundation::HANDLE, S
     use std::os::windows::io::IntoRawHandle;
     let exe = Path::new(&r.exe);
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&r.args).envs(&r.env)
+    // Os ajustes de linha de comando que a pessoa escolheu na aba.
+    let dos_ajustes: Vec<String> = std::fs::read(arquivo_args(&r.exe)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    cmd.args(&r.args).args(&dos_ajustes).envs(&r.env)
         // O que os ports que seguem o formato do RecompLauncher leem para abrir direto
         // no jogo, em tela cheia e com os menus de controle.
         .env("RECOMPLAUNCHER", "1").env("RECOMPLAUNCHER_MODE", "bigpicture").env("RECOMPLAUNCHER_PAD", "xbox");
@@ -592,35 +796,6 @@ fn preencher(texto: &str, dir: &Path, copia: &str) -> String {
     if texto.starts_with('{') && cheio.as_bytes().get(1) == Some(&b':') { cheio.replace('/', "\\") } else { cheio }
 }
 
-fn palavras_do_nome(t: &str) -> Vec<String> {
-    t.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|p| p.len() >= 3).collect()
-}
-
-/// O executável do jogo quando o perfil não o diz: o de nome mais parecido com o do port,
-/// fora desinstaladores, redistribuíveis e ferramentas.
-fn melhor_exe(dir: &Path, nome: &str) -> Option<PathBuf> {
-    const FORA: [&str; 12] = ["unins", "setup", "install", "crash", "redist", "vc_", "dxsetup", "update", "config", "tool", "editor", "server"];
-    let quer = palavras_do_nome(nome);
-    let mut melhor: Option<(usize, usize, PathBuf)> = None;
-    for d in super::subpastas(dir, 2, 80) {
-        let fundo = d.strip_prefix(dir).map(|r| r.components().count()).unwrap_or(0);
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            if !n.ends_with(".exe") || FORA.iter().any(|f| n.contains(f)) {
-                continue;
-            }
-            let junto: String = n.chars().filter(|c| c.is_alphanumeric()).collect();
-            let acertos = quer.iter().filter(|p| junto.contains(p.as_str())).count();
-            // Mais palavras do nome, depois mais perto do topo.
-            let nota = (acertos * 10).saturating_sub(fundo);
-            if melhor.as_ref().is_none_or(|(m, l, _)| nota > *m || (nota == *m && n.len() < *l)) {
-                melhor = Some((nota, n.len(), e.path()));
-            }
-        }
-    }
-    melhor.map(|m| m.2)
-}
-
 /// Um arquivo pelo nome, nesta pasta ou até `fundo` níveis abaixo.
 fn achar_por_nome(raiz: &Path, nome: &str, fundo: u8, teto: usize) -> Option<PathBuf> {
     super::subpastas(raiz, fundo, teto).into_iter().map(|d| d.join(nome)).find(|p| p.is_file())
@@ -636,7 +811,45 @@ fn programa(p: &Port, dir: &Path) -> Option<PathBuf> {
             return Some(achado);
         }
     }
-    melhor_exe(dir, &p.nome)
+    // O nome do perfil leva a versão (`Play Jogo *.cmd`): o que casar, perto do topo.
+    if p.start.contains('*') {
+        let padrao = p.start.replace('\\', "/");
+        let padrao = padrao.rsplit('/').next().unwrap_or(&padrao).to_string();
+        let achado = super::subpastas(dir, 2, 80).into_iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .map(|e| e.path()).find(|x| x.is_file() && x.file_name().is_some_and(|n| achar::name_fits(&padrao, &n.to_string_lossy())));
+        if achado.is_some() {
+            return achado;
+        }
+    }
+    achar::find_exe(dir, &p.nomes()).map(|r| dir.join(r))
+}
+
+/// O arquivo é um instalador (pelo nome, ou pelo que o Inno Setup e o NSIS deixam dentro), e
+/// não o jogo. É o que impede a aba de dizer "Instalado" para um port cujo "jogo" é o
+/// instalador que nunca rodou.
+pub(super) fn e_instalador(arquivo: &Path) -> bool {
+    achar::looks_like_setup(arquivo) || !achar::kind(arquivo).is_empty()
+}
+
+/// O jogo depois que o instalador (ou o setup) do projeto fechou: na pasta do port, onde o
+/// perfil diz, na lista de programas do Windows, e por último o arquivo novo do `then_start`
+/// nas pastas de sempre. `instalador` nunca é a resposta.
+fn jogo_depois_do_instalador(p: &Port, dir: &Path, instalador: &Path, desde: std::time::SystemTime) -> Option<PathBuf> {
+    let bom = |x: &PathBuf| x.is_file() && x != instalador && !e_instalador(x);
+    if let Some(x) = achar_instalado(p, dir, "").filter(bom) {
+        return Some(x);
+    }
+    if let Some(x) = programa(p, dir).filter(bom) {
+        return Some(x);
+    }
+    let depois = rel(&p.depois);
+    if let Some(x) = achar::installed_elsewhere(&p.nomes(), dir, depois.as_deref()).filter(bom) {
+        return Some(x);
+    }
+    let nome = depois.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned())?;
+    let home = pasta_do_usuario();
+    let perto = [dir.to_path_buf(), home.join("Games"), home.join("Documents"), home.join("Desktop")];
+    achar::find_built(&nome, desde, &perto).filter(bom)
 }
 
 /// Onde o instalador do projeto pode ter posto o jogo.
@@ -674,8 +887,15 @@ fn comando(programa: &Path) -> tokio::process::Command {
 }
 
 /// O instalador ou o setup do próprio projeto, com a janela dele, até fechar.
-async fn rodar_com_janela(programa: &Path, chave: &str, ev: &mpsc::UnboundedSender<Ev>) -> Result<(), String> {
-    let mut cmd = comando(programa);
+async fn rodar_com_janela(programa: &Path, args: &[String], chave: &str, ev: &mpsc::UnboundedSender<Ev>) -> Result<(), String> {
+    let mut cmd = if achar::is_msi(programa) {
+        let mut c = tokio::process::Command::new("msiexec");
+        c.arg("/i").arg(programa);
+        c
+    } else {
+        comando(programa)
+    };
+    cmd.args(args);
     cmd.current_dir(programa.parent().unwrap_or(Path::new("."))).kill_on_drop(true);
     let mut filho = cmd.spawn().map_err(|e| format!("não deu para abrir {}: {e}", programa.display()))?;
     if let Some(pid) = filho.id() {
@@ -801,11 +1021,16 @@ pub(super) async fn instalar(p: &Port, copia: &str, dir: &Path, chave: &str, ev:
     // O pacote na pasta do port: aberto, ou o próprio programa.
     let _ = ev.send(Ev::Fracao(chave.into(), 0.65, "Abrindo o pacote".into()));
     let mut instalador: Option<PathBuf> = None;
-    if ext == "exe" {
+    if matches!(ext.as_str(), "exe" | "msi") {
         let alvo = dir.join(baixado.file_name().ok_or("pacote sem nome")?);
         let _ = std::fs::remove_file(&alvo);
         std::fs::rename(&baixado, &alvo).map_err(|e| format!("{} está em uso: feche o jogo e tente de novo ({e})", alvo.display()))?;
-        if modo == Modo::Instalador { instalador = Some(alvo) }
+        /* O PROGRAMA BAIXADO É O JOGO OU O INSTALADOR DELE? O catálogo nem sempre diz, e o
+         * nome também não ("Jogo-v1.2-win64.exe"). Tratado como jogo, a linha ficava
+         * "Instalado" e o Jogar abria um instalador. O conteúdo diz: Inno Setup e NSIS
+         * deixam o nome dentro do programa. */
+        let diz_que_e_jogo = matches!(p.tipo.as_str(), "single-exe" | "portable") && p.setup.is_empty();
+        if modo == Modo::Instalador || (!diz_que_e_jogo && e_instalador(&alvo)) { instalador = Some(alvo) }
     } else {
         let (b, d) = (baixado.clone(), dir.to_path_buf());
         tokio::task::spawn_blocking(move || abrir_pacote(&b, &d)).await.map_err(|e| e.to_string())??;
@@ -817,18 +1042,42 @@ pub(super) async fn instalar(p: &Port, copia: &str, dir: &Path, chave: &str, ev:
     if lancador.as_ref().is_some_and(|l| l.usa_copia()) && copia.is_empty() {
         return Err(format!("Falta a cópia: {}. Aperte Y para dizer onde ela está e instale de novo.", p.pede()));
     }
+    let tem_preparo = lancador.as_ref().is_some_and(|l| l.prepare.is_some());
 
+    /* O PACOTE QUE ABRIU SEM JOGO DENTRO, só com o instalador do projeto (um zip com
+     * `Jogo-Setup.exe`): é um instalador, mesmo que o catálogo não diga. E o setup de
+     * primeira vez ao lado do jogo (`Jogo-setup.exe` junto de `Jogo.exe`) roda antes dele. */
+    if !tem_preparo && instalador.is_none() {
+        let do_perfil = rel(&p.setup).and_then(|r| {
+            let direto = dir.join(&r);
+            if direto.is_file() { Some(direto) } else { r.file_name().and_then(|n| achar_por_nome(dir, &n.to_string_lossy(), 2, 80)) }
+        });
+        let jogo = programa(p, dir);
+        instalador = do_perfil.or_else(|| {
+            let relativo = jogo.as_ref().and_then(|j| j.strip_prefix(dir).ok());
+            achar::find_setup(dir, relativo).map(|r| dir.join(r))
+        });
+        if modo == Modo::Instalador && instalador.is_none() {
+            return Err("O pacote abriu, mas não achei o instalador do projeto dentro dele.".into());
+        }
+    }
+
+    // A cópia que o jogo lê como pasta, vinda numa imagem de disco: extraída uma vez.
+    let mut copia = copia.to_string();
+    if p.extrai() && !copia.is_empty() && Path::new(&copia).is_file() && matches!(p.como.as_str(), "flag" | "env") && !p.aceita.contains("iso") && !p.aceita.contains("file") {
+        let destino = dir.join("disco");
+        let (p2, c2, d2, k2, e2) = (p.clone(), PathBuf::from(&copia), destino.clone(), chave.to_string(), ev.clone());
+        tokio::task::spawn_blocking(move || extrair_imagem(&p2, &c2, &d2, &k2, &e2)).await.map_err(|e| e.to_string())??;
+        copia = destino.to_string_lossy().into_owned();
+    }
+    let copia = copia.as_str();
+
+    let mut rodou: Option<(PathBuf, std::time::SystemTime)> = None;
     if let Some(prep) = lancador.as_ref().and_then(|l| l.prepare.as_ref()) {
         let logs = dir.join("logs");
         let _ = std::fs::create_dir_all(&logs);
         rodar_preparo(prep, dir, copia, chave, &logs.join(format!("preparo-{}.log", super::agora())), ev).await?;
-    } else if modo == Modo::Instalador {
-        let programa = instalador.or_else(|| rel(&p.setup).and_then(|r| {
-            let direto = dir.join(&r);
-            if direto.is_file() { Some(direto) } else { r.file_name().and_then(|n| achar_por_nome(dir, &n.to_string_lossy(), 2, 80)) }
-        })).or_else(|| super::subpastas(dir, 1, 40).into_iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
-            .map(|e| e.path()).find(|x| extensao(&x.to_string_lossy()) == "exe" && nome_de_instalador(&x.to_string_lossy())))
-            .ok_or("O pacote abriu, mas não achei o instalador do projeto dentro dele.")?;
+    } else if let Some(programa) = instalador {
         // O instalador pede a cópia na janela dele: o caminho achado já fica pronto para colar.
         let colado = !copia.is_empty() && Path::new(copia).exists() && crate::sources::set_clipboard_text(copia);
         let _ = ev.send(Ev::Fracao(chave.into(), 0.75, if colado {
@@ -836,11 +1085,16 @@ pub(super) async fn instalar(p: &Port, copia: &str, dir: &Path, chave: &str, ev:
         } else {
             "O instalador do projeto está aberto: siga as etapas na janela dele".into()
         }));
-        rodar_com_janela(&programa, chave, ev).await?;
+        // A pasta do port já vai sugerida: instalado nela, o jogo é achado sem procurar pelo disco.
+        let sugestao = if achar::is_msi(&programa) || achar::is_script(&programa) { Vec::new() } else { achar::dir_args(achar::kind(&programa), dir) };
+        let desde = std::time::SystemTime::now();
+        rodar_com_janela(&programa, &sugestao, chave, ev).await?;
         if let Some(falta) = p.faz.iter().find(|m| rel(m).is_some_and(|r| !dir.join(r).exists())) {
             return Err(format!("O setup do projeto fechou sem terminar (falta {falta}). Instale de novo para abrir o setup outra vez."));
         }
-    } else if p.como == "folder" {
+        rodou = Some((programa, desde));
+    }
+    if p.como == "folder" && !tem_preparo && !copia.is_empty() {
         let _ = ev.send(Ev::Fracao(chave.into(), 0.8, "Preparando a sua cópia".into()));
         let (p2, c2, d2, k2, e2) = (p.clone(), PathBuf::from(copia), dir.to_path_buf(), chave.to_string(), ev.clone());
         tokio::task::spawn_blocking(move || entregar_na_pasta(&p2, &c2, &d2, &k2, &e2)).await.map_err(|e| e.to_string())??;
@@ -849,13 +1103,28 @@ pub(super) async fn instalar(p: &Port, copia: &str, dir: &Path, chave: &str, ev:
     // Como o jogo abre.
     let receita = if let Some(ini) = lancador.as_ref().and_then(|l| l.start.as_ref()) {
         receita_do_lancador(ini, dir, copia).ok_or_else(|| format!("O pacote não tem o programa de jogar ({}).", ini.program.join(", ")))?
-    } else if modo == Modo::Instalador && !p.depois.is_empty() {
-        let exe = achar_instalado(p, dir, "").ok_or_else(|| format!(
-            "O instalador fechou, mas não achei {} nas pastas de sempre. Aperte Y e diga em que pasta ele instalou o jogo.", p.depois))?;
-        Receita { exe: exe.to_string_lossy().into_owned(), ..Default::default() }
     } else {
-        let exe = programa(p, dir).ok_or_else(|| if p.start.is_empty() { "O pacote abriu, mas não achei o executável do jogo dentro dele.".to_string() } else { format!("O pacote abriu, mas não tem {}.", p.start) })?;
+        let exe = match &rodou {
+            /* SÓ ESTÁ INSTALADO SE O JOGO APARECEU. O instalador fechado no meio, ou
+             * cancelado, não deixa jogo nenhum: antes a aba aceitava qualquer programa da
+             * pasta (o próprio instalador, inclusive) e dizia "Instalado". */
+            Some((instalador, desde)) => {
+                let (p2, d2, i2, t2) = (p.clone(), dir.to_path_buf(), instalador.clone(), *desde);
+                tokio::task::spawn_blocking(move || jogo_depois_do_instalador(&p2, &d2, &i2, t2)).await.map_err(|e| e.to_string())?.ok_or_else(|| format!(
+                    "O instalador do projeto fechou e o jogo não apareceu{}: nada foi marcado como instalado. Se você instalou em outra pasta, aperte Y e diga qual; se fechou o instalador antes do fim, instale de novo.",
+                    if p.depois.is_empty() { String::new() } else { format!(" ({})", p.depois) }))?
+            }
+            None => programa(p, dir).filter(|x| !e_instalador(x)).ok_or_else(|| if p.start.is_empty() {
+                "O pacote abriu, mas não tem um programa de jogo dentro dele (só ferramentas ou arquivos): nada foi marcado como instalado.".to_string()
+            } else {
+                format!("O pacote abriu, mas não tem {}: nada foi marcado como instalado.", p.start)
+            })?,
+        };
         let mut r = Receita { exe: exe.to_string_lossy().into_owned(), ..Default::default() };
+        // O jogo que o instalador pôs em outra pasta abre de lá, não da pasta do port.
+        if !exe.starts_with(dir) {
+            r.cwd = exe.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        }
         match p.como.as_str() {
             "flag" => {
                 if !p.flag.is_empty() { r.args.push(p.flag.clone()) }
@@ -865,13 +1134,21 @@ pub(super) async fn instalar(p: &Port, copia: &str, dir: &Path, chave: &str, ev:
             _ => {}
         }
         r.args.extend(p.args.split_whitespace().map(str::to_string));
-        // O jogo pede a cópia no menu dele: o caminho achado vai junto na primeira abertura.
-        if !matches!(p.como.as_str(), "folder" | "flag" | "env") && !copia.is_empty() {
-            r.colar = copia.to_string();
+        // O jogo pede a cópia no menu dele: os arquivos já vão para a pasta em que ele os
+        // espera; sem essa pasta, o caminho achado vai junto na primeira abertura.
+        if !matches!(p.como.as_str(), "folder" | "flag" | "env") && !copia.is_empty() && Path::new(copia).exists() {
+            let (p2, c2, d2, k2, e2) = (p.clone(), PathBuf::from(copia), dir.to_path_buf(), chave.to_string(), ev.clone());
+            let entregue = tokio::task::spawn_blocking(move || entregar_ao_jogo(&p2, &c2, &d2, &k2, &e2)).await.map_err(|e| e.to_string())??;
+            if !entregue {
+                r.colar = copia.to_string();
+            }
         }
         r
     };
-    if extensao(&receita.exe) == "exe" {
+    if !Path::new(&receita.exe).is_file() {
+        return Err(format!("{} não está onde devia depois da instalação: nada foi marcado como instalado.", receita.exe));
+    }
+    if matches!(extensao(&receita.exe).as_str(), "exe" | "bat" | "cmd") {
         gravar_receita(&receita);
     }
     let _ = ev.send(Ev::Fracao(chave.into(), 1.0, "Pronto".into()));
@@ -909,7 +1186,9 @@ mod tests {
         assert_eq!(midas.precisa, "ROM americana");
         assert_eq!(ports[3].modo(), Modo::Instalador);
         assert!(!ports[3].precisa_copia(), "o instalador do projeto pede a cópia na janela dele");
-        assert!(matches!(ports[4].modo(), Modo::Fora(_)));
+        assert_eq!(ports[4].modo(), Modo::Instalador, "o .msi abre pelo instalador do Windows");
+        let deb = Port { tag: "v1".into(), glob: "jogo.deb".into(), ..Default::default() };
+        assert!(matches!(deb.modo(), Modo::Fora(_)));
     }
 
     #[test]
@@ -1011,5 +1290,157 @@ mod tests {
         }
         let _ = std::fs::remove_file(arquivo_receita(&r.exe));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pasta_de_teste(nome: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vitrine-rl-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// O defeito de "diz que instalou e não instalou": o instalador fechou sem deixar o jogo, e
+    /// a pasta só tem o próprio instalador. Nada pode sair como jogo.
+    #[test]
+    fn instalador_que_nao_instalou_nao_vira_jogo() {
+        let dir = pasta_de_teste("nao-instalou");
+        let instalador = dir.join("Night-Watch-win64.exe");
+        std::fs::write(&instalador, b"MZ........Inno Setup Setup Data (6.2.0)........").unwrap();
+        let p = Port { id: "night-watch-zz9".into(), nome: "Night Watch ZZ9 Recomp".into(), tag: "v1".into(), ..Default::default() };
+        assert!(e_instalador(&instalador), "reconhecido pelo conteúdo, mesmo sem 'setup' no nome");
+        let desde = std::time::SystemTime::now();
+        assert_eq!(jogo_depois_do_instalador(&p, &dir, &instalador, desde), None);
+        // E o programa baixado sozinho também não é tomado por jogo.
+        assert_eq!(programa(&p, &dir).filter(|x| !e_instalador(x)), None);
+
+        // Quando o instalador deixa o jogo na pasta do port, é ele que abre.
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/NightWatch.exe"), vec![0u8; 4096]).unwrap();
+        std::fs::write(dir.join("unins000.exe"), vec![0u8; 9000]).unwrap();
+        assert_eq!(jogo_depois_do_instalador(&p, &dir, &instalador, desde), Some(dir.join("bin").join("NightWatch.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Consta como instalado e não está": o pacote na pasta ainda não é o jogo.
+    #[test]
+    fn port_sem_o_jogo_nao_e_jogo_instalado() {
+        // Burst Limit: o perfil diz o que a cópia tem, e a pasta do jogo só traz o aviso.
+        let dir = pasta_de_teste("falta-jogo");
+        std::fs::write(dir.join("burstlimit.exe"), vec![0u8; 4096]).unwrap();
+        std::fs::create_dir_all(dir.join("game_data_root")).unwrap();
+        std::fs::write(dir.join("game_data_root/PUT_GAME_FILES_HERE.txt"), b"x").unwrap();
+        let p = Port { id: "bl".into(), como: "self".into(), plataforma: "Xbox 360".into(), contem: vec!["default.xex".into(), "LONG2DATA".into()], ..Default::default() };
+        assert!(falta_jogo(&p, &dir, false, 0));
+        assert_eq!(pasta_de_espera(&dir), Some(dir.join("game_data_root")));
+        std::fs::write(dir.join("game_data_root/default.xex"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("game_data_root/LONG2DATA")).unwrap();
+        assert!(!falta_jogo(&p, &dir, false, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // DBZ Infinite World: sem perfil no catálogo, um builder que monta o jogo do disco.
+        let dir = pasta_de_teste("falta-jogo-builder");
+        std::fs::write(dir.join("DBZIW.exe"), vec![0u8; 4096]).unwrap();
+        std::fs::create_dir_all(dir.join("dbziw-data/package")).unwrap();
+        std::fs::write(dir.join("dbziw-data/package/tools.bin"), vec![0u8; 2 << 20]).unwrap();
+        let p = Port { id: "iw".into(), plataforma: "PlayStation 2".into(), ..Default::default() };
+        let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(so_por_rastro(&p));
+        // Instalado agora: o que está na pasta veio no pacote.
+        assert!(falta_jogo(&p, &dir, false, agora));
+        // Dados grandes gravados bem depois da instalação: o jogo foi montado.
+        assert!(!falta_jogo(&p, &dir, false, agora - 3600));
+        // Uma vez visto, continua valendo depois de uma atualização do port.
+        assert!(!falta_jogo(&p, &dir, true, agora));
+        // Sem data de instalação, a dúvida não vira "falta o jogo".
+        assert!(!falta_jogo(&p, &dir, false, 0));
+        // Jogo livre de PC sem perfil não pede cópia; quem recebe a cópia do Tungsten também não entra.
+        assert!(!falta_jogo(&Port { plataforma: "PC".into(), ..Default::default() }, &dir, false, agora));
+        assert!(!falta_jogo(&Port { plataforma: "Nintendo 64".into(), como: "folder".into(), ..Default::default() }, &dir, false, agora));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O `then_start` do perfil, na pasta do port, ganha de qualquer palpite.
+    #[test]
+    fn o_jogo_do_perfil_ganha_depois_do_instalador() {
+        let dir = pasta_de_teste("then-start");
+        let ports = ler(AMOSTRA);
+        let totk = &ports[3];
+        std::fs::write(dir.join("TotK-Setup.exe"), b"MZ Nullsoft Install System").unwrap();
+        std::fs::write(dir.join("outro.exe"), vec![0u8; 90_000]).unwrap();
+        std::fs::write(dir.join("totk.exe"), vec![0u8; 100]).unwrap();
+        assert_eq!(jogo_depois_do_instalador(totk, &dir, &dir.join("TotK-Setup.exe"), std::time::SystemTime::now()), Some(dir.join("totk.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A imagem de Xbox vira a pasta que o port lê, sem a pessoa extrair nada.
+    #[test]
+    fn a_imagem_de_xbox_e_extraida_para_a_pasta_do_port() {
+        let base = pasta_de_teste("xiso");
+        // Uma imagem mínima: default.xex na raiz.
+        let mut img = vec![0u8; 64 * 2048];
+        let vd = 32 * 2048;
+        img[vd..vd + 20].copy_from_slice(b"MICROSOFT*XBOX*MEDIA");
+        img[vd + 20..vd + 24].copy_from_slice(&40u32.to_le_bytes());
+        img[vd + 24..vd + 28].copy_from_slice(&2048u32.to_le_bytes());
+        let raiz = 40 * 2048;
+        for b in &mut img[raiz..raiz + 2048] { *b = 0xFF; }
+        let nome = b"default.xex";
+        img[raiz..raiz + 4].copy_from_slice(&[0, 0, 0, 0]);
+        img[raiz + 4..raiz + 8].copy_from_slice(&44u32.to_le_bytes());
+        img[raiz + 8..raiz + 12].copy_from_slice(&5u32.to_le_bytes());
+        img[raiz + 12] = 0x20;
+        img[raiz + 13] = nome.len() as u8;
+        img[raiz + 14..raiz + 14 + nome.len()].copy_from_slice(nome);
+        img[44 * 2048..44 * 2048 + 5].copy_from_slice(b"XEX2!");
+        let iso = base.join("jogo.iso");
+        std::fs::write(&iso, img).unwrap();
+
+        let p = Port { como: "folder".into(), pasta: "game".into(), aceita: "folder".into(), extrair: "xdvdfs".into(), contem: vec!["default.xex".into()], ..Default::default() };
+        assert!(p.extrai() && p.quer_arquivo() && p.quer_pasta());
+        assert!(p.confere_copia(&iso).is_ok(), "a imagem já não precisa vir extraída");
+        let dir = base.join("port");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        entregar_na_pasta(&p, &iso, &dir, "x", &tx).unwrap();
+        assert_eq!(std::fs::read(dir.join("game/default.xex")).unwrap(), b"XEX2!");
+        // Uma imagem que não é o disco certo é recusada com a frase certa.
+        let outro = Port { contem: vec!["default.xbe".into()], ..p.clone() };
+        let erro = entregar_na_pasta(&outro, &iso, &base.join("port2"), "x", &tx).unwrap_err();
+        assert!(erro.contains("default.xbe"), "{erro}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Contra o catálogo de verdade: baixa e abre os pacotes pedidos em `VITRINE_RL_IDS`
+    /// (ids separados por vírgula) e diz o que a instalação escolheria, sem rodar nada.
+    #[test]
+    #[ignore = "Baixa pacotes de verdade do GitHub; exige internet"]
+    fn pacotes_de_verdade_tem_jogo() {
+        let ids: Vec<String> = std::env::var("VITRINE_RL_IDS").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let c = super::super::http();
+            let ports = ler(&texto(&c, CATALOGO).await.expect("catálogo"));
+            let base = pasta_de_teste("de-verdade");
+            let (tx, _rx) = mpsc::unbounded_channel();
+            for id in &ids {
+                let Some(p) = ports.iter().find(|p| &p.id == id) else { println!("{id}: fora do catálogo"); continue };
+                let dir = base.join(id);
+                let r: Result<String, String> = async {
+                    let (nome, url, sha) = pacote(&c, p).await?;
+                    let baixado = dir.join(".baixando").join(nome_repo(&nome.replace('\\', "/")));
+                    baixar_pacote(&url, &baixado, &sha, id, &tx).await?;
+                    if matches!(extensao(&nome).as_str(), "exe" | "msi") {
+                        return Ok(format!("programa solto {nome}: instalador={} ({})", e_instalador(&baixado), achar::kind(&baixado)));
+                    }
+                    abrir_pacote(&baixado, &dir)?;
+                    let _ = std::fs::remove_dir_all(dir.join(".baixando"));
+                    let jogo = programa(p, &dir);
+                    let rel_jogo = jogo.as_ref().and_then(|j| j.strip_prefix(&dir).ok().map(Path::to_path_buf));
+                    let setup = achar::find_setup(&dir, rel_jogo.as_deref());
+                    Ok(format!("jogo={:?} setup={:?} start_do_perfil={:?}", rel_jogo, setup, p.start))
+                }.await;
+                println!("{id} [{:?}]: {}", p.modo(), r.unwrap_or_else(|e| format!("ERRO {e}")));
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        });
     }
 }

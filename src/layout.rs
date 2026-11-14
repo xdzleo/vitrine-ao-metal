@@ -1078,6 +1078,8 @@ pub struct UiState {
     pub recomp: crate::recomp::Retrato,
     pub recomp_sel: usize,
     pub recomp_aviso: bool,
+    /// Os ajustes do port em foco, abertos por cima da aba.
+    pub recomp_ajustes: Option<crate::recomp::FolhaAjustes>,
     pub recomp_caminho: String,
     pub recomp_pedido: Option<crate::recomp_screen::Pedido>,
     /// O filtro da aba ("" é tudo; "Instalados"; ou o nome de uma plataforma) e a busca.
@@ -1327,7 +1329,7 @@ impl Default for UiState {
             detail: 0,
             detail_action: 0,
             social: Default::default(),
-            recomp: Default::default(), recomp_sel: 0, recomp_aviso: false, recomp_caminho: String::new(), recomp_pedido: None,
+            recomp: Default::default(), recomp_sel: 0, recomp_aviso: false, recomp_ajustes: None, recomp_caminho: String::new(), recomp_pedido: None,
             recomp_filtro: String::new(), recomp_busca: String::new(), recomp_fatias: Default::default(),
             recomp_ofertas: Vec::new(), recomp_oferta: 0, recomp_baixar: false, recomp_esperando: Default::default(),
             party: Default::default(),

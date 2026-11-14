@@ -461,6 +461,69 @@ pub fn bloquear_controles(ids: &[String]) {
     ALGUM_BLOQUEADO.store(!bytes.is_empty(), Ordering::Release);
     unsafe { vgi_block(bytes.as_ptr(), (bytes.len() / 32) as u32) };
 }
+/* O BOTÃO DO GUIA TEM DUAS ESCUTAS, e a segunda existe por causa da tela cheia exclusiva.
+ *
+ * O GameInput entrega o guia em segundo plano (`GameInputEnableBackgroundGuideButton`),
+ * mas com um jogo em tela cheia exclusiva na frente ele deixa de entregar: medido com o
+ * Lies of P, 21 apertos vistos pelo XInput e nenhum pelo GameInput. Era o "menu rápido
+ * que só abre às vezes". O XInput (função 100, a que traz o guia) lê o botão em segundo
+ * plano em qualquer modo de tela, então uma vigia só do guia roda ao lado.
+ *
+ * UM APERTO, UM EVENTO: as duas escutas veem o mesmo aperto quando as duas funcionam, e
+ * dois eventos abririam e fechariam o menu. O aperto que chega até `GUIA_JANELA_MS`
+ * depois do de OUTRA escuta é o mesmo, e não entra. */
+const FONTE_GAMEINPUT: u8 = 1;
+const FONTE_LEITOR: u8 = 2;
+const FONTE_VIGIA: u8 = 3;
+const GUIA_JANELA_MS: f64 = 400.0;
+/// O último guia aceito: o instante (QPC) nos bits altos e a escuta nos dois de baixo.
+static ULTIMO_GUIA: AtomicU64 = AtomicU64::new(0);
+
+/// O mesmo aperto visto por outra escuta? Puro, para testar.
+fn guia_repetido(ultimo: u64, at: u64, fonte: u8, janela_ticks: u64) -> bool {
+    let (quando, quem) = (ultimo >> 2, (ultimo & 3) as u8);
+    ultimo != 0 && quem != fonte && at.abs_diff(quando) < janela_ticks
+}
+
+fn guia(queue: &EventQueue, at: u64, fonte: u8) {
+    let janela = (GUIA_JANELA_MS / 1000.0 * qpc_frequency() as f64) as u64;
+    let ultimo = ULTIMO_GUIA.load(Ordering::Acquire);
+    if guia_repetido(ultimo, at, fonte, janela) {
+        return;
+    }
+    ULTIMO_GUIA.store(at << 2 | u64::from(fonte), Ordering::Release);
+    queue.push(InputEvent::new(Kind::Guide, at));
+}
+
+/// A vigia do guia pelo XInput. Só o botão do guia: o resto do controle continua com a
+/// leitura principal. Parada quando há controle bloqueado (de outra tela): o XInput não
+/// sabe qual aparelho é qual e obedeceria ao guia de todos.
+unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
+    let Some(ler) = xinput_extended() else { return };
+    let mut baixo = [false; 4];
+    let mut ligado = [false; 4];
+    let mut volta = 0u32;
+    while !stop.load(Ordering::Acquire) {
+        // Controle desligado é conferido uma vez por segundo; ligado, a cada 8 ms.
+        let procurar = volta % 125 == 0;
+        volta = volta.wrapping_add(1);
+        let bloqueado = ALGUM_BLOQUEADO.load(Ordering::Acquire);
+        for slot in 0..4usize {
+            if !ligado[slot] && !procurar {
+                continue;
+            }
+            let mut state = XINPUT_STATE::default();
+            ligado[slot] = ler(slot as u32, &mut state) == 0;
+            let down = ligado[slot] && state.Gamepad.wButtons.0 & 0x0400 != 0;
+            if down && !baixo[slot] && !bloqueado {
+                guia(queue, qpc(), FONTE_VIGIA);
+            }
+            baixo[slot] = down;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
 unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut Navigator)->bool {
     let p=vgi_open();if p.is_null(){return false;}
     let mut state=GameInputState::default();
@@ -488,7 +551,7 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
             nav.button_edges(buttons,at,queue,&MAP);
             nav.publish_axis(state.x,state.y,at,queue);
         }
-        for _ in 0..vgi_guide(p).min(16){queue.push(InputEvent::new(Kind::Guide,at));}
+        for _ in 0..vgi_guide(p).min(16){guia(queue,at,FONTE_GAMEINPUT);}
         let direction=if state.buttons&0x40!=0{Some(Direction::Up)}else if state.buttons&0x80!=0{Some(Direction::Down)}
             else if state.buttons&0x100!=0{Some(Direction::Left)}else if state.buttons&0x200!=0{Some(Direction::Right)}else{None};
         if let Some(d)=direction {nav.step(d,at,queue)}else{nav.axis(state.x,state.y,at,queue)}
@@ -504,6 +567,10 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
 pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
     let stop = Arc::new(AtomicBool::new(false));
     let shutdown = InputShutdown(stop.clone());
+    {
+        let (queue, stop) = (queue.clone(), stop.clone());
+        let _ = std::thread::Builder::new().name("vitrine-guia".into()).spawn(move || unsafe { vigiar_guia(&queue, &stop) });
+    }
 
     std::thread::Builder::new()
         .name("vitrine-input".into())
@@ -1483,11 +1550,25 @@ unsafe fn xinput_extended() -> Option<XInputExtended> {
         None
     })
 }
+#[test]
+fn um_aperto_do_guia_visto_por_duas_escutas_vale_um() {
+    let janela = 400;
+    let aceito = |at: u64, fonte: u8| at << 2 | u64::from(fonte);
+    // Nenhum antes: entra.
+    assert!(!guia_repetido(0, 1000, FONTE_VIGIA, janela));
+    // O GameInput viu, e a vigia vê o mesmo aperto 3 ticks depois (ou antes): não entra.
+    assert!(guia_repetido(aceito(1000, FONTE_GAMEINPUT), 1003, FONTE_VIGIA, janela));
+    assert!(guia_repetido(aceito(1003, FONTE_VIGIA), 1000, FONTE_GAMEINPUT, janela));
+    // A mesma escuta de novo é outro aperto, mesmo rápido; outra escuta fora da janela também.
+    assert!(!guia_repetido(aceito(1000, FONTE_VIGIA), 1100, FONTE_VIGIA, janela));
+    assert!(!guia_repetido(aceito(1000, FONTE_GAMEINPUT), 1500, FONTE_VIGIA, janela));
+}
+
 #[derive(Default)]
 struct GuideEdge(bool);
 impl GuideEdge {
     fn update(&mut self, down: bool, at: u64, queue: &EventQueue) {
-        if down && !self.0 { queue.push(InputEvent::new(Kind::Guide, at)); }
+        if down && !self.0 { guia(queue, at, FONTE_LEITOR); }
         self.0 = down;
     }
 }
