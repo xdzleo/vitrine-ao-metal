@@ -1024,6 +1024,46 @@ async fn renovar_sessao(session: &mut Session) -> bool {
 mod renovacao {
     use super::*;
 
+    /// AO VIVO, SÓ LÊ: o que está destrancado na Steam e não está no Xbox, e por quê.
+    /// `VITRINE_APPID=1627720 cargo test --bin vitrine o_que_falta_no_xbox -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn o_que_falta_no_xbox() {
+        let appid: u32 = std::env::var("VITRINE_APPID").unwrap().parse().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let xauth = crate::xbox_windows::renovar().await.unwrap().expect("sem conta de PC Windows guardada");
+            let (token, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().expect("o Xbox recusou o token");
+            let xuid = perfil.xuid.clone().unwrap();
+            let (client, eventos) = cliente_da_sessao(token).await.unwrap();
+            let nome = steam_store_name(appid).await.unwrap_or_default();
+            let titulo = match std::env::var("VITRINE_TITULO").ok().and_then(|t| t.parse::<u64>().ok()) {
+                Some(t) => t,
+                None => procurar_titulo(&nome).await.unwrap().expect("sem versao no Xbox"),
+            };
+            println!("{nome} · appid {appid} · titulo {titulo} · por eventos: {} (caminho de eventos {:?})", client.is_event_based_title(&titulo.to_string()), eventos);
+            let lista = do_titulo_lista(client.get_achievements_for_title(&xuid, &titulo.to_string()).await.unwrap().achievements, titulo);
+            let steam = crate::steam_account::achievements(appid).unwrap();
+            let ingles = nomes_em_ingles(appid).await;
+            let por_nome = unique_achievement_names(&lista);
+            let (mut ok, mut faltam, mut sem_par) = (0, Vec::new(), Vec::new());
+            for a in steam.iter().filter(|a| a.unlocked) {
+                let en = ingles.get(&a.id).map(|i| i.title.clone());
+                match achar_no_xbox(&por_nome, &a.name, en.as_deref()) {
+                    Some(x) if x.unlocked => ok += 1,
+                    Some(x) => faltam.push(format!("{} -> {} (id {})", a.name, x.name, x.id)),
+                    None => sem_par.push(format!("{} / {}", a.name, en.unwrap_or_default())),
+                }
+            }
+            println!("Steam: {} de {} destrancadas · Xbox: {} de {}", steam.iter().filter(|a| a.unlocked).count(), steam.len(), lista.iter().filter(|a| a.unlocked).count(), lista.len());
+            println!("nas duas: {ok}");
+            println!("TEM PAR E NAO ESTA NO XBOX ({}):", faltam.len());
+            for f in &faltam { println!("  {f}"); }
+            println!("SEM PAR DE MESMO NOME ({}):", sem_par.len());
+            for f in &sem_par { println!("  {f}"); }
+        });
+    }
+
     /// AO VIVO, SÓ LÊ: entra com a conta guardada, renova a sessão e confere que ela
     /// continua a mesma conta e com o caminho das conquistas por eventos. Não destranca
     /// nada. `cargo test --bin vitrine renovacao -- --ignored --nocapture`.
