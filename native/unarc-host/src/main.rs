@@ -33,8 +33,8 @@ use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod cls_shim;
-
+mod cls_shim;
+
 type Callback = extern "system" fn(*const c_char, c_int, c_int, *const c_char) -> c_int;
 
 // `extern "C"` = cdecl. Dez argumentos porque é a forma que todo script de
@@ -260,6 +260,62 @@ fn parse_args() -> Args {
     }
 }
 
+/* O `arc.ini` DA DODI ANTIGA DECLARA UM `lzma` EXTERNO (`lzma d lzma{:option}
+ * <stdin> <stdout>`), e com `-cfg` ele toma o lugar do lzma que o `unarc.dll`
+ * já traz. O ÍNDICE do arquivo é lzma: medido no Attack on Titan 2, com o
+ * `arc.ini` inteiro nada abre ("decompression of control block failed"); sem a
+ * seção do lzma, o índice abre e os outros externos continuam valendo.
+ *
+ * O `.ini` do repack não é tocado: a versão sem a seção vai num arquivo ao lado. */
+fn ini_without_external_lzma(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut skipping = false;
+    let mut changed = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            let names = trimmed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim()
+                .to_ascii_lowercase();
+            skipping = names
+                .strip_prefix("external compressor:")
+                .is_some_and(|n| n.split(',').any(|n| n.trim() == "lzma"));
+            changed |= skipping;
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    changed.then_some(out)
+}
+
+fn without_external_lzma(ini: &std::path::Path) -> std::path::PathBuf {
+    let Ok(bytes) = std::fs::read(ini) else { return ini.to_path_buf() };
+    // Latin-1 de ida e volta: o .ini não é necessariamente UTF-8.
+    let text: String = bytes.iter().map(|&b| b as char).collect();
+    let Some(clean) = ini_without_external_lzma(&text) else { return ini.to_path_buf() };
+    let copy = ini.with_file_name("arc.vitrine.ini");
+    let bytes: Vec<u8> = clean.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
+    if std::fs::write(&copy, bytes).is_ok() { copy } else { ini.to_path_buf() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ini_without_external_lzma;
+
+    #[test]
+    fn o_lzma_externo_sai_e_o_resto_fica() {
+        let ini = "[External compressor:pzlib3]\nunpackcmd = pzlib d\n\n[External compressor:lzma]\n\nheader = 0\nunpackcmd = lzma d lzma{:option} <stdin> <stdout>\n\n[External compressor:lz64]\nunpackcmd = lz64 d\n";
+        let limpo = ini_without_external_lzma(ini).unwrap();
+        assert!(limpo.contains("pzlib3") && limpo.contains("lz64 d"));
+        assert!(!limpo.contains("lzma"));
+        assert!(ini_without_external_lzma("[External compressor:srep]\nunpackcmd = srep d\n").is_none(), "sem lzma externo, vale o arquivo do repack");
+    }
+}
+
 fn main() {
     let args = parse_args();
     // Os descompactadores que as pontes lançam morrem junto com este processo.
@@ -339,6 +395,7 @@ fn main() {
         .parent()
         .map(|folder| folder.join("arc.ini"))
         .filter(|ini| ini.is_file())
+        .map(|ini| without_external_lzma(&ini))
         .and_then(|ini| CString::new(format!("-cfg{}", ini.display())).ok());
 
     let command = CString::new("x").unwrap();

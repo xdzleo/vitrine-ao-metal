@@ -40,6 +40,8 @@ extern "system" {
     ) -> i32;
     fn VirtualProtect(address: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+    fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
     fn CreateJobObjectA(attributes: *const c_void, name: *const c_char) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
@@ -157,7 +159,42 @@ unsafe fn patch_imports(module: *mut c_void, replacements: &[(&str, usize)]) -> 
         let name = read32(descriptor + 12);
         let thunks = read32(descriptor + 16);
         if name == 0 { break; }
-        let lookup = if names != 0 { names } else { thunks };
+        /* SEM TABELA DE NOMES (DLL do Delphi, `CLS-MSC.dll` da DODI antiga): o
+         * carregador já trocou cada entrada pelo endereço da função, e ler aquilo
+         * como nome derruba o processo (medido no Attack on Titan 2: morria logo
+         * depois de ajustar o `cls-lolz.dll`). Aí a função é reconhecida pelo
+         * endereço que o próprio sistema dá para ela. */
+        if names == 0 {
+            if thunks != 0 {
+                let library = GetModuleHandleA((base + name) as *const c_char);
+                if !library.is_null() {
+                    for (function, target) in replacements {
+                        let Ok(function) = CString::new(*function) else { continue };
+                        let original = GetProcAddress(library, function.as_ptr()) as usize;
+                        if original == 0 { continue; }
+                        let mut index = 0;
+                        loop {
+                            let slot = (base + thunks + index * 4) as *mut usize;
+                            let value = std::ptr::read_unaligned(slot);
+                            if value == 0 { break; }
+                            if value == original {
+                                let mut old = 0u32;
+                                if VirtualProtect(slot.cast(), 4, PAGE_READWRITE, &mut old) != 0 {
+                                    std::ptr::write_unaligned(slot, *target);
+                                    let mut ignored = 0u32;
+                                    VirtualProtect(slot.cast(), 4, old, &mut ignored);
+                                    patched += 1;
+                                }
+                            }
+                            index += 1;
+                        }
+                    }
+                }
+            }
+            descriptor += 20;
+            continue;
+        }
+        let lookup = names;
         let mut index = 0;
         loop {
             let entry = read32(lookup + index * 4);

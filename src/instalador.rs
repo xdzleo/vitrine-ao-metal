@@ -306,6 +306,36 @@ fn unarc_host() -> Option<PathBuf> {
     componente("unarc_host.exe", include_str!("../vendor/unarc-host/provenance.json"))
 }
 
+/* O DESCOMPACTADOR DO REPACK PODE PRECISAR DO VISUAL C++ 2013, e sem ele falha
+ * calado. Medido no Attack on Titan 2 da DODI: o `xtool.exe` (64 bits) recria os
+ * blocos com o `zlibwapi.dll` do repack, que importa o `MSVCR120.dll`; num
+ * Windows sem esse runtime o zlib não carrega, o xtool devolve os dados sem
+ * recriar e o unarc para em "failed CRC check" no primeiro arquivo do bloco. O
+ * setup conta com o redistribuível que ele mesmo instala — e que a Vitrine não
+ * roda.
+ *
+ * O WINDOWS JÁ TRAZ ESSE RUNTIME com outro nome: `msvcr120_clr0400.dll`, a cópia
+ * que o .NET 4 usa, com as mesmas funções. Ela vai para a pasta das ferramentas
+ * com o nome que o zlib procura — só ali, só quando o sistema não tem o
+ * verdadeiro, e a pasta some no fim. Nada é instalado no sistema. */
+fn emprestar_runtime(ferramentas: &Path, sistema: &Path) {
+    for versao in ["100", "120"] {
+        let nome = format!("msvcr{versao}.dll");
+        if ferramentas.join(&nome).exists() || sistema.join(&nome).exists() {
+            continue;
+        }
+        let do_clr = sistema.join(format!("msvcr{versao}_clr0400.dll"));
+        if do_clr.is_file() {
+            let _ = std::fs::copy(do_clr, ferramentas.join(&nome));
+        }
+    }
+}
+
+/// `C:\Windows\System32`: a Vitrine é de 64 bits, então é a pasta de 64 bits.
+fn pasta_do_sistema() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32")
+}
+
 /// A Vitrine tem com o que instalar pelo caminho direto (DODI e FitGirl)?
 pub fn direto_disponivel() -> bool {
     innoextract().is_some() && unarc_host().is_some()
@@ -351,6 +381,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         if !ferramentas.success() || !dll.is_file() {
             return Err("o setup deste repack não traz o descompactador (unarc.dll)".into());
         }
+        emprestar_runtime(&trabalho.join("tmp"), &pasta_do_sistema());
         let _ = std::fs::create_dir_all(destino);
         if apagar_partes {
             // O que não vai ser instalado não ocupa espaço durante a instalação.
@@ -1481,6 +1512,30 @@ mod tests {
         assert_eq!(nomes, ["data1.doi", "data2.doi", "OST.doi"]);
         assert!(dodi, "data*.doi ao lado do Setup.exe e repack da DODI");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_emprestado_so_quando_falta() {
+        let dir = std::env::temp_dir().join(format!("vitrine-runtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ferramentas, sistema) = (dir.join("tmp"), dir.join("System32"));
+        std::fs::create_dir_all(&ferramentas).unwrap();
+        std::fs::create_dir_all(&sistema).unwrap();
+        std::fs::write(sistema.join("msvcr120_clr0400.dll"), b"clr120").unwrap();
+        std::fs::write(sistema.join("msvcr100_clr0400.dll"), b"clr100").unwrap();
+        // O sistema tem o 100 de verdade: esse não é emprestado.
+        std::fs::write(sistema.join("msvcr100.dll"), b"de verdade").unwrap();
+        emprestar_runtime(&ferramentas, &sistema);
+        let emprestado = std::fs::read(ferramentas.join("msvcr120.dll")).ok();
+        let sobrou = ferramentas.join("msvcr100.dll").exists();
+        // O repack que traz o seu fica com o seu.
+        std::fs::write(ferramentas.join("msvcr120.dll"), b"do repack").unwrap();
+        emprestar_runtime(&ferramentas, &sistema);
+        let do_repack = std::fs::read(ferramentas.join("msvcr120.dll")).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(emprestado.as_deref(), Some(&b"clr120"[..]));
+        assert!(!sobrou);
+        assert_eq!(do_repack.as_deref(), Some(&b"do repack"[..]));
     }
 
     #[test]
