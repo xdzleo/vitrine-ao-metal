@@ -394,6 +394,19 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
                 alvo = certo;
             }
         }
+        /* "CLÁSSICO" SEM ROM: uma versão antiga lia o `ThirdPartyNotices.md` de
+         * um jogo de PC como Mega Drive. Varre de novo e grava o que a pasta é. */
+        let mut texto = texto;
+        if texto.contains("estado=classico") && crate::emulators::has_rom(&dir).is_none() {
+            let (certo, estado) = crate::download::varrer_pasta(&dir);
+            if estado != "classico" {
+                texto = texto
+                    .replace(&format!("alvo={alvo}"), &format!("alvo={certo}"))
+                    .replace("estado=classico", &format!("estado={estado}"));
+                let _ = std::fs::write(dir.join("vitrine.jogo"), &texto);
+                alvo = certo;
+            }
+        }
         /* Marcador sem nome ou sem alvo é marcador estragado, e ele descarta
          * SÓ ESTA pasta. Erro nunca derruba a abertura. */
         if nome.is_empty() || !is_local_target(&alvo) {

@@ -1,8 +1,18 @@
-//! Microsoft system pictograms, rasterized once into the existing text atlas.
-//! The installed Windows font supplies the artwork; no generated bitmaps,
-//! network dependency, per-frame rasterization or extra draw call.
-//! https://learn.microsoft.com/windows/apps/design/iconography/segoe-fluent-icons-font
-pub const FONT: &str = "Segoe Fluent Icons";
+//! Os pictogramas do Tungsten, rasterizados uma vez no atlas de texto.
+//!
+//! A FONTE É DA CASA: `assets/console/icones/tungsten-icons.ttf`, montada por
+//! `assets/console/fonte-icone/icones_fonte.py` com desenhos do Phosphor Icons
+//! (MIT) — sólidos para o que é objeto, traço grosso para o que é só traço. Ela
+//! vai dentro do executável e é registrada só neste processo (`text.rs`).
+//!
+//! CADA GLIFO FICA NO CÓDIGO QUE O SEGOE FLUENT ICONS USAVA, com as mesmas
+//! métricas. Sem a fonte, o Segoe do Windows desenha no lugar, e nada muda de
+//! lugar na tela. Continua sem bitmap gerado, sem rede, sem rasterizar por
+//! quadro e sem chamada de desenho a mais.
+pub const FONT: &str = "Tungsten Icons";
+/// A do Windows, com os mesmos códigos: entra se a da casa não registrar.
+pub const RESERVA: &str = "Segoe Fluent Icons";
+pub const ARQUIVO: &[u8] = include_bytes!("../assets/console/icones/tungsten-icons.ttf");
 pub const LINK: char = '\u{e71b}';
 pub const CLOUD: char = '\u{e753}';
 pub const DOWNLOAD: char = '\u{e896}';

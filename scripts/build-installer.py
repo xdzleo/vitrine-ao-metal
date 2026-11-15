@@ -147,6 +147,7 @@ def main():
     if sum(1 for k in payload if k.startswith('assets/console/boot/')) != 3: raise SystemExit('A abertura precisa das 3 camadas')
     for name in ['CONTROLLER-NOTICES.md', 'controller-provenance.json']:
         add(ROOT/'assets/console'/name, 'licenses/controllers/'+name)
+    add(ROOT/'assets/console/icones/PHOSPHOR-LICENSE.txt', 'licenses/icons/PHOSPHOR-LICENSE.txt')
     for name in ['NOTICES.md', 'Hydra-MIT.txt', 'NotoSans-OFL.txt', 'provenance.json']:
         add(ROOT/'assets/notifications'/name, 'licenses/notifications/'+name)
     add(ROOT/'docs/GUIA.html', 'docs/GUIA.html')

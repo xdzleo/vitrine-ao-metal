@@ -899,8 +899,9 @@ pub fn draw(
                     );
                 }
             } else {
-                let actions = [PowerAction::Shutdown, PowerAction::Restart, PowerAction::Exit];
-                let (bw, bh, pitch) = (s(1050.), s(102.), s(126.));
+                let actions = [PowerAction::Shutdown, PowerAction::Restart, PowerAction::Exit, PowerAction::Hide];
+                // Quatro linhas antes da mensagem (em 865): um pouco mais juntas que as três de antes.
+                let (bw, bh, pitch) = (s(1050.), s(92.), s(106.));
                 for i in 0..actions.len() {
                     glass::panel(list, x, s(435.) + i as f32 * pitch, bw, bh, bh * 0.5, scale);
                     list.alvo_foco(x, s(435.) + i as f32 * pitch, bw, bh, ui.console.selected == i, |ui, i| ui.console.selected = i, i);
@@ -908,7 +909,7 @@ pub fn draw(
                 glass::lens(list, x + inset, s(435.) + sel_at * pitch + inset, bw - inset * 2., bh - inset * 2., bh * 0.5, 1., color, scale);
                 for (i, action) in actions.iter().enumerate() {
                     let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
-                    let glyph = [icon::POWER, icon::REFRESH, icon::CLOSE][i];
+                    let glyph = [icon::POWER, icon::REFRESH, icon::CLOSE, icon::MONITOR][i];
                     let row_top = s(435.) + i as f32 * pitch;
                     // Desligar leva a cor de alerta, sem precisar ser lido.
                     let ink = if i == 0 { mix_color(glass::SOFT, glass::DANGER, e) } else { mix_color(glass::SOFT, glass::TEXT, e) };

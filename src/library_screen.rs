@@ -620,8 +620,9 @@ fn tiles(
                 .then(|| m.media_in.ease(0.0, motion::MEDIA_IN))
                 .unwrap_or(0.0);
             tile(list, theme, atlas, fonts, library, game, x, y, cover_w, cover_h, s, focus, playing, light, art, video);
-            // A grade rola para manter o foco no meio: só o clique leva o foco.
-            list.alvo_clique(x, y, cover_w, cover_h, grid_focus && slot == ui.selected, |ui, i| { ui.focus = Focus::Grid; ui.selected = i; }, slot);
+            // O seletor segue o ponteiro pelas capas. Enquanto é o mouse que leva, a
+            // grade não rola atrás do foco (`foco_do_mouse`): senão fugiria dele.
+            list.alvo_foco(x, y, cover_w, cover_h, grid_focus && slot == ui.selected, |ui, i| { ui.focus = Focus::Grid; ui.selected = i; ui.foco_do_mouse = true; }, slot);
             // Sem custo guardado: sai da posição, e parada não muda nada.
             let out = ((g.y - y).max(y + cover_h - (g.y + g.height)) / cover_h).clamp(0.0, 1.0);
             let k = (1.0 - EDGE_SHRINK * out) * pull;

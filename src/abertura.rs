@@ -1,4 +1,4 @@
-//! A abertura do Tungsten: o filamento acende o W, o metal aparece e a tela inicial
+//! A abertura do Tungsten: o filamento corre pelo W, o W inteiro vira brasa e a tela inicial
 //! surge por trás.
 //!
 //! O ROTEIRO (segundos, o som em `sound::render_abertura` segue o mesmo relógio):
@@ -7,8 +7,8 @@
 //! |-------------|------------------------------------------------------------------|
 //! | 0,00 – 0,60 | escuro; uma faísca pisca onde o filamento começa (esquentando)   |
 //! | 0,60 – 1,45 | o filamento acende em brasa pelo W, com a ponta branca e faíscas |
-//! | 1,35 – 1,90 | o metal aparece; 1,40 é o impacto grave do som                 |
-//! | 1,55 – 2,30 | um reflexo atravessa o metal                                     |
+//! | 1,35 – 1,90 | o W enche de brasa; 1,40 é o impacto grave do som              |
+//! | 1,55 – 2,30 | um reflexo atravessa o W                                         |
 //! | 1,85 – 2,45 | T U N G S T E N, letra por letra                                 |
 //! | 2,80 – 3,40 | tudo cresce um pouco e some; a tela inicial aparece por trás     |
 //!
@@ -44,8 +44,8 @@ pub const NOME: &str = "TUNGSTEN";
 
 /// O filamento na textura (0..1), e onde cada canto cai no comprimento dele.
 /// Saem de `assets/console/fonte-icone/abertura_camadas.py`.
-const CAMINHO: [(f32, f32); 5] = [(0.2116, 0.1936), (0.3505, 0.7886), (0.5, 0.3736), (0.6495, 0.7886), (0.7884, 0.1936)];
-const ACUM: [f32; 5] = [0.0, 0.2851, 0.5, 0.7149, 1.0];
+const CAMINHO: [(f32, f32); 5] = [(0.2133, 0.1666), (0.353, 0.8071), (0.5, 0.3554), (0.647, 0.8071), (0.7867, 0.1666)];
+const ACUM: [f32; 5] = [0.0, 0.2856, 0.5, 0.7144, 1.0];
 
 /// O ponto do filamento no progresso `p` (0..1), em coordenadas da textura.
 pub fn ponto(p: f32) -> (f32, f32) {
@@ -53,7 +53,8 @@ pub fn ponto(p: f32) -> (f32, f32) {
     let i = (1..ACUM.len()).find(|&i| p <= ACUM[i]).unwrap_or(ACUM.len() - 1);
     let f = (p - ACUM[i - 1]) / (ACUM[i] - ACUM[i - 1]).max(1e-6);
     let (a, b) = (CAMINHO[i - 1], CAMINHO[i]);
-    (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+    // Nesta forma as pontas saem exatas (f = 0 e f = 1), sem resto de arredondamento.
+    (a.0 * (1.0 - f) + b.0 * f, a.1 * (1.0 - f) + b.1 * f)
 }
 
 fn suave(x: f32) -> f32 {

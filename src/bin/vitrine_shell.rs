@@ -201,6 +201,22 @@ fn root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("Vitrine")
 }
+/// O que o "Iniciar com o Windows" grava no Run: abrir escondida.
+const ARG_LOGIN: &str = "--login";
+fn marca_escondida() -> PathBuf {
+    root().join("abrir-escondido.txt")
+}
+fn agora_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+/// A marca do login, se for recente (dois minutos dão para a tarefa elevada
+/// abrir mesmo num login lento). Lida uma vez: apaga sempre.
+fn tomar_marca_escondida() -> bool {
+    let caminho = marca_escondida();
+    let Ok(texto) = std::fs::read_to_string(&caminho) else { return false };
+    let _ = std::fs::remove_file(&caminho);
+    texto.trim().parse::<u64>().is_ok_and(|t| agora_unix().saturating_sub(t) <= 120)
+}
 fn record(root: &Path, event: &str, pid: u32, code: Option<i32>) {
     let path = root.join("recovery.jsonl");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
@@ -642,6 +658,15 @@ unsafe fn run() -> windows::core::Result<()> {
      * aberta pela tarefa traz `--elevado` e não tenta de novo, mesmo que a
      * elevação não tenha vindo (conta sem administrador): segue como está.
      * Só a abertura comum: `--recovery`, testes e afins ficam como pedidos. */
+    /* ABERTA PELO LOGIN DO WINDOWS (`--login`, do "Iniciar com o Windows"): a
+     * Tungsten nasce escondida e espera o botão Xbox/PS. A ordem passa por um
+     * arquivo, e não por argumento, porque a cópia elevada é aberta pela tarefa
+     * agendada, que tem argumentos fixos. */
+    if args.iter().any(|a| a == ARG_LOGIN) {
+        args.retain(|a| a != ARG_LOGIN);
+        let _ = std::fs::create_dir_all(root());
+        let _ = std::fs::write(marca_escondida(), agora_unix().to_string());
+    }
     let pela_tarefa = args.iter().any(|a| a == elevacao::ARG_ELEVADO);
     args.retain(|a| a != elevacao::ARG_ELEVADO);
     if args.is_empty() && !pela_tarefa && !elevacao::elevado() && elevacao::abrir_elevado() {
@@ -810,6 +835,7 @@ unsafe fn run() -> windows::core::Result<()> {
     };
     let mut stopping: Option<(Instant, Option<bool>)> = None;
     let mut shutting_down = false;
+    let mut escondida = !recovery && !test && tomar_marca_escondida();
     if recovery {
         show(hwnd,"PRONTO PARA DIAGNÓSTICO","Escolha como abrir o painel ou consulte o diagnóstico. Seus dados permanecem no computador.");
         inputs = Some(Input::new());
@@ -1066,8 +1092,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 let chosen=if updates_enabled{
                     match update_store::begin(&update_store::root(),&base){Ok(v)=>v,Err(_)=>{record(&data,"update-state-unavailable",0,None);update_store::Launch{exe:exe.clone(),slot:None,trial:false}}}
                 }else{update_store::Launch{exe:exe.clone(),slot:None,trial:false}};
-                match Running::start(&chosen.exe, &child_args, safe, &base) {
+                // Escondida só na primeira abertura: reinícios (troca de tela, queda) voltam à vista.
+                let mut argumentos = child_args.clone();
+                if escondida { argumentos.push("--minimizado".into()); }
+                match Running::start(&chosen.exe, &argumentos, safe, &base) {
                     Ok(mut child) => {
+                        escondida = false;
                         child.update_slot=chosen.slot;child.update_trial=chosen.trial;
                         record(
                             &data,

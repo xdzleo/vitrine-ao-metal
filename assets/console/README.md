@@ -42,19 +42,27 @@ Os 2.916.352 bytes acima não incluem alinhamento da GPU nem buffers de upload.
 
 ## Marca e ícone do aplicativo
 
-Desde a revisão de vidro, `brand.png` e `app.ico` são desenhados por código:
-`scripts/make-app-icon.ps1` (GDI+, vetorial, sem imagem de terceiros). O
-emblema mantém a ideia anterior — portal aberto, janela iluminada, caminho
-para frente — em vidro líquido: dois arcos translúcidos sobrepostos, luz
-atravessando o da frente, placa escura com luz violeta e ciano, reflexo no
-alto. Os tamanhos 16, 24 e 32 usam margem menor para o portal ler na barra de
-tarefas. `brand.png` sai de ponta a ponta, porque o shader arredonda os cantos
-do cabeçalho.
+`brand.png` e `app.ico` são desenhados por código, sem imagem de terceiros:
+`fonte-icone/icone_tungsten.py`. É um W grosso em brasa (do quase branco no
+alto ao vermelho no pé) sobre uma placa quase preta, chapado: sem metal, sem
+relevo, sem fio fino. Os tamanhos 16, 24 e 32 do `.ico` são desenhados à parte,
+com o W maior e mais grosso, para ler na barra de tarefas. A geometria do W
+mora em `fonte-icone/marca.py` e é a mesma da abertura
+(`fonte-icone/abertura_camadas.py`, que imprime o `CAMINHO` de `abertura.rs`).
 
 ```
-powershell -ExecutionPolicy Bypass -File scripts\make-app-icon.ps1
+python assets/console/fonte-icone/icone_tungsten.py <pasta>      (copiar brand.png e app.ico)
+python assets/console/fonte-icone/abertura_camadas.py <pasta>    (copiar boot-*.png)
 vitrine.exe --prepare-console-art assets/console
 ```
+
+## Pictogramas da interface
+
+Os ícones dos menus vêm de `icones/tungsten-icons.ttf`, montada por
+`fonte-icone/icones_fonte.py` com desenhos do Phosphor Icons (MIT; a licença
+está em `icones/PHOSPHOR-LICENSE.txt` e vai junto do aplicativo). A fonte fica
+dentro do executável e é registrada só no processo. Cada glifo ocupa o código
+que o Segoe Fluent Icons usava: sem a fonte, o Segoe do Windows desenha no lugar.
 
 `app.rc` incorpora o recurso 101 ao executável; a classe da janela também usa
 esse recurso. O cabeçalho usa a versão BC7 residente, sem decodificar o PNG ao

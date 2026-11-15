@@ -1048,6 +1048,10 @@ pub struct UiState {
     pub scroll: f32,
     /// A fração de um dente da roda do mouse que ainda não virou fileira.
     pub wheel_rest: f32,
+    /// O foco da grade veio do ponteiro passando pelas capas: a grade fica parada
+    /// (centrar o foco a faria fugir do ponteiro). O direcional ou a roda devolvem
+    /// a regra do console, foco no meio.
+    pub foco_do_mouse: bool,
     pub achievement_row: usize,
     /// Quantas fileiras de conquistas a página desenhou da última vez. A navegação
     /// para onde o desenho para de rolar: sem isso, descer além do fim acumulava
@@ -1227,6 +1231,12 @@ pub struct UiState {
     pub sources_protected: usize,
     /// A fonte com remoção armada (primeiro X), ou vazio.
     pub source_remove_armed: String,
+    /// As três proteções do Windows, lidas em segundo plano.
+    pub seguranca: crate::seguranca::Estado,
+    /// A linha de Segurança com a mudança armada (primeiro A), se houver.
+    pub seguranca_armada: Option<usize>,
+    /// O Run da conta abre a Tungsten escondida no login.
+    pub inicia_com_windows: bool,
     /// As opções de download da ficha aberta (jogo do catálogo), como no Hydra.
     pub detail_options: Vec<CatalogueOption>,
     /// Qual opção está escolhida.
@@ -1335,6 +1345,7 @@ impl Default for UiState {
             selected: 0,
             scroll: 0.0,
             wheel_rest: 0.0,
+            foco_do_mouse: false,
             achievement_row: 0,
             achievement_rows_fit: std::cell::Cell::new(1),
             console_art: false,
@@ -1414,6 +1425,9 @@ impl Default for UiState {
             motion: Default::default(),
             sources_protected: 0,
             source_remove_armed: String::new(),
+            seguranca: Default::default(),
+            seguranca_armada: None,
+            inicia_com_windows: false,
             detail_options: Vec::new(),
             detail_option: 0,
             detail_options_key: String::new(),
@@ -3458,10 +3472,12 @@ pub enum SettingsSection {
     Emulators,
     /// Qual monitor é o do console, e jogos sempre nele.
     Tela,
+    /// VBS, assinatura de drivers e Secure Boot.
+    Seguranca,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 11] = [
+    pub const ALL: [SettingsSection; 12] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
@@ -3473,6 +3489,7 @@ impl SettingsSection {
         SettingsSection::Sistema,
         SettingsSection::Emulators,
         SettingsSection::Tela,
+        SettingsSection::Seguranca,
     ];
 
     pub fn title(self) -> &'static str {
@@ -3488,6 +3505,7 @@ impl SettingsSection {
             SettingsSection::Sistema => "Sistema",
             SettingsSection::Emulators => "Clássicos",
             SettingsSection::Tela => "Tela",
+            SettingsSection::Seguranca => "Segurança",
         }
     }
 
@@ -3506,6 +3524,7 @@ impl SettingsSection {
             SettingsSection::Sistema => "Diagnóstico e recuperação do painel",
             SettingsSection::Emulators => "Emuladores e jogos instalados",
             SettingsSection::Tela => "Onde o console e os jogos aparecem",
+            SettingsSection::Seguranca => "VBS, drivers sem assinatura e Secure Boot",
         }
     }
 
@@ -3526,10 +3545,13 @@ impl SettingsSection {
             SettingsSection::Aplicativos => 4,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
-            SettingsSection::Sistema => 3,
+            // Recuperação, configurações, encerrar e iniciar com o Windows.
+            SettingsSection::Sistema => 4,
             SettingsSection::Emulators => 1,
             // Mais um por monitor ligado: ver `settings_screen::action_count`.
             SettingsSection::Tela => 1,
+            // VBS, assinatura, Secure Boot e reiniciar.
+            SettingsSection::Seguranca => 4,
         }
     }
 }

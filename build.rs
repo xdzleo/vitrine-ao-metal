@@ -98,6 +98,10 @@ fn main() {
         std::fs::copy(std::path::Path::new("assets/console").join(name),notices.join(name))
             .expect("copiar origem e licença dos ícones");
     }
+    // Os pictogramas da interface são do Phosphor (MIT): a licença vai junto.
+    println!("cargo:rerun-if-changed=assets/console/icones");
+    std::fs::copy("assets/console/icones/PHOSPHOR-LICENSE.txt", notices.join("PHOSPHOR-LICENSE.txt"))
+        .expect("copiar a licença dos pictogramas");
 }
 
 fn background_components(destination: &std::path::Path, out: &std::path::Path) {

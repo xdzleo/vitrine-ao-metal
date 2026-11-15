@@ -3316,10 +3316,6 @@ mod tests {
         );
     }
 
-    /// O nome do arquivo vindo cru da URL: um `?` no nome faz o Windows
-    /// recusar a criação, e o download falha com um erro de disco que não diz
-    /// nada sobre a causa.
-    #[test]
     /// Attack on Titan 2: o Real-Debrid empacotou o torrent num RAR só, e o
     /// arquivo chegou como `6KBBUAZIJ2YKUE62`. Sem `.rar`, nada descompactava.
     #[test]

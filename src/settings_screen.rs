@@ -34,6 +34,7 @@ pub fn navigate(
     ui.settings_section = ui.settings_section.min(Section::ALL.len() - 1);
     if previous || next {
         ui.source_remove_armed.clear();
+        ui.seguranca_armada = None;
         let n = Section::ALL.len();
         ui.settings_section = (ui.settings_section + if next { 1 } else { n - 1 }) % n;
         ui.settings_action = 0;
@@ -48,6 +49,7 @@ pub fn navigate(
         if old != ui.settings_section {
             ui.settings_action = 0;
             ui.source_remove_armed.clear();
+            ui.seguranca_armada = None;
         }
         if right > 0 || accept {
             ui.settings_focus = Focus::Actions;
@@ -69,6 +71,7 @@ pub fn navigate(
     // Andar desarma a remoção: o segundo X tem de cair na mesma fonte.
     if ui.settings_action != before {
         ui.source_remove_armed.clear();
+        ui.seguranca_armada = None;
     }
     if accept {
         Some(ui.settings_action)
@@ -82,8 +85,9 @@ pub fn navigate(
 
 pub fn back(ui: &mut UiState) -> bool {
     // B primeiro cancela uma remoção armada; não sai da coluna por engano.
-    if !ui.source_remove_armed.is_empty() {
+    if !ui.source_remove_armed.is_empty() || ui.seguranca_armada.is_some() {
         ui.source_remove_armed.clear();
+        ui.seguranca_armada = None;
         return true;
     }
     if ui.settings_focus == Focus::Actions {
@@ -178,6 +182,7 @@ fn section_icon(section: Section) -> char {
         Section::Sistema => icon::SETTINGS,
         Section::Emulators => icon::LIBRARY,
         Section::Tela => icon::MONITOR,
+        Section::Seguranca => icon::KEY,
     }
 }
 
@@ -375,6 +380,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::MONITOR,
             End::Arrow,
         ),
+        (Section::Sistema, 3) => (
+            "Iniciar com o Windows",
+            "Abre escondida no login e espera: o botão Xbox/PS traz a Tungsten em tela cheia.",
+            icon::POWER,
+            End::Toggle(ui.inicia_com_windows),
+        ),
         (Section::Sistema, _) => (
             "Encerrar Tungsten",
             "Sair do console e voltar ao Windows. Requer confirmação.",
@@ -410,6 +421,61 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::GAME,
             End::Toggle(ui.games_follow),
         ),
+        (Section::Seguranca, i) => {
+            let s = &ui.seguranca;
+            let armada = ui.seguranca_armada == Some(i);
+            match i {
+                0 => (
+                    "Segurança baseada em virtualização (VBS)",
+                    match s.vbs {
+                        _ if armada && s.vbs == Some(false) => "Aperte A de novo para religar · o Windows pede permissão e vale ao reiniciar",
+                        _ if armada => "Aperte A de novo para desligar · WSL2, Docker e máquinas do Hyper-V param até religar",
+                        None if !s.lido => "Lendo…",
+                        None => "Não deu para ler o estado",
+                        Some(true) => "Ligada. Cracks de hypervisor precisam dela desligada",
+                        Some(false) => "Desligada. O hypervisor do Windows não está rodando",
+                    },
+                    icon::KEY,
+                    End::Toggle(s.vbs.unwrap_or(false)),
+                ),
+                1 => (
+                    "Exigir assinatura de drivers",
+                    match s.assinatura {
+                        _ if armada && s.assinatura == Some(false) => "Aperte A de novo para sair do modo de teste · vale ao reiniciar",
+                        _ if armada => "Aperte A de novo para ligar o modo de teste · drivers sem assinatura passam a carregar",
+                        None => "Não deu para ler o estado",
+                        Some(true) if s.secure_boot == Some(true) => "Exigida. Para liberar, desligue o Secure Boot antes (o Windows bloqueia com ele ligado)",
+                        Some(true) => "Exigida. Desligar liga o modo de teste do Windows",
+                        Some(false) => "Modo de teste ligado: drivers sem assinatura carregam",
+                    },
+                    icon::KEY,
+                    End::Toggle(s.assinatura.unwrap_or(false)),
+                ),
+                2 => (
+                    "Secure Boot",
+                    match s.secure_boot {
+                        _ if armada => "Aperte A de novo para reiniciar agora na configuração da placa-mãe",
+                        None => "Não deu para ler: o PC pode estar em modo BIOS antigo (sem UEFI)",
+                        Some(true) => "Ligado. Só muda na placa-mãe: A reinicia direto na configuração dela",
+                        Some(false) => "Desligado. Para religar, A reinicia direto na configuração da placa-mãe",
+                    },
+                    icon::KEY,
+                    End::Toggle(s.secure_boot.unwrap_or(false)),
+                ),
+                _ => (
+                    "Reiniciar o PC",
+                    if armada {
+                        "Aperte A de novo para reiniciar agora · salve o que estiver aberto"
+                    } else if s.reiniciar {
+                        "Há mudança esperando: ela só vale depois de reiniciar"
+                    } else {
+                        "As mudanças acima valem depois de reiniciar"
+                    },
+                    icon::POWER,
+                    End::Arrow,
+                ),
+            }
+        }
         (Section::Tela, _) => (
             "Jogos sempre em tela cheia",
             "Na resolução da tela e sem cortes da escala do Windows; jogo aberto em janela ocupa o monitor inteiro.",
@@ -440,7 +506,7 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
 
 /// O passo entre as categorias do trilho. 64 cabia nove; com a décima (Tela)
 /// a última saía do painel de 604 px.
-const RAIL_PITCH: f32 = 52.5;
+const RAIL_PITCH: f32 = 50.0;
 
 /// Quantas linhas de opção cabem sem rolar.
 pub const VISIBLE_ROWS: usize = 4;
@@ -634,7 +700,7 @@ pub fn draw(
     list.text_centered_y(body, x(1444.0), s(46.0), s(68.0), &ui.console_clock, glass::TEXT);
 
     /* ---------------- trilho de categorias ---------------- */
-    glass::panel(list, x(48.0), s(164.0), s(348.0), s(604.0), s(32.0), scale);
+    glass::panel(list, x(48.0), s(164.0), s(348.0), s(630.0), s(32.0), scale);
     // A lente desliza; acesa quando o trilho tem o foco, discreta quando não.
     glass::lens(
         list,
@@ -685,6 +751,7 @@ pub fn draw(
         Section::Sistema => "Tudo pronto para a próxima sessão de jogo.",
         Section::Emulators => "Seus jogos instalados de outras gerações, em um só lugar.",
         Section::Tela => "Uma tela para o console e os jogos; a outra fica livre.",
+        Section::Seguranca => "As proteções do Windows que cracks de hypervisor pedem desligadas.",
     };
     line(list, body, x(432.0), s(216.0), description, s(1100.0), glass::SOFT);
     let p = enter(0);
@@ -811,6 +878,30 @@ pub fn draw(
             }
             None => ("TELA DO CONSOLE", "Nenhum monitor encontrado", "Ligue um monitor para escolher a tela do console."),
         },
+        Section::Seguranca => {
+            let s = &ui.seguranca;
+            let n = s.desligadas();
+            if n > 0 {
+                let _ = write!(value, "{n} de 3 proteções desligadas");
+            }
+            (
+                "SEGURANÇA DO WINDOWS",
+                if !s.lido {
+                    "Lendo o estado…"
+                } else if s.reiniciar {
+                    "Reinicie para aplicar"
+                } else if n == 0 {
+                    "Todas as proteções ligadas"
+                } else {
+                    value.text()
+                },
+                if s.ocupado {
+                    "Confirme no aviso do Windows."
+                } else {
+                    "Cada mudança pede A duas vezes e a permissão do Windows. Desligadas, o PC fica mais exposto a malware."
+                },
+            )
+        }
     };
     let at = list.mark();
     // A luz da categoria fica ATRÁS da lâmina: é ela que faz o vidro parecer vidro.
@@ -1060,6 +1151,7 @@ pub fn draw(
         Section::Debrid | Section::Downloads => ui.download_status.as_str(),
         Section::Xbox => ui.status.as_str(),
         Section::Sistema | Section::Som | Section::Tela => ui.catalogue_status.as_str(),
+        Section::Seguranca => ui.seguranca.mensagem.as_str(),
         _ => "",
     };
     if !status.is_empty() {

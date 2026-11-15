@@ -9,7 +9,7 @@ use windows::{
     },
 };
 pub fn execute(action: PowerAction) -> Result<()> {
-    if matches!(action, PowerAction::Exit | PowerAction::CloseGame) {
+    if matches!(action, PowerAction::Exit | PowerAction::CloseGame | PowerAction::Hide) {
         return Ok(());
     }
     unsafe {

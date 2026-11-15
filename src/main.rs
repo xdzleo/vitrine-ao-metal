@@ -125,6 +125,8 @@ mod glass;
 mod motion;
 mod midia;
 mod settings_screen;
+mod seguranca;
+mod inicio;
 mod system_icons;
 mod sound;
 mod sources;
@@ -191,6 +193,10 @@ const ARENA_BYTES: usize = 8 * 1024 * 1024;
 const PLACEHOLDER_GAMES: usize = 547;
 const DASHBOARD_HOTKEY:i32=0x5654;
 thread_local! {static BACKGROUND_TEST:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+/* ESCONDIDA, COMO O BIG PICTURE NA BANDEJA. Aberta pelo login (`--minimizado`) ou
+ * pelo "Minimizar Tungsten": a janela existe, o controle continua sendo lido, e o
+ * botão Xbox/PS a traz de volta em tela cheia. */
+thread_local! {static ESCONDIDA:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 thread_local! {static FOCUS_RETURN:std::cell::Cell<Option<(Instant,usize)>>=const{std::cell::Cell::new(None)};}
 thread_local! {static DASHBOARD_REQUESTED:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};}
 thread_local! {static CONSOLE_MINUTE:std::cell::Cell<u32>=const{std::cell::Cell::new(u32::MAX)};}
@@ -327,6 +333,7 @@ unsafe fn focus_dashboard(hwnd:HWND) {
     DASHBOARD_REQUESTED.with(|v|v.set(true));
     if diag(){eprintln!("diag foco: pedido; frente={:?} outra_tela={} fundo={}",GetForegroundWindow(),outra_tela_em_uso(hwnd),BACKGROUND_TEST.with(std::cell::Cell::get));}
     if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
+    if ESCONDIDA.with(|v|v.replace(false)){let _=ShowWindow(hwnd,SW_SHOW);}
     /* DUAS TELAS, DUAS PESSOAS. Com alguém usando a outra tela (o foco do Windows lá),
      * a Vitrine não toma o foco: o teclado e o mouse dela continuam com ela. A Vitrine
      * só sobe para a frente na própria tela, e o controle funciona sem o foco (a
@@ -729,7 +736,9 @@ float4 shade(VSOut i) {
         float ponta = exp(-(frente * frente) / 0.0016) * step(-0.02, frente) * step(0.001, prog) * step(prog, 0.999);
         float3 fio = (float3(1.0, 0.36, 0.06) * l.r * 1.6 + float3(1.0, 0.92, 0.78) * l.g * 1.4
                     + float3(1.0, 0.96, 0.88) * ponta * (l.r * 0.8 + l.g)) * aceso * calor;
-        float onde = saturate(max(m.r, max(m.g, m.b)) * 6.0);
+        float onde = saturate(max(m.r, max(m.g, m.b)) * 1.07);
+        // Quando o W enche de brasa, o fio do meio se funde nele: sobra a forma chapada do ícone.
+        fio *= 1.0 - i.fill.y * onde;
         // A brasa ilumina o metal perto dela antes de ele aparecer por inteiro.
         float metal = max(i.fill.y, 0.30 * aceso * saturate(l.r * 3.0));
         float faixa = (i.t.x - i.t.y * 0.6) - i.fill.z;
@@ -1528,6 +1537,8 @@ fn main() -> windows::core::Result<()> {
 unsafe fn run() -> windows::core::Result<()> {
     let background_test=std::env::args().any(|a|a=="--background-test");
     BACKGROUND_TEST.with(|v|v.set(background_test));
+    let escondida=!background_test&&std::env::args().any(|a|a=="--minimizado");
+    if escondida{ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));}
     if background_test&&std::env::args().any(|a|matches!(a.as_str(),"--session-test-first"|"--session-test-second"|"--bridge-window"|"--notification-preview"|"--notification-json")){
         eprintln!("Teste oculto não abre processos externos nem notificações.");
         return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
@@ -2146,7 +2157,7 @@ unsafe fn run() -> windows::core::Result<()> {
         WINDOW_EX_STYLE::default(),
         class_name,
         windows::core::w!("Tungsten"),
-        if background_test {WS_POPUP} else {WS_POPUP | WS_VISIBLE},
+        if background_test || escondida {WS_POPUP} else {WS_POPUP | WS_VISIBLE},
         left,
         top,
         width,
@@ -3040,6 +3051,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let service = xbox::Service::start();
     // Os jogos da Microsoft Store e do Game Pass, pelo backend do Xodus Nexus.
     let loja = xbox_loja::Servico::start();
+    // VBS, assinatura de drivers e Secure Boot: lidos em segundo plano.
+    let mut protecoes = seguranca::Seguranca::new();
+    ui.inicia_com_windows = inicio::ligado();
     /* OS SAVES: de onde vem o save que o jogo usa (Xbox, PC, Steam, Hydra), escolhido na
      * ficha, aplicado antes de abrir e sincronizado quando o jogo fecha (ver `saves.rs`). */
     let saves = saves::Servico::start();
@@ -3888,7 +3902,8 @@ unsafe fn run() -> windows::core::Result<()> {
     /* Abrir a Vitrine é pedir a tela do console: ela começa com o foco, mesmo
      * reaberta pelo auxiliar depois de trocar de tela (quando o Windows não
      * passa o foco sozinho). Um jogo recuperado mantém a frente. */
-    if !background_test && !console_test && active_game.is_none() {
+    // Aberta escondida (login), espera o botão Xbox/PS em vez de tomar a tela.
+    if !background_test && !console_test && active_game.is_none() && !escondida {
         focus_dashboard(hwnd);
     }
 
@@ -4401,6 +4416,12 @@ unsafe fn run() -> windows::core::Result<()> {
 
         while let Some(event) = bridge.poll() {
             dirty = true;
+            /* ESCONDIDA, O ASSISTENTE NÃO A CHAMA: a Steam abrindo no login não pode
+             * trazer a Tungsten por cima. Quem a chama é o botão Xbox/PS. */
+            if ESCONDIDA.with(std::cell::Cell::get) && matches!(event, ui_bridge::Event::Snapshot(..) | ui_bridge::Event::Fallback(..) | ui_bridge::Event::TextRequested(..)) {
+                bridge.send(ui_bridge::Command::Dismiss);
+                continue;
+            }
             match event {
                 ui_bridge::Event::Snapshot(snapshot, crash) => {
                     if snapshot.target.hwnd!=0 && !monitors::on_console_screen(bridge_win::hwnd(&snapshot.target),hwnd) && ui.screen!=layout::Screen::UiBridge {
@@ -5324,7 +5345,7 @@ unsafe fn run() -> windows::core::Result<()> {
             /* COM A OUTRA TELA EM USO, o controle vale sem o foco: os botões andam na
              * Vitrine e o foco do Windows fica com quem está lá. Com um jogo aberto, só
              * quando o menu foi chamado por cima dele (o resto é do jogo). */
-            let sem_foco_ok = !background_test && !VISIVEL.with(std::cell::Cell::get)
+            let sem_foco_ok = !background_test && !VISIVEL.with(std::cell::Cell::get) && !ESCONDIDA.with(std::cell::Cell::get)
                 && ui.screen != layout::Screen::UiBridge && !bridge.fallback()
                 && (active_game.is_none() || DASHBOARD_REQUESTED.with(std::cell::Cell::get))
                 && outra_tela_em_uso(hwnd);
@@ -5337,7 +5358,7 @@ unsafe fn run() -> windows::core::Result<()> {
                  * estiver por cima da Vitrine na própria tela do console, e o
                  * analógico parado com folga não conta. */
                 let discrete = !matches!(event.kind, input::Kind::Axis { .. });
-                if discrete && active_game.is_none() && ui.screen != layout::Screen::UiBridge && ui.bridge.launch_remaining.is_none() {
+                if discrete && active_game.is_none() && ui.screen != layout::Screen::UiBridge && ui.bridge.launch_remaining.is_none() && !ESCONDIDA.with(std::cell::Cell::get) {
                     let foreground = console_guard::foreground_root();
                     let elsewhere = foreground.0.is_null() || monitors::is_shell(foreground) || !monitors::on_console_screen(foreground, hwnd);
                     if elsewhere && !is_game_window(foreground, None, &game_roots) {
@@ -5555,10 +5576,12 @@ unsafe fn run() -> windows::core::Result<()> {
             if diag(){eprintln!("diag guia: tratando; tela={:?} pagina={:?} jogo={}",ui.screen,ui.console.page,active_game.is_some());}
             guide_probe.begin(pending.guide_at.unwrap_or_else(input::qpc));
             let na_frente=GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd||(outra_tela_em_uso(hwnd)&&DASHBOARD_REQUESTED.with(std::cell::Cell::get));
+            // Escondida e sem jogo: o botão abre a Tungsten na tela inicial, como o Big Picture.
+            let estava_escondida=ESCONDIDA.with(std::cell::Cell::get);
             if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick&&na_frente&&!IsIconic(hwnd).as_bool() {
                 console_action=if active_game.is_some(){console_model::Action::Resume}else{console_model::Action::Previous};
             } else {
-                ui.console_previous=ui.screen;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.keyboard=None;
+                ui.console_previous=ui.screen;ui.screen=layout::Screen::Console;ui.console.open(if estava_escondida&&active_game.is_none(){console_model::Page::Home}else{console_model::Page::Quick});ui.keyboard=None;
                 if let Some(audio)=&system_audio{audio.send(system_audio::Command::Refresh);}
                 focus_dashboard(hwnd);
             }
@@ -5579,6 +5602,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if console_action==console_model::Action::None {
                 console_action=if pending.settings{console_model::Action::Settings}else{ui.console.step(console_model::Input{
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
+                    tab_prev:pending.tab_prev,tab_next:pending.tab_next,
                 },ui.home_count,active_game.is_some())};
             }
             if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
@@ -5686,6 +5710,13 @@ unsafe fn run() -> windows::core::Result<()> {
                     } else {match action {
                         PowerAction::CloseGame=>if active_game.is_some(){sessions.send(game_session::Command::Close);}else{ui.console.open(console_model::Page::Home);},
                         PowerAction::Exit=>running=false,
+                        /* MINIMIZAR: some da tela e da barra de tarefas; o botão Xbox/PS traz de volta. */
+                        PowerAction::Hide=>{
+                            ui.console.busy=false;ui.console.open(console_model::Page::Home);ui.screen=layout::Screen::Console;
+                            jogo_sem_foco::menu(false);
+                            let _=ShowWindow(hwnd,SW_HIDE);
+                            ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));
+                        }
                         PowerAction::Shutdown|PowerAction::Restart=>{
                             let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(action).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
                         }
@@ -6486,8 +6517,9 @@ unsafe fn run() -> windows::core::Result<()> {
 
             /* Trocar de aba muda quem está visível, e o item em foco pode ter
              * saído da lista. Voltar para o começo é o único ponto que existe
-             * com certeza em qualquer aba. */
-            if pending.tab_next || pending.tab_prev || pending.filter_next || pending.filter_prev
+             * com certeza em qualquer aba. (Os gatilhos não trocam mais nada aqui:
+             * rolam a grade, em `apply_input`.) */
+            if pending.tab_next || pending.tab_prev
             {
                 ui.selected = 0;
                 ui.scroll = 0.0;
@@ -6586,18 +6618,50 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
             }
+            if let Some(e) = protecoes.tomar() { ui.seguranca = e; dirty = true; }
+            let secao_antes = ui.settings_section;
             let escolhida = settings_screen::navigate(&mut ui, pending.up, pending.down,
                 pending.left, pending.right, pending.accept, pending.favorite, pending.tab_prev, pending.tab_next);
             let secao = layout::SettingsSection::ALL[ui.settings_section];
+            // Entrar em Segurança lê de novo: o estado pode ter mudado por fora.
+            if secao == layout::SettingsSection::Seguranca && secao_antes != ui.settings_section { protecoes.atualizar(); }
 
             if let Some(acao) = escolhida.filter(|_| ui.keyboard.is_none()) {
                 match (secao, acao) {
-                    (layout::SettingsSection::Emulators, _) => {
+                    /* SEGURANÇA: o primeiro A arma, o segundo pede o aviso do Windows.
+                     * Desligar a assinatura com o Secure Boot ligado o Windows recusa:
+                     * avisa em vez de pedir permissão para nada. */
+                    (layout::SettingsSection::Seguranca, linha) => {
+                        let s = ui.seguranca.clone();
+                        if s.ocupado || !s.lido {
+                        } else if linha == 1 && s.assinatura == Some(true) && s.secure_boot == Some(true) {
+                            ui.seguranca.mensagem = "Desligue o Secure Boot antes: com ele ligado o Windows não aceita o modo de teste.".into();
+                            ui.seguranca_armada = None;
+                        } else if ui.seguranca_armada != Some(linha) {
+                            ui.seguranca_armada = Some(linha);
+                        } else {
+                            ui.seguranca_armada = None;
+                            protecoes.mudar(match linha {
+                                0 => seguranca::Mudanca::Vbs(s.vbs == Some(false)),
+                                1 => seguranca::Mudanca::Assinatura(s.assinatura == Some(false)),
+                                2 => seguranca::Mudanca::Firmware,
+                                _ => seguranca::Mudanca::Reiniciar,
+                            });
+                        }
+                    }                    (layout::SettingsSection::Emulators, _) => {
                         ui.system.page=system_panel::Page::Emulators;ui.system.selected=0;ui.screen=layout::Screen::SystemPanel;
                         ui.system.busy=system_panel.send(system_panel::Command::Emulator(emulators::Work::Home));
                     }
                     (layout::SettingsSection::Sistema, 2) => {
                         ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Confirm(console_model::PowerAction::Exit));
+                    }
+                    /* INICIAR COM O WINDOWS: escondida, esperando o botão Xbox/PS. */
+                    (layout::SettingsSection::Sistema, 3) => {
+                        let quer = !ui.inicia_com_windows;
+                        match inicio::ligar(quer) {
+                            Ok(()) => ui.inicia_com_windows = inicio::ligado(),
+                            Err(e) => ui.catalogue_status = format!("Não mudou o início com o Windows: {e}"),
+                        }
                     }
                     (layout::SettingsSection::Sistema, 1) => {
                         ui.screen=layout::Screen::SystemPanel;ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
@@ -9491,6 +9555,27 @@ fn apply_input(
      * Agora subir entra no cabeçalho e descer volta para a grade, que é o que
      * todo console faz. Esquerda e direita andam entre as seis coisas, e `A`
      * age na que estiver em foco. */
+    /* OS GATILHOS ROLAM A GRADE, uma página por aperto: LT sobe, RT desce, o foco
+     * junto e na mesma coluna (no fim, o último jogo). De qualquer ponto da tela,
+     * o foco vai para a grade. Clássicos (lista de consoles) e Recomp (página da
+     * lista dela) dão outro papel aos gatilhos e ficam de fora. */
+    let pagina = pending.filter_next as i32 - pending.filter_prev as i32;
+    if pagina != 0 && !visible.is_empty()
+        && ui.source_filter != layout::ABA_CLASSICOS && ui.source_filter != recomp_screen::ABA
+        && matches!(ui.focus, Focus::Grid | Focus::Header(_) | Focus::Sources(_))
+    {
+        let colunas = (grid.columns as usize).max(1);
+        let fileiras = ((grid.height / grid.cell_h.max(1.0)).floor() as usize).max(1);
+        let salto = colunas * fileiras;
+        ui.selected = if pagina > 0 {
+            (ui.selected + salto).min(visible.len() - 1)
+        } else {
+            ui.selected.saturating_sub(salto)
+        };
+        ui.focus = Focus::Grid;
+        ui.foco_do_mouse = false;
+    }
+
     if let Focus::Header(at) = ui.focus {
         /* DUAS FILEIRAS NA BIBLIOTECA: no alto, downloads, ajustes e conta;
          * acima da grade, os filtros e a busca. Esquerda e direita andam DENTRO
@@ -9652,6 +9737,10 @@ fn apply_input(
 
     let columns = grid.columns as usize;
     let count = visible.len();
+    // Direcional, teclado ou roda: o foco volta a ser do console, no meio da grade.
+    if pending.up + pending.down + pending.left + pending.right > 0 || pending.wheel != 0.0 {
+        ui.foco_do_mouse = false;
+    }
     if count == 0 {
         /* SEM NENHUM JOGO VISÍVEL a grade não tem para onde andar, mas o
          * cabeçalho continua tendo. Antes esta saída antecipada matava o
@@ -9731,6 +9820,13 @@ fn apply_input(
     /* O FOCO FICA NO MEIO, COMO NUM CONSOLE: quem anda é a grade, por baixo dele, com as
      * fileiras vizinhas aparecendo em cima e embaixo. Rolar "só o necessário" fazia o
      * anel andar duas casas com a grade parada e, na terceira, a grade dar um pulo. */
+    /* COM O MOUSE, A GRADE FICA ONDE ESTÁ: o foco vai para a capa debaixo do ponteiro
+     * e centrar a fileira dela tiraria a capa de baixo dele, e o foco pularia para a
+     * vizinha que chegou ali. Só se ajusta ao que a lista ainda permite rolar. */
+    if ui.foco_do_mouse {
+        ui.scroll = ui.scroll.clamp(0.0, grid.max_scroll());
+        return;
+    }
     let row = (ui.selected / columns) as f32;
     let centro = ((grid.height - grid.cell_h) * 0.5).max(0.0);
     ui.scroll = (row * grid.cell_h - centro).clamp(0.0, grid.max_scroll());
@@ -11444,6 +11540,32 @@ mod navegar_conquistas {
         }
         eprintln!("fileiras: {vistos:?}");
         assert_eq!(*vistos.last().unwrap(), 29usize.div_ceil(3) - 3, "chega na última janela");
+    }
+
+    #[test]
+    fn lt_e_rt_rolam_uma_pagina_da_grade() {
+        let mut lib = library::Library::default();
+        for i in 0..50 { lib.push(&format!("Jogo {i}"), library::Source::Steam, 0, 10); }
+        let visible: Vec<u32> = (0..50).collect();
+        // Seis colunas e três fileiras na tela: uma página são dezoito jogos.
+        let grid = layout::Grid { x: 0.0, y: 0.0, width: 1920.0, height: 900.0, columns: 6, cell_w: 200.0, cell_h: 300.0, rows: 9, ..unsafe { std::mem::zeroed() } };
+        let mut ui = layout::UiState { screen: layout::Screen::Library, focus: layout::Focus::Grid, selected: 2, ..Default::default() };
+        let mut aperta = |ui: &mut layout::UiState, p: Pending| {
+            let (mut r, mut d, mut w, mut dl, mut tk, mut f) = (true, None, None, None, None, None);
+            apply_input(&p, ui, &mut lib, &visible, &grid, &mut r, &mut d, &mut w, &mut dl, &mut tk, &mut f);
+        };
+        aperta(&mut ui, Pending { filter_next: true, ..Default::default() });
+        assert_eq!(ui.selected, 20, "RT desce uma página na mesma coluna");
+        assert!(ui.scroll > 0.0, "a grade rolou junto");
+        aperta(&mut ui, Pending { filter_next: true, ..Default::default() });
+        aperta(&mut ui, Pending { filter_next: true, ..Default::default() });
+        assert_eq!(ui.selected, 49, "no fim, o último jogo");
+        aperta(&mut ui, Pending { filter_prev: true, ..Default::default() });
+        assert_eq!(ui.selected, 31, "LT sobe uma página");
+        // Do cabeçalho, o gatilho leva o foco para a grade.
+        ui.focus = layout::Focus::Header(0);
+        aperta(&mut ui, Pending { filter_prev: true, ..Default::default() });
+        assert_eq!((ui.focus, ui.selected), (layout::Focus::Grid, 13));
     }
 }
 

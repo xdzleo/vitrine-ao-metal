@@ -16,6 +16,8 @@ pub enum PowerAction {
     Restart,
     Exit,
     CloseGame,
+    /// Esconde a Tungsten; o botão Xbox/PS a traz de volta.
+    Hide,
 }
 impl PowerAction {
     pub fn label(self) -> &'static str {
@@ -24,6 +26,7 @@ impl PowerAction {
             Self::Restart => "Reiniciar console",
             Self::Exit => "Encerrar Tungsten",
             Self::CloseGame => "Fechar jogo",
+            Self::Hide => "Minimizar Tungsten",
         }
     }
 }
@@ -107,7 +110,13 @@ pub struct Input {
     pub right: u32,
     pub accept: bool,
     pub back: bool,
+    /// LB e RB: na página inicial, andam pelas abas do menu do alto.
+    pub tab_prev: bool,
+    pub tab_next: bool,
 }
+/// Quantas abas o menu do alto tem (Biblioteca, Catálogo, Downloads, Aplicativos,
+/// Amigos); depois delas vêm os ícones (ajustes, desligar, perfil).
+pub const HOME_TABS: usize = 5;
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub page: Page,
@@ -154,6 +163,23 @@ impl State {
         }
         match self.page {
             Page::Home => {
+                /* LB E RB ANDAM PELAS ABAS DO MENU, de qualquer fileira: o seletor sobe
+                 * para o menu e vai para a aba vizinha, dando a volta nas pontas como os
+                 * ombros fazem na biblioteca. Fora das abas (outra fileira, ou num ícone),
+                 * RB entra na primeira e LB na última. O A abre a aba. */
+                let passo = input.tab_next as i32 - input.tab_prev as i32;
+                if passo != 0 {
+                    if self.row == 2 {
+                        self.pick = self.selected;
+                    }
+                    let fora = self.row != 0 || self.selected >= HOME_TABS;
+                    self.selected = match (fora, passo > 0) {
+                        (true, true) => 0,
+                        (true, false) => HOME_TABS - 1,
+                        (false, _) => (self.selected as i32 + passo).rem_euclid(HOME_TABS as i32) as usize,
+                    };
+                    self.row = 0;
+                }
                 let previous = self.row;
                 self.row = (self.row.saturating_add(input.down as usize))
                     .min(if games > 0 { 2 } else { 1 })
@@ -239,8 +265,12 @@ impl State {
             }
             Page::Power => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
-                    .min(2)
+                    .min(3)
                     .saturating_sub(input.up as usize);
+                // Minimizar não perde nada: sem confirmação.
+                if input.accept && self.selected == 3 {
+                    return Power(PowerAction::Hide);
+                }
                 if input.accept {
                     self.open(Page::Confirm(
                         [
@@ -316,6 +346,32 @@ mod tests {
         assert!(quick_index(QuickItem::Social) < 7);
         assert_eq!(quick_index(QuickItem::Volume), 2, "a configuração de som abre o guia no volume");
     }
+    #[test]
+    fn lb_e_rb_andam_pelas_abas_do_menu() {
+        let mut s = State::default();
+        let rb = Input { tab_next: true, ..Default::default() };
+        let lb = Input { tab_prev: true, ..Default::default() };
+        // Da fileira dos jogos, RB sobe para a primeira aba.
+        s.row = 2;
+        s.selected = 3;
+        s.step(rb, 6, false);
+        assert_eq!((s.row, s.selected), (0, 0));
+        s.step(rb, 6, false);
+        assert_eq!(s.selected, 1);
+        // Dá a volta nas pontas.
+        s.step(lb, 6, false);
+        s.step(lb, 6, false);
+        assert_eq!(s.selected, HOME_TABS - 1);
+        s.step(rb, 6, false);
+        assert_eq!(s.selected, 0);
+        // A abre a aba escolhida.
+        s.step(rb, 6, false);
+        assert_eq!(s.step(Input { accept: true, ..Default::default() }, 6, false), Action::Catalogue);
+        // Voltar para os jogos lembra qual estava.
+        s.step(Input { down: 2, ..Default::default() }, 6, false);
+        assert_eq!((s.row, s.selected), (2, 3));
+    }
+
     #[test]
     fn power_needs_separate_explicit_confirmation_and_dispatches_once() {
         let mut s = State::default();

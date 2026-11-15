@@ -253,7 +253,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
 
     let family = pick_family(HDC(dc.0), families);
     let chars = charset();
-    let symbols = pick_family(HDC(dc.0), &[crate::system_icons::FONT, "Segoe MDL2 Assets"]);
+    let symbols = { registrar_icones(); pick_family(HDC(dc.0), &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
 
     let mut fonts = Vec::with_capacity(keys.len());
     let mut pen_x: i32 = 0;
@@ -365,6 +365,19 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
         coverage,
         fonts,
     })
+}
+
+/// Os pictogramas do Tungsten vêm numa fonte própria, dentro do executável
+/// (`assets/console/icones`, ver `system_icons`). Ela entra só neste processo:
+/// nada é instalado no Windows. Uma vez; se falhar, o Segoe do sistema, que tem
+/// os mesmos códigos, desenha no lugar.
+fn registrar_icones() {
+    static UMA_VEZ: std::sync::Once = std::sync::Once::new();
+    UMA_VEZ.call_once(|| unsafe {
+        let fonte = crate::system_icons::ARQUIVO;
+        let mut quantas = 0u32;
+        let _ = AddFontMemResourceEx(fonte.as_ptr().cast(), fonte.len() as u32, None, &mut quantas);
+    });
 }
 
 /// A primeira família instalada da lista, em UTF-16 pronto para o `LOGFONTW`.
@@ -483,7 +496,7 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
     let dc = CreateCompatibleDC(screen);
     ReleaseDC(None, screen);
     let family = pick_family(dc, families);
-    let symbols = pick_family(dc, &[crate::system_icons::FONT, "Segoe MDL2 Assets"]);
+    let symbols = { registrar_icones(); pick_family(dc, &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
     h.update(units_bytes(&family));
     h.update(units_bytes(&symbols));
     for key in keys {

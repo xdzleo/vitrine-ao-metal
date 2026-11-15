@@ -490,6 +490,11 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
         System::Switch => matches!(ext.as_str(), "nsp" | "xci") && !pasta_switch2(path) && !switch_extra(&name),
         retro => {
             let Some(info) = crate::retro::info(retro) else { return false };
+            /* `.md` TAMBÉM É MARKDOWN: o `ThirdPartyNotices.md` da Unreal fazia um
+             * jogo de PC inteiro virar Mega Drive. Só vale com o "SEGA" do cartucho. */
+            if retro == System::Genesis && ext == "md" {
+                return crate::retro::genesis_bin(path);
+            }
             if info.extensions.contains(&ext.as_str()) {
                 return true;
             }
@@ -1483,6 +1488,22 @@ mod tests {
         assert_eq!(has_rom(&pc_only), None);
         std::fs::remove_dir_all(&pc_only).unwrap();
     }
+    #[test]
+    fn markdown_de_jogo_de_pc_nao_vira_mega_drive() {
+        let dir = std::env::temp_dir().join(format!("vitrine-md-{}", std::process::id()));
+        let fundo = dir.join("Jogo").join("Binaries");
+        std::fs::create_dir_all(&fundo).unwrap();
+        std::fs::write(fundo.join("ThirdPartyNotices.md"), "# Notices\n".repeat(200)).unwrap();
+        std::fs::write(dir.join("Jogo").join("Jogo.exe"), b"MZ").unwrap();
+        assert_eq!(has_rom(&dir), None);
+
+        let mut rom = vec![0u8; 0x400];
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        std::fs::write(dir.join("Sonic.md"), rom).unwrap();
+        assert_eq!(has_rom(&dir), Some(System::Genesis));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn legacy_pcsx2_does_not_receive_modern_qt_flags() {
         let dir =
