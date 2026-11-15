@@ -348,7 +348,7 @@ impl Service {
                     /* AS CONQUISTAS QUE O XBOX NÃO ACEITOU NA HORA (rede caída, token vencido,
                      * conta ainda entrando): ficam aqui e são tentadas de novo, em vez de se
                      * perderem. (conquista, tentativas já feitas). */
-                    let mut pendentes: Vec<(crate::achievement_watch::Earned, u8)> = Vec::new();
+                    let mut pendentes: Vec<Pendente> = carregar_pendentes();
                     let mut repetir_em: Option<tokio::time::Instant> = None;
                     loop {
                         let command = tokio::select! {
@@ -362,6 +362,7 @@ impl Service {
                                             task.abort();
                                             achievement_task = Some(vigiar_titulo(session.client.clone(), session.xuid.clone(), worker.clone(), *title_id, delta.clone()));
                                         }
+                                        acordar(&mut pendentes);
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
                                     }
                                 }
@@ -370,12 +371,23 @@ impl Service {
                             _ = async { match repetir_em { Some(quando) => tokio::time::sleep_until(quando).await, None => std::future::pending().await } } => {
                                 repetir_em = None;
                                 if let Some(session) = session.as_ref() {
-                                    for (earned, tentativas) in std::mem::take(&mut pendentes) {
-                                        if bridge_one(&worker, session, &mut index, earned.clone()).await == Ponte::Falhou && tentativas < 3 {
-                                            pendentes.push((earned, tentativas + 1));
+                                    let agora = agora_s();
+                                    let mut ficam = Vec::new();
+                                    for mut p in std::mem::take(&mut pendentes) {
+                                        if agora.saturating_sub(p.desde) > VALIDADE {
+                                            diario(&format!("{} · {} · desisti depois de {} tentativas em 7 dias", p.earned.key, p.earned.title, p.tentativas));
+                                            continue;
+                                        }
+                                        if p.quando > agora { ficam.push(p); continue; }
+                                        if levar(&worker, session, &mut index, &mut p).await == Ponte::Falhou {
+                                            p.tentativas += 1;
+                                            p.quando = agora_s() + espera(p.tentativas);
+                                            ficam.push(p);
                                         }
                                     }
-                                    if !pendentes.is_empty() { repetir_em = Some(tokio::time::Instant::now() + REPETIR); }
+                                    pendentes = ficam;
+                                    gravar_pendentes(&pendentes);
+                                    repetir_em = proxima_tentativa(&pendentes);
                                 }
                                 continue;
                             }
@@ -451,32 +463,23 @@ impl Service {
                                     vigiado = Some((title_id, delta));
                                 }
                             }
-                            Command::BridgeNamed { game, appid, mut earned } => {
-                                if session.is_none() { continue; }
-                                let official = if appid != 0 { steam_store_name(appid).await } else { None };
-                                let mut title = None;
-                                for name in official.iter().chain(std::iter::once(&game)) { title = resolve_title(name).await; if title.is_some() { break; } }
-                                let Some(title_id) = title else {
-                                    worker.publish(|s| s.status = format!("{game}: sem versão no Xbox para levar a conquista"));
-                                    continue;
+                            command @ (Command::Bridge(_) | Command::BridgeNamed { .. }) => {
+                                let mut p = match command {
+                                    Command::Bridge(earned) => Pendente::nova(earned, String::new(), 0),
+                                    Command::BridgeNamed { game, appid, earned } => Pendente::nova(earned, game, appid),
+                                    _ => unreachable!(),
                                 };
-                                earned.xbox_title = Some(title_id);
-                                let session = session.as_ref().unwrap();
-                                if earned.xbox_account.is_empty() { earned.xbox_account = session.xuid.clone(); }
-                                if bridge_one(&worker, session, &mut index, earned.clone()).await == Ponte::Falhou {
-                                    guardar_pendente(&mut pendentes, earned);
-                                    repetir_em.get_or_insert(tokio::time::Instant::now() + REPETIR);
-                                }
-                            }
-                            Command::Bridge(earned) => {
-                                // Sem sessão agora (a conta ainda entrando, ou caiu): fica para depois.
-                                let Some(session) = session.as_ref() else {
-                                    if earned.xbox_title.is_some() && !earned.xbox_account.is_empty() { guardar_pendente(&mut pendentes, earned); }
-                                    continue;
+                                /* SEM SESSÃO AGORA (a conta ainda entrando, ou caiu): fica para
+                                 * depois. Antes, a conquista de jogo sem par no histórico era
+                                 * largada aqui em silêncio. */
+                                let fim = match session.as_ref() {
+                                    Some(session) => levar(&worker, session, &mut index, &mut p).await,
+                                    None => { diario(&format!("{} · {} · sem conta do Xbox conectada, guardada", p.earned.key, p.earned.title)); Ponte::Falhou }
                                 };
-                                if bridge_one(&worker, session, &mut index, earned.clone()).await == Ponte::Falhou {
-                                    guardar_pendente(&mut pendentes, earned);
-                                    repetir_em.get_or_insert(tokio::time::Instant::now() + REPETIR);
+                                if fim == Ponte::Falhou {
+                                    p.quando = agora_s() + espera(0);
+                                    guardar_pendente(&mut pendentes, p);
+                                    if session.is_some() { repetir_em = proxima_tentativa(&pendentes); }
                                 }
                             }
                             Command::Connect => {
@@ -495,6 +498,7 @@ impl Service {
                                         session = Some(new);
                                         renovar_em = tokio::time::Instant::now() + RENOVAR;
                                         // A conta entrou: o que ficou esperando vai agora.
+                                        acordar(&mut pendentes);
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
                                     }
                                     Err(error) => worker.publish(|s| {
@@ -1060,15 +1064,153 @@ mod renovacao {
     }
 }
 
-/// De quanto em quanto tempo as conquistas que o Xbox não aceitou são tentadas de novo.
-const REPETIR: std::time::Duration = std::time::Duration::from_secs(120);
+/* A CONQUISTA QUE O XBOX NÃO ACEITOU NA HORA NÃO SE PERDE MAIS. Eram quatro
+ * tentativas em seis minutos, só na memória: fechar o Tungsten, uma rede que
+ * demorasse mais que isso ou a conta entrando depois, e a conquista ficava só
+ * na Steam, sem aviso. Agora a fila mora no disco (`conquistas-pendentes.json`)
+ * e vale por sete dias: três tentativas de dois em dois minutos, depois de
+ * quinze em quinze, e todas de novo quando a conta entra ou a sessão renova.
+ *
+ * SÓ ENTRA AQUI O QUE FOI GANHO COM O JOGO ABERTO, visto pelo vigia. Não é
+ * sincronização do histórico: essa continua só a pedido. */
+
+/// Uma conquista esperando o Xbox.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+struct Pendente {
+    earned: crate::achievement_watch::Earned,
+    /// Jogo sem par no histórico: o título sai pelo nome (e pelo appid da Steam).
+    #[serde(default)] jogo: String,
+    #[serde(default)] appid: u32,
+    #[serde(default)] tentativas: u32,
+    /// Quando foi ganha e quando tentar de novo (segundos desde 1970).
+    #[serde(default)] desde: u64,
+    #[serde(default)] quando: u64,
+}
+
+impl Pendente {
+    fn nova(earned: crate::achievement_watch::Earned, jogo: String, appid: u32) -> Self {
+        Self { earned, jogo, appid, tentativas: 0, desde: agora_s(), quando: 0 }
+    }
+}
+
+/// Por quanto tempo uma conquista pendente continua sendo tentada.
+const VALIDADE: u64 = 7 * 24 * 3600;
+
+fn agora_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Quanto esperar antes da próxima tentativa, dadas as já feitas.
+fn espera(tentativas: u32) -> u64 {
+    if tentativas < 3 { 120 } else { 15 * 60 }
+}
+
+fn pasta_vitrine() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Vitrine")
+}
+
+fn arquivo_pendentes() -> std::path::PathBuf {
+    pasta_vitrine().join("conquistas-pendentes.json")
+}
+
+fn carregar_pendentes() -> Vec<Pendente> {
+    ler_pendentes(&arquivo_pendentes())
+}
+
+fn ler_pendentes(arquivo: &std::path::Path) -> Vec<Pendente> {
+    std::fs::read(arquivo).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn gravar_pendentes(pendentes: &[Pendente]) {
+    escrever_pendentes(&arquivo_pendentes(), pendentes);
+}
+
+fn escrever_pendentes(arquivo: &std::path::Path, pendentes: &[Pendente]) {
+    if pendentes.is_empty() {
+        let _ = std::fs::remove_file(arquivo);
+    } else if let Ok(bytes) = serde_json::to_vec_pretty(pendentes) {
+        let _ = crate::update_store::atomic(arquivo, &bytes);
+    }
+}
 
 /// Guarda uma conquista para tentar de novo. Uma por chave, e no máximo 64: a fila é
-/// para uma queda de rede, não para um histórico.
-fn guardar_pendente(pendentes: &mut Vec<(crate::achievement_watch::Earned, u8)>, earned: crate::achievement_watch::Earned) {
-    if pendentes.len() < 64 && !pendentes.iter().any(|(e, _)| e.key == earned.key) {
-        pendentes.push((earned, 0));
+/// para o que o vigia viu, não para um histórico.
+fn guardar_pendente(pendentes: &mut Vec<Pendente>, nova: Pendente) {
+    if por_na_fila(pendentes, nova) {
+        gravar_pendentes(pendentes);
     }
+}
+
+fn por_na_fila(pendentes: &mut Vec<Pendente>, nova: Pendente) -> bool {
+    if pendentes.len() >= 64 || pendentes.iter().any(|p| p.earned.key == nova.earned.key) {
+        return false;
+    }
+    pendentes.push(nova);
+    true
+}
+
+/// A conta entrou ou a sessão renovou: todas valem tentar agora.
+fn acordar(pendentes: &mut [Pendente]) {
+    for p in pendentes { p.quando = 0; }
+}
+
+/// O instante da tentativa mais próxima, ou nada com a fila vazia.
+fn proxima_tentativa(pendentes: &[Pendente]) -> Option<tokio::time::Instant> {
+    let agora = agora_s();
+    pendentes.iter().map(|p| p.quando.saturating_sub(agora)).min()
+        .map(|s| tokio::time::Instant::now() + std::time::Duration::from_secs(s.max(1)))
+}
+
+/* O DIÁRIO DA PONTE: uma linha por conquista que tentou ir ao Xbox, com o que
+ * aconteceu. "Às vezes não destranca" não tinha como ser respondido: a única
+ * pista era a linha de estado, que a próxima mensagem apagava. Fica em
+ * `%LOCALAPPDATA%\Vitrine\conquistas-xbox.log`, e recomeça ao passar de 256 KB. */
+fn diario(linha: &str) {
+    use std::io::Write;
+    let arquivo = pasta_vitrine().join("conquistas-xbox.log");
+    if std::fs::metadata(&arquivo).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::rename(&arquivo, arquivo.with_extension("log.antigo"));
+    }
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&arquivo) {
+        let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  {linha}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    }
+}
+
+/// Leva uma pendente ao Xbox: acha o título pelo nome quando o jogo não tem par no
+/// histórico, põe a conta da sessão quando o jogo abriu antes de ela entrar, e segue
+/// para `bridge_one`.
+async fn levar(
+    worker: &Arc<Shared>,
+    session: &Session,
+    index: &mut std::collections::HashMap<u64, Vec<Achievement>>,
+    p: &mut Pendente,
+) -> Ponte {
+    if p.earned.xbox_title.is_none() {
+        if p.jogo.is_empty() { return Ponte::Nada; }
+        let oficial = if p.appid != 0 { steam_store_name(p.appid).await } else { None };
+        let mut titulo = Ok(None);
+        for nome in oficial.iter().chain(std::iter::once(&p.jogo)) {
+            titulo = procurar_titulo(nome).await;
+            if matches!(titulo, Ok(Some(_))) { break; }
+        }
+        match titulo {
+            Ok(Some(id)) => p.earned.xbox_title = Some(id),
+            Ok(None) => {
+                let jogo = p.jogo.clone();
+                diario(&format!("{} · {} · {jogo}: sem versão no Xbox", p.earned.key, p.earned.title));
+                worker.publish(move |s| s.status = format!("{jogo}: sem versão no Xbox para levar a conquista"));
+                return Ponte::SemPar;
+            }
+            // A busca não respondeu: não é "sem versão", é "tente de novo".
+            Err(()) => {
+                diario(&format!("{} · {} · {}: a busca do título no Xbox não respondeu, guardada", p.earned.key, p.earned.title, p.jogo));
+                return Ponte::Falhou;
+            }
+        }
+    }
+    if p.earned.xbox_account.is_empty() { p.earned.xbox_account = session.xuid.clone(); }
+    bridge_one(worker, session, index, p.earned.clone()).await
 }
 
 /// Vigia as conquistas de um título na conta: o que destrancar enquanto o jogo roda
@@ -1244,10 +1386,17 @@ async fn bridge_one(
     mut earned: crate::achievement_watch::Earned,
 ) -> Ponte {
     let Some(title_id) = earned.xbox_title else { return Ponte::Nada };
-    if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid { return Ponte::Nada; }
+    let rotulo = format!("{} · {} · título {title_id}", earned.key, earned.title);
+    if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid {
+        diario(&format!("{rotulo} · ganha em outra conta do Xbox, não foi levada"));
+        return Ponte::Nada;
+    }
     refresh_achievements(worker, session, index, title_id).await;
     // Sem a lista do título (rede, token): não é "sem par", é "tente de novo".
-    if !index.contains_key(&title_id) { return Ponte::Falhou; }
+    if !index.contains_key(&title_id) {
+        diario(&format!("{rotulo} · o Xbox não entregou a lista de conquistas do jogo, guardada"));
+        return Ponte::Falhou;
+    }
     /* O NOME EM INGLÊS TAMBÉM: a conquista de repack vem com o nome em português (a página
      * da Steam em `l=brazilian`) e o Xbox responde em inglês. A chave traz appid e apiname. */
     let mut partes = earned.key.splitn(3, ':');
@@ -1268,18 +1417,25 @@ async fn bridge_one(
         if let Some(list) = index.get_mut(&title_id) {
             for a in list { if a.id == confirmed.id { a.unlocked = true; } }
         }
+        diario(&format!("{rotulo} · {}", if report.already > 0 { "já estava destrancada no Xbox" } else { "destrancada no Xbox" }));
         worker.notifications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(earned);
         crate::wake::notify();
         Ponte::Confirmada
     } else if !report.failed.is_empty() {
+        diario(&format!("{rotulo} · falhou, guardada: {}", report.failed.join(", ")));
         worker.publish(|s| s.status = format!("Xbox nao confirmou a conquista (tento de novo): {}", report.failed.join(", ")));
         Ponte::Falhou
     } else {
+        diario(&format!("{rotulo} · sem conquista de mesmo nome no Xbox{}", ingles_do_diario(&report)));
         // Antes era silêncio: a conquista saía no jogo, sem selo, e ninguém sabia por quê.
         let nome = earned.title.clone();
         worker.publish(move |s| s.status = format!("{nome}: sem conquista de mesmo nome na versão do Xbox, não foi levada"));
         Ponte::SemPar
     }
+}
+
+fn ingles_do_diario(report: &SyncReport) -> String {
+    if report.unmatched.is_empty() { String::new() } else { format!(" (procurei por: {})", report.unmatched.join(", ")) }
 }
 
 /// Como terminou a ida de uma conquista ao Xbox.
@@ -1350,58 +1506,78 @@ pub(crate) fn store_xbox_title(product: &serde_json::Value) -> Option<u64> {
         .filter(|&id| id != 0)
 }
 
-async fn store_title(game: &str, wanted: &str) -> Option<u64> {
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().ok()?;
+/// `Err` quando a loja não respondeu: aí não se sabe se o jogo existe lá.
+async fn store_title(game: &str, wanted: &str) -> Result<Option<u64>, ()> {
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().map_err(|_| ())?;
     let query: String = game.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
     let suggest: serde_json::Value = http
         .get("https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest")
         .query(&[("market", "US"), ("languages", "en-US"), ("query", query.split_whitespace().collect::<Vec<_>>().join(" ").as_str()), ("productFamilyNames", "Games")])
-        .send().await.ok()?.json().await.ok()?;
-    let products: Vec<serde_json::Value> = suggest["Results"].as_array()?.iter()
+        .send().await.map_err(|_| ())?.json().await.map_err(|_| ())?;
+    let Some(resultados) = suggest["Results"].as_array() else { return Ok(None) };
+    let products: Vec<serde_json::Value> = resultados.iter()
         .flat_map(|r| r["Products"].as_array().cloned().unwrap_or_default()).collect();
-    let id = pick_store_product(&products, wanted)?;
+    let Some(id) = pick_store_product(&products, wanted) else { return Ok(None) };
     let details: serde_json::Value = http
         .get("https://displaycatalog.mp.microsoft.com/v7.0/products")
         .query(&[("bigIds", id.as_str()), ("market", "US"), ("languages", "en-US")])
-        .send().await.ok()?.json().await.ok()?;
-    store_xbox_title(details["Products"].get(0)?)
+        .send().await.map_err(|_| ())?.json().await.map_err(|_| ())?;
+    Ok(details["Products"].get(0).and_then(store_xbox_title))
 }
 
 pub(crate) async fn resolve_title(game: &str) -> Option<u64> {
+    procurar_titulo(game).await.ok().flatten()
+}
+
+/// Como `resolve_title`, dizendo quando NÃO DEU PARA SABER (`Err`): a busca não
+/// respondeu. UMA QUEDA DE REDE VIRAVA "sem versão no Xbox" POR SETE DIAS: o zero
+/// ia para o cache, e nesse tempo nenhuma conquista daquele jogo era levada.
+async fn procurar_titulo(game: &str) -> Result<Option<u64>, ()> {
     let wanted = normalize(game);
-    if wanted.is_empty() { return None; }
+    if wanted.is_empty() { return Ok(None); }
     let file = titles_file();
     let mut cache: std::collections::HashMap<String, (u64, u64)> =
         std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Some(&(id, when)) = cache.get(&wanted) {
-        if id != 0 || now.saturating_sub(when) < 7 * 24 * 3600 { return (id != 0).then_some(id); }
+        if id != 0 || now.saturating_sub(when) < 7 * 24 * 3600 { return Ok((id != 0).then_some(id)); }
     }
-    let dbox = xau_core::dbox::DBoxClient::new().ok()?;
+    let dbox = xau_core::dbox::DBoxClient::new().map_err(|_| ())?;
     // Sem pontuação, e só o começo do nome: o dbox procura texto, e "Sekiro:
     // Shadows..." não acha "Sekiro: Shadows ... - GOTY Edition".
     let clean: String = game.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
     let head = game.split([':', '-', '–']).next().unwrap_or(game).trim().to_string();
     let first = clean.split_whitespace().next().unwrap_or("").to_string();
     let mut found = None;
+    // Todas as buscas responderam? Só então "não achei" vale como "não existe".
+    let mut respondeu = true;
     for query in [head, clean.split_whitespace().collect::<Vec<_>>().join(" "), first] {
         if query.chars().count() < 3 { continue; }
-        if let Ok(v) = dbox.search(&query).await {
-            if let Some(id) = pick_title(v["items"].as_array().map(Vec::as_slice).unwrap_or(&[]), &wanted) {
-                found = Some(id);
-                break;
+        match dbox.search(&query).await {
+            Ok(v) => {
+                if let Some(id) = pick_title(v["items"].as_array().map(Vec::as_slice).unwrap_or(&[]), &wanted) {
+                    found = Some(id);
+                    break;
+                }
             }
+            Err(_) => respondeu = false,
         }
     }
     /* O DBOX ATRASA nos lançamentos recentes (Black Myth: Wukong saiu no Xbox
      * em 2025 e lá só existe a trilha sonora). A fonte que nunca atrasa é o
      * catálogo da própria Microsoft Store: o produto traz `XboxTitleId`. */
     if found.is_none() {
-        found = store_title(game, &wanted).await;
+        match store_title(game, &wanted).await {
+            Ok(achado) => found = achado,
+            Err(()) => respondeu = false,
+        }
+    }
+    if found.is_none() && !respondeu {
+        return Err(());
     }
     cache.insert(wanted, (found.unwrap_or(0), now));
     let _ = std::fs::write(&file, serde_json::to_vec(&cache).unwrap_or_default());
-    found
+    Ok(found)
 }
 
 async fn refresh_achievements(shared: &Arc<Shared>, session: &Session,
@@ -1772,6 +1948,52 @@ fn unique_achievement_names(list: &[Achievement]) -> std::collections::HashMap<S
 #[cfg(test)]
 mod bridge_regressions {
     use super::*;
+
+    fn ganha(chave: &str) -> crate::achievement_watch::Earned {
+        crate::achievement_watch::Earned { key: chave.into(), title: "Primeira vitória".into(), description: String::new(), icon_url: String::new(),
+            xbox_title: Some(42), xbox_account: "2533".into(), xbox_confirmed: false, gamerscore: 0 }
+    }
+
+    /// A fila sobrevive a fechar o Tungsten: o que foi gravado volta igual, sem repetir
+    /// a mesma conquista, e o arquivo some quando a fila esvazia.
+    #[test]
+    fn pendentes_voltam_do_disco_sem_repetir() {
+        let arquivo = std::env::temp_dir().join(format!("vitrine-pendentes-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&arquivo);
+        assert!(ler_pendentes(&arquivo).is_empty(), "sem arquivo, fila vazia");
+        let mut fila = Vec::new();
+        assert!(por_na_fila(&mut fila, Pendente::nova(ganha("steam:1:A"), String::new(), 0)));
+        assert!(!por_na_fila(&mut fila, Pendente::nova(ganha("steam:1:A"), String::new(), 0)), "a mesma chave entra uma vez");
+        let mut sem_par = ganha("repack:7:B");
+        sem_par.xbox_title = None;
+        sem_par.xbox_account.clear();
+        assert!(por_na_fila(&mut fila, Pendente::nova(sem_par, "Hades".into(), 1145360)));
+        fila[0].tentativas = 5;
+        escrever_pendentes(&arquivo, &fila);
+        let lidas = ler_pendentes(&arquivo);
+        assert_eq!(lidas.len(), 2);
+        assert_eq!((lidas[0].earned.key.as_str(), lidas[0].tentativas, lidas[0].earned.xbox_title), ("steam:1:A", 5, Some(42)));
+        assert_eq!((lidas[1].jogo.as_str(), lidas[1].appid, lidas[1].earned.xbox_title), ("Hades", 1145360, None));
+        assert!(lidas[1].desde > 0, "a data em que foi ganha vale para a validade");
+        escrever_pendentes(&arquivo, &[]);
+        assert!(!arquivo.exists(), "fila vazia não deixa arquivo");
+        // Arquivo estragado não derruba a abertura.
+        std::fs::write(&arquivo, b"{isto nao e json").unwrap();
+        assert!(ler_pendentes(&arquivo).is_empty());
+        let _ = std::fs::remove_file(&arquivo);
+    }
+
+    #[test]
+    fn a_fila_tem_teto_e_o_ritmo_das_tentativas() {
+        let mut fila = Vec::new();
+        for i in 0..80 { por_na_fila(&mut fila, Pendente::nova(ganha(&format!("steam:1:{i}")), String::new(), 0)); }
+        assert_eq!(fila.len(), 64);
+        assert_eq!((espera(0), espera(2), espera(3), espera(40)), (120, 120, 900, 900));
+        for p in fila.iter_mut() { p.quando = u64::MAX; }
+        acordar(&mut fila);
+        assert!(fila.iter().all(|p| p.quando == 0), "a conta entrou: todas valem agora");
+        assert!(proxima_tentativa(&fila).is_some() && proxima_tentativa(&[]).is_none());
+    }
     #[test]
     fn revogada_e_de_outro_titulo_nao_contam() {
         let linha = |id: &str, estado: &str, revogada: Option<&str>, titulo: u64| -> xau_core::models::Achievement {

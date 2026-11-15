@@ -3199,6 +3199,15 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut achievement_watch: Option<achievement_watch::SteamWatch> = None;
     // Repacks (emuladores da Steam) e RetroAchievements (log do RetroArch).
     let mut repack_watch: Option<conquistas_extra::RepackWatch> = None;
+    /* A CONQUISTA DO ÚLTIMO INSTANTE. Os vigias da Steam e dos repacks olham de
+     * tempo em tempo (1 s e 1,5 s), e muito jogo só grava a conquista ao sair
+     * (o chefe final, "feche o jogo"). Eles morriam no mesmo quadro em que o
+     * jogo fechava, e essa conquista nunca era vista: nem aviso, nem Xbox. Agora
+     * ficam mais um pouco, com o jogo a que pertencem. Abrir outro jogo encerra a
+     * despedida: o vigia dos repacks olha todos os arquivos, e a conquista do
+     * jogo novo sairia como do antigo. */
+    const DESPEDIDA: std::time::Duration = std::time::Duration::from_secs(20);
+    let mut despedida: Option<(Instant, Option<achievement_watch::SteamWatch>, Option<conquistas_extra::RepackWatch>, game_session::Game)> = None;
     let mut retro_watch: Option<conquistas_extra::RetroWatch> = None;
     /* O QUE A PONTE REPACK → XBOX ACABOU DE DESBLOQUEAR: o observador do Xbox
      * (que consulta a conta a cada 6 s) veria a mesma conquista e a anunciaria
@@ -4365,6 +4374,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         });
                     }
                     if active_game.as_ref().map(|g| &g.target) != Some(&game.target) {
+                        despedida = None;
                         achievement_watch = if game.steam_id != 0 {
                             match achievement_watch::SteamWatch::start(game.clone()) {
                                 Ok(watch) => Some(watch), Err(e) => { eprintln!("conquistas: {e}"); None }
@@ -4422,6 +4432,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     let was_playing=active_game.is_some();
                     capture.send(game_capture::Command::Stop);
                     if active_game.as_ref().map(|g|&g.target)==last_game.as_ref().map(|g|&g.target){bridge.send(ui_bridge::Command::End);}
+                    despedida = active_game.take().map(|g| (Instant::now(), achievement_watch.take(), repack_watch.take(), g));
                     achievement_watch = None; repack_watch = None; retro_watch = None; active_game = None;
                     ui.running_target.clear(); ui.running_name.clear(); ui.conquistas_estado = None;
                     console_layout::refresh_home(&mut ui,&lib,&order);
@@ -4636,30 +4647,32 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         let mut earned_events = Vec::new();
         while let Some(aviso) = ponte_steam.aviso() { ui.status = aviso; dirty = true; }
-        if let Some(watch) = achievement_watch.as_ref() {
+        if despedida.as_ref().is_some_and(|d| d.0.elapsed() > DESPEDIDA) { despedida = None; }
+        // O jogo das conquistas: o aberto, ou o que acabou de fechar (a despedida).
+        let jogo_das_conquistas = active_game.as_ref().or(despedida.as_ref().map(|d| &d.3));
+        if let Some(watch) = achievement_watch.as_ref().or(despedida.as_ref().and_then(|d| d.1.as_ref())) {
             while let Some(earned) = watch.poll() {
+                /* COM OU SEM A CONTA DO XBOX CONECTADA AGORA: sem ela, o serviço guarda a
+                 * conquista e leva quando a conta entrar. A conta vazia quer dizer "a que
+                 * estiver conectada". */
                 if earned.xbox_title.is_some() {
-                    // A conta de quem está jogando: a do jogo, ou a conectada (o jogo pode
-                    // ter aberto antes de a conta entrar, e a conquista era largada em silêncio).
                     let mut e = earned.clone();
                     if e.xbox_account.is_empty() { e.xbox_account = ui.xbox_xuid.clone(); }
                     service.send(xbox::Command::Bridge(e));
                 }
-                else if !ui.xbox_xuid.is_empty() {
+                else if let Some(game) = jogo_das_conquistas {
                     // Jogo da Steam sem par no histórico: o título do Xbox sai pelo nome.
-                    if let Some(game) = active_game.as_ref() {
-                        let mut e = earned.clone(); e.xbox_account = ui.xbox_xuid.clone();
-                        service.send(xbox::Command::BridgeNamed { game: game.name.clone(), appid: game.steam_id, earned: e });
-                    }
+                    let mut e = earned.clone(); e.xbox_account = ui.xbox_xuid.clone();
+                    service.send(xbox::Command::BridgeNamed { game: game.name.clone(), appid: game.steam_id, earned: e });
                 }
                 earned_events.push(earned);
             }
         }
-        while let Some(mut earned) = repack_watch.as_ref().and_then(|w| w.poll()) {
+        while let Some(mut earned) = repack_watch.as_ref().or(despedida.as_ref().and_then(|d| d.2.as_ref())).and_then(|w| w.poll()) {
             /* PONTE REPACK → XBOX (a do Hydra-xbox-steam): jogo que também existe
              * no Xbox ganha a mesma conquista na conta, casada pelo nome; a
              * notificação recebe o selo só depois que o Xbox confirma. */
-            if let Some(game) = active_game.as_ref().filter(|_| !ui.xbox_xuid.is_empty()) {
+            if let Some(game) = jogo_das_conquistas {
                 earned.xbox_account = if game.xbox_account.is_empty() { ui.xbox_xuid.clone() } else { game.xbox_account.clone() };
                 bridged.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(300));
                 bridged.insert(steam_account::normalize_achievement(&earned.title), Instant::now());

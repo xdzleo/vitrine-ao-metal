@@ -3,7 +3,7 @@ use std::{collections::HashSet, io::{BufRead, BufReader}, process::{Child, Stdio
 use std::os::windows::process::CommandExt;
 use crate::{game_session::Game, steam_account::Achievement};
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct Earned {
     pub key: String,
     pub title: String,
