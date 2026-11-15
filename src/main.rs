@@ -127,6 +127,8 @@ mod midia;
 mod settings_screen;
 mod seguranca;
 mod inicio;
+#[allow(dead_code)]
+mod elevacao;
 mod crack_hv;
 mod system_icons;
 mod sound;
@@ -3054,7 +3056,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let loja = xbox_loja::Servico::start();
     // VBS, assinatura de drivers e Secure Boot: lidos em segundo plano.
     let mut protecoes = seguranca::Seguranca::new();
-    ui.inicia_com_windows = inicio::ligado();
+    // A entrada do Run (1.19.8) vira a tarefa de login, em segundo plano: a abertura não espera o schtasks.
+    std::thread::spawn(inicio::migrar);
+    ui.inicia_com_windows = inicio::ligado() || std::env::args().any(|a| a == "--minimizado");
     /* OS SAVES: de onde vem o save que o jogo usa (Xbox, PC, Steam, Hydra), escolhido na
      * ficha, aplicado antes de abrir e sincronizado quando o jogo fecha (ver `saves.rs`). */
     let saves = saves::Servico::start();

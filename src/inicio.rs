@@ -1,68 +1,77 @@
-//! "Iniciar com o Windows": um valor no Run da conta, que abre o supervisor com
-//! `--login`. O supervisor passa pela elevação de sempre e abre a Tungsten
-//! escondida, esperando o botão Xbox/PS (ver `vitrine_shell`).
-use windows::core::{w, HSTRING, PCWSTR};
+//! "Iniciar com o Windows": uma tarefa agendada `\Vitrine\Login` com gatilho de
+//! logon, que abre o supervisor já elevado com `--login`. O supervisor abre a
+//! Tungsten escondida, esperando o botão Xbox/PS (ver `vitrine_shell`).
+//!
+//! POR QUE TAREFA E NÃO O "Run": o Windows só chama os programas do Run uns 40 s
+//! depois da área de trabalho aparecer (medido: área de trabalho 15:24:26,
+//! Tungsten 15:25:06), e de lá ainda havia o salto pela tarefa de elevação. O
+//! gatilho de logon dispara no login, já elevado.
+use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::*;
 
-const CHAVE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const NOME: PCWSTR = w!("Tungsten");
 
-/// O comando gravado: o supervisor da instalação, entre aspas, com `--login`.
-pub fn comando() -> String {
-    format!("\"{}\" --login", crate::update_store::helper().display())
+fn supervisor() -> std::path::PathBuf {
+    crate::update_store::helper()
 }
 
-/// O valor existe e aponta para esta instalação.
+/// A tarefa existe (pelo cache do Agendador no registro: sem abrir processo na
+/// abertura da Tungsten).
 pub fn ligado() -> bool {
+    let mut chave = HKEY::default();
+    let caminho = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree\\Vitrine\\Login");
+    unsafe {
+        let ok = RegOpenKeyExW(HKEY_LOCAL_MACHINE, caminho, 0, KEY_READ, &mut chave).is_ok();
+        if ok {
+            let _ = RegCloseKey(chave);
+        }
+        ok
+    }
+}
+
+fn tem_run() -> bool {
     let mut tamanho = 0u32;
-    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, CHAVE, NOME, RRF_RT_REG_SZ, None, None, Some(&mut tamanho)) };
-    if r.is_err() || tamanho == 0 {
-        return false;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NOME, RRF_RT_REG_SZ, None, None, Some(&mut tamanho)).is_ok() }
+}
+
+fn tirar_run() {
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NOME);
     }
-    let mut buffer = vec![0u16; tamanho as usize / 2 + 1];
-    let r = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, CHAVE, NOME, RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr().cast()), Some(&mut tamanho))
-    };
-    if r.is_err() {
-        return false;
-    }
-    let fim = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
-    String::from_utf16_lossy(&buffer[..fim]).eq_ignore_ascii_case(&comando())
 }
 
 pub fn ligar(sim: bool) -> Result<(), String> {
-    let r = unsafe {
-        if sim {
-            let texto = HSTRING::from(comando());
-            let bytes = (texto.len() + 1) * 2;
-            RegSetKeyValueW(HKEY_CURRENT_USER, CHAVE, NOME, REG_SZ.0, Some(texto.as_ptr().cast()), bytes as u32)
-        } else {
-            let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, CHAVE, NOME);
-            // Já não existir é o que se queria.
-            if r == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND { return Ok(()); }
-            r
-        }
-    };
-    r.ok().map_err(|e| format!("o Windows recusou ({})", e.code()))
+    // O Run da versão anterior sai sempre: com a tarefa, ele abriria uma segunda vez.
+    tirar_run();
+    if sim {
+        crate::elevacao::registrar_login(&supervisor())
+    } else {
+        crate::elevacao::remover_login()
+    }
+}
+
+/// A 1.19.8 gravava no Run: na abertura, vira a tarefa (só se a Tungsten estiver
+/// elevada, como sempre está; senão fica como está).
+pub fn migrar() {
+    if tem_run() && crate::elevacao::elevado() && crate::elevacao::registrar_login(&supervisor()).is_ok() {
+        tirar_run();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    /// Mexe no Run de verdade (e devolve como estava): só rodando de propósito.
+    /// Mexe no Agendador de verdade (e devolve como estava): só rodando de propósito.
     #[test]
     #[ignore]
-    fn liga_e_desliga_no_registro() {
+    fn liga_e_desliga_a_tarefa() {
         let antes = super::ligado();
         super::ligar(true).unwrap();
-        assert!(super::ligado(), "gravou mas não leu: {}", super::comando());
+        assert!(super::ligado());
         super::ligar(false).unwrap();
         assert!(!super::ligado());
-        if antes { super::ligar(true).unwrap(); }
-    }
-
-    #[test]
-    fn o_comando_abre_o_supervisor_escondido() {
-        let c = super::comando();
-        assert!(c.starts_with('"') && c.ends_with("vitrine_shell.exe\" --login"), "{c}");
+        if antes {
+            super::ligar(true).unwrap();
+        }
     }
 }

@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 /// A tarefa que abre a Vitrine elevada.
 pub const TAREFA_PASTA: &str = "\\Vitrine";
 pub const TAREFA_NOME: &str = "Abrir";
+/// A tarefa do "Iniciar com o Windows": dispara no login, já elevada, sem a fila
+/// do Run (que só chama os programas uns 40 s depois da área de trabalho).
+pub const TAREFA_LOGIN: &str = "Login";
 /// Argumento que a tarefa passa: a cópia aberta por ela não tenta de novo.
 pub const ARG_ELEVADO: &str = "--elevado";
 
@@ -83,9 +86,21 @@ fn escapar_xml(texto: &str) -> String {
 /// O XML da tarefa: a conta de quem instalou, só com ela logada, privilégio mais
 /// alto, sem limite de tempo, várias instâncias (o supervisor resolve a duplicata).
 pub fn xml_da_tarefa(sid: &str, shell: &Path) -> String {
+    xml(sid, shell, ARG_ELEVADO, "Abre a Vitrine como administrador, sem aviso. Registrada pelo instalador da Vitrine; nunca roda sozinha.", "")
+}
+
+/// A tarefa do login: a mesma conta e o mesmo supervisor, com `--login` e um
+/// gatilho de logon só desta conta, sem atraso.
+pub fn xml_do_login(sid: &str, shell: &Path) -> String {
+    xml(sid, shell, &format!("{ARG_ELEVADO} --login"), "Abre a Tungsten escondida no login (Iniciar com o Windows).",
+        &format!("<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>"))
+}
+
+fn xml(sid: &str, shell: &Path, argumentos: &str, descricao: &str, gatilhos: &str) -> String {
     format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Abre a Vitrine como administrador, sem aviso. Registrada pelo instalador da Vitrine; nunca roda sozinha.</Description></RegistrationInfo>
+  <RegistrationInfo><Description>{descricao}</Description></RegistrationInfo>
+  {gatilhos}
   <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
@@ -100,7 +115,7 @@ pub fn xml_da_tarefa(sid: &str, shell: &Path) -> String {
     <Priority>4</Priority>
     <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
   </Settings>
-  <Actions Context="Author"><Exec><Command>"{}"</Command><Arguments>{ARG_ELEVADO}</Arguments><WorkingDirectory>{}</WorkingDirectory></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>"{}"</Command><Arguments>{argumentos}</Arguments><WorkingDirectory>{}</WorkingDirectory></Exec></Actions>
 </Task>
 "#, escapar_xml(&shell.display().to_string()), escapar_xml(&shell.parent().unwrap_or(Path::new(".")).display().to_string()))
 }
@@ -119,15 +134,36 @@ fn schtasks(args: &[&std::ffi::OsStr]) -> Result<(), String> {
 /// Registra a tarefa (pelo instalador, que já está elevado). Só para um
 /// `vitrine_shell.exe` dentro de Program Files.
 pub fn registrar(shell: &Path) -> Result<(), String> {
-    if !elevado() { return Err("precisa rodar como administrador (pelo instalador)".into()); }
+    criar(shell, TAREFA_NOME, xml_da_tarefa)
+}
+
+/// Liga o "Iniciar com o Windows" (a Tungsten já roda elevada; senão, recusa).
+pub fn registrar_login(shell: &Path) -> Result<(), String> {
+    criar(shell, TAREFA_LOGIN, xml_do_login)
+}
+
+pub fn remover_login() -> Result<(), String> {
+    let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), TAREFA_LOGIN);
+    if !tem_login() { return Ok(()); }
+    schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome.as_ref(), "/F".as_ref()])
+}
+
+/// A tarefa do login existe.
+pub fn tem_login() -> bool {
+    let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), TAREFA_LOGIN);
+    schtasks(&["/Query".as_ref(), "/TN".as_ref(), nome.as_ref()]).is_ok()
+}
+
+fn criar(shell: &Path, tarefa: &str, montar: fn(&str, &Path) -> String) -> Result<(), String> {
+    if !elevado() { return Err("precisa rodar como administrador".into()); }
     if !em_program_files(shell) { return Err(format!("{} não está em Program Files", shell.display())); }
     let sid = sid_atual().ok_or("sem a conta do Windows")?;
-    let xml = xml_da_tarefa(&sid, shell);
+    let xml = montar(&sid, shell);
     let arquivo = std::env::temp_dir().join(format!("vitrine-tarefa-{}.xml", std::process::id()));
     let mut bytes = vec![0xff, 0xfe];
     for unidade in xml.encode_utf16() { bytes.extend(unidade.to_le_bytes()); }
     std::fs::write(&arquivo, bytes).map_err(|e| format!("gravar a tarefa: {e}"))?;
-    let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), TAREFA_NOME);
+    let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), tarefa);
     let resultado = schtasks(&["/Create".as_ref(), "/TN".as_ref(), nome.as_ref(), "/XML".as_ref(), arquivo.as_os_str(), "/F".as_ref()]);
     let _ = std::fs::remove_file(&arquivo);
     resultado
@@ -135,8 +171,10 @@ pub fn registrar(shell: &Path) -> Result<(), String> {
 
 /// Remove a tarefa (pelo desinstalador).
 pub fn remover() {
-    let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), TAREFA_NOME);
-    let _ = schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome.as_ref(), "/F".as_ref()]);
+    for tarefa in [TAREFA_NOME, TAREFA_LOGIN] {
+        let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), tarefa);
+        let _ = schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome.as_ref(), "/F".as_ref()]);
+    }
 }
 
 /// Pede ao Agendador para abrir a Vitrine elevada. `true`: a cópia elevada está
@@ -200,5 +238,15 @@ mod tests {
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains(r#"<Command>"C:\Program Files\Vitrine\vitrine_shell.exe"</Command>"#));
         assert!(xml.contains("<Arguments>--elevado</Arguments>"));
+        assert!(!xml.contains("LogonTrigger"), "a de abrir nunca roda sozinha");
+    }
+
+    #[test]
+    fn a_do_login_dispara_no_logon_desta_conta() {
+        let xml = xml_do_login("S-1-5-21-1-2-3-1001", Path::new(r"C:\Program Files\Vitrine\vitrine_shell.exe"));
+        assert!(xml.contains("<LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-1-2-3-1001</UserId></LogonTrigger>"));
+        assert!(xml.contains("<Arguments>--elevado --login</Arguments>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(!xml.contains("<Delay>"));
     }
 }
