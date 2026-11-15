@@ -462,7 +462,11 @@ pub fn prepare_goldberg(exe: &Path) -> Option<PathBuf> {
     if target.metadata().is_ok_and(|m| m.len() > 2) {
         return None;
     }
-    if !is_goldberg(&dll) {
+    /* GSE COM A DLL COMPRIMIDA: as marcas não aparecem nos bytes (visto no crack do
+     * Phantom Blade Zero), mas os `configs.*.ini` do gbe_fork em `steam_settings`
+     * dizem quem é. Sem a lista, o emulador ignora todo desbloqueio do jogo. */
+    let gse_pelos_ini = ["configs.main.ini", "configs.user.ini", "configs.app.ini"].iter().any(|n| settings.join(n).is_file());
+    if !gse_pelos_ini && !is_goldberg(&dll) {
         return None;
     }
     let appid = read_appid(&settings.join("steam_appid.txt")).or_else(|| read_appid(&dir.join("steam_appid.txt")))?;
@@ -486,6 +490,32 @@ pub struct Linha {
     pub icone: String,
     pub secreta: bool,
     pub obtida: bool,
+}
+
+/// As conquistas deste jogo funcionam agora? `Err` traz o motivo, para o menu rápido
+/// dizer em vez de abrir uma página vazia. Lê arquivos (a DLL inteira, no pior caso):
+/// rodar fora do laço da tela.
+pub fn conquistas_funcionam(alvo: &str, steam_id: u32, xbox: bool) -> Result<(), String> {
+    if steam_id != 0 || xbox {
+        return Ok(());
+    }
+    if alvo.starts_with(crate::emulators::PREFIX) {
+        return Err("os clássicos não têm lista de conquistas aqui".into());
+    }
+    let exe = Path::new(alvo);
+    let Some(dll) = steam_api_dir(exe) else { return Err("este jogo não tem emulador da Steam".into()) };
+    let dir = dll.parent().unwrap_or(Path::new("."));
+    let settings = dir.join("steam_settings");
+    let appid = read_appid(&settings.join("steam_appid.txt")).or_else(|| read_appid(&dir.join("steam_appid.txt")));
+    if appid.is_none() {
+        return Err("o emulador da Steam deste jogo não diz qual jogo ele é".into());
+    }
+    let gse = ["configs.main.ini", "configs.user.ini", "configs.app.ini"].iter().any(|n| settings.join(n).is_file()) || is_goldberg(&dll);
+    let lista = settings.join("achievements.json").metadata().is_ok_and(|m| m.len() > 2);
+    if gse && !lista {
+        return Err("falta a lista do emulador; abra o jogo pelo Tungsten".into());
+    }
+    Ok(())
 }
 
 /// O appid de um repack: o `steam_appid.txt` do emulador ao lado da DLL da Steam.
@@ -895,6 +925,54 @@ impl Drop for RetroWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GSE com a DLL comprimida: reconhecido pelos `configs.*.ini`, e a lista entra.
+    /// Lê o esquema do cache (ou da Steam); o appid é o do Phantom Blade Zero.
+    #[test]
+    #[ignore]
+    fn gse_comprimido_ganha_a_lista() {
+        let raiz = std::env::temp_dir().join(format!("tungsten-gse-{}", std::process::id()));
+        let st = raiz.join("steam_settings");
+        std::fs::create_dir_all(&st).unwrap();
+        std::fs::write(raiz.join("steam_api64.dll"), b"MZ comprimida, sem marcas").unwrap();
+        std::fs::write(raiz.join("Jogo.exe"), b"MZ").unwrap();
+        std::fs::write(st.join("steam_appid.txt"), "4115450").unwrap();
+        assert_eq!(prepare_goldberg(&raiz.join("Jogo.exe")), None, "sem configs.*.ini e sem marca: não é Goldberg");
+        std::fs::write(st.join("configs.main.ini"), "[main::connectivity]\noffline=1\n").unwrap();
+        let lista = prepare_goldberg(&raiz.join("Jogo.exe")).expect("escreve a lista");
+        assert!(std::fs::read_to_string(lista).unwrap().contains("\"name\""));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn diz_quando_as_conquistas_nao_funcionam() {
+        assert!(conquistas_funcionam("steam://rungameid/1", 1, false).is_ok());
+        assert!(conquistas_funcionam(r"C:\x\jogo.exe", 0, true).is_ok(), "Xbox vem da conta");
+        // Uma pasta abaixo: sem a DLL ao lado do jogo, a busca desce a partir da pasta de cima.
+        let base = std::env::temp_dir().join(format!("tungsten-ok-{}", std::process::id()));
+        let raiz = base.join("Jogo");
+        let st = raiz.join("steam_settings");
+        std::fs::create_dir_all(&st).unwrap();
+        std::fs::write(raiz.join("Jogo.exe"), b"MZ").unwrap();
+        let exe = raiz.join("Jogo.exe").to_string_lossy().into_owned();
+        assert!(conquistas_funcionam(&exe, 0, false).unwrap_err().contains("não tem emulador"));
+        std::fs::write(raiz.join("steam_api64.dll"), b"MZ").unwrap();
+        assert!(conquistas_funcionam(&exe, 0, false).unwrap_err().contains("qual jogo"));
+        std::fs::write(st.join("steam_appid.txt"), "4115450").unwrap();
+        std::fs::write(st.join("configs.main.ini"), "x").unwrap();
+        assert!(conquistas_funcionam(&exe, 0, false).unwrap_err().contains("falta a lista"));
+        std::fs::write(st.join("achievements.json"), "[{\"name\":\"A\"}]").unwrap();
+        assert!(conquistas_funcionam(&exe, 0, false).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Escreve a lista no crack do Phantom Blade Zero instalado (de propósito).
+    #[test]
+    #[ignore]
+    fn lista_no_phantom_blade() {
+        let exe = Path::new(r"C:\Vitrine\Phantom Blade Zero [06d508e5]\Phantom.Blade.Zero-InsaneRamZes\platform\steam\PBZ.exe");
+        println!("ESCRITA: {:?}", prepare_goldberg(exe));
+    }
 
     fn temp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("vitrine-conq-{}-{name}", std::process::id()));

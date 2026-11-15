@@ -645,6 +645,13 @@ pub fn draw(
             let bh = s(92.);
             let pitch = s(110.);
             use crate::console_model::{QuickItem, QUICK_ITEMS};
+            // Sem conquistas funcionando, o item diz o motivo (e fica apagado).
+            let rotulo_conquistas = match &ui.conquistas_estado {
+                _ if ui.running_name.is_empty() => "Conquistas do jogo".to_string(),
+                Some(Ok(())) => "Conquistas do jogo".to_string(),
+                Some(Err(motivo)) => format!("Conquistas não funcionam · {motivo}"),
+                None => "Conquistas do jogo · verificando…".to_string(),
+            };
             let label_of = |item: QuickItem| match item {
                 QuickItem::Resume => "Retomar jogo",
                 QuickItem::Overlay => "Overlay do jogo · RenoDX e DLSS",
@@ -654,7 +661,7 @@ pub fn draw(
                 QuickItem::EasyFps => "EasyFPS",
                 QuickItem::Fans => "Ventoinhas · bomba e fans",
                 QuickItem::Social => "Social · amigos, Discord e WhatsApp",
-                QuickItem::Achievements => "Conquistas do jogo",
+                QuickItem::Achievements => rotulo_conquistas.as_str(),
                 QuickItem::Settings => "Configurações",
                 QuickItem::CloseGame => "Fechar jogo",
                 QuickItem::Power => "Energia",
@@ -682,7 +689,7 @@ pub fn draw(
                         QuickItem::Volume | QuickItem::Mute => ui.audio.available,
                         // Só com o jogo aberto e o ReShade na pasta dele.
                         QuickItem::Overlay => !ui.running_name.is_empty() && ui.overlay_jogo,
-                        QuickItem::Achievements => !ui.running_name.is_empty(),
+                        QuickItem::Achievements => !ui.running_name.is_empty() && matches!(ui.conquistas_estado, Some(Ok(()))),
                         _ => true,
                     };
                     let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);

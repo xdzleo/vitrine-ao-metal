@@ -3858,6 +3858,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let (conquistas_tx, conquistas_rx) = std::sync::mpsc::channel::<(u32, Vec<layout::AchievementRow>)>();
     // As conquistas de um repack para o menu rápido: (alvo do jogo, appid e lista).
     let (rapidas_tx, rapidas_rx) = std::sync::mpsc::channel::<(String, Option<(u32, Vec<conquistas_extra::Linha>)>)>();
+    // Se as conquistas do jogo aberto funcionam: (alvo do jogo, resultado).
+    let (estado_conquistas_tx, estado_conquistas_rx) = std::sync::mpsc::channel::<(String, Result<(), String>)>();
     let mut nomes_na_loja: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut testes_feitos = 0u32;
     if let Some(index)=std::env::args().collect::<Vec<_>>().windows(2).find(|v|v[0]=="--system-panel").and_then(|v|v[1].parse::<usize>().ok()){
@@ -4384,6 +4386,16 @@ unsafe fn run() -> windows::core::Result<()> {
                             if game.steam_id == 0 { service.send(xbox::Command::WatchAchievements(title_id)); }
                         }
                     }
+                    /* AS CONQUISTAS DESTE JOGO FUNCIONAM? Verificado fora da tela (lê a DLL da
+                     * Steam do jogo); até a resposta, o item do menu rápido diz "verificando". */
+                    if ui.running_target != game.target {
+                        ui.conquistas_estado = None;
+                        let (tx, alvo, steam, xbox) = (estado_conquistas_tx.clone(), game.target.clone(), game.steam_id, game.xbox_id.is_some());
+                        let _ = std::thread::Builder::new().name("vitrine-conquistas-estado".into()).spawn(move || {
+                            let r = conquistas_extra::conquistas_funcionam(&alvo, steam, xbox);
+                            let _ = tx.send((alvo, r)); wake::notify();
+                        });
+                    }
                     ui.running_target = game.target.clone(); ui.running_name = game.name.clone();
                     console_layout::refresh_home(&mut ui,&lib,&order);
                     ui.status = format!("Em jogo: {} · PS / Xbox para continuar", game.name);
@@ -4411,7 +4423,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     capture.send(game_capture::Command::Stop);
                     if active_game.as_ref().map(|g|&g.target)==last_game.as_ref().map(|g|&g.target){bridge.send(ui_bridge::Command::End);}
                     achievement_watch = None; repack_watch = None; retro_watch = None; active_game = None;
-                    ui.running_target.clear(); ui.running_name.clear();
+                    ui.running_target.clear(); ui.running_name.clear(); ui.conquistas_estado = None;
                     console_layout::refresh_home(&mut ui,&lib,&order);
                     service.send(xbox::Command::PresenceStop);
                     focus_dashboard(hwnd);
@@ -5657,6 +5669,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 },
                 /* CONQUISTAS DO JOGO ABERTO: da conta da Steam, do Xbox, ou (repack) a lista
                  * da Steam com o que o emulador gravou como obtido. */
+                Action::Achievements if !matches!(ui.conquistas_estado, Some(Ok(())))=>{
+                    // Sem conquistas funcionando, não abre página vazia: fica no menu, onde o item diz o motivo.
+                    ui.console.open(console_model::Page::Quick);ui.console.selected=console_model::quick_index(console_model::QuickItem::Achievements);
+                },
                 Action::Achievements=>{
                     ui.achievements.clear();ui.achievement_row=0;ui.conquistas_aviso.clear();
                     ui.detail_info=None;ui.detail_appid=u32::MAX;ui.motion.conquistas_in.restart();
@@ -6050,6 +6066,9 @@ unsafe fn run() -> windows::core::Result<()> {
         /* A LISTA DA STEAM CHEGANDO. Ela substitui a da ficha inteira, e só
          * quando é do jogo que está na frente: uma resposta atrasada de outro
          * jogo escreveria por cima do que a pessoa está olhando. */
+        while let Ok((alvo, estado)) = estado_conquistas_rx.try_recv() {
+            if active_game.as_ref().map(|g| &g.target) == Some(&alvo) { ui.conquistas_estado = Some(estado); dirty = true; }
+        }
         while let Ok((alvo, lista)) = rapidas_rx.try_recv() {
             if ui.console.page != console_model::Page::Achievements || active_game.as_ref().map(|g| &g.target) != Some(&alvo) { continue; }
             ui.conquistas_lendo = false;

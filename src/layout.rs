@@ -1239,6 +1239,8 @@ pub struct UiState {
     pub conquistas_lendo: bool,
     /// Por que a lista do menu rápido veio vazia (sem conta, sem appid…).
     pub conquistas_aviso: String,
+    /// As conquistas do jogo aberto funcionam? `None`: verificando (ou sem jogo).
+    pub conquistas_estado: Option<Result<(), String>>,
     /// O Run da conta abre a Tungsten escondida no login.
     pub inicia_com_windows: bool,
     /// As opções de download da ficha aberta (jogo do catálogo), como no Hydra.
@@ -1433,6 +1435,7 @@ impl Default for UiState {
             seguranca_armada: None,
             conquistas_lendo: false,
             conquistas_aviso: String::new(),
+            conquistas_estado: None,
             inicia_com_windows: false,
             detail_options: Vec::new(),
             detail_option: 0,
