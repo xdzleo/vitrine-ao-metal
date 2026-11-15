@@ -75,15 +75,23 @@ pub fn e_dodi(setup: &Path) -> bool {
 
 /// `data1.doi`, `data2.doi`... em ordem natural. Os outros `.doi` (a trilha
 /// sonora, por exemplo) são componentes opcionais e ficam de fora.
+///
+/// OS REPACKS MAIS ANTIGOS DA DODI USAM `data1.dd`: mesmo FreeArc, outra
+/// extensão (medido no Attack on Titan 2: caiu no setup silencioso e ficou
+/// parado na tela dela, sem porcentagem). Como `.dd` é um nome qualquer, só vale
+/// com a assinatura do FreeArc no começo.
 fn arquivos_dodi(setup: &Path) -> Vec<PathBuf> {
     let Some(pasta) = setup.parent() else { return Vec::new() };
     let Ok(entradas) = std::fs::read_dir(pasta) else { return Vec::new() };
+    let numerado = |n: &str, cauda: &str| {
+        n.strip_prefix("data").and_then(|r| r.strip_suffix(cauda)).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
     let mut lista: Vec<PathBuf> = entradas
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            n.len() > 8 && n.starts_with("data") && n.ends_with(".doi") && n[4..n.len() - 4].bytes().all(|b| b.is_ascii_digit())
+            numerado(&n, ".doi") || (numerado(&n, ".dd") && e_freearc(p))
         })
         .collect();
     lista.sort_by_cached_key(|p| chave_natural(&p.file_name().unwrap_or_default().to_string_lossy()));
@@ -1473,6 +1481,26 @@ mod tests {
         assert_eq!(nomes, ["data1.doi", "data2.doi", "OST.doi"]);
         assert!(dodi, "data*.doi ao lado do Setup.exe e repack da DODI");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dodi_antiga_com_partes_dd() {
+        let dir = std::env::temp_dir().join(format!("vitrine-dodi-dd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = dir.join("Setup.exe");
+        std::fs::write(&setup, b"x").unwrap();
+        // `.dd` sem a assinatura do FreeArc é um arquivo qualquer.
+        std::fs::write(dir.join("data1.dd"), b"imagem de disco").unwrap();
+        assert!(!e_dodi(&setup));
+        for n in ["data2.dd", "data1.dd"] {
+            std::fs::write(dir.join(n), b"ArC\x01\0\0\x06\x07").unwrap();
+        }
+        let dados: Vec<String> = arquivos_dodi(&setup).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let direto = e_direto(&setup);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(dados, ["data1.dd", "data2.dd"]);
+        assert!(direto, "vai pelo caminho direto, o que mostra a porcentagem");
     }
 
     fn uso(n: usize, abertos: &[usize]) -> Vec<Option<bool>> {
