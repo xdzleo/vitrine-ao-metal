@@ -4303,6 +4303,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if SESSION_TEST.with(std::cell::Cell::get){match &event {game_session::Event::History(_)|game_session::Event::Metrics(_)|game_session::Event::Preparing(..)=>{},other=>eprintln!("sessão: {other:?}")}}
             dirty = true;
             let recovered=matches!(&event,game_session::Event::Recovered(_));
+            let adotado=matches!(&event,game_session::Event::Adopted(_));
             let timed_out=matches!(&event,game_session::Event::TimedOut(_));
             match event {
                 game_session::Event::ResumeTarget(target,ticket)=>{
@@ -4336,7 +4337,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     if let Some(i)=detail_game{ui.detail=visible.iter().position(|&v|v==i).unwrap_or(0);}
                     console_layout::refresh_home(&mut ui,&lib,&order);
                 }
-                game_session::Event::Started(mut game)|game_session::Event::Recovered(mut game) => {
+                game_session::Event::Started(mut game)|game_session::Event::Recovered(mut game)|game_session::Event::Adopted(mut game) => {
+                    /* ADOTADO: o nome é o da Biblioteca quando o executável é de um jogo dela. */
+                    if adotado { if let Some(i)=(0..lib.len()).find(|&i|lib.target(i).eq_ignore_ascii_case(&game.target)){game.name=lib.title(i).to_string();} }
                     launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
                     if game.xbox_account.is_empty(){game.xbox_account=ui.xbox_xuid.clone();}
                     /* O JOGO TEM RESHADE? A pasta é varrida numa thread (achar o executável
@@ -4391,7 +4394,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     resume_auto=true;resume_tentativas=0;resume_de_novo=None;
                     /* A VITRINE REINICIOU COM O JOGO ABERTO (trocou de tela, atualizou,
                      * caiu): a janela nova dela nasce na frente; o jogo volta para cima. */
-                    if recovered {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);sessions.send(game_session::Command::Resume);}
+                    /* ADOTADO NÃO MEXE NA TELA: a pessoa pode estar no menu por cima do jogo;
+                     * só passa a existir o "Retomar". */
+                    if adotado {}
+                    else if recovered {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);sessions.send(game_session::Command::Resume);}
                     else {park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                 }
                 game_session::Event::Ended => {

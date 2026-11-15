@@ -208,7 +208,12 @@ impl Sessao {
         let so_menu = !permitido();
         if !(permitido() || menu_quer()) { return None; }
         if !self.attempted.insert(key) { return None; }
-        if protegido(origem) || protegido(&target.exe) || paths.iter().any(|p| protegido(&p.to_string_lossy())) {
+        /* CRACK DE HYPERVISOR É PROTEGIDO: a proteção do jogo (Denuvo) continua lá,
+         * só que virtualizada, e acusa a DLL como "Fatal error" com o jogo rodando
+         * (visto no Phantom Blade Zero). */
+        let crack = crate::crack_hv::script_do_jogo(Path::new(origem)).is_some()
+            || crate::crack_hv::script_do_jogo(exe).is_some();
+        if crack || protegido(origem) || protegido(&target.exe) || paths.iter().any(|p| protegido(&p.to_string_lossy())) {
             eprintln!("componente do jogo: bloqueado pela proteção");
             if so_menu { return None; }
             return Some("Modo sem foco bloqueado: esta sessão tem sinais de proteção contra modificações.".into());

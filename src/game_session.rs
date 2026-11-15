@@ -15,7 +15,8 @@ pub enum Command { Launch(Game), Resume, ProcessExited, Shutdown, Close, Capture
     /// a sessão não enxerga, por morar fora da pasta do jogo): o prazo recomeça.
     Hold }
 #[derive(Debug)]
-pub enum Event { ResumeTarget(crate::bridge_model::Target,u64), Launcher(crate::bridge_model::Target), TimedOut(String), Preparing(String,u8), Notice(String), Capture(crate::bridge_model::Target,crate::game_capture::Kind), Metrics(Metrics), Started(Game), Recovered(Game), History(std::collections::BTreeMap<String,crate::session_store::Played>), Ended, Error(String) }
+pub enum Event { /// Um jogo rodando que a Tungsten não abriu (ou perdeu de vista) virou a sessão.
+    Adopted(Game), ResumeTarget(crate::bridge_model::Target,u64), Launcher(crate::bridge_model::Target), TimedOut(String), Preparing(String,u8), Notice(String), Capture(crate::bridge_model::Target,crate::game_capture::Kind), Metrics(Metrics), Started(Game), Recovered(Game), History(std::collections::BTreeMap<String,crate::session_store::Played>), Ended, Error(String) }
 static FOCUS_EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 /// O que a tela diz quando o jogo morre logo ao abrir.
 fn fechou_ao_abrir(nome: &str, code: u32) -> String {
@@ -63,6 +64,7 @@ impl Service {
             let mut guarda=crate::tela_cheia::Guarda::default();
             let mut marcados=std::collections::HashSet::<PathBuf>::new();
             let mut sem_foco = crate::jogo_sem_foco::Sessao::default();
+            let raizes = raizes_de_jogos();
             loop {
                 let command = if active.is_some() {
                     let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.waiting.elapsed()).min(Duration::from_millis(500)));
@@ -70,7 +72,24 @@ impl Service {
                         Ok(c) => Some(c), Err(mpsc::RecvTimeoutError::Timeout) => None,
                         Err(_) => break,
                     }
-                } else { match commands.recv() { Ok(c) => Some(c), Err(_) => break } };
+                } else {
+                    match commands.recv_timeout(Duration::from_secs(2)) {
+                        Ok(c) => Some(c),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(s) = adotar(&raizes) {
+                                if let Some(store) = store.as_mut() {
+                                    if let Err(e) = store.begin(s.saved(now())) { let _ = events.send(Event::Notice(e.to_string())); }
+                                    let _ = events.send(Event::History(store.history()));
+                                }
+                                checkpoint = Instant::now();
+                                let _ = events.send(Event::Adopted(s.game.clone()));
+                                active = Some(s);
+                            }
+                            None
+                        }
+                        Err(_) => break,
+                    }
+                };
                 match command {
                     Some((_,Command::Shutdown))=>break,
                     Some((_,Command::ProcessExited))=>{
@@ -456,6 +475,151 @@ impl Session {
         Ok(())
     }
 }
+/* JOGO RODANDO QUE A TUNGSTEN NÃO ABRIU (ou que ela perdeu de vista): sem sessão,
+ * a cada 2 s ela procura uma janela de jogo — um processo com Direct3D, Vulkan ou
+ * OpenGL carregado, com a janela cobrindo o monitor ou morando numa pasta de jogos —
+ * e o adota. Daí em diante é uma sessão como as outras: "Retomar" e o tempo jogado. */
+
+/// Programas que desenham com a placa e ocupam a tela, mas não são jogo.
+const NAO_E_JOGO: &[&str] = &[
+    "chrome.exe", "msedge.exe", "msedgewebview2.exe", "firefox.exe", "opera.exe", "opera_gx.exe", "brave.exe", "vivaldi.exe",
+    "discord.exe", "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "eadesktop.exe", "galaxyclient.exe",
+    "obs64.exe", "obs32.exe", "vlc.exe", "mpv.exe", "mpc-hc64.exe", "mpc-be64.exe", "potplayermini64.exe", "spotify.exe",
+    "explorer.exe", "applicationframehost.exe", "textinputhost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe", "lockapp.exe", "dwm.exe", "code.exe", "ms-teams.exe", "whatsapp.exe", "windowsterminal.exe",
+    "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "taskmgr.exe", "parsecd.exe", "moonlight.exe",
+];
+const APIS_3D: &[&str] = &["d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "d3d12.dll", "vulkan-1.dll", "opengl32.dll"];
+
+/// As pastas onde moram jogos (lidas uma vez por sessão do serviço).
+fn raizes_de_jogos() -> Vec<PathBuf> {
+    let mut r = vec![PathBuf::from("C:\\Vitrine")];
+    if let Some(l) = std::env::var_os("LOCALAPPDATA") { r.push(PathBuf::from(l).join("Vitrine").join("Jogos")); }
+    if let Some(root) = crate::installed::steam_root() {
+        r.extend(crate::installed::steam_libraries(&root).into_iter().map(|l| l.join("common")));
+    }
+    for letra in ['C', 'D', 'E', 'F'] { r.push(PathBuf::from(format!("{letra}:\\XboxGames"))); }
+    r
+}
+
+/// O executável carregou uma API 3D.
+fn usa_3d(pid: u32) -> bool {
+    unsafe {
+        let Ok(foto) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else { return false };
+        let mut m = MODULEENTRY32W { dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32, ..Default::default() };
+        let mut achou = false;
+        let mut ok = Module32FirstW(foto, &mut m).is_ok();
+        while ok && !achou {
+            let fim = m.szModule.iter().position(|&c| c == 0).unwrap_or(m.szModule.len());
+            let nome = String::from_utf16_lossy(&m.szModule[..fim]).to_ascii_lowercase();
+            achou = APIS_3D.contains(&nome.as_str());
+            ok = Module32NextW(foto, &mut m).is_ok();
+        }
+        let _ = CloseHandle(foto);
+        achou
+    }
+}
+
+/// A janela cobre o monitor dela inteiro (tela cheia ou janela sem borda).
+fn cobre_o_monitor(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() { return false; }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() { return false; }
+        let m = info.rcMonitor;
+        r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2
+    }
+}
+
+/// O que se sabe de uma janela candidata, para decidir sem Win32 (testável).
+struct Candidata { exe: PathBuf, tela_cheia: bool, numa_pasta_de_jogos: bool, tres_d: bool }
+fn e_jogo(c: &Candidata, eu: &Path) -> bool {
+    let nome = c.exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let minusculo = c.exe.to_string_lossy().to_ascii_lowercase();
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_ascii_lowercase();
+    if NAO_E_JOGO.contains(&nome.as_str()) || nome.starts_with("vitrine") || minusculo.starts_with(&windows) {
+        return false;
+    }
+    if eu.parent().is_some_and(|d| minusculo.starts_with(&d.to_string_lossy().to_ascii_lowercase())) { return false; }
+    c.tres_d && (c.tela_cheia || c.numa_pasta_de_jogos)
+}
+
+fn adotar(raizes: &[PathBuf]) -> Option<Session> {
+    struct Visita { janelas: Vec<(HWND, u32)> }
+    unsafe extern "system" fn visitar(hwnd: HWND, data: LPARAM) -> BOOL {
+        let v = &mut *(data.0 as *mut Visita);
+        if IsWindowVisible(hwnd).as_bool() && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+            && !IsIconic(hwnd).as_bool() {
+            let mut pid = 0; GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != GetCurrentProcessId() { v.janelas.push((hwnd, pid)); }
+        }
+        BOOL(1)
+    }
+    let mut v = Visita { janelas: Vec::new() };
+    unsafe { let _ = EnumWindows(Some(visitar), LPARAM(&mut v as *mut _ as isize)); }
+    let eu = std::env::current_exe().unwrap_or_default();
+    let mut vistos = std::collections::HashSet::new();
+    for (hwnd, pid) in v.janelas {
+        if !vistos.insert(pid) { continue; }
+        let Some(p) = Process::open(pid) else { continue };
+        let Some(exe) = p.path().map(Path::to_path_buf) else { continue };
+        if !unsafe { game_window(&p, hwnd) } { continue; }
+        let tela_cheia = cobre_o_monitor(hwnd);
+        let numa_pasta_de_jogos = raizes.iter().any(|r| owned_path(r, &exe));
+        // Só lê os módulos de quem já passou do resto (é a parte cara).
+        let mut c = Candidata { exe: exe.clone(), tela_cheia, numa_pasta_de_jogos, tres_d: true };
+        if !e_jogo(&c, &eu) { continue; }
+        c.tres_d = usa_3d(pid);
+        if !e_jogo(&c, &eu) { continue; }
+        // Jogo da Steam: pela pasta de instalação, para o tempo e as conquistas irem ao jogo certo.
+        let steam = crate::installed::steam_games().into_iter().find(|g| owned_path(&g.install_dir, &exe));
+        let mut titulo = [0u16; 256];
+        let n = unsafe { GetWindowTextW(hwnd, &mut titulo) }.max(0) as usize;
+        let titulo = String::from_utf16_lossy(&titulo[..n]).trim().to_string();
+        let nome = if !titulo.is_empty() { titulo } else { exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() };
+        let root = steam.as_ref().map(|g| g.install_dir.clone());
+        let game = match steam {
+            Some(g) => Game { target: format!("steam://rungameid/{}", g.app_id), name: g.name.clone(), steam_id: g.app_id, ..Default::default() },
+            None => Game { target: exe.to_string_lossy().into_owned(), name: nome, ..Default::default() },
+        };
+        let mut p = p; p.was_game = true;
+        eprintln!("sessão: jogo adotado {} ({})", game.name, exe.display());
+        return Some(Session { game, root, processes: vec![p], last_alive: Instant::now(), opened: Instant::now(),
+            waiting: Instant::now(), started: true, counted: Instant::now() });
+    }
+    None
+}
+
+#[cfg(test)]
+mod adocao {
+    use super::*;
+    fn c(exe: &str, tela_cheia: bool, pasta: bool, tres_d: bool) -> Candidata {
+        Candidata { exe: PathBuf::from(exe), tela_cheia, numa_pasta_de_jogos: pasta, tres_d }
+    }
+    /// Com um jogo de verdade aberto: mostra o que seria adotado.
+    #[test]
+    #[ignore]
+    fn adota_o_que_esta_rodando() {
+        let s = adotar(&raizes_de_jogos()).expect("nenhum jogo adotado");
+        println!("ADOTADO: nome='{}' alvo='{}' steam={}", s.game.name, s.game.target, s.game.steam_id);
+    }
+
+    #[test]
+    fn so_jogo_3d_em_tela_cheia_ou_na_pasta_de_jogos() {
+        let eu = Path::new(r"C:\Program Files\Vitrine\vitrine.exe");
+        assert!(e_jogo(&c(r"C:\Vitrine\Phantom Blade Zero [06d508e5]\x\platform\steam\PBZ.exe", false, true, true), eu));
+        assert!(e_jogo(&c(r"D:\Jogos\Qualquer\game.exe", true, false, true), eu), "tela cheia 3D fora das pastas conhecidas");
+        assert!(!e_jogo(&c(r"D:\Jogos\Qualquer\game.exe", false, false, true), eu), "janela comum fora das pastas");
+        assert!(!e_jogo(&c(r"C:\Vitrine\Jogo\launcher.exe", true, true, false), eu), "sem API 3D");
+        assert!(!e_jogo(&c(r"C:\Program Files\Google\Chrome\Application\chrome.exe", true, false, true), eu), "navegador em tela cheia");
+        assert!(!e_jogo(&c(r"C:\Program Files\Vitrine\vitrine_toast.exe", true, false, true), eu), "a própria Tungsten");
+        assert!(!e_jogo(&c(r"C:\Windows\System32\dwm.exe", true, false, true), eu));
+    }
+}
+
 fn owned_path(root: &Path, exe: &Path) -> bool {
     // Component-aware comparison excludes C:\Games\Foo2 from C:\Games\Foo.
     let root = PathBuf::from(root.to_string_lossy().to_lowercase());
