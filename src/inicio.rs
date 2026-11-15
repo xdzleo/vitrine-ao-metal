@@ -48,6 +48,18 @@ pub fn ligar(sim: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// Mexe no Run de verdade (e devolve como estava): só rodando de propósito.
+    #[test]
+    #[ignore]
+    fn liga_e_desliga_no_registro() {
+        let antes = super::ligado();
+        super::ligar(true).unwrap();
+        assert!(super::ligado(), "gravou mas não leu: {}", super::comando());
+        super::ligar(false).unwrap();
+        assert!(!super::ligado());
+        if antes { super::ligar(true).unwrap(); }
+    }
+
     #[test]
     fn o_comando_abre_o_supervisor_escondido() {
         let c = super::comando();

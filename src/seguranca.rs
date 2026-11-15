@@ -30,6 +30,10 @@ pub struct Estado {
     pub ocupado: bool,
     /// O resultado da última mudança.
     pub mensagem: String,
+    /// O jogo com crack de hypervisor achado (vazio: nenhum).
+    pub crack: String,
+    /// O `VBS.cmd` do jogo já preparou o Windows.
+    pub crack_preparado: bool,
 }
 
 impl Estado {
@@ -46,6 +50,8 @@ pub enum Mudanca {
     /// Reinicia na tela da placa-mãe.
     Firmware,
     Reiniciar,
+    /// Roda o `VBS.cmd` do jogo: `true` desfaz (Revert Changes).
+    Crack(bool),
 }
 
 pub struct Seguranca {
@@ -148,6 +154,8 @@ pub fn ler() -> Estado {
         reiniciar: reiniciar_pendente(),
         ocupado: false,
         mensagem: String::new(),
+        crack: crate::crack_hv::script_conhecido().map(|s| crate::crack_hv::nome_do_jogo(&s)).unwrap_or_default(),
+        crack_preparado: crate::crack_hv::preparado(),
     }
 }
 
@@ -201,6 +209,8 @@ pub fn script(m: Mudanca, backup: &str) -> String {
         }
         Mudanca::Firmware => s.push_str("& shutdown.exe /r /fw /t 3\nif ($LASTEXITCODE -ne 0) { throw 'Esta placa-mãe não aceita reiniciar direto na configuração (UEFI).' }\n"),
         Mudanca::Reiniciar => s.push_str("& shutdown.exe /r /t 3\n"),
+        // O crack não passa por aqui: roda o script do próprio jogo (`crack_hv::rodar`).
+        Mudanca::Crack(_) => {}
     }
     s
 }
@@ -305,8 +315,14 @@ impl Seguranca {
         }
         let estado = self.estado.clone();
         std::thread::spawn(move || {
-            let r = como_administrador(m);
-            if r.is_ok() && matches!(m, Mudanca::Vbs(_) | Mudanca::Assinatura(_)) {
+            let r = match m {
+                Mudanca::Crack(desfazer) => match crate::crack_hv::script_conhecido() {
+                    Some(script) => crate::crack_hv::rodar(&script, desfazer),
+                    None => Err("nenhum jogo com crack de hypervisor foi encontrado".into()),
+                },
+                _ => como_administrador(m),
+            };
+            if r.is_ok() && matches!(m, Mudanca::Vbs(_) | Mudanca::Assinatura(_) | Mudanca::Crack(_)) {
                 let _ = std::fs::write(marca(), boot().to_string());
             }
             let mut novo = ler();
@@ -314,6 +330,8 @@ impl Seguranca {
                 (Err(e), _) => format!("Não mudou: {e}"),
                 (Ok(()), Mudanca::Firmware) => "Reiniciando na configuração da placa-mãe…".into(),
                 (Ok(()), Mudanca::Reiniciar) => "Reiniciando…".into(),
+                (Ok(()), Mudanca::Crack(false)) => "Windows preparado pelo script do jogo. Reinicie o PC e abra o jogo.".into(),
+                (Ok(()), Mudanca::Crack(true)) => "Desfeito o que o script do jogo mudou. Reinicie o PC para valer.".into(),
                 (Ok(()), _) => "Feito. Reinicie o PC para valer.".into(),
             };
             if let Ok(mut e) = estado.lock() {

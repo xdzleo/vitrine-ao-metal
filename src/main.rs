@@ -127,6 +127,7 @@ mod midia;
 mod settings_screen;
 mod seguranca;
 mod inicio;
+mod crack_hv;
 mod system_icons;
 mod sound;
 mod sources;
@@ -4410,6 +4411,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.console.busy=false;ui.console.message=error.clone();ui.status = error;
                     // Com o jogo na frente, o erro espera a pessoa abrir a dashboard: ele não a traz por cima do jogo.
                     if active_game.is_none()||DASHBOARD_REQUESTED.with(std::cell::Cell::get){focus_dashboard(hwnd);}
+                    /* CRACK DE HYPERVISOR SEM PREPARO: direto para a linha que resolve. */
+                    if ui.status.starts_with(crack_hv::PREFIXO) {
+                        ui.screen=layout::Screen::Settings;
+                        ui.settings_section=layout::SettingsSection::ALL.iter().position(|s|*s==layout::SettingsSection::Seguranca).unwrap_or(0);
+                        ui.settings_focus=settings_screen::Focus::Actions;ui.settings_action=3;ui.seguranca_armada=None;
+                        protecoes.atualizar();
+                        ui.seguranca.mensagem=ui.status.clone();
+                    }
                 }
             }
         }
@@ -6634,6 +6643,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     (layout::SettingsSection::Seguranca, linha) => {
                         let s = ui.seguranca.clone();
                         if s.ocupado || !s.lido {
+                        } else if linha == 3 && s.crack.is_empty() {
+                            ui.seguranca.mensagem = "Nenhum jogo com crack de hypervisor encontrado.".into();
                         } else if linha == 1 && s.assinatura == Some(true) && s.secure_boot == Some(true) {
                             ui.seguranca.mensagem = "Desligue o Secure Boot antes: com ele ligado o Windows não aceita o modo de teste.".into();
                             ui.seguranca_armada = None;
@@ -6645,6 +6656,7 @@ unsafe fn run() -> windows::core::Result<()> {
                                 0 => seguranca::Mudanca::Vbs(s.vbs == Some(false)),
                                 1 => seguranca::Mudanca::Assinatura(s.assinatura == Some(false)),
                                 2 => seguranca::Mudanca::Firmware,
+                                3 => seguranca::Mudanca::Crack(s.crack_preparado),
                                 _ => seguranca::Mudanca::Reiniciar,
                             });
                         }

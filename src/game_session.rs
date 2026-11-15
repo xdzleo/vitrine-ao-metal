@@ -97,6 +97,8 @@ impl Service {
                     Some((ticket,Command::Resume)) => { if current_focus(ticket) {if let Some(s) = &active { s.resume(ticket,&events); }} }
                     Some((_,Command::Launch(game))) => {
                         if store.is_none(){let _=events.send(Event::Error("Não foi possível adquirir o histórico de sessões. Outro Tungsten pode estar aberto; consulte o diagnóstico.".into()));continue;}
+                        // Crack de hypervisor sem o Windows preparado: o carregador só mostraria um erro em inglês.
+                        if let Some(aviso)=crate::crack_hv::bloqueio(&game.target){let _=events.send(Event::Error(aviso));continue;}
                         if active.as_ref().is_some_and(|s| s.game.target == game.target && s.alive()) {
                             active.as_ref().unwrap().resume(next_focus(),&events);
                             if active.as_ref().unwrap().started {let _ = events.send(Event::Started(game));}

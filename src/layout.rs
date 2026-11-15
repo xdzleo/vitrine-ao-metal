@@ -3550,8 +3550,8 @@ impl SettingsSection {
             SettingsSection::Emulators => 1,
             // Mais um por monitor ligado: ver `settings_screen::action_count`.
             SettingsSection::Tela => 1,
-            // VBS, assinatura, Secure Boot e reiniciar.
-            SettingsSection::Seguranca => 4,
+            // VBS, assinatura, Secure Boot, preparar o crack e reiniciar.
+            SettingsSection::Seguranca => 5,
         }
     }
 }

@@ -462,6 +462,22 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
                     icon::KEY,
                     End::Toggle(s.secure_boot.unwrap_or(false)),
                 ),
+                3 => (
+                    "Preparar para cracks de hypervisor",
+                    if s.crack.is_empty() {
+                        "Nenhum jogo com crack de hypervisor (VBS.cmd e o carregador Artifact) nas pastas de jogos"
+                    } else if armada && s.crack_preparado {
+                        "Aperte A de novo para desfazer tudo o que o script do jogo mudou · vale ao reiniciar"
+                    } else if armada {
+                        "Aperte A de novo: o Windows pede permissão, o VBS.cmd do jogo roda sozinho e depois é reiniciar"
+                    } else if s.crack_preparado {
+                        "Preparado pelo VBS.cmd do jogo. A desfaz tudo o que ele mudou (Revert Changes)"
+                    } else {
+                        "Roda o VBS.cmd do jogo sem perguntas: desliga VBS, hypervisor, KVA Shadow e o que mais ele pede"
+                    },
+                    icon::GAME,
+                    End::Toggle(s.crack_preparado),
+                ),
                 _ => (
                     "Reiniciar o PC",
                     if armada {
