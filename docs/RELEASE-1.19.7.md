@@ -29,6 +29,11 @@ Com a opção "Jogo da TV sem foco" ligada em Ajustes e duas telas:
 - Repack que o Real-Debrid entrega num RAR só (torrent de muitos arquivos) volta a descompactar e
   instalar sozinho. O arquivo chegava com o código do link no nome, sem `.rar`, e o download
   terminava como "arquivos". Os que já terminaram assim se consertam na próxima abertura.
+- Repack antigo da DODI (partes `data1.dd` em vez de `.doi`) instala sozinho e mostra a
+  porcentagem. Ele caía no setup silencioso e ficava parado na tela da DODI. Medido no Attack on
+  Titan 2: 21,5 GB em pouco mais de 5 minutos. Três defeitos saíram junto: o desempacotador
+  fechava com uma das DLLs do repack, o índice do arquivo não abria, e sem o Visual C++ 2013 no
+  Windows a instalação parava em "failed CRC check".
 
 **Xbox**
 
@@ -49,3 +54,5 @@ Com a opção "Jogo da TV sem foco" ligada em Ajustes e duas telas:
 - A barra de tarefas escondida volta sozinha na próxima abertura do Tungsten se ele for fechado à
   força com um jogo aberto.
 - O teste do instalador não foi rodado nesta versão.
+- O repack antigo da DODI foi instalado de verdade sem apagar as partes. O modo que as apaga
+  enquanto instala não foi exercitado com partes `.dd`.
