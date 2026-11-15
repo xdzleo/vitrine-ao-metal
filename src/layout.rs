@@ -1235,6 +1235,10 @@ pub struct UiState {
     pub seguranca: crate::seguranca::Estado,
     /// A linha de Segurança com a mudança armada (primeiro A), se houver.
     pub seguranca_armada: Option<usize>,
+    /// A página de conquistas do menu rápido está esperando a lista.
+    pub conquistas_lendo: bool,
+    /// Por que a lista do menu rápido veio vazia (sem conta, sem appid…).
+    pub conquistas_aviso: String,
     /// O Run da conta abre a Tungsten escondida no login.
     pub inicia_com_windows: bool,
     /// As opções de download da ficha aberta (jogo do catálogo), como no Hydra.
@@ -1427,6 +1431,8 @@ impl Default for UiState {
             source_remove_armed: String::new(),
             seguranca: Default::default(),
             seguranca_armada: None,
+            conquistas_lendo: false,
+            conquistas_aviso: String::new(),
             inicia_com_windows: false,
             detail_options: Vec::new(),
             detail_option: 0,
@@ -3215,7 +3221,7 @@ fn download_sheet(
 /// As conquistas na faixa de baixo, em três colunas. No catálogo são os
 /// destaques da loja: acesos, porque ainda não há o que obter.
 #[allow(clippy::too_many_arguments)]
-fn detail_achievements(
+pub(crate) fn detail_achievements(
     list: &mut QuadList,
     theme: &Theme,
     atlas: &Atlas,

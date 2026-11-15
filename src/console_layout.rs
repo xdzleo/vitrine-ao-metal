@@ -503,6 +503,7 @@ fn page_tint(page: Page) -> Color {
         Page::Performance => 1,
         Page::Fans => 2,
         Page::Power | Page::Confirm(_) => 8,
+        Page::Achievements => 6,
     })
 }
 
@@ -653,6 +654,7 @@ pub fn draw(
                 QuickItem::EasyFps => "EasyFPS",
                 QuickItem::Fans => "Ventoinhas · bomba e fans",
                 QuickItem::Social => "Social · amigos, Discord e WhatsApp",
+                QuickItem::Achievements => "Conquistas do jogo",
                 QuickItem::Settings => "Configurações",
                 QuickItem::CloseGame => "Fechar jogo",
                 QuickItem::Power => "Energia",
@@ -680,6 +682,7 @@ pub fn draw(
                         QuickItem::Volume | QuickItem::Mute => ui.audio.available,
                         // Só com o jogo aberto e o ReShade na pasta dele.
                         QuickItem::Overlay => !ui.running_name.is_empty() && ui.overlay_jogo,
+                        QuickItem::Achievements => !ui.running_name.is_empty(),
                         _ => true,
                     };
                     let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
@@ -697,6 +700,7 @@ pub fn draw(
                         QuickItem::EasyFps => icon::SPEED,
                         QuickItem::Fans => icon::COOL,
                         QuickItem::Social => icon::ACCOUNT,
+                        QuickItem::Achievements => icon::STAR,
                     };
                     let ink = if enabled { mix_color(glass::SOFT, glass::TEXT, e) } else { glass::FAINT };
                     symbol(list, icons, glyph, bx + bh * 0.40 + s(4.) * e, y + (bh - s(30.)) * 0.5, s(30.), ink);
@@ -753,6 +757,32 @@ pub fn draw(
                     }
                 }
             });
+        }
+        /* AS CONQUISTAS DO JOGO ABERTO, por cima dele: o mesmo painel da ficha (o anel do
+         * progresso e os cartões), sem sair do jogo. B volta ao menu rápido. */
+        Page::Achievements => {
+            let at = list.mark();
+            list.tracked_text(small, x, s(150.), "CONQUISTAS", bright, s(2.));
+            text(list, title, x, s(190.), &ui.running_name, s(1720.), glass::TEXT);
+            let p = enter(0);
+            list.shift_fade(at, 0., lift(p), p);
+            let (py, ph) = (s(330.), s(640.));
+            if ui.achievements.is_empty() {
+                let at = list.mark();
+                glass::panel(list, x, py, s(1760.), s(150.), s(36.), scale);
+                let (msg, hint) = if ui.conquistas_lendo {
+                    ("Lendo as conquistas…", "A lista aparece aqui em instantes.")
+                } else {
+                    ("Nenhuma conquista para mostrar", if ui.conquistas_aviso.is_empty() { "Este jogo não tem conquistas conhecidas." } else { ui.conquistas_aviso.as_str() })
+                };
+                text(list, body, x + s(40.), py + s(40.), msg, s(1680.), glass::TEXT);
+                text(list, small, x + s(40.), py + s(92.), hint, s(1680.), glass::SOFT);
+                let p = enter(1);
+                list.shift_fade(at, 0., lift(p), p);
+            } else {
+                crate::layout::detail_achievements(list, t, atlas, fonts, ui, true, x, py, s(1760.), ph, bright, scale);
+            }
+            text(list, small, x, s(1000.), "Direcional rola a lista · B volta ao menu rápido", s(1700.), glass::FAINT);
         }
         Page::Performance=>{
             let at = list.mark();

@@ -9,6 +9,8 @@ pub enum Page {
     /// As ventoinhas: a bomba e os fans (linha 0 e 1).
     Fans,
     Confirm(PowerAction),
+    /// As conquistas do jogo aberto, por cima dele.
+    Achievements,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerAction {
@@ -58,6 +60,8 @@ pub enum Action {
     FanAdjust { row: u8, delta: i8 },
     /// Ventoinhas: o A de uma linha, entre o automático da BIOS e um % fixo.
     FanToggle(u8),
+    /// Abriu a página de conquistas: carregar as do jogo aberto.
+    Achievements,
 }
 /// As opções do menu rápido, na ordem da tela. EasyFPS e Social sobem para
 /// logo depois do som: com sete linhas à vista, no fim da lista eles ficavam
@@ -73,13 +77,15 @@ pub enum QuickItem {
     EasyFps,
     Fans,
     Social,
+    /// As conquistas do jogo aberto.
+    Achievements,
     Settings,
     CloseGame,
     Power,
     Screenshot,
     Record,
 }
-pub const QUICK_ITEMS: [QuickItem; 13] = [
+pub const QUICK_ITEMS: [QuickItem; 14] = [
     QuickItem::Resume,
     QuickItem::Home,
     QuickItem::Volume,
@@ -88,6 +94,7 @@ pub const QUICK_ITEMS: [QuickItem; 13] = [
     QuickItem::Fans,
     QuickItem::Social,
     // Depois dos sete de sempre (o som abre no volume, o EasyFPS e o Social ficam à vista).
+    QuickItem::Achievements,
     QuickItem::Overlay,
     QuickItem::Settings,
     QuickItem::CloseGame,
@@ -152,6 +159,10 @@ impl State {
                 Page::Fans => {
                     self.open(Page::Quick);
                     self.selected = quick_index(QuickItem::Fans);
+                }
+                Page::Achievements => {
+                    self.open(Page::Quick);
+                    self.selected = quick_index(QuickItem::Achievements);
                 }
                 Page::Confirm(action) => self.open(if action == PowerAction::CloseGame {
                     Page::Quick
@@ -242,6 +253,10 @@ impl State {
                         }
                         QuickItem::Power => self.open(Page::Power),
                         QuickItem::Overlay if playing => return Overlay,
+                        QuickItem::Achievements if playing => {
+                            self.open(Page::Achievements);
+                            return Achievements;
+                        }
                         QuickItem::Screenshot if playing => return Screenshot,
                         QuickItem::Record if playing => return Record,
                         QuickItem::EasyFps => self.open(Page::Performance),
@@ -254,6 +269,8 @@ impl State {
             Page::Performance => {
                 if input.accept { return EasyFps; }
             },
+            // A rolagem da lista mora no laço principal (depende de quantas cabem na tela).
+            Page::Achievements => {}
             Page::Fans => {
                 self.selected = (self.selected.saturating_add(input.down as usize)).min(1).saturating_sub(input.up as usize);
                 let row = self.selected as u8;

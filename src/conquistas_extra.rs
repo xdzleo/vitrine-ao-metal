@@ -478,6 +478,53 @@ pub fn prepare_goldberg(exe: &Path) -> Option<PathBuf> {
     Some(target)
 }
 
+/// Uma conquista de um repack, para a lista do menu rápido.
+#[derive(Clone, Debug, Default)]
+pub struct Linha {
+    pub titulo: String,
+    pub descricao: String,
+    pub icone: String,
+    pub secreta: bool,
+    pub obtida: bool,
+}
+
+/// O appid de um repack: o `steam_appid.txt` do emulador ao lado da DLL da Steam.
+pub fn appid_do_repack(exe: &Path) -> Option<u32> {
+    let dll = steam_api_dir(exe)?;
+    let dir = dll.parent()?;
+    read_appid(&dir.join("steam_settings").join("steam_appid.txt")).or_else(|| read_appid(&dir.join("steam_appid.txt")))
+}
+
+/// A lista inteira de conquistas de um repack (a da Steam) com as já obtidas
+/// marcadas (as que algum emulador gravou para esse appid). Obtidas primeiro, as
+/// secretas por último. Lê a rede só na primeira vez da semana (`steam_schema`).
+pub fn lista_do_repack(exe: &Path) -> Option<(u32, Vec<Linha>)> {
+    let appid = appid_do_repack(exe)?;
+    let mut obtidas = HashSet::new();
+    for (path, id, format) in achievement_files() {
+        if id == appid {
+            obtidas.extend(unlocked(&path, format));
+        }
+    }
+    let esquema = steam_schema(appid);
+    let mut linhas: Vec<Linha> = esquema
+        .iter()
+        .map(|(api, i)| Linha {
+            titulo: if i.title.is_empty() { pretty(api) } else { i.title.clone() },
+            descricao: i.description.clone(),
+            icone: i.icon.clone(),
+            secreta: i.hidden,
+            obtida: obtidas.contains(api),
+        })
+        .collect();
+    // Obtida que a Steam não lista (esquema sem rede): entra pelo nome interno.
+    for api in obtidas.iter().filter(|a| !esquema.contains_key(*a)) {
+        linhas.push(Linha { titulo: pretty(api), obtida: true, ..Default::default() });
+    }
+    linhas.sort_by(|a, b| b.obtida.cmp(&a.obtida).then(a.secreta.cmp(&b.secreta)).then_with(|| a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase())));
+    Some((appid, linhas))
+}
+
 /* ------------------------------------------------------------------ */
 /* O observador dos repacks                                           */
 /* ------------------------------------------------------------------ */

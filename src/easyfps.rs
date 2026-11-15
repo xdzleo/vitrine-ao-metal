@@ -295,6 +295,8 @@ pub struct Readout {
 
 fn temp(v: f32) -> String { if v.is_finite() { format!("{v:.0}°C") } else { "—".into() } }
 fn pct(v: f32) -> String { if v.is_finite() { format!("{v:.0}%") } else { "—".into() } }
+/// O consumo da placa (NVML), com espaço antes; nada quando o driver não informa.
+fn watts(v: f32) -> String { if v.is_finite() && v > 0.0 { format!(" {v:.0} W") } else { String::new() } }
 
 /// Escolhe o processo do jogo: o da janela em primeiro plano, senão o processo
 /// da sessão que mais apresenta. A própria Vitrine nunca conta.
@@ -312,7 +314,7 @@ pub fn readout(s: &shared::Snapshot, foreground_pid: u32, session_pids: &[u32]) 
     };
     Readout {
         fps, fps_value, detail,
-        gpu: format!("GPU {} {}", temp(s.gpu_temp), pct(s.gpu_usage)),
+        gpu: format!("GPU {} {}{}", temp(s.gpu_temp), pct(s.gpu_usage), watts(s.gpu_power_w)),
         cpu: format!("CPU {} {}", temp(s.cpu_temp), pct(s.cpu_usage)),
     }
 }
@@ -346,7 +348,8 @@ pub struct Hud {
 impl Hud {
     pub unsafe fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, pipeline: &ID3D12PipelineState,
         root: &ID3D12RootSignature, heap: &ID3D12DescriptorHeap, scale: f32) -> windows::core::Result<Self> {
-        let width = (250.0 * scale).round() as u32;
+        // 320 e não 250: a GPU ganhou o consumo em watts e precisa de mais espaço.
+        let width = (HUD_W * scale).round() as u32;
         let height = (64.0 * scale).round() as u32;
         let camada = crate::camada::Camada::new(device, queue, pipeline, root, heap,
             windows::core::w!("Vitrine.EasyFPS"), windows::core::w!("EasyFPS"), width, height, QUADS)?;
@@ -382,21 +385,38 @@ pub fn fps_color(fps: f32) -> crate::theme::Color {
     if !fps.is_finite() { rgb(0xd0d1d7) } else if fps >= 60.0 { rgb(0x5ee38a) } else if fps >= 30.0 { rgb(0xf2c94c) } else { rgb(0xff6b6b) }
 }
 
+/// A largura do mostrador sobre o jogo (a cápsula precisa de respiro nas pontas).
+const HUD_W: f32 = 344.0;
+
+/* O MOSTRADOR EM VIDRO LÍQUIDO, como o da Apple: uma cápsula de vidro escuro, o aro
+ * de luz forte em cima que some embaixo, um segundo reflexo fino por dentro (a borda
+ * dupla do Liquid Glass) e a cor do FPS acesa por trás do número, como luz passando
+ * pelo vidro. Sem desfoque de verdade: a janela fica por cima do jogo e não enxerga a
+ * imagem dele; o corpo é escuro o bastante para ler sobre qualquer cena. */
 pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, r: &Readout, scale: f32) {
     let s = |v: f32| v * scale;
-    list.bordered(0.0, 0.0, s(250.0), s(64.0), alpha(rgb(0x121212), 0.82), alpha(rgb(0xffffff), 0.12), scale, s(10.0));
+    let (w, h) = (s(HUD_W), s(64.0));
+    let raio = h * 0.5;
+    let cor = fps_color(r.fps_value);
+    // O corpo: vidro escuro, aro claro.
+    list.glass(0.0, 0.0, w, h, alpha(rgb(0x0b0c10), 0.58), alpha(rgb(0xffffff), 0.55), s(1.4), raio);
+    // A cor do FPS por trás do número.
+    list.glow(s(46.0), h * 0.5, s(70.0), h * 0.9, alpha(cor, 0.22));
+    // O segundo reflexo, por dentro da borda.
+    list.glass(s(3.0), s(3.0), w - s(6.0), h - s(6.0), alpha(rgb(0xffffff), 0.0), alpha(rgb(0xffffff), 0.22), s(1.0), raio - s(3.0));
     let big = atlas.font(fonts.chip_bold);
     let bold = atlas.font(fonts.notification_bold);
     let body = atlas.font(fonts.notification);
     let big_scale = s(24.0) / big.px as f32;
     let bold_scale = s(11.0) / bold.px as f32;
     let body_scale = s(13.0) / body.px as f32;
-    list.text_scaled(big, s(12.0), s(4.0), &r.fps, fps_color(r.fps_value), big_scale);
+    let esquerda = s(24.0);
+    list.text_scaled(big, esquerda, s(5.0), &r.fps, cor, big_scale);
     let fps_w = big.measure(&r.fps) * big_scale;
-    list.text_scaled(bold, s(16.0) + fps_w, s(14.0), "FPS", alpha(rgb(0xffffff), 0.6), bold_scale);
-    list.text_scaled(body, s(96.0), s(10.0), &r.detail, rgb(0xd0d1d7), body_scale);
-    list.text_scaled(body, s(12.0), s(38.0), &r.gpu, rgb(0xf0f1f7), body_scale);
-    list.text_scaled(body, s(132.0), s(38.0), &r.cpu, rgb(0xf0f1f7), body_scale);
+    list.text_scaled(bold, esquerda + s(4.0) + fps_w, s(15.0), "FPS", alpha(rgb(0xffffff), 0.62), bold_scale);
+    list.text_scaled(body, s(118.0), s(11.0), &r.detail, rgb(0xd6d7de), body_scale);
+    list.text_scaled(body, esquerda, s(38.0), &r.gpu, rgb(0xf4f5fa), body_scale);
+    list.text_scaled(body, s(206.0), s(38.0), &r.cpu, rgb(0xf4f5fa), body_scale);
 }
 
 #[cfg(test)]
@@ -425,8 +445,11 @@ mod tests {
         let r = readout(&snap(), 999, &[100, 200]);
         assert_eq!(r.fps, "144");
         assert_eq!(r.detail, "1% 121 · 6,9 ms");
-        assert_eq!(r.gpu, "GPU 62°C 87%");
+        assert_eq!(r.gpu, "GPU 62°C 87%", "sem consumo informado, sem watts");
         assert_eq!(r.cpu, "CPU 71°C 34%");
+        let mut com_energia = snap();
+        com_energia.gpu_power_w = 412.4;
+        assert_eq!(readout(&com_energia, 999, &[100]).gpu, "GPU 62°C 87% 412 W");
     }
 
     #[test]

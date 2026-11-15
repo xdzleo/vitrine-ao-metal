@@ -653,6 +653,10 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
         m.seen_info = tem_info;
         m.seen_arte = tem_arte;
     }
+    // As conquistas do menu rápido usam o mesmo anel e a mesma cascata da ficha.
+    if screen == Screen::Console && ui.console.page == crate::console_model::Page::Achievements {
+        moving |= m.conquistas_in.step(dt, CONQUISTAS_IN);
+    }
     moving |= m.info_in.step(dt, INFO_IN);
     if matches!(screen, Screen::Detail | Screen::Library) && media_seen != m.seen_media {
         if media_seen.0 && !m.reduced { m.media_in.restart(); }

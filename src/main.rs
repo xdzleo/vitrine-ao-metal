@@ -3025,7 +3025,7 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.easyfps_on = true;
         ui.easyfps_status = "Ligado".into();
         ui.easyfps = easyfps::Readout { fps: "144".into(), fps_value: 144.0, detail: "1% 121 · 6,9 ms".into(),
-            gpu: "GPU 62°C 87%".into(), cpu: "CPU 71°C 34%".into() };
+            gpu: "GPU 62°C 87% 412 W".into(), cpu: "CPU 71°C 34%".into() };
     }
     if shot.is_some()||console_test { if let Some(preference) = preview_controller { ui.controller_icons = preference; } }
     let mut sound = sound_thread.join().map(|s| s.0).unwrap_or(None);
@@ -3856,6 +3856,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * a loja só dá uns dez destaques; a página da comunidade Steam tem todas. Busca numa
      * linha à parte e chega por aqui. */
     let (conquistas_tx, conquistas_rx) = std::sync::mpsc::channel::<(u32, Vec<layout::AchievementRow>)>();
+    // As conquistas de um repack para o menu rápido: (alvo do jogo, appid e lista).
+    let (rapidas_tx, rapidas_rx) = std::sync::mpsc::channel::<(String, Option<(u32, Vec<conquistas_extra::Linha>)>)>();
     let mut nomes_na_loja: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut testes_feitos = 0u32;
     if let Some(index)=std::env::args().collect::<Vec<_>>().windows(2).find(|v|v[0]=="--system-panel").and_then(|v|v[1].parse::<usize>().ok()){
@@ -5618,6 +5620,13 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut token_submit = None;
         let mut folder_submit = None;
         if ui.screen==layout::Screen::Console {
+            /* A LISTA DE CONQUISTAS DO MENU RÁPIDO ROLA DE FILEIRA EM FILEIRA, com a
+             * mesma conta da ficha (três por fileira, quantas couberem). */
+            if ui.console.page==console_model::Page::Achievements && (pending.up>0||pending.down>0) {
+                let fim = ui.achievements.len().div_ceil(3).saturating_sub(ui.achievement_rows_fit.get().max(1));
+                ui.achievement_row = ui.achievement_row.min(fim).saturating_add(pending.down as usize).saturating_sub(pending.up as usize).min(fim);
+                dirty=true;
+            }
             if console_action==console_model::Action::None {
                 console_action=if pending.settings{console_model::Action::Settings}else{ui.console.step(console_model::Input{
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
@@ -5645,6 +5654,28 @@ unsafe fn run() -> windows::core::Result<()> {
                     ventoinhas.set(c);
                     ui.fans_choice=ventoinhas.choice;
                     if !fans_preview { easy.want_fans(ventoinhas.choice.active()); }
+                },
+                /* CONQUISTAS DO JOGO ABERTO: da conta da Steam, do Xbox, ou (repack) a lista
+                 * da Steam com o que o emulador gravou como obtido. */
+                Action::Achievements=>{
+                    ui.achievements.clear();ui.achievement_row=0;ui.conquistas_aviso.clear();
+                    ui.detail_info=None;ui.detail_appid=u32::MAX;ui.motion.conquistas_in.restart();
+                    ui.conquistas_lendo=active_game.is_some();
+                    if let Some(g)=active_game.clone(){
+                        if g.steam_id!=0 {
+                            ui.achievements_app=g.steam_id;steam_service.send(steam_account::Command::List(g.steam_id));
+                        } else if let Some(id)=g.xbox_id {
+                            ui.achievements_app=0;service.send(xbox::Command::Achievements(id));
+                        } else {
+                            ui.achievements_app=0;
+                            let (tx,alvo)=(rapidas_tx.clone(),g.target.clone());
+                            let _=std::thread::Builder::new().name("vitrine-conquistas-rapidas".into()).spawn(move||{
+                                let lista=conquistas_extra::lista_do_repack(std::path::Path::new(&alvo));
+                                let _=tx.send((alvo,lista));wake::notify();
+                            });
+                        }
+                    }
+                    dirty=true;
                 },
                 Action::EasyFps=>{
                     easy.toggle();
@@ -6019,7 +6050,31 @@ unsafe fn run() -> windows::core::Result<()> {
         /* A LISTA DA STEAM CHEGANDO. Ela substitui a da ficha inteira, e só
          * quando é do jogo que está na frente: uma resposta atrasada de outro
          * jogo escreveria por cima do que a pessoa está olhando. */
+        while let Ok((alvo, lista)) = rapidas_rx.try_recv() {
+            if ui.console.page != console_model::Page::Achievements || active_game.as_ref().map(|g| &g.target) != Some(&alvo) { continue; }
+            ui.conquistas_lendo = false;
+            match lista {
+                Some((_, linhas)) if !linhas.is_empty() => {
+                    ui.achievements = linhas.into_iter().map(|l| layout::AchievementRow {
+                        name: l.titulo, description: l.descricao, unlocked: l.obtida, unlocked_on: String::new(),
+                        gamerscore: 0, secret: l.secreta, icon_url: l.icone, icon: -1,
+                    }).collect();
+                    let urls: Vec<String> = ui.achievements.iter().map(|a| a.icon_url.clone()).filter(|u| !u.is_empty()).collect();
+                    if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
+                    icons_dirty = true;
+                    ui.motion.conquistas_in.restart();
+                }
+                Some(_) => ui.conquistas_aviso = "A Steam não lista conquistas para este jogo (ou está sem conexão).".into(),
+                None => ui.conquistas_aviso = "Não achei o emulador da Steam deste jogo, então não sei quais conquistas ele tem.".into(),
+            }
+            dirty = true;
+        }
         if let Some(answer) = steam_service.poll(&mut steam_version) {
+            if answer.app_id == ui.achievements_app && ui.conquistas_lendo {
+                ui.conquistas_lendo = false;
+                if !answer.error.is_empty() { ui.conquistas_aviso = answer.error.clone(); }
+                ui.motion.conquistas_in.restart();
+            }
             if answer.app_id == ui.achievements_app {
                 if !answer.error.is_empty() {
                     ui.status = answer.error.clone();
@@ -7312,7 +7367,14 @@ unsafe fn run() -> windows::core::Result<()> {
                 (ui.screen == layout::Screen::Detail && lib.source[i as usize] == library::Source::Xbox)
                     .then_some(lib.title_id[i as usize])
             });
-            if current_xbox_title == Some(snapshot.achievements_of) {
+            // A página de conquistas do menu rápido, com um jogo do Xbox aberto.
+            let rapido = (ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Achievements)
+                .then(|| active_game.as_ref().and_then(|g| g.xbox_id)).flatten();
+            if rapido == Some(snapshot.achievements_of) && ui.conquistas_lendo {
+                ui.conquistas_lendo = false;
+                ui.motion.conquistas_in.restart();
+            }
+            if current_xbox_title == Some(snapshot.achievements_of) || rapido == Some(snapshot.achievements_of) {
                 ui.achievements = snapshot
                     .achievements
                     .iter()
