@@ -1314,6 +1314,9 @@ fn concluir(mundo: &mut Mundo, id: u64) {
     };
     /* COMPACTADO: o HatchZip descompacta antes de o jogo virar jogo. O
      * marcador sai só no fim, com o que a pasta tiver de verdade. */
+    if nomear_pelo_conteudo(&job.pasta) > 0 {
+        renomear_slots_pelo_disco(mundo, id);
+    }
     if !crate::hatch::conjuntos(&job.pasta).is_empty() {
         iniciar_extracao(mundo, id);
         return;
@@ -1466,7 +1469,7 @@ async fn comecar(
         }
         return false;
     };
-    let slot = job.slots[indice].clone();
+    let mut slot = job.slots[indice].clone();
     let pasta = job.pasta.clone();
     let degrau = job.degrau_atual();
     let total = job.total;
@@ -1519,7 +1522,10 @@ async fn comecar(
             }
             match rd.unrestrict(&link).await {
                 Ok(u) => (
-                    u.download,
+                    {
+                        renomear_pelo_debrid(mundo, id, indice, &mut slot, &pasta, &u.filename);
+                        u.download
+                    },
                     Esperado {
                         bytes: if slot.bytes > 0 { slot.bytes } else { u.filesize },
                         validador: slot.validador.clone(),
@@ -1938,6 +1944,86 @@ fn extensao_de(nome: &str) -> String {
             format!(".{antes}.{ultima}")
         }
         _ => format!(".{ultima}"),
+    }
+}
+
+/* O NOME VERDADEIRO VEM DO `unrestrict`. Torrent de muitos arquivos que o
+ * Real-Debrid empacota num RAR só chega com um link para os N arquivos: sem
+ * correspondência um a um, o nome era o código do link (`6KBBUAZIJ2YKUE62`),
+ * sem `.rar`, e o download terminava como "arquivos" sem descompactar nem
+ * instalar. Só troca nome SEM extensão; o `.parcial` já começado vai junto. */
+fn renomear_pelo_debrid(mundo: &mut Mundo, id: u64, indice: usize, slot: &mut Slot, pasta: &Path, filename: &str) {
+    if !extensao_de(&slot.nome).is_empty() || extensao_de(filename).is_empty() {
+        return;
+    }
+    let Some(job) = mundo.fila.get_mut(id) else { return };
+    let novo = nome_de_uri(filename, &job.titulo);
+    if novo == slot.nome || job.slots.iter().any(|s| s.nome == novo) {
+        return;
+    }
+    let antes = alvo_parcial(&pasta.join(&slot.nome));
+    if antes.exists() && std::fs::rename(&antes, alvo_parcial(&pasta.join(&novo))).is_err() {
+        return;
+    }
+    if let Some(s) = job.slots.get_mut(indice) {
+        s.nome = novo.clone();
+    }
+    slot.nome = novo;
+    gravar_tarefa(mundo, id);
+}
+
+/// A rede de segurança do mesmo caso: arquivo baixado sem extensão é olhado
+/// pelos primeiros bytes. RAR, 7z e ZIP ganham a extensão antes de a pasta ser
+/// procurada pelo que descompactar. Devolve quantos foram renomeados.
+fn nomear_pelo_conteudo(pasta: &Path) -> usize {
+    use std::io::Read;
+    let Ok(entradas) = std::fs::read_dir(pasta) else { return 0 };
+    let mut feitos = 0;
+    for caminho in entradas.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
+        let nome = caminho.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if nome.is_empty() || !extensao_de(&nome).is_empty() {
+            continue;
+        }
+        let mut cabeca = [0u8; 8];
+        let lidos = std::fs::File::open(&caminho).and_then(|mut f| f.read(&mut cabeca)).unwrap_or(0);
+        let Some(cauda) = extensao_pela_assinatura(&cabeca[..lidos]) else { continue };
+        let destino = caminho.with_file_name(format!("{nome}{cauda}"));
+        if !destino.exists() && std::fs::rename(&caminho, &destino).is_ok() {
+            feitos += 1;
+        }
+    }
+    feitos
+}
+
+/// Depois de `nomear_pelo_conteudo`: o slot cujo arquivo ganhou extensão passa
+/// a ter o nome novo, para a tarefa gravada bater com o disco.
+fn renomear_slots_pelo_disco(mundo: &mut Mundo, id: u64) {
+    let Some(job) = mundo.fila.get_mut(id) else { return };
+    let pasta = job.pasta.clone();
+    let mut mudou = false;
+    for slot in job.slots.iter_mut() {
+        if pasta.join(&slot.nome).exists() {
+            continue;
+        }
+        if let Some(cauda) = [".rar", ".7z", ".zip"].into_iter().find(|c| pasta.join(format!("{}{c}", slot.nome)).exists()) {
+            slot.nome = format!("{}{cauda}", slot.nome);
+            mudou = true;
+        }
+    }
+    if mudou {
+        gravar_tarefa(mundo, id);
+    }
+}
+
+fn extensao_pela_assinatura(cabeca: &[u8]) -> Option<&'static str> {
+    if cabeca.starts_with(b"Rar!\x1a\x07") {
+        Some(".rar")
+    } else if cabeca.starts_with(b"7z\xbc\xaf'\x1c") {
+        Some(".7z")
+    } else if cabeca.starts_with(b"PK\x03\x04") {
+        Some(".zip")
+    } else {
+        None
     }
 }
 
@@ -2468,6 +2554,22 @@ fn extracao_terminou(mundo: &mut Mundo, id: u64, fim: crate::hatch::Fim) {
 /// é tarefa que não chegou ao fim: ou ainda há o que descompactar, ou a
 /// Vitrine fechou no instante entre terminar e escrever o marcador.
 fn retomar_extracoes(mundo: &mut Mundo) {
+    /* Pronta que terminou como "arquivos" por causa de um RAR sem extensão
+     * (o nome era o código do link do Real-Debrid): com o nome consertado, o
+     * marcador sai, e a tarefa volta a descompactar e instalar. */
+    let prontas: Vec<(u64, PathBuf)> = mundo
+        .fila
+        .jobs()
+        .iter()
+        .filter(|j| j.state == State::Pronta && j.pasta.is_dir())
+        .map(|j| (j.id, j.pasta.clone()))
+        .collect();
+    for (id, pasta) in prontas {
+        if nomear_pelo_conteudo(&pasta) > 0 {
+            renomear_slots_pelo_disco(mundo, id);
+            let _ = std::fs::remove_file(pasta.join("vitrine.jogo"));
+        }
+    }
     let pendentes: Vec<Job> = mundo
         .fila
         .jobs()
@@ -3218,6 +3320,32 @@ mod tests {
     /// recusar a criação, e o download falha com um erro de disco que não diz
     /// nada sobre a causa.
     #[test]
+    /// Attack on Titan 2: o Real-Debrid empacotou o torrent num RAR só, e o
+    /// arquivo chegou como `6KBBUAZIJ2YKUE62`. Sem `.rar`, nada descompactava.
+    #[test]
+    fn rar_sem_extensao_ganha_a_extensao_pelo_conteudo() {
+        let dir = temp("rar-sem-extensao");
+        std::fs::write(dir.join("6KBBUAZIJ2YKUE62"), b"Rar!\x1a\x07\x00\xcf\x90s").unwrap();
+        std::fs::write(dir.join("ABC7Z"), b"7z\xbc\xaf'\x1c\x00\x04").unwrap();
+        std::fs::write(dir.join("LEIAME"), b"texto qualquer").unwrap();
+        std::fs::write(dir.join("vitrine.jogo"), b"Rar!\x1a\x07").unwrap();
+        assert_eq!(nomear_pelo_conteudo(&dir), 2);
+        assert!(dir.join("6KBBUAZIJ2YKUE62.rar").is_file());
+        assert!(dir.join("ABC7Z.7z").is_file());
+        assert!(dir.join("LEIAME").is_file(), "sem assinatura conhecida, fica como está");
+        assert!(dir.join("vitrine.jogo").is_file(), "com extensão, nunca é tocado");
+        assert_eq!(crate::hatch::conjuntos(&dir).len(), 2);
+        assert_eq!(nomear_pelo_conteudo(&dir), 0, "a segunda passada não mexe em nada");
+    }
+
+    #[test]
+    fn assinaturas_de_compactado() {
+        assert_eq!(extensao_pela_assinatura(b"Rar!\x1a\x07\x01\x00"), Some(".rar"));
+        assert_eq!(extensao_pela_assinatura(b"PK\x03\x04"), Some(".zip"));
+        assert_eq!(extensao_pela_assinatura(b"MZ\x90\x00"), None);
+        assert_eq!(extensao_pela_assinatura(b"Ra"), None);
+    }
+
     fn o_nome_de_arquivo_de_uma_url_e_saneado() {
         assert_eq!(nome_de_uri("https://x/Jogo.part1.rar", "T"), "Jogo.part1.rar");
         assert_eq!(

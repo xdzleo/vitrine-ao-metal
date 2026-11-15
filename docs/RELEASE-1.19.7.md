@@ -26,6 +26,9 @@ Com a opção "Jogo da TV sem foco" ligada em Ajustes e duas telas:
 - A tela nova tem dois lados: à esquerda o download em foco, grande, com a capa, a porcentagem,
   a velocidade, o tempo e o tamanho; à direita a fila, compacta.
 - No alto, quantos estão em andamento, na fila, prontos e com aviso, e a pasta com o espaço livre.
+- Repack que o Real-Debrid entrega num RAR só (torrent de muitos arquivos) volta a descompactar e
+  instalar sozinho. O arquivo chegava com o código do link no nome, sem `.rar`, e o download
+  terminava como "arquivos". Os que já terminaram assim se consertam na próxima abertura.
 
 **Xbox**
 
