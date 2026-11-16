@@ -51,28 +51,49 @@ pub struct Servidor {
     pub endereco_curto: String,
     /// O código de 6 dígitos que o celular pede na primeira vez.
     pub codigo: String,
+    /// Desligar pelas Configurações: o laço de conexões sai e a porta fecha.
+    parar: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    porta: u16,
+}
+
+impl Drop for Servidor {
+    /// O `accept` está parado esperando: uma conexão de dentro acorda o laço, que vê a ordem
+    /// e solta a porta. Sem isso a porta seguiria aberta até fechar o Tungsten.
+    fn drop(&mut self) {
+        self.parar.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, self.porta).into(), std::time::Duration::from_millis(500));
+    }
 }
 
 impl Servidor {
     /// Liga o servidor. `None` quando a porta não abre (outro programa nela).
     pub fn start() -> Option<Self> {
+        Self::start_na(PORTA)
+    }
+
+    fn start_na(porta: u16) -> Option<Self> {
         let chave = chave();
-        let ouvinte = TcpListener::bind(("0.0.0.0", PORTA)).map_err(|e| eprintln!("celular: porta {PORTA}: {e}")).ok()?;
+        let ouvinte = TcpListener::bind(("0.0.0.0", porta)).map_err(|e| eprintln!("celular: porta {porta}: {e}")).ok()?;
         let (envia, pedidos) = mpsc::channel();
-        let _ = std::thread::Builder::new().name("vitrine-celular-firewall".into()).spawn(liberar_no_firewall);
-        let endereco_curto = format!("http://{}:{PORTA}", ip_local().map_or("localhost".into(), |ip| ip.to_string()));
+        // A porta de verdade: o teste usa outra e não mexe no firewall nem no arquivo.
+        let real = porta == PORTA;
+        if real { let _ = std::thread::Builder::new().name("vitrine-celular-firewall".into()).spawn(liberar_no_firewall); }
+        let endereco_curto = format!("http://{}:{porta}", ip_local().map_or("localhost".into(), |ip| ip.to_string()));
         let endereco = format!("{endereco_curto}/?t={chave}");
         let codigo = codigo(&chave);
         let raiz = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Vitrine");
-        let _ = std::fs::write(raiz.join("celular-endereco.txt"), format!("{endereco}\r\ncódigo: {codigo}\r\n"));
+        if real { let _ = std::fs::write(raiz.join("celular-endereco.txt"), format!("{endereco}\r\ncódigo: {codigo}\r\n")); }
+        let parar = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let parar_laco = parar.clone();
         let _ = std::thread::Builder::new().name("vitrine-celular".into()).spawn(move || {
             for conexao in ouvinte.incoming().flatten() {
+                if parar_laco.load(std::sync::atomic::Ordering::SeqCst) { break; }
                 let (envia, chave) = (envia.clone(), chave.clone());
                 let _ = std::thread::Builder::new().name("vitrine-celular-conexao".into())
                     .spawn(move || { let _ = atender(conexao, &chave, &envia); });
             }
         });
-        Some(Self { pedidos, endereco, endereco_curto, codigo })
+        Some(Self { pedidos, endereco, endereco_curto, codigo, parar, porta })
     }
 
     /// O próximo pedido do celular, se houver. A tela chama a cada volta do laço.
@@ -652,6 +673,18 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Desligar em Configurações > Celular fecha a porta na hora, e ligar de novo abre.
+    #[test]
+    fn desligar_fecha_a_porta() {
+        const P: u16 = 18370;
+        let s = Servidor::start_na(P).expect("porta de teste livre");
+        assert!(TcpListener::bind(("0.0.0.0", P)).is_err(), "ligado: a porta é dele");
+        drop(s);
+        let livre = (0..50).any(|_| { std::thread::sleep(std::time::Duration::from_millis(20)); TcpListener::bind(("0.0.0.0", P)).is_ok() });
+        assert!(livre, "desligado: a porta tem de soltar");
+        assert!(Servidor::start_na(P).is_some(), "ligar de novo abre");
     }
 
     #[test]

@@ -179,6 +179,7 @@ fn section_icon(section: Section) -> char {
         Section::Controle => icon::GAME,
         Section::Aplicativos => icon::APPS,
         Section::Xbox => icon::ACCOUNT,
+        Section::Celular => icon::PHONE,
         Section::Sistema => icon::SETTINGS,
         Section::Emulators => icon::LIBRARY,
         Section::Tela => icon::MONITOR,
@@ -368,6 +369,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::REFRESH,
             End::Arrow,
         ),
+        (Section::Celular, _) => (
+            "Acessar pelo celular",
+            "No mesmo Wi-Fi, abra o endereço no navegador do celular e digite o código.",
+            icon::PHONE,
+            End::Toggle(ui.celular_ligado),
+        ),
         (Section::Sistema, 0) => (
             "Recuperação do console",
             "Diagnóstico e opções para restaurar o painel.",
@@ -522,7 +529,8 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
 
 /// O passo entre as categorias do trilho. 64 cabia nove; com a décima (Tela)
 /// a última saía do painel de 604 px.
-const RAIL_PITCH: f32 = 50.0;
+// 13 categorias cabem no painel de 630: 13 × 46 = 598.
+const RAIL_PITCH: f32 = 46.0;
 
 /// Quantas linhas de opção cabem sem rolar.
 pub const VISIBLE_ROWS: usize = 4;
@@ -723,8 +731,8 @@ pub fn draw(
         x(60.0),
         s(176.0 + rail_at * RAIL_PITCH),
         s(324.0),
-        s(56.0),
-        s(28.0),
+        s(RAIL_PITCH),
+        s(RAIL_PITCH * 0.5),
         motion::mix(1.0, 0.40, column),
         color,
         scale,
@@ -741,14 +749,14 @@ pub fn draw(
             icons,
             section_icon(*item),
             x(82.0) + s(4.0) * e,
-            y + s(14.0),
+            y + s((RAIL_PITCH - 28.0) * 0.5),
             s(28.0),
             mix_color(glass::FAINT, mix_color(glass::TEXT, glass::tint(i), 0.30), e),
         );
-        list.text_centered_y(body, x(128.0) + s(4.0) * e, y, s(56.0), item.title(), ink);
+        list.text_centered_y(body, x(128.0) + s(4.0) * e, y, s(RAIL_PITCH), item.title(), ink);
         let chevron = e * (1.0 - column);
         if chevron > 0.01 {
-            symbol(list, icons, icon::CHEVRON, x(344.0) + s(6.0) * (1.0 - chevron), y + s(19.0), s(18.0), alpha(glass::TEXT, chevron));
+            symbol(list, icons, icon::CHEVRON, x(344.0) + s(6.0) * (1.0 - chevron), y + s((RAIL_PITCH - 18.0) * 0.5), s(18.0), alpha(glass::TEXT, chevron));
         }
     }
 
@@ -764,6 +772,7 @@ pub fn draw(
         Section::Controle => "Atalhos familiares, qualquer que seja seu controle.",
         Section::Aplicativos => "Do launcher ao jogo, sem sair do sofá.",
         Section::Xbox => "Seu perfil e suas conquistas, conectados ao console.",
+        Section::Celular => "A biblioteca, os downloads e o PC na palma da mão, pela rede de casa.",
         Section::Sistema => "Tudo pronto para a próxima sessão de jogo.",
         Section::Emulators => "Seus jogos instalados de outras gerações, em um só lugar.",
         Section::Tela => "Uma tela para o console e os jogos; a outra fica livre.",
@@ -868,6 +877,22 @@ pub fn draw(
             "CONTA XBOX",
             ui.gamertag.as_deref().unwrap_or("Conecte sua conta"),
             ui.xbox_session.label(),
+        ),
+        Section::Celular => (
+            "NO CELULAR",
+            match (ui.celular_ligado, ui.celular_endereco.is_empty()) {
+                (false, _) => "Desligado",
+                (true, true) => "Não abriu",
+                (true, false) => ui.celular_endereco.as_str(),
+            },
+            if !ui.celular_ligado {
+                "Ligue para abrir a biblioteca e os downloads no celular."
+            } else if ui.celular_endereco.is_empty() {
+                "A porta 8370 está ocupada por outro programa. Desligue e ligue para tentar de novo."
+            } else {
+                let _ = write!(meta, "Código {} · o celular precisa estar no mesmo Wi-Fi do PC", ui.celular_codigo);
+                meta.text()
+            },
         ),
         Section::Sistema => (
             "VITRINE",
@@ -1166,7 +1191,7 @@ pub fn draw(
         Section::Fontes => ui.catalogue_status.as_str(),
         Section::Debrid | Section::Downloads => ui.download_status.as_str(),
         Section::Xbox => ui.status.as_str(),
-        Section::Sistema | Section::Som | Section::Tela => ui.catalogue_status.as_str(),
+        Section::Sistema | Section::Som | Section::Tela | Section::Celular => ui.catalogue_status.as_str(),
         Section::Seguranca => ui.seguranca.mensagem.as_str(),
         _ => "",
     };

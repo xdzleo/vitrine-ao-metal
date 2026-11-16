@@ -308,6 +308,14 @@ fn engolir_entrada(p: &mut Pending) {
     p.typed.clear(); p.wheel = 0.0; p.mouse = None; p.clique = None;
 }
 
+/// O que Configurações > Celular mostra. `ligado` é a escolha da pessoa: com a porta
+/// ocupada ele continua ligado (sem endereço), e a próxima abertura tenta de novo.
+fn mostrar_celular(ui: &mut layout::UiState, c: Option<&celular::Servidor>, ligado: bool) {
+    ui.celular_ligado = ligado;
+    ui.celular_endereco = c.map(|c| c.endereco_curto.clone()).unwrap_or_default();
+    ui.celular_codigo = c.map(|c| c.codigo.clone()).unwrap_or_default();
+}
+
 /// Grava as preferências com o estado atual da interface.
 fn save_prefs(ui: &layout::UiState) {
     settings::save(&settings::Settings {
@@ -323,6 +331,7 @@ fn save_prefs(ui: &layout::UiState) {
         aparelhos: ui.aparelho_escolhas.clone(),
         animations_always: ui.animations_always,
         abertura: ui.abertura,
+        celular: ui.celular_ligado,
         easyfps: ui.easyfps_on,
         notificacao: ui.notificacao.chave().into(),
     });
@@ -3058,13 +3067,15 @@ unsafe fn run() -> windows::core::Result<()> {
     // Os jogos da Microsoft Store e do Game Pass, pelo backend do Xodus Nexus.
     let loja = xbox_loja::Servico::start();
     // A biblioteca e os downloads no celular, pela rede de casa (ver `celular.rs`).
-    let celular = celular::Servidor::start();
+    // Desligado em Configurações > Celular fica desligado: nem a porta abre.
+    let mut celular = if preferences.celular { celular::Servidor::start() } else { None };
     if let Some(c) = &celular {
         eprintln!("celular: {}", c.endereco);
         // O código, e não a chave: seis dígitos se digitam no celular. O endereço completo fica em
         // `celular-endereco.txt`, na pasta do Tungsten.
         ui.status = format!("No celular, na mesma rede: {} · código {}", c.endereco_curto, c.codigo);
     }
+    mostrar_celular(&mut ui, celular.as_ref(), preferences.celular);
     // VBS, assinatura de drivers e Secure Boot: lidos em segundo plano.
     let mut protecoes = seguranca::Seguranca::new();
     // A entrada do Run (1.19.8) vira a tarefa de login, em segundo plano: a abertura não espera o schtasks.
@@ -6944,6 +6955,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     (layout::SettingsSection::Sistema, 2) => {
                         ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Confirm(console_model::PowerAction::Exit));
+                    }
+                    /* CELULAR: desligar fecha a porta na hora (ver `Drop for celular::Servidor`). */
+                    (layout::SettingsSection::Celular, _) => {
+                        let quer = !ui.celular_ligado;
+                        celular = None;
+                        if quer { celular = celular::Servidor::start(); }
+                        mostrar_celular(&mut ui, celular.as_ref(), quer);
+                        save_prefs(&ui);
                     }
                     /* INICIAR COM O WINDOWS: escondida, esperando o botão Xbox/PS. */
                     (layout::SettingsSection::Sistema, 3) => {

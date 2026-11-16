@@ -1243,6 +1243,11 @@ pub struct UiState {
     pub conquistas_estado: Option<Result<(), String>>,
     /// O Run da conta abre a Tungsten escondida no login.
     pub inicia_com_windows: bool,
+    /// O Tungsten no celular está ligado (Configurações > Celular).
+    pub celular_ligado: bool,
+    /// O endereço sem a chave e o código de 6 dígitos, para a tela de Configurações.
+    pub celular_endereco: String,
+    pub celular_codigo: String,
     /// As opções de download da ficha aberta (jogo do catálogo), como no Hydra.
     pub detail_options: Vec<CatalogueOption>,
     /// Qual opção está escolhida.
@@ -1437,6 +1442,9 @@ impl Default for UiState {
             conquistas_aviso: String::new(),
             conquistas_estado: None,
             inicia_com_windows: false,
+            celular_ligado: false,
+            celular_endereco: String::new(),
+            celular_codigo: String::new(),
             detail_options: Vec::new(),
             detail_option: 0,
             detail_options_key: String::new(),
@@ -3477,6 +3485,8 @@ pub enum SettingsSection {
     Controle,
     Aplicativos,
     Xbox,
+    /// A biblioteca, os downloads e o PC pelo celular, na rede de casa.
+    Celular,
     Sistema,
     Emulators,
     /// Qual monitor é o do console, e jogos sempre nele.
@@ -3486,7 +3496,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 12] = [
+    pub const ALL: [SettingsSection; 13] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
@@ -3495,6 +3505,7 @@ impl SettingsSection {
         SettingsSection::Controle,
         SettingsSection::Aplicativos,
         SettingsSection::Xbox,
+        SettingsSection::Celular,
         SettingsSection::Sistema,
         SettingsSection::Emulators,
         SettingsSection::Tela,
@@ -3511,6 +3522,7 @@ impl SettingsSection {
             SettingsSection::Controle => "Controle e aparelhos",
             SettingsSection::Aplicativos => "Aplicativos",
             SettingsSection::Xbox => "Xbox",
+            SettingsSection::Celular => "Celular",
             SettingsSection::Sistema => "Sistema",
             SettingsSection::Emulators => "Clássicos",
             SettingsSection::Tela => "Tela",
@@ -3530,6 +3542,7 @@ impl SettingsSection {
             SettingsSection::Controle => "Botões, e cada aparelho na sua tela",
             SettingsSection::Aplicativos => "Use launchers com o controle",
             SettingsSection::Xbox => "Conta e validade da sessão",
+            SettingsSection::Celular => "Biblioteca e downloads no celular",
             SettingsSection::Sistema => "Diagnóstico e recuperação do painel",
             SettingsSection::Emulators => "Emuladores e jogos instalados",
             SettingsSection::Tela => "Onde o console e os jogos aparecem",
@@ -3555,6 +3568,7 @@ impl SettingsSection {
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
             // Recuperação, configurações, encerrar e iniciar com o Windows.
+            SettingsSection::Celular => 1,
             SettingsSection::Sistema => 4,
             SettingsSection::Emulators => 1,
             // Mais um por monitor ligado: ver `settings_screen::action_count`.
