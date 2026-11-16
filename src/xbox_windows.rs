@@ -327,7 +327,40 @@ async fn issue_xauth(device: &Device, user: &mut UserSession) -> Result<String> 
  * não consegue isso e o captura do tráfego do Solitaire; o `xau-rs` recomenda
  * este caminho. Um token de outro tipo é aceito com 200 e IGNORADO pelo
  * servidor, então só serve o que `is_events_rp_token` reconhece. */
+/* TRÊS TENTATIVAS, CADA UMA COM CONEXÃO NOVA. Escolher um servidor que respondeu não
+ * basta nesta rede: o MESMO endereço completa um aperto de mão e fecha o seguinte no
+ * meio (medido: 7 de 18 renovações seguidas falharam com "unexpected EOF during
+ * handshake"). Uma falha dessas na abertura deixava o Tungsten sem a conta do Xbox, e
+ * com ela sem conquistas, até alguém entrar de novo. O servidor guardado é esquecido
+ * entre as tentativas, para a escolha valer de novo. */
 async fn issue_for(device: &Device, user: &mut UserSession, relying_party: Option<&str>) -> Result<String> {
+    let mut ultimo = None;
+    for tentativa in 0..3u64 {
+        if tentativa > 0 {
+            *LOGIN_BOM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            tokio::time::sleep(Duration::from_millis(600 * tentativa)).await;
+        }
+        match issue_uma_vez(device, user, relying_party).await {
+            Ok(token) => return Ok(token),
+            Err(erro) => {
+                let de_rede = falha_de_rede(&erro.to_string());
+                ultimo = Some(erro);
+                // Recusa do servidor não melhora repetindo.
+                if !de_rede { break; }
+            }
+        }
+    }
+    Err(ultimo.unwrap_or_else(|| Error::other("o login não respondeu")))
+}
+
+/// A mensagem é de conexão que não se fez (e não de um servidor que respondeu "não")?
+pub fn falha_de_rede(mensagem: &str) -> bool {
+    let m = mensagem.to_ascii_lowercase();
+    ["error making a request", "error sending request", "handshake", "unexpected eof", "timed out", "timeout", "connection", "dns error", "connect"]
+        .iter().any(|sinal| m.contains(sinal))
+}
+
+async fn issue_uma_vez(device: &Device, user: &mut UserSession, relying_party: Option<&str>) -> Result<String> {
     let http = http().await?;
     let device_sts = msa_device::authenticate_device(&http, device).await.map_err(err)?;
     let tickets = msa_device::xbox_tickets(&http, &device_sts, user, XBOX_APP_CLIENT_ID).await.map_err(err)?;

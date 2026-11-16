@@ -175,7 +175,32 @@ fn ler_obtidas(path: &Path, format: Format) -> Option<HashSet<String>> {
     if bytes.len() > 8 * 1024 * 1024 {
         return None;
     }
-    Some(obtidas_do_texto(&String::from_utf8_lossy(&bytes), format))
+    let text = String::from_utf8_lossy(&bytes);
+    /* O ARQUIVO PEGO NO MEIO DA GRAVAÇÃO (o emulador trunca e escreve): vazio, ou um
+     * JSON pela metade. Isso é "não li". Como "li e está vazio", virava a linha de
+     * base quando acontecia na abertura do jogo, e a leitura seguinte devolvia TODAS
+     * as conquistas antigas como novas: aviso na tela e desbloqueio no Xbox. */
+    if text.trim_start_matches('\u{feff}').trim().is_empty() {
+        return None;
+    }
+    if format == Format::Goldberg && serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).is_err() {
+        return None;
+    }
+    Some(obtidas_do_texto(&text, format))
+}
+
+/// A leitura que vale como LINHA DE BASE: duas iguais, com a mesma data, com um
+/// intervalo no meio. Um `.ini` lido pela metade é texto válido (só faltam seções), e
+/// como linha de base faria as conquistas que faltavam saírem como novas. Fora da
+/// linha de base não precisa: o que já foi visto obtido nunca mais é novidade.
+fn ler_estavel(path: &Path, format: Format) -> Option<(Option<SystemTime>, HashSet<String>)> {
+    let data = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    let antes = data(path);
+    let primeira = ler_obtidas(path, format)?;
+    std::thread::sleep(Duration::from_millis(120));
+    let depois = data(path);
+    let segunda = ler_obtidas(path, format)?;
+    (antes == depois && antes.is_some() && primeira == segunda).then_some((depois, segunda))
 }
 
 fn obtidas_do_texto(text: &str, format: Format) -> HashSet<String> {
@@ -613,10 +638,12 @@ impl RepackWatch {
             // A linha de base: o que já estava obtido quando o jogo abriu.
             let mut known: HashMap<PathBuf, Base> = HashMap::new();
             for (path, _, format) in achievement_files() {
-                let stamp = path.metadata().and_then(|m| m.modified()).ok();
-                let lido = ler_obtidas(&path, format);
-                // Sem leitura, a data fica vazia: a próxima volta tenta de novo.
-                known.insert(path.clone(), Base { stamp: lido.as_ref().and(stamp), lida: lido.is_some(), obtidas: lido.unwrap_or_default() });
+                // Sem leitura firme, a data fica vazia: a próxima volta tenta de novo.
+                let base = match ler_estavel(&path, format) {
+                    Some((stamp, obtidas)) => Base { stamp, lida: true, obtidas },
+                    None => Base::default(),
+                };
+                known.insert(path.clone(), base);
             }
             let mut schemas: HashMap<u32, HashMap<String, Info>> = HashMap::new();
             while !quit.load(Ordering::Relaxed) {
@@ -626,6 +653,13 @@ impl RepackWatch {
                     // Arquivo que surgiu depois da abertura: tudo nele é novo.
                     let entry = known.entry(path.clone()).or_insert(Base { lida: true, ..Default::default() });
                     if entry.stamp == stamp && stamp.is_some() {
+                        continue;
+                    }
+                    // Ainda sem linha de base (não deu para ler na abertura): só uma leitura firme serve.
+                    if !entry.lida {
+                        if let Some((stamp, obtidas)) = ler_estavel(&path, format) {
+                            entry.novas(stamp, Some(obtidas));
+                        }
                         continue;
                     }
                     let fresh = entry.novas(stamp, ler_obtidas(&path, format));
@@ -812,6 +846,19 @@ fn ra_line(line: &str) -> Option<RaLine> {
     number_between(line, "Achievement ", " awarded").map(RaLine::Award)
 }
 
+/// O que um log já escrito diz: o último jogo carregado e as conquistas dele já dadas.
+fn ra_estado(texto: &str) -> (u32, HashSet<u32>) {
+    let (mut jogo, mut dadas) = (0, HashSet::new());
+    for linha in texto.lines() {
+        match ra_line(linha) {
+            Some(RaLine::Game(id)) => { jogo = id; dadas.clear(); }
+            Some(RaLine::Award(id)) => { dadas.insert(id); }
+            None => {}
+        }
+    }
+    (jogo, dadas)
+}
+
 pub struct RetroWatch {
     rx: mpsc::Receiver<Earned>,
     stop: Arc<AtomicBool>,
@@ -839,6 +886,19 @@ impl RetroWatch {
             let mut game = 0u32;
             let mut list: HashMap<u32, RaAchievement> = HashMap::new();
             let mut seen = HashSet::new();
+            /* COMEÇANDO DO FIM, O JOGO JÁ CARREGADO FICAVA DESCONHECIDO: com o RetroArch
+             * aberto antes de o vigia começar (jogo adotado, ou a janela que demorou), a
+             * linha "Game N loaded" já tinha passado, e toda conquista saía como
+             * "Conquista desbloqueada", sem nome nem emblema. O que já está no log diz
+             * qual é o jogo e o que já foi avisado; nada disso vira aviso agora. */
+            if old {
+                if let Ok(bytes) = std::fs::read(&log) {
+                    let (jogo, ja) = ra_estado(&String::from_utf8_lossy(&bytes[..bytes.len().min(pos as usize)]));
+                    game = jogo;
+                    seen = ja;
+                    if game != 0 { list = ra_game(&session, game); }
+                }
+            }
             while !quit.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(700));
                 let Ok(len) = log.metadata().map(|m| m.len()) else { continue };
@@ -925,6 +985,42 @@ impl Drop for RetroWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O arquivo pego no meio da gravação não é linha de base nem "sem conquistas".
+    #[test]
+    fn arquivo_pela_metade_nao_e_lido() {
+        let dir = std::env::temp_dir().join(format!("tungsten-meio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("achievements.json");
+        std::fs::write(&json, b"").unwrap();
+        assert_eq!(ler_obtidas(&json, Format::Goldberg), None, "truncado e ainda vazio");
+        std::fs::write(&json, br#"{"ACH_A":{"earned":true},"ACH_B":{"ear"#).unwrap();
+        assert_eq!(ler_obtidas(&json, Format::Goldberg), None, "JSON pela metade");
+        std::fs::write(&json, br#"{"ACH_A":{"earned":true},"ACH_B":{"earned":false}}"#).unwrap();
+        assert_eq!(ler_obtidas(&json, Format::Goldberg), Some(HashSet::from(["ACH_A".to_string()])));
+        assert_eq!(ler_estavel(&json, Format::Goldberg).map(|(_, o)| o.len()), Some(1), "parado, vale como linha de base");
+        let ini = dir.join("achievements.ini");
+        std::fs::write(&ini, b"   \r\n").unwrap();
+        assert_eq!(ler_obtidas(&ini, Format::Default), None);
+        // O defeito inteiro: a linha de base vazia fazia as antigas saírem como novas.
+        let mut base = Base::default();
+        assert!(base.novas(None, ler_obtidas(&ini, Format::Default)).is_empty());
+        assert!(!base.lida, "sem leitura, sem linha de base");
+        std::fs::write(&ini, b"[ACH_VELHA]\nAchieved=1\n").unwrap();
+        assert!(base.novas(None, ler_obtidas(&ini, Format::Default)).is_empty(), "a primeira leitura boa é a linha de base");
+        std::fs::write(&ini, b"[ACH_VELHA]\nAchieved=1\n[ACH_NOVA]\nAchieved=1\n").unwrap();
+        assert_eq!(base.novas(None, ler_obtidas(&ini, Format::Default)), vec!["ACH_NOVA"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o_log_ja_escrito_diz_o_jogo_e_o_que_ja_foi_dado() {
+        let log = "[INFO] [RCHEEVOS] Game 111 loaded\n[INFO] [RCHEEVOS] Achievement 5 awarded\n\
+                   [INFO] [RCHEEVOS] Game 228 loaded\n[INFO] outra coisa\n[INFO] [RCHEEVOS] Achievement 9 awarded\n";
+        assert_eq!(ra_estado(log), (228, HashSet::from([9])));
+        assert_eq!(ra_estado("nada aqui"), (0, HashSet::new()));
+    }
 
     /// GSE com a DLL comprimida: reconhecido pelos `configs.*.ini`, e a lista entra.
     /// Lê o esquema do cache (ou da Steam); o appid é o do Phantom Blade Zero.

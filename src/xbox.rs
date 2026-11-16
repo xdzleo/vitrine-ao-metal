@@ -350,13 +350,31 @@ impl Service {
                      * perderem. (conquista, tentativas já feitas). */
                     let mut pendentes: Vec<Pendente> = carregar_pendentes();
                     let mut repetir_em: Option<tokio::time::Instant> = None;
+                    /* A ENTRADA QUE FALHOU POR REDE É TENTADA DE NOVO SOZINHA (2, 4, 8 e
+                     * depois 15 minutos). Antes, uma falha na abertura deixava o Tungsten sem
+                     * a conta do Xbox até alguém apertar "entrar". */
+                    let mut reconectar_em: Option<tokio::time::Instant> = None;
+                    let mut reconexoes = 0u32;
                     loop {
                         let command = tokio::select! {
                             command = inbox.recv() => match command { Some(c) => c, None => break },
+                            _ = async { match reconectar_em { Some(quando) => tokio::time::sleep_until(quando).await, None => std::future::pending().await } } => {
+                                reconectar_em = None;
+                                if session.is_some() { continue; }
+                                Command::Connect
+                            }
                             _ = tokio::time::sleep_until(renovar_em) => {
                                 renovar_em = tokio::time::Instant::now() + RENOVAR;
                                 if let Some(session) = session.as_mut() {
-                                    if renovar_sessao(session).await {
+                                    let renovou = renovar_sessao(session).await;
+                                    /* A RENOVAÇÃO QUE FALHOU ERA TENTADA SÓ QUATRO HORAS DEPOIS, e o
+                                     * token dura dezesseis: três falhas seguidas (comuns nesta rede) e
+                                     * a conta ficava morta até reabrir o Tungsten. */
+                                    if !renovou {
+                                        renovar_em = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+                                        diario("a sessão do Xbox não renovou; tento de novo em 5 minutos");
+                                    }
+                                    if renovou {
                                         // A tarefa que vigia o título tinha o cliente velho.
                                         if let (Some(task), Some((title_id, delta))) = (achievement_task.take(), vigiado.as_ref()) {
                                             task.abort();
@@ -496,16 +514,26 @@ impl Service {
                                         alinhar_jogador(&worker).await;
                                         load(&worker, &new, &mut index).await;
                                         session = Some(new);
+                                        reconectar_em = None;
+                                        reconexoes = 0;
                                         renovar_em = tokio::time::Instant::now() + RENOVAR;
                                         // A conta entrou: o que ficou esperando vai agora.
                                         acordar(&mut pendentes);
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
                                     }
-                                    Err(error) => worker.publish(|s| {
-                                        s.connecting = false;
-                                        s.session_status.checking = false;
-                                        s.status = short(&error);
-                                    }),
+                                    Err(error) => {
+                                        if crate::xbox_windows::falha_de_rede(&error.to_string()) {
+                                            let espera = [120u64, 240, 480, 900][reconexoes.min(3) as usize];
+                                            reconexoes += 1;
+                                            reconectar_em = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(espera));
+                                            diario(&format!("a conta do Xbox não entrou (rede); tento de novo em {} min", espera / 60));
+                                        }
+                                        worker.publish(|s| {
+                                            s.connecting = false;
+                                            s.session_status.checking = false;
+                                            s.status = short(&error);
+                                        })
+                                    }
                                 }
                                 publicar_contas(&worker);
                             }
@@ -904,6 +932,10 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
     match crate::xbox_windows::renovar().await {
         Ok(Some(xauth)) => return sessao_de(shared, xauth).await,
         Ok(None) => {}
+        /* A REDE NÃO RESPONDEU: a conta guardada continua boa. Abrir a janela do login
+         * aqui pedia a senha de quem já estava conectado (e a janela também precisa da
+         * rede); quem chamou tenta de novo sozinho. */
+        Err(error) if crate::xbox_windows::falha_de_rede(&error.to_string()) => return Err(error),
         Err(error) => shared.publish(move |s| s.status = format!("a conta do Xbox não renovou ({}), entre de novo", short(&error))),
     }
     shared.publish(|s| s.status = "entre na conta na janela da Microsoft".into());
@@ -988,6 +1020,10 @@ async fn cliente_da_sessao(xauth: String) -> Result<(XboxClient, Option<usize>),
         Ok(token) => token,
         Err(error) => { eprintln!("xbox: token de eventos indisponível ({error})"); None }
     };
+    if events_bundle.is_some() && events_token.is_none() {
+        // Sem aviso, os jogos que só aceitam eventos falhavam um a um sem ninguém saber por quê.
+        diario("conquistas por eventos desligadas nesta sessão: o Xbox não deu o token de eventos");
+    }
     let eventos = (events_bundle.is_some() && events_token.is_some()).then(|| events_bundle.as_ref().map_or(0, |b| b.supported_titles().len()));
     let client = XboxClient::new(XboxClientOptions { xauth, events_bundle, events_token, ..Default::default() })?;
     Ok((client, eventos))
@@ -1441,8 +1477,16 @@ async fn bridge_one(
      * da Steam em `l=brazilian`) e o Xbox responde em inglês. A chave traz appid e apiname. */
     let mut partes = earned.key.splitn(3, ':');
     let (origem, app, api) = (partes.next(), partes.next(), partes.next());
+    /* SEM OS NOMES EM INGLÊS NÃO SE SABE SE HÁ PAR. A página da Steam que não respondia
+     * deixava só o nome em português para comparar com a lista em inglês do Xbox, e a
+     * conquista era dada como "sem par" para sempre, em vez de tentada de novo. */
+    let mut faltou_o_ingles = false;
     let ingles = match (origem, app.and_then(|a| a.parse::<u32>().ok()), api) {
-        (Some("repack" | "steam"), Some(app_id), Some(api)) => nomes_em_ingles(app_id).await.get(api).map(|i| i.title.clone()),
+        (Some("repack" | "steam"), Some(app_id), Some(api)) => {
+            let nomes = nomes_em_ingles(app_id).await;
+            faltou_o_ingles = nomes.is_empty();
+            nomes.get(api).map(|i| i.title.clone())
+        }
         _ => None,
     };
     // O vigia do título não anuncia de novo a conquista que está indo por aqui.
@@ -1464,6 +1508,9 @@ async fn bridge_one(
     } else if !report.failed.is_empty() {
         diario(&format!("{rotulo} · falhou, guardada: {}", report.failed.join(", ")));
         worker.publish(|s| s.status = format!("Xbox nao confirmou a conquista (tento de novo): {}", report.failed.join(", ")));
+        Ponte::Falhou
+    } else if faltou_o_ingles {
+        diario(&format!("{rotulo} · os nomes em inglês da Steam não vieram, guardada"));
         Ponte::Falhou
     } else {
         diario(&format!("{rotulo} · sem conquista de mesmo nome no Xbox{}", ingles_do_diario(&report)));

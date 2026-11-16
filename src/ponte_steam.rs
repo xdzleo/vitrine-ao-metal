@@ -86,11 +86,16 @@ impl Ponte {
 }
 
 /// A conquista da lista da Steam que tem esse nome (no idioma do cliente ou em inglês).
+///
+/// DUAS COM O MESMO NOME NÃO CASAM: ia a primeira da lista, e o desbloqueio na Steam é
+/// permanente. É a mesma regra da ida ao Xbox (`unique_achievement_names`): na dúvida,
+/// nada.
 pub fn casar<'a>(lista: &'a [Achievement], ingles: &HashMap<String, crate::conquistas_extra::Info>, titulo: &str) -> Option<&'a Achievement> {
     let alvo = normalize_achievement(titulo);
     if alvo.is_empty() { return None; }
-    lista.iter().find(|a| normalize_achievement(&a.name) == alvo)
-        .or_else(|| lista.iter().find(|a| ingles.get(&a.id).is_some_and(|i| normalize_achievement(&i.title) == alvo)))
+    let unica = |achadas: Vec<&'a Achievement>| match achadas.as_slice() { [uma] => Some(Some(*uma)), [] => None, _ => Some(None) };
+    if let Some(r) = unica(lista.iter().filter(|a| normalize_achievement(&a.name) == alvo).collect()) { return r; }
+    unica(lista.iter().filter(|a| ingles.get(&a.id).is_some_and(|i| normalize_achievement(&i.title) == alvo)).collect()).flatten()
 }
 
 fn appid_pelo_nome(jogo: &str) -> Option<u32> {
@@ -113,7 +118,15 @@ fn atender(
     let (appid, titulo, api) = match pedido {
         Pedido::Repack { appid, api, titulo } => (appid, titulo, Some(api)),
         Pedido::Xbox { jogo, appid, titulo } => {
-            let appid = if appid != 0 { Some(appid) } else { *jogos.entry(jogo.clone()).or_insert_with(|| appid_pelo_nome(&jogo)) };
+            /* SÓ O QUE FOI ACHADO FICA GUARDADO. Uma busca que falhava (rede) deixava o
+             * jogo como "não existe na Steam" até fechar o Tungsten, e o mesmo valia
+             * para os nomes em inglês, abaixo: daí em diante nenhuma conquista casava. */
+            let appid = if appid != 0 { Some(appid) } else {
+                match jogos.get(&jogo).copied().flatten() {
+                    Some(id) => Some(id),
+                    None => { let achado = appid_pelo_nome(&jogo); if achado.is_some() { jogos.insert(jogo.clone(), achado); } achado }
+                }
+            };
             let Some(appid) = appid else { return format!("\"{jogo}\" não foi achado na Steam") };
             (appid, titulo, None)
         }
@@ -132,8 +145,10 @@ fn atender(
     let id = match &api {
         Some(api) => lista.iter().find(|a| a.id.eq_ignore_ascii_case(api)).map(|a| a.id.clone()),
         None => {
-            let en = ingles.entry(appid).or_insert_with(|| crate::conquistas_extra::steam_schema_lang(appid, "english"));
-            casar(lista, en, &titulo).map(|a| a.id.clone())
+            if ingles.get(&appid).is_none_or(|m| m.is_empty()) {
+                ingles.insert(appid, crate::conquistas_extra::steam_schema_lang(appid, "english"));
+            }
+            casar(lista, &ingles[&appid], &titulo).map(|a| a.id.clone())
         }
     };
     let Some(id) = id else { return format!("\"{titulo}\" não existe no jogo {appid} da Steam") };
@@ -177,5 +192,9 @@ mod tests {
         assert_eq!(casar(&lista, &en, "Game Master").map(|a| a.id.as_str()), Some("ACH_2"));
         assert_eq!(casar(&lista, &en, "Outra"), None);
         assert_eq!(casar(&lista, &en, ""), None);
+        // Duas com o mesmo nome: nenhuma, em vez da primeira.
+        let repetida = vec![a("ACH_1", "Sobrevivente"), a("ACH_9", "Sobrevivente!"), a("ACH_2", "Mestre do Jogo")];
+        assert_eq!(casar(&repetida, &en, "Sobrevivente"), None);
+        assert_eq!(casar(&repetida, &en, "Game Master").map(|a| a.id.as_str()), Some("ACH_2"));
     }
 }
