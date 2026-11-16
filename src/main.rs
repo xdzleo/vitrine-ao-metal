@@ -3245,6 +3245,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * por segundo num canal ilimitado acordando a thread — a regressão de
      * repouso cometida pelo mecanismo criado para evitá-la. */
     let mut olhando_downloads = false;
+    // O celular na aba Downloads também conta como olhando (velocidade e tempo que falta).
+    let mut celular_olhando_ate: Option<Instant> = None;
     /* Quantos prontos já foram absorvidos pela biblioteca. A lista do retrato
      * é acumulativa, e o laço reage a ela CRESCER. */
     let mut prontos_vistos = 0usize;
@@ -4733,6 +4735,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     Err(e) => { ui.status = format!("Notificacao indisponivel: {e}"); eprintln!("{}",ui.status); }
                 }
             }
+            // As recentes, para o celular (ver `celular::lembrar_conquista`).
+            celular::lembrar_conquista(&earned, active_game.as_ref().map_or("", |g| g.name.as_str()));
             if let Some(overlay) = achievement_overlay.as_mut() { overlay.estilo = ui.notificacao; overlay.push(earned); }
         }
         if let Some(overlay) = achievement_overlay.as_mut() {
@@ -6204,10 +6208,45 @@ unsafe fn run() -> windows::core::Result<()> {
                     v
                 }
                 celular::Pedido::Jogo { .. } => serde_json::json!({ "erro": "esse jogo saiu da biblioteca" }),
-                celular::Pedido::Downloads => serde_json::json!({
+                celular::Pedido::Downloads => {
+                    // Sem isto a fila não calcula velocidade nem tempo com a TV em outra tela.
+                    celular_olhando_ate = Some(Instant::now() + std::time::Duration::from_secs(8));
+                    serde_json::json!({
                     "downloads": ui.downloads.iter().map(celular::download_json).collect::<Vec<_>>(),
                     "ativos": ui.downloads_ativos,
+                    })
+                }
+                celular::Pedido::Jogar { i, titulo } => {
+                    let i = if i < lib.len() && lib.title(i) == titulo { Some(i) } else { (0..lib.len()).find(|&g| lib.title(g) == titulo) };
+                    match i {
+                        None => serde_json::json!({ "erro": "esse jogo saiu da biblioteca" }),
+                        Some(i) if !lib.instalado(i) => serde_json::json!({ "erro": format!("{} não está instalado", lib.title(i)) }),
+                        Some(i) if active_game.as_ref().is_some_and(|g| g.name == lib.title(i)) => serde_json::json!({ "erro": format!("{} já está aberto", lib.title(i)) }),
+                        Some(i) => {
+                            detail_action = Some(layout::DetailAction::Play);
+                            jogo_do_celular = Some(i);
+                            serde_json::json!({ "ok": true, "status": format!("Abrindo {} no PC", lib.title(i)) })
+                        }
+                    }
+                }
+                celular::Pedido::Agora => serde_json::json!({
+                    "jogo": active_game.as_ref().map(|g| g.name.clone()),
+                    "gravando": ui.capture.recording, "ocupado": ui.capture.busy, "mensagem": ui.capture.message,
                 }),
+                celular::Pedido::Capturar { gravar } => {
+                    // O mesmo caminho do menu rápido (Action::Screenshot / Action::Record).
+                    if gravar && ui.capture.recording {
+                        capture.send(game_capture::Command::Stop);
+                        serde_json::json!({ "ok": true, "status": "Gravação parada" })
+                    } else if active_game.is_none() {
+                        serde_json::json!({ "erro": "nenhum jogo aberto no PC" })
+                    } else if ui.capture.busy {
+                        serde_json::json!({ "erro": "a captura está ocupada; tente de novo" })
+                    } else {
+                        sessions.send(game_session::Command::Capture(if gravar { game_capture::Kind::Record } else { game_capture::Kind::Screenshot }));
+                        serde_json::json!({ "ok": true, "status": if gravar { "Gravando" } else { "Captura de tela feita" } })
+                    }
+                }
                 celular::Pedido::Baixar { i, titulo, uri } => {
                     // A biblioteca pode ter mudado desde que o celular a leu: confere pelo título.
                     let i = if i < lib.len() && lib.title(i) == titulo { Some(i) } else { (0..lib.len()).find(|&g| lib.title(g) == titulo) };
@@ -6645,7 +6684,8 @@ unsafe fn run() -> windows::core::Result<()> {
 
         /* A VARIÁVEL DE BORDA. Ver a nota onde ela é declarada: uma linha
          * incondicional aqui seriam centenas de comandos por segundo. */
-        if (ui.screen == layout::Screen::Downloads) != olhando_downloads {
+        let olhando_agora = ui.screen == layout::Screen::Downloads || celular_olhando_ate.is_some_and(|t| Instant::now() < t);
+        if olhando_agora != olhando_downloads {
             olhando_downloads = !olhando_downloads;
             downloads.send(download::Command::Olhando(olhando_downloads));
         }

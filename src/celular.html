@@ -71,7 +71,7 @@ main{padding:4px 16px calc(96px + var(--safe-b))}
 .btn.grande{height:50px;width:100%;font-size:16px;border-radius:14px}
 /* Abas de baixo */
 nav.abas{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;background:rgba(18,21,28,.92);backdrop-filter:blur(14px);border-top:1px solid var(--line);padding:6px 8px calc(6px + var(--safe-b))}
-nav.abas button{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 0;color:var(--tx3);font-size:11.5px;font-weight:600;position:relative}
+nav.abas button{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 0;color:var(--tx3);font-size:11px;font-weight:600;position:relative}
 nav.abas button[aria-selected=true]{color:var(--tx)}
 nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;height:18px;border-radius:9px;background:var(--ac);color:#0b0d12;font-size:11px;font-weight:800;display:none;align-items:center;justify-content:center;padding:0 5px}
 /* Folha do jogo */
@@ -94,6 +94,32 @@ nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;he
 .toast.on{transform:none;opacity:1}
 .toast.erro{background:var(--bad);color:#fff}
 .off{position:fixed;top:calc(8px + var(--safe-t));left:50%;transform:translateX(-50%);z-index:12;background:var(--bad);color:#fff;font-size:12.5px;font-weight:700;padding:6px 12px;border-radius:99px;display:none}
+/* Jogando */
+.agora{background:linear-gradient(160deg,#1c2436,#141823);border:1px solid var(--line);border-radius:20px;padding:18px;margin-bottom:14px}
+.agora .rot2{color:var(--tx3);font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase}
+.agora .nomeJogo{font-size:21px;font-weight:750;margin:6px 0 2px;line-height:1.25}
+.agora .msg{color:var(--tx2);font-size:13.5px;min-height:19px}
+.duas{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}
+.acao{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;height:96px;border-radius:16px;background:var(--card2);font-weight:650;font-size:14px}
+.acao svg{width:28px;height:28px}
+.acao[disabled]{opacity:.4}
+.acao.gravando{background:rgba(255,107,107,.16);color:var(--bad)}
+.ponto{width:10px;height:10px;border-radius:50%;background:var(--bad);display:inline-block;animation:pisca 1.1s infinite}
+@keyframes pisca{50%{opacity:.25}}
+.galeria{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.galeria a{position:relative;aspect-ratio:16/9;border-radius:10px;overflow:hidden;background:var(--card2);display:block}
+.galeria img{width:100%;height:100%;object-fit:cover}
+.galeria .vid{position:absolute;inset:0;display:grid;place-items:center;color:var(--tx2);font-size:11px;font-weight:700}
+.galeria .vid svg{width:26px;height:26px;margin-bottom:2px}
+/* Conquistas */
+.cq{display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
+.cq .ic{position:relative;isolation:isolate;width:52px;height:52px;flex:none;border-radius:12px;background:var(--card2);overflow:hidden;display:grid;place-items:center;color:var(--warn)}
+.cq .ic img{width:100%;height:100%;object-fit:cover}
+.cq .info{flex:1;min-width:0}
+.cq .ct{font-weight:650;font-size:14.5px;line-height:1.3}
+.cq .cd{color:var(--tx2);font-size:13px;line-height:1.35;margin-top:2px}
+.cq .cm{color:var(--tx3);font-size:12px;margin-top:4px}
+.cq .gs{flex:none;font-size:12px;font-weight:800;color:var(--ok);background:rgba(79,209,139,.12);padding:4px 8px;border-radius:8px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -124,6 +150,35 @@ nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;he
   </main>
 </section>
 
+<section id="telaAgora" hidden>
+  <header class="topo"><div class="marca"><h1>Jogando</h1><span class="sub" id="agoraSub"></span></div></header>
+  <main>
+    <div class="agora">
+      <div class="rot2">No PC agora</div>
+      <div class="nomeJogo" id="nomeJogo">—</div>
+      <div class="msg" id="agoraMsg"></div>
+      <div class="duas">
+        <button class="acao" id="btnFoto">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+          Captura de tela
+        </button>
+        <button class="acao" id="btnGravar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg>
+          <span id="txtGravar">Gravar</span>
+        </button>
+      </div>
+    </div>
+    <div class="secao">Capturas recentes</div>
+    <div class="galeria" id="galeria"></div>
+    <div class="vazio" id="galeriaVazia" hidden>Nenhuma captura ainda.</div>
+  </main>
+</section>
+
+<section id="telaConq" hidden>
+  <header class="topo"><div class="marca"><h1>Conquistas</h1><span class="sub">recentes</span></div></header>
+  <main><div id="conqs"></div><div class="vazio" id="conqVazio" hidden>Nenhuma conquista ainda.<br>As que você desbloquear jogando aparecem aqui.</div></main>
+</section>
+
 <section id="telaDl" hidden>
   <header class="topo"><div class="marca"><h1>Downloads</h1><span class="sub" id="dlResumo"></span></div></header>
   <main><div id="dls"></div><div class="vazio" id="dlVazio" hidden>Nada baixando agora.<br>Escolha um jogo na Biblioteca e toque em Baixar.</div></main>
@@ -134,9 +189,17 @@ nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;he
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
     Biblioteca
   </button>
+  <button id="abaAgora" role="tab" aria-selected="false">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6.5" width="19" height="11" rx="5.5"/><path d="M7 10.5v3M5.5 12h3"/><circle cx="16" cy="11" r=".6" fill="currentColor"/><circle cx="17.6" cy="13" r=".6" fill="currentColor"/></svg>
+    Jogando<span class="badge" id="badgeRec" style="background:var(--bad);color:#fff">●</span>
+  </button>
   <button id="abaDl" role="tab" aria-selected="false">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
     Downloads<span class="badge" id="badge"></span>
+  </button>
+  <button id="abaConq" role="tab" aria-selected="false">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M8 6H5v1a3 3 0 0 0 3 3M16 6h3v1a3 3 0 0 1-3 3M12 13v4M8.5 20h7M10 17h4"/></svg>
+    Conquistas
   </button>
 </nav>
 
@@ -266,7 +329,9 @@ function desenharFolha(j, esperando) {
   let corpo = `<div class="ficha"><div class="capa">${capaHtml(j)}</div><div><h2>${esc(j.titulo)}</h2><div class="meta">${esc(j.fonte)}${j.estado === "instalado" ? " · instalado" : j.estado === "baixando" ? ` · baixando ${j.pct}%` : ""}</div></div></div>`;
   if (j.aviso) corpo += `<div class="aviso">${esc(j.aviso)}</div>`;
   if (esperando) corpo += `<div class="carregando">Carregando…</div>`;
-  else if (j.estado === "baixando") {
+  else if (j.estado === "instalado") {
+    corpo += `<button class="btn pri grande" id="jogar">Jogar no PC</button>`;
+  } else if (j.estado === "baixando") {
     corpo += `<button class="btn grande" id="verDl">Ver em Downloads</button>`;
   } else if (j.opcoes && j.opcoes.length) {
     corpo += `<div class="secao">Escolha por onde baixar</div>`;
@@ -280,6 +345,7 @@ function desenharFolha(j, esperando) {
   }
   $("folhaCorpo").innerHTML = corpo;
   const b = $("baixar"); if (b) b.addEventListener("click", () => baixar(j, null, b));
+  const jg = $("jogar"); if (jg) jg.addEventListener("click", () => jogar(j, jg));
   const v = $("verDl"); if (v) v.addEventListener("click", () => { fecharFolha(); irPara("dl"); });
   $("folhaCorpo").querySelectorAll("[data-op]").forEach((btn) => btn.addEventListener("click", () => baixar(j, j.opcoes[+btn.dataset.op].uri, btn)));
 }
@@ -291,6 +357,72 @@ async function baixar(j, uri, botao) {
     toast(v.status || "Download pedido");
     fecharFolha(); irPara("dl");
   } catch (e) { toast(e.message, true); botao.disabled = false; botao.textContent = "Baixar"; }
+}
+
+async function jogar(j, botao) {
+  botao.disabled = true; botao.textContent = "Abrindo…";
+  try {
+    const v = await api("/api/jogar", { i: j.i, titulo: j.titulo });
+    toast(v.status || "Abrindo no PC");
+    fecharFolha(); irPara("agora");
+  } catch (e) { toast(e.message, true); botao.disabled = false; botao.textContent = "Jogar no PC"; }
+}
+
+/* ---------- Jogando: captura e gravação ---------- */
+function quandoTexto(ms) {
+  const d = (Date.now() - ms) / 1000;
+  if (d < 60) return "agora";
+  if (d < 3600) return `há ${Math.floor(d / 60)} min`;
+  if (d < 86400) return `há ${Math.floor(d / 3600)} h`;
+  if (d < 86400 * 7) { const n = Math.floor(d / 86400); return n === 1 ? "ontem" : `há ${n} dias`; }
+  return new Date(ms).toLocaleDateString("pt-BR", { day: "2-digit", month: "short" });
+}
+function tamanhoTexto(b) { return b >= 1e9 ? (b / 1e9).toFixed(1).replace(".", ",") + " GB" : Math.max(1, Math.round(b / 1e6)) + " MB"; }
+
+let agoraEstado = { jogo: null, gravando: false };
+function desenharAgora(v) {
+  agoraEstado = v;
+  $("nomeJogo").textContent = v.jogo || "Nenhum jogo aberto";
+  $("agoraMsg").innerHTML = v.gravando ? `<span class="ponto"></span> Gravando` : esc(v.mensagem || (v.jogo ? "" : "Abra um jogo pela Biblioteca para capturar."));
+  $("btnFoto").disabled = !v.jogo || v.ocupado;
+  $("btnGravar").disabled = (!v.jogo && !v.gravando) || (v.ocupado && !v.gravando);
+  $("btnGravar").classList.toggle("gravando", !!v.gravando);
+  $("txtGravar").textContent = v.gravando ? "Parar gravação" : "Gravar";
+  $("badgeRec").style.display = v.gravando ? "flex" : "none";
+}
+async function puxarAgora() { try { desenharAgora(await api("/api/agora")); } catch (e) {} }
+async function puxarCapturas() {
+  try {
+    const v = await api("/api/capturas");
+    $("galeriaVazia").hidden = v.capturas.length > 0;
+    $("galeria").innerHTML = v.capturas.map((c) => c.tipo === "imagem"
+      ? `<a href="/captura/${esc(c.nome)}" target="_blank" rel="noopener"><img loading="lazy" alt="Captura ${esc(quandoTexto(c.quando))}" src="/miniatura/${esc(c.nome)}"></a>`
+      : `<a href="/captura/${esc(c.nome)}" download><span class="vid"><span style="text-align:center"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><br>${esc(tamanhoTexto(c.tamanho))}</span></span></a>`).join("");
+  } catch (e) {}
+}
+async function capturar(gravar, botao) {
+  botao.disabled = true;
+  try {
+    const v = await api("/api/capturar", { gravar });
+    toast(v.status || "Pronto");
+    setTimeout(() => { puxarAgora(); puxarCapturas(); }, gravar ? 600 : 1800);
+  } catch (e) { toast(e.message, true); }
+  finally { setTimeout(puxarAgora, 300); }
+}
+$("btnFoto").addEventListener("click", () => capturar(false, $("btnFoto")));
+$("btnGravar").addEventListener("click", () => capturar(true, $("btnGravar")));
+
+/* ---------- Conquistas recentes ---------- */
+async function puxarConquistas() {
+  try {
+    const v = await api("/api/conquistas");
+    $("conqVazio").hidden = v.conquistas.length > 0;
+    $("conqs").innerHTML = v.conquistas.map((c) => `<div class="cq">
+      <div class="ic">${c.icone ? `<img loading="lazy" alt="" src="${esc(c.icone)}" onerror="this.remove()">` : ""}<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="position:absolute;z-index:-1"><path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M12 13v4M8.5 20h7"/></svg></div>
+      <div class="info"><div class="ct">${esc(c.titulo)}</div>${c.descricao ? `<div class="cd">${esc(c.descricao)}</div>` : ""}
+      <div class="cm">${esc([c.jogo, c.origem, quandoTexto(c.quando)].filter(Boolean).join(" · "))}</div></div>
+      ${c.gamerscore ? `<span class="gs">${c.gamerscore} G</span>` : ""}</div>`).join("");
+  } catch (e) {}
 }
 
 /* ---------- Downloads ---------- */
@@ -342,22 +474,30 @@ async function puxarDownloads() {
 }
 
 /* ---------- Abas ---------- */
+const TELAS = { bib: ["telaBib", "abaBib"], agora: ["telaAgora", "abaAgora"], dl: ["telaDl", "abaDl"], conq: ["telaConq", "abaConq"] };
+function puxarDaTela(tela) {
+  if (tela === "dl") puxarDownloads();
+  else if (tela === "agora") { puxarAgora(); puxarCapturas(); }
+  else if (tela === "conq") puxarConquistas();
+  else atualizarCartoes();
+}
 function irPara(tela) {
   estado.tela = tela;
-  $("telaBib").hidden = tela !== "bib"; $("telaDl").hidden = tela !== "dl";
-  $("abaBib").setAttribute("aria-selected", tela === "bib"); $("abaDl").setAttribute("aria-selected", tela === "dl");
+  for (const [k, [sec, aba]] of Object.entries(TELAS)) { $(sec).hidden = k !== tela; $(aba).setAttribute("aria-selected", k === tela); }
   window.scrollTo({ top: 0 });
-  if (tela === "dl") puxarDownloads(); else atualizarCartoes();
+  puxarDaTela(tela);
 }
-$("abaBib").addEventListener("click", () => irPara("bib"));
-$("abaDl").addEventListener("click", () => irPara("dl"));
+for (const k of Object.keys(TELAS)) $(TELAS[k][1]).addEventListener("click", () => irPara(k));
 
-// Downloads a cada 2 s com a aba aberta; o selo e os cartões a cada 6 s.
+// Downloads a cada 2 s com a aba aberta; o jogo aberto a cada 3 s; o resto a cada 6-15 s.
 setInterval(() => { if (!document.hidden && estado.tela === "dl") puxarDownloads(); }, 2000);
+setInterval(() => { if (!document.hidden && estado.tela === "agora") puxarAgora(); }, 3000);
 setInterval(() => { if (!document.hidden && estado.tela === "bib") atualizarCartoes(); }, 6000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) (estado.tela === "dl" ? puxarDownloads() : atualizarCartoes()); });
+setInterval(() => { if (!document.hidden && estado.tela === "conq") puxarConquistas(); }, 15000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) puxarDaTela(estado.tela); });
 
 carregar(true);
+puxarAgora();
 </script>
 </body>
 </html>

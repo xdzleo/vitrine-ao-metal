@@ -35,6 +35,12 @@ pub enum Pedido {
     Baixar { i: usize, titulo: String, uri: Option<String> },
     /// A ação da linha de download: a principal (pausar, retomar, tentar de novo) ou cancelar.
     Download { id: u64, cancelar: bool },
+    /// Abrir o jogo instalado `i` no PC, como o Jogar da ficha.
+    Jogar { i: usize, titulo: String },
+    /// O que está aberto agora e se está gravando.
+    Agora,
+    /// Captura de tela (`gravar = false`) ou começar/parar a gravação do jogo aberto.
+    Capturar { gravar: bool },
 }
 
 pub struct Servidor {
@@ -352,6 +358,16 @@ fn atender(conexao: TcpStream, chave: &str, envia: &mpsc::Sender<(Pedido, mpsc::
             titulo: corpo["titulo"].as_str().unwrap_or_default().to_string(),
             uri: corpo["uri"].as_str().filter(|u| !u.is_empty()).map(str::to_string),
         },
+        ("GET", "/api/conquistas") => return json(&conexao, "200 OK", &conquistas_json()),
+        ("GET", "/api/capturas") => return json(&conexao, "200 OK", &capturas_json()),
+        ("GET", c) if c.starts_with("/captura/") => return servir_captura(&conexao, &c["/captura/".len()..]),
+        ("GET", c) if c.starts_with("/miniatura/") => return servir_miniatura(&conexao, &c["/miniatura/".len()..]),
+        ("GET", "/api/agora") => Pedido::Agora,
+        ("POST", "/api/jogar") => Pedido::Jogar {
+            i: corpo["i"].as_u64().map_or(usize::MAX, |v| v as usize),
+            titulo: corpo["titulo"].as_str().unwrap_or_default().to_string(),
+        },
+        ("POST", "/api/capturar") => Pedido::Capturar { gravar: corpo["gravar"].as_bool().unwrap_or(false) },
         ("POST", "/api/download") => {
             // O id vai como texto: 64 bits não cabem num número do JavaScript.
             let Some(id) = corpo["id"].as_str().and_then(|s| s.parse().ok()) else {
@@ -418,6 +434,128 @@ pub fn download_json(l: &crate::layout::DownloadRow) -> serde_json::Value {
     })
 }
 
+fn raiz_vitrine() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Vitrine")
+}
+
+/* AS CONQUISTAS RECENTES: o Tungsten só as mostrava na notificação, e nada guardava a
+ * lista. As últimas 50 ficam em `conquistas-recentes.json`, a mais nova primeiro, com o
+ * jogo e a hora; o celular lê o arquivo direto, sem passar pela tela. */
+const CONQUISTAS: &str = "conquistas-recentes.json";
+const MAX_CONQUISTAS: usize = 50;
+static GRAVANDO_CONQUISTAS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Guarda uma conquista que acabou de sair na tela. As de teste e de prévia não entram.
+pub fn lembrar_conquista(e: &crate::achievement_watch::Earned, jogo: &str) {
+    if e.key.starts_with("teste-") || e.key == "preview-only" || e.title.trim().is_empty() { return; }
+    let _trava = GRAVANDO_CONQUISTAS.lock().unwrap_or_else(|e| e.into_inner());
+    let arquivo = raiz_vitrine().join(CONQUISTAS);
+    let mut lista: Vec<serde_json::Value> = std::fs::read(&arquivo).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // A mesma conquista confirmada depois (Xbox) não aparece duas vezes.
+    lista.retain(|c| c["chave"].as_str() != Some(e.key.as_str()));
+    let quando = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let origem = if e.key.starts_with("xbox:") || e.xbox_title.is_some() { "Xbox" }
+        else if e.key.starts_with("retro") { "RetroAchievements" } else { "Steam" };
+    lista.insert(0, serde_json::json!({
+        "chave": e.key, "titulo": e.title, "descricao": e.description, "icone": e.icon_url,
+        "gamerscore": e.gamerscore, "jogo": jogo, "quando": quando, "origem": origem,
+    }));
+    lista.truncate(MAX_CONQUISTAS);
+    let temp = arquivo.with_extension("json.tmp");
+    if std::fs::write(&temp, serde_json::to_vec(&lista).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&temp, &arquivo);
+    }
+}
+
+fn conquistas_json() -> serde_json::Value {
+    let lista: Vec<serde_json::Value> = std::fs::read(raiz_vitrine().join(CONQUISTAS)).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    serde_json::json!({ "conquistas": lista })
+}
+
+/* AS CAPTURAS são os arquivos que o Tungsten já grava (`game_capture::path`): imagens em
+ * `Imagens\Vitrine` (.png) e vídeos em `Vídeos\Vitrine` (.mkv), com o instante no nome. */
+fn pasta_conhecida(imagens: bool) -> Option<std::path::PathBuf> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+    let id = if imagens { FOLDERID_Pictures } else { FOLDERID_Videos };
+    unsafe {
+        let valor = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
+        let texto = valor.to_string().ok();
+        CoTaskMemFree(Some(valor.0.cast()));
+        texto.map(|t| std::path::PathBuf::from(t).join("Vitrine"))
+    }
+}
+
+/// Só `Tungsten-<números>.png` ou `.mkv`: o nome vem do celular e não sai da pasta.
+fn nome_de_captura(nome: &str) -> Option<(&str, bool)> {
+    let (base, ext) = nome.rsplit_once('.')?;
+    let numeros = base.strip_prefix("Tungsten-")?;
+    if numeros.is_empty() || numeros.len() > 24 || !numeros.chars().all(|c| c.is_ascii_digit()) { return None; }
+    match ext { "png" => Some((nome, true)), "mkv" => Some((nome, false)), _ => None }
+}
+
+fn capturas_json() -> serde_json::Value {
+    let mut todas: Vec<(u128, serde_json::Value)> = Vec::new();
+    for imagens in [true, false] {
+        let Some(pasta) = pasta_conhecida(imagens) else { continue };
+        for e in std::fs::read_dir(pasta).into_iter().flatten().flatten() {
+            let nome = e.file_name().to_string_lossy().into_owned();
+            let Some((_, imagem)) = nome_de_captura(&nome) else { continue };
+            let tamanho = e.metadata().map(|m| m.len()).unwrap_or(0);
+            // Gravação ainda aberta (ou vazia) não entra.
+            if tamanho == 0 { continue; }
+            let nanos: u128 = nome.trim_start_matches("Tungsten-").split('.').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            todas.push((nanos, serde_json::json!({
+                "nome": nome, "tipo": if imagem { "imagem" } else { "video" }, "tamanho": tamanho,
+                "quando": (nanos / 1_000_000) as u64,
+            })));
+        }
+    }
+    todas.sort_by(|a, b| b.0.cmp(&a.0));
+    serde_json::json!({ "capturas": todas.into_iter().take(60).map(|(_, v)| v).collect::<Vec<_>>() })
+}
+
+fn servir_captura(mut conexao: &TcpStream, nome: &str) -> std::io::Result<()> {
+    let Some((nome, imagem)) = nome_de_captura(nome) else { return responder(conexao, "404 Not Found", "text/plain", "", b"nao achei") };
+    let Some(arquivo) = pasta_conhecida(imagem).map(|p| p.join(nome)) else { return responder(conexao, "404 Not Found", "text/plain", "", b"nao achei") };
+    let Ok(mut f) = std::fs::File::open(&arquivo) else { return responder(conexao, "404 Not Found", "text/plain", "", b"nao achei") };
+    let tamanho = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let (tipo, disposicao) = if imagem { ("image/png", "inline") } else { ("video/x-matroska", "attachment") };
+    // O arquivo vai em pedaços: um vídeo de minutos tem centenas de MB.
+    let _ = conexao.set_write_timeout(Some(Duration::from_secs(60)));
+    write!(conexao, "HTTP/1.1 200 OK\r\nContent-Type: {tipo}\r\nContent-Length: {tamanho}\r\nContent-Disposition: {disposicao}; filename=\"{nome}\"\r\nCache-Control: private, max-age=86400\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")?;
+    std::io::copy(&mut f, &mut conexao)?;
+    conexao.flush()
+}
+
+/* A MINIATURA DA GALERIA: a captura é um PNG 4K de 11 MB, e a galeria no celular baixaria
+ * dezenas deles. Uma cópia de 480×270 em JPEG (uns 30 KB) fica em `miniaturas\`, feita na
+ * primeira vez que o celular pede, pelo WIC do Windows (o mesmo das artes dos atalhos). */
+fn miniatura(nome: &str) -> Option<std::path::PathBuf> {
+    let (nome, true) = nome_de_captura(nome)? else { return None };
+    let pasta = raiz_vitrine().join("miniaturas");
+    let destino = pasta.join(format!("{}.jpg", nome.trim_end_matches(".png")));
+    if destino.is_file() { return Some(destino); }
+    let bytes = std::fs::read(pasta_conhecida(true)?.join(nome)).ok()?;
+    crate::covers::init_com();
+    let (w, h) = (480u32, 270u32);
+    let rgba = crate::covers::decode_to_rgba(&bytes, w, h).ok()?;
+    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    std::fs::create_dir_all(&pasta).ok()?;
+    let temp = destino.with_extension("tmp");
+    if !crate::atalhos::gravar_jpeg(&temp, w, h, &rgb) { let _ = std::fs::remove_file(&temp); return None; }
+    std::fs::rename(&temp, &destino).ok()?;
+    Some(destino)
+}
+
+fn servir_miniatura(conexao: &TcpStream, nome: &str) -> std::io::Result<()> {
+    match miniatura(nome).and_then(|m| std::fs::read(m).ok()) {
+        Some(jpeg) => responder(conexao, "200 OK", "image/jpeg", "", &jpeg),
+        None => responder(conexao, "404 Not Found", "text/plain", "", b"sem miniatura"),
+    }
+}
+
 const ICONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="22" fill="#0b0d12"/><path d="M22 28h52M48 28v44" stroke="#7aa7ff" stroke-width="10" stroke-linecap="round"/></svg>"##;
 
 #[cfg(test)]
@@ -474,6 +612,9 @@ mod tests {
                     Pedido::Downloads => serde_json::json!({ "ativos": 1, "downloads": [{ "id": "18446744073709551615", "titulo": "Hollow Knight", "rotulo": "BAIXANDO", "tamanho": "4,2 de 9,0 GB", "percentual": "46,7%", "velocidade": "18,4 MB/s", "falta": "faltam 4 min", "motivo": "", "caminho": "direto", "fracao": 0.467, "cor": 0 }] }),
                     Pedido::Baixar { i, titulo, uri } => serde_json::json!({ "ok": true, "status": format!("{titulo} ({i}) pedido, uri={uri:?}") }),
                     Pedido::Download { id, cancelar } => serde_json::json!({ "ok": true, "id": id.to_string(), "cancelar": cancelar }),
+                    Pedido::Jogar { titulo, .. } => serde_json::json!({ "ok": true, "status": format!("Abrindo {titulo} no PC") }),
+                    Pedido::Agora => serde_json::json!({ "jogo": "Hollow Knight", "gravando": false, "ocupado": false, "mensagem": "" }),
+                    Pedido::Capturar { gravar } => serde_json::json!({ "ok": true, "status": if gravar { "Gravando" } else { "Captura de tela feita" } }),
                 };
                 let _ = r.send(v);
             }
@@ -492,6 +633,28 @@ mod tests {
         assert!(conferir_codigo("123456", "123456").is_err(), "travado: nem o certo entra");
         *ERROS.lock().unwrap() = (0, None);
         assert_eq!(conferir_codigo("12 34 56", "123456"), Ok(true));
+    }
+
+    #[test]
+    fn so_capturas_do_tungsten_saem_da_pasta() {
+        assert_eq!(nome_de_captura("Tungsten-1794619066389362800.png"), Some(("Tungsten-1794619066389362800.png", true)));
+        assert_eq!(nome_de_captura("Tungsten-17.mkv").map(|n| n.1), Some(false));
+        for ruim in ["..\\..\\x.png", "Tungsten-12.capture.log", "Tungsten-.png", "Tungsten-1a.png", "outro-1.png", "Tungsten-1.png/..", "Tungsten-1.exe"] {
+            assert_eq!(nome_de_captura(ruim), None, "{ruim}");
+        }
+    }
+
+    /// A miniatura de uma captura de verdade deste PC sai pequena e é JPEG.
+    #[test]
+    #[ignore = "lê as capturas em Imagens\\Vitrine deste PC"]
+    fn a_miniatura_e_pequena() {
+        let pasta = pasta_conhecida(true).expect("sem Imagens");
+        let nome = std::fs::read_dir(pasta).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.ends_with(".png") && nome_de_captura(n).is_some()).expect("nenhuma captura");
+        let m = miniatura(&nome).expect("não fiz a miniatura");
+        let b = std::fs::read(&m).unwrap();
+        println!("{} -> {} bytes", nome, b.len());
+        assert!(b.starts_with(&[0xFF, 0xD8]) && b.len() < 200_000);
     }
 
     #[test]

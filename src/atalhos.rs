@@ -284,7 +284,7 @@ fn cobrir(src: &[u8], sw: u32, sh: u32, w: u32, h: u32, luz: f32) -> Vec<u8> {
 }
 
 /// Grava RGB (`w`×`h`) como JPEG, pelo WIC do Windows.
-fn gravar_jpeg(caminho: &Path, w: u32, h: u32, rgb: &[u8]) -> bool {
+pub(crate) fn gravar_jpeg(caminho: &Path, w: u32, h: u32, rgb: &[u8]) -> bool {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::GENERIC_WRITE;
     use windows::Win32::Graphics::Imaging::*;
