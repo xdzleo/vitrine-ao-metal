@@ -110,6 +110,7 @@ mod conquistas_extra;
 mod classic_art;
 mod installed_package;
 mod celular;
+mod processos;
 mod loja_windows;
 #[cfg(test)]
 mod scroll_regression_tests;

@@ -363,6 +363,17 @@ fn atender(conexao: TcpStream, chave: &str, envia: &mpsc::Sender<(Pedido, mpsc::
         ("GET", c) if c.starts_with("/captura/") => return servir_captura(&conexao, &c["/captura/".len()..]),
         ("GET", c) if c.starts_with("/miniatura/") => return servir_miniatura(&conexao, &c["/miniatura/".len()..]),
         ("GET", "/api/agora") => Pedido::Agora,
+        // O gerenciador de tarefas não passa pela tela: lê e encerra direto (ver `processos.rs`).
+        ("GET", "/api/processos") => return json(&conexao, "200 OK", &crate::processos::listar()),
+        ("POST", "/api/encerrar") => {
+            let exe = corpo["exe"].as_str().unwrap_or_default();
+            let pids: Vec<u32> = corpo["pids"].as_array().into_iter().flatten().filter_map(|p| p.as_u64()).map(|p| p as u32).take(512).collect();
+            return match crate::processos::encerrar(exe, &pids) {
+                Ok((n, 0)) => json(&conexao, "200 OK", &serde_json::json!({ "ok": true, "status": if n == 1 { format!("{exe} encerrado") } else { format!("{n} processos de {exe} encerrados") } })),
+                Ok((n, f)) => json(&conexao, "200 OK", &serde_json::json!({ "ok": true, "status": format!("{n} encerrados; {f} o Windows não deixou encerrar") })),
+                Err(e) => json(&conexao, "422 Unprocessable Entity", &serde_json::json!({ "erro": e })),
+            };
+        }
         ("POST", "/api/jogar") => Pedido::Jogar {
             i: corpo["i"].as_u64().map_or(usize::MAX, |v| v as usize),
             titulo: corpo["titulo"].as_str().unwrap_or_default().to_string(),

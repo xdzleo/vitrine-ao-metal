@@ -120,6 +120,26 @@ nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;he
 .cq .cd{color:var(--tx2);font-size:13px;line-height:1.35;margin-top:2px}
 .cq .cm{color:var(--tx3);font-size:12px;margin-top:4px}
 .cq .gs{flex:none;font-size:12px;font-weight:800;color:var(--ok);background:rgba(79,209,139,.12);padding:4px 8px;border-radius:8px}
+/* PC: gerenciador de tarefas */
+.medidores{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
+.med{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px}
+.med .ml{color:var(--tx3);font-size:12px;font-weight:700;letter-spacing:.5px;text-transform:uppercase}
+.med .mv{font-size:22px;font-weight:750;margin:4px 0 8px}
+.med .mv small{font-size:13px;color:var(--tx2);font-weight:600}
+.med .mb{height:6px;border-radius:9px;background:var(--card2);overflow:hidden}
+.med .mb i{display:block;height:100%;background:var(--ac);transition:width .6s}
+.pr{background:var(--card);border:1px solid var(--line);border-radius:12px;margin-bottom:8px;overflow:hidden}
+.pr>button{width:100%;display:flex;align-items:center;gap:10px;padding:11px 12px;text-align:left}
+.pr .pn{flex:1;min-width:0}
+.pr .pt{font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pr .ps{color:var(--tx3);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.pr .pv{flex:none;text-align:right;font-size:12.5px;color:var(--tx2);font-variant-numeric:tabular-nums;line-height:1.35}
+.pr .pv b{color:var(--tx);font-weight:650}
+.pr .pv b.quente{color:var(--warn)}
+.pr .mais2{display:none;padding:0 12px 12px;gap:8px;align-items:center}
+.pr.aberto .mais2{display:flex}
+.pr .mais2 span{flex:1;color:var(--tx3);font-size:12.5px}
+.btn.encerrar{background:var(--bad);color:#fff}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -179,6 +199,24 @@ nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;he
   <main><div id="conqs"></div><div class="vazio" id="conqVazio" hidden>Nenhuma conquista ainda.<br>As que você desbloquear jogando aparecem aqui.</div></main>
 </section>
 
+<section id="telaPc" hidden>
+  <header class="topo">
+    <div class="marca"><h1>PC</h1><span class="sub" id="pcSub"></span></div>
+    <label class="busca">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="buscaPc" type="search" placeholder="Filtrar processos" autocomplete="off">
+    </label>
+  </header>
+  <main>
+    <div class="medidores">
+      <div class="med"><div class="ml">CPU</div><div class="mv" id="cpuV">—</div><div class="mb"><i id="cpuB" style="width:0"></i></div></div>
+      <div class="med"><div class="ml">Memória</div><div class="mv" id="memV">—</div><div class="mb"><i id="memB" style="width:0"></i></div></div>
+    </div>
+    <div class="secao" id="secApps">Aplicativos</div><div id="apps"></div>
+    <div class="secao" id="secFundo">Em segundo plano</div><div id="fundo"></div>
+  </main>
+</section>
+
 <section id="telaDl" hidden>
   <header class="topo"><div class="marca"><h1>Downloads</h1><span class="sub" id="dlResumo"></span></div></header>
   <main><div id="dls"></div><div class="vazio" id="dlVazio" hidden>Nada baixando agora.<br>Escolha um jogo na Biblioteca e toque em Baixar.</div></main>
@@ -196,6 +234,10 @@ nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;he
   <button id="abaDl" role="tab" aria-selected="false">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
     Downloads<span class="badge" id="badge"></span>
+  </button>
+  <button id="abaPc" role="tab" aria-selected="false">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4M7 12l2.5-3 2.5 2 3-4 2 2"/></svg>
+    PC
   </button>
   <button id="abaConq" role="tab" aria-selected="false">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M8 6H5v1a3 3 0 0 0 3 3M16 6h3v1a3 3 0 0 1-3 3M12 13v4M8.5 20h7M10 17h4"/></svg>
@@ -425,6 +467,53 @@ async function puxarConquistas() {
   } catch (e) {}
 }
 
+/* ---------- PC: gerenciador de tarefas ---------- */
+const pcAbertos = new Set();
+let pcUltimo = null;
+function memTexto(b) { return b >= 1e9 ? (b / 1e9).toFixed(1).replace(".", ",") + " GB" : Math.round(b / 1e6) + " MB"; }
+function linhaPc(g) {
+  const sub = g.titulo && g.titulo !== g.nome ? g.titulo : g.exe + (g.quantos > 1 ? ` · ${g.quantos} processos` : "");
+  const cpu = g.cpu.toFixed(1).replace(".", ",");
+  return `<div class="pr${pcAbertos.has(g.exe) ? " aberto" : ""}" data-exe="${esc(g.exe)}">
+    <button class="abrirPr"><div class="pn"><div class="pt">${esc(g.nome)}</div><div class="ps">${esc(sub)}</div></div>
+    <div class="pv"><b class="${g.cpu >= 20 ? "quente" : ""}">${cpu}%</b><br>${memTexto(g.memoria)}</div></button>
+    <div class="mais2"><span>${g.protegido ? "Do Windows ou do Tungsten: não dá para encerrar daqui." : esc(g.exe) + (g.quantos > 1 ? ` · ${g.quantos} processos` : "")}</span>
+    ${g.protegido ? "" : `<button class="btn encerrar" data-encerrar="${esc(g.exe)}">Encerrar</button>`}</div></div>`;
+}
+function desenharPc() {
+  const v = pcUltimo; if (!v) return;
+  $("cpuV").textContent = v.cpu.toFixed(0) + "%"; $("cpuB").style.width = v.cpu + "%";
+  const usada = v.memoria_usada, total = v.memoria_total || 1;
+  $("memV").innerHTML = `${(usada / 1e9).toFixed(1).replace(".", ",")} <small>de ${(total / 1e9).toFixed(0)} GB</small>`;
+  $("memB").style.width = (usada / total * 100) + "%";
+  $("pcSub").textContent = v.quantos + " processos";
+  const f = $("buscaPc").value.trim().toLowerCase();
+  const ok = (g) => !f || (g.nome + " " + g.exe + " " + g.titulo).toLowerCase().includes(f);
+  const apps = v.processos.filter((g) => g.app && ok(g)), fundo = v.processos.filter((g) => !g.app && ok(g));
+  $("secApps").textContent = `Aplicativos (${apps.length})`; $("secFundo").textContent = `Em segundo plano (${fundo.length})`;
+  $("apps").innerHTML = apps.map(linhaPc).join("");
+  $("fundo").innerHTML = fundo.map(linhaPc).join("");
+}
+async function puxarPc() { try { pcUltimo = await api("/api/processos"); desenharPc(); } catch (e) {} }
+$("buscaPc").addEventListener("input", desenharPc);
+$("telaPc").addEventListener("click", async (e) => {
+  const enc = e.target.closest("[data-encerrar]");
+  if (enc) {
+    const exe = enc.dataset.encerrar, g = pcUltimo.processos.find((x) => x.exe === exe);
+    if (!g || !confirm(`Encerrar ${g.nome}${g.quantos > 1 ? ` (${g.quantos} processos)` : ""}?\nO que não foi salvo nele se perde.`)) return;
+    enc.disabled = true; enc.textContent = "Encerrando…";
+    try { const v = await api("/api/encerrar", { exe, pids: g.pids }); toast(v.status); pcAbertos.delete(exe); setTimeout(puxarPc, 500); }
+    catch (err) { toast(err.message, true); enc.disabled = false; enc.textContent = "Encerrar"; }
+    return;
+  }
+  const linha = e.target.closest(".abrirPr");
+  if (linha) {
+    const pr = linha.closest(".pr"), exe = pr.dataset.exe;
+    if (pcAbertos.has(exe)) pcAbertos.delete(exe); else pcAbertos.add(exe);
+    pr.classList.toggle("aberto");
+  }
+});
+
 /* ---------- Downloads ---------- */
 function principal(rot) {
   switch (rot) {
@@ -474,11 +563,12 @@ async function puxarDownloads() {
 }
 
 /* ---------- Abas ---------- */
-const TELAS = { bib: ["telaBib", "abaBib"], agora: ["telaAgora", "abaAgora"], dl: ["telaDl", "abaDl"], conq: ["telaConq", "abaConq"] };
+const TELAS = { bib: ["telaBib", "abaBib"], agora: ["telaAgora", "abaAgora"], dl: ["telaDl", "abaDl"], pc: ["telaPc", "abaPc"], conq: ["telaConq", "abaConq"] };
 function puxarDaTela(tela) {
   if (tela === "dl") puxarDownloads();
   else if (tela === "agora") { puxarAgora(); puxarCapturas(); }
   else if (tela === "conq") puxarConquistas();
+  else if (tela === "pc") puxarPc();
   else atualizarCartoes();
 }
 function irPara(tela) {
@@ -492,6 +582,7 @@ for (const k of Object.keys(TELAS)) $(TELAS[k][1]).addEventListener("click", () 
 // Downloads a cada 2 s com a aba aberta; o jogo aberto a cada 3 s; o resto a cada 6-15 s.
 setInterval(() => { if (!document.hidden && estado.tela === "dl") puxarDownloads(); }, 2000);
 setInterval(() => { if (!document.hidden && estado.tela === "agora") puxarAgora(); }, 3000);
+setInterval(() => { if (!document.hidden && estado.tela === "pc") puxarPc(); }, 2000);
 setInterval(() => { if (!document.hidden && estado.tela === "bib") atualizarCartoes(); }, 6000);
 setInterval(() => { if (!document.hidden && estado.tela === "conq") puxarConquistas(); }, 15000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) puxarDaTela(estado.tela); });
