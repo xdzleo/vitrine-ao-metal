@@ -59,6 +59,7 @@ impl Servidor {
         let chave = chave();
         let ouvinte = TcpListener::bind(("0.0.0.0", PORTA)).map_err(|e| eprintln!("celular: porta {PORTA}: {e}")).ok()?;
         let (envia, pedidos) = mpsc::channel();
+        let _ = std::thread::Builder::new().name("vitrine-celular-firewall".into()).spawn(liberar_no_firewall);
         let endereco_curto = format!("http://{}:{PORTA}", ip_local().map_or("localhost".into(), |ip| ip.to_string()));
         let endereco = format!("{endereco_curto}/?t={chave}");
         let codigo = codigo(&chave);
@@ -77,6 +78,26 @@ impl Servidor {
     /// O próximo pedido do celular, se houver. A tela chama a cada volta do laço.
     pub fn proximo(&self) -> Option<(Pedido, mpsc::Sender<serde_json::Value>)> {
         self.pedidos.try_recv().ok()
+    }
+}
+
+/// A regra do firewall para o celular, quando falta.
+///
+/// O INSTALADOR CRIA A REGRA, MAS A ATUALIZAÇÃO PELO MENU NÃO RODA O INSTALADOR: quem veio
+/// de uma versão anterior pelo Dashboard ficaria com o celular barrado pelo Windows. O
+/// Tungsten abre como administrador (`elevacao.rs`), então ele mesmo cria a regra: porta
+/// 8370, só a sub-rede local, o mesmo nome do instalador (que a apaga ao desinstalar).
+fn liberar_no_firewall() {
+    use std::os::windows::process::CommandExt;
+    const NOME: &str = "name=Tungsten (celular)";
+    let netsh = |args: &[&str]| std::process::Command::new("netsh").args(args)
+        .creation_flags(0x0800_0000).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    if netsh(&["advfirewall", "firewall", "show", "rule", NOME]).is_ok_and(|s| s.success()) { return; }
+    let porta = format!("localport={PORTA}");
+    match netsh(&["advfirewall", "firewall", "add", "rule", NOME, "dir=in", "action=allow", "protocol=TCP", &porta, "remoteip=localsubnet", "profile=any"]) {
+        Ok(s) if s.success() => eprintln!("celular: regra do firewall criada"),
+        _ => eprintln!("celular: sem permissão para criar a regra do firewall"),
     }
 }
 
