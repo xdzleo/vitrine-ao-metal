@@ -109,6 +109,7 @@ mod retro;
 mod conquistas_extra;
 mod classic_art;
 mod installed_package;
+mod loja_windows;
 #[cfg(test)]
 mod scroll_regression_tests;
 mod layout;
@@ -5019,7 +5020,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     let i = nova.push(&p.titulo, library::Source::Xbox, 0, 0);
                     nova.set_target(i, &format!("{}{}", xbox_loja::PREFIXO, p.id));
                     nova.set_cover_key(i, &p.capa);
-                    if xbox_loja::instalado(&p.titulo) { nova.baixando[i] = library::INSTALADO; }
+                    // Instalado pelo Tungsten (pasta dele) ou pela Loja do Windows.
+                    if xbox_loja::instalado(&p.titulo) || xbox_loja::pela_loja(p).is_some() { nova.baixando[i] = library::INSTALADO; }
                 }
                 lib = nova;
                 order = lib.sorted_by_title();
@@ -6249,9 +6251,39 @@ unsafe fn run() -> windows::core::Result<()> {
                         if lib.target(game).starts_with(xbox_loja::PREFIXO) =>
                     {
                         let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
-                        let so_no_app = (lib.baixando[game] == library::INSTALADO)
-                            .then(|| xbox_loja::so_pelo_app_xbox(&xbox_loja::pasta_do_jogo(lib.title(game)))).flatten();
-                        if let Some(motivo) = so_no_app {
+                        let produto = loja_produtos.iter().find(|p| p.id == id).cloned();
+                        // Instalado pela Loja do Windows: abre pelo Windows, com o runtime e o
+                        // anti-cheat originais. Só o pacote marcador (Ubisoft+, EA Play) vai ao app Xbox.
+                        let da_loja = produto.as_ref().and_then(xbox_loja::pela_loja);
+                        let so_no_app = match &da_loja {
+                            Some((_, pasta)) => xbox_loja::marcador(pasta).and_then(|_| xbox_loja::so_pelo_app_xbox(pasta)),
+                            None => (lib.baixando[game] == library::INSTALADO)
+                                .then(|| xbox_loja::so_pelo_app_xbox(&xbox_loja::pasta_do_jogo(lib.title(game)))).flatten(),
+                        };
+                        if so_no_app.is_none() && da_loja.is_some() {
+                            let (alvo_pacote, pasta) = da_loja.clone().expect("conferido acima");
+                            lib.baixando[game] = library::INSTALADO;
+                            // `title_id` lê o `MicrosoftGame.Config` ao lado do executável dado.
+                            let xbox_id = xbox_loja::title_id(&pasta.join("MicrosoftGame.Config"));
+                            if let Some(t) = xbox_id { lib.title_id[game] = t; }
+                            let alvo_lib = lib.target(game).to_owned();
+                            let jogo = game_session::Game {
+                                target: alvo_pacote, name: lib.title(game).to_owned(), steam_id: 0,
+                                xbox_id, xbox_account: service.account_id(),
+                            };
+                            ui.status = format!("Abrindo {}...", jogo.name);
+                            bridge.send(ui_bridge::Command::Watch { name: jogo.name.clone(), target: jogo.target.clone(), steam_id: 0 });
+                            last_game = Some(jogo.clone());
+                            save_jogando = save_lev.as_ref().filter(|l| l.jogo.alvo == alvo_lib && !l.fontes.is_empty()).map(|l| l.jogo.clone());
+                            match save_a_aplicar(save_lev.as_ref(), &alvo_lib, ui.save_escolha) {
+                                Some(s) => {
+                                    ui.status = format!("enviando o save de {} para a nuvem do Xbox…", jogo.name);
+                                    save_pendente = Some(jogo);
+                                    saves.send(saves::Comando::Aplicar { jogo: s, escolha: ui.save_escolha, origem: save_lev.as_ref().and_then(|l| l.fontes.get(ui.save_escolha)).map(|f| f.origem) });
+                                }
+                                None => sessions.send(game_session::Command::Launch(jogo)),
+                            }
+                        } else if let Some(motivo) = so_no_app {
                             // Anti-cheat ou pacote marcador: só pelo caminho oficial
                             // (ver `xbox_loja::anti_cheat` e `xbox_loja::marcador`).
                             if xbox_loja::tem_app_xbox() {
@@ -6269,9 +6301,19 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.status = format!("{}: {}", lib.title(game), if pausar { "pausando" } else { "retomando" });
                             loja.send(xbox_loja::Comando::Pausar(id, pausar));
                         } else if lib.baixando[game] > 100 {
-                            loja.send(xbox_loja::Comando::Baixar { id, titulo: lib.title(game).to_string(), pasta: xbox_loja::pasta_de_jogos() });
+                            // Pela Loja do Windows, como o app Xbox; sem a família do pacote no
+                            // catálogo, pelo caminho direto de antes.
+                            match produto.map(|p| p.familia).filter(|f| !f.is_empty()) {
+                                Some(familia) => {
+                                    loja.send(xbox_loja::Comando::BaixarPelaLoja { id, familia });
+                                    ui.status = format!("{}: pedindo à Loja do Windows", lib.title(game));
+                                }
+                                None => {
+                                    loja.send(xbox_loja::Comando::Baixar { id, titulo: lib.title(game).to_string(), pasta: xbox_loja::pasta_de_jogos() });
+                                    ui.status = format!("{}: baixando direto do Xbox", lib.title(game));
+                                }
+                            }
                             lib.baixando[game] = 0;
-                            ui.status = format!("{}: baixando direto do Xbox", lib.title(game));
                         }
                     }
                     layout::DetailAction::Play | layout::DetailAction::Download => {
@@ -6370,6 +6412,14 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.motion.press();
                         }
                         ui.download_sheet = false;
+                    }
+                    layout::DetailAction::Delete if lib.target(game).starts_with(xbox_loja::PREFIXO)
+                        && loja_produtos.iter().find(|p| lib.target(game).ends_with(&format!(":{}", p.id))).and_then(xbox_loja::pela_loja).is_some() =>
+                    {
+                        // Instalado pela Loja do Windows: quem desinstala é o Windows.
+                        launch::hand_to_system("ms-settings:appsfeatures");
+                        ui.detail_action = 0;
+                        ui.status = format!("{} foi instalado pela Loja do Windows: desinstale em Aplicativos instalados", lib.title(game));
                     }
                     layout::DetailAction::Delete if lib.target(game).starts_with(xbox_loja::PREFIXO) => {
                         let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();

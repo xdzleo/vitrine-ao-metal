@@ -36,6 +36,9 @@ pub struct Produto {
     pub game_pass: bool,
     /// A conta da loja que tem o jogo (a biblioteca junta todas).
     pub conta: String,
+    /// A família do pacote de PC (`Microsoft.Fairlightbasegame_8wekyb3d8bbwe`): é por ela
+    /// que se sabe se a Loja do Windows já instalou o jogo (ver `loja_windows`).
+    pub familia: String,
 }
 
 /// Onde um download está.
@@ -77,6 +80,8 @@ pub enum Comando {
     /// Confere, para cada (id, título) instalado, se a loja tem versão mais nova.
     Atualizacoes(Vec<(String, String)>),
     Baixar { id: String, titulo: String, pasta: PathBuf },
+    /// Pede o jogo à Loja do Windows, como o app Xbox (ver `loja_windows`). É o Baixar da ficha.
+    BaixarPelaLoja { id: String, familia: String },
     Pausar(String, bool),
     /// Para o download e esquece a linha (o que já baixou fica, e retoma depois).
     Cancelar(String),
@@ -285,6 +290,8 @@ impl Servico {
         let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();
         let compartilhado = retrato.clone();
         let processos: Arc<Mutex<HashMap<String, (std::process::ChildStdin, u32)>>> = Arc::default();
+        // Os downloads que estão com a Loja do Windows (os outros são processos do xodus).
+        let pela_loja: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
         let _ = std::thread::Builder::new().name("vitrine-loja".into()).spawn(move || {
             let publicar = |muda: &dyn Fn(&mut Retrato)| {
                 let mut r = compartilhado.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,6 +362,16 @@ impl Servico {
                         let _ = std::thread::Builder::new().name("vitrine-loja-download".into())
                             .spawn(move || baixar(&cli, &id, &titulo, &pasta, &compartilhado, &processos));
                     }
+                    Comando::BaixarPelaLoja { id, familia } => {
+                        if !pela_loja.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone()) { continue; }
+                        let (compartilhado, pela_loja) = (compartilhado.clone(), pela_loja.clone());
+                        let _ = std::thread::Builder::new().name("vitrine-loja-windows".into())
+                            .spawn(move || baixar_pela_loja(&id, &familia, &compartilhado, &pela_loja));
+                    }
+                    Comando::Cancelar(id) if pela_loja.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) => {
+                        publicar(&|r| { r.downloads.remove(&id); });
+                        crate::loja_windows::cancelar(&id);
+                    }
                     Comando::Cancelar(id) => {
                         let pid = processos.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).map(|p| p.1);
                         publicar(&|r| { r.downloads.remove(&id); });
@@ -385,6 +402,9 @@ impl Servico {
                             }),
                             Err(motivo) => publicar(&|r| r.aviso = format!("{titulo}: {motivo}")),
                         }
+                    }
+                    Comando::Pausar(id, pausar) if pela_loja.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) => {
+                        crate::loja_windows::pausar(&id, pausar);
                     }
                     Comando::Pausar(id, pausar) => {
                         if let Some((stdin, _)) = processos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
@@ -682,9 +702,40 @@ fn produtos_do_catalogo(raiz: &serde_json::Value, game_pass: &HashMap<&str, bool
             .and_then(|i| i["Uri"].as_str())
             .map(|u| if u.starts_with("//") { format!("https:{u}") } else { u.to_string() })
             .unwrap_or_default();
-        saida.push(Produto { id: id.to_string(), titulo, capa, game_pass: game_pass.get(id).copied().unwrap_or(false), conta: String::new() });
+        let familia = p["Properties"]["PackageFamilyName"].as_str().unwrap_or_default().to_string();
+        saida.push(Produto { id: id.to_string(), titulo, capa, game_pass: game_pass.get(id).copied().unwrap_or(false), conta: String::new(), familia });
     }
     saida
+}
+
+/// O jogo pedido à Loja do Windows, com o andamento na mesma linha de download.
+fn baixar_pela_loja(id: &str, familia: &str, retrato: &Arc<Mutex<(u64, Retrato)>>, pela_loja: &Arc<Mutex<std::collections::HashSet<String>>>) {
+    let mudar = |muda: &dyn Fn(&mut Andamento)| {
+        let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
+        muda(r.1.downloads.entry(id.to_string()).or_default());
+        r.0 += 1;
+        drop(r);
+        crate::wake::notify();
+    };
+    mudar(&|a| { *a = Andamento { etapa: "pedindo à Loja do Windows".into(), ..Default::default() }; });
+    let ativo = || pela_loja.lock().unwrap_or_else(|e| e.into_inner()).contains(id);
+    let passo = |p: crate::loja_windows::Passo| mudar(&move |a| {
+        a.pct = p.pct; a.etapa = p.etapa.into(); a.bytes_por_segundo = p.bytes_por_segundo; a.pausado = p.pausado;
+    });
+    let fim = crate::loja_windows::baixar(id, familia, &passo, &ativo);
+    // Cancelado: a linha já sumiu da tela e não deve voltar como erro.
+    if !pela_loja.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
+        return;
+    }
+    match fim {
+        Ok(pasta) => mudar(&move |a| { a.pct = 100.0; a.etapa = "instalado".into(); a.fim = Some(Ok(pasta.clone())); }),
+        Err(motivo) => mudar(&move |a| a.fim = Some(Err(motivo.clone()))),
+    }
+}
+
+/// O jogo da conta instalado pela Loja do Windows: o alvo de abrir e a pasta.
+pub fn pela_loja(p: &Produto) -> Option<(String, PathBuf)> {
+    crate::loja_windows::instalado(&p.familia)
 }
 
 /// O pacote para PC do produto, e o download dele, com progresso.

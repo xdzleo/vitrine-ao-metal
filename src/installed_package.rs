@@ -7,11 +7,16 @@ use windows::Win32::Storage::Packaging::Appx::*;
 
 /// Retorna somente um aplicativo registrado para este usuário, com pasta presente.
 pub fn launch_target(family: &str) -> Option<String> {
+    instalado(family).map(|(alvo, _)| alvo)
+}
+
+/// O alvo de abrir (`shell:appsFolder\...`) e a pasta do pacote instalado, quando há.
+pub fn instalado(family: &str) -> Option<(String, std::path::PathBuf)> {
     if family.is_empty() || family.contains('\0') { return None; }
     unsafe { query(family) }
 }
 
-unsafe fn query(family: &str) -> Option<String> {
+unsafe fn query(family: &str) -> Option<(String, std::path::PathBuf)> {
     let family_w = HSTRING::from(family);
     let (mut count, mut length) = (0, 0);
     let result = GetPackagesByPackageFamily(&family_w, &mut count, None, &mut length, PWSTR::null());
@@ -27,12 +32,13 @@ unsafe fn query(family: &str) -> Option<String> {
         let mut path = vec![0u16; path_length as usize];
         if GetPackagePathByFullName(name, &mut path_length, PWSTR(path.as_mut_ptr())) != ERROR_SUCCESS { continue; }
         let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
-        if !std::path::Path::new(&String::from_utf16_lossy(&path[..end])).is_dir() { continue; }
+        let pasta = std::path::PathBuf::from(String::from_utf16_lossy(&path[..end]));
+        if !pasta.is_dir() { continue; }
         let mut info = std::ptr::null_mut();
         if OpenPackageInfoByFullName(name, 0, &mut info) != ERROR_SUCCESS { continue; }
         let result = application_id(info, family);
         let _ = ClosePackageInfo(info);
-        if let Some(id) = result { return Some(format!("shell:appsFolder\\{id}")); }
+        if let Some(id) = result { return Some((format!("shell:appsFolder\\{id}"), pasta)); }
     }
     None
 }
