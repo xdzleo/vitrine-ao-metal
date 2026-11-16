@@ -131,6 +131,37 @@ pub fn anti_cheat(pasta: &Path) -> Option<&'static str> {
     std::fs::read_dir(pasta).ok()?.flatten().find_map(|e| achar(&e.file_name().to_string_lossy()))
 }
 
+/// O pacote baixado é só o marcador do jogo, e não o jogo.
+///
+/// PACOTE MARCADOR: nos jogos de outra loja que vêm no Game Pass (Ubisoft+, EA Play), o
+/// pacote de PC da Microsoft tem 10 MB e traz só um `GDKStubGame.exe` gerado pelo
+/// "PRPOStubCreator"; o jogo de verdade (Watch Dogs 2: 29 GB) quem instala é o Ubisoft
+/// Connect ou o EA app, chamado pelo app Xbox. A Vitrine baixava o marcador, dava o jogo
+/// como instalado e abria um executável que não faz nada. Devolve quem publica o jogo
+/// (o `PublisherDisplayName`), para dizer de onde ele vem.
+pub fn marcador(pasta: &Path) -> Option<String> {
+    let config = std::fs::read_to_string(pasta.join("MicrosoftGame.Config")).unwrap_or_default();
+    let minusculo = config.to_ascii_lowercase();
+    let e_marcador = minusculo.contains("gdkstubgame.exe") || minusculo.contains("stubcreator")
+        || pasta.join("GDKStubGame.exe").is_file() || pasta.join("media").join("stubcontent.txt").is_file();
+    if !e_marcador { return None; }
+    let editora = config.find("PublisherDisplayName=\"").map(|i| &config[i + 22..])
+        .and_then(|r| r.find('"').map(|f| r[..f].trim().to_string()))
+        .filter(|e| !e.is_empty());
+    Some(editora.unwrap_or_default())
+}
+
+/// Por que o jogo só roda pelo app Xbox (anti-cheat ou pacote marcador), se for o caso.
+pub fn so_pelo_app_xbox(pasta: &Path) -> Option<String> {
+    if let Some(ac) = anti_cheat(pasta) { return Some(format!("usa {ac}")); }
+    marcador(pasta).map(|editora| match editora.as_str() {
+        "" => "é instalado por outra loja".to_string(),
+        "Ubisoft" => "é instalado pelo Ubisoft Connect".to_string(),
+        e if e.starts_with("Electronic Arts") || e == "EA" => "é instalado pelo EA app".to_string(),
+        e => format!("é instalado pela loja da {e}"),
+    })
+}
+
 /// A página do jogo no app Xbox, de onde ele instala e abre do jeito oficial.
 pub fn pagina_no_app_xbox(id: &str) -> String {
     format!("msxbox://game/?productId={id}")
@@ -930,6 +961,21 @@ mod tests {
         assert_eq!(anti_cheat(&limpo), None);
         assert_eq!(pagina_no_app_xbox("9P4X..."), "msxbox://game/?productId=9P4X...");
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn pacote_marcador_vai_para_o_app_xbox() {
+        let base = std::env::temp_dir().join(format!("vitrine-marcador-{}", std::process::id()));
+        let (stub, jogo) = (base.join("stub"), base.join("jogo"));
+        std::fs::create_dir_all(&stub).unwrap();
+        std::fs::create_dir_all(&jogo).unwrap();
+        std::fs::write(stub.join("MicrosoftGame.Config"), r#"<Game><ExecutableList><Executable Name="GDKStubGame.exe" TargetDeviceFamily="PC" /></ExecutableList><ShellVisuals DefaultDisplayName="Watch Dogs 2" PublisherDisplayName="Ubisoft" /></Game>"#).unwrap();
+        std::fs::write(jogo.join("MicrosoftGame.Config"), r#"<Game><ExecutableList><Executable Name="Game.exe" /></ExecutableList><ShellVisuals PublisherDisplayName="Xbox Game Studios" /></Game>"#).unwrap();
+        assert_eq!(marcador(&stub).as_deref(), Some("Ubisoft"));
+        assert_eq!(so_pelo_app_xbox(&stub).as_deref(), Some("é instalado pelo Ubisoft Connect"));
+        assert_eq!(marcador(&jogo), None);
+        assert_eq!(so_pelo_app_xbox(&jogo), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// O Gears of War: E-Day baixado de verdade, e se este PC tem o app Xbox.

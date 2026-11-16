@@ -6249,16 +6249,17 @@ unsafe fn run() -> windows::core::Result<()> {
                         if lib.target(game).starts_with(xbox_loja::PREFIXO) =>
                     {
                         let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
-                        let anti_cheat = (lib.baixando[game] == library::INSTALADO)
-                            .then(|| xbox_loja::anti_cheat(&xbox_loja::pasta_do_jogo(lib.title(game)))).flatten();
-                        if let Some(ac) = anti_cheat {
-                            // Com anti-cheat, só pelo caminho oficial (ver `xbox_loja::anti_cheat`).
+                        let so_no_app = (lib.baixando[game] == library::INSTALADO)
+                            .then(|| xbox_loja::so_pelo_app_xbox(&xbox_loja::pasta_do_jogo(lib.title(game)))).flatten();
+                        if let Some(motivo) = so_no_app {
+                            // Anti-cheat ou pacote marcador: só pelo caminho oficial
+                            // (ver `xbox_loja::anti_cheat` e `xbox_loja::marcador`).
                             if xbox_loja::tem_app_xbox() {
                                 launch::hand_to_system(&xbox_loja::pagina_no_app_xbox(&id));
-                                ui.status = format!("{} usa {ac}: abrindo no app Xbox, que instala e joga com o anti-cheat original", lib.title(game));
+                                ui.status = format!("{} {motivo}: abrindo no app Xbox, que instala e abre do jeito oficial", lib.title(game));
                             } else {
                                 launch::hand_to_system(xbox_loja::BAIXAR_APP_XBOX);
-                                ui.status = format!("{} usa {ac} e só roda pelo app Xbox: instale o app e jogue por ele", lib.title(game));
+                                ui.status = format!("{} {motivo} e só roda pelo app Xbox: instale o app e jogue por ele", lib.title(game));
                             }
                         } else if lib.baixando[game] == library::INSTALADO {
                             loja.send(xbox_loja::Comando::Jogar { id, titulo: lib.title(game).to_string() });
