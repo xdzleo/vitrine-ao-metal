@@ -1,0 +1,503 @@
+//! A biblioteca e os downloads do Tungsten no celular, por uma página na rede de casa.
+//!
+//! O QUE O CELULAR VÊ É O QUE A TELA TEM: o servidor não guarda cópia de nada. Cada pedido
+//! vira um `Pedido` com um canal de resposta, a tela acorda (`wake::notify`), responde no
+//! próprio laço com a biblioteca e a fila de verdade, e o servidor devolve. Baixar pelo
+//! celular entra no mesmo caminho do botão Baixar da ficha; pausar e cancelar, no mesmo da
+//! tela de Downloads.
+//!
+//! SÓ NA REDE DE CASA E SÓ COM A CHAVE: o servidor recusa endereço que não seja da rede
+//! local (10/8, 172.16/12, 192.168/16, 169.254/16, o próprio PC e os equivalentes IPv6), e
+//! toda chamada precisa da chave guardada em `%LOCALAPPDATA%\Vitrine\celular.txt`. O endereço
+//! com a chave (`http://<ip>:8370/?t=<chave>`) entra uma vez; a página guarda a chave num
+//! cookie e tira ela da barra de endereço.
+//!
+//! HTTP NA MÃO, uma linha de execução por conexão: são um ou dois celulares, pedidos
+//! pequenos, e nada justifica um servidor inteiro como dependência.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::time::Duration;
+
+pub const PORTA: u16 = 8370;
+const PAGINA: &str = include_str!("celular.html");
+
+/// O que o celular pede à tela. A resposta volta, já em JSON, pelo canal.
+pub enum Pedido {
+    /// A biblioteca: aba ("todos", "instalados", "xbox", "steam", "catalogo"), busca e a
+    /// partir de qual (para rolar sem fim).
+    Lista { aba: String, busca: String, desde: usize, n: usize },
+    /// Um jogo, com as opções de download quando é do catálogo.
+    Jogo { i: usize },
+    Downloads,
+    /// Baixar o jogo `i` (o título confere que é o mesmo); `uri` é a opção escolhida no catálogo.
+    Baixar { i: usize, titulo: String, uri: Option<String> },
+    /// A ação da linha de download: a principal (pausar, retomar, tentar de novo) ou cancelar.
+    Download { id: u64, cancelar: bool },
+}
+
+pub struct Servidor {
+    pedidos: mpsc::Receiver<(Pedido, mpsc::Sender<serde_json::Value>)>,
+    /// O endereço para abrir no celular, com a chave.
+    pub endereco: String,
+    /// O endereço sem a chave (`http://192.168.88.11:8370`), para mostrar na tela.
+    pub endereco_curto: String,
+    /// O código de 6 dígitos que o celular pede na primeira vez.
+    pub codigo: String,
+}
+
+impl Servidor {
+    /// Liga o servidor. `None` quando a porta não abre (outro programa nela).
+    pub fn start() -> Option<Self> {
+        let chave = chave();
+        let ouvinte = TcpListener::bind(("0.0.0.0", PORTA)).map_err(|e| eprintln!("celular: porta {PORTA}: {e}")).ok()?;
+        let (envia, pedidos) = mpsc::channel();
+        let endereco_curto = format!("http://{}:{PORTA}", ip_local().map_or("localhost".into(), |ip| ip.to_string()));
+        let endereco = format!("{endereco_curto}/?t={chave}");
+        let codigo = codigo(&chave);
+        let raiz = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Vitrine");
+        let _ = std::fs::write(raiz.join("celular-endereco.txt"), format!("{endereco}\r\ncódigo: {codigo}\r\n"));
+        let _ = std::thread::Builder::new().name("vitrine-celular".into()).spawn(move || {
+            for conexao in ouvinte.incoming().flatten() {
+                let (envia, chave) = (envia.clone(), chave.clone());
+                let _ = std::thread::Builder::new().name("vitrine-celular-conexao".into())
+                    .spawn(move || { let _ = atender(conexao, &chave, &envia); });
+            }
+        });
+        Some(Self { pedidos, endereco, endereco_curto, codigo })
+    }
+
+    /// O próximo pedido do celular, se houver. A tela chama a cada volta do laço.
+    pub fn proximo(&self) -> Option<(Pedido, mpsc::Sender<serde_json::Value>)> {
+        self.pedidos.try_recv().ok()
+    }
+}
+
+/// O código de 6 dígitos que vale pela chave: sai dela, então é o mesmo a cada abertura.
+fn codigo(chave: &str) -> String {
+    let n = u64::from_str_radix(chave.get(..15).unwrap_or("0"), 16).unwrap_or(0);
+    format!("{:06}", n % 1_000_000)
+}
+
+/* CHUTAR O CÓDIGO NÃO DÁ: são um milhão de códigos, e depois de 5 erros seguidos o
+ * servidor recusa qualquer código por um minuto (para todos: quem chuta troca de
+ * endereço fácil). Um acerto zera a conta. */
+static ERROS: std::sync::Mutex<(u32, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+
+/// Confere o código digitado. `Err` com os segundos que faltam quando está travado.
+fn conferir_codigo(digitado: &str, certo: &str) -> Result<bool, u64> {
+    let mut e = ERROS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ate) = e.1 {
+        let agora = std::time::Instant::now();
+        if agora < ate { return Err((ate - agora).as_secs() + 1); }
+        *e = (0, None);
+    }
+    let digitado: String = digitado.chars().filter(char::is_ascii_digit).collect();
+    if mesma_chave(&digitado, certo) {
+        *e = (0, None);
+        return Ok(true);
+    }
+    e.0 += 1;
+    if e.0 >= 5 { e.1 = Some(std::time::Instant::now() + Duration::from_secs(60)); }
+    Ok(false)
+}
+
+/// A chave guardada, ou uma nova (32 dígitos hexadecimais) na primeira vez.
+fn chave() -> String {
+    let raiz = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Vitrine");
+    let arquivo = raiz.join("celular.txt");
+    if let Ok(t) = std::fs::read_to_string(&arquivo) {
+        let t = t.trim().to_string();
+        if t.len() >= 16 && t.chars().all(|c| c.is_ascii_hexdigit()) { return t; }
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let mut nova = String::new();
+    for _ in 0..2 {
+        // `RandomState` sai das chaves aleatórias do sistema a cada criação.
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        h.write_u32(std::process::id());
+        nova.push_str(&format!("{:016x}", h.finish()));
+    }
+    let _ = std::fs::create_dir_all(&raiz);
+    let _ = std::fs::write(&arquivo, &nova);
+    nova
+}
+
+/// O endereço deste PC na rede de casa: o da placa Ethernet ou Wi-Fi com gateway.
+///
+/// NÃO É A ROTA DE SAÍDA: com uma VPN ligada (ProtonVPN, neste PC), a rota padrão é o túnel
+/// e o endereço dele (`10.2.0.2`) não existe para o celular no Wi-Fi. Túnel e placa virtual
+/// (VMware, Hyper-V, VirtualBox) ficam de fora; sem placa assim, cai na rota de saída.
+fn ip_local() -> Option<IpAddr> {
+    if let Some(ip) = unsafe { ip_da_placa() } { return Some(IpAddr::V4(ip)); }
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("8.8.8.8:80").ok()?;
+    s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+unsafe fn ip_da_placa() -> Option<std::net::Ipv4Addr> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    const ETHERNET: u32 = 6;
+    const WIFI: u32 = 71;
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_ANYCAST;
+    let mut tamanho = 32 * 1024u32;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        buf = vec![0u64; (tamanho as usize).div_ceil(8)];
+        let r = GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(buf.as_mut_ptr().cast()), &mut tamanho);
+        if r == ERROR_SUCCESS.0 { break; }
+        if r != ERROR_BUFFER_OVERFLOW.0 { return None; }
+    }
+    let mut melhor: Option<(u8, std::net::Ipv4Addr)> = None;
+    let mut placa = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !placa.is_null() {
+        let a = &*placa;
+        placa = a.Next;
+        let descricao = a.Description.to_string().unwrap_or_default().to_lowercase();
+        let virtual_ = ["vmware", "virtualbox", "hyper-v", "virtual", "wireguard", "tap-", "tunnel", "vpn"].iter().any(|m| descricao.contains(m));
+        if a.OperStatus != IfOperStatusUp || !(a.IfType == ETHERNET || a.IfType == WIFI) || a.FirstGatewayAddress.is_null() || virtual_ {
+            continue;
+        }
+        let mut u = a.FirstUnicastAddress;
+        while !u.is_null() {
+            let end = &*u;
+            u = end.Next;
+            let sa = end.Address.lpSockaddr;
+            if sa.is_null() || (*sa).sa_family != AF_INET { continue; }
+            let v4 = &*(sa as *const SOCKADDR_IN);
+            let ip = std::net::Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr));
+            if !ip.is_private() { continue; }
+            // Cabo antes de Wi-Fi: com os dois, o cabo é o que está na mesma rede da TV.
+            let nota = if a.IfType == ETHERNET { 2 } else { 1 };
+            if melhor.is_none_or(|(n, _)| nota > n) { melhor = Some((nota, ip)); }
+        }
+    }
+    melhor.map(|(_, ip)| ip)
+}
+
+/// Só a rede local e o próprio PC.
+pub fn da_rede_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() { return da_rede_local(IpAddr::V4(v4)); }
+            let s = v6.segments()[0];
+            v6.is_loopback() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+struct Requisicao {
+    metodo: String,
+    caminho: String,
+    consulta: Vec<(String, String)>,
+    cookie_chave: Option<String>,
+    corpo: Vec<u8>,
+}
+
+fn ler(conexao: &TcpStream) -> Option<Requisicao> {
+    let mut leitor = BufReader::new(conexao.try_clone().ok()?);
+    let mut primeira = String::new();
+    leitor.read_line(&mut primeira).ok()?;
+    let mut partes = primeira.split_whitespace();
+    let metodo = partes.next()?.to_string();
+    let alvo = partes.next()?.to_string();
+    let (mut tamanho, mut cookie_chave) = (0usize, None);
+    let mut lidos = primeira.len();
+    loop {
+        let mut linha = String::new();
+        if leitor.read_line(&mut linha).ok()? == 0 { break; }
+        lidos += linha.len();
+        if lidos > 16 * 1024 { return None; }
+        let linha = linha.trim_end();
+        if linha.is_empty() { break; }
+        let Some((nome, valor)) = linha.split_once(':') else { continue };
+        let (nome, valor) = (nome.trim().to_ascii_lowercase(), valor.trim());
+        if nome == "content-length" { tamanho = valor.parse().unwrap_or(0); }
+        if nome == "cookie" {
+            cookie_chave = valor.split(';').filter_map(|c| c.trim().strip_prefix("t=")).next().map(str::to_string);
+        }
+    }
+    if tamanho > 64 * 1024 { return None; }
+    let mut corpo = vec![0; tamanho];
+    leitor.read_exact(&mut corpo).ok()?;
+    let (caminho, consulta) = alvo.split_once('?').unwrap_or((&alvo, ""));
+    Some(Requisicao { metodo, caminho: caminho.to_string(), consulta: decodificar_consulta(consulta), cookie_chave, corpo })
+}
+
+fn decodificar_consulta(texto: &str) -> Vec<(String, String)> {
+    texto.split('&').filter(|p| !p.is_empty()).map(|p| {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        (porcento(k), porcento(v))
+    }).collect()
+}
+
+/// `%C3%A9` e `+` de volta a texto.
+fn porcento(texto: &str) -> String {
+    let b = texto.as_bytes();
+    let mut saida = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => saida.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(v) => { saida.push(v); i += 2; }
+                    Err(_) => saida.push(b'%'),
+                }
+            }
+            c => saida.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&saida).into_owned()
+}
+
+fn responder(mut conexao: &TcpStream, status: &str, tipo: &str, extra: &str, corpo: &[u8]) -> std::io::Result<()> {
+    write!(conexao, "HTTP/1.1 {status}\r\nContent-Type: {tipo}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n{extra}\r\n", corpo.len())?;
+    conexao.write_all(corpo)?;
+    conexao.flush()
+}
+
+fn json(conexao: &TcpStream, status: &str, v: &serde_json::Value) -> std::io::Result<()> {
+    responder(conexao, status, "application/json; charset=utf-8", "", v.to_string().as_bytes())
+}
+
+/// Comparação em tempo constante: a chave não vaza pelo tempo de resposta.
+fn mesma_chave(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A página que pede o código, com o aviso de erro quando houver.
+fn pagina_codigo(aviso: &str) -> String {
+    let aviso = if aviso.is_empty() { String::new() } else { format!(r#"<p class="e">{aviso}</p>"#) };
+    format!(r##"<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0d12"><title>Tungsten</title><style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d12;color:#eef0f5;font:16px system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}}
+form{{width:100%;max-width:340px;text-align:center}}h1{{font-size:24px;margin:0 0 8px}}p{{color:#a3abbb;line-height:1.5;margin:0 0 22px}}
+input{{width:100%;box-sizing:border-box;height:64px;border-radius:16px;border:1px solid #262c3a;background:#171b24;color:#eef0f5;font:700 30px ui-monospace,monospace;letter-spacing:10px;text-align:center;outline:0}}
+input:focus{{border-color:#7aa7ff}}button{{margin-top:14px;width:100%;height:52px;border:0;border-radius:14px;background:#7aa7ff;color:#0b0d12;font:700 16px system-ui,sans-serif}}
+.e{{color:#ff6b6b;margin:14px 0 0}}</style></head><body><form method="get" action="/">
+<h1>Tungsten</h1><p>Digite o código de 6 dígitos que aparece no Tungsten, na TV ou no PC.</p>
+<input name="codigo" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" autofocus required>
+<button>Entrar</button>{aviso}</form></body></html>"##)
+}
+
+fn atender(conexao: TcpStream, chave: &str, envia: &mpsc::Sender<(Pedido, mpsc::Sender<serde_json::Value>)>) -> std::io::Result<()> {
+    let _ = conexao.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = conexao.set_write_timeout(Some(Duration::from_secs(10)));
+    if !conexao.peer_addr().is_ok_and(|a| da_rede_local(a.ip())) {
+        return Ok(());
+    }
+    let Some(req) = ler(&conexao) else { return responder(&conexao, "400 Bad Request", "text/plain", "", b"pedido invalido") };
+    let na_consulta = req.consulta.iter().find(|(k, _)| k == "t").map(|(_, v)| v.as_str());
+    let autorizado = na_consulta.or(req.cookie_chave.as_deref()).is_some_and(|t| mesma_chave(t, chave));
+    let param = |nome: &str| req.consulta.iter().find(|(k, _)| k == nome).map(|(_, v)| v.clone()).unwrap_or_default();
+
+    match (req.metodo.as_str(), req.caminho.as_str()) {
+        ("GET", "/manifest.webmanifest") => {
+            let m = serde_json::json!({
+                "name": "Tungsten", "short_name": "Tungsten", "start_url": "/", "display": "standalone",
+                "background_color": "#0b0d12", "theme_color": "#0b0d12",
+                "icons": [{ "src": "/icone.svg", "sizes": "any", "type": "image/svg+xml" }]
+            });
+            return responder(&conexao, "200 OK", "application/manifest+json", "", m.to_string().as_bytes());
+        }
+        ("GET", "/icone.svg") => {
+            return responder(&conexao, "200 OK", "image/svg+xml", "", ICONE.as_bytes());
+        }
+        _ => {}
+    }
+    let entrar = |conexao: &TcpStream| {
+        let cookie = format!("Set-Cookie: t={chave}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict\r\nLocation: /\r\n");
+        responder(conexao, "303 See Other", "text/plain", &cookie, b"")
+    };
+    if !autorizado {
+        if req.caminho.starts_with("/api/") {
+            return json(&conexao, "401 Unauthorized", &serde_json::json!({ "erro": "sem chave" }));
+        }
+        let digitado = param("codigo");
+        let aviso = if digitado.is_empty() { String::new() } else {
+            match conferir_codigo(&digitado, &codigo(chave)) {
+                Ok(true) => return entrar(&conexao),
+                Ok(false) => "Código errado. Confira na tela do Tungsten.".to_string(),
+                Err(s) => format!("Muitas tentativas. Espere {s} s."),
+            }
+        };
+        return responder(&conexao, "401 Unauthorized", "text/html; charset=utf-8", "", pagina_codigo(&aviso).as_bytes());
+    }
+    // A chave veio no endereço: vira cookie e sai da barra (e do histórico).
+    if na_consulta.is_some() && req.metodo == "GET" && !req.caminho.starts_with("/api/") {
+        return entrar(&conexao);
+    }
+    let corpo: serde_json::Value = serde_json::from_slice(&req.corpo).unwrap_or_default();
+    let pedido = match (req.metodo.as_str(), req.caminho.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            return responder(&conexao, "200 OK", "text/html; charset=utf-8",
+                "Content-Security-Policy: default-src 'self'; img-src * data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'\r\n",
+                PAGINA.as_bytes());
+        }
+        ("GET", "/api/lista") => Pedido::Lista {
+            aba: param("aba"), busca: param("q"), desde: param("desde").parse().unwrap_or(0),
+            n: param("n").parse().unwrap_or(60).clamp(1, 400),
+        },
+        ("GET", "/api/jogo") => Pedido::Jogo { i: param("i").parse().unwrap_or(usize::MAX) },
+        ("GET", "/api/downloads") => Pedido::Downloads,
+        ("POST", "/api/baixar") => Pedido::Baixar {
+            i: corpo["i"].as_u64().map_or(usize::MAX, |v| v as usize),
+            titulo: corpo["titulo"].as_str().unwrap_or_default().to_string(),
+            uri: corpo["uri"].as_str().filter(|u| !u.is_empty()).map(str::to_string),
+        },
+        ("POST", "/api/download") => {
+            // O id vai como texto: 64 bits não cabem num número do JavaScript.
+            let Some(id) = corpo["id"].as_str().and_then(|s| s.parse().ok()) else {
+                return json(&conexao, "400 Bad Request", &serde_json::json!({ "erro": "download sem id" }));
+            };
+            Pedido::Download { id, cancelar: corpo["acao"].as_str() == Some("cancelar") }
+        }
+        _ => return responder(&conexao, "404 Not Found", "text/plain", "", b"nao achei"),
+    };
+    let (resposta, recebe) = mpsc::channel();
+    if envia.send((pedido, resposta)).is_err() {
+        return json(&conexao, "503 Service Unavailable", &serde_json::json!({ "erro": "o Tungsten está fechando" }));
+    }
+    crate::wake::notify();
+    match recebe.recv_timeout(Duration::from_secs(8)) {
+        Ok(v) => json(&conexao, if v.get("erro").is_some() { "422 Unprocessable Entity" } else { "200 OK" }, &v),
+        Err(_) => json(&conexao, "503 Service Unavailable", &serde_json::json!({ "erro": "o Tungsten não respondeu (está ocupado?)" })),
+    }
+}
+
+/// O endereço da capa que o celular busca sozinho na internet: a chave da capa quando é
+/// um endereço, ou a arte da Steam pelo número do jogo.
+pub fn capa(lib: &crate::library::Library, i: usize) -> String {
+    let chave = lib.cover_key(i);
+    if chave.starts_with("https://") || chave.starts_with("http://") { return chave.to_string(); }
+    if let Some(resto) = chave.strip_prefix("//") { return format!("https://{resto}"); }
+    if lib.source[i] == crate::library::Source::Steam && lib.title_id[i] > 0 {
+        return format!("https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{}/library_600x900.jpg", lib.title_id[i]);
+    }
+    String::new()
+}
+
+/// Dá para pedir o download deste jogo daqui (catálogo, ou jogo da conta Xbox/Steam ainda
+/// não instalado e sem download andando)?
+pub fn pode_baixar(lib: &crate::library::Library, i: usize) -> bool {
+    use crate::library::Source;
+    let alvo = lib.target(i);
+    let parado = lib.baixando[i] > 100 && !lib.instalado(i);
+    match lib.source[i] {
+        Source::Catalogue => true,
+        Source::Xbox => parado && alvo.starts_with(crate::xbox_loja::PREFIXO),
+        Source::Steam => parado && alvo.starts_with(crate::steam_loja::PREFIXO),
+        _ => false,
+    }
+}
+
+/// Um jogo da biblioteca como o celular o desenha.
+pub fn jogo_json(lib: &crate::library::Library, i: usize) -> serde_json::Value {
+    let estado = if lib.instalado(i) { "instalado" } else if lib.baixando[i] <= 100 { "baixando" } else { "" };
+    serde_json::json!({
+        "i": i, "titulo": lib.title(i), "fonte": lib.source[i].label(), "estado": estado,
+        "pct": if lib.baixando[i] <= 100 { lib.baixando[i] } else { 0 },
+        "capa": capa(lib, i), "pode_baixar": pode_baixar(lib, i),
+    })
+}
+
+/// Uma linha da tela de Downloads como o celular a desenha. O id vai como texto: 64 bits
+/// não cabem num número do JavaScript.
+pub fn download_json(l: &crate::layout::DownloadRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": l.id.to_string(), "titulo": l.titulo, "rotulo": l.rotulo, "tamanho": l.tamanho,
+        "percentual": l.percentual, "velocidade": l.velocidade, "falta": l.falta, "motivo": l.motivo,
+        "caminho": l.caminho, "fracao": l.fracao.clamp(0.0, 1.0), "cor": l.cor,
+    })
+}
+
+const ICONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="22" fill="#0b0d12"/><path d="M22 28h52M48 28v44" stroke="#7aa7ff" stroke-width="10" stroke-linecap="round"/></svg>"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn so_a_rede_de_casa_entra() {
+        for ok in ["127.0.0.1", "192.168.1.20", "10.0.0.5", "172.20.1.1", "169.254.3.3", "::1", "fe80::1", "fd00::5", "::ffff:192.168.0.9"] {
+            assert!(da_rede_local(ok.parse().unwrap()), "{ok}");
+        }
+        for nao in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "2001:4860::8888", "::ffff:8.8.8.8"] {
+            assert!(!da_rede_local(nao.parse().unwrap()), "{nao}");
+        }
+    }
+
+    #[test]
+    fn a_consulta_vem_decodificada() {
+        let c = decodificar_consulta("q=hollow+knight&aba=cat%C3%A1logo&x=%ZZ&t=");
+        assert_eq!(c[0], ("q".into(), "hollow knight".into()));
+        assert_eq!(c[1], ("aba".into(), "catálogo".into()));
+        assert_eq!(c[2], ("x".into(), "%ZZ".into()));
+        assert_eq!(c[3], ("t".into(), "".into()));
+        assert_eq!(porcento("100%"), "100%");
+    }
+
+    #[test]
+    #[ignore = "lê as placas de rede deste PC"]
+    fn o_endereco_e_o_da_rede_de_casa() {
+        let ip = unsafe { ip_da_placa() };
+        println!("{ip:?}");
+        assert!(ip.is_some_and(|ip| ip.is_private()));
+    }
+
+    /// O servidor de verdade, respondendo com uma biblioteca de mostra por 40 s, para
+    /// testar de fora (curl, celular). Escreve o endereço com a chave no começo.
+    #[test]
+    #[ignore = "abre a porta 8370 na rede local"]
+    fn servidor_de_mostra() {
+        let s = Servidor::start().expect("porta ocupada");
+        println!("ENDERECO {}", s.endereco);
+        let fim = std::time::Instant::now() + Duration::from_secs(40);
+        while std::time::Instant::now() < fim {
+            while let Some((p, r)) = s.proximo() {
+                let v = match p {
+                    Pedido::Lista { aba, busca, desde, n } => serde_json::json!({
+                        "total": 2, "ativos": 1, "aba": aba, "busca": busca, "desde": desde, "n": n,
+                        "jogos": [
+                            { "i": 0, "titulo": "Gears of War: E-Day", "fonte": "Xbox", "estado": "instalado", "pct": 0, "capa": "", "pode_baixar": false },
+                            { "i": 1, "titulo": "Hollow Knight", "fonte": "Steam", "estado": "baixando", "pct": 42, "capa": "", "pode_baixar": false },
+                        ]
+                    }),
+                    Pedido::Jogo { i } => serde_json::json!({ "i": i, "titulo": "Hollow Knight", "fonte": "Steam", "estado": "", "pct": 0, "capa": "", "pode_baixar": true }),
+                    Pedido::Downloads => serde_json::json!({ "ativos": 1, "downloads": [{ "id": "18446744073709551615", "titulo": "Hollow Knight", "rotulo": "BAIXANDO", "tamanho": "4,2 de 9,0 GB", "percentual": "46,7%", "velocidade": "18,4 MB/s", "falta": "faltam 4 min", "motivo": "", "caminho": "direto", "fracao": 0.467, "cor": 0 }] }),
+                    Pedido::Baixar { i, titulo, uri } => serde_json::json!({ "ok": true, "status": format!("{titulo} ({i}) pedido, uri={uri:?}") }),
+                    Pedido::Download { id, cancelar } => serde_json::json!({ "ok": true, "id": id.to_string(), "cancelar": cancelar }),
+                };
+                let _ = r.send(v);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn o_codigo_sai_da_chave_e_trava_depois_de_5_erros() {
+        let c = codigo("b06b96784a8cbd9db0bf7604db4b0dce");
+        assert_eq!(c.len(), 6);
+        assert_eq!(c, codigo("b06b96784a8cbd9db0bf7604db4b0dce"));
+        assert_eq!(conferir_codigo(&c, &c), Ok(true));
+        for _ in 0..4 { assert_eq!(conferir_codigo("000000x", "123456"), Ok(false)); }
+        assert_eq!(conferir_codigo("000000", "123456"), Ok(false));
+        assert!(conferir_codigo("123456", "123456").is_err(), "travado: nem o certo entra");
+        *ERROS.lock().unwrap() = (0, None);
+        assert_eq!(conferir_codigo("12 34 56", "123456"), Ok(true));
+    }
+
+    #[test]
+    fn a_chave_confere_inteira() {
+        assert!(mesma_chave("abc123", "abc123"));
+        assert!(!mesma_chave("abc123", "abc124"));
+        assert!(!mesma_chave("abc", "abc123"));
+    }
+}

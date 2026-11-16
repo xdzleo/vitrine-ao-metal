@@ -100,6 +100,9 @@ features = [
   "Networking_Connectivity",
   "Win32_NetworkManagement_WiFi",
   "Win32_NetworkManagement_Ndis",
+  # O endereço da rede de casa para o celular (ver `src/celular.rs`).
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",

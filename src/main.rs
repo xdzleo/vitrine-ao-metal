@@ -109,6 +109,7 @@ mod retro;
 mod conquistas_extra;
 mod classic_art;
 mod installed_package;
+mod celular;
 mod loja_windows;
 #[cfg(test)]
 mod scroll_regression_tests;
@@ -3055,6 +3056,14 @@ unsafe fn run() -> windows::core::Result<()> {
     let service = xbox::Service::start();
     // Os jogos da Microsoft Store e do Game Pass, pelo backend do Xodus Nexus.
     let loja = xbox_loja::Servico::start();
+    // A biblioteca e os downloads no celular, pela rede de casa (ver `celular.rs`).
+    let celular = celular::Servidor::start();
+    if let Some(c) = &celular {
+        eprintln!("celular: {}", c.endereco);
+        // O código, e não a chave: seis dígitos se digitam no celular. O endereço completo fica em
+        // `celular-endereco.txt`, na pasta do Tungsten.
+        ui.status = format!("No celular, na mesma rede: {} · código {}", c.endereco_curto, c.codigo);
+    }
     // VBS, assinatura de drivers e Secure Boot: lidos em segundo plano.
     let mut protecoes = seguranca::Seguranca::new();
     // A entrada do Run (1.19.8) vira a tarefa de login, em segundo plano: a abertura não espera o schtasks.
@@ -6160,12 +6169,92 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        /* O CELULAR PEDE PELA MESMA PORTA DA TELA (ver `celular.rs`): o Baixar entra
+         * como a ação da ficha, para o jogo que ele escolheu, e pausar/cancelar como a
+         * ação da tela de Downloads. A lista e a fila que ele vê são estas mesmas. */
+        let mut jogo_do_celular: Option<usize> = None;
+        while let Some((pedido, resposta)) = celular.as_ref().and_then(|c| c.proximo()) {
+            let v = match pedido {
+                celular::Pedido::Lista { aba, busca, desde, n } => {
+                    let busca = busca.to_lowercase();
+                    let todos: Vec<usize> = order.iter().map(|&i| i as usize).filter(|&i| i < lib.len()).filter(|&i| {
+                        let na_aba = match aba.as_str() {
+                            "instalados" => lib.instalado(i),
+                            "xbox" => lib.source[i] == library::Source::Xbox,
+                            "steam" => lib.source[i] == library::Source::Steam,
+                            "catalogo" => lib.source[i] == library::Source::Catalogue,
+                            _ => lib.source[i] != library::Source::Catalogue,
+                        };
+                        na_aba && (busca.is_empty() || lib.title(i).to_lowercase().contains(&busca))
+                    }).collect();
+                    let jogos: Vec<serde_json::Value> = todos.iter().skip(desde).take(n).map(|&i| celular::jogo_json(&lib, i)).collect();
+                    serde_json::json!({ "total": todos.len(), "jogos": jogos, "ativos": ui.downloads_ativos })
+                }
+                celular::Pedido::Jogo { i } if i < lib.len() => {
+                    let mut v = celular::jogo_json(&lib, i);
+                    if lib.source[i] == library::Source::Catalogue {
+                        let opcoes: Vec<serde_json::Value> = catalogo_por_uri.get(lib.target(i)).map(|&n| {
+                            catalogo[n as usize].options.iter().map(|o| serde_json::json!({
+                                "fonte": o.source_name, "titulo": o.title, "tamanho": o.file_size,
+                                "data": o.upload_date.chars().take(10).collect::<String>(), "uri": o.uri,
+                            })).collect()
+                        }).unwrap_or_default();
+                        v["opcoes"] = opcoes.into();
+                    }
+                    v
+                }
+                celular::Pedido::Jogo { .. } => serde_json::json!({ "erro": "esse jogo saiu da biblioteca" }),
+                celular::Pedido::Downloads => serde_json::json!({
+                    "downloads": ui.downloads.iter().map(celular::download_json).collect::<Vec<_>>(),
+                    "ativos": ui.downloads_ativos,
+                }),
+                celular::Pedido::Baixar { i, titulo, uri } => {
+                    // A biblioteca pode ter mudado desde que o celular a leu: confere pelo título.
+                    let i = if i < lib.len() && lib.title(i) == titulo { Some(i) } else { (0..lib.len()).find(|&g| lib.title(g) == titulo) };
+                    match i {
+                        None => serde_json::json!({ "erro": "esse jogo saiu da biblioteca" }),
+                        Some(i) if lib.source[i] == library::Source::Catalogue => {
+                            // Só uma das opções do próprio jogo: o celular não manda baixar qualquer endereço.
+                            let opcao = catalogo_por_uri.get(lib.target(i))
+                                .and_then(|&n| catalogo[n as usize].options.iter().find(|o| Some(&o.uri) == uri.as_ref()).cloned());
+                            match opcao {
+                                Some(o) => {
+                                    downloads.send(download::Command::EnfileirarPor { titulo: lib.title(i).to_string(), uri: o.uri.clone(), pelo_debrid: ui.debrid_ok });
+                                    ui.status = format!("{} entrou na fila pelo celular", lib.title(i));
+                                    serde_json::json!({ "ok": true, "status": format!("{} entrou na fila{}", lib.title(i), if ui.debrid_ok { " pelo Real-Debrid" } else { "" }) })
+                                }
+                                None => serde_json::json!({ "erro": "escolha uma das opções de download" }),
+                            }
+                        }
+                        Some(i) if celular::pode_baixar(&lib, i) => {
+                            detail_action = Some(layout::DetailAction::Download);
+                            jogo_do_celular = Some(i);
+                            serde_json::json!({ "ok": true, "status": format!("{}: download pedido", lib.title(i)) })
+                        }
+                        Some(i) if lib.instalado(i) => serde_json::json!({ "erro": format!("{} já está instalado", lib.title(i)) }),
+                        Some(i) if lib.baixando[i] <= 100 => serde_json::json!({ "erro": format!("{} já está baixando", lib.title(i)) }),
+                        Some(i) => serde_json::json!({ "erro": format!("{} não tem por onde baixar pelo Tungsten", lib.title(i)) }),
+                    }
+                }
+                celular::Pedido::Download { id, cancelar } => {
+                    if ui.downloads.iter().any(|l| l.id == id) {
+                        download_action = Some(if cancelar { layout::DownloadAction::Cancelar(id) } else { layout::DownloadAction::Principal(id) });
+                        serde_json::json!({ "ok": true })
+                    } else {
+                        serde_json::json!({ "erro": "esse download já saiu da lista" })
+                    }
+                }
+            };
+            let _ = resposta.send(v);
+            // Uma ação por volta: a ação da ficha e a da fila são uma só cada.
+            if jogo_do_celular.is_some() || download_action.is_some() { break; }
+        }
+
         /* A acao da ficha e resolvida FORA do tratador de entrada porque ela
          * toca o mundo de fora: abre outro programa. O tratador decide o que
          * fazer; aqui se faz. */
         if let Some(action) = detail_action {
-            if let Some(&game) = visible.get(ui.detail) {
-                let game = game as usize;
+            if let Some(game) = jogo_do_celular.or_else(|| visible.get(ui.detail).map(|&g| g as usize)) {
                 match action {
                     layout::DetailAction::Favorite => {
                         lib.favorite[game] = !lib.favorite[game]

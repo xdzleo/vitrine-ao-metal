@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icone.svg">
+<link rel="apple-touch-icon" href="/icone.svg">
+<title>Tungsten</title>
+<style>
+:root{
+  --bg:#0b0d12;--bg2:#12151c;--card:#171b24;--card2:#1e2330;--line:#262c3a;
+  --tx:#eef0f5;--tx2:#a3abbb;--tx3:#6f788a;
+  --ac:#7aa7ff;--ac2:#4d7fe8;--ok:#4fd18b;--warn:#f2c14e;--bad:#ff6b6b;
+  --r:16px;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overscroll-behavior-y:contain}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+img{display:block}
+.topo{position:sticky;top:0;z-index:5;background:linear-gradient(var(--bg) 70%,rgba(11,13,18,.0));padding:calc(12px + var(--safe-t)) 16px 8px}
+.marca{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.marca h1{font-size:22px;letter-spacing:.2px;margin:0;font-weight:750}
+.marca .sub{color:var(--tx3);font-size:12.5px}
+.busca{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:0 12px;height:44px}
+.busca svg{flex:none;color:var(--tx3)}
+.busca input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--tx);font:inherit;font-size:16px;height:100%}
+.busca .limpa{color:var(--tx3);padding:6px;display:none}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:10px 0 2px;scrollbar-width:none;margin:0 -16px;padding-left:16px;padding-right:16px}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;height:34px;padding:0 14px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--tx2);font-size:14px;font-weight:550}
+.chip[aria-pressed=true]{background:var(--tx);color:#0b0d12;border-color:var(--tx)}
+main{padding:4px 16px calc(96px + var(--safe-b))}
+.conta{color:var(--tx3);font-size:12.5px;margin:4px 2px 10px}
+.grade{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px}
+@media (min-width:560px){.grade{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (min-width:820px){.grade{grid-template-columns:repeat(5,minmax(0,1fr))}}
+.jogo{text-align:left;display:flex;flex-direction:column;gap:7px;min-width:0}
+.capa{position:relative;aspect-ratio:2/3;border-radius:12px;overflow:hidden;background:var(--card2);box-shadow:0 6px 18px rgba(0,0,0,.35)}
+.capa img{width:100%;height:100%;object-fit:cover}
+.capa .ini{position:absolute;inset:0;display:grid;place-items:center;font-size:30px;font-weight:800;color:rgba(255,255,255,.55);background:linear-gradient(150deg,#26324d,#151a26)}
+.capa .selo{position:absolute;left:7px;top:7px;font-size:11px;font-weight:700;letter-spacing:.3px;padding:3px 7px;border-radius:7px;background:rgba(11,13,18,.78);backdrop-filter:blur(6px);color:var(--tx2)}
+.capa .estado{position:absolute;right:7px;bottom:7px;font-size:11.5px;font-weight:700;padding:4px 8px;border-radius:8px;background:rgba(11,13,18,.82);backdrop-filter:blur(6px)}
+.estado.inst{color:var(--ok)}.estado.baix{color:var(--ac)}
+.capa .barra{position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(255,255,255,.12)}
+.capa .barra i{display:block;height:100%;background:var(--ac)}
+.jogo .nome{font-size:13.5px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;padding:0 2px}
+.vazio{color:var(--tx2);text-align:center;padding:60px 20px;line-height:1.5}
+.mais{height:1px}
+.carregando{display:flex;justify-content:center;padding:22px;color:var(--tx3);font-size:13px}
+/* Downloads */
+.dl{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin-bottom:12px}
+.dl .cab{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.dl .t{font-weight:650;font-size:15px;line-height:1.3;min-width:0;overflow-wrap:anywhere}
+.rot{flex:none;font-size:11px;font-weight:750;letter-spacing:.4px;padding:4px 8px;border-radius:8px;background:var(--card2);color:var(--tx2)}
+.rot.c0{color:var(--ac)}.rot.c1{color:var(--ok)}.rot.c2{color:var(--warn)}.rot.c3{color:var(--tx3)}
+.dl .bar{height:8px;border-radius:99px;background:var(--card2);overflow:hidden;margin:12px 0 8px}
+.dl .bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--ac2),var(--ac));transition:width .6s ease}
+.dl .bar.c1 i{background:var(--ok)}.dl .bar.c2 i{background:var(--warn)}.dl .bar.c3 i{background:var(--tx3)}
+.dl .num{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--tx2);font-size:13px}
+.dl .num b{color:var(--tx);font-weight:650}
+.dl .mot{color:var(--warn);font-size:13px;margin-top:8px;line-height:1.4}
+.dl .acoes{display:flex;gap:8px;margin-top:12px}
+.btn{height:40px;padding:0 16px;border-radius:12px;background:var(--card2);font-weight:650;font-size:14px;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn.pri{background:var(--ac);color:#0b0d12}
+.btn.perigo{color:var(--bad)}
+.btn[disabled]{opacity:.5}
+.btn.grande{height:50px;width:100%;font-size:16px;border-radius:14px}
+/* Abas de baixo */
+nav.abas{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;background:rgba(18,21,28,.92);backdrop-filter:blur(14px);border-top:1px solid var(--line);padding:6px 8px calc(6px + var(--safe-b))}
+nav.abas button{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 0;color:var(--tx3);font-size:11.5px;font-weight:600;position:relative}
+nav.abas button[aria-selected=true]{color:var(--tx)}
+nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;height:18px;border-radius:9px;background:var(--ac);color:#0b0d12;font-size:11px;font-weight:800;display:none;align-items:center;justify-content:center;padding:0 5px}
+/* Folha do jogo */
+.veu{position:fixed;inset:0;z-index:9;background:rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .2s}
+.veu.aberto{opacity:1;pointer-events:auto}
+.folha{position:fixed;left:0;right:0;bottom:0;z-index:10;max-height:88vh;overflow-y:auto;background:var(--bg2);border-radius:22px 22px 0 0;border-top:1px solid var(--line);transform:translateY(105%);visibility:hidden;transition:transform .26s cubic-bezier(.2,.8,.2,1),visibility 0s .26s;padding:10px 16px calc(20px + var(--safe-b))}
+.folha.aberta{transform:none;visibility:visible;transition:transform .26s cubic-bezier(.2,.8,.2,1)}
+.folha .pega{width:40px;height:5px;border-radius:3px;background:var(--line);margin:2px auto 14px}
+.ficha{display:flex;gap:14px;align-items:flex-end;margin-bottom:16px}
+.ficha .capa{width:108px;flex:none}
+.ficha h2{font-size:19px;line-height:1.25;margin:0 0 6px}
+.ficha .meta{color:var(--tx2);font-size:13.5px}
+.op{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
+.op .info{flex:1;min-width:0}
+.op .ot{font-size:13.5px;font-weight:600;line-height:1.3;overflow-wrap:anywhere}
+.op .om{color:var(--tx3);font-size:12.5px;margin-top:3px}
+.secao{color:var(--tx3);font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;margin:6px 2px 10px}
+.aviso{color:var(--tx2);font-size:14px;line-height:1.5;background:var(--card);border-radius:14px;padding:12px 14px;margin-bottom:12px}
+.toast{position:fixed;left:16px;right:16px;bottom:calc(84px + var(--safe-b));z-index:12;background:var(--tx);color:#0b0d12;border-radius:14px;padding:12px 14px;font-weight:600;font-size:14px;box-shadow:0 10px 30px rgba(0,0,0,.4);transform:translateY(20px);opacity:0;transition:.22s;pointer-events:none}
+.toast.on{transform:none;opacity:1}
+.toast.erro{background:var(--bad);color:#fff}
+.off{position:fixed;top:calc(8px + var(--safe-t));left:50%;transform:translateX(-50%);z-index:12;background:var(--bad);color:#fff;font-size:12.5px;font-weight:700;padding:6px 12px;border-radius:99px;display:none}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="off" id="off">Sem conexão com o Tungsten</div>
+
+<section id="telaBib">
+  <header class="topo">
+    <div class="marca"><h1>Biblioteca</h1><span class="sub" id="conta"></span></div>
+    <label class="busca">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="busca" type="search" placeholder="Buscar jogo" autocomplete="off" enterkeyhint="search">
+      <button class="limpa" id="limpa" aria-label="Limpar busca">✕</button>
+    </label>
+    <div class="chips" id="chips" role="tablist">
+      <button class="chip" data-aba="todos" aria-pressed="true">Todos</button>
+      <button class="chip" data-aba="instalados" aria-pressed="false">Instalados</button>
+      <button class="chip" data-aba="xbox" aria-pressed="false">Xbox</button>
+      <button class="chip" data-aba="steam" aria-pressed="false">Steam</button>
+      <button class="chip" data-aba="catalogo" aria-pressed="false">Catálogo</button>
+    </div>
+  </header>
+  <main>
+    <div class="grade" id="grade"></div>
+    <div class="carregando" id="carregando" hidden>Carregando…</div>
+    <div class="vazio" id="vazio" hidden></div>
+    <div class="mais" id="mais"></div>
+  </main>
+</section>
+
+<section id="telaDl" hidden>
+  <header class="topo"><div class="marca"><h1>Downloads</h1><span class="sub" id="dlResumo"></span></div></header>
+  <main><div id="dls"></div><div class="vazio" id="dlVazio" hidden>Nada baixando agora.<br>Escolha um jogo na Biblioteca e toque em Baixar.</div></main>
+</section>
+
+<nav class="abas" role="tablist">
+  <button id="abaBib" role="tab" aria-selected="true">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
+    Biblioteca
+  </button>
+  <button id="abaDl" role="tab" aria-selected="false">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+    Downloads<span class="badge" id="badge"></span>
+  </button>
+</nav>
+
+<div class="veu" id="veu"></div>
+<div class="folha" id="folha" role="dialog" aria-modal="true"><div class="pega"></div><div id="folhaCorpo"></div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const estado = { aba: "todos", busca: "", desde: 0, total: 0, carregando: false, fim: false, tela: "bib", jogos: new Map(), pedido: 0 };
+
+async function api(caminho, corpo) {
+  const op = corpo ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) } : {};
+  let r;
+  try { r = await fetch(caminho, op); } catch (e) { $("off").style.display = "block"; throw new Error("sem conexão com o Tungsten"); }
+  $("off").style.display = "none";
+  const v = await r.json().catch(() => ({ erro: "resposta estranha do Tungsten" }));
+  if (!r.ok || v.erro) throw new Error(v.erro || ("erro " + r.status));
+  return v;
+}
+
+let toastT;
+function toast(msg, erro) {
+  const t = $("toast"); t.textContent = msg; t.className = "toast on" + (erro ? " erro" : "");
+  clearTimeout(toastT); toastT = setTimeout(() => (t.className = "toast"), 3200);
+}
+
+function iniciais(t) { return esc((t || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((p) => p[0]).join("").toUpperCase()); }
+function capaHtml(j) {
+  const img = j.capa ? `<img loading="lazy" decoding="async" alt="" src="${esc(j.capa)}" onerror="this.remove()">` : "";
+  return `<div class="ini">${iniciais(j.titulo)}</div>${img}`;
+}
+function estadoHtml(j) {
+  if (j.estado === "instalado") return `<span class="estado inst">Instalado</span>`;
+  if (j.estado === "baixando") return `<span class="estado baix">${j.pct}%</span><span class="barra"><i style="width:${j.pct}%"></i></span>`;
+  return "";
+}
+
+function cartao(j) {
+  const b = document.createElement("button");
+  b.className = "jogo"; b.dataset.i = j.i;
+  b.innerHTML = `<div class="capa">${capaHtml(j)}<span class="selo">${esc(j.fonte)}</span>${estadoHtml(j)}</div><div class="nome">${esc(j.titulo)}</div>`;
+  b.addEventListener("click", () => abrirJogo(j.i));
+  return b;
+}
+
+async function carregar(reiniciar) {
+  if (reiniciar) { estado.desde = 0; estado.fim = false; estado.jogos.clear(); $("grade").innerHTML = ""; window.scrollTo({ top: 0 }); }
+  if (estado.carregando || estado.fim) return;
+  estado.carregando = true;
+  const meu = ++estado.pedido;
+  $("carregando").hidden = false; $("vazio").hidden = true;
+  try {
+    const q = new URLSearchParams({ aba: estado.aba, q: estado.busca, desde: estado.desde });
+    const v = await api("/api/lista?" + q);
+    if (meu !== estado.pedido) return;
+    estado.total = v.total;
+    const frag = document.createDocumentFragment();
+    for (const j of v.jogos) { estado.jogos.set(j.i, j); frag.appendChild(cartao(j)); }
+    $("grade").appendChild(frag);
+    estado.desde += v.jogos.length;
+    estado.fim = estado.desde >= v.total || v.jogos.length === 0;
+    $("conta").textContent = v.total === 1 ? "1 jogo" : v.total.toLocaleString("pt-BR") + " jogos";
+    if (v.total === 0) {
+      $("vazio").hidden = false;
+      $("vazio").innerHTML = estado.busca ? `Nada com “${esc(estado.busca)}” aqui.` : "Nenhum jogo nesta aba.";
+    }
+    badge(v.ativos);
+  } catch (e) { if (meu === estado.pedido) toast(e.message, true); }
+  finally { if (meu === estado.pedido) { estado.carregando = false; $("carregando").hidden = true; } }
+}
+
+// Atualiza o estado (instalado / %) dos cartões já na tela, sem recarregar a grade.
+async function atualizarCartoes() {
+  if (estado.tela !== "bib" || !estado.desde || document.hidden) return;
+  try {
+    const q = new URLSearchParams({ aba: estado.aba, q: estado.busca, desde: 0, ate: estado.desde });
+    const v = await api("/api/lista?" + q + "&n=" + Math.min(estado.desde, 400));
+    for (const j of v.jogos) {
+      const velho = estado.jogos.get(j.i);
+      if (!velho || velho.estado !== j.estado || velho.pct !== j.pct) {
+        estado.jogos.set(j.i, j);
+        const el = $("grade").querySelector(`.jogo[data-i="${j.i}"]`);
+        if (el) el.replaceWith(cartao(j));
+      }
+    }
+    badge(v.ativos);
+  } catch (e) {}
+}
+
+new IntersectionObserver((e) => { if (e[0].isIntersecting && estado.tela === "bib") carregar(false); }, { rootMargin: "600px" }).observe($("mais"));
+
+let buscaT;
+$("busca").addEventListener("input", (e) => {
+  $("limpa").style.display = e.target.value ? "block" : "none";
+  clearTimeout(buscaT);
+  buscaT = setTimeout(() => { estado.busca = e.target.value.trim(); carregar(true); }, 280);
+});
+$("busca").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
+$("limpa").addEventListener("click", (e) => { e.preventDefault(); $("busca").value = ""; $("limpa").style.display = "none"; estado.busca = ""; carregar(true); });
+$("chips").addEventListener("click", (e) => {
+  const c = e.target.closest(".chip"); if (!c) return;
+  for (const x of $("chips").children) x.setAttribute("aria-pressed", x === c);
+  estado.aba = c.dataset.aba; carregar(true);
+});
+
+/* ---------- Folha do jogo ---------- */
+function fecharFolha() { $("folha").classList.remove("aberta"); $("veu").classList.remove("aberto"); }
+$("veu").addEventListener("click", fecharFolha);
+let toqueY = null;
+$("folha").addEventListener("touchstart", (e) => { toqueY = $("folha").scrollTop <= 0 ? e.touches[0].clientY : null; }, { passive: true });
+$("folha").addEventListener("touchend", (e) => { if (toqueY !== null && e.changedTouches[0].clientY - toqueY > 80) fecharFolha(); toqueY = null; });
+
+async function abrirJogo(i) {
+  const base = estado.jogos.get(i);
+  desenharFolha(base, true);
+  $("folha").scrollTop = 0;
+  $("folha").classList.add("aberta"); $("veu").classList.add("aberto");
+  try { desenharFolha(await api("/api/jogo?i=" + i), false); }
+  catch (e) { toast(e.message, true); }
+}
+
+function desenharFolha(j, esperando) {
+  if (!j) return;
+  let corpo = `<div class="ficha"><div class="capa">${capaHtml(j)}</div><div><h2>${esc(j.titulo)}</h2><div class="meta">${esc(j.fonte)}${j.estado === "instalado" ? " · instalado" : j.estado === "baixando" ? ` · baixando ${j.pct}%` : ""}</div></div></div>`;
+  if (j.aviso) corpo += `<div class="aviso">${esc(j.aviso)}</div>`;
+  if (esperando) corpo += `<div class="carregando">Carregando…</div>`;
+  else if (j.estado === "baixando") {
+    corpo += `<button class="btn grande" id="verDl">Ver em Downloads</button>`;
+  } else if (j.opcoes && j.opcoes.length) {
+    corpo += `<div class="secao">Escolha por onde baixar</div>`;
+    j.opcoes.forEach((o, n) => {
+      corpo += `<div class="op"><div class="info"><div class="ot">${esc(o.titulo || o.fonte)}</div><div class="om">${esc([o.fonte, o.tamanho, o.data].filter(Boolean).join(" · "))}</div></div><button class="btn pri" data-op="${n}">Baixar</button></div>`;
+    });
+  } else if (j.pode_baixar) {
+    corpo += `<button class="btn pri grande" id="baixar">Baixar</button>`;
+  } else if (j.estado !== "instalado" && !j.aviso) {
+    corpo += `<div class="aviso">Este jogo não tem por onde baixar pelo Tungsten.</div>`;
+  }
+  $("folhaCorpo").innerHTML = corpo;
+  const b = $("baixar"); if (b) b.addEventListener("click", () => baixar(j, null, b));
+  const v = $("verDl"); if (v) v.addEventListener("click", () => { fecharFolha(); irPara("dl"); });
+  $("folhaCorpo").querySelectorAll("[data-op]").forEach((btn) => btn.addEventListener("click", () => baixar(j, j.opcoes[+btn.dataset.op].uri, btn)));
+}
+
+async function baixar(j, uri, botao) {
+  botao.disabled = true; botao.textContent = "Pedindo…";
+  try {
+    const v = await api("/api/baixar", { i: j.i, titulo: j.titulo, uri });
+    toast(v.status || "Download pedido");
+    fecharFolha(); irPara("dl");
+  } catch (e) { toast(e.message, true); botao.disabled = false; botao.textContent = "Baixar"; }
+}
+
+/* ---------- Downloads ---------- */
+function principal(rot) {
+  switch (rot) {
+    case "BAIXANDO": case "PREPARANDO NO REAL-DEBRID": case "NA FILA": case "BUSCANDO O TORRENT": case "CONFERINDO": return "Pausar";
+    case "PAUSADA": return "Retomar";
+    case "PRONTA": case "INSTALADO": case "ENTREGUE AO SISTEMA": return "Tirar da lista";
+    case "DESCOMPACTANDO": case "INSTALANDO": return null;
+    default: return "Tentar de novo";
+  }
+}
+
+function badge(n) { const b = $("badge"); b.textContent = n; b.style.display = n ? "flex" : "none"; }
+
+function desenharDownloads(v) {
+  badge(v.ativos);
+  $("dlResumo").textContent = v.ativos ? (v.ativos === 1 ? "1 ativo" : v.ativos + " ativos") : "";
+  $("dlVazio").hidden = v.downloads.length > 0;
+  const lista = $("dls");
+  const vistos = new Set();
+  for (const d of v.downloads) {
+    vistos.add(d.id);
+    let el = lista.querySelector(`[data-id="${d.id}"]`);
+    if (!el) { el = document.createElement("div"); el.className = "dl"; el.dataset.id = d.id; lista.appendChild(el); }
+    const pri = principal(d.rotulo);
+    const nums = [d.percentual && `<b>${esc(d.percentual)}</b>`, d.tamanho, d.velocidade, d.falta, d.caminho].filter(Boolean).map((x) => `<span>${x.startsWith("<b>") ? x : esc(x)}</span>`).join("");
+    const html = `<div class="cab"><div class="t">${esc(d.titulo)}</div><span class="rot c${d.cor}">${esc(d.rotulo)}</span></div>
+      <div class="bar c${d.cor}"><i style="width:${Math.round(d.fracao * 1000) / 10}%"></i></div>
+      <div class="num">${nums}</div>${d.motivo ? `<div class="mot">${esc(d.motivo)}</div>` : ""}
+      <div class="acoes">${pri ? `<button class="btn ${pri === "Retomar" || pri === "Tentar de novo" ? "pri" : ""}" data-acao="principal">${pri}</button>` : ""}<button class="btn perigo" data-acao="cancelar">Cancelar</button></div>`;
+    if (el._html !== html) { el.innerHTML = html; el._html = html; }
+    lista.appendChild(el); // mantém a ordem do Tungsten
+  }
+  for (const el of [...lista.children]) if (!vistos.has(el.dataset.id)) el.remove();
+}
+
+$("dls").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-acao]"); if (!b) return;
+  const id = b.closest(".dl").dataset.id, acao = b.dataset.acao;
+  if (acao === "cancelar" && !confirm("Cancelar este download?")) return;
+  b.disabled = true;
+  try { await api("/api/download", { id, acao }); await puxarDownloads(); }
+  catch (err) { toast(err.message, true); b.disabled = false; }
+});
+
+async function puxarDownloads() {
+  try { desenharDownloads(await api("/api/downloads")); } catch (e) {}
+}
+
+/* ---------- Abas ---------- */
+function irPara(tela) {
+  estado.tela = tela;
+  $("telaBib").hidden = tela !== "bib"; $("telaDl").hidden = tela !== "dl";
+  $("abaBib").setAttribute("aria-selected", tela === "bib"); $("abaDl").setAttribute("aria-selected", tela === "dl");
+  window.scrollTo({ top: 0 });
+  if (tela === "dl") puxarDownloads(); else atualizarCartoes();
+}
+$("abaBib").addEventListener("click", () => irPara("bib"));
+$("abaDl").addEventListener("click", () => irPara("dl"));
+
+// Downloads a cada 2 s com a aba aberta; o selo e os cartões a cada 6 s.
+setInterval(() => { if (!document.hidden && estado.tela === "dl") puxarDownloads(); }, 2000);
+setInterval(() => { if (!document.hidden && estado.tela === "bib") atualizarCartoes(); }, 6000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) (estado.tela === "dl" ? puxarDownloads() : atualizarCartoes()); });
+
+carregar(true);
+</script>
+</body>
+</html>

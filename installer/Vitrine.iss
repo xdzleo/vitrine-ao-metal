@@ -103,8 +103,13 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPa
 ; EasyFPS: tira a tarefa agendada elevada e a copia do ajudante em {app}\EasyFPS.
 Filename: "{app}\vitrine_shell.exe"; Parameters: "--remover-elevacao"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "Elevacao"
 Filename: "{app}\vitrine_sensor.exe"; Parameters: "--desinstalar"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "EasyFPS"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Tungsten (celular)"""; Flags: runhidden waituntilterminated; RunOnceId: "FirewallCelular"
 
 [Run]
+; O celular na rede de casa (ver src/celular.rs): a porta 8370, só para a sub-rede local.
+; Apaga antes de criar, para a reinstalação não empilhar regras iguais.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Tungsten (celular)"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Tungsten (celular)"" dir=in action=allow protocol=TCP localport=8370 remoteip=localsubnet profile=any"; Flags: runhidden waituntilterminated; StatusMsg: "Liberando o Tungsten para o celular na rede de casa..."
 ; A Vitrine sempre como administrador, sem aviso: o instalador (já elevado)
 ; registra a tarefa "Vitrine\Abrir". Ver src/elevacao.rs.
 Filename: "{app}\vitrine_shell.exe"; Parameters: "--registrar-elevacao"; Flags: runhidden waituntilterminated; StatusMsg: "Preparando o Tungsten para abrir como administrador..."
