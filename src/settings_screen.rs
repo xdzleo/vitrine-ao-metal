@@ -175,7 +175,7 @@ fn section_icon(section: Section) -> char {
         Section::Debrid => icon::CLOUD,
         Section::Downloads => icon::DOWNLOAD,
         Section::Som => icon::VOLUME,
-        Section::Notificacoes => icon::HEART,
+        Section::Notificacoes => icon::STAR,
         Section::Controle => icon::GAME,
         Section::Aplicativos => icon::APPS,
         Section::Xbox => icon::ACCOUNT,
@@ -401,7 +401,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
         ),
         (Section::Notificacoes, i) if i < crate::toast_estilos::Estilo::TODOS.len() => {
             let e = crate::toast_estilos::Estilo::TODOS[i];
-            (e.nome(), e.frase(), if e.rune() { icon::SPEED } else { icon::HEART }, End::Radio(ui.notificacao == e))
+            (e.nome(), e.frase(), if e.rune() { icon::SPEED } else { icon::STAR }, End::Radio(ui.notificacao == e))
         }
         (Section::Notificacoes, _) => (
             "Testar notificação",
@@ -533,7 +533,7 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
 const RAIL_PITCH: f32 = 46.0;
 
 /// Quantas linhas de opção cabem sem rolar.
-pub const VISIBLE_ROWS: usize = 4;
+pub const VISIBLE_ROWS: usize = 5;
 /// As ações fixas de Fontes; as fontes salvas vêm depois delas.
 pub const FONTES_ACTIONS: usize = 3;
 
@@ -576,6 +576,14 @@ pub fn scroll_start(action: usize, count: usize) -> usize {
         .min(count.saturating_sub(VISIBLE_ROWS))
 }
 
+/// O recado que chega enquanto a pessoa está aqui (a fonte baixando, o erro da conta).
+fn theme_aviso() -> Color {
+    crate::theme::rgb(0xf2c84b)
+}
+
+/// Onde a lista de opções começa (na régua de 1600×900).
+const LINHAS_Y: f32 = 330.0;
+
 /// Uma fonte salva: nome, jogos, última atualização ou o problema — e o
 /// aviso de remoção armada, que espera o segundo aperto de X.
 #[allow(clippy::too_many_arguments)]
@@ -588,7 +596,6 @@ fn source_row(
     x0: f32,
     y: f32,
     e: f32,
-    color: Color,
     scale: f32,
 ) {
     let s = |v: f32| v * scale;
@@ -613,11 +620,11 @@ fn source_row(
         } else {
             write!(detail, "Protegida pelo Cloudflare: use Verificar fontes protegidas")
         };
-        (detail.text(), mix_color(color, glass::WHITE, 0.45))
+        (detail.text(), glass::SOFT)
     } else if row.problem == crate::sources::AVISO_COPIA {
         // A fonte funciona: os jogos vieram da cópia. É aviso, não falha.
         let _ = write!(detail, "{} jogos · cópia pública do GitHub, pode estar desatualizada", row.titles);
-        (detail.text(), mix_color(color, glass::WHITE, 0.45))
+        (detail.text(), glass::SOFT)
     } else if !row.problem.is_empty() {
         let _ = write!(detail, "Falhou: {}", row.problem);
         (detail.text(), glass::DANGER)
@@ -632,26 +639,11 @@ fn source_row(
         ("Ainda não baixada: use Atualizar fontes", glass::SOFT)
     };
     let glyph = if armed { icon::CLOSE } else { icon::LINK };
-    let ink = if armed { glass::DANGER } else { glass::TEXT };
-    symbol(list, icons, glyph, x0 + s(4.0) * e, y + s(25.0), s(30.0), mix_color(glass::SOFT, ink, e));
-    line(list, bold, x0 + s(56.0) + s(4.0) * e, y + s(12.0), name, s(800.0), ink);
-    line(list, small, x0 + s(56.0) + s(4.0) * e, y + s(46.0), text, s(880.0), tone);
-    symbol(
-        list,
-        icons,
-        icon::CHEVRON,
-        x0 + s(1002.0) + s(6.0) * e,
-        y + s(30.0),
-        s(20.0),
-        alpha(glass::TEXT, motion::mix(0.45, 1.0, e)),
-    );
-}
-
-/// A cor da categoria sob um foco fracionário: no meio do deslize, a mistura
-/// das duas vizinhas. A luz do fundo atravessa junto com a lente, sem estado.
-fn tint_at(position: f32, palette: impl Fn(usize) -> Color) -> Color {
-    let base = position.max(0.0).floor();
-    mix_color(palette(base as usize), palette(base as usize + 1), position - base)
+    let ink = glass::letra(if armed { glass::DANGER } else { glass::TEXT }, e);
+    symbol(list, icons, glyph, x0, y + s(25.0), s(30.0), ink);
+    line(list, bold, x0 + s(56.0), y + s(10.0), name, s(800.0), ink);
+    line(list, small, x0 + s(56.0), y + s(45.0), text, s(880.0), glass::letra(tone, e));
+    symbol(list, icons, icon::CHEVRON, x0 + s(1006.0), y + s(30.0), s(20.0), glass::letra(glass::FAINT, e));
 }
 
 /// Native-resolution geometry anchored to a 1600×900 TV safe area. On wider
@@ -683,109 +675,56 @@ pub fn draw(
     let m = &ui.motion;
     let column = m.column.get(if in_actions { 1.0 } else { 0.0 });
     let rail_at = m.section.get(index as f32);
-    let color = tint_at(rail_at, glass::tint);
-    let bright = mix_color(color, glass::WHITE, 0.45);
     // Bloco k do conteúdo: progresso da entrada e deslocamento no sentido da troca.
     let enter = |k: usize| m.section_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
     let lift = |p: f32| (1.0 - p) * s(30.0) * m.section_dir;
 
-    glass::backdrop(list, width, height, color, rail_at / (Section::ALL.len() - 1) as f32);
+    glass::backdrop(list, width, height);
 
     /* ---------------- cabeçalho ---------------- */
     list.text(title, x(64.0), s(46.0), "Configurações", glass::TEXT);
-    let crumb = list.tracked_text(label, x(66.0), s(108.0), "CONSOLE", glass::FAINT, s(1.4));
-    symbol(list, icons, icon::CHEVRON, x(74.0) + crumb, s(108.0) + (label.line_height - s(13.0)) * 0.5, s(13.0), glass::FAINT);
-    list.text(label, x(98.0) + crumb, s(108.0), section.title(), bright);
-
-    // Perfil e relógio numa cápsula: informação, não mais uma barra a navegar.
-    glass::panel(list, x(1168.0), s(46.0), s(368.0), s(68.0), s(34.0), scale);
-    if ui.avatar >= 0 {
-        list.icon(x(1178.0), s(54.0), s(52.0), s(52.0), ui.avatar as u32, s(26.0));
-    } else {
-        glass::orb(list, x(1178.0), s(54.0), s(52.0), color, scale);
-        symbol(list, icons, icon::ACCOUNT, x(1190.0), s(66.0), s(28.0), glass::TEXT);
-    }
-    let has_score = !ui.gamerscore.is_empty();
-    line(
-        list,
-        body,
-        x(1242.0),
-        if has_score { s(54.0) } else { s(80.0) - body.line_height * 0.5 },
-        ui.gamertag.as_deref().unwrap_or("Perfil local"),
-        s(170.0),
-        glass::TEXT,
-    );
-    if has_score {
-        let mut score = Label::new();
+    // Quem está jogando e a hora, encostados na margem: informação, não uma barra a navegar.
+    let hora_w = body.measure(&ui.console_clock);
+    list.text_centered_y(body, x(1536.0) - hora_w, s(46.0), s(52.0), &ui.console_clock, glass::TEXT);
+    let mut score = Label::new();
+    if !ui.gamerscore.is_empty() {
         let _ = write!(score, "{} G", ui.gamerscore);
-        line(list, label, x(1242.0), s(86.0), score.text(), s(170.0), glass::SOFT);
     }
-    list.rect(x(1426.0), s(62.0), s(1.0), s(36.0), alpha(glass::WHITE, 0.16), 0.0);
-    list.text_centered_y(body, x(1444.0), s(46.0), s(68.0), &ui.console_clock, glass::TEXT);
+    let nome = ui.gamertag.as_deref().unwrap_or("Perfil local");
+    let nome_w = body.measure(nome).max(label.measure(score.text())).min(s(240.0));
+    let nx = x(1536.0) - hora_w - s(34.0) - nome_w;
+    let bloco = body.line_height + if score.text().is_empty() { 0.0 } else { label.line_height };
+    let ny = s(72.0) - bloco * 0.5;
+    line(list, body, nx, ny, nome, nome_w + 1.0, glass::TEXT);
+    line(list, label, nx, ny + body.line_height, score.text(), nome_w + 1.0, glass::SOFT);
+    if ui.avatar >= 0 {
+        list.icon(nx - s(66.0), s(46.0), s(52.0), s(52.0), ui.avatar as u32, s(26.0));
+    }
 
     /* ---------------- trilho de categorias ---------------- */
-    glass::panel(list, x(48.0), s(164.0), s(348.0), s(630.0), s(32.0), scale);
-    // A lente desliza; acesa quando o trilho tem o foco, discreta quando não.
-    glass::lens(
-        list,
-        x(60.0),
-        s(176.0 + rail_at * RAIL_PITCH),
-        s(324.0),
-        s(RAIL_PITCH),
-        s(RAIL_PITCH * 0.5),
-        motion::mix(1.0, 0.40, column),
-        color,
-        scale,
-    );
+    // A chapa desliza: acesa com o foco no trilho, morna quando ele passa às opções.
+    glass::lens(list, x(60.0), s(176.0 + rail_at * RAIL_PITCH), s(324.0), s(RAIL_PITCH), s(RAIL_PITCH * 0.5), motion::mix(1.0, 0.5, column));
     for (i, item) in Section::ALL.iter().enumerate() {
         let y = s(176.0 + i as f32 * RAIL_PITCH);
         // Para o mouse: a categoria recebe o foco, e o clique entra nas opções dela.
         list.alvo_foco(x(60.0), y, s(324.0), s(RAIL_PITCH), i == index && !in_actions,
             |ui, i| { if ui.settings_section != i { ui.settings_action = 0; } ui.settings_section = i; ui.settings_focus = Focus::Categories; }, i);
         let e = m.rail[i].get(if i == index { 1.0 } else { 0.0 });
-        let ink = mix_color(glass::SOFT, glass::TEXT, e);
-        symbol(
-            list,
-            icons,
-            section_icon(*item),
-            x(82.0) + s(4.0) * e,
-            y + s((RAIL_PITCH - 28.0) * 0.5),
-            s(28.0),
-            mix_color(glass::FAINT, mix_color(glass::TEXT, glass::tint(i), 0.30), e),
-        );
-        list.text_centered_y(body, x(128.0) + s(4.0) * e, y, s(RAIL_PITCH), item.title(), ink);
-        let chevron = e * (1.0 - column);
-        if chevron > 0.01 {
-            symbol(list, icons, icon::CHEVRON, x(344.0) + s(6.0) * (1.0 - chevron), y + s((RAIL_PITCH - 18.0) * 0.5), s(18.0), alpha(glass::TEXT, chevron));
-        }
+        let ink = glass::letra(mix_color(glass::SOFT, glass::TEXT, e), e * (1.0 - column * 0.5));
+        symbol(list, icons, section_icon(*item), x(82.0), y + s((RAIL_PITCH - 28.0) * 0.5), s(28.0), ink);
+        list.text_centered_y(body, x(126.0), y, s(RAIL_PITCH), item.title(), ink);
     }
 
     /* ---------------- bloco 0: título da categoria ---------------- */
     let at = list.mark();
-    list.text(heading, x(432.0), s(170.0), section.title(), glass::TEXT);
-    let description = match section {
-        Section::Fontes => "Explore catálogos e encontre seu próximo jogo.",
-        Section::Debrid => "Conecte sua conta para baixar por links diretos.",
-        Section::Downloads => "Organize os arquivos que chegam ao seu console.",
-        Section::Som => "Uma experiência que também se sente no som.",
-        Section::Notificacoes => "Escolha como a conquista aparece por cima do jogo.",
-        Section::Controle => "Atalhos familiares, qualquer que seja seu controle.",
-        Section::Aplicativos => "Do launcher ao jogo, sem sair do sofá.",
-        Section::Xbox => "Seu perfil e suas conquistas, conectados ao console.",
-        Section::Celular => "A biblioteca, os downloads e o PC na palma da mão, pela rede de casa.",
-        Section::Sistema => "Tudo pronto para a próxima sessão de jogo.",
-        Section::Emulators => "Seus jogos instalados de outras gerações, em um só lugar.",
-        Section::Tela => "Uma tela para o console e os jogos; a outra fica livre.",
-        Section::Seguranca => "As proteções do Windows que cracks de hypervisor pedem desligadas.",
-    };
-    line(list, body, x(432.0), s(216.0), description, s(1100.0), glass::SOFT);
+    list.text(heading, x(462.0), s(168.0), section.title(), glass::TEXT);
     let p = enter(0);
     list.shift_fade(at, 0.0, lift(p), p);
 
-    /* ---------------- bloco 1: cartão de estado ---------------- */
+    /* ---------------- bloco 1: o estado agora, e o que ele quer dizer ---------------- */
     let mut value = Label::new();
     let mut meta = Label::new();
-    let (eyebrow, status, detail) = match section {
+    let (status, detail) = match section {
         Section::Fontes => {
             let _ = write!(value, "{} fontes adicionadas", ui.sources.len());
             if ui.sources_protected > 0 {
@@ -802,7 +741,6 @@ pub fn draw(
                 );
             }
             (
-                "SEUS CATÁLOGOS",
                 if ui.sources.is_empty() {
                     "Adicione sua primeira fonte"
                 } else {
@@ -816,7 +754,6 @@ pub fn draw(
             )
         }
         Section::Debrid => (
-            "REAL-DEBRID",
             if !ui.device_code.is_empty() {
                 &ui.device_code
             } else if ui.debrid_ok {
@@ -833,7 +770,6 @@ pub fn draw(
             },
         ),
         Section::Downloads => (
-            "LOCAL DOS ARQUIVOS",
             if ui.download_pasta.is_empty() {
                 "Pasta padrão de downloads"
             } else {
@@ -846,7 +782,6 @@ pub fn draw(
             },
         ),
         Section::Som => (
-            "SONS DA INTERFACE",
             if ui.sound_on {
                 "Ativados"
             } else {
@@ -855,17 +790,14 @@ pub fn draw(
             "Ajuste os sons de navegação e o volume do console.",
         ),
         Section::Notificacoes => (
-            "NOTIFICAÇÃO DE CONQUISTA",
             ui.notificacao.nome(),
             ui.notificacao.frase(),
         ),
         Section::Controle => (
-            "SÍMBOLOS DOS BOTÕES",
             ui.controller_icons.label(),
             "As funções dos botões continuam as mesmas.",
         ),
         Section::Aplicativos => (
-            "ASSISTENTE DE CONTROLE",
             if ui.bridge_auto {
                 "Ativação automática"
             } else {
@@ -874,12 +806,15 @@ pub fn draw(
             "O controle também pode navegar nos launchers dos jogos.",
         ),
         Section::Xbox => (
-            "CONTA XBOX",
             ui.gamertag.as_deref().unwrap_or("Conecte sua conta"),
-            ui.xbox_session.label(),
+            if ui.xbox_session.validated_at.is_empty() {
+                ui.xbox_session.label()
+            } else {
+                let _ = write!(meta, "{} · última validação: {}", ui.xbox_session.label(), ui.xbox_session.validated_at);
+                meta.text()
+            },
         ),
         Section::Celular => (
-            "NO CELULAR",
             match (ui.celular_ligado, ui.celular_endereco.is_empty()) {
                 (false, _) => "Desligado",
                 (true, true) => "Não abriu",
@@ -895,14 +830,12 @@ pub fn draw(
             },
         ),
         Section::Sistema => (
-            "VITRINE",
             concat!("Versão ", env!("CARGO_PKG_VERSION")),
             "Gerencie o console, consulte atualizações ou abra a recuperação.",
         ),
         Section::Emulators => (
-            "BIBLIOTECA DE CLÁSSICOS",
-            "Uma biblioteca, várias gerações",
-            "Somente jogos das pastas instaladas entram na biblioteca.",
+            "Clássicos na biblioteca",
+            "Entram os jogos das pastas instaladas neste PC.",
         ),
         Section::Tela => match crate::monitors::index_of(&ui.monitors, &ui.monitor_id).map(|i| &ui.monitors[i]) {
             Some(screen) => {
@@ -915,9 +848,9 @@ pub fn draw(
                     if screen.primary { " · principal do Windows" } else { "" },
                     if ui.games_follow { " · jogos sempre aqui" } else { "" }
                 );
-                ("TELA DO CONSOLE", screen.name.as_str(), meta.text())
+                (screen.name.as_str(), meta.text())
             }
-            None => ("TELA DO CONSOLE", "Nenhum monitor encontrado", "Ligue um monitor para escolher a tela do console."),
+            None => ("Nenhum monitor encontrado", "Ligue um monitor para escolher a tela do console."),
         },
         Section::Seguranca => {
             let s = &ui.seguranca;
@@ -926,7 +859,6 @@ pub fn draw(
                 let _ = write!(value, "{n} de 3 proteções desligadas");
             }
             (
-                "SEGURANÇA DO WINDOWS",
                 if !s.lido {
                     "Lendo o estado…"
                 } else if s.reiniciar {
@@ -945,18 +877,13 @@ pub fn draw(
         }
     };
     let at = list.mark();
-    // A luz da categoria fica ATRÁS da lâmina: é ela que faz o vidro parecer vidro.
-    list.glow(x(540.0), s(346.0), s(360.0), s(150.0), alpha(color, 0.42));
-    glass::panel(list, x(428.0), s(270.0), s(1108.0), s(152.0), s(32.0), scale);
-    if section == Section::Xbox && ui.avatar >= 0 {
-        list.icon(x(458.0), s(308.0), s(76.0), s(76.0), ui.avatar as u32, s(38.0));
-    } else {
-        glass::orb(list, x(458.0), s(308.0), s(76.0), color, scale);
-        symbol(list, icons, section_icon(section), x(478.0), s(328.0), s(36.0), glass::TEXT);
+    let (tx, largura) = (x(462.0), if section == Section::Controle { s(820.0) } else { s(1060.0) });
+    line(list, body, tx, s(216.0), status, largura, glass::TEXT);
+    line(list, label, tx, s(216.0) + body.line_height + s(2.0), detail, largura, glass::SOFT);
+    if section == Section::Controle {
+        // Como os botões ficam com os símbolos escolhidos.
+        list.prompt(body, ui, x(1330.0), s(222.0), "[A]  [B]  [X]  [Y]", glass::TEXT);
     }
-    list.tracked_text(label, x(562.0), s(294.0), eyebrow, bright, s(1.4));
-    line(list, heading, x(562.0), s(322.0), status, s(950.0), glass::TEXT);
-    line(list, label, x(562.0), s(374.0), detail, s(950.0), glass::SOFT);
     let p = enter(1);
     list.shift_fade(at, 0.0, lift(p), p);
 
@@ -966,7 +893,7 @@ pub fn draw(
      * verdade: começo fracionário durante o deslize, recortado na faixa. */
     let count = action_count(section, ui);
     let scroll = m.action_scroll.get(scroll_start(ui.settings_action, count) as f32);
-    let row_y = |i: f32| s(446.0 + (i - scroll) * 92.0);
+    let row_y = |i: f32| s(LINHAS_Y + (i - scroll) * 92.0);
     let first = (scroll.floor() as usize).saturating_sub(1);
     let last = (scroll.ceil() as usize + VISIBLE_ROWS + 1).min(count);
     let enter_row = |i: usize| enter(2 + i.saturating_sub(first));
@@ -976,11 +903,11 @@ pub fn draw(
     } else {
         0.0
     };
-    list.set_clip_band(s(440.0), s(446.0 + VISIBLE_ROWS as f32 * 92.0 - 6.0));
+    list.set_clip_band(s(LINHAS_Y - 6.0), s(LINHAS_Y + VISIBLE_ROWS as f32 * 92.0 - 6.0));
     list.clipped(|list| {
         for i in first..last {
             let at = list.mark();
-            glass::panel(list, x(428.0), row_y(i as f32), s(1108.0), s(80.0), s(40.0), scale);
+            list.rect(x(462.0), row_y(i as f32) + s(85.0), s(1040.0), s(1.0).max(1.0), alpha(glass::WHITE, 0.09), 0.0);
             let p = enter_row(i);
             list.shift_fade(at, 0.0, lift(p), p);
         }
@@ -988,17 +915,7 @@ pub fn draw(
         let near = (action_at.round().max(0.0) as usize).min(count - 1);
         let inset = s(6.0) * press;
         let at = list.mark();
-        glass::lens(
-            list,
-            x(428.0) + inset,
-            row_y(action_at) + inset,
-            s(1108.0) - inset * 2.0,
-            s(80.0) - inset * 2.0,
-            s(40.0),
-            column,
-            color,
-            scale,
-        );
+        glass::lens(list, x(428.0) + inset, row_y(action_at) + inset, s(1108.0) - inset * 2.0, s(80.0) - inset * 2.0, s(40.0), column);
         let p = enter_row(near);
         list.shift_fade(at, 0.0, lift(p), p);
         for i in first..last {
@@ -1009,7 +926,7 @@ pub fn draw(
             let e = if in_actions { (1.0 - (i as f32 - action_at).abs()).clamp(0.0, 1.0) } else { 0.0 };
             let at = list.mark();
             if section == Section::Fontes && i >= FONTES_ACTIONS {
-                source_row(list, atlas, fonts, ui, i - FONTES_ACTIONS, x(462.0), y, e, color, scale);
+                source_row(list, atlas, fonts, ui, i - FONTES_ACTIONS, x(462.0), y, e, scale);
             } else {
                 let row = action(section, i, ui);
                 // Monitores: o nome e o modo são de agora, não texto fixo.
@@ -1082,62 +999,39 @@ pub fn draw(
                     _ => (row.label, row.detail),
                 };
                 let exit = matches!(row.end, End::Exit);
-                let ink = if exit { glass::DANGER } else { glass::TEXT };
-                symbol(
-                    list,
-                    icons,
-                    row.glyph,
-                    x(462.0) + s(4.0) * e,
-                    y + s(25.0),
-                    s(30.0),
-                    mix_color(glass::SOFT, ink, e),
-                );
+                let ink = glass::letra(if exit { glass::DANGER } else { glass::TEXT }, e);
+                // Uma lista de estilos não ganha nada com o mesmo ícone em toda linha.
+                let tx = if section == Section::Notificacoes && matches!(row.end, End::Radio(_)) { x(462.0) } else {
+                    symbol(list, icons, row.glyph, x(462.0), y + s(25.0), s(30.0), ink);
+                    x(518.0)
+                };
                 // Com a barrinha à direita, o texto para antes dela.
                 let largura = if section == Section::Xbox && i == XBOX_SAVES_TODOS && ui.saves_lote.is_some() { s(620.0) } else { s(800.0) };
-                line(list, bold, x(518.0) + s(4.0) * e, y + s(12.0), title, largura, ink);
-                line(list, label, x(518.0) + s(4.0) * e, y + s(46.0), detail, largura, glass::SOFT);
+                line(list, bold, tx, y + s(10.0), title, largura, ink);
+                line(list, label, tx, y + s(45.0), detail, largura, glass::letra(glass::SOFT, e));
                 // A barrinha do "baixar todos": quanto já foi, à direita da linha.
                 if section == Section::Xbox && i == XBOX_SAVES_TODOS {
                     if let Some(l) = ui.saves_lote.as_ref().filter(|l| l.erro.is_empty()) {
                         let feito = if l.terminou { 1.0 } else if l.total == 0 { 0.0 } else { l.feitos as f32 / l.total as f32 };
                         let (bx, by, bw, bh) = (x(1150.0), y + s(36.0), s(280.0), s(8.0));
-                        list.rect(bx, by, bw, bh, alpha(glass::WHITE, 0.14), bh * 0.5);
-                        if feito > 0.0 {
-                            list.rect(bx, by, (bw * feito).max(bh), bh, mix_color(color, glass::WHITE, 0.25), bh * 0.5);
-                        }
+                        if e > 0.5 { glass::trilho(list, bx, by, bw, bh, feito, glass::TEXT, e); } else { glass::filamento(list, bx, by, bw, bh, feito); }
                     }
                 }
                 let ex = x(1460.0);
                 let switch = |on: bool| m.switches.get(i).map_or(if on { 1.0 } else { 0.0 }, |f| f.get(if on { 1.0 } else { 0.0 }));
                 match row.end {
                     End::Toggle(on) => {
-                        glass::switch(list, ex - s(16.0), y + s(24.0), switch(on), color, scale);
+                        glass::switch(list, ex - s(20.0), y + s(24.0), switch(on), e, scale);
                     }
                     End::Radio(on) => {
                         let v = switch(on);
-                        list.bordered(
-                            ex + s(2.0),
-                            y + s(26.0),
-                            s(28.0),
-                            s(28.0),
-                            alpha(color, 0.92 * v),
-                            mix_color(glass::SOFT, color, v),
-                            s(1.6),
-                            s(14.0),
-                        );
+                        let cor = glass::letra(mix_color(glass::FAINT, glass::BRASA, v), e);
+                        list.bordered(ex + s(2.0), y + s(26.0), s(28.0), s(28.0), alpha(cor, v), cor, s(2.0), s(14.0));
                         if v > 0.01 {
-                            symbol(list, icons, icon::CHECK, ex + s(7.0), y + s(31.0), s(18.0), alpha(glass::INK, v));
+                            symbol(list, icons, icon::CHECK, ex + s(7.0), y + s(31.0), s(18.0), alpha(mix_color(glass::TINTA, glass::BRASA, e), v));
                         }
                     }
-                    _ => symbol(
-                        list,
-                        icons,
-                        icon::CHEVRON,
-                        ex + s(4.0) + s(6.0) * e,
-                        y + s(30.0),
-                        s(20.0),
-                        alpha(glass::TEXT, motion::mix(0.45, 1.0, e)),
-                    ),
+                    _ => symbol(list, icons, icon::CHEVRON, ex + s(8.0), y + s(30.0), s(20.0), glass::letra(glass::FAINT, e)),
                 }
             }
             let p = enter_row(i);
@@ -1148,44 +1042,9 @@ pub fn draw(
         let track = s(VISIBLE_ROWS as f32 * 92.0 - 12.0);
         let thumb = (track * VISIBLE_ROWS as f32 / count as f32).max(s(24.0));
         let offset = (track - thumb) * (scroll / (count - VISIBLE_ROWS) as f32).clamp(0.0, 1.0);
-        list.rect(x(1550.0), s(446.0), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
-        list.rect(x(1550.0), s(446.0) + offset, s(4.0), thumb, mix_color(color, glass::WHITE, 0.4), s(2.0));
+        list.rect(x(1550.0), s(LINHAS_Y), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
+        list.rect(x(1550.0), s(LINHAS_Y) + offset, s(4.0), thumb, alpha(glass::WHITE, 0.45), s(2.0));
     }
-
-    // Account expiry is unknown for memory-scan login; never invent a countdown.
-    let at = list.mark();
-    let message_y = s(446.0 + count.min(VISIBLE_ROWS) as f32 * 92.0 + 8.0);
-    if section == Section::Xbox {
-        line(
-            list,
-            label,
-            x(446.0),
-            message_y,
-            "Validade do token: não informada pelo login atual.",
-            s(1080.0),
-            glass::FAINT,
-        );
-        let checked = if ui.xbox_session.validated_at.is_empty() {
-            "Última validação: ainda não realizada"
-        } else {
-            let _ = write!(meta, "Última validação: {}", ui.xbox_session.validated_at);
-            meta.text()
-        };
-        line(list, label, x(446.0), message_y + s(29.0), checked, s(1080.0), glass::FAINT);
-    } else if section == Section::Controle {
-        list.prompt(
-            label,
-            ui,
-            x(446.0),
-            message_y,
-            "[A] Selecionar     [B] Voltar     [X] Alternativa     [Y] Buscar",
-            glass::FAINT,
-        );
-    }
-    // Depois da última linha VISÍVEL: contar as de fora da tela atrasava o rodapé
-    // (Notificações tem mais estilos do que cabem e assentava em 800 ms).
-    let p = enter(2 + count.min(VISIBLE_ROWS));
-    list.shift_fade(at, 0.0, lift(p), p);
 
     let status = match section {
         Section::Fontes => ui.catalogue_status.as_str(),
@@ -1197,19 +1056,18 @@ pub fn draw(
     };
     if !status.is_empty() {
         // No cabeçalho, ao lado do título: a lista de Fontes rola até o pé da tela.
-        line(list, label, x(452.0), s(68.0), status, s(690.0), bright);
+        line(list, label, x(462.0), s(68.0), status, s(560.0), theme_aviso());
     }
 
     /* ---------------- legendas ---------------- */
     let bar_y = height - s(80.0);
-    glass::footer(list, x(48.0), bar_y, s(1488.0), s(54.0), scale);
     let text_y = bar_y + (s(54.0) - label.line_height) * 0.5;
     // A legenda vira junto com a coluna: some no meio, volta com o texto novo.
     let flip = (column * 2.0 - 1.0).abs();
     list.prompt(
         label,
         ui,
-        x(76.0),
+        x(64.0),
         text_y,
         if column > 0.5 && section == Section::Fontes && ui.settings_action >= FONTES_ACTIONS {
             "[A] Atualizar fonte     [X] Remover     [B] Categorias     [DPAD] Navegar"
@@ -1218,9 +1076,12 @@ pub fn draw(
         } else {
             "[A] Abrir categoria     [B] Voltar     [DPAD] Navegar"
         },
-        alpha(glass::TEXT, flip),
+        alpha(glass::SOFT, flip),
     );
-    list.prompt(label, ui, x(1262.0), text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
+    let prova = list.mark();
+    let lw = list.prompt(label, ui, 0.0, text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
+    list.truncate(prova);
+    list.prompt(label, ui, x(1536.0) - lw, text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
 }
 
 /// As páginas nativas do sistema: mesmo vidro, mesma lente, mesma tipografia.
@@ -1252,55 +1113,37 @@ pub fn draw_system(
         Page::Emulators => icon::LIBRARY,
         Page::Remote => icon::GAME,
     };
-    let palette = |i: usize| {
-        glass::tint(match Page::ALL.get(i).copied().unwrap_or(Page::Emulators) {
-            Page::Display => 7,
-            Page::Network => 2,
-            Page::Storage => 5,
-            Page::Boot => 4,
-            Page::Updates => 1,
-            Page::Audio => 3,
-            Page::Emulators => 8,
-            Page::Remote => 6,
-        })
-    };
     let m = &ui.motion;
     let page = Page::ALL.iter().position(|p| *p == ui.system.page).unwrap_or(0);
     let tab_at = m.tab.get(page as f32);
-    let color = tint_at(tab_at, palette);
-    glass::backdrop(list, width, height, color, tab_at / (Page::ALL.len() - 1) as f32);
+    glass::backdrop(list, width, height);
 
-    list.text(title, x(64.0), s(46.0), "Configurações do console", glass::TEXT);
-    list.text(
-        small,
-        x(66.0),
-        s(108.0),
-        "Imagem, conexão e tudo o que faz seu console funcionar.",
-        glass::SOFT,
-    );
+    list.text(title, x(64.0), s(46.0), "Sistema", glass::TEXT);
+    let hora_w = body.measure(&ui.console_clock);
+    list.text_centered_y(body, x(1536.0) - hora_w, s(46.0), s(52.0), &ui.console_clock, glass::TEXT);
 
-    // Abas numa cápsula de vidro, com a lente deslizando por cima.
-    let tab_w = 1488.0 / Page::ALL.len() as f32;
-    glass::panel(list, x(48.0), s(154.0), s(1488.0), s(76.0), s(38.0), scale);
-    glass::lens(
-        list,
-        x(48.0 + tab_at * tab_w) + s(6.0),
-        s(160.0),
-        s(tab_w - 12.0),
-        s(64.0),
-        s(32.0),
-        1.0,
-        color,
-        scale,
-    );
+    // As abas trocam com LB e RB e não recebem o foco: a aberta fica morna, com o
+    // filamento embaixo, e o que acende é a linha escolhida.
+    let mut xs = [0.0f32; Page::ALL.len()];
+    let mut ws = [0.0f32; Page::ALL.len()];
+    let mut pen = x(48.0);
+    let sobra = s(1488.0) - Page::ALL.iter().map(|p| small.measure(p.label()) + s(60.0)).sum::<f32>();
+    for (i, p) in Page::ALL.iter().enumerate() {
+        xs[i] = pen;
+        ws[i] = small.measure(p.label()) + s(60.0);
+        pen += ws[i] + (sobra / Page::ALL.len() as f32).clamp(0.0, s(26.0));
+    }
+    let (a, b) = ((tab_at.max(0.0).floor() as usize).min(Page::ALL.len() - 1), (tab_at.max(0.0).ceil() as usize).min(Page::ALL.len() - 1));
+    let (fx, fw) = (motion::mix(xs[a], xs[b], tab_at - a as f32), motion::mix(ws[a], ws[b], tab_at - a as f32));
+    glass::lens(list, fx, s(126.0), fw, s(60.0), s(10.0), 0.5);
+    list.rect(fx + s(16.0), s(126.0 + 54.0), fw - s(32.0), s(4.0), glass::BRASA, s(2.0));
     for (at, item) in Page::ALL.iter().enumerate() {
-        let left = x(48.0 + at as f32 * tab_w);
         // As abas trocam pelos lados do direcional: o clique anda até a aba.
-        list.alvo_andar(left, s(154.0), s(tab_w), s(76.0), at as i32 - page as i32, 0);
+        list.alvo_andar(xs[at], s(126.0), ws[at], s(60.0), at as i32 - page as i32, 0);
         let e = m.tabs[at].get(if at == page { 1.0 } else { 0.0 });
         let ink = mix_color(glass::SOFT, glass::TEXT, e);
-        symbol(list, icons, glyph(*item), left + s(20.0), s(179.0), s(26.0), mix_color(glass::FAINT, ink, e));
-        line(list, small, left + s(56.0), s(181.0), item.label(), s(tab_w - 68.0), ink);
+        symbol(list, icons, glyph(*item), xs[at] + s(14.0), s(126.0 + 17.0), s(24.0), ink);
+        line(list, small, xs[at] + s(46.0), s(126.0) + (s(58.0) - small.line_height) * 0.5, item.label(), ws[at] - s(44.0), ink);
     }
 
     let message = if ui.system.busy && ui.system.page != Page::Updates {
@@ -1308,14 +1151,14 @@ pub fn draw_system(
     } else {
         &ui.system.snapshot.message
     };
-    line(list, small, x(66.0), s(250.0), message, s(1470.0), glass::SOFT);
+    line(list, small, x(64.0), s(212.0), message, s(1470.0), glass::SOFT);
 
     // A lista rola de verdade: o começo da janela é fracionário durante o
     // deslize, e a faixa de recorte esconde o que passa da borda.
     let rows = &ui.system.snapshot.rows;
     let start_at = m.sys_scroll.get(ui.system.selected.saturating_sub(5) as f32);
     let row_at = m.sys_row.get(ui.system.selected as f32);
-    let top = s(292.0);
+    let top = s(254.0);
     list.set_clip_band(top, top + s(6.0 * 82.0) - s(4.0));
     let row_y = |at: f32| top + s(4.0) + s((at - start_at) * 82.0);
     let first = (start_at.floor() as usize).saturating_sub(1);
@@ -1327,13 +1170,13 @@ pub fn draw_system(
     list.clipped(|list| {
         for at in first..last {
             let mark = list.mark();
-            glass::panel(list, x(48.0), row_y(at as f32), s(1488.0), s(70.0), s(35.0), scale);
+            list.rect(x(64.0), row_y(at as f32) + s(75.0), s(1456.0), s(1.0).max(1.0), alpha(glass::WHITE, 0.09), 0.0);
             let p = enter(at);
             list.shift_fade(mark, 0.0, (1.0 - p) * s(26.0), p);
         }
         if !rows.is_empty() {
             let mark = list.mark();
-            glass::lens(list, x(48.0), row_y(row_at), s(1488.0), s(70.0), s(35.0), 1.0, color, scale);
+            glass::lens(list, x(48.0), row_y(row_at), s(1488.0), s(70.0), s(35.0), 1.0);
             let p = enter(ui.system.selected);
             list.shift_fade(mark, 0.0, (1.0 - p) * s(26.0), p);
         }
@@ -1342,71 +1185,37 @@ pub fn draw_system(
             list.alvo_clique(x(48.0), y, s(1488.0), s(70.0), at == ui.system.selected, |ui, i| ui.system.selected = i, at);
             let e = (1.0 - (at as f32 - row_at).abs()).clamp(0.0, 1.0);
             let mark = list.mark();
-            symbol(
-                list,
-                icons,
-                glyph(ui.system.page),
-                x(76.0) + s(4.0) * e,
-                y + s(22.0),
-                s(26.0),
-                mix_color(glass::FAINT, glass::TEXT, e),
-            );
-            line(
-                list,
-                body,
-                x(126.0) + s(4.0) * e,
-                y + s(9.0),
-                &row.label,
-                s(1310.0),
-                if row.enabled { glass::TEXT } else { glass::FAINT },
-            );
-            line(list, small, x(126.0) + s(4.0) * e, y + s(42.0), &row.detail, s(1310.0), glass::SOFT);
+            symbol(list, icons, glyph(ui.system.page), x(72.0), y + s(21.0), s(28.0), glass::letra(if row.enabled { glass::SOFT } else { glass::FAINT }, e));
+            line(list, body, x(122.0), y + s(6.0), &row.label, s(1330.0), glass::letra(if row.enabled { glass::TEXT } else { glass::FAINT }, e));
+            line(list, small, x(122.0), y + s(40.0), &row.detail, s(1330.0), glass::letra(glass::SOFT, e));
             if row.enabled {
-                symbol(
-                    list,
-                    icons,
-                    icon::CHEVRON,
-                    x(1490.0) + s(6.0) * e,
-                    y + s(25.0),
-                    s(20.0),
-                    alpha(glass::TEXT, motion::mix(0.45, 1.0, e)),
-                );
+                symbol(list, icons, icon::CHEVRON, x(1496.0), y + s(25.0), s(20.0), glass::letra(glass::FAINT, e));
             }
             let p = enter(at);
             list.shift_fade(mark, 0.0, (1.0 - p) * s(26.0), p);
         }
     });
     if rows.is_empty() && !ui.system.busy {
-        glass::orb(list, x(766.0), s(420.0), s(68.0), color, scale);
-        symbol(list, icons, glyph(ui.system.page), x(782.0), s(436.0), s(36.0), glass::TEXT);
-        list.text(body, x(640.0), s(510.0), "Nenhuma opção disponível", glass::TEXT);
-        list.text(
-            small,
-            x(612.0),
-            s(552.0),
-            "Atualize a lista ou escolha outra categoria.",
-            glass::SOFT,
-        );
+        let meio = x(800.0);
+        symbol(list, icons, glyph(ui.system.page), meio - s(28.0), s(390.0), s(56.0), glass::FAINT);
+        for (k, (fonte, frase, cor)) in [(body, "Nenhuma opção disponível", glass::TEXT), (small, "Atualize a lista ou escolha outra categoria.", glass::SOFT)].into_iter().enumerate() {
+            list.text(fonte, meio - fonte.measure(frase) * 0.5, s(466.0 + 40.0 * k as f32), frase, cor);
+        }
     }
     if rows.len() > 6 {
         let track = s(480.0);
         let thumb = (track * 6.0 / rows.len() as f32).max(s(24.0));
         let offset = (track - thumb) * (start_at / (rows.len() - 6) as f32).clamp(0.0, 1.0);
-        list.rect(x(1550.0), s(300.0), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
-        list.rect(x(1550.0), s(300.0) + offset, s(4.0), thumb, mix_color(color, glass::WHITE, 0.4), s(2.0));
+        list.rect(x(1550.0), top + s(4.0), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
+        list.rect(x(1550.0), top + s(4.0) + offset, s(4.0), thumb, alpha(glass::WHITE, 0.45), s(2.0));
     }
     let bar_y = height - s(80.0);
-    glass::footer(list, x(48.0), bar_y, s(1488.0), s(54.0), scale);
     let text_y = bar_y + (s(54.0) - small.line_height) * 0.5;
-    list.prompt(
-        small,
-        ui,
-        x(76.0),
-        text_y,
-        "[A] Selecionar     [B] Voltar     [X] Atualizar     [DPAD] Navegar",
-        glass::TEXT,
-    );
-    list.prompt(small, ui, x(1262.0), text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
+    list.prompt(small, ui, x(64.0), text_y, "[A] Selecionar     [B] Voltar     [X] Atualizar     [DPAD] Navegar", glass::SOFT);
+    let prova = list.mark();
+    let lw = list.prompt(small, ui, 0.0, text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
+    list.truncate(prova);
+    list.prompt(small, ui, x(1536.0) - lw, text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
 }
 
 #[cfg(test)]
@@ -1472,7 +1281,7 @@ mod tests {
                 let side = atlas.side as usize;
                 let (x, y) = (
                     (g.u0 * side as f32).round() as usize,
-                    (g.v0 * side as f32).round() as usize,
+                    (g.v0 * atlas.altura as f32).round() as usize,
                 );
                 let lit = (y..y + g.h as usize).any(|row| {
                     atlas.coverage[row * side + x..row * side + x + g.w as usize]

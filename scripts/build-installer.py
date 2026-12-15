@@ -148,6 +148,8 @@ def main():
     for name in ['CONTROLLER-NOTICES.md', 'controller-provenance.json']:
         add(ROOT/'assets/console'/name, 'licenses/controllers/'+name)
     add(ROOT/'assets/console/icones/PHOSPHOR-LICENSE.txt', 'licenses/icons/PHOSPHOR-LICENSE.txt')
+    # A letra vai embutida no vitrine.exe; a OFL pede a licença junto.
+    add(ROOT/'assets/console/fontes/OFL.txt', 'licenses/fonts/TungstenSans-OFL.txt')
     for name in ['NOTICES.md', 'Hydra-MIT.txt', 'NotoSans-OFL.txt', 'provenance.json']:
         add(ROOT/'assets/notifications'/name, 'licenses/notifications/'+name)
     add(ROOT/'docs/GUIA.html', 'docs/GUIA.html')

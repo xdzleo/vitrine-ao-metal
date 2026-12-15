@@ -21,7 +21,6 @@ use crate::{
     glass,
     layout::{QuadList, UiState},
     library_screen::{self, Frame},
-    motion::mix_color,
     recomp::{Linha, Modo},
     text::Atlas,
     theme::{alpha, Color},
@@ -55,7 +54,7 @@ const PREPARAR: &str = "Preparar o jogo";
 /// O port instalado que ainda não recebeu a cópia e a pede na janela dele.
 const ABRIR: &str = "Abrir e dar a cópia";
 
-const VERDE: Color = [0.55, 0.92, 0.68, 1.0];
+const VERDE: Color = [0.435, 0.792, 0.541, 1.0];
 
 /// A situação de um port, em palavras e cor.
 pub fn situacao(l: &Linha) -> (String, Color) {
@@ -386,7 +385,8 @@ pub fn legendas(ui: &UiState) -> String {
     if ui.recomp_aviso {
         let trocar = if em_foco(ui).is_some_and(troca_copia) { "   [Y] Trocar a cópia" } else { "" };
         let baixar = if em_foco(ui).is_some_and(|l| ha_ofertas(ui, l)) { "   [X] Baixar o jogo" } else { "" };
-        return format!("[A] Instalar{trocar}{baixar}   [B] Cancelar");
+        let verbo = if em_foco(ui).is_some_and(|l| l.atualizar()) { "Atualizar" } else { "Instalar" };
+        return format!("[A] {verbo}{trocar}{baixar}   [B] Cancelar");
     }
     let mut s = String::new();
     if let Some(l) = em_foco(ui) {
@@ -434,14 +434,14 @@ fn data(d: &str) -> String {
 
 /// A capa do port, ou a inicial dele enquanto ela não chega.
 #[allow(clippy::too_many_arguments)]
-fn capa(list: &mut QuadList, fonte: &crate::text::Font, ui: &UiState, l: &Linha, x: f32, y: f32, w: f32, h: f32, raio: f32, light: Color) {
+fn capa(list: &mut QuadList, fonte: &crate::text::Font, ui: &UiState, l: &Linha, x: f32, y: f32, w: f32, h: f32, raio: f32) {
     match ui.recomp_fatias.get(&l.capa).copied().filter(|s| *s >= 0 && !l.capa.is_empty()) {
         Some(fatia) => list.cover(x, y, w, h, fatia as u32, raio),
         None => {
-            list.rect(x, y, w, h, alpha(mix_color(light, glass::WHITE, 0.5), 0.10), raio);
+            list.rect(x, y, w, h, crate::layout::cover_colors(&l.titulo).0, raio);
             let inicial: String = l.titulo.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
             if fonte.line_height <= h {
-                list.text(fonte, x + (w - fonte.measure(&inicial)) * 0.5, y + (h - fonte.line_height) * 0.5, &inicial, alpha(glass::WHITE, 0.45));
+                list.text(fonte, x + (w - fonte.measure(&inicial)) * 0.5, y + (h - fonte.line_height) * 0.5, &inicial, alpha(glass::TEXT, 0.75));
             }
         }
     }
@@ -450,7 +450,7 @@ fn capa(list: &mut QuadList, fonte: &crate::text::Font, ui: &UiState, l: &Linha,
 /// A aba inteira, abaixo das abas da Biblioteca.
 pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &UiState, f: Frame, height: f32, light: Color) {
     let s = f.s;
-    let top = 236.0 * s;
+    let top = 216.0 * s;
     let bottom = height - (library_screen::FOOT_GAP + library_screen::FOOT_H + 18.0) * s;
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
@@ -459,35 +459,34 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     let r = &ui.recomp;
     let v = visiveis(ui);
     let sel = ui.recomp_sel.min(v.len().saturating_sub(1));
-    let destaque = mix_color(light, glass::WHITE, 0.45);
 
     // O cabeçalho da aba: o que é, quantos, o filtro e a busca.
-    list.tracked_text(micro_bold, f.x, top, "PORTS E RECOMPILAÇÕES", destaque, 2.0 * s);
     let instalados = r.jogos.iter().filter(|l| l.instalado() && !l.falta_jogo).count();
     let resumo = if r.jogos.is_empty() {
         if r.carregando { "Lendo os catálogos…".to_string() } else { "Catálogo vazio".to_string() }
     } else {
         format!("{} ports · {} instalados{}", milhares(r.jogos.len()), instalados, if r.carregando { " · atualizando o catálogo…" } else { "" })
     };
-    text(list, micro, f.x + 330.0 * s, top, &resumo, 520.0 * s, glass::SOFT);
-    if !r.aviso.is_empty() {
-        text(list, micro, f.x + 880.0 * s, top, &r.aviso, f.w - 880.0 * s, glass::FAINT);
-    }
+    // Uma linha: o filtro à esquerda, com a busca; o resumo e o aviso à direita.
     let filtro = if ui.recomp_filtro.is_empty() { "Todas as plataformas" } else { ui.recomp_filtro.as_str() };
     let mut fx = f.x;
-    fx += list.prompt(body, ui, fx, top + 30.0 * s, &format!("< {filtro} · {} >", milhares(v.len())), glass::TEXT) + 36.0 * s;
+    fx += list.prompt(body, ui, fx, top, &format!("< {filtro} · {} >", milhares(v.len())), glass::TEXT) + 36.0 * s;
     if !ui.recomp_busca.is_empty() {
-        text(list, body, fx, top + 30.0 * s, &format!("Busca: {}", ui.recomp_busca), f.x + f.w - fx, destaque);
+        let largura = 420.0 * s;
+        text(list, body, fx, top, &format!("Busca: {}", ui.recomp_busca), largura, light);
+        fx += body.measure(&ui.recomp_busca).min(largura) + 120.0 * s;
     }
+    let resumo = if r.aviso.is_empty() { resumo } else { format!("{resumo} · {}", r.aviso) };
+    let resumo = micro.elide(&resumo, f.x + f.w - fx);
+    list.text(micro, f.x + f.w - micro.measure(&resumo), top + (body.line_height - micro.line_height) * 0.5, &resumo, glass::SOFT);
 
-    let y0 = top + 84.0 * s;
+    let y0 = top + body.line_height + 24.0 * s;
     let lista_w = 700.0 * s;
     let painel_x = f.x + lista_w + 40.0 * s;
     let painel_w = f.w - lista_w - 40.0 * s;
     let altura = bottom - y0;
 
     if v.is_empty() {
-        glass::panel(list, f.x, y0, f.w, 220.0 * s, 28.0 * s, s);
         let (titulo, dica) = if r.jogos.is_empty() {
             (if r.carregando { "Preparando o catálogo" } else { "Nenhum port por aqui" }, "Os ports do recomp-launcher e do RecompLauncher aparecem aqui. Aperte X para buscar de novo.")
         } else if !ui.recomp_busca.is_empty() {
@@ -495,8 +494,8 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         } else {
             ("Nenhum port neste filtro", "Aperte os lados para trocar a plataforma.")
         };
-        text(list, title, f.x + 48.0 * s, y0 + 50.0 * s, titulo, f.w - 96.0 * s, glass::TEXT);
-        text(list, body, f.x + 48.0 * s, y0 + 120.0 * s, dica, f.w - 96.0 * s, glass::SOFT);
+        text(list, title, f.x, y0 + 40.0 * s, titulo, f.w, glass::TEXT);
+        text(list, body, f.x, y0 + 40.0 * s + title.line_height + 10.0 * s, dica, f.w, glass::SOFT);
         return;
     }
 
@@ -508,21 +507,19 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     for (k, l) in v.iter().map(|&i| &r.jogos[i]).enumerate().skip(primeiro).take(cabem) {
         let y = y0 + (k - primeiro) as f32 * passo;
         let foco = k == sel && !ui.recomp_aviso && !ui.recomp_baixar;
-        glass::panel(list, f.x, y, lista_w, linha_h, 22.0 * s, s);
-        if k == sel {
-            glass::lens(list, f.x, y, lista_w, linha_h, 22.0 * s, if foco { 1.0 } else { 0.5 }, light, s);
-        }
+        let e = if foco { 1.0 } else if k == sel { 0.5 } else { 0.0 };
+        glass::lens(list, f.x, y, lista_w, linha_h, 22.0 * s, e);
         let (ch, cw) = (linha_h - 12.0 * s, (linha_h - 12.0 * s) * 2.0 / 3.0);
-        capa(list, body, ui, l, f.x + 10.0 * s, y + 6.0 * s, cw, ch, 8.0 * s, light);
+        capa(list, body, ui, l, f.x + 10.0 * s, y + 6.0 * s, cw, ch, 8.0 * s);
         let tx = f.x + 10.0 * s + cw + 18.0 * s;
         list.alvo_clique(f.x, y, lista_w, linha_h, k == sel && ui.focus == crate::layout::Focus::Grid, |ui, i| { ui.focus = crate::layout::Focus::Grid; ui.recomp_sel = i; }, k);
         let (rotulo, cor) = situacao_em(ui, l);
         let rw = micro_bold.measure(&rotulo);
         let largura = lista_w - (tx - f.x) - rw - 48.0 * s;
-        text(list, body, tx, y + 14.0 * s, &l.titulo, largura, glass::TEXT);
+        text(list, body, tx, y + 14.0 * s, &l.titulo, largura, glass::letra(glass::TEXT, e));
         let sub = if l.jogo.is_empty() || l.jogo == l.titulo { l.plataforma.clone() } else { format!("{} · {}", l.plataforma, l.jogo) };
-        text(list, micro, tx, y + 50.0 * s, &sub, largura, glass::FAINT);
-        list.text(micro_bold, f.x + lista_w - rw - 24.0 * s, y + (linha_h - micro_bold.line_height) * 0.5, &rotulo, cor);
+        text(list, micro, tx, y + 50.0 * s, &sub, largura, glass::letra(glass::SOFT, e));
+        list.text(micro_bold, f.x + lista_w - rw - 24.0 * s, y + (linha_h - micro_bold.line_height) * 0.5, &rotulo, glass::letra(cor, e));
     }
     // Onde a pessoa está na lista.
     if v.len() > cabem {
@@ -538,17 +535,16 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     let px = painel_x + 40.0 * s;
     let pw = painel_w - 80.0 * s;
     let (cw, ch) = (164.0 * s, 246.0 * s);
-    capa(list, title, ui, l, px, y0 + 34.0 * s, cw, ch, 14.0 * s, light);
+    capa(list, title, ui, l, px, y0 + 34.0 * s, cw, ch, 14.0 * s);
 
     // À direita da capa: plataforma, nome, jogo e autor, e a descrição.
     let ix = px + cw + 32.0 * s;
     let iw = pw - cw - 32.0 * s;
     let mut y = y0 + 36.0 * s;
-    list.tracked_text(micro_bold, ix, y, &l.plataforma.to_uppercase(), destaque, 2.0 * s);
-    y += 32.0 * s;
     text(list, title, ix, y, &l.titulo, iw, glass::TEXT);
     y += title.line_height + 8.0 * s;
-    let mut quem = Vec::new();
+    let mut quem = vec![l.plataforma.clone()];
+    quem.retain(|p| !p.is_empty());
     if !l.jogo.is_empty() && l.jogo != l.titulo { quem.push(l.jogo.clone()) }
     if !l.autor.is_empty() { quem.push(format!("por {}", l.autor)) }
     if !quem.is_empty() {
@@ -569,7 +565,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         if valor.is_empty() || *y + body.line_height > pe - 8.0 * s {
             return;
         }
-        list.text(micro_bold, px, *y + 4.0 * s, rotulo, glass::FAINT);
+        list.text(micro, px, *y + (body.line_height - micro.line_height) * 0.5, rotulo, glass::SOFT);
         for linha in body.wrap(valor, pw - rotulo_w, linhas) {
             if *y + body.line_height > pe - 8.0 * s { break }
             list.text(body, px + rotulo_w, *y, &linha, cor);
@@ -587,11 +583,11 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     if !l.lancado.is_empty() { versao.push(data(&l.lancado)) }
     if !l.tamanho.is_empty() { versao.push(l.tamanho.clone()) }
     versao.retain(|p| !p.is_empty());
-    campo(list, &mut y, "VERSÃO", &versao.join(" · "), glass::TEXT, 1);
+    campo(list, &mut y, "Versão", &versao.join(" · "), glass::TEXT, 1);
     if l.sem_windows && !l.motivo.is_empty() {
-        campo(list, &mut y, "INSTALAÇÃO", &l.motivo, glass::SOFT, 2);
+        campo(list, &mut y, "Instalação", &l.motivo, glass::SOFT, 2);
     }
-    campo(list, &mut y, "PRECISA", &l.precisa, glass::TEXT, 4);
+    campo(list, &mut y, "Precisa", &l.precisa, glass::TEXT, 4);
     let copia = if !l.copia.is_empty() {
         format!("{} ({})", l.copia, l.origem)
     } else if esperando(ui, l) {
@@ -613,10 +609,10 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         String::new()
     };
     if l.copia.is_empty() {
-        campo(list, &mut y, "SUA CÓPIA", &copia, glass::SOFT, 2);
+        campo(list, &mut y, "Sua cópia", &copia, glass::SOFT, 2);
     } else if y + body.line_height <= pe - 8.0 * s {
         // O caminho mostra o fim (o nome do arquivo), que é o que distingue uma cópia da outra.
-        list.text(micro_bold, px, y + 4.0 * s, "SUA CÓPIA", glass::FAINT);
+        list.text(micro, px, y + (body.line_height - micro.line_height) * 0.5, "Sua cópia", glass::SOFT);
         let largura = pw - rotulo_w;
         let mut visto: String = l.copia.clone();
         while body.measure(&visto) > largura && visto.chars().count() > 8 {
@@ -638,22 +634,19 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     }
     // O que a pessoa faz à mão antes de jogar, como o RecompLauncher mostra na página do jogo.
     let passos = l.passos.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join("  ");
-    campo(list, &mut y, "ANTES DE JOGAR", &passos, glass::SOFT, 4);
-    campo(list, &mut y, "SITUAÇÃO", &l.situacao_port, glass::TEXT, 1);
-    campo(list, &mut y, "ATENÇÃO", &l.aviso, glass::SOFT, 3);
+    campo(list, &mut y, "Antes de jogar", &passos, glass::SOFT, 4);
+    campo(list, &mut y, "Situação", &l.situacao_port, glass::TEXT, 1);
+    campo(list, &mut y, "Atenção", &l.aviso, glass::SOFT, 3);
     let mut projeto = vec![format!("github.com/{}", l.repo)];
     if l.estrelas > 0 { projeto.push(format!("{} estrelas", milhares(l.estrelas as usize))) }
     if !l.licenca.is_empty() { projeto.push(l.licenca.clone()) }
-    campo(list, &mut y, "PROJETO", &projeto.join(" · "), glass::SOFT, 2);
+    campo(list, &mut y, "Projeto", &projeto.join(" · "), glass::SOFT, 2);
 
     // Andamento da instalação, ou o erro, no pé do painel.
     if l.construindo {
         let (n, t) = l.passo;
         let fr = l.fracao.unwrap_or(if t > 0 { n as f32 / t as f32 } else { 0.0 }).clamp(0.0, 1.0);
-        list.rect(px, pe, pw, 10.0 * s, alpha(glass::WHITE, 0.12), 5.0 * s);
-        if fr > 0.0 {
-            list.rect(px, pe, pw * fr, 10.0 * s, light, 5.0 * s);
-        }
+        glass::filamento(list, px, pe, pw, 10.0 * s, fr);
         text(list, body, px, pe + 24.0 * s, &l.etapa, pw, glass::TEXT);
         text(list, micro, px, pe + 24.0 * s + body.line_height + 6.0 * s,
             "Dá para sair da aba: a instalação continua e o registro fica guardado.", pw, glass::FAINT);
@@ -669,23 +662,23 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     }
 
     if let Some(folha) = ui.recomp_ajustes.as_ref() {
-        folha_ajustes(list, atlas, fonts, folha, f, height, light);
+        folha_ajustes(list, atlas, fonts, folha, f, height);
     } else if ui.recomp_baixar && !ui.recomp_ofertas.is_empty() {
-        folha_baixar(list, atlas, fonts, ui, l, f, height, light);
+        folha_baixar(list, atlas, fonts, ui, l, f, height);
     } else if ui.recomp_aviso {
-        aviso(list, atlas, fonts, ui, l, f, height, light);
+        aviso(list, atlas, fonts, ui, l, f, height);
     }
 }
 
 /// A folha de ajustes do port: uma linha por ajuste, o valor à direita entre setas, e a
 /// explicação do que está em foco embaixo. Como a página do jogo no RecompLauncher.
-fn folha_ajustes(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, folha: &crate::recomp::FolhaAjustes, f: Frame, height: f32, light: Color) {
+fn folha_ajustes(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, folha: &crate::recomp::FolhaAjustes, f: Frame, height: f32) {
     const VISIVEIS: usize = 7;
     let s = f.s;
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
-    list.shade(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.72), 0.0);
+    list.rect(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.76), 0.0);
     let w = 1240.0 * s;
     let linha_h = 64.0 * s;
     let n = folha.linhas.len();
@@ -693,9 +686,7 @@ fn folha_ajustes(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Font
     let h = 44.0 * s + title.line_height + 26.0 * s + mostra as f32 * (linha_h + 8.0 * s) + 14.0 * s + 3.0 * (micro.line_height + 2.0 * s) + 40.0 * s;
     let x = f.x + (f.w - w) * 0.5;
     let y = ((height - h) * 0.5).max(0.0);
-    list.rect(x, y, w, h, alpha(glass::INK, 0.94), 32.0 * s);
-    glass::panel(list, x, y, w, h, 32.0 * s, s);
-    glass::lens(list, x, y, w, h, 32.0 * s, 0.35, light, s);
+    list.rect(x, y, w, h, glass::CHAPA, 32.0 * s);
     let px = x + 52.0 * s;
     let pw = w - 104.0 * s;
     text(list, title, px, y + 44.0 * s, &format!("Ajustes de {}", folha.titulo), pw, glass::TEXT);
@@ -703,17 +694,16 @@ fn folha_ajustes(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Font
     let primeiro = folha.sel.saturating_sub(VISIVEIS - 1).min(n.saturating_sub(mostra));
     for (i, l) in folha.linhas.iter().enumerate().skip(primeiro).take(mostra) {
         let foco = i == folha.sel;
-        glass::panel(list, px, ly, pw, linha_h, 18.0 * s, s);
-        if foco {
-            glass::lens(list, px, ly, pw, linha_h, 18.0 * s, 1.0, light, s);
-        }
-        let cor = if l.ativo { glass::TEXT } else { glass::FAINT };
+        list.rect(px, ly, pw, linha_h, glass::CHAPA_ALTA, 18.0 * s);
+        let e = if foco { 1.0 } else { 0.0 };
+        glass::lens(list, px, ly, pw, linha_h, 18.0 * s, e);
+        let cor = glass::letra(if l.ativo { glass::TEXT } else { glass::FAINT }, e);
         let ty = ly + (linha_h - body.line_height) * 0.5;
         let rotulo = if l.grupo.is_empty() { l.rotulo.clone() } else { format!("{} · {}", l.grupo, l.rotulo) };
         text(list, body, px + 24.0 * s, ty, &rotulo, pw * 0.5, cor);
         let valor = if foco && l.ativo { format!("<  {}  >", l.valor) } else { l.valor.clone() };
         let valor = body.elide(&valor, pw * 0.44);
-        list.text(body, px + pw - 24.0 * s - body.measure(&valor), ty, &valor, if l.ativo { glass::SOFT } else { glass::FAINT });
+        list.text(body, px + pw - 24.0 * s - body.measure(&valor), ty, &valor, glass::letra(if l.ativo { glass::SOFT } else { glass::FAINT }, e));
         ly += linha_h + 8.0 * s;
     }
     ly += 6.0 * s;
@@ -738,13 +728,13 @@ fn folha_ajustes(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Font
 /// A folha de baixar o jogo: as opções que as fontes do Catálogo têm, para a pessoa ver
 /// o título, a fonte e o tamanho de cada uma e escolher qual é a cópia que o port pede.
 #[allow(clippy::too_many_arguments)]
-fn folha_baixar(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &UiState, l: &Linha, f: Frame, height: f32, light: Color) {
+fn folha_baixar(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &UiState, l: &Linha, f: Frame, height: f32) {
     const VISIVEIS: usize = 5;
     let s = f.s;
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
-    list.shade(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.72), 0.0);
+    list.rect(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.76), 0.0);
     let w = 1240.0 * s;
     let linha_h = 76.0 * s;
     let n = ui.recomp_ofertas.len();
@@ -754,9 +744,7 @@ fn folha_baixar(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts
         + mostra as f32 * (linha_h + 8.0 * s) + 18.0 * s + micro.line_height + 22.0 * s + body.line_height + 44.0 * s;
     let x = f.x + (f.w - w) * 0.5;
     let y = ((height - h) * 0.5).max(0.0);
-    list.rect(x, y, w, h, alpha(glass::INK, 0.94), 32.0 * s);
-    glass::panel(list, x, y, w, h, 32.0 * s, s);
-    glass::lens(list, x, y, w, h, 32.0 * s, 0.35, light, s);
+    list.rect(x, y, w, h, glass::CHAPA, 32.0 * s);
     let px = x + 52.0 * s;
     let pw = w - 104.0 * s;
     let jogo = if l.jogo.is_empty() { &l.titulo } else { &l.jogo };
@@ -770,14 +758,15 @@ fn folha_baixar(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts
     let sel = ui.recomp_oferta.min(n - 1);
     let primeira = sel.saturating_sub(VISIVEIS / 2).min(n - mostra);
     for (k, o) in ui.recomp_ofertas.iter().enumerate().skip(primeira).take(mostra) {
-        glass::panel(list, px, ty, pw, linha_h, 18.0 * s, s);
+        list.rect(px, ty, pw, linha_h, glass::CHAPA_ALTA, 18.0 * s);
+        let e = if k == sel { 1.0 } else { 0.0 };
         list.alvo_foco(px, ty, pw, linha_h, k == sel, |ui, i| ui.recomp_oferta = i, k);
         if k == sel {
-            glass::lens(list, px, ty, pw, linha_h, 18.0 * s, 1.0, light, s);
+            glass::lens(list, px, ty, pw, linha_h, 18.0 * s, 1.0);
         }
-        text(list, body, px + 22.0 * s, ty + 8.0 * s, &o.title, pw - 44.0 * s, glass::TEXT);
+        text(list, body, px + 22.0 * s, ty + 8.0 * s, &o.title, pw - 44.0 * s, glass::letra(glass::TEXT, e));
         let sub: Vec<&str> = [o.source.as_str(), o.size.as_str(), o.date.as_str()].into_iter().filter(|p| !p.is_empty()).collect();
-        text(list, micro, px + 22.0 * s, ty + 8.0 * s + body.line_height + 2.0 * s, &sub.join(" · "), pw - 44.0 * s, glass::FAINT);
+        text(list, micro, px + 22.0 * s, ty + 8.0 * s + body.line_height + 2.0 * s, &sub.join(" · "), pw - 44.0 * s, glass::letra(glass::SOFT, e));
         ty += linha_h + 8.0 * s;
     }
     ty += 10.0 * s;
@@ -792,23 +781,13 @@ fn folha_baixar(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts
 
 /// A confirmação antes de instalar: o que vai rodar e com que permissão.
 #[allow(clippy::too_many_arguments)]
-fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &UiState, l: &Linha, f: Frame, height: f32, light: Color) {
+fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &UiState, l: &Linha, f: Frame, height: f32) {
     let s = f.s;
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
-    list.shade(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.72), 0.0);
+    list.rect(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.76), 0.0);
     let w = 1120.0 * s;
-    let h = 560.0 * s;
-    let x = f.x + (f.w - w) * 0.5;
-    let y = (height - h) * 0.5;
-    list.rect(x, y, w, h, alpha(glass::INK, 0.94), 32.0 * s);
-    glass::panel(list, x, y, w, h, 32.0 * s, s);
-    glass::lens(list, x, y, w, h, 32.0 * s, 0.35, light, s);
-    let px = x + 52.0 * s;
     let pw = w - 104.0 * s;
-    let verbo = if l.atualizar() { "Atualizar" } else { "Instalar" };
-    text(list, title, px, y + 44.0 * s, &format!("{verbo} {}?", l.titulo), pw, glass::TEXT);
-    let mut ty = y + 44.0 * s + title.line_height + 22.0 * s;
     let repo = &l.repo;
     let o_que = match l.modo {
         Modo::Ocarina => format!("O Tungsten baixa o instalador oficial (github.com/{repo}) e compila o jogo com as ferramentas portáteis do pacote."),
@@ -842,9 +821,20 @@ fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &
     } else {
         "Os arquivos do jogo vêm da sua cópia, escolhida no menu do jogo na primeira abertura.".to_string()
     };
-    for parte in [o_que, detalhe, copia].iter().filter(|p| !p.is_empty()) {
-        for linha in body.wrap(parte, pw, 3) {
-            list.text(body, px, ty, &linha, glass::SOFT);
+    // A altura é a do texto: a folha não sobra vazia embaixo de um aviso curto.
+    let partes: Vec<Vec<String>> = [o_que, detalhe, copia].iter().filter(|p| !p.is_empty()).map(|p| body.wrap(p, pw, 3).into_iter().map(|l| l.to_string()).collect()).collect();
+    let texto_h: f32 = partes.iter().map(|p| p.len() as f32 * (body.line_height + 2.0 * s) + 12.0 * s).sum();
+    let h = 44.0 * s + title.line_height + 22.0 * s + texto_h + 34.0 * s + body.line_height + 44.0 * s;
+    let x = f.x + (f.w - w) * 0.5;
+    let y = (height - h) * 0.5;
+    list.rect(x, y, w, h, glass::CHAPA, 32.0 * s);
+    let px = x + 52.0 * s;
+    let verbo = if l.atualizar() { "Atualizar" } else { "Instalar" };
+    text(list, title, px, y + 44.0 * s, &format!("{verbo} {}?", l.titulo), pw, glass::TEXT);
+    let mut ty = y + 44.0 * s + title.line_height + 22.0 * s;
+    for parte in &partes {
+        for linha in parte {
+            list.text(body, px, ty, linha, glass::SOFT);
             ty += body.line_height + 2.0 * s;
         }
         ty += 12.0 * s;

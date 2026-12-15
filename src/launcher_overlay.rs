@@ -292,21 +292,21 @@ pub fn draw(list:&mut crate::layout::QuadList,t:&crate::theme::Theme,atlas:&crat
     let scale=(w/1920.).min(h/1080.);let s=|v:f32|v*scale;
     let x=s(90.);let title=atlas.font(fonts.detail_title);let body=atlas.font(fonts.sub);let small=atlas.font(fonts.micro);
     list.ramp(0.,0.,w,h,alpha(t.background,0.55),alpha(t.background,0.96),0.);
-    let heading=if ui.bridge.launch_remaining.is_some(){"ABRINDO SEU JOGO"}else{"APLICATIVO PELO CONTROLE"};
-    list.tracked_text(small,x,s(48.),heading,t.accent,1.3);
     let name=if ui.bridge.launch_remaining.is_none()||ui.bridge.launch_name.is_empty(){&stage.title}else{&ui.bridge.launch_name};
-    // A largura deixa livres as duas cápsulas do canto (Minimizar e Fechar janela).
-    crate::console_layout::text(list,title,x,s(94.),name,w-s(820.),t.bright_foreground);
+    // A largura deixa livres os dois botões do canto (Minimizar e Fechar janela).
+    crate::console_layout::text(list,title,x,s(62.),name,w-s(820.),t.bright_foreground);
+    let heading=if ui.bridge.launch_remaining.is_some(){"Abrindo"}else{"Controlado por aqui"};
+    list.text(small,x,s(62.)+title.line_height,heading,t.muted_text);
     if let Some(remaining)=ui.bridge.launch_remaining {
         let label=format!("{remaining}s");let bx=w-s(240.);
-        list.bordered(bx,s(65.),s(150.),s(70.),alpha(t.accent,0.12),alpha(t.accent,0.40),1.,s(18.));
+        list.rect(bx,s(65.),s(150.),s(70.),crate::glass::MORNO,s(18.));
         list.text_centered_y(body,bx+s(35.),s(65.),s(70.),&label,t.foreground);
     }
     close_hint(list,atlas,fonts,ui,w,if ui.bridge.launch_remaining.is_some(){s(150.)}else{s(65.)},scale);
     let [left,top,width,height]=stage.rect;let p=s(14.);
     // Ainda voltando de minimizada ou maximizada: a moldura vem com o tamanho de verdade.
     if width>0.&&height>0.{
-    list.bordered(left-p,top-p,width+p*2.,height+p*2.,alpha(t.lighter_background,0.94),alpha(t.foreground,0.20),1.,s(16.));
+    list.bordered(left-p,top-p,width+p*2.,height+p*2.,crate::glass::CHAPA,crate::glass::INK_CLEAR,0.,s(16.));
     list.rect(left,top,width,height,t.dark_background,0.);
     }
     let controls=if stage.mouse{"Direcional: setas    Analógico: mouse    [A] Confirmar / clicar    [B] Voltar    [X] Esc"}else{"Direcional: selecionar    [A] Confirmar    [B] Esc    [X] Espaço"};
@@ -317,10 +317,9 @@ pub fn draw(list:&mut crate::layout::QuadList,t:&crate::theme::Theme,atlas:&crat
 
 /// "LB + RB  Fechar janela", sempre à vista no canto de cima enquanto uma janela
 /// de fora estiver na frente: nada nesta tela pode prender quem só tem o
-/// controle. A largura é somada à mão (o texto e os dois botões) para a cápsula
+/// controle. A largura é somada à mão (o texto e os dois botões) para a chapa
 /// ser desenhada antes do texto, por baixo dele.
 pub fn close_hint(list:&mut crate::layout::QuadList,atlas:&crate::text::Atlas,fonts:&crate::layout::Fonts,ui:&crate::layout::UiState,w:f32,y:f32,scale:f32){
-    use crate::theme::alpha;
     let s=|v:f32|v*scale;
     let body=atlas.font(fonts.sub);
     let hint="[LB] + [RB]  Fechar janela";
@@ -328,15 +327,15 @@ pub fn close_hint(list:&mut crate::layout::QuadList,atlas:&crate::text::Atlas,fo
     let pw=buttons+body.measure(" +   Fechar janela")+s(56.);
     let ph=s(70.);
     let px=w-s(90.)-pw;
-    list.bordered(px,y,pw,ph,alpha(crate::glass::WHITE,0.10),alpha(crate::glass::WHITE,0.55),s(1.5),ph*0.5);
-    list.prompt(body,ui,px+s(28.),y+(ph-body.line_height)*0.5,hint,crate::glass::WHITE);
+    list.rect(px,y,pw,ph,crate::glass::CHAPA_ALTA,ph*0.5);
+    list.prompt(body,ui,px+s(28.),y+(ph-body.line_height)*0.5,hint,crate::glass::TEXT);
     // Com uma janela enquadrada, fechar não é a única saída: Menu a minimiza.
     if ui.bridge.stage.is_some(){
         let hint="[MENU]  Minimizar";
         let button=if ui.controller_art{body.line_height*1.2}else{body.measure("MENU")};
         let mw=button+body.measure("  Minimizar")+s(56.);
         let mx=px-s(18.)-mw;
-        list.bordered(mx,y,mw,ph,alpha(crate::glass::WHITE,0.06),alpha(crate::glass::WHITE,0.32),s(1.5),ph*0.5);
-        list.prompt(body,ui,mx+s(28.),y+(ph-body.line_height)*0.5,hint,crate::glass::WHITE);
+        list.rect(mx,y,mw,ph,crate::glass::CHAPA,ph*0.5);
+        list.prompt(body,ui,mx+s(28.),y+(ph-body.line_height)*0.5,hint,crate::glass::TEXT);
     }
 }

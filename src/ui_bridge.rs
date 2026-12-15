@@ -615,7 +615,7 @@ impl Worker {
     }
     unsafe fn run(mut self, commands: Receiver<(u64, Command)>) {
         loop {
-            let moving = self.kind == Mode::Mouse && (self.axis.0 != 0. || self.axis.1 != 0.);
+            let moving = self.kind == Mode::Mouse && crate::mouse_controle::curva(self.axis.0, self.axis.1, 0.12) != (0., 0.);
             let deadline=self.errors.iter().map(|(_,at)|*at).min();
             let c = if moving || self.pending.is_some() || deadline.is_some() {
                 let delay=if moving||self.pending.is_some(){Duration::from_millis(if moving{8}else{10})}else{Duration::MAX};
@@ -851,6 +851,9 @@ impl Worker {
             });
             if expired {self.close();self.emit(Event::RecoveredError("O aviso de falha excedeu 15 segundos. Voltando ao console.".into()));}
             self.poll_reply();
+            // O mouse do controle (`mouse_controle`) é quem age na janela apresentada em modo mouse.
+            let apresentada = if self.kind == Mode::Mouse { self.active.as_ref().map_or(0, |t| bridge_win::hwnd(t).0 as usize) } else { 0 };
+            crate::mouse_controle::ASSISTENTE_MOUSE.store(apresentada, Ordering::Release);
             if moving {
                 self.motion();
             }
@@ -876,7 +879,7 @@ impl Worker {
          * arrow while the stick is centered (then it came from the D-pad). */
         if self.kind == Mode::Mouse {
             if let Kind::Move(direction) = k {
-                if self.axis != (0., 0.) || !self.guarded() {
+                if crate::mouse_controle::curva(self.axis.0, self.axis.1, 0.12) != (0., 0.) || !self.guarded() {
                     return;
                 }
                 let arrow = match direction {
@@ -918,10 +921,16 @@ impl Worker {
         }
         let result = match k {
             Kind::Axis { x, y } => {
-                self.axis = (deadzone(x), deadzone(y));
+                /* O ANALÓGICO CRU, e o relógio do movimento NÃO recomeça aqui. Antes cada
+                 * leitura do analógico (centenas por segundo) zerava o relógio, o passo
+                 * seguinte media quase zero de tempo e o cursor quase não andava: a
+                 * velocidade dependia de quanto o analógico tremia. */
+                let parado = crate::mouse_controle::curva(self.axis.0, self.axis.1, 0.12) == (0., 0.);
+                self.axis = (x, y);
+                let anda = crate::mouse_controle::curva(x, y, 0.12) != (0., 0.);
                 // Mexer o analógico volta para o cursor: A clica de novo.
-                if self.axis != (0., 0.) { self.keys_nav = false; }
-                self.last_motion = Instant::now();
+                if anda { self.keys_nav = false; }
+                if parado && anda { self.last_motion = Instant::now(); }
                 return;
             }
             Kind::Accept | Kind::FilterNext if self.kind == Mode::Mouse => {
@@ -959,14 +968,24 @@ impl Worker {
         }
     }
     unsafe fn motion(&mut self) {
+        // O mouse do controle já está movendo o cursor: dois movendo brigariam.
+        if crate::mouse_controle::NO_ASSISTENTE.load(Ordering::Acquire) {
+            self.axis = (0., 0.);
+            return;
+        }
         if !self.guarded() {
             self.reset();
             return;
         }
         let dt = self.last_motion.elapsed().as_secs_f32().min(0.025);
         self.last_motion = Instant::now();
-        self.fraction.0 += self.axis.0 * 1100. * dt;
-        self.fraction.1 += self.axis.1 * 1100. * dt;
+        // A mesma conta do mouse do modo livre: zona morta redonda, curva, e a velocidade
+        // da altura da tela (a de antes, fixa, levava 3,5 s para atravessar uma TV 4K).
+        let (vx, vy) = crate::mouse_controle::curva(self.axis.0, self.axis.1, 0.12);
+        let altura = self.active.as_ref().and_then(|t| crate::monitors::rect_of(crate::monitors::of_window(bridge_win::hwnd(t)))).map_or(1080, |r| r.bottom - r.top) as f32;
+        let v = crate::mouse_controle::velocidade(altura) * dt;
+        self.fraction.0 += vx * v;
+        self.fraction.1 += vy * v;
         let (x, y) = (self.fraction.0 as i32, self.fraction.1 as i32);
         self.fraction.0 -= x as f32;
         self.fraction.1 -= y as f32;
@@ -981,7 +1000,7 @@ impl Worker {
                 {
                     let nx = (pos.x + x).clamp(rect.left, rect.right - 1);
                     let ny = (pos.y + y).clamp(rect.top, rect.bottom - 1);
-                    let _ = send(&[mouse_input(nx - pos.x, ny - pos.y, MOUSEEVENTF_MOVE, 0)]);
+                    crate::mouse_controle::mover_para(nx, ny);
                 }
             }
         }
@@ -995,6 +1014,7 @@ impl Worker {
                 .is_some_and(|t| GetAncestor(WindowFromPoint(pos), GA_ROOT) == bridge_win::hwnd(t))
     }
 }
+#[cfg(test)]
 fn deadzone(x: f32) -> f32 {
     if !x.is_finite() || x.abs() < 0.18 {
         0.

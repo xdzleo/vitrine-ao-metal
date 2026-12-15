@@ -22,10 +22,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 
-/// Lado do atlas. Cabe folgado o conjunto latino inteiro em todas as variantes
-/// que a interface usa; se um dia não couber, o empacotador avisa em vez de
-/// escrever por cima.
+/// Largura do atlas. A altura é a menor de `ALTURAS` em que todas as variantes da tela
+/// cabem: em 1080p a primeira sobra, e em 4K (a letra é o dobro) ela já não bastava.
 const ATLAS_SIDE: u32 = 4096;
+const ALTURAS: [u32; 5] = [2048, 4096, 6144, 8192, 16384];
 /// Folga em volta de cada glifo. Evita que o filtro bilinear puxe o vizinho e
 /// dá espaço para o excesso de acentos e de itálico.
 const PAD: i32 = 2;
@@ -58,6 +58,32 @@ pub struct FontKey {
     pub px: u32,
     pub weight: Weight,
     pub family: Option<&'static str>,
+}
+
+/// A letra da Tungsten (`assets/console/fontes`): a Barlow, que nasceu das placas de
+/// estrada e por isso se lê de longe, com algarismos de largura fixa. Vai dentro do
+/// executável e só existe neste processo; sem ela, o Segoe UI desenha no lugar.
+pub const FAMILIA: &str = "Tungsten Sans";
+const LETRAS: [&[u8]; 4] = [
+    include_bytes!("../assets/console/fontes/tungsten-sans-regular.ttf"),
+    include_bytes!("../assets/console/fontes/tungsten-sans-medium.ttf"),
+    include_bytes!("../assets/console/fontes/tungsten-sans-semibold.ttf"),
+    include_bytes!("../assets/console/fontes/tungsten-sans-bold.ttf"),
+];
+
+/// O GDI só junta Regular e Bold numa família: os pesos do meio são famílias à parte, e
+/// pedir 600 à família base daria um negrito falso.
+fn face_do_peso(familia: &[u16], peso: Weight) -> Vec<u16> {
+    let sufixo = match peso {
+        Weight::Medium => " Medium",
+        Weight::DemiBold => " SemiBold",
+        _ => return familia.to_vec(),
+    };
+    let nome: Vec<u16> = FAMILIA.encode_utf16().collect();
+    if familia.split(|u| *u == 0).next() != Some(&nome[..]) {
+        return familia.to_vec();
+    }
+    nome.into_iter().chain(sufixo.encode_utf16()).chain(std::iter::once(0)).collect()
 }
 
 impl FontKey {
@@ -178,7 +204,9 @@ impl Font {
 
 /// A textura com todos os glifos, mais as variantes que apontam para dentro dela.
 pub struct Atlas {
+    /// A largura da textura; a altura é `altura`.
     pub side: u32,
+    pub altura: u32,
     /// Cobertura de 0 a 255, um byte por pixel. Vai para a GPU como `R8_UNORM`.
     pub coverage: Vec<u8>,
     pub fonts: Vec<Font>,
@@ -206,6 +234,9 @@ fn charset() -> Vec<char> {
         '\u{2713}', // ✓ conquista obtida
         '\u{2022}', // • separador
         '\u{2014}', // — valor indisponível
+        '\u{2192}', // → caminho dentro das Configurações
+        // Pontuação e marcas dos nomes de jogos.
+        '\u{2013}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2122}',
     ]);
     chars
 }
@@ -215,10 +246,16 @@ fn charset() -> Vec<char> {
 /// A família é procurada na ordem dada; a primeira instalada vence. O Omakade
 /// pede "monospace" ao sistema, e no Windows o equivalente é o Consolas.
 pub fn build(families: &[&str], keys: &[FontKey]) -> windows::core::Result<Atlas> {
-    unsafe { build_inner(families, keys) }
+    for altura in ALTURAS {
+        if let Some(atlas) = unsafe { build_inner(families, keys, altura) }? {
+            return Ok(atlas);
+        }
+    }
+    Err(windows::core::Error::new(windows::Win32::Foundation::E_OUTOFMEMORY, "o atlas de letras não coube na maior textura"))
 }
 
-unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Result<Atlas> {
+/// `None` quando as letras não couberam em `altura` linhas.
+unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windows::core::Result<Option<Atlas>> {
     let screen = GetDC(None);
     let dc = CreateCompatibleDC(screen);
     ReleaseDC(None, screen);
@@ -228,7 +265,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
     let mut header = BITMAPINFO::default();
     header.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     header.bmiHeader.biWidth = ATLAS_SIDE as i32;
-    header.bmiHeader.biHeight = -(ATLAS_SIDE as i32);
+    header.bmiHeader.biHeight = -(altura as i32);
     header.bmiHeader.biPlanes = 1;
     header.bmiHeader.biBitCount = 32;
     header.bmiHeader.biCompression = 0; // BI_RGB
@@ -245,15 +282,16 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
     let previous_bitmap = SelectObject(HDC(dc.0), HGDIOBJ(bitmap.0));
 
     // Fundo preto, texto branco: o canal de cor vira a cobertura do glifo.
-    let _ = PatBlt(HDC(dc.0), 0, 0, ATLAS_SIDE as i32, ATLAS_SIDE as i32, BLACKNESS);
+    let _ = PatBlt(HDC(dc.0), 0, 0, ATLAS_SIDE as i32, altura as i32, BLACKNESS);
     SetTextColor(HDC(dc.0), COLORREF(0x00ff_ffff));
     SetBkColor(HDC(dc.0), COLORREF(0x0000_0000));
     SetBkMode(HDC(dc.0), OPAQUE);
     SetTextAlign(HDC(dc.0), TA_LEFT | TA_TOP);
 
+    registrar_fontes();
     let family = pick_family(HDC(dc.0), families);
     let chars = charset();
-    let symbols = { registrar_icones(); pick_family(HDC(dc.0), &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
+    let symbols = { pick_family(HDC(dc.0), &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
 
     let mut fonts = Vec::with_capacity(keys.len());
     let mut pen_x: i32 = 0;
@@ -273,7 +311,10 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
             lfQuality: ANTIALIASED_QUALITY,
             ..Default::default()
         };
-        for (i, unit) in family.iter().enumerate().take(31) {
+        // Os pesos do meio têm família própria; o peso pedido a ela é o normal.
+        let face = if is_symbol || override_family.is_some() { family.clone() } else { face_do_peso(family, key.weight) };
+        if face != *family { logfont.lfWeight = 400; }
+        for (i, unit) in face.iter().enumerate().take(31) {
             logfont.lfFaceName[i] = *unit;
         }
 
@@ -301,14 +342,14 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
                 pen_y += shelf + 1;
                 shelf = 0;
             }
-            if pen_y + cell_h > ATLAS_SIDE as i32 {
-                // Ficar sem espaço em silêncio faria glifos se sobreporem, e o
-                // sintoma apareceria como letras trocadas na tela — difícil de
-                // rastrear. Melhor falhar aqui.
-                panic!(
-                    "atlas de {ATLAS_SIDE}px cheio em {} variantes; aumente o lado",
-                    fonts.len()
-                );
+            if pen_y + cell_h > altura as i32 {
+                // Não coube: desmonta e devolve, para quem chamou tentar uma textura mais alta.
+                SelectObject(HDC(dc.0), previous_font);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                SelectObject(HDC(dc.0), previous_bitmap);
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(dc);
+                return Ok(None);
             }
 
             // Fontes substitutas podem exceder a célula medida. Limite cada
@@ -320,9 +361,9 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
 
             let glyph = Glyph {
                 u0: pen_x as f32 / ATLAS_SIDE as f32,
-                v0: pen_y as f32 / ATLAS_SIDE as f32,
+                v0: pen_y as f32 / altura as f32,
                 u1: (pen_x + cell_w) as f32 / ATLAS_SIDE as f32,
-                v1: (pen_y + cell_h) as f32 / ATLAS_SIDE as f32,
+                v1: (pen_y + cell_h) as f32 / altura as f32,
                 w: cell_w as f32,
                 h: cell_h as f32,
                 left: -(PAD as f32),
@@ -349,7 +390,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
     // copiar glifos parcialmente desenhados.
     let _ = GdiFlush();
     // O DIB é BGRA; qualquer canal serve porque o texto foi escrito em branco.
-    let pixel_count = (ATLAS_SIDE * ATLAS_SIDE) as usize;
+    let pixel_count = (ATLAS_SIDE * altura) as usize;
     let source = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
     let mut coverage = vec![0u8; pixel_count];
     for i in 0..pixel_count {
@@ -360,23 +401,25 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey]) -> windows::core::Res
     let _ = DeleteObject(HGDIOBJ(bitmap.0));
     let _ = DeleteDC(dc);
 
-    Ok(Atlas {
+    Ok(Some(Atlas {
         side: ATLAS_SIDE,
+        altura,
         coverage,
         fonts,
-    })
+    }))
 }
 
 /// Os pictogramas do Tungsten vêm numa fonte própria, dentro do executável
 /// (`assets/console/icones`, ver `system_icons`). Ela entra só neste processo:
 /// nada é instalado no Windows. Uma vez; se falhar, o Segoe do sistema, que tem
 /// os mesmos códigos, desenha no lugar.
-fn registrar_icones() {
+pub(crate) fn registrar_fontes() {
     static UMA_VEZ: std::sync::Once = std::sync::Once::new();
     UMA_VEZ.call_once(|| unsafe {
-        let fonte = crate::system_icons::ARQUIVO;
-        let mut quantas = 0u32;
-        let _ = AddFontMemResourceEx(fonte.as_ptr().cast(), fonte.len() as u32, None, &mut quantas);
+        for fonte in std::iter::once(crate::system_icons::ARQUIVO).chain(LETRAS) {
+            let mut quantas = 0u32;
+            let _ = AddFontMemResourceEx(fonte.as_ptr().cast(), fonte.len() as u32, None, &mut quantas);
+        }
     });
 }
 
@@ -433,7 +476,7 @@ unsafe fn pick_family(dc: HDC, families: &[&str]) -> Vec<u16> {
  * uma fonte muda a substituição) e a suavização do sistema. Qualquer diferença
  * e o atlas é rasterizado de novo e regravado. */
 
-const CACHE_MAGIC: &[u8; 8] = b"VTATLAS2";
+const CACHE_MAGIC: &[u8; 8] = b"VTATLAS3";
 
 /// O atlas do cache se a impressão digital bater; senão rasteriza e grava.
 pub fn load_or_build(families: &[&str], keys: &[FontKey], path: Option<&std::path::Path>) -> windows::core::Result<Atlas> {
@@ -495,8 +538,9 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
     let screen = GetDC(None);
     let dc = CreateCompatibleDC(screen);
     ReleaseDC(None, screen);
+    registrar_fontes();
     let family = pick_family(dc, families);
-    let symbols = { registrar_icones(); pick_family(dc, &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
+    let symbols = { pick_family(dc, &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
     h.update(units_bytes(&family));
     h.update(units_bytes(&symbols));
     for key in keys {
@@ -508,7 +552,9 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
         let is_symbol = key.family == Some(crate::system_icons::FONT);
         let face = if is_symbol { &symbols } else { override_family.as_ref().unwrap_or(&family) };
         let mut logfont = LOGFONTW { lfHeight: -(key.px as i32), lfWeight: key.weight.gdi(), lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
-        for (i, unit) in face.iter().enumerate().take(31) { logfont.lfFaceName[i] = *unit; }
+        let peso = if is_symbol || override_family.is_some() { face.clone() } else { face_do_peso(face, key.weight) };
+        if peso != *face { logfont.lfWeight = 400; }
+        for (i, unit) in peso.iter().enumerate().take(31) { logfont.lfFaceName[i] = *unit; }
         let font = CreateFontIndirectW(&logfont);
         let previous = SelectObject(dc, HGDIOBJ(font.0));
         let mut name = [0u16; 64];
@@ -538,13 +584,14 @@ fn put_glyph(out: &mut Vec<u8>, g: &Glyph) {
 fn encode(atlas: &Atlas, print: &[u8; 32]) -> Vec<u8> {
     let side = atlas.side as usize;
     // Só as linhas que têm tinta: o resto da textura é zero e volta como zero.
-    let used = (0..side).rev()
+    let used = (0..atlas.altura as usize).rev()
         .find(|&row| atlas.coverage[row * side..(row + 1) * side].iter().any(|&v| v != 0))
         .map_or(0, |r| r + 1);
     let mut out = Vec::with_capacity(64 + used * side);
     out.extend(CACHE_MAGIC);
     out.extend(print);
     out.extend(atlas.side.to_le_bytes());
+    out.extend(atlas.altura.to_le_bytes());
     out.extend((used as u32).to_le_bytes());
     out.extend((atlas.fonts.len() as u32).to_le_bytes());
     for font in &atlas.fonts {
@@ -583,8 +630,10 @@ fn decode(bytes: &[u8], print: &[u8; 32]) -> Option<Atlas> {
     if r.take(8)? != CACHE_MAGIC || r.take(32)? != print { return None; }
     let side = r.u32()?;
     if side != ATLAS_SIDE { return None; }
+    let altura = r.u32()?;
+    if !ALTURAS.contains(&altura) { return None; }
     let used = r.u32()? as usize;
-    if used > side as usize { return None; }
+    if used > altura as usize { return None; }
     let count = r.u32()? as usize;
     if count > 1024 { return None; }
     let mut fonts = Vec::with_capacity(count);
@@ -605,9 +654,9 @@ fn decode(bytes: &[u8], print: &[u8; 32]) -> Option<Atlas> {
     let side_us = side as usize;
     let rows = r.take(used * side_us)?;
     if !r.0.is_empty() { return None; }
-    let mut coverage = vec![0u8; side_us * side_us];
+    let mut coverage = vec![0u8; side_us * altura as usize];
     coverage[..rows.len()].copy_from_slice(rows);
-    Some(Atlas { side, coverage, fonts })
+    Some(Atlas { side, altura, coverage, fonts })
 }
 
 impl Font {
@@ -630,6 +679,18 @@ mod cache_tests {
         let x = [a.u0, a.v0, a.u1, a.v1, a.w, a.h, a.left, a.top, a.advance];
         let y = [b.u0, b.v0, b.u1, b.v1, b.w, b.h, b.left, b.top, b.advance];
         x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+    }
+
+    /// Numa tela grande as letras passam da textura menor: a altura cresce em vez de derrubar o app.
+    #[test]
+    fn o_atlas_cabe_nas_telas_grandes() {
+        for largura in [1280.0, 1920.0, 3840.0, 5120.0, 7680.0] {
+            let (atlas, _) = crate::build_atlas(largura).unwrap();
+            let lado = atlas.side as usize;
+            let usado = atlas.coverage.iter().rposition(|&c| c > 0).unwrap_or(0) / lado + 1;
+            println!("{largura}: {usado} de {} linhas", atlas.altura);
+            assert!(usado <= atlas.altura as usize);
+        }
     }
 
     #[test]

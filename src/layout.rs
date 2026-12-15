@@ -63,9 +63,8 @@ pub mod mode {
     pub const MEDIA: f32 = 15.0;
 }
 
-/// A cor de destaque da Home e da ficha (#2EE6A8): o ponto aceso, o botão principal,
-/// a luz por baixo do foco.
-pub const HOME_ACCENT: Color = [0.180, 0.902, 0.659, 1.0];
+/// A cor de destaque (a brasa da marca): o foco e a ação principal.
+pub const HOME_ACCENT: Color = crate::glass::BRASA;
 
 /// A largura e a altura da arte horizontal do jogo na memória de vídeo: a
 /// proporção do `library_hero` da Steam (3840×1240), múltiplas de 4 para o BC7.
@@ -158,9 +157,28 @@ pub struct QuadList<'a> {
     /// por quem desenha, aplicada pelo vertex shader sem custo extra.
     clip_band: [f32; 2],
     clip_feather: [f32; 2],
+    /// A escala da tela (1 em 1080p) para a regra do canto; 0 desliga a regra, para
+    /// quem desenha fora da tela principal (os avisos, que têm forma própria).
+    forma: f32,
 }
 
 impl<'a> QuadList<'a> {
+    /// UM CANTO SÓ PARA A CASA TODA. Quem desenha pede o raio que quiser; nas telas
+    /// principais, só um círculo de verdade (foto, pino, bolinha) fica redondo, e todo o
+    /// resto tem o mesmo canto curto: botão, linha, cartão e capa saem da mesma chapa.
+    fn canto(&self, w: f32, h: f32, r: f32) -> f32 {
+        let s = self.forma;
+        if s <= 0.0 || ((w - h).abs() <= 1.0 && r >= w * 0.45) {
+            return r;
+        }
+        r.min(if w.min(h) < 46.0 * s { 6.0 * s } else { 10.0 * s })
+    }
+
+    /// Liga a regra do canto, na escala da tela.
+    pub fn com_forma(&mut self, escala: f32) {
+        self.forma = escala;
+    }
+
     pub fn controller_icon(&mut self, ui: &UiState, button: Button, x: f32, y: f32, size: f32, color: Color) {
         self.push(Quad { rect:[x,y,size,size], fill:color, params:[0.0,0.0,9.0,0.0],
             uv:button.uv(ui.controller_icons.resolve(ui.controller)), ..Default::default() });
@@ -263,6 +281,7 @@ impl<'a> QuadList<'a> {
             clip_grid: false,
             clip_band: [-1.0e9, 1.0e9],
             clip_feather: [0.0; 2],
+            forma: 0.0,
         }
     }
 
@@ -378,6 +397,7 @@ impl<'a> QuadList<'a> {
     /// Retângulo cheio, com borda opcional.
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, radius: f32) {
         alvos_veu(x, y, w, h, fill);
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             fill,
@@ -398,6 +418,8 @@ impl<'a> QuadList<'a> {
         border_width: f32,
         radius: f32,
     ) {
+        // Uma moldura por fora da arte tem o canto da arte mais a folga dela.
+        let radius = if fill[3] <= 0.0 { radius.min(if self.forma > 0.0 { 18.0 * self.forma } else { radius }) } else { self.canto(w, h, radius) };
         self.push(Quad {
             rect: [x, y, w, h],
             fill,
@@ -411,6 +433,7 @@ impl<'a> QuadList<'a> {
     /// escurece o pé da capa para o título ficar legível sobre qualquer arte.
     pub fn shade(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, radius: f32) {
         alvos_veu(x, y, w, h, fill);
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             fill,
@@ -423,6 +446,7 @@ impl<'a> QuadList<'a> {
     /// Degradê horizontal entre duas cores — o preenchimento da capa enquanto
     /// a arte real não chegou.
     pub fn ramp(&mut self, x: f32, y: f32, w: f32, h: f32, from: Color, to: Color, radius: f32) {
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             fill: from,
@@ -430,6 +454,12 @@ impl<'a> QuadList<'a> {
             params: [radius, 0.0, mode::RAMP, 0.0],
             uv: [0.0; 4],
         });
+    }
+
+    /// Uma chapa lisa: corpo `tint` e uma linha discreta na cor `linha`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chapa(&mut self, x: f32, y: f32, w: f32, h: f32, tint: Color, linha: Color, rim: f32, radius: f32) {
+        self.bordered(x, y, w, h, tint, alpha(linha, linha[3] * 0.4), rim, radius);
     }
 
     /// Uma lâmina de vidro: corpo `tint`, aro e reflexo `light`.
@@ -463,6 +493,7 @@ impl<'a> QuadList<'a> {
         }
         if v1 > 1.0 { v1 = 1.0; }
         if u1 > 1.0 { u1 = 1.0; }
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             fill: [1.0, 1.0, 1.0, opacity],
@@ -509,6 +540,7 @@ impl<'a> QuadList<'a> {
             u0 = (1.0 - span) * focus_x.clamp(0.0, 1.0);
             u1 = u0 + span;
         }
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             fill: [1.0, 1.0, 1.0, opacity],
@@ -518,19 +550,17 @@ impl<'a> QuadList<'a> {
         });
     }
 
-    /// Luz difusa centrada em `(cx, cy)`, com raios `rx`, `ry`.
-    /// O fundo da tela inteira, calculado no shader. `color` é a luz da aba, `ink` o
-    /// fundo, `drift` move as luzes com a aba e `art` é a opacidade da arte ambiente.
-    pub fn backdrop(&mut self, w: f32, h: f32, color: Color, ink: Color, drift: f32, art: f32) {
+    /// O fundo da tela inteira, calculado no shader.
+    pub fn backdrop(&mut self, w: f32, h: f32, ink: Color) {
         self.push(Quad {
             rect: [0.0, 0.0, w, h],
-            fill: [color[0], color[1], color[2], 1.0],
-            border: [ink[0], ink[1], ink[2], 1.0],
-            params: [drift, art, mode::BACKDROP, 0.0],
-            uv: [0.0; 4],
+            fill: ink,
+            params: [0.0, 0.0, mode::BACKDROP, 0.0],
+            ..Default::default()
         });
     }
 
+    /// Luz difusa centrada em `(cx, cy)`, com raios `rx`, `ry`: nas telas, só sombra.
     pub fn glow(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
         if color[3] <= 0.0 {
             return;
@@ -546,6 +576,7 @@ impl<'a> QuadList<'a> {
 
     /// A arte de uma conquista, da fatia indicada.
     pub fn icon(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, radius: f32) {
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             // O shader multiplica a cobertura pelo alfa daqui (é o que deixa
@@ -573,6 +604,7 @@ impl<'a> QuadList<'a> {
             let u0 = (1.0 - largo) * 0.5;
             [u0, 0.0, u0 + largo, 1.0]
         };
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             fill: [0.0, 0.0, 0.0, 1.0],
@@ -583,6 +615,7 @@ impl<'a> QuadList<'a> {
     }
 
     pub fn cover(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, radius: f32) {
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             // O alfa é a opacidade da capa: sem ele, `shift_fade` não a alcança.
@@ -596,6 +629,7 @@ impl<'a> QuadList<'a> {
     /// Só um pedaço da capa (`uv`: u0, v0, u1, v1).
     #[allow(clippy::too_many_arguments)]
     pub fn cover_uv(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, radius: f32, uv: [f32; 4]) {
+        let radius = self.canto(w, h, radius);
         self.push(Quad {
             rect: [x, y, w, h],
             fill: [0.0, 0.0, 0.0, 1.0],
@@ -990,10 +1024,12 @@ pub struct SourceRow {
 pub struct UiState {
     pub console: crate::console_model::State,
     pub console_previous: Screen,
+    /// As janelas da troca de aplicativo (botão Xbox/PS segurado), sem a da Tungsten.
+    pub janelas: Vec<crate::alternar::Janela>,
     /// Tela aberta pelo Início (Configurações, Downloads): o B dela volta para
     /// esta página do console, e não para a Biblioteca.
     pub voltar_console: Option<(Screen, crate::console_model::Page, usize)>,
-    pub home_games: [u32;6],
+    pub home_games: [u32;crate::console_layout::PRATELEIRA],
     pub home_count: usize,
     pub home_installed: usize,
     pub home_running:u32,
@@ -1337,8 +1373,8 @@ pub struct CatalogueOption {
 impl Default for UiState {
     fn default() -> Self {
         Self {
-            console: Default::default(), console_previous: Screen::Library, voltar_console: None,
-            home_games:[u32::MAX;6],home_count:0,home_installed:0,home_running:u32::MAX,
+            console: Default::default(), console_previous: Screen::Library, janelas: Vec::new(), voltar_console: None,
+            home_games:[u32::MAX;crate::console_layout::PRATELEIRA],home_count:0,home_installed:0,home_running:u32::MAX,
             home_feature:u32::MAX,home_info:None,home_hero:false,hero_slice:-1,hero_prev_slice:-1,
             media_index:0,media_count:0,media_has_trailer:false,media_ready:false,media_status:0,grid_preview:None,
             console_clock:String::new(),controle_bateria:None,controle_bateria_txt:String::new(),audio:Default::default(),capture:Default::default(),metrics:Default::default(),easyfps_on:false,easyfps_status:String::new(),easyfps:Default::default(),fans_choice:Default::default(),fans_view:Default::default(),
@@ -1537,6 +1573,7 @@ pub fn build<'a>(
 ) -> Option<QuadList<'a>> {
     let slots = arena.alloc_filled(capacity, Quad::default())?;
     let mut list = QuadList::new(slots);
+    list.com_forma((width / 1920.0).min(height / 1080.0));
     alvos_comecar(width, height);
     let typing = compose(&mut list, theme, atlas, fonts, library, visible, ui, width, height);
     let unit = (width / 1600.0).min(height / 900.0);
@@ -1579,7 +1616,7 @@ pub fn build<'a>(
      * console e na biblioteca, e o código tem que aparecer onde a pessoa estiver. */
     if !ui.xbox_codigo.is_empty() {
         let s = crate::library_screen::frame(width, height).s;
-        crate::library_screen::login_xbox(&mut list, atlas, fonts, ui, width, height, s, source_tint(3));
+        crate::library_screen::login_xbox(&mut list, atlas, fonts, ui, width, height, s);
     }
 
     /* A CHAMADA DO WHATSAPP E A MENSAGEM NOVA, por cima de qualquer tela: quem liga
@@ -1655,7 +1692,7 @@ fn compose(
             );
             /* A FICHA NASCE DO QUE FOI CLICADO: a página inteira cresce a partir da capa
              * (ou do centro, vindo da Home), de 90% a 100%, acendendo, com a mesma curva de
-             * mola, e um clarão curto no ponto do toque. É o "senti que cliquei": o estado
+             * mola. É o "senti que cliquei": o estado
              * já mudou no quadro do A, e o movimento conta isso ao olho. */
             let m = &ui.motion;
             if m.screen_in.running() {
@@ -1668,16 +1705,13 @@ fn compose(
                 };
                 list.scale_from(start, ox, oy, 0.90 + 0.10 * p);
                 list.shift_fade(start, 0.0, 0.0, p.max(0.0));
-                let flash = (1.0 - p).max(0.0);
-                list.glow(ox, oy, width * 0.32, height * 0.40, alpha(crate::glass::WHITE, 0.22 * flash));
             }
             return false;
         }
     }
 
     if ui.screen == Screen::UiBridge {
-        crate::glass::backdrop_with_art(list, width, height, source_tint(ui.source_filter), ui.source_filter as f32 / (SOURCES.len() - 1) as f32,
-            if ui.console_art { 0.30 } else { 0.0 });
+        crate::glass::backdrop(list, width, height);
         bridge_screen(list, theme, atlas, fonts, ui, width, height);
         return true;
     }
@@ -1766,7 +1800,6 @@ fn detail(
     let white = crate::glass::WHITE;
     let text_c = crate::glass::TEXT;
     let soft = crate::glass::SOFT;
-    let faint = crate::glass::FAINT;
     let info = ui.detail_info.as_ref();
     let micro = atlas.font(fonts.micro);
     let bold = atlas.font(fonts.chip_bold);
@@ -1805,21 +1838,9 @@ fn detail(
         // E sai com a página de conquistas, que precisa da largura toda.
         let fade = if m.voo.running() { 0.0 } else { (1.0 - hero_p) * (1.0 - tp) };
         let at = list.mark();
-        list.glow(px + pw * 0.5, py + ph * 0.45, pw * 1.25, ph * 0.80, alpha(crate::motion::mix_color(from, to, 0.5), 0.55));
-        list.glow(px + pw * 0.5, py + ph * 0.96, pw * 0.85, ph * 0.16, alpha(ink, 0.85));
         if slice >= 0 {
             list.cover(px, py, pw, ph, slice as u32, s(20.0));
-        } else {
-            list.ramp(px, py, pw, ph, from, to, s(20.0));
-            let font = atlas.font(fonts.hero_title);
-            let lines = font.wrap(library.title(game), pw - s(48.0), 3);
-            let mut ty = py + ph - s(28.0) - font.line_height * lines.len() as f32;
-            for line in &lines {
-                list.text(font, px + s(24.0), ty, line, white);
-                ty += font.line_height;
-            }
         }
-        list.glass(px, py, pw, ph, crate::glass::INK_CLEAR, alpha(white, 0.28), s(1.3), s(20.0));
         list.shift_fade(at, 0.0, 0.0, fade);
     }
     // A arte anterior sumindo e a deste jogo acendendo, cada uma na sua vaga.
@@ -1837,7 +1858,7 @@ fn detail(
     // somavam menos que o todo e sobrava uma linha clara.
     let split = (width * 0.14).round();
     list.rect(0.0, 0.0, split, art_h, alpha(ink, 0.94), 0.0);
-    list.ramp(split, 0.0, (width * 0.56).round(), art_h, alpha(ink, 0.94), alpha(ink, 0.0), 0.0);
+    list.ramp(split, 0.0, (width * 0.58).round(), art_h, alpha(ink, 0.94), alpha(ink, 0.0), 0.0);
     // Um segundo véu, curto, só sob o texto: a arte clara não come as letras, e o
     // lado direito continua aceso.
     list.ramp(0.0, 0.0, (width * 0.50).round(), art_h, alpha(ink, 0.58), alpha(ink, 0.0), 0.0);
@@ -1845,37 +1866,30 @@ fn detail(
     // e não numa faixa preta separada.
     list.shade(0.0, art_h * 0.34, width, art_h * 0.66 + 1.0, ink, 0.0);
     list.rect(0.0, art_h, width, height - art_h, ink, 0.0);
-    // A luz da casa, baixa e larga, atrás dos botões: dá chão à coluna.
-    list.glow(width * 0.20, height * 0.70, width * 0.34, height * 0.26, alpha(light, 0.075));
+    // A página de conquistas é só leitura: a arte inteira recua, sem emenda.
+    if tp > 0.0 {
+        list.rect(0.0, 0.0, width, height, alpha(ink, 0.55 * tp), 0.0);
+    }
 
     /* ---------------- topo ---------------- */
-    let back_font = bold;
-    let back_w = back_font.measure(" Voltar") + back_font.line_height * 1.2 + s(28.0);
-    let back_h = s(44.0);
-    list.glass(s(40.0), s(36.0), back_w, back_h, alpha(white, 0.06), alpha(white, 0.22), s(1.0), back_h * 0.5);
-    list.prompt(back_font, ui, s(54.0), s(36.0) + (back_h - back_font.line_height) * 0.5, "[B] Voltar", text_c);
-    /* A LOJA NO CANTO OPOSTO, com a marca dela quando é a Steam; à esquerda dela, o que
-     * se sabe do jogo no disco: a API gráfica e o tamanho da pasta. Chegam depois da
-     * ficha (são lidos do disco numa thread), e cada pílula só existe com o dado. */
-    let store = source.label().to_uppercase();
-    let (pill_y, pill_h) = (s(40.0), s(36.0));
-    let marca = if source == Source::Steam { s(22.0) + s(9.0) } else { 0.0 };
-    let store_w = micro.measure(&store) + s(30.0) + marca;
-    let mut right = width - s(40.0);
-    list.glass(right - store_w, pill_y, store_w, pill_h, alpha(light, 0.28), alpha(white, 0.35), s(1.0), pill_h * 0.5);
-    if marca > 0.0 {
-        steam_mark(list, right - store_w + s(12.0), pill_y + (pill_h - s(22.0)) * 0.5, s(22.0), white, crate::motion::mix_color(ink, light, 0.32));
+    list.prompt(bold, ui, s(96.0), s(40.0), "[B] Voltar", text_c);
+    /* NO CANTO OPOSTO, o que se sabe do jogo neste PC: a loja (com a marca dela quando é a
+     * Steam), o tamanho da pasta e a API gráfica. Os dois últimos chegam depois da ficha
+     * (são lidos do disco numa thread), e cada um só existe com o dado. */
+    let (linha_y, linha_h) = (s(40.0), bold.line_height);
+    let mut right = width - s(96.0);
+    let loja = source.label();
+    right -= micro.measure(loja);
+    list.text_centered_y(micro, right, linha_y, linha_h, loja, text_c);
+    if source == Source::Steam {
+        right -= s(30.0);
+        steam_mark(list, right, linha_y + (linha_h - s(22.0)) * 0.5, s(22.0), text_c, ink);
     }
-    list.text_centered_y(micro, right - store_w + s(15.0) + marca, pill_y, pill_h, &store, white);
-    right -= store_w + s(10.0);
     if source != Source::Catalogue {
-        for (glifo, texto) in [(crate::system_icons::MONITOR, ui.detail_api.as_str()), (crate::system_icons::FOLDER, ui.detail_tamanho.as_str())] {
+        for texto in [ui.detail_tamanho.as_str(), ui.detail_api.as_str()] {
             if texto.is_empty() { continue; }
-            let w = micro.measure(texto) + s(30.0) + s(28.0);
-            list.glass(right - w, pill_y, w, pill_h, alpha(ink, 0.50), alpha(white, 0.30), s(1.0), pill_h * 0.5);
-            crate::settings_screen::symbol(list, icons, glifo, right - w + s(14.0), pill_y + (pill_h - s(20.0)) * 0.5, s(20.0), soft);
-            list.text_centered_y(micro, right - w + s(14.0) + s(28.0), pill_y, pill_h, texto, white);
-            right -= w + s(10.0);
+            right -= micro.measure(texto) + s(28.0);
+            list.text_centered_y(micro, right, linha_y, linha_h, texto, text_c);
         }
     }
 
@@ -1883,7 +1897,7 @@ fn detail(
     let left = s(96.0);
     let column = s(760.0);
     let panel_top = height - s(256.0);
-    let mut y = s(132.0);
+    let mut y = s(128.0);
     // Ainda vindo da loja: o lugar de cada coisa fica marcado, sem texto de espera.
     let loading = ui.detail_appid > 0 && info.is_none();
     let skeleton = |list: &mut QuadList, x: f32, y: f32, w: f32, line: f32| {
@@ -1892,46 +1906,16 @@ fn detail(
     let info_p = m.info_in.ease(0.0, crate::motion::INFO_IN);
     let rise = (1.0 - info_p) * s(12.0);
 
-    // Quem fez e quando: discreto, acima do título.
-    let at_eyebrow = list.mark();
-    let eyebrow = match info {
-        Some(i) => [i.developers.split(',').next().unwrap_or("").trim(), i.year.as_str()]
-            .iter()
-            .filter(|p| !p.is_empty())
-            .map(|p| p.to_uppercase())
-            .collect::<Vec<_>>()
-            .join("   •   "),
-        None => source.label().to_uppercase(),
-    };
-    if loading {
-        skeleton(list, left, y, s(220.0), micro.line_height);
-    } else {
-        // O ponto aceso da Home, e o sobretítulo na cor de destaque.
-        let dot_r = s(4.5);
-        list.glow(left + dot_r, y + micro.line_height * 0.5, dot_r * 3.0, dot_r * 3.0, alpha(light, 0.7));
-        list.rect(left, y + micro.line_height * 0.5 - dot_r, dot_r * 2.0, dot_r * 2.0, light, dot_r);
-        list.tracked_text(micro, left + s(20.0), y, &micro.elide(&eyebrow, column - s(20.0)), light, s(4.0));
-    }
-    list.shift_fade(at_eyebrow, 0.0, rise, info_p);
-    y += micro.line_height + s(10.0);
-
     // O título, grande. Duas linhas no máximo.
     let title = library.title(game).to_owned();
     let title_lines = hero_font.wrap(&title, column, 2);
     let title_cut = title_lines.iter().map(|l| l.chars().count() + 1).sum::<usize>() < title.chars().count();
     for (n, line) in title_lines.iter().enumerate() {
         let shown = if title_cut && n + 1 == title_lines.len() { hero_font.elide(&format!("{line}…"), column) } else { line.clone() };
-        // Uma sombra larga e mole por trás: o título lê sobre qualquer arte.
-        let tw = hero_font.measure(&shown);
-        list.glow(left + tw * 0.5, y + hero_font.line_height * 0.55, tw * 0.62 + s(40.0), hero_font.line_height * 0.62, alpha(ink, 0.60));
-        list.text(hero_font, left - s(3.0), y, &shown, white);
-        y += hero_font.line_height * 0.92;
+        list.text(hero_font, left - s(3.0), y, &shown, text_c);
+        y += hero_font.line_height * 0.96;
     }
-    y += s(12.0);
-    // O risco de luz: aceso na ponta, apagando para a direita.
-    list.glow(left + s(70.0), y + s(1.5), s(70.0), s(9.0), alpha(light, 0.30));
-    list.ramp(left, y, s(180.0), s(3.0), light, alpha(light, 0.0), s(1.5));
-    y += s(3.0) + s(22.0);
+    y += s(14.0);
     /* A ABA DE CONQUISTAS VIRA PÁGINA: `tp` é a posição da lente das abas (0 visão geral,
      * 1 conquistas), na mola. Com ela a coluna de texto e os botões saem subindo e
      * apagando, e a barra de abas sobe até debaixo do título: o espaço vira das
@@ -1939,12 +1923,14 @@ fn detail(
     let title_bottom = y;
     let at_column = list.mark();
 
-    // Gêneros e controle, como uma linha de ficha técnica.
+    // Quem fez, quando, o gênero e o suporte a controle: uma linha de ficha técnica.
     let at_info = list.mark();
     let mut facts: Vec<String> = Vec::new();
     if let Some(i) = info {
-        if !i.genres.is_empty() { facts.push(i.genres.clone()); }
-        match i.controller { 2 => facts.push("Controle total".into()), 1 => facts.push("Controle parcial".into()), _ => {} }
+        for parte in [i.developers.split(',').next().unwrap_or("").trim(), i.year.as_str(), i.genres.as_str()] {
+            if !parte.is_empty() { facts.push(parte.to_string()); }
+        }
+        match i.controller { 2 => facts.push("Suporte total a controle".into()), 1 => facts.push("Suporte parcial a controle".into()), _ => {} }
     }
     if facts.is_empty() {
         facts.push(match source {
@@ -1952,70 +1938,36 @@ fn detail(
             Source::Xbox if library.target(game).starts_with(crate::xbox_loja::PREFIXO) => "Na sua conta Microsoft · o Tungsten baixa direto do Xbox".into(),
             Source::Xbox => "Instalado pelo Xbox".into(),
             Source::Steam => "Instalado pela Steam".into(),
-            Source::Local => "Instalado localmente".into(),
+            Source::Local => "Instalado neste PC".into(),
             Source::Classics => "Clássico, pelo emulador configurado".into(),
             Source::Recomp => "Port recompilado a partir da sua cópia".into(),
         });
     }
-    /* A FICHA TÉCNICA EM PÍLULAS: cada gênero é uma, o suporte a controle outra (acesa,
-     * com o ícone). Antes era uma frase corrida com pontos no meio, que sumia sobre a
-     * arte. */
-    let chip_h = s(36.0);
     if loading {
-        for (n, w) in [s(120.0), s(150.0), s(110.0)].into_iter().enumerate() {
-            list.rect(left + n as f32 * s(160.0), y, w, chip_h, alpha(white, 0.075), chip_h * 0.5);
-        }
-    } else if let Some(i) = info.filter(|i| !i.genres.is_empty() || i.controller > 0) {
-        let mut x = left;
-        let limit = left + column;
-        for genero in i.genres.split(['·', ',']).map(str::trim).filter(|g| !g.is_empty()).take(4) {
-            let w = micro.measure(genero) + s(32.0);
-            if x + w > limit { break; }
-            list.glass(x, y, w, chip_h, alpha(white, 0.08), alpha(white, 0.24), s(1.0), chip_h * 0.5);
-            list.text_centered_y(micro, x + s(16.0), y, chip_h, genero, text_c);
-            x += w + s(10.0);
-        }
-        let controle = match i.controller { 2 => "Controle total", 1 => "Controle parcial", _ => "" };
-        let w = micro.measure(controle) + s(32.0) + s(26.0);
-        if !controle.is_empty() && x + w <= limit {
-            list.glass(x, y, w, chip_h, alpha(light, 0.16), alpha(light, 0.55), s(1.0), chip_h * 0.5);
-            crate::settings_screen::symbol(list, icons, crate::system_icons::GAME, x + s(14.0), y + (chip_h - s(20.0)) * 0.5, s(20.0), light);
-            list.text_centered_y(micro, x + s(14.0) + s(28.0), y, chip_h, controle, crate::motion::mix_color(light, white, 0.55));
-        }
+        skeleton(list, left, y, s(420.0), micro.line_height);
     } else {
-        // Sem ficha da loja: de onde o jogo vem, na mesma pílula das outras.
-        let frase = micro.elide(&facts.join("   ·   "), column - s(32.0));
-        let w = micro.measure(&frase) + s(32.0);
-        list.glass(left, y, w, chip_h, alpha(white, 0.08), alpha(white, 0.24), s(1.0), chip_h * 0.5);
-        list.text_centered_y(micro, left + s(16.0), y, chip_h, &frase, text_c);
+        list.text(micro, left, y, &micro.elide(&facts.join("  ·  "), column), text_c);
     }
-    y += chip_h + s(16.0);
+    y += micro.line_height + s(16.0);
 
     // Notas: Metacritic num quadrado sóbrio, avaliações em texto.
     if let Some(i) = info.filter(|i| i.metacritic > 0 || !i.reviews.is_empty()) {
         let row_h = s(34.0);
         let mut x = left;
         if i.metacritic > 0 {
-            let tone = if i.metacritic >= 75 { rgb_of(0x66cc33) } else if i.metacritic >= 50 { rgb_of(0xffcc33) } else { rgb_of(0xff0000) };
+            let tone = if i.metacritic >= 75 { rgb_of(0x6fca8a) } else if i.metacritic >= 50 { rgb_of(0xf2c84b) } else { rgb_of(0xff6f5c) };
             let score = i.metacritic.to_string();
-            list.glow(x + row_h * 0.5, y + row_h * 0.5, row_h, row_h, alpha(tone, 0.35));
-            list.rect(x, y, row_h, row_h, tone, s(9.0));
+            list.rect(x, y, row_h, row_h, tone, s(6.0));
             list.text_centered_y(bold, x + (row_h - bold.measure(&score)) * 0.5, y, row_h, &score, ink);
             x += row_h + s(10.0);
-            list.tracked_text(micro, x, y + (row_h - micro.line_height) * 0.5, "METACRITIC", soft, s(2.0));
-            x += micro.measure("METACRITIC") + s(2.0) * 10.0 + s(22.0);
-            if !i.reviews.is_empty() {
-                list.rect(x, y + row_h * 0.2, s(1.0), row_h * 0.6, alpha(white, 0.22), 0.0);
-                x += s(22.0);
-            }
+            list.text_centered_y(micro, x, y, row_h, "Metacritic", soft);
+            x += micro.measure("Metacritic") + s(34.0);
         }
         if !i.reviews.is_empty() {
-            crate::settings_screen::symbol(list, icons, crate::system_icons::STAR, x, y + (row_h - s(20.0)) * 0.5, s(20.0), rgb_of(0xffcc33));
-            x += s(28.0);
             list.text_centered_y(bold, x, y, row_h, &i.reviews, white);
             x += bold.measure(&i.reviews) + s(10.0);
             let rest = format!("{}% de {} na Steam", i.reviews_pct, thousands(i.reviews_total));
-            list.text_centered_y(micro, x, y, row_h, &micro.elide(&rest, left + column - x), soft);
+            list.text_centered_y(micro, x, y, row_h, &micro.elide(&rest, left + column - x), text_c);
         }
         y += row_h + s(18.0);
     }
@@ -2024,11 +1976,9 @@ fn detail(
      * preenche o espaço de cima e não empurra nada. Antes os botões pulavam. */
     let button_h = s(58.0);
     let y_buttons = panel_top - button_h - s(52.0);
-    let dot = s(24.0);
-    let y_state = y_buttons - dot - s(22.0);
 
     // A chamada: a descrição curta, em texto maior, o quanto couber.
-    let room_lines = (((y_state - s(14.0) - y) / lead.line_height).floor().max(0.0) as usize).min(3);
+    let room_lines = (((y_buttons - s(26.0) - y) / lead.line_height).floor().max(0.0) as usize).min(3);
     if loading {
         skeleton(list, left, y, column * 0.86, lead.line_height);
         if room_lines > 1 {
@@ -2039,32 +1989,12 @@ fn detail(
         let cut = lines.iter().map(|l| l.chars().count() + 1).sum::<usize>() < desc.chars().count();
         for (n, line) in lines.iter().enumerate() {
             let shown = if cut && n + 1 == lines.len() { lead.elide(&format!("{line}…"), column * 0.92) } else { line.clone() };
-            list.text(lead, left, y, &shown, crate::motion::mix_color(text_c, soft, 0.45));
+            list.text(lead, left, y, &shown, text_c);
             y += lead.line_height;
         }
     }
     list.shift_fade(at_info, 0.0, rise, info_p);
-    y = y_state;
-
-    // Estado: está na biblioteca, ou de onde dá para baixar.
     let installed = source != Source::Catalogue;
-    let state = if installed {
-        "Na sua biblioteca".to_string()
-    } else {
-        let sources: std::collections::BTreeSet<&str> = ui.detail_options.iter().map(|o| o.source.as_str()).collect();
-        let n = ui.detail_options.len();
-        format!("{n} {} em {} {}", if n == 1 { "opção" } else { "opções" }, sources.len(), if sources.len() == 1 { "fonte" } else { "fontes" })
-    };
-    {
-        // Uma pílula de vidro com a marca dentro, no lugar do ponto solto com texto.
-        let tom = if installed { rgb_of(0x4fc36b) } else { light };
-        let (ph, pw) = (dot + s(12.0), dot + s(12.0) + s(10.0) + micro.measure(&state) + s(18.0));
-        let py = y - s(6.0);
-        list.glass(left, py, pw, ph, alpha(tom, 0.13), alpha(tom, 0.45), s(1.0), ph * 0.5);
-        list.rect(left + s(6.0), py + s(6.0), dot, dot, tom, dot * 0.5);
-        crate::settings_screen::symbol(list, icons, if installed { crate::system_icons::CHECK } else { crate::system_icons::DOWNLOAD }, left + s(11.0), py + s(11.0), dot - s(10.0), ink);
-        list.text_centered_y(micro, left + s(6.0) + dot + s(10.0), py, ph, &state, crate::motion::mix_color(tom, white, 0.72));
-    }
 
     /* ---------------- botões ----------------
      * Principal sólido, secundários só com contorno — como nas lojas dos
@@ -2107,7 +2037,7 @@ fn detail(
         _ => crate::system_icons::PLAY,
     };
     let mut x = left;
-    let primary_w = store_button(list, atlas, fonts, x, y_buttons, button_h, primary_glyph, primary_label, ui.detail_action == 0, true, light, scale, pop);
+    let primary_w = store_button(list, atlas, fonts, x, y_buttons, button_h, primary_glyph, primary_label, ui.detail_action == 0, true, pop);
     // Para o mouse: cada botão da ficha recebe o foco, e o clique é o A nele.
     let ao_botao: fn(&mut UiState, usize) = |ui, i| ui.detail_action = i;
     list.alvo_foco(x, y_buttons, primary_w, button_h, ui.detail_action == 0, ao_botao, 0);
@@ -2116,10 +2046,7 @@ fn detail(
     let fracao_barra = pct_loja.map(|p| p as f32 / 100.0).or(fila_catalogo.map(|d| d.fracao.clamp(0.0, 1.0)));
     if let Some(fracao) = fracao_barra {
         // O trilho aparece desde o zero: é ele que diz "há um download aqui".
-        let (bh, inset) = (s(6.0), s(14.0));
-        let (bx, by, bw) = (x + inset, y_buttons + button_h - bh - s(7.0), primary_w - inset * 2.0);
-        list.rect(bx, by, bw, bh, alpha(ink, 0.38), bh * 0.5);
-        list.rect(bx, by, (bw * fracao).max(bh), bh, ink, bh * 0.5);
+        crate::glass::filamento(list, x, y_buttons - s(14.0), primary_w, s(6.0), fracao);
     }
     x += primary_w + s(14.0);
     let (fav_glyph, fav_label) = if library.favorite[game] {
@@ -2127,30 +2054,35 @@ fn detail(
     } else {
         (crate::system_icons::HEART, "Favoritar")
     };
-    let fav_w = store_button(list, atlas, fonts, x, y_buttons, button_h, fav_glyph, fav_label, ui.detail_action == 1, false, light, scale, pop);
+    let fav_w = store_button(list, atlas, fonts, x, y_buttons, button_h, fav_glyph, fav_label, ui.detail_action == 1, false, pop);
     list.alvo_foco(x, y_buttons, fav_w, button_h, ui.detail_action == 1, ao_botao, 1);
     x += fav_w + s(14.0);
     let mut proximo = 2;
     // A versão nova de um jogo da conta Microsoft: o botão fica ao lado do principal.
     if ui.detail_atualizacao.is_some() {
-        let w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::DOWNLOAD, "Atualizar", ui.detail_action == proximo, false, light, scale, pop);
+        let w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::DOWNLOAD, "Atualizar", ui.detail_action == proximo, false, pop);
         list.alvo_foco(x, y_buttons, w, button_h, ui.detail_action == proximo, ao_botao, proximo);
         x += w + s(14.0);
         proximo += 1;
     }
     if ui.detail_apagavel {
         let rotulo = if ui.apagar_armado { "Apertar de novo para apagar" } else { "Apagar" };
-        let apagar_w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::CLOSE, rotulo, ui.detail_action == proximo, false, light, scale, pop);
+        let apagar_w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::CLOSE, rotulo, ui.detail_action == proximo, false, pop);
         list.alvo_foco(x, y_buttons, apagar_w, button_h, ui.detail_action == proximo, ao_botao, proximo);
         x += apagar_w + s(14.0);
         proximo += 1;
     }
     // Os Ajustes do jogo instalado: de onde vem o save, o RenoDX e as conquistas.
     if ui.detail_ajustavel {
-        let ajustes_w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::SETTINGS, "Ajustes", ui.detail_action == proximo, false, light, scale, pop);
+        let ajustes_w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::SETTINGS, "Ajustes", ui.detail_action == proximo, false, pop);
         list.alvo_foco(x, y_buttons, ajustes_w, button_h, ui.detail_action == proximo, ao_botao, proximo);
     }
     // Uma legenda curta sob os botões: o que o principal vai fazer.
+    let opcoes = || {
+        let fontes: std::collections::BTreeSet<&str> = ui.detail_options.iter().map(|o| o.source.as_str()).collect();
+        let n = ui.detail_options.len();
+        format!("{n} {} em {} {}", if n == 1 { "versão" } else { "versões" }, fontes.len(), if fontes.len() == 1 { "fonte" } else { "fontes" })
+    };
     let caption = if let Some(pct) = pct_loja {
         // A etapa e a velocidade vêm da linha da tela de Downloads (a mesma tarefa).
         let linha = ui.downloads.iter().find(|d| d.alvo == library.target(game));
@@ -2183,16 +2115,16 @@ fn detail(
     } else if installed {
         match ui.play_history.get(library.target(game)) {
             Some(p) => format!("Última vez: {} · {} {}", p.label, p.sessions, if p.sessions == 1 { "sessão" } else { "sessões" }),
-            None => format!("{} · {}", source.label(), "pronto para jogar"),
+            None => "Pronto para jogar".to_string(),
         }
     } else if ui.detail_options.is_empty() {
         String::new()
     } else if ui.debrid_ok {
-        "Escolha a versão e o caminho ao baixar · Real-Debrid conectado".to_string()
+        format!("{} · Real-Debrid conectado", opcoes())
     } else {
-        "Escolha a versão e o caminho ao baixar".to_string()
+        opcoes()
     };
-    list.text(micro, left, y_buttons + button_h + s(12.0), &micro.elide(&caption, column), faint);
+    list.text(micro, left, y_buttons + button_h + s(12.0), &micro.elide(&caption, column), soft);
 
     /* ---------------- galeria ----------------
      * Uma cápsula à direita, na linha dos botões: o que está no palco (o trailer ou a
@@ -2219,10 +2151,10 @@ fn detail(
         let cap_w = s(18.0) + lb_w + s(16.0) + icon_w + s(12.0) + bold.measure(&label) + s(18.0) + micro.measure(&count) + s(16.0) + rb_w + s(18.0);
         let cap_x = width - s(96.0) - cap_w;
         let cap_y = y_buttons + (button_h - cap_h) * 0.5;
-        list.glass(cap_x, cap_y, cap_w, cap_h, alpha(ink, 0.55), alpha(white, 0.22), s(1.2), cap_h * 0.5);
+        list.rect(cap_x, cap_y, cap_w, cap_h, alpha(crate::glass::CHAPA, 0.92), cap_h * 0.5);
         let mut px = cap_x + s(18.0);
         px += list.prompt(micro, ui, px, cap_y + (cap_h - micro.line_height) * 0.5, "[LB]", white) + s(16.0);
-        crate::settings_screen::symbol(list, icons, glyph, px, cap_y + (cap_h - icon_w) * 0.5, icon_w, if trailer_now { light } else { white });
+        crate::settings_screen::symbol(list, icons, glyph, px, cap_y + (cap_h - icon_w) * 0.5, icon_w, text_c);
         px += icon_w + s(12.0);
         list.text_centered_y(bold, px, cap_y, cap_h, &label, white);
         px += bold.measure(&label) + s(18.0);
@@ -2240,7 +2172,7 @@ fn detail(
         for k in 0..n {
             let on = k == ui.media_index.min(15);
             let w = if on { on_w } else { dot_h };
-            list.rect(dx, dy, w, dot_h, if on { light } else { alpha(white, 0.35) }, dot_h * 0.5);
+            list.rect(dx, dy, w, dot_h, if on { text_c } else { alpha(white, 0.35) }, s(2.0));
             dx += w + gap;
         }
         let p = m.info_in.ease(0.0, crate::motion::INFO_IN);
@@ -2251,10 +2183,6 @@ fn detail(
         list.truncate(at_column);
     } else if tp > 0.0 {
         list.shift_fade(at_column, 0.0, -tp * s(36.0), 1.0 - tp);
-    }
-    // Sobre a arte, um véu mais escuro na página de conquistas: os cartões leem melhor.
-    if tp > 0.0 {
-        list.rect(0.0, title_bottom - s(6.0), width, height - title_bottom + s(6.0), alpha(ink, 0.55 * tp), 0.0);
     }
 
     /* ---------------- abas ----------------
@@ -2273,49 +2201,34 @@ fn detail(
             "Conquistas".to_string()
         },
     ];
-    /* AS ABAS: uma lâmina de vidro com a lente da cor da loja deslizando entre elas,
-     * como as abas da biblioteca. O conteúdo troca deslizando para o lado da aba nova. */
+    /* AS ABAS: os nomes, com o filamento embaixo da aberta, como na biblioteca. LT e RT
+     * trocam; elas não recebem o foco, e por isso nunca acendem. */
     // A barra desliza (na mola) do pé da ficha até debaixo do título.
     let tab_y = crate::motion::mix(panel_top - s(2.0), title_bottom + s(4.0), tp);
-    let tab_h = s(50.0);
-    let glyph = s(20.0);
-    let pad = s(22.0);
-    let widths: Vec<f32> = tabs.iter().map(|l| pad * 2.0 + glyph + s(10.0) + bold.measure(l)).collect();
-    let inner = s(5.0);
-    let bar_w = widths.iter().sum::<f32>() + inner * 2.0;
-    crate::glass::panel(list, left, tab_y, bar_w, tab_h, tab_h * 0.5, scale);
-    let at_tab = m.detail_tab.get(ui.detail_tab as f32).clamp(0.0, (tabs.len() - 1) as f32);
-    let starts: Vec<f32> = widths.iter().scan(left + inner, |x, w| { let here = *x; *x += w; Some(here) }).collect();
-    let i0 = at_tab.floor() as usize;
-    let i1 = (i0 + 1).min(tabs.len() - 1);
-    let f = at_tab - i0 as f32;
-    let lens_x = crate::motion::mix(starts[i0], starts[i1], f);
-    let lens_w = crate::motion::mix(widths[i0], widths[i1], f);
-    let lens_h = tab_h - inner * 2.0;
-    // Líquida: estica no caminho e afina, e volta ao tamanho quando chega.
-    let (sx, sy) = crate::motion::stretch(ui.detail_tab as f32 - at_tab);
-    let (lens_x, lens_w) = (lens_x - lens_w * (sx - 1.0) * 0.5, lens_w * sx);
-    let (lens_dy, lens_h) = (lens_h * (1.0 - sy) * 0.5, lens_h * sy);
-    // A lente branca da Home: as letras sob ela escurecem.
-    list.glow(lens_x + lens_w * 0.5, tab_y + inner + lens_dy + lens_h * 0.5, lens_w * 0.7, lens_h * 1.3, alpha(white, 0.14));
-    list.glass(lens_x, tab_y + inner + lens_dy, lens_w, lens_h, alpha(white, 0.96), white, 1.2 * scale, lens_h * 0.5);
+    let tab_h = s(48.0);
+    let pad = s(16.0);
+    let widths: [f32; 2] = [bold.measure(&tabs[0]) + pad * 2.0, bold.measure(&tabs[1]) + pad * 2.0];
+    let starts = [left - pad, left - pad + widths[0] + s(6.0)];
+    let at_tab = m.detail_tab.get(ui.detail_tab as f32).clamp(0.0, 1.0);
+    let (fx, fw) = (crate::motion::mix(starts[0], starts[1], at_tab), crate::motion::mix(widths[0], widths[1], at_tab));
+    list.rect(left, tab_y + tab_h - s(1.0), width - left * 2.0, s(1.0).max(1.0), alpha(white, 0.12), 0.0);
+    list.rect(fx + pad, tab_y + tab_h - s(4.0), fw - pad * 2.0, s(4.0), light, s(2.0));
     for (n, label) in tabs.iter().enumerate() {
         list.alvo_agir(starts[n], tab_y, widths[n], tab_h, |ui, i| { ui.detail_tab = i; ui.achievement_row = 0; }, n);
         let lit = (1.0 - (n as f32 - at_tab).abs()).clamp(0.0, 1.0);
-        let color = crate::motion::mix_color(soft, ink, lit);
-        let gx = starts[n] + pad;
-        let mark = if n == 0 { crate::system_icons::APPS } else { crate::system_icons::CHECK };
-        crate::settings_screen::symbol(list, icons, mark, gx, tab_y + (tab_h - glyph) * 0.5, glyph, color);
-        list.text_centered_y(bold, gx + glyph + s(10.0), tab_y, tab_h, label, color);
+        list.text_centered_y(bold, starts[n] + pad, tab_y, tab_h - s(4.0), label, crate::motion::mix_color(soft, text_c, lit));
     }
-    list.prompt(micro, ui, width - s(96.0) - s(150.0), tab_y + (tab_h - micro.line_height) * 0.5, "[LT] [RT] Abas", faint);
+    let probe = list.mark();
+    let dica = list.prompt(micro, ui, 0.0, 0.0, "[LT] [RT] Abas", soft);
+    list.truncate(probe);
+    list.prompt(micro, ui, width - left - dica, tab_y + (tab_h - s(4.0) - micro.line_height) * 0.5, "[LT] [RT] Abas", soft);
 
     let area_y = tab_y + tab_h + s(18.0);
     let area_h = height - area_y - s(24.0);
     let area_w = width - left * 2.0;
     let at_area = list.mark();
     match ui.detail_tab {
-        0 => overview_cards(list, theme, atlas, fonts, library, game, ui, left, area_y, area_w, area_h, light, scale),
+        0 => overview_cards(list, theme, atlas, fonts, library, game, ui, left, area_y, area_w, area_h, scale),
         _ => detail_achievements(list, theme, atlas, fonts, ui, installed, left, area_y, area_w, area_h, light, scale),
     }
     let aba_p = m.aba_in.ease(0.0, crate::motion::ABA_IN);
@@ -2348,9 +2261,8 @@ fn detail(
             list.cover(r[0], r[1], r[2], r[3], library.cover[game] as u32, crate::motion::mix(s(14.0), s(20.0), p));
         } else {
             let (from, to) = cover_colors(library.title(game));
-            list.ramp(r[0], r[1], r[2], r[3], from, to, crate::motion::mix(s(14.0), s(20.0), p));
+            list.ramp(r[0], r[1], r[2], r[3], from, to, s(10.0));
         }
-        list.glass(r[0], r[1], r[2], r[3], crate::glass::INK_CLEAR, alpha(white, 0.28), s(1.3), crate::motion::mix(s(14.0), s(20.0), p));
         list.shift_fade(at, 0.0, 0.0, some);
     }
 
@@ -2359,7 +2271,7 @@ fn detail(
         ajustes_sheet(list, atlas, fonts, library, game, ui, width, height, light, scale, open);
     } else if open > 0.0 && !installed {
         list.scale_from(page, width * 0.5, height * 0.5, 1.0 - 0.025 * open);
-        download_sheet(list, atlas, fonts, library, game, ui, width, height, light, scale, open);
+        download_sheet(list, atlas, fonts, library, game, ui, width, height, scale, open);
     }
 }
 
@@ -2468,7 +2380,7 @@ fn ajustes_sheet(
     open: f32,
 ) {
     let s = |v: f32| v * scale;
-    let (ink, white, text_c, soft, faint) = (crate::glass::INK, crate::glass::WHITE, crate::glass::TEXT, crate::glass::SOFT, crate::glass::FAINT);
+    let (ink, text_c, soft, faint) = (crate::glass::INK, crate::glass::TEXT, crate::glass::SOFT, crate::glass::FAINT);
     let micro = atlas.font(fonts.micro);
     let bold = atlas.font(fonts.chip_bold);
     let title_font = atlas.font(fonts.brand);
@@ -2490,8 +2402,8 @@ fn ajustes_sheet(
     let ph = head_h + grupos as f32 * (label_h + s(10.0)) + linhas.len() as f32 * pitch + foot_h;
     let px = ((width - pw) * 0.5).round();
     let py = ((height - ph) * 0.5).round().max(s(24.0));
-    let radius = s(24.0);
-    let body_c: Color = [0.055, 0.063, 0.086, 0.985];
+    let radius = s(10.0);
+    let body_c = crate::glass::CHAPA;
     let lx = px + side;
     let lw = pw - side * 2.0;
     let mark = list.mark();
@@ -2501,69 +2413,69 @@ fn ajustes_sheet(
         list.hero(px, py, pw, head_h, 1.0, 0.72, radius, ui.hero_slice);
         list.ramp(px, py, pw * 0.78, head_h, alpha(body_c, 0.94), alpha(body_c, 0.0), radius);
         list.shade(px, py + head_h * 0.30, pw, head_h * 0.70 + 1.0, body_c, radius);
-    } else {
-        list.ramp(px, py, pw, head_h, alpha(light, 0.20), alpha(light, 0.0), radius);
     }
-    list.bordered(px, py, pw, ph, TRANSPARENT, alpha(white, 0.14), s(1.0), radius);
-    list.tracked_text(micro, lx, py + s(36.0), "AJUSTES DO JOGO", light, s(4.0));
+    list.text(title_font, lx, py + s(34.0), "Ajustes do jogo", text_c);
     let at = list.mark();
     let close_w = list.prompt(micro, ui, 0.0, py + s(36.0), "[B] Fechar", soft);
     list.shift_fade(at, lx + lw - close_w, 0.0, 1.0);
-    list.text(title_font, lx, py + s(66.0), &title_font.elide(library.title(game), lw), white);
+    list.text(atlas.font(fonts.sub), lx, py + s(34.0) + title_font.line_height, &atlas.font(fonts.sub).elide(library.title(game), lw), soft);
 
+    // Onde cada linha cai, para a chapa do foco deslizar por baixo das letras.
+    let mut tops = Vec::with_capacity(linhas.len());
+    {
+        let (mut yy, mut ultimo) = (py + head_h, 255u8);
+        for l in &linhas {
+            if grupo(l) != ultimo { ultimo = grupo(l); yy += label_h + s(10.0); }
+            tops.push(yy);
+            yy += pitch;
+        }
+    }
+    let k = ui.motion.sheet_row.get(ui.ajuste_linha as f32).clamp(0.0, tops.len().saturating_sub(1) as f32);
+    if !tops.is_empty() {
+        let (a, b) = (k.floor() as usize, k.ceil() as usize);
+        for &y in &tops { list.rect(lx, y, lw, row_h, crate::glass::CHAPA_ALTA, radius); }
+        crate::glass::lens(list, lx, tops[a] + (tops[b] - tops[a]) * (k - a as f32), lw, row_h, radius, 1.0);
+    }
     let mut yy = py + head_h;
     let mut ultimo_grupo = 255u8;
-    let foco = ui.motion.sheet_row.get(ui.ajuste_linha as f32);
-    let mut tops = Vec::with_capacity(linhas.len());
     for (i, l) in linhas.iter().enumerate() {
         let g = grupo(l);
         if g != ultimo_grupo {
             ultimo_grupo = g;
-            let nome = match g { 0 => "SAVE", 1 => "RENODX · HDR", 3 => "MODS", _ => "CONQUISTAS" };
-            list.tracked_text(micro, lx, yy + s(6.0), nome, faint, s(3.0));
+            let nome = match g { 0 => "Save", 1 => "RenoDX e HDR", 3 => "Mods", _ => "Conquistas" };
+            list.text(micro, lx, yy + s(6.0), nome, soft);
             yy += label_h + s(10.0);
         }
-        tops.push(yy);
+        let e = (1.0 - (i as f32 - k).abs()).clamp(0.0, 1.0);
         let (titulo, detalhe, glifo, marcada) = ajuste_texto(ui, *l);
         let focada = i == ui.ajuste_linha;
         list.alvo_foco(lx, yy, lw, row_h, focada, |ui, i| ui.ajuste_linha = i, i);
-        list.rect(lx, yy, lw, row_h, alpha(white, if focada { 0.10 } else { 0.035 }), s(14.0));
-        let tile = s(44.0);
-        let ty = yy + (row_h - tile) * 0.5;
-        list.rect(lx + s(14.0), ty, tile, tile, alpha(light, 0.18), s(12.0));
-        crate::settings_screen::symbol(list, icons, glifo, lx + s(14.0) + s(10.0), ty + s(10.0), tile - s(20.0), text_c);
-        let nx = lx + s(14.0) + tile + s(18.0);
+        let tile = s(32.0);
+        crate::settings_screen::symbol(list, icons, glifo, lx + s(20.0), yy + (row_h - tile) * 0.5, tile, crate::glass::letra(text_c, e));
+        let nx = lx + s(20.0) + tile + s(20.0);
         let nw = lw - (nx - lx) - s(70.0);
-        let bloco = bold.line_height + s(4.0) + micro.line_height;
+        let bloco = bold.line_height + micro.line_height;
         let by = yy + (row_h - bloco) * 0.5;
-        list.text(bold, nx, by, &bold.elide(&titulo, nw), if focada { white } else { text_c });
-        list.text(micro, nx, by + bold.line_height + s(4.0), &micro.elide(&detalhe, nw), soft);
+        list.text(bold, nx, by, &bold.elide(&titulo, nw), crate::glass::letra(text_c, e));
+        list.text(micro, nx, by + bold.line_height, &micro.elide(&detalhe, nw), crate::glass::letra(soft, e));
         // A barra do download do save do Xbox, no pé da linha.
         if let (AjusteLinha::XboxConsultando, Some((feito, total))) = (l, ui.save_nuvem_andamento.filter(|a| a.1 > 0)) {
             let (bh, bw) = (s(4.0), lw - (nx - lx) - s(20.0));
             let bary = yy + row_h - s(9.0);
-            list.rect(nx, bary, bw, bh, alpha(white, 0.10), bh * 0.5);
-            let k = (feito as f32 / total as f32).clamp(0.0, 1.0);
-            if k > 0.0 { list.rect(nx, bary, (bw * k).max(bh), bh, light, bh * 0.5); }
+            crate::glass::trilho(list, nx, bary, bw, bh, (feito as f32 / total as f32).clamp(0.0, 1.0), light, e);
         }
         if let Some(on) = marcada {
             let r = s(26.0);
             let cx = lx + lw - s(20.0) - r;
             let cy = yy + (row_h - r) * 0.5;
-            list.bordered(cx, cy, r, r, if on { alpha(light, 0.92) } else { TRANSPARENT }, if on { light } else { soft }, s(1.6), r * 0.5);
-            if on { crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, cx + s(5.0), cy + s(5.0), r - s(10.0), ink); }
+            let cor = crate::glass::letra(if on { light } else { faint }, e);
+            list.bordered(cx, cy, r, r, if on { cor } else { TRANSPARENT }, cor, s(2.0), r * 0.5);
+            if on { crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, cx + s(5.0), cy + s(5.0), r - s(10.0), crate::motion::mix_color(crate::glass::TINTA, light, e)); }
         }
         yy += pitch;
     }
-    // A moldura de foco desliza entre as linhas (inclusive por cima das etiquetas).
-    if !tops.is_empty() {
-        let k = foco.clamp(0.0, (tops.len() - 1) as f32);
-        let (a, b) = (k.floor() as usize, k.ceil() as usize);
-        let fy = tops[a] + (tops[b] - tops[a]) * (k - a as f32);
-        list.bordered(lx, fy, lw, row_h, TRANSPARENT, alpha(white, 0.92), s(2.0), s(14.0));
-    }
     let at = list.mark();
-    list.prompt(micro, ui, lx, py + ph - foot_h + s(22.0), "[A] Escolher     [DPAD] Navegar     [B] Voltar à ficha", faint);
+    list.prompt(micro, ui, lx, py + ph - foot_h + s(22.0), "[A] Escolher     [DPAD] Navegar     [B] Voltar à ficha", soft);
     list.shift_fade(at, 0.0, 0.0, 1.0);
 
     let k = 0.965 + 0.035 * open;
@@ -2577,9 +2489,8 @@ fn rgb_of(hex: u32) -> Color {
     crate::theme::rgb(hex)
 }
 
-/// Botão da ficha no estilo das lojas de console: o principal é SÓLIDO na cor
-/// da loja com texto escuro; os outros são só contorno. No foco, um anel
-/// branco por fora e o preenchimento clareia. Devolve a largura.
+/// Botão da ficha: chapa em repouso (o principal já morno, porque é ele que se aperta) e
+/// incandescente no foco. Devolve a largura.
 #[allow(clippy::too_many_arguments)]
 fn store_button(
     list: &mut QuadList,
@@ -2592,32 +2503,18 @@ fn store_button(
     label: &str,
     focused: bool,
     primary: bool,
-    light: Color,
-    scale: f32,
     pop: f32,
 ) -> f32 {
-    /* O BOTÃO DA HOME: uma pílula. Em repouso é vidro (o principal, tingido da cor de
-     * destaque); no foco vira branco sólido com texto escuro e luz por baixo, cresce um
-     * pouco (`pop`) e afunda no toque, como um botão de console. */
     let font = atlas.font(fonts.chip_bold);
-    let icon = h * 0.40;
-    let gap = h * 0.24;
-    let pad = h * 0.52;
-    let w = (pad * 2.0 + icon + gap + font.measure(label)).max(if primary { h * 4.2 } else { h * 3.0 });
-    let radius = h * 0.5;
-    let white = crate::glass::WHITE;
+    let icon = h * 0.42;
+    let gap = h * 0.20;
+    let pad = h * 0.46;
+    let w = (pad * 2.0 + icon + gap + font.measure(label)).max(if primary { h * 3.8 } else { 0.0 });
     let at = list.mark();
-    let ink = if focused {
-        list.glow(x + w * 0.5, y + h * 0.62, w * 0.62, h * 1.1, alpha(light, 0.40));
-        list.glass(x, y, w, h, alpha(white, 0.97), white, 1.2 * scale, radius);
-        crate::glass::INK
-    } else if primary {
-        list.glass(x, y, w, h, alpha(light, 0.30), alpha(crate::motion::mix_color(light, white, 0.5), 0.75), 1.3 * scale, radius);
-        white
-    } else {
-        list.glass(x, y, w, h, alpha(white, 0.08), alpha(white, 0.30), 1.2 * scale, radius);
-        white
-    };
+    let calor = if focused { 1.0 } else if primary { 0.5 } else { 0.0 };
+    list.rect(x, y, w, h, crate::glass::CHAPA_ALTA, h);
+    crate::glass::lens(list, x, y, w, h, h, calor);
+    let ink = crate::glass::letra(crate::glass::TEXT, calor);
     let content = icon + gap + font.measure(label);
     let cx = x + (w - content) * 0.5;
     crate::settings_screen::symbol(list, atlas.font(fonts.system_icons), glyph, cx, y + (h - icon) * 0.5, icon, ink);
@@ -2643,7 +2540,6 @@ fn overview_cards(
     y: f32,
     w: f32,
     h: f32,
-    light: Color,
     scale: f32,
 ) {
     let s = |v: f32| v * scale;
@@ -2651,26 +2547,22 @@ fn overview_cards(
     let bold = atlas.font(fonts.micro_bold);
     let value_font = atlas.font(fonts.empty_title);
     let body = atlas.font(fonts.sub);
-    let icons = atlas.font(fonts.system_icons);
     let info = ui.detail_info.as_ref();
     let installed = library.source[game] != Source::Catalogue;
     let source = library.source[game];
     let (white, soft) = (crate::glass::WHITE, crate::glass::SOFT);
-    // Uma cor por assunto: o olho acha o cartão antes de ler o rótulo.
-    let azul = rgb_of(0x5aa9ff);
-    let violeta = rgb_of(0xb490ff);
-    let ambar = rgb_of(0xffc65c);
-    // (ícone, cor, rótulo, valor, linha de baixo, progresso 0..1 ou negativo).
-    let mut cards: Vec<(char, Color, &str, String, String, f32)> = Vec::new();
+    let text_c = crate::glass::TEXT;
+    // (cor do valor, rótulo, valor, linha de baixo).
+    let mut cards: Vec<(Color, &str, String, String)> = Vec::new();
     if installed {
         let minutes = library.minutes[game];
         let valor = if minutes >= 60 { format!("{} h", minutes / 60) } else { format!("{minutes} min") };
         let baixo = match ui.play_history.get(library.target(game)) {
             Some(p) => format!("{} · {} {}", p.label, p.sessions, if p.sessions == 1 { "sessão" } else { "sessões" }),
             None if minutes == 0 => "Ainda não jogado".into(),
-            None => "Tempo de jogo".into(),
+            None => "Ainda sem sessões registradas".into(),
         };
-        cards.push((crate::system_icons::GAME, light, "Sua jornada", valor, baixo, -1.0));
+        cards.push((text_c, "Tempo de jogo", valor, baixo));
     } else if !ui.detail_options.is_empty() {
         // De onde dá para baixar: quantas fontes, e quais.
         let mut names: Vec<&str> = Vec::new();
@@ -2680,17 +2572,17 @@ fn overview_cards(
             }
         }
         let value = format!("{} {}", names.len(), if names.len() == 1 { "fonte" } else { "fontes" });
-        cards.push((crate::system_icons::DOWNLOAD, light, "Disponível em", value, names.join(", "), -1.0));
+        cards.push((text_c, "Disponível em", value, names.join(", ")));
     }
     /* VÁRIOS NÚMEROS LADO A LADO NO MESMO CARTÃO: o tempo para zerar (história, com
      * extras, 100%) e o Metacritic (crítica e usuários). (rótulo do cartão, colunas de
      * (valor, legenda, cor), selo do cabeçalho). */
     let mut colunas_de: Vec<(&str, Vec<(String, String, Color)>, String)> = Vec::new();
-    let tom_da_nota = |n: u32| if n >= 75 { rgb_of(0x66cc33) } else if n >= 50 { rgb_of(0xffcc33) } else { rgb_of(0xff5544) };
+    let tom_da_nota = |n: u32| if n >= 75 { rgb_of(0x6fca8a) } else if n >= 50 { rgb_of(0xf2c84b) } else { rgb_of(0xff6f5c) };
     if let Some(i) = info {
         // Quanto tempo leva para terminar, do HowLongToBeat.
         if !i.hltb.is_empty() {
-            cards.push((crate::system_icons::CLOCK, azul, "Tempo para zerar", String::new(), String::new(), -1.0));
+            cards.push((text_c, "Tempo para zerar", String::new(), String::new()));
             colunas_de.push(("Tempo para zerar", i.hltb.iter().map(|(rotulo, duracao)| (duracao.clone(), rotulo.clone(), white)).collect(), "HLTB".into()));
         }
         if i.metacritic > 0 {
@@ -2699,26 +2591,26 @@ fn overview_cards(
             if i.meta_usuarios > 0 {
                 // A nota da crítica e a dos usuários (de 0 a 10), cada uma na sua cor.
                 let u = i.meta_usuarios as u32;
-                cards.push((crate::system_icons::STAR, tom, "Metacritic", String::new(), String::new(), -1.0));
+                cards.push((tom, "Metacritic", String::new(), String::new()));
                 colunas_de.push(("Metacritic", vec![
                     (i.metacritic.to_string(), criticas, tom),
                     (format!("{},{}", u / 10, u % 10), format!("{} notas", thousands(i.meta_avaliacoes)), tom_da_nota(u)),
                 ], if i.meta_must { "Must-play".into() } else { i.meta_frase.clone() }));
             } else {
                 let baixo = if !i.meta_frase.is_empty() { i.meta_frase.clone() } else if i.meta_criticas > 0 { criticas } else { "Nota da crítica".into() };
-                cards.push((crate::system_icons::STAR, tom, "Metacritic", i.metacritic.to_string(), baixo, i.metacritic as f32 / 100.0));
+                cards.push((tom, "Metacritic", i.metacritic.to_string(), baixo));
             }
         }
         if !i.reviews.is_empty() {
-            cards.push((crate::system_icons::PEOPLE, azul, "Jogadores na Steam", format!("{}%", i.reviews_pct), i.reviews.clone(), i.reviews_pct as f32 / 100.0));
+            cards.push((text_c, "Jogadores na Steam", format!("{}%", i.reviews_pct), i.reviews.clone()));
         }
         if !i.developers.is_empty() {
             let by = if i.publishers.is_empty() || i.publishers == i.developers { "Desenvolvimento e distribuição".to_string() } else { format!("Distribuição: {}", i.publishers) };
-            cards.push((crate::system_icons::APPS, violeta, "Estúdio", i.developers.clone(), by, -1.0));
+            cards.push((text_c, "Estúdio", i.developers.clone(), by));
         }
         if !i.release.is_empty() || !i.year.is_empty() {
             let (valor, baixo) = if i.release.is_empty() { (i.year.clone(), "Ano de lançamento".to_string()) } else { (i.release.clone(), "Data de lançamento".to_string()) };
-            cards.push((crate::system_icons::CALENDAR, ambar, "Lançamento", valor, baixo, -1.0));
+            cards.push((text_c, "Lançamento", valor, baixo));
         }
     }
     // Sem nada da loja, a prateleira não fica com um cartão só: de onde o jogo vem.
@@ -2731,7 +2623,7 @@ fn overview_cards(
             Source::Recomp => "Port recompilado",
             Source::Catalogue => "",
         };
-        cards.push((crate::system_icons::LIBRARY, azul, "Origem", source.label().to_string(), de.into(), -1.0));
+        cards.push((text_c, "Origem", source.label().to_string(), de.into()));
     }
     /* AS CONQUISTAS: as lidas do jogo, os números da biblioteca, ou a loja. Jogo da
      * biblioteca que ainda não tem número próprio (nunca aberto) usa o total da loja,
@@ -2745,19 +2637,16 @@ fn overview_cards(
         (0, da_loja.max(ui.achievements.len()), false)
     };
     let panel = total > 0;
-    let card_h = h.min(s(176.0));
-    let gap = s(16.0);
-    let radius = s(24.0);
+    let card_h = h.min(s(168.0));
+    let gap = s(40.0);
     if info.is_none() && ui.detail_appid > 0 {
         // A loja ainda não respondeu: o lugar dos cartões, sem conteúdo inventado.
         let start = cards.len();
         let card_w = (w - gap * 4.0) / 5.0;
         for n in start..start + 3 {
             let cx = x + n as f32 * (card_w + gap);
-            list.rect(cx, y, card_w, card_h, alpha(white, 0.035), radius);
-            list.rect(cx + s(22.0), y + s(22.0), s(40.0), s(40.0), alpha(white, 0.07), s(20.0));
-            list.rect(cx + s(74.0), y + s(36.0), card_w * 0.36, s(12.0), alpha(white, 0.07), s(6.0));
-            list.rect(cx + s(22.0), y + s(82.0), card_w * 0.62, s(28.0), alpha(white, 0.07), s(8.0));
+            list.rect(cx, y + s(8.0), card_w * 0.40, s(14.0), alpha(white, 0.07), s(4.0));
+            list.rect(cx, y + s(42.0), card_w * 0.70, s(28.0), alpha(white, 0.07), s(4.0));
         }
         if start == 0 {
             return;
@@ -2775,64 +2664,36 @@ fn overview_cards(
     let card_w = if panel { unit } else { ((w - gap * (n_cards - 1.0)) / n_cards).min(unit * 1.6) };
     // Os cartões chegam um depois do outro, subindo.
     let entra = |n: usize| ui.motion.info_in.ease(n as f32 * 0.045, crate::motion::INFO_IN);
-    for (n, (glyph, tom, label, value, sub, progress)) in cards.iter().enumerate() {
+    for (n, (tom, label, value, sub)) in cards.iter().enumerate() {
         let cx = x + n as f32 * (card_w + gap);
         let at = list.mark();
-        // Vidro, com a cor do assunto subindo do canto do ícone.
-        list.glass(cx, y, card_w, card_h, alpha(white, 0.055), alpha(white, 0.20), s(1.1), radius);
-        list.glow(cx + s(44.0), y + s(40.0), s(110.0), s(70.0), alpha(*tom, 0.13));
-        let pad = s(22.0);
-        let orb = s(40.0);
-        list.glass(cx + pad, y + s(20.0), orb, orb, alpha(*tom, 0.20), alpha(*tom, 0.60), s(1.0), orb * 0.5);
-        crate::settings_screen::symbol(list, icons, *glyph, cx + pad + orb * 0.25, y + s(20.0) + orb * 0.25, orb * 0.5, crate::motion::mix_color(*tom, white, 0.35));
-        let varias = colunas_de.iter().find(|c| c.0 == *label);
-        // O selo do cabeçalho ("HLTB", "Must-play") só entra inteiro: cortado, some.
-        let rotulo_x = cx + pad + orb + s(12.0);
-        let selo = varias.map(|c| c.2.as_str()).filter(|t| !t.is_empty() && rotulo_x + micro.measure(label) + s(14.0) + micro.measure(t) <= cx + card_w - pad);
-        let selo_w = selo.map(|t| micro.measure(t) + s(14.0)).unwrap_or(0.0);
-        if let Some(t) = selo {
-            list.text_centered_y(micro, cx + card_w - pad - micro.measure(t), y + s(20.0), orb, t, crate::motion::mix_color(*tom, soft, 0.5));
+        // Sem caixa: o assunto, o valor e o detalhe. Um fio separa da coluna seguinte.
+        if n > 0 {
+            list.rect(cx - gap * 0.5, y + s(4.0), s(1.0).max(1.0), card_h - s(16.0), alpha(white, 0.12), 0.0);
         }
-        list.text_centered_y(micro, rotulo_x, y + s(20.0), orb, &micro.elide(label, card_w - pad * 2.0 - orb - s(12.0) - selo_w), soft);
-        let vy = y + s(20.0) + orb + s(12.0);
-        if let Some((_, colunas, _)) = varias.filter(|c| c.1.len() != 2) {
-            /* TRÊS VALORES VIRAM LINHAS: "História ........ 28½ h". Lado a lado, num
-             * cartão de uma coluna, as durações eram cortadas ("28…"). */
-            let linha_h = ((y + card_h - s(14.0) - vy + s(6.0)) / colunas.len().max(1) as f32).min(micro.line_height + s(6.0));
+        list.text(micro, cx, y, &micro.elide(label, card_w), soft);
+        let vy = y + micro.line_height + s(8.0);
+        if let Some((_, colunas, _)) = colunas_de.iter().find(|c| c.0 == *label) {
+            /* VÁRIOS VALORES VIRAM LINHAS: "História ........ 28½ h". Lado a lado, numa
+             * coluna estreita, as durações eram cortadas ("28…"). */
+            let linha_h = micro.line_height + s(8.0);
             for (k, (valor, legenda, cor)) in colunas.iter().enumerate() {
-                let ly = vy - s(6.0) + k as f32 * linha_h;
+                let ly = vy + k as f32 * linha_h;
                 let vw = bold.measure(valor);
-                list.text_centered_y(micro, cx + pad, ly, linha_h, &micro.elide(legenda, card_w - pad * 2.0 - vw - s(12.0)), soft);
-                list.text_centered_y(bold, cx + card_w - pad - vw, ly, linha_h, valor, *cor);
-                if k > 0 {
-                    list.rect(cx + pad, ly, card_w - pad * 2.0, s(1.0), alpha(white, 0.09), 0.0);
-                }
-            }
-        } else if let Some((_, colunas, _)) = varias {
-            let cw = (card_w - pad * 2.0) / colunas.len().max(1) as f32;
-            for (k, (valor, legenda, cor)) in colunas.iter().enumerate() {
-                let x0 = cx + pad + k as f32 * cw;
-                if k > 0 {
-                    // Um fio entre as colunas.
-                    list.rect(x0 - s(9.0), vy + s(6.0), s(1.0), value_font.line_height + micro.line_height - s(8.0), alpha(white, 0.14), 0.0);
-                }
-                list.text(value_font, x0, vy, &value_font.elide(valor, cw - s(12.0)), *cor);
-                list.text(micro, x0, vy + value_font.line_height + s(2.0), &micro.elide(legenda, cw - s(12.0)), soft);
+                list.text_centered_y(micro, cx, ly, linha_h, &micro.elide(legenda, card_w - vw - s(12.0)), text_c);
+                list.text_centered_y(bold, cx + card_w - vw, ly, linha_h, valor, *cor);
             }
         } else {
-            list.text(value_font, cx + pad, vy, &value_font.elide(value, card_w - pad * 2.0), white);
-            if !sub.is_empty() {
-                list.text(micro, cx + pad, vy + value_font.line_height + s(2.0), &micro.elide(sub, card_w - pad * 2.0), soft);
+            let mut vy = vy;
+            for linha in value_font.wrap(value, card_w, 2) {
+                list.text(value_font, cx, vy, &linha, *tom);
+                vy += value_font.line_height;
             }
-        }
-        if *progress >= 0.0 {
-            // A barra no pé, da cor do assunto, com a ponta acesa.
-            let (bw, bh) = (card_w - pad * 2.0, s(5.0));
-            let by = y + card_h - s(18.0);
-            let fim = bw * progress.clamp(0.0, 1.0);
-            list.rect(cx + pad, by, bw, bh, alpha(white, 0.12), bh * 0.5);
-            list.glow(cx + pad + fim, by + bh * 0.5, s(18.0), s(9.0), alpha(*tom, 0.55));
-            list.rect(cx + pad, by, fim.max(bh), bh, *tom, bh * 0.5);
+            for linha in micro.wrap(sub, card_w, 2) {
+                if vy + micro.line_height > y + card_h { break; }
+                list.text(micro, cx, vy + s(2.0), &linha, soft);
+                vy += micro.line_height;
+            }
         }
         let p = entra(n);
         list.shift_fade(at, 0.0, (1.0 - p) * s(18.0), p);
@@ -2840,15 +2701,15 @@ fn overview_cards(
     if panel {
         let px = x + cards.len() as f32 * (unit + gap);
         let at = list.mark();
-        achievements_panel(list, theme, atlas, fonts, ui, com_progresso, done, total, px, y, x + w - px, card_h, light, scale);
+        achievements_panel(list, theme, atlas, fonts, ui, com_progresso, done, total, px, y, x + w - px, card_h, scale);
         let p = entra(cards.len());
         list.shift_fade(at, 0.0, (1.0 - p) * s(18.0), p);
     }
 }
 
-/// O cartão largo das conquistas na visão geral: placar, ícones e progresso.
-/// Instalado: as obtidas primeiro, as outras apagadas. Catálogo: os
-/// destaques da loja, acesos, porque não há o que obter ainda.
+/// As conquistas na visão geral: placar, ícones e progresso. Instalado: as obtidas
+/// primeiro, as outras apagadas. Catálogo: os destaques da loja, acesos, porque não há o
+/// que obter ainda.
 #[allow(clippy::too_many_arguments)]
 fn achievements_panel(
     list: &mut QuadList,
@@ -2863,7 +2724,6 @@ fn achievements_panel(
     y: f32,
     w: f32,
     h: f32,
-    light: Color,
     scale: f32,
 ) {
     let s = |v: f32| v * scale;
@@ -2871,90 +2731,48 @@ fn achievements_panel(
     let bold = atlas.font(fonts.chip_bold);
     let value_font = atlas.font(fonts.empty_title);
     let icons = atlas.font(fonts.system_icons);
-    let (white, soft, faint) = (crate::glass::WHITE, crate::glass::SOFT, crate::glass::FAINT);
-    let pad = s(22.0);
-    let orb = s(40.0);
-    let ouro = rgb_of(0xffc65c);
-    list.glass(x, y, w, h, alpha(white, 0.055), alpha(white, 0.20), s(1.1), s(24.0));
-    list.glow(x + s(44.0), y + s(40.0), s(130.0), s(76.0), alpha(ouro, 0.12));
-    list.glass(x + pad, y + s(20.0), orb, orb, alpha(ouro, 0.20), alpha(ouro, 0.60), s(1.0), orb * 0.5);
-    crate::settings_screen::symbol(list, icons, crate::system_icons::STAR, x + pad + orb * 0.25, y + s(20.0) + orb * 0.25, orb * 0.5, crate::motion::mix_color(ouro, white, 0.35));
-    list.text_centered_y(micro, x + pad + orb + s(12.0), y + s(20.0), orb, "Conquistas", soft);
-    // O placar numa pílula, à direita do cabeçalho.
-    let score = if installed {
-        format!("{done} de {total}  ·  {}%", (done * 100 + total / 2) / total.max(1))
-    } else {
-        // A lista de fora da Steam (console, pelo Exophase) não é "na Steam".
-        if crate::launchbox_fichas::e_do_launchbox(ui.detail_appid) { format!("{total} no total") } else { format!("{total} na Steam") }
-    };
-    if installed || !ui.achievements.is_empty() {
-        let (sw, sh) = (bold.measure(&score) + s(28.0), s(34.0));
-        list.glass(x + w - pad - sw, y + s(23.0), sw, sh, alpha(white, 0.08), alpha(white, 0.22), s(1.0), sh * 0.5);
-        list.text_centered_y(bold, x + w - pad - sw + s(14.0), y + s(23.0), sh, &score, white);
-    }
-
-    let badge_y = y + s(20.0) + orb + s(14.0);
-    let floor_y = if installed { y + h - s(18.0) } else { y + h - s(12.0) - micro.line_height };
-    let badge = (floor_y - badge_y - s(12.0)).clamp(s(24.0), s(64.0));
-    let gap = s(10.0);
-    if ui.achievements.is_empty() {
-        // Só os números: a lista ainda não chegou, ou a loja não destaca nenhuma.
-        let value = if installed { format!("{done} / {total}") } else { total.to_string() };
-        list.text(value_font, x + pad, badge_y, &value, white);
-        /* À direita do número, as vagas das conquistas, apagadas: o cartão largo não
-         * fica com um número sozinho num canto, e diz o que ainda há para obter. */
-        let vaga = (floor_y - badge_y - s(12.0)).clamp(s(24.0), s(52.0));
-        let de = x + pad + value_font.measure(&value) + s(28.0);
-        let cabem = (((x + w - pad - de + gap) / (vaga + gap)).floor().max(0.0) as usize).min(total);
-        for n in 0..cabem {
-            let bx = de + n as f32 * (vaga + gap);
-            // As últimas vão sumindo: a fila continua para além do cartão.
-            let some = 1.0 - (n as f32 / cabem.max(1) as f32).powi(2) * 0.75;
-            list.glass(bx, badge_y, vaga, vaga, alpha(white, 0.05 * some), alpha(white, 0.18 * some), s(1.0), s(12.0));
-            crate::settings_screen::symbol(list, icons, crate::system_icons::STAR, bx + vaga * 0.3, badge_y + vaga * 0.3, vaga * 0.4, alpha(white, 0.22 * some));
-        }
-    } else {
-        let fit = (((w - pad * 2.0 + gap) / (badge + gap)).floor() as usize).max(1);
-        let count = if ui.achievements.len() > fit { fit - 1 } else { ui.achievements.len() };
-        for (n, a) in ui.achievements.iter().take(count).enumerate() {
-            let bx = x + pad + n as f32 * (badge + gap);
-            let lit = a.unlocked || !installed;
-            if a.icon >= 0 && !(a.secret && !a.unlocked) {
-                list.icon(bx, badge_y, badge, badge, a.icon as u32, s(12.0));
-                if !lit {
-                    list.rect(bx, badge_y, badge, badge, alpha(theme.background, 0.66), s(12.0));
-                } else {
-                    list.bordered(bx, badge_y, badge, badge, TRANSPARENT, alpha(white, 0.30), s(1.0), s(12.0));
-                }
-            } else {
-                list.rect(bx, badge_y, badge, badge, alpha(light, if lit { 0.28 } else { 0.08 }), s(10.0));
-                crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, bx + badge * 0.3, badge_y + badge * 0.3, badge * 0.4, if lit { white } else { faint });
-            }
-        }
-        let rest = ui.achievements.len() - count;
-        if rest > 0 {
-            let bx = x + pad + count as f32 * (badge + gap);
-            let label = format!("+{rest}");
-            list.rect(bx, badge_y, badge, badge, alpha(white, 0.06), s(10.0));
-            list.text_centered_y(bold, bx + (badge - bold.measure(&label)) * 0.5, badge_y, badge, &label, soft);
-        }
-    }
+    let (white, text_c, soft, faint) = (crate::glass::WHITE, crate::glass::TEXT, crate::glass::SOFT, crate::glass::FAINT);
+    list.rect(x - s(20.0), y + s(4.0), s(1.0).max(1.0), h - s(16.0), alpha(white, 0.12), 0.0);
+    list.text(micro, x, y, "Conquistas", soft);
+    let mut yy = y + micro.line_height + s(8.0);
+    let placar = if installed { format!("{done} de {total}") } else { format!("{total}") };
+    let nw = list.text(value_font, x, yy, &placar, text_c);
+    // A lista de fora da Steam (console, pelo Exophase) não é "na Steam".
+    let fora = crate::launchbox_fichas::e_do_launchbox(ui.detail_appid);
+    let resto = if installed { "obtidas" } else if fora { "troféus e conquistas, pelo Exophase" } else { "na Steam" };
+    list.text(micro, x + nw + s(10.0), yy + value_font.ascent - micro.ascent, resto, soft);
+    yy += value_font.line_height + s(8.0);
     if installed {
-        let progress = done as f32 / total.max(1) as f32;
-        let fim = (w - pad * 2.0) * progress.clamp(0.0, 1.0);
-        list.rect(x + pad, floor_y, w - pad * 2.0, s(5.0), alpha(white, 0.12), s(2.5));
-        if progress > 0.0 {
-            list.glow(x + pad + fim, floor_y + s(2.5), s(18.0), s(9.0), alpha(light, 0.55));
-            list.rect(x + pad, floor_y, fim.max(s(5.0)), s(5.0), light, s(2.5));
-        }
+        crate::glass::filamento(list, x, yy, w, s(6.0), done as f32 / total.max(1) as f32);
+        yy += s(6.0) + s(16.0);
     } else {
-        let fora = crate::launchbox_fichas::e_do_launchbox(ui.detail_appid);
-        let line = match (ui.achievements.is_empty(), fora) {
-            (true, false) => "Para desbloquear · listadas na loja Steam",
-            (false, false) => "Destaques da loja Steam",
-            (_, true) => "Troféus e conquistas · Exophase",
-        };
-        list.text(micro, x + pad, floor_y, line, faint);
+        yy += s(4.0);
+    }
+    let badge = (y + h - yy).clamp(s(24.0), s(60.0));
+    let gap = s(10.0);
+    if ui.achievements.is_empty() || y + h - yy < s(24.0) {
+        return;
+    }
+    let fit = (((w + gap) / (badge + gap)).floor() as usize).max(1);
+    let count = if ui.achievements.len() > fit { fit - 1 } else { ui.achievements.len() };
+    for (n, a) in ui.achievements.iter().take(count).enumerate() {
+        let bx = x + n as f32 * (badge + gap);
+        let lit = a.unlocked || !installed;
+        if a.icon >= 0 && !(a.secret && !a.unlocked) {
+            list.icon(bx, yy, badge, badge, a.icon as u32, s(8.0));
+            if !lit {
+                list.rect(bx, yy, badge, badge, alpha(theme.background, 0.66), s(8.0));
+            }
+        } else {
+            list.rect(bx, yy, badge, badge, crate::glass::CHAPA_ALTA, s(8.0));
+            crate::settings_screen::symbol(list, icons, crate::system_icons::STAR, bx + badge * 0.3, yy + badge * 0.3, badge * 0.4, if lit { text_c } else { faint });
+        }
+    }
+    let rest = ui.achievements.len() - count;
+    if rest > 0 {
+        let bx = x + count as f32 * (badge + gap);
+        let label = format!("+{rest}");
+        list.text_centered_y(bold, bx + (badge - bold.measure(&label)) * 0.5, yy, badge, &label, soft);
     }
 }
 
@@ -2984,12 +2802,12 @@ pub fn sheet_via_debrid(ui: &UiState) -> bool {
 /// Como uma opção baixa sem o Real-Debrid: (nome, explicação, ícone, cor).
 fn plain_route(uri: &str) -> (&'static str, &'static str, char, Color) {
     match crate::queue::route_of(uri) {
-        crate::queue::Route::Torrent => ("Torrent", "Motor embutido · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x4fc36b)),
+        crate::queue::Route::Torrent => ("Torrent", "Motor embutido · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x6fca8a)),
         crate::queue::Route::Direct | crate::queue::Route::Native => {
-            ("Download direto", "Do servidor da fonte · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x4fc36b))
+            ("Download direto", "Do servidor da fonte · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x6fca8a))
         }
-        crate::queue::Route::DebridOnly => ("Navegador", "Este servidor exige conta premium", crate::system_icons::LINK, rgb_of(0xe0b341)),
-        crate::queue::Route::Unsupported => ("Navegador", "Abre a página da fonte", crate::system_icons::LINK, rgb_of(0xe0675c)),
+        crate::queue::Route::DebridOnly => ("Navegador", "Este servidor exige conta premium", crate::system_icons::LINK, rgb_of(0xf2c84b)),
+        crate::queue::Route::Unsupported => ("Navegador", "Abre a página da fonte", crate::system_icons::LINK, rgb_of(0xff6f5c)),
     }
 }
 
@@ -3010,7 +2828,6 @@ fn download_sheet(
     ui: &UiState,
     width: f32,
     height: f32,
-    light: Color,
     scale: f32,
     open: f32,
 ) {
@@ -3022,7 +2839,7 @@ fn download_sheet(
     let body = atlas.font(fonts.sub);
     let title_font = atlas.font(fonts.brand);
     let icons = atlas.font(fonts.system_icons);
-    let rd_tone = crate::glass::tint(1);
+    let rd_tone = crate::glass::BRASA;
 
     // A ficha escurece por trás.
     list.rect(0.0, 0.0, width, height, alpha(ink, 0.74 * open), 0.0);
@@ -3041,8 +2858,8 @@ fn download_sheet(
     let ph = head_h + label_h + list_h + s(28.0) + label_h + seg_h + foot_h;
     let px = ((width - pw) * 0.5).round();
     let py = ((height - ph) * 0.5).round();
-    let radius = s(24.0);
-    let body_c: Color = [0.055, 0.063, 0.086, 0.985];
+    let radius = s(10.0);
+    let body_c = crate::glass::CHAPA;
     let lx = px + side;
     let lw = pw - side * 2.0;
 
@@ -3060,12 +2877,8 @@ fn download_sheet(
         list.hero(px, py, pw, head_h, 1.0, 0.72, radius, ui.hero_slice);
         list.ramp(px, py, pw * 0.78, head_h, alpha(body_c, 0.94), alpha(body_c, 0.0), radius);
         list.shade(px, py + head_h * 0.30, pw, head_h * 0.70 + 1.0, body_c, radius);
-    } else {
-        list.ramp(px, py, pw, head_h, alpha(light, 0.20), alpha(light, 0.0), radius);
     }
-    list.bordered(px, py, pw, ph, TRANSPARENT, alpha(white, 0.14), s(1.0), radius);
 
-    let eyebrow_w = list.tracked_text(micro, lx, py + s(36.0), "BAIXAR", light, s(4.0));
     let sources: std::collections::BTreeSet<&str> = ui.detail_options.iter().map(|o| o.source.as_str()).collect();
     let summary = format!(
         "{n} {} em {} {}",
@@ -3073,15 +2886,15 @@ fn download_sheet(
         sources.len(),
         if sources.len() == 1 { "fonte" } else { "fontes" }
     );
-    list.text(micro, lx + eyebrow_w + s(14.0), py + s(36.0), &format!("·   {summary}"), soft);
+    list.text(atlas.font(fonts.sub), lx, py + s(40.0) + title_font.line_height, &summary, soft);
     let at = list.mark();
     let close_w = list.prompt(micro, ui, 0.0, py + s(36.0), "[B] Fechar", soft);
     list.shift_fade(at, lx + lw - close_w, 0.0, 1.0);
-    list.text(title_font, lx, py + s(66.0), &title_font.elide(library.title(game), lw), white);
+    list.text(title_font, lx, py + s(36.0), &title_font.elide(library.title(game), lw - s(160.0)), text_c);
 
     /* ---------------- versões ---------------- */
     let mut yy = py + head_h;
-    list.tracked_text(micro, lx, yy, "VERSÃO", faint, s(3.0));
+    list.text(micro, lx, yy, "Versão", soft);
     yy += label_h;
     let list_top = yy;
     let via_debrid = sheet_via_debrid(ui);
@@ -3096,26 +2909,18 @@ fn download_sheet(
             let last = ((scroll + rows as f32).ceil() as usize + 1).min(n);
             for i in first..last {
                 let ry = list_top + (i as f32 - scroll) * pitch;
-                l.rect(lx, ry, lw, row_h, alpha(white, 0.035), s(14.0));
+                l.rect(lx, ry, lw, row_h, crate::glass::CHAPA_ALTA, s(10.0));
             }
             // A placa de foco desliza de uma linha para a outra.
             let hy = list_top + (focus - scroll) * pitch;
-            l.rect(lx, hy, lw, row_h, alpha(white, 0.10), s(14.0));
-            l.bordered(lx, hy, lw, row_h, TRANSPARENT, alpha(white, 0.92), s(2.0), s(14.0));
+            crate::glass::lens(l, lx, hy, lw, row_h, s(10.0), 1.0);
             for i in first..last {
                 let option = &ui.detail_options[i];
                 let ry = list_top + (i as f32 - scroll) * pitch;
                 let focused = i == ui.detail_option;
                 l.alvo_clique(lx, ry, lw, row_h, focused, |ui, i| ui.detail_option = i, i);
-                // Um monograma por fonte, com cor própria tirada do nome.
-                let hue = option.source.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize;
-                let tone = crate::glass::tint(hue);
-                let tile = s(42.0);
-                let tx = lx + s(14.0);
-                let ty = ry + (row_h - tile) * 0.5;
-                l.rect(tx, ty, tile, tile, alpha(tone, 0.20), s(11.0));
-                let letter: String = option.source.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-                l.text_centered_y(bold, tx + (tile - bold.measure(&letter)) * 0.5, ty, tile, &letter, tone);
+                let e = (1.0 - (i as f32 - focus).abs()).clamp(0.0, 1.0);
+                let na_chapa = |cor: Color| crate::glass::letra(cor, e);
 
                 // À direita, por onde esta versão vai baixar com o caminho escolhido.
                 let (route, route_tone) = if via_debrid && crate::queue::debrid_serve(&option.uri) {
@@ -3124,28 +2929,26 @@ fn download_sheet(
                     let (name, _, _, tone) = plain_route(&option.uri);
                     (name, tone)
                 };
-                let pill_h = s(30.0);
-                let pill_w = micro.measure(route) + s(36.0);
-                let pill_x = lx + lw - s(16.0) - pill_w;
-                let pill_y = ry + (row_h - pill_h) * 0.5;
-                l.rect(pill_x, pill_y, pill_w, pill_h, alpha(route_tone, 0.14), pill_h * 0.5);
-                l.rect(pill_x + s(13.0), pill_y + (pill_h - s(8.0)) * 0.5, s(8.0), s(8.0), route_tone, s(4.0));
-                l.text_centered_y(micro, pill_x + s(27.0), pill_y, pill_h, route, text_c);
+                let rota_w = s(190.0);
+                let pill_x = lx + lw - rota_w;
+                let q = s(10.0);
+                l.rect(pill_x, ry + (row_h - q) * 0.5, q, q, na_chapa(route_tone), s(2.0));
+                l.text_centered_y(micro, pill_x + s(22.0), ry, row_h, &micro.elide(route, rota_w - s(34.0)), na_chapa(text_c));
 
                 // Tamanho e data, alinhados à direita antes da rota.
                 let block = bold.line_height + s(2.0) + micro.line_height;
                 let by = ry + (row_h - block) * 0.5;
                 let meta_r = pill_x - s(24.0);
                 let size = if option.size.is_empty() { "—" } else { option.size.as_str() };
-                l.text(bold, meta_r - bold.measure(size), by, size, white);
+                l.text(bold, meta_r - bold.measure(size), by, size, na_chapa(text_c));
                 if !option.date.is_empty() {
-                    l.text(micro, meta_r - micro.measure(&option.date), by + bold.line_height + s(2.0), &option.date, faint);
+                    l.text(micro, meta_r - micro.measure(&option.date), by + bold.line_height + s(2.0), &option.date, na_chapa(soft));
                 }
                 // A fonte e o nome da versão.
-                let name_x = tx + tile + s(16.0);
+                let name_x = lx + s(22.0);
                 let name_w = (meta_r - s(140.0) - name_x).max(s(80.0));
-                l.text(bold, name_x, by, &bold.elide(&option.source, name_w), if focused { white } else { text_c });
-                l.text(micro, name_x, by + bold.line_height + s(2.0), &micro.elide(&option.title, name_w), soft);
+                l.text(bold, name_x, by, &bold.elide(&option.source, name_w), na_chapa(text_c));
+                l.text(micro, name_x, by + bold.line_height + s(2.0), &micro.elide(&option.title, name_w), na_chapa(soft));
             }
         });
         if n > rows {
@@ -3153,13 +2956,13 @@ fn download_sheet(
             let thumb = (track * rows as f32 / n as f32).max(s(24.0));
             let offset = (track - thumb) * scroll / (n - rows) as f32;
             list.rect(lx + lw + s(14.0), list_top, s(3.0), track, alpha(white, 0.10), s(1.5));
-            list.rect(lx + lw + s(14.0), list_top + offset, s(3.0), thumb, light, s(1.5));
+            list.rect(lx + lw + s(14.0), list_top + offset, s(3.0), thumb, alpha(white, 0.45), s(1.5));
         }
     }
 
     /* ---------------- por onde baixar ---------------- */
     yy = list_top + list_h + s(28.0);
-    list.tracked_text(micro, lx, yy, "BAIXAR POR", faint, s(3.0));
+    list.text(micro, lx, yy, "Baixar por", soft);
     let at = list.mark();
     let swap_w = list.prompt(micro, ui, 0.0, yy, "[LB] [RB] Trocar", faint);
     list.shift_fade(at, lx + lw - swap_w, 0.0, 1.0);
@@ -3167,11 +2970,11 @@ fn download_sheet(
     let seg_y = yy;
     let inner = s(5.0);
     let seg_w = (lw - inner * 2.0) * 0.5;
-    list.rect(lx, seg_y, lw, seg_h, alpha(white, 0.045), s(18.0));
+    list.rect(lx, seg_y, lw, seg_h, crate::glass::INK, s(10.0));
     let via = ui.motion.sheet_via.get(if via_debrid { 1.0 } else { 0.0 });
     let knob_x = lx + inner + (1.0 - via) * seg_w;
-    list.rect(knob_x, seg_y + inner, seg_w, seg_h - inner * 2.0, alpha(white, 0.11), s(14.0));
-    list.bordered(knob_x, seg_y + inner, seg_w, seg_h - inner * 2.0, TRANSPARENT, alpha(white, 0.90), s(1.5), s(14.0));
+    // LB e RB trocam: o caminho escolhido fica morno, e o foco segue na lista de cima.
+    crate::glass::lens(list, knob_x, seg_y + inner, seg_w, seg_h - inner * 2.0, s(8.0), 0.5);
     let rd_ok = sheet_debrid_available(ui);
     let rd_sub = if !ui.debrid_ok {
         "Conecte a conta em Configurações"
@@ -3184,7 +2987,7 @@ fn download_sheet(
         .detail_options
         .get(ui.detail_option)
         .map(|o| plain_route(&o.uri))
-        .unwrap_or(("Torrent", "Motor embutido · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x4fc36b)));
+        .unwrap_or(("Torrent", "Motor embutido · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x6fca8a)));
     let segments = [
         (crate::system_icons::CLOUD, "Real-Debrid", rd_sub, rd_ok, rd_tone, via),
         (plain_glyph, plain_name, plain_sub, true, plain_tone, 1.0 - via),
@@ -3195,9 +2998,9 @@ fn download_sheet(
         let ix = sx + s(20.0);
         let iy = seg_y + (seg_h - icon) * 0.5;
         let lit = if *enabled { *lit } else { 0.0 };
-        list.rect(ix, iy, icon, icon, alpha(*tone, if *enabled { 0.12 + 0.22 * lit } else { 0.05 }), icon * 0.5);
-        let glyph_c = if *enabled { crate::motion::mix_color(soft, *tone, lit) } else { faint };
-        crate::settings_screen::symbol(list, icons, *glyph, ix + icon * 0.26, iy + icon * 0.26, icon * 0.48, glyph_c);
+        let _ = tone;
+        let glyph_c = if *enabled { crate::motion::mix_color(soft, text_c, lit) } else { faint };
+        crate::settings_screen::symbol(list, icons, *glyph, ix + icon * 0.12, iy + icon * 0.12, icon * 0.76, glyph_c);
         let tx = ix + icon + s(16.0);
         let block = bold.line_height + s(2.0) + micro.line_height;
         let ty = seg_y + (seg_h - block) * 0.5;
@@ -3216,7 +3019,7 @@ fn download_sheet(
         None => "Baixar".to_string(),
     };
     let at = list.mark();
-    let button_w = store_button(list, atlas, fonts, 0.0, button_y, button_h, crate::system_icons::DOWNLOAD, &label, true, true, if via_debrid { rd_tone } else { light }, scale, pop);
+    let button_w = store_button(list, atlas, fonts, 0.0, button_y, button_h, crate::system_icons::DOWNLOAD, &label, true, true, pop);
     list.shift_fade(at, lx + lw - button_w, 0.0, 1.0);
     let place = if ui.download_pasta.is_empty() {
         "Salvar na pasta de downloads".to_string()
@@ -3226,7 +3029,7 @@ fn download_sheet(
         format!("Salvar em {}   ·   {}", ui.download_pasta, ui.download_livre)
     };
     list.text(micro, lx, button_y + s(4.0), &micro.elide(&place, lw - button_w - s(32.0)), soft);
-    list.prompt(micro, ui, lx, button_y + button_h - micro.line_height - s(2.0), "[A] Baixar      [B] Voltar", faint);
+    list.prompt(micro, ui, lx, button_y + button_h - micro.line_height - s(2.0), "[A] Baixar      [B] Voltar", soft);
 
     list.scale_from(mark, cx, cy, k);
     list.shift_fade(mark, 0.0, dy, open);
@@ -3251,20 +3054,19 @@ pub(crate) fn detail_achievements(
 ) {
     /* A PÁGINA DE CONQUISTAS, como a de um console:
      *
-     * À esquerda, o progresso num relance: um anel (como os do Apple Fitness) que se
-     * enche ao entrar na aba, a porcentagem grande no meio e, embaixo, quantas foram,
-     * quantas faltam e o gamerscore. À direita, os cartões grandes, três por fileira (a
+     * À esquerda, o progresso num relance: a porcentagem grande, o filamento que esquenta
+     * ao entrar na aba e, embaixo, quantas foram, quantas faltam e o gamerscore. À direita, os cartões grandes, três por fileira (a
      * mesma conta da navegação, que rola de fileira em fileira): ícone, nome, a descrição
      * em até duas linhas e o selo de obtida com a data. Secreta e não obtida não revela
-     * nada. Os cartões entram em cascata junto com o anel. */
+     * nada. Os cartões entram em cascata junto com o filamento. */
     let _ = theme;
     let s = |v: f32| v * scale;
     let (white, ink, soft, faint) = (crate::glass::WHITE, crate::glass::INK, crate::glass::SOFT, crate::glass::FAINT);
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
     let name_font = atlas.font(fonts.chip_bold);
-    let big = atlas.font(fonts.detail_title);
     let icons = atlas.font(fonts.system_icons);
+    let text_c = crate::glass::TEXT;
     let m = &ui.motion;
     let arrive = m.conquistas_in.spring(0.0, crate::motion::CONQUISTAS_IN);
 
@@ -3286,36 +3088,23 @@ pub(crate) fn detail_achievements(
     let rows = ((h + gap) / (s(112.0) + gap)).floor().max(1.0) as usize;
     let row_h = ((h + gap) / rows as f32 - gap).min(s(150.0));
     let grid_h = rows as f32 * (row_h + gap) - gap;
-    let card_h = if ui.achievements.is_empty() { h.min(s(560.0)) } else { grid_h };
+    let card_h = grid_h;
     let at_card = list.mark();
-    list.glass(x, y, card_w, card_h, alpha(ink, 0.58), alpha(white, 0.16), s(1.2), s(28.0));
-    let (cx, cy, r) = (x + card_w * 0.5, y + s(150.0), s(96.0));
-    // O anel: setenta e dois pontos; os acesos são o progresso, que se enche ao entrar.
     let shown = pct * arrive;
-    let dots = 72;
-    let lit_dots = (shown * dots as f32).round() as usize;
-    list.glow(cx, cy, r * 1.45, r * 1.45, alpha(light, 0.10 + 0.22 * shown));
-    for k in 0..dots {
-        let a = -std::f32::consts::FRAC_PI_2 + k as f32 / dots as f32 * std::f32::consts::TAU;
-        let on = k < lit_dots;
-        let d = if on { s(10.0) } else { s(7.0) };
-        let color = if on { crate::motion::mix_color(light, white, 0.12 * (k as f32 / dots as f32)) } else { alpha(white, 0.13) };
-        list.rect(cx + a.cos() * r - d * 0.5, cy + a.sin() * r - d * 0.5, d, d, color, d * 0.5);
+    let mut ty = y;
+    if total > 0 && !reading {
+        let enorme = atlas.font(fonts.hero_title);
+        list.text(enorme, x - s(2.0), y - s(8.0), &format!("{}%", (shown * 100.0).round() as u32), text_c);
+        ty += enorme.line_height - s(8.0);
+        list.text(name_font, x, ty, if done == total { "completo" } else { "concluído" }, soft);
+        ty += name_font.line_height + s(16.0);
+        crate::glass::filamento(list, x, ty, card_w, s(10.0), shown);
+        ty += s(10.0) + s(26.0);
     }
-    // A ponta acesa do anel brilha: é onde o progresso parou.
-    if lit_dots > 0 {
-        let a = -std::f32::consts::FRAC_PI_2 + (lit_dots - 1) as f32 / dots as f32 * std::f32::consts::TAU;
-        list.glow(cx + a.cos() * r, cy + a.sin() * r, s(22.0), s(22.0), alpha(light, 0.8));
-    }
-    let pct_text = if total == 0 || reading { "—".to_string() } else { format!("{}%", (shown * 100.0).round() as u32) };
-    list.text(big, cx - big.measure(&pct_text) * 0.5, cy - big.line_height * 0.62, &pct_text, white);
-    let sub = if reading { "lendo" } else if total == 0 { "sem conquistas" } else if done == total { "completo" } else { "concluído" };
-    list.text(micro, cx - micro.measure(sub) * 0.5, cy + big.line_height * 0.30, sub, soft);
-    // Os números embaixo do anel.
-    let mut ty = cy + r + s(44.0);
+    // Os números embaixo do filamento.
     let line = |list: &mut QuadList, ty: &mut f32, label: &str, value: &str, color: Color| {
-        list.text(micro, x + s(30.0), *ty, label, faint);
-        list.text(name_font, x + card_w - s(30.0) - name_font.measure(value), *ty - (name_font.line_height - micro.line_height) * 0.5, value, color);
+        list.text(micro, x, *ty, label, soft);
+        list.text(name_font, x + card_w - name_font.measure(value), *ty - (name_font.line_height - micro.line_height) * 0.5, value, color);
         *ty += s(44.0);
     };
     if reading {
@@ -3324,31 +3113,31 @@ pub(crate) fn detail_achievements(
         line(list, &mut ty, "Obtidas", &format!("{done} de {total}"), white);
         line(list, &mut ty, "Faltam", &(total - done).to_string(), white);
         if gs_total > 0 {
-            line(list, &mut ty, "Gamerscore", &format!("{gs_done} / {gs_total} G"), light);
+            line(list, &mut ty, "Gamerscore", &format!("{gs_done} de {gs_total} G"), white);
         }
     }
     let note = if !installed && total > 0 {
         "Instale e jogue para acompanhar o seu progresso aqui."
-    } else if total == 0 {
-        "Este jogo não tem conquistas conhecidas."
-    } else if done == total {
+    } else if done == total && total > 0 {
         "Todas obtidas. Parabéns!"
     } else {
         ""
     };
     if !note.is_empty() {
-        let mut ny = y + card_h - s(30.0) - micro.line_height * 2.0;
-        for l in micro.wrap(note, card_w - s(60.0), 2) {
-            list.text(micro, x + s(30.0), ny, &l, soft);
+        let mut ny = (y + card_h - micro.line_height * 2.0).max(ty);
+        for l in micro.wrap(note, card_w, 2) {
+            list.text(micro, x, ny, &l, soft);
             ny += micro.line_height;
         }
     }
     list.shift_fade(at_card, -(1.0 - arrive) * s(30.0), 0.0, arrive.max(0.15));
 
     /* ---------------- os cartões ---------------- */
-    let gx = x + card_w + s(26.0);
-    let gw = w - card_w - s(26.0);
+    let gx = x + card_w + s(56.0);
+    let gw = w - card_w - s(56.0);
     if ui.achievements.is_empty() {
+        // Sem a lista não há progresso para mostrar: uma mensagem só, no lugar dele.
+        list.truncate(at_card);
         let at = list.mark();
         let msg = if store_total > 0 {
             if crate::launchbox_fichas::e_do_launchbox(ui.detail_appid) { format!("{store_total} conquistas") } else { format!("{store_total} conquistas na Steam") }
@@ -3362,9 +3151,8 @@ pub(crate) fn detail_achievements(
         } else {
             "A lista completa aparece quando o jogo estiver instalado pela Steam."
         };
-        list.glass(gx, y, gw, s(150.0), alpha(white, 0.04), alpha(white, 0.12), s(1.1), s(24.0));
-        list.text(name_font, gx + s(32.0), y + s(40.0), &msg, white);
-        list.text(micro, gx + s(32.0), y + s(40.0) + name_font.line_height + s(6.0),
+        list.text(name_font, x, y + s(10.0), &msg, text_c);
+        list.text(micro, x, y + s(10.0) + name_font.line_height + s(6.0),
             hint, soft);
         list.shift_fade(at, 0.0, (1.0 - arrive) * s(24.0), arrive);
         return;
@@ -3381,12 +3169,7 @@ pub(crate) fn detail_achievements(
         let at = list.mark();
         let got = a.unlocked && installed;
         let hidden = a.secret && !a.unlocked;
-        if got {
-            list.glow(ax + col_w * 0.5, ay + row_h * 0.5, col_w * 0.55, row_h * 0.8, alpha(light, 0.10));
-            list.glass(ax, ay, col_w, row_h, alpha(light, 0.13), alpha(light, 0.50), s(1.2), s(20.0));
-        } else {
-            list.glass(ax, ay, col_w, row_h, alpha(white, 0.045), alpha(white, 0.13), s(1.1), s(20.0));
-        }
+        list.rect(ax, ay, col_w, row_h, if got { crate::glass::CHAPA_ALTA } else { alpha(crate::glass::CHAPA, 0.92) }, s(10.0));
         // O ícone, grande. Bloqueada: apagada.
         let badge = s(76.0);
         let (bx, by) = (ax + s(16.0), ay + (row_h - badge) * 0.5);
@@ -3396,7 +3179,7 @@ pub(crate) fn detail_achievements(
                 list.rect(bx, by, badge, badge, alpha(ink, 0.62), s(16.0));
             }
         } else {
-            list.glass(bx, by, badge, badge, alpha(white, 0.06), alpha(white, 0.18), s(1.0), s(16.0));
+            list.rect(bx, by, badge, badge, alpha(white, 0.06), s(16.0));
             let gsz = s(30.0);
             crate::settings_screen::symbol(list, icons, if hidden { crate::system_icons::CLOSE } else { crate::system_icons::CHECK },
                 bx + (badge - gsz) * 0.5, by + (badge - gsz) * 0.5, gsz, alpha(white, 0.35));
@@ -3405,16 +3188,13 @@ pub(crate) fn detail_achievements(
         let right = s(16.0);
         let mut tw = col_w - (badge + s(32.0)) - right;
         if got {
-            let d = s(30.0);
-            let (sx, sy) = (ax + col_w - right - d, ay + s(14.0));
-            list.glass(sx, sy, d, d, alpha(light, 0.95), alpha(white, 0.9), s(1.0), d * 0.5);
-            crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, sx + d * 0.22, sy + d * 0.22, d * 0.56, ink);
+            let d = s(24.0);
+            crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, ax + col_w - right - d, ay + s(16.0), d, light);
             tw -= d + s(8.0);
         } else if a.gamerscore > 0 {
             let g = format!("{} G", a.gamerscore);
-            let gwid = micro_bold.measure(&g) + s(18.0);
-            list.glass(ax + col_w - right - gwid, ay + s(16.0), gwid, s(28.0), alpha(white, 0.08), alpha(white, 0.2), s(1.0), s(14.0));
-            list.text(micro_bold, ax + col_w - right - gwid + s(9.0), ay + s(16.0) + (s(28.0) - micro_bold.line_height) * 0.5, &g, soft);
+            let gwid = micro_bold.measure(&g);
+            list.text(micro_bold, ax + col_w - right - gwid, ay + s(16.0), &g, soft);
             tw -= gwid + s(8.0);
         }
         let tx = bx + badge + s(16.0);
@@ -3432,16 +3212,16 @@ pub(crate) fn detail_achievements(
         let block = name_font.line_height + s(2.0) + micro.line_height * desc_lines.len() as f32
             + if dated { s(8.0) + micro_bold.line_height } else { 0.0 };
         let mut ty = ay + ((row_h - block) * 0.5).max(s(16.0));
-        list.text(name_font, tx, ty, &name_font.elide(&name, tw), if got || !installed { white } else { soft });
+        list.text(name_font, tx, ty, &name_font.elide(&name, tw), if got || !installed { text_c } else { soft });
         ty += name_font.line_height + s(2.0);
         for l in &desc_lines {
-            list.text(micro, tx, ty, l, faint);
+            list.text(micro, tx, ty, l, if got { soft } else { faint });
             ty += micro.line_height;
         }
         if dated {
-            list.text(micro_bold, tx, ty + s(8.0), &format!("Obtida em {}", a.unlocked_on), light);
+            list.text(micro_bold, tx, ty + s(8.0), &format!("Obtida em {}", a.unlocked_on), text_c);
         }
-        // Em cascata, junto com o anel.
+        // Em cascata, junto com o filamento.
         let p = m.conquistas_in.spring(local as f32 * 0.025, crate::motion::CONQUISTAS_IN - 0.35);
         if p < 1.0 {
             list.shift_fade(at, 0.0, (1.0 - p) * s(26.0), p);
@@ -3454,7 +3234,7 @@ pub(crate) fn detail_achievements(
         list.rect(track_x, y, s(4.0), track_h, alpha(white, 0.10), s(2.0));
         let thumb_h = (track_h * rows as f32 / total_rows as f32).max(s(30.0));
         let thumb_y = y + (track_h - thumb_h) * first_row as f32 / (total_rows - rows) as f32;
-        list.rect(track_x, thumb_y, s(4.0), thumb_h, light, s(2.0));
+        list.rect(track_x, thumb_y, s(4.0), thumb_h, alpha(white, 0.45), s(2.0));
     }
 }
 
@@ -3589,9 +3369,8 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
     let title=atlas.font(fonts.detail_title);let body=atlas.font(fonts.chip);let small=atlas.font(fonts.micro);
     let snapshot=&ui.bridge.snapshot;
     crate::launcher_overlay::close_hint(list,atlas,fonts,ui,width,s(70.0),(width/1920.0).min(height/1080.0));
-    list.tracked_text(small,left,s(95.0),"ASSISTENTE DE APLICATIVOS",theme.accent,1.4);
     let heading=if ui.bridge.crash {"O jogo encontrou um problema"} else {&snapshot.target.title};
-    let mut y=s(150.0);
+    let mut y=s(120.0);
     // A long launcher title wraps within its own column, never behind the actions.
     for line in title.wrap(heading,pane-s(30.0),3).iter().take(3) {
         list.text(title,left,y,line,theme.bright_foreground);y+=title.line_height;
@@ -3603,7 +3382,7 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
     for line in body.wrap(hint,pane-s(40.0),4).iter().take(4){list.text(body,left,y,line,theme.muted_text);y+=body.line_height;}
     y+=s(28.0);
     let status=if !ui.bridge.message.is_empty(){&ui.bridge.message}else{&snapshot.error};
-    for line in small.wrap(status,pane-s(40.0),5).iter().take(5){list.text(small,left,y,line,theme.accent);y+=small.line_height;}
+    for line in small.wrap(status,pane-s(40.0),5).iter().take(5){list.text(small,left,y,line,theme.yellow);y+=small.line_height;}
     let x=left+pane+gap;let w=width-left-x;
     let row_h=s(72.0);let top=s(120.0);let bottom=height-s(175.0);
     let count=((bottom-top)/(row_h+s(10.0))).floor().max(1.) as usize;
@@ -3617,9 +3396,8 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
             else {let row=&snapshot.rows[index-special];match row.action {
                 crate::bridge_model::Action::Toggle=>format!("{}   {}",if row.checked{"Ativado ·"}else{"Desativado ·"},row.name),
                 crate::bridge_model::Action::Edit=>format!("{}   ·   Digitar",row.name),_=>row.name.clone()}};
-        list.bordered(x,y,w,row_h,if selected{theme.foreground}else{alpha(theme.lighter_background,0.85)},
-            if selected{theme.accent}else{alpha(theme.foreground,0.13)},if selected{2.0}else{1.0},s(12.0));
-        let color=if selected{theme.dark_background}else{theme.foreground};
+        list.rect(x,y,w,row_h,if selected{crate::glass::BRASA}else{crate::glass::CHAPA},s(10.0));
+        let color=if selected{crate::glass::TINTA}else{theme.foreground};
         list.text_centered_y(body,x+s(22.0),y,row_h,&body.elide(&label,w-s(95.0)),color);
         if selected {list.controller_icon(ui,Button::Accept,x+w-s(52.0),y+(row_h-s(32.0))*0.5,s(32.0),color);}
     }
@@ -3664,48 +3442,17 @@ pub const SOURCES: [(&str, Option<Source>); 6] = [
     ("Recomp", Some(Source::Recomp)),
 ];
 
-/// A luz de cada aba: Biblioteca lavanda, Steam azul, Xbox verde, Catálogo
-/// ciano, Clássicos laranja — a mesma paleta das configurações.
-pub fn source_tint(index: usize) -> Color {
-    crate::glass::tint(match index {
-        0 => 4,
-        1 => 0,
-        2 => 6,
-        3 => 2,
-        4 => 8,
-        _ => 3,
-    })
-}
-
-/// Duas cores estáveis derivadas do título, para a capa provisória.
+/// AS CORES DO REVENIDO: o aço aquecido passa por palha, bronze, púrpura e azul antes de
+/// voltar ao cinza, e é dessa escala, bem escura, que sai a capa de quem não tem arte.
 ///
-/// Estável importa: a mesma capa tem que ter a mesma cor entre execuções, ou a
-/// grade "pisca" de cor a cada abertura. Uma soma de bytes resolve, e o custo é
-/// nenhum comparado a guardar isso em disco.
+/// Estável importa: a mesma capa tem que ter a mesma cor entre execuções, ou a grade
+/// "pisca" de cor a cada abertura. Uma soma de bytes do título resolve. A segunda cor é a
+/// mesma, mais funda.
 pub(crate) fn cover_colors(title: &str) -> (Color, Color) {
-    let mut hash: u32 = 2166136261;
-    for byte in title.bytes() {
-        hash ^= byte as u32;
-        hash = hash.wrapping_mul(16777619);
-    }
-    let hue = (hash % 360) as f32;
-    (hsl(hue, 0.34, 0.30), hsl((hue + 42.0) % 360.0, 0.30, 0.18))
-}
-
-fn hsl(h: f32, s: f32, l: f32) -> Color {
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let hp = h / 60.0;
-    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
-    let (r, g, b) = match hp as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let m = l - c * 0.5;
-    [r + m, g + m, b + m, 1.0]
+    const REVENIDO: [u32; 6] = [0x4a3b1f, 0x4d3020, 0x46272b, 0x36293d, 0x25323f, 0x2f3133];
+    let soma = title.bytes().fold(5381u32, |a, b| a.wrapping_mul(33) ^ b as u32);
+    let cor = crate::theme::rgb(REVENIDO[(soma >> 3) as usize % REVENIDO.len()]);
+    (cor, crate::motion::mix_color(cor, crate::glass::INK, 0.5))
 }
 
 /// As teclas, em grade.
@@ -3843,8 +3590,6 @@ pub fn keyboard(
     if board.fisico && board.target == Typing::Chat {
         return;
     }
-    let palette = Theme { accent: crate::theme::rgb(0xe9f0fa), background: crate::theme::rgb(0x090f1a), dark_background: crate::theme::rgb(0x111c2d), lighter_background: crate::theme::rgb(0x233349), ..Theme::omakade_dark() };
-    let theme = if matches!(ui.screen, Screen::Settings | Screen::SystemPanel) { &palette } else { theme };
     let s = |value: f32| value * (width / 1600.0);
 
     /* O FUNDO ESCURECE A TELA INTEIRA. Sem isso a grade continua legível atrás
@@ -3868,12 +3613,10 @@ pub fn keyboard(
     // pessoa está conferindo, não o teclado.
     let field_h = s(72.0);
     let field_y = top - field_h - s(40.0);
-    // Superfície opaca: a categoria atrás não compete com o campo em edição.
-    // Uma lâmina quase opaca: o vidro aparece no aro e no reflexo, não na leitura.
-    // Com o teclado de verdade, a lâmina é só a do campo: as teclas não são desenhadas.
-    list.glass(left - s(28.0), field_y - s(76.0), board_w + s(56.0),
-        if board.fisico { field_h + s(76.0 + 74.0) } else { board_h + field_h + s(190.0) }, alpha(theme.dark_background, 0.94),
-        alpha(crate::glass::WHITE, 0.24), s(1.3), s(28.0));
+    // Superfície opaca: a tela atrás não compete com o campo em edição. Com o teclado de
+    // verdade, a chapa é só a do campo: as teclas não são desenhadas.
+    list.rect(left - s(32.0), field_y - s(80.0), board_w + s(64.0),
+        if board.fisico { field_h + s(80.0 + 74.0) } else { board_h + field_h + s(196.0) }, crate::glass::CHAPA, s(10.0));
     let heading = match board.target {
         Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.title(),
         Typing::SystemText if ui.system.remote_peer => "ID do outro computador",
@@ -3895,16 +3638,7 @@ pub fn keyboard(
         atlas.font(fonts.brand).elide(&format!("Respondendo a {autor}: {}", citado.lines().next().unwrap_or("")), board_w)
     });
     list.text(atlas.font(fonts.brand), left, field_y - s(56.0), resposta.as_deref().unwrap_or(heading), theme.bright_foreground);
-    list.bordered(
-        left,
-        field_y,
-        board_w,
-        field_h,
-        alpha(theme.foreground, 0.06),
-        alpha(theme.accent, 0.45),
-        1.0,
-        theme.corner_radius,
-    );
+    list.rect(left, field_y, board_w, field_h, crate::glass::INK, s(10.0));
 
     let title = atlas.font(fonts.detail_value);
     let shown = if text.is_empty() {
@@ -3979,8 +3713,7 @@ pub fn keyboard(
     for (row_index, row) in board.rows().iter().enumerate() {
         for col_index in 0..row.chars().count() {
             let (x, y) = key_xy(col_index as f32, row_index as f32);
-            list.glass(x, y, key_w, key_h, alpha(theme.lighter_background, 0.55),
-                alpha(theme.foreground, 0.16), 1.0, s(12.0));
+            list.rect(x, y, key_w, key_h, crate::glass::CHAPA_ALTA, s(10.0));
             // Para o mouse: a tecla recebe o foco e o clique a digita (linha * 100 + coluna).
             list.alvo_foco(x - gap * 0.5, y - gap * 0.5, key_w + gap, key_h + gap, board.row == row_index && board.col == col_index,
                 |ui, i| if let Some(b) = ui.keyboard.as_mut() { b.row = i / 100; b.col = i % 100; }, row_index * 100 + col_index);
@@ -3990,8 +3723,7 @@ pub fn keyboard(
     let cursor_y = ui.motion.key_y.get(board.row as f32);
     let (lx, ly) = key_xy(cursor_x, cursor_y);
     let press = crate::motion::bump(ui.motion.press.linear(0.0, crate::motion::PRESS));
-    crate::glass::lens(list, lx + s(3.0) * press, ly + s(3.0) * press, key_w - s(6.0) * press,
-        key_h - s(6.0) * press, s(12.0), 1.0, crate::glass::tint(0), width / 1600.0);
+    crate::glass::lens(list, lx + s(3.0) * press, ly + s(3.0) * press, key_w - s(6.0) * press, key_h - s(6.0) * press, s(12.0), 1.0);
     for (row_index, row) in board.rows().iter().enumerate() {
         for (col_index, ch) in row.chars().enumerate() {
             let (x, y) = key_xy(col_index as f32, row_index as f32);
@@ -4010,7 +3742,7 @@ pub fn keyboard(
                 y,
                 key_h,
                 label,
-                crate::motion::mix_color(alpha(theme.foreground, 0.82), crate::glass::TEXT, near),
+                crate::glass::letra(crate::glass::TEXT, near),
             );
         }
     }

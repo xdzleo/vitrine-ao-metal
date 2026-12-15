@@ -63,7 +63,8 @@ pub fn ler_relatorio(r: &[u8]) -> Option<Bateria> {
 pub fn iniciar(hwnd: HWND) {
     let janela = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("bateria-controle".into()).spawn(move || loop {
-        let b = unsafe { perguntar() };
+        // O receptor com o controle desligado responde 0%: não há carga para mostrar.
+        let b = unsafe { perguntar() }.filter(|b| b.porcento > 0 || b.carregando);
         if guardar(b) {
             unsafe {
                 let _ = PostMessageW(HWND(janela as *mut _), WM_BATERIA, WPARAM(0), LPARAM(0));

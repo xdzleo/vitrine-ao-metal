@@ -419,7 +419,7 @@ pub struct Motion {
     pub home_row: Mola,
     pub nav: Mola,
     nav_target: f32,
-    pub shelf: [Follow; 6],
+    pub shelf: [Follow; crate::console_layout::PRATELEIRA],
     /// O anel da prateleira, que anda de capa em capa.
     pub shelf_ring: Mola,
     /// O jogo em destaque trocou: o texto entra de novo, do lado para onde o foco andou.
@@ -786,6 +786,8 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                         0.0
                     }
                 }
+                // Na barra de baixo da troca de aplicativo, os cartões ficam onde estavam.
+                Page::Switcher if console_row == 1 => console_pick as f32,
                 _ => console_selected as f32,
             };
             let list_start = match console_page {

@@ -29,7 +29,8 @@ fn biblioteca(n: usize) -> (library::Library, Vec<u32>) {
 fn aperto(r: &mut Sorteio) -> Pending {
     let mut p = Pending::default();
     let quantos = 1 + r.ate(3) as u32;
-    match r.ate(17) {
+    match r.ate(18) {
+        17 => p.guide_hold = true,
         0 | 1 => p.up = quantos,
         2 | 3 => p.down = quantos,
         4 | 5 => p.left = quantos,
@@ -48,11 +49,20 @@ fn aperto(r: &mut Sorteio) -> Pending {
 /// Um quadro como o laço principal faz, na parte que é só navegação: o console na
 /// frente come a entrada; senão `apply_input`, e as Configurações andam depois.
 fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[u32], grid: &layout::Grid, jogos: usize) {
+    // O botão segurado, como o laço principal: a troca de aplicativo, de qualquer tela.
+    if p.guide_hold {
+        if ui.screen != layout::Screen::Console { ui.console_previous = ui.screen; }
+        else if !matches!(ui.console.page, console_model::Page::Quick | console_model::Page::Switcher) { ui.console_previous = layout::Screen::Console; }
+        ui.screen = layout::Screen::Console;
+        ui.console.open(console_model::Page::Switcher);
+        ui.keyboard = None;
+        return;
+    }
     if ui.screen == layout::Screen::Console {
         use console_model::Action as A;
         let acao = ui.console.step(console_model::Input {
             up: p.up, down: p.down, left: p.left, right: p.right, accept: p.accept, back: p.back,
-            tab_prev: p.tab_prev, tab_next: p.tab_next,
+            tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, windows: ui.janelas.len(),
         }, jogos, false);
         match acao {
             A::Library | A::Catalogue | A::Game(_) => { ui.screen = layout::Screen::Library; ui.focus = Focus::Grid; ui.selected = 0; }
@@ -63,10 +73,17 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
             }
             // Os que abrem outro mundo (energia, amigos, perfil) não são deste teste.
             A::Power(_) => ui.console.open(console_model::Page::Home),
-            A::Previous => {
+            A::Previous | A::Switch(_) => {
+                if let A::Switch(i) = acao { assert!(i <= ui.janelas.len(), "a troca escolheu o cartão {i} de {}", ui.janelas.len() + 1); }
                 ui.screen = ui.console_previous;
                 if ui.screen == layout::Screen::Console { ui.console.open(console_model::Page::Home); }
             }
+            A::CloseWindow(i) => {
+                assert!(i >= 1 && i <= ui.janelas.len(), "a troca fechou o cartão {i} de {}", ui.janelas.len() + 1);
+                ui.janelas.remove(i - 1);
+                ui.console.janelas_mudaram(ui.janelas.len());
+            }
+            A::Desktop => ui.console.open(console_model::Page::Home),
             _ => {}
         }
         if let A::Game(i) = acao { assert!(i < jogos, "o Início abriu o jogo {i} de {jogos}"); }
@@ -108,6 +125,12 @@ fn conferir(ui: &UiState, visible: &[u32], onde: &str) {
     }
     if ui.screen == layout::Screen::Console {
         assert!(!ui.console.busy, "{onde}: console ocupado sem pedido nenhum");
+        if ui.console.page == console_model::Page::Switcher {
+            let c = &ui.console;
+            let (cartao, barra) = if c.row == 0 { (c.selected, 0) } else { (c.pick, c.selected) };
+            assert!(c.row <= 1 && barra <= 1, "{onde}: troca na fileira {} item {barra}", c.row);
+            assert!(cartao < ui.janelas.len() + 1, "{onde}: troca no cartão {cartao} de {}", ui.janelas.len() + 1);
+        }
     }
 }
 
@@ -128,11 +151,19 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
             historico.push(format!("lista refeita: {}", visible.len()));
         }
         let p = aperto(&mut r);
+        // A troca abre com algumas janelas; com ela aberta, uma janela pode fechar sozinha.
+        if p.guide_hold { ui.janelas = vec![alternar::Janela::default(); r.ate(5) as usize]; }
+        else if !ui.janelas.is_empty() && r.ate(30) == 0 {
+            ui.janelas.pop();
+            ui.console.janelas_mudaram(ui.janelas.len());
+            historico.push("uma janela fechou sozinha".into());
+        }
         historico.push(format!("{:?} {:?} ← {}", ui.screen, ui.focus, descrever(&p)));
         if historico.len() > 25 { historico.remove(0); }
         let jogos = visible.len().min(6);
         quadro(&p, &mut ui, &mut lib, &visible, &grid, jogos);
         visto.insert(format!("{:?}", ui.screen));
+        if ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Switcher { visto.insert("troca de aplicativo".into()); }
         if ui.keyboard.is_some() { visto.insert("teclado".into()); }
         if ui.screen == layout::Screen::Settings && ui.settings_focus == settings_screen::Focus::Actions { visto.insert("ações das configurações".into()); }
         conferir(&ui, &visible, &format!("semente {semente} passo {passo}\n  {}", historico.join("\n  ")));
@@ -150,7 +181,7 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
 fn descrever(p: &Pending) -> String {
     let mut s = String::new();
     for (nome, n) in [("↑", p.up), ("↓", p.down), ("←", p.left), ("→", p.right)] { if n > 0 { s += &format!("{nome}{n} "); } }
-    for (nome, b) in [("A", p.accept), ("B", p.back), ("X", p.favorite), ("Y", p.toggle_search), ("LB", p.tab_prev), ("RB", p.tab_next), ("LT", p.filter_prev), ("RT", p.filter_next)] { if b { s += nome; s += " "; } }
+    for (nome, b) in [("Guia segurado", p.guide_hold), ("A", p.accept), ("B", p.back), ("X", p.favorite), ("Y", p.toggle_search), ("LB", p.tab_prev), ("RB", p.tab_next), ("LT", p.filter_prev), ("RT", p.filter_next)] { if b { s += nome; s += " "; } }
     if !p.typed.is_empty() { s += &format!("digitou {:?}", p.typed); }
     s
 }
@@ -163,7 +194,7 @@ fn macaco_do_controle() {
         partida(semente.wrapping_mul(0x9E37_79B9_7F4A_7C15), 200, &mut visto);
     }
     // O macaco tem de passar por todas as telas deste teste, senão ele não prova nada.
-    for tela in ["Console", "Library", "Detail", "Downloads", "Settings", "teclado", "ações das configurações"] {
+    for tela in ["Console", "Library", "Detail", "Downloads", "Settings", "teclado", "ações das configurações", "troca de aplicativo"] {
         assert!(visto.contains(tela), "o macaco nunca chegou em {tela}: {visto:?}");
     }
 }

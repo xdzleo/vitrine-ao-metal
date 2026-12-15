@@ -323,9 +323,9 @@ fn rodar(
         Some(130) => Fim::Interrompida,
         Some(codigo) => {
             let linha = erro.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-            Fim::Falhou(if linha.is_empty() { format!("codigo {codigo}") } else { linha.to_string() })
+            Fim::Falhou(if linha.is_empty() { format!("código {codigo}") } else { linha.to_string() })
         }
-        None => Fim::Falhou("o extrator parou sem codigo".into()),
+        None => Fim::Falhou("o extrator parou sem código".into()),
     }
 }
 

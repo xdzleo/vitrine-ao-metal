@@ -1,123 +1,110 @@
-//! Vitrine Glass: o material das telas de sistema.
+//! O material da Tungsten: metal frio que esquenta onde a pessoa está.
 //!
-//! A estrutura vem do console — trilho de categorias, foco que desliza, tipo
-//! grande, ícones planos, tudo alcançável pelo direcional. O acabamento vem do
-//! vidro líquido: lâminas translúcidas sobre luz colorida, aro aceso em cima,
-//! cápsulas em vez de retângulos, e o foco como uma lente mais clara que passa
-//! por cima das opções.
+//! UMA COR SÓ, E ELA QUER DIZER UMA COISA. A interface inteira é grafite neutro; a
+//! brasa do W da marca aparece apenas onde há calor de verdade:
+//!   frio           a chapa em repouso (`panel`)
+//!   morno          o que está aberto ou ligado, sem o foco (`MORNO`)
+//!   incandescente  o foco e a ação principal (`BRASA`), com a letra escura por cima
+//! Por isso o foco se lê do sofá sem depender do matiz: muda o preenchimento inteiro, e a
+//! letra inverte. Não há cor por categoria: verde, amarelo e vermelho são estado (pronto,
+//! atenção, perigo), e as cores do WhatsApp, do Discord e das lojas são delas.
 //!
-//! NÃO HÁ DESFOQUE NEM REFRAÇÃO. Os dois exigiriam ler a imagem já desenhada —
-//! um segundo passo de tela inteira por quadro, que é o que esta casa não
-//! paga. A leitura de vidro sai de três coisas baratas, todas na mesma chamada
-//! de desenho: luz difusa no fundo (modo GLOW), a lâmina translúcida com
-//! reflexo e aro (modo GLASS) e a cor de cada categoria vazando por baixo.
+//! NÃO HÁ BRILHO, VIDRO NEM CÁPSULA. As chapas são opacas e lisas, com um canto só para a
+//! casa toda (ver `QuadList::canto`). O que tem cor na tela é o jogo.
 //!
-//! O FUNDO NÃO RESPIRA. As manchas de luz só se deslocam enquanto a pessoa
-//! navega (seguem o foco) e param exatamente quando o foco para.
+//! O PROGRESSO ESQUENTA (`calor`): a barra de um download ou das conquistas sobe pela
+//! escala de um metal no fogo, do vermelho escuro ao quase branco.
 
 use crate::layout::QuadList;
 use crate::motion::mix_color;
 use crate::theme::{alpha, rgb, Color};
 
-pub const INK: Color = [0.027, 0.035, 0.059, 1.0];
-pub const TEXT: Color = [0.957, 0.969, 0.992, 1.0];
-pub const SOFT: Color = [0.690, 0.737, 0.812, 1.0];
-pub const FAINT: Color = [0.506, 0.553, 0.631, 1.0];
-pub const DANGER: Color = [1.0, 0.690, 0.682, 1.0];
+/// O fundo: grafite quase preto, sem azul.
+pub const INK: Color = [0.051, 0.049, 0.047, 1.0];
+/// A chapa em repouso, e a que fica por cima de outra.
+pub const CHAPA: Color = [0.104, 0.100, 0.096, 1.0];
+pub const CHAPA_ALTA: Color = [0.155, 0.149, 0.143, 1.0];
+pub const TEXT: Color = [0.965, 0.953, 0.933, 1.0];
+pub const SOFT: Color = [0.757, 0.733, 0.702, 1.0];
+pub const FAINT: Color = [0.580, 0.555, 0.525, 1.0];
+pub const DANGER: Color = [1.0, 0.545, 0.463, 1.0];
 pub const WHITE: Color = [1.0, 1.0, 1.0, 1.0];
-/// Lâmina sem corpo: só aro e reflexo, para emoldurar arte.
+/// O foco e a ação principal (#FFA02E, o laranja do W).
+pub const BRASA: Color = [1.0, 0.627, 0.180, 1.0];
+/// A letra por cima da brasa.
+pub const TINTA: Color = [0.110, 0.055, 0.008, 1.0];
+/// O que está aberto ou ligado, sem o foco: a brasa já escura.
+pub const MORNO: Color = [0.278, 0.165, 0.071, 1.0];
+/// Chapa sem corpo: só a linha, para emoldurar arte.
 pub const INK_CLEAR: Color = [0.0, 0.0, 0.0, 0.0];
 
-/// A cor de cada categoria. Ela tinge a luz do fundo, o rótulo do cartão de
-/// estado e o alternador ligado, e atravessa de uma para a outra ao navegar.
-pub fn tint(index: usize) -> Color {
-    rgb(match index % 9 {
-        0 => 0x6f9bff, // Fontes
-        1 => 0x4fd1a1, // Real-Debrid
-        2 => 0x56c8e8, // Downloads
-        3 => 0xf06ba8, // Som
-        4 => 0xa98bff, // Controle
-        5 => 0xf2b84b, // Aplicativos
-        6 => 0x5fcf5a, // Xbox
-        7 => 0x8aa7ff, // Sistema
-        _ => 0xff8a65, // Clássicos
-    })
+/// O fundo de uma tela de sistema: grafite liso, um nada mais claro no alto.
+pub fn backdrop(list: &mut QuadList, w: f32, h: f32) {
+    list.backdrop(w, h, INK);
 }
 
-/// O fundo: tinta quase preta e duas luzes difusas na cor da categoria.
-/// `drift` (0..1) é o foco do trilho: as luzes acompanham a navegação.
-pub fn backdrop(list: &mut QuadList, w: f32, h: f32, color: Color, drift: f32) {
-    backdrop_with_art(list, w, h, color, drift, 0.0);
+/// Uma chapa em repouso.
+pub fn panel(list: &mut QuadList, x: f32, y: f32, w: f32, h: f32, radius: f32, _s: f32) {
+    list.rect(x, y, w, h, alpha(CHAPA, 0.96), radius);
 }
 
-/// O fundo com a arte ambiente do console por cima, na opacidade dada.
-///
-/// UMA PASSADA SÓ. Eram cinco camadas de tela inteira (o fundo, três luzes e a sombra,
-/// mais a arte): cada pixel era lido e misturado de novo em cada uma, 4,6 telas de
-/// pixels por quadro só de fundo. Agora o shader faz a mesma conta das cinco, na mesma
-/// ordem, num pixel só, e escreve uma vez (`mode::BACKDROP`). O resultado é o mesmo.
-pub fn backdrop_with_art(list: &mut QuadList, w: f32, h: f32, color: Color, drift: f32, art: f32) {
-    list.backdrop(w, h, color, INK, drift, art);
-}
-
-/// Uma lâmina em repouso.
-pub fn panel(list: &mut QuadList, x: f32, y: f32, w: f32, h: f32, radius: f32, s: f32) {
-    list.glass(x, y, w, h, alpha(WHITE, 0.045), alpha(WHITE, 0.20), 1.3 * s, radius);
-}
-
-/// O foco: uma lente mais clara, com luz da categoria por baixo.
-/// `strength` 0..1 é o quanto ela está acesa (coluna em foco, chegada).
-pub fn lens(
-    list: &mut QuadList,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    strength: f32,
-    color: Color,
-    s: f32,
-) {
-    if strength <= 0.001 {
+/// A chapa do foco. `calor` 0..1: fria, morna na metade (o aberto sem foco) e
+/// incandescente em 1. Uma chapa que chega passa pelo morno: ela esquenta.
+pub fn lens(list: &mut QuadList, x: f32, y: f32, w: f32, h: f32, radius: f32, calor: f32) {
+    if calor <= 0.001 {
         return;
     }
-    list.glow(
-        x + w * 0.5,
-        y + h * 0.5,
-        w * 0.62,
-        h * 1.25,
-        alpha(color, 0.30 * strength),
-    );
-    list.glass(
-        x,
-        y,
-        w,
-        h,
-        alpha(mix_color(WHITE, color, 0.18), 0.05 + 0.11 * strength),
-        alpha(WHITE, 0.25 + 0.55 * strength),
-        1.6 * s,
-        radius,
-    );
+    let cor = mix_color(MORNO, BRASA, (calor * 2.0 - 1.0).clamp(0.0, 1.0));
+    list.rect(x, y, w, h, alpha(cor, (calor * 2.0).min(1.0)), radius);
 }
 
-/// Um círculo de vidro com um ícone dentro.
-pub fn orb(list: &mut QuadList, x: f32, y: f32, d: f32, color: Color, s: f32) {
-    list.glow(x + d * 0.5, y + d * 0.5, d * 0.9, d * 0.9, alpha(color, 0.28));
-    list.glass(x, y, d, d, alpha(mix_color(WHITE, color, 0.35), 0.10), alpha(WHITE, 0.45), 1.2 * s, d * 0.5);
+/// A cor da letra por cima de `lens`: `fria` fora do foco, tinta escura na brasa.
+pub fn letra(fria: Color, calor: f32) -> Color {
+    mix_color(fria, TINTA, (calor * 2.0 - 1.0).clamp(0.0, 1.0))
 }
 
-/// O alternador: trilho de vidro, pino branco que desliza. `v` 0..1.
-pub fn switch(list: &mut QuadList, x: f32, y: f32, v: f32, color: Color, s: f32) {
-    let (w, h) = (56.0 * s, 32.0 * s);
-    let track = mix_color(alpha(WHITE, 0.10), alpha(color, 0.85), v);
-    list.glass(x, y, w, h, track, alpha(WHITE, 0.35 + 0.25 * v), 1.2 * s, h * 0.5);
-    let knob = 26.0 * s;
-    let kx = x + 3.0 * s + (w - knob - 6.0 * s) * v;
-    list.glow(kx + knob * 0.5, y + h * 0.5 + 2.0 * s, knob * 0.8, knob * 0.7, alpha(INK, 0.45));
-    list.glass(kx, y + 3.0 * s, knob, knob, alpha(WHITE, 0.96), alpha(WHITE, 1.0), 1.0 * s, knob * 0.5);
+/// A cor do metal aquecido a `v` (0..1): vermelho escuro, laranja, âmbar, quase branco.
+pub fn calor(v: f32) -> Color {
+    const PASSOS: [u32; 5] = [0x8f2a12, 0xd9480f, 0xff7a1a, 0xffb03b, 0xffe9c2];
+    let at = v.clamp(0.0, 1.0) * (PASSOS.len() - 1) as f32;
+    let i = (at.floor() as usize).min(PASSOS.len() - 2);
+    mix_color(rgb(PASSOS[i]), rgb(PASSOS[i + 1]), at - i as f32)
 }
 
-/// A barra de legendas: uma cápsula de vidro no pé da tela.
-pub fn footer(list: &mut QuadList, x: f32, y: f32, w: f32, h: f32, s: f32) {
-    list.glass(x, y, w, h, alpha(WHITE, 0.035), alpha(WHITE, 0.16), 1.0 * s, h * 0.5);
+/// O filamento: o trilho frio e a parte percorrida, acesa na temperatura dela.
+pub fn filamento(list: &mut QuadList, x: f32, y: f32, w: f32, h: f32, v: f32) {
+    list.rect(x, y, w, h, alpha(WHITE, 0.14), h * 0.5);
+    let v = v.clamp(0.0, 1.0);
+    if v > 0.0 {
+        let cheio = (w * v).max(h);
+        list.ramp(x, y, cheio, h, calor(v * 0.35), calor(v), h * 0.5);
+    }
+}
+
+/// A base quadrada de um ícone.
+pub fn orb(list: &mut QuadList, x: f32, y: f32, d: f32) {
+    list.rect(x, y, d, d, CHAPA_ALTA, d * 0.2);
+}
+
+/// O alternador. `v` 0..1 desliza; ligado, o trilho acende.
+pub fn switch(list: &mut QuadList, x: f32, y: f32, v: f32, focado: f32, s: f32) {
+    let (w, h) = (60.0 * s, 32.0 * s);
+    // Por cima da brasa do foco, o trilho é escuro: aceso em cima de aceso sumiria.
+    let desligado = mix_color(alpha(WHITE, 0.16), alpha(TINTA, 0.35), focado);
+    let ligado = mix_color(BRASA, TINTA, focado);
+    list.rect(x, y, w, h, mix_color(desligado, ligado, v), 8.0 * s);
+    let pino = 24.0 * s;
+    let kx = x + 4.0 * s + (w - pino - 8.0 * s) * v;
+    let cor = mix_color(mix_color(SOFT, TINTA, v), BRASA, focado);
+    list.rect(kx, y + 4.0 * s, pino, pino, cor, 5.0 * s);
+}
+
+/// Um trilho de valor (volume, ventoinha), com a parte cheia. `focado` é o calor da linha
+/// por baixo: em cima da brasa ele escurece.
+#[allow(clippy::too_many_arguments)]
+pub fn trilho(list: &mut QuadList, x: f32, y: f32, w: f32, h: f32, v: f32, cor: Color, focado: f32) {
+    list.rect(x, y, w, h, mix_color(alpha(WHITE, 0.16), alpha(TINTA, 0.28), focado), h * 0.5);
+    if v > 0.0 {
+        list.rect(x, y, (w * v.min(1.0)).max(h), h, mix_color(cor, TINTA, focado), h * 0.5);
+    }
 }

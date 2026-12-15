@@ -1,0 +1,333 @@
+//! A TROCA DE APLICATIVO: o botão Xbox/PS segurado, como no modo Xbox do Windows.
+//!
+//! Aqui mora só o que fala com o Windows: quais janelas estão abertas (a mesma regra
+//! do Alt+Tab), o ícone de cada programa e a imagem ao vivo de cada janela. A
+//! navegação é de `console_model` (`Page::Switcher`), e o desenho de `console_layout`.
+//!
+//! A IMAGEM AO VIVO É DO PRÓPRIO WINDOWS (miniatura do DWM): ela é composta por cima da
+//! janela da Vitrine, no retângulo que a gente pede, sem cópia nenhuma passando por
+//! aqui. É a mesma que o Alt+Tab e o modo Xbox mostram. Por isso nada do que a Vitrine
+//! desenha pode ficar dentro do retângulo da imagem: ficaria por baixo dela.
+use std::sync::mpsc;
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, SIZE};
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Uma janela aberta, como a troca de aplicativo mostra.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Janela {
+    pub hwnd: usize,
+    pub titulo: String,
+    /// A chave do ícone do programa no cache de ícones; vazia quando não deu para ler.
+    pub icone: String,
+    /// A fatia do ícone na placa, ou -1 enquanto ele não subiu.
+    pub slot: i32,
+}
+
+const LADO: usize = crate::covers::ICON_SIDE as usize;
+
+/// Pede a lista em segundo plano: ler os ícones custa disco, e a primeira leitura de
+/// um programa custa a extração dele. `atraso_ms` é para depois de fechar uma janela:
+/// o programa precisa de um instante para sumir (ou para perguntar se salva).
+pub fn pedir(propria: HWND, tx: mpsc::Sender<Vec<Janela>>, atraso_ms: u64) {
+    let propria = propria.0 as usize;
+    let _ = std::thread::Builder::new().name("vitrine-janelas".into()).spawn(move || {
+        if atraso_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(atraso_ms));
+        }
+        crate::covers::init_com();
+        let mut lista = unsafe { listar(HWND(propria as *mut _)) };
+        let cache = crate::covers::Cache::icons();
+        for j in &mut lista {
+            if j.icone.is_empty() || cache.get(&j.icone).is_some() {
+                continue;
+            }
+            let caminho = &j.icone["app-icone:".len()..];
+            match unsafe { icone_de(caminho) }.map(|rgba| crate::bc7::encode(&rgba, LADO, LADO)) {
+                Some(blocos) if cache.put(&j.icone, &blocos).is_ok() => {}
+                _ => j.icone.clear(),
+            }
+        }
+        let _ = tx.send(lista);
+        crate::wake::notify();
+    });
+}
+
+/// As janelas que o Alt+Tab mostraria, da mais recente para a mais antiga. As da
+/// própria Vitrine ficam de fora: ela tem o cartão dela, sempre o primeiro.
+pub unsafe fn listar(_propria: HWND) -> Vec<Janela> {
+    let mut todas: Vec<HWND> = Vec::new();
+    unsafe extern "system" fn junta(hwnd: HWND, l: LPARAM) -> BOOL {
+        (*(l.0 as *mut Vec<HWND>)).push(hwnd);
+        true.into()
+    }
+    let _ = EnumWindows(Some(junta), LPARAM(&mut todas as *mut _ as isize));
+    let nosso = GetCurrentProcessId();
+    let mut lista = Vec::new();
+    for hwnd in todas {
+        if !na_troca(hwnd, nosso) {
+            continue;
+        }
+        let titulo = titulo_de(hwnd);
+        let exe = exe_de(dono_de_verdade(hwnd));
+        lista.push(Janela {
+            hwnd: hwnd.0 as usize,
+            titulo,
+            icone: if exe.is_empty() { String::new() } else { format!("app-icone:{}", exe.to_lowercase()) },
+            slot: -1,
+        });
+        if lista.len() >= 24 {
+            break;
+        }
+    }
+    lista
+}
+
+/// A regra do Alt+Tab: visível, não escondida pelo Windows (outra área de trabalho, app
+/// suspenso), sem dono ou marcada como janela de app, e não janela de ferramenta.
+unsafe fn na_troca(hwnd: HWND, nosso: u32) -> bool {
+    if !IsWindowVisible(hwnd).as_bool() || crate::monitors::is_shell(hwnd) {
+        return false;
+    }
+    let mut encoberta = 0u32;
+    if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut encoberta as *mut _ as *mut _, 4).is_ok() && encoberta != 0 {
+        return false;
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let app = ex & WS_EX_APPWINDOW.0 != 0;
+    let dono = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+    if (!dono.0.is_null() && !app) || (ex & WS_EX_TOOLWINDOW.0 != 0 && !app) || ex & WS_EX_NOACTIVATE.0 != 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    pid != 0 && pid != nosso && GetWindowTextLengthW(hwnd) > 0
+}
+
+unsafe fn titulo_de(hwnd: HWND) -> String {
+    let mut texto = [0u16; 256];
+    let n = GetWindowTextW(hwnd, &mut texto).max(0) as usize;
+    String::from_utf16_lossy(&texto[..n]).trim().to_string()
+}
+
+/// O processo de quem é a janela. Os apps da Loja moram dentro de uma moldura do
+/// ApplicationFrameHost: o ícone certo é o do app, que é a janela filha de outro processo.
+unsafe fn dono_de_verdade(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if !exe_de(pid).to_ascii_lowercase().ends_with("applicationframehost.exe") {
+        return pid;
+    }
+    let mut achado = (pid, pid);
+    unsafe extern "system" fn filha(hwnd: HWND, l: LPARAM) -> BOOL {
+        let achado = &mut *(l.0 as *mut (u32, u32));
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid != achado.0 {
+            achado.1 = pid;
+            return false.into();
+        }
+        true.into()
+    }
+    let _ = EnumChildWindows(hwnd, Some(filha), LPARAM(&mut achado as *mut _ as isize));
+    achado.1
+}
+
+unsafe fn exe_de(pid: u32) -> String {
+    let Ok(processo) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+    let mut caminho = [0u16; 1024];
+    let mut n = caminho.len() as u32;
+    let ok = QueryFullProcessImageNameW(processo, PROCESS_NAME_WIN32, PWSTR(caminho.as_mut_ptr()), &mut n).is_ok();
+    let _ = CloseHandle(processo);
+    if ok { String::from_utf16_lossy(&caminho[..n as usize]) } else { String::new() }
+}
+
+/// O ícone grande do programa, em RGBA de 128 por 128 (o lado do cache de ícones).
+/// O Shell entrega o ícone com o alfa já multiplicado: o cache guarda sem multiplicar.
+unsafe fn icone_de(exe: &str) -> Option<Vec<u8>> {
+    let caminho: Vec<u16> = exe.encode_utf16().chain(Some(0)).collect();
+    let item: IShellItemImageFactory = SHCreateItemFromParsingName(windows::core::PCWSTR(caminho.as_ptr()), None).ok()?;
+    let bitmap = item.GetImage(SIZE { cx: LADO as i32, cy: LADO as i32 }, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT).ok()?;
+    let mut info = BITMAP::default();
+    let lido = GetObjectW(bitmap, std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _));
+    let (w, h) = (info.bmWidth.max(0) as usize, info.bmHeight.max(0) as usize);
+    let mut bgra = vec![0u8; w * h * 4];
+    let mut cabecalho = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tela = GetDC(None);
+    let linhas = if lido > 0 && w > 0 && h > 0 && w <= LADO * 2 && h <= LADO * 2 {
+        GetDIBits(tela, bitmap, 0, h as u32, Some(bgra.as_mut_ptr() as *mut _), &mut cabecalho, DIB_RGB_COLORS)
+    } else {
+        0
+    };
+    ReleaseDC(None, tela);
+    let _ = DeleteObject(bitmap);
+    if linhas as usize != h || h == 0 {
+        return None;
+    }
+    Some(quadrado(&bgra, w, h))
+}
+
+/// BGRA multiplicado, de qualquer tamanho até o dobro do lado, para RGBA direto no meio
+/// do quadrado do cache. Ícone sem alfa nenhum (programa antigo) é opaco.
+fn quadrado(bgra: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let sem_alfa = bgra.chunks_exact(4).all(|p| p[3] == 0);
+    let mut rgba = vec![0u8; LADO * LADO * 4];
+    let (cw, ch) = (w.min(LADO), h.min(LADO));
+    let (ox, oy) = ((LADO - cw) / 2, (LADO - ch) / 2);
+    let (sx, sy) = ((w - cw) / 2, (h - ch) / 2);
+    for y in 0..ch {
+        for x in 0..cw {
+            let o = ((sy + y) * w + sx + x) * 4;
+            let d = ((oy + y) * LADO + ox + x) * 4;
+            let a = if sem_alfa { 255 } else { bgra[o + 3] };
+            let solta = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
+            rgba[d] = solta(bgra[o + 2]);
+            rgba[d + 1] = solta(bgra[o + 1]);
+            rgba[d + 2] = solta(bgra[o]);
+            rgba[d + 3] = a;
+        }
+    }
+    rgba
+}
+
+/// Leva uma janela de outro programa para a frente. A Vitrine está na frente quando
+/// isto roda (a troca é dela), e é isso que deixa o Windows aceitar o pedido.
+pub unsafe fn trazer(alvo: usize, propria: HWND) -> bool {
+    let alvo = HWND(alvo as *mut _);
+    if !IsWindow(alvo).as_bool() {
+        return false;
+    }
+    // A Vitrine pode estar "sempre no topo" (por cima de um jogo em tela cheia): solta.
+    let _ = SetWindowPos(propria, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if IsIconic(alvo).as_bool() {
+        let _ = ShowWindow(alvo, SW_RESTORE);
+    }
+    let _ = SetForegroundWindow(alvo);
+    let _ = BringWindowToTop(alvo);
+    GetAncestor(GetForegroundWindow(), GA_ROOT) == alvo
+}
+
+/// O pedido de fechar, o mesmo do X da janela: o programa ainda pode perguntar se salva.
+pub unsafe fn fechar(alvo: usize) {
+    let alvo = HWND(alvo as *mut _);
+    if IsWindow(alvo).as_bool() {
+        let _ = PostMessageW(alvo, WM_CLOSE, None, None);
+    }
+}
+
+/// As imagens ao vivo que estão na tela agora.
+#[derive(Default)]
+pub struct Miniaturas {
+    vivas: Vec<Viva>,
+}
+struct Viva {
+    fonte: usize,
+    alca: isize,
+    onde: RECT,
+    opacidade: u8,
+}
+
+impl Miniaturas {
+    /// Cada pedido: a janela, o retângulo onde a imagem pode ficar (em pixels da janela
+    /// da Vitrine) e a opacidade. A imagem fica no meio dele, sem esticar. O que não foi
+    /// pedido de novo sai da tela.
+    pub unsafe fn mostrar(&mut self, destino: HWND, pedidos: &[(usize, [f32; 4], f32)]) {
+        self.vivas.retain(|v| {
+            let fica = pedidos.iter().any(|p| p.0 == v.fonte);
+            if !fica {
+                let _ = DwmUnregisterThumbnail(v.alca);
+            }
+            fica
+        });
+        for &(fonte, [x, y, w, h], opacidade) in pedidos {
+            let i = match self.vivas.iter().position(|v| v.fonte == fonte) {
+                Some(i) => i,
+                None => {
+                    let Ok(alca) = DwmRegisterThumbnail(destino, HWND(fonte as *mut _)) else { continue };
+                    self.vivas.push(Viva { fonte, alca, onde: RECT::default(), opacidade: 0 });
+                    self.vivas.len() - 1
+                }
+            };
+            let v = &mut self.vivas[i];
+            let fonte_tam = DwmQueryThumbnailSourceSize(v.alca).unwrap_or(SIZE { cx: w as i32, cy: h as i32 });
+            let onde = encaixe(fonte_tam.cx as f32, fonte_tam.cy as f32, [x, y, w, h]);
+            let opacidade = (opacidade.clamp(0., 1.) * 255.).round() as u8;
+            if onde == v.onde && opacidade == v.opacidade {
+                continue;
+            }
+            v.onde = onde;
+            v.opacidade = opacidade;
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: onde,
+                opacity: opacidade,
+                fVisible: (opacidade > 0).into(),
+                fSourceClientAreaOnly: true.into(),
+                ..Default::default()
+            };
+            let _ = DwmUpdateThumbnailProperties(v.alca, &props);
+        }
+    }
+
+    pub unsafe fn limpar(&mut self) {
+        for v in self.vivas.drain(..) {
+            let _ = DwmUnregisterThumbnail(v.alca);
+        }
+    }
+
+    pub fn vazia(&self) -> bool {
+        self.vivas.is_empty()
+    }
+}
+
+/// A imagem de `fw` por `fh` no meio do retângulo, inteira e sem esticar.
+fn encaixe(fw: f32, fh: f32, [x, y, w, h]: [f32; 4]) -> RECT {
+    let k = if fw > 0. && fh > 0. { (w / fw).min(h / fh) } else { 1. };
+    let (iw, ih) = if fw > 0. && fh > 0. { (fw * k, fh * k) } else { (w, h) };
+    let (l, t) = (x + (w - iw) * 0.5, y + (h - ih) * 0.5);
+    RECT { left: l.round() as i32, top: t.round() as i32, right: (l + iw).round() as i32, bottom: (t + ih).round() as i32 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_imagem_cabe_inteira_e_no_meio() {
+        let r = encaixe(1920., 1080., [100., 100., 400., 400.]);
+        assert_eq!((r.left, r.right), (100, 500));
+        assert_eq!((r.top, r.bottom), (188, 413));
+        let r = encaixe(0., 0., [0., 0., 10., 10.]);
+        assert_eq!((r.right, r.bottom), (10, 10));
+    }
+    #[test]
+    fn o_icone_vai_para_o_meio_sem_o_alfa_multiplicado() {
+        // 2x2 meio transparente: vermelho a 50% (multiplicado: 128).
+        let px = [0u8, 0, 128, 128];
+        let bgra: Vec<u8> = px.iter().copied().cycle().take(16).collect();
+        let rgba = quadrado(&bgra, 2, 2);
+        let meio = ((LADO / 2 - 1) * LADO + LADO / 2 - 1) * 4;
+        assert_eq!(&rgba[meio..meio + 4], &[255, 0, 0, 128]);
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        // Sem alfa nenhum: opaco.
+        let rgba = quadrado(&[10, 20, 30, 0], 1, 1);
+        let meio = (((LADO - 1) / 2) * LADO + (LADO - 1) / 2) * 4;
+        assert_eq!(&rgba[meio..meio + 4], &[30, 20, 10, 255]);
+    }
+}

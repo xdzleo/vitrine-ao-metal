@@ -1,10 +1,11 @@
-# Movimento e vidro
+# Movimento
+
+> O material mudou em dezembro de 2026: saiu o vidro, entrou o metal que esquenta. Cor,
+> foco e forma estão em [DESIGN.md](../DESIGN.md). As regras de movimento daqui continuam
+> valendo; onde se lê "lente", "luz", "cápsula" ou "aro", é a descrição do visual antigo.
 
 A estrutura vem do console: trilho de categorias, foco que desliza, tipo
-grande, ícones planos, tudo alcançável pelo direcional. O acabamento vem do
-vidro líquido: lâminas translúcidas sobre luz colorida, aro aceso em cima,
-cápsulas em vez de retângulos, e o foco como uma lente mais clara que passa
-por cima das opções.
+grande, ícones planos, tudo alcançável pelo direcional.
 
 Cobertura: Configurações, Configurações do console, Home, menu rápido,
 energia/confirmação, desempenho, teclado na tela, grade da biblioteca e a
@@ -59,7 +60,7 @@ anda na velocidade da repetição, não na da animação.
   enquanto apaga no anterior, e o cartão em foco cresce 4%.
 - **Teclado.** A tecla em foco é uma lente que desliza entre as teclas.
 
-## O vidro, sem desfoque
+## O vidro, sem desfoque (até a 1.19.11)
 
 Desfoque e refração exigem ler a imagem já desenhada — um segundo passo de
 tela inteira por quadro. A leitura de vidro sai de dois modos novos no mesmo

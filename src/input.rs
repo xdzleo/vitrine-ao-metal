@@ -84,6 +84,9 @@ pub enum Kind {
     ControllerChanged(crate::controller_glyphs::Family),
     /// Botao central, observado inclusive com o dashboard em segundo plano.
     Guide,
+    /// O botão central SEGURADO (`GUIA_SEGURADO_MS`): a troca de aplicativo. Vem depois
+    /// do `Guide` do mesmo aperto, que já abriu o menu rápido; a troca toma o lugar dele.
+    GuideHold,
     /// Direcional, analógico ou chapéu, já resolvido em direção.
     Move(Direction),
     /// Confirmar. `A` no Xbox, cruz no PlayStation.
@@ -419,13 +422,59 @@ impl InputShutdown {
 /// dividir com elas anula o ganho de fixar.
 #[repr(C)]
 #[derive(Default,Clone,Copy)]
-struct GameInputState {timestamp:u64,buttons:u32,left_trigger:f32,right_trigger:f32,x:f32,y:f32,sony:u32}
+struct GameInputState {timestamp:u64,buttons:u32,left_trigger:f32,right_trigger:f32,x:f32,y:f32,sony:u32,rx:f32,ry:f32}
+
+/* O CONTROLE INTEIRO, PARA O MOUSE DO CONTROLE. A navegação da Vitrine vive de eventos
+ * (aperto, direção); o mouse precisa do estado: os dois analógicos, os gatilhos e se cada
+ * botão está apertado AGORA (segurar o A arrasta). Quem lê é `mouse_controle`, no ritmo
+ * dele. Os botões usam os bits do GameInput; o XInput é traduzido para eles. */
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bruto {
+    pub botoes: u32,
+    pub lx: f32,
+    pub ly: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub lt: f32,
+    pub rt: f32,
+    pub ligado: bool,
+}
+pub mod bit {
+    pub const MENU: u32 = 0x1;
+    pub const VIEW: u32 = 0x2;
+    pub const A: u32 = 0x4;
+    pub const B: u32 = 0x8;
+    pub const X: u32 = 0x10;
+    pub const Y: u32 = 0x20;
+    pub const CIMA: u32 = 0x40;
+    pub const BAIXO: u32 = 0x80;
+    pub const ESQUERDA: u32 = 0x100;
+    pub const DIREITA: u32 = 0x200;
+    pub const LB: u32 = 0x400;
+    pub const RB: u32 = 0x800;
+    pub const L3: u32 = 0x1000;
+    pub const R3: u32 = 0x2000;
+}
+static BRUTO: std::sync::Mutex<Bruto> = std::sync::Mutex::new(Bruto { botoes: 0, lx: 0., ly: 0., rx: 0., ry: 0., lt: 0., rt: 0., ligado: false });
+pub fn bruto() -> Bruto {
+    *BRUTO.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn publicar(b: Bruto) {
+    *BRUTO.lock().unwrap_or_else(|e| e.into_inner()) = b;
+}
+/// Os botões do XInput nos bits do GameInput.
+fn de_xinput(w: u16) -> u32 {
+    const PARES: [(u16, u32); 14] = [(0x1, bit::CIMA), (0x2, bit::BAIXO), (0x4, bit::ESQUERDA), (0x8, bit::DIREITA), (0x10, bit::MENU), (0x20, bit::VIEW),
+        (0x40, bit::L3), (0x80, bit::R3), (0x100, bit::LB), (0x200, bit::RB), (0x1000, bit::A), (0x2000, bit::B), (0x4000, bit::X), (0x8000, bit::Y)];
+    PARES.iter().filter(|(x, _)| w & x != 0).fold(0, |b, (_, g)| b | g)
+}
 extern "C" {
     fn vgi_open()->*mut std::ffi::c_void;
     fn vgi_close(p:*mut std::ffi::c_void);
     fn vgi_read(p:*mut std::ffi::c_void,state:*mut GameInputState)->i32;
     fn vgi_wait(p:*mut std::ffi::c_void,ms:u32);
     fn vgi_guide(p:*mut std::ffi::c_void)->u32;
+    fn vgi_guide_down(p:*mut std::ffi::c_void)->u32;
     fn vgi_now(p:*mut std::ffi::c_void)->u64;
     fn vgi_devices(out:*mut VgiDevice,max:u32)->u32;
     fn vgi_block(ids:*const u8,count:u32);
@@ -485,6 +534,46 @@ fn guia_repetido(ultimo: u64, at: u64, fonte: u8, janela_ticks: u64) -> bool {
     ultimo != 0 && quem != fonte && at.abs_diff(quando) < janela_ticks
 }
 
+/// Quanto o botão central precisa ficar apertado para virar a troca de aplicativo.
+/// COMO NO XBOX: o toque (o menu rápido) vale ao SOLTAR antes disso; segurado, vai direto
+/// para a troca, sem passar pelo menu rápido. Antes o toque valia no aperto, e segurar
+/// abria o menu rápido primeiro.
+pub const GUIA_SEGURADO_MS: f64 = 600.0;
+static ULTIMO_SEGURADO: AtomicU64 = AtomicU64::new(0);
+
+/// O botão segurado, visto por uma escuta. Cada escuta tem o seu; o mesmo aperto visto
+/// por duas vira um evento só, pela mesma janela do guia.
+#[derive(Default)]
+struct Segurado {
+    desde: Option<u64>,
+    disparou: bool,
+}
+impl Segurado {
+    /// Visto apertado agora (o toque ainda pode vir ao soltar).
+    fn apertado(&self) -> bool {
+        self.desde.is_some()
+    }
+    fn update(&mut self, down: bool, at: u64, queue: &EventQueue, fonte: u8) {
+        if !down {
+            // Soltou antes do segurado: foi um toque.
+            if self.desde.is_some() && !self.disparou {
+                guia(queue, at, fonte);
+            }
+            *self = Self::default();
+            return;
+        }
+        let desde = *self.desde.get_or_insert(at);
+        if !self.disparou && ticks_to_ms(at.saturating_sub(desde)) >= GUIA_SEGURADO_MS {
+            self.disparou = true;
+            let janela = (GUIA_JANELA_MS / 1000.0 * qpc_frequency() as f64) as u64;
+            if !guia_repetido(ULTIMO_SEGURADO.load(Ordering::Acquire), at, fonte, janela) {
+                ULTIMO_SEGURADO.store(at << 2 | u64::from(fonte), Ordering::Release);
+                queue.push(InputEvent::new(Kind::GuideHold, at));
+            }
+        }
+    }
+}
+
 fn guia(queue: &EventQueue, at: u64, fonte: u8) {
     let janela = (GUIA_JANELA_MS / 1000.0 * qpc_frequency() as f64) as u64;
     let ultimo = ULTIMO_GUIA.load(Ordering::Acquire);
@@ -514,7 +603,7 @@ unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
         let _ = SetThreadInformation(thread, ThreadPowerThrottling, &estado as *const _ as *const core::ffi::c_void,
             std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32);
     }
-    let mut baixo = [false; 4];
+    let mut segurado: [Segurado; 4] = Default::default();
     let mut ligado = [false; 4];
     let mut volta = 0u32;
     while !stop.load(Ordering::Acquire) {
@@ -529,10 +618,8 @@ unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
             let mut state = XINPUT_STATE::default();
             ligado[slot] = ler(slot as u32, &mut state) == 0;
             let down = ligado[slot] && state.Gamepad.wButtons.0 & 0x0400 != 0;
-            if down && !baixo[slot] && !bloqueado {
-                guia(queue, qpc(), FONTE_VIGIA);
-            }
-            baixo[slot] = down;
+            // O toque sai do `Segurado`, ao soltar.
+            segurado[slot].update(down && !bloqueado, qpc(), queue, FONTE_VIGIA);
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
@@ -548,7 +635,7 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         if vgi_read(p,&mut state)!=1 && !ALGUM_BLOQUEADO.load(Ordering::Acquire) {vgi_close(p);return false;}
     }
     stats.set_source(Source::GameInput);
-    let mut sony=u32::MAX;let mut at_previous=0;let mut fresh=true;
+    let mut sony=u32::MAX;let mut at_previous=0;let mut fresh=true;let mut segurado=Segurado::default();
     // Bits are mapped from the official GameInput v3 header, not XInput masks.
     const MAP:[(u32,Kind);9]=[(0x4,Kind::Accept),(0x8,Kind::Back),(0x10,Kind::Alternate),(0x20,Kind::Search),
         (0x400,Kind::TabPrev),(0x800,Kind::TabNext),(1,Kind::Menu),(0x10000,Kind::FilterPrev),(0x20000,Kind::FilterNext)];
@@ -559,13 +646,20 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         // consumer drained a backlog. GameInput timestamps are microseconds.
         let at=if fresh {now.saturating_sub(api_now.saturating_sub(state.timestamp).saturating_mul(qpc_frequency())/1_000_000)}else{now};
         if fresh {
+            publicar(Bruto{botoes:state.buttons,lx:state.x,ly:state.y,rx:state.rx,ry:state.ry,lt:state.left_trigger,rt:state.right_trigger,ligado:true});
             stats.record(if at_previous==0{0}else{state.timestamp.saturating_sub(at_previous).saturating_mul(qpc_frequency())/1_000_000});at_previous=state.timestamp;
             if sony!=state.sony {sony=state.sony;queue.push(InputEvent::new(Kind::ControllerChanged(if sony!=0 {crate::controller_glyphs::Family::PlayStation}else{crate::controller_glyphs::Family::Xbox}),at));}
             let buttons=state.buttons|if state.left_trigger>=0.12{0x10000}else{0}|if state.right_trigger>=0.12{0x20000}else{0};
             nav.button_edges(buttons,at,queue,&MAP);
             nav.publish_axis(state.x,state.y,at,queue);
         }
-        for _ in 0..vgi_guide(p).min(16){guia(queue,at,FONTE_GAMEINPUT);}
+        let apertos=vgi_guide(p);
+        let guia_baixo=vgi_guide_down(p)!=0;
+        let visto=segurado.apertado();
+        // O toque sai ao soltar (no `Segurado`). Um toque tão rápido que a leitura nunca o
+        // viu apertado só existe na contagem: vale na hora.
+        segurado.update(guia_baixo,qpc(),queue,FONTE_GAMEINPUT);
+        if apertos>0 && !guia_baixo && !visto {guia(queue,at,FONTE_GAMEINPUT);}
         let direction=if state.buttons&0x40!=0{Some(Direction::Up)}else if state.buttons&0x80!=0{Some(Direction::Down)}
             else if state.buttons&0x100!=0{Some(Direction::Left)}else if state.buttons&0x200!=0{Some(Direction::Right)}else{None};
         if let Some(d)=direction {nav.step(d,at,queue)}else{nav.axis(state.x,state.y,at,queue)}
@@ -573,8 +667,10 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         let next=vgi_read(p,&mut state);
         if next<0{break;}
         fresh=next==1;
-        if !fresh {vgi_wait(p,if nav.latched.is_some(){8}else{250});}
+        // Com o guia apertado, acorda a cada 8 ms: é assim que o segurado é medido.
+        if !fresh {vgi_wait(p,if nav.latched.is_some()||guia_baixo{8}else{250});}
     }
+    publicar(Bruto::default());
     nav.publish_axis(0.,0.,qpc(),queue);*nav=Navigator::default();vgi_close(p);true
 }
 
@@ -935,6 +1031,7 @@ unsafe fn run_xinput(
         let mut state = XINPUT_STATE::default();
         let status = match read_extended { Some(read) => read(slot, &mut state), None => XInputGetState(slot, &mut state) };
         if status != 0 {
+            publicar(Bruto::default());
             navigator.release();
             break; // desconectou: volta a procurar
         }
@@ -958,6 +1055,11 @@ unsafe fn run_xinput(
 
         let pad = &state.Gamepad;
         let buttons = pad.wButtons.0 as u32;
+        {
+            let eixo = |v: i16| (v as f32 / 32767.).clamp(-1., 1.);
+            publicar(Bruto { botoes: de_xinput(pad.wButtons.0), lx: eixo(pad.sThumbLX), ly: -eixo(pad.sThumbLY), rx: eixo(pad.sThumbRX), ry: -eixo(pad.sThumbRY),
+                lt: pad.bLeftTrigger as f32 / 255., rt: pad.bRightTrigger as f32 / 255., ligado: true });
+        }
 
         // O direcional de setas tem prioridade sobre o analógico: quem aperta
         // a seta quer uma casa exata, não uma direção interpretada.
@@ -1579,11 +1681,12 @@ fn um_aperto_do_guia_visto_por_duas_escutas_vale_um() {
 }
 
 #[derive(Default)]
-struct GuideEdge(bool);
+struct GuideEdge(bool, Segurado);
 impl GuideEdge {
     fn update(&mut self, down: bool, at: u64, queue: &EventQueue) {
-        if down && !self.0 { guia(queue, at, FONTE_LEITOR); }
+        // O toque sai do `Segurado`, ao soltar.
         self.0 = down;
+        self.1.update(down, at, queue, FONTE_LEITOR);
     }
 }
 fn sony_guide(product: u16, report: &[u8]) -> bool {
@@ -1613,7 +1716,23 @@ mod guide_tests {
     fn one_event_per_press_even_when_xinput_packet_does_not_change() {
         let q = EventQueue::new(); let mut edge = GuideEdge::default();
         for down in [false,true,true,true,false,true] { edge.update(down,1,&q); }
-        assert_eq!(q.pop().unwrap().kind,Kind::Guide);
+        // O toque vale ao soltar: o segundo aperto ainda não soltou.
         assert_eq!(q.pop().unwrap().kind,Kind::Guide); assert!(q.pop().is_none());
+        edge.update(false,2,&q);
+        assert_eq!(q.pop().unwrap().kind,Kind::Guide); assert!(q.pop().is_none());
+    }
+    #[test]
+    fn segurar_vai_direto_para_a_troca_sem_o_menu_rapido() {
+        let q = EventQueue::new(); let mut edge = GuideEdge::default();
+        let ms = |m: f64| (m / 1000.0 * qpc_frequency() as f64) as u64;
+        let base = ms(1_000_000.0);
+        for t in [0.0, 100.0, 300.0, 599.0] { edge.update(true, base + ms(t), &q); }
+        // Ainda apertado e antes dos 600 ms: nada (nem o menu rápido).
+        assert!(q.pop().is_none());
+        edge.update(true, base + ms(610.0), &q);
+        assert_eq!(q.pop().unwrap().kind, Kind::GuideHold);
+        // Soltar depois do segurado não abre o menu rápido.
+        edge.update(false, base + ms(900.0), &q);
+        assert!(q.pop().is_none());
     }
 }

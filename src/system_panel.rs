@@ -540,8 +540,8 @@ pub fn draw(
             top,
             width,
             s(350.),
-            t.background,
-            t.accent,
+            crate::glass::CHAPA,
+            crate::glass::CHAPA_ALTA,
             2.,
             s(22.),
         );
@@ -571,7 +571,6 @@ pub fn draw(
         );
         crate::console_layout::button(
             list,
-            t,
             body,
             left + s(40.),
             top + s(205.),
@@ -586,7 +585,6 @@ pub fn draw(
         list.alvo_foco(left + width * 0.52, top + s(205.), width * 0.42, s(70.), ui.system.approve, |ui, i| ui.system.approve = i == 1, 1);
         crate::console_layout::button(
             list,
-            t,
             body,
             left + width * 0.52,
             top + s(205.),

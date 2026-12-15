@@ -11,6 +11,11 @@ pub enum Page {
     Confirm(PowerAction),
     /// As conquistas do jogo aberto, por cima dele.
     Achievements,
+    /// A troca de aplicativo: o botão Xbox/PS segurado, como no modo Xbox do Windows.
+    /// Fileira 0: os cartões (o da Tungsten primeiro, depois as janelas abertas, da
+    /// mais recente para a mais antiga). Fileira 1: a barra de baixo (Tungsten e área
+    /// de trabalho). Na fileira 1, `pick` guarda o cartão de onde a pessoa desceu.
+    Switcher,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerAction {
@@ -62,6 +67,13 @@ pub enum Action {
     FanToggle(u8),
     /// Abriu a página de conquistas: carregar as do jogo aberto.
     Achievements,
+    /// Troca de aplicativo: ir para o cartão. 0 é a própria Tungsten; `n` é a janela
+    /// `n - 1` da lista.
+    Switch(usize),
+    /// Troca de aplicativo: pedir para fechar a janela do cartão (nunca o 0).
+    CloseWindow(usize),
+    /// Troca de aplicativo: a área de trabalho do Windows (a Tungsten se esconde).
+    Desktop,
 }
 /// As opções do menu rápido, na ordem da tela. EasyFPS e Social sobem para
 /// logo depois do som: com sete linhas à vista, no fim da lista eles ficavam
@@ -120,6 +132,10 @@ pub struct Input {
     /// LB e RB: na página inicial, andam pelas abas do menu do alto.
     pub tab_prev: bool,
     pub tab_next: bool,
+    /// X no Xbox, quadrado no PlayStation: na troca de aplicativo, fecha a janela.
+    pub alternate: bool,
+    /// Quantas janelas a troca de aplicativo tem, sem contar a da Tungsten.
+    pub windows: usize,
 }
 /// Quantas abas o menu do alto tem (Biblioteca, Catálogo, Downloads, Aplicativos,
 /// Amigos); depois delas vêm os ícones (ajustes, desligar, perfil).
@@ -147,6 +163,19 @@ impl State {
         self.confirm_yes = false;
         self.busy = false;
         self.message.clear();
+    }
+    /// A lista da troca de aplicativo mudou (uma janela fechou, a lista foi lida de
+    /// novo): o foco fica dentro dela já, sem esperar o próximo botão. Sem isso, fechar o
+    /// último cartão deixava o carrossel indo para um lugar vazio.
+    pub fn janelas_mudaram(&mut self, windows: usize) {
+        if self.page != Page::Switcher {
+            return;
+        }
+        if self.row == 0 {
+            self.selected = self.selected.min(windows);
+        } else {
+            self.pick = self.pick.min(windows);
+        }
     }
     /// O "não" (ou o B) de uma confirmação: de volta à lista dela, na mesma linha.
     fn sair_da_confirmacao(&mut self, action: PowerAction) {
@@ -201,6 +230,8 @@ impl State {
                     self.selected = quick_index(QuickItem::Achievements);
                 }
                 Page::Confirm(action) => self.sair_da_confirmacao(action),
+                // O B fecha a troca e volta para o que estava na frente, como no Xbox.
+                Page::Switcher => return if playing { Resume } else { Previous },
             }
             return None;
         }
@@ -334,6 +365,43 @@ impl State {
                     ));
                 }
             }
+            Page::Switcher => {
+                let cartoes = input.windows + 1;
+                self.janelas_mudaram(input.windows);
+                if self.row == 1 && input.up > 0 {
+                    self.row = 0;
+                    self.selected = self.pick;
+                } else if self.row == 0 && input.down > 0 {
+                    self.row = 1;
+                    self.pick = self.selected;
+                    self.selected = 0;
+                }
+                if self.row == 0 {
+                    /* OS OMBROS DÃO A VOLTA NAS PONTAS, o direcional para nelas: é o que
+                     * as abas fazem no Início. */
+                    let passo = input.tab_next as i32 - input.tab_prev as i32;
+                    if passo != 0 {
+                        self.selected = (self.selected as i32 + passo).rem_euclid(cartoes as i32) as usize;
+                    }
+                    self.selected = (self.selected.saturating_add(input.right as usize))
+                        .min(cartoes - 1)
+                        .saturating_sub(input.left as usize);
+                    if input.accept {
+                        return Switch(self.selected);
+                    }
+                    if input.alternate && self.selected > 0 {
+                        return CloseWindow(self.selected);
+                    }
+                } else {
+                    self.selected = (self.selected.saturating_add(input.right as usize)).min(1).saturating_sub(input.left as usize);
+                    if input.tab_next || input.tab_prev {
+                        self.selected ^= 1;
+                    }
+                    if input.accept {
+                        return if self.selected == 0 { Switch(0) } else { Desktop };
+                    }
+                }
+            }
             Page::Confirm(action) => {
                 if input.left > 0 {
                     self.confirm_yes = false;
@@ -397,6 +465,38 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn troca_de_aplicativo_anda_escolhe_e_fecha() {
+        let mut s = State::default();
+        s.open(Page::Switcher);
+        let k = |i: Input| Input { windows: 3, ..i };
+        // O cartão da Tungsten é o primeiro, e ele não fecha.
+        assert_eq!(s.step(k(Input { alternate: true, ..Default::default() }), 0, false), Action::None);
+        s.step(k(Input { right: 2, ..Default::default() }), 0, false);
+        assert_eq!(s.selected, 2);
+        assert_eq!(s.step(k(Input { alternate: true, ..Default::default() }), 0, false), Action::CloseWindow(2));
+        // O direcional para na ponta; o RB dá a volta.
+        s.step(k(Input { right: 9, ..Default::default() }), 0, false);
+        assert_eq!(s.selected, 3);
+        s.step(k(Input { tab_next: true, ..Default::default() }), 0, false);
+        assert_eq!(s.selected, 0);
+        s.step(k(Input { tab_prev: true, ..Default::default() }), 0, false);
+        assert_eq!(s.step(k(Input { accept: true, ..Default::default() }), 0, false), Action::Switch(3));
+        // Desce para a barra, escolhe a área de trabalho, sobe de volta no mesmo cartão.
+        s.step(k(Input { down: 1, ..Default::default() }), 0, false);
+        assert_eq!((s.row, s.selected, s.pick), (1, 0, 3));
+        assert_eq!(s.step(k(Input { accept: true, ..Default::default() }), 0, false), Action::Switch(0));
+        s.step(k(Input { right: 1, ..Default::default() }), 0, false);
+        assert_eq!(s.step(k(Input { accept: true, ..Default::default() }), 0, false), Action::Desktop);
+        s.step(k(Input { up: 1, ..Default::default() }), 0, false);
+        assert_eq!((s.row, s.selected), (0, 3));
+        // A janela focada fechou: o foco vai para a última que sobrou.
+        s.step(Input { windows: 1, ..Default::default() }, 0, false);
+        assert_eq!(s.selected, 1);
+        // O B volta ao jogo, ou à tela de antes.
+        assert_eq!(s.step(Input { back: true, ..Default::default() }, 0, true), Action::Resume);
+        assert_eq!(s.step(Input { back: true, ..Default::default() }, 0, false), Action::Previous);
+    }
     #[test]
     fn repeated_back_never_exits_even_with_accept_or_confirm_selected(){
         for page in [Page::Home,Page::Quick,Page::Power,Page::Performance,Page::Confirm(PowerAction::Exit),Page::Confirm(PowerAction::CloseGame)] {

@@ -21,6 +21,17 @@ const ARMAR: Duration = Duration::from_millis(900);
 thread_local! {static ARMADA:Cell<bool>=const{Cell::new(false)};}
 thread_local! {static CHOICE:Cell<bool>=const{Cell::new(false)};static DECISION:Cell<i32>=const{Cell::new(-1)};static SECONDS:Cell<u32>=const{Cell::new(15)};}
 const CLASS: PCWSTR = w!("Vitrine.DisplayConfirm");
+/// A letra da casa, só o peso desta tela. Quem roda isto é o supervisor, que não leva o
+/// código do painel (`text.rs`).
+unsafe fn registrar_letra() {
+    static UMA_VEZ: std::sync::Once = std::sync::Once::new();
+    UMA_VEZ.call_once(|| {
+        let fonte: &[u8] = include_bytes!("../assets/console/fontes/tungsten-sans-medium.ttf");
+        let mut quantas = 0u32;
+        let _ = AddFontMemResourceEx(fonte.as_ptr().cast(), fonte.len() as u32, None, &mut quantas);
+    });
+}
+
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -48,15 +59,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let dc = BeginPaint(h, &mut ps);
             let mut r = RECT::default();
             let _ = GetClientRect(h, &mut r);
-            let brush = CreateSolidBrush(COLORREF(0x001a110e));
+            let brush = CreateSolidBrush(COLORREF(0x000c0c0d));
             FillRect(dc, &r, brush);
             let _ = DeleteObject(brush);
+            registrar_letra();
             let font = CreateFontW(
                 (r.bottom / 35).max(20),
                 0,
                 0,
                 0,
-                500,
+                400,
                 0,
                 0,
                 0,
@@ -65,11 +77,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 CLIP_DEFAULT_PRECIS.0 as u32,
                 CLEARTYPE_QUALITY.0 as u32,
                 0,
-                w!("Segoe UI"),
+                w!("Tungsten Sans Medium"),
             );
             let old = SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00f6eeee));
+            SetTextColor(dc, COLORREF(0x00eef3f6));
             let text=format!("Manter esta configuração de tela?\n\nA tela anterior será restaurada em {} segundos.\n\n{}\n\nDirecional: escolher   A / Enter: confirmar   B / Esc: voltar",SECONDS.with(Cell::get),if CHOICE.with(Cell::get){"Restaurar anterior          [ MANTER ]"}else{"[ RESTAURAR ANTERIOR ]          Manter"});
             let mut text: Vec<u16> = text.encode_utf16().collect();
             r.left = r.right / 8;

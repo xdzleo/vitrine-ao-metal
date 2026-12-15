@@ -21,6 +21,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod shell_link;
+mod alternar;
+mod mouse_controle;
+mod teclado_flutuante;
 mod wake;
 mod fan_nct;
 mod launchbox_fichas;
@@ -298,7 +301,7 @@ fn aplicar_aparelhos(ui: &layout::UiState) {
 
 /// Algum botão, tecla ou rolagem chegou: é o que pula a abertura.
 fn apertou_algo(p: &Pending) -> bool {
-    p.left + p.right + p.up + p.down + p.backspace > 0 || p.accept || p.enter || p.back || p.guide
+    p.left + p.right + p.up + p.down + p.backspace > 0 || p.accept || p.enter || p.back || p.guide || p.guide_hold
         || p.toggle_search || p.settings || p.favorite || p.tab_prev || p.tab_next || p.filter_prev
         || p.filter_next || !p.typed.is_empty() || p.wheel != 0.0 || p.clique.is_some()
 }
@@ -306,7 +309,7 @@ fn apertou_algo(p: &Pending) -> bool {
 /// O aperto que pulou a abertura não chega à tela inicial.
 fn engolir_entrada(p: &mut Pending) {
     p.left = 0; p.right = 0; p.up = 0; p.down = 0; p.backspace = 0;
-    p.accept = false; p.enter = false; p.back = false; p.guide = false; p.guide_at = None;
+    p.accept = false; p.enter = false; p.back = false; p.guide = false; p.guide_at = None; p.guide_hold = false;
     p.toggle_search = false; p.settings = false; p.favorite = false;
     p.tab_prev = false; p.tab_next = false; p.filter_prev = false; p.filter_next = false;
     p.typed.clear(); p.wheel = 0.0; p.mouse = None; p.clique = None;
@@ -349,6 +352,8 @@ unsafe fn outra_tela_em_uso(hwnd:HWND)->bool{
 /// `VITRINE_DIAG=1`: o caminho do botão do guia e da troca de foco vai para o stderr.
 fn diag()->bool{static D:std::sync::OnceLock<bool>=std::sync::OnceLock::new();*D.get_or_init(||std::env::var_os("VITRINE_DIAG").is_some())}
 unsafe fn focus_dashboard(hwnd:HWND) {
+    // A Tungsten volta para a frente: o modo livre (o controle como mouse) acaba.
+    mouse_controle::LIVRE.store(false,std::sync::atomic::Ordering::Release);
     DASHBOARD_REQUESTED.with(|v|v.set(true));
     if diag(){eprintln!("diag foco: pedido; frente={:?} outra_tela={} fundo={}",GetForegroundWindow(),outra_tela_em_uso(hwnd),BACKGROUND_TEST.with(std::cell::Cell::get));}
     if BACKGROUND_TEST.with(std::cell::Cell::get){return;}
@@ -516,6 +521,8 @@ struct Pending {
     enter: bool,
     guide: bool,
     guide_at:Option<u64>,
+    /// O botão central segurado: a troca de aplicativo.
+    guide_hold: bool,
     foreground_changed:bool,
     /// Monitor ligado, desligado, reposicionado ou com outra resolução.
     display_changed:bool,
@@ -731,14 +738,6 @@ float sd_round_box(float2 p, float2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
-// Uma luz difusa como a do modo de brilho, sobre `c`: a mesma conta, sem quadrilátero.
-float3 glow_over(float3 c, float2 p, float2 center, float2 radius, float3 color, float alpha) {
-    float2 q = (p - center) / radius;
-    float fall = saturate(1.0 - dot(q, q));
-    float a = fall * fall * alpha;
-    return color * a + c * (1.0 - a);
-}
-
 float4 shade(VSOut i) {
     float mode = i.params.z;
     // A abertura (modo -1). fill = (progresso do filamento, metal, reflexo, opacidade);
@@ -766,23 +765,12 @@ float4 shade(VSOut i) {
         float a = onde * metal * op;
         return float4((met + fio) * op, a);
     }
-    // O fundo inteiro numa passada (ver `glass::backdrop_with_art`): as cinco camadas
-    // que eram quadriláteros, na mesma ordem e com as mesmas contas.
+    // O fundo: grafite liso, um nada mais claro no alto, com meio nível de ruído para a
+    // passagem não virar faixa numa TV grande.
     if (mode > 13.5 && mode < 14.5) {
-        float2 p = i.t * viewport;
-        float d = i.params.x;
-        float3 light = i.fill.rgb;
-        float3 c = i.border.rgb;
-        c = glow_over(c, p, viewport * float2(lerp(0.12, 0.30, d), lerp(0.05, 0.30, d)), viewport * float2(0.62, 0.80), light, 0.34);
-        c = glow_over(c, p, viewport * float2(lerp(1.02, 0.86, d), lerp(1.00, 0.82, d)), viewport * float2(0.55, 0.70), lerp(light, 1.0, 0.15), 0.20);
-        c = glow_over(c, p, viewport * float2(0.55, 0.45), viewport * 0.40, 1.0, 0.025);
-        float sa = 0.55 * saturate((i.t.y - 0.55) / 0.45);
-        c = i.border.rgb * sa + c * (1.0 - sa);
-        if (i.params.y > 0.0) {
-            float3 art = ambiance.Sample(atlas_sampler, float3(i.t, 0)).rgb;
-            c = art * i.params.y + c * (1.0 - i.params.y);
-        }
-        return float4(c, 1.0);
+        float ruido = frac(sin(dot(floor(i.t * viewport), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+        float alto = 1.0 - i.t.y;
+        return float4(i.fill.rgb * (1.0 + 0.38 * alto * alto) + ruido / 255.0, 1.0);
     }
     if (mode > 9.5 && mode < 10.5) { return notification_art.Sample(atlas_sampler,float3(i.uv,0)) * i.fill.a; }
     if (mode > 8.5 && mode < 9.5) {
@@ -899,7 +887,13 @@ float4 shade(VSOut i) {
     }
 
     float a = col.a * aa;
-    return float4(col.rgb * a, a);
+    float3 cor = col.rgb * a;
+    // Meio nível de ruído nos degradês: no grafite, a passagem inteira cabe em poucos
+    // tons, e sem ele cada tom vira uma faixa visível numa TV grande.
+    if (mode > 1.5) {
+        cor += (frac(sin(dot(floor(i.local), float2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+    }
+    return float4(max(cor, 0.0), a);
 }
 
 // A grade some aos poucos nas bordas da faixa em vez de ser cortada. É uma conta por
@@ -964,7 +958,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         value if value==WM_APP+12 && SESSION_TEST.with(std::cell::Cell::get)=>{
             use input::{Kind,Direction};
             let kind=match w.0 {0=>Kind::Accept,1=>Kind::Back,2=>Kind::Alternate,3=>Kind::Search,4=>Kind::TabPrev,5=>Kind::TabNext,
-                6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,12=>Kind::FilterPrev,13=>Kind::FilterNext,
+                6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,12=>Kind::FilterPrev,13=>Kind::FilterNext,14=>Kind::GuideHold,
                 11=>Kind::Axis{x:(l.0 as i16) as f32/32767.,y:((l.0>>16) as i16) as f32/32767.},_=>return LRESULT(0)};
             PENDING.with(|p|{let mut p=p.borrow_mut();p.bridge_test=Some(kind);
                 if w.0!=11 && l.0>0 {p.diagnostic_sequence=l.0 as u64;}});LRESULT(0)
@@ -1362,7 +1356,7 @@ fn fila_de_exemplo(n: usize) -> Vec<layout::DownloadRow> {
             0.18,
             "",
             "",
-            "sem espaco no disco — tento de novo em 48 s",
+            "sem espaço no disco — tento de novo em 48 s",
         ),
         ("SEM SEEDERS", 2, 0.0, "", "", "ninguem tem isso para te dar"),
         ("PRONTA", 1, 1.0, "", "", ""),
@@ -2337,7 +2331,7 @@ unsafe fn run() -> windows::core::Result<()> {
         &D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: atlas.side as u64,
-            Height: atlas.side,
+            Height: atlas.altura,
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT_R8_UNORM,
@@ -2425,13 +2419,13 @@ unsafe fn run() -> windows::core::Result<()> {
     // A cópia para a memória de vídeo passa por um buffer intermediário com o
     // passo de linha alinhado em 256 bytes, que é o que o DirectX exige.
     let row_pitch = (atlas.side as usize + 255) & !255;
-    let upload_bytes = row_pitch * atlas.side as usize;
+    let upload_bytes = row_pitch * atlas.altura as usize;
     mem_mark("antes do envio do atlas");
     let atlas_upload = create_upload_buffer(&device, upload_bytes as u64)?;
 
     let mut mapped = std::ptr::null_mut();
     atlas_upload.Map(0, None, Some(&mut mapped))?;
-    for row in 0..atlas.side as usize {
+    for row in 0..atlas.altura as usize {
         std::ptr::copy_nonoverlapping(
             atlas.coverage.as_ptr().add(row * atlas.side as usize),
             (mapped as *mut u8).add(row * row_pitch),
@@ -2698,7 +2692,7 @@ unsafe fn run() -> windows::core::Result<()> {
         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
             Format: DXGI_FORMAT_R8_UNORM,
             Width: atlas.side,
-            Height: atlas.side,
+            Height: atlas.altura,
             Depth: 1,
             RowPitch: row_pitch as u32,
         },
@@ -2883,7 +2877,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let boot_device = since_process_start_ms();
     boot_mark("fim do preparo");
     /* ---------------- estado ---------------- */
-    let theme = Theme::omakade_dark();
+    let theme = Theme::tungsten();
 
     /* OS JOGOS INSTALADOS ENTRAM ANTES DO PRIMEIRO QUADRO, e não depois.
      *
@@ -2982,6 +2976,11 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut ui = UiState::default();
     if open_home || (!open_library&&!sample_library&&scroll_seconds==0&&!repro_scroll&&header_focus.is_none()) {ui.screen=layout::Screen::Console;}
     if open_quick {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);}
+    // A troca de aplicativo com janelas inventadas: só para fotografar a tela.
+    if shot.is_some() && std::env::args().any(|a| a == "--trocar-exemplo") {
+        ui.janelas = ["Vodka Launcher", "Navegador", "Explorador de Arquivos"].iter().map(|t| alternar::Janela { hwnd: 0, titulo: (*t).into(), icone: String::new(), slot: -1 }).collect();
+        ui.screen = layout::Screen::Console; ui.console.open(console_model::Page::Switcher); ui.console.selected = 1;
+    }
     // Captura do menu rápido com um jogo de ReShade aberto (`--shot ... --quick-menu --overlay-exemplo`).
     if open_quick && shot.is_some() && std::env::args().any(|a| a == "--overlay-exemplo") { ui.running_name="Sekiro™: Shadows Die Twice".into(); ui.overlay_jogo=true; ui.console.selected=console_model::quick_index(console_model::QuickItem::Overlay); }
     ui.console_art = console_ready;
@@ -3937,6 +3936,13 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut dirty = true;
     let _foreground_watch=console_guard::ForegroundWatch::new(hwnd,background_test);
     let mut game_window:Option<bridge_model::Target>=None;
+    // A troca de aplicativo: a lista de janelas lida em segundo plano, e as imagens ao vivo.
+    let (janelas_tx,janelas_rx)=std::sync::mpsc::channel::<Vec<alternar::Janela>>();
+    let mut miniaturas=alternar::Miniaturas::default();
+    /* O MODO LIVRE: o controle vira mouse e teclado nos aplicativos (ver `mouse_controle`).
+     * O teclado dele é uma janela própria por cima do aplicativo (`teclado_flutuante`):
+     * a Tungsten não aparece. */
+    if !background_test {mouse_controle::iniciar(hwnd);}
     let mut resume_request:Option<console_guard::Resume>=None;
     /* A RETOMADA AUTOMÁTICA (o jogo acabou de abrir, voltou de uma janela por
      * cima, a Vitrine reiniciou): falhar não traz a dashboard para a frente,
@@ -4602,7 +4608,10 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        if PENDING.with(|p|std::mem::take(&mut p.borrow_mut().foreground_changed)) && !background_test {
+        /* NO MODO LIVRE A GUARDA DORME: a pessoa escolheu o aplicativo (ou a área de
+         * trabalho), e a janela da frente não é "estranha". Antes, escolher o Firefox na
+         * troca de aplicativo trazia a Tungsten de volta na hora. */
+        if PENDING.with(|p|std::mem::take(&mut p.borrow_mut().foreground_changed)) && !background_test && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire) {
             // Registered launcher/authentication workflows retain their native
             // windows. During normal console/game operation, foreign windows
             // cannot leave the user on the desktop. UAC remains OS-owned.
@@ -5423,8 +5432,12 @@ unsafe fn run() -> windows::core::Result<()> {
          * e só com a dashboard à vista e sem janela enquadrada (essa já tem o fechar dela). */
         if aviso_olhado.elapsed() >= std::time::Duration::from_millis(200) {
             aviso_olhado = Instant::now();
+            /* NA TROCA DE APLICATIVO, NÃO: lá o LB e o RB andam nos cartões, e cada par rápido
+             * fechava (e na segunda vez minimizava) a janela "sempre no topo" da frente. As
+             * janelas da troca são da pessoa, não avisos. */
+            let na_troca = ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Switcher;
             let livre = !background_test && shot.is_none() && launcher_stage.is_none() && ui.screen != layout::Screen::UiBridge
-                && !bridge.fallback() && VISIVEL.with(std::cell::Cell::get) && !IsIconic(hwnd).as_bool();
+                && !na_troca && !bridge.fallback() && VISIVEL.with(std::cell::Cell::get) && !IsIconic(hwnd).as_bool();
             let fora: Vec<HWND> = game_window.iter().map(bridge_win::hwnd).collect();
             let novo = if livre { aviso::por_cima(hwnd, &fora) } else { None };
             let rotulo = novo.as_ref().map(aviso::Aviso::rotulo).unwrap_or_default();
@@ -5461,7 +5474,17 @@ unsafe fn run() -> windows::core::Result<()> {
             /* MENU MINIMIZA A JANELA APRESENTADA. Fechar não pode ser a única saída:
              * a janela vai para a barra de tarefas, aberta, e a tela volta ao console. */
             if launcher_stage.is_some() && ui.keyboard.is_none() && event.kind==input::Kind::Menu { minimize_popup=true; continue; }
-            if bridge.fallback() && !matches!(event.kind,input::Kind::Guide|input::Kind::ControllerChanged(_)) {
+            /* NO MODO LIVRE O CONTROLE É DO MOUSE: a Tungsten só escuta o botão dela. Sem isso,
+             * cada botão na área de trabalho trazia a Tungsten de volta. */
+            if mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire) && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                continue;
+            }
+            /* NA JANELA APRESENTADA EM MODO MOUSE, o mouse e o teclado são os do controle
+             * (`mouse_controle`); o assistente fica com LB, RB (rolar, fechar) e Menu (minimizar). */
+            if mouse_controle::NO_ASSISTENTE.load(std::sync::atomic::Ordering::Acquire) && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)|input::Kind::TabPrev|input::Kind::TabNext|input::Kind::Menu) {
+                continue;
+            }
+            if bridge.fallback() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 bridge.send(if matches!(event.kind,input::Kind::Search){ui_bridge::Command::BeginText}else{ui_bridge::Command::Input(event.kind)}); continue;
             }
             /* COM A OUTRA TELA EM USO, o controle vale sem o foco: os botões andam na
@@ -5471,7 +5494,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 && ui.screen != layout::Screen::UiBridge && !bridge.fallback()
                 && (active_game.is_none() || DASHBOARD_REQUESTED.with(std::cell::Cell::get))
                 && outra_tela_em_uso(hwnd);
-            if !sem_foco_ok && !background_test && !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::ControllerChanged(_)) {
+            if !sem_foco_ok && !background_test && !VISIVEL.with(std::cell::Cell::get) && !matches!(event.kind, input::Kind::Guide | input::Kind::GuideHold | input::Kind::ControllerChanged(_)) {
                 /* O CONTROLE É DO CONSOLE. Com duas telas, o foco do Windows
                  * pode estar na outra (mouse e teclado lá) enquanto a Vitrine
                  * está na tela dela: sem jogo aberto, um botão do controle traz
@@ -5500,6 +5523,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             match event.kind {
                 input::Kind::Guide => {if diag(){eprintln!("diag guia: evento; tela={:?} pedida={}",ui.screen,DASHBOARD_REQUESTED.with(std::cell::Cell::get));}pending.guide=true;pending.guide_at=Some(event.at);},
+                input::Kind::GuideHold => {if diag(){eprintln!("diag guia: segurado; tela={:?}",ui.screen);}pending.guide_hold=true;},
                 input::Kind::ControllerChanged(family) => ui.controller = family,
                 input::Kind::Move(input::Direction::Up) => pending.up += 1,
                 input::Kind::Move(input::Direction::Down) => pending.down += 1,
@@ -5710,6 +5734,44 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
         }
+        /* O BOTÃO SEGURADO ABRE A TROCA DE APLICATIVO, como no modo Xbox do Windows. O
+         * aperto do mesmo botão já abriu o menu rápido (ele não espera soltar, para não
+         * atrasar o menu); a troca toma o lugar dele, e o B dela volta para onde a pessoa
+         * estava antes do aperto. */
+        if std::mem::take(&mut pending.guide_hold) {
+            use console_model::Page;
+            // Uma janela apresentada pelo assistente sai do caminho, como no toque do botão.
+            if ui.screen==layout::Screen::UiBridge || bridge.fallback() || launcher_stage.is_some() {
+                launcher_stage=None;ui.bridge.stage=None;bridge.send(ui_bridge::Command::Dismiss);
+                ui.screen=layout::Screen::Console;
+            }
+            aviso_atual=None;ui.aviso_janela.clear();
+            if ui.screen!=layout::Screen::Console {ui.console_previous=ui.screen;}
+            else if !matches!(ui.console.page,Page::Quick|Page::Switcher) {ui.console_previous=layout::Screen::Console;}
+            ui.screen=layout::Screen::Console;ui.console.open(Page::Switcher);ui.keyboard=None;
+            // A lista sai já (é rápida); os ícones que ainda não existem chegam depois.
+            icon_array.arte_nova();
+            ui.janelas=alternar::listar(hwnd);
+            for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {j.slot=icon_array.pedir(&j.icone);}
+            alternar::pedir(hwnd,janelas_tx.clone(),0);
+            focus_dashboard(hwnd);dirty=true;
+            pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
+        }
+        // O que o mouse do controle precisa saber da Tungsten: o jogo dela nunca é mexido, e
+        // com o assistente no controle (janela apresentada) o mouse é o dele.
+        mouse_controle::JOGO_PID.store(game_window.as_ref().map_or(0,|g|g.pid),std::sync::atomic::Ordering::Release);
+        mouse_controle::ASSISTENTE.store(bridge.fallback()||launcher_stage.is_some(),std::sync::atomic::Ordering::Release);
+        /* A LISTA DA TROCA DE APLICATIVO chegou de novo (os ícones novos já estão no cache,
+         * ou uma janela fechou). Só vale com a troca aberta. */
+        while let Ok(lista)=janelas_rx.try_recv() {
+            if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Switcher {
+                icon_array.arte_nova();
+                ui.janelas=lista;
+                ui.console.janelas_mudaram(ui.janelas.len());
+                for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {j.slot=icon_array.pedir(&j.icone);}
+                dirty=true;
+            }
+        }
         if ui.screen==layout::Screen::UiBridge && ui.keyboard.is_none() && ui.bridge.stage.is_none() {
             bridge_input(&pending,&mut ui,&bridge,&sessions,last_game.as_ref(),hwnd);
             pending=Pending {quit:pending.quit,..Default::default()};
@@ -5730,9 +5792,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
             }
             if console_action==console_model::Action::None {
-                console_action=if pending.settings{console_model::Action::Settings}else{ui.console.step(console_model::Input{
+                let na_troca=ui.console.page==console_model::Page::Switcher;
+                console_action=if pending.settings&&!na_troca{console_model::Action::Settings}else{ui.console.step(console_model::Input{
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
-                    tab_prev:pending.tab_prev,tab_next:pending.tab_next,
+                    tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,windows:ui.janelas.len(),
                 },ui.home_count,active_game.is_some())};
             }
             if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
@@ -5834,9 +5897,48 @@ unsafe fn run() -> windows::core::Result<()> {
                     dirty=true;
                 },
                 Action::Resume=>{if active_game.is_some(){resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);FOCUS_RETURN.with(|v|v.set(None));sessions.send(game_session::Command::Resume);}}
-                Action::Previous=>{
+                Action::Previous|Action::Switch(0)=>{
                     ui.screen=ui.console_previous;
                     if ui.screen==layout::Screen::Console{ui.console.open(console_model::Page::Home);}
+                }
+                /* OUTRO APLICATIVO NA FRENTE. O jogo da sessão volta pelo caminho do Voltar ao
+                 * jogo (é ele que cuida da tela cheia); o resto, direto. A Tungsten fica atrás,
+                 * na tela de antes, e o botão do guia a traz de volta como sempre. */
+                Action::Switch(i)=>{
+                    if let Some(janela)=ui.janelas.get(i-1).cloned(){
+                        let do_jogo=game_window.as_ref().is_some_and(|g|g.hwnd as usize==janela.hwnd);
+                        resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);FOCUS_RETURN.with(|v|v.set(None));
+                        ui.screen=ui.console_previous;
+                        if ui.screen==layout::Screen::Console{ui.console.open(console_model::Page::Home);}
+                        if do_jogo&&active_game.is_some(){
+                            sessions.send(game_session::Command::Resume);
+                        } else {
+                            jogo_sem_foco::menu(false);
+                            mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                            if !alternar::trazer(janela.hwnd,hwnd){ui.status=format!("O Windows não deixou trazer \"{}\" para a frente",janela.titulo);}
+                        }
+                    }
+                }
+                /* X FECHA O APLICATIVO DO CARTÃO: o mesmo pedido do X da janela. Ele sai da
+                 * lista já, e a lista é lida de novo daqui a pouco: o programa que perguntou
+                 * se salva continua aberto, e volta. */
+                Action::CloseWindow(i)=>{
+                    if i>=1&&i<=ui.janelas.len(){
+                        let janela=ui.janelas.remove(i-1);
+                        ui.console.janelas_mudaram(ui.janelas.len());
+                        alternar::fechar(janela.hwnd);
+                        alternar::pedir(hwnd,janelas_tx.clone(),700);
+                    }
+                }
+                // A área de trabalho: a Tungsten se esconde, como o Minimizar da energia.
+                Action::Desktop=>{
+                    ui.console.open(console_model::Page::Home);ui.screen=layout::Screen::Console;
+                    jogo_sem_foco::menu(false);miniaturas.limpar();
+                    resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
+                    mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                    let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+                    let _=ShowWindow(hwnd,SW_HIDE);
+                    ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));
                 }
                 Action::Game(position)=>{
                     if let Some(&game)=ui.home_games.get(position).filter(|&&i|(i as usize)<lib.len()){
@@ -5863,6 +5965,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             jogo_sem_foco::menu(false);
                             let _=ShowWindow(hwnd,SW_HIDE);
                             ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));
+                            mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                         }
                         PowerAction::Shutdown|PowerAction::Restart=>{
                             let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(action).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
@@ -8321,6 +8424,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     if *slot < 0 { *slot = icon_array.slice_of(url); }
                 }
             }
+            // E os ícones da troca de aplicativo.
+            for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {
+                if trocaram||j.slot<0 { j.slot = icon_array.slice_of(&j.icone); }
+            }
             // E as fotos dos amigos na tela também.
             if ui.screen == layout::Screen::Social {
                 if trocaram {
@@ -8671,6 +8778,13 @@ unsafe fn run() -> windows::core::Result<()> {
 
         cpu_times.push(cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
         if frame == 0 { boot_mark("quadro 0 gravado"); }
+        /* AS IMAGENS AO VIVO DA TROCA DE APLICATIVO andam junto com os cartões: o mesmo
+         * desenho, no mesmo quadro. Fora da troca, nenhuma fica registrada. */
+        if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Switcher&&!background_test {
+            miniaturas.mostrar(hwnd,&console_layout::previas(&ui,width as f32,height as f32));
+        } else if !miniaturas.vazia() {
+            miniaturas.limpar();
+        }
         if !background_test {swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;}
         if frame == 0 { boot_mark("Present voltou"); }
         if frame == 0 && abertura.ativa() {
@@ -8958,7 +9072,7 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
     // Sans-serif nativa, rasterizada uma vez por tamanho: sem fonte remota
     // ou rasterização adicional no caminho de navegação.
     let cache = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Vitrine").join("atlas.bin"));
-    let atlas = text::load_or_build(&["Segoe UI", "Arial"], &keys, cache.as_deref())?;
+    let atlas = text::load_or_build(&[text::FAMILIA, "Segoe UI", "Arial"], &keys, cache.as_deref())?;
     Ok((atlas, fonts))
 }
 
@@ -10443,7 +10557,7 @@ fn bench_settings(iterations: usize) -> windows::core::Result<()> {
     let (width,height) = (3840.0,2160.0);
     let iterations = iterations.clamp(100,1_000_000);
     let (atlas,fonts) = build_atlas(width)?;
-    let theme = Theme::omakade_dark();
+    let theme = Theme::tungsten();
     let lib = library::Library::default();
     let mut ui = UiState { screen:layout::Screen::Settings, controller_art:true,
         settings_focus:settings_screen::Focus::Actions, ..Default::default() };
@@ -10508,7 +10622,7 @@ fn bench_layout(iterations: usize) -> windows::core::Result<()> {
     let height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
 
     let (atlas, fonts) = build_atlas(width)?;
-    let theme = Theme::omakade_dark();
+    let theme = Theme::tungsten();
     let lib = library::placeholder(PLACEHOLDER_GAMES);
     let order = lib.sorted_by_title();
     let ui = UiState::default();
@@ -10984,7 +11098,7 @@ unsafe fn borrow_root(
 /// entre título, rótulo e número em qualquer monitor, que é o que faz a tela
 /// parecer a mesma em vez de parecer parecida.
 fn detail_px(width: f32, reference: f32) -> u32 {
-    (reference * (width / 1600.0)).round().clamp(8.0, 120.0) as u32
+    (reference * (width / 1600.0)).round().clamp(8.0, 190.0) as u32
 }
 
 /// Uma conquista de exemplo, para a ficha ter o que mostrar sem conta ligada.

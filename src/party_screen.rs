@@ -1,4 +1,4 @@
-//! A PÍLULA DA PARTY DO XBOX, por cima de qualquer tela enquanto a party existe: quem
+//! A FAIXA DA PARTY DO XBOX, por cima de qualquer tela enquanto a party existe: quem
 //! está nela, se o áudio conectou e como está o microfone. Na tela de amigos ela diz
 //! também os botões (X convida ou liga/desliga o microfone, Y sai).
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
     settings_screen::symbol,
     system_icons as icon,
     text::Atlas,
-    theme::{alpha, Theme},
+    theme::Theme,
 };
 
 /// O nome de quem está na party: o gamertag da lista de amigos, ou "Jogador Xbox".
@@ -66,11 +66,10 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
     let dw = if dica.is_empty() { 0.0 } else { micro.measure(dica) + 28.0 * s };
     let w = 14.0 * s + dot + 16.0 * s + tw + mw + dw + 26.0 * s;
     let (x, y) = ((width - w) * 0.5, 104.0 * s);
-    list.glass(x, y, w, h, alpha(glass::INK, 0.9), alpha(cor, 0.75), 1.6 * s, h * 0.5);
+    list.rect(x, y, w, h, glass::CHAPA_ALTA, h * 0.5);
     let (bx, by) = (x + 14.0 * s, y + (h - dot) * 0.5);
-    list.rect(bx, by, dot, dot, alpha(cor, 0.9), dot * 0.5);
     let glifo = if ui.party.sem_mic || ui.party.mudo { icon::MUTE } else { icon::VOLUME };
-    symbol(list, icons, glifo, bx + dot * 0.22, by + dot * 0.22, dot * 0.56, glass::TEXT);
+    symbol(list, icons, glifo, bx + dot * 0.14, by + dot * 0.14, dot * 0.72, cor);
     let mut tx = bx + dot + 16.0 * s;
     text(list, body, tx, y + (h - body.line_height) * 0.5, &titulo, tw + 1.0, glass::TEXT);
     tx += tw + 24.0 * s;

@@ -127,17 +127,17 @@ impl Erro {
 
     pub fn frase(&self) -> String {
         match self {
-            Erro::Rede(_) => "nao consegui falar com o Real-Debrid".into(),
+            Erro::Rede(_) => "não consegui falar com o Real-Debrid".into(),
             Erro::Recusado { msg, .. } if !msg.is_empty() => {
                 format!("o Real-Debrid recusou: {msg}")
             }
             Erro::Recusado { http, .. } => format!("o Real-Debrid recusou ({http})"),
             Erro::SemToken => "sua conta do Real-Debrid precisa entrar de novo".into(),
-            Erro::NaoPremium => "esta conta do Real-Debrid nao e premium".into(),
-            Erro::Bloqueada => "sua conta do Real-Debrid esta trancada".into(),
+            Erro::NaoPremium => "esta conta do Real-Debrid não é premium".into(),
+            Erro::Bloqueada => "sua conta do Real-Debrid está trancada".into(),
             Erro::Devagar => "muitos pedidos ao Real-Debrid; esperando".into(),
-            Erro::Cheia => "sua conta do Real-Debrid esta cheia".into(),
-            Erro::NaoAchei => "o Real-Debrid nao tem mais esse torrent".into(),
+            Erro::Cheia => "sua conta do Real-Debrid está cheia".into(),
+            Erro::NaoAchei => "o Real-Debrid não tem mais esse torrent".into(),
         }
     }
 }
@@ -244,8 +244,8 @@ impl Status {
     /// A frase que a linha da fila mostra.
     pub fn frase(self) -> &'static str {
         match self {
-            Status::MagnetConversion => "LENDO O MAGNETICO",
-            Status::MagnetError => "O MAGNETICO NAO PRESTA",
+            Status::MagnetConversion => "LENDO O MAGNÉTICO",
+            Status::MagnetError => "O MAGNÉTICO NÃO PRESTA",
             Status::WaitingFilesSelection => "ESCOLHENDO OS ARQUIVOS",
             Status::Queued => "NA FILA DO REAL-DEBRID",
             Status::Downloading => "PREPARANDO NO REAL-DEBRID",
@@ -327,13 +327,13 @@ pub struct Conta {
 /// conta.
 pub fn parse_info(body: &[u8]) -> Result<Info, &'static str> {
     let bruto: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "a resposta nao e um JSON")?;
+        serde_json::from_slice(body).map_err(|_| "a resposta não é um JSON")?;
     let valor = match &bruto {
         serde_json::Value::Array(itens) => itens.first().ok_or("lista vazia")?,
         outro => outro,
     };
     if !valor.is_object() {
-        return Err("a resposta nao e um objeto");
+        return Err("a resposta não é um objeto");
     }
     Ok(info_de_valor(valor))
 }
@@ -341,8 +341,8 @@ pub fn parse_info(body: &[u8]) -> Result<Info, &'static str> {
 /// Interpreta o corpo de `/torrents` — a listagem.
 pub fn parse_lista(body: &[u8]) -> Result<Vec<Info>, &'static str> {
     let bruto: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "a resposta nao e um JSON")?;
-    let itens = bruto.as_array().ok_or("a listagem nao e um array")?;
+        serde_json::from_slice(body).map_err(|_| "a resposta não é um JSON")?;
+    let itens = bruto.as_array().ok_or("a listagem não é um array")?;
     Ok(itens.iter().map(info_de_valor).collect())
 }
 
@@ -423,14 +423,14 @@ fn info_de_valor(valor: &serde_json::Value) -> Info {
 
 pub fn parse_unrestrict(body: &[u8]) -> Result<Unrestricted, &'static str> {
     let valor: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "a resposta nao e um JSON")?;
+        serde_json::from_slice(body).map_err(|_| "a resposta não é um JSON")?;
     let download = valor
         .get("download")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
     if download.is_empty() {
-        return Err("o Real-Debrid nao devolveu endereco");
+        return Err("o Real-Debrid não devolveu endereço");
     }
     Ok(Unrestricted {
         filename: valor
@@ -449,7 +449,7 @@ pub fn parse_unrestrict(body: &[u8]) -> Result<Unrestricted, &'static str> {
 
 pub fn parse_conta(body: &[u8]) -> Result<Conta, &'static str> {
     let valor: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "a resposta nao e um JSON")?;
+        serde_json::from_slice(body).map_err(|_| "a resposta não é um JSON")?;
     let tipo = valor
         .get("type")
         .and_then(serde_json::Value::as_str)
@@ -878,7 +878,7 @@ pub struct Device {
 
 pub fn parse_device(body: &[u8]) -> Result<Device, &'static str> {
     let valor: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "a resposta nao e um JSON")?;
+        serde_json::from_slice(body).map_err(|_| "a resposta não é um JSON")?;
     let texto = |chave: &str| {
         valor
             .get(chave)
@@ -889,7 +889,7 @@ pub fn parse_device(body: &[u8]) -> Result<Device, &'static str> {
     let device_code = texto("device_code");
     let user_code = texto("user_code");
     if device_code.is_empty() || user_code.is_empty() {
-        return Err("o Real-Debrid nao devolveu codigo");
+        return Err("o Real-Debrid não devolveu código");
     }
     Ok(Device {
         device_code,
@@ -977,14 +977,14 @@ pub struct Tokens {
 
 pub fn parse_tokens(body: &[u8]) -> Result<Tokens, &'static str> {
     let valor: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "a resposta nao e um JSON")?;
+        serde_json::from_slice(body).map_err(|_| "a resposta não é um JSON")?;
     let access = valor
         .get("access_token")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
     if access.is_empty() {
-        return Err("o Real-Debrid nao devolveu token");
+        return Err("o Real-Debrid não devolveu token");
     }
     Ok(Tokens {
         access,

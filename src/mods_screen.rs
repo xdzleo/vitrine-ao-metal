@@ -33,8 +33,8 @@ use crate::{
 /// Quantas linhas os gatilhos pulam.
 const SALTO: usize = 6;
 /// A cor do Nexus (o laranja deles), para a tela ter cara de lugar.
-const LARANJA: Color = [0.953, 0.565, 0.176, 1.0];
-const VERDE: Color = [0.55, 0.92, 0.68, 1.0];
+const LARANJA: Color = glass::BRASA;
+const VERDE: Color = [0.435, 0.792, 0.541, 1.0];
 
 /// O que a tela pede ao laço (que é quem fala com o serviço).
 #[derive(Clone, Debug, PartialEq)]
@@ -512,10 +512,10 @@ fn foto(list: &mut QuadList, fonte: &crate::text::Font, t: &Tela, m: &Mod, url: 
     match pronta(url).or_else(|| pronta(&m.miniatura)) {
         Some(fatia) => list.cover_uv(x, y, w, h, fatia as u32, raio, recorte()),
         None => {
-            list.rect(x, y, w, h, alpha(mix_color(LARANJA, glass::WHITE, 0.5), 0.10), raio);
+            list.rect(x, y, w, h, crate::layout::cover_colors(&m.nome).0, raio);
             let inicial: String = m.nome.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
             if fonte.line_height <= h {
-                list.text(fonte, x + (w - fonte.measure(&inicial)) * 0.5, y + (h - fonte.line_height) * 0.5, &inicial, alpha(glass::WHITE, 0.45));
+                list.text(fonte, x + (w - fonte.measure(&inicial)) * 0.5, y + (h - fonte.line_height) * 0.5, &inicial, alpha(glass::TEXT, 0.75));
             }
         }
     }
@@ -524,7 +524,7 @@ fn foto(list: &mut QuadList, fonte: &crate::text::Font, t: &Tela, m: &Mod, url: 
 pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
     let f = frame(width, height);
     let s = f.s;
-    glass::backdrop_with_art(list, width, height, LARANJA, 0.45, if ui.console_art { 0.12 } else { 0.0 });
+    glass::backdrop(list, width, height);
     top_bar(list, theme, atlas, fonts, ui, f);
     let t = &ui.mods;
     let r = &t.r;
@@ -533,13 +533,12 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
     let icons = atlas.font(fonts.system_icons);
-    let destaque = mix_color(LARANJA, glass::WHITE, 0.35);
+    let destaque = LARANJA;
     let bottom = height - (FOOT_GAP + FOOT_H + 18.0) * s;
 
     /* ---------------- o cabeçalho: onde estou, de que jogo, a conta ---------------- */
     let top = 128.0 * s;
-    list.tracked_text(micro_bold, f.x, top, "NEXUS MODS", destaque, 3.0 * s);
-    text(list, title, f.x, top + 26.0 * s, &r.jogo, f.w * 0.56, glass::TEXT);
+    text(list, title, f.x, top, &r.jogo, f.w * 0.56, glass::TEXT);
     let conta = match (&r.conta, r.tem_chave) {
         (Some(c), _) if c.premium => format!("{} · Premium: baixa direto", c.nome),
         (Some(c), _) => format!("{} · conta gratuita: o download passa por um clique no site", c.nome),
@@ -553,28 +552,29 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     symbol(list, icons, icon::ACCOUNT, cx - 30.0 * s, top + 2.0 * s, 22.0 * s, if r.tem_chave { VERDE } else { glass::FAINT });
 
     // A ordem (as quatro, com a que vale acesa), o total e a busca.
-    let oy = top + 26.0 * s + title.line_height + 14.0 * s;
+    let oy = top + title.line_height + 16.0 * s;
     let mut ox = f.x;
     for (i, o) in Ordem::TODAS.iter().enumerate() {
         let rotulo = o.rotulo();
-        let w = micro_bold.measure(rotulo) + 36.0 * s;
-        let h = micro_bold.line_height + 16.0 * s;
+        let w = body.measure(rotulo);
         let acesa = i == t.ordem;
-        list.rect(ox, oy, w, h, if acesa { alpha(LARANJA, 0.92) } else { alpha(glass::WHITE, 0.07) }, h * 0.5);
-        list.text(micro_bold, ox + 18.0 * s, oy + 8.0 * s, rotulo, if acesa { glass::INK } else { glass::SOFT });
-        ox += w + 10.0 * s;
+        list.text(body, ox, oy, rotulo, if acesa { glass::TEXT } else { glass::SOFT });
+        if acesa {
+            list.rect(ox, oy + body.line_height + 5.0 * s, w, 5.0 * s, LARANJA, 2.5 * s);
+        }
+        ox += w + 36.0 * s;
     }
-    ox += 16.0 * s;
     let resumo = if r.dominio.is_empty() {
         String::new()
     } else if !t.busca.is_empty() {
-        format!("Busca: {} · {} mods", t.busca, milhares(r.total))
+        format!("Busca: {} · {} mods no Nexus Mods", t.busca, milhares(r.total))
     } else {
-        format!("{} mods{}", milhares(r.total), if r.carregando { " · carregando…" } else { "" })
+        format!("{} mods no Nexus Mods{}", milhares(r.total), if r.carregando { " · carregando…" } else { "" })
     };
-    text(list, body, ox, oy + 2.0 * s, &resumo, f.x + f.w - ox, if t.busca.is_empty() { glass::SOFT } else { destaque });
+    let resumo = body.elide(&resumo, f.x + f.w - ox);
+    list.text(body, f.x + f.w - body.measure(&resumo), oy, &resumo, if t.busca.is_empty() { glass::SOFT } else { destaque });
 
-    let y0 = oy + micro_bold.line_height + 16.0 * s + 22.0 * s;
+    let y0 = oy + body.line_height + 34.0 * s;
     let altura = bottom - y0;
     let lista_w = 780.0 * s;
     let painel_x = f.x + lista_w + 40.0 * s;
@@ -582,7 +582,6 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     /* ---------------- sem lista: procurando, sem página, sem resultado ---------------- */
     if r.mods.is_empty() {
-        glass::panel(list, f.x, y0, f.w, 240.0 * s, 28.0 * s, s);
         let (titulo, dica) = if r.procurando {
             ("Procurando este jogo no Nexus Mods…".to_string(), "Só um instante.".to_string())
         } else if r.dominio.is_empty() {
@@ -596,13 +595,13 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         } else {
             ("Nenhum mod para este jogo".to_string(), "O Nexus Mods ainda não tem mods publicados para ele.".to_string())
         };
-        text(list, title, f.x + 48.0 * s, y0 + 52.0 * s, &titulo, f.w - 96.0 * s, glass::TEXT);
-        for (i, linha) in body.wrap(&dica, f.w - 96.0 * s, 2).iter().enumerate() {
-            list.text(body, f.x + 48.0 * s, y0 + 124.0 * s + i as f32 * (body.line_height + 4.0 * s), linha, glass::SOFT);
+        text(list, title, f.x, y0 + 40.0 * s, &titulo, f.w, glass::TEXT);
+        for (i, linha) in body.wrap(&dica, f.w, 2).iter().enumerate() {
+            list.text(body, f.x, y0 + 50.0 * s + title.line_height + i as f32 * (body.line_height + 4.0 * s), linha, glass::SOFT);
         }
         if !t.aviso.is_empty() || !r.resultado.is_empty() {
             let (msg, cor) = if !t.aviso.is_empty() { (&t.aviso, glass::SOFT) } else { (&r.resultado, if r.erro { glass::DANGER } else { VERDE }) };
-            text(list, micro, f.x + 48.0 * s, y0 + 200.0 * s, msg, f.w - 96.0 * s, cor);
+            text(list, micro, f.x, y0 + 190.0 * s, msg, f.w, cor);
         }
         footer(list, atlas, fonts, ui, f, height, LARANJA, &t.legendas());
         return;
@@ -617,10 +616,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let primeiro = sel.saturating_sub(cabem.saturating_sub(1)).min(n.saturating_sub(cabem));
     for (k, m) in r.mods.iter().enumerate().skip(primeiro).take(cabem) {
         let y = y0 + (k - primeiro) as f32 * passo;
-        glass::panel(list, f.x, y, lista_w, linha_h, 22.0 * s, s);
-        if k == sel {
-            glass::lens(list, f.x, y, lista_w, linha_h, 22.0 * s, 1.0, LARANJA, s);
-        }
+        let e = if k == sel { 1.0 } else { 0.0 };
+        glass::lens(list, f.x, y, lista_w, linha_h, 22.0 * s, e);
         list.alvo_clique(f.x, y, lista_w, linha_h, k == sel, |ui, i| ui.mods.sel = i, k);
         let mh = linha_h - 16.0 * s;
         let mw = mh * PROPORCAO;
@@ -636,6 +633,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         } else {
             (compacto(m.endossos), glass::SOFT)
         };
+        let cor = glass::letra(cor, e);
         let rw = micro_bold.measure(&rotulo);
         let rx = f.x + lista_w - rw - 24.0 * s;
         let ry = y + (linha_h - micro_bold.line_height) * 0.5;
@@ -643,23 +641,23 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         let glifo = if baixando { icon::DOWNLOAD } else if instalado { icon::CHECK } else { icon::HEART };
         symbol(list, icons, glifo, rx - 28.0 * s, ry + 1.0 * s, 20.0 * s, cor);
         let largura = rx - 40.0 * s - tx;
-        text(list, body, tx, y + 16.0 * s, &m.nome, largura, glass::TEXT);
+        text(list, body, tx, y + 16.0 * s, &m.nome, largura, glass::letra(glass::TEXT, e));
         // A barra do download na própria linha, como na tela de Downloads.
         if let Some(a) = andando {
             // No lugar da segunda linha (autor e categoria), no meio dela.
             let (bx, bw, by) = (tx, largura, y + 16.0 * s + body.line_height + 6.0 * s + (micro.line_height - 5.0 * s) * 0.5);
-            list.rect(bx, by, bw, 5.0 * s, alpha(glass::WHITE, 0.10), 2.5 * s);
-            if a.fracao > 0.0 {
-                let fw = (bw * a.fracao.clamp(0.0, 1.0)).max(5.0 * s);
-                list.glow(bx + fw, by + 2.5 * s, 16.0 * s, 9.0 * s, alpha(destaque, 0.5));
-                list.rect(bx, by, fw, 5.0 * s, destaque, 2.5 * s);
+            let v = a.fracao.clamp(0.0, 1.0);
+            if e > 0.5 {
+                glass::trilho(list, bx, by, bw, 5.0 * s, v, LARANJA, 1.0);
+            } else {
+                glass::filamento(list, bx, by, bw, 5.0 * s, v);
             }
         }
         let mut sub = Vec::new();
         if m.adulto { sub.push("18+".to_string()) }
         if !m.autor.is_empty() { sub.push(m.autor.clone()) }
         if !m.categoria.is_empty() { sub.push(m.categoria.clone()) }
-        if !baixando { text(list, micro, tx, y + 16.0 * s + body.line_height + 6.0 * s, &sub.join(" · "), largura, glass::FAINT); }
+        if !baixando { text(list, micro, tx, y + 16.0 * s + body.line_height + 6.0 * s, &sub.join(" · "), largura, glass::letra(glass::SOFT, e)); }
     }
     // Onde a pessoa está na lista (do total do site, não só do que já veio).
     let total = r.total.max(n);
@@ -698,29 +696,28 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let il = pw - iw - 28.0 * s;
     let mut y = y0 + 34.0 * s;
     let etiqueta = match (m.categoria.is_empty(), m.adulto) {
-        (false, true) => format!("{} · 18+", m.categoria.to_uppercase()),
-        (false, false) => m.categoria.to_uppercase(),
+        (false, true) => format!("{} · 18+", m.categoria),
+        (false, false) => m.categoria.clone(),
         (true, true) => "18+".to_string(),
         (true, false) => String::new(),
     };
-    if !etiqueta.is_empty() {
-        list.tracked_text(micro_bold, ix, y, &etiqueta, destaque, 2.0 * s);
-        y += 30.0 * s;
-    }
     for linha in title.wrap(&m.nome, il, 2) {
         list.text(title, ix, y, &linha, glass::TEXT);
         y += title.line_height + 2.0 * s;
     }
     y += 6.0 * s;
-    if !m.autor.is_empty() {
-        text(list, body, ix, y, &format!("por {}", m.autor), il, glass::SOFT);
+    let mut quem = Vec::new();
+    if !m.autor.is_empty() { quem.push(format!("por {}", m.autor)) }
+    if !etiqueta.is_empty() { quem.push(etiqueta) }
+    if !quem.is_empty() {
+        text(list, body, ix, y, &quem.join(" · "), il, glass::SOFT);
         y += body.line_height + 12.0 * s;
     }
     // Os números: endossos e downloads.
     let numero = |list: &mut QuadList, x: f32, y: f32, glifo: char, valor: &str, nome: &str| -> f32 {
-        symbol(list, icons, glifo, x, y + 2.0 * s, 24.0 * s, destaque);
+        symbol(list, icons, glifo, x, y + 2.0 * s, 24.0 * s, glass::SOFT);
         let w = list.text(body, x + 34.0 * s, y, valor, glass::TEXT);
-        let w2 = list.text(micro, x + 34.0 * s + w + 8.0 * s, y + (body.line_height - micro.line_height) * 0.6, nome, glass::FAINT);
+        let w2 = list.text(micro, x + 34.0 * s + w + 8.0 * s, y + (body.line_height - micro.line_height) * 0.6, nome, glass::SOFT);
         34.0 * s + w + 8.0 * s + w2 + 30.0 * s
     };
     if y + body.line_height <= y0 + 32.0 * s + ih {
@@ -746,7 +743,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         if valor.is_empty() || *y + body.line_height > pe - 8.0 * s {
             return;
         }
-        list.text(micro_bold, px, *y + 4.0 * s, rotulo, glass::FAINT);
+        list.text(micro, px, *y + (body.line_height - micro.line_height) * 0.5, rotulo, glass::SOFT);
         text(list, body, px + rotulo_w, *y, valor, pw - rotulo_w, cor);
         *y += body.line_height + 8.0 * s;
     };
@@ -756,10 +753,10 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         Some(i) if !i.versao.is_empty() => format!("{} instalada", i.versao),
         _ => m.versao.clone(),
     };
-    campo(list, &mut y, "VERSÃO", &versao, glass::TEXT);
-    campo(list, &mut y, "ATUALIZADO", &data(&m.atualizado), glass::TEXT);
+    campo(list, &mut y, "Versão", &versao, glass::TEXT);
+    campo(list, &mut y, "Atualizado", &data(&m.atualizado), glass::TEXT);
     if let Some(i) = instalado {
-        campo(list, &mut y, "INSTALADO EM", &format!("{} · {} {}", i.onde, i.arquivos.len(), if i.arquivos.len() == 1 { "arquivo" } else { "arquivos" }), VERDE);
+        campo(list, &mut y, "Instalado em", &format!("{} · {} {}", i.onde, i.arquivos.len(), if i.arquivos.len() == 1 { "arquivo" } else { "arquivos" }), VERDE);
     }
     let precisa: Vec<String> = m.requisitos.iter().map(|q| {
         if r.instalados.contains_key(&q.id) && q.automatico() { format!("{} (já instalado)", q.nome) }
@@ -767,19 +764,14 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         else if q.outro_jogo { format!("{} (de outro jogo)", q.nome) }
         else { format!("{} (de fora do Nexus)", q.nome) }
     }).collect();
-    campo(list, &mut y, "PRECISA DE", &precisa.join(" · "), glass::TEXT);
-    campo(list, &mut y, "PÁGINA", &format!("nexusmods.com/{}/mods/{}", r.dominio, m.id), glass::SOFT);
+    campo(list, &mut y, "Precisa de", &precisa.join(" · "), glass::TEXT);
+    campo(list, &mut y, "Página", &format!("nexusmods.com/{}/mods/{}", r.dominio, m.id), glass::SOFT);
 
     // O pé do painel: o andamento, o que a última ação disse, ou o que o A faz.
     let andamento = r.andamento.as_ref();
     if let Some(a) = andamento {
         let nome = if a.nome.is_empty() { r.mods.iter().find(|x| x.id == a.id).map(|x| x.nome.as_str()).unwrap_or("mod") } else { a.nome.as_str() };
-        list.rect(px, pe, pw, 10.0 * s, alpha(glass::WHITE, 0.12), 5.0 * s);
-        if a.fracao > 0.0 {
-            let fw = (pw * a.fracao.clamp(0.0, 1.0)).max(10.0 * s);
-            list.glow(px + fw, pe + 5.0 * s, 22.0 * s, 12.0 * s, alpha(LARANJA, 0.55));
-            list.rect(px, pe, fw, 10.0 * s, LARANJA, 5.0 * s);
-        }
+        glass::filamento(list, px, pe, pw, 10.0 * s, a.fracao.max(0.0));
         // À direita, sobre a barra: a porcentagem e a velocidade.
         let mut medida = String::new();
         if a.fracao >= 0.0 { medida = format!("{:.0}%", a.fracao.clamp(0.0, 1.0) * 100.0); }
@@ -830,17 +822,16 @@ fn folha(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, t: &Tela, p: &Pergun
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
     let icons = atlas.font(fonts.system_icons);
-    let destaque = mix_color(LARANJA, glass::WHITE, 0.35);
-    list.shade(0.0, 0.0, width, height, alpha(glass::INK, 0.78), 0.0);
+    list.rect(0.0, 0.0, width, height, alpha(glass::INK, 0.78), 0.0);
     let w = 1280.0 * s;
     let h = (height - (FOOT_GAP + FOOT_H + 60.0) * s - 70.0 * s).min(860.0 * s);
     let x = ((width - w) * 0.5).round();
     let y = 70.0 * s;
-    list.glass(x, y, w, h, alpha(glass::INK, 0.97), alpha(LARANJA, 0.55), 1.4 * s, 30.0 * s);
+    list.rect(x, y, w, h, glass::CHAPA, 30.0 * s);
     let lx = x + 44.0 * s;
     let lw = w - 88.0 * s;
-    list.tracked_text(micro_bold, lx, y + 30.0 * s, &p.sub.to_uppercase(), destaque, 2.0 * s);
-    text(list, title, lx, y + 58.0 * s, &p.titulo, lw, glass::TEXT);
+    text(list, title, lx, y + 32.0 * s, &p.titulo, lw, glass::TEXT);
+    text(list, micro, lx, y + 32.0 * s + title.line_height, &p.sub, lw, glass::SOFT);
 
     // As linhas, em ordem: a etiqueta de cada grupo, as opções dele e, no fim, o botão.
     enum Linha<'a> { Grupo(&'a str, Escolha), Opcao(usize, usize, usize), Botao(usize) }
@@ -861,7 +852,7 @@ fn folha(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, t: &Tela, p: &Pergun
     let foco = t.foco.min(k);
 
     // A janela das linhas: rola o que for preciso para a linha em foco caber.
-    let area_y = y + 58.0 * s + title.line_height + 18.0 * s;
+    let area_y = y + 32.0 * s + title.line_height + micro.line_height + 14.0 * s;
     let pe_h = micro.line_height * 3.0 + 40.0 * s;
     let area_h = y + h - pe_h - area_y;
     let (foco_y, foco_h) = linhas.iter().find_map(|(l, ly, lh)| match l {
@@ -885,16 +876,17 @@ fn folha(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, t: &Tela, p: &Pergun
                     Escolha::Livre => "quantas quiser",
                     Escolha::Todas => "todas vão",
                 };
-                let rotulo = if nome.is_empty() { como.to_uppercase() } else { format!("{} · {}", nome.to_uppercase(), como.to_uppercase()) };
-                list.tracked_text(micro_bold, lx, ty + 16.0 * s, &rotulo, glass::FAINT, 2.0 * s);
+                let rotulo = if nome.is_empty() { como.to_string() } else { format!("{nome} · {como}") };
+                list.text(micro_bold, lx, ty + 16.0 * s, &rotulo, glass::SOFT);
             }
             Linha::Opcao(g, o, i) => {
                 let (grupo, opcao) = (&p.grupos[*g], &p.grupos[*g].opcoes[*o]);
                 let marcada = t.marcas.get(*g).and_then(|m| m.get(*o)).copied().unwrap_or(opcao.marcada);
                 let focada = *i == foco;
-                list.rect(lx, ty, lw, *lh, alpha(glass::WHITE, if focada { 0.10 } else { 0.035 }), 16.0 * s);
+                list.rect(lx, ty, lw, *lh, glass::CHAPA_ALTA, 16.0 * s);
+                let e = if focada { 1.0 } else { 0.0 };
+                glass::lens(list, lx, ty, lw, *lh, 16.0 * s, e);
                 if focada {
-                    list.bordered(lx, ty, lw, *lh, glass::INK_CLEAR, alpha(glass::WHITE, 0.92), 2.0 * s, 16.0 * s);
                     descricao = opcao.descricao.as_str();
                 }
                 list.alvo_clique(lx, ty, lw, *lh, focada, |ui, i| ui.mods.foco = i, *i);
@@ -902,26 +894,26 @@ fn folha(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, t: &Tela, p: &Pergun
                 let d = 28.0 * s;
                 let (mx, my) = (lx + 20.0 * s, ty + (lh - d) * 0.5);
                 let raio = if matches!(grupo.tipo, Escolha::Uma | Escolha::AteUma) { d * 0.5 } else { 8.0 * s };
-                let cor = if opcao.travada { glass::FAINT } else { LARANJA };
-                list.bordered(mx, my, d, d, if marcada { alpha(cor, 0.92) } else { glass::INK_CLEAR }, if marcada { cor } else { glass::SOFT }, 1.6 * s, raio);
+                let cor = glass::letra(if opcao.travada { glass::FAINT } else { LARANJA }, e);
+                list.bordered(mx, my, d, d, if marcada { cor } else { glass::INK_CLEAR }, if marcada { cor } else { glass::letra(glass::SOFT, e) }, 1.6 * s, raio);
                 if marcada {
-                    symbol(list, icons, icon::CHECK, mx + 6.0 * s, my + 6.0 * s, d - 12.0 * s, glass::INK);
+                    symbol(list, icons, icon::CHECK, mx + 6.0 * s, my + 6.0 * s, d - 12.0 * s, mix_color(glass::TINTA, LARANJA, e));
                 }
                 let tx = mx + d + 20.0 * s;
                 let nota = if !opcao.travada { "" } else if marcada { "obrigatória" } else { "indisponível" };
                 let nw = if nota.is_empty() { 0.0 } else { micro.measure(nota) + 30.0 * s };
-                text(list, body, tx, ty + (lh - body.line_height) * 0.5, &opcao.nome, lx + lw - tx - 20.0 * s - nw, if opcao.travada && !marcada { glass::FAINT } else { glass::TEXT });
+                text(list, body, tx, ty + (lh - body.line_height) * 0.5, &opcao.nome, lx + lw - tx - 20.0 * s - nw, glass::letra(if opcao.travada && !marcada { glass::FAINT } else { glass::TEXT }, e));
                 if !nota.is_empty() {
-                    list.text(micro, lx + lw - nw, ty + (lh - micro.line_height) * 0.5, nota, glass::FAINT);
+                    list.text(micro, lx + lw - nw, ty + (lh - micro.line_height) * 0.5, nota, glass::letra(glass::SOFT, e));
                 }
             }
             Linha::Botao(i) => {
                 let focada = *i == foco;
                 let rotulo = "Continuar";
                 let bw = body.measure(rotulo) + 96.0 * s;
-                list.rect(lx, ty, bw, *lh, if focada { alpha(LARANJA, 0.95) } else { alpha(glass::WHITE, 0.08) }, lh * 0.5);
+                list.rect(lx, ty, bw, *lh, if focada { LARANJA } else { glass::MORNO }, lh * 0.5);
                 list.alvo_clique(lx, ty, bw, *lh, focada, |ui, i| ui.mods.foco = i, *i);
-                list.text(body, lx + 48.0 * s, ty + (lh - body.line_height) * 0.5, rotulo, if focada { glass::INK } else { glass::TEXT });
+                list.text(body, lx + 48.0 * s, ty + (lh - body.line_height) * 0.5, rotulo, if focada { glass::TINTA } else { glass::TEXT });
             }
         }
     }

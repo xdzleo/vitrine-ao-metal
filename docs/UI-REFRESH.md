@@ -1,12 +1,12 @@
 # Interface para uso com controle
 
-A interface usa Segoe UI, com Arial como alternativa local. O atlas continua
-pré-rasterizado: não há download de fontes nem rasterização de letras durante
-a navegação. O atlas passou a 4096 × 4096 (16 MiB em R8), para comportar os
-tamanhos maiores; isso aumenta a memória reservada, não é uma otimização de memória.
+A interface usa a Tungsten Sans, embutida no executável. O atlas continua
+pré-rasterizado: não há download de fontes nem rasterização de letras durante a
+navegação. Ele tem 4096 de largura e a altura que os tamanhos da tela pedirem.
 
-O tema usa fundo azul muito escuro, texto claro e foco lavanda. Foco tem
-preenchimento, borda e halo; seleção de filtro tem um preenchimento mais discreto.
+As cores, o foco, o canto e a letra estão em [DESIGN.md](../DESIGN.md). As seções
+datadas abaixo registram o que foi conferido em cada época, com o visual de então.
+
 O cabeçalho separa ações globais de filtros e busca. Biblioteca, Steam, Xbox e
 Catálogo são alcançáveis pelo direcional e por LB/RB. As antigas etiquetas de
 ordenação/organização sem ação foram retiradas.

@@ -101,7 +101,7 @@ pub fn local_path(url: &str) -> Option<PathBuf> {
 }
 
 /// A frase da verificação anti-robô. Também é a marca de "protegida".
-const CHALLENGE: &str = "fonte protegida pela verificacao anti-robo do Cloudflare: use Verificar fontes protegidas";
+const CHALLENGE: &str = "fonte protegida pela verificação anti-robô do Cloudflare: use Verificar fontes protegidas";
 
 /// O nome que o navegador dá ao arquivo salvo: o último pedaço do endereço,
 /// sem `.json`, em minúsculas (`.../sources/fitgirl.json` → `fitgirl`).
@@ -145,7 +145,7 @@ async fn watch_downloads(
     resend: tokio::sync::mpsc::UnboundedSender<Command>,
 ) {
     let Some(folder) = downloads_folder() else {
-        shared.publish(|s| s.status = "nao achei a pasta Downloads; adicione o caminho do arquivo salvo".into());
+        shared.publish(|s| s.status = "não achei a pasta Downloads; adicione o caminho do arquivo salvo".into());
         return;
     };
     watch_folder(shared, pending, since, resend, folder, Catalogue::open()).await;
@@ -178,7 +178,7 @@ async fn watch_folder(
             let Some(at) = match_saved(&pending, &stem) else { continue };
             let Ok(bytes) = std::fs::read(&path) else { continue };
             let Ok(source) = Source::parse(&bytes) else {
-                shared.publish(move |s| s.status = format!("{stem}.json nao e uma fonte valida; salve de novo pelo navegador"));
+                shared.publish(move |s| s.status = format!("{stem}.json não é uma fonte válida; salve de novo pelo navegador"));
                 continue;
             };
             let count = source.usable().count();
@@ -192,7 +192,7 @@ async fn watch_folder(
                 let done = url.clone();
                 shared.publish(move |s| {
                     s.protected.retain(|u| *u != done);
-                    s.status = format!("{name} importada: {count} titulos");
+                    s.status = format!("{name} importada: {count} títulos");
                 });
                 let _ = resend.send(Command::LoadCached);
             }
@@ -819,12 +819,12 @@ impl Service {
                                         publish_cached(&worker, &catalogue, steam.as_ref());
                                         quer_capas = true;
                                     } else {
-                                        worker.publish(|s| s.status = "essa fonte ja esta cadastrada".into());
+                                        worker.publish(|s| s.status = "essa fonte já está cadastrada".into());
                                     }
                                     continue;
                                 }
                                 if !url.starts_with("http://") && !url.starts_with("https://") && local_path(&url).is_none() {
-                                    worker.publish(|s| s.status = "endereco invalido: use https://... ou o caminho de um .json".into());
+                                    worker.publish(|s| s.status = "endereço inválido: use https://... ou o caminho de um .json".into());
                                     continue;
                                 }
                                 worker.publish(|s| {
@@ -845,8 +845,8 @@ impl Service {
                                         let name = short_name(&url);
                                         worker.publish(move |s| s.status = format!("{name} removida"));
                                     }
-                                    Ok(false) => worker.publish(|s| s.status = "essa fonte ja nao estava na lista".into()),
-                                    Err(error) => worker.publish(move |s| s.status = format!("nao gravei a lista: {error}")),
+                                    Ok(false) => worker.publish(|s| s.status = "essa fonte já não estava na lista".into()),
+                                    Err(error) => worker.publish(move |s| s.status = format!("não gravei a lista: {error}")),
                                 }
                                 publish_cached(&worker, &catalogue, steam.as_ref());
                             }
@@ -946,7 +946,7 @@ impl Service {
                                     .clone();
                                 if urls.is_empty() {
                                     worker.publish(|s| {
-                                        s.status = "nenhuma fonte pede verificacao agora".into()
+                                        s.status = "nenhuma fonte pede verificação agora".into()
                                     });
                                     continue;
                                 }
@@ -1147,7 +1147,7 @@ fn copia_publica(url: &str) -> Option<String> {
 }
 
 /// O aviso que fica na linha da fonte: a cópia não acompanha a original.
-pub const AVISO_COPIA: &str ="usando a copia publica do GitHub, parada desde fev/2025: pode estar desatualizada";
+pub const AVISO_COPIA: &str ="usando a cópia pública do GitHub, parada desde fev/2025: pode estar desatualizada";
 
 /// Baixa a fonte; bloqueada pelo Cloudflare, tenta a cópia pública. O segundo
 /// valor diz se veio da cópia.
@@ -1170,29 +1170,29 @@ async fn baixar_fonte(url: &str) -> Result<(Vec<u8>, bool), String> {
 
 async fn get_source(url: &str) -> Result<Vec<u8>, String> {
     if let Some(path) = local_path(url) {
-        return std::fs::read(&path).map_err(|e| format!("nao li o arquivo da fonte: {e}"));
+        return std::fs::read(&path).map_err(|e| format!("não li o arquivo da fonte: {e}"));
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|_| "nao consegui preparar a conexao".to_string())?;
+        .map_err(|_| "não consegui preparar a conexão".to_string())?;
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(|_| "nao consegui baixar a fonte: sem resposta do servidor".to_string())?;
+        .map_err(|_| "não consegui baixar a fonte: sem resposta do servidor".to_string())?;
     let status = response.status().as_u16();
     let body = response
         .bytes()
         .await
-        .map_err(|_| "a conexao caiu no meio da fonte".to_string())?;
+        .map_err(|_| "a conexão caiu no meio da fonte".to_string())?;
     if (200..300).contains(&status) {
         Ok(body.to_vec())
     } else if is_bot_challenge(status, &body) {
         Err(CHALLENGE.into())
     } else if status == 404 || status == 410 {
-        Err(format!("a fonte nao existe mais nesse endereco ({status})"))
+        Err(format!("a fonte não existe mais nesse endereço ({status})"))
     } else {
         Err(format!("o servidor da fonte recusou ({status})"))
     }
@@ -1216,43 +1216,43 @@ async fn add_validated(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, u
             Ok(source) => {
                 let count = source.usable().count();
                 if count == 0 {
-                    shared.publish(|s| s.status = "a fonte nao tem nenhum jogo baixavel; nao foi salva".into());
+                    shared.publish(|s| s.status = "a fonte não tem nenhum jogo baixável; não foi salva".into());
                     return false;
                 }
                 let name = source.name.clone();
                 match catalogue.add_url(url).and_then(|_| catalogue.store(url, &bytes)) {
                     Ok(()) => {
                         catalogue.record(url, da_copia.then_some(AVISO_COPIA));
-                        let copia = if da_copia { " (copia publica do GitHub)" } else { "" };
+                        let copia = if da_copia { " (cópia pública do GitHub)" } else { "" };
                         shared.publish(move |s| s.status = format!("{name} adicionada: {count} jogos{copia}"));
                         true
                     }
                     Err(error) => {
-                        shared.publish(move |s| s.status = format!("nao gravei a fonte: {error}"));
+                        shared.publish(move |s| s.status = format!("não gravei a fonte: {error}"));
                         false
                     }
                 }
             }
             Err(error) => {
                 let error: String = error.chars().take(80).collect();
-                shared.publish(move |s| s.status = format!("nao e uma fonte valida ({error}); nao foi salva"));
+                shared.publish(move |s| s.status = format!("não é uma fonte válida ({error}); não foi salva"));
                 false
             }
         },
         Err(frase) if frase == CHALLENGE => {
             if catalogue.add_url(url).is_err() {
-                shared.publish(|s| s.status = "nao gravei a lista de fontes".into());
+                shared.publish(|s| s.status = "não gravei a lista de fontes".into());
                 return false;
             }
             catalogue.record(url, Some(CHALLENGE));
             mark_protected(shared, url, true);
             shared.publish(|s| {
-                s.status = "fonte salva, mas o site pede verificacao anti-robo: use Verificar fontes protegidas".into()
+                s.status = "fonte salva, mas o site pede verificação anti-robô: use Verificar fontes protegidas".into()
             });
             true
         }
         Err(frase) => {
-            shared.publish(move |s| s.status = format!("{frase}; nao foi salva"));
+            shared.publish(move |s| s.status = format!("{frase}; não foi salva"));
             false
         }
     }
@@ -1278,16 +1278,16 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
                     let count = source.usable().count();
                     let name = source.name.clone();
                     if let Err(error) = catalogue.store(url, &bytes) {
-                        shared.publish(move |s| s.status = format!("nao gravei: {error}"));
+                        shared.publish(move |s| s.status = format!("não gravei: {error}"));
                     } else {
                         catalogue.record(url, da_copia.then_some(AVISO_COPIA));
                         shared.publish(move |s| {
-                            s.status = format!("{name}: {count} titulos")
+                            s.status = format!("{name}: {count} títulos")
                         });
                     }
                 }
                 Err(error) => {
-                    let frase = format!("a fonte nao e um JSON valido: {error}");
+                    let frase = format!("a fonte não é um JSON válido: {error}");
                     catalogue.record(url, Some(&frase));
                     shared.publish(move |s| s.status = frase);
                 }
@@ -1298,7 +1298,7 @@ async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: 
             catalogue.record(url, Some(CHALLENGE));
             let name = catalogue.cached(url).map(|s| s.name).unwrap_or_default();
             shared.publish(move |s| {
-                s.status = format!("{name}: usando a copia importada; o site pede verificacao para atualizar")
+                s.status = format!("{name}: usando a cópia importada; o site pede verificação para atualizar")
             });
         }
         Err(frase) => {
@@ -1380,7 +1380,7 @@ fn publish_cached(
         s.status = if total == 0 {
             String::new()
         } else {
-            format!("{total} no catalogo")
+            format!("{total} no catálogo")
         };
     });
 }
@@ -1395,7 +1395,7 @@ mod tests {
             { "title": "Jogo Um", "uris": ["magnet:?xt=urn:btih:0000000000000000000000000000000000000001"],
               "uploadDate": "2026-01-02T03:04:05", "fileSize": "12 GB" },
             { "title": "Jogo Dois", "uris": ["magnet:?xt=urn:btih:0000000000000000000000000000000000000002"] },
-            { "title": "Sem endereco", "uris": [] },
+            { "title": "Sem endereço", "uris": [] },
             { "uris": ["magnet:?xt=sem-titulo"] }
         ]
     }"#;
@@ -1843,13 +1843,13 @@ async fn carregar_lista_da_steam(
                 }
                 let count = parsed.len();
                 *index = Some(parsed);
-                shared.publish(move |s| s.status = format!("{count} jogos no catalogo da Steam"));
+                shared.publish(move |s| s.status = format!("{count} jogos no catálogo da Steam"));
             }
             Err(error) => shared.publish(move |s| {
-                s.status = format!("o catalogo da Steam nao abriu: {error}")
+                s.status = format!("o catálogo da Steam não abriu: {error}")
             }),
         },
-        None => shared.publish(|s| s.status = "nao consegui baixar o catalogo da Steam".into()),
+        None => shared.publish(|s| s.status = "não consegui baixar o catálogo da Steam".into()),
     }
 
     shared.publish(|s| s.working = false);
@@ -2136,7 +2136,7 @@ fn browser_saved_file_becomes_the_protected_source() {
     });
     let snapshot = shared.snapshot.lock().unwrap().clone();
     assert!(snapshot.protected.is_empty(), "{:?}", snapshot.protected);
-    assert!(snapshot.status.contains("FitGirl importada: 1 titulos"), "{}", snapshot.status);
+    assert!(snapshot.status.contains("FitGirl importada: 1 títulos"), "{}", snapshot.status);
     assert_eq!(catalogue.cached(&url).map(|s| s.name), Some("FitGirl".into()));
     assert!(matches!(inbox.try_recv(), Ok(Command::LoadCached)));
     let _ = std::fs::remove_dir_all(base);
@@ -2178,7 +2178,7 @@ fn sources_are_validated_before_saving_and_can_be_removed() {
         assert!(add_validated(&shared, &catalogue, &good).await);
         assert!(shared.snapshot.lock().unwrap().status.contains("Boa adicionada: 1 jogos"));
         assert!(!add_validated(&shared, &catalogue, &empty).await);
-        assert!(shared.snapshot.lock().unwrap().status.contains("nao foi salva"));
+        assert!(shared.snapshot.lock().unwrap().status.contains("não foi salva"));
         assert!(!add_validated(&shared, &catalogue, &broken).await);
         assert!(!add_validated(&shared, &catalogue, "https://127.0.0.1:9/nao-existe.json").await);
     });

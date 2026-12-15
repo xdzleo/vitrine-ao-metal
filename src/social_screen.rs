@@ -112,12 +112,12 @@ fn contar_linhas(font: &Font, texto: &str, max: f32) -> usize {
     n.max(1)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn foto(list: &mut QuadList, x: f32, y: f32, d: f32, slot: i32, cor: Color, s: f32) {
+/// A foto redonda da pessoa, ou a base da inicial dela.
+fn foto(list: &mut QuadList, x: f32, y: f32, d: f32, slot: i32) {
     if slot >= 0 {
         list.icon(x, y, d, d, slot as u32, d * 0.5);
     } else {
-        glass::orb(list, x, y, d, cor, s);
+        list.rect(x, y, d, d, glass::CHAPA_ALTA, d * 0.5);
     }
 }
 
@@ -154,7 +154,7 @@ fn visor(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, v: &cr
     // Parado ou no fim: o botão de play no meio.
     if mostrando && v.video && (v.pausado || v.status == 4) {
         let d = 96.0 * s;
-        glass::orb(list, (width - d) * 0.5, y + (h - d) * 0.5, d, glass::WHITE, s);
+        list.rect((width - d) * 0.5, y + (h - d) * 0.5, d, d, glass::CHAPA_ALTA, d * 0.5);
         crate::settings_screen::symbol(list, icons, crate::system_icons::PLAY, (width - d) * 0.5 + d * 0.3, y + (h - d) * 0.5 + d * 0.3, d * 0.4, glass::TEXT);
     }
     // O rodapé: quem mandou, a legenda e os botões.
@@ -191,7 +191,7 @@ fn cor_da_aba(aba: usize) -> Color {
     match aba {
         ABA_DISCORD => DISCORD_COR,
         ABA_WHATSAPP => WHATSAPP_COR,
-        _ => glass::tint(5),
+        _ => glass::BRASA,
     }
 }
 
@@ -235,7 +235,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let s = f.s;
     let t = &ui.social;
     let accent = cor_da_aba(t.aba);
-    glass::backdrop_with_art(list, width, height, accent, 0.55, if ui.console_art { 0.16 } else { 0.0 });
+    glass::backdrop(list, width, height);
 
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
@@ -254,11 +254,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let no_discord = t.servico().is_some();
     let no_zap = t.aba == ABA_WHATSAPP;
     let servico = if no_zap { "WhatsApp" } else { "Discord" };
-    // O selo diz o grupo da trilha; o nome do serviço já é o título.
-    let selo = if no_discord && (d.titulo.is_empty() || d.titulo.eq_ignore_ascii_case(servico)) { "CONVERSAS" } else if no_zap { "WHATSAPP" } else if no_discord { "DISCORD" } else { "XBOX" };
-    list.tracked_text(micro, f.x + 8.0 * s, ty, selo, mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
     let nome_da_tela = if no_discord && !d.titulo.is_empty() { d.titulo.as_str() } else if no_discord { servico } else { ABAS[t.aba] };
-    text(list, title, f.x + 8.0 * s, ty + 30.0 * s, nome_da_tela, f.w * 0.6, glass::TEXT);
+    text(list, title, f.x, ty, nome_da_tela, f.w * 0.6, glass::TEXT);
     let em_linha = r.amigos.iter().filter(|p| p.online).count();
     let aviso_atual = if no_discord { &d.aviso } else { &r.aviso };
     let linha_sub = if no_discord {
@@ -280,7 +277,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     } else {
         format!("{em_linha} online · {} amigos", r.amigos.len())
     };
-    text(list, micro, f.x + 8.0 * s, ty + 30.0 * s + title.line_height + 2.0 * s, &linha_sub, f.w * 0.7,
+    text(list, micro, f.x, ty + title.line_height + 4.0 * s, &linha_sub, f.w * 0.7,
         if aviso_atual.is_empty() { glass::SOFT } else { theme.yellow });
     let p = enter(0);
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
@@ -293,14 +290,13 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     /* ---------------- a trilha das abas ---------------- */
     let at = list.mark();
     let trilha_w = TRILHA_W * s;
-    glass::panel(list, f.x, y0, trilha_w, ph, 36.0 * s, s);
-    let mut ry = y0 + 22.0 * s;
+    let mut ry = y0;
     for i in 0..ABAS.len() {
         if i == 0 || i == ABA_DISCORD {
-            list.tracked_text(micro, f.x + 26.0 * s, ry, if i == 0 { "XBOX" } else { "CONVERSAS" }, glass::FAINT, 2.0 * s);
+            list.text(micro, f.x, ry, if i == 0 { "Xbox" } else { "Conversas" }, glass::FAINT);
             ry += micro.line_height + 10.0 * s;
         }
-        let (ix, iw, ih) = (f.x + 10.0 * s, trilha_w - 20.0 * s, 72.0 * s);
+        let (ix, iw, ih) = (f.x - 18.0 * s, trilha_w + 18.0 * s, 68.0 * s);
         let cor = cor_da_aba(i);
         let aberta = i == t.aba;
         /* Para o mouse: na trilha, o clique anda até a aba (cima e baixo, como o
@@ -311,16 +307,14 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         } else {
             list.alvo_andar(ix, ry, iw, ih, -1, 0);
         }
-        if aberta && t.na_trilha {
-            glass::lens(list, ix, ry, iw, ih, ih * 0.5, 1.0, cor, s);
-        } else if aberta {
-            // A aba aberta, com o foco em outra coluna: marcada, mas apagada.
-            list.glass(ix, ry, iw, ih, alpha(cor, 0.14), alpha(mix_color(cor, glass::WHITE, 0.35), 0.55), 1.3 * s, ih * 0.5);
-        }
-        let od = 46.0 * s;
-        let (ox, oy) = (ix + 13.0 * s, ry + (ih - od) * 0.5);
-        list.rect(ox, oy, od, od, alpha(cor, if aberta { 0.92 } else { 0.30 }), od * 0.5);
-        symbol(list, icons, icone_da_aba(i), ox + od * 0.26, oy + od * 0.26, od * 0.48, if aberta { glass::TEXT } else { glass::SOFT });
+        // A aba aberta fica morna quando o foco está em outra coluna, e acesa com ele aqui.
+        let e = if aberta && t.na_trilha { 1.0 } else if aberta { 0.5 } else { 0.0 };
+        glass::lens(list, ix, ry, iw, ih, ih, e);
+        let od = 30.0 * s;
+        let (ox, oy) = (ix + 18.0 * s, ry + (ih - od) * 0.5);
+        // Só os serviços têm cor, que é a deles; as abas do Xbox ficam na cor do texto.
+        let tom = if i >= ABA_DISCORD { mix_color(cor, glass::WHITE, 0.25) } else { glass::SOFT };
+        symbol(list, icons, icone_da_aba(i), ox, oy, od, glass::letra(tom, e));
         let n = match i {
             1 => r.pedidos.len() + r.convites.len(),
             ABA_DISCORD => t.discord.lista.iter().filter(|p| p.nao_lida).count(),
@@ -330,7 +324,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         let lx = ox + od + 14.0 * s;
         let fonte = if aberta { micro_bold } else { micro };
         text(list, fonte, lx, ry + (ih - fonte.line_height) * 0.5, ROTULOS[i], ix + iw - lx - if n > 0 { 44.0 * s } else { 12.0 * s },
-            if aberta { glass::TEXT } else { glass::SOFT });
+            glass::letra(if aberta { glass::TEXT } else { glass::SOFT }, e));
         if n > 0 {
             contagem(list, micro_bold, theme, ix + iw - 40.0 * s, ry + ih * 0.5, n, s);
         }
@@ -339,7 +333,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             ry += 18.0 * s;
         }
     }
-    list.prompt(micro, ui, f.x + 26.0 * s, y0 + ph - micro.line_height - 22.0 * s, "[LB] [RB]  Trocar", glass::FAINT);
+    list.prompt(micro, ui, f.x, y0 + ph - micro.line_height, "[LB] [RB]  Trocar", glass::SOFT);
     let p = enter(0);
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
@@ -354,7 +348,6 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let linhas = t.linhas();
     let total_linhas = t.total();
     if total_linhas == 0 {
-        glass::panel(list, lista_x, y0, lista_w, 200.0 * s, 36.0 * s, s);
         let vazio = match t.aba {
             0 if r.carregando => "Carregando...",
             0 => "Nenhum amigo na conta ainda.",
@@ -370,7 +363,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             _ if r.buscando => "Buscando...",
             _ => "Aperte Y e digite um gamertag.",
         };
-        paragrafo(list, body, lista_x + 36.0 * s, y0 + 44.0 * s, vazio, lista_w - 72.0 * s, glass::SOFT);
+        paragrafo(list, body, lista_x + 14.0 * s, y0 + 8.0 * s, vazio, lista_w - 28.0 * s, glass::SOFT);
     } else {
         /* A LINHA EM FOCO FICA NO MEIO DA JANELA (dá para ver o que vem antes e
          * depois); nas pontas da lista a janela encosta e o foco anda até a borda. */
@@ -391,14 +384,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             // A lista rola para manter o foco no meio: só o clique leva o foco.
             list.alvo_clique(lista_x, y, lista_w, row_h, foco && na_lista,
                 |ui, i| { ui.social.sel = i; ui.social.na_trilha = false; ui.social.no_chat = false; ui.social.selecionando = false; }, i);
-            if foco && na_lista {
-                glass::lens(list, lista_x, y, lista_w, row_h, raio, 1.0, accent, s);
-            } else if foco {
-                // A linha aberta, com o foco em outra coluna.
-                list.glass(lista_x, y, lista_w, row_h, alpha(accent, 0.14), alpha(mix_color(accent, glass::WHITE, 0.35), 0.55), 1.3 * s, raio);
-            } else {
-                list.glass(lista_x, y, lista_w, row_h, alpha(glass::WHITE, 0.03), alpha(glass::WHITE, 0.10), 1.0 * s, raio);
-            }
+            let e = if foco && na_lista { 1.0 } else if foco { 0.5 } else { 0.0 };
+            glass::lens(list, lista_x, y, lista_w, row_h, raio, e);
             let d = 60.0 * s;
             let ox = lista_x + 14.0 * s;
             let oy = y + (row_h - d) * 0.5;
@@ -406,36 +393,35 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             let direita = lista_x + lista_w - 22.0 * s;
             if let Some(p) = linhas.get(i) {
                 let slot = t.fotos.get(i).copied().unwrap_or(-1);
-                foto(list, ox, oy, d, slot, accent, s);
+                foto(list, ox, oy, d, slot);
                 if slot < 0 {
                     inicial(list, body, ox, oy, d, &p.gamertag);
                 }
                 if p.online {
                     let b = 18.0 * s;
-                    list.rect(ox + d - b * 0.9, oy + d - b * 0.9, b, b, glass::INK, b * 0.5);
+                    list.rect(ox + d - b * 0.9, oy + d - b * 0.9, b, b, mix_color(glass::INK, glass::BRASA, (e * 2.0 - 1.0).max(0.0)), b * 0.5);
                     list.rect(ox + d - b * 0.75, oy + d - b * 0.75, b * 0.7, b * 0.7, online, b * 0.35);
                 }
                 // À direita: o que espera a pessoa (não lida) ou, em foco, a seta de abrir.
                 let reserva = if p.nao_lida || (foco && na_lista) { 34.0 * s } else { 0.0 };
                 let max = direita - tx - reserva;
-                text(list, if p.nao_lida { micro_bold } else { body }, tx, y + if p.nao_lida { 18.0 * s } else { 13.0 * s }, &p.gamertag, max, glass::TEXT);
+                text(list, if p.nao_lida { micro_bold } else { body }, tx, y + if p.nao_lida { 18.0 * s } else { 13.0 * s }, &p.gamertag, max, glass::letra(glass::TEXT, e));
                 let segunda = if p.nao_lida && !p.ultima.is_empty() { p.ultima.as_str() } else if !p.ultima.is_empty() && no_zap { p.ultima.as_str() } else { p.presenca.as_str() };
                 let cor = if p.nao_lida { glass::TEXT } else if p.online { mix_color(online, glass::WHITE, 0.35) } else { glass::SOFT };
-                text(list, micro, tx, y + 13.0 * s + body.line_height + 2.0 * s, segunda, max, cor);
+                text(list, micro, tx, y + 13.0 * s + body.line_height + 2.0 * s, segunda, max, glass::letra(cor, e));
                 if p.nao_lida {
                     let b = 14.0 * s;
-                    list.glow(direita - b * 0.5, y + row_h * 0.5, b * 1.6, b * 1.6, alpha(accent, 0.6));
-                    list.rect(direita - b, y + (row_h - b) * 0.5, b, b, mix_color(accent, glass::WHITE, 0.25), b * 0.5);
+                    list.rect(direita - b, y + (row_h - b) * 0.5, b, b, glass::letra(mix_color(accent, glass::WHITE, 0.25), e), b * 0.5);
                 } else if foco && na_lista {
-                    symbol(list, icons, icon::CHEVRON, direita - 20.0 * s, y + (row_h - 20.0 * s) * 0.5, 20.0 * s, glass::SOFT);
+                    symbol(list, icons, icon::CHEVRON, direita - 20.0 * s, y + (row_h - 20.0 * s) * 0.5, 20.0 * s, glass::TINTA);
                 }
             } else if let Some(c) = r.convites.get(i - linhas.len()) {
-                list.rect(ox, oy, d, d, alpha(accent, 0.85), d * 0.5);
+                list.rect(ox, oy, d, d, glass::CHAPA_ALTA, d * 0.5);
                 symbol(list, icons, if c.party { icon::VOLUME } else { icon::GAME }, ox + d * 0.25, oy + d * 0.25, d * 0.5, glass::TEXT);
                 let max = direita - tx;
                 let o_que = if c.party { "Convite para party".to_string() } else if c.jogo.is_empty() { "Convite para jogar".to_string() } else { format!("Convite: {}", c.jogo) };
-                text(list, body, tx, y + 13.0 * s, &o_que, max, glass::TEXT);
-                text(list, micro, tx, y + 13.0 * s + body.line_height + 2.0 * s, &format!("de {}", c.de), max, glass::SOFT);
+                text(list, body, tx, y + 13.0 * s, &o_que, max, glass::letra(glass::TEXT, e));
+                text(list, micro, tx, y + 13.0 * s + body.line_height + 2.0 * s, &format!("de {}", c.de), max, glass::letra(glass::SOFT, e));
             }
             if visivel < 1.0 {
                 list.shift_fade(linha_em, 0.0, 0.0, visivel);
@@ -457,22 +443,18 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let at = list.mark();
     let px = lista_x + lista_w + VAO * s;
     let pw = f.x + f.w - px;
-    if t.no_chat {
-        list.glass(px, y0, pw, ph, alpha(glass::WHITE, 0.05), alpha(mix_color(accent, glass::WHITE, 0.3), 0.85), 2.0 * s, 36.0 * s);
-    } else {
-        glass::panel(list, px, y0, pw, ph, 36.0 * s, s);
-    }
+    glass::panel(list, px, y0, pw, ph, 36.0 * s, s);
     let selecionada = t.selecionada();
     match (t.aba, selecionada) {
         // Conectando com conversas guardadas: elas continuam na tela.
         (ABA_DISCORD | ABA_WHATSAPP, _) if d.estado != Estado::Pronto && !(d.estado == Estado::Conectando && !d.lista.is_empty()) => entrar_discord(list, atlas, fonts, ui, px, y0, pw, ph, s),
         (ABA_WHATSAPP, Some(p)) => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
         (ABA_DISCORD, Some(p)) if p.xuid.starts_with("dm:") || p.xuid.starts_with("c:") => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
-        (ABA_DISCORD, Some(p)) if p.xuid.starts_with("g:") => cartao(list, atlas, fonts, ui, p, "servidor do Discord", "[A] Abrir os canais", px, y0, pw, ph, s, accent),
-        (ABA_DISCORD, Some(p)) if p.xuid.starts_with("v:") => cartao(list, atlas, fonts, ui, p, "canal de voz", "[A] Entrar no canal", px, y0, pw, ph, s, accent),
-        (ABA_DISCORD, Some(p)) => cartao(list, atlas, fonts, ui, p, "volta para as suas conversas e servidores", "[A] Voltar", px, y0, pw, ph, s, accent),
+        (ABA_DISCORD, Some(p)) if p.xuid.starts_with("g:") => cartao(list, atlas, fonts, ui, p, "servidor do Discord", "[A] Abrir os canais", px, y0, pw, s),
+        (ABA_DISCORD, Some(p)) if p.xuid.starts_with("v:") => cartao(list, atlas, fonts, ui, p, "canal de voz", "[A] Entrar no canal", px, y0, pw, s),
+        (ABA_DISCORD, Some(p)) => cartao(list, atlas, fonts, ui, p, "volta para as suas conversas e servidores", "[A] Voltar", px, y0, pw, s),
         (0, Some(p)) => conversa(list, theme, atlas, fonts, ui, p, px, y0, pw, ph, s, accent),
-        (1, Some(p)) => cartao(list, atlas, fonts, ui, p, "quer ser seu amigo no Xbox", "[A] Aceitar      [X] Recusar e outras ações", px, y0, pw, ph, s, accent),
+        (1, Some(p)) => cartao(list, atlas, fonts, ui, p, "quer ser seu amigo no Xbox", "[A] Aceitar      [X] Recusar e outras ações", px, y0, pw, s),
         (1, None) if t.sel >= linhas.len() && !r.convites.is_empty() => {
             let c = &r.convites[(t.sel - linhas.len()).min(r.convites.len() - 1)];
             let msg = if c.party { "Convite para entrar na party".to_string() } else if c.jogo.is_empty() { "Convite para jogar junto".to_string() } else { format!("Convite para jogar {}", c.jogo) };
@@ -485,7 +467,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
                 text(list, micro, px + 48.0 * s, dica_y, "Abra o jogo pelo Tungsten: o convite aparece dentro dele.", pw - 96.0 * s, glass::SOFT);
             }
         }
-        (2, Some(p)) => cartao(list, atlas, fonts, ui, p, if r.amigos.iter().any(|a| a.xuid == p.xuid) { "já é seu amigo" } else { "mande um pedido para jogar e conversar juntos" }, "[A] Enviar pedido de amizade", px, y0, pw, ph, s, accent),
+        (2, Some(p)) => cartao(list, atlas, fonts, ui, p, if r.amigos.iter().any(|a| a.xuid == p.xuid) { "já é seu amigo" } else { "mande um pedido para jogar e conversar juntos" }, "[A] Enviar pedido de amizade", px, y0, pw, s),
         _ => {
             let dica = match t.aba {
                 0 => "Escolha um amigo para conversar.",
@@ -530,7 +512,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     };
     footer(list, atlas, fonts, ui, f, height, accent, &dicas);
     if let Some(m) = &t.menu {
-        menu(list, atlas, fonts, ui, m, width, height, s, accent);
+        menu(list, atlas, fonts, ui, m, width, height, s);
     }
     if let Some(v) = &t.visor {
         visor(list, atlas, fonts, ui, v, width, height, s);
@@ -539,7 +521,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
 /// O menu de ações, por cima da tela: uma folha no meio, uma ação por linha.
 #[allow(clippy::too_many_arguments)]
-fn menu(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, m: &crate::xbox_social::Menu, width: f32, height: f32, s: f32, accent: Color) {
+fn menu(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, m: &crate::xbox_social::Menu, width: f32, height: f32, s: f32) {
     let nome = atlas.font(fonts.detail_value);
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
@@ -547,15 +529,12 @@ fn menu(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, m: &cra
     list.rect(0.0, 0.0, width, height, alpha(glass::INK, 0.66), 0.0);
     let (row_h, pitch) = (72.0 * s, 80.0 * s);
     let w = 640.0 * s;
-    let topo = 40.0 * s + micro.line_height + 6.0 * s + nome.line_height + 26.0 * s;
+    let topo = 36.0 * s + nome.line_height + 24.0 * s;
     let pe = 30.0 * s + micro.line_height + 30.0 * s;
     let h = topo + m.itens.len() as f32 * pitch - (pitch - row_h) + pe;
     let (x, y) = ((width - w) * 0.5, (height - h) * 0.5);
-    // Fundo firme: o vidro sozinho deixa a tela de trás atravessar o texto.
-    list.rect(x, y, w, h, alpha(glass::INK, 1.0), 40.0 * s);
-    glass::panel(list, x, y, w, h, 40.0 * s, s);
-    list.tracked_text(micro, x + 40.0 * s, y + 40.0 * s, "AÇÕES", mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
-    text(list, nome, x + 40.0 * s, y + 40.0 * s + micro.line_height + 6.0 * s, &m.titulo, w - 80.0 * s, glass::TEXT);
+    list.rect(x, y, w, h, glass::CHAPA, 40.0 * s);
+    text(list, nome, x + 40.0 * s, y + 36.0 * s, &m.titulo, w - 80.0 * s, glass::TEXT);
     for (i, item) in m.itens.iter().enumerate() {
         let (rx, ry, rw) = (x + 18.0 * s, y + topo + i as f32 * pitch, w - 36.0 * s);
         let foco = i == m.sel;
@@ -565,23 +544,23 @@ fn menu(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, m: &cra
         }, i);
         let cor = if item.perigo { glass::DANGER } else { glass::TEXT };
         if foco {
-            glass::lens(list, rx, ry, rw, row_h, row_h * 0.5, 1.0, if item.perigo { glass::DANGER } else { accent }, s);
+            glass::lens(list, rx, ry, rw, row_h, row_h * 0.5, 1.0);
         }
         let g = 26.0 * s;
-        symbol(list, icons, item.icone, rx + 26.0 * s, ry + (row_h - g) * 0.5, g, if foco || item.perigo { cor } else { glass::SOFT });
+        symbol(list, icons, item.icone, rx + 26.0 * s, ry + (row_h - g) * 0.5, g, if foco { glass::TINTA } else if item.perigo { cor } else { glass::SOFT });
         let rotulo = if foco && item.perigo && m.armado { "Aperte A de novo para confirmar" } else { item.rotulo.as_str() };
-        text(list, body, rx + 26.0 * s + g + 20.0 * s, ry + (row_h - body.line_height) * 0.5, rotulo, rw - 110.0 * s, if foco || item.perigo { cor } else { glass::SOFT });
+        text(list, body, rx + 26.0 * s + g + 20.0 * s, ry + (row_h - body.line_height) * 0.5, rotulo, rw - 110.0 * s, if foco { glass::TINTA } else { cor });
     }
     list.prompt(micro, ui, x + 40.0 * s, y + h - 30.0 * s - micro.line_height, "[A] Escolher      [B] Fechar", glass::SOFT);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cabecalho(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, p: &Pessoa, px: f32, y0: f32, pw: f32, s: f32, accent: Color, online: Color) -> f32 {
+fn cabecalho(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, p: &Pessoa, px: f32, y0: f32, pw: f32, s: f32, online: Color) -> f32 {
     let title = atlas.font(fonts.detail_value);
     let micro = atlas.font(fonts.micro);
     let d = 76.0 * s;
     let slot = ui.social.linhas().iter().position(|x| x.xuid == p.xuid).and_then(|i| ui.social.fotos.get(i).copied()).unwrap_or(-1);
-    foto(list, px + 32.0 * s, y0 + 28.0 * s, d, slot, accent, s);
+    foto(list, px + 32.0 * s, y0 + 28.0 * s, d, slot);
     if slot < 0 {
         inicial(list, title, px + 32.0 * s, y0 + 28.0 * s, d, &p.gamertag);
     }
@@ -600,10 +579,10 @@ fn cabecalho(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, p:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cartao(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, p: &Pessoa, frase: &str, dica: &str, px: f32, y0: f32, pw: f32, _ph: f32, s: f32, accent: Color) {
+fn cartao(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, p: &Pessoa, frase: &str, dica: &str, px: f32, y0: f32, pw: f32, s: f32) {
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
-    let y = cabecalho(list, atlas, fonts, ui, p, px, y0, pw, s, accent, glass::tint(3));
+    let y = cabecalho(list, atlas, fonts, ui, p, px, y0, pw, s, glass::BRASA);
     text(list, body, px + 48.0 * s, y + 20.0 * s, frase, pw - 96.0 * s, glass::SOFT);
     list.prompt(micro, ui, px + 48.0 * s, y + 30.0 * s + body.line_height + 20.0 * s, dica, glass::TEXT);
 }
@@ -617,7 +596,7 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let t = &ui.social;
     let servico_whatsapp = t.aba == crate::xbox_social::ABA_WHATSAPP;
     let (conversa_com, mensagens, carregando, enviando) = t.conversa();
-    let topo = cabecalho(list, atlas, fonts, ui, p, px, y0, pw, s, accent, theme.green);
+    let topo = cabecalho(list, atlas, fonts, ui, p, px, y0, pw, s, theme.green);
     list.rect(px + 32.0 * s, topo - 10.0 * s, pw - 64.0 * s, 1.0 * s, alpha(glass::WHITE, 0.10), 0.0);
 
     // A caixa de escrever, no pé do painel.
@@ -626,15 +605,13 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let caixa_x = px + 28.0 * s;
     let caixa_w = pw - 56.0 * s;
     let na_caixa = t.no_chat && !t.selecionando;
-    if na_caixa {
-        glass::lens(list, caixa_x, caixa_y, caixa_w, caixa_h, caixa_h * 0.5, 1.0, accent, s);
-    } else {
-        list.glass(caixa_x, caixa_y, caixa_w, caixa_h, alpha(glass::WHITE, 0.05), alpha(glass::WHITE, 0.16), 1.2 * s, caixa_h * 0.5);
-    }
+    list.rect(caixa_x, caixa_y, caixa_w, caixa_h, glass::CHAPA_ALTA, caixa_h);
+    let quente = if na_caixa { 1.0 } else { 0.0 };
+    glass::lens(list, caixa_x, caixa_y, caixa_w, caixa_h, caixa_h, quente);
     let (escrito, cor) = if enviando {
         ("Enviando...", glass::SOFT)
     } else if t.rascunho.is_empty() {
-        ("Escreva uma mensagem", glass::FAINT)
+        ("Escreva uma mensagem", glass::SOFT)
     } else {
         (t.rascunho.as_str(), glass::TEXT)
     };
@@ -660,17 +637,17 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         }
         let mostrado = if cabe { t.rascunho.clone() } else { format!("…{}", &t.rascunho[inicio..]) };
         let ty = caixa_y + (caixa_h - body.line_height) * 0.5;
-        let fim = caixa_x + 30.0 * s + list.text(body, caixa_x + 30.0 * s, ty, &mostrado, glass::TEXT);
-        list.rect(fim + 3.0 * s, ty + body.line_height * 0.12, 3.0 * s, body.line_height * 0.76, accent, 1.5 * s);
+        let fim = caixa_x + 30.0 * s + list.text(body, caixa_x + 30.0 * s, ty, &mostrado, glass::letra(glass::TEXT, quente));
+        list.rect(fim + 3.0 * s, ty + body.line_height * 0.12, 3.0 * s, body.line_height * 0.76, glass::letra(glass::BRASA, quente), 1.5 * s);
         let dica = "Enter envia · Esc fecha";
-        list.text(micro, caixa_x + caixa_w - micro.measure(dica) - 30.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5, dica, glass::FAINT);
+        list.text(micro, caixa_x + caixa_w - micro.measure(dica) - 30.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5, dica, glass::letra(glass::SOFT, quente));
     } else {
-        text(list, body, caixa_x + 30.0 * s, caixa_y + (caixa_h - body.line_height) * 0.5, escrito, caixa_w - 240.0 * s, cor);
+        text(list, body, caixa_x + 30.0 * s, caixa_y + (caixa_h - body.line_height) * 0.5, escrito, caixa_w - 240.0 * s, glass::letra(cor, quente));
     }
     if na_caixa && !digitando {
         let dica = "[A] Escrever";
         let dw = largura_do_prompt(list, micro, ui, dica);
-        list.prompt(micro, ui, caixa_x + caixa_w - dw - 30.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5, dica, glass::TEXT);
+        list.prompt(micro, ui, caixa_x + caixa_w - dw - 30.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5, dica, glass::letra(glass::TEXT, quente));
     }
 
     // Respondendo a uma mensagem: a citação numa faixa logo acima da caixa.
@@ -678,8 +655,7 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     if let (Some((_, autor, citado)), true) = (t.respondendo.as_ref(), servico_whatsapp) {
         let fh = micro_bold.line_height + micro.line_height + 18.0 * s;
         let fy = caixa_y - 10.0 * s - fh;
-        list.glass(caixa_x, fy, caixa_w, fh, alpha(glass::WHITE, 0.07), alpha(accent, 0.7), 1.2 * s, 18.0 * s);
-        list.rect(caixa_x + 14.0 * s, fy + 10.0 * s, 4.0 * s, fh - 20.0 * s, accent, 2.0 * s);
+        list.rect(caixa_x, fy, caixa_w, fh, glass::CHAPA_ALTA, 18.0 * s);
         text(list, micro_bold, caixa_x + 30.0 * s, fy + 9.0 * s, &format!("Respondendo a {autor}"), caixa_w - 200.0 * s, mix_color(accent, glass::WHITE, 0.55));
         let linha = citado.lines().next().unwrap_or("");
         text(list, micro, caixa_x + 30.0 * s, fy + 9.0 * s + micro_bold.line_height, linha, caixa_w - 200.0 * s, glass::SOFT);
@@ -738,16 +714,14 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             let realce = |list: &mut QuadList, x: f32, y: f32, w: f32, h: f32| {
                 if escolhida {
                     let folga = 6.0 * s;
-                    list.glow(x + w * 0.5, y + h * 0.5, w * 0.6, h * 0.9, alpha(accent, 0.22));
-                    list.bordered(x - folga, y - folga, w + folga * 2.0, h + folga * 2.0, [0.0; 4], mix_color(accent, glass::WHITE, 0.55), 3.0 * s, 22.0 * s + folga);
+                    list.bordered(x - folga, y - folga, w + folga * 2.0, h + folga * 2.0, [0.0; 4], glass::BRASA, 3.0 * s, 22.0 * s + folga);
                     // O que o A faz, do lado livre do balão.
                     let dw = largura_do_prompt(list, micro, ui, &dica_da_escolhida);
                     let (ch, cw) = (40.0 * s, dw + 32.0 * s);
                     let cx = if x + w * 0.5 > px + pw * 0.5 { x - folga - 14.0 * s - cw } else { x + w + folga + 14.0 * s };
                     let cx = cx.clamp(px + 24.0 * s, px + pw - 24.0 * s - cw);
                     let cy = y + (h - ch) * 0.5;
-                    list.rect(cx, cy, cw, ch, alpha(glass::INK, 0.88), ch * 0.5);
-                    list.glass(cx, cy, cw, ch, alpha(glass::WHITE, 0.06), alpha(glass::WHITE, 0.40), 1.2 * s, ch * 0.5);
+                    list.rect(cx, cy, cw, ch, glass::INK, ch);
                     list.prompt(micro, ui, cx + 16.0 * s, cy + (ch - micro.line_height) * 0.5, &dica_da_escolhida, glass::TEXT);
                 }
             };
@@ -766,7 +740,7 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
                 match t.imagens.get(&m.foto_autor).copied().filter(|f| !m.foto_autor.is_empty() && *f >= 0) {
                     Some(fatia) => list.icon(ax, ay, avatar, avatar, fatia as u32, avatar * 0.5),
                     None => {
-                        glass::orb(list, ax, ay, avatar, mix_color(accent, glass::WHITE, 0.25), s);
+                        list.rect(ax, ay, avatar, avatar, glass::CHAPA_ALTA, avatar * 0.5);
                         let inicial: String = m.autor.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
                         if inicial.chars().next().is_some_and(|c| micro_bold.has(c)) {
                             let iw = micro_bold.measure(&inicial);
@@ -787,9 +761,9 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
                 y -= h;
                 let x = if m.minha { px + pw - 40.0 * s - w } else { px + 40.0 * s + recuo };
                 if m.minha {
-                    list.glass(x, y, w, h, alpha(accent, 0.55), alpha(glass::WHITE, 0.30), 1.0 * s, 22.0 * s);
+                    list.rect(x, y, w, h, mix_color(accent, glass::INK, 0.62), 22.0 * s);
                 } else {
-                    list.glass(x, y, w, h, alpha(glass::WHITE, 0.08), alpha(glass::WHITE, 0.16), 1.0 * s, 22.0 * s);
+                    list.rect(x, y, w, h, glass::CHAPA_ALTA, 22.0 * s);
                 }
                 let mut ly = y + pad * 0.5;
                 if com_autor {
@@ -803,7 +777,7 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
                 }
                 if m.video {
                     let d = 64.0 * s;
-                    glass::orb(list, ix + (lado - d) * 0.5, iy + (lado - d) * 0.5, d, glass::WHITE, s);
+                    list.rect(ix + (lado - d) * 0.5, iy + (lado - d) * 0.5, d, d, glass::CHAPA_ALTA, d * 0.5);
                     crate::settings_screen::symbol(list, icons, crate::system_icons::PLAY, ix + (lado - d) * 0.5 + d * 0.3, iy + (lado - d) * 0.5 + d * 0.3, d * 0.4, glass::TEXT);
                 }
                 ly += lado + 4.0 * s;
@@ -855,9 +829,9 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             y -= h;
             let x = if m.minha { px + pw - 40.0 * s - w } else { px + 40.0 * s + recuo };
             if m.minha {
-                list.glass(x, y, w, h, alpha(accent, 0.55), alpha(glass::WHITE, 0.30), 1.0 * s, 22.0 * s);
+                list.rect(x, y, w, h, mix_color(accent, glass::INK, 0.62), 22.0 * s);
             } else {
-                list.glass(x, y, w, h, alpha(glass::WHITE, 0.08), alpha(glass::WHITE, 0.16), 1.0 * s, 22.0 * s);
+                list.rect(x, y, w, h, glass::CHAPA_ALTA, 22.0 * s);
             }
             let mut ly = y + pad * 0.7;
             if com_autor {
@@ -867,7 +841,6 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             if cita {
                 let (cx, cwid) = (x + pad * 0.6, w - pad * 1.2);
                 list.rect(cx, ly, cwid, cita_h, alpha(glass::INK, 0.30), 12.0 * s);
-                list.rect(cx, ly, 4.0 * s, cita_h, mix_color(accent, glass::WHITE, 0.45), 2.0 * s);
                 text(list, micro_bold, cx + 14.0 * s, ly + 8.0 * s, &m.cita_autor, cwid - 24.0 * s, mix_color(accent, glass::WHITE, 0.55));
                 text(list, micro, cx + 14.0 * s, ly + 8.0 * s + micro_bold.line_height, m.cita_texto.lines().next().unwrap_or(""), cwid - 24.0 * s, glass::SOFT);
                 ly += cita_h + 8.0 * s;
@@ -995,7 +968,7 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
     // A aba da chamada: a do WhatsApp ou a do Discord, conforme de quem ela é.
     let aba_da_chamada = if c.discord { ABA_DISCORD } else { ABA_WHATSAPP };
     let no_zap = ui.screen == crate::layout::Screen::Social && ui.social.aba == aba_da_chamada;
-    let servico = if c.discord { "DISCORD" } else { "WHATSAPP" };
+    let servico = if c.discord { "Discord" } else { "WhatsApp" };
     if c.discord {
         verde = DISCORD_COR;
     }
@@ -1014,7 +987,7 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
         let dw = largura_do_prompt(list, micro, ui, &dica);
         let h = 52.0 * s;
         let (x, y) = ((width - dw) * 0.5 - 24.0 * s, height - h - 24.0 * s);
-        list.glass(x, y, dw + 48.0 * s, h, alpha(glass::INK, 0.7), alpha(verde, 0.6), 1.4 * s, h * 0.5);
+        list.chapa(x, y, dw + 48.0 * s, h, alpha(glass::INK, 0.7), alpha(verde, 0.6), 1.4 * s, h * 0.5);
         list.prompt(micro, ui, x + 24.0 * s, y + (h - micro.line_height) * 0.5, &dica, glass::TEXT);
         return;
     }
@@ -1024,19 +997,13 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             list.rect(0.0, 0.0, width, height, alpha(glass::INK, 0.62), 0.0);
             let (w, h) = (780.0 * s, 440.0 * s);
             let (x, y) = ((width - w) * 0.5, (height - h) * 0.5);
-            // Fundo firme: o vidro sozinho deixa a tela de trás atravessar o texto.
-            list.rect(x, y, w, h, alpha(glass::INK, 0.94), 48.0 * s);
-            glass::panel(list, x, y, w, h, 48.0 * s, s);
+            list.rect(x, y, w, h, glass::CHAPA, 48.0 * s);
             let d = 128.0 * s;
             let (ox, oy) = (x + (w - d) * 0.5, y + 46.0 * s);
-            for (k, a) in [(34.0, 0.10), (18.0, 0.20)] {
-                let e = k * s;
-                list.rect(ox - e, oy - e, d + e * 2.0, d + e * 2.0, alpha(verde, a), (d + e * 2.0) * 0.5);
-            }
-            glass::orb(list, ox, oy, d, verde, s);
+            list.rect(ox, oy, d, d, glass::CHAPA_ALTA, d * 0.5);
             symbol(list, icons, icon::PHONE, ox + d * 0.27, oy + d * 0.27, d * 0.46, glass::TEXT);
             let centro = |f: &Font, t: &str| x + (w - f.measure(t)) * 0.5;
-            let rotulo = if c.grupo { format!("CHAMADA DE VOZ EM GRUPO · {servico}") } else { format!("CHAMADA DE VOZ · {servico}") };
+            let rotulo = if c.grupo { format!("Chamada de voz em grupo · {servico}") } else { format!("Chamada de voz · {servico}") };
             let rotulo = rotulo.as_str();
             let mut ty = oy + d + 40.0 * s;
             list.text(micro_bold, centro(micro_bold, rotulo), ty, rotulo, mix_color(verde, glass::WHITE, 0.4));
@@ -1116,7 +1083,7 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             let w = 14.0 * s + dot + 16.0 * s + tw + if dw > 0.0 { 28.0 * s + dw } else { 0.0 } + 26.0 * s;
             let (x, y) = ((width - w) * 0.5, pe - h);
             let cor = if c.fase == Fase::Encerrada { theme.red } else { verde };
-            list.glass(x, y, w, h, alpha(glass::INK, 0.82), alpha(cor, 0.75), 1.6 * s, h * 0.5);
+            list.chapa(x, y, w, h, alpha(glass::INK, 0.82), alpha(cor, 0.75), 1.6 * s, h * 0.5);
             let (bx, by) = (x + 14.0 * s, y + (h - dot) * 0.5);
             list.rect(bx, by, dot, dot, alpha(cor, 0.9), dot * 0.5);
             symbol(list, icons, if c.mudo { icon::MUTE } else { icon::PHONE }, bx + dot * 0.22, by + dot * 0.22, dot * 0.56, glass::TEXT);
@@ -1143,7 +1110,7 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             let (w, h) = (560.0 * s, 104.0 * s);
             let (x, y) = (width - w - 40.0 * s, base_banner - h + (1.0 - a) * 12.0 * s);
             let m = list.mark();
-            list.glass(x, y, w, h, alpha(glass::INK, 0.86), alpha(verde, 0.6), 1.4 * s, 28.0 * s);
+            list.chapa(x, y, w, h, alpha(glass::INK, 0.86), alpha(verde, 0.6), 1.4 * s, 28.0 * s);
             let d = 52.0 * s;
             list.rect(x + 22.0 * s, y + (h - d) * 0.5, d, d, alpha(verde, 0.9), d * 0.5);
             symbol(list, icons, icon::PHONE, x + 22.0 * s + d * 0.24, y + (h - d) * 0.5 + d * 0.24, d * 0.52, glass::TEXT);

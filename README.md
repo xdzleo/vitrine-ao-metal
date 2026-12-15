@@ -17,15 +17,14 @@ retomar, Home, volume, mudo, configurações, fechar jogo e energia. Desligar,
 reiniciar e fechar pedem confirmação. Configurações → Som também abre o volume.
 Detalhes e limites: [menu do console](docs/CONSOLE-MENU.md).
 
-## Movimento e vidro
+## Visual e movimento
 
-As telas de sistema usam estrutura de console com acabamento de vidro líquido:
-lâminas translúcidas sobre luz colorida, foco como uma lente que desliza.
+Grafite liso, e a brasa do W só onde a pessoa está: o foco muda o preenchimento
+inteiro, para se ler do sofá. Cor, letra e forma: [DESIGN.md](DESIGN.md).
 O movimento nunca atrasa a entrada — o estado muda no quadro do toque, o primeiro
 quadro já é o maior passo, e tudo encaixa exatamente e devolve o laço ao repouso.
-Sem passo de desfoque: dois modos novos no mesmo shader, a mesma chamada de
-desenho. Respeita "Mostrar animações" do Windows.
-Detalhes e medidas: [movimento e vidro](docs/MOTION-GLASS.md).
+Uma chamada de desenho por quadro, sem passo de desfoque. Respeita "Mostrar
+animações" do Windows. Detalhes e medidas: [movimento](docs/MOTION-GLASS.md).
 
 Biblioteca, Catálogo e Downloads usam a mesma moldura da Home: barra de abas
 com lente, destaque do jogo em foco, grade de capas com anel que anda de capa

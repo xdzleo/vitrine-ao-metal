@@ -12,6 +12,9 @@ use crate::{
     theme::{alpha, Color, Theme},
 };
 
+/// Quantas capas cabem na prateleira da Home.
+pub const PRATELEIRA: usize = 8;
+
 pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
     ui.home_games.fill(u32::MAX);
     ui.home_count = 0;
@@ -27,7 +30,7 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         ui.home_games[0] = i as u32;
         ui.home_count = 1;
     }
-    // Six-element insertion retains recent order without allocating a second library.
+    // Inserção em vagas fixas: a ordem recente sai sem alocar uma segunda biblioteca.
     let pinned=ui.home_count;
     for &i in order {
         let index=i as usize;
@@ -36,10 +39,10 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         if Some(index)==active{continue;}
         let mut at=pinned;
         while at<ui.home_count && lib.last_played[ui.home_games[at] as usize]>=lib.last_played[index]{at+=1;}
-        if at>=6{continue;}
-        let end=ui.home_count.min(5);
+        if at>=PRATELEIRA{continue;}
+        let end=ui.home_count.min(PRATELEIRA-1);
         for slot in (at+1..=end).rev(){ui.home_games[slot]=ui.home_games[slot-1];}
-        ui.home_games[at]=i;ui.home_count=(ui.home_count+1).min(6);
+        ui.home_games[at]=i;ui.home_count=(ui.home_count+1).min(PRATELEIRA);
     }
     if ui.console.row == 2 {
         ui.console.selected = ui.console.selected.min(ui.home_count.saturating_sub(1));
@@ -66,11 +69,11 @@ pub(crate) fn text(list: &mut QuadList, font: &Font, x: f32, y: f32, value: &str
     list.text(font, x, y, &value[..end], color);
     list.text(font, x + width, y, "…", color);
 }
-/// Um botão de vidro. Em foco vira a lente; fora dele, lâmina em repouso.
+/// Um botão: chapa em repouso, incandescente com o foco. O texto fica no meio.
 /// As confirmações do painel do sistema usam o mesmo, para nada destoar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn button(
     list: &mut QuadList,
-    t: &Theme,
     f: &Font,
     x: f32,
     y: f32,
@@ -80,51 +83,34 @@ pub(crate) fn button(
     selected: bool,
     enabled: bool,
 ) {
-    let unit = h / 64.0;
-    if selected {
-        glass::lens(list, x, y, w, h, h * 0.5, 1.0, t.accent, unit);
-    } else {
-        glass::panel(list, x, y, w, h, h * 0.5, unit);
-    }
-    text(
-        list,
-        f,
-        x + h * 0.42,
-        y + (h - f.line_height) * 0.5,
-        label,
-        w - h * 0.84,
-        if enabled { glass::TEXT } else { glass::FAINT },
-    );
-}
-
-/// Uma etiqueta pequena (Instalado, a loja, a nota). Devolve a largura.
-fn chip(list: &mut QuadList, f: &Font, x: f32, y: f32, h: f32, label: &str, fill: Color, rim: Color, ink: Color) -> f32 {
-    let w = f.measure(label) + h * 0.9;
-    list.glass(x, y, w, h, fill, rim, h * 0.03, h * 0.32);
-    list.text(f, x + h * 0.45, y + (h - f.line_height) * 0.5, label, ink);
-    w
+    let calor = if selected { 1.0 } else { 0.0 };
+    list.rect(x, y, w, h, glass::CHAPA_ALTA, h);
+    glass::lens(list, x, y, w, h, h, calor);
+    let room = w - h * 0.6;
+    let lw = f.measure(label).min(room);
+    text(list, f, x + (w - lw) * 0.5, y + (h - f.line_height) * 0.5, label, room + 1.0,
+        glass::letra(if enabled { glass::TEXT } else { glass::FAINT }, calor));
 }
 
 /// A HOME.
 ///
 /// A arte do jogo em destaque ocupa a tela inteira, e o destaque é sempre o jogo em
-/// foco: andar na prateleira troca a arte, o título e a ficha, como num console. O
-/// menu é uma barra de pílulas com uma lente branca que desliza; os cartões se erguem,
-/// ganham um anel que anda de capa em capa e afundam no toque. A navegação é a de
-/// antes (fileira 0 menu, 1 destaque, 2 prateleira): só o desenho mudou.
+/// foco: andar na prateleira troca a arte, o título e a ficha, como num console. O bloco
+/// do jogo se apoia na prateleira, embaixo, e deixa a arte livre no alto; nada fica
+/// dentro de caixa. Só o que tem o foco acende. A navegação é a de antes (fileira 0
+/// menu, 1 destaque, 2 prateleira).
 #[allow(clippy::too_many_arguments)]
 fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Library, ui: &UiState, w: f32, h: f32) {
-    use crate::theme::rgb;
     let scale = (w / 1920.).min(h / 1080.);
     let s = |v: f32| v * scale;
     let x0 = (w - s(1760.)) * 0.5;
     let m = &ui.motion;
-    let accent = crate::layout::HOME_ACCENT;
     let ink = glass::INK;
-    let white = glass::WHITE;
     let body = atlas.font(fonts.sub);
+    let forte = atlas.font(fonts.chip_bold);
     let small = atlas.font(fonts.micro);
     let small_b = atlas.font(fonts.micro_bold);
+    let tiny = atlas.font(fonts.tiny);
     let tiny_b = atlas.font(fonts.tiny_bold);
     let big = atlas.font(fonts.hero_title);
     let mid = atlas.font(fonts.detail_title);
@@ -140,99 +126,87 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     let info = ui.home_info.as_ref().filter(|_| game.is_some());
 
     /* ---------------- fundo: a arte do jogo em destaque ---------------- */
-    glass::backdrop(list, w, h, accent, 0.0);
+    glass::backdrop(list, w, h);
     // A arte larga é 1536×496: cobrindo a tela inteira ela seria ampliada mais de duas
     // vezes e ficaria borrada. Ocupando o alto da tela, a ampliação cai para ~1,5×, e a
     // base funde no preto, onde fica a prateleira.
-    let art_h = (h * 0.74).round();
+    let art_h = (h * 0.76).round();
     // Enquanto a arte larga do jogo novo não chegou (ou acende), a capa DELE faz a base:
     // o fundo nunca fica com a arte do jogo anterior parada.
     if !ui.home_hero || m.hero_swap.running() {
         if let Some(i) = game.filter(|&i| lib.cover[i] >= 0) {
             list.cover_fill(w * 0.46, 0., w * 0.54, art_h, lib.cover[i] as u32, 0.);
+            list.ramp(w * 0.46, 0., w * 0.30, art_h, ink, alpha(ink, 0.), 0.);
+        } else if let Some(i) = game {
+            // Sem arte nenhuma, o alto da tela fica na cor que a capa do jogo tem na prateleira.
+            list.ramp(0., 0., w, art_h, ink, crate::layout::cover_colors(lib.title(i)).0, 0.);
         }
     }
     // A arte anterior sumindo e a do jogo em destaque acendendo, cada uma na sua vaga.
     let _ = list.hero_art(ui, 0., 0., w, art_h, 1.0, 0.70, 0.);
-    // Leitura: escuro à esquerda, desvanecendo até o meio; base fundindo no preto.
-    let split = (w * 0.16).round();
-    list.rect(0., 0., split, art_h, alpha(ink, 0.88), 0.);
-    list.ramp(split, 0., (w * 0.52).round(), art_h, alpha(ink, 0.88), alpha(ink, 0.0), 0.);
-    list.shade(0., art_h * 0.42, w, art_h * 0.58 + 1., ink, 0.);
+    // Leitura: escuro à esquerda, desvanecendo até passar do meio; base fundindo no preto.
+    list.ramp(0., 0., (w * 0.66).round(), art_h, alpha(ink, 0.90), alpha(ink, 0.0), 0.);
+    list.shade(0., art_h * 0.36, w, art_h * 0.64 + 1., ink, 0.);
     list.rect(0., art_h, w, h - art_h, ink, 0.);
-    list.glow(x0 + s(260.), s(560.), s(760.), s(420.), alpha(accent, 0.10 + 0.06 * (1.0 - row_at.min(1.0))));
 
-    /* ---------------- topo: marca, pílulas, perfil ---------------- */
+    /* ---------------- topo: marca, menu, perfil ---------------- */
     let at_top = list.mark();
-    let top = s(38.);
-    let bar_h = s(64.);
+    let top = s(36.);
+    let bar_h = s(60.);
     let brand = atlas.font(fonts.brand);
     if ui.console_art {
-        list.push(Quad { rect: [x0, top + s(8.), s(48.), s(48.)], fill: [1.; 4], params: [s(12.), 0., 8., 0.], uv: [0., 0., 1., 1.], ..Default::default() });
+        list.push(Quad { rect: [x0, top + s(6.), s(48.), s(48.)], fill: [1.; 4], params: [s(10.), 0., 8., 0.], uv: [0., 0., 1., 1.], ..Default::default() });
     }
-    list.tracked_text(brand, x0 + s(64.), top + (bar_h - brand.line_height) * 0.5, "TUNGSTEN", glass::TEXT, s(3.));
+    let marca_w = list.text(brand, x0 + s(62.), top + (bar_h - brand.line_height) * 0.5, "Tungsten", glass::TEXT);
 
     // Perfil e relógio à direita.
     let clock_w = body.measure(&ui.console_clock);
     let tag = ui.gamertag.as_deref().unwrap_or("Convidado");
     let tag_w = small_b.measure(tag).min(s(220.));
-    // A bateria do controle vai embaixo do nome: a pílula não cresce e não empurra
+    // A bateria do controle vai embaixo do nome: o bloco não cresce e não empurra
     // Configurações e Energia para cima das abas.
     let bat_w = bateria_w(small, ui, scale, 0.8);
     let col_w = tag_w.max(bat_w);
-    let pill_w = s(8.) + s(48.) + s(14.) + col_w + s(22.) + s(1.) + s(20.) + clock_w + s(26.);
-    let pill_x = x0 + s(1760.) - pill_w;
-    list.glass(pill_x, top, pill_w, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
+    let perfil_w = s(8.) + s(44.) + s(14.) + col_w + s(30.) + clock_w + s(16.);
+    let perfil_x = x0 + s(1760.) - perfil_w + s(16.);
 
-    // As sete entradas do menu: cinco pílulas com rótulo e, junto do perfil, duas
-    // redondas só com ícone (Configurações e Energia), como num console.
-    let labels = ["Biblioteca", "Catálogo", "Downloads", "Aplicativos", "Amigos", "Configurações", "Energia"];
-    let glyphs = [icon::LIBRARY, icon::SHOP, icon::DOWNLOAD, icon::APPS, icon::ACCOUNT, icon::SETTINGS, icon::POWER];
-    let glyph = s(24.);
-    let pad = s(24.);
-    let inner = bar_h - s(12.);
-    // A oitava posição é a cápsula do perfil: A nela abre o painel do perfil.
+    // As sete entradas do menu: cinco com o nome e, junto do perfil, duas só com o ícone
+    // (Configurações e Energia), como num console.
+    let labels = ["Biblioteca", "Catálogo", "Downloads", "Aplicativos", "Amigos"];
+    let glyph = s(28.);
+    let pad = s(22.);
+    // A oitava posição é o perfil: A nele abre o painel do perfil.
     let mut xs = [0f32; 8];
     let mut ws = [0f32; 8];
-    let tabs_x = x0 + s(300.);
-    let mut pen = tabs_x + s(6.);
+    let mut pen = x0 + s(62.) + marca_w + s(36.);
     for i in 0..5 {
         xs[i] = pen;
-        ws[i] = pad + glyph + s(10.) + body.measure(labels[i]) + pad;
+        ws[i] = pad * 2. + body.measure(labels[i]);
         pen += ws[i] + s(4.);
     }
-    let tabs_w = pen - s(4.) + s(6.) - tabs_x;
     ws[6] = bar_h;
-    xs[6] = pill_x - s(14.) - bar_h;
+    xs[6] = perfil_x - s(8.) - bar_h;
     ws[5] = bar_h;
-    xs[5] = xs[6] - s(10.) - bar_h;
-    xs[7] = pill_x;
-    ws[7] = pill_w;
-    list.glass(tabs_x, top, tabs_w, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
-    for i in 5..7 {
-        list.glass(xs[i], top, bar_h, bar_h, alpha(white, 0.06), alpha(white, 0.18), s(1.2), bar_h * 0.5);
-    }
-    // A lente: anda entre posições de larguras diferentes e muda de forma no caminho
-    // (pílula ↔ círculo). Acesa e branca com o foco no menu; um marcador quando não.
+    xs[5] = xs[6] - s(4.) - bar_h;
+    xs[7] = perfil_x;
+    ws[7] = perfil_w;
+    // A chapa do foco anda entre posições de larguras diferentes e muda de forma no
+    // caminho. Com o foco fora do menu ela não existe: a Home não é uma das abas.
     let nav_on = (1. - row_at).clamp(0., 1.);
     let nav_at = m.nav.get(if row == 0 { ui.console.selected as f32 } else { 0. }).clamp(0., 7.);
     let i0 = (nav_at.floor() as usize).min(7);
     let i1 = (i0 + 1).min(7);
     let f = nav_at - i0 as f32;
-    let geo = |i: usize| if i < 5 { (xs[i], top + s(6.), ws[i], inner) } else { (xs[i], top, ws[i], bar_h) };
-    let (ax, ay, aw, ah) = geo(i0);
-    let (bx, by, bw, bh) = geo(i1);
-    let (mut lx, mut ly, mut lw, mut lh) = (motion::mix(ax, bx, f), motion::mix(ay, by, f), motion::mix(aw, bw, f), motion::mix(ah, bh, f));
+    let (mut lx, mut lw, mut ly, mut lh) = (motion::mix(xs[i0], xs[i1], f), motion::mix(ws[i0], ws[i1], f), top, bar_h);
     if row == 0 {
         let inset = s(3.) * press;
         lx += inset; ly += inset; lw -= inset * 2.; lh -= inset * 2.;
-        // Líquida: estica no caminho e afina, e volta ao tamanho quando chega.
+        // Estica no caminho e afina, e volta ao tamanho quando chega.
         let (sx, sy) = motion::stretch(ui.console.selected as f32 - nav_at);
         let (nw, nh) = (lw * sx, lh * sy);
         lx -= (nw - lw) * 0.5; ly -= (nh - lh) * 0.5; lw = nw; lh = nh;
     }
-    list.glow(lx + lw * 0.5, ly + lh * 0.5, lw * 0.7, lh * 1.4, alpha(white, 0.16 * nav_on));
-    list.glass(lx, ly, lw, lh, alpha(white, motion::mix(0.12, 0.96, nav_on)), alpha(white, motion::mix(0.30, 1.0, nav_on)), s(1.2), lh * 0.5);
+    glass::lens(list, lx, ly, lw, lh, lh * 0.5, nav_on);
     /* PARA O MOUSE. A Home tem três fileiras (menu, destaque, prateleira) e o estado
      * guarda a fileira e a posição nela; sair da prateleira guarda a capa em destaque,
      * como o direcional faz. */
@@ -242,40 +216,35 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         ui.console.selected = i;
     };
     for i in 0..8 {
-        let (gx, gy, gw, gh) = geo(i);
-        list.alvo_foco(gx, gy, gw, gh, row == 0 && ui.console.selected == i, ao_menu, i);
+        list.alvo_foco(xs[i], top, ws[i], bar_h, row == 0 && ui.console.selected == i, ao_menu, i);
     }
     for i in 0..7 {
-        let e = (1. - (i as f32 - nav_at).abs()).clamp(0., 1.);
-        let lit = mix_color(glass::SOFT, glass::TEXT, e);
-        let color = mix_color(lit, ink, e * nav_on);
-        let (gx, gy, gw, gh) = geo(i);
+        let e = (1. - (i as f32 - nav_at).abs()).clamp(0., 1.) * nav_on;
+        let color = glass::letra(glass::TEXT, e);
         if i < 5 {
-            symbol(list, icons, glyphs[i], gx + pad, gy + (gh - glyph) * 0.5, glyph, color);
-            list.text(body, gx + pad + glyph + s(10.), gy + (gh - body.line_height) * 0.5, labels[i], color);
+            list.text(body, xs[i] + pad, top + (bar_h - body.line_height) * 0.5, labels[i], color);
         } else {
-            symbol(list, icons, glyphs[i], gx + (gw - glyph) * 0.5, gy + (gh - glyph) * 0.5, glyph, color);
+            symbol(list, icons, [icon::SETTINGS, icon::POWER][i - 5], xs[i] + (bar_h - glyph) * 0.5, top + (bar_h - glyph) * 0.5, glyph, color);
         }
     }
-    // O conteúdo da cápsula do perfil por cima da lente: escuro quando ela está acesa.
+    // O perfil por cima da chapa: escuro quando ela está acesa.
     let e7 = (1. - (7. - nav_at).abs()).clamp(0., 1.) * nav_on;
-    let pill_text = mix_color(glass::TEXT, ink, e7);
+    let tinta7 = glass::letra(glass::TEXT, e7);
+    let foto = s(44.);
     if ui.avatar >= 0 {
-        list.icon(pill_x + s(8.), top + s(8.), s(48.), s(48.), ui.avatar as u32, s(24.));
-        list.glass(pill_x + s(8.), top + s(8.), s(48.), s(48.), glass::INK_CLEAR, alpha(accent, 0.9), s(2.), s(24.));
+        list.icon(perfil_x + s(8.), top + s(8.), foto, foto, ui.avatar as u32, foto * 0.5);
     } else {
-        glass::orb(list, pill_x + s(8.), top + s(8.), s(48.), accent, scale);
+        list.rect(perfil_x + s(8.), top + s(8.), foto, foto, glass::CHAPA_ALTA, foto * 0.5);
+        symbol(list, icons, icon::ACCOUNT, perfil_x + s(8.) + (foto - s(24.)) * 0.5, top + s(8.) + (foto - s(24.)) * 0.5, s(24.), glass::SOFT);
     }
-    let tag_x = pill_x + s(70.);
+    let tag_x = perfil_x + s(66.);
     if ui.controle_bateria.is_some() {
-        text(list, small_b, tag_x, top + s(8.), tag, tag_w, pill_text);
-        bateria(list, t, small, ui, tag_x, top + s(32.), s(24.), scale, 0.8, pill_text);
+        text(list, small_b, tag_x, top + s(6.), tag, tag_w, tinta7);
+        bateria(list, t, small, ui, tag_x, top + s(31.), s(24.), scale, 0.8, glass::letra(glass::SOFT, e7), e7);
     } else {
-        text(list, small_b, tag_x, top + (bar_h - small_b.line_height) * 0.5, tag, tag_w, pill_text);
+        text(list, small_b, tag_x, top + (bar_h - small_b.line_height) * 0.5, tag, tag_w, tinta7);
     }
-    let div_x = tag_x + col_w + s(22.);
-    list.rect(div_x, top + s(18.), s(1.), bar_h - s(36.), alpha(mix_color(white, ink, e7), 0.18), 0.);
-    list.text_centered_y(body, div_x + s(20.), top, bar_h, &ui.console_clock, pill_text);
+    list.text_centered_y(body, tag_x + col_w + s(30.), top, bar_h, &ui.console_clock, tinta7);
     let p = m.console_in.ease(0., motion::SECTION_IN);
     list.shift_fade(at_top, 0., -(1.0 - p) * s(16.), p);
 
@@ -283,56 +252,54 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     let fp = m.feature_in.ease(0., motion::FEATURE_IN);
     let at = list.mark();
     let tx = x0;
-    let mut y = s(196.);
     let running = !ui.running_name.is_empty() && ui.home_feature == ui.home_running;
-    let eyebrow = if running {
-        "JOGANDO AGORA"
-    } else if game.is_none() {
-        "BEM-VINDO À VITRINE"
-    } else if (if row == 2 { ui.console.selected } else { ui.console.pick }) > 0 {
-        "NA SUA BIBLIOTECA"
-    } else {
-        "CONTINUE DE ONDE PAROU"
-    };
-    list.glow(tx + s(5.), y + small_b.line_height * 0.5, s(14.), s(14.), alpha(accent, 0.8));
-    list.rect(tx, y + small_b.line_height * 0.5 - s(5.), s(10.), s(10.), accent, s(5.));
-    list.tracked_text(small_b, tx + s(22.), y, eyebrow, accent, s(2.5));
-    y += s(40.);
     let name = if running {
         ui.running_name.as_str()
     } else {
-        game.map(|i| lib.title(i)).unwrap_or("Seu próximo jogo começa aqui")
+        game.map(|i| lib.title(i)).unwrap_or("Nenhum jogo instalado ainda")
     };
     let limit = s(1060.);
-    if big.measure(name) <= limit {
-        list.text(big, tx - s(4.), y, name, glass::TEXT);
-        y += big.line_height * 0.98;
-    } else {
-        for line in mid.wrap(name, limit, 2).iter() {
-            list.text(mid, tx - s(2.), y, line, glass::TEXT);
-            y += mid.line_height;
-        }
-        y += s(10.);
-    }
+    let curto = big.measure(name) <= limit;
+    let linhas = if curto { Vec::new() } else { mid.wrap(name, limit, 2) };
+    let titulo_h = if curto { big.line_height } else { mid.line_height * linhas.len() as f32 };
     // Ano · estúdio · gêneros, quando a loja já respondeu.
+    let mut meta = String::new();
     if let Some(info) = info {
-        let mut meta = String::new();
         for part in [info.year.as_str(), info.developers.as_str(), info.genres.as_str()] {
             if part.is_empty() { continue; }
             if !meta.is_empty() { meta.push_str("  ·  "); }
             meta.push_str(part);
         }
-        if !meta.is_empty() {
-            text(list, tiny_b, tx, y, &meta, s(980.), glass::SOFT);
-            y += s(44.);
+    }
+    // A frase da loja, em até duas linhas.
+    let blurb = if running {
+        "O jogo continua aberto."
+    } else if let Some(info) = info.filter(|i| !i.description.is_empty()) {
+        info.description.as_str()
+    } else if game.is_some() {
+        "Pronto para jogar."
+    } else {
+        "Instale um jogo, ou escolha um no Catálogo, e ele aparece aqui."
+    };
+    let frase = body.wrap(blurb, s(860.), 2);
+    let fatos_h = if game.is_some() { tiny_b.line_height + s(6.) } else { 0. };
+    let meta_h = if meta.is_empty() { 0. } else { tiny.line_height + s(4.) };
+    // O bloco cresce para cima: o pé dele fica sempre no mesmo lugar, junto do botão.
+    let by = s(556.);
+    let mut y = by - s(26.) - body.line_height * frase.len() as f32 - s(14.) - meta_h - fatos_h - titulo_h;
+    if curto {
+        list.text(big, tx - s(4.), y, name, glass::TEXT);
+    } else {
+        for (n, line) in linhas.iter().enumerate() {
+            list.text(mid, tx - s(2.), y + mid.line_height * n as f32, line, glass::TEXT);
         }
     }
-    // Etiquetas.
+    y += titulo_h + s(4.);
     if let Some(i) = game {
-        let ch = s(36.);
         let mut cx = tx;
-        cx += chip(list, small_b, cx, y, ch, if running { "Em execução" } else { "Instalado" }, alpha(accent, 0.18), alpha(accent, 0.55), accent) + s(10.);
-        cx += chip(list, small_b, cx, y, ch, lib.source[i].label(), alpha(white, 0.10), alpha(white, 0.22), glass::TEXT) + s(10.);
+        let sep = s(26.);
+        cx += list.text(tiny_b, cx, y, if running { "Aberto agora" } else { "Instalado" }, if running { glass::BRASA } else { glass::TEXT }) + sep;
+        cx += list.text(tiny_b, cx, y, lib.source[i].label(), glass::TEXT) + sep;
         if let Some(info) = info {
             if info.metacritic > 0 {
                 let mut nota = [0u8; 16];
@@ -343,71 +310,69 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
                     let n = c.position() as usize;
                     std::str::from_utf8(&nota[..n]).unwrap_or("")
                 };
-                let (fill, rim) = match info.metacritic { 75.. => (rgb(0x2fbf71), rgb(0x6fe3a1)), 50.. => (rgb(0xc9a227), rgb(0xf0d06a)), _ => (rgb(0xc8483f), rgb(0xf08a80)) };
-                cx += chip(list, small_b, cx, y, ch, txt, alpha(fill, 0.30), alpha(rim, 0.6), glass::TEXT) + s(10.);
+                let cor = match info.metacritic { 75.. => t.green, 50.. => t.yellow, _ => t.red };
+                cx += list.text(tiny_b, cx, y, txt, cor) + sep;
             }
             if info.controller == 2 {
-                chip(list, small_b, cx, y, ch, "Suporte a controle", alpha(white, 0.10), alpha(white, 0.22), glass::TEXT);
+                list.text(tiny_b, cx, y, "Suporte total a controle", glass::TEXT);
             }
         }
-        y += ch + s(22.);
+        y += fatos_h;
     }
-    // A frase da loja, em até duas linhas.
-    let blurb = if running {
-        "O jogo continua aberto. Volte quando quiser."
-    } else if let Some(info) = info.filter(|i| !i.description.is_empty()) {
-        info.description.as_str()
-    } else if game.is_some() {
-        "Instalado neste PC e pronto para jogar."
-    } else {
-        "Seus jogos instalados aparecem aqui automaticamente."
-    };
-    for line in body.wrap(blurb, s(860.), 2).iter() {
+    if !meta.is_empty() {
+        text(list, tiny, tx, y, &meta, s(980.), glass::SOFT);
+        y += meta_h;
+    }
+    y += s(10.);
+    for line in frase.iter() {
         list.text(body, tx, y, line, glass::SOFT);
         y += body.line_height;
     }
-    let fade_block = list.mark();
     list.shift_fade(at, (1.0 - fp) * s(40.) * m.feature_dir, 0., fp);
-    let _ = fade_block;
 
-    // O botão principal: vidro em repouso, sólido e branco com o foco, afunda no toque.
+    // O botão principal: chapa em repouso, incandescente com o foco, afunda no toque.
     let at_btn = list.mark();
     let hero_on = m.hero.get(if row == 1 { 1. } else { 0. });
     let action = if running { "[A] Retomar" } else if game.is_some() { "[A] Ver jogo" } else { "[A] Abrir biblioteca" };
-    let by = (y + s(26.)).max(s(548.)).min(s(580.));
-    let bh = s(64.);
-    let bw = s(260.);
-    list.glow(tx + bw * 0.5, by + bh * 0.6, bw * 0.75, bh * 1.2, alpha(accent, 0.35 * hero_on));
-    list.glass(tx, by, bw, bh, mix_color(alpha(white, 0.10), alpha(white, 0.97), hero_on), alpha(white, motion::mix(0.30, 1.0, hero_on)), s(1.3), bh * 0.5);
-    let tc = mix_color(glass::TEXT, ink, hero_on);
-    list.prompt(chip_font(atlas, fonts), ui, tx + s(30.), by + (bh - chip_font(atlas, fonts).line_height) * 0.5, action, tc);
+    let bh = s(66.);
+    let prova = list.mark();
+    let bw = (list.prompt(forte, ui, 0., 0., action, glass::TEXT) + s(64.));
+    list.truncate(prova);
+    list.rect(tx, by, bw, bh, alpha(glass::CHAPA_ALTA, 0.96), bh);
+    glass::lens(list, tx, by, bw, bh, bh, hero_on);
+    list.prompt(forte, ui, tx + s(30.), by + (bh - forte.line_height) * 0.5, action, glass::letra(glass::TEXT, hero_on));
     list.alvo_foco(tx, by, bw, bh, row == 1, |ui, _| {
         if ui.console.row == 2 { ui.console.pick = ui.console.selected; }
         ui.console.row = 1;
         ui.console.selected = 0;
     }, 0);
-    let k = 1.0 + 0.05 * hero_on - if row == 1 { 0.07 * press } else { 0. };
-    list.scale_from(at_btn, tx + bw * 0.5, by + bh * 0.5, k);
-    // Ao lado, o que a ficha oferece.
-    if game.is_some() && !running {
-        let at_hint = list.mark();
-        list.text(small, tx + bw + s(28.), by + (bh - small.line_height) * 0.5, "Ficha, conquistas e saves", glass::SOFT);
-        list.shift_fade(at_hint, 0., 0., 0.55 + 0.45 * hero_on);
-    }
+    let k = 1.0 + 0.04 * hero_on - if row == 1 { 0.06 * press } else { 0. };
+    list.scale_from(at_btn, tx, by + bh * 0.5, k);
     let p = enter(0);
     list.shift_fade(at, 0., lift(p), p);
 
     /* ---------------- prateleira ---------------- */
     let at = list.mark();
-    let label_y = s(664.);
-    list.tracked_text(small_b, x0, label_y, "JOGADOS RECENTEMENTE", alpha(glass::TEXT, 0.72), s(2.5));
+    let label_y = s(654.);
+    if ui.home_count > 0 {
+        list.text(forte, x0, label_y, "Jogados recentemente", glass::TEXT);
+        let mut buf = [0u8; 40];
+        let count = {
+            use std::io::Write;
+            let mut c = std::io::Cursor::new(&mut buf[..]);
+            let _ = write!(c, "{} na biblioteca", ui.home_installed);
+            let k = c.position() as usize;
+            std::str::from_utf8(&buf[..k]).unwrap_or("")
+        };
+        list.text(tiny, x0 + s(1760.) - tiny.measure(count), label_y + s(3.), count, glass::FAINT);
+    }
     let p = enter(1);
     list.shift_fade(at, 0., lift(p), p);
-    let cards_y = s(708.);
+    let cards_y = s(710.);
     let cw = s(196.);
     let ch = s(294.);
-    let gap = s(30.);
-    let radius = s(20.);
+    let gap = s((1760. - 196. * PRATELEIRA as f32) / (PRATELEIRA - 1) as f32);
+    let radius = s(10.);
     let shelf_on = (row_at - 1.0).clamp(0., 1.);
     for (pos, &id) in ui.home_games[..ui.home_count].iter().enumerate() {
         let i = id as usize;
@@ -417,96 +382,267 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         let focused = row == 2 && ui.console.selected == pos;
         list.alvo_foco(cx, cards_y, cw, ch, focused, |ui, i| { ui.console.row = 2; ui.console.selected = i; }, pos);
         let e = m.shelf[pos].get(if focused { 1. } else { 0. });
-        list.glow(cx + cw * 0.5, cards_y + ch + s(8.), cw * 0.55, s(26.), alpha(ink, 0.8));
-        list.glow(cx + cw * 0.5, cards_y + ch * 0.55, cw * 0.95, ch * 0.70, alpha(accent, 0.26 * e));
         if lib.cover[i] >= 0 {
             list.cover_fill(cx, cards_y, cw, ch, lib.cover[i] as u32, radius);
         } else {
-            list.ramp(cx, cards_y, cw, ch, t.selection, t.dark_background, radius);
-            for (n, line) in small_b.wrap(lib.title(i), cw - s(28.), 3).iter().enumerate() {
-                list.text(small_b, cx + s(14.), cards_y + ch - s(18.) - small_b.line_height * (3 - n) as f32, line, glass::TEXT);
-            }
+            crate::library_screen::capa_sem_arte(list, forte, lib.title(i), cx, cards_y, cw, ch, radius, scale);
         }
         // Com o foco na prateleira, as outras capas recuam.
-        list.rect(cx, cards_y, cw, ch, alpha(ink, 0.42 * shelf_on * (1.0 - e)), radius);
-        list.glass(cx, cards_y, cw, ch, glass::INK_CLEAR, alpha(white, 0.14 + 0.30 * e), s(1.2), radius);
-        let k = 1.0 + 0.09 * e - if focused { 0.06 * press } else { 0. };
+        list.rect(cx, cards_y, cw, ch, alpha(ink, 0.45 * shelf_on * (1.0 - e)), radius);
+        let k = 1.0 + 0.07 * e - if focused { 0.05 * press } else { 0. };
         list.scale_from(at, cx + cw * 0.5, cards_y + ch * 0.5, k);
         let p = enter(2 + pos);
         list.shift_fade(at, 0., lift(p), p);
     }
-    // Fora da prateleira, um traço de luz marca de qual capa é o destaque.
+    // Fora da prateleira, o filamento marca de qual capa é o destaque.
     if row != 2 && ui.home_count > 0 && ui.running_name.is_empty() {
         let pick = ui.console.pick.min(ui.home_count - 1) as f32;
-        let bx = x0 + pick * (cw + gap) + cw * 0.36;
         let p = enter(2);
-        list.glow(bx + cw * 0.14, cards_y + ch + s(14.), cw * 0.30, s(10.), alpha(accent, 0.6 * p));
-        list.rect(bx, cards_y + ch + s(12.), cw * 0.28, s(4.), alpha(accent, p), s(2.));
+        list.rect(x0 + pick * (cw + gap), cards_y + ch + s(10.), cw, s(4.), alpha(glass::BRASA, p), s(2.));
     }
-    // O anel de foco anda de capa em capa, por cima do cartão erguido.
+    // A moldura do foco anda de capa em capa, por cima do cartão erguido.
     if row == 2 && ui.home_count > 0 {
         let ring = m.shelf_ring.get(ui.console.selected as f32);
-        let k = 1.09 - 0.06 * press;
+        let k = 1.07 - 0.05 * press;
         let rw = cw * k + s(14.);
         let rh = ch * k + s(14.);
         let rx = x0 + ring * (cw + gap) + cw * 0.5 - rw * 0.5;
         let ry = cards_y + ch * 0.5 - rh * 0.5;
-        list.bordered(rx, ry, rw, rh, crate::theme::TRANSPARENT, alpha(white, 0.95 * shelf_on), s(3.), radius * k + s(7.));
+        list.bordered(rx, ry, rw, rh, crate::theme::TRANSPARENT, alpha(glass::BRASA, shelf_on), s(5.), radius * k + s(7.));
     }
-    // Depois das capas, a entrada da biblioteca inteira.
-    let n = ui.home_count;
-    if n > 0 {
-        let at = list.mark();
-        let tile_x = x0 + n as f32 * (cw + gap);
-        if tile_x + cw <= x0 + s(1760.) {
-            list.glass(tile_x, cards_y, cw, ch, alpha(white, 0.05), alpha(white, 0.16), s(1.2), radius);
-            glass::orb(list, tile_x + (cw - s(72.)) * 0.5, cards_y + s(84.), s(72.), accent, scale);
-            symbol(list, icons, icon::LIBRARY, tile_x + (cw - s(30.)) * 0.5, cards_y + s(105.), s(30.), glass::TEXT);
-            let label = "Biblioteca";
-            list.text(body, tile_x + (cw - body.measure(label)) * 0.5, cards_y + s(178.), label, glass::TEXT);
-            let mut buf = [0u8; 24];
-            let count = {
-                use std::io::Write;
-                let mut c = std::io::Cursor::new(&mut buf[..]);
-                let _ = write!(c, "{} jogos", ui.home_installed);
-                let k = c.position() as usize;
-                std::str::from_utf8(&buf[..k]).unwrap_or("")
-            };
-            list.text(small, tile_x + (cw - small.measure(count)) * 0.5, cards_y + s(214.), count, glass::SOFT);
-        }
-        let p = enter(8);
-        list.shift_fade(at, 0., lift(p), p);
-    } else {
-        text(list, body, x0, cards_y + s(20.), "Nenhum jogo instalado ainda. Abra o Catálogo para encontrar o próximo.", s(1500.), glass::SOFT);
+    if ui.home_count == 0 {
+        text(list, body, x0, cards_y, "Os jogos que você abrir ficam aqui, do mais recente para o mais antigo.", s(1500.), glass::SOFT);
     }
 
     /* ---------------- legendas ---------------- */
     let at = list.mark();
-    let fy = h - s(48.);
+    let fy = h - s(44.);
     let mut px = x0;
-    px += list.prompt(small, ui, px, fy, "[A] Abrir", alpha(glass::TEXT, 0.8)) + s(28.);
-    px += list.prompt(small, ui, px, fy, "[B] Voltar", alpha(glass::TEXT, 0.8)) + s(28.);
-    list.prompt(small, ui, px, fy, "Menu rápido: botão Xbox / PS", alpha(glass::TEXT, 0.55));
+    px += list.prompt(small, ui, px, fy, "[A] Abrir", glass::SOFT) + s(28.);
+    px += list.prompt(small, ui, px, fy, "[B] Voltar", glass::SOFT) + s(28.);
+    list.text(small, px, fy, "Botão Xbox: menu rápido. Segure para trocar de aplicativo.", glass::FAINT);
     let p = enter(9);
     list.shift_fade(at, 0., 0., p);
 }
 
-fn chip_font<'a>(atlas: &'a Atlas, fonts: &Fonts) -> &'a Font {
-    atlas.font(fonts.chip_bold)
+/* ---------------- troca de aplicativo ---------------- */
+
+/// Um cartão da troca de aplicativo, já no lugar: `topo` é a faixa de cima (ícone e
+/// nome), `k` o tamanho dele (1 o do meio, menor nos vizinhos) e `perto` 1 no meio e 0
+/// a partir do vizinho.
+pub struct Cartao {
+    pub i: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub topo: f32,
+    pub k: f32,
+    pub perto: f32,
+}
+impl Cartao {
+    /// Onde a imagem da janela fica. NADA da Vitrine é desenhado aqui dentro: a imagem
+    /// ao vivo do Windows é composta por cima e esconderia.
+    pub fn previa(&self, scale: f32) -> [f32; 4] {
+        let m = 8. * scale * self.k;
+        [self.x + m, self.y + self.topo, self.w - m * 2., self.h - self.topo - m]
+    }
 }
 
-/// A cor de cada página do console: a luz do fundo muda junto com ela.
-fn page_tint(page: Page) -> Color {
-    glass::tint(match page {
-        Page::Home => 4,
-        Page::Quick => 0,
-        Page::Performance => 1,
-        Page::Fans => 2,
-        Page::Power | Page::Confirm(_) => 8,
-        Page::Achievements => 6,
-    })
+/// Os cartões que aparecem na tela, com o foco (animado) em `pos`. O do meio é grande;
+/// os vizinhos, menores dos lados, como no modo Xbox do Windows.
+pub fn cartoes(w: f32, h: f32, n: usize, pos: f32) -> Vec<Cartao> {
+    let scale = (w / 1920.).min(h / 1080.);
+    let (big_w, big_h, gap, small) = (1000. * scale, 600. * scale, 64. * scale, 0.6);
+    let primeiro = big_w * 0.5 + gap + big_w * small * 0.5;
+    let depois = big_w * small + gap;
+    let mut lista = Vec::new();
+    for i in 0..n {
+        let d = i as f32 - pos;
+        let a = d.abs();
+        let perto = 1. - a.min(1.);
+        let k = small + (1. - small) * perto;
+        let longe = if a <= 1. { a * primeiro } else { primeiro + (a - 1.) * depois };
+        let (cw, ch) = (big_w * k, big_h * k);
+        let cx = w * 0.5 + longe * d.signum();
+        if cx + cw * 0.5 < 0. || cx - cw * 0.5 > w {
+            continue;
+        }
+        lista.push(Cartao { i, x: cx - cw * 0.5, y: h * 0.5 + 10. * scale - ch * 0.5, w: cw, h: ch, topo: 58. * scale * k, k, perto });
+    }
+    lista
 }
 
+/// Onde cada janela da troca de aplicativo aparece ao vivo, e com que opacidade:
+/// (janela, retângulo, opacidade), para `alternar::Miniaturas::mostrar`.
+pub fn previas(ui: &UiState, w: f32, h: f32) -> Vec<(usize, [f32; 4], f32)> {
+    let scale = (w / 1920.).min(h / 1080.);
+    let pos = foco_da_troca(ui);
+    let entra = ui.motion.console_in.ease(motion::STAGGER, motion::SECTION_IN);
+    cartoes(w, h, ui.janelas.len() + 1, pos)
+        .into_iter()
+        .filter(|c| c.i > 0)
+        .filter_map(|c| {
+            let janela = ui.janelas.get(c.i - 1)?;
+            Some((janela.hwnd, c.previa(scale), entra * (0.55 + 0.45 * c.perto)))
+        })
+        .collect()
+}
+
+/// Onde o carrossel está (animado): o cartão em foco, ou, na barra de baixo, o cartão
+/// de onde a pessoa desceu. O desenho e as imagens ao vivo usam a mesma conta.
+fn foco_da_troca(ui: &UiState) -> f32 {
+    let c = &ui.console;
+    let foco = if c.row == 1 { c.pick } else { c.selected }.min(ui.janelas.len());
+    ui.motion.list.get(foco as f32)
+}
+
+/// O logo da Tungsten (a arte do console), ou uma chapa quando não há arte.
+fn logo(list: &mut QuadList, ui: &UiState, x: f32, y: f32, d: f32) {
+    if ui.console_art {
+        list.push(Quad { rect: [x, y, d, d], fill: [1.; 4], params: [d * 0.2, 0., 8., 0.], uv: [0., 0., 1., 1.], ..Default::default() });
+    } else {
+        glass::orb(list, x, y, d);
+    }
+}
+
+/// O ícone do cartão `i` (0 é a Tungsten): o do programa, ou a inicial do título.
+fn icone_do(list: &mut QuadList, ui: &UiState, f: &Font, i: usize, x: f32, y: f32, d: f32) {
+    if i == 0 {
+        return logo(list, ui, x, y, d);
+    }
+    let Some(j) = ui.janelas.get(i - 1) else { return };
+    if j.slot >= 0 {
+        list.icon(x, y, d, d, j.slot as u32, d * 0.18);
+        return;
+    }
+    glass::orb(list, x, y, d);
+    let letra: String = j.titulo.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    let lw = f.measure(&letra);
+    list.text(f, x + (d - lw) * 0.5, y + (d - f.line_height) * 0.5, &letra, glass::TEXT);
+}
+
+fn alternar(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32) {
+    let scale = (w / 1920.).min(h / 1080.);
+    let s = |x: f32| x * scale;
+    let body = atlas.font(fonts.sub);
+    let forte = atlas.font(fonts.chip_bold);
+    let small = atlas.font(fonts.micro);
+    let title = atlas.font(fonts.detail_title);
+    let m = &ui.motion;
+    let n = ui.janelas.len() + 1;
+    let barra = ui.console.row == 1;
+    let pos = foco_da_troca(ui);
+    let entra = |k: usize| m.console_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
+
+    glass::backdrop(list, w, h);
+
+    /* ---- o alto: os ícones de todos, entre o LB e o RB, e o relógio ---- */
+    let at = list.mark();
+    let (d, pitch) = (s(50.), s(70.));
+    let largura = pitch * n as f32 - (pitch - d);
+    let mut ix = (w - largura) * 0.5;
+    let iy = s(34.);
+    // O filamento anda por baixo do ícone do cartão do meio.
+    list.rect(ix + pos * pitch, iy + d + s(10.), d, s(4.), if barra { glass::FAINT } else { glass::BRASA }, s(2.));
+    // A largura do glifo do LB (o do RB é igual): a legenda fica colada nos ícones.
+    let lb = small.line_height * 1.6;
+    list.prompt(small, ui, ix - s(26.) - lb, iy + (d - small.line_height) * 0.5, "[LB]", glass::SOFT);
+    for i in 0..n {
+        let fundo = s(10.);
+        list.alvo_foco(ix - fundo, iy - fundo, d + fundo * 2., d + fundo * 2., !barra && ui.console.selected == i, |ui, i| { ui.console.row = 0; ui.console.selected = i; }, i);
+        icone_do(list, ui, body, i, ix, iy, d);
+        ix += pitch;
+    }
+    list.prompt(small, ui, ix - (pitch - d) + s(26.), iy + (d - small.line_height) * 0.5, "[RB]", glass::SOFT);
+    let relogio_w = body.measure(&ui.console_clock);
+    list.text_centered_y(body, w - s(80.) - relogio_w, iy, d, &ui.console_clock, glass::TEXT);
+    let bat = bateria_w(body, ui, scale, 1.);
+    if bat > 0. {
+        bateria(list, t, body, ui, w - s(80.) - relogio_w - s(28.) - bat, iy, d, scale, 1., glass::TEXT, 0.);
+    }
+    let p = entra(0);
+    list.shift_fade(at, 0., -(1. - p) * s(20.), p);
+
+    /* ---- os cartões ---- */
+    let at = list.mark();
+    let cartoes = cartoes(w, h, n, pos);
+    // Os de longe primeiro: o do meio fica por cima de tudo.
+    let mut ordem: Vec<&Cartao> = cartoes.iter().collect();
+    ordem.sort_by(|a, b| a.perto.total_cmp(&b.perto));
+    for c in ordem {
+        let r = s(10.);
+        let borda = s(5.);
+        if !barra && c.perto > 0.01 {
+            list.rect(c.x - borda, c.y - borda, c.w + borda * 2., c.h + borda * 2., alpha(glass::BRASA, c.perto), r);
+        }
+        list.rect(c.x, c.y, c.w, c.h, glass::CHAPA_ALTA, r);
+        list.alvo_foco(c.x, c.y, c.w, c.h, !barra && ui.console.selected == c.i, |ui, i| { ui.console.row = 0; ui.console.selected = i; }, c.i);
+        // A faixa de cima: ícone e nome, como o "XBOX" do cartão do Windows.
+        let id = c.topo * 0.62;
+        icone_do(list, ui, small, c.i, c.x + s(18.) * c.k, c.y + (c.topo - id) * 0.5 + s(3.) * c.k, id);
+        let nome = if c.i == 0 { "Tungsten" } else { ui.janelas.get(c.i - 1).map_or("", |j| j.titulo.as_str()) };
+        let fonte = if c.k > 0.8 { forte } else { small };
+        text(list, fonte, c.x + s(18.) * c.k + id + s(14.) * c.k, c.y + (c.topo - fonte.line_height) * 0.5 + s(3.) * c.k, nome, c.w - id - s(60.) * c.k, glass::TEXT);
+        // Por baixo da imagem ao vivo: o ícone grande, que aparece se o Windows não der imagem.
+        let [px, py, pw, ph] = c.previa(scale);
+        list.rect(px, py, pw, ph, glass::INK, r * 0.6);
+        if c.i == 0 {
+            let big = s(150.) * c.k;
+            logo(list, ui, px + (pw - big) * 0.5, py + ph * 0.42 - big * 0.5, big);
+            let rotulo = if ui.running_name.is_empty() { "Voltar para a Tungsten" } else { ui.running_name.as_str() };
+            let rw = fonte.measure(rotulo).min(pw - s(40.));
+            text(list, fonte, px + (pw - rw) * 0.5, py + ph * 0.42 + big * 0.5 + s(24.) * c.k, rotulo, pw - s(40.), glass::SOFT);
+        } else {
+            let big = s(130.) * c.k;
+            icone_do(list, ui, title, c.i, px + (pw - big) * 0.5, py + (ph - big) * 0.5, big);
+        }
+        if c.perto < 1. {
+            list.rect(c.x, c.y, c.w, c.h, alpha(glass::INK, 0.45 * (1. - c.perto)), r);
+        }
+    }
+    // Embaixo do cartão do meio: o que os botões fazem nele.
+    let fy = h * 0.5 + s(10.) + s(300.) + s(26.);
+    let mut px = (w - s(1000.)) * 0.5 + s(6.);
+    px += list.prompt(body, ui, px, fy, "[A] Selecionar", glass::TEXT) + s(36.);
+    if !barra && ui.console.selected > 0 {
+        list.prompt(body, ui, px, fy, "[X] Fechar", glass::TEXT);
+    }
+    if n == 1 {
+        let aviso = "Nenhum outro aplicativo aberto";
+        list.text(small, (w - small.measure(aviso)) * 0.5, fy + s(56.), aviso, glass::FAINT);
+    }
+    let p = entra(1);
+    list.shift_fade(at, 0., (1. - p) * s(30.), p);
+
+    /* ---- a barra de baixo: Tungsten e a área de trabalho ---- */
+    let at = list.mark();
+    let (bh, by) = (s(60.), h - s(34.) - s(60.));
+    let rotulos = ["Tungsten", "Área de trabalho"];
+    let larguras: Vec<f32> = rotulos.iter().map(|r| s(48.) + s(14.) + body.measure(r) + s(36.)).collect();
+    let mut bx = (w - larguras.iter().sum::<f32>() - s(12.)) * 0.5;
+    for (i, rotulo) in rotulos.iter().enumerate() {
+        let bw = larguras[i];
+        let focado = barra && ui.console.selected == i;
+        let calor = if focado { 1. } else { 0. };
+        list.rect(bx, by, bw, bh, glass::CHAPA, bh);
+        glass::lens(list, bx, by, bw, bh, bh, calor);
+        list.alvo_foco(bx, by, bw, bh, focado, |ui, i| { ui.console.row = 1; ui.console.selected = i; }, i);
+        let ic = s(30.);
+        if i == 0 {
+            logo(list, ui, bx + s(18.), by + (bh - ic) * 0.5, ic);
+        } else {
+            let icons = atlas.font(fonts.system_icons);
+            symbol(list, icons, icon::MONITOR, bx + s(18.), by + (bh - ic) * 0.5, ic, glass::letra(glass::TEXT, calor));
+        }
+        list.text_centered_y(body, bx + s(18.) + ic + s(14.), by, bh, rotulo, glass::letra(glass::TEXT, calor));
+        bx += bw + s(12.);
+    }
+    let p = entra(2);
+    list.shift_fade(at, 0., (1. - p) * s(20.), p);
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     list: &mut QuadList,
     t: &Theme,
@@ -520,130 +656,107 @@ pub fn draw(
     if ui.console.page == Page::Home {
         return home(list, t, atlas, fonts, lib, ui, w, h);
     }
+    if ui.console.page == Page::Switcher {
+        return alternar(list, t, atlas, fonts, ui, w, h);
+    }
     let scale = (w / 1920.).min(h / 1080.);
     let s = |x: f32| x * scale;
     let x = (w - s(1760.)) * 0.5;
     let body = atlas.font(fonts.sub);
+    let forte = atlas.font(fonts.chip_bold);
     let small = atlas.font(fonts.micro);
     let title = atlas.font(fonts.detail_title);
     let icons = atlas.font(fonts.system_icons);
     let m = &ui.motion;
-    let color = page_tint(ui.console.page);
-    let bright = mix_color(color, glass::WHITE, 0.45);
     // Bloco k da página: entra subindo, um depois do outro.
     let enter = |k: usize| m.console_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
     let lift = |p: f32| (1.0 - p) * s(28.);
+    let press = motion::bump(m.press.linear(0., motion::PRESS));
+    let inset = s(4.) * press;
+    let fio = s(1.).max(1.);
 
-    glass::backdrop(list, w, h, color, m.nav.get(0.) / 5.);
-    if ui.console_art {
-        list.console_image(0., 0., w, h, None, 0.22);
+    glass::backdrop(list, w, h);
+    // O menu rápido é uma folha que ocupa a direita da tela, de cima a baixo.
+    let bx = x + s(860.);
+    if ui.console.page == Page::Quick {
+        let at = list.mark();
+        list.rect(bx - s(40.), 0., w - bx + s(40.), h, glass::CHAPA, 0.);
+        let p = enter(0);
+        list.shift_fade(at, (1. - p) * s(60.), 0., 1.);
     }
-    if ui.console_art {
-        list.push(Quad {
-            rect: [x, s(46.), s(54.), s(54.)],
-            fill: [1.; 4],
-            params: [s(12.), 0., 8., 0.],
-            uv: [0., 0., 1., 1.],
-            ..Default::default()
-        });
+    logo(list, ui, x, s(40.), s(50.));
+    let brand = atlas.font(fonts.brand);
+    list.text_centered_y(brand, x + s(64.), s(40.), s(50.), "Tungsten", glass::TEXT);
+    // A hora, a carga do controle e quem está jogando, encostados na margem.
+    let mut fim = x + s(1760.) - body.measure(&ui.console_clock);
+    list.text_centered_y(body, fim, s(40.), s(50.), &ui.console_clock, glass::TEXT);
+    let bat = bateria_w(body, ui, scale, 1.);
+    if bat > 0. {
+        fim -= bat + s(30.);
+        bateria(list, t, body, ui, fim, s(40.), s(50.), scale, 1., glass::TEXT, 0.);
     }
-    list.tracked_text(
-        atlas.font(fonts.brand),
-        x + s(74.),
-        s(52.),
-        "VITRINE",
-        glass::TEXT,
-        s(3.),
-    );
-    // Perfil e relógio numa cápsula de vidro, como nas configurações.
-    let bat_w = if ui.controle_bateria.is_some() { bateria_w(body, ui, scale, 1.) + s(18.) } else { 0. };
-    let pill_w = s(430.) + bat_w;
-    let pill_x = w - x - pill_w;
-    glass::panel(list, pill_x, s(38.), pill_w, s(70.), s(35.), scale);
-    if ui.avatar >= 0 {
-        list.icon(pill_x + s(10.), s(46.), s(54.), s(54.), ui.avatar as u32, s(27.));
-    } else {
-        glass::orb(list, pill_x + s(10.), s(46.), s(54.), color, scale);
+    if ui.console.page != Page::Quick || ui.xbox_status.is_none() {
+        if let Some(tag) = ui.gamertag.as_deref() {
+            let tw = body.measure(tag).min(s(260.));
+            fim -= tw + s(30.);
+            text(list, body, fim, s(40.) + (s(50.) - body.line_height) * 0.5, tag, tw + 1., glass::SOFT);
+            if ui.avatar >= 0 {
+                list.icon(fim - s(62.), s(40.), s(50.), s(50.), ui.avatar as u32, s(25.));
+            }
+        }
     }
-    text(
-        list,
-        small,
-        pill_x + s(78.),
-        s(73.) - small.line_height * 0.5,
-        ui.gamertag.as_deref().unwrap_or("Seu console. Seus jogos."),
-        s(220.),
-        glass::SOFT,
-    );
-    list.rect(pill_x + s(318.), s(56.), s(1.), s(34.), alpha(glass::WHITE, 0.16), 0.);
-    bateria(list, t, body, ui, pill_x + s(336.), s(38.), s(70.), scale, 1., glass::TEXT);
-    list.text_centered_y(body, pill_x + s(336.) + bat_w, s(38.), s(70.), &ui.console_clock, glass::TEXT);
 
     match ui.console.page {
-        // A Home tem tela própria: ver home.
-        Page::Home => {}
+        // A Home e a troca de aplicativo têm tela própria: ver home e alternar.
+        Page::Home | Page::Switcher => {}
         Page::Quick => {
             let at = list.mark();
-            list.tracked_text(small, x, s(190.), "MENU RÁPIDO", bright, s(2.));
-            text(
-                list,
-                title,
-                x,
-                s(252.),
-                if ui.running_name.is_empty() {
-                    "Tudo no seu controle"
-                } else {
-                    &ui.running_name
-                },
-                s(770.),
-                glass::TEXT,
-            );
-            text(
-                list,
-                body,
-                x,
-                s(385.),
-                if ui.running_name.is_empty() {
-                    "Ajuste o som e acesse seu console."
-                } else {
-                    "Seu jogo continua aberto."
-                },
-                s(755.),
-                glass::SOFT,
-            );
-            text(list, small, x, s(453.), &ui.audio.device, s(720.), glass::SOFT);
-            text(list, small, x, s(500.), &ui.audio.message, s(760.), t.yellow);
-            text(list, small, x, s(550.), &ui.console.message, s(760.), t.yellow);
-            text(list,small,x,s(610.),&ui.capture.message,s(760.),if ui.capture.recording{t.red}else{glass::SOFT});
+            let sem_jogo = ui.running_name.is_empty();
+            let largura = s(760.);
+            let nome = if sem_jogo { "Menu rápido" } else { ui.running_name.as_str() };
+            let mut y = s(190.);
+            for linha in title.wrap(nome, largura, 2).iter() {
+                list.text(title, x, y, linha, glass::TEXT);
+                y += title.line_height;
+            }
+            y += s(6.);
+            let frase = if sem_jogo { "Nenhum jogo aberto." } else { "Aberto agora. B volta para ele." };
+            text(list, body, x, y, frase, largura, glass::SOFT);
+            y += body.line_height + s(44.);
+            // O que está valendo agora: só aparece o que tem o que dizer.
+            let gravando = if ui.capture.recording { t.red } else { glass::SOFT };
+            for (linha, cor) in [(ui.audio.device.as_str(), glass::SOFT), (ui.audio.message.as_str(), t.yellow), (ui.console.message.as_str(), t.yellow), (ui.capture.message.as_str(), gravando)] {
+                if linha.is_empty() { continue; }
+                text(list, small, x, y, linha, largura, cor);
+                y += small.line_height + s(14.);
+            }
             /* O SEU PERFIL NO XBOX, como os amigos veem: online ou não, e o jogo em que a
              * conta aparece. Vem da API de presença do Xbox (ver `presenca_xbox.rs`). */
             if let Some((online, frase)) = ui.xbox_status.as_ref() {
-                let (cy, ch, cw) = (s(680.), s(112.), s(760.));
-                glass::panel(list, x, cy, cw, ch, s(26.), scale);
-                let d = s(64.);
-                let ay = cy + (ch - d) * 0.5;
+                let d = s(72.);
+                let cy = s(884.);
                 if ui.avatar >= 0 {
-                    list.icon(x + s(22.), ay, d, d, ui.avatar as u32, d * 0.5);
+                    list.icon(x, cy, d, d, ui.avatar as u32, d * 0.5);
                 } else {
-                    glass::orb(list, x + s(22.), ay, d, color, scale);
+                    list.rect(x, cy, d, d, glass::CHAPA_ALTA, d * 0.5);
+                    symbol(list, icons, icon::ACCOUNT, x + (d - s(34.)) * 0.5, cy + (d - s(34.)) * 0.5, s(34.), glass::SOFT);
                 }
-                let verde = crate::theme::rgb(0x2fbf71);
                 let ponto = s(18.);
-                let (px, py) = (x + s(22.) + d - ponto * 0.8, ay + d - ponto * 0.8);
-                list.rect(px - s(3.), py - s(3.), ponto + s(6.), ponto + s(6.), glass::INK, (ponto + s(6.)) * 0.5);
-                list.rect(px, py, ponto, ponto, if *online { verde } else { alpha(glass::WHITE, 0.35) }, ponto * 0.5);
-                let tx = x + s(22.) + d + s(22.);
-                let tw = x + cw - s(24.) - tx;
-                let rotulo = match ui.gamertag.as_deref() { Some(g) => format!("XBOX · {g}"), None => "SEU PERFIL NO XBOX".to_string() };
-                list.tracked_text(small, tx, cy + s(26.), &rotulo, if *online { verde } else { glass::SOFT }, s(2.));
-                text(list, body, tx, cy + s(26.) + small.line_height + s(8.), frase, tw, glass::TEXT);
+                let (px, py) = (x + d - ponto * 0.9, cy + d - ponto * 0.9);
+                list.rect(px - s(4.), py - s(4.), ponto + s(8.), ponto + s(8.), glass::INK, (ponto + s(8.)) * 0.5);
+                list.rect(px, py, ponto, ponto, if *online { t.green } else { glass::FAINT }, ponto * 0.5);
+                let tx = x + d + s(24.);
+                let alto = (d - forte.line_height - small.line_height - s(2.)) * 0.5;
+                text(list, forte, tx, cy + alto, ui.gamertag.as_deref().unwrap_or("Seu perfil no Xbox"), largura - d - s(24.), glass::TEXT);
+                text(list, small, tx, cy + alto + forte.line_height + s(2.), frase, largura - d - s(24.), if *online { glass::TEXT } else { glass::SOFT });
             }
             let p = enter(0);
             list.shift_fade(at, 0., lift(p), p);
-            let bx = x + s(900.);
-            let by = s(185.);
-            let bw = s(860.);
-            let bh = s(92.);
-            let pitch = s(110.);
+            let by = s(150.);
+            let bw = s(900.);
+            let bh = s(84.);
+            let pitch = s(92.);
+            const A_VISTA: usize = 9;
             use crate::console_model::{QuickItem, QUICK_ITEMS};
             // Sem conquistas funcionando, o item diz o motivo (e fica apagado).
             let rotulo_conquistas = match &ui.conquistas_estado {
@@ -668,31 +781,30 @@ pub fn draw(
                 QuickItem::Screenshot => "Capturar imagem",
                 QuickItem::Record => if ui.capture.recording { "Parar gravação" } else { "Gravar vídeo" },
             };
-            // A janela de sete opções rola de verdade, recortada na própria faixa.
-            let start_at = m.list_scroll.get(ui.console.selected.saturating_sub(6) as f32);
+            // A lista rola de verdade, recortada na própria faixa.
+            let sobra = QUICK_ITEMS.len().saturating_sub(A_VISTA) as f32;
+            let start_at = m.list_scroll.get(ui.console.selected.saturating_sub(6) as f32).min(sobra);
             let sel_at = m.list.get(ui.console.selected as f32);
-            list.set_clip_band(by - s(8.), by + pitch * 7. - s(10.));
+            list.set_clip_band(by - s(6.), by + pitch * A_VISTA as f32 + s(6.));
             let first = (start_at.floor() as usize).saturating_sub(1);
             let row_y = |i: f32| by + (i - start_at) * pitch;
-            let press = motion::bump(m.press.linear(0., motion::PRESS));
+            let pode = |item: QuickItem| match item {
+                QuickItem::Resume | QuickItem::CloseGame | QuickItem::Screenshot | QuickItem::Record => !ui.running_name.is_empty() && !ui.capture.busy,
+                QuickItem::Volume | QuickItem::Mute => ui.audio.available,
+                // Só com o jogo aberto e o ReShade na pasta dele.
+                QuickItem::Overlay => !ui.running_name.is_empty() && ui.overlay_jogo,
+                QuickItem::Achievements => !ui.running_name.is_empty() && matches!(ui.conquistas_estado, Some(Ok(()))),
+                _ => true,
+            };
+            // Num item que agora não faz nada, o foco fica só morno: o A não responde ali.
+            let calor = QUICK_ITEMS.get(ui.console.selected).map_or(1., |&i| if pode(i) { 1. } else { 0.5 });
             list.clipped(|list| {
-                for i in first..QUICK_ITEMS.len().min(first + 9) {
-                    glass::panel(list, bx, row_y(i as f32), bw, bh, bh * 0.5, scale);
-                }
-                let inset = s(5.) * press;
-                glass::lens(list, bx + inset, row_y(sel_at) + inset, bw - inset * 2., bh - inset * 2., bh * 0.5, 1., color, scale);
-                for (i, &item) in QUICK_ITEMS.iter().enumerate().skip(first).take(9) {
+                glass::lens(list, bx + inset, row_y(sel_at) + inset, bw - inset * 2., bh - inset * 2., bh, calor);
+                for (i, &item) in QUICK_ITEMS.iter().enumerate().skip(first).take(A_VISTA + 2) {
                     let y = row_y(i as f32);
                     list.alvo_clique(bx, y, bw, bh, ui.console.selected == i, |ui, i| ui.console.selected = i, i);
-                    let enabled = match item {
-                        QuickItem::Resume | QuickItem::CloseGame | QuickItem::Screenshot | QuickItem::Record => !ui.running_name.is_empty() && !ui.capture.busy,
-                        QuickItem::Volume | QuickItem::Mute => ui.audio.available,
-                        // Só com o jogo aberto e o ReShade na pasta dele.
-                        QuickItem::Overlay => !ui.running_name.is_empty() && ui.overlay_jogo,
-                        QuickItem::Achievements => !ui.running_name.is_empty() && matches!(ui.conquistas_estado, Some(Ok(()))),
-                        _ => true,
-                    };
-                    let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
+                    let enabled = pode(item);
+                    let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.) * calor;
                     let glyph = match item {
                         QuickItem::Resume => icon::PLAY,
                         QuickItem::Overlay => icon::MONITOR,
@@ -709,203 +821,158 @@ pub fn draw(
                         QuickItem::Social => icon::ACCOUNT,
                         QuickItem::Achievements => icon::STAR,
                     };
-                    let ink = if enabled { mix_color(glass::SOFT, glass::TEXT, e) } else { glass::FAINT };
-                    symbol(list, icons, glyph, bx + bh * 0.40 + s(4.) * e, y + (bh - s(30.)) * 0.5, s(30.), ink);
-                    text(
-                        list,
-                        body,
-                        bx + bh * 0.40 + s(52.) + s(4.) * e,
-                        y + (bh - body.line_height) * 0.5,
-                        label_of(item),
-                        if item == QuickItem::Volume { s(190.) } else { s(640.) },
-                        ink,
-                    );
+                    // Apagado também por cima da brasa: a tinta fica a meio caminho.
+                    let ink = if enabled { glass::letra(glass::TEXT, e) } else { mix_color(alpha(glass::FAINT, 0.7), glass::SOFT, e) };
+                    symbol(list, icons, glyph, bx + s(26.), y + (bh - s(32.)) * 0.5, s(32.), ink);
+                    let room = if item == QuickItem::Volume { s(190.) } else { s(790.) };
+                    text(list, body, bx + s(82.), y + (bh - body.line_height) * 0.5, label_of(item), room, ink);
                     if item == QuickItem::Volume {
-                        let track_x = bx + s(290.);
-                        let track_w = s(360.);
-                        list.glass(track_x, y + s(38.), track_w, s(16.), alpha(glass::WHITE, 0.08), alpha(glass::WHITE, 0.25), s(1.), s(8.));
-                        let fill = track_w * ui.audio.percent.min(100) as f32 / 100.;
-                        if fill > 0. {
-                            list.glass(
-                                track_x,
-                                y + s(38.),
-                                fill.max(s(16.)),
-                                s(16.),
-                                alpha(if ui.audio.muted { glass::FAINT } else { color }, 0.9),
-                                alpha(glass::WHITE, 0.55),
-                                s(1.),
-                                s(8.),
-                            );
-                        }
                         let p = ui.audio.percent.min(100);
+                        let cor = if ui.audio.muted { glass::FAINT } else { glass::TEXT };
+                        glass::trilho(list, bx + s(290.), y + (bh - s(10.)) * 0.5, s(420.), s(10.), p as f32 / 100., cor, e);
                         let digits = [b'0' + p / 100, b'0' + p / 10 % 10, b'0' + p % 10, b'%'];
-                        let start = if p >= 100 {
-                            0
-                        } else if p >= 10 {
-                            1
-                        } else {
-                            2
-                        };
-                        list.text(
-                            small,
-                            bx + s(675.),
-                            y + s(32.),
-                            std::str::from_utf8(&digits[start..]).unwrap_or(""),
-                            glass::TEXT,
-                        );
-                        list.controller_icon(
-                            ui,
-                            crate::controller_glyphs::Button::Dpad,
-                            bx + bw - s(72.),
-                            y + s(28.),
-                            s(35.),
-                            glass::TEXT,
-                        );
+                        let start = if p >= 100 { 0 } else if p >= 10 { 1 } else { 2 };
+                        let valor = std::str::from_utf8(&digits[start..]).unwrap_or("");
+                        list.text(body, bx + s(806.) - body.measure(valor), y + (bh - body.line_height) * 0.5, valor, ink);
+                        list.controller_icon(ui, crate::controller_glyphs::Button::Dpad, bx + bw - s(62.), y + (bh - s(36.)) * 0.5, s(36.), glass::TEXT);
                     }
                 }
             });
+            // Há mais opções do que cabem: um trilho fino diz onde a lista está.
+            if sobra > 0. {
+                let total = pitch * A_VISTA as f32 - (pitch - bh);
+                let parte = total * A_VISTA as f32 / QUICK_ITEMS.len() as f32;
+                list.rect(bx + bw + s(20.), by + (total - parte) * start_at / sobra, s(4.), parte, alpha(glass::WHITE, 0.28), s(2.));
+            }
         }
-        /* AS CONQUISTAS DO JOGO ABERTO, por cima dele: o mesmo painel da ficha (o anel do
-         * progresso e os cartões), sem sair do jogo. B volta ao menu rápido. */
+        /* AS CONQUISTAS DO JOGO ABERTO, por cima dele: o mesmo painel da ficha, sem sair do
+         * jogo. B volta ao menu rápido. */
         Page::Achievements => {
             let at = list.mark();
-            list.tracked_text(small, x, s(150.), "CONQUISTAS", bright, s(2.));
-            text(list, title, x, s(190.), &ui.running_name, s(1720.), glass::TEXT);
+            text(list, title, x, s(140.), "Conquistas", s(1720.), glass::TEXT);
+            text(list, body, x, s(140.) + title.line_height + s(4.), &ui.running_name, s(1720.), glass::SOFT);
             let p = enter(0);
             list.shift_fade(at, 0., lift(p), p);
-            let (py, ph) = (s(330.), s(640.));
+            let (py, ph) = (s(290.), s(680.));
             if ui.achievements.is_empty() {
                 let at = list.mark();
-                glass::panel(list, x, py, s(1760.), s(150.), s(36.), scale);
                 let (msg, hint) = if ui.conquistas_lendo {
                     ("Lendo as conquistas…", "A lista aparece aqui em instantes.")
                 } else {
                     ("Nenhuma conquista para mostrar", if ui.conquistas_aviso.is_empty() { "Este jogo não tem conquistas conhecidas." } else { ui.conquistas_aviso.as_str() })
                 };
-                text(list, body, x + s(40.), py + s(40.), msg, s(1680.), glass::TEXT);
-                text(list, small, x + s(40.), py + s(92.), hint, s(1680.), glass::SOFT);
+                text(list, forte, x, py + s(20.), msg, s(1680.), glass::TEXT);
+                text(list, body, x, py + s(20.) + forte.line_height + s(6.), hint, s(1680.), glass::SOFT);
                 let p = enter(1);
                 list.shift_fade(at, 0., lift(p), p);
             } else {
-                crate::layout::detail_achievements(list, t, atlas, fonts, ui, true, x, py, s(1760.), ph, bright, scale);
+                crate::layout::detail_achievements(list, t, atlas, fonts, ui, true, x, py, s(1760.), ph, glass::BRASA, scale);
             }
-            text(list, small, x, s(1000.), "Direcional rola a lista · B volta ao menu rápido", s(1700.), glass::FAINT);
         }
-        Page::Performance=>{
+        Page::Performance => {
             let at = list.mark();
-            list.tracked_text(small,x,s(195.),"DESEMPENHO DO JOGO",bright,s(2.));
-            text(list,title,x,s(270.),&ui.running_name,s(1720.),glass::TEXT);
+            text(list, title, x, s(190.), "Desempenho", s(1720.), glass::TEXT);
+            text(list, body, x, s(190.) + title.line_height + s(4.), &ui.running_name, s(1720.), glass::SOFT);
             let p = enter(0);
             list.shift_fade(at, 0., lift(p), p);
             /* O EASYFPS é a única coisa selecionável aqui: A liga e desliga. As
              * leituras abaixo vêm dele (FPS e temperaturas) e da sessão (CPU e
              * RAM do jogo). O mostrador sobre o jogo aparece quando se volta a ele. */
             let at = list.mark();
-            let (ty, th) = (s(400.), s(110.));
-            glass::panel(list,x,ty,s(1760.),th,th*0.5,scale);
-            let press = motion::bump(m.press.linear(0., motion::PRESS));
-            let inset = s(5.) * press;
-            glass::lens(list,x+inset,ty+inset,s(1760.)-inset*2.,th-inset*2.,th*0.5,1.,color,scale);
-            list.alvo_foco(x,ty,s(1760.),th,true,|_,_|{},0);
-            text(list,body,x+s(44.),ty+s(34.),"EasyFPS · FPS e temperaturas sobre o jogo",s(1050.),glass::TEXT);
-            let status_ink = if ui.easyfps_on { color } else { glass::SOFT };
-            text(list,body,x+s(1160.),ty+s(34.),&ui.easyfps_status,s(560.),status_ink);
+            let (ty, th) = (s(350.), s(96.));
+            glass::lens(list, x + inset, ty + inset, s(1760.) - inset * 2., th - inset * 2., th, 1.);
+            list.alvo_foco(x, ty, s(1760.), th, true, |_, _| {}, 0);
+            let linha = ty + (th - body.line_height) * 0.5;
+            text(list, forte, x + s(32.), linha, "EasyFPS: FPS e temperaturas sobre o jogo", s(1050.), glass::TINTA);
+            let sw = body.measure(&ui.easyfps_status).min(s(560.));
+            text(list, body, x + s(1760.) - s(124.) - sw, linha, &ui.easyfps_status, sw + 1., glass::TINTA);
+            glass::switch(list, x + s(1760.) - s(92.), ty + (th - s(32.)) * 0.5, if ui.easyfps_on { 1. } else { 0. }, 1., scale);
             let p = enter(1);
             list.shift_fade(at, 0., lift(p), p);
             let game = format!("{} · {}", ui.metrics.cpu, ui.metrics.memory);
             let (fps, temps) = if ui.easyfps_on && !ui.easyfps.fps.is_empty() {
                 (format!("{} FPS · {}", ui.easyfps.fps, ui.easyfps.detail), format!("{} · {}", ui.easyfps.gpu, ui.easyfps.cpu))
             } else {
-                ("Ligue o EasyFPS".to_string(), "Ligue o EasyFPS".to_string())
+                ("Ligue o EasyFPS para medir".to_string(), "Ligue o EasyFPS para medir".to_string())
             };
-            for (i,(label,value)) in [("FPS do jogo",fps.as_str()),("Temperatura e uso",temps.as_str()),("Jogo · CPU do PC e RAM",game.as_str())].iter().enumerate(){
+            for (i, (label, value)) in [("FPS do jogo", fps.as_str()), ("Temperatura e uso", temps.as_str()), ("Jogo, CPU e memória", game.as_str())].iter().enumerate() {
                 let at = list.mark();
-                let cy=s(530.+i as f32*125.);
-                glass::panel(list,x,cy,s(1760.),s(105.),s(36.),scale);
-                text(list,body,x+s(36.),cy+s(31.),label,s(1050.),glass::SOFT);
-                text(list,body,x+s(760.),cy+s(31.),value,s(960.),glass::TEXT);
+                let cy = s(480. + i as f32 * 84.);
+                let ly = cy + (s(84.) - body.line_height) * 0.5;
+                text(list, body, x + s(32.), ly, label, s(560.), glass::SOFT);
+                text(list, body, x + s(620.), ly, value, s(1100.), glass::TEXT);
+                list.rect(x + s(32.), cy + s(83.), s(1696.), fio, alpha(glass::WHITE, 0.10), 0.);
                 let p = enter(2 + i);
                 list.shift_fade(at, 0., lift(p), p);
             }
-            text(list,small,x,s(935.),"A liga e desliga. Ligado, o FPS e as temperaturas ficam no canto do jogo quando você volta para ele.",s(1700.),glass::FAINT);
+            text(list, small, x + s(32.), s(766.), "Ligado, o FPS e as temperaturas ficam no canto do jogo quando você volta para ele.", s(1700.), glass::SOFT);
         }
-        Page::Fans=>{
+        Page::Fans => {
             /* AS VENTOINHAS: duas linhas, a bomba e os fans. Os lados mudam de 5 em 5 e o
              * A alterna entre o automático da BIOS e um % fixo. Embaixo, cada canal do
              * chip com a RPM e o % de agora (o que o ajudante leu). */
             let fv = &ui.fans_view;
             let at = list.mark();
-            list.tracked_text(small,x,s(195.),"VENTOINHAS",bright,s(2.));
-            let heading = if fv.chip.is_empty() { "Bomba e fans" } else { fv.chip.as_str() };
-            text(list,title,x,s(270.),heading,s(1720.),glass::TEXT);
+            text(list, title, x, s(170.), "Ventoinhas", s(1720.), glass::TEXT);
+            text(list, body, x, s(170.) + title.line_height + s(4.), if fv.chip.is_empty() { "Bomba e fans" } else { fv.chip.as_str() }, s(1720.), glass::SOFT);
             let p = enter(0);
             list.shift_fade(at, 0., lift(p), p);
             let sel_at = m.list.get(ui.console.selected as f32);
-            let press = motion::bump(m.press.linear(0., motion::PRESS));
-            let (ty, th, pitch) = (s(390.), s(104.), s(120.));
+            let (ty, th, pitch) = (s(320.), s(96.), s(104.));
             let rows: [(char, &str, u32); 2] = [
-                (icon::DROP, "Bomba · Water Pump e AIO Pump", ui.fans_choice.pump),
+                (icon::DROP, "Bomba (Water Pump e AIO Pump)", ui.fans_choice.pump),
                 (icon::COOL, "Todas as fans", ui.fans_choice.fans),
             ];
             let at = list.mark();
-            for i in 0..2 { glass::panel(list,x,ty+i as f32*pitch,s(1760.),th,th*0.5,scale); }
-            let inset = s(5.) * press;
-            glass::lens(list,x+inset,ty+sel_at*pitch+inset,s(1760.)-inset*2.,th-inset*2.,th*0.5,1.,color,scale);
-            for (i,(glyph,label,value)) in rows.iter().enumerate() {
+            for i in 0..2 { glass::panel(list, x, ty + i as f32 * pitch, s(1760.), th, th, scale); }
+            glass::lens(list, x + inset, ty + sel_at * pitch + inset, s(1760.) - inset * 2., th - inset * 2., th, 1.);
+            for (i, (glyph, label, value)) in rows.iter().enumerate() {
                 let y = ty + i as f32 * pitch;
-                list.alvo_clique(x,y,s(1760.),th,ui.console.selected==i,|ui,i| ui.console.selected=i,i);
+                list.alvo_clique(x, y, s(1760.), th, ui.console.selected == i, |ui, i| ui.console.selected = i, i);
                 let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
-                let ink = mix_color(glass::SOFT, glass::TEXT, e);
-                symbol(list,icons,*glyph,x+th*0.40,y+(th-s(30.))*0.5,s(30.),ink);
-                text(list,body,x+th*0.40+s(52.),y+(th-body.line_height)*0.5,label,s(700.),ink);
-                // A trilha: cheia até o %; no automático, apagada.
-                let (track_x, track_w) = (x+s(860.), s(560.));
-                list.glass(track_x,y+(th-s(16.))*0.5,track_w,s(16.),alpha(glass::WHITE,0.08),alpha(glass::WHITE,0.25),s(1.),s(8.));
-                if *value > 0 {
-                    let fill = track_w * (*value).min(100) as f32 / 100.;
-                    list.glass(track_x,y+(th-s(16.))*0.5,fill.max(s(16.)),s(16.),alpha(color,0.9),alpha(glass::WHITE,0.55),s(1.),s(8.));
-                }
+                let ink = glass::letra(glass::TEXT, e);
+                symbol(list, icons, *glyph, x + s(30.), y + (th - s(32.)) * 0.5, s(32.), ink);
+                text(list, body, x + s(86.), y + (th - body.line_height) * 0.5, label, s(700.), ink);
+                // A trilha: cheia até o %; no automático, vazia.
+                glass::trilho(list, x + s(860.), y + (th - s(10.)) * 0.5, s(560.), s(10.), *value as f32 / 100., glass::TEXT, e);
                 let v = crate::fans::label(*value);
-                text(list,body,x+s(1450.),y+(th-body.line_height)*0.5,&v,s(290.),if *value > 0 { glass::TEXT } else { glass::SOFT });
+                let vw = body.measure(&v).min(s(290.));
+                text(list, body, x + s(1728.) - vw, y + (th - body.line_height) * 0.5, &v, vw + 1., ink);
             }
             let p = enter(1);
             list.shift_fade(at, 0., lift(p), p);
             // Os canais do chip, em duas colunas.
             let at = list.mark();
-            let (cy0, ch, cpitch, cw) = (s(650.), s(58.), s(66.), s(860.));
-            for (k,(name,rpm,pct,pump,ours)) in fv.channels.iter().enumerate() {
+            let (cy0, cpitch, cw) = (s(566.), s(58.), s(850.));
+            for (k, (name, rpm, pct, pump, ours)) in fv.channels.iter().enumerate() {
                 let (col, row) = (k % 2, k / 2);
-                let (cx, cy) = (x + col as f32 * (cw + s(40.)), cy0 + row as f32 * cpitch);
-                glass::panel(list,cx,cy,cw,ch,ch*0.5,scale);
-                symbol(list,icons,if *pump { icon::DROP } else { icon::COOL },cx+s(24.),cy+(ch-s(22.))*0.5,s(22.),if *ours { color } else { glass::FAINT });
-                text(list,small,cx+s(62.),cy+(ch-small.line_height)*0.5,name,s(380.),glass::TEXT);
-                text(list,small,cx+s(470.),cy+(ch-small.line_height)*0.5,rpm,s(200.),glass::SOFT);
-                text(list,small,cx+s(700.),cy+(ch-small.line_height)*0.5,pct,s(140.),if *ours { color } else { glass::SOFT });
+                let (cx, cy) = (x + col as f32 * (cw + s(60.)), cy0 + row as f32 * cpitch);
+                let ly = cy + (cpitch - small.line_height) * 0.5;
+                symbol(list, icons, if *pump { icon::DROP } else { icon::COOL }, cx + s(4.), cy + (cpitch - s(24.)) * 0.5, s(24.), if *ours { glass::TEXT } else { glass::FAINT });
+                text(list, small, cx + s(44.), ly, name, s(400.), glass::TEXT);
+                let rw = small.measure(rpm).min(s(200.));
+                text(list, small, cx + s(680.) - rw, ly, rpm, rw + 1., glass::SOFT);
+                let pw = small.measure(pct).min(s(140.));
+                text(list, small, cx + cw - s(4.) - pw, ly, pct, pw + 1., if *ours { glass::TEXT } else { glass::SOFT });
+                list.rect(cx, cy + cpitch - fio, cw, fio, alpha(glass::WHITE, 0.10), 0.);
             }
             let p = enter(2);
             list.shift_fade(at, 0., lift(p), p);
             let (note, ink) = if fv.note.is_empty() {
-                ("Lados: 5% a mais ou a menos · A: automático da BIOS ou fixo · ao fechar o Tungsten, tudo volta ao automático.", glass::FAINT)
+                ("Lados mudam de 5 em 5%. A alterna entre o automático da BIOS e um valor fixo. Ao fechar o Tungsten, tudo volta ao automático.", glass::SOFT)
             } else { (fv.note.as_str(), t.yellow) };
-            text(list,small,x,s(935.),note,s(1700.),ink);
+            text(list, small, x, s(942.), note, s(1700.), ink);
         }
         Page::Power | Page::Confirm(_) => {
             let at = list.mark();
-            list.tracked_text(small, x, s(210.), "SEU CONSOLE", bright, s(2.));
-            let heading = if let Page::Confirm(action) = ui.console.page {
-                action.label()
-            } else {
-                "Energia e sessão"
-            };
-            text(list, title, x, s(280.), heading, s(1550.), glass::TEXT);
+            let heading = if let Page::Confirm(action) = ui.console.page { action.label() } else { "Energia e sessão" };
+            text(list, title, x, s(240.), heading, s(1550.), glass::TEXT);
             let p = enter(0);
             list.shift_fade(at, 0., lift(p), p);
             let sel_at = m.list.get(match ui.console.page {
                 Page::Confirm(_) => if ui.console.confirm_yes { 1. } else { 0. },
                 _ => ui.console.selected as f32,
             });
-            let press = motion::bump(m.press.linear(0., motion::PRESS));
-            let inset = s(5.) * press;
             let at = list.mark();
             if let Page::Confirm(action) = ui.console.page {
                 let note = match action {
@@ -913,71 +980,44 @@ pub fn draw(
                     PowerAction::CloseGame => "Salve seu progresso antes de fechar o jogo.",
                     _ => "Salve seu progresso. Os aplicativos receberão o pedido de encerramento.",
                 };
-                text(list, body, x, s(422.), note, s(1660.), glass::SOFT);
-                let (bw, bh, pitch) = (s(500.), s(100.), s(525.));
+                text(list, body, x, s(240.) + title.line_height + s(10.), note, s(1660.), glass::SOFT);
+                let (by, bw, bh, pitch) = (s(420.), s(420.), s(88.), s(440.));
                 for i in 0..2 {
-                    glass::panel(list, x + i as f32 * pitch, s(570.), bw, bh, bh * 0.5, scale);
-                    list.alvo_foco(x + i as f32 * pitch, s(570.), bw, bh, ui.console.confirm_yes == (i == 1), |ui, i| ui.console.confirm_yes = i == 1, i);
+                    list.rect(x + i as f32 * pitch, by, bw, bh, glass::CHAPA_ALTA, bh);
+                    list.alvo_foco(x + i as f32 * pitch, by, bw, bh, ui.console.confirm_yes == (i == 1), |ui, i| ui.console.confirm_yes = i == 1, i);
                 }
-                glass::lens(list, x + sel_at * pitch + inset, s(570.) + inset, bw - inset * 2., bh - inset * 2., bh * 0.5, 1., color, scale);
+                glass::lens(list, x + sel_at * pitch + inset, by + inset, bw - inset * 2., bh - inset * 2., bh, 1.);
                 for (i, label) in ["Cancelar", if ui.console.busy { "Aguarde…" } else { "Confirmar" }].iter().enumerate() {
                     let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
                     let enabled = i == 0 || !ui.console.busy;
-                    let ink = if enabled { mix_color(glass::SOFT, glass::TEXT, e) } else { glass::FAINT };
-                    symbol(list, icons, [icon::BACK, icon::CHECK][i], x + i as f32 * pitch + bh * 0.40, s(570.) + (bh - s(30.)) * 0.5, s(30.), ink);
-                    text(
-                        list,
-                        body,
-                        x + i as f32 * pitch + bh * 0.40 + s(52.),
-                        s(570.) + (bh - body.line_height) * 0.5,
-                        label,
-                        bw - bh * 0.84,
-                        if enabled { mix_color(glass::SOFT, glass::TEXT, e) } else { glass::FAINT },
-                    );
+                    let ink = glass::letra(if enabled { glass::TEXT } else { glass::FAINT }, e);
+                    list.text(forte, x + i as f32 * pitch + (bw - forte.measure(label)) * 0.5, by + (bh - forte.line_height) * 0.5, label, ink);
                 }
             } else {
                 let actions = [PowerAction::Shutdown, PowerAction::Restart, PowerAction::Exit, PowerAction::Hide];
-                // Quatro linhas antes da mensagem (em 865): um pouco mais juntas que as três de antes.
-                let (bw, bh, pitch) = (s(1050.), s(92.), s(106.));
+                let (by, bw, bh, pitch) = (s(360.), s(900.), s(92.), s(100.));
                 for i in 0..actions.len() {
-                    glass::panel(list, x, s(435.) + i as f32 * pitch, bw, bh, bh * 0.5, scale);
-                    list.alvo_foco(x, s(435.) + i as f32 * pitch, bw, bh, ui.console.selected == i, |ui, i| ui.console.selected = i, i);
+                    glass::panel(list, x, by + i as f32 * pitch, bw, bh, bh, scale);
+                    list.alvo_foco(x, by + i as f32 * pitch, bw, bh, ui.console.selected == i, |ui, i| ui.console.selected = i, i);
                 }
-                glass::lens(list, x + inset, s(435.) + sel_at * pitch + inset, bw - inset * 2., bh - inset * 2., bh * 0.5, 1., color, scale);
+                glass::lens(list, x + inset, by + sel_at * pitch + inset, bw - inset * 2., bh - inset * 2., bh, 1.);
                 for (i, action) in actions.iter().enumerate() {
                     let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
                     let glyph = [icon::POWER, icon::REFRESH, icon::CLOSE, icon::MONITOR][i];
-                    let row_top = s(435.) + i as f32 * pitch;
+                    let row_top = by + i as f32 * pitch;
+                    let ink = glass::letra(glass::TEXT, e);
                     // Desligar leva a cor de alerta, sem precisar ser lido.
-                    let ink = if i == 0 { mix_color(glass::SOFT, glass::DANGER, e) } else { mix_color(glass::SOFT, glass::TEXT, e) };
-                    symbol(list, icons, glyph, x + bh * 0.40 + s(4.) * e, row_top + (bh - s(32.)) * 0.5, s(32.), ink);
-                    text(
-                        list,
-                        body,
-                        x + bh * 0.40 + s(56.) + s(4.) * e,
-                        s(435.) + i as f32 * pitch + (bh - body.line_height) * 0.5,
-                        action.label(),
-                        bw - bh * 0.84,
-                        mix_color(glass::SOFT, glass::TEXT, e),
-                    );
+                    let ic = if i == 0 { glass::letra(glass::DANGER, e) } else { ink };
+                    symbol(list, icons, glyph, x + s(30.), row_top + (bh - s(34.)) * 0.5, s(34.), ic);
+                    text(list, body, x + s(90.), row_top + (bh - body.line_height) * 0.5, action.label(), bw - s(120.), ink);
                 }
             }
             let p = enter(1);
             list.shift_fade(at, 0., lift(p), p);
-            text(list, small, x, s(865.), &ui.console.message, s(1640.), t.yellow);
+            text(list, small, x, s(800.), &ui.console.message, s(1640.), t.yellow);
         }
     }
-    let bar_h = s(56.);
-    let bar_y = h - s(26.) - bar_h;
-    glass::footer(list, x, bar_y, s(1760.), bar_h, scale);
-    list.prompt(
-        small,
-        ui,
-        x + s(30.),
-        bar_y + (bar_h - small.line_height) * 0.5,
-        "[DPAD] Navegar   [A] Confirmar   [B] Voltar   PS / Xbox: menu rápido",
-        glass::SOFT,
-    );
+    list.prompt(small, ui, x, h - s(44.), "[DPAD] Navegar   [A] Confirmar   [B] Voltar", glass::SOFT);
 }
 
 #[cfg(test)]
@@ -1027,7 +1067,7 @@ fn bateria_w(f: &Font, ui: &UiState, scale: f32, k: f32) -> f32 {
 /// A pilha desenhada (contorno, polo e carga) e o "82%" ao lado. Verde carregando,
 /// vermelha com 20% ou menos.
 #[allow(clippy::too_many_arguments)]
-fn bateria(list: &mut QuadList, t: &Theme, f: &Font, ui: &UiState, x: f32, top: f32, h: f32, scale: f32, k: f32, ink: Color) {
+fn bateria(list: &mut QuadList, t: &Theme, f: &Font, ui: &UiState, x: f32, top: f32, h: f32, scale: f32, k: f32, ink: Color, calor: f32) {
     let Some(b) = ui.controle_bateria else { return };
     let s = |v: f32| v * scale;
     let (bw, bh) = (s(26. * k), s(13. * k));
@@ -1040,12 +1080,14 @@ fn bateria(list: &mut QuadList, t: &Theme, f: &Font, ui: &UiState, x: f32, top: 
     list.rect(x, y, l, bh, rim, 0.);
     list.rect(x + bw - l, y, l, bh, rim, 0.);
     list.rect(x + bw, y + bh * 0.3, s(3. * k), bh * 0.4, rim, s(1.));
-    let fill = if b.carregando { t.green } else if b.porcento <= 20 { t.red } else { ink };
+    // Por cima da brasa do foco, o estado fica na tinta: verde ou vermelho ali não se lê.
+    let estado = |cor: Color| if calor > 0.5 { glass::TINTA } else { cor };
+    let fill = if b.carregando { estado(t.green) } else if b.porcento <= 20 { estado(t.red) } else { ink };
     let inner = bw - l * 2. - s(2.);
     let cheio = (inner * b.porcento.min(100) as f32 / 100.).max(if b.porcento > 0 { s(2.) } else { 0. });
     if cheio > 0. {
         list.rect(x + l + s(1.), y + l + s(1.), cheio, bh - l * 2. - s(2.), fill, s(1.));
     }
-    let cor = if b.carregando { t.green } else if b.porcento <= 20 { t.red } else { ink };
+    let cor = fill;
     list.text_centered_y(f, x + bw + s(3. * k) + s(8.), top, h, &ui.controle_bateria_txt, cor);
 }

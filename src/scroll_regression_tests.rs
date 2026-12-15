@@ -13,7 +13,7 @@ fn header_geometry(list: &layout::QuadList) -> Vec<u32> {
 fn abrir_voltar_e_rolar_recorta_toda_a_grade_sem_alterar_o_cabecalho() {
     for (width,height) in [(1280.0,720.0),(2560.0,1440.0),(3840.0,2160.0)] {
         let (atlas,fonts)=build_atlas(width).unwrap();
-        let theme=Theme::omakade_dark();
+        let theme=Theme::tungsten();
         let mut lib=library::placeholder(60);
         lib.cover.fill(0);
         let visible=lib.sorted_by_title();

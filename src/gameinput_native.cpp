@@ -15,12 +15,16 @@ struct BridgeInput {
     HANDLE wake{};
     GameInputCallbackToken reading{}, system{};
     std::atomic<unsigned> guide{0};
+    // O botão central apertado agora (para o segurado: a troca de aplicativo).
+    std::atomic<unsigned> guide_down{0};
 };
 struct VgiState {
     uint64_t timestamp;
     uint32_t buttons;
     float left_trigger, right_trigger, x, y;
     uint32_t sony;
+    // O analógico direito: o mouse do controle rola a tela com ele.
+    float rx, ry;
 };
 /* CONTROLES POR TELA. Os controles mandados para outra tela (Configurações > Controle e
  * aparelhos) não comandam a Vitrine: a leitura os pula, e o Guia deles não abre o menu.
@@ -48,6 +52,7 @@ static void CALLBACK system_changed(GameInputCallbackToken,void* context,IGameIn
     auto* c=static_cast<BridgeInput*>(context);
     if(blocked(device))return;
     if ((now & GameInputSystemButtonGuide) && !(before & GameInputSystemButtonGuide)) c->guide.fetch_add(1,std::memory_order_release);
+    c->guide_down.store((now & GameInputSystemButtonGuide)?1u:0u,std::memory_order_release);
     SetEvent(c->wake);
 }
 extern "C" void vgi_close(BridgeInput* c) {
@@ -89,6 +94,7 @@ extern "C" BridgeInput* vgi_open() {
 }
 extern "C" void vgi_wait(BridgeInput* c,uint32_t ms){WaitForSingleObject(c->wake,ms);}
 extern "C" uint32_t vgi_guide(BridgeInput* c){return c->guide.exchange(0,std::memory_order_acquire);}
+extern "C" uint32_t vgi_guide_down(BridgeInput* c){return c->guide_down.load(std::memory_order_acquire);}
 extern "C" uint64_t vgi_now(BridgeInput* c){return c->api->GetCurrentTimestamp();}
 /* Os controles ligados, para a lista das Configurações. */
 struct VgiDevice { uint8_t id[32]; uint16_t vendor, product; char name[128]; };
@@ -147,7 +153,8 @@ static int vgi_read_one(BridgeInput* c,VgiState* out) {
     if(!reading->GetGamepadState(&state)){device->Release();reading->Release();return -1;}
     const GameInputDeviceInfo* info=nullptr;device->GetDeviceInfo(&info);
     *out={reading->GetTimestamp(),static_cast<uint32_t>(state.buttons),state.leftTrigger,state.rightTrigger,
-          state.leftThumbstickX,-state.leftThumbstickY,info && info->vendorId==0x054c ? 1u:0u};
+          state.leftThumbstickX,-state.leftThumbstickY,info && info->vendorId==0x054c ? 1u:0u,
+          state.rightThumbstickX,-state.rightThumbstickY};
     device->Release();if(c->last)c->last->Release();c->last=reading;
     return 1;
 }

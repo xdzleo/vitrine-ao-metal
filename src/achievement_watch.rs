@@ -36,7 +36,7 @@ impl Delta {
 pub struct SteamWatch { child: Child, rx: mpsc::Receiver<Earned> }
 impl SteamWatch {
     pub fn start(game: Game) -> Result<Self, String> {
-        let root = crate::installed::steam_root().ok_or("Steam nao encontrada")?;
+        let root = crate::installed::steam_root().ok_or("Steam não encontrada")?;
         let helper = std::env::current_exe().map_err(|e|e.to_string())?.with_file_name("steam_achievements.exe");
         let mut child = std::process::Command::new(helper).arg(root).arg(game.steam_id.to_string()).arg("watch")
             .creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())

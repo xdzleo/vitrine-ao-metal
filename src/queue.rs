@@ -107,16 +107,16 @@ pub enum Why {
 impl Why {
     pub fn frase(self) -> &'static str {
         match self {
-            Why::SemEspaco => "sem espaco no disco",
+            Why::SemEspaco => "sem espaço no disco",
             Why::Rede => "a rede caiu",
             Why::ServidorRecusou(_) => "o servidor recusou",
             Why::ContaRecusada => "a conta do Real-Debrid recusou",
-            Why::DebridCheio => "sua conta do Real-Debrid esta cheia",
-            Why::SemSeeders => "ninguem tem isso para te dar",
+            Why::DebridCheio => "sua conta do Real-Debrid está cheia",
+            Why::SemSeeders => "ninguém tem isso para te dar",
             Why::ArquivoSumiu => "o arquivo sumiu do disco",
             Why::SemCaminho => "acabaram os caminhos",
-            Why::Pagina => "o endereco abriu uma pagina, nao o arquivo",
-            Why::Cancelada => "voce cancelou",
+            Why::Pagina => "o endereço abriu uma página, não o arquivo",
+            Why::Cancelada => "você cancelou",
         }
     }
 
@@ -1409,7 +1409,7 @@ pub fn resume_action(
      * cabeçalho `Accept-Encoding: identity` fecha por fora. */
     if let Some(enc) = content_encoding {
         if !enc.trim().is_empty() && !enc.trim().eq_ignore_ascii_case("identity") {
-            return Retomada::Recusar("corpo codificado: o deslocamento nao seria de bytes do arquivo");
+            return Retomada::Recusar("corpo codificado: o deslocamento não seria de bytes do arquivo");
         }
     }
 
@@ -1460,7 +1460,7 @@ pub fn resume_action(
                 /* À frente abre um buraco de zeros no meio do arquivo — e um
                  * buraco de zeros passa em qualquer conferência de tamanho.
                  * Atrás trunca o que já estava certo. */
-                return Retomada::Recusar("o corpo nao comeca onde o arquivo termina");
+                return Retomada::Recusar("o corpo não começa onde o arquivo termina");
             }
             Retomada::Continuar { de }
         }
@@ -2359,7 +2359,7 @@ mod tests {
         );
         let texto = render_one(q.get(id).unwrap());
         assert!(
-            !texto.contains("ninguem tem isso"),
+            !texto.contains("ninguém tem isso"),
             "a frase nao vai para o disco"
         );
         let lido = parse(&texto).unwrap();
@@ -2369,7 +2369,7 @@ mod tests {
                 why: Why::SemSeeders
             }
         );
-        assert_eq!(Why::SemSeeders.frase(), "ninguem tem isso para te dar");
+        assert_eq!(Why::SemSeeders.frase(), "ninguém tem isso para te dar");
     }
 
     /// A volta completa tem que preservar tudo o que a fila precisa para

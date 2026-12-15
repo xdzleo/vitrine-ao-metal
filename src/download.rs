@@ -657,7 +657,7 @@ impl Service {
                     }
                 });
             })
-            .expect("nao consegui criar a thread de downloads");
+            .expect("não consegui criar a thread de downloads");
 
         Self { commands, shared }
     }
@@ -791,7 +791,7 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
     let status = if mundo.dona_da_fila {
         mundo.status.clone()
     } else {
-        "outro Tungsten esta com a fila".to_string()
+        "outro Tungsten está com a fila".to_string()
     };
     let debrid_ok = mundo.rd_checked && mundo
         .rd
@@ -1188,7 +1188,7 @@ async fn tratar(
                 crate::launch::hand_to_system(&uri);
             }
             mundo.fila.ceder_a_vaga(id, State::Entregue, agora);
-            mundo.status = "mandei o endereco para o sistema".into();
+            mundo.status = "mandei o endereço para o sistema".into();
             apagar_tarefa(mundo, id);
         }
         Command::Olhando(sim) => mundo.olhando = sim,
@@ -1214,7 +1214,7 @@ async fn tratar(
 /// fila decidir (Real-Debrid se houver conta, senão torrent ou direto).
 fn enfileirar(mundo: &mut Mundo, titulo: &str, uri: &str, pelo_debrid: Option<bool>, agora: u64) {
     if !mundo.dona_da_fila {
-        mundo.status = "outro Tungsten esta com a fila".into();
+        mundo.status = "outro Tungsten está com a fila".into();
         return;
     }
     let tem_debrid = mundo
@@ -2047,7 +2047,7 @@ async fn iniciar_device(mundo: &mut Mundo) {
         .unwrap_or_default();
     match debrid::device_code(&http).await {
         Ok(device) => {
-            mundo.status = "digite o codigo no telefone".into();
+            mundo.status = "digite o código no telefone".into();
             mundo.device = Some(device);
         }
         Err(erro) => mundo.status = erro.frase(),
@@ -2658,7 +2658,7 @@ fn pasta_do_titulo(titulo: &str) -> String {
 
 fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
     if mundo.instalacoes.iter().any(|i| i.fim.is_none() && i.setup == setup) {
-        mundo.status = format!("{titulo} ja esta instalando");
+        mundo.status = format!("{titulo} já está instalando");
         return;
     }
     if mundo.incompletos.contains(&setup) {

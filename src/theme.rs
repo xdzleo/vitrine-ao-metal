@@ -1,9 +1,5 @@
-//! As cores e as medidas da interface, num lugar só.
-//!
-//! Os valores são os do tema escuro padrão do Omakade, lidos do código dele —
-//! não estimados de uma captura de tela. A referência visual é aquela, então a
-//! paleta tem que ser a mesma até o último dígito, senão a diferença aparece
-//! nos tons de fundo, que é onde o olho mais percebe.
+//! As cores e as medidas da interface, num lugar só. O material (as chapas, o foco, a
+//! brasa) mora em `glass.rs`; aqui ficam as cores de estado e os neutros das telas antigas.
 //!
 //! A cadeia de troca é `R8G8B8A8_UNORM`, sem correção de gama automática. Isso
 //! é intencional: o valor do hexadecimal dividido por 255 vai para a tela como
@@ -59,32 +55,29 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// "Omakade Dark" — o tema usado quando não há tema do sistema para ler.
-    /// É o das capturas de referência.
-    pub fn omakade_dark() -> Self {
-        let dark_foreground = rgb(0xaab3c5);
+    /// O tema da casa: grafite neutro e a brasa da marca (ver `glass.rs`).
+    pub fn tungsten() -> Self {
         Self {
             name: "SEU ESPAÇO DE JOGAR",
-            accent: rgb(0xc5b6ff),
-            selection: rgb(0x35304f),
-            muted: rgb(0x616b80),
-            background: rgb(0x10131c),
-            dark_background: rgb(0x0c0f17),
-            darker_background: rgb(0x070910),
-            lighter_background: rgb(0x202633),
-            foreground: rgb(0xe4e8f2),
-            dark_foreground,
-            light_foreground: rgb(0xeff1f9),
-            bright_foreground: rgb(0xffffff),
-            // No Omakade `mutedText` é literalmente o `darkForeground`.
-            muted_text: dark_foreground,
-            red: rgb(0xff7166),
-            yellow: rgb(0xe5c736),
-            green: rgb(0x63b07a),
-            cyan: rgb(0x8cd3cb),
-            blue: rgb(0x7da6ff),
-            magenta: rgb(0xd2689c),
-            corner_radius: 14.0,
+            accent: crate::glass::BRASA,
+            selection: crate::glass::MORNO,
+            muted: rgb(0x7d766e),
+            background: rgb(0x121110),
+            dark_background: crate::glass::CHAPA,
+            darker_background: crate::glass::INK,
+            lighter_background: crate::glass::CHAPA_ALTA,
+            foreground: crate::glass::TEXT,
+            dark_foreground: crate::glass::SOFT,
+            light_foreground: crate::glass::TEXT,
+            bright_foreground: crate::glass::WHITE,
+            muted_text: crate::glass::SOFT,
+            red: rgb(0xff6f5c),
+            yellow: rgb(0xf2c84b),
+            green: rgb(0x6fca8a),
+            cyan: rgb(0x8cc9c4),
+            blue: rgb(0x8fb0e8),
+            magenta: rgb(0xd98aa8),
+            corner_radius: 10.0,
         }
     }
 }
