@@ -199,7 +199,8 @@ impl Manifesto {
         self.note.get("windows").or_else(|| self.note.get("default")).cloned().unwrap_or_default()
     }
     fn comando(&self) -> Option<&Vec<String>> {
-        self.setup.get("windows").or_else(|| self.setup.get("default").filter(|c| c.first().is_some_and(|p| p.eq_ignore_ascii_case("powershell"))))
+        // Lista vazia no manifesto (vem da internet) não é comando: `construir` usa `args[0]`.
+        self.setup.get("windows").or_else(|| self.setup.get("default").filter(|c| c.first().is_some_and(|p| p.eq_ignore_ascii_case("powershell")))).filter(|c| !c.is_empty())
     }
     /// Só "este computador": as outras opções (Android, Linux arm64) não são para cá.
     /// Dá para instalar no Windows: tem setup, ou é pronto, o projeto publica pacote de
@@ -2054,5 +2055,13 @@ mod tests {
         assert_eq!(m.escolhas(), "pc");
         assert!(m.comando().is_some());
         assert_eq!(curingas(&m.game.files), vec!["*.z64".to_string()]);
+    }
+
+    /// Manifesto da internet com a lista de setup vazia não vira comando (era `args[0]`).
+    #[test]
+    fn manifesto_com_setup_vazio_nao_tem_comando() {
+        let j = r#"{"title":"X","repo":"a/b","game":{"name":"ROM","files":["*.z64"]},"setup":{"windows":[]},"play":"x"}"#;
+        let m: Manifesto = serde_json::from_str(j).unwrap();
+        assert!(m.comando().is_none());
     }
 }

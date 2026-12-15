@@ -310,12 +310,22 @@ fn escaped_field(chunk: &str, key: &str) -> Option<String> {
     serde_json::from_str::<String>(&format!("\"{once}\"")).ok().or(Some(once))
 }
 
+#[cfg(test)]
+pub(crate) fn parse_community_publico(html: &str) -> usize {
+    parse_community(1, html).len()
+}
+
 /// `api_name` → informação, para o jogo inteiro.
 fn parse_community(appid: u32, html: &str) -> HashMap<String, Info> {
     let mut out = HashMap::new();
     for chunk in html.split("\\\"api_name\\\":").skip(1) {
         let chunk = format!("\\\"api_name\\\":{chunk}");
-        let chunk = &chunk[..chunk.len().min(4000)];
+        // Corte numa fronteira de letra: a página vem traduzida, com acentos.
+        let mut fim = chunk.len().min(4000);
+        while !chunk.is_char_boundary(fim) {
+            fim -= 1;
+        }
+        let chunk = &chunk[..fim];
         let Some(api) = escaped_field(chunk, "api_name") else { continue };
         let title = escaped_field(chunk, "name").unwrap_or_default();
         let description = escaped_field(chunk, "description").unwrap_or_default();
@@ -1120,6 +1130,17 @@ mod tests {
         assert_eq!(unlocked(&w("cr.cfg", "[A]\nachieved=true\n[B]\nachieved=false\n"), Format::CreamApi), set(&["A"]));
         assert_eq!(unlocked(&w("rz", "A 1 100\nB 0 0\n"), Format::Razor), set(&["A"]));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// O último pedaço da página passa de 4000 bytes; o corte não pode cair no meio
+    /// de uma letra acentuada.
+    #[test]
+    fn community_page_corta_em_fronteira_de_letra() {
+        let cabeca = r#"\"api_name\":\"A\",\"name\":\"Á\""#;
+        for desloca in 0..3 {
+            let html = format!("x{cabeca}{}{}", "a".repeat(4000 - cabeca.len() - 1 + desloca), "é".repeat(50));
+            let _ = parse_community(1, &html);
+        }
     }
 
     #[test]

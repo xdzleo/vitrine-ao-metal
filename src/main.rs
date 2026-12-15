@@ -114,6 +114,10 @@ mod processos;
 mod loja_windows;
 #[cfg(test)]
 mod scroll_regression_tests;
+#[cfg(test)]
+mod fuzz_texto;
+#[cfg(test)]
+mod macaco_controle;
 mod layout;
 mod deep_link;
 mod hatch;
@@ -1512,7 +1516,39 @@ fn process_cpu_ms() -> f64 {
     }
 }
 
+/// Com `panic = "abort"` qualquer panic, em qualquer thread, fecha o painel, e o
+/// painel não tem console: a mensagem sumia e o supervisor só via o código
+/// 0xC0000409. Agora ela fica em `%LOCALAPPDATA%\Vitrine\panico.log` (as últimas).
+fn registrar_panico() {
+    let padrao = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let caminho = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Vitrine")
+            .join("panico.log");
+        if std::fs::metadata(&caminho).is_ok_and(|m| m.len() > 64 * 1024) {
+            let _ = std::fs::rename(&caminho, caminho.with_extension("anterior.log"));
+        }
+        let quando = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current();
+        let linha = format!(
+            "{quando} v{} thread '{}': {info}\n",
+            env!("CARGO_PKG_VERSION"),
+            thread.name().unwrap_or("?"),
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&caminho) {
+            let _ = std::io::Write::write_all(&mut f, linha.as_bytes());
+        }
+        padrao(info);
+    }));
+}
+
 fn main() -> windows::core::Result<()> {
+    registrar_panico();
     // O navegador entregou um link `nxm://` (o clique em "Slow download" no Nexus): guarda
     // para a instalação que está esperando e sai, sem abrir outra Vitrine.
     // As fotos da galeria de um mod, lidas da página dele por um navegador sem janela.
@@ -3919,6 +3955,12 @@ unsafe fn run() -> windows::core::Result<()> {
      * minimizada: nada prende a tela de quem só tem o controle. */
     // O primeiro toque (LB ou RB) espera o par por até 400 ms.
     let mut held_tab:Option<input::InputEvent>=None;
+    /* UM BOTÃO POR QUADRO, NA ORDEM EM QUE FOI APERTADO. O quadro junta a entrada em
+     * contadores (`Pending`), e contador não guarda ordem: A e → no mesmo quadro viravam
+     * "anda e depois confirma", dois A viravam um, e um ↑ que tirava o foco da grade
+     * engolia o A que vinha junto. O evento que mudaria o sentido do que já está no
+     * quadro espera o quadro seguinte aqui, 16 ms depois, em vez de se perder. */
+    let mut adiado:Option<input::InputEvent>=None;
     let mut vitrine_topmost=false;
     // Desde quando a janela apresentada não está à vista, e o último "espere" à sessão.
     let mut stage_missing:Option<Instant>=None;
@@ -4208,12 +4250,13 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.recomp_sel = ui.recomp_sel.min(recomp_screen::visiveis(&ui).len().saturating_sub(1));
                 if let Some(chave) = em_foco { recomp_screen::focar(&mut ui, &chave); }
                 recomp_capas_tela.clear();
+                let marcas = marcar_foco(&ui, &lib, &visible);
                 if let Some(capas) = recomp_na_biblioteca(&mut lib, &ui.recomp) {
                     if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                     covers_dirty = true;
                     order = lib.sorted_by_title();
                     visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
-                    ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                    reencontrar_foco(&mut ui, &lib, &visible, marcas);
                     console_layout::refresh_home(&mut ui, &lib, &order);
                 }
                 dirty = true;
@@ -4303,8 +4346,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     if !art.is_empty(){sources.send(sources::Command::Covers(art));}
                     covers_dirty=true;
+                    let marcas=marcar_foco(&ui,&lib,&visible);
                     lib=updated;order=lib.sorted_by_title();visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(ui.source_filter),layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
-                    ui.selected=ui.selected.min(visible.len().saturating_sub(1));console_layout::refresh_home(&mut ui,&lib,&order);
+                    reencontrar_foco(&mut ui,&lib,&visible,marcas);console_layout::refresh_home(&mut ui,&lib,&order);
                     if !snapshot.rows.is_empty()||!snapshot.message.is_empty(){ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;}
                 },
                 Event::EmulatorsBack=>{ui.screen=layout::Screen::Settings;ui.system.busy=false;},
@@ -5048,10 +5092,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     // Instalado pelo Tungsten (pasta dele) ou pela Loja do Windows.
                     if xbox_loja::instalado(&p.titulo) || xbox_loja::pela_loja(p).is_some() { nova.baixando[i] = library::INSTALADO; }
                 }
+                let marcas = marcar_foco(&ui, &lib, &visible);
                 lib = nova;
                 order = lib.sorted_by_title();
                 visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
-                ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                reencontrar_foco(&mut ui, &lib, &visible, marcas);
                 let capas: Vec<String> = loja_produtos.iter().map(|p| p.capa.clone()).filter(|c| !c.is_empty()).collect();
                 if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                 covers_dirty = true;
@@ -5153,10 +5198,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     nova.set_cover_key(i, &capa);
                     capas.push(capa);
                 }
+                let marcas = marcar_foco(&ui, &lib, &visible);
                 lib = nova;
                 order = lib.sorted_by_title();
                 visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
-                ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                reencontrar_foco(&mut ui, &lib, &visible, marcas);
                 if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                 covers_dirty = true;
             }
@@ -5188,12 +5234,13 @@ unsafe fn run() -> windows::core::Result<()> {
                      * é varrida uma vez por jogo. */
                     (Some(Ok(())), None) if steam_instalados_vistos.insert(*appid) => {
                         if let Some(jogo) = installed::steam_games().into_iter().find(|j| j.app_id == *appid) {
+                            let marcas = marcar_foco(&ui, &lib, &visible);
                             let i = lib.push(&jogo.name, library::Source::Steam, 0, jogo.app_id as u64);
                             lib.set_cover_key(i, &jogo.cover_url);
                             lib.set_target(i, &jogo.target);
                             order = lib.sorted_by_title();
                             visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
-                            ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+                            reencontrar_foco(&mut ui, &lib, &visible, marcas);
                             sources.send(sources::Command::Covers(vec![jogo.cover_url]));
                             covers_dirty = true;
                             ui.status = format!("{} instalado pela Steam", jogo.name);
@@ -5235,6 +5282,8 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         // A abertura anima a cada quadro até sumir.
         if abertura.ativa() { dirty = true; }
+        // Um botão esperando a vez: o laço não dorme com ele na mão.
+        if adiado.is_some() { dirty = true; }
         if !dirty {
             dirty = wants_frame(
                 &events,
@@ -5397,7 +5446,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * volta para a fila como toque normal. */
         let mut replay=held_tab.filter(|e|input::ticks_to_ms(input::qpc().saturating_sub(e.at))>=400.0);
         if replay.is_some(){held_tab=None;}
-        while let Some((event,replayed)) = replay.take().map(|e|(e,true)).or_else(||diagnostic_event.take().or_else(||events.pop()).map(|e|(e,false))) {
+        while let Some((event,replayed)) = adiado.take().map(|e|(e,false)).or_else(||replay.take().map(|e|(e,true))).or_else(||diagnostic_event.take().or_else(||events.pop()).map(|e|(e,false))) {
             // Com um aviso do Windows por cima, o LB+RB também vale: é o que o fecha.
             let presenting=ui.screen==layout::Screen::UiBridge||launcher_stage.is_some()||bridge.fallback()||aviso_atual.is_some();
             if presenting && !replayed && matches!(event.kind,input::Kind::TabPrev|input::Kind::TabNext) {
@@ -5445,6 +5494,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * publicada a cada relatório e não produz mudança nenhuma na tela;
              * incluí-la mediria o tempo desde a leitura inicial da abertura,
              * que é tempo de partida disfarçado de latência. */
+            if quadro_ocupado(&pending, event.kind) { adiado = Some(event); break; }
             if !matches!(event.kind, input::Kind::Axis { .. } | input::Kind::ControllerChanged(_)) {
                 oldest_event = Some(oldest_event.map_or(event.at, |at: u64| at.min(event.at)));
             }
@@ -5744,17 +5794,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.selected=0;ui.scroll=0.;ui.focus=Focus::Grid;
                     visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(ui.source_filter),layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                 }
-                Action::Downloads=>{ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
-                Action::Profile=>{
-                    ui.perfil.abrir((layout::Screen::Console,ui.console.page));
-                    ui.screen=layout::Screen::Perfil;icons_dirty=true;
-                    // Nunca baixado, ou há mais de meia hora: baixa de novo, por cima do que aparece.
-                    if ui.perfil.pct.is_none() && (ui.perfil.dados.is_none() || perfil::idade().is_none_or(|s| s > 1800)) {
-                        // Ainda não baixado: o aviso com a barra acompanha o download, em qualquer tela.
-                        if ui.perfil.dados.is_none() { ui.perfil.aviso = true; ui.perfil.concluido = None; }
-                        service.send(xbox::Command::BaixarPerfil);
-                    }
-                }
+                Action::Downloads=>{ui.voltar_console=Some((layout::Screen::Downloads,ui.console.page,ui.console.selected));ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
                 Action::Profile=>{
                     ui.perfil.abrir((layout::Screen::Console,ui.console.page));
                     ui.screen=layout::Screen::Perfil;icons_dirty=true;
@@ -5773,6 +5813,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Action::Settings|Action::Apps=>{
                     // Os aparelhos ligados agora, para a seção Controle e aparelhos.
                     ui.aparelhos=aparelhos::listar();aplicar_aparelhos(&ui);
+                    ui.voltar_console=Some((layout::Screen::Settings,ui.console.page,ui.console.selected));
                     ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;ui.settings_focus=settings_screen::Focus::Categories;
                     if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
                     sources.send(sources::Command::LoadCached);
@@ -9509,6 +9550,8 @@ fn apply_input(
     // A pasta nova de download, quando o teclado confirmou uma.
     folder_submit: &mut Option<String>,
 ) {
+    // Saiu da tela aberta pelo Início por outro caminho: o B de depois é o comum.
+    if ui.voltar_console.is_some_and(|(t, _, _)| t != ui.screen) { ui.voltar_console = None; }
     /* O TECLADO NA TELA COME TODA A ENTRADA ENQUANTO ESTÁ ABERTO, e por isso
      * vem antes de tudo. O direcional anda na grade de letras e não na de
      * jogos; o A digita em vez de abrir. Sem esta saída antecipada os dois
@@ -9744,7 +9787,14 @@ fn apply_input(
         // Esc fecha o que estiver na frente antes de fechar o programa. Sair
         // direto de uma tela aberta seria perder o lugar de quem só queria
         // voltar.
-        if ui.screen != layout::Screen::Library {
+        // Aberta pelo Início: volta para lá, como o Perfil e o Social já fazem.
+        if let Some((_, pagina, item)) = ui.voltar_console.take().filter(|(t, _, _)| *t == ui.screen) {
+            ui.focus = Focus::Grid;
+            ui.screen = layout::Screen::Console;
+            ui.console.open(pagina);
+            // O foco volta para a aba de onde a pessoa entrou.
+            ui.console.selected = item;
+        } else if ui.screen != layout::Screen::Library {
             ui.screen = layout::Screen::Library;
         } else {
             // B volta ao conteúdo. Sair do dashboard não pode ser um
@@ -11882,6 +11932,148 @@ mod navegar_conquistas {
         ui.focus = layout::Focus::Header(0);
         aperta(&mut ui, Pending { filter_prev: true, ..Default::default() });
         assert_eq!((ui.focus, ui.selected), (layout::Focus::Grid, 13));
+    }
+}
+
+#[cfg(test)]
+mod foco_na_lista_refeita {
+    use super::*;
+
+    fn lista(nomes: &[&str]) -> (library::Library, Vec<u32>) {
+        let mut lib = library::Library::default();
+        for (i, n) in nomes.iter().enumerate() { lib.push(n, library::Source::Steam, 0, 100 + i as u64); }
+        let visible = (0..nomes.len() as u32).collect();
+        (lib, visible)
+    }
+
+    #[test]
+    fn jogo_novo_antes_do_focado_nao_troca_a_ficha() {
+        let (lib, visible) = lista(&["Celeste", "Hades", "Ori"]);
+        let mut ui = layout::UiState { screen: layout::Screen::Detail, selected: 1, detail: 1, apagar_armado: true, ..Default::default() };
+        let marcas = marcar_foco(&ui, &lib, &visible);
+        // Chega da conta um jogo que fica antes em ordem alfabética.
+        let mut nova = library::Library::default();
+        for (n, id) in [("Celeste", 100), ("Dead Cells", 900), ("Hades", 101), ("Ori", 102)] { nova.push(n, library::Source::Steam, 0, id); }
+        let vis: Vec<u32> = (0..4).collect();
+        reencontrar_foco(&mut ui, &nova, &vis, marcas);
+        assert_eq!(nova.title(vis[ui.detail] as usize), "Hades", "a ficha continua no mesmo jogo");
+        assert_eq!(nova.title(vis[ui.selected] as usize), "Hades");
+        assert_eq!(ui.screen, layout::Screen::Detail);
+        assert!(ui.apagar_armado, "o Apagar armado continua valendo para o MESMO jogo");
+    }
+
+    #[test]
+    fn jogo_da_ficha_sumiu_fecha_a_ficha() {
+        let (lib, visible) = lista(&["Celeste", "Hades", "Ori"]);
+        let mut ui = layout::UiState { screen: layout::Screen::Detail, selected: 1, detail: 1, apagar_armado: true, jogo_ajustes: true, ..Default::default() };
+        let marcas = marcar_foco(&ui, &lib, &visible);
+        let mut nova = library::Library::default();
+        for (n, id) in [("Celeste", 100), ("Ori", 102)] { nova.push(n, library::Source::Steam, 0, id); }
+        let vis: Vec<u32> = vec![0, 1];
+        reencontrar_foco(&mut ui, &nova, &vis, marcas);
+        assert_eq!(ui.screen, layout::Screen::Library, "não mostra outro jogo no lugar");
+        assert!(!ui.apagar_armado && !ui.jogo_ajustes);
+        assert!(ui.selected < vis.len() && ui.detail < vis.len());
+    }
+
+    #[test]
+    fn lista_vazia_nao_deixa_indice_fora() {
+        let (lib, visible) = lista(&["Celeste", "Hades", "Ori"]);
+        let mut ui = layout::UiState { screen: layout::Screen::Library, selected: 2, detail: 2, ..Default::default() };
+        let marcas = marcar_foco(&ui, &lib, &visible);
+        let (nova, vis) = lista(&[]);
+        reencontrar_foco(&mut ui, &nova, &vis, marcas);
+        assert_eq!((ui.selected, ui.detail), (0, 0));
+    }
+
+    #[test]
+    fn b_das_configuracoes_abertas_pelo_inicio_volta_ao_inicio() {
+        let (mut lib, visible) = lista(&["Celeste"]);
+        let grid = layout::Grid { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, columns: 6, cell_w: 200.0, cell_h: 300.0, rows: 3, ..unsafe { std::mem::zeroed() } };
+        for tela in [layout::Screen::Settings, layout::Screen::Downloads] {
+            let mut ui = layout::UiState { screen: tela, voltar_console: Some((tela, console_model::Page::Home, 5)), ..Default::default() };
+            let (mut r, mut d, mut w, mut dl, mut tk, mut f) = (true, None, None, None, None, None);
+            apply_input(&Pending { back: true, ..Default::default() }, &mut ui, &mut lib, &visible, &grid, &mut r, &mut d, &mut w, &mut dl, &mut tk, &mut f);
+            assert_eq!(ui.screen, layout::Screen::Console, "{tela:?}: B volta ao Início");
+            assert_eq!((ui.console.page, ui.console.row, ui.console.selected), (console_model::Page::Home, 0, 5), "na aba de onde saiu");
+            assert_eq!(ui.voltar_console, None);
+            // Aberta pelo cabeçalho da Biblioteca: o B volta à Biblioteca, como antes.
+            let mut ui = layout::UiState { screen: tela, ..Default::default() };
+            apply_input(&Pending { back: true, ..Default::default() }, &mut ui, &mut lib, &visible, &grid, &mut r, &mut d, &mut w, &mut dl, &mut tk, &mut f);
+            assert_eq!(ui.screen, layout::Screen::Library, "{tela:?}");
+        }
+    }
+}
+
+/// Este evento, somado ao que o quadro já tem, perderia a ordem ou um aperto? Movimentos
+/// se somam entre si (segurar o direcional é isso); um botão só entra num quadro sem
+/// nada, e depois dele nada mais entra. Guia, eixo e troca de controle não contam.
+fn quadro_ocupado(p: &Pending, kind: input::Kind) -> bool {
+    use input::Kind as K;
+    let botao = matches!(kind, K::Accept | K::Back | K::Menu | K::Alternate | K::Search | K::TabPrev | K::TabNext | K::FilterPrev | K::FilterNext);
+    let movimento = matches!(kind, K::Move(_));
+    let tem_botao = p.accept || p.back || p.settings || p.favorite || p.toggle_search
+        || p.tab_prev || p.tab_next || p.filter_prev || p.filter_next;
+    let tem_movimento = p.up + p.down + p.left + p.right > 0;
+    (botao && (tem_botao || tem_movimento)) || (movimento && tem_botao)
+}
+
+/// Um jogo pela identidade, e não pela posição na lista.
+///
+/// A LISTA É REFEITA COM A PESSOA NAVEGANDO: a conta da Steam, a Loja do Windows, os
+/// Clássicos e os ports chegam depois da abertura e trocam a biblioteca inteira. Com só
+/// `ui.selected.min(...)`, um jogo novo que entrava antes do focado em ordem alfabética
+/// empurrava o foco para o vizinho, e a ficha aberta passava a ser de OUTRO jogo: o Jogar
+/// abria o errado, e o Apagar armado no primeiro toque apagava o errado no segundo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarcaDeJogo {
+    source: library::Source,
+    title_id: u64,
+    alvo: String,
+    titulo: String,
+}
+
+/// O jogo em foco na grade e o da ficha, para `reencontrar_foco` depois de refazer a lista.
+fn marcar_foco(ui: &UiState, lib: &library::Library, visible: &[u32]) -> (Option<MarcaDeJogo>, Option<MarcaDeJogo>) {
+    let marca = |pos: usize| {
+        visible.get(pos).map(|&g| g as usize).filter(|&i| i < lib.len()).map(|i| MarcaDeJogo {
+            source: lib.source[i],
+            title_id: lib.title_id[i],
+            alvo: lib.target(i).to_string(),
+            titulo: lib.title(i).to_string(),
+        })
+    };
+    (marca(ui.selected), marca(ui.detail))
+}
+
+/// Onde o jogo marcado foi parar na lista nova: pelo alvo (o mais firme), depois pelo
+/// número do jogo na loja (o da Loja vira o instalado ao terminar o download), depois
+/// pelo nome na mesma origem.
+fn achar_marca(lib: &library::Library, visible: &[u32], m: &MarcaDeJogo) -> Option<usize> {
+    let em = |f: &dyn Fn(usize) -> bool| visible.iter().position(|&g| (g as usize) < lib.len() && f(g as usize));
+    em(&|i| lib.source[i] == m.source && lib.target(i) == m.alvo && lib.title(i) == m.titulo)
+        // Sem alvo (o padrão de quem ainda não tem caminho), o alvo sozinho não diz nada.
+        .or_else(|| (!m.alvo.is_empty()).then(|| em(&|i| lib.source[i] == m.source && lib.target(i) == m.alvo)).flatten())
+        .or_else(|| (m.title_id != 0).then(|| em(&|i| lib.source[i] == m.source && lib.title_id[i] == m.title_id)).flatten())
+        .or_else(|| em(&|i| lib.source[i] == m.source && lib.title(i).eq_ignore_ascii_case(&m.titulo)))
+}
+
+/// Põe o foco e a ficha de volta nos mesmos jogos. Se o jogo da ficha saiu da lista, a
+/// ficha fecha: mostrar outro jogo no lugar dele é o defeito que isto conserta.
+fn reencontrar_foco(ui: &mut UiState, lib: &library::Library, visible: &[u32], (sel, det): (Option<MarcaDeJogo>, Option<MarcaDeJogo>)) {
+    let ultimo = visible.len().saturating_sub(1);
+    ui.selected = sel.as_ref().and_then(|m| achar_marca(lib, visible, m)).unwrap_or(ui.selected).min(ultimo);
+    match det.as_ref().map(|m| achar_marca(lib, visible, m)) {
+        Some(Some(at)) => ui.detail = at,
+        Some(None) if ui.screen == layout::Screen::Detail => {
+            ui.screen = layout::Screen::Library;
+            ui.detail = ui.selected;
+            ui.achievements.clear();
+            ui.jogo_ajustes = false;
+            ui.download_sheet = false;
+            ui.apagar_armado = false;
+        }
+        _ => ui.detail = ui.detail.min(ultimo),
     }
 }
 

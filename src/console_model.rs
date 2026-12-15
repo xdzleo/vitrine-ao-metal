@@ -135,6 +135,8 @@ pub struct State {
     pub confirm_yes: bool,
     pub busy: bool,
     pub message: String,
+    /// A energia foi aberta pelo ícone do Início, e não pelo menu rápido: o B volta lá.
+    pub energia_do_inicio: bool,
 }
 impl State {
     pub fn open(&mut self, page: Page) {
@@ -146,16 +148,50 @@ impl State {
         self.busy = false;
         self.message.clear();
     }
+    /// O "não" (ou o B) de uma confirmação: de volta à lista dela, na mesma linha.
+    fn sair_da_confirmacao(&mut self, action: PowerAction) {
+        if action == PowerAction::CloseGame {
+            self.open(Page::Quick);
+            self.selected = quick_index(QuickItem::CloseGame);
+        } else {
+            self.open(Page::Power);
+            self.selected = match action {
+                PowerAction::Restart => 1,
+                PowerAction::Exit => 2,
+                _ => 0,
+            };
+        }
+    }
     pub fn step(&mut self, input: Input, games: usize, playing: bool) -> Action {
         use Action::*;
+        /* OCUPADO NÃO PRENDE: o pedido (fechar o jogo, desligar) segue sozinho, mas se a
+         * resposta nunca vier (o jogo travado, o Windows calado) o B ainda sai. Antes o
+         * menu engolia todo botão até a resposta, e a pessoa ficava presa na confirmação. */
         if self.busy {
-            return None;
+            if !input.back {
+                return None;
+            }
+            self.busy = false;
         }
         if input.back {
             match self.page {
                 Page::Home => return None,
                 Page::Quick => return if playing { Resume } else { Previous },
-                Page::Power | Page::Performance => self.open(Page::Quick),
+                /* O B VOLTA PARA ONDE A PESSOA VEIO, com o item de onde ela saiu em foco.
+                 * A energia aberta pelo Início caía no menu rápido, e mais um B levava à
+                 * Biblioteca: o Início ficava a três apertos de distância. */
+                Page::Power if self.energia_do_inicio => {
+                    self.open(Page::Home);
+                    self.selected = 6;
+                }
+                Page::Power => {
+                    self.open(Page::Quick);
+                    self.selected = quick_index(QuickItem::Power);
+                }
+                Page::Performance => {
+                    self.open(Page::Quick);
+                    self.selected = quick_index(QuickItem::EasyFps);
+                }
                 Page::Fans => {
                     self.open(Page::Quick);
                     self.selected = quick_index(QuickItem::Fans);
@@ -164,11 +200,7 @@ impl State {
                     self.open(Page::Quick);
                     self.selected = quick_index(QuickItem::Achievements);
                 }
-                Page::Confirm(action) => self.open(if action == PowerAction::CloseGame {
-                    Page::Quick
-                } else {
-                    Page::Power
-                }),
+                Page::Confirm(action) => self.sair_da_confirmacao(action),
             }
             return None;
         }
@@ -211,6 +243,7 @@ impl State {
                     .saturating_sub(input.left as usize);
                 if input.accept && self.row == 0 && self.selected == 6 {
                     self.open(Page::Power);
+                    self.energia_do_inicio = true;
                     return None;
                 }
                 if input.accept {
@@ -251,7 +284,10 @@ impl State {
                                 self.open(Page::Confirm(PowerAction::CloseGame));
                             }
                         }
-                        QuickItem::Power => self.open(Page::Power),
+                        QuickItem::Power => {
+                            self.open(Page::Power);
+                            self.energia_do_inicio = false;
+                        }
                         QuickItem::Overlay if playing => return Overlay,
                         QuickItem::Achievements if playing => {
                             self.open(Page::Achievements);
@@ -310,17 +346,14 @@ impl State {
                         self.busy = true;
                         return Power(action);
                     } else {
-                        self.open(if action == PowerAction::CloseGame {
-                            Page::Quick
-                        } else {
-                            Page::Power
-                        });
+                        self.sair_da_confirmacao(action);
                     }
                 }
             }
         }
         if self.page == Page::Home && self.row == 0 && self.selected == 6 && input.accept {
             self.open(Page::Power);
+            self.energia_do_inicio = true;
         }
         None
     }
@@ -328,6 +361,41 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn b_da_energia_volta_para_onde_abriu() {
+        let mut s = State::default();
+        // Pelo ícone do Início: Desligar, confirmação, B, B → o Início, no ícone.
+        s.step(Input { right: 6, ..Default::default() }, 3, false);
+        s.step(Input { accept: true, ..Default::default() }, 3, false);
+        assert_eq!(s.page, Page::Power);
+        s.step(Input { accept: true, ..Default::default() }, 3, false);
+        assert_eq!(s.page, Page::Confirm(PowerAction::Shutdown));
+        s.step(Input { back: true, ..Default::default() }, 3, false);
+        assert_eq!(s.page, Page::Power);
+        s.step(Input { back: true, ..Default::default() }, 3, false);
+        assert_eq!((s.page, s.row, s.selected), (Page::Home, 0, 6));
+        // Pelo menu rápido: volta ao menu rápido, na linha da energia.
+        s.open(Page::Quick);
+        s.selected = quick_index(QuickItem::Power);
+        s.step(Input { accept: true, ..Default::default() }, 3, false);
+        assert_eq!(s.page, Page::Power);
+        s.step(Input { back: true, ..Default::default() }, 3, false);
+        assert_eq!((s.page, s.selected), (Page::Quick, quick_index(QuickItem::Power)));
+    }
+
+    #[test]
+    fn b_sai_da_confirmacao_mesmo_esperando_resposta() {
+        let mut s = State::default();
+        s.open(Page::Confirm(PowerAction::CloseGame));
+        s.confirm_yes = true;
+        assert_eq!(s.step(Input { accept: true, ..Default::default() }, 3, true), Action::Power(PowerAction::CloseGame));
+        assert!(s.busy);
+        assert_eq!(s.step(Input { accept: true, ..Default::default() }, 3, true), Action::None, "não pede duas vezes");
+        s.step(Input { back: true, ..Default::default() }, 3, true);
+        assert!(!s.busy);
+        assert_eq!(s.page, Page::Quick, "o B saiu da confirmação");
+    }
+
     use super::*;
     #[test]
     fn repeated_back_never_exits_even_with_accept_or_confirm_selected(){

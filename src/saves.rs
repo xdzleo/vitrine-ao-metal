@@ -1074,8 +1074,10 @@ fn completar(blobs: &[(String, String, PathBuf)], pares: &[(usize, PathBuf)]) ->
         let u = ultimo(c);
         // Só aprende de quem segue o padrão "prefixo + pasta"; os outros (configurações) não contam.
         if pasta.is_empty() || !u.to_lowercase().ends_with(&pasta.to_lowercase()) { continue; }
+        // Minúscula Unicode pode mudar o tamanho da letra: sem fronteira, não aprende.
+        let Some(prefixo) = u.get(..u.len().saturating_sub(pasta.len())) else { continue };
         aprendidos += 1;
-        prefixos.insert(u[..u.len() - pasta.len()].to_string());
+        prefixos.insert(prefixo.to_string());
         if let Some(m) = f.parent().and_then(Path::parent) { maes.insert(m.to_path_buf()); }
         if miolo(blob) == miolo(&pasta) { principal.insert(nome(f)); } else if nome(f).eq_ignore_ascii_case(blob) { conhecidos.insert(blob.to_lowercase()); }
     }

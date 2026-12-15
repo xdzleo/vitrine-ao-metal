@@ -1,0 +1,183 @@
+//! O MACACO DO CONTROLE: milhares de sequências de botões ao acaso, nas telas que a
+//! dashboard tem, conferindo depois de cada aperto o que nunca pode acontecer — o painel
+//! cair, um índice apontar para fora da lista, a ficha mostrar um jogo que não está
+//! mais lá, ou o B deixar de levar de volta ao Início.
+//!
+//! Roda como teste comum. `VITRINE_MACACO_RODADAS` aumenta o número de partidas.
+use super::*;
+
+struct Sorteio(u64);
+impl Sorteio {
+    fn n(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn ate(&mut self, max: u64) -> u64 { self.n() % max.max(1) }
+}
+
+fn biblioteca(n: usize) -> (library::Library, Vec<u32>) {
+    let mut lib = library::Library::default();
+    for i in 0..n {
+        let fonte = [library::Source::Steam, library::Source::Xbox, library::Source::Catalogue, library::Source::Classics][i % 4];
+        lib.push(&format!("Jogo {i:03} ação"), fonte, (i * 7) as u32, 1000 + i as u64);
+    }
+    (lib, (0..n as u32).collect())
+}
+
+fn aperto(r: &mut Sorteio) -> Pending {
+    let mut p = Pending::default();
+    let quantos = 1 + r.ate(3) as u32;
+    match r.ate(17) {
+        0 | 1 => p.up = quantos,
+        2 | 3 => p.down = quantos,
+        4 | 5 => p.left = quantos,
+        6 | 7 => p.right = quantos,
+        8 | 9 => p.accept = true,
+        10 | 11 => p.back = true,
+        12 => p.favorite = true,
+        13 => p.toggle_search = true,
+        14 => if r.ate(2) == 0 { p.tab_prev = true } else { p.tab_next = true },
+        15 => if r.ate(2) == 0 { p.filter_prev = true } else { p.filter_next = true },
+        _ => p.typed.push(['a', 'ç', 'é', '1', ' '][r.ate(5) as usize]),
+    }
+    p
+}
+
+/// Um quadro como o laço principal faz, na parte que é só navegação: o console na
+/// frente come a entrada; senão `apply_input`, e as Configurações andam depois.
+fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[u32], grid: &layout::Grid, jogos: usize) {
+    if ui.screen == layout::Screen::Console {
+        use console_model::Action as A;
+        let acao = ui.console.step(console_model::Input {
+            up: p.up, down: p.down, left: p.left, right: p.right, accept: p.accept, back: p.back,
+            tab_prev: p.tab_prev, tab_next: p.tab_next,
+        }, jogos, false);
+        match acao {
+            A::Library | A::Catalogue | A::Game(_) => { ui.screen = layout::Screen::Library; ui.focus = Focus::Grid; ui.selected = 0; }
+            A::Downloads => { ui.voltar_console = Some((layout::Screen::Downloads, ui.console.page, ui.console.selected)); ui.screen = layout::Screen::Downloads; ui.focus = Focus::Grid; }
+            A::Settings | A::Apps => {
+                ui.voltar_console = Some((layout::Screen::Settings, ui.console.page, ui.console.selected));
+                ui.screen = layout::Screen::Settings; ui.focus = Focus::Grid; ui.settings_focus = settings_screen::Focus::Categories;
+            }
+            // Os que abrem outro mundo (energia, amigos, perfil) não são deste teste.
+            A::Power(_) => ui.console.open(console_model::Page::Home),
+            A::Previous => {
+                ui.screen = ui.console_previous;
+                if ui.screen == layout::Screen::Console { ui.console.open(console_model::Page::Home); }
+            }
+            _ => {}
+        }
+        if let A::Game(i) = acao { assert!(i < jogos, "o Início abriu o jogo {i} de {jogos}"); }
+        return;
+    }
+    let tela = ui.screen;
+    let teclado = ui.keyboard.is_some();
+    let (mut r, mut d, mut w, mut dl, mut tk, mut f) = (true, None, None, None, None, None);
+    apply_input(p, ui, lib, visible, grid, &mut r, &mut d, &mut w, &mut dl, &mut tk, &mut f);
+    if d == Some(layout::DetailAction::Back) { ui.screen = layout::Screen::Library; }
+    if ui.screen == layout::Screen::Settings && tela == layout::Screen::Settings && !teclado && ui.keyboard.is_none() {
+        settings_screen::navigate(ui, p.up, p.down, p.left, p.right, p.accept, p.favorite, p.tab_prev, p.tab_next);
+    }
+    // Telas fora deste teste (o Social, o Perfil, os Mods): voltam pela porta delas.
+    if matches!(ui.screen, layout::Screen::Social | layout::Screen::Perfil | layout::Screen::Mods | layout::Screen::SystemPanel | layout::Screen::UiBridge) {
+        ui.screen = layout::Screen::Library;
+    }
+}
+
+fn conferir(ui: &UiState, visible: &[u32], onde: &str) {
+    if !visible.is_empty() {
+        assert!(ui.selected < visible.len(), "{onde}: foco {} numa lista de {}", ui.selected, visible.len());
+        if ui.screen == layout::Screen::Detail {
+            assert!(ui.detail < visible.len(), "{onde}: ficha {} numa lista de {}", ui.detail, visible.len());
+        }
+    }
+    match ui.focus {
+        Focus::Header(i) | Focus::Modes(i) => assert!(i < layout::HEADER_ITEMS, "{onde}: cabeçalho {i}"),
+        Focus::Sources(i) => assert!(i < layout::SOURCES.len(), "{onde}: aba {i}"),
+        _ => {}
+    }
+    assert!(ui.source_filter < layout::SOURCES.len(), "{onde}: filtro {}", ui.source_filter);
+    let n = layout::SettingsSection::ALL.len();
+    assert!(ui.settings_section < n, "{onde}: seção {}", ui.settings_section);
+    if ui.screen == layout::Screen::Settings && ui.settings_focus == settings_screen::Focus::Actions {
+        let total = settings_screen::action_count(layout::SettingsSection::ALL[ui.settings_section], ui);
+        assert!(total > 0, "{onde}: seção sem ações");
+        assert!(ui.settings_action < total, "{onde}: ação {} de {total}", ui.settings_action);
+    }
+    if ui.screen == layout::Screen::Console {
+        assert!(!ui.console.busy, "{onde}: console ocupado sem pedido nenhum");
+    }
+}
+
+fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<String>) {
+    let mut r = Sorteio(semente | 1);
+    let tamanhos = [0usize, 1, 2, 7, 50];
+    let (mut lib, mut visible) = biblioteca(tamanhos[r.ate(5) as usize]);
+    let grid = layout::Grid { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, columns: 6, cell_w: 200.0, cell_h: 300.0, rows: 3, ..unsafe { std::mem::zeroed() } };
+    let mut ui = UiState { screen: layout::Screen::Console, ..Default::default() };
+    let mut historico: Vec<String> = Vec::new();
+    for passo in 0..passos {
+        // De vez em quando a lista é refeita por baixo (a Steam chegou, um download terminou).
+        if r.ate(40) == 0 {
+            let marcas = marcar_foco(&ui, &lib, &visible);
+            let (l, v) = biblioteca(tamanhos[r.ate(5) as usize]);
+            lib = l; visible = v;
+            reencontrar_foco(&mut ui, &lib, &visible, marcas);
+            historico.push(format!("lista refeita: {}", visible.len()));
+        }
+        let p = aperto(&mut r);
+        historico.push(format!("{:?} {:?} ← {}", ui.screen, ui.focus, descrever(&p)));
+        if historico.len() > 25 { historico.remove(0); }
+        let jogos = visible.len().min(6);
+        quadro(&p, &mut ui, &mut lib, &visible, &grid, jogos);
+        visto.insert(format!("{:?}", ui.screen));
+        if ui.keyboard.is_some() { visto.insert("teclado".into()); }
+        if ui.screen == layout::Screen::Settings && ui.settings_focus == settings_screen::Focus::Actions { visto.insert("ações das configurações".into()); }
+        conferir(&ui, &visible, &format!("semente {semente} passo {passo}\n  {}", historico.join("\n  ")));
+    }
+    // A SAÍDA: de onde parou, B (e o teclado fechado) leva ao Início em poucos apertos.
+    for _ in 0..12 {
+        if ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Home { return; }
+        let p = Pending { back: true, ..Default::default() };
+        quadro(&p, &mut ui, &mut lib, &visible, &grid, visible.len().min(6));
+        historico.push(format!("B → {:?} {:?} teclado={}", ui.screen, ui.console.page, ui.keyboard.is_some()));
+    }
+    panic!("semente {semente}: doze B e não voltou ao Início\n  {}", historico.join("\n  "));
+}
+
+fn descrever(p: &Pending) -> String {
+    let mut s = String::new();
+    for (nome, n) in [("↑", p.up), ("↓", p.down), ("←", p.left), ("→", p.right)] { if n > 0 { s += &format!("{nome}{n} "); } }
+    for (nome, b) in [("A", p.accept), ("B", p.back), ("X", p.favorite), ("Y", p.toggle_search), ("LB", p.tab_prev), ("RB", p.tab_next), ("LT", p.filter_prev), ("RT", p.filter_next)] { if b { s += nome; s += " "; } }
+    if !p.typed.is_empty() { s += &format!("digitou {:?}", p.typed); }
+    s
+}
+
+#[test]
+fn macaco_do_controle() {
+    let rodadas: u64 = std::env::var("VITRINE_MACACO_RODADAS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let mut visto = std::collections::BTreeSet::new();
+    for semente in 1..=rodadas {
+        partida(semente.wrapping_mul(0x9E37_79B9_7F4A_7C15), 200, &mut visto);
+    }
+    // O macaco tem de passar por todas as telas deste teste, senão ele não prova nada.
+    for tela in ["Console", "Library", "Detail", "Downloads", "Settings", "teclado", "ações das configurações"] {
+        assert!(visto.contains(tela), "o macaco nunca chegou em {tela}: {visto:?}");
+    }
+}
+
+#[test]
+fn um_botao_por_quadro_na_ordem() {
+    use input::{Direction as D, Kind as K};
+    let vazio = Pending::default();
+    assert!(!quadro_ocupado(&vazio, K::Accept), "o primeiro botão entra");
+    let andou = Pending { right: 2, ..Default::default() };
+    assert!(!quadro_ocupado(&andou, K::Move(D::Right)), "segurar o direcional soma");
+    assert!(quadro_ocupado(&andou, K::Accept), "A depois de andar espera o quadro seguinte");
+    let confirmou = Pending { accept: true, ..Default::default() };
+    assert!(quadro_ocupado(&confirmou, K::Accept), "dois A são dois quadros, duas letras");
+    assert!(quadro_ocupado(&confirmou, K::Move(D::Right)), "→ depois do A não muda onde o A caiu");
+    assert!(!quadro_ocupado(&confirmou, K::Guide), "o Guia nunca espera");
+}

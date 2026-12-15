@@ -519,6 +519,11 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
         }
     }
 }
+#[cfg(test)]
+pub(crate) fn switch_extra_publico(nome: &str) -> bool {
+    switch_extra(nome)
+}
+
 /// Update (`…800`) ou DLC de Switch, pelo Title ID do nome ou pela marca do repack.
 /// Abertos sozinhos não são jogo: o emulador os aplica sobre o jogo base.
 fn switch_extra(nome: &str) -> bool {
@@ -526,14 +531,19 @@ fn switch_extra(nome: &str) -> bool {
     if ["[upd", "[update", "[dlc", "(update", "(dlc"].iter().any(|m| n.contains(m)) {
         return true;
     }
+    // Por bytes, não por `&str`: um nome com acento ou árabe faria o corte cair
+    // no meio de um caractere e derrubar o painel inteiro na varredura.
     let b = n.as_bytes();
     (0..b.len().saturating_sub(15)).any(|i| {
-        let parte = &n[i..i + 16];
+        let parte = &b[i..i + 16];
         let borda = (i == 0 || !b[i - 1].is_ascii_hexdigit()) && b.get(i + 16).is_none_or(|c| !c.is_ascii_hexdigit());
         borda
-            && (parte.starts_with("01") || parte.starts_with("04"))
-            && parte.bytes().all(|c| c.is_ascii_hexdigit())
-            && u64::from_str_radix(parte, 16).is_ok_and(|id| id & 0xFFF != 0)
+            && (parte.starts_with(b"01") || parte.starts_with(b"04"))
+            && parte.iter().all(u8::is_ascii_hexdigit)
+            && std::str::from_utf8(parte)
+                .ok()
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                .is_some_and(|id| id & 0xFFF != 0)
     })
 }
 
@@ -1409,6 +1419,31 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nome com letras de mais de um byte não pode derrubar a varredura.
+    /// O primeiro é o arquivo real do DRIVE Rally (Unity) que fechava o painel
+    /// a cada abertura na 1.19.10.
+    #[test]
+    fn switch_extra_aceita_nome_nao_ascii() {
+        assert!(!switch_extra("localization-string-tables-arabic-العربية_assets_all.bundle"));
+        assert!(!switch_extra("لعبة العربية الكاملة والنهائية للعبة.nsp"));
+        assert!(!switch_extra("Pokémon Édition Spéciale Complète.nsp"));
+        assert!(switch_extra("لعبة 0100A0D004FB0800 تحديث.nsp"));
+        assert!(!switch_extra("لعبة 0100A0D004FB0000.nsp"));
+    }
+
+    /// O caminho da thread de downloads: a pasta de um jogo Unity com a tradução
+    /// árabe é varrida, não vira clássico e não derruba nada.
+    #[test]
+    fn has_rom_em_jogo_unity_com_traducao_arabe() {
+        let dir = std::env::temp_dir().join(format!("vitrine-unity-arabe-{}", std::process::id()));
+        let fundo = dir.join("DRIVERally_Data/StreamingAssets/aa/StandaloneWindows64");
+        std::fs::create_dir_all(&fundo).unwrap();
+        std::fs::write(fundo.join("localization-string-tables-arabic-العربية_assets_all.bundle"), b"x").unwrap();
+        std::fs::write(dir.join("DRIVE Rally.exe"), b"MZ").unwrap();
+        assert_eq!(has_rom(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn classifies_installed_files_and_keeps_paths_as_single_arguments() {
         let dir =

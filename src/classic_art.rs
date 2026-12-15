@@ -269,7 +269,7 @@ fn switch_title_id(path: &Path) -> Option<u64> {
     String::from_utf8_lossy(&names)
         .split('\0')
         .filter(|n| n.to_ascii_lowercase().ends_with(".tik") && n.len() == 36)
-        .find_map(|n| hex16(&n[..16]))
+        .find_map(|n| n.get(..16).and_then(|h| hex16(h)))
         .map(base)
 }
 
@@ -302,7 +302,7 @@ async fn switch_cover(client: &reqwest::Client, id: u64) -> Option<Vec<u8>> {
     for doc in &docs {
         let codes = doc["product_code_txt"].as_array().into_iter().flatten().filter_map(|c| c.as_str());
         for code in codes.filter(|c| c.len() == 9 && c.starts_with("HAC")) {
-            let short = &code[4..];
+            let Some(short) = code.get(4..) else { continue };
             if !short.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 continue;
             }
