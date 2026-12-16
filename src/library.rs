@@ -109,6 +109,27 @@ pub struct Library {
     /// O console do jogo ("PlayStation 2", "Nintendo Switch"), vazio nos de PC. É o que
     /// manda o jogo do catálogo para a aba Clássicos e o que o filtro de console dela lê.
     pub plataforma: Vec<&'static str>,
+    /// O cartão de console que também tem versão de PC nas fontes (Half-Life 2, Hades II):
+    /// aparece nos Clássicos e no Catálogo.
+    pub tambem_pc: Vec<bool>,
+    /// O jogo na Steam (zero: não sei). É por ele que as listas (`listas.rs`) acham o jogo.
+    pub appid: Vec<u32>,
+    /// Quanto o jogo vale na ordem escolhida para o Catálogo, e o número que a capa mostra
+    /// nela (a nota). Calculados em `ordenar_catalogo`, uma vez por troca.
+    pub peso: Vec<u32>,
+    pub selo: Vec<u8>,
+}
+
+/// O nome reduzido a um número, só com letras e algarismos, sem caixa: "Sekiro™: Shadows Die
+/// Twice" e "Sekiro Shadows Die Twice" dão o mesmo. `None` quando não sobra nada.
+fn so_as_letras(nome: &str) -> Option<u64> {
+    let mut soma = 0xcbf2_9ce4_8422_2325u64;
+    let mut letras = 0;
+    for c in nome.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase) {
+        soma = (soma ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        letras += 1;
+    }
+    (letras > 0).then_some(soma)
 }
 
 /// O nome do console a partir do código que a fonte do catálogo usa ("ns", "ps2",
@@ -174,7 +195,8 @@ impl Library {
         out.unlocked[n] = self.unlocked[i]; out.total[n] = self.total[i];
         out.cover[n] = self.cover[i]; out.baixando[n] = self.baixando[i];
         out.set_cover_key(n, self.cover_key(i)); out.set_target(n, self.target(i));
-        out.plataforma[n] = self.plataforma[i];
+        out.plataforma[n] = self.plataforma[i]; out.tambem_pc[n] = self.tambem_pc[i];
+        out.appid[n] = self.appid[i]; out.peso[n] = self.peso[i]; out.selo[n] = self.selo[i];
     }
     pub fn len(&self) -> usize {
         self.title_span.len()
@@ -202,6 +224,10 @@ impl Library {
         self.target_span.clear();
         self.baixando.clear();
         self.plataforma.clear();
+        self.tambem_pc.clear();
+        self.appid.clear();
+        self.peso.clear();
+        self.selo.clear();
     }
 
     pub fn push(&mut self, title: &str, source: Source, minutes: u32, title_id: u64) -> usize {
@@ -223,6 +249,10 @@ impl Library {
         self.target_span.push((0, 0));
         self.baixando.push(SEM_DOWNLOAD);
         self.plataforma.push("");
+        self.tambem_pc.push(false);
+        self.appid.push(if source == Source::Steam { title_id as u32 } else { 0 });
+        self.peso.push(0);
+        self.selo.push(0);
 
         self.title_span.len() - 1
     }
@@ -283,18 +313,21 @@ impl Library {
                     || self.title(i).to_ascii_lowercase().contains(&needle);
                 /* A biblioteca reúne instalações; o catálogo só entra na sua aba. O JOGO DE
                  * CONSOLE DAS FONTES vai para os Clássicos, junto dos de emulador: o Catálogo
-                 * fica com os de PC. */
+                 * fica com os de PC. O que saiu para os dois aparece nos dois. */
                 let console_do_jogo = self.plataforma[i];
                 let by_source = match source {
                     None => self.source[i] != Source::Catalogue,
                     Some(Source::Classics) => self.source[i] == Source::Classics || (self.source[i] == Source::Catalogue && !console_do_jogo.is_empty()),
-                    Some(Source::Catalogue) => self.source[i] == Source::Catalogue && console_do_jogo.is_empty(),
+                    Some(Source::Catalogue) => self.source[i] == Source::Catalogue && (console_do_jogo.is_empty() || self.tambem_pc[i]),
                     Some(wanted) => self.source[i] == wanted,
                 };
                 let by_console = console.is_none_or(|c| console_do_jogo == c);
                 by_mode && by_text && by_source && by_console
             })
             .collect();
+        // O Catálogo sai na ordem escolhida. A ordenação é estável: quem empata (e quem não
+        // tem o dado) continua em ordem alfabética.
+        if source == Some(Source::Catalogue) { visible.sort_by_key(|&i| std::cmp::Reverse(self.peso[i as usize])); }
         if mode==Mode::Recent{visible.sort_by_key(|&i|std::cmp::Reverse(self.last_played[i as usize]));}
         visible
     }
@@ -316,6 +349,46 @@ impl Library {
             }
             Source::Classics => !alvo.is_empty(),
             Source::Recomp => !alvo.is_empty(),
+        }
+    }
+
+    /// O jogo instalado sem número da Steam (local, Xbox) ganha o do jogo de mesmo nome no
+    /// catálogo. Devolve quantos jogos da pessoa têm número.
+    ///
+    /// O catálogo tem mais de cem mil títulos e isto roda no laço: cada um custa uma passada
+    /// pelas letras, sem alocar, e só quando falta número em algum jogo da pessoa.
+    pub fn casar_com_o_catalogo(&mut self) -> usize {
+        let mut faltam: std::collections::HashMap<u64, Vec<usize>> = Default::default();
+        let mut com_numero = 0;
+        for i in 0..self.len() {
+            if self.source[i] == Source::Catalogue { continue; }
+            if self.appid[i] > 0 { com_numero += 1; }
+            else if matches!(self.source[i], Source::Local | Source::Xbox) {
+                if let Some(nome) = so_as_letras(self.title(i)) { faltam.entry(nome).or_default().push(i); }
+            }
+        }
+        if !faltam.is_empty() {
+            for i in 0..self.len() {
+                if self.source[i] != Source::Catalogue || self.appid[i] == 0 { continue; }
+                let Some(donos) = so_as_letras(self.title(i)).and_then(|nome| faltam.remove(&nome)) else { continue };
+                for dono in donos {
+                    self.appid[dono] = self.appid[i];
+                    com_numero += 1;
+                }
+                if faltam.is_empty() { break; }
+            }
+        }
+        com_numero
+    }
+
+    /// Recalcula o peso e o selo dos jogos do catálogo para a ordem escolhida.
+    pub fn ordenar_catalogo(&mut self, ordem: crate::listas::Ordem, dados: &crate::listas::Dados) {
+        let hoje = crate::listas::hoje();
+        for i in 0..self.len() {
+            if self.source[i] == Source::Catalogue {
+                self.peso[i] = dados.valor(ordem, self.appid[i], hoje);
+                self.selo[i] = dados.selo(ordem, self.appid[i]);
+            }
         }
     }
 
@@ -479,6 +552,25 @@ mod consoles {
         assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Catalogue), None)), vec![pc]);
         assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Classics), None)), vec![ps2, ns, rom]);
         assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Classics), Some("PlayStation 2"))), vec![ps2, rom]);
+        // O de Switch que também tem versão de PC está nos dois lugares.
+        lib.tambem_pc[ns] = true;
+        assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Catalogue), None)).len(), 2);
+        assert!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Classics), None)).contains(&ns));
+        lib.tambem_pc[ns] = false;
+        // A ordem escolhida vale só para o Catálogo; empate e quem não tem o dado, de A a Z.
+        let abc = [lib.push("Abzu", Source::Catalogue, 0, 0), lib.push("Braid", Source::Catalogue, 0, 0)];
+        lib.peso[pc] = 7;
+        let ordem = lib.sorted_by_title();
+        let grade = |lib: &Library| lib.filtered(&ordem, "", Mode::All, Some(Source::Catalogue), None).into_iter().map(|i| i as usize).collect::<Vec<_>>();
+        assert_eq!(grade(&lib), vec![pc, abc[0], abc[1]]);
+        lib.peso[pc] = 0;
+        assert_eq!(grade(&lib), vec![abc[0], abc[1], pc]);
+        // O jogo local ganha o número do mesmo nome no catálogo; o que não está lá, não.
+        let meu = lib.push("BRAID™", Source::Local, 0, 0);
+        let so_meu = lib.push("Jogo que só eu tenho", Source::Local, 0, 0);
+        lib.appid[abc[1]] = 26800;
+        assert_eq!(lib.casar_com_o_catalogo(), 1);
+        assert_eq!((lib.appid[meu], lib.appid[so_meu]), (26800, 0));
         assert_eq!(console_do_codigo("PC"), "");
         assert_eq!(console_do_codigo("psx_psp"), "PSP");
         assert_eq!(console_do_codigo("Sega Mega Drive/Genesis"), "Mega Drive");

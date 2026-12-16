@@ -121,7 +121,7 @@ externos depende do assistente e do aplicativo.
 
     A          abre o jogo / confirma
     B          volta
-    X          favorita  (nas configuracoes: atualizar as fontes)
+    X          favorita; no Catalogo, ordena  (nas configuracoes: atualizar as fontes)
     Y          abre a busca, com teclado na tela
     LB / RB    troca de fonte  (nas configuracoes: liga e desliga o som)
     LT / RT    troca de filtro: tudo, favoritos, recentes

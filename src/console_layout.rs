@@ -4,6 +4,7 @@ use crate::{
     console_model::{Page, PowerAction},
     layout::{Fonts, Quad, QuadList, UiState},
     library::{Library, Source},
+    listas::Prateleira,
     settings_screen::symbol,
     system_icons as icon,
     text::{Atlas, Font},
@@ -19,6 +20,7 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
     ui.home_games.fill(u32::MAX);
     ui.home_count = 0;
     ui.home_installed = 0;
+    ui.home_lista = ui.prateleira;
     let active = (!ui.running_target.is_empty())
         .then(|| {
             (0..lib.len())
@@ -26,7 +28,8 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         })
         .flatten();
     ui.home_running = active.map_or(u32::MAX, |i| i as u32);
-    if let Some(i) = active {
+    let recentes = ui.prateleira == Prateleira::Recentes;
+    if let Some(i) = active.filter(|_| recentes) {
         ui.home_games[0] = i as u32;
         ui.home_count = 1;
     }
@@ -36,7 +39,7 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         let index=i as usize;
         if lib.source[index]==Source::Catalogue||lib.target(index).is_empty(){continue;}
         ui.home_installed+=1;
-        if Some(index)==active{continue;}
+        if !recentes||Some(index)==active{continue;}
         let mut at=pinned;
         while at<ui.home_count && lib.last_played[ui.home_games[at] as usize]>=lib.last_played[index]{at+=1;}
         if at>=PRATELEIRA{continue;}
@@ -44,8 +47,68 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         for slot in (at+1..=end).rev(){ui.home_games[slot]=ui.home_games[slot-1];}
         ui.home_games[at]=i;ui.home_count=(ui.home_count+1).min(PRATELEIRA);
     }
+    if !recentes { encher_com_a_lista(ui, lib); }
     if ui.console.row == 2 {
         ui.console.selected = ui.console.selected.min(ui.home_count.saturating_sub(1));
+    }
+    if ui.home_count == 0 { ui.console.cheia = false; }
+}
+
+/// As vagas da prateleira com a lista escolhida, na ordem dela. O jogo que a pessoa tem
+/// vale mais que o mesmo jogo no catálogo; o que não está em nenhum dos dois não aparece.
+fn encher_com_a_lista(ui: &mut UiState, lib: &Library) {
+    let listas = ui.listas.clone();
+    let lugar: std::collections::HashMap<u32, usize> =
+        listas.da_prateleira(ui.prateleira).iter().enumerate().rev().map(|(n, a)| (*a, n)).collect();
+    if lugar.is_empty() { return; }
+    let mut achados = vec![u32::MAX; listas.da_prateleira(ui.prateleira).len()];
+    for i in 0..lib.len() {
+        if lib.appid[i] == 0 || lib.target(i).is_empty() { continue; }
+        let Some(&n) = lugar.get(&lib.appid[i]) else { continue };
+        let do_catalogo = lib.source[i] == Source::Catalogue;
+        // Sem capa, o cartão do catálogo não diz nada do sofá.
+        if do_catalogo && lib.cover_key(i).is_empty() { continue; }
+        let antes = achados[n];
+        if antes == u32::MAX || (!do_catalogo && lib.source[antes as usize] == Source::Catalogue) { achados[n] = i as u32; }
+    }
+    for id in achados.into_iter().filter(|&i| i != u32::MAX).take(PRATELEIRA) {
+        ui.home_games[ui.home_count] = id;
+        ui.home_count += 1;
+    }
+}
+
+/// LT e RT (ou o clique no nome): a prateleira mostra outra lista, do começo.
+pub fn trocar_prateleira(ui: &mut UiState, lib: &Library, order: &[u32], qual: Prateleira) {
+    ui.prateleira = qual;
+    refresh_home(ui, lib, order);
+    ui.console.pick = 0;
+    if ui.console.row == 2 {
+        ui.console.selected = 0;
+        // Lista vazia: o foco não fica numa capa que não existe.
+        if ui.home_count == 0 { ui.console.row = 1; }
+    }
+}
+
+/// LB e RB: a capa ao lado, com a arte na tela inteira. Depois da última capa vem a
+/// primeira da lista seguinte, pulando as vazias.
+pub fn passar_capa(ui: &mut UiState, lib: &Library, order: &[u32], lado: i8) {
+    let atual = if ui.console.row == 2 { ui.console.selected } else { ui.console.pick }.min(ui.home_count.saturating_sub(1));
+    let alvo = atual as i32 + lado.signum() as i32;
+    let slot = if (0..ui.home_count as i32).contains(&alvo) {
+        alvo as usize
+    } else {
+        for _ in Prateleira::TODAS {
+            let vizinha = ui.prateleira.andar(lado.signum() as i32);
+            trocar_prateleira(ui, lib, order, vizinha);
+            if ui.home_count > 0 { break; }
+        }
+        if lado > 0 { 0 } else { ui.home_count.saturating_sub(1) }
+    };
+    ui.console.cheia = ui.home_count > 0;
+    if ui.console.cheia {
+        ui.console.row = 2;
+        ui.console.selected = slot;
+        ui.console.pick = slot;
     }
 }
 
@@ -92,6 +155,15 @@ pub(crate) fn button(
         glass::letra(if enabled { glass::TEXT } else { glass::FAINT }, calor));
 }
 
+/// Escreve num espaço da pilha: a Home é desenhada a cada quadro e não aloca por número.
+fn escrito<'a>(buf: &'a mut [u8], args: std::fmt::Arguments) -> &'a str {
+    use std::io::Write;
+    let mut c = std::io::Cursor::new(&mut buf[..]);
+    let _ = c.write_fmt(args);
+    let n = c.position() as usize;
+    std::str::from_utf8(&buf[..n]).unwrap_or("")
+}
+
 /// A HOME.
 ///
 /// A arte do jogo em destaque ocupa a tela inteira, e o destaque é sempre o jogo em
@@ -130,7 +202,11 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     // A arte larga é 1536×496: cobrindo a tela inteira ela seria ampliada mais de duas
     // vezes e ficaria borrada. Ocupando o alto da tela, a ampliação cai para ~1,5×, e a
     // base funde no preto, onde fica a prateleira.
-    let art_h = (h * 0.76).round();
+    // NA TELA CHEIA (LB e RB) ela cresce até o pé, e a arte grande entra por cima.
+    let cheia = ui.console.cheia;
+    let c = m.cheia.get(if cheia { 1. } else { 0. });
+    let some = 1. - c;
+    let art_h = motion::mix(h * 0.76, h, c).round();
     // Enquanto a arte larga do jogo novo não chegou (ou acende), a capa DELE faz a base:
     // o fundo nunca fica com a arte do jogo anterior parada.
     if !ui.home_hero || m.hero_swap.running() {
@@ -144,9 +220,12 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     }
     // A arte anterior sumindo e a do jogo em destaque acendendo, cada uma na sua vaga.
     let _ = list.hero_art(ui, 0., 0., w, art_h, 1.0, 0.70, 0.);
+    let nitida = c * m.arte_cheia.get(if ui.arte_de != 0 && ui.arte_de == ui.home_appid { 1. } else { 0. });
+    if nitida > 0.001 { list.arte_cheia(0., 0., w, art_h, nitida); }
     // Leitura: escuro à esquerda, desvanecendo até passar do meio; base fundindo no preto.
-    list.ramp(0., 0., (w * 0.66).round(), art_h, alpha(ink, 0.90), alpha(ink, 0.0), 0.);
-    list.shade(0., art_h * 0.36, w, art_h * 0.64 + 1., ink, 0.);
+    list.ramp(0., 0., (w * 0.66).round(), art_h, alpha(ink, motion::mix(0.90, 0.45, c)), alpha(ink, 0.0), 0.);
+    let sombra = art_h * motion::mix(0.36, 0.52, c);
+    list.shade(0., sombra, w, art_h - sombra + 1., alpha(ink, motion::mix(1., 0.92, c)), 0.);
     list.rect(0., art_h, w, h - art_h, ink, 0.);
 
     /* ---------------- topo: marca, menu, perfil ---------------- */
@@ -215,7 +294,7 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         ui.console.row = 0;
         ui.console.selected = i;
     };
-    for i in 0..8 {
+    for i in 0..if cheia { 0 } else { 8 } {
         list.alvo_foco(xs[i], top, ws[i], bar_h, row == 0 && ui.console.selected == i, ao_menu, i);
     }
     for i in 0..7 {
@@ -246,7 +325,8 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     }
     list.text_centered_y(body, tag_x + col_w + s(30.), top, bar_h, &ui.console_clock, tinta7);
     let p = m.console_in.ease(0., motion::SECTION_IN);
-    list.shift_fade(at_top, 0., -(1.0 - p) * s(16.), p);
+    list.shift_fade(at_top, 0., -(1.0 - p) * s(16.) - c * s(60.), p * some);
+    if c > 0.999 { list.apagar(at_top); }
 
     /* ---------------- destaque ---------------- */
     let fp = m.feature_in.ease(0., motion::FEATURE_IN);
@@ -272,12 +352,13 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         }
     }
     // A frase da loja, em até duas linhas.
+    let no_catalogo = game.is_some_and(|i| lib.source[i] == Source::Catalogue);
     let blurb = if running {
         "O jogo continua aberto."
     } else if let Some(info) = info.filter(|i| !i.description.is_empty()) {
         info.description.as_str()
     } else if game.is_some() {
-        "Pronto para jogar."
+        if no_catalogo { "Disponível no Catálogo." } else { "Pronto para jogar." }
     } else {
         "Instale um jogo, ou escolha um no Catálogo, e ele aparece aqui."
     };
@@ -285,8 +366,9 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     let fatos_h = if game.is_some() { tiny_b.line_height + s(6.) } else { 0. };
     let meta_h = if meta.is_empty() { 0. } else { tiny.line_height + s(4.) };
     // O bloco cresce para cima: o pé dele fica sempre no mesmo lugar, junto do botão.
-    let by = s(556.);
-    let mut y = by - s(26.) - body.line_height * frase.len() as f32 - s(14.) - meta_h - fatos_h - titulo_h;
+    // Na tela cheia ele desce até a legenda, sem a frase e sem o botão: a arte é o assunto.
+    let by = motion::mix(s(556.), h - s(72.), c);
+    let mut y = by - s(26.) - (body.line_height * frase.len() as f32 + s(14.)) * some - meta_h - fatos_h - titulo_h;
     if curto {
         list.text(big, tx - s(4.), y, name, glass::TEXT);
     } else {
@@ -298,24 +380,28 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     if let Some(i) = game {
         let mut cx = tx;
         let sep = s(26.);
-        cx += list.text(tiny_b, cx, y, if running { "Aberto agora" } else { "Instalado" }, if running { glass::BRASA } else { glass::TEXT }) + sep;
-        cx += list.text(tiny_b, cx, y, lib.source[i].label(), glass::TEXT) + sep;
-        if let Some(info) = info {
-            if info.metacritic > 0 {
-                let mut nota = [0u8; 16];
-                let txt = {
-                    use std::io::Write;
-                    let mut c = std::io::Cursor::new(&mut nota[..]);
-                    let _ = write!(c, "Metacritic {}", info.metacritic);
-                    let n = c.position() as usize;
-                    std::str::from_utf8(&nota[..n]).unwrap_or("")
-                };
-                let cor = match info.metacritic { 75.. => t.green, 50.. => t.yellow, _ => t.red };
-                cx += list.text(tiny_b, cx, y, txt, cor) + sep;
-            }
-            if info.controller == 2 {
-                list.text(tiny_b, cx, y, "Suporte total a controle", glass::TEXT);
-            }
+        cx += list.text(tiny_b, cx, y, if running { "Aberto agora" } else if no_catalogo { "No Catálogo" } else { "Instalado" }, if running { glass::BRASA } else { glass::TEXT }) + sep;
+        if !no_catalogo { cx += list.text(tiny_b, cx, y, lib.source[i].label(), glass::TEXT) + sep; }
+        let nota = ui.listas.notas.get(&lib.appid[i]).copied().unwrap_or_default();
+        let critica = info.map_or(0, |i| i.metacritic as u32).max(nota.meta as u32);
+        let mut buf = [0u8; 64];
+        if let Some(p) = ui.precos.get(&lib.appid[i]).filter(|p| no_catalogo && !p.agora.is_empty()) {
+            cx += list.text(tiny_b, cx, y, &p.agora, glass::TEXT) + if p.desconto.is_empty() { sep } else { s(10.) };
+            if !p.desconto.is_empty() { cx += list.text(tiny_b, cx, y, escrito(&mut buf, format_args!("{} (era {})", p.desconto, p.antes)), t.green) + sep; }
+        }
+        if critica > 0 {
+            let cor = match critica { 75.. => t.green, 50.. => t.yellow, _ => t.red };
+            cx += list.text(tiny_b, cx, y, escrito(&mut buf, format_args!("Metacritic {critica}")), cor) + sep;
+        }
+        if nota.total > 0 {
+            cx += list.text(tiny_b, cx, y, escrito(&mut buf, format_args!("{}% positivas na Steam", nota.pct)), glass::TEXT) + sep;
+        }
+        if ui.prateleira == Prateleira::Lancamentos && nota.data > 0 {
+            let (ano, mes, dia) = (nota.data / 10_000, nota.data / 100 % 100, nota.data % 100);
+            cx += list.text(tiny_b, cx, y, escrito(&mut buf, format_args!("Saiu em {dia:02}/{mes:02}/{ano}")), glass::TEXT) + sep;
+        }
+        if info.is_some_and(|i| i.controller == 2) {
+            list.text(tiny_b, cx, y, "Suporte total a controle", glass::TEXT);
         }
         y += fatos_h;
     }
@@ -324,8 +410,8 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         y += meta_h;
     }
     y += s(10.);
-    for line in frase.iter() {
-        list.text(body, tx, y, line, glass::SOFT);
+    for line in frase.iter().filter(|_| some > 0.02) {
+        list.text(body, tx, y, line, alpha(glass::SOFT, glass::SOFT[3] * some * some));
         y += body.line_height;
     }
     list.shift_fade(at, (1.0 - fp) * s(40.) * m.feature_dir, 0., fp);
@@ -341,33 +427,46 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     list.rect(tx, by, bw, bh, alpha(glass::CHAPA_ALTA, 0.96), bh);
     glass::lens(list, tx, by, bw, bh, bh, hero_on);
     list.prompt(forte, ui, tx + s(30.), by + (bh - forte.line_height) * 0.5, action, glass::letra(glass::TEXT, hero_on));
-    list.alvo_foco(tx, by, bw, bh, row == 1, |ui, _| {
+    if !cheia { list.alvo_foco(tx, by, bw, bh, row == 1, |ui, _| {
         if ui.console.row == 2 { ui.console.pick = ui.console.selected; }
         ui.console.row = 1;
         ui.console.selected = 0;
-    }, 0);
+    }, 0); }
     let k = 1.0 + 0.04 * hero_on - if row == 1 { 0.06 * press } else { 0. };
     list.scale_from(at_btn, tx, by + bh * 0.5, k);
+    list.shift_fade(at_btn, 0., 0., some);
+    if c > 0.999 { list.apagar(at_btn); }
     let p = enter(0);
     list.shift_fade(at, 0., lift(p), p);
 
     /* ---------------- prateleira ---------------- */
-    let at = list.mark();
+    let estante = list.mark();
     let label_y = s(654.);
-    if ui.home_count > 0 {
-        list.text(forte, x0, label_y, "Jogados recentemente", glass::TEXT);
+    /* AS LISTAS DA PRATELEIRA, pelo nome, entre os gatilhos que as trocam. */
+    {
+        let mut lx = x0;
+        let gatilho = |list: &mut QuadList, x: f32, qual: &str| list.prompt(tiny, ui, x, label_y + (forte.line_height - tiny.line_height) * 0.5, qual, glass::FAINT);
+        lx += gatilho(list, lx, "[LT]") + s(18.);
+        for (n, qual) in Prateleira::TODAS.into_iter().enumerate() {
+            let aqui = qual == ui.prateleira;
+            let lw = list.text(forte, lx, label_y, qual.nome(), if aqui { glass::TEXT } else { glass::FAINT });
+            if aqui { list.rect(lx, label_y + forte.line_height + s(1.), lw, s(4.), glass::BRASA, s(2.)); }
+            if !cheia { list.alvo_agir(lx - s(14.), label_y - s(8.), lw + s(28.), forte.line_height + s(16.), |ui, i| ui.prateleira = Prateleira::TODAS[i], n); }
+            lx += lw + s(34.);
+        }
+        gatilho(list, lx - s(12.), "[RT]");
         let mut buf = [0u8; 40];
-        let count = {
-            use std::io::Write;
-            let mut c = std::io::Cursor::new(&mut buf[..]);
-            let _ = write!(c, "{} na biblioteca", ui.home_installed);
-            let k = c.position() as usize;
-            std::str::from_utf8(&buf[..k]).unwrap_or("")
+        let conta = match ui.prateleira {
+            Prateleira::Recentes if ui.home_count == 0 => "",
+            Prateleira::Recentes => escrito(&mut buf, format_args!("{} na biblioteca", ui.home_installed)),
+            Prateleira::Jogados => "na Steam, agora",
+            Prateleira::Lancamentos => "dos últimos dois meses",
+            Prateleira::Melhores => "pela crítica do Metacritic",
         };
-        list.text(tiny, x0 + s(1760.) - tiny.measure(count), label_y + s(3.), count, glass::FAINT);
+        list.text(tiny, x0 + s(1760.) - tiny.measure(conta), label_y + s(3.), conta, glass::FAINT);
     }
     let p = enter(1);
-    list.shift_fade(at, 0., lift(p), p);
+    list.shift_fade(estante, 0., lift(p), p);
     let cards_y = s(710.);
     let cw = s(196.);
     let ch = s(294.);
@@ -380,12 +479,15 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         let at = list.mark();
         let cx = x0 + pos as f32 * (cw + gap);
         let focused = row == 2 && ui.console.selected == pos;
-        list.alvo_foco(cx, cards_y, cw, ch, focused, |ui, i| { ui.console.row = 2; ui.console.selected = i; }, pos);
+        if !cheia { list.alvo_foco(cx, cards_y, cw, ch, focused, |ui, i| { ui.console.row = 2; ui.console.selected = i; }, pos); }
         let e = m.shelf[pos].get(if focused { 1. } else { 0. });
         if lib.cover[i] >= 0 {
             list.cover_fill(cx, cards_y, cw, ch, lib.cover[i] as u32, radius);
         } else {
             crate::library_screen::capa_sem_arte(list, forte, lib.title(i), cx, cards_y, cw, ch, radius, scale);
+        }
+        if let Some(p) = ui.precos.get(&lib.appid[i]).filter(|_| lib.source[i] == Source::Catalogue) {
+            crate::library_screen::preco(list, t, small_b, p, cx + s(8.), cards_y + ch - s(8.), cw - s(16.), scale);
         }
         // Com o foco na prateleira, as outras capas recuam.
         list.rect(cx, cards_y, cw, ch, alpha(ink, 0.45 * shelf_on * (1.0 - e)), radius);
@@ -411,16 +513,34 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         list.bordered(rx, ry, rw, rh, crate::theme::TRANSPARENT, alpha(glass::BRASA, shelf_on), s(5.), radius * k + s(7.));
     }
     if ui.home_count == 0 {
-        text(list, body, x0, cards_y, "Os jogos que você abrir ficam aqui, do mais recente para o mais antigo.", s(1500.), glass::SOFT);
+        let recado = match ui.prateleira {
+            Prateleira::Recentes => "Os jogos que você abrir ficam aqui, do mais recente para o mais antigo.",
+            _ => "Esta lista mostra os jogos do Catálogo, e ainda não chegou nenhum dela. Na primeira vez leva alguns minutos.",
+        };
+        text(list, body, x0, cards_y, recado, s(1700.), glass::SOFT);
     }
+    list.shift_fade(estante, 0., c * s(90.), some);
+    if c > 0.999 { list.apagar(estante); }
 
     /* ---------------- legendas ---------------- */
     let at = list.mark();
     let fy = h - s(44.);
     let mut px = x0;
-    px += list.prompt(small, ui, px, fy, "[A] Abrir", glass::SOFT) + s(28.);
-    px += list.prompt(small, ui, px, fy, "[B] Voltar", glass::SOFT) + s(28.);
-    list.text(small, px, fy, "Botão Xbox: menu rápido. Segure para trocar de aplicativo.", glass::FAINT);
+    if cheia {
+        px += list.prompt(small, ui, px, fy, "[LB] [RB] Trocar de jogo", glass::TEXT) + s(28.);
+        px += list.prompt(small, ui, px, fy, "[A] Ver jogo", glass::TEXT) + s(28.);
+        px += list.prompt(small, ui, px, fy, "[LT] [RT] Trocar de lista", glass::TEXT) + s(28.);
+        list.prompt(small, ui, px, fy, "[B] Voltar", glass::TEXT);
+        // De que lista é, e em que capa dela está.
+        let mut buf = [0u8; 80];
+        let onde = escrito(&mut buf, format_args!("{}  ·  {} de {}", ui.prateleira.nome(), ui.console.selected + 1, ui.home_count));
+        list.text(small_b, x0 + s(1760.) - small_b.measure(onde), fy, onde, glass::TEXT);
+    } else {
+        px += list.prompt(small, ui, px, fy, "[A] Abrir", glass::SOFT) + s(28.);
+        px += list.prompt(small, ui, px, fy, "[LB] [RB] Ver os jogos em tela cheia", glass::SOFT) + s(28.);
+        px += list.prompt(small, ui, px, fy, "[B] Voltar", glass::SOFT) + s(28.);
+        list.text(small, px, fy, "Botão Xbox: menu rápido. Segure para trocar de aplicativo.", glass::FAINT);
+    }
     let p = enter(9);
     list.shift_fade(at, 0., 0., p);
 }
@@ -1038,6 +1158,44 @@ mod tests {
         lib.clear();
         refresh_home(&mut ui, &lib, &[]);
         assert_eq!(ui.home_count, 0);
+    }
+    #[test]
+    fn a_lista_da_prateleira_prefere_o_que_a_pessoa_tem_e_as_capas_passam_de_uma_para_a_outra() {
+        let mut lib = Library::default();
+        let mut novo = |nome: &str, source, appid: u32, capa: &str| {
+            let i = lib.push(nome, source, 0, 0);
+            lib.set_target(i, &format!("alvo-{nome}-{}", i));
+            lib.set_cover_key(i, capa);
+            lib.appid[i] = appid;
+            i as u32
+        };
+        let _do_catalogo = novo("Hades", Source::Catalogue, 3, "capa");
+        let meu = novo("Hades", Source::Local, 3, "");
+        let outro = novo("Balatro", Source::Catalogue, 1, "capa");
+        novo("Sem capa", Source::Catalogue, 4, "");
+        let mut ui = UiState::default();
+        ui.listas = std::sync::Arc::new(crate::listas::Dados::de_teste(&[4, 3, 77, 1], &[]));
+        let order = lib.sorted_by_title();
+        refresh_home(&mut ui, &lib, &order);
+        assert_eq!((ui.home_count, ui.home_games[0]), (1, meu), "os recentes continuam só com o que é da pessoa");
+        // RB na única capa dos recentes: a primeira da lista seguinte, em tela cheia.
+        passar_capa(&mut ui, &lib, &order, 1);
+        assert_eq!((ui.prateleira, ui.console.cheia, ui.console.row), (Prateleira::Jogados, true, 2));
+        assert_eq!(ui.home_games[..ui.home_count], [meu, outro]);
+        passar_capa(&mut ui, &lib, &order, 1);
+        assert_eq!(ui.console.selected, 1);
+        // As outras duas listas estão vazias: pula as duas e volta aos recentes.
+        passar_capa(&mut ui, &lib, &order, 1);
+        assert_eq!((ui.prateleira, ui.console.selected), (Prateleira::Recentes, 0));
+        passar_capa(&mut ui, &lib, &order, -1);
+        assert_eq!((ui.prateleira, ui.console.selected), (Prateleira::Jogados, 1), "para trás entra pela última");
+        // Uma lista vazia escolhida no gatilho não deixa o foco numa capa que não existe.
+        trocar_prateleira(&mut ui, &lib, &order, Prateleira::Melhores);
+        assert_eq!((ui.home_count, ui.console.row, ui.console.cheia), (0, 1, false));
+        // Sem jogo nenhum, LB e RB não abrem tela cheia vazia.
+        let vazia = Library::default();
+        passar_capa(&mut ui, &vazia, &[], 1);
+        assert!(!ui.console.cheia && ui.home_count == 0);
     }
     #[test]
     fn an_external_game_never_uses_another_games_cover() {

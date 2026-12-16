@@ -580,25 +580,28 @@ unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: 
 /* A textura na placa                                                 */
 /* ------------------------------------------------------------------ */
 
-/// Uma textura BGRA de 1280×720 e o buffer de envio dela, mapeado de vez. O laço
+/// Uma textura BGRA (1280×720 na ficha) e o buffer de envio dela, mapeado de vez. O laço
 /// espera a placa no fim de todo quadro, então um buffer só nunca é sobrescrito
 /// enquanto a placa ainda lê dele.
 pub struct MediaTexture {
     texture: ID3D12Resource,
     upload: ID3D12Resource,
     mapped: *mut u8,
+    w: u32,
+    h: u32,
 }
 
 impl MediaTexture {
-    pub unsafe fn new(device: &ID3D12Device, srv: D3D12_CPU_DESCRIPTOR_HANDLE) -> windows::core::Result<Self> {
+    /// A largura tem que ser múltipla de 64: é o alinhamento de linha que o envio exige.
+    pub unsafe fn new(device: &ID3D12Device, srv: D3D12_CPU_DESCRIPTOR_HANDLE, w: u32, h: u32) -> windows::core::Result<Self> {
         let mut texture: Option<ID3D12Resource> = None;
         device.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             D3D12_HEAP_FLAG_NONE,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: W as u64,
-                Height: H,
+                Width: w as u64,
+                Height: h,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -621,18 +624,19 @@ impl MediaTexture {
             }),
             srv,
         );
-        let upload = crate::create_upload_buffer(device, (PITCH * H as usize) as u64)?;
+        let upload = crate::create_upload_buffer(device, w as u64 * 4 * h as u64)?;
         let mut mapped = std::ptr::null_mut();
         upload.Map(0, None, Some(&mut mapped))?;
-        Ok(Self { texture, upload, mapped: mapped as *mut u8 })
+        Ok(Self { texture, upload, mapped: mapped as *mut u8, w, h })
     }
 
     /// Copia um quadro BGRA de W×H para a textura, na lista de comandos do quadro.
     pub unsafe fn upload(&mut self, cmd: &ID3D12GraphicsCommandList, bgra: &[u8]) {
-        if bgra.len() < PITCH * H as usize || self.mapped.is_null() {
+        let bytes = (self.w * 4 * self.h) as usize;
+        if bgra.len() < bytes || self.mapped.is_null() {
             return;
         }
-        std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.mapped, PITCH * H as usize);
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.mapped, bytes);
         cmd.ResourceBarrier(&[crate::barrier(&self.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
         let source = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::ManuallyDrop::new(Some(self.upload.clone())),
@@ -640,7 +644,7 @@ impl MediaTexture {
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_B8G8R8A8_UNORM, Width: W, Height: H, Depth: 1, RowPitch: PITCH as u32 },
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_B8G8R8A8_UNORM, Width: self.w, Height: self.h, Depth: 1, RowPitch: self.w * 4 },
                 },
             },
         };

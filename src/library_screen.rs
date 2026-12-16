@@ -253,6 +253,20 @@ pub fn top_bar(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
         let micro = atlas.font(fonts.micro);
         list.prompt(micro, ui, right + w - dica - 22.0 * s, y + (h - micro.line_height) * 0.5, "[RT]", glass::SOFT);
     }
+    // No Catálogo, a ordem escolhida, no mesmo lugar: X ou o clique abre a lista.
+    if ui.screen == Screen::Library && ui.source_filter == layout::ABA_CATALOGO {
+        let body = atlas.font(fonts.sub);
+        let micro = atlas.font(fonts.micro);
+        let nome = ui.ordem_catalogo.nome();
+        let dica = 30.0 * s;
+        let w = h * 0.42 + body.measure(nome) + 18.0 * s + dica + 22.0 * s;
+        right -= gap + w;
+        list.alvo_agir(right, y, w, h, |ui, _| ui.seletor_pedido = true, 0);
+        glass::panel(list, right, y, w, h, h * 0.5, s);
+        glass::lens(list, right, y, w, h, h * 0.5, if ui.seletor_console { 0.5 } else { 0.0 });
+        list.text(body, right + h * 0.42, y + (h - body.line_height) * 0.5, nome, glass::TEXT);
+        list.prompt(micro, ui, right + w - dica - 22.0 * s, y + (h - micro.line_height) * 0.5, "[X]", glass::SOFT);
+    }
     let _ = theme;
 }
 
@@ -361,20 +375,22 @@ pub fn draw_library(
         scrollbar(list, &g, view, f);
     }
 
-    if ui.seletor_console && ui.source_filter == layout::ABA_CLASSICOS {
+    if ui.seletor_console && layout::seletor_e_da_aba(ui) {
         seletor_de_console(list, atlas, fonts, ui, width, height, light, s);
-        footer(list, atlas, fonts, ui, f, height, light, "[A] Escolher   [B] Fechar   [DPAD] Andar   [RT] Fechar");
+        footer(list, atlas, fonts, ui, f, height, light, "[A] Escolher   [B] Fechar   [DPAD] Andar");
         return;
     }
     let legendas = if ui.source_filter == layout::ABA_CLASSICOS {
         "[A] Abrir   [Y] Buscar   [RT] Escolher console   [LB] [RB] Abas   [MENU] Ajustes"
+    } else if ui.source_filter == layout::ABA_CATALOGO {
+        "[A] Abrir   [X] Ordenar   [Y] Buscar   [LB] [RB] Abas   [LT] [RT] Página   [MENU] Ajustes"
     } else {
         "[A] Abrir   [Y] Buscar   [LB] [RB] Abas   [MENU] Ajustes"
     };
     footer(list, atlas, fonts, ui, f, height, light, legendas);
 }
 
-/// A lista de consoles da aba Clássicos, por cima da grade: o console e quantos jogos
+/// A lista de consoles da aba Clássicos (ou a das ordens, no Catálogo), por cima da grade: o console e quantos jogos
 /// tem, com a lente na linha em foco. Doze linhas à vista; a janela anda com o foco.
 #[allow(clippy::too_many_arguments)]
 fn seletor_de_console(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32, light: Color, s: f32) {
@@ -391,8 +407,13 @@ fn seletor_de_console(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &Ui
     // A grade apaga por trás, e o painel acende com a luz da casa.
     list.rect(0.0, 0.0, width, height, alpha(glass::INK, 0.72), 0.0);
     list.rect(x, y, w, h, glass::CHAPA, 30.0 * s);
-    list.text(title, x + 40.0 * s, y + 36.0 * s, "Escolher console", glass::TEXT);
-    let sub = format!("{} consoles · a aba mostra só os jogos do escolhido", n.saturating_sub(1));
+    let ordens = ui.source_filter == layout::ABA_CATALOGO;
+    list.text(title, x + 40.0 * s, y + 36.0 * s, if ordens { "Ordenar por" } else { "Escolher console" }, glass::TEXT);
+    let sub = if ordens {
+        "A ordem fica guardada e vale para o Catálogo inteiro".to_string()
+    } else {
+        format!("{} consoles · a aba mostra só os jogos do escolhido", n.saturating_sub(1))
+    };
     text(list, micro, x + 40.0 * s, y + 36.0 * s + title.line_height + 6.0 * s, &sub, w - 80.0 * s, glass::SOFT);
     let sel = ui.seletor_sel.min(n.saturating_sub(1));
     let primeira = sel.saturating_sub(linhas / 2).min(n.saturating_sub(linhas));
@@ -404,23 +425,17 @@ fn seletor_de_console(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &Ui
         if foco {
             glass::lens(list, rx, ly, rw, row_h, row_h * 0.5, 1.0);
         }
-        list.alvo_agir(rx, ly, rw, row_h, |ui, i| {
-            if let Some(&(c, _)) = ui.seletor_lista.get(i) {
-                ui.console_classicos = c;
-                ui.seletor_console = false;
-                ui.selected = 0;
-                ui.scroll = 0.0;
-            }
-        }, k);
-        let marcado = *console == ui.console_classicos;
+        list.alvo_agir(rx, ly, rw, row_h, layout::escolher_no_seletor, k);
+        let ordem = crate::listas::Ordem::TODAS.get(k).copied().filter(|_| ordens);
+        let marcado = if ordens { ordem == Some(ui.ordem_catalogo) } else { *console == ui.console_classicos };
         let tinta = if foco { glass::TINTA } else if marcado { glass::TEXT } else { glass::SOFT };
         let nome = console.unwrap_or("Todos os consoles");
         let glyph = 22.0 * s;
         let icone = if marcado { icon::CHECK } else { icon::GAME };
-        symbol(list, atlas.font(fonts.system_icons), icone, rx + 24.0 * s, ly + (row_h - glyph) * 0.5, glyph,
-            if foco { glass::TINTA } else if marcado { light } else { glass::FAINT });
+        if marcado || !ordens { symbol(list, atlas.font(fonts.system_icons), icone, rx + 24.0 * s, ly + (row_h - glyph) * 0.5, glyph,
+            if foco { glass::TINTA } else if marcado { light } else { glass::FAINT }); }
         text(list, body, rx + 24.0 * s + glyph + 16.0 * s, ly + (row_h - body.line_height) * 0.5, nome, rw - 220.0 * s, tinta);
-        let numero = layout::thousands(*quantos as u32);
+        let numero = ordem.map_or_else(|| layout::thousands(*quantos as u32), |o| o.explica().to_string());
         let nw = micro.measure(&numero);
         list.text(micro, rx + rw - 28.0 * s - nw, ly + (row_h - micro.line_height) * 0.5, &numero, if foco { glass::TINTA } else { glass::FAINT });
     }
@@ -557,7 +572,7 @@ fn tiles(
             let video = (grid_focus && ui.grid_preview == Some(slot) && slot == ui.selected && ui.media_ready)
                 .then(|| m.media_in.ease(0.0, motion::MEDIA_IN))
                 .unwrap_or(0.0);
-            tile(list, theme, atlas, fonts, library, game, x, y, cover_w, cover_h, s, focus, playing, art, video);
+            tile(list, theme, atlas, fonts, library, game, x, y, cover_w, cover_h, s, focus, playing, art, video, ui);
             // O seletor segue o ponteiro pelas capas. Enquanto é o mouse que leva, a
             // grade não rola atrás do foco (`foco_do_mouse`): senão fugiria dele.
             list.alvo_foco(x, y, cover_w, cover_h, grid_focus && slot == ui.selected, |ui, i| { ui.focus = Focus::Grid; ui.selected = i; ui.foco_do_mouse = true; }, slot);
@@ -620,7 +635,7 @@ fn tiles(
 fn tile(
     list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, library: &Library, game: usize,
     x: f32, y: f32, w: f32, h: f32, s: f32, focus: f32, playing: bool, (art, antes): (f32, i32),
-    video: f32,
+    video: f32, ui: &UiState,
 ) {
     let r = 14.0 * s;
     let start = list.mark();
@@ -666,6 +681,14 @@ fn tile(
 
     let micro = atlas.font(fonts.micro_bold);
     let ph = micro.line_height + 8.0 * s;
+    // O preço, no pé da capa. Some com o trailer (o nome do jogo vai ali) e com o download.
+    if library.source[game] == crate::library::Source::Catalogue && baixando > 100 && video < 1.0 {
+        if let Some(p) = ui.precos.get(&library.appid[game]) {
+            let at = list.mark();
+            preco(list, theme, micro, p, x + 9.0 * s, y + h - 9.0 * s, w - 18.0 * s, s);
+            list.shift_fade(at, 0.0, 0.0, 1.0 - video);
+        }
+    }
     let completion = if playing { Completion::Playing } else { library.completion[game] };
     if baixando <= 100 {
         etiqueta(list, micro, x + 9.0 * s, y + 9.0 * s, ph, "Baixando", glass::BRASA, s);
@@ -677,6 +700,16 @@ fn tile(
             _ => glass::FAINT,
         };
         etiqueta(list, micro, x + 9.0 * s, y + 9.0 * s, ph, completion_word(completion), color, s);
+    } else if library.selo[game] > 0 {
+        // A nota por que o Catálogo está ordenado, na cor de boa, média ou ruim.
+        let n = library.selo[game];
+        let color = match n { 75.. => theme.green, 50.. => theme.yellow, _ => theme.red };
+        let mut buf = [0u8; 10];
+        let cheio = digits(&mut buf, n as u32).len();
+        let mut txt = [0u8; 4];
+        txt[..cheio].copy_from_slice(&digits(&mut buf, n as u32).as_bytes()[..cheio]);
+        let fim = if ui.ordem_catalogo == crate::listas::Ordem::Avaliacoes { txt[cheio] = b'%'; cheio + 1 } else { cheio };
+        etiqueta(list, micro, x + 9.0 * s, y + 9.0 * s, ph, std::str::from_utf8(&txt[..fim]).unwrap_or(""), color, s);
     }
     if library.favorite[game] {
         let d = 34.0 * s;
@@ -685,6 +718,30 @@ fn tile(
         symbol(list, atlas.font(fonts.system_icons), icon::HEART_FILL, bx + d * 0.22, by + d * 0.22, d * 0.56, theme.red);
     }
     list.scale_from(start, x + w * 0.5, y + h * 0.5, 1.0 + LIFT * focus);
+}
+
+/// O preço do jogo numa etiqueta que se apoia em `pe`: "-50% R$ 74,95", o desconto em verde.
+/// Quando os dois não cabem em `max`, o desconto sobe para a linha de cima.
+pub(crate) fn preco(list: &mut QuadList, theme: &Theme, font: &Font, p: &crate::precos::Preco, x: f32, pe: f32, max: f32, s: f32) {
+    if p.agora.is_empty() { return; }
+    let h = font.line_height + 8.0 * s;
+    let y = pe - h;
+    let pad = 10.0 * s;
+    let dw = if p.desconto.is_empty() { 0.0 } else { font.measure(&p.desconto) + pad * 2.0 };
+    let pw = font.measure(&p.agora) + pad * 2.0;
+    if dw + pw > max {
+        list.rect(x, y - h - 4.0 * s, dw, h, theme.green, 6.0 * s);
+        list.text(font, x + pad, y - h, &p.desconto, glass::INK);
+        list.rect(x, y, pw, h, alpha(glass::INK, 0.90), 6.0 * s);
+        list.text(font, x + pad, y + 4.0 * s, &p.agora, glass::TEXT);
+        return;
+    }
+    list.rect(x, y, dw + pw, h, alpha(glass::INK, 0.90), 6.0 * s);
+    if dw > 0.0 {
+        list.rect(x, y, dw, h, theme.green, 6.0 * s);
+        list.text(font, x + pad, y + 4.0 * s, &p.desconto, glass::INK);
+    }
+    list.text(font, x + dw + pad, y + 4.0 * s, &p.agora, glass::TEXT);
 }
 
 /// A capa enquanto a arte não chegou (ou não existe): o nome, grande, no alto de uma

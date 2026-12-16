@@ -21,27 +21,28 @@ pub struct Nomes {
 
 pub fn nomes(plataforma_lb: &str) -> Nomes {
     let (metacritic, hltb, exophase): (&[&str], &[&str], &[&str]) = match plataforma_lb {
-        "Sony Playstation" => (&["PlayStation"], &["PlayStation"], &["PS1", "PlayStation"]),
-        "Sony Playstation 2" => (&["PlayStation 2"], &["PlayStation 2"], &["PS2"]),
+        // Sem nome no Exophase: as conquistas destes vêm do RetroAchievements (`conquistas_retro`).
+        "Sony Playstation" => (&["PlayStation"], &["PlayStation"], &[]),
+        "Sony Playstation 2" => (&["PlayStation 2"], &["PlayStation 2"], &[]),
         "Sony Playstation 3" => (&["PlayStation 3"], &["PlayStation 3"], &["PS3"]),
         "Sony Playstation 4" => (&["PlayStation 4"], &["PlayStation 4"], &["PS4"]),
         "Sony Playstation 5" => (&["PlayStation 5"], &["PlayStation 5"], &["PS5"]),
-        "Sony PSP" => (&["PSP"], &["PlayStation Portable"], &["PSP"]),
+        "Sony PSP" => (&["PSP"], &["PlayStation Portable"], &[]),
         "Sony Playstation Vita" => (&["PlayStation Vita"], &["PlayStation Vita"], &["PS Vita"]),
         "Nintendo Switch" => (&["Nintendo Switch"], &["Nintendo Switch"], &[]),
         "Nintendo Switch 2" => (&["Nintendo Switch 2"], &["Nintendo Switch 2"], &[]),
-        "Nintendo Wii" => (&["Wii"], &["Wii"], &["Wii"]),
+        "Nintendo Wii" => (&["Wii"], &["Wii"], &[]),
         "Nintendo Wii U" => (&["Wii U"], &["Wii U"], &["Wii U"]),
-        "Nintendo GameCube" => (&["GameCube"], &["GameCube"], &["GameCube"]),
-        "Nintendo 64" => (&["Nintendo 64"], &["Nintendo 64"], &["N64", "Nintendo 64"]),
-        "Nintendo DS" => (&["DS"], &["Nintendo DS"], &["NDS", "Nintendo DS"]),
+        "Nintendo GameCube" => (&["GameCube"], &["GameCube"], &[]),
+        "Nintendo 64" => (&["Nintendo 64"], &["Nintendo 64"], &[]),
+        "Nintendo DS" => (&["DS"], &["Nintendo DS"], &[]),
         "Nintendo 3DS" => (&["3DS"], &["Nintendo 3DS"], &["3DS"]),
-        "Nintendo Game Boy Advance" => (&["Game Boy Advance"], &["Game Boy Advance"], &["GBA"]),
-        "Super Nintendo Entertainment System" => (&["Super Nintendo"], &["Super Nintendo"], &["SNES"]),
+        "Nintendo Game Boy Advance" => (&["Game Boy Advance"], &["Game Boy Advance"], &[]),
+        "Super Nintendo Entertainment System" => (&["Super Nintendo"], &["Super Nintendo"], &[]),
         "Microsoft Xbox" => (&["Xbox"], &["Xbox"], &["Xbox"]),
         "Microsoft Xbox 360" => (&["Xbox 360"], &["Xbox 360"], &["Xbox 360"]),
         "Microsoft Xbox One" => (&["Xbox One"], &["Xbox One"], &["Xbox One"]),
-        "Sega Dreamcast" => (&["Dreamcast"], &["Dreamcast"], &["Dreamcast"]),
+        "Sega Dreamcast" => (&["Dreamcast"], &["Dreamcast"], &[]),
         "Windows" => (&["PC"], &["PC"], &["PC", "Steam"]),
         _ => (&[], &[], &[]),
     };
@@ -173,16 +174,20 @@ fn curl(url: &str, consulta: Option<(&str, &str)>) -> Option<Vec<u8>> {
     (saida.status.success() && !saida.stdout.is_empty()).then_some(saida.stdout)
 }
 
-pub async fn conquistas(nome: &str, plataformas: &[&str]) -> Vec<Conquista> {
-    if plataformas.is_empty() { return Vec::new(); }
+/// `None` quando o Exophase não respondeu (ele barra o Tungsten de vez em quando): isso não
+/// é "o jogo não tem conquistas" e não pode ficar guardado como se fosse.
+pub async fn conquistas(nome: &str, plataformas: &[&str]) -> Option<Vec<Conquista>> {
+    if plataformas.is_empty() { return Some(Vec::new()); }
     let (nome, plataformas) = (nome.to_string(), plataformas.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = plataformas.iter().map(String::as_str).collect();
         let busca = curl("https://api.exophase.com/public/archive/games?sort=added", Some(("q", &nome)))?;
-        let (url, _) = escolher_exophase(&busca, &nome, &refs)?;
+        // A barreira anti-robô dele é uma página, e não a resposta da busca.
+        serde_json::from_slice::<serde_json::Value>(&busca).ok()?;
+        let Some((url, _)) = escolher_exophase(&busca, &nome, &refs) else { return Some(Vec::new()) };
         let pagina = curl(&url, None)?;
         Some(ler_conquistas(&String::from_utf8_lossy(&pagina)))
-    }).await.ok().flatten().unwrap_or_default()
+    }).await.ok().flatten()
 }
 
 #[cfg(test)]

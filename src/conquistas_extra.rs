@@ -29,7 +29,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime};
 
-fn http_get(url: &str) -> Option<Vec<u8>> {
+pub(crate) fn http_get(url: &str) -> Option<Vec<u8>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     runtime.block_on(async {
         let client = reqwest::Client::builder()
@@ -44,7 +44,7 @@ fn http_get(url: &str) -> Option<Vec<u8>> {
 
 const USER_AGENT: &str = concat!("Vitrine/", env!("CARGO_PKG_VERSION"), " (Windows; rcheevos)");
 
-fn percent(text: &str) -> String {
+pub(crate) fn percent(text: &str) -> String {
     let mut out = String::new();
     for b in text.as_bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(b) {
@@ -713,7 +713,7 @@ impl Drop for RepackWatch {
 /* RetroAchievements                                                  */
 /* ------------------------------------------------------------------ */
 
-const RA: &str = "https://retroachievements.org/dorequest.php";
+pub(crate) const RA: &str = "https://retroachievements.org/dorequest.php";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RaSession {

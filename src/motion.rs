@@ -427,6 +427,9 @@ pub struct Motion {
     pub feature_dir: f32,
     seen_feature: u32,
     seen_feature_slot: usize,
+    /// A Home abrindo para a arte em tela cheia (LB e RB), e a arte grande acendendo nela.
+    pub cheia: Follow,
+    pub arte_cheia: Follow,
     /// A arte grande da Home chegou: acende e assenta.
     pub home_art_in: Clock,
     seen_home_art: bool,
@@ -546,6 +549,8 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
     let console_pick = ui.console.pick;
     let confirm_yes = ui.console.confirm_yes;
     let home_count = ui.home_count;
+    let cheia = if ui.console.cheia { 1.0 } else { 0.0 };
+    let arte_cheia = if ui.arte_de != 0 && ui.arte_de == ui.home_appid { 1.0 } else { 0.0 };
     let home_feature = ui.home_feature;
     let home_art = ui.home_hero;
     let media_seen = (ui.media_ready, ui.media_index);
@@ -812,6 +817,8 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                     card.snap(if console_row == 2 && i == console_selected { 1.0 } else { 0.0 });
                 }
                 m.shelf_ring.snap(if console_row == 2 { console_selected as f32 } else { 0.0 });
+                m.cheia.snap(cheia);
+                m.arte_cheia.snap(arte_cheia);
                 m.seen_feature = home_feature;
                 m.seen_home_art = home_art;
             }
@@ -828,6 +835,9 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
                 }
             }
             moving |= m.feature_in.step(dt, FEATURE_IN);
+            moving |= m.cheia.step(cheia, EMPHASIS_RATE, dt, 0.002);
+            // Sai depressa: a arte do jogo novo só sobe à placa quando a velha sumiu.
+            moving |= m.arte_cheia.step(arte_cheia, if arte_cheia > 0.5 { 12.0 } else { 26.0 }, dt, 0.01);
             moving |= m.console_in.step(dt, SCREEN_IN + STAGGER * 6.0);
             moving |= m.list.step(list_target, FOCUS_RATE, dt, 0.002);
             moving |= m.list_scroll.step(list_start, SCROLL_RATE, dt, 0.002);

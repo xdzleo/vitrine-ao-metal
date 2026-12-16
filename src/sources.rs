@@ -482,6 +482,15 @@ pub struct Entry {
     pub platform: String,
 }
 
+impl Entry {
+    /// Alguma fonte tem a versão de PC. Um cartão junta as versões de todas as fontes, e
+    /// uma só de console bastava para o Half-Life 2 sumir do Catálogo.
+    pub fn tem_pc(&self) -> bool {
+        let pc = |p: &str| crate::library::console_do_codigo(p).is_empty();
+        pc(&self.platform) || self.options.iter().any(|o| pc(&o.platform))
+    }
+}
+
 /// Uma opção de download de um jogo do catálogo.
 #[derive(Clone, Debug, Default)]
 pub struct DownloadOption {
@@ -1524,6 +1533,9 @@ fn gravar_buscas(raiz: &std::path::Path, buscas: &serde_json::Map<String, serde_
 }
 
 fn aprender_buscas(index: &mut crate::steam::Index, raiz: &std::path::Path) {
+    // A lista da Steam não traz o GTA V de 2015, e na loja ele virou "Legacy": a busca pelo
+    // nome só acha o Enhanced, que é outro produto.
+    index.aprender("Grand Theft Auto V", 271590, "Grand Theft Auto V");
     for (titulo, achado) in ler_buscas(raiz) {
         if let (Some(id), Some(nome)) = (achado[0].as_u64(), achado[1].as_str()) {
             if id != 0 {
@@ -2293,6 +2305,13 @@ fn same_game_from_many_sources_becomes_one_card_with_options() {
     let indie = games.iter().find(|g| g.title == "Jogo Indie Sem Steam").unwrap();
     assert!(indie.cover_url.is_empty());
     assert_eq!(indie.options.len(), 2);
+    assert!(hk.tem_pc());
+    let console = |de: &str| Source::parse(format!(r#"{{"name":"{de}","downloads":[{{"title":"Hollow Knight","platform":"ns","uris":["https://gofile.io/d/y"]}}]}}"#).as_bytes()).unwrap();
+    let so_switch = group_by_game(&[console("A")], Some(&index));
+    assert_eq!((so_switch[0].platform.as_str(), so_switch[0].tem_pc()), ("ns", false));
+    let pc = Source::parse(br#"{"name":"B","downloads":[{"title":"Hollow Knight v1.5","uris":["https://gofile.io/d/z"]}]}"#).unwrap();
+    let os_dois = group_by_game(&[console("A"), pc], Some(&index));
+    assert_eq!((os_dois.len(), os_dois[0].platform.as_str(), os_dois[0].tem_pc()), (1, "ns", true));
 }
 
 #[cfg(test)]
@@ -2371,10 +2390,14 @@ pub struct GameInfo {
     /// A lista inteira de conquistas que veio de fora da Steam (Exophase): nome, descrição,
     /// ícone e quantos por cento dos jogadores têm.
     pub lista_conquistas: Vec<(String, String, String, f32)>,
+    /// O Exophase respondeu. Sem isto, lista vazia é "não deu para saber", e a ficha aberta
+    /// depois de uma hora pergunta de novo.
+    #[serde(default)]
+    pub conquistas_vistas: bool,
 }
 
 /// A chave que o próprio site do Metacritic usa para ler o servidor dele.
-const METACRITIC_CHAVE: &str = "1MOZgmNFxvmljaQR1X9KAij9Mo4xAY3u";
+pub(crate) const METACRITIC_CHAVE: &str = "1MOZgmNFxvmljaQR1X9KAij9Mo4xAY3u";
 
 /// O nome do jogo no Metacritic, a partir do link da loja Steam
 /// (`https://www.metacritic.com/game/pc/sekiro-shadows-die-twice?ftag=…`).
@@ -2523,6 +2546,8 @@ pub(crate) async fn extras_de_console(client: &reqwest::Client, info: &mut GameI
         aplicar_metacritic_em(info, jogo.as_deref(), usuarios.as_deref(), Some(&nome), nomes.metacritic);
     }
     info.hltb = hltb;
+    info.conquistas_vistas = conquistas.is_some();
+    let conquistas = conquistas.unwrap_or_default();
     info.achievements_total = conquistas.len() as u32;
     info.achievements = conquistas.iter().take(12).map(|(n, _, i, _)| (n.clone(), i.clone())).collect();
     info.lista_conquistas = conquistas;
@@ -2757,6 +2782,29 @@ pub fn ficha_guardada(appid: u32) -> Option<GameInfo> {
     Some(info)
 }
 
+/// AS AVALIAÇÕES VÊM DE OUTRO PEDIDO, que a loja recusa bem antes do da ficha. Recusado, a
+/// ficha completa era gravada sem elas por cima da do lote, que as tinha: de 53 mil fichas,
+/// 358 ficaram com avaliações.
+fn manter_avaliacoes(nova: &mut GameInfo, antes: Option<&GameInfo>) {
+    if let Some(antes) = antes.filter(|a| nova.reviews_total == 0 && a.reviews_total > 0) {
+        nova.reviews.clone_from(&antes.reviews);
+        nova.reviews_pct = antes.reviews_pct;
+        nova.reviews_total = antes.reviews_total;
+    }
+}
+
+#[test]
+fn a_ficha_completa_nao_apaga_as_avaliacoes_do_lote() {
+    let lote = GameInfo { reviews: "Muito positivas".into(), reviews_pct: 93, reviews_total: 835_865, parcial: true, ..Default::default() };
+    let mut sem = GameInfo { metacritic: 94, ..Default::default() };
+    manter_avaliacoes(&mut sem, Some(&lote));
+    assert_eq!((sem.reviews.as_str(), sem.reviews_pct, sem.reviews_total, sem.metacritic, sem.parcial), ("Muito positivas", 93, 835_865, 94, false));
+    let mut com = GameInfo { reviews_pct: 95, reviews_total: 9, ..Default::default() };
+    manter_avaliacoes(&mut com, Some(&lote));
+    assert_eq!(com.reviews_total, 9, "a resposta da loja vale mais");
+    manter_avaliacoes(&mut com, None);
+}
+
 /// O que a loja respondeu sobre um jogo.
 enum Baixada {
     Ficha(GameInfo),
@@ -2816,8 +2864,14 @@ async fn nomes_das_tags(client: &reqwest::Client) -> std::collections::HashMap<u
 
 /// "1/out./2020", como a loja escreve, a partir do instante Unix.
 fn data_da_loja(segundos: i64) -> (String, String) {
-    // Dias desde 1970 para ano, mês e dia (algoritmo de Howard Hinnant).
-    let z = segundos.div_euclid(86_400) + 719_468;
+    let (ano, mes, dia) = dia_civil(segundos.div_euclid(86_400));
+    const MESES: [&str; 12] = ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."];
+    (format!("{dia}/{}/{ano}", MESES[(mes - 1) as usize]), ano.to_string())
+}
+
+/// Dias desde 1970 para (ano, mês, dia) (algoritmo de Howard Hinnant).
+pub(crate) fn dia_civil(dias: i64) -> (i64, i64, i64) {
+    let z = dias + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -2825,9 +2879,7 @@ fn data_da_loja(segundos: i64) -> (String, String) {
     let mp = (5 * doy + 2) / 153;
     let dia = doy - (153 * mp + 2) / 5 + 1;
     let mes = if mp < 10 { mp + 3 } else { mp - 9 };
-    let ano = yoe + era * 400 + if mes <= 2 { 1 } else { 0 };
-    const MESES: [&str; 12] = ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."];
-    (format!("{dia}/{}/{ano}", MESES[(mes - 1) as usize]), ano.to_string())
+    (yoe + era * 400 + if mes <= 2 { 1 } else { 0 }, mes, dia)
 }
 
 /// As fichas de muitos jogos num pedido só (`IStoreBrowseService/GetItems`, até 150 por
@@ -2999,15 +3051,20 @@ fn aquecer(
                 continue;
             }
             let arquivo = pasta.join(format!("{id}.json"));
-            let guardada: Option<GameInfo> = std::fs::read(&arquivo).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|g| !g.parcial);
+            let lida: Option<GameInfo> = std::fs::read(&arquivo).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok());
+            let (guardada, do_lote) = match lida {
+                Some(g) if g.parcial => (None, Some(g)),
+                g => (g, None),
+            };
             let info = match guardada {
                 Some(info) => info,
                 None => {
                     let resposta = baixar_ficha(&client, id).await;
                     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                     match resposta {
-                        Baixada::Ficha(info) => {
+                        Baixada::Ficha(mut info) => {
                             falhas = 0;
+                            manter_avaliacoes(&mut info, do_lote.as_ref());
                             let _ = std::fs::write(&arquivo, serde_json::to_vec(&info).unwrap_or_default());
                             let _ = prontas.send(info.clone());
                             crate::wake::notify();
@@ -3058,9 +3115,10 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
         let pasta = catalogue.root().join("detalhes-v3");
         let _ = std::fs::create_dir_all(&pasta);
         let guardada = pasta.join(format!("{appid}.json"));
-        let fresca = std::fs::metadata(&guardada).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|i| i.as_secs() < 7 * 24 * 3600);
-        if fresca {
-            if let Some(info) = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|i| i.extras) {
+        let idade = std::fs::metadata(&guardada).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(u64::MAX, |i| i.as_secs());
+        if idade < 7 * 24 * 3600 {
+            if let Some(info) = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|i| i.extras)
+                .filter(|i| i.conquistas_vistas || i.achievements_total > 0 || idade < 3600 || crate::extras_console::nomes(&i.plataforma).exophase.is_empty()) {
                 return Some(info);
             }
         }

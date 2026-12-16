@@ -374,6 +374,12 @@ impl<'a> QuadList<'a> {
         self.len = at.min(self.len);
     }
 
+    /// Tira da tela o que veio depois da marca, e do mouse também.
+    pub fn apagar(&mut self, at: usize) {
+        self.truncate(at);
+        ALVOS.with(|a| a.borrow_mut().retain(|alvo| alvo.quad < at));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -528,6 +534,11 @@ impl<'a> QuadList<'a> {
 
     /// A mídia da ficha (16:9) cobrindo o retângulo sem deformar, como `hero`.
     pub fn media(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32, focus_x: f32, radius: f32) {
+        self.media_da(x, y, w, h, opacity, focus_x, radius, 0.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn media_da(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32, focus_x: f32, radius: f32, textura: f32) {
         let art = 16.0 / 9.0;
         let area = w / h.max(1.0);
         let (mut u0, mut u1, mut v0, mut v1) = (0.0, 1.0, 0.0, 1.0);
@@ -545,9 +556,14 @@ impl<'a> QuadList<'a> {
             rect: [x, y, w, h],
             fill: [1.0, 1.0, 1.0, opacity],
             border: TRANSPARENT,
-            params: [radius, 0.0, mode::MEDIA, 0.0],
+            params: [radius, 0.0, mode::MEDIA, textura],
             uv: [u0, v0, u1, v1],
         });
+    }
+
+    /// A arte em tela cheia do Início (ver `arte_cheia.rs`): a mesma mídia, da outra textura.
+    pub fn arte_cheia(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
+        self.media_da(x, y, w, h, opacity, 0.66, 0.0, 1.0);
     }
 
     /// O fundo da tela inteira, calculado no shader.
@@ -752,12 +768,38 @@ pub const H_DOWNLOADS: usize = 5;
 pub const H_SETTINGS: usize = 6;
 pub const H_CONTA: usize = 7;
 
+/// O índice da aba Catálogo em `SOURCES`.
+pub const ABA_CATALOGO: usize = 3;
 /// O índice da aba Clássicos em `SOURCES`.
 pub const ABA_CLASSICOS: usize = 4;
 
 /// O filtro de console da aba aberta: só a aba Clássicos tem um.
 pub fn console_da_aba(ui: &UiState) -> Option<&'static str> {
     (ui.source_filter == ABA_CLASSICOS).then_some(ui.console_classicos).flatten()
+}
+
+/// A escolha numa linha da lista aberta pelo RT: a ordem no Catálogo, o console nos
+/// Clássicos. A grade recomeça do alto.
+pub fn escolher_no_seletor(ui: &mut UiState, linha: usize) {
+    if ui.source_filter == ABA_CATALOGO {
+        if let Some(&ordem) = crate::listas::Ordem::TODAS.get(linha) { ui.ordem_catalogo = ordem; }
+    } else if let Some(&(console, _)) = ui.seletor_lista.get(linha) {
+        ui.console_classicos = console;
+    }
+    ui.seletor_console = false;
+    ui.selected = 0;
+    ui.scroll = 0.0;
+}
+
+/// A lista montada é a desta aba? A dos consoles começa em "Todos" (`None`), e a das
+/// ordens não: trocar de aba com ela aberta não deixa a lista errada na tela.
+pub fn seletor_e_da_aba(ui: &UiState) -> bool {
+    let primeiro = ui.seletor_lista.first().map(|(nome, _)| nome.is_some());
+    match ui.source_filter {
+        ABA_CATALOGO => primeiro == Some(true),
+        ABA_CLASSICOS => primeiro == Some(false),
+        _ => false,
+    }
 }
 
 /// Os consoles que a aba Clássicos tem, com quantos jogos cada um, do que tem mais jogos
@@ -1278,6 +1320,11 @@ pub struct UiState {
     pub conquistas_lendo: bool,
     /// Por que a lista do menu rápido veio vazia (sem conta, sem appid…).
     pub conquistas_aviso: String,
+    /// As conquistas do jogo de console da ficha (ver `conquistas_retro`), o recado do
+    /// login feito dali, e o A pedindo para entrar.
+    pub retro: crate::conquistas_retro::Estado,
+    pub retro_recado: String,
+    pub retro_entrar: bool,
     /// As conquistas do jogo aberto funcionam? `None`: verificando (ou sem jogo).
     pub conquistas_estado: Option<Result<(), String>>,
     /// O Run da conta abre a Tungsten escondida no login.
@@ -1324,6 +1371,18 @@ pub struct UiState {
     /// As linhas da lista: o console (`None` é "Todos") e quantos jogos tem.
     pub seletor_lista: Vec<(Option<&'static str>, usize)>,
     pub seletor_sel: usize,
+    /// A ordem do Catálogo, a mesma lista do seletor (RT) na aba dele.
+    pub ordem_catalogo: crate::listas::Ordem,
+    /// Que jogos a prateleira do Início mostra (LT/RT), e os dados das listas.
+    pub prateleira: crate::listas::Prateleira,
+    /// A lista com que `home_games` foi montada: diferente da escolhida, falta remontar.
+    pub home_lista: crate::listas::Prateleira,
+    pub listas: std::sync::Arc<crate::listas::Dados>,
+    /// Os preços na Steam que já chegaram, por appid.
+    pub precos: crate::precos::Precos,
+    /// De que jogo (appid) é a arte grande que está na placa, e a do jogo em destaque.
+    pub arte_de: u32,
+    pub home_appid: u32,
     /// O jogo aberto tem ReShade na pasta: o menu rápido oferece o overlay dele.
     pub overlay_jogo: bool,
     /// O tamanho da pasta do jogo da ficha ("59,3 GB"); vazio enquanto soma.
@@ -1479,6 +1538,9 @@ impl Default for UiState {
             seguranca_armada: None,
             conquistas_lendo: false,
             conquistas_aviso: String::new(),
+            retro: Default::default(),
+            retro_recado: String::new(),
+            retro_entrar: false,
             conquistas_estado: None,
             inicia_com_windows: false,
             celular_ligado: false,
@@ -1502,6 +1564,13 @@ impl Default for UiState {
             seletor_pedido: false,
             seletor_lista: Vec::new(),
             seletor_sel: 0,
+            ordem_catalogo: Default::default(),
+            prateleira: Default::default(),
+            home_lista: Default::default(),
+            listas: Default::default(),
+            precos: Default::default(),
+            arte_de: 0,
+            home_appid: 0,
             overlay_jogo: false,
             detail_tamanho: String::new(),
             renodx: Default::default(),
@@ -1950,6 +2019,27 @@ fn detail(
     }
     y += micro.line_height + s(16.0);
 
+    // O preço na Steam, para o jogo que a pessoa não tem. Em promoção: o desconto, o preço
+    // cheio riscado e o de agora.
+    if let Some(p) = ui.precos.get(&library.appid[game]).filter(|p| source == Source::Catalogue && !p.agora.is_empty()) {
+        let row_h = s(34.0);
+        let mut x = left;
+        if !p.desconto.is_empty() {
+            let w = bold.measure(&p.desconto) + s(20.0);
+            list.rect(x, y, w, row_h, rgb_of(0x6fca8a), s(6.0));
+            list.text_centered_y(bold, x + s(10.0), y, row_h, &p.desconto, ink);
+            x += w + s(14.0);
+            let w = micro.measure(&p.antes);
+            list.text_centered_y(micro, x, y, row_h, &p.antes, soft);
+            list.rect(x - s(2.0), y + row_h * 0.5, w + s(4.0), s(2.0), soft, 0.0);
+            x += w + s(14.0);
+        }
+        list.text_centered_y(bold, x, y, row_h, &p.agora, white);
+        x += bold.measure(&p.agora) + s(10.0);
+        list.text_centered_y(micro, x, y, row_h, "na Steam", soft);
+        y += row_h + s(12.0);
+    }
+
     // Notas: Metacritic num quadrado sóbrio, avaliações em texto.
     if let Some(i) = info.filter(|i| i.metacritic > 0 || !i.reviews.is_empty()) {
         let row_h = s(34.0);
@@ -2193,7 +2283,7 @@ fn detail(
     let store_total = info.map(|i| i.achievements_total as usize).unwrap_or(0);
     let tabs: [String; 2] = [
         "Visão geral".to_string(),
-        if installed && !ui.achievements.is_empty() {
+        if (installed || ui.retro == crate::conquistas_retro::Estado::Pronto) && !ui.achievements.is_empty() {
             format!("Conquistas ({unlocked}/{})", ui.achievements.len())
         } else if store_total > 0 {
             format!("Conquistas ({store_total})")
@@ -2229,7 +2319,7 @@ fn detail(
     let at_area = list.mark();
     match ui.detail_tab {
         0 => overview_cards(list, theme, atlas, fonts, library, game, ui, left, area_y, area_w, area_h, scale),
-        _ => detail_achievements(list, theme, atlas, fonts, ui, installed, left, area_y, area_w, area_h, light, scale),
+        _ => detail_achievements(list, theme, atlas, fonts, ui, installed || ui.retro == crate::conquistas_retro::Estado::Pronto, left, area_y, area_w, area_h, light, scale),
     }
     let aba_p = m.aba_in.ease(0.0, crate::motion::ABA_IN);
     list.shift_fade(at_area, m.aba_dir * (1.0 - aba_p) * s(48.0), rise, info_p * aba_p);
@@ -2629,7 +2719,7 @@ fn overview_cards(
      * biblioteca que ainda não tem número próprio (nunca aberto) usa o total da loja,
      * em vez de sumir com o painel. */
     let da_loja = info.map(|i| i.achievements_total as usize).unwrap_or(0);
-    let (done, total, com_progresso) = if installed && !ui.achievements.is_empty() {
+    let (done, total, com_progresso) = if (installed || ui.retro == crate::conquistas_retro::Estado::Pronto) && !ui.achievements.is_empty() {
         (ui.achievements.iter().filter(|a| a.unlocked).count(), ui.achievements.len(), true)
     } else if installed && library.total[game] > 0 {
         (library.unlocked[game] as usize, library.total[game] as usize, true)
@@ -2739,7 +2829,7 @@ fn achievements_panel(
     let nw = list.text(value_font, x, yy, &placar, text_c);
     // A lista de fora da Steam (console, pelo Exophase) não é "na Steam".
     let fora = crate::launchbox_fichas::e_do_launchbox(ui.detail_appid);
-    let resto = if installed { "obtidas" } else if fora { "troféus e conquistas, pelo Exophase" } else { "na Steam" };
+    let resto = if installed { "obtidas" } else if fora { "troféus e conquistas" } else { "na Steam" };
     list.text(micro, x + nw + s(10.0), yy + value_font.ascent - micro.ascent, resto, soft);
     yy += value_font.line_height + s(8.0);
     if installed {
@@ -3144,7 +3234,21 @@ pub(crate) fn detail_achievements(
         } else {
             "Nenhuma conquista para mostrar".to_string()
         };
-        let hint = if store_total == 0 {
+        use crate::conquistas_retro::Estado as Retro;
+        let (msg, hint) = match ui.retro {
+            Retro::Buscando => ("Buscando as conquistas".to_string(), "No RetroAchievements."),
+            Retro::PedeConta => ("Este jogo tem conquistas no RetroAchievements".to_string(),
+                if ui.retro_recado.is_empty() { "Entre com a sua conta para ver a lista e o que você já tem. A conta é grátis, em retroachievements.org." } else { ui.retro_recado.as_str() }),
+            Retro::SemConquistas => ("Nenhuma conquista para este jogo".to_string(), "Não encontrei este nome na lista do RetroAchievements."),
+            Retro::Falhou => ("Não consegui ler as conquistas".to_string(), "O RetroAchievements não respondeu. Se continuar, entre de novo na conta."),
+            Retro::Fora | Retro::Pronto => (msg, ""),
+        };
+        if matches!(ui.retro, Retro::PedeConta | Retro::Falhou) {
+            list.prompt(name_font, ui, x, y + s(10.0) + name_font.line_height + micro.line_height + s(34.0), "[A] Entrar no RetroAchievements", text_c);
+        }
+        let hint = if !hint.is_empty() {
+            hint
+        } else if store_total == 0 {
             "Quando o jogo tiver conquistas, elas aparecem aqui."
         } else if installed {
             "Lendo a lista na Steam. Ela aparece aqui em instantes."

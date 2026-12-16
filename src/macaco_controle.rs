@@ -62,7 +62,7 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
         use console_model::Action as A;
         let acao = ui.console.step(console_model::Input {
             up: p.up, down: p.down, left: p.left, right: p.right, accept: p.accept, back: p.back,
-            tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, windows: ui.janelas.len(),
+            tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, filter_prev: p.filter_prev, filter_next: p.filter_next, windows: ui.janelas.len(),
         }, jogos, false);
         match acao {
             A::Library | A::Catalogue | A::Game(_) => { ui.screen = layout::Screen::Library; ui.focus = Focus::Grid; ui.selected = 0; }
@@ -84,6 +84,14 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
                 ui.console.janelas_mudaram(ui.janelas.len());
             }
             A::Desktop => ui.console.open(console_model::Page::Home),
+            // A prateleira deste teste é uma só: passar da ponta dá a volta nela.
+            A::Capa(lado) if jogos > 0 => {
+                assert!(lado == 1 || lado == -1);
+                ui.console.row = 2;
+                ui.console.selected = (ui.console.selected.min(jogos - 1) as i32 + lado as i32).rem_euclid(jogos as i32) as usize;
+                ui.console.pick = ui.console.selected;
+                ui.console.cheia = true;
+            }
             _ => {}
         }
         if let A::Game(i) = acao { assert!(i < jogos, "o Início abriu o jogo {i} de {jogos}"); }

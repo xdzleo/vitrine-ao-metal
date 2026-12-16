@@ -51,6 +51,10 @@ pub enum Action {
     Profile,
     Resume,
     Game(usize),
+    /// Início: passar para a capa ao lado, com a arte na tela inteira (-1 ou 1).
+    Capa(i8),
+    /// Início: trocar a lista da prateleira (-1 ou 1).
+    Prateleira(i8),
     Volume(i8),
     Mute,
     Screenshot,
@@ -134,12 +138,12 @@ pub struct Input {
     pub tab_next: bool,
     /// X no Xbox, quadrado no PlayStation: na troca de aplicativo, fecha a janela.
     pub alternate: bool,
+    /// LT e RT: no Início, trocam a lista da prateleira.
+    pub filter_prev: bool,
+    pub filter_next: bool,
     /// Quantas janelas a troca de aplicativo tem, sem contar a da Tungsten.
     pub windows: usize,
 }
-/// Quantas abas o menu do alto tem (Biblioteca, Catálogo, Downloads, Aplicativos,
-/// Amigos); depois delas vêm os ícones (ajustes, desligar, perfil).
-pub const HOME_TABS: usize = 5;
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub page: Page,
@@ -153,6 +157,8 @@ pub struct State {
     pub message: String,
     /// A energia foi aberta pelo ícone do Início, e não pelo menu rápido: o B volta lá.
     pub energia_do_inicio: bool,
+    /// Início com a arte do jogo na tela inteira (LB e RB).
+    pub cheia: bool,
 }
 impl State {
     pub fn open(&mut self, page: Page) {
@@ -160,6 +166,7 @@ impl State {
         self.row = 0;
         self.selected = 0;
         self.pick = 0;
+        self.cheia = false;
         self.confirm_yes = false;
         self.busy = false;
         self.message.clear();
@@ -204,7 +211,10 @@ impl State {
         }
         if input.back {
             match self.page {
-                Page::Home => return None,
+                Page::Home => {
+                    self.cheia = false;
+                    return None;
+                }
                 Page::Quick => return if playing { Resume } else { Previous },
                 /* O B VOLTA PARA ONDE A PESSOA VEIO, com o item de onde ela saiu em foco.
                  * A energia aberta pelo Início caía no menu rápido, e mais um B levava à
@@ -237,22 +247,28 @@ impl State {
         }
         match self.page {
             Page::Home => {
-                /* LB E RB ANDAM PELAS ABAS DO MENU, de qualquer fileira: o seletor sobe
-                 * para o menu e vai para a aba vizinha, dando a volta nas pontas como os
-                 * ombros fazem na biblioteca. Fora das abas (outra fileira, ou num ícone),
-                 * RB entra na primeira e LB na última. O A abre a aba. */
-                let passo = input.tab_next as i32 - input.tab_prev as i32;
-                if passo != 0 {
-                    if self.row == 2 {
-                        self.pick = self.selected;
+                /* LB E RB PASSAM DE JOGO EM JOGO, com a arte na tela inteira; LT e RT trocam
+                 * a lista da prateleira. Quem tem a biblioteca (e sabe o que vem depois da
+                 * última capa) é o laço. */
+                let lado = input.tab_next as i8 - input.tab_prev as i8;
+                if lado != 0 {
+                    return Capa(lado);
+                }
+                let lista = input.filter_next as i8 - input.filter_prev as i8;
+                if lista != 0 {
+                    return Prateleira(lista);
+                }
+                if self.cheia {
+                    // Para cima ou para baixo, a Home volta; para os lados, a próxima capa.
+                    let lado = (input.right > 0) as i8 - (input.left > 0) as i8;
+                    if input.up > 0 || input.down > 0 {
+                        self.cheia = false;
+                    } else if input.accept && self.selected < games {
+                        return Game(self.selected);
+                    } else if lado != 0 {
+                        return Capa(lado);
                     }
-                    let fora = self.row != 0 || self.selected >= HOME_TABS;
-                    self.selected = match (fora, passo > 0) {
-                        (true, true) => 0,
-                        (true, false) => HOME_TABS - 1,
-                        (false, _) => (self.selected as i32 + passo).rem_euclid(HOME_TABS as i32) as usize,
-                    };
-                    self.row = 0;
+                    return None;
                 }
                 let previous = self.row;
                 self.row = (self.row.saturating_add(input.down as usize))
@@ -532,29 +548,29 @@ mod tests {
         assert_eq!(quick_index(QuickItem::Volume), 2, "a configuração de som abre o guia no volume");
     }
     #[test]
-    fn lb_e_rb_andam_pelas_abas_do_menu() {
-        let mut s = State::default();
+    fn lb_e_rb_passam_as_capas_em_tela_cheia() {
         let rb = Input { tab_next: true, ..Default::default() };
-        let lb = Input { tab_prev: true, ..Default::default() };
-        // Da fileira dos jogos, RB sobe para a primeira aba.
-        s.row = 2;
-        s.selected = 3;
-        s.step(rb, 6, false);
-        assert_eq!((s.row, s.selected), (0, 0));
-        s.step(rb, 6, false);
-        assert_eq!(s.selected, 1);
-        // Dá a volta nas pontas.
-        s.step(lb, 6, false);
-        s.step(lb, 6, false);
-        assert_eq!(s.selected, HOME_TABS - 1);
-        s.step(rb, 6, false);
-        assert_eq!(s.selected, 0);
-        // A abre a aba escolhida.
-        s.step(rb, 6, false);
-        assert_eq!(s.step(Input { accept: true, ..Default::default() }, 6, false), Action::Catalogue);
-        // Voltar para os jogos lembra qual estava.
-        s.step(Input { down: 2, ..Default::default() }, 6, false);
-        assert_eq!((s.row, s.selected), (2, 3));
+        let mut s = State::default();
+        // De qualquer fileira. Quem anda é o laço: aqui só sai o pedido.
+        for row in 0..3 {
+            s.row = row;
+            assert_eq!(s.step(rb, 6, false), Action::Capa(1));
+            assert_eq!(s.step(Input { tab_prev: true, ..Default::default() }, 6, true), Action::Capa(-1));
+        }
+        assert_eq!(s.step(Input { filter_next: true, ..Default::default() }, 6, false), Action::Prateleira(1));
+        assert_eq!(s.step(Input { filter_prev: true, ..Default::default() }, 0, false), Action::Prateleira(-1));
+        // Na tela cheia: os lados passam, A abre, B e o direcional para baixo só fecham.
+        (s.row, s.selected, s.cheia) = (2, 3, true);
+        assert_eq!(s.step(Input { right: 1, ..Default::default() }, 6, false), Action::Capa(1));
+        assert_eq!(s.step(Input { accept: true, ..Default::default() }, 6, false), Action::Game(3));
+        assert_eq!(s.step(Input { back: true, ..Default::default() }, 6, false), Action::None);
+        assert_eq!((s.cheia, s.row, s.selected), (false, 2, 3), "volta na mesma capa");
+        s.cheia = true;
+        s.step(Input { down: 1, ..Default::default() }, 6, false);
+        assert_eq!((s.cheia, s.selected), (false, 3));
+        s.cheia = true;
+        s.open(Page::Quick);
+        assert!(!s.cheia);
     }
 
     #[test]

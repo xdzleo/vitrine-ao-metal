@@ -380,6 +380,20 @@ página dela só tem inscrição para aviso. E ela não teria o que fazer: o Fra
 Warp desloca a imagem pronta conforme a câmera girou, usando profundidade e
 matrizes de câmera. Aqui não há câmera, e ele não adianta o efeito de um botão.
 
+## As listas, os preços e as conquistas retrô: de onde vem cada coisa
+
+- **Ordem e listas** (`src/listas.rs`): avaliações e datas da loja da Steam, em lotes de 150; as
+  notas do Metacritic, casadas por nome e ano; os 100 mais jogados do momento. Uma thread guarda em
+  `listas/` e entrega um retrato pronto: o laço não toca a rede nem o disco.
+- **Preços** (`src/precos.rs`): só do que está na tela, porque mudam todo dia. Valem seis horas ou
+  até a promoção acabar. A "melhor opção" da Steam não serve (no RDR2 é o pacote com o RDR1), nem a
+  mais barata (o "Friend's Pass" do It Takes Two custa zero): vale o pacote com o nome do jogo, ou
+  uma edição dele mais barata.
+- **Um cartão, vários consoles**: as fontes se juntam num cartão só, e uma versão de Switch bastava
+  para ele sair do Catálogo. `Entry::tem_pc` olha todas as opções.
+- **Conquistas retrô** (`src/conquistas_retro.rs`): a lista de jogos do RetroAchievements é aberta,
+  a de conquistas pede conta. Falha de rede nunca é guardada como "não tem".
+
 ## As cinco recomendações de pipeline, uma a uma
 
 Uma lista de "pipeline definitivo" foi trazida para conferência. Quatro itens
