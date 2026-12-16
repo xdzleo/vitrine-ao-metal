@@ -91,6 +91,11 @@ pub const CASCADE_MAX: f32 = 14.0;
 
 /// A geometria da grade. A entrada, a rolagem e o desenho leem daqui.
 pub fn grid(width: f32, height: f32, count: usize) -> Grid {
+    if crate::temas::atual() == crate::temas::Tema::Ps5ish { return crate::ps5ish::grade(width, height, count); }
+    grade_da_tungsten(width, height, count)
+}
+
+fn grade_da_tungsten(width: f32, height: f32, count: usize) -> Grid {
     let f = frame(width, height);
     let s = f.s;
     let y = GRID_Y * s;
@@ -135,7 +140,8 @@ pub fn tile_rect(width: f32, height: f32, count: usize, index: usize, view: f32)
 /// A largura de uma capa, para escolher o tamanho do título da capa provisória
 /// antes de o atlas existir.
 pub fn cover_width(width: f32, height: f32) -> f32 {
-    let g = grid(width, height, 1);
+    // O atlas é um só para todos os temas: a medida é sempre a da Tungsten.
+    let g = grade_da_tungsten(width, height, 1);
     g.cell_w - PAD_X * 2.0 * frame(width, height).s
 }
 
@@ -393,7 +399,7 @@ pub fn draw_library(
 /// A lista de consoles da aba Clássicos (ou a das ordens, no Catálogo), por cima da grade: o console e quantos jogos
 /// tem, com a lente na linha em foco. Doze linhas à vista; a janela anda com o foco.
 #[allow(clippy::too_many_arguments)]
-fn seletor_de_console(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32, light: Color, s: f32) {
+pub(crate) fn seletor_de_console(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32, light: Color, s: f32) {
     let title = atlas.font(fonts.settings_title);
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
@@ -840,7 +846,7 @@ fn scrollbar(list: &mut QuadList, g: &Grid, view: f32, f: Frame) {
     list.rect(x, g.y + travel * p, w, thumb, alpha(glass::WHITE, 0.45), w * 0.5);
 }
 
-fn empty_state(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, g: &Grid, s: f32) {
+pub(crate) fn empty_state(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, g: &Grid, s: f32) {
     let catalogue = ui.source_filter == 3;
     let searching = !ui.query.is_empty();
     let (glyph, heading, message, hint) = if searching {

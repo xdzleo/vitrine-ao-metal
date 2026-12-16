@@ -160,6 +160,9 @@ pub struct QuadList<'a> {
     /// A escala da tela (1 em 1080p) para a regra do canto; 0 desliga a regra, para
     /// quem desenha fora da tela principal (os avisos, que têm forma própria).
     forma: f32,
+    /// Em que tema a tela está: as cores da casa são traduzidas quando o retângulo entra.
+    /// Quem já desenha com as cores do tema desliga (`cores_exatas`).
+    tema: crate::temas::Tema,
 }
 
 impl<'a> QuadList<'a> {
@@ -282,6 +285,7 @@ impl<'a> QuadList<'a> {
             clip_band: [-1.0e9, 1.0e9],
             clip_feather: [0.0; 2],
             forma: 0.0,
+            tema: Default::default(),
         }
     }
 
@@ -300,6 +304,11 @@ impl<'a> QuadList<'a> {
 
     pub fn set_clip_band(&mut self, top: f32, bottom: f32) {
         self.clip_band = [top, bottom];
+    }
+
+    /// O recorte da faixa ligado ou não, para quem desenha sem poder passar a lista adiante.
+    pub fn recorte(&mut self, ligado: bool) {
+        self.clip_grid = ligado;
     }
 
     /// Tudo o que `draw` desenhar fica recortado pela faixa do quadro.
@@ -359,9 +368,73 @@ impl<'a> QuadList<'a> {
             self.dropped += 1;
             return;
         }
+        if self.tema != crate::temas::Tema::Tungsten && matches!(quad.params[2], mode::SOLID | mode::GLYPH | mode::SHADE | mode::RAMP | mode::GLASS | mode::GLOW | mode::BACKDROP) {
+            quad.fill = crate::temas::cor(self.tema, quad.fill);
+            quad.border = crate::temas::cor(self.tema, quad.border);
+        }
         if self.clip_grid { quad.params[2] += mode::CLIP_GRID; }
         self.slots[self.len] = quad;
         self.len += 1;
+    }
+
+    /// O que `draw` desenhar sai com a cor pedida, sem a tradução do tema.
+    pub fn cores_exatas(&mut self, draw: impl FnOnce(&mut Self)) {
+        let antes = std::mem::take(&mut self.tema);
+        draw(self);
+        self.tema = antes;
+    }
+
+    /// Liga o tema: a tradução das cores e os cantos como cada tela os pede.
+    pub fn com_tema(&mut self, tema: crate::temas::Tema) {
+        self.tema = tema;
+        if tema != crate::temas::Tema::Tungsten { self.forma = 0.0; }
+    }
+
+    /// O anel de foco do PS5ish: a borda em degradê, girada em `angulo` (radianos). `meio` é
+    /// onde fica a segunda cor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn anel(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, traco: f32, angulo: f32, meio: f32, opacidade: f32) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill: TRANSPARENT,
+            border: [1.0, 1.0, 1.0, opacidade],
+            params: [raio, traco, mode::SOLID, 1.0],
+            uv: [angulo, meio, 0.0, 0.0],
+        });
+    }
+
+    /// O clarão que varre a capa em foco: `frente` de 0 a 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clarao(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, frente: f32, opacidade: f32) {
+        if opacidade <= 0.001 { return; }
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill: [1.0, 1.0, 1.0, opacidade],
+            border: TRANSPARENT,
+            params: [raio, 0.0, mode::SOLID, 2.0],
+            uv: [frente, 0.0, 0.0, 0.0],
+        });
+    }
+
+    /// O fundo do PS5ish: o degradê em diagonal de `alto` (em cima, à direita) a `pe`.
+    pub fn fundo_diagonal(&mut self, w: f32, h: f32, alto: Color, pe: Color) {
+        self.push(Quad { rect: [0.0, 0.0, w, h], fill: alto, border: pe, params: [0.0, 0.0, mode::BACKDROP, 1.0], ..Default::default() });
+    }
+
+    /// A vinheta radial do PS5ish por cima da arte.
+    pub fn vinheta(&mut self, w: f32, h: f32, opacidade: f32) {
+        self.push(Quad { rect: [0.0, 0.0, w, h], fill: [0.0, 0.0, 0.0, opacidade], params: [0.0, 0.0, mode::BACKDROP, 2.0], ..Default::default() });
+    }
+
+    /// Uma imagem do PS5ish (ver `ps5ish_folha.rs`): o recorte `uv` da folha, com o alfa dela.
+    pub fn folha(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], opacidade: f32) {
+        if opacidade <= 0.001 { return; }
+        self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, opacidade], border: TRANSPARENT, params: [0.0, 0.0, mode::MEDIA, 3.0], uv });
+    }
+
+    /// O logotipo do jogo (ver `logo_jogo.rs`), assentado no pé e à esquerda do retângulo.
+    pub fn logotipo(&mut self, x: f32, y: f32, w: f32, h: f32, opacidade: f32) {
+        self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, opacidade], border: TRANSPARENT, params: [0.0, 0.0, mode::MEDIA, 2.0], uv: [0.0, 0.0, 1.0, 1.0] });
     }
 
     pub fn len(&self) -> usize {
@@ -609,11 +682,18 @@ impl<'a> QuadList<'a> {
     /// A capa cobrindo o retângulo sem deformar: corta o que sobra, mais embaixo que em
     /// cima, porque o assunto de uma capa costuma estar no alto.
     pub fn cover_fill(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, radius: f32) {
+        self.cover_fill_em(x, y, w, h, slice, radius, 0.30);
+    }
+
+    /// Idem, com o corte de cima e de baixo na proporção `alto_v` (0,5: no meio, como o
+    /// `Stretch="UniformToFill"` do WPF).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cover_fill_em(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, radius: f32, alto_v: f32) {
         let capa = 2.0 / 3.0;
         let area = w / h.max(1.0);
         let uv = if area > capa {
             let alto = capa / area;
-            let v0 = (1.0 - alto) * 0.30;
+            let v0 = (1.0 - alto) * alto_v;
             [0.0, v0, 1.0, v0 + alto]
         } else {
             let largo = area / capa;
@@ -730,6 +810,10 @@ pub struct Fonts {
     pub detail_value: usize,
     /// O título grande da ficha, sobre a arte do jogo.
     pub hero_title: usize,
+    /// A primeira das letras do tema PS5ish, na ordem de `ps5ish::LETRAS`.
+    pub ps5: usize,
+    /// A escala em que as letras do tema foram rasterizadas (`ps5ish::escala_das_letras`).
+    pub ps5_escala: f32,
 }
 
 /// Onde o foco está. A navegação por controle anda entre estas regiões, e o
@@ -1323,6 +1407,8 @@ pub struct UiState {
     /// As conquistas do jogo de console da ficha (ver `conquistas_retro`), o recado do
     /// login feito dali, e o A pedindo para entrar.
     pub retro: crate::conquistas_retro::Estado,
+    /// Quem diz as conquistas deste console (`conquistas_retro::fonte`).
+    pub retro_fonte: &'static str,
     pub retro_recado: String,
     pub retro_entrar: bool,
     /// As conquistas do jogo aberto funcionam? `None`: verificando (ou sem jogo).
@@ -1373,6 +1459,9 @@ pub struct UiState {
     pub seletor_sel: usize,
     /// A ordem do Catálogo, a mesma lista do seletor (RT) na aba dele.
     pub ordem_catalogo: crate::listas::Ordem,
+    /// Qual dash está na tela, e o que o PS5ish guarda entre um quadro e outro.
+    pub tema: crate::temas::Tema,
+    pub ps5: crate::ps5ish::Estado,
     /// Que jogos a prateleira do Início mostra (LT/RT), e os dados das listas.
     pub prateleira: crate::listas::Prateleira,
     /// A lista com que `home_games` foi montada: diferente da escolhida, falta remontar.
@@ -1383,6 +1472,11 @@ pub struct UiState {
     /// De que jogo (appid) é a arte grande que está na placa, e a do jogo em destaque.
     pub arte_de: u32,
     pub home_appid: u32,
+    /// De que jogo é o logotipo na placa, e o jogo que não tem um (tema PS5ish).
+    pub logo_de: u32,
+    pub logo_falta: u32,
+    /// Onde estão as imagens do PS5ish na placa (`None` até a folha subir).
+    pub ps5_folha: Option<crate::ps5ish_folha::Onde>,
     /// O jogo aberto tem ReShade na pasta: o menu rápido oferece o overlay dele.
     pub overlay_jogo: bool,
     /// O tamanho da pasta do jogo da ficha ("59,3 GB"); vazio enquanto soma.
@@ -1539,6 +1633,7 @@ impl Default for UiState {
             conquistas_lendo: false,
             conquistas_aviso: String::new(),
             retro: Default::default(),
+            retro_fonte: "",
             retro_recado: String::new(),
             retro_entrar: false,
             conquistas_estado: None,
@@ -1565,12 +1660,14 @@ impl Default for UiState {
             seletor_lista: Vec::new(),
             seletor_sel: 0,
             ordem_catalogo: Default::default(),
+            tema: Default::default(),
+            ps5: Default::default(),
             prateleira: Default::default(),
             home_lista: Default::default(),
             listas: Default::default(),
             precos: Default::default(),
             arte_de: 0,
-            home_appid: 0,
+            home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None,
             overlay_jogo: false,
             detail_tamanho: String::new(),
             renodx: Default::default(),
@@ -1643,6 +1740,7 @@ pub fn build<'a>(
     let slots = arena.alloc_filled(capacity, Quad::default())?;
     let mut list = QuadList::new(slots);
     list.com_forma((width / 1920.0).min(height / 1080.0));
+    list.com_tema(ui.tema);
     alvos_comecar(width, height);
     let typing = compose(&mut list, theme, atlas, fonts, library, visible, ui, width, height);
     let unit = (width / 1600.0).min(height / 900.0);
@@ -1725,6 +1823,10 @@ fn compose(
         return true;
     }
     if ui.screen==Screen::Console {
+        if ui.tema==crate::temas::Tema::Ps5ish && ui.console.page==crate::console_model::Page::Home {
+            crate::ps5ish::inicio(list,theme,atlas,fonts,library,ui,width,height);
+            return false;
+        }
         crate::console_layout::draw(list,theme,atlas,fonts,library,ui,width,height);
         return false;
     }
@@ -1754,6 +1856,10 @@ fn compose(
             .get(ui.detail)
             .map(|&index| index as usize)
             .unwrap_or(0);
+        if game < library.len() && ui.tema == crate::temas::Tema::Ps5ish {
+            crate::ps5ish::ficha(list, theme, atlas, fonts, library, game, ui, width, height);
+            return false;
+        }
         if game < library.len() {
             let start = list.mark();
             detail(
@@ -1792,6 +1898,10 @@ fn compose(
         return true;
     }
 
+    if ui.tema == crate::temas::Tema::Ps5ish {
+        crate::ps5ish::biblioteca(list, theme, atlas, fonts, library, visible, ui, width, height);
+        return true;
+    }
     crate::library_screen::draw_library(list, theme, atlas, fonts, library, visible, ui, width, height);
     true
 }
@@ -1832,6 +1942,108 @@ fn steam_mark(list: &mut QuadList, x: f32, y: f32, d: f32, cor: Color, fundo: Co
     // O pino.
     c(0.345, 0.665, 0.130, fundo);
     c(0.345, 0.665, 0.070, cor);
+}
+
+/// O que o botão principal da ficha diz, o andamento do download e a linha embaixo dele. A
+/// ficha de cada tema desenha o seu, com estas mesmas palavras.
+pub(crate) struct AcoesFicha {
+    pub rotulo: &'static str,
+    pub glifo: char,
+    pub fracao: Option<f32>,
+    pub legenda: String,
+}
+
+pub(crate) fn acoes_ficha(library: &Library, game: usize, ui: &UiState) -> AcoesFicha {
+    let source = library.source[game];
+    let installed = source != Source::Catalogue;
+    let running = !ui.running_target.is_empty() && ui.running_target == library.target(game);
+    let pela_loja = library.target(game).starts_with(crate::xbox_loja::PREFIXO);
+    let baixando_loja = pela_loja && library.baixando.get(game).is_some_and(|&b| b <= 100);
+    let pausado_loja = pela_loja && ui.loja_pausados.contains(&library.target(game)[crate::xbox_loja::PREFIXO.len()..]);
+    // Um jogo da conta Steam que ainda não está instalado: quem baixa é o cliente Steam.
+    let pela_steam = library.target(game).starts_with(crate::steam_loja::PREFIXO);
+    let baixando_steam = pela_steam && library.baixando.get(game).is_some_and(|&b| b <= 100);
+    // Um jogo da Steam já instalado que ela está atualizando: o botão segue "Jogar", com a barra.
+    let atualizando_steam = source == Source::Steam && !pela_steam && library.baixando.get(game).is_some_and(|&b| b <= 100);
+    /* UM JOGO DO CATÁLOGO NA FILA: a tarefa entra com o título da ficha (ver o
+     * `Enfileirar` em main.rs), então é por ele que se acha. Verde (1) é pronta. */
+    let fila_catalogo = (source == Source::Catalogue)
+        .then(|| ui.downloads.iter().find(|d| d.cor != 1 && d.titulo.eq_ignore_ascii_case(library.title(game))))
+        .flatten();
+    let primary_label = if running { "Continuar jogo" } else { match source {
+        Source::Catalogue if fila_catalogo.is_some_and(|d| d.cor == 0) => "Baixando…",
+        Source::Catalogue => "Baixar",
+        Source::Xbox if baixando_loja && pausado_loja => "Retomar",
+        Source::Xbox if baixando_loja => "Pausar",
+        Source::Xbox if pela_loja && library.baixando.get(game) == Some(&crate::library::INSTALADO) => "Jogar",
+        Source::Xbox if pela_loja => "Baixar",
+        Source::Steam if baixando_steam => "Baixando…",
+        Source::Steam if pela_steam => "Baixar",
+        Source::Local => match rotulo_local(library.target(game)) {
+            "INSTALAR" => "Instalar",
+            "ABRIR A PASTA" => "Abrir a pasta",
+            _ => "Jogar",
+        },
+        _ => "Jogar",
+    }};
+    let primary_glyph = match primary_label {
+        "Baixar" => crate::system_icons::DOWNLOAD,
+        "Abrir a pasta" => crate::system_icons::FOLDER,
+        "Retomar" => crate::system_icons::DOWNLOAD,
+        "Pausar" => crate::system_icons::STOP,
+        _ => crate::system_icons::PLAY,
+    };
+    // O download da conta Microsoft ou da Steam: a barra corre por baixo do próprio botão.
+    let pct_loja = library.baixando.get(game).copied().filter(|_| baixando_loja || baixando_steam || atualizando_steam);
+    let fracao_barra = pct_loja.map(|p| p as f32 / 100.0).or(fila_catalogo.map(|d| d.fracao.clamp(0.0, 1.0)));
+    // Uma legenda curta sob os botões: o que o principal vai fazer.
+    let opcoes = || {
+        let fontes: std::collections::BTreeSet<&str> = ui.detail_options.iter().map(|o| o.source.as_str()).collect();
+        let n = ui.detail_options.len();
+        format!("{n} {} em {} {}", if n == 1 { "versão" } else { "versões" }, fontes.len(), if fontes.len() == 1 { "fonte" } else { "fontes" })
+    };
+    let caption = if let Some(pct) = pct_loja {
+        // A etapa e a velocidade vêm da linha da tela de Downloads (a mesma tarefa).
+        let linha = ui.downloads.iter().find(|d| d.alvo == library.target(game));
+        let etapa = linha.map(|d| d.falta.as_str()).filter(|e| !e.is_empty());
+        let velocidade = linha.map(|d| d.velocidade.as_str()).filter(|v| !v.is_empty());
+        let mut legenda = match etapa {
+            // Parado por um motivo (jogo aberto, fila pausada): o motivo é a legenda.
+            Some(e) if (pela_steam || atualizando_steam) && e != "baixando" => {
+                let mut e = e.to_string();
+                if let Some(c) = e.get(..1).map(str::to_uppercase) { e.replace_range(..1, &c); }
+                format!("{e} · {pct}%")
+            }
+            _ if atualizando_steam => format!("{} pela Steam · {pct}%", if linha.is_some_and(|d| d.rotulo == "PAUSADA") { "Atualização pausada" } else { "Atualizando" }),
+            _ => format!("{} {} · {pct}%", if pausado_loja { "Pausado" } else { "Baixando" }, if pela_steam { "pela Steam" } else { "direto do Xbox" }),
+        };
+        if let Some(v) = velocidade {
+            legenda.push_str(" · ");
+            legenda.push_str(v);
+        }
+        legenda
+    } else if let Some(d) = fila_catalogo {
+        [d.rotulo.as_str(), d.percentual.as_str(), d.velocidade.as_str(), d.falta.as_str()]
+            .iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ")
+    } else if let Some((instalada, nova)) = &ui.detail_atualizacao {
+        format!("Atualização disponível · {instalada} → {nova}")
+    } else if pela_steam {
+        "Na sua conta Steam · a Steam baixa e instala".to_string()
+    } else if pela_loja && library.baixando.get(game) != Some(&crate::library::INSTALADO) {
+        "Na sua conta Microsoft · ainda não baixado".to_string()
+    } else if installed {
+        match ui.play_history.get(library.target(game)) {
+            Some(p) => format!("Última vez: {} · {} {}", p.label, p.sessions, if p.sessions == 1 { "sessão" } else { "sessões" }),
+            None => "Pronto para jogar".to_string(),
+        }
+    } else if ui.detail_options.is_empty() {
+        String::new()
+    } else if ui.debrid_ok {
+        format!("{} · Real-Debrid conectado", opcoes())
+    } else {
+        opcoes()
+    };
+    AcoesFicha { rotulo: primary_label, glifo: primary_glyph, fracao: fracao_barra, legenda: caption }
 }
 
 /// O pôster da ficha (a capa, quando não há arte horizontal): a altura como fração da
@@ -2089,51 +2301,12 @@ fn detail(
     /* ---------------- botões ----------------
      * Principal sólido, secundários só com contorno — como nas lojas dos
      * consoles. A ordem é a de `DetailAction::visible`. */
-    let running = !ui.running_target.is_empty() && ui.running_target == library.target(game);
-    let pela_loja = library.target(game).starts_with(crate::xbox_loja::PREFIXO);
-    let baixando_loja = pela_loja && library.baixando.get(game).is_some_and(|&b| b <= 100);
-    let pausado_loja = pela_loja && ui.loja_pausados.contains(&library.target(game)[crate::xbox_loja::PREFIXO.len()..]);
-    // Um jogo da conta Steam que ainda não está instalado: quem baixa é o cliente Steam.
-    let pela_steam = library.target(game).starts_with(crate::steam_loja::PREFIXO);
-    let baixando_steam = pela_steam && library.baixando.get(game).is_some_and(|&b| b <= 100);
-    // Um jogo da Steam já instalado que ela está atualizando: o botão segue "Jogar", com a barra.
-    let atualizando_steam = source == Source::Steam && !pela_steam && library.baixando.get(game).is_some_and(|&b| b <= 100);
-    /* UM JOGO DO CATÁLOGO NA FILA: a tarefa entra com o título da ficha (ver o
-     * `Enfileirar` em main.rs), então é por ele que se acha. Verde (1) é pronta. */
-    let fila_catalogo = (source == Source::Catalogue)
-        .then(|| ui.downloads.iter().find(|d| d.cor != 1 && d.titulo.eq_ignore_ascii_case(library.title(game))))
-        .flatten();
-    let primary_label = if running { "Continuar jogo" } else { match source {
-        Source::Catalogue if fila_catalogo.is_some_and(|d| d.cor == 0) => "Baixando…",
-        Source::Catalogue => "Baixar",
-        Source::Xbox if baixando_loja && pausado_loja => "Retomar",
-        Source::Xbox if baixando_loja => "Pausar",
-        Source::Xbox if pela_loja && library.baixando.get(game) == Some(&crate::library::INSTALADO) => "Jogar",
-        Source::Xbox if pela_loja => "Baixar",
-        Source::Steam if baixando_steam => "Baixando…",
-        Source::Steam if pela_steam => "Baixar",
-        Source::Local => match rotulo_local(library.target(game)) {
-            "INSTALAR" => "Instalar",
-            "ABRIR A PASTA" => "Abrir a pasta",
-            _ => "Jogar",
-        },
-        _ => "Jogar",
-    }};
-    let primary_glyph = match primary_label {
-        "Baixar" => crate::system_icons::DOWNLOAD,
-        "Abrir a pasta" => crate::system_icons::FOLDER,
-        "Retomar" => crate::system_icons::DOWNLOAD,
-        "Pausar" => crate::system_icons::STOP,
-        _ => crate::system_icons::PLAY,
-    };
+    let AcoesFicha { rotulo: primary_label, glifo: primary_glyph, fracao: fracao_barra, legenda: caption } = acoes_ficha(library, game, ui);
     let mut x = left;
     let primary_w = store_button(list, atlas, fonts, x, y_buttons, button_h, primary_glyph, primary_label, ui.detail_action == 0, true, pop);
     // Para o mouse: cada botão da ficha recebe o foco, e o clique é o A nele.
     let ao_botao: fn(&mut UiState, usize) = |ui, i| ui.detail_action = i;
     list.alvo_foco(x, y_buttons, primary_w, button_h, ui.detail_action == 0, ao_botao, 0);
-    // O download da conta Microsoft ou da Steam: a barra corre por baixo do próprio botão.
-    let pct_loja = library.baixando.get(game).copied().filter(|_| baixando_loja || baixando_steam || atualizando_steam);
-    let fracao_barra = pct_loja.map(|p| p as f32 / 100.0).or(fila_catalogo.map(|d| d.fracao.clamp(0.0, 1.0)));
     if let Some(fracao) = fracao_barra {
         // O trilho aparece desde o zero: é ele que diz "há um download aqui".
         crate::glass::filamento(list, x, y_buttons - s(14.0), primary_w, s(6.0), fracao);
@@ -2167,53 +2340,6 @@ fn detail(
         let ajustes_w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::SETTINGS, "Ajustes", ui.detail_action == proximo, false, pop);
         list.alvo_foco(x, y_buttons, ajustes_w, button_h, ui.detail_action == proximo, ao_botao, proximo);
     }
-    // Uma legenda curta sob os botões: o que o principal vai fazer.
-    let opcoes = || {
-        let fontes: std::collections::BTreeSet<&str> = ui.detail_options.iter().map(|o| o.source.as_str()).collect();
-        let n = ui.detail_options.len();
-        format!("{n} {} em {} {}", if n == 1 { "versão" } else { "versões" }, fontes.len(), if fontes.len() == 1 { "fonte" } else { "fontes" })
-    };
-    let caption = if let Some(pct) = pct_loja {
-        // A etapa e a velocidade vêm da linha da tela de Downloads (a mesma tarefa).
-        let linha = ui.downloads.iter().find(|d| d.alvo == library.target(game));
-        let etapa = linha.map(|d| d.falta.as_str()).filter(|e| !e.is_empty());
-        let velocidade = linha.map(|d| d.velocidade.as_str()).filter(|v| !v.is_empty());
-        let mut legenda = match etapa {
-            // Parado por um motivo (jogo aberto, fila pausada): o motivo é a legenda.
-            Some(e) if (pela_steam || atualizando_steam) && e != "baixando" => {
-                let mut e = e.to_string();
-                if let Some(c) = e.get(..1).map(str::to_uppercase) { e.replace_range(..1, &c); }
-                format!("{e} · {pct}%")
-            }
-            _ if atualizando_steam => format!("{} pela Steam · {pct}%", if linha.is_some_and(|d| d.rotulo == "PAUSADA") { "Atualização pausada" } else { "Atualizando" }),
-            _ => format!("{} {} · {pct}%", if pausado_loja { "Pausado" } else { "Baixando" }, if pela_steam { "pela Steam" } else { "direto do Xbox" }),
-        };
-        if let Some(v) = velocidade {
-            legenda.push_str(" · ");
-            legenda.push_str(v);
-        }
-        legenda
-    } else if let Some(d) = fila_catalogo {
-        [d.rotulo.as_str(), d.percentual.as_str(), d.velocidade.as_str(), d.falta.as_str()]
-            .iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ")
-    } else if let Some((instalada, nova)) = &ui.detail_atualizacao {
-        format!("Atualização disponível · {instalada} → {nova}")
-    } else if pela_steam {
-        "Na sua conta Steam · a Steam baixa e instala".to_string()
-    } else if pela_loja && library.baixando.get(game) != Some(&crate::library::INSTALADO) {
-        "Na sua conta Microsoft · ainda não baixado".to_string()
-    } else if installed {
-        match ui.play_history.get(library.target(game)) {
-            Some(p) => format!("Última vez: {} · {} {}", p.label, p.sessions, if p.sessions == 1 { "sessão" } else { "sessões" }),
-            None => "Pronto para jogar".to_string(),
-        }
-    } else if ui.detail_options.is_empty() {
-        String::new()
-    } else if ui.debrid_ok {
-        format!("{} · Real-Debrid conectado", opcoes())
-    } else {
-        opcoes()
-    };
     list.text(micro, left, y_buttons + button_h + s(12.0), &micro.elide(&caption, column), soft);
 
     /* ---------------- galeria ----------------
@@ -2328,13 +2454,6 @@ fn detail(
      * Abre por cima da ficha, que recua um pouco — a profundidade de um menu
      * de console. Fechando, termina de sumir sem segurar a entrada. */
     let motion = &ui.motion;
-    let open = if ui.download_sheet || ui.jogo_ajustes {
-        motion.sheet_in.ease(0.0, crate::motion::SHEET_IN)
-    } else if motion.sheet_out.running() {
-        1.0 - motion.sheet_out.linear(0.0, crate::motion::SHEET_OUT)
-    } else {
-        0.0
-    };
     /* A CAPA VOANDO: sai do lugar dela na grade e pousa no pôster. Com a arte grande
      * da loja já na tela, ela some no fim do voo em vez de pousar. */
     if motion.voo.running() {
@@ -2356,6 +2475,24 @@ fn detail(
         list.shift_fade(at, 0.0, 0.0, some);
     }
 
+    folhas_da_ficha(list, atlas, fonts, library, game, ui, width, height, page);
+}
+
+/// O menu de download ou os Ajustes do jogo, por cima da ficha (que começou em `page` e
+/// recua um pouco atrás deles).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn folhas_da_ficha(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, library: &Library, game: usize, ui: &UiState, width: f32, height: f32, page: usize) {
+    let scale = width / 1600.0;
+    let light = HOME_ACCENT;
+    let installed = library.source[game] != Source::Catalogue;
+    let motion = &ui.motion;
+    let open = if ui.download_sheet || ui.jogo_ajustes {
+        motion.sheet_in.ease(0.0, crate::motion::SHEET_IN)
+    } else if motion.sheet_out.running() {
+        1.0 - motion.sheet_out.linear(0.0, crate::motion::SHEET_OUT)
+    } else {
+        0.0
+    };
     if open > 0.0 && installed && ui.jogo_ajustes {
         list.scale_from(page, width * 0.5, height * 0.5, 1.0 - 0.025 * open);
         ajustes_sheet(list, atlas, fonts, library, game, ui, width, height, light, scale, open);
@@ -3236,10 +3373,18 @@ pub(crate) fn detail_achievements(
         };
         use crate::conquistas_retro::Estado as Retro;
         let (msg, hint) = match ui.retro {
-            Retro::Buscando => ("Buscando as conquistas".to_string(), "No RetroAchievements."),
+            Retro::Buscando => ("Buscando as conquistas".to_string(), match ui.retro_fonte {
+                "TrophyNX" => "Nas listas do TrophyNX.",
+                "RPCS3" | "Xenia" => "Nos jogos que já abriram no emulador.",
+                _ => "No RetroAchievements.",
+            }),
             Retro::PedeConta => ("Este jogo tem conquistas no RetroAchievements".to_string(),
                 if ui.retro_recado.is_empty() { "Entre com a sua conta para ver a lista e o que você já tem. A conta é grátis, em retroachievements.org." } else { ui.retro_recado.as_str() }),
-            Retro::SemConquistas => ("Nenhuma conquista para este jogo".to_string(), "Não encontrei este nome na lista do RetroAchievements."),
+            Retro::SemConquistas => (if matches!(ui.retro_fonte, "RPCS3" | "Xenia") { "As conquistas ainda não apareceram" } else { "Nenhuma conquista para este jogo" }.to_string(), match ui.retro_fonte {
+                "TrophyNX" => "O TrophyNX ainda não tem uma lista para este jogo.",
+                "RPCS3" | "Xenia" => "A lista aparece depois que o jogo abrir pela primeira vez no emulador.",
+                _ => "Não encontrei este nome na lista do RetroAchievements.",
+            }),
             Retro::Falhou => ("Não consegui ler as conquistas".to_string(), "O RetroAchievements não respondeu. Se continuar, entre de novo na conta."),
             Retro::Fora | Retro::Pronto => (msg, ""),
         };
@@ -3380,10 +3525,12 @@ pub enum SettingsSection {
     Tela,
     /// VBS, assinatura de drivers e Secure Boot.
     Seguranca,
+    /// Qual dash o Tungsten usa (ver `temas.rs`).
+    Temas,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 14] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
@@ -3397,6 +3544,7 @@ impl SettingsSection {
         SettingsSection::Emulators,
         SettingsSection::Tela,
         SettingsSection::Seguranca,
+        SettingsSection::Temas,
     ];
 
     pub fn title(self) -> &'static str {
@@ -3414,6 +3562,7 @@ impl SettingsSection {
             SettingsSection::Emulators => "Clássicos",
             SettingsSection::Tela => "Tela",
             SettingsSection::Seguranca => "Segurança",
+            SettingsSection::Temas => "Temas",
         }
     }
 
@@ -3434,6 +3583,7 @@ impl SettingsSection {
             SettingsSection::Emulators => "Emuladores e jogos instalados",
             SettingsSection::Tela => "Onde o console e os jogos aparecem",
             SettingsSection::Seguranca => "VBS, drivers sem assinatura e Secure Boot",
+            SettingsSection::Temas => "A dash inteira com outra cara",
         }
     }
 
@@ -3450,6 +3600,7 @@ impl SettingsSection {
             SettingsSection::Som => 4,
             // Um estilo por linha, e o teste.
             SettingsSection::Notificacoes => crate::toast_estilos::Estilo::TODOS.len() + 1,
+            SettingsSection::Temas => crate::temas::Tema::TODOS.len(),
             SettingsSection::Controle => 4,
             SettingsSection::Aplicativos => 4,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.

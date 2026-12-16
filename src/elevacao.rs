@@ -79,6 +79,118 @@ pub fn em_program_files(caminho: &Path) -> bool {
     alvo.len() > base.len() && alvo.starts_with(base) && alvo.as_bytes()[base.len()] == b'\\'
 }
 
+/// Um dado simples de um token (elevação, sessão).
+unsafe fn do_token<T: Default>(token: windows::Win32::Foundation::HANDLE, classe: windows::Win32::Security::TOKEN_INFORMATION_CLASS) -> Option<T> {
+    let (mut v, mut n) = (T::default(), 0);
+    windows::Win32::Security::GetTokenInformation(token, classe, Some((&mut v as *mut T).cast()), std::mem::size_of::<T>() as u32, &mut n).ok()?;
+    Some(v)
+}
+
+/// A mesma pessoa é dona dos dois tokens?
+unsafe fn mesma_pessoa(a: windows::Win32::Foundation::HANDLE, b: windows::Win32::Foundation::HANDLE) -> bool {
+    use windows::Win32::Security::*;
+    // `TOKEN_USER` seguido do SID para o qual ele aponta: os buffers vivem até a comparação.
+    let (mut ba, mut bb, mut n) = ([0u64; 32], [0u64; 32], 0);
+    GetTokenInformation(a, TokenUser, Some(ba.as_mut_ptr().cast()), 256, &mut n).is_ok()
+        && GetTokenInformation(b, TokenUser, Some(bb.as_mut_ptr().cast()), 256, &mut n).is_ok()
+        && EqualSid((*ba.as_ptr().cast::<TOKEN_USER>()).User.Sid, (*bb.as_ptr().cast::<TOKEN_USER>()).User.Sid).is_ok()
+}
+
+/// Uma linha de comando que o programa lê de volta como estes argumentos.
+fn linha_de_comando(exe: &Path, args: &[std::ffi::OsString]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let (aspa, barra) = (b'"' as u16, b'\\' as u16);
+    let mut out = Vec::new();
+    for (n, arg) in std::iter::once(exe.as_os_str()).chain(args.iter().map(|a| a.as_os_str())).enumerate() {
+        if n > 0 {
+            out.push(b' ' as u16);
+        }
+        // Aspas só onde precisa: há programas que não reconhecem uma opção entre aspas.
+        let cercar = n == 0 || arg.is_empty() || arg.encode_wide().any(|c| c == b' ' as u16 || c == b'\t' as u16);
+        if cercar {
+            out.push(aspa);
+        }
+        let mut barras = 0;
+        for c in arg.encode_wide() {
+            if c == aspa {
+                // As barras antes de uma aspa contam em dobro, e a aspa pede a dela.
+                out.extend(std::iter::repeat(barra).take(barras + 1));
+            }
+            barras = if c == barra { barras + 1 } else { 0 };
+            out.push(c);
+        }
+        if cercar {
+            out.extend(std::iter::repeat(barra).take(barras));
+            out.push(aspa);
+        }
+    }
+    out.push(0);
+    out
+}
+
+/// Abre um programa com os direitos comuns da pessoa, e não os de administrador daqui: o
+/// Ryujinx se recusa a rodar elevado, e um emulador que lê arquivos baixados não precisa
+/// disso. `None`: não houve como (sem a área de trabalho da pessoa, por exemplo).
+pub fn abrir_comum(exe: &Path, args: &[std::ffi::OsString], pasta: &Path) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::core::{w, HSTRING, PWSTR};
+    use windows::Win32::{Foundation::*, Security::*, System::Diagnostics::ToolHelp::*, System::Threading::*};
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetShellWindow, GetWindowThreadProcessId};
+    struct Fecha(HANDLE);
+    impl Drop for Fecha {
+        fn drop(&mut self) {
+            unsafe { let _ = CloseHandle(self.0); }
+        }
+    }
+    unsafe {
+        let mut eu = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut eu).ok()?;
+        let eu = Fecha(eu);
+        let sessao: u32 = do_token(eu.0, TokenSessionId)?;
+        // O Explorer da pessoa; no modo console ele pode não estar aberto, e o `sihost` está.
+        let mut pids = Vec::new();
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid));
+        pids.push(pid);
+        if let Ok(foto) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map(Fecha) {
+            let mut p = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut mais = Process32FirstW(foto.0, &mut p).is_ok();
+            while mais {
+                let fim = p.szExeFile.iter().position(|c| *c == 0).unwrap_or(p.szExeFile.len());
+                let nome = String::from_utf16_lossy(&p.szExeFile[..fim]).to_lowercase();
+                if matches!(nome.as_str(), "explorer.exe" | "sihost.exe") {
+                    pids.push(p.th32ProcessID);
+                }
+                mais = Process32NextW(foto.0, &mut p).is_ok();
+            }
+        }
+        let token = pids.into_iter().filter(|p| *p != 0).find_map(|pid| {
+            let processo = Fecha(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+            let mut t = HANDLE::default();
+            OpenProcessToken(processo.0, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &mut t).ok()?;
+            let t = Fecha(t);
+            let serve = do_token::<u32>(t.0, TokenSessionId)? == sessao
+                && do_token::<TOKEN_ELEVATION>(t.0, TokenElevation)?.TokenIsElevated == 0
+                && mesma_pessoa(t.0, eu.0);
+            if !serve {
+                return None;
+            }
+            let mut copia = HANDLE::default();
+            DuplicateTokenEx(t.0, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut copia).ok()?;
+            Some(Fecha(copia))
+        })?;
+        let mut linha = linha_de_comando(exe, args);
+        let mut area: Vec<u16> = w!("winsta0\\default").as_wide().iter().copied().chain([0]).collect();
+        let inicio = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(area.as_mut_ptr()), ..Default::default() };
+        let mut feito = PROCESS_INFORMATION::default();
+        CreateProcessWithTokenW(token.0, CREATE_PROCESS_LOGON_FLAGS(0), &HSTRING::from(exe), PWSTR(linha.as_mut_ptr()),
+            CREATE_NO_WINDOW, None, &HSTRING::from(pasta), &inicio, &mut feito).ok()?;
+        let _ = CloseHandle(feito.hThread);
+        // Ele nasceu pelo serviço do Windows, e não daqui: sem isto a janela abriria atrás.
+        let _ = AllowSetForegroundWindow(feito.dwProcessId);
+        Some(feito.hProcess)
+    }
+}
+
 fn escapar_xml(texto: &str) -> String {
     texto.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -229,6 +341,42 @@ mod tests {
         assert!(!em_program_files(Path::new(r"C:\Users\x\AppData\Local\Vitrine\vitrine_shell.exe")));
         // "Program Files Evil" não é Program Files.
         assert!(!em_program_files(&PathBuf::from(format!("{} Evil\\x.exe", pf.display()))));
+    }
+
+    #[test]
+    fn a_linha_de_comando_volta_igual() {
+        let args: Vec<std::ffi::OsString> = ["-batch", "", r"D:\Jogos do João\", r#"a "b\" c"#, r"\\servidor\x y", r"C:\sem\espaco\", r#"as"pa"#].map(Into::into).to_vec();
+        let mut linha = linha_de_comando(Path::new(r"C:\Emu lador\e.exe"), &args);
+        assert_eq!(linha.pop(), Some(0));
+        linha.push(0);
+        let lidos = unsafe {
+            let mut n = 0;
+            let p = windows::Win32::UI::Shell::CommandLineToArgvW(windows::core::PCWSTR(linha.as_ptr()), &mut n);
+            std::slice::from_raw_parts(p, n as usize).iter().map(|s| s.to_string().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(lidos[0], r"C:\Emu lador\e.exe");
+        assert_eq!(lidos[1..].iter().map(|s| s.as_str()).collect::<Vec<_>>(), args.iter().map(|a| a.to_str().unwrap()).collect::<Vec<_>>());
+    }
+
+    /// De um terminal elevado: o filho nasce sem os direitos de administrador.
+    #[test]
+    #[ignore = "precisa de administrador e da área de trabalho"]
+    fn o_filho_nasce_comum() {
+        use windows::Win32::{Foundation::*, Security::*, System::Threading::*};
+        assert!(elevado(), "rode elevado");
+        let cmd = system32("cmd.exe");
+        let saida = std::env::temp_dir().join(format!("vitrine comum {}.txt", std::process::id()));
+        let args = ["/d".into(), "/c".into(), format!("ping -n 3 127.0.0.1 >{}", saida.file_name().unwrap().to_str().unwrap().replace(' ', "_")).into()];
+        let h = abrir_comum(&cmd, &args, &std::env::temp_dir()).expect("abrir");
+        unsafe {
+            let mut t = HANDLE::default();
+            OpenProcessToken(h, TOKEN_QUERY, &mut t).unwrap();
+            assert_eq!(do_token::<TOKEN_ELEVATION>(t, TokenElevation).unwrap().TokenIsElevated, 0);
+            assert_eq!(WaitForSingleObject(h, 15_000), WAIT_OBJECT_0);
+            let _ = CloseHandle(t);
+            let _ = CloseHandle(h);
+        }
+        std::fs::remove_file(saida.with_file_name(saida.file_name().unwrap().to_str().unwrap().replace(' ', "_"))).expect("rodou na pasta pedida");
     }
 
     #[test]

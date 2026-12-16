@@ -95,14 +95,17 @@ pub enum Command {
     Read(Page),
     Connect(crate::system_network::Network, zeroize::Zeroizing<String>),
     Display(crate::display_mode::Mode),
-    /// Um download terminou com uma ROM: procura os Clássicos de novo.
-    RescanClassics,
+    /// Um download terminou com uma ROM nesta pasta: o emulador dela é instalado e
+    /// configurado, se ainda não há um, e os Clássicos são procurados de novo.
+    ClassicoPronto(std::path::PathBuf),
     /// Usuário e senha do RetroAchievements (a senha não fica guardada).
     RaLogin(String, zeroize::Zeroizing<String>),
 }
 pub enum Event {
     Classics(Vec<crate::installed::Game>,Snapshot),
     EmulatorsBack,
+    /// O que está sendo feito por um jogo recém-baixado, para a barra de estado.
+    Emulador(String),
     Progress(Page, String),
     UpdateReady,
     Snapshot(Snapshot),
@@ -160,20 +163,30 @@ impl Service {
                     Command::RaLogin(user,password)=>{
                         let message=match crate::conquistas_extra::ra_login(&user,&password){
                             Ok(s)=>{
-                                let config=crate::emulators::Config::load();
-                                if config.retroarch.is_file(){crate::conquistas_extra::configure_retroarch(&config.retroarch);}
+                                crate::emu_config::repassar_conta(&crate::emulators::Config::load());
                                 format!("Conectado ao RetroAchievements como {}.",s.user)
                             }
                             Err(e)=>e,
                         };
-                        match emulation.run(crate::emulators::Work::Retro){
+                        match emulation.run(emulation.pagina_da_conta()){
                             Ok(mut out)=>{out.snapshot.message=message;Event::Snapshot(out.snapshot)}
                             Err(e)=>Event::Message(Page::Emulators,e),
                         }
                     },
-                    Command::RescanClassics=>match crate::emulators::rescan(){
-                        Ok(games)=>Event::Classics(games,Snapshot::default()),
-                        Err(error)=>Event::Message(Page::Emulators,error),
+                    /* EM OUTRA THREAD: baixar um emulador leva minutos, e as outras páginas
+                     * do sistema esperam por esta fila. */
+                    Command::ClassicoPronto(pasta)=>{
+                        let events=events.clone();
+                        let _=std::thread::Builder::new().name("vitrine-emulador".into()).spawn(move||{
+                            let manda=|e:Event|{
+                                let _=events.send(e);
+                                unsafe{let _=PostMessageW(HWND(hwnd as *mut _),WM_UPDATE,windows::Win32::Foundation::WPARAM(0),windows::Win32::Foundation::LPARAM(0));}
+                            };
+                            let recado=crate::emulators::garantir(&pasta,&|m|manda(Event::Emulador(m))).unwrap_or_else(|e|e);
+                            if let Ok(games)=crate::emulators::rescan(){manda(Event::Classics(games,Snapshot::default()));}
+                            if !recado.is_empty(){manda(Event::Emulador(recado));}
+                        });
+                        continue;
                     },
                     Command::Audio(id) if fixture => {
                         fixture_output = id;

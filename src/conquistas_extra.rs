@@ -530,12 +530,20 @@ pub struct Linha {
 /// As conquistas deste jogo funcionam agora? `Err` traz o motivo, para o menu rápido
 /// dizer em vez de abrir uma página vazia. Lê arquivos (a DLL inteira, no pior caso):
 /// rodar fora do laço da tela.
-pub fn conquistas_funcionam(alvo: &str, steam_id: u32, xbox: bool) -> Result<(), String> {
+pub fn conquistas_funcionam(alvo: &str, nome: &str, steam_id: u32, xbox: bool) -> Result<(), String> {
     if steam_id != 0 || xbox {
         return Ok(());
     }
     if alvo.starts_with(crate::emulators::PREFIX) {
-        return Err("os clássicos não têm lista de conquistas aqui".into());
+        let system = crate::emulators::system_of(alvo).ok_or("o emulador deste jogo não está configurado")?;
+        return match crate::conquistas_retro::fonte(system.label()) {
+            "" => Err(format!("ninguém fez conquistas para {}", system.label())),
+            "RetroAchievements" if ra_session().is_none() => Err("entre no RetroAchievements em Configurações > Emuladores".into()),
+            "TrophyNX" if crate::trofeus_switch::titulo_pelo_nome(&[nome.to_string()]).is_none() => {
+                Err("o TrophyNX ainda não tem uma lista para este jogo".into())
+            }
+            _ => Ok(()),
+        };
     }
     let exe = Path::new(alvo);
     let Some(dll) = steam_api_dir(exe) else { return Err("este jogo não tem emulador da Steam".into()) };
@@ -551,6 +559,37 @@ pub fn conquistas_funcionam(alvo: &str, steam_id: u32, xbox: bool) -> Result<(),
         return Err("falta a lista do emulador; abra o jogo pelo Tungsten".into());
     }
     Ok(())
+}
+
+/// A lista do jogo aberto que não é da Steam nem do Xbox, para o menu rápido. `Err` diz por
+/// que não há uma. Lê o disco e a rede: fora do laço da tela.
+pub fn lista_do_aberto(alvo: &str, nome: &str, tempo: crate::trofeus_switch::Tempo) -> Result<Vec<crate::layout::AchievementRow>, String> {
+    use crate::conquistas_retro::Estado;
+    if let Some(system) = crate::emulators::system_of(alvo) {
+        let r = crate::conquistas_retro::buscar(&crate::emulators::directory(), String::new(), system.label(), &[nome.to_string()], tempo);
+        return match r.estado {
+            Estado::Pronto => Ok(r.linhas),
+            Estado::SemConquistas => Err("Não achei a lista de conquistas deste jogo.".into()),
+            _ => Err("Não foi possível ler as conquistas agora.".into()),
+        };
+    }
+    let (_, linhas) = lista_do_repack(Path::new(alvo))
+        .ok_or("Não achei o emulador da Steam deste jogo, então não sei quais conquistas ele tem.")?;
+    if linhas.is_empty() {
+        return Err("A Steam não lista conquistas para este jogo (ou está sem conexão).".into());
+    }
+    Ok(linhas
+        .into_iter()
+        .map(|l| crate::layout::AchievementRow {
+            name: l.titulo,
+            description: l.descricao,
+            unlocked: l.obtida,
+            secret: l.secreta,
+            icon_url: l.icone,
+            icon: -1,
+            ..Default::default()
+        })
+        .collect())
 }
 
 /// O appid de um repack: o `steam_appid.txt` do emulador ao lado da DLL da Steam.
@@ -843,17 +882,34 @@ fn number_between(line: &str, prefix: &str, suffix: &str) -> Option<u32> {
 #[derive(Debug, PartialEq, Eq)]
 enum RaLine {
     Game(u32),
-    Award(u32),
+    /// A conquista, o jogo dela (0: a linha não diz) e o nome ("": idem).
+    Award(u32, u32, String),
 }
 
+/// As três falas: `[RCHEEVOS] Achievement 12 awarded` (RetroArch), `Achievement 12 (Nome)
+/// for game 34 unlocked` (DuckStation) e `Achievement Nome (12) for game 34 unlocked` (PCSX2).
 fn ra_line(line: &str) -> Option<RaLine> {
+    if let Some((antes, depois)) = line.rsplit_once(") for game ") {
+        let jogo = depois.trim_end().strip_suffix(" unlocked")?.parse().ok()?;
+        let (_, dita) = antes.split_once("Achievement ")?;
+        // O número vem na frente (DuckStation) ou no fim (PCSX2); o nome pode ter parênteses.
+        let frente = dita.split_once(" (").and_then(|(n, nome)| Some((n.parse().ok()?, nome)));
+        let (id, nome) = match dita.rsplit_once(" (").and_then(|(nome, n)| Some((n.parse().ok()?, nome))) {
+            Some(fim) if frente.is_none() => fim,
+            _ => frente?,
+        };
+        return Some(RaLine::Award(id, jogo, nome.to_string()));
+    }
+    if line.contains("Game loaded: '") {
+        return number_between(line, "(ID: ", ",").map(RaLine::Game);
+    }
     if !line.contains("RCHEEVOS") {
         return None;
     }
     if let Some(id) = number_between(line, "Game ", " loaded") {
         return Some(RaLine::Game(id));
     }
-    number_between(line, "Achievement ", " awarded").map(RaLine::Award)
+    number_between(line, "Achievement ", " awarded").map(|id| RaLine::Award(id, 0, String::new()))
 }
 
 /// O que um log já escrito diz: o último jogo carregado e as conquistas dele já dadas.
@@ -862,7 +918,10 @@ fn ra_estado(texto: &str) -> (u32, HashSet<u32>) {
     for linha in texto.lines() {
         match ra_line(linha) {
             Some(RaLine::Game(id)) => { jogo = id; dadas.clear(); }
-            Some(RaLine::Award(id)) => { dadas.insert(id); }
+            Some(RaLine::Award(id, do_jogo, _)) => {
+                if do_jogo != 0 { jogo = do_jogo; }
+                dadas.insert(id);
+            }
             None => {}
         }
     }
@@ -875,9 +934,25 @@ pub struct RetroWatch {
 }
 
 impl RetroWatch {
-    pub fn start(retroarch: PathBuf) -> Option<Self> {
-        let session = ra_session()?;
-        let log = retroarch.parent()?.join("logs").join("retroarch.log");
+    /// Quem vigia o jogo deste emulador: o log (RetroArch, DuckStation, PCSX2) ou os
+    /// arquivos de troféu (RPCS3, Xenia). No Switch, os saves, com as listas do TrophyNX.
+    /// `nome` e `tempo` são do jogo aberto, para as listas do Switch.
+    pub fn start(system: crate::emulators::System, exe: &Path, nome: &str, tempo: crate::trofeus_switch::Tempo) -> Option<Self> {
+        use crate::emulators::System;
+        if matches!(system, System::Switch | System::Switch2) {
+            return Some(Self::switch(system, exe.parent()?.to_path_buf(), nome.to_string(), tempo));
+        }
+        if matches!(system, System::Ps3 | System::Xbox360) {
+            return Some(Self::por_arquivo(system, exe.parent()?.to_path_buf()));
+        }
+        let log = crate::emu_config::log_de_conquistas(system, exe)?;
+        /* SEM CONTA NO TUNGSTEN, quem entrou pelo próprio DuckStation ou PCSX2 ainda tem o
+         * aviso: o nome vem na linha do log, sem a descrição nem o emblema. */
+        let session = ra_session();
+        if session.is_none() && system.is_retro() {
+            return None;
+        }
+        let lista_de = move |game: u32| session.as_ref().map(|s| ra_game(s, game)).unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
@@ -906,7 +981,7 @@ impl RetroWatch {
                     let (jogo, ja) = ra_estado(&String::from_utf8_lossy(&bytes[..bytes.len().min(pos as usize)]));
                     game = jogo;
                     seen = ja;
-                    if game != 0 { list = ra_game(&session, game); }
+                    if game != 0 { list = lista_de(game); }
                 }
             }
             while !quit.load(Ordering::Relaxed) {
@@ -936,19 +1011,25 @@ impl RetroWatch {
                     match ra_line(&line) {
                         Some(RaLine::Game(id)) => {
                             game = id;
-                            list = ra_game(&session, id);
+                            list = lista_de(id);
                         }
-                        Some(RaLine::Award(id)) => {
+                        Some(RaLine::Award(id, do_jogo, nome)) => {
                             if !seen.insert(id) {
                                 continue;
                             }
+                            if do_jogo != 0 && do_jogo != game {
+                                game = do_jogo;
+                                list = lista_de(game);
+                            }
                             if !list.contains_key(&id) && game != 0 {
-                                list = ra_game(&session, game);
+                                list = lista_de(game);
                             }
                             let a = list.get(&id).cloned();
                             let event = Earned {
                                 key: format!("ra:{id}"),
-                                title: a.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| "Conquista desbloqueada".into()),
+                                title: a.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| {
+                                    if nome.is_empty() { "Conquista desbloqueada".into() } else { nome }
+                                }),
                                 description: a
                                     .as_ref()
                                     .map(|a| {
@@ -986,6 +1067,66 @@ impl RetroWatch {
     }
 }
 
+impl RetroWatch {
+    fn switch(system: crate::emulators::System, dir: PathBuf, nome: String, tempo: crate::trofeus_switch::Tempo) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let _ = std::thread::Builder::new().name("vitrine-conquistas-switch".into()).spawn(move || {
+            let mut vigia = crate::trofeus_switch::Vigia::abrir(system, dir, &[nome], tempo);
+            // Fechou o jogo: mais uma olhada, que o save de saída é gravado ali.
+            let mut resta = 3;
+            while resta > 0 {
+                std::thread::sleep(Duration::from_secs(2));
+                if quit.load(Ordering::Relaxed) {
+                    resta -= 1;
+                }
+                for e in vigia.volta() {
+                    let _ = tx.send(e);
+                    crate::wake::notify();
+                }
+            }
+            crate::trofeus_switch::atualizar_listas();
+        });
+        Self { rx, stop }
+    }
+    /// O RPCS3 e o Xenia gravam o arquivo do jogo na hora em que a conquista sai.
+    fn por_arquivo(system: crate::emulators::System, dir: PathBuf) -> Self {
+        use crate::conquistas_emu::{arquivos, aviso, ganhas};
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let data = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+        // Antes de devolver: o que já estava ganho é a linha de base.
+        let mut known: HashMap<PathBuf, Base> = HashMap::new();
+        for p in arquivos(system, &dir) {
+            let mut base = Base::default();
+            base.novas(data(&p), ganhas(system, &p));
+            known.insert(p, base);
+        }
+        let _ = std::thread::Builder::new().name("vitrine-conquistas-emu".into()).spawn(move || {
+            while !quit.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1500));
+                for p in arquivos(system, &dir) {
+                    let stamp = data(&p);
+                    // Jogo aberto pela primeira vez: o arquivo surge agora, e tudo nele é novo.
+                    let base = known.entry(p.clone()).or_insert_with(|| Base { lida: true, ..Default::default() });
+                    if stamp.is_some() && base.stamp == stamp {
+                        continue;
+                    }
+                    for id in base.novas(stamp, ganhas(system, &p)) {
+                        if tx.send(aviso(system, &p, &id)).is_err() {
+                            return;
+                        }
+                        crate::wake::notify();
+                    }
+                }
+            }
+        });
+        Self { rx, stop }
+    }
+}
+
 impl Drop for RetroWatch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -995,6 +1136,19 @@ impl Drop for RetroWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linhas_do_duckstation_e_do_pcsx2() {
+        let l = |id, g, n: &str| Some(RaLine::Award(id, g, n.to_string()));
+        assert_eq!(ra_line("[  12.3] V(UnlockAchievement): Achievement 12 (Boss Rush (Hard)) for game 34 unlocked"), l(12, 34, "Boss Rush (Hard)"));
+        assert_eq!(ra_line("[   12.3] Achievements: Achievement Boss Rush (Hard) (12) for game 34 unlocked"), l(12, 34, "Boss Rush (Hard)"));
+        // Um nome que é só número, dos dois jeitos.
+        assert_eq!(ra_line("Achievement 12 (100) for game 34 unlocked"), l(12, 34, "100"));
+        assert_eq!(ra_line("I/Achievements: Game loaded: 'Crash' (ID: 11, Achievements: 40)"), Some(RaLine::Game(11)));
+        assert_eq!(ra_line("Achievement 12 (X) for game 34 locked"), None);
+        assert_eq!(ra_line("Loading for game 34"), None);
+        assert_eq!(ra_estado("Achievement 12 (X) for game 34 unlocked\n"), (34, HashSet::from([12])));
+    }
 
     /// O arquivo pego no meio da gravação não é linha de base nem "sem conquistas".
     #[test]
@@ -1052,8 +1206,8 @@ mod tests {
 
     #[test]
     fn diz_quando_as_conquistas_nao_funcionam() {
-        assert!(conquistas_funcionam("steam://rungameid/1", 1, false).is_ok());
-        assert!(conquistas_funcionam(r"C:\x\jogo.exe", 0, true).is_ok(), "Xbox vem da conta");
+        assert!(conquistas_funcionam("steam://rungameid/1", "", 1, false).is_ok());
+        assert!(conquistas_funcionam(r"C:\x\jogo.exe", "", 0, true).is_ok(), "Xbox vem da conta");
         // Uma pasta abaixo: sem a DLL ao lado do jogo, a busca desce a partir da pasta de cima.
         let base = std::env::temp_dir().join(format!("tungsten-ok-{}", std::process::id()));
         let raiz = base.join("Jogo");
@@ -1061,14 +1215,14 @@ mod tests {
         std::fs::create_dir_all(&st).unwrap();
         std::fs::write(raiz.join("Jogo.exe"), b"MZ").unwrap();
         let exe = raiz.join("Jogo.exe").to_string_lossy().into_owned();
-        assert!(conquistas_funcionam(&exe, 0, false).unwrap_err().contains("não tem emulador"));
+        assert!(conquistas_funcionam(&exe, "", 0, false).unwrap_err().contains("não tem emulador"));
         std::fs::write(raiz.join("steam_api64.dll"), b"MZ").unwrap();
-        assert!(conquistas_funcionam(&exe, 0, false).unwrap_err().contains("qual jogo"));
+        assert!(conquistas_funcionam(&exe, "", 0, false).unwrap_err().contains("qual jogo"));
         std::fs::write(st.join("steam_appid.txt"), "4115450").unwrap();
         std::fs::write(st.join("configs.main.ini"), "x").unwrap();
-        assert!(conquistas_funcionam(&exe, 0, false).unwrap_err().contains("falta a lista"));
+        assert!(conquistas_funcionam(&exe, "", 0, false).unwrap_err().contains("falta a lista"));
         std::fs::write(st.join("achievements.json"), "[{\"name\":\"A\"}]").unwrap();
-        assert!(conquistas_funcionam(&exe, 0, false).is_ok());
+        assert!(conquistas_funcionam(&exe, "", 0, false).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1191,8 +1345,8 @@ mod tests {
     #[test]
     fn retroarch_log_lines_from_rc_client() {
         assert_eq!(ra_line("[INFO] [RCHEEVOS] Game 1446 loaded, hardcore enabled"), Some(RaLine::Game(1446)));
-        assert_eq!(ra_line("[INFO] [RCHEEVOS] Achievement 9001 awarded, new score: 120"), Some(RaLine::Award(9001)));
-        assert_eq!(ra_line("[INFO] [RCHEEVOS] Achievement 9001 awarded after 2 attempts, new score: 5"), Some(RaLine::Award(9001)));
+        assert_eq!(ra_line("[INFO] [RCHEEVOS] Achievement 9001 awarded, new score: 120"), Some(RaLine::Award(9001, 0, String::new())));
+        assert_eq!(ra_line("[INFO] [RCHEEVOS] Achievement 9001 awarded after 2 attempts, new score: 5"), Some(RaLine::Award(9001, 0, String::new())));
         assert_eq!(ra_line("[INFO] [RCHEEVOS] Error awarding achievement 5: x"), None);
         assert_eq!(ra_line("[INFO] Game 5 loaded"), None);
     }

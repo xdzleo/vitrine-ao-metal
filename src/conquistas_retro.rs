@@ -101,7 +101,7 @@ fn sem_subtitulo(nome: &str) -> Option<&str> {
 
 /// O jogo na lista do console. Os nomes de lá juntam os de cada região com " | "; os
 /// "~Hack~" e os "[Subset - …]" (desafios à parte) não são o jogo.
-fn achar(lista: &HashMap<u32, String>, nomes: &[String]) -> Option<u32> {
+pub fn achar(lista: &HashMap<u32, String>, nomes: &[String]) -> Option<u32> {
     let procurados: Vec<String> = nomes.iter().map(|n| chave(n)).filter(|c| !c.is_empty()).collect();
     let jogos = || lista.iter().filter(|(_, nome)| !nome.starts_with('~') && !nome.contains("[Subset"));
     if let Some(id) = jogos().filter(|(_, nome)| nome.split(" | ").map(chave).any(|c| procurados.contains(&c))).map(|(id, _)| *id).min() {
@@ -183,8 +183,35 @@ fn do_jogo(conta: &RaSession, jogo: u32) -> Option<Vec<AchievementRow>> {
     ler_conquistas(&corpo, &obtidas)
 }
 
+/// De onde saem as conquistas deste console, para a ficha dizer. Vazio: de lugar nenhum.
+pub fn fonte(plataforma: &str) -> &'static str {
+    match plataforma {
+        "Nintendo Switch" | "Nintendo Switch 2" => "TrophyNX",
+        "PlayStation 3" => "RPCS3",
+        "Xbox 360" => "Xenia",
+        p if consoles(p).is_empty() => "",
+        _ => "RetroAchievements",
+    }
+}
+
 /// Roda numa thread à parte: lê o disco e a rede.
-pub fn buscar(raiz: &Path, alvo: String, plataforma: &str, nomes: &[String]) -> Resposta {
+pub fn buscar(raiz: &Path, alvo: String, plataforma: &str, nomes: &[String], tempo: crate::trofeus_switch::Tempo) -> Resposta {
+    let pronta = |l: Option<Vec<AchievementRow>>| match l.filter(|l| !l.is_empty()) {
+        Some(linhas) => (Estado::Pronto, linhas),
+        None => (Estado::SemConquistas, Vec::new()),
+    };
+    let local = match fonte(plataforma) {
+        "TrophyNX" => {
+            crate::trofeus_switch::atualizar_listas();
+            Some(pronta(crate::trofeus_switch::da_ficha(nomes, tempo)))
+        }
+        "RPCS3" => Some(pronta(crate::conquistas_emu::da_ficha(crate::emulators::System::Ps3, nomes))),
+        "Xenia" => Some(pronta(crate::conquistas_emu::da_ficha(crate::emulators::System::Xbox360, nomes))),
+        _ => None,
+    };
+    if let Some((estado, linhas)) = local {
+        return Resposta { alvo, estado, linhas };
+    }
     let (mut estado, mut linhas) = (Estado::SemConquistas, Vec::new());
     for console in consoles(plataforma) {
         let Some(lista) = lista_do_console(raiz, *console) else {
@@ -268,7 +295,7 @@ mod tests {
     fn retro_de_verdade() {
         let raiz = std::env::temp_dir().join("tungsten-retro");
         for (p, n) in [("PlayStation", "007: The World Is Not Enough"), ("PlayStation 2", "50 Cent: Bulletproof"), ("NES", "Contra"), ("Super Nintendo", "Chrono Trigger"), ("Mega Drive", "Sonic the Hedgehog 2"), ("Nintendo 64", "The Legend of Zelda: Ocarina of Time"), ("NES", "110-in-1"), ("Super Nintendo", "Donkey Kong Country 2"), ("Super Nintendo", "Final Fantasy 3")] {
-            println!("{p} / {n}: {:?}", buscar(&raiz, String::new(), p, &[n.to_string()]).estado);
+            println!("{p} / {n}: {:?}", buscar(&raiz, String::new(), p, &[n.to_string()], Default::default()).estado);
         }
     }
 }

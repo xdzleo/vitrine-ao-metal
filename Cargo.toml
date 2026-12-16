@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "1.19.14"
+version = "1.19.15"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -73,6 +73,10 @@ qrcodegen = "1.8"
 # do transporte do RTP (AES-256-GCM ou XChaCha20) e o Opus (a mesma libopus do WhatsApp).
 davey = "0.2"
 aes-gcm = "0.10"
+# Os formatos de conta do DuckStation (AES) e de perfil do Xenia (HMAC-SHA1) em emu_config.rs.
+aes = "0.8"
+hmac = "0.12"
+sha1 = "0.10"
 chacha20poly1305 = "0.10"
 # WhatsApp na tela de amigos: o protocolo do WhatsApp Web (parear como aparelho
 # conectado, cifra ponta a ponta, histórico). Mesma revisão do ZapFast

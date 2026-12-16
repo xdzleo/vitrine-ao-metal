@@ -42,6 +42,9 @@ def main():
         payload[relative] = (built / relative).read_bytes()
         assert payload[relative] == (ROOT / relative).read_bytes(), f"Stale notice: {name}"
     payload["assets/console/PHOSPHOR-LICENSE.txt"] = (ROOT / "assets/console/icones/PHOSPHOR-LICENSE.txt").read_bytes()
+    payload["licenses/ps5ish/LICENSE"] = (ROOT / "assets/temas/ps5ish/LICENSE").read_bytes()
+    payload["licenses/ps5ish/ORIGEM.md"] = (ROOT / "assets/temas/ps5ish/imagens/ORIGEM.md").read_bytes()
+    payload["licenses/fonts/Lato-OFL.txt"] = (ROOT / "assets/console/fontes/LATO-OFL.txt").read_bytes()
     payload["RELEASE-NOTES.md"] = (ROOT / f"docs/RELEASE-{version}.md").read_bytes()
     payload["README.txt"] = (
         f"Vitrine {version} - Windows x64\n\n"

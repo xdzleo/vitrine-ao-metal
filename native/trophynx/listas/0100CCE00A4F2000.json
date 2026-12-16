@@ -1,0 +1,258 @@
+{
+ "title_id": "0100CCE00A4F2000",
+ "name": "Reigns: Kings & Queens",
+ "min_app": "0.27.0",
+ "reader": "json",
+ "save_files": [
+  "Reigns"
+ ],
+ "_note": "From issue #83 (one Reigns save, then the same save with Her Majesty started). \"Reigns\" is JSON {m_itemList: [{key, value}]}; reigns_stat_save / reigns_save (Kings & Queens) and rhm_stat_save / rhm_save (Her Majesty) are base64 .NET BinaryFormatter data, read by paths that go into the value. stat_save: seenendcards (deaths and endings seen), seenbearers, seencards. save: reigns (every past reign: endCard, isDead, start, end), variables (var 7 = current year). Elder, Mummy, Crone and Great Crone use \"diff\": a reign's length is end - start (years), the longest one counts (needs app 0.26.0). Shooting star / Candle in the wind count the DEAD reigns shorter than 3 years (reigns[isDead=true], \"each_below\": 3; needs app 0.27.0). Still out: All the cards / characters / Completionist (no known totals), Collector, Indefatigable, Duelist, Her Majesty (hidden ones on Steam).",
+ "achievements": [
+  {
+   "id": "t_launch",
+   "name": "Long Live the King",
+   "desc": "Launch the game 3 times",
+   "points": 10,
+   "rule": {
+    "type": "launches",
+    "target": 3
+   }
+  },
+  {
+   "id": "deaths_5",
+   "name": "Royal Turnover",
+   "desc": "See 5 different deaths",
+   "points": 10,
+   "rule": {
+    "type": "count",
+    "path": "m_itemList[key=reigns_stat_save]/value/seenendcards[*]",
+    "target": 5
+   }
+  },
+  {
+   "id": "deaths_15",
+   "name": "Morbid Curiosity",
+   "desc": "See 15 different deaths",
+   "points": 25,
+   "rule": {
+    "type": "count",
+    "path": "m_itemList[key=reigns_stat_save]/value/seenendcards[*]",
+    "target": 15
+   }
+  },
+  {
+   "id": "alldeaths",
+   "name": "All the deaths",
+   "desc": "Suffer all the deaths",
+   "points": 50,
+   "steam": "alldeaths",
+   "rule": {
+    "type": "count",
+    "path": "m_itemList[key=reigns_stat_save]/value/seenendcards[*]",
+    "target": 26
+   }
+  },
+  {
+   "id": "bearers_25",
+   "name": "Full Court",
+   "desc": "Meet 25 characters",
+   "points": 10,
+   "rule": {
+    "type": "count",
+    "path": "m_itemList[key=reigns_stat_save]/value/seenbearers[*]",
+    "target": 25
+   }
+  },
+  {
+   "id": "cards_250",
+   "name": "Well Read",
+   "desc": "Read 250 different cards",
+   "points": 10,
+   "rule": {
+    "type": "count",
+    "path": "m_itemList[key=reigns_stat_save]/value/seencards[*]",
+    "target": 250
+   }
+  },
+  {
+   "id": "cards_500",
+   "name": "Royal Archivist",
+   "desc": "Read 500 different cards",
+   "points": 25,
+   "rule": {
+    "type": "count",
+    "path": "m_itemList[key=reigns_stat_save]/value/seencards[*]",
+    "target": 500
+   }
+  },
+  {
+   "id": "reigns_10",
+   "name": "Dynasty",
+   "desc": "Reign 10 times",
+   "points": 10,
+   "rule": {
+    "type": "count",
+    "path": "m_itemList[key=reigns_save]/value/reigns[*]/isDead",
+    "target": 10
+   }
+  },
+  {
+   "id": "over100deaths",
+   "name": "Hecatomb",
+   "desc": "Suffer more than a 100 deaths",
+   "points": 50,
+   "steam": "over100deaths",
+   "rule": {
+    "type": "count",
+    "path": "m_itemList[key=reigns_save]/value/reigns[*]/isDead",
+    "target": 101
+   }
+  },
+  {
+   "id": "millenium",
+   "name": "Millenium",
+   "desc": "Reach the year 2000 (in Reigns or Her Majesty)",
+   "points": 50,
+   "steam": "millenium",
+   "rule": {
+    "type": "flag",
+    "paths": [
+     "m_itemList[key=reigns_save]/value/variables[var=7]/val",
+     "m_itemList[key=rhm_save]/value/variables[var=7]/val"
+    ],
+    "target": 2000
+   }
+  },
+  {
+   "id": "final_loop",
+   "name": "The End n°1",
+   "desc": "Trapped in an endless middle-age",
+   "points": 50,
+   "steam": "final_loop",
+   "rule": {
+    "type": "flag",
+    "path": "m_itemList[key=reigns_stat_save]/value/seenendcards[=final_loop]"
+   }
+  },
+  {
+   "id": "final_hell",
+   "name": "The End n°2",
+   "desc": "Rot in hell for eternity",
+   "points": 50,
+   "steam": "final_hell",
+   "rule": {
+    "type": "flag",
+    "path": "m_itemList[key=reigns_stat_save]/value/seenendcards[=final_hell]"
+   }
+  },
+  {
+   "id": "final_free",
+   "name": "The End n°3",
+   "desc": "Trick the Devil",
+   "points": 50,
+   "steam": "final_free",
+   "rule": {
+    "type": "flag",
+    "path": "m_itemList[key=reigns_stat_save]/value/seenendcards[=final_free]"
+   }
+  },
+  {
+   "id": "elder",
+   "name": "Elder",
+   "desc": "Govern more than 50 years",
+   "points": 20,
+   "rule": {
+    "type": "flag",
+    "paths": [
+     "m_itemList[key=reigns_save]/value/reigns[*]/end",
+     "m_itemList[key=reigns_save]/value/reigns[*]/start"
+    ],
+    "diff": true,
+    "target": 51
+   },
+   "steam": "Elder"
+  },
+  {
+   "id": "mummy",
+   "name": "Mummy",
+   "desc": "Govern more than 100 years",
+   "points": 30,
+   "rule": {
+    "type": "flag",
+    "paths": [
+     "m_itemList[key=reigns_save]/value/reigns[*]/end",
+     "m_itemList[key=reigns_save]/value/reigns[*]/start"
+    ],
+    "diff": true,
+    "target": 101
+   },
+   "steam": "Mummy"
+  },
+  {
+   "id": "crone",
+   "name": "Crone",
+   "desc": "Rule for more than 50 years (Her Majesty)",
+   "points": 20,
+   "rule": {
+    "type": "flag",
+    "paths": [
+     "m_itemList[key=rhm_save]/value/reigns[*]/end",
+     "m_itemList[key=rhm_save]/value/reigns[*]/start"
+    ],
+    "diff": true,
+    "target": 51
+   },
+   "steam": "Crone"
+  },
+  {
+   "id": "great_crone",
+   "name": "Great Crone",
+   "desc": "Govern more than 100 years (Her Majesty)",
+   "points": 30,
+   "rule": {
+    "type": "flag",
+    "paths": [
+     "m_itemList[key=rhm_save]/value/reigns[*]/end",
+     "m_itemList[key=rhm_save]/value/reigns[*]/start"
+    ],
+    "diff": true,
+    "target": 101
+   },
+   "steam": "Great Crone"
+  },
+  {
+   "id": "shooting_star",
+   "name": "Shooting star",
+   "desc": "Govern less than 3 years",
+   "points": 15,
+   "rule": {
+    "type": "count",
+    "paths": [
+     "m_itemList[key=reigns_save]/value/reigns[isDead=true]/end",
+     "m_itemList[key=reigns_save]/value/reigns[isDead=true]/start"
+    ],
+    "diff": true,
+    "each_below": 3,
+    "target": 1
+   },
+   "steam": "Shooting star"
+  },
+  {
+   "id": "candle_in_the_wind",
+   "name": "Candle in the wind",
+   "desc": "Survive less than 3 years (Her Majesty)",
+   "points": 15,
+   "rule": {
+    "type": "count",
+    "paths": [
+     "m_itemList[key=rhm_save]/value/reigns[isDead=true]/end",
+     "m_itemList[key=rhm_save]/value/reigns[isDead=true]/start"
+    ],
+    "diff": true,
+    "each_below": 3,
+    "target": 1
+   },
+   "steam": "Candle in the wind"
+  }
+ ]
+}

@@ -64,11 +64,13 @@ pub struct FontKey {
 /// estrada e por isso se lê de longe, com algarismos de largura fixa. Vai dentro do
 /// executável e só existe neste processo; sem ela, o Segoe UI desenha no lugar.
 pub const FAMILIA: &str = "Tungsten Sans";
-const LETRAS: [&[u8]; 4] = [
+const LETRAS: [&[u8]; 5] = [
     include_bytes!("../assets/console/fontes/tungsten-sans-regular.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-medium.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-semibold.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-bold.ttf"),
+    // A Lato Bold (OFL) dos rótulos do tema PS5ish.
+    include_bytes!("../assets/console/fontes/lato-bold.ttf"),
 ];
 
 /// O GDI só junta Regular e Bold numa família: os pesos do meio são famílias à parte, e
@@ -302,7 +304,8 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
         let override_family = key.family.map(|name|name.encode_utf16().collect::<Vec<_>>());
         let is_symbol = key.family == Some(crate::system_icons::FONT);
         let family = if is_symbol { &symbols } else { override_family.as_ref().unwrap_or(&family) };
-        let chars: &[char] = if is_symbol { crate::system_icons::GLYPHS } else { &chars };
+        // O Segoe Fluent Icons pedido pelo nome (tema PS5ish) é ícone também: os mesmos códigos.
+        let chars: &[char] = if is_symbol || key.family == Some(crate::system_icons::RESERVA) { crate::system_icons::GLYPHS } else { &chars };
         let mut logfont = LOGFONTW {
             lfHeight: -(key.px as i32),
             lfWeight: key.weight.gdi(),

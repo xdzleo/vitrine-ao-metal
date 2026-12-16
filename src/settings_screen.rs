@@ -184,6 +184,7 @@ fn section_icon(section: Section) -> char {
         Section::Emulators => icon::LIBRARY,
         Section::Tela => icon::MONITOR,
         Section::Seguranca => icon::KEY,
+        Section::Temas => icon::APPS,
     }
 }
 
@@ -409,6 +410,10 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::PLAY,
             End::Arrow,
         ),
+        (Section::Temas, i) => {
+            let t = crate::temas::Tema::TODOS[i.min(crate::temas::Tema::TODOS.len() - 1)];
+            (t.nome(), t.frase(), icon::APPS, End::Radio(ui.tema == t))
+        }
         (Section::Emulators, _) => (
             "Configurar Clássicos",
             "Escolha emuladores e pastas de jogos pelo controle.",
@@ -793,6 +798,10 @@ pub fn draw(
             ui.notificacao.nome(),
             ui.notificacao.frase(),
         ),
+        Section::Temas => (
+            ui.tema.nome(),
+            "Troca na hora, sem fechar o Tungsten. Seus jogos e ajustes são os mesmos.",
+        ),
         Section::Controle => (
             ui.controller_icons.label(),
             "As funções dos botões continuam as mesmas.",
@@ -1001,7 +1010,7 @@ pub fn draw(
                 let exit = matches!(row.end, End::Exit);
                 let ink = glass::letra(if exit { glass::DANGER } else { glass::TEXT }, e);
                 // Uma lista de estilos não ganha nada com o mesmo ícone em toda linha.
-                let tx = if section == Section::Notificacoes && matches!(row.end, End::Radio(_)) { x(462.0) } else {
+                let tx = if matches!(section, Section::Notificacoes | Section::Temas) && matches!(row.end, End::Radio(_)) { x(462.0) } else {
                     symbol(list, icons, row.glyph, x(462.0), y + s(25.0), s(30.0), ink);
                     x(518.0)
                 };

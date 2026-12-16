@@ -203,6 +203,79 @@ pub fn render_abertura() -> Vec<i16> {
     out
 }
 
+/* ------------------------------------------------------------------------ */
+/* Os sons do PS5ish                                                         */
+/* ------------------------------------------------------------------------ */
+
+/// Os dois sons de interface do tema PS5ish (a pasta `audio` dele), os arquivos originais.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoTema {
+    /// `navigation.wav`: o Playnite toca a cada vez que o foco muda de lugar.
+    Navegar,
+    /// `activation.wav`: quando um botão de ligar e desligar muda (o "todos os jogos").
+    Ativar,
+}
+
+const NAVEGAR_WAV: &[u8] = include_bytes!("../assets/temas/ps5ish/sons/navigation.wav");
+const ATIVAR_WAV: &[u8] = include_bytes!("../assets/temas/ps5ish/sons/activation.wav");
+
+impl DoTema {
+    fn wav(self) -> &'static [u8] {
+        match self {
+            DoTema::Navegar => NAVEGAR_WAV,
+            DoTema::Ativar => ATIVAR_WAV,
+        }
+    }
+}
+
+/// Os canais do SDL_mixer, que é o que o Playnite usa (`MIX_CHANNELS`).
+const CANAIS_DO_TEMA: usize = 8;
+/// `InterfaceVolume` e `BackgroundVolume` de fábrica do Playnite (`FullscreenSettings`).
+pub const VOLUME_DA_INTERFACE: f32 = 0.5;
+pub const VOLUME_DA_MUSICA: f32 = 0.3;
+
+/// O volume como o Playnite o entrega ao SDL_mixer (`AudioEngine.GetVolume`): ao quadrado
+/// e arredondado para cima nos 128 passos do mixer.
+pub fn volume_do_playnite(v: f32) -> f32 {
+    (128.0 * v * v).ceil() / 128.0
+}
+
+/// O formato e as amostras de um WAV PCM (os blocos `fmt ` e `data`).
+fn ler_wav(bytes: &'static [u8]) -> Option<(WAVEFORMATEX, &'static [u8])> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let (mut formato, mut dados) = (None, None);
+    let mut i = 12;
+    while i + 8 <= bytes.len() {
+        let id = &bytes[i..i + 4];
+        let tam = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().ok()?) as usize;
+        let corpo = bytes.get(i + 8..(i + 8 + tam).min(bytes.len()))?;
+        match id {
+            b"fmt " if corpo.len() >= 16 => {
+                let u16_em = |k: usize| u16::from_le_bytes([corpo[k], corpo[k + 1]]);
+                let u32_em = |k: usize| u32::from_le_bytes([corpo[k], corpo[k + 1], corpo[k + 2], corpo[k + 3]]);
+                if u16_em(0) != WAVE_FORMAT_PCM as u16 {
+                    return None;
+                }
+                formato = Some(WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_PCM as u16,
+                    nChannels: u16_em(2),
+                    nSamplesPerSec: u32_em(4),
+                    nAvgBytesPerSec: u32_em(8),
+                    nBlockAlign: u16_em(12),
+                    wBitsPerSample: u16_em(14),
+                    cbSize: 0,
+                });
+            }
+            b"data" => dados = Some(corpo),
+            _ => {}
+        }
+        i += 8 + tam + (tam & 1);
+    }
+    Some((formato?, dados?))
+}
+
 pub struct Sound {
     engine: IXAudio2,
     // A voz principal precisa viver enquanto o motor viver; soltá-la cala tudo.
@@ -214,6 +287,8 @@ pub struct Sound {
     samples: Vec<Vec<i16>>,
     /// A voz das amostras de fora (o som da abertura).
     livre: Option<IXAudio2SourceVoice>,
+    /// Os canais dos sons do PS5ish (ver `DoTema`).
+    tema: Vec<IXAudio2SourceVoice>,
     enabled: bool,
 }
 
@@ -279,12 +354,26 @@ impl Sound {
                 .and(livre)
                 .filter(|v| v.Start(0, XAUDIO2_COMMIT_NOW).is_ok());
 
+            // Os do tema: os dois WAV têm o mesmo formato (o teste confere), então os canais servem a ambos.
+            let mut tema = Vec::new();
+            if let Some((formato, _)) = ler_wav(NAVEGAR_WAV) {
+                for _ in 0..CANAIS_DO_TEMA {
+                    let mut voz: Option<IXAudio2SourceVoice> = None;
+                    let ok = engine.CreateSourceVoice(&mut voz, &formato, 0, 2.0, None, None, None).is_ok();
+                    if let Some(voz) = voz.filter(|_| ok) {
+                        let _ = voz.SetVolume(volume_do_playnite(VOLUME_DA_INTERFACE), XAUDIO2_COMMIT_NOW);
+                        if voz.Start(0, XAUDIO2_COMMIT_NOW).is_ok() { tema.push(voz); }
+                    }
+                }
+            }
+
             Some(Self {
                 engine,
                 _master: master,
                 voices,
                 samples,
                 livre,
+                tema,
                 enabled: true,
             })
         }
@@ -378,6 +467,36 @@ impl Sound {
         }
     }
 
+    /// Toca um som do PS5ish como o Playnite: num canal livre, por cima do que já estiver
+    /// tocando (`Mix_PlayChannel(-1, ...)`); com os oito ocupados, não toca.
+    pub fn tocar_tema(&self, qual: DoTema) {
+        if !self.enabled {
+            return;
+        }
+        let Some((_, dados)) = ler_wav(qual.wav()) else { return };
+        let livre = self.tema.iter().find(|voz| unsafe {
+            let mut estado = XAUDIO2_VOICE_STATE::default();
+            voz.GetState(&mut estado, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+            let fila = { estado.BuffersQueued };
+            fila == 0
+        });
+        let Some(voz) = livre else { return };
+        unsafe {
+            let buffer = XAUDIO2_BUFFER {
+                Flags: XAUDIO2_END_OF_STREAM,
+                AudioBytes: dados.len() as u32,
+                pAudioData: dados.as_ptr(),
+                PlayBegin: 0,
+                PlayLength: 0,
+                LoopBegin: 0,
+                LoopLength: 0,
+                LoopCount: 0,
+                pContext: std::ptr::null_mut(),
+            };
+            let _ = voz.SubmitSourceBuffer(&buffer, None);
+        }
+    }
+
     /// Para o som de fora (a abertura pulada).
     pub fn stop_pcm(&self) {
         if let Some(voice) = &self.livre {
@@ -393,7 +512,7 @@ impl Drop for Sound {
         // As vozes apontam para `samples`; pará-las antes de o vetor sair de
         // cena é o que garante que o motor não leia memória liberada.
         unsafe {
-            for voice in self.voices.iter().chain(self.livre.iter()) {
+            for voice in self.voices.iter().chain(self.livre.iter()).chain(&self.tema) {
                 voice.Stop(0, XAUDIO2_COMMIT_NOW).ok();
                 let _ = voice.FlushSourceBuffers();
             }
@@ -435,6 +554,22 @@ mod tests {
                 "{cue:?} comeca em {first} com pico {peak}: isso estala"
             );
         }
+    }
+
+    #[test]
+    fn os_sons_do_tema_saem_dos_arquivos_originais_no_mesmo_formato() {
+        let (nav, dados_nav) = ler_wav(NAVEGAR_WAV).expect("navigation.wav");
+        let (ati, dados_ati) = ler_wav(ATIVAR_WAV).expect("activation.wav");
+        // Copiados para o mesmo formato: os canais do tema servem aos dois.
+        for f in [nav, ati] {
+            assert_eq!((f.nChannels, f.nSamplesPerSec, f.wBitsPerSample, f.nBlockAlign), (2, 44_100, 16, 4));
+        }
+        // 0,158 s e 0,673 s, como os arquivos do tema.
+        assert_eq!(dados_nav.len() / 4, 6976);
+        assert_eq!(dados_ati.len() / 4, 29_696);
+        // O volume de fábrica do Playnite: 0,5 vira 32/128, e 0,3 vira 12/128.
+        assert_eq!(volume_do_playnite(VOLUME_DA_INTERFACE), 0.25);
+        assert_eq!(volume_do_playnite(VOLUME_DA_MUSICA), 12.0 / 128.0);
     }
 
     #[test]

@@ -519,6 +519,16 @@ pub fn system_prefers_reduced() -> bool {
 /// quadro e avança os canais da tela visível. Devolve se há outro quadro a
 /// desenhar por causa do movimento.
 pub fn step(ui: &mut UiState, dt: f32) -> bool {
+    let mut anda = passo(ui, dt);
+    // Os tempos do tema são os do original, e não os da Tungsten.
+    if ui.tema == crate::temas::Tema::Ps5ish {
+        anda |= crate::ps5ish::animar(ui, dt.clamp(0.0, MAX_DT));
+        ui.motion.active = anda;
+    }
+    anda
+}
+
+fn passo(ui: &mut UiState, dt: f32) -> bool {
     let dt = dt.clamp(0.0, MAX_DT);
 
     /* Os alvos são lidos antes de qualquer empréstimo mutável do movimento. */

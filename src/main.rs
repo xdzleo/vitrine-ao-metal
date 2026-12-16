@@ -31,6 +31,7 @@ mod extras_console;
 mod atalhos;
 mod fans;
 mod midia_som;
+mod musica;
 mod console_model;
 mod console_layout;
 mod system_audio;
@@ -81,6 +82,9 @@ mod input;
 mod installed;
 mod emulators;
 mod emu_baixar;
+mod emu_config;
+mod conquistas_emu;
+mod trofeus_switch;
 mod camada;
 mod tela_cheia;
 mod perfil;
@@ -123,7 +127,10 @@ mod fuzz_texto;
 mod macaco_controle;
 mod layout;
 mod listas;
+mod logo_jogo;
 mod precos;
+mod ps5ish;
+mod ps5ish_folha;
 mod conquistas_retro;
 mod arte_cheia;
 mod deep_link;
@@ -151,6 +158,7 @@ mod sources;
 mod launchbox;
 mod steam;
 mod steam_account;
+mod temas;
 mod text;
 mod theme;
 mod xbox;
@@ -347,6 +355,7 @@ fn save_prefs(ui: &layout::UiState) {
         easyfps: ui.easyfps_on,
         notificacao: ui.notificacao.chave().into(),
         ordem_catalogo: ui.ordem_catalogo.chave().into(),
+        tema: ui.tema.chave().into(),
     });
 }
 /// Alguém está usando a outra tela: o foco do Windows está numa janela dela (a área de
@@ -700,6 +709,10 @@ Texture2D<float4> media : register(t9);
 Texture2DArray<float4> boot : register(t10);
 // A arte do jogo em tela cheia, no Início (2560x1440). Ver `arte_cheia.rs`.
 Texture2D<float4> arte : register(t11);
+// O logotipo do jogo, com alfa multiplicado (ver `logo_jogo.rs`).
+Texture2D<float4> logotipo : register(t12);
+// As imagens do tema PS5ish (ver `ps5ish_folha.rs`), com alfa multiplicado.
+Texture2D<float4> folha : register(t13);
 SamplerState atlas_sampler : register(s0);
 
 struct VSIn {
@@ -795,6 +808,25 @@ float4 shade(VSOut i) {
     // O fundo: grafite liso, um nada mais claro no alto, com meio nível de ruído para a
     // passagem não virar faixa numa TV grande.
     if (mode > 13.5 && mode < 14.5) {
+        // Tema PS5ish: o degradê do canto de cima à direita ao de baixo à esquerda...
+        if (i.params.w > 0.5 && i.params.w < 1.5) {
+            float q = saturate(((1.0 - i.t.x) + i.t.y) * 0.5 / 0.9);
+            float gr = frac(sin(dot(floor(i.t * viewport), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+            return float4((lerp(i.fill.rgb, i.border.rgb, q) + gr / 255.0) * i.fill.a, i.fill.a);
+        }
+        // ...e a vinheta radial, com a origem fora do centro, como no pincel do original.
+        if (i.params.w > 1.5) {
+            float2 o = float2(0.9, 0.4);
+            float2 oc = o - 0.5;
+            float2 d2 = i.t - o;
+            float qa = max(dot(d2, d2), 1e-6);
+            float qb = dot(d2, oc);
+            float qc = dot(oc, oc) - 0.36;
+            float q = saturate(qa / (sqrt(max(qb * qb - qa * qc, 0.0)) - qb));
+            float esc = q < 0.5 ? q * 0.5 : lerp(0.25, 0.4, q * 2.0 - 1.0);
+            float gr = frac(sin(dot(floor(i.t * viewport), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+            return float4(0, 0, 0, saturate(esc + gr / 255.0) * i.fill.a);
+        }
         float ruido = frac(sin(dot(floor(i.t * viewport), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
         float alto = 1.0 - i.t.y;
         return float4(i.fill.rgb * (1.0 + 0.38 * alto * alto) + ruido / 255.0, 1.0);
@@ -811,6 +843,8 @@ float4 shade(VSOut i) {
     if (mode > 14.5 && mode < 15.5) {
         float mr = min(i.params.x, min(i.half_size.x, i.half_size.y));
         float ma = saturate(0.5 - sd_round_box(i.local, i.half_size, mr)) * i.fill.a;
+        if (i.params.w > 2.5) { return folha.SampleLevel(atlas_sampler, i.uv, 0) * ma; }
+        if (i.params.w > 1.5) { return logotipo.SampleLevel(atlas_sampler, i.uv, 0) * ma; }
         // `params.w` em 1: a arte em tela cheia do Início, que tem a textura dela.
         float3 v = i.params.w > 0.5 ? arte.SampleLevel(atlas_sampler, i.uv, 0).rgb : media.SampleLevel(atlas_sampler, i.uv, 0).rgb;
         return float4(v * ma, ma);
@@ -895,6 +929,27 @@ float4 shade(VSOut i) {
     float aa = saturate(0.5 - d);
     if (aa <= 0.0) {
         return float4(0, 0, 0, 0);
+    }
+
+    /* O ANEL E O CLARÃO DO PS5ISH (modo sólido com `params.w`). 1: a borda é um degradê de
+     * três cores que gira, com o ângulo em `uv.x` e a parada do meio em `uv.y`. 2: a luz que
+     * varre a capa, com a frente dela em `uv.x`. */
+    if (mode < 0.5 && i.params.w > 0.5) {
+        float2 p = i.t - 0.5;
+        if (i.params.w > 1.5) {
+            float k = saturate((i.t.x + i.t.y) * 0.5 / max(i.uv.x, 0.001));
+            float f = k * i.fill.a * aa;
+            return float4(i.fill.rgb * f, f);
+        }
+        float sn, cs;
+        sincos(i.uv.x, sn, cs);
+        float q = saturate(0.5 + 0.5 * dot(p, float2(cs - sn, sn + cs)));
+        float4 escura = float4(0.165, 0.188, 0.224, 0.50);
+        float4 clara = float4(0.635, 0.537, 0.616, 1.0);
+        float4 viva = float4(0.859, 0.733, 0.631, 1.0);
+        float4 c = q < i.uv.y ? lerp(escura, clara, q / i.uv.y) : lerp(clara, viva, (q - i.uv.y) / max(1.0 - i.uv.y, 0.001));
+        float f = saturate(0.5 + d + i.params.y) * aa * c.a * i.border.a;
+        return float4(c.rgb * f, f);
     }
 
     float4 col;
@@ -1569,6 +1624,11 @@ fn registrar_panico() {
     }));
 }
 
+/// O que o Tungsten contou deste jogo até agora.
+fn tempo_jogado(ui: &layout::UiState, alvo: &str) -> trofeus_switch::Tempo {
+    ui.play_history.get(alvo).map(|p| trofeus_switch::Tempo { horas: p.seconds as f64 / 3600.0, vezes: p.sessions }).unwrap_or_default()
+}
+
 fn main() -> windows::core::Result<()> {
     registrar_panico();
     // O navegador entregou um link `nxm://` (o clique em "Slow download" no Nexus): guarda
@@ -2208,7 +2268,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let atlas_start = Instant::now();
     let atlas_thread = std::thread::Builder::new()
         .name("vitrine-atlas".into())
-        .spawn(move || build_atlas(width as f32))
+        .spawn(move || build_atlas_tela(width as f32, height as f32))
         .expect("não consegui criar a thread do atlas");
     boot_mark("thread atlas");
 
@@ -2351,7 +2411,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 12,
+        NumDescriptors: 14,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -2473,7 +2533,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 12,
+        NumDescriptors: 14,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -2883,6 +2943,18 @@ unsafe fn run() -> windows::core::Result<()> {
     /* A ARTE EM TELA CHEIA DO INÍCIO: a thread e a textura nascem na primeira vez que LB ou
      * RB são apertados. A imagem pronta espera a anterior sumir antes de subir à placa. */
     let mut arte_srv: Option<arte_cheia::Servico> = None;
+    // O logotipo do jogo em destaque, no tema PS5ish. Ver `logo_jogo.rs`.
+    let mut logo_srv: Option<logo_jogo::Servico> = None;
+    let mut logo_textura: Option<midia::MediaTexture> = None;
+    // As imagens do PS5ish: a folha pedida (pela altura), a que está a caminho e a da placa,
+    // com o quadro depois do qual a memória de envio dela pode sair.
+    let mut folha_pedida = 0u32;
+    let mut tema_da_arte = None;
+    let mut folha_rx: Option<std::sync::mpsc::Receiver<ps5ish_folha::Folha>> = None;
+    let mut folha_textura: Option<midia::MediaTexture> = None;
+    let mut folha_soltar: Option<u64> = None;
+    let mut anel_em = Instant::now();
+    let mut ultimo_botao = Instant::now();
     let mut arte_textura: Option<midia::MediaTexture> = None;
     let mut arte_espera: Option<(u32, Vec<u8>)> = None;
     /* AS LISTAS (a ordem do Catálogo e a prateleira do Início). */
@@ -3138,6 +3210,10 @@ unsafe fn run() -> windows::core::Result<()> {
         None => ui.sound_on = false,
     }
     ui.ordem_catalogo = listas::Ordem::de_chave(&preferences.ordem_catalogo);
+    // `--tema ps5ish`: só nas capturas e bancadas, sem gravar.
+    let tema_pedido = std::env::args().skip_while(|a| a != "--tema").nth(1);
+    ui.tema = temas::Tema::de_chave(tema_pedido.as_deref().unwrap_or(&preferences.tema));
+    temas::usar(ui.tema);
     let mut ordem_aplicada = ui.ordem_catalogo;
     let mut order = lib.sorted_by_title();
     console_layout::refresh_home(&mut ui,&lib,&order);
@@ -3320,7 +3396,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * despedida: o vigia dos repacks olha todos os arquivos, e a conquista do
      * jogo novo sairia como do antigo. */
     const DESPEDIDA: std::time::Duration = std::time::Duration::from_secs(20);
-    let mut despedida: Option<(Instant, Option<achievement_watch::SteamWatch>, Option<conquistas_extra::RepackWatch>, game_session::Game)> = None;
+    let mut despedida: Option<(Instant, Option<achievement_watch::SteamWatch>, Option<conquistas_extra::RepackWatch>, Option<conquistas_extra::RetroWatch>, game_session::Game)> = None;
     let mut retro_watch: Option<conquistas_extra::RetroWatch> = None;
     /* O QUE A PONTE REPACK → XBOX ACABOU DE DESBLOQUEAR: o observador do Xbox
      * (que consulta a conta a cada 6 s) veria a mesma conquista e a anunciaria
@@ -3855,14 +3931,24 @@ unsafe fn run() -> windows::core::Result<()> {
     /* A ABERTURA: só numa abertura de verdade (não nos testes nem nas capturas), com a
      * janela à vista e a opção ligada. A textura dela nasce depois do primeiro quadro
      * (`boot_array`), para não pesar na abertura medida. */
-    let mut abertura = abertura::Abertura::nova(
-        ui.abertura && shot.is_none() && frame_limit.is_none() && !console_test && !background_test
-            && !std::env::args().any(|a| a == "--notification-preview") && scroll_seconds == 0 && idle_seconds == 0 && bench_entrada == 0
-            && std::env::var_os("VITRINE_SEM_ABERTURA").is_none() && VISIVEL.with(std::cell::Cell::get),
-    );
+    let quer_abertura = ui.abertura && shot.is_none() && frame_limit.is_none() && !console_test && !background_test
+        && !std::env::args().any(|a| a == "--notification-preview") && scroll_seconds == 0 && idle_seconds == 0 && bench_entrada == 0
+        && std::env::var_os("VITRINE_SEM_ABERTURA").is_none() && VISIVEL.with(std::cell::Cell::get);
+    /* NO PS5ISH A ABERTURA É A DELE (`ps5ish::abertura`): a do Tungsten não aparece, e a do
+     * tema obedece à mesma opção. */
+    let mut abertura = abertura::Abertura::nova(quer_abertura && ui.tema != temas::Tema::Ps5ish);
+    if !quer_abertura { ps5ish::pular_abertura(&mut ui); }
+    /* OS SONS E A MÚSICA DO PS5ISH (ver `sound::DoTema` e `musica.rs`): onde o foco estava no
+     * último quadro, para tocar só quando ele muda, como o Playnite. */
+    let mut som_foco = ps5ish::foco_do_som(&ui);
+    let mut som_tela = ui.screen;
+    let mut musica: Option<musica::Musica> = None;
+    let musica_pode = !console_test && !background_test && shot.is_none() && frame_limit.is_none();
     let mut boot_array: Option<cover_array::CoverArray> = None;
     // Só na captura: `--abertura-em 1.2` tira a foto da abertura naquele instante.
-    if let Some(t) = shot.as_ref().and(std::env::args().skip_while(|a| a != "--abertura-em").nth(1)).and_then(|v| v.parse::<f32>().ok()) {
+    if let Some(t) = shot.as_ref().and(std::env::args().skip_while(|a| a != "--abertura-em").nth(1)).and_then(|v| v.parse::<f32>().ok()).filter(|_| ui.tema == temas::Tema::Ps5ish) {
+        ps5ish::congelar_abertura(&mut ui, t);
+    } else if let Some(t) = shot.as_ref().and(std::env::args().skip_while(|a| a != "--abertura-em").nth(1)).and_then(|v| v.parse::<f32>().ok()) {
         abertura = abertura::Abertura::congelada(t);
         let mut b = cover_array::CoverArray::fixed(&device,
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 10 },
@@ -3988,7 +4074,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut retro_pedido: Option<(String, String)> = None;
     let mut retro_login = false;
     // As conquistas de um repack para o menu rápido: (alvo do jogo, appid e lista).
-    let (rapidas_tx, rapidas_rx) = std::sync::mpsc::channel::<(String, Option<(u32, Vec<conquistas_extra::Linha>)>)>();
+    let (rapidas_tx, rapidas_rx) = std::sync::mpsc::channel::<(String, Result<Vec<layout::AchievementRow>, String>)>();
     // Se as conquistas do jogo aberto funcionam: (alvo do jogo, resultado).
     let (estado_conquistas_tx, estado_conquistas_rx) = std::sync::mpsc::channel::<(String, Result<(), String>)>();
     let mut nomes_na_loja: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -4332,6 +4418,14 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(pronta) = arte_srv.as_ref().and_then(arte_cheia::Servico::pronta) { arte_espera = Some(pronta); }
         if arte_espera.is_some() { dirty = true; }
         if let Some(novos) = precos_srv.as_ref().and_then(precos::Servico::novos) { ui.precos.extend(novos); dirty = true; }
+        /* A MÚSICA DO PS5ISH: toca com o tema e o som ligados, e pausa com a janela fora de foco
+         * (um jogo aberto), como o `MuteInBackground` do Playnite. */
+        if musica_pode && ui.tema == temas::Tema::Ps5ish && ui.sound_on {
+            let na_frente = console_guard::foreground_root() == hwnd;
+            if na_frente || musica.is_some() { musica.get_or_insert_with(musica::Musica::nova).querer(na_frente); }
+        } else {
+            musica = None;
+        }
         /* DADOS NOVOS DAS LISTAS não embaralham a grade na mão de quem está andando nela:
          * esperam quatro segundos sem toque. */
         if let Some(d) = listas_srv.as_ref().and_then(listas::Servico::novo) { listas_novas = Some(d); }
@@ -4461,6 +4555,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if !snapshot.rows.is_empty()||!snapshot.message.is_empty(){ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;}
                 },
                 Event::EmulatorsBack=>{ui.screen=layout::Screen::Settings;ui.system.busy=false;},
+                Event::Emulador(recado)=>ui.status=recado,
                 Event::Snapshot(snapshot)=>if ui.system.page==snapshot.page{
                     // Entrou no RetroAchievements pela ficha: o recado aparece lá, e a lista é pedida de novo.
                     if std::mem::take(&mut retro_login){ui.retro_recado=snapshot.message.clone();retro_pedido=None;}
@@ -4563,11 +4658,11 @@ unsafe fn run() -> windows::core::Result<()> {
                          * qualquer outro jogo do PC, os arquivos dos emuladores da
                          * Steam (é o caso dos repacks). */
                         match emulators::system_of(&game.target) {
-                            Some(system) if system.is_retro() => {
+                            Some(system) => {
                                 repack_watch = None;
-                                retro_watch = conquistas_extra::RetroWatch::start(emulators::Config::load().retroarch);
+                                retro_watch = emulators::configured_executable(&game.target)
+                                    .and_then(|exe| conquistas_extra::RetroWatch::start(system, &exe, &game.name, tempo_jogado(&ui, &game.target)));
                             }
-                            Some(_) => { repack_watch = None; retro_watch = None; }
                             None => { retro_watch = None; repack_watch = Some(conquistas_extra::RepackWatch::start()); }
                         }
                         if let Some(title_id) = game.xbox_id {
@@ -4579,9 +4674,9 @@ unsafe fn run() -> windows::core::Result<()> {
                      * Steam do jogo); até a resposta, o item do menu rápido diz "verificando". */
                     if ui.running_target != game.target {
                         ui.conquistas_estado = None;
-                        let (tx, alvo, steam, xbox) = (estado_conquistas_tx.clone(), game.target.clone(), game.steam_id, game.xbox_id.is_some());
+                        let (tx, alvo, nome, steam, xbox) = (estado_conquistas_tx.clone(), game.target.clone(), game.name.clone(), game.steam_id, game.xbox_id.is_some());
                         let _ = std::thread::Builder::new().name("vitrine-conquistas-estado".into()).spawn(move || {
-                            let r = conquistas_extra::conquistas_funcionam(&alvo, steam, xbox);
+                            let r = conquistas_extra::conquistas_funcionam(&alvo, &nome, steam, xbox);
                             let _ = tx.send((alvo, r)); wake::notify();
                         });
                     }
@@ -4611,7 +4706,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     let was_playing=active_game.is_some();
                     capture.send(game_capture::Command::Stop);
                     if active_game.as_ref().map(|g|&g.target)==last_game.as_ref().map(|g|&g.target){bridge.send(ui_bridge::Command::End);}
-                    despedida = active_game.take().map(|g| (Instant::now(), achievement_watch.take(), repack_watch.take(), g));
+                    despedida = active_game.take().map(|g| (Instant::now(), achievement_watch.take(), repack_watch.take(), retro_watch.take(), g));
                     achievement_watch = None; repack_watch = None; retro_watch = None; active_game = None;
                     ui.running_target.clear(); ui.running_name.clear(); ui.conquistas_estado = None;
                     console_layout::refresh_home(&mut ui,&lib,&order);
@@ -4831,7 +4926,7 @@ unsafe fn run() -> windows::core::Result<()> {
         while let Some(aviso) = ponte_steam.aviso() { ui.status = aviso; dirty = true; }
         if despedida.as_ref().is_some_and(|d| d.0.elapsed() > DESPEDIDA) { despedida = None; }
         // O jogo das conquistas: o aberto, ou o que acabou de fechar (a despedida).
-        let jogo_das_conquistas = active_game.as_ref().or(despedida.as_ref().map(|d| &d.3));
+        let jogo_das_conquistas = active_game.as_ref().or(despedida.as_ref().map(|d| &d.4));
         if let Some(watch) = achievement_watch.as_ref().or(despedida.as_ref().and_then(|d| d.1.as_ref())) {
             while let Some(earned) = watch.poll() {
                 /* COM OU SEM A CONTA DO XBOX CONECTADA AGORA: sem ela, o serviço guarda a
@@ -4870,7 +4965,7 @@ unsafe fn run() -> windows::core::Result<()> {
             ponte_steam.conquista(&earned, "", 0);
             earned_events.push(earned);
         }
-        while let Some(earned) = retro_watch.as_ref().and_then(|w| w.poll()) { earned_events.push(earned); }
+        while let Some(earned) = retro_watch.as_ref().or(despedida.as_ref().and_then(|d| d.3.as_ref())).and_then(|w| w.poll()) { earned_events.push(earned); }
         while let Some(earned) = service.notification() {
             // A mesma conquista vista pelo observador do Xbox depois da ponte: já está na tela.
             if earned.key.starts_with("xbox:")
@@ -5429,6 +5524,14 @@ unsafe fn run() -> windows::core::Result<()> {
             let now=Instant::now();
             let mut wait=wake::Deadlines::new(now);
             wait.at(message_expiry.deadline());
+            /* O ANEL DO PS5ISH NÃO PARA DE GIRAR: sessenta quadros por segundo com a tela
+             * à vista, e só no minuto depois do último botão, para uma TV parada não
+             * segurar a placa acordada. */
+            if ps5ish::vivo(&ui) && VISIVEL.with(std::cell::Cell::get) && ultimo_botao.elapsed().as_secs() < 60 {
+                let vez = anel_em + std::time::Duration::from_millis(16);
+                if now >= vez { anel_em = now; dirty = true; continue; }
+                wait.at(Some(vez));
+            }
             // A chamada (o relógio) e o cartão de mensagem (a animação) pedem quadros.
             if ui.social.banner.is_some() { wait.after(std::time::Duration::from_millis(16)); }
             else if ui.social.chamada.fase != whatsapp::Fase::Nenhuma { wait.after(std::time::Duration::from_millis(250)); }
@@ -5576,6 +5679,7 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut replay=held_tab.filter(|e|input::ticks_to_ms(input::qpc().saturating_sub(e.at))>=400.0);
         if replay.is_some(){held_tab=None;}
         while let Some((event,replayed)) = adiado.take().map(|e|(e,false)).or_else(||replay.take().map(|e|(e,true))).or_else(||diagnostic_event.take().or_else(||events.pop()).map(|e|(e,false))) {
+            ultimo_botao = Instant::now();
             // Com um aviso do Windows por cima, o LB+RB também vale: é o que o fecha.
             let presenting=ui.screen==layout::Screen::UiBridge||launcher_stage.is_some()||bridge.fallback()||aviso_atual.is_some();
             if presenting && !replayed && matches!(event.kind,input::Kind::TabPrev|input::Kind::TabNext) {
@@ -5918,10 +6022,18 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             if console_action==console_model::Action::None {
                 let na_troca=ui.console.page==console_model::Page::Switcher;
-                console_action=if pending.settings&&!na_troca{console_model::Action::Settings}else{ui.console.step(console_model::Input{
+                let entrada=console_model::Input{
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
                     tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,filter_prev:pending.filter_prev,filter_next:pending.filter_next,windows:ui.janelas.len(),
-                },ui.home_count,active_game.is_some())};
+                };
+                console_action=if pending.settings&&!na_troca{console_model::Action::Settings}
+                else if ui.tema==temas::Tema::Ps5ish&&ui.console.page==console_model::Page::Home{
+                    let apertou=pending.up+pending.down+pending.left+pending.right>0||pending.accept||pending.back;
+                    ps5ish::chegar(&mut ui,apertou);
+                    let no_foco=if ui.console.row==ps5ish::FILEIRA{ui.console.selected}else{ui.console.pick};
+                    let aberto=active_game.is_some()&&ui.home_running!=u32::MAX&&ui.home_games.get(no_foco)==Some(&ui.home_running);
+                    ps5ish::passo(&mut ui.console,entrada,ui.home_count,aberto)
+                }else{ui.console.step(entrada,ui.home_count,active_game.is_some())};
             }
             if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
             use console_model::Action;
@@ -5962,9 +6074,10 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.achievements_app=0;service.send(xbox::Command::Achievements(id));
                         } else {
                             ui.achievements_app=0;
-                            let (tx,alvo)=(rapidas_tx.clone(),g.target.clone());
+                            let (tx,alvo,nome)=(rapidas_tx.clone(),g.target.clone(),g.name.clone());
+                            let tempo=tempo_jogado(&ui,&alvo);
                             let _=std::thread::Builder::new().name("vitrine-conquistas-rapidas".into()).spawn(move||{
-                                let lista=conquistas_extra::lista_do_repack(std::path::Path::new(&alvo));
+                                let lista=conquistas_extra::lista_do_aberto(&alvo,&nome,tempo);
                                 let _=tx.send((alvo,lista));wake::notify();
                             });
                         }
@@ -6067,14 +6180,22 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 Action::Capa(lado)=>console_layout::passar_capa(&mut ui,&lib,&order,lado),
                 Action::Prateleira(lado)=>{let qual=ui.prateleira.andar(lado as i32);console_layout::trocar_prateleira(&mut ui,&lib,&order,qual);}
-                Action::Game(position)=>{
-                    if let Some(&game)=ui.home_games.get(position).filter(|&&i|(i as usize)<lib.len()){
+                Action::Buscar=>{
+                    ui.screen=layout::Screen::Library;ui.source_filter=0;ui.query.clear();ui.mode=library::Mode::All;ui.selected=0;ui.scroll=0.;
+                    visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(0),layout::SOURCES[0].1,layout::console_da_aba(&ui));
+                    ui.keyboard=Some(layout::Keyboard::new(layout::Typing::Search));ui.focus=Focus::Search;
+                }
+                Action::Game(position)|Action::Jogar(position)=>{
+                    let alvo=ui.home_games.get(position);
+                    if let Some(game)=alvo.copied().filter(|&i|(i as usize)<lib.len()){
                         ui.query.clear();ui.mode=library::Mode::All;
                         ui.source_filter=if lib.source[game as usize]==library::Source::Catalogue{layout::ABA_CATALOGO}else{0};
                         visible=lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
                         if let Some(index)=visible.iter().position(|&i|i==game){
                             ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.jogo_ajustes=false;ui.achievement_row=0;ui.achievements.clear();ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
                             ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
+                            // Jogar direto só o que está instalado: baixar passa pela escolha da versão.
+                            if matches!(console_action,Action::Jogar(_))&&lib.instalado(game as usize){detail_action=Some(layout::DetailAction::Play);}
                         }
                     }
                 }
@@ -6402,18 +6523,14 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.console.page != console_model::Page::Achievements || active_game.as_ref().map(|g| &g.target) != Some(&alvo) { continue; }
             ui.conquistas_lendo = false;
             match lista {
-                Some((_, linhas)) if !linhas.is_empty() => {
-                    ui.achievements = linhas.into_iter().map(|l| layout::AchievementRow {
-                        name: l.titulo, description: l.descricao, unlocked: l.obtida, unlocked_on: String::new(),
-                        gamerscore: 0, secret: l.secreta, icon_url: l.icone, icon: -1,
-                    }).collect();
+                Ok(linhas) => {
+                    ui.achievements = linhas;
                     let urls: Vec<String> = ui.achievements.iter().map(|a| a.icon_url.clone()).filter(|u| !u.is_empty()).collect();
                     if !urls.is_empty() { sources.send(sources::Command::Icons(urls)); }
                     icons_dirty = true;
                     ui.motion.conquistas_in.restart();
                 }
-                Some(_) => ui.conquistas_aviso = "A Steam não lista conquistas para este jogo (ou está sem conexão).".into(),
-                None => ui.conquistas_aviso = "Não achei o emulador da Steam deste jogo, então não sei quais conquistas ele tem.".into(),
+                Err(motivo) => ui.conquistas_aviso = motivo,
             }
             dirty = true;
         }
@@ -7018,7 +7135,21 @@ unsafe fn run() -> windows::core::Result<()> {
          * A ORDEM É A DA IMPORTÂNCIA e só um toca: abrir um jogo ganha de
          * confirmar, que ganha de voltar, que ganha de andar. Dois sons no mesmo
          * quadro viram um ruído só. */
-        if let Some(engine) = sound.as_ref() {
+        /* NO PS5ISH OS SONS SÃO OS DELE, na regra do Playnite: `navigation.wav` quando o foco
+         * muda de lugar, `activation.wav` quando o "todos os jogos" liga ou desliga (a grade
+         * abre ou fecha), e nada ao abrir um jogo. */
+        let foco_agora = ps5ish::foco_do_som(&ui);
+        if ui.tema == temas::Tema::Ps5ish {
+            let apertou = pending.up + pending.down + pending.left + pending.right > 0 || pending.accept || pending.back
+                || pending.tab_next || pending.tab_prev || pending.filter_next || pending.filter_prev;
+            if let Some(engine) = sound.as_ref().filter(|_| apertou && foco_agora != som_foco) {
+                let grade = |t: layout::Screen| t == layout::Screen::Library;
+                engine.tocar_tema(if grade(ui.screen) != grade(som_tela) { sound::DoTema::Ativar } else { sound::DoTema::Navegar });
+            }
+        }
+        som_foco = foco_agora;
+        som_tela = ui.screen;
+        if let Some(engine) = sound.as_ref().filter(|_| ui.tema != temas::Tema::Ps5ish) {
             let moved = pending.up + pending.down + pending.left + pending.right > 0;
             let cue = if detail_action.is_some() {
                 Some(sound::Cue::Launch)
@@ -7390,6 +7521,17 @@ unsafe fn run() -> windows::core::Result<()> {
                             save_prefs(&ui);
                         }
                         testar_notificacao = true;
+                    }
+                    /* O TEMA TROCA NA HORA: a próxima tela já é a da outra dash. */
+                    (layout::SettingsSection::Temas, i) => {
+                        if let Some(t) = temas::Tema::TODOS.get(i) {
+                            ui.tema = *t;
+                            temas::usar(*t);
+                            ui.console.pick = 0;
+                            ui.ps5 = Default::default();
+                            console_layout::refresh_home(&mut ui, &lib, &order);
+                            save_prefs(&ui);
+                        }
                     }
                     (layout::SettingsSection::Som, 3) => {
                         // A abertura vale da próxima vez que o Tungsten abrir.
@@ -7819,7 +7961,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     for i in 0..lib.len() {
                         if lib.target(i) == pronto.uri { lib.baixando[i] = library::SEM_DOWNLOAD; }
                     }
-                    let _ = system_panel.send(system_panel::Command::RescanClassics);
+                    let _ = system_panel.send(system_panel::Command::ClassicoPronto(pronto.alvo.clone().into()));
                     continue;
                 }
                 if !installed::is_local_target(&pronto.alvo) { continue; }
@@ -8317,7 +8459,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     quadro_do_clique = true;
                 }
             }
-            let jogo = visible.get(ui.detail).map(|&g| g as usize).filter(|&g| g < lib.len() && !conquistas_retro::consoles(lib.plataforma[g]).is_empty())
+            let jogo = visible.get(ui.detail).map(|&g| g as usize).filter(|&g| g < lib.len() && !conquistas_retro::fonte(lib.plataforma[g]).is_empty())
                 // Aberto pelo Catálogo, o jogo que também é de PC mostra as conquistas da Steam.
                 .filter(|&g| !(lib.tambem_pc[g] && ui.source_filter == layout::ABA_CATALOGO));
             match jogo {
@@ -8331,9 +8473,11 @@ unsafe fn run() -> windows::core::Result<()> {
                         if outro { ui.achievements.clear(); if retro_pedido.is_some() { ui.retro_recado.clear(); } }
                         retro_pedido = Some((alvo.clone(), do_lb.clone()));
                         ui.retro = conquistas_retro::Estado::Buscando;
+                        ui.retro_fonte = conquistas_retro::fonte(lib.plataforma[g]);
+                        let tempo = tempo_jogado(&ui, &alvo);
                         let (tx, plataforma, nomes, raiz) = (retro_tx.clone(), lib.plataforma[g], vec![lib.title(g).to_string(), do_lb], emulators::directory());
                         let _ = std::thread::Builder::new().name("vitrine-conquistas-console".into()).spawn(move || {
-                            let _ = tx.send(conquistas_retro::buscar(&raiz, alvo, plataforma, &nomes));
+                            let _ = tx.send(conquistas_retro::buscar(&raiz, alvo, plataforma, &nomes, tempo));
                             wake::notify();
                         });
                     }
@@ -8409,8 +8553,57 @@ unsafe fn run() -> windows::core::Result<()> {
         if na_home && ui.home_count > 0 {
             if let Some(n) = home_shelf.take() { ui.console.row = 2; ui.console.selected = n.min(ui.home_count - 1); }
         }
+        let no_tema = ui.tema == temas::Tema::Ps5ish;
+        if no_tema { if na_home { ps5ish::chegar(&mut ui, false); } else { ps5ish::sair(&mut ui); } }
+        // O tema busca o fundo noutro lugar (ver `arte_cheia.rs`): a arte na placa é da outra dash.
+        if tema_da_arte != Some(ui.tema) {
+            if tema_da_arte.is_some() {
+                ui.arte_de = 0;
+                arte_espera = None;
+                if let Some(srv) = arte_srv.as_mut() { srv.esquecer(); }
+            }
+            tema_da_arte = Some(ui.tema);
+        }
+        /* AS IMAGENS DO PS5ISH (ver `ps5ish_folha.rs`): montadas ao fundo no tamanho em pixels
+         * da janela, sobem uma vez, e a memória de envio sai quando a placa terminou a cópia. */
+        if no_tema {
+            let linhas = ((width as f32 / 1920.0).min(height as f32 / 1080.0) * 1080.0).round() as u32;
+            if folha_pedida != linhas && ui.ps5_folha.as_ref().map(|o| o.altura) != Some(linhas) {
+                folha_pedida = linhas;
+                let (manda, rx) = std::sync::mpsc::channel();
+                folha_rx = Some(rx);
+                let _ = std::thread::Builder::new().name("vitrine-ps5ish".into()).spawn(move || {
+                    match ps5ish_folha::montar(linhas) {
+                        Some(f) => { let _ = manda.send(f); }
+                        None => eprintln!("imagens do PS5ish: a folha não foi montada"),
+                    }
+                    wake::notify();
+                });
+            }
+        }
+        if let Some(marca) = folha_soltar.filter(|&m| fence.GetCompletedValue() >= m) {
+            let _ = marca;
+            folha_soltar = None;
+            if let Some(t) = folha_textura.as_mut() { t.soltar_envio(); }
+        }
+        if let Some(f) = folha_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            folha_rx = None;
+            if f.onde.altura == folha_pedida {
+                // Uma textura nova a cada folha: a anterior já soltou a memória de envio.
+                folha_textura = midia::MediaTexture::new(&device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 13 }, ps5ish_folha::W, ps5ish_folha::H)
+                    .map_err(|e| eprintln!("imagens do PS5ish: {e}")).ok();
+                if let Some(t) = folha_textura.as_mut() {
+                    t.upload(&cmd_list, &f.bgra);
+                    ui.ps5_folha = Some(f.onde);
+                    folha_soltar = Some(fence_value);
+                    dirty = true;
+                }
+            }
+        }
         let destaque = if !na_home {
             u32::MAX
+        } else if no_tema {
+            ps5ish::destaque(&ui)
         } else if ui.console.row == 2 && ui.console.selected < ui.home_count {
             ui.home_games[ui.console.selected]
         } else if !ui.running_name.is_empty() && ui.home_running != u32::MAX {
@@ -8426,7 +8619,28 @@ unsafe fn run() -> windows::core::Result<()> {
                 appid => appid,
             })
             .unwrap_or(0);
+        // No tema, a ficha também tem a arte inteira e o logotipo.
+        let na_ficha_do_tema = no_tema && ui.screen == layout::Screen::Detail;
+        let appid_destaque = if na_ficha_do_tema && ui.detail_appid != u32::MAX { ui.detail_appid } else { appid_destaque };
         ui.home_appid = appid_destaque;
+        if (na_home || na_ficha_do_tema) && no_tema && appid_destaque > 0 && ui.logo_de != appid_destaque && ui.logo_falta != appid_destaque {
+            logo_srv.get_or_insert_with(logo_jogo::Servico::start).pedir(appid_destaque);
+        }
+        match logo_srv.as_ref().and_then(logo_jogo::Servico::pronto) {
+            Some((appid, Some(bgra))) if appid == appid_destaque => {
+                if logo_textura.is_none() {
+                    logo_textura = midia::MediaTexture::new(&device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 12 }, logo_jogo::W, logo_jogo::H)
+                        .map_err(|e| eprintln!("logotipo do jogo: {e}")).ok();
+                }
+                match logo_textura.as_mut() {
+                    Some(textura) => { textura.upload(&cmd_list, &bgra); ui.logo_de = appid; }
+                    None => ui.logo_falta = appid,
+                }
+                dirty = true;
+            }
+            Some((appid, None)) => { ui.logo_falta = appid; dirty = true; }
+            _ => {}
+        }
         if appid_destaque != ultimo_destaque {
             ultimo_destaque = appid_destaque;
             if appid_destaque > 0 && !fichas.get(&appid_destaque).is_some_and(|i| i.hero) {
@@ -8445,13 +8659,13 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         /* A ARTE EM TELA CHEIA (LB e RB). Por baixo fica a arte larga de sempre, que já está
          * na placa; a grande entra por cima quando a thread a entrega e a anterior sumiu. */
-        if na_home && ui.console.cheia && appid_destaque > 0 {
+        if ((na_home && (ui.console.cheia || no_tema)) || na_ficha_do_tema) && appid_destaque > 0 {
             if ui.arte_de != appid_destaque {
                 let vizinho = |passo: i32| usize::try_from(ui.console.selected as i32 + passo).ok().filter(|&n| n < ui.home_count)
                     .map(|n| ui.home_games[n] as usize).filter(|&i| i < lib.len()).map_or(0, |i| lib.appid[i]);
                 let vizinhos = [1, -1, 2].into_iter().map(vizinho).filter(|&a| a > 0).collect();
                 let captura = ui.home_info.as_ref().and_then(|i| i.screenshots.first().cloned());
-                arte_srv.get_or_insert_with(arte_cheia::Servico::start).pedir(arte_cheia::Pedido { appid: appid_destaque, captura, vizinhos });
+                arte_srv.get_or_insert_with(arte_cheia::Servico::start).pedir(arte_cheia::Pedido { appid: appid_destaque, captura, vizinhos, playnite: no_tema });
             }
         } else if let Some(srv) = arte_srv.as_mut() {
             srv.esquecer();
@@ -8533,6 +8747,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 let at = ui.media_index.min(count.saturating_sub(1));
                 let item = if count == 0 {
                     None
+                } else if trailer && at == 0 && ui.tema == temas::Tema::Ps5ish && ui.ps5.secao != 1 && !info.screenshots.is_empty() {
+                    // No PS5ish o trailer só toca com o foco nele: antes disso é uma foto.
+                    Some(midia::Item::Shot(info.screenshots[0].clone()))
                 } else if trailer && at == 0 {
                     Some(midia::Item::Trailer(info.trailer.clone()))
                 } else {
@@ -9269,7 +9486,12 @@ unsafe fn run() -> windows::core::Result<()> {
 ///
 /// Fica separado do laço porque a bancada de medição precisa exatamente do
 /// mesmo atlas: comparar montagens com fontes diferentes não compararia nada.
+/// O atlas de uma tela 16:9 desta largura (os testes e as medições).
 fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
+    build_atlas_tela(width, width * 9.0 / 16.0)
+}
+
+fn build_atlas_tela(width: f32, height: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
     boot_mark("[atlas] inicio");
     achievement_overlay::register_fonts();
     boot_mark("[atlas] fontes registradas");
@@ -9278,7 +9500,7 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
     // monitor; os outros tamanhos são fixos, como no original.
     let cover_px = (card_width_for(width) * 0.105).max(14.0).round() as u32;
 
-    let keys = [
+    let mut keys = vec![
         FontKey::new(ui_px(32.0), Weight::Bold),
         FontKey::new(ui_px(20.0), Weight::Normal),
         FontKey::new(ui_px(20.0), Weight::DemiBold),
@@ -9303,8 +9525,13 @@ fn build_atlas(width: f32) -> windows::core::Result<(text::Atlas, Fonts)> {
         // O título grande da ficha, sobre a arte do jogo.
         FontKey::new(detail_px(width, 76.0), Weight::Bold),
     ];
+    // As do tema ficam sempre no atlas: trocar de tema não refaz nada.
+    let ps5 = keys.len();
+    let ps5_escala = ps5ish::escala_das_letras(width, height);
+    keys.extend(ps5ish::fontes(ps5_escala));
 
     let fonts = Fonts {
+        ps5, ps5_escala,
         settings_title: 17, system_icons: 18,
         notification:15, notification_bold:16,
         spacing_scale: theme::metrics::spacing_scale(width),
@@ -10152,6 +10379,10 @@ fn apply_input(
             ui.jogo_ajustes = false;
             return;
         }
+        if ui.screen == layout::Screen::Detail && ui.tema == temas::Tema::Ps5ish && (ui.ps5.zoom || ui.detail_tab == 1) {
+            if ui.detail_tab == 1 { ui.detail_tab = 0; } else { ui.ps5.zoom = false; }
+            return;
+        }
         // Esc fecha o que estiver na frente antes de fechar o programa. Sair
         // direto de uma tela aberta seria perder o lugar de quem só queria
         // voltar.
@@ -10221,6 +10452,16 @@ fn apply_input(
                 *detail_action = Some(layout::DetailAction::ConfirmDownload);
             }
             return;
+        }
+        /* NO PS5ISH A FICHA DESCE: os botões, a mídia e os textos. Na página de conquistas o
+         * A não faz nada, porque os botões não estão na tela. */
+        if ui.tema == temas::Tema::Ps5ish && !pending.filter_prev && !pending.filter_next {
+            if ui.detail_tab == 0 {
+                let daqui = ps5ish::passo_da_ficha(ui, pending.up, pending.down, pending.left + pending.tab_prev as u32, pending.right + pending.tab_next as u32, pending.accept);
+                if daqui || pending.tab_prev || pending.tab_next { return; }
+            } else if pending.accept && !(ui.achievements.is_empty() && matches!(ui.retro, conquistas_retro::Estado::PedeConta | conquistas_retro::Estado::Falhou)) {
+                return;
+            }
         }
         /* LB/RB andam pela galeria (o trailer e as capturas da loja), circulando; os
          * gatilhos (LT/RT) trocam a aba de baixo: visão geral, ou as conquistas. */

@@ -50,6 +50,8 @@ fn main() {
     }
     background_components(&destination, std::path::Path::new(&out));
 
+    trophynx(&destination, std::path::Path::new(&out));
+
     println!("cargo:rerun-if-changed=runtime/media");
     for name in ["ffmpeg.exe","ffprobe.exe","avformat-63.dll","avcodec-63.dll","avdevice-63.dll","avfilter-12.dll","avutil-61.dll","swscale-10.dll","swresample-7.dll","LICENSE.txt"] {
         let source=std::path::Path::new("runtime/media").join(name);
@@ -102,6 +104,56 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/console/icones");
     std::fs::copy("assets/console/icones/PHOSPHOR-LICENSE.txt", notices.join("PHOSPHOR-LICENSE.txt"))
         .expect("copiar a licença dos pictogramas");
+}
+
+/// O motor do TrophyNX (GPL), num programa à parte: ver `native/trophynx/LEIAME.md`.
+fn trophynx(destination: &std::path::Path, out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=native/trophynx");
+    let raiz = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("native/trophynx");
+    let work = out.join("trophynx");
+    std::fs::create_dir_all(&work).expect("pasta do TrophyNX");
+    let fontes = raiz.join("upstream/source");
+    let mut cmd = cc::Build::new().target("x86_64-pc-windows-msvc").get_compiler().to_command();
+    cmd.current_dir(&work).args(["/nologo", "/O2", "/MT", "/EHsc", "/std:c++17", "/utf-8", "/w", "/D_CRT_SECURE_NO_WARNINGS"])
+        .arg(format!("/FI{}", raiz.join("compat/compat.h").display()));
+    for dir in [raiz.join("compat"), raiz.join("upstream/include"), fontes.clone(), fontes.join("formats")] {
+        cmd.arg(format!("/I{}", dir.display()));
+    }
+    cmd.arg(raiz.join("host.cpp"));
+    for dir in [fontes.clone(), fontes.join("formats")] {
+        let mut arquivos: Vec<_> = std::fs::read_dir(dir).expect("fontes do TrophyNX").flatten().map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "cpp" || e == "c")).collect();
+        arquivos.sort();
+        cmd.args(arquivos);
+    }
+    let exe = work.join("trophynx_host.exe");
+    cmd.arg(format!("/Fe:{}", exe.display()));
+    assert!(cmd.status().expect("compilador do TrophyNX").success(), "compilar o TrophyNX");
+    let destino = destination.join("media/trophynx");
+    std::fs::create_dir_all(&destino).expect("pasta do TrophyNX");
+    std::fs::copy(&exe, destino.join("trophynx_host.exe")).expect("copiar o TrophyNX");
+    /* As listas num arquivo só, no formato do pacote do próprio TrophyNX: o atualizador
+     * aceita até 256 arquivos por versão, e elas seriam um terço disso. */
+    let mut listas: Vec<_> = std::fs::read_dir(raiz.join("listas")).expect("listas do TrophyNX").flatten().map(|e| e.path()).collect();
+    listas.sort();
+    let mut pacote = String::from("{\"files\":{");
+    for (n, p) in listas.iter().enumerate() {
+        let texto = std::fs::read_to_string(p).expect("lista do TrophyNX");
+        pacote.push_str(if n == 0 { "\"" } else { ",\"" });
+        pacote.push_str(p.file_name().unwrap().to_str().unwrap());
+        pacote.push_str("\":\"");
+        for c in texto.chars() {
+            match c {
+                '"' => pacote.push_str("\\\""),
+                '\\' => pacote.push_str("\\\\"),
+                c if (c as u32) < 0x20 => pacote.push_str(&format!("\\u{:04x}", c as u32)),
+                c => pacote.push(c),
+            }
+        }
+        pacote.push('"');
+    }
+    pacote.push_str("}}");
+    std::fs::write(destino.join("listas.json"), pacote).expect("gravar as listas do TrophyNX");
 }
 
 fn background_components(destination: &std::path::Path, out: &std::path::Path) {

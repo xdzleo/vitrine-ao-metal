@@ -327,9 +327,30 @@ fn start_with(uri: &str, config: &Config) -> Result<windows::Win32::Foundation::
     if !allowed {
         return Err("Jogo fora das pastas configuradas".into());
     }
+    // Sem a BIOS, o emulador abriria uma caixa de erro que o controle não fecha.
+    let falta = falta_para_abrir(game.system, config);
+    if !falta.is_empty() {
+        return Err(falta);
+    }
+    /* A CONFIGURAÇÃO É CONFERIDA A CADA ABERTURA: a conta, a tela ou a própria instalação
+     * podem ter mudado. Não deu, o jogo abre assim mesmo. */
+    if let Err(e) = crate::emu_config::preparar(game.system, &executable) {
+        eprintln!("emulador: {e}");
+    }
+    let args = arguments(game.system, &executable, &game.rom);
+    let pasta = executable.parent().ok_or("Pasta do emulador inválida")?;
+    /* SEM OS DIREITOS DE ADMINISTRADOR do Tungsten: o Ryujinx se recusa a abrir com eles,
+     * e os outros não precisam. Os que a pessoa instalou por conta própria seguem como
+     * sempre: a pasta deles pode só aceitar escrita de administrador. */
+    let comum = game.system == System::Switch || crate::emu_config::nosso(&executable);
+    if comum && crate::elevacao::elevado() {
+        if let Some(h) = crate::elevacao::abrir_comum(&executable, &args, pasta) {
+            return Ok(h);
+        }
+    }
     let child = std::process::Command::new(&executable)
-        .args(arguments(game.system, &executable, &game.rom))
-        .current_dir(executable.parent().ok_or("Pasta do emulador inválida")?)
+        .args(args)
+        .current_dir(pasta)
         .creation_flags(0x08000000)
         .spawn()
         .map_err(|e| format!("Não foi possível iniciar o emulador: {e}"))?;
@@ -886,7 +907,77 @@ fn row(key: String, label: String, detail: String, work: Work) -> Row {
         enabled: true,
     }
 }
+/// Entrar ou sair do RetroAchievements: a mesma conta serve ao RetroArch, ao DuckStation
+/// e ao PCSX2.
+fn linha_da_conta() -> Row {
+    match crate::conquistas_extra::ra_session() {
+        Some(s) => row(
+            "ra-logout".into(),
+            format!("RetroAchievements: {}", s.user),
+            "Conectado · aperte para sair".into(),
+            Work::RaLogout,
+        ),
+        None => row(
+            "ra-login".into(),
+            "Entrar no RetroAchievements".into(),
+            "Conquistas nos jogos de PS1, PS2 e retrô, com uma conta só".into(),
+            Work::RaLogin,
+        ),
+    }
+}
+
+/// Uma instalação por vez: a da tela e a de um download que terminou gravam o mesmo
+/// `emulators.json`.
+static INSTALANDO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Um download terminou com uma ROM: deixa o emulador dela instalado e configurado.
+/// Devolve o recado final ("" quando a pasta não tem ROM).
+pub fn garantir(pasta: &Path, aviso: &dyn Fn(String)) -> Result<String, String> {
+    let Some(system) = has_rom(pasta) else { return Ok(String::new()) };
+    let _uma = INSTALANDO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = Config::load();
+    let mut lembrete = String::new();
+    if !config.ready(system) {
+        aviso(format!("Preparando o {} para o jogo de {}…", system.emulator(), system.label()));
+        if system.is_retro() {
+            config.retroarch = crate::emu_baixar::instalar_retroarch(aviso)?;
+        } else {
+            let exe = crate::emu_baixar::instalar(system, aviso)?;
+            config.setup(system).executable = exe;
+        }
+        config.save()?;
+        if system == System::Xbox360 {
+            lembrete = format!(" {}", crate::emu_config::XENIA_LEMBRETE);
+            crate::emu_config::xenia_lembrete_visto();
+        }
+    }
+    // Nos retrô a BIOS é só um lembrete: há núcleos que abrem sem ela.
+    let falta = if system.is_retro() { crate::retro::missing_bios(system, &config.retroarch) } else { falta_para_abrir(system, &config) };
+    Ok(if falta.is_empty() { format!("Jogo de {} pronto nos Clássicos.{lembrete}", system.label()) } else { falta })
+}
+
+/// O que falta para um jogo deste console abrir (a BIOS, as chaves), já como frase.
+/// Só nos emuladores que o Tungsten instalou: nos outros, a pasta pode ser outra.
+fn falta_para_abrir(system: System, config: &Config) -> String {
+    if system.is_retro() {
+        return String::new();
+    }
+    match config.setups.iter().find(|s| s.system == system) {
+        Some(s) if crate::emu_config::nosso(&s.executable) && !crate::emu_config::bios_em_outro_lugar(system, &s.executable) => {
+            crate::emu_baixar::frase_bios(system, &s.executable)
+        }
+        _ => String::new(),
+    }
+}
+
 impl Browser {
+    /// Onde a conta foi pedida: os retrô, ou a página do PS1 ou do PS2.
+    pub fn pagina_da_conta(&self) -> Work {
+        match &self.current {
+            Some(Work::System(s)) if matches!(s, System::Ps1 | System::Ps2) => Work::System(*s),
+            _ => Work::Retro,
+        }
+    }
     pub fn run(&mut self, work: Work) -> Result<Outcome, String> {
         self.run_with(work, &|_| {})
     }
@@ -1008,6 +1099,9 @@ impl Browser {
                 message = "Pasta removida da busca. Os arquivos permanecem no disco.".into();
             }
             Work::Install(_) | Work::InstallAll | Work::InstallRetroArch => {
+                let _uma = INSTALANDO.lock().unwrap_or_else(|e| e.into_inner());
+                // Um download pode ter instalado outro emulador enquanto se esperava.
+                config = Config::load();
                 let systems: Vec<System> = match &work {
                     Work::Install(system) => vec![*system],
                     Work::InstallRetroArch => Vec::new(),
@@ -1041,6 +1135,10 @@ impl Browser {
                             config.setup(*system).executable = exe;
                             config.save()?;
                             feitos.push(system.emulator());
+                            if *system == System::Xbox360 {
+                                falta.push(crate::emu_config::XENIA_LEMBRETE.into());
+                                crate::emu_config::xenia_lembrete_visto();
+                            }
                         }
                         Err(e) => erros.push(e),
                     }
@@ -1071,12 +1169,10 @@ impl Browser {
             }
             Work::RaLogout => {
                 crate::conquistas_extra::ra_logout();
-                if config.retroarch.is_file() {
-                    crate::conquistas_extra::configure_retroarch(&config.retroarch);
-                }
+                crate::emu_config::repassar_conta(&config);
                 message = "Você saiu do RetroAchievements.".into();
-                self.history = vec![Work::Home];
-                work = Work::Retro;
+                // De volta à página de onde se saiu: os retrô, o PS1 ou o PS2.
+                work = self.history.pop().unwrap_or(Work::Retro);
             }
             Work::Scan => {
                 let found = scan(&config);
@@ -1168,20 +1264,7 @@ impl Browser {
             }
             Work::Retro => {
                 let pronto = config.retroarch.is_file();
-                rows.push(match crate::conquistas_extra::ra_session() {
-                    Some(s) => row(
-                        "ra-logout".into(),
-                        format!("RetroAchievements: {}", s.user),
-                        "Conectado · aperte para sair".into(),
-                        Work::RaLogout,
-                    ),
-                    None => row(
-                        "ra-login".into(),
-                        "Entrar no RetroAchievements".into(),
-                        "Conquistas e notificações nos jogos retrô".into(),
-                        Work::RaLogin,
-                    ),
-                });
+                rows.push(linha_da_conta());
                 let (instalada, nova) = if pronto { crate::emu_baixar::atualizacao("RetroArch", &config.retroarch) } else { Default::default() };
                 rows.push(row(
                     "install-retroarch".into(),
@@ -1242,6 +1325,9 @@ impl Browser {
                     },
                     Work::Install(*system),
                 ));
+                if matches!(system, System::Ps1 | System::Ps2) {
+                    rows.push(linha_da_conta());
+                }
                 rows.push(row(
                     "exe".into(),
                     format!("Selecionar {}", system.emulator()),

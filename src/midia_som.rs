@@ -179,7 +179,7 @@ fn tocar_com_mf(path: &PathBuf, pausado: &Arc<AtomicBool>, parar: &AtomicBool) -
 /// Entrada intercalada de `ac` canais → saída de `canais`, com reamostragem linear
 /// (`passo` = taxa de entrada / taxa de saída; 1,0 quando o Windows já converteu).
 /// `pos` e `ultimo` atravessam os blocos, para não haver estalo na emenda.
-fn converter(entrada: &[f32], ac: usize, canais: usize, passo: f64, pos: &mut f64, ultimo: &mut [f32], saida: &mut Vec<f32>) {
+pub(crate) fn converter(entrada: &[f32], ac: usize, canais: usize, passo: f64, pos: &mut f64, ultimo: &mut [f32], saida: &mut Vec<f32>) {
     let quadros = entrada.len() / ac;
     if quadros == 0 {
         return;

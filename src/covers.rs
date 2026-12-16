@@ -420,6 +420,9 @@ where
             let client = client.clone();
             let url = (*url).clone();
             downloads.spawn(async move {
+                if let Some(imagem) = crate::conquistas_emu::do_disco(&url) {
+                    return imagem.map(|b| (url, Some(b)));
+                }
                 let response = client.get(&url).send().await.ok()?;
                 if response.status() == reqwest::StatusCode::NOT_FOUND {
                     return Some((url, None));

@@ -345,6 +345,12 @@ pub fn instalar(system: System, aviso: &dyn Fn(String)) -> Result<PathBuf, Strin
     if let Some(bios) = pasta_bios(system, &exe) {
         let _ = std::fs::create_dir_all(bios);
     }
+    /* ANTES DA PRIMEIRA ABERTURA, que no PS3 é a do firmware: o RPCS3 grava os padrões
+     * dele nela. */
+    aviso(format!("Configurando o {nome}…"));
+    if let Err(e) = crate::emu_config::preparar(system, &exe) {
+        aviso(format!("{nome} instalado, mas não deu para configurar: {e}"));
+    }
     if system == System::Ps3 && !firmware_ps3_pronto(&exe) {
         if let Err(e) = firmware_ps3(&exe, aviso) {
             aviso(format!("RPCS3 instalado, mas o firmware não: {e}"));
@@ -519,7 +525,7 @@ mod tests {
     fn baixa_e_configura_cada_emulador() {
         assert!(std::env::var_os("VITRINE_EMU_REAL").is_some());
         let only = std::env::var("VITRINE_EMU_SO").unwrap_or_default();
-        for system in System::ALL {
+        for system in System::STANDALONE {
             if !only.is_empty() && !format!("{system:?}").eq_ignore_ascii_case(&only) {
                 continue;
             }
@@ -630,13 +636,15 @@ pub fn instalar_retroarch(aviso: &dyn Fn(String)) -> Result<PathBuf, String> {
             falhas.push(format!("{core} ({e})"));
         }
     }
-    /* TELA CHEIA, E SEM PAUSAR QUANDO PERDE O FOCO: é a Vitrine que fica por
-     * cima ao apertar o botão do guia, e o jogo não deve congelar sozinho. */
     let cfg = dir.join("retroarch.cfg");
-    set_cfg(&cfg, "video_fullscreen", "true");
-    set_cfg(&cfg, "pause_nonactive", "false");
     set_cfg(&cfg, "libretro_directory", ":\\cores");
     set_cfg(&cfg, "system_directory", ":\\system");
+    /* TELA CHEIA, E SEM PAUSAR QUANDO PERDE O FOCO: é a Vitrine que fica por
+     * cima ao apertar o botão do guia, e o jogo não deve congelar sozinho. Isso e a
+     * resolução dos núcleos 3D saem do `emu_config`. */
+    if let Err(e) = crate::emu_config::preparar(System::Snes, &exe) {
+        aviso(format!("RetroArch instalado, mas não deu para configurar: {e}"));
+    }
     // Conquistas: a conta do RetroAchievements e o log que a Vitrine lê.
     crate::conquistas_extra::configure_retroarch(&exe);
     if !falhas.is_empty() {

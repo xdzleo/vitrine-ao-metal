@@ -51,6 +51,10 @@ pub enum Action {
     Profile,
     Resume,
     Game(usize),
+    /// Abrir o jogo sem passar pela ficha (o botão Jogar do tema PS5ish).
+    Jogar(usize),
+    /// A Biblioteca, já com o teclado da busca.
+    Buscar,
     /// Início: passar para a capa ao lado, com a arte na tela inteira (-1 ou 1).
     Capa(i8),
     /// Início: trocar a lista da prateleira (-1 ou 1).

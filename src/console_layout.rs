@@ -13,8 +13,15 @@ use crate::{
     theme::{alpha, Color, Theme},
 };
 
-/// Quantas capas cabem na prateleira da Home.
-pub const PRATELEIRA: usize = 8;
+/// Quantas capas a prateleira da Home guarda, no tema que mostra mais.
+pub const PRATELEIRA: usize = crate::ps5ish::VAGAS;
+/// Quantas cabem na prateleira da Tungsten.
+const CAPAS: usize = 8;
+
+/// Quantas a dash de agora mostra.
+fn vagas(ui: &UiState) -> usize {
+    if ui.tema == crate::temas::Tema::Ps5ish { PRATELEIRA } else { CAPAS }
+}
 
 pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
     ui.home_games.fill(u32::MAX);
@@ -33,6 +40,7 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         ui.home_games[0] = i as u32;
         ui.home_count = 1;
     }
+    let vagas = vagas(ui);
     // Inserção em vagas fixas: a ordem recente sai sem alocar uma segunda biblioteca.
     let pinned=ui.home_count;
     for &i in order {
@@ -42,26 +50,31 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         if !recentes||Some(index)==active{continue;}
         let mut at=pinned;
         while at<ui.home_count && lib.last_played[ui.home_games[at] as usize]>=lib.last_played[index]{at+=1;}
-        if at>=PRATELEIRA{continue;}
-        let end=ui.home_count.min(PRATELEIRA-1);
+        if at>=vagas{continue;}
+        let end=ui.home_count.min(vagas-1);
         for slot in (at+1..=end).rev(){ui.home_games[slot]=ui.home_games[slot-1];}
-        ui.home_games[at]=i;ui.home_count=(ui.home_count+1).min(PRATELEIRA);
+        ui.home_games[at]=i;ui.home_count=(ui.home_count+1).min(vagas);
     }
-    if !recentes { encher_com_a_lista(ui, lib); }
+    if !recentes {
+        for id in lista_da(ui, lib, ui.prateleira, vagas) {
+            ui.home_games[ui.home_count] = id;
+            ui.home_count += 1;
+        }
+    }
     if ui.console.row == 2 {
         ui.console.selected = ui.console.selected.min(ui.home_count.saturating_sub(1));
     }
     if ui.home_count == 0 { ui.console.cheia = false; }
 }
 
-/// As vagas da prateleira com a lista escolhida, na ordem dela. O jogo que a pessoa tem
+/// Os primeiros `cabem` jogos de uma lista, na ordem dela. O jogo que a pessoa tem
 /// vale mais que o mesmo jogo no catálogo; o que não está em nenhum dos dois não aparece.
-fn encher_com_a_lista(ui: &mut UiState, lib: &Library) {
+fn lista_da(ui: &UiState, lib: &Library, qual: Prateleira, cabem: usize) -> Vec<u32> {
     let listas = ui.listas.clone();
     let lugar: std::collections::HashMap<u32, usize> =
-        listas.da_prateleira(ui.prateleira).iter().enumerate().rev().map(|(n, a)| (*a, n)).collect();
-    if lugar.is_empty() { return; }
-    let mut achados = vec![u32::MAX; listas.da_prateleira(ui.prateleira).len()];
+        listas.da_prateleira(qual).iter().enumerate().rev().map(|(n, a)| (*a, n)).collect();
+    if lugar.is_empty() { return Vec::new(); }
+    let mut achados = vec![u32::MAX; listas.da_prateleira(qual).len()];
     for i in 0..lib.len() {
         if lib.appid[i] == 0 || lib.target(i).is_empty() { continue; }
         let Some(&n) = lugar.get(&lib.appid[i]) else { continue };
@@ -71,10 +84,7 @@ fn encher_com_a_lista(ui: &mut UiState, lib: &Library) {
         let antes = achados[n];
         if antes == u32::MAX || (!do_catalogo && lib.source[antes as usize] == Source::Catalogue) { achados[n] = i as u32; }
     }
-    for id in achados.into_iter().filter(|&i| i != u32::MAX).take(PRATELEIRA) {
-        ui.home_games[ui.home_count] = id;
-        ui.home_count += 1;
-    }
+    achados.into_iter().filter(|&i| i != u32::MAX).take(cabem).collect()
 }
 
 /// LT e RT (ou o clique no nome): a prateleira mostra outra lista, do começo.
@@ -470,7 +480,7 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     let cards_y = s(710.);
     let cw = s(196.);
     let ch = s(294.);
-    let gap = s((1760. - 196. * PRATELEIRA as f32) / (PRATELEIRA - 1) as f32);
+    let gap = s((1760. - 196. * CAPAS as f32) / (CAPAS - 1) as f32);
     let radius = s(10.);
     let shelf_on = (row_at - 1.0).clamp(0., 1.);
     for (pos, &id) in ui.home_games[..ui.home_count].iter().enumerate() {

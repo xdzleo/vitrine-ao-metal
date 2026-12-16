@@ -73,6 +73,11 @@ def main():
     for arch in ['x64', 'x86']:
         for name in ['vitrine_background.dll', 'vitrine_background_host.exe']:
             add(RELEASE/'media/background'/arch/name, 'media/background/'+arch+'/'+name)
+    # Conquistas de Switch: o motor do TrophyNX (GPL) e as listas dele, num programa a parte.
+    add(RELEASE/'media/trophynx/trophynx_host.exe', 'media/trophynx/trophynx_host.exe')
+    add(RELEASE/'media/trophynx/listas.json', 'media/trophynx/listas.json')
+    for name in ['LICENSE', 'LEIAME.md']:
+        add(ROOT/'native/trophynx'/name, 'licenses/trophynx/'+name)
     for name in ['LICENSE.txt', 'provenance.json']:
         add(ROOT/'vendor/minhook'/name, 'licenses/minhook/'+name)
     # EasyFPS: o PawnIO e o modulo AMDFamily17 vao embutidos no vitrine_sensor.exe.
@@ -150,6 +155,10 @@ def main():
     add(ROOT/'assets/console/icones/PHOSPHOR-LICENSE.txt', 'licenses/icons/PHOSPHOR-LICENSE.txt')
     # A letra vai embutida no vitrine.exe; a OFL pede a licença junto.
     add(ROOT/'assets/console/fontes/OFL.txt', 'licenses/fonts/TungstenSans-OFL.txt')
+    # O tema PS5ish (MIT) e a Lato (OFL): imagens e letra vão embutidas no vitrine.exe.
+    add(ROOT/'assets/temas/ps5ish/LICENSE', 'licenses/ps5ish/LICENSE')
+    add(ROOT/'assets/temas/ps5ish/imagens/ORIGEM.md', 'licenses/ps5ish/ORIGEM.md')
+    add(ROOT/'assets/console/fontes/LATO-OFL.txt', 'licenses/fonts/Lato-OFL.txt')
     for name in ['NOTICES.md', 'Hydra-MIT.txt', 'NotoSans-OFL.txt', 'provenance.json']:
         add(ROOT/'assets/notifications'/name, 'licenses/notifications/'+name)
     add(ROOT/'docs/GUIA.html', 'docs/GUIA.html')
