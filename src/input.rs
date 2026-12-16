@@ -219,6 +219,10 @@ pub struct EventQueue {
     /// sozinho, e o atraso seria o tempo de espera inteiro. Com o sinal, o
     /// toque acorda o laço na hora, e dormir não custa latência nenhuma.
     wake: HANDLE,
+    /// Quem produz são duas threads: a leitura do controle e a vigia do botão Xbox. Sem a
+    /// trava, as duas podiam escolher a mesma posição e um dos botões se perdia. Ela dura
+    /// uma escrita de memória; a leitura do laço de desenho não passa por ela.
+    produzindo: AtomicBool,
 }
 
 // SAFETY: o acesso às células é disciplinado pelos índices — o produtor só
@@ -246,6 +250,7 @@ impl EventQueue {
             tail: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
             wake,
+            produzindo: AtomicBool::new(false),
         })
     }
 
@@ -254,16 +259,20 @@ impl EventQueue {
         self.wake
     }
 
-    /// Só a thread de entrada chama isto.
+    /// Chamado pelas threads de entrada, uma de cada vez (ver `produzindo`).
     ///
     /// Descarta quando cheio em vez de esperar: numa fila de entrada, o evento
     /// velho não interessa mais do que manter a leitura em dia. Esperar aqui
     /// seria trocar a garantia de latência por completude que ninguém pediu.
     pub fn push(&self, event: InputEvent) -> bool {
+        while self.produzindo.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            std::hint::spin_loop();
+        }
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
 
         if head.wrapping_sub(tail) >= CAPACITY {
+            self.produzindo.store(false, Ordering::Release);
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -273,6 +282,7 @@ impl EventQueue {
         unsafe { *self.slots[head & MASK].get() = event }
 
         self.head.store(head.wrapping_add(1), Ordering::Release);
+        self.produzindo.store(false, Ordering::Release);
 
         // Publicar ANTES de acordar. Ao contrário, o laço poderia acordar,
         // olhar a fila, não achar nada e voltar a dormir com o evento já

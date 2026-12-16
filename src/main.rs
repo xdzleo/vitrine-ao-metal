@@ -130,6 +130,7 @@ mod library;
 mod presence;
 mod queue;
 mod reflex;
+mod ritmo;
 mod settings;
 mod glass;
 mod motion;
@@ -559,6 +560,25 @@ struct Pending {
     /// botão esquerdo desceu, em pixels da janela. O direito é o `back`.
     mouse: Option<(i32, i32)>,
     clique: Option<(i32, i32)>,
+}
+
+/// O que a janela coletou, para este quadro. Os avisos do Windows ("outra janela tomou a
+/// frente", "o monitor mudou") FICAM: quem os trata é o começo do laço, que já passou. Eles
+/// podem ter chegado durante a espera do quadro, e recolhidos aqui se perdiam (a Tungsten
+/// deixava de retomar a frente).
+fn colher(p: &mut Pending) -> Pending {
+    let avisos = Pending { foreground_changed: p.foreground_changed, display_changed: p.display_changed, ..Default::default() };
+    std::mem::replace(p, avisos)
+}
+
+#[test]
+fn colher_a_entrada_nao_engole_os_avisos_da_janela() {
+    let mut p = Pending { up: 2, accept: true, foreground_changed: true, display_changed: true, ..Default::default() };
+    let quadro = colher(&mut p);
+    assert!(quadro.up == 2 && quadro.accept, "os botões vão para o quadro");
+    assert!(p.up == 0 && !p.accept, "e não se repetem no seguinte");
+    assert!(p.foreground_changed && p.display_changed, "os avisos esperam o começo do laço");
+    assert!(!colher(&mut Pending::default()).foreground_changed);
 }
 
 unsafe fn bridge_input(p:&Pending,ui:&mut UiState,bridge:&ui_bridge::Service,sessions:&game_session::Service,last_game:Option<&game_session::Game>,window:HWND) {
@@ -1663,6 +1683,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * e a orientacao oficial diz que o padrao dela e UMA. Varrido abaixo. */
     let mut dstorage_submit_threads: u32 = 0;
     let mut scroll_seconds = 0u64;
+    let mut bench_entrada = 0u32;
     let mut segurar = false;
     let mut clicar_depois: Option<u64> = None;
     let mut library_size = PLACEHOLDER_GAMES;
@@ -1705,6 +1726,12 @@ unsafe fn run() -> windows::core::Result<()> {
             "--preview-xbox-session" => { args.next(); },
             "--notification-json" | "--notification-t" | "--notification-estilo" | "--notification-seq" | "--session-test-first" | "--session-test-second" | "--session-test-steam" => { args.next(); },
             "--controller-icons" => preview_controller = args.next().map(|v| controller_glyphs::Preference::parse(&v)),
+            // Botões inventados, na janela de verdade: do botão até a imagem na tela.
+            "--bench-entrada" => {
+                bench_entrada = args.next().and_then(|v| v.parse().ok()).unwrap_or(400);
+                open_library = true;
+                sample_library = true;
+            }
             "--frames" => frame_limit = args.next().and_then(|v| v.parse().ok()),
             "--test-input-only" => {}, // Honored only together with --console-test.
             "--shot" => shot = args.next(),
@@ -2153,7 +2180,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * swap chain e o atlas de fontes são feitos para essa resolução, por isso
      * trocar de tela reinicia a Vitrine em vez de redimensionar. */
     let boot_preferences = settings::load();
-    if !background_test && !console_test && shot.is_none() && frame_limit.is_none() {
+    if !background_test && !console_test && shot.is_none() && frame_limit.is_none() && bench_entrada == 0 {
         if let Err(error) = monitor_activation::enable(&boot_preferences.monitor, false) {
             eprintln!("reativar tela do console: {error}");
         }
@@ -2615,6 +2642,7 @@ unsafe fn run() -> windows::core::Result<()> {
     mem_mark("cadeia de troca");
     swap_chain.SetMaximumFrameLatency(1)?;
     let waitable: HANDLE = swap_chain.GetFrameLatencyWaitableObject();
+    let mut ritmo = ritmo::Ritmo::new(waitable, display_mode::current().map(|m| m.hz).unwrap_or(0));
 
     let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -2921,7 +2949,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let installed_ms = input::ticks_to_ms(input::qpc() - installed_start);
     boot_mark("instalados varridos");
 
-    let sample_library = sample_library && (shot.is_some() || scroll_seconds > 0 || idle_seconds > 0 || frame_limit.is_some());
+    let sample_library = sample_library && (bench_entrada > 0 || shot.is_some() || scroll_seconds > 0 || idle_seconds > 0 || frame_limit.is_some());
     let mut lib = if sample_library {
         library::placeholder(library_size)
     } else {
@@ -3189,7 +3217,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut loja_produtos: Vec<xbox_loja::Produto> = Vec::new();
     let mut loja_atualizacoes: std::collections::HashMap<String, (String, String)> = Default::default();
     // Com a conta guardada, entra sozinho ao abrir, como um console já logado.
-    if (xbox_windows::tem_conta() || xbox_conta::tem_conta()) && !std::env::args().any(|a| a == "--background-test") {
+    // A bancada do botão abre dezenas de vezes seguidas: não é hora de mexer na conta.
+    if bench_entrada == 0 && (xbox_windows::tem_conta() || xbox_conta::tem_conta()) && !std::env::args().any(|a| a == "--background-test") {
         service.send(xbox::Command::Connect);
     }
     let mut xbox_version = 0u64;
@@ -3801,7 +3830,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * (`boot_array`), para não pesar na abertura medida. */
     let mut abertura = abertura::Abertura::nova(
         ui.abertura && shot.is_none() && frame_limit.is_none() && !console_test && !background_test
-            && !std::env::args().any(|a| a == "--notification-preview") && scroll_seconds == 0 && idle_seconds == 0
+            && !std::env::args().any(|a| a == "--notification-preview") && scroll_seconds == 0 && idle_seconds == 0 && bench_entrada == 0
             && std::env::var_os("VITRINE_SEM_ABERTURA").is_none() && VISIVEL.with(std::cell::Cell::get),
     );
     let mut boot_array: Option<cover_array::CoverArray> = None;
@@ -4002,7 +4031,35 @@ unsafe fn run() -> windows::core::Result<()> {
     struct Barras; impl Drop for Barras { fn drop(&mut self) { guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
+    /* A BANCADA DO BOTÃO (`--bench-entrada N`): uma thread inventa N toques para os lados, com
+     * o instante de cada um, em rajadas (a tela em movimento) e depois de pausas (a tela
+     * parada). O laço os trata como os do controle, e `ritmo` anota quando cada um apareceu. */
+    static BENCH_FIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if bench_entrada > 0 {
+        ritmo.medir = true;
+        // Por cima de tudo enquanto mede: qualquer janela à frente liga o compositor do
+        // Windows, e a medida seria a dele.
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        ui.motion.reduced = false;
+        let (fila, janela) = (events.clone(), hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("vitrine-bench".into()).spawn(move || {
+            let dormir = |ms: f64| std::thread::sleep(std::time::Duration::from_secs_f64(ms / 1000.0));
+            dormir(3000.0);
+            let mut semente = 0x9E37_79B9_7F4A_7C15u64;
+            for i in 0..bench_entrada {
+                semente ^= semente << 13; semente ^= semente >> 7; semente ^= semente << 17;
+                let acaso = (semente % 10_000) as f64 / 10_000.0;
+                dormir(if i % 8 == 0 { 900.0 + acaso * 50.0 } else { 60.0 + acaso * 60.0 });
+                let lado = if (i / 4) % 2 == 0 { input::Direction::Right } else { input::Direction::Left };
+                fila.push(input::InputEvent { kind: input::Kind::Move(lado), at: input::qpc() });
+            }
+            dormir(1200.0);
+            BENCH_FIM.store(true, std::sync::atomic::Ordering::Release);
+            unsafe { let _ = PostMessageW(HWND(janela as *mut _), WM_NULL, WPARAM(0), LPARAM(0)); }
+        });
+    }
     while running {
+        if BENCH_FIM.load(std::sync::atomic::Ordering::Acquire) { break; }
         if frame == 0 { boot_mark("laco: inicio"); }
         // A Vitrine roda elevada e o teste não: sem isto o Windows barra a mensagem dele.
         if frame == 0 && tortura() { let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP + 10, MSGFLT_ALLOW, None); }
@@ -5366,17 +5423,27 @@ unsafe fn run() -> windows::core::Result<()> {
             continue;
         }
 
-        // Espera a vez ANTES de gravar: é isto que impede a fila de crescer e
-        // é de onde vem a latência baixa de apresentação.
-        /* O Reflex dorme AQUI, antes de tudo. Esta chamada é o atraso
-         * proposital: ela devolve no instante em que começar o quadro ainda dá
-         * tempo de terminar. Tudo o que vem depois — inclusive a leitura da
-         * entrada — acontece com o mundo o mais atual possível. */
-        if (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd))) && !IsIconic(hwnd).as_bool() || shot.is_some() {
-            // Input is consumed first; the pacing sleep is placed at render submission.
+        /* A VEZ DO QUADRO VEM ANTES DA LEITURA DO CONTROLE (ver `ritmo.rs`). Primeiro a
+         * cadeia libera a vez e, com a tela em movimento, o quadro é segurado até a última
+         * hora; só então o controle, o teclado e o mouse são lidos. O que chegar durante a
+         * espera entra neste quadro, e não no seguinte.
+         *
+         * Os serviços do laço já rodaram, acima, dentro da folga. Escondida ou minimizada, a
+         * janela não apresenta e não espera por nada. */
+        if ritmo.ligado() && !background_test && (VISIVEL.with(std::cell::Cell::get) || shown_elsewhere || launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd))) && !IsIconic(hwnd).as_bool() {
+            if !ritmo.tem_a_vez() {
+                if let Some(reflex) = reflex.as_mut() { reflex.begin_frame(); }
+            }
+            if ritmo.esperar_a_vez() {
+                ritmo.segurar();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT { running = false; break; }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if !running { break; }
+            }
         }
-
-        // Frame pacing follows input and session servicing, never blocks a minimized window.
 
         // Daqui para a frente é trabalho nosso, e é isso que a marca delimita.
         if let Some(reflex) = reflex.as_ref() {
@@ -5390,7 +5457,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
-        let mut pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        let mut pending = PENDING.with(|p| colher(&mut p.borrow_mut()));
         if vigia_links.as_ref().is_some_and(deep_link::Vigia::chegou) {
             pending.link = true;
         }
@@ -7807,9 +7874,12 @@ unsafe fn run() -> windows::core::Result<()> {
             continue;
         }
         let pacing_start=Instant::now();
-        if let Some(reflex)=reflex.as_mut(){reflex.begin_frame();}
         if frame == 0 { boot_mark("antes da espera da cadeia"); }
-        if !background_test && WaitForSingleObjectEx(waitable, 50, false) == windows::Win32::Foundation::WAIT_TIMEOUT { continue; }
+        // Quem já tem a vez (o caso comum, ver acima) passa direto.
+        if !background_test && !ritmo.tem_a_vez() {
+            if let Some(reflex)=reflex.as_mut(){reflex.begin_frame();}
+            if !ritmo.esperar_a_vez() { continue; }
+        }
         if frame == 0 { boot_mark("cadeia liberou"); }
         let pacing_wait=pacing_start.elapsed();
         let index = swap_chain.GetCurrentBackBufferIndex() as usize;
@@ -8813,6 +8883,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * o relatório do controle chegou até o instante em que o quadro que o
          * reflete foi entregue à cadeia de troca. O que falta para o pixel é a
          * varredura do painel, que não é nossa. */
+        if !background_test { ritmo.apresentou(oldest_event); }
         if let Some(at) = oldest_event {
             input_latencies.push(input::ticks_to_ms(input::qpc().saturating_sub(at)));
         }
@@ -8911,6 +8982,7 @@ unsafe fn run() -> windows::core::Result<()> {
         // O quadro foi desenhado; so um evento novo justifica o proximo — ou um
         // movimento ainda a caminho. Quando ele encaixa, o laco volta a dormir.
         dirty = ui.motion.active || sequencia.is_some();
+        ritmo.terminou(dirty);
         if idle_seconds > 0 && wall_at_first_frame.elapsed().as_secs() >= idle_seconds {
             running = false;
         }
@@ -8991,6 +9063,7 @@ unsafe fn run() -> windows::core::Result<()> {
     report_presentation(first_stats, last_stats);
     report_reflex(reflex.as_ref());
     report_input(&input_stats, &events, &mut input_latencies);
+    if bench_entrada > 0 { report_ritmo(&mut ritmo); }
 
     if let Some(thread)=input_thread {thread.signal();}
     if restart_requested{
@@ -10496,6 +10569,23 @@ fn report_presentation(first: Option<(u32, u32)>, last: Option<(u32, u32)>) {
         }
     );
     println!("nome do modo                so o PresentMon responde; nao ha API em processo");
+}
+
+/// O resultado de `--bench-entrada`.
+fn report_ritmo(ritmo: &mut ritmo::Ritmo) {
+    let (periodo, trabalho, margem) = ritmo.estado();
+    println!("\n=== do botao ate a tela ===");
+    println!("caminho                     {}", if ritmo.ligado() { "novo (espera antes de ler)" } else { "antigo (le antes de esperar)" });
+    println!("atualizacao da tela         {periodo:.3} ms | trabalho {trabalho:.3} ms | margem {margem:.3} ms");
+    println!("quadros segurados           {} | atualizacoes perdidas {}", ritmo.contas.segurados, ritmo.contas.perdidos);
+    for (nome, lista) in [("ate apresentar", &ritmo.contas.apresentou), ("ate aparecer na tela", &ritmo.contas.apareceu)] {
+        for (caso, movimento) in [("em movimento", true), ("parada", false)] {
+            let mut v: Vec<f64> = lista.iter().filter(|x| x.0 == movimento).map(|x| x.1).collect();
+            let media = v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let (n, r) = (v.len(), report(&mut v));
+            println!("{nome:<21} {caso:<13} media {media:.3} ms | mediana {:.3} | p95 {:.3} | pior {:.3} | {n} toques", r.0, r.1, r.2);
+        }
+    }
 }
 
 /// O que o controle entregou, e quanto disso virou latência até a tela.

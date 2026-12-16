@@ -140,7 +140,8 @@ por linha e coluna.
 Feito: a razão entre atualizações do painel e apresentações, que é o efeito que
 o modo mudaria, e dá 1,000.
 
-Falta: NVIDIA Reflex, e a latência ponta a ponta com um controle sendo mexido.
+Feito também: o Reflex e a leitura do controle por último (ver "Ler o controle
+por último"). Falta a latência ponta a ponta com um controle físico.
 
 ### Fase 7 — empacotamento
 
@@ -333,6 +334,51 @@ régua de silício disponível.
 O trecho "do início do quadro" é quase todo espera pelo painel, não custo. Do
 nosso lado o mesmo trecho mede pouco mais de um décimo de milissegundo. A
 diferença é orçamento deliberadamente não usado.
+
+## Ler o controle por último: a ideia do Reflex 2 numa tela 2D
+
+A seção acima estava certa sobre a fila e errada sobre a conclusão. O Reflex
+dormia na hora certa, mas o laço lia o controle ANTES de ele dormir: um botão
+apertado durante a espera só entrava no quadro seguinte. Agora a espera vem
+primeiro e a leitura depois (`src/ritmo.rs`).
+
+Do botão até a imagem na tela, com a tela em movimento (`--bench-entrada`,
+PresentMon, 4K a 360 Hz, RTX 5090):
+
+| Caminho (imagem direta à tela, 3 rodadas de cada) | Média | Pior |
+| --- | --- | --- |
+| Ler antes de esperar (até a 1.19.12) | 4,45 a 4,94 ms | 6,5 a 14,9 ms |
+| Ler depois de esperar | 2,02 a 2,24 ms | 3,6 a 4,6 ms |
+
+Às vezes o caminho antigo ainda entrava num estado ruim, com cerca de 12 ms e
+10% dos quadros atrasados; o novo não entrou em nenhuma rodada. A causa desse
+estado não foi investigada. Os toques são simulados: o controle e o Bluetooth
+ficam fora da conta.
+
+Com a tela parada nada muda: o botão acorda o laço e o quadro sai na hora.
+
+**Quem segura o quadro depende do caminho até a tela.** Direto à tela com
+G-Sync, o Reflex mantém 327 quadros por segundo e a cadeia já está livre quando
+ele devolve: basta ler depois. Com outra janela por cima, o compositor do
+Windows entra, a cadeia é que segura, e aí `ritmo` dorme a folga até logo antes
+da próxima atualização, com uma margem que cresce sozinha se quadros se perdem.
+
+**Três armadilhas, todas medidas:**
+
+1. O relógio de alta resolução do Windows acorda até 0,85 ms atrasado. Com 250
+   us de giro no fim, esse era o motivo de quase todo quadro perdido; com 800,
+   sumiu.
+2. A espera nova lê as mensagens da janela uma segunda vez, e o quadro recolhia
+   junto os avisos que são do começo do laço ("outra janela tomou a frente").
+   Eles se perdiam, e a Tungsten deixava de retomar o foco. Ver `colher`.
+3. `GetFrameStatistics` responde "certo" com tudo zerado nesta máquina. O
+   instante da atualização vem da própria cadeia.
+
+**A DLL do Reflex 2 (`nvngx_latewarp.dll`) não entra, por dois motivos.** A
+NVIDIA ainda não a distribui: o SDK público (Streamline 2.14.16) não a traz, e a
+página dela só tem inscrição para aviso. E ela não teria o que fazer: o Frame
+Warp desloca a imagem pronta conforme a câmera girou, usando profundidade e
+matrizes de câmera. Aqui não há câmera, e ele não adianta o efeito de um botão.
 
 ## As cinco recomendações de pipeline, uma a uma
 
