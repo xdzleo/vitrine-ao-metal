@@ -35,9 +35,31 @@ A receita vem do fork [Hydra-xbox-steam](https://github.com/xdzleo/Hydra-xbox-st
 (`src/main/services/installer`), onde foi verificada num repack FitGirl de verdade
 e no instalador offline do GOG:
 
-- a família vem do binário, não do nome; `unins*` e afins nunca rodam sozinhos;
-- Inno: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG= /DIR=`; NSIS: `/S /D=`;
-  MSI: `msiexec /i /qn /norestart`; família desconhecida abre normal, e nada é apagado;
+- a família vem do binário, não do nome; `unins*` e afins nunca rodam sozinhos. Quem
+  manda é a casca de fora: um setup dentro de um 7-Zip ou de um IExpress aparece cru no
+  meio da carga, então as marcas valem no próprio executável e no começo da cauda;
+- tudo roda numa área de trabalho invisível (`src/piloto.rs`), nunca na tela;
+- Inno: `/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /LOG= /DIR=` (o `/SILENT`
+  mostra a barra, e a barra dá a porcentagem); NSIS: `/S /D=`; MSI: `msiexec /i /passive
+  /norestart` com `INSTALLDIR`, `INSTALLFOLDER` e `APPLICATIONFOLDER`; InstallShield,
+  Advanced Installer, WiX Burn, Wise, Setup Factory, InstallAware, InstallBuilder,
+  install4j, Clickteam, Squirrel (`--silent`; vai sempre para a pasta do usuário) e
+  Velopack (`--silent --installto`) com o modo silencioso de cada um;
+- autoextraível (7-Zip, WinRAR, IExpress): extrai ao lado do destino e instala o que vier
+  dentro. O que roda um programa no fim (o `RunProgram` do 7-Zip, o `Setup=` do roteiro do
+  WinRAR, que mora no comentário cru no começo do RAR5) é embrulho de instalador: roda
+  inteiro, e o piloto responde o setup de dentro; `.iso`: montada, instalada de dentro (ou
+  copiada, com o jogo pronto) e desmontada;
+- sem modo silencioso, ou quando ele falha: o piloto responde o assistente (licença,
+  pasta, "abrir o jogo" desmarcado, ofertas recusadas; nunca Cancelar, Voltar nem
+  Reiniciar). A página que só mostra a pasta (InstallShield) ganha um "Procurar", uma vez
+  por instalação, e a pasta vai no campo da janela de escolher. Número de série, senha ou
+  tela que ele não entende: desiste, e o A abre o instalador na tela;
+- a porcentagem: a barra do instalador, lida da janela escondida; sem barra, quanto ele já
+  leu do pacote (no MSI, somado ao que o serviço do Windows Installer leu), numa régua por
+  família medida em instaladores de verdade (`leituras_do_pacote`; o diário anota quanto
+  cada rodada leu e gravou). Depois que o instalador pergunta alguma coisa, a estimativa
+  para e só a barra dele vale;
 - sucesso é o código 0/3010/1641 **ou** o log dizendo
   `Installation process succeeded` (o setup do GOG instala e morre depois);
 - a pasta do jogo é `Directory for uninstall files:` no log.
@@ -68,9 +90,14 @@ baixado de novo. A linha diz isso, e o cartão volta a "Baixar" na próxima aber
 Depois de "Installation process succeeded", o script da FitGirl roda extras com tela e
 espera cada um: o QuickSFV conferindo os arquivos (não fecha sozinho) e o
 `dxwebsetup.exe` parado no contrato. A Vitrine lê no log do Inno qual passo está
-rodando ("-- Run entry --") e fecha o QuickSFV, o DirectX e o Visual C++. Nada roda
-no lugar: o jogo já está no disco. Medido no Hollow Knight da FitGirl, onde o setup
-ficaria parado para sempre.
+rodando ("-- Run entry --") e fecha o QuickSFV, o DirectX e o Visual C++. Medido no
+Hollow Knight da FitGirl, onde o setup ficaria parado para sempre.
+
+No lugar dos redistribuíveis do script (desde a 1.19.17, escolha do dono): com o jogo
+no disco, `runtimes.rs` lê o que os executáveis dele importam e instala, calado, **só
+o runtime que falta** — primeiro o instalador que veio no repack (a `_Redist` da
+FitGirl), senão o oficial, sempre com a assinatura digital conferida. Ver
+`docs/RELEASE-1.19.17.md`.
 
 Instalar o mesmo título de dois repacks não junta as pastas: o segundo vai para
 "Jogo (2)".
@@ -90,7 +117,9 @@ os desempacota direto.
    em ordem no destino. Os outros `.doi`, como a trilha sonora, são opcionais e
    ficam de fora.
 3. **Igual ao HatchZip, que não lê FreeArc: o disco nunca precisa de mais que o
-   espaço do jogo.** O `.doi` que não vai ser instalado sai antes de começar. O que
+   espaço do jogo.** O `.doi` que não vai ser instalado sai na primeira parte
+   liberada, quando o desempacotador já mostrou que abre o repack (antes disso, se ele
+   não abrir, quem tenta é o setup do próprio repack, que precisa de tudo inteiro). O que
    está sendo lido devolve ao disco o trecho que já ficou para trás: o arquivo vira
    esparso (NTFS) e `FSCTL_SET_ZERO_DATA` desaloca o começo, a cada 16 MB, mantendo
    32 MB atrás da posição de leitura. Cada `.doi` sai inteiro quando termina. Só
@@ -102,7 +131,13 @@ compartilhada em `Global\`, e sem elevação para numa caixa "Can't create read
 mapping!". Onde o Windows mostra o aviso do UAC, ele aparece uma vez por instalação.
 
 Fechar a Vitrine no meio não perde nada: os `.doi` que já saíram estão inteiros no
-destino, e a próxima abertura desempacota os que restam.
+destino, e a próxima abertura desempacota os que restam, na mesma pasta.
+
+**Quando o caminho direto não abre o repack** (um setup de Inno novo demais para o
+innoextract, um método de compressão que o unarc não tem) e nenhuma parte foi gasta, o
+que ele escreveu no destino sai e quem tenta é o setup do próprio repack, pelo piloto.
+Na DODI, cuja tela própria o piloto não lê, isso termina no A, que abre o setup na
+tela.
 
 Conferido em 01/11/2026 com Hollow Knight da DODI (repack 1,14 GB → jogo 7,6 GB):
 

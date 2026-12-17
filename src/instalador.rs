@@ -30,41 +30,270 @@ use std::sync::Arc;
 /* Família do instalador                                              */
 /* ------------------------------------------------------------------ */
 
+/* TODO TIPO DE INSTALADOR RODA SEM NINGUÉM CLICAR. A família vem do binário (nunca
+ * do nome: "setup.exe" pode ser qualquer coisa) e decide os argumentos calados. O
+ * que sobra — família sem modo calado, ou que não obedeceu a ele — roda o assistente
+ * inteiro numa área de trabalho invisível, com o piloto respondendo as telas (ver
+ * `piloto.rs`). Autoextraíveis e imagens de disco são abertos primeiro, e o que
+ * está dentro passa pelo mesmo caminho. */
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Familia {
     Inno,
     Nsis,
     Msi,
+    InstallShield,
+    AdvancedInstaller,
+    /// O "Burn" do WiX: um pacote que instala MSIs.
+    Burn,
+    Wise,
+    SetupFactory,
+    InstallAware,
+    /// O InstallBuilder da BitRock.
+    InstallBuilder,
+    Install4j,
+    /// O Install Creator da Clickteam (muito jogo indie e de fã).
+    Clickteam,
+    /// O Squirrel (o Squirrel.Windows e o Clowd.Squirrel) de apps .NET e Electron, como o
+    /// Mudlet: instala na pasta do usuário, sem perguntar nada, e não aceita outra pasta.
+    Squirrel,
+    /// O Velopack, sucessor do Squirrel (o osu!): aceita a pasta.
+    Velopack,
+    /// Autoextraível do 7-Zip.
+    Sfx7z,
+    /// Autoextraível do WinRAR.
+    SfxRar,
+    /// O IExpress do próprio Windows (`wextract`).
+    IExpress,
+    /// Imagem de disco (`.iso`): montada, instalada de dentro e desmontada.
+    Imagem,
     Desconhecida,
+}
+
+impl Familia {
+    /// Autoextraível: os arquivos saem numa pasta, e depois se vê o que eles são.
+    pub fn extrai(self) -> bool {
+        matches!(self, Familia::Sfx7z | Familia::SfxRar | Familia::IExpress)
+    }
+
+    /// Quem instala de verdade é o serviço do Windows Installer, fora do job do piloto.
+    fn pelo_windows_installer(self) -> bool {
+        matches!(self, Familia::Msi | Familia::InstallShield | Familia::AdvancedInstaller | Familia::Burn)
+    }
 }
 
 /// As assinaturas moram no começo do executável.
 const CABECA: usize = 8 * 1024 * 1024;
 
-/// A família pelo binário. `Desconhecida` é veredito, não erro: não recebe
-/// argumento nenhum e não roda sozinha.
+/// O que o binário diz de si.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exame {
+    pub familia: Familia,
+    /// O nome, a descrição ou o manifesto dizem "setup" ou "instalador", mesmo sem
+    /// família conhecida.
+    pub cara_de_instalador: bool,
+    /// Autoextraível que roda um programa depois de extrair (o `RunProgram` do 7-Zip):
+    /// é o embrulho de um instalador, e não um pacote de arquivos.
+    pub roda_programa: bool,
+    /// Executável de 16 bits (Windows 3.1) ou de DOS: o Windows de 64 bits não roda, a não
+    /// ser os poucos que ele mesmo troca por um de 32 (o InstallShield 5, o Setup antigo da
+    /// Microsoft: a lista `NtVdm64` do registro).
+    pub dezesseis_bits: bool,
+}
+
+/// A família pelo binário. `Desconhecida` não recebe argumento nenhum: roda o
+/// assistente, respondido pelo piloto.
 pub fn familia(caminho: &Path) -> Familia {
-    if caminho.extension().is_some_and(|e| e.eq_ignore_ascii_case("msi")) {
-        return Familia::Msi;
+    examinar(caminho).familia
+}
+
+/// "setup", "install", "instalador" no nome. Desinstalador nunca.
+pub fn nome_de_instalador(nome: &str) -> bool {
+    let n = nome.to_lowercase();
+    (n.contains("setup") || n.contains("instal")) && !recusado(&n)
+}
+
+/// As seções do executável e onde termina a última: o que vem depois (a "cauda") é
+/// onde os empacotadores guardam a carga.
+struct Pe {
+    secoes: Vec<[u8; 8]>,
+    fim_das_secoes: u64,
+}
+
+fn ler_pe(cabeca: &[u8]) -> Option<Pe> {
+    let u16_em = |o: usize| cabeca.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_em = |o: usize| cabeca.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let pe = u32_em(0x3C)? as usize;
+    if cabeca.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
     }
-    let Ok(mut arquivo) = std::fs::File::open(caminho) else {
-        return Familia::Desconhecida;
-    };
+    let quantas = u16_em(pe + 6)? as usize;
+    let tabela = pe + 24 + u16_em(pe + 20)? as usize;
+    let mut secoes = Vec::new();
+    let mut fim = 0u64;
+    for i in 0..quantas.min(96) {
+        let s = tabela + i * 40;
+        let nome: [u8; 8] = cabeca.get(s..s + 8)?.try_into().ok()?;
+        let (tamanho, ponteiro) = (u32_em(s + 16)? as u64, u32_em(s + 20)? as u64);
+        if ponteiro > 0 {
+            fim = fim.max(ponteiro + tamanho);
+        }
+        secoes.push(nome);
+    }
+    Some(Pe { secoes, fim_das_secoes: fim })
+}
+
+fn utf16(texto: &str) -> Vec<u8> {
+    texto.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Um valor do recurso de versão (`StringFileInfo`, em UTF-16): a chave, o alinhamento
+/// em zeros e o valor até o zero final.
+fn texto_da_versao(cabeca: &[u8], chave: &str) -> Option<String> {
+    let mut agulha = utf16(chave);
+    agulha.extend([0, 0]);
+    let mut i = memchr::memmem::find(cabeca, &agulha)? + agulha.len();
+    for _ in 0..2 {
+        if cabeca.get(i..i + 2) == Some(&[0, 0]) {
+            i += 2;
+        }
+    }
+    let mut valor = Vec::new();
+    while let Some(par) = cabeca.get(i..i + 2) {
+        let c = u16::from_le_bytes([par[0], par[1]]);
+        if c == 0 || valor.len() >= 128 {
+            break;
+        }
+        valor.push(c);
+        i += 2;
+    }
+    let s = String::from_utf16_lossy(&valor);
+    (!s.trim().is_empty()).then_some(s)
+}
+
+/// O manifesto se apresenta como instalador (o do Clickteam é "InstallProgram").
+fn manifesto_de_instalador(cabeca: &[u8]) -> bool {
+    let Some(i) = memchr::memmem::find(cabeca, b"<assemblyIdentity") else { return false };
+    let trecho = String::from_utf8_lossy(&cabeca[i..(i + 2048).min(cabeca.len())]);
+    let nome = trecho.split("name=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
+    let descricao = trecho.split("<description>").nth(1).and_then(|r| r.split('<').next()).unwrap_or("");
+    nome_de_instalador(nome) || nome_de_instalador(descricao)
+}
+
+/// O exame lê o começo do arquivo e o começo da cauda, nada mais.
+pub fn examinar(caminho: &Path) -> Exame {
+    use std::io::{Read, Seek, SeekFrom};
+    let nome = caminho.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut exame = Exame { familia: Familia::Desconhecida, cara_de_instalador: nome_de_instalador(&nome), roda_programa: false, dezesseis_bits: false };
+    let ext = caminho.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if ext == "msi" || ext == "iso" {
+        exame.familia = if ext == "msi" { Familia::Msi } else { Familia::Imagem };
+        exame.cara_de_instalador = true;
+        return exame;
+    }
+    let Ok(mut arquivo) = std::fs::File::open(caminho) else { return exame };
     let mut cabeca = Vec::with_capacity(CABECA);
-    if std::io::Read::read_to_end(&mut std::io::Read::take(&mut arquivo, CABECA as u64), &mut cabeca).is_err()
-        || cabeca.len() < 0x40
-        || &cabeca[..2] != b"MZ"
-    {
-        return Familia::Desconhecida;
+    if (&mut arquivo).take(CABECA as u64).read_to_end(&mut cabeca).is_err() || cabeca.len() < 0x40 || &cabeca[..2] != b"MZ" {
+        return exame;
     }
-    let tem = |agulha: &[u8]| cabeca.windows(agulha.len()).any(|w| w == agulha);
-    if tem(b"Inno Setup Setup Data") || tem(b"JR.Inno.Setup") {
-        Familia::Inno
-    } else if tem(b"NullsoftInst") {
+    let pe = ler_pe(&cabeca);
+    // Sem cabeçalho PE: o "NE" do Windows 3.1 (ou o "LE"/"LX" de outros), ou DOS puro.
+    exame.dezesseis_bits = pe.is_none();
+    let mut cauda = Vec::new();
+    if let Some(inicio) = pe.as_ref().map(|p| p.fim_das_secoes).filter(|&f| f > 0) {
+        if arquivo.seek(SeekFrom::Start(inicio)).is_ok() {
+            let _ = (&mut arquivo).take(64 * 1024).read_to_end(&mut cauda);
+        }
+    }
+    // Quem manda é a casca de fora. Um instalador embrulhado por outro (um setup dentro
+    // de um 7-Zip, de um IExpress) aparece cru no meio da carga, com os textos dele: as
+    // marcas valem no próprio executável (código e recursos, antes da cauda) e no
+    // começo da cauda, nunca no meio dela.
+    // Sem seções legíveis, o arquivo inteiro faz as vezes das duas.
+    let fim = pe.as_ref().map(|p| p.fim_das_secoes as usize).filter(|&f| f > 0);
+    let imagem = &cabeca[..fim.map_or(cabeca.len(), |f| f.min(cabeca.len()))];
+    let comeco_da_cauda: &[u8] = if fim.is_some() { &cauda[..cauda.len().min(4096)] } else { &cabeca };
+    let tem = |agulha: &str| memchr::memmem::find(imagem, agulha.as_bytes()).is_some();
+    let tem16 = |agulha: &str| memchr::memmem::find(imagem, &utf16(agulha)).is_some();
+    let na_cauda = |agulha: &[u8]| memchr::memmem::find(comeco_da_cauda, agulha).is_some();
+    let secao = |nome: &[u8]| pe.as_ref().is_some_and(|p| p.secoes.iter().any(|s| s.starts_with(nome)));
+    const SETE_Z: &[u8] = b"7z\xBC\xAF\x27\x1C";
+    const CONFIG_7Z: &[u8] = b";!@Install@!UTF-8!";
+    exame.familia = if cauda.starts_with(b"wwgT)H") {
+        Familia::Clickteam
+    } else if cauda.starts_with(SETE_Z) || cauda.starts_with(CONFIG_7Z) {
+        // A configuração do módulo instalador do 7-Zip vem antes do arquivo: com
+        // `RunProgram`, ele extrai para a pasta temporária e roda o setup de dentro.
+        if cauda.starts_with(CONFIG_7Z) {
+            let fim = memchr::memmem::find(&cauda, b";!@InstallEnd@!").unwrap_or(cauda.len());
+            let conf = String::from_utf8_lossy(&cauda[..fim]);
+            exame.roda_programa = conf.contains("RunProgram") || conf.contains("ExecuteFile");
+        }
+        Familia::Sfx7z
+    } else if cauda.starts_with(b"Rar!\x1a\x07") {
+        // O roteiro do autoextraível do WinRAR é o comentário, cru no começo do arquivo (no
+        // RAR5): uma linha `Setup=` roda o instalador de dentro depois de extrair.
+        let roteiro = cauda[..cauda.len().min(4096)].to_ascii_lowercase();
+        exame.roda_programa = memchr::memmem::find_iter(&roteiro, b"setup=")
+            .any(|i| i == 0 || roteiro[i - 1] == b'\n' || roteiro[..i].ends_with(b"cmt"));
+        Familia::SfxRar
+    } else if na_cauda(b"\xEF\xBE\xAD\xDENullsoftInst") {
+        // O primeiro cabeçalho do NSIS abre a cauda.
         Familia::Nsis
+    } else if secao(b".wixburn") {
+        Familia::Burn
+    } else if tem16("WEXTRACT.EXE") || (tem16("RUNPROGRAM") && tem16("POSTRUNPROGRAM")) {
+        // Os nomes dos recursos do IExpress vêm antes do gabinete, que mora nos recursos
+        // e pode trazer outro instalador cru.
+        Familia::IExpress
+    } else if tem("Inno Setup Setup Data") || tem("JR.Inno.Setup") || na_cauda(b"Inno Setup Setup Data") {
+        Familia::Inno
     } else {
-        Familia::Desconhecida
+        primeira_marca(&cabeca)
+    };
+    if exame.familia != Familia::Desconhecida {
+        exame.cara_de_instalador = true;
+    } else if !exame.cara_de_instalador {
+        exame.cara_de_instalador = ["FileDescription", "ProductName", "OriginalFilename", "InternalName"]
+            .iter()
+            .filter_map(|chave| texto_da_versao(imagem, chave))
+            .any(|v| nome_de_instalador(&v))
+            || manifesto_de_instalador(imagem);
     }
+    exame
+}
+
+/// As famílias que só se dizem num texto do executável: (família, texto, em ASCII, em UTF-16).
+const MARCAS: &[(Familia, &str, bool, bool)] = &[
+    (Familia::InstallShield, "InstallShield", true, true),
+    (Familia::AdvancedInstaller, "Advanced Installer", true, true),
+    (Familia::AdvancedInstaller, "Caphyon", false, true),
+    (Familia::InstallAware, "InstallAware", true, true),
+    (Familia::SetupFactory, "Setup Factory", true, true),
+    (Familia::SetupFactory, "Indigo Rose", false, true),
+    (Familia::Wise, "Wise Installation", true, true),
+    (Familia::Wise, "WiseMain", true, false),
+    (Familia::InstallBuilder, "InstallBuilder", true, true),
+    (Familia::InstallBuilder, "BitRock", false, true),
+    (Familia::Install4j, "install4j", true, false),
+    // A pasta temporária do `Setup.exe` (o do Clowd.Squirrel é "SquirrelClowdTemp").
+    (Familia::Squirrel, "\\SquirrelTemp", false, true),
+    (Familia::Squirrel, "SquirrelClowdTemp", false, true),
+    (Familia::Velopack, "Velopack Setup", true, false),
+];
+
+/// A marca que aparece primeiro no arquivo: a da casca vem no código e nos recursos dela,
+/// antes da carga, onde um instalador embrulhado traria a dele.
+fn primeira_marca(cabeca: &[u8]) -> Familia {
+    MARCAS
+        .iter()
+        .flat_map(|&(familia, texto, ascii, largo)| {
+            let em_ascii = ascii.then(|| memchr::memmem::find(cabeca, texto.as_bytes())).flatten();
+            let em_utf16 = largo.then(|| memchr::memmem::find(cabeca, &utf16(texto))).flatten();
+            em_ascii.into_iter().chain(em_utf16).map(move |onde| (onde, familia))
+        })
+        .min_by_key(|&(onde, _)| onde)
+        .map_or(Familia::Desconhecida, |(_, familia)| familia)
 }
 
 /// Repack da DODI: `data*.doi` ao lado do instalador. Reconhecido pelo formato, não
@@ -383,7 +612,15 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         }
         emprestar_runtime(&trabalho.join("tmp"), &pasta_do_sistema());
         let _ = std::fs::create_dir_all(destino);
-        if apagar_partes {
+        /* OS OPCIONAIS SAEM QUANDO O CAMINHO DIRETO SE COMPROMETE, na primeira parte
+         * liberada, e não antes de o descompactador mostrar que abre o repack: se ele não
+         * abrir, quem tenta é o instalador do próprio repack, que precisa de tudo inteiro
+         * (ver `instalar_tudo`). */
+        let opcionais_fora = std::cell::Cell::new(!apagar_partes);
+        let tirar_opcionais = || {
+            if opcionais_fora.replace(true) {
+                return;
+            }
             // O que não vai ser instalado não ocupa espaço durante a instalação.
             for opcional in opcionais_diretos(setup) {
                 let bytes = std::fs::metadata(&opcional).map_or(0, |m| m.len());
@@ -391,7 +628,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                     progresso.liberados.fetch_add(bytes, Ordering::Relaxed);
                 }
             }
-        }
+        };
         let esparsos: Vec<bool> = arquivos.iter().map(|a| apagar_partes && tornar_esparso(a)).collect();
         let temporario = trabalho.join("w");
         let _ = std::fs::create_dir_all(&temporario);
@@ -425,7 +662,8 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         // disco: aí o "lido" é posição no arquivo, e o que ficou para trás não
         // volta a ser lido.
         let mut confere = vec![false; arquivos.len()];
-        let mut apagar = |i: usize, liberado: &[u64]| {
+        let apagar = |i: usize, liberado: &[u64]| {
+            tirar_opcionais();
             if apagar_partes && std::fs::remove_file(&arquivos[i]).is_ok() {
                 progresso.apagadas.fetch_add(1, Ordering::Relaxed);
                 progresso.liberados.fetch_add(tamanhos[i].saturating_sub(liberado[i]), Ordering::Relaxed);
@@ -479,6 +717,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                     let dentro = lido.saturating_sub(antes).min(tamanhos[atual]);
                     if esparsos[atual] && confere[atual] {
                         if let Some(ate) = proxima_liberacao(dentro, liberado[atual]) {
+                            tirar_opcionais();
                             if liberar_ate(&arquivos[atual], ate) {
                                 progresso.liberados.fetch_add(ate - liberado[atual], Ordering::Relaxed);
                                 liberado[atual] = ate;
@@ -510,7 +749,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
     match resultado {
         Ok(()) => {
             progresso.fase.store(1, Ordering::Release);
-            Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), motivo: String::new() }
+            Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), ..Default::default() }
         }
         // A Vitrine fechando não é falha: a próxima abertura continua.
         Err(motivo) if motivo.is_empty() => Resultado { motivo: FECHOU.into(), ..Default::default() },
@@ -537,8 +776,10 @@ pub fn achar(pasta: &Path) -> Option<PathBuf> {
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_file())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi")))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi") || e.eq_ignore_ascii_case("iso")))
             .filter(|p| !recusado(&p.file_stem().unwrap_or_default().to_string_lossy()))
+            // O Visual C++ ao lado do jogo também é "Burn": é reconhecido, e não roda.
+            .filter(|p| !e_redistribuivel(&p.file_name().unwrap_or_default().to_string_lossy()))
             .filter(|p| familia(p) != Familia::Desconhecida)
             .collect();
         instaladores.sort();
@@ -565,28 +806,62 @@ pub fn achar(pasta: &Path) -> Option<PathBuf> {
     None
 }
 
-/// O programa e os argumentos que fazem a família instalar sem perguntar.
-/// `None`: não há modo silencioso confiável, e o instalador abre normal.
+/// O programa e os argumentos que fazem a família instalar sem perguntar, mostrando
+/// a barra de progresso quando ela sabe (a janela nasce na área invisível do piloto, e
+/// a barra vira a porcentagem da tela de Downloads). `None`: não há modo calado
+/// confiável, e quem instala é o assistente respondido pelo piloto.
 fn argumentos(familia: Familia, setup: &Path, destino: &Path, log: &Path) -> Option<(PathBuf, String)> {
     let aspas = |p: &Path| format!("\"{}\"", p.display());
+    let d = aspas(destino);
+    let proprio = |args: String| Some((setup.to_path_buf(), args));
     match familia {
+        // `/SILENT` (o "calado com progresso" do winget), e não `/VERYSILENT`: a barra
+        // é a porcentagem. `/NOCANCEL` tira o Cancelar da janela.
         // `/SAVEINF`: o Inno grava ali as escolhas (os componentes inclusive)
         // ANTES de copiar o primeiro arquivo — é o que permite uma segunda
         // tentativa sem os componentes de download (ver `sem_extras_de_sistema`).
-        Familia::Inno => Some((setup.to_path_buf(), format!(
-            "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG={} /DIR={} /SAVEINF={}",
+        Familia::Inno => proprio(format!(
+            "/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /LOG={} /DIR={d} /SAVEINF={}",
             aspas(log),
-            aspas(destino),
             aspas(&log.with_extension("inf"))
-        ))),
+        )),
         // `/D=` do NSIS: último argumento e SEM aspas, mesmo com espaço.
-        Familia::Nsis => Some((setup.to_path_buf(), format!("/S /D={}", destino.display()))),
-        Familia::Msi => Some((PathBuf::from("msiexec.exe"), format!(
-            "/i {} /qn /norestart INSTALLDIR={}",
-            aspas(setup),
-            aspas(destino)
+        Familia::Nsis => proprio(format!("/S /D={}", destino.display())),
+        // `/passive`: a barra do Windows Installer e pergunta nenhuma (o mesmo do winget).
+        Familia::Msi => Some((pasta_do_sistema().join("msiexec.exe"), format!(
+            "/i {} /passive /norestart INSTALLDIR={d} INSTALLFOLDER={d} APPLICATIONFOLDER={d}",
+            aspas(setup)
         ))),
-        Familia::Desconhecida => None,
+        // O `/v` vai inteiro para o Windows Installer, com as aspas de dentro escapadas.
+        Familia::InstallShield => proprio(format!("/s /v\"/passive /norestart INSTALLDIR=\\\"{}\\\"\"", destino.display())),
+        Familia::AdvancedInstaller => proprio(format!("/exenoui /passive /norestart APPDIR={d}")),
+        // `InstallFolder` é a variável da pasta na tela padrão do WiX. O Burn 4 em diante só
+        // aceita a variável que o pacote declara como mudável; a que não é, ele ignora (e
+        // anota no log dele), e vale a pasta padrão, que a foto acha.
+        Familia::Burn => proprio(format!("/passive /norestart InstallFolder={d}")),
+        Familia::Wise | Familia::InstallAware => proprio("/s".into()),
+        Familia::SetupFactory => proprio("/S".into()),
+        // `minimal`: sem pergunta, só a barra.
+        Familia::InstallBuilder => proprio(format!("--mode unattended --unattendedmodeui minimal --prefix {d}")),
+        Familia::Install4j => proprio(format!("-q -dir {d}")),
+        Familia::Clickteam => proprio("/q".into()),
+        // O Squirrel aceita `--installto` e o ignora: vai sempre para a pasta do usuário.
+        Familia::Squirrel => proprio("--silent".into()),
+        Familia::Velopack => proprio(format!("--silent --installto {d}")),
+        Familia::Sfx7z | Familia::SfxRar | Familia::IExpress | Familia::Imagem | Familia::Desconhecida => None,
+    }
+}
+
+/// Os argumentos que fazem o autoextraível despejar tudo numa pasta e sair.
+fn argumentos_de_extracao(familia: Familia, pasta: &Path) -> Option<String> {
+    match familia {
+        // `-y`: sim para tudo; `-o`: a pasta.
+        Familia::Sfx7z => Some(format!("-y -o\"{}\"", pasta.display())),
+        // `-s2`: sem a tela de início (a de progresso fica, e é dela a porcentagem).
+        Familia::SfxRar => Some(format!("-s2 -d\"{}\"", pasta.display())),
+        // `/C` junto com `/T`: só extrai, sem rodar o comando do pacote.
+        Familia::IExpress => Some(format!("/Q /T:\"{}\" /C", pasta.display())),
+        _ => None,
     }
 }
 
@@ -787,6 +1062,53 @@ pub struct Progresso {
     pub lido: AtomicU64,
     pub total: AtomicU64,
     pub parar: AtomicBool,
+    /// A porcentagem quando não há total em bytes: a barra do próprio instalador, ou a
+    /// estimativa pelo que ele já leu do pacote. Milésimos mais um; zero: não se sabe.
+    fracao: AtomicU32,
+    /// De onde vem a fração: 1 a barra do instalador, 2 a estimativa pela leitura, 3 o
+    /// download de um runtime.
+    pub fonte: AtomicU8,
+    /// 0 calado, 1 o assistente respondido pelo piloto, 2 na tela.
+    pub modo: AtomicU8,
+    /// O que o instalador mostra agora (o título e o primeiro texto da janela).
+    pub vendo: std::sync::Mutex<String>,
+    /// 0 o jogo, 1 os runtimes que ele pede (o jogo já está no disco).
+    pub etapa: AtomicU8,
+    /// Na fila de um instalador por vez (ver `vez`): o de outro jogo ainda está rodando.
+    pub esperando: AtomicBool,
+}
+
+impl Progresso {
+    /// Outro caminho vai tentar do começo: o que o anterior contou não vale mais.
+    fn recomecar(&self) {
+        for n in [&self.partes, &self.atual, &self.arquivos] {
+            n.store(0, Ordering::Relaxed);
+        }
+        self.lido.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        self.modo.store(0, Ordering::Relaxed);
+        self.limpar_fracao();
+        if let Ok(mut v) = self.vendo.lock() {
+            v.clear();
+        }
+        self.fase.store(0, Ordering::Release);
+    }
+
+    /// A fração da barra do instalador, ou a estimada; `None` quando não se sabe.
+    pub fn fracao(&self) -> Option<f32> {
+        let f = self.fracao.load(Ordering::Relaxed);
+        (f > 0).then(|| (f - 1) as f32 / 1000.0)
+    }
+
+    fn marcar_fracao(&self, f: f32, fonte: u8) {
+        self.fracao.store((f.clamp(0.0, 1.0) * 1000.0) as u32 + 1, Ordering::Relaxed);
+        self.fonte.store(fonte, Ordering::Relaxed);
+    }
+
+    fn limpar_fracao(&self) {
+        self.fracao.store(0, Ordering::Relaxed);
+        self.fonte.store(0, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -795,7 +1117,15 @@ pub struct Resultado {
     pub codigo: Option<u32>,
     /// Onde o jogo ficou, lido do log; o `/DIR` pedido quando o log não diz.
     pub pasta: Option<PathBuf>,
+    /// O executável do atalho que o instalador criou dentro de `pasta`, quando há.
+    pub exe: Option<PathBuf>,
     pub motivo: String,
+    /// O piloto não soube responder (número de série, senha, uma tela que ele não lê):
+    /// o próximo pedido abre o instalador na tela de verdade.
+    pub na_tela: bool,
+    /// O que mais aconteceu e a pessoa precisa saber: os runtimes instalados, o jogo tirado
+    /// do pacote sem o instalador.
+    pub notas: Vec<String>,
 }
 
 /// Um log novo para cada instalação. Único: um log órfão de outra sessão faria
@@ -826,13 +1156,15 @@ pub fn sucesso_no_log(log: &str) -> bool {
  *
  * Quem diz o que está rodando é o próprio log ("-- Run entry --", com o arquivo e
  * os parâmetros). O conferidor e os redistribuíveis (DirectX, Visual C++) são
- * fechados e NADA roda no lugar, por escolha do dono: o jogo já está no disco, e o
- * Windows dele já tem o que precisa. O resto fica como está. */
+ * fechados: o do script roda tudo o que traz, com tela, e reinstala o que o Windows já
+ * tem. No lugar dele, com o jogo no disco, `depois_de_instalar` lê o que o jogo importa
+ * e instala calado SÓ o runtime que falta (escolha do dono, 17/12/2026). O resto fica
+ * como está. */
 
 /// O que fazer com um passo pós-instalação do script.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Extra {
-    /// Conferência ou redistribuível: fecha, e nada no lugar.
+    /// Conferência ou redistribuível: fecha (o runtime que faltar vem depois, pelo `runtimes`).
     Fechar,
     /// Desconhecido: fica.
     Deixar,
@@ -927,114 +1259,602 @@ fn cuidar_dos_extras(setup_pid: u32, log: &str, tratado: &mut String) {
     *tratado = chave;
 }
 
-/// Instala em silêncio e acompanha até o fim. BLOQUEIA: roda numa thread.
+/// Instala sem ninguém clicar e acompanha até o fim. BLOQUEIA: roda numa thread.
 ///
 /// `apagar_partes`: apaga cada `.bin` assim que o instalador o larga.
 pub fn instalar(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, progresso: &Arc<Progresso>) -> Resultado {
-    let familia = familia(setup);
-    let pasta_repack = setup.parent().unwrap_or(Path::new(".")).to_path_buf();
-    /* FAMÍLIA DESCONHECIDA ABRE NORMAL: chutar argumento pode instalar no lugar
-     * errado. Sem saber o que ela lê nem para onde vai, nada é apagado — e sem
-     * pasta conhecida, o repack fica. */
-    let Some((programa, args)) = argumentos(familia, setup, destino, log) else {
-        let Some(processo) = abrir(setup, "", &pasta_repack) else {
-            return Resultado { motivo: "o Windows não abriu o instalador (permissão recusada?)".into(), ..Default::default() };
-        };
-        let codigo = loop {
-            if let Some(codigo) = processo.esperar(1000) {
-                break codigo;
+    let Some(_vez) = vez(progresso) else { return Resultado { motivo: FECHOU.into(), ..Default::default() } };
+    instalar_aqui(setup, destino, log, apagar_partes, progresso, 0)
+}
+
+/// A instalação inteira, como a aba Downloads pede: na tela (quando a pessoa pediu),
+/// pelo caminho direto (DODI, FitGirl) ou pelo instalador; e, com o jogo no disco, os
+/// runtimes que ele pede e o Windows não tem. BLOQUEIA: roda numa thread.
+pub fn instalar_tudo(setup: &Path, destino: &Path, log: &Path, na_tela: bool, progresso: &Arc<Progresso>) -> Resultado {
+    let mut resultado = if na_tela {
+        instalar_na_tela(setup, progresso)
+    } else if e_direto(setup) && direto_disponivel() {
+        // Pasta com jogo: é a continuação de um caminho direto interrompido.
+        let do_zero = vazia(destino);
+        let direto = instalar_direto(setup, destino, true, progresso);
+        let intacto = progresso.apagadas.load(Ordering::Relaxed) == 0 && progresso.liberados.load(Ordering::Relaxed) == 0;
+        if direto.ok || direto.motivo == FECHOU || !do_zero || !intacto {
+            direto
+        } else {
+            /* O CAMINHO DIRETO NÃO ABRIU ESTE REPACK (um setup de Inno novo demais para o
+             * innoextract, um método de compressão que o unarc não tem) e não tocou em
+             * nada: as partes estão inteiras, e quem tenta é o instalador do repack. O que
+             * o descompactador escreveu no destino, que estava vazio, sai antes. */
+            crate::piloto::anotar(&format!("[direto] {}; vou pelo instalador do repack", direto.motivo));
+            let _ = std::fs::remove_dir_all(destino);
+            progresso.recomecar();
+            let mut r = instalar(setup, destino, log, true, progresso);
+            if !r.ok && r.motivo != FECHOU {
+                r.motivo = format!("{} (antes, pelo caminho direto: {})", r.motivo, direto.motivo);
             }
-        };
-        let ok = matches!(codigo, 0 | 3010 | 1641);
-        progresso.fase.store(if ok { 1 } else { 2 }, Ordering::Release);
-        return Resultado {
-            ok,
-            codigo: Some(codigo),
-            pasta: None,
-            motivo: format!("o instalador saiu com o código {codigo}"),
-        };
+            r
+        }
+    } else {
+        instalar(setup, destino, log, true, progresso)
     };
+    if resultado.ok {
+        depois_de_instalar(&mut resultado, setup, progresso);
+    }
+    resultado
+}
+
+/* O QUE O JOGO PEDE DO WINDOWS. O instalador do repack traz o Visual C++ e o DirectX, e a
+ * Tungsten fecha os dele (ver `extra`). No lugar, com o jogo no disco, lê o que os
+ * executáveis importam e instala, calado, só o runtime que o Windows não tem: o que veio
+ * com o jogo primeiro (com a assinatura conferida), senão o oficial, de quem publica. O
+ * que o PC já tem nunca roda de novo. */
+/// Os runtimes que faltam ao jogo instalado em `resultado.pasta`; o que fez vai para as notas.
+pub fn depois_de_instalar(resultado: &mut Resultado, setup: &Path, progresso: &Arc<Progresso>) {
+    let Some(pasta) = resultado.pasta.clone().filter(|p| p.is_dir()) else { return };
+    let principal = resultado.exe.clone().filter(|e| e.is_file()).or_else(|| executavel(&pasta));
+    let exame = crate::runtimes::examinar_jogo(&pasta, principal.as_deref());
+    if !exame.ausentes.is_empty() {
+        crate::piloto::anotar(&format!(
+            "[runtimes] o jogo em {} importa e não está em lugar nenhum: {}",
+            pasta.display(),
+            exame.ausentes.join(", ")
+        ));
+    }
+    if exame.faltam.is_empty() {
+        return;
+    }
+    // O Visual C++ é MSI por dentro: na fila com os instaladores. A etapa muda antes, para a
+    // espera dizer que o jogo já está no disco.
+    progresso.etapa.store(1, Ordering::Release);
+    progresso.limpar_fracao();
+    if let Ok(mut v) = progresso.vendo.lock() {
+        v.clear();
+    }
+    let Some(_vez) = vez(progresso) else { return };
+    let onde: Vec<PathBuf> = std::iter::once(pasta.clone()).chain(setup.parent().map(Path::to_path_buf)).collect();
+    let passo = |texto: String, fracao: Option<f32>| {
+        if let Ok(mut v) = progresso.vendo.lock() {
+            *v = texto;
+        }
+        match fracao {
+            Some(f) => progresso.marcar_fracao(f, 3),
+            None => progresso.limpar_fracao(),
+        }
+    };
+    let relatorio = crate::runtimes::instalar(&exame, &onde, &progresso.parar, &passo);
+    resultado.notas.extend(relatorio.instalados.iter().map(|nome| format!("instalei o {nome}, que o jogo pede")));
+    resultado.notas.extend(
+        relatorio.falharam.iter().map(|(nome, motivo)| format!("o jogo pede o {nome} e não consegui instalar: {motivo}")),
+    );
+}
+
+/* UM INSTALADOR DE CADA VEZ. Dois juntos (cinco downloads terminando no mesmo minuto)
+ * faziam a comparação "antes e depois" de um ver o atalho do outro: o OpenRA entrou na
+ * biblioteca abrindo o Luanti. E o Windows Installer recusa dois MSI ao mesmo tempo
+ * (código 1618), o que vale também para os runtimes (o Visual C++ é MSI por dentro). */
+static UM_POR_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A vez na fila, esperada na thread da instalação; `None` se a Vitrine fechou na espera.
+fn vez(progresso: &Progresso) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let vez = loop {
+        match UM_POR_VEZ.try_lock() {
+            Ok(g) => break Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if progresso.parar.load(Ordering::Acquire) {
+                    break None;
+                }
+                // A linha diz "na fila", e não "0%": este ainda nem começou.
+                progresso.esperando.store(true, Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    };
+    progresso.esperando.store(false, Ordering::Release);
+    vez
+}
+
+/// Quantos embrulhos, um dentro do outro (o autoextraível que traz uma imagem que traz
+/// o setup), a Tungsten abre.
+const EMBRULHOS: u32 = 3;
+
+fn nao_abriu() -> Resultado {
+    Resultado { motivo: "o Windows não abriu o instalador (permissão recusada?)".into(), ..Default::default() }
+}
+
+/// 0, 3010 (pede reinício) e 1641 (reinício começado): instalou.
+fn codigo_de_sucesso(codigo: Option<u32>) -> bool {
+    matches!(codigo, Some(0) | Some(3010) | Some(1641))
+}
+
+/// Uma rodada calada que não instalou merece o assistente? O MSI e o Burn não:
+/// repetidos, abrem a tela de manutenção (reparar, remover), e não a de instalar.
+fn assistente_depois(familia: Familia) -> bool {
+    !matches!(familia, Familia::Msi | Familia::Burn | Familia::Imagem) && !familia.extrai()
+}
+
+fn instalar_aqui(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, progresso: &Arc<Progresso>, nivel: u32) -> Resultado {
+    let exame = examinar(setup);
+    let familia = exame.familia;
+    crate::piloto::tirar_marca_da_internet(setup);
+    crate::piloto::anotar(&format!(
+        "[{}] família {familia:?}{}",
+        setup.display(),
+        if exame.roda_programa { ", embrulho que roda um programa" } else { "" }
+    ));
+    if nivel < EMBRULHOS {
+        if familia == Familia::Imagem {
+            return instalar_imagem(setup, destino, progresso, nivel);
+        }
+        if familia.extrai() && !exame.roda_programa {
+            return instalar_extraindo(setup, familia, destino, progresso, nivel);
+        }
+    }
+    let pasta_repack = setup.parent().unwrap_or(Path::new(".")).to_path_buf();
     let _ = std::fs::create_dir_all(destino);
+    // O que já existia: é a diferença que diz onde o jogo foi parar (ver `instalado_onde`).
+    let foto = crate::instalado_onde::Foto::tirar();
     let partes = partes_principais(&pasta_repack);
     let tamanhos: Vec<u64> = partes.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
     progresso.partes.store(partes.len() as u32, Ordering::Relaxed);
+    let carga = carga_do_pacote(setup, familia);
 
-    let Some((mut codigo, mut consumidas)) = executar(&programa, &args, &pasta_repack, log, &partes, &tamanhos, apagar_partes, progresso) else {
-        return Resultado { motivo: "o Windows não abriu o instalador (permissão recusada?)".into(), ..Default::default() };
-    };
+    /* AS RODADAS: a calada, com os argumentos da família; depois, se ela não instalou
+     * e o repack está inteiro, o assistente inteiro respondido pelo piloto. Família
+     * sem modo calado conhecido começa direto pelo assistente. Nas duas o piloto está
+     * lá: o instalador que ignora o modo calado e abre o assistente mesmo assim é
+     * respondido do mesmo jeito. */
+    use crate::piloto::Modo;
+    let mut rodadas: Vec<(PathBuf, String, Modo)> = Vec::new();
+    if let Some((programa, args)) = argumentos(familia, setup, destino, log) {
+        rodadas.push((programa, args, Modo::Calado));
+    }
+    // O WinRAR com `Setup=`: os arquivos dele vão para a pasta de extração (o `Path=` do
+    // roteiro os deixaria em Arquivos de Programas, ou o `TempMode` na temporária), e o
+    // instalador de dentro recebe a pasta do jogo pelo piloto.
+    let extracao = (familia == Familia::SfxRar && exame.roda_programa).then(|| pasta_de_extracao(destino));
+    if let Some(p) = &extracao {
+        let _ = std::fs::remove_dir_all(p);
+        rodadas.push((setup.to_path_buf(), argumentos_de_extracao(familia, p).unwrap_or_default(), Modo::Assistente));
+    } else if rodadas.is_empty() || assistente_depois(familia) {
+        rodadas.push((setup.to_path_buf(), String::new(), Modo::Assistente));
+    }
     let mut log = log.to_path_buf();
-    let mut texto = std::fs::read_to_string(&log).unwrap_or_default();
+    let mut ultima: Option<(Rodada, String)> = None;
+    let mut consumidas = 0usize;
+    let mut recusa: Option<String> = None;
+    for (programa, args, modo) in &rodadas {
+        if let Some((r, _)) = &ultima {
+            if consumidas > 0 || r.codigo.is_none() || pede_segredo(r) {
+                break;
+            }
+            crate::piloto::anotar(&format!("[{}] a rodada calada não instalou ({:?}): agora o assistente", setup.display(), r.codigo));
+            progresso.fase.store(0, Ordering::Release);
+            progresso.limpar_fracao();
+        }
+        // No assistente nada é apagado: se o piloto desistir no meio, o repack continua inteiro.
+        let apagar = apagar_partes && *modo == Modo::Calado;
+        let mut r = match executar(programa, args, &pasta_repack, &log, &partes, &tamanhos, apagar, progresso, *modo, Some(destino), carga, familia) {
+            Ok(r) => r,
+            Err(motivo) => {
+                if ultima.is_none() {
+                    recusa = Some(motivo);
+                }
+                break;
+            }
+        };
+        consumidas += r.consumidas;
+        let mut texto = std::fs::read_to_string(&log).unwrap_or_default();
 
-    /* SEGUNDA TENTATIVA, SEM OS COMPONENTES DE DOWNLOAD. Repacks da FitGirl
-     * marcam por padrão componentes que o setup BAIXA da internet (Visual C++,
-     * .NET) numa página do assistente; em silêncio a página não existe, o
-     * arquivo não chega à pasta temporária e o Inno aborta na hora (medido no
-     * 9 Monkeys of Shaolin: "vc_redist.x86.exe does not exist", 11 ms depois de
-     * começar). Os componentes vêm do `/SAVEINF`, gravado antes da cópia; sai só
-     * o que é redistribuível do sistema — o mesmo que a Vitrine já não roda depois
-     * de instalar. Só tenta de novo se nenhuma parte do repack foi apagada. */
-    let ok_primeira = matches!(codigo, Some(0) | Some(3010) | Some(1641)) || sucesso_no_log(&texto);
-    if !ok_primeira && codigo.is_some() && consumidas == 0 && familia == Familia::Inno && faltou_arquivo_temporario(&texto) {
-        let inf = std::fs::read_to_string(log.with_extension("inf")).unwrap_or_default();
-        if let Some(manter) = componentes_do_inf(&inf).and_then(|todos| sem_extras_de_sistema(&todos)) {
-            let segundo = log.with_file_name(format!("{}-sem-extras.log", log.file_stem().unwrap_or_default().to_string_lossy()));
-            if let Some((programa, args)) = argumentos(familia, setup, destino, &segundo) {
-                let args = format!("{args} /COMPONENTS=\"{}\"", manter.join(","));
-                progresso.fase.store(0, Ordering::Release);
-                if let Some((c, a)) = executar(&programa, &args, &pasta_repack, &segundo, &partes, &tamanhos, apagar_partes, progresso) {
-                    codigo = c;
-                    consumidas = a;
-                    log = segundo;
-                    texto = std::fs::read_to_string(&log).unwrap_or_default();
+        /* SEGUNDA TENTATIVA DO INNO, SEM OS COMPONENTES DE DOWNLOAD. Repacks da
+         * FitGirl marcam por padrão componentes que o setup BAIXA da internet (Visual
+         * C++, .NET) numa página do assistente; em silêncio a página não existe, o
+         * arquivo não chega à pasta temporária e o Inno aborta na hora (medido no 9
+         * Monkeys of Shaolin: "vc_redist.x86.exe does not exist", 11 ms depois de
+         * começar). Os componentes vêm do `/SAVEINF`, gravado antes da cópia; sai só o
+         * que é redistribuível do sistema — o mesmo que a Vitrine já não roda depois de
+         * instalar. Só tenta de novo se nenhuma parte do repack foi apagada. */
+        if familia == Familia::Inno
+            && *modo == Modo::Calado
+            && !codigo_de_sucesso(r.codigo)
+            && !sucesso_no_log(&texto)
+            && r.codigo.is_some()
+            && consumidas == 0
+            && faltou_arquivo_temporario(&texto)
+        {
+            let inf = std::fs::read_to_string(log.with_extension("inf")).unwrap_or_default();
+            if let Some(manter) = componentes_do_inf(&inf).and_then(|todos| sem_extras_de_sistema(&todos)) {
+                let segundo = log.with_file_name(format!("{}-sem-extras.log", log.file_stem().unwrap_or_default().to_string_lossy()));
+                if let Some((programa, args)) = argumentos(familia, setup, destino, &segundo) {
+                    let args = format!("{args} /COMPONENTS=\"{}\"", manter.join(","));
+                    progresso.fase.store(0, Ordering::Release);
+                    if let Ok(r2) = executar(&programa, &args, &pasta_repack, &segundo, &partes, &tamanhos, apagar, progresso, *modo, Some(destino), carga, familia) {
+                        consumidas += r2.consumidas;
+                        r = r2;
+                        log = segundo;
+                        texto = std::fs::read_to_string(&log).unwrap_or_default();
+                    }
                 }
             }
         }
+        let instalou = codigo_de_sucesso(r.codigo) || sucesso_no_log(&texto);
+        ultima = Some((r, texto));
+        if instalou {
+            break;
+        }
     }
-    let _ = consumidas;
-
-    let ok = matches!(codigo, Some(0) | Some(3010) | Some(1641)) || sucesso_no_log(&texto);
-    let pasta = pasta_do_log(&texto).or_else(|| destino.is_dir().then(|| destino.to_path_buf()));
+    let Some((rodada, texto)) = ultima else {
+        // Nem abriu: o motivo vem do Windows (16 bits, antivírus, política).
+        let _ = std::fs::remove_dir(destino);
+        if let Some(p) = &extracao {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        let motivo = recusa.unwrap_or_else(|| "o Windows não abriu o instalador".into());
+        return quando_nao_abre(setup, &exame, destino, progresso, nivel, motivo);
+    };
+    let codigo = rodada.codigo;
+    let ok = codigo_de_sucesso(codigo) || sucesso_no_log(&texto);
+    /* O DESTINO SÓ VALE COM JOGO DENTRO: a pasta é criada antes do setup, então
+     * existir não prova nada — o NSIS do Luanti e o MSI do Unciv a deixam vazia e
+     * instalam em outro lugar. Aí vale o que o instalador acrescentou ao Windows. */
+    let pasta = pasta_do_log(&texto)
+        .filter(|p| p.is_dir())
+        .or_else(|| executavel(destino).is_some().then(|| destino.to_path_buf()))
+        .or_else(|| if ok { foto.onde() } else { None });
+    if pasta.as_deref() != Some(destino) {
+        // Só sai vazia: `remove_dir` recusa pasta com conteúdo.
+        let _ = std::fs::remove_dir(destino);
+    }
+    if let Some(p) = extracao.filter(|p| !pasta.as_deref().is_some_and(|q| dentro(p, q))) {
+        let _ = std::fs::remove_dir_all(p);
+    }
+    let motivo = if ok {
+        String::new()
+    } else if codigo.is_none() {
+        FECHOU.into()
+    } else if let Some(desistiu) = &rodada.desistiu {
+        desistiu.clone()
+    } else if faltou_arquivo_temporario(&texto) {
+        format!("o instalador precisava baixar um componente e não conseguiu em modo silencioso (log em {})", log.display())
+    } else if texto.is_empty() {
+        format!("o instalador saiu com o código {}", codigo.unwrap_or(0) as i32)
+    } else {
+        format!("o instalador saiu com o código {} (log em {})", codigo.unwrap_or(0) as i32, log.display())
+    };
+    // Não instalou, sem ter gasto nada do repack e sem pedir o que só a pessoa sabe: o jogo
+    // tirado do pacote, sem o instalador.
+    if !ok && codigo.is_some() && consumidas == 0 && !pede_segredo(&rodada) && pasta.is_none() {
+        if let Some(r) = sem_o_instalador(setup, familia, destino, progresso, &motivo) {
+            return r;
+        }
+    }
+    // O jogo que o instalador abriu sozinho no fim (o do Luanti faz isso) fecha.
+    if let (true, Some(p), Some(desde)) = (ok, pasta.as_deref(), foto.quando) {
+        for espera in [0u64, 2000] {
+            std::thread::sleep(std::time::Duration::from_millis(espera));
+            crate::instalado_onde::fechar_o_que_abriu(p, desde);
+        }
+    }
+    let exe = pasta.as_deref().and_then(|p| foto.alvos_novos().into_iter().find(|a| dentro(p, a)));
     progresso.fase.store(if ok { 1 } else { 2 }, Ordering::Release);
     // O log fica quando deu errado: é o único rastro de onde o instalador parou.
     if ok {
         let _ = std::fs::remove_file(&log);
         let _ = std::fs::remove_file(log.with_extension("inf"));
     }
-    Resultado {
-        ok,
-        codigo,
-        pasta,
-        motivo: if ok {
-            String::new()
-        } else if codigo.is_none() {
-            FECHOU.into()
-        } else if faltou_arquivo_temporario(&texto) {
-            format!("o instalador precisava baixar um componente e não conseguiu em modo silencioso (log em {})", log.display())
-        } else {
-            format!("o instalador saiu com o código {} (log em {})", codigo.unwrap_or(0), log.display())
-        },
+    Resultado { ok, codigo, pasta, exe, motivo, na_tela: !ok && rodada.desistiu.is_some(), notas: Vec::new() }
+}
+
+/// O piloto desistiu porque o instalador pede o que só a pessoa sabe.
+fn pede_segredo(r: &Rodada) -> bool {
+    r.desistiu.as_deref().is_some_and(|m| m.contains("número de série") || m.contains("senha"))
+}
+
+/// O Windows não abriu o instalador. O de 16 bits ainda tem saída: o Inno antigo se abre por
+/// fora, e o disco costuma trazer um instalador de 32 bits ao lado (`SETUP32.EXE`, `WIN32\`).
+/// Os outros motivos (o antivírus, uma política do Windows) só se dizem: contornar um bloqueio
+/// não é papel da Tungsten.
+fn quando_nao_abre(setup: &Path, exame: &Exame, destino: &Path, progresso: &Arc<Progresso>, nivel: u32, motivo: String) -> Resultado {
+    crate::piloto::anotar(&format!("[{}] não abriu: {motivo}", setup.display()));
+    if exame.dezesseis_bits {
+        if let Some(r) = sem_o_instalador(setup, exame.familia, destino, progresso, "o instalador é de 16 bits") {
+            return r;
+        }
+        if nivel < EMBRULHOS {
+            if let Some(outro) = outro_instalador(setup) {
+                crate::piloto::anotar(&format!("[{}] 16 bits: vou pelo {}", setup.display(), outro.display()));
+                return instalar_aqui(&outro, destino, &novo_log(), false, progresso, nivel + 1);
+            }
+        }
+        progresso.fase.store(2, Ordering::Release);
+        return Resultado {
+            motivo: "o instalador é de 16 bits (Windows 3.1 ou DOS), e o Windows de 64 bits não roda esse tipo de programa; \
+                     não achei outro instalador no disco"
+                .into(),
+            ..Default::default()
+        };
+    }
+    progresso.fase.store(2, Ordering::Release);
+    Resultado { motivo, ..Default::default() }
+}
+
+/// Outro instalador do mesmo disco, que não seja de 16 bits: na mesma pasta ou até duas
+/// abaixo, `setup`/`install` no nome primeiro.
+fn outro_instalador(setup: &Path) -> Option<PathBuf> {
+    let raiz = setup.parent()?;
+    let mut achados: Vec<(bool, usize, PathBuf)> = Vec::new();
+    let mut pilha = vec![(raiz.to_path_buf(), 0usize)];
+    while let Some((dir, nivel)) = pilha.pop() {
+        let Ok(entradas) = std::fs::read_dir(&dir) else { continue };
+        for p in entradas.flatten().map(|e| e.path()) {
+            if p.is_dir() {
+                if nivel < 2 {
+                    pilha.push((p, nivel + 1));
+                }
+                continue;
+            }
+            let nome = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            if p == setup || !(nome.ends_with(".exe") || nome.ends_with(".msi")) || recusado(&nome) || e_redistribuivel(&nome) {
+                continue;
+            }
+            let exame = examinar(&p);
+            if exame.dezesseis_bits || !(exame.cara_de_instalador || exame.familia != Familia::Desconhecida) {
+                continue;
+            }
+            let pelo_nome = nome.starts_with("setup") || nome.starts_with("install");
+            achados.push((!pelo_nome, nivel, p));
+        }
+    }
+    achados.sort();
+    achados.into_iter().next().map(|(_, _, p)| p)
+}
+
+/* O ÚLTIMO RECURSO SEM A PESSOA: o jogo tirado do pacote, sem o instalador rodar. Vale
+ * quando o instalador não instala (um teste dele que falha, uma tela que o piloto não lê, um
+ * instalador de 16 bits) e o pacote se abre por fora: o Inno até a 6.1 (o que o innoextract
+ * lê; os repacks da FitGirl e o GOG antigo são desses) e o MSI (a "instalação
+ * administrativa", do próprio Windows Installer, que só copia os arquivos). O que o
+ * instalador faria além de copiar (registro, atalhos) fica de fora; os runtimes que o jogo
+ * pede vêm depois, como em toda instalação.
+ *
+ * A CASCA NÃO É O JOGO: repack com os dados em arquivos à parte (o FreeArc dos `.bin`, que o
+ * script do setup abre) daria só os arquivos soltos do setup. O que sai precisa ter ao menos
+ * metade do tamanho do pacote. */
+fn sem_o_instalador(setup: &Path, familia: Familia, destino: &Path, progresso: &Arc<Progresso>, porque: &str) -> Option<Resultado> {
+    if !matches!(familia, Familia::Inno | Familia::Msi) {
+        return None;
+    }
+    let pasta = pasta_de_extracao(destino);
+    let _ = std::fs::remove_dir_all(&pasta);
+    std::fs::create_dir_all(&pasta).ok()?;
+    crate::piloto::anotar(&format!("[{}] tirando o jogo do pacote, sem o instalador ({porque})", setup.display()));
+    if let Ok(mut v) = progresso.vendo.lock() {
+        *v = "tirando o jogo do pacote, sem o instalador".into();
+    }
+    progresso.limpar_fracao();
+    progresso.fase.store(0, Ordering::Release);
+    let raiz = match familia {
+        Familia::Inno => tirar_do_inno(setup, &pasta, progresso).then(|| pasta.join("app")),
+        _ => tirar_do_msi(setup, &pasta, progresso).then(|| raiz_do_msi(&pasta)).flatten(),
+    };
+    let pacote = carga_do_pacote(setup, Familia::Desconhecida);
+    let raiz = raiz.filter(|r| r.is_dir() && executavel(r).is_some() && tamanho_da_pasta(r).saturating_mul(2) >= pacote);
+    let Some(raiz) = raiz else {
+        crate::piloto::anotar(&format!("[{}] o pacote não deu o jogo sozinho", setup.display()));
+        let _ = std::fs::remove_dir_all(&pasta);
+        return None;
+    };
+    let _ = std::fs::remove_dir(destino);
+    let final_ = if std::fs::rename(&raiz, destino).is_ok() {
+        let _ = std::fs::remove_dir_all(&pasta);
+        destino.to_path_buf()
+    } else {
+        raiz
+    };
+    crate::piloto::anotar(&format!("[{}] jogo tirado do pacote para {}", setup.display(), final_.display()));
+    progresso.fase.store(1, Ordering::Release);
+    Some(Resultado {
+        ok: true,
+        codigo: Some(0),
+        pasta: Some(final_),
+        notas: vec![format!("o instalador não instalou ({porque}); o jogo foi tirado do pacote, sem o instalador")],
+        ..Default::default()
+    })
+}
+
+/// O `{app}` do Inno sai em `app`, sem rodar o setup.
+fn tirar_do_inno(setup: &Path, pasta: &Path, progresso: &Progresso) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    let Some(innoextract) = innoextract() else { return false };
+    // A porcentagem: o innoextract lê o setup e os `.bin` ao lado uma vez, do começo ao fim.
+    let carga = carga_do_pacote(setup, Familia::Inno);
+    let Ok(mut filho) = std::process::Command::new(innoextract)
+        .args(["-e", "-q", "-s", "-I", "app", "-d"])
+        .arg(pasta)
+        .arg(setup)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    loop {
+        match filho.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if progresso.parar.load(Ordering::Acquire) {
+            let _ = filho.kill();
+            return false;
+        }
+        let lido = crate::piloto::lido_pelo_processo(filho.as_raw_handle());
+        if carga > 0 && lido > 0 {
+            progresso.marcar_fracao((lido as f64 / carga as f64).min(0.99) as f32, 2);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
-/// Roda o instalador e vigia as partes até ele sair. `None` se não abriu;
-/// senão (código de saída, ou `None` se a Vitrine parou de vigiar; partes apagadas).
+/// A instalação administrativa: o Windows Installer só copia os arquivos para `pasta`.
+fn tirar_do_msi(msi: &Path, pasta: &Path, progresso: &Arc<Progresso>) -> bool {
+    let args = format!("/a \"{}\" /qn /norestart TARGETDIR=\"{}\"", msi.display(), pasta.display());
+    let origem = msi.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let carga = carga_do_pacote(msi, Familia::Msi);
+    executar(&pasta_do_sistema().join("msiexec.exe"), &args, &origem, &novo_log(), &[], &[], false, progresso, crate::piloto::Modo::Calado, Some(pasta), carga, Familia::Msi)
+        .is_ok_and(|r| codigo_de_sucesso(r.codigo))
+}
+
+/// A instalação administrativa reproduz as pastas de destino (`Program Files\Empresa\Jogo`):
+/// o jogo é a primeira pasta com arquivos. A cópia do `.msi` que ela deixa na raiz não conta.
+fn raiz_do_msi(pasta: &Path) -> Option<PathBuf> {
+    let mut dir = pasta.to_path_buf();
+    for _ in 0..8 {
+        let entradas: Vec<PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).collect();
+        let arquivos = entradas.iter().filter(|p| p.is_file() && !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("msi"))).count();
+        let pastas: Vec<&PathBuf> = entradas.iter().filter(|p| p.is_dir()).collect();
+        if arquivos > 0 || pastas.len() != 1 {
+            break;
+        }
+        dir = pastas[0].clone();
+    }
+    Some(dir)
+}
+
+pub(crate) fn tamanho_da_pasta(pasta: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut pilha = vec![pasta.to_path_buf()];
+    while let Some(dir) = pilha.pop() {
+        let Ok(entradas) = std::fs::read_dir(&dir) else { continue };
+        for e in entradas.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => pilha.push(e.path()),
+                Ok(_) => total += e.metadata().map_or(0, |m| m.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// Quantas vezes a família lê o próprio pacote do começo ao fim, medido em instaladores
+/// de verdade (o diário anota quanto cada rodada leu): o NSIS confere o arquivo inteiro
+/// antes de extrair; o Windows Installer (e quem instala por ele) copia o pacote para o
+/// cache e lê a cópia; o install4j e o Squirrel extraem para a pasta temporária e leem
+/// tudo de novo, junto com o Java ou o .NET (TripleA: 4,3; Mudlet: 7,2); o InstallShield
+/// lê ainda o motor dele (FFXIV: 9,7). Errar para mais só deixa a barra mais lenta; para
+/// menos, ela para em 99% esperando o fim.
+fn leituras_do_pacote(familia: Familia) -> f64 {
+    match familia {
+        Familia::Nsis | Familia::InstallBuilder => 2.0,
+        Familia::SetupFactory => 1.5,
+        Familia::Msi | Familia::Burn | Familia::AdvancedInstaller | Familia::InstallAware => 3.0,
+        Familia::Install4j => 4.0,
+        Familia::InstallShield => 6.0,
+        Familia::Squirrel => 7.0,
+        // O Velopack lê o pacote mapeado na memória, e o Windows não conta isso como
+        // leitura: a régua dele é o que grava, o jogo descompactado (osu!: 2,6 vezes).
+        Familia::Velopack => 2.5,
+        _ => 1.0,
+    }
+}
+
+/// Quanto o instalador vai ler, para a porcentagem estimada: ele mesmo, tantas vezes
+/// quanto a família costuma ler, e os arquivos de dados ao lado (as partes `.bin`, os
+/// `.cab`), uma vez.
+fn carga_do_pacote(setup: &Path, familia: Familia) -> u64 {
+    let proprio = (std::fs::metadata(setup).map_or(0, |m| m.len()) as f64 * leituras_do_pacote(familia)) as u64;
+    let Some(pasta) = setup.parent() else { return proprio };
+    let ao_lado: u64 = std::fs::read_dir(pasta)
+        .map(|e| {
+            e.flatten()
+                .map(|e| e.path())
+                .filter(|p| p != setup && p.is_file())
+                .filter(|p| {
+                    let nome = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                    let ext = nome.rsplit('.').next().unwrap_or("");
+                    !nome.contains("optional")
+                        && !matches!(ext, "exe" | "txt" | "nfo" | "md5" | "sfv" | "url" | "ico" | "ini" | "inf" | "log" | "jpg"
+                            | "png" | "htm" | "html" | "pdf" | "jogo" | "instalando" | "hatchzip" | "bat" | "cmd")
+                })
+                .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+                .sum()
+        })
+        .unwrap_or(0);
+    proprio + ao_lado
+}
+
+/// Uma rodada do instalador.
+struct Rodada {
+    /// O código de saída; `None` se a Vitrine parou de vigiar (fechando).
+    codigo: Option<u32>,
+    /// Partes do repack apagadas no caminho.
+    consumidas: usize,
+    /// Por que o piloto desistiu, quando desistiu.
+    desistiu: Option<String>,
+}
+
+/// Roda o instalador pelo piloto e vigia as partes até ele (e tudo o que ele abriu)
+/// sair. O erro é o motivo de o Windows não o ter aberto.
 #[allow(clippy::too_many_arguments)]
 fn executar(programa: &Path, args: &str, pasta_repack: &Path, log: &Path, partes: &[PathBuf], tamanhos: &[u64],
-    apagar_partes: bool, progresso: &Arc<Progresso>) -> Option<(Option<u32>, usize)> {
-    let processo = abrir(programa, args, pasta_repack)?;
-
+    apagar_partes: bool, progresso: &Arc<Progresso>, modo: crate::piloto::Modo, destino: Option<&Path>, carga: u64,
+    familia: Familia) -> Result<Rodada, String> {
+    // O serviço do Windows Installer, medido desde antes de o instalador abrir.
+    let windows_installer = familia.pelo_windows_installer().then(crate::piloto::LeituraDoWindowsInstaller::comecar);
+    let mut execucao = crate::piloto::abrir(programa, args, pasta_repack, modo, destino)?;
+    progresso.modo.store(
+        if execucao.na_tela { 2 } else if modo == crate::piloto::Modo::Assistente { 1 } else { 0 },
+        Ordering::Relaxed,
+    );
     let inicio = std::time::Instant::now();
     let mut consumo = Consumo::new(partes.len());
-    let setup_pid = unsafe { windows::Win32::System::Threading::GetProcessId(processo.0) };
+    let setup_pid = execucao.pid();
     let mut extra_tratado = String::new();
+    let mut desistiu = None;
     let codigo = loop {
-        if let Some(codigo) = processo.esperar(1000) {
+        if let Some(codigo) = execucao.esperar(1000) {
             break Some(codigo);
         }
         if progresso.parar.load(Ordering::Acquire) {
-            // A Vitrine fechando NÃO derruba a instalação: o instalador segue
-            // sozinho. Só o vigia para — e então para de apagar.
+            // A Vitrine fechando NÃO derruba a instalação calada: o instalador segue
+            // sozinho. Só o vigia para — e então para de apagar. (O assistente morre
+            // junto: sem o piloto, ninguém responderia as telas dele.)
             break None;
+        }
+        if let Some(motivo) = execucao.desistiu() {
+            execucao.matar();
+            let c = execucao.esperar(5000);
+            // Um "vou reiniciar [OK]" depois de instalar: instalou, e o reinício fica para
+            // depois. Antes de instalar qualquer coisa, é só uma tela que não sei responder.
+            if motivo == crate::piloto::PEDE_REINICIO && execucao.instalou_algo() {
+                break Some(3010);
+            }
+            desistiu = Some(motivo);
+            break Some(c.unwrap_or(1));
         }
         let agora = inicio.elapsed().as_secs_f64();
         if apagar_partes && !partes.is_empty() {
@@ -1060,8 +1880,317 @@ fn executar(programa: &Path, args: &str, pasta_repack: &Path, log: &Path, partes
                 cuidar_dos_extras(setup_pid, &texto, &mut extra_tratado);
             }
         }
+        /* A PORCENTAGEM: a barra do próprio instalador, lida da janela dele; sem barra
+         * (o NSIS calado não mostra nenhuma), quanto ele já leu do pacote. No MSI quem
+         * lê é o serviço do Windows Installer, então a leitura dele entra na conta. */
+        if let Some(b) = execucao.barra() {
+            progresso.marcar_fracao(b, 1);
+        } else if execucao.perguntou() {
+            // Abriu o assistente: o que leu até aqui foi para se abrir (extrair o motor, o
+            // instalador de dentro de um embrulho) e não diz quanto falta. A porcentagem
+            // volta com a barra da página de instalar.
+            if progresso.fonte.load(Ordering::Relaxed) == 2 {
+                progresso.limpar_fracao();
+            }
+        } else if carga > 0 {
+            let mut lido = if familia == Familia::Velopack { execucao.gravado() } else { execucao.lido() };
+            if let Some(w) = &windows_installer {
+                lido += w.lido();
+            }
+            if lido > 0 {
+                progresso.marcar_fracao((lido as f64 / carga as f64).min(0.99) as f32, 2);
+            }
+        }
+        if let (Ok(v), Ok(mut p)) = (execucao.estado.vendo.lock(), progresso.vendo.lock()) {
+            p.clone_from(&v);
+        }
     };
-    Some((codigo, consumo.apagadas()))
+    // Quanto a rodada leu perto do tamanho do pacote: é a régua da porcentagem estimada.
+    let lido = execucao.lido() + windows_installer.as_ref().map_or(0, |w| w.lido());
+    crate::piloto::anotar(&format!(
+        "[{}] fim da rodada: código {codigo:?} em {:.1} s; leu {} MB e gravou {} MB (a régua da estimativa: {} MB)",
+        programa.file_name().unwrap_or_default().to_string_lossy(),
+        inicio.elapsed().as_secs_f64(),
+        lido >> 20,
+        execucao.gravado() >> 20,
+        carga >> 20
+    ));
+    Ok(Rodada { codigo, consumidas: consumo.apagadas(), desistiu })
+}
+
+/* ------------------------------------------------------------------ */
+/* Autoextraíveis e imagens de disco                                  */
+/* ------------------------------------------------------------------ */
+
+/// A pasta onde um autoextraível despeja os arquivos: ao lado do destino, no mesmo disco.
+fn pasta_de_extracao(destino: &Path) -> PathBuf {
+    let nome = destino.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Jogo".into());
+    destino.with_file_name(format!("{nome} (extraindo)"))
+}
+
+fn vazia(pasta: &Path) -> bool {
+    std::fs::read_dir(pasta).map_or(true, |mut e| e.next().is_none())
+}
+
+/// O instalador de uma pasta pelo nome (`setup.exe` primeiro, depois `install*.exe`),
+/// quando o binário não diz a família. Desce pastas que só embrulham outra, como o `achar`.
+fn instalador_pelo_nome(pasta: &Path) -> Option<PathBuf> {
+    let mut dir = pasta.to_path_buf();
+    for _ in 0..=2 {
+        let mut achados: Vec<(bool, String, PathBuf)> = std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+            .filter_map(|p| {
+                let n = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                ((n.starts_with("setup") || n.starts_with("install")) && !recusado(&n) && !e_redistribuivel(&n))
+                    .then(|| (n != "setup.exe", n, p))
+            })
+            .collect();
+        achados.sort();
+        if let Some((_, _, p)) = achados.into_iter().next() {
+            return Some(p);
+        }
+        let sub: Vec<PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        if sub.len() != 1 {
+            return None;
+        }
+        dir = sub.into_iter().next()?;
+    }
+    None
+}
+
+/// Autoextraível (7-Zip, WinRAR, IExpress): os arquivos saem numa pasta ao lado do
+/// destino, e então se vê o que são. Um instalador lá dentro instala, e a pasta sai;
+/// um jogo lá dentro vira o destino.
+fn instalar_extraindo(setup: &Path, familia: Familia, destino: &Path, progresso: &Arc<Progresso>, nivel: u32) -> Resultado {
+    let falha = |motivo: String| {
+        progresso.fase.store(2, Ordering::Release);
+        Resultado { motivo, ..Default::default() }
+    };
+    let pasta = pasta_de_extracao(destino);
+    // Sobra de uma extração interrompida: é desta casa, e recomeça do zero.
+    let _ = std::fs::remove_dir_all(&pasta);
+    if std::fs::create_dir_all(&pasta).is_err() {
+        return falha(format!("não consegui criar a pasta {}", pasta.display()));
+    }
+    let foto = crate::instalado_onde::Foto::tirar();
+    let args = argumentos_de_extracao(familia, &pasta).unwrap_or_default();
+    let carga = std::fs::metadata(setup).map_or(0, |m| m.len());
+    let origem = setup.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let rodada = match executar(setup, &args, &origem, &novo_log(), &[], &[], false, progresso, crate::piloto::Modo::Calado, Some(&pasta), carga, familia) {
+        Ok(r) => r,
+        Err(motivo) => {
+            let _ = std::fs::remove_dir_all(&pasta);
+            return falha(motivo);
+        }
+    };
+    if rodada.codigo.is_none() {
+        return Resultado { motivo: FECHOU.into(), ..Default::default() };
+    }
+    if vazia(&pasta) {
+        let _ = std::fs::remove_dir(&pasta);
+        // O embrulho rodou um instalador de dentro (o `Setup=` do WinRAR): vale onde ele pôs.
+        if codigo_de_sucesso(rodada.codigo) {
+            if let Some(onde) = foto.onde() {
+                progresso.fase.store(1, Ordering::Release);
+                let exe = foto.alvos_novos().into_iter().find(|a| dentro(&onde, a));
+                return Resultado { ok: true, codigo: rodada.codigo, pasta: Some(onde), exe, ..Default::default() };
+            }
+        }
+        let mut r = falha(rodada.desistiu.clone().unwrap_or_else(|| {
+            format!("o autoextraível não extraiu nada (código {})", rodada.codigo.unwrap_or(0) as i32)
+        }));
+        r.na_tela = rodada.desistiu.is_some();
+        return r;
+    }
+    crate::piloto::anotar(&format!("[{}] extraído em {}", setup.display(), pasta.display()));
+    let instalar_de_dentro = |de_dentro: &Path| {
+        progresso.limpar_fracao();
+        let r = instalar_aqui(de_dentro, destino, &novo_log(), false, progresso, nivel + 1);
+        // O jogo instalado dentro da própria pasta extraída (um setup que ignora o
+        // destino e instala "ao lado") fica com ela.
+        if !r.pasta.as_deref().is_some_and(|p| dentro(&pasta, p)) {
+            let _ = std::fs::remove_dir_all(&pasta);
+        }
+        r
+    };
+    if let Some(de_dentro) = achar(&pasta) {
+        return instalar_de_dentro(&de_dentro);
+    }
+    if executavel(&pasta).is_some() {
+        // Pacote de arquivos: a pasta extraída é o jogo.
+        let _ = std::fs::remove_dir(destino);
+        let final_ = if std::fs::rename(&pasta, destino).is_ok() { destino.to_path_buf() } else { pasta.clone() };
+        progresso.fase.store(1, Ordering::Release);
+        return Resultado { ok: true, codigo: rodada.codigo, pasta: Some(final_), ..Default::default() };
+    }
+    if let Some(de_dentro) = instalador_pelo_nome(&pasta) {
+        return instalar_de_dentro(&de_dentro);
+    }
+    let _ = std::fs::remove_dir_all(&pasta);
+    falha("o autoextraível não trouxe jogo nem instalador".into())
+}
+
+/// Imagem de disco: o Windows monta (o mesmo do duplo clique no Explorer), o instalador
+/// de dentro roda pelo caminho de sempre, e ela é desmontada no fim. Jogo pronto no
+/// disco, sem instalador: a cópia é a instalação.
+fn instalar_imagem(iso: &Path, destino: &Path, progresso: &Arc<Progresso>, nivel: u32) -> Resultado {
+    let falha = |motivo: String| {
+        progresso.fase.store(2, Ordering::Release);
+        Resultado { motivo, ..Default::default() }
+    };
+    let Some((raiz, montei)) = montar(iso) else {
+        return falha("o Windows não montou a imagem de disco".into());
+    };
+    crate::piloto::anotar(&format!("[{}] montada em {}", iso.display(), raiz.display()));
+    // O autorun por último: costuma ser um menu desenhado, e não o instalador.
+    let de_dentro = achar(&raiz).or_else(|| instalador_pelo_nome(&raiz)).or_else(|| do_autorun(&raiz));
+    let r = match de_dentro {
+        Some(setup) => instalar_aqui(&setup, destino, &novo_log(), false, progresso, nivel + 1),
+        None if executavel(&raiz).is_some() => match copiar_pasta(&raiz, destino, progresso) {
+            Ok(()) => {
+                progresso.fase.store(1, Ordering::Release);
+                Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), ..Default::default() }
+            }
+            Err(e) => falha(format!("não consegui copiar o jogo do disco: {e}")),
+        },
+        None => falha("a imagem de disco não tem instalador nem jogo".into()),
+    };
+    if montei {
+        desmontar(iso);
+    }
+    r
+}
+
+fn powershell(comando: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let saida = std::process::Command::new("powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", comando])
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&saida.stdout).trim().to_string())
+}
+
+/// Monta a imagem, ou acha onde ela já está montada: (a raiz, se fui eu que montei).
+fn montar(iso: &Path) -> Option<(PathBuf, bool)> {
+    // A marca da internet passaria para cada arquivo de dentro.
+    crate::piloto::tirar_marca_da_internet(iso);
+    let p = iso.display().to_string().replace('\'', "''");
+    let saida = powershell(&format!(
+        "$m = $false; if (-not (Get-DiskImage -ImagePath '{p}').Attached) {{ Mount-DiskImage -ImagePath '{p}' | Out-Null; $m = $true }}; \
+         $l = $null; for ($i = 0; $i -lt 40 -and -not $l; $i++) {{ $l = (Get-DiskImage -ImagePath '{p}' | Get-Volume).DriveLetter; \
+         if (-not $l) {{ Start-Sleep -Milliseconds 250 }} }}; \"$l|$m\""
+    ))?;
+    let (letra, montei) = saida.lines().last()?.split_once('|')?;
+    let montei = montei.trim().eq_ignore_ascii_case("true");
+    match letra.trim().chars().next().filter(|c| c.is_ascii_alphabetic()) {
+        Some(letra) => Some((PathBuf::from(format!("{letra}:\\")), montei)),
+        None => {
+            if montei {
+                desmontar(iso);
+            }
+            None
+        }
+    }
+}
+
+fn desmontar(iso: &Path) {
+    let p = iso.display().to_string().replace('\'', "''");
+    let _ = powershell(&format!("Dismount-DiskImage -ImagePath '{p}' | Out-Null"));
+}
+
+/// O `open=` do `autorun.inf` de um disco: o programa que o Windows rodaria ao inserir.
+fn do_autorun(raiz: &Path) -> Option<PathBuf> {
+    let texto = std::fs::read(raiz.join("autorun.inf")).ok()?;
+    let texto = String::from_utf8_lossy(&texto);
+    let valor = texto.lines().find_map(|l| {
+        let (chave, valor) = l.trim().split_once('=')?;
+        chave.trim().eq_ignore_ascii_case("open").then(|| valor.trim().to_string())
+    })?;
+    let exe = valor.trim_start_matches('"').split(['"', ' ']).next()?.trim_start_matches(['\\', '/']).to_string();
+    let caminho = raiz.join(exe);
+    let nome = caminho.file_name()?.to_string_lossy().to_ascii_lowercase();
+    (caminho.is_file() && nome.ends_with(".exe") && !recusado(&nome) && !e_redistribuivel(&nome)).then_some(caminho)
+}
+
+/// Copia o disco inteiro para o destino, contando os bytes na porcentagem. O que vem
+/// de um CD chega "somente leitura", e o jogo precisa gravar nos próprios arquivos.
+#[allow(clippy::permissions_set_readonly_false)]
+fn copiar_pasta(origem: &Path, destino: &Path, progresso: &Arc<Progresso>) -> std::io::Result<()> {
+    let mut arquivos = Vec::new();
+    let mut pilha = vec![origem.to_path_buf()];
+    while let Some(dir) = pilha.pop() {
+        for e in std::fs::read_dir(&dir)?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                pilha.push(p);
+            } else {
+                arquivos.push((p, e.metadata().map_or(0, |m| m.len())));
+            }
+        }
+    }
+    progresso.total.store(arquivos.iter().map(|(_, t)| t).sum(), Ordering::Relaxed);
+    let mut feito = 0u64;
+    for (p, t) in arquivos {
+        if progresso.parar.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("interrompido"));
+        }
+        let alvo = destino.join(p.strip_prefix(origem).unwrap_or(&p));
+        if let Some(pai) = alvo.parent() {
+            std::fs::create_dir_all(pai)?;
+        }
+        std::fs::copy(&p, &alvo)?;
+        if let Ok(meta) = std::fs::metadata(&alvo) {
+            let mut permissao = meta.permissions();
+            if permissao.readonly() {
+                permissao.set_readonly(false);
+                let _ = std::fs::set_permissions(&alvo, permissao);
+            }
+        }
+        feito += t;
+        progresso.lido.store(feito, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// O último recurso, quando a pessoa pede depois de o piloto desistir (um número de
+/// série, uma senha): o instalador na tela de verdade, como um duplo clique. A foto
+/// diz depois onde ele pôs o jogo.
+pub fn instalar_na_tela(setup: &Path, progresso: &Arc<Progresso>) -> Resultado {
+    let foto = crate::instalado_onde::Foto::tirar();
+    let pasta_setup = setup.parent().unwrap_or(Path::new(".")).to_path_buf();
+    progresso.modo.store(2, Ordering::Relaxed);
+    let Some(mut execucao) = crate::piloto::abrir_na_tela(setup, "", &pasta_setup) else { return nao_abriu() };
+    let codigo = loop {
+        if let Some(c) = execucao.esperar(1000) {
+            break Some(c);
+        }
+        if progresso.parar.load(Ordering::Acquire) {
+            break None;
+        }
+        // Quem responde é a pessoa; a Tungsten só lê a barra da janela dele (e o título).
+        if let Some(b) = execucao.barra() {
+            progresso.marcar_fracao(b, 1);
+        }
+        if let (Ok(v), Ok(mut p)) = (execucao.estado.vendo.lock(), progresso.vendo.lock()) {
+            p.clone_from(&v);
+        }
+    };
+    let ok = codigo_de_sucesso(codigo);
+    progresso.fase.store(if ok { 1 } else { 2 }, Ordering::Release);
+    let pasta = if ok { foto.onde() } else { None };
+    let exe = pasta.as_deref().and_then(|p| foto.alvos_novos().into_iter().find(|a| dentro(p, a)));
+    let motivo = match codigo {
+        None => FECHOU.into(),
+        Some(_) if ok => String::new(),
+        Some(c) => format!("o instalador saiu com o código {}", c as i32),
+    };
+    Resultado { ok, codigo, pasta, exe, motivo, na_tela: false, notas: Vec::new() }
 }
 
 /// O setup abortou porque um arquivo da pasta temporária dele (`is-XXXX.tmp`)
@@ -1099,8 +2228,8 @@ pub fn sem_extras_de_sistema(todos: &[String]) -> Option<Vec<String>> {
     (!manter.is_empty() && manter.len() < todos.len()).then_some(manter)
 }
 
-/// O processo do instalador. `ShellExecuteEx`, e não `CreateProcess`: repack
-/// pede administrador no manifesto, e só o shell sabe pedir a elevação.
+/// O processo do desempacotador do caminho direto. `ShellExecuteEx`, e não
+/// `CreateProcess`: ele precisa de administrador, e só o shell sabe pedir a elevação.
 struct Processo(windows::Win32::Foundation::HANDLE);
 
 impl Processo {
@@ -1131,10 +2260,6 @@ impl Drop for Processo {
     }
 }
 
-fn abrir(setup: &Path, args: &str, pasta: &Path) -> Option<Processo> {
-    abrir_como(setup, args, pasta, "open", true)
-}
-
 /// `runas` pede a elevação (o aviso do UAC, onde o Windows mostra um).
 fn abrir_como(setup: &Path, args: &str, pasta: &Path, verbo: &str, visivel: bool) -> Option<Processo> {
     use windows::core::PCWSTR;
@@ -1157,6 +2282,7 @@ fn abrir_como(setup: &Path, args: &str, pasta: &Path, verbo: &str, visivel: bool
         ..Default::default()
     };
     unsafe {
+        crate::foco_trava::liberar();
         ShellExecuteExW(&mut info).ok()?;
     }
     (!info.hProcess.is_invalid()).then_some(Processo(info.hProcess))
@@ -1195,6 +2321,43 @@ const PASTAS_NAO_JOGO: [&str; 7] = ["easyanticheat", "battleye", "nodvd", "crack
 /// Começos de nome de executável que não são o jogo.
 const EXE_NAO_JOGO: [&str; 9] = ["easyanticheat", "eac_", "battleye", "beservice", "be_service", "language selector",
     "languageselector", "language changer", "start_protected_game"];
+
+/// Redistribuível do sistema pelo nome do executável (Visual C++, DirectX, .NET, PhysX,
+/// OpenAL, XNA, os pré-requisitos da Unreal) e o conferidor da FitGirl. O do instalador
+/// não roda (ver `extra`): depois de instalar, `runtimes` instala só o que o jogo pede e
+/// o Windows não tem.
+pub fn e_redistribuivel(nome: &str) -> bool {
+    let n = nome.to_ascii_lowercase();
+    let n = n.rsplit(['\\', '/']).next().unwrap_or(&n);
+    EXE_REDIST.iter().filter(|r| **r != "uninstall").any(|r| n.starts_with(r))
+        || ["vc_", "ndp4", "ndp3", "ndp2", "windowsdesktop-runtime", "aspnetcore-runtime", "dotnet-runtime", "netfx",
+            "dxwebsetup", "oalinst", "ue5prereq", "ueprereq", "quicksfv", "msxml"]
+            .iter()
+            .any(|r| n.starts_with(r))
+}
+
+/// Instaladores com nome qualquer, reconhecidos pelo binário quando o download
+/// terminou: o cartão deles diz "Instalar", e não "Jogar".
+static LEMBRADOS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+pub fn lembrar_instalador(alvo: &str) {
+    let chave = alvo.to_lowercase();
+    if let Ok(mut lista) = LEMBRADOS.write() {
+        if !lista.contains(&chave) {
+            lista.push(chave);
+        }
+    }
+}
+
+pub fn instalador_lembrado(alvo: &str) -> bool {
+    LEMBRADOS.read().is_ok_and(|lista| !lista.is_empty() && lista.contains(&alvo.to_lowercase()))
+}
+
+/// O nome (em minúsculas) é de uma pasta que nunca tem o jogo: os redistribuíveis, o
+/// anti-cheat, os cracks alternativos.
+pub fn pasta_sem_jogo(nome: &str) -> bool {
+    PASTAS_REDIST.contains(&nome) || PASTAS_NAO_JOGO.contains(&nome)
+}
 
 /// O nome (em minúsculas) é de um executável que com certeza não é o jogo.
 pub fn nao_e_o_jogo(nome: &str) -> bool {
@@ -1639,13 +2802,272 @@ mod tests {
         let setup = Path::new("D:\\R\\setup.exe");
         let (programa, a) = argumentos(Familia::Inno, setup, Path::new("D:\\Jogos\\Hades II"), Path::new("C:\\T\\l.log")).unwrap();
         assert_eq!(programa, setup);
-        assert!(a.contains("/VERYSILENT") && a.contains("/DIR=\"D:\\Jogos\\Hades II\"") && a.contains("/LOG=\"C:\\T\\l.log\""));
+        assert!(a.contains("/SILENT") && !a.contains("/VERYSILENT"), "a janela de progresso é a porcentagem");
+        assert!(a.contains("/DIR=\"D:\\Jogos\\Hades II\"") && a.contains("/LOG=\"C:\\T\\l.log\""));
         let (_, n) = argumentos(Familia::Nsis, setup, Path::new("D:\\Jogos\\Hades II"), Path::new("x")).unwrap();
         assert!(n.ends_with("/D=D:\\Jogos\\Hades II"), "NSIS: /D= por ultimo e sem aspas");
         let (msi, m) = argumentos(Familia::Msi, Path::new("D:\\R\\j.msi"), Path::new("D:\\J"), Path::new("x")).unwrap();
-        assert_eq!(msi, Path::new("msiexec.exe"));
-        assert!(m.contains("/i \"D:\\R\\j.msi\"") && m.contains("/qn"));
+        assert_eq!(msi, pasta_do_sistema().join("msiexec.exe"), "o do sistema, pelo caminho inteiro");
+        assert!(m.contains("/i \"D:\\R\\j.msi\"") && m.contains("/passive"));
         assert!(argumentos(Familia::Desconhecida, setup, Path::new("a"), Path::new("b")).is_none());
+        let (_, is) = argumentos(Familia::InstallShield, setup, Path::new("D:\\Jogos\\Hades II"), Path::new("x")).unwrap();
+        assert_eq!(is, "/s /v\"/passive /norestart INSTALLDIR=\\\"D:\\Jogos\\Hades II\\\"\"");
+        assert_eq!(argumentos_de_extracao(Familia::Sfx7z, Path::new("D:\\J (extraindo)")).unwrap(), "-y -o\"D:\\J (extraindo)\"");
+    }
+
+    /// Um executável mínimo: cabeçalho PE com uma seção e o que vier depois dela.
+    fn pe_de_teste(secao: &[u8; 8], corpo: &[u8], cauda: &[u8]) -> Vec<u8> {
+        let mut v = vec![0u8; 0x400];
+        v[0] = b'M';
+        v[1] = b'Z';
+        v[0x3C] = 0x80;
+        v[0x80..0x84].copy_from_slice(b"PE\0\0");
+        v[0x86] = 1; // uma seção
+        v[0x94] = 0; // sem cabeçalho opcional
+        let s = 0x80 + 24;
+        v[s..s + 8].copy_from_slice(secao);
+        v[s + 16..s + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        v[s + 20..s + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        v[0x200..0x200 + corpo.len()].copy_from_slice(corpo);
+        v.extend_from_slice(cauda);
+        v
+    }
+
+    #[test]
+    fn familias_pelo_binario() {
+        let dir = pasta_de_teste("familias");
+        let exame = |nome: &str, bytes: Vec<u8>| {
+            let p = dir.join(nome);
+            std::fs::write(&p, bytes).unwrap();
+            examinar(&p)
+        };
+        assert_eq!(exame("a.exe", pe_de_teste(b".text\0\0\0", b"", b"wwgT)H\0\0dados")).familia, Familia::Clickteam);
+        assert_eq!(exame("b.exe", pe_de_teste(b".wixburn", b"", b"")).familia, Familia::Burn);
+        let sete = exame("c.exe", pe_de_teste(b".text\0\0\0", b"", b"7z\xBC\xAF\x27\x1C\0\x04"));
+        assert_eq!((sete.familia, sete.roda_programa), (Familia::Sfx7z, false), "pacote de arquivos");
+        let embrulho = exame("d.exe", pe_de_teste(b".text\0\0\0", b"", b";!@Install@!UTF-8!\nRunProgram=\"setup.exe\"\n;!@InstallEnd@!7z\xBC\xAF\x27\x1C"));
+        assert_eq!((embrulho.familia, embrulho.roda_programa), (Familia::Sfx7z, true), "embrulho de instalador");
+        assert_eq!(exame("e.exe", pe_de_teste(b".text\0\0\0", b"", b"Rar!\x1a\x07\x01\0")).familia, Familia::SfxRar);
+        // O roteiro do WinRAR vem no comentário: com `Setup=`, é embrulho de instalador.
+        let rar_setup = exame("e2.exe", pe_de_teste(b".text\0\0\0", b"", b"Rar!\x1a\x07\x01\0\x8a\x95\x03CMTSetup=JogoTeste-Setup.exe\r\nTempMode\r\nSilent=1\r\n"));
+        assert_eq!((rar_setup.familia, rar_setup.roda_programa), (Familia::SfxRar, true));
+        let rar_gui = exame("e3.exe", pe_de_teste(b".text\0\0\0", b"", b"Rar!\x1a\x07\x01\0\x03CMT;The comment below contains SFX script commands\r\n\r\nPath=Jogo\r\nsetup=jogo\\setup.exe\r\n"));
+        assert!(rar_gui.roda_programa, "o roteiro escrito pelo WinRAR, em minúsculas");
+        let rar_jogo = exame("e4.exe", pe_de_teste(b".text\0\0\0", b"", b"Rar!\x1a\x07\x01\0\x03CMTPath=Jogo\r\nOverwrite=1\r\n\x02\x03Jogo.exe"));
+        assert_eq!((rar_jogo.familia, rar_jogo.roda_programa), (Familia::SfxRar, false), "pacote de arquivos");
+        let is: Vec<u8> = "InstallShield".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(exame("f.exe", pe_de_teste(b".rsrc\0\0\0", &is, b"")).familia, Familia::InstallShield);
+        // Um setup dentro de um 7-Zip aparece cru na carga: quem manda é o 7-Zip.
+        let mut sete_com_inno = b"7z\xBC\xAF\x27\x1C\0\x04".to_vec();
+        sete_com_inno.extend_from_slice(b"\0\0Inno Setup Setup Data (6.4.0)\0JR.Inno.Setup");
+        assert_eq!(exame("g.exe", pe_de_teste(b".text\0\0\0", b"", &sete_com_inno)).familia, Familia::Sfx7z);
+        // O IExpress guarda o gabinete nos próprios recursos, depois dos nomes deles: um
+        // Inno ou um NSIS cru lá dentro não engana.
+        let mut iexpress = utf16("CABINET");
+        iexpress.extend(utf16("POSTRUNPROGRAM"));
+        iexpress.extend(utf16("RUNPROGRAM"));
+        iexpress.extend_from_slice(b"MSCF\0\0\0\0Inno Setup Setup Data (6.4.0)\0\0\0\0\xEF\xBE\xAD\xDENullsoftInst");
+        assert_eq!(exame("h.exe", pe_de_teste(b".rsrc\0\0\0", &iexpress, b"")).familia, Familia::IExpress);
+        // O NSIS abre a cauda com o primeiro cabeçalho; o Inno se diz no próprio executável.
+        let nsis = exame("i.exe", pe_de_teste(b".text\0\0\0", b"", b"\0\0\0\0\xEF\xBE\xAD\xDENullsoftInst\0"));
+        assert_eq!(nsis.familia, Familia::Nsis);
+        let inno = exame("j.exe", pe_de_teste(b".rsrc\0\0\0", b"<assemblyIdentity name=\"JR.Inno.Setup\"/>", b"zlb\x1a"));
+        assert_eq!(inno.familia, Familia::Inno);
+        // Entre as marcas de texto, vale a primeira do arquivo: a da casca, não a da carga.
+        let casca = exame("k.exe", pe_de_teste(b".rsrc\0\0\0", &utf16("Advanced Installer"), b"\0InstallShield"));
+        assert_eq!(casca.familia, Familia::AdvancedInstaller);
+        // O Squirrel e o Velopack se dizem no próprio setup, antes do pacote do app.
+        let squirrel = utf16("There may be more detailed information in '%localappdata%\\SquirrelClowdTemp\\Squirrel.log'");
+        assert_eq!(exame("l.exe", pe_de_teste(b".rsrc\0\0\0", &squirrel, b"PK\x03\x04")).familia, Familia::Squirrel);
+        assert_eq!(exame("m.exe", pe_de_teste(b".rsrc\0\0\0", &utf16("\\SquirrelTemp"), b"")).familia, Familia::Squirrel);
+        let velopack = exame("n.exe", pe_de_teste(b".rdata\0\0", b"SetupVelopack Setup (1.2.0) installs applications.", b""));
+        assert_eq!(velopack.familia, Familia::Velopack);
+        let (_, v) = argumentos(Familia::Velopack, Path::new("install.exe"), Path::new("D:\\Jogos\\osu!"), Path::new("x")).unwrap();
+        assert_eq!(v, "--silent --installto \"D:\\Jogos\\osu!\"");
+        // Um zip colado no fim é jogo (LÖVE, NW.js), não instalador.
+        let love = exame("jogo.exe", pe_de_teste(b".text\0\0\0", b"", b"PK\x03\x04resto"));
+        assert_eq!((love.familia, love.cara_de_instalador), (Familia::Desconhecida, false));
+        // Sem família, mas a descrição diz: tem cara de instalador.
+        let mut versao: Vec<u8> = "FileDescription".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        versao.extend([0, 0, 0, 0]);
+        versao.extend("Jogo Setup".encode_utf16().flat_map(u16::to_le_bytes));
+        versao.extend([0, 0]);
+        let desc = exame("Jogo-1.2.exe", pe_de_teste(b".rsrc\0\0\0", &versao, b""));
+        assert_eq!((desc.familia, desc.cara_de_instalador), (Familia::Desconhecida, true));
+        assert_eq!(exame("x.iso", b"CD001".to_vec()).familia, Familia::Imagem);
+        assert!(exame("Setup.exe", b"MZ".to_vec()).cara_de_instalador, "pelo nome");
+        assert!(!exame("unins000.exe", b"MZ".to_vec()).cara_de_instalador);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redistribuivel_nao_e_o_instalador_do_jogo() {
+        let dir = pasta_de_teste("achar-redist");
+        std::fs::write(dir.join("VC_redist.x64.exe"), pe_de_teste(b".wixburn", b"", b"")).unwrap();
+        std::fs::write(dir.join("Jogo.exe"), pe_de_teste(b".text\0\0\0", b"", b"")).unwrap();
+        assert_eq!(achar(&dir), None, "o Visual C++ é Burn, mas não roda");
+        std::fs::write(dir.join("Jogo_Installer.exe"), pe_de_teste(b".text\0\0\0", b"", b"wwgT)H")).unwrap();
+        assert_eq!(achar(&dir), Some(dir.join("Jogo_Installer.exe")));
+        for n in ["vc_redist.x86.exe", "DXSETUP.exe", "dxwebsetup.exe", "NDP472-KB4054530-x86-x64-AllOS-ENU.exe", "oalinst.exe", "QuickSFV.EXE"] {
+            assert!(e_redistribuivel(n), "{n}");
+        }
+        for n in ["setup.exe", "Jogo.exe", "vcmi.exe"] {
+            assert!(!e_redistribuivel(n), "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autorun_do_disco_e_instalador_pelo_nome() {
+        let dir = pasta_de_teste("autorun");
+        std::fs::write(dir.join("autorun.inf"), "[AutoRun]\r\nopen=\"\\Instalar\\Setup.exe\" /x\r\nicon=jogo.ico\r\n").unwrap();
+        std::fs::create_dir_all(dir.join("Instalar")).unwrap();
+        std::fs::write(dir.join("Instalar").join("Setup.exe"), b"MZ").unwrap();
+        assert_eq!(do_autorun(&dir), Some(dir.join("Instalar").join("Setup.exe")));
+        assert_eq!(instalador_pelo_nome(&dir), Some(dir.join("Instalar").join("Setup.exe")), "desce a pasta única");
+        std::fs::write(dir.join("install.exe"), b"MZ").unwrap();
+        std::fs::write(dir.join("setup.exe"), b"MZ").unwrap();
+        assert_eq!(instalador_pelo_nome(&dir), Some(dir.join("setup.exe")), "setup.exe primeiro");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O exame de arquivos de verdade, sem rodar nada: `VITRINE_EXAMINAR` com os caminhos
+    /// separados por `;`.
+    #[test]
+    #[ignore = "VITRINE_EXAMINAR aponta para executáveis de verdade"]
+    fn exame_de_arquivos_reais() {
+        for caminho in std::env::var("VITRINE_EXAMINAR").unwrap().split(';').filter(|c| !c.is_empty()) {
+            println!("{caminho}: {:?}", examinar(Path::new(caminho)));
+        }
+    }
+
+    /// Imprime o que a tela de Downloads mostraria, até `acabou`.
+    fn vigiar(p: Arc<Progresso>, acabou: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let comeco = std::time::Instant::now();
+            let mut ultima = String::new();
+            while !acabou.load(Ordering::Relaxed) {
+                let total = p.total.load(Ordering::Relaxed);
+                let f = if total > 0 { Some(p.lido.load(Ordering::Relaxed) as f32 / total as f32) } else { p.fracao() };
+                let linha = format!(
+                    "{} fonte {} modo {} etapa {} «{}»",
+                    f.map_or("--".into(), |f| format!("{:.0}%", f * 100.0)),
+                    p.fonte.load(Ordering::Relaxed),
+                    p.modo.load(Ordering::Relaxed),
+                    p.etapa.load(Ordering::Relaxed),
+                    p.vendo.lock().map(|v| v.clone()).unwrap_or_default()
+                );
+                if linha != ultima {
+                    println!("{:>6.1}s {linha}", comeco.elapsed().as_secs_f32());
+                    ultima = linha;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        })
+    }
+
+    /// Um instalador de verdade, do começo ao fim, sem ninguém clicar: o mesmo caminho do
+    /// A no cartão. `VITRINE_INSTALADOR` aponta para ele; `VITRINE_INSTALADOR_DESTINO`,
+    /// para a pasta do jogo.
+    #[test]
+    #[ignore = "VITRINE_INSTALADOR aponta para um instalador de verdade"]
+    fn instalador_real_sem_clique() {
+        let setup = PathBuf::from(std::env::var("VITRINE_INSTALADOR").unwrap());
+        let destino = std::env::var("VITRINE_INSTALADOR_DESTINO")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join(format!("vitrine-inst-{}", std::process::id())));
+        println!("{setup:?}: {:?}", examinar(&setup));
+        let progresso = Arc::new(Progresso::default());
+        let acabou = Arc::new(AtomicBool::new(false));
+        let vigia = vigiar(progresso.clone(), acabou.clone());
+        let r = instalar(&setup, &destino, &novo_log(), false, &progresso);
+        acabou.store(true, Ordering::Relaxed);
+        let _ = vigia.join();
+        println!("RESULTADO {r:?}");
+        assert!(r.ok, "{}", r.motivo);
+        assert!(r.pasta.is_some(), "achou onde o jogo ficou");
+    }
+
+    /// A instalação inteira, como a aba Downloads faz: o caminho direto, o instalador, o
+    /// pacote aberto por fora, e os runtimes que faltarem (de verdade, neste PC).
+    /// `VITRINE_TUDO` é o instalador; `VITRINE_TUDO_DESTINO`, a pasta do jogo.
+    #[test]
+    #[ignore = "VITRINE_TUDO aponta para um instalador de verdade"]
+    fn instalacao_inteira_de_verdade() {
+        let setup = PathBuf::from(std::env::var("VITRINE_TUDO").unwrap());
+        let destino = PathBuf::from(std::env::var("VITRINE_TUDO_DESTINO").unwrap());
+        println!("{setup:?}: {:?} · direto {} · disponível {}", examinar(&setup), e_direto(&setup), direto_disponivel());
+        let progresso = Arc::new(Progresso::default());
+        let acabou = Arc::new(AtomicBool::new(false));
+        let vigia = vigiar(progresso.clone(), acabou.clone());
+        let r = instalar_tudo(&setup, &destino, &novo_log(), false, &progresso);
+        acabou.store(true, Ordering::Relaxed);
+        let _ = vigia.join();
+        println!("RESULTADO {r:#?}");
+        assert!(r.ok, "{}", r.motivo);
+    }
+
+    /// O jogo tirado do pacote sem rodar o instalador (`VITRINE_TIRAR`: um Inno até a 6.1 ou
+    /// um MSI), para `VITRINE_TIRAR_DESTINO`.
+    #[test]
+    #[ignore = "VITRINE_TIRAR aponta para um instalador de verdade"]
+    fn pacote_aberto_sem_o_instalador() {
+        let setup = PathBuf::from(std::env::var("VITRINE_TIRAR").unwrap());
+        let destino = PathBuf::from(std::env::var("VITRINE_TIRAR_DESTINO").unwrap());
+        let progresso = Arc::new(Progresso::default());
+        let r = sem_o_instalador(&setup, familia(&setup), &destino, &progresso, "teste").expect("o pacote não deu o jogo");
+        println!("RESULTADO {r:#?}");
+        assert_eq!(r.pasta.as_deref(), Some(destino.as_path()));
+        assert!(executavel(&destino).is_some());
+    }
+
+    /// O assistente inteiro respondido pelo piloto, sem argumento nenhum, num instalador
+    /// de verdade (`VITRINE_ASSISTENTE`), para a pasta `VITRINE_ASSISTENTE_DESTINO`.
+    #[test]
+    #[ignore = "VITRINE_ASSISTENTE aponta para um instalador com assistente"]
+    fn assistente_real_respondido_pelo_piloto() {
+        let setup = PathBuf::from(std::env::var("VITRINE_ASSISTENTE").unwrap());
+        let destino = PathBuf::from(std::env::var("VITRINE_ASSISTENTE_DESTINO").unwrap());
+        let progresso = Arc::new(Progresso::default());
+        let acabou = Arc::new(AtomicBool::new(false));
+        let vigia = vigiar(progresso.clone(), acabou.clone());
+        let familia = familia(&setup);
+        let pasta = setup.parent().unwrap().to_path_buf();
+        let r = executar(&setup, "", &pasta, &novo_log(), &[], &[], false, &progresso, crate::piloto::Modo::Assistente, Some(&destino), carga_do_pacote(&setup, familia), familia);
+        acabou.store(true, Ordering::Relaxed);
+        let _ = vigia.join();
+        let r = r.expect("o instalador não abriu");
+        println!("RESULTADO código {:?} desistiu {:?} | jogo {:?}", r.codigo, r.desistiu, executavel(&destino));
+        assert!(codigo_de_sucesso(r.codigo), "{:?}", r.desistiu);
+        assert!(executavel(&destino).is_some(), "instalou na pasta que o piloto escreveu");
+    }
+
+    /// Um desinstalador de verdade respondido pelo piloto, para limpar o que os testes ao
+    /// vivo instalaram: `VITRINE_DESINSTALAR` é o programa e `VITRINE_DESINSTALAR_ARGS`, os
+    /// argumentos (o "-removeonly" do InstallShield, o log do Wise).
+    #[test]
+    #[ignore = "VITRINE_DESINSTALAR aponta para um desinstalador de verdade"]
+    fn desinstalador_respondido_pelo_piloto() {
+        let programa = PathBuf::from(std::env::var("VITRINE_DESINSTALAR").unwrap());
+        let args = std::env::var("VITRINE_DESINSTALAR_ARGS").unwrap_or_default();
+        let progresso = Arc::new(Progresso::default());
+        let pasta = std::env::temp_dir();
+        let r = executar(&programa, &args, &pasta, &novo_log(), &[], &[], false, &progresso, crate::piloto::Modo::Assistente, None, 0, Familia::Desconhecida);
+        let r = r.expect("o desinstalador não abriu");
+        println!("RESULTADO código {:?} desistiu {:?}", r.codigo, r.desistiu);
+        assert!(codigo_de_sucesso(r.codigo), "{:?}", r.desistiu);
+    }
+
+    #[test]
+    fn fracao_sabida_e_nao_sabida() {
+        let p = Progresso::default();
+        assert_eq!(p.fracao(), None);
+        p.marcar_fracao(0.0, 1);
+        assert_eq!(p.fracao(), Some(0.0), "zero por cento é sabido");
+        p.marcar_fracao(0.456, 2);
+        assert!((p.fracao().unwrap() - 0.456).abs() < 0.002);
+        p.limpar_fracao();
+        assert_eq!(p.fracao(), None);
     }
 
     #[test]
@@ -1655,5 +3077,112 @@ mod tests {
         let log = format!("2026-10-31 Log opened.\nDirectory for uninstall files: {}\nInstallation process succeeded.\n", dir.display());
         assert_eq!(pasta_do_log(&log), None, "pasta dentro do temporario nunca e a do jogo");
         assert_eq!(pasta_do_log("nada aqui"), None);
+    }
+
+    /// Um executável do Windows 3.1: o "NE" no lugar do "PE".
+    fn exe_de_16_bits() -> Vec<u8> {
+        let mut f = vec![0u8; 0x100];
+        f[..2].copy_from_slice(b"MZ");
+        f[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        f[0x80..0x82].copy_from_slice(b"NE");
+        f
+    }
+
+    /// Um PE mínimo, sem seção nenhuma.
+    fn exe_de_32_bits() -> Vec<u8> {
+        let mut f = vec![0u8; 0x200];
+        f[..2].copy_from_slice(b"MZ");
+        f[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        f[0x80..0x84].copy_from_slice(b"PE\0\0");
+        f
+    }
+
+    #[test]
+    fn de_16_bits_e_de_dos_se_reconhecem() {
+        let pasta = pasta_de_teste("16bits");
+        std::fs::write(pasta.join("SETUP.EXE"), exe_de_16_bits()).unwrap();
+        assert!(examinar(&pasta.join("SETUP.EXE")).dezesseis_bits);
+        // DOS puro: nada depois do MZ.
+        let mut dos = vec![0u8; 0x80];
+        dos[..2].copy_from_slice(b"MZ");
+        std::fs::write(pasta.join("INSTALL.EXE"), dos).unwrap();
+        assert!(examinar(&pasta.join("INSTALL.EXE")).dezesseis_bits);
+        std::fs::write(pasta.join("SETUP32.EXE"), exe_de_32_bits()).unwrap();
+        assert!(!examinar(&pasta.join("SETUP32.EXE")).dezesseis_bits);
+        // Um texto qualquer não é executável de época nenhuma.
+        std::fs::write(pasta.join("LEIAME.TXT"), b"leia-me").unwrap();
+        assert!(!examinar(&pasta.join("LEIAME.TXT")).dezesseis_bits);
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn disco_de_16_bits_tem_outro_instalador_ao_lado() {
+        let pasta = pasta_de_teste("outro-instalador");
+        let setup = pasta.join("SETUP.EXE");
+        std::fs::write(&setup, exe_de_16_bits()).unwrap();
+        std::fs::create_dir_all(pasta.join("WIN32")).unwrap();
+        std::fs::create_dir_all(pasta.join("REDIST")).unwrap();
+        // Os que não servem: outro de 16 bits, um desinstalador, um redistribuível, um que
+        // não é instalador.
+        std::fs::write(pasta.join("INSTALL.EXE"), exe_de_16_bits()).unwrap();
+        std::fs::write(pasta.join("unins000.exe"), exe_de_32_bits()).unwrap();
+        std::fs::write(pasta.join("REDIST").join("vcredist_x86.exe"), exe_de_32_bits()).unwrap();
+        std::fs::write(pasta.join("jogo.exe"), exe_de_32_bits()).unwrap();
+        assert_eq!(outro_instalador(&setup), None);
+        std::fs::write(pasta.join("WIN32").join("SETUP32.EXE"), exe_de_32_bits()).unwrap();
+        assert_eq!(outro_instalador(&setup), Some(pasta.join("WIN32").join("SETUP32.EXE")));
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn instalacao_administrativa_desce_ate_o_jogo() {
+        let pasta = pasta_de_teste("msi-admin");
+        // A cópia do .msi fica na raiz; o jogo, em Arquivos de Programas\Empresa\Jogo.
+        std::fs::write(pasta.join("jogo.msi"), b"x").unwrap();
+        let fundo = pasta.join("PFiles").join("Empresa").join("Jogo");
+        std::fs::create_dir_all(fundo.join("data")).unwrap();
+        std::fs::write(fundo.join("jogo.exe"), b"MZ").unwrap();
+        assert_eq!(raiz_do_msi(&pasta), Some(fundo.clone()));
+        // Duas pastas lado a lado: o jogo é o conjunto, para de descer.
+        std::fs::create_dir_all(pasta.join("PFiles").join("Outra")).unwrap();
+        assert_eq!(raiz_do_msi(&pasta), Some(pasta.join("PFiles")));
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn segredo_nao_se_contorna() {
+        let rodada = |desistiu: Option<&str>| Rodada { codigo: Some(1), consumidas: 0, desistiu: desistiu.map(String::from) };
+        assert!(pede_segredo(&rodada(Some("o instalador pede um número de série: «CD-Key»"))));
+        assert!(pede_segredo(&rodada(Some("o instalador pede uma senha: «Password»"))));
+        assert!(!pede_segredo(&rodada(Some("o instalador parou numa tela que não sei responder"))));
+        assert!(!pede_segredo(&rodada(None)));
+    }
+
+    #[test]
+    fn burn_recebe_a_pasta() {
+        let destino = Path::new(r"D:\Jogos\Um Jogo");
+        let (programa, args) = argumentos(Familia::Burn, Path::new(r"C:\baixados\setup.exe"), destino, Path::new(r"C:\t\x.log")).unwrap();
+        assert_eq!(programa, Path::new(r"C:\baixados\setup.exe"));
+        assert_eq!(args, r#"/passive /norestart InstallFolder="D:\Jogos\Um Jogo""#);
+    }
+
+    #[test]
+    fn outro_caminho_recomeca_a_contagem() {
+        let p = Progresso::default();
+        p.partes.store(3, Ordering::Relaxed);
+        p.atual.store(2, Ordering::Relaxed);
+        p.lido.store(50, Ordering::Relaxed);
+        p.total.store(100, Ordering::Relaxed);
+        p.modo.store(1, Ordering::Relaxed);
+        p.fase.store(2, Ordering::Relaxed);
+        p.apagadas.store(0, Ordering::Relaxed);
+        p.marcar_fracao(0.5, 1);
+        *p.vendo.lock().unwrap() = "Instalando".into();
+        p.recomecar();
+        assert_eq!((p.partes.load(Ordering::Relaxed), p.atual.load(Ordering::Relaxed)), (0, 0));
+        assert_eq!((p.lido.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed)), (0, 0));
+        assert_eq!((p.modo.load(Ordering::Relaxed), p.fase.load(Ordering::Relaxed)), (0, 0));
+        assert_eq!(p.fracao(), None);
+        assert!(p.vendo.lock().unwrap().is_empty());
     }
 }

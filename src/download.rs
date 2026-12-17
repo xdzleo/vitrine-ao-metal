@@ -496,6 +496,9 @@ struct Mundo {
     instalacoes: Vec<Instalacao>,
     /// Repacks que falharam depois de perder partes: não adianta instalar de novo.
     incompletos: std::collections::HashSet<PathBuf>,
+    /// Instaladores em que o piloto desistiu (número de série, senha): o próximo A abre
+    /// o instalador na tela de verdade.
+    na_tela: std::collections::HashSet<PathBuf>,
 }
 
 /// Uma instalação silenciosa e o vigia dela.
@@ -618,6 +621,7 @@ impl Service {
                         extracao_erro: std::collections::HashMap::new(),
                         instalacoes: Vec::new(),
                         incompletos: std::collections::HashSet::new(),
+                        na_tela: std::collections::HashSet::new(),
                     };
 
                     /* A TRAVA. Duas Vitrines abertas seriam dois escritores no
@@ -955,7 +959,8 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
                 String::new(),
             )
         } else if let Some(erro) = mundo.extracao_erro.get(&id) {
-            ("NÃO DESCOMPACTOU", 2u8, fracao, format!("{erro} · A tenta de novo"), tamanho)
+            let dica = if *erro == crate::hatch::Fim::Danificado.frase() { "A baixa de novo" } else { "A tenta de novo" };
+            ("NÃO DESCOMPACTOU", 2u8, fracao, format!("{erro} · {dica}"), tamanho)
         } else {
             (rotulo, cor, fracao, motivo, tamanho)
         };
@@ -1012,6 +1017,55 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
         Some((true, _)) => ("INSTALADO", 1),
         Some((false, _)) => ("FALHOU", 2),
     };
+    /* A PORCENTAGEM DE TODO INSTALADOR: o total em bytes do caminho direto (DODI,
+     * FitGirl, a cópia de um disco); senão a barra do próprio instalador, lida da
+     * janela dele na área invisível; senão o quanto ele já leu do pacote. */
+    let fracao_do_instalador = p.fracao();
+    let modo = p.modo.load(Ordering::Relaxed);
+    let vendo = p.vendo.lock().map(|v| v.chars().take(70).collect::<String>()).unwrap_or_default();
+    let etapa = p.etapa.load(Ordering::Acquire);
+    /* UM INSTALADOR POR VEZ (ver `instalador::vez`): este espera o de outro jogo, e a linha
+     * diz isso, e não "instalando 0%". */
+    if i.fim.is_none() && p.esperando.load(Ordering::Acquire) {
+        return Linha {
+            id: LINHA_INSTALACAO | i.n,
+            titulo: i.titulo.clone(),
+            rotulo: "NA FILA".into(),
+            tamanho: String::new(),
+            percentual: String::new(),
+            velocidade: String::new(),
+            falta: String::new(),
+            motivo: if etapa == 1 {
+                "o jogo já está no disco; o que ele pede do Windows espera o instalador de outro jogo terminar".into()
+            } else {
+                "esperando o instalador de outro jogo terminar: um de cada vez".into()
+            },
+            caminho: String::new(),
+            fracao: 0.0,
+            cor: 3,
+            arquivos: (0, 0),
+        };
+    }
+    /* O JOGO JÁ ESTÁ NO DISCO e o Tungsten instala o runtime que ele pede: a linha diz qual,
+     * com a porcentagem dele (a do download, depois a do instalador), e não mais as partes
+     * do repack. */
+    if i.fim.is_none() && etapa == 1 {
+        let fracao = fracao_do_instalador.unwrap_or(0.0);
+        return Linha {
+            id: LINHA_INSTALACAO | i.n,
+            titulo: i.titulo.clone(),
+            rotulo: "INSTALANDO".into(),
+            tamanho: String::new(),
+            percentual: percentual_texto(fracao),
+            velocidade: String::new(),
+            falta: String::new(),
+            motivo: if vendo.is_empty() { "conferindo o que o jogo pede do Windows".into() } else { vendo },
+            caminho: "runtimes que o jogo pede".into(),
+            fracao,
+            cor: 0,
+            arquivos: (0, 0),
+        };
+    }
     let motivo = match &i.fim {
         Some((_, frase)) => frase.clone(),
         None if apagadas > 0 => format!(
@@ -1019,30 +1073,45 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
             partes_apagadas(apagadas),
             queue::tamanho(liberados)
         ),
+        None if !vendo.is_empty() => format!("instalando em {} · «{vendo}»", i.destino.display()),
         None => format!("instalando em {}", i.destino.display()),
+    };
+    /* A BARRA E O NÚMERO DIZEM O MESMO. Sem total em bytes nem fração do instalador, a parte
+     * do repack que ele está lendo; sem nada disso (o instalador acabou de abrir, o assistente
+     * antes da página de instalar), 0%: a linha nunca fica sem porcentagem instalando. */
+    let fracao = match &i.fim {
+        Some(_) => 1.0,
+        None if total > 0 => (lido as f32 / total as f32).clamp(0.0, 1.0),
+        None if fracao_do_instalador.is_some() => fracao_do_instalador.unwrap_or(0.0),
+        None if partes > 0 => (atual.saturating_sub(1) as f32 / partes as f32).clamp(0.0, 1.0),
+        None => 0.0,
     };
     Linha {
         id: LINHA_INSTALACAO | i.n,
         titulo: i.titulo.clone(),
         rotulo: rotulo.into(),
-        tamanho: if total > 0 && i.fim.is_none() {
+        tamanho: if total > 0 && i.fim.is_none() && partes > 0 {
             format!("{} de {} · parte {atual} de {partes}", queue::tamanho(lido), queue::tamanho(total))
+        } else if total > 0 && i.fim.is_none() {
+            format!("{} de {}", queue::tamanho(lido), queue::tamanho(total))
         } else if partes > 0 && atual > 0 {
             format!("parte {atual} de {partes}")
         } else {
             String::new()
         },
-        percentual: if total > 0 && i.fim.is_none() { percentual_texto(lido as f32 / total as f32) } else { String::new() },
+        percentual: match &i.fim {
+            None | Some((true, _)) => percentual_texto(fracao),
+            Some((false, _)) => String::new(),
+        },
         velocidade: String::new(),
         falta: String::new(),
         motivo,
-        caminho: "instalação silenciosa".into(),
-        fracao: match &i.fim {
-            Some(_) => 1.0,
-            None if total > 0 => (lido as f32 / total as f32).clamp(0.0, 1.0),
-            None if partes > 0 => (atual.saturating_sub(1) as f32 / partes as f32).clamp(0.0, 1.0),
-            None => 0.0,
+        caminho: match modo {
+            1 => "assistente respondido pelo Tungsten".into(),
+            2 => "instalador na tela".into(),
+            _ => "instalação silenciosa".into(),
         },
+        fracao,
         cor,
         arquivos: (0, 0),
     }
@@ -1116,6 +1185,12 @@ async fn tratar(
         }
         Command::Pausar(id) if mundo.e_instalacao(id) => {}
         Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracoes.contains_key(&id) => {}
+        /* ARQUIVO DANIFICADO NÃO CONSERTA DESCOMPACTANDO DE NOVO: o A baixa de novo. */
+        Command::Retomar(id) | Command::TentarAgora(id)
+            if mundo.extracao_erro.get(&id).is_some_and(|e| *e == crate::hatch::Fim::Danificado.frase()) =>
+        {
+            baixar_de_novo(mundo, id, agora)
+        }
         Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracao_erro.contains_key(&id) => iniciar_extracao(mundo, id),
         /* PAUSAR SÓ O QUE ANDA. A tela decide pelo rótulo do último retrato, que pode
          * ter meio segundo: a tarefa que terminou nesse intervalo virava "PAUSADA" já
@@ -2511,6 +2586,23 @@ fn carregar(mundo: &mut Mundo) {
 /* ------------------------------------------------------------------ */
 
 /// Descompacta, numa thread, todos os conjuntos da pasta da tarefa.
+/// O download danificado sai inteiro (a pasta dele, e só se for uma pasta dentro
+/// da pasta de downloads) e volta para a fila do zero, com o mesmo endereço.
+fn baixar_de_novo(mundo: &mut Mundo, id: u64, agora: u64) {
+    let Some(job) = mundo.fila.get(id).cloned() else { return };
+    let raiz = mundo.pasta_destino();
+    if job.pasta == raiz || !crate::instalador::dentro(&raiz, &job.pasta) {
+        mundo.status = format!("{}: o arquivo está danificado; apague a pasta e baixe de novo", job.titulo);
+        return;
+    }
+    mundo.extracao_erro.remove(&id);
+    mundo.fila.remover(id);
+    apagar_tarefa(mundo, id);
+    let _ = std::fs::remove_dir_all(&job.pasta);
+    enfileirar(mundo, &job.titulo, &job.uri, None, agora);
+    mundo.status = format!("{}: baixando de novo", job.titulo);
+}
+
 fn iniciar_extracao(mundo: &mut Mundo, id: u64) {
     let Some(job) = mundo.fila.get(id) else { return };
     if mundo.extracoes.contains_key(&id) {
@@ -2593,19 +2685,16 @@ fn retomar_extracoes(mundo: &mut Mundo) {
 const TENTOU: &str = "instalacao=tentada";
 
 /* O REPACK INSTALA SOZINHO, como no fork do Hydra (`auto-install.ts`): baixou,
- * achou instalador de família conhecida, instala em silêncio. O A do cartão
- * continua servindo para tentar de novo. Família desconhecida não roda sozinha:
- * sem modo silencioso confiável, abriria uma janela que o controle não fecha.
- * Uma tentativa por repack: a que falhou com as partes inteiras não entra num
- * laço a cada abertura; fica o cartão, e o A. */
+ * achou instalador, instala sem ninguém clicar. O A do cartão continua servindo
+ * para tentar de novo. Desde o piloto (ver `piloto.rs`), TODA família roda
+ * sozinha: a sem modo calado roda o assistente numa área invisível, respondido
+ * por ele. Uma tentativa por repack: a que falhou com as partes inteiras não entra
+ * num laço a cada abertura; fica o cartão, e o A. */
 fn instalar_sozinho(mundo: &mut Mundo, pronto: &Pronto) {
     if pronto.estado != "instalar" {
         return;
     }
     let setup = PathBuf::from(&pronto.alvo);
-    if crate::instalador::familia(&setup) == crate::instalador::Familia::Desconhecida {
-        return;
-    }
     /* DODI SÓ PELO CAMINHO DIRETO. O Setup.exe dela abre uma tela própria que
      * ignora o modo silencioso e espera para sempre; sem os componentes do
      * caminho direto, fica o cartão "Instalar". */
@@ -2657,6 +2746,11 @@ fn pasta_do_titulo(titulo: &str) -> String {
 }
 
 fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
+    instalar_em(mundo, titulo, setup, None);
+}
+
+/// `continuar`: a pasta de uma instalação interrompida, que segue nela.
+fn instalar_em(mundo: &mut Mundo, titulo: String, setup: PathBuf, continuar: Option<PathBuf>) {
     if mundo.instalacoes.iter().any(|i| i.fim.is_none() && i.setup == setup) {
         mundo.status = format!("{titulo} já está instalando");
         return;
@@ -2670,17 +2764,27 @@ fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
         return;
     }
     let tarefa = mundo.fila.jobs().iter().find(|j| crate::instalador::dentro(&j.pasta, &setup)).cloned();
+    // O piloto já desistiu deste (número de série, senha): agora é a pessoa, na tela.
+    let na_tela = mundo.na_tela.remove(&setup);
     /* O JOGO VAI PARA A MESMA PASTA DE DOWNLOADS, ao lado do repack: mesmo
      * disco, então cada parte apagada vira espaço para o jogo que está saindo. */
     /* NUNCA POR CIMA DE OUTRO JOGO: o mesmo título vindo de dois repacks (DODI e
      * FitGirl) caía na mesma pasta, e o segundo instalava por cima do primeiro. */
     let livre = |p: &PathBuf| !tarefa.as_ref().is_some_and(|j| j.pasta == *p) && std::fs::read_dir(p).map_or(true, |mut e| e.next().is_none());
     let base = pasta_do_titulo(&titulo);
-    let destino = std::iter::once(base.clone())
-        .chain((2..100).map(|n| format!("{base} ({n})")))
-        .map(|nome| mundo.pasta_destino().join(nome))
-        .find(livre)
-        .unwrap_or_else(|| mundo.pasta_destino().join(format!("{base} (instalado)")));
+    /* O CAMINHO DIRETO INTERROMPIDO CONTINUA NA MESMA PASTA: as partes que já saíram estão
+     * lá, inteiras. Numa pasta nova, o jogo ficaria partido em duas. */
+    let raiz = mundo.pasta_destino();
+    let continuar = continuar.filter(|d| {
+        d.parent().is_some_and(|p| p == raiz) && !tarefa.as_ref().is_some_and(|j| j.pasta == *d) && !d.join(BILHETE).exists()
+    });
+    let destino = continuar.unwrap_or_else(|| {
+        std::iter::once(base.clone())
+            .chain((2..100).map(|n| format!("{base} ({n})")))
+            .map(|nome| raiz.join(nome))
+            .find(livre)
+            .unwrap_or_else(|| raiz.join(format!("{base} (instalado)")))
+    });
     let progresso = Arc::new(crate::instalador::Progresso::default());
     let uri = tarefa.as_ref().map(|j| j.uri.clone()).unwrap_or_else(|| uri_do_marcador(&setup));
     let n = registrar_instalacao(mundo, &titulo, &setup, tarefa.as_ref().map(|j| j.id), &uri, &destino, progresso.clone());
@@ -2705,12 +2809,9 @@ fn instalar(mundo: &mut Mundo, titulo: String, setup: PathBuf) {
     }
     let eu = mundo.eu.clone();
     let _ = std::thread::Builder::new().name("vitrine-instalador".into()).spawn(move || {
-        // DODI e FitGirl: desempacotar direto, sem o setup e sem os componentes dele.
-        let resultado = if crate::instalador::e_direto(&setup) && crate::instalador::direto_disponivel() {
-            crate::instalador::instalar_direto(&setup, &destino, true, &progresso)
-        } else {
-            crate::instalador::instalar(&setup, &destino, &log, true, &progresso)
-        };
+        // DODI e FitGirl: desempacotar direto, sem o setup e sem os componentes dele; e,
+        // com o jogo no disco, o runtime que ele pede e o Windows não tem.
+        let resultado = crate::instalador::instalar_tudo(&setup, &destino, &log, na_tela, &progresso);
         let _ = eu.send(Command::InstalacaoFim { n, resultado });
     });
 }
@@ -2787,7 +2888,8 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
          * das que restam. */
         if crate::instalador::e_direto(&setup) && crate::instalador::direto_disponivel() {
             let _ = std::fs::remove_file(pasta.join(BILHETE));
-            instalar(mundo, valor("titulo"), setup);
+            let continuar = (!destino.as_os_str().is_empty() && destino.is_dir()).then(|| destino.clone());
+            instalar_em(mundo, valor("titulo"), setup, continuar);
             continue;
         }
         let log = std::fs::read_to_string(valor("log")).unwrap_or_default();
@@ -2806,8 +2908,13 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
         let resultado = crate::instalador::Resultado {
             ok: sucesso,
             codigo: None,
-            pasta: crate::instalador::pasta_do_log(&log).or_else(|| destino.is_dir().then(|| destino.clone())),
+            // Pasta vazia não é jogo instalado (ver `instalador::instalar`).
+            pasta: crate::instalador::pasta_do_log(&log)
+                .or_else(|| crate::instalador::executavel(&destino).is_some().then(|| destino.clone())),
+            exe: None,
             motivo: "a instalação não terminou enquanto o Tungsten estava fechado".into(),
+            na_tela: false,
+            notas: Vec::new(),
         };
         instalacao_terminou(mundo, n, resultado);
     }
@@ -2829,6 +2936,12 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
     }
     if !resultado.ok {
         let mut frase = resultado.motivo.clone();
+        if resultado.na_tela && apagadas == 0 {
+            /* O PILOTO NÃO SOUBE RESPONDER: o próximo A abre o instalador na tela de
+             * verdade, como um duplo clique. Só quando a pessoa pede. */
+            mundo.na_tela.insert(setup_agora.clone());
+            frase.push_str(" · aperte A no jogo para abrir o instalador na tela");
+        }
         if apagadas > 0 {
             /* SEM AS PARTES, O "INSTALAR" NUNCA MAIS FUNCIONA. Sem marcador e
              * sem tarefa, a próxima abertura mostra o jogo como "Baixar" de
@@ -2843,6 +2956,10 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
             }
             mundo.incompletos.insert(setup_agora);
         }
+        for nota in &resultado.notas {
+            frase.push_str(" · ");
+            frase.push_str(nota);
+        }
         mundo.status = format!("{titulo}: a instalação não terminou");
         mundo.instalacoes[idx].fim = Some((false, frase));
         return;
@@ -2852,10 +2969,11 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
     let tarefa = mundo.instalacoes[idx].tarefa;
     let baixado = tarefa.and_then(|id| mundo.fila.get(id)).map(|j| j.pasta.clone()).or(repack);
     let pasta = resultado.pasta.clone();
+    let do_atalho = resultado.exe.clone().filter(|e| e.is_file());
 
     /* SEM ACHAR O JOGO, NADA MUDA E NADA SAI. Apagar o repack de um jogo que
      * não se sabe onde foi parar é o pior erro possível aqui. */
-    let Some((pasta, exe)) = pasta.and_then(|p| crate::instalador::executavel(&p).map(|e| (p, e))) else {
+    let Some((pasta, exe)) = pasta.and_then(|p| do_atalho.or_else(|| crate::instalador::executavel(&p)).map(|e| (p, e))) else {
         mundo.status = format!("{titulo}: instalador terminou");
         mundo.instalacoes[idx].fim = Some((
             true,
@@ -2897,7 +3015,13 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
         _ => "repack mantido: o jogo foi instalado fora da pasta de downloads".to_string(),
     };
     mundo.status = format!("{titulo} instalado");
-    mundo.instalacoes[idx].fim = Some((true, format!("instalado em {} · {frase_limpeza}", pasta.display())));
+    // O que mais aconteceu: o runtime que o jogo pedia, o jogo tirado do pacote.
+    let mut frase = format!("instalado em {} · {frase_limpeza}", pasta.display());
+    for nota in &resultado.notas {
+        frase.push_str(" · ");
+        frase.push_str(nota);
+    }
+    mundo.instalacoes[idx].fim = Some((true, frase));
     mundo.prontos_pendentes.push(Pronto {
         uri,
         titulo,
@@ -2915,6 +3039,9 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
 /// produtor nenhum na árvore.
 fn escrever_marcador(job: &Job) -> Pronto {
     let (alvo, estado) = varrer_pasta(&job.pasta);
+    if estado == "instalar" {
+        crate::instalador::lembrar_instalador(&alvo);
+    }
     let corpo = format!(
         "# O que a Vitrine baixou aqui. E isto que faz o jogo continuar na\n\
          # biblioteca depois de fechar e abrir.\n\
@@ -2958,13 +3085,21 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
             if matches!(ext.as_str(), "rar" | "zip" | "7z" | "001") {
                 tem_arquivo = true;
             }
-            if ext == "msi" || (ext == "exe" && (nome.starts_with("setup") || nome.contains("install")))
+            if ext == "msi" || ext == "iso" || (ext == "exe" && (nome.starts_with("setup") || nome.contains("install")))
             {
-                instalador = Some(caminho.clone());
+                if !crate::instalador::e_redistribuivel(&nome) {
+                    instalador = Some(caminho.clone());
+                }
                 continue;
             }
             // O maior dos que podem ser o jogo, e não o último que a pasta listou.
             if ext == "exe" && !nome.contains("redist") && !crate::instalador::nao_e_o_jogo(&nome) {
+                /* INSTALADOR DE NOME QUALQUER NÃO É O JOGO: o "Jogo-v1.2.exe" do
+                 * InstallShield, do Clickteam, um autoextraível. O binário diz. */
+                if crate::instalador::examinar(&caminho).cara_de_instalador {
+                    instalador.get_or_insert_with(|| caminho.clone());
+                    continue;
+                }
                 let bytes = entrada.metadata().map(|m| m.len()).unwrap_or(0);
                 if jogavel.as_ref().is_none_or(|(b, _)| bytes > *b) {
                     jogavel = Some((bytes, caminho.clone()));
@@ -2978,7 +3113,9 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
      * descompactação o jogo costuma estar uma pasta abaixo, e a busca desce. */
     /* ROM DE CONSOLE NÃO É JOGO DE PC: vai para os Clássicos, com o emulador
      * do sistema dela, e não para a Biblioteca como um executável que não há. */
-    if !tem_arquivo && crate::emulators::has_rom(pasta).is_some() {
+    /* ...MAS JOGO DE PC COM DADOS QUE PARECEM ROM CONTINUA JOGO DE PC: o OpenTyrian
+     * traz `.int` (a extensão do Intellivision) nos dados e virava Clássico. */
+    if !tem_arquivo && crate::emulators::has_rom(pasta).is_some() && crate::instalador::executavel(pasta).is_none() {
         return (pasta.to_string_lossy().to_string(), "classico".into());
     }
     if !tem_arquivo {
@@ -3002,6 +3139,76 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    /// A linha de uma instalação, do jeito que a aba Downloads a recebe.
+    fn linha_de(p: crate::instalador::Progresso, fim: Option<(bool, String)>) -> super::Linha {
+        super::linha_da_instalacao(&super::Instalacao {
+            n: 1,
+            titulo: "Jogo".into(),
+            setup: r"D:\baixados\Jogo\setup.exe".into(),
+            tarefa: None,
+            uri: String::new(),
+            destino: r"D:\Jogos\Jogo".into(),
+            progresso: std::sync::Arc::new(p),
+            fim,
+        })
+    }
+
+    #[test]
+    fn instalando_sempre_tem_porcentagem() {
+        use std::sync::atomic::Ordering;
+        // Acabou de abrir, nada se sabe ainda: 0%, e não "esperando a vez".
+        let l = linha_de(Default::default(), None);
+        assert_eq!((l.rotulo.as_str(), l.percentual.as_str(), l.fracao), ("INSTALANDO", "0,0%", 0.0));
+        // Pelo caminho direto, os bytes lidos do total.
+        let p = crate::instalador::Progresso::default();
+        p.lido.store(25, Ordering::Relaxed);
+        p.total.store(100, Ordering::Relaxed);
+        assert_eq!(linha_de(p, None).percentual, "25,0%");
+        // Sem total nem barra: a parte do repack que ele está lendo.
+        let p = crate::instalador::Progresso::default();
+        p.partes.store(4, Ordering::Relaxed);
+        p.atual.store(3, Ordering::Relaxed);
+        assert_eq!(linha_de(p, None).percentual, "50,0%");
+        // Os runtimes, antes da primeira porcentagem: 0%, não a barra cheia.
+        let p = crate::instalador::Progresso::default();
+        p.etapa.store(1, Ordering::Relaxed);
+        let l = linha_de(p, None);
+        assert_eq!((l.percentual.as_str(), l.fracao, l.caminho.as_str()), ("0,0%", 0.0, "runtimes que o jogo pede"));
+        // Na fila de um por vez: diz isso, sem porcentagem (a tela mostra "Esperando a vez").
+        let p = crate::instalador::Progresso::default();
+        p.esperando.store(true, Ordering::Relaxed);
+        let l = linha_de(p, None);
+        assert_eq!((l.rotulo.as_str(), l.percentual.as_str(), l.cor), ("NA FILA", "", 3));
+        assert!(l.motivo.contains("outro jogo"), "{}", l.motivo);
+        // Os runtimes esperando: o jogo já está no disco.
+        let p = crate::instalador::Progresso::default();
+        p.esperando.store(true, Ordering::Relaxed);
+        p.etapa.store(1, Ordering::Relaxed);
+        assert!(linha_de(p, None).motivo.contains("já está no disco"));
+        // Terminou: 100%; falhou: sem número.
+        let l = linha_de(Default::default(), Some((true, "instalado".into())));
+        assert_eq!((l.rotulo.as_str(), l.percentual.as_str(), l.fracao), ("INSTALADO", "100,0%", 1.0));
+        let l = linha_de(Default::default(), Some((false, "o instalador saiu com o código 1".into())));
+        assert_eq!((l.rotulo.as_str(), l.percentual.as_str()), ("FALHOU", ""));
+    }
+
+    #[test]
+    fn jogo_de_pc_com_dados_int_nao_vira_classico() {
+        // O zip do OpenTyrian: `opentyrian.exe` e dados `.int` (a extensão do Intellivision).
+        let raiz = std::env::temp_dir().join(format!("vitrine-tyrian-{}", std::process::id()));
+        let jogo = raiz.join("opentyrian");
+        std::fs::create_dir_all(jogo.join("data")).unwrap();
+        std::fs::write(jogo.join("opentyrian.exe"), vec![0u8; 4096]).unwrap();
+        std::fs::write(jogo.join("data").join("tyrian.int"), vec![0u8; 2048]).unwrap();
+        let (alvo, estado) = varrer_pasta(&raiz);
+        assert_eq!(estado, "jogavel");
+        assert!(alvo.ends_with("opentyrian.exe"), "{alvo}");
+        // Sem o exe, a mesma pasta é Clássico.
+        std::fs::remove_file(jogo.join("opentyrian.exe")).unwrap();
+        assert_eq!(varrer_pasta(&raiz).1, "classico");
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
     #[test]
     fn cli_download_persists_deduplicates_and_reports_real_progress() {
         use crate::download_cli::{Inbox, Request};

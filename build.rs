@@ -51,6 +51,7 @@ fn main() {
     background_components(&destination, std::path::Path::new(&out));
 
     trophynx(&destination, std::path::Path::new(&out));
+    barra(&destination, std::path::Path::new(&out));
 
     println!("cargo:rerun-if-changed=runtime/media");
     for name in ["ffmpeg.exe","ffprobe.exe","avformat-63.dll","avcodec-63.dll","avdevice-63.dll","avfilter-12.dll","avutil-61.dll","swscale-10.dll","swresample-7.dll","LICENSE.txt"] {
@@ -104,6 +105,22 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/console/icones");
     std::fs::copy("assets/console/icones/PHOSPHOR-LICENSE.txt", notices.join("PHOSPHOR-LICENSE.txt"))
         .expect("copiar a licença dos pictogramas");
+}
+
+/// A guarda da barra de tarefas, a DLL que vai dentro do Explorer: ver `native/barra/barra.cpp`.
+fn barra(destination: &std::path::Path, out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=native/barra");
+    let fonte = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("native/barra/barra.cpp");
+    let work = out.join("barra");
+    std::fs::create_dir_all(&work).expect("pasta da barra");
+    let dll = work.join("tungsten_barra.dll");
+    let mut cmd = cc::Build::new().target("x86_64-pc-windows-msvc").get_compiler().to_command();
+    cmd.current_dir(&work).args(["/nologo", "/O2", "/MT", "/LD", "/std:c++17", "/utf-8", "/W4", "/WX"]).arg(&fonte)
+        .arg(format!("/Fe:{}", dll.display())).args(["/link", "/DLL"]);
+    assert!(cmd.status().expect("compilador da barra").success(), "compilar a guarda da barra");
+    let destino = destination.join("media");
+    std::fs::create_dir_all(&destino).expect("pasta media");
+    std::fs::copy(&dll, destino.join("tungsten_barra.dll")).expect("copiar a guarda da barra");
 }
 
 /// O motor do TrophyNX (GPL), num programa à parte: ver `native/trophynx/LEIAME.md`.

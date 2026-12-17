@@ -13,16 +13,19 @@ pub enum Tema {
     Tungsten,
     /// A dash do PS5ish, de davidkgriggs (MIT), refeita aqui. Ver `ps5ish.rs`.
     Ps5ish,
+    /// A dash do Xbox Series X|S, desenhada aqui do zero. Ver `xboxish.rs`.
+    Xbox,
 }
 
 impl Tema {
-    pub const TODOS: [Tema; 2] = [Tema::Tungsten, Tema::Ps5ish];
+    pub const TODOS: [Tema; 3] = [Tema::Tungsten, Tema::Ps5ish, Tema::Xbox];
 
     /// O nome em `preferencias.txt` ("tema=ps5ish").
     pub fn chave(self) -> &'static str {
         match self {
             Tema::Tungsten => "tungsten",
             Tema::Ps5ish => "ps5ish",
+            Tema::Xbox => "xbox",
         }
     }
 
@@ -34,6 +37,7 @@ impl Tema {
         match self {
             Tema::Tungsten => "Tungsten",
             Tema::Ps5ish => "PS5ish",
+            Tema::Xbox => "Xbox Series",
         }
     }
 
@@ -41,7 +45,34 @@ impl Tema {
         match self {
             Tema::Tungsten => "A dash original: grafite, a brasa no foco e a prateleira de capas.",
             Tema::Ps5ish => "A fileira de jogos no alto e a arte na tela inteira. Do tema de davidkgriggs para o Playnite.",
+            Tema::Xbox => "A dash do Xbox Series X|S: os jogos embaixo da arte, e o guia do botão Xbox.",
         }
+    }
+}
+
+/// O vídeo atrás do jogo em destaque no PS5ish e no Xbox: as duas opções do tema original
+/// (`MicroVideoBackgrounds` e `TrailerVideoBackgrounds`), desligadas de fábrica como lá.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoFundo {
+    #[default]
+    Nenhum,
+    /// O micro trailer da Steam: alguns segundos, mudo, em laço.
+    Micro,
+    /// O trailer inteiro, com os botões de parar e de som na página do jogo.
+    Trailer,
+}
+
+impl VideoFundo {
+    /// O nome em `preferencias.txt` ("ps5_video=micro").
+    pub fn chave(self) -> &'static str {
+        match self {
+            VideoFundo::Nenhum => "",
+            VideoFundo::Micro => "micro",
+            VideoFundo::Trailer => "trailer",
+        }
+    }
+    pub fn de_chave(chave: &str) -> VideoFundo {
+        [VideoFundo::Micro, VideoFundo::Trailer].into_iter().find(|v| v.chave() == chave).unwrap_or_default()
     }
 }
 
@@ -60,7 +91,21 @@ pub fn usar(tema: Tema) {
 
 /// A cor da casa traduzida para o tema. Estado (verde, amarelo, vermelho) e marcas de fora
 /// passam como estão; só o grafite e a brasa mudam.
+#[cfg(test)]
 pub fn cor(tema: Tema, c: Color) -> Color {
+    cor_de(tema, c, false)
+}
+
+/// A cor é da família da brasa (o laranja do foco, em qualquer força)?
+pub fn da_brasa(c: Color) -> bool {
+    let (alto, baixo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    let croma = alto - baixo;
+    c[0] == alto && c[2] == baixo && croma > 0.6 * alto && (10.0..42.0).contains(&((c[1] - c[2]) / croma * 60.0))
+}
+
+/// A cor da casa traduzida para o tema. `letra`: a cor é de um texto ou ícone, e não de uma chapa (no Xbox a chapa do foco é
+/// verde-escura com a letra branca, e o verde da chapa não se lê como letra no fundo escuro).
+pub fn cor_de(tema: Tema, c: Color, letra: bool) -> Color {
     if tema == Tema::Tungsten {
         return c;
     }
@@ -70,19 +115,37 @@ pub fn cor(tema: Tema, c: Color) -> Color {
     let croma = alto - baixo;
     /* A BRASA, o morno e a tinta são o mesmo laranja em três forças: o foco vira a chapa
      * branca com a letra escura, e o aberto sem foco vira cinza. */
-    if r == alto && b == baixo && croma > 0.6 * alto {
-        let matiz = (g - b) / croma * 60.0;
-        if (10.0..42.0).contains(&matiz) {
-            const PASSOS: [(f32, f32); 4] = [(0.0, 0.10), (0.12, 0.157), (0.30, 0.26), (1.0, 0.949)];
-            let i = PASSOS.windows(2).position(|p| alto <= p[1].0).unwrap_or(2);
-            let (a, z) = (PASSOS[i], PASSOS[i + 1]);
-            let v = a.1 + (z.1 - a.1) * (alto - a.0) / (z.0 - a.0);
-            return [v, v, (v * 1.01).min(1.0), c[3]];
+    if da_brasa(c) {
+        if tema == Tema::Xbox {
+            // A letra escura de cima da brasa vira branca; a brasa, verde.
+            const CINZA: [f32; 3] = [0.24, 0.24, 0.24];
+            const VERDE: [f32; 3] = [0.063, 0.486, 0.063];
+            // A tinta em traço (a bolinha de escolha em cima do foco) também é branca.
+            let v = if !letra && (0.10..0.12).contains(&alto) {
+                [1.0; 3]
+            } else if letra {
+                if alto < 0.2 { [1.0; 3] } else { [0.46, 0.83, 0.40] }
+            } else {
+                let p = ((alto - 0.30) / 0.70).clamp(0.0, 1.0);
+                let escuro = (0.4 + alto * 2.0).min(1.0);
+                std::array::from_fn(|k| CINZA[k] * escuro + (VERDE[k] - CINZA[k] * escuro) * p)
+            };
+            return [v[0], v[1], v[2], c[3]];
         }
+        const PASSOS: [(f32, f32); 4] = [(0.0, 0.10), (0.12, 0.157), (0.30, 0.26), (1.0, 0.949)];
+        let i = PASSOS.windows(2).position(|p| alto <= p[1].0).unwrap_or(2);
+        let (a, z) = (PASSOS[i], PASSOS[i + 1]);
+        let v = a.1 + (z.1 - a.1) * (alto - a.0) / (z.0 - a.0);
+        return [v, v, (v * 1.01).min(1.0), c[3]];
     }
     /* O GRAFITE QUENTE vira o azul quase preto do tema. Quanto mais claro, mais neutro. */
     if croma <= 0.075 && r >= g && g >= b {
         let v = (r + g + b) / 3.0;
+        // No Xbox, cinza sem matiz, um degrau mais claro nas chapas escuras.
+        if tema == Tema::Xbox {
+            let v = (v + 0.06 * (1.0 - v) * (1.0 - v)).min(1.0);
+            return [v, v, v, c[3]];
+        }
         let frio = (1.0 - v) * (1.0 - v) * 0.16;
         return [v * (1.0 - frio), v, (v * (1.0 + frio * 2.4)).min(1.0), c[3]];
     }
@@ -93,6 +156,23 @@ pub fn cor(tema: Tema, c: Color) -> Color {
 mod tests {
     use super::*;
     use crate::glass;
+
+    #[test]
+    fn no_xbox_o_foco_e_verde_com_a_letra_branca_e_o_estado_nao_muda() {
+        let t = Tema::Xbox;
+        let chapa = cor(t, glass::BRASA);
+        assert!(chapa[1] > 0.4 && chapa[0] < 0.1 && chapa[2] < 0.1, "{chapa:?}");
+        assert_eq!(cor_de(t, glass::TINTA, true), [1.0; 4]);
+        let letra = cor_de(t, glass::BRASA, true);
+        assert!(letra[1] > 0.75 && letra[1] > letra[0] + 0.3, "{letra:?}");
+        let morno = cor(t, glass::MORNO);
+        assert!(morno[0] == morno[1] && morno[1] == morno[2] && morno[0] > 0.18, "{morno:?}");
+        for c in [0x6fca8a, 0xf2c84b, 0xff6f5c, 0x25d366, 0x5865f2] {
+            assert_eq!(cor(t, crate::theme::rgb(c)), crate::theme::rgb(c), "{c:06x}");
+        }
+        let fundo = cor(t, glass::INK);
+        assert!(fundo[0] == fundo[2] && fundo[0] < 0.13, "{fundo:?}");
+    }
 
     #[test]
     fn a_chave_volta_para_o_mesmo_tema() {

@@ -89,6 +89,22 @@ fn prender(child: &mut Child) -> Result<HANDLE, Error> {
     }
 }
 
+/// Roda um auxiliar nosso (as janelas de login) até o fim. Se a Tungsten cair antes, ele e o
+/// navegador que ele abriu caem junto: sozinho, ficava invisível e segurava o `vitrine.exe`,
+/// e a atualização não conseguia trocar o arquivo.
+pub fn esperar_preso(comando: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = comando.spawn()?;
+    let job = prender(&mut child).map_err(|_| std::io::Error::other("não consegui prender o auxiliar"))?;
+    let fim = child.wait();
+    unsafe {
+        // Terminou por bem: o navegador ainda pode estar gravando a sessão. Ele fecha sozinho.
+        let livre = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let _ = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &livre as *const _ as _, std::mem::size_of_val(&livre) as u32);
+        let _ = CloseHandle(job);
+    }
+    fim
+}
+
 pub struct Engine {
     child: Child,
     job: HANDLE,
@@ -610,5 +626,26 @@ mod tests {
         assert!(completed_files(&value, &root).is_err());
         let _ = std::fs::remove_file(outside);
         let _ = std::fs::remove_dir(root);
+    }
+}
+
+#[cfg(test)]
+mod preso {
+    use super::*;
+    /// O auxiliar devolve o código dele; e o que ele deixou rodando ao sair por bem continua.
+    #[test]
+    fn o_auxiliar_devolve_o_codigo_e_cai_se_a_dona_cair() {
+        let fim = esperar_preso(std::process::Command::new("cmd").args(["/c", "exit 3"])).unwrap();
+        assert_eq!(fim.code(), Some(3));
+        // A dona caiu: o Windows fecha o identificador do job, e o filho morre.
+        let mut filho = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let job = prender(&mut filho).unwrap();
+        assert!(filho.try_wait().unwrap().is_none());
+        unsafe { let _ = CloseHandle(job); }
+        let inicio = std::time::Instant::now();
+        while filho.try_wait().unwrap().is_none() {
+            assert!(inicio.elapsed().as_secs() < 5, "ficou órfão");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

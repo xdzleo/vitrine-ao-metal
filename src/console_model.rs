@@ -53,6 +53,11 @@ pub enum Action {
     Game(usize),
     /// Abrir o jogo sem passar pela ficha (o botão Jogar do tema PS5ish).
     Jogar(usize),
+    /// Idem, pelo índice na biblioteca: os grupos do tema Xbox não são a prateleira.
+    Abrir { jogo: u32, jogar: bool },
+    /// No PS5ish: tocar ou parar o trailer de fundo, e o som dele.
+    VideoTocar,
+    VideoSom,
     /// A Biblioteca, já com o teclado da busca.
     Buscar,
     /// Início: passar para a capa ao lado, com a arte na tela inteira (-1 ou 1).

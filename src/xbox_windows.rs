@@ -400,7 +400,7 @@ pub async fn entrar_pela_janela() -> Result<Option<String>> {
 /// mesma conta de novo.
 pub async fn entrar_pela_janela_com(nova: bool) -> Result<Option<String>> {
     let exe = std::env::current_exe()?;
-    let saida = tokio::task::spawn_blocking(move || std::process::Command::new(exe).arg("--login-xbox").args(nova.then_some("--nova-conta")).status())
+    let saida = tokio::task::spawn_blocking(move || crate::torrent::esperar_preso(std::process::Command::new(exe).arg("--login-xbox").args(nova.then_some("--nova-conta"))))
         .await
         .map_err(|e| Error::other(e.to_string()))??;
     if !saida.success() {

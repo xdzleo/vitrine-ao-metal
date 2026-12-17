@@ -199,8 +199,12 @@ unsafe fn laco() {
         // A permissão é conferida a cada 100 ms: ler a janela da frente a 250 Hz é desperdício.
         if agora - e.conferido >= Duration::from_millis(100) || (e.ativo && !e.assistente && !LIVRE.load(Ordering::Acquire)) {
             e.conferido = agora;
-            let modo = pode_agir();
+            let (modo, motivo) = pode_agir_porque();
             let pode = modo.is_some();
+            // Só o que interessa: no modo livre (ou acabando de sair dele).
+            if pode != e.ativo && (LIVRE.load(Ordering::Acquire) || e.ativo) {
+                anotar(pode, motivo);
+            }
             if pode != e.ativo || modo.is_some_and(|a| a != e.assistente) {
                 if !pode {
                     soltar_tudo(&mut e);
@@ -266,32 +270,77 @@ unsafe fn combo(e: &mut Estado, b: &Bruto, agora: Instant) {
 /// O mouse pode agir? `Some(true)`: na janela que o assistente apresenta em modo mouse;
 /// `Some(false)`: no modo livre, com a janela da frente que não é jogo nem a Tungsten.
 unsafe fn pode_agir() -> Option<bool> {
+    pode_agir_porque().0
+}
+
+/// `pode_agir` com o motivo, para o registro (`anotar`).
+unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     if DESLIGADO.load(Ordering::Acquire) {
-        return None;
+        return (None, "desligado pelo View+Menu");
+    }
+    // O aviso do Firewall é respondido com A e B (ver `aviso_firewall`): aqui eles seriam
+    // um clique onde o cursor estivesse, por baixo do aviso.
+    if crate::aviso_firewall::PENDENTE.load(Ordering::Acquire) {
+        return (None, "aviso do Firewall na tela");
     }
     let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
     let apresentada = ASSISTENTE_MOUSE.load(Ordering::Acquire);
     if apresentada != 0 && frente.0 as usize == apresentada {
-        return Some(true);
+        return (Some(true), "");
     }
-    if !LIVRE.load(Ordering::Acquire) || ASSISTENTE.load(Ordering::Acquire) {
-        return None;
+    if !LIVRE.load(Ordering::Acquire) {
+        return (None, "fora do modo livre");
+    }
+    if ASSISTENTE.load(Ordering::Acquire) {
+        return (None, "janela apresentada pelo assistente");
     }
     if frente.0.is_null() {
-        return Some(false);
+        return (Some(false), "");
+    }
+    // A barra do console na frente sem foco (um clique nela, ou o B sem para onde voltar):
+    // é a barra de tarefas, o mouse continua. Em foco, o controle é dela.
+    if crate::barra_console::e_barra(frente.0 as usize) {
+        return if crate::barra_console::EM_FOCO.load(Ordering::Acquire) { (None, "barra do console em foco") } else { (Some(false), "") };
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(frente, Some(&mut pid));
     if pid == std::process::id() || frente.0 as usize == TUNGSTEN.load(Ordering::Acquire) {
-        return None;
+        return (None, "janela do Tungsten na frente");
     }
     // O "jogo" aberto pela Tungsten às vezes é o launcher dele: uma interface de
     // aplicativo (web, WPF, Qt) é para mouse, mesmo sendo o processo do jogo.
     let jogo = JOGO_PID.load(Ordering::Acquire);
     if jogo != 0 && pid == jogo && !interface_de_app(frente) {
-        return None;
+        return (None, "jogo aberto pela Tungsten na frente");
     }
-    (!parece_jogo(frente)).then_some(false)
+    if parece_jogo(frente) { (None, "janela da frente parece jogo") } else { (Some(false), "") }
+}
+
+/// O REGISTRO DO MOUSE: no modo livre, cada vez que o mouse do controle se desliga ou volta,
+/// uma linha em `mouse.log` com o motivo e a janela da frente. "Às vezes para do nada" só
+/// se resolve com isso na mão. Pequeno: passou de 256 KB, recomeça.
+fn anotar(ligado: bool, motivo: &str) {
+    use std::io::Write;
+    let caminho = crate::emulators::directory().join("mouse.log");
+    let frente = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
+    let mut classe = [0u16; 128];
+    let n = unsafe { GetClassNameW(frente, &mut classe) }.max(0) as usize;
+    let exe = unsafe { crate::bridge_win::target(frente) }.map(|t| t.exe).unwrap_or_default();
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(frente, &mut r) };
+    let agora = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let linha = format!(
+        "{:02}:{:02}:{:02} {} {} | frente {} [{},{},{},{}] {}\n",
+        agora.wHour, agora.wMinute, agora.wSecond,
+        if ligado { "LIGOU" } else { "DESLIGOU" }, motivo,
+        String::from_utf16_lossy(&classe[..n]), r.left, r.top, r.right, r.bottom, exe
+    );
+    if caminho.metadata().is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&caminho);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&caminho) {
+        let _ = f.write_all(linha.as_bytes());
+    }
 }
 
 /// A classe da janela é de um kit de interface de aplicativo (launchers: Tauri, Electron
@@ -621,7 +670,19 @@ pub unsafe fn mover_para(x: i32, y: i32) {
     enviar(&[mouse(ax, ay, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0)]);
 }
 
+/// Quando o controle mexeu no PC pela última vez (cursor, clique, seta, barra do console).
+static ULTIMO_USO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn anotar_uso() {
+    ULTIMO_USO.store(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, Ordering::Relaxed);
+}
+/// Quem está usando o PC agora está com o controle na mão, e não no mouse e teclado?
+pub fn controle_em_uso() -> bool {
+    let u = ULTIMO_USO.load(Ordering::Relaxed);
+    u != 0 && unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }.saturating_sub(u) < 15_000
+}
+
 unsafe fn enviar(entradas: &[INPUT]) {
+    anotar_uso();
     SendInput(entradas, std::mem::size_of::<INPUT>() as i32);
 }
 

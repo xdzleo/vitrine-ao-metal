@@ -20,7 +20,11 @@ const CAPAS: usize = 8;
 
 /// Quantas a dash de agora mostra.
 fn vagas(ui: &UiState) -> usize {
-    if ui.tema == crate::temas::Tema::Ps5ish { PRATELEIRA } else { CAPAS }
+    match ui.tema {
+        crate::temas::Tema::Ps5ish => PRATELEIRA,
+        crate::temas::Tema::Xbox => crate::xboxish::VAGAS,
+        crate::temas::Tema::Tungsten => CAPAS,
+    }
 }
 
 pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
@@ -35,7 +39,9 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
         })
         .flatten();
     ui.home_running = active.map_or(u32::MAX, |i| i as u32);
-    let recentes = ui.prateleira == Prateleira::Recentes;
+    // No tema Xbox a fileira é sempre a dos recentes: as outras listas são os grupos embaixo.
+    let recentes = ui.prateleira == Prateleira::Recentes || ui.tema == crate::temas::Tema::Xbox;
+    ui.xbox_grupos = if ui.tema == crate::temas::Tema::Xbox { crate::xboxish::montar_grupos(ui, lib) } else { Vec::new() };
     if let Some(i) = active.filter(|_| recentes) {
         ui.home_games[0] = i as u32;
         ui.home_count = 1;
@@ -69,7 +75,7 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
 
 /// Os primeiros `cabem` jogos de uma lista, na ordem dela. O jogo que a pessoa tem
 /// vale mais que o mesmo jogo no catálogo; o que não está em nenhum dos dois não aparece.
-fn lista_da(ui: &UiState, lib: &Library, qual: Prateleira, cabem: usize) -> Vec<u32> {
+pub(crate) fn lista_da(ui: &UiState, lib: &Library, qual: Prateleira, cabem: usize) -> Vec<u32> {
     let listas = ui.listas.clone();
     let lugar: std::collections::HashMap<u32, usize> =
         listas.da_prateleira(qual).iter().enumerate().rev().map(|(n, a)| (*a, n)).collect();

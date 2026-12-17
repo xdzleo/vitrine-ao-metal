@@ -525,6 +525,10 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
         anda |= crate::ps5ish::animar(ui, dt.clamp(0.0, MAX_DT));
         ui.motion.active = anda;
     }
+    if ui.tema == crate::temas::Tema::Xbox {
+        anda |= crate::xboxish::animar(ui, dt.clamp(0.0, MAX_DT));
+        ui.motion.active = anda;
+    }
     anda
 }
 

@@ -76,6 +76,8 @@ def main():
     # Conquistas de Switch: o motor do TrophyNX (GPL) e as listas dele, num programa a parte.
     add(RELEASE/'media/trophynx/trophynx_host.exe', 'media/trophynx/trophynx_host.exe')
     add(RELEASE/'media/trophynx/listas.json', 'media/trophynx/listas.json')
+    # A guarda da barra de tarefas, carregada dentro do Explorer (ver `barra_tarefas`).
+    add(RELEASE/'media/tungsten_barra.dll', 'media/tungsten_barra.dll')
     for name in ['LICENSE', 'LEIAME.md']:
         add(ROOT/'native/trophynx'/name, 'licenses/trophynx/'+name)
     for name in ['LICENSE.txt', 'provenance.json']:

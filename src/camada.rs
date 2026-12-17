@@ -285,4 +285,14 @@ impl Camada {
             }
         }
     }
+
+    /// Na borda direita, na altura do meio, da mesma tela que `canto` escolhe: o lugar de
+    /// um aviso que pede resposta (o do Firewall), ao lado do diálogo do Windows, que fica
+    /// no centro.
+    pub fn meio_direita(&self, margem: i32) -> (i32, i32) {
+        let (direita, baixo) = self.canto(true, 0);
+        let (_, topo) = self.canto(false, 0);
+        let altura_tela = baixo + self.height as i32 - topo;
+        (direita - margem, topo + (altura_tela - self.height as i32) / 2)
+    }
 }

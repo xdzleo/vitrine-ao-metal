@@ -92,6 +92,7 @@ pub const CASCADE_MAX: f32 = 14.0;
 /// A geometria da grade. A entrada, a rolagem e o desenho leem daqui.
 pub fn grid(width: f32, height: f32, count: usize) -> Grid {
     if crate::temas::atual() == crate::temas::Tema::Ps5ish { return crate::ps5ish::grade(width, height, count); }
+    if crate::temas::atual() == crate::temas::Tema::Xbox { return crate::xboxish::grade(width, height, count); }
     grade_da_tungsten(width, height, count)
 }
 
@@ -1060,7 +1061,9 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
         }
         list.text(forte, ix, ny + 4.0 * s, em_frase(&mut [0; 64], &row.rotulo), cor);
         let gy = ny + forte.line_height + 14.0 * s;
-        if !row.percentual.is_empty() && (row.fracao > 0.0 || row.cor == 1) {
+        // Instalando, o número aparece desde o 0%: "esperando a vez" ali seria mentira.
+        let instalando = row.rotulo == "INSTALANDO";
+        if !row.percentual.is_empty() && (row.fracao > 0.0 || row.cor == 1 || instalando) {
             let (inteiro, resto) = row.percentual.split_at(row.percentual.find(',').unwrap_or(row.percentual.len().saturating_sub(1)));
             let w = list.text(grande, ix, gy, inteiro, glass::TEXT);
             // As casas depois da vírgula e o sinal, menores, na base do número.
@@ -1152,7 +1155,7 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
             let d = 28.0 * s;
             symbol(list, icons, icon::CHECK, direita - d, ty + (body.line_height - d) * 0.5, d, glass::letra(theme.green, e));
             d
-        } else if !row.percentual.is_empty() && row.fracao > 0.0 {
+        } else if !row.percentual.is_empty() && (row.fracao > 0.0 || row.rotulo == "INSTALANDO") {
             let w = body.measure(&row.percentual);
             list.text(body, direita - w, ty, &row.percentual, glass::letra(glass::TEXT, e));
             w

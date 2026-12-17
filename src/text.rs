@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Gdi::*;
 /// Largura do atlas. A altura é a menor de `ALTURAS` em que todas as variantes da tela
 /// cabem: em 1080p a primeira sobra, e em 4K (a letra é o dobro) ela já não bastava.
 const ATLAS_SIDE: u32 = 4096;
-const ALTURAS: [u32; 5] = [2048, 4096, 6144, 8192, 16384];
+const ALTURAS: [u32; 6] = [2048, 4096, 6144, 8192, 12288, 16384];
 /// Folga em volta de cada glifo. Evita que o filtro bilinear puxe o vizinho e
 /// dá espaço para o excesso de acentos e de itálico.
 const PAD: i32 = 2;

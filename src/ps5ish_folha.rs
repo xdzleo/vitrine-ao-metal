@@ -125,6 +125,8 @@ pub struct Lugar {
 pub struct Onde {
     /// A altura da janela para a qual a folha foi montada.
     pub altura: u32,
+    /// No tema Xbox a primeira foto são as ondas verdes (`xboxish::ondas`).
+    pub ondas: bool,
     pub img: [Lugar; N],
     /// A foto de fundo da grade.
     pub fundo: [f32; 4],
@@ -193,13 +195,13 @@ fn reduzir(bytes: &[u8], w: u32, h: u32) -> windows::core::Result<Vec<u8>> {
 }
 
 /// Monta a folha para uma janela de `altura` linhas. Roda uma vez por tamanho de janela.
-pub fn montar(altura: u32) -> Option<Folha> {
+pub fn montar(altura: u32, ondas: bool) -> Option<Folha> {
     crate::covers::init_com();
     let tam = tamanhos(altura);
     let pos = arrumar(&tam)?;
     let mut bgra = vec![0u8; (W * H * 4) as usize];
     for (n, foto) in [FUNDO, LOJA].into_iter().enumerate() {
-        let px = reduzir(foto, W, FOTO_H).ok()?;
+        let px = if ondas && n == 0 { crate::xboxish::ondas(W as usize, FOTO_H as usize) } else { reduzir(foto, W, FOTO_H).ok()? };
         let de = n * (W * FOTO_H * 4) as usize;
         bgra[de..de + px.len()].copy_from_slice(&px);
     }
@@ -218,7 +220,7 @@ pub fn montar(altura: u32) -> Option<Folha> {
         };
     }
     let foto = |n: u32| [0.0, (n * FOTO_H) as f32 / H as f32, 1.0, ((n + 1) * FOTO_H) as f32 / H as f32];
-    Some(Folha { bgra, onde: Onde { altura, img, fundo: foto(0), loja: foto(1) } })
+    Some(Folha { bgra, onde: Onde { altura, ondas, img, fundo: foto(0), loja: foto(1) } })
 }
 
 #[cfg(test)]
@@ -257,7 +259,7 @@ mod tests {
 
     #[test]
     fn a_folha_sai_dos_arquivos_originais() {
-        let f = montar(1080).expect("folha");
+        let f = montar(1080, false).expect("folha");
         assert_eq!(f.bgra.len(), (W * H * 4) as usize);
         // As fotos são opacas; o canto da folha, fora de tudo, é transparente.
         assert_eq!(f.bgra[3], 255);

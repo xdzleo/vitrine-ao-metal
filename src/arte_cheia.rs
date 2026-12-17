@@ -123,7 +123,7 @@ fn rodar(pedidos: mpsc::Receiver<Pedido>, manda: mpsc::Sender<(u32, Vec<u8>)>) {
 
 /// Os bytes da arte, do disco ou da rede. A que a loja não tem fica marcada com um arquivo
 /// vazio, para não ser pedida a cada passada.
-async fn arte(cliente: &reqwest::Client, pasta: &Path, appid: u32, captura: Option<&str>, playnite: bool) -> Option<Vec<u8>> {
+pub(crate) async fn arte(cliente: &reqwest::Client, pasta: &Path, appid: u32, captura: Option<&str>, playnite: bool) -> Option<Vec<u8>> {
     let arquivo = pasta.join(format!("{}-{appid}.jpg", if playnite { "fundo" } else { "arte" }));
     match std::fs::read(&arquivo) {
         Ok(b) if !b.is_empty() => return Some(b),

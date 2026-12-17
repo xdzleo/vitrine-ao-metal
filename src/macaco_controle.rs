@@ -60,11 +60,29 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
     }
     if ui.screen == layout::Screen::Console {
         use console_model::Action as A;
-        let acao = ui.console.step(console_model::Input {
+        let entrada = console_model::Input {
             up: p.up, down: p.down, left: p.left, right: p.right, accept: p.accept, back: p.back,
             tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, filter_prev: p.filter_prev, filter_next: p.filter_next, windows: ui.janelas.len(),
-        }, jogos, false);
+        };
+        // Os temas andam no Início (e no guia do Xbox) do jeito deles, como no laço principal.
+        let acao = match (ui.tema, ui.console.page) {
+            (temas::Tema::Ps5ish, console_model::Page::Home) => {
+                ps5ish::chegar(ui, true);
+                ps5ish::passo(&mut ui.console, entrada, jogos, false, ps5ish::botoes(ui.ps5_video))
+            }
+            (temas::Tema::Xbox, console_model::Page::Home) => {
+                xboxish::chegar(ui, true);
+                xboxish::passo(ui, entrada, false)
+            }
+            (temas::Tema::Xbox, console_model::Page::Quick) => xboxish::passo_do_guia(ui, entrada, false),
+            _ => ui.console.step(entrada, jogos, false),
+        };
         match acao {
+            A::Abrir { jogo, .. } => {
+                assert!(visible.contains(&jogo), "um grupo abriu o jogo {jogo} de {}", visible.len());
+                (ui.detail, ui.selected, ui.detail_action, ui.detail_tab) = (jogo as usize, jogo as usize, 0, 0);
+                ui.screen = layout::Screen::Detail;
+            }
             A::Library | A::Catalogue | A::Game(_) => { ui.screen = layout::Screen::Library; ui.focus = Focus::Grid; ui.selected = 0; }
             A::Downloads => { ui.voltar_console = Some((layout::Screen::Downloads, ui.console.page, ui.console.selected)); ui.screen = layout::Screen::Downloads; ui.focus = Focus::Grid; }
             A::Settings | A::Apps => {
@@ -147,7 +165,8 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
     let tamanhos = [0usize, 1, 2, 7, 50];
     let (mut lib, mut visible) = biblioteca(tamanhos[r.ate(5) as usize]);
     let grid = layout::Grid { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, columns: 6, cell_w: 200.0, cell_h: 300.0, rows: 3, ..unsafe { std::mem::zeroed() } };
-    let mut ui = UiState { screen: layout::Screen::Console, ..Default::default() };
+    let tema = temas::Tema::TODOS[semente as usize % temas::Tema::TODOS.len()];
+    let mut ui = UiState { screen: layout::Screen::Console, tema, ..Default::default() };
     let mut historico: Vec<String> = Vec::new();
     for passo in 0..passos {
         // De vez em quando a lista é refeita por baixo (a Steam chegou, um download terminou).
@@ -169,11 +188,18 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
         historico.push(format!("{:?} {:?} ← {}", ui.screen, ui.focus, descrever(&p)));
         if historico.len() > 25 { historico.remove(0); }
         let jogos = visible.len().min(6);
+        ui.home_count = jogos;
+        for k in 0..jogos { ui.home_games[k] = k as u32; }
+        ui.xbox_grupos = if tema == temas::Tema::Xbox && visible.len() > 6 { vec![(listas::Prateleira::Jogados, vec![3, 4, 5]), (listas::Prateleira::Melhores, vec![0, 1, 2, 6])] } else { Vec::new() };
+        ui.media_count = semente as usize % 4;
         quadro(&p, &mut ui, &mut lib, &visible, &grid, jogos);
         visto.insert(format!("{:?}", ui.screen));
+        visto.insert(format!("{tema:?} {:?}", ui.screen));
+        if xboxish::no_guia(&ui) && tema == temas::Tema::Xbox { visto.insert("o guia do Xbox".into()); }
         if ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Switcher { visto.insert("troca de aplicativo".into()); }
         if ui.keyboard.is_some() { visto.insert("teclado".into()); }
         if ui.screen == layout::Screen::Settings && ui.settings_focus == settings_screen::Focus::Actions { visto.insert("ações das configurações".into()); }
+        let _ = motion::step(&mut ui, 0.016);
         conferir(&ui, &visible, &format!("semente {semente} passo {passo}\n  {}", historico.join("\n  ")));
     }
     // A SAÍDA: de onde parou, B (e o teclado fechado) leva ao Início em poucos apertos.
@@ -202,7 +228,8 @@ fn macaco_do_controle() {
         partida(semente.wrapping_mul(0x9E37_79B9_7F4A_7C15), 200, &mut visto);
     }
     // O macaco tem de passar por todas as telas deste teste, senão ele não prova nada.
-    for tela in ["Console", "Library", "Detail", "Downloads", "Settings", "teclado", "ações das configurações", "troca de aplicativo"] {
+    for tela in ["Console", "Library", "Detail", "Downloads", "Settings", "teclado", "ações das configurações", "troca de aplicativo",
+        "Xbox Library", "Xbox Detail", "Ps5ish Library", "Ps5ish Detail"] {
         assert!(visto.contains(tela), "o macaco nunca chegou em {tela}: {visto:?}");
     }
 }

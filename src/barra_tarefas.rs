@@ -1,0 +1,288 @@
+//! A BARRA DE TAREFAS SOME DA TELA DO CONSOLE, E NÃO VOLTA SOZINHA.
+//!
+//! Esconder de fora não basta: o Explorer mostra a barra de novo quando o mouse encosta na
+//! borda, quando um programa pede atenção ou quando se aperta a tecla Windows, e ela pisca
+//! por cima da dashboard e do jogo. Por isso a guarda roda DENTRO do Explorer
+//! (`native/barra/barra.cpp`): um gancho de mensagens na thread da barra carrega a DLL lá,
+//! e ela tira o "mostrar" de toda mudança de posição antes de acontecer.
+//!
+//! QUANDO: só na tela do console, e só enquanto quem está na frente é o Tungsten ou o jogo
+//! aberto por ele. Na área de trabalho (Alt+Tab para outro programa, o modo livre) a barra
+//! volta. As das outras telas só são presas quando a barra do console aparece nelas também
+//! (o modo livre, ver `barra_console`).
+//!
+//! SEM O TUNGSTEN, A BARRA VOLTA: a DLL sabe o PID de quem a prendeu e se solta sozinha
+//! quando esse processo some; na abertura, `guarda_tv::restaurar_barras` mostra o que tiver
+//! ficado escondido.
+//!
+//! A CÓPIA: a DLL fica carregada no Explorer até ele reiniciar. Carregada de
+//! `media/`, ela travaria o arquivo e a próxima atualização do Tungsten falharia. O Explorer
+//! carrega uma cópia com o começo do SHA-256 no nome, e uma versão nova nunca briga com a velha.
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+struct Estado {
+    modulo: HMODULE,
+    gancho: HOOKPROC,
+    /// Um gancho por thread do Explorer (a barra principal e as secundárias podem dividir uma).
+    ganchos: HashMap<u32, HHOOK>,
+    /// As barras presas agora.
+    presas: Vec<isize>,
+    /// O Explorer não respondeu: só tenta prender de novo depois disto. Sem essa folga,
+    /// cada volta do laço esperaria meio segundo por ele, e a Tungsten travaria junto.
+    folga: Option<std::time::Instant>,
+}
+unsafe impl Send for Estado {}
+
+static ESTADO: Mutex<Option<Estado>> = Mutex::new(None);
+/// Falhou uma vez (sem a DLL, ou o Windows recusou): não tenta a cada volta do laço.
+static DESISTIU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn msg(nome: PCWSTR) -> u32 {
+    unsafe { RegisterWindowMessageW(nome) }
+}
+
+/// A DLL que veio com o Tungsten, ao lado do executável.
+fn dll_de_fabrica() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // Nos testes o executável fica em `deps/`, um nível abaixo de `media/`.
+    exe.ancestors().skip(1).take(2).map(|d| d.join("media").join("tungsten_barra.dll")).find(|p| p.is_file())
+}
+
+/// A cópia que o Explorer carrega, com o conteúdo no nome.
+fn copia() -> Option<PathBuf> {
+    use sha2::Digest;
+    let dados = std::fs::read(dll_de_fabrica()?).ok()?;
+    let hash = sha2::Sha256::digest(&dados);
+    let nome: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let dir = crate::emulators::directory().join("barra");
+    let alvo = dir.join(format!("tungsten_barra-{nome}.dll"));
+    if alvo.metadata().map(|m| m.len()).ok() != Some(dados.len() as u64) {
+        std::fs::create_dir_all(&dir).ok()?;
+        let parcial = alvo.with_extension("parcial");
+        std::fs::write(&parcial, &dados).ok()?;
+        std::fs::rename(&parcial, &alvo).ok()?;
+    }
+    Some(alvo)
+}
+
+fn carregar() -> Option<Estado> {
+    let caminho = copia()?;
+    let largo: Vec<u16> = caminho.as_os_str().encode_wide_z();
+    unsafe {
+        let modulo = LoadLibraryW(PCWSTR(largo.as_ptr())).ok()?;
+        let proc = GetProcAddress(modulo, s!("TungstenBarraGancho"))?;
+        Some(Estado { modulo, gancho: Some(std::mem::transmute(proc)), ganchos: HashMap::new(), presas: Vec::new(), folga: None })
+    }
+}
+
+trait Largo {
+    fn encode_wide_z(&self) -> Vec<u16>;
+}
+impl Largo for std::ffi::OsStr {
+    fn encode_wide_z(&self) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        self.encode_wide().chain(Some(0)).collect()
+    }
+}
+
+/// As barras de tarefas que existem agora, com a tela de cada uma.
+fn barras() -> Vec<(HWND, windows::Win32::Graphics::Gdi::HMONITOR)> {
+    unsafe extern "system" fn visita(hwnd: HWND, data: LPARAM) -> BOOL {
+        let lista = &mut *(data.0 as *mut Vec<HWND>);
+        let mut classe = [0u16; 32];
+        let n = GetClassNameW(hwnd, &mut classe).max(0) as usize;
+        let c = String::from_utf16_lossy(&classe[..n]);
+        if c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" {
+            lista.push(hwnd);
+        }
+        BOOL(1)
+    }
+    let mut lista: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(visita), LPARAM(&mut lista as *mut _ as isize));
+        lista.into_iter().map(|h| (h, crate::monitors::of_window(h))).collect()
+    }
+}
+
+/// Manda uma das duas mensagens da guarda, sem nunca esperar por um Explorer travado.
+unsafe fn mandar(barra: HWND, nome: PCWSTR, w: usize) -> bool {
+    let mut r = 0usize;
+    0 != SendMessageTimeoutW(barra, msg(nome), WPARAM(w), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut r)).0
+}
+
+/// O Windows tem uma barra dele nesta tela (à vista ou presa)?
+pub fn tem_barra(tela: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
+    barras().iter().any(|(_, m)| *m == tela)
+}
+
+/// Chamada a cada volta do laço, barata: `telas` são as que devem ficar sem a barra do
+/// Windows agora; vazia, todas voltam.
+pub fn manter(telas: &[windows::Win32::Graphics::Gdi::HMONITOR]) {
+    let mut guarda = ESTADO.lock().unwrap_or_else(|e| e.into_inner());
+    if telas.is_empty() {
+        if let Some(e) = guarda.as_mut() {
+            for b in std::mem::take(&mut e.presas) {
+                unsafe { mandar(HWND(b as *mut _), w!("Tungsten.Barra.Soltar"), 0); }
+            }
+        }
+        return;
+    }
+    if guarda.is_none() {
+        if DESISTIU.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        match carregar() {
+            Some(e) => *guarda = Some(e),
+            None => {
+                DESISTIU.store(true, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("barra: a guarda não carregou");
+                return;
+            }
+        }
+    }
+    let e = guarda.as_mut().unwrap();
+    let todas = barras();
+    let pid = std::process::id() as usize;
+    // A que mudou de tela (ou sumiu, com o Explorer reiniciado) é solta.
+    let mut ficam = Vec::new();
+    for b in std::mem::take(&mut e.presas) {
+        match todas.iter().find(|(h, _)| h.0 as isize == b) {
+            Some((h, m)) if telas.contains(m) => ficam.push(h.0 as isize),
+            Some((h, _)) => unsafe { mandar(*h, w!("Tungsten.Barra.Soltar"), 0); },
+            None => {}
+        }
+    }
+    e.presas = ficam;
+    if e.folga.is_some_and(|t| std::time::Instant::now() < t) {
+        return;
+    }
+    e.folga = None;
+    for (h, m) in todas {
+        if !telas.contains(&m) || e.presas.contains(&(h.0 as isize)) {
+            continue;
+        }
+        unsafe {
+            let tid = GetWindowThreadProcessId(h, None);
+            if tid == 0 {
+                continue;
+            }
+            if !e.ganchos.contains_key(&tid) {
+                match SetWindowsHookExW(WH_CALLWNDPROC, e.gancho, e.modulo, tid) {
+                    Ok(g) => {
+                        e.ganchos.insert(tid, g);
+                    }
+                    Err(err) => {
+                        eprintln!("barra: gancho recusado ({err})");
+                        continue;
+                    }
+                }
+            }
+            if !mandar(h, w!("Tungsten.Barra.Prender"), pid) {
+                e.folga = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                return;
+            }
+            // Presa só se ficou escondida: senão a próxima volta tenta de novo.
+            if !IsWindowVisible(h).as_bool() {
+                e.presas.push(h.0 as isize);
+            }
+        }
+    }
+}
+
+/// Solta todas e tira os ganchos: o Tungsten está fechando.
+pub fn soltar_tudo() {
+    manter(&[]);
+    if let Some(e) = ESTADO.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        for (_, g) in e.ganchos {
+            unsafe {
+                let _ = UnhookWindowsHookEx(g);
+            }
+        }
+        // A DLL do nosso processo fica: o Explorer usa a cópia dele.
+        let _ = e.modulo;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A guarda de verdade, no Explorer desta máquina: prende, confere que a barra não
+    /// volta nem com `ShowWindow`, e solta. `-- --ignored barra_de_verdade --nocapture`.
+    #[test]
+    #[ignore = "mexe na barra de tarefas da máquina"]
+    fn barra_de_verdade() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (barra, tela) = super::barras().into_iter().find(|(h, _)| unsafe {
+            let mut c = [0u16; 32];
+            let n = GetClassNameW(*h, &mut c) as usize;
+            String::from_utf16_lossy(&c[..n]) == "Shell_TrayWnd"
+        }).expect("barra principal");
+        super::manter(&[tela]);
+        unsafe {
+            assert!(!IsWindowVisible(barra).as_bool(), "presa e escondida");
+            let _ = ShowWindow(barra, SW_SHOWNA);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!IsWindowVisible(barra).as_bool(), "o ShowWindow não a traz de volta");
+        }
+        super::soltar_tudo();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(unsafe { IsWindowVisible(barra).as_bool() }, "solta, volta");
+    }
+
+    /// O dono cai com a barra presa: ela volta sozinha em até um segundo, sem ninguém
+    /// mexer nela. `-- --ignored dono_que_cai --nocapture`.
+    #[test]
+    #[ignore]
+    fn dono_que_cai() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (barra, tela) = super::barras().into_iter().find(|(h, _)| unsafe {
+            let mut c = [0u16; 32];
+            let n = GetClassNameW(*h, &mut c) as usize;
+            String::from_utf16_lossy(&c[..n]) == "Shell_TrayWnd"
+        }).expect("barra principal");
+        // O gancho entra pelo caminho normal; a barra passa a ser de outro processo.
+        super::manter(&[tela]);
+        super::manter(&[]);
+        let mut filho = std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null()).spawn().expect("processo dono");
+        unsafe { super::mandar(barra, w!("Tungsten.Barra.Prender"), filho.id() as usize) };
+        assert!(!unsafe { IsWindowVisible(barra).as_bool() }, "presa pelo outro");
+        let _ = filho.kill();
+        let _ = filho.wait();
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        let voltou = unsafe { IsWindowVisible(barra).as_bool() };
+        super::soltar_tudo();
+        assert!(voltou, "o dono caiu, a barra volta sozinha");
+    }
+
+    /// A faixa da barra do Windows continua reservada com ela presa? `-- --ignored faixa_reservada --nocapture`.
+    #[test]
+    #[ignore]
+    fn faixa_reservada() {
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (barra, tela) = super::barras().into_iter().find(|(h, _)| unsafe {
+            let mut c = [0u16; 32];
+            let n = GetClassNameW(*h, &mut c) as usize;
+            String::from_utf16_lossy(&c[..n]) == "Shell_TrayWnd"
+        }).expect("barra principal");
+        let area = || unsafe {
+            let mut i = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(tela, &mut i);
+            (i.rcMonitor, i.rcWork)
+        };
+        let antes = area();
+        super::manter(&[tela]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let presa = area();
+        let visivel = unsafe { IsWindowVisible(barra).as_bool() };
+        super::soltar_tudo();
+        eprintln!("antes {:?}\npresa {:?} visivel={visivel}", antes, presa);
+    }
+}

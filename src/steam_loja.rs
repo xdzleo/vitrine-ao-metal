@@ -208,7 +208,7 @@ fn login(silencioso: bool) -> bool {
         c.arg("--silencioso").creation_flags(CREATE_NO_WINDOW);
     }
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    c.status().is_ok_and(|s| s.success())
+    crate::torrent::esperar_preso(&mut c).is_ok_and(|s| s.success())
 }
 
 #[derive(Debug)]

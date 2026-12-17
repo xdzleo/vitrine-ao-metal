@@ -172,6 +172,7 @@ pub fn rodar(script: &Path, desfazer: bool) -> Result<(), String> {
         ..Default::default()
     };
     let resultado = unsafe {
+        crate::foco_trava::liberar();
         if ShellExecuteExW(&mut info).is_err() {
             Err("o aviso do Windows foi recusado".to_string())
         } else if info.hProcess.is_invalid() {

@@ -203,6 +203,68 @@ pub fn render_abertura() -> Vec<i16> {
     out
 }
 
+/// O som da abertura do tema Xbox, no relógio de `abertura::desenhar_esfera`: um sopro que se
+/// aproxima e sobe com a esfera; aos 2 s ela acende, com um grave fundo e um acorde macio que
+/// abre e se desfaz; e o ar da passagem para o Início. Tudo síntese, nada gravado do console.
+pub fn render_abertura_xbox() -> Vec<i16> {
+    use std::f32::consts::{PI, TAU};
+    use crate::abertura::{X_ACENDE, X_DURACAO, X_SAIDA};
+    let rate = RATE as f32;
+    let total = (rate * X_DURACAO) as usize;
+    let mut semente = 0x1b07_c107u32;
+    let mut ruido = move || {
+        semente ^= semente << 13;
+        semente ^= semente >> 17;
+        semente ^= semente << 5;
+        semente as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    // Ré aberto: a quinta e a nona, sem terça. Cada voz são dois senos um nada desafinados.
+    const VOZES: [(f32, f32); 6] = [(73.42, 0.34), (110.0, 0.24), (146.83, 0.22), (220.0, 0.15), (329.63, 0.09), (440.0, 0.05)];
+    let mut fases = [[0.0f32; 2]; VOZES.len()];
+    let (mut sub, mut baixo, mut banda) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut ar1, mut ar2) = (0.0f32, 0.0f32);
+    let mut out = Vec::with_capacity(total);
+    for n in 0..total {
+        let t = n as f32 / rate;
+        let mut v = 0.0f32;
+        // O sopro: ruído numa banda que sobe de 180 a 1500 Hz, cada vez mais perto.
+        let perto = ((t - 0.25) / (X_ACENDE - 0.25)).clamp(0.0, 1.0);
+        let corta = 1.0 - ((t - X_ACENDE) / 0.35).clamp(0.0, 1.0);
+        let f = 2.0 * (PI * (180.0 + 1320.0 * perto * perto) / rate).sin();
+        baixo += f * banda;
+        let alto = ruido() - baixo - 0.55 * banda;
+        banda += f * alto;
+        v += banda * perto.powf(2.2) * corta * 0.20;
+        // O grave que cresce por baixo, e cai de tom quando ela acende.
+        let hz = if t < X_ACENDE { 41.0 + 14.0 * perto } else { 36.0 + 30.0 * (-(t - X_ACENDE) * 9.0).exp() };
+        sub = (sub + hz / rate).fract();
+        let env = if t < X_ACENDE { perto.powf(1.5) * 0.22 } else { 0.22 + 0.40 * ((t - X_ACENDE) / 0.02).min(1.0) * (-(t - X_ACENDE) * 2.4).exp() };
+        let some = 1.0 - ((t - 3.0) / 1.4).clamp(0.0, 1.0);
+        v += (TAU * sub).sin() * env * some;
+        // O acorde.
+        if t >= X_ACENDE {
+            let ta = t - X_ACENDE;
+            for (k, (hz, forca)) in VOZES.into_iter().enumerate() {
+                let entra = (ta / (0.05 + 0.10 * k as f32)).min(1.0);
+                let cai = (-ta * (0.75 + 0.22 * k as f32)).exp();
+                for (d, fase) in [0.9985f32, 1.0015].into_iter().zip(&mut fases[k]) {
+                    *fase = (*fase + hz * d / rate).fract();
+                    v += (TAU * *fase).sin() * forca * 0.5 * entra * entra * cai * 0.62;
+                }
+            }
+        }
+        if t >= X_SAIDA {
+            let ts = (t - X_SAIDA) / (X_DURACAO - X_SAIDA);
+            ar1 += (ruido() - ar1) * 0.10;
+            ar2 += (ar1 - ar2) * 0.10;
+            v += ar2 * (ts * PI).sin().max(0.0) * 0.45;
+        }
+        let borda = (t / 0.01).min(1.0) * ((X_DURACAO - t) / 0.25).clamp(0.0, 1.0);
+        out.push(((v * borda * 0.85).tanh() * i16::MAX as f32) as i16);
+    }
+    out
+}
+
 /* ------------------------------------------------------------------------ */
 /* Os sons do PS5ish                                                         */
 /* ------------------------------------------------------------------------ */
@@ -290,6 +352,8 @@ pub struct Sound {
     /// Os canais dos sons do PS5ish (ver `DoTema`).
     tema: Vec<IXAudio2SourceVoice>,
     enabled: bool,
+    /// Os sons do pacote do tema (ver `pacote_tema.rs`), no lugar dos da casa.
+    proprios: [Option<&'static [i16]>; 4],
 }
 
 impl Sound {
@@ -375,8 +439,19 @@ impl Sound {
                 livre,
                 tema,
                 enabled: true,
+                proprios: [None; 4],
             })
         }
+    }
+
+    /// Troca os sons da interface pelos do pacote do tema (`None` volta aos da casa). Ficam na
+    /// memória até o fim: o XAudio2 guarda o ponteiro, e a troca só acontece à mão.
+    pub fn usar_proprios(&mut self, sons: [Option<Vec<i16>>; 4]) {
+        self.proprios = sons.map(|s| s.map(|s| &*Box::leak(s.into_boxed_slice())));
+    }
+
+    pub fn tem_proprios(&self) -> bool {
+        self.proprios.iter().any(Option::is_some)
     }
 
     pub fn enabled(&self) -> bool {
@@ -416,7 +491,7 @@ impl Sound {
         let Some(voice) = self.voices.get(index) else {
             return;
         };
-        let Some(samples) = self.samples.get(index) else {
+        let Some(samples) = self.proprios[index].or(self.samples.get(index).map(Vec::as_slice)) else {
             return;
         };
 
@@ -589,13 +664,26 @@ mod tests {
         assert!(fim * 3 < depois, "o fim é só o sopro ({fim} contra {depois})");
     }
 
+    #[test]
+    fn o_som_da_abertura_do_xbox_cresce_acende_e_some() {
+        let s = render_abertura_xbox();
+        let em = |t: f32| (RATE as f32 * t) as usize;
+        let forca = |a: f32, b: f32| { let v = &s[em(a)..em(b)]; (v.iter().map(|x| (*x as f32).powi(2)).sum::<f32>() / v.len() as f32).sqrt() };
+        assert!(forca(0.3, 0.8) < forca(1.4, 1.9) && forca(1.4, 1.9) < forca(2.05, 2.5), "{} {} {}", forca(0.3, 0.8), forca(1.4, 1.9), forca(2.05, 2.5));
+        assert!(forca(4.4, 4.69) * 5.0 < forca(2.05, 2.5));
+        let pico = s.iter().map(|v| v.unsigned_abs()).max().unwrap();
+        assert!((9000..31_500).contains(&pico), "audível e sem estourar: {pico}");
+        // Degrau é estalo: nenhuma amostra pula longe da vizinha.
+        assert!(s.windows(2).all(|p| (p[1] as i32 - p[0] as i32).abs() < 9000) && s[0] == 0);
+    }
+
     /// Grava o som da abertura num WAV, para ouvir fora do app.
     /// `VITRINE_WAV=caminho.wav cargo test -- --ignored grava_o_som_da_abertura`.
     #[test]
     #[ignore]
     fn grava_o_som_da_abertura() {
         let caminho = std::env::var_os("VITRINE_WAV").expect("VITRINE_WAV");
-        let s = render_abertura();
+        let s = if std::env::var_os("VITRINE_WAV_XBOX").is_some() { render_abertura_xbox() } else { render_abertura() };
         let dados = (s.len() * 2) as u32;
         let mut w = Vec::with_capacity(44 + dados as usize);
         w.extend_from_slice(b"RIFF");

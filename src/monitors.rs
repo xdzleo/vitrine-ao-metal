@@ -399,6 +399,15 @@ pub unsafe fn levar_jogo(hwnd: HWND, to: HMONITOR) -> Levar {
     if move_into(hwnd, to) { Levar::Levada } else { Levar::Falhou }
 }
 
+/// A janela está encoberta pelo Windows (DWM "cloaked"): existe, tem o foco às vezes, mas
+/// ninguém a vê. A Pesquisa e o Iniciar fechados ficam assim, e a Pesquisa chega a ficar com
+/// a frente depois de fechar: tratada como janela por cima, ela deixava o controle mudo.
+pub unsafe fn encoberta(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut valor = 0u32;
+    !hwnd.0.is_null() && DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut valor as *mut _ as *mut _, 4).is_ok() && valor != 0
+}
+
 /// A janela é da área de trabalho ou da barra de tarefas (de qualquer tela)?
 pub unsafe fn is_shell(hwnd: HWND) -> bool {
     let mut class = [0u16; 32];

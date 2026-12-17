@@ -367,6 +367,7 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
         let mut nome = String::new();
         let mut alvo = String::new();
         let mut capa = String::new();
+        let mut estado = String::new();
         for linha in texto.lines() {
             let linha = linha.trim();
             if linha.is_empty() || linha.starts_with('#') {
@@ -379,6 +380,7 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
                 "titulo" => nome = valor.trim().to_string(),
                 "alvo" => alvo = valor.trim().to_string(),
                 "capa" => capa = valor.trim().to_string(),
+                "estado" => estado = valor.trim().to_string(),
                 _ => {}
             }
         }
@@ -406,6 +408,10 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
                 let _ = std::fs::write(dir.join("vitrine.jogo"), &texto);
                 alvo = certo;
             }
+        }
+        // Instalador de nome qualquer ("Jogo-v1.2.exe"): o cartão diz "Instalar".
+        if estado == "instalar" {
+            crate::instalador::lembrar_instalador(&alvo);
         }
         /* Marcador sem nome ou sem alvo é marcador estragado, e ele descarta
          * SÓ ESTA pasta. Erro nunca derruba a abertura. */
@@ -451,6 +457,7 @@ pub fn is_playable_local_target(target: &str) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     path.is_file() && name.ends_with(".exe")
         && !name.starts_with("setup") && !name.starts_with("install") && !name.starts_with("unins")
+        && !crate::instalador::instalador_lembrado(target)
 }
 
 /// A varredura, com a pasta de downloads da Vitrine quando ela é conhecida.
@@ -531,9 +538,29 @@ fn registry_string(subkey: &str, value: &str) -> Option<String> {
     }
 }
 
+/// Anota a capa no marcador do jogo, para ela já estar na tela na próxima abertura. O
+/// marcador fica na pasta do jogo, acima do executável.
+pub fn guardar_capa(alvo: &std::path::Path, capa: &str) {
+    let Some(marcador) = alvo.ancestors().skip(1).take(8).map(|p| p.join("vitrine.jogo")).find(|p| p.is_file()) else { return };
+    let Ok(texto) = std::fs::read_to_string(&marcador) else { return };
+    if texto.lines().any(|l| l.trim_start().starts_with("capa=")) { return; }
+    let fim = if texto.is_empty() || texto.ends_with('\n') { "" } else { "\n" };
+    let _ = std::fs::write(&marcador, format!("{texto}{fim}capa={capa}\n"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capa_fica_no_marcador_uma_vez_so() {
+        let dir = std::env::temp_dir().join(format!("tungsten-capa-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("vitrine.jogo"), "titulo=Jogo\nestado=jogavel").unwrap();
+        for capa in ["https://a/1.jpg", "https://a/2.jpg"] { guardar_capa(&dir.join("sub").join("jogo.exe"), capa); }
+        assert_eq!(std::fs::read_to_string(dir.join("vitrine.jogo")).unwrap(), "titulo=Jogo\nestado=jogavel\ncapa=https://a/1.jpg\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn le_pares_e_profundidade() {

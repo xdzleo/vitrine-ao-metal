@@ -55,6 +55,16 @@ impl Fim {
     }
 }
 
+/// O extrator às vezes diz "danificado" só no texto, com outro código: o zip cortado
+/// no meio (medido: "invalid Zip archive: Could not find EOCD"). Mostrar isso em
+/// inglês, com "A tenta de novo", prometia um conserto que nunca vem.
+pub fn danificado_pelo_texto(linha: &str) -> bool {
+    let l = linha.to_ascii_lowercase();
+    ["invalid zip", "eocd", "not a zip", "unexpected end", "corrupt", "truncated", "crc", "checksum", "bad archive", "data error"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
 /// O progresso que a tela lê: milésimos do arquivo já consumidos.
 #[derive(Default)]
 pub struct Progresso {
@@ -323,9 +333,22 @@ fn rodar(
         Some(130) => Fim::Interrompida,
         Some(codigo) => {
             let linha = erro.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            if danificado_pelo_texto(linha) {
+                return Fim::Danificado;
+            }
             Fim::Falhou(if linha.is_empty() { format!("código {codigo}") } else { linha.to_string() })
         }
         None => Fim::Falhou("o extrator parou sem código".into()),
+    }
+}
+
+#[cfg(test)]
+mod testes_danificado {
+    #[test]
+    fn zip_cortado_e_danificado() {
+        assert!(super::danificado_pelo_texto("error: this is not a ZIP archive HatchZip can read: invalid Zip archive: Could not find EOCD"));
+        assert!(!super::danificado_pelo_texto("access denied"));
+        assert!(!super::danificado_pelo_texto(""));
     }
 }
 

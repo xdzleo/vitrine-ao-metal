@@ -86,8 +86,15 @@ pub fn orb(list: &mut QuadList, x: f32, y: f32, d: f32) {
     list.rect(x, y, d, d, CHAPA_ALTA, d * 0.2);
 }
 
+/// O calor da linha por baixo, para quem escurece em cima dela. No Xbox o foco é uma chapa
+/// cinza, e não a brasa: ali nada precisa escurecer.
+fn sobre_a_brasa(focado: f32) -> f32 {
+    if crate::temas::atual() == crate::temas::Tema::Xbox { 0.0 } else { focado }
+}
+
 /// O alternador. `v` 0..1 desliza; ligado, o trilho acende.
 pub fn switch(list: &mut QuadList, x: f32, y: f32, v: f32, focado: f32, s: f32) {
+    let focado = sobre_a_brasa(focado);
     let (w, h) = (60.0 * s, 32.0 * s);
     // Por cima da brasa do foco, o trilho é escuro: aceso em cima de aceso sumiria.
     let desligado = mix_color(alpha(WHITE, 0.16), alpha(TINTA, 0.35), focado);
@@ -103,6 +110,7 @@ pub fn switch(list: &mut QuadList, x: f32, y: f32, v: f32, focado: f32, s: f32) 
 /// por baixo: em cima da brasa ele escurece.
 #[allow(clippy::too_many_arguments)]
 pub fn trilho(list: &mut QuadList, x: f32, y: f32, w: f32, h: f32, v: f32, cor: Color, focado: f32) {
+    let focado = sobre_a_brasa(focado);
     list.rect(x, y, w, h, mix_color(alpha(WHITE, 0.16), alpha(TINTA, 0.28), focado), h * 0.5);
     if v > 0.0 {
         list.rect(x, y, (w * v.min(1.0)).max(h), h, mix_color(cor, TINTA, focado), h * 0.5);

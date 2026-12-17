@@ -86,7 +86,7 @@ unsafe fn titulo_de(hwnd: HWND) -> String {
     String::from_utf16_lossy(&texto[..n]).trim().to_string()
 }
 
-unsafe fn exe_de(pid: u32) -> String {
+pub(crate) unsafe fn exe_de(pid: u32) -> String {
     use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     let Ok(processo) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
     let mut caminho = [0u16; 520];

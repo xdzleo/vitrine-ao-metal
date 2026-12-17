@@ -97,3 +97,34 @@ controle físico, desempenho gráfico nem compatibilidade de um jogo comercial.
 
 O motor de hooks é MinHook 1.3.4, revisão fixada em
 `vendor/minhook/provenance.json`; a licença segue no instalador em `licenses/minhook`.
+
+## A barra e as janelas em várias telas
+
+`src/barra_console.rs` põe uma barra em cada monitor no modo livre (Configurações › Tela ›
+**Barra do console em todas as telas**, ligada de fábrica). Com **Jogo da TV sem foco**
+ligado e um jogo aberto, só a tela do console tem a barra: no outro monitor há outra pessoa,
+e a barra do Windows dela fica. Sem jogo aberto, vale em todas.
+
+- A barra do console lista as janelas de todas as telas; o número no canto do ícone é a tela
+  (da esquerda para a direita) de quem não está ali. As outras listam só as janelas delas.
+- LB/RB passam o foco de uma barra para a outra.
+- Y arruma a janela: o direcional encaixa em metades e quartos, maximiza, solta e atravessa
+  para o monitor vizinho; LB/RB a levam de tela em tela; A confirma; B desfaz. X divide a tela com outra janela; de novo, com a seguinte.
+- Menu junta as janelas de todas as telas na desta barra; de novo, devolve cada uma.
+- App aberto pela barra vem para a tela dela, e pelo controle o cursor vai junto.
+- Mouse: clique traz ou minimiza, o direito manda para a próxima tela, o do meio fecha.
+
+`src/encaixe.rs` faz os movimentos numa thread própria. Não há vigia de posição: cada gesto
+é um pedido, e depois a janela é da pessoa. A barra do Windows é presa pela DLL em
+`native/barra`; onde o Windows não tem barra, a faixa é reservada como appbar e devolvida ao
+sair do modo livre ou fechar.
+
+`src/memoria_telas.rs`: a tela que some (TV desligada, cabo, troca de resolução) e volta
+recebe de novo as janelas que eram dela. O Windows tem três segundos para fazer isso antes;
+janela que a pessoa moveu nesse meio tempo não é tocada. Não age com um jogo aberto
+no Jogo da TV sem foco.
+
+**Controle total das janelas** (Configurações › Tela, ligado de fábrica) só age com o controle
+em uso nos últimos 15 segundos: a janela que nasce vai maximizada para a tela em que se está,
+a frente é tomada mesmo quando o Windows recusa, e na barra o segundo X na mesma janela
+encerra o programa sem perguntar. O Explorer e os processos do sistema nunca são encerrados.

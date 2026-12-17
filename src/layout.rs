@@ -163,6 +163,8 @@ pub struct QuadList<'a> {
     /// Em que tema a tela está: as cores da casa são traduzidas quando o retângulo entra.
     /// Quem já desenha com as cores do tema desliga (`cores_exatas`).
     tema: crate::temas::Tema,
+    /// A escala da tela no tema Xbox, para os cantos e o foco dele; 0 fora dele.
+    xbox: f32,
 }
 
 impl<'a> QuadList<'a> {
@@ -171,6 +173,9 @@ impl<'a> QuadList<'a> {
     /// resto tem o mesmo canto curto: botão, linha, cartão e capa saem da mesma chapa.
     fn canto(&self, w: f32, h: f32, r: f32) -> f32 {
         let s = self.forma;
+        if self.tema == crate::temas::Tema::Xbox && self.xbox > 0.0 && (w - h).abs() > 1.0 {
+            return r.min(4.0 * self.xbox);
+        }
         if s <= 0.0 || ((w - h).abs() <= 1.0 && r >= w * 0.45) {
             return r;
         }
@@ -286,6 +291,7 @@ impl<'a> QuadList<'a> {
             clip_feather: [0.0; 2],
             forma: 0.0,
             tema: Default::default(),
+            xbox: 0.0,
         }
     }
 
@@ -369,8 +375,20 @@ impl<'a> QuadList<'a> {
             return;
         }
         if self.tema != crate::temas::Tema::Tungsten && matches!(quad.params[2], mode::SOLID | mode::GLYPH | mode::SHADE | mode::RAMP | mode::GLASS | mode::GLOW | mode::BACKDROP) {
-            quad.fill = crate::temas::cor(self.tema, quad.fill);
-            quad.border = crate::temas::cor(self.tema, quad.border);
+            let letra = quad.params[2] == mode::GLYPH;
+            /* O FOCO DO XBOX é a chapa cinza com a borda verde, e não a chapa verde: a brasa
+             * cheia do tamanho de um botão é sempre um foco. */
+            let minimo = 40.0 * self.xbox;
+            if self.xbox > 0.0 && quad.params[2] == mode::SOLID && quad.rect[2] > minimo && quad.rect[3] > minimo
+                && quad.fill[3] > 0.6 && quad.fill[0] > 0.34 && crate::temas::da_brasa(quad.fill) {
+                // O foco acende aos poucos: a borda vem com o calor da chapa.
+                let calor = ((quad.fill[0] - 0.30) / 0.70).clamp(0.0, 1.0);
+                quad.border = [0.16, 0.66, 0.24, quad.fill[3] * calor];
+                quad.fill = [0.23, 0.23, 0.23, quad.fill[3]];
+                quad.params[1] = (3.0 * self.xbox).max(1.5);
+            }
+            quad.fill = crate::temas::cor_de(self.tema, quad.fill, letra);
+            quad.border = crate::temas::cor_de(self.tema, quad.border, letra);
         }
         if self.clip_grid { quad.params[2] += mode::CLIP_GRID; }
         self.slots[self.len] = quad;
@@ -387,6 +405,7 @@ impl<'a> QuadList<'a> {
     /// Liga o tema: a tradução das cores e os cantos como cada tela os pede.
     pub fn com_tema(&mut self, tema: crate::temas::Tema) {
         self.tema = tema;
+        self.xbox = if tema == crate::temas::Tema::Xbox { self.forma } else { 0.0 };
         if tema != crate::temas::Tema::Tungsten { self.forma = 0.0; }
     }
 
@@ -814,6 +833,26 @@ pub struct Fonts {
     pub ps5: usize,
     /// A escala em que as letras do tema foram rasterizadas (`ps5ish::escala_das_letras`).
     pub ps5_escala: f32,
+    /// A primeira das cópias em Segoe UI, na ordem de `LETRAS_DA_CASA`. `None` em 8K, onde
+    /// elas não caberiam na maior textura: ali fica a letra da casa.
+    pub xbox: Option<usize>,
+}
+
+/// As letras da casa que têm uma cópia em Segoe UI para o tema Xbox, pelo lugar no atlas. As
+/// do título sobre a capa e da ficha ficam de fora: no Xbox essas telas são outras.
+pub const LETRAS_DA_CASA: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13, 14, 17];
+
+impl Fonts {
+    /// As mesmas letras, na família do tema.
+    pub fn do_tema(&self, tema: crate::temas::Tema) -> Fonts {
+        let mut f = *self;
+        let Some(xbox) = self.xbox.filter(|_| tema == crate::temas::Tema::Xbox) else { return f };
+        for campo in [&mut f.settings_title, &mut f.brand, &mut f.micro, &mut f.micro_bold, &mut f.tiny, &mut f.tiny_bold, &mut f.sub, &mut f.chip,
+            &mut f.chip_bold, &mut f.card, &mut f.empty_title, &mut f.empty_body, &mut f.detail_title, &mut f.detail_value] {
+            if let Some(n) = LETRAS_DA_CASA.iter().position(|i| i == campo) { *campo = xbox + n; }
+        }
+        f
+    }
 }
 
 /// Onde o foco está. A navegação por controle anda entre estas regiões, e o
@@ -1156,6 +1195,13 @@ pub struct UiState {
     /// esta página do console, e não para a Biblioteca.
     pub voltar_console: Option<(Screen, crate::console_model::Page, usize)>,
     pub home_games: [u32;crate::console_layout::PRATELEIRA],
+    /// No tema PS5ish, a fatia da capa quadrada dos jogos à vista, pela posição na
+    /// biblioteca (ver `capa_ps5.rs`). Sem entrada aqui, a capa de sempre.
+    pub ps5_capas: std::collections::HashMap<u32, i32>,
+    /// O vídeo atrás do jogo em destaque, o som dele, e se a pessoa o parou nesta sessão.
+    pub ps5_video: crate::temas::VideoFundo,
+    pub ps5_video_som: bool,
+    pub ps5_video_parado: bool,
     pub home_count: usize,
     pub home_installed: usize,
     pub home_running:u32,
@@ -1462,6 +1508,11 @@ pub struct UiState {
     /// Qual dash está na tela, e o que o PS5ish guarda entre um quadro e outro.
     pub tema: crate::temas::Tema,
     pub ps5: crate::ps5ish::Estado,
+    pub xbox: crate::xboxish::Estado,
+    /// A intro e os sons de fora do tema atual (ver `pacote_tema.rs`).
+    pub pacote: crate::pacote_tema::Resumo,
+    /// No tema Xbox, as listas embaixo da fileira, montadas com ela (`refresh_home`).
+    pub xbox_grupos: Vec<(crate::listas::Prateleira, Vec<u32>)>,
     /// Que jogos a prateleira do Início mostra (LT/RT), e os dados das listas.
     pub prateleira: crate::listas::Prateleira,
     /// A lista com que `home_games` foi montada: diferente da escolhida, falta remontar.
@@ -1497,6 +1548,12 @@ pub struct UiState {
     pub games_follow: bool,
     /// Jogos sempre em tela cheia, ocupando a tela inteira (`tela_cheia`).
     pub fullscreen_always: bool,
+    /// A barra de tarefas presa fora da tela do console (`barra_tarefas`).
+    pub esconder_barra: bool,
+    /// A barra do console também nas outras telas (ver `barra_console`).
+    pub barras_todas: bool,
+    /// O controle manda nas janelas (ver `encaixe::AGRESSIVO`).
+    pub controle_total: bool,
     pub games_background: bool,
     /// Overlay da Steam desligado (`steam_overlay`).
     pub steam_overlay_off: bool,
@@ -1527,7 +1584,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             console: Default::default(), console_previous: Screen::Library, janelas: Vec::new(), voltar_console: None,
-            home_games:[u32::MAX;crate::console_layout::PRATELEIRA],home_count:0,home_installed:0,home_running:u32::MAX,
+            home_games:[u32::MAX;crate::console_layout::PRATELEIRA],ps5_capas:Default::default(),ps5_video:Default::default(),ps5_video_som:false,ps5_video_parado:false,home_count:0,home_installed:0,home_running:u32::MAX,
             home_feature:u32::MAX,home_info:None,home_hero:false,hero_slice:-1,hero_prev_slice:-1,
             media_index:0,media_count:0,media_has_trailer:false,media_ready:false,media_status:0,grid_preview:None,
             console_clock:String::new(),controle_bateria:None,controle_bateria_txt:String::new(),audio:Default::default(),capture:Default::default(),metrics:Default::default(),easyfps_on:false,easyfps_status:String::new(),easyfps:Default::default(),fans_choice:Default::default(),fans_view:Default::default(),
@@ -1667,7 +1724,7 @@ impl Default for UiState {
             listas: Default::default(),
             precos: Default::default(),
             arte_de: 0,
-            home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None,
+            home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
             overlay_jogo: false,
             detail_tamanho: String::new(),
             renodx: Default::default(),
@@ -1678,6 +1735,9 @@ impl Default for UiState {
             monitor_id: String::new(),
             games_follow: true,
             fullscreen_always: true,
+            esconder_barra: true,
+            barras_todas: true,
+            controle_total: true,
             games_background: false,
             steam_overlay_off: false,
             steam_bridge: false,
@@ -1741,6 +1801,7 @@ pub fn build<'a>(
     let mut list = QuadList::new(slots);
     list.com_forma((width / 1920.0).min(height / 1080.0));
     list.com_tema(ui.tema);
+    let fonts = &fonts.do_tema(ui.tema);
     alvos_comecar(width, height);
     let typing = compose(&mut list, theme, atlas, fonts, library, visible, ui, width, height);
     let unit = (width / 1600.0).min(height / 900.0);
@@ -1827,6 +1888,14 @@ fn compose(
             crate::ps5ish::inicio(list,theme,atlas,fonts,library,ui,width,height);
             return false;
         }
+        if ui.tema==crate::temas::Tema::Xbox && ui.console.page==crate::console_model::Page::Home {
+            crate::xboxish::inicio(list,theme,atlas,fonts,library,ui,width,height);
+            return false;
+        }
+        if ui.tema==crate::temas::Tema::Xbox && ui.console.page==crate::console_model::Page::Quick {
+            crate::xboxish::guia(list,atlas,fonts,library,ui,width,height);
+            return false;
+        }
         crate::console_layout::draw(list,theme,atlas,fonts,library,ui,width,height);
         return false;
     }
@@ -1858,6 +1927,10 @@ fn compose(
             .unwrap_or(0);
         if game < library.len() && ui.tema == crate::temas::Tema::Ps5ish {
             crate::ps5ish::ficha(list, theme, atlas, fonts, library, game, ui, width, height);
+            return false;
+        }
+        if game < library.len() && ui.tema == crate::temas::Tema::Xbox {
+            crate::xboxish::ficha(list, theme, atlas, fonts, library, game, ui, width, height);
             return false;
         }
         if game < library.len() {
@@ -1900,6 +1973,10 @@ fn compose(
 
     if ui.tema == crate::temas::Tema::Ps5ish {
         crate::ps5ish::biblioteca(list, theme, atlas, fonts, library, visible, ui, width, height);
+        return true;
+    }
+    if ui.tema == crate::temas::Tema::Xbox {
+        crate::xboxish::biblioteca(list, theme, atlas, fonts, library, visible, ui, width, height);
         return true;
     }
     crate::library_screen::draw_library(list, theme, atlas, fonts, library, visible, ui, width, height);
@@ -3600,7 +3677,8 @@ impl SettingsSection {
             SettingsSection::Som => 4,
             // Um estilo por linha, e o teste.
             SettingsSection::Notificacoes => crate::toast_estilos::Estilo::TODOS.len() + 1,
-            SettingsSection::Temas => crate::temas::Tema::TODOS.len(),
+            // Um tema por linha, os dois vídeos de fundo, e a intro e os sons de fora.
+            SettingsSection::Temas => crate::temas::Tema::TODOS.len() + 5,
             SettingsSection::Controle => 4,
             SettingsSection::Aplicativos => 4,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
@@ -3676,7 +3754,8 @@ pub fn rotulo_local(alvo: &str) -> &'static str {
     let baixo = alvo.to_ascii_lowercase();
     let nome = baixo.rsplit(['/', '\\']).next().unwrap_or(&baixo);
     let parece_setup = (nome.contains("setup") || nome.contains("install")) && !nome.contains("unins");
-    if nome.ends_with(".msi") || (nome.ends_with(".exe") && parece_setup) {
+    // A imagem de disco e o instalador de nome qualquer reconhecido pelo binário também.
+    if nome.ends_with(".msi") || nome.ends_with(".iso") || (nome.ends_with(".exe") && parece_setup) || crate::instalador::instalador_lembrado(alvo) {
         // O instalador roda porque ALGUÉM ESCOLHEU E APERTOU. Nada automático.
         return "INSTALAR";
     }

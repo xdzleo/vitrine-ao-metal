@@ -254,6 +254,7 @@ fn como_administrador(m: Mudanca) -> Result<(), String> {
         ..Default::default()
     };
     let codigo = unsafe {
+        crate::foco_trava::liberar();
         if ShellExecuteExW(&mut info).is_err() {
             return Err("o aviso do Windows foi recusado".into());
         }

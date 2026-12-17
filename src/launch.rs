@@ -81,12 +81,14 @@ pub fn play(uri: &str, hwnd: HWND) -> Started {
 }
 
 pub(crate) fn start_process(uri: &str) -> Option<u32> {
+    crate::foco_trava::liberar();
     if let Some(aumid) = uri.strip_prefix(PACKAGE_PREFIX) { activate_package(aumid) }
     else { run_and_get_process(uri) }
 }
 
 /// Preserve the actual launch handle so termination cannot target a reused PID.
 pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
+    crate::foco_trava::liberar();
     if crate::recomp::e_ocarina(uri) { return crate::recomp::abrir_ocarina(uri).map_err(|e| eprintln!("ocarina: {e}")).ok(); }
     if let Some(aberto) = crate::recomp::abrir_port(uri) { return aberto.map_err(|e| eprintln!("recomp: {e}")).ok(); }
     if uri.starts_with(crate::emulators::PREFIX){return crate::emulators::start(uri).map_err(|e|eprintln!("emulador: {e}")).ok();}
@@ -109,6 +111,7 @@ pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
 /// próprio entra quando houver motivo, e o motivo seria integração de progresso
 /// na tela, não capacidade.
 pub fn hand_to_system(uri: &str) {
+    crate::foco_trava::liberar();
     use windows::Win32::UI::Shell::ShellExecuteW;
     if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri) {
         return;
@@ -123,6 +126,18 @@ pub fn hand_to_system(uri: &str) {
             None,
             SW_SHOWNORMAL,
         );
+    }
+}
+
+/// Abre um arquivo ou atalho como a pessoa abriria pela área de trabalho: sem herdar o
+/// administrador da Vitrine (ver `abrir_pela_area_de_trabalho`). Os fixados da barra do console.
+pub fn abrir_sem_admin(caminho: &str) {
+    crate::foco_trava::liberar();
+    if crate::update_store::elevated() && abrir_pela_area_de_trabalho(caminho) {
+        return;
+    }
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(caminho), None, None, SW_SHOWNORMAL);
     }
 }
 

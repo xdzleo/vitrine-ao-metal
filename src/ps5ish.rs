@@ -50,7 +50,7 @@ const LEVE: &str = "Segoe UI Light";
 const MEIA: &str = "Segoe UI Semibold";
 const LATO: &str = "Lato";
 /// Os tamanhos do tema, em 1080p.
-const LETRAS: [(f32, Weight, &str); 14] = [
+const LETRAS: [(f32, Weight, &str); 18] = [
     (52.0, Weight::Light, LEVE),
     (40.0, Weight::Light, LEVE),
     (36.0, Weight::Light, LEVE),
@@ -66,9 +66,15 @@ const LETRAS: [(f32, Weight, &str); 14] = [
     (17.0, Weight::DemiBold, MEIA),
     // Os ícones do menu: o Segoe Fluent Icons do Windows, `FontSize="24"` (MainMenu.xaml).
     (24.0, Weight::Normal, crate::system_icons::RESERVA),
+    // As do tema Xbox (ver `xboxish.rs`).
+    (20.0, Weight::Normal, "Segoe UI"),
+    (26.0, Weight::Normal, "Segoe UI"),
+    (26.0, Weight::DemiBold, MEIA),
+    // Os ícones grandes: o do atlas dividido tem 32, e ampliado borra.
+    (54.0, Weight::Normal, crate::system_icons::FONT),
 ];
-const L52: usize = 0;
-const L40: usize = 1;
+pub(crate) const L52: usize = 0;
+pub(crate) const L40: usize = 1;
 const L36: usize = 2;
 const L32: usize = 3;
 const L30: usize = 4;
@@ -78,9 +84,13 @@ const L22: usize = 7;
 const B40: usize = 8;
 const B30: usize = 9;
 const S24: usize = 10;
-const S22: usize = 11;
+pub(crate) const S22: usize = 11;
 const S17: usize = 12;
 const ICONE24: usize = 13;
+pub(crate) const R20: usize = 14;
+pub(crate) const R26: usize = 15;
+pub(crate) const S26: usize = 16;
+const ICONE54: usize = 17;
 
 /// A escala em que o atlas rasteriza as letras do tema: a mesma régua do desenho
 /// (1080 de altura), para cada letra cair no pixel da tela como no original. Passando de
@@ -98,14 +108,14 @@ pub fn fontes(escala: f32) -> impl Iterator<Item = FontKey> {
 /* Cores (Constants.xaml)                                              */
 /* ------------------------------------------------------------------ */
 
-const fn argb(v: u32) -> Color {
+pub(crate) const fn argb(v: u32) -> Color {
     [((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0, (v >> 24) as f32 / 255.0]
 }
 const ALTO: Color = argb(0xff090c13);
 const PE: Color = argb(0xff181a1e);
 const TEXTO: Color = argb(0xfff5f5f5);
 const ESCURO: Color = argb(0xff282828);
-const BRANCO: Color = [1.0; 4];
+pub(crate) const BRANCO: Color = [1.0; 4];
 const PRETO: Color = [0.0, 0.0, 0.0, 1.0];
 const REPOUSO: Color = argb(0x40808080);
 const ACESO: Color = argb(0xfff2f2f2);
@@ -119,7 +129,7 @@ const AVISO: Color = argb(0xff00a4ff);
 /* ------------------------------------------------------------------ */
 
 /// Um tempo que já passou faz muito: o que começa assim está em repouso.
-const FAZ_TEMPO: f32 = 99.0;
+pub(crate) const FAZ_TEMPO: f32 = 99.0;
 /// A abertura do tema (`AnimatedIntro`, Main.xaml) some aos 2 s: `IntroTimespan` (1 s) mais
 /// o segundo em que o quadro apaga. Só então a fileira e os botões do alto começam a entrar.
 const ABERTURA: f32 = 2.0;
@@ -154,6 +164,8 @@ pub struct Estado {
     rolagem: Corrida,
     zoom_c: Corrida,
     midia_c: Corrida,
+    /// Segundos desde o primeiro quadro do vídeo de fundo.
+    video_t: f32,
 }
 
 impl Default for Estado {
@@ -163,19 +175,19 @@ impl Default for Estado {
             foco_id: 0, pagina_id: 0, tela_id: 0, ficha_id: (usize::MAX, 0),
             foco_t: FAZ_TEMPO, pagina_t: FAZ_TEMPO, tela_t: FAZ_TEMPO, intro_t: 0.0,
             abertura_t: 0.0, abertura_fixa: None,
-            pos: Corrida::em(1.0), rolagem: Corrida::em(0.0), zoom_c: Corrida::em(0.0), midia_c: Corrida::em(0.0),
+            pos: Corrida::em(1.0), rolagem: Corrida::em(0.0), zoom_c: Corrida::em(0.0), midia_c: Corrida::em(0.0), video_t: 0.0,
         }
     }
 }
 
 /// Uma animação do XAML: de um valor a outro num tempo certo.
 #[derive(Clone, Copy, Debug)]
-struct Corrida { de: f32, para: f32, t: f32 }
+pub(crate) struct Corrida { de: f32, para: f32, t: f32 }
 
 impl Corrida {
-    const fn em(v: f32) -> Self { Corrida { de: v, para: v, t: FAZ_TEMPO } }
+    pub(crate) const fn em(v: f32) -> Self { Corrida { de: v, para: v, t: FAZ_TEMPO } }
     /// Um alvo novo parte de onde a animação está agora.
-    fn ir(&mut self, para: f32, dt: f32, dura: f32) -> bool {
+    pub(crate) fn ir(&mut self, para: f32, dt: f32, dura: f32) -> bool {
         if para != self.para {
             self.de = self.agora(dura);
             self.para = para;
@@ -185,7 +197,7 @@ impl Corrida {
         }
         self.t < dura
     }
-    fn agora(&self, dura: f32) -> f32 { mix(self.de, self.para, seno(self.t / dura)) }
+    pub(crate) fn agora(&self, dura: f32) -> f32 { mix(self.de, self.para, seno(self.t / dura)) }
 }
 
 /// `SineEase EaseInOut`.
@@ -197,7 +209,7 @@ fn seno_entrando(x: f32) -> f32 {
     1.0 - (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos()
 }
 /// De 0 a 1, começando em `em` e durando `dura`.
-fn trecho(t: f32, em: f32, dura: f32) -> f32 {
+pub(crate) fn trecho(t: f32, em: f32, dura: f32) -> f32 {
     ((t - em) / dura).clamp(0.0, 1.0)
 }
 
@@ -205,7 +217,7 @@ const ANDAR: f32 = 0.10;
 const ROLAR: f32 = 0.30;
 const ACENDER: f32 = 0.20;
 
-fn mistura(partes: &[u64]) -> u64 {
+pub(crate) fn mistura(partes: &[u64]) -> u64 {
     partes.iter().fold(0xcbf2_9ce4_8422_2325, |h, p| (h ^ p).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -235,7 +247,9 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
     let foco = foco_do_som(ui);
     let ficha = (ui.detail, ui.detail_appid);
     let n = ui.home_count;
+    let video = no_inicio && ui.media_ready;
     let e = &mut ui.ps5;
+    e.video_t = if video { e.video_t + dt } else { 0.0 };
     if no_inicio {
         e.base = match linha { FILEIRA | BOTOES => FILEIRA, LOJA => LOJA, MAIS => MAIS, _ => e.base };
         if n == 0 && e.base == FILEIRA { e.base = LOJA; }
@@ -288,6 +302,35 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
     anda |= e.zoom_c.ir(zoom, dt, ACENDER);
     anda |= e.midia_c.ir(midia, dt, ACENDER);
     anda || e.foco_t < 1.0 || e.pagina_t < 1.3 || e.tela_t < 0.6 || (no_inicio && (e.abertura_t < ABERTURA || e.intro_t < 3.0))
+}
+
+/// A página do Início é a de um jogo, e a abertura já passou: o vídeo de fundo pode tocar.
+pub fn pede_video(ui: &UiState) -> bool {
+    use crate::temas::VideoFundo;
+    ui.tema == crate::temas::Tema::Ps5ish && ui.screen == Screen::Console && ui.console.page == Page::Home
+        && ui.ps5.base == FILEIRA && ui.ps5.abertura_t >= ABERTURA
+        && match ui.ps5_video { VideoFundo::Nenhum => false, VideoFundo::Micro => true, VideoFundo::Trailer => !ui.ps5_video_parado }
+}
+
+/// Quanto do vídeo de fundo aparece. O micro trailer segue o `VideoBackground` do original:
+/// acende em 0,5 s, apaga aos 11,5 s e deixa a arte seis segundos, em laço.
+pub(crate) fn video_aparece(qual: crate::temas::VideoFundo, t: f32) -> f32 {
+    use crate::temas::VideoFundo;
+    match qual {
+        VideoFundo::Nenhum => 0.0,
+        VideoFundo::Micro => { let t = t % 18.0; trecho(t, 0.0, 0.5) * (1.0 - trecho(t, 11.5, 0.5)) }
+        VideoFundo::Trailer => trecho(t, 0.0, 0.5),
+    }
+}
+
+/// As posições da grade de que vale ter a capa quadrada: as fileiras à vista e uma de folga.
+pub fn grade_perto(ui: &UiState, w: f32, h: f32, total: usize) -> std::ops::Range<usize> {
+    let r = regua(w, h);
+    let g = Medidas::de(r.w);
+    let vista = ui.scroll / r.s;
+    let a = (((vista - GRADE_Y) / g.passo).floor() as i32 - 1).max(0) as usize * 5;
+    let z = ((vista + r.h - GRADE_Y) / g.passo).ceil().max(0.0) as usize * 5 + 5;
+    a.min(total)..z.min(total)
 }
 
 /// Há um anel girando na tela: o laço pede um quadro de tempos em tempos mesmo parado.
@@ -354,8 +397,13 @@ pub fn chegar(ui: &mut UiState, apertou: bool) {
     if n == 0 && matches!(ui.console.row, FILEIRA | BOTOES) { (ui.console.row, ui.console.selected) = (LOJA, 0); }
 }
 
+/// Quantos botões a página do jogo tem: com o trailer no fundo, mais o de parar e o do som.
+pub fn botoes(video: crate::temas::VideoFundo) -> usize {
+    if video == crate::temas::VideoFundo::Trailer { 4 } else { 2 }
+}
+
 /// Um passo do controle no Início. `aberto`: o jogo da página é o que está rodando.
-pub fn passo(c: &mut State, i: Input, jogos: usize, aberto: bool) -> Action {
+pub fn passo(c: &mut State, i: Input, jogos: usize, aberto: bool, botoes: usize) -> Action {
     if c.busy {
         if !i.back { return Action::None; }
         c.busy = false;
@@ -367,7 +415,7 @@ pub fn passo(c: &mut State, i: Input, jogos: usize, aberto: bool) -> Action {
     match c.row {
         FILEIRA | BOTOES if jogos == 0 => (c.row, c.selected) = (LOJA, 0),
         FILEIRA => c.selected = c.selected.min(jogos - 1),
-        BOTOES => c.pick = c.pick.min(jogos - 1),
+        BOTOES => { c.pick = c.pick.min(jogos - 1); c.selected = c.selected.min(botoes - 1); }
         _ => {}
     }
     if i.back {
@@ -419,14 +467,16 @@ pub fn passo(c: &mut State, i: Input, jogos: usize, aberto: bool) -> Action {
             }
         }
         BOTOES => {
-            c.selected = anda(c.selected, 1);
+            c.selected = anda(c.selected, botoes - 1);
             if i.up > 0 {
                 a_fileira(c, jogos);
             } else if i.accept {
                 return match c.selected {
                     0 if aberto => Action::Resume,
                     0 => Action::Jogar(c.pick),
-                    _ => Action::Game(c.pick),
+                    1 => Action::Game(c.pick),
+                    2 => Action::VideoTocar,
+                    _ => Action::VideoSom,
                 };
             }
         }
@@ -483,46 +533,46 @@ pub fn passo_da_ficha(ui: &mut UiState, cima: u32, baixo: u32, esquerda: u32, di
 
 /// A régua do original: 1080 de altura, com a largura que a tela tiver.
 #[derive(Clone, Copy)]
-struct Regua { s: f32, w: f32, h: f32 }
+pub(crate) struct Regua { pub(crate) s: f32, pub(crate) w: f32, pub(crate) h: f32 }
 
-fn regua(width: f32, height: f32) -> Regua {
+pub(crate) fn regua(width: f32, height: f32) -> Regua {
     let s = (width / 1920.0).min(height / 1080.0);
     Regua { s, w: width / s, h: height / s }
 }
 
 /// O que todo desenho daqui precisa, com as contas na régua do original.
-struct Tela<'a, 'b, 'c> {
-    list: &'a mut QuadList<'b>,
-    atlas: &'c Atlas,
-    fonts: &'c Fonts,
-    ui: &'c UiState,
-    r: Regua,
+pub(crate) struct Tela<'a, 'b, 'c> {
+    pub(crate) list: &'a mut QuadList<'b>,
+    pub(crate) atlas: &'c Atlas,
+    pub(crate) fonts: &'c Fonts,
+    pub(crate) ui: &'c UiState,
+    pub(crate) r: Regua,
 }
 
 impl<'c> Tela<'_, '_, 'c> {
-    fn letra(&self, k: usize) -> &'c Font { self.atlas.font(self.fonts.ps5 + k) }
+    pub(crate) fn letra(&self, k: usize) -> &'c Font { self.atlas.font(self.fonts.ps5 + k) }
     /// Quanto a letra do atlas é ampliada na tela: 1 até 4K (`escala_das_letras`).
     fn amplia(&self) -> f32 { self.r.s / self.fonts.ps5_escala.max(0.01) }
-    fn mede(&self, k: usize, t: &str) -> f32 { self.letra(k).measure(t) / self.fonts.ps5_escala }
-    fn alto(&self, k: usize) -> f32 { self.letra(k).line_height / self.fonts.ps5_escala }
+    pub(crate) fn mede(&self, k: usize, t: &str) -> f32 { self.letra(k).measure(t) / self.fonts.ps5_escala }
+    pub(crate) fn alto(&self, k: usize) -> f32 { self.letra(k).line_height / self.fonts.ps5_escala }
     /// As linhas de `t` em `largura` da régua.
-    fn quebra(&self, k: usize, t: &str, largura: f32, max: usize) -> Vec<String> {
+    pub(crate) fn quebra(&self, k: usize, t: &str, largura: f32, max: usize) -> Vec<String> {
         self.letra(k).wrap(t, largura * self.fonts.ps5_escala, max)
     }
 
-    fn ret(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, cor: Color) {
+    pub(crate) fn ret(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, cor: Color) {
         let s = self.r.s;
         self.list.rect(x * s, y * s, w * s, h * s, cor, raio * s);
     }
     /// Uma linha centrada em `cy`. Devolve a largura.
-    fn diz(&mut self, k: usize, x: f32, cy: f32, t: &str, cor: Color) -> f32 {
+    pub(crate) fn diz(&mut self, k: usize, x: f32, cy: f32, t: &str, cor: Color) -> f32 {
         let (f, s, a) = (self.letra(k), self.r.s, self.amplia());
         let (x, y) = ((x * s).round(), (cy * s - f.line_height * a * 0.5).round());
         if a == 1.0 { self.list.text(f, x, y, t, cor); } else { self.list.text_scaled(f, x, y, t, cor, a); }
         self.mede(k, t)
     }
     /// Idem, com reticências em `max`.
-    fn diz_ate(&mut self, k: usize, x: f32, cy: f32, t: &str, max: f32, cor: Color) -> f32 {
+    pub(crate) fn diz_ate(&mut self, k: usize, x: f32, cy: f32, t: &str, max: f32, cor: Color) -> f32 {
         let (f, s, a) = (self.letra(k), self.r.s, self.amplia());
         let (x, y) = ((x * s).round(), (cy * s - f.line_height * a * 0.5).round());
         if a == 1.0 {
@@ -547,13 +597,17 @@ impl<'c> Tela<'_, '_, 'c> {
         }
         self.mede(k, t).min(max)
     }
-    fn simbolo(&mut self, g: char, cx: f32, cy: f32, d: f32, cor: Color) {
+    pub(crate) fn simbolo(&mut self, g: char, cx: f32, cy: f32, d: f32, cor: Color) {
         let s = self.r.s;
-        symbol(self.list, self.atlas.font(self.fonts.system_icons), g, (cx - d * 0.5) * s, (cy - d * 0.5) * s, d * s, cor);
+        let f = if d > 36.0 { self.letra(ICONE54) } else { self.atlas.font(self.fonts.system_icons) };
+        symbol(self.list, f, g, (cx - d * 0.5) * s, (cy - d * 0.5) * s, d * s, cor);
     }
-    fn capa(&mut self, lib: &Library, i: usize, x: f32, y: f32, w: f32, h: f32, raio: f32) {
+    pub(crate) fn capa(&mut self, lib: &Library, i: usize, x: f32, y: f32, w: f32, h: f32, raio: f32) {
         let s = self.r.s;
-        if lib.cover[i] >= 0 {
+        if let Some(&fatia) = self.ui.ps5_capas.get(&(i as u32)) {
+            // A capa quadrada: o quadrado está no meio da altura, e o corte pega só ele.
+            self.list.cover_fill_em(x * s, y * s, w * s, h * s, fatia as u32, raio * s, 0.5);
+        } else if lib.cover[i] >= 0 {
             // `Stretch="UniformToFill"`: a capa vertical cortada igual em cima e embaixo.
             self.list.cover_fill_em(x * s, y * s, w * s, h * s, lib.cover[i] as u32, raio * s, 0.5);
         } else {
@@ -583,7 +637,7 @@ impl<'c> Tela<'_, '_, 'c> {
     }
     /// Uma das fotos do tema como o original a põe: 2580 de largura esticados na altura da
     /// tela (`Stretch="Fill"`), no meio dela.
-    fn foto(&mut self, uv: [f32; 4], opacidade: f32) {
+    pub(crate) fn foto(&mut self, uv: [f32; 4], opacidade: f32) {
         let s = self.r.s;
         let fw = folha::FOTO_LARGURA;
         self.list.folha((self.r.w - fw) * 0.5 * s, 0.0, fw * s, self.r.h * s, uv, opacidade);
@@ -627,10 +681,14 @@ impl<'c> Tela<'_, '_, 'c> {
     }
     /// O botão redondo, com o ícone ou os três pontos, e o nome embaixo quando em foco.
     fn bola(&mut self, x: f32, y: f32, d: f32, glifo: Option<char>, nome: &str, foco: bool) {
+        self.bola_com(x, y, d, glifo, d * 0.42, nome, foco);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn bola_com(&mut self, x: f32, y: f32, d: f32, glifo: Option<char>, tamanho: f32, nome: &str, foco: bool) {
         self.ret(x, y, d, d, d * 0.5, if foco { ACESO } else { REPOUSO });
         let cor = if foco { ESCURO } else { TEXTO };
         match glifo {
-            Some(g) => self.simbolo(g, x + d * 0.5, y + d * 0.5, d * 0.42, cor),
+            Some(g) => self.simbolo(g, x + d * 0.5, y + d * 0.5, tamanho, cor),
             None => for k in -1..=1 { self.ret(x + d * 0.5 + k as f32 * 14.0 - 4.5, y + d * 0.5 - 2.5, 9.0, 9.0, 4.5, cor); },
         }
         if foco {
@@ -817,6 +875,11 @@ fn arte(t: &mut Tela, w: f32, h: f32) {
     t.list.fundo_diagonal(w, h, ALTO, PE);
     let nitida = m.arte_cheia.get(if ui.arte_de != 0 && ui.arte_de == ui.home_appid { 1.0 } else { 0.0 });
     if nitida > 0.001 { t.list.arte_cheia(0.0, 0.0, w, h, nitida); }
+    // O vídeo de fundo, por cima da arte e por baixo da vinheta.
+    if ui.media_ready && pede_video(ui) {
+        let v = if m.reduced { 1.0 } else { video_aparece(ui.ps5_video, ui.ps5.video_t) };
+        if v > 0.001 { t.list.media(0.0, 0.0, w, h, v, 0.5, 0.0); }
+    }
     t.list.vinheta(w, h, 1.0);
 }
 
@@ -1013,9 +1076,21 @@ fn pagina_do_jogo(t: &mut Tela, lib: &Library, i: usize) {
     let bx = 180.0 + pw + 31.0;
     t.bola(bx, y, 70.0, None, "", f1);
     t.list.alvo_foco(bx * s, y * s, 70.0 * s, 70.0 * s, f1, ao_botao, 1);
+    let mut fim = bx + 70.0;
+    // O trailer no fundo: parar ou tocar, e o som (75 de lado, o ícone de 48, a 30 do "...").
+    if botoes(ui.ps5_video) == 4 {
+        let glifos = [if ui.ps5_video_parado { icon::PLAY } else { icon::STOP }, if ui.ps5_video_som { icon::VOLUME } else { icon::MUTE }];
+        for (n, g) in glifos.into_iter().enumerate() {
+            let (vx, vy) = (bx + 100.0 + n as f32 * 85.0, y - 2.5);
+            let foco = nos_botoes && ui.console.selected == 2 + n;
+            t.bola_com(vx, vy, 75.0, Some(g), 48.0, "", foco);
+            t.list.alvo_foco(vx * s, vy * s, 75.0 * s, 75.0 * s, foco, ao_botao, 2 + n);
+            fim = vx + 75.0;
+        }
+    }
     // O preço, para o jogo que a pessoa não tem.
     if let Some(p) = ui.precos.get(&lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty()) {
-        let mut x = bx + 70.0 + 34.0;
+        let mut x = fim + 34.0;
         if !p.desconto.is_empty() {
             let dw = t.mede(S22, &p.desconto) + 20.0;
             t.ret(x, y + 17.0, dw, 36.0, 4.0, argb(0xff0072ce));
@@ -1270,7 +1345,7 @@ fn blocos(t: &mut Tela, theme: &Theme, lib: &Library, visiveis: &[u32]) {
 
 /// O que o bloco precisa dizer por cima da arte: baixando, a nota, o preço, favorito.
 #[allow(clippy::too_many_arguments)]
-fn selos(t: &mut Tela, theme: &Theme, lib: &Library, i: usize, x: f32, y: f32, d: f32, foco: bool) {
+pub(crate) fn selos(t: &mut Tela, theme: &Theme, lib: &Library, i: usize, x: f32, y: f32, d: f32, foco: bool) {
     let ui = t.ui;
     let (s, micro) = (t.r.s, t.atlas.font(t.fonts.micro_bold));
     let baixando = lib.baixando.get(i).copied().unwrap_or(crate::library::SEM_DOWNLOAD);
@@ -1594,54 +1669,77 @@ mod tests {
     #[test]
     fn a_faixa_e_uma_linha_so_da_loja_a_todos_os_jogos() {
         let mut c = inicio();
-        assert_eq!(passo(&mut c, Input { left: 1, ..i() }, 3, false), Action::None);
+        assert_eq!(passo(&mut c, Input { left: 1, ..i() }, 3, false, 2), Action::None);
         assert_eq!(c.row, LOJA);
-        passo(&mut c, Input { left: 5, ..i() }, 3, false);
+        passo(&mut c, Input { left: 5, ..i() }, 3, false, 2);
         assert_eq!(c.row, LOJA, "não passa da ponta");
         for esperado in [(FILEIRA, 0), (FILEIRA, 1), (FILEIRA, 2), (MAIS, 0), (MAIS, 0)] {
-            passo(&mut c, Input { right: 1, ..i() }, 3, false);
+            passo(&mut c, Input { right: 1, ..i() }, 3, false, 2);
             assert_eq!((c.row, c.selected), esperado);
         }
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 3, false), Action::Library);
-        passo(&mut c, Input { left: 1, ..i() }, 3, false);
+        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 3, false, 2), Action::Library);
+        passo(&mut c, Input { left: 1, ..i() }, 3, false, 2);
         assert_eq!((c.row, c.selected), (FILEIRA, 2));
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 3, false), Action::Game(2));
+        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 3, false, 2), Action::Game(2));
     }
 
     #[test]
     fn descer_vai_aos_botoes_e_subir_volta_ao_mesmo_jogo() {
         let mut c = inicio();
-        passo(&mut c, Input { right: 2, ..i() }, 5, false);
-        passo(&mut c, Input { down: 1, ..i() }, 5, false);
+        passo(&mut c, Input { right: 2, ..i() }, 5, false, 2);
+        passo(&mut c, Input { down: 1, ..i() }, 5, false, 2);
         assert_eq!((c.row, c.selected, c.pick), (BOTOES, 0, 2));
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false), Action::Jogar(2));
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, true), Action::Resume);
-        passo(&mut c, Input { right: 1, ..i() }, 5, false);
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false), Action::Game(2));
-        passo(&mut c, Input { up: 1, ..i() }, 5, false);
+        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false, 2), Action::Jogar(2));
+        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, true, 2), Action::Resume);
+        passo(&mut c, Input { right: 1, ..i() }, 5, false, 2);
+        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false, 2), Action::Game(2));
+        passo(&mut c, Input { up: 1, ..i() }, 5, false, 2);
         assert_eq!((c.row, c.selected), (FILEIRA, 2));
-        passo(&mut c, Input { up: 1, ..i() }, 5, false);
+        passo(&mut c, Input { up: 1, ..i() }, 5, false, 2);
         assert_eq!(c.row, TOPO);
-        passo(&mut c, Input { down: 1, ..i() }, 5, false);
+        passo(&mut c, Input { down: 1, ..i() }, 5, false, 2);
         assert_eq!((c.row, c.selected), (FILEIRA, 2));
+    }
+
+    #[test]
+    fn com_o_trailer_no_fundo_ha_mais_dois_botoes() {
+        use crate::temas::VideoFundo;
+        let quantos = botoes(VideoFundo::Trailer);
+        let mut c = State { row: BOTOES, selected: 1, ..Default::default() };
+        for esperado in [Action::VideoTocar, Action::VideoSom, Action::VideoSom] {
+            passo(&mut c, Input { right: 1, ..i() }, 5, false, quantos);
+            assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false, quantos), esperado);
+        }
+        // Desligado nos ajustes com o foco no som: ele cai no último que existe.
+        passo(&mut c, i(), 5, false, botoes(VideoFundo::Micro));
+        assert_eq!(c.selected, 1);
+    }
+
+    #[test]
+    fn o_micro_trailer_vai_e_volta_como_no_original() {
+        use crate::temas::VideoFundo::*;
+        for (t, v) in [(0.0, 0.0), (0.25, 0.5), (5.0, 1.0), (11.75, 0.5), (13.0, 0.0), (17.9, 0.0), (23.0, 1.0)] {
+            assert!((video_aparece(Micro, t) - v).abs() < 0.01, "{t}");
+        }
+        assert_eq!((video_aparece(Trailer, 13.0), video_aparece(Nenhum, 5.0)), (1.0, 0.0));
     }
 
     #[test]
     fn o_menu_do_perfil_chega_em_tudo_e_o_b_fecha() {
         let mut c = inicio();
-        passo(&mut c, Input { up: 1, ..i() }, 5, false);
-        passo(&mut c, Input { right: 9, ..i() }, 5, false);
+        passo(&mut c, Input { up: 1, ..i() }, 5, false, 2);
+        passo(&mut c, Input { right: 9, ..i() }, 5, false, 2);
         assert_eq!((c.row, c.selected), (TOPO, 2));
-        passo(&mut c, Input { accept: true, ..i() }, 5, false);
+        passo(&mut c, Input { accept: true, ..i() }, 5, false, 2);
         assert_eq!(c.row, MENU);
-        passo(&mut c, Input { back: true, ..i() }, 5, false);
+        passo(&mut c, Input { back: true, ..i() }, 5, false, 2);
         assert_eq!((c.row, c.selected), (TOPO, 2));
         for (n, esperado) in [Action::Profile, Action::Friends, Action::Downloads, Action::Apps, Action::Library, Action::Catalogue, Action::Settings].into_iter().enumerate() {
             let mut c = State { row: MENU, selected: n, ..Default::default() };
-            assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false), esperado);
+            assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false, 2), esperado);
         }
         let mut c = State { row: MENU, selected: 7, ..Default::default() };
-        passo(&mut c, Input { accept: true, ..i() }, 5, false);
+        passo(&mut c, Input { accept: true, ..i() }, 5, false, 2);
         assert_eq!(c.page, Page::Power);
         assert!(c.energia_do_inicio);
     }
@@ -1653,23 +1751,24 @@ mod tests {
         let mut semente = 0x9e37_79b9_7f4a_7c15u64;
         let mut sorte = |n: u64| { semente ^= semente << 13; semente ^= semente >> 7; semente ^= semente << 17; semente % n };
         let mut ui = UiState { tema: crate::temas::Tema::Ps5ish, ..Default::default() };
-        for _ in 0..100_000 {
+        for passos in 0..100_000 {
             if sorte(40) == 0 { ui.home_count = sorte(13) as usize; }
             chegar(&mut ui, true);
             let n = ui.home_count;
             let qual = sorte(12);
             let e = Input { up: (qual == 0) as u32, down: (qual == 1) as u32, left: (qual == 2) as u32 * 3, right: (qual == 3) as u32 * 2, accept: qual == 4, back: qual == 5, alternate: qual == 6, tab_next: qual == 7, filter_prev: qual == 8, ..i() };
             let c = &mut ui.console;
-            let acao = passo(c, e, n, false);
+            let quantos = if passos % 2 == 0 { 2 } else { 4 };
+            let acao = passo(c, e, n, false, quantos);
             if c.page != Page::Home { c.open(Page::Home); c.selected = 6; continue; }
-            let cabem = match c.row { TOPO => 3, BOTOES => 2, FILEIRA => n, MENU => ITENS_DO_MENU.len(), _ => 1 };
+            let cabem = match c.row { TOPO => 3, BOTOES => quantos, FILEIRA => n, MENU => ITENS_DO_MENU.len(), _ => 1 };
             assert!(c.selected < cabem, "fileira {} posição {} de {cabem}", c.row, c.selected);
             match acao {
                 Action::Game(p) | Action::Jogar(p) => assert!(p < n.max(1) && (n > 0), "jogo {p} de {n}"),
                 _ => {}
             }
             if sorte(50) == 0 {
-                for _ in 0..4 { passo(c, Input { back: true, ..i() }, n, false); }
+                for _ in 0..4 { passo(c, Input { back: true, ..i() }, n, false, 2); }
                 assert!(matches!(c.row, FILEIRA | LOJA));
             }
         }

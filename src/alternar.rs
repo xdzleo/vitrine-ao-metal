@@ -99,6 +99,10 @@ unsafe fn na_troca(hwnd: HWND, nosso: u32) -> bool {
     if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut encoberta as *mut _ as *mut _, 4).is_ok() && encoberta != 0 {
         return false;
     }
+    // As abas do Edge no Alt+Tab são janelas falsas do Explorer, uma por aba.
+    if classe_de(hwnd) == "Windows.Internal.Shell.TabProxyWindow" {
+        return false;
+    }
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     let app = ex & WS_EX_APPWINDOW.0 != 0;
     let dono = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
@@ -108,6 +112,31 @@ unsafe fn na_troca(hwnd: HWND, nosso: u32) -> bool {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     pid != 0 && pid != nosso && GetWindowTextLengthW(hwnd) > 0
+}
+
+unsafe fn classe_de(hwnd: HWND) -> String {
+    let mut classe = [0u16; 128];
+    let n = GetClassNameW(hwnd, &mut classe).max(0) as usize;
+    String::from_utf16_lossy(&classe[..n])
+}
+
+/// O PEDIDO DE ADMINISTRADOR ESPERANDO: quando quem pede está em segundo plano, o Windows
+/// não abre o aviso, deixa só um botão piscando na barra dele. Com a barra escondida,
+/// ninguém o via, e o instalador ficava parado para sempre.
+pub unsafe fn pedido_de_admin(hwnd: HWND) -> bool {
+    if classe_de(hwnd) != "$$$Secure UAP Dummy Window Class For Interim Dialog" {
+        return false;
+    }
+    // A classe qualquer programa pode registrar; o processo não.
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let sistema = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    exe_de(pid).eq_ignore_ascii_case(&format!(r"{sistema}\System32\consent.exe"))
+}
+
+/// O próprio programa tirou a janela da barra de tarefas (minimizou para a bandeja, por exemplo)?
+pub unsafe fn fora_da_barra(hwnd: HWND) -> bool {
+    !GetPropW(hwnd, windows::core::w!("ITaskList_Deleted")).0.is_null()
 }
 
 unsafe fn titulo_de(hwnd: HWND) -> String {
@@ -214,6 +243,12 @@ pub unsafe fn trazer(alvo: usize, propria: HWND) -> bool {
     if !IsWindow(alvo).as_bool() {
         return false;
     }
+    if pedido_de_admin(alvo) {
+        // A janela é do sistema e não aceita ser mexida; trocar para ela abre o aviso, que é
+        // do Windows e quem responde é a pessoa.
+        SwitchToThisWindow(alvo, true);
+        return true;
+    }
     // A Vitrine pode estar "sempre no topo" (por cima de um jogo em tela cheia): solta.
     let _ = SetWindowPos(propria, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if IsIconic(alvo).as_bool() {
@@ -221,7 +256,55 @@ pub unsafe fn trazer(alvo: usize, propria: HWND) -> bool {
     }
     let _ = SetForegroundWindow(alvo);
     let _ = BringWindowToTop(alvo);
-    GetAncestor(GetForegroundWindow(), GA_ROOT) == alvo
+    let veio = || GetAncestor(GetForegroundWindow(), GA_ROOT) == alvo;
+    if !veio() && crate::encaixe::AGRESSIVO.load(std::sync::atomic::Ordering::Relaxed) {
+        insistir(alvo);
+    }
+    veio()
+}
+
+/// O Windows recusou a frente: o caminho do Alt+Tab e, por fim, emprestar a fila de quem
+/// está na frente. Nunca com uma das duas travada: as filas juntas travariam a Tungsten.
+unsafe fn insistir(alvo: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    SwitchToThisWindow(alvo, true);
+    let frente = GetForegroundWindow();
+    if GetAncestor(frente, GA_ROOT) == alvo || frente.0.is_null() || IsHungAppWindow(frente).as_bool() || IsHungAppWindow(alvo).as_bool() {
+        return;
+    }
+    let (eu, dela) = (GetCurrentThreadId(), GetWindowThreadProcessId(frente, None));
+    if dela == 0 || dela == eu || !AttachThreadInput(eu, dela, true).as_bool() {
+        return;
+    }
+    let _ = SetForegroundWindow(alvo);
+    let _ = BringWindowToTop(alvo);
+    let _ = AttachThreadInput(eu, dela, false);
+}
+
+/// O segundo X no mesmo app: o processo morre, sem perguntar nada. O Explorer (a área de
+/// trabalho mora nele) e os processos do sistema ficam de fora.
+pub fn forcar(alvo: usize) {
+    let _ = std::thread::Builder::new().name("tungsten-forcar".into()).spawn(move || unsafe {
+        let h = HWND(alvo as *mut _);
+        if !IsWindow(h).as_bool() {
+            return;
+        }
+        let pid = dono_de_verdade(h);
+        let caminho = exe_de(pid);
+        let nome = caminho.rsplit('\\').next().unwrap_or("").to_string();
+        if !pode_forcar(&nome) {
+            return;
+        }
+        if let Err(e) = crate::processos::encerrar(&nome, &[pid]) {
+            eprintln!("barra: {nome} não morreu: {e}");
+        }
+        crate::wake::notify();
+    });
+}
+
+fn pode_forcar(nome: &str) -> bool {
+    let n = nome.to_ascii_lowercase();
+    !n.is_empty() && !matches!(n.as_str(), "explorer.exe" | "applicationframehost.exe" | "consent.exe") && !crate::processos::protegido(&n)
 }
 
 /// O pedido de fechar, o mesmo do X da janela: o programa ainda pode perguntar se salva.
@@ -308,6 +391,13 @@ fn encaixe(fw: f32, fh: f32, [x, y, w, h]: [f32; 4]) -> RECT {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forcar_nunca_derruba_o_windows() {
+        for n in ["explorer.exe", "Explorer.EXE", "ApplicationFrameHost.exe", "csrss.exe", "vitrine.exe", ""] {
+            assert!(!pode_forcar(n), "{n}");
+        }
+        assert!(pode_forcar("firefox.exe"));
+    }
     #[test]
     fn a_imagem_cabe_inteira_e_no_meio() {
         let r = encaixe(1920., 1080., [100., 100., 400., 400.]);

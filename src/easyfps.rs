@@ -113,6 +113,7 @@ fn install_with_uac() -> Result<(), String> {
         ..Default::default()
     };
     unsafe {
+        crate::foco_trava::liberar();
         if ShellExecuteExW(&mut info).is_err() {
             return Err("o aviso do Windows foi recusado".into());
         }

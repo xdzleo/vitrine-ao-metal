@@ -300,6 +300,8 @@ pub fn abrir_elevado() -> bool {
         // A cópia elevada nasce pelo Agendador, sem direito de vir para a frente;
         // este processo (aberto pela pessoa) tem esse direito e o passa adiante.
         let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
+        // A frente pode estar trancada pela dashboard (`foco_trava`).
+        let _ = windows::Win32::UI::WindowsAndMessaging::LockSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::LSFW_UNLOCK);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let resultado = (|| -> windows::core::Result<()> {
             let servico: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;

@@ -101,7 +101,7 @@ pub fn enable(id: &str, validate_only: bool) -> Result<bool, String> {
         if crate::monitors::list().iter().any(|m| m.id.eq_ignore_ascii_case(id)) { return Ok(true); }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    Err("O Windows aceitou a ativação, mas a tela ainda não respondeu".into())
+    Err("A tela não respondeu. Se for uma TV em repouso, ligue no controle dela e tente de novo".into())
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@
 //! no celular (girado nos metadados) é desvirado.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,10 @@ const MAX_CHUNKS: u32 = 160;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Trailer(String),
+    /// O micro trailer do mesmo manifesto: um MP4 curto, mudo, em laço.
+    Micro(String),
+    /// O trailer com a faixa de som dele (ver `Player::set_volume`), em laço.
+    TrailerSom(String),
     Shot(String),
     /// Uma foto do disco.
     Foto(PathBuf),
@@ -72,6 +76,8 @@ struct Shared {
     generation: AtomicU64,
     /// O vídeo do WhatsApp parado pela pessoa.
     paused: Arc<std::sync::atomic::AtomicBool>,
+    /// Os bits do volume, de 0 a 1.
+    volume: Arc<AtomicU32>,
 }
 
 impl Shared {
@@ -112,7 +118,7 @@ pub struct Player {
 impl Player {
     pub fn start() -> Self {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared { frame: Mutex::new(None), status: AtomicU8::new(0), generation: AtomicU64::new(0), paused: Default::default() });
+        let shared = Arc::new(Shared { frame: Mutex::new(None), status: AtomicU8::new(0), generation: AtomicU64::new(0), paused: Default::default(), volume: Arc::new(AtomicU32::new(1.0f32.to_bits())) });
         let worker = shared.clone();
         let _ = std::thread::Builder::new().name("midia".into()).spawn(move || run(rx, worker));
         Self { tx, shared, current: None }
@@ -125,6 +131,9 @@ impl Player {
         }
         self.current = item.clone();
         self.shared.paused.store(false, Ordering::Release);
+        if matches!(item, Some(Item::Video(_))) {
+            self.set_volume(1.0);
+        }
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut slot) = self.shared.frame.lock() {
             *slot = None;
@@ -166,6 +175,11 @@ impl Player {
     /// Pausa ou continua o vídeo (o som junto).
     pub fn set_paused(&self, paused: bool) {
         self.shared.paused.store(paused, Ordering::Release);
+    }
+
+    /// O volume do que está tocando, de 0 a 1.
+    pub fn set_volume(&self, volume: f32) {
+        self.shared.volume.store(volume.to_bits(), Ordering::Release);
     }
 
     pub fn paused(&self) -> bool {
@@ -230,12 +244,14 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
         };
         let result = match &item {
             Item::Shot(url) => show_shot(&rt, &client, &dir, url).map(|bgra| shared.publish(generation, bgra)),
-            Item::Trailer(url) => play_trailer(&rt, &client, &dir, url, generation, &shared, &rx, &mut next),
+            Item::Trailer(url) => play_trailer(&rt, &client, &dir, url, false, generation, &shared, &rx, &mut next),
+            Item::TrailerSom(url) => play_trailer(&rt, &client, &dir, url, true, generation, &shared, &rx, &mut next),
+            Item::Micro(url) => play_micro(&rt, &client, &dir, url, generation, &shared, &rx, &mut next),
             Item::Foto(path) => std::fs::read(path)
                 .map_err(|e| format!("foto: {e}"))
                 .and_then(|bytes| fit_image(&bytes))
                 .map(|bgra| shared.publish(generation, bgra)),
-            Item::Video(path) => decode_once(path, generation, &shared, &rx, &mut next, true).map(|interrupted| {
+            Item::Video(path) => decode_once(path, generation, &shared, &rx, &mut next, Some(path), false).map(|interrupted| {
                 if !interrupted {
                     shared.set_status(generation, Status::Ended);
                 }
@@ -295,6 +311,17 @@ fn fit(w: usize, h: usize) -> (usize, usize, usize, usize) {
     ((W as usize - tw) / 2, (H as usize - th) / 2, tw, th)
 }
 
+/// O menor tamanho com a proporção da imagem que enche W×H (lados pares). O canto é zero:
+/// quem corta a sobra é `copy_frame`.
+fn cobre(w: usize, h: usize) -> (usize, usize, usize, usize) {
+    let (bw, bh) = (W as usize, H as usize);
+    if w == 0 || h == 0 {
+        return (0, 0, bw, bh);
+    }
+    let par = |v: usize| (v + 1) & !1;
+    if w * bh > h * bw { (0, 0, par((bh * w).div_ceil(h)), bh) } else { (0, 0, bw, par((bw * h).div_ceil(w))) }
+}
+
 /// Uma foto qualquer inteira na textura, com barras pretas, sem esticar.
 fn fit_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let (w, h) = crate::covers::image_size(bytes).map_err(|e| format!("imagem: {e}"))?;
@@ -335,15 +362,16 @@ fn iso_seconds(value: &str) -> Option<f64> {
     Some(total)
 }
 
-/// Os endereços do início e dos pedaços da versão de vídeo mais perto de 720p.
-fn dash_plan(mpd: &str, mpd_url: &str) -> Result<Vec<String>, String> {
+/// Os endereços do início e dos pedaços da versão de vídeo mais perto de 720p, ou do som
+/// (`tipo` é o `contentType` do manifesto).
+fn dash_plan(mpd: &str, mpd_url: &str, tipo: &str) -> Result<Vec<String>, String> {
     let total = mpd.find("mediaPresentationDuration=\"").and_then(|i| attr(&mpd[i - 1..], "mediaPresentationDuration")).and_then(iso_seconds)
         .ok_or("manifesto sem duração")?;
-    let video = mpd.split("<AdaptationSet").find(|s| s.contains("contentType=\"video\"")).ok_or("manifesto sem vídeo")?;
+    let video = mpd.split("<AdaptationSet").find(|s| s.contains(&format!("contentType=\"{tipo}\""))).ok_or("manifesto sem essa faixa")?;
     let mut best: Option<(&str, u32)> = None;
     for rep in video.split("<Representation").skip(1) {
         let tag = &rep[..rep.find('>').unwrap_or(rep.len())];
-        let Some(height) = attr(tag, "height").and_then(|h| h.parse::<u32>().ok()) else { continue };
+        let Some(height) = attr(tag, "height").and_then(|h| h.parse::<u32>().ok()).or((tipo != "video").then_some(H)) else { continue };
         let score = |h: u32| if h <= H { H - h } else { (h - H) * 4 };
         if best.is_none_or(|(_, b)| score(height) < score(b)) {
             best = Some((rep, height));
@@ -383,6 +411,7 @@ fn play_trailer(
     client: &reqwest::Client,
     dir: &Path,
     mpd_url: &str,
+    com_som: bool,
     generation: u64,
     shared: &Shared,
     rx: &mpsc::Receiver<Cmd>,
@@ -397,39 +426,89 @@ fn play_trailer(
         }
         !shared.current(generation)
     };
-    if !path.exists() {
-        let mpd = String::from_utf8(rt.block_on(get(client, mpd_url, 1024 * 1024))?).map_err(|_| "manifesto ilegível")?;
-        let urls = dash_plan(&mpd, mpd_url)?;
-        let mut file = Vec::with_capacity(24 * 1024 * 1024);
-        for (n, url) in urls.iter().enumerate() {
-            if interrupted(next) {
-                return Ok(());
-            }
-            match rt.block_on(get(client, url, MAX_TRAILER)) {
-                Ok(part) => file.extend_from_slice(&part),
-                // Um pedaço a mais no fim (duração arredondada para cima) pode não existir.
-                Err(_) if n + 1 == urls.len() && n > 1 => break,
-                Err(e) => return Err(e),
-            }
-            if file.len() > MAX_TRAILER {
-                return Err("trailer grande demais".into());
-            }
+    let som = dir.join(cache_name(mpd_url, "som.mp4"));
+    // O som que falta não segura o vídeo: sem ele, toca mudo.
+    let faixas = [("video", &path), ("audio", &som)];
+    for (tipo, path) in faixas.into_iter().take(1 + com_som as usize).filter(|(_, p)| !p.exists()) {
+        match baixar_faixa(rt, client, mpd_url, tipo, path, || interrupted(next)) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) if tipo == "audio" => eprintln!("midia: som do trailer: {e}"),
+            Err(e) => return Err(e),
         }
-        let tmp = path.with_extension("part");
-        std::fs::write(&tmp, &file).map_err(|e| format!("disco: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("disco: {e}"))?;
     }
     // Toca em laço até outro pedido.
+    let som = Some(som.as_path()).filter(|s| com_som && s.exists());
     loop {
-        if decode_once(&path, generation, shared, rx, next, false)? {
+        if decode_once(&path, generation, shared, rx, next, som, com_som)? {
             return Ok(());
         }
     }
 }
 
+/// O micro trailer mora na mesma pasta do manifesto, num MP4 pronto.
+fn endereco_micro(mpd_url: &str) -> Option<String> {
+    let base = mpd_url.split('?').next()?;
+    Some(format!("{}/microtrailer.mp4", &base[..base.rfind('/')?]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play_micro(
+    rt: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    dir: &Path,
+    mpd_url: &str,
+    generation: u64,
+    shared: &Shared,
+    rx: &mpsc::Receiver<Cmd>,
+    next: &mut Option<Cmd>,
+) -> Result<(), String> {
+    let url = endereco_micro(mpd_url).ok_or("endereço do manifesto")?;
+    let path = dir.join(cache_name(&url, "mp4"));
+    if !path.exists() {
+        gravar(&path, &rt.block_on(get(client, &url, MAX_TRAILER))?)?;
+    }
+    loop {
+        if decode_once(&path, generation, shared, rx, next, None, true)? {
+            return Ok(());
+        }
+    }
+}
+
+fn gravar(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("disco: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("disco: {e}"))
+}
+
+/// Uma faixa do trailer (vídeo ou som) inteira no disco. `false`: chegou outro pedido.
+fn baixar_faixa(rt: &tokio::runtime::Runtime, client: &reqwest::Client, mpd_url: &str, tipo: &str, path: &Path, mut interrupted: impl FnMut() -> bool) -> Result<bool, String> {
+    let mpd = String::from_utf8(rt.block_on(get(client, mpd_url, 1024 * 1024))?).map_err(|_| "manifesto ilegível")?;
+    let urls = dash_plan(&mpd, mpd_url, tipo)?;
+    let mut file = Vec::with_capacity(24 * 1024 * 1024);
+    for (n, url) in urls.iter().enumerate() {
+        if interrupted() {
+            return Ok(false);
+        }
+        match rt.block_on(get(client, url, MAX_TRAILER)) {
+            Ok(part) => file.extend_from_slice(&part),
+            // Um pedaço a mais no fim (duração arredondada para cima) pode não existir.
+            Err(_) if n + 1 == urls.len() && n > 1 => break,
+            Err(e) => return Err(e),
+        }
+        if file.len() > MAX_TRAILER {
+            return Err("trailer grande demais".into());
+        }
+    }
+    gravar(path, &file)?;
+    Ok(true)
+}
+
 /// Toca o arquivo uma vez. Devolve `true` se foi interrompido por outro pedido.
-/// Com `sound`, o som do arquivo sai no alto-falante junto.
-fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receiver<Cmd>, next: &mut Option<Cmd>, sound: bool) -> Result<bool, String> {
+/// Com `sound`, o som desse arquivo (o próprio vídeo, ou a faixa à parte) sai junto.
+/// Com `cobrir` (o fundo do PS5ish), o quadro enche a textura e a sobra é cortada, como o
+/// `UniformToFill` do original; sem, entra inteiro, com barras.
+fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receiver<Cmd>, next: &mut Option<Cmd>, sound: Option<&Path>, cobrir: bool) -> Result<bool, String> {
     let mf = |e: windows::core::Error| format!("vídeo: {e}");
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
@@ -448,7 +527,8 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
         // O MF conta o giro no sentido anti-horário; para mostrar, gira-se no horário.
         let turn = (360 - native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) % 360) % 360;
         let (dw, dh) = if turn % 180 == 90 { (nh, nw) } else { (nw, nh) };
-        let rect = fit(dw, dh);
+        let cobrir = cobrir && turn == 0;
+        let rect = if cobrir { cobre(dw, dh) } else { fit(dw, dh) };
         let wanted = MFCreateMediaType().map_err(mf)?;
         wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf)?;
         wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(mf)?;
@@ -462,7 +542,7 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
         let (fw, fh) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
         let default_stride = actual.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(fw as i32 * 4);
         let place = Place { x0: rect.0, y0: rect.1, w: rect.2, h: rect.3, turn };
-        let _audio = if sound { Some(crate::midia_som::Som::abrir(path, shared.paused.clone())) } else { None };
+        let _audio = sound.map(|som| crate::midia_som::Som::abrir(som, shared.paused.clone(), shared.volume.clone()));
         let mut started = Instant::now();
         let mut first_ts: Option<i64> = None;
         loop {
@@ -550,6 +630,25 @@ unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: 
         return;
     }
     let opaque = |px: &mut [u8]| px[3] = 255;
+    // Maior que a textura (`cobre`): só o meio dele entra.
+    if at.turn == 0 && (at.w > W as usize || at.h > H as usize) {
+        let (cx, cy) = ((at.w - W as usize) / 2, (at.h - H as usize) / 2);
+        for y in 0..H as usize {
+            let sy = ((y + cy) * fh / at.h).min(fh - 1);
+            let src = scan0.offset(pitch * sy as isize);
+            let row = &mut out[y * PITCH..y * PITCH + W as usize * 4];
+            if fw == at.w {
+                std::ptr::copy_nonoverlapping(src.add(cx * 4), row.as_mut_ptr(), W as usize * 4);
+            } else {
+                for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                    let sx = ((x + cx) * fw / at.w).min(fw - 1);
+                    std::ptr::copy_nonoverlapping(src.add(sx * 4), px.as_mut_ptr(), 4);
+                }
+            }
+            row.chunks_exact_mut(4).for_each(opaque);
+        }
+        return;
+    }
     if at.turn == 0 && fw == at.w && fh == at.h {
         for y in 0..fh {
             let src = scan0.offset(pitch * y as isize);
@@ -683,11 +782,38 @@ mod tests {
 <Representation id="0" width="1920" height="1080"><SegmentTemplate timescale="1000000" duration="3000000" initialization="dash_h264/init-stream$RepresentationID$.m4s" media="dash_h264/chunk-stream$RepresentationID$-$Number%05d$.m4s" startNumber="1"></SegmentTemplate></Representation>
 <Representation id="1" width="1280" height="720"><SegmentTemplate timescale="1000000" duration="3000000" initialization="dash_h264/init-stream$RepresentationID$.m4s" media="dash_h264/chunk-stream$RepresentationID$-$Number%05d$.m4s" startNumber="1"></SegmentTemplate></Representation>
 </AdaptationSet><AdaptationSet id="1" contentType="audio"></AdaptationSet></Period></MPD>"#;
-        let urls = dash_plan(mpd, "https://v.example/t/1/dash_h264.mpd?t=9").unwrap();
+        let urls = dash_plan(mpd, "https://v.example/t/1/dash_h264.mpd?t=9", "video").unwrap();
         assert_eq!(urls[0], "https://v.example/t/1/dash_h264/init-stream1.m4s");
         assert_eq!(urls[1], "https://v.example/t/1/dash_h264/chunk-stream1-00001.m4s");
         assert_eq!(urls.len(), 1 + 17);
         assert_eq!(urls[17], "https://v.example/t/1/dash_h264/chunk-stream1-00017.m4s");
+    }
+
+    #[test]
+    fn o_video_de_fundo_enche_a_tela_e_corta_a_sobra() {
+        for (w, h) in [(1920, 1080), (600, 338), (2560, 1080), (640, 480), (720, 1280)] {
+            let (_, _, tw, th) = cobre(w, h);
+            assert!(tw >= W as usize && th >= H as usize && (tw == W as usize || th == H as usize), "{w}x{h}: {tw}x{th}");
+        }
+        assert_eq!(cobre(1920, 1080), (0, 0, W as usize, H as usize));
+        // Cada coluna com a sua cor: nenhuma borda preta, e o meio continua no meio.
+        let (_, _, tw, th) = cobre(2560, 1080);
+        let quadro: Vec<u8> = (0..tw * th).flat_map(|i| [10 + ((i % tw) * 200 / tw) as u8, 50, 60, 0]).collect();
+        let mut out = vec![0u8; PITCH * H as usize];
+        unsafe { copy_frame(quadro.as_ptr(), tw as isize * 4, tw, th, &mut out, Place { x0: 0, y0: 0, w: tw, h: th, turn: 0 }) };
+        let em = |x: usize, y: usize| out[y * PITCH + x * 4];
+        assert!(em(0, 0) > 10 && em(W as usize - 1, H as usize - 1) > em(0, 0));
+        assert!((em(W as usize / 2, 300) as i32 - 110).abs() <= 1);
+    }
+
+    #[test]
+    fn o_som_e_o_micro_trailer_saem_do_mesmo_manifesto() {
+        let mpd = r#"<MPD mediaPresentationDuration="PT5S"><AdaptationSet id="0" contentType="video"></AdaptationSet>
+<AdaptationSet id="1" contentType="audio"><Representation id="4" bandwidth="128000"><SegmentTemplate timescale="1" duration="3" initialization="dash_h264/init-stream$RepresentationID$.m4s" media="dash_h264/chunk-stream$RepresentationID$-$Number%05d$.m4s" startNumber="1"></SegmentTemplate></Representation></AdaptationSet></MPD>"#;
+        let url = "https://v.example/t/1/dash_h264.mpd?t=9";
+        let urls = dash_plan(mpd, url, "audio").unwrap();
+        assert_eq!(urls, ["https://v.example/t/1/dash_h264/init-stream4.m4s", "https://v.example/t/1/dash_h264/chunk-stream4-00001.m4s", "https://v.example/t/1/dash_h264/chunk-stream4-00002.m4s"]);
+        assert_eq!(endereco_micro(url).as_deref(), Some("https://v.example/t/1/microtrailer.mp4"));
     }
 
     #[test]

@@ -57,7 +57,7 @@ fn rodar(pedidos: mpsc::Receiver<u32>, manda: mpsc::Sender<(u32, Option<Vec<u8>>
     }
 }
 
-async fn logo(cliente: &reqwest::Client, pasta: &Path, appid: u32) -> Option<Vec<u8>> {
+pub(crate) async fn logo(cliente: &reqwest::Client, pasta: &Path, appid: u32) -> Option<Vec<u8>> {
     let arquivo = pasta.join(format!("logo-{appid}.png"));
     match std::fs::read(&arquivo) {
         // Vazio: a loja já disse que este jogo não tem.
@@ -82,7 +82,7 @@ async fn logo(cliente: &reqwest::Client, pasta: &Path, appid: u32) -> Option<Vec
 }
 
 /// O retângulo do desenho: onde há alfa de verdade.
-fn miolo(rgba: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+pub(crate) fn miolo(rgba: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
     for y in 0..h {
         for x in 0..w {

@@ -15,7 +15,7 @@ use cpal::{Sample, SampleFormat};
 use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split as _};
 use ringbuf::HeapRb;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use windows::core::HSTRING;
@@ -26,11 +26,12 @@ pub struct Som {
 }
 
 impl Som {
-    pub fn abrir(path: &Path, pausado: Arc<AtomicBool>) -> Self {
+    /// `volume`: os bits de um `f32` de 0 a 1, que pode mudar com o som tocando.
+    pub fn abrir(path: &Path, pausado: Arc<AtomicBool>, volume: Arc<AtomicU32>) -> Self {
         let parar = Arc::new(AtomicBool::new(false));
         let (p, pr) = (path.to_path_buf(), parar.clone());
         let _ = std::thread::Builder::new().name("vitrine-midia-som".into()).spawn(move || {
-            if let Err(e) = tocar(&p, &pausado, &pr) {
+            if let Err(e) = tocar(&p, &pausado, &volume, &pr) {
                 eprintln!("midia: som: {e}");
             }
         });
@@ -44,20 +45,20 @@ impl Drop for Som {
     }
 }
 
-fn tocar(path: &PathBuf, pausado: &Arc<AtomicBool>, parar: &AtomicBool) -> Result<(), String> {
+fn tocar(path: &PathBuf, pausado: &Arc<AtomicBool>, volume: &Arc<AtomicU32>, parar: &AtomicBool) -> Result<(), String> {
     let mf = |e: windows::core::Error| format!("{e}");
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(mf)?;
     }
-    let r = tocar_com_mf(path, pausado, parar);
+    let r = tocar_com_mf(path, pausado, volume, parar);
     unsafe {
         let _ = MFShutdown();
     }
     r
 }
 
-fn tocar_com_mf(path: &PathBuf, pausado: &Arc<AtomicBool>, parar: &AtomicBool) -> Result<(), String> {
+fn tocar_com_mf(path: &PathBuf, pausado: &Arc<AtomicBool>, volume: &Arc<AtomicU32>, parar: &AtomicBool) -> Result<(), String> {
     let mf = |e: windows::core::Error| format!("{e}");
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("nenhum alto-falante")?;
@@ -102,6 +103,10 @@ fn tocar_com_mf(path: &PathBuf, pausado: &Arc<AtomicBool>, parar: &AtomicBool) -
     let anel = HeapRb::<f32>::new(taxa as usize * canais);
     let (mut prod, mut cons) = anel.split();
     let pausa = pausado.clone();
+    let volume = volume.clone();
+    // O volume anda até o pedido em 0,2 s, sem estalo.
+    let mut ganho = f32::from_bits(volume.load(Ordering::Acquire));
+    let degrau = 1.0 / (0.2 * taxa as f32 * canais as f32);
     macro_rules! abrir {
         ($t:ty) => {{
             device
@@ -109,9 +114,11 @@ fn tocar_com_mf(path: &PathBuf, pausado: &Arc<AtomicBool>, parar: &AtomicBool) -
                     config.clone(),
                     move |dados: &mut [$t], _| {
                         let parado = pausa.load(Ordering::Acquire);
+                        let alvo = f32::from_bits(volume.load(Ordering::Acquire));
                         for s in dados.iter_mut() {
                             let v = if parado { 0.0 } else { cons.try_pop().unwrap_or(0.0) };
-                            *s = <$t>::from_sample(v);
+                            ganho += (alvo - ganho).clamp(-degrau, degrau);
+                            *s = <$t>::from_sample(v * ganho);
                         }
                     },
                     |e| eprintln!("midia: alto-falante: {e}"),
@@ -229,7 +236,7 @@ mod tests {
         let wav = PathBuf::from(r"C:\Windows\Media\Windows Ding.wav");
         let (pausado, parar) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
         let inicio = std::time::Instant::now();
-        tocar(&wav, &pausado, &parar).unwrap();
+        tocar(&wav, &pausado, &Arc::new(AtomicU32::new(1.0f32.to_bits())), &parar).unwrap();
         let t = inicio.elapsed();
         assert!(t > Duration::from_millis(300) && t < Duration::from_secs(5), "tocou por {t:?}");
     }

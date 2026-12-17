@@ -195,13 +195,13 @@ enum End {
     Radio(bool),
     Exit,
 }
-struct Action {
+struct Action<'a> {
     label: &'static str,
-    detail: &'static str,
+    detail: &'a str,
     glyph: char,
     end: End,
 }
-fn action(section: Section, index: usize, ui: &UiState) -> Action {
+fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
     let (label, detail, glyph, end) = match (section, index) {
         (Section::Fontes, 0) => (
             "Adicionar fonte",
@@ -410,6 +410,42 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
             icon::PLAY,
             End::Arrow,
         ),
+        (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() => (
+            "Micro trailer no fundo",
+            "PS5ish e Xbox: um vídeo curto e mudo atrás do jogo em destaque, indo e voltando com a arte.",
+            icon::VIDEO,
+            End::Toggle(ui.ps5_video == crate::temas::VideoFundo::Micro),
+        ),
+        (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() + 2 => (
+            "Baixar intro e sons do link copiado",
+            if ui.pacote.ocupado { "Trabalhando nisso…" } else if !ui.pacote.recado.is_empty() { &ui.pacote.recado }
+                else { "Copie o link direto de um vídeo, .zip ou pacote do Playnite (.pext, .pthm) e aperte A." },
+            icon::DOWNLOAD,
+            End::Arrow,
+        ),
+        (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() + 3 => (
+            "Escolher intro e sons do PC",
+            "Um vídeo, os sons ou o pacote inteiro. Valem para o tema ligado agora.",
+            icon::LIBRARY,
+            End::Arrow,
+        ),
+        (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() + 4 => (
+            "Usar a intro e os sons baixados",
+            match (ui.pacote.intro, ui.pacote.sons > 0) {
+                (true, true) => "Este tema tem intro e sons próprios.",
+                (true, false) => "Este tema tem intro própria.",
+                (false, true) => "Este tema tem sons próprios.",
+                (false, false) => "Este tema ainda não tem nenhum.",
+            },
+            icon::PLAY,
+            End::Toggle(ui.pacote.ligado && (ui.pacote.intro || ui.pacote.sons > 0)),
+        ),
+        (Section::Temas, i) if i > crate::temas::Tema::TODOS.len() => (
+            "Trailer completo no fundo",
+            "PS5ish e Xbox: o trailer inteiro atrás do jogo. No PS5ish, com os botões de parar e de som.",
+            icon::VIDEO,
+            End::Toggle(ui.ps5_video == crate::temas::VideoFundo::Trailer),
+        ),
         (Section::Temas, i) => {
             let t = crate::temas::Tema::TODOS[i.min(crate::temas::Tema::TODOS.len() - 1)];
             (t.nome(), t.frase(), icon::APPS, End::Radio(ui.tema == t))
@@ -504,6 +540,24 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 3 => (
+            "Controle total das janelas",
+            "Com o controle em uso, app novo abre maximizado na sua tela. Na barra, o segundo X força o app a fechar.",
+            icon::MONITOR,
+            End::Toggle(ui.controle_total),
+        ),
+        (Section::Tela, i) if i > screen_choices(ui).len() + 2 => (
+            "Barra do console em todas as telas",
+            "Cada monitor com a barra das janelas dele. Na barra, Y arruma a janela e LB/RB trocam de tela.",
+            icon::MONITOR,
+            End::Toggle(ui.barras_todas),
+        ),
+        (Section::Tela, i) if i > screen_choices(ui).len() + 1 => (
+            "Barra do console",
+            "No lugar da barra do Windows nesta tela: apps abertos e fixados, pelo controle. Toque no Xbox/PS para usá-la.",
+            icon::MONITOR,
+            End::Toggle(ui.esconder_barra),
+        ),
         (Section::Tela, _) => (
             "Jogos sempre em tela cheia",
             "Na resolução da tela e sem cortes da escala do Windows; jogo aberto em janela ocupa o monitor inteiro.",
@@ -568,7 +622,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 2,
+        Section::Tela => screen_choices(ui).len() + 5,
         Section::Controle => section.actions() + ui.aparelhos.len(),
         _ => section.actions(),
     }
