@@ -66,12 +66,15 @@
 ## Validação
 
 - Testes automáticos, nenhuma falha: 840 no app, e 49, 10, 47, 6 e 5 nos outros programas.
-- Phantom Blade Zero com a Steam de verdade, a partir das marcas antigas gravadas em 16/12: a
-  arte da tela cheia (3840×1240), o fundo do PS5ish (1438×810), a arte da ficha guardada, e o
-  celular levado à capa da loja.
+- Phantom Blade Zero com a Steam de verdade, pelo código do app, a partir das marcas antigas
+  gravadas em 16/12: a arte da tela cheia (3840×1240), o fundo do PS5ish (1438×810), a arte da
+  ficha guardada, e o celular levado à capa da loja.
 - Os casos de rede dos downloads e das capas, contra servidores locais; o instalador que continuou
   rodando, com um processo de verdade; os formatos de verdade do HatchZip (RAR4 e RAR5 sólidos,
   `.7z` cortado).
-- Ainda não validado nesta versão: a porcentagem andando numa extração grande de RAR sólido (os
-  arquivos de teste são pequenos demais), e o MSI que continuou rodando depois de reabrir o
-  Tungsten: ele não grava registro, e aparece como "não terminou", como antes.
+- Instalada neste PC pelo Setup publicado, por cima da 1.19.17: o `vitrine.exe` instalado é o
+  mesmo do pacote.
+- Ainda não validado nesta versão: as telas abertas no app instalado (a arte do Phantom Blade foi
+  conferida pelos testes, não vista na tela); a porcentagem andando numa extração grande de RAR
+  sólido (os arquivos de teste são pequenos demais); e o MSI que continuou rodando depois de
+  reabrir o Tungsten: ele não grava registro, e aparece como "não terminou", como antes.
