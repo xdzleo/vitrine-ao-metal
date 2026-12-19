@@ -10,6 +10,10 @@
 //! A FOLHA tem as duas fotos do tema em cima (2560×1080 cada: a da grade, de "todos os
 //! jogos", e a da loja) e os ícones embaixo. Uma textura só, montada na primeira vez que o
 //! tema aparece e de novo só quando a altura da janela muda.
+//!
+//! OS OUTROS TEMAS usam a mesma folha (`Fotos`): no Xbox a primeira foto são as ondas; no
+//! Xbox 360 as fotos dão lugar ao fundo da NXE, ao degradê da página do jogo, às faixas de
+//! degradê e ao logotipo (ver `x360.rs`).
 
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -121,12 +125,50 @@ pub struct Lugar {
     pub px: [f32; 2],
 }
 
+/// O que vai no lugar das fotos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fotos {
+    /// As duas fotos do PS5ish.
+    Ps5ish,
+    /// As ondas verdes (`xboxish::ondas`) e a foto da loja.
+    Xbox,
+    /// As imagens da NXE (`X360`).
+    Xbox360,
+}
+
+impl Fotos {
+    pub fn do_tema(tema: crate::temas::Tema) -> Fotos {
+        match tema {
+            crate::temas::Tema::Xbox => Fotos::Xbox,
+            crate::temas::Tema::Xbox360 => Fotos::Xbox360,
+            _ => Fotos::Ps5ish,
+        }
+    }
+}
+
+/// As imagens do tema Xbox 360, onde ficaram na folha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct X360 {
+    /// O papel de parede, 16:9 (o do pacote, ou `x360::fundo_nxe`).
+    pub fundo: [f32; 4],
+    /// O degradê na diagonal da página do jogo.
+    pub verde: [f32; 4],
+    /// As faixas de cima para baixo: o cartão do menu, o painel do guia, o menu do jogo.
+    pub faixa_menu: [f32; 4],
+    pub faixa_guia: [f32; 4],
+    pub faixa_opcoes: [f32; 4],
+    /// O logotipo com 28 (a barra do alto) e com 40 (o guia), no tamanho exato da tela.
+    pub logo: [Lugar; 2],
+    /// O fundo e o logotipo vieram do pacote do tema.
+    pub do_pacote: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Onde {
     /// A altura da janela para a qual a folha foi montada.
     pub altura: u32,
-    /// No tema Xbox a primeira foto são as ondas verdes (`xboxish::ondas`).
-    pub ondas: bool,
+    pub fotos: Fotos,
+    pub x360: Option<X360>,
     pub img: [Lugar; N],
     /// A foto de fundo da grade.
     pub fundo: [f32; 4],
@@ -172,6 +214,12 @@ fn arrumar(tam: &[(u32, u32); N]) -> Option<[(u32, u32); N]> {
 /// Decodifica e reduz para `w`×`h` com o filtro Fant, já com o alfa multiplicado (reduzir
 /// antes de multiplicar deixaria a borda dos ícones com um halo escuro).
 fn reduzir(bytes: &[u8], w: u32, h: u32) -> windows::core::Result<Vec<u8>> {
+    reduzir_em(bytes, w, h, false)
+}
+
+/// Idem; `cobrir` corta o meio da imagem na proporção de `w`×`h` antes (`UniformToFill`), para
+/// uma imagem de outra proporção não sair esticada.
+fn reduzir_em(bytes: &[u8], w: u32, h: u32, cobrir: bool) -> windows::core::Result<Vec<u8>> {
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let stream = factory.CreateStream()?;
@@ -183,44 +231,148 @@ fn reduzir(bytes: &[u8], w: u32, h: u32) -> windows::core::Result<Vec<u8>> {
         pbgra.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let mut pixels = vec![0u8; (w * h * 4) as usize];
         let (fw, fh) = { let (mut a, mut b) = (0, 0); frame.GetSize(&mut a, &mut b)?; (a, b) };
-        if (fw, fh) == (w, h) {
-            pbgra.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
+        let origem: IWICBitmapSource = match recorte(fw, fh, w, h).filter(|_| cobrir) {
+            Some(r) => {
+                let clip = factory.CreateBitmapClipper()?;
+                clip.Initialize(&pbgra, &r)?;
+                clip.into()
+            }
+            None => pbgra.into(),
+        };
+        let (mut ow, mut oh) = (0, 0);
+        origem.GetSize(&mut ow, &mut oh)?;
+        if (ow, oh) == (w, h) {
+            origem.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
         } else {
             let scaler = factory.CreateBitmapScaler()?;
-            scaler.Initialize(&pbgra, w, h, WICBitmapInterpolationModeFant)?;
+            scaler.Initialize(&origem, w, h, WICBitmapInterpolationModeFant)?;
             scaler.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
         }
         Ok(pixels)
     }
 }
 
-/// Monta a folha para uma janela de `altura` linhas. Roda uma vez por tamanho de janela.
-pub fn montar(altura: u32, ondas: bool) -> Option<Folha> {
+/// O meio de uma imagem `fw`×`fh` na proporção de `w`×`h`; `None` quando já está nela.
+fn recorte(fw: u32, fh: u32, w: u32, h: u32) -> Option<WICRect> {
+    let (a, b) = (fw as u64 * h as u64, fh as u64 * w as u64);
+    if fw == 0 || fh == 0 || a.abs_diff(b) * 200 <= a.max(b) {
+        return None;
+    }
+    let (cw, ch) = if a > b { ((fh as u64 * w as u64 / h as u64) as u32, fh) } else { (fw, (fw as u64 * h as u64 / w as u64) as u32) };
+    Some(WICRect { X: ((fw - cw) / 2) as i32, Y: ((fh - ch) / 2) as i32, Width: cw.max(1) as i32, Height: ch.max(1) as i32 })
+}
+
+/// Copia um bloco BGRA `w`×`h` para a folha em (`x`, `y`).
+fn colar(bgra: &mut [u8], px: &[u8], x: u32, y: u32, w: u32, h: u32) {
+    for linha in 0..h {
+        let de = (linha * w * 4) as usize;
+        let para = (((y + linha) * W + x) * 4) as usize;
+        bgra[para..para + (w * 4) as usize].copy_from_slice(&px[de..de + (w * 4) as usize]);
+    }
+}
+
+/// O `uv` de um bloco da folha, meio pixel para dentro de cada lado: a filtragem da placa não
+/// puxa o vizinho.
+fn dentro(x: u32, y: u32, w: u32, h: u32) -> [f32; 4] {
+    let (fw, fh) = (W as f32, H as f32);
+    [(x as f32 + 0.5) / fw, (y as f32 + 0.5) / fh, ((x + w) as f32 - 0.5) / fw, ((y + h) as f32 - 0.5) / fh]
+}
+
+/// O fundo da NXE: 1920×1080, no lugar da primeira foto.
+const NXE_W: u32 = 1920;
+const NXE_H: u32 = 1080;
+/// O degradê da página do jogo, esticado na tela.
+const VERDE_W: u32 = 512;
+const VERDE_H: u32 = 288;
+/// As faixas de degradê: 8 de largura, 256 de altura.
+const FAIXA_W: u32 = 8;
+const FAIXA_H: u32 = 256;
+
+/// Põe as imagens do 360 no lugar das fotos. `fundo` e `logo`: os arquivos do pacote do tema,
+/// se houver.
+fn montar_360(bgra: &mut [u8], altura: u32, fundo: Option<&[u8]>, logo: Option<&[u8]>) -> X360 {
+    let do_pacote_fundo = fundo.and_then(|b| reduzir_em(b, NXE_W, NXE_H, true).ok());
+    let do_pacote = do_pacote_fundo.is_some();
+    let px = do_pacote_fundo.unwrap_or_else(|| crate::x360::fundo_nxe(NXE_W as usize, NXE_H as usize));
+    colar(bgra, &px, 0, 0, NXE_W, NXE_H);
+    let y = FOTO_H;
+    colar(bgra, &crate::x360::verde_diagonal(VERDE_W as usize, VERDE_H as usize), 0, y, VERDE_W, VERDE_H);
+    let faixas = [&crate::x360::FAIXA_MENU[..], &crate::x360::FAIXA_GUIA[..], &crate::x360::FAIXA_OPCOES[..]];
+    let mut uv = [[0.0; 4]; 3];
+    for (n, paradas) in faixas.into_iter().enumerate() {
+        let x = VERDE_W + 8 + n as u32 * (FAIXA_W + 4);
+        colar(bgra, &crate::x360::degrade(FAIXA_W as usize, FAIXA_H as usize, paradas), x, y, FAIXA_W, FAIXA_H);
+        uv[n] = dentro(x, y, FAIXA_W, FAIXA_H);
+    }
+    // O logotipo: 28 e 40 na régua de 1080, no tamanho exato em pixels.
+    let s = (altura as f32 / 1080.0).clamp(0.25, ESCALA_MAX);
+    let mut logos = [Lugar::default(); 2];
+    let mut x = VERDE_W + 8 + 3 * (FAIXA_W + 4) + 4;
+    let mut logo_do_pacote = logo.is_some();
+    for (n, d) in [28.0f32, 40.0].into_iter().enumerate() {
+        let lado = ((d * s).round() as u32).max(1);
+        let px = match logo.and_then(|b| reduzir_em(b, lado, lado, true).ok()) {
+            Some(px) => px,
+            None => { logo_do_pacote = false; crate::x360::orbe(lado as usize) }
+        };
+        colar(bgra, &px, x, y, lado, lado);
+        logos[n] = Lugar { uv: [x as f32 / W as f32, y as f32 / H as f32, (x + lado) as f32 / W as f32, (y + lado) as f32 / H as f32], px: [lado as f32, lado as f32] };
+        x += lado + 4;
+    }
+    X360 {
+        fundo: dentro(0, 0, NXE_W, NXE_H),
+        verde: dentro(0, y, VERDE_W, VERDE_H),
+        faixa_menu: uv[0],
+        faixa_guia: uv[1],
+        faixa_opcoes: uv[2],
+        logo: logos,
+        do_pacote: do_pacote || logo_do_pacote,
+    }
+}
+
+/// Monta a folha para uma janela de `altura` linhas. Roda uma vez por tamanho de janela (e
+/// de novo quando o tema ou o pacote dele muda).
+pub fn montar(altura: u32, fotos: Fotos) -> Option<Folha> {
+    let ler = |p: Option<std::path::PathBuf>| p.and_then(|p| std::fs::read(p).ok());
+    let (fundo, logo) = match fotos {
+        Fotos::Xbox360 => {
+            let tema = crate::temas::Tema::Xbox360;
+            (ler(crate::pacote_tema::fundo(tema)), ler(crate::pacote_tema::logo(tema)))
+        }
+        _ => (None, None),
+    };
+    montar_com(altura, fotos, fundo.as_deref(), logo.as_deref())
+}
+
+/// Idem, com os arquivos do pacote do 360 já lidos.
+pub fn montar_com(altura: u32, fotos: Fotos, fundo: Option<&[u8]>, logo: Option<&[u8]>) -> Option<Folha> {
     crate::covers::init_com();
     let tam = tamanhos(altura);
     let pos = arrumar(&tam)?;
     let mut bgra = vec![0u8; (W * H * 4) as usize];
-    for (n, foto) in [FUNDO, LOJA].into_iter().enumerate() {
-        let px = if ondas && n == 0 { crate::xboxish::ondas(W as usize, FOTO_H as usize) } else { reduzir(foto, W, FOTO_H).ok()? };
-        let de = n * (W * FOTO_H * 4) as usize;
-        bgra[de..de + px.len()].copy_from_slice(&px);
-    }
+    let x360 = match fotos {
+        Fotos::Xbox360 => Some(montar_360(&mut bgra, altura, fundo, logo)),
+        _ => {
+            for (n, foto) in [FUNDO, LOJA].into_iter().enumerate() {
+                let px = if fotos == Fotos::Xbox && n == 0 { crate::xboxish::ondas(W as usize, FOTO_H as usize) } else { reduzir(foto, W, FOTO_H).ok()? };
+                let de = n * (W * FOTO_H * 4) as usize;
+                bgra[de..de + px.len()].copy_from_slice(&px);
+            }
+            None
+        }
+    };
     let mut img = [Lugar::default(); N];
     for (i, (bytes, _, _)) in TABELA.iter().enumerate() {
         let ((w, h), (x, y)) = (tam[i], pos[i]);
         let px = reduzir(bytes, w, h).ok()?;
-        for linha in 0..h {
-            let de = (linha * w * 4) as usize;
-            let para = (((y + linha) * W + x) * 4) as usize;
-            bgra[para..para + (w * 4) as usize].copy_from_slice(&px[de..de + (w * 4) as usize]);
-        }
+        colar(&mut bgra, &px, x, y, w, h);
         img[i] = Lugar {
             uv: [x as f32 / W as f32, y as f32 / H as f32, (x + w) as f32 / W as f32, (y + h) as f32 / H as f32],
             px: [w as f32, h as f32],
         };
     }
     let foto = |n: u32| [0.0, (n * FOTO_H) as f32 / H as f32, 1.0, ((n + 1) * FOTO_H) as f32 / H as f32];
-    Some(Folha { bgra, onde: Onde { altura, ondas, img, fundo: foto(0), loja: foto(1) } })
+    Some(Folha { bgra, onde: Onde { altura, fotos, x360, img, fundo: foto(0), loja: foto(1) } })
 }
 
 #[cfg(test)]
@@ -259,7 +411,7 @@ mod tests {
 
     #[test]
     fn a_folha_sai_dos_arquivos_originais() {
-        let f = montar(1080, false).expect("folha");
+        let f = montar(1080, Fotos::Ps5ish).expect("folha");
         assert_eq!(f.bgra.len(), (W * H * 4) as usize);
         // As fotos são opacas; o canto da folha, fora de tudo, é transparente.
         assert_eq!(f.bgra[3], 255);
@@ -280,5 +432,46 @@ mod tests {
             }
         }
         assert!(opacos > 40, "a lupa tem miolo opaco: {opacos}");
+        assert!(f.onde.x360.is_none());
+    }
+
+    fn pixel(f: &Folha, uv: [f32; 4], u: f32, v: f32) -> [u8; 4] {
+        let x = ((uv[0] + (uv[2] - uv[0]) * u) * W as f32) as usize;
+        let y = ((uv[1] + (uv[3] - uv[1]) * v) * H as f32) as usize;
+        f.bgra[(y * W as usize + x) * 4..][..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn no_360_a_folha_tem_o_fundo_os_degrades_e_o_logotipo_sem_nada_da_microsoft() {
+        let f = montar_com(1080, Fotos::Xbox360, None, None).expect("folha");
+        let p = f.onde.x360.expect("as imagens do 360");
+        assert!(!p.do_pacote);
+        // O fundo calculado: verde em cima, o chão claro embaixo.
+        let alto = pixel(&f, p.fundo, 0.5, 0.1);
+        assert!(alto[1] > alto[0] && alto[1] > alto[2] && alto[3] == 255, "{alto:?}");
+        let chao = pixel(&f, p.fundo, 0.5, 0.95);
+        assert!(chao[0] > 140 && chao[0].abs_diff(chao[2]) < 6, "{chao:?}");
+        // As faixas: o cartão do menu começa no #8BC34A; o painel do guia é translúcido.
+        assert_eq!(pixel(&f, p.faixa_menu, 0.5, 0.0), [0x4a, 0xc3, 0x8b, 0xff]);
+        assert_eq!(pixel(&f, p.faixa_guia, 0.5, 0.5)[3], 0xee);
+        // O logotipo no tamanho exato da tela: 28 e 40 em 1080, 56 e 80 em 2160.
+        assert_eq!(p.logo.map(|l| l.px), [[28.0, 28.0], [40.0, 40.0]]);
+        let f4k = montar_com(2160, Fotos::Xbox360, None, None).expect("folha");
+        assert_eq!(f4k.onde.x360.unwrap().logo.map(|l| l.px), [[56.0, 56.0], [80.0, 80.0]]);
+        // Os pedaços não se tocam, e o uv fica meio pixel para dentro.
+        for uv in [p.fundo, p.verde, p.faixa_menu, p.faixa_guia, p.faixa_opcoes] {
+            assert!(uv[0] > 0.0 && uv[2] > uv[0] && uv[3] > uv[1] && uv[3] < ICONES_Y as f32 / H as f32);
+        }
+        assert!(p.faixa_opcoes[2] * (W as f32) < p.logo[0].uv[0] * W as f32);
+    }
+
+    #[test]
+    fn o_fundo_do_pacote_entra_cortado_sem_esticar() {
+        assert!(recorte(1920, 1080, 1920, 1080).is_none());
+        assert!(recorte(1080, 607, 1920, 1080).is_none(), "a foto do tema já é 16:9");
+        let r = recorte(2560, 1080, 1920, 1080).expect("21:9 corta os lados");
+        assert_eq!((r.X, r.Y, r.Width, r.Height), (320, 0, 1920, 1080));
+        let r = recorte(1024, 768, 1920, 1080).expect("4:3 corta em cima e embaixo");
+        assert_eq!((r.X, r.Width, r.Height), (0, 1024, 576));
     }
 }

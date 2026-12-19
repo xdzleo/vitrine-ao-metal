@@ -89,7 +89,7 @@ pub fn orb(list: &mut QuadList, x: f32, y: f32, d: f32) {
 /// O calor da linha por baixo, para quem escurece em cima dela. No Xbox o foco é uma chapa
 /// cinza, e não a brasa: ali nada precisa escurecer.
 fn sobre_a_brasa(focado: f32) -> f32 {
-    if crate::temas::atual() == crate::temas::Tema::Xbox { 0.0 } else { focado }
+    if crate::temas::atual().estilo_xbox() { 0.0 } else { focado }
 }
 
 /// O alternador. `v` 0..1 desliza; ligado, o trilho acende.

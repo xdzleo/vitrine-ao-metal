@@ -173,7 +173,7 @@ impl<'a> QuadList<'a> {
     /// resto tem o mesmo canto curto: botão, linha, cartão e capa saem da mesma chapa.
     fn canto(&self, w: f32, h: f32, r: f32) -> f32 {
         let s = self.forma;
-        if self.tema == crate::temas::Tema::Xbox && self.xbox > 0.0 && (w - h).abs() > 1.0 {
+        if self.tema.estilo_xbox() && self.xbox > 0.0 && (w - h).abs() > 1.0 {
             return r.min(4.0 * self.xbox);
         }
         if s <= 0.0 || ((w - h).abs() <= 1.0 && r >= w * 0.45) {
@@ -381,10 +381,12 @@ impl<'a> QuadList<'a> {
             let minimo = 40.0 * self.xbox;
             if self.xbox > 0.0 && quad.params[2] == mode::SOLID && quad.rect[2] > minimo && quad.rect[3] > minimo
                 && quad.fill[3] > 0.6 && quad.fill[0] > 0.34 && crate::temas::da_brasa(quad.fill) {
-                // O foco acende aos poucos: a borda vem com o calor da chapa.
+                // O foco acende aos poucos: a borda vem com o calor da chapa. No 360 é o botão
+                // da NXE: #44FFFFFF com a borda #9BC848.
                 let calor = ((quad.fill[0] - 0.30) / 0.70).clamp(0.0, 1.0);
-                quad.border = [0.16, 0.66, 0.24, quad.fill[3] * calor];
-                quad.fill = [0.23, 0.23, 0.23, quad.fill[3]];
+                let (borda, chapa) = if self.tema == crate::temas::Tema::Xbox360 { ([0.608, 0.784, 0.282], 0.27) } else { ([0.16, 0.66, 0.24], 0.23) };
+                quad.border = [borda[0], borda[1], borda[2], quad.fill[3] * calor];
+                quad.fill = [chapa, chapa, chapa, quad.fill[3]];
                 quad.params[1] = (3.0 * self.xbox).max(1.5);
             }
             quad.fill = crate::temas::cor_de(self.tema, quad.fill, letra);
@@ -405,7 +407,7 @@ impl<'a> QuadList<'a> {
     /// Liga o tema: a tradução das cores e os cantos como cada tela os pede.
     pub fn com_tema(&mut self, tema: crate::temas::Tema) {
         self.tema = tema;
-        self.xbox = if tema == crate::temas::Tema::Xbox { self.forma } else { 0.0 };
+        self.xbox = if tema.estilo_xbox() { self.forma } else { 0.0 };
         if tema != crate::temas::Tema::Tungsten { self.forma = 0.0; }
     }
 
@@ -449,6 +451,13 @@ impl<'a> QuadList<'a> {
     pub fn folha(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], opacidade: f32) {
         if opacidade <= 0.001 { return; }
         self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, opacidade], border: TRANSPARENT, params: [0.0, 0.0, mode::MEDIA, 3.0], uv });
+    }
+
+    /// Idem, com os cantos arredondados em `raio` (o modo de mídia recorta o canto).
+    #[allow(clippy::too_many_arguments)]
+    pub fn folha_redonda(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], opacidade: f32, raio: f32) {
+        if opacidade <= 0.001 { return; }
+        self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, opacidade], border: TRANSPARENT, params: [raio.max(0.0), 0.0, mode::MEDIA, 3.0], uv });
     }
 
     /// O logotipo do jogo (ver `logo_jogo.rs`), assentado no pé e à esquerda do retângulo.
@@ -846,7 +855,7 @@ impl Fonts {
     /// As mesmas letras, na família do tema.
     pub fn do_tema(&self, tema: crate::temas::Tema) -> Fonts {
         let mut f = *self;
-        let Some(xbox) = self.xbox.filter(|_| tema == crate::temas::Tema::Xbox) else { return f };
+        let Some(xbox) = self.xbox.filter(|_| tema.estilo_xbox()) else { return f };
         for campo in [&mut f.settings_title, &mut f.brand, &mut f.micro, &mut f.micro_bold, &mut f.tiny, &mut f.tiny_bold, &mut f.sub, &mut f.chip,
             &mut f.chip_bold, &mut f.card, &mut f.empty_title, &mut f.empty_body, &mut f.detail_title, &mut f.detail_value] {
             if let Some(n) = LETRAS_DA_CASA.iter().position(|i| i == campo) { *campo = xbox + n; }
@@ -1509,10 +1518,13 @@ pub struct UiState {
     pub tema: crate::temas::Tema,
     pub ps5: crate::ps5ish::Estado,
     pub xbox: crate::xboxish::Estado,
+    pub x360: crate::x360::Estado,
     /// A intro e os sons de fora do tema atual (ver `pacote_tema.rs`).
     pub pacote: crate::pacote_tema::Resumo,
     /// No tema Xbox, as listas embaixo da fileira, montadas com ela (`refresh_home`).
     pub xbox_grupos: Vec<(crate::listas::Prateleira, Vec<u32>)>,
+    /// No tema Xbox 360, os filtros do carrossel e os jogos de cada um (`refresh_home`).
+    pub x360_listas: Vec<(&'static str, Vec<u32>)>,
     /// Que jogos a prateleira do Início mostra (LT/RT), e os dados das listas.
     pub prateleira: crate::listas::Prateleira,
     /// A lista com que `home_games` foi montada: diferente da escolhida, falta remontar.
@@ -1725,6 +1737,7 @@ impl Default for UiState {
             precos: Default::default(),
             arte_de: 0,
             home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
+            x360: Default::default(), x360_listas: Vec::new(),
             overlay_jogo: false,
             detail_tamanho: String::new(),
             renodx: Default::default(),
@@ -1896,6 +1909,14 @@ fn compose(
             crate::xboxish::guia(list,atlas,fonts,library,ui,width,height);
             return false;
         }
+        if ui.tema==crate::temas::Tema::Xbox360 && ui.console.page==crate::console_model::Page::Home {
+            crate::x360::inicio(list,theme,atlas,fonts,library,ui,width,height);
+            return false;
+        }
+        if ui.tema==crate::temas::Tema::Xbox360 && ui.console.page==crate::console_model::Page::Quick {
+            crate::x360::guia(list,atlas,fonts,library,ui,width,height);
+            return false;
+        }
         crate::console_layout::draw(list,theme,atlas,fonts,library,ui,width,height);
         return false;
     }
@@ -1931,6 +1952,10 @@ fn compose(
         }
         if game < library.len() && ui.tema == crate::temas::Tema::Xbox {
             crate::xboxish::ficha(list, theme, atlas, fonts, library, game, ui, width, height);
+            return false;
+        }
+        if game < library.len() && ui.tema == crate::temas::Tema::Xbox360 {
+            crate::x360::ficha(list, theme, atlas, fonts, library, game, ui, width, height);
             return false;
         }
         if game < library.len() {

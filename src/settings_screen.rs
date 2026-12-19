@@ -75,7 +75,7 @@ pub fn navigate(
     }
     if accept {
         Some(ui.settings_action)
-    } else if alternate && count > 1 && section != Section::Fontes {
+    } else if alternate && count > 1 && !matches!(section, Section::Fontes | Section::Tela) {
         ui.settings_action = 1;
         Some(1)
     } else {
@@ -425,20 +425,16 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() + 3 => (
             "Escolher intro e sons do PC",
-            "Um vídeo, os sons ou o pacote inteiro. Valem para o tema ligado agora.",
+            if ui.tema == crate::temas::Tema::Xbox360 { "O pacote do tema do Playnite (.pthm) traz o fundo, o logotipo, a música e os sons da NXE." }
+                else { "Um vídeo, os sons ou o pacote inteiro. Valem para o tema ligado agora." },
             icon::LIBRARY,
             End::Arrow,
         ),
         (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() + 4 => (
-            "Usar a intro e os sons baixados",
-            match (ui.pacote.intro, ui.pacote.sons > 0) {
-                (true, true) => "Este tema tem intro e sons próprios.",
-                (true, false) => "Este tema tem intro própria.",
-                (false, true) => "Este tema tem sons próprios.",
-                (false, false) => "Este tema ainda não tem nenhum.",
-            },
+            if ui.tema == crate::temas::Tema::Xbox360 { "Usar os arquivos baixados" } else { "Usar a intro e os sons baixados" },
+            if ui.pacote.frase.is_empty() { "Este tema ainda não tem nenhum." } else { &ui.pacote.frase },
             icon::PLAY,
-            End::Toggle(ui.pacote.ligado && (ui.pacote.intro || ui.pacote.sons > 0)),
+            End::Toggle(ui.pacote.ligado && ui.pacote.tem_algo()),
         ),
         (Section::Temas, i) if i > crate::temas::Tema::TODOS.len() => (
             "Trailer completo no fundo",
@@ -616,6 +612,68 @@ pub fn linha_conta(ui: &UiState, i: usize) -> Option<LinhaConta<'_>> {
 
 pub fn screen_choices(ui: &UiState) -> &[crate::monitors::Monitor] {
     if ui.monitor_choices.is_empty() { &ui.monitors } else { &ui.monitor_choices }
+}
+
+/// Como está a tela de uma linha da seção Tela: decide o texto, a legenda e o
+/// que o A e o X fazem nela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EstadoTela {
+    /// Ligada, e é a do console: não desliga daqui (a pessoa ficaria sem imagem).
+    Console,
+    /// Ligada: o X desliga.
+    Ligada,
+    /// No cabo, mas desativada no Windows: o X liga, o A liga e usa no console.
+    Desligada,
+    /// O Windows não a enxerga agora: nada a fazer daqui, só dizer por quê.
+    Ausente,
+}
+
+pub fn estado_da_tela(ui: &UiState, i: usize) -> Option<EstadoTela> {
+    let tela = screen_choices(ui).get(i)?;
+    let console = crate::monitors::index_of(&ui.monitors, &ui.monitor_id).map(|k| ui.monitors[k].id.as_str());
+    Some(if tela.ausente {
+        EstadoTela::Ausente
+    } else if tela.width() == 0 || tela.height() == 0 {
+        EstadoTela::Desligada
+    } else if console.is_some_and(|c| c.eq_ignore_ascii_case(&tela.id)) {
+        EstadoTela::Console
+    } else {
+        EstadoTela::Ligada
+    })
+}
+
+/// A legenda do pé da tela com o foco num monitor da seção Tela.
+pub fn legenda_da_tela(estado: EstadoTela) -> &'static str {
+    match estado {
+        EstadoTela::Console => "[A] Tela do console     [B] Categorias     [DPAD] Navegar",
+        EstadoTela::Ligada => "[A] Usar no console     [X] Desligar tela     [B] Categorias     [DPAD] Navegar",
+        EstadoTela::Desligada => "[A] Ligar e usar no console     [X] Ligar tela     [B] Categorias     [DPAD] Navegar",
+        EstadoTela::Ausente => "[B] Categorias     [DPAD] Navegar",
+    }
+}
+
+/// Troca a lista de telas sem mudar a linha de verdade em foco. Ligadas vêm
+/// antes na lista: uma tela que liga, desliga ou aparece muda as outras de
+/// lugar, e o foco que ficasse no mesmo número cairia em outra tela (o A ali
+/// a faria virar a do console) ou numa opção abaixo delas.
+pub fn trocar_telas(ui: &mut UiState, novas: Vec<crate::monitors::Monitor>) {
+    let (antes, foco) = (screen_choices(ui).len(), ui.settings_action);
+    let id = screen_choices(ui).get(foco).map(|m| m.id.clone());
+    ui.monitor_choices = novas;
+    if Section::ALL.get(ui.settings_section) != Some(&Section::Tela) {
+        return;
+    }
+    let n = screen_choices(ui).len();
+    ui.settings_action = match id {
+        Some(id) => screen_choices(ui).iter().position(|m| m.id.eq_ignore_ascii_case(&id)).unwrap_or(foco.min(n.saturating_sub(1))),
+        None => (foco + n).saturating_sub(antes),
+    }
+    .min(action_count(Section::Tela, ui) - 1);
+}
+
+/// O recado de uma tela que o Windows não enxerga agora (o A e o X sobre ela).
+pub fn recado_da_ausente(nome: &str) -> String {
+    format!("O Windows não está vendo {nome} agora: ligue a tela no botão dela ou confira o cabo e a entrada")
 }
 
 pub fn action_count(section: Section, ui: &UiState) -> usize {
@@ -1012,17 +1070,23 @@ pub fn draw(
                         (aparelho_titulo.text(), screen_detail.text())
                     }
                     (Section::Tela, Some(screen)) => {
-                        if screen.width() == 0 || screen.height() == 0 {
-                            let _ = write!(screen_detail, "Conectada, mas desativada no Windows · aperte para ativar e usar no console");
-                        } else {
-                        let _ = write!(
-                            screen_detail,
-                            "{} × {} · {} Hz{}",
-                            screen.width(),
-                            screen.height(),
-                            screen.hz,
-                            if screen.primary { " · principal do Windows" } else { "" }
-                        );
+                        match estado_da_tela(ui, i) {
+                            Some(EstadoTela::Ausente) => {
+                                let _ = write!(screen_detail, "Não detectada agora · ligue a tela no botão dela ou confira o cabo e a entrada");
+                            }
+                            Some(EstadoTela::Desligada) => {
+                                let _ = write!(screen_detail, "Desligada no Windows · X liga · A liga e usa no console");
+                            }
+                            _ => {
+                                let _ = write!(
+                                    screen_detail,
+                                    "{} × {} · {} Hz{}",
+                                    screen.width(),
+                                    screen.height(),
+                                    screen.hz,
+                                    if screen.primary { " · principal do Windows" } else { "" }
+                                );
+                            }
                         }
                         (screen.name.as_str(), screen_detail.text())
                     }
@@ -1134,6 +1198,8 @@ pub fn draw(
         text_y,
         if column > 0.5 && section == Section::Fontes && ui.settings_action >= FONTES_ACTIONS {
             "[A] Atualizar fonte     [X] Remover     [B] Categorias     [DPAD] Navegar"
+        } else if let Some(estado) = estado_da_tela(ui, ui.settings_action).filter(|_| column > 0.5 && section == Section::Tela) {
+            legenda_da_tela(estado)
         } else if column > 0.5 {
             "[A] Selecionar     [B] Categorias     [DPAD] Navegar"
         } else {
@@ -1329,6 +1395,53 @@ mod tests {
         assert_eq!(ui.settings_section, Section::ALL.len() - 1);
         navigate(&mut ui, 0, 0, 0, 0, false, false, false, true);
         assert_eq!(ui.settings_section, 0);
+        assert_eq!(ui.settings_action, 0);
+    }
+
+    #[test]
+    fn x_na_secao_tela_nao_aciona_outra_linha_e_o_foco_segue_a_tela() {
+        use crate::monitors::Monitor;
+        use windows::Win32::Foundation::RECT;
+        let tela = |id: &str, ligada: bool, ausente: bool| Monitor {
+            id: id.into(),
+            name: id.into(),
+            rect: if ligada { RECT { left: 0, top: 0, right: 1920, bottom: 1080 } } else { RECT::default() },
+            primary: id == "TV",
+            ausente,
+            ..Default::default()
+        };
+        let mut ui = UiState::default();
+        ui.monitors = vec![tela("TV", true, false), tela("PC", true, false)];
+        ui.monitor_choices = vec![tela("TV", true, false), tela("PC", true, false), tela("Velha", false, true)];
+        ui.monitor_id = "TV".into();
+        ui.settings_section = Section::ALL.iter().position(|s| *s == Section::Tela).unwrap();
+        ui.settings_focus = Focus::Actions;
+        // O X não pula mais para a linha 1: o outro monitor viraria a tela do console.
+        assert_eq!(navigate(&mut ui, 0, 0, 0, 0, false, true, false, false), None);
+        assert_eq!(ui.settings_action, 0);
+        assert_eq!(estado_da_tela(&ui, 0), Some(EstadoTela::Console));
+        assert_eq!(estado_da_tela(&ui, 1), Some(EstadoTela::Ligada));
+        assert_eq!(estado_da_tela(&ui, 2), Some(EstadoTela::Ausente));
+        assert_eq!(estado_da_tela(&ui, 3), None);
+        assert!(legenda_da_tela(EstadoTela::Ligada).contains("[X] Desligar"));
+        assert!(legenda_da_tela(EstadoTela::Desligada).contains("[X] Ligar"));
+        assert!(!legenda_da_tela(EstadoTela::Console).contains("[X]"));
+        assert!(!legenda_da_tela(EstadoTela::Ausente).contains("[A]"));
+        // O PC desligou e foi para depois das ligadas: o foco vai junto com ele.
+        ui.settings_action = 1;
+        ui.monitors.truncate(1);
+        trocar_telas(&mut ui, vec![tela("TV", true, false), tela("Velha", false, true), tela("PC", false, false)]);
+        assert_eq!(ui.settings_action, 2);
+        assert_eq!(estado_da_tela(&ui, 2), Some(EstadoTela::Desligada));
+        // Numa opção abaixo das telas, o foco continua na mesma opção.
+        ui.settings_action = 3;
+        assert_eq!(action(Section::Tela, 3, &ui).label, "Jogos sempre nesta tela");
+        trocar_telas(&mut ui, vec![tela("TV", true, false), tela("PC", false, false)]);
+        assert_eq!(ui.settings_action, 2);
+        assert_eq!(action(Section::Tela, 2, &ui).label, "Jogos sempre nesta tela");
+        // A tela em foco sumiu: o foco fica entre as telas, sem cair numa opção.
+        ui.settings_action = 1;
+        trocar_telas(&mut ui, vec![tela("TV", true, false)]);
         assert_eq!(ui.settings_action, 0);
     }
 

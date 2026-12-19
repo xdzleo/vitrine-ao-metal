@@ -403,7 +403,7 @@ impl Tela<'_, '_, '_> {
 fn arte(t: &mut Tela, w: f32, h: f32) {
     let ui = t.ui;
     t.list.rect(0.0, 0.0, w, h, argb(0xff050a06), 0.0);
-    if let Some(o) = ui.ps5_folha.as_ref().filter(|o| o.ondas) {
+    if let Some(o) = ui.ps5_folha.as_ref().filter(|o| o.fotos == crate::ps5ish_folha::Fotos::Xbox) {
         let uv = o.fundo;
         t.foto(uv, 1.0);
     }

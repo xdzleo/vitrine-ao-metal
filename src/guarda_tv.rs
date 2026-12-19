@@ -106,24 +106,12 @@ unsafe extern "system" fn teclado(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT 
     CallNextHookEx(HHOOK::default(), codigo, w, l)
 }
 
-/// A barra de tarefas que está na tela `monitor` (a principal ou uma secundária).
+/// A barra de tarefas que está na tela `monitor` (a principal ou uma secundária). Pela
+/// mesma regra da guarda da barra (`barra_tarefas::barra_da_tela`): a barra desmontada de um
+/// monitor que saiu fica fora de toda tela, e pela tela "mais próxima" ela passava por esta.
 unsafe fn barra_de(monitor: HMONITOR) -> Option<HWND> {
-    struct Visita { monitor: HMONITOR, achada: Option<HWND> }
-    unsafe extern "system" fn visita(hwnd: HWND, data: LPARAM) -> BOOL {
-        let v = &mut *(data.0 as *mut Visita);
-        let mut classe = [0u16; 32];
-        let n = GetClassNameW(hwnd, &mut classe).max(0) as usize;
-        let classe = String::from_utf16_lossy(&classe[..n]);
-        if (classe == "Shell_SecondaryTrayWnd" || classe == "Shell_TrayWnd") && crate::monitors::of_window(hwnd) == v.monitor {
-            v.achada = Some(hwnd);
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
     if monitor.0.is_null() { return None; }
-    let mut v = Visita { monitor, achada: None };
-    let _ = EnumWindows(Some(visita), LPARAM(&mut v as *mut _ as isize));
-    v.achada
+    crate::barra_tarefas::barra_da_tela(monitor)
 }
 
 /// Aciona o botão Iniciar daquela barra de tarefas: abre o menu na tela dela (ou fecha, se aberto).
@@ -146,38 +134,33 @@ unsafe fn abrir_iniciar(barra: HWND) -> windows::core::Result<()> {
  * o Windows uma tela cheia sem o foco não é tela cheia: a cada toque na tecla Windows (e a
  * cada troca de janela no monitor) a barra de tarefas da TV subia por cima do jogo e
  * piscava ali (16 vezes em 40 toques, medido com o Lies of P). Escondida, não tem o que
- * subir (0 em 40). Volta quando o jogo deixa de cobrir a tela, fecha ou é minimizado, e
- * `restaurar_barras` a devolve na abertura se a Vitrine tiver caído com ela escondida. */
+ * subir (0 em 40).
+ *
+ * QUEM ESCONDE É A GUARDA DA BARRA (`barra_tarefas`), por dentro do Explorer: aqui só se
+ * anota a tela, e o laço do Tungsten a junta às que ficam sem a barra do Windows. Antes ela
+ * era escondida daqui, com `ShowWindow` de fora, brigando com o Explorer a cada volta; se a
+ * Vitrine caísse, ficava escondida até a próxima abertura. A guarda se solta sozinha quando
+ * o Tungsten some, e devolve a barra como o Explorer a queria. */
 static BARRA: AtomicUsize = AtomicUsize::new(0);
-unsafe fn barra(esconder: Option<HMONITOR>) {
-    let antes = HWND(BARRA.load(Ordering::Acquire) as *mut _);
-    match esconder {
-        Some(tv) => {
-            let Some(b) = barra_de(tv) else { return };
-            if !antes.0.is_null() && antes != b && IsWindow(antes).as_bool() { let _ = ShowWindowAsync(antes, SW_SHOWNA); }
-            BARRA.store(b.0 as usize, Ordering::Release);
-            // O Explorer a mostra de novo sozinho de vez em quando: conferida a cada volta.
-            if IsWindowVisible(b).as_bool() { let _ = ShowWindowAsync(b, SW_HIDE); }
-        }
-        None => if !antes.0.is_null() {
-            BARRA.store(0, Ordering::Release);
-            if IsWindow(antes).as_bool() && !IsWindowVisible(antes).as_bool() { let _ = ShowWindowAsync(antes, SW_SHOWNA); }
-        }
-    }
+fn barra(esconder: Option<HMONITOR>) {
+    BARRA.store(esconder.map_or(0, |m| m.0 as usize), Ordering::Release);
 }
 
-/// Mostra de novo qualquer barra de tarefas escondida. Uma barra nunca fica escondida por
-/// conta própria (a que se oculta sozinha só sai da tela), então escondida é sobra nossa.
+/// A tela da TV, enquanto o jogo a cobre: a barra de tarefas dela deve ficar escondida.
+pub fn tela_sem_barra() -> Option<HMONITOR> {
+    let m = BARRA.load(Ordering::Acquire);
+    (m != 0).then(|| HMONITOR(m as *mut _))
+}
+
+/// Na abertura e no fechamento: mostra de novo uma barra que tenha ficado escondida de fora
+/// por uma versão antiga (a Vitrine caiu com um jogo cobrindo a TV). Só a que está numa tela
+/// de verdade: a de um monitor que saiu o Explorer esconde e desmonta, e mostrá-la deixava
+/// uma barra fantasma à vista.
 pub fn restaurar_barras() {
-    unsafe extern "system" fn visita(hwnd: HWND, _: LPARAM) -> BOOL {
-        let mut classe = [0u16; 32];
-        let n = GetClassNameW(hwnd, &mut classe).max(0) as usize;
-        let classe = String::from_utf16_lossy(&classe[..n]);
-        if (classe == "Shell_TrayWnd" || classe == "Shell_SecondaryTrayWnd") && !IsWindowVisible(hwnd).as_bool() { let _ = ShowWindowAsync(hwnd, SW_SHOWNA); }
-        BOOL(1)
-    }
     BARRA.store(0, Ordering::Release);
-    unsafe { let _ = EnumWindows(Some(visita), LPARAM(0)); }
+    for (b, _) in crate::barra_tarefas::barras() {
+        unsafe { if !IsWindowVisible(b).as_bool() { let _ = ShowWindowAsync(b, SW_SHOWNA); } }
+    }
 }
 
 unsafe fn soltar(preso: &mut Option<RECT>) {

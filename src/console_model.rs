@@ -166,6 +166,10 @@ pub struct State {
     pub message: String,
     /// A energia foi aberta pelo ícone do Início, e não pelo menu rápido: o B volta lá.
     pub energia_do_inicio: bool,
+    /// A página (uma confirmação de energia, o EasyFPS) foi aberta direto por um cartão do
+    /// Início, sem lista no meio (o Menu do Xbox 360): o B e o "não" voltam ao Início. Toda
+    /// outra abertura (`open`) a desfaz.
+    pub direto_do_inicio: bool,
     /// Início com a arte do jogo na tela inteira (LB e RB).
     pub cheia: bool,
 }
@@ -179,6 +183,7 @@ impl State {
         self.confirm_yes = false;
         self.busy = false;
         self.message.clear();
+        self.direto_do_inicio = false;
     }
     /// A lista da troca de aplicativo mudou (uma janela fechou, a lista foi lida de
     /// novo): o foco fica dentro dela já, sem esperar o próximo botão. Sem isso, fechar o
@@ -195,7 +200,9 @@ impl State {
     }
     /// O "não" (ou o B) de uma confirmação: de volta à lista dela, na mesma linha.
     fn sair_da_confirmacao(&mut self, action: PowerAction) {
-        if action == PowerAction::CloseGame {
+        if self.direto_do_inicio {
+            self.open(Page::Home);
+        } else if action == PowerAction::CloseGame {
             self.open(Page::Quick);
             self.selected = quick_index(QuickItem::CloseGame);
         } else {
@@ -219,6 +226,10 @@ impl State {
             self.busy = false;
         }
         if input.back {
+            if self.direto_do_inicio && self.page != Page::Home {
+                self.open(Page::Home);
+                return None;
+            }
             match self.page {
                 Page::Home => {
                     self.cheia = false;

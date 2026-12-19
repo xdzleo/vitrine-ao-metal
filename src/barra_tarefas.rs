@@ -11,9 +11,20 @@
 //! volta. As das outras telas só são presas quando a barra do console aparece nelas também
 //! (o modo livre, ver `barra_console`).
 //!
+//! A BARRA DA TV TAMBÉM: com um jogo cobrindo a TV, `guarda_tv` pede a tela dela, e o laço
+//! a junta às desta guarda. Antes ela era escondida de fora, com `ShowWindow`, e só voltava
+//! se a próxima abertura mostrasse toda barra escondida.
+//!
 //! SEM O TUNGSTEN, A BARRA VOLTA: a DLL sabe o PID de quem a prendeu e se solta sozinha
-//! quando esse processo some; na abertura, `guarda_tv::restaurar_barras` mostra o que tiver
-//! ficado escondido.
+//! quando esse processo some, e devolve a barra como o Explorer a queria.
+//!
+//! SÓ AS BARRAS NUMA TELA DE VERDADE. O Explorer esconde a barra de um monitor que saiu e a
+//! deixa ali, desmontada, fora de toda tela. Medida pela tela "mais próxima", ela contava
+//! como uma barra da tela do console: era presa, solta e mostrada, e a abertura mostrava
+//! todas as escondidas. Em três dias foram 16 fantasmas à vista, no mesmo Explorer em que o
+//! relógio da barra principal estava parado havia três dias (essa parada não se repetiu em
+//! teste). Agora a tela de cada barra é a que ela cobre (`tela_da_barra`), e a de nenhuma
+//! tela fica como o Explorer deixou.
 //!
 //! A CÓPIA: a DLL fica carregada no Explorer até ele reiniciar. Carregada de
 //! `media/`, ela travaria o arquivo e a próxima atualização do Tungsten falharia. O Explorer
@@ -22,7 +33,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use windows::core::{s, w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -91,8 +102,37 @@ impl Largo for std::ffi::OsStr {
     }
 }
 
-/// As barras de tarefas que existem agora, com a tela de cada uma.
-fn barras() -> Vec<(HWND, windows::Win32::Graphics::Gdi::HMONITOR)> {
+/// A tela de uma barra de tarefas pelo retângulo dela: a que ela mais cobre, ou, para a que
+/// se oculta sozinha (quase inteira fora da tela), aquela em cuja borda ela encosta com o
+/// comprimento todo. Nenhuma: é a barra de um monitor que saiu, que o Explorer esconde e
+/// desmonta, e que nunca é presa nem mostrada. A DLL usa a mesma regra (`numa_tela`).
+fn tela_da_barra(r: RECT, telas: &[RECT]) -> Option<usize> {
+    if r.right <= r.left || r.bottom <= r.top {
+        return None;
+    }
+    let cobre = |t: &RECT| {
+        let largura = (r.right.min(t.right) - r.left.max(t.left)).max(0) as i64;
+        let altura = (r.bottom.min(t.bottom) - r.top.max(t.top)).max(0) as i64;
+        largura * altura
+    };
+    let maior = telas.iter().enumerate().map(|(i, t)| (i, cobre(t))).filter(|(_, a)| *a > 0).max_by_key(|(_, a)| *a);
+    if let Some((i, _)) = maior {
+        return Some(i);
+    }
+    const FOLGA: i32 = 8;
+    let deitada = r.right - r.left >= r.bottom - r.top;
+    telas.iter().position(|m| {
+        if deitada {
+            r.left == m.left && r.right == m.right && r.bottom >= m.top - FOLGA && r.top <= m.bottom + FOLGA
+        } else {
+            r.top == m.top && r.bottom == m.bottom && r.right >= m.left - FOLGA && r.left <= m.right + FOLGA
+        }
+    })
+}
+
+/// As barras de tarefas que existem agora numa tela de verdade, à vista ou não, com a tela
+/// de cada uma.
+pub fn barras() -> Vec<(HWND, windows::Win32::Graphics::Gdi::HMONITOR)> {
     unsafe extern "system" fn visita(hwnd: HWND, data: LPARAM) -> BOOL {
         let lista = &mut *(data.0 as *mut Vec<HWND>);
         let mut classe = [0u16; 32];
@@ -106,8 +146,22 @@ fn barras() -> Vec<(HWND, windows::Win32::Graphics::Gdi::HMONITOR)> {
     let mut lista: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(visita), LPARAM(&mut lista as *mut _ as isize));
-        lista.into_iter().map(|h| (h, crate::monitors::of_window(h))).collect()
+        let telas = crate::encaixe::telas();
+        let retangulos: Vec<RECT> = telas.iter().map(|t| t.tudo).collect();
+        lista
+            .into_iter()
+            .filter_map(|h| {
+                let mut r = RECT::default();
+                GetWindowRect(h, &mut r).ok()?;
+                tela_da_barra(r, &retangulos).map(|i| (h, telas[i].monitor()))
+            })
+            .collect()
     }
+}
+
+/// A barra de tarefas do Windows nesta tela (a principal ou uma secundária), se houver.
+pub fn barra_da_tela(tela: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<HWND> {
+    barras().into_iter().find(|(_, m)| *m == tela).map(|(h, _)| h)
 }
 
 /// Manda uma das duas mensagens da guarda, sem nunca esperar por um Explorer travado.
@@ -284,5 +338,29 @@ mod tests {
         let visivel = unsafe { IsWindowVisible(barra).as_bool() };
         super::soltar_tudo();
         eprintln!("antes {:?}\npresa {:?} visivel={visivel}", antes, presa);
+    }
+
+    #[test]
+    fn a_tela_de_cada_barra() {
+        use super::tela_da_barra;
+        use windows::Win32::Foundation::RECT;
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        // A TV 4K à esquerda e um monitor 1440p à direita.
+        let telas = [r(0, 0, 3840, 2160), r(3840, 0, 6400, 1440)];
+        // Barra normal, embaixo de cada tela.
+        assert_eq!(tela_da_barra(r(0, 2112, 3840, 2160), &telas), Some(0));
+        assert_eq!(tela_da_barra(r(3840, 1392, 6400, 1440), &telas), Some(1));
+        // Ocultando-se sozinha: quase toda abaixo da tela, ainda na borda e do comprimento dela.
+        assert_eq!(tela_da_barra(r(3840, 1438, 6400, 1486), &telas), Some(1));
+        // Na vertical, à esquerda da TV, oculta.
+        assert_eq!(tela_da_barra(r(-62, 0, 2, 2160), &telas), Some(0));
+        // A de um monitor que saiu: desmontada, onde ele ficava, fora de toda tela. Pela tela
+        // "mais próxima" ela contava como a do monitor ao lado.
+        assert_eq!(tela_da_barra(r(6400, 1392, 8960, 1440), &telas), None);
+        assert_eq!(tela_da_barra(r(-2560, 0, 0, 48), &telas), None);
+        // Sem tamanho.
+        assert_eq!(tela_da_barra(r(0, 2160, 3840, 2160), &telas), None);
+        // Fora da tela mas não do comprimento dela: não é a barra que se oculta.
+        assert_eq!(tela_da_barra(r(100, 2161, 2000, 2200), &telas), None);
     }
 }

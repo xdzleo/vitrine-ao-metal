@@ -33,6 +33,7 @@ mod memoria_telas;
 #[cfg(test)]
 mod teste_duas_telas;
 mod capa_ps5;
+mod cartao_360;
 mod teclado_flutuante;
 mod wake;
 mod fan_nct;
@@ -142,6 +143,7 @@ mod precos;
 mod ps5ish;
 mod ps5ish_folha;
 mod xboxish;
+mod x360;
 mod pacote_tema;
 mod conquistas_retro;
 mod arte_cheia;
@@ -565,6 +567,9 @@ struct Pending {
     foreground_changed:bool,
     /// Monitor ligado, desligado, reposicionado ou com outra resolução.
     display_changed:bool,
+    /// Um aparelho entrou ou saiu do PC (`DBT_DEVNODES_CHANGED`): pode ser uma tela
+    /// ligada no botão que o Windows deixou desativada, sem mudar o arranjo.
+    aparelhos_mudaram:bool,
     test_switch: bool,
     bridge_test:Option<input::Kind>,
     diagnostic_sequence:u64,
@@ -605,7 +610,7 @@ struct Pending {
 /// podem ter chegado durante a espera do quadro, e recolhidos aqui se perdiam (a Tungsten
 /// deixava de retomar a frente).
 fn colher(p: &mut Pending) -> Pending {
-    let avisos = Pending { foreground_changed: p.foreground_changed, display_changed: p.display_changed, ..Default::default() };
+    let avisos = Pending { foreground_changed: p.foreground_changed, display_changed: p.display_changed, aparelhos_mudaram: p.aparelhos_mudaram, ..Default::default() };
     std::mem::replace(p, avisos)
 }
 
@@ -1111,6 +1116,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_DISPLAYCHANGE => {
             PENDING.with(|p| p.borrow_mut().display_changed = true);
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        WM_DEVICECHANGE => {
+            if w.0 == DBT_DEVNODES_CHANGED as usize { PENDING.with(|p| p.borrow_mut().aparelhos_mudaram = true); }
             DefWindowProcW(hwnd, msg, w, l)
         }
         WM_TIMECHANGE | WM_POWERBROADCAST => {
@@ -3015,6 +3024,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut logo_srv: Option<logo_jogo::Servico> = None;
     // As capas quadradas da faixa do PS5ish, e as chaves pedidas à placa (ver `capa_ps5.rs`).
     let mut capa_ps5_srv: Option<capa_ps5::Servico> = None;
+    let mut cartao_srv: Option<cartao_360::Servico> = None;
     let mut ps5_pedidas: Vec<(u32, String)> = Vec::new();
     // O vídeo de fundo do PS5ish: o jogo em destaque, desde quando, e a hora de começar.
     let mut video_de = (0u32, Instant::now());
@@ -3025,6 +3035,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut folha_pedida = 0u32;
     let mut tema_da_arte = None;
     let mut folha_rx: Option<std::sync::mpsc::Receiver<ps5ish_folha::Folha>> = None;
+    // As imagens do pacote do 360 com que a folha foi montada (ver `pacote_tema::Resumo`).
+    let mut folha_imagens = 0u64;
     let mut folha_textura: Option<midia::MediaTexture> = None;
     let mut folha_soltar: Option<u64> = None;
     let mut anel_em = Instant::now();
@@ -3440,6 +3452,12 @@ unsafe fn run() -> windows::core::Result<()> {
     bateria_controle::iniciar(hwnd);
     let (power_tx,power_rx)=wake::channel::<Result<(),String>>();
     let mut clock_at=Instant::now();
+    /* A SEÇÃO TELA ABERTA RELÊ AS TELAS (ver o laço). Fora da janela: os monitores que o
+     * Windows conhece passam pelo registro, e a leitura não pode segurar um quadro. */
+    const TELAS_A_CADA:std::time::Duration=std::time::Duration::from_secs(2);
+    let (telas_tx,telas_rx)=wake::channel::<(Vec<monitors::Monitor>,Vec<monitors::Monitor>)>();
+    let mut telas_em:Option<Instant>=None;
+    let mut telas_pedidas=false;
     let mut diagnostic_ack=0u64;
     // Uma captura (`--shot`) nunca assume a janela que estiver na frente: sairia a tela
     // da ponte no lugar da que se quis conferir, e a janela da pessoa seria tomada.
@@ -4039,7 +4057,7 @@ unsafe fn run() -> windows::core::Result<()> {
     if intro_de_fora.is_some() || !quer_abertura { ps5ish::pular_abertura(&mut ui); }
     let no_ps5 = ui.tema == temas::Tema::Ps5ish;
     let mut abertura = abertura::Abertura::nova(quer_abertura && (!no_ps5 || intro_de_fora.is_some()))
-        .do_xbox(ui.tema == temas::Tema::Xbox).com_video(intro_de_fora, no_ps5);
+        .do_xbox(ui.tema.estilo_xbox()).com_video(intro_de_fora, no_ps5);
     ui.pacote = pacote_tema::resumo(ui.tema);
     if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(ui.tema)); }
     let (pacote_tx, pacote_rx) = std::sync::mpsc::channel::<(temas::Tema, Result<String, String>)>();
@@ -4054,7 +4072,7 @@ unsafe fn run() -> windows::core::Result<()> {
     if let Some(t) = shot.as_ref().and(std::env::args().skip_while(|a| a != "--abertura-em").nth(1)).and_then(|v| v.parse::<f32>().ok()).filter(|_| ui.tema == temas::Tema::Ps5ish) {
         ps5ish::congelar_abertura(&mut ui, t);
     } else if let Some(t) = shot.as_ref().and(std::env::args().skip_while(|a| a != "--abertura-em").nth(1)).and_then(|v| v.parse::<f32>().ok()) {
-        abertura = abertura::Abertura::congelada(t).do_xbox(ui.tema == temas::Tema::Xbox);
+        abertura = abertura::Abertura::congelada(t).do_xbox(ui.tema.estilo_xbox());
         let mut b = cover_array::CoverArray::fixed(&device,
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 10 },
             3, console_art::BOOT_W, console_art::BOOT_H)?;
@@ -4258,8 +4276,9 @@ unsafe fn run() -> windows::core::Result<()> {
         focus_dashboard(hwnd);
     }
 
-    // Uma barra de tarefas que ficou escondida de uma sessão anterior (a Vitrine caiu com um
-    // jogo guardado na TV) volta agora; e volta também quando a Vitrine fecha direito.
+    // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
+    // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
+    // todas como o Explorer as queria.
     struct Barras; impl Drop for Barras { fn drop(&mut self) { barra_console::destruir(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
@@ -4336,6 +4355,10 @@ unsafe fn run() -> windows::core::Result<()> {
             let mut sem_barra: Vec<_> = if quer { vec![tela_console] } else { Vec::new() };
             if quer && outras && (livre || barra_console::focada()) {
                 sem_barra = encaixe::telas().iter().map(|t| t.monitor()).collect();
+            }
+            // A da TV, com um jogo cobrindo a tela e outra pessoa no monitor (`guarda_tv`).
+            if let Some(tv) = guarda_tv::tela_sem_barra().filter(|_| !background_test && !console_test) {
+                if !sem_barra.contains(&tv) { sem_barra.push(tv); }
             }
             barra_tarefas::manter(&sem_barra);
             // A tela que some e volta (`memoria_telas`). Com outra pessoa no outro monitor, não.
@@ -4602,13 +4625,21 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.pacote.recado = feito.unwrap_or_else(|e| e);
             dirty = true;
         }
-        /* A MÚSICA DO PS5ISH: toca com o tema e o som ligados, e pausa com a janela fora de foco
-         * (um jogo aberto), como o `MuteInBackground` do Playnite. */
-        if musica_pode && ui.tema == temas::Tema::Ps5ish && ui.sound_on {
-            let na_frente = console_guard::foreground_root() == hwnd;
-            if na_frente || musica.is_some() { musica.get_or_insert_with(musica::Musica::nova).querer(na_frente); }
-        } else {
-            musica = None;
+        /* A MÚSICA DO TEMA (a do PS5ish, ou a do pacote do Xbox 360): toca com o tema e o som
+         * ligados, e pausa com a janela fora de foco (um jogo aberto), como o
+         * `MuteInBackground` do Playnite. Outra música (outro tema, outro pacote) recomeça. */
+        let fonte_da_musica = match ui.tema {
+            temas::Tema::Ps5ish => Some(musica::Fonte::Embutida),
+            temas::Tema::Xbox360 if ui.pacote.ligado => ui.pacote.musica.clone().map(musica::Fonte::Arquivo),
+            _ => None,
+        };
+        match fonte_da_musica.filter(|_| musica_pode && ui.sound_on) {
+            Some(fonte) => {
+                if musica.as_ref().is_some_and(|m| *m.fonte() != fonte) { musica = None; }
+                let na_frente = console_guard::foreground_root() == hwnd;
+                if na_frente || musica.is_some() { musica.get_or_insert_with(|| musica::Musica::de(fonte)).querer(na_frente); }
+            }
+            None => musica = None,
         }
         /* DADOS NOVOS DAS LISTAS não embaralham a grade na mão de quem está andando nela:
          * esperam quatro segundos sem toque. */
@@ -5095,7 +5126,8 @@ unsafe fn run() -> windows::core::Result<()> {
              * então a Vitrine reinicia na tela certa — mas nunca no meio de um
              * jogo, que continuaria sem dashboard por baixo. */
             ui.monitors=monitors::list();
-            ui.monitor_choices=monitor_activation::available(&ui.monitors);
+            let telas=monitor_activation::available(&ui.monitors);
+            settings_screen::trocar_telas(&mut ui,telas);
             aplicar_aparelhos(&ui);
             if let Some(screen)=monitors::chosen(&ui.monitors,&ui.monitor_id) {
                 display_mode::set_device(&screen.gdi);
@@ -5114,6 +5146,27 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             tela_dos_jogos(&ui);
             dirty=true;
+        }
+        /* TELA LIGADA NO BOTÃO. O Windows pode deixá-la desativada, sem mudar o arranjo
+         * (nenhum WM_DISPLAYCHANGE), e ela só aparecia na seção Tela ao reabrir a Tungsten.
+         * Com a seção aberta a lista é relida a cada dois segundos, e na hora quando um
+         * aparelho entra ou sai. Resposta pedida antes de uma mudança feita aqui (o X, o A,
+         * o arranjo novo) vai fora: as telas ligadas dela não batem mais com as de agora. */
+        let aparelhos_mudaram=PENDING.with(|p|std::mem::take(&mut p.borrow_mut().aparelhos_mudaram));
+        while let Ok((ativas,lista))=telas_rx.try_recv() {
+            telas_pedidas=false;
+            if ativas==ui.monitors && lista!=ui.monitor_choices { settings_screen::trocar_telas(&mut ui,lista); dirty=true; }
+        }
+        if ui.screen!=layout::Screen::Settings || layout::SettingsSection::ALL.get(ui.settings_section)!=Some(&layout::SettingsSection::Tela) {
+            telas_em=None;
+        } else if telas_pedidas {
+            // Um aparelho mudou durante a leitura: a próxima sai assim que esta chegar.
+            if aparelhos_mudaram { telas_em=None; }
+        } else if aparelhos_mudaram || telas_em.is_none_or(|t|t.elapsed()>=TELAS_A_CADA) {
+            telas_em=Some(Instant::now());
+            telas_pedidas=true;
+            let (ativas,tx)=(ui.monitors.clone(),telas_tx.clone());
+            std::thread::spawn(move||{ let lista=monitor_activation::available(&ativas); let _=tx.send((ativas,lista)); });
         }
         let mut earned_events = Vec::new();
         while let Some(aviso) = ponte_steam.aviso() { ui.status = aviso; dirty = true; }
@@ -5777,6 +5830,8 @@ unsafe fn run() -> windows::core::Result<()> {
             // O jogo em tela cheia exclusiva larga o topo sem avisar: a ordem é conferida de perto nos primeiros segundos.
             if menu_desde.is_some_and(|t|t.elapsed()<MENU_VIGIA) { wait.after(std::time::Duration::from_millis(50)); }
             if idle_seconds>0 { wait.at(wall_at_first_frame.checked_add(std::time::Duration::from_secs(idle_seconds))); }
+            // A seção Tela aberta relê as telas (a resposta acorda o laço pelo canal).
+            if !telas_pedidas { wait.at(telas_em.map(|t|t+TELAS_A_CADA)); }
             let mut handles=[HANDLE::default();4];let mut count=0;
             for handle in [Some(events.wake_handle()),worker_wake,cli_inbox.as_ref().map(download_cli::Inbox::handle),vigia_links.as_ref().map(deep_link::Vigia::handle)].into_iter().flatten() {
                 if !handle.is_invalid() { handles[count]=handle;count+=1; }
@@ -6310,7 +6365,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
                     tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,filter_prev:pending.filter_prev,filter_next:pending.filter_next,windows:ui.janelas.len(),
                 };
-                console_action=if pending.settings&&!na_troca{console_model::Action::Settings}
+                console_action=if ui.tema==temas::Tema::Xbox360&&ui.console.page==console_model::Page::Home{
+                    // O Start do 360 é o "Opções do jogo" do cartão em foco (no Menu, os ajustes).
+                    x360::chegar(&mut ui);
+                    let aberto=active_game.is_some()&&ui.home_running!=u32::MAX&&x360::jogo_em_foco(&ui)==Some(ui.home_running);
+                    x360::passo(&mut ui,entrada,pending.settings,aberto)
+                }else if pending.settings&&!na_troca{console_model::Action::Settings}
                 else if ui.tema==temas::Tema::Ps5ish&&ui.console.page==console_model::Page::Home{
                     let apertou=pending.up+pending.down+pending.left+pending.right>0||pending.accept||pending.back;
                     ps5ish::chegar(&mut ui,apertou);
@@ -6324,6 +6384,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     xboxish::passo(&mut ui,entrada,aberto)
                 }else if ui.tema==temas::Tema::Xbox&&ui.console.page==console_model::Page::Quick{
                     xboxish::passo_do_guia(&mut ui,entrada,active_game.is_some())
+                }else if ui.tema==temas::Tema::Xbox360&&ui.console.page==console_model::Page::Quick{
+                    x360::passo_do_guia(&mut ui,entrada,active_game.is_some())
                 }else{ui.console.step(entrada,ui.home_count,active_game.is_some())};
             }
             if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
@@ -6495,6 +6557,13 @@ unsafe fn run() -> windows::core::Result<()> {
                             // Jogar direto só o que está instalado: baixar passa pela escolha da versão.
                             if jogar&&lib.instalado(game as usize){detail_action=Some(layout::DetailAction::Play);}
                         }
+                    }
+                    // No 360 a página abre do botão principal (ou com as opções, pelo Start), e o B
+                    // dela volta ao carrossel, e não à biblioteca.
+                    if ui.tema==temas::Tema::Xbox360&&matches!(console_action,Action::Abrir{..}){
+                        let abriu=ui.screen==layout::Screen::Detail;
+                        x360::abriu_a_ficha(&mut ui,abriu);
+                        if abriu{ui.voltar_console=Some((layout::Screen::Detail,console_model::Page::Home,0));}
                     }
                 }
                 Action::Volume(delta)=>if let Some(audio)=&system_audio{if !audio.send(system_audio::Command::Adjust(delta)){ui.console.message="Áudio ocupado. Tente novamente.".into();}},
@@ -7647,6 +7716,33 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
             }
+            /* LIGAR E DESLIGAR UM MONITOR: X sobre ele, na seção Tela. Ligar põe a tela à
+             * direita das outras sem trocar a do console (para isso é o A); desligar nunca
+             * alcança a do console nem a última ligada (sem imagem, não haveria como
+             * religar). Um aperto basta: a tela continua na lista e o X a traz de volta. */
+            if pending.favorite
+                && layout::SettingsSection::ALL[ui.settings_section] == layout::SettingsSection::Tela
+                && ui.settings_focus == settings_screen::Focus::Actions
+            {
+                if let Some(estado) = settings_screen::estado_da_tela(&ui, ui.settings_action) {
+                    use settings_screen::EstadoTela;
+                    let tela = settings_screen::screen_choices(&ui)[ui.settings_action].clone();
+                    let console = monitors::chosen(&ui.monitors, &ui.monitor_id).map(|m| m.id).unwrap_or_default();
+                    let recado = match estado {
+                        EstadoTela::Ausente => Err(settings_screen::recado_da_ausente(&tela.name)),
+                        EstadoTela::Desligada => monitor_activation::enable(&tela.id, false)
+                            .map(|_| format!("{} ligada · A faz dela a tela do console", tela.name)),
+                        EstadoTela::Console | EstadoTela::Ligada => monitor_activation::disable(&tela.id, &console, false)
+                            .map(|_| format!("{} desligada · X liga de novo", tela.name)),
+                    };
+                    ui.catalogue_status = match recado { Ok(m) | Err(m) => m };
+                    eprintln!("tela {}: {}", tela.name, ui.catalogue_status);
+                    ui.monitors = monitors::list();
+                    let telas = monitor_activation::available(&ui.monitors);
+                    settings_screen::trocar_telas(&mut ui, telas);
+                    dirty = true;
+                }
+            }
             if let Some(e) = protecoes.tomar() { ui.seguranca = e; dirty = true; }
             let secao_antes = ui.settings_section;
             let escolhida = settings_screen::navigate(&mut ui, pending.up, pending.down,
@@ -7833,6 +7929,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.console.pick = 0;
                             ui.ps5 = Default::default();
                             ui.xbox = Default::default();
+                            ui.x360 = Default::default();
                             (ui.console.row, ui.console.selected) = (0, 0);
                             ui.ps5_video_parado = false;
                             console_layout::refresh_home(&mut ui, &lib, &order);
@@ -7841,7 +7938,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.pacote = pacote_tema::Resumo { ocupado, ..pacote_tema::resumo(*t) };
                             if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(*t)); }
                         } else if i == temas::Tema::TODOS.len() + 4 {
-                            if ui.pacote.intro || ui.pacote.sons > 0 {
+                            if ui.pacote.tem_algo() {
                                 pacote_tema::ligar(ui.tema, !ui.pacote.ligado);
                                 let (ocupado, recado) = (ui.pacote.ocupado, std::mem::take(&mut ui.pacote.recado));
                                 ui.pacote = pacote_tema::Resumo { ocupado, recado, ..pacote_tema::resumo(ui.tema) };
@@ -7890,6 +7987,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         if acao==1 {
                             ui.console_previous=layout::Screen::Settings;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.console.selected=console_model::quick_index(console_model::QuickItem::Volume);
                             xboxish::abrir_no_som(&mut ui);
+                            x360::abrir_no_som(&mut ui);
                             if let Some(audio)=&system_audio{audio.send(system_audio::Command::Refresh);}
                             continue;
                         }
@@ -7930,6 +8028,9 @@ unsafe fn run() -> windows::core::Result<()> {
                      * (o swap chain é do tamanho da tela). Com "jogos sempre
                      * nesta tela", ela vira também a principal do Windows: é
                      * onde jogos em tela cheia exclusiva abrem. */
+                    (layout::SettingsSection::Tela, row) if settings_screen::estado_da_tela(&ui, row) == Some(settings_screen::EstadoTela::Ausente) => {
+                        ui.catalogue_status = settings_screen::recado_da_ausente(&settings_screen::screen_choices(&ui)[row].name);
+                    }
                     (layout::SettingsSection::Tela, row) if row < settings_screen::screen_choices(&ui).len() => {
                         let target = settings_screen::screen_choices(&ui)[row].clone();
                         let current = monitors::chosen(&ui.monitors, &ui.monitor_id).map(|m|m.id);
@@ -8657,7 +8758,12 @@ unsafe fn run() -> windows::core::Result<()> {
          * Início, a grade e a ficha. Feitas uma vez por jogo numa thread, guardadas no cache
          * das capas e pedidas à placa como as outras. */
         {
-            let jogos: Vec<u32> = if ui.tema == temas::Tema::Tungsten { Vec::new() } else {
+            let no_360 = ui.tema == temas::Tema::Xbox360;
+            let jogos: Vec<u32> = if ui.tema == temas::Tema::Tungsten { Vec::new() } else if no_360 {
+                // No 360, o cartão (a arte de fundo com a faixa do nome) é só do carrossel, que
+                // também fica atrás do guia.
+                if ui.screen == layout::Screen::Console { x360::a_vista(&ui) } else { Vec::new() }
+            } else {
                 match ui.screen {
                     // Nos grupos do Xbox, a quadrada só para quem não tem a capa em pé.
                     layout::Screen::Console => ui.home_games[..ui.home_count.min(ui.home_games.len())].iter().copied()
@@ -8677,17 +8783,18 @@ unsafe fn run() -> windows::core::Result<()> {
                 };
                 // Jogo de console antigo tem a caixa dele; um nome igual na loja seria outro jogo.
                 if lib.source[i] == library::Source::Classics || (lib.source[i] == library::Source::Catalogue && appid == 0) { continue; }
-                pedidas.push((g, capa_ps5::chave(lib.title(i))));
+                pedidas.push((g, if no_360 { cartao_360::chave(lib.title(i)) } else { capa_ps5::chave(lib.title(i)) }));
                 pedidos.push(capa_ps5::Jogo { nome: lib.title(i).to_string(), appid });
             }
-            let novas = capa_ps5_srv.as_ref().is_some_and(capa_ps5::Servico::chegou);
+            let novas = capa_ps5_srv.as_ref().is_some_and(capa_ps5::Servico::chegou) | cartao_srv.as_ref().is_some_and(cartao_360::Servico::chegou);
             if novas {
                 cover_array.arte_nova();
             }
             let mudou = pedidas != ps5_pedidas;
             if mudou || novas {
                 if mudou && !pedidos.is_empty() && !sample_library {
-                    capa_ps5_srv.get_or_insert_with(capa_ps5::Servico::start).pedir(pedidos);
+                    if no_360 { cartao_srv.get_or_insert_with(cartao_360::Servico::start).pedir(pedidos); }
+                    else { capa_ps5_srv.get_or_insert_with(capa_ps5::Servico::start).pedir(pedidos); }
                 }
                 ui.ps5_capas.clear();
                 for (g, chave) in &pedidas {
@@ -9004,6 +9111,7 @@ unsafe fn run() -> windows::core::Result<()> {
         match ui.tema {
             temas::Tema::Ps5ish => if na_home { ps5ish::chegar(&mut ui, false); } else { ps5ish::sair(&mut ui); },
             temas::Tema::Xbox => if na_home { xboxish::chegar(&mut ui, false); } else { xboxish::sair(&mut ui); },
+            temas::Tema::Xbox360 => if na_home { x360::chegar(&mut ui); },
             temas::Tema::Tungsten => {}
         }
         // O guia do Xbox abre por cima do Início: a arte atrás dele é a mesma.
@@ -9019,6 +9127,12 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             tema_da_arte = Some(ui.tema);
         }
+        // O pacote do 360 trouxe (ou desligou) o fundo ou o logotipo: as imagens são refeitas.
+        let imagens = if ui.tema == temas::Tema::Xbox360 { ui.pacote.imagens } else { 0 };
+        if imagens != folha_imagens {
+            folha_imagens = imagens;
+            (folha_pedida, folha_rx, ui.ps5_folha) = (0, None, None);
+        }
         /* AS IMAGENS DO PS5ISH (ver `ps5ish_folha.rs`): montadas ao fundo no tamanho em pixels
          * da janela, sobem uma vez, e a memória de envio sai quando a placa terminou a cópia. */
         if no_tema {
@@ -9027,8 +9141,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 folha_pedida = linhas;
                 let (manda, rx) = std::sync::mpsc::channel();
                 folha_rx = Some(rx);
+                let fotos = ps5ish_folha::Fotos::do_tema(ui.tema);
                 let _ = std::thread::Builder::new().name("vitrine-ps5ish".into()).spawn(move || {
-                    match ps5ish_folha::montar(linhas, no_xbox) {
+                    match ps5ish_folha::montar(linhas, fotos) {
                         Some(f) => { let _ = manda.send(f); }
                         None => eprintln!("imagens do PS5ish: a folha não foi montada"),
                     }
@@ -9055,7 +9170,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
         }
-        let destaque = if !na_home {
+        let destaque = if !na_home || ui.tema == temas::Tema::Xbox360 {
+            // O carrossel do 360 não tem arte atrás: o fundo é o papel de parede.
             u32::MAX
         } else if no_xbox {
             xboxish::destaque(&ui)
@@ -9080,7 +9196,7 @@ unsafe fn run() -> windows::core::Result<()> {
         let na_ficha_do_tema = no_tema && ui.screen == layout::Screen::Detail;
         let appid_destaque = if na_ficha_do_tema && ui.detail_appid != u32::MAX { ui.detail_appid } else { appid_destaque };
         ui.home_appid = appid_destaque;
-        if (na_home || na_ficha_do_tema) && no_tema && !no_xbox && appid_destaque > 0 && ui.logo_de != appid_destaque && ui.logo_falta != appid_destaque {
+        if (na_home || na_ficha_do_tema) && no_tema && !ui.tema.estilo_xbox() && appid_destaque > 0 && ui.logo_de != appid_destaque && ui.logo_falta != appid_destaque {
             logo_srv.get_or_insert_with(logo_jogo::Servico::start).pedir(appid_destaque);
         }
         match logo_srv.as_ref().and_then(logo_jogo::Servico::pronto) {
@@ -9592,7 +9708,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 // O relógio começou agora: o som entra junto.
                 if let (Some(engine), Some(pcm)) = (sound.as_ref(), abertura_som.take().and_then(|h| h.join().ok())) {
                     let [tungsten, xbox] = pcm;
-                    engine.play_pcm(Box::leak(if ui.tema == temas::Tema::Xbox { xbox } else { tungsten }.into_boxed_slice()));
+                    engine.play_pcm(Box::leak(if ui.tema.estilo_xbox() { xbox } else { tungsten }.into_boxed_slice()));
                 }
             }
             abertura.desenhar(&mut quads, &atlas, &fonts, width as f32, height as f32, camadas);
@@ -10872,6 +10988,11 @@ fn apply_input(
             ui.jogo_ajustes = false;
             return;
         }
+        // O "Opções do jogo" do 360 fecha primeiro; aberto pelo Start do Início, o mesmo B volta
+        // ao carrossel.
+        if ui.screen == layout::Screen::Detail && ui.tema == temas::Tema::Xbox360 && x360::opcoes_abertas(ui) && !x360::fechar_opcoes(ui) {
+            return;
+        }
         if ui.screen == layout::Screen::Detail && ui.tema != temas::Tema::Tungsten && (ui.ps5.zoom || ui.detail_tab == 1) {
             if ui.detail_tab == 1 { ui.detail_tab = 0; } else { ui.ps5.zoom = false; }
             return;
@@ -10956,6 +11077,18 @@ fn apply_input(
                 return;
             }
         }
+        /* NO 360 a página tem dois botões e o menu "Opções do jogo": as setas são deles, e o A
+         * num botão vira a ação de sempre, sem andar pela lista das ações. */
+        let mut so_o_a = false;
+        if ui.tema == temas::Tema::Xbox360 && !pending.filter_prev && !pending.filter_next {
+            if ui.detail_tab == 0 {
+                let (esq, dir) = (pending.left + pending.tab_prev as u32, pending.right + pending.tab_next as u32);
+                if x360::passo_da_ficha(ui, pending.up, pending.down, esq, dir, pending.accept) { return; }
+                so_o_a = true;
+            } else if pending.accept && !(ui.achievements.is_empty() && matches!(ui.retro, conquistas_retro::Estado::PedeConta | conquistas_retro::Estado::Falhou)) {
+                return;
+            }
+        }
         if ui.tema == temas::Tema::Ps5ish && !pending.filter_prev && !pending.filter_next {
             if ui.detail_tab == 0 {
                 let daqui = ps5ish::passo_da_ficha(ui, pending.up, pending.down, pending.left + pending.tab_prev as u32, pending.right + pending.tab_next as u32, pending.accept);
@@ -10966,7 +11099,7 @@ fn apply_input(
         }
         /* LB/RB andam pela galeria (o trailer e as capturas da loja), circulando; os
          * gatilhos (LT/RT) trocam a aba de baixo: visão geral, ou as conquistas. */
-        if ui.media_count > 0 {
+        if ui.media_count > 0 && !so_o_a {
             if pending.tab_next {
                 ui.media_index = (ui.media_index + 1) % ui.media_count;
             }
@@ -10989,13 +11122,14 @@ fn apply_input(
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
          * é o que fazia o foco sumir e o botão parecer morto. */
         let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some());
-        if pending.right > 0 || pending.left > 0 {
+        let (direita, esquerda) = if so_o_a { (0, 0) } else { (pending.right, pending.left) };
+        if direita > 0 || esquerda > 0 {
             ui.apagar_armado = false;
         }
-        for _ in 0..pending.right {
+        for _ in 0..direita {
             ui.detail_action = (ui.detail_action + 1) % acoes.len();
         }
-        for _ in 0..pending.left {
+        for _ in 0..esquerda {
             ui.detail_action = (ui.detail_action + acoes.len() - 1) % acoes.len();
         }
         // A lista pode ter encolhido desde o quadro anterior — a sincronização

@@ -23,6 +23,7 @@ fn vagas(ui: &UiState) -> usize {
     match ui.tema {
         crate::temas::Tema::Ps5ish => PRATELEIRA,
         crate::temas::Tema::Xbox => crate::xboxish::VAGAS,
+        crate::temas::Tema::Xbox360 => crate::x360::VAGAS,
         crate::temas::Tema::Tungsten => CAPAS,
     }
 }
@@ -42,6 +43,9 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
     // No tema Xbox a fileira é sempre a dos recentes: as outras listas são os grupos embaixo.
     let recentes = ui.prateleira == Prateleira::Recentes || ui.tema == crate::temas::Tema::Xbox;
     ui.xbox_grupos = if ui.tema == crate::temas::Tema::Xbox { crate::xboxish::montar_grupos(ui, lib) } else { Vec::new() };
+    // No 360, os filtros do carrossel; o foco segue o jogo onde ele estiver.
+    ui.x360_listas = if ui.tema == crate::temas::Tema::Xbox360 { crate::x360::montar_listas(lib, order) } else { Vec::new() };
+    if ui.tema == crate::temas::Tema::Xbox360 { crate::x360::chegar(ui); }
     if let Some(i) = active.filter(|_| recentes) {
         ui.home_games[0] = i as u32;
         ui.home_count = 1;

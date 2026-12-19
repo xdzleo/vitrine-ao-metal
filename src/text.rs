@@ -64,13 +64,18 @@ pub struct FontKey {
 /// estrada e por isso se lê de longe, com algarismos de largura fixa. Vai dentro do
 /// executável e só existe neste processo; sem ela, o Segoe UI desenha no lugar.
 pub const FAMILIA: &str = "Tungsten Sans";
-const LETRAS: [&[u8]; 5] = [
+const LETRAS: [&[u8]; 8] = [
     include_bytes!("../assets/console/fontes/tungsten-sans-regular.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-medium.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-semibold.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-bold.ttf"),
     // A Lato Bold (OFL) dos rótulos do tema PS5ish.
     include_bytes!("../assets/console/fontes/lato-bold.ttf"),
+    // A Titillium Web (OFL) do tema Xbox 360: as cópias que vêm com o Playnite, as mesmas que
+    // o tema usa. As três se registram como a família "Titillium Web", pesos 300, 400 e 700.
+    include_bytes!("../assets/console/fontes/titillium-web-light.ttf"),
+    include_bytes!("../assets/console/fontes/titillium-web-regular.ttf"),
+    include_bytes!("../assets/console/fontes/titillium-web-bold.ttf"),
 ];
 
 /// O GDI só junta Regular e Bold numa família: os pesos do meio são famílias à parte, e
@@ -305,7 +310,10 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
         let is_symbol = key.family == Some(crate::system_icons::FONT);
         let family = if is_symbol { &symbols } else { override_family.as_ref().unwrap_or(&family) };
         // O Segoe Fluent Icons pedido pelo nome (tema PS5ish) é ícone também: os mesmos códigos.
-        let chars: &[char] = if is_symbol || key.family == Some(crate::system_icons::RESERVA) { crate::system_icons::GLYPHS } else { &chars };
+        let chars: &[char] = if is_symbol || key.family == Some(crate::system_icons::RESERVA) { crate::system_icons::GLYPHS }
+            // Os ícones dos cartões do menu do tema Xbox 360: só os emoji deles.
+            else if key.family.is_some_and(crate::x360::de_icones) { crate::x360::ICONES }
+            else { &chars };
         let mut logfont = LOGFONTW {
             lfHeight: -(key.px as i32),
             lfWeight: key.weight.gdi(),
@@ -512,6 +520,8 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
     for ch in charset() { h.update((ch as u32).to_le_bytes()); }
     h.update([0xff]);
     for ch in crate::system_icons::GLYPHS { h.update((*ch as u32).to_le_bytes()); }
+    h.update([0xfe]);
+    for ch in crate::x360::ICONES { h.update((*ch as u32).to_le_bytes()); }
     // O executável é o código que rasteriza: outra compilação, outro atlas.
     if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
         h.update(meta.len().to_le_bytes());
@@ -693,6 +703,54 @@ mod cache_tests {
             let usado = atlas.coverage.iter().rposition(|&c| c > 0).unwrap_or(0) / lado + 1;
             println!("{largura}: {usado} de {} linhas", atlas.altura);
             assert!(usado <= atlas.altura as usize);
+        }
+    }
+
+    /// A Titillium dos três pesos são três arquivos, e não um com negrito falso: o GDI acha
+    /// cada um pela família e pelo peso, como o tema Xbox 360 pede.
+    #[test]
+    fn a_titillium_tem_os_tres_pesos_de_verdade() {
+        registrar_fontes();
+        let mut cabecas = Vec::new();
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(screen);
+            ReleaseDC(None, screen);
+            for peso in [Weight::Light, Weight::Normal, Weight::Bold] {
+                let mut logfont = LOGFONTW { lfHeight: -22, lfWeight: peso.gdi(), lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
+                for (i, u) in "Titillium Web".encode_utf16().enumerate() { logfont.lfFaceName[i] = u; }
+                let font = CreateFontIndirectW(&logfont);
+                let antes = SelectObject(dc, HGDIOBJ(font.0));
+                let mut nome = [0u16; 64];
+                let n = GetTextFaceW(dc, Some(&mut nome)) as usize;
+                assert_eq!(String::from_utf16_lossy(&nome[..n.min(64)]).trim_end_matches('\0'), "Titillium Web");
+                let mut head = [0u8; 54];
+                assert_eq!(GetFontData(dc, u32::from_le_bytes(*b"head"), 0, Some(head.as_mut_ptr().cast()), head.len() as u32), 54);
+                cabecas.push(head);
+                SelectObject(dc, antes);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            let _ = DeleteDC(dc);
+        }
+        assert!(cabecas[0] != cabecas[1] && cabecas[1] != cabecas[2] && cabecas[0] != cabecas[2], "dois pesos caíram no mesmo arquivo");
+    }
+
+    /// Os emoji do menu do 360 saem com tinta: o da Segoe UI Emoji, e o que só a Segoe UI
+    /// Symbol tem.
+    #[test]
+    fn os_icones_do_menu_do_360_tem_tinta() {
+        let keys = [
+            FontKey { px: 64, weight: Weight::Normal, family: Some(crate::x360::EMOJI) },
+            FontKey { px: 64, weight: Weight::Normal, family: Some(crate::x360::SIMBOLO) },
+        ];
+        let atlas = build(&["Segoe UI"], &keys).unwrap();
+        for &ch in crate::x360::ICONES {
+            let f = atlas.font(crate::x360::fonte_do_icone(ch));
+            let g = f.glyph(ch);
+            let (x0, y0) = ((g.u0 * atlas.side as f32) as usize, (g.v0 * atlas.altura as f32) as usize);
+            let tinta: u32 = (y0..y0 + g.h as usize).flat_map(|y| (x0..x0 + g.w as usize).map(move |x| (x, y)))
+                .map(|(x, y)| atlas.coverage[y * atlas.side as usize + x] as u32).sum();
+            assert!(tinta > 64 * 255 && g.advance > 20.0, "{ch} sem tinta ({tinta}, {})", g.advance);
         }
     }
 

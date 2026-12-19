@@ -9,6 +9,14 @@
 // AQUI ELA NEM CHEGA A APARECER: a janela da barra ganha um tratador (subclass) que tira o
 // "mostrar" de toda mudança de posição antes de o Windows aplicá-la.
 //
+// AO SOLTAR, A BARRA FICA COMO O EXPLORER QUER, e não sempre à vista. O Explorer também
+// esconde barras por conta própria: a de um monitor que saiu fica escondida, fora de
+// qualquer tela e sem o conteúdo. Mostrar essas barras desmontadas deixava fantasmas à
+// vista (16 numa máquina, em três dias). Por isso a
+// guarda anota o último "mostra" ou "esconde" que alguém pediu enquanto ela segurava, e só
+// mostra de novo a barra que devia estar à vista, numa tela que existe. Fora de toda tela,
+// a guarda nem prende.
+//
 // NUNCA FICA PRESA SEM O TUNGSTEN: quem prende manda o próprio PID. A cada mudança de
 // posição a guarda confere se esse processo ainda existe; se fechou ou caiu, ela se solta
 // sozinha e devolve a barra. Nada é gravado: reiniciar o Explorer também desfaz tudo.
@@ -46,64 +54,118 @@ static void prender_modulo() {
                        reinterpret_cast<LPCWSTR>(&prender_modulo), &m);
 }
 
+// Cada barra presa: quem a prendeu, e como ela deve ficar quando for solta.
+struct Guarda {
+    HANDLE dono;
+    // O último pedido de alguém (o Explorer, quase sempre) enquanto a guarda segurava:
+    // à vista ou escondida. Começa como a barra estava ao ser presa.
+    bool a_vista;
+};
+
+// A guarda está mexendo na barra ela mesma (escondendo ao prender): isso não é pedido de
+// ninguém. Tudo aqui roda na thread da barra, então uma variável simples basta.
+static bool mexendo = false;
+
 static bool dono_vivo(HANDLE dono) {
     return dono && WaitForSingleObject(dono, 0) == WAIT_TIMEOUT;
 }
 
-static void soltar(HWND hwnd, HANDLE dono, bool mostrar);
+// A barra está numa tela que existe? A de um monitor que saiu fica fora de todas, ou sem
+// altura. A que se oculta sozinha sai quase inteira da tela, mas continua encostada numa
+// borda e do comprimento dela. A mesma regra do lado do Tungsten: `tela_da_barra`.
+static bool numa_tela(HWND hwnd) {
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r) || r.right <= r.left || r.bottom <= r.top) return false;
+    if (MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) return true;
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &info)) return false;
+    const RECT& m = info.rcMonitor;
+    const LONG folga = 8;
+    if (r.right - r.left >= r.bottom - r.top) {
+        return r.left == m.left && r.right == m.right && r.bottom >= m.top - folga && r.top <= m.bottom + folga;
+    }
+    return r.top == m.top && r.bottom == m.bottom && r.right >= m.left - folga && r.left <= m.right + folga;
+}
+
+static void soltar(HWND hwnd, Guarda* g);
 
 static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR dado) {
-    HANDLE dono = reinterpret_cast<HANDLE>(dado);
+    auto* g = reinterpret_cast<Guarda*>(dado);
     if (msg == WM_WINDOWPOSCHANGING && l) {
-        if (!dono_vivo(dono)) {
-            // O Tungsten fechou ou caiu: a barra volta, e a guarda sai do caminho.
-            LRESULT r = DefSubclassProc(hwnd, msg, w, l);
-            soltar(hwnd, dono, true);
-            return r;
+        auto* pos = reinterpret_cast<WINDOWPOS*>(l);
+        if (!mexendo) {
+            if (pos->flags & SWP_SHOWWINDOW) g->a_vista = true;
+            else if (pos->flags & SWP_HIDEWINDOW) g->a_vista = false;
         }
         // O Explorer responde primeiro e a guarda por último: ele também mexe nestes campos,
         // e desfaria o que fosse decidido antes dele.
         LRESULT r = DefSubclassProc(hwnd, msg, w, l);
-        auto* pos = reinterpret_cast<WINDOWPOS*>(l);
+        if (!dono_vivo(g->dono)) {
+            // O Tungsten fechou ou caiu: esta mudança passa como foi pedida, e a guarda sai
+            // logo depois dela, nunca no meio.
+            PostMessageW(hwnd, msg_soltar(), 0, 0);
+            return r;
+        }
         pos->flags &= ~SWP_SHOWWINDOW;
         if (IsWindowVisible(hwnd)) pos->flags |= SWP_HIDEWINDOW;
         return r;
+    }
+    if (msg == WM_SHOWWINDOW) {
+        // l == 0: um ShowWindow direto (os outros valores vêm de um dono ou pai minimizando).
+        if (l == 0 && !mexendo) g->a_vista = w != 0;
+        if (w && dono_vivo(g->dono)) return 0;
     } else if (msg == WM_TIMER && w == ID) {
         // Sem esperar alguém mexer na barra: o Tungsten caiu, ela volta em até 1 s.
-        if (!dono_vivo(dono)) soltar(hwnd, dono, true);
-        return 0;
-    } else if (msg == WM_SHOWWINDOW && w && dono_vivo(dono)) {
+        if (!dono_vivo(g->dono)) soltar(hwnd, g);
         return 0;
     } else if (msg == WM_NCDESTROY) {
         KillTimer(hwnd, ID);
         RemoveWindowSubclass(hwnd, tratador, ID);
-        if (dono) CloseHandle(dono);
+        if (g->dono) CloseHandle(g->dono);
+        HeapFree(GetProcessHeap(), 0, g);
     } else if (msg == msg_soltar()) {
-        soltar(hwnd, dono, true);
+        soltar(hwnd, g);
         return 1;
     }
     return DefSubclassProc(hwnd, msg, w, l);
 }
 
-static void soltar(HWND hwnd, HANDLE dono, bool mostrar) {
+static void soltar(HWND hwnd, Guarda* g) {
     KillTimer(hwnd, ID);
     RemoveWindowSubclass(hwnd, tratador, ID);
-    if (dono) CloseHandle(dono);
-    if (mostrar && !IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNA);
+    const bool mostrar = g->a_vista && !IsWindowVisible(hwnd) && numa_tela(hwnd);
+    if (g->dono) CloseHandle(g->dono);
+    HeapFree(GetProcessHeap(), 0, g);
+    if (mostrar) ShowWindow(hwnd, SW_SHOWNA);
 }
 
 static void prender(HWND hwnd, DWORD pid) {
     DWORD_PTR atual = 0;
     if (GetWindowSubclass(hwnd, tratador, ID, &atual)) return;  // já presa
+    // A barra de um monitor que saiu é do Explorer, e fica como ele deixou.
+    if (!numa_tela(hwnd)) return;
     HANDLE dono = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!dono) return;
-    prender_modulo();
-    if (!SetWindowSubclass(hwnd, tratador, ID, reinterpret_cast<DWORD_PTR>(dono))) {
+    auto* g = static_cast<Guarda*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Guarda)));
+    if (!g) {
         CloseHandle(dono);
         return;
     }
+    g->dono = dono;
+    g->a_vista = IsWindowVisible(hwnd) != FALSE;
+    prender_modulo();
+    if (!SetWindowSubclass(hwnd, tratador, ID, reinterpret_cast<DWORD_PTR>(g))) {
+        CloseHandle(dono);
+        HeapFree(GetProcessHeap(), 0, g);
+        return;
+    }
     SetTimer(hwnd, ID, 1000, nullptr);
-    if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
+    if (IsWindowVisible(hwnd)) {
+        mexendo = true;
+        ShowWindow(hwnd, SW_HIDE);
+        mexendo = false;
+    }
 }
 
 // O gancho: só olha as duas mensagens do Tungsten, enviadas à janela da barra.

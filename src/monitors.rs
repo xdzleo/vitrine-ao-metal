@@ -33,6 +33,10 @@ pub struct Monitor {
     pub rect: RECT,
     pub hz: u32,
     pub primary: bool,
+    /// O Windows já viu esta tela, mas não a enxerga agora (desligada no botão, em
+    /// repouso profundo, cabo solto). Só aparece nas Configurações, para a pessoa
+    /// saber dela: não dá para ligar nem usar daqui.
+    pub ausente: bool,
 }
 
 impl Monitor {
@@ -149,6 +153,7 @@ pub fn list() -> Vec<Monitor> {
                 rect,
                 hz,
                 primary,
+                ausente: false,
             }
         })
         .collect();

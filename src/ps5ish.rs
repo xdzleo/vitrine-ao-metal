@@ -99,9 +99,12 @@ pub fn escala_das_letras(width: f32, height: f32) -> f32 {
     regua(width, height).s.clamp(0.25, folha::ESCALA_MAX)
 }
 
-/// As variantes que o atlas rasteriza, na ordem de `LETRAS`.
+/// Quantas são as letras daqui. As do tema Xbox 360 (`x360::LETRAS`) vêm logo depois.
+pub(crate) const QUANTAS: usize = LETRAS.len();
+
+/// As variantes que o atlas rasteriza, na ordem de `LETRAS`, e depois as do Xbox 360.
 pub fn fontes(escala: f32) -> impl Iterator<Item = FontKey> {
-    LETRAS.into_iter().map(move |(px, weight, family)| FontKey { px: (px * escala).round().max(1.0) as u32, weight, family: Some(family) })
+    LETRAS.into_iter().chain(crate::x360::LETRAS).map(move |(px, weight, family)| FontKey { px: (px * escala).round().max(1.0) as u32, weight, family: Some(family) })
 }
 
 /* ------------------------------------------------------------------ */
