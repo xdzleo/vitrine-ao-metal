@@ -2535,16 +2535,20 @@ unsafe fn run() -> windows::core::Result<()> {
     let descriptor_size =
         device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
     mem_mark("antes das capas");
+    /* CONTADAS UMA VEZ: cada contagem lista a pasta inteira (76 mil arquivos numa
+     * biblioteca com catálogo grande, uns 50 ms cada), e eram três antes do primeiro
+     * quadro. */
+    let capas_no_disco = cover_cache.len();
     let mut cover_array = cover_array::CoverArray::new(
         &device,
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size,
         },
-        cover_cache.len() as u32,
+        capas_no_disco.min(u32::MAX as usize) as u32,
     )?;
     println!(
         "capas                       {} no cache, {} fatias reservadas",
-        cover_cache.len(),
+        capas_no_disco,
         cover_array.capacity()
     );
     mem_mark("vetor de capas");
@@ -2936,7 +2940,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* SUBIR TUDO NA ABERTURA SÓ QUANDO TUDO CABE. Com mais capas no disco que vagas, o
      * que subiria são as primeiras na ordem dos nomes dos arquivos, que nada têm a ver
      * com a tela: leitura e cópia jogadas fora, e elas sairiam na primeira rolagem. */
-    let (preloaded, preload_ms) = if cover_cache.len() as u32 > cover_array.capacity() {
+    let (preloaded, preload_ms) = if capas_no_disco > cover_array.capacity() as usize {
         (0, 0.0)
     } else {
         match storage.as_ref() {
@@ -3101,7 +3105,8 @@ unsafe fn run() -> windows::core::Result<()> {
     } else {
         std::path::PathBuf::from(prefs_download.pasta.trim())
     };
-    let installed = installed::scan_com(Some(&pasta_download));
+    // A pasta de agora e as de antes da troca: os jogos baixados nelas continuam aqui.
+    let installed = installed::scan_com(&prefs_download.pastas_de_jogos(&raiz_vitrine));
     /* AS PASTAS DE JOGOS: um processo com executável dentro delas é jogo,
      * mesmo aberto por fora da Vitrine (pela Steam, por atalho). É o que deixa
      * trazer a janela dele para a tela do console e não tratá-lo como janela

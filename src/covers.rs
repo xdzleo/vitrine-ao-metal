@@ -383,6 +383,55 @@ async fn arte_pela_loja(client: &reqwest::Client, urls: &[String]) -> Vec<(Strin
     saida
 }
 
+/// Grava a marca vazia de "não tem arte" com a data de agora.
+///
+/// GRAVAR VAZIO POR CIMA DE VAZIO NÃO MUDA A DATA no Windows: o Rust abre o que existe e
+/// corta no tamanho zero, que já era o dele, e nada foi escrito. As marcas valem pela data
+/// (a falta de capa dos Clássicos, a da arte larga e do logotipo, a da capa do PS5ish), então
+/// a marca vencida que a loja confirmava de novo continuava vencida para sempre, e cada
+/// passada perguntava de novo. A data vai à mão.
+///
+/// A MARCA TEM TEXTO, e não é mais um arquivo vazio: a vazia é das versões que ainda não
+/// perguntavam à loja pelo endereço com hash (ver `steam::artes_da_loja`), e ela deixa de
+/// valer sozinha, uma vez. Foi assim que o Phantom Blade Zero ficou sem arte larga, sem
+/// fundo e sem logotipo: a marca de 16/12 dizia "a loja não tem", e a loja tinha.
+pub(crate) fn marcar_falta(arquivo: &Path) {
+    use std::io::Write;
+    if let Ok(mut marca) = std::fs::File::create(arquivo) {
+        let _ = marca.write_all(MARCA_DE_FALTA);
+        let _ = marca.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// O que a marca de falta guarda. Não é imagem nenhuma: quem lê a arte do disco confere
+/// com `e_marca_de_falta` antes de tratar os bytes como arte.
+pub(crate) const MARCA_DE_FALTA: &[u8] = b"tungsten: a loja respondeu que nao tem esta arte\n";
+
+pub(crate) fn e_marca_de_falta(bytes: &[u8]) -> bool {
+    bytes == MARCA_DE_FALTA
+}
+
+/// Quando o conserto da arte quadrada chegou a este cache (ver `capa_bonita::compor`).
+///
+/// A ARTE DO XBOX É QUADRADA e saía achatada em 7% para caber na faixa da capa. As capas
+/// feitas antes do conserto são refeitas uma vez: a marca nasce na primeira passada desta
+/// versão, e a capa de endereço da loja da Microsoft mais velha que ela é baixada de novo.
+/// A velha continua valendo até a nova ficar pronta; rede fora, nada muda e a próxima
+/// passada tenta de novo.
+fn conserto_das_quadradas(raiz: &Path) -> Option<std::time::SystemTime> {
+    let marca = raiz.join("xbox-quadradas-1.ok");
+    if !marca.exists() {
+        std::fs::write(&marca, b"").ok()?;
+    }
+    std::fs::metadata(&marca).and_then(|m| m.modified()).ok()
+}
+
+/// A capa desta chave é da loja da Microsoft e foi feita antes de `desde`?
+fn achatada(cache: &Cache, url: &str, desde: std::time::SystemTime) -> bool {
+    url.contains("store-images.s-microsoft.com")
+        && std::fs::metadata(cache.path_for(url)).and_then(|m| m.modified()).is_ok_and(|feita| feita < desde)
+}
+
 pub async fn fetch_and_store<F>(
     urls: &[String],
     cache_root: std::path::PathBuf,
@@ -394,9 +443,14 @@ where
     F: FnMut(usize, usize),
 {
     let cache = Cache::sized(cache_root.clone(), (width * height) as usize);
+    let conserto = ((width, height) == (COVER_WIDTH, COVER_HEIGHT)).then(|| conserto_das_quadradas(&cache_root)).flatten();
+    // Pelo tamanho no disco, sem ler a arte (ver `Cache::has`). O mesmo endereço repetido na
+    // lista (duas fontes com a mesma capa) é baixado uma vez só.
+    let mut vistos = std::collections::HashSet::new();
     let pending: Vec<&String> = urls
         .iter()
-        .filter(|url| !url.is_empty() && cache.get(url).is_none())
+        .filter(|url| !url.is_empty() && vistos.insert(url.as_str()))
+        .filter(|url| !cache.has(url) || conserto.is_some_and(|desde| achatada(&cache, url, desde)))
         .collect();
 
     if pending.is_empty() {
@@ -691,6 +745,18 @@ impl Cache {
         self.path_for_packed(key).exists() || self.path_for(key).exists()
     }
 
+    /// A arte desta chave está pronta para ser usada: a comprimida existe, ou a crua tem o
+    /// tamanho de uma arte deste cache. Sem ler os bytes.
+    ///
+    /// LER PARA SABER SE EXISTE custava o arquivo inteiro. Conferir o catálogo, com 76 mil
+    /// capas no disco, lia 30 GB (23 segundos de disco no talo, com a fila de comandos das
+    /// fontes parada), e a conferência volta a cada 25 capas que a busca na loja acha. O
+    /// tamanho diz o mesmo que o `get` dizia: arquivo pela metade ou de outra versão é lixo.
+    pub fn has(&self, key: &str) -> bool {
+        self.path_for_packed(key).is_file()
+            || std::fs::metadata(self.path_for(key)).is_ok_and(|m| m.len() == self.item_bytes as u64)
+    }
+
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let packed = self.path_for_packed(key);
         if packed.exists() {
@@ -881,6 +947,98 @@ mod tests {
         cache.put("chave", &vec![0u8; COVER_BYTES]).unwrap();
         assert!(cache.get("chave").is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pasta_de_teste(nome: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vitrine-teste-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Um servidor que responde a mesma imagem a qualquer pedido e anota o caminho pedido.
+    fn servidor_de_imagem(corpo: Vec<u8>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let ouvinte = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        let pedidos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let anota = pedidos.clone();
+        std::thread::spawn(move || {
+            for conexao in ouvinte.incoming() {
+                let Ok(mut c) = conexao else { continue };
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let pedido = String::from_utf8_lossy(&buf[..n]).to_string();
+                anota.lock().unwrap().push(pedido.split_whitespace().nth(1).unwrap_or("").to_string());
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", corpo.len()).as_bytes());
+                let _ = c.write_all(&corpo);
+            }
+        });
+        (porta, pedidos)
+    }
+
+    fn baixar_capas(urls: &[String], raiz: &Path) -> usize {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(fetch_and_store(urls, raiz.to_path_buf(), COVER_WIDTH, COVER_HEIGHT, |_, _| {}))
+    }
+
+    #[test]
+    fn saber_se_a_capa_existe_nao_le_o_arquivo() {
+        let dir = pasta_de_teste("capas-has");
+        let cache = Cache::sized(dir.clone(), COVER_BYTES);
+        assert!(!cache.has("nenhuma"));
+        cache.put("pela-metade", &vec![0u8; COVER_BYTES / 2]).unwrap();
+        assert!(!cache.has("pela-metade"), "arquivo pela metade não é capa");
+        cache.put("inteira", &vec![0u8; COVER_BYTES]).unwrap();
+        assert!(cache.has("inteira"));
+        // A comprimida conta sem ser aberta.
+        std::fs::write(cache.path_for_packed("comprimida"), b"qualquer").unwrap();
+        assert!(cache.has("comprimida"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_passada_so_baixa_o_que_falta_e_uma_vez_cada() {
+        let _com = ImageCom::new();
+        let dir = pasta_de_teste("capas-passada");
+        let (porta, pedidos) = servidor_de_imagem(test_bitmap(600, 900));
+        let url = |nome: &str| format!("http://127.0.0.1:{porta}/{nome}");
+        let cache = Cache::sized(dir.clone(), COVER_BYTES);
+        cache.put(&url("pronta"), &vec![7u8; COVER_BYTES]).unwrap();
+        cache.put(&url("cortada"), &vec![7u8; 100]).unwrap();
+        let lista = vec![url("pronta"), url("cortada"), url("nova"), url("nova"), String::new()];
+        assert_eq!(baixar_capas(&lista, &dir), 2);
+        let mut vistos = pedidos.lock().unwrap().clone();
+        vistos.sort();
+        assert_eq!(vistos, ["/cortada", "/nova"], "a pronta não é pedida e a repetida vai uma vez");
+        assert!(cache.has(&url("cortada")) && cache.has(&url("nova")));
+        assert_eq!(cache.get(&url("pronta")).unwrap(), vec![7u8; COVER_BYTES], "a pronta ficou como estava");
+        // A segunda passada não pede nada.
+        assert_eq!(baixar_capas(&lista, &dir), 0);
+        assert_eq!(pedidos.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capa_quadrada_da_microsoft_de_antes_do_conserto_e_refeita_uma_vez() {
+        let _com = ImageCom::new();
+        let dir = pasta_de_teste("capas-quadradas");
+        let (porta, pedidos) = servidor_de_imagem(test_bitmap(500, 500));
+        let xbox = format!("http://127.0.0.1:{porta}/store-images.s-microsoft.com/image/apps.1");
+        let steam = format!("http://127.0.0.1:{porta}/steam/library_600x900.jpg");
+        let cache = Cache::sized(dir.clone(), COVER_BYTES);
+        for chave in [&xbox, &steam] {
+            cache.put(chave, &vec![1u8; COVER_BYTES]).unwrap();
+            let ontem = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+            std::fs::File::options().write(true).open(cache.path_for(chave)).unwrap().set_modified(ontem).unwrap();
+        }
+        let lista = vec![xbox.clone(), steam.clone()];
+        assert_eq!(baixar_capas(&lista, &dir), 1, "só a da Microsoft é refeita");
+        assert_eq!(pedidos.lock().unwrap().as_slice(), ["/store-images.s-microsoft.com/image/apps.1"]);
+        assert_ne!(cache.get(&xbox).unwrap(), vec![1u8; COVER_BYTES], "a velha foi trocada pela nova");
+        assert_eq!(baixar_capas(&lista, &dir), 0, "refeita, não volta a ser pedida");
+        assert_eq!(pedidos.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -273,8 +273,15 @@ function toast(msg, erro) {
 
 function iniciais(t) { return esc((t || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((p) => p[0]).join("").toUpperCase()); }
 function capaHtml(j) {
-  const img = j.capa ? `<img loading="lazy" decoding="async" alt="" src="${esc(j.capa)}" onerror="this.remove()">` : "";
+  const loja = j.loja ? ` data-loja="/capa-da-loja/${Number(j.loja)}"` : "";
+  const img = j.capa ? `<img loading="lazy" decoding="async" alt="" src="${esc(j.capa)}"${loja} onerror="semCapa(this)">` : "";
   return `<div class="ini">${iniciais(j.titulo)}</div>${img}`;
+}
+/* O jogo novo da Steam só tem a arte em pé no caminho com hash: o endereço fixo falha, e o
+ * Tungsten pergunta à loja onde ela está. Falhou de novo, ficam as iniciais. */
+function semCapa(img) {
+  const loja = img.dataset.loja;
+  if (loja) { delete img.dataset.loja; img.src = loja; } else img.remove();
 }
 function estadoHtml(j) {
   if (j.estado === "instalado") return `<span class="estado inst">Instalado</span>`;

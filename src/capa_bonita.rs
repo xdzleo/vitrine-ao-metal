@@ -217,7 +217,13 @@ pub fn compor(arte: &Arte) -> Vec<u8> {
     let mut cor = fundo(arte);
 
     // A arte nítida em largura cheia, centrada um pouco acima do meio.
-    let alta = (W as f32 * arte.h as f32 / arte.w as f32).min(H as f32 * 0.62);
+    let natural = W as f32 * arte.h as f32 / arte.w as f32;
+    let alta = natural.min(H as f32 * 0.62);
+    /* MAIS ALTA QUE A FAIXA (a arte quadrada do Xbox, que é a capa da conta inteira; tudo de
+     * 4:5 a quase 1:1), ela perde o mesmo tanto em cima e embaixo. Antes ela era ACHATADA
+     * para caber: 7% na quadrada, 26% na de 4:5. `janela` é quantas linhas da arte entram. */
+    let janela = arte.h as f32 * alta / natural;
+    let corte = (arte.h as f32 - janela) * 0.5;
     let centro = H as f32 * 0.40;
     let topo = (centro - alta * 0.5).max(0.0);
 
@@ -236,7 +242,8 @@ pub fn compor(arte: &Arte) -> Vec<u8> {
         }
     }
     let escala = arte.w as f32 / W as f32;
-    let escala_y = arte.h as f32 / alta;
+    // Igual a `escala`: um pixel da arte vira o mesmo tanto na largura e na altura.
+    let escala_y = janela / alta;
     // Reduzindo mais que o dobro, a média do retângulo; senão, bilinear.
     let reduz = escala > 2.0;
     let pena = (alta * 0.16).min(40.0);
@@ -259,7 +266,7 @@ pub fn compor(arte: &Arte) -> Vec<u8> {
         if opaco <= 0.0 {
             continue;
         }
-        let sy = fonte_y * escala_y;
+        let sy = corte + fonte_y * escala_y;
         for x in 0..W {
             let c = if reduz {
                 let sx = x as f32 * escala;
@@ -374,6 +381,47 @@ mod tests {
         assert_eq!(faixa_de_arte(&inteira), None);
         let lisa = vec![200u8; W * H * 4];
         assert_eq!(faixa_de_arte(&lisa), None, "sem arte nenhuma não há o que recompor");
+    }
+
+    /// Na coluna do meio da capa, o tamanho de cada faixa inteira de cor (preto ou branco)
+    /// dentro do trecho em que a arte nítida aparece sem esmaecer.
+    fn faixas_na_coluna(capa: &[u8], x: usize, de: usize, ate: usize) -> Vec<usize> {
+        let claro = |y: usize| capa[(y * W + x) * 4] > 128;
+        let mut cortes = Vec::new();
+        for y in de + 1..ate {
+            if claro(y) != claro(y - 1) {
+                cortes.push(y);
+            }
+        }
+        cortes.windows(2).map(|p| p[1] - p[0]).collect()
+    }
+
+    #[test]
+    fn a_arte_quadrada_nao_sai_achatada() {
+        // Um xadrez de casas de 48 por 48: na capa, cada casa tem que continuar quadrada.
+        let (w, h, casa) = (480usize, 480usize, 48usize);
+        let xadrez: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v = if ((i % w) / casa + (i / w) / casa) % 2 == 0 { 255 } else { 0 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let capa = compor(&Arte { rgba: &xadrez, w, h });
+        // A largura de uma casa na capa: 48 × 512/480 = 51,2.
+        let largura = casa as f32 * W as f32 / w as f32;
+        let alturas = faixas_na_coluna(&capa, W / 2 + 10, 140, 470);
+        assert!(alturas.len() >= 4, "{alturas:?}");
+        for altura in alturas {
+            assert!((altura as f32 - largura).abs() <= 1.5, "casa com {altura} de altura e {largura} de largura: a arte foi achatada");
+        }
+        // A arte larga de sempre continua inteira, sem corte nenhum.
+        let (w, h) = (960usize, 432usize);
+        let larga: Vec<u8> = (0..w * h).flat_map(|i| { let v = if ((i % w) / casa + (i / w) / casa) % 2 == 0 { 255 } else { 0 }; [v, v, v, 255] }).collect();
+        let capa = compor(&Arte { rgba: &larga, w, h });
+        let largura = casa as f32 * W as f32 / w as f32;
+        for altura in faixas_na_coluna(&capa, W / 2 + 6, 235, 380) {
+            assert!((altura as f32 - largura).abs() <= 1.5, "{altura} contra {largura}");
+        }
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub fn pedir(propria: HWND, tx: mpsc::Sender<Vec<Janela>>, atraso_ms: u64) {
         let mut lista = unsafe { listar(HWND(propria as *mut _)) };
         let cache = crate::covers::Cache::icons();
         for j in &mut lista {
-            if j.icone.is_empty() || cache.get(&j.icone).is_some() {
+            if j.icone.is_empty() || cache.has(&j.icone) {
                 continue;
             }
             let caminho = &j.icone["app-icone:".len()..];

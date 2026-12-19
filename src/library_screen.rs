@@ -690,7 +690,7 @@ fn tile(
     let ph = micro.line_height + 8.0 * s;
     // O preço, no pé da capa. Some com o trailer (o nome do jogo vai ali) e com o download.
     if library.source[game] == crate::library::Source::Catalogue && baixando > 100 && video < 1.0 {
-        if let Some(p) = ui.precos.get(&library.appid[game]) {
+        if let Some(p) = crate::precos::valendo(&ui.precos, library.appid[game]) {
             let at = list.mark();
             preco(list, theme, micro, p, x + 9.0 * s, y + h - 9.0 * s, w - 18.0 * s, s);
             list.shift_fade(at, 0.0, 0.0, 1.0 - video);

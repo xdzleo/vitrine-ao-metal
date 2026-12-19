@@ -723,7 +723,7 @@ pub async fn fetch<F: FnMut(usize, usize)>(
     let mut seen = HashSet::new();
     let pending: Vec<_> = keys
         .iter()
-        .filter(|k| is_key(k) && seen.insert(k.as_str()) && cache.get(k).is_none())
+        .filter(|k| is_key(k) && seen.insert(k.as_str()) && !cache.has(k))
         .collect();
     if pending.is_empty() { return 0; }
     let client = reqwest::Client::builder()
@@ -783,7 +783,7 @@ pub async fn fetch<F: FnMut(usize, usize)>(
         };
         let Some(bytes) = bytes else {
             if remote {
-                let _ = std::fs::write(&miss, []);
+                crate::covers::marcar_falta(&miss);
             }
             continue;
         };
@@ -816,7 +816,7 @@ pub async fn fetch<F: FnMut(usize, usize)>(
             let _ = std::fs::remove_file(&miss);
             progress(ready, pending.len());
         } else if remote {
-            let _ = std::fs::write(&miss, []);
+            crate::covers::marcar_falta(&miss);
         }
     }
     ready

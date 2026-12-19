@@ -1055,7 +1055,7 @@ fn blocos(t: &mut Tela, theme: &Theme, lib: &Library, visiveis: &[u32]) {
         if foco { focado = Some((i, x, y)); }
     }
     if let Some((i, x, y)) = focado {
-        let preco = ui.precos.get(&lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty());
+        let preco = crate::precos::valendo(&ui.precos, lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty());
         t.list.shade(x * s, (y + lado * 0.45) * s, lado * s, lado * 0.55 * s, argb(0xf2000000), 4.0 * s);
         let linhas = t.quebra(R26, lib.title(i), lado - 24.0, 2);
         let alto = t.alto(R26);
@@ -1227,7 +1227,7 @@ fn pagina_do_jogo(t: &mut Tela, lib: &Library, jogo: usize, w: f32, h: f32) {
         t.list.alvo_foco(x * s, by * s, bw * s, 80.0 * s, foco, |ui, i| { ui.ps5.secao = 0; ui.detail_action = i; }, n);
         x += bw + 14.0;
     }
-    let preco = ui.precos.get(&lib.appid[jogo]).filter(|p| !instalado && !p.agora.is_empty());
+    let preco = crate::precos::valendo(&ui.precos, lib.appid[jogo]).filter(|p| !instalado && !p.agora.is_empty());
     let mut lx = 81.0;
     if let Some(p) = preco {
         lx += t.diz(S22, lx, 932.0, &p.agora, BRANCO) + 12.0;

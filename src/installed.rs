@@ -436,7 +436,7 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
 
 /// Tudo o que está instalado, de todas as lojas conhecidas.
 pub fn scan() -> Vec<Game> {
-    scan_com(None)
+    scan_com(&[])
 }
 
 /// Um download completo ainda pode ser só um instalador ou arquivo compactado.
@@ -460,12 +460,15 @@ pub fn is_playable_local_target(target: &str) -> bool {
         && !crate::instalador::instalador_lembrado(target)
 }
 
-/// A varredura, com a pasta de downloads da Vitrine quando ela é conhecida.
-pub fn scan_com(pasta_vitrine: Option<&std::path::Path>) -> Vec<Game> {
+/// A varredura, com as pastas de downloads da Vitrine quando elas são conhecidas (a de
+/// agora e as de antes de uma troca: ver `download::Prefs::pastas_de_jogos`).
+pub fn scan_com(pastas_vitrine: &[std::path::PathBuf]) -> Vec<Game> {
     let mut out = steam_games();
     out.extend(crate::emulators::cached());
-    if let Some(pasta) = pasta_vitrine {
-        out.extend(vitrine_games(pasta));
+    if !pastas_vitrine.is_empty() {
+        for pasta in pastas_vitrine {
+            out.extend(vitrine_games(pasta));
+        }
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     }
     out

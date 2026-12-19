@@ -1374,6 +1374,10 @@ pub enum Retomada {
     Continuar { de: u64 },
     ComecarDoZero,
     Recusar(&'static str),
+    /// O arquivo do outro lado não é mais o que começou a ser baixado (outro tamanho,
+    /// outro validador). Emendar nunca: quem chama recusa, ou baixa do zero quando o
+    /// esperado veio do próprio servidor (ver `transferir`).
+    Mudou(&'static str),
 }
 
 /// Quem o arquivo do outro lado DEVERIA ser.
@@ -1427,7 +1431,7 @@ pub fn resume_action(
     if esperado.bytes > 0 {
         if let Some(total) = anunciado {
             if total != esperado.bytes {
-                return Retomada::Recusar("o arquivo do outro lado tem outro tamanho");
+                return Retomada::Mudou("o arquivo do outro lado tem outro tamanho");
             }
         }
     }
@@ -1436,7 +1440,7 @@ pub fn resume_action(
     if !esperado.validador.is_empty() {
         if let Some(atual) = validador {
             if !atual.trim().is_empty() && atual.trim() != esperado.validador {
-                return Retomada::Recusar("o arquivo do outro lado mudou");
+                return Retomada::Mudou("o arquivo do outro lado mudou");
             }
         }
     }
@@ -1465,9 +1469,14 @@ pub fn resume_action(
             Retomada::Continuar { de }
         }
         // 5. Pedimos além do fim. Se o que está no disco tem exatamente o
-        // tamanho esperado, o arquivo já está completo.
+        // tamanho esperado, o arquivo já está completo. SEM TAMANHO ESPERADO (o
+        // download direto), vale o total do `Content-Range: bytes */N` do 416: um
+        // `.parcial` completo com tamanho múltiplo de 8 MiB (o volume de 1000 MB de
+        // um `.7z.001`) pede exatamente além do fim.
         416 => {
-            if esperado.bytes > 0 && local == esperado.bytes {
+            let completo = local > 0
+                && if esperado.bytes > 0 { local == esperado.bytes } else { anunciado == Some(local) };
+            if completo {
                 Retomada::Continuar { de: local }
             } else {
                 Retomada::ComecarDoZero
@@ -1475,6 +1484,12 @@ pub fn resume_action(
         }
         _ => Retomada::Recusar("o servidor recusou"),
     }
+}
+
+/// O tamanho do arquivo inteiro segundo a resposta: o `Z` do `Content-Range`, ou o
+/// `Content-Length` de um 200 (no 206 ele é só o pedaço).
+pub fn total_da_resposta(http: u16, content_range: Option<&str>, content_length: Option<u64>) -> Option<u64> {
+    total_anunciado(content_range).or(if http == 200 { content_length } else { None }).filter(|t| *t > 0)
 }
 
 /// O `Z` de `bytes X-Y/Z`.
@@ -1661,7 +1676,7 @@ mod tests {
             None,
             None,
         );
-        assert!(matches!(r, Retomada::Recusar(_)), "{r:?}");
+        assert!(matches!(r, Retomada::Mudou(_)), "{r:?}");
 
         // Mesmo offset, mesmo total, validador diferente.
         let r = resume_action(
@@ -1673,7 +1688,7 @@ mod tests {
             None,
             Some("W/\"xyz\""),
         );
-        assert!(matches!(r, Retomada::Recusar(_)), "{r:?}");
+        assert!(matches!(r, Retomada::Mudou(_)), "{r:?}");
 
         // Tudo igual: continua.
         let r = resume_action(
@@ -1733,6 +1748,27 @@ mod tests {
             resume_action(300, &esperado, 416, None, None, None, None),
             Retomada::ComecarDoZero
         );
+    }
+
+    /// O 416 do download direto, que não sabe o tamanho: o `Content-Range: bytes */N`
+    /// diz. Completo, só falta o nome; maior que o arquivo, do zero (e nunca o corpo do
+    /// 416 no lugar do jogo).
+    #[test]
+    fn quatrocentos_e_dezesseis_sem_tamanho_esperado() {
+        let nada = Esperado::default();
+        let oito = 8 * 1024 * 1024;
+        assert_eq!(
+            resume_action(oito, &nada, 416, Some(&format!("bytes */{oito}")), Some(120), None, None),
+            Retomada::Continuar { de: oito }
+        );
+        assert_eq!(resume_action(oito, &nada, 416, Some("bytes */100"), Some(120), None, None), Retomada::ComecarDoZero);
+        assert_eq!(resume_action(oito, &nada, 416, None, Some(120), None, None), Retomada::ComecarDoZero);
+        assert_eq!(resume_action(0, &nada, 416, Some("bytes */0"), None, None, None), Retomada::ComecarDoZero);
+        // O total da resposta: do `Content-Range`, ou do `Content-Length` só no 200.
+        assert_eq!(total_da_resposta(206, Some("bytes 10-99/100"), Some(90)), Some(100));
+        assert_eq!(total_da_resposta(200, None, Some(100)), Some(100));
+        assert_eq!(total_da_resposta(206, None, Some(90)), None);
+        assert_eq!(total_da_resposta(416, Some("bytes */100"), Some(30)), Some(100));
     }
 
     /* ---------------- escalonador ---------------- */

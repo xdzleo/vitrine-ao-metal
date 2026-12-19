@@ -102,13 +102,15 @@ fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
                 // Não saiu no PlayStation (ou a loja não respondeu): a montada da Steam. Com a
                 // loja fora do ar nada é gravado, e a próxima abertura tenta de novo.
                 Ok(None) => {
-                    let montada = (jogo.appid > 0).then(|| {
-                        let arte = rt.block_on(crate::arte_cheia::arte(&cliente, &pasta, jogo.appid, None, false))?;
-                        let logo = rt.block_on(crate::logo_jogo::logo(&cliente, &pasta, jogo.appid))?;
-                        compor(&arte, &logo)
-                    }).flatten();
-                    if montada.is_none() {
-                        let _ = std::fs::write(&marca, b"");
+                    let (montada, certeza) = montar(jogo.appid, |appid| {
+                        let arte = rt.block_on(crate::arte_cheia::arte(&cliente, &pasta, appid, None, false));
+                        let logo = arte.as_ref().and_then(|_| rt.block_on(crate::logo_jogo::logo(&cliente, &pasta, appid)));
+                        (arte, logo)
+                    }, &pasta);
+                    // Só a resposta da loja marca "sem capa" por duas semanas. A rede caída
+                    // no meio da montada não: a próxima abertura tenta de novo.
+                    if montada.is_none() && certeza {
+                        crate::covers::marcar_falta(&marca);
                     }
                     montada
                 }
@@ -241,6 +243,32 @@ fn quadrar(icone: &[u8]) -> Option<Vec<u8>> {
 /* ------------------------------------------------------------------ */
 /* A montada com a arte da Steam                                      */
 /* ------------------------------------------------------------------ */
+
+/// A montada do jogo que não saiu no PlayStation, e se a falta dela é CERTA.
+///
+/// `buscar` traz a arte larga e o logotipo (do disco ou da rede). Faltando um dos dois, só é
+/// certo que não há capa quando a loja respondeu que não tem: a marca no disco (ver
+/// `arte_cheia::no_disco`). ANTES, qualquer falha valia como resposta, e um tropeço da rede
+/// deixava o jogo sem a capa quadrada por quatorze dias.
+fn montar(appid: u32, buscar: impl FnOnce(u32) -> (Option<Vec<u8>>, Option<Vec<u8>>), pasta: &std::path::Path) -> (Option<Vec<u8>>, bool) {
+    if appid == 0 {
+        return (None, true);
+    }
+    match buscar(appid) {
+        (Some(arte), Some(logo)) => {
+            let capa = compor(&arte, &logo);
+            let certeza = capa.is_none();
+            (capa, certeza)
+        }
+        _ => {
+            // A marca vencida não conta: se a loja não foi perguntada de novo agora, não se sabe.
+            let a_loja_disse = [format!("arte-{appid}.jpg"), format!("logo-{appid}.png")]
+                .iter()
+                .any(|nome| crate::arte_cheia::no_disco(&pasta.join(nome)) == crate::arte_cheia::NoDisco::Falta);
+            (None, a_loja_disse)
+        }
+    }
+}
 
 /// A arte larga cobrindo o quadrado (e esticada nas sobras de cima e de baixo, que a faixa
 /// não mostra), a sombra no pé e o logotipo. RGBA de W×H.
@@ -386,6 +414,37 @@ mod testes {
                 let _ = std::fs::write(PathBuf::from(dir).join(format!("{}.png", crate::steam::chave(nome))), b);
             }
         }
+    }
+
+    #[test]
+    fn so_a_resposta_da_loja_marca_sem_capa() {
+        crate::covers::init_com();
+        let pasta = std::env::temp_dir().join(format!("vitrine-teste-ps5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pasta);
+        std::fs::create_dir_all(&pasta).unwrap();
+        let nada = |_: u32| (None, None);
+        // Sem número da Steam não há montada: certo.
+        assert_eq!(montar(0, nada, &pasta), (None, true));
+        // A rede caiu (nenhuma marca no disco): não se sabe, nada é marcado.
+        assert_eq!(montar(7, nada, &pasta), (None, false));
+        // A marca vazia das versões antigas não vale: elas não perguntavam à loja pelo
+        // endereço com hash.
+        std::fs::write(pasta.join("logo-7.png"), b"").unwrap();
+        assert_eq!(montar(7, nada, &pasta), (None, false));
+        // A loja respondeu que não tem o logotipo: agora é certo.
+        crate::covers::marcar_falta(&pasta.join("logo-7.png"));
+        assert_eq!(montar(7, nada, &pasta), (None, true));
+        // A marca vencida não conta como resposta.
+        let velha = std::time::SystemTime::now() - crate::arte_cheia::SEM_ARTE_VALE - Duration::from_secs(60);
+        std::fs::File::options().write(true).open(pasta.join("logo-7.png")).unwrap().set_modified(velha).unwrap();
+        assert_eq!(montar(7, nada, &pasta), (None, false));
+        // As duas chegaram: a montada sai, e arte estragada é falta certa.
+        let arte = png(1920, 620, |_, _| [40, 80, 160, 255]);
+        let logo = png(80, 40, |x, _| if x > 10 { [255, 255, 255, 255] } else { [0, 0, 0, 0] });
+        let (capa, certeza) = montar(8, |_| (Some(arte.clone()), Some(logo.clone())), &pasta);
+        assert!(capa.is_some_and(|c| c.len() == W * H * 4) && !certeza);
+        assert_eq!(montar(8, |_| (Some(b"lixo".to_vec()), Some(logo.clone())), &pasta), (None, true));
+        let _ = std::fs::remove_dir_all(&pasta);
     }
 
     #[test]

@@ -280,11 +280,13 @@ impl Library {
     /// qualquer coisa que aponte para uma posição, e a ordem é só de exibição.
     pub fn sorted_by_title(&self) -> Vec<u32> {
         let mut order: Vec<u32> = (0..self.len() as u32).collect();
-        order.sort_by(|&a, &b| {
-            self.title(a as usize)
-                .to_ascii_lowercase()
-                .cmp(&self.title(b as usize).to_ascii_lowercase())
-        });
+        /* O NOME EM MINÚSCULAS É FEITO UMA VEZ POR JOGO, e não dentro da comparação. Lá
+         * dentro eram duas cópias por comparação, e com o catálogo inteiro são dois milhões
+         * de comparações. Medido com cem mil nomes: 692 ms antes, 69 agora (build de teste),
+         * e a grade parava esse tempo toda vez que a lista era refeita (catálogo publicado,
+         * download que começa ou termina, conta do Xbox). A ordem é a mesma, e continua
+         * estável. */
+        order.sort_by_cached_key(|&i| self.title(i as usize).to_ascii_lowercase());
         order
     }
 
@@ -527,6 +529,50 @@ impl Library {
     pub fn target(&self, index: usize) -> &str {
         let (start, end) = self.target_span[index];
         &self.target_keys[start as usize..end as usize]
+    }
+}
+
+#[cfg(test)]
+mod ordem_por_nome {
+    use super::*;
+
+    /// A ordem de antes, com a comparação que copiava os dois nomes a cada vez.
+    fn como_era(lib: &Library) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..lib.len() as u32).collect();
+        order.sort_by(|&a, &b| lib.title(a as usize).to_ascii_lowercase().cmp(&lib.title(b as usize).to_ascii_lowercase()));
+        order
+    }
+
+    #[test]
+    fn a_ordem_e_a_mesma_de_antes_e_o_catalogo_grande_nao_para_a_grade() {
+        let mut lib = Library::default();
+        for nome in ["Hades", "hades", "HADES", "Ábaco", "abaco", "Zelda", "", "10 Second Ninja", "2048", "Éden", "Hades II", "hades ii"] {
+            lib.push(nome, Source::Catalogue, 0, 0);
+        }
+        assert_eq!(lib.sorted_by_title(), como_era(&lib), "empates na ordem de entrada, como antes");
+
+        // O tamanho do catálogo de verdade.
+        let mut grande = Library::default();
+        let mut semente = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..100_000 {
+            let mut nome = String::new();
+            for _ in 0..(8 + (semente % 24) as usize) {
+                semente ^= semente << 13;
+                semente ^= semente >> 7;
+                semente ^= semente << 17;
+                nome.push((b"abcdefgh ABCDEFGH:0123"[(semente % 22) as usize]) as char);
+            }
+            grande.push(&nome, Source::Catalogue, 0, 0);
+        }
+        let inicio = std::time::Instant::now();
+        let nova = grande.sorted_by_title();
+        let agora = inicio.elapsed();
+        let inicio = std::time::Instant::now();
+        let velha = como_era(&grande);
+        let antes = inicio.elapsed();
+        assert_eq!(nova, velha);
+        eprintln!("ordem por nome de 100 mil: {agora:?} agora, {antes:?} antes");
+        assert!(agora < antes, "{agora:?} contra {antes:?}");
     }
 }
 

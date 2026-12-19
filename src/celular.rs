@@ -404,6 +404,7 @@ fn atender(conexao: TcpStream, chave: &str, envia: &mpsc::Sender<(Pedido, mpsc::
         ("GET", "/api/capturas") => return json(&conexao, "200 OK", &capturas_json()),
         ("GET", c) if c.starts_with("/captura/") => return servir_captura(&conexao, &c["/captura/".len()..]),
         ("GET", c) if c.starts_with("/miniatura/") => return servir_miniatura(&conexao, &c["/miniatura/".len()..]),
+        ("GET", c) if c.starts_with("/capa-da-loja/") => return servir_capa_da_loja(&conexao, &c["/capa-da-loja/".len()..]),
         ("GET", "/api/agora") => Pedido::Agora,
         // O gerenciador de tarefas não passa pela tela: lê e encerra direto (ver `processos.rs`).
         ("GET", "/api/processos") => return json(&conexao, "200 OK", &crate::processos::listar()),
@@ -467,14 +468,66 @@ pub fn pode_baixar(lib: &crate::library::Library, i: usize) -> bool {
     }
 }
 
+/// O número da Steam de um endereço fixo da arte em pé (`…/steam/apps/{n}/library_600x900.jpg`),
+/// ou 0. Com ele a página sabe a quem pedir a arte quando o endereço fixo falha (ver
+/// `servir_capa_da_loja`).
+fn numero_da_capa_fixa(url: &str) -> u32 {
+    url.strip_suffix("/library_600x900.jpg").and_then(|r| r.rsplit_once("/steam/apps/")).and_then(|(_, n)| n.parse().ok()).unwrap_or(0)
+}
+
 /// Um jogo da biblioteca como o celular o desenha.
 pub fn jogo_json(lib: &crate::library::Library, i: usize) -> serde_json::Value {
     let estado = if lib.instalado(i) { "instalado" } else if lib.baixando[i] <= 100 { "baixando" } else { "" };
+    let capa = capa(lib, i);
     serde_json::json!({
         "i": i, "titulo": lib.title(i), "fonte": lib.source[i].label(), "estado": estado,
         "pct": if lib.baixando[i] <= 100 { lib.baixando[i] } else { 0 },
-        "capa": capa(lib, i), "pode_baixar": pode_baixar(lib, i),
+        "loja": numero_da_capa_fixa(&capa), "capa": capa, "pode_baixar": pode_baixar(lib, i),
     })
+}
+
+/// A arte em pé que a loja dá para o jogo, para a página que não achou a do endereço fixo.
+///
+/// O JOGO NOVO SÓ TEM A ARTE NO CAMINHO COM HASH (ver `steam::artes_da_loja`): o Tungsten
+/// acha a do Phantom Blade Zero pela loja e a guarda no cache dele, mas o celular busca a
+/// capa sozinho, no endereço fixo, e ficava com as iniciais. Aqui a loja é perguntada uma
+/// vez por jogo enquanto o Tungsten está aberto, e a página vai para onde ela disse.
+fn servir_capa_da_loja(conexao: &TcpStream, numero: &str) -> std::io::Result<()> {
+    static ACHADAS: std::sync::Mutex<Option<std::collections::HashMap<u32, Option<String>>>> = std::sync::Mutex::new(None);
+    let Some(appid) = numero.parse::<u32>().ok().filter(|n| *n > 0) else {
+        return responder(conexao, "404 Not Found", "text/plain", "", b"sem capa");
+    };
+    let guardada = ACHADAS.lock().ok().and_then(|a| a.as_ref()?.get(&appid).cloned());
+    let achada = match guardada {
+        Some(achada) => achada,
+        None => {
+            let perguntar = || -> Result<Option<String>, ()> {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| ())?;
+                let cliente = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(8))
+                    .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .map_err(|_| ())?;
+                let achadas = rt.block_on(crate::steam::arte_na_loja(&cliente, appid, &crate::steam::CHAVES_DA_CAPA))?;
+                // O endereço vai num cabeçalho: nada de quebra de linha vinda de fora.
+                Ok(achadas.into_iter().flatten().find(|u| !u.chars().any(char::is_control)))
+            };
+            match perguntar() {
+                Ok(achada) => {
+                    if let Ok(mut a) = ACHADAS.lock() {
+                        a.get_or_insert_with(Default::default).insert(appid, achada.clone());
+                    }
+                    achada
+                }
+                // A loja não respondeu: nada guardado, o próximo pedido pergunta de novo.
+                Err(()) => None,
+            }
+        }
+    };
+    match achada {
+        Some(url) => responder(conexao, "302 Found", "text/plain", &format!("Location: {url}\r\n"), b""),
+        None => responder(conexao, "404 Not Found", "text/plain", "", b"sem capa"),
+    }
 }
 
 /// Uma linha da tela de Downloads como o celular a desenha. O id vai como texto: 64 bits
@@ -673,6 +726,53 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_capa_fixa_da_steam_diz_o_numero() {
+        assert_eq!(numero_da_capa_fixa("https://cdn.cloudflare.steamstatic.com/steam/apps/4115450/library_600x900.jpg"), 4115450);
+        assert_eq!(numero_da_capa_fixa("https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/570/library_600x900.jpg"), 570);
+        // A do caminho com hash já é a da loja; as de fora da Steam não têm número.
+        assert_eq!(numero_da_capa_fixa("https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/4115450/471e7785/library_capsule.jpg"), 0);
+        assert_eq!(numero_da_capa_fixa("https://images.launchbox-app.com/x/library_600x900.jpg"), 0);
+        assert_eq!(numero_da_capa_fixa(""), 0);
+    }
+
+    /// Um GET ao servidor de teste com a chave no cookie, como a página faz; a resposta crua.
+    fn pedir(porta: u16, chave: &str, caminho: &str) -> String {
+        let mut c = TcpStream::connect(("127.0.0.1", porta)).unwrap();
+        write!(c, "GET {caminho} HTTP/1.1\r\nHost: x\r\nCookie: t={chave}\r\n\r\n").unwrap();
+        let mut r = String::new();
+        let _ = std::io::Read::read_to_string(&mut c, &mut r);
+        r
+    }
+
+    #[test]
+    fn a_capa_da_loja_so_aceita_numero_e_quem_tem_a_chave() {
+        const P: u16 = 18371;
+        let s = Servidor::start_na(P).expect("porta de teste livre");
+        let chave = s.endereco.rsplit_once("?t=").unwrap().1.to_string();
+        for ruim in ["/capa-da-loja/", "/capa-da-loja/0", "/capa-da-loja/abc", "/capa-da-loja/..%2Fcelular.txt", "/capa-da-loja/99999999999"] {
+            let r = pedir(P, &chave, ruim);
+            assert!(r.starts_with("HTTP/1.1 404"), "{ruim}: {r}");
+        }
+        assert!(pedir(P, "errada", "/capa-da-loja/4115450").starts_with("HTTP/1.1 401"));
+    }
+
+    /// O celular mostrando o Phantom Blade Zero: `cargo test a_capa_do_jogo_novo_vem_da_loja -- --ignored`.
+    #[test]
+    #[ignore = "usa a rede"]
+    fn a_capa_do_jogo_novo_vem_da_loja() {
+        const P: u16 = 18372;
+        let s = Servidor::start_na(P).expect("porta de teste livre");
+        let chave = s.endereco.rsplit_once("?t=").unwrap().1.to_string();
+        let r = pedir(P, &chave, "/capa-da-loja/4115450");
+        println!("{r}");
+        assert!(r.starts_with("HTTP/1.1 302"), "{r}");
+        let destino = r.lines().find_map(|l| l.strip_prefix("Location: ")).expect("para onde ir");
+        assert!(destino.contains("/store_item_assets/steam/apps/4115450/") && destino.ends_with("/library_capsule_2x.jpg"), "{destino}");
+        // A segunda vez sai da memória, igual.
+        assert!(pedir(P, &chave, "/capa-da-loja/4115450").contains(&format!("Location: {destino}\r\n")));
     }
 
     /// Desligar em Configurações > Celular fecha a porta na hora, e ligar de novo abre.

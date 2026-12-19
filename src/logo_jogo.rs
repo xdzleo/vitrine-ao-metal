@@ -59,10 +59,13 @@ fn rodar(pedidos: mpsc::Receiver<u32>, manda: mpsc::Sender<(u32, Option<Vec<u8>>
 
 pub(crate) async fn logo(cliente: &reqwest::Client, pasta: &Path, appid: u32) -> Option<Vec<u8>> {
     let arquivo = pasta.join(format!("logo-{appid}.png"));
-    match std::fs::read(&arquivo) {
-        // Vazio: a loja já disse que este jogo não tem.
-        Ok(b) => return (!b.is_empty()).then_some(b),
-        Err(_) => {}
+    match crate::arte_cheia::no_disco(&arquivo) {
+        crate::arte_cheia::NoDisco::Arte(b) => return Some(b),
+        // A loja já disse que este jogo não tem, e a resposta ainda vale. (A loja não diz onde
+        // está o logotipo do jogo novo, o do caminho com hash: esse continua sem, e a marca só
+        // evita perguntar a cada passada. O tema escreve o nome no lugar, como o Playnite.)
+        crate::arte_cheia::NoDisco::Falta => return None,
+        crate::arte_cheia::NoDisco::Perguntar => {}
     }
     for nome in ["logo_2x.png", "logo.png"] {
         let url = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/{nome}");
@@ -77,7 +80,7 @@ pub(crate) async fn logo(cliente: &reqwest::Client, pasta: &Path, appid: u32) ->
         if std::fs::write(&parcial, &b).is_ok() { let _ = std::fs::rename(&parcial, &arquivo); }
         return Some(b.to_vec());
     }
-    let _ = std::fs::write(&arquivo, b"");
+    crate::covers::marcar_falta(&arquivo);
     None
 }
 

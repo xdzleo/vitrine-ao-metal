@@ -28,6 +28,15 @@ pub struct Preco {
 
 pub type Precos = HashMap<u32, Preco>;
 
+/// O preço deste jogo que a tela pode mostrar: só o que ainda vale.
+///
+/// A TELA MOSTRAVA O VENCIDO: a promoção que acabou continuava com "-50%" no cartão até a
+/// resposta nova chegar, e sem rede ficava lá para sempre. Vencido, some (como o topo do
+/// arquivo promete) e volta quando a loja responder de novo.
+pub fn valendo(precos: &Precos, appid: u32) -> Option<&Preco> {
+    precos.get(&appid).filter(|p| p.ate > agora())
+}
+
 pub struct Servico {
     pedidos: mpsc::Sender<Vec<u32>>,
     prontos: mpsc::Receiver<Precos>,
@@ -224,6 +233,17 @@ mod tests {
         assert!(!p.contains_key(&5));
         assert!(ler_lote(b"<html>", 0).is_none());
         assert_eq!((reais(99), reais(123_456), reais(100_000_000)), ("R$ 0,99".into(), "R$ 1.234,56".into(), "R$ 1.000.000,00".into()));
+    }
+
+    #[test]
+    fn a_tela_nao_mostra_o_preco_vencido() {
+        let hora = agora();
+        let mut precos = Precos::new();
+        precos.insert(1, Preco { agora: "R$ 74,95".into(), antes: "R$ 149,90".into(), desconto: "-50%".into(), ate: hora - 1 });
+        precos.insert(2, Preco { agora: "R$ 10,00".into(), ate: hora + 600, ..Default::default() });
+        assert_eq!(valendo(&precos, 1), None, "a promoção acabou: some até a loja responder de novo");
+        assert_eq!(valendo(&precos, 2).map(|p| p.agora.as_str()), Some("R$ 10,00"));
+        assert_eq!(valendo(&precos, 3), None);
     }
 
     #[test]

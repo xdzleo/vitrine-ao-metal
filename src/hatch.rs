@@ -58,11 +58,24 @@ impl Fim {
 /// O extrator às vezes diz "danificado" só no texto, com outro código: o zip cortado
 /// no meio (medido: "invalid Zip archive: Could not find EOCD"). Mostrar isso em
 /// inglês, com "A tenta de novo", prometia um conserto que nunca vem.
+///
+/// O MESMO VALE PARA O 7Z E PARA O MIOLO ESTRAGADO. Medido com o HatchZip 0.1.8 (o que vem
+/// junto) num `.7z` cortado: "not a readable 7z archive: Other("next header offset out of
+/// range")"; e o código dele diz também "its compressed data is damaged", "the decompressed
+/// data is damaged (length mismatch)", "unexpected data follows the compressed data". O que
+/// NÃO é defeito do arquivo fica de fora: o método que o extrator não conhece ("unsupported")
+/// não se conserta baixando 40 GB de novo.
 pub fn danificado_pelo_texto(linha: &str) -> bool {
     let l = linha.to_ascii_lowercase();
-    ["invalid zip", "eocd", "not a zip", "unexpected end", "corrupt", "truncated", "crc", "checksum", "bad archive", "data error"]
-        .iter()
-        .any(|k| l.contains(k))
+    if l.contains("unsupported") || l.contains("not supported") {
+        return false;
+    }
+    [
+        "invalid zip", "eocd", "not a zip", "unexpected end", "corrupt", "truncated", "crc", "checksum", "bad archive",
+        "data error", "damaged", "not a readable", "unexpected data", "out of range", "bad signature",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
 }
 
 /// O progresso que a tela lê: milésimos do arquivo já consumidos.
@@ -70,6 +83,8 @@ pub fn danificado_pelo_texto(linha: &str) -> bool {
 pub struct Progresso {
     pub milesimos: AtomicU32,
     pub parar: AtomicBool,
+    /// RAR sólido: a extração comum, que mantém o arquivo até o fim (ver `extrair`).
+    pub manter: AtomicBool,
 }
 
 fn binario() -> PathBuf {
@@ -204,7 +219,10 @@ pub fn extrair(primeira: &Path, destino: &Path, progresso: &Arc<Progresso>) -> F
         // RAR sólido: o modo que corta não serve. Extração comum, e o arquivo
         // sai só depois do sucesso — mesmo resultado, pico de disco maior.
         Fim::Falhou(ref motivo) if motivo.to_ascii_lowercase().contains("solid") => {
+            progresso.manter.store(true, Ordering::Relaxed);
+            progresso.milesimos.store(0, Ordering::Relaxed);
             let fim = rodar(&exe, primeira, destino, true, &partes_antes, total, progresso);
+            progresso.manter.store(false, Ordering::Relaxed);
             if fim == Fim::Ok {
                 for parte in &partes_antes {
                     let _ = std::fs::remove_file(parte);
@@ -318,6 +336,16 @@ fn rodar(
             let resta = tamanho(partes);
             let feito = 1.0 - resta as f64 / total as f64;
             progresso.milesimos.store((feito.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+        } else {
+            /* SÓLIDO NÃO ENCOLHE, MAS É LIDO DO COMEÇO AO FIM, uma vez: quanto o extrator já
+             * leu do disco é quanto do arquivo já passou. Sem isto, a linha ficava em 0% a
+             * extração inteira. Teto de 99%: o 100% é o código de saída que diz. */
+            use std::os::windows::io::AsRawHandle;
+            let lido = crate::piloto::lido_pelo_processo(filho.as_raw_handle());
+            if lido > 0 {
+                let feito = (lido as f64 / total as f64).min(0.99);
+                progresso.milesimos.fetch_max((feito * 1000.0) as u32, Ordering::Relaxed);
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     };
@@ -349,6 +377,22 @@ mod testes_danificado {
         assert!(super::danificado_pelo_texto("error: this is not a ZIP archive HatchZip can read: invalid Zip archive: Could not find EOCD"));
         assert!(!super::danificado_pelo_texto("access denied"));
         assert!(!super::danificado_pelo_texto(""));
+    }
+
+    /// As frases do HatchZip 0.1.8 para um 7z cortado e um miolo estragado (a primeira,
+    /// medida num `.7z` cortado ao meio); e a do método que ele não conhece, que não é defeito.
+    #[test]
+    fn sete_z_cortado_e_miolo_estragado_sao_danificados() {
+        for linha in [
+            "error: not a readable 7z archive: Other(\"next header offset out of range\")",
+            "error: its compressed data is damaged (invalid distance too far back)",
+            "error: the decompressed data is damaged (length mismatch)",
+            "error: unexpected data follows the compressed data at byte 1048576",
+        ] {
+            assert!(super::danificado_pelo_texto(linha), "{linha}");
+        }
+        assert!(!super::danificado_pelo_texto("error: not a readable 7z archive: UnsupportedCompressionMethod(\"BCJ2\")"));
+        assert!(!super::danificado_pelo_texto("error: the compression method is not supported"));
     }
 }
 
@@ -392,17 +436,19 @@ mod tests {
     #[ignore = "VITRINE_HATCH_FIXTURES aponta para os arquivos de teste do HatchZip"]
     fn formatos_reais() {
         let raiz = PathBuf::from(std::env::var("VITRINE_HATCH_FIXTURES").unwrap());
-        let copiar = |origem: &Path, nome: &str| {
+        // `so`: um arquivo só da pasta (a `codecs` do HatchZip tem um de cada método).
+        let copiar_so = |origem: &Path, nome: &str, so: Option<&str>| {
             let dir = std::env::temp_dir().join(format!("vitrine-hatch-real-{nome}"));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             for e in std::fs::read_dir(origem).unwrap().flatten() {
-                if e.path().is_file() {
+                if e.path().is_file() && so.is_none_or(|so| e.file_name().to_string_lossy() == so) {
                     std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
                 }
             }
             dir
         };
+        let copiar = |origem: &Path, nome: &str| copiar_so(origem, nome, None);
         let rodar = |dir: &Path| -> Fim {
             let achados = conjuntos(dir);
             assert_eq!(achados.len(), 1, "um conjunto so em {dir:?}: {achados:?}");
@@ -413,8 +459,8 @@ mod tests {
                 .filter(|n| { let n = n.to_ascii_lowercase(); n.ends_with(".rar") || n.ends_with(".7z") || n.contains(".r0") || n.contains(".hatchzip") })
                 .collect()
         };
-        for (nome, pasta) in [("rar4-volumes", "rar/rar4"), ("rar5-volumes", "rar/rar5"), ("7z", "codecs")] {
-            let dir = copiar(&raiz.join(pasta), nome);
+        for (nome, pasta, so) in [("rar4-volumes", "rar/rar4", None), ("rar5-volumes", "rar/rar5", None), ("7z", "codecs", Some("7z-lzma.7z"))] {
+            let dir = copiar_so(&raiz.join(pasta), nome, so);
             assert_eq!(rodar(&dir), Fim::Ok, "{nome}");
             assert!(sobrou(&dir).is_empty(), "{nome}: sobrou {:?}", sobrou(&dir));
             println!("  {nome}: ok, arquivo consumido");
@@ -448,7 +494,8 @@ mod tests {
         std::fs::write(dir.join("ruim.7z"), &bytes).unwrap();
         let fim = rodar(&dir);
         println!("  danificado: {fim:?}");
-        assert_ne!(fim, Fim::Ok);
+        // "Danificado", e não um "não consegui" em inglês: o A baixa de novo.
+        assert_eq!(fim, Fim::Danificado);
         assert!(dir.join("ruim.7z").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

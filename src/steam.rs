@@ -540,6 +540,23 @@ pub fn appid_da_capa(url: &str) -> Option<u32> {
 /// `portrait.png`) e em jogo novo (o caminho leva um hash). Sem arte em retrato,
 /// vale o cabeçalho.
 pub fn enderecos_de_capa(resposta: &[u8]) -> HashMap<u32, String> {
+    artes_da_loja(resposta, &CHAVES_DA_CAPA)
+        .into_iter()
+        .filter_map(|(id, achadas)| achadas.into_iter().flatten().next().map(|url| (id, url)))
+        .collect()
+}
+
+/// A arte em pé, na ordem em que vale: a de biblioteca em dobro, a simples, o cabeçalho.
+pub const CHAVES_DA_CAPA: [&str; 3] = ["library_capsule_2x", "library_capsule", "header"];
+
+/// Onde está cada arte pedida de cada jogo, segundo a própria loja: `chaves` são os campos de
+/// `assets` (`library_hero_2x`, `page_background`...), e a lista sai alinhada com elas
+/// (`None` para a que o jogo não tem).
+///
+/// JOGO NOVO SÓ TEM ARTE NO CAMINHO COM HASH (`steam/apps/4115450/1cd52ca8…/library_hero.jpg`):
+/// os endereços fixos de sempre (`steam/apps/4115450/library_hero.jpg`) respondem 404, e o
+/// Phantom Blade Zero ficava sem a arte larga, sem o fundo do PS5ish e sem a arte da ficha.
+pub fn artes_da_loja(resposta: &[u8], chaves: &[&str]) -> HashMap<u32, Vec<Option<String>>> {
     const BASE: &str = "https://shared.cloudflare.steamstatic.com/store_item_assets/";
     let mut saida = HashMap::new();
     let Ok(raiz) = serde_json::from_slice::<serde_json::Value>(resposta) else { return saida };
@@ -547,12 +564,31 @@ pub fn enderecos_de_capa(resposta: &[u8]) -> HashMap<u32, String> {
         let (Some(id), assets) = (item["appid"].as_u64(), &item["assets"]) else { continue };
         let Some(formato) = assets["asset_url_format"].as_str() else { continue };
         let formato = formato.split('?').next().unwrap_or(formato);
-        let arquivo = ["library_capsule_2x", "library_capsule", "header"].iter().find_map(|k| assets[*k].as_str());
-        if let Some(arquivo) = arquivo {
-            saida.insert(id as u32, format!("{BASE}{}", formato.replace("${FILENAME}", arquivo)));
+        let achadas: Vec<Option<String>> = chaves
+            .iter()
+            .map(|k| assets[*k].as_str().filter(|a| !a.is_empty()).map(|arquivo| format!("{BASE}{}", formato.replace("${FILENAME}", arquivo))))
+            .collect();
+        if achadas.iter().any(Option::is_some) {
+            saida.insert(id as u32, achadas);
         }
     }
     saida
+}
+
+/// A arte deste jogo nos endereços que a loja dá (ver `artes_da_loja`), alinhada com
+/// `chaves`. `Err`: a loja não respondeu, e aí não se sabe se a arte existe.
+pub async fn arte_na_loja(cliente: &reqwest::Client, appid: u32, chaves: &[&str]) -> Result<Vec<Option<String>>, ()> {
+    let resposta = cliente
+        .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+        .query(&[("input_json", pedido_de_capas(&[appid]))])
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if !resposta.status().is_success() {
+        return Err(());
+    }
+    let corpo = resposta.bytes().await.map_err(|_| ())?;
+    Ok(artes_da_loja(&corpo, chaves).remove(&appid).unwrap_or_else(|| vec![None; chaves.len()]))
 }
 
 pub fn pedido_de_capas(ids: &[u32]) -> String {
@@ -940,6 +976,67 @@ mod tests {
         assert!(!e.contains_key(&8));
         assert_eq!(appid_da_capa(&cover_url(239250)), Some(239250));
         assert_eq!(appid_da_capa("https://exemplo.com/x.jpg"), None);
+    }
+
+    /// Os `assets` da resposta de verdade do Phantom Blade Zero (18/12/2026; o resto do item
+    /// cortado): toda arte com hash no caminho, e nenhum logotipo.
+    #[test]
+    fn a_arte_grande_do_jogo_novo_vem_do_caminho_com_hash() {
+        let r = br#"{"response":{"store_items":[{"item_type":0,"id":4115450,"success":1,"visible":true,"name":"Phantom Blade Zero","appid":4115450,"type":0,
+          "assets":{"asset_url_format":"steam/apps/4115450/${FILENAME}?t=1793261976",
+            "main_capsule":"98af27aecb2eedd674e4e18b5fb3e58754729589/capsule_616x353.jpg",
+            "main_capsule_2x":"98af27aecb2eedd674e4e18b5fb3e58754729589/capsule_616x353_2x.jpg",
+            "small_capsule":"aef06490c9a4ad912142fe3b766ee08a2b38ef80/capsule_231x87.jpg",
+            "small_capsule_2x":"aef06490c9a4ad912142fe3b766ee08a2b38ef80/capsule_231x87_2x.jpg",
+            "header":"7f882f889630270d3d3fb93825ac6f55b55e7a6c/header.jpg",
+            "header_2x":"7f882f889630270d3d3fb93825ac6f55b55e7a6c/header_2x.jpg",
+            "page_background":"8477e332081c0d28657885bf4b3c509823e289c9/page_bg_v6.jpg",
+            "hero_capsule":"50119189210964783051d73cb8f4fd3cdd8ad546/hero_capsule.jpg",
+            "hero_capsule_2x":"50119189210964783051d73cb8f4fd3cdd8ad546/hero_capsule_2x.jpg",
+            "library_capsule":"471e77854910665c03eb9a53ad06f2ac12903acd/library_capsule.jpg",
+            "library_capsule_2x":"471e77854910665c03eb9a53ad06f2ac12903acd/library_capsule_2x.jpg",
+            "library_hero":"1cd52ca84a3d974c4206e9cb90231956324c5999/library_hero.jpg",
+            "library_hero_2x":"1cd52ca84a3d974c4206e9cb90231956324c5999/library_hero_2x.jpg",
+            "community_icon":"ce420dc458dd3d7af276f48fbaa44a05876760dc",
+            "page_background_path":"app/4115450?t=1793261976",
+            "raw_page_background":"8477e332081c0d28657885bf4b3c509823e289c9/page_bg_raw.jpg",
+            "last_modified":1793261976}}]}}"#;
+        let a = artes_da_loja(r, &["library_hero_2x", "logo", "raw_page_background", "page_background", "library_hero"]);
+        let base = "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/4115450/";
+        assert_eq!(
+            a[&4115450],
+            vec![
+                Some(format!("{base}1cd52ca84a3d974c4206e9cb90231956324c5999/library_hero_2x.jpg")),
+                // Sem logotipo na resposta: nenhum endereço inventado.
+                None,
+                Some(format!("{base}8477e332081c0d28657885bf4b3c509823e289c9/page_bg_raw.jpg")),
+                Some(format!("{base}8477e332081c0d28657885bf4b3c509823e289c9/page_bg_v6.jpg")),
+                Some(format!("{base}1cd52ca84a3d974c4206e9cb90231956324c5999/library_hero.jpg")),
+            ],
+            "na ordem pedida, sem o `?t=` do formato"
+        );
+        // O jogo sem nenhuma das pedidas fica de fora, e a capa em retrato continua a mesma.
+        assert!(artes_da_loja(r, &["logo"]).is_empty());
+        assert_eq!(enderecos_de_capa(r)[&4115450], format!("{base}471e77854910665c03eb9a53ad06f2ac12903acd/library_capsule_2x.jpg"));
+        // Campo vazio é o mesmo que não ter; resposta quebrada não derruba nada.
+        let vazio = br#"{"response":{"store_items":[{"appid":9,"assets":{"asset_url_format":"steam/apps/9/${FILENAME}","page_background":"","library_hero":"h/library_hero.jpg"}}]}}"#;
+        assert_eq!(artes_da_loja(vazio, &["page_background", "library_hero"])[&9][0], None);
+        assert!(artes_da_loja(b"<html>", &["library_hero"]).is_empty());
+    }
+
+    /// A pergunta de verdade à loja, para o Phantom Blade Zero: `cargo test arte_na_loja_de_verdade -- --ignored`.
+    #[test]
+    #[ignore = "usa a rede"]
+    fn arte_na_loja_de_verdade() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cliente = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().unwrap();
+        let achadas = rt.block_on(arte_na_loja(&cliente, 4115450, &["library_hero", "raw_page_background", "logo"])).expect("a loja respondeu");
+        println!("{achadas:#?}");
+        assert!(achadas[0].as_deref().is_some_and(|u| u.ends_with("/library_hero.jpg") && u.contains("/4115450/")));
+        for url in achadas.iter().flatten() {
+            let r = rt.block_on(async { cliente.get(url).send().await }).unwrap();
+            assert!(r.status().is_success(), "{url}: {}", r.status());
+        }
     }
 
     #[test]

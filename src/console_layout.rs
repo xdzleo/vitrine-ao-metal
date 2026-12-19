@@ -401,7 +401,7 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         let nota = ui.listas.notas.get(&lib.appid[i]).copied().unwrap_or_default();
         let critica = info.map_or(0, |i| i.metacritic as u32).max(nota.meta as u32);
         let mut buf = [0u8; 64];
-        if let Some(p) = ui.precos.get(&lib.appid[i]).filter(|p| no_catalogo && !p.agora.is_empty()) {
+        if let Some(p) = crate::precos::valendo(&ui.precos, lib.appid[i]).filter(|p| no_catalogo && !p.agora.is_empty()) {
             cx += list.text(tiny_b, cx, y, &p.agora, glass::TEXT) + if p.desconto.is_empty() { sep } else { s(10.) };
             if !p.desconto.is_empty() { cx += list.text(tiny_b, cx, y, escrito(&mut buf, format_args!("{} (era {})", p.desconto, p.antes)), t.green) + sep; }
         }
@@ -502,7 +502,7 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         } else {
             crate::library_screen::capa_sem_arte(list, forte, lib.title(i), cx, cards_y, cw, ch, radius, scale);
         }
-        if let Some(p) = ui.precos.get(&lib.appid[i]).filter(|_| lib.source[i] == Source::Catalogue) {
+        if let Some(p) = crate::precos::valendo(&ui.precos, lib.appid[i]).filter(|_| lib.source[i] == Source::Catalogue) {
             crate::library_screen::preco(list, t, small_b, p, cx + s(8.), cards_y + ch - s(8.), cw - s(16.), scale);
         }
         // Com o foco na prateleira, as outras capas recuam.

@@ -3313,7 +3313,7 @@ pub fn hero_key(appid: u32) -> String {
 async fn ensure_hero(raiz: &std::path::Path, appid: u32, fundo: &str) -> bool {
     let cache = hero_cache(raiz);
     let key = hero_key(appid);
-    if cache.get(&key).is_some() {
+    if cache.has(&key) {
         return true;
     }
     // Ficha do LaunchBox: a arte de fundo dela; senão, a da Steam pelo número.
@@ -3330,20 +3330,49 @@ async fn ensure_hero(raiz: &std::path::Path, appid: u32, fundo: &str) -> bool {
     else {
         return false;
     };
-    let Some(bytes) = async {
-        let r = client.get(&url).send().await.ok()?;
-        r.status().is_success().then_some(())?;
-        r.bytes().await.ok()
+    /// `Err(true)`: a loja respondeu que não existe.
+    async fn pegar(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, bool> {
+        let r = client.get(url).send().await.map_err(|_| false)?;
+        if !r.status().is_success() {
+            return Err(matches!(r.status().as_u16(), 403 | 404));
+        }
+        r.bytes().await.map(|b| b.to_vec()).map_err(|_| false)
     }
-    .await
-    else {
-        return false;
+    let bytes = match pegar(&client, &url).await {
+        Ok(bytes) => bytes,
+        /* NÃO EXISTE NO ENDEREÇO FIXO: é o jogo novo, que só tem a arte no caminho com hash
+         * (ver `steam::artes_da_loja`). Sem isto o Phantom Blade Zero abria a ficha e o
+         * Início sem a arte larga. A loja diz onde ela está. */
+        Err(true) if !crate::launchbox_fichas::e_do_launchbox(appid) => {
+            let Ok(achadas) = crate::steam::arte_na_loja(&client, appid, &["library_hero"]).await else { return false };
+            let Some(Some(url)) = achadas.into_iter().next() else { return false };
+            let Ok(bytes) = pegar(&client, &url).await else { return false };
+            bytes
+        }
+        Err(_) => return false,
     };
     // Reduzir e comprimir custa ~50 ms de processador: fora do laço de
     // desenho, numa thread que só faz isto.
     match crate::covers::prepare_sized(&bytes, crate::layout::HERO_W, crate::layout::HERO_H) {
         Ok(blocks) => cache.put(&key, &blocks).is_ok(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod testes_arte_da_ficha {
+    /// O Phantom Blade Zero, de verdade: `cargo test arte_da_ficha_do_jogo_novo -- --ignored`.
+    #[test]
+    #[ignore = "usa a rede"]
+    fn arte_da_ficha_do_jogo_novo() {
+        crate::covers::init_com();
+        let raiz = std::env::temp_dir().join(format!("vitrine-teste-ficha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        std::fs::create_dir_all(&raiz).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(rt.block_on(super::ensure_hero(&raiz, 4115450, "")), "o fixo é 404; a loja diz onde está");
+        assert!(super::hero_cache(&raiz).has(&super::hero_key(4115450)));
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 }
 

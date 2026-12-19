@@ -323,7 +323,7 @@ fn start_with(uri: &str, config: &Config) -> Result<windows::Win32::Foundation::
      * aparecia nos Clássicos e não abria. */
     let inside = |root: &Path| std::fs::canonicalize(root).is_ok_and(|r| rom.starts_with(r));
     let allowed = roots.iter().any(|r| inside(r) && is_rom(game.system, &rom, true))
-        || (inside(&downloads_root()) && is_rom(game.system, &rom, false));
+        || (downloads_roots().iter().any(|d| inside(d)) && is_rom(game.system, &rom, false));
     if !allowed {
         return Err("Jogo fora das pastas configuradas".into());
     }
@@ -711,6 +711,12 @@ fn walk(root: &Path, depth: usize, budget: &mut usize, visit: &mut impl FnMut(&P
         }
     }
 }
+/// As pastas de downloads da Vitrine: a de agora e as de antes de uma troca de pasta, que
+/// continuam tendo os jogos delas (ver `download::Prefs::pastas_de_jogos`).
+pub fn downloads_roots() -> Vec<PathBuf> {
+    crate::download::Prefs::ler(&directory()).pastas_de_jogos(&directory())
+}
+
 /// A pasta onde a Vitrine grava os downloads: o que se baixa de ROM cai aqui.
 pub fn downloads_root() -> PathBuf {
     let prefs = crate::download::Prefs::ler(&directory());
@@ -769,20 +775,22 @@ pub fn scan(config: &Config) -> Vec<Game> {
      * downloads vale para todo console pronto (35 passadas por ela seria
      * ler o disco 35 vezes). Lá dentro a regra é a estrita (`explicit =
      * false`), porque a pasta também tem jogo de PC. */
-    let downloads = downloads_root();
     let mut plan: Vec<(PathBuf, bool, Vec<System>)> = Vec::new();
     for setup in &config.setups {
         for root in raizes(setup) {
             plan.push((root, true, vec![setup.system]));
         }
     }
-    let ready: Vec<System> = System::ALL
-        .into_iter()
-        .filter(|&s| config.ready(s))
-        .filter(|&s| !config.setups.iter().any(|x| x.system == s && x.roots.iter().any(|r| r == &downloads)))
-        .collect();
-    if !ready.is_empty() {
-        plan.push((downloads, false, ready));
+    // A pasta de downloads de agora e as de antes da troca: a ROM baixada ontem continua aqui.
+    for downloads in downloads_roots() {
+        let ready: Vec<System> = System::ALL
+            .into_iter()
+            .filter(|&s| config.ready(s))
+            .filter(|&s| !config.setups.iter().any(|x| x.system == s && x.roots.iter().any(|r| r == &downloads)))
+            .collect();
+        if !ready.is_empty() {
+            plan.push((downloads, false, ready));
+        }
     }
     let mut out = Vec::new();
     let mut seen = HashSet::new();

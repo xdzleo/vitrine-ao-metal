@@ -2310,7 +2310,7 @@ fn detail(
 
     // O preço na Steam, para o jogo que a pessoa não tem. Em promoção: o desconto, o preço
     // cheio riscado e o de agora.
-    if let Some(p) = ui.precos.get(&library.appid[game]).filter(|p| source == Source::Catalogue && !p.agora.is_empty()) {
+    if let Some(p) = crate::precos::valendo(&ui.precos, library.appid[game]).filter(|p| source == Source::Catalogue && !p.agora.is_empty()) {
         let row_h = s(34.0);
         let mut x = left;
         if !p.desconto.is_empty() {

@@ -206,6 +206,12 @@ pub enum Command {
         id: u64,
         resultado: Fim,
     },
+    /// INTERNO: a primeira resposta de um arquivo disse o tamanho inteiro dele.
+    Conhecido {
+        id: u64,
+        nome: String,
+        bytes: u64,
+    },
 }
 
 /// Como uma transferência acabou.
@@ -308,6 +314,9 @@ impl Service {
 #[derive(Clone, Default)]
 pub struct Prefs {
     pub pasta: String,
+    /// As pastas de downloads de antes da troca: os jogos que já estão nelas continuam na
+    /// biblioteca (ver `pastas_de_jogos`).
+    pub antigas: Vec<String>,
     pub simultaneos: usize,
     pub rd_client_id: String,
     pub rd_client_secret: String,
@@ -334,6 +343,7 @@ impl Prefs {
             let valor = valor.trim().to_string();
             match chave.trim() {
                 "pasta" => out.pasta = valor,
+                "pasta_antiga" if !valor.is_empty() => out.antigas.push(valor),
                 "simultaneos" => out.simultaneos = queue::slots_from(&valor),
                 "rd_client_id" => out.rd_client_id = valor,
                 "rd_client_secret" => out.rd_client_secret = valor,
@@ -360,10 +370,53 @@ impl Prefs {
     pub fn gravar(&self, raiz: &Path) -> Result<(), String> {
         let credentials=serde_json::json!({"client_id":self.rd_client_id,"client_secret":self.rd_client_secret,"refresh":self.rd_refresh,"token":self.rd_token});
         crate::secrets::save_account(&raiz.join("real-debrid.dpapi"),&credentials.to_string())?;
-        let corpo=format!("# Preferências de download. Credenciais protegidas pelo Windows.\npasta={}\nsimultaneos={}\n",self.pasta,self.simultaneos);
+        let mut corpo=format!("# Preferências de download. Credenciais protegidas pelo Windows.\npasta={}\nsimultaneos={}\n",self.pasta,self.simultaneos);
+        for antiga in &self.antigas { corpo.push_str(&format!("pasta_antiga={}\n", antiga.replace(['\n', '\r'], " "))); }
         crate::update_store::atomic(&raiz.join("baixar.txt"), corpo.as_bytes())
     }
 
+    /// A pasta de downloads de agora: a escolhida, ou `Jogos` dentro da raiz.
+    pub fn pasta_atual(&self, raiz: &Path) -> PathBuf {
+        if self.pasta.trim().is_empty() {
+            raiz.join("Jogos")
+        } else {
+            PathBuf::from(self.pasta.trim())
+        }
+    }
+
+    /* TROCAR A PASTA NÃO ESCONDE OS JOGOS DE ANTES. A biblioteca, a retomada das instalações
+     * e os repacks esperando instalar só olhavam a pasta de agora: um aperto no chip de
+     * unidade da aba Downloads (C: → D:) e, na abertura seguinte, todo jogo baixado antes
+     * sumia da biblioteca, inteiro no disco. */
+    /// Onde há jogos da Tungsten: a pasta de agora primeiro, depois as de antes.
+    pub fn pastas_de_jogos(&self, raiz: &Path) -> Vec<PathBuf> {
+        let mut out = vec![self.pasta_atual(raiz)];
+        for antiga in &self.antigas {
+            let antiga = PathBuf::from(antiga.trim());
+            if !antiga.as_os_str().is_empty() && !out.iter().any(|p| mesma_pasta(p, &antiga)) {
+                out.push(antiga);
+            }
+        }
+        out
+    }
+
+    /// Troca a pasta lembrando a de antes, que continua tendo os jogos dela.
+    pub fn trocar_pasta(&mut self, raiz: &Path, nova: String) {
+        let anterior = self.pasta_atual(raiz);
+        self.pasta = nova;
+        let agora = self.pasta_atual(raiz);
+        self.antigas.retain(|a| !mesma_pasta(Path::new(a.trim()), &agora) && !mesma_pasta(Path::new(a.trim()), &anterior));
+        if !mesma_pasta(&anterior, &agora) {
+            self.antigas.insert(0, anterior.to_string_lossy().into_owned());
+        }
+        self.antigas.truncate(16);
+    }
+}
+
+/// O mesmo caminho para o Windows: sem diferença de maiúsculas nem barra no fim.
+fn mesma_pasta(a: &Path, b: &Path) -> bool {
+    let limpo = |p: &Path| p.to_string_lossy().trim().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    limpo(a) == limpo(b)
 }
 
 /* ------------------------------------------------------------------ */
@@ -522,6 +575,60 @@ struct Instalacao {
 const LINHA_INSTALACAO: u64 = 1 << 62;
 
 impl Mundo {
+    /// O estado do serviço, ainda sem a fila lida (ver `carregar`).
+    fn novo(raiz: PathBuf, prefs: Prefs, eu: tokio::sync::mpsc::UnboundedSender<Command>) -> Self {
+        let rd = (!prefs.rd_token.trim().is_empty()).then(|| debrid::Client::new(prefs.rd_token.clone()));
+        Mundo {
+            fila: Queue::com_teto(prefs.simultaneos),
+            raiz,
+            prefs,
+            rd,
+            /* O CLIENTE É PRÓPRIO, e as duas opções abaixo são o
+             * ponto:
+             *
+             * `.no_gzip()` mais `Accept-Encoding: identity` em
+             * TODA requisição. Conferido no registro local: o
+             * reqwest delega a decompressão ao `tower-http`, cujo
+             * serviço insere `Accept-Encoding` em toda requisição
+             * com a entrada VAGA, SEM NENHUMA CHECAGEM DE `Range`
+             * — e o `Cargo.toml` desta árvore liga a feature
+             * `gzip` por causa das capas. Mandar `identity`
+             * explícito deixa a entrada ocupada, então nada pode
+             * ser inserido por baixo, e um corpo comprimido
+             * deslocaria todos os bytes do arquivo.
+             *
+             * `read_timeout` e NÃO `timeout`: ver a nota em
+             * `LEITURA_S`. */
+            http: reqwest::Client::builder()
+                .no_gzip()
+                .read_timeout(Duration::from_secs(LEITURA_S))
+                .build()
+                .unwrap_or_default(),
+            progresso: std::collections::HashMap::new(),
+            cancelar: std::collections::HashMap::new(),
+            vivos: std::collections::HashMap::new(),
+            torrent_parado: std::collections::HashMap::new(),
+            ultimo_byte: 0,
+            olhando: false,
+            ultimo_digest: 0,
+            velocidade: std::collections::HashMap::new(),
+            conta: String::new(),
+            rd_checked:false,
+            status: String::new(),
+            device: None,
+            espera_disco: ESPERA_DISCO_S,
+            prontos_pendentes: Vec::new(),
+            dona_da_fila: true,
+            inicio: std::time::Instant::now(),
+            eu,
+            extracoes: std::collections::HashMap::new(),
+            extracao_erro: std::collections::HashMap::new(),
+            instalacoes: Vec::new(),
+            incompletos: std::collections::HashSet::new(),
+            na_tela: std::collections::HashSet::new(),
+        }
+    }
+
     fn e_instalacao(&self, id: u64) -> bool {
         self.fila.get(id).is_none() && self.instalacoes.iter().any(|i| LINHA_INSTALACAO | i.n == id)
     }
@@ -530,11 +637,12 @@ impl Mundo {
     }
 
     fn pasta_destino(&self) -> PathBuf {
-        if self.prefs.pasta.trim().is_empty() {
-            self.raiz.join("Jogos")
-        } else {
-            PathBuf::from(self.prefs.pasta.trim())
-        }
+        self.prefs.pasta_atual(&self.raiz)
+    }
+
+    /// A pasta de agora e as de antes da troca: todas têm jogos e repacks da Tungsten.
+    fn pastas_de_jogos(&self) -> Vec<PathBuf> {
+        self.prefs.pastas_de_jogos(&self.raiz)
     }
 
     fn tarefas_dir(&self) -> PathBuf {
@@ -570,59 +678,7 @@ impl Service {
                 };
 
                 runtime.block_on(async move {
-                    let prefs = Prefs::ler(&raiz);
-                    let rd = (!prefs.rd_token.trim().is_empty())
-                        .then(|| debrid::Client::new(prefs.rd_token.clone()));
-
-                    let mut mundo = Mundo {
-                        fila: Queue::com_teto(prefs.simultaneos),
-                        raiz: raiz.clone(),
-                        prefs,
-                        rd,
-                        /* O CLIENTE É PRÓPRIO, e as duas opções abaixo são o
-                         * ponto:
-                         *
-                         * `.no_gzip()` mais `Accept-Encoding: identity` em
-                         * TODA requisição. Conferido no registro local: o
-                         * reqwest delega a decompressão ao `tower-http`, cujo
-                         * serviço insere `Accept-Encoding` em toda requisição
-                         * com a entrada VAGA, SEM NENHUMA CHECAGEM DE `Range`
-                         * — e o `Cargo.toml` desta árvore liga a feature
-                         * `gzip` por causa das capas. Mandar `identity`
-                         * explícito deixa a entrada ocupada, então nada pode
-                         * ser inserido por baixo, e um corpo comprimido
-                         * deslocaria todos os bytes do arquivo.
-                         *
-                         * `read_timeout` e NÃO `timeout`: ver a nota em
-                         * `LEITURA_S`. */
-                        http: reqwest::Client::builder()
-                            .no_gzip()
-                            .read_timeout(Duration::from_secs(LEITURA_S))
-                            .build()
-                            .unwrap_or_default(),
-                        progresso: std::collections::HashMap::new(),
-                        cancelar: std::collections::HashMap::new(),
-                        vivos: std::collections::HashMap::new(),
-                        torrent_parado: std::collections::HashMap::new(),
-                        ultimo_byte: 0,
-                        olhando: false,
-                        ultimo_digest: 0,
-                        velocidade: std::collections::HashMap::new(),
-                        conta: String::new(),
-                        rd_checked:false,
-                        status: String::new(),
-                        device: None,
-                        espera_disco: ESPERA_DISCO_S,
-                        prontos_pendentes: Vec::new(),
-                        dona_da_fila: true,
-                        inicio: std::time::Instant::now(),
-                        eu: devolver.clone(),
-                        extracoes: std::collections::HashMap::new(),
-                        extracao_erro: std::collections::HashMap::new(),
-                        instalacoes: Vec::new(),
-                        incompletos: std::collections::HashSet::new(),
-                        na_tela: std::collections::HashSet::new(),
-                    };
+                    let mut mundo = Mundo::novo(raiz.clone(), Prefs::ler(&raiz), devolver.clone());
 
                     /* A TRAVA. Duas Vitrines abertas seriam dois escritores no
                      * mesmo `.parcial`. A segunda não baixa e diz isso em uma
@@ -955,7 +1011,12 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
                 "DESCOMPACTANDO",
                 0u8,
                 p.milesimos.load(Ordering::Relaxed) as f32 / 1000.0,
-                "o arquivo encolhe enquanto o jogo sai: só precisa do espaço do jogo".to_string(),
+                if p.manter.load(Ordering::Relaxed) {
+                    // RAR sólido: não dá para cortar pelo meio (ver `hatch::extrair`).
+                    "arquivo sólido: ele só sai no fim, com o jogo inteiro no disco".to_string()
+                } else {
+                    "o arquivo encolhe enquanto o jogo sai: só precisa do espaço do jogo".to_string()
+                },
                 String::new(),
             )
         } else if let Some(erro) = mundo.extracao_erro.get(&id) {
@@ -1270,13 +1331,14 @@ async fn tratar(
         Command::Entrar => iniciar_device(mundo).await,
         Command::ColarToken(token) => aplicar_token(mundo, token,false).await,
         Command::Pasta(nova) => {
-            let previous=mundo.prefs.pasta.clone();mundo.prefs.pasta=nova;
+            let previous=mundo.prefs.clone();let raiz=mundo.raiz.clone();mundo.prefs.trocar_pasta(&raiz,nova);
             match mundo.prefs.gravar(&mundo.raiz){
                 Ok(())=>mundo.status="Pasta trocada; vale para os próximos downloads".into(),
-                Err(_)=>{mundo.prefs.pasta=previous;mundo.status="Não foi possível salvar a pasta de download".into();}
+                Err(_)=>{mundo.prefs=previous;mundo.status="Não foi possível salvar a pasta de download".into();}
             }
         }
         Command::Fim { id, resultado } => terminou(mundo, id, resultado).await,
+        Command::Conhecido { id, nome, bytes } => conhecido(mundo, id, &nome, bytes),
         Command::ExtracaoFim { id, fim } => extracao_terminou(mundo, id, fim),
         Command::Instalar { titulo, setup } => instalar(mundo, titulo, PathBuf::from(setup)),
         Command::InstalacaoFim { n, resultado } => instalacao_terminou(mundo, n, resultado),
@@ -1380,6 +1442,38 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
     }
 }
 
+/* O DOWNLOAD DIRETO GANHA TAMANHO. O slot de um endereço HTTP comum nasce com tamanho
+ * zero ("não sei"), e nada o preenchia antes do fim: a linha passava o download inteiro
+ * sem porcentagem, sem "X de Y" e sem "faltam", a checagem de espaço via só a folga, e a
+ * retomada não tinha com o que conferir se o arquivo do outro lado ainda era o mesmo.
+ *
+ * SÓ O TAMANHO, E NÃO O ETAG: atrás de um balanceador, cada espelho dá um ETag diferente
+ * para o mesmo arquivo, e cada queda de conexão viraria um recomeço do zero. */
+/// O tamanho que a primeira resposta disse: vai para o slot e, sabidos todos, para o total
+/// da tarefa.
+fn conhecido(mundo: &mut Mundo, id: u64, nome: &str, bytes: u64) {
+    let Some(job) = mundo.fila.get_mut(id) else { return };
+    // O total do direto acompanha o arquivo (que pode ter mudado e recomeçado do zero);
+    // o do Real-Debrid é o que ele disse, e só entra se não havia nenhum.
+    let direto = job.degrau_atual() == Some(Degrau::Direto);
+    let Some(slot) = job.slots.iter_mut().find(|s| s.nome == nome && !s.pronto) else { return };
+    let mut mudou = false;
+    if bytes > 0 && slot.bytes != bytes {
+        slot.bytes = bytes;
+        mudou = true;
+    }
+    if job.slots.iter().all(|s| s.bytes > 0) && (job.total == 0 || direto) {
+        let soma: u64 = job.slots.iter().map(|s| s.bytes).sum();
+        if job.total != soma {
+            job.total = soma;
+            mudou = true;
+        }
+    }
+    if mudou {
+        gravar_tarefa(mundo, id);
+    }
+}
+
 /// A tarefa acabou: escreve o marcador e conta para a interface.
 fn concluir(mundo: &mut Mundo, id: u64) {
     let agora = mundo.agora();
@@ -1461,6 +1555,9 @@ async fn agendar(
                 pronto: false,
                 validador: String::new(),
             });
+            if job.total == 0 {
+                job.total = bytes;
+            }
         }
         gravar_tarefa(mundo, id);
     }
@@ -1638,13 +1735,21 @@ async fn comecar(
     let devolver = devolver.clone();
     let alvo = pasta.join(&slot.nome);
     let nome = slot.nome.clone();
+    // Só o direto recomeça do zero quando o arquivo mudou: no Real-Debrid, o tamanho é
+    // a palavra dele, e a recusa continua.
+    let direto = degrau == Some(Degrau::Direto);
+    let aviso = devolver.clone();
+    let nome_aviso = nome.clone();
+    let saber = move |bytes: u64| {
+        let _ = aviso.send(Command::Conhecido { id, nome: nome_aviso.clone(), bytes });
+    };
 
     /* A ÚNICA COISA QUE RODA FORA DO LAÇO. Ela não toca a fila: possui só o
      * soquete, o arquivo e dois compartilhados — o contador de bytes (que o
      * publicador lê sem esperar trava) e a bandeira de cancelamento (lida
      * entre pedaços). A FILA TEM UM DONO SÓ, E É O LAÇO. */
     tokio::spawn(async move {
-        let resultado = transferir(&http, &endereco, &alvo, &esperado, &progresso, &cancelar).await;
+        let resultado = transferir(&http, &endereco, &alvo, &esperado, direto, &progresso, &cancelar, &saber).await;
         let fim = match resultado {
             Ok(bytes) => Fim::SlotPronto { nome, bytes },
             Err(parada) => parada.para_a_fila(),
@@ -2241,14 +2346,23 @@ pub fn alvo_parcial(alvo: &Path) -> PathBuf {
 
 /// Baixa um arquivo, retomando de onde parou.
 ///
-/// Roda numa tarefa própria. NÃO TOCA A FILA.
+/// Roda numa tarefa própria. NÃO TOCA A FILA: o tamanho inteiro do arquivo, quando a
+/// resposta diz, vai para o laço por `saber`, antes do primeiro byte.
+///
+/// `recomecar_se_mudou`: o esperado veio do próprio servidor (o degrau direto). Se o
+/// arquivo do outro lado mudou desde então, o que está no disco é de OUTRO arquivo: baixa
+/// do zero, em vez de recusar para sempre. Do Real-Debrid, o esperado é a palavra dele, e
+/// a recusa continua.
+#[allow(clippy::too_many_arguments)]
 async fn transferir(
     http: &reqwest::Client,
     endereco: &str,
     alvo: &Path,
     esperado: &Esperado,
+    recomecar_se_mudou: bool,
     progresso: &Arc<AtomicU64>,
     cancelar: &Arc<AtomicBool>,
+    saber: &(dyn Fn(u64) + Sync),
 ) -> Result<u64, Parada> {
     /* O `.parcial` é o nome FINAL mais o sufixo, e não o nome com a extensão
      * trocada: `with_extension` transformaria `Hades.part1.rar` em
@@ -2264,77 +2378,103 @@ async fn transferir(
     let bruto = std::fs::metadata(&parcial).map(|m| m.len()).unwrap_or(0);
     // Ver `queue::corte_sincronizado`: o tamanho cru não prova que os bytes
     // chegaram ao prato.
-    let local = queue::corte_sincronizado(bruto);
+    let mut local = queue::corte_sincronizado(bruto);
+    let mut esperado = esperado.clone();
 
-    /* A PRIMEIRA REQUISIÇÃO JÁ LEVA `Range: bytes=0-`, para a descoberta de que
-     * o servidor ignora `Range` acontecer NA LARGADA e não depois de 40 GB. E
-     * `Accept-Encoding: identity` explícito ocupa a entrada do cabeçalho, para
-     * que nada insira `gzip` por baixo. */
-    let resposta = http
-        .get(endereco)
-        .header("Range", format!("bytes={local}-"))
-        .header("Accept-Encoding", "identity")
-        .send()
-        .await
-        .map_err(|_| Parada::Espera(Why::Rede))?;
+    /* DUAS VOLTAS NO MÁXIMO. A segunda só existe quando a primeira provou que o que
+     * está no disco não serve e o certo é pedir do zero: o 416 de um `.parcial` que não
+     * é o arquivo, ou o arquivo que mudou do outro lado.
+     *
+     * O CORPO DE UMA RESPOSTA QUE NÃO É 2xx NUNCA VAI PARA O DISCO. O 416 de um
+     * `.parcial` completo de tamanho múltiplo de 8 MiB (a renomeação que o antivírus
+     * segurou) caía em "começar do zero" e gravava a página de erro do servidor no
+     * lugar de um download inteiro. */
+    let mut volta = 0;
+    let (resposta, de, total) = loop {
+        volta += 1;
+        /* A PRIMEIRA REQUISIÇÃO JÁ LEVA `Range: bytes=0-`, para a descoberta de que
+         * o servidor ignora `Range` acontecer NA LARGADA e não depois de 40 GB. E
+         * `Accept-Encoding: identity` explícito ocupa a entrada do cabeçalho, para
+         * que nada insira `gzip` por baixo. */
+        let resposta = http
+            .get(endereco)
+            .header("Range", format!("bytes={local}-"))
+            .header("Accept-Encoding", "identity")
+            .send()
+            .await
+            .map_err(|_| Parada::Espera(Why::Rede))?;
 
-    let status = resposta.status().as_u16();
-    let cabecalhos = resposta.headers().clone();
-    let pegar = |nome: &str| {
-        cabecalhos
-            .get(nome)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
-    /* UMA PÁGINA NÃO É O JOGO. Hospedagem desconhecida costuma responder 200
-     * com HTML de espera — tamanho plausível, status certo, nenhum byte do
-     * arquivo. Recusar aqui faz a tarefa cair para o caminho seguinte
-     * (Real-Debrid, ou entregar ao navegador) em vez de gravar a página. */
-    if (200..300).contains(&status)
-        && pegar("content-type").is_some_and(|tipo| tipo.trim_start().to_ascii_lowercase().starts_with("text/html"))
-    {
-        return Err(Parada::Recusada {
-            why: Why::Pagina,
-            frase: "o endereço abriu uma página, não o arquivo",
-        });
-    }
-    let content_range = pegar("content-range");
-    let content_length = resposta.content_length();
-    let content_encoding = pegar("content-encoding");
-    let validador = pegar("etag").or_else(|| pegar("last-modified"));
+        let status = resposta.status().as_u16();
+        let cabecalhos = resposta.headers().clone();
+        let pegar = |nome: &str| {
+            cabecalhos
+                .get(nome)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        /* UMA PÁGINA NÃO É O JOGO. Hospedagem desconhecida costuma responder 200
+         * com HTML de espera — tamanho plausível, status certo, nenhum byte do
+         * arquivo. Recusar aqui faz a tarefa cair para o caminho seguinte
+         * (Real-Debrid, ou entregar ao navegador) em vez de gravar a página. */
+        if (200..300).contains(&status)
+            && pegar("content-type").is_some_and(|tipo| tipo.trim_start().to_ascii_lowercase().starts_with("text/html"))
+        {
+            return Err(Parada::Recusada {
+                why: Why::Pagina,
+                frase: "o endereço abriu uma página, não o arquivo",
+            });
+        }
+        let content_range = pegar("content-range");
+        let content_length = resposta.content_length();
+        let content_encoding = pegar("content-encoding");
+        let validador = pegar("etag").or_else(|| pegar("last-modified"));
 
-    let acao = queue::resume_action(
-        local,
-        esperado,
-        status,
-        content_range.as_deref(),
-        content_length,
-        content_encoding.as_deref(),
-        validador.as_deref(),
-    );
+        let acao = queue::resume_action(
+            local,
+            &esperado,
+            status,
+            content_range.as_deref(),
+            content_length,
+            content_encoding.as_deref(),
+            validador.as_deref(),
+        );
+        let total = queue::total_da_resposta(status, content_range.as_deref(), content_length);
+        let escreve = (200..300).contains(&status);
 
-    let de = match acao {
-        Retomada::Continuar { de } => de,
-        Retomada::ComecarDoZero => 0,
-        Retomada::Recusar(frase) => {
-            /* 4xx permanentes ficam FATAIS: um link morto tem que falhar
-             * rápido e cair para o caminho seguinte, em vez de entrar em laço
-             * de retentativa. 408 e 429 são as exceções — os dois querem
-             * dizer "de novo mais tarde", não "nunca". */
-            let why = if (400..500).contains(&status) && status != 408 && status != 429 {
-                Why::ServidorRecusou(status)
-            } else {
-                Why::Rede
-            };
-            return Err(Parada::Recusada { why, frase });
+        match acao {
+            // Já estava completo: só renomeia. Nenhum byte desta resposta é do arquivo.
+            Retomada::Continuar { de } if !escreve || (esperado.bytes > 0 && de == esperado.bytes) => {
+                finalizar(&parcial, alvo)?;
+                return Ok(de);
+            }
+            Retomada::Continuar { de } => {
+                saber(total.unwrap_or(0));
+                break (resposta, de, total);
+            }
+            Retomada::ComecarDoZero if escreve => {
+                saber(total.unwrap_or(0));
+                break (resposta, 0, total);
+            }
+            Retomada::ComecarDoZero if volta == 1 => local = 0,
+            Retomada::Mudou(_) if recomecar_se_mudou && volta == 1 => {
+                local = 0;
+                esperado = Esperado::default();
+            }
+            Retomada::ComecarDoZero => return Err(Parada::Espera(Why::Rede)),
+            Retomada::Recusar(frase) | Retomada::Mudou(frase) => {
+                /* 4xx permanentes ficam FATAIS: um link morto tem que falhar
+                 * rápido e cair para o caminho seguinte, em vez de entrar em laço
+                 * de retentativa. 408 e 429 são as exceções — os dois querem
+                 * dizer "de novo mais tarde", não "nunca". */
+                let why = if (400..500).contains(&status) && status != 408 && status != 429 {
+                    Why::ServidorRecusou(status)
+                } else {
+                    Why::Rede
+                };
+                return Err(Parada::Recusada { why, frase });
+            }
         }
     };
-
-    // Se já estava completo, só renomeia.
-    if esperado.bytes > 0 && de == esperado.bytes {
-        finalizar(&parcial, alvo)?;
-        return Ok(esperado.bytes);
-    }
 
     let mut arquivo = std::fs::OpenOptions::new()
         .write(true)
@@ -2387,8 +2527,9 @@ async fn transferir(
 
     /* `Pronta` QUER DIZER "os bytes chegaram e o tamanho bate", NÃO "o arquivo
      * presta". As fontes de catálogo não publicam hash; dizer isso é melhor
-     * que fingir. */
-    if esperado.bytes > 0 && escritos != esperado.bytes {
+     * que fingir. Sem tamanho esperado, vale o que o servidor anunciou. */
+    let conferir = if esperado.bytes > 0 { esperado.bytes } else { total.unwrap_or(0) };
+    if conferir > 0 && escritos != conferir {
         return Err(Parada::Espera(Why::Rede));
     }
 
@@ -2445,7 +2586,7 @@ pub fn baixar_uma_vez(url: &str, alvo: &Path, esperado_bytes: u64) -> Result<u64
     };
     runtime
         .block_on(transferir(
-            &http, url, alvo, &esperado, &progresso, &cancelar,
+            &http, url, alvo, &esperado, false, &progresso, &cancelar, &|_| {},
         ))
         .map_err(|parada| match parada {
             Parada::Cancelada => "cancelada".to_string(),
@@ -2590,8 +2731,8 @@ fn carregar(mundo: &mut Mundo) {
 /// da pasta de downloads) e volta para a fila do zero, com o mesmo endereço.
 fn baixar_de_novo(mundo: &mut Mundo, id: u64, agora: u64) {
     let Some(job) = mundo.fila.get(id).cloned() else { return };
-    let raiz = mundo.pasta_destino();
-    if job.pasta == raiz || !crate::instalador::dentro(&raiz, &job.pasta) {
+    let raizes = mundo.pastas_de_jogos();
+    if !raizes.iter().any(|raiz| job.pasta != *raiz && crate::instalador::dentro(raiz, &job.pasta)) {
         mundo.status = format!("{}: o arquivo está danificado; apague a pasta e baixe de novo", job.titulo);
         return;
     }
@@ -2712,10 +2853,11 @@ fn instalar_sozinho(mundo: &mut Mundo, pronto: &Pronto) {
 /// Na abertura: repack baixado que ainda espera no cartão "Instalar" (de uma
 /// versão que não instalava sozinha, ou fechada antes de começar) instala agora.
 fn instalar_pendentes(mundo: &mut Mundo) {
-    let Ok(entradas) = std::fs::read_dir(mundo.pasta_destino()) else { return };
-    let marcadores: Vec<String> = entradas
-        .flatten()
-        .map(|e| e.path())
+    let marcadores: Vec<String> = mundo
+        .pastas_de_jogos()
+        .iter()
+        .filter_map(|raiz| std::fs::read_dir(raiz).ok())
+        .flat_map(|entradas| entradas.flatten().map(|e| e.path()))
         .filter(|d| !d.join(BILHETE).exists())
         .filter_map(|d| std::fs::read_to_string(d.join("vitrine.jogo")).ok())
         .collect();
@@ -2770,13 +2912,24 @@ fn instalar_em(mundo: &mut Mundo, titulo: String, setup: PathBuf, continuar: Opt
      * disco, então cada parte apagada vira espaço para o jogo que está saindo. */
     /* NUNCA POR CIMA DE OUTRO JOGO: o mesmo título vindo de dois repacks (DODI e
      * FitGirl) caía na mesma pasta, e o segundo instalava por cima do primeiro. */
-    let livre = |p: &PathBuf| !tarefa.as_ref().is_some_and(|j| j.pasta == *p) && std::fs::read_dir(p).map_or(true, |mut e| e.next().is_none());
+    /* ...NEM DE OUTRA INSTALAÇÃO QUE AINDA NÃO COMEÇOU. A pasta só ganha arquivos quando o
+     * instalador anda, e ele espera a vez: os dois repacks do mesmo jogo que a abertura
+     * manda instalar juntos achavam a mesma pasta vazia. */
+    let ocupadas: Vec<PathBuf> = mundo.instalacoes.iter().filter(|i| i.fim.is_none()).map(|i| i.destino.clone()).collect();
+    let livre = |p: &PathBuf| {
+        !tarefa.as_ref().is_some_and(|j| j.pasta == *p)
+            && !ocupadas.iter().any(|o| crate::instalador::dentro(o, p) || crate::instalador::dentro(p, o))
+            && std::fs::read_dir(p).map_or(true, |mut e| e.next().is_none())
+    };
     let base = pasta_do_titulo(&titulo);
     /* O CAMINHO DIRETO INTERROMPIDO CONTINUA NA MESMA PASTA: as partes que já saíram estão
      * lá, inteiras. Numa pasta nova, o jogo ficaria partido em duas. */
     let raiz = mundo.pasta_destino();
+    let raizes = mundo.pastas_de_jogos();
     let continuar = continuar.filter(|d| {
-        d.parent().is_some_and(|p| p == raiz) && !tarefa.as_ref().is_some_and(|j| j.pasta == *d) && !d.join(BILHETE).exists()
+        d.parent().is_some_and(|p| raizes.iter().any(|r| p == r))
+            && !tarefa.as_ref().is_some_and(|j| j.pasta == *d)
+            && !d.join(BILHETE).exists()
     });
     let destino = continuar.unwrap_or_else(|| {
         std::iter::once(base.clone())
@@ -2846,10 +2999,10 @@ fn registrar_instalacao(
 /// A pasta que a Vitrine criou para este repack: a filha direta da pasta de
 /// downloads onde o setup está, mesmo que ele more mais fundo nela.
 fn pasta_do_repack(mundo: &Mundo, setup: &Path) -> Option<PathBuf> {
-    let raiz = mundo.pasta_destino();
+    let raizes = mundo.pastas_de_jogos();
     let mut atual = setup.parent()?;
     while let Some(pai) = atual.parent() {
-        if pai == raiz {
+        if raizes.iter().any(|raiz| pai == raiz) {
             return Some(atual.to_path_buf());
         }
         atual = pai;
@@ -2871,10 +3024,11 @@ fn uri_do_marcador(setup: &Path) -> String {
 
 /// Na abertura: instalação que terminou (ou morreu) com a Vitrine fechada.
 fn retomar_instalacoes(mundo: &mut Mundo) {
-    let Ok(entradas) = std::fs::read_dir(mundo.pasta_destino()) else { return };
-    let bilhetes: Vec<(PathBuf, String)> = entradas
-        .flatten()
-        .map(|e| e.path())
+    let bilhetes: Vec<(PathBuf, String)> = mundo
+        .pastas_de_jogos()
+        .iter()
+        .filter_map(|raiz| std::fs::read_dir(raiz).ok())
+        .flat_map(|entradas| entradas.flatten().map(|e| e.path()))
         .filter_map(|d| std::fs::read_to_string(d.join(BILHETE)).ok().map(|t| (d, t)))
         .collect();
     for (pasta, texto) in bilhetes {
@@ -2883,6 +3037,12 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
         };
         let setup = PathBuf::from(valor("setup"));
         let destino = PathBuf::from(valor("destino"));
+        /* O BILHETE DE QUEM ESTA ABERTURA JÁ COMEÇOU não é sobra da anterior: a tarefa pronta
+         * sem marcador instala na hora (`retomar_extracoes`), e o bilhete novo dela virava aqui
+         * "não terminou enquanto o Tungsten estava fechado", apagado com a instalação andando. */
+        if mundo.instalacoes.iter().any(|i| i.fim.is_none() && i.setup == setup) {
+            continue;
+        }
         /* O CAMINHO DIRETO (DODI, FitGirl) NÃO DEIXA LOG: quem desempacota é a
          * Vitrine. As partes que já saíram estão inteiras no destino; continua
          * das que restam. */
@@ -2894,34 +3054,53 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
         }
         let log = std::fs::read_to_string(valor("log")).unwrap_or_default();
         let sucesso = crate::instalador::sucesso_no_log(&log);
-        // Ainda instalando: quem decide é a próxima abertura.
-        if !sucesso && crate::instalador::em_uso(&setup) == Some(true) {
-            continue;
-        }
         let partes: u32 = valor("partes").parse().unwrap_or(0);
         let restam = crate::instalador::partes_principais(setup.parent().unwrap_or(&pasta)).len() as u32;
         let progresso = Arc::new(crate::instalador::Progresso::default());
         progresso.partes.store(partes, Ordering::Relaxed);
         progresso.apagadas.store(partes.saturating_sub(restam), Ordering::Relaxed);
         let tarefa = mundo.fila.jobs().iter().find(|j| j.pasta == pasta).map(|j| j.id);
+        /* AINDA INSTALANDO: o instalador calado segue com a Tungsten fechada. A LINHA VOLTA,
+         * E O A NÃO ABRE OUTRO. Antes, a instalação sumia da tela até a abertura seguinte, o
+         * cartão dizia "Instalar", e o A começava um segundo instalador do mesmo jogo junto
+         * com o primeiro. Um vigia espera o setup ser largado e fecha a conta como se a
+         * Tungsten nunca tivesse fechado. */
+        if !sucesso && crate::instalador::em_uso(&setup) == Some(true) {
+            if let Ok(mut v) = progresso.vendo.lock() {
+                *v = "o instalador continuou com o Tungsten fechado; esperando ele terminar".into();
+            }
+            let n = registrar_instalacao(mundo, &valor("titulo"), &setup, tarefa, &valor("uri"), &destino, progresso.clone());
+            let eu = mundo.eu.clone();
+            let caminho_do_log = PathBuf::from(valor("log"));
+            let _ = std::thread::Builder::new().name("vitrine-instalador".into()).spawn(move || {
+                let Some(codigo) = crate::instalador::esperar_o_de_fora(&setup, &progresso.parar) else { return };
+                let log = std::fs::read_to_string(&caminho_do_log).unwrap_or_default();
+                let mut resultado = crate::instalador::resultado_de_fora(
+                    &log,
+                    &destino,
+                    codigo,
+                    "o instalador que continuou com o Tungsten fechado saiu sem terminar",
+                );
+                if resultado.ok {
+                    crate::instalador::depois_de_instalar(&mut resultado, &setup, &progresso);
+                }
+                let _ = eu.send(Command::InstalacaoFim { n, resultado });
+            });
+            continue;
+        }
         let n = registrar_instalacao(mundo, &valor("titulo"), &setup, tarefa, &valor("uri"), &destino, progresso);
-        let resultado = crate::instalador::Resultado {
-            ok: sucesso,
-            codigo: None,
-            // Pasta vazia não é jogo instalado (ver `instalador::instalar`).
-            pasta: crate::instalador::pasta_do_log(&log)
-                .or_else(|| crate::instalador::executavel(&destino).is_some().then(|| destino.clone())),
-            exe: None,
-            motivo: "a instalação não terminou enquanto o Tungsten estava fechado".into(),
-            na_tela: false,
-            notas: Vec::new(),
-        };
+        let resultado = crate::instalador::resultado_de_fora(
+            &log,
+            &destino,
+            None,
+            "a instalação não terminou enquanto o Tungsten estava fechado",
+        );
         instalacao_terminou(mundo, n, resultado);
     }
 }
 
 fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::Resultado) {
-    let raiz = mundo.pasta_destino();
+    let raizes = mundo.pastas_de_jogos();
     let Some(idx) = mundo.instalacoes.iter().position(|i| i.n == n) else { return };
     // Fechando: o bilhete fica, nada é dado por perdido.
     if !resultado.ok && resultado.motivo == crate::instalador::FECHOU {
@@ -2985,7 +3164,14 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
     /* O MARCADOR VAI PARA A PASTA DO JOGO quando ela está na pasta de
      * downloads — é lá que a abertura procura. Senão fica na do download, que
      * então não pode ser apagada. */
-    let marcador_no_jogo = pasta.parent().is_some_and(|p| p == raiz);
+    let marcador_no_jogo = pasta.parent().is_some_and(|p| raizes.iter().any(|r| p == r));
+    // A pasta de jogos do repack (a de agora, ou uma de antes da troca): é nela que ele é filho.
+    let raiz = baixado
+        .as_deref()
+        .and_then(|b| b.parent())
+        .and_then(|p| raizes.iter().find(|r| p == *r))
+        .cloned()
+        .unwrap_or_else(|| raizes[0].clone());
     let alvo = exe.to_string_lossy().to_string();
     let corpo = format!(
         "# O que a Vitrine instalou aqui. E isto que faz o jogo continuar na\n\
@@ -3342,6 +3528,7 @@ mod tests {
         let dir = temp("prefs");
         let p = Prefs {
             pasta: "D:\\Jogos\\Vitrine".into(),
+            antigas: Vec::new(),
             simultaneos: 2,
             rd_client_id: "CI".into(),
             rd_client_secret: "CS".into(),
@@ -3549,6 +3736,7 @@ mod tests {
         assert_eq!(extensao_pela_assinatura(b"Ra"), None);
     }
 
+    #[test]
     fn o_nome_de_arquivo_de_uma_url_e_saneado() {
         assert_eq!(nome_de_uri("https://x/Jogo.part1.rar", "T"), "Jogo.part1.rar");
         assert_eq!(
@@ -3617,8 +3805,10 @@ mod tests {
             &format!("http://127.0.0.1:{porta}/u/abc"),
             &alvo,
             &Esperado { bytes: 0, validador: String::new() },
+            true,
             &Arc::new(AtomicU64::new(0)),
             &Arc::new(AtomicBool::new(false)),
+            &|_| {},
         ));
         assert!(matches!(resultado, Err(Parada::Recusada { why: Why::Pagina, .. })));
         assert!(!alvo.exists() && !alvo_parcial(&alvo).exists(), "nenhum byte da página no disco");
@@ -4527,5 +4717,390 @@ mod tests {
         // Nome curto e nome sem extensão continuam como eram.
         assert_eq!(nome_de_uri("https://x/Jogo.7z.001", "T"), "Jogo.7z.001");
         assert_eq!(nome_de_uri("https://x/u/abc123", "T"), "abc123");
+    }
+}
+
+/* Os bugs do download e da instalação achados em 18/12/2026, cada um com o caso que o
+ * mostrava. */
+#[cfg(test)]
+mod testes_download_e_instalacao {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    fn temp(nome: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vitrine-dl-bugs-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Um servidor que honra `Range` e responde 416 (com `bytes */N` e uma página de erro)
+    /// a quem pede além do fim, como os de verdade.
+    fn servidor_416(conteudo: Vec<u8>) -> u16 {
+        let ouvinte = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for fluxo in ouvinte.incoming() {
+                let Ok(mut fluxo) = fluxo else { continue };
+                let mut leitor = BufReader::new(fluxo.try_clone().unwrap());
+                let mut de = 0usize;
+                loop {
+                    let mut linha = String::new();
+                    if leitor.read_line(&mut linha).unwrap_or(0) == 0 || linha.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = linha.trim().to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        de = v.split('-').next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                    }
+                }
+                if de >= conteudo.len() {
+                    let corpo = b"<html>416 Range Not Satisfiable</html>";
+                    let _ = write!(
+                        fluxo,
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: text/html\r\nContent-Range: bytes */{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        conteudo.len(),
+                        corpo.len()
+                    );
+                    let _ = fluxo.write_all(corpo);
+                } else {
+                    let corpo = &conteudo[de..];
+                    let _ = write!(
+                        fluxo,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        corpo.len(),
+                        de,
+                        conteudo.len() - 1,
+                        conteudo.len()
+                    );
+                    let _ = fluxo.write_all(corpo);
+                }
+                let _ = fluxo.flush();
+            }
+        });
+        porta
+    }
+
+    /// Uma transferência só, com o que ela avisou à fila (`saber`).
+    fn baixar(porta: u16, alvo: &Path, esperado: Esperado, recomecar: bool) -> (Result<u64, Parada>, Vec<u64>) {
+        let http = reqwest::Client::builder().no_gzip().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let soube = std::sync::Mutex::new(Vec::new());
+        let r = rt.block_on(transferir(
+            &http,
+            &format!("http://127.0.0.1:{porta}/arquivo"),
+            alvo,
+            &esperado,
+            recomecar,
+            &Arc::new(AtomicU64::new(0)),
+            &Arc::new(AtomicBool::new(false)),
+            &|b| soube.lock().unwrap().push(b),
+        ));
+        (r, soube.into_inner().unwrap())
+    }
+
+    /// O `.parcial` completo de tamanho múltiplo de 8 MiB (o volume de 1000 MB de um
+    /// `.7z.001`, quando o antivírus segurou a renomeação) pede além do fim: 416. Sem tamanho
+    /// esperado (o download direto), o corpo da página de erro virava o arquivo.
+    #[test]
+    fn quatrocentos_e_dezesseis_nunca_vira_o_arquivo() {
+        let dir = temp("416");
+        let conteudo: Vec<u8> = (0..8 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let alvo = dir.join("Jogo.7z.001");
+        std::fs::write(alvo_parcial(&alvo), &conteudo).unwrap();
+        let (r, soube) = baixar(servidor_416(conteudo.clone()), &alvo, Esperado::default(), true);
+        let r = r.map_err(|p| match p {
+            Parada::Cancelada => "cancelada".to_string(),
+            Parada::Espera(w) => format!("espera {}", w.frase()),
+            Parada::Degrau(w) => format!("degrau {}", w.frase()),
+            Parada::Recusada { frase, .. } => format!("recusada {frase}"),
+        });
+        assert_eq!(r, Ok(conteudo.len() as u64));
+        assert!(std::fs::read(&alvo).unwrap() == conteudo, "o arquivo é o baixado, e não a página do 416");
+        assert!(!alvo_parcial(&alvo).exists());
+        assert!(soube.is_empty(), "nada desta resposta foi gravado");
+
+        // Um `.parcial` maior que o arquivo (sobra de outro): do zero, e o arquivo inteiro.
+        let pequeno = b"conteudo novo e menor".to_vec();
+        let alvo2 = dir.join("Outro.zip");
+        std::fs::write(alvo_parcial(&alvo2), &conteudo).unwrap();
+        let (r, soube) = baixar(servidor_416(pequeno.clone()), &alvo2, Esperado::default(), true);
+        assert_eq!(r.ok(), Some(pequeno.len() as u64));
+        assert_eq!(std::fs::read(&alvo2).unwrap(), pequeno);
+        assert_eq!(soube, [pequeno.len() as u64], "o tamanho vai para a fila antes do primeiro byte");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O arquivo do outro lado mudou de tamanho desde o começo do download: o `.parcial` é de
+    /// outro arquivo. No direto (o tamanho veio do próprio servidor), recomeça do zero sem
+    /// emendar; pelo Real-Debrid (o tamanho é a palavra dele), recusa sem tocar no disco.
+    #[test]
+    fn arquivo_que_mudou_recomeca_do_zero_no_direto() {
+        let dir = temp("mudou");
+        let novo = vec![2u8; 10 * 1024 * 1024];
+        let porta = servidor_416(novo.clone());
+        let alvo = dir.join("Jogo.zip");
+        let velho = vec![1u8; 8 * 1024 * 1024 + 5];
+        std::fs::write(alvo_parcial(&alvo), &velho).unwrap();
+        let esperado = Esperado { bytes: 9 * 1024 * 1024, validador: String::new() };
+
+        let (r, soube) = baixar(porta, &alvo, esperado.clone(), false);
+        assert!(matches!(r, Err(Parada::Recusada { .. })), "pelo Real-Debrid, recusa");
+        assert!(soube.is_empty());
+        assert_eq!(std::fs::read(alvo_parcial(&alvo)).unwrap(), velho, "recusar não mexe no disco");
+
+        let (r, soube) = baixar(porta, &alvo, esperado, true);
+        assert_eq!(r.ok(), Some(novo.len() as u64));
+        assert!(std::fs::read(&alvo).unwrap() == novo, "o arquivo novo inteiro, sem o miolo do velho");
+        assert_eq!(soube, [novo.len() as u64]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Um servidor que entrega devagar, para a linha ser vista no meio do download.
+    fn servidor_devagar(tamanho: usize) -> u16 {
+        let ouvinte = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for fluxo in ouvinte.incoming() {
+                let Ok(mut fluxo) = fluxo else { continue };
+                std::thread::spawn(move || {
+                    let mut leitor = BufReader::new(fluxo.try_clone().unwrap());
+                    let mut de = 0usize;
+                    loop {
+                        let mut linha = String::new();
+                        if leitor.read_line(&mut linha).unwrap_or(0) == 0 || linha.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = linha.trim().to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            de = v.split('-').next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        }
+                    }
+                    let de = de.min(tamanho);
+                    let cab = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        tamanho - de,
+                        de,
+                        tamanho - 1,
+                        tamanho
+                    );
+                    if fluxo.write_all(cab.as_bytes()).is_err() {
+                        return;
+                    }
+                    let pedaco = vec![5u8; 64 * 1024];
+                    let mut falta = tamanho - de;
+                    while falta > 0 {
+                        let n = falta.min(pedaco.len());
+                        if fluxo.write_all(&pedaco[..n]).is_err() {
+                            return;
+                        }
+                        falta -= n;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
+        });
+        porta
+    }
+
+    /// O download direto mostra porcentagem e "X de Y" ENQUANTO baixa, e a tarefa gravada
+    /// guarda o tamanho (é com ele que a retomada confere o arquivo). Antes, o total ficava
+    /// zero até o fim.
+    #[test]
+    fn download_direto_tem_porcentagem_enquanto_baixa() {
+        let raiz = temp("direto-porcentagem");
+        let tamanho = 3 * 1024 * 1024;
+        let porta = servidor_devagar(tamanho);
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Olhando(true));
+        servico.send(Command::Enfileirar { titulo: "Jogo Direto".into(), uri: format!("http://127.0.0.1:{porta}/Jogo.bin") });
+        let mut visto = 0u64;
+        let comeco = std::time::Instant::now();
+        let mut achou = None;
+        while comeco.elapsed().as_secs() < 30 && achou.is_none() {
+            if let Some(r) = servico.poll(&mut visto) {
+                achou = r
+                    .linhas
+                    .iter()
+                    .find(|l| l.titulo == "Jogo Direto" && l.rotulo == "BAIXANDO" && !l.percentual.is_empty())
+                    .map(|l| (l.percentual.clone(), l.tamanho.clone(), l.fracao));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (percentual, texto, fracao) = achou.expect("a linha do download direto nunca mostrou porcentagem");
+        assert!(percentual.ends_with('%') && texto.contains(" de "), "{percentual} · {texto}");
+        assert!((0.0..1.0).contains(&fracao), "{fracao}");
+        let tarefa = std::fs::read_dir(raiz.join("baixando"))
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|x| x == "tarefa"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .unwrap_or_default();
+        assert!(tarefa.contains(&format!("total={tamanho}")), "{tarefa}");
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Trocar a pasta de downloads lembra a de antes (a biblioteca, as instalações e os
+    /// repacks dela continuam valendo); voltar para uma pasta não a repete; e tudo volta do
+    /// disco igual.
+    #[test]
+    fn trocar_a_pasta_nao_esquece_a_de_antes() {
+        let raiz = temp("pastas-antigas");
+        let mut prefs = Prefs::ler(&raiz);
+        assert_eq!(prefs.pastas_de_jogos(&raiz), [raiz.join("Jogos")]);
+        prefs.trocar_pasta(&raiz, r"D:\Vitrine".into());
+        assert_eq!(prefs.pastas_de_jogos(&raiz), [PathBuf::from(r"D:\Vitrine"), raiz.join("Jogos")]);
+        prefs.trocar_pasta(&raiz, r"E:\Vitrine".into());
+        prefs.trocar_pasta(&raiz, r"d:\vitrine\".into());
+        let pastas = prefs.pastas_de_jogos(&raiz);
+        assert_eq!(pastas, [PathBuf::from(r"d:\vitrine\"), PathBuf::from(r"E:\Vitrine"), raiz.join("Jogos")]);
+        prefs.gravar(&raiz).unwrap();
+        assert_eq!(Prefs::ler(&raiz).pastas_de_jogos(&raiz), pastas);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O jogo instalado na pasta de antes da troca continua na biblioteca, e o repack de lá
+    /// que espera instalar ainda é achado na abertura.
+    #[test]
+    fn jogo_da_pasta_de_antes_continua_na_biblioteca() {
+        let raiz = temp("biblioteca-pasta-antiga");
+        let antiga = raiz.join("Jogos");
+        let jogo = antiga.join("Jogo Velho");
+        std::fs::create_dir_all(&jogo).unwrap();
+        let exe = jogo.join("JogoVelho.exe");
+        std::fs::write(&exe, [b"MZ".as_slice(), &[7u8; 64 * 1024]].concat()).unwrap();
+        std::fs::write(jogo.join("vitrine.jogo"), format!("titulo=Jogo Velho\nalvo={}\nestado=jogavel\n", exe.display())).unwrap();
+        let mut prefs = Prefs::ler(&raiz);
+        prefs.trocar_pasta(&raiz, raiz.join("Nova").to_string_lossy().into_owned());
+        let achados: Vec<String> =
+            prefs.pastas_de_jogos(&raiz).iter().flat_map(|p| crate::installed::vitrine_games(p)).map(|g| g.name).collect();
+        assert_eq!(achados, ["Jogo Velho"]);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    fn mundo_de_teste(raiz: &Path) -> (Mundo, tokio::sync::mpsc::UnboundedReceiver<Command>) {
+        let (eu, caixa) = tokio::sync::mpsc::unbounded_channel();
+        (Mundo::novo(raiz.to_path_buf(), Prefs::ler(raiz), eu), caixa)
+    }
+
+    /// Dois repacks do mesmo jogo instalando juntos (o da DODI e o da FitGirl, mandados pela
+    /// mesma abertura): cada um na sua pasta, mesmo antes de o primeiro criar a dele.
+    #[test]
+    fn mesmo_titulo_instalando_junto_vai_para_pastas_diferentes() {
+        let raiz = temp("mesmo-titulo");
+        let (mut mundo, _caixa) = mundo_de_teste(&raiz);
+        let jogos = mundo.pasta_destino();
+        let mut setups = Vec::new();
+        for nome in ["Jogo [dodi]", "Jogo [fitgirl]"] {
+            std::fs::create_dir_all(jogos.join(nome)).unwrap();
+            // Não é um executável de verdade: nada chega a rodar.
+            std::fs::write(jogos.join(nome).join("setup.exe"), b"nao e um programa").unwrap();
+            setups.push(jogos.join(nome).join("setup.exe"));
+        }
+        // A vez fica com o teste: as duas instalações esperam nela, e saem quando param.
+        let vez = crate::instalador::segurar_a_vez();
+        for setup in &setups {
+            instalar(&mut mundo, "Jogo".into(), setup.clone());
+        }
+        let destinos: Vec<PathBuf> = mundo.instalacoes.iter().map(|i| i.destino.clone()).collect();
+        for i in &mundo.instalacoes {
+            i.progresso.parar.store(true, Ordering::Release);
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        drop(vez);
+        assert_eq!(destinos, [jogos.join("Jogo"), jogos.join("Jogo (2)")]);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// A instalação que esta abertura acabou de começar (a tarefa pronta sem marcador) deixa
+    /// o bilhete dela: ele não é sobra da sessão anterior, e não vira "não terminou".
+    #[test]
+    fn bilhete_de_quem_ja_esta_instalando_nao_e_sobra() {
+        let raiz = temp("bilhete-novo");
+        let (mut mundo, _caixa) = mundo_de_teste(&raiz);
+        let repack = mundo.pasta_destino().join("Jogo [x]");
+        std::fs::create_dir_all(&repack).unwrap();
+        let setup = repack.join("setup.exe");
+        std::fs::write(&setup, b"nao e um programa").unwrap();
+        let destino = mundo.pasta_destino().join("Jogo");
+        std::fs::write(
+            repack.join(BILHETE),
+            format!("titulo=Jogo\nuri=\nsetup={}\ndestino={}\nlog=\npartes=0\n", setup.display(), destino.display()),
+        )
+        .unwrap();
+        let progresso = Arc::new(crate::instalador::Progresso::default());
+        registrar_instalacao(&mut mundo, "Jogo", &setup, None, "", &destino, progresso);
+        retomar_instalacoes(&mut mundo);
+        assert_eq!(mundo.instalacoes.len(), 1, "nenhuma linha \"não terminou\" a mais");
+        assert!(mundo.instalacoes[0].fim.is_none());
+        assert!(repack.join(BILHETE).exists(), "o bilhete da instalação andando fica");
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O instalador que continuou com a Tungsten fechada: na abertura seguinte a linha volta
+    /// como "instalando" (e o A não abre outro), e quando ele sai, o código de saída dele
+    /// fecha a conta: o jogo entra na biblioteca. O "instalador" aqui é o `ping` do Windows,
+    /// copiado como `setup.exe`: um programa que roda uns segundos e sai com 0.
+    #[test]
+    fn instalador_que_continuou_rodando_volta_para_a_tela() {
+        let raiz = temp("continuou-rodando");
+        let jogos = raiz.join("Jogos");
+        let repack = jogos.join("Jogo [x]");
+        let destino = jogos.join("Jogo");
+        std::fs::create_dir_all(&repack).unwrap();
+        std::fs::create_dir_all(&destino).unwrap();
+        let setup = repack.join("setup.exe");
+        let sistema = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        std::fs::copy(sistema.join("System32").join("PING.EXE"), &setup).unwrap();
+        let exe = destino.join("Jogo.exe");
+        std::fs::write(&exe, [b"MZ".as_slice(), &[7u8; 1024 * 1024]].concat()).unwrap();
+        std::fs::write(repack.join("vitrine.jogo"), format!("titulo=Jogo\nuri=\nalvo={}\nestado=instalar\n{TENTOU}\n", setup.display()))
+            .unwrap();
+        std::fs::write(
+            repack.join(BILHETE),
+            format!(
+                "titulo=Jogo\nuri=\nsetup={}\ndestino={}\nlog={}\npartes=0\n",
+                setup.display(),
+                destino.display(),
+                raiz.join("nao-existe.log").display()
+            ),
+        )
+        .unwrap();
+        use std::os::windows::process::CommandExt;
+        let mut rodando = std::process::Command::new(&setup)
+            .args(["-n", "6", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        assert_eq!(crate::instalador::em_uso(&setup), Some(true), "o Gerenciador de Reinicialização vê o setup rodando");
+
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Olhando(true));
+        let mut visto = 0u64;
+        let mut viu_instalando = false;
+        let mut fim = None;
+        let comeco = std::time::Instant::now();
+        while comeco.elapsed().as_secs() < 60 && fim.is_none() {
+            if let Some(r) = servico.poll(&mut visto) {
+                if let Some(l) = r.linhas.iter().find(|l| l.titulo == "Jogo") {
+                    viu_instalando |= l.rotulo == "INSTALANDO";
+                    if l.rotulo != "INSTALANDO" {
+                        fim = Some((l.rotulo.clone(), l.motivo.clone()));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = rodando.kill();
+        let _ = rodando.wait();
+        assert!(viu_instalando, "a linha voltou como \"instalando\" enquanto o setup rodava");
+        let (rotulo, motivo) = fim.expect("a instalação nunca terminou na tela");
+        assert_eq!(rotulo, "INSTALADO", "{motivo}");
+        let marcador = std::fs::read_to_string(destino.join("vitrine.jogo")).unwrap_or_default();
+        assert!(marcador.contains("estado=jogavel") && marcador.contains("Jogo.exe"), "{marcador}");
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 }

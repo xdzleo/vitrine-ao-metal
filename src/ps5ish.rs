@@ -1089,7 +1089,7 @@ fn pagina_do_jogo(t: &mut Tela, lib: &Library, i: usize) {
         }
     }
     // O preço, para o jogo que a pessoa não tem.
-    if let Some(p) = ui.precos.get(&lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty()) {
+    if let Some(p) = crate::precos::valendo(&ui.precos, lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty()) {
         let mut x = fim + 34.0;
         if !p.desconto.is_empty() {
             let dw = t.mede(S22, &p.desconto) + 20.0;
@@ -1355,7 +1355,7 @@ pub(crate) fn selos(t: &mut Tela, theme: &Theme, lib: &Library, i: usize, x: f32
         t.ret(x + 15.0, y + d - 21.0, ((d - 30.0) * progresso).max(6.0), 6.0, 3.0, BRANCO);
     }
     if lib.source[i] == Source::Catalogue && baixando > 100 && !foco {
-        if let Some(p) = ui.precos.get(&lib.appid[i]) {
+        if let Some(p) = crate::precos::valendo(&ui.precos, lib.appid[i]) {
             crate::library_screen::preco(t.list, theme, micro, p, (x + 12.0) * s, (y + d - 12.0) * s, (d - 24.0) * s, s);
         }
     }
@@ -1401,7 +1401,7 @@ fn titulo_do_bloco(t: &mut Tela, lib: &Library, i: usize, x: f32, y: f32, d: f32
     let at = t.list.mark();
     t.loja(lib.source[i], x + 21.0, y + d - 77.0);
     t.diz_ate(S22, x + 20.0, y + d - 34.0, lib.title(i), d - 40.0, BRANCO);
-    if let Some(p) = ui.precos.get(&lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty()) {
+    if let Some(p) = crate::precos::valendo(&ui.precos, lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty()) {
         let w = t.mede(S22, &p.agora);
         t.diz(S22, x + d - 20.0 - w, y + d - 77.0, &p.agora, BRANCO);
     }

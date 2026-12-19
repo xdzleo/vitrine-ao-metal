@@ -1029,6 +1029,104 @@ pub fn em_uso(caminho: &Path) -> Option<bool> {
     }
 }
 
+/// Quem está com o arquivo aberto, pelo mesmo Gerenciador de Reinicialização de `em_uso`:
+/// os PIDs. `None`: não deu para saber.
+pub fn processos_usando(caminho: &Path) -> Option<Vec<u32>> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::System::RestartManager::*;
+    let largo: Vec<u16> = caminho.as_os_str().encode_wide_nul();
+    let mut chave = [0u16; (CCH_RM_SESSION_KEY + 1) as usize];
+    let mut sessao = 0u32;
+    unsafe {
+        if RmStartSession(&mut sessao, 0, PWSTR(chave.as_mut_ptr())) != ERROR_SUCCESS {
+            return None;
+        }
+        let nomes = [PCWSTR(largo.as_ptr())];
+        let mut resposta = None;
+        if RmRegisterResources(sessao, Some(&nomes), None, None) == ERROR_SUCCESS {
+            let mut lugares = 8usize;
+            // A lista pode crescer entre a pergunta do tamanho e a da lista: três voltas.
+            for _ in 0..3 {
+                let mut lista = vec![RM_PROCESS_INFO::default(); lugares];
+                let (mut preciso, mut quantos, mut motivos) = (0u32, lugares as u32, 0u32);
+                let r = RmGetList(sessao, &mut preciso, &mut quantos, Some(lista.as_mut_ptr()), &mut motivos);
+                if r == ERROR_SUCCESS {
+                    lista.truncate(quantos as usize);
+                    resposta = Some(lista.iter().map(|p| p.Process.dwProcessId).collect());
+                    break;
+                }
+                if r != ERROR_MORE_DATA {
+                    break;
+                }
+                lugares = preciso as usize + 4;
+            }
+        }
+        let _ = RmEndSession(sessao);
+        resposta
+    }
+}
+
+/// O processo `pid`, aberto para esperar e ler o código de saída, se a imagem dele for
+/// `exe`. Aberto ANTES de ele sair: depois, o PID não diz mais nada.
+fn abrir_se_for(pid: u32, exe: &Path) -> Option<Processo> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid).ok()?;
+        let processo = Processo(h);
+        let mut caminho = vec![0u16; 32768];
+        let mut n = caminho.len() as u32;
+        QueryFullProcessImageNameW(processo.0, PROCESS_NAME_WIN32, PWSTR(caminho.as_mut_ptr()), &mut n).ok()?;
+        let imagem = PathBuf::from(String::from_utf16_lossy(&caminho[..n as usize]));
+        // O mesmo arquivo, escrito igual ou não (maiúsculas, o nome curto `ADMIN~1`).
+        let texto = |p: &Path| p.to_string_lossy().to_lowercase();
+        let canonico = |p: &Path| std::fs::canonicalize(p).ok().map(|c| texto(&c));
+        let igual = texto(&imagem) == texto(exe) || canonico(&imagem).is_some_and(|c| Some(c) == canonico(exe));
+        igual.then_some(processo)
+    }
+}
+
+/* O INSTALADOR QUE CONTINUOU COM A TUNGSTEN FECHADA. A instalação calada segue sozinha
+ * quando a Tungsten fecha (ver `instalar_aqui`); na abertura seguinte, ela ainda pode
+ * estar rodando. */
+/// Espera até ninguém mais usar o `setup` e devolve o código de saída do próprio setup,
+/// quando é ele quem roda (um `.exe`; o MSI roda pelo `msiexec`, e aí quem diz é o log).
+/// `None` se a Tungsten fechou antes.
+pub fn esperar_o_de_fora(setup: &Path, parar: &AtomicBool) -> Option<Option<u32>> {
+    let proprio = processos_usando(setup).unwrap_or_default().into_iter().find_map(|pid| abrir_se_for(pid, setup));
+    loop {
+        if parar.load(Ordering::Acquire) {
+            return None;
+        }
+        let saiu = proprio.as_ref().is_none_or(|p| p.esperar(0).is_some());
+        if saiu && em_uso(setup) != Some(true) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    Some(proprio.and_then(|p| p.esperar(0)))
+}
+
+/// Como terminou a instalação que a Tungsten não viu acabar: pelo código do setup, quando
+/// ela o tem, e pelo log; a pasta, pelo log ou pelo destino com jogo dentro.
+pub fn resultado_de_fora(log: &str, destino: &Path, codigo: Option<u32>, motivo: &str) -> Resultado {
+    let ok = codigo_de_sucesso(codigo) || sucesso_no_log(log);
+    Resultado {
+        ok,
+        codigo,
+        // Pasta vazia não é jogo instalado (ver `instalar`).
+        pasta: pasta_do_log(log).or_else(|| executavel(destino).is_some().then(|| destino.to_path_buf())),
+        exe: None,
+        motivo: if ok { String::new() } else { motivo.to_string() },
+        na_tela: false,
+        notas: Vec::new(),
+    }
+}
+
 trait Largo {
     fn encode_wide_nul(&self) -> Vec<u16>;
 }
@@ -1353,6 +1451,12 @@ pub fn depois_de_instalar(resultado: &mut Resultado, setup: &Path, progresso: &A
  * biblioteca abrindo o Luanti. E o Windows Installer recusa dois MSI ao mesmo tempo
  * (código 1618), o que vale também para os runtimes (o Visual C++ é MSI por dentro). */
 static UM_POR_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Para os testes: a vez tomada, como se outro instalador estivesse rodando.
+#[cfg(test)]
+pub fn segurar_a_vez() -> std::sync::MutexGuard<'static, ()> {
+    UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// A vez na fila, esperada na thread da instalação; `None` se a Vitrine fechou na espera.
 fn vez(progresso: &Progresso) -> Option<std::sync::MutexGuard<'static, ()>> {
@@ -2162,6 +2266,10 @@ fn copiar_pasta(origem: &Path, destino: &Path, progresso: &Arc<Progresso>) -> st
 /// série, uma senha): o instalador na tela de verdade, como um duplo clique. A foto
 /// diz depois onde ele pôs o jogo.
 pub fn instalar_na_tela(setup: &Path, progresso: &Arc<Progresso>) -> Resultado {
+    /* NA TELA TAMBÉM ESPERA A VEZ. A foto de antes e depois é a mesma dos calados: com
+     * outro instalador rodando junto, o atalho e a desinstalação DELE apareciam como o
+     * lugar deste jogo, o cartão abria o outro jogo, e o marcador ia parar na pasta dele. */
+    let Some(_vez) = vez(progresso) else { return Resultado { motivo: FECHOU.into(), ..Default::default() } };
     let foto = crate::instalado_onde::Foto::tirar();
     let pasta_setup = setup.parent().unwrap_or(Path::new(".")).to_path_buf();
     progresso.modo.store(2, Ordering::Relaxed);
@@ -2435,6 +2543,45 @@ pub fn recusa_apagar(baixado: &Path, raiz: &Path, instalado: Option<&Path>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O instalador na tela também espera a vez: com outro rodando, a foto de antes e depois
+    /// veria o jogo dele. Fechando na espera, sai sem abrir nada.
+    #[test]
+    fn na_tela_espera_a_vez() {
+        let _outro = segurar_a_vez();
+        let progresso = Arc::new(Progresso::default());
+        progresso.parar.store(true, Ordering::Release);
+        let r = instalar_na_tela(Path::new(r"C:\nao-existe\setup.exe"), &progresso);
+        assert_eq!(r.motivo, FECHOU, "esperou a vez, e não tentou abrir o setup");
+    }
+
+    /// O setup rodando é achado pelo arquivo, e o código de saída dele é lido depois que ele
+    /// sai, mesmo sem ser filho da Tungsten (o `ping` do Windows, copiado como `setup.exe`).
+    #[test]
+    fn o_de_fora_e_esperado_ate_sair_com_o_codigo() {
+        let pasta = pasta_de_teste("de-fora");
+        let setup = pasta.join("setup.exe");
+        let sistema = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        std::fs::copy(sistema.join("System32").join("PING.EXE"), &setup).unwrap();
+        use std::os::windows::process::CommandExt;
+        let mut filho = std::process::Command::new(&setup)
+            .args(["-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let pids = processos_usando(&setup).unwrap_or_default();
+        assert!(pids.contains(&filho.id()), "{pids:?} sem {}", filho.id());
+        let codigo = esperar_o_de_fora(&setup, &AtomicBool::new(false));
+        assert_eq!(codigo, Some(Some(0)));
+        assert_eq!(em_uso(&setup), Some(false));
+        let _ = filho.wait();
+        let r = resultado_de_fora("", &pasta, Some(0), "x");
+        assert!(r.ok && r.motivo.is_empty());
+        let r = resultado_de_fora("", &pasta, Some(1), "saiu sem terminar");
+        assert!(!r.ok && r.motivo == "saiu sem terminar" && r.pasta.is_none(), "pasta sem jogo não é jogo instalado");
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
 
     fn pasta_de_teste(nome: &str) -> PathBuf {
         let pasta = std::env::temp_dir().join(format!("vitrine-teste-{nome}-{}", std::process::id()));
