@@ -79,5 +79,5 @@
   do mod, e elas são das que se destrancam direto (sem os moldes de eventos).
 - Ainda não validado nesta versão: levar uma conquista do GTA VI à conta de verdade, a presença
   com o jogo aberto e a atualização do VODKA de ponta a ponta (não havia versão nova).
-- As correções do desempacotador da DODI (`unarc_host`) e do backend do Xodus estão no código, mas
-  esta versão leva os mesmos binários conferidos da anterior: entram quando forem recompilados.
+- O desempacotador da DODI (`unarc_host`) e o backend do Xodus vão recompilados com as correções,
+  com a procedência (tamanho e SHA-256) atualizada.
