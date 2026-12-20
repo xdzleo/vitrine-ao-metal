@@ -36,6 +36,15 @@
   português, as capturas, a arte larga e o trailer (o manifesto do Xbox, com linha do tempo,
   agora toca).
 
+**Mouse do controle**
+
+- **Escolher o launcher na troca de aplicativo, com o jogo aberto, às vezes deixava o mouse do
+  controle desligado.** O jogo aberto por um launcher (o GTA VI pelo VODKA) fica com a janela do
+  launcher como "a do jogo" até o jogo de verdade ser achado; escolhê-la caía no Voltar ao jogo,
+  e o controle ia para o "jogo". Agora o launcher vem como todo aplicativo, com o mouse. Vale
+  também para a barra do console.
+- O registro do mouse (`mouse.log`) anota quando o modo livre começa com o mouse recusado, e por quê.
+
 **Temas PS5, Xbox e Xbox 360**
 
 - Abrir a ficha de um jogo mostrava a arte do jogo da tela inicial atrás. A arte do início agora

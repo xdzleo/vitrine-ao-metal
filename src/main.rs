@@ -6397,7 +6397,8 @@ unsafe fn run() -> windows::core::Result<()> {
             match acao {
                 barra_console::Acao::Trazer(alvo)=>{
                     barra_console::soltar(false);
-                    let do_jogo=game_window.as_ref().is_some_and(|g|g.hwnd as usize==alvo);
+                    // O launcher tido como "a janela do jogo" vem como aplicativo (ver a troca de aplicativo).
+                    let do_jogo=game_window.as_ref().is_some_and(|g|g.hwnd as usize==alvo)&&!mouse_controle::interface_de_app(HWND(alvo as *mut _));
                     if do_jogo&&active_game.is_some(){
                         resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
                         sessions.send(game_session::Command::Resume);
@@ -6632,7 +6633,14 @@ unsafe fn run() -> windows::core::Result<()> {
                  * na tela de antes, e o botão do guia a traz de volta como sempre. */
                 Action::Switch(i)=>{
                     if let Some(janela)=ui.janelas.get(i-1).cloned(){
-                        let do_jogo=game_window.as_ref().is_some_and(|g|g.hwnd as usize==janela.hwnd);
+                        /* O LAUNCHER NÃO É O JOGO. O jogo aberto por um launcher (o GTA VI pelo
+                         * VODKA) fica com a janela DO LAUNCHER como "a do jogo" até o jogo de
+                         * verdade ser achado, às vezes a sessão toda. Escolher o launcher na troca
+                         * caía no Voltar ao jogo: o controle ia para o "jogo" e o mouse do controle
+                         * não ligava (raro, porque depende de quando a troca acontece). Uma
+                         * interface de aplicativo vai para a frente como todo aplicativo. */
+                        let do_jogo=game_window.as_ref().is_some_and(|g|g.hwnd as usize==janela.hwnd)
+                            &&!mouse_controle::interface_de_app(HWND(janela.hwnd as *mut _));
                         resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);FOCUS_RETURN.with(|v|v.set(None));
                         ui.screen=ui.console_previous;
                         if ui.screen==layout::Screen::Console{ui.console.open(console_model::Page::Home);}

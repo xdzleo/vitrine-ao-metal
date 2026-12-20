@@ -116,6 +116,9 @@ struct Estado {
      * Tungsten, atrás do aplicativo, e ela voltava para a frente. */
     travados: u32,
     gatilhos_travados: (bool, bool),
+    /// O modo livre na última conferência: ao entrar nele com o mouse recusado, o registro
+    /// anota o motivo (sem isto, "escolhi o app e o mouse não ligou" não deixava rastro).
+    livre: bool,
 }
 
 /// Trava o que está apertado agora: só volta a valer depois de solto.
@@ -177,6 +180,7 @@ unsafe fn laco() {
         rt: false,
         travados: 0,
         gatilhos_travados: (false, false),
+        livre: false,
     };
     let mut quando = Instant::now();
     loop {
@@ -202,9 +206,13 @@ unsafe fn laco() {
             let (modo, motivo) = pode_agir_porque();
             let pode = modo.is_some();
             // Só o que interessa: no modo livre (ou acabando de sair dele).
-            if pode != e.ativo && (LIVRE.load(Ordering::Acquire) || e.ativo) {
+            let livre = LIVRE.load(Ordering::Acquire);
+            if pode != e.ativo && (livre || e.ativo) {
                 anotar(pode, motivo);
+            } else if livre && !e.livre && !pode {
+                anotar(false, motivo);
             }
+            e.livre = livre;
             if pode != e.ativo || modo.is_some_and(|a| a != e.assistente) {
                 if !pode {
                     soltar_tudo(&mut e);
@@ -354,7 +362,7 @@ pub fn classe_de_app(classe: &str) -> bool {
         || (classe.starts_with("Qt") && classe.contains("QWindow"))
 }
 
-unsafe fn interface_de_app(janela: HWND) -> bool {
+pub unsafe fn interface_de_app(janela: HWND) -> bool {
     let mut nome = [0u16; 128];
     let n = GetClassNameW(janela, &mut nome);
     n > 0 && classe_de_app(&String::from_utf16_lossy(&nome[..n as usize]))
@@ -746,7 +754,7 @@ mod tests {
         let mut e = Estado {
             antes: Bruto::default(), ativo: false, assistente: false, pos: (0., 0.), ultimo: None, no_fim: 0., roda: (0., 0.),
             esquerdo: false, direito: false, meio: false, seta: None, combo: None, combo_sujo: false, teclado_em: None,
-            conferido: Instant::now(), nav: None, lt: false, rt: false, travados: 0, gatilhos_travados: (false, false),
+            conferido: Instant::now(), nav: None, lt: false, rt: false, travados: 0, gatilhos_travados: (false, false), livre: false,
         };
         // O A (e o RT) ainda apertados quando o mouse liga: não contam.
         let apertado = Bruto { botoes: bit::A | bit::MENU, rt: 1., ligado: true, ..Default::default() };
