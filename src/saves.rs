@@ -179,12 +179,16 @@ fn raiz_vitrine() -> PathBuf {
 }
 
 /// O manifesto reduzido, do disco; baixado e reduzido de novo a cada sete dias.
-fn manifesto() -> Manifesto {
+/// `com_rede` falso (o levantamento "na hora" da ficha): só o do disco. Baixar ali (dezenas
+/// de MB de YAML, até 2 minutos) prendia o fio dos saves e a ficha ficava em "Procurando os
+/// saves…" a cada semana, e a cada ficha aberta enquanto a rede não respondia; a passada
+/// com rede, que vem logo depois, é quem renova.
+fn manifesto(com_rede: bool) -> Manifesto {
     let cache = raiz_vitrine().join("ludusavi-saves.json");
     let velho = std::fs::metadata(&cache)
         .and_then(|m| m.modified())
         .map_or(true, |t| t.elapsed().unwrap_or_default() > Duration::from_secs(7 * 24 * 3600));
-    if velho {
+    if velho && com_rede {
         if let Some(m) = baixar_manifesto() {
             if let Ok(json) = serde_json::to_vec(&m) {
                 let _ = std::fs::create_dir_all(raiz_vitrine());
@@ -1151,7 +1155,7 @@ fn levantar_cancelavel(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: Option<Cance
     // o appid tirado dos arquivos do crack. A ficha continua com o original (é a chave dela).
     let jogo = &com_pasta_e_appid(jogo_ficha);
     let perfil = perfil(&jogo.nome);
-    let man = manifesto();
+    let man = manifesto(modo != ModoXbox::Local);
 
     // PC e Steam: o Ludusavi (e o perfil).
     let mut pc_raizes = Vec::new();
@@ -1239,7 +1243,7 @@ fn levantar_cancelavel(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: Option<Cance
             /* O SAVE DO XBOX JÁ BAIXADO VALE: é a mesma pasta do "baixar todos". Baixar de
              * novo só fora do modo local, e só se a cópia não for recente; o novo vai para a
              * mesma pasta, e a próxima ficha já abre com ele. */
-            let dir = pasta_todos().join(nome_de_pasta(&t.nome));
+            let dir = pasta_do_titulo(&pasta_todos(), &t.nome, &t.scid);
             /* A CÓPIA BAIXADA É DE UMA CONTA. A pasta leva só o nome do jogo: depois de trocar
              * de conta do Xbox, o save da conta anterior aparecia como o desta e, com a nuvem
              * fora do ar, era o que ia para o PC. A cópia de outra conta não conta como cópia. */
@@ -1398,7 +1402,11 @@ fn iguais(a: &Path, b: &Path) -> bool {
 
 /// Devolve o índice e a pasta onde o save ficou.
 fn baixar_na_copia(nuvem: &Nuvem, t: &XboxTitulo, dir: &Path) -> Result<(serde_json::Value, PathBuf), String> {
-    let novo = dir.with_extension("baixando");
+    // O sufixo vai no fim do nome: `with_extension` trocaria o que vem depois do último
+    // ponto ("S.T.A.L.K.E.R. 2" virava "S.T.A.L.K.E.R.baixando").
+    let mut novo = dir.as_os_str().to_os_string();
+    novo.push(".baixando");
+    let novo = PathBuf::from(novo);
     let _ = std::fs::remove_dir_all(&novo);
     let index = match nuvem.baixar_sobre(t, &novo, Some(dir)) {
         Ok(i) => i,
@@ -1622,6 +1630,16 @@ fn nome_de_pasta(nome: &str) -> String {
     s.trim().trim_end_matches('.').trim().to_string()
 }
 
+/* A PASTA DA CÓPIA DE UM TÍTULO, NUNCA A DE TODOS. Um título sem nome na lista da conta
+ * (acontece: o "baixar todos" já usava o scid no lugar) dava `pasta_todos().join("")`, a
+ * própria "Saves da nuvem Xbox". O jogo da loja casa pelo TitleId, não pelo nome, e o
+ * download seguinte trocava essa pasta pela nova (`baixar_na_copia` apaga a antiga):
+ * sumiam as cópias de todos os jogos e o relatório. Sem nome que sirva, vale o scid. */
+fn pasta_do_titulo(raiz: &Path, nome: &str, scid: &str) -> PathBuf {
+    let n = [nome, scid].into_iter().map(nome_de_pasta).find(|n| !n.is_empty()).unwrap_or_else(|| "_".into());
+    raiz.join(n)
+}
+
 /// Quantos arquivos de save a cópia baixada tem (pelo índice; a marca da conta não conta).
 fn n_blobs(dir: &Path) -> usize {
     std::fs::read(dir.join("index.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map_or(0, |i| blobs(&i, dir).len())
@@ -1655,7 +1673,7 @@ pub fn baixar_todos(avisar: &(dyn Fn(Lote) + Sync)) -> Lote {
                 let nome = t["name"].as_str().filter(|n| !n.is_empty()).or(t["scid"].as_str()).unwrap_or("?").to_string();
                 let scid = t["scid"].as_str().unwrap_or_default();
                 let pfn = t["pfn"].as_str().unwrap_or_default();
-                let dir = pasta.join(nome_de_pasta(&nome));
+                let dir = pasta_do_titulo(&pasta, &nome, scid);
                 let resultado: Result<(), String> = if scid.is_empty() || pfn.is_empty() {
                     Err(String::new())
                 } else if dir.join("index.json").is_file() && copia_da_conta(&dir, &nuvem.conta) {
@@ -2072,6 +2090,13 @@ mod tests {
         assert_eq!(nome_de_pasta("Call of Duty®: WWII"), "Call of Duty®_ WWII");
         assert_eq!(nome_de_pasta("Watch Dogs?2 ."), "Watch Dogs_2");
         assert_eq!(nome_de_pasta(r"A|B/C\D"), "A_B_C_D");
+        // Título sem nome (ou só pontos): a pasta é a do scid, nunca a raiz de todos, que o
+        // download seguinte apagaria inteira.
+        let raiz = Path::new(r"C:\Saves da nuvem Xbox");
+        assert_eq!(pasta_do_titulo(raiz, "", "00000000-0000-0000-0000-00006f2bbf2a"), raiz.join("00000000-0000-0000-0000-00006f2bbf2a"));
+        assert_eq!(pasta_do_titulo(raiz, " ... ", "abc"), raiz.join("abc"));
+        assert_eq!(pasta_do_titulo(raiz, "", ""), raiz.join("_"));
+        assert_eq!(pasta_do_titulo(raiz, "Halo", "abc"), raiz.join("Halo"));
     }
 
     /// O "baixar todos" de verdade, para `pasta_todos()` (só lê a nuvem).

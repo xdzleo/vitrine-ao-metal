@@ -940,7 +940,11 @@ impl Obra<'_> {
                 registrar_nxm()?;
                 let _ = std::fs::remove_file(arquivo_do_link());
                 let pagina = format!("https://www.nexusmods.com/{dominio}/mods/{id}?tab=files&file_id={arquivo}&nmm=1");
-                let _ = std::process::Command::new("cmd").args(["/C", "start", "", &pagina]).creation_flags(CREATE_NO_WINDOW).status();
+                /* PELO SHELL, E NÃO PELO `cmd /C start`: sem aspas (o Rust só põe com espaço),
+                 * o cmd lia cada `&` do endereço como outro comando, e a página abria sem
+                 * `file_id` e sem `nmm=1`, que é o que faz o "Slow download" devolver o link
+                 * `nxm://`. A instalação esperava os 5 minutos e desistia. */
+                crate::launch::hand_to_system(&pagina);
                 self.etapa("Conta gratuita: clique em \"Slow download\" na página que abriu. O resto é por aqui.", -1.0);
                 let inicio = Instant::now();
                 let (chave_do_link, expira) = loop {

@@ -350,11 +350,48 @@ fn pasta_midia() -> PathBuf {
     pasta().join("midia")
 }
 
-fn ler_arquivo() -> Arquivo {
-    crate::secrets::load_large(&arquivo_conversas())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// As conversas guardadas, e se dá para gravar por cima delas. O WhatsApp não
+/// manda o histórico de novo, então um arquivo que existe mas não abre (DPAPI,
+/// disco preso, JSON estragado) não pode virar uma lista vazia gravada em cima:
+/// ele vai para o lado (`.ilegivel`) antes; se nem isso der, esta sessão não grava.
+fn ler_arquivo() -> (Arquivo, bool) {
+    ler_arquivo_em(&arquivo_conversas())
+}
+
+fn ler_arquivo_em(caminho: &std::path::Path) -> (Arquivo, bool) {
+    if let Err(e) = std::fs::symlink_metadata(caminho) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return (Arquivo::default(), true);
+        }
+    }
+    match crate::secrets::load_large(caminho).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        Some(a) => (a, true),
+        None => {
+            let nome = caminho.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let lado = caminho.with_file_name(format!("{nome}.ilegivel"));
+            (Arquivo::default(), std::fs::rename(caminho, lado).is_ok())
+        }
+    }
+}
+
+/// Quantas conversas ficam no arquivo (a lista mostra `CONVERSAS`; a folga é para
+/// a que volta a ter mensagem chegar com o histórico) e o tamanho que ele não
+/// passa: acima do teto do `save_large` nada mais seria gravado.
+const GUARDA_CONVERSAS: usize = 4 * CONVERSAS;
+const GUARDA_BYTES: usize = 48 << 20;
+
+/// Tira as conversas mais antigas além de `limite`, menos as de `manter`.
+fn podar_conversas(chats: &mut HashMap<String, Chat>, limite: usize, manter: &[&str]) {
+    if chats.len() <= limite {
+        return;
+    }
+    let mut ordem: Vec<(String, u64)> = chats.iter().map(|(k, c)| (k.clone(), c.ts)).collect();
+    ordem.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (k, _) in ordem.into_iter().skip(limite) {
+        if !manter.contains(&k.as_str()) {
+            chats.remove(&k);
+        }
+    }
 }
 
 /// Apaga a sessão e as conversas: o aparelho deixou de existir para o WhatsApp.
@@ -841,6 +878,9 @@ struct Mundo {
     digitando: HashMap<String, (String, u8)>,
     /// As conversas cuja presença já foi pedida nesta conexão.
     presenca_pedida: std::collections::HashSet<String>,
+    /// Falso quando o arquivo de conversas existe, não abriu e nem deu para pô-lo
+    /// de lado: gravar agora trocaria o histórico por uma lista vazia.
+    gravavel: bool,
 }
 
 /// Duas filas para o mesmo trabalhador: a da frente (o que está na tela) passa
@@ -898,6 +938,7 @@ impl Mundo {
             presencas: Default::default(),
             digitando: Default::default(),
             presenca_pedida: Default::default(),
+            gravavel: true,
         }
     }
 
@@ -1408,12 +1449,26 @@ impl Mundo {
     }
 
     fn guardar(&mut self) {
-        if !self.sujo || self.a.eu.is_empty() {
+        if !self.sujo || self.a.eu.is_empty() || !self.gravavel {
             return;
         }
         self.sujo = false;
-        if let Ok(json) = serde_json::to_vec(&self.a) {
-            let _ = crate::secrets::save_large(&arquivo_conversas(), &json);
+        let manter = [self.aberta.clone(), self.vista.clone()];
+        let manter = [manter[0].as_str(), manter[1].as_str()];
+        let mut limite = GUARDA_CONVERSAS;
+        loop {
+            podar_conversas(&mut self.a.chats, limite, &manter);
+            let Ok(json) = serde_json::to_vec(&self.a) else { return };
+            if json.len() > GUARDA_BYTES && limite > CONVERSAS / 4 {
+                limite /= 2;
+                continue;
+            }
+            // Não gravou (arquivo preso pelo antivírus...): tenta de novo na próxima
+            // volta e na saída, em vez de dar por guardado.
+            if crate::secrets::save_large(&arquivo_conversas(), &json).is_err() {
+                self.sujo = true;
+            }
+            return;
         }
     }
 
@@ -1720,6 +1775,9 @@ async fn baixar_midias(cliente: Arc<Client>, mut ja: mpsc::UnboundedReceiver<Mid
         };
         let parcial = destino.with_extension("parcial");
         let gravou = tokio::fs::write(&parcial, &bytes).await.is_ok() && tokio::fs::rename(&parcial, &destino).await.is_ok();
+        if !gravou {
+            let _ = tokio::fs::remove_file(&parcial).await;
+        }
         // O vídeo fica com a miniatura que veio na mensagem.
         if !f.video {
             guardar_arte(bytes, arte.clone(), raiz.clone()).await;
@@ -1767,7 +1825,9 @@ async fn baixar_fotos(cliente: Arc<Client>, mut ja: mpsc::UnboundedReceiver<Stri
 
 async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex<(u64, Retrato)>>, chamada_partilha: Arc<Mutex<(u64, Chamada)>>, avisos: std::sync::mpsc::Sender<Aviso>) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
-    let mut m = Mundo::novo(partilha, chamada_partilha, ev_tx, avisos, ler_arquivo());
+    let (arquivo, gravavel) = ler_arquivo();
+    let mut m = Mundo::novo(partilha, chamada_partilha, ev_tx, avisos, arquivo);
+    m.gravavel = gravavel;
     let mut aba_aberta = false;
     let mut salvar = tokio::time::interval(Duration::from_secs(5));
     salvar.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1814,6 +1874,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.desligar().await;
                         apagar_tudo();
                         m.a = Arquivo::default();
+                        m.gravavel = true;
                         m.aberta.clear(); m.vista.clear();
                         m.r = Retrato { aviso: "Você saiu do WhatsApp neste PC.".into(), ..Default::default() };
                         m.publicar();
@@ -1908,6 +1969,7 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                         m.desligar().await;
                         apagar_tudo();
                         m.a = Arquivo::default();
+                        m.gravavel = true;
                         m.aberta.clear(); m.vista.clear();
                         m.r = Retrato { aviso, ..Default::default() };
                         m.publicar();
@@ -2099,6 +2161,39 @@ mod tests {
         assert!(m.aberta.is_empty(), "a aberta deixa de ser: o que chega nela volta a contar como não lida");
     }
     use super::*;
+
+    #[test]
+    fn conversas_que_nao_abrem_vao_para_o_lado_em_vez_de_sumir() {
+        let dir = std::env::temp_dir().join(format!("vitrine-whatsapp-ler-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let caminho = dir.join("conversas.dpapi");
+        // Não existe: começa vazio e pode gravar.
+        let (a, gravavel) = ler_arquivo_em(&caminho);
+        assert!(a.chats.is_empty() && gravavel);
+        // Guardado direito: volta inteiro.
+        let mut certo = Arquivo { eu: "eu".into(), ..Default::default() };
+        certo.chats.insert("a".into(), Chat { ts: 1, ..Default::default() });
+        crate::secrets::save_large(&caminho, &serde_json::to_vec(&certo).unwrap()).unwrap();
+        let (a, gravavel) = ler_arquivo_em(&caminho);
+        assert!(a.chats.contains_key("a") && a.eu == "eu" && gravavel);
+        // Existe e não abre: não é trocado por uma lista vazia; fica do lado, intacto.
+        std::fs::write(&caminho, b"nao e dpapi").unwrap();
+        let (a, gravavel) = ler_arquivo_em(&caminho);
+        assert!(a.eu.is_empty() && gravavel);
+        assert!(!caminho.exists());
+        assert_eq!(std::fs::read(dir.join("conversas.dpapi.ilegivel")).unwrap(), b"nao e dpapi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn podar_fica_com_as_mais_novas_e_com_a_da_tela() {
+        let mut chats: HashMap<String, Chat> = (0..10).map(|i| (format!("c{i}"), Chat { ts: i, ..Default::default() })).collect();
+        podar_conversas(&mut chats, 3, &["c0", ""]);
+        let mut ficou: Vec<&str> = chats.keys().map(String::as_str).collect();
+        ficou.sort();
+        assert_eq!(ficou, ["c0", "c7", "c8", "c9"]);
+    }
 
     #[test]
     fn numero_brasileiro_formatado() {

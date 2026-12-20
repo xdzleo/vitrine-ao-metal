@@ -597,6 +597,8 @@ fn main() {
     if let Some(index)=args.iter().position(|s|s=="--display-preview"){
         let values:Option<Vec<u32>>=args.iter().skip(index+1).take(3).map(|s|s.parse().ok()).collect();
         if let Some(v)=values.filter(|v|v.len()==3){
+            // A tela do console, quando não é a principal: sem ela o modo ia para a principal.
+            if let Some(gdi)=args.get(index+4).filter(|s|s.starts_with(r"\\.\")){display_mode::set_device(gdi);}
             let outcome=display_prompt::run(display_mode::Mode{width:v[0],height:v[1],hz:v[2]});
             std::process::exit(match outcome{Ok(true)=>0,Ok(false)=>2,Err(e)=>{eprintln!("Tela: {e}");3}});
         }std::process::exit(3);
@@ -937,6 +939,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     if !shutting_down {
                         let _ = c.child.kill();
                         record(&data, "child-terminated", c.child.id(), None);
+                        /* O fim pedido ao Windows não é imediato (preso no driver de
+                         * vídeo, leva segundos): sem um novo prazo, o laço girava a
+                         * zero de espera matando e gravando no rastro sem parar. */
+                        stopping = Some((Instant::now() + Duration::from_secs(1), next));
                     } else {
                         break;
                     }

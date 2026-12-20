@@ -258,6 +258,13 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
     // Um download por vez (as capas do catálogo e os atalhos podem pedir juntos).
     static UM_POR_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Ok(_vez) = UM_POR_VEZ.try_lock() else { return false };
+    /* UMA TENTATIVA COMPLETA POR DIA. Se a base mudar de formato e não render o índice
+     * (ou as fichas), `stale` continua verdadeiro, e cada abertura da Vitrine baixava
+     * de novo os ~110 MB, sem fim. A marca é gravada só com o zip inteiro no disco: uma
+     * queda ou um cancelamento no meio do download não conta como tentativa. */
+    let tentativa = root.join("launchbox-tentativa");
+    if std::fs::metadata(&tentativa).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
+        .is_some_and(|idade| idade < std::time::Duration::from_secs(24 * 3600)) { return false; }
     let zip = root.join("launchbox-metadata.zip");
     let parcial = zip.with_extension("parcial");
     let Ok(client) = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15))
@@ -286,10 +293,15 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
     }
     drop(arquivo);
     if std::fs::rename(&parcial, &zip).is_err() { return false; }
+    let _ = std::fs::write(&tentativa, b"");
     status("preparando capas do LaunchBox".into());
     let alvo = index_path(root);
     let zip_ = zip.clone();
-    let pronto = tokio::task::spawn_blocking(move || -> Option<usize> {
+    /* O ZIP SAI DENTRO DA TAREFA: se a linha das capas for interrompida no meio da
+     * leitura (um comando novo cancela o futuro), a tarefa continua sozinha, e os
+     * 110 MB ficavam no disco até a próxima renovação, dali a 30 dias. */
+    let pronto = tokio::task::spawn_blocking(move || {
+        let feito = (|| -> Option<usize> {
         let mut arquivo = zip::ZipArchive::new(std::fs::File::open(&zip_).ok()?).ok()?;
         let xml = arquivo.by_name("Metadata.xml").ok()?;
         let (mapa, ns2, artes) = construir_tudo(BufReader::with_capacity(1 << 20, xml));
@@ -315,6 +327,9 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
             crate::launchbox_fichas::gravar(&crate::launchbox_fichas::path(alvo.parent()?), &indice, &fichas)?;
         }
         Some(mapa.len())
+        })();
+        let _ = std::fs::remove_file(&zip_);
+        feito
     }).await.ok().flatten();
     let _ = std::fs::remove_file(&zip);
     pronto.is_some()

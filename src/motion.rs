@@ -699,8 +699,13 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
     moving |= m.aba_in.step(dt, ABA_IN);
     let typing = keyboard.is_some();
     if typing != m.seen_keyboard {
-        if typing {
+        if let Some((row, col)) = keyboard {
             m.keyboard_in.restart();
+            /* O FOCO NASCE NA TECLA DELE. A conta antiga ("o relógio ainda em zero") vinha
+             * depois do passo do relógio neste mesmo quadro e nunca valia: o anel
+             * atravessava a grade vindo da tecla da última vez que o teclado abriu. */
+            m.key_x.snap(col);
+            m.key_y.snap(row);
         } else {
             m.keyboard_in.finish();
         }
@@ -708,10 +713,6 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
     }
     moving |= m.keyboard_in.step(dt, KEYBOARD_IN);
     if let Some((row, col)) = keyboard {
-        if m.keyboard_in.running() && m.keyboard_in.linear(0.0, 1.0) == 0.0 {
-            m.key_x.snap(col);
-            m.key_y.snap(row);
-        }
         moving |= m.key_x.step(col, FOCUS_RATE * 1.3, dt, 0.002);
         moving |= m.key_y.step(row, FOCUS_RATE * 1.3, dt, 0.002);
     }
@@ -970,6 +971,26 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O teclado reaberto mostra o foco na tecla de partida, e não vindo da última usada.
+    #[test]
+    fn o_teclado_abre_com_o_foco_na_tecla_dele() {
+        let mut ui = UiState::default();
+        ui.keyboard = Some(crate::layout::Keyboard::new(crate::layout::Typing::Search));
+        passo(&mut ui, MAX_DT);
+        // Andou até o fim da grade e fechou.
+        if let Some(k) = ui.keyboard.as_mut() { k.row = 3; k.col = 9; }
+        for _ in 0..120 { passo(&mut ui, MAX_DT); }
+        assert_eq!(ui.motion.key_x.get(0.0), 9.0);
+        ui.keyboard = None;
+        passo(&mut ui, MAX_DT);
+        // Reaberto: o anel já está na tecla de partida no primeiro quadro.
+        let board = crate::layout::Keyboard::new(crate::layout::Typing::Search);
+        let (row, col) = (board.row as f32, board.col as f32);
+        ui.keyboard = Some(board);
+        passo(&mut ui, MAX_DT);
+        assert_eq!((ui.motion.key_x.get(-1.0), ui.motion.key_y.get(-1.0)), (col, row));
+    }
 
     /// Segurando para descer, a mola desliza; o `Follow` antigo dava trancos.
     /// A conta é a razão entre o passo maior e o menor de cada quadro em regime.

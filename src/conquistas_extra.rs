@@ -30,6 +30,11 @@ use std::sync::{
 use std::time::{Duration, SystemTime};
 
 pub(crate) fn http_get(url: &str) -> Option<Vec<u8>> {
+    http_get_com(url, &[])
+}
+
+/// `http_get` com cabeçalhos a mais (o cookie do idioma da Steam).
+fn http_get_com(url: &str, cabecalhos: &[(&str, &str)]) -> Option<Vec<u8>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     runtime.block_on(async {
         let client = reqwest::Client::builder()
@@ -37,7 +42,11 @@ pub(crate) fn http_get(url: &str) -> Option<Vec<u8>> {
             .timeout(Duration::from_secs(20))
             .build()
             .ok()?;
-        let response = client.get(url).send().await.ok()?.error_for_status().ok()?;
+        let mut pedido = client.get(url);
+        for (nome, valor) in cabecalhos {
+            pedido = pedido.header(*nome, *valor);
+        }
+        let response = pedido.send().await.ok()?.error_for_status().ok()?;
         response.bytes().await.ok().map(|b| b.to_vec())
     })
 }
@@ -315,6 +324,11 @@ pub(crate) fn parse_community_publico(html: &str) -> usize {
     parse_community(1, html).len()
 }
 
+/// Um nome de arquivo de ícone que pode ir no fim do endereço do CDN da Steam.
+fn icone_valido(nome: &str) -> bool {
+    !nome.is_empty() && !nome.contains(['/', '\\', '%']) && !nome.trim_matches('.').is_empty()
+}
+
 /// `api_name` → informação, para o jogo inteiro.
 fn parse_community(appid: u32, html: &str) -> HashMap<String, Info> {
     let mut out = HashMap::new();
@@ -329,9 +343,13 @@ fn parse_community(appid: u32, html: &str) -> HashMap<String, Info> {
         let Some(api) = escaped_field(chunk, "api_name") else { continue };
         let title = escaped_field(chunk, "name").unwrap_or_default();
         let description = escaped_field(chunk, "description").unwrap_or_default();
+        /* O NOME DO ÍCONE NEM SEMPRE É UM HASH: nos jogos mais antigos é um nome escolhido
+         * (`SURVIVE_CONTAINER_RIDE.jpg`, no Portal 2), e o filtro que aceitava só letras,
+         * números e ponto descartava 43 dos 51 ícones dele. Vale qualquer nome de arquivo;
+         * só barra, `%` e "." / ".." ficam de fora, e o resto vai codificado no endereço. */
         let icon = escaped_field(chunk, "icon_achieved")
-            .filter(|h| h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
-            .map(|h| format!("https://shared.fastly.steamstatic.com/community_assets/images/apps/{appid}/{h}"))
+            .filter(|h| icone_valido(h))
+            .map(|h| format!("https://shared.fastly.steamstatic.com/community_assets/images/apps/{appid}/{}", percent(&h)))
             .unwrap_or_default();
         let hidden = chunk
             .find("\\\"hidden\\\":")
@@ -341,16 +359,51 @@ fn parse_community(appid: u32, html: &str) -> HashMap<String, Info> {
     out
 }
 
-/// As conquistas de um appid num idioma da Steam, direto da página (sem cache).
-pub fn steam_schema_lang(appid: u32, lang: &str) -> HashMap<String, Info> {
-    http_get(&format!("https://steamcommunity.com/stats/{appid}/achievements/?l={lang}"))
-        .map(|html| parse_community(appid, &String::from_utf8_lossy(&html)))
-        .unwrap_or_default()
+/// A página pública de conquistas de um appid, no idioma pedido (`brazilian`, `english`).
+///
+/// O ENDEREÇO ANTIGO PERDIA O IDIOMA: `/stats/{appid}/achievements/?l=brazilian` passou a
+/// redirecionar para `/achievements/{appid}` sem o `l=`, e a página vinha no idioma padrão
+/// (inglês, para quem não manda `Accept-Language`): avisos, listas dos repacks e a lista
+/// do Goldberg saíam todos em inglês. O idioma vai no endereço novo e no cookie
+/// `Steam_Language`, que a Steam respeita em qualquer endereço e que segue num
+/// redirecionamento dentro do mesmo site.
+fn pagina_de_conquistas(appid: u32, lang: &str) -> Option<String> {
+    let lang: String = lang.chars().filter(char::is_ascii_alphanumeric).collect();
+    let cookie = format!("Steam_Language={lang}");
+    http_get_com(&format!("https://steamcommunity.com/achievements/{appid}?l={lang}"), &[("Cookie", cookie.as_str())])
+        .map(|html| String::from_utf8_lossy(&html).into_owned())
 }
 
-/// As conquistas de um appid, guardadas no disco por uma semana.
+/// A página respondeu, e o jogo não tem conquistas na Steam (`"groups":[]` nos dados dele).
+/// Diferente de uma página de erro, que também não traz nenhuma.
+fn pagina_sem_conquistas(appid: u32, html: &str) -> bool {
+    html.contains(&format!("\\\"appid\\\":{appid},")) && html.contains("\\\"groups\\\":[]")
+}
+
+/// As conquistas de um appid num idioma da Steam, direto da página (sem cache).
+pub fn steam_schema_lang(appid: u32, lang: &str) -> HashMap<String, Info> {
+    pagina_de_conquistas(appid, lang).map(|html| parse_community(appid, &html)).unwrap_or_default()
+}
+
+/// As conquistas de um appid, em português quando há, guardadas no disco por uma semana.
 pub fn steam_schema(appid: u32) -> HashMap<String, Info> {
-    let file = dir().join(format!("steam-{appid}.json"));
+    steam_schema_em(&dir(), appid, |appid| pagina_de_conquistas(appid, "brazilian"))
+}
+
+/// `steam_schema` com a pasta e a busca da página à parte (para o teste).
+///
+/// - `steam-{appid}.pt.json`: o nome novo. Os guardados antes (`steam-{appid}.json`) vieram
+///   em inglês e sem os ícones com "_", e não valem como "da semana".
+/// - SEM REDE, A LISTA GUARDADA: depois de uma semana a lista era jogada fora na primeira
+///   falha da rede, e quem jogava desconectado perdia nomes, descrições e ícones nos avisos
+///   e na lista; a guardada (mesmo velha, mesmo a antiga em inglês) vale até a rede voltar.
+/// - JOGO SEM CONQUISTAS TAMBÉM FICA GUARDADO, quando a página diz isso com todas as letras:
+///   antes cada ficha aberta dele (e cada aviso) buscava a página de novo. Página de erro ou
+///   de outro formato não apaga o que havia.
+fn steam_schema_em(pasta: &Path, appid: u32, buscar: impl FnOnce(u32) -> Option<String>) -> HashMap<String, Info> {
+    let file = pasta.join(format!("steam-{appid}.pt.json"));
+    let antigo = pasta.join(format!("steam-{appid}.json"));
+    let ler = |f: &Path| -> Option<HashMap<String, Info>> { serde_json::from_slice(&std::fs::read(f).ok()?).ok() };
     let fresh = file
         .metadata()
         .and_then(|m| m.modified())
@@ -358,17 +411,19 @@ pub fn steam_schema(appid: u32) -> HashMap<String, Info> {
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .is_some_and(|age| age < Duration::from_secs(7 * 24 * 3600));
     if fresh {
-        if let Some(map) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        if let Some(map) = ler(&file) {
             return map;
         }
     }
-    let Some(html) = http_get(&format!("https://steamcommunity.com/stats/{appid}/achievements/?l=brazilian")) else {
-        return HashMap::new();
-    };
-    let map = parse_community(appid, &String::from_utf8_lossy(&html));
-    if !map.is_empty() {
-        let _ = std::fs::create_dir_all(dir());
-        let _ = std::fs::write(&file, serde_json::to_vec(&map).unwrap_or_default());
+    let guardada = || ler(&file).or_else(|| ler(&antigo)).unwrap_or_default();
+    let Some(html) = buscar(appid) else { return guardada() };
+    let map = parse_community(appid, &html);
+    if map.is_empty() && !pagina_sem_conquistas(appid, &html) {
+        return guardada();
+    }
+    let _ = std::fs::create_dir_all(pasta);
+    if std::fs::write(&file, serde_json::to_vec(&map).unwrap_or_default()).is_ok() {
+        let _ = std::fs::remove_file(&antigo);
     }
     map
 }
@@ -430,7 +485,13 @@ fn is_goldberg(dll: &Path) -> bool {
     false
 }
 
-/// A pasta da DLL da Steam do jogo: a do executável, ou a mais rasa abaixo da raiz.
+/// A pasta da DLL da Steam do jogo: a do executável, a mais rasa abaixo dela, ou a pasta
+/// de cima (o executável em `bin\`), sem descer nas vizinhas.
+///
+/// NUNCA NAS PASTAS VIZINHAS: com o executável na raiz do jogo (`C:\Jogos\Foo\Foo.exe`, o
+/// lançador do Unreal), a pasta de cima é a de todos os jogos. A busca descia nelas e
+/// pegava a DLL de OUTRO jogo: a lista de conquistas errada no menu rápido e a lista do
+/// Goldberg escrita na pasta do outro.
 fn steam_api_dir(exe: &Path) -> Option<PathBuf> {
     let has_dll = |dir: &Path| -> Option<PathBuf> {
         std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
@@ -440,24 +501,23 @@ fn steam_api_dir(exe: &Path) -> Option<PathBuf> {
         })
     };
     let dir = exe.parent()?;
-    if let Some(dll) = has_dll(dir) {
-        return Some(dll);
-    }
-    // Unreal: o executável fica em Binaries/Win64 e a DLL junto; outros, um nível acima.
-    let mut stack = vec![(dir.parent().unwrap_or(dir).to_path_buf(), 0)];
-    while let Some((d, depth)) = stack.pop() {
+    // Em largura, a mais rasa primeiro. Unreal: `Foo.exe` na raiz e a DLL em `Foo\Binaries\Win64`.
+    let mut fila = std::collections::VecDeque::from([(dir.to_path_buf(), 0)]);
+    while let Some((d, depth)) = fila.pop_front() {
         if let Some(dll) = has_dll(&d) {
             return Some(dll);
         }
         if depth < 4 {
-            for e in std::fs::read_dir(&d).ok()?.flatten().take(200) {
-                if e.path().is_dir() {
-                    stack.push((e.path(), depth + 1));
+            // Uma pasta sem acesso não encerra a busca; atalho de pasta não é seguido.
+            let Ok(entradas) = std::fs::read_dir(&d) else { continue };
+            for e in entradas.flatten().take(200) {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    fila.push_back((e.path(), depth + 1));
                 }
             }
         }
     }
-    None
+    dir.parent().and_then(has_dll)
 }
 
 fn read_appid(file: &Path) -> Option<u32> {
@@ -545,6 +605,9 @@ pub fn conquistas_funcionam(alvo: &str, nome: &str, steam_id: u32, xbox: bool) -
             _ => Ok(()),
         };
     }
+    if crate::conquistas_gta6::arquivo_de(alvo).is_some() {
+        return Ok(());
+    }
     let exe = Path::new(alvo);
     let Some(dll) = steam_api_dir(exe) else { return Err("este jogo não tem emulador da Steam".into()) };
     let dir = dll.parent().unwrap_or(Path::new("."));
@@ -572,6 +635,9 @@ pub fn lista_do_aberto(alvo: &str, nome: &str, tempo: crate::trofeus_switch::Tem
             Estado::SemConquistas => Err("Não achei a lista de conquistas deste jogo.".into()),
             _ => Err("Não foi possível ler as conquistas agora.".into()),
         };
+    }
+    if let Some(arquivo) = crate::conquistas_gta6::arquivo_de(alvo) {
+        return Ok(crate::conquistas_gta6::linhas(&arquivo));
     }
     let (_, linhas) = lista_do_repack(Path::new(alvo))
         .ok_or("Não achei o emulador da Steam deste jogo, então não sei quais conquistas ele tem.")?;
@@ -674,7 +740,8 @@ impl Base {
 }
 
 pub struct RepackWatch {
-    rx: mpsc::Receiver<Earned>,
+    /// A conquista e se o aviso é silencioso (o GTA VI com o mod mostrando o dele).
+    rx: mpsc::Receiver<(Earned, bool)>,
     stop: Arc<AtomicBool>,
 }
 
@@ -727,7 +794,7 @@ impl RepackWatch {
                             xbox_confirmed: false,
                             gamerscore: 0,
                         };
-                        if tx.send(event).is_err() {
+                        if tx.send((event, false)).is_err() {
                             return;
                         }
                         crate::wake::notify();
@@ -737,7 +804,13 @@ impl RepackWatch {
         });
         Self { rx, stop }
     }
-    pub fn poll(&self) -> Option<Earned> {
+    /// O GTA VI num emulador de PC: o progresso do mod Local Achievements (ver `conquistas_gta6`).
+    pub fn gta6(arquivo: PathBuf) -> Self {
+        let (rx, stop) = crate::conquistas_gta6::vigiar(arquivo);
+        Self { rx, stop }
+    }
+    /// A próxima conquista, e se o aviso dela é silencioso (só registro e celular).
+    pub fn poll(&self) -> Option<(Earned, bool)> {
         self.rx.try_recv().ok()
     }
 }
@@ -928,6 +1001,28 @@ fn ra_estado(texto: &str) -> (u32, HashSet<u32>) {
     (jogo, dadas)
 }
 
+/// Junta os pedaços lidos do log em linhas inteiras.
+///
+/// EM BYTES ATÉ A LINHA FECHAR: uma letra acentuada (o nome da conquista no log do
+/// DuckStation e do PCSX2) cortada entre duas leituras virava "�" nas duas metades,
+/// quando cada pedaço era convertido para texto sozinho.
+#[derive(Default)]
+struct Linhas(Vec<u8>);
+
+impl Linhas {
+    /// As linhas que fecharam com este pedaço; o resto espera o próximo.
+    fn alimentar(&mut self, pedaco: &[u8]) -> Vec<String> {
+        self.0.extend_from_slice(pedaco);
+        let fim = self.0.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let linhas = String::from_utf8_lossy(&self.0[..fim]).lines().map(str::to_string).collect();
+        self.0.drain(..fim);
+        linhas
+    }
+    fn limpar(&mut self) {
+        self.0.clear();
+    }
+}
+
 pub struct RetroWatch {
     rx: mpsc::Receiver<Earned>,
     stop: Arc<AtomicBool>,
@@ -937,7 +1032,9 @@ impl RetroWatch {
     /// Quem vigia o jogo deste emulador: o log (RetroArch, DuckStation, PCSX2) ou os
     /// arquivos de troféu (RPCS3, Xenia). No Switch, os saves, com as listas do TrophyNX.
     /// `nome` e `tempo` são do jogo aberto, para as listas do Switch.
-    pub fn start(system: crate::emulators::System, exe: &Path, nome: &str, tempo: crate::trofeus_switch::Tempo) -> Option<Self> {
+    /// `ja_aberto`: o jogo já rodava quando o vigia começou (adotado, ou a Vitrine que
+    /// reiniciou com ele aberto); o que o log já tem é passado, por mais novo que seja.
+    pub fn start(system: crate::emulators::System, exe: &Path, nome: &str, tempo: crate::trofeus_switch::Tempo, ja_aberto: bool) -> Option<Self> {
         use crate::emulators::System;
         if matches!(system, System::Switch | System::Switch2) {
             return Some(Self::switch(system, exe.parent()?.to_path_buf(), nome.to_string(), tempo));
@@ -961,13 +1058,18 @@ impl RetroWatch {
             use std::io::{Read, Seek, SeekFrom};
             /* O LOG DA SESSÃO ANTERIOR NÃO CONTA: se o arquivo é de antes desta
              * abertura, começa do fim; o RetroArch o refaz ao abrir, e aí o
-             * tamanho cai e a leitura volta para o começo. */
-            let old = log
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t + Duration::from_secs(2) < started);
+             * tamanho cai e a leitura volta para o começo.
+             * O JOGO QUE JÁ RODAVA TAMBÉM NÃO: adotado (ou a Vitrine que reiniciou no meio
+             * do jogo), o log é desta mesma sessão e está sendo escrito (o PCSX2 escreve a
+             * cada mudança do "rich presence"). Pela data ele parecia novo, a leitura
+             * começava do zero, e TODA conquista já ganha na sessão saía de novo na tela. */
+            let old = ja_aberto
+                || log
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t + Duration::from_secs(2) < started);
             let mut pos = if old { log.metadata().map(|m| m.len()).unwrap_or(0) } else { 0 };
-            let mut pending = String::new();
+            let mut pending = Linhas::default();
             let mut game = 0u32;
             let mut list: HashMap<u32, RaAchievement> = HashMap::new();
             let mut seen = HashSet::new();
@@ -989,7 +1091,7 @@ impl RetroWatch {
                 let Ok(len) = log.metadata().map(|m| m.len()) else { continue };
                 if len < pos {
                     pos = 0;
-                    pending.clear();
+                    pending.limpar();
                 }
                 if len == pos {
                     continue;
@@ -1003,11 +1105,7 @@ impl RetroWatch {
                     continue;
                 }
                 pos += chunk.len() as u64;
-                pending.push_str(&String::from_utf8_lossy(&chunk));
-                let complete = pending.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                let lines: Vec<String> = pending[..complete].lines().map(str::to_string).collect();
-                pending.drain(..complete);
-                for line in lines {
+                for line in pending.alimentar(&chunk) {
                     match ra_line(&line) {
                         Some(RaLine::Game(id)) => {
                             game = id;
@@ -1241,6 +1339,35 @@ mod tests {
         p
     }
 
+    /// A pasta de jogos deste PC: Burnout (EA, sem DLL da Steam) ao lado do Attack on
+    /// Titan 2 (com a DLL na raiz). A busca subia para a pasta de jogos e devolvia a DLL
+    /// do vizinho; o DRIVE Rally tem a dele três pastas abaixo do executável.
+    #[test]
+    fn a_dll_da_steam_nunca_vem_do_jogo_vizinho() {
+        let jogos = temp("vizinho");
+        let burnout = jogos.join("Burnout Paradise Remastered");
+        let aot = jogos.join("Attack on Titan 2 - A.O.T.2");
+        let drive = jogos.join("DRIVE Rally [bd60da20]").join("DRIVE Rally.SteamGG.NET");
+        let plugins = drive.join("DRIVERally_Data").join("Plugins").join("x86_64");
+        for p in [&burnout, &aot, &plugins] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(burnout.join("BurnoutPR.exe"), b"MZ").unwrap();
+        std::fs::write(aot.join("AOT2_EU.exe"), b"MZ").unwrap();
+        std::fs::write(aot.join("steam_api64.dll"), b"MZ").unwrap();
+        std::fs::write(drive.join("DRIVERally.exe"), b"MZ").unwrap();
+        std::fs::write(plugins.join("steam_api64.dll"), b"MZ").unwrap();
+        assert_eq!(steam_api_dir(&burnout.join("BurnoutPR.exe")), None, "a DLL do Attack on Titan não é do Burnout");
+        assert_eq!(steam_api_dir(&aot.join("AOT2_EU.exe")), Some(aot.join("steam_api64.dll")));
+        assert_eq!(steam_api_dir(&drive.join("DRIVERally.exe")), Some(plugins.join("steam_api64.dll")));
+        // O executável em `bin\` e a DLL na raiz do jogo: um nível acima vale.
+        let raiz = jogos.join("Outro");
+        std::fs::create_dir_all(raiz.join("bin")).unwrap();
+        std::fs::write(raiz.join("steam_api64.dll"), b"MZ").unwrap();
+        assert_eq!(steam_api_dir(&raiz.join("bin").join("jogo.exe")), Some(raiz.join("steam_api64.dll")));
+        let _ = std::fs::remove_dir_all(&jogos);
+    }
+
     #[test]
     fn conquista_antiga_nunca_vira_nova() {
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
@@ -1309,6 +1436,71 @@ mod tests {
         assert_eq!(pretty("ACH_FIRST_ARREST"), "First arrest");
     }
 
+    /// O Portal 2 (e tantos jogos antigos): o ícone tem nome, com "_". Visto na página real:
+    /// 43 dos 51 ícones dele ficavam de fora.
+    #[test]
+    fn icone_com_nome_e_sublinhado_vale() {
+        let html = r#"x{\"internal_key\":1,\"api_name\":\"ACH.SURVIVE_CONTAINER_RIDE\",\"name\":\"Bom Dia, Flor do Dia\",\"description\":\"d\",\"hidden\":false,\"archived\":false,\"icon_achieved\":\"SURVIVE_CONTAINER_RIDE.jpg\",\"icon_unachieved\":\"SURVIVE_CONTAINER_RIDE_BW.jpg\",\"groupid\":2},{\"internal_key\":2,\"api_name\":\"B\",\"name\":\"Bê\",\"icon_achieved\":\"..\"},{\"internal_key\":3,\"api_name\":\"C\",\"name\":\"Cê\",\"icon_achieved\":\"a b-c.jpg\"}"#;
+        let map = parse_community(620, html);
+        assert_eq!(map["ACH.SURVIVE_CONTAINER_RIDE"].icon, "https://shared.fastly.steamstatic.com/community_assets/images/apps/620/SURVIVE_CONTAINER_RIDE.jpg");
+        assert_eq!(map["ACH.SURVIVE_CONTAINER_RIDE"].title, "Bom Dia, Flor do Dia");
+        assert_eq!(map["B"].icon, "", "\"..\" não é arquivo");
+        assert!(map["C"].icon.ends_with("/apps/620/a%20b-c.jpg"), "{}", map["C"].icon);
+        for ruim in ["", ".", "..", "a/b.jpg", "a\\b.jpg", "a%2Fb.jpg"] {
+            assert!(!icone_valido(ruim), "{ruim}");
+        }
+    }
+
+    /// A lista guardada: da semana, velha quando a rede falta, e "sem conquistas" também.
+    #[test]
+    fn a_lista_da_steam_guardada_vale_sem_rede() {
+        let pasta = temp("schema");
+        let pagina = |nome: &str| -> Option<String> {
+            Some(format!(r#"{{\"appid\":7,\"language\":\"brazilian\",\"groups\":[{{\"achievements\":[{{\"internal_key\":1,\"api_name\":\"A\",\"name\":\"{nome}\",\"icon_achieved\":\"a.jpg\"}}]}}]}}"#))
+        };
+        // Primeira vez: da rede, guardada com o nome novo.
+        assert_eq!(steam_schema_em(&pasta, 7, |_| pagina("Primeira"))["A"].title, "Primeira");
+        assert!(pasta.join("steam-7.pt.json").is_file());
+        // Da semana: nem chama a rede.
+        assert_eq!(steam_schema_em(&pasta, 7, |_| panic!("não era para buscar"))["A"].title, "Primeira");
+        // Velha e sem rede: a guardada vale.
+        let velho = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        std::fs::File::options().write(true).open(pasta.join("steam-7.pt.json")).unwrap().set_modified(velho).unwrap();
+        assert_eq!(steam_schema_em(&pasta, 7, |_| None)["A"].title, "Primeira", "sem rede, a guardada");
+        // Velha, e a Steam devolve uma página de erro: a guardada também.
+        assert_eq!(steam_schema_em(&pasta, 7, |_| Some("<title>Erro</title>".into()))["A"].title, "Primeira");
+        // Velha e com rede: a nova.
+        assert_eq!(steam_schema_em(&pasta, 7, |_| pagina("Segunda"))["A"].title, "Segunda");
+        // Só a antiga (em inglês, do endereço velho) e sem rede: ela vale; com rede, some.
+        std::fs::write(pasta.join("steam-8.json"), r#"{"X":{"title":"Old","description":"","icon":""}}"#).unwrap();
+        assert_eq!(steam_schema_em(&pasta, 8, |_| None)["X"].title, "Old");
+        let vazia = || Some(r#"{\"appid\":8,\"language\":\"brazilian\",\"groups\":[],\"schema_hash\":0}"#.to_string());
+        assert!(steam_schema_em(&pasta, 8, |_| vazia()).is_empty(), "a página diz: sem conquistas");
+        assert!(!pasta.join("steam-8.json").exists(), "a antiga sai quando a nova é gravada");
+        // O jogo sem conquistas fica guardado: a próxima vez não busca.
+        assert!(steam_schema_em(&pasta, 8, |_| panic!("não era para buscar")).is_empty());
+        // Página de erro de um jogo nunca visto: nada guardado, tenta de novo depois.
+        assert!(steam_schema_em(&pasta, 9, |_| Some("<title>Erro</title>".into())).is_empty());
+        assert!(!pasta.join("steam-9.pt.json").exists());
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    /// O nome da conquista com acento, cortado entre duas leituras do log.
+    #[test]
+    fn linha_do_log_cortada_no_meio_da_letra() {
+        let linha = "Achievement 12 (Olá, Missão) for game 34 unlocked\n".as_bytes();
+        let corte = linha.iter().position(|&b| b >= 0x80).unwrap() + 1;
+        let mut l = Linhas::default();
+        assert!(l.alimentar(&linha[..corte]).is_empty(), "a linha ainda não fechou");
+        let lidas = l.alimentar(&linha[corte..]);
+        assert_eq!(lidas, vec!["Achievement 12 (Olá, Missão) for game 34 unlocked".to_string()]);
+        assert_eq!(ra_line(&lidas[0]), Some(RaLine::Award(12, 34, "Olá, Missão".into())));
+        // Duas linhas num pedaço, a terceira pela metade; o log refeito descarta o resto.
+        assert_eq!(l.alimentar(b"a\r\nb\nc").len(), 2);
+        l.limpar();
+        assert_eq!(l.alimentar(b"d\n"), vec!["d".to_string()]);
+    }
+
     #[test]
     fn goldberg_gets_a_schema_only_when_missing_and_only_for_goldberg() {
         let d = temp("goldberg");
@@ -1374,7 +1566,7 @@ mod tests {
         let mut got = Vec::new();
         let until = std::time::Instant::now() + Duration::from_secs(20);
         while got.len() < 2 && std::time::Instant::now() < until {
-            if let Some(e) = watch.poll() {
+            if let Some((e, _)) = watch.poll() {
                 eprintln!("NOTIFICACAO {} | {} | {} | {}", e.key, e.title, e.description, e.icon_url);
                 got.push(e);
             }
@@ -1382,7 +1574,7 @@ mod tests {
         }
         assert_eq!(got.len(), 2);
         let arrest = got.iter().find(|e| e.key.ends_with("ACH_FIRST_ARREST")).unwrap();
-        assert_eq!(arrest.title, "First Arrest");
+        assert_ne!(arrest.title, pretty("ACH_FIRST_ARREST"), "o nome veio da Steam");
         assert!(arrest.icon_url.ends_with(".jpg"));
     }
 
@@ -1391,8 +1583,8 @@ mod tests {
     #[ignore = "lê a página de conquistas real da comunidade Steam"]
     fn real_community_schema() {
         assert!(std::env::var_os("VITRINE_CONQ_REAL").is_some());
-        let html = http_get("https://steamcommunity.com/stats/1144200/achievements/?l=brazilian").unwrap();
-        let map = parse_community(1144200, &String::from_utf8_lossy(&html));
+        let html = pagina_de_conquistas(1144200, "brazilian").unwrap();
+        let map = parse_community(1144200, &html);
         eprintln!("{} conquistas; ACH_FIRST_ARREST = {:?}; chaves {:?}", map.len(), map.get("ACH_FIRST_ARREST"), map.keys().take(4).collect::<Vec<_>>());
         assert!(map.len() > 20);
         assert!(!map["ACH_FIRST_ARREST"].icon.is_empty());
@@ -1416,5 +1608,12 @@ mod nomes_por_idioma {
             println!("{id}: {:?} / {:?}", en[id].title, pt.get(id).map(|i| i.title.clone()));
         }
         assert!(!en.is_empty() && en.len() == pt.len());
+        // O endereço antigo perdia o idioma: tudo vinha em inglês.
+        assert_eq!(en["TheFool"].title, "The Fool");
+        assert_eq!(pt["TheFool"].title, "O Louco");
+        // O Portal 2: ícones com nome, e em português.
+        let portal = super::steam_schema_lang(620, "brazilian");
+        assert!(portal.values().all(|i| !i.icon.is_empty()), "todo ícone tem endereço");
+        assert_eq!(portal["ACH.SURVIVE_CONTAINER_RIDE"].title, "Bom Dia, Flor do Dia");
     }
 }

@@ -74,6 +74,15 @@ fn ler_da_api() -> Option<Presenca> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    /* A SAÍDA É LIDA ENQUANTO ELE RODA, numa thread: esperar ele sair sem ler deixava o
+     * cano encher (4 KB) com uma resposta maior, ele parava na escrita e só morria pelo
+     * prazo, sem status nenhum. */
+    let mut cano = filho.stdout.take()?;
+    let leitor = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut cano, &mut s);
+        s
+    });
     // Sem resposta em 20 s (rede caída), desiste: a próxima abertura do menu tenta de novo.
     let inicio = std::time::Instant::now();
     loop {
@@ -87,8 +96,7 @@ fn ler_da_api() -> Option<Presenca> {
             }
         }
     }
-    let mut saida = String::new();
-    std::io::Read::read_to_string(&mut filho.stdout.take()?, &mut saida).ok()?;
+    let saida = leitor.join().ok()?;
     let json = saida.lines().rev().find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())?;
     traduzir(&json)
 }

@@ -561,8 +561,7 @@ pub fn lembrar_conquista(e: &crate::achievement_watch::Earned, jogo: &str) {
     // A mesma conquista confirmada depois (Xbox) não aparece duas vezes.
     lista.retain(|c| c["chave"].as_str() != Some(e.key.as_str()));
     let quando = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    let origem = if e.key.starts_with("xbox:") || e.xbox_title.is_some() { "Xbox" }
-        else if e.key.starts_with("retro") { "RetroAchievements" } else { "Steam" };
+    let origem = origem(e);
     lista.insert(0, serde_json::json!({
         "chave": e.key, "titulo": e.title, "descricao": e.description, "icone": e.icon_url,
         "gamerscore": e.gamerscore, "jogo": jogo, "quando": quando, "origem": origem,
@@ -571,6 +570,22 @@ pub fn lembrar_conquista(e: &crate::achievement_watch::Earned, jogo: &str) {
     let temp = arquivo.with_extension("json.tmp");
     if std::fs::write(&temp, serde_json::to_vec(&lista).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&temp, &arquivo);
+    }
+}
+
+/// De onde veio a conquista, pela chave de cada vigia. Procurava "retro" no começo, e a do
+/// RetroAchievements começa com "ra:": ela, os troféus do PS3, as do Xenia e as do Switch
+/// apareciam no celular como "Steam".
+fn origem(e: &crate::achievement_watch::Earned) -> &'static str {
+    match e.key.split(':').next().unwrap_or("") {
+        "xbox" => "Xbox",
+        "ra" => "RetroAchievements",
+        "ps3" => "PlayStation 3",
+        "x360" => "Xbox 360",
+        "switch" => "Switch",
+        "emu" => "Emulador",
+        _ if e.xbox_title.is_some() => "Xbox",
+        _ => "Steam",
     }
 }
 
@@ -667,6 +682,18 @@ const ICONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_origem_vem_da_chave_de_cada_vigia() {
+        let e = |key: &str, xbox: Option<u64>| crate::achievement_watch::Earned { key: key.into(), title: "T".into(), description: String::new(),
+            icon_url: String::new(), xbox_title: xbox, xbox_account: String::new(), xbox_confirmed: false, gamerscore: 0 };
+        let tabela = [("ra:123", None, "RetroAchievements"), ("ps3:NPWR1:2", None, "PlayStation 3"), ("x360:4D5307E6:1", None, "Xbox 360"),
+            ("switch:Zelda:3", None, "Switch"), ("emu:C:\\x:1", None, "Emulador"), ("xbox:42:7", None, "Xbox"),
+            ("steam:620:ACH", None, "Steam"), ("repack:620:ACH", Some(42), "Xbox"), ("repack:620:ACH", None, "Steam")];
+        for (chave, xbox, esperada) in tabela {
+            assert_eq!(origem(&e(chave, xbox)), esperada, "{chave}");
+        }
+    }
 
     #[test]
     fn so_a_rede_de_casa_entra() {

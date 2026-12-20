@@ -141,26 +141,34 @@ fn abrir_leitor(fonte: &Fonte, taxa: Option<u32>) -> Result<(IMFSourceReader, u3
         }
         let atual = leitor.GetCurrentMediaType(audio).map_err(mf)?;
         let ar = atual.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(mf)?;
+        // Taxa zero daria passo zero na conversão, e ela não sairia nunca do laço.
+        if ar == 0 {
+            return Err("música sem taxa".into());
+        }
         let ac = atual.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(mf)?.max(1) as usize;
         Ok((leitor, ar, ac))
     }
 }
 
 /// O próximo pedaço decodificado, em `saida` (intercalado, `ac` canais). No fim do arquivo
-/// volta ao começo: a música não acaba.
-fn ler(leitor: &IMFSourceReader, saida: &mut Vec<f32>) -> Result<(), String> {
+/// volta ao começo (a música não acaba) e devolve `true`.
+fn ler(leitor: &IMFSourceReader, saida: &mut Vec<f32>) -> Result<bool, String> {
     let mf = |e: windows::core::Error| format!("{e}");
     let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
     saida.clear();
     let mut flags = 0u32;
     let mut sample: Option<IMFSample> = None;
     unsafe { leitor.ReadSample(audio, 0, None, Some(&mut flags), None, Some(&mut sample)) }.map_err(mf)?;
+    // Com erro o leitor não traz amostra nem fim: seguir lendo seria um laço sem fim.
+    if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+        return Err("o leitor de mídia parou com erro".into());
+    }
     if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
         let zero = PROPVARIANT::from(0i64);
         unsafe { leitor.SetCurrentPosition(&GUID::zeroed(), &zero) }.map_err(mf)?;
-        return Ok(());
+        return Ok(true);
     }
-    let Some(sample) = sample else { return Ok(()) };
+    let Some(sample) = sample else { return Ok(false) };
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer().map_err(mf)?;
         let mut ptr = std::ptr::null_mut();
@@ -169,7 +177,7 @@ fn ler(leitor: &IMFSourceReader, saida: &mut Vec<f32>) -> Result<(), String> {
         saida.extend_from_slice(std::slice::from_raw_parts(ptr as *const f32, len as usize / 4));
         let _ = buffer.Unlock();
     }
-    Ok(())
+    Ok(false)
 }
 
 fn tocar(rx: &Receiver<Ordem>, fonte: &Fonte) -> Result<(), String> {
@@ -214,6 +222,9 @@ fn tocar(rx: &Receiver<Ordem>, fonte: &Fonte) -> Result<(), String> {
     let (mut lido, mut saida) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let (mut pos, mut ultimo) = (1.0f64, vec![0.0f32; ac]);
     let passo = ar as f64 / taxa as f64;
+    /* UMA VOLTA INTEIRA SEM SOM É ARQUIVO VAZIO (a música vem do pacote do tema, de fora):
+     * sem esta conta, fim, começo e fim de novo giravam sem parar, um núcleo inteiro. */
+    let mut tocou_nesta_volta = false;
     // Uma ordem que chegou: a pausa para o aparelho e espera; `false` encerra.
     let atender = |ordem: Ordem| -> Result<bool, String> {
         if let Ordem::Pausar = ordem {
@@ -235,7 +246,13 @@ fn tocar(rx: &Receiver<Ordem>, fonte: &Fonte) -> Result<(), String> {
             Err(TryRecvError::Disconnected) => return Ok(()),
             Err(TryRecvError::Empty) => {}
         }
-        ler(&leitor, &mut lido)?;
+        if ler(&leitor, &mut lido)? {
+            if !tocou_nesta_volta {
+                return Err("a música não tem som".into());
+            }
+            tocou_nesta_volta = false;
+        }
+        tocou_nesta_volta |= !lido.is_empty();
         saida.clear();
         crate::midia_som::converter(&lido, ac, canais, passo, &mut pos, &mut ultimo, &mut saida);
         let mut feito = 0;

@@ -250,6 +250,9 @@ pub struct Xbox360Achievement {
     pub time_unlocked: String,
     pub is_secret: bool,
     pub rarity: Option<Rarity>,
+    /// Earned by the user. Only the earned list (contract 1 `achievements`) sets it;
+    /// the catalogue (`titleachievements`) says `false` for every entry.
+    pub unlocked: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

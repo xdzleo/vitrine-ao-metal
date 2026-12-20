@@ -159,13 +159,17 @@ impl Label {
     }
 }
 impl Write for Label {
+    /// O que não cabe é cortado numa fronteira de letra (a linha ainda põe as reticências).
+    /// Recusar o pedaço inteiro deixava "Falhou: " sem o motivo quando o erro era comprido.
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        if s.len() > self.data.len() - self.len {
-            return Err(std::fmt::Error);
+        let livre = self.data.len() - self.len;
+        let mut n = s.len().min(livre);
+        while !s.is_char_boundary(n) {
+            n -= 1;
         }
-        self.data[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
-        self.len += s.len();
-        Ok(())
+        self.data[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        if n < s.len() { Err(std::fmt::Error) } else { Ok(()) }
     }
 }
 
@@ -1350,6 +1354,17 @@ pub fn draw_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotulo_comprido_corta_sem_perder_o_comeco() {
+        let mut l = Label::new();
+        let motivo = "ç".repeat(200);
+        assert!(write!(l, "Falhou: {motivo}").is_err());
+        assert!(l.text().starts_with("Falhou: çç"), "{:?}", l.text());
+        assert!(l.text().len() <= 256 && l.text().len() > 250);
+        let mut curto = Label::new();
+        assert!(write!(curto, "{} jogos", 12).is_ok());
+        assert_eq!(curto.text(), "12 jogos");
+    }
     #[test]
     fn categories_do_not_execute_and_actions_follow_vertical_layout() {
         let mut ui = UiState::default();

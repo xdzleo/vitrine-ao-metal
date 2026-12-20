@@ -6,8 +6,14 @@ use windows::{
     Win32::{Foundation::*, Security::Cryptography::*},
 };
 use zeroize::{Zeroize, Zeroizing};
+/// O maior texto que uma credencial comum guarda.
+const COMUM: usize = 16384;
+/// O que o DPAPI acrescenta ao cifrar (cabeçalho, sal, HMAC: ~300 bytes) com folga. Abrir
+/// com o mesmo limite de gravar recusava a credencial de 16 KB menos uns 300 bytes: gravava
+/// sem erro e depois não abria, e a conta parecia desconectada.
+const FOLGA_CIFRADA: usize = 4096;
 fn transform(data: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
-    transform_ate(data, protect, 16384)
+    transform_ate(data, protect, if protect { COMUM } else { COMUM + FOLGA_CIFRADA })
 }
 fn transform_ate(data: &[u8], protect: bool, limite: usize) -> Result<Zeroizing<Vec<u8>>> {
     if data.is_empty() || data.len() > limite {
@@ -67,7 +73,7 @@ pub fn load(path: &Path) -> Result<Zeroizing<String>> {
     if !path.exists() {
         return Ok(Zeroizing::new(String::new()));
     }
-    let data = transform(&read_bounded(path, 16384)?, false)?;
+    let data = transform(&read_bounded(path, (COMUM + FOLGA_CIFRADA) as u64)?, false)?;
     Ok(Zeroizing::new(
         String::from_utf8(data.to_vec()).map_err(|_| "Credencial inválida")?,
     ))
@@ -90,7 +96,7 @@ pub fn load_large(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     if !path.exists() {
         return Ok(Zeroizing::new(Vec::new()));
     }
-    transform_ate(&read_bounded(path, GRANDE as u64 + 4096)?, false, GRANDE + 4096)
+    transform_ate(&read_bounded(path, (GRANDE + FOLGA_CIFRADA) as u64)?, false, GRANDE + FOLGA_CIFRADA)
 }
 #[cfg(test)]
 mod tests {
@@ -105,5 +111,17 @@ mod tests {
         let last = broken.len() - 1;
         broken[last] ^= 1;
         assert!(transform(&broken, false).is_err());
+    }
+    /// A maior credencial que grava também abre.
+    #[test]
+    fn a_maior_credencial_que_grava_tambem_abre() {
+        let dir = std::env::temp_dir().join(format!("vitrine-secrets-{}", std::process::id()));
+        let arquivo = dir.join("conta.dpapi");
+        let json = "x".repeat(COMUM);
+        save_account(&arquivo, &json).unwrap();
+        assert!(std::fs::metadata(&arquivo).unwrap().len() as usize > COMUM);
+        assert_eq!(load(&arquivo).unwrap().as_str(), json);
+        assert!(save_account(&arquivo, &"x".repeat(COMUM + 1)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

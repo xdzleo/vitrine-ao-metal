@@ -15,17 +15,29 @@ pub struct Network {
     pub cipher: i32,
     pub connectable: bool,
 }
+/// O começo do nome dos perfis que o Tungsten cria (ver `xml`).
+const PREFIXO_DO_PERFIL: &str = "Vitrine-";
 impl Network {
+    /// O perfil salvo foi criado pelo Tungsten (e pode ser refeito por ele).
+    pub fn perfil_nosso(&self) -> bool {
+        self.profile.starts_with(PREFIXO_DO_PERFIL)
+    }
+    /// SENHA ERRADA NÃO PODE FICAR PRESA: o perfil é gravado antes de o Windows tentar,
+    /// e com a senha errada a rede voltava como "Perfil salvo" e nunca mais pedia senha
+    /// (sem Wi-Fi para quem usa o Tungsten como interface). O perfil nosso fora do ar
+    /// pede de novo; vazio usa o salvo.
     pub fn needs_password(&self) -> bool {
-        self.profile.is_empty() && self.auth != DOT11_AUTH_ALGO_80211_OPEN.0
+        self.auth != DOT11_AUTH_ALGO_80211_OPEN.0
+            && (self.profile.is_empty() || (self.perfil_nosso() && !self.connected))
+    }
+    /// O Tungsten sabe montar o perfil desta rede (aberta, WPA2-PSK ou WPA3-SAE com AES).
+    fn montavel(&self) -> bool {
+        (self.auth == DOT11_AUTH_ALGO_80211_OPEN.0 && self.cipher == DOT11_CIPHER_ALGO_NONE.0)
+            || ([DOT11_AUTH_ALGO_RSNA_PSK.0, DOT11_AUTH_ALGO_WPA3_SAE.0].contains(&self.auth)
+                && self.cipher == DOT11_CIPHER_ALGO_CCMP.0)
     }
     pub fn supported(&self) -> bool {
-        self.connectable
-            && (!self.profile.is_empty()
-                || (self.auth == DOT11_AUTH_ALGO_80211_OPEN.0
-                    && self.cipher == DOT11_CIPHER_ALGO_NONE.0)
-                || ([DOT11_AUTH_ALGO_RSNA_PSK.0, DOT11_AUTH_ALGO_WPA3_SAE.0].contains(&self.auth)
-                    && self.cipher == DOT11_CIPHER_ALGO_CCMP.0))
+        self.connectable && (!self.profile.is_empty() || self.montavel())
     }
 }
 struct Client(HANDLE);
@@ -83,18 +95,24 @@ pub fn list() -> Result<Vec<Network>, String> {
         }
         let interfaces = std::slice::from_raw_parts((*interfaces.0).InterfaceInfo.as_ptr(), count);
         let mut rows = Vec::new();
+        let mut primeiro_erro = None;
         for interface in interfaces {
             // Scan is asynchronous; the cached list is immediately useful. Refresh
             // repeats enumeration, without a permanent scan/poll loop while gaming.
             let _ = WlanScan(client.0, &interface.InterfaceGuid, None, None, None);
             let mut ptr = std::ptr::null_mut();
-            check(WlanGetAvailableNetworkList(
+            /* UMA PLACA QUE RECUSA NÃO ESCONDE AS OUTRAS: o rádio desligado de um
+             * adaptador USB (ou um virtual) fazia a lista inteira virar erro. */
+            if let Err(e) = check(WlanGetAvailableNetworkList(
                 client.0,
                 &interface.InterfaceGuid,
                 0,
                 None,
                 &mut ptr,
-            ))?;
+            )) {
+                primeiro_erro.get_or_insert(e);
+                continue;
+            }
             let networks = Memory(ptr);
             if networks.0.is_null() {
                 continue;
@@ -122,6 +140,11 @@ pub fn list() -> Result<Vec<Network>, String> {
                 });
             }
         }
+        if rows.is_empty() {
+            if let Some(e) = primeiro_erro {
+                return Err(e);
+            }
+        }
         rows.sort_by_key(|n| (!n.connected, std::cmp::Reverse(n.signal)));
         Ok(rows)
     }
@@ -135,7 +158,7 @@ fn escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 fn xml(network: &Network, password: &str) -> Result<(String, String), String> {
-    if !network.supported() {
+    if !network.connectable || !network.montavel() {
         return Err(
             "Esta rede exige um perfil de autenticação configurado pelo administrador.".into(),
         );
@@ -152,7 +175,7 @@ fn xml(network: &Network, password: &str) -> Result<(String, String), String> {
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect::<String>();
-    let name = format!("Vitrine-{hex}");
+    let name = format!("{PREFIXO_DO_PERFIL}{hex}");
     let auth = if !protected {
         "open"
     } else if network.auth == DOT11_AUTH_ALGO_WPA3_SAE.0 {
@@ -171,18 +194,23 @@ fn xml(network: &Network, password: &str) -> Result<(String, String), String> {
 pub fn connect(network: &Network, password: &str) -> Result<String, String> {
     unsafe {
         let client = Client::new()?;
-        let profile = if network.profile.is_empty() {
+        // Perfil nosso com senha nova: refeito por cima (a senha velha estava errada).
+        let refazer = network.perfil_nosso() && !password.is_empty();
+        let profile = if network.profile.is_empty() || refazer {
             let (name, xml) = xml(network, password)?;
             let xml = zeroize::Zeroizing::new(xml);
             let encoded = zeroize::Zeroizing::new(wide(&xml));
             let mut reason = 0;
+            /* POR CIMA: o nome é só nosso ("Vitrine-<ssid>"), e um perfil que sobrou de uma
+             * tentativa (outra placa, rede que sumiu e voltou) recusava o novo com o erro
+             * 183 em vez de ser trocado. */
             check(WlanSetProfile(
                 client.0,
                 &network.interface,
                 WLAN_PROFILE_USER,
                 PCWSTR(encoded.as_ptr()),
                 PCWSTR::null(),
-                false,
+                true,
                 None,
                 &mut reason,
             ))?;
@@ -222,5 +250,35 @@ mod tests {
         assert!(xml.contains("pass&amp;&lt;word"));
         assert!(!xml.contains("<name>not XML"));
         assert!(super::xml(&n, "short").is_err());
+    }
+
+    /// Senha errada gravava o perfil e a rede nunca mais pedia senha: o perfil do
+    /// Tungsten fora do ar pede de novo; o do Windows e o conectado não.
+    #[test]
+    fn senha_errada_no_perfil_nosso_pode_ser_trocada() {
+        let rede = |profile: &str, connected: bool| Network {
+            interface: GUID::zeroed(),
+            ssid: b"Casa".to_vec(),
+            name: "Casa".into(),
+            profile: profile.into(),
+            signal: 80,
+            connected,
+            auth: DOT11_AUTH_ALGO_RSNA_PSK.0,
+            cipher: DOT11_CIPHER_ALGO_CCMP.0,
+            connectable: true,
+        };
+        assert!(rede("", false).needs_password());
+        assert!(rede("Vitrine-43617361", false).needs_password());
+        assert!(!rede("Vitrine-43617361", true).needs_password());
+        assert!(!rede("Casa", false).needs_password(), "perfil do Windows: a senha é dele");
+        let (nome, _) = xml(&rede("Vitrine-43617361", false), "senha-nova-123").unwrap();
+        assert_eq!(nome, "Vitrine-43617361", "refeito com o mesmo nome, por cima");
+        let mut aberta = rede("Vitrine-43617361", false);
+        aberta.auth = DOT11_AUTH_ALGO_80211_OPEN.0;
+        assert!(!aberta.needs_password());
+        let mut empresa = rede("Empresa", false);
+        empresa.auth = DOT11_AUTH_ALGO_RSNA.0;
+        assert!(empresa.supported(), "perfil do administrador conecta");
+        assert!(xml(&empresa, "qualquer-senha").is_err(), "e não é refeito");
     }
 }

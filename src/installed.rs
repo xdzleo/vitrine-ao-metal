@@ -343,6 +343,25 @@ pub fn steam_games() -> Vec<Game> {
     out
 }
 
+/// UM jogo da Steam pelo appid, lendo só o manifesto dele em cada biblioteca.
+///
+/// PARA QUEM PRECISA DE UM SÓ (a ficha do jogo, na thread da tela): `steam_games` lê o
+/// manifesto de todos os jogos de todos os discos, e cada ficha aberta de um jogo da
+/// Steam pagava essa varredura inteira antes do quadro seguinte. Mesmas regras de
+/// `steam_games`: instalado por inteiro, com a pasta no disco, e não ferramenta.
+pub fn steam_game_by_id(app_id: u32) -> Option<Game> {
+    if app_id == 0 {
+        return None;
+    }
+    let root = steam_root()?;
+    steam_game_in(&steam_libraries(&root), app_id)
+}
+
+/// A primeira biblioteca (na ordem de `steam_libraries`) com o jogo instalado.
+fn steam_game_in(libraries: &[PathBuf], app_id: u32) -> Option<Game> {
+    libraries.iter().find_map(|library| steam_game(&library.join(format!("appmanifest_{app_id}.acf"))))
+}
+
 /// Os jogos que a própria Vitrine baixou.
 ///
 /// É ISTO QUE FECHA O CICLO DEPOIS DE FECHAR E ABRIR. Sem este segundo dono,
@@ -465,10 +484,18 @@ pub fn is_playable_local_target(target: &str) -> bool {
 pub fn scan_com(pastas_vitrine: &[std::path::PathBuf]) -> Vec<Game> {
     let mut out = steam_games();
     out.extend(crate::emulators::cached());
+    /* O GTA VI DO VODKA mora numa pasta qualquer (a que o launcher dele aponta), sem o
+     * `vitrine.jogo`: entra pela configuração do launcher. Uma vez só, mesmo que a pasta
+     * também esteja entre as da Vitrine. */
+    if let Some(gta) = crate::conquistas_gta6::jogo_instalado() {
+        out.push(gta);
+    }
     if !pastas_vitrine.is_empty() {
         for pasta in pastas_vitrine {
             out.extend(vitrine_games(pasta));
         }
+        let mut vistos = std::collections::HashSet::new();
+        out.retain(|g| vistos.insert(g.target.to_lowercase()));
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     }
     out
@@ -677,6 +704,27 @@ mod tests {
         assert_eq!(game.target, "steam://rungameid/292030");
         assert!(game.cover_url.contains("292030"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Um jogo pelo appid lê só o manifesto dele e pula a biblioteca com o manifesto
+    /// velho (sem a pasta), como a lista inteira faria.
+    #[test]
+    fn um_jogo_pelo_appid_acha_a_biblioteca_certa() {
+        let base = std::env::temp_dir().join(format!("vitrine-teste-um-jogo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (velha, nova) = (base.join("a").join("steamapps"), base.join("b").join("steamapps"));
+        let manifesto = "\"AppState\" { \"appid\" \"70\" \"name\" \"Half-Life\" \"installdir\" \"Half-Life\" \"StateFlags\" \"4\" }";
+        for lib in [&velha, &nova] {
+            std::fs::create_dir_all(lib).unwrap();
+            std::fs::write(lib.join("appmanifest_70.acf"), manifesto).unwrap();
+        }
+        std::fs::create_dir_all(nova.join("common").join("Half-Life")).unwrap();
+        let libs = vec![velha.clone(), nova.clone()];
+        let jogo = steam_game_in(&libs, 70).expect("instalado na segunda");
+        assert_eq!(jogo.install_dir, nova.join("common").join("Half-Life"));
+        assert!(steam_game_in(&libs, 71).is_none());
+        assert!(steam_game_by_id(0).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

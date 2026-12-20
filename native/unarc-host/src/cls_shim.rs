@@ -39,7 +39,6 @@ extern "system" {
         inherit: i32, flags: u32, environment: *const c_void, directory: *const c_char, startup: *const c_void, info: *mut c_void,
     ) -> i32;
     fn VirtualProtect(address: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
-    fn LoadLibraryA(name: *const c_char) -> *mut c_void;
     fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
     fn CreateJobObjectA(attributes: *const c_void, name: *const c_char) -> Handle;
@@ -47,6 +46,7 @@ extern "system" {
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
 }
 
 const PAGE_READWRITE: u32 = 0x04;
@@ -75,10 +75,16 @@ fn log(function: &str, asked: &str, used: &str, ok: bool) {
 /// Criar: com o nome que a ponte pediu, sem mexer. MEDIDO: mover a criação para
 /// `Global\` faz o executável x64 não achar o que procura ("Launched application
 /// does not respond!"). Só o registro muda.
+///
+/// O ÚLTIMO ERRO VOLTA COMO A FUNÇÃO DE VERDADE O DEIXOU: escrever o registro mexe
+/// nele (a saída padrão confere se é console), e a ponte pode olhar
+/// `ERROR_ALREADY_EXISTS` depois de criar ou `ERROR_FILE_NOT_FOUND` para esperar.
 fn create_with(function: &str, name: *const c_char, create: impl Fn(*const c_char) -> Handle) -> Handle {
     let Some(asked) = name_of(name) else { return create(name) };
     let handle = create(name);
+    let error = unsafe { GetLastError() };
     log(function, &asked, &asked, !handle.is_null());
+    unsafe { SetLastError(error) };
     handle
 }
 
@@ -86,19 +92,24 @@ fn create_with(function: &str, name: *const c_char, create: impl Fn(*const c_cha
 fn open_with(function: &str, name: *const c_char, open: impl Fn(*const c_char) -> Handle) -> Handle {
     let Some(asked) = name_of(name) else { return open(name) };
     let handle = open(name);
+    let error = unsafe { GetLastError() };
     if !handle.is_null() {
         log(function, &asked, &asked, true);
+        unsafe { SetLastError(error) };
         return handle;
     }
-    let error = unsafe { GetLastError() };
     if let Ok(other) = CString::new(other_space(&asked)) {
         let handle = open(other.as_ptr());
         if !handle.is_null() {
+            let achado = unsafe { GetLastError() };
             log(function, &asked, &other_space(&asked), true);
+            unsafe { SetLastError(achado) };
             return handle;
         }
     }
+    // A falha volta com o erro do nome que a ponte pediu (o "não existe" que ela espera).
     log(function, &asked, &format!("(erro {error})"), false);
+    unsafe { SetLastError(error) };
     std::ptr::null_mut()
 }
 
@@ -125,7 +136,9 @@ extern "system" fn hook_create_process(
 ) -> i32 {
     let line = name_of(command).or_else(|| name_of(application)).unwrap_or_default();
     let ok = unsafe { CreateProcessA(application, command, process_attributes, thread_attributes, inherit, flags, environment, directory, startup, info) };
+    let error = unsafe { GetLastError() };
     crate::emit(&format!(r#"{{"event":"cls_process","command":"{}","ok":{}}}"#, crate::json_escape(&line), ok != 0));
+    unsafe { SetLastError(error) };
     ok
 }
 
@@ -234,8 +247,7 @@ pub fn prepare(folder: &std::path::Path) {
     for path in entries.flatten().map(|e| e.path()) {
         let file = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         if !(file.starts_with("cls-") && file.ends_with(".dll")) { continue; }
-        let Ok(full) = CString::new(path.to_string_lossy().as_ref()) else { continue };
-        let module = unsafe { LoadLibraryA(full.as_ptr()) };
+        let module = crate::carregar(&path);
         if module.is_null() { continue; }
         let patched = unsafe { patch_imports(module, &replacements) };
         crate::emit(&format!(r#"{{"event":"cls_bridge","dll":"{}","patched":{patched}}}"#, crate::json_escape(&file)));

@@ -203,15 +203,20 @@ pub fn abrir(exe: &str) -> Option<windows::Win32::Foundation::HANDLE> {
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
         .spawn().ok()?;
     let saida = std::io::BufReader::new(filho.stdout.take()?);
-    let pid = saida.lines().map_while(Result::ok)
+    let pid = saida.split(b'\n').map_while(Result::ok).map(|b| String::from_utf8_lossy(&b).into_owned())
         .find_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok().and_then(|v| v["pid"].as_u64()))? as u32;
     unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() }
 }
 
 /// O título do Xbox que o pacote declara (`<TitleId>` hexadecimal em
 /// `MicrosoftGame.Config`): é o número da presença online e das conquistas.
+///
+/// O `MicrosoftGame.Config` fica na raiz do pacote, mas o executável pode morar numa
+/// subpasta (os jogos da Unreal declaram `Jogo\Binaries\WinGDK\Jogo-WinGDK-Shipping.exe`):
+/// lendo só a pasta do executável, esses jogos abriam sem presença online e sem conquistas.
+/// Sobe de pasta em pasta até achá-lo.
 pub fn title_id(exe: &Path) -> Option<u64> {
-    let texto = std::fs::read_to_string(exe.parent()?.join("MicrosoftGame.Config")).ok()?;
+    let texto = exe.ancestors().skip(1).take(8).find_map(|p| std::fs::read_to_string(p.join("MicrosoftGame.Config")).ok())?;
     let depois = &texto[texto.find("<TitleId>")? + 9..];
     u64::from_str_radix(depois[..depois.find('<')?].trim(), 16).ok().filter(|id| *id != 0)
 }
@@ -513,9 +518,11 @@ fn importar_json(cli: &Path, json: &[u8], papel: &str) -> bool {
     let mut c = comando(cli);
     c.arg("import-account");
     if !papel.is_empty() { c.arg(papel); }
+    // Ninguém lê o stderr aqui: num cano, um erro comprido travava o `wait` abaixo.
     let filho = c
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn();
     let Ok(mut filho) = filho else { return false };
     if let Some(mut stdin) = filho.stdin.take() {
@@ -786,9 +793,22 @@ fn baixar(
     if let Some(stdin) = filho.stdin.take() {
         processos.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), (stdin, filho.id()));
     }
+    /* O STDERR É LIDO ENQUANTO O DOWNLOAD ANDA. Lido só no fim, um backend que reclamasse
+     * de cada nova tentativa da rede enchia o cano (4 KB) e o download parava ali, para
+     * sempre, esperando alguém ler. Fica só o fim dele, para o motivo do erro. */
+    let erro_lido = filho.stderr.take().map(|mut e| std::thread::spawn(move || {
+        let (mut cauda, mut buf) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n @ 1..) = std::io::Read::read(&mut e, &mut buf) {
+            cauda.extend_from_slice(&buf[..n]);
+            if cauda.len() > 64 * 1024 {
+                cauda.drain(..cauda.len() - 16 * 1024);
+            }
+        }
+        String::from_utf8_lossy(&cauda).into_owned()
+    }));
     let mut ultima_fase = String::new();
     if let Some(saida) = filho.stdout.take() {
-        for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
+        for linha in std::io::BufReader::new(saida).split(b'\n').map_while(Result::ok).map(|b| String::from_utf8_lossy(&b).into_owned()) {
             let Some(json) = linha.strip_prefix("NEXUS_PROGRESS ") else { continue };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { continue };
             let (feito, total) = (v["completedBytes"].as_u64().unwrap_or(0), v["totalBytes"].as_u64().unwrap_or(0));
@@ -812,7 +832,7 @@ fn baixar(
         retrato.lock().unwrap_or_else(|e| e.into_inner()).1.atualizacoes.remove(id);
         mudar(&move |a| { a.pct = 100.0; a.fim = Some(Ok(destino.clone())); });
     } else {
-        let erro = filho.stderr.take().map(|mut e| { let mut s = String::new(); let _ = std::io::Read::read_to_string(&mut e, &mut s); s }).unwrap_or_default();
+        let erro = erro_lido.and_then(|t| t.join().ok()).unwrap_or_default();
         let motivo = erro.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("o download parou").trim().to_string();
         mudar(&move |a| a.fim = Some(Err(motivo.clone())));
     }
@@ -990,6 +1010,19 @@ mod tests {
         std::fs::create_dir_all(&pasta).unwrap();
         std::fs::write(pasta.join("MicrosoftGame.Config"), "<Game><TitleId>3F327694</TitleId></Game>").unwrap();
         assert_eq!(title_id(&pasta.join("JOGO.exe")), Some(0x3F32_7694));
+        std::fs::remove_dir_all(&pasta).unwrap();
+    }
+
+    #[test]
+    fn o_title_id_vem_da_raiz_do_pacote_com_o_executavel_numa_subpasta() {
+        let pasta = std::env::temp_dir().join(format!("vitrine-titleid-sub-{}", std::process::id()));
+        let fundo = pasta.join(".vitrine-jogar").join("Jogo").join("Binaries").join("WinGDK");
+        std::fs::create_dir_all(&fundo).unwrap();
+        std::fs::write(pasta.join(".vitrine-jogar").join("MicrosoftGame.Config"), "<Game><TitleId>1A2B3C4D</TitleId></Game>").unwrap();
+        assert_eq!(title_id(&fundo.join("Jogo-WinGDK-Shipping.exe")), Some(0x1A2B_3C4D));
+        // A mais perto vale: um MicrosoftGame.Config na própria pasta ganha do da raiz.
+        std::fs::write(fundo.join("MicrosoftGame.Config"), "<Game><TitleId>00000042</TitleId></Game>").unwrap();
+        assert_eq!(title_id(&fundo.join("Jogo-WinGDK-Shipping.exe")), Some(0x42));
         std::fs::remove_dir_all(&pasta).unwrap();
     }
 

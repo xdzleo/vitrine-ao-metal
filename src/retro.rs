@@ -206,7 +206,9 @@ pub fn find_retroarch(root: &Path) -> Option<PathBuf> {
             return Some(candidate);
         }
         if depth < 3 {
-            for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            // Uma subpasta sem permissão (ou sumida no meio) só fica de fora: com `?`
+            // aqui, ela encerrava a busca toda e o RetroArch ao lado não era achado.
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 if entry.path().is_dir() {
                     stack.push((entry.path(), depth + 1));
                 }
@@ -274,5 +276,26 @@ mod tests {
         assert!(genesis_bin(&dir.join("sonic.bin")));
         assert!(!genesis_bin(&dir.join("t1.bin")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Uma subpasta que não se deixa listar (a busca a abre antes da do RetroArch)
+    /// encerrava a busca inteira com `None`.
+    #[test]
+    fn pasta_sem_permissao_nao_esconde_o_retroarch() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-retro-acha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        std::fs::create_dir_all(raiz.join("a_retro")).unwrap();
+        std::fs::create_dir_all(raiz.join("z_trancada")).unwrap();
+        std::fs::write(raiz.join("a_retro").join("retroarch.exe"), b"MZ").unwrap();
+        let trancada = raiz.join("z_trancada");
+        let icacls = |args: &[&str]| std::process::Command::new("icacls").arg(&trancada).args(args).output().unwrap().status.success();
+        // Todos (S-1-1-0): negado listar a pasta.
+        assert!(icacls(&["/deny", "*S-1-1-0:(RD)"]));
+        let trancou = std::fs::read_dir(&trancada).is_err();
+        let achado = find_retroarch(&raiz);
+        icacls(&["/remove:d", "*S-1-1-0"]);
+        let _ = std::fs::remove_dir_all(&raiz);
+        assert!(trancou, "a pasta devia ter ficado sem permissão de listar");
+        assert_eq!(achado, Some(raiz.join("a_retro").join("retroarch.exe")));
     }
 }

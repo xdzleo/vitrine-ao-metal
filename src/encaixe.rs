@@ -529,7 +529,9 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
                     // De baixo para cima não importa: ninguém muda de ordem, só de tela.
                     for j in crate::alternar::listar(HWND::default()) {
                         let h = HWND(j.hwnd as *mut _);
-                        if !responde(h) || IsIconic(h).as_bool() || tela_cheia(h, &telas[onde(&telas, h)]) {
+                        // Sem tela lida (no meio de uma troca de monitores), nada se move: o
+                        // índice cru derrubaria a Tungsten inteira (panic = abort).
+                        if !responde(h) || IsIconic(h).as_bool() || telas.get(onde(&telas, h)).map_or(true, |t| tela_cheia(h, t)) {
                             continue;
                         }
                         if let Some(antes) = como_esta(h) {

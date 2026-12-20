@@ -50,6 +50,11 @@ fn us(v: u64) -> u64 {
     v * qpc_frequency() / 1_000_000
 }
 
+/// Uma atualização da tela em ciclos do contador. 0: frequência desconhecida.
+fn periodo_de(hz: u32) -> u64 {
+    if hz > 1 { qpc_frequency() / hz as u64 } else { 0 }
+}
+
 /// A hora de começar o quadro para ele ficar pronto `reserva` antes da próxima atualização.
 /// `None`: já passou da hora, é começar agora. Tudo em ciclos do contador.
 fn largada(agora: u64, vblank: u64, periodo: u64, reserva: u64) -> Option<u64> {
@@ -142,6 +147,8 @@ pub struct Ritmo {
     seguido: bool,
     trabalho: Trabalho,
     margem: Margem,
+    /// A frequência que a tela anunciou (o `periodo` é afinado a partir dela).
+    hz: u32,
     periodo: u64,
     /// A última atualização vista (o instante em que a cadeia liberou a vez).
     vblank: u64,
@@ -169,7 +176,8 @@ impl Ritmo {
             seguido: false,
             trabalho: Trabalho::default(),
             margem: Margem { valor: us(MARGEM_US), limpos: 0, historia: 0 },
-            periodo: if hz > 1 { qpc_frequency() / hz as u64 } else { 0 },
+            hz,
+            periodo: periodo_de(hz),
             vblank: 0,
             esperas: 0,
             medir: false,
@@ -180,6 +188,22 @@ impl Ritmo {
 
     pub fn ligado(&self) -> bool {
         self.ligado
+    }
+
+    /// A tela mudou de modo (outra frequência na mesma resolução, outro monitor). O
+    /// período só se afina dentro de 5%: preso ao do início, de 60 para 144 Hz o quadro
+    /// era segurado pelos 16,7 ms velhos, saía duas atualizações e meia depois e a tela
+    /// andava a uns 48 quadros, com atraso, sem nunca contar perda (ver `atualizou`).
+    /// A mesma frequência mantém o período já afinado.
+    pub fn trocar_hz(&mut self, hz: u32) {
+        if hz == self.hz {
+            return;
+        }
+        self.hz = hz;
+        self.periodo = periodo_de(hz);
+        // O último vblank visto é da tela antiga: até a próxima espera, nada é segurado.
+        self.vblank = 0;
+        self.esperas = 0;
     }
 
     pub fn tem_a_vez(&self) -> bool {
@@ -339,6 +363,27 @@ mod tests {
                 assert!(h > agora && h - agora < 1000, "agora={agora} hora={h}");
             }
         }
+    }
+
+    #[test]
+    fn a_troca_de_frequencia_chega_ao_ritmo() {
+        let mut r = Ritmo::new(HANDLE::default(), 60);
+        assert_eq!(r.periodo, periodo_de(60));
+        // Afinado pelos instantes vistos (59,94): a mesma frequência não desfaz.
+        r.periodo = qpc_frequency() * 1001 / 60_000;
+        r.vblank = 1234;
+        r.trocar_hz(60);
+        assert_eq!((r.periodo, r.vblank), (qpc_frequency() * 1001 / 60_000, 1234));
+        r.trocar_hz(144);
+        assert_eq!(r.periodo, periodo_de(144));
+        assert_eq!(r.vblank, 0, "o vblank da tela antiga não serve de base");
+        // Sem base, segurar não dorme nada.
+        (r.seguido, r.esperas) = (true, ESPERAS);
+        let antes = qpc();
+        r.segurar();
+        assert!(!r.segurou && qpc() - antes < us(2000));
+        r.trocar_hz(0);
+        assert_eq!(r.periodo, 0);
     }
 
     #[test]

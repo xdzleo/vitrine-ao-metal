@@ -690,13 +690,21 @@ fn manifesto(appid: u32) -> Option<Manifesto> {
 /// O processo do login. Saída: 0 entrou (sessão salva), 1 a pessoa fechou ou o cookie
 /// morreu (no silencioso), 2 erro.
 pub fn run_login(silencioso: bool) -> ! {
+    /* UM TETO PARA O PROCESSO INTEIRO, além dos limites de dentro: cada pedido ao DevTools
+     * espera a resposta sem prazo, e um navegador sem janela que trava (diálogo de JS
+     * aberto, GPU parada) deixava os limites sem ser conferidos. Quem chama (`login`)
+     * espera este processo sem prazo, então a thread da loja Steam inteira parava:
+     * biblioteca, entrar e baixar sem resposta até reabrir o Tungsten. O navegador morre
+     * junto (`kill_on_drop`). */
+    let teto = if silencioso { Duration::from_secs(90) } else { Duration::from_secs(21 * 60) };
     let codigo = match tokio::runtime::Runtime::new() {
-        Ok(rt) => match rt.block_on(login_cdp(silencioso)) {
-            Ok(c) => c,
-            Err(e) => {
+        Ok(rt) => match rt.block_on(async { tokio::time::timeout(teto, login_cdp(silencioso)).await }) {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 eprintln!("{e}");
                 2
             }
+            Err(_) => 1,
         },
         Err(_) => 2,
     };

@@ -163,11 +163,26 @@ fn partes(primeira: &Path) -> Vec<PathBuf> {
     let Some(pasta) = primeira.parent() else {
         return vec![primeira.to_path_buf()];
     };
+    /* SÓ O QUE É DESTE CONJUNTO, PELO NOME EXATO. Antes valia "começa com o nome e termina
+     * em .rar": ao lado de `Jogo.rar` (sólido), o `Jogo.Update.rar` entrava na lista e era
+     * APAGADO junto no fim da extração, sem nunca ter sido descompactado. */
+    enum Forma {
+        /// `x.part1.rar`, `x.part2.rar`…
+        Partes,
+        /// `x.rar`, `x.r00`, `x.r01`… (`x.s00` depois do `.r99`).
+        RarAntigo,
+        /// `x.7z.001`, `x.7z.002`…
+        Volumes,
+    }
     let nome = nome_minusculo(primeira);
-    let raiz = if let Some(b) = nome.strip_suffix(".rar") {
-        b.rsplit_once(".part").map(|(r, _)| r.to_string()).unwrap_or_else(|| b.to_string())
+    let digitos = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (raiz, forma) = if let Some(b) = nome.strip_suffix(".rar") {
+        match b.rsplit_once(".part") {
+            Some((r, n)) if digitos(n) => (r.to_string(), Forma::Partes),
+            _ => (b.to_string(), Forma::RarAntigo),
+        }
     } else if let Some(b) = nome.strip_suffix(".001") {
-        b.to_string()
+        (b.to_string(), Forma::Volumes)
     } else {
         return vec![primeira.to_path_buf()];
     };
@@ -179,12 +194,17 @@ fn partes(primeira: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             let n = nome_minusculo(p);
-            n.starts_with(&raiz) && !n.contains(".hatchzip") && !n.ends_with(".parcial")
-                && (n.ends_with(".rar") || n.len() > raiz.len() + 1 && {
-                    let ext = n.rsplit('.').next().unwrap_or("");
-                    ext.len() == 3 && (ext.bytes().all(|b| b.is_ascii_digit())
-                        || (ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit())))
-                })
+            let Some(resto) = n.strip_prefix(raiz.as_str()) else { return false };
+            match forma {
+                Forma::Partes => resto.strip_prefix(".part").and_then(|r| r.strip_suffix(".rar")).is_some_and(digitos),
+                Forma::RarAntigo => {
+                    resto == ".rar"
+                        || resto.strip_prefix('.').is_some_and(|r| {
+                            r.len() == 3 && matches!(r.as_bytes()[0], b'r'..=b'z') && digitos(&r[1..])
+                        })
+                }
+                Forma::Volumes => resto.strip_prefix('.').is_some_and(|r| r.len() >= 3 && digitos(r)),
+            }
         })
         .collect()
 }
@@ -422,6 +442,28 @@ mod tests {
         let p = partes(&dir.join("Jogo.part1.rar"));
         assert_eq!(p.len(), 3);
         assert_eq!(conjuntos(&dir).len(), 2, "Jogo.part1.rar e Outro.zip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Outro arquivo com o mesmo começo de nome não é parte do conjunto: no RAR sólido as
+    /// partes são apagadas no fim, e o `Jogo.Update.rar` ia junto sem ser descompactado.
+    #[test]
+    fn o_arquivo_vizinho_de_nome_parecido_nao_e_parte() {
+        let dir = std::env::temp_dir().join(format!("vitrine-hatch-vizinho-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["Jogo.rar", "Jogo.r00", "Jogo.r01", "Jogo.Update.rar", "Jogos.rar", "Jogo.part2.rar", "Jogo.rar.hatchzip",
+            "Extra.part1.rar", "Extra.part2.rar", "Extra.DLC.part1.rar", "Dados.7z.001", "Dados.7z.002", "Dados.7z.0010", "Dados.7z.extra.001"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let nomes = |primeira: &str| {
+            let mut v: Vec<String> = partes(&dir.join(primeira)).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(nomes("Jogo.rar"), ["Jogo.r00", "Jogo.r01", "Jogo.rar"]);
+        assert_eq!(nomes("Extra.part1.rar"), ["Extra.part1.rar", "Extra.part2.rar"]);
+        assert_eq!(nomes("Dados.7z.001"), ["Dados.7z.001", "Dados.7z.0010", "Dados.7z.002"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

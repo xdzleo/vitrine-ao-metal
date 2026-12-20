@@ -95,6 +95,8 @@ mod emulators;
 mod emu_baixar;
 mod emu_config;
 mod conquistas_emu;
+mod conquistas_gta6;
+mod vodka;
 mod trofeus_switch;
 mod camada;
 mod tela_cheia;
@@ -229,6 +231,31 @@ const ICONES_NA_PLACA: u32 = 512;
 /// Os jogos de fora do catálogo que ficam prontos para a Home, além dos da tela.
 const CAPAS_FORA_DO_CATALOGO: usize = 64;
 const MAX_QUADS: usize = 16384;
+/* AS MEDIDAS POR QUADRO TÊM TETO. Elas só existem para o relatório impresso na saída,
+ * e sem teto cresciam um número a cada quadro enquanto o programa vivesse: aberto e
+ * animando a 144 Hz, dezenas de megabytes por hora, para sempre. Passando do teto, a
+ * metade mais velha sai; o relatório fica sendo dos quadros recentes. Um bench inteiro
+ * cabe folgado (são minutos de quadros a 360 Hz). */
+const AMOSTRAS_MAX: usize = 1 << 18;
+
+fn guardar_amostra(lista: &mut Vec<f64>, valor: f64) {
+    if lista.len() >= AMOSTRAS_MAX {
+        lista.drain(..AMOSTRAS_MAX / 2);
+    }
+    lista.push(valor);
+}
+
+#[test]
+fn as_medidas_por_quadro_nao_crescem_para_sempre() {
+    let mut lista = Vec::new();
+    for i in 0..AMOSTRAS_MAX * 3 {
+        guardar_amostra(&mut lista, i as f64);
+        assert!(lista.len() <= AMOSTRAS_MAX);
+    }
+    // A mais nova fica, e a ordem também.
+    assert_eq!(*lista.last().unwrap(), (AMOSTRAS_MAX * 3 - 1) as f64);
+    assert!(lista.windows(2).all(|p| p[0] < p[1]));
+}
 /// Reserva da memória do quadro. O pico real é impresso na saída.
 const ARENA_BYTES: usize = 8 * 1024 * 1024;
 /// Biblioteca de exemplo enquanto a conta do Xbox não está conectada.
@@ -1496,6 +1523,66 @@ fn juntar_downloads(ui: &mut UiState, fila: &[layout::DownloadRow], loja: &[layo
     ui.download_sel = ui.downloads.iter().position(|l| l.id == ui.download_pick)
         .unwrap_or(ui.download_sel)
         .min(ui.downloads.len().saturating_sub(1));
+}
+
+/* ONDE ESTÁ, NA BIBLIOTECA, O JOGO DE CADA LINHA DA FILA (pela identidade do endereço).
+ *
+ * Antes eram duas varreduras inteiras da biblioteca POR LINHA, a cada retrato da fila: uma
+ * identidade por jogo custa ~7 ms num catálogo de 30 mil magnéticos, e com a tela de
+ * Downloads aberta o retrato chega todo segundo — dezenas de milissegundos de quadro travado
+ * por segundo. Agora o que já foi achado é conferido com uma identidade só, e a varredura
+ * roda uma vez para todas as linhas novas juntas. O que não está na biblioteca não é
+ * procurado de novo enquanto ela tiver o mesmo tamanho. */
+#[derive(Default)]
+struct AlvosDaFila {
+    onde: std::collections::HashMap<u64, usize>,
+    fora: (usize, std::collections::HashSet<u64>),
+}
+impl AlvosDaFila {
+    fn achar(&mut self, lib: &library::Library, ids: &[u64]) -> &std::collections::HashMap<u64, usize> {
+        let confere = |i: usize, id: u64| i < lib.len() && !lib.target(i).is_empty() && queue::identidade(lib.target(i)).0 == id;
+        self.onde.retain(|id, i| ids.contains(id) && confere(*i, *id));
+        if self.fora.0 != lib.len() { self.fora = (lib.len(), Default::default()); }
+        let faltam: std::collections::HashSet<u64> = ids.iter().copied().filter(|id| !self.onde.contains_key(id) && !self.fora.1.contains(id)).collect();
+        if faltam.is_empty() { return &self.onde; }
+        let mut achados = 0;
+        for i in 0..lib.len() {
+            let alvo = lib.target(i);
+            if alvo.is_empty() { continue; }
+            let id = queue::identidade(alvo).0;
+            if faltam.contains(&id) && !self.onde.contains_key(&id) {
+                self.onde.insert(id, i);
+                achados += 1;
+                if achados == faltam.len() { break; }
+            }
+        }
+        for id in faltam { if !self.onde.contains_key(&id) { self.fora.1.insert(id); } }
+        &self.onde
+    }
+}
+#[test]
+fn a_linha_da_fila_acha_o_jogo_e_confere_quando_a_biblioteca_muda() {
+    let mut lib = library::Library::default();
+    let a = lib.push("A", library::Source::Catalogue, 0, 0);
+    lib.set_target(a, "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=A");
+    let b = lib.push("B", library::Source::Catalogue, 0, 0);
+    lib.set_target(b, "https://exemplo.org/b.zip");
+    let id_a = queue::identidade(lib.target(a)).0;
+    let id_b = queue::identidade(lib.target(b)).0;
+    let mut alvos = AlvosDaFila::default();
+    assert_eq!(alvos.achar(&lib, &[id_a, id_b, 7]).clone(), [(id_a, a), (id_b, b)].into_iter().collect::<std::collections::HashMap<u64, usize>>());
+    // A biblioteca remontada em outra ordem: o índice guardado não vale mais e é achado de novo.
+    let mut nova = library::Library::default();
+    lib.copy_entry(b, &mut nova);
+    lib.copy_entry(a, &mut nova);
+    assert_eq!(alvos.achar(&nova, &[id_a, id_b]).clone(), [(id_a, 1), (id_b, 0)].into_iter().collect::<std::collections::HashMap<u64, usize>>());
+    // O que não estava na biblioteca aparece quando ela cresce.
+    let c = nova.push("C", library::Source::Catalogue, 0, 0);
+    nova.set_target(c, "https://exemplo.org/c.zip");
+    let id_c = queue::identidade(nova.target(c)).0;
+    assert!(alvos.achar(&nova, &[id_c]).contains_key(&id_c));
+    // Linha que saiu da fila sai da conta.
+    assert_eq!(alvos.achar(&nova, &[id_c]).len(), 1);
 }
 
 fn fila_de_exemplo(n: usize) -> Vec<layout::DownloadRow> {
@@ -3349,6 +3436,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let saves = saves::Servico::start();
     // O RenoDX do jogo da ficha (ver `renodx.rs`): consultado ao abrir, junto com os saves.
     let renodx = renodx::Servico::start();
+    let vodka_srv = vodka::Servico::start();
     // A API gráfica e o tamanho da pasta do jogo da ficha, lidos do disco fora do quadro.
     let ficha_local = ficha_local::Servico::start();
     /* O AVISO DO WINDOWS POR CIMA DA TELA (ver `aviso.rs`): o que está à vista agora, quando
@@ -3515,6 +3603,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * (que consulta a conta a cada 6 s) veria a mesma conquista e a anunciaria
      * de novo. Nome normalizado → quando passou pela ponte. */
     let mut bridged: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
+    // As do GTA VI que o mod já anunciou na tela: a confirmação do Xbox não aparece de novo.
+    let mut gta6_silenciosas: std::collections::HashSet<String> = std::collections::HashSet::new();
     /* PONTE REPACK/XBOX → STEAM: com a opção ligada, a conquista vai também para a conta Steam. */
     let ponte_steam = ponte_steam::Ponte::start();
     let steam_service = steam_account::Service::start();
@@ -3542,6 +3632,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* Quantos prontos já foram absorvidos pela biblioteca. A lista do retrato
      * é acumulativa, e o laço reage a ela CRESCER. */
     let mut prontos_vistos = 0usize;
+    let mut alvos_da_fila = AlvosDaFila::default();
     /* A ARTE DOS JOGOS INSTALADOS VEM PRIMEIRO NA FILA, e a ordem aqui não é
      * detalhe: é o que a pessoa está olhando.
      *
@@ -4060,7 +4151,7 @@ unsafe fn run() -> windows::core::Result<()> {
         .do_xbox(ui.tema.estilo_xbox()).com_video(intro_de_fora, no_ps5);
     ui.pacote = pacote_tema::resumo(ui.tema);
     if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(ui.tema)); }
-    let (pacote_tx, pacote_rx) = std::sync::mpsc::channel::<(temas::Tema, Result<String, String>)>();
+    let (pacote_tx, pacote_rx) = std::sync::mpsc::channel::<(temas::Tema, Result<String, String>, bool)>();
     /* OS SONS E A MÚSICA DO PS5ISH (ver `sound::DoTema` e `musica.rs`): onde o foco estava no
      * último quadro, para tocar só quando ele muda, como o Playnite. */
     let mut som_foco = ps5ish::foco_do_som(&ui);
@@ -4616,10 +4707,14 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(pronta) = arte_srv.as_ref().and_then(arte_cheia::Servico::pronta) { arte_espera = Some(pronta); }
         if arte_espera.is_some() { dirty = true; }
         if let Some(novos) = precos_srv.as_ref().and_then(precos::Servico::novos) { ui.precos.extend(novos); dirty = true; }
-        if let Ok((tema, feito)) = pacote_rx.try_recv() {
+        if let Ok((tema, feito, musica_mudou)) = pacote_rx.try_recv() {
             if tema == ui.tema {
                 ui.pacote = pacote_tema::resumo(tema);
                 if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(tema)); }
+                // A música nova do pacote fica no mesmo caminho da antiga: sem isto, a antiga
+                // seguia tocando (da memória do leitor) até reabrir o Tungsten. Só quando o
+                // arquivo mudou de fato: cancelar a escolha ou um pacote só de sons não a recomeça.
+                if musica_mudou { musica = None; }
             }
             ui.pacote.ocupado = false;
             ui.pacote.recado = feito.unwrap_or_else(|e| e);
@@ -4844,6 +4939,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     if adotado { if let Some(i)=(0..lib.len()).find(|&i|lib.target(i).eq_ignore_ascii_case(&game.target)){game.name=lib.title(i).to_string();} }
                     launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
                     if game.xbox_account.is_empty(){game.xbox_account=ui.xbox_xuid.clone();}
+                    /* GTA VI (emulador de PC): o título do Xbox é o da loja, para a presença e as
+                     * conquistas, venha o jogo da Biblioteca, de um launcher ou adotado. */
+                    let gta6 = conquistas_gta6::e_alvo_gta6(&game.target);
+                    if gta6 { game.xbox_id = Some(conquistas_gta6::TITULO_XBOX); }
                     /* O JOGO TEM RESHADE? A pasta é varrida numa thread (achar o executável
                      * lê os `.exe` da pasta), e a resposta liga o item do menu rápido. */
                     if active_game.as_ref().map(|g| &g.target) != Some(&game.target) {
@@ -4876,13 +4975,27 @@ unsafe fn run() -> windows::core::Result<()> {
                             Some(system) => {
                                 repack_watch = None;
                                 retro_watch = emulators::configured_executable(&game.target)
-                                    .and_then(|exe| conquistas_extra::RetroWatch::start(system, &exe, &game.name, tempo_jogado(&ui, &game.target)));
+                                    .and_then(|exe| conquistas_extra::RetroWatch::start(system, &exe, &game.name, tempo_jogado(&ui, &game.target), recovered || adotado));
                             }
-                            None => { retro_watch = None; repack_watch = Some(conquistas_extra::RepackWatch::start()); }
+                            None => {
+                                retro_watch = None;
+                                // O GTA VI num emulador de PC tem o vigia dele (o progresso do mod).
+                                repack_watch = Some(match conquistas_gta6::arquivo_de(&game.target) {
+                                    Some(arquivo) => {
+                                        // O que já estava obtido antes vai para o Xbox (em silêncio).
+                                        let ids = conquistas_gta6::numeros_obtidos(&arquivo);
+                                        if !ids.is_empty() { service.send(xbox::Command::SyncIds { title_id: conquistas_gta6::TITULO_XBOX, ids }); }
+                                        conquistas_extra::RepackWatch::gta6(arquivo)
+                                    }
+                                    None => conquistas_extra::RepackWatch::start(),
+                                });
+                            }
                         }
                         if let Some(title_id) = game.xbox_id {
                             service.send(xbox::Command::PresenceStart { title_id });
-                            if game.steam_id == 0 { service.send(xbox::Command::WatchAchievements(title_id)); }
+                            /* O GTA VI tem o vigia do arquivo do mod, que já avisa; o do Xbox
+                             * anunciaria de novo cada uma que a ponte leva. */
+                            if game.steam_id == 0 && !gta6 { service.send(xbox::Command::WatchAchievements(title_id)); }
                         }
                     }
                     /* AS CONQUISTAS DESTE JOGO FUNCIONAM? Verificado fora da tela (lê a DLL da
@@ -5131,6 +5244,9 @@ unsafe fn run() -> windows::core::Result<()> {
             aplicar_aparelhos(&ui);
             if let Some(screen)=monitors::chosen(&ui.monitors,&ui.monitor_id) {
                 display_mode::set_device(&screen.gdi);
+                // Outra frequência na mesma resolução não reinicia nada: o ritmo do quadro
+                // precisa saber dela (ver `Ritmo::trocar_hz`).
+                if let Ok(m)=display_mode::current() { ritmo.trocar_hz(m.hz); }
                 let mut rect=RECT::default();let _=GetWindowRect(hwnd,&mut rect);
                 if rect!=screen.rect {
                     if rect.right-rect.left==screen.width()&&rect.bottom-rect.top==screen.height() {
@@ -5191,7 +5307,23 @@ unsafe fn run() -> windows::core::Result<()> {
                 earned_events.push(earned);
             }
         }
-        while let Some(mut earned) = repack_watch.as_ref().or(despedida.as_ref().and_then(|d| d.2.as_ref())).and_then(|w| w.poll()) {
+        while let Some((mut earned, silencioso)) = repack_watch.as_ref().or(despedida.as_ref().and_then(|d| d.2.as_ref())).and_then(|w| w.poll()) {
+            /* GTA VI (emulador de PC): os números são os do Xbox, e ela vai para a conta pelo
+             * número (a ponte confere a conta e guarda para depois se não houver rede). Para
+             * a Steam não vai. Com o mod mostrando o próprio aviso, o do Tungsten não aparece
+             * por cima: fica nas recentes do celular, e o selo do Xbox também não reaparece. */
+            if earned.key.starts_with("gta6:") {
+                earned.xbox_title = Some(conquistas_gta6::TITULO_XBOX);
+                earned.xbox_account = jogo_das_conquistas.map(|g| g.xbox_account.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| ui.xbox_xuid.clone());
+                service.send(xbox::Command::Bridge(earned.clone()));
+                if silencioso {
+                    gta6_silenciosas.insert(earned.key.clone());
+                    celular::lembrar_conquista(&earned, jogo_das_conquistas.map_or("", |g| g.name.as_str()));
+                } else {
+                    earned_events.push(earned);
+                }
+                continue;
+            }
             /* PONTE REPACK → XBOX (a do Hydra-xbox-steam): jogo que também existe
              * no Xbox ganha a mesma conquista na conta, casada pelo nome; a
              * notificação recebe o selo só depois que o Xbox confirma. */
@@ -5213,6 +5345,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         while let Some(earned) = retro_watch.as_ref().or(despedida.as_ref().and_then(|d| d.3.as_ref())).and_then(|w| w.poll()) { earned_events.push(earned); }
         while let Some(earned) = service.notification() {
+            if gta6_silenciosas.contains(&earned.key) { continue; }
             // A mesma conquista vista pelo observador do Xbox depois da ponte: já está na tela.
             if earned.key.starts_with("xbox:")
                 && bridged.get(&steam_account::normalize_achievement(&earned.title)).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300))
@@ -5220,7 +5353,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 continue;
             }
             // Jogo do Xbox (não da Steam, não repack): a mesma conquista na Steam.
-            if let Some(game) = active_game.as_ref().filter(|g| g.steam_id == 0 && earned.key.starts_with("xbox:")) {
+            // O jogo da despedida também: o vigia do Xbox fica 20 s depois de o jogo fechar.
+            if let Some(game) = jogo_das_conquistas.filter(|g| g.steam_id == 0 && earned.key.starts_with("xbox:")) {
                 ponte_steam.conquista(&earned, &game.name, 0);
             }
             earned_events.push(earned);
@@ -5247,7 +5381,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             // As recentes, para o celular (ver `celular::lembrar_conquista`).
-            celular::lembrar_conquista(&earned, active_game.as_ref().map_or("", |g| g.name.as_str()));
+            celular::lembrar_conquista(&earned, jogo_das_conquistas.map_or("", |g| g.name.as_str()));
             if let Some(overlay) = achievement_overlay.as_mut() { overlay.estilo = ui.notificacao; overlay.push(earned); }
         }
         if let Some(overlay) = achievement_overlay.as_mut() {
@@ -5706,7 +5840,7 @@ unsafe fn run() -> windows::core::Result<()> {
                      * ligada aqui): entra agora, sem esperar a próxima abertura. A pasta
                      * é varrida uma vez por jogo. */
                     (Some(Ok(())), None) if steam_instalados_vistos.insert(*appid) => {
-                        if let Some(jogo) = installed::steam_games().into_iter().find(|j| j.app_id == *appid) {
+                        if let Some(jogo) = installed::steam_game_by_id(*appid) {
                             let marcas = marcar_foco(&ui, &lib, &visible);
                             let i = lib.push(&jogo.name, library::Source::Steam, 0, jogo.app_id as u64);
                             lib.set_cover_key(i, &jogo.cover_url);
@@ -6417,7 +6551,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.console.open(console_model::Page::Quick);ui.console.selected=console_model::quick_index(console_model::QuickItem::Achievements);
                 },
                 Action::Achievements=>{
-                    ui.achievements.clear();ui.achievement_row=0;ui.conquistas_aviso.clear();
+                    ui.achievements.clear();ui.achievement_row=0;ui.conquistas_aviso.clear();ui.conquistas_emprestadas=true;
                     ui.detail_info=None;ui.detail_appid=u32::MAX;ui.motion.conquistas_in.restart();
                     ui.conquistas_lendo=active_game.is_some();
                     if let Some(g)=active_game.clone(){
@@ -6469,7 +6603,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.aparelhos=aparelhos::listar();aplicar_aparelhos(&ui);
                     ui.voltar_console=Some((layout::Screen::Settings,ui.console.page,ui.console.selected));
                     ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;ui.settings_focus=settings_screen::Focus::Categories;
-                    if console_action==Action::Apps{ui.settings_section=5;ui.settings_action=0;}
+                    // Pela seção, e não por número: o 5 fixo virou "Controle" quando Notificações entrou na lista.
+                    if console_action==Action::Apps{ui.settings_section=layout::SettingsSection::ALL.iter().position(|s|*s==layout::SettingsSection::Aplicativos).unwrap_or(0);ui.settings_action=0;}
                     sources.send(sources::Command::LoadCached);
                 }
                 /* O OVERLAY DO JOGO: o jogo volta para a frente e, com ele lá, vai a tecla que
@@ -6856,6 +6991,14 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             dirty = true;
         }
+        /* A FICHA DE VOLTA DEPOIS DO MENU RÁPIDO. A página de conquistas dele usa a lista
+         * da ficha (e o appid e as obtidas da Steam): sem pedir de novo, a ficha mostrava
+         * as conquistas do jogo aberto como se fossem as do jogo dela, e o Sincronizar
+         * com o Xbox mandava as obtidas de um jogo para o par do outro. */
+        if devolver_conquistas_da_ficha(&mut ui, wants_achievements.is_some()) {
+            retro_pedido = None;
+            wants_achievements = visible.get(ui.detail).map(|&g| lib.title_id[g as usize]);
+        }
         /* JOGO DO XBOX SEM TÍTULO (os da Microsoft Store entram com zero): o título
          * sai do nome, e as conquistas chegam pelo mesmo caminho dos outros. */
         if wants_achievements == Some(0) {
@@ -6944,7 +7087,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.steam_unlocked_ids = answer.achievements.iter().filter(|a| a.unlocked).map(|a| a.id.clone()).collect();
                 // Quanto a sincronização com o Xbox destrancaria: contado já, sem destrancar.
                 ui.sync_plano = None;
-                if !ui.steam_unlocked.is_empty() {
+                if ui.screen == layout::Screen::Detail && !ui.steam_unlocked.is_empty() {
                     if let Some(title_id) = visible.get(ui.detail).and_then(|&g| xbox_title_for(&lib, g as usize, xbox_games.as_deref())) {
                         sync_plano_de = title_id;
                         service.send(xbox::Command::PlanoSync {
@@ -7096,6 +7239,21 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.jogo_ajustes = false;
                         ui.screen = layout::Screen::Mods;
                         mods_capas_tela.clear();
+                    }
+                    /* ATUALIZAR O VODKA (ou conferir de novo, já em dia). O serviço recusa com o
+                     * VODKA aberto e só troca a pasta depois de o SHA-256 conferir. */
+                    layout::DetailAction::Vodka => {
+                        if !ui.vodka.ocupado && !ui.vodka.alvo.is_empty() {
+                            let alvo = ui.vodka.alvo.clone();
+                            if ui.vodka.tem_nova() {
+                                ui.status = "atualizando o VODKA…".into();
+                                vodka_srv.send(vodka::Comando::Atualizar(alvo));
+                            } else {
+                                vodka_srv.send(vodka::Comando::Consultar(alvo));
+                            }
+                            ui.vodka.ocupado = true;
+                            ui.vodka.mensagem.clear();
+                        }
                     }
                     layout::DetailAction::RenoDx => {
                         if !ui.renodx_ocupado && !ui.renodx.alvo.is_empty() {
@@ -7952,11 +8110,14 @@ unsafe fn run() -> windows::core::Result<()> {
                                 ui.pacote.ocupado = true;
                                 let (tx, tema, dona) = (pacote_tx.clone(), ui.tema, hwnd.0 as isize);
                                 let _ = std::thread::Builder::new().name("vitrine-pacote".into()).spawn(move || {
+                                    let antes = pacote_tema::carimbo_da_musica(tema);
                                     let feito = match link.flatten() {
                                         Some(link) => pacote_tema::baixar(tema, &link),
                                         None => pacote_tema::escolher(dona).map_or(Ok(String::new()), |a| pacote_tema::instalar(tema, &a)),
                                     };
-                                    let _ = tx.send((tema, feito));
+                                    // Também quando a instalação falhou depois de já ter trocado a música.
+                                    let mudou = pacote_tema::carimbo_da_musica(tema) != antes;
+                                    let _ = tx.send((tema, feito, mudou));
                                     wake::notify();
                                 });
                             }
@@ -8267,8 +8428,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 catalogue_titles = assinatura;
 
                 // O jogo selecionado e o da ficha, pelo endereço: a posição muda.
-                let alvo_selecao = visible.get(ui.selected).map(|&i| lib.target(i as usize).to_string());
-                let alvo_ficha = visible.get(ui.detail).map(|&i| lib.target(i as usize).to_string());
+                // Pela marca inteira (origem, alvo, número, nome), e não só pelo alvo: o jogo da
+                // ficha que saiu do catálogo fecha a ficha, em vez de ela mostrar o vizinho com
+                // as conquistas e as ações do que saiu.
+                let marcas = marcar_foco(&ui, &lib, &visible);
                 // Tira os do catálogo e recoloca; os instalados ficam.
                 /* A chave da capa viaja junto. Sem ela, um título instalado
                  * perderia o vínculo com a arte dele toda vez que o catálogo
@@ -8312,14 +8475,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     layout::SOURCES[ui.source_filter].1,
                     layout::console_da_aba(&ui),
                 );
-                ui.selected = ui.selected.min(visible.len().saturating_sub(1));
-                let posicao = |alvo: &Option<String>| alvo.as_deref().and_then(|a| visible.iter().position(|&i| lib.target(i as usize) == a));
-                if let Some(p) = posicao(&alvo_selecao) {
-                    ui.selected = p;
-                }
-                if let Some(p) = posicao(&alvo_ficha) {
-                    ui.detail = p;
-                }
+                reencontrar_foco(&mut ui, &lib, &visible, marcas);
             }
         }
 
@@ -8330,6 +8486,8 @@ unsafe fn run() -> windows::core::Result<()> {
          * (normalmente vazia) apagaria justamente o que se quer olhar. O resto
          * do bloco continua rodando, porque nada dele depende das linhas. */
         if let Some(snapshot) = downloads.poll(&mut downloads_version).filter(|_| fila_falsa == 0 && !sample_library) {
+            let ids_da_fila: Vec<u64> = snapshot.linhas.iter().map(|l| l.id).collect();
+            let onde_na_lib = alvos_da_fila.achar(&lib, &ids_da_fila).clone();
             fila_linhas = snapshot
                 .linhas
                 .iter()
@@ -8346,10 +8504,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     fracao: linha.fracao,
                     cor: linha.cor,
                     arquivos: linha.arquivos,
-                    alvo: (0..lib.len())
-                        .find(|&i| !lib.target(i).is_empty() && queue::identidade(lib.target(i)).0 == linha.id)
-                        .map(|i| lib.target(i).to_owned())
-                        .unwrap_or_default(),
+                    alvo: onde_na_lib.get(&linha.id).map(|&i| lib.target(i).to_owned()).unwrap_or_default(),
                 })
                 .collect();
             fila_ativos = snapshot.ativos;
@@ -8383,10 +8538,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if matches!(linha.rotulo.as_str(), "PRONTA" | "ENTREGUE AO SISTEMA") {
                     continue;
                 }
-                if let Some(i) = (0..lib.len()).find(|&i| {
-                    !lib.target(i).is_empty()
-                        && queue::identidade(lib.target(i)).0 == linha.id
-                }) {
+                if let Some(&i) = onde_na_lib.get(&linha.id) {
                     lib.baixando[i] = (linha.fracao * 100.0).clamp(0.0, 100.0) as u8;
                 }
             }
@@ -8474,7 +8626,7 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.xbox_session = snapshot.session_status.clone();
             ui.status = snapshot.status.clone();
             ui.gamerscore = snapshot.gamerscore.clone();
-            ui.perfil.dados = snapshot.perfil.clone();
+            ui.perfil.trocar_dados(snapshot.perfil.clone());
             // Terminou bem (sem erro na etapa): o aviso "Perfil baixado" aparece por alguns segundos.
             if ui.perfil.aviso && ui.perfil.pct.is_some() && snapshot.perfil_pct.is_none() {
                 // Terminou: bem, o "Perfil baixado" fica alguns segundos; com erro, o aviso sai
@@ -9577,6 +9729,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.detail_tamanho.clear();
                     ficha_local.send(jogo.clone());
                     renodx.send(renodx::Comando::Consultar(jogo));
+                    ui.vodka = Default::default();
+                    vodka_srv.send(vodka::Comando::Consultar(save_pedido.clone()));
                 }
             }
         }
@@ -9592,6 +9746,13 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty = true;
                 ui.detail_api = local.api.to_string();
                 ui.detail_tamanho = local.bytes.filter(|b| *b > 0).map(queue::tamanho).unwrap_or_default();
+            }
+        }
+        while let Some(estado) = vodka_srv.poll() {
+            if estado.alvo == save_pedido {
+                dirty = true;
+                if !estado.mensagem.is_empty() { ui.status = estado.mensagem.clone(); }
+                ui.vodka = estado;
             }
         }
         while let Some(estado) = renodx.poll() {
@@ -9848,7 +10009,7 @@ unsafe fn run() -> windows::core::Result<()> {
             reflex.mark(reflex::Marker::PresentStart);
         }
 
-        cpu_times.push(cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
+        guardar_amostra(&mut cpu_times, cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
         if frame == 0 { boot_mark("quadro 0 gravado"); }
         /* AS IMAGENS AO VIVO DA TROCA DE APLICATIVO andam junto com os cartões: o mesmo
          * desenho, no mesmo quadro. Fora da troca, nenhuma fica registrada. */
@@ -9887,7 +10048,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * varredura do painel, que não é nossa. */
         if !background_test { ritmo.apresentou(oldest_event); }
         if let Some(at) = oldest_event {
-            input_latencies.push(input::ticks_to_ms(input::qpc().saturating_sub(at)));
+            guardar_amostra(&mut input_latencies, input::ticks_to_ms(input::qpc().saturating_sub(at)));
         }
 
         if frame == 0 {
@@ -9921,7 +10082,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         let now = Instant::now();
-        frame_intervals.push((now - last_present).as_secs_f64() * 1000.0);
+        guardar_amostra(&mut frame_intervals, (now - last_present).as_secs_f64() * 1000.0);
         last_present = now;
 
         let value = fence_value;
@@ -9936,7 +10097,7 @@ unsafe fn run() -> windows::core::Result<()> {
             saida.Map(0, None, Some(&mut marcas))?;
             let [inicio, fim] = *(marcas as *const [u64; 2]);
             saida.Unmap(0, None);
-            gpu_times.push(fim.saturating_sub(inicio) as f64 / frequencia_da_placa * 1000.0);
+            guardar_amostra(&mut gpu_times, fim.saturating_sub(inicio) as f64 / frequencia_da_placa * 1000.0);
         }
 
         // A cada trinta quadros: os contadores são acumulados, então amostrar o
@@ -10178,6 +10339,26 @@ fn card_width_for(width: f32) -> f32 {
 /// A posição do filtro aberto na fileira de filtros.
 fn mode_slot(mode: library::Mode) -> usize {
     layout::H_MODOS + library::Mode::ALL.iter().position(|m| *m == mode).unwrap_or(0)
+}
+
+/// O menu rápido devolvendo a lista da ficha (ver `UiState::conquistas_emprestadas`).
+/// Na volta à ficha, o que veio do jogo aberto sai, e a ficha pede as dela de novo.
+/// Diz se é para pedir; se a ficha acabou de abrir, o pedido dela já vai, e aqui só
+/// desarma.
+fn devolver_conquistas_da_ficha(ui: &mut layout::UiState, ja_pedindo: bool) -> bool {
+    if !ui.conquistas_emprestadas || ui.screen != layout::Screen::Detail {
+        return false;
+    }
+    ui.conquistas_emprestadas = false;
+    if ja_pedindo {
+        return false;
+    }
+    ui.achievements.clear();
+    ui.achievement_row = 0;
+    ui.steam_unlocked.clear();
+    ui.steam_unlocked_ids.clear();
+    ui.sync_plano = None;
+    true
 }
 
 /// Traduz o que chegou da janela em movimento de foco e rolagem.
@@ -11045,6 +11226,7 @@ fn apply_input(
                     Some(layout::AjusteLinha::RenoDx) => *detail_action = Some(layout::DetailAction::RenoDx),
                     Some(layout::AjusteLinha::Mods) => *detail_action = Some(layout::DetailAction::Mods),
                     Some(layout::AjusteLinha::SyncXbox) => *detail_action = Some(layout::DetailAction::SyncXbox),
+                    Some(layout::AjusteLinha::Vodka) => *detail_action = Some(layout::DetailAction::Vodka),
                     _ => {}
                 }
             }
@@ -12941,7 +13123,7 @@ fn jogo_de_renodx(lib: &library::Library, g: usize) -> renodx::Jogo {
     let mut steam_id = if lib.source[g] == library::Source::Steam { lib.title_id[g] as u32 } else { 0 };
     let (pasta, exe) = if lib.source[g] == library::Source::Steam && steam_id != 0 {
         // Jogo da Steam: a pasta é a do `appmanifest` (o alvo é um `steam://`).
-        (installed::steam_games().into_iter().find(|j| j.app_id == steam_id).map(|j| j.install_dir), None)
+        (installed::steam_game_by_id(steam_id).map(|j| j.install_dir), None)
     } else {
         let caminho = std::path::Path::new(&alvo);
         if caminho.is_file() {
@@ -13204,6 +13386,31 @@ mod navegar_conquistas {
         ui.focus = layout::Focus::Header(0);
         aperta(&mut ui, Pending { filter_prev: true, ..Default::default() });
         assert_eq!((ui.focus, ui.selected), (layout::Focus::Grid, 13));
+    }
+
+    #[test]
+    fn a_ficha_pede_de_novo_a_lista_que_o_menu_rapido_usou() {
+        let linha = |nome: &str| layout::AchievementRow { name: nome.into(), description: String::new(), unlocked: true, unlocked_on: String::new(), gamerscore: 0, secret: false, icon_url: String::new(), icon: -1 };
+        // O menu rápido pôs a lista do jogo aberto (e as obtidas dele) no lugar da ficha.
+        let mut ui = layout::UiState { screen: layout::Screen::Console, conquistas_emprestadas: true, achievement_row: 4, ..Default::default() };
+        ui.achievements.push(linha("Do jogo aberto"));
+        ui.steam_unlocked.push("Do jogo aberto".into());
+        ui.steam_unlocked_ids.push("ACH_ABERTO".into());
+        // Ainda no menu: nada muda.
+        assert!(!devolver_conquistas_da_ficha(&mut ui, false));
+        assert_eq!(ui.achievements.len(), 1);
+        // De volta à ficha: a lista emprestada sai e a ficha pede a dela, uma vez só.
+        ui.screen = layout::Screen::Detail;
+        assert!(devolver_conquistas_da_ficha(&mut ui, false));
+        assert!(ui.achievements.is_empty() && ui.steam_unlocked.is_empty() && ui.steam_unlocked_ids.is_empty());
+        assert_eq!(ui.achievement_row, 0);
+        assert!(!devolver_conquistas_da_ficha(&mut ui, false), "não pede de novo a cada quadro");
+        // A ficha que abriu agora já está pedindo: só desarma, sem apagar a lista nova.
+        ui.conquistas_emprestadas = true;
+        ui.achievements.push(linha("Da ficha"));
+        assert!(!devolver_conquistas_da_ficha(&mut ui, true));
+        assert!(!ui.conquistas_emprestadas);
+        assert_eq!(ui.achievements.len(), 1);
     }
 }
 

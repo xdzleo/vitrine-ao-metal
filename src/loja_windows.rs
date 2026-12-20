@@ -51,6 +51,8 @@ function Item { $m.AppInstallItems | Where-Object { $_.ProductId -eq $p } | Sele
 
 /// Pede (se ainda não está na fila) e escreve o andamento até o fim.
 const ACOMPANHAR: &str = r#"
+# O motivo da recusa vem na língua do Windows ("não"): em UTF-8 (sem BOM), e não na página do console.
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
 function Linha($o) { [Console]::Out.WriteLine(($o | ConvertTo-Json -Compress)); [Console]::Out.Flush() }
 try {
     $item = Item
@@ -146,7 +148,7 @@ pub fn baixar(produto: &str, familia: &str, passo: &dyn Fn(Passo), ativo: &dyn F
     let mut anterior: Option<(Instant, u64)> = None;
     let mut taxa = 0u64;
     let mut ultimo: Option<serde_json::Value> = None;
-    for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
+    for linha in std::io::BufReader::new(saida).split(b'\n').map_while(Result::ok).map(|b| String::from_utf8_lossy(&b).into_owned()) {
         if !ativo() {
             let _ = filho.kill();
             let _ = filho.wait();

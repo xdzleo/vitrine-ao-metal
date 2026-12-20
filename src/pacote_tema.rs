@@ -129,6 +129,11 @@ pub fn musica(tema: Tema) -> Option<PathBuf> {
     so_do_360(tema, "musica", &SONS)
 }
 
+/// Muda quando a música que o tema toca muda: outro arquivo, outro tamanho ou outra data.
+pub fn carimbo_da_musica(tema: Tema) -> u64 {
+    carimbo(&[musica(tema)])
+}
+
 fn so_do_360(tema: Tema, nome: &str, tipos: &[&str]) -> Option<PathBuf> {
     let p = pasta(tema);
     if tema != Tema::Xbox360 || p.join("desligado").is_file() { return None; }
@@ -412,7 +417,8 @@ pub fn ler_som(p: &Path) -> Result<Vec<i16>, String> {
                     mono.extend(bytes.chunks_exact(4 * canais).map(|q| q.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).sum::<f32>() / canais as f32));
                     let _ = b.Unlock();
                 }
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { break; }
+                // Com erro o leitor não traz amostra nem fim: seguir lendo seria um laço sem fim.
+                if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0 { break; }
             }
             Ok(taxa)
         })();

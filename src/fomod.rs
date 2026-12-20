@@ -300,6 +300,9 @@ fn descer(pasta: &Path, prefixo: &str, saida: &mut Vec<(std::path::PathBuf, Stri
 /// destino é relativo à pasta de mods do jogo; quem decide qual é ela é o `nexus.rs`.
 pub fn expandir(lista: &[Arquivo], raiz: &Path) -> Vec<(std::path::PathBuf, String)> {
     let mut por_destino: Vec<(std::path::PathBuf, String)> = Vec::new();
+    // O índice pelo destino em minúsculas: um `retain` a cada arquivo era quadrático, e um
+    // pacote de texturas com 20 mil arquivos fazia centenas de milhões de comparações.
+    let mut indice: HashMap<String, usize> = HashMap::new();
     for a in lista {
         let Some(origem) = achar(raiz, &a.origem) else { continue };
         let nome = a.origem.rsplit('/').next().unwrap_or("").to_string();
@@ -317,8 +320,13 @@ pub fn expandir(lista: &[Arquivo], raiz: &Path) -> Vec<(std::path::PathBuf, Stri
         }
         for (de, para) in novos {
             // O mesmo destino de novo: o de depois (maior prioridade) ganha.
-            por_destino.retain(|(_, p)| !p.eq_ignore_ascii_case(&para));
-            por_destino.push((de, para));
+            match indice.entry(para.to_ascii_lowercase()) {
+                std::collections::hash_map::Entry::Occupied(e) => por_destino[*e.get()] = (de, para),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(por_destino.len());
+                    por_destino.push((de, para));
+                }
+            }
         }
     }
     por_destino
@@ -416,6 +424,20 @@ mod tests {
         let mut destinos: Vec<String> = expandir(&lista, &raiz).into_iter().map(|(_, d)| d).collect();
         destinos.sort();
         assert_eq!(destinos, vec!["a.dll", "patch.esp", "textures/pedra/p.dds"]);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O mesmo destino (com outra caixa) duas vezes: fica um só, o de depois.
+    #[test]
+    fn o_destino_repetido_fica_com_o_de_depois() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-fomod-repetido-{}", std::process::id()));
+        std::fs::create_dir_all(raiz.join("b")).unwrap();
+        std::fs::write(raiz.join("a.esp"), b"1").unwrap();
+        std::fs::write(raiz.join("b/a.esp"), b"2").unwrap();
+        let arq = |origem: &str, destino: &str| Arquivo { origem: origem.into(), destino: Some(destino.into()), pasta: false, prioridade: 0 };
+        let saida = expandir(&[arq("a.esp", "Mod.esp"), arq("b/a.esp", "mod.ESP")], &raiz);
+        assert_eq!(saida.len(), 1);
+        assert_eq!(saida[0].0, raiz.join("b").join("a.esp"));
         let _ = std::fs::remove_dir_all(&raiz);
     }
 }

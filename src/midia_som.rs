@@ -96,6 +96,10 @@ fn tocar_com_mf(path: &PathBuf, pausado: &Arc<AtomicBool>, volume: &Arc<AtomicU3
         }
         let atual = reader.GetCurrentMediaType(audio).map_err(mf)?;
         let ar = atual.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(mf)?;
+        // Taxa zero daria passo zero, e `converter` não sairia nunca do laço, enchendo a saída.
+        if ar == 0 {
+            return Err("faixa de som sem taxa".into());
+        }
         let ac = atual.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(mf)?.max(1) as usize;
         (reader, ar, ac)
     };
@@ -150,6 +154,10 @@ fn tocar_com_mf(path: &PathBuf, pausado: &Arc<AtomicBool>, volume: &Arc<AtomicU3
         let mut flags = 0u32;
         let mut sample: Option<IMFSample> = None;
         unsafe { reader.ReadSample(audio, 0, None, Some(&mut flags), None, Some(&mut sample)) }.map_err(mf)?;
+        // Com erro o leitor não traz amostra nem fim: seguir lendo seria um laço sem fim.
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err("o leitor de mídia parou com erro".into());
+        }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             break;
         }

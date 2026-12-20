@@ -229,6 +229,8 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
         return;
     };
     let Some(dir) = root() else { return };
+    // Quem já tinha a pasta grande de antes do teto: cabe nele na primeira abertura.
+    podar(&dir, CACHE_MAX);
     let mut next: Option<Cmd> = None;
     loop {
         let cmd = match next.take() {
@@ -282,10 +284,15 @@ async fn get(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8
 fn show_shot(rt: &tokio::runtime::Runtime, client: &reqwest::Client, dir: &Path, url: &str) -> Result<Vec<u8>, String> {
     let path = dir.join(cache_name(url, "jpg"));
     let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
+        Ok(b) => {
+            tocar(&path);
+            b
+        }
         Err(_) => {
             let b = rt.block_on(get(client, url, 12 * 1024 * 1024))?;
-            let _ = std::fs::write(&path, &b);
+            // Pelo `.part`: um JPG cortado no meio (o PC desligou) ficava no cache e falhava
+            // em toda visita, sem nunca ser baixado de novo.
+            let _ = gravar(&path, &b);
             b
         }
     };
@@ -365,7 +372,9 @@ fn iso_seconds(value: &str) -> Option<f64> {
 /// Os endereços do início e dos pedaços da versão de vídeo mais perto de 720p, ou do som
 /// (`tipo` é o `contentType` do manifesto).
 fn dash_plan(mpd: &str, mpd_url: &str, tipo: &str) -> Result<Vec<String>, String> {
-    let total = mpd.find("mediaPresentationDuration=\"").and_then(|i| attr(&mpd[i - 1..], "mediaPresentationDuration")).and_then(iso_seconds)
+    // `attr` já procura o primeiro ` nome="` do texto; cortar um byte antes do achado
+    // caía no meio de uma letra acentuada (e no zero, abaixo do começo).
+    let total = attr(mpd, "mediaPresentationDuration").and_then(iso_seconds)
         .ok_or("manifesto sem duração")?;
     let video = mpd.split("<AdaptationSet").find(|s| s.contains(&format!("contentType=\"{tipo}\""))).ok_or("manifesto sem essa faixa")?;
     let mut best: Option<(&str, u32)> = None;
@@ -439,6 +448,10 @@ fn play_trailer(
     }
     // Toca em laço até outro pedido.
     let som = Some(som.as_path()).filter(|s| com_som && s.exists());
+    tocar(&path);
+    if let Some(som) = som {
+        tocar(som);
+    }
     loop {
         if decode_once(&path, generation, shared, rx, next, som, com_som)? {
             return Ok(());
@@ -468,6 +481,7 @@ fn play_micro(
     if !path.exists() {
         gravar(&path, &rt.block_on(get(client, &url, MAX_TRAILER))?)?;
     }
+    tocar(&path);
     loop {
         if decode_once(&path, generation, shared, rx, next, None, true)? {
             return Ok(());
@@ -478,7 +492,58 @@ fn play_micro(
 fn gravar(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, bytes).map_err(|e| format!("disco: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("disco: {e}"))
+    std::fs::rename(&tmp, path).map_err(|e| format!("disco: {e}"))?;
+    if let Some(dir) = path.parent() {
+        podar(dir, CACHE_MAX);
+    }
+    Ok(())
+}
+
+/* O DISCO TEM TETO. Os trailers baixam sozinhos (o foco parado numa capa, o vídeo de fundo
+ * da Home), de 20 a 160 MB cada, e sem teto a pasta crescia um trailer por jogo olhado,
+ * para sempre: dezenas de gigas em semanas de uso. Passando do teto, saem os usados há
+ * mais tempo (`tocar` marca o uso). */
+const CACHE_MAX: u64 = 2 * 1024 * 1024 * 1024;
+
+/// O arquivo é desta mídia (`cache_name`, ou a sobra de um `gravar` interrompido)? A pasta
+/// é dividida com as artes da ficha, os logos e as marcas de falta, que não são daqui.
+fn da_midia(nome: &str) -> bool {
+    let Some((base, ext)) = nome.split_once('.') else { return false };
+    base.len() == 16 && base.bytes().all(|b| b.is_ascii_hexdigit()) && matches!(ext, "mp4" | "som.mp4" | "jpg" | "part" | "som.part")
+}
+
+/// Apaga os arquivos da mídia usados há mais tempo até o total caber em `limite`.
+fn podar(dir: &Path, limite: u64) {
+    let Ok(entradas) = std::fs::read_dir(dir) else { return };
+    let mut arquivos: Vec<(std::time::SystemTime, u64, PathBuf)> = entradas
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(da_midia))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = arquivos.iter().map(|a| a.1).sum();
+    if total <= limite {
+        return;
+    }
+    arquivos.sort();
+    for (_, tamanho, caminho) in arquivos {
+        if total <= limite {
+            break;
+        }
+        // Aberto pelo tocador agora: o Windows recusa, e ele fica.
+        if std::fs::remove_file(&caminho).is_ok() {
+            total -= tamanho;
+        }
+    }
+}
+
+/// Usado agora: vai para o fim da fila de `podar`.
+fn tocar(path: &Path) {
+    if let Ok(f) = std::fs::File::options().append(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
 }
 
 /// Uma faixa do trailer (vídeo ou som) inteira no disco. `false`: chegou outro pedido.
@@ -565,6 +630,10 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
             let mut ts = 0i64;
             let mut sample: Option<IMFSample> = None;
             reader.ReadSample(first_video, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(mf)?;
+            // Com erro o leitor não traz quadro nem fim: seguir lendo seria um laço sem fim.
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err("o leitor de mídia parou com erro".into());
+            }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Ok(false);
             }
@@ -821,5 +890,45 @@ mod tests {
         assert_eq!(iso_seconds("PT49.6S"), Some(49.6));
         assert_eq!(iso_seconds("PT1M2S"), Some(62.0));
         assert_eq!(iso_seconds("PT1H0M0S"), Some(3600.0));
+    }
+
+    /// Manifesto torto (a duração colada numa letra acentuada) não derruba o programa.
+    #[test]
+    fn manifesto_torto_nao_derruba() {
+        assert!(dash_plan("émediaPresentationDuration=\"PT5S\"", "https://v.example/a.mpd", "video").is_err());
+        assert!(dash_plan("mediaPresentationDuration=\"PT5S\"", "https://v.example/a.mpd", "video").is_err());
+    }
+
+    /// A pasta da mídia cabe no teto, os usados há mais tempo saem primeiro, e o que não é
+    /// desta mídia (as artes da ficha, os logos, as marcas) nunca é apagado.
+    #[test]
+    fn o_cache_da_midia_tem_teto() {
+        assert!(da_midia(&cache_name("https://x/a.mpd", "mp4")));
+        assert!(da_midia(&cache_name("https://x/a.mpd", "som.mp4")));
+        assert!(da_midia(&cache_name("https://x/a.jpg", "jpg")));
+        assert!(da_midia("0123456789abcdef.som.part"));
+        assert!(!da_midia("arte-570.jpg") && !da_midia("logo-7.png") && !da_midia("0123456789abcdef.semcapa"));
+
+        let dir = std::env::temp_dir().join(format!("vitrine-teste-midia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let agora = std::time::SystemTime::now();
+        let arquivo = |nome: &str, idade_s: u64| {
+            let p = dir.join(nome);
+            std::fs::write(&p, vec![0u8; 100]).unwrap();
+            std::fs::File::options().append(true).open(&p).unwrap().set_modified(agora - Duration::from_secs(idade_s)).unwrap();
+            p
+        };
+        let velho = arquivo("000000000000000a.mp4", 300);
+        let meio = arquivo("000000000000000b.jpg", 200);
+        let novo = arquivo("000000000000000c.mp4", 100);
+        let arte = arquivo("arte-570.jpg", 900);
+        // Usado agora: o mais velho vira o mais novo.
+        tocar(&velho);
+        podar(&dir, 250);
+        assert!(velho.exists() && novo.exists() && !meio.exists() && arte.exists());
+        podar(&dir, 1000);
+        assert!(velho.exists() && novo.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -131,10 +131,40 @@ pub struct Entrada {
 
 impl Tela {
     pub fn jogos(&self) -> &[Jogo] {
+        self.jogos_da_aba(self.aba)
+    }
+
+    fn jogos_da_aba(&self, aba: usize) -> &[Jogo] {
         match &self.dados {
-            Some(p) if self.aba == 1 => &p.retro,
+            Some(p) if aba == 1 => &p.retro,
             Some(p) => &p.jogos,
             None => &[],
+        }
+    }
+
+    /// Os dados novos (o download terminou, a lista de um jogo chegou): o jogo aberto e o em
+    /// foco continuam OS MESMOS, achados pelo título. O download vem reordenado (o jogado por
+    /// último no alto), e o índice velho abria OUTRO jogo na cara de quem apertou X dentro dele.
+    pub fn trocar_dados(&mut self, novos: Option<Arc<Perfil>>) {
+        if self.dados.as_ref().map(Arc::as_ptr) == novos.as_ref().map(Arc::as_ptr) {
+            return;
+        }
+        let aberto = self.jogo_aberto().map(|j| j.title_id);
+        let foco: [Option<u64>; 2] = std::array::from_fn(|aba| self.jogos_da_aba(aba).get(self.sel[aba]).map(|j| j.title_id));
+        self.dados = novos;
+        for (aba, id) in foco.into_iter().enumerate() {
+            if let Some(i) = id.and_then(|id| self.jogos_da_aba(aba).iter().position(|j| j.title_id == id)) {
+                self.sel[aba] = i;
+            }
+        }
+        if let Some(id) = aberto {
+            match self.jogos().iter().position(|j| j.title_id == id) {
+                Some(i) => self.jogo = Some(i),
+                None => {
+                    self.jogo = None;
+                    self.sel_conquista = 0;
+                }
+            }
         }
     }
 
@@ -520,8 +550,8 @@ fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
     let rw = w - lw - 28.0 * s;
     let lista = &j.conquistas;
     if lista.is_empty() {
-        let msg = if j.x360 && j.obtidas == 0 { "Jogo de Xbox 360: a lista mostra só as conquistas obtidas, e ainda não há nenhuma." } else { "Baixando as conquistas deste jogo..." };
-        text(list, body, rx, y0 + 8.0 * s, msg, rw, glass::SOFT);
+        // (A de 360 também traz as que faltam: ver `perfil::lista_360`.)
+        text(list, body, rx, y0 + 8.0 * s, "Baixando as conquistas deste jogo...", rw, glass::SOFT);
         return;
     }
     let row_h = 100.0 * s;
@@ -627,6 +657,22 @@ mod tests {
         t.entrada(Entrada { tab_prev: true, ..Default::default() });
         assert_eq!(t.sel[0], 1);
         assert_eq!(t.entrada(Entrada { atualizar: true, ..Default::default() }), Pedido::Atualizar);
+    }
+
+    #[test]
+    fn dados_novos_mantem_o_jogo_aberto() {
+        let mut t = tela();
+        t.entrada(Entrada { down: 1, accept: true, ..Default::default() });
+        assert_eq!(t.jogo_aberto().map(|j| j.title_id), Some(2));
+        // O download novo reordena: o 2 (jogado agora) sobe para o topo.
+        let mut novo = (**t.dados.as_ref().unwrap()).clone();
+        novo.jogos.rotate_right(2);
+        t.trocar_dados(Some(Arc::new(novo)));
+        assert_eq!(t.jogo_aberto().map(|j| j.title_id), Some(2), "continua o mesmo jogo");
+        assert_eq!(t.jogos()[t.sel[0]].title_id, 2, "e o foco também");
+        // O jogo saiu do perfil: a lista dele fecha.
+        t.trocar_dados(Some(Arc::new(Perfil::default())));
+        assert!(t.jogo.is_none());
     }
 
     #[test]

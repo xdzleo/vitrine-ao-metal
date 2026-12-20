@@ -249,13 +249,25 @@ impl Catalogue {
     /// Linha vazia e linha começando com `#` são ignoradas, para a pessoa poder
     /// comentar e desligar uma fonte sem apagá-la.
     pub fn urls(&self) -> Vec<String> {
-        std::fs::read_to_string(self.list_path())
+        std::fs::read(self.list_path())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default()
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(str::to_string)
             .collect()
+    }
+
+    /// A lista inteira, para reescrever. Ausente é vazia; o arquivo que existe e não deu
+    /// para ler (aberto noutro programa, ou salvo no Bloco de Notas em ANSI com um acento
+    /// num caminho) é erro: lido como vazio, adicionar ou remover uma fonte gravava a
+    /// lista só com ela, e as outras fontes e os comentários sumiam.
+    fn ler_lista(&self) -> std::io::Result<String> {
+        match std::fs::read_to_string(self.list_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            r => r,
+        }
     }
 
     /// Acrescenta um endereço, se ele ainda não estiver lá.
@@ -271,7 +283,7 @@ impl Catalogue {
             return Ok(false);
         }
 
-        let mut list = std::fs::read_to_string(self.list_path()).unwrap_or_default();
+        let mut list = self.ler_lista()?;
         if !list.is_empty() && !list.ends_with('\n') {
             list.push('\n');
         }
@@ -285,7 +297,7 @@ impl Catalogue {
     /// comentário e as outras fontes ficam exatamente como estavam.
     pub fn remove_url(&self, url: &str) -> std::io::Result<bool> {
         let url = url.trim();
-        let list = std::fs::read_to_string(self.list_path()).unwrap_or_default();
+        let list = self.ler_lista()?;
         let mut found = false;
         let kept: Vec<&str> = list
             .lines()
@@ -1177,6 +1189,9 @@ async fn baixar_fonte(url: &str) -> Result<(Vec<u8>, bool), String> {
     }
 }
 
+/// O maior arquivo de fonte aceito.
+const FONTE_MAX: u64 = 256 << 20;
+
 async fn get_source(url: &str) -> Result<Vec<u8>, String> {
     if let Some(path) = local_path(url) {
         return std::fs::read(&path).map_err(|e| format!("não li o arquivo da fonte: {e}"));
@@ -1192,12 +1207,24 @@ async fn get_source(url: &str) -> Result<Vec<u8>, String> {
         .await
         .map_err(|_| "não consegui baixar a fonte: sem resposta do servidor".to_string())?;
     let status = response.status().as_u16();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|_| "a conexão caiu no meio da fonte".to_string())?;
+    /* UM TETO. "Adicionar fonte" abre com o endereço copiado, e o copiado pode ser o
+     * link direto de um jogo de dezenas de GB: ele vinha inteiro para a memória (60 s
+     * de download, gigabytes numa rede rápida) e a falta de memória fecha o Tungsten.
+     * A maior fonte conhecida tem dezenas de MB. */
+    let grande = || format!("isso não é uma fonte: o endereço entrega um arquivo de mais de {} MB", FONTE_MAX >> 20);
+    if response.content_length().is_some_and(|n| n > FONTE_MAX) {
+        return Err(grande());
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(pedaco) = response.chunk().await.map_err(|_| "a conexão caiu no meio da fonte".to_string())? {
+        if (body.len() + pedaco.len()) as u64 > FONTE_MAX {
+            return Err(grande());
+        }
+        body.extend_from_slice(&pedaco);
+    }
     if (200..300).contains(&status) {
-        Ok(body.to_vec())
+        Ok(body)
     } else if is_bot_challenge(status, &body) {
         Err(CHALLENGE.into())
     } else if status == 404 || status == 410 {
@@ -1474,6 +1501,23 @@ mod tests {
         assert!(!catalogue.add_url("isto nao e um endereco").unwrap());
         assert_eq!(catalogue.urls().len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `fontes.txt` salvo em ANSI (acento num caminho) era lido como vazio, e adicionar uma
+    /// fonte gravava a lista só com ela.
+    #[test]
+    fn lista_em_ansi_nao_e_trocada_por_uma_fonte_so() {
+        let dir = std::env::temp_dir().join(format!("vitrine-teste-fontes-ansi-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("fontes"));
+        let catalogue = Catalogue { root: dir.clone() };
+        let ansi = b"# minhas fontes\nhttps://exemplo/a.json\nD:\\Jogos\\A\xe7\xe3o\\b.json\n".to_vec();
+        std::fs::write(catalogue.list_path(), &ansi).unwrap();
+        assert!(catalogue.add_url("https://exemplo/c.json").is_err());
+        assert!(catalogue.remove_url("https://exemplo/a.json").is_err());
+        assert_eq!(std::fs::read(catalogue.list_path()).unwrap(), ansi);
+        // A leitura continua: os endereços em ASCII seguem valendo.
+        assert!(catalogue.urls().contains(&"https://exemplo/a.json".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

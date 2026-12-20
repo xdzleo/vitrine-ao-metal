@@ -333,6 +333,17 @@ impl Client {
         }
         progress("Verificando arquivos e preparando a nova versão…".into());
         let slot = store::stage(&root, &file, digest, &supervisor_version()?)?;
+        /* O PACOTE JÁ VIROU A PASTA DA VERSÃO (conferida arquivo por arquivo): o zip, de
+         * centenas de MB, ficava para sempre, um a cada atualização. Os de antes também saem. */
+        if let Ok(itens) = std::fs::read_dir(&root) {
+            for item in itens.flatten() {
+                let nome = item.file_name().to_string_lossy().into_owned();
+                let do_pacote = nome.strip_prefix("asset-").and_then(|n| n.strip_suffix(".zip")).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+                if do_pacote && item.file_type().is_ok_and(|t| t.is_file()) {
+                    let _ = std::fs::remove_file(item.path());
+                }
+            }
+        }
         let m = store::manifest(&root, &slot)?;
         if release.tag_name != format!("v{}", m.version) {
             return Err("A versão do pacote difere da versão publicada".into());

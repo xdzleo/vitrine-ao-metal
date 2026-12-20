@@ -31,6 +31,8 @@ pub const ALTURA: f32 = 170.0;
 const SAIDA: f32 = 4.45;
 const FIM: f32 = 5.30;
 const QUADS: usize = 2048;
+/// Quanto a notificação espera a arte da conquista antes de aparecer com o troféu.
+const ESPERA_DA_ARTE: Duration = Duration::from_secs(5);
 
 struct Active { shown: bool, earned: Earned, started: Instant, changed: bool, icon: i32, next_icon: Instant, estilo: Estilo }
 
@@ -98,9 +100,13 @@ impl Overlay {
             }
             active.estilo = Estilo::Gota;
         }
-        // Esperando a arte da conquista, no máximo 15 s. Sem endereço de arte, o troféu basta.
-        if !active.shown && active.started.elapsed() >= Duration::from_secs(15) {
-            eprintln!("conquista sem imagem disponivel: {}",active.earned.key); self.current = None; return Ok(false);
+        /* Esperando a arte da conquista, no máximo ESPERA_DA_ARTE. Sem endereço de arte, ou sem
+         * a arte depois disso, O TROFÉU BASTA: a arte que não chegava (sem internet, endereço
+         * quebrado) fazia a notificação ser JOGADA FORA depois de 15 s, e a conquista passava
+         * sem aviso nenhum. A arte que chegar depois ainda entra no lugar do troféu. */
+        let sem_arte = !active.shown && active.icon < 0 && active.started.elapsed() >= ESPERA_DA_ARTE;
+        if sem_arte && !active.earned.icon_url.is_empty() {
+            eprintln!("conquista sem imagem disponivel, vai com o troféu: {}", active.earned.key);
         }
         let mut upload = false;
         if active.icon < 0 && !active.earned.icon_url.is_empty() && Instant::now() >= active.next_icon {
@@ -109,7 +115,7 @@ impl Overlay {
             active.next_icon = Instant::now()+Duration::from_millis(500);
             active.changed |= active.icon >= 0 || upload;
         }
-        if !active.shown && active.icon < 0 && !upload && !active.earned.icon_url.is_empty() { return Ok(false); }
+        if !active.shown && active.icon < 0 && !upload && !active.earned.icon_url.is_empty() && !sem_arte { return Ok(false); }
         // Do começo ao fim tudo se mexe (a luz por dentro também): um quadro a cada 16 ms.
         if !active.changed && self.last_frame.elapsed() < Duration::from_millis(16) { return Ok(false); }
         active.changed = false;
@@ -380,7 +386,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned, 
 fn next_frame(active: Option<&Active>, pending: bool, last_frame: Instant, now: Instant) -> Option<Instant> {
     let Some(active)=active else { return pending.then_some(now); };
     if !active.shown {
-        let expiry=active.started+Duration::from_secs(15);
+        let expiry=active.started+ESPERA_DA_ARTE;
         return Some(if active.earned.icon_url.is_empty(){now}else{active.next_icon.min(expiry)});
     }
     let end=active.started+Duration::from_secs_f32(active.estilo.duracao());
@@ -409,6 +415,9 @@ mod tests {
         assert_eq!(next_frame(Some(&a),false,now,now),Some(end));
         a.shown=false;a.icon=-1;a.next_icon=start+Duration::from_millis(500);
         assert_eq!(next_frame(Some(&a),false,start,start),Some(a.next_icon));
+        // A arte que não chega: o prazo acorda o laço, e a notificação sai com o troféu.
+        a.next_icon=start+Duration::from_secs(60);
+        assert_eq!(next_frame(Some(&a),false,start,start),Some(start+ESPERA_DA_ARTE));
         // Sem arte para esperar, aparece já com o troféu.
         a.earned.icon_url.clear();
         assert_eq!(next_frame(Some(&a),false,start,start),Some(start));

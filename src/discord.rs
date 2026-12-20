@@ -204,8 +204,9 @@ enum Ev {
     Voz(u64, crate::discord_voz::Aviso),
     /// Tira da tela a chamada encerrada, se nada mudou desde então.
     LimparChamada(u64),
-    /// As mensagens da conversa espiada: (canal, mensagens da mais nova à mais velha).
-    Espiada(String, Vec<Value>),
+    /// As mensagens da conversa espiada: (canal, mensagens da mais nova à mais velha);
+    /// `None` quando o pedido falhou (sem rede, sem permissão).
+    Espiada(String, Option<Vec<Value>>),
     /// Da conexão da transmissão da tela (pela geração dela).
     Transmissao(u64, crate::discord_voz::Aviso),
 }
@@ -562,12 +563,12 @@ impl Mundo {
             if vez.load(std::sync::atomic::Ordering::Relaxed) != minha {
                 return;
             }
-            if let Ok(r) = pedido.send().await {
-                if r.status().is_success() {
-                    let v: Value = r.json().await.unwrap_or(Value::Null);
-                    let _ = ev.send(Ev::Espiada(cid, v.as_array().cloned().unwrap_or_default()));
-                }
-            }
+            // A falha também avisa: antes, a prévia sem guardado ficava em "carregando" para sempre.
+            let lista = match pedido.send().await {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| v.as_array().cloned()),
+                _ => None,
+            };
+            let _ = ev.send(Ev::Espiada(cid, lista));
         });
     }
 
@@ -671,6 +672,7 @@ impl Mundo {
             minha: s(&m["author"]["id"]) == self.eu_id,
             hora: crate::xbox_social::hora_local(&s(&m["timestamp"])),
             autor: nome_de(&m["author"]),
+            id: s(&m["id"]),
             ..Default::default()
         }
     }
@@ -703,12 +705,17 @@ impl Mundo {
                 let guardada = self.guardado.conversas.contains_key(&cid);
                 if cid == self.conversa || guardada {
                     let m = self.mensagem(d);
+                    // A que chegou enquanto a conversa carregava já pode estar na lista
+                    // baixada (o evento é tratado depois): não entra duas vezes.
+                    let ja_tem = |l: &[Mensagem]| !m.id.is_empty() && l.iter().any(|x| x.id == m.id);
                     if guardada {
                         let mut lista = self.guardado.conversas.get(&cid).map(|x| x.1.clone()).unwrap_or_default();
-                        lista.push(m.clone());
-                        self.guardar_conversa(&cid, &lista);
+                        if !ja_tem(&lista) {
+                            lista.push(m.clone());
+                            self.guardar_conversa(&cid, &lista);
+                        }
                     }
-                    if cid == self.conversa {
+                    if cid == self.conversa && !ja_tem(&self.r.mensagens) {
                         self.r.mensagens.push(m);
                         // Só a aberta com A conta como lida; a espiada, não.
                         if self.lendo {
@@ -1701,10 +1708,14 @@ async fn laco(mut entrada: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Mutex
                 let Some(ev) = ev else { continue };
                 match ev {
                     Ev::Espiada(cid, lista) => {
-                        let mensagens: Vec<Mensagem> = lista.iter().rev().map(|x| m.mensagem(x)).collect();
-                        m.guardar_conversa(&cid, &mensagens);
+                        let mensagens: Option<Vec<Mensagem>> = lista.map(|l| l.iter().rev().map(|x| m.mensagem(x)).collect());
+                        if let Some(mensagens) = &mensagens {
+                            m.guardar_conversa(&cid, mensagens);
+                        }
                         if m.conversa == cid && !m.lendo {
-                            m.r.mensagens = mensagens;
+                            if let Some(mensagens) = mensagens {
+                                m.r.mensagens = mensagens;
+                            }
                             m.r.conversa_carregando = false;
                             m.publicar();
                         }
@@ -2024,6 +2035,10 @@ mod tests {
         assert_eq!(m.r.mensagens.len(), 2);
         assert!(!m.lidas.contains_key("20"), "a espiada não conta como lida");
         assert_eq!(m.guardado.conversas["20"].1.len(), 2, "a nova entra no guardado");
+        // O mesmo evento de novo (a mensagem já veio na lista baixada): não duplica.
+        m.despacho("MESSAGE_CREATE", &json!({"channel_id": "20", "id": "100", "author": {"id": "2", "username": "ana"}, "content": "nova"}));
+        assert_eq!(m.r.mensagens.len(), 2, "a mesma mensagem não aparece duas vezes");
+        assert_eq!(m.guardado.conversas["20"].1.len(), 2);
         let json = serde_json::to_vec(&m.guardado).unwrap();
         let volta: Guardado = serde_json::from_slice(&json).unwrap();
         assert_eq!(volta.conversas["20"].1[1].texto, "nova");

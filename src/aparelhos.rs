@@ -112,8 +112,10 @@ pub fn id_do_caminho(caminho: &str) -> Option<String> {
 /// "VID_046D&PID_C52B" do caminho, para nomear quando o aparelho não diz o nome.
 fn vid_pid(caminho: &str) -> Option<String> {
     let c = caminho.to_ascii_uppercase();
-    let v = c.find("VID_").map(|i| &c[i + 4..(i + 8).min(c.len())])?;
-    let p = c.find("PID_").map(|i| &c[i + 4..(i + 8).min(c.len())]).unwrap_or("????");
+    // `get`: um caractere fora do ASCII logo depois do "VID_" não pode virar corte no meio dele.
+    let quatro = |i: usize| c.get(i + 4..(i + 8).min(c.len()));
+    let v = c.find("VID_").and_then(quatro)?;
+    let p = c.find("PID_").and_then(quatro).unwrap_or("????");
     Some(format!("{v}:{p}"))
 }
 

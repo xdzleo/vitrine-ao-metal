@@ -138,6 +138,28 @@ impl XboxClient {
         self.request_json(Method::GET, &url, headers, None).await
     }
 
+    /// The Xbox 360 achievements the user earned in a title, with the real unlock
+    /// time. Same 360 schema; contract 1 is what makes `achievements` answer for a
+    /// 360 title (the newer contracts return the Xbox One shape, empty there).
+    pub async fn get_unlocked_achievements_for_360_title(
+        &self,
+        xuid: &str,
+        title_id: &str,
+    ) -> Result<Xbox360AchievementResponse> {
+        require_non_empty(xuid, "xuid")?;
+        require_non_empty(title_id, "title_id")?;
+        let headers = self.headers_with(&[
+            (
+                c::header_names::CONTRACT_VERSION,
+                c::header_values::CONTRACT_VERSION_1,
+            ),
+            (c::header_names::HOST, c::hosts::ACHIEVEMENTS),
+            (c::header_names::CONNECTION, c::header_values::KEEP_ALIVE),
+        ])?;
+        let url = c::query_unlocked_achievements_360_url(xuid, title_id);
+        self.request_json(Method::GET, &url, headers, None).await
+    }
+
     /// Unlock a single title-based achievement. Equivalent to
     /// `UnlockTitleBasedAchievementAsync` in the original C# code.
     pub async fn unlock_title_based_achievement(

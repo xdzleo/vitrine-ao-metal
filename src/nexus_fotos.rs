@@ -383,6 +383,14 @@ pub fn run_entrar() -> ! {
     std::process::exit(codigo)
 }
 
+/// Uma página do Nexus sem a marca de logado ("outra"): ir para a de conferir, MAS SÓ UMA
+/// VEZ SEGUIDA. Se a própria página de conferir vier sem a marca (o site mudou o desenho
+/// dela), mandar de novo para ela seria um laço sem fim de recargas na tela da pessoa,
+/// por dez minutos. Qualquer outra resposta (`conferindo = false`) libera de novo.
+fn ir_conferir(conferindo: &mut bool) -> bool {
+    !std::mem::replace(conferindo, true)
+}
+
 /// A janela do login, À VISTA e na tela da pessoa (ao contrário da leitura das fotos).
 async fn entrar(exe: &std::path::Path) -> Result<i32, String> {
     use futures_util::{SinkExt, StreamExt};
@@ -445,6 +453,7 @@ async fn entrar(exe: &std::path::Path) -> Result<i32, String> {
     }
     let pedido_alvos = enviar!("Target.getTargets", json!({}));
     let (mut pedido_anexo, mut checagens, mut pedido_cookies) = (0u64, Vec::new(), 0u64);
+    let mut conferindo = false;
     while let Some(msg) = stream.next().await {
         let Ok(Message::Text(texto)) = msg else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&texto) else { continue };
@@ -461,11 +470,15 @@ async fn entrar(exe: &std::path::Path) -> Result<i32, String> {
                 enviar!("Page.enable", json!({}));
                 enviar!("Page.navigate", json!({ "url": ENTRAR }));
             } else if checagens.contains(&id) && v["result"]["result"]["value"] == "outra" {
-                enviar!("Page.navigate", json!({ "url": CONFERIR }));
+                if ir_conferir(&mut conferindo) {
+                    enviar!("Page.navigate", json!({ "url": CONFERIR }));
+                }
             } else if checagens.contains(&id) && v["result"]["result"]["value"] == "sim" && pedido_cookies == 0 {
                 let pagina = sessao.take();
                 pedido_cookies = enviar!("Storage.getCookies", json!({}));
                 sessao = pagina;
+            } else if checagens.contains(&id) {
+                conferindo = false;
             } else if pedido_cookies != 0 && id == pedido_cookies {
                 guardar_sessao(&v["result"]["cookies"]);
                 sessao = None;
@@ -487,6 +500,16 @@ async fn entrar(exe: &std::path::Path) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pagina_de_conferir_sem_marca_nao_recarrega_sem_fim() {
+        let mut conferindo = false;
+        assert!(super::ir_conferir(&mut conferindo), "a primeira \"outra\" vai para a de conferir");
+        assert!(!super::ir_conferir(&mut conferindo), "a de conferir sem a marca não recarrega de novo");
+        assert!(!super::ir_conferir(&mut conferindo));
+        conferindo = false; // outra resposta (a página de entrar, a verificação do site)
+        assert!(super::ir_conferir(&mut conferindo));
+    }
+
     #[test]
     fn sessao_guarda_so_o_nexus_e_os_de_sessao_ganham_validade() {
         let cookies = serde_json::json!([

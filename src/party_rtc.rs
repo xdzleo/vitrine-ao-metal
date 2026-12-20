@@ -71,6 +71,13 @@ impl Ponte {
     fn avisar(&self, v: Value) {
         let _ = self.tx.send(Pedido::Pagina(v));
     }
+    /// "sair" SEM ESPERAR A RESPOSTA. A resposta de um pedido volta como `Ordem::Resposta`
+    /// pelo mesmo canal que `rodar` lê: esperar por ela dentro de `rodar` (a ordem `Sair`, ou
+    /// `falhou` na montagem) era esperar por si mesmo, e o áudio da party parava de vez (a
+    /// party seguinte ficava em "conectando" para sempre). Ninguém usa a resposta do "sair".
+    fn sair(&self) {
+        self.avisar(json!({"t": "sair"}));
+    }
     async fn pedir(&self, t: &str, mut dados: Value) -> Result<Value, String> {
         let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let (otx, orx) = oneshot::channel();
@@ -172,7 +179,7 @@ pub async fn rodar(mut ordens: mpsc::UnboundedReceiver<Ordem>, tx: mpsc::Unbound
                 }
                 geracao += 1;
                 atualizar(&ponte, &estado, |e| *e = EstadoVoz { muted: true, ..Default::default() });
-                let _ = ponte.pedir("sair", json!({})).await;
+                ponte.sair();
             }
             Ordem::Fechar => {
                 if let Some(c) = atual.take() {
@@ -233,7 +240,7 @@ async fn falhou(ponte: &Ponte, estado: &Arc<Mutex<EstadoVoz>>, c: Option<&Arc<Co
         fechar(c).await;
     }
     atualizar(ponte, estado, |e| *e = EstadoVoz { muted: true, error: Some(erro.to_owned()), ..Default::default() });
-    let _ = ponte.pedir("sair", json!({})).await;
+    ponte.sair();
 }
 
 async fn fechar(c: &Arc<Conexao>) {
@@ -474,7 +481,10 @@ async fn conectar_dentro(
             None => match tokio::time::timeout(Duration::from_secs(60), eventos.recv()).await {
                 Ok(Some(e)) => e,
                 Ok(None) => return Ok(()),
-                Err(_) if estado.lock().unwrap_or_else(|e| e.into_inner()).connected || !c.vivo.load(Ordering::Relaxed) => continue,
+                // Fechada por outro caminho: esta tarefa acaba (antes ficava acordando a cada
+                // minuto para sempre, segurando a conexão velha).
+                Err(_) if !c.vivo.load(Ordering::Relaxed) => return Ok(()),
+                Err(_) if estado.lock().unwrap_or_else(|e| e.into_inner()).connected => continue,
                 Err(_) => return Err("A conexão de áudio da party demorou demais.".into()),
             },
         };
@@ -693,4 +703,37 @@ fn rand_u32() -> u32 {
 fn base64_sem_pad(b: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD_NO_PAD.encode(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A próxima mensagem "da página", com prazo (sem prazo, um travamento vira teste parado).
+    async fn proxima(rx: &mut mpsc::UnboundedReceiver<Pedido>) -> Option<Value> {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(Pedido::Pagina(v))) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn sair_nao_trava_o_audio_da_party() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (otx, orx) = mpsc::unbounded_channel();
+            let (ptx, mut prx) = mpsc::unbounded_channel();
+            let tarefa = tokio::spawn(rodar(orx, ptx));
+            assert_eq!(proxima(&mut prx).await.unwrap()["t"], "pronta");
+            otx.send(Ordem::Sair).unwrap();
+            assert_eq!(proxima(&mut prx).await.unwrap()["t"], "estado");
+            assert_eq!(proxima(&mut prx).await.unwrap()["t"], "sair");
+            // Sem responder ao "sair": o áudio tem que seguir atendendo as ordens.
+            otx.send(Ordem::Fechar).unwrap();
+            let depois = proxima(&mut prx).await.expect("depois de sair, as ordens seguintes têm que ser atendidas");
+            assert_eq!(depois["t"], "estado");
+            drop(otx);
+            tokio::time::timeout(Duration::from_secs(5), tarefa).await.expect("o áudio acaba quando o trabalhador fecha").unwrap();
+        });
+    }
 }

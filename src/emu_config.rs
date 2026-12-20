@@ -39,7 +39,9 @@ impl Maquina {
     pub fn desta() -> Self {
         static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CYSCREEN};
-        let altura = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480) as u32;
+        // A altura da tela do console, onde o jogo abre; a principal do Windows pode ser outro
+        // monitor (uma TV 4K com um monitor 1080p principal configurava tudo para 1080p).
+        let altura = crate::display_mode::current().map_or_else(|_| unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(0) as u32, |m| m.height).max(480);
         let portugues = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff == 0x16;
         Self { altura, vram_mb: *M.get_or_init(vram), portugues, pads: std::array::from_fn(|n| PadX::ligado(n as u32)) }
     }
@@ -999,15 +1001,28 @@ pub fn repassar_conta(config: &crate::emulators::Config) {
 }
 
 /// O log de onde saem os avisos de conquista deste emulador.
+///
+/// A PASTA DE DADOS É A QUE O EMULADOR ESCOLHE (`Core::SetCriticalFolders` do DuckStation):
+/// - portátil com `portable.txt` OU com o `settings.ini` ao lado do executável;
+/// - senão `Documentos\DuckStation`, quando existe (as instalações antigas), e só então
+///   `%LOCALAPPDATA%\DuckStation`. Antes o `settings.ini` e o Documentos ficavam de fora, e o
+///   DuckStation instalado pela pessoa escrevia o log onde ninguém lia.
+/// Documentos é a pasta que o Windows diz (o OneDrive pode tê-la levado), como no PCSX2.
 pub fn log_de_conquistas(system: System, exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
+    log_de_conquistas_em(system, dir, crate::conquistas_emu::documentos(), std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+}
+
+fn log_de_conquistas_em(system: System, dir: &Path, documentos: Option<PathBuf>, local: Option<PathBuf>) -> Option<PathBuf> {
     let portatil = |nomes: &[&str]| nomes.iter().any(|n| dir.join(n).is_file());
-    let documentos = || std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Documents"));
     Some(match system {
-        System::Ps1 if portatil(&["portable.txt"]) => dir.join("duckstation.log"),
-        System::Ps1 => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DuckStation/duckstation.log"),
+        System::Ps1 if portatil(&["portable.txt", "settings.ini"]) => dir.join("duckstation.log"),
+        System::Ps1 => match documentos.map(|d| d.join("DuckStation")).filter(|d| d.is_dir()) {
+            Some(antiga) => antiga.join("duckstation.log"),
+            None => local?.join("DuckStation/duckstation.log"),
+        },
         System::Ps2 if portatil(&["portable.ini", "portable.txt"]) => dir.join("logs/emulog.txt"),
-        System::Ps2 => documentos()?.join("PCSX2/logs/emulog.txt"),
+        System::Ps2 => documentos?.join("PCSX2/logs/emulog.txt"),
         s if s.is_retro() => dir.join("logs/retroarch.log"),
         _ => return None,
     })
@@ -1016,6 +1031,26 @@ pub fn log_de_conquistas(system: System, exe: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O log do DuckStation e do PCSX2 onde cada um de fato escreve.
+    #[test]
+    fn o_log_de_conquistas_fica_onde_o_emulador_escreve() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-logconq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let (exe, docs, local) = (raiz.join("emu"), raiz.join("Docs"), raiz.join("Local"));
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        let log = |s| log_de_conquistas_em(s, &exe, Some(docs.clone()), Some(local.clone()));
+        assert_eq!(log(System::Ps1), Some(local.join("DuckStation/duckstation.log")));
+        std::fs::create_dir_all(docs.join("DuckStation")).unwrap();
+        assert_eq!(log(System::Ps1), Some(docs.join("DuckStation/duckstation.log")), "a instalação antiga, em Documentos");
+        std::fs::write(exe.join("settings.ini"), b"").unwrap();
+        assert_eq!(log(System::Ps1), Some(exe.join("duckstation.log")), "settings.ini ao lado também é portátil");
+        assert_eq!(log(System::Ps2), Some(docs.join("PCSX2/logs/emulog.txt")));
+        std::fs::write(exe.join("portable.ini"), b"").unwrap();
+        assert_eq!(log(System::Ps2), Some(exe.join("logs/emulog.txt")));
+        std::fs::remove_dir_all(&raiz).unwrap();
+    }
 
     const M: Maquina = Maquina { altura: 1080, vram_mb: 8192, portugues: true, pads: [None; 4] };
     const PAD: PadX = PadX { vid: 0x3537, pid: 0x1015, versao: 0x0114, subtipo: 1 };

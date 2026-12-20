@@ -69,24 +69,31 @@ fn narrow(buffer: &[u16]) -> String {
 fn display_config_names() -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     unsafe {
-        let (mut paths, mut modes) = (0u32, 0u32);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != ERROR_SUCCESS {
-            return out;
+        /* A TELA QUE LIGA ENTRE AS DUAS CHAMADAS (o tamanho e a leitura) dá
+         * `ERROR_INSUFFICIENT_BUFFER`, e é exatamente quando esta lista é lida: sem
+         * repetir, as telas voltavam com o nome GDI no lugar do caminho e a tela
+         * escolhida "sumia" por uma leitura. */
+        let mut lido = None;
+        for _ in 0..4 {
+            let (mut paths, mut modes) = (0u32, 0u32);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != ERROR_SUCCESS {
+                return out;
+            }
+            let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+            let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+            let result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, path_info.as_mut_ptr(), &mut modes, mode_info.as_mut_ptr(), None);
+            if result == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if result != ERROR_SUCCESS {
+                return out;
+            }
+            path_info.truncate(paths as usize);
+            lido = Some(path_info);
+            break;
         }
-        let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
-        let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut paths,
-            path_info.as_mut_ptr(),
-            &mut modes,
-            mode_info.as_mut_ptr(),
-            None,
-        ) != ERROR_SUCCESS
-        {
-            return out;
-        }
-        for path in path_info.iter().take(paths as usize) {
+        let Some(path_info) = lido else { return out };
+        for path in &path_info {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
             source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
             source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;

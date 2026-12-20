@@ -504,10 +504,14 @@ async fn rodada(cliente: Option<&reqwest::Client>, jogos: &[Jogo], em_jogo: bool
     for j in jogos.iter().filter(|j| !feitas.contains(&chave("area", j))) {
         if atalho_na_area(j).is_ok() { na_area += 1; novas.push(chave("area", j)); }
     }
-    let faltam: Vec<&Jogo> = jogos.iter().filter(|j| !feitas.contains(&chave("steam", j))).collect();
+    /* COM UM JOGO ABERTO E A STEAM ABERTA, nada da Steam: ela não pode ser fechada, e baixar as
+     * artes só para descobrir isso no fim repetia o download inteiro a cada minuto, durante o
+     * jogo. Espera o jogo fechar. */
+    let steam_presa = em_jogo && crate::steam_overlay::steam_aberta();
+    let faltam: Vec<&Jogo> = if steam_presa { Vec::new() } else { jogos.iter().filter(|j| !feitas.contains(&chave("steam", j))).collect() };
     /* AS ARTES DE NOVO para os que já estão na Steam de uma versão anterior (que só tinha a
      * loja pelo número): agora também a loja pelo nome, o LaunchBox e a arte montada. */
-    let reparar: Vec<&Jogo> = jogos.iter().filter(|j| feitas.contains(&chave("steam", j)) && !feitas.contains(&chave("arte2", j))).collect();
+    let reparar: Vec<&Jogo> = if steam_presa { Vec::new() } else { jogos.iter().filter(|j| feitas.contains(&chave("steam", j)) && !feitas.contains(&chave("arte2", j))).collect() };
     if let Some(cliente) = cliente {
         let raiz = launchbox_raiz();
         if (!faltam.is_empty() || !reparar.is_empty()) && crate::launchbox::stale(&raiz) {

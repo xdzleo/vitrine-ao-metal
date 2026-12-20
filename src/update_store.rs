@@ -462,7 +462,31 @@ pub fn activate(root: &Path, slot: &str) -> Result<()> {
     s.pending = true;
     s.attempted = false;
     s.note = "Nova versão preparada para a próxima abertura".into();
-    store.save(&s)
+    store.save(&s)?;
+    podar(root, &s);
+    Ok(())
+}
+/* SÓ A ATIVA E A ANTERIOR FICAM: cada atualização pelo menu deixava a pasta de uma versão
+ * inteira (até 1 GB) para trás, para sempre. As outras saem, e as preparações largadas no
+ * meio também. Só nomes do nosso formato e nunca um redirecionamento: o apagar não sai de
+ * `versions`. Chamada com a trava (`Store`) na mão, depois do estado gravado. */
+fn podar(root: &Path, s: &State) {
+    let versions = root.join("versions");
+    if no_reparse(&versions).is_err() {
+        return;
+    }
+    let Ok(itens) = std::fs::read_dir(&versions) else { return };
+    for item in itens.flatten() {
+        let nome = item.file_name().to_string_lossy().into_owned();
+        let manter = s.active.as_deref() == Some(nome.as_str()) || s.previous.as_deref() == Some(nome.as_str());
+        if manter || !(slot_name(&nome) || nome.starts_with(".staging-")) {
+            continue;
+        }
+        let pasta = item.path();
+        if std::fs::symlink_metadata(&pasta).is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0) {
+            let _ = std::fs::remove_dir_all(&pasta);
+        }
+    }
 }
 fn revert(s: &mut State, reason: &str) {
     s.active = s.previous.take();
@@ -531,7 +555,8 @@ pub fn begin(root: &Path, base: &Path) -> Result<Launch> {
                 no_reparse(&exe)?;
                 if m.files
                     .get("vitrine.exe")
-                    .is_some_and(|f| sha256(&exe).is_ok_and(|h| h == f.sha256))
+                    // Sem caixa, como `stage` e `verify_slot`: o manifesto pode vir em maiúsculas.
+                    .is_some_and(|f| sha256(&exe).is_ok_and(|h| h.eq_ignore_ascii_case(&f.sha256)))
                 {
                     chosen = Some((slot, exe));
                 }
@@ -700,6 +725,55 @@ mod tests {
         begin(&root, &base).unwrap();
         assert!(failed(&root).unwrap());
         assert!(!failed(&root).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// O manifesto com o hash em maiúsculas passa no `stage` e no `verify_slot`; a abertura
+    /// também tem de aceitar, senão a versão era descartada e o estado zerado.
+    #[test]
+    fn hash_em_maiusculas_no_manifesto_abre_a_versao() {
+        let dir = sandbox();
+        let root = dir.join("updates");
+        let base = dir.join("base");
+        let zip = package(&dir, false);
+        let slot = stage(&root, &zip, &sha256(&zip).unwrap(), "1.7.0").unwrap();
+        let caminho = root.join("versions").join(&slot).join("UPDATE.json");
+        let mut m: Manifest = serde_json::from_slice(&std::fs::read(&caminho).unwrap()).unwrap();
+        for f in m.files.values_mut() {
+            f.sha256 = f.sha256.to_ascii_uppercase();
+        }
+        std::fs::write(&caminho, serde_json::to_vec(&m).unwrap()).unwrap();
+        verify_slot(&root, &slot).unwrap();
+        activate(&root, &slot).unwrap();
+        let launch = begin(&root, &base).unwrap();
+        assert_eq!(launch.slot.as_deref(), Some(slot.as_str()));
+        assert!(launch.trial && launch.exe.starts_with(root.join("versions")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Ativar deixa só a nova e a anterior; o resto do `versions` que é nosso sai, o que
+    /// não é nosso fica.
+    #[test]
+    fn ativar_tira_as_versoes_velhas_e_fica_com_a_anterior() {
+        let dir = sandbox();
+        let root = dir.join("updates");
+        let zip = package(&dir, false);
+        let slot = stage(&root, &zip, &sha256(&zip).unwrap(), "1.7.0").unwrap();
+        let versions = root.join("versions");
+        let (anterior, velha, largada, alheia) = ("1.0.0-0123456789abcdef", "0.9.0-fedcba9876543210", ".staging-1-2", "outra coisa");
+        for p in [anterior, velha, largada, alheia] {
+            std::fs::create_dir_all(versions.join(p).join("media")).unwrap();
+            std::fs::write(versions.join(p).join("media").join("x.bin"), b"x").unwrap();
+        }
+        let estado = State { active: Some(anterior.into()), ..Default::default() };
+        std::fs::write(root.join("state.json"), serde_json::to_vec(&estado).unwrap()).unwrap();
+        activate(&root, &slot).unwrap();
+        let s = load(&root).unwrap();
+        assert_eq!((s.active.as_deref(), s.previous.as_deref()), (Some(slot.as_str()), Some(anterior)));
+        let mut sobrou: Vec<String> = std::fs::read_dir(&versions).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        sobrou.sort();
+        let mut esperado = vec![anterior.to_string(), alheia.to_string(), slot.clone()];
+        esperado.sort();
+        assert_eq!(sobrou, esperado);
+        verify_slot(&root, &slot).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

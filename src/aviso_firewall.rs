@@ -421,7 +421,9 @@ fn expandir(caminho: &str) -> String {
 /// perguntaria por eles, e o Tungsten também não.
 fn programas_com_regra() -> Option<std::collections::HashSet<String>> {
     let saida = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetFirewallApplicationFilter | ForEach-Object { $_.Program }"])
+        // Em UTF-8: na página do console (850 em português) o caminho com acento
+        // (`C:\Users\João\...`) chegava estragado, e o programa com regra parecia sem regra.
+        .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; Get-NetFirewallApplicationFilter | ForEach-Object { $_.Program }"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
@@ -539,7 +541,13 @@ impl Servico {
                     for n in &novos {
                         sem_regra_desde.entry(n.1.clone()).or_insert_with(Instant::now);
                     }
-                    if !novos.is_empty() && lidas.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                    /* Reler as regras abre um PowerShell (meio segundo de processador). Com todos
+                     * os programas já no cartão, esperando a pessoa (às vezes no meio do jogo),
+                     * a releitura só serve para notar regra feita por fora: a cada 30 s basta.
+                     * Antes ela ia a cada 2 s enquanto o cartão estivesse na tela. */
+                    let ja_perguntados = novos.iter().all(|n| lista.iter().any(|p| p.caminho.to_lowercase() == n.1));
+                    let intervalo = Duration::from_secs(if ja_perguntados { 30 } else { 2 });
+                    if !novos.is_empty() && lidas.is_none_or(|t| t.elapsed() > intervalo) {
                         if let Some(regras) = programas_com_regra() {
                             com_regra = regras;
                             lidas = Some(Instant::now());

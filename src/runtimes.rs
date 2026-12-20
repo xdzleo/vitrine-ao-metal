@@ -650,7 +650,31 @@ fn bits_do_nome(nome: &str) -> Option<Bits> {
 /// O instalador do runtime que veio com o jogo ou com o repack (`_CommonRedist`, `Redist`...),
 /// pelo nome e pela versão. A assinatura é conferida depois.
 fn do_jogo(f: Falta, onde: &[PathBuf]) -> Option<PathBuf> {
-    let mut achados = Vec::new();
+    // O nome primeiro, e a versão só de quem passou por ele. Antes a versão era lida de
+    // TODO arquivo (e a lista inteira guardada): a pasta do instalador pode ser a
+    // Downloads, e com dezenas de milhares de arquivos (o antivírus abrindo cada .exe)
+    // a procura levava minutos por runtime, com a barra parada.
+    let serve = |p: &Path| -> bool {
+        let nome = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        match f.runtime {
+            r if r.por_arquitetura() => {
+                (nome.starts_with("vcredist") || nome.starts_with("vc_redist"))
+                    && nome.ends_with(".exe")
+                    && bits_do_nome(&nome) == Some(f.bits)
+                    && {
+                        // O do 2005 é um IExpress: a versão no arquivo é a do embrulho
+                        // (6.00.2900), e só ele, entre os Visual C++, vem assim.
+                        let versao = versao_principal(p);
+                        versao == r.versao_do_vc() || (r == Runtime::Vc2005 && versao == Some(6))
+                    }
+            }
+            Runtime::DirectX => nome == "dxsetup.exe" && p.with_file_name("dsetup.dll").is_file(),
+            Runtime::Xna40 => nome == "xnafx40_redist.msi",
+            Runtime::Xna31 => nome == "xnafx31_redist.msi",
+            Runtime::OpenAl => nome == "oalinst.exe",
+            _ => false,
+        }
+    };
     for raiz in onde {
         let mut pilha = vec![(raiz.clone(), 0u32)];
         while let Some((dir, nivel)) = pilha.pop() {
@@ -661,31 +685,13 @@ fn do_jogo(f: Falta, onde: &[PathBuf]) -> Option<PathBuf> {
                     if nivel < 4 {
                         pilha.push((p, nivel + 1));
                     }
-                } else {
-                    achados.push(p);
+                } else if serve(&p) {
+                    return Some(p);
                 }
             }
         }
     }
-    achados.into_iter().find(|p| {
-        let nome = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-        match f.runtime {
-            r if r.por_arquitetura() => {
-                // O do 2005 é um IExpress: a versão no arquivo é a do embrulho (6.00.2900), e
-                // só ele, entre os Visual C++, vem assim.
-                let versao = versao_principal(p);
-                (nome.starts_with("vcredist") || nome.starts_with("vc_redist"))
-                    && nome.ends_with(".exe")
-                    && bits_do_nome(&nome) == Some(f.bits)
-                    && (versao == r.versao_do_vc() || (r == Runtime::Vc2005 && versao == Some(6)))
-            }
-            Runtime::DirectX => nome == "dxsetup.exe" && p.with_file_name("dsetup.dll").is_file(),
-            Runtime::Xna40 => nome == "xnafx40_redist.msi",
-            Runtime::Xna31 => nome == "xnafx31_redist.msi",
-            Runtime::OpenAl => nome == "oalinst.exe",
-            _ => false,
-        }
-    })
+    None
 }
 
 /* ------------------------------------------------------------------ */
@@ -862,7 +868,12 @@ fn ultima_porcentagem(texto: &str) -> Option<f32> {
     let mut achada = None;
     for (i, _) in texto.match_indices('%') {
         let antes = &texto[..i];
-        let comeco = antes.rfind(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).map_or(0, |k| k + 1);
+        // O fim da letra que não é número (`k + 1` cortaria uma letra de 2 bytes ao meio).
+        let comeco = antes
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_digit() || c == '.' || c == ','))
+            .map_or(0, |(k, c)| k + c.len_utf8());
         if let Ok(n) = antes[comeco..].replace(',', ".").parse::<f32>() {
             if (0.0..=100.0).contains(&n) {
                 achada = Some(n / 100.0);
@@ -870,6 +881,19 @@ fn ultima_porcentagem(texto: &str) -> Option<f32> {
         }
     }
     achada
+}
+
+/// Acrescenta um pedaço da saída do DISM ao fim guardado, que fica com os últimos 256 caracteres.
+///
+/// SÓ ASCII: o DISM em português escreve "Manutenção" e "Versão" na página de código do
+/// console, e cada byte acima de 127 virava uma letra de 2 bytes; o corte por posição podia
+/// cair no meio dela, e o pânico fechava o Tungsten. Da saída só interessa a porcentagem.
+fn guardar_fim(fim: &mut String, pedaco: &[u8]) {
+    fim.extend(pedaco.iter().filter(|&&b| b != 0).map(|&b| if b.is_ascii() { b as char } else { '?' }));
+    if fim.len() > 512 {
+        let corte = fim.len() - 256;
+        *fim = fim[corte..].to_string();
+    }
 }
 
 /// Liga o .NET 3.5, que é um recurso do Windows (vem do Windows Update). A porcentagem é a
@@ -895,13 +919,8 @@ fn ligar_netfx35(parar: &AtomicBool, fracao: &dyn Fn(f32)) -> Result<u32, String
                 if n == 0 {
                     break;
                 }
-                let pedaco: String = buf[..n].iter().filter(|&&b| b != 0).map(|&b| b as char).collect();
                 if let Ok(mut f) = fim.lock() {
-                    f.push_str(&pedaco);
-                    if f.len() > 512 {
-                        let corte = f.len() - 256;
-                        *f = f[corte..].to_string();
-                    }
+                    guardar_fim(&mut f, &buf[..n]);
                 }
             }
         });
@@ -1139,6 +1158,51 @@ mod tests {
         assert_eq!(ultima_porcentagem("Version: 10.0.26100.9549\r\n%TEMP%\r\n"), None);
         assert_eq!(ultima_porcentagem("150%"), None);
         assert_eq!(ultima_porcentagem(""), None);
+        // Letra de 2 bytes colada no número: o corte cai depois dela, não no meio.
+        assert_eq!(ultima_porcentagem("Opera\u{e7}\u{e3}o45%"), Some(0.45));
+        assert_eq!(ultima_porcentagem("\u{e3}%"), None);
+    }
+
+    #[test]
+    fn o_instalador_do_jogo_e_achado_pelo_nome() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-rt-do-jogo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let redist = raiz.join("_CommonRedist").join("OpenAL");
+        std::fs::create_dir_all(&redist).unwrap();
+        for i in 0..50 {
+            std::fs::write(raiz.join(format!("dado{i}.pak")), b"x").unwrap();
+        }
+        std::fs::write(redist.join("oalinst.exe"), b"MZ").unwrap();
+        // Um vcredist sem recurso de versão não passa pela versão.
+        std::fs::write(redist.join("vcredist_x64.exe"), b"MZ").unwrap();
+        let onde = [raiz.clone()];
+        assert_eq!(do_jogo(Falta::new(Runtime::OpenAl, Bits::X86), &onde), Some(redist.join("oalinst.exe")));
+        assert_eq!(do_jogo(Falta::new(Runtime::Vc2010, Bits::X64), &onde), None);
+        assert_eq!(do_jogo(Falta::new(Runtime::DirectX, Bits::X86), &onde), None);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O DISM em português escreve acentos na página de código do console (850): o fim
+    /// guardado não pode quebrar em nenhum tamanho de leitura, e a porcentagem continua lá.
+    #[test]
+    fn a_saida_do_dism_em_portugues_nao_quebra_o_corte() {
+        let mut saida = b"\r\nFerramenta de Gerenciamento e Manuten\x87\xc6o de Imagens de Implanta\x87\xc6o\r\nVers\xc6o: 10.0.26100.1\r\n\r\n".to_vec();
+        // Linhas de tamanhos diferentes: com todas do mesmo tamanho, o corte antigo caía sempre
+        // no começo de uma letra e o teste passava no código quebrado.
+        for i in 0..12 {
+            saida.extend_from_slice(format!("Habilitando o(s) recurso(s) {i}\r\n").as_bytes());
+            saida.extend_from_slice(b"Opera\x87\xc6o conclu\xa1da com \x88xito.\r\n");
+        }
+        saida.extend_from_slice(b"\r[===========================56,1%                          ] \r\n");
+        for passo in 1..=64 {
+            let mut fim = String::new();
+            for pedaco in saida.chunks(passo) {
+                guardar_fim(&mut fim, pedaco);
+                assert!(fim.len() <= 512 + passo);
+            }
+            assert!(fim.is_ascii());
+            assert!((ultima_porcentagem(&fim).unwrap() - 0.561).abs() < 1e-4, "passo {passo}");
+        }
     }
 
     #[test]

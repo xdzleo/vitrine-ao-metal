@@ -148,29 +148,64 @@ async fn libretro_index(client: &reqwest::Client, root: &Path, repo: &str) -> Op
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .is_some_and(|age| age < Duration::from_secs(7 * 24 * 3600));
+    let guardada = || -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(&file).ok()?;
+        let names: Vec<String> = text.lines().map(str::to_string).collect();
+        (!names.is_empty()).then_some(names)
+    };
     if fresh {
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            return Some(text.lines().map(str::to_string).collect());
+        if let Some(names) = guardada() {
+            return Some(names);
         }
     }
     let folder = repo.replace("_-_", " - ").replace('_', " ");
     let url = format!("{LIBRETRO_INDEX}/{}/Named_Boxarts/", percent(&folder));
-    let html = bounded_get(client, url, 32 * 1024 * 1024).await?;
-    let html = String::from_utf8_lossy(&html);
-    let names: Vec<String> = html
-        .split("href=\"")
-        .skip(1)
-        .filter_map(|part| part.split('"').next())
-        .filter(|href| href.ends_with(".png") && !href.contains('/'))
-        .map(|href| unpercent(href.trim_end_matches(".png")))
-        .collect();
+    let mut names = match bounded_get(client, url, 32 * 1024 * 1024).await {
+        Some(html) => index_html(&String::from_utf8_lossy(&html)),
+        None => Vec::new(),
+    };
+    /* O SERVIDOR DO LIBRETRO às vezes fica fora ou vazio (dez/2026: a raiz sem
+     * nenhuma pasta), e sem a lista nenhum jogo clássico acha capa. A mesma lista
+     * sai do próprio repositório, pela API do GitHub. */
     if names.is_empty() {
-        return None;
+        let url = format!("{GITHUB_TREES}/{repo}/git/trees/master:Named_Boxarts");
+        if let Some(json) = bounded_get(client, url, 32 * 1024 * 1024).await {
+            names = index_github(&json);
+        }
+    }
+    if names.is_empty() {
+        // Os dois fora: a lista velha ainda acerta quase tudo.
+        return guardada();
     }
     let _ = std::fs::create_dir_all(root);
     let _ = std::fs::write(&file, names.join("\n"));
     Some(names)
 }
+
+/// Os nomes da página de pasta do servidor do libretro.
+fn index_html(html: &str) -> Vec<String> {
+    html.split("href=\"")
+        .skip(1)
+        .filter_map(|part| part.split('"').next())
+        .filter(|href| href.ends_with(".png") && !href.contains('/'))
+        .map(|href| unpercent(href.trim_end_matches(".png")))
+        .collect()
+}
+
+/// Os nomes da árvore do GitHub. Atalho (modo 120000) fica de fora: o raw dele é o
+/// caminho do alvo, não a imagem, e o alvo já está na lista.
+fn index_github(json: &[u8]) -> Vec<String> {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(json) else { return Vec::new() };
+    let Some(tree) = doc["tree"].as_array() else { return Vec::new() };
+    tree.iter()
+        .filter(|e| e["type"] == "blob" && e["mode"] != "120000")
+        .filter_map(|e| e["path"].as_str()?.strip_suffix(".png"))
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .map(str::to_string)
+        .collect()
+}
+
+const GITHUB_TREES: &str = "https://api.github.com/repos/libretro-thumbnails";
 
 const LIBRETRO_INDEX: &str = "https://thumbnails.libretro.com";
 
@@ -638,16 +673,45 @@ fn pick_cover(data: &[u8]) -> Option<u32> {
         .map(|row| row.0)
 }
 
+/* PEDIDOS SEM RESPOSTA CERTA: a rede fora (a Tungsten aberta no login, antes do
+ * Wi-Fi), o servidor caído ou o limite da API. A falta de capa só é marcada quando
+ * nenhum pedido falhou assim. ANTES, abrir sem rede deixava todos os Clássicos sem
+ * capa por um dia inteiro. */
+static INCERTOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn incerto() {
+    INCERTOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 async fn bounded_get(client: &reqwest::Client, url: String, limit: usize) -> Option<Vec<u8>> {
     // Same courtesy spacing as the existing XboxUnity integration, one request
     // at a time. Timeout includes body reads; no tokens/cookies are involved.
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let mut response = client.get(url).send().await.ok()?.error_for_status().ok()?;
+    let Ok(mut response) = client.get(url).send().await else {
+        incerto();
+        return None;
+    };
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        // 404 é resposta: não tem. Servidor caído, recusa (403) e limite (429) não são.
+        if status != reqwest::StatusCode::NOT_FOUND && status != reqwest::StatusCode::GONE {
+            incerto();
+        }
+        return None;
+    }
     if response.content_length().is_some_and(|n| n > limit as u64) {
         return None;
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => {
+                incerto();
+                return None;
+            }
+        };
         if bytes.len().checked_add(chunk.len())? > limit {
             return None;
         }
@@ -670,7 +734,13 @@ async fn one(
                 let list = libretro_index(client, root, repo).await.unwrap_or_default();
                 indexes.insert(repo.clone(), list);
             }
-            let exact = resolve_libretro(indexes.get(repo)?, name)?;
+            let index = indexes.get(repo)?;
+            if index.is_empty() {
+                // Sem a lista do console (as duas fontes fora) não se sabe se a capa existe.
+                incerto();
+                return None;
+            }
+            let exact = resolve_libretro(index, name)?;
             let url = format!("{LIBRETRO}/{repo}/master/Named_Boxarts/{}.png", percent(&exact));
             let bytes = bounded_get(client, url, MAX_IMAGE).await?;
             bytes.starts_with(b"\x89PNG").then_some((bytes, false))
@@ -728,6 +798,8 @@ pub async fn fetch<F: FnMut(usize, usize)>(
     if pending.is_empty() { return 0; }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        // A API do GitHub recusa pedido sem nome de programa.
+        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 3
                 && attempt.url().scheme() == "https"
@@ -748,10 +820,11 @@ pub async fn fetch<F: FnMut(usize, usize)>(
     let mut indexes = std::collections::HashMap::new();
     for key in &pending {
         let Some(art) = decode(key) else { continue };
-        let miss = root.join(format!(
-            "{}.unity-retry",
-            crate::covers::Cache::file_name(key)
-        ));
+        /* A marca mudou de nome com a regra acima: as antigas foram gravadas também
+         * quando a rede ou o servidor do libretro estavam fora, e seguravam a capa. */
+        let nome = crate::covers::Cache::file_name(key);
+        let _ = std::fs::remove_file(root.join(format!("{nome}.unity-retry")));
+        let miss = root.join(format!("{nome}.classico-sem-capa"));
         let remote = !matches!(art, Artwork::Local { .. });
         /* A falta de capa também se lembra: 15 minutos para o XboxUnity, que às
          * vezes demora; um dia para os bancos estáticos, onde a falta é falta. */
@@ -770,6 +843,7 @@ pub async fn fetch<F: FnMut(usize, usize)>(
             Artwork::Any(list) => list,
             single => vec![single],
         };
+        let antes = INCERTOS.load(std::sync::atomic::Ordering::Relaxed);
         let mut found = None;
         for candidate in &candidates {
             if let Some(hit) = one(candidate, client.as_ref(), &root, &mut indexes).await {
@@ -782,7 +856,8 @@ pub async fn fetch<F: FnMut(usize, usize)>(
             None => (None, false),
         };
         let Some(bytes) = bytes else {
-            if remote {
+            let certeza = client.is_some() && INCERTOS.load(std::sync::atomic::Ordering::Relaxed) == antes;
+            if remote && certeza {
                 crate::covers::marcar_falta(&miss);
             }
             continue;
@@ -1097,6 +1172,22 @@ mod tests {
         assert_eq!(unpercent("Pok%C3%A9mon%2"), "Pokémon%2");
         assert_eq!(r("Jogo Que Nao Existe"), None);
         assert_eq!(unpercent("NiGHTS%20into%20Dreams...%20%28USA%29"), "NiGHTS into Dreams... (USA)");
+    }
+
+    #[test]
+    fn a_lista_sai_do_github_quando_o_servidor_cai() {
+        let json = br#"{"sha":"a","tree":[
+            {"path":"Crash Bandicoot (USA).png","mode":"100644","type":"blob"},
+            {"path":"Crash Bandicoot (Alias).png","mode":"120000","type":"blob"},
+            {"path":"Pasta","mode":"040000","type":"tree"},
+            {"path":"leia.txt","mode":"100644","type":"blob"},
+            {"path":".png","mode":"100644","type":"blob"}
+        ],"truncated":false}"#;
+        assert_eq!(index_github(json), ["Crash Bandicoot (USA)"]);
+        assert!(index_github(b"<html>404</html>").is_empty());
+        assert!(index_github(br#"{"message":"API rate limit exceeded"}"#).is_empty());
+        let html = r#"<a href="?C=N;O=D">x</a><a href="Crash%20Bandicoot%20%28USA%29.png">c</a><a href="sub/x.png">s</a>"#;
+        assert_eq!(index_html(html), ["Crash Bandicoot (USA)"]);
     }
 
     /// Baixa de verdade a capa do Ocarina de Switch 2 (ID 04…) da busca da Nintendo.

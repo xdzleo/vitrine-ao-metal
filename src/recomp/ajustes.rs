@@ -129,7 +129,45 @@ pub struct Arquivo {
     lines: Vec<String>,
     json: serde_json::Map<String, Value>,
     pub existia: bool,
+    /// Existe, mas não deu para ler ou entender (aberto pelo jogo sem partilha, JSON com
+    /// comentários): gravar faria um arquivo novo só com a chave mudada e o resto sumiria.
+    pub ilegivel: bool,
     crlf: bool,
+    cod: Codificacao,
+}
+
+/// Como o arquivo estava escrito: ele volta para o disco do mesmo jeito.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Codificacao {
+    Utf8 { bom: bool },
+    /// A página do Windows (`WritePrivateProfileString` grava o INI assim: `C:\Users\João`
+    /// não é UTF-8). Byte a byte, ida e volta sem perder nada.
+    Pagina,
+    /// UTF-16 com a marca `FF FE` (o INI que o Windows grava em Unicode).
+    Utf16,
+}
+
+fn decodificar(b: &[u8]) -> (String, Codificacao) {
+    if let Some(r) = b.strip_prefix(&[0xFF, 0xFE]) {
+        let u: Vec<u16> = r.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return (String::from_utf16_lossy(&u), Codificacao::Utf16);
+    }
+    let (r, bom) = match b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(r) => (r, true),
+        None => (b, false),
+    };
+    match std::str::from_utf8(r) {
+        Ok(t) => (t.to_string(), Codificacao::Utf8 { bom }),
+        Err(_) => (r.iter().map(|&c| c as char).collect(), Codificacao::Pagina),
+    }
+}
+
+fn codificar(t: &str, cod: Codificacao) -> Vec<u8> {
+    match cod {
+        Codificacao::Utf8 { bom } => [if bom { &[0xEF, 0xBB, 0xBF][..] } else { &[] }, t.as_bytes()].concat(),
+        Codificacao::Pagina => t.chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect(),
+        Codificacao::Utf16 => [0xFF, 0xFE].into_iter().chain(t.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+    }
 }
 
 /// `chave = valor  # comentário` → (até o `=` com os espaços, valor, resto). `None` quando a
@@ -167,13 +205,24 @@ fn partes<'a>(format: &str, key: &str, l: &'a str) -> Option<(&'a str, &'a str, 
 
 impl Arquivo {
     pub fn abrir(path: PathBuf, format: &str) -> Arquivo {
-        let text = std::fs::read_to_string(&path).ok();
-        let existia = text.is_some();
-        let text = text.unwrap_or_default();
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let json = if format == "json" { serde_json::from_str::<Value>(text).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default() } else { Default::default() };
+        let lido = std::fs::read(&path);
+        // Só "não existe" é não existir: o arquivo preso pelo jogo existe, e não pode ser trocado.
+        let existia = !matches!(&lido, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        let mut ilegivel = existia && lido.is_err();
+        let (text, cod) = lido.as_deref().map(decodificar).unwrap_or((String::new(), Codificacao::Utf8 { bom: false }));
+        let json = if format != "json" {
+            Default::default()
+        } else {
+            match serde_json::from_str::<Value>(&text).ok().and_then(|v| v.as_object().cloned()) {
+                Some(m) => m,
+                None => {
+                    ilegivel |= !text.trim().is_empty();
+                    Default::default()
+                }
+            }
+        };
         let crlf = text.contains("\r\n");
-        Arquivo { path, crlf, format: format.into(), lines: text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect(), json, existia }
+        Arquivo { path, crlf, format: format.into(), lines: text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect(), json, existia, ilegivel, cod }
     }
 
     /// `Graphics/Fullscreen` é `Fullscreen` em `[Graphics]`. Chave sem seção vale no arquivo todo.
@@ -292,7 +341,7 @@ impl Arquivo {
             self.lines.iter().map(|l| format!("{l}{fim}")).collect()
         };
         let tmp = self.path.with_extension("vitrine-tmp");
-        std::fs::write(&tmp, text)?;
+        std::fs::write(&tmp, codificar(&text, self.cod))?;
         std::fs::rename(&tmp, &self.path)
     }
 }
@@ -457,6 +506,10 @@ impl Folha {
         if self.perfil.made_on_first_start && !arq.existia {
             return;
         }
+        if arq.ilegivel {
+            self.aviso = "Não deu para ler o arquivo de ajustes do jogo (aberto pelo jogo, ou num formato que não entendo): nada foi mudado.".into();
+            return;
+        }
         match &a.slider {
             Some(s) => {
                 let agora = Self::valor(Some(&arq), &a, &s.key).and_then(|v| v.trim().trim_matches('"').parse::<f64>().ok()).unwrap_or(s.min);
@@ -564,6 +617,55 @@ mod tests {
         assert_eq!(v["CVars"]["gNome"], "texto");
         assert_eq!(v["CVars"]["outro"], "x");
         assert_eq!(v["fora"], true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// O INI na página do Windows (`João` em ANSI), o UTF-8 com BOM e o UTF-16 voltam para o
+    /// disco como estavam, só com a linha do ajuste trocada; antes o INI em ANSI era lido como
+    /// "não existe" e a gravação deixava só a chave mudada.
+    #[test]
+    fn o_arquivo_volta_na_codificacao_dele() {
+        let d = pasta("codificacao");
+        let p = d.join("ansi.ini");
+        std::fs::write(&p, b"[Settings]\r\nSavePath=C:\\Users\\Jo\xe3o\\Saves\r\nfullscreen=0\r\n").unwrap();
+        let mut f = Arquivo::abrir(p.clone(), "ini");
+        assert!(f.existia && !f.ilegivel);
+        assert_eq!(f.get("Settings/fullscreen").as_deref(), Some("0"));
+        f.set("Settings/fullscreen", "1");
+        f.salvar().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"[Settings]\r\nSavePath=C:\\Users\\Jo\xe3o\\Saves\r\nfullscreen=1\r\n");
+
+        let p = d.join("bom.toml");
+        std::fs::write(&p, "\u{feff}nome = \"Ação\"\nescala = 1\n").unwrap();
+        let mut f = Arquivo::abrir(p.clone(), "toml");
+        f.set("escala", "2");
+        f.salvar().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "\u{feff}nome = \"Ação\"\nescala = 2\n", "o BOM fica");
+
+        let p = d.join("unicode.ini");
+        let utf16 = |t: &str| [0xFF, 0xFE].into_iter().chain(t.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>();
+        std::fs::write(&p, utf16("[Video]\r\nNome=Ação\r\nVSync=0\r\n")).unwrap();
+        let mut f = Arquivo::abrir(p.clone(), "ini");
+        f.set("Video/VSync", "1");
+        f.salvar().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), utf16("[Video]\r\nNome=Ação\r\nVSync=1\r\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// O JSON que não deu para entender (com comentários) não é trocado por um só com a chave.
+    #[test]
+    fn json_que_nao_se_entende_nao_e_sobrescrito() {
+        let d = pasta("json-ruim");
+        let texto = "{\n  // do jogo\n  \"CVars\": {\"gEscala\": 1, \"gNome\": \"x\"}\n}\n";
+        std::fs::write(d.join("c.json"), texto).unwrap();
+        let perfil = ler(&serde_json::json!({
+            "config": [{"format": "json", "file": [{"path": "{install}/c.json"}]}],
+            "settings": [{"id": "e", "label": "Escala", "choices": [{"label": "1x", "set": {"CVars/gEscala": "1"}}, {"label": "2x", "set": {"CVars/gEscala": "2"}}]}]
+        })).unwrap();
+        let mut f = Folha::abrir("Jogo", perfil, &d, d.join("args.json"));
+        f.mudar(1);
+        assert!(!f.aviso.is_empty(), "a pessoa fica sabendo");
+        assert_eq!(std::fs::read_to_string(d.join("c.json")).unwrap(), texto, "o arquivo do jogo fica como estava");
         let _ = std::fs::remove_dir_all(&d);
     }
 

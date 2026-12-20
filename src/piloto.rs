@@ -240,6 +240,17 @@ const OFERTA: &[&str] = &[
     "norton", "opera", "mail ru", "амиго", "amigo", "sponsored", "patrocinado", "offer", "offers", "oferta", "ofertas",
     "предложение", "предложения",
 ];
+/// Os botões e as opções que recusam uma oferta. Procurados direto: "decline" e "recusar" estão
+/// no NUNCA, que vale para o resto da janela.
+const RECUSA: &[&str] = &[
+    "decline", "recusar", "rejeitar", "skip", "pular", "no thanks", "nao obrigado", "отказаться", "пропустить",
+    "ablehnen", "refuser", "rechazar", "rifiuta", "odrzuc",
+];
+/// O "aceito" que é da licença, e não da oferta: numa tela de oferta, só este é marcado.
+const LICENCA: &[&str] = &[
+    "license", "licence", "licenca", "agreement", "contrato", "acordo", "terms", "termos", "eula", "лиценз",
+    "lizenz", "licencia", "licenza", "licencj", "соглашени",
+];
 const SENHA: &[&str] = &["password", "senha", "пароль", "kennwort", "passwort", "mot de passe", "contrasena", "haslo", "密码", "パスワード"];
 
 /* ------------------------------------------------------------------ */
@@ -378,12 +389,22 @@ pub fn decidir(tela: &Tela, destino: Option<&str>, mem: &Memoria) -> Option<Acao
             return Some(Acao::Desistir(PEDE_REINICIO.into()));
         }
     }
-    // "Instalar também a barra do navegador?": não.
-    if palavra(&textos, OFERTA) {
-        if let Some(i) = achar_nao().or_else(|| achar(&["decline", "recusar", "skip", "pular", "отказаться", "пропустить", "ablehnen", "refuser", "rechazar"])) {
+    // "Instalar também a barra do navegador?": não. O botão que recusa, ou a opção que recusa.
+    // Sem nenhum dos dois, a oferta nunca é aceita: nem o "Aceito" nem o "Sim" abaixo.
+    let oferta = palavra(&textos, OFERTA);
+    if oferta {
+        if let Some(i) = achar_nao().or_else(|| botoes.iter().copied().find(|&i| botao_e(&n[i], RECUSA))) {
             return Some(Acao::Apertar(i));
         }
+        let recusa = (0..n.len()).find(|&i| {
+            tela.controles[i].tipo == Tipo::Radio && usavel(i) && (comeca_palavra(&n[i], RECUSA) || palavra(&n[i], NEGA))
+                && !comeca_palavra(&n[i], LICENCA)
+        });
+        if let Some(i) = recusa.filter(|&i| tela.controles[i].marcado == Some(false)) {
+            return Some(Acao::Marcar(i, true));
+        }
     }
+    let aceitar_aqui = |i: usize| !oferta || comeca_palavra(&n[i], LICENCA);
     // "Ver o leia-me? Visitar o site?": não.
     if botoes.iter().any(|&i| botao_e(&n[i], &["yes", "sim", "да", "si", "oui", "ja", "tak"])) && comeca_palavra(&textos, LEIA_ME) {
         if let Some(i) = achar_nao() {
@@ -394,7 +415,7 @@ pub fn decidir(tela: &Tela, destino: Option<&str>, mem: &Memoria) -> Option<Acao
     // A licença: o "aceito" marcado, o "não aceito" desmarcado.
     for i in 0..n.len() {
         let c = &tela.controles[i];
-        if matches!(c.tipo, Tipo::Radio | Tipo::Caixa) && usavel(i) && comeca_palavra(&n[i], ACEITO) && !palavra(&n[i], NEGA) && c.marcado == Some(false) {
+        if matches!(c.tipo, Tipo::Radio | Tipo::Caixa) && usavel(i) && comeca_palavra(&n[i], ACEITO) && !palavra(&n[i], NEGA) && c.marcado == Some(false) && aceitar_aqui(i) {
             return Some(Acao::Marcar(i, true));
         }
     }
@@ -443,9 +464,11 @@ pub fn decidir(tela: &Tela, destino: Option<&str>, mem: &Memoria) -> Option<Acao
     if mem.apertos > 0 && mem.parada < Duration::from_millis(2500) {
         return None;
     }
+    // Numa oferta, "Aceitar" e "Sim" são aceitar a oferta.
+    let sim_da_oferta = |i: usize| oferta && (botao_e(&n[i], ACEITAR_BOTAO) || botao_e(&n[i], SIM)) && !comeca_palavra(&n[i], LICENCA);
     if mem.apertos < 4 {
         for lista in [INSTALAR, AVANCAR, ACEITAR_BOTAO, SIM, IGNORAR, CONCLUIR] {
-            if let Some(i) = achar(lista) {
+            if let Some(i) = achar(lista).filter(|&i| !sim_da_oferta(i)) {
                 return Some(Acao::Apertar(i));
             }
         }
@@ -456,7 +479,7 @@ pub fn decidir(tela: &Tela, destino: Option<&str>, mem: &Memoria) -> Option<Acao
     // Nenhum conhecido: depois de uns segundos parada, o botão padrão da janela, ou o único
     // que não é proibido (um instalador num idioma que o piloto não lê).
     if mem.parada >= Duration::from_secs(6) && mem.apertos < 3 {
-        let livres: Vec<usize> = botoes.iter().copied().filter(|&i| !botao_e(&n[i], NUNCA) && !n[i].is_empty()).collect();
+        let livres: Vec<usize> = botoes.iter().copied().filter(|&i| !botao_e(&n[i], NUNCA) && !n[i].is_empty() && !sim_da_oferta(i)).collect();
         if let Some(&i) = livres.iter().find(|&&i| tela.controles[i].padrao).or(if livres.len() == 1 { livres.first() } else { None }) {
             return Some(Acao::Apertar(i));
         }
@@ -675,7 +698,15 @@ pub fn abrir(programa: &Path, args: &str, pasta: &Path, modo: Modo, destino: Opt
             anotar(&format!("[{}] CreateProcess recusou ({e}): {motivo}", programa.display()));
             return Err(motivo);
         }
-        let job = job.filter(|&j| AssignProcessToJobObject(j, pi.hProcess).is_ok());
+        // O job que não aceitou o processo é fechado aqui (antes ficava aberto para sempre).
+        let job = match job {
+            Some(j) if AssignProcessToJobObject(j, pi.hProcess).is_ok() => Some(j),
+            Some(j) => {
+                let _ = CloseHandle(j);
+                None
+            }
+            None => None,
+        };
         ResumeThread(pi.hThread);
         let _ = CloseHandle(pi.hThread);
         let estado = Arc::new(Estado { barra: AtomicU32::new(u32::MAX), ..Default::default() });
@@ -1822,6 +1853,57 @@ mod testes {
         assert_eq!(decidir(&oferta, None, &m), Some(Acao::Apertar(2)));
         let so = tela("Setup", vec![texto("This program needs a 64-bit operating system. Continue anyway?"), b("Yes"), b("No")]);
         assert_eq!(decidir(&so, None, &m), Some(Acao::Apertar(1)), "operating não é a Opera");
+    }
+
+    /// A oferta com "Aceitar" e "Recusar" (o formato dos instaladores de ofertas): "decline" e
+    /// "recusar" estão no NUNCA, e a recusa nunca era achada; o piloto seguia e apertava o
+    /// "Accept" da lista de sempre, instalando a oferta junto com o jogo.
+    #[test]
+    fn oferta_com_aceitar_e_recusar_e_recusada() {
+        let m = Memoria::default();
+        let en = tela("Setup", vec![texto("Sponsored offer: install Opera Browser"), b("Accept"), b("Decline")]);
+        assert_eq!(decidir(&en, None, &m), Some(Acao::Apertar(2)));
+        let pt = tela("Instalação", vec![texto("Oferta: instalar o navegador Opera"), b("Aceitar"), b("Recusar")]);
+        assert_eq!(decidir(&pt, None, &m), Some(Acao::Apertar(2)));
+        // As opções de escolha da oferta: a que recusa, nunca a que aceita.
+        let radios = tela("Setup", vec![
+            texto("Install the Avast Free Antivirus (sponsored offer)"),
+            radio("I accept", false),
+            radio("I decline", false),
+            b("< Back"),
+            b("Next >"),
+            b("Cancel"),
+        ]);
+        assert_eq!(decidir(&radios, None, &m), Some(Acao::Marcar(2, true)));
+        let recusada = tela("Setup", vec![
+            texto("Install the Avast Free Antivirus (sponsored offer)"),
+            radio("I accept", false),
+            radio("I decline", true),
+            b("< Back"),
+            b("Next >"),
+            b("Cancel"),
+        ]);
+        assert_eq!(decidir(&recusada, None, &m), Some(Acao::Apertar(4)));
+        // Só aceitar e seguir, sem recusa: não aceita.
+        let sem_recusa = tela("Setup", vec![texto("Make Yandex your home page and install the browser?"), b("Accept")]);
+        assert_eq!(decidir(&sem_recusa, None, &m), None);
+        let parada = Memoria { parada: Duration::from_secs(7), ..Default::default() };
+        assert_eq!(decidir(&sem_recusa, None, &parada), None, "nem como o único botão livre");
+        // A licença na mesma tela de uma oferta continua aceita.
+        let licenca = tela("Setup", vec![
+            texto("Opera Browser is included in this offer."),
+            radio("I accept the license agreement", false),
+            radio("I do not accept the license agreement", true),
+            b("Next >"),
+        ]);
+        assert_eq!(decidir(&licenca, None, &m), Some(Acao::Marcar(1, true)));
+        let nada_marcado = tela("Setup", vec![
+            texto("Opera Browser is included in this offer."),
+            radio("I accept the license agreement", false),
+            radio("I do not accept the license agreement", false),
+            b("Next >"),
+        ]);
+        assert_eq!(decidir(&nada_marcado, None, &m), Some(Acao::Marcar(1, true)), "recusar a oferta não é recusar a licença");
     }
 
     #[test]

@@ -100,7 +100,7 @@ pub fn com_valor(texto: &str, valor: &str) -> Option<String> {
     Some(linhas.join(quebra) + quebra)
 }
 
-fn steam_aberta() -> bool {
+pub(crate) fn steam_aberta() -> bool {
     use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
     unsafe {
         let Ok(foto) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };

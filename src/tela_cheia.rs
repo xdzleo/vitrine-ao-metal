@@ -155,13 +155,17 @@ pub fn marcar_dpi(exe: &Path) -> bool {
         return false;
     }
     // A lista é o que desfaz: desligar a opção tira só as marcas que a Vitrine pôs.
+    /* ACRESCENTADA NO FIM, NUNCA REESCRITA: lida como vazia (arquivo preso por um
+     * instante) e regravada, a lista perdia os outros executáveis, e desligar a opção
+     * deixava a marca neles para sempre. Repetida não faz mal (`desmarcar_todos`). */
     let lista = lista_marcados();
     let _ = std::fs::create_dir_all(pasta());
-    let mut texto = std::fs::read_to_string(&lista).unwrap_or_default();
-    if !texto.lines().any(|l| l.eq_ignore_ascii_case(&caminho)) {
-        texto.push_str(&caminho);
-        texto.push('\n');
-        let _ = std::fs::write(&lista, texto);
+    let ja_tem = std::fs::read(&lista).is_ok_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.trim().eq_ignore_ascii_case(&caminho)));
+    if !ja_tem {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&lista) {
+            let _ = writeln!(f, "{caminho}");
+        }
     }
     eprintln!("tela cheia: escala do Windows desligada para {caminho}");
     true

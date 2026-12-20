@@ -770,6 +770,24 @@ fn game_name(path: &Path) -> String {
     }
 }
 
+/// O caminho do jeito comum: o `canonicalize` do Windows devolve `\\?\C:\...`, que não
+/// bate com a mesma pasta escrita como `C:\...`.
+fn sem_verbatim(p: &Path) -> PathBuf {
+    let Some(s) = p.to_str() else { return p.to_path_buf() };
+    if let Some(resto) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{resto}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(resto) if resto.as_bytes().get(1) == Some(&b':') => PathBuf::from(resto),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// A chave de um caminho para comparar: sem o `\\?\`, com `\` e em minúsculas.
+fn chave(p: &Path) -> String {
+    sem_verbatim(p).to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+}
+
 pub fn scan(config: &Config) -> Vec<Game> {
     /* CADA PASTA É PERCORRIDA UMA VEZ, testando os consoles dela: a pasta de
      * downloads vale para todo console pronto (35 passadas por ela seria
@@ -786,7 +804,7 @@ pub fn scan(config: &Config) -> Vec<Game> {
         let ready: Vec<System> = System::ALL
             .into_iter()
             .filter(|&s| config.ready(s))
-            .filter(|&s| !config.setups.iter().any(|x| x.system == s && x.roots.iter().any(|r| r == &downloads)))
+            .filter(|&s| !config.setups.iter().any(|x| x.system == s && x.roots.iter().any(|r| chave(r) == chave(&downloads))))
             .collect();
         if !ready.is_empty() {
             plan.push((downloads, false, ready));
@@ -803,7 +821,9 @@ pub fn scan(config: &Config) -> Vec<Game> {
             let Some(system) = systems.iter().copied().find(|&s| is_rom(s, path, *explicit)) else {
                 return;
             };
-            if seen.insert(path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()) {
+            /* A MESMA PASTA EM DOIS FORMATOS (`C:\...` do Localizar e `\\?\C:\...` da
+             * escolha na tela) dava cada jogo duas vezes nos Clássicos. */
+            if seen.insert(chave(path)) {
                 out.push(Game { name: game_name(path), system, rom: path.to_owned() });
             }
         });
@@ -821,12 +841,14 @@ pub fn scan(config: &Config) -> Vec<Game> {
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(|l| dir.join(l).to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+                // `.\Disco 1.cue` é o mesmo `Disco 1.cue` da pasta do .m3u.
+                .map(|l| l.trim_start_matches(".\\").trim_start_matches("./"))
+                .map(|l| chave(&dir.join(l)))
                 .collect::<Vec<_>>()
         })
         .collect();
     if !listados.is_empty() {
-        out.retain(|g| !listados.contains(&g.rom.to_string_lossy().replace('/', "\\").to_ascii_lowercase()));
+        out.retain(|g| !listados.contains(&chave(&g.rom)));
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
@@ -1074,14 +1096,15 @@ impl Browser {
                 path,
                 folder,
             } => {
-                let path =
-                    std::fs::canonicalize(path).map_err(|_| "Pasta ou arquivo indisponível")?;
+                let path = sem_verbatim(
+                    &std::fs::canonicalize(path).map_err(|_| "Pasta ou arquivo indisponível")?,
+                );
                 let setup = config.setup(*system);
                 if *folder {
                     if !path.is_dir() {
                         return Err("Selecione uma pasta".into());
                     }
-                    if !setup.roots.iter().any(|p| p == &path) {
+                    if !setup.roots.iter().any(|p| chave(p) == chave(&path)) {
                         setup.roots.push(path);
                     }
                 } else {
@@ -1572,6 +1595,34 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
         std::fs::remove_dir(dir).unwrap();
+    }
+    /// A pasta do Localizar (`C:\...`) e a mesma escolhida na tela (`\\?\C:\...`):
+    /// cada jogo aparece uma vez só, e escolher de novo não cadastra outra.
+    #[test]
+    fn a_mesma_pasta_em_dois_formatos_nao_duplica_os_jogos() {
+        let dir = std::env::temp_dir().join(format!("vitrine-verbatim-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Disco")).unwrap();
+        std::fs::write(dir.join("Jogo.xex"), b"XEX2fixture").unwrap();
+        let verbatim = std::fs::canonicalize(&dir).unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(chave(&verbatim), chave(&dir));
+        assert_eq!(sem_verbatim(Path::new(r"\\?\UNC\nas\jogos")), PathBuf::from(r"\\nas\jogos"));
+        assert_eq!(sem_verbatim(Path::new(r"\\?\Volume{abc}\x")), PathBuf::from(r"\\?\Volume{abc}\x"));
+        let config = Config {
+            retroarch: PathBuf::new(),
+            setups: vec![Setup { system: System::Xbox360, executable: PathBuf::new(), roots: vec![dir.clone(), verbatim] }],
+        };
+        assert_eq!(scan(&config).len(), 1);
+        // Discos de um .m3u escritos com `.\` não viram cartões soltos.
+        std::fs::write(dir.join("Disco/Jogo (Disco 1).cue"), b"FILE \"x.bin\" BINARY").unwrap();
+        std::fs::write(dir.join("Disco/Jogo.m3u"), b".\\Jogo (Disco 1).cue\r\n").unwrap();
+        let ps1 = Config {
+            retroarch: PathBuf::new(),
+            setups: vec![Setup { system: System::Ps1, executable: PathBuf::new(), roots: vec![dir.join("Disco")] }],
+        };
+        let jogos: Vec<String> = scan(&ps1).into_iter().map(|g| g.name).collect();
+        assert_eq!(jogos, vec!["Jogo".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     fn chd(dir: &Path, name: &str, tag: &[u8; 4]) -> PathBuf {
         // Cabeçalho v5 com um único metadado logo depois dele.

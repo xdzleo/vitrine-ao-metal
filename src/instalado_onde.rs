@@ -41,14 +41,16 @@ impl Foto {
     /// A pasta do jogo pelo que o instalador acrescentou. Só vale pasta com
     /// executável de jogo dentro.
     pub fn onde(&self) -> Option<PathBuf> {
-        let mut candidatas: Vec<PathBuf> = Vec::new();
+        let (mut novas, mut regravadas): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
         let desde = self.quando.unwrap_or(std::time::UNIX_EPOCH);
         for (chave, raiz) in chaves_de_desinstalar() {
             /* REINSTALAR: a chave já existia, mas o instalador a regrava. A hora da
              * última escrita da chave diz que foi este. */
-            if self.chaves.contains(&chave) && !escrita_desde(raiz.0, &raiz.1, desde) {
+            let existia = self.chaves.contains(&chave);
+            if existia && !escrita_desde(raiz.0, &raiz.1, desde) {
                 continue;
             }
+            let candidatas = if existia { &mut regravadas } else { &mut novas };
             let ler = |nome: &str| ler_texto(raiz.0, &raiz.1, nome);
             if let Some(p) = ler("InstallLocation").map(|s| PathBuf::from(sem_aspas(&s))) {
                 candidatas.push(p);
@@ -60,30 +62,55 @@ impl Foto {
                 candidatas.extend(p.parent().map(Path::to_path_buf));
             }
         }
-        // O atalho aponta para o jogo; vale mais que o desinstalador.
-        let mut dos_atalhos: Vec<PathBuf> = self.alvos_novos().into_iter().filter_map(|alvo| alvo.parent().map(Path::to_path_buf)).collect();
-        dos_atalhos.append(&mut candidatas);
-        escolher(dos_atalhos)
+        let (atalhos_novos, atalhos_regravados) = self.alvos();
+        escolher(em_ordem(atalhos_novos, novas, atalhos_regravados, regravadas))
     }
+}
+
+/* O NOVO ANTES DO REGRAVADO. Atualizadores automáticos (o do Edge, o do Chrome, o do Discord)
+ * regravam a própria entrada de "Programas instalados", e às vezes o atalho, a qualquer hora:
+ * se um deles rodasse durante a instalação, a pasta dele podia ganhar da do jogo (a ficha
+ * abria o navegador, e o "jogo que abriu sozinho" fechado era ele). O regravado só vale quando
+ * não há nada novo: é o caso de reinstalar o mesmo jogo. E o atalho aponta para o jogo; vale
+ * mais que o desinstalador. */
+fn em_ordem(atalhos_novos: Vec<PathBuf>, chaves_novas: Vec<PathBuf>, atalhos_regravados: Vec<PathBuf>, chaves_regravadas: Vec<PathBuf>) -> Vec<PathBuf> {
+    let pastas = |alvos: Vec<PathBuf>| alvos.into_iter().filter_map(|alvo| alvo.parent().map(Path::to_path_buf)).collect::<Vec<_>>();
+    [pastas(atalhos_novos), chaves_novas, pastas(atalhos_regravados), chaves_regravadas].concat()
 }
 
 impl Foto {
     /// Os executáveis de jogo para onde apontam os atalhos que este instalador
-    /// criou ou regravou. É o que o instalador diz que se abre — o maior `.exe` da
-    /// pasta nem sempre é (o DOSBox Staging traz `dosbox_with_debugger.exe`, maior
-    /// que o `dosbox.exe`).
+    /// criou ou regravou, os criados antes. É o que o instalador diz que se abre — o
+    /// maior `.exe` da pasta nem sempre é (o DOSBox Staging traz
+    /// `dosbox_with_debugger.exe`, maior que o `dosbox.exe`).
     pub fn alvos_novos(&self) -> Vec<PathBuf> {
+        let (mut novos, regravados) = self.alvos();
+        for a in regravados {
+            if !novos.contains(&a) {
+                novos.push(a);
+            }
+        }
+        novos
+    }
+
+    /// Os alvos dos atalhos criados nesta instalação e, à parte, os dos que já existiam e
+    /// foram regravados (cada lista na ordem de `ordenar_alvos`).
+    fn alvos(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let desde = self.quando.unwrap_or(std::time::UNIX_EPOCH);
-        let pares: Vec<(PathBuf, PathBuf)> = atalhos()
+        let pares: Vec<(PathBuf, PathBuf, bool)> = atalhos()
             .into_iter()
-            .filter(|a| !self.atalhos.contains(a) || std::fs::metadata(a).and_then(|m| m.modified()).is_ok_and(|t| t >= desde))
-            .filter_map(|a| alvo_do_atalho(&a).map(|alvo| (a, alvo)))
-            .filter(|(_, alvo)| {
+            .filter_map(|a| {
+                let novo = !self.atalhos.contains(&a);
+                (novo || std::fs::metadata(&a).and_then(|m| m.modified()).is_ok_and(|t| t >= desde)).then_some((a, novo))
+            })
+            .filter_map(|(a, novo)| alvo_do_atalho(&a).map(|alvo| (a, alvo, novo)))
+            .filter(|(_, alvo, _)| {
                 let nome = alvo.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
                 nome.ends_with(".exe") && !crate::instalador::nao_e_o_jogo(&nome) && alvo.is_file()
             })
             .collect();
-        ordenar_alvos(&pares)
+        let de = |novo: bool| ordenar_alvos(&pares.iter().filter(|p| p.2 == novo).map(|(a, b, _)| (a.clone(), b.clone())).collect::<Vec<_>>());
+        (de(true), de(false))
     }
 }
 
@@ -112,11 +139,36 @@ pub fn ordenar_alvos(pares: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
 }
 
 
-/// A primeira candidata que existe, não é pasta do sistema e tem jogo.
+/// A primeira candidata que existe, não é pasta do sistema nem pasta de todos, e tem jogo.
 fn escolher(candidatas: Vec<PathBuf>) -> Option<PathBuf> {
     candidatas.into_iter().find(|p| {
-        !p.as_os_str().is_empty() && p.is_dir() && !do_sistema(p) && crate::instalador::executavel(p).is_some()
+        !p.as_os_str().is_empty() && p.is_dir() && !do_sistema(p) && !ampla(p) && crate::instalador::executavel(p).is_some()
     })
+}
+
+/* PASTA DE TODOS NÃO É A DO JOGO. Instalador mal feito grava a pasta-mãe como
+ * `InstallLocation` ("C:\Program Files"); o `executavel`, que desce quatro níveis, achava ali
+ * o `.exe` de outro programa, a ficha abria ele, e o "jogo que abriu sozinho" fechado era
+ * qualquer programa de lá aberto durante a instalação. */
+fn ampla(p: &Path) -> bool {
+    use std::path::Component;
+    if !p.components().any(|c| matches!(c, Component::Normal(_))) {
+        return true; // a raiz do disco
+    }
+    let norma = |s: &std::ffi::OsStr| s.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let alvo = norma(p.as_os_str());
+    let var = |v: &str| std::env::var_os(v).map(PathBuf::from);
+    let perfil = var("USERPROFILE");
+    let local = var("LOCALAPPDATA");
+    [
+        var("ProgramFiles"), var("ProgramFiles(x86)"), var("ProgramW6432"), var("ProgramData"), var("PUBLIC"),
+        var("APPDATA"), local.clone(), local.map(|l| l.join("Programs")), perfil.clone(),
+        perfil.as_ref().map(|u| u.join("Desktop")), perfil.as_ref().map(|u| u.join("Documents")),
+        perfil.as_ref().map(|u| u.join("Downloads")), perfil.map(|u| u.join("Saved Games")),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|d| norma(d.as_os_str()) == alvo)
 }
 
 fn do_sistema(p: &Path) -> bool {
@@ -171,7 +223,7 @@ fn largo(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn filhas(colmeia: windows::Win32::System::Registry::HKEY, caminho: &str) -> Vec<String> {
+pub(crate) fn filhas(colmeia: windows::Win32::System::Registry::HKEY, caminho: &str) -> Vec<String> {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::*;
     let mut saida = Vec::new();
@@ -218,7 +270,7 @@ fn de_filetime(ft: windows::Win32::Foundation::FILETIME) -> std::time::SystemTim
     std::time::UNIX_EPOCH + std::time::Duration::from_nanos(t.saturating_sub(116_444_736_000_000_000).saturating_mul(100))
 }
 
-fn ler_texto(colmeia: windows::Win32::System::Registry::HKEY, caminho: &str, nome: &str) -> Option<String> {
+pub(crate) fn ler_texto(colmeia: windows::Win32::System::Registry::HKEY, caminho: &str, nome: &str) -> Option<String> {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::*;
     let (c, v) = (largo(caminho), largo(nome));
@@ -375,6 +427,21 @@ mod testes {
         assert_eq!(ordenar_alvos(&vcmi)[0], PathBuf::from(r"C:\V\VCMI_launcher.exe"));
     }
 
+    /// O Edge atualizado durante a instalação regrava o atalho e a entrada dele: o novo (o
+    /// jogo) vem antes, e o regravado só vale sozinho (reinstalar o mesmo jogo).
+    #[test]
+    fn o_novo_vem_antes_do_regravado() {
+        let p = PathBuf::from;
+        let edge = p(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
+        let jogo = p(r"C:\Jogos\Unciv\Unciv.exe");
+        let ordem = em_ordem(vec![], vec![p(r"C:\Jogos\Unciv")], vec![edge.clone()], vec![p(r"C:\Program Files (x86)\Microsoft\Edge\Application")]);
+        assert_eq!(ordem[0], p(r"C:\Jogos\Unciv"));
+        let ordem = em_ordem(vec![jogo], vec![], vec![edge], vec![]);
+        assert_eq!(ordem[0], p(r"C:\Jogos\Unciv"));
+        let reinstalar = em_ordem(vec![], vec![], vec![], vec![p(r"C:\Jogos\Unciv")]);
+        assert_eq!(reinstalar, vec![p(r"C:\Jogos\Unciv")]);
+    }
+
     #[test]
     fn so_vale_pasta_com_jogo() {
         let raiz = std::env::temp_dir().join(format!("vitrine-onde-{}", std::process::id()));
@@ -385,6 +452,10 @@ mod testes {
         std::fs::write(jogo.join("jogo.exe"), b"MZ").unwrap();
         assert_eq!(escolher(vec![raiz.join("nao-existe"), vazia.clone(), jogo.clone()]), Some(jogo));
         assert_eq!(escolher(vec![vazia]), None);
+        // Pasta de todos, mesmo com `.exe` dentro: não é a do jogo.
+        let todos = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap();
+        assert!(ampla(&todos) && ampla(&todos.join("")) && ampla(Path::new(r"C:\")));
+        assert!(!ampla(&todos.join("VCMI")));
         let _ = std::fs::remove_dir_all(&raiz);
     }
 }

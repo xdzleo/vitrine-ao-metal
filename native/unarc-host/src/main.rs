@@ -55,10 +55,19 @@ type FreeArcExtract = extern "C" fn(
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn LoadLibraryA(name: *const c_char) -> *mut core::ffi::c_void;
+    fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
     fn GetProcAddress(module: *mut core::ffi::c_void, name: *const c_char) -> *mut core::ffi::c_void;
-    fn SetCurrentDirectoryA(path: *const c_char) -> c_int;
     fn GetLastError() -> u32;
+}
+
+/// Carrega uma DLL pelo caminho, em UTF-16. NUNCA PELA VERSÃO "A": ela lê os bytes
+/// como a página de código ANSI, e o caminho daqui é UTF-8. A pasta de trabalho fica
+/// em `%TEMP%`, dentro do perfil: com um usuário "João", `LoadLibraryA` procurava
+/// "JoÃ£o" e falhava com o erro 126.
+pub(crate) fn carregar(caminho: &std::path::Path) -> *mut core::ffi::c_void {
+    use std::os::windows::ffi::OsStrExt;
+    let largo: Vec<u16> = caminho.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe { LoadLibraryW(largo.as_ptr()) }
 }
 
 /// Total a ler do arquivo atual, em bytes.
@@ -341,18 +350,14 @@ fn main() {
         args.archives.len()
     ));
 
-    let dll_c = CString::new(args.dll.clone()).unwrap_or_else(|_| fail("caminho da dll inválido"));
-
     // O DIRETÓRIO DE TRABALHO VAI PRA PASTA DA DLL, e não é detalhe: é lá que
     // os compressores externos (`cls-srep`, `cls-lolz`, `xtool`) são achados.
     // O `arc.ini` em si vai por `-cfg` (abaixo): o diretório não basta para ele.
     if let Some(folder) = std::path::Path::new(&args.dll).parent() {
-        if let Ok(folder_c) = CString::new(folder.to_string_lossy().as_ref()) {
-            unsafe { SetCurrentDirectoryA(folder_c.as_ptr()) };
-        }
+        let _ = env::set_current_dir(folder);
     }
 
-    let module = unsafe { LoadLibraryA(dll_c.as_ptr()) };
+    let module = carregar(std::path::Path::new(&args.dll));
     if module.is_null() {
         let code = unsafe { GetLastError() };
         // 193 = ERRO_BAD_EXE_FORMAT: quase sempre é bitness trocada, e essa

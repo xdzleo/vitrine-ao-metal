@@ -176,6 +176,8 @@ impl Font {
     pub fn wrap(&self, text: &str, limit: f32, max_lines: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut current = String::new();
+        // As linhas acabaram com texto sobrando.
+        let mut sobrou = false;
 
         for word in text.split_whitespace() {
             let candidate = if current.is_empty() {
@@ -190,6 +192,7 @@ impl Font {
                 lines.push(std::mem::take(&mut current));
                 current = word.to_string();
                 if lines.len() == max_lines {
+                    sobrou = true;
                     break;
                 }
             }
@@ -197,12 +200,15 @@ impl Font {
 
         if lines.len() < max_lines && !current.is_empty() {
             lines.push(current);
+            current = String::new();
         }
 
-        // A última linha herda o que não coube, e é ela que ganha a elipse.
+        /* A ÚLTIMA LINHA HERDA O QUE NÃO COUBE, e é ela que ganha a elipse. Sem herdar, a
+         * linha guardada sempre cabia, o `elide` não mudava nada e o resto do título sumia
+         * sem reticências ("… Skyrim Special Edition" sem o "Anniversary" nem "…"). */
         if lines.len() == max_lines {
             if let Some(last) = lines.last_mut() {
-                *last = self.elide(last, limit);
+                *last = if sobrou { self.elide(&format!("{last} {current}"), limit) } else { self.elide(last, limit) };
             }
         }
         lines
@@ -784,5 +790,24 @@ mod cache_tests {
         let again = build(&families, &keys).unwrap();
         assert!(again.coverage == built.coverage, "rasterização não determinística");
         assert_eq!(unsafe { fingerprint(&families, &keys) }, print);
+    }
+
+    /// O título que não cabe nas linhas termina em reticências; o que cabe fica inteiro.
+    #[test]
+    fn o_texto_que_sobra_das_linhas_ganha_reticencias() {
+        let atlas = build(&["Segoe UI"], &[FontKey::new(20, Weight::Normal)]).unwrap();
+        let f = atlas.font(0);
+        let titulo = "The Elder Scrolls V Skyrim Special Edition Anniversary";
+        let limite = f.measure("The Elder Scrolls V Skyrim") + 1.0;
+        let linhas = f.wrap(titulo, limite, 2);
+        assert_eq!(linhas.len(), 2, "{linhas:?}");
+        assert_eq!(linhas[0], "The Elder Scrolls V Skyrim");
+        assert!(linhas[1].ends_with('…') && linhas[1].starts_with("Special Edition"), "{linhas:?}");
+        assert!(f.measure(&linhas[1]) <= limite);
+        // Cabe: sem reticências, mesmo ocupando as duas linhas.
+        let cabe = f.wrap("The Elder Scrolls V Skyrim Special Edition", limite, 2);
+        assert_eq!(cabe, ["The Elder Scrolls V Skyrim", "Special Edition"]);
+        assert_eq!(f.wrap("Skyrim", limite, 2), ["Skyrim"]);
+        assert_eq!(f.wrap("", limite, 2), Vec::<String>::new());
     }
 }

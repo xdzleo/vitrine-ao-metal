@@ -176,7 +176,20 @@ fn start(
     let child = Process::spawn(&mut command)?;
     Ok((child, path, pipe))
 }
+/// O log do ffmpeg ao lado da captura só fica se ele escreveu alguma coisa (um erro): vazio,
+/// era um `Tungsten-….capture.log` a mais em Imagens\Vitrine a cada foto.
+fn sem_log_vazio(captura: &std::path::Path) {
+    let log = captura.with_extension("capture.log");
+    if log.metadata().is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(log);
+    }
+}
 fn stop(recording: &mut Recording) -> Result<(), String> {
+    let feito = stop_inner(recording);
+    sem_log_vazio(&recording.path);
+    feito
+}
+fn stop_inner(recording: &mut Recording) -> Result<(), String> {
     if let Some(audio) = &recording.audio {
         audio.stop();
     }
@@ -257,9 +270,11 @@ impl Service {
                             recording: recording.is_some(),
                             message: "Capturando o jogo…".into(),
                         });
+                        let mut capturada = None;
                         let result = (|| {
                             let (mut child, path, _) =
                                 start(&target, Kind::Screenshot, Encoder::Nvenc)?;
+                            capturada = Some(path.clone());
                             let deadline = Instant::now() + Duration::from_secs(8);
                             loop {
                                 if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -282,6 +297,9 @@ impl Service {
                                 std::thread::sleep(Duration::from_millis(25));
                             }
                         })();
+                        if let Some(p) = &capturada {
+                            sem_log_vazio(p);
+                        }
                         publish(Snapshot {
                             recording: recording.is_some(),
                             message: result.unwrap_or_else(|e: String| e),
@@ -340,6 +358,7 @@ impl Service {
                     if r.child.try_wait().ok().flatten().is_some() {
                         let mut r = recording.take().unwrap();
                         let audio_error = r.audio.as_mut().and_then(|a| a.join().err());
+                        sem_log_vazio(&r.path);
                         publish(Snapshot{message:audio_error.unwrap_or("O codificador encerrou. Confira o suporte da GPU e o espaço no destino.".into()),..Default::default()});
                     } else if !current(&r.target)
                         || r.started.elapsed() > Duration::from_secs(4 * 60 * 60)
@@ -575,5 +594,25 @@ impl Encoder {
             }
         }
         Err("Nenhum codificador disponível".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O log vazio do ffmpeg some; o que tem um erro escrito fica ao lado da captura.
+    #[test]
+    fn o_log_vazio_da_captura_nao_fica_na_pasta() {
+        let dir = std::env::temp_dir().join(format!("vitrine-captura-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (foto, video) = (dir.join("Tungsten-1.png"), dir.join("Tungsten-2.mkv"));
+        std::fs::write(dir.join("Tungsten-1.capture.log"), b"").unwrap();
+        std::fs::write(dir.join("Tungsten-2.capture.log"), b"[gfxcapture] erro").unwrap();
+        sem_log_vazio(&foto);
+        sem_log_vazio(&video);
+        assert!(!dir.join("Tungsten-1.capture.log").exists());
+        assert!(dir.join("Tungsten-2.capture.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -131,6 +131,23 @@ pub struct PlanoSync {
     pub sem_par: usize,
 }
 
+/// O PAR PROVADO PELAS CONQUISTAS: o nome do jogo engana (World of Tanks de PC e o
+/// World of Tanks Console, War Thunder com outra lista no Xbox), as listas não. Nomes em
+/// comum (em inglês) sobre a lista menor; medido em 500 jogos de PC, os pares certos
+/// ficam de 46% para cima e os errados em 17% ou menos, então a linha é 1/3. Uma lista
+/// vazia não prova nada (`None`): a outra regra (nome por nome) continua valendo.
+/// `Some(false)` quer dizer OUTRO JOGO: nada é escrito no Xbox, porque nomes genéricos
+/// ("First Blood", "Completionist") casariam e destrancar não tem volta.
+pub(crate) fn conquistas_batem(steam: &std::collections::HashMap<String, crate::conquistas_extra::Info>, xbox: &[Achievement]) -> Option<bool> {
+    let de_steam: std::collections::HashSet<String> = steam.values().map(|i| normalize(&i.title)).filter(|n| !n.is_empty()).collect();
+    let de_xbox: std::collections::HashSet<String> = xbox.iter().map(|a| normalize(&a.name)).filter(|n| !n.is_empty()).collect();
+    let menor = de_steam.len().min(de_xbox.len());
+    if menor == 0 { return None; }
+    Some(de_steam.intersection(&de_xbox).count() * 3 >= menor)
+}
+
+const OUTRO_JOGO: &str = "o jogo do Xbox com esse nome tem outras conquistas: não é o mesmo jogo, nada foi levado";
+
 /// Conta, sem destrancar nada, o que a sincronização faria com esta lista do Xbox.
 fn planejar(list: &[Achievement], pedidas: &[(String, Option<String>)]) -> PlanoSync {
     let por_nome = unique_achievement_names(list);
@@ -213,6 +230,10 @@ pub enum Command {
         app_id: u32,
         unlocked_ids: Vec<String>,
     },
+    /// Destranca no Xbox as conquistas destes NÚMEROS do próprio Xbox (o GTA VI nos
+    /// emuladores de PC: o mod guarda o número que o jogo mandaria). Sem nome para casar,
+    /// sem como casar errado. Em silêncio: só a linha de estado e o diário.
+    SyncIds { title_id: u64, ids: Vec<String> },
     /// Calcula o que `SyncFromSteam` destrancaria, sem destrancar (`Snapshot::sync_plano`).
     PlanoSync { title_id: u64, unlocked_names: Vec<String>, app_id: u32, unlocked_ids: Vec<String> },
     /// Passa a dizer no perfil que a pessoa está jogando este título.
@@ -345,6 +366,15 @@ impl Service {
                     // O título vigiado agora e o que já se viu dele: a renovação troca o
                     // cliente da tarefa sem perder a linha de base.
                     let mut vigiado: Option<(u64, Arc<Mutex<crate::achievement_watch::Delta>>)> = None;
+                    /* O JOGO ABERTO, GUARDADO MESMO SEM CONTA (e `vigiado` também): a presença
+                     * e o vigia de conquistas ligam quando ela entrar (`religar_jogo`). Antes, o
+                     * jogo aberto com a conta ainda fora (a entrada falhou por rede e voltou
+                     * minutos depois, ou entrou à mão) passava a sessão inteira sem "jogando" no
+                     * perfil e sem aviso das conquistas do Xbox: os dois pedidos chegavam sem
+                     * sessão e se perdiam. E trocar de conta no meio do jogo desligava os dois. */
+                    let mut jogando: Option<u64> = None;
+                    // O vigia do jogo que acabou de fechar, ainda olhando (`DESPEDIDA_DO_VIGIA`).
+                    let mut saindo: Option<(u64, tokio::task::AbortHandle)> = None;
                     /* AS CONQUISTAS QUE O XBOX NÃO ACEITOU NA HORA (rede caída, token vencido,
                      * conta ainda entrando): ficam aqui e são tentadas de novo, em vez de se
                      * perderem. (conquista, tentativas já feitas). */
@@ -379,6 +409,14 @@ impl Service {
                                         if let (Some(task), Some((title_id, delta))) = (achievement_task.take(), vigiado.as_ref()) {
                                             task.abort();
                                             achievement_task = Some(vigiar_titulo(session.client.clone(), session.xuid.clone(), worker.clone(), *title_id, delta.clone()));
+                                        }
+                                        /* A PRESENÇA TAMBÉM LEVAVA O CLIENTE VELHO: com o token dele vencido
+                                         * (cerca de dezesseis horas), o perfil deixava de dizer "jogando" no
+                                         * meio de uma sessão longa. */
+                                        if let Some(title_id) = presence.batendo() {
+                                            let batida = Heartbeat { client: session.client.clone(), xuid: session.xuid.clone() };
+                                            let mut dado = crate::presence::Dado::novo();
+                                            presence.comecar(title_id, tokio::spawn(crate::presence::laco(batida, title_id, crate::presence::BASE_PERIOD, move || dado.rolar())));
                                         }
                                         acordar(&mut pendentes);
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
@@ -427,7 +465,7 @@ impl Service {
                                 publicar_contas(&worker);
                             }
                             Command::AddAccount | Command::UseAccount(_) => {
-                                if let Some(task) = achievement_task.take() { task.abort(); }
+                                // O vigia segue até a conta nova entrar: a troca pode falhar.
                                 worker.publish(|s| { s.connecting = true; s.session_status.checking = true; s.status = "trocando a conta do Xbox".into(); });
                                 let resultado = match &command {
                                     Command::UseAccount(nome) => match crate::xbox_windows::usar(nome) {
@@ -458,6 +496,17 @@ impl Service {
                                         alinhar_jogador(&worker).await;
                                         load(&worker, &new, &mut index).await;
                                         session = Some(new);
+                                        /* COMO NO Connect: sem isto, com a conta antes fora (a entrada tinha
+                                         * falhado), as conquistas guardadas esperavam a renovação, quatro
+                                         * horas depois, e a reconexão marcada seguia de pé. */
+                                        reconectar_em = None;
+                                        reconexoes = 0;
+                                        renovar_em = tokio::time::Instant::now() + RENOVAR;
+                                        acordar(&mut pendentes);
+                                        repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
+                                        if let Some(session) = session.as_ref() {
+                                            religar_jogo(&worker, session, &mut presence, jogando, &mut vigiado, &mut achievement_task);
+                                        }
                                     }
                                     Err(error) => worker.publish(move |s| { s.connecting = false; s.session_status.checking = false; s.status = short(&error); }),
                                 }
@@ -474,12 +523,17 @@ impl Service {
                             }
                             Command::WatchAchievements(title_id) => {
                                 if let Some(task) = achievement_task.take() { task.abort(); }
-                                vigiado = None;
-                                if let Some(session) = session.as_ref() {
-                                    let delta: Arc<Mutex<crate::achievement_watch::Delta>> = Arc::default();
-                                    achievement_task = Some(vigiar_titulo(session.client.clone(), session.xuid.clone(), worker.clone(), title_id, delta.clone()));
-                                    vigiado = Some((title_id, delta));
+                                // O mesmo jogo aberto de novo logo depois de fechar: o vigia novo
+                                // assume (os dois avisariam a mesma conquista).
+                                if let Some((titulo, despedida)) = saindo.take() {
+                                    if titulo == title_id { despedida.abort(); }
                                 }
+                                let delta: Arc<Mutex<crate::achievement_watch::Delta>> = Arc::default();
+                                if let Some(session) = session.as_ref() {
+                                    achievement_task = Some(vigiar_titulo(session.client.clone(), session.xuid.clone(), worker.clone(), title_id, delta.clone()));
+                                }
+                                // Sem conta agora, fica guardado: liga quando ela entrar.
+                                vigiado = Some((title_id, delta));
                             }
                             command @ (Command::Bridge(_) | Command::BridgeNamed { .. }) => {
                                 let mut p = match command {
@@ -501,7 +555,7 @@ impl Service {
                                 }
                             }
                             Command::Connect => {
-                                if let Some(task) = achievement_task.take() { task.abort(); }
+                                // O vigia segue até a conta entrar: a entrada pode falhar.
                                 worker.publish(|s| {
                                     s.connecting = true;
                                     s.session_status.checking = true;
@@ -520,6 +574,9 @@ impl Service {
                                         // A conta entrou: o que ficou esperando vai agora.
                                         acordar(&mut pendentes);
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
+                                        if let Some(session) = session.as_ref() {
+                                            religar_jogo(&worker, session, &mut presence, jogando, &mut vigiado, &mut achievement_task);
+                                        }
                                     }
                                     Err(error) => {
                                         if crate::xbox_windows::falha_de_rede(&error.to_string()) {
@@ -602,9 +659,30 @@ impl Service {
                                 let pedidas: Vec<(String, Option<String>)> = unlocked_names.iter().enumerate()
                                     .map(|(i, n)| (n.clone(), unlocked_ids.get(i).and_then(|id| ingles.get(id)).map(|info| info.title.clone())))
                                     .collect();
-                                let plano = index.get(&title_id).map(|l| planejar(l, &pedidas))
+                                let outro = index.get(&title_id).and_then(|l| conquistas_batem(&ingles, l)) == Some(false);
+                                let plano = index.get(&title_id).filter(|_| !outro).map(|l| planejar(l, &pedidas))
                                     .unwrap_or(PlanoSync { sem_par: pedidas.len(), ..Default::default() });
                                 worker.publish(move |s| { s.sync_plano = Some((title_id, plano)); if s.status == "lendo conquistas do jogo" { s.status.clear(); } });
+                            }
+                            Command::SyncIds { title_id, ids } => {
+                                let Some(session) = session.as_ref() else { continue };
+                                refresh_achievements(&worker, session, &mut index, title_id).await;
+                                let Some(lista) = index.get(&title_id) else {
+                                    diario(&format!("título {title_id} · o Xbox não entregou a lista, {} conquistas ficam para a próxima", ids.len()));
+                                    continue;
+                                };
+                                let pedidas: Vec<(String, Option<String>)> = ids.iter().filter_map(|id| nome_do_numero(lista, id)).map(|n| (n, None)).collect();
+                                if pedidas.is_empty() { continue; }
+                                let report = sync_from_steam(&worker, session, &index, title_id, &pedidas).await;
+                                if let Some(list) = index.get_mut(&title_id) {
+                                    for c in &report.confirmed { for a in list.iter_mut() { if a.id == c.id { a.unlocked = true; } } }
+                                }
+                                let (novas, ja, falhas) = (report.unlocked, report.already, report.failed.len());
+                                diario(&format!("título {title_id} · pelos números: {novas} destrancadas, {ja} já estavam, {falhas} falharam{}",
+                                    if falhas > 0 { format!(" ({})", report.failed.join(", ")) } else { String::new() }));
+                                if novas > 0 || falhas > 0 {
+                                    worker.publish(move |s| s.status = if falhas > 0 { format!("Xbox: {novas} conquistas levadas, {falhas} não confirmadas") } else { format!("Xbox: {novas} conquistas levadas") });
+                                }
                             }
                             Command::SyncFromSteam {
                                 title_id,
@@ -628,6 +706,10 @@ impl Service {
                                     .enumerate()
                                     .map(|(i, n)| (n.clone(), unlocked_ids.get(i).and_then(|id| ingles.get(id)).map(|info| info.title.clone())))
                                     .collect();
+                                if index.get(&title_id).and_then(|l| conquistas_batem(&ingles, l)) == Some(false) {
+                                    worker.publish(|s| s.status = OUTRO_JOGO.into());
+                                    continue;
+                                }
                                 let report = sync_from_steam(
                                     &worker,
                                     session,
@@ -703,6 +785,8 @@ impl Service {
                                 }
                             }
                             Command::PresenceStart { title_id } => {
+                                // Guardado: com a conta ainda fora, liga quando ela entrar.
+                                jogando = Some(title_id);
                                 /* SEM CONTA NÃO ACONTECE NADA, e isso é uma
                                  * linha de estado e não um erro: a pessoa pode
                                  * usar a Vitrine inteira sem nunca ter
@@ -746,8 +830,20 @@ impl Service {
                                 );
                             }
                             Command::PresenceStop => {
-                                if let Some(task) = achievement_task.take() { task.abort(); }
+                                /* AS CONQUISTAS DOS ÚLTIMOS SEGUNDOS: o Xbox só mostra a conquista
+                                 * alguns segundos depois de o jogo dá-la, e o vigia olha de 6 em
+                                 * 6 s; parado na hora, a ganha logo antes de fechar passava sem
+                                 * aviso. Ele fica mais um pouco, como os vigias da Steam, dos
+                                 * repacks e dos emuladores (`DESPEDIDA` no main.rs). */
+                                if let Some(task) = achievement_task.take() {
+                                    saindo = vigiado.as_ref().map(|(titulo, _)| (*titulo, task.abort_handle()));
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(DESPEDIDA_DO_VIGIA).await;
+                                        task.abort();
+                                    });
+                                }
                                 vigiado = None;
+                                jogando = None;
                                 /* PARAR DE BATER É O DESLIGAMENTO INTEIRO. Não
                                  * há DELETE porque o DELETE do Xbox não tem
                                  * escopo e apagaria a presença de tudo o que
@@ -793,10 +889,7 @@ impl Service {
                                     .collect();
 
                                 worker.publish(move |s| {
-                                    if let Some(game) = s.games.iter_mut().find(|g|g.title_id == title_id) {
-                                        game.total = list.len().min(u16::MAX as usize) as u16;
-                                        game.unlocked = list.iter().filter(|a|a.unlocked).count().min(u16::MAX as usize) as u16;
-                                    }
+                                    contar_no_jogo(&mut s.games, title_id, &list);
                                     s.achievements_of = title_id;
                                     s.achievements = list;
                                 });
@@ -1059,6 +1152,116 @@ async fn renovar_sessao(session: &mut Session) -> bool {
 #[cfg(test)]
 mod renovacao {
     use super::*;
+
+    /// AO VIVO, SÓ LÊ: confere cada par pelas CONQUISTAS, a prova que não depende do nome.
+    /// A lista em inglês da Steam contra a do título no Xbox (pela conta de PC guardada):
+    /// nomes em comum sobre a lista menor. `VITRINE_PARES` é a saída de
+    /// `paridade_com_o_xbox`; a resposta sai em `<arquivo>.conquistas.tsv`.
+    /// Só leitura: como o Xbox descreve as conquistas do GTA VI (SCID, tipo de progresso).
+    #[test]
+    #[ignore]
+    fn gta6_no_xbox() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let xauth = crate::xbox_windows::renovar().await.unwrap().expect("sem conta de PC Windows guardada");
+            let (token, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().expect("o Xbox recusou o token");
+            let xuid = perfil.xuid.clone().unwrap();
+            let (client, _) = cliente_da_sessao(token).await.unwrap();
+            eprintln!("SCID: {:?}", client.resolve_service_config_id(&xuid, "2035456122").await);
+            eprintln!("por eventos: {}", client.is_event_based_title("2035456122"));
+            let r = reqwest::Client::new()
+                .get(format!("https://achievements.xboxlive.com/users/xuid({xuid})/achievements?titleId=2035456122&maxItems=3"))
+                .header("authorization", client.xauth()).header("x-xbl-contract-version", "2").header("accept-language", "en-US")
+                .send().await.unwrap();
+            eprintln!("{}", r.status());
+            eprintln!("{}", r.text().await.unwrap().chars().take(4000).collect::<String>());
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn paridade_pelas_conquistas() {
+        let entrada = std::env::var("VITRINE_PARES").unwrap();
+        let pares: Vec<(u32, String, u64, String)> = std::fs::read_to_string(&entrada).unwrap().lines().filter_map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            Some((c.first()?.parse().ok()?, c.get(1)?.to_string(), c.get(2)?.parse().ok()?, c.get(3).unwrap_or(&"").to_string()))
+        }).collect();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        let saida = rt.block_on(async {
+            let xauth = crate::xbox_windows::renovar().await.unwrap().expect("sem conta de PC Windows guardada");
+            let (token, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().expect("o Xbox recusou o token");
+            let xuid = perfil.xuid.clone().unwrap();
+            let (client, _) = cliente_da_sessao(token).await.unwrap();
+            let client = Arc::new(client);
+            let vagas = Arc::new(tokio::sync::Semaphore::new(2));
+            let mut tarefas = Vec::new();
+            for (appid, nome, titulo, casado) in pares {
+                let (vagas, client, xuid) = (vagas.clone(), client.clone(), xuid.clone());
+                tarefas.push(tokio::spawn(async move {
+                    let _vaga = vagas.acquire_owned().await.unwrap();
+                    let steam: std::collections::HashSet<String> = tokio::task::spawn_blocking(move || crate::conquistas_extra::steam_schema_lang(appid, "english"))
+                        .await.unwrap_or_default().values().map(|i| normalize(&i.title)).filter(|n| !n.is_empty()).collect();
+                    let mut xbox = None;
+                    for _ in 0..3 {
+                        match client.get_achievements_for_title(&xuid, &titulo.to_string()).await {
+                            Ok(r) => { xbox = Some(do_titulo_lista(r.achievements, titulo)); break; }
+                            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(10)).await,
+                        }
+                    }
+                    let (n_xbox, comuns) = match &xbox {
+                        Some(lista) => {
+                            let nomes: std::collections::HashSet<String> = lista.iter().map(|a| normalize(&a.name)).filter(|n| !n.is_empty()).collect();
+                            (nomes.len().to_string(), steam.intersection(&nomes).count())
+                        }
+                        None => ("ERRO".into(), 0),
+                    };
+                    let menor = steam.len().min(n_xbox.parse().unwrap_or(0));
+                    let veredito = if menor == 0 { "sem como provar" }
+                        else if comuns * 3 >= menor { "MESMO JOGO" }
+                        else if comuns == 0 { "ERRADO" } else { "duvida" };
+                    format!("{appid}\t{nome}\t{titulo}\t{casado}\t{}\t{n_xbox}\t{comuns}\t{veredito}\n", steam.len())
+                }));
+            }
+            let mut s = String::new();
+            for t in tarefas { s.push_str(&t.await.unwrap()); }
+            s
+        });
+        std::fs::write(format!("{entrada}.conquistas.tsv"), saida).unwrap();
+    }
+
+    /// AO VIVO, SÓ LÊ: o par do Xbox de cada jogo de uma lista, pelo mesmo caminho da
+    /// ponte (dbox, depois a loja), sem o cache. `VITRINE_PARIDADE` é um arquivo com
+    /// "appid<TAB>nome" por linha; a resposta sai em `<arquivo>.saida.tsv`.
+    #[test]
+    #[ignore]
+    fn paridade_com_o_xbox() {
+        let entrada = std::env::var("VITRINE_PARIDADE").unwrap();
+        let linhas: Vec<(String, String)> = std::fs::read_to_string(&entrada).unwrap().lines()
+            .filter_map(|l| l.split_once('\t')).map(|(a, n)| (a.to_string(), n.to_string())).collect();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        let saida = rt.block_on(async {
+            let vagas = Arc::new(tokio::sync::Semaphore::new(std::env::var("VITRINE_VAGAS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)));
+            let mut tarefas = Vec::new();
+            for (appid, nome) in linhas {
+                let vagas = vagas.clone();
+                tarefas.push(tokio::spawn(async move {
+                    let _vaga = vagas.acquire_owned().await.unwrap();
+                    let wanted = normalize(&nome);
+                    // VITRINE_SO_LOJA: só a segunda fonte (a loja), para quando o dbox não responde.
+                    let so_loja = std::env::var_os("VITRINE_SO_LOJA").is_some();
+                    let buscar = || async { if so_loja { store_title(&nome, &wanted).await } else { buscar_titulo(&nome, &wanted).await } };
+                    let mut r = buscar().await;
+                    if r.is_err() { tokio::time::sleep(std::time::Duration::from_secs(5)).await; r = buscar().await; }
+                    let (id, casado) = match r { Ok(Some((id, n))) => (id.to_string(), n), Ok(None) => ("-".into(), String::new()), Err(()) => ("ERRO".into(), String::new()) };
+                    format!("{appid}\t{nome}\t{id}\t{casado}\n")
+                }));
+            }
+            let mut s = String::new();
+            for t in tarefas { s.push_str(&t.await.unwrap()); }
+            s
+        });
+        std::fs::write(format!("{entrada}.saida.tsv"), saida).unwrap();
+    }
 
     /// AO VIVO, SÓ LÊ: o que está destrancado na Steam e não está no Xbox, e por quê.
     /// `VITRINE_APPID=1627720 cargo test --bin vitrine o_que_falta_no_xbox -- --ignored --nocapture`
@@ -1327,6 +1530,32 @@ fn vigiar_titulo(
     })
 }
 
+/// Quanto o vigia do título segue depois de o jogo fechar (o `DESPEDIDA` do main.rs).
+const DESPEDIDA_DO_VIGIA: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A sessão acabou de entrar (ou trocou de conta) com um jogo aberto: liga a presença e o
+/// vigia de conquistas dele nela. LINHA DE BASE NOVA: a conta pode ser outra, e com a
+/// linha da conta de antes o histórico desta viraria aviso.
+fn religar_jogo(
+    worker: &Arc<Shared>,
+    session: &Session,
+    presence: &mut crate::presence::Vigia<tokio::task::JoinHandle<()>>,
+    jogando: Option<u64>,
+    vigiado: &mut Option<(u64, Arc<Mutex<crate::achievement_watch::Delta>>)>,
+    achievement_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(title_id) = jogando {
+        let batida = Heartbeat { client: session.client.clone(), xuid: session.xuid.clone() };
+        let mut dado = crate::presence::Dado::novo();
+        presence.comecar(title_id, tokio::spawn(crate::presence::laco(batida, title_id, crate::presence::BASE_PERIOD, move || dado.rolar())));
+    }
+    if let Some(task) = achievement_task.take() { task.abort(); }
+    if let Some((title_id, delta)) = vigiado.as_mut() {
+        *delta = Arc::default();
+        *achievement_task = Some(vigiar_titulo(session.client.clone(), session.xuid.clone(), worker.clone(), *title_id, delta.clone()));
+    }
+}
+
 async fn abrir_sessao(
     shared: &Arc<Shared>,
     token: String,
@@ -1407,6 +1636,17 @@ pub fn merge_library(lib: &mut crate::library::Library, games: &[Entry], same_ac
     *lib = updated;
 }
 
+/// As contagens do jogo saem da lista que chegou. LISTA VAZIA NÃO É "NENHUMA CONQUISTA": é a
+/// consulta que falhou (rede, conta fora, limite de pedidos), e zerava as contagens do jogo
+/// na biblioteca até a próxima carga da conta.
+fn contar_no_jogo(games: &mut [Entry], title_id: u64, list: &[Achievement]) {
+    if list.is_empty() { return; }
+    if let Some(game) = games.iter_mut().find(|g| g.title_id == title_id) {
+        game.total = list.len().min(u16::MAX as usize) as u16;
+        game.unlocked = list.iter().filter(|a| a.unlocked).count().min(u16::MAX as usize) as u16;
+    }
+}
+
 /// A conquista é deste título? O Xbox lista cada uma com os títulos a que pertence; uma
 /// linha de outro título (resposta trocada, cache de outro jogo) não pode valer aqui,
 /// nem como "obtida" nem como alvo de desbloqueio. Como o `xodus-cli` faz.
@@ -1424,8 +1664,7 @@ fn map_achievement(a: xau_core::models::Achievement) -> Achievement {
     /* REVOGADA NÃO É OBTIDA. O Xbox mantém `Achieved` numa conquista que tirou da conta
      * (`isRevoked`): contada como obtida, a ponte dizia "já está lá" e nunca a levava de
      * novo, e o selo aparecia numa conquista que a conta não tem. */
-    let revogada = a.is_revoked.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("true") || r == "1");
-    let unlocked = a.progress_state.eq_ignore_ascii_case("Achieved") && !revogada;
+    let unlocked = a.progress_state.eq_ignore_ascii_case("Achieved") && !crate::perfil::revogada(&a);
     let gamerscore = a.rewards.iter().find(|r|r.ty.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Gamerscore")))
         .and_then(|r|r.value.as_deref()).and_then(|v|v.parse().ok()).unwrap_or(0);
     let icon_url = a.media_assets.iter().find(|m|m.ty.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Icon")) && m.url.is_some())
@@ -1481,19 +1720,39 @@ async fn bridge_one(
      * deixava só o nome em português para comparar com a lista em inglês do Xbox, e a
      * conquista era dada como "sem par" para sempre, em vez de tentada de novo. */
     let mut faltou_o_ingles = false;
+    let mut outro_jogo = false;
+    /* PELO NÚMERO (o GTA VI dos emuladores): o mod guarda o número da conquista no Xbox.
+     * O nome que vai para o casamento é o do próprio Xbox, e só ele (o português não entra:
+     * nenhum nome traduzido pode cair numa outra conquista). */
+    let pelo_numero = match (origem, app) {
+        (Some("gta6"), Some(id)) => match index.get(&title_id).and_then(|l| nome_do_numero(l, id)) {
+            Some(nome) => Some(nome),
+            None => {
+                diario(&format!("{rotulo} · o Xbox não tem a conquista número {id} (ou o nome dela se repete), não foi levada"));
+                return Ponte::SemPar;
+            }
+        },
+        _ => None,
+    };
     let ingles = match (origem, app.and_then(|a| a.parse::<u32>().ok()), api) {
         (Some("repack" | "steam"), Some(app_id), Some(api)) => {
             let nomes = nomes_em_ingles(app_id).await;
             faltou_o_ingles = nomes.is_empty();
+            outro_jogo = index.get(&title_id).and_then(|l| conquistas_batem(&nomes, l)) == Some(false);
             nomes.get(api).map(|i| i.title.clone())
         }
         _ => None,
     };
+    if outro_jogo {
+        diario(&format!("{rotulo} · {OUTRO_JOGO}"));
+        return Ponte::Nada;
+    }
+    let pedida = match pelo_numero { Some(nome) => (nome, None), None => (earned.title.clone(), ingles) };
     // O vigia do título não anuncia de novo a conquista que está indo por aqui.
-    if let Some(alvo) = index.get(&title_id).and_then(|lista| achar_no_xbox(&unique_achievement_names(lista), &earned.title, ingles.as_deref()).map(|a| a.id.clone())) {
+    if let Some(alvo) = index.get(&title_id).and_then(|lista| achar_no_xbox(&unique_achievement_names(lista), &pedida.0, pedida.1.as_deref()).map(|a| a.id.clone())) {
         worker.ponte.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((title_id, alvo));
     }
-    let report = sync_from_steam(worker, session, index, title_id, &[(earned.title.clone(), ingles)]).await;
+    let report = sync_from_steam(worker, session, index, title_id, &[pedida]).await;
     if let Some(confirmed) = report.confirmed.first() {
         earned.xbox_confirmed = true;
         earned.gamerscore = confirmed.gamerscore;
@@ -1548,19 +1807,68 @@ fn titles_file() -> std::path::PathBuf {
     std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Vitrine").join("xbox-titulos.json")
 }
 
+/// 0: o nome é o do jogo; 1: é o do jogo mais só edição ("GOTY Edition", "Voidheart
+/// Edition", "Remastered", "(PC)"); nada: é outro jogo.
+///
+/// OUTRO JOGO COM O MESMO COMEÇO NÃO VALE. Valia qualquer nome que começasse pelo do jogo,
+/// e ganhava o mais curto: "Hollow Knight" ia para "Hollow Knight: Silksong" (mais curto que
+/// "Hollow Knight: Voidheart Edition") assim que o dbox desse o SCID dele, e "Portal" para
+/// "Portal 2". A ponte então destrancava NA CONTINUAÇÃO, no Xbox e sem desfazer, as
+/// conquistas de mesmo nome: as duas Hollow Knight têm dez ("Protected", "Masked", "Steel
+/// Soul"...).
+fn nota_do_nome(nome: &str, wanted: &str) -> Option<u8> {
+    let normalizado = normalize(nome);
+    if normalizado == wanted { return Some(0); }
+    if wanted.len() < 4 || !normalizado.starts_with(wanted) { return None; }
+    sobra_do_nome(nome, wanted).filter(|sobra| so_edicao(sobra)).map(|_| 1)
+}
+
+/// O que sobra de `nome` depois do começo que, normalizado, é `wanted`.
+fn sobra_do_nome<'a>(nome: &'a str, wanted: &str) -> Option<&'a str> {
+    let mut feito = String::new();
+    for (i, ch) in nome.char_indices() {
+        if feito.len() >= wanted.len() { return (feito == wanted).then(|| &nome[i..]); }
+        feito.push_str(&normalize(ch.encode_utf8(&mut [0; 4])));
+    }
+    (feito == wanted).then_some("")
+}
+
+/// A sobra do nome é só edição do mesmo jogo, e não uma continuação ("2", "II") nem outro
+/// jogo ("Silksong", "Knights", "Still Alive").
+fn so_edicao(sobra: &str) -> bool {
+    const EDICAO: &[&str] = &["edition", "goty", "game", "of", "the", "year", "definitive", "complete", "deluxe",
+        "ultimate", "enhanced", "remastered", "remaster", "redux", "hd", "director", "directors", "s", "cut",
+        "anniversary", "special", "gold", "standard", "premium", "collector", "collectors", "digital", "legendary",
+        "windows", "win10", "pc", "xbox", "one", "series", "x", "for", "10"];
+    const CONTINUACAO: &[&str] = &["ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "xiii"];
+    let palavras: Vec<String> = sobra.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_lowercase).collect();
+    let Some(primeira) = palavras.first() else { return false };
+    if primeira.chars().all(|c| c.is_ascii_digit()) || CONTINUACAO.contains(&primeira.as_str()) { return false; }
+    // "Console Edition" é outro jogo (Rust, RimWorld, Don't Starve Together): outra lista
+    // de conquistas, feita para o console.
+    if palavras.iter().any(|p| p == "console") { return false; }
+    palavras.last().is_some_and(|p| p == "edition") || palavras.iter().all(|p| EDICAO.contains(&p.as_str()))
+}
+
 /// A melhor entrada da busca do dbox para este nome (normalizado), ou nada.
 pub(crate) fn pick_title(items: &[serde_json::Value], wanted: &str) -> Option<u64> {
-    let mut best: Option<(u8, usize, u64)> = None;
+    pick_title_nomeado(items, wanted).map(|(id, _)| id)
+}
+
+/// Como `pick_title`, com o nome da entrada escolhida.
+fn pick_title_nomeado(items: &[serde_json::Value], wanted: &str) -> Option<(u64, String)> {
+    let mut best: Option<(u8, usize, u64, &str)> = None;
     for it in items {
         if it["service_config_id"].as_str().is_none_or(str::is_empty) { continue; }
-        let name = normalize(it["name"].as_str().unwrap_or(""));
+        let bruto = it["name"].as_str().unwrap_or("");
+        let name = normalize(bruto);
         if name.contains("guide") || name.contains("walkthrough") { continue; }
-        let grade = if name == wanted { 0 } else if name.starts_with(wanted) && wanted.len() >= 4 { 1 } else { continue };
+        let Some(grade) = nota_do_nome(bruto, wanted) else { continue };
         // dbox devolve `title_id` em decimal depois do `normalise_title_ids` do xau.
         let Some(id) = it["title_id"].as_str().and_then(|t| t.parse::<u64>().ok()).or_else(|| it["title_id"].as_u64()) else { continue };
-        if best.is_none_or(|b| (grade, name.len()) < (b.0, b.1)) { best = Some((grade, name.len(), id)); }
+        if best.is_none_or(|b| (grade, name.len()) < (b.0, b.1)) { best = Some((grade, name.len(), id, bruto)); }
     }
-    best.map(|b| b.2)
+    best.map(|b| (b.2, b.3.to_string()))
 }
 
 /// O nome oficial de um appid na loja Steam (o do repack pode vir com sobras da fonte).
@@ -1572,16 +1880,31 @@ async fn steam_store_name(appid: u32) -> Option<String> {
 
 /// A loja escolhe pelo nome: jogo (não complemento), nome igual ou edição dele.
 pub(crate) fn pick_store_product(products: &[serde_json::Value], wanted: &str) -> Option<String> {
-    let mut best: Option<(u8, usize, String)> = None;
+    pick_store_product_nomeado(products, wanted).map(|(id, _)| id)
+}
+
+/// Como `pick_store_product`, com o nome do produto escolhido.
+fn pick_store_product_nomeado(products: &[serde_json::Value], wanted: &str) -> Option<(String, String)> {
+    candidatos_da_loja(products, wanted).into_iter().next()
+}
+
+/// Os produtos que servem, do melhor para o pior (sem repetir). VÁRIOS, E NÃO SÓ O
+/// MELHOR: a loja tem dois produtos com o mesmo nome em muitos jogos (Halo Infinite,
+/// Red Dead Redemption 2), e só um traz o `XboxTitleId`; ficar no primeiro dava "sem
+/// versão no Xbox" para jogos que estão lá.
+fn candidatos_da_loja(products: &[serde_json::Value], wanted: &str) -> Vec<(String, String)> {
+    let mut todos: Vec<(u8, usize, String, String)> = Vec::new();
     for p in products {
         if p["Type"].as_str() != Some("Game") { continue; }
-        let name = normalize(p["Title"].as_str().unwrap_or(""));
+        let bruto = p["Title"].as_str().unwrap_or("");
+        let name = normalize(bruto);
         if ["upgrade", "soundtrack", "artbook", "bundle", "pass"].iter().any(|w| name.contains(w)) { continue; }
-        let grade = if name == wanted { 0 } else if name.starts_with(wanted) && wanted.len() >= 4 { 1 } else { continue };
+        let Some(grade) = nota_do_nome(bruto, wanted) else { continue };
         let Some(id) = p["ProductId"].as_str() else { continue };
-        if best.as_ref().is_none_or(|b| (grade, name.len()) < (b.0, b.1)) { best = Some((grade, name.len(), id.to_string())); }
+        if !todos.iter().any(|t| t.2 == id) { todos.push((grade, name.len(), id.to_string(), bruto.to_string())); }
     }
-    best.map(|b| b.2)
+    todos.sort_by_key(|t| (t.0, t.1));
+    todos.into_iter().map(|t| (t.2, t.3)).collect()
 }
 
 /// O Xbox Title ID de um produto da loja, só se ele tem Xbox Live.
@@ -1594,22 +1917,41 @@ pub(crate) fn store_xbox_title(product: &serde_json::Value) -> Option<u64> {
 }
 
 /// `Err` quando a loja não respondeu: aí não se sabe se o jogo existe lá.
-async fn store_title(game: &str, wanted: &str) -> Result<Option<u64>, ()> {
+async fn store_title(game: &str, wanted: &str) -> Result<Option<(u64, String)>, ()> {
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().map_err(|_| ())?;
-    let query: String = game.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
-    let suggest: serde_json::Value = http
-        .get("https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest")
-        .query(&[("market", "US"), ("languages", "en-US"), ("query", query.split_whitespace().collect::<Vec<_>>().join(" ").as_str()), ("productFamilyNames", "Games")])
-        .send().await.map_err(|_| ())?.json().await.map_err(|_| ())?;
-    let Some(resultados) = suggest["Results"].as_array() else { return Ok(None) };
-    let products: Vec<serde_json::Value> = resultados.iter()
-        .flat_map(|r| r["Products"].as_array().cloned().unwrap_or_default()).collect();
-    let Some(id) = pick_store_product(&products, wanted) else { return Ok(None) };
-    let details: serde_json::Value = http
-        .get("https://displaycatalog.mp.microsoft.com/v7.0/products")
-        .query(&[("bigIds", id.as_str()), ("market", "US"), ("languages", "en-US")])
-        .send().await.map_err(|_| ())?.json().await.map_err(|_| ())?;
-    Ok(details["Products"].get(0).and_then(store_xbox_title))
+    /* O NOME INTEIRO, DEPOIS O COMEÇO, DEPOIS A PRIMEIRA PALAVRA: a busca da loja não acha
+     * "Diablo IV" nem "Titanfall 2" porque lá os nomes são "Diablo® IV" e "Titanfall® 2",
+     * mas acha pelo começo. A escolha continua pela nota do nome, que recusa continuação. */
+    let limpo = |t: &str| t.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect::<String>()
+        .split_whitespace().collect::<Vec<_>>().join(" ");
+    let inteiro = limpo(game);
+    let comeco = limpo(game.split([':', '-', '–']).next().unwrap_or(game));
+    let primeira = inteiro.split_whitespace().next().unwrap_or("").to_string();
+    let mut feitas: Vec<String> = Vec::new();
+    for query in [inteiro, comeco, primeira] {
+        if query.chars().count() < 3 || feitas.contains(&query) { continue; }
+        feitas.push(query.clone());
+        let suggest: serde_json::Value = http
+            .get("https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest")
+            .query(&[("market", "US"), ("languages", "en-US"), ("query", query.as_str()), ("productFamilyNames", "Games")])
+            .send().await.map_err(|_| ())?.json().await.map_err(|_| ())?;
+        let products: Vec<serde_json::Value> = suggest["Results"].as_array().into_iter().flatten()
+            .flat_map(|r| r["Products"].as_array().cloned().unwrap_or_default()).collect();
+        let candidatos: Vec<(String, String)> = candidatos_da_loja(&products, wanted).into_iter().take(6).collect();
+        if candidatos.is_empty() { continue; }
+        let ids = candidatos.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(",");
+        let details: serde_json::Value = http
+            .get("https://displaycatalog.mp.microsoft.com/v7.0/products")
+            .query(&[("bigIds", ids.as_str()), ("market", "US"), ("languages", "en-US")])
+            .send().await.map_err(|_| ())?.json().await.map_err(|_| ())?;
+        // Na ordem da nota, o primeiro que tem título do Xbox.
+        for (id, nome) in &candidatos {
+            let titulo = details["Products"].as_array().into_iter().flatten()
+                .find(|p| p["ProductId"].as_str() == Some(id.as_str())).and_then(store_xbox_title);
+            if let Some(t) = titulo { return Ok(Some((t, nome.clone()))); }
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) async fn resolve_title(game: &str) -> Option<u64> {
@@ -1629,6 +1971,57 @@ async fn procurar_titulo(game: &str) -> Result<Option<u64>, ()> {
     if let Some(&(id, when)) = cache.get(&wanted) {
         if id != 0 || now.saturating_sub(when) < 7 * 24 * 3600 { return Ok((id != 0).then_some(id)); }
     }
+    let found = buscar_titulo(game, &wanted).await?.map(|(id, _)| id);
+    cache.insert(wanted, (found.unwrap_or(0), now));
+    if let Ok(bytes) = serde_json::to_vec(&cache) { let _ = crate::update_store::atomic(&file, &bytes); }
+    Ok(found)
+}
+
+/// O nome sem a edição de PC no fim: "Batman: Arkham City - Game of the Year Edition" →
+/// "Batman: Arkham City", "Mafia II (Classic)" → "Mafia II". O Xbox costuma ter o jogo com
+/// o nome curto, e a nota do nome só aceita edição a mais do lado do Xbox. Só sai palavra
+/// de edição, e com uma forte entre elas: "Mega Man X" fica como está.
+fn sem_edicao(nome: &str) -> Option<String> {
+    const EDICAO: &[&str] = &["edition", "goty", "game", "of", "the", "year", "definitive", "complete", "deluxe",
+        "ultimate", "enhanced", "remastered", "remaster", "redux", "hd", "director", "directors", "s", "cut",
+        "anniversary", "special", "gold", "standard", "premium", "collector", "collectors", "legendary"];
+    const FORTE: &[&str] = &["edition", "goty", "year", "definitive", "complete", "deluxe", "ultimate", "enhanced",
+        "remastered", "remaster", "redux", "cut", "anniversary", "gold", "legendary", "premium", "collectors"];
+    let mut base = nome.trim().to_string();
+    // Parênteses no fim: "(2009)", "(Classic)", "(Retired)".
+    while base.ends_with(')') {
+        let Some(i) = base.rfind('(') else { break };
+        base = base[..i].trim_end().to_string();
+    }
+    let palavras: Vec<(usize, String)> = base.match_indices(|c: char| c.is_alphanumeric()).fold(Vec::<(usize, String)>::new(), |mut v, (i, c)| {
+        match v.last_mut() { Some((ini, p)) if ini.saturating_add(p.len()) == i => p.push_str(c), _ => v.push((i, c.to_string())) }
+        v
+    }).into_iter().map(|(i, p)| (i, p.to_lowercase())).collect();
+    // O começo mais curto cujo resto é todo edição (com uma palavra forte).
+    for k in 1..palavras.len() {
+        let resto = &palavras[k..];
+        // Resto começando em "Edition": a palavra antes é o nome da edição ("Emperor Edition").
+        if resto[0].1 == "edition" { continue; }
+        if resto.iter().all(|(_, p)| EDICAO.contains(&p.as_str())) && resto.iter().any(|(_, p)| FORTE.contains(&p.as_str())) {
+            base = base[..palavras[k].0].trim_end_matches(|c: char| !c.is_alphanumeric()).to_string();
+            break;
+        }
+    }
+    (base != nome.trim() && normalize(&base).len() >= 4).then_some(base)
+}
+
+/// A busca em si, sem o cache: o título e o nome com que casou (do dbox ou da loja).
+/// Sem nada pelo nome inteiro, tenta de novo pelo nome sem a edição de PC.
+async fn buscar_titulo(game: &str, wanted: &str) -> Result<Option<(u64, String)>, ()> {
+    let achado = buscar_titulo_pelo_nome(game, wanted).await?;
+    if achado.is_some() { return Ok(achado); }
+    match sem_edicao(game) {
+        Some(base) => buscar_titulo_pelo_nome(&base, &normalize(&base)).await,
+        None => Ok(None),
+    }
+}
+
+async fn buscar_titulo_pelo_nome(game: &str, wanted: &str) -> Result<Option<(u64, String)>, ()> {
     let dbox = xau_core::dbox::DBoxClient::new().map_err(|_| ())?;
     // Sem pontuação, e só o começo do nome: o dbox procura texto, e "Sekiro:
     // Shadows..." não acha "Sekiro: Shadows ... - GOTY Edition".
@@ -1642,8 +2035,8 @@ async fn procurar_titulo(game: &str) -> Result<Option<u64>, ()> {
         if query.chars().count() < 3 { continue; }
         match dbox.search(&query).await {
             Ok(v) => {
-                if let Some(id) = pick_title(v["items"].as_array().map(Vec::as_slice).unwrap_or(&[]), &wanted) {
-                    found = Some(id);
+                if let Some(achado) = pick_title_nomeado(v["items"].as_array().map(Vec::as_slice).unwrap_or(&[]), wanted) {
+                    found = Some(achado);
                     break;
                 }
             }
@@ -1654,7 +2047,7 @@ async fn procurar_titulo(game: &str) -> Result<Option<u64>, ()> {
      * em 2025 e lá só existe a trilha sonora). A fonte que nunca atrasa é o
      * catálogo da própria Microsoft Store: o produto traz `XboxTitleId`. */
     if found.is_none() {
-        match store_title(game, &wanted).await {
+        match store_title(game, wanted).await {
             Ok(achado) => found = achado,
             Err(()) => respondeu = false,
         }
@@ -1662,8 +2055,6 @@ async fn procurar_titulo(game: &str) -> Result<Option<u64>, ()> {
     if found.is_none() && !respondeu {
         return Err(());
     }
-    cache.insert(wanted, (found.unwrap_or(0), now));
-    let _ = std::fs::write(&file, serde_json::to_vec(&cache).unwrap_or_default());
     Ok(found)
 }
 
@@ -1949,11 +2340,17 @@ async fn sync_from_steam(
     };
 
     let total = unlocked.len();
+    /* DUAS DA STEAM NO MESMO PAR DO XBOX (o nome em português de uma é o em inglês da outra,
+     * ou nomes repetidos na Steam) VÃO UMA VEZ, como o `planejar` já contava: eram duas idas
+     * ao Xbox (meio minuto cada nos jogos por eventos), "2 destrancadas" de uma conquista só e
+     * dois avisos dela. */
+    let mut vistas = std::collections::HashSet::new();
     for (done, (name, ingles)) in unlocked.iter().enumerate() {
         let Some(target) = achar_no_xbox(&by_name, name, ingles.as_deref()) else {
             report.unmatched.push(name.clone());
             continue;
         };
+        if !vistas.insert(target.id.clone()) { continue; }
 
         // Já obtida lá não vira uma ida à rede. É o caso comum de quem
         // sincroniza duas vezes, e escrever de novo não muda nada.
@@ -2020,6 +2417,14 @@ fn achar_no_xbox<'a>(
     }
 }
 
+/// O nome no Xbox da conquista deste número, quando o nome é só dela (o casamento de
+/// `sync_from_steam` é pelo nome: nome repetido levaria a outra, então não vale).
+fn nome_do_numero(list: &[Achievement], id: &str) -> Option<String> {
+    let a = list.iter().find(|a| a.id == id)?;
+    let nome = normalize(&a.name);
+    (!nome.is_empty() && list.iter().filter(|b| normalize(&b.name) == nome).count() == 1).then(|| a.name.clone())
+}
+
 fn unique_achievement_names(list: &[Achievement]) -> std::collections::HashMap<String, Option<&Achievement>> {
     let mut result = std::collections::HashMap::new();
     for achievement in list {
@@ -2035,6 +2440,71 @@ fn unique_achievement_names(list: &[Achievement]) -> std::collections::HashMap<S
 #[cfg(test)]
 mod bridge_regressions {
     use super::*;
+
+    /// A conta que entra com o jogo já aberto liga a presença e o vigia dele, com linha de
+    /// base nova; sem jogo, nada liga. Nada sai para a rede: as tarefas nascem num runtime
+    /// de uma thread que nunca chega a rodá-las.
+    #[test]
+    fn a_conta_que_entra_com_o_jogo_aberto_liga_presenca_e_vigia() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (session, worker) = (sessao_de_teste(), trabalhador_de_teste());
+            let mut presence = crate::presence::Vigia::new();
+            let mut tarefa = None;
+            let mut vigiado = None;
+            religar_jogo(&worker, &session, &mut presence, None, &mut vigiado, &mut tarefa);
+            assert!(presence.batendo().is_none() && tarefa.is_none(), "sem jogo aberto, nada liga");
+
+            let velha: Arc<Mutex<crate::achievement_watch::Delta>> = Arc::default();
+            velha.lock().unwrap().observe([("a".to_string(), true)]);
+            vigiado = Some((42, velha.clone()));
+            religar_jogo(&worker, &session, &mut presence, Some(42), &mut vigiado, &mut tarefa);
+            assert_eq!(presence.batendo(), Some(42), "a presença do jogo aberto liga");
+            assert!(tarefa.is_some(), "o vigia do título liga");
+            let (titulo, nova) = vigiado.clone().unwrap();
+            assert_eq!(titulo, 42);
+            assert!(!Arc::ptr_eq(&nova, &velha), "linha de base nova: a conta pode ser outra");
+            if let Some(t) = tarefa.take() { t.abort(); }
+            presence.parar();
+        });
+    }
+
+    #[test]
+    fn lista_vazia_nao_zera_as_contagens_do_jogo() {
+        let mut games = vec![Entry { title_id: 42, unlocked: 12, total: 50, ..Default::default() }];
+        contar_no_jogo(&mut games, 42, &[]);
+        assert_eq!((games[0].unlocked, games[0].total), (12, 50), "a consulta que falhou não apaga nada");
+        let lista = vec![Achievement { id: "1".into(), unlocked: true, ..Default::default() }, Achievement { id: "2".into(), ..Default::default() }];
+        contar_no_jogo(&mut games, 42, &lista);
+        assert_eq!((games[0].unlocked, games[0].total), (1, 2));
+    }
+
+    /// Uma sessão que nunca vai à rede nos testes (o token não vale nada).
+    fn sessao_de_teste() -> Session {
+        let client = XboxClient::new(XboxClientOptions { xauth: "XBL3.0 x=0;teste".into(), ..Default::default() }).unwrap();
+        Session { client: Arc::new(client), xuid: "2533274800000000".into() }
+    }
+
+    fn trabalhador_de_teste() -> Arc<Shared> {
+        Arc::new(Shared { rt: Mutex::new(None), icones: Mutex::new(None), version: AtomicU64::new(0),
+            snapshot: Mutex::new(Snapshot::default()), notifications: Mutex::new(Default::default()), ponte: Mutex::new(Default::default()) })
+    }
+
+    /// Duas da Steam que caem na mesma do Xbox contam (e vão) uma vez, como no plano. A do
+    /// Xbox já está obtida: nada sai para a rede.
+    #[test]
+    fn duas_da_steam_no_mesmo_par_do_xbox_contam_uma_vez() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (session, worker) = (sessao_de_teste(), trabalhador_de_teste());
+            let mut index = std::collections::HashMap::new();
+            index.insert(42u64, vec![Achievement { id: "7".into(), name: "Lab Rat".into(), unlocked: true, ..Default::default() }]);
+            let pedidas = vec![("Rato de Laboratório".to_string(), Some("Lab Rat".to_string())), ("Lab Rat".to_string(), None)];
+            let r = sync_from_steam(&worker, &session, &index, 42, &pedidas).await;
+            assert_eq!((r.already, r.confirmed.len(), r.unmatched.len()), (1, 1, 0));
+            assert_eq!(planejar(&index[&42], &pedidas), PlanoSync { ja: 1, ..Default::default() });
+        });
+    }
 
     fn ganha(chave: &str) -> crate::achievement_watch::Earned {
         crate::achievement_watch::Earned { key: chave.into(), title: "Primeira vitória".into(), description: String::new(), icon_url: String::new(),
@@ -2118,6 +2588,58 @@ mod titulo_por_nome {
         assert_eq!(pick_title(&items, &normalize("Sekiro: Shadows Die Twice")), Some(790047319));
         assert_eq!(pick_title(&items, &normalize("Cuphead")), Some(623325843));
         assert_eq!(pick_title(&items, &normalize("Batman: Arkham Asylum GOTY Edition")), None);
+        assert_eq!(sem_edicao("Batman: Arkham City - Game of the Year Edition").as_deref(), Some("Batman: Arkham City"));
+        assert_eq!(sem_edicao("Grand Theft Auto IV: The Complete Edition").as_deref(), Some("Grand Theft Auto IV"));
+        assert_eq!(sem_edicao("The Elder Scrolls IV: Oblivion Game of the Year Edition (2009)").as_deref(), Some("The Elder Scrolls IV: Oblivion"));
+        assert_eq!(sem_edicao("Mafia II (Classic)").as_deref(), Some("Mafia II"));
+        assert_eq!(sem_edicao("Tomb Raider Game of the Year").as_deref(), Some("Tomb Raider"));
+        assert_eq!(sem_edicao("Deus Ex: Human Revolution - Director's Cut").as_deref(), Some("Deus Ex: Human Revolution"));
+        assert_eq!(sem_edicao("Mega Man X"), None);
+        let info = |t: &str| crate::conquistas_extra::Info { title: t.into(), description: String::new(), icon: String::new(), hidden: false };
+        let xb = |t: &str| Achievement { name: t.into(), ..Default::default() };
+        let steam: std::collections::HashMap<String, crate::conquistas_extra::Info> =
+            ["First Blood", "Tank Ace", "Sniper", "Survivor", "Completionist", "Medal A", "Medal B"].iter().enumerate().map(|(i, t)| (i.to_string(), info(t))).collect();
+        let outro: Vec<Achievement> = ["First Blood", "Completionist", "Rookie", "Veteran", "Hero", "Legend", "Champion"].iter().map(|t| xb(t)).collect();
+        assert_eq!(conquistas_batem(&steam, &outro), Some(false), "2 nomes genéricos de 7 não fazem o mesmo jogo");
+        let mesmo: Vec<Achievement> = ["First Blood", "Tank Ace", "Sniper", "Other"].iter().map(|t| xb(t)).collect();
+        assert_eq!(conquistas_batem(&steam, &mesmo), Some(true));
+        assert_eq!(conquistas_batem(&steam, &[]), None, "lista vazia não prova nada");
+        assert_eq!(sem_edicao("Halo Infinite"), None);
+        assert_eq!(sem_edicao("Total War: ROME II - Emperor Edition"), None, "edição com nome próprio fica");
+    }
+
+    /// Outro jogo com o mesmo começo de nome não vale: só a edição do mesmo jogo. Os nomes
+    /// são os da busca do dbox (o Silksong com o SCID que ainda falta lá).
+    #[test]
+    fn a_continuacao_nao_passa_por_edicao() {
+        let items: Vec<serde_json::Value> = serde_json::from_str(r#"[
+            {"title_id":"1668241504","name":"Hollow Knight: Silksong","service_config_id":"00000000-0000-0000-0000-0000636f5860"},
+            {"title_id":"2059211995","name":"Hollow Knight: Voidheart Edition","service_config_id":"00000000-0000-0000-0000-00007abd14db"},
+            {"title_id":"1","name":"Portal Knights","service_config_id":"a"},
+            {"title_id":"2","name":"Portal 2","service_config_id":"b"},
+            {"title_id":"3","name":"Portal: Still Alive","service_config_id":"c"},
+            {"title_id":"4","name":"Hades' Star: DARK NEBULA","service_config_id":"d"},
+            {"title_id":"5","name":"Fallout 76 B.E.T.A.","service_config_id":"e"},
+            {"title_id":"6","name":"Fallout 76 - PC","service_config_id":"f"},
+            {"title_id":"7","name":"Dark Souls II: Scholar of the First Sin","service_config_id":"g"},
+            {"title_id":"8","name":"Halo 3: ODST Campaign Edition","service_config_id":"h"},
+            {"title_id":"9","name":"NieR:Automata BECOME AS GODS Edition","service_config_id":"i"},
+            {"title_id":"10","name":"Hades™ II","service_config_id":"j"}
+        ]"#).unwrap();
+        assert_eq!(pick_title(&items, &normalize("Hollow Knight")), Some(2059211995));
+        assert_eq!(pick_title(&items, &normalize("Portal")), None);
+        assert_eq!(pick_title(&items, &normalize("Hades")), None);
+        assert_eq!(pick_title(&items, &normalize("Fallout 76")), Some(6));
+        assert_eq!(pick_title(&items, &normalize("Dark Souls")), None);
+        assert_eq!(pick_title(&items, &normalize("Halo")), None);
+        assert_eq!(pick_title(&items, &normalize("NieR:Automata™")), Some(9));
+        let produtos: Vec<serde_json::Value> = serde_json::from_str(r#"[
+            {"ProductId":"A","Title":"Portal Knights","Type":"Game"},
+            {"ProductId":"B","Title":"Hollow Knight: Silksong","Type":"Game"},
+            {"ProductId":"C","Title":"Hollow Knight: Voidheart Edition","Type":"Game"}
+        ]"#).unwrap();
+        assert_eq!(pick_store_product(&produtos, &normalize("Portal")), None);
+        assert_eq!(pick_store_product(&produtos, &normalize("Hollow Knight")).as_deref(), Some("C"));
     }
 
     #[test]

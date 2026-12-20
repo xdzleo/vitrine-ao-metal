@@ -98,7 +98,9 @@ fn iso_list(f: &mut File, lba: u64, size: u64, dir: &Path, depth: u32, out: &mut
         let nl = d[i + 32] as usize;
         let raw = &d[i + 33..(i + 33 + nl).min(d.len())];
         let (start, sz, flags) = (u32le(&d, i + 2), u32le(&d, i + 10), d[i + 25]);
-        if !(nl == 1 && (raw[0] == 0 || raw[0] == 1)) {
+        // `first`: num registro curto de uma imagem estragada o nome chega vazio, e `raw[0]`
+        // derrubava o Tungsten.
+        if !(nl == 1 && matches!(raw.first(), Some(0 | 1))) {
             let name = String::from_utf8_lossy(raw).split(';').next().unwrap_or("").to_string();
             if let Some(n) = safe(&name) {
                 let p = dir.join(&n);
@@ -274,6 +276,27 @@ mod tests {
         unpack(&iso, "iso9660", &out, &|_, _| {}, &|| false).unwrap();
         assert_eq!(std::fs::read(out.join("SYSTEM.CNF")).unwrap(), b"BOOT");
         assert_eq!(std::fs::read(out.join("DATA/X.BIN")).unwrap(), b"ok");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Imagem estragada: um registro que acaba bem no fim da pasta, com nome de um byte que
+    /// não está lá. Antes `raw[0]` derrubava o Tungsten (panic = abort).
+    #[test]
+    fn imagem_estragada_nao_derruba() {
+        let d = std::env::temp_dir().join(format!("vitrine-iso-ruim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut img = vec![0u8; 20 * 2048];
+        let pvd = 16 * 2048;
+        img[pvd] = 1;
+        img[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+        img[pvd + 156 + 2..pvd + 156 + 6].copy_from_slice(&18u32.to_le_bytes());
+        img[pvd + 156 + 10..pvd + 156 + 14].copy_from_slice(&33u32.to_le_bytes());
+        img[18 * 2048] = 33;
+        img[18 * 2048 + 32] = 1;
+        let iso = d.join("ruim.iso");
+        std::fs::write(&iso, img).unwrap();
+        assert_eq!(size(&iso, "iso9660").unwrap(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

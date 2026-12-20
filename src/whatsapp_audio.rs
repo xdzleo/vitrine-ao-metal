@@ -18,7 +18,7 @@
 //! com fone de ouvido, nada disso entra em ação.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Sample, SampleFormat, I24, U24};
-use ringbuf::traits::{Consumer as _, Producer as _, Split as _};
+use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split as _};
 use ringbuf::HeapRb;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -330,7 +330,10 @@ pub fn alto_falante_estereo() -> Resultado<async_channel::Sender<Vec<i16>>> {
                     junto.push(*l);
                     junto.push(*r);
                 }
-                let _ = prod.push_slice(&junto);
+                // Anel quase cheio: entra só um número par de amostras. Cortar no meio
+                // de um par deixaria esquerda e direita trocadas até o fim.
+                let cabe = prod.vacant_len() & !1;
+                let _ = prod.push_slice(&junto[..junto.len().min(cabe)]);
             }
             acabou.store(true, Ordering::Relaxed);
         });

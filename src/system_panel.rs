@@ -268,6 +268,9 @@ impl Service {
                     }
                     Command::Display(mode) => {
                         let previous = crate::display_mode::current();
+                        // O supervisor é outro processo: a tela do console vai junto, senão a
+                        // troca caía na principal do Windows (e a lista era da do console).
+                        let tela = crate::display_mode::device_name();
                         let result = std::env::current_exe()
                             .and_then(|_p| {
                                 std::process::Command::new(crate::update_store::helper())
@@ -277,6 +280,7 @@ impl Service {
                                         &mode.height.to_string(),
                                         &mode.hz.to_string(),
                                     ])
+                                    .args((!tela.is_empty()).then_some(tela))
                                     .creation_flags(0x08000000)
                                     .spawn()
                             })

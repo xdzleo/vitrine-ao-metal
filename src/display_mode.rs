@@ -43,29 +43,66 @@ fn device() -> Vec<u16> {
 fn name(device: &[u16]) -> PCWSTR {
     if device.is_empty() { PCWSTR::null() } else { PCWSTR(device.as_ptr()) }
 }
+/// O nome GDI da tela que as funções abaixo mudam (`\\.\DISPLAY2`), vazio na principal.
+/// A escolha vale só neste processo: o supervisor, que mostra a confirmação e aplica o
+/// modo, recebe o nome pela linha de comando (`--display-preview`).
+pub fn device_name() -> String {
+    let d = device();
+    String::from_utf16_lossy(&d[..d.len().saturating_sub(1)])
+}
+/// Onde está essa tela na área de trabalho: a confirmação abre nela, e não na principal.
+pub fn rect() -> Option<RECT> {
+    unsafe extern "system" fn visitar(monitor: HMONITOR, _: HDC, _: *mut RECT, dados: LPARAM) -> BOOL {
+        let (alvo, achado) = &mut *(dados.0 as *mut (String, Option<RECT>));
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            let fim = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+            let e_ela = if alvo.is_empty() {
+                info.monitorInfo.dwFlags & windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY != 0
+            } else {
+                String::from_utf16_lossy(&info.szDevice[..fim]).eq_ignore_ascii_case(alvo)
+            };
+            if e_ela {
+                *achado = Some(info.monitorInfo.rcMonitor);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut dados: (String, Option<RECT>) = (device_name(), None);
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(visitar), LPARAM(&mut dados as *mut _ as isize));
+    }
+    dados.1
+}
 pub fn current() -> Result<Mode, String> {
+    current_on(&device())
+}
+fn current_on(device: &[u16]) -> Result<Mode, String> {
     unsafe {
         let mut dm = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        let device = device();
-        if !EnumDisplaySettingsW(name(&device), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+        if !EnumDisplaySettingsW(name(device), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
             return Err("Não foi possível ler a tela principal".into());
         }
         Ok(mode(&dm))
     }
 }
 fn enumerate() -> Vec<DEVMODEW> {
+    enumerate_on(&device())
+}
+fn enumerate_on(device: &[u16]) -> Vec<DEVMODEW> {
     unsafe {
         let mut all = Vec::new();
-        let device = device();
         for index in 0..4096 {
             let mut dm = DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 ..Default::default()
             };
-            if !EnumDisplaySettingsW(name(&device), ENUM_DISPLAY_SETTINGS_MODE(index), &mut dm)
+            if !EnumDisplaySettingsW(name(device), ENUM_DISPLAY_SETTINGS_MODE(index), &mut dm)
                 .as_bool()
             {
                 break;
@@ -88,15 +125,17 @@ pub fn list() -> Vec<Mode> {
     modes
 }
 pub fn apply(value: Mode, flags: CDS_TYPE) -> Result<(), String> {
-    let mut dm = enumerate()
+    apply_on(&device(), value, flags)
+}
+fn apply_on(device: &[u16], value: Mode, flags: CDS_TYPE) -> Result<(), String> {
+    let mut dm = enumerate_on(device)
         .into_iter()
         .find(|dm| mode(dm) == value)
         .ok_or("O modo deixou de estar disponível no monitor")?;
     // Trocar o modo não muda o lugar da tela no arranjo.
     dm.dmFields &= !DM_POSITION;
-    let device = device();
     let result = unsafe {
-        ChangeDisplaySettingsExW(name(&device), Some(&dm), HWND::default(), flags, None)
+        ChangeDisplaySettingsExW(name(device), Some(&dm), HWND::default(), flags, None)
     };
     if result == DISP_CHANGE_SUCCESSFUL {
         Ok(())
@@ -122,6 +161,16 @@ fn lock() -> Result<File, String> {
         .open(dir.join("display.lock"))
         .map_err(|_| "Outra alteração de tela está em andamento".into())
 }
+/// O modo a restaurar e EM QUAL TELA: sem a tela, quem recuperava depois de uma queda
+/// aplicava o modo antigo da TV na tela atual do processo — a principal, se a TV não
+/// estava ligada nessa hora. O arquivo antigo (só o modo) ainda é lido.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Pendente {
+    #[serde(flatten)]
+    mode: Mode,
+    #[serde(default)]
+    device: String,
+}
 pub fn recover() {
     let path = dir().join("display-pending.json");
     if !path.exists() {
@@ -132,8 +181,13 @@ pub fn recover() {
     };
     if let Ok(bytes) = std::fs::read(&path) {
         if bytes.len() < 4096 {
-            if let Ok(mode) = serde_json::from_slice::<Mode>(&bytes) {
-                if apply(mode, CDS_TYPE(0)).is_ok() {
+            if let Ok(p) = serde_json::from_slice::<Pendente>(&bytes) {
+                let alvo: Vec<u16> = if p.device.is_empty() {
+                    device()
+                } else {
+                    p.device.encode_utf16().chain(std::iter::once(0)).collect()
+                };
+                if apply_on(&alvo, p.mode, CDS_TYPE(0)).is_ok() {
                     let _ = std::fs::remove_file(path);
                 }
             }
@@ -150,7 +204,8 @@ impl Preview {
         let held = lock()?;
         let old = current()?;
         apply(value, CDS_TEST)?;
-        let bytes = serde_json::to_vec(&old).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&Pendente { mode: old, device: device_name() })
+            .map_err(|e| e.to_string())?;
         let mut file =
             File::create(dir().join("display-pending.json")).map_err(|e| e.to_string())?;
         file.write_all(&bytes)
@@ -177,5 +232,25 @@ impl Drop for Preview {
         if !self.kept && apply(self.old, CDS_TYPE(0)).is_ok() {
             let _ = std::fs::remove_file(dir().join("display-pending.json"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn o_pendente_guarda_a_tela_e_le_o_formato_antigo() {
+        let novo = serde_json::to_vec(&Pendente {
+            mode: Mode { width: 3840, height: 2160, hz: 60 },
+            device: r"\\.\DISPLAY2".into(),
+        })
+        .unwrap();
+        let p: Pendente = serde_json::from_slice(&novo).unwrap();
+        assert_eq!(p.mode, Mode { width: 3840, height: 2160, hz: 60 });
+        assert_eq!(p.device, r"\\.\DISPLAY2", "a recuperação volta na tela certa");
+        let antigo: Pendente = serde_json::from_slice(br#"{"width":1920,"height":1080,"hz":60}"#).unwrap();
+        assert_eq!(antigo.mode, Mode { width: 1920, height: 1080, hz: 60 });
+        assert!(antigo.device.is_empty(), "o arquivo de antes fica na tela atual");
     }
 }

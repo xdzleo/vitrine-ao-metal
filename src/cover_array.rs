@@ -907,6 +907,10 @@ impl CoverArray {
          * não vale — e a resposta tem que vir do número, não da reputação da
          * tecnologia. */
         let mut read_ticks = 0u64;
+        /* O PRIMEIRO LOTE, e não "nenhuma subiu ainda": um lote inteiro de capas que não
+         * deu para ler também passa o recurso para "pronto para leitura", e o seguinte
+         * mentiria o estado de partida da barreira. */
+        let mut primeiro_lote = true;
 
         while !self.queued.is_empty() && self.next_slice < self.capacity {
             let batch: Vec<(String, PathBuf)> = self
@@ -918,7 +922,7 @@ impl CoverArray {
             list.Reset(&allocator, None)?;
             list.ResourceBarrier(&[crate::barrier(
                 &texture,
-                if uploaded == 0 {
+                if primeiro_lote {
                     // O recurso nasce em comum; so depois do primeiro lote ele
                     // esta em "pronto para leitura".
                     D3D12_RESOURCE_STATE_COMMON
@@ -927,6 +931,7 @@ impl CoverArray {
                 },
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
+            primeiro_lote = false;
 
             let mut in_batch = 0usize;
             for (stem, path) in batch {

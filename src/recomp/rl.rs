@@ -875,15 +875,11 @@ fn achar_instalado(p: &Port, dir: &Path, dito: &str) -> Option<PathBuf> {
 
 /* ----------------------------------------------------------- rodar */
 
+/// O programa, `.cmd` e `.bat` inclusive: a biblioteca do Rust já os abre pelo `cmd.exe` com
+/// as aspas que ele entende. O `cmd /c "<script>" "<argumento>"` montado à mão perdia as aspas
+/// quando o script e um argumento tinham espaço (`C:\Users\Maria Silva\...`), e nada abria.
 fn comando(programa: &Path) -> tokio::process::Command {
-    let ext = extensao(&programa.to_string_lossy());
-    if matches!(ext.as_str(), "cmd" | "bat") {
-        let mut c = tokio::process::Command::new("cmd");
-        c.arg("/c").arg(programa);
-        c
-    } else {
-        tokio::process::Command::new(programa)
-    }
+    tokio::process::Command::new(programa)
 }
 
 /// O instalador ou o setup do próprio projeto, com a janela dele, até fechar.
@@ -914,7 +910,7 @@ pub(super) fn linha_de_progresso(l: &str) -> Option<(f32, String)> {
 
 /// O `prepare` do projeto: sem janela, com as linhas de andamento na saída.
 async fn rodar_preparo(prep: &Inicio, dir: &Path, copia: &str, chave: &str, log: &Path, ev: &mpsc::UnboundedSender<Ev>) -> Result<(), String> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::io::BufReader;
     let programa = prep.program.iter().filter_map(|x| rel(x)).map(|r| dir.join(r)).find(|x| x.is_file())
         .ok_or_else(|| format!("O pacote não tem o programa de preparo ({}).", prep.program.join(", ")))?;
     let mut cmd = comando(&programa);
@@ -935,9 +931,9 @@ async fn rodar_preparo(prep: &Inicio, dir: &Path, copia: &str, chave: &str, log:
     let motivo = std::sync::Arc::new(std::sync::Mutex::new((String::new(), String::new())));
     let ler = |fluxo: Box<dyn tokio::io::AsyncRead + Unpin + Send>, chave: String, ev: mpsc::UnboundedSender<Ev>, log: PathBuf, motivo: std::sync::Arc<std::sync::Mutex<(String, String)>>| async move {
         use std::io::Write;
-        let mut linhas = BufReader::new(fluxo).lines();
+        let (mut leitor, mut buf) = (BufReader::new(fluxo), Vec::new());
         let mut arq = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
-        while let Ok(Some(l)) = linhas.next_line().await {
+        while let Some(l) = super::proxima_linha(&mut leitor, &mut buf).await {
             if let Some(a) = arq.as_mut() {
                 let _ = writeln!(a, "{l}");
             }
@@ -1158,6 +1154,23 @@ pub(super) async fn instalar(p: &Port, copia: &str, dir: &Path, chave: &str, ev:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O preparo em `.cmd` numa pasta com espaço, recebendo um caminho com espaço (a pessoa
+    /// "Maria Silva"): `cmd /c "<script>" "<cópia>"` tirava as aspas erradas e não abria nada.
+    #[test]
+    fn script_com_espacos_recebe_o_argumento_inteiro() {
+        let d = std::env::temp_dir().join(format!("vitrine rl cmd {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let script = d.join("preparar jogo.cmd");
+        std::fs::write(&script, "@echo off\r\n> \"%~dp0saida.txt\" echo [%~1]\r\n").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ok = rt.block_on(async { comando(&script).arg(r"C:\Users\Maria Silva\roms\jogo.z64").status().await.unwrap().success() });
+        let saida = std::fs::read_to_string(d.join("saida.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(ok, "o script não rodou");
+        assert_eq!(saida.trim(), r"[C:\Users\Maria Silva\roms\jogo.z64]");
+    }
 
     const AMOSTRA: &str = r#"{"origins":[{"id":"n64","name":"Nintendo 64"},{"id":"switch2","name":"Nintendo Switch 2"}],"apps":[
       {"id":"hookshot","name":"Hookshot","game":"The Legend of Zelda: Ocarina of Time","origin":"switch2","repo":"NotRexed/Hookshot","version":"2.1.0","tag":"v2.1.0",

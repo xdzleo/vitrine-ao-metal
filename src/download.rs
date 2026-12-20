@@ -528,6 +528,9 @@ struct Mundo {
     conta: String,
     status: String,
     device: Option<debrid::Device>,
+    /// Até quando (em `agora`) o código de entrada vale. Vencido, ele sai da tela: antes, o
+    /// código morto ficava ali e o relógio perguntava ao Real-Debrid para sempre.
+    device_ate: u64,
     /// A espera do disco cheio, dobrando por volume.
     espera_disco: u64,
     /// Os que terminaram e ainda não foram entregues à biblioteca.
@@ -616,6 +619,7 @@ impl Mundo {
             rd_checked:false,
             status: String::new(),
             device: None,
+            device_ate: 0,
             espera_disco: ESPERA_DISCO_S,
             prontos_pendentes: Vec::new(),
             dona_da_fila: true,
@@ -1051,7 +1055,8 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             fracao,
             cor,
             arquivos: (
-                job.atual().map(|i| i as u8 + 1).unwrap_or(0),
+                // `i as u8 + 1` estourava com o arquivo 256 em diante (pânico no debug, 0 no release).
+                job.atual().map(|i| (i + 1).min(255) as u8).unwrap_or(0),
                 job.slots.len().min(255) as u8,
             ),
         });
@@ -2228,6 +2233,7 @@ async fn iniciar_device(mundo: &mut Mundo) {
     match debrid::device_code(&http).await {
         Ok(device) => {
             mundo.status = "digite o código no telefone".into();
+            mundo.device_ate = mundo.agora() + device.expira_em.max(60);
             mundo.device = Some(device);
         }
         Err(erro) => mundo.status = erro.frase(),
@@ -2238,6 +2244,11 @@ async fn poll_device(mundo: &mut Mundo) {
     let Some(device) = mundo.device.clone() else {
         return;
     };
+    if mundo.agora() >= mundo.device_ate {
+        mundo.device = None;
+        mundo.status = "o código expirou; entre de novo para gerar outro".into();
+        return;
+    }
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -5102,5 +5113,20 @@ mod testes_download_e_instalacao {
         assert!(marcador.contains("estado=jogavel") && marcador.contains("Jogo.exe"), "{marcador}");
         drop(servico);
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /* O CÓDIGO DO REAL-DEBRID VENCE: antes ele ficava na tela para sempre, com o relógio
+     * perguntando ao Real-Debrid a cada poucos segundos. Vencido, sai sem ir à rede. */
+    #[test]
+    fn o_codigo_de_entrada_vencido_sai_da_tela() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut m = Mundo::novo(temp("codigo-vencido"), Prefs::default(), tx);
+        m.device = Some(debrid::Device { device_code: "D".into(), user_code: "U".into(), intervalo: 5, expira_em: 600 });
+        m.device_ate = 0;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(poll_device(&mut m));
+        assert!(m.device.is_none(), "o código vencido sai da tela");
+        assert!(m.status.contains("expirou"), "{}", m.status);
+        assert!(proximo_prazo(&m).is_none(), "e o relógio desarma");
     }
 }

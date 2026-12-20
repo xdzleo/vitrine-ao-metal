@@ -42,12 +42,24 @@ fn nome(p: &Path) -> String {
     p.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
+/// Onde o Ryujinx guarda tudo: a pasta `portable` ao lado do executável (o que o Tungsten
+/// instala) ou, sem ela, `%APPDATA%\Ryujinx`, a do Ryujinx que a pessoa instalou por conta
+/// própria (`AppDataManager` do Ryujinx). Antes só a `portable` era olhada, e os saves desse
+/// Ryujinx nunca davam conquista.
+fn raiz_ryujinx(dir: &Path) -> PathBuf {
+    let portatil = dir.join("portable");
+    if portatil.is_dir() {
+        return portatil;
+    }
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Ryujinx")).filter(|p| p.is_dir()).unwrap_or(portatil)
+}
+
 /// Os saves que este emulador guarda. `dir`: a pasta do executável.
 pub fn saves(system: System, dir: &Path) -> Vec<Save> {
     match system {
         /* RYUJINX: `save/<número>/0` é o save gravado, e `1` o que está sendo escrito. De
          * que jogo é, só o `ExtraData` ao lado diz: o ID são os 8 primeiros bytes. */
-        System::Switch => pastas(&dir.join("portable/bis/user/save"))
+        System::Switch => pastas(&raiz_ryujinx(dir).join("bis/user/save"))
             .filter_map(|p| {
                 let id = ["ExtraData0", "ExtraData1", "ExtraData_"].iter().find_map(|n| {
                     let b = crate::update_store::read_bounded(&p.join(n), 64 * 1024).ok()?;
@@ -316,12 +328,29 @@ fn arquivo_das_ganhas(titulo: &str) -> PathBuf {
     crate::emulators::directory().join("conquistas-dados").join("switch").join(format!("{titulo}.json"))
 }
 
+/// As ganhas guardadas. `None`: o arquivo existe e não deu para ler (preso, estragado):
+/// quem grava não pode trocá-lo por uma lista nova.
+fn ler_ganhas(arquivo: &Path) -> Option<Ganhas> {
+    match std::fs::read(arquivo) {
+        Ok(b) => serde_json::from_slice(&b).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Ganhas::new()),
+        Err(_) => None,
+    }
+}
+
 fn ganhas(titulo: &str) -> Ganhas {
-    std::fs::read(arquivo_das_ganhas(titulo)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    ler_ganhas(&arquivo_das_ganhas(titulo)).unwrap_or_default()
 }
 
 fn guardar(titulo: &str, novas: impl IntoIterator<Item = String>) {
-    let mut g = ganhas(titulo);
+    guardar_em(&arquivo_das_ganhas(titulo), novas);
+}
+
+/* NUNCA POR CIMA DO QUE NÃO SE LEU: lido como vazio (preso por um instante, ou estragado),
+ * a conquista nova regravava o arquivo só com ela, e as ganhas de antes sumiam, até as de
+ * saves já apagados, que é justamente o que este arquivo guarda. */
+fn guardar_em(arquivo: &Path, novas: impl IntoIterator<Item = String>) {
+    let Some(mut g) = ler_ganhas(arquivo) else { return };
     let antes = g.len();
     let agora = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     for id in novas {
@@ -330,12 +359,11 @@ fn guardar(titulo: &str, novas: impl IntoIterator<Item = String>) {
     if g.len() == antes {
         return;
     }
-    let arquivo = arquivo_das_ganhas(titulo);
     if let Some(p) = arquivo.parent() {
         let _ = std::fs::create_dir_all(p);
     }
     if let Ok(b) = serde_json::to_vec(&g) {
-        let _ = crate::update_store::atomic(&arquivo, &b);
+        let _ = crate::update_store::atomic(arquivo, &b);
     }
 }
 
@@ -361,6 +389,10 @@ struct Olhado {
     lido: Option<(usize, u64, SystemTime)>,
     /// O retrato da volta anterior: só se lê um save que parou de mudar.
     visto: Option<(usize, u64, SystemTime)>,
+    /// Existia na abertura e não deu para ler: a primeira leitura boa é a linha de base.
+    sem_base: bool,
+    /// Leituras que falharam com o retrato de agora.
+    falhas: u8,
 }
 
 impl Vigia {
@@ -379,9 +411,18 @@ impl Vigia {
         };
         for s in saves(system, &v.dir) {
             let agora = retrato(&s.pasta);
-            if let Some(l) = lista(&s.titulo).and_then(|l| rodar(&l, Some(&s.pasta))) {
-                v.novas(&s.titulo, &l, Tempo::default());
-                v.saves.insert(s, Olhado { lido: agora, visto: agora });
+            let Some(lista) = lista(&s.titulo) else { continue };
+            match rodar(&lista, Some(&s.pasta)).filter(|l| l.status != "unreadable") {
+                Some(l) => {
+                    v.novas(&s.titulo, &l, Tempo::default());
+                    v.saves.insert(s, Olhado { lido: agora, visto: agora, ..Default::default() });
+                }
+                /* NÃO DEU PARA LER NA ABERTURA (o jogo gravando, o motor que falhou): o save
+                 * entrava como se tivesse surgido agora, e na primeira leitura boa TODA
+                 * conquista que ele já cumpria saía na tela como recém-ganha. */
+                None => {
+                    v.saves.insert(s, Olhado { visto: agora, sem_base: true, ..Default::default() });
+                }
             }
         }
         // O tempo de antes desta abertura também não é novidade; "abra pela primeira vez", é.
@@ -411,6 +452,9 @@ impl Vigia {
             let agora = retrato(&s.pasta);
             let olhado = self.saves.entry(s.clone()).or_default();
             let parou = agora.is_some() && olhado.visto == agora;
+            if olhado.visto != agora {
+                olhado.falhas = 0;
+            }
             olhado.visto = agora;
             if !parou || olhado.lido == agora {
                 continue;
@@ -419,15 +463,29 @@ impl Vigia {
                 olhado.lido = agora;
                 continue;
             };
-            // Não deu para ler (o jogo gravando por cima): a próxima volta tenta de novo.
-            let Some(l) = rodar(&lista, Some(&s.pasta)).filter(|l| l.status != "unreadable") else { continue };
+            /* Não deu para ler (o jogo gravando por cima): a próxima volta tenta de novo.
+             * MAS NÃO PARA SEMPRE: o save parado que o motor não lê (de outro formato, lista que
+             * não é para ele) rodava o motor a cada 2 s pelo resto da sessão. Três tentativas
+             * com o mesmo retrato; mudou o save, tenta de novo. */
+            let Some(l) = rodar(&lista, Some(&s.pasta)).filter(|l| l.status != "unreadable") else {
+                olhado.falhas += 1;
+                if olhado.falhas >= 3 {
+                    olhado.lido = agora;
+                }
+                continue;
+            };
             // Mudou no meio da leitura: o que saiu pode ser metade de cada.
             if retrato(&s.pasta) != agora {
                 continue;
             }
             olhado.lido = agora;
+            let linha_de_base = std::mem::take(&mut olhado.sem_base);
             self.titulo.get_or_insert_with(|| s.titulo.clone());
-            for c in self.novas(&s.titulo, &l, Tempo::default()) {
+            let novas = self.novas(&s.titulo, &l, Tempo::default());
+            if linha_de_base {
+                continue;
+            }
+            for c in novas {
                 out.push(aviso(&s.titulo, &c));
             }
         }
@@ -498,7 +556,8 @@ fn linhas(leitura: &Leitura, ganhas: &Ganhas) -> Vec<AchievementRow> {
         .filter(|c| c.vale())
         .map(|c| {
             let unlocked = ganhas.contains_key(&c.id);
-            let mut description = format!("{} · {}", c.metal(), c.desc);
+            // Sem descrição, só a medalha: "Bronze · " sobrava com o separador no fim.
+            let mut description = if c.desc.is_empty() { c.metal().to_string() } else { format!("{} · {}", c.metal(), c.desc) };
             if !unlocked && c.kind == "save" && c.target > 1.0 && c.value > 0.0 {
                 description.push_str(&format!(" · {} de {}", c.value.floor(), c.target));
             }
@@ -539,7 +598,11 @@ mod tests {
         std::fs::create_dir_all(l.join("01007ef00011e000")).unwrap();
         std::fs::create_dir_all(l.join("outra coisa")).unwrap();
         assert_eq!(saves(System::Switch2, &d).iter().map(|s| s.titulo.as_str()).collect::<Vec<_>>(), ["01007EF00011E000"]);
+        assert_eq!(raiz_ryujinx(&d), d.join("portable"), "o do Tungsten é portátil");
         std::fs::remove_dir_all(&d).unwrap();
+        // Sem a pasta `portable`: a do Ryujinx instalado pela pessoa, quando existe.
+        let appdata = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Ryujinx")).filter(|p| p.is_dir());
+        assert_eq!(raiz_ryujinx(&d), appdata.unwrap_or_else(|| d.join("portable")));
     }
 
     #[test]
@@ -581,6 +644,7 @@ mod tests {
         let tela = linhas(&l, &BTreeMap::from([("primeira".to_string(), 1)]));
         assert_eq!((tela[0].name.as_str(), tela[0].unlocked), ("Começo", true));
         assert_eq!(tela[1].description, "Ouro · Junte 1000 · 40 de 1000");
+        assert_eq!(tela[2].description, "Bronze", "sem descrição, sem separador sobrando");
         assert_eq!(rodar(&def, Some(&d.join("nao existe"))).unwrap().status, "no_save");
         assert!(rodar(&save.join("salvo.json"), None).is_none(), "não é uma lista");
         std::fs::remove_dir_all(&d).unwrap();
@@ -599,6 +663,21 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(titulo_pelo_nome(&["The Legend of Zelda: Breath of the Wild".into()]).as_deref(), Some("01007EF00011E000"));
         assert_eq!(titulo_pelo_nome(&["Um jogo que não existe".into()]), None);
+    }
+
+    /// O arquivo das ganhas que não se lê não é trocado por um com só a conquista nova.
+    #[test]
+    fn ganhas_ilegiveis_nao_sao_trocadas_pela_nova() {
+        let d = pasta("ganhas");
+        let arquivo = d.join("switch").join("0100000000010000.json");
+        guardar_em(&arquivo, ["primeira".to_string()]);
+        guardar_em(&arquivo, ["segunda".to_string(), "primeira".to_string()]);
+        let g = ler_ganhas(&arquivo).unwrap();
+        assert_eq!(g.keys().map(String::as_str).collect::<Vec<_>>(), ["primeira", "segunda"]);
+        std::fs::write(&arquivo, b"{\"primeira\": 1, \"segun").unwrap();
+        guardar_em(&arquivo, ["terceira".to_string()]);
+        assert_eq!(std::fs::read(&arquivo).unwrap(), b"{\"primeira\": 1, \"segun", "estragado fica como está");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// O jogo aberto do começo ao fim, com LOCALAPPDATA descartável (grava lá as ganhas).
@@ -633,6 +712,17 @@ mod tests {
         assert!(v.volta().is_empty());
         assert_eq!(ganhas(titulo).len(), 3);
         assert_eq!(da_ficha(&nomes, Tempo::default()).unwrap().iter().filter(|l| l.unlocked).count(), 3);
+        // O save ilegível na abertura (gravado pela metade): a primeira leitura boa é a linha de
+        // base, e o que ele já cumpria não sai como recém-ganho.
+        std::fs::remove_file(arquivo_das_ganhas(titulo)).unwrap();
+        std::fs::create_dir_all(save.join("0")).unwrap();
+        std::fs::write(save.join("ExtraData0"), 0x0F00_0000_0000_1000u64.to_le_bytes()).unwrap();
+        std::fs::write(save.join("0/salvo.json"), r#"{"ouro": 15"#).unwrap();
+        let mut v = Vigia::abrir(System::Switch, d.clone(), &nomes, Tempo { horas: 0.0, vezes: 1 });
+        std::fs::write(save.join("0/salvo.json"), r#"{"ouro": 1500}"#).unwrap();
+        assert!(v.volta().is_empty(), "o save mudou: espera parar");
+        assert!(v.volta().is_empty(), "a primeira leitura boa é a linha de base");
+        assert_eq!(ganhas(titulo).len(), 2, "guardadas sem aviso");
         std::fs::remove_file(def).unwrap();
         std::fs::remove_file(arquivo_das_ganhas(titulo)).unwrap();
         std::fs::remove_dir_all(&d).unwrap();

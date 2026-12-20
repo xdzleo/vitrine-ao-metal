@@ -981,9 +981,11 @@ async fn instalar_pronto(repo: &str, m: &Manifesto, copia: &str, raiz: &Path, ev
 /// pacotes "planos" (Ship of Harkinian, Zelda64Recomp...) abrem como estão.
 fn abrir_zip_plano(bytes: &[u8], destino: &Path) -> Result<(), String> {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("pacote inválido: {e}"))?;
-    let nomes: Vec<PathBuf> = (0..z.len()).filter_map(|i| z.by_index(i).ok().and_then(|f| f.enclosed_name())).collect();
-    let topo = nomes.first().and_then(|n| n.components().next()).map(|c| c.as_os_str().to_owned());
-    let tirar = topo.as_ref().is_some_and(|t| nomes.iter().all(|n| n.components().count() > 1 && n.components().next().map(|c| c.as_os_str()) == Some(t.as_os_str())));
+    let nomes: Vec<(PathBuf, bool)> = (0..z.len()).filter_map(|i| z.by_index(i).ok().and_then(|f| Some((f.enclosed_name()?, f.is_dir())))).collect();
+    let topo = nomes.first().and_then(|(n, _)| n.components().next()).map(|c| c.as_os_str().to_owned());
+    // A entrada da própria pasta de cima (`Jogo-1.0/`, que muitos zipadores gravam) não
+    // impede de tirá-la; um arquivo solto na raiz, sim.
+    let tirar = topo.as_ref().is_some_and(|t| nomes.iter().all(|(n, pasta)| (*pasta || n.components().count() > 1) && n.components().next().map(|c| c.as_os_str()) == Some(t.as_os_str())));
     for i in 0..z.len() {
         let mut f = z.by_index(i).map_err(|e| e.to_string())?;
         let Some(nome) = f.enclosed_name() else { continue };
@@ -1039,6 +1041,21 @@ fn abrir_zip(bytes: &[u8], destino: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A próxima linha da saída de um processo, sem o fim de linha. Os bytes que não são
+/// UTF-8 (o console em português escreve "Não" na página 850) viram `�`: o `lines()` do
+/// tokio para de ler no primeiro deles, e o cano largado derruba ou trava o setup.
+pub(crate) async fn proxima_linha<R: tokio::io::AsyncBufRead + Unpin>(leitor: &mut R, buf: &mut Vec<u8>) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+    buf.clear();
+    match leitor.read_until(b'\n', buf).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            let fim = buf.iter().rposition(|&b| b != b'\n' && b != b'\r').map_or(0, |i| i + 1);
+            Some(String::from_utf8_lossy(&buf[..fim]).into_owned())
+        }
+    }
 }
 
 /* ------------------------------------------------------------- o laço */
@@ -1461,14 +1478,13 @@ async fn construir(repo: &str, tag: &str, m: &Manifesto, comando: &[String], jog
     if let Some(pid) = filho.id() {
         let _ = ev.send(Ev::Processo(repo.into(), pid));
     }
-    use tokio::io::{AsyncBufReadExt, BufReader};
     let (Some(out), Some(err)) = (filho.stdout.take(), filho.stderr.take()) else { return Err("sem saída do setup".into()) };
     let ultimas = Arc::new(Mutex::new(Vec::<String>::new()));
     let ler = |fluxo: Box<dyn tokio::io::AsyncRead + Unpin + Send>, repo: String, ev: mpsc::UnboundedSender<Ev>, log: PathBuf, ultimas: Arc<Mutex<Vec<String>>>| async move {
         use std::io::Write;
-        let mut linhas = BufReader::new(fluxo).lines();
+        let (mut leitor, mut buf) = (tokio::io::BufReader::new(fluxo), Vec::new());
         let mut arq = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
-        while let Ok(Some(l)) = linhas.next_line().await {
+        while let Some(l) = proxima_linha(&mut leitor, &mut buf).await {
             if let Some(a) = arq.as_mut() {
                 let _ = writeln!(a, "{l}");
             }
@@ -1876,6 +1892,23 @@ mod tests {
         buf.into_inner()
     }
 
+    /// Uma linha em página 850 no meio da saída não para a leitura (o `lines()` parava, e
+    /// o setup ficava escrevendo num cano fechado).
+    #[test]
+    fn saida_fora_de_utf8_nao_para_a_leitura() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let linhas = rt.block_on(async {
+            let dados: &[u8] = b"[1/3] Baixando\r\nN\xc6o achei o cl.exe\r\n[2/3] Compilando\nfim";
+            let (mut leitor, mut buf, mut v) = (tokio::io::BufReader::new(dados), Vec::new(), Vec::new());
+            while let Some(l) = proxima_linha(&mut leitor, &mut buf).await {
+                v.push(l);
+            }
+            v
+        });
+        assert_eq!(linhas, ["[1/3] Baixando", "N\u{FFFD}o achei o cl.exe", "[2/3] Compilando", "fim"]);
+        assert_eq!(passo_da_linha(&linhas[2]), Some((2, 3, "Compilando".into())));
+    }
+
     #[test]
     fn pacote_plano_e_pacote_com_pasta() {
         let base = std::env::temp_dir().join(format!("vitrine-recomp-zip-{}", std::process::id()));
@@ -1886,6 +1919,21 @@ mod tests {
         let pasta = zip_com(&[("Jogo-1.0/jogo.exe", b"MZ"), ("Jogo-1.0/data/b.bin", b"y")]);
         abrir_zip_plano(&pasta, &base.join("pasta")).unwrap();
         assert!(base.join("pasta/jogo.exe").is_file(), "a pasta única de cima sai");
+        // Com a entrada da pasta gravada no zip (`Jogo-1.0/`), ela sai do mesmo jeito.
+        let com_entrada = {
+            use std::io::Write;
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut buf);
+                z.add_directory("Jogo-1.0/", zip::write::SimpleFileOptions::default()).unwrap();
+                z.start_file("Jogo-1.0/jogo.exe", zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(b"MZ").unwrap();
+                z.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+        abrir_zip_plano(&com_entrada, &base.join("entrada")).unwrap();
+        assert!(base.join("entrada/jogo.exe").is_file(), "a entrada da pasta de cima não a deixa no caminho");
         let m = Manifesto { title: "Jogo".into(), pronto: Some(Pronto { exe: "*.exe".into(), ..Default::default() }), ..Default::default() };
         assert_eq!(jogaveis(&base.join("pasta"), &m).len(), 1);
         let _ = std::fs::remove_dir_all(&base);

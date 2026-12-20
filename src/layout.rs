@@ -1016,6 +1016,8 @@ pub enum DetailAction {
     Ajustes,
     /// Instalar ou remover o RenoDX (dos Ajustes).
     RenoDx,
+    /// Atualizar o VODKA do GTA VI (dos Ajustes).
+    Vodka,
     /// Abrir a tela de mods do Nexus Mods (dos Ajustes).
     Mods,
     /// Apaga do disco um jogo da conta Microsoft (baixado ou pela metade).
@@ -1090,6 +1092,8 @@ pub enum AjusteLinha {
     Mods,
     /// Destrancar no Xbox o que a Steam já tem destrancado.
     SyncXbox,
+    /// A versão do VODKA (o emulador do GTA VI) e atualizar para a última.
+    Vodka,
 }
 
 /// As linhas dos Ajustes do jogo agora. Uma lista só para desenhar e para andar.
@@ -1106,6 +1110,8 @@ pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
     v.push(AjusteLinha::RenoDx);
     v.push(AjusteLinha::Mods);
     if !ui.steam_unlocked.is_empty() { v.push(AjusteLinha::SyncXbox); }
+    // Só no jogo que roda pelo VODKA (o serviço responde só para ele).
+    if !ui.vodka.alvo.is_empty() { v.push(AjusteLinha::Vodka); }
     v
 }
 
@@ -1459,6 +1465,9 @@ pub struct UiState {
     pub conquistas_lendo: bool,
     /// Por que a lista do menu rápido veio vazia (sem conta, sem appid…).
     pub conquistas_aviso: String,
+    /// A página de conquistas do menu rápido pôs a lista do jogo aberto no lugar da
+    /// lista da ficha (ver `devolver_conquistas_da_ficha`, na main).
+    pub conquistas_emprestadas: bool,
     /// As conquistas do jogo de console da ficha (ver `conquistas_retro`), o recado do
     /// login feito dali, e o A pedindo para entrar.
     pub retro: crate::conquistas_retro::Estado,
@@ -1548,6 +1557,8 @@ pub struct UiState {
     pub renodx: crate::renodx::Estado,
     /// Esperando resposta do serviço do RenoDX (consulta, instalar, remover).
     pub renodx_ocupado: bool,
+    /// O VODKA do jogo da ficha (só GTA VI pelo emulador; vazio nos outros).
+    pub vodka: crate::vodka::Estado,
     /// No menu, baixar pelo Real-Debrid (quando há conta e o link serve).
     pub download_via_debrid: bool,
     /// Os monitores ligados, para a seção Tela das Configurações.
@@ -1701,6 +1712,7 @@ impl Default for UiState {
             seguranca_armada: None,
             conquistas_lendo: false,
             conquistas_aviso: String::new(),
+            conquistas_emprestadas: false,
             retro: Default::default(),
             retro_fonte: "",
             retro_recado: String::new(),
@@ -1742,6 +1754,7 @@ impl Default for UiState {
             detail_tamanho: String::new(),
             renodx: Default::default(),
             renodx_ocupado: false,
+            vodka: Default::default(),
             download_via_debrid: false,
             monitors: Vec::new(),
             monitor_choices: Vec::new(),
@@ -2692,6 +2705,19 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
             ic::REFRESH,
             None,
         ),
+        AjusteLinha::Vodka => {
+            let v = &ui.vodka;
+            let instalada = if v.instalada.is_empty() { "versão desconhecida".to_string() } else { format!("instalada {}", v.instalada) };
+            if v.ocupado {
+                ("Atualizando o VODKA…".into(), "Baixando do GitHub e conferindo o SHA-256".into(), ic::DOWNLOAD, None)
+            } else if v.tem_nova() {
+                (format!("Atualizar o VODKA para {}", v.ultima.as_deref().unwrap_or_default()), format!("{instalada} · do GitHub oficial · saves e shaders ficam"), ic::DOWNLOAD, None)
+            } else if let Some(u) = &v.ultima {
+                ("VODKA em dia".into(), if v.mensagem.is_empty() { format!("{instalada} · a última é {u} · A confere de novo") } else { v.mensagem.clone() }, ic::REFRESH, None)
+            } else {
+                ("VODKA".into(), if v.mensagem.is_empty() { format!("{instalada} · consultando o GitHub…") } else { format!("{instalada} · {}", v.mensagem) }, ic::REFRESH, None)
+            }
+        }
     }
 }
 
@@ -2719,7 +2745,7 @@ fn ajustes_sheet(
 
     let linhas = ajustes_linhas(ui);
     // Uma etiqueta antes de cada grupo (SAVE, RENODX, CONQUISTAS).
-    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando => 0, AjusteLinha::RenoDx => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2 };
+    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando => 0, AjusteLinha::RenoDx => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4 };
     let grupos = { let mut g: Vec<u8> = linhas.iter().map(grupo).collect(); g.dedup(); g.len() };
     let pw = s(1000.0).min(width - s(96.0));
     let side = s(36.0);
@@ -2771,7 +2797,7 @@ fn ajustes_sheet(
         let g = grupo(l);
         if g != ultimo_grupo {
             ultimo_grupo = g;
-            let nome = match g { 0 => "Save", 1 => "RenoDX e HDR", 3 => "Mods", _ => "Conquistas" };
+            let nome = match g { 0 => "Save", 1 => "RenoDX e HDR", 3 => "Mods", 4 => "Emulador", _ => "Conquistas" };
             list.text(micro, lx, yy + s(6.0), nome, soft);
             yy += label_h + s(10.0);
         }
@@ -4004,7 +4030,7 @@ pub fn keyboard(
         match board.target {
             Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.hint(),
             Typing::SystemText if ui.system.remote_peer => "Peer ID mostrado no Parsec...",
-            Typing::SystemText => match ui.system.ra_step { 1 => "Seu usuário...", 2 => "Sua senha (só o token fica guardado)...", _ => if ui.system.update_token{"Token com acesso de leitura ao repositório..."}else{"Digite a senha da rede..."} },
+            Typing::SystemText => match ui.system.ra_step { 1 => "Seu usuário...", 2 => "Sua senha (só o token fica guardado)...", _ => if ui.system.update_token{"Token com acesso de leitura ao repositório..."}else if ui.system.typing.as_ref().is_some_and(|n| !n.profile.is_empty()){"Senha nova da rede (vazio usa a salva)..."}else{"Digite a senha da rede..."} },
             Typing::BridgeText => "Digite para o aplicativo...",
             Typing::Search => "buscar...",
             Typing::SourceUrl => "https://...",

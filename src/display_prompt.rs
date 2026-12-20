@@ -96,14 +96,22 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         _ => DefWindowProcW(h, msg, w, l),
     }
 }
+/// A janela cobre a tela que está trocando de modo (a do console), não a principal do
+/// Windows: com a TV como tela do console, a pergunta aparecia no monitor e o prazo vencia.
 unsafe fn fit(h: HWND) {
+    let r = crate::display_mode::rect().unwrap_or(RECT {
+        left: 0,
+        top: 0,
+        right: GetSystemMetrics(SM_CXSCREEN),
+        bottom: GetSystemMetrics(SM_CYSCREEN),
+    });
     let _ = SetWindowPos(
         h,
         HWND_TOPMOST,
-        0,
-        0,
-        GetSystemMetrics(SM_CXSCREEN),
-        GetSystemMetrics(SM_CYSCREEN),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
         SWP_SHOWWINDOW,
     );
 }

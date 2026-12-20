@@ -103,8 +103,9 @@ static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_P
         LRESULT r = DefSubclassProc(hwnd, msg, w, l);
         if (!dono_vivo(g->dono)) {
             // O Tungsten fechou ou caiu: esta mudança passa como foi pedida, e a guarda sai
-            // logo depois dela, nunca no meio.
-            PostMessageW(hwnd, msg_soltar(), 0, 0);
+            // logo depois dela, nunca no meio. w = 1: só se o dono ainda estiver morto quando
+            // o aviso chegar, porque um Tungsten aberto de novo pode ter adotado a guarda.
+            PostMessageW(hwnd, msg_soltar(), 1, 0);
             return r;
         }
         pos->flags &= ~SWP_SHOWWINDOW;
@@ -125,7 +126,8 @@ static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_P
         if (g->dono) CloseHandle(g->dono);
         HeapFree(GetProcessHeap(), 0, g);
     } else if (msg == msg_soltar()) {
-        soltar(hwnd, g);
+        // w == 0: o Tungsten pediu. w == 1: a própria guarda viu o dono morto.
+        if (w == 0 || !dono_vivo(g->dono)) soltar(hwnd, g);
         return 1;
     }
     return DefSubclassProc(hwnd, msg, w, l);
@@ -140,9 +142,30 @@ static void soltar(HWND hwnd, Guarda* g) {
     if (mostrar) ShowWindow(hwnd, SW_SHOWNA);
 }
 
+static void esconder(HWND hwnd) {
+    if (IsWindowVisible(hwnd)) {
+        mexendo = true;
+        ShowWindow(hwnd, SW_HIDE);
+        mexendo = false;
+    }
+}
+
 static void prender(HWND hwnd, DWORD pid) {
     DWORD_PTR atual = 0;
-    if (GetWindowSubclass(hwnd, tratador, ID, &atual)) return;  // já presa
+    if (GetWindowSubclass(hwnd, tratador, ID, &atual)) {
+        // Já presa. Se quem prendeu caiu e o Tungsten voltou antes de o relógio soltar a
+        // barra (até 1 s), o novo adota a guarda; senão ela soltaria a barra por cima do
+        // jogo logo depois, e o Tungsten, que a viu escondida, não pediria de novo.
+        auto* g = reinterpret_cast<Guarda*>(atual);
+        if (g && !dono_vivo(g->dono)) {
+            if (HANDLE novo = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
+                if (g->dono) CloseHandle(g->dono);
+                g->dono = novo;
+                esconder(hwnd);
+            }
+        }
+        return;
+    }
     // A barra de um monitor que saiu é do Explorer, e fica como ele deixou.
     if (!numa_tela(hwnd)) return;
     HANDLE dono = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -161,11 +184,7 @@ static void prender(HWND hwnd, DWORD pid) {
         return;
     }
     SetTimer(hwnd, ID, 1000, nullptr);
-    if (IsWindowVisible(hwnd)) {
-        mexendo = true;
-        ShowWindow(hwnd, SW_HIDE);
-        mexendo = false;
-    }
+    esconder(hwnd);
 }
 
 // O gancho: só olha as duas mensagens do Tungsten, enviadas à janela da barra.

@@ -100,8 +100,27 @@ fn arquivo_varredura() -> PathBuf {
 /// O perfil guardado. Com `xuid`, só se for desta conta.
 pub fn carregar(xuid: &str) -> Option<Perfil> {
     let texto = std::fs::read_to_string(arquivo()).ok()?;
-    let p: Perfil = serde_json::from_str(&texto).ok()?;
+    let mut p: Perfil = serde_json::from_str(&texto).ok()?;
+    sem_listas_de_360_velhas(&mut p.jogos);
     (xuid.is_empty() || p.xuid.is_empty() || p.xuid == xuid).then_some(p)
+}
+
+/// As listas de 360 guardadas antes de `lista_360` vinham com TODAS as conquistas obtidas e
+/// a data-padrão de 2002 (a do catálogo): saem, e voltam certas quando o jogo for aberto ou
+/// o perfil baixado de novo. A lista nova nunca guarda essa data.
+fn sem_listas_de_360_velhas(jogos: &mut [Jogo]) {
+    for j in jogos.iter_mut().filter(|j| j.x360 && j.conquistas.iter().any(|c| c.data.starts_with(DATA_DO_CATALOGO))) {
+        j.conquistas.clear();
+    }
+}
+
+/// A "data de obtenção" que o catálogo de 360 põe em toda conquista (o lançamento do Xbox
+/// Live): não é data de nada.
+const DATA_DO_CATALOGO: &str = "2002-11-15";
+
+/// A conquista do Xbox One/Series foi tirada da conta (`isRevoked`): não conta como obtida.
+pub(crate) fn revogada(a: &xau_core::models::Achievement) -> bool {
+    a.is_revoked.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("true") || r == "1")
 }
 
 pub fn guardar(p: &Perfil) {
@@ -124,7 +143,8 @@ pub fn idade() -> Option<u64> {
 }
 
 pub fn conquista_de(a: &xau_core::models::Achievement) -> Conquista {
-    let obtida = a.progress_state.eq_ignore_ascii_case("Achieved");
+    // REVOGADA NÃO É OBTIDA, como na ficha (`xbox::map_achievement`): o perfil a contava.
+    let obtida = a.progress_state.eq_ignore_ascii_case("Achieved") && !revogada(a);
     let gs = a
         .rewards
         .iter()
@@ -257,6 +277,7 @@ pub async fn baixar_tudo(
 ) -> Result<Perfil, String> {
     let xuid = xbox.as_ref().map(|x| x.1.clone()).unwrap_or_default();
     let mut perfil = carregar(&xuid).unwrap_or_default();
+    let retro_antes = perfil.retro.clone();
     let mut erro = None;
     let ra = crate::conquistas_extra::ra_session();
     // Com as duas contas, o Xbox vai de 0 a 80% e o RetroAchievements de 80 a 100.
@@ -274,7 +295,7 @@ pub async fn baixar_tudo(
     match ra {
         Some(sessao) => {
             let p = progresso.clone();
-            match baixar_retro(&sessao, move |pct, etapa| p(teto + (pct as u32 * (100 - teto) as u32 / 100) as u8, etapa)).await {
+            match baixar_retro(&sessao, retro_antes, move |pct, etapa| p(teto + (pct as u32 * (100 - teto) as u32 / 100) as u8, etapa)).await {
                 Ok(jogos) => {
                     perfil.retro_usuario = sessao.user.clone();
                     perfil.retro = jogos;
@@ -334,7 +355,8 @@ async fn baixar(
             Some(arquivo_varredura()),
         )
         .await?;
-    progresso(92, "organizando");
+    // 80, e não mais: `completar` vai de 80 a 98 (com 92 a barra voltava para trás).
+    progresso(80, "organizando");
     let varredura: Vec<(u64, String, Conquista)> = todas
         .iter()
         .map(|a| {
@@ -351,20 +373,39 @@ async fn baixar(
     Ok(perfil)
 }
 
-/// Conquista de Xbox 360 (serviço antigo: só as obtidas, sem ícone próprio).
-fn conquista_360(a: &xau_core::models::Xbox360Achievement) -> Conquista {
-    let data = a.time_unlocked.split('T').next().unwrap_or("").to_owned();
+/// Conquista de Xbox 360 (serviço antigo, sem ícone próprio): a do catálogo do jogo e,
+/// obtida, a da lista da conta (com a data de verdade).
+fn conquista_360(a: &xau_core::models::Xbox360Achievement, ganha: Option<&xau_core::models::Xbox360Achievement>) -> Conquista {
+    let obtida = ganha.is_some();
+    let data = ganha.map(|g| g.time_unlocked.split('T').next().unwrap_or("").to_owned()).unwrap_or_default();
+    let (texto, como) = (&a.description, &a.locked_description);
+    // Trancada mostra como ganhar; obtida, o texto dela (como `conquista_de`). Sem um, o outro.
+    let descricao = if obtida { if texto.is_empty() { como } else { texto } } else if como.is_empty() { texto } else { como };
+    let raridade = a.rarity.as_ref().or(ganha.and_then(|g| g.rarity.as_ref()));
     Conquista {
         id: a.id.to_string(),
         nome: a.name.clone(),
-        descricao: if a.description.is_empty() { a.locked_description.clone() } else { a.description.clone() },
-        obtida: true,
-        data: if data.starts_with("0001") { String::new() } else { data },
+        descricao: descricao.clone(),
+        obtida,
+        data: if data.starts_with("0001") || data.starts_with(DATA_DO_CATALOGO) { String::new() } else { data },
         gs: a.gamerscore.max(0) as u32,
-        secreta: false,
+        secreta: a.is_secret && !obtida,
         icone: String::new(),
-        raridade: a.rarity.as_ref().and_then(|r| r.current_percentage.as_deref()).and_then(|p| p.parse().ok()).unwrap_or(-1.0),
+        raridade: raridade.and_then(|r| r.current_percentage.as_deref()).and_then(|p| p.parse().ok()).unwrap_or(-1.0),
     }
+}
+
+/// A lista de um jogo de Xbox 360: o catálogo (`titleachievements`) com as obtidas da conta
+/// por cima. O CATÁLOGO NÃO DIZ O QUE A CONTA TEM: toda conquista vem `unlocked: false` e
+/// "obtida" em 2002-11-15. Cada uma era marcada obtida: Gears of War com 57 de 57 na lista e
+/// 15 na contagem; no perfil da conta, 256 dos 326 jogos de 360 assim.
+pub fn lista_360(catalogo: &[xau_core::models::Xbox360Achievement], obtidas: &[xau_core::models::Xbox360Achievement]) -> Vec<Conquista> {
+    let ganhas: HashMap<i64, &xau_core::models::Xbox360Achievement> = obtidas.iter().filter(|a| a.unlocked).map(|a| (a.id, a)).collect();
+    let no_catalogo: std::collections::HashSet<i64> = catalogo.iter().map(|a| a.id).collect();
+    let mut lista: Vec<Conquista> = catalogo.iter().map(|a| conquista_360(a, ganhas.get(&a.id).copied())).collect();
+    // Obtida que o catálogo não trouxe (ele falhou, ou veio cortado) entra assim mesmo.
+    lista.extend(obtidas.iter().filter(|g| g.unlocked && !no_catalogo.contains(&g.id)).map(|g| conquista_360(g, Some(g))));
+    lista
 }
 
 /// Os jogos que a varredura deixou sem lista, um a um: o serviço novo (lista inteira,
@@ -404,7 +445,10 @@ pub async fn lista_do_jogo(client: &xau_core::xbox::XboxClient, xuid: &str, titl
     let id = title_id.to_string();
     for antigo in if x360 { [true, false] } else { [false, true] } {
         let lista: Vec<Conquista> = if antigo {
-            client.get_achievements_for_360_title(xuid, &id).await.map(|r| r.achievements.iter().map(conquista_360).collect()).unwrap_or_default()
+            // Sem a lista do que a conta obteve, nada: o catálogo sozinho diria tudo trancado.
+            let Ok(obtidas) = client.get_unlocked_achievements_for_360_title(xuid, &id).await else { continue };
+            let catalogo = client.get_achievements_for_360_title(xuid, &id).await.map(|r| r.achievements).unwrap_or_default();
+            lista_360(&catalogo, &obtidas.achievements)
         } else {
             client.get_achievements_for_title(xuid, &id).await.map(|r| r.achievements.iter().map(conquista_de).collect()).unwrap_or_default()
         };
@@ -551,11 +595,26 @@ pub fn ra_jogo(patch: &serde_json::Value, obtidas: &std::collections::HashSet<u6
     }
 }
 
+/// Um jogo do RetroAchievements com o que veio dos três pedidos (`None`: falhou).
+///
+/// PEDIDO QUE FALHOU NÃO VIRA "NADA OBTIDO". O servidor recusa quem pede rápido (429), e
+/// depois das tentativas o `unlocks` que falhava dava o jogo com zero obtidas, gravado por
+/// cima do certo. Agora fica o do download anterior, ou o jogo fica de fora até o próximo.
+fn jogo_retro(patch: Option<serde_json::Value>, unlocks: [Option<serde_json::Value>; 2], plataforma: &str, antes: Option<&Jogo>) -> Option<Jogo> {
+    let (Some(patch), [Some(normal), Some(hardcore)]) = (patch, unlocks) else { return antes.cloned() };
+    let obtidas: std::collections::HashSet<u64> = [normal, hardcore].iter()
+        .flat_map(|j| j["UserUnlocks"].as_array().cloned().unwrap_or_default())
+        .filter_map(|v| v.as_u64()).collect();
+    Some(ra_jogo(&patch, &obtidas, plataforma))
+}
+
 async fn baixar_retro(
     sessao: &crate::conquistas_extra::RaSession,
+    antes: Vec<Jogo>,
     progresso: impl Fn(u8, &str) + Send + Sync + Clone + 'static,
 ) -> Result<Vec<Jogo>, String> {
     use std::sync::Arc;
+    let antes: Arc<HashMap<u64, Jogo>> = Arc::new(antes.into_iter().map(|j| (j.title_id, j)).collect());
     let http = reqwest::Client::builder()
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"), " (Windows; rcheevos)"))
         .timeout(std::time::Duration::from_secs(30))
@@ -584,20 +643,16 @@ async fn baixar_retro(
     let feitos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut tarefas = tokio::task::JoinSet::new();
     for (id, plataforma) in jogados {
-        let (http, feitos, progresso, vagas) = (http.clone(), feitos.clone(), progresso.clone(), vagas.clone());
+        let (http, feitos, progresso, vagas, antes) = (http.clone(), feitos.clone(), progresso.clone(), vagas.clone(), antes.clone());
         let urls = (ra_url(sessao, &format!("patch&g={id}")), ra_url(sessao, &format!("unlocks&g={id}&h=0")), ra_url(sessao, &format!("unlocks&g={id}&h=1")));
         tarefas.spawn(async move {
             let _vaga = vagas.acquire_owned().await;
             let patch = ra_json(&http, &urls.0).await.ok();
-            let mut obtidas = std::collections::HashSet::new();
-            for url in [&urls.1, &urls.2] {
-                if let Ok(j) = ra_json(&http, url).await {
-                    obtidas.extend(j["UserUnlocks"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()));
-                }
-            }
+            let normal = ra_json(&http, &urls.1).await.ok();
+            let hardcore = ra_json(&http, &urls.2).await.ok();
             let n = feitos.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             progresso((10 + n * 90 / total).min(99) as u8, "RetroAchievements: baixando as conquistas");
-            patch.map(|p| ra_jogo(&p, &obtidas, plataforma))
+            jogo_retro(patch, [normal, hardcore], plataforma, antes.get(&(id as u64)))
         });
     }
     let mut jogos = Vec::new();
@@ -688,6 +743,57 @@ mod tests {
         assert_eq!(jogo.imagem, "https://media.retroachievements.org/Images/000001.png");
         assert_eq!(jogo.conquistas[0].nome, "B", "a obtida primeiro");
         assert!(jogo.conquistas[1].icone.ends_with("111_lock.png"), "a que falta tem o emblema apagado");
+    }
+
+    /// Xbox 360: o catálogo diz tudo trancado (e "obtida" em 2002); o que a conta tem vem da
+    /// outra lista, com a data. As respostas são as gravadas pelo xbox-webapi-python.
+    #[test]
+    fn lista_de_360_junta_o_catalogo_com_as_obtidas() {
+        let linha = |id: i64, unlocked: bool, quando: &str| -> xau_core::models::Xbox360Achievement {
+            serde_json::from_value(serde_json::json!({"id": id, "titleId": 1297290392, "name": format!("C{id}"),
+                "unlockedOnline": false, "unlocked": unlocked, "isSecret": id == 3, "gamerscore": 10,
+                "description": "feito", "lockedDescription": "faça", "timeUnlocked": quando})).unwrap()
+        };
+        let catalogo: Vec<_> = (1..=3).map(|id| linha(id, false, "2002-11-15T00:00:00.0000000Z")).collect();
+        let obtidas = vec![linha(2, true, "2014-04-12T14:05:02.0000000Z"), linha(9, true, "2015-01-01T00:00:00Z")];
+        let lista = lista_360(&catalogo, &obtidas);
+        let resumo: Vec<(&str, bool, &str, bool, &str)> = lista.iter().map(|c| (c.id.as_str(), c.obtida, c.data.as_str(), c.secreta, c.descricao.as_str())).collect();
+        assert_eq!(resumo, vec![
+            ("1", false, "", false, "faça"),
+            ("2", true, "2014-04-12", false, "feito"),
+            ("3", false, "", true, "faça"),
+            ("9", true, "2015-01-01", false, "feito"),
+        ]);
+        assert!(lista_360(&catalogo, &[]).iter().all(|c| !c.obtida), "nada obtido: tudo trancado, e não tudo obtido");
+
+        // A lista guardada pelo código antigo (tudo obtido em 2002) sai ao carregar.
+        let velha = Jogo { title_id: 1, x360: true, obtidas: 1, conquistas: vec![c(true, "2002-11-15", 10), c(true, "2002-11-15", 10)], ..Default::default() };
+        let nova = Jogo { title_id: 2, x360: true, obtidas: 1, conquistas: lista.clone(), ..Default::default() };
+        let mut jogos = vec![velha, nova];
+        sem_listas_de_360_velhas(&mut jogos);
+        assert!(jogos[0].conquistas.is_empty() && jogos[1].conquistas == lista);
+    }
+
+    #[test]
+    fn revogada_nao_conta_no_perfil() {
+        let linha = |revogada: Option<&str>| -> xau_core::models::Achievement {
+            serde_json::from_value(serde_json::json!({"id": "1", "name": "C", "progressState": "Achieved", "isRevoked": revogada})).unwrap()
+        };
+        assert!(conquista_de(&linha(None)).obtida);
+        assert!(!conquista_de(&linha(Some("true"))).obtida);
+    }
+
+    /// RetroAchievements: o pedido que falhou não dá o jogo com nada obtido.
+    #[test]
+    fn retro_com_pedido_que_falhou_fica_o_de_antes() {
+        let patch: serde_json::Value = serde_json::from_str(r#"{"Success":true,"PatchData":{"ID":228,"Title":"Super Metroid","Achievements":[
+            {"ID":1,"Title":"A","Points":10,"Flags":3},{"ID":2,"Title":"B","Points":5,"Flags":3}]}}"#).unwrap();
+        let unlocks = |ids: &str| -> Option<serde_json::Value> { serde_json::from_str(&format!(r#"{{"Success":true,"UserUnlocks":[{ids}]}}"#)).ok() };
+        let certo = jogo_retro(Some(patch.clone()), [unlocks("1"), unlocks("2")], "Super Nintendo", None).unwrap();
+        assert_eq!(certo.obtidas, 2, "as normais e as do hardcore");
+        assert_eq!(jogo_retro(Some(patch.clone()), [unlocks("1"), None], "Super Nintendo", Some(&certo)), Some(certo.clone()));
+        assert_eq!(jogo_retro(None, [unlocks("1"), unlocks("2")], "Super Nintendo", Some(&certo)), Some(certo));
+        assert_eq!(jogo_retro(Some(patch), [None, None], "Super Nintendo", None), None, "sem o de antes, fica de fora até o próximo");
     }
 
     /// Com a conta guardada: baixa o perfil inteiro e conta o que veio.

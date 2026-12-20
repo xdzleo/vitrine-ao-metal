@@ -410,6 +410,9 @@ pub fn ler_pe_bytes(b: &[u8]) -> Option<Pe> {
 fn ler_pe_com(cab: &[u8], ler: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>) -> Option<Pe> {
     if cab.get(..2)? != b"MZ" { return None; }
     let nt = u32_em(cab, 0x3c)? as usize;
+    // Num `.exe` de DOS (ou comprimido pelo PKLITE) o 0x3C é lixo, até 4 GB: lido como tamanho,
+    // a leitura pedia memória sem fim e o Tungsten caía. Um PE de verdade põe o cabeçalho perto.
+    if nt > 1 << 16 { return None; }
     // Um cabeçalho que não coube nos primeiros 4 KB (raro): lê de onde ele está.
     let cab: Vec<u8> = if nt + 0x400 > cab.len() { ler(0, nt + 0x1000)? } else { cab.to_vec() };
     let b = &cab[..];
@@ -796,13 +799,28 @@ fn eh_reshade_nosso(caminho: &Path) -> bool {
     })
 }
 
+/// Mexe no `ReShade.ini` pelo texto: `mudar` devolve o texto novo, ou `None` para
+/// deixar como está. O arquivo que existe mas não deu para ler (preso por outro
+/// programa) ou que não está em UTF-8 (salvo à mão em ANSI, com acento num caminho)
+/// fica intocado: lido como vazio, ele seria trocado por uma seção só, e iam junto
+/// as pastas de efeitos, as teclas e o resto do que o usuário ajustou.
+fn ini_mexer(ini: &Path, mudar: impl FnOnce(&str) -> Option<String>) {
+    let texto = match std::fs::read(ini) {
+        Ok(b) => match String::from_utf8(b) { Ok(t) => t, Err(_) => return },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    // O BOM do Bloco de Notas fica onde estava; sem tirá-lo, a seção da primeira
+    // linha não seria achada e sairia repetida.
+    let (bom, corpo) = match texto.strip_prefix('\u{feff}') { Some(c) => ("\u{feff}", c), None => ("", texto.as_str()) };
+    if let Some(nova) = mudar(corpo).filter(|n| n != corpo) {
+        let _ = std::fs::write(ini, format!("{bom}{nova}"));
+    }
+}
+
 /// Põe uma chave do `ReShade.ini` num valor, trocando a linha se ela já existir.
 fn ini_definir(ini: &Path, secao: &str, chave: &str, valor: &str) {
-    let texto = std::fs::read_to_string(ini).unwrap_or_default();
-    let nova = ini_com(&texto, secao, chave, valor);
-    if nova != texto {
-        let _ = std::fs::write(ini, nova);
-    }
+    ini_mexer(ini, |texto| Some(ini_com(texto, secao, chave, valor)));
 }
 
 /// O texto do `.ini` com a chave no valor pedido. Puro, para testar.
@@ -869,28 +887,29 @@ pub fn overlay_do_jogo(j: &Jogo) -> Option<[u16; 4]> {
     na_pasta(dir).reshade.as_ref()?;
     let ini = dir.join("ReShade.ini");
     ini_definir(&ini, "INPUT", "GamepadNavigation", "1");
-    Some(tecla_do_overlay(&std::fs::read_to_string(&ini).unwrap_or_default()))
+    Some(tecla_do_overlay(&String::from_utf8_lossy(&std::fs::read(&ini).unwrap_or_default())))
 }
 
 /// Liga uma chave no `ReShade.ini` só se ela ainda não estiver lá.
 fn ini_garantir(ini: &Path, secao: &str, chave: &str, valor: &str) {
-    let texto = std::fs::read_to_string(ini).unwrap_or_default();
-    let mut linhas: Vec<String> = texto.lines().map(str::to_string).collect();
-    let cab = format!("[{secao}]");
-    let inicio = linhas.iter().position(|l| l.trim().eq_ignore_ascii_case(&cab));
-    match inicio {
-        Some(i) => {
-            let fim = linhas[i + 1..].iter().position(|l| l.trim_start().starts_with('[')).map_or(linhas.len(), |k| i + 1 + k);
-            if linhas[i + 1..fim].iter().any(|l| l.split('=').next().is_some_and(|k| k.trim().eq_ignore_ascii_case(chave))) { return; }
-            linhas.insert(fim, format!("{chave}={valor}"));
+    ini_mexer(ini, |texto| {
+        let mut linhas: Vec<String> = texto.lines().map(str::to_string).collect();
+        let cab = format!("[{secao}]");
+        let inicio = linhas.iter().position(|l| l.trim().eq_ignore_ascii_case(&cab));
+        match inicio {
+            Some(i) => {
+                let fim = linhas[i + 1..].iter().position(|l| l.trim_start().starts_with('[')).map_or(linhas.len(), |k| i + 1 + k);
+                if linhas[i + 1..fim].iter().any(|l| l.split('=').next().is_some_and(|k| k.trim().eq_ignore_ascii_case(chave))) { return None; }
+                linhas.insert(fim, format!("{chave}={valor}"));
+            }
+            None => {
+                if linhas.last().is_some_and(|l| !l.trim().is_empty()) { linhas.push(String::new()); }
+                linhas.push(cab);
+                linhas.push(format!("{chave}={valor}"));
+            }
         }
-        None => {
-            if linhas.last().is_some_and(|l| !l.trim().is_empty()) { linhas.push(String::new()); }
-            linhas.push(cab);
-            linhas.push(format!("{chave}={valor}"));
-        }
-    }
-    let _ = std::fs::write(ini, linhas.join("\r\n") + "\r\n");
+        Some(linhas.join("\r\n") + "\r\n")
+    });
 }
 
 // ---------------------------------------------------------------- instalar e remover
@@ -1155,6 +1174,23 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Um `.exe` de DOS com lixo no 0x3C (até 4 GB) não vira um pedido de memória desse tamanho.
+    #[test]
+    fn exe_de_dos_com_lixo_no_cabecalho_nao_pede_memoria_sem_fim() {
+        let d = std::env::temp_dir().join(format!("vitrine-renodx-dos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut b = vec![0u8; 2048];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3c..0x40].copy_from_slice(&0xF0F0_F0F0u32.to_le_bytes());
+        let exe = d.join("JOGO.EXE");
+        std::fs::write(&exe, &b).unwrap();
+        assert!(ler_pe(&exe).is_none());
+        assert!(ler_pe_bytes(&b).is_none());
+        assert_eq!(executavel_do_jogo(&d, "Jogo", None), Some(exe));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn normaliza_como_o_launcher() {
         assert_eq!(normalizar("The Witcher® 3: Wild Hunt"), "witcher3wildhunt");
@@ -1211,6 +1247,35 @@ mod tests {
         ini_garantir(&ini, "OVERLAY", "TutorialProgress", "4");
         let t = std::fs::read_to_string(&ini).unwrap();
         assert!(t.contains("DisabledAddons=Meu") && !t.contains("Generic Depth") && t.contains("[OVERLAY]\r\nTutorialProgress=4"));
+    }
+
+    /// Um `ReShade.ini` salvo em ANSI (acento fora de UTF-8) era lido como vazio e
+    /// trocado por uma seção só, a cada ficha aberta: sumiam pastas, teclas e presets.
+    #[test]
+    fn ini_que_nao_e_utf8_nao_e_trocado() {
+        let dir = std::env::temp_dir().join(format!("tungsten-renodx-ini-ansi-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ini = dir.join("ReShade.ini");
+        let ansi = b"[GENERAL]\r\nEffectSearchPaths=C:\\Jogos\\A\xe7\xe3o\\shaders\r\nPresetPath=.\\Meu.ini\r\n".to_vec();
+        std::fs::write(&ini, &ansi).unwrap();
+        ini_definir(&ini, "INPUT", "GamepadNavigation", "1");
+        ini_garantir(&ini, "OVERLAY", "TutorialProgress", "4");
+        assert_eq!(std::fs::read(&ini).unwrap(), ansi);
+
+        // Com o BOM do Bloco de Notas: a seção da primeira linha é achada, não repetida.
+        std::fs::write(&ini, "\u{feff}[INPUT]\r\nKeyOverlay=36,0,0,0\r\n").unwrap();
+        ini_definir(&ini, "INPUT", "GamepadNavigation", "1");
+        ini_garantir(&ini, "INPUT", "KeyOverlay", "35,0,0,0");
+        let t = std::fs::read_to_string(&ini).unwrap();
+        assert!(t.starts_with("\u{feff}[INPUT]\r\n"), "{t:?}");
+        assert_eq!(t.matches("[INPUT]").count(), 1, "{t:?}");
+        assert!(t.contains("KeyOverlay=36,0,0,0\r\nGamepadNavigation=1"), "{t:?}");
+
+        // Sem o arquivo: nasce com a chave.
+        let _ = std::fs::remove_file(&ini);
+        ini_definir(&ini, "INPUT", "GamepadNavigation", "1");
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "[INPUT]\nGamepadNavigation=1\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// O catálogo de verdade e um jogo conhecido. `-- --ignored catalogo_de_verdade --nocapture`.

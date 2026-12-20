@@ -138,7 +138,8 @@ pub fn escolher_exophase(corpo: &[u8], nome: &str, plataformas: &[&str]) -> Opti
 }
 
 fn desfazer_html(t: &str) -> String {
-    t.replace("&amp;", "&").replace("&quot;", "\"").replace("&#039;", "'").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").trim().to_string()
+    // O `&amp;` por último: antes, `&amp;lt;` (o texto "&lt;") virava `<`.
+    t.replace("&quot;", "\"").replace("&#039;", "'").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").trim().to_string()
 }
 
 /// A lista da página do jogo no Exophase.
@@ -151,11 +152,17 @@ pub fn ler_conquistas(html: &str) -> Vec<Conquista> {
         let entre = |abre: &str, fecha: &str| b.find(abre).map(|i| &b[i + abre.len()..]).and_then(|r| r.find(fecha).map(|j| r[..j].to_string()));
         let nome = entre("award-title", "</a>").and_then(|t| t.rsplit('>').next().map(desfazer_html)).unwrap_or_default();
         if nome.is_empty() { continue; }
-        let descricao = entre("award-description", "</div>").map(|t| desfazer_html(&t.replace("<p>", "").replace("</p>", "").trim_start_matches(['"', '>', ' ']).to_string())).unwrap_or_default();
-        let descricao = descricao.split_once('>').map(|(_, d)| d.to_string()).unwrap_or(descricao);
+        /* O RESTO DA TAG (`" class="...">`) sai pelo primeiro `>` AINDA CRU: depois de
+         * desfazer o `&gt;` do texto ("mais de 100 &gt; pontos"), o corte caía nele. */
+        let descricao = entre("award-description", "</div>")
+            .map(|t| {
+                let t = t.replace("<p>", "").replace("</p>", "");
+                desfazer_html(t.split_once('>').map_or(t.as_str(), |(_, d)| d))
+            })
+            .unwrap_or_default();
         let icone = entre("src=\"", "\"").filter(|u| u.starts_with("https://m.exophase.com/")).unwrap_or_default();
         let raridade = entre("data-average=\"", "\"").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        saida.push((nome, desfazer_html(&descricao), icone, raridade));
+        saida.push((nome, descricao, icone, raridade));
     }
     saida
 }
@@ -230,5 +237,8 @@ mod tests {
         assert_eq!(c[0].1, "Find the women in Rhodes & more");
         assert!(c[0].2.starts_with("https://m.exophase.com/"));
         assert_eq!(c[0].3, 53.68);
+        // Classe só `award-description` e um `&gt;` no texto: a frase sai inteira.
+        let html = r#"<li class="award" data-average="1.5"><div class="award-title"><a href="x">Mira</a></div><div class="award-description"><p>Acerte mais de 100 &gt; 50 vezes &amp;lt;3</p></div></li>"#;
+        assert_eq!(ler_conquistas(html)[0].1, "Acerte mais de 100 > 50 vezes &lt;3");
     }
 }

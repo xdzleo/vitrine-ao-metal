@@ -1373,17 +1373,22 @@ impl HidGamepad {
 
             // Cem milissegundos de espera máxima só para poder conferir o
             // pedido de encerrar; o caso comum acorda muito antes disso.
+            let mut transferred = 0u32;
             if WaitForSingleObject(event, 100) != WAIT_OBJECT_0 {
                 let _ = CancelIo(self.handle);
-                continue;
+                /* O PEDIDO CANCELADO AINDA NÃO ACABOU: o Windows escreve o fim dele no
+                 * OVERLAPPED e no buffer depois. Pedir outro sem esperar fazia o fim do
+                 * velho cair no novo (o "cancelado" parecia o controle desligando) e,
+                 * saindo daqui, escrever em memória já devolvida. Se o relatório chegou
+                 * nesse meio-tempo, ele vale. */
+                if GetOverlappedResult(self.handle, &overlapped, &mut transferred, true).is_err() || transferred == 0 {
+                    continue;
+                }
+            } else if GetOverlappedResult(self.handle, &overlapped, &mut transferred, false).is_err() {
+                break;
             }
 
             let at = qpc();
-
-            let mut transferred = 0u32;
-            if GetOverlappedResult(self.handle, &overlapped, &mut transferred, false).is_err() {
-                break;
-            }
             if transferred == 0 {
                 continue;
             }

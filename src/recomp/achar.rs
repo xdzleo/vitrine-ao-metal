@@ -351,42 +351,25 @@ pub struct App {
     pub desinstalar: String,
 }
 
-/// Lê a saída de `reg query … /s`: uma chave por bloco, um valor por linha.
-pub fn ler_reg(saida: &str) -> Vec<App> {
-    let mut apps: Vec<App> = Vec::new();
-    for l in saida.lines() {
-        if l.starts_with("HKEY_") {
-            apps.push(App::default());
-            continue;
-        }
-        let Some(app) = apps.last_mut() else { continue };
-        let mut partes = l.trim_start().splitn(3, "    ");
-        let (Some(nome), Some(tipo), Some(valor)) = (partes.next(), partes.next(), partes.next()) else { continue };
-        if !tipo.trim().starts_with("REG_") {
-            continue;
-        }
-        let valor = valor.trim().to_string();
-        match nome.trim() {
-            "DisplayName" => app.nome = valor,
-            "InstallLocation" => app.pasta = valor,
-            "DisplayIcon" => app.icone = valor,
-            "UninstallString" => app.desinstalar = valor,
-            _ => {}
-        }
-    }
-    apps.retain(|a| !a.nome.is_empty());
-    apps
+/// Os programas de uma chave de desinstalação (`colmeia\caminho\<cada um>`).
+fn apps_em(colmeia: windows::Win32::System::Registry::HKEY, caminho: &str) -> Vec<App> {
+    use crate::instalado_onde::{filhas, ler_texto};
+    filhas(colmeia, caminho).into_iter().filter_map(|filha| {
+        let chave = format!("{caminho}\\{filha}");
+        let ler = |v: &str| ler_texto(colmeia, &chave, v).map(|s| s.trim().to_string()).unwrap_or_default();
+        let app = App { nome: ler("DisplayName"), pasta: ler("InstallLocation"), icone: ler("DisplayIcon"), desinstalar: ler("UninstallString") };
+        (!app.nome.is_empty()).then_some(app)
+    }).collect()
 }
 
+/// DIRETO DO REGISTRO, em UTF-16: a saída do `reg query` vem na página do console (850 no
+/// Windows em português), e as pastas com acento (`C:\Users\João\...`) chegavam estragadas
+/// e nunca existiam.
 fn installed_apps() -> Vec<App> {
-    use std::os::windows::process::CommandExt;
-    let mut o = Vec::new();
-    for chave in [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall", r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall", r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"] {
-        if let Ok(s) = std::process::Command::new("reg").args(["query", chave, "/s"]).creation_flags(0x0800_0000).output() {
-            o.extend(ler_reg(&String::from_utf8_lossy(&s.stdout)));
-        }
-    }
-    o
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    const CHAVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    const CHAVE_32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+    [(HKEY_CURRENT_USER, CHAVE), (HKEY_LOCAL_MACHINE, CHAVE), (HKEY_LOCAL_MACHINE, CHAVE_32)].into_iter().flat_map(|(c, k)| apps_em(c, k)).collect()
 }
 
 /// Onde um instalador pôs o jogo, pela lista de programas do Windows: a pasta que ele
@@ -574,11 +557,6 @@ mod tests {
 
     #[test]
     fn o_jogo_instalado_em_outro_lugar_sai_da_lista_do_windows() {
-        let saida = "\r\nHKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Madden08\r\n    DisplayName    REG_SZ    Madden NFL 08\r\n    InstallLocation    REG_SZ    C:\\Jogos\\Madden\r\n    UninstallString    REG_SZ    \"C:\\Jogos\\Madden\\unins000.exe\"\r\n\r\nHKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Outro\r\n    DisplayName    REG_SZ    Madden NFL 25\r\n    EstimatedSize    REG_DWORD    0x10\r\n";
-        let apps = ler_reg(saida);
-        assert_eq!(apps.len(), 2);
-        assert_eq!(apps[0], App { nome: "Madden NFL 08".into(), pasta: "C:\\Jogos\\Madden".into(), icone: String::new(), desinstalar: "\"C:\\Jogos\\Madden\\unins000.exe\"".into() });
-
         let d = pasta("instalado");
         por(&d, "MaddenNFL08.exe", 2_000_000);
         por(&d, "unins000.exe", 3_000_000);
@@ -591,5 +569,21 @@ mod tests {
         // O que está na nossa própria pasta não conta como "instalado em outro lugar".
         assert_eq!(pick(&lista, &nomes, &d, None), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A lista do Windows lida direto do registro: a pasta com acento chega inteira (o
+    /// `reg query` a entregava na página 850, estragada).
+    #[test]
+    fn a_lista_do_windows_guarda_os_acentos() {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+        let raiz = format!(r"Software\VitrineTesteAchar{}", std::process::id());
+        let chave = format!(r"HKCU\{raiz}\Jogo");
+        let reg = |args: &[&str]| std::process::Command::new("reg").args(args).output().unwrap();
+        assert!(reg(&["add", &chave, "/v", "DisplayName", "/t", "REG_SZ", "/d", "Jogo da Ação", "/f"]).status.success());
+        assert!(reg(&["add", &chave, "/v", "InstallLocation", "/t", "REG_SZ", "/d", r"C:\Users\João\Ação", "/f"]).status.success());
+        reg(&["add", &format!(r"HKCU\{raiz}\SemNome"), "/f"]);
+        let apps = apps_em(HKEY_CURRENT_USER, &raiz);
+        reg(&["delete", &format!(r"HKCU\{raiz}"), "/f"]);
+        assert_eq!(apps, [App { nome: "Jogo da Ação".into(), pasta: r"C:\Users\João\Ação".into(), ..Default::default() }]);
     }
 }

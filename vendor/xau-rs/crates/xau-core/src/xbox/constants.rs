@@ -25,6 +25,8 @@ pub mod header_names {
 }
 
 pub mod header_values {
+    /// The legacy (Xbox 360) contract of the achievements service.
+    pub const CONTRACT_VERSION_1: &str = "1";
     pub const CONTRACT_VERSION_2: &str = "2";
     pub const CONTRACT_VERSION_3: &str = "3";
     pub const CONTRACT_VERSION_4: &str = "4";
@@ -181,6 +183,12 @@ pub fn query_achievements_url_continued(
 
 pub fn query_achievements_360_url(xuid: &str, title_id: &str) -> String {
     format!("https://achievements.xboxlive.com/users/xuid({xuid})/titleachievements?titleId={title_id}&maxItems=1000")
+}
+
+/// The Xbox 360 achievements the user EARNED in a title (contract 1). `titleachievements`
+/// is the title's catalogue only: every entry `unlocked: false`, dated 2002-11-15.
+pub fn query_unlocked_achievements_360_url(xuid: &str, title_id: &str) -> String {
+    format!("https://achievements.xboxlive.com/users/xuid({xuid})/achievements?titleId={title_id}&maxItems=1000")
 }
 
 pub fn update_achievements_url(xuid: &str, service_config_id: &str) -> String {

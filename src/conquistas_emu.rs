@@ -29,15 +29,68 @@ fn pastas(dir: &Path) -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir())
 }
 
+/// A pasta Documentos de verdade (a que o Windows diz, também quando o OneDrive a levou),
+/// a mesma que o Xenia, o PCSX2 e o DuckStation usam.
+pub(crate) fn documentos() -> Option<PathBuf> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+    let conhecida = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0.cast()));
+            s
+        })
+    };
+    conhecida
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("Documents")))
+}
+
+/// Onde o Xenia guarda os perfis: ao lado do executável no modo portátil (`portable.txt`, o
+/// que o Tungsten instala); sem ele, em Documentos\Xenia, que é onde fica o Xenia que a pessoa
+/// instalou por conta própria (e que o Tungsten não muda). Antes só a pasta do executável era
+/// olhada, e esse Xenia nunca dava aviso nem lista de conquistas.
+fn raiz_xenia(dir: &Path) -> PathBuf {
+    if dir.join("portable.txt").is_file() {
+        return dir.to_path_buf();
+    }
+    documentos().map(|d| d.join("Xenia")).filter(|p| p.is_dir()).unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// O `dev_hdd0` do RPCS3: ao lado do executável, a não ser que o `config/vfs.yml` diga outro
+/// lugar. MUITA GENTE O MUDA DE DISCO (os jogos instalados moram nele), e os troféus iam junto:
+/// a pasta ao lado do executável ficava vazia, sem aviso e sem lista.
+fn dev_hdd0(dir: &Path) -> PathBuf {
+    let padrao = dir.join("dev_hdd0");
+    let Some(texto) = ["config/vfs.yml", "vfs.yml"].iter().find_map(|n| std::fs::read_to_string(dir.join(n)).ok()) else {
+        return padrao;
+    };
+    let valor = |chave: &str| {
+        texto.lines().find_map(|l| {
+            let v = l.trim().strip_prefix(chave)?.trim_start().strip_prefix(':')?;
+            Some(v.trim().trim_matches(['"', '\'']).to_string())
+        })
+    };
+    // `$(EmulatorDir)` vazio é a pasta do executável; com barra no fim, como o RPCS3 a usa.
+    let mut emulador = valor("$(EmulatorDir)").filter(|v| !v.is_empty()).unwrap_or_else(|| dir.display().to_string());
+    if !emulador.ends_with(['/', '\\']) {
+        emulador.push('/');
+    }
+    match valor("/dev_hdd0/").filter(|v| !v.is_empty()) {
+        Some(v) => PathBuf::from(v.replace("$(EmulatorDir)", &emulador)),
+        None => PathBuf::from(emulador).join("dev_hdd0"),
+    }
+}
+
 /// Os arquivos de conquista de todos os jogos deste emulador.
 pub fn arquivos(system: System, dir: &Path) -> Vec<PathBuf> {
     match system {
-        System::Ps3 => pastas(&dir.join("dev_hdd0/home"))
+        System::Ps3 => pastas(&dev_hdd0(dir).join("home"))
             .flat_map(|usuario| pastas(&usuario.join("trophy")).collect::<Vec<_>>())
             .map(|jogo| jogo.join("TROPUSR.DAT"))
             .filter(|p| p.is_file())
             .collect(),
-        System::Xbox360 => pastas(&dir.join("content"))
+        System::Xbox360 => pastas(&raiz_xenia(dir).join("content"))
             .flat_map(|perfil| {
                 let x = perfil.file_name().unwrap_or_default().to_os_string();
                 std::fs::read_dir(perfil.join("FFFE07D1/00010000").join(x)).into_iter().flatten().flatten().map(|e| e.path())
@@ -390,6 +443,44 @@ mod tests {
         assert_eq!((lista[0].titulo.as_str(), lista[0].descricao.as_str()), ("Começo", "Passe da fase 1"));
         assert_eq!((lista[0].pontos, lista[0].ganha, lista[1].ganha), (25, true, false));
         assert!(gpd(&d[..60]).is_none() && gpd(b"lixo").is_none());
+    }
+
+    /// O `dev_hdd0` que a pessoa levou para outro disco, pelo `config/vfs.yml` do RPCS3.
+    #[test]
+    fn o_dev_hdd0_do_rpcs3_pode_estar_em_outro_disco() {
+        let dir = std::env::temp_dir().join(format!("vitrine-rpcs3-vfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        assert_eq!(dev_hdd0(&dir), dir.join("dev_hdd0"), "sem vfs.yml");
+        let vfs = |t: &str| std::fs::write(dir.join("config/vfs.yml"), t).unwrap();
+        vfs("$(EmulatorDir): \"\"\n/dev_hdd0/: $(EmulatorDir)dev_hdd0/\n/dev_hdd1/: $(EmulatorDir)dev_hdd1/\n");
+        assert_eq!(dev_hdd0(&dir), PathBuf::from(format!("{}/dev_hdd0/", dir.display())), "o padrão escrito por extenso");
+        vfs("$(EmulatorDir): \"\"\n/dev_hdd0/: D:/PS3/dev_hdd0/\n");
+        assert_eq!(dev_hdd0(&dir), PathBuf::from("D:/PS3/dev_hdd0/"));
+        vfs("$(EmulatorDir): E:/RPCS3/\n/dev_hdd0/: $(EmulatorDir)hdd/\n");
+        assert_eq!(dev_hdd0(&dir), PathBuf::from("E:/RPCS3/hdd/"));
+        vfs("/dev_hdd0: x\n/dev_hdd0/: \"\"\n");
+        assert_eq!(dev_hdd0(&dir), PathBuf::from(format!("{}/", dir.display())).join("dev_hdd0"), "vazio é o padrão");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// O Xenia portátil (o do Tungsten) guarda ao lado do executável; o outro, em Documentos.
+    #[test]
+    fn o_xenia_portatil_guarda_ao_lado_do_executavel() {
+        let dir = std::env::temp_dir().join(format!("vitrine-xenia-raiz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let docs = documentos().map(|d| d.join("Xenia")).filter(|p| p.is_dir());
+        assert_eq!(raiz_xenia(&dir), docs.unwrap_or_else(|| dir.clone()), "sem portable.txt");
+        std::fs::write(dir.join("portable.txt"), b"").unwrap();
+        assert_eq!(raiz_xenia(&dir), dir);
+        let gpd = dir.join("content/E0000ABCDEF/FFFE07D1/00010000/E0000ABCDEF");
+        std::fs::create_dir_all(&gpd).unwrap();
+        std::fs::write(gpd.join("4D5307E6.gpd"), b"XDBF").unwrap();
+        std::fs::write(gpd.join("FFFE07D1.gpd"), b"XDBF").unwrap();
+        assert_eq!(arquivos(System::Xbox360, &dir), vec![gpd.join("4D5307E6.gpd")]);
+        assert!(documentos().is_some_and(|d| d.is_absolute()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
