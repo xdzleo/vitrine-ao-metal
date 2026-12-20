@@ -113,6 +113,11 @@ pub enum Kind {
     /// Filtro anterior e próximo — tudo, favoritos, recentes. `LT` e `RT`.
     FilterPrev,
     FilterNext,
+    /// O gatilho SEGURADO: mais uma página para cima (`false`) ou para baixo (`true`).
+    /// O primeiro aperto continua sendo `FilterPrev`/`FilterNext`; só o que vem depois
+    /// dele é `Pagina`, para quem dá outro papel ao gatilho (a aba da ficha, a lista
+    /// de consoles) não ficar trocando sem parar.
+    Pagina(bool),
     /// Posição bruta do analógico, para rolagem contínua. De -1 a 1.
     Axis { x: f32, y: f32 },
 }
@@ -663,6 +668,7 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
             nav.button_edges(buttons,at,queue,&MAP);
             nav.publish_axis(state.x,state.y,at,queue);
         }
+        nav.gatilhos(state.left_trigger,state.right_trigger,qpc(),queue);
         let apertos=vgi_guide(p);
         let guia_baixo=vgi_guide_down(p)!=0;
         let visto=segurado.apertado();
@@ -678,7 +684,7 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         if next<0{break;}
         fresh=next==1;
         // Com o guia apertado, acorda a cada 8 ms: é assim que o segurado é medido.
-        if !fresh {vgi_wait(p,if nav.latched.is_some()||guia_baixo{8}else{250});}
+        if !fresh {vgi_wait(p,if nav.latched.is_some()||guia_baixo||nav.gatilho_segurado(){8}else{250});}
     }
     publicar(Bruto::default());
     nav.publish_axis(0.,0.,qpc(),queue);*nav=Navigator::default();vgi_close(p);true
@@ -842,6 +848,32 @@ struct Navigator {
     buttons: u32,
     /// Última posição de analógico publicada, para não republicar tremor.
     published_axis: (f32, f32),
+    /// LT e RT segurados: desde quando, e a última página que cada um deu.
+    gatilhos: [Option<(u64, u64)>; 2],
+}
+
+/* O GATILHO SEGURADO ROLA BRUTALMENTE RÁPIDO. Apertar dá uma página (o evento de
+ * sempre); segurar, depois de uma pausa curta, repete as páginas, e quanto mais fundo
+ * o gatilho, mais rápido: de ~7 páginas por segundo no começo do curso a ~30 no fundo,
+ * e ainda mais depois de um segundo segurando. Só repete com a Tungsten na frente: o
+ * RT segurado num jogo de corrida é o acelerador, não uma lista. */
+const GATILHO_LIMIAR: f32 = 0.12;
+const GATILHO_ESPERA_MS: u64 = 260;
+fn intervalo_do_gatilho_ms(pressao: f32, segurando_ms: u64) -> u64 {
+    let p = ((pressao - GATILHO_LIMIAR) / (1.0 - GATILHO_LIMIAR)).clamp(0.0, 1.0);
+    let base = 140.0 - 108.0 * p; // 140 ms leve, 32 ms no fundo
+    let base = if segurando_ms > GATILHO_ESPERA_MS + 1000 { base * 0.6 } else { base };
+    (base as u64).max(16)
+}
+fn tungsten_na_frente() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let janela = GetForegroundWindow();
+        if janela.0.is_null() { return false; }
+        let mut dono = 0u32;
+        GetWindowThreadProcessId(janela, Some(&mut dono));
+        dono == std::process::id()
+    }
 }
 
 /// Quanto o analógico precisa andar para valer uma publicação nova.
@@ -858,6 +890,22 @@ struct Navigator {
 const AXIS_EPSILON: f32 = 0.02;
 
 impl Navigator {
+    /// LT e RT de 0 a 1. Chamado a cada leitura, mudou o relatório ou não.
+    fn gatilhos(&mut self, lt: f32, rt: f32, at: u64, queue: &EventQueue) {
+        let ms = |d: u64| d.saturating_mul(1000) / qpc_frequency();
+        let mut frente: Option<bool> = None;
+        for (lado, pressao) in [(0usize, lt), (1usize, rt)] {
+            if pressao < GATILHO_LIMIAR { self.gatilhos[lado] = None; continue; }
+            let Some((desde, ultimo)) = self.gatilhos[lado] else { self.gatilhos[lado] = Some((at, at)); continue; };
+            let segurando = ms(at.saturating_sub(desde));
+            if segurando < GATILHO_ESPERA_MS { continue; }
+            if ms(at.saturating_sub(ultimo)) < intervalo_do_gatilho_ms(pressao, segurando) && ultimo != desde { continue; }
+            if !*frente.get_or_insert_with(tungsten_na_frente) { self.gatilhos[lado] = Some((desde, at)); continue; }
+            queue.push(InputEvent::new(Kind::Pagina(lado == 1), at));
+            self.gatilhos[lado] = Some((desde, at));
+        }
+    }
+    fn gatilho_segurado(&self) -> bool { self.gatilhos.iter().any(Option::is_some) }
     fn axis(&mut self, x: f32, y: f32, at: u64, queue: &EventQueue) {
         let magnitude = (x * x + y * y).sqrt();
 
@@ -1047,6 +1095,7 @@ unsafe fn run_xinput(
         }
 
         guide.update(state.Gamepad.wButtons.0 & 0x0400 != 0, qpc(), queue);
+        navigator.gatilhos(state.Gamepad.bLeftTrigger as f32 / 255., state.Gamepad.bRightTrigger as f32 / 255., qpc(), queue);
         if state.dwPacketNumber == previous_packet {
             if let Some(direction)=navigator.latched {navigator.step(direction,qpc(),queue);}
             continue;
@@ -1426,6 +1475,8 @@ impl HidGamepad {
                 buttons_previous = buttons;
             }
             navigator.button_edges(buttons, at, queue, &map);
+            // Os gatilhos do HID chegam como botões (ver `hid_button_map`): sem a pressão, a velocidade do meio.
+            navigator.gatilhos(if buttons & (1 << 6) != 0 { 0.6 } else { 0. }, if buttons & (1 << 7) != 0 { 0.6 } else { 0. }, at, queue);
         }
 
         let _ = CloseHandle(event);
@@ -1510,6 +1561,15 @@ mod tests {
 
     fn event(kind: Kind) -> InputEvent {
         InputEvent::new(kind, 0)
+    }
+
+    #[test]
+    fn gatilho_mais_fundo_rola_mais_rapido() {
+        let leve = intervalo_do_gatilho_ms(0.2, 300);
+        let fundo = intervalo_do_gatilho_ms(1.0, 300);
+        assert!(leve > fundo && fundo <= 35 && leve >= 120, "leve {leve} ms, fundo {fundo} ms");
+        assert!(intervalo_do_gatilho_ms(1.0, 3000) < fundo, "segurar mais de um segundo acelera");
+        assert!(intervalo_do_gatilho_ms(1.0, 9999) >= 16, "nunca mais de uma página por quadro de 60 Hz");
     }
 
     #[test]

@@ -159,8 +159,39 @@ fn memoria_total() -> (u64, u64) {
     (m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys)
 }
 
+/// Um programa da lista: todos os processos com o mesmo executável juntos.
+#[derive(Clone, Debug, Default)]
+pub struct Programa {
+    /// O nome amigável ("Google Chrome"), ou o executável sem o ".exe".
+    pub nome: String,
+    pub exe: String,
+    /// O caminho do executável (o ícone sai dele); vazio quando o Windows não deixa ler.
+    pub caminho: String,
+    /// O título da janela, quando é um aplicativo.
+    pub titulo: String,
+    pub pids: Vec<u32>,
+    pub memoria: u64,
+    /// Porcentagem do PC inteiro.
+    pub cpu: f32,
+    /// Tem janela na barra de tarefas.
+    pub app: bool,
+    /// Do Windows ou do Tungsten: não se encerra daqui.
+    pub protegido: bool,
+}
+
+/// O PC agora: os programas (aplicativos primeiro, o mais pesado no alto), a CPU e a memória.
+#[derive(Clone, Debug, Default)]
+pub struct Resumo {
+    pub programas: Vec<Programa>,
+    pub cpu: f32,
+    pub memoria_usada: u64,
+    pub memoria_total: u64,
+    /// Quantos processos ao todo.
+    pub quantos: usize,
+}
+
 /// A lista agrupada, a mais pesada primeiro, com CPU e memória do PC inteiro.
-pub fn listar() -> serde_json::Value {
+pub fn resumo() -> Resumo {
     let procs = instantaneo();
     let janelas = janelas();
     let agora = Instant::now();
@@ -202,17 +233,29 @@ pub fn listar() -> serde_json::Value {
     }
     let mut lista: Vec<Grupo> = grupos.into_values().collect();
     lista.sort_by(|a, b| b.app.cmp(&a.app).then(b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal)).then(b.memoria.cmp(&a.memoria)));
-    let processos: Vec<serde_json::Value> = lista.iter().map(|g| serde_json::json!({
-        "nome": if g.nome.is_empty() { g.exe.trim_end_matches(".exe").to_string() } else { g.nome.clone() },
-        "exe": g.exe, "titulo": g.titulo, "pids": g.pids, "quantos": g.pids.len(),
-        "memoria": g.memoria, "cpu": (g.cpu.clamp(0.0, 100.0) * 10.0).round() / 10.0, "app": g.app,
-        "protegido": protegido(&g.exe) || g.pids.contains(&eu),
-    })).collect();
+    let caminhos: HashMap<String, String> = procs.iter().filter(|p| !p.caminho.is_empty()).map(|p| (p.nome.to_ascii_lowercase(), p.caminho.clone())).collect();
+    let programas: Vec<Programa> = lista.into_iter().map(|g| Programa {
+        nome: if g.nome.is_empty() { g.exe.trim_end_matches(".exe").to_string() } else { g.nome },
+        caminho: caminhos.get(&g.exe.to_ascii_lowercase()).cloned().unwrap_or_default(),
+        protegido: protegido(&g.exe) || g.pids.contains(&eu),
+        exe: g.exe, titulo: g.titulo, pids: g.pids, memoria: g.memoria,
+        cpu: ((g.cpu.clamp(0.0, 100.0) * 10.0).round() / 10.0) as f32, app: g.app,
+    }).collect();
     *anterior = Some(Amostra { quando: agora, cpu: procs.iter().map(|p| (p.pid, p.cpu)).collect(), sistema: sis });
     let (usada, total) = memoria_total();
+    Resumo { programas, cpu: ((cpu_total.clamp(0.0, 100.0) * 10.0).round() / 10.0) as f32, memoria_usada: usada, memoria_total: total, quantos: procs.len() }
+}
+
+/// A lista para o celular (JSON): a mesma de `resumo`.
+pub fn listar() -> serde_json::Value {
+    let r = resumo();
+    let processos: Vec<serde_json::Value> = r.programas.iter().map(|g| serde_json::json!({
+        "nome": g.nome, "exe": g.exe, "titulo": g.titulo, "pids": g.pids, "quantos": g.pids.len(),
+        "memoria": g.memoria, "cpu": g.cpu, "app": g.app, "protegido": g.protegido,
+    })).collect();
     serde_json::json!({
-        "processos": processos, "cpu": (cpu_total.clamp(0.0, 100.0) * 10.0).round() / 10.0,
-        "memoria_usada": usada, "memoria_total": total, "quantos": procs.len(),
+        "processos": processos, "cpu": r.cpu,
+        "memoria_usada": r.memoria_usada, "memoria_total": r.memoria_total, "quantos": r.quantos,
     })
 }
 

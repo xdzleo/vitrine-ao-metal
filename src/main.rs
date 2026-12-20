@@ -22,6 +22,7 @@
 
 mod shell_link;
 mod alternar;
+mod painel_pc;
 mod mouse_controle;
 mod aviso_firewall;
 mod instalado_onde;
@@ -367,7 +368,7 @@ fn engolir_entrada(p: &mut Pending) {
     p.left = 0; p.right = 0; p.up = 0; p.down = 0; p.backspace = 0;
     p.accept = false; p.enter = false; p.back = false; p.guide = false; p.guide_at = None; p.guide_hold = false;
     p.toggle_search = false; p.settings = false; p.favorite = false;
-    p.tab_prev = false; p.tab_next = false; p.filter_prev = false; p.filter_next = false;
+    p.tab_prev = false; p.tab_next = false; p.filter_prev = false; p.filter_next = false; p.pagina_cima = 0; p.pagina_baixo = 0;
     p.typed.clear(); p.wheel = 0.0; p.mouse = None; p.clique = None;
 }
 
@@ -578,6 +579,9 @@ unsafe fn try_focus_dashboard(hwnd:HWND) {
 /// O que a janela coletou desde o quadro anterior. O laço lê e zera.
 #[derive(Default)]
 struct Pending {
+    /// O LT (cima) e o RT (baixo) segurados: quantas páginas a mais (`input::Kind::Pagina`).
+    pagina_cima: u32,
+    pagina_baixo: u32,
     /// O supervisor deixou um endereço de fonte na pasta de links.
     link: bool,
     left: u32,
@@ -721,6 +725,7 @@ impl Pending {
             || self.tab_next
             || self.filter_prev
             || self.filter_next
+            || self.pagina_cima + self.pagina_baixo > 0
     }
 }
 
@@ -3282,6 +3287,16 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.janelas = ["Vodka Launcher", "Navegador", "Explorador de Arquivos"].iter().map(|t| alternar::Janela { hwnd: 0, titulo: (*t).into(), icone: String::new(), slot: -1 }).collect();
         ui.screen = layout::Screen::Console; ui.console.open(console_model::Page::Switcher); ui.console.selected = 1;
     }
+    // O gerenciador de tarefas e os apps com os dados desta máquina: só para fotografar (`--shot ... --tarefas-exemplo [--tarefas-armado]`).
+    if shot.is_some() && std::env::args().any(|a| a == "--tarefas-exemplo") {
+        ui.screen = layout::Screen::Console; ui.console.open(console_model::Page::Tarefas); ui.pc.carregando = true;
+        ui.console.selected = std::env::args().skip_while(|a| a != "--tarefas-sel").nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        ui.console.confirm_yes = std::env::args().any(|a| a == "--tarefas-armado");
+    }
+    if shot.is_some() && std::env::args().any(|a| a == "--apps-exemplo") {
+        ui.screen = layout::Screen::Console; ui.console.open(console_model::Page::Apps); ui.pc.carregando = true;
+        ui.console.selected = std::env::args().skip_while(|a| a != "--tarefas-sel").nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    }
     // Captura do menu rápido com um jogo de ReShade aberto (`--shot ... --quick-menu --overlay-exemplo`).
     if open_quick && shot.is_some() && std::env::args().any(|a| a == "--overlay-exemplo") { ui.running_name="Sekiro™: Shadows Die Twice".into(); ui.overlay_jogo=true; ui.console.selected=console_model::quick_index(console_model::QuickItem::Overlay); }
     ui.console_art = console_ready;
@@ -4302,6 +4317,13 @@ unsafe fn run() -> windows::core::Result<()> {
     // A troca de aplicativo: a lista de janelas lida em segundo plano, e as imagens ao vivo.
     let (janelas_tx,janelas_rx)=std::sync::mpsc::channel::<Vec<alternar::Janela>>();
     let mut miniaturas=alternar::Miniaturas::default();
+    // O gerenciador de tarefas e a lista de apps da barra da troca (ver `painel_pc`).
+    let painel_pc_srv=painel_pc::Servico::iniciar();
+    if shot.is_some() && ui.console.page==console_model::Page::Apps {painel_pc_srv.apps();}
+    // A linha em foco (e o "Encerrar?" armado) das capturas: só dá para pôr quando a lista chega.
+    let mut foto_sel:Option<(usize,bool)>=if shot.is_some()&&matches!(ui.console.page,console_model::Page::Tarefas|console_model::Page::Apps){
+        Some((std::env::args().skip_while(|a|a!="--tarefas-sel").nth(1).and_then(|v|v.parse().ok()).unwrap_or(0),std::env::args().any(|a|a=="--tarefas-armado")))
+    }else{None};
     /* O MODO LIVRE: o controle vira mouse e teclado nos aplicativos (ver `mouse_controle`).
      * O teclado dele é uma janela própria por cima do aplicativo (`teclado_flutuante`):
      * a Tungsten não aparece. */
@@ -6188,6 +6210,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 input::Kind::TabNext => pending.tab_next = true,
                 input::Kind::FilterPrev => pending.filter_prev = true,
                 input::Kind::FilterNext => pending.filter_next = true,
+                input::Kind::Pagina(desce) => if desce { pending.pagina_baixo += 1 } else { pending.pagina_cima += 1 },
                 // O eixo bruto só interessa para rolagem contínua, que ainda
                 // não existe; contá-lo como movimento faria a seleção correr.
                 input::Kind::Axis { .. } => {}
@@ -6466,6 +6489,46 @@ unsafe fn run() -> windows::core::Result<()> {
         mouse_controle::ASSISTENTE.store(bridge.fallback()||launcher_stage.is_some(),std::sync::atomic::Ordering::Release);
         /* A LISTA DA TROCA DE APLICATIVO chegou de novo (os ícones novos já estão no cache,
          * ou uma janela fechou). Só vale com a troca aberta. */
+        /* O GERENCIADOR DE TAREFAS E OS APPS: o que chegou da thread, e a releitura dos
+         * processos a cada 2 s enquanto o gerenciador está aberto. O foco fica no mesmo
+         * programa (pelo executável) quando a lista muda. */
+        if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Tarefas
+            &&ui.pc.pedido_em.is_none_or(|t|t.elapsed()>=std::time::Duration::from_secs(2)) {
+            ui.pc.pedido_em=Some(Instant::now());
+            painel_pc_srv.tarefas();
+        }
+        for chegou in painel_pc_srv.chegou() {
+            match chegou {
+                painel_pc::Chegou::Tarefas(mut r)=>{
+                    painel_pc::ordem_da_tela(&mut r);
+                    let foco=ui.pc.resumo.programas.get(ui.console.selected).map(|p|p.exe.to_ascii_lowercase());
+                    ui.pc.resumo=r;ui.pc.carregando=false;
+                    if ui.console.page==console_model::Page::Tarefas {
+                        if let Some(i)=foco.and_then(|e|ui.pc.resumo.programas.iter().position(|p|p.exe.to_ascii_lowercase()==e)) {ui.console.selected=i;}
+                        ui.console.selected=ui.console.selected.min(ui.pc.resumo.programas.len().saturating_sub(1));
+                    }
+                    for p in &ui.pc.resumo.programas {
+                        let chave=painel_pc::chave_do_exe(&p.caminho);
+                        if chave.is_empty() {continue;}
+                        let slot=ui.pc.icones.entry(chave.clone()).or_insert(-1);
+                        if *slot<0 {*slot=icon_array.pedir(&chave);}
+                    }
+                }
+                painel_pc::Chegou::Apps(lista)=>{
+                    ui.pc.apps=lista;ui.pc.carregando=false;
+                    if ui.console.page==console_model::Page::Apps {ui.console.selected=ui.console.selected.min(ui.pc.apps.len().saturating_sub(1));}
+                    for a in ui.pc.apps.iter_mut() {a.slot=icon_array.pedir(&a.icone);}
+                }
+                painel_pc::Chegou::Encerrado(frase)=>ui.pc.mensagem=frase,
+                painel_pc::Chegou::Icones=>{
+                    icon_array.arte_nova();
+                    for (chave,slot) in ui.pc.icones.iter_mut() {if *slot<0 {*slot=icon_array.pedir(chave);}}
+                    for a in ui.pc.apps.iter_mut().filter(|a|a.slot<0) {a.slot=icon_array.pedir(&a.icone);}
+                }
+            }
+            if let Some((sel,armado))=foto_sel.filter(|_|painel_pc::linhas(&ui)>0) {ui.console.selected=sel.min(painel_pc::linhas(&ui)-1);ui.console.confirm_yes=armado;foto_sel=None;}
+            icons_dirty=true;dirty=true;
+        }
         while let Ok(lista)=janelas_rx.try_recv() {
             if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Switcher {
                 icon_array.arte_nova();
@@ -6495,10 +6558,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
             }
             if console_action==console_model::Action::None {
-                let na_troca=ui.console.page==console_model::Page::Switcher;
+                // Na troca e nas páginas da barra dela, o Menu não abre as Configurações.
+                let na_troca=matches!(ui.console.page,console_model::Page::Switcher|console_model::Page::Tarefas|console_model::Page::Apps);
                 let entrada=console_model::Input{
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
                     tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,filter_prev:pending.filter_prev,filter_next:pending.filter_next,windows:ui.janelas.len(),
+                    linhas:painel_pc::linhas(&ui),
                 };
                 console_action=if ui.tema==temas::Tema::Xbox360&&ui.console.page==console_model::Page::Home{
                     // O Start do 360 é o "Opções do jogo" do cartão em foco (no Menu, os ajustes).
@@ -6663,6 +6728,42 @@ unsafe fn run() -> windows::core::Result<()> {
                         alternar::fechar(janela.hwnd);
                         alternar::pedir(hwnd,janelas_tx.clone(),700);
                     }
+                }
+                /* O GERENCIADOR DE TAREFAS E OS APPS (a barra de baixo da troca). A lista sai
+                 * de uma thread própria (`painel_pc`); a dos processos é lida de novo a cada 2 s
+                 * enquanto a página está aberta. */
+                Action::Tarefas=>{
+                    ui.pc.carregando=ui.pc.resumo.programas.is_empty();ui.pc.mensagem.clear();
+                    painel_pc_srv.tarefas();ui.pc.pedido_em=Some(Instant::now());
+                }
+                Action::ListaDeApps=>{ui.pc.carregando=ui.pc.apps.is_empty();painel_pc_srv.apps();}
+                Action::Encerrar(i)=>{
+                    if let Some(p)=ui.pc.resumo.programas.get(i){
+                        if p.protegido{ui.pc.mensagem=format!("{} é do Windows ou do Tungsten e não pode ser encerrado",p.nome);}
+                        else{ui.pc.mensagem=format!("Encerrando {}…",p.nome);painel_pc_srv.encerrar(p);}
+                    }
+                }
+                /* ABRIR UM APP: como um atalho da barra do console. O Tungsten sai da frente
+                 * (o app nasce por cima) e o controle vira mouse nele (o modo livre). */
+                Action::AbrirApp(i)=>{
+                    if let Some(app)=ui.pc.apps.get(i).cloned(){
+                        resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
+                        ui.screen=ui.console_previous;
+                        if ui.screen==layout::Screen::Console{ui.console.open(console_model::Page::Home);}
+                        jogo_sem_foco::menu(false);
+                        mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                        let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+                        launch::abrir_sem_admin(&app.endereco());
+                        ui.status=format!("Abrindo {}",app.nome);
+                    }
+                }
+                // O B de uma página da barra: a troca de novo, com a lista de janelas de agora.
+                Action::VoltarATroca=>{
+                    icon_array.arte_nova();
+                    ui.janelas=alternar::listar(hwnd);
+                    ui.console.janelas_mudaram(ui.janelas.len());
+                    for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {j.slot=icon_array.pedir(&j.icone);}
+                    alternar::pedir(hwnd,janelas_tx.clone(),0);
                 }
                 // A área de trabalho: a Tungsten se esconde, como o Minimizar da energia.
                 Action::Desktop=>{
@@ -6842,7 +6943,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if shot.is_some() && std::env::args().any(|a| a == "--mods-foto") { if frame == 1400 { pending.down = std::env::var("VITRINE_MODS_DESCE").ok().and_then(|v| v.parse().ok()).unwrap_or(2); } if frame == 1500 { pending.right = 1; } }
             let entrada = mods_screen::Entrada {
                 up: pending.up, down: pending.down, left: pending.left, right: pending.right,
-                pagina_acima: pending.filter_prev, pagina_abaixo: pending.filter_next,
+                pagina_acima: pending.filter_prev || pending.pagina_cima > 0, pagina_abaixo: pending.filter_next || pending.pagina_baixo > 0,
                 ordem_antes: pending.tab_prev, ordem_depois: pending.tab_next,
                 accept: pending.accept, x: pending.favorite, y: pending.toggle_search, back: pending.back,
                 menu: pending.settings,
@@ -7727,8 +7828,10 @@ unsafe fn run() -> windows::core::Result<()> {
             && !keyboard_was_open && ui.keyboard.is_none()
         {
             /* NO CATÁLOGO O X ABRE AS ORDENS (popularidade, notas, lançamentos): favoritar é
-             * dos jogos que a pessoa tem, e os gatilhos já pulam página. */
-            if ui.source_filter == layout::ABA_CATALOGO && std::mem::take(&mut pending.favorite) { ui.seletor_pedido = true; }
+             * dos jogos que a pessoa tem, e os gatilhos já pulam página. NOS CLÁSSICOS o X abre
+             * a lista de consoles, pelo mesmo motivo: os gatilhos são da rolagem rápida, e
+             * favoritar um clássico fica na ficha dele. */
+            if (ui.source_filter == layout::ABA_CATALOGO || ui.source_filter == layout::ABA_CLASSICOS) && std::mem::take(&mut pending.favorite) { ui.seletor_pedido = true; }
             if pending.favorite && ui.source_filter != recomp_screen::ABA && !ui.seletor_console {
                 if let Some(&game) = visible.get(ui.selected) {
                     let game = game as usize;
@@ -7756,9 +7859,9 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.source_filter == recomp_screen::ABA && !(pending.tab_next || pending.tab_prev) { pending.filter_next = false; pending.filter_prev = false; }
             /* NA ABA CLÁSSICOS OS GATILHOS ESCOLHEM O CONSOLE: todos, e cada console que a aba
              * tem, do que tem mais jogos para o que tem menos. */
-            /* NA ABA CLÁSSICOS OS GATILHOS (OU O CLIQUE NA PÍLULA) ABREM A LISTA DE CONSOLES:
-             * todos, e cada console com quantos jogos tem. Com ela aberta, o mesmo gatilho
-             * fecha; trocar de aba também. Quem anda e escolhe nela é `apply_input`. */
+            /* NA ABA CLÁSSICOS O X (OU O CLIQUE NA PÍLULA) ABRE A LISTA DE CONSOLES:
+             * todos, e cada console com quantos jogos tem. Com ela aberta, o mesmo X
+             * fecha; trocar de aba também. Os gatilhos rolam a grade, como nas outras abas. Quem anda e escolhe nela é `apply_input`. */
             if ui.seletor_console && (pending.tab_next || pending.tab_prev || !layout::seletor_e_da_aba(&ui)) {
                 ui.seletor_console = false;
             }
@@ -7768,8 +7871,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.seletor_lista = listas::Ordem::TODAS.iter().map(|o| (Some(o.nome()), 0)).collect();
                 ui.seletor_sel = listas::Ordem::TODAS.iter().position(|o| *o == ui.ordem_catalogo).unwrap_or(0);
             }
-            if ui.source_filter == layout::ABA_CLASSICOS && !(pending.tab_next || pending.tab_prev) && (pending.filter_next || pending.filter_prev || pediu) {
-                if ui.seletor_console && !pediu {
+            if ui.source_filter == layout::ABA_CLASSICOS && !(pending.tab_next || pending.tab_prev) && pediu {
+                if ui.seletor_console {
                     ui.seletor_console = false;
                 } else {
                     let consoles = layout::consoles_dos_classicos(&lib);
@@ -7783,6 +7886,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 // Abrir a lista não mexe na grade de trás.
                 pending.filter_next = false;
                 pending.filter_prev = false;
+                pending.pagina_cima = 0;
+                pending.pagina_baixo = 0;
             }
 
             /* Trocar de aba muda quem está visível, e o item em foco pode ter
@@ -9670,6 +9775,13 @@ unsafe fn run() -> windows::core::Result<()> {
             for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {
                 if trocaram||j.slot<0 { j.slot = icon_array.slice_of(&j.icone); }
             }
+            // E os do gerenciador de tarefas e da lista de apps.
+            for (chave, slot) in ui.pc.icones.iter_mut() {
+                if trocaram||*slot<0 { *slot = icon_array.slice_of(chave); }
+            }
+            for a in ui.pc.apps.iter_mut() {
+                if trocaram||a.slot<0 { a.slot = icon_array.slice_of(&a.icone); }
+            }
             // E as fotos dos amigos na tela também.
             if ui.screen == layout::Screen::Social {
                 if trocaram {
@@ -10730,8 +10842,8 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         *icons_dirty = true;
         return;
     }
-    let sobe = p.up as usize + if p.filter_prev { SOCIAL_SALTO } else { 0 };
-    let desce = p.down as usize + if p.filter_next { SOCIAL_SALTO } else { 0 };
+    let sobe = p.up as usize + (p.filter_prev as usize + p.pagina_cima as usize) * SOCIAL_SALTO;
+    let desce = p.down as usize + (p.filter_next as usize + p.pagina_baixo as usize) * SOCIAL_SALTO;
 
     /* ---------------- a conversa ---------------- */
     if t.no_chat {
@@ -11124,7 +11236,7 @@ fn apply_input(
     if ui.screen == layout::Screen::Library && ui.source_filter == recomp_screen::ABA && ui.focus == Focus::Grid {
         let entrada = recomp_screen::Entrada {
             up: pending.up, down: pending.down, left: pending.left, right: pending.right,
-            pagina_acima: pending.filter_prev, pagina_abaixo: pending.filter_next,
+            pagina_acima: pending.filter_prev || pending.pagina_cima > 0, pagina_abaixo: pending.filter_next || pending.pagina_baixo > 0,
             accept: pending.accept, x: pending.favorite, y: pending.toggle_search, back: pending.back,
         };
         if recomp_screen::entrada(ui, entrada) {
@@ -11146,6 +11258,9 @@ fn apply_input(
         let mut at = ui.seletor_sel.min(n - 1);
         at = at.saturating_add(pending.down as usize).saturating_sub(pending.up as usize);
         at = at.saturating_add(8 * pending.right as usize).saturating_sub(8 * pending.left as usize);
+        // Os gatilhos também pulam oito, e segurados rolam a lista inteira.
+        at = at.saturating_add(8 * (pending.filter_next as usize + pending.pagina_baixo as usize))
+            .saturating_sub(8 * (pending.filter_prev as usize + pending.pagina_cima as usize));
         ui.seletor_sel = at.min(n - 1);
         if pending.accept {
             layout::escolher_no_seletor(ui, ui.seletor_sel);
@@ -11376,14 +11491,15 @@ fn apply_input(
      * junto e na mesma coluna (no fim, o último jogo). De qualquer ponto da tela,
      * o foco vai para a grade. Clássicos (lista de consoles) e Recomp (página da
      * lista dela) dão outro papel aos gatilhos e ficam de fora. */
-    let pagina = pending.filter_next as i32 - pending.filter_prev as i32;
+    // O gatilho segurado (`pagina_*`) soma mais páginas: a rolagem rápida.
+    let pagina = (pending.filter_next as i32 + pending.pagina_baixo as i32) - (pending.filter_prev as i32 + pending.pagina_cima as i32);
     if pagina != 0 && !visible.is_empty()
-        && ui.source_filter != layout::ABA_CLASSICOS && ui.source_filter != recomp_screen::ABA
+        && ui.source_filter != recomp_screen::ABA
         && matches!(ui.focus, Focus::Grid | Focus::Header(_) | Focus::Sources(_))
     {
         let colunas = (grid.columns as usize).max(1);
         let fileiras = ((grid.height / grid.cell_h.max(1.0)).floor() as usize).max(1);
-        let salto = colunas * fileiras;
+        let salto = colunas * fileiras * pagina.unsigned_abs() as usize;
         ui.selected = if pagina > 0 {
             (ui.selected + salto).min(visible.len() - 1)
         } else {
@@ -13509,7 +13625,7 @@ mod foco_na_lista_refeita {
 fn quadro_ocupado(p: &Pending, kind: input::Kind) -> bool {
     use input::Kind as K;
     let botao = matches!(kind, K::Accept | K::Back | K::Menu | K::Alternate | K::Search | K::TabPrev | K::TabNext | K::FilterPrev | K::FilterNext);
-    let movimento = matches!(kind, K::Move(_));
+    let movimento = matches!(kind, K::Move(_) | K::Pagina(_));
     let tem_botao = p.accept || p.back || p.settings || p.favorite || p.toggle_search
         || p.tab_prev || p.tab_next || p.filter_prev || p.filter_next;
     let tem_movimento = p.up + p.down + p.left + p.right > 0;

@@ -319,7 +319,7 @@ pub fn a_vista(ui: &UiState) -> Vec<u32> {
 /// guardam onde estavam.
 pub fn animar(ui: &mut UiState, _dt: f32) -> bool {
     let guia = no_guia(ui);
-    let dentro = guia || (ui.screen == Screen::Console && !matches!(ui.console.page, Page::Home | Page::Switcher));
+    let dentro = guia || (ui.screen == Screen::Console && !matches!(ui.console.page, Page::Home | Page::Switcher | Page::Tarefas | Page::Apps));
     let fora = ui.screen != Screen::Console;
     let e = &mut ui.x360;
     if guia && !e.no_guia {

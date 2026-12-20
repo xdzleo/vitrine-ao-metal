@@ -13,10 +13,24 @@ pub enum Page {
     Achievements,
     /// A troca de aplicativo: o botão Xbox/PS segurado, como no modo Xbox do Windows.
     /// Fileira 0: os cartões (o da Tungsten primeiro, depois as janelas abertas, da
-    /// mais recente para a mais antiga). Fileira 1: a barra de baixo (Tungsten e área
-    /// de trabalho). Na fileira 1, `pick` guarda o cartão de onde a pessoa desceu.
+    /// mais recente para a mais antiga). Fileira 1: a barra de baixo (Tungsten, área de
+    /// trabalho, gerenciador de tarefas e apps; ver `BARRA_DA_TROCA`). Na fileira 1,
+    /// `pick` guarda o cartão de onde a pessoa desceu.
     Switcher,
+    /// O gerenciador de tarefas, aberto pela barra da troca: os programas e encerrar.
+    /// `confirm_yes` é o "Encerrar?" armado na linha em foco.
+    Tarefas,
+    /// Os apps do Menu Iniciar, numa lista: o A abre.
+    Apps,
 }
+
+/// Os botões da barra de baixo da troca de aplicativo, na ordem da tela.
+pub const BARRA_DA_TROCA: [&str; 4] = ["Tungsten", "Área de trabalho", "Gerenciador de tarefas", "Apps"];
+/// Onde cada página aberta pela barra fica nela (o B volta para o botão de onde saiu).
+pub const NA_BARRA_TAREFAS: usize = 2;
+pub const NA_BARRA_APPS: usize = 3;
+/// Quantas linhas o direcional para os lados pula nas listas do PC.
+pub const PULO_DA_LISTA: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerAction {
     Shutdown,
@@ -87,6 +101,16 @@ pub enum Action {
     CloseWindow(usize),
     /// Troca de aplicativo: a área de trabalho do Windows (a Tungsten se esconde).
     Desktop,
+    /// Abriu o gerenciador de tarefas: ler os programas.
+    Tarefas,
+    /// Abriu a lista de apps: ler o Menu Iniciar.
+    ListaDeApps,
+    /// Gerenciador de tarefas: encerrar o programa da linha (já confirmado).
+    Encerrar(usize),
+    /// Lista de apps: abrir o app da linha.
+    AbrirApp(usize),
+    /// O B de uma das páginas da barra: de volta à troca (a lista de janelas é lida de novo).
+    VoltarATroca,
 }
 /// As opções do menu rápido, na ordem da tela. EasyFPS e Social sobem para
 /// logo depois do som: com sete linhas à vista, no fim da lista eles ficavam
@@ -152,6 +176,8 @@ pub struct Input {
     pub filter_next: bool,
     /// Quantas janelas a troca de aplicativo tem, sem contar a da Tungsten.
     pub windows: usize,
+    /// Quantas linhas a lista da página tem (gerenciador de tarefas, apps).
+    pub linhas: usize,
 }
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -262,6 +288,15 @@ impl State {
                 Page::Confirm(action) => self.sair_da_confirmacao(action),
                 // O B fecha a troca e volta para o que estava na frente, como no Xbox.
                 Page::Switcher => return if playing { Resume } else { Previous },
+                // Com o "Encerrar?" armado, o B só desarma.
+                Page::Tarefas if self.confirm_yes => self.confirm_yes = false,
+                Page::Tarefas | Page::Apps => {
+                    let botao = if self.page == Page::Tarefas { NA_BARRA_TAREFAS } else { NA_BARRA_APPS };
+                    self.open(Page::Switcher);
+                    self.row = 1;
+                    self.selected = botao;
+                    return VoltarATroca;
+                }
             }
             return None;
         }
@@ -429,13 +464,50 @@ impl State {
                         return CloseWindow(self.selected);
                     }
                 } else {
-                    self.selected = (self.selected.saturating_add(input.right as usize)).min(1).saturating_sub(input.left as usize);
-                    if input.tab_next || input.tab_prev {
-                        self.selected ^= 1;
+                    let n = BARRA_DA_TROCA.len();
+                    self.selected = (self.selected.saturating_add(input.right as usize)).min(n - 1).saturating_sub(input.left as usize);
+                    // Os ombros dão a volta pela barra.
+                    let passo = input.tab_next as i32 - input.tab_prev as i32;
+                    if passo != 0 {
+                        self.selected = (self.selected as i32 + passo).rem_euclid(n as i32) as usize;
                     }
                     if input.accept {
-                        return if self.selected == 0 { Switch(0) } else { Desktop };
+                        return match self.selected {
+                            0 => Switch(0),
+                            1 => Desktop,
+                            NA_BARRA_TAREFAS => {
+                                self.open(Page::Tarefas);
+                                Tarefas
+                            }
+                            _ => {
+                                self.open(Page::Apps);
+                                ListaDeApps
+                            }
+                        };
                     }
+                }
+            }
+            Page::Tarefas | Page::Apps => {
+                let antes = self.selected;
+                let ultimo = input.linhas.saturating_sub(1);
+                self.selected = self.selected
+                    .saturating_add(input.down as usize + input.right as usize * PULO_DA_LISTA)
+                    .saturating_sub(input.up as usize + input.left as usize * PULO_DA_LISTA)
+                    .min(ultimo);
+                if self.page == Page::Tarefas {
+                    // Andou: o "Encerrar?" era da outra linha.
+                    if self.selected != antes {
+                        self.confirm_yes = false;
+                    }
+                    if (input.accept || input.alternate) && input.linhas > 0 {
+                        if self.confirm_yes {
+                            self.confirm_yes = false;
+                            return Encerrar(self.selected);
+                        }
+                        self.confirm_yes = true;
+                    }
+                } else if input.accept && input.linhas > 0 {
+                    return AbrirApp(self.selected);
                 }
             }
             Page::Confirm(action) => {
@@ -465,6 +537,65 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_barra_da_troca_abre_o_gerenciador_e_os_apps_e_o_b_volta_no_botao() {
+        use super::*;
+        let mut s = State::default();
+        s.open(Page::Switcher);
+        let k = |i: Input| Input { windows: 2, ..i };
+        s.step(k(Input { down: 1, ..Default::default() }), 0, false);
+        assert_eq!((s.row, s.selected), (1, 0));
+        // Os quatro botões; RB dá a volta.
+        s.step(k(Input { right: 9, ..Default::default() }), 0, false);
+        assert_eq!(s.selected, 3);
+        s.step(k(Input { tab_next: true, ..Default::default() }), 0, false);
+        assert_eq!(s.selected, 0);
+        s.step(k(Input { tab_prev: true, ..Default::default() }), 0, false);
+        assert_eq!(s.selected, 3);
+        assert_eq!(s.step(k(Input { accept: true, ..Default::default() }), 0, false), Action::ListaDeApps);
+        assert_eq!(s.page, Page::Apps);
+        // Na lista: desce, pula oito, para no fim; o A abre a linha.
+        let l = |i: Input| Input { linhas: 20, ..i };
+        s.step(l(Input { down: 2, ..Default::default() }), 0, false);
+        s.step(l(Input { right: 1, ..Default::default() }), 0, false);
+        assert_eq!(s.selected, 10);
+        s.step(l(Input { down: 99, ..Default::default() }), 0, false);
+        assert_eq!(s.step(l(Input { accept: true, ..Default::default() }), 0, false), Action::AbrirApp(19));
+        // O B volta para a troca, no botão Apps.
+        assert_eq!(s.step(l(Input { back: true, ..Default::default() }), 0, false), Action::VoltarATroca);
+        assert_eq!((s.page, s.row, s.selected), (Page::Switcher, 1, NA_BARRA_APPS));
+        s.step(k(Input { left: 1, ..Default::default() }), 0, false);
+        assert_eq!(s.step(k(Input { accept: true, ..Default::default() }), 0, false), Action::Tarefas);
+        assert_eq!(s.page, Page::Tarefas);
+    }
+
+    #[test]
+    fn encerrar_pede_confirmacao_e_andar_desarma() {
+        use super::*;
+        let mut s = State::default();
+        s.open(Page::Tarefas);
+        let l = |i: Input| Input { linhas: 5, ..i };
+        // O primeiro A arma; o segundo encerra.
+        assert_eq!(s.step(l(Input { accept: true, ..Default::default() }), 0, false), Action::None);
+        assert!(s.confirm_yes);
+        // Andou: desarmou, e o A seguinte só arma de novo.
+        s.step(l(Input { down: 1, ..Default::default() }), 0, false);
+        assert!(!s.confirm_yes);
+        s.step(l(Input { alternate: true, ..Default::default() }), 0, false);
+        // O B desarma sem sair.
+        assert_eq!(s.step(l(Input { back: true, ..Default::default() }), 0, false), Action::None);
+        assert_eq!((s.page, s.confirm_yes), (Page::Tarefas, false));
+        s.step(l(Input { accept: true, ..Default::default() }), 0, false);
+        assert_eq!(s.step(l(Input { accept: true, ..Default::default() }), 0, false), Action::Encerrar(1));
+        // Lista vazia: nada arma.
+        let mut v = State::default();
+        v.open(Page::Tarefas);
+        v.step(Input { accept: true, ..Default::default() }, 0, false);
+        assert!(!v.confirm_yes);
+        // O B sem nada armado volta à troca, no botão do gerenciador.
+        assert_eq!(v.step(Input { back: true, ..Default::default() }, 0, false), Action::VoltarATroca);
+        assert_eq!((v.page, v.row, v.selected), (Page::Switcher, 1, NA_BARRA_TAREFAS));
+    }
     #[test]
     fn b_da_energia_volta_para_onde_abriu() {
         let mut s = State::default();

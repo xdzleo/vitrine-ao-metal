@@ -125,7 +125,7 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
     let video = inicio && ui.media_ready;
     let ficha = (ui.detail, ui.detail_appid);
     let na_ficha = ui.screen == Screen::Detail;
-    let dentro = guia || (ui.screen == Screen::Console && !matches!(ui.console.page, Page::Home | Page::Switcher));
+    let dentro = guia || (ui.screen == Screen::Console && !matches!(ui.console.page, Page::Home | Page::Switcher | Page::Tarefas | Page::Apps));
     if guia && !ui.xbox.no_guia { (ui.xbox.aba, ui.xbox.sel) = (Aba::Guia, 0); }
     ui.xbox.no_guia = dentro || (ui.xbox.no_guia && ui.screen != Screen::Console && ui.xbox.aba != Aba::Guia);
     if na_ficha && ficha != ui.xbox.ficha_id {
@@ -963,7 +963,7 @@ pub fn biblioteca(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fon
         let t = &mut Tela { list, atlas, fonts, ui, r };
         t.dicas(if na_lista(ui).is_some() { "[A] Abrir   [B] Voltar" }
             else if ui.source_filter == layout::ABA_CATALOGO { "[A] Abrir   [X] Ordenar   [Y] Buscar" }
-            else if ui.source_filter == layout::ABA_CLASSICOS { "[A] Abrir   [X] Favoritar   [RT] Console   [Y] Buscar" }
+            else if ui.source_filter == layout::ABA_CLASSICOS { "[A] Abrir   [X] Console   [Y] Buscar   [LT] [RT] Página" }
             else { "[A] Abrir   [X] Favoritar   [Y] Buscar" });
     });
     if ui.seletor_console && layout::seletor_e_da_aba(ui) {

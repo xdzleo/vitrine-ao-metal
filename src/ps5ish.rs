@@ -1282,7 +1282,7 @@ fn cabecalho(t: &mut Tela, quantos: usize) {
     let (ordem, botao) = if catalogo {
         (format!("Ordenar por: {}", ui.ordem_catalogo.nome()), "[X]")
     } else if ui.source_filter == layout::ABA_CLASSICOS {
-        (format!("Console: {}", ui.console_classicos.unwrap_or("todos")), "[RT]")
+        (format!("Console: {}", ui.console_classicos.unwrap_or("todos")), "[X]")
     } else {
         (String::new(), "")
     };

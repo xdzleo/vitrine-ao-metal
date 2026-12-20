@@ -1206,6 +1206,8 @@ pub struct UiState {
     pub console_previous: Screen,
     /// As janelas da troca de aplicativo (botão Xbox/PS segurado), sem a da Tungsten.
     pub janelas: Vec<crate::alternar::Janela>,
+    /// O gerenciador de tarefas e a lista de apps, abertos pela barra da troca.
+    pub pc: crate::painel_pc::Tela,
     /// Tela aberta pelo Início (Configurações, Downloads): o B dela volta para
     /// esta página do console, e não para a Biblioteca.
     pub voltar_console: Option<(Screen, crate::console_model::Page, usize)>,
@@ -1606,7 +1608,7 @@ pub struct CatalogueOption {
 impl Default for UiState {
     fn default() -> Self {
         Self {
-            console: Default::default(), console_previous: Screen::Library, janelas: Vec::new(), voltar_console: None,
+            console: Default::default(), console_previous: Screen::Library, janelas: Vec::new(), pc: Default::default(), voltar_console: None,
             home_games:[u32::MAX;crate::console_layout::PRATELEIRA],ps5_capas:Default::default(),ps5_video:Default::default(),ps5_video_som:false,ps5_video_parado:false,home_count:0,home_installed:0,home_running:u32::MAX,
             home_feature:u32::MAX,home_info:None,home_hero:false,hero_slice:-1,hero_prev_slice:-1,
             media_index:0,media_count:0,media_has_trailer:false,media_ready:false,media_status:0,grid_preview:None,

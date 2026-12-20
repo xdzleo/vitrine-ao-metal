@@ -59,6 +59,21 @@ pub fn pedir(propria: HWND, tx: mpsc::Sender<Vec<Janela>>, atraso_ms: u64) {
     });
 }
 
+/// Põe no cache de ícones os que ainda não estão (chaves "app-icone:<caminho do Shell>").
+/// Devolve quantos entraram. Lento na primeira vez de cada programa: fora da tela.
+pub fn preparar_icones(chaves: &[String]) -> usize {
+    let cache = crate::covers::Cache::icons();
+    let mut novos = 0;
+    for chave in chaves {
+        let Some(caminho) = chave.strip_prefix("app-icone:") else { continue };
+        if caminho.is_empty() || cache.has(chave) { continue; }
+        if let Some(blocos) = unsafe { icone_de(caminho) }.map(|rgba| crate::bc7::encode(&rgba, LADO, LADO)) {
+            if cache.put(chave, &blocos).is_ok() { novos += 1; }
+        }
+    }
+    novos
+}
+
 /// As janelas que o Alt+Tab mostraria, da mais recente para a mais antiga. As da
 /// própria Vitrine ficam de fora: ela tem o cartão dela, sempre o primeiro.
 pub unsafe fn listar(_propria: HWND) -> Vec<Janela> {

@@ -244,7 +244,7 @@ pub fn top_bar(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
         let body = atlas.font(fonts.sub);
         let nome = ui.console_classicos.unwrap_or("Todos os consoles");
         let prova = list.mark();
-        let dica = list.prompt(atlas.font(fonts.micro), ui, 0.0, 0.0, "[RT]", glass::SOFT);
+        let dica = list.prompt(atlas.font(fonts.micro), ui, 0.0, 0.0, "[X]", glass::SOFT);
         list.truncate(prova);
         let glyph = 24.0 * s;
         let w = h * 0.38 + glyph + 14.0 * s + body.measure(nome).min(360.0 * s) + 20.0 * s + dica + 24.0 * s;
@@ -258,7 +258,7 @@ pub fn top_bar(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
         let tx = right + h * 0.38 + glyph + 14.0 * s;
         text(list, body, tx, y + (h - body.line_height) * 0.5, nome, 360.0 * s, glass::TEXT);
         let micro = atlas.font(fonts.micro);
-        list.prompt(micro, ui, right + w - dica - 22.0 * s, y + (h - micro.line_height) * 0.5, "[RT]", glass::SOFT);
+        list.prompt(micro, ui, right + w - dica - 22.0 * s, y + (h - micro.line_height) * 0.5, "[X]", glass::SOFT);
     }
     // No Catálogo, a ordem escolhida, no mesmo lugar: X ou o clique abre a lista.
     if ui.screen == Screen::Library && ui.source_filter == layout::ABA_CATALOGO {
@@ -388,11 +388,11 @@ pub fn draw_library(
         return;
     }
     let legendas = if ui.source_filter == layout::ABA_CLASSICOS {
-        "[A] Abrir   [Y] Buscar   [RT] Escolher console   [LB] [RB] Abas   [MENU] Ajustes"
+        "[A] Abrir   [X] Escolher console   [Y] Buscar   [LB] [RB] Abas   [LT] [RT] Página   [MENU] Ajustes"
     } else if ui.source_filter == layout::ABA_CATALOGO {
         "[A] Abrir   [X] Ordenar   [Y] Buscar   [LB] [RB] Abas   [LT] [RT] Página   [MENU] Ajustes"
     } else {
-        "[A] Abrir   [Y] Buscar   [LB] [RB] Abas   [MENU] Ajustes"
+        "[A] Abrir   [Y] Buscar   [LB] [RB] Abas   [LT] [RT] Página   [MENU] Ajustes"
     };
     footer(list, atlas, fonts, ui, f, height, light, legendas);
 }

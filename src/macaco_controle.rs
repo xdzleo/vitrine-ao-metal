@@ -78,6 +78,7 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
         let entrada = console_model::Input {
             up: p.up, down: p.down, left: p.left, right: p.right, accept: p.accept, back: p.back,
             tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, filter_prev: p.filter_prev, filter_next: p.filter_next, windows: ui.janelas.len(),
+            linhas: crate::painel_pc::linhas(ui),
         };
         // Os temas andam no Início (e no guia do Xbox) do jeito deles, como no laço principal.
         let acao = match (ui.tema, ui.console.page) {
@@ -95,7 +96,7 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
                 x360::passo(ui, entrada, p.settings, false)
             }
             // O Start, fora do Início do 360 e da troca: as Configurações.
-            (_, pagina) if p.settings && pagina != console_model::Page::Switcher => A::Settings,
+            (_, pagina) if p.settings && !matches!(pagina, console_model::Page::Switcher | console_model::Page::Tarefas | console_model::Page::Apps) => A::Settings,
             (temas::Tema::Xbox360, console_model::Page::Quick) => x360::passo_do_guia(ui, entrada, false),
             _ => ui.console.step(entrada, jogos, false),
         };
@@ -130,6 +131,9 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
                 ui.console.janelas_mudaram(ui.janelas.len());
             }
             A::Desktop => ui.console.open(console_model::Page::Home),
+            // As páginas do PC: só o índice; nada é encerrado nem aberto aqui.
+            A::Encerrar(i) => assert!(i < ui.pc.resumo.programas.len(), "encerrar a linha {i} de {}", ui.pc.resumo.programas.len()),
+            A::AbrirApp(i) => assert!(i < ui.pc.apps.len(), "abrir o app {i} de {}", ui.pc.apps.len()),
             // A prateleira deste teste é uma só: passar da ponta dá a volta nela.
             A::Capa(lado) if jogos > 0 => {
                 assert!(lado == 1 || lado == -1);
@@ -182,8 +186,12 @@ fn conferir(ui: &UiState, visible: &[u32], onde: &str) {
         if ui.console.page == console_model::Page::Switcher {
             let c = &ui.console;
             let (cartao, barra) = if c.row == 0 { (c.selected, 0) } else { (c.pick, c.selected) };
-            assert!(c.row <= 1 && barra <= 1, "{onde}: troca na fileira {} item {barra}", c.row);
+            assert!(c.row <= 1 && barra < console_model::BARRA_DA_TROCA.len(), "{onde}: troca na fileira {} item {barra}", c.row);
             assert!(cartao < ui.janelas.len() + 1, "{onde}: troca no cartão {cartao} de {}", ui.janelas.len() + 1);
+        }
+        if matches!(ui.console.page, console_model::Page::Tarefas | console_model::Page::Apps) {
+            let n = crate::painel_pc::linhas(ui);
+            assert!(ui.console.selected < n.max(1), "{onde}: linha {} de {n}", ui.console.selected);
         }
     }
 }

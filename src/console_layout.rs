@@ -758,7 +758,7 @@ fn alternar(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &U
     /* ---- a barra de baixo: Tungsten e a área de trabalho ---- */
     let at = list.mark();
     let (bh, by) = (s(60.), h - s(34.) - s(60.));
-    let rotulos = ["Tungsten", "Área de trabalho"];
+    let rotulos = crate::console_model::BARRA_DA_TROCA;
     let larguras: Vec<f32> = rotulos.iter().map(|r| s(48.) + s(14.) + body.measure(r) + s(36.)).collect();
     let mut bx = (w - larguras.iter().sum::<f32>() - s(12.)) * 0.5;
     for (i, rotulo) in rotulos.iter().enumerate() {
@@ -773,13 +773,221 @@ fn alternar(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &U
             logo(list, ui, bx + s(18.), by + (bh - ic) * 0.5, ic);
         } else {
             let icons = atlas.font(fonts.system_icons);
-            symbol(list, icons, icon::MONITOR, bx + s(18.), by + (bh - ic) * 0.5, ic, glass::letra(glass::TEXT, calor));
+            let glifo = match i {
+                1 => icon::MONITOR,
+                crate::console_model::NA_BARRA_TAREFAS => icon::SPEED,
+                _ => icon::APPS,
+            };
+            symbol(list, icons, glifo, bx + s(18.), by + (bh - ic) * 0.5, ic, glass::letra(glass::TEXT, calor));
         }
         list.text_centered_y(body, bx + s(18.) + ic + s(14.), by, bh, rotulo, glass::letra(glass::TEXT, calor));
         bx += bw + s(12.);
     }
     let p = entra(2);
     list.shift_fade(at, 0., (1. - p) * s(20.), p);
+}
+
+/// O alto das telas do PC: o título, o resumo à direita e o relógio.
+fn topo_do_pc(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, scale: f32, titulo: &str, resumo: &str) -> f32 {
+    let s = |x: f32| x * scale;
+    let title = atlas.font(fonts.detail_title);
+    let body = atlas.font(fonts.sub);
+    let x = s(80.);
+    list.text(title, x, s(54.), titulo, glass::TEXT);
+    let relogio_w = body.measure(&ui.console_clock);
+    list.text_centered_y(body, w - s(80.) - relogio_w, s(54.), title.line_height, &ui.console_clock, glass::TEXT);
+    let bat = bateria_w(body, ui, scale, 1.);
+    if bat > 0. {
+        bateria(list, t, body, ui, w - s(80.) - relogio_w - s(28.) - bat, s(54.), title.line_height, scale, 1., glass::TEXT, 0.);
+    }
+    let y = s(54.) + title.line_height + s(6.);
+    text(list, body, x, y, resumo, w - s(160.), glass::SOFT);
+    y + body.line_height + s(30.)
+}
+
+/// A janela de linhas que cabe na altura, com o foco a uma linha do pé enquanto dá.
+fn janela_da_lista(n: usize, sel: usize, cabem: usize) -> std::ops::Range<usize> {
+    let primeira = sel.saturating_sub(cabem.saturating_sub(2)).min(n.saturating_sub(cabem));
+    primeira..(primeira + cabem).min(n)
+}
+
+/// A barra de rolagem à direita da lista.
+fn rolagem(list: &mut QuadList, x: f32, y0: f32, alto: f32, n: usize, cabem: usize, sel: usize, s: f32) {
+    if n <= cabem {
+        return;
+    }
+    let pega = (alto * cabem as f32 / n as f32).max(30. * s);
+    let topo = y0 + (alto - pega) * (sel as f32 / (n - 1).max(1) as f32);
+    list.rect(x, y0, 4. * s, alto, alpha(glass::WHITE, 0.08), 2. * s);
+    list.rect(x, topo, 4. * s, pega, alpha(glass::WHITE, 0.45), 2. * s);
+}
+
+/// O GERENCIADOR DE TAREFAS: cada programa numa linha, com o ícone, o nome, quantos processos,
+/// a CPU e a memória; os aplicativos (com janela) primeiro, o mais pesado no alto. O A arma o
+/// "Encerrar?" da linha e o segundo A encerra.
+fn tarefas(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32) {
+    let scale = (w / 1920.).min(h / 1080.);
+    let s = |x: f32| x * scale;
+    let body = atlas.font(fonts.sub);
+    let forte = atlas.font(fonts.chip_bold);
+    let small = atlas.font(fonts.micro);
+    let big = atlas.font(fonts.detail_value);
+    let pc = &ui.pc;
+    let r = &pc.resumo;
+    let entra = |k: usize| ui.motion.console_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
+    glass::backdrop(list, w, h);
+
+    let at = list.mark();
+    let resumo = if r.programas.is_empty() {
+        "Lendo os programas abertos…".to_string()
+    } else {
+        format!("CPU {:.0}%   ·   Memória {} de {}   ·   {} processos", r.cpu, crate::painel_pc::memoria(r.memoria_usada), crate::painel_pc::memoria(r.memoria_total), r.quantos)
+    };
+    let y0 = topo_do_pc(list, t, atlas, fonts, ui, w, scale, "Gerenciador de tarefas", &resumo);
+    // Os dois medidores, do PC inteiro.
+    let (mx, mw) = (s(80.), s(360.));
+    if r.memoria_total > 0 {
+        glass::filamento(list, mx, y0 - s(18.), mw, s(6.), r.cpu / 100.);
+        glass::filamento(list, mx + mw + s(40.), y0 - s(18.), mw, s(6.), r.memoria_usada as f32 / r.memoria_total as f32);
+    }
+    let p = entra(0);
+    list.shift_fade(at, 0., -(1. - p) * s(20.), p);
+
+    let at = list.mark();
+    let x = s(80.);
+    let lw = w - s(160.) - s(20.);
+    let col_mem = x + lw - s(40.);
+    let col_cpu = col_mem - s(260.);
+    // Os nomes das colunas.
+    let cy = y0 + s(8.);
+    list.text(small, x + s(100.), cy, "Nome", glass::FAINT);
+    list.text(small, col_cpu - small.measure("CPU"), cy, "CPU", glass::FAINT);
+    list.text(small, col_mem - small.measure("Memória"), cy, "Memória", glass::FAINT);
+    let ly = cy + small.line_height + s(14.);
+    let pe = h - s(130.);
+    let (row_h, pitch) = (s(84.), s(92.));
+    let cabem = (((pe - ly) + (pitch - row_h)) / pitch).floor().max(1.) as usize;
+    let n = r.programas.len();
+    if n == 0 {
+        list.text(big, x, ly + s(20.), if pc.carregando { "Um instante…" } else { "Nada para mostrar" }, glass::SOFT);
+    }
+    let sel = ui.console.selected.min(n.saturating_sub(1));
+    let armado = ui.console.confirm_yes;
+    for (pos, i) in janela_da_lista(n, sel, cabem).enumerate() {
+        let g = &r.programas[i];
+        let y = ly + pos as f32 * pitch;
+        let foco = i == sel;
+        let rr = s(18.);
+        list.alvo_foco(x, y, lw, row_h, foco, |ui, i| { ui.console.selected = i; ui.console.confirm_yes = false; }, i);
+        glass::panel(list, x, y, lw, row_h, rr, scale);
+        if foco && armado {
+            list.rect(x, y, lw, row_h, alpha(glass::DANGER, 0.22), rr);
+        }
+        glass::lens(list, x, y, lw, row_h, rr, if foco { 1. } else { 0. });
+        let calor = if foco { 1. } else { 0. };
+        let apagado = if g.protegido { 0.55 } else { 1. };
+        let tinta = |c: Color| alpha(glass::letra(c, calor), apagado);
+        // O ícone, ou a inicial.
+        let d = row_h - s(28.);
+        let (ix, iy) = (x + s(22.), y + s(14.));
+        match pc.icones.get(&crate::painel_pc::chave_do_exe(&g.caminho)).copied().filter(|v| *v >= 0) {
+            Some(slot) => list.icon(ix, iy, d, d, slot as u32, d * 0.18),
+            None => {
+                list.rect(ix, iy, d, d, glass::CHAPA_ALTA, d * 0.22);
+                let letra: String = g.nome.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                list.text(forte, ix + (d - forte.measure(&letra)) * 0.5, iy + (d - forte.line_height) * 0.5, &letra, glass::SOFT);
+            }
+        }
+        let tx = ix + d + s(22.);
+        let max = col_cpu - s(160.) - tx;
+        text(list, body, tx, y + s(10.), &g.nome, max, tinta(glass::TEXT));
+        let sub = if foco && armado {
+            "Encerrar? Pode perder o que não foi salvo".to_string()
+        } else {
+            let mut sub = if g.app { if g.titulo.is_empty() { "Aplicativo".to_string() } else { g.titulo.clone() } } else { "Em segundo plano".to_string() };
+            if g.pids.len() > 1 { sub = format!("{sub}  ·  {} processos", g.pids.len()); }
+            if g.protegido { sub = format!("{sub}  ·  do sistema"); }
+            sub
+        };
+        text(list, small, tx, y + s(10.) + body.line_height + s(2.), &sub, max, if foco && armado { glass::DANGER } else { tinta(glass::SOFT) });
+        let cpu = format!("{:.1}%", g.cpu).replace('.', ",");
+        let quente = if g.cpu >= 25. { glass::BRASA } else { glass::TEXT };
+        list.text_centered_y(forte, col_cpu - forte.measure(&cpu), y, row_h, &cpu, tinta(quente));
+        let mem = crate::painel_pc::memoria(g.memoria);
+        list.text_centered_y(forte, col_mem - forte.measure(&mem), y, row_h, &mem, tinta(glass::TEXT));
+    }
+    rolagem(list, x + lw + s(12.), ly, cabem as f32 * pitch - (pitch - row_h), n, cabem, sel, scale);
+    let p = entra(1);
+    list.shift_fade(at, 0., (1. - p) * s(30.), p);
+
+    // O pé: o que os botões fazem, e o resultado do último encerrar.
+    let fy = h - s(80.);
+    let protegido = r.programas.get(sel).is_some_and(|g| g.protegido);
+    let dicas = if armado { "[A] Encerrar   [B] Cancelar" } else if protegido || n == 0 { "[DPAD] Andar   [B] Voltar" } else { "[A] Encerrar   [DPAD] Andar   [B] Voltar" };
+    let mut px = x;
+    px += list.prompt(body, ui, px, fy, dicas, glass::TEXT) + s(40.);
+    if !pc.mensagem.is_empty() {
+        text(list, small, px, fy + (body.line_height - small.line_height) * 0.5, &pc.mensagem, w - px - s(80.), glass::SOFT);
+    }
+}
+
+/// OS APPS: tudo o que o "Todos os aplicativos" do Menu Iniciar mostra, numa lista em ordem
+/// alfabética; o A abre.
+fn apps(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32) {
+    let scale = (w / 1920.).min(h / 1080.);
+    let s = |x: f32| x * scale;
+    let body = atlas.font(fonts.sub);
+    let forte = atlas.font(fonts.chip_bold);
+    let big = atlas.font(fonts.detail_value);
+    let pc = &ui.pc;
+    let entra = |k: usize| ui.motion.console_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
+    glass::backdrop(list, w, h);
+
+    let at = list.mark();
+    let n = pc.apps.len();
+    let resumo = if n == 0 && pc.carregando { "Lendo o Menu Iniciar…".to_string() } else { format!("{n} apps instalados") };
+    let y0 = topo_do_pc(list, t, atlas, fonts, ui, w, scale, "Apps", &resumo);
+    let p = entra(0);
+    list.shift_fade(at, 0., -(1. - p) * s(20.), p);
+
+    let at = list.mark();
+    // A lista no meio da tela, como a de um console: larga o bastante para nomes longos.
+    let lw = s(1100.).min(w - s(160.));
+    let x = (w - lw) * 0.5;
+    let pe = h - s(130.);
+    let (row_h, pitch) = (s(80.), s(88.));
+    let cabem = (((pe - y0) + (pitch - row_h)) / pitch).floor().max(1.) as usize;
+    if n == 0 {
+        list.text(big, x, y0 + s(20.), if pc.carregando { "Um instante…" } else { "Nenhum app encontrado" }, glass::SOFT);
+    }
+    let sel = ui.console.selected.min(n.saturating_sub(1));
+    for (pos, i) in janela_da_lista(n, sel, cabem).enumerate() {
+        let a = &pc.apps[i];
+        let y = y0 + pos as f32 * pitch;
+        let foco = i == sel;
+        let rr = s(18.);
+        list.alvo_clique(x, y, lw, row_h, foco, |ui, i| ui.console.selected = i, i);
+        glass::panel(list, x, y, lw, row_h, rr, scale);
+        glass::lens(list, x, y, lw, row_h, rr, if foco { 1. } else { 0. });
+        let calor = if foco { 1. } else { 0. };
+        let d = row_h - s(26.);
+        let (ix, iy) = (x + s(20.), y + s(13.));
+        if a.slot >= 0 {
+            list.icon(ix, iy, d, d, a.slot as u32, d * 0.18);
+        } else {
+            list.rect(ix, iy, d, d, glass::CHAPA_ALTA, d * 0.22);
+            let letra: String = a.nome.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            list.text(forte, ix + (d - forte.measure(&letra)) * 0.5, iy + (d - forte.line_height) * 0.5, &letra, glass::SOFT);
+        }
+        let tx = ix + d + s(24.);
+        list.text_centered_y(body, tx, y, row_h, &a.nome, glass::letra(glass::TEXT, calor));
+    }
+    rolagem(list, x + lw + s(14.), y0, cabem as f32 * pitch - (pitch - row_h), n, cabem, sel, scale);
+    let p = entra(1);
+    list.shift_fade(at, 0., (1. - p) * s(30.), p);
+
+    let fy = h - s(80.);
+    list.prompt(body, ui, x, fy, if n > 0 { "[A] Abrir   [DPAD] Andar   [B] Voltar" } else { "[B] Voltar" }, glass::TEXT);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -798,6 +1006,12 @@ pub fn draw(
     }
     if ui.console.page == Page::Switcher {
         return alternar(list, t, atlas, fonts, ui, w, h);
+    }
+    if ui.console.page == Page::Tarefas {
+        return tarefas(list, t, atlas, fonts, ui, w, h);
+    }
+    if ui.console.page == Page::Apps {
+        return apps(list, t, atlas, fonts, ui, w, h);
     }
     let scale = (w / 1920.).min(h / 1080.);
     let s = |x: f32| x * scale;
@@ -848,7 +1062,7 @@ pub fn draw(
 
     match ui.console.page {
         // A Home e a troca de aplicativo têm tela própria: ver home e alternar.
-        Page::Home | Page::Switcher => {}
+        Page::Home | Page::Switcher | Page::Tarefas | Page::Apps => {}
         Page::Quick => {
             let at = list.mark();
             let sem_jogo = ui.running_name.is_empty();
