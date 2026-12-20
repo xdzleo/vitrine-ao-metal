@@ -1056,7 +1056,11 @@ fn consultar(jogo: &Jogo, cat: &Result<Vec<Entrada>, String>) -> (Estado, Option
         return (e, None);
     }
     let cat = match cat { Ok(c) => c, Err(m) => { e.aviso = m.clone(); return (e, None); } };
-    let achado = achar(cat, &jogo.nome, Some(jogo.steam_id)).cloned();
+    /* O APPID DO JOGO BAIXADO sai dos arquivos do crack aqui, na thread do serviço: é varrer
+     * a pasta (no GTA VI, centenas de milhares de arquivos de cache), e na thread da tela
+     * isso travava a ficha. */
+    let steam_id = if jogo.steam_id != 0 { jogo.steam_id } else { jogo.pasta.as_deref().and_then(crate::saves::appid_da_pasta).unwrap_or(0) };
+    let achado = achar(cat, &jogo.nome, Some(steam_id)).cloned();
     if let Some(m) = &achado {
         // A fonte da tela não tem ™, ® nem ©: viravam um espaço ("Sekiro : Shadows").
         e.mod_nome = Some(m.nome.chars().filter(|c| !matches!(c, '™' | '®' | '©' | '℠')).collect());

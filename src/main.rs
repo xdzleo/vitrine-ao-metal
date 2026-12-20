@@ -3685,7 +3685,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let aviso_perfil_teste = std::env::var("VITRINE_TESTE_AVISO_PERFIL").ok();
     if let Some((jogo, sel, aba)) = open_perfil {
         ui.perfil.abrir((layout::Screen::Console, console_model::Page::Home));
-        ui.perfil.aba = aba.min(1);
+        ui.perfil.aba = aba.min(perfil_screen::ABAS.len() - 1);
         ui.perfil.sel[ui.perfil.aba] = sel;
         ui.perfil.jogo = jogo;
         ui.screen = layout::Screen::Perfil;
@@ -6889,6 +6889,12 @@ unsafe fn run() -> windows::core::Result<()> {
         /* AS ARTES DO PAINEL DO PERFIL: só as que a tela mostra (e um pouco em volta) são
          * baixadas, quando a pessoa chega nelas; as já guardadas saem do disco. */
         if ui.screen == layout::Screen::Perfil {
+            // A aba Recentes: relê o histórico só quando uma conquista nova foi gravada.
+            let versao = celular::versao_conquistas();
+            if ui.perfil.precisa_recentes(versao) {
+                ui.perfil.trocar_recentes(celular::conquistas_recentes(), versao);
+                dirty = true;
+            }
             let artes = ui.perfil.artes_visiveis();
             if artes != perfil_artes {
                 service.send(xbox::Command::IconesPerfil(artes.clone()));
@@ -9054,6 +9060,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     library::Source::Steam => lib.title_id[g] as u32,
                     // Jogo do Xbox: o mesmo jogo na loja da Steam, achado pelo nome.
                     library::Source::Xbox => nomes_steam.get(lib.title(g)).copied().unwrap_or(0),
+                    // O GTA VI do VODKA não está na Steam: a ficha vem da loja da Microsoft.
+                    _ if conquistas_gta6::e_entrada_gta6(lib.title(g), lib.target(g)) => launchbox_fichas::FICHA_GTA6,
+                    // Clássico: pela plataforma dele (sem ela, o LaunchBox prefere a versão de PC).
+                    library::Source::Classics => nomes_lb.get(&sources::chave_lb(lib.title(g), lib.plataforma[g])).copied().unwrap_or(0),
                     _ => nomes_lb.get(&sources::chave_lb(lib.title(g), "")).copied().unwrap_or(0),
                 })
                 .unwrap_or(0)
@@ -9081,6 +9091,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map(|&n| &catalogo[n as usize])
                         .filter(|e| e.appid == 0).map(|e| (e.title.clone(), e.platform.clone())),
                     library::Source::Steam | library::Source::Xbox => None,
+                    library::Source::Classics => Some((lib.title(g).to_string(), lib.plataforma[g].to_string())),
                     _ => Some((lib.title(g).to_string(), String::new())),
                 };
                 if let Some((nome, plataforma)) = pedido {
@@ -9129,7 +9140,7 @@ unsafe fn run() -> windows::core::Result<()> {
                  * jogo anterior saem aqui, também quando a ficha troca sem clique. */
                 if catalogue_open {
                     ui.achievements.clear();
-                    if appid > 0 && !launchbox_fichas::e_do_launchbox(appid) {
+                    if appid > 0 && !launchbox_fichas::fora_da_steam(appid) {
                         let tx = conquistas_tx.clone();
                         let _ = std::thread::Builder::new().name("vitrine-conquistas-todas".into()).spawn(move || {
                             let mut todas: Vec<layout::AchievementRow> = conquistas_extra::steam_schema(appid).into_values().map(|c| layout::AchievementRow {
@@ -13120,17 +13131,17 @@ fn abrir_overlay(pid: u32, combo: [u16; 4]) {
 fn jogo_de_renodx(lib: &library::Library, g: usize) -> renodx::Jogo {
     let alvo = lib.target(g).to_owned();
     let loja_xbox = alvo.starts_with(xbox_loja::PREFIXO) || alvo.starts_with(xbox_loja::JOGAR);
-    let mut steam_id = if lib.source[g] == library::Source::Steam { lib.title_id[g] as u32 } else { 0 };
+    // O appid de um jogo baixado (os arquivos do crack) quem procura é o serviço do RenoDX:
+    // varrer a pasta aqui travava a ficha (ver `renodx::consultar`).
+    let steam_id = if lib.source[g] == library::Source::Steam { lib.title_id[g] as u32 } else { 0 };
     let (pasta, exe) = if lib.source[g] == library::Source::Steam && steam_id != 0 {
         // Jogo da Steam: a pasta é a do `appmanifest` (o alvo é um `steam://`).
         (installed::steam_game_by_id(steam_id).map(|j| j.install_dir), None)
     } else {
         let caminho = std::path::Path::new(&alvo);
         if caminho.is_file() {
-            // Um jogo baixado: a pasta de cima (a do `vitrine.jogo`) e o appid dos arquivos do crack.
-            let raiz = caminho.parent().map(saves::raiz_do_jogo);
-            if steam_id == 0 { steam_id = raiz.as_deref().and_then(saves::appid_da_pasta).unwrap_or(0); }
-            (raiz, Some(caminho.to_path_buf()))
+            // Um jogo baixado: a pasta de cima (a do `vitrine.jogo`).
+            (caminho.parent().map(saves::raiz_do_jogo), Some(caminho.to_path_buf()))
         } else {
             (None, None)
         }

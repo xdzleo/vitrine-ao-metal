@@ -2383,7 +2383,7 @@ fn detail(
         if !i.reviews.is_empty() {
             list.text_centered_y(bold, x, y, row_h, &i.reviews, white);
             x += bold.measure(&i.reviews) + s(10.0);
-            let rest = format!("{}% de {} na Steam", i.reviews_pct, thousands(i.reviews_total));
+            let rest = format!("{}% de {} {}", i.reviews_pct, thousands(i.reviews_total), if i.fonte_avaliacoes.is_empty() { "na Steam" } else { "no LaunchBox" });
             list.text_centered_y(micro, x, y, row_h, &micro.elide(&rest, left + column - x), text_c);
         }
         y += row_h + s(18.0);
@@ -2957,7 +2957,7 @@ fn overview_cards(
             }
         }
         if !i.reviews.is_empty() {
-            cards.push((text_c, "Jogadores na Steam", format!("{}%", i.reviews_pct), i.reviews.clone()));
+            cards.push((text_c, if i.fonte_avaliacoes.is_empty() { "Jogadores na Steam" } else { "Comunidade LaunchBox" }, format!("{}%", i.reviews_pct), i.reviews.clone()));
         }
         if !i.developers.is_empty() {
             let by = if i.publishers.is_empty() || i.publishers == i.developers { "Desenvolvimento e distribuição".to_string() } else { format!("Distribuição: {}", i.publishers) };
@@ -2966,6 +2966,9 @@ fn overview_cards(
         if !i.release.is_empty() || !i.year.is_empty() {
             let (valor, baixo) = if i.release.is_empty() { (i.year.clone(), "Ano de lançamento".to_string()) } else { (i.release.clone(), "Data de lançamento".to_string()) };
             cards.push((text_c, "Lançamento", valor, baixo));
+        }
+        if !i.jogadores.is_empty() {
+            cards.push((text_c, "Jogadores", i.jogadores.clone(), "Até quantos jogam juntos".to_string()));
         }
     }
     // Sem nada da loja, a prateleira não fica com um cartão só: de onde o jogo vem.
@@ -3093,7 +3096,7 @@ fn achievements_panel(
     let placar = if installed { format!("{done} de {total}") } else { format!("{total}") };
     let nw = list.text(value_font, x, yy, &placar, text_c);
     // A lista de fora da Steam (console, pelo Exophase) não é "na Steam".
-    let fora = crate::launchbox_fichas::e_do_launchbox(ui.detail_appid);
+    let fora = crate::launchbox_fichas::fora_da_steam(ui.detail_appid);
     let resto = if installed { "obtidas" } else if fora { "troféus e conquistas" } else { "na Steam" };
     list.text(micro, x + nw + s(10.0), yy + value_font.ascent - micro.ascent, resto, soft);
     yy += value_font.line_height + s(8.0);
@@ -3495,7 +3498,7 @@ pub(crate) fn detail_achievements(
         list.truncate(at_card);
         let at = list.mark();
         let msg = if store_total > 0 {
-            if crate::launchbox_fichas::e_do_launchbox(ui.detail_appid) { format!("{store_total} conquistas") } else { format!("{store_total} conquistas na Steam") }
+            if crate::launchbox_fichas::fora_da_steam(ui.detail_appid) { format!("{store_total} conquistas") } else { format!("{store_total} conquistas na Steam") }
         } else {
             "Nenhuma conquista para mostrar".to_string()
         };

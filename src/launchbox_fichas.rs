@@ -24,6 +24,17 @@ pub fn e_do_launchbox(numero: u32) -> bool {
     numero >= PRIMEIRO_NUMERO
 }
 
+/// Os números de ficha da loja da Microsoft (jogos que não estão na Steam, como o GTA VI).
+pub const LOJA_MS: u32 = 0xE000_0000;
+/// A ficha do GTA VI, da loja da Microsoft (produto 9NL3WWNZLZZN).
+pub const FICHA_GTA6: u32 = LOJA_MS + 1;
+
+/// A ficha não é da Steam (LaunchBox ou loja da Microsoft): a arte vem do `fundo` dela, e
+/// nada é pedido à Steam por este número.
+pub fn fora_da_steam(numero: u32) -> bool {
+    numero >= LOJA_MS
+}
+
 pub fn path(root: &Path) -> PathBuf {
     root.join("launchbox-fichas.zip")
 }
@@ -83,6 +94,42 @@ pub fn plataforma_do_codigo(codigo: &str) -> Option<&'static str> {
         "dc" => "Sega Dreamcast",
         "md" | "genesis" => "Sega Genesis",
         "saturn" => "Sega Saturn",
+        // Os consoles dos Clássicos, pelo nome que a Biblioteca mostra (`emulators::System::label`).
+        "playstation" => "Sony Playstation",
+        "playstation 2" => "Sony Playstation 2",
+        "playstation 3" => "Sony Playstation 3",
+        "xbox 360" => "Microsoft Xbox 360",
+        "nintendo switch" => "Nintendo Switch",
+        "nintendo switch 2" => "Nintendo Switch 2",
+        "atari 2600" => "Atari 2600",
+        "atari 7800" => "Atari 7800",
+        "atari lynx" => "Atari Lynx",
+        "atari jaguar" => "Atari Jaguar",
+        "colecovision" => "ColecoVision",
+        "intellivision" => "Mattel Intellivision",
+        "famicom disk system" => "Nintendo Famicom Disk System",
+        "super nintendo" => "Super Nintendo Entertainment System",
+        "nintendo 64" => "Nintendo 64",
+        "virtual boy" => "Nintendo Virtual Boy",
+        "game boy" => "Nintendo Game Boy",
+        "game boy color" => "Nintendo Game Boy Color",
+        "game boy advance" => "Nintendo Game Boy Advance",
+        "nintendo ds" => "Nintendo DS",
+        "sg-1000" => "Sega SG-1000",
+        "master system" => "Sega Master System",
+        "game gear" => "Sega Game Gear",
+        "mega drive" => "Sega Genesis",
+        "sega 32x" => "Sega 32X",
+        "sega cd" => "Sega CD",
+        "sega saturn" => "Sega Saturn",
+        "dreamcast" => "Sega Dreamcast",
+        "pc engine" => "NEC TurboGrafx-16",
+        "pc engine cd" => "NEC TurboGrafx-CD",
+        "neo geo pocket" => "SNK Neo Geo Pocket",
+        "neo geo pocket color" => "SNK Neo Geo Pocket Color",
+        "wonderswan" => "WonderSwan",
+        "wonderswan color" => "WonderSwan Color",
+        "3do" => "3DO Interactive Multiplayer",
         _ => return None,
     })
 }
@@ -458,11 +505,14 @@ mod extras_de_verdade {
         let i = super::Indice::load(&raiz).expect("índice");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap();
-        for (nome, plat) in [("God of War II", "ps2"), ("Shadow of the Colossus", "ps2"), ("Halo 3", "x360"), ("The Legend of Zelda: Breath of the Wild", "ns"), ("Crash Bandicoot", "ps1")] {
+        for (nome, plat) in [("The Last of Us", "PlayStation 3"), ("Red Dead Redemption", "PlayStation 3"), ("Demon's Souls", "PlayStation 3"),
+            ("Halo 3", "Xbox 360"), ("Gears of War 2", "Xbox 360"), ("Forza Horizon", "Xbox 360"),
+            ("Super Mario Odyssey", "Nintendo Switch"), ("The Legend of Zelda: Breath of the Wild", "Nintendo Switch"), ("Mario Kart 8 Deluxe", "Nintendo Switch"),
+            ("Mario Kart World", "Nintendo Switch 2"), ("Donkey Kong Bananza", "Nintendo Switch 2"), ("Pokémon Legends: Z-A", "Nintendo Switch 2")] {
             let Some(id) = i.achar(nome, super::plataforma_do_codigo(plat)) else { println!("{nome}: sem ficha"); continue };
             let mut g = crate::sources::ficha_do_launchbox(super::PRIMEIRO_NUMERO + id, super::ficha(&raiz, id).unwrap());
             rt.block_on(crate::sources::extras_de_console(&client, &mut g));
-            println!("{nome} [{}] meta={} ({} criticas) usuarios={} | hltb={:?} | conquistas={} ex.: {:?}", g.plataforma, g.metacritic, g.meta_criticas, g.meta_usuarios, g.hltb, g.achievements_total, g.lista_conquistas.first().map(|c| (&c.0, &c.1)));
+            println!("{nome} [{}] meta={} ({} criticas) usuarios={} | comunidade {} {}% de {} | jogadores {:?} | hltb={:?} | conquistas={}", g.plataforma, g.metacritic, g.meta_criticas, g.meta_usuarios, g.reviews, g.reviews_pct, g.reviews_total, g.jogadores, g.hltb, g.achievements_total);
         }
     }
 }

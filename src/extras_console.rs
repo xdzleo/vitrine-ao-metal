@@ -43,6 +43,35 @@ pub fn nomes(plataforma_lb: &str) -> Nomes {
         "Microsoft Xbox 360" => (&["Xbox 360"], &["Xbox 360"], &["Xbox 360"]),
         "Microsoft Xbox One" => (&["Xbox One"], &["Xbox One"], &["Xbox One"]),
         "Sega Dreamcast" => (&["Dreamcast"], &["Dreamcast"], &[]),
+        /* OS CLÁSSICOS: o Metacritic não dá nota aos originais de 8 e 16 bits; o nome da
+         * plataforma não casa, e vale a nota do MESMO título (conferido pelo nome) nos
+         * relançamentos (Virtual Console, Xbox 360, Switch). Sem isto, nada de nota. */
+        "Nintendo Entertainment System" => (&["NES"], &["NES"], &[]),
+        "Nintendo Famicom Disk System" => (&["NES"], &["Famicom Disk System", "NES"], &[]),
+        "Nintendo Game Boy" => (&["Game Boy"], &["Game Boy"], &[]),
+        "Nintendo Game Boy Color" => (&["Game Boy Color"], &["Game Boy Color"], &[]),
+        "Nintendo Virtual Boy" => (&["Virtual Boy"], &["Virtual Boy"], &[]),
+        "Sega Genesis" => (&["Genesis"], &["Sega Mega Drive/Genesis"], &[]),
+        "Sega Master System" => (&["Master System"], &["Sega Master System"], &[]),
+        "Sega Game Gear" => (&["Game Gear"], &["Sega Game Gear"], &[]),
+        "Sega SG-1000" => (&["SG-1000"], &["Sega SG1000"], &[]),
+        "Sega CD" => (&["Sega CD"], &["Sega CD"], &[]),
+        "Sega 32X" => (&["Sega 32X"], &["Sega 32X"], &[]),
+        "Sega Saturn" => (&["Saturn"], &["Sega Saturn"], &[]),
+        "NEC TurboGrafx-16" => (&["TurboGrafx-16"], &["TurboGrafx-16"], &[]),
+        "NEC TurboGrafx-CD" => (&["TurboGrafx-CD"], &["TurboGrafx-CD"], &[]),
+        "Atari 2600" => (&["Atari 2600"], &["Atari 2600"], &[]),
+        "Atari 7800" => (&["Atari 7800"], &["Atari 7800"], &[]),
+        "Atari Lynx" => (&["Atari Lynx"], &["Atari Lynx"], &[]),
+        "Atari Jaguar" => (&["Atari Jaguar"], &["Atari Jaguar"], &[]),
+        "ColecoVision" => (&["ColecoVision"], &["ColecoVision"], &[]),
+        "Mattel Intellivision" => (&["Intellivision"], &["Intellivision"], &[]),
+        "SNK Neo Geo Pocket" => (&["Neo Geo Pocket"], &["Neo Geo Pocket"], &[]),
+        "SNK Neo Geo Pocket Color" => (&["Neo Geo Pocket Color"], &["Neo Geo Pocket Color", "Neo Geo Pocket"], &[]),
+        "WonderSwan" => (&["WonderSwan"], &["WonderSwan"], &[]),
+        "WonderSwan Color" => (&["WonderSwan Color"], &["WonderSwan Color", "WonderSwan"], &[]),
+        "3DO Interactive Multiplayer" => (&["3DO"], &["3DO"], &[]),
+        "Arcade" => (&["Arcade"], &["Arcade"], &[]),
         "Windows" => (&["PC"], &["PC"], &["PC", "Steam"]),
         _ => (&[], &[], &[]),
     };
@@ -51,7 +80,7 @@ pub fn nomes(plataforma_lb: &str) -> Nomes {
 
 /// Só letras e números, em minúsculas: para comparar nomes.
 fn so_letras(t: &str) -> String {
-    t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    t.chars().map(crate::sources::sem_acento).filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 /// "9,4" horas → "9½ h" (o HowLongToBeat mostra de meia em meia hora).
@@ -87,7 +116,17 @@ pub fn escolher_hltb(corpo: &[u8], nome: &str, plataformas: &[&str]) -> Vec<(Str
         .collect()
 }
 
+/// O cliente do HowLongToBeat, SEMPRE no rustls: as dependências do Xbox ligam o
+/// `native-tls` do reqwest, e com ele o padrão vira o TLS do Windows (schannel), que o
+/// HowLongToBeat barra com uma página "Client Challenge" no lugar do JSON. Todo tempo
+/// para zerar das fichas de console vinha vazio.
+fn cliente_hltb() -> Option<&'static reqwest::Client> {
+    static CLIENTE: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENTE.get_or_init(|| reqwest::Client::builder().use_rustls_tls().timeout(std::time::Duration::from_secs(12)).build().ok()).as_ref()
+}
+
 pub async fn hltb(client: &reqwest::Client, nome: &str, plataformas: &[&str]) -> Vec<(String, String)> {
+    let client = cliente_hltb().unwrap_or(client);
     let token = async {
         let r = client.get(format!("https://howlongtobeat.com/api/search/site/init?t={}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()))
             .header("User-Agent", NAVEGADOR).header("Referer", "https://howlongtobeat.com/").send().await.ok()?;
@@ -202,6 +241,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn classicos_tem_metacritic_e_hltb() {
+        // Os nomes que `launchbox_fichas::plataforma_do_codigo` dá aos consoles dos Clássicos.
+        for codigo in ["NES", "Mega Drive", "Game Boy", "Game Boy Color", "Master System", "Game Gear", "Sega Saturn", "PC Engine", "Atari 2600", "Super Nintendo", "Nintendo 64", "PlayStation"] {
+            let plat = crate::launchbox_fichas::plataforma_do_codigo(codigo).unwrap();
+            let n = nomes(plat);
+            assert!(!n.metacritic.is_empty() && !n.hltb.is_empty(), "{codigo} ({plat}) sem nomes");
+        }
+    }
+
+    #[test]
     fn horas_de_meia_em_meia() {
         assert_eq!(horas(33840), "9½ h", "9,4 h");
         assert_eq!(horas(36000), "10 h");
@@ -240,5 +289,20 @@ mod tests {
         // Classe só `award-description` e um `&gt;` no texto: a frase sai inteira.
         let html = r#"<li class="award" data-average="1.5"><div class="award-title"><a href="x">Mira</a></div><div class="award-description"><p>Acerte mais de 100 &gt; 50 vezes &amp;lt;3</p></div></li>"#;
         assert_eq!(ler_conquistas(html)[0].1, "Acerte mais de 100 > 50 vezes &lt;3");
+    }
+}
+
+#[cfg(test)]
+mod hltb_ao_vivo {
+    #[test]
+    #[ignore = "rede"]
+    fn hltb_responde_mesmo_com_o_tls_do_windows_no_padrao() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let v = super::hltb(&client, "Super Mario World", &["Super Nintendo"]).await;
+            println!("tempos {v:?}");
+            assert!(!v.is_empty(), "o HowLongToBeat respondeu vazio");
+        });
     }
 }

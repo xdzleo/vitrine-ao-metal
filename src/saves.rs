@@ -2545,3 +2545,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod medida_gta6 {
+    /// Quanto custa procurar o appid na pasta do GTA VI desta máquina.
+    #[test]
+    #[ignore]
+    fn appid_na_pasta_do_gta6() {
+        let (pasta, _) = crate::conquistas_gta6::do_launcher().expect("sem o VODKA");
+        let t = std::time::Instant::now();
+        let id = super::appid_da_pasta(&pasta);
+        println!("appid {id:?} em {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+}

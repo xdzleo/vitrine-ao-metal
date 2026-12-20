@@ -548,8 +548,45 @@ fn raiz_vitrine() -> std::path::PathBuf {
  * lista. As últimas 50 ficam em `conquistas-recentes.json`, a mais nova primeiro, com o
  * jogo e a hora; o celular lê o arquivo direto, sem passar pela tela. */
 const CONQUISTAS: &str = "conquistas-recentes.json";
-const MAX_CONQUISTAS: usize = 50;
+/// O histórico do perfil (aba "Recentes") vai até 500; o celular continua recebendo as 50 últimas.
+const MAX_CONQUISTAS: usize = 500;
+const NO_CELULAR: usize = 50;
 static GRAVANDO_CONQUISTAS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Sobe a cada conquista gravada: a aba "Recentes" do perfil relê o arquivo só quando muda.
+static VERSAO_CONQUISTAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Uma conquista do histórico, como `lembrar_conquista` grava.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct Recente {
+    pub chave: String,
+    pub titulo: String,
+    pub descricao: String,
+    pub icone: String,
+    pub gamerscore: i64,
+    pub jogo: String,
+    /// Milissegundos desde 1970 (UTC).
+    pub quando: u64,
+    pub origem: String,
+}
+
+pub fn versao_conquistas() -> u64 {
+    VERSAO_CONQUISTAS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// O histórico inteiro, a mais nova primeiro. Uma entrada estragada não derruba as outras.
+pub fn conquistas_recentes() -> Vec<Recente> {
+    let _trava = GRAVANDO_CONQUISTAS.lock().unwrap_or_else(|e| e.into_inner());
+    ler_recentes(&std::fs::read(raiz_vitrine().join(CONQUISTAS)).unwrap_or_default())
+}
+
+fn ler_recentes(bytes: &[u8]) -> Vec<Recente> {
+    let lista: Vec<serde_json::Value> = serde_json::from_slice(bytes).unwrap_or_default();
+    let mut out: Vec<Recente> = lista.into_iter().filter_map(|v| serde_json::from_value(v).ok()).filter(|r: &Recente| !r.titulo.is_empty()).collect();
+    // Gravadas sempre no topo, mas a ordem é a do desbloqueio: o relógio manda.
+    out.sort_by(|a, b| b.quando.cmp(&a.quando));
+    out
+}
 
 /// Guarda uma conquista que acabou de sair na tela. As de teste e de prévia não entram.
 pub fn lembrar_conquista(e: &crate::achievement_watch::Earned, jogo: &str) {
@@ -571,6 +608,7 @@ pub fn lembrar_conquista(e: &crate::achievement_watch::Earned, jogo: &str) {
     if std::fs::write(&temp, serde_json::to_vec(&lista).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&temp, &arquivo);
     }
+    VERSAO_CONQUISTAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// De onde veio a conquista, pela chave de cada vigia. Procurava "retro" no começo, e a do
@@ -590,8 +628,9 @@ fn origem(e: &crate::achievement_watch::Earned) -> &'static str {
 }
 
 fn conquistas_json() -> serde_json::Value {
-    let lista: Vec<serde_json::Value> = std::fs::read(raiz_vitrine().join(CONQUISTAS)).ok()
+    let mut lista: Vec<serde_json::Value> = std::fs::read(raiz_vitrine().join(CONQUISTAS)).ok()
         .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    lista.truncate(NO_CELULAR);
     serde_json::json!({ "conquistas": lista })
 }
 
@@ -682,6 +721,22 @@ const ICONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recentes_em_ordem_de_desbloqueio_e_sem_entrada_estragada() {
+        let json = br#"[
+            {"chave":"a","titulo":"Primeira","jogo":"X","quando":100,"gamerscore":10,"origem":"Steam"},
+            {"chave":"b","titulo":"Segunda","jogo":"Y","quando":300},
+            {"chave":"c","titulo":"","quando":200},
+            {"chave":"d","titulo":"Estragada","quando":"ontem"},
+            {"chave":"e","titulo":"Terceira","quando":200,"icone":"http://i"}
+        ]"#;
+        let r = ler_recentes(json);
+        assert_eq!(r.iter().map(|r| r.chave.as_str()).collect::<Vec<_>>(), ["b", "e", "a"]);
+        assert_eq!((r[2].gamerscore, r[2].origem.as_str(), r[2].jogo.as_str()), (10, "Steam", "X"));
+        assert!(ler_recentes(b"").is_empty());
+        assert!(ler_recentes(b"{}").is_empty());
+    }
 
     #[test]
     fn a_origem_vem_da_chave_de_cada_vigia() {

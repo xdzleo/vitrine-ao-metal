@@ -855,8 +855,6 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
             }
             moving |= m.feature_in.step(dt, FEATURE_IN);
             moving |= m.cheia.step(cheia, EMPHASIS_RATE, dt, 0.002);
-            // Sai depressa: a arte do jogo novo só sobe à placa quando a velha sumiu.
-            moving |= m.arte_cheia.step(arte_cheia, if arte_cheia > 0.5 { 12.0 } else { 26.0 }, dt, 0.01);
             moving |= m.console_in.step(dt, SCREEN_IN + STAGGER * 6.0);
             moving |= m.list.step(list_target, FOCUS_RATE, dt, 0.002);
             moving |= m.list_scroll.step(list_start, SCROLL_RATE, dt, 0.002);
@@ -937,6 +935,12 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
         _ => {}
     }
 
+    /* A ARTE EM TELA CHEIA ANDA EM QUALQUER TELA. Ela só andava no Início: na ficha dos
+     * temas (PS5, Xbox, 360) o valor congelava, a arte do jogo que estava em foco no Início
+     * ficava inteira atrás da ficha de outro jogo, e a do jogo da ficha nunca subia (ela
+     * espera a velha sumir). Sai depressa: a nova só sobe à placa quando a velha sumiu. */
+    moving |= m.arte_cheia.step(arte_cheia, if arte_cheia > 0.5 { 12.0 } else { 26.0 }, dt, 0.01);
+
     /* ---------------- menu de download ----------------
      * Abre no lugar certo: foco, janela e caminho encaixam no quadro da
      * abertura, e só a entrada anima. Fechar não espera: o estado já é
@@ -971,6 +975,22 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ficha de um tema abre com a arte do jogo do Início saindo, e não congelada atrás.
+    #[test]
+    fn a_arte_do_inicio_sai_quando_a_ficha_de_outro_jogo_abre() {
+        let mut ui = UiState::default();
+        ui.screen = crate::layout::Screen::Console;
+        ui.arte_de = 10;
+        ui.home_appid = 10;
+        for _ in 0..120 { passo(&mut ui, MAX_DT); }
+        assert!(ui.motion.arte_cheia.get(0.0) > 0.99, "no Início, a arte do jogo em foco");
+        // Abre a ficha de outro jogo: a arte que está na placa é a do 10.
+        ui.screen = crate::layout::Screen::Detail;
+        ui.home_appid = 20;
+        for _ in 0..120 { passo(&mut ui, MAX_DT); }
+        assert!(ui.motion.arte_cheia.get(1.0) < 0.02, "a arte de outro jogo não fica atrás da ficha");
+    }
 
     /// O teclado reaberto mostra o foco na tecla de partida, e não vindo da última usada.
     #[test]

@@ -145,6 +145,16 @@ fn e_gta6(pasta: &Path) -> bool {
         .is_ok_and(|b| String::from_utf8_lossy(&b).to_ascii_uppercase().contains(TITULO_HEX))
 }
 
+/// O produto do GTA VI na loja da Microsoft (a ficha: descrição, capturas, trailers).
+pub const PRODUTO_LOJA: &str = "9NL3WWNZLZZN";
+
+/// A entrada da Biblioteca é o GTA VI do VODKA? Só texto (vale para cada quadro): o nome que
+/// `jogo_instalado` dá e o executável do VODKA.
+pub fn e_entrada_gta6(nome: &str, alvo: &str) -> bool {
+    let exe = alvo.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    nome == "Grand Theft Auto VI" && (exe == "vodka-launcher.exe" || exe == "vodka.exe")
+}
+
 /// O alvo (um executável) está na pasta de um GTA VI?
 pub fn e_alvo_gta6(alvo: &str) -> bool {
     Path::new(alvo).parent().is_some_and(e_gta6)

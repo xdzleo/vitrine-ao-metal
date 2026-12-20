@@ -1166,7 +1166,8 @@ fn pagina_do_jogo(t: &mut Tela, lib: &Library, jogo: usize, w: f32, h: f32) {
     if let Some(i) = info {
         dados.extend([("Estúdio", i.developers.clone()), ("Lançamento", if i.release.is_empty() { i.year.clone() } else { i.release.clone() }), ("Gênero", i.genres.clone())]);
         if i.metacritic > 0 { dados.push(("Metacritic", i.metacritic.to_string())); }
-        if !i.reviews.is_empty() { dados.push(("Na Steam", format!("{}% positivas", i.reviews_pct))); }
+        if !i.reviews.is_empty() { dados.push((if i.fonte_avaliacoes.is_empty() { "Na Steam" } else { "No LaunchBox" }, format!("{}% positivas", i.reviews_pct))); }
+        if !i.jogadores.is_empty() { dados.push(("Jogadores", i.jogadores.clone())); }
         if let Some((nome, horas)) = i.hltb.first() { dados.push(("Para zerar", format!("{nome}: {horas}"))); }
     }
     dados.retain(|d| !d.1.is_empty());

@@ -394,9 +394,26 @@ fn dash_plan(mpd: &str, mpd_url: &str, tipo: &str) -> Result<Vec<String>, String
     let init = attr(tpl, "initialization").ok_or("sem início")?;
     let media = attr(tpl, "media").ok_or("sem pedaços")?;
     let timescale = attr(tpl, "timescale").and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
-    let duration = attr(tpl, "duration").and_then(|v| v.parse::<f64>().ok()).ok_or("sem duração do pedaço")? / timescale;
     let start = attr(tpl, "startNumber").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
-    let count = ((total / duration).ceil() as u32).clamp(1, MAX_CHUNKS);
+    let count = match attr(tpl, "duration").and_then(|v| v.parse::<f64>().ok()) {
+        Some(d) => ((total / (d / timescale)).ceil() as u32).clamp(1, MAX_CHUNKS),
+        /* A LINHA DO TEMPO (os trailers do Xbox): cada `<S d=".." r="..">` são 1 + r pedaços
+         * de `d`. O `r="-1"` repete até o fim da duração total. */
+        None => {
+            let corpo = &rep[tpl_at..];
+            let linha = corpo.find("<SegmentTimeline").map(|i| &corpo[i..corpo.find("</SegmentTimeline>").unwrap_or(corpo.len())]).ok_or("sem duração do pedaço")?;
+            let (mut n, mut tempo) = (0u32, 0.0f64);
+            for s in linha.split("<S ").skip(1) {
+                let tag = &s[..s.find('>').unwrap_or(s.len())];
+                let d = attr(&format!(" {tag}"), "d").and_then(|v| v.parse::<f64>().ok()).ok_or("pedaço sem duração")? / timescale;
+                let r = attr(&format!(" {tag}"), "r").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                let vezes = if r < 0 { ((total - tempo) / d).ceil().max(1.0) as u32 } else { r as u32 + 1 };
+                n += vezes;
+                tempo += d * vezes as f64;
+            }
+            n.clamp(1, MAX_CHUNKS)
+        }
+    };
     let base = &mpd_url[..mpd_url.split('?').next().unwrap_or(mpd_url).rfind('/').ok_or("endereço do manifesto")? + 1];
     let fill = |t: &str, n: u32| {
         let t = t.replace("$RepresentationID$", id);
@@ -845,6 +862,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manifesto_do_xbox_com_linha_do_tempo() {
+        let mpd = r#"<MPD mediaPresentationDuration="PT32.199S"><Period>
+<AdaptationSet contentType="video" mimeType="video/mp4">
+<Representation id="2" bandwidth="1" width="1280" height="720" codecs="avc1">
+<SegmentTemplate media="Video/2/segment_$Number$.cmfv" initialization="Video/2/init.cmfi" timescale="1000">
+<SegmentTimeline><S t="0" d="7000" r="3"/><S t="28000" d="4199"/></SegmentTimeline></SegmentTemplate></Representation>
+</AdaptationSet></Period></MPD>"#;
+        let urls = dash_plan(mpd, "https://cdn.trailers.xboxservices.com/x/manifest.mpd", "video").unwrap();
+        assert_eq!(urls.len(), 6, "o início e 5 pedaços");
+        assert_eq!(urls[0], "https://cdn.trailers.xboxservices.com/x/Video/2/init.cmfi");
+        assert_eq!(urls[1], "https://cdn.trailers.xboxservices.com/x/Video/2/segment_1.cmfv");
+        assert_eq!(urls[5], "https://cdn.trailers.xboxservices.com/x/Video/2/segment_5.cmfv");
+    }
+
+    #[test]
     fn dash_plan_picks_720p_and_numbers_the_chunks() {
         let mpd = r#"<MPD mediaPresentationDuration="PT49.6S"><Period>
 <AdaptationSet id="0" contentType="video">
@@ -931,4 +963,9 @@ mod tests {
         assert!(velho.exists() && novo.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn plano_para_teste(mpd: &str, url: &str) -> Vec<String> {
+    dash_plan(mpd, url, "video").unwrap_or_default()
 }

@@ -1630,7 +1630,8 @@ fn paineis(t: &mut Tela, lib: &Library, jogo: usize, y: f32) {
                 ("Gênero:", i.genres.clone()),
             ];
             if i.metacritic > 0 { d.push(("Metacritic:", if i.meta_usuarios > 0 { format!("{} · usuários {},{}", i.metacritic, i.meta_usuarios / 10, i.meta_usuarios % 10) } else { i.metacritic.to_string() })); }
-            if !i.reviews.is_empty() { d.push(("Na Steam:", format!("{}% positivas", i.reviews_pct))); }
+            if !i.reviews.is_empty() { d.push((if i.fonte_avaliacoes.is_empty() { "Na Steam:" } else { "No LaunchBox:" }, format!("{}% positivas", i.reviews_pct))); }
+            if !i.jogadores.is_empty() { d.push(("Jogadores:", i.jogadores.clone())); }
             d.push(("Controle:", match i.controller { 2 => "Suporte total", 1 => "Suporte parcial", _ => "" }.into()));
             d
         }

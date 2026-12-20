@@ -18,7 +18,9 @@ use crate::{
     theme::{alpha, Color, Theme},
 };
 
-pub const ABAS: [&str; 2] = ["Xbox", "RetroAchievements"];
+pub const ABAS: [&str; 3] = ["Xbox", "RetroAchievements", "Recentes"];
+/// A aba das conquistas desbloqueadas pelo Tungsten, a mais nova primeiro (`celular::conquistas_recentes`).
+pub const ABA_RECENTES: usize = 2;
 
 /// O estado da tela. Os dados são o retrato da thread do Xbox; o resto é navegação.
 #[derive(Clone, Default)]
@@ -29,8 +31,8 @@ pub struct Tela {
     /// A etapa do download, ou o erro do último.
     pub etapa: String,
     pub aba: usize,
-    /// O jogo em foco em cada aba.
-    pub sel: [usize; 2],
+    /// O jogo (ou, na aba Recentes, a conquista) em foco em cada aba.
+    pub sel: [usize; 3],
     /// O jogo aberto (índice na aba), com a lista de conquistas na frente.
     pub jogo: Option<usize>,
     pub sel_conquista: usize,
@@ -44,6 +46,9 @@ pub struct Tela {
     pub concluido: Option<std::time::Instant>,
     /// O aviso de download está valendo: só quando a pessoa abriu o perfil ainda não baixado.
     pub aviso: bool,
+    /// O histórico da aba Recentes e a versão do arquivo de onde veio (ver `precisa_recentes`).
+    pub recentes: Arc<Vec<crate::celular::Recente>>,
+    pub recentes_versao: u64,
 }
 
 /// Quanto tempo o aviso de download concluído fica na tela.
@@ -136,6 +141,7 @@ impl Tela {
 
     fn jogos_da_aba(&self, aba: usize) -> &[Jogo] {
         match &self.dados {
+            _ if aba == ABA_RECENTES => &[],
             Some(p) if aba == 1 => &p.retro,
             Some(p) => &p.jogos,
             None => &[],
@@ -184,6 +190,20 @@ impl Tela {
         }
     }
 
+    /// A versão gravada mudou (ou nunca leu): o laço relê o arquivo e chama `trocar_recentes`.
+    pub fn precisa_recentes(&self, versao: u64) -> bool {
+        self.recentes_versao != versao
+    }
+
+    /// O histórico novo: a conquista em foco continua a mesma (as novas entram no topo).
+    pub fn trocar_recentes(&mut self, lista: Vec<crate::celular::Recente>, versao: u64) {
+        let foco = self.recentes.get(self.sel[ABA_RECENTES]).map(|r| (r.chave.clone(), r.quando));
+        self.recentes = Arc::new(lista);
+        self.recentes_versao = versao;
+        let i = foco.and_then(|f| self.recentes.iter().position(|r| (r.chave.as_str(), r.quando) == (f.0.as_str(), f.1)));
+        self.sel[ABA_RECENTES] = i.unwrap_or(0).min(self.recentes.len().saturating_sub(1));
+    }
+
     pub fn entrada(&mut self, e: Entrada) -> Pedido {
         if self.jogo.is_some() {
             if e.back {
@@ -204,7 +224,20 @@ impl Tela {
             return Pedido::Sair;
         }
         if e.tab_prev || e.tab_next {
-            self.aba = 1 - self.aba;
+            let n = ABAS.len();
+            self.aba = if e.tab_next { (self.aba + 1) % n } else { (self.aba + n - 1) % n };
+            return Pedido::Nada;
+        }
+        if self.aba == ABA_RECENTES {
+            // A lista vem do disco, não do Xbox: X aqui só a relê.
+            if e.atualizar {
+                self.recentes_versao = 0;
+                return Pedido::Nada;
+            }
+            let n = self.recentes.len();
+            let passo = e.down as usize + e.right as usize * 6;
+            let volta = e.up as usize + e.left as usize * 6;
+            self.sel[ABA_RECENTES] = (self.sel[ABA_RECENTES] + passo).saturating_sub(volta).min(n.saturating_sub(1));
             return Pedido::Nada;
         }
         if e.atualizar {
@@ -246,6 +279,9 @@ impl Tela {
             }
             let ini = self.sel_conquista.saturating_sub(10);
             out.extend(j.conquistas.iter().skip(ini).take(24).map(|c| c.icone.clone()).filter(|u| !u.is_empty()));
+        } else if self.aba == ABA_RECENTES {
+            let ini = self.sel[ABA_RECENTES].saturating_sub(10);
+            out.extend(self.recentes.iter().skip(ini).take(24).map(|r| r.icone.clone()).filter(|u| !u.is_empty()));
         } else {
             let sel = self.sel[self.aba];
             let ini = sel.saturating_sub(8);
@@ -346,7 +382,10 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let jogos = t.jogos();
     let obtidas: u64 = jogos.iter().map(|j| j.obtidas as u64).sum();
     let completos = jogos.iter().filter(|j| j.total > 0 && j.obtidas >= j.total).count();
-    let pontos: u64 = if retro {
+    let recentes = t.aba == ABA_RECENTES;
+    let pontos: u64 = if recentes {
+        t.recentes.iter().map(|r| r.gamerscore.max(0) as u64).sum()
+    } else if retro {
         jogos.iter().map(|j| j.gs as u64).sum()
     } else {
         p.and_then(|p| p.gamerscore.parse().ok()).unwrap_or_else(|| jogos.iter().map(|j| j.gs as u64).sum())
@@ -361,13 +400,19 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     lx += body.measure(&txt) + 34.0 * s;
     trofeu(list, lx, ly + (body.line_height - 26.0 * s) * 0.5, 26.0 * s, glass::TEXT);
     lx += 32.0 * s;
-    let resumo = format!("{}   ·   {} jogos   ·   {} completos", milhar(obtidas), milhar(jogos.len() as u64), milhar(completos as u64));
+    let resumo = if recentes {
+        let n = t.recentes.len() as u64;
+        let jogos_n = t.recentes.iter().map(|r| r.jogo.as_str()).filter(|j| !j.is_empty()).collect::<HashSet<_>>().len() as u64;
+        format!("{}   ·   {} jogos   ·   desbloqueadas pelo Tungsten", milhar(n), milhar(jogos_n))
+    } else {
+        format!("{}   ·   {} jogos   ·   {} completos", milhar(obtidas), milhar(jogos.len() as u64), milhar(completos as u64))
+    };
     list.text(body, lx, ly, &resumo, glass::SOFT);
 
     // As abas, à direita: os nomes, com o filamento embaixo da aberta.
     let tab_h = 56.0 * s;
     let tab_y = ty + (d - tab_h) * 0.5;
-    let larguras: [f32; 2] = std::array::from_fn(|i| body.measure(ABAS[i]) + 40.0 * s);
+    let larguras: [f32; 3] = std::array::from_fn(|i| body.measure(ABAS[i]) + 40.0 * s);
     let total: f32 = larguras.iter().sum::<f32>();
     let prova = list.mark();
     let dica_w = list.prompt(micro, ui, 0.0, 0.0, "[LB] [RB]", glass::SOFT);
@@ -411,6 +456,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     let at = list.mark();
     match t.jogo_aberto() {
+        None if recentes => lista_recentes(list, theme, atlas, fonts, t, f.x, y0, f.w, foot_y - 20.0 * s - y0, s),
         Some(j) => conquistas(list, theme, atlas, fonts, t, j, f.x, y0, f.w, foot_y - 20.0 * s - y0, s, ponto),
         None => lista(list, atlas, fonts, ui, t, f.x, y0, f.w, foot_y - 20.0 * s - y0, s, accent, ponto, big),
     }
@@ -419,8 +465,10 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     let dicas = if t.jogo.is_some() {
         "[DPAD] Rolar   [X] Atualizar   [B] Voltar aos jogos"
+    } else if recentes {
+        "[DPAD] Rolar   [X] Recarregar   [LB] [RB] Trocar de aba   [B] Voltar"
     } else {
-        "[A] Ver conquistas   [X] Atualizar perfil   [LB] [RB] Xbox / RetroAchievements   [B] Voltar"
+        "[A] Ver conquistas   [X] Atualizar perfil   [LB] [RB] Xbox / RetroAchievements / Recentes   [B] Voltar"
     };
     footer(list, atlas, fonts, ui, f, height, accent, dicas);
 }
@@ -615,6 +663,106 @@ fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
     }
 }
 
+/// Milissegundos (UTC) → "Hoje, 14:32", "Ontem, 09:10" ou "05/11/2026, 14:32", no fuso deste PC.
+fn quando_br(ms: u64) -> String {
+    use windows::Win32::{Foundation::FILETIME, System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime}};
+    use windows::Win32::Foundation::SYSTEMTIME;
+    if ms == 0 {
+        return String::new();
+    }
+    let local_de = |ms: u64| -> Option<SYSTEMTIME> {
+        let ticks = (ms / 1000).saturating_add(11_644_473_600).saturating_mul(10_000_000) + (ms % 1000) * 10_000;
+        let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        unsafe { FileTimeToSystemTime(&file, &mut utc).ok()?; SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?; }
+        Some(local)
+    };
+    let Some(l) = local_de(ms) else { return String::new() };
+    let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let dia = |t: &SYSTEMTIME| (t.wYear, t.wMonth, t.wDay);
+    let hora = format!("{:02}:{:02}", l.wHour, l.wMinute);
+    match (local_de(agora), local_de(agora.saturating_sub(86_400_000))) {
+        (Some(h), _) if dia(&h) == dia(&l) => format!("Hoje, {hora}"),
+        (_, Some(o)) if dia(&o) == dia(&l) => format!("Ontem, {hora}"),
+        _ => format!("{:02}/{:02}/{:04}, {hora}", l.wDay, l.wMonth, l.wYear),
+    }
+}
+
+/// A aba Recentes: as conquistas que o Tungsten viu desbloquear, a mais nova no alto, com o
+/// jogo, a origem (Steam, Xbox, RetroAchievements...) e o dia e a hora.
+#[allow(clippy::too_many_arguments)]
+fn lista_recentes(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, t: &Tela, x: f32, y0: f32, w: f32, h: f32, s: f32) {
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
+    let micro_bold = atlas.font(fonts.micro_bold);
+    let big = atlas.font(fonts.detail_value);
+    let lista = &t.recentes;
+    if lista.is_empty() {
+        list.text(big, x, y0 + 24.0 * s, "Nenhuma conquista ainda", glass::TEXT);
+        text(list, body, x, y0 + 24.0 * s + big.line_height + 10.0 * s, "As conquistas que você desbloquear jogando pelo Tungsten aparecem aqui, da mais nova para a mais antiga.", w, glass::SOFT);
+        return;
+    }
+    let row_h = 104.0 * s;
+    let pitch = 114.0 * s;
+    let cabem = ((h + (pitch - row_h)) / pitch).floor().max(1.0) as usize;
+    let sel = t.sel[ABA_RECENTES].min(lista.len() - 1);
+    let primeira = sel.saturating_sub(cabem.saturating_sub(2)).min(lista.len().saturating_sub(cabem));
+    let lw = w - 24.0 * s;
+    for (pos, i) in (primeira..lista.len()).take(cabem).enumerate() {
+        let c = &lista[i];
+        let y = y0 + pos as f32 * pitch;
+        list.alvo_agir(x, y, lw, row_h, |ui, i| ui.perfil.sel[ABA_RECENTES] = i, i);
+        let r = 20.0 * s;
+        let e = if i == sel { 1.0 } else { 0.0 };
+        glass::panel(list, x, y, lw, row_h, r, s);
+        glass::lens(list, x, y, lw, row_h, r, e);
+        let tinta = |cor: Color| glass::letra(cor, e);
+        let d = row_h - 24.0 * s;
+        let ox = x + 12.0 * s;
+        let slot = t.slot(&c.icone);
+        if slot >= 0 {
+            list.icon(ox, y + 12.0 * s, d, d, slot as u32, 14.0 * s);
+        } else {
+            list.rect(ox, y + 12.0 * s, d, d, glass::CHAPA_ALTA, 14.0 * s);
+            trofeu(list, ox + d * 0.3, y + 12.0 * s + d * 0.28, d * 0.44, glass::TEXT);
+        }
+        let tx = ox + d + 22.0 * s;
+        let dir = 300.0 * s;
+        let max = lw - (tx - x) - dir;
+        text(list, body, tx, y + 12.0 * s, &c.titulo, max, tinta(glass::TEXT));
+        let jogo = match (c.jogo.is_empty(), c.origem.is_empty()) {
+            (false, false) => format!("{}  ·  {}", c.jogo, c.origem),
+            (false, true) => c.jogo.clone(),
+            (true, false) => c.origem.clone(),
+            (true, true) => String::new(),
+        };
+        let ly = y + 12.0 * s + body.line_height + 2.0 * s;
+        text(list, micro_bold, tx, ly, &jogo, max, tinta(mix_color(theme.green, glass::WHITE, 0.3)));
+        if !c.descricao.is_empty() {
+            text(list, micro, tx, ly + micro_bold.line_height + 2.0 * s, &c.descricao, max, tinta(glass::SOFT));
+        }
+        // À direita: o placar (quando tem) e o dia e a hora do desbloqueio.
+        let fim = x + lw - 26.0 * s;
+        if c.gamerscore > 0 {
+            let g = c.gamerscore.to_string();
+            let sd = 24.0 * s;
+            let gw = micro_bold.measure(&g);
+            list.text(micro_bold, fim - gw, y + 18.0 * s, &g, tinta(glass::TEXT));
+            selo(list, micro_bold, fim - gw - 10.0 * s - sd, y + 18.0 * s + (micro_bold.line_height - sd) * 0.5, sd, "G", tinta(glass::TEXT));
+        }
+        let quando = quando_br(c.quando);
+        let qw = micro.measure(&quando);
+        list.text(micro, fim - qw, y + row_h - 18.0 * s - micro.line_height, &quando, tinta(glass::SOFT));
+    }
+    if lista.len() > cabem {
+        let trilho = cabem as f32 * pitch - (pitch - row_h);
+        let alto = (trilho * cabem as f32 / lista.len() as f32).max(30.0 * s);
+        let topo = y0 + (trilho - alto) * (sel as f32 / (lista.len() - 1).max(1) as f32);
+        list.rect(x + w - 8.0 * s, y0, 4.0 * s, trilho, alpha(glass::WHITE, 0.08), 2.0 * s);
+        list.rect(x + w - 8.0 * s, topo, 4.0 * s, alto, alpha(glass::WHITE, 0.45), 2.0 * s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +775,44 @@ mod tests {
             dados: Some(Arc::new(Perfil { jogos: vec![jogo(1, 30), jogo(2, 5), sem_lista], retro: vec![jogo(9, 4)], ..Default::default() })),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn aba_recentes_navega_e_guarda_o_foco() {
+        use crate::celular::Recente;
+        let r = |chave: &str, quando: u64| Recente { chave: chave.into(), titulo: chave.into(), quando, icone: format!("http://{chave}"), ..Default::default() };
+        let mut t = tela();
+        assert!(t.precisa_recentes(1));
+        t.trocar_recentes(vec![r("c", 3), r("b", 2), r("a", 1)], 1);
+        assert!(!t.precisa_recentes(1));
+        // LB volta da Xbox direto para a Recentes (as três abas giram).
+        t.entrada(Entrada { tab_prev: true, ..Default::default() });
+        assert_eq!(t.aba, ABA_RECENTES);
+        assert!(t.jogos().is_empty());
+        assert_eq!(t.entrada(Entrada { down: 1, ..Default::default() }), Pedido::Nada);
+        assert_eq!(t.entrada(Entrada { accept: true, ..Default::default() }), Pedido::Nada);
+        assert!(t.jogo.is_none(), "A não abre nada na Recentes");
+        assert_eq!(t.artes_visiveis().first().map(String::as_str), Some("http://c"));
+        // Uma nova chega no topo: o foco continua na "b".
+        t.trocar_recentes(vec![r("d", 4), r("c", 3), r("b", 2), r("a", 1)], 2);
+        assert_eq!(t.recentes[t.sel[ABA_RECENTES]].chave, "b");
+        // X relê o arquivo em vez de baixar o perfil do Xbox.
+        assert_eq!(t.entrada(Entrada { atualizar: true, ..Default::default() }), Pedido::Nada);
+        assert!(t.precisa_recentes(2));
+        t.entrada(Entrada { down: 99, ..Default::default() });
+        assert_eq!(t.sel[ABA_RECENTES], 3, "para na última");
+        t.entrada(Entrada { tab_next: true, ..Default::default() });
+        assert_eq!(t.aba, 0);
+        assert_eq!(t.entrada(Entrada { back: true, ..Default::default() }), Pedido::Sair);
+    }
+
+    #[test]
+    fn quando_mostra_hoje_ou_a_data() {
+        let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!(quando_br(agora).starts_with("Hoje, "), "{}", quando_br(agora));
+        let velho = quando_br(1_700_000_000_000); // novembro de 2023
+        assert!(velho.contains("/11/2023, "), "{velho}");
+        assert_eq!(quando_br(0), "");
     }
 
     #[test]

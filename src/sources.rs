@@ -2438,6 +2438,42 @@ pub struct GameInfo {
     /// depois de uma hora pergunta de novo.
     #[serde(default)]
     pub conquistas_vistas: bool,
+    /// De onde vem a nota dos jogadores (`reviews*`): vazio é a Steam; "LaunchBox" nas
+    /// fichas dos consoles, com a nota da comunidade de lá.
+    #[serde(default)]
+    pub fonte_avaliacoes: String,
+    /// Até quantos jogam juntos ("1-2"), da ficha do LaunchBox.
+    #[serde(default)]
+    pub jogadores: String,
+    /// A revisão da ficha do LaunchBox guardada (ver `REV_LB`).
+    #[serde(default)]
+    pub rev_lb: u8,
+}
+
+/// Sobe quando a ficha do LaunchBox ganha campos: as guardadas antes são refeitas.
+/// 1: nota da comunidade, jogadores e o Metacritic/HLTB dos consoles clássicos.
+pub const REV_LB: u8 = 1;
+
+impl GameInfo {
+    /// "Steam" ou "LaunchBox": quem dá a nota dos jogadores mostrada na ficha.
+    pub fn onde_avaliam(&self) -> &str {
+        if self.fonte_avaliacoes.is_empty() { "Steam" } else { &self.fonte_avaliacoes }
+    }
+}
+
+/// A nota da comunidade do LaunchBox (0 a 5) como as faixas da Steam: (rótulo, %).
+pub fn faixa_da_comunidade(nota: f32) -> (&'static str, u8) {
+    let pct = (nota.clamp(0.0, 5.0) * 20.0).round() as u8;
+    let rotulo = match pct {
+        90.. => "Aclamado",
+        80..=89 => "Muito positivas",
+        70..=79 => "Positivas",
+        55..=69 => "Ligeiramente positivas",
+        45..=54 => "Neutras",
+        30..=44 => "Ligeiramente negativas",
+        _ => "Negativas",
+    };
+    (rotulo, pct)
 }
 
 /// A chave que o próprio site do Metacritic usa para ler o servidor dele.
@@ -2456,9 +2492,22 @@ pub fn metacritic_slug(url: &str) -> String {
 /// O nome que o Metacritic daria a um jogo, pelo título: minúsculas, sem apóstrofo, e
 /// o que não é letra nem número vira hífen ("Lies of P" → "lies-of-p"). É um palpite,
 /// usado quando a loja não traz o link; quem chama confere o título da resposta.
+/// "é" → "e", "ç" → "c": o Metacritic e as buscas escrevem sem acento ("Pokemon").
+pub fn sem_acento(c: char) -> char {
+    match c {
+        'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a', 'Á' | 'À' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
+        'é' | 'è' | 'ê' | 'ë' => 'e', 'É' | 'È' | 'Ê' | 'Ë' => 'E',
+        'í' | 'ì' | 'î' | 'ï' => 'i', 'Í' | 'Ì' | 'Î' | 'Ï' => 'I',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' => 'o', 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'O',
+        'ú' | 'ù' | 'û' | 'ü' => 'u', 'Ú' | 'Ù' | 'Û' | 'Ü' => 'U',
+        'ç' => 'c', 'Ç' => 'C', 'ñ' => 'n', 'Ñ' => 'N', 'ý' | 'ÿ' => 'y',
+        _ => c,
+    }
+}
+
 pub fn slug_do_titulo(titulo: &str) -> String {
     let mut slug = String::new();
-    for ch in titulo.chars() {
+    for ch in titulo.chars().map(sem_acento) {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
         } else if matches!(ch, '\'' | '’' | '™' | '®' | '©') {
@@ -2472,7 +2521,7 @@ pub fn slug_do_titulo(titulo: &str) -> String {
 
 /// Só as letras e os números, em minúsculas: para comparar dois títulos.
 fn so_letras(texto: &str) -> String {
-    texto.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    texto.chars().map(sem_acento).filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 /// "30 Hours" vira "30 h", "10½ Hours" vira "10½ h", "45 Mins" vira "45 min". O que
@@ -3151,6 +3200,30 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
     if appid == 0 {
         return None;
     }
+    if appid == crate::launchbox_fichas::FICHA_GTA6 {
+        // Da loja da Microsoft, guardada uma semana como as outras.
+        let guardada = catalogue.root().join("detalhes-v3").join(format!("{appid}.json"));
+        let idade = std::fs::metadata(&guardada).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(u64::MAX, |i| i.as_secs());
+        let velha = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok());
+        if idade < 7 * 24 * 3600 && velha.is_some() {
+            return velha;
+        }
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"))).build().ok()?;
+        let nova = async {
+            let r = client.get(format!("https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={}&market=BR&languages=pt-BR", crate::conquistas_gta6::PRODUTO_LOJA)).send().await.ok()?;
+            let json: serde_json::Value = r.json().await.ok()?;
+            ficha_da_loja_ms(appid, &json)
+        }.await;
+        return match nova {
+            Some(info) => {
+                let _ = std::fs::create_dir_all(guardada.parent().unwrap_or(catalogue.root()));
+                let _ = std::fs::write(&guardada, serde_json::to_vec(&info).unwrap_or_default());
+                Some(info)
+            }
+            // Sem rede: a guardada, mesmo velha.
+            None => velha,
+        };
+    }
     if crate::launchbox_fichas::e_do_launchbox(appid) {
         let raiz = catalogue.root().to_path_buf();
         let id = appid - crate::launchbox_fichas::PRIMEIRO_NUMERO;
@@ -3161,7 +3234,7 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
         let guardada = pasta.join(format!("{appid}.json"));
         let idade = std::fs::metadata(&guardada).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(u64::MAX, |i| i.as_secs());
         if idade < 7 * 24 * 3600 {
-            if let Some(info) = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|i| i.extras)
+            if let Some(info) = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|i| i.extras && i.rev_lb >= REV_LB)
                 .filter(|i| i.conquistas_vistas || i.achievements_total > 0 || idade < 3600 || crate::extras_console::nomes(&i.plataforma).exophase.is_empty()) {
                 return Some(info);
             }
@@ -3330,6 +3403,8 @@ pub fn chave_lb(nome: &str, plataforma: &str) -> String {
 /// e a arte de fundo (a capa de fundo do LaunchBox, senão a primeira captura).
 pub fn ficha_do_launchbox(appid: u32, f: crate::launchbox_fichas::FichaLb) -> GameInfo {
     let fundo = if f.fundo.is_empty() { f.capturas.first().cloned().unwrap_or_default() } else { f.fundo.clone() };
+    // A nota da comunidade só com votos de verdade: um voto só não diz nada.
+    let comunidade = (f.nota > 0.0 && f.votos >= 3).then(|| faixa_da_comunidade(f.nota));
     GameInfo {
         appid,
         name: f.nome,
@@ -3342,8 +3417,50 @@ pub fn ficha_do_launchbox(appid: u32, f: crate::launchbox_fichas::FichaLb) -> Ga
         screenshots: f.capturas,
         plataforma: f.plataforma,
         fundo,
+        reviews: comunidade.map_or(String::new(), |c| c.0.to_string()),
+        reviews_pct: comunidade.map_or(0, |c| c.1),
+        reviews_total: if comunidade.is_some() { f.votos } else { 0 },
+        fonte_avaliacoes: if comunidade.is_some() { "LaunchBox".into() } else { String::new() },
+        jogadores: f.jogadores.trim().to_string(),
+        rev_lb: REV_LB,
         ..Default::default()
     }
+}
+
+/// A ficha de um produto da loja da Microsoft (a resposta do `displaycatalog`): a
+/// descrição em português, as capturas, o trailer (DASH, como o da Steam) e a arte larga.
+pub fn ficha_da_loja_ms(appid: u32, json: &serde_json::Value) -> Option<GameInfo> {
+    let p = json["Products"].get(0)?;
+    let t = p["LocalizedProperties"].get(0)?;
+    let https = |u: &str| if u.starts_with("//") { format!("https:{u}") } else { u.to_string() };
+    let imagens = |tipo: &str| -> Vec<String> {
+        t["Images"].as_array().into_iter().flatten().filter(|i| i["ImagePurpose"].as_str() == Some(tipo)).filter_map(|i| i["Uri"].as_str()).map(https).collect()
+    };
+    let videos: Vec<&serde_json::Value> = t["CMSVideos"].as_array().into_iter().flatten().filter(|v| v["DASH"].as_str().is_some_and(|d| d.ends_with(".mpd"))).collect();
+    // O curto (HeroTrailer) toca em laço atrás da ficha; senão, o primeiro trailer.
+    let trailer = videos.iter().find(|v| v["VideoPurpose"].as_str() == Some("HeroTrailer")).or(videos.first())
+        .and_then(|v| v["DASH"].as_str()).unwrap_or_default().to_string();
+    let data = p["MarketProperties"].get(0).and_then(|m| m["OriginalReleaseDate"].as_str()).unwrap_or("").get(..10).unwrap_or("").to_string();
+    // "9998-12-30" é o "sem data" da loja (o GTA VI vem assim): não vira lançamento.
+    let data = if data.starts_with("99") || data.starts_with("17") { String::new() } else { data };
+    let generos: Vec<&str> = p["Properties"]["Categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).collect();
+    let nome = t["ProductTitle"].as_str()?.to_string();
+    Some(GameInfo {
+        appid,
+        name: nome,
+        description: t["ProductDescription"].as_str().or(t["ShortDescription"].as_str()).unwrap_or("").to_string(),
+        developers: t["DeveloperName"].as_str().unwrap_or("").to_string(),
+        publishers: t["PublisherName"].as_str().unwrap_or("").to_string(),
+        release: if data.is_empty() { String::new() } else { crate::launchbox_fichas::data_por_extenso(&data) },
+        year: data.get(..4).unwrap_or("").to_string(),
+        genres: generos.join(", "),
+        screenshots: imagens("Screenshot"),
+        trailer,
+        fundo: imagens("SuperHeroArt").into_iter().next().or_else(|| imagens("Screenshot").into_iter().next()).unwrap_or_default(),
+        extras: true,
+        conquistas_vistas: true,
+        ..Default::default()
+    })
 }
 
 /// A chave da arte de um jogo no cache.
@@ -3361,7 +3478,7 @@ async fn ensure_hero(raiz: &std::path::Path, appid: u32, fundo: &str) -> bool {
         return true;
     }
     // Ficha do LaunchBox: a arte de fundo dela; senão, a da Steam pelo número.
-    let url = if crate::launchbox_fichas::e_do_launchbox(appid) {
+    let url = if crate::launchbox_fichas::fora_da_steam(appid) {
         if fundo.is_empty() { return false; }
         fundo.to_string()
     } else {
@@ -3387,7 +3504,7 @@ async fn ensure_hero(raiz: &std::path::Path, appid: u32, fundo: &str) -> bool {
         /* NÃO EXISTE NO ENDEREÇO FIXO: é o jogo novo, que só tem a arte no caminho com hash
          * (ver `steam::artes_da_loja`). Sem isto o Phantom Blade Zero abria a ficha e o
          * Início sem a arte larga. A loja diz onde ela está. */
-        Err(true) if !crate::launchbox_fichas::e_do_launchbox(appid) => {
+        Err(true) if !crate::launchbox_fichas::fora_da_steam(appid) => {
             let Ok(achadas) = crate::steam::arte_na_loja(&client, appid, &["library_hero"]).await else { return false };
             let Some(Some(url)) = achadas.into_iter().next() else { return false };
             let Ok(bytes) = pegar(&client, &url).await else { return false };
@@ -3500,4 +3617,44 @@ mod apelido_ao_vivo {
             std::thread::sleep(std::time::Duration::from_millis(1600));
         }
     }
+}
+
+#[cfg(test)]
+mod ficha_loja_ms {
+    /// A ficha do GTA VI da loja da Microsoft, de verdade: `-- --ignored ficha_do_gta6 --nocapture`.
+    #[test]
+    #[ignore]
+    fn ficha_do_gta6() {
+        let url = format!("https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={}&market=BR&languages=pt-BR", crate::conquistas_gta6::PRODUTO_LOJA);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let json: serde_json::Value = rt.block_on(async { reqwest::get(&url).await.unwrap().json().await.unwrap() });
+        let f = super::ficha_da_loja_ms(crate::launchbox_fichas::FICHA_GTA6, &json).unwrap();
+        println!("{} · {} · {} · {} · {}", f.name, f.developers, f.publishers, f.release, f.genres);
+        println!("{} capturas · trailer {} · fundo {}", f.screenshots.len(), f.trailer, f.fundo);
+        assert!(f.screenshots.len() >= 5 && f.trailer.ends_with(".mpd") && !f.fundo.is_empty());
+        // O trailer tem que dar um plano de download no formato do Xbox.
+        let mpd = rt.block_on(async { reqwest::get(&f.trailer).await.unwrap().text().await.unwrap() });
+        let plano = crate::midia::plano_para_teste(&mpd, &f.trailer);
+        println!("plano: {} endereços, {}", plano.len(), plano.first().cloned().unwrap_or_default());
+        assert!(plano.len() > 2);
+    }
+}
+
+#[test]
+fn ficha_do_launchbox_traz_a_nota_da_comunidade_e_os_jogadores() {
+    let f = crate::launchbox_fichas::FichaLb { nome: "Streets of Rage 2".into(), plataforma: "Sega Genesis".into(), nota: 4.6, votos: 591, jogadores: " 2 ".into(), ..Default::default() };
+    let i = ficha_do_launchbox(crate::launchbox_fichas::PRIMEIRO_NUMERO + 1, f.clone());
+    assert_eq!((i.reviews.as_str(), i.reviews_pct, i.reviews_total, i.onde_avaliam(), i.jogadores.as_str(), i.rev_lb), ("Aclamado", 92, 591, "LaunchBox", "2", REV_LB));
+    // Com um voto só, nada de nota (e a ficha da Steam continua dizendo "Steam").
+    let i = ficha_do_launchbox(1, crate::launchbox_fichas::FichaLb { votos: 1, ..f });
+    assert!(i.reviews.is_empty() && i.reviews_total == 0 && i.fonte_avaliacoes.is_empty());
+    assert_eq!(GameInfo::default().onde_avaliam(), "Steam");
+    assert_eq!(faixa_da_comunidade(3.6), ("Positivas", 72));
+    assert_eq!(faixa_da_comunidade(9.0).1, 100);
+}
+
+#[test]
+fn acento_nao_quebra_o_metacritic() {
+    assert_eq!(slug_do_titulo("Pokémon Legends: Z-A"), "pokemon-legends-z-a");
+    assert_eq!(so_letras("Pokémon Legends: Z-A"), so_letras("Pokemon Legends: Z-A"));
 }
