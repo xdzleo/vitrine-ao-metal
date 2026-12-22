@@ -16,7 +16,24 @@ pub fn instalado(family: &str) -> Option<(String, std::path::PathBuf)> {
     unsafe { query(family) }
 }
 
+/// Só a pasta do pacote, sem exigir um aplicativo único nele (o do app Xbox tem vários).
+pub fn pasta(family: &str) -> Option<std::path::PathBuf> {
+    if family.is_empty() || family.contains('\0') { return None; }
+    unsafe { percorrer(family, |_, pasta| Some(pasta)) }
+}
+
 unsafe fn query(family: &str) -> Option<(String, std::path::PathBuf)> {
+    percorrer(family, |name, pasta| {
+        let mut info = std::ptr::null_mut();
+        if OpenPackageInfoByFullName(name, 0, &mut info) != ERROR_SUCCESS { return None; }
+        let result = application_id(info, family);
+        let _ = ClosePackageInfo(info);
+        result.map(|id| (format!("shell:appsFolder\\{id}"), pasta))
+    })
+}
+
+/// O primeiro pacote da família, com a pasta no disco, que serve a quem pergunta.
+unsafe fn percorrer<T>(family: &str, serve: impl Fn(PCWSTR, std::path::PathBuf) -> Option<T>) -> Option<T> {
     let family_w = HSTRING::from(family);
     let (mut count, mut length) = (0, 0);
     let result = GetPackagesByPackageFamily(&family_w, &mut count, None, &mut length, PWSTR::null());
@@ -34,11 +51,7 @@ unsafe fn query(family: &str) -> Option<(String, std::path::PathBuf)> {
         let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
         let pasta = std::path::PathBuf::from(String::from_utf16_lossy(&path[..end]));
         if !pasta.is_dir() { continue; }
-        let mut info = std::ptr::null_mut();
-        if OpenPackageInfoByFullName(name, 0, &mut info) != ERROR_SUCCESS { continue; }
-        let result = application_id(info, family);
-        let _ = ClosePackageInfo(info);
-        if let Some(id) = result { return Some((format!("shell:appsFolder\\{id}"), pasta)); }
+        if let Some(achado) = serve(name, pasta) { return Some(achado); }
     }
     None
 }

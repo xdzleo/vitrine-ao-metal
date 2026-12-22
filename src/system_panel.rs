@@ -65,7 +65,14 @@ pub struct Snapshot {
     pub page: Page,
     pub rows: Vec<Row>,
     pub message: String,
+    /// No armazenamento, os bytes livres e o total de cada linha.
+    pub discos: Vec<(u64, u64)>,
+    /// Na inicialização, o que abre no login (ver `console_boot::ativo`).
+    pub ativo: Option<bool>,
 }
+/// O tema Xbox põe opções suas depois das linhas do painel: elas começam neste número.
+pub const EXTRA: usize = 1000;
+pub const SOBRE_UNIDADES: &str = "Escolha uma unidade para os próximos downloads. Jogos existentes permanecem em suas pastas.";
 #[derive(Default)]
 pub struct State {
     pub update_confirmation: Option<crate::updater::Work>,
@@ -77,6 +84,10 @@ pub struct State {
     pub remote_login: crate::remote_play::LoginForm,
     pub remote_peer: bool,
     pub confirmation: Option<bool>,
+    /// Reiniciar ou desligar, à espera da confirmação.
+    pub energia: Option<crate::console_model::PowerAction>,
+    /// A página que as Configurações do tema Xbox pediram: o laço abre e pede as linhas.
+    pub abrir: Option<Page>,
     pub approve: bool,
     pub page: Page,
     pub selected: usize,
@@ -85,6 +96,18 @@ pub struct State {
     pub draft: String,
     pub typing: Option<crate::system_network::Network>,
     pub submit: bool,
+}
+impl State {
+    /// Uma pergunta está por cima da página.
+    pub fn pergunta(&self) -> bool { self.confirmation.is_some() || self.update_confirmation.is_some() || self.energia.is_some() }
+    /// Põe as linhas novas, com o foco na mesma opção de antes.
+    pub fn trocar(&mut self, novo: Snapshot) {
+        if self.selected < EXTRA {
+            let chave = self.snapshot.rows.get(self.selected).map(|r| r.key.clone());
+            self.selected = chave.and_then(|k| novo.rows.iter().position(|r| r.key == k)).unwrap_or(0);
+        }
+        (self.snapshot, self.busy) = (novo, false);
+    }
 }
 pub enum Command {
     Emulator(crate::emulators::Work),
@@ -244,15 +267,12 @@ impl Service {
                         Page::Boot,
                         "Teste: política de inicialização preservada".into(),
                     ),
-                    Command::Boot(enable) => Event::Message(
-                        Page::Boot,
-                        if enable {
-                            crate::console_boot::enable()
-                        } else {
-                            crate::console_boot::restore()
-                        }
-                        .unwrap_or_else(|e| e),
-                    ),
+                    Command::Boot(enable) => {
+                        let result = if enable { crate::console_boot::enable() } else { crate::console_boot::restore() };
+                        let mut snapshot = read(Page::Boot);
+                        snapshot.message = result.unwrap_or_else(|e| e);
+                        Event::Snapshot(snapshot)
+                    }
                     Command::Read(page) => {
                         Event::Snapshot(if fixture { sample(page) } else { read(page) })
                     }
@@ -384,6 +404,7 @@ pub fn read(page: Page) -> Snapshot {
         Page::Updates => return crate::updater::Client::default().snapshot(None),
         Page::Boot => {
             snapshot.message = crate::console_boot::status();
+            snapshot.ativo = crate::console_boot::ativo();
             snapshot.rows = vec![
                 Row {
                     key: "enable-shell".into(),
@@ -445,7 +466,7 @@ pub fn read(page: Page) -> Snapshot {
                     if networks.is_empty() {
                         snapshot
                             .message
-                            .push_str(" · Nenhum adaptador/rede Wi-Fi disponível.");
+                            .push_str(" · Nenhuma rede Wi-Fi disponível");
                     }
                     snapshot.rows = networks
                         .into_iter()
@@ -480,7 +501,7 @@ pub fn read(page: Page) -> Snapshot {
             }
         }
         Page::Storage => unsafe {
-            snapshot.message="Escolha uma unidade para os próximos downloads. Jogos existentes permanecem em suas pastas.".into();
+            snapshot.message=SOBRE_UNIDADES.into();
             let mut drives = [0u16; 1024];
             let count = GetLogicalDriveStringsW(Some(&mut drives)) as usize;
             if count >= drives.len() {
@@ -516,6 +537,7 @@ pub fn read(page: Page) -> Snapshot {
                 let label = String::from_utf16_lossy(
                     &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())],
                 );
+                snapshot.discos.push((free, total));
                 snapshot.rows.push(Row {
                     key: path.clone(),
                     label: format!("{path}  {label}"),
@@ -664,6 +686,7 @@ fn sample(page: Page) -> Snapshot {
             action,
             enabled: true,
         }],
+        ..Default::default()
     }
 }
 
@@ -690,5 +713,24 @@ fn audio_fixture(selected: &str) -> Snapshot {
             enabled: true,
         })
         .collect(),
+        ..Default::default()
     }
+}
+
+/// Os discos fixos deste PC somados: bytes livres e o total.
+pub fn discos_fixos() -> (u64, u64) {
+    let mut drives = [0u16; 1024];
+    let count = unsafe { GetLogicalDriveStringsW(Some(&mut drives)) } as usize;
+    let mut soma = (0u64, 0u64);
+    if count >= drives.len() { return soma; }
+    for root in drives[..count].split(|&c| c == 0).filter(|s| !s.is_empty()) {
+        let wide: Vec<u16> = root.iter().copied().chain(Some(0)).collect();
+        let nome = PCWSTR(wide.as_ptr());
+        let (mut livre, mut total) = (0u64, 0u64);
+        // 3: disco fixo. O pendrive e a rede não contam.
+        if unsafe { GetDriveTypeW(nome) == 3 && GetDiskFreeSpaceExW(nome, None, Some(&mut total), Some(&mut livre)).is_ok() } {
+            soma = (soma.0 + livre, soma.1 + total);
+        }
+    }
+    soma
 }

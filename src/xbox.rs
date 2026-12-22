@@ -114,6 +114,8 @@ pub struct Snapshot {
     pub perfil_pct: Option<u8>,
     /// O que o download está fazendo, ou o erro do último.
     pub perfil_etapa: String,
+    /// O cartão da última pessoa pedida (`Command::FichaDe`).
+    pub ficha: Option<Arc<crate::xbox_social::Ficha>>,
     /// O que "Sincronizar conquistas com o Xbox" faria agora, calculado sem destrancar.
     pub sync_plano: Option<(u64, PlanoSync)>,
 }
@@ -247,6 +249,8 @@ pub enum Command {
     BaixarPerfil,
     /// A lista de um jogo do perfil que veio sem ela (nada obtido ainda).
     ListaPerfil { title_id: u64, x360: bool },
+    /// O gamerscore, a reputação e a biografia de uma pessoa, pelo xuid. Só lê.
+    FichaDe(String),
     /// Baixa a arte destes endereços para o vetor de ícones (capas e conquistas do perfil).
     IconesPerfil(Vec<String>),
 }
@@ -652,6 +656,14 @@ impl Service {
                                 let root = crate::covers::Cache::icons().root().to_path_buf();
                                 crate::covers::fetch_and_store(&icones, root, crate::covers::ICON_SIDE, crate::covers::ICON_SIDE, |_, _| {}).await;
                                 worker.publish(|_| {});
+                            }
+                            Command::FichaDe(xuid) => {
+                                let Some(client) = session.as_ref().map(|s| s.client.clone()) else { continue };
+                                let worker = worker.clone();
+                                tokio::spawn(async move {
+                                    let Ok(Ok(perfil)) = tokio::time::timeout(std::time::Duration::from_secs(10), client.get_profile(&xuid)).await else { return };
+                                    if let Some(f) = ficha_de(&perfil, &xuid) { worker.publish(move |s| s.ficha = Some(Arc::new(f))); }
+                                });
                             }
                             Command::IconesPerfil(urls) => baixar_icones_perfil(&worker, urls),
                             Command::Refresh => {
@@ -2146,6 +2158,19 @@ fn apply_profile(snapshot: &mut Snapshot, profile: &xau_core::models::Profile, x
     if let Some(url) = person.display_pic_raw.as_deref().filter(|s| !s.is_empty()) {
         snapshot.avatar_url = url.to_owned();
     }
+}
+
+/// O cartão de uma pessoa, do mesmo contrato. A reputação de hoje vira as estrelas de antes.
+fn ficha_de(perfil: &xau_core::models::Profile, xuid: &str) -> Option<crate::xbox_social::Ficha> {
+    let p = perfil.people.iter().find(|p| p.xuid.as_deref() == Some(xuid))?;
+    let d = p.detail.clone().unwrap_or_default();
+    let limpo = |t: Option<String>| t.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(crate::xbox_social::Ficha {
+        xuid: xuid.into(),
+        gamerscore: p.gamer_score.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
+        estrelas: match p.xbox_one_rep.as_deref() { Some("GoodPlayer") => 5, Some("NeedsWork") => 3, Some("AvoidMe" | "InDangerOfBeingAvoided") => 1, _ => 0 },
+        conta: limpo(d.account_tier), local: limpo(d.location), bio: limpo(d.bio),
+    })
 }
 
 async fn refresh_profile(shared: &Arc<Shared>, client: &XboxClient, xuid: &str) {

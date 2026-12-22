@@ -172,6 +172,8 @@ impl Servico {
         let (avisos_tx, avisos) = std::sync::mpsc::channel();
         let compartilhado = retrato.clone();
         let chamada_partilha = chamada.clone();
+        // Como no Discord: uma captura de tela nunca lê as conversas de verdade.
+        if crate::discord::em_captura() { return Self { comandos, retrato, chamada, avisos }; }
         let _ = std::thread::Builder::new().name("vitrine-whatsapp".into()).spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(3).thread_name("vitrine-whatsapp-rt").enable_all().build() else { return };
             rt.block_on(laco(entrada, compartilhado, chamada_partilha, avisos_tx));

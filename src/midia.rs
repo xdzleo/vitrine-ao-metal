@@ -53,6 +53,8 @@ pub enum Item {
     Foto(PathBuf),
     /// Um vídeo do disco, com som, uma vez.
     Video(PathBuf),
+    /// Um vídeo do disco, mudo, em laço.
+    Laco(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +255,13 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
                 .map_err(|e| format!("foto: {e}"))
                 .and_then(|bytes| fit_image(&bytes))
                 .map(|bgra| shared.publish(generation, bgra)),
+            Item::Laco(path) => loop {
+                match decode_once(path, generation, &shared, &rx, &mut next, None, false) {
+                    Ok(false) => {}
+                    Ok(true) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
+            },
             Item::Video(path) => decode_once(path, generation, &shared, &rx, &mut next, Some(path), false).map(|interrupted| {
                 if !interrupted {
                     shared.set_status(generation, Status::Ended);

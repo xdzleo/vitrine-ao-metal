@@ -417,6 +417,13 @@ pub struct Folha {
 }
 
 impl Folha {
+    /// Só nas capturas (`--recomp-ajustes-exemplo`): os ajustes de um port que não está aqui.
+    pub fn de_exemplo() -> Folha {
+        let l = |grupo: &str, rotulo: &str, valor: &str, ativo| Linha { rotulo: rotulo.into(), valor: valor.into(), ajuda: "Vale na próxima vez que o jogo abrir.".into(), grupo: grupo.into(), ativo };
+        let linhas = vec![l("Vídeo", "Tela cheia", "Ligado", true), l("Vídeo", "Tamanho da janela", "1920x1080", false), l("Vídeo", "Resolução interna", "4x", true), l("Vídeo", "Quadros por segundo", "120", true),
+            l("Som", "Volume da música", "80%", true), l("Som", "Volume dos efeitos", "100%", true), l("Jogo", "Idioma", "Português", true), l("Jogo", "Vibração", "Desligado", true), l("", "Mostrar o console", "Não", true)];
+        Folha { titulo: "Port de exemplo".into(), linhas, sel: 2, aviso: String::new(), perfil: Default::default(), install: Default::default(), args: Default::default(), args_em: Default::default(), resolvidos_em: None }
+    }
     pub fn abrir(titulo: &str, perfil: Perfil, install: &Path, args_em: PathBuf) -> Folha {
         let args = std::fs::read(&args_em).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut f = Folha { titulo: titulo.into(), linhas: Vec::new(), sel: 0, aviso: String::new(), perfil, install: install.into(), args, args_em, resolvidos_em: None };

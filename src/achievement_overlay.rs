@@ -21,12 +21,14 @@
 use std::{collections::VecDeque, time::{Duration, Instant}};
 use windows::core::Result;
 use windows::Win32::Graphics::{Direct3D12::*, Direct3D::*};
-use crate::toast_estilos::Estilo;
+use crate::toast_estilos::{Estilo, Lugar};
 use crate::{achievement_watch::Earned, glass, layout::{Quad, QuadList, Fonts}, motion::mix_color, text::Atlas, theme::{rgb, alpha, Color}};
 
 /// O tamanho da janela, em pixels de 1080p (multiplicado pela escala).
-pub const LARGURA: f32 = 440.0;
-pub const ALTURA: f32 = 170.0;
+pub const LARGURA: f32 = 660.0;
+pub const ALTURA: f32 = 200.0;
+/// A prancha das figuras, em pixels: 8 colunas e 2 linhas de casas de 128.
+pub const PRANCHA: (u32, u32) = (1024, 256);
 /// Quando a saída começa e quando tudo termina.
 const SAIDA: f32 = 4.45;
 const FIM: f32 = 5.30;
@@ -49,14 +51,14 @@ pub struct Overlay {
 impl Overlay {
     pub unsafe fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, pipeline: &ID3D12PipelineState,
         root: &ID3D12RootSignature, heap: &ID3D12DescriptorHeap, scale: f32) -> Result<Self> {
-        let art_cache = crate::covers::Cache::sized(crate::covers::Cache::icons().root().join("notification-theme-v1"),512*256);
-        if art_cache.get("notification-theme-v1").is_none() {
-            art_cache.put("notification-theme-v1",include_bytes!("../assets/notifications/notification-art.bc7"))
+        let art_cache = crate::covers::Cache::sized(crate::covers::Cache::icons().root().join("notification-theme-v2"),(PRANCHA.0*PRANCHA.1) as usize);
+        if art_cache.get("notification-theme-v2").is_none() {
+            art_cache.put("notification-theme-v2",include_bytes!("../assets/notifications/notification-art.bc7"))
                 .map_err(|_|windows::core::Error::from_win32())?;
         }
         let descriptor = D3D12_CPU_DESCRIPTOR_HANDLE { ptr:heap.GetCPUDescriptorHandleForHeapStart().ptr
             + 7*device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize };
-        let mut art = crate::cover_array::CoverArray::fixed(device,descriptor,1,512,256)?;
+        let mut art = crate::cover_array::CoverArray::fixed(device,descriptor,1,PRANCHA.0,PRANCHA.1)?;
         art.preload_all(device,queue,&art_cache)?;
         let width = (LARGURA*scale).round() as u32; let height = (ALTURA*scale).round() as u32;
         let camada = crate::camada::Camada::new(device,queue,pipeline,root,heap,
@@ -130,7 +132,13 @@ impl Overlay {
         let mut list = QuadList::new(&mut quads);
         desenhar(active.estilo,&mut list,atlas,fonts,&active.earned,active.icon,t,self.scale);
         let n = list.len();
-        let (x, y) = self.camada.canto(true, 0);
+        // As dos consoles aparecem onde o console mostra: no meio embaixo, ou no alto à direita.
+        let ((dir, baixo), (esq, topo)) = (self.camada.canto(true, 0), self.camada.canto(false, 0));
+        let (x, y) = match active.estilo.lugar() {
+            Lugar::BaixoDireita => (dir, baixo),
+            Lugar::BaixoCentro => ((esq + dir) / 2, baixo),
+            Lugar::CimaDireita => (dir, topo),
+        };
         self.camada.mostrar(&quads[..n], x, y)?;
         self.last_frame = Instant::now();
         Ok(started)
@@ -169,8 +177,15 @@ pub(crate) fn liso(x: f32) -> f32 { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.
 pub(crate) fn entre(t: f32, a: f32, b: f32) -> f32 { ((t - a) / (b - a)).clamp(0.0, 1.0) }
 
 pub(crate) fn art(list:&mut QuadList, slot:u32, rect:[f32;4], opacity:f32) {
+    art_de(list, slot, [0.0,0.0,1.0,1.0], rect, opacity);
+}
+/// Só um pedaço da casa (`parte`, de 0 a 1: esquerda, topo, direita, baixo); com as pontas
+/// trocadas, ele sai espelhado.
+pub(crate) fn art_de(list:&mut QuadList, slot:u32, parte:[f32;4], rect:[f32;4], opacity:f32) {
+    let (w, h) = (PRANCHA.0 as f32, PRANCHA.1 as f32);
+    let (cx, cy) = ((slot%8) as f32*128.0+0.5, (slot/8) as f32*128.0+0.5);
     list.push(Quad { rect, fill:[1.0,1.0,1.0,opacity],params:[0.0,0.0,10.0,0.0],
-        uv:[slot as f32/4.0+0.5/512.0,0.5/256.0,(slot+1) as f32/4.0-0.5/512.0,0.5-0.5/256.0],..Default::default() });
+        uv:[(cx+parte[0]*127.0)/w,(cy+parte[1]*127.0)/h,(cx+parte[2]*127.0)/w,(cy+parte[3]*127.0)/h],..Default::default() });
 }
 pub(crate) fn clipped_text(list:&mut QuadList,font:&crate::text::Font,x:f32,y:f32,text:&str,color:[f32;4],clip:[f32;4], scale:f32) {
     let mut pen=x;
@@ -198,6 +213,16 @@ pub fn desenhar(estilo: Estilo, list: &mut QuadList, atlas: &Atlas, fonts: &Font
         Estilo::Aurora => crate::toast_estilos::aurora(list, atlas, fonts, earned, icon, t, scale),
         Estilo::Anel => crate::toast_estilos::anel(list, atlas, fonts, earned, icon, t, scale),
         Estilo::Prisma => crate::toast_estilos::prisma(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Xbox360 => crate::toast_consoles::xbox_360(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::XboxSeries => crate::toast_consoles::xbox_series(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::XboxDiamante => crate::toast_consoles::xbox_diamante(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::XboxOne => crate::toast_consoles::xbox_one(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Playstation => crate::toast_consoles::playstation(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Steam => crate::toast_consoles::steam(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Constelacao => crate::toast_consoles::constelacao(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Holograma => crate::toast_consoles::holograma(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::Festa => crate::toast_consoles::festa(list, atlas, fonts, earned, icon, t, scale),
+        Estilo::OitoBits => crate::toast_consoles::oito_bits(list, atlas, fonts, earned, icon, t, scale),
         _ => draw(list, atlas, fonts, earned, icon, t, scale),
     }
 }

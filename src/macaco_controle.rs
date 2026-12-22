@@ -77,9 +77,12 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
         use console_model::Action as A;
         let entrada = console_model::Input {
             up: p.up, down: p.down, left: p.left, right: p.right, accept: p.accept, back: p.back,
-            tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, filter_prev: p.filter_prev, filter_next: p.filter_next, windows: ui.janelas.len(),
+            tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, y: p.toggle_search, filter_prev: p.filter_prev, filter_next: p.filter_next, windows: ui.janelas.len(),
             linhas: crate::painel_pc::linhas(ui),
+            pagina_cima: p.pagina_cima, pagina_baixo: p.pagina_baixo,
         };
+        let mut entrada = entrada;
+        xboxish::entrada_da_pergunta(ui, &mut entrada);
         // Os temas andam no Início (e no guia do Xbox) do jeito deles, como no laço principal.
         let acao = match (ui.tema, ui.console.page) {
             (temas::Tema::Ps5ish, console_model::Page::Home) => {
@@ -91,13 +94,13 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
                 xboxish::passo(ui, entrada, false)
             }
             (temas::Tema::Xbox, console_model::Page::Quick) => xboxish::passo_do_guia(ui, entrada, false),
-            (temas::Tema::Xbox360, console_model::Page::Home) => {
-                x360::chegar(ui);
-                x360::passo(ui, entrada, p.settings, false)
+            (temas::Tema::Xbox360 | temas::Tema::Blades, console_model::Page::Home) => {
+                dash360::chegar(ui);
+                dash360::passo(ui, entrada, p.settings, false)
             }
             // O Start, fora do Início do 360 e da troca: as Configurações.
             (_, pagina) if p.settings && !matches!(pagina, console_model::Page::Switcher | console_model::Page::Tarefas | console_model::Page::Apps) => A::Settings,
-            (temas::Tema::Xbox360, console_model::Page::Quick) => x360::passo_do_guia(ui, entrada, false),
+            (temas::Tema::Xbox360 | temas::Tema::Blades, console_model::Page::Quick) => dash360::passo_do_guia(ui, entrada, false),
             _ => ui.console.step(entrada, jogos, false),
         };
         match acao {
@@ -105,14 +108,13 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
                 assert!(visible.contains(&jogo), "um grupo abriu o jogo {jogo} de {}", visible.len());
                 (ui.detail, ui.selected, ui.detail_action, ui.detail_tab) = (jogo as usize, jogo as usize, 0, 0);
                 ui.screen = layout::Screen::Detail;
-                // No 360 a página abre do botão principal (ou com as opções, pelo Start), e o B
-                // dela volta ao carrossel.
-                if ui.tema == temas::Tema::Xbox360 {
-                    x360::abriu_a_ficha(ui, true);
+                // No 360 a página abre do botão principal, e o B dela volta ao Início.
+                if ui.tema.do_360() {
+                    dash360::abriu_a_ficha(ui, true);
                     ui.voltar_console = Some((layout::Screen::Detail, console_model::Page::Home, 0));
                 }
             }
-            A::Library | A::Catalogue | A::Game(_) => { ui.screen = layout::Screen::Library; ui.focus = Focus::Grid; ui.selected = 0; }
+            A::Library | A::Catalogue | A::GamePass | A::Game(_) => { ui.screen = layout::Screen::Library; ui.focus = Focus::Grid; ui.selected = 0; }
             A::Downloads => { ui.voltar_console = Some((layout::Screen::Downloads, ui.console.page, ui.console.selected)); ui.screen = layout::Screen::Downloads; ui.focus = Focus::Grid; }
             A::Settings | A::Apps => {
                 ui.voltar_console = Some((layout::Screen::Settings, ui.console.page, ui.console.selected));
@@ -149,6 +151,13 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
     }
     let tela = ui.screen;
     let teclado = ui.keyboard.is_some();
+    // A loja do Xbox come a entrada dela antes, como no laço principal.
+    let mut da_loja = p.clone();
+    if tela == layout::Screen::Library && !teclado {
+        xboxish::passo_da_loja(ui, &mut da_loja, visible);
+        xboxish::passo_da_biblioteca(ui, &mut da_loja, lib, visible.len(), grid.columns as usize);
+    }
+    let p = &da_loja;
     let (mut r, mut d, mut w, mut dl, mut tk, mut f) = (true, None, None, None, None, None);
     apply_input(p, ui, lib, visible, grid, &mut r, &mut d, &mut w, &mut dl, &mut tk, &mut f);
     if d == Some(layout::DetailAction::Back) { ui.screen = layout::Screen::Library; }
@@ -179,7 +188,8 @@ fn conferir(ui: &UiState, visible: &[u32], onde: &str) {
     if ui.screen == layout::Screen::Settings && ui.settings_focus == settings_screen::Focus::Actions {
         let total = settings_screen::action_count(layout::SettingsSection::ALL[ui.settings_section], ui);
         assert!(total > 0, "{onde}: seção sem ações");
-        assert!(ui.settings_action < total, "{onde}: ação {} de {total}", ui.settings_action);
+        let ligacao = ui.tema == temas::Tema::Xbox && xboxish::ligacao_dos_ajustes(ui.settings_action);
+        assert!(ui.settings_action < total || ligacao, "{onde}: ação {} de {total}", ui.settings_action);
     }
     if ui.screen == layout::Screen::Console {
         assert!(!ui.console.busy, "{onde}: console ocupado sem pedido nenhum");
@@ -228,13 +238,13 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
         for k in 0..jogos { ui.home_games[k] = k as u32; }
         ui.xbox_grupos = if tema == temas::Tema::Xbox && visible.len() > 6 { vec![(listas::Prateleira::Jogados, vec![3, 4, 5]), (listas::Prateleira::Melhores, vec![0, 1, 2, 6])] } else { Vec::new() };
         // Os filtros do 360 mudam com a lista, como os da biblioteca de verdade.
-        ui.x360_listas = if tema == temas::Tema::Xbox360 && !visible.is_empty() { vec![("Todos", visible.clone()), ("Favoritos", visible.iter().copied().step_by(3).collect())] } else { Vec::new() };
+        ui.x360_listas = if tema.do_360() && !visible.is_empty() { vec![("Todos", visible.clone()), ("Favoritos", visible.iter().copied().step_by(3).collect())] } else { Vec::new() };
         ui.media_count = semente as usize % 4;
         quadro(&p, &mut ui, &mut lib, &visible, &grid, jogos);
         visto.insert(format!("{:?}", ui.screen));
         visto.insert(format!("{tema:?} {:?}", ui.screen));
         if xboxish::no_guia(&ui) && tema == temas::Tema::Xbox { visto.insert("o guia do Xbox".into()); }
-        if x360::no_guia(&ui) && tema == temas::Tema::Xbox360 { visto.insert("o guia do 360".into()); }
+        if dash360::no_guia(&ui) { visto.insert(format!("o guia do 360 {tema:?}")); }
         if ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Switcher { visto.insert("troca de aplicativo".into()); }
         if ui.keyboard.is_some() { visto.insert("teclado".into()); }
         if ui.screen == layout::Screen::Settings && ui.settings_focus == settings_screen::Focus::Actions { visto.insert("ações das configurações".into()); }
@@ -268,8 +278,8 @@ fn macaco_do_controle() {
     }
     // O macaco tem de passar por todas as telas deste teste, senão ele não prova nada.
     for tela in ["Console", "Library", "Detail", "Downloads", "Settings", "teclado", "ações das configurações", "troca de aplicativo",
-        "Xbox Library", "Xbox Detail", "Ps5ish Library", "Ps5ish Detail", "Xbox360 Library", "Xbox360 Detail",
-        "o guia do Xbox", "o guia do 360"] {
+        "Xbox Library", "Xbox Detail", "Ps5ish Library", "Ps5ish Detail", "Xbox360 Library", "Xbox360 Detail", "Blades Library", "Blades Detail",
+        "o guia do Xbox", "o guia do 360 Xbox360", "o guia do 360 Blades"] {
         assert!(visto.contains(tela), "o macaco nunca chegou em {tela}: {visto:?}");
     }
 }

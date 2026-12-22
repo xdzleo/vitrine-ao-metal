@@ -376,7 +376,7 @@ impl Tela {
         None
     }
 
-    fn legendas(&self) -> String {
+    pub(crate) fn legendas(&self) -> String {
         if self.pergunta().is_some() {
             return "[A] Marcar   [DPAD] Navegar   [X] Continuar   [B] Cancelar a instalação".into();
         }
@@ -456,7 +456,7 @@ fn recorte() -> [f32; 4] {
 /// fundo), em pixels da capa guardada.
 const BORDA: f32 = 20.0;
 /// A proporção da miniatura na tela: a largura inteira da arte pela altura que sobra.
-const PROPORCAO: f32 = 512.0 / (288.0 - 2.0 * BORDA);
+pub(crate) const PROPORCAO: f32 = 512.0 / (288.0 - 2.0 * BORDA);
 
 /// Parece uma chave pessoal do Nexus? (Não é conferida aqui: quem confere é o site.)
 pub fn parece_chave(t: &str) -> bool {
@@ -507,7 +507,7 @@ fn miniatura(list: &mut QuadList, fonte: &crate::text::Font, t: &Tela, m: &Mod, 
 
 /// Uma foto do mod pelo endereço; enquanto ela não chega, a capa do mod fica no lugar.
 #[allow(clippy::too_many_arguments)]
-fn foto(list: &mut QuadList, fonte: &crate::text::Font, t: &Tela, m: &Mod, url: &str, x: f32, y: f32, w: f32, h: f32, raio: f32) {
+pub(crate) fn foto(list: &mut QuadList, fonte: &crate::text::Font, t: &Tela, m: &Mod, url: &str, x: f32, y: f32, w: f32, h: f32, raio: f32) {
     let pronta = |u: &str| t.fatias.get(u).copied().filter(|s| *s >= 0 && !u.is_empty());
     match pronta(url).or_else(|| pronta(&m.miniatura)) {
         Some(fatia) => list.cover_uv(x, y, w, h, fatia as u32, raio, recorte()),
@@ -518,6 +518,111 @@ fn foto(list: &mut QuadList, fonte: &crate::text::Font, t: &Tela, m: &Mod, url: 
                 list.text(fonte, x + (w - fonte.measure(&inicial)) * 0.5, y + (h - fonte.line_height) * 0.5, &inicial, alpha(glass::TEXT, 0.75));
             }
         }
+    }
+}
+
+/// A conta do Nexus, e o que ela deixa fazer.
+pub(crate) fn conta(r: &Retrato) -> String {
+    let conta = match (&r.conta, r.tem_chave) {
+        (Some(c), _) if c.premium => format!("{} · Premium: baixa direto", c.nome),
+        (Some(c), _) => format!("{} · conta gratuita: o download passa por um clique no site", c.nome),
+        (None, true) => "Conta ligada".to_string(),
+        (None, false) => "Sem conta ligada: dá para ver tudo; para baixar, aperte X".to_string(),
+    };
+    if r.entrando_no_site { format!("{conta} · entrando no site…") } else if r.site_logado { format!("{conta} · logado no site") } else { conta }
+}
+
+/// Quantos mods há, e a busca que vale.
+pub(crate) fn resumo(t: &Tela) -> String {
+    let r = &t.r;
+    if r.dominio.is_empty() {
+        String::new()
+    } else if !t.busca.is_empty() {
+        format!("Busca: {} · {} mods no Nexus Mods", t.busca, milhares(r.total))
+    } else {
+        format!("{} mods no Nexus Mods{}", milhares(r.total), if r.carregando { " · carregando…" } else { "" })
+    }
+}
+
+/// O que dizer enquanto não há lista, ou quando ela é vazia.
+pub(crate) fn sem_mods(t: &Tela) -> (&str, &str) {
+    let r = &t.r;
+    if r.procurando {
+        ("Procurando este jogo no Nexus Mods…", "Só um instante.")
+    } else if r.dominio.is_empty() {
+        ("Sem mods por aqui", if r.aviso.is_empty() { "Este jogo não tem página no Nexus Mods." } else { &r.aviso })
+    } else if r.carregando {
+        ("Carregando os mods…", "A lista vem do site do Nexus Mods.")
+    } else if !r.aviso.is_empty() {
+        ("Não consegui ler a lista", &r.aviso)
+    } else if !t.busca.is_empty() {
+        ("Nenhum mod com esse nome", "Aperte B para limpar a busca, ou Y para buscar outra coisa.")
+    } else {
+        ("Nenhum mod para este jogo", "O Nexus Mods ainda não tem mods publicados para ele.")
+    }
+}
+
+/// O endereço da foto à mostra: a da galeria, ou a capa.
+pub(crate) fn foto_a_mostra<'a>(t: &'a Tela, m: &'a Mod) -> &'a str {
+    t.r.fotos.get(&m.id).and_then(|g| g.get(t.foto_atual(m))).map(String::as_str).unwrap_or(m.miniatura.as_str())
+}
+
+/// Qual foto é, de quantas, ou que a galeria está vindo.
+pub(crate) fn marca_da_foto(t: &Tela, m: &Mod) -> String {
+    if t.r.fotos_buscando.contains(&m.id) { return "Buscando as fotos…".to_string(); }
+    t.r.fotos.get(&m.id).filter(|g| g.len() > 1).map(|g| format!("{} / {}", t.foto_atual(m) + 1, g.len())).unwrap_or_default()
+}
+
+pub(crate) const INSTALADO_EM: &str = "Instalado em";
+
+/// O que se sabe do mod, um campo por linha.
+pub(crate) fn campos(t: &Tela, m: &Mod) -> Vec<(&'static str, String)> {
+    let r = &t.r;
+    let instalado = r.instalados.get(&m.id);
+    let versao = match instalado {
+        Some(i) if !i.versao.is_empty() && !m.versao.is_empty() && i.versao != m.versao => format!("{} instalada · {} disponível", i.versao, m.versao),
+        Some(i) if !i.versao.is_empty() => format!("{} instalada", i.versao),
+        _ => m.versao.clone(),
+    };
+    let mut v = vec![("Versão", versao), ("Atualizado", data(&m.atualizado))];
+    if let Some(i) = instalado {
+        v.push((INSTALADO_EM, format!("{} · {} {}", i.onde, i.arquivos.len(), if i.arquivos.len() == 1 { "arquivo" } else { "arquivos" })));
+    }
+    let precisa: Vec<String> = m.requisitos.iter().map(|q| {
+        if r.instalados.contains_key(&q.id) && q.automatico() { format!("{} (já instalado)", q.nome) }
+        else if q.automatico() { q.nome.clone() }
+        else if q.outro_jogo { format!("{} (de outro jogo)", q.nome) }
+        else { format!("{} (de fora do Nexus)", q.nome) }
+    }).collect();
+    v.push(("Precisa de", precisa.join(" · ")));
+    v.push(("Página", format!("nexusmods.com/{}/mods/{}", r.dominio, m.id)));
+    v.retain(|c| !c.1.is_empty());
+    v
+}
+
+/// O tom de um recado, que cada tema pinta com as cores dele.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Tom { Neutro, Alerta, Erro, Bom }
+
+/// O que a tela tem a dizer do mod em foco: o aviso, a remoção armada ou o fim da última ação.
+pub(crate) fn recado<'a>(t: &'a Tela, m: &Mod) -> (&'a str, Tom) {
+    if !t.aviso.is_empty() {
+        (&t.aviso, Tom::Neutro)
+    } else if t.remover == Some(m.id) {
+        ("Aperte A de novo para remover: os arquivos do mod saem e o que ele sobrescreveu volta.", Tom::Alerta)
+    } else {
+        (&t.r.resultado, if t.r.erro { Tom::Erro } else { Tom::Bom })
+    }
+}
+
+/// Quantas opções de um grupo valem, em palavras.
+pub(crate) fn quantas(tipo: Escolha) -> &'static str {
+    match tipo {
+        Escolha::Uma => "escolha uma",
+        Escolha::AteUma => "uma, ou nenhuma",
+        Escolha::AoMenosUma => "ao menos uma",
+        Escolha::Livre => "quantas quiser",
+        Escolha::Todas => "todas vão",
     }
 }
 
@@ -539,13 +644,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     /* ---------------- o cabeçalho: onde estou, de que jogo, a conta ---------------- */
     let top = 128.0 * s;
     text(list, title, f.x, top, &r.jogo, f.w * 0.56, glass::TEXT);
-    let conta = match (&r.conta, r.tem_chave) {
-        (Some(c), _) if c.premium => format!("{} · Premium: baixa direto", c.nome),
-        (Some(c), _) => format!("{} · conta gratuita: o download passa por um clique no site", c.nome),
-        (None, true) => "Conta ligada".to_string(),
-        (None, false) => "Sem conta ligada: dá para ver tudo; para baixar, aperte X".to_string(),
-    };
-    let conta = if r.entrando_no_site { format!("{conta} · entrando no site…") } else if r.site_logado { format!("{conta} · logado no site") } else { conta };
+    let conta = conta(r);
     let cw = micro.measure(&conta).min(f.w * 0.42);
     let cx = f.x + f.w - cw;
     text(list, micro, cx, top + 4.0 * s, &conta, cw, if r.tem_chave { VERDE } else { glass::SOFT });
@@ -564,13 +663,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         }
         ox += w + 36.0 * s;
     }
-    let resumo = if r.dominio.is_empty() {
-        String::new()
-    } else if !t.busca.is_empty() {
-        format!("Busca: {} · {} mods no Nexus Mods", t.busca, milhares(r.total))
-    } else {
-        format!("{} mods no Nexus Mods{}", milhares(r.total), if r.carregando { " · carregando…" } else { "" })
-    };
+    let resumo = resumo(t);
     let resumo = body.elide(&resumo, f.x + f.w - ox);
     list.text(body, f.x + f.w - body.measure(&resumo), oy, &resumo, if t.busca.is_empty() { glass::SOFT } else { destaque });
 
@@ -582,21 +675,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
 
     /* ---------------- sem lista: procurando, sem página, sem resultado ---------------- */
     if r.mods.is_empty() {
-        let (titulo, dica) = if r.procurando {
-            ("Procurando este jogo no Nexus Mods…".to_string(), "Só um instante.".to_string())
-        } else if r.dominio.is_empty() {
-            ("Sem mods por aqui".to_string(), if r.aviso.is_empty() { "Este jogo não tem página no Nexus Mods.".to_string() } else { r.aviso.clone() })
-        } else if r.carregando {
-            ("Carregando os mods…".to_string(), "A lista vem do site do Nexus Mods.".to_string())
-        } else if !r.aviso.is_empty() {
-            ("Não consegui ler a lista".to_string(), r.aviso.clone())
-        } else if !t.busca.is_empty() {
-            ("Nenhum mod com esse nome".to_string(), "Aperte B para limpar a busca, ou Y para buscar outra coisa.".to_string())
-        } else {
-            ("Nenhum mod para este jogo".to_string(), "O Nexus Mods ainda não tem mods publicados para ele.".to_string())
-        };
-        text(list, title, f.x, y0 + 40.0 * s, &titulo, f.w, glass::TEXT);
-        for (i, linha) in body.wrap(&dica, f.w, 2).iter().enumerate() {
+        let (titulo, dica) = sem_mods(t);
+        text(list, title, f.x, y0 + 40.0 * s, titulo, f.w, glass::TEXT);
+        for (i, linha) in body.wrap(dica, f.w, 2).iter().enumerate() {
             list.text(body, f.x, y0 + 50.0 * s + title.line_height + i as f32 * (body.line_height + 4.0 * s), linha, glass::SOFT);
         }
         if !t.aviso.is_empty() || !r.resultado.is_empty() {
@@ -676,16 +757,10 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     // A miniatura grande, até onde a largura e a altura do painel deixam.
     let ih = (altura * 0.34).min(pw * 0.52 / PROPORCAO);
     let iw = ih * PROPORCAO;
-    let galeria = r.fotos.get(&m.id);
-    let qual = t.foto_atual(m);
-    let url = galeria.and_then(|g| g.get(qual)).map(String::as_str).unwrap_or(m.miniatura.as_str());
+    let url = foto_a_mostra(t, m);
     foto(list, title, t, m, url, px, y0 + 32.0 * s, iw, ih, 16.0 * s);
     // Qual foto é, de quantas (ou que a galeria está vindo), no canto da foto.
-    let marca = if r.fotos_buscando.contains(&m.id) {
-        "Buscando as fotos…".to_string()
-    } else {
-        galeria.filter(|g| g.len() > 1).map(|g| format!("{} / {}", qual + 1, g.len())).unwrap_or_default()
-    };
+    let marca = marca_da_foto(t, m);
     if !marca.is_empty() {
         let mw = micro_bold.measure(&marca) + 28.0 * s;
         let mh = micro_bold.line_height + 12.0 * s;
@@ -747,25 +822,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         text(list, body, px + rotulo_w, *y, valor, pw - rotulo_w, cor);
         *y += body.line_height + 8.0 * s;
     };
-    let instalado = r.instalados.get(&m.id);
-    let versao = match instalado {
-        Some(i) if !i.versao.is_empty() && !m.versao.is_empty() && i.versao != m.versao => format!("{} instalada · {} disponível", i.versao, m.versao),
-        Some(i) if !i.versao.is_empty() => format!("{} instalada", i.versao),
-        _ => m.versao.clone(),
-    };
-    campo(list, &mut y, "Versão", &versao, glass::TEXT);
-    campo(list, &mut y, "Atualizado", &data(&m.atualizado), glass::TEXT);
-    if let Some(i) = instalado {
-        campo(list, &mut y, "Instalado em", &format!("{} · {} {}", i.onde, i.arquivos.len(), if i.arquivos.len() == 1 { "arquivo" } else { "arquivos" }), VERDE);
+    for (rotulo, valor) in campos(t, m) {
+        campo(list, &mut y, rotulo, &valor, match rotulo { INSTALADO_EM => VERDE, "Página" => glass::SOFT, _ => glass::TEXT });
     }
-    let precisa: Vec<String> = m.requisitos.iter().map(|q| {
-        if r.instalados.contains_key(&q.id) && q.automatico() { format!("{} (já instalado)", q.nome) }
-        else if q.automatico() { q.nome.clone() }
-        else if q.outro_jogo { format!("{} (de outro jogo)", q.nome) }
-        else { format!("{} (de fora do Nexus)", q.nome) }
-    }).collect();
-    campo(list, &mut y, "Precisa de", &precisa.join(" · "), glass::TEXT);
-    campo(list, &mut y, "Página", &format!("nexusmods.com/{}/mods/{}", r.dominio, m.id), glass::SOFT);
 
     // O pé do painel: o andamento, o que a última ação disse, ou o que o A faz.
     let andamento = r.andamento.as_ref();
@@ -783,20 +842,15 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             list.text(micro, px, pe + 22.0 * s + micro_bold.line_height + 6.0 * s + i as f32 * (micro.line_height + 2.0 * s), linha, glass::SOFT);
         }
     } else {
-        let (msg, cor) = if !t.aviso.is_empty() {
-            (t.aviso.as_str(), glass::SOFT)
-        } else if t.remover == Some(m.id) {
-            ("Aperte A de novo para remover: os arquivos do mod saem e o que ele sobrescreveu volta.", destaque)
-        } else {
-            (r.resultado.as_str(), if r.erro { glass::DANGER } else { VERDE })
-        };
+        let (msg, tom) = recado(t, m);
+        let cor = match tom { Tom::Neutro => glass::SOFT, Tom::Alerta => destaque, Tom::Erro => glass::DANGER, Tom::Bom => VERDE };
         let linhas = micro.wrap(msg, pw, 3);
         for (i, linha) in linhas.iter().enumerate() {
             list.text(micro, px, pe + i as f32 * (micro.line_height + 2.0 * s), linha, cor);
         }
         let acao = if t.remover == Some(m.id) {
             "[A] Confirmar a remoção"
-        } else if instalado.is_some() {
+        } else if r.instalados.contains_key(&m.id) {
             "[A] Remover"
         } else if r.tem_chave {
             "[A] Baixar e instalar"
@@ -869,13 +923,7 @@ fn folha(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, t: &Tela, p: &Pergun
         }
         match linha {
             Linha::Grupo(nome, tipo) => {
-                let como = match tipo {
-                    Escolha::Uma => "escolha uma",
-                    Escolha::AteUma => "uma, ou nenhuma",
-                    Escolha::AoMenosUma => "ao menos uma",
-                    Escolha::Livre => "quantas quiser",
-                    Escolha::Todas => "todas vão",
-                };
+                let como = quantas(*tipo);
                 let rotulo = if nome.is_empty() { como.to_string() } else { format!("{nome} · {como}") };
                 list.text(micro_bold, lx, ty + 16.0 * s, &rotulo, glass::SOFT);
             }

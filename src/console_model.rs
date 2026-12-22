@@ -56,6 +56,8 @@ pub enum Action {
     None,
     Library,
     Catalogue,
+    /// A Biblioteca já na aba do Xbox: os jogos da conta e do Game Pass.
+    GamePass,
     Downloads,
     Settings,
     Apps,
@@ -171,9 +173,14 @@ pub struct Input {
     pub tab_next: bool,
     /// X no Xbox, quadrado no PlayStation: na troca de aplicativo, fecha a janela.
     pub alternate: bool,
+    /// Y no Xbox, triângulo no PlayStation: no guia do Xbox 360, o Início.
+    pub y: bool,
     /// LT e RT: no Início, trocam a lista da prateleira.
     pub filter_prev: bool,
     pub filter_next: bool,
+    /// LT e RT segurados: quantas páginas a mais.
+    pub pagina_cima: u32,
+    pub pagina_baixo: u32,
     /// Quantas janelas a troca de aplicativo tem, sem contar a da Tungsten.
     pub windows: usize,
     /// Quantas linhas a lista da página tem (gerenciador de tarefas, apps).

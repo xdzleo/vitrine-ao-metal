@@ -529,8 +529,8 @@ pub fn step(ui: &mut UiState, dt: f32) -> bool {
         anda |= crate::xboxish::animar(ui, dt.clamp(0.0, MAX_DT));
         ui.motion.active = anda;
     }
-    if ui.tema == crate::temas::Tema::Xbox360 {
-        anda |= crate::x360::animar(ui, dt.clamp(0.0, MAX_DT));
+    if ui.tema.do_360() {
+        anda |= crate::dash360::animar(ui, dt.clamp(0.0, MAX_DT));
         ui.motion.active = anda;
     }
     anda
@@ -550,7 +550,7 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
         0.0
     };
     let action_count = crate::settings_screen::action_count(SettingsSection::ALL[section], ui);
-    let action_scroll = crate::settings_screen::scroll_start(ui.settings_action, action_count) as f32;
+    let action_scroll = crate::settings_screen::rolagem(SettingsSection::ALL[section], ui.settings_action, action_count) as f32;
     let mut switch_targets = [0.0f32; 4];
     for (i, slot) in switch_targets.iter_mut().enumerate().take(action_count) {
         *slot = crate::settings_screen::switch_state(ui, section, i);

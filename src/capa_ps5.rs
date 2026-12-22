@@ -44,11 +44,18 @@ pub fn chave(nome: &str) -> String {
     format!("{VERSAO}:{}", crate::steam::chave(nome))
 }
 
+/// A chave da arte quadrada que já vem pronta de um endereço.
+pub fn chave_da_arte(url: &str) -> String {
+    format!("{VERSAO}:arte:{url}")
+}
+
 /// Um jogo à vista: o nome, e o número da Steam (0 sem ele).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Jogo {
     pub nome: String,
     pub appid: u32,
+    /// O endereço da arte quadrada, quando já se sabe qual é: nada mais é procurado.
+    pub arte: String,
 }
 
 pub struct Servico {
@@ -88,7 +95,7 @@ fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
     while let Some(lista) = proxima.take().or_else(|| pedidos.recv().ok()) {
         let lista = pedidos.try_iter().last().unwrap_or(lista);
         for jogo in lista {
-            let key = chave(&jogo.nome);
+            let key = if jogo.arte.is_empty() { chave(&jogo.nome) } else { chave_da_arte(&jogo.arte) };
             if !vistos.insert(key.clone()) || cache.get_exists(&key) {
                 continue;
             }
@@ -97,7 +104,7 @@ fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
             if ha_pouco {
                 continue;
             }
-            let rgba = match rt.block_on(da_playstation(&cliente, &jogo.nome)) {
+            let rgba = if !jogo.arte.is_empty() { rt.block_on(baixar(&cliente, &jogo.arte)).and_then(|b| quadrar(&b)) } else { match rt.block_on(da_playstation(&cliente, &jogo.nome)) {
                 Ok(Some(icone)) => quadrar(&icone),
                 // Não saiu no PlayStation (ou a loja não respondeu): a montada da Steam. Com a
                 // loja fora do ar nada é gravado, e a próxima abertura tenta de novo.
@@ -115,7 +122,7 @@ fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
                     montada
                 }
                 Err(()) => None,
-            };
+            } };
             if let Some(rgba) = rgba {
                 if cache.put(&key, &crate::bc7::encode(&rgba, W, H)).is_ok() {
                     if manda.send(()).is_err() {
@@ -185,6 +192,11 @@ fn escolher(resposta: &serde_json::Value, nome: &str) -> Option<String> {
         }
     }
     melhor.map(|(_, url)| url)
+}
+
+async fn baixar(cliente: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    let b = cliente.get(url).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    (b.len() <= LIMITE).then(|| b.to_vec())
 }
 
 /// O ícone oficial. `Ok(None)`: a loja respondeu e não tem o jogo. `Err`: não deu para saber.

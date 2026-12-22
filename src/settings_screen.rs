@@ -31,6 +31,9 @@ pub fn navigate(
     previous: bool,
     next: bool,
 ) -> Option<usize> {
+    if ui.tema == crate::temas::Tema::Xbox {
+        return crate::xboxish::navegar_nos_ajustes(ui, up, down, left, right, accept, previous, next);
+    }
     ui.settings_section = ui.settings_section.min(Section::ALL.len() - 1);
     if previous || next {
         ui.source_remove_armed.clear();
@@ -53,14 +56,27 @@ pub fn navigate(
         }
         if right > 0 || accept {
             ui.settings_focus = Focus::Actions;
+            // Um atalho abre a seção sem passar por aqui: a linha de antes pode nem existir nela.
+            ui.settings_action = ui.settings_action.min(action_count(Section::ALL[ui.settings_section], ui).saturating_sub(1));
         }
         return None;
+    }
+    let section = Section::ALL[ui.settings_section];
+    // Notificações é uma vitrine em colunas, e não uma lista.
+    if section == Section::Notificacoes {
+        match crate::galeria_avisos::navegar(ui.settings_action, up, down, left, right) {
+            Some(i) => ui.settings_action = i,
+            None => {
+                ui.settings_focus = Focus::Categories;
+                return None;
+            }
+        }
+        return accept.then_some(ui.settings_action);
     }
     if left > 0 {
         ui.settings_focus = Focus::Categories;
         return None;
     }
-    let section = Section::ALL[ui.settings_section];
     let count = action_count(section, ui);
     let before = ui.settings_action;
     ui.settings_action = ui
@@ -94,7 +110,8 @@ pub fn back(ui: &mut UiState) -> bool {
         ui.settings_focus = Focus::Categories;
         true
     } else {
-        false
+        // No tema Xbox a entrada tem uma busca: o B a limpa primeiro.
+        crate::xboxish::sair_da_busca_dos_ajustes(ui)
     }
 }
 
@@ -410,7 +427,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         }
         (Section::Notificacoes, _) => (
             "Testar notificação",
-            "Mostra agora uma conquista de exemplo no canto da tela, no estilo escolhido.",
+            "Mostra agora uma conquista de exemplo na tela, no estilo escolhido.",
             icon::PLAY,
             End::Arrow,
         ),
@@ -421,21 +438,22 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             End::Toggle(ui.ps5_video == crate::temas::VideoFundo::Micro),
         ),
         (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() + 2 => (
-            "Baixar intro e sons do link copiado",
+            if ui.tema.do_360() { "Baixar o pacote do DashX360" } else { "Baixar intro e sons do link copiado" },
             if ui.pacote.ocupado { "Trabalhando nisso…" } else if !ui.pacote.recado.is_empty() { &ui.pacote.recado }
+                else if ui.tema.do_360() { "Os ícones, os sons, os fundos e a abertura do projeto de zivvoz, no GitHub. Uns 90 MB." }
                 else { "Copie o link direto de um vídeo, .zip ou pacote do Playnite (.pext, .pthm) e aperte A." },
             icon::DOWNLOAD,
             End::Arrow,
         ),
         (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() + 3 => (
             "Escolher intro e sons do PC",
-            if ui.tema == crate::temas::Tema::Xbox360 { "O pacote do tema do Playnite (.pthm) traz o fundo, o logotipo, a música e os sons da NXE." }
+            if ui.tema.do_360() { "O .zip do DashX360 que você já baixou, ou só um vídeo de abertura e os sons." }
                 else { "Um vídeo, os sons ou o pacote inteiro. Valem para o tema ligado agora." },
             icon::LIBRARY,
             End::Arrow,
         ),
         (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() + 4 => (
-            if ui.tema == crate::temas::Tema::Xbox360 { "Usar os arquivos baixados" } else { "Usar a intro e os sons baixados" },
+            if ui.tema.do_360() { "Usar os arquivos baixados" } else { "Usar a intro e os sons baixados" },
             if ui.pacote.frase.is_empty() { "Este tema ainda não tem nenhum." } else { &ui.pacote.frase },
             icon::PLAY,
             End::Toggle(ui.pacote.ligado && ui.pacote.tem_algo()),
@@ -664,7 +682,8 @@ pub fn trocar_telas(ui: &mut UiState, novas: Vec<crate::monitors::Monitor>) {
     let (antes, foco) = (screen_choices(ui).len(), ui.settings_action);
     let id = screen_choices(ui).get(foco).map(|m| m.id.clone());
     ui.monitor_choices = novas;
-    if Section::ALL.get(ui.settings_section) != Some(&Section::Tela) {
+    // As ligações do tema Xbox não são linhas da lista: ficam onde estão.
+    if Section::ALL.get(ui.settings_section) != Some(&Section::Tela) || crate::xboxish::ligacao_dos_ajustes(foco) {
         return;
     }
     let n = screen_choices(ui).len();
@@ -697,6 +716,11 @@ pub fn scroll_start(action: usize, count: usize) -> usize {
         .min(count.saturating_sub(VISIBLE_ROWS))
 }
 
+/// `scroll_start` da seção: a vitrine das notificações rola por linha de cartões.
+pub fn rolagem(section: Section, action: usize, count: usize) -> usize {
+    if section == Section::Notificacoes { crate::galeria_avisos::rolagem(action) } else { scroll_start(action, count) }
+}
+
 /// O recado que chega enquanto a pessoa está aqui (a fonte baixando, o erro da conta).
 fn theme_aviso() -> Color {
     crate::theme::rgb(0xf2c84b)
@@ -705,147 +729,9 @@ fn theme_aviso() -> Color {
 /// Onde a lista de opções começa (na régua de 1600×900).
 const LINHAS_Y: f32 = 330.0;
 
-/// Uma fonte salva: nome, jogos, última atualização ou o problema — e o
-/// aviso de remoção armada, que espera o segundo aperto de X.
-#[allow(clippy::too_many_arguments)]
-fn source_row(
-    list: &mut QuadList,
-    atlas: &Atlas,
-    fonts: &Fonts,
-    ui: &UiState,
-    index: usize,
-    x0: f32,
-    y: f32,
-    e: f32,
-    scale: f32,
-) {
-    let s = |v: f32| v * scale;
-    let Some(row) = ui.sources.get(index) else { return };
-    let icons = atlas.font(fonts.system_icons);
-    let bold = atlas.font(fonts.chip_bold);
-    let small = atlas.font(fonts.micro);
-    let armed = !ui.source_remove_armed.is_empty() && ui.source_remove_armed == row.url;
-    let short;
-    let name = if row.name.is_empty() {
-        short = crate::sources::short_name(&row.url);
-        short.as_str()
-    } else {
-        row.name.as_str()
-    };
-    let mut detail = Label::new();
-    let (text, tone) = if armed {
-        ("Aperte X de novo para remover esta fonte · B cancela", glass::DANGER)
-    } else if row.protected {
-        let _ = if row.cached {
-            write!(detail, "{} jogos · protegida pelo Cloudflare: use Verificar fontes protegidas", row.titles)
-        } else {
-            write!(detail, "Protegida pelo Cloudflare: use Verificar fontes protegidas")
-        };
-        (detail.text(), glass::SOFT)
-    } else if row.problem == crate::sources::AVISO_COPIA {
-        // A fonte funciona: os jogos vieram da cópia. É aviso, não falha.
-        let _ = write!(detail, "{} jogos · cópia pública do GitHub, pode estar desatualizada", row.titles);
-        (detail.text(), glass::SOFT)
-    } else if !row.problem.is_empty() {
-        let _ = write!(detail, "Falhou: {}", row.problem);
-        (detail.text(), glass::DANGER)
-    } else if row.cached {
-        let _ = if row.updated.is_empty() {
-            write!(detail, "{} jogos", row.titles)
-        } else {
-            write!(detail, "{} jogos · atualizada {}", row.titles, row.updated)
-        };
-        (detail.text(), glass::SOFT)
-    } else {
-        ("Ainda não baixada: use Atualizar fontes", glass::SOFT)
-    };
-    let glyph = if armed { icon::CLOSE } else { icon::LINK };
-    let ink = glass::letra(if armed { glass::DANGER } else { glass::TEXT }, e);
-    symbol(list, icons, glyph, x0, y + s(25.0), s(30.0), ink);
-    line(list, bold, x0 + s(56.0), y + s(10.0), name, s(800.0), ink);
-    line(list, small, x0 + s(56.0), y + s(45.0), text, s(880.0), glass::letra(tone, e));
-    symbol(list, icons, icon::CHEVRON, x0 + s(1006.0), y + s(30.0), s(20.0), glass::letra(glass::FAINT, e));
-}
-
-/// Native-resolution geometry anchored to a 1600×900 TV safe area. On wider
-/// displays only the margins grow; on 16:10 displays the columns remain aligned.
-///
-/// Tudo é desenhado no lugar FINAL; o movimento entra depois, empurrando
-/// blocos inteiros (`shift_fade`). A entrada nunca espera por ele.
-pub fn draw(
-    list: &mut QuadList,
-    atlas: &Atlas,
-    fonts: &Fonts,
-    ui: &UiState,
-    width: f32,
-    height: f32,
-) {
-    let scale = (width / 1600.0).min(height / 900.0);
-    let s = |v: f32| v * scale;
-    let ox = (width - s(1600.0)) * 0.5;
-    let x = |v: f32| ox + s(v);
-    let label = atlas.font(fonts.micro);
-    let body = atlas.font(fonts.chip);
-    let bold = atlas.font(fonts.chip_bold);
-    let heading = atlas.font(fonts.brand);
-    let title = atlas.font(fonts.settings_title);
-    let icons = atlas.font(fonts.system_icons);
-    let index = ui.settings_section.min(Section::ALL.len() - 1);
-    let section = Section::ALL[index];
-    let in_actions = ui.settings_focus == Focus::Actions;
-    let m = &ui.motion;
-    let column = m.column.get(if in_actions { 1.0 } else { 0.0 });
-    let rail_at = m.section.get(index as f32);
-    // Bloco k do conteúdo: progresso da entrada e deslocamento no sentido da troca.
-    let enter = |k: usize| m.section_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
-    let lift = |p: f32| (1.0 - p) * s(30.0) * m.section_dir;
-
-    glass::backdrop(list, width, height);
-
-    /* ---------------- cabeçalho ---------------- */
-    list.text(title, x(64.0), s(46.0), "Configurações", glass::TEXT);
-    // Quem está jogando e a hora, encostados na margem: informação, não uma barra a navegar.
-    let hora_w = body.measure(&ui.console_clock);
-    list.text_centered_y(body, x(1536.0) - hora_w, s(46.0), s(52.0), &ui.console_clock, glass::TEXT);
-    let mut score = Label::new();
-    if !ui.gamerscore.is_empty() {
-        let _ = write!(score, "{} G", ui.gamerscore);
-    }
-    let nome = ui.gamertag.as_deref().unwrap_or("Perfil local");
-    let nome_w = body.measure(nome).max(label.measure(score.text())).min(s(240.0));
-    let nx = x(1536.0) - hora_w - s(34.0) - nome_w;
-    let bloco = body.line_height + if score.text().is_empty() { 0.0 } else { label.line_height };
-    let ny = s(72.0) - bloco * 0.5;
-    line(list, body, nx, ny, nome, nome_w + 1.0, glass::TEXT);
-    line(list, label, nx, ny + body.line_height, score.text(), nome_w + 1.0, glass::SOFT);
-    if ui.avatar >= 0 {
-        list.icon(nx - s(66.0), s(46.0), s(52.0), s(52.0), ui.avatar as u32, s(26.0));
-    }
-
-    /* ---------------- trilho de categorias ---------------- */
-    // A chapa desliza: acesa com o foco no trilho, morna quando ele passa às opções.
-    glass::lens(list, x(60.0), s(176.0 + rail_at * RAIL_PITCH), s(324.0), s(RAIL_PITCH), s(RAIL_PITCH * 0.5), motion::mix(1.0, 0.5, column));
-    for (i, item) in Section::ALL.iter().enumerate() {
-        let y = s(176.0 + i as f32 * RAIL_PITCH);
-        // Para o mouse: a categoria recebe o foco, e o clique entra nas opções dela.
-        list.alvo_foco(x(60.0), y, s(324.0), s(RAIL_PITCH), i == index && !in_actions,
-            |ui, i| { if ui.settings_section != i { ui.settings_action = 0; } ui.settings_section = i; ui.settings_focus = Focus::Categories; }, i);
-        let e = m.rail[i].get(if i == index { 1.0 } else { 0.0 });
-        let ink = glass::letra(mix_color(glass::SOFT, glass::TEXT, e), e * (1.0 - column * 0.5));
-        symbol(list, icons, section_icon(*item), x(82.0), y + s((RAIL_PITCH - 28.0) * 0.5), s(28.0), ink);
-        list.text_centered_y(body, x(126.0), y, s(RAIL_PITCH), item.title(), ink);
-    }
-
-    /* ---------------- bloco 0: título da categoria ---------------- */
-    let at = list.mark();
-    list.text(heading, x(462.0), s(168.0), section.title(), glass::TEXT);
-    let p = enter(0);
-    list.shift_fade(at, 0.0, lift(p), p);
-
-    /* ---------------- bloco 1: o estado agora, e o que ele quer dizer ---------------- */
-    let mut value = Label::new();
-    let mut meta = Label::new();
-    let (status, detail) = match section {
+/// O estado da seção agora, e o que ele quer dizer.
+fn estado_texto<'a>(section: Section, ui: &'a UiState, in_actions: bool, value: &'a mut Label, meta: &'a mut Label) -> (&'a str, &'a str) {
+    match section {
         Section::Fontes => {
             let _ = write!(value, "{} fontes adicionadas", ui.sources.len());
             if ui.sources_protected > 0 {
@@ -910,10 +796,18 @@ pub fn draw(
             },
             "Ajuste os sons de navegação e o volume do console.",
         ),
-        Section::Notificacoes => (
-            ui.notificacao.nome(),
-            ui.notificacao.frase(),
-        ),
+        // Com o foco num cartão, o texto é o dele; fora, o do estilo em uso.
+        Section::Notificacoes => match crate::toast_estilos::Estilo::TODOS.get(ui.settings_action) {
+            None if in_actions => ("Testar na tela", "Mostra agora uma conquista de exemplo, no estilo em uso e no lugar em que ela aparece no jogo."),
+            Some(e) if in_actions => {
+                let _ = write!(value, "{}{}", e.nome(), if *e == ui.notificacao { " · em uso" } else { "" });
+                (value.text(), e.frase())
+            }
+            _ => {
+                let _ = write!(value, "Em uso: {}", ui.notificacao.nome());
+                (value.text(), ui.notificacao.frase())
+            }
+        },
         Section::Temas => (
             ui.tema.nome(),
             "Troca na hora, sem fechar o Tungsten. Seus jogos e ajustes são os mesmos.",
@@ -1000,7 +894,273 @@ pub fn draw(
                 },
             )
         }
+    }
+}
+
+/// O título e a explicação da linha `i`: os monitores, os aparelhos, as contas e o "baixar
+/// todos" são de agora, não texto fixo.
+fn linha_texto<'a>(section: Section, i: usize, ui: &'a UiState, row: &Action<'a>, aparelho_titulo: &'a mut Label, screen_detail: &'a mut Label) -> (&'a str, &'a str) {
+    match (section, screen_choices(ui).get(i)) {
+        (Section::Controle, _) if i >= 4 && i - 4 < ui.aparelhos.len() => {
+            let a = &ui.aparelhos[i - 4];
+            let _ = write!(aparelho_titulo, "{} · {}", a.tipo.nome(), a.nome);
+            let console = crate::monitors::index_of(&ui.monitors, &ui.monitor_id).map(|k| ui.monitors[k].id.clone()).unwrap_or_default();
+            match ui.aparelho_escolhas.tela_de(a, &ui.monitors, &ui.monitor_id) {
+                _ if ui.monitors.len() < 2 => { let _ = write!(screen_detail, "Ligue uma segunda tela para separar os aparelhos"); }
+                Some(m) if m.id == console && a.tipo != crate::aparelhos::Tipo::Controle && !crate::interception::pronto() => {
+                    let _ = write!(screen_detail, "Na tela do console ({}) · precisa do driver de teclado e mouse", m.name);
+                }
+                Some(m) if m.id == console => { let _ = write!(screen_detail, "Na tela do console ({}) · aperte para trocar", m.name); }
+                Some(m) => { let _ = write!(screen_detail, "Na tela {} (Windows) · aperte para trocar", m.name); }
+                None => {}
+            }
+            (aparelho_titulo.text(), screen_detail.text())
+        }
+        (Section::Tela, Some(screen)) => {
+            match estado_da_tela(ui, i) {
+                Some(EstadoTela::Ausente) => {
+                    let _ = write!(screen_detail, "Não detectada agora · ligue a tela no botão dela ou confira o cabo e a entrada");
+                }
+                Some(EstadoTela::Desligada) => {
+                    let _ = write!(screen_detail, "Desligada no Windows · X liga · A liga e usa no console");
+                }
+                _ => {
+                    let _ = write!(
+                        screen_detail,
+                        "{} × {} · {} Hz{}",
+                        screen.width(),
+                        screen.height(),
+                        screen.hz,
+                        if screen.primary { " · principal do Windows" } else { "" }
+                    );
+                }
+            }
+            (screen.name.as_str(), screen_detail.text())
+        }
+        // As contas guardadas: o e-mail e o que apertar faz.
+        (Section::Xbox, _) if i == XBOX_SAVES_TODOS && ui.saves_lote.is_some() => {
+            let l = ui.saves_lote.as_ref().unwrap();
+            if !l.erro.is_empty() {
+                let _ = write!(aparelho_titulo, "Baixar todos os saves");
+                let _ = write!(screen_detail, "Não começou: {}", l.erro);
+            } else if l.terminou {
+                let _ = write!(aparelho_titulo, "Saves baixados: {} jogos", l.com_save);
+                let _ = write!(screen_detail, "{} vazios · {} sem versão de PC · {} falharam · aperte para conferir de novo", l.vazios, l.pulados, l.falhas);
+            } else if l.total == 0 {
+                let _ = write!(aparelho_titulo, "Baixando saves…");
+                let _ = write!(screen_detail, "Lendo a lista de jogos da conta");
+            } else {
+                let _ = write!(aparelho_titulo, "Baixando saves… {} de {} · faltam {}", l.feitos, l.total, l.total - l.feitos.min(l.total));
+                let mut atual: String = l.atual.chars().take(48).collect();
+                if atual.len() < l.atual.len() { atual.push('…'); }
+                let _ = write!(screen_detail, "{} com save · {} falharam · {}", l.com_save, l.falhas, atual);
+            }
+            (aparelho_titulo.text(), screen_detail.text())
+        }
+        (Section::Xbox, _) if i >= XBOX_ACTIONS => match linha_conta(ui, i) {
+            Some(LinhaConta::Loja(c)) => (c, if ui.loja_remover == c {
+                "Aperte de novo para remover esta conta da loja · os jogos dela saem da biblioteca"
+            } else {
+                "Conta da loja · aperte para remover"
+            }),
+            Some(LinhaConta::Xbox(c)) => (c, if ui.xbox_conta_ativa == c {
+                "Conta Xbox ativa · saves, conquistas e amigos"
+            } else {
+                "Conta Xbox guardada · aperte para usar esta"
+            }),
+            None => (row.label, row.detail),
+        },
+        _ => (row.label, row.detail),
+    }
+}
+
+/// Como está uma fonte salva, e se é um erro (ou a remoção armada).
+fn fonte_texto<'a>(row: &crate::layout::SourceRow, armed: bool, detail: &'a mut Label) -> (&'a str, bool) {
+    if armed {
+        ("Aperte X de novo para remover esta fonte · B cancela", true)
+    } else if row.protected {
+        let _ = if row.cached {
+            write!(detail, "{} jogos · protegida pelo Cloudflare: use Verificar fontes protegidas", row.titles)
+        } else {
+            write!(detail, "Protegida pelo Cloudflare: use Verificar fontes protegidas")
+        };
+        (detail.text(), false)
+    } else if row.problem == crate::sources::AVISO_COPIA {
+        // A fonte funciona: os jogos vieram da cópia. É aviso, não falha.
+        let _ = write!(detail, "{} jogos · cópia pública do GitHub, pode estar desatualizada", row.titles);
+        (detail.text(), false)
+    } else if !row.problem.is_empty() {
+        let _ = write!(detail, "Falhou: {}", row.problem);
+        (detail.text(), true)
+    } else if row.cached {
+        let _ = if row.updated.is_empty() {
+            write!(detail, "{} jogos", row.titles)
+        } else {
+            write!(detail, "{} jogos · atualizada {}", row.titles, row.updated)
+        };
+        (detail.text(), false)
+    } else {
+        ("Ainda não baixada: use Atualizar fontes", false)
+    }
+}
+
+/// O recado que chegou enquanto a pessoa está na seção.
+pub(crate) fn recado(section: Section, ui: &UiState) -> &str {
+    match section {
+        Section::Fontes => ui.catalogue_status.as_str(),
+        Section::Debrid | Section::Downloads => ui.download_status.as_str(),
+        Section::Xbox => ui.status.as_str(),
+        Section::Sistema | Section::Som | Section::Tela | Section::Celular => ui.catalogue_status.as_str(),
+        Section::Seguranca => ui.seguranca.mensagem.as_str(),
+        _ => "",
+    }
+}
+
+/// O que uma linha tem na ponta, para quem desenha de outro jeito (o tema Xbox).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ponta { Abre, Liga(bool), Escolhe(bool), Sai }
+
+pub(crate) struct Linha { pub titulo: String, pub detalhe: String, pub ponta: Ponta, pub erro: bool }
+
+pub(crate) fn linha(section: Section, i: usize, ui: &UiState) -> Linha {
+    if section == Section::Fontes && i >= FONTES_ACTIONS {
+        let Some(row) = ui.sources.get(i - FONTES_ACTIONS) else { return Linha { titulo: String::new(), detalhe: String::new(), ponta: Ponta::Abre, erro: false } };
+        let armada = !ui.source_remove_armed.is_empty() && ui.source_remove_armed == row.url;
+        let mut l = Label::new();
+        let (detalhe, erro) = fonte_texto(row, armada, &mut l);
+        let titulo = if row.name.is_empty() { crate::sources::short_name(&row.url) } else { row.name.clone() };
+        return Linha { titulo, detalhe: detalhe.into(), ponta: Ponta::Abre, erro };
+    }
+    let row = action(section, i, ui);
+    let ponta = match row.end { End::Arrow => Ponta::Abre, End::Toggle(v) => Ponta::Liga(v), End::Radio(v) => Ponta::Escolhe(v), End::Exit => Ponta::Sai };
+    let (mut a, mut b) = (Label::new(), Label::new());
+    let (titulo, detalhe) = linha_texto(section, i, ui, &row, &mut a, &mut b);
+    Linha { titulo: titulo.into(), detalhe: detalhe.into(), ponta, erro: false }
+}
+
+pub(crate) fn estado(section: Section, ui: &UiState) -> (String, String) {
+    let (mut a, mut b) = (Label::new(), Label::new());
+    let (x, y) = estado_texto(section, ui, false, &mut a, &mut b);
+    (x.into(), y.into())
+}
+
+/// Uma fonte salva: nome, jogos, última atualização ou o problema — e o
+/// aviso de remoção armada, que espera o segundo aperto de X.
+#[allow(clippy::too_many_arguments)]
+fn source_row(
+    list: &mut QuadList,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    index: usize,
+    x0: f32,
+    y: f32,
+    e: f32,
+    scale: f32,
+) {
+    let s = |v: f32| v * scale;
+    let Some(row) = ui.sources.get(index) else { return };
+    let icons = atlas.font(fonts.system_icons);
+    let bold = atlas.font(fonts.chip_bold);
+    let small = atlas.font(fonts.micro);
+    let armed = !ui.source_remove_armed.is_empty() && ui.source_remove_armed == row.url;
+    let mut detail = Label::new();
+    let short;
+    let name = if row.name.is_empty() {
+        short = crate::sources::short_name(&row.url);
+        short.as_str()
+    } else {
+        row.name.as_str()
     };
+    let (text, erro) = fonte_texto(row, armed, &mut detail);
+    let tone = if erro { glass::DANGER } else { glass::SOFT };
+    let glyph = if armed { icon::CLOSE } else { icon::LINK };
+    let ink = glass::letra(if armed { glass::DANGER } else { glass::TEXT }, e);
+    symbol(list, icons, glyph, x0, y + s(25.0), s(30.0), ink);
+    line(list, bold, x0 + s(56.0), y + s(10.0), name, s(800.0), ink);
+    line(list, small, x0 + s(56.0), y + s(45.0), text, s(880.0), glass::letra(tone, e));
+    symbol(list, icons, icon::CHEVRON, x0 + s(1006.0), y + s(30.0), s(20.0), glass::letra(glass::FAINT, e));
+}
+
+/// Native-resolution geometry anchored to a 1600×900 TV safe area. On wider
+/// displays only the margins grow; on 16:10 displays the columns remain aligned.
+///
+/// Tudo é desenhado no lugar FINAL; o movimento entra depois, empurrando
+/// blocos inteiros (`shift_fade`). A entrada nunca espera por ele.
+pub fn draw(
+    list: &mut QuadList,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    width: f32,
+    height: f32,
+) {
+    let scale = (width / 1600.0).min(height / 900.0);
+    let s = |v: f32| v * scale;
+    let ox = (width - s(1600.0)) * 0.5;
+    let x = |v: f32| ox + s(v);
+    let label = atlas.font(fonts.micro);
+    let body = atlas.font(fonts.chip);
+    let bold = atlas.font(fonts.chip_bold);
+    let heading = atlas.font(fonts.brand);
+    let title = atlas.font(fonts.settings_title);
+    let icons = atlas.font(fonts.system_icons);
+    let index = ui.settings_section.min(Section::ALL.len() - 1);
+    let section = Section::ALL[index];
+    let in_actions = ui.settings_focus == Focus::Actions;
+    let m = &ui.motion;
+    let column = m.column.get(if in_actions { 1.0 } else { 0.0 });
+    let rail_at = m.section.get(index as f32);
+    // Bloco k do conteúdo: progresso da entrada e deslocamento no sentido da troca.
+    let enter = |k: usize| m.section_in.ease(k as f32 * motion::STAGGER, motion::SECTION_IN);
+    let lift = |p: f32| (1.0 - p) * s(30.0) * m.section_dir;
+
+    glass::backdrop(list, width, height);
+
+    /* ---------------- cabeçalho ---------------- */
+    list.text(title, x(64.0), s(46.0), "Configurações", glass::TEXT);
+    // Quem está jogando e a hora, encostados na margem: informação, não uma barra a navegar.
+    let hora_w = body.measure(&ui.console_clock);
+    list.text_centered_y(body, x(1536.0) - hora_w, s(46.0), s(52.0), &ui.console_clock, glass::TEXT);
+    let mut score = Label::new();
+    if !ui.gamerscore.is_empty() {
+        let _ = write!(score, "{} G", ui.gamerscore);
+    }
+    let nome = ui.gamertag.as_deref().unwrap_or("Perfil local");
+    let nome_w = body.measure(nome).max(label.measure(score.text())).min(s(240.0));
+    let nx = x(1536.0) - hora_w - s(34.0) - nome_w;
+    let bloco = body.line_height + if score.text().is_empty() { 0.0 } else { label.line_height };
+    let ny = s(72.0) - bloco * 0.5;
+    line(list, body, nx, ny, nome, nome_w + 1.0, glass::TEXT);
+    line(list, label, nx, ny + body.line_height, score.text(), nome_w + 1.0, glass::SOFT);
+    if ui.avatar >= 0 {
+        list.icon(nx - s(66.0), s(46.0), s(52.0), s(52.0), ui.avatar as u32, s(26.0));
+    }
+
+    /* ---------------- trilho de categorias ---------------- */
+    // A chapa desliza: acesa com o foco no trilho, morna quando ele passa às opções.
+    glass::lens(list, x(60.0), s(176.0 + rail_at * RAIL_PITCH), s(324.0), s(RAIL_PITCH), s(RAIL_PITCH * 0.5), motion::mix(1.0, 0.5, column));
+    for (i, item) in Section::ALL.iter().enumerate() {
+        let y = s(176.0 + i as f32 * RAIL_PITCH);
+        // Para o mouse: a categoria recebe o foco, e o clique entra nas opções dela.
+        list.alvo_foco(x(60.0), y, s(324.0), s(RAIL_PITCH), i == index && !in_actions,
+            |ui, i| { if ui.settings_section != i { ui.settings_action = 0; } ui.settings_section = i; ui.settings_focus = Focus::Categories; }, i);
+        let e = m.rail[i].get(if i == index { 1.0 } else { 0.0 });
+        let ink = glass::letra(mix_color(glass::SOFT, glass::TEXT, e), e * (1.0 - column * 0.5));
+        symbol(list, icons, section_icon(*item), x(82.0), y + s((RAIL_PITCH - 28.0) * 0.5), s(28.0), ink);
+        list.text_centered_y(body, x(126.0), y, s(RAIL_PITCH), item.title(), ink);
+    }
+
+    /* ---------------- bloco 0: título da categoria ---------------- */
+    let at = list.mark();
+    list.text(heading, x(462.0), s(168.0), section.title(), glass::TEXT);
+    let p = enter(0);
+    list.shift_fade(at, 0.0, lift(p), p);
+
+    /* ---------------- bloco 1: o estado agora, e o que ele quer dizer ---------------- */
+    let mut value = Label::new();
+    let mut meta = Label::new();
+    let (status, detail) = estado_texto(section, ui, in_actions, &mut value, &mut meta);
     let at = list.mark();
     let (tx, largura) = (x(462.0), if section == Section::Controle { s(820.0) } else { s(1060.0) });
     line(list, body, tx, s(216.0), status, largura, glass::TEXT);
@@ -1017,7 +1177,11 @@ pub fn draw(
      * como a lista do Hydra. Passando de quatro linhas, a janela rola de
      * verdade: começo fracionário durante o deslize, recortado na faixa. */
     let count = action_count(section, ui);
-    let scroll = m.action_scroll.get(scroll_start(ui.settings_action, count) as f32);
+    let scroll = m.action_scroll.get(rolagem(section, ui.settings_action, count) as f32);
+    if section == Section::Notificacoes {
+        let p = enter(2);
+        crate::galeria_avisos::desenhar(list, atlas, fonts, ui, width, height, scroll, lift(p), p, column);
+    } else {
     let row_y = |i: f32| s(LINHAS_Y + (i - scroll) * 92.0);
     let first = (scroll.floor() as usize).saturating_sub(1);
     let last = (scroll.ceil() as usize + VISIBLE_ROWS + 1).min(count);
@@ -1057,82 +1221,11 @@ pub fn draw(
                 // Monitores: o nome e o modo são de agora, não texto fixo.
                 let mut screen_detail = Label::new();
                 let mut aparelho_titulo = Label::new();
-                let (title, detail) = match (section, screen_choices(ui).get(i)) {
-                    (Section::Controle, _) if i >= 4 && i - 4 < ui.aparelhos.len() => {
-                        let a = &ui.aparelhos[i - 4];
-                        let _ = write!(aparelho_titulo, "{} · {}", a.tipo.nome(), a.nome);
-                        let console = crate::monitors::index_of(&ui.monitors, &ui.monitor_id).map(|k| ui.monitors[k].id.clone()).unwrap_or_default();
-                        match ui.aparelho_escolhas.tela_de(a, &ui.monitors, &ui.monitor_id) {
-                            _ if ui.monitors.len() < 2 => { let _ = write!(screen_detail, "Ligue uma segunda tela para separar os aparelhos"); }
-                            Some(m) if m.id == console && a.tipo != crate::aparelhos::Tipo::Controle && !crate::interception::pronto() => {
-                                let _ = write!(screen_detail, "Na tela do console ({}) · precisa do driver de teclado e mouse", m.name);
-                            }
-                            Some(m) if m.id == console => { let _ = write!(screen_detail, "Na tela do console ({}) · aperte para trocar", m.name); }
-                            Some(m) => { let _ = write!(screen_detail, "Na tela {} (Windows) · aperte para trocar", m.name); }
-                            None => {}
-                        }
-                        (aparelho_titulo.text(), screen_detail.text())
-                    }
-                    (Section::Tela, Some(screen)) => {
-                        match estado_da_tela(ui, i) {
-                            Some(EstadoTela::Ausente) => {
-                                let _ = write!(screen_detail, "Não detectada agora · ligue a tela no botão dela ou confira o cabo e a entrada");
-                            }
-                            Some(EstadoTela::Desligada) => {
-                                let _ = write!(screen_detail, "Desligada no Windows · X liga · A liga e usa no console");
-                            }
-                            _ => {
-                                let _ = write!(
-                                    screen_detail,
-                                    "{} × {} · {} Hz{}",
-                                    screen.width(),
-                                    screen.height(),
-                                    screen.hz,
-                                    if screen.primary { " · principal do Windows" } else { "" }
-                                );
-                            }
-                        }
-                        (screen.name.as_str(), screen_detail.text())
-                    }
-                    // As contas guardadas: o e-mail e o que apertar faz.
-                    (Section::Xbox, _) if i == XBOX_SAVES_TODOS && ui.saves_lote.is_some() => {
-                        let l = ui.saves_lote.as_ref().unwrap();
-                        if !l.erro.is_empty() {
-                            let _ = write!(aparelho_titulo, "Baixar todos os saves");
-                            let _ = write!(screen_detail, "Não começou: {}", l.erro);
-                        } else if l.terminou {
-                            let _ = write!(aparelho_titulo, "Saves baixados: {} jogos", l.com_save);
-                            let _ = write!(screen_detail, "{} vazios · {} sem versão de PC · {} falharam · aperte para conferir de novo", l.vazios, l.pulados, l.falhas);
-                        } else if l.total == 0 {
-                            let _ = write!(aparelho_titulo, "Baixando saves…");
-                            let _ = write!(screen_detail, "Lendo a lista de jogos da conta");
-                        } else {
-                            let _ = write!(aparelho_titulo, "Baixando saves… {} de {} · faltam {}", l.feitos, l.total, l.total - l.feitos.min(l.total));
-                            let mut atual: String = l.atual.chars().take(48).collect();
-                            if atual.len() < l.atual.len() { atual.push('…'); }
-                            let _ = write!(screen_detail, "{} com save · {} falharam · {}", l.com_save, l.falhas, atual);
-                        }
-                        (aparelho_titulo.text(), screen_detail.text())
-                    }
-                    (Section::Xbox, _) if i >= XBOX_ACTIONS => match linha_conta(ui, i) {
-                        Some(LinhaConta::Loja(c)) => (c, if ui.loja_remover == c {
-                            "Aperte de novo para remover esta conta da loja · os jogos dela saem da biblioteca"
-                        } else {
-                            "Conta da loja · aperte para remover"
-                        }),
-                        Some(LinhaConta::Xbox(c)) => (c, if ui.xbox_conta_ativa == c {
-                            "Conta Xbox ativa · saves, conquistas e amigos"
-                        } else {
-                            "Conta Xbox guardada · aperte para usar esta"
-                        }),
-                        None => (row.label, row.detail),
-                    },
-                    _ => (row.label, row.detail),
-                };
+                let (title, detail) = linha_texto(section, i, ui, &row, &mut aparelho_titulo, &mut screen_detail);
                 let exit = matches!(row.end, End::Exit);
                 let ink = glass::letra(if exit { glass::DANGER } else { glass::TEXT }, e);
                 // Uma lista de estilos não ganha nada com o mesmo ícone em toda linha.
-                let tx = if matches!(section, Section::Notificacoes | Section::Temas) && matches!(row.end, End::Radio(_)) { x(462.0) } else {
+                let tx = if section == Section::Temas && matches!(row.end, End::Radio(_)) { x(462.0) } else {
                     symbol(list, icons, row.glyph, x(462.0), y + s(25.0), s(30.0), ink);
                     x(518.0)
                 };
@@ -1176,15 +1269,9 @@ pub fn draw(
         list.rect(x(1550.0), s(LINHAS_Y), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
         list.rect(x(1550.0), s(LINHAS_Y) + offset, s(4.0), thumb, alpha(glass::WHITE, 0.45), s(2.0));
     }
+    }
 
-    let status = match section {
-        Section::Fontes => ui.catalogue_status.as_str(),
-        Section::Debrid | Section::Downloads => ui.download_status.as_str(),
-        Section::Xbox => ui.status.as_str(),
-        Section::Sistema | Section::Som | Section::Tela | Section::Celular => ui.catalogue_status.as_str(),
-        Section::Seguranca => ui.seguranca.mensagem.as_str(),
-        _ => "",
-    };
+    let status = recado(section, ui);
     if !status.is_empty() {
         // No cabeçalho, ao lado do título: a lista de Fontes rola até o pé da tela.
         line(list, label, x(462.0), s(68.0), status, s(560.0), theme_aviso());
@@ -1204,6 +1291,8 @@ pub fn draw(
             "[A] Atualizar fonte     [X] Remover     [B] Categorias     [DPAD] Navegar"
         } else if let Some(estado) = estado_da_tela(ui, ui.settings_action).filter(|_| column > 0.5 && section == Section::Tela) {
             legenda_da_tela(estado)
+        } else if column > 0.5 && section == Section::Notificacoes {
+            if ui.settings_action + 1 == count { "[A] Ver na tela     [B] Categorias     [DPAD] Navegar" } else { "[A] Usar e ver na tela     [B] Categorias     [DPAD] Navegar" }
         } else if column > 0.5 {
             "[A] Selecionar     [B] Categorias     [DPAD] Navegar"
         } else {
@@ -1394,7 +1483,16 @@ mod tests {
             assert_eq!(ui.settings_section, index);
             navigate(&mut ui, 0, 0, 0, 1, false, false, false, false);
             for at in 0..Section::ALL[index].actions() {
-                if at > 0 {
+                // Na vitrine das notificações, o próximo é o da direita, ou o começo da linha de baixo.
+                if at > 0 && Section::ALL[index] == Section::Notificacoes {
+                    let volta = at % crate::galeria_avisos::COLUNAS == 0;
+                    if volta {
+                        navigate(&mut ui, 0, 1, 0, 0, false, false, false, false);
+                        navigate(&mut ui, 0, 0, 2, 0, false, false, false, false);
+                    } else {
+                        navigate(&mut ui, 0, 0, 0, 1, false, false, false, false);
+                    }
+                } else if at > 0 {
                     navigate(&mut ui, 0, 1, 0, 0, false, false, false, false);
                 }
                 assert_eq!(
@@ -1403,7 +1501,11 @@ mod tests {
                 );
                 assert!(!action(Section::ALL[index], at, &ui).label.is_empty());
             }
-            navigate(&mut ui, 0, 0, 1, 0, false, false, false, false);
+            for _ in 0..3 {
+                if ui.settings_focus == Focus::Actions {
+                    navigate(&mut ui, 0, 0, 1, 0, false, false, false, false);
+                }
+            }
             assert_eq!(ui.settings_focus, Focus::Categories);
             navigate(&mut ui, 0, 1, 0, 0, false, false, false, false);
         }

@@ -122,7 +122,7 @@ fn foto(list: &mut QuadList, x: f32, y: f32, d: f32, slot: i32) {
 }
 
 /// A foto ou o vídeo aberto, na tela cheia, por cima de tudo.
-fn visor(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, v: &crate::xbox_social::Visor, width: f32, height: f32, s: f32) {
+pub(crate) fn visor(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, v: &crate::xbox_social::Visor, width: f32, height: f32, s: f32) {
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
@@ -256,29 +256,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let servico = if no_zap { "WhatsApp" } else { "Discord" };
     let nome_da_tela = if no_discord && !d.titulo.is_empty() { d.titulo.as_str() } else if no_discord { servico } else { ABAS[t.aba] };
     text(list, title, f.x, ty, nome_da_tela, f.w * 0.6, glass::TEXT);
-    let em_linha = r.amigos.iter().filter(|p| p.online).count();
-    let aviso_atual = if no_discord { &d.aviso } else { &r.aviso };
-    let linha_sub = if no_discord {
-        if !d.aviso.is_empty() {
-            d.aviso.clone()
-        } else {
-            match &d.estado {
-                Estado::Pronto if d.no_servidor => format!("{} canais", d.lista.len().saturating_sub(1)),
-                Estado::Pronto => format!("Conectado como {}", d.eu),
-                Estado::Conectando => format!("Conectando ao {servico}..."),
-                _ if no_zap => "Conecte este PC pelo WhatsApp do celular".into(),
-                _ => "Entre com o app do Discord no celular".into(),
-            }
-        }
-    } else if !r.aviso.is_empty() {
-        r.aviso.clone()
-    } else if r.carregando && r.amigos.is_empty() {
-        "Carregando seus amigos do Xbox...".to_string()
-    } else {
-        format!("{em_linha} online · {} amigos", r.amigos.len())
-    };
+    let (linha_sub, avisa) = resumo(ui);
     text(list, micro, f.x, ty + title.line_height + 4.0 * s, &linha_sub, f.w * 0.7,
-        if aviso_atual.is_empty() { glass::SOFT } else { theme.yellow });
+        if avisa { theme.yellow } else { glass::SOFT });
     let p = enter(0);
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
@@ -348,22 +328,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let linhas = t.linhas();
     let total_linhas = t.total();
     if total_linhas == 0 {
-        let vazio = match t.aba {
-            0 if r.carregando => "Carregando...",
-            0 => "Nenhum amigo na conta ainda.",
-            1 => "Nenhum pedido ou convite agora.",
-            ABA_DISCORD | ABA_WHATSAPP => match d.estado {
-                Estado::Pronto if no_zap => "Nenhuma conversa ainda. O histórico chega do celular em alguns instantes.",
-                Estado::Pronto => "Nenhuma conversa ou servidor ainda.",
-                Estado::Conectando => "Conectando...",
-                Estado::Qr | Estado::Confirme(_) => "Esperando o celular...",
-                Estado::Gerando => "Gerando o código...",
-                _ => "Aperte A para entrar com o QR code.",
-            },
-            _ if r.buscando => "Buscando...",
-            _ => "Aperte Y e digite um gamertag.",
-        };
-        paragrafo(list, body, lista_x + 14.0 * s, y0 + 8.0 * s, vazio, lista_w - 28.0 * s, glass::SOFT);
+        paragrafo(list, body, lista_x + 14.0 * s, y0 + 8.0 * s, vazio(ui), lista_w - 28.0 * s, glass::SOFT);
     } else {
         /* A LINHA EM FOCO FICA NO MEIO DA JANELA (dá para ver o que vem antes e
          * depois); nas pontas da lista a janela encosta e o foco anda até a borda. */
@@ -444,6 +409,94 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let px = lista_x + lista_w + VAO * s;
     let pw = f.x + f.w - px;
     glass::panel(list, px, y0, pw, ph, 36.0 * s, s);
+    painel(list, theme, atlas, fonts, ui, px, y0, pw, ph, s);
+    let p = enter(2);
+    list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
+
+    /* ---------------- o rodapé: só o que vale AGORA, na coluna em foco ---------------- */
+    let dicas = dicas(ui, true);
+    footer(list, atlas, fonts, ui, f, height, accent, &dicas);
+    por_cima_da_lista(list, atlas, fonts, ui, width, height, s, true);
+}
+
+/// O menu de ações e a foto aberta, por cima de tudo.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn por_cima_da_lista(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32, s: f32, com_menu: bool) {
+    let t = &ui.social;
+    if let Some(m) = t.menu.as_ref().filter(|_| com_menu) {
+        menu(list, atlas, fonts, ui, m, width, height, s);
+    }
+    if let Some(v) = &t.visor {
+        visor(list, atlas, fonts, ui, v, width, height, s);
+    }
+}
+
+/// A linha de estado da aba aberta, e se ela é um aviso.
+pub(crate) fn resumo(ui: &UiState) -> (String, bool) {
+    let t = &ui.social;
+    let r = &t.retrato;
+    let d = t.servico().unwrap_or(&t.discord);
+    let no_discord = t.servico().is_some();
+    let no_zap = t.aba == ABA_WHATSAPP;
+    let servico = if no_zap { "WhatsApp" } else { "Discord" };
+    let em_linha = r.amigos.iter().filter(|p| p.online).count();
+    let aviso_atual = if no_discord { &d.aviso } else { &r.aviso };
+    let linha = if no_discord {
+        if !d.aviso.is_empty() {
+            d.aviso.clone()
+        } else {
+            match &d.estado {
+                Estado::Pronto if d.no_servidor => format!("{} canais", d.lista.len().saturating_sub(1)),
+                Estado::Pronto => format!("Conectado como {}", d.eu),
+                Estado::Conectando => format!("Conectando ao {servico}..."),
+                _ if no_zap => "Conecte este PC pelo WhatsApp do celular".into(),
+                _ => "Entre com o app do Discord no celular".into(),
+            }
+        }
+    } else if !r.aviso.is_empty() {
+        r.aviso.clone()
+    } else if r.carregando && r.amigos.is_empty() {
+        "Carregando seus amigos do Xbox...".to_string()
+    } else {
+        format!("{em_linha} online · {} amigos", r.amigos.len())
+    };
+    (linha, !aviso_atual.is_empty())
+}
+
+/// O que dizer quando a aba não tem ninguém.
+pub(crate) fn vazio(ui: &UiState) -> &'static str {
+    let t = &ui.social;
+    let r = &t.retrato;
+    let d = t.servico().unwrap_or(&t.discord);
+    let no_zap = t.aba == ABA_WHATSAPP;
+        match t.aba {
+            0 if r.carregando => "Carregando...",
+            0 => "Nenhum amigo na conta ainda.",
+            1 => "Nenhum pedido ou convite agora.",
+            ABA_DISCORD | ABA_WHATSAPP => match d.estado {
+                Estado::Pronto if no_zap => "Nenhuma conversa ainda. O histórico chega do celular em alguns instantes.",
+                Estado::Pronto => "Nenhuma conversa ou servidor ainda.",
+                Estado::Conectando => "Conectando...",
+                Estado::Qr | Estado::Confirme(_) => "Esperando o celular...",
+                Estado::Gerando => "Gerando o código...",
+                _ => "Aperte A para entrar com o QR code.",
+            },
+            _ if r.buscando => "Buscando...",
+            _ => "Aperte Y e digite um gamertag.",
+        }
+}
+
+/// O que vai na chapa da direita: a conversa, a entrada do serviço ou o cartão da pessoa.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn painel(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, px: f32, y0: f32, pw: f32, ph: f32, s: f32) {
+    let t = &ui.social;
+    let r = &t.retrato;
+    let d = t.servico().unwrap_or(&t.discord);
+    let linhas = t.linhas();
+    let accent = cor_da_aba(t.aba);
+    let title = atlas.font(fonts.settings_title);
+    let body = atlas.font(fonts.sub);
+    let micro = atlas.font(fonts.micro);
     let selecionada = t.selecionada();
     match (t.aba, selecionada) {
         // Conectando com conversas guardadas: elas continuam na tela.
@@ -479,12 +532,18 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             text(list, body, px + 48.0 * s, y0 + ph * 0.5 - body.line_height * 0.5, dica, pw - 96.0 * s, glass::SOFT);
         }
     }
-    let p = enter(2);
-    list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
+}
 
-    /* ---------------- o rodapé: só o que vale AGORA, na coluna em foco ---------------- */
+/// Só o que vale agora, na coluna em foco. `ombros`: LB e RB trocam de aba.
+pub(crate) fn dicas(ui: &UiState, ombros: bool) -> String {
+    let t = &ui.social;
+    let r = &t.retrato;
+    let d = t.servico().unwrap_or(&t.discord);
+    let no_discord = t.servico().is_some();
+    let selecionada = t.selecionada();
+    let aba = if ombros { "[LB] [RB] Aba   " } else { "" };
     let conectado = !no_discord || d.estado == Estado::Pronto || (d.estado == Estado::Conectando && !d.lista.is_empty());
-    let dicas: String = if t.menu.is_some() {
+    if t.menu.is_some() {
         "[A] Escolher   [B] Fechar o menu".into()
     } else if t.no_chat {
         format!("[A] {}   [X] Ações   [DPAD] Mensagens   [B] {}", principal_da_mensagem(t),
@@ -493,8 +552,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         "[DPAD] Escolher   [A] Abrir   [B] Sair".into()
     } else if !conectado {
         match d.estado {
-            Estado::Desconectado => "[A] Entrar com QR code   [LB] [RB] Aba   [B] Sair".into(),
-            _ => "[LB] [RB] Aba   [B] Sair".into(),
+            Estado::Desconectado => format!("[A] Entrar com QR code   {aba}[B] Sair"),
+            _ => format!("{aba}[B] Sair"),
         }
     } else {
         let principal = match (t.aba, selecionada) {
@@ -508,16 +567,10 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         };
         let busca = if no_discord { "" } else { "[Y] Buscar gamertag   " };
         let volta = if t.aba == ABA_DISCORD && d.no_servidor { "Conversas" } else { "Sair" };
-        format!("{principal}[X] Ações   {busca}[LB] [RB] Aba   [LT] [RT] Pular   [B] {volta}")
-    };
-    footer(list, atlas, fonts, ui, f, height, accent, &dicas);
-    if let Some(m) = &t.menu {
-        menu(list, atlas, fonts, ui, m, width, height, s);
-    }
-    if let Some(v) = &t.visor {
-        visor(list, atlas, fonts, ui, v, width, height, s);
+        format!("{principal}[X] Ações   {busca}{aba}[LT] [RT] Pular   [B] {volta}")
     }
 }
+
 
 /// O menu de ações, por cima da tela: uma folha no meio, uma ação por linha.
 #[allow(clippy::too_many_arguments)]
@@ -644,7 +697,8 @@ fn conversa(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     } else {
         text(list, body, caixa_x + 30.0 * s, caixa_y + (caixa_h - body.line_height) * 0.5, escrito, caixa_w - 240.0 * s, glass::letra(cor, quente));
     }
-    if na_caixa && !digitando {
+    // No tema Xbox a dica fica só no canto, como em todo o console.
+    if na_caixa && !digitando && ui.tema != crate::temas::Tema::Xbox {
         let dica = "[A] Escrever";
         let dw = largura_do_prompt(list, micro, ui, dica);
         list.prompt(micro, ui, caixa_x + caixa_w - dw - 30.0 * s, caixa_y + (caixa_h - micro.line_height) * 0.5, dica, glass::letra(glass::TEXT, quente));

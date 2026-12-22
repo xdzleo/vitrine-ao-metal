@@ -189,16 +189,35 @@ pub fn supported() -> bool {
             .any(|prefix| e.starts_with(prefix))
     })
 }
+const CONFIGURADO: &str = "Modo console configurado para esta conta no próximo login.";
+const PADRAO: &str = "Desktop padrão. Ative apenas na conta destinada ao console.";
+/// O recado é só o estado de agora, e não o resultado de uma mudança nem um problema.
+pub fn de_sempre(recado: &str) -> bool { recado == CONFIGURADO || recado == PADRAO }
+/// O que abre no login desta conta: o Tungsten (`true`), a área de trabalho, ou outra coisa.
+pub fn ativo() -> Option<bool> {
+    match read(POLICY) {
+        Ok(Some(s)) => s.ends_with(" --console-shell").then_some(true),
+        Ok(None) => Some(false),
+        Err(_) => None,
+    }
+}
+/// "Windows 11 Pro 25H2", do registro. O nome de lá ainda diz 10 no 11: quem sabe é a versão.
+pub fn windows() -> String {
+    let de = |nome| read_at(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", nome).ok().flatten().unwrap_or_default();
+    let numero = if de("CurrentBuild").parse::<u32>().is_ok_and(|n| n >= 22000) { "11" } else { "10" };
+    let edicao = match de("EditionID").as_str() { "Professional" => "Pro".to_string(), e if e.starts_with("Core") => "Home".to_string(), e => e.to_string() };
+    format!("Windows {numero} {edicao} {}", de("DisplayVersion")).split_whitespace().collect::<Vec<_>>().join(" ")
+}
 pub fn status() -> String {
     if !supported() {
         return "Esta edição do Windows não oferece a política de interface personalizada usada pelo Tungsten.".into();
     }
     match read(POLICY) {
         Ok(Some(s)) if s.ends_with(" --console-shell") => {
-            "Modo console configurado para esta conta no próximo login.".into()
+            CONFIGURADO.into()
         }
         Ok(Some(_)) => "Esta conta já possui uma interface personalizada.".into(),
-        Ok(None) => "Desktop padrão. Ative apenas na conta destinada ao console.".into(),
+        Ok(None) => PADRAO.into(),
         Err(e) => e,
     }
 }

@@ -69,6 +69,19 @@ pub struct Mensagem {
     pub cita_texto: String,
 }
 
+/// O que o Xbox diz de uma pessoa além do nome e da presença: o cartão do perfil dela.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ficha {
+    pub xuid: String,
+    pub gamerscore: u64,
+    /// A reputação, de 0 a 5.
+    pub estrelas: usize,
+    /// "Gold", "Silver".
+    pub conta: String,
+    pub local: String,
+    pub bio: String,
+}
+
 /// Um convite para jogo ou para party que chegou.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Convite {
@@ -102,6 +115,7 @@ pub enum Comando {
     Abrir,
     /// A tela fechou: para de atualizar.
     Fechar,
+    /// Abre a conversa com a pessoa; vazio fecha a que estava aberta.
     Conversa(String),
     Enviar { xuid: String, texto: String },
     Buscar(String),
@@ -121,6 +135,8 @@ impl Servico {
         let (comandos, entrada) = mpsc::channel::<Comando>();
         let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();
         let compartilhado = retrato.clone();
+        // Uma captura de tela nunca lê os amigos e as mensagens de verdade (ver `discord.rs`).
+        if crate::discord::em_captura() { return Self { comandos, retrato }; }
         let _ = std::thread::Builder::new().name("vitrine-amigos".into()).spawn(move || laco(entrada, compartilhado));
         Self { comandos, retrato }
     }
@@ -433,6 +449,11 @@ fn laco_conversa(entrada: mpsc::Receiver<PedidoConversa>, comum: &Comum, cli: &P
                         comum.lembrar_conta(&v);
                     }
                 }
+            }
+            // Ninguém à vista: a conversa que estava aberta para de ser lida (e de contar como lida).
+            Some(PedidoConversa::Abrir(xuid)) if xuid.is_empty() => {
+                aberta.clear();
+                comum.publicar(|r| { r.conversa_com.clear(); r.mensagens.clear(); r.conversa_carregando = false; });
             }
             Some(PedidoConversa::Abrir(xuid)) => {
                 aberta = xuid.clone();
@@ -835,6 +856,12 @@ pub struct Menu {
 
 #[derive(Clone, Debug, Default)]
 pub struct Tela {
+    /// A tela é o painel empilhado do guia do Xbox, e qual lista dele. `None`: a tela inteira.
+    pub no_guia: Option<DoGuia>,
+    /// Na conversa do guia, o foco está em "Mais", embaixo da caixa de escrever.
+    pub no_mais: bool,
+    /// O que o guia pediu para a party (criar, sair ou o microfone), para o laço fazer.
+    pub pedido_da_party: Option<Acao>,
     /// O foco está na trilha das abas (à esquerda da lista).
     pub na_trilha: bool,
     /// O menu de ações aberto por cima da tela.
@@ -879,7 +906,33 @@ pub struct Tela {
     pub banner: Option<(String, String, std::time::Instant)>,
 }
 
+/// As listas do guia do tema Xbox (`xbox_conversas.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoGuia { Conversas, Nova, Amigos, Outra }
+
 impl Tela {
+    /// As posições à vista na lista, na ordem dela. No guia, "Conversas" só tem quem já trocou
+    /// mensagem, e os amigos vêm com os online antes.
+    pub fn na_lista(&self) -> Vec<usize> {
+        let todas = 0..self.total();
+        match self.no_guia.filter(|_| self.aba == 0) {
+            Some(DoGuia::Conversas) => todas.filter(|&i| self.retrato.amigos.get(i).is_some_and(|p| p.nao_lida || !p.ultima.is_empty())).collect(),
+            Some(DoGuia::Nova | DoGuia::Amigos) => {
+                let (mut v, fora): (Vec<usize>, Vec<usize>) = todas.partition(|&i| self.retrato.amigos.get(i).is_some_and(|p| p.online));
+                v.extend(fora);
+                v
+            }
+            _ => todas.collect(),
+        }
+    }
+
+    /// Anda pela lista à vista, parando nas pontas.
+    pub fn andar(&mut self, sobe: usize, desce: usize) {
+        let v = self.na_lista();
+        let aqui = v.iter().position(|&i| i == self.sel).map_or(0, |k| (k + desce).saturating_sub(sobe).min(v.len() - 1));
+        self.sel = v.get(aqui).copied().unwrap_or(0);
+    }
+
     /// As pessoas da aba aberta, na ordem da tela.
     pub fn linhas(&self) -> &[Pessoa] {
         match self.aba {
@@ -992,6 +1045,7 @@ impl Tela {
         self.sel = 0;
         self.pedida.clear();
         self.no_chat = false;
+        self.no_mais = false;
         self.menu = None;
         self.selecionando = false;
         self.rolagem = 0;

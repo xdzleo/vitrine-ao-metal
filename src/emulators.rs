@@ -1526,6 +1526,7 @@ impl Browser {
                 page: Page::Emulators,
                 rows,
                 message,
+                ..Default::default()
             },
             games,
             exit: false,

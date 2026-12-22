@@ -426,6 +426,27 @@ fn largo(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// Os botões do controle no tema Xbox: o anel de traço fino do console, com a letra na cor dele.
+pub(crate) unsafe fn anel(dc: HDC, r: RECT, c: COLORREF, traco: i32) {
+    let caneta = CreatePen(PS_SOLID, traco, c);
+    let (antes, vazio) = (SelectObject(dc, caneta), SelectObject(dc, GetStockObject(NULL_BRUSH)));
+    let _ = Ellipse(dc, r.left, r.top, r.right, r.bottom);
+    SelectObject(dc, vazio);
+    SelectObject(dc, antes);
+    let _ = DeleteObject(caneta);
+}
+
+/// O foco do tema Xbox: a caixa mais clara com o anel verde em volta.
+pub(crate) unsafe fn foco_do_xbox(dc: HDC, r: RECT, raio: i32, traco: i32) {
+    let (pincel, caneta) = (CreateSolidBrush(cor(74, 74, 74)), CreatePen(PS_SOLID, traco, cor(66, 147, 66)));
+    let (antes, risco) = (SelectObject(dc, pincel), SelectObject(dc, caneta));
+    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, raio, raio);
+    SelectObject(dc, risco);
+    SelectObject(dc, antes);
+    let _ = DeleteObject(caneta);
+    let _ = DeleteObject(pincel);
+}
+
 unsafe fn caixa(dc: HDC, r: [f32; 4], raio: f32, c: COLORREF) {
     let pincel = CreateSolidBrush(c);
     let antes = SelectObject(dc, pincel);
@@ -452,20 +473,21 @@ unsafe fn pintar(dc: HDC, j: &Janela) {
     let mem = CreateCompatibleDC(dc);
     let bmp = CreateCompatibleBitmap(dc, w, h);
     let antes = SelectObject(mem, bmp);
-    let fundo = CreateSolidBrush(cor(27, 26, 24));
+    let xbox = crate::temas::no_xbox();
+    let fundo = CreateSolidBrush(if xbox { cor(26, 26, 26) } else { cor(27, 26, 24) });
     FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, fundo);
     let _ = DeleteObject(fundo);
     SetBkMode(mem, TRANSPARENT);
     let caneta = SelectObject(mem, GetStockObject(NULL_PEN));
     let t = &j.teclado;
     let m = medidas(t, w as f32);
-    let claro = cor(246, 243, 238);
+    let claro = if xbox { cor(255, 255, 255) } else { cor(246, 243, 238) };
 
     /* ---- o cabeçalho: os botões do controle ---- */
     SelectObject(mem, j.fonte_peq);
     let alt = m.cabecalho * 0.46;
     let y = m.margem + (m.cabecalho - alt) * 0.5 - m.margem * 0.25;
-    let dicas: [(&str, Option<COLORREF>, &str); 7] = [
+    let mut dicas: [(&str, Option<COLORREF>, &str); 7] = [
         ("A", Some(cor(60, 170, 60)), "Digitar"),
         ("B", Some(cor(210, 64, 64)), "Fechar"),
         ("X", Some(cor(44, 124, 222)), "Apagar"),
@@ -474,6 +496,7 @@ unsafe fn pintar(dc: HDC, j: &Janela) {
         ("RT", None, "Símbolos"),
         ("☰", None, "Enter"),
     ];
+    if xbox { for (d, (r, g, b)) in dicas.iter_mut().zip([(134, 192, 108), (223, 122, 114), (118, 169, 220), (217, 183, 102)]) { d.1 = Some(cor(r, g, b)); } }
     // Centralizadas: mede a fila inteira antes de desenhar.
     let largura_botao = |botao: &str, cor_botao: Option<COLORREF>| match cor_botao {
         Some(_) => alt,
@@ -488,6 +511,7 @@ unsafe fn pintar(dc: HDC, j: &Janela) {
         };
         let r = [x, y, bw, alt];
         match cor_botao {
+            Some(c) if xbox => anel(mem, RECT { left: r[0] as i32, top: r[1] as i32, right: (r[0] + r[2]) as i32, bottom: (r[1] + r[3]) as i32 }, c, ((alt * 0.07).round() as i32).max(1)),
             Some(c) => {
                 let pincel = CreateSolidBrush(c);
                 let velho = SelectObject(mem, pincel);
@@ -495,17 +519,17 @@ unsafe fn pintar(dc: HDC, j: &Janela) {
                 SelectObject(mem, velho);
                 let _ = DeleteObject(pincel);
             }
-            None => caixa(mem, r, alt, cor(62, 59, 56)),
+            None => caixa(mem, r, alt, if xbox { cor(62, 62, 62) } else { cor(62, 59, 56) }),
         }
-        texto(mem, botao, r, claro, true);
+        texto(mem, botao, r, cor_botao.filter(|_| xbox).unwrap_or(claro), true);
         x += bw + alt * 0.3;
-        texto(mem, nome, [x, y, w as f32, alt], cor(193, 187, 179), false);
+        texto(mem, nome, [x, y, w as f32, alt], if xbox { claro } else { cor(193, 187, 179) }, false);
         x += medir(mem, nome) + alt * 0.9;
     }
 
     /* ---- as teclas ---- */
     SelectObject(mem, j.fonte);
-    let raio = m.teclas[0][0][3] * 0.22;
+    let raio = m.teclas[0][0][3] * if xbox { 0.10 } else { 0.22 };
     for (l, linha) in m.teclas.iter().enumerate() {
         let teclas = t.linha(l);
         for (c, r) in linha.iter().enumerate() {
@@ -513,7 +537,9 @@ unsafe fn pintar(dc: HDC, j: &Janela) {
             let foco = (l, c) == (t.linha, t.coluna);
             let ligada = tecla == Tecla::Shift && t.maiuscula != Maiuscula::Nao;
             // As cores do material da casa (ver `glass`): aceso no foco, morno no que está ligado.
-            let fundo = if foco {
+            let fundo = if xbox {
+                if ligada { cor(16, 124, 16) } else if matches!(tecla, Tecla::Letra(_)) { cor(51, 51, 51) } else { cor(41, 41, 41) }
+            } else if foco {
                 cor(255, 160, 46)
             } else if ligada {
                 cor(71, 42, 18)
@@ -522,8 +548,12 @@ unsafe fn pintar(dc: HDC, j: &Janela) {
             } else {
                 cor(38, 36, 34)
             };
-            caixa(mem, *r, raio, fundo);
-            texto(mem, &t.rotulo(tecla), *r, if foco { cor(28, 14, 2) } else { claro }, true);
+            if foco && xbox {
+                foco_do_xbox(mem, RECT { left: r[0] as i32, top: r[1] as i32, right: (r[0] + r[2]) as i32, bottom: (r[1] + r[3]) as i32 }, raio as i32, ((r[3] * 0.06) as i32).max(3));
+            } else {
+                caixa(mem, *r, raio, fundo);
+            }
+            texto(mem, &t.rotulo(tecla), *r, if foco && !xbox { cor(28, 14, 2) } else { claro }, true);
         }
     }
 
@@ -542,6 +572,7 @@ mod tests {
     #[ignore = "gera uma imagem para conferir a olho"]
     fn fotografa_o_teclado() {
         let Ok(destino) = std::env::var("VITRINE_FOTO_TECLADO") else { return };
+        if std::env::var_os("VITRINE_FOTO_XBOX").is_some() { crate::temas::usar(crate::temas::Tema::Xbox); }
         unsafe {
             let w = 1280;
             let teclado = Teclado::default();

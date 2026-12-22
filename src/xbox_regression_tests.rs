@@ -19,6 +19,9 @@ fn perfil_peoplehub_preserva_nome_foto_e_pontuacao_do_xuid() {
     assert_eq!(out.gamertag.as_deref(),Some("DrierSolid3013"));
     assert_eq!(out.gamerscore,"0");
     assert!(out.avatar_url.starts_with("https://"));
+    let f = ficha_de(&profile, "2535447442375878").unwrap();
+    assert_eq!((f.gamerscore, f.estrelas), (0, 5));
+    assert!(ficha_de(&profile, "1").is_none(), "nunca a de outra pessoa");
 }
 
 #[test]

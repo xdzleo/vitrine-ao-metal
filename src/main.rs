@@ -87,6 +87,7 @@ mod monitors;
 mod console_boot;
 mod achievement_watch;
 mod achievement_overlay;
+mod galeria_avisos;
 mod launcher_detect;
 mod easyfps_shared;
 mod easyfps;
@@ -118,6 +119,7 @@ mod fomod;
 mod nexus_fotos;
 mod presenca_xbox;
 mod mods_screen;
+mod toast_consoles;
 mod toast_estilos;
 mod abertura;
 mod discord;
@@ -147,9 +149,15 @@ mod ps5ish;
 mod ps5ish_folha;
 mod xboxish;
 mod x360;
+mod x360_paginas;
+mod pano360;
+mod dash360;
+mod dashx;
+mod blades;
 mod pacote_tema;
 mod conquistas_retro;
 mod arte_cheia;
+mod artes_loja;
 mod deep_link;
 mod hatch;
 mod instalador;
@@ -172,6 +180,7 @@ mod inicio;
 mod elevacao;
 mod crack_hv;
 mod system_icons;
+mod sons_xbox;
 mod sound;
 mod sources;
 mod launchbox;
@@ -404,6 +413,7 @@ fn save_prefs(ui: &layout::UiState) {
         easyfps: ui.easyfps_on,
         notificacao: ui.notificacao.chave().into(),
         ordem_catalogo: ui.ordem_catalogo.chave().into(),
+        ordem_biblioteca: xboxish::ordem_da_biblioteca(ui).chave().into(),
         tema: ui.tema.chave().into(),
     });
 }
@@ -576,8 +586,36 @@ unsafe fn try_focus_dashboard(hwnd:HWND) {
     }
 }
 
+/// Os sons são os do console: o tema Xbox, com os arquivos deste PC lidos e sem um pacote de
+/// sons da pessoa por cima.
+fn no_console(ui: &layout::UiState, sound: Option<&sound::Sound>) -> bool {
+    ui.tema == temas::Tema::Xbox && sons_xbox::completo() && sound.is_some_and(|e| !e.tem_proprios())
+}
+
+/// Idem nos temas do Xbox 360: os sons são os do pacote do DashX360.
+fn no_360(ui: &layout::UiState, sound: Option<&sound::Sound>) -> bool {
+    dashx::soa(ui.tema) && sound.is_some_and(|e| !e.tem_proprios())
+}
+
+/// O som de um gesto no tema de agora: o do Series, ou o do 360. `antes` e `agora`: a tela.
+fn som_do_tema(engine: &sound::Sound, ui: &layout::UiState, som: sons_xbox::Som, antes: &sons_xbox::Retrato, agora: &sons_xbox::Retrato, guia_antes: bool) {
+    if !ui.tema.do_360() { engine.tocar_console(som); return; }
+    let abas = match (antes.aba, agora.aba) { (Some((fa, a)), Some((fb, b))) if fa == fb && a != b => Some((a, b)), _ => None };
+    if let Some((amostras, volume)) = dashx::toque(ui.tema, som, (guia_antes, dash360::no_guia(ui)), abas).and_then(|t| dashx::amostras(ui.tema, t)) {
+        engine.tocar_amostras(amostras, volume);
+    }
+}
+
+/// Um aviso da casa (um download pronto, o do Firewall): no tema Xbox, o som de notificação.
+fn som_de_aviso(engine: &sound::Sound, ui: &layout::UiState) {
+    if no_360(ui, Some(engine)) {
+        if let Some((amostras, volume)) = dashx::amostras(ui.tema, dashx::Toque::Aviso) { engine.tocar_amostras(amostras, volume); return; }
+    }
+    if !(no_console(ui, Some(engine)) && engine.tocar_console(sons_xbox::Som::Mensagem)) { engine.play(sound::Cue::Launch); }
+}
+
 /// O que a janela coletou desde o quadro anterior. O laço lê e zera.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pending {
     /// O LT (cima) e o RT (baixo) segurados: quantas páginas a mais (`input::Kind::Pagina`).
     pagina_cima: u32,
@@ -630,6 +668,8 @@ struct Pending {
     /// Filtro anterior e próximo — os gatilhos.
     filter_prev: bool,
     filter_next: bool,
+    /// O analógico esquerdo apertado.
+    l3: bool,
     /// O mouse: onde o ponteiro parou (só quando ele se mexeu de verdade) e onde o
     /// botão esquerdo desceu, em pixels da janela. O direito é o `back`.
     mouse: Option<(i32, i32)>,
@@ -747,7 +787,7 @@ thread_local! {
 const PREVIEW_DEPOIS: std::time::Duration = std::time::Duration::from_secs(3);
 
 const SHADER: &str = r#"
-cbuffer Frame : register(b0) { float2 viewport; float2 grid_clip_y; float2 grid_feather; };
+cbuffer Frame : register(b0) { float2 viewport; float2 grid_clip_y; float2 grid_feather; float2 casa_origem; float2 casa_passo; float2 casa_tamanho; };
 
 Texture2D<float> atlas : register(t0);
 // As capas vivem num vetor de texturas em vez de num atlas: cada uma ocupa uma
@@ -812,6 +852,18 @@ VSOut vs(VSIn input) {
     };
     float2 c = corners[input.vid];
     float2 px = input.rect.xy + c * input.rect.zw;
+    // A casa de uma grade (ver `QuadList::na_celula`): o canto que passa dela volta para a
+    // borda, e `c` vai junto, então a textura e a forma continuam no lugar.
+    float modo = input.params.z;
+    if (modo >= 32.0) {
+        float casa = floor(modo / 32.0);
+        modo -= casa * 32.0;
+        casa -= 1.0;
+        float linha = floor(casa / 3.0);
+        float2 de = casa_origem + float2(casa - linha * 3.0, linha) * casa_passo;
+        px = clamp(px, de, de + casa_tamanho);
+        c = (px - input.rect.xy) / max(input.rect.zw, 0.0001);
+    }
 
     VSOut o;
     o.pos = float4(px.x / viewport.x * 2.0 - 1.0, 1.0 - px.y / viewport.y * 2.0, 0, 1);
@@ -820,13 +872,16 @@ VSOut vs(VSIn input) {
     o.params = input.params;
     // Clipping de primitivas antes de sombrear. Não distorce as UVs nem
     // exige máscara, textura extra ou uma chamada de desenho por região.
-    bool in_grid = input.params.z >= 16.0;
-    o.params.z -= in_grid ? 16.0 : 0.0;
+    bool in_grid = modo >= 16.0;
+    o.params.z = modo - (in_grid ? 16.0 : 0.0);
     o.in_grid = in_grid ? 1.0 : 0.0;
     o.clip_y = in_grid ? float2(px.y - grid_clip_y.x, grid_clip_y.y - px.y) : float2(1.0, 1.0);
     o.half_size = input.rect.zw * 0.5;
     o.local = (c - 0.5) * input.rect.zw;
-    o.uv = lerp(input.uv.xy, input.uv.zw, c);
+    // A letra de pé (ver `QuadList::texto_de_pe`): o mesmo recorte do atlas, girado.
+    float2 cu = c;
+    if (abs(o.params.z - 1.0) < 0.5 && input.params.y > 0.5) { cu = input.params.y > 1.5 ? float2(1.0 - c.y, c.x) : float2(c.y, 1.0 - c.x); }
+    o.uv = lerp(input.uv.xy, input.uv.zw, cu);
     o.t = c;
     return o;
 }
@@ -839,8 +894,88 @@ float sd_round_box(float2 p, float2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
+// As manchas de cor da arte larga: o fundo da loja do Xbox. Uma malha grossa (12 por 5), cada
+// nó a média de quatro pontos, ligada por uma curva suave (a B-spline de grau dois): o
+// desfoque de um raio enorme sem passo de desfoque.
+float3 manchas(float2 uv, float fatia) {
+    const float2 malha = float2(12.0, 5.0);
+    float2 p = uv * malha;
+    float2 no = floor(p);
+    float2 f = p - no;
+    float2 pesos[3] = { 0.5 * (1.0 - f) * (1.0 - f), 0.5 + f * (1.0 - f), 0.5 * f * f };
+    float3 soma = 0.0;
+    [unroll] for (int y = 0; y < 3; y++) {
+        [unroll] for (int x = 0; x < 3; x++) {
+            float2 c = no + float2(x - 1, y - 1) + 0.5;
+            float3 cor = 0.0;
+            cor += hero.SampleLevel(atlas_sampler, float3((c + float2(-0.28, -0.22)) / malha, fatia), 0).rgb;
+            cor += hero.SampleLevel(atlas_sampler, float3((c + float2(0.22, -0.28)) / malha, fatia), 0).rgb;
+            cor += hero.SampleLevel(atlas_sampler, float3((c + float2(-0.22, 0.28)) / malha, fatia), 0).rgb;
+            cor += hero.SampleLevel(atlas_sampler, float3((c + float2(0.28, 0.22)) / malha, fatia), 0).rgb;
+            soma += cor * (0.25 * pesos[x].x * pesos[y].y);
+        }
+    }
+    // Meio nível de ruído: a passagem é lenta demais para oito bits numa TV grande.
+    return soma + (frac(sin(dot(floor(uv * float2(3840.0, 1240.0)), float2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+}
+
+/* A BLADES (modo -3; ver `blades.rs`). params.y diz qual conta. 0: o meio da lâmina, a luz que
+ * anda (`BladeAmbientTexture` e `BladeCenterHost`, do DashX360): fill = a cor, border.xy = o
+ * centro do clarão, params.w = os segundos, uv = o lugar na tela. 1: os anéis da faixa do Xbox
+ * LIVE (`BladeRingBackground`): border.xy = o tamanho, border.z = com o reflexo, uv = o lugar
+ * nela. 2: um clarão radial: border.xy = o centro, border.z e params.w = os raios. */
+float4 laminas(VSOut i) {
+    float2 q = i.uv;
+    float s = i.params.w;
+    if (i.params.y < 0.5) {
+        float fase = s * 0.8;
+        float v = (q.y - 0.49) * 1.7;
+        float u = (q.x - 0.51) * 2.0;
+        float a = u + 0.14 * sin(v * 3.0 + fase);
+        float b = v + 0.11 * cos(fase * 0.73);
+        float raio = sqrt(a * a * 0.83 + b * b);
+        float faixa = (raio - 0.65 - 0.12 * sin((q.x - 0.51) * 6.2 + fase * 0.6)) * 4.2;
+        float fita = exp(-faixa * faixa);
+        float luz = 0.69 + fita * 0.57 + sin(u * 3.4 + v * 2.8 + fase * 0.8) * 0.08 + sin(raio * 9.0 - fase) * 0.045;
+        float3 viva = saturate(i.fill.rgb * luz + fita * float3(18.0, 25.0, 5.0) / 255.0);
+        float3 c0 = lerp(i.fill.rgb, 1.0, 0.18), c1 = lerp(i.fill.rgb, 1.0, 0.06), c3 = i.fill.rgb * 0.88;
+        float3 corpo = q.y < 0.36 ? lerp(c0, c1, q.y / 0.36) : q.y < 0.70 ? lerp(c1, i.fill.rgb, (q.y - 0.36) / 0.34) : lerp(i.fill.rgb, c3, saturate((q.y - 0.70) / 0.30));
+        float d = length((q - i.border.xy) / float2(0.88, 0.76));
+        float ca = d < 0.46 ? lerp(22.0, 9.0, d / 0.46) : 9.0 * saturate(1.0 - (d - 0.46) / 0.54);
+        viva = lerp(viva, lerp(lerp(i.fill.rgb, 1.0, 0.48), 1.0, saturate(d / 0.46)), ca / 255.0);
+        float3 cor = lerp(corpo, viva, 0.94);
+        cor += (frac(sin(dot(floor(i.pos.xy), float2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+        return float4(cor * i.fill.a, i.fill.a);
+    }
+    if (i.params.y < 1.5) {
+        float h = i.border.y;
+        float px = max(fwidth(q.x), 1e-4);
+        float base = min(h * 0.29, 54.0);
+        float r = length(q - float2(-base * 0.32, h * 0.5));
+        float4 soma = 0.0;
+        [unroll] for (int k = 0; k < 4; k++) {
+            float ciclo = frac(s / 2.4 + k * 0.25);
+            float longe = abs(r - base - ciclo * min(h * 0.55, 70.0));
+            float al = saturate((0.9 - longe) / px + 0.5) * 185.0 / 255.0 * sin(3.14159265 * ciclo);
+            soma = float4(float3(181.0, 204.0, 40.0) / 255.0 * al, al) + soma * (1.0 - al);
+        }
+        if (i.border.z > 0.5) {
+            float beira = saturate(1.0 - q.x / 12.0) * 125.0 / 255.0;
+            soma = beira + soma * (1.0 - beira);
+            float x = q.x + q.y * 0.2126 - (fmod(s, 5.0) / 2.3 * (i.border.x + 120.0) - 100.0);
+            float al = saturate(1.0 - abs(x / 40.0 - 1.0)) * 58.0 / 255.0;
+            soma = al + soma * (1.0 - al);
+        }
+        float d = sd_round_box(i.local, i.half_size, i.params.x);
+        return soma * (saturate(0.5 - d) * i.fill.a);
+    }
+    float a = saturate(1.0 - length((q - i.border.xy) / float2(i.border.z, s))) * i.fill.a * saturate(0.5 - sd_round_box(i.local, i.half_size, i.params.x));
+    return float4(i.fill.rgb * a, a);
+}
+
 float4 shade(VSOut i) {
     float mode = i.params.z;
+    if (mode < -2.5) { return laminas(i); }
     // A abertura (modo -1). fill = (progresso do filamento, metal, reflexo, opacidade);
     // border = (vagas das três camadas, calor). O metal cobre o que está atrás; a luz soma.
     /* A abertura do tema Xbox (modo -2): uma esfera escura, com a marca gravada e acesa por
@@ -954,7 +1089,7 @@ float4 shade(VSOut i) {
         float ha = saturate(0.5 - sd_round_box(i.local, i.half_size, hr)) * i.fill.a;
         // A vaga do vetor vem de `params.w`: com duas ou mais artes na placa, ler sempre a
         // vaga 0 mostrava a arte de OUTRO jogo quando a certa estava noutra vaga.
-        float3 art = hero.Sample(atlas_sampler, float3(i.uv, i.params.w)).rgb;
+        float3 art = i.params.y > 0.5 ? manchas(i.uv, i.params.w) : hero.Sample(atlas_sampler, float3(i.uv, i.params.w)).rgb;
         return float4(art * ha, ha);
     }
     // Brilho: luz difusa elíptica, sem borda. O fundo ambiente e o halo do
@@ -995,6 +1130,9 @@ float4 shade(VSOut i) {
     }
 
     float radius = min(i.params.x, min(i.half_size.x, i.half_size.y));
+    // O pé (modo 2, tipo 2): liso, reto em cima e redondo embaixo.
+    bool pe = mode > 1.5 && mode < 2.5 && i.params.w > 1.5;
+    if (pe && i.local.y < 0.0) { radius = 0.0; }
     float d = sd_round_box(i.local, i.half_size, radius);
 
     // Capa: a arte real, recortada pelo mesmo canto arredondado dos cartões.
@@ -1015,8 +1153,10 @@ float4 shade(VSOut i) {
     }
     if (i.params.z > 4.5) {
         float coverage = saturate(0.5 - d) * i.fill.a;
-        float3 art = icons.Sample(atlas_sampler, float3(i.t, i.params.w)).rgb;
-        return float4(art * coverage, coverage);
+        float4 art = icons.Sample(atlas_sampler, float3(i.t, i.params.w));
+        // Com borda, o ícone sai recortado pelo alfa dele (`QuadList::icone_solto`).
+        if (i.border.a > 0.0) { coverage *= art.a; }
+        return float4(art.rgb * coverage, coverage);
     }
     if (i.params.z > 3.5) {
         float coverage = saturate(0.5 - d) * i.fill.a;
@@ -1034,6 +1174,12 @@ float4 shade(VSOut i) {
      * varre a capa, com a frente dela em `uv.x`. */
     if (mode < 0.5 && i.params.w > 0.5) {
         float2 p = i.t - 0.5;
+        // 3: um arco da borda, do alto no sentido do relógio; `uv.x` é a fração da volta.
+        if (i.params.w > 2.5) {
+            float ang = frac(atan2(p.x, -p.y) / 6.2831853 + 1.0);
+            float f = saturate(0.5 + d + i.params.y) * aa * i.border.a * saturate((i.uv.x - ang) * 6.2831853 * i.half_size.x + 0.5);
+            return float4(i.border.rgb * f, f);
+        }
         if (i.params.w > 1.5) {
             float k = saturate((i.t.x + i.t.y) * 0.5 / max(i.uv.x, 0.001));
             float f = k * i.fill.a * aa;
@@ -1052,7 +1198,7 @@ float4 shade(VSOut i) {
 
     float4 col;
     if (mode > 1.5 && mode < 2.5) {
-        col = float4(i.fill.rgb, i.fill.a * i.t.y);   // degradê vertical
+        col = float4(i.fill.rgb, i.fill.a * (pe ? 1.0 : i.params.w > 0.5 ? 1.0 - i.t.y : i.t.y));   // degradê vertical
     } else if (mode > 2.5) {
         // A opacidade também atravessa: é o que escurece só um lado da arte.
         col = lerp(i.fill, i.border, i.t.x);
@@ -1141,7 +1287,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         value if value==WM_APP+12 && (SESSION_TEST.with(std::cell::Cell::get) || tortura())=>{
             use input::{Kind,Direction};
             let kind=match w.0 {0=>Kind::Accept,1=>Kind::Back,2=>Kind::Alternate,3=>Kind::Search,4=>Kind::TabPrev,5=>Kind::TabNext,
-                6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,12=>Kind::FilterPrev,13=>Kind::FilterNext,14=>Kind::GuideHold,
+                6=>Kind::Move(Direction::Up),7=>Kind::Move(Direction::Down),8=>Kind::Move(Direction::Left),9=>Kind::Move(Direction::Right),10=>Kind::Menu,12=>Kind::FilterPrev,13=>Kind::FilterNext,14=>Kind::GuideHold,15=>Kind::Analogico,
                 11=>Kind::Axis{x:(l.0 as i16) as f32/32767.,y:((l.0>>16) as i16) as f32/32767.},_=>return LRESULT(0)};
             PENDING.with(|p|{let mut p=p.borrow_mut();p.bridge_test=Some(kind);
                 if w.0!=11 && l.0>0 {p.diagnostic_sequence=l.0 as u64;}});LRESULT(0)
@@ -1836,7 +1982,9 @@ unsafe fn run() -> windows::core::Result<()> {
     BACKGROUND_TEST.with(|v|v.set(background_test));
     let escondida=!background_test&&std::env::args().any(|a|a=="--minimizado");
     if escondida{ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));}
-    if background_test&&std::env::args().any(|a|matches!(a.as_str(),"--session-test-first"|"--session-test-second"|"--bridge-window"|"--notification-preview"|"--notification-json")){
+    // `--notification-seq` só grava os quadros em arquivo: nada aparece na tela.
+    let so_grava=std::env::args().any(|a|a=="--notification-seq");
+    if background_test&&std::env::args().any(|a|matches!(a.as_str(),"--session-test-first"|"--session-test-second"|"--bridge-window")||!so_grava&&matches!(a.as_str(),"--notification-preview"|"--notification-json")){
         eprintln!("Teste oculto não abre processos externos nem notificações.");
         return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
     }
@@ -1873,6 +2021,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Captura do menu com a conta: só vale junto de --shot.
     let mut simulate_debrid = false;
     let mut preview_game: Option<u32> = None;
+    let mut preview_nome: Option<String> = None;
     let mut open_downloads = false;
     /* Quantas tarefas sinteticas encher a tela de downloads. Zero e o normal. */
     let mut fila_falsa = 0usize;
@@ -1928,6 +2077,11 @@ unsafe fn run() -> windows::core::Result<()> {
             "--home" => open_home=true,
             "--midia" => midia_inicial = args.next().and_then(|v| v.parse().ok()),
             "--xbox-foco" => { args.next(); }
+            "--bloco" => { open_settings=true; args.next(); }
+            "--fila-foco" | "--cartao" => { args.next(); }
+            // O jogo da ficha pelo nome, para quem não tem número do Xbox.
+            "--preview-nome" => { preview_nome = args.next(); open_detail = true; }
+            "--loja" | "--bib" => { open_library=true; args.next(); }
             "--home-prateleira" => { open_home=true; home_shelf=args.next().and_then(|v|v.parse().ok()); }
             "--quick-menu" => open_quick=true,
             "--library" => open_library=true,
@@ -2718,7 +2872,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 8, // O cbuffer conta em blocos de 16 bytes.
+                    Num32BitValues: 12, // O cbuffer conta em blocos de 16 bytes.
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -3103,7 +3257,8 @@ unsafe fn run() -> windows::core::Result<()> {
     mem_mark("arte do console");
     let mut hero_array = cover_array::CoverArray::fixed(&device,
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 8 },
-        4, layout::HERO_W, layout::HERO_H)?;
+        // Quatro da ficha e do foco, e as da loja do Xbox: a casa inteira ou as capturas.
+        16, layout::HERO_W, layout::HERO_H)?;
     let hero_cache = sources::hero_cache(&std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine"));
     // A arte da ficha também vem pela thread de leitura: 762 KB lidos no quadro do clique
     // custavam 1,4 ms. Duas vagas: a do jogo aberto e a do jogo em foco.
@@ -3274,7 +3429,16 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut capas_tela = (usize::MAX, 0u32, 0usize, 0usize);
     let mut capas_home = [u32::MAX; console_layout::PRATELEIRA];
     let mut xbox_foco = std::env::args().skip_while(|a| a != "--xbox-foco").nth(1);
+    let mut loja_foco = std::env::args().skip_while(|a| a != "--loja").nth(1);
+    let mut loja_parte: Option<String> = None;
+    let mut bib_foco = std::env::args().skip_while(|a| a != "--bib").nth(1);
+    let (mut loja_quadros, mut loja_abriu, loja_desde) = (None, 0u64, Instant::now());
+    // A loja do Xbox: a thread das artes dela, e o que já foi pedido à placa.
+    let mut artes_loja_srv: Option<artes_loja::Servico> = None;
+    let mut artes_loja_pedidas: Vec<artes_loja::Arte> = Vec::new();
+    let mut capas_loja: Vec<u32> = Vec::new();
     let mut capas_grupos: Vec<(listas::Prateleira, Vec<u32>)> = Vec::new();
+    let mut capas_faixa: Vec<u32> = Vec::new();
     /* AS CAPAS DA ABA RECOMP: os endereços já pedidos ao cache (vazio: pedir de novo). */
     let mut recomp_capas_tela: Vec<String> = Vec::new();
     let mut recomp_capas_baixando: std::collections::HashSet<String> = Default::default();
@@ -3301,7 +3465,7 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.console.selected = std::env::args().skip_while(|a| a != "--tarefas-sel").nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
     }
     // Captura do menu rápido com um jogo de ReShade aberto (`--shot ... --quick-menu --overlay-exemplo`).
-    if open_quick && shot.is_some() && std::env::args().any(|a| a == "--overlay-exemplo") { ui.running_name="Sekiro™: Shadows Die Twice".into(); ui.overlay_jogo=true; ui.console.selected=console_model::quick_index(console_model::QuickItem::Overlay); }
+    if open_quick && shot.is_some() && std::env::args().any(|a| a == "--overlay-exemplo") { ui.running_name="Sekiro™: Shadows Die Twice".into(); ui.overlay_jogo=true; ui.console_clock="15:10".into(); ui.home_running=0; ui.controle_bateria=Some(bateria_controle::Bateria{porcento:60,carregando:false}); ui.console.selected=console_model::quick_index(console_model::QuickItem::Overlay); }
     ui.console_art = console_ready;
     ui.controller_art = controller_art_ready;
     /* Sem movimento quando a pessoa desligou animacoes no Windows, e nas
@@ -3315,6 +3479,14 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.animations_always = preferences.animations_always;
     ui.abertura = preferences.abertura;
     ui.notificacao = toast_estilos::Estilo::de_chave(&preferences.notificacao);
+    // Os instalados há pouco, para a fila do tema Xbox: a data é a da pasta do jogo. A das
+    // ROMs é a pasta do emulador inteiro, e não diz nada.
+    if !sample_library {
+        let mut datados: Vec<(std::time::SystemTime, &str)> = installed.iter().filter(|g| g.store != installed::Store::Classics && !g.target.is_empty())
+            .filter_map(|g| Some((std::fs::metadata(&g.install_dir).and_then(|m| m.created()).ok()?, g.target.as_str()))).collect();
+        datados.sort_by(|a, b| b.0.cmp(&a.0));
+        ui.instalados = datados.into_iter().take(24).map(|d| d.1.to_owned()).collect();
+    }
     let social_rolando: Option<usize> = std::env::args().skip_while(|a| a != "--social-rolando").nth(1).and_then(|v| v.parse().ok());
     let bancada = shot.is_some() || background_test || console_test || frame_limit.is_some();
     ui.motion.reduced = match std::env::var("VITRINE_MOTION").as_deref() {
@@ -3410,6 +3582,7 @@ unsafe fn run() -> windows::core::Result<()> {
         None => ui.sound_on = false,
     }
     ui.ordem_catalogo = listas::Ordem::de_chave(&preferences.ordem_catalogo);
+    xboxish::usar_ordem(&mut ui, xboxish::OrdemDaBiblioteca::de_chave(&preferences.ordem_biblioteca));
     // `--tema ps5ish`: só nas capturas e bancadas, sem gravar.
     let tema_pedido = std::env::args().skip_while(|a| a != "--tema").nth(1);
     // `--ps5-video micro|trailer`: idem, o vídeo de fundo do PS5ish.
@@ -3419,7 +3592,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut ordem_aplicada = ui.ordem_catalogo;
     let mut order = lib.sorted_by_title();
     console_layout::refresh_home(&mut ui,&lib,&order);
-    let mut visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+    let mut visible = filtrar(&lib, &order, &ui);
     boot_mark("biblioteca ordenada");
 
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
@@ -3716,6 +3889,8 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.settings_action = linha;
             ui.settings_focus = settings_screen::Focus::Actions;
         }
+        // Só nas capturas: o foco num bloco da entrada das Configurações do Xbox.
+        if let Some(onde) = std::env::args().skip_while(|a| a != "--bloco").nth(1) { xboxish::ajustes_por_captura(&mut ui, &onde); }
     }
     /* TESTE DO AVISO DE DOWNLOAD DO PERFIL (captura): VITRINE_TESTE_AVISO_PERFIL=42 finge
      * o download em 42%; "fim" mostra o "Perfil baixado". Reaplicado a cada retrato do Xbox. */
@@ -3968,11 +4143,18 @@ unsafe fn run() -> windows::core::Result<()> {
     /* CAPTURAS DO CONTROLE DA TELA DE AMIGOS (só com --shot, junto de um exemplo):
      * `--social-lista` deixa o foco na lista, `--social-trilha` na trilha das
      * abas e `--social-menu` abre o menu de ações do que estiver em foco. */
+    // `--amigos-exemplo` (só com --shot): amigos do Xbox inventados, na tela ou no guia.
+    let amigos_exemplo = shot.is_some() && std::env::args().any(|a| a == "--amigos-exemplo");
+    if amigos_exemplo { xboxish::amigos_de_exemplo(&mut ui); }
     if shot.is_some() && ui.screen == layout::Screen::Social {
         if std::env::args().any(|a| a == "--social-lista" || a == "--social-trilha") {
             ui.social.no_chat = false;
             ui.social.selecionando = false;
             ui.social.na_trilha = std::env::args().any(|a| a == "--social-trilha");
+        }
+        // `--no-guia conversas|nova|amigos|outra`: a mesma tela nos painéis do guia do Xbox.
+        if let Some(onde) = std::env::args().skip_while(|a| a != "--no-guia").nth(1) {
+            xboxish::conversas_por_captura(&mut ui, &onde);
         }
         if std::env::args().any(|a| a == "--social-menu") {
             ui.social.menu = social_menu(&ui);
@@ -4000,6 +4182,19 @@ unsafe fn run() -> windows::core::Result<()> {
         };
         let (a, b, eu) = (degrade(640, 360, 90, 200), degrade(640, 480, 200, 110), degrade(640, 360, 128, 128));
         discord_video::publicar(discord_video::compor(&[&a, &b], Some(&eu)));
+    }
+    // Teste: as caixas do canto (a party e o aviso do Windows) e as janelas de fora.
+    if std::env::args().any(|a| a == "--party-exemplo") {
+        (ui.party.fase, ui.party.membros) = (party_xbox::Fase::Conectada, Vec::new());
+        ui.aviso_janela = "Instalador de exemplo".into();
+    }
+    if std::env::args().any(|a| a == "--ponte-exemplo") {
+        let l = |id, name: &str, action, checked| bridge_model::Row { id, name: name.into(), automation_id: String::new(), action, password: false, checked };
+        use bridge_model::Action as B;
+        ui.screen = layout::Screen::UiBridge;
+        ui.bridge.snapshot = bridge_model::Snapshot { target: bridge_model::Target { exe: "C:/Jogos/launcher.exe".into(), title: "Launcher de exemplo".into(), ..Default::default() },
+            rows: vec![l(0, "Jogar", B::Invoke, false), l(1, "Abrir em tela cheia", B::Toggle, true), l(2, "Nome do jogador", B::Edit, false), l(3, "Configurações", B::Expand, false), l(4, "Sair", B::Invoke, false)], ..Default::default() };
+        ui.bridge.selected = 1;
     }
     // Teste: o painel do login do Xbox com um código de exemplo.
     if std::env::args().any(|a| a == "--login-xbox-exemplo") {
@@ -4102,7 +4297,7 @@ unsafe fn run() -> windows::core::Result<()> {
     }
     // CLI preview tabs and the optional search keyboard must also filter the
     // initial list, before a worker happens to publish its first snapshot.
-    visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+    visible = filtrar(&lib, &order, &ui);
     // O ultimo retrato da conta, guardado para reapontar as capas quando uma
     // fatia nova sobe sem que a biblioteca tenha mudado.
     let mut xbox_games: Option<Vec<xbox::Entry>> = None;
@@ -4188,11 +4383,18 @@ unsafe fn run() -> windows::core::Result<()> {
         .do_xbox(ui.tema.estilo_xbox()).com_video(intro_de_fora, no_ps5);
     ui.pacote = pacote_tema::resumo(ui.tema);
     if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(ui.tema)); }
-    let (pacote_tx, pacote_rx) = std::sync::mpsc::channel::<(temas::Tema, Result<String, String>, bool)>();
+    let (pacote_tx, pacote_rx) = std::sync::mpsc::channel::<(temas::Tema, Result<String, String>)>();
     /* OS SONS E A MÚSICA DO PS5ISH (ver `sound::DoTema` e `musica.rs`): onde o foco estava no
      * último quadro, para tocar só quando ele muda, como o Playnite. */
     let mut som_foco = ps5ish::foco_do_som(&ui);
     let mut som_tela = ui.screen;
+    // Os do tema Xbox (ver `sons_xbox.rs`): a tela no último som decidido, e o que se apertou desde então.
+    let mut som_retrato: Option<sons_xbox::Retrato> = None;
+    let mut som_gestos = sons_xbox::Gestos::default();
+    let mut som_guia = false;
+    let mut som_a_vista = Instant::now();
+    let mut som_banner: Option<Instant> = None;
+    let mut som_no_grupo = Instant::now();
     let mut musica: Option<musica::Musica> = None;
     let musica_pode = !console_test && !background_test && shot.is_none() && frame_limit.is_none();
     let mut boot_array: Option<cover_array::CoverArray> = None;
@@ -4272,6 +4474,7 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(p) = std::env::args().skip_while(|a| a != "--recomp-filtro").nth(1) { ui.recomp_filtro = p; ui.recomp_sel = 0; }
         if std::env::args().any(|a| a == "--recomp-aviso") { ui.recomp_aviso = true; }
         // `--recomp-ajustes`: a captura com os ajustes do port em foco abertos.
+        if std::env::args().any(|a| a == "--recomp-ajustes-exemplo") { ui.recomp_ajustes = Some(recomp::FolhaAjustes::de_exemplo()); }
         if std::env::args().any(|a| a == "--recomp-ajustes") {
             if let Some(l) = ui.recomp.jogos.get(ui.recomp_sel).cloned() { recomp_screen::abrir_ajustes(&mut ui, &l); }
         }
@@ -4308,6 +4511,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut preview_sent = false;
     // Configurações → Notificações → Testar: uma conquista de exemplo no próximo quadro.
     let mut testar_notificacao = false;
+    let mut galeria_tentou = false;
     // Jogos do Xbox → appid da Steam, achados pelo nome (ficha, arte e galeria).
     let mut nomes_steam: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     // As fichas do LaunchBox dos jogos que a Steam não tem (ver `launchbox_fichas`), e os já pedidos.
@@ -4341,6 +4545,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut miniaturas=alternar::Miniaturas::default();
     // O gerenciador de tarefas e a lista de apps da barra da troca (ver `painel_pc`).
     let painel_pc_srv=painel_pc::Servico::iniciar();
+    let mut apps_pedidos = false;
     if shot.is_some() && ui.console.page==console_model::Page::Apps {painel_pc_srv.apps();}
     // A linha em foco (e o "Encerrar?" armado) das capturas: só dá para pôr quando a lista chega.
     let mut foto_sel:Option<(usize,bool)>=if shot.is_some()&&matches!(ui.console.page,console_model::Page::Tarefas|console_model::Page::Apps){
@@ -4447,6 +4652,37 @@ unsafe fn run() -> windows::core::Result<()> {
     while running {
         if BENCH_FIM.load(std::sync::atomic::Ordering::Acquire) { break; }
         if frame == 0 { boot_mark("laco: inicio"); }
+        /* OS SONS DO TEMA XBOX SAEM AQUI, NO COMEÇO DA VOLTA, e não lá embaixo com os outros:
+         * várias telas (Configurações, a ficha) só fazem o que o A pediu depois daquele ponto,
+         * e o painel que ele abre só existe no fim da volta. Aqui já se vê o resultado inteiro
+         * do gesto, e um gesto dá um som só, como no console. */
+        if ui.tema == temas::Tema::Xbox || ui.notificacao.do_xbox() { sons_xbox::carregar(); }
+        if ui.tema.do_360() && shot.is_none() { dashx::carregar_sons(ui.tema); }
+        if (no_console(&ui, sound.as_ref()) || no_360(&ui, sound.as_ref())) && shot.is_none() {
+            let agora = xboxish::ouvido(&ui);
+            let g = std::mem::take(&mut som_gestos);
+            // O menu pedido por cima do jogo conta antes de o Windows terminar de mostrá-lo.
+            if VISIVEL.with(std::cell::Cell::get) || DASHBOARD_REQUESTED.with(std::cell::Cell::get) || background_test {
+                som_a_vista = Instant::now();
+            } else if som_a_vista.elapsed().as_millis() > 500 {
+                // Escondida, a tela se arruma sozinha (o jogo abriu, o guia fechou): em silêncio.
+                som_retrato = None;
+            }
+            if let (Some(antes), Some(engine)) = (som_retrato.replace(agora), sound.as_ref()) {
+                if let Some(som) = sons_xbox::decidir(&antes, &agora, g) {
+                    // O teste escondido só anota: não faz barulho no PC de ninguém.
+                    if background_test { eprintln!("som: {som:?}"); } else { som_do_tema(engine, &ui, som, &antes, &agora, som_guia); }
+                }
+            }
+            som_guia = dash360::no_guia(&ui);
+            let banner = ui.social.banner.as_ref().map(|b| b.2);
+            if banner.is_some() && banner != som_banner {
+                if let Some(engine) = sound.as_ref() { som_do_tema(engine, &ui, sons_xbox::Som::Mensagem, &agora, &agora, som_guia); }
+            }
+            som_banner = banner;
+        } else {
+            (som_retrato, som_gestos) = (None, Default::default());
+        }
         // A Vitrine roda elevada e o teste não: sem isto o Windows barra a mensagem dele.
         if frame == 0 && tortura() { let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP + 10, MSGFLT_ALLOW, None); }
         if let Some(inbox) = cli_inbox.as_mut() {
@@ -4455,7 +4691,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 Err(error) => { eprintln!("CLI: {error}"); cli_inbox=None; },
             }
         }
-        let filters_before = (ui.source_filter, ui.mode, ui.console_classicos);
+        let filters_before = (ui.source_filter, ui.mode, ui.console_classicos, xboxish::escolha_da_biblioteca(&ui));
+        let busca_antes = ui.query.clone();
         /* AS TELAS DIVIDIDAS ENTRE DUAS PESSOAS: o "jogo da TV sem foco" com um jogo aberto.
          * A opção ligada sozinha não basta: sem jogo, as telas são todas de quem está aqui. */
         let dividida = ui.games_background && active_game.is_some();
@@ -4733,7 +4970,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
             if ui.audio!=snapshot {ui.audio=snapshot;if ui.screen==layout::Screen::Console{dirty=true;}}
         }
-        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings|layout::Screen::Library|layout::Screen::Downloads) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
+        if (Instant::now()>=clock_at || CONSOLE_MINUTE.with(|v|v.get()==u32::MAX)) && (xboxish::na_pilha(&ui) || matches!(ui.screen,layout::Screen::Console|layout::Screen::Settings|layout::Screen::Library|layout::Screen::Downloads)) && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere) {
             let now=windows::Win32::System::SystemInformation::GetLocalTime();
             clock_at=Instant::now()+std::time::Duration::from_millis(wake::next_minute_ms(now.wSecond,now.wMilliseconds));
             // No formatting/allocation unless the displayed minute changes.
@@ -4745,40 +4982,29 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Ok(result)=power_rx.try_recv(){
             ui.console.busy=false;ui.console.confirm_yes=false;
             ui.console.message=match result {Ok(())=>"Pedido enviado ao Windows. Se um aplicativo cancelar, você pode tentar novamente.".into(),Err(e)=>e};dirty=true;
+            if ui.screen==layout::Screen::SystemPanel{ui.system.snapshot.message=ui.console.message.clone();}
         }
 
         while let Some(snapshot)=capture.poll(){ui.capture=snapshot;dirty=true;}
         if let Some(pronta) = arte_srv.as_ref().and_then(arte_cheia::Servico::pronta) { arte_espera = Some(pronta); }
         if arte_espera.is_some() { dirty = true; }
         if let Some(novos) = precos_srv.as_ref().and_then(precos::Servico::novos) { ui.precos.extend(novos); dirty = true; }
-        if let Ok((tema, feito, musica_mudou)) = pacote_rx.try_recv() {
+        if let Ok((tema, feito)) = pacote_rx.try_recv() {
             if tema == ui.tema {
                 ui.pacote = pacote_tema::resumo(tema);
                 if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(tema)); }
-                // A música nova do pacote fica no mesmo caminho da antiga: sem isto, a antiga
-                // seguia tocando (da memória do leitor) até reabrir o Tungsten. Só quando o
-                // arquivo mudou de fato: cancelar a escolha ou um pacote só de sons não a recomeça.
-                if musica_mudou { musica = None; }
             }
             ui.pacote.ocupado = false;
             ui.pacote.recado = feito.unwrap_or_else(|e| e);
             dirty = true;
         }
-        /* A MÚSICA DO TEMA (a do PS5ish, ou a do pacote do Xbox 360): toca com o tema e o som
-         * ligados, e pausa com a janela fora de foco (um jogo aberto), como o
-         * `MuteInBackground` do Playnite. Outra música (outro tema, outro pacote) recomeça. */
-        let fonte_da_musica = match ui.tema {
-            temas::Tema::Ps5ish => Some(musica::Fonte::Embutida),
-            temas::Tema::Xbox360 if ui.pacote.ligado => ui.pacote.musica.clone().map(musica::Fonte::Arquivo),
-            _ => None,
-        };
-        match fonte_da_musica.filter(|_| musica_pode && ui.sound_on) {
-            Some(fonte) => {
-                if musica.as_ref().is_some_and(|m| *m.fonte() != fonte) { musica = None; }
-                let na_frente = console_guard::foreground_root() == hwnd;
-                if na_frente || musica.is_some() { musica.get_or_insert_with(|| musica::Musica::de(fonte)).querer(na_frente); }
-            }
-            None => musica = None,
+        /* A MÚSICA DO PS5ISH: toca com o tema e o som ligados, e pausa com a janela fora de foco
+         * (um jogo aberto), como o `MuteInBackground` do Playnite. */
+        if ui.tema == temas::Tema::Ps5ish && musica_pode && ui.sound_on {
+            let na_frente = console_guard::foreground_root() == hwnd;
+            if na_frente || musica.is_some() { musica.get_or_insert_with(musica::Musica::nova).querer(na_frente); }
+        } else {
+            musica = None;
         }
         /* DADOS NOVOS DAS LISTAS não embaralham a grade na mão de quem está andando nela:
          * esperam quatro segundos sem toque. */
@@ -4812,7 +5038,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                     covers_dirty = true;
                     order = lib.sorted_by_title();
-                    visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                    visible = filtrar(&lib, &order, &ui);
                     reencontrar_foco(&mut ui, &lib, &visible, marcas);
                     console_layout::refresh_home(&mut ui, &lib, &order);
                 }
@@ -4874,6 +5100,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.recomp_oferta = 0;
                     recomp_ofertas_de = chave;
                     // Para a captura de tela (`--shot`): a folha de baixar já aberta.
+                    if shot.is_some() && std::env::args().any(|a| a == "--recomp-baixar-exemplo") {
+                        ui.recomp_ofertas = (1..8).map(|k| layout::CatalogueOption { source: "Fonte de exemplo".into(), title: format!("Jogo do port (USA) [opção {k}]"), size: format!("{k},4 GB"), date: "17/12/2026".into(), uri: String::new() }).collect();
+                        ui.recomp_baixar = true;
+                    }
                     if shot.is_some() && !ui.recomp_ofertas.is_empty() && std::env::args().any(|a| a == "--recomp-baixar") { ui.recomp_baixar = true; }
                     dirty = true;
                 }
@@ -4904,7 +5134,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if !art.is_empty(){sources.send(sources::Command::Covers(art));}
                     covers_dirty=true;
                     let marcas=marcar_foco(&ui,&lib,&visible);
-                    lib=updated;order=lib.sorted_by_title();visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(ui.source_filter),layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                    lib=updated;order=lib.sorted_by_title();visible=filtrar(&lib, &order, &ui);
                     reencontrar_foco(&mut ui,&lib,&visible,marcas);console_layout::refresh_home(&mut ui,&lib,&order);
                     if !snapshot.rows.is_empty()||!snapshot.message.is_empty(){ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;}
                 },
@@ -4914,9 +5144,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     // Entrou no RetroAchievements pela ficha: o recado aparece lá, e a lista é pedida de novo.
                     if std::mem::take(&mut retro_login){ui.retro_recado=snapshot.message.clone();retro_pedido=None;}
                     let snapshot=if snapshot.page==system_panel::Page::Remote{remote_last.clone().unwrap_or(snapshot)}else{snapshot};
-                    let key=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.key.clone());
-                    ui.system.selected=key.and_then(|key|snapshot.rows.iter().position(|r|r.key==key)).unwrap_or(0);
-                    ui.system.snapshot=snapshot;ui.system.busy=false;
+                    ui.system.trocar(snapshot);
                 },
                 Event::Message(page,message)=>if ui.system.page==page{if std::mem::take(&mut retro_login){ui.retro_recado=message.clone();}ui.system.snapshot.message=message;ui.system.busy=false;},
                 Event::DisplayFinished(kept,message)=>{
@@ -4929,9 +5157,7 @@ unsafe fn run() -> windows::core::Result<()> {
         while let Some(snapshot)=remote.as_ref().and_then(|r|r.poll()){
             dirty=true;
             if ui.system.page==system_panel::Page::Remote{
-                let key=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.key.clone());
-                ui.system.selected=key.and_then(|key|snapshot.rows.iter().position(|r|r.key==key)).unwrap_or(0);
-                ui.system.snapshot=snapshot.clone();ui.system.busy=false;
+                ui.system.trocar(snapshot.clone());
             }
             remote_last=Some(snapshot);
         }
@@ -4973,7 +5199,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     for i in 0..lib.len(){if let Some(p)=ui.play_history.get(lib.target(i)){
                         lib.last_played[i]=p.last_played;lib.minutes[i]=lib.minutes[i].max((p.seconds/60).min(u32::MAX as u64) as u32);
                     }}
-                    visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(ui.source_filter),layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                    visible=filtrar(&lib, &order, &ui);
                     if let Some(i)=selected_game{ui.selected=visible.iter().position(|&v|v==i).unwrap_or(0);}
                     if let Some(i)=detail_game{ui.detail=visible.iter().position(|&v|v==i).unwrap_or(0);}
                     console_layout::refresh_home(&mut ui,&lib,&order);
@@ -5469,7 +5695,7 @@ unsafe fn run() -> windows::core::Result<()> {
         /* Na captura, a prévia fica só no quadro. A janela própria da notificação (swap chain de
          * composição) derruba o dispositivo com DXGI_ERROR_ACCESS_DENIED no Windows 26300 assim que
          * a janela principal já apresentou no mesmo processo: reproduzido numa sonda mínima. */
-        if preview_notification && !preview_sent && shot.is_none() { earned_events.push(preview_earned.clone()); preview_sent = true; }
+        if preview_notification && !preview_sent && shot.is_none() && sequencia.is_none() { earned_events.push(preview_earned.clone()); preview_sent = true; }
         if std::mem::take(&mut testar_notificacao) {
             testes_feitos += 1;
             // Um ícone de verdade quando a ficha aberta tem conquistas; senão, o troféu.
@@ -5477,6 +5703,19 @@ unsafe fn run() -> windows::core::Result<()> {
             earned_events.push(achievement_watch::Earned { key: format!("teste-{testes_feitos}"), title: "Primeira vitória".into(),
                 description: "Assim o Tungsten avisa uma conquista nova.".into(), icon_url: icone, xbox_title: None,
                 xbox_account: String::new(), xbox_confirmed: true, gamerscore: 25 });
+        }
+        // A sequência gravada usa as figuras, que sobem com a camada; ela mesma não aparece.
+        if sequencia.is_some() && achievement_overlay.is_none() {
+            achievement_overlay = Some(achievement_overlay::Overlay::new(&device,&queue,&pipeline,&root_signature,&srv_heap,notification_scale)?);
+        }
+        // A vitrine dos estilos também usa as figuras: uma tentativa por visita.
+        if !galeria_avisos::visivel(&ui) { galeria_tentou = false; }
+        else if achievement_overlay.is_none() && !galeria_tentou {
+            galeria_tentou = true;
+            match achievement_overlay::Overlay::new(&device,&queue,&pipeline,&root_signature,&srv_heap,notification_scale) {
+                Ok(overlay) => { achievement_overlay = Some(overlay); dirty = true; }
+                Err(e) => eprintln!("notificacao: {e}"),
+            }
         }
         if let Some(overlay) = achievement_overlay.as_mut() { overlay.estilo = ui.notificacao; }
         for earned in earned_events {
@@ -5494,7 +5733,12 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if let Some(overlay) = achievement_overlay.as_mut() {
             match overlay.tick(&atlas,&fonts,&mut icon_array,&icon_cache) {
-                Ok(true) => if let Some(engine) = sound.as_ref() { engine.play(sound::Cue::Launch); },
+                Ok(true) => if let Some(engine) = sound.as_ref() {
+                    // As do Xbox tocam o som delas em qualquer tema; no tema Xbox, todas.
+                    let som = if ui.notificacao == toast_estilos::Estilo::XboxDiamante { sons_xbox::Som::ConquistaRara } else { sons_xbox::Som::Conquista };
+                    let do_xbox = ui.notificacao.do_xbox() || no_console(&ui, sound.as_ref());
+                    if !(do_xbox && engine.tocar_console(som)) { engine.play(sound::Cue::Launch); }
+                },
                 Ok(false) => {}, Err(e) => { eprintln!("notificacao: {e}"); achievement_overlay = None; }
             }
         }
@@ -5533,7 +5777,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if let Some(fw) = firewall.as_ref() {
                 if firewall_ctl.acompanhar(fw) {
                     if SESSION_TEST.with(std::cell::Cell::get) { eprintln!("aviso do firewall: {:?}", fw.atual()); }
-                    if let Some(engine) = sound.as_ref() { engine.play(sound::Cue::Launch); }
+                    if let Some(engine) = sound.as_ref() { som_de_aviso(engine, &ui); }
                 }
             }
             if firewall_cartao.is_none() && firewall_ctl.ativo() {
@@ -5640,11 +5884,14 @@ unsafe fn run() -> windows::core::Result<()> {
 
         if steam_service.has_update(steam_version) { dirty = true; }
         /* OS AMIGOS DO XBOX: o retrato, e o serviço só trabalha com a tela aberta. */
-        if let Some(r) = social.poll(&mut social_versao) {
+        if let Some(r) = social.poll(&mut social_versao).filter(|_| !amigos_exemplo) {
             dirty = true;
             if ui.social.trocar(r) { icons_dirty = true; }
         }
-        if (ui.screen == layout::Screen::Social) != social_aberto {
+        // O guia do Xbox mostra os amigos sem sair dele: o serviço anda e as fotos são as deles.
+        let amigos_no_guia = xboxish::mostra_amigos(&ui);
+        if amigos_no_guia && ui.social.aba != 0 { ui.social.trocar_aba(0); icons_dirty = true; }
+        if (ui.screen == layout::Screen::Social || amigos_no_guia) != social_aberto {
             social_aberto = !social_aberto;
             social.send(if social_aberto { xbox_social::Comando::Abrir } else { xbox_social::Comando::Fechar });
             if social_aberto { icons_dirty = true; }
@@ -5661,8 +5908,19 @@ unsafe fn run() -> windows::core::Result<()> {
         /* O WHATSAPP: mesma ideia. Fechar a aba volta a contar como não lida a
          * mensagem que chega na conversa que estava aberta. */
         if let Some(e) = party.poll(&mut party_versao) {
+            if no_console(&ui, sound.as_ref()) {
+                let som = sons_xbox::do_grupo(&ui.party, &e, som_no_grupo.elapsed());
+                if som == Some(sons_xbox::Som::EntreiNoGrupo) { som_no_grupo = Instant::now(); }
+                if let (Some(som), Some(engine)) = (som, sound.as_ref()) { engine.tocar_console(som); }
+            }
             ui.party = e;
             dirty = true;
+        }
+        match ui.social.pedido_da_party.take() {
+            Some(xbox_social::Acao::PartyCriar) => party.criar(None),
+            Some(xbox_social::Acao::PartySair) => party.sair(),
+            Some(xbox_social::Acao::PartyMudo) => party.mudo(!(ui.party.mudo || ui.party.sem_mic)),
+            _ => {}
         }
         if let Some(r) = whatsapp.poll(&mut whatsapp_versao).filter(|_| !whatsapp_exemplo) {
             dirty = true;
@@ -5769,8 +6027,15 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
         }
-        // A conversa de quem está selecionado já vem carregando, sem esperar o A.
-        if social_aberto && ui.social.aba == 0 {
+        // A conversa de quem está selecionado já vem carregando, sem esperar o A. No guia do Xbox
+        // não: lá ela não está à vista, e pedida ela contaria como lida.
+        let vendo = ui.social.no_chat || (ui.screen == layout::Screen::Social && ui.social.no_guia.is_none() && ui.tema != temas::Tema::Xbox360);
+        if social_aberto && ui.social.aba == 0 && !vendo {
+            if !ui.social.retrato.conversa_com.is_empty() && ui.social.pedida != "-" {
+                ui.social.pedida = "-".into();
+                social.send(xbox_social::Comando::Conversa(String::new()));
+            }
+        } else if social_aberto && ui.social.aba == 0 {
             if let Some(p) = ui.social.selecionada() {
                 if ui.social.retrato.conversa_com != p.xuid && ui.social.pedida != p.xuid {
                     let xuid = p.xuid.clone();
@@ -5810,7 +6075,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 let marcas = marcar_foco(&ui, &lib, &visible);
                 lib = nova;
                 order = lib.sorted_by_title();
-                visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                visible = filtrar(&lib, &order, &ui);
                 reencontrar_foco(&mut ui, &lib, &visible, marcas);
                 let capas: Vec<String> = loja_produtos.iter().map(|p| p.capa.clone()).filter(|c| !c.is_empty()).collect();
                 if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
@@ -5943,7 +6208,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 let marcas = marcar_foco(&ui, &lib, &visible);
                 lib = nova;
                 order = lib.sorted_by_title();
-                visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                visible = filtrar(&lib, &order, &ui);
                 reencontrar_foco(&mut ui, &lib, &visible, marcas);
                 if !capas.is_empty() { sources.send(sources::Command::Covers(capas)); }
                 covers_dirty = true;
@@ -5981,7 +6246,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             lib.set_cover_key(i, &jogo.cover_url);
                             lib.set_target(i, &jogo.target);
                             order = lib.sorted_by_title();
-                            visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                            visible = filtrar(&lib, &order, &ui);
                             reencontrar_foco(&mut ui, &lib, &visible, marcas);
                             sources.send(sources::Command::Covers(vec![jogo.cover_url]));
                             covers_dirty = true;
@@ -6023,7 +6288,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
         }
         // A abertura anima a cada quadro até sumir.
-        if abertura.ativa() { dirty = true; }
+        if abertura.ativa() { dirty = true; ui.blades.de_novo(); }
         // Um botão esperando a vez: o laço não dorme com ele na mão.
         if adiado.is_some() { dirty = true; }
         if !dirty {
@@ -6045,7 +6310,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
         }
         // A capa em foco completou os três segundos e o jogo tem trailer: é hora do vídeo.
-        let preview_pendente = ui.screen == layout::Screen::Library && ui.focus == Focus::Grid && ultimo_foco > 0
+        let preview_pendente = ui.screen == layout::Screen::Library && ui.focus == Focus::Grid && ultimo_foco > 0 && !xboxish::na_casa(&ui)
             && ui.grid_preview.is_none() && fichas.get(&ultimo_foco).is_some_and(|i| !i.trailer.is_empty());
         if preview_pendente && foco_desde.elapsed() >= PREVIEW_DEPOIS {
             dirty = true;
@@ -6064,7 +6329,8 @@ unsafe fn run() -> windows::core::Result<()> {
             /* O ANEL DO PS5ISH NÃO PARA DE GIRAR: sessenta quadros por segundo com a tela
              * à vista, e só no minuto depois do último botão, para uma TV parada não
              * segurar a placa acordada. */
-            if ps5ish::vivo(&ui) && VISIVEL.with(std::cell::Cell::get) && ultimo_botao.elapsed().as_secs() < 60 {
+            if VISIVEL.with(std::cell::Cell::get) && ((ps5ish::vivo(&ui) || dash360::vivo(&ui)) && ultimo_botao.elapsed().as_secs() < 60
+                || galeria_avisos::visivel(&ui) && ui.galeria.viva) {
                 let vez = anel_em + std::time::Duration::from_millis(16);
                 if now >= vez { anel_em = now; dirty = true; continue; }
                 wait.at(Some(vez));
@@ -6205,7 +6471,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let fora: Vec<HWND> = game_window.iter().map(bridge_win::hwnd).collect();
             let novo = if livre { aviso::por_cima(hwnd, &fora) } else { None };
             let rotulo = novo.as_ref().map(aviso::Aviso::rotulo).unwrap_or_default();
-            if ui.aviso_janela != rotulo {
+            if ui.aviso_janela != rotulo && shot.is_none() {
                 if SESSION_TEST.with(std::cell::Cell::get) { eprintln!("aviso por cima: {:?}", novo); }
                 ui.aviso_janela = rotulo;
                 dirty = true;
@@ -6328,6 +6594,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 input::Kind::TabNext => pending.tab_next = true,
                 input::Kind::FilterPrev => pending.filter_prev = true,
                 input::Kind::FilterNext => pending.filter_next = true,
+                input::Kind::Analogico => pending.l3 = true,
                 input::Kind::Pagina(desce) => if desce { pending.pagina_baixo += 1 } else { pending.pagina_cima += 1 },
                 // O eixo bruto só interessa para rolagem contínua, que ainda
                 // não existe; contá-lo como movimento faria a seleção correr.
@@ -6357,7 +6624,7 @@ unsafe fn run() -> windows::core::Result<()> {
         for (botao, _) in botao_bancada.iter().filter(|g| g.1 == frame) {
             match botao.as_str() {
                 "cima" => pending.up += 1, "baixo" => pending.down += 1, "esquerda" => pending.left += 1, "direita" => pending.right += 1,
-                "a" => pending.accept = true, "b" => pending.back = true, "x" => pending.favorite = true,
+                "a" => pending.accept = true, "b" => pending.back = true, "x" => pending.favorite = true, "y" => pending.toggle_search = true,
                 "lb" => pending.tab_prev = true, "rb" => pending.tab_next = true, "lt" => pending.filter_prev = true, "rt" => pending.filter_next = true,
                 _ => eprintln!("--botao: não conheço \"{botao}\""),
             }
@@ -6462,6 +6729,15 @@ unsafe fn run() -> windows::core::Result<()> {
          * voltar ficavam mudos nelas. (andou, confirmou, voltou, trocou de aba) */
         let som_apertos = (pending.up + pending.down + pending.left + pending.right > 0, pending.accept, pending.back,
             pending.tab_next || pending.tab_prev || pending.filter_next || pending.filter_prev);
+        let gatilho = pending.filter_next || pending.filter_prev || pending.pagina_cima + pending.pagina_baixo > 0;
+        som_gestos.somar(sons_xbox::Gestos {
+            andou: som_apertos.0 || gatilho,
+            lado: pending.left + pending.right > 0 || gatilho,
+            // Com o teclado na tela, o X, o Y e o analógico apertado também são teclas.
+            confirmou: pending.accept || (ui.keyboard.is_some() && (pending.favorite || pending.toggle_search || pending.l3)),
+            voltou: pending.back,
+            aba: pending.tab_next as i8 - pending.tab_prev as i8,
+        });
         /* LB+RB COM UM AVISO DO WINDOWS POR CIMA: fecha o aviso, e nada mais. O segundo
          * aperto no mesmo aviso (ele ignorou o pedido) insiste. */
         if close_popup && launcher_stage.is_none() && ui.screen != layout::Screen::UiBridge && !bridge.fallback() {
@@ -6618,6 +6894,8 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.pc.pedido_em=Some(Instant::now());
             painel_pc_srv.tarefas();
         }
+        // As abas de vídeo, música e aplicativos do 360 mostram os programas do PC: uma leitura.
+        if ui.tema.do_360() && !apps_pedidos { apps_pedidos = true; if ui.pc.apps.is_empty() { painel_pc_srv.apps(); } }
         for chegou in painel_pc_srv.chegou() {
             match chegou {
                 painel_pc::Chegou::Tarefas(mut r)=>{
@@ -6659,6 +6937,21 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
             }
         }
+        /* CHAMADA TOCANDO, EM QUALQUER TELA: A atende e B recusa, antes da tela ver os
+         * botões (o Início e os painéis gastam o controle logo abaixo, e ali o A abria o
+         * jogo em vez de atender). O resto do controle continua com a tela; no tema Xbox a
+         * chamada é uma pergunta com botões, e os lados andam neles. */
+        if ui.social.chamada.fase == whatsapp::Fase::Chegando && ui.keyboard.is_none() {
+            let no_xbox = ui.tema == temas::Tema::Xbox;
+            let atende = if pending.back && !pending.accept { Some(false) }
+                else if no_xbox { xboxish::responder(&mut ui, pending.left, pending.right, pending.accept).map(|t| t == xboxish::Tecla::A) }
+                else { pending.accept.then_some(true) };
+            if let Some(sim) = atende {
+                if ui.social.chamada.discord { discord.send(if sim { discord::Comando::Atender } else { discord::Comando::Recusar }); }
+                else { whatsapp.send(if sim { whatsapp::Comando::Atender } else { whatsapp::Comando::Recusar }); }
+            }
+            if no_xbox || atende.is_some() { pending = Pending { quit: pending.quit, test_switch: pending.test_switch, ..Default::default() }; }
+        }
         if ui.screen==layout::Screen::UiBridge && ui.keyboard.is_none() && ui.bridge.stage.is_none() {
             bridge_input(&pending,&mut ui,&bridge,&sessions,last_game.as_ref(),hwnd);
             pending=Pending {quit:pending.quit,..Default::default()};
@@ -6673,7 +6966,11 @@ unsafe fn run() -> windows::core::Result<()> {
         if ui.screen==layout::Screen::Console {
             /* A LISTA DE CONQUISTAS DO MENU RÁPIDO ROLA DE FILEIRA EM FILEIRA, com a
              * mesma conta da ficha (três por fileira, quantas couberem). */
-            if ui.console.page==console_model::Page::Achievements && (pending.up>0||pending.down>0) {
+            if ui.tema==temas::Tema::Xbox && ui.console.page==console_model::Page::Achievements {
+                xboxish::andar_nas_conquistas(&mut ui,pending.up,pending.down);
+            } else if ui.tema==temas::Tema::Xbox360 && ui.console.page==console_model::Page::Achievements {
+                x360_paginas::passo_das_conquistas(&mut ui,&pending);
+            } else if ui.console.page==console_model::Page::Achievements && (pending.up>0||pending.down>0) {
                 let fim = ui.achievements.len().div_ceil(3).saturating_sub(ui.achievement_rows_fit.get().max(1));
                 ui.achievement_row = ui.achievement_row.min(fim).saturating_add(pending.down as usize).saturating_sub(pending.up as usize).min(fim);
                 dirty=true;
@@ -6681,16 +6978,18 @@ unsafe fn run() -> windows::core::Result<()> {
             if console_action==console_model::Action::None {
                 // Na troca e nas páginas da barra dela, o Menu não abre as Configurações.
                 let na_troca=matches!(ui.console.page,console_model::Page::Switcher|console_model::Page::Tarefas|console_model::Page::Apps);
-                let entrada=console_model::Input{
+                let mut entrada=console_model::Input{
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
-                    tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,filter_prev:pending.filter_prev,filter_next:pending.filter_next,windows:ui.janelas.len(),
+                    tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,y:pending.toggle_search,filter_prev:pending.filter_prev,filter_next:pending.filter_next,pagina_cima:pending.pagina_cima,pagina_baixo:pending.pagina_baixo,windows:ui.janelas.len(),
                     linhas:painel_pc::linhas(&ui),
                 };
-                console_action=if ui.tema==temas::Tema::Xbox360&&ui.console.page==console_model::Page::Home{
-                    // O Start do 360 é o "Opções do jogo" do cartão em foco (no Menu, os ajustes).
-                    x360::chegar(&mut ui);
-                    let aberto=active_game.is_some()&&ui.home_running!=u32::MAX&&x360::jogo_em_foco(&ui)==Some(ui.home_running);
-                    x360::passo(&mut ui,entrada,pending.settings,aberto)
+                xboxish::entrada_da_pagina(&ui,&mut entrada);
+                xboxish::entrada_da_pergunta(&mut ui,&mut entrada);
+                console_action=if ui.tema.do_360()&&ui.console.page==console_model::Page::Home{
+                    // O Start do 360 abre a página do jogo em foco (noutro bloco, os ajustes).
+                    dash360::chegar(&mut ui);
+                    let aberto=active_game.is_some()&&ui.home_running!=u32::MAX&&dash360::jogo_em_foco(&ui)==Some(ui.home_running);
+                    dash360::passo(&mut ui,entrada,pending.settings,aberto)
                 }else if pending.settings&&!na_troca{console_model::Action::Settings}
                 else if ui.tema==temas::Tema::Ps5ish&&ui.console.page==console_model::Page::Home{
                     let apertou=pending.up+pending.down+pending.left+pending.right>0||pending.accept||pending.back;
@@ -6705,8 +7004,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     xboxish::passo(&mut ui,entrada,aberto)
                 }else if ui.tema==temas::Tema::Xbox&&ui.console.page==console_model::Page::Quick{
                     xboxish::passo_do_guia(&mut ui,entrada,active_game.is_some())
-                }else if ui.tema==temas::Tema::Xbox360&&ui.console.page==console_model::Page::Quick{
-                    x360::passo_do_guia(&mut ui,entrada,active_game.is_some())
+                }else if ui.tema.do_360()&&ui.console.page==console_model::Page::Quick{
+                    dash360::passo_do_guia(&mut ui,entrada,active_game.is_some())
                 }else{ui.console.step(entrada,ui.home_count,active_game.is_some())};
             }
             if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
@@ -6764,10 +7063,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     save_prefs(&ui);
                     if !easy.enabled { easy_hud=None; ui.easyfps=Default::default(); }
                 },
-                Action::Library|Action::Catalogue=>{
-                    ui.screen=layout::Screen::Library;ui.source_filter=if console_action==Action::Catalogue{3}else{0};ui.query.clear();ui.mode=library::Mode::All;
+                Action::Library|Action::Catalogue|Action::GamePass=>{
+                    ui.screen=layout::Screen::Library;ui.source_filter=match console_action{Action::Catalogue=>layout::ABA_CATALOGO,Action::GamePass=>layout::ABA_XBOX,_=>0};ui.query.clear();ui.mode=library::Mode::All;
                     ui.selected=0;ui.scroll=0.;ui.focus=Focus::Grid;
-                    visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(ui.source_filter),layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                    visible=filtrar(&lib, &order, &ui);
                 }
                 Action::Downloads=>{ui.voltar_console=Some((layout::Screen::Downloads,ui.console.page,ui.console.selected));ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
                 Action::Profile=>{
@@ -6783,6 +7082,13 @@ unsafe fn run() -> windows::core::Result<()> {
                 Action::Friends=>{
                     ui.social.voltar=Some((layout::Screen::Console,ui.console.page));
                     ui.social.no_chat=false;ui.social.recusar_armado.clear();
+                    // No tema Xbox o guia abre a lista num painel por cima dele; dos outros lugares, a tela.
+                    if ui.tema!=temas::Tema::Xbox||ui.console.page!=console_model::Page::Quick{ui.social.no_guia=None;}
+                    // "Encontrar alguém" já começa perguntando quem.
+                    if ui.social.no_guia.is_some()&&ui.social.aba==2{
+                        ui.social.busca_texto.clear();
+                        ui.keyboard=Some(layout::Keyboard::new(layout::Typing::BuscarAmigo));
+                    }
                     ui.screen=layout::Screen::Social;icons_dirty=true;
                 }
                 Action::Settings|Action::Apps=>{
@@ -6791,7 +7097,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.voltar_console=Some((layout::Screen::Settings,ui.console.page,ui.console.selected));
                     ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;ui.settings_focus=settings_screen::Focus::Categories;
                     // Pela seção, e não por número: o 5 fixo virou "Controle" quando Notificações entrou na lista.
-                    if console_action==Action::Apps{ui.settings_section=layout::SettingsSection::ALL.iter().position(|s|*s==layout::SettingsSection::Aplicativos).unwrap_or(0);ui.settings_action=0;}
+                    if console_action==Action::Apps{ui.settings_section=layout::SettingsSection::ALL.iter().position(|s|*s==layout::SettingsSection::Aplicativos).unwrap_or(0);ui.settings_action=0;if ui.tema==temas::Tema::Xbox{ui.settings_focus=settings_screen::Focus::Actions;}}
                     sources.send(sources::Command::LoadCached);
                 }
                 /* O OVERLAY DO JOGO: o jogo volta para a frente e, com ele lá, vai a tecla que
@@ -6905,7 +7211,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 Action::Prateleira(lado)=>{let qual=ui.prateleira.andar(lado as i32);console_layout::trocar_prateleira(&mut ui,&lib,&order,qual);}
                 Action::Buscar=>{
                     ui.screen=layout::Screen::Library;ui.source_filter=0;ui.query.clear();ui.mode=library::Mode::All;ui.selected=0;ui.scroll=0.;
-                    visible=lib.filtered(&order,&ui.query,layout::modo_da_aba(0),layout::SOURCES[0].1,layout::console_da_aba(&ui));
+                    if ui.tema==temas::Tema::Xbox {xboxish::buscar_em_tudo(&mut ui);}
+                    visible=filtrar(&lib, &order, &ui);
                     ui.keyboard=Some(layout::Keyboard::new(layout::Typing::Search));ui.focus=Focus::Search;
                 }
                 Action::Game(_)|Action::Jogar(_)|Action::Abrir{..}=>{
@@ -6918,7 +7225,13 @@ unsafe fn run() -> windows::core::Result<()> {
                     if let Some(game)=alvo.filter(|&i|(i as usize)<lib.len()){
                         ui.query.clear();ui.mode=library::Mode::All;
                         ui.source_filter=if lib.source[game as usize]==library::Source::Catalogue{layout::ABA_CATALOGO}else{0};
-                        visible=lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                        visible=filtrar(&lib, &order, &ui);
+                        // A aba Biblioteca só tem os instalados; as listas do 360 têm todos os da pessoa.
+                        if !visible.contains(&game){
+                            if let Some(aba)=layout::SOURCES.iter().position(|s|s.1==Some(lib.source[game as usize])){
+                                ui.source_filter=aba;visible=filtrar(&lib, &order, &ui);
+                            }
+                        }
                         if let Some(index)=visible.iter().position(|&i|i==game){
                             ui.selected=index;ui.detail=index;ui.detail_action=0;ui.detail_tab=0;ui.download_sheet=false;ui.jogo_ajustes=false;ui.achievement_row=0;ui.achievements.clear();ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
                             ui.screen=layout::Screen::Detail;wants_achievements=Some(lib.title_id[game as usize]);
@@ -6926,11 +7239,11 @@ unsafe fn run() -> windows::core::Result<()> {
                             if jogar&&lib.instalado(game as usize){detail_action=Some(layout::DetailAction::Play);}
                         }
                     }
-                    // No 360 a página abre do botão principal (ou com as opções, pelo Start), e o B
-                    // dela volta ao carrossel, e não à biblioteca.
-                    if ui.tema==temas::Tema::Xbox360&&matches!(console_action,Action::Abrir{..}){
+                    // No 360 a página abre do botão principal, e o B dela volta ao Início, e não à
+                    // biblioteca.
+                    if ui.tema.do_360()&&matches!(console_action,Action::Abrir{..}){
                         let abriu=ui.screen==layout::Screen::Detail;
-                        x360::abriu_a_ficha(&mut ui,abriu);
+                        dash360::abriu_a_ficha(&mut ui,abriu);
                         if abriu{ui.voltar_console=Some((layout::Screen::Detail,console_model::Page::Home,0));}
                     }
                 }
@@ -6976,17 +7289,49 @@ unsafe fn run() -> windows::core::Result<()> {
                 if pending.back{ui.system.confirmation=None;}
                 else if pending.accept{if ui.system.approve{ui.system.busy=system_panel.send(system_panel::Command::Boot(enable));}ui.system.confirmation=None;}
             }
+            // Reiniciar e desligar, da página de energia do tema Xbox.
+            else if let Some(acao)=ui.system.energia{
+                if pending.left>0{ui.system.approve=false;}if pending.right>0{ui.system.approve=true;}
+                if pending.back{ui.system.energia=None;}
+                else if pending.accept{
+                    ui.system.energia=None;
+                    if ui.system.approve{
+                        if console_test{eprintln!("console power TEST ONLY: {:?}",acao);ui.system.snapshot.message="Teste: nenhuma alteração de energia foi executada.".into();}
+                        else{
+                            ui.system.snapshot.message="Pedido enviado ao Windows.".into();
+                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(acao).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
+                        }
+                    }
+                }
+            }
             else if pending.back{if ui.system.page==system_panel::Page::Emulators{ui.system.busy=system_panel.send(system_panel::Command::Emulator(emulators::Work::Back));}else{ui.screen=layout::Screen::Settings;}}
             else {
                 let old=ui.system.page;
                 let index=system_panel::Page::ALL.iter().position(|p|*p==old).unwrap_or(0);
-                if pending.tab_next||pending.right>0{ui.system.page=system_panel::Page::ALL[(index+1)%system_panel::Page::ALL.len()];}
-                if pending.tab_prev||pending.left>0{ui.system.page=system_panel::Page::ALL[(index+system_panel::Page::ALL.len()-1)%system_panel::Page::ALL.len()];}
+                let em_colunas=ui.tema==temas::Tema::Xbox;
+                if pending.tab_next||(pending.right>0&&!em_colunas){ui.system.page=system_panel::Page::ALL[(index+1)%system_panel::Page::ALL.len()];}
+                if pending.tab_prev||(pending.left>0&&!em_colunas){ui.system.page=system_panel::Page::ALL[(index+system_panel::Page::ALL.len()-1)%system_panel::Page::ALL.len()];}
                 if old!=ui.system.page{ui.system.selected=0;ui.system.snapshot=system_panel::Snapshot{page:ui.system.page,..Default::default()};}
                 if old!=ui.system.page||pending.favorite{ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));}
                 if !ui.system.busy{
-                    ui.system.selected=ui.system.selected.saturating_add(pending.down as usize).min(ui.system.snapshot.rows.len().saturating_sub(1)).saturating_sub(pending.up as usize);
-                    if pending.accept {if let Some(row)=ui.system.snapshot.rows.get(ui.system.selected).filter(|r|r.enabled){match row.action.clone(){
+                    if em_colunas{xboxish::andar_no_sistema(&mut ui,pending.up,pending.down,pending.left,pending.right);}
+                    else{ui.system.selected=ui.system.selected.saturating_add(pending.down as usize).min(ui.system.snapshot.rows.len().saturating_sub(1)).saturating_sub(pending.up as usize);}
+                    // O que o tema Xbox põe na página além das linhas do painel.
+                    if let Some(extra)=pending.accept.then(||xboxish::extra_do_sistema(&ui)).flatten().filter(|_|em_colunas){match extra{
+                        xboxish::Extra::Reler=>{ui.system.snapshot.message.clear();ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));},
+                        xboxish::Extra::Fila=>{ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;},
+                        xboxish::Extra::Inicio=>{
+                            let quer=!ui.inicia_com_windows;
+                            if console_test{ui.system.snapshot.message="Teste: o início com o Windows não foi alterado.".into();}
+                            else{match inicio::ligar(quer){Ok(())=>ui.inicia_com_windows=inicio::ligado(),Err(e)=>ui.system.snapshot.message=format!("Não mudou o início com o Windows: {e}")}}
+                        },
+                        xboxish::Extra::Energia(acao)=>{ui.system.energia=Some(acao);ui.system.approve=false;},
+                        outra=>{
+                            xboxish::seguir_extra(&mut ui,outra);
+                            if let Some(p)=ui.system.abrir.take(){ui.system.busy=system_panel.send(system_panel::Command::Read(p));}
+                        },
+                    }}
+                    else if pending.accept {if let Some(row)=ui.system.snapshot.rows.get(ui.system.selected).filter(|r|r.enabled){match row.action.clone(){
                         system_panel::Action::Emulator(emulators::Work::RaLogin)=>{ui.system.ra_step=1;ui.system.ra_user.clear();ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));},
                         system_panel::Action::Emulator(work)=>{ui.system.selected=0;ui.system.busy=system_panel.send(system_panel::Command::Emulator(work));},
                         system_panel::Action::Audio(id)=>{ui.system.busy=system_panel.send(system_panel::Command::Audio(id));},
@@ -6997,6 +7342,8 @@ unsafe fn run() -> windows::core::Result<()> {
                                 else{ui.system.update_confirmation=Some(work);ui.system.approve=false;}
                             }else{ui.system.busy=system_panel.send(system_panel::Command::Update(work));}
                         },
+                        // O cartão que já está ativo não tem o que mudar.
+                        system_panel::Action::Boot(enable) if em_colunas&&ui.system.snapshot.ativo==Some(enable)=>{},
                         system_panel::Action::Boot(enable)=>{ui.system.confirmation=Some(enable);ui.system.approve=false;},
                         system_panel::Action::Display(mode)=>{
                             if active_game.is_some(){ui.system.snapshot.message="Feche o jogo antes de trocar a configuração de tela.".into();}
@@ -7017,18 +7364,22 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             pending=Pending{quit:pending.quit,..Default::default()};
         }
-        /* CHAMADA TOCANDO, EM QUALQUER TELA: A atende e B recusa, antes da tela
-         * ver os botões. O resto do controle continua com a tela. */
-        if ui.social.chamada.fase == whatsapp::Fase::Chegando && ui.keyboard.is_none() && (pending.accept || pending.back) {
-            if ui.social.chamada.discord {
-                discord.send(if pending.accept { discord::Comando::Atender } else { discord::Comando::Recusar });
-            } else {
-                whatsapp.send(if pending.accept { whatsapp::Comando::Atender } else { whatsapp::Comando::Recusar });
+        // No tema Xbox amigos e jogos são abas do mesmo perfil: o RB passa daqui para lá.
+        if ui.screen == layout::Screen::Social && ui.keyboard.is_none() && ui.tema == temas::Tema::Xbox && pending.tab_next
+            && ui.social.no_guia.is_none() && !ui.social.no_chat && ui.social.menu.is_none() && ui.social.visor.is_none()
+        {
+            xboxish::para_os_jogos(&mut ui);
+            icons_dirty = true;
+            if ui.perfil.pct.is_none() && (ui.perfil.dados.is_none() || perfil::idade().is_none_or(|s| s > 1800)) {
+                if ui.perfil.dados.is_none() { ui.perfil.aviso = true; ui.perfil.concluido = None; }
+                service.send(xbox::Command::BaixarPerfil);
             }
             pending = Pending { quit: pending.quit, ..Default::default() };
         }
         if ui.screen == layout::Screen::Social && ui.keyboard.is_none() {
-            social_input(&pending, &mut ui, &social, &discord, &whatsapp, &mut party, &mut icons_dirty);
+            if ui.tema == temas::Tema::Xbox360 { social_do_360(&pending, &mut ui, &social, &discord, &whatsapp, &mut party, &mut icons_dirty); }
+            else { social_input(&pending, &mut ui, &social, &discord, &whatsapp, &mut party, &mut icons_dirty); }
+            if let Some(xuid) = x360_paginas::ficha_que_falta(&mut ui) { service.send(xbox::Command::FichaDe(xuid)); }
             pending = Pending { quit: pending.quit, ..Default::default() };
         }
         /* A TELA DE MODS DO NEXUS: o retrato do serviço entra, a entrada anda e os pedidos
@@ -7103,7 +7454,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 tab_prev: pending.tab_prev || pending.filter_prev, tab_next: pending.tab_next || pending.filter_next,
                 atualizar: pending.favorite,
             };
-            match ui.perfil.entrada(entrada) {
+            let pedido = if ui.tema == temas::Tema::Xbox { xboxish::entrada_do_perfil(&mut ui, &pending) } else if ui.tema == temas::Tema::Xbox360 { x360_paginas::passo_do_perfil(&mut ui, &pending) } else { ui.perfil.entrada(entrada) };
+            icons_dirty |= ui.screen == layout::Screen::Social;
+            match pedido {
                 perfil_screen::Pedido::Sair => {
                     let (tela, pagina) = ui.perfil.voltar.take().unwrap_or((layout::Screen::Console, console_model::Page::Home));
                     ui.screen = tela;
@@ -7150,6 +7503,24 @@ unsafe fn run() -> windows::core::Result<()> {
             &mut token_submit,
             &mut folder_submit,
         );
+        xboxish::arrumar_fila(&mut ui, &lib);
+        // O A num dos "Instalados recentemente" da fila do Xbox abre a página do jogo.
+        if let Some(jogo) = xboxish::jogo_da_fila(&mut ui).filter(|&i| (i as usize) < lib.len()) {
+            ui.query.clear();
+            ui.mode = library::Mode::All;
+            ui.source_filter = 0;
+            xboxish::buscar_em_tudo(&mut ui);
+            visible = filtrar(&lib, &order, &ui);
+            if let Some(index) = visible.iter().position(|&i| i == jogo) {
+                (ui.selected, ui.detail, ui.detail_action, ui.detail_tab, ui.achievement_row) = (index, index, 0, 0, 0);
+                (ui.download_sheet, ui.jogo_ajustes, ui.sync_plano) = (false, false, None);
+                ui.achievements.clear();
+                ui.steam_unlocked.clear();
+                ui.steam_unlocked_ids.clear();
+                ui.screen = layout::Screen::Detail;
+                wants_achievements = Some(lib.title_id[jogo as usize]);
+            }
+        }
         if let Some(texto) = ui.social.enviar.take() {
             let responde = ui.social.respondendo.take().map(|r| r.0);
             if let Some(p) = ui.social.selecionada() {
@@ -7761,8 +8132,10 @@ unsafe fn run() -> windows::core::Result<()> {
 
         /* AS AÇÕES DA FILA, pela mesma razão da ação da ficha: elas tocam o
          * mundo de fora. O tratador decidiu num quadro; aqui se faz. */
-        if let Some(acao) = download_action {
+        for acao in download_action.into_iter().flat_map(|a| xboxish::acoes_da_fila(&ui, a)).collect::<Vec<_>>() {
             match acao {
+                // Já desfeitas em linhas.
+                layout::DownloadAction::PausarTudo | layout::DownloadAction::RetomarTudo | layout::DownloadAction::CancelarTudo | layout::DownloadAction::LimparProntas => {}
                 /* O MOD DO NEXUS: a instalação não para no meio (deixaria o jogo com metade
                  * dos arquivos); a linha que acabou sai da tela. */
                 /* DE QUEM É A LINHA SE SABE PELA LISTA DE ONDE ELA VEIO, NUNCA PELOS BITS DO
@@ -7929,7 +8302,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         som_foco = foco_agora;
         som_tela = ui.screen;
-        if let Some(engine) = sound.as_ref().filter(|_| ui.tema != temas::Tema::Ps5ish || de_fora) {
+        if let Some(engine) = sound.as_ref().filter(|_| (ui.tema != temas::Tema::Ps5ish || de_fora) && !no_console(&ui, sound.as_ref()) && !no_360(&ui, sound.as_ref())) {
             let cue = if detail_action.is_some() {
                 Some(sound::Cue::Launch)
             } else if som_confirmou {
@@ -7956,6 +8329,12 @@ unsafe fn run() -> windows::core::Result<()> {
             && input_screen == layout::Screen::Library
             && !keyboard_was_open && ui.keyboard.is_none()
         {
+            // A loja do tema Xbox gasta o que é dela antes de todo o resto.
+            xboxish::passo_da_loja(&mut ui, &mut pending, &visible);
+            // "Meus jogos e apps" também: a coluna, as abas e as caixas dela.
+            let ordem = xboxish::ordem_da_biblioteca(&ui);
+            xboxish::passo_da_biblioteca(&mut ui, &mut pending, &lib, visible.len(), grid.columns as usize);
+            if xboxish::ordem_da_biblioteca(&ui) != ordem && shot.is_none() { save_prefs(&ui); }
             /* NO CATÁLOGO O X ABRE AS ORDENS (popularidade, notas, lançamentos): favoritar é
              * dos jogos que a pessoa tem, e os gatilhos já pulam página. NOS CLÁSSICOS o X abre
              * a lista de consoles, pelo mesmo motivo: os gatilhos são da rolagem rápida, e
@@ -8090,7 +8469,8 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.screen = layout::Screen::Settings;
             ui.focus = Focus::Grid;
             ui.settings_section = layout::SettingsSection::ALL.iter().position(|s| *s == layout::SettingsSection::Fontes).unwrap_or(0);
-            ui.settings_focus = settings_screen::Focus::Categories;
+            // No Xbox a categoria é outra página: a linha nova só aparece dentro da seção.
+            ui.settings_focus = if ui.tema == temas::Tema::Xbox { settings_screen::Focus::Actions } else { settings_screen::Focus::Categories };
             ui.settings_action = 0;
             focus_dashboard(hwnd);
             dirty = true;
@@ -8153,6 +8533,16 @@ unsafe fn run() -> windows::core::Result<()> {
             let secao_antes = ui.settings_section;
             let escolhida = settings_screen::navigate(&mut ui, pending.up, pending.down,
                 pending.left, pending.right, pending.accept, pending.favorite, pending.tab_prev, pending.tab_next);
+            // Y na entrada das Configurações do tema Xbox: a busca.
+            if pending.toggle_search && ui.tema == temas::Tema::Xbox && ui.settings_focus == settings_screen::Focus::Categories && ui.system.abrir.is_none() {
+                xboxish::sair_da_busca_dos_ajustes(&mut ui);
+                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::AjustesBusca));
+            }
+            // Uma página do sistema pedida por um bloco ou por uma ligação do tema Xbox.
+            if let Some(p) = ui.system.abrir.take() {
+                ui.screen = layout::Screen::SystemPanel;
+                ui.system.busy = system_panel.send(system_panel::Command::Read(p));
+            }
             let secao = layout::SettingsSection::ALL[ui.settings_section];
             // Entrar em Segurança lê de novo: o estado pode ter mudado por fora.
             if secao == layout::SettingsSection::Seguranca && secao_antes != ui.settings_section { protecoes.atualizar(); }
@@ -8336,6 +8726,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.ps5 = Default::default();
                             ui.xbox = Default::default();
                             ui.x360 = Default::default();
+                            ui.blades = Default::default();
                             (ui.console.row, ui.console.selected) = (0, 0);
                             ui.ps5_video_parado = false;
                             console_layout::refresh_home(&mut ui, &lib, &order);
@@ -8351,21 +8742,19 @@ unsafe fn run() -> windows::core::Result<()> {
                                 if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(ui.tema)); }
                             }
                         } else if i >= temas::Tema::TODOS.len() + 2 {
-                            let link = (i == temas::Tema::TODOS.len() + 2).then(sources::clipboard_url);
+                            // Nos do 360 o pacote é sempre o mesmo: não é preciso copiar o link.
+                            let link = (i == temas::Tema::TODOS.len() + 2).then(|| if ui.tema.do_360() { Some(dashx::LINK.to_string()) } else { sources::clipboard_url() });
                             if link == Some(None) {
                                 ui.pacote.recado = "Não há um link copiado. Copie o endereço do arquivo e aperte A de novo.".into();
                             } else if !ui.pacote.ocupado {
                                 ui.pacote.ocupado = true;
                                 let (tx, tema, dona) = (pacote_tx.clone(), ui.tema, hwnd.0 as isize);
                                 let _ = std::thread::Builder::new().name("vitrine-pacote".into()).spawn(move || {
-                                    let antes = pacote_tema::carimbo_da_musica(tema);
                                     let feito = match link.flatten() {
                                         Some(link) => pacote_tema::baixar(tema, &link),
                                         None => pacote_tema::escolher(dona).map_or(Ok(String::new()), |a| pacote_tema::instalar(tema, &a)),
                                     };
-                                    // Também quando a instalação falhou depois de já ter trocado a música.
-                                    let mudou = pacote_tema::carimbo_da_musica(tema) != antes;
-                                    let _ = tx.send((tema, feito, mudou));
+                                    let _ = tx.send((tema, feito));
                                     wake::notify();
                                 });
                             }
@@ -8396,7 +8785,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         if acao==1 {
                             ui.console_previous=layout::Screen::Settings;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.console.selected=console_model::quick_index(console_model::QuickItem::Volume);
                             xboxish::abrir_no_som(&mut ui);
-                            x360::abrir_no_som(&mut ui);
+                            dash360::abrir_no_som(&mut ui);
                             if let Some(audio)=&system_audio{audio.send(system_audio::Command::Refresh);}
                             continue;
                         }
@@ -8551,7 +8940,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if !trocou_ordem { if let Some(d) = listas_novas.take() { ui.listas = d; } }
             let marcas = marcar_foco(&ui, &lib, &visible);
             lib.ordenar_catalogo(ui.ordem_catalogo, &ui.listas);
-            visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+            visible = filtrar(&lib, &order, &ui);
             if trocou_ordem {
                 // Ordem nova começa do alto: seguir o jogo em foco levaria para o meio da lista.
                 ordem_aplicada = ui.ordem_catalogo;
@@ -8567,14 +8956,23 @@ unsafe fn run() -> windows::core::Result<()> {
             covers_dirty = true;
         }
 
+        // No Xbox a lista depende do que muda na ficha (os favoritos, a ordem por uso): na volta
+        // ela é refeita, com o foco no mesmo jogo.
+        if ui.tema == temas::Tema::Xbox && input_screen == layout::Screen::Detail && ui.screen == layout::Screen::Library {
+            let marcas = marcar_foco(&ui, &lib, &visible);
+            visible = filtrar(&lib, &order, &ui);
+            reencontrar_foco(&mut ui, &lib, &visible, marcas);
+            xboxish::contar_biblioteca(&mut ui, &lib);
+        }
         // Rebuild só quando o filtro mudou de verdade.
         if ui.screen == layout::Screen::Library
-            && (filters_before != (ui.source_filter, ui.mode, ui.console_classicos)
+            && (filters_before != (ui.source_filter, ui.mode, ui.console_classicos, xboxish::escolha_da_biblioteca(&ui)) || busca_antes != ui.query
                 || !pending.typed.is_empty() || pending.backspace > 0 || pending.accept
                 || (keyboard_was_open && (pending.favorite || pending.tab_prev))
                 || pending.favorite) {
-            visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+            visible = filtrar(&lib, &order, &ui);
             ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+            if pending.favorite { xboxish::contar_biblioteca(&mut ui, &lib); }
             if SESSION_TEST.with(std::cell::Cell::get) {
                 let consoles: std::collections::BTreeSet<&str> = visible.iter().map(|&i| lib.plataforma[i as usize]).collect();
                 eprintln!("filtro: aba={} console={:?} visiveis={} consoles na grade={:?}", ui.source_filter, ui.console_classicos, visible.len(), consoles.iter().take(6).collect::<Vec<_>>());
@@ -8614,9 +9012,10 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.catalogue_working = snapshot.working;
             ui.sources_protected = snapshot.protected.len();
             if let Some(info) = snapshot.details.as_ref() {
-                if fichas.len() >= 512 {
-                    fichas.clear();
-                }
+                /* SEM LIMITE AQUI: a memória já nasce com as fichas do disco inteiro. Havia um
+                 * "passou de 512, apaga tudo", e abrir uma ficha apagava dezenas de milhares:
+                 * a tela pedia de volta as que faltavam, a busca ao fundo relia e avisava, o
+                 * aviso fazia a tela pedir de novo, sem parar (um núcleo e meio o tempo todo). */
                 fichas.insert(info.appid, info.clone());
             }
             if let Some(info) = snapshot.details.as_ref().filter(|i| i.appid == ui.detail_appid && ui.detail_appid > 0) {
@@ -8716,13 +9115,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 lib.ordenar_catalogo(ui.ordem_catalogo, &ui.listas);
                 order = lib.sorted_by_title();
                 console_layout::refresh_home(&mut ui,&lib,&order);
-                visible = lib.filtered(
-                    &order,
-                    &ui.query,
-                    layout::modo_da_aba(ui.source_filter),
-                    layout::SOURCES[ui.source_filter].1,
-                    layout::console_da_aba(&ui),
-                );
+                visible = filtrar(&lib, &order, &ui);
                 reencontrar_foco(&mut ui, &lib, &visible, marcas);
             }
         }
@@ -8845,7 +9238,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     let i = lib.push(&pronto.titulo, library::Source::Local, 0, 0);
                     lib.set_target(i, &pronto.alvo);
                     order = lib.sorted_by_title();
-                    visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                    visible = filtrar(&lib, &order, &ui);
                     reencontrar_foco(&mut ui, &lib, &visible, marcas);
                     covers_dirty = true;
                 }
@@ -8853,7 +9246,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     /* O FIM DE UM DOWNLOAD DE TRÊS HORAS É O EVENTO MAIS
                      * IMPORTANTE DESTE SUBSISTEMA. Num console, isso é um som
                      * — e é o único com corpo, porque acontece uma vez. */
-                    engine.play(sound::Cue::Launch);
+                    som_de_aviso(engine, &ui);
                 }
             }
             if prontos_vistos!=snapshot.prontos.len(){console_layout::refresh_home(&mut ui,&lib,&order);}
@@ -8894,8 +9287,10 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.xbox_conta_ativa = snapshot.conta_ativa.clone();
             ui.gamertag = snapshot.gamertag.clone();
             ui.connecting = snapshot.connecting;
-            ui.xbox_codigo = snapshot.codigo.clone();
-            ui.xbox_link = snapshot.link.clone();
+            if !(shot.is_some() && std::env::args().any(|a| a == "--login-xbox-exemplo")) {
+                ui.xbox_codigo = snapshot.codigo.clone();
+                ui.xbox_link = snapshot.link.clone();
+            }
             ui.xbox_session = snapshot.session_status.clone();
             ui.status = snapshot.status.clone();
             ui.gamerscore = snapshot.gamerscore.clone();
@@ -8908,6 +9303,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             ui.perfil.pct = snapshot.perfil_pct;
             ui.perfil.etapa = snapshot.perfil_etapa.clone();
+            if snapshot.ficha.is_some() && !amigos_exemplo { ui.x360.pag.ficha = snapshot.ficha.clone(); }
             match aviso_perfil_teste.as_deref() {
                 Some("fim") => { ui.perfil.aviso = true; ui.perfil.pct = None; ui.perfil.concluido = Some(Instant::now() - std::time::Duration::from_secs(1)); }
                 Some(v) => if let Ok(p) = v.parse() { ui.perfil.aviso = true; ui.perfil.pct = Some(p); ui.perfil.etapa = "Jogos de Xbox 360: 128 de 324".into(); },
@@ -8994,7 +9390,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }}
                 order = lib.sorted_by_title();
                 console_layout::refresh_home(&mut ui,&lib,&order);
-                visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+                visible = filtrar(&lib, &order, &ui);
                 let locate = |key| visible.iter().position(|&i|Some((lib.source[i as usize],lib.title_id[i as usize])) == key);
                 ui.selected = locate(selected).unwrap_or(0);
                 if let Some(at) = locate(detail) { ui.detail = at; }
@@ -9084,8 +9480,13 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             let tela = (visible.len(), visible.first().copied().unwrap_or(0), ui.source_filter, linha);
-            if tela != capas_tela || covers_dirty || capas_home != ui.home_games || capas_grupos != ui.xbox_grupos {
+            let loja_a_vista = xboxish::capas_da_loja(&ui);
+            // As da faixa de jogos dos temas do 360, em volta do foco.
+            let da_faixa = if dash360::no_inicio(&ui) { dash360::capas(&ui).to_vec() } else { Vec::new() };
+            if tela != capas_tela || covers_dirty || capas_home != ui.home_games || capas_grupos != ui.xbox_grupos || capas_loja != loja_a_vista || capas_faixa != da_faixa {
                 capas_home = ui.home_games;
+                capas_loja.clone_from(&loja_a_vista);
+                capas_faixa.clone_from(&da_faixa);
                 capas_grupos.clone_from(&ui.xbox_grupos);
                 let descendo = linha >= capas_tela.3;
                 capas_tela = tela;
@@ -9093,6 +9494,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 let na_tela = (g.height / g.cell_h.max(1.0)).ceil() as usize + 1;
                 let (abaixo, acima) = if descendo { (6, 2) } else { (2, 6) };
                 capas_perto.clear();
+                capas_perto.extend(da_faixa.iter().copied().filter(|&i| (i as usize) < lib.len()));
+                // As da casa da loja do Xbox, quando é ela que está na tela.
+                capas_perto.extend(loja_a_vista.iter().copied().filter(|&i| (i as usize) < lib.len()));
                 // As da prateleira do Início primeiro: são oito, e podem ser do catálogo.
                 capas_perto.extend(ui.home_games[..ui.home_count].iter().copied().filter(|&i| (i as usize) < lib.len()));
                 // As dos grupos do tema Xbox, logo abaixo.
@@ -9183,16 +9587,22 @@ unsafe fn run() -> windows::core::Result<()> {
          * Início, a grade e a ficha. Feitas uma vez por jogo numa thread, guardadas no cache
          * das capas e pedidas à placa como as outras. */
         {
-            let no_360 = ui.tema == temas::Tema::Xbox360;
+            let no_360 = ui.tema.do_360();
             let jogos: Vec<u32> = if ui.tema == temas::Tema::Tungsten { Vec::new() } else if no_360 {
-                // No 360, o cartão (a arte de fundo com a faixa do nome) é só do carrossel, que
-                // também fica atrás do guia.
-                if ui.screen == layout::Screen::Console { x360::a_vista(&ui) } else { Vec::new() }
+                // No 360, a arte deitada dos blocos, que também ficam atrás do guia, e a da página
+                // do jogo.
+                match ui.screen {
+                    layout::Screen::Console => dash360::a_vista(&ui),
+                    _ if x360_paginas::aberta(&ui) => dash360::a_vista(&ui),
+                    layout::Screen::Detail => visible.get(ui.detail).copied().into_iter().collect(),
+                    _ => Vec::new(),
+                }
             } else {
                 match ui.screen {
                     // Nos grupos do Xbox, a quadrada só para quem não tem a capa em pé.
                     layout::Screen::Console => ui.home_games[..ui.home_count.min(ui.home_games.len())].iter().copied()
                         .chain(ui.xbox_grupos.iter().flat_map(|g| g.1.iter().copied()).filter(|&i| (i as usize) < lib.len() && lib.cover_key(i as usize).is_empty())).collect(),
+                    layout::Screen::Library if xboxish::na_casa(&ui) => xboxish::capas_da_loja(&ui),
                     layout::Screen::Library if ui.source_filter != recomp_screen::ABA && ui.tema == temas::Tema::Xbox => visible[xboxish::grade_perto(&ui, width as f32, height as f32, visible.len())].to_vec(),
                     layout::Screen::Library if ui.source_filter != recomp_screen::ABA => visible[ps5ish::grade_perto(&ui, width as f32, height as f32, visible.len())].to_vec(),
                     layout::Screen::Detail => visible.get(ui.detail).copied().into_iter().collect(),
@@ -9209,7 +9619,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 // Jogo de console antigo tem a caixa dele; um nome igual na loja seria outro jogo.
                 if lib.source[i] == library::Source::Classics || (lib.source[i] == library::Source::Catalogue && appid == 0) { continue; }
                 pedidas.push((g, if no_360 { cartao_360::chave(lib.title(i)) } else { capa_ps5::chave(lib.title(i)) }));
-                pedidos.push(capa_ps5::Jogo { nome: lib.title(i).to_string(), appid });
+                pedidos.push(capa_ps5::Jogo { nome: lib.title(i).to_string(), appid, arte: String::new() });
+            }
+            // As dos jogos do perfil vêm do endereço que o Xbox deu, tenha a pessoa o jogo ou não.
+            for url in xboxish::capas_do_perfil(&ui) {
+                pedidas.push((xboxish::vaga_da_capa(&url), capa_ps5::chave_da_arte(&url)));
+                pedidos.push(capa_ps5::Jogo { nome: String::new(), appid: 0, arte: url });
             }
             let novas = capa_ps5_srv.as_ref().is_some_and(capa_ps5::Servico::chegou) | cartao_srv.as_ref().is_some_and(cartao_360::Servico::chegou);
             if novas {
@@ -9389,6 +9804,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 if ui.detail != at { ui.selected = at; ui.detail = at; dirty = true; }
             }
         }
+        if let Some(nome) = preview_nome.as_deref().filter(|_| shot.is_some() && ui.screen == layout::Screen::Detail) {
+            if let Some(at) = visible.iter().position(|&i| lib.title(i as usize).eq_ignore_ascii_case(nome)) {
+                if ui.detail != at { ui.selected = at; ui.detail = at; dirty = true; }
+            }
+        }
         if ui.screen == layout::Screen::Detail {
             let appid = appid_de(ui.detail);
             if appid != ui.detail_appid {
@@ -9536,16 +9956,53 @@ unsafe fn run() -> windows::core::Result<()> {
         if ui.home_count > 0 && shot.is_some() && (ui.xbox_grupos.len() > 1 || !xbox_foco.as_ref().is_some_and(|v| v.starts_with(['7', '8', '9']))) {
             if let Some(v) = xbox_foco.take() { xboxish::por_foco(&mut ui, &lib, &v); }
         }
+        // Só nas capturas (`--fila-foco zona,posição`).
+        if shot.is_some() && frame == 60 {
+            if let Some(onde) = std::env::args().skip_while(|a| a != "--fila-foco").nth(1) { xboxish::fila_por_captura(&mut ui, &onde); }
+        }
+        // Só nas capturas (`--cartao n`): o foco num cartão da página do jogo.
+        if shot.is_some() && frame > 60 {
+            if let Some(n) = std::env::args().skip_while(|a| a != "--cartao").nth(1).and_then(|v| v.parse().ok()) { xboxish::ficha_por_captura(&mut ui, n); }
+        }
+        // Só nas capturas (`--bib`): "Meus jogos e apps" do Xbox num lugar dela.
+        if shot.is_some() && bib_foco.is_some() && frame >= 60 && !lib.is_empty() {
+            let onde = bib_foco.take().unwrap_or_default();
+            ui.screen = layout::Screen::Library;
+            xboxish::biblioteca_por_captura(&mut ui, &lib, &onde);
+            visible = filtrar(&lib, &order, &ui);
+            ui.selected = ui.selected.min(visible.len().saturating_sub(1));
+            dirty = true;
+        }
+        // Só nas capturas (`--loja`): a loja do Xbox num lugar dela, com o catálogo já lido.
+        // O catálogo só carrega com a aba dele aberta: ela abre antes, e o lugar espera as listas.
+        if shot.is_some() && loja_foco.is_some() && ui.source_filter != layout::ABA_CATALOGO {
+            (ui.screen, ui.source_filter, ui.focus) = (layout::Screen::Library, layout::ABA_CATALOGO, Focus::Grid);
+            visible = filtrar(&lib, &order, &ui);
+        }
+        if shot.is_some() && (loja_foco.is_some() || loja_parte.is_some()) && loja_desde.elapsed().as_secs() < 120 {
+            // A captura só conta os quadros depois de a tela estar no lugar.
+            let quadros = *loja_quadros.get_or_insert(frame_limit.unwrap_or(600));
+            frame_limit = Some(frame + quadros);
+        }
+        if shot.is_some() && loja_foco.is_some() && xboxish::loja_montada(&ui) && !ui.listas.notas.is_empty() {
+            let onde = loja_foco.take().unwrap_or_default();
+            if let Some(at) = xboxish::por_captura(&mut ui, &onde).and_then(|g| visible.iter().position(|&v| v == g)) {
+                (ui.selected, ui.detail, ui.screen) = (at, at, layout::Screen::Detail);
+                (loja_parte, loja_abriu) = (Some(onde), frame);
+            }
+            dirty = true;
+        }
+        if ui.detail_info.is_some() && ui.screen == layout::Screen::Detail && frame > loja_abriu + 40 { if let Some(p) = loja_parte.take() { xboxish::parte_de_captura(&mut ui, &p); (ui.download_sheet, ui.download_via_debrid) = (open_sheet, open_sheet && ui.debrid_ok); dirty = true; } }
         let no_tema = ui.tema != temas::Tema::Tungsten;
         let no_xbox = ui.tema == temas::Tema::Xbox;
         match ui.tema {
             temas::Tema::Ps5ish => if na_home { ps5ish::chegar(&mut ui, false); } else { ps5ish::sair(&mut ui); },
             temas::Tema::Xbox => if na_home { xboxish::chegar(&mut ui, false); } else { xboxish::sair(&mut ui); },
-            temas::Tema::Xbox360 => if na_home { x360::chegar(&mut ui); },
+            temas::Tema::Xbox360 | temas::Tema::Blades => if na_home { dash360::chegar(&mut ui); },
             temas::Tema::Tungsten => {}
         }
         // O guia do Xbox abre por cima do Início: a arte atrás dele é a mesma.
-        let na_home = na_home || (no_xbox && xboxish::no_guia(&ui));
+        let na_home = na_home || (no_xbox && xboxish::no_painel(&ui)) || dash360::no_guia(&ui) || x360_paginas::aberta(&ui);
         // O tema busca o fundo noutro lugar (ver `arte_cheia.rs`): a arte na placa é da outra dash.
         if tema_da_arte != Some(ui.tema) {
             if tema_da_arte.is_some() {
@@ -9558,7 +10015,7 @@ unsafe fn run() -> windows::core::Result<()> {
             tema_da_arte = Some(ui.tema);
         }
         // O pacote do 360 trouxe (ou desligou) o fundo ou o logotipo: as imagens são refeitas.
-        let imagens = if ui.tema == temas::Tema::Xbox360 { ui.pacote.imagens } else { 0 };
+        let imagens = if ui.tema.do_360() { ui.pacote.imagens } else { 0 };
         if imagens != folha_imagens {
             folha_imagens = imagens;
             (folha_pedida, folha_rx, ui.ps5_folha) = (0, None, None);
@@ -9590,7 +10047,7 @@ unsafe fn run() -> windows::core::Result<()> {
             folha_rx = None;
             if f.onde.altura == folha_pedida {
                 // Uma textura nova a cada folha: a anterior já soltou a memória de envio.
-                folha_textura = midia::MediaTexture::new(&device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 13 }, ps5ish_folha::W, ps5ish_folha::H)
+                folha_textura = midia::MediaTexture::new(&device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 13 }, ps5ish_folha::W, f.alto)
                     .map_err(|e| eprintln!("imagens do PS5ish: {e}")).ok();
                 if let Some(t) = folha_textura.as_mut() {
                     t.upload(&cmd_list, &f.bgra);
@@ -9600,9 +10057,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
         }
-        let destaque = if !na_home || ui.tema == temas::Tema::Xbox360 {
-            // O carrossel do 360 não tem arte atrás: o fundo é o papel de parede.
+        let destaque = if !na_home {
             u32::MAX
+        } else if ui.tema.do_360() {
+            dash360::destaque(&ui)
         } else if no_xbox {
             xboxish::destaque(&ui)
         } else if no_tema {
@@ -9705,6 +10163,49 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.hero_slice = -1;
             dirty = true;
         }
+        /* A LOJA DO XBOX mostra várias artes largas de uma vez (o destaque, os blocos, as
+         * prateleiras) e as capturas da ficha. A thread dela as deixa no disco; aqui elas são
+         * pedidas à placa, e cada quadro confere de quem é cada vaga. */
+        {
+            let jogos = xboxish::artes_da_loja(&ui);
+            let mut quer: Vec<(artes_loja::Arte, Result<u32, usize>)> = jogos.into_iter().filter(|&g| (g as usize) < lib.len() && lib.appid[g as usize] > 0)
+                .map(|g| { let appid = lib.appid[g as usize]; (artes_loja::Arte::Jogo { appid, fundo: fichas.get(&appid).map(|i| i.fundo.clone()).unwrap_or_default() }, Ok(g)) }).collect();
+            if no_tema && ui.tema == temas::Tema::Xbox { quer.extend(xboxish::capturas_da_loja(&ui).into_iter().map(|(k, url)| (artes_loja::Arte::Captura(url), Err(k)))); }
+            let novas = artes_loja_srv.as_ref().is_some_and(artes_loja::Servico::chegou);
+            if novas { hero_array.arte_nova(); }
+            let artes: Vec<artes_loja::Arte> = quer.iter().map(|q| q.0.clone()).collect();
+            let mudou = artes != artes_loja_pedidas;
+            if mudou || novas { for a in &artes { hero_array.pedir(&a.chave()); } }
+            if mudou {
+                if !artes.is_empty() && !sample_library {
+                    artes_loja_srv.get_or_insert_with(|| artes_loja::Servico::start(std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine"))).pedir(artes.clone());
+                }
+                artes_loja_pedidas = artes;
+            }
+            if !quer.is_empty() || !ui.loja_artes.is_empty() || !ui.loja_fotos.is_empty() {
+                let (mut dos_jogos, mut das_fotos) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+                for (a, de) in &quer {
+                    let vaga = hero_array.slice_of(&a.chave());
+                    if vaga < 0 { continue; }
+                    hero_array.usar(vaga);
+                    match de { Ok(g) => { dos_jogos.insert(*g, vaga); } Err(k) => { das_fotos.insert(*k, vaga); } }
+                }
+                if dos_jogos != ui.loja_artes || das_fotos != ui.loja_fotos { (ui.loja_artes, ui.loja_fotos) = (dos_jogos, das_fotos); dirty = true; }
+            }
+            let info = if xboxish::na_loja(&ui) && ultimo_foco > 0 { fichas.get(&ultimo_foco) } else { None };
+            // A ficha guardada de antes pode não ter a nota de quem jogou: as listas têm.
+            let nota = info.filter(|i| i.reviews_total == 0).and_then(|i| ui.listas.notas.get(&i.appid)).filter(|n| n.total > 0).map(|n| (n.total, n.pct));
+            let igual = match (ui.loja_info.as_ref(), info) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.appid == b.appid && a.parcial == b.parcial && a.description == b.description && a.genres == b.genres && nota.map_or(a.reviews_total == b.reviews_total, |n| (a.reviews_total, a.reviews_pct) == n) && a.screenshots.len() == b.screenshots.len(),
+                _ => false,
+            };
+            if !igual {
+                ui.loja_info = info.cloned();
+                if let (Some(i), Some(n)) = (ui.loja_info.as_mut(), nota) { (i.reviews_total, i.reviews_pct) = n; }
+                dirty = true;
+            }
+        }
         let _ = hero_array.flush(&cmd_list);
         // A nova chegou à placa: entra acendendo, na vaga DELA.
         if ui.hero_slice < 0 {
@@ -9758,6 +10259,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 } else {
                     info.screenshots.get(at - trailer as usize).cloned().map(midia::Item::Shot)
                 };
+                // Na ficha da loja do Xbox, o vídeo e a captura são só da parte deles.
+                let na_loja = ui.tema == temas::Tema::Xbox && visible.get(ui.detail).is_some_and(|&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Catalogue);
+                let item = item.filter(|_| !na_loja || xboxish::a_loja_quer_midia(&ui));
                 (count, trailer, item)
             }
             None => (0, false, None),
@@ -9765,7 +10269,7 @@ unsafe fn run() -> windows::core::Result<()> {
         /* O TRAILER NA CAPA: o foco parado três segundos numa capa da grade troca a capa
          * pelo trailer daquele jogo (a ficha já foi adiantada pelo foco). Andar para outra
          * capa para o vídeo na hora, e o relógio recomeça. */
-        let preview = (ui.screen == layout::Screen::Library && ui.focus == Focus::Grid && ultimo_foco > 0
+        let preview = (ui.screen == layout::Screen::Library && ui.focus == Focus::Grid && ultimo_foco > 0 && !xboxish::na_casa(&ui)
             && foco_slot == ui.selected && foco_desde.elapsed() >= PREVIEW_DEPOIS)
             .then(|| fichas.get(&ultimo_foco))
             .flatten()
@@ -9789,7 +10293,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 if !micro { media_player.set_volume(if ui.ps5_video_som { 0.5 } else { 0.0 }); }
                 Some(if micro { midia::Item::Micro(url) } else { midia::Item::TrailerSom(url) })
             });
-        let media_wanted = media_wanted.or(preview).or(fundo);
+        let galeria = galeria_avisos::video(&ui).filter(|_| VISIVEL.with(std::cell::Cell::get) || background_test || shot.is_some());
+        let na_galeria = galeria.is_some();
+        let media_wanted = media_wanted.or(preview).or(fundo).or(galeria.map(midia::Item::Laco));
         /* A FOTO OU O VÍDEO DO WHATSAPP NA TELA CHEIA usa o mesmo tocador. Ainda não
          * baixado: pede uma vez e espera o arquivo aparecer no disco. */
         /* A VÍDEO-CHAMADA DO DISCORD USA A MESMA TEXTURA DA MÍDIA: enquanto ela está na
@@ -9829,6 +10335,8 @@ unsafe fn run() -> windows::core::Result<()> {
             media_player.set_volume(if ui.sound_on { abertura.volume() } else { 0.0 });
             abertura.video_andou(ui.media_ready || media_player.has_frame(), estado == Failed, estado == Ended);
         }
+        // Sem animação (ou com a sala vazia), o vídeo da vitrine fica no quadro em que está.
+        if na_galeria { media_player.set_paused(!ui.galeria.viva && ui.media_ready); }
         ui.media_status = media_player.status() as u8;
         if let Some(v) = ui.social.visor.as_mut() {
             if std::mem::take(&mut v.alternar) && v.no_disco {
@@ -9861,7 +10369,7 @@ unsafe fn run() -> windows::core::Result<()> {
          *
          * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
          * mudou porque um lote de arte terminou de comprimir. */
-        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social || ui.screen == layout::Screen::Perfil) {
+        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social || xboxish::mostra_amigos(&ui) || ui.screen == layout::Screen::Perfil) {
             /* Arte nova pode ter chegado por qualquer serviço (a foto do perfil vem pelo do
              * Xbox): o que estava marcado como ausente é perguntado de novo. Antes só o
              * aviso das fontes limpava isso, e a foto esperava o catálogo publicar algo. */
@@ -9875,8 +10383,9 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.avatar < 0 && !ui.avatar_url.is_empty() {
                 ui.avatar = icon_array.pedir(&ui.avatar_url);
             }
-            if ui.screen == layout::Screen::Social {
-                fotos_sociais(&mut ui.social, &mut icon_array, true);
+            if ui.screen == layout::Screen::Social || xboxish::mostra_amigos(&ui) {
+                let perto = x360_paginas::a_vista(&ui);
+                fotos_sociais(&mut ui.social, &mut icon_array, true, perto);
             }
             if ui.screen == layout::Screen::Perfil {
                 for url in ui.perfil.artes_visiveis() {
@@ -9937,12 +10446,13 @@ unsafe fn run() -> windows::core::Result<()> {
                 if trocaram||a.slot<0 { a.slot = icon_array.slice_of(&a.icone); }
             }
             // E as fotos dos amigos na tela também.
-            if ui.screen == layout::Screen::Social {
+            if ui.screen == layout::Screen::Social || xboxish::mostra_amigos(&ui) {
                 if trocaram {
                     ui.social.fotos.iter_mut().for_each(|f| *f = -1);
                     ui.social.imagens.clear();
                 }
-                fotos_sociais(&mut ui.social, &mut icon_array, false);
+                let perto = x360_paginas::a_vista(&ui);
+                fotos_sociais(&mut ui.social, &mut icon_array, false, perto);
             }
         }
         if std::mem::take(&mut quadro_do_clique) {
@@ -10156,6 +10666,8 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         let motion_now = Instant::now();
         motion::step(&mut ui, (motion_now - motion_at).as_secs_f32());
+        galeria_avisos::andar(&mut ui, (motion_now - motion_at).as_secs_f32(),
+            (VISIVEL.with(std::cell::Cell::get) || background_test || shot.is_some()) && ultimo_botao.elapsed() < galeria_avisos::DESCANSO);
         motion_at = motion_now;
         // O quadro de trás do jogo é o que aparece se ele cair: pronto, sem a
         // entrada pela metade (cartões ainda transparentes).
@@ -10171,6 +10683,8 @@ unsafe fn run() -> windows::core::Result<()> {
         ).expect("a arena não coube o quadro");
         if preview_notification {
             let t_previa = if sequencia.is_some() { frame.saturating_sub(SEQ_INICIO) as f32 / 30.0 } else { preview_t };
+            // Na sequência, um fundo de jogo qualquer atrás do recorte, e não o Início.
+            if sequencia.is_some() { quads.com_forma(0.0); quads.ramp(0.0,0.0,achievement_overlay::LARGURA*notification_scale,achievement_overlay::ALTURA*notification_scale,theme::rgb(0x55708a),theme::rgb(0x8a6f52),0.0); }
             achievement_overlay::desenhar(ui.notificacao,&mut quads,&atlas,&fonts,&preview_earned,icon_array.slice_of(&preview_earned.icon_url),t_previa,notification_scale);
         }
         if easyfps_preview { easyfps::draw(&mut quads,&atlas,&fonts,&ui.easyfps,notification_scale); }
@@ -10221,8 +10735,9 @@ unsafe fn run() -> windows::core::Result<()> {
         // A faixa de recorte vem de quem desenhou: a grade, ou a lista rolavel.
         let band = quads.clip_band();
         let feather = quads.clip_feather();
-        let constants = [width as f32, height as f32, band[0], band[1], feather[0], feather[1], 0.0, 0.0];
-        cmd_list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr() as *const _, 0);
+        let c = quads.celulas();
+        let constants = [width as f32, height as f32, band[0], band[1], feather[0], feather[1], c[0], c[1], c[2], c[3], c[4], c[5]];
+        cmd_list.SetGraphicsRoot32BitConstants(0, 12, constants.as_ptr() as *const _, 0);
         cmd_list.RSSetViewports(&[viewport]);
         cmd_list.RSSetScissorRects(&[scissor]);
         cmd_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -10870,7 +11385,11 @@ fn social_acao(acao: xbox_social::Acao, ui: &mut UiState, social: &xbox_social::
     let no_zap = ui.social.aba == xbox_social::ABA_WHATSAPP;
     match acao {
         Acao::Abrir => social_abrir(ui, discord, whatsapp, ""),
-        Acao::Escrever => ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat)),
+        Acao::Escrever => {
+            // O texto vai na caixa: o foco volta para ela, vindo de "Mais" ou de uma mensagem.
+            ui.social.no_mais = false;
+            ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
+        }
         Acao::Ligar if xuid.is_empty() => {}
         Acao::Ligar if no_zap => whatsapp.send(whatsapp::Comando::Ligar(xuid)),
         Acao::Ligar => discord.send(discord::Comando::Ligar(xuid)),
@@ -10882,6 +11401,7 @@ fn social_acao(acao: xbox_social::Acao, ui: &mut UiState, social: &xbox_social::
             let texto = if !m.legenda.is_empty() { m.legenda.clone() } else { m.texto.clone() };
             t.respondendo = Some((m.id.clone(), autor, texto));
             t.selecionando = false;
+            t.no_mais = false;
             t.rolagem = 0;
             ui.keyboard = Some(layout::Keyboard::new(layout::Typing::Chat));
         }
@@ -10941,6 +11461,8 @@ const SOCIAL_SALTO: usize = 5;
 /// - LB e RB trocam de aba de qualquer lugar; LT e RT pulam cinco de uma vez;
 /// - Y e X só mudam de papel DURANTE uma chamada (desligar e mudo), com a pílula dizendo.
 fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
+    // Nos painéis do guia do Xbox só se anda para cima e para baixo: A entra e B volta.
+    let no_guia = ui.social.no_guia.is_some();
     let t = &mut ui.social;
     let no_discord = t.aba == xbox_social::ABA_DISCORD;
     let no_zap = t.aba == xbox_social::ABA_WHATSAPP;
@@ -11019,6 +11541,8 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
     }
     // Os ombros trocam de aba de qualquer coluna. (Os gatilhos, que faziam o mesmo, agora pulam.)
+    // No tema Xbox os serviços são os da lista à esquerda, e o ombro troca a aba do perfil (ver o laço).
+    if ui.tema == temas::Tema::Xbox && (p.tab_prev || p.tab_next) { return; }
     if p.tab_prev || p.tab_next {
         let n = xbox_social::ABAS.len();
         t.trocar_aba(if p.tab_next { t.aba + 1 } else { t.aba + n - 1 });
@@ -11037,8 +11561,9 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             t.rolagem = 0;
             return;
         }
-        if p.back || p.left > 0 {
+        if p.back || (p.left > 0 && !no_guia) {
             t.no_chat = false;
+            t.no_mais = false;
             t.rolagem = 0;
             t.selecionando = false;
             t.respondendo = None;
@@ -11048,7 +11573,9 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         /* O FOCO COMEÇA NA CAIXA DE ESCREVER. Cima entra nas mensagens pela mais
          * nova e sobe; baixo desce e, passando da mais nova, volta para a caixa. */
         for _ in 0..sobe {
-            if !t.selecionando {
+            if t.no_mais {
+                t.no_mais = false;
+            } else if !t.selecionando {
                 t.selecionando = total_msgs > 0;
                 t.rolagem = 0;
             } else {
@@ -11057,12 +11584,13 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         for _ in 0..desce {
             if t.rolagem == 0 {
+                t.no_mais = no_guia && !t.selecionando;
                 t.selecionando = false;
             } else {
                 t.rolagem -= 1;
             }
         }
-        if p.favorite {
+        if p.favorite || (p.accept && t.no_mais) {
             ui.social.menu = social_menu(ui);
             return;
         }
@@ -11113,7 +11641,7 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         social_sair(ui);
         return;
     }
-    if p.left > 0 {
+    if p.left > 0 && !no_guia {
         t.na_trilha = true;
         return;
     }
@@ -11141,17 +11669,20 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         return;
     }
     let antes = t.sel;
-    t.sel = (t.sel + desce).saturating_sub(sobe).min(t.total().saturating_sub(1));
+    t.andar(sobe, desce);
     if t.sel != antes {
         // A conversa da linha nova é pedida de novo (ver o laço: espiar e pré-carregar).
         t.pedida.clear();
         *icons_dirty = true;
     }
-    if p.favorite {
+    // A lista do guia pode estar vazia com amigos na conta: ninguém está em foco.
+    if no_guia && !t.na_lista().contains(&t.sel) { return; }
+    // No guia, o A num amigo abre o perfil dele, com o que dá para fazer; nas conversas, a conversa.
+    if p.favorite || (p.accept && t.aba == 0 && t.no_guia == Some(xbox_social::DoGuia::Amigos)) {
         ui.social.menu = social_menu(ui);
         return;
     }
-    let abre = p.accept || p.right > 0 || !p.typed.is_empty();
+    let abre = p.accept || (p.right > 0 && !no_guia) || !p.typed.is_empty();
     match t.aba {
         0 | xbox_social::ABA_DISCORD | xbox_social::ABA_WHATSAPP => {
             if abre {
@@ -11174,8 +11705,31 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
     }
 }
 
+/// A entrada da tela de amigos no tema Xbox 360 Metro: as listas andam em `x360_paginas.rs`; a
+/// conversa, os menus e os serviços são os de sempre, sem a trilha das abas.
+fn social_do_360(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
+    use x360_paginas::Quer;
+    match x360_paginas::passo_social(ui, p) {
+        Quer::Nada => {}
+        Quer::Passa => {
+            let p = Pending { left: 0, right: 0, tab_prev: false, tab_next: false, ..p.clone() };
+            social_input(&p, ui, social, discord, whatsapp, party, icons_dirty);
+        }
+        Quer::Abrir(digitado) => social_abrir(ui, discord, whatsapp, &digitado),
+        Quer::Perfil => ui.social.menu = social_menu(ui),
+        Quer::Faz(acao) => social_acao(acao, ui, social, discord, whatsapp, party, icons_dirty),
+        Quer::Buscar(digitado) => {
+            social_acao(xbox_social::Acao::BuscarAmigo, ui, social, discord, whatsapp, party, icons_dirty);
+            ui.social.busca_texto.push_str(&digitado);
+        }
+        Quer::Sair => social_sair(ui),
+    }
+    *icons_dirty |= x360_paginas::quer_fotos(ui);
+}
+
 /// B na lista (ou na trilha): sai da tela de amigos para de onde a pessoa veio.
 fn social_sair(ui: &mut UiState) {
+    ui.social.no_guia = None;
     let (tela, pagina) = ui.social.voltar.take().unwrap_or((layout::Screen::Console, console_model::Page::Home));
     ui.screen = tela;
     if tela == layout::Screen::Console {
@@ -11189,6 +11743,7 @@ fn social_sair(ui: &mut UiState) {
 fn abrir_whatsapp(ui: &mut UiState, chave: &str) {
     if ui.screen != layout::Screen::Social {
         ui.social.voltar = Some((ui.screen, ui.console.page));
+        ui.social.no_guia = None;
         ui.screen = layout::Screen::Social;
     }
     ui.keyboard = None;
@@ -11202,10 +11757,11 @@ fn abrir_whatsapp(ui: &mut UiState, chave: &str) {
 }
 
 /// Pede (ou reaponta) a foto das linhas perto da seleção, no vetor de ícones.
-fn fotos_sociais(t: &mut xbox_social::Tela, icons: &mut cover_array::CoverArray, pedir: bool) {
+/// `perto`: as linhas à vista, quando a tela as mostra em outra ordem.
+fn fotos_sociais(t: &mut xbox_social::Tela, icons: &mut cover_array::CoverArray, pedir: bool, perto: Option<Vec<usize>>) {
     let n = t.linhas().len().min(t.fotos.len());
-    for i in t.sel.saturating_sub(10)..(t.sel + 12).min(n) {
-        if t.fotos[i] >= 0 {
+    for i in perto.unwrap_or_else(|| (t.sel.saturating_sub(10)..t.sel + 12).collect()) {
+        if i >= n || t.fotos[i] >= 0 {
             continue;
         }
         let url = t.linhas()[i].foto.clone();
@@ -11258,6 +11814,7 @@ fn apply_input(
      * vem antes de tudo. O direcional anda na grade de letras e não na de
      * jogos; o A digita em vez de abrir. Sem esta saída antecipada os dois
      * responderiam ao mesmo botão e a grade rolaria por baixo do teclado. */
+    let no_xbox = ui.tema == temas::Tema::Xbox;
     if let Some(board) = ui.keyboard.as_mut() {
         /* O TECLADO DE VERDADE ESCONDE O DA TELA. Quem digita numa tecla de verdade não
          * precisa da grade de letras por cima do que está escrevendo: ela some (no chat,
@@ -11269,51 +11826,57 @@ fn apply_input(
             board.fisico = true;
         } else if board.fisico {
             let controle = pending.up + pending.down + pending.left + pending.right > 0 || pending.toggle_search
-                || pending.tab_prev || pending.tab_next || pending.favorite || (pending.accept && !pending.enter);
+                || pending.tab_prev || pending.tab_next || pending.favorite || pending.l3 || pending.filter_prev || (pending.accept && !pending.enter);
             if controle {
                 board.fisico = false;
                 return;
             }
         }
-        for _ in 0..pending.up {
+        // O do tema Xbox tem as teclas e os botões do console (`xbox_teclado.rs`).
+        let envia = (board.fisico || matches!(board.target, layout::Typing::Chat | layout::Typing::BuscarAmigo)) && pending.enter;
+        let do_xbox = no_xbox.then(|| xboxish::tecla(board, pending, pending.accept && !envia));
+        let teclas = if no_xbox { Pending::default() } else { Pending { up: pending.up, down: pending.down, left: pending.left, right: pending.right,
+            toggle_search: pending.toggle_search, tab_next: pending.tab_next, tab_prev: pending.tab_prev, accept: pending.accept, ..Default::default() } };
+        for _ in 0..teclas.up {
             board.step(input::Direction::Up);
         }
-        for _ in 0..pending.down {
+        for _ in 0..teclas.down {
             board.step(input::Direction::Down);
         }
-        for _ in 0..pending.left {
+        for _ in 0..teclas.left {
             board.step(input::Direction::Left);
         }
-        for _ in 0..pending.right {
+        for _ in 0..teclas.right {
             board.step(input::Direction::Right);
         }
 
         // `Y` alterna maiúscula. Um teclado sem maiúscula não digita nome de
         // jogo, e um com `Caps Lock` de verdade seria uma tecla a mais para
         // acertar com o direcional.
-        if pending.toggle_search {
+        if teclas.toggle_search {
             board.shift = !board.shift;
         }
 
-        if pending.tab_next {board.symbols=!board.symbols;}
+        if teclas.tab_next {board.symbols=!board.symbols;}
         let target = board.target;
         // No chat e na busca de amigo, o Enter do teclado de verdade envia.
         // Com o teclado de verdade em uso, o Enter confirma em qualquer campo.
-        let envia_com_enter = (board.fisico || matches!(target, layout::Typing::Chat | layout::Typing::BuscarAmigo)) && pending.enter;
-        let typed = (pending.accept && !envia_com_enter).then(|| board.key());
+        let envia_com_enter = envia;
+        let typed = do_xbox.as_ref().and_then(|t| t.letra).or_else(|| (teclas.accept && !envia_com_enter).then(|| board.key()));
         // `LB` é espaço: é a tecla mais usada e a que mais custaria alcançar
         // numa grade, então ela sai da grade e vira botão.
-        let space = pending.tab_prev;
+        let space = teclas.tab_prev;
         // `X` apaga, e o teclado do sistema faz igual.
-        let erase = pending.favorite || pending.backspace > 0;
+        let erase = pending.favorite || pending.backspace > 0 || do_xbox.as_ref().is_some_and(|t| t.apaga);
         // O `MENU` confirma; o `B` cancela sem gravar.
-        let confirm = pending.settings || envia_com_enter;
+        let confirm = pending.settings || envia_com_enter || do_xbox.as_ref().is_some_and(|t| t.confirma);
         let cancel = pending.back;
 
         let field: &mut String = match target {
             layout::Typing::SystemText => &mut ui.system.draft,
             layout::Typing::BridgeText => &mut ui.bridge.draft,
             layout::Typing::Search => &mut ui.query,
+            layout::Typing::AjustesBusca => &mut ui.ajustes_busca,
             layout::Typing::SourceUrl => &mut ui.source_draft,
             layout::Typing::DebridToken => &mut ui.token_draft,
             layout::Typing::DownloadFolder => &mut ui.folder_draft,
@@ -11325,20 +11888,30 @@ fn apply_input(
             layout::Typing::NexusChave => &mut ui.mods.chave,
         };
 
-        if let Some(ch) = typed {
-            field.push(ch);
+        // Tudo entra e sai onde o cursor está: no fim, fora do tema Xbox.
+        let letras = field.chars().count();
+        board.fim = board.fim.min(letras);
+        match do_xbox.as_ref().map_or(0, |t| t.anda) {
+            n if n < 0 => board.fim = (board.fim + 1).min(letras),
+            n if n > 0 => board.fim = board.fim.saturating_sub(1),
+            _ => {}
         }
-        if space {
-            field.push(' ');
+        let mut cursor = xboxish::onde_esta(field, board.fim);
+        for ch in typed.into_iter().chain(space.then_some(' ')) {
+            field.insert(cursor, ch);
+            cursor += ch.len_utf8();
         }
         if erase {
-            field.pop();
+            if let Some((i, _)) = field[..cursor].char_indices().next_back() {
+                field.remove(i);
+                cursor = i;
+            }
         }
         if !pending.typed.is_empty() {
             // Quem tiver teclado por perto continua podendo usá-lo. Uma coisa
             // não exclui a outra: o teclado na tela existe para o sofá, não
             // para proibir o de verdade.
-            field.push_str(&pending.typed);
+            field.insert_str(cursor, &pending.typed);
         }
 
         let limite=if ui.social.aba==xbox_social::ABA_WHATSAPP{whatsapp::LIMITE_MENSAGEM}else if ui.social.aba==xbox_social::ABA_DISCORD{discord::LIMITE_MENSAGEM}else{xbox_social::LIMITE_MENSAGEM};if target==layout::Typing::Chat&&field.chars().count()>limite{*field=field.chars().take(limite).collect();}
@@ -11352,6 +11925,7 @@ fn apply_input(
                     layout::Typing::SystemText => {use zeroize::Zeroize;ui.system.draft.zeroize();ui.system.typing=None;ui.system.update_token=false;ui.system.ra_step=0;ui.system.ra_user.clear();ui.system.remote_login.cancel();ui.system.remote_peer=false;},
                     layout::Typing::BridgeText => {ui.bridge.draft.clear();ui.bridge.editing=None;},
                     layout::Typing::Search => ui.query.clear(),
+                    layout::Typing::AjustesBusca => ui.ajustes_busca.clear(),
                     layout::Typing::SourceUrl => ui.source_draft.clear(),
                     layout::Typing::DebridToken => ui.token_draft.clear(),
                     layout::Typing::DownloadFolder => ui.folder_draft.clear(),
@@ -11477,6 +12051,7 @@ fn apply_input(
 
     if pending.back {
         if ui.screen == layout::Screen::Settings && settings_screen::back(ui) { return; }
+        if ui.screen == layout::Screen::Downloads && xboxish::voltar_na_fila(ui) { return; }
         // B fecha o menu de download e fica na ficha.
         if ui.screen == layout::Screen::Detail && ui.download_sheet {
             ui.download_sheet = false;
@@ -11484,11 +12059,6 @@ fn apply_input(
         }
         if ui.screen == layout::Screen::Detail && ui.jogo_ajustes {
             ui.jogo_ajustes = false;
-            return;
-        }
-        // O "Opções do jogo" do 360 fecha primeiro; aberto pelo Start do Início, o mesmo B volta
-        // ao carrossel.
-        if ui.screen == layout::Screen::Detail && ui.tema == temas::Tema::Xbox360 && x360::opcoes_abertas(ui) && !x360::fechar_opcoes(ui) {
             return;
         }
         if ui.screen == layout::Screen::Detail && ui.tema != temas::Tema::Tungsten && (ui.ps5.zoom || ui.detail_tab == 1) {
@@ -11536,7 +12106,8 @@ fn apply_input(
         if ui.jogo_ajustes {
             let linhas = layout::ajustes_linhas(ui);
             let ultimo = linhas.len().saturating_sub(1);
-            ui.ajuste_linha = ui.ajuste_linha.saturating_add(pending.down as usize).saturating_sub(pending.up as usize).min(ultimo);
+            ui.ajuste_linha = if ui.tema == temas::Tema::Xbox { xboxish::andar_nos_ajustes_do_jogo(ui, pending) }
+                else { ui.ajuste_linha.saturating_add(pending.down as usize).saturating_sub(pending.up as usize).min(ultimo) };
             if pending.accept {
                 match linhas.get(ui.ajuste_linha) {
                     Some(layout::AjusteLinha::Save(i)) => {
@@ -11576,18 +12147,21 @@ fn apply_input(
         if ui.tema == temas::Tema::Xbox && !pending.filter_prev && !pending.filter_next {
             if ui.detail_tab == 0 {
                 let (esq, dir) = (pending.left + pending.tab_prev as u32, pending.right + pending.tab_next as u32);
-                if xboxish::passo_da_ficha(ui, pending.up, pending.down, esq, dir, pending.accept) { return; }
+                let da_loja = visible.get(ui.detail).is_some_and(|&g| (g as usize) < lib.len() && lib.source[g as usize] == library::Source::Catalogue);
+                let gastou = if da_loja { xboxish::passo_da_ficha_da_loja(ui, pending.up, pending.down, esq, dir, pending.accept) }
+                    else { xboxish::passo_da_ficha(ui, pending) };
+                if gastou { return; }
             } else if pending.accept && !(ui.achievements.is_empty() && matches!(ui.retro, conquistas_retro::Estado::PedeConta | conquistas_retro::Estado::Falhou)) {
                 return;
             }
         }
-        /* NO 360 a página tem dois botões e o menu "Opções do jogo": as setas são deles, e o A
-         * num botão vira a ação de sempre, sem andar pela lista das ações. */
+        /* NO 360 a página tem as abas dela: as setas, os botões de cima e os gatilhos são delas, e
+         * o A num botão vira a ação de sempre, sem andar pela lista das ações. */
         let mut so_o_a = false;
-        if ui.tema == temas::Tema::Xbox360 && !pending.filter_prev && !pending.filter_next {
+        if ui.tema.do_360() {
             if ui.detail_tab == 0 {
-                let (esq, dir) = (pending.left + pending.tab_prev as u32, pending.right + pending.tab_next as u32);
-                if x360::passo_da_ficha(ui, pending.up, pending.down, esq, dir, pending.accept) { return; }
+                let abas = (pending.tab_next || pending.filter_next) as i32 - (pending.tab_prev || pending.filter_prev) as i32;
+                if dash360::passo_da_ficha(ui, pending.up, pending.down, pending.left, pending.right, abas, pending.accept) { return; }
                 so_o_a = true;
             } else if pending.accept && !(ui.achievements.is_empty() && matches!(ui.retro, conquistas_retro::Estado::PedeConta | conquistas_retro::Estado::Falhou)) {
                 return;
@@ -11611,10 +12185,14 @@ fn apply_input(
                 ui.media_index = (ui.media_index + ui.media_count - 1) % ui.media_count;
             }
         }
-        if pending.filter_prev || pending.filter_next {
+        // No Xbox a lista abre no painel do guia: os gatilhos rolam por ela, e quem fecha é o B.
+        let no_painel = ui.tema == temas::Tema::Xbox && ui.detail_tab == 1;
+        if no_painel {
+            xboxish::passo_nas_conquistas(ui, pending);
+        } else if pending.filter_prev || pending.filter_next {
             ui.detail_tab = 1 - ui.detail_tab.min(1);
         }
-        if ui.detail_tab == 1 {
+        if ui.detail_tab == 1 && !no_painel && ui.tema != temas::Tema::Xbox {
             // Três colunas: uma fileira tem três conquistas. Para na última janela cheia,
             // a mesma em que o desenho para de rolar.
             let fim = ui.achievements.len().div_ceil(3).saturating_sub(ui.achievement_rows_fit.get().max(1));
@@ -11646,6 +12224,7 @@ fn apply_input(
             ui.retro_entrar = true;
             return;
         }
+        if no_painel { return; }
         if pending.accept {
             let acao = acoes[ui.detail_action];
             if acao == layout::DetailAction::Delete && !ui.apagar_armado {
@@ -11686,7 +12265,8 @@ fn apply_input(
         && matches!(ui.focus, Focus::Grid | Focus::Header(_) | Focus::Sources(_))
     {
         let colunas = (grid.columns as usize).max(1);
-        let fileiras = ((grid.height / grid.cell_h.max(1.0)).floor() as usize).max(1);
+        // A lista da loja mostra uma fileira e pouco: a página dela vale quatro.
+        let fileiras = ((grid.height / grid.cell_h.max(1.0)).floor() as usize).max(if xboxish::na_loja(ui) { 4 } else { 1 });
         let salto = colunas * fileiras * pagina.unsigned_abs() as usize;
         ui.selected = if pagina > 0 {
             (ui.selected + salto).min(visible.len() - 1)
@@ -11695,11 +12275,6 @@ fn apply_input(
         };
         ui.focus = Focus::Grid;
         ui.foco_do_mouse = false;
-    }
-
-    if ui.screen == layout::Screen::Library && ui.tema == temas::Tema::Xbox
-        && xboxish::passo_da_biblioteca(ui, pending.up, pending.down, pending.left, pending.right, pending.accept, grid.columns as usize, visible.len()) {
-        return;
     }
 
     if let Focus::Header(at) = ui.focus {
@@ -11770,6 +12345,10 @@ fn apply_input(
      * propósito: assim o cabeçalho continua alcançável de dentro da aba — que
      * é como as configurações se comportam hoje, e a assimetria seria
      * gratuita. */
+    if ui.screen == layout::Screen::Downloads && ui.tema == temas::Tema::Xbox {
+        xboxish::passo_da_fila(ui, pending, download_action);
+        return;
+    }
     if ui.screen == layout::Screen::Downloads {
         /* SEM CONTA E SEM FILA, a tela é a de entrada, e os três botões dela
          * são os únicos que respondem. */
@@ -12289,7 +12868,7 @@ fn bench_layout(iterations: usize) -> windows::core::Result<()> {
     let lib = library::placeholder(PLACEHOLDER_GAMES);
     let order = lib.sorted_by_title();
     let ui = UiState::default();
-    let visible = lib.filtered(&order, &ui.query, layout::modo_da_aba(ui.source_filter), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(&ui));
+    let visible = filtrar(&lib, &order, &ui);
     let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
 
     // Aquece: a primeira passagem paga falta de página e cache frio, e incluí-la
@@ -13864,6 +14443,12 @@ fn a_segunda_versao_acha_o_cartao_do_jogo() {
 }
 
 /// O jogo em foco na grade e o da ficha, para `reencontrar_foco` depois de refazer a lista.
+/// Os jogos da grade, com a aba, a busca e o que o tema escolhe por cima.
+fn filtrar(lib: &library::Library, order: &[u32], ui: &UiState) -> Vec<u32> {
+    let v = lib.filtered(order, &ui.query, xboxish::modo_da_biblioteca(ui), layout::SOURCES[ui.source_filter].1, layout::console_da_aba(ui));
+    xboxish::arrumar_biblioteca(ui, lib, v)
+}
+
 fn marcar_foco(ui: &UiState, lib: &library::Library, visible: &[u32]) -> (Option<MarcaDeJogo>, Option<MarcaDeJogo>) {
     let marca = |pos: usize| {
         visible.get(pos).map(|&g| g as usize).filter(|&i| i < lib.len()).map(|i| MarcaDeJogo {

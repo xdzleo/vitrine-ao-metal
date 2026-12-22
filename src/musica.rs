@@ -10,9 +10,6 @@
 //! PAUSA DE VERDADE: com a janela fora de foco (um jogo aberto), a música para onde estava e
 //! volta dali, como no Playnite (`MuteInBackground`), e o aparelho para junto: pausada, ela não
 //! custa nada. Soltar a `Musica` (outro tema, som desligado) encerra a linha.
-//!
-//! O XBOX 360 toca a música do pacote do tema (ver `pacote_tema.rs`), um arquivo do disco, do
-//! mesmo jeito: o Tungsten não traz a dele.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Sample, SampleFormat};
@@ -30,41 +27,21 @@ enum Ordem {
     Pausar,
 }
 
-/// De onde vem a música.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Fonte {
-    /// O `background.mp3` do PS5ish, que vem dentro do programa.
-    Embutida,
-    /// Um arquivo do disco (a música do pacote do tema).
-    Arquivo(std::path::PathBuf),
-}
-
 pub struct Musica {
     tx: Sender<Ordem>,
     tocando: bool,
-    fonte: Fonte,
 }
 
 impl Musica {
     /// A linha nasce parada: nada abre até o primeiro `querer(true)`.
-    #[allow(dead_code)]
     pub fn nova() -> Self {
-        Self::de(Fonte::Embutida)
-    }
-
-    pub fn de(fonte: Fonte) -> Self {
         let (tx, rx) = mpsc::channel();
-        let dela = fonte.clone();
         let _ = std::thread::Builder::new().name("vitrine-musica".into()).spawn(move || {
-            if let Err(e) = linha(rx, &dela) {
+            if let Err(e) = linha(rx) {
                 eprintln!("musica do tema: {e}");
             }
         });
-        Self { tx, tocando: false, fonte }
-    }
-
-    pub fn fonte(&self) -> &Fonte {
-        &self.fonte
+        Self { tx, tocando: false }
     }
 
     /// Toca (de onde parou) ou pausa. Só manda alguma coisa à linha quando muda.
@@ -87,7 +64,7 @@ fn esperar_tocar(rx: &Receiver<Ordem>) -> bool {
     }
 }
 
-fn linha(rx: Receiver<Ordem>, fonte: &Fonte) -> Result<(), String> {
+fn linha(rx: Receiver<Ordem>) -> Result<(), String> {
     if !esperar_tocar(&rx) {
         return Ok(());
     }
@@ -96,7 +73,7 @@ fn linha(rx: Receiver<Ordem>, fonte: &Fonte) -> Result<(), String> {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(mf)?;
     }
-    let r = tocar(&rx, fonte);
+    let r = tocar(&rx);
     unsafe {
         let _ = MFShutdown();
     }
@@ -105,21 +82,16 @@ fn linha(rx: Receiver<Ordem>, fonte: &Fonte) -> Result<(), String> {
 
 /// O leitor da música, em ponto flutuante: na taxa `taxa` se o Windows converter, senão na do
 /// arquivo. Devolve o leitor, a taxa e os canais que ele entrega.
-fn abrir_leitor(fonte: &Fonte, taxa: Option<u32>) -> Result<(IMFSourceReader, u32, usize), String> {
+fn abrir_leitor(taxa: Option<u32>) -> Result<(IMFSourceReader, u32, usize), String> {
     let mf = |e: windows::core::Error| format!("{e}");
     unsafe {
-        let leitor = match fonte {
-            Fonte::Embutida => {
-                let memoria = windows::Win32::UI::Shell::SHCreateMemStream(Some(MP3)).ok_or("sem memória para o MP3")?;
-                let fluxo = MFCreateMFByteStreamOnStream(&memoria).map_err(mf)?;
-                // Sem nome de arquivo, o tipo diz ao Windows qual leitor usar.
-                if let Ok(atributos) = fluxo.cast::<IMFAttributes>() {
-                    let _ = atributos.SetString(&MF_BYTESTREAM_CONTENT_TYPE, windows::core::w!("audio/mpeg"));
-                }
-                MFCreateSourceReaderFromByteStream(&fluxo, None).map_err(mf)?
-            }
-            Fonte::Arquivo(p) => MFCreateSourceReaderFromURL(&windows::core::HSTRING::from(p.as_os_str()), None).map_err(mf)?,
-        };
+        let memoria = windows::Win32::UI::Shell::SHCreateMemStream(Some(MP3)).ok_or("sem memória para o MP3")?;
+        let fluxo = MFCreateMFByteStreamOnStream(&memoria).map_err(mf)?;
+        // Sem nome de arquivo, o tipo diz ao Windows qual leitor usar.
+        if let Ok(atributos) = fluxo.cast::<IMFAttributes>() {
+            let _ = atributos.SetString(&MF_BYTESTREAM_CONTENT_TYPE, windows::core::w!("audio/mpeg"));
+        }
+        let leitor = MFCreateSourceReaderFromByteStream(&fluxo, None).map_err(mf)?;
         let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
         leitor.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).map_err(mf)?;
         leitor.SetStreamSelection(audio, true).map_err(mf)?;
@@ -180,14 +152,14 @@ fn ler(leitor: &IMFSourceReader, saida: &mut Vec<f32>) -> Result<bool, String> {
     Ok(false)
 }
 
-fn tocar(rx: &Receiver<Ordem>, fonte: &Fonte) -> Result<(), String> {
+fn tocar(rx: &Receiver<Ordem>) -> Result<(), String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("nenhum alto-falante")?;
     let suportado = device.default_output_config().map_err(|e| e.to_string())?;
     let formato = suportado.sample_format();
     let config: cpal::StreamConfig = suportado.into();
     let (taxa, canais) = (config.sample_rate, config.channels as usize);
-    let (leitor, ar, ac) = abrir_leitor(fonte, Some(taxa))?;
+    let (leitor, ar, ac) = abrir_leitor(Some(taxa))?;
     let ganho = crate::sound::volume_do_playnite(crate::sound::VOLUME_DA_MUSICA);
 
     // Um quarto de segundo no anel: a pausa e a volta respondem logo.
@@ -286,7 +258,7 @@ mod tests {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
         }
-        let (leitor, ar, ac) = abrir_leitor(&Fonte::Embutida, None).expect("o MP3 abre");
+        let (leitor, ar, ac) = abrir_leitor(None).expect("o MP3 abre");
         assert_eq!((ar, ac), (44_100, 2));
         let mut lido = Vec::new();
         let mut quadros = 0;
@@ -305,17 +277,6 @@ mod tests {
             if depois > 10_000 { break; }
         }
         assert!(voltas >= 1 && depois > 10_000, "voltas {voltas}, depois {depois}");
-        // A música de um arquivo do disco (a do pacote do 360) abre e dá som do mesmo jeito.
-        let dir = std::env::temp_dir().join(format!("tungsten-musica-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let arquivo = dir.join("musica.mp3");
-        std::fs::write(&arquivo, MP3).unwrap();
-        let (leitor, ar, _) = abrir_leitor(&Fonte::Arquivo(arquivo), None).expect("o arquivo abre");
-        assert_eq!(ar, 44_100);
-        ler(&leitor, &mut lido).unwrap();
-        assert!(!lido.is_empty());
-        drop(leitor);
-        let _ = std::fs::remove_dir_all(&dir);
         unsafe {
             let _ = MFShutdown();
         }

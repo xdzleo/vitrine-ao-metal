@@ -4256,7 +4256,8 @@ mod tests {
             servico.send(Command::Enfileirar { titulo: nome.into(), uri: format!("http://127.0.0.1:{porta}/{nome}.bin") });
         }
         let mut visto = 0u64;
-        let r = esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Primeiro").as_deref() == Some("BAIXANDO"));
+        // Os dois: o primeiro pode aparecer baixando antes de o segundo entrar na fila.
+        let r = esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Primeiro").as_deref() == Some("BAIXANDO") && rotulo_de(r, "Segundo").is_some());
         let primeiro = r.linhas.iter().find(|l| l.titulo == "Primeiro").unwrap().id;
         let segundo = r.linhas.iter().find(|l| l.titulo == "Segundo").unwrap().id;
         assert_eq!(rotulo_de(&r, "Segundo").as_deref(), Some("NA FILA"));

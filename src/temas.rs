@@ -15,18 +15,24 @@ pub enum Tema {
     Ps5ish,
     /// A dash do Xbox Series X|S, desenhada aqui do zero. Ver `xboxish.rs`.
     Xbox,
-    /// A dash do Xbox 360 (a NXE), do tema "Xbox 360 NXE Dashboard" de Neon Silicon para o
-    /// Playnite, refeita aqui. Ver `x360.rs`.
+    /// A dash do Xbox 360 na fase Metro (2011), do DashX360 de zivvoz, refeita aqui. Ver `x360.rs`.
     Xbox360,
+    /// A primeira dash do Xbox 360, a das lâminas (2005), também do DashX360. Ver `blades.rs`.
+    Blades,
 }
 
 impl Tema {
-    pub const TODOS: [Tema; 4] = [Tema::Tungsten, Tema::Ps5ish, Tema::Xbox, Tema::Xbox360];
+    pub const TODOS: [Tema; 5] = [Tema::Tungsten, Tema::Ps5ish, Tema::Xbox, Tema::Xbox360, Tema::Blades];
 
     /// As telas divididas (Configurações, Downloads, amigos) saem no jeito do Xbox: a letra
     /// Segoe UI, o canto curto e o foco como chapa cinza de borda verde.
     pub fn estilo_xbox(self) -> bool {
-        matches!(self, Tema::Xbox | Tema::Xbox360)
+        matches!(self, Tema::Xbox | Tema::Xbox360 | Tema::Blades)
+    }
+
+    /// As duas dashes do Xbox 360, que dividem o pacote do DashX360 e o verde do foco.
+    pub fn do_360(self) -> bool {
+        matches!(self, Tema::Xbox360 | Tema::Blades)
     }
 
     /// O nome em `preferencias.txt` ("tema=ps5ish").
@@ -36,6 +42,7 @@ impl Tema {
             Tema::Ps5ish => "ps5ish",
             Tema::Xbox => "xbox",
             Tema::Xbox360 => "xbox360",
+            Tema::Blades => "blades",
         }
     }
 
@@ -48,7 +55,8 @@ impl Tema {
             Tema::Tungsten => "Tungsten",
             Tema::Ps5ish => "PS5ish",
             Tema::Xbox => "Xbox Series",
-            Tema::Xbox360 => "Xbox 360",
+            Tema::Xbox360 => "Xbox 360 Metro",
+            Tema::Blades => "Xbox 360 Blades",
         }
     }
 
@@ -57,7 +65,8 @@ impl Tema {
             Tema::Tungsten => "A dash original: grafite, a brasa no foco e a prateleira de capas.",
             Tema::Ps5ish => "A fileira de jogos no alto e a arte na tela inteira. Do tema de davidkgriggs para o Playnite.",
             Tema::Xbox => "A dash do Xbox Series X|S: os jogos embaixo da arte, e o guia do botão Xbox.",
-            Tema::Xbox360 => "O carrossel de cartões da NXE do Xbox 360. Do tema de Neon Silicon para o Playnite.",
+            Tema::Xbox360 => "Os blocos e as abas do Xbox 360 de 2011. Do DashX360, de zivvoz.",
+            Tema::Blades => "As lâminas do primeiro Xbox 360, de 2005. Do DashX360, de zivvoz.",
         }
     }
 }
@@ -99,7 +108,13 @@ pub fn atual() -> Tema {
 
 pub fn usar(tema: Tema) {
     ATUAL.with(|t| t.set(tema));
+    NO_XBOX.store(tema == Tema::Xbox, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// O tema Xbox está valendo, para as janelas próprias (o teclado e a barra por cima de outros
+/// programas), que se pintam pelo GDI.
+static NO_XBOX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn no_xbox() -> bool { NO_XBOX.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// A cor da casa traduzida para o tema. Estado (verde, amarelo, vermelho) e marcas de fora
 /// passam como estão; só o grafite e a brasa mudam.
@@ -128,26 +143,11 @@ pub fn cor_de(tema: Tema, c: Color, letra: bool) -> Color {
     /* A BRASA, o morno e a tinta são o mesmo laranja em três forças: o foco vira a chapa
      * branca com a letra escura, e o aberto sem foco vira cinza. */
     if da_brasa(c) {
-        if tema == Tema::Xbox360 {
-            /* No 360 o foco é o verde da NXE: a linha escolhida do painel de ajustes é
-             * #CC9BC848 sobre o #1A1A1A, com a letra branca; o texto aceso é o #B4E455. */
+        if tema.estilo_xbox() {
+            // A letra escura de cima da brasa vira branca; a brasa, verde. O do 360 é o
+            // `MetroGreenBrush` do DashX360 (#028D02).
             const CINZA: [f32; 3] = [0.24, 0.24, 0.24];
-            const VERDE: [f32; 3] = [0.507, 0.648, 0.246];
-            let v = if !letra && (0.10..0.12).contains(&alto) {
-                [1.0; 3]
-            } else if letra {
-                if alto < 0.2 { [1.0; 3] } else { [0.706, 0.894, 0.333] }
-            } else {
-                let p = ((alto - 0.30) / 0.70).clamp(0.0, 1.0);
-                let escuro = (0.4 + alto * 2.0).min(1.0);
-                std::array::from_fn(|k| CINZA[k] * escuro + (VERDE[k] - CINZA[k] * escuro) * p)
-            };
-            return [v[0], v[1], v[2], c[3]];
-        }
-        if tema == Tema::Xbox {
-            // A letra escura de cima da brasa vira branca; a brasa, verde.
-            const CINZA: [f32; 3] = [0.24, 0.24, 0.24];
-            const VERDE: [f32; 3] = [0.063, 0.486, 0.063];
+            let verde: [f32; 3] = if tema.do_360() { [0.008, 0.553, 0.008] } else { [0.063, 0.486, 0.063] };
             // A tinta em traço (a bolinha de escolha em cima do foco) também é branca.
             let v = if !letra && (0.10..0.12).contains(&alto) {
                 [1.0; 3]
@@ -156,7 +156,7 @@ pub fn cor_de(tema: Tema, c: Color, letra: bool) -> Color {
             } else {
                 let p = ((alto - 0.30) / 0.70).clamp(0.0, 1.0);
                 let escuro = (0.4 + alto * 2.0).min(1.0);
-                std::array::from_fn(|k| CINZA[k] * escuro + (VERDE[k] - CINZA[k] * escuro) * p)
+                std::array::from_fn(|k| CINZA[k] * escuro + (verde[k] - CINZA[k] * escuro) * p)
             };
             return [v[0], v[1], v[2], c[3]];
         }
@@ -203,18 +203,20 @@ mod tests {
     }
 
     #[test]
-    fn no_360_o_foco_e_o_verde_da_nxe_e_o_cinza_nao_tem_matiz() {
-        let t = Tema::Xbox360;
+    fn no_360_o_foco_e_o_verde_da_metro_e_o_cinza_nao_tem_matiz() {
+        for t in [Tema::Xbox360, Tema::Blades] {
         let chapa = cor(t, glass::BRASA);
-        assert!((chapa[0] - 0.507).abs() < 0.01 && (chapa[1] - 0.648).abs() < 0.01 && (chapa[2] - 0.246).abs() < 0.01, "{chapa:?}");
+        assert!(chapa[0] < 0.02 && (chapa[1] - 0.553).abs() < 0.01 && chapa[2] < 0.02, "{chapa:?}");
         assert_eq!(cor_de(t, glass::TINTA, true), [1.0; 4]);
-        assert_eq!(cor_de(t, glass::BRASA, true), [0.706, 0.894, 0.333, 1.0]);
+        assert!(cor_de(t, glass::BRASA, true)[1] > 0.75);
         let fundo = cor(t, glass::INK);
         assert!(fundo[0] == fundo[1] && fundo[1] == fundo[2], "{fundo:?}");
         for c in [0x6fca8a, 0xf2c84b, 0xff6f5c, 0x25d366, 0x5865f2] {
             assert_eq!(cor(t, crate::theme::rgb(c)), crate::theme::rgb(c), "{c:06x}");
         }
-        assert!(t.estilo_xbox() && Tema::Xbox.estilo_xbox() && !Tema::Ps5ish.estilo_xbox() && !Tema::Tungsten.estilo_xbox());
+        assert!(t.estilo_xbox());
+        }
+        assert!(Tema::Xbox.estilo_xbox() && !Tema::Ps5ish.estilo_xbox() && !Tema::Tungsten.estilo_xbox());
     }
 
     #[test]

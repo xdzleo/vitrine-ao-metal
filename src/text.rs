@@ -64,18 +64,13 @@ pub struct FontKey {
 /// estrada e por isso se lê de longe, com algarismos de largura fixa. Vai dentro do
 /// executável e só existe neste processo; sem ela, o Segoe UI desenha no lugar.
 pub const FAMILIA: &str = "Tungsten Sans";
-const LETRAS: [&[u8]; 8] = [
+const LETRAS: [&[u8]; 5] = [
     include_bytes!("../assets/console/fontes/tungsten-sans-regular.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-medium.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-semibold.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-bold.ttf"),
     // A Lato Bold (OFL) dos rótulos do tema PS5ish.
     include_bytes!("../assets/console/fontes/lato-bold.ttf"),
-    // A Titillium Web (OFL) do tema Xbox 360: as cópias que vêm com o Playnite, as mesmas que
-    // o tema usa. As três se registram como a família "Titillium Web", pesos 300, 400 e 700.
-    include_bytes!("../assets/console/fontes/titillium-web-light.ttf"),
-    include_bytes!("../assets/console/fontes/titillium-web-regular.ttf"),
-    include_bytes!("../assets/console/fontes/titillium-web-bold.ttf"),
 ];
 
 /// O GDI só junta Regular e Bold numa família: os pesos do meio são famílias à parte, e
@@ -234,7 +229,7 @@ impl Atlas {
 /// Os caracteres rasterizados: latim básico, o suplemento latino inteiro (que
 /// é o que dá conta de português, espanhol, francês e alemão) e os poucos
 /// símbolos que a interface usa nominalmente.
-fn charset() -> Vec<char> {
+pub(crate) fn charset() -> Vec<char> {
     let mut chars: Vec<char> = (0x20u32..=0x7e).filter_map(char::from_u32).collect();
     chars.extend((0xa0u32..=0xff).filter_map(char::from_u32));
     chars.extend([
@@ -306,6 +301,19 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
     let chars = charset();
     let symbols = { pick_family(HDC(dc.0), &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
 
+    let finos = { pick_family(HDC(dc.0), FINOS) };
+    // Os do guia e do teclado do Xbox só nos dois tamanhos dele: o menor é do menu do PS5ish.
+    let mut chars_finos: Vec<char> = crate::system_icons::GLYPHS.to_vec();
+    let menor_fino = keys.iter().filter(|k| k.family == Some(crate::system_icons::RESERVA)).map(|k| k.px).min();
+    for c in crate::xboxish::DO_WINDOWS.iter().chain(&crate::xboxish::DO_TECLADO) { if !chars_finos.contains(c) { chars_finos.push(*c); } }
+    let chars_titulo: Vec<char> = crate::xboxish::DO_TITULO.chars().collect();
+    // A do título do teclado e a hora da troca de aplicativo.
+    let chars_meia: Vec<char> = crate::xboxish::DO_TITULO.chars().chain("0123456789:".chars()).collect();
+    let chars_loja: Vec<char> = crate::xboxish::DA_LOJA.chars().collect();
+    // A maior das seminegritas só escreve o título das páginas: com todas as letras da loja,
+    // o atlas das telas maiores que 4K passava da maior textura.
+    let so_titulo = keys.iter().filter(|k| k.family == Some(crate::xboxish::LOJA_MEIA)).map(|k| k.px).max();
+
     let mut fonts = Vec::with_capacity(keys.len());
     let mut pen_x: i32 = 0;
     let mut pen_y: i32 = 0;
@@ -314,11 +322,22 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
     for key in keys {
         let override_family = key.family.map(|name|name.encode_utf16().collect::<Vec<_>>());
         let is_symbol = key.family == Some(crate::system_icons::FONT);
-        let family = if is_symbol { &symbols } else { override_family.as_ref().unwrap_or(&family) };
+        // Os de traço fino do guia: no Windows 10 o Segoe Fluent se chama MDL2, com os mesmos códigos.
+        let fino = key.family == Some(crate::system_icons::RESERVA);
+        let family = if is_symbol { &symbols } else if fino { &finos } else { override_family.as_ref().unwrap_or(&family) };
         // O Segoe Fluent Icons pedido pelo nome (tema PS5ish) é ícone também: os mesmos códigos.
-        let chars: &[char] = if is_symbol || key.family == Some(crate::system_icons::RESERVA) { crate::system_icons::GLYPHS }
-            // Os ícones dos cartões do menu do tema Xbox 360: só os emoji deles.
-            else if key.family.is_some_and(crate::x360::de_icones) { crate::x360::ICONES }
+        let chars: &[char] = if is_symbol { crate::system_icons::GLYPHS } else if fino && Some(key.px) == menor_fino { crate::system_icons::GLYPHS } else if fino { &chars_finos }
+            else if key.family == Some(crate::xboxish::FONTE) { crate::xboxish::DA_CASA }
+            else if key.family == Some(crate::xboxish::FONTE_GRANDE) { crate::xboxish::MARCAS }
+            else if key.family == Some(crate::xboxish::HORA) { crate::xboxish::DA_HORA }
+            else if key.family == Some(crate::xboxish::NUMEROS) { &['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ',', '%'] }
+            else if key.family == Some(crate::xboxish::MEIA_GRANDE) { &chars_meia }
+            else if key.family == Some(crate::xboxish::TITULO) { &chars_titulo }
+            else if key.family == Some(crate::xboxish::LOJA_MEIA) && Some(key.px) == so_titulo { &chars_titulo }
+            else if matches!(key.family, Some(crate::xboxish::LOJA_LISA | crate::xboxish::LOJA_MEIA)) { &chars_loja }
+            // Os desenhos dos blocos dos temas Xbox 360.
+            else if key.family == Some(crate::pano360::GLIFOS) { crate::pano360::ICONES }
+            else if key.family == Some(crate::pano360::DESENHOS) { crate::pano360::DO_GUIA }
             else { &chars };
         let mut logfont = LOGFONTW {
             lfHeight: -(key.px as i32),
@@ -433,7 +452,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
 pub(crate) fn registrar_fontes() {
     static UMA_VEZ: std::sync::Once = std::sync::Once::new();
     UMA_VEZ.call_once(|| unsafe {
-        for fonte in std::iter::once(crate::system_icons::ARQUIVO).chain(LETRAS) {
+        for fonte in [crate::system_icons::ARQUIVO, crate::xboxish::ARQUIVO].into_iter().chain(LETRAS) {
             let mut quantas = 0u32;
             let _ = AddFontMemResourceEx(fonte.as_ptr().cast(), fonte.len() as u32, None, &mut quantas);
         }
@@ -516,6 +535,9 @@ pub fn load_or_build(families: &[&str], keys: &[FontKey], path: Option<&std::pat
     Ok(atlas)
 }
 
+/// Os ícones de traço fino do Windows, na ordem de preferência.
+const FINOS: &[&str] = &[crate::system_icons::RESERVA, "Segoe MDL2 Assets", crate::system_icons::FONT];
+
 unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -527,7 +549,10 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
     h.update([0xff]);
     for ch in crate::system_icons::GLYPHS { h.update((*ch as u32).to_le_bytes()); }
     h.update([0xfe]);
-    for ch in crate::x360::ICONES { h.update((*ch as u32).to_le_bytes()); }
+    for ch in crate::pano360::ICONES.iter().chain(crate::pano360::DO_GUIA) { h.update((*ch as u32).to_le_bytes()); }
+    for ch in crate::xboxish::DO_WINDOWS.iter().chain(&crate::xboxish::DO_TECLADO).chain(crate::xboxish::DA_CASA).chain(crate::xboxish::DA_HORA) { h.update((*ch as u32).to_le_bytes()); }
+    h.update(crate::xboxish::DO_TITULO.as_bytes());
+    h.update(crate::xboxish::DA_LOJA.as_bytes());
     // O executável é o código que rasteriza: outra compilação, outro atlas.
     if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
         h.update(meta.len().to_le_bytes());
@@ -560,6 +585,7 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
     registrar_fontes();
     let family = pick_family(dc, families);
     let symbols = { pick_family(dc, &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
+    let finos = { pick_family(dc, FINOS) };
     h.update(units_bytes(&family));
     h.update(units_bytes(&symbols));
     for key in keys {
@@ -569,7 +595,7 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
         h.update([0]);
         let override_family = key.family.map(|name| name.encode_utf16().collect::<Vec<_>>());
         let is_symbol = key.family == Some(crate::system_icons::FONT);
-        let face = if is_symbol { &symbols } else { override_family.as_ref().unwrap_or(&family) };
+        let face = if is_symbol { &symbols } else if key.family == Some(crate::system_icons::RESERVA) { &finos } else { override_family.as_ref().unwrap_or(&family) };
         let mut logfont = LOGFONTW { lfHeight: -(key.px as i32), lfWeight: key.weight.gdi(), lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
         let peso = if is_symbol || override_family.is_some() { face.clone() } else { face_do_peso(face, key.weight) };
         if peso != *face { logfont.lfWeight = 400; }
@@ -712,46 +738,16 @@ mod cache_tests {
         }
     }
 
-    /// A Titillium dos três pesos são três arquivos, e não um com negrito falso: o GDI acha
-    /// cada um pela família e pelo peso, como o tema Xbox 360 pede.
+    /// Os desenhos dos blocos do 360 saem com tinta.
     #[test]
-    fn a_titillium_tem_os_tres_pesos_de_verdade() {
-        registrar_fontes();
-        let mut cabecas = Vec::new();
-        unsafe {
-            let screen = GetDC(None);
-            let dc = CreateCompatibleDC(screen);
-            ReleaseDC(None, screen);
-            for peso in [Weight::Light, Weight::Normal, Weight::Bold] {
-                let mut logfont = LOGFONTW { lfHeight: -22, lfWeight: peso.gdi(), lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
-                for (i, u) in "Titillium Web".encode_utf16().enumerate() { logfont.lfFaceName[i] = u; }
-                let font = CreateFontIndirectW(&logfont);
-                let antes = SelectObject(dc, HGDIOBJ(font.0));
-                let mut nome = [0u16; 64];
-                let n = GetTextFaceW(dc, Some(&mut nome)) as usize;
-                assert_eq!(String::from_utf16_lossy(&nome[..n.min(64)]).trim_end_matches('\0'), "Titillium Web");
-                let mut head = [0u8; 54];
-                assert_eq!(GetFontData(dc, u32::from_le_bytes(*b"head"), 0, Some(head.as_mut_ptr().cast()), head.len() as u32), 54);
-                cabecas.push(head);
-                SelectObject(dc, antes);
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-            let _ = DeleteDC(dc);
-        }
-        assert!(cabecas[0] != cabecas[1] && cabecas[1] != cabecas[2] && cabecas[0] != cabecas[2], "dois pesos caíram no mesmo arquivo");
-    }
-
-    /// Os emoji do menu do 360 saem com tinta: o da Segoe UI Emoji, e o que só a Segoe UI
-    /// Symbol tem.
-    #[test]
-    fn os_icones_do_menu_do_360_tem_tinta() {
+    fn os_desenhos_do_360_tem_tinta() {
         let keys = [
-            FontKey { px: 64, weight: Weight::Normal, family: Some(crate::x360::EMOJI) },
-            FontKey { px: 64, weight: Weight::Normal, family: Some(crate::x360::SIMBOLO) },
+            FontKey { px: 64, weight: Weight::Normal, family: Some(crate::pano360::GLIFOS) },
+            FontKey { px: 64, weight: Weight::Normal, family: Some(crate::pano360::DESENHOS) },
         ];
         let atlas = build(&["Segoe UI"], &keys).unwrap();
-        for &ch in crate::x360::ICONES {
-            let f = atlas.font(crate::x360::fonte_do_icone(ch));
+        for (qual, &ch) in crate::pano360::ICONES.iter().map(|c| (0, c)).chain(crate::pano360::DO_GUIA.iter().map(|c| (1, c))) {
+            let f = atlas.font(qual);
             let g = f.glyph(ch);
             let (x0, y0) = ((g.u0 * atlas.side as f32) as usize, (g.v0 * atlas.altura as f32) as usize);
             let tinta: u32 = (y0..y0 + g.h as usize).flat_map(|y| (x0..x0 + g.w as usize).map(move |x| (x, y)))

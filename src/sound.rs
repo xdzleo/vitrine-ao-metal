@@ -351,6 +351,8 @@ pub struct Sound {
     livre: Option<IXAudio2SourceVoice>,
     /// Os canais dos sons do PS5ish (ver `DoTema`).
     tema: Vec<IXAudio2SourceVoice>,
+    /// Os do console (`sons_xbox.rs`): dois canais, 48 kHz, um por cima do outro.
+    console: Vec<IXAudio2SourceVoice>,
     enabled: bool,
     /// Os sons do pacote do tema (ver `pacote_tema.rs`), no lugar dos da casa.
     proprios: [Option<&'static [i16]>; 4],
@@ -431,6 +433,16 @@ impl Sound {
                 }
             }
 
+            let estereo = WAVEFORMATEX { nChannels: 2, nAvgBytesPerSec: RATE * 4, nBlockAlign: 4, ..format };
+            let mut console = Vec::new();
+            for _ in 0..CANAIS_DO_TEMA {
+                let mut voz: Option<IXAudio2SourceVoice> = None;
+                let ok = engine.CreateSourceVoice(&mut voz, &estereo, 0, 2.0, None, None, None).is_ok();
+                if let Some(voz) = voz.filter(|_| ok) {
+                    if voz.Start(0, XAUDIO2_COMMIT_NOW).is_ok() { console.push(voz); }
+                }
+            }
+
             Some(Self {
                 engine,
                 _master: master,
@@ -438,6 +450,7 @@ impl Sound {
                 samples,
                 livre,
                 tema,
+                console,
                 enabled: true,
                 proprios: [None; 4],
             })
@@ -572,6 +585,36 @@ impl Sound {
         }
     }
 
+    /// Toca um som do console, por cima dos que ainda soam. `false`: não há esse som neste PC.
+    pub fn tocar_console(&self, qual: crate::sons_xbox::Som) -> bool {
+        let Some((amostras, volume)) = crate::sons_xbox::amostras(qual) else { return false };
+        self.tocar_amostras(amostras, volume);
+        true
+    }
+
+    /// Toca amostras prontas (48 kHz, estéreo) numa das vozes do console.
+    pub fn tocar_amostras(&self, amostras: &'static [i16], volume: f32) {
+        if !self.enabled { return; }
+        let livre = self.console.iter().find(|voz| unsafe {
+            let mut estado = XAUDIO2_VOICE_STATE::default();
+            voz.GetState(&mut estado, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+            let fila = { estado.BuffersQueued };
+            fila == 0
+        });
+        // Com todos ocupados, este fica mudo: já há oito soando.
+        let Some(voz) = livre else { return };
+        unsafe {
+            let buffer = XAUDIO2_BUFFER {
+                Flags: XAUDIO2_END_OF_STREAM,
+                AudioBytes: std::mem::size_of_val(amostras) as u32,
+                pAudioData: amostras.as_ptr() as *const u8,
+                ..Default::default()
+            };
+            let _ = voz.SetVolume(volume, XAUDIO2_COMMIT_NOW);
+            let _ = voz.SubmitSourceBuffer(&buffer, None);
+        }
+    }
+
     /// Para o som de fora (a abertura pulada).
     pub fn stop_pcm(&self) {
         if let Some(voice) = &self.livre {
@@ -587,7 +630,7 @@ impl Drop for Sound {
         // As vozes apontam para `samples`; pará-las antes de o vetor sair de
         // cena é o que garante que o motor não leia memória liberada.
         unsafe {
-            for voice in self.voices.iter().chain(self.livre.iter()).chain(&self.tema) {
+            for voice in self.voices.iter().chain(self.livre.iter()).chain(&self.tema).chain(&self.console) {
                 voice.Stop(0, XAUDIO2_COMMIT_NOW).ok();
                 let _ = voice.FlushSourceBuffers();
             }

@@ -8,10 +8,10 @@
 //! Tudo fica em `%LOCALAPPDATA%\Vitrine\temas\<tema>`, com nomes fixos. O arquivo `desligado`
 //! na pasta guarda a escolha de não usar, sem apagar nada.
 //!
-//! O XBOX 360 LEVA MAIS: o pacote do tema do Playnite traz o papel de parede da NXE, o
-//! logotipo do Xbox e a música de fundo, que o Tungsten não pode trazer (são da Microsoft).
-//! Esses três só valem para ele: nos outros temas uma imagem do pacote é ignorada, e a música
-//! de fundo nunca vira o som de voltar (o "back" de "background").
+//! OS DOIS TEMAS DO XBOX 360 LEVAM MAIS: usam o pacote do DashX360 (ver `dashx.rs`), com os
+//! ícones, os fundos, os sons e a abertura das dashes. Um vídeo ou um som solto da pessoa
+//! continua valendo por cima dele. A música de fundo de um pacote nunca vira o som de voltar
+//! (o "back" de "background").
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,6 @@ const MAXIMO: u64 = 300 * 1024 * 1024;
 const VIDEOS: [&str; 4] = ["mp4", "m4v", "mov", "wmv"];
 const SONS: [&str; 5] = ["wav", "mp3", "m4a", "wma", "flac"];
 const PACOTES: [&str; 3] = ["zip", "pext", "pthm"];
-const IMAGENS: [&str; 3] = ["png", "jpg", "jpeg"];
 const CUES: [(Cue, &str); 4] = [(Cue::Move, "mover"), (Cue::Accept, "aceitar"), (Cue::Back, "voltar"), (Cue::Launch, "abrir")];
 
 /// O que a tela precisa saber do pacote do tema.
@@ -32,12 +31,10 @@ const CUES: [(Cue, &str); 4] = [(Cue::Move, "mover"), (Cue::Accept, "aceitar"), 
 pub struct Resumo {
     pub intro: bool,
     pub sons: usize,
-    /// Só no Xbox 360: o fundo, o logotipo e a música (o arquivo, ligado ou não).
-    pub fundo: bool,
-    pub logo: bool,
-    pub musica: Option<PathBuf>,
-    /// Muda quando o fundo ou o logotipo em uso muda (outro arquivo, ligado ou desligado):
-    /// as imagens do tema são refeitas.
+    /// O pacote do DashX360 está no disco (nos temas do Xbox 360).
+    pub dashx: bool,
+    /// Muda quando as imagens do pacote em uso mudam (outro pacote, outro fundo, ligado ou
+    /// desligado): a folha do tema é refeita.
     pub imagens: u64,
     pub ligado: bool,
     pub ocupado: bool,
@@ -48,44 +45,19 @@ pub struct Resumo {
 
 impl Resumo {
     pub fn tem_algo(&self) -> bool {
-        self.intro || self.sons > 0 || self.fundo || self.logo || self.musica.is_some()
+        self.intro || self.sons > 0 || self.dashx
     }
 }
 
-/// "a, b e c".
-fn juntar(partes: &[String]) -> String {
-    match partes {
-        [] => String::new(),
-        [um] => um.clone(),
-        [resto @ .., ultimo] => format!("{} e {ultimo}", resto.join(", ")),
-    }
-}
-
-/// O que o pacote tem, numa frase: "Este tema tem intro e 4 sons próprios."
-fn frase(intro: bool, sons: usize, fundo: bool, logo: bool, musica: bool) -> String {
-    let mut partes = Vec::new();
-    if intro { partes.push("intro".to_string()); }
-    if sons > 0 { partes.push(if fundo || logo || musica { format!("{sons} sons") } else { "sons".into() }); }
-    if fundo { partes.push("fundo".into()); }
-    if logo { partes.push("logotipo".into()); }
-    if musica { partes.push("música".into()); }
-    match partes.len() {
-        0 => "Este tema ainda não tem nenhum.".into(),
-        1 if intro => "Este tema tem intro própria.".into(),
-        1 if musica => "Este tema tem música própria.".into(),
-        // O fundo ou o logotipo, sozinho.
-        1 if sons == 0 => format!("Este tema tem {} próprio.", partes[0]),
-        _ => format!("Este tema tem {} próprios.", juntar(&partes)),
-    }
-}
-
-/// Um número que muda quando um dos arquivos muda (outro tamanho ou outra data).
-fn carimbo(arquivos: &[Option<PathBuf>]) -> u64 {
-    arquivos.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, a| {
-        let m = a.as_ref().and_then(|a| a.metadata().ok());
-        let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
-        [m.map_or(u64::MAX, |m| m.len()), t].iter().fold(h, |h, v| (h ^ v).wrapping_mul(0x100_0000_01b3))
-    })
+/// O que o pacote tem, numa frase: "Este tema tem intro e sons próprios."
+fn frase(intro: bool, sons: usize, dashx: bool) -> String {
+    match (dashx, intro, sons > 0) {
+        (true, _, _) => "O pacote do DashX360: ícones, fundos, sons e abertura.",
+        (_, true, true) => "Este tema tem intro e sons próprios.",
+        (_, true, false) => "Este tema tem intro própria.",
+        (_, false, true) => "Este tema tem sons próprios.",
+        _ => "Este tema ainda não tem nenhum.",
+    }.into()
 }
 
 pub fn pasta(tema: Tema) -> PathBuf {
@@ -100,51 +72,15 @@ pub fn resumo(tema: Tema) -> Resumo {
     let p = pasta(tema);
     let ligado = !p.join("desligado").is_file();
     let (intro, sons) = (achar(&p, "intro", &VIDEOS).is_some(), CUES.iter().filter(|(_, n)| achar(&p, n, &SONS).is_some()).count());
-    let o_360 = tema == Tema::Xbox360;
-    let (f, l) = if o_360 { (achar(&p, "fundo", &IMAGENS), achar(&p, "logo", &IMAGENS)) } else { (None, None) };
-    let musica = if o_360 { achar(&p, "musica", &SONS) } else { None };
-    Resumo {
-        intro,
-        sons,
-        fundo: f.is_some(),
-        logo: l.is_some(),
-        frase: frase(intro, sons, f.is_some(), l.is_some(), musica.is_some()),
-        musica,
-        imagens: if ligado { carimbo(&[f, l]) } else { 0 },
-        ligado,
-        ..Default::default()
-    }
-}
-
-/// As peças do 360, se há e estão ligadas: o papel de parede, o logotipo e a música.
-pub fn fundo(tema: Tema) -> Option<PathBuf> {
-    so_do_360(tema, "fundo", &IMAGENS)
-}
-
-pub fn logo(tema: Tema) -> Option<PathBuf> {
-    so_do_360(tema, "logo", &IMAGENS)
-}
-
-pub fn musica(tema: Tema) -> Option<PathBuf> {
-    so_do_360(tema, "musica", &SONS)
-}
-
-/// Muda quando a música que o tema toca muda: outro arquivo, outro tamanho ou outra data.
-pub fn carimbo_da_musica(tema: Tema) -> u64 {
-    carimbo(&[musica(tema)])
-}
-
-fn so_do_360(tema: Tema, nome: &str, tipos: &[&str]) -> Option<PathBuf> {
-    let p = pasta(tema);
-    if tema != Tema::Xbox360 || p.join("desligado").is_file() { return None; }
-    achar(&p, nome, tipos)
+    let dashx = crate::dashx::usa(tema) && crate::dashx::tem();
+    Resumo { intro, sons, dashx, frase: frase(intro, sons, dashx), imagens: crate::dashx::carimbo(tema), ligado, ..Default::default() }
 }
 
 /// O vídeo da intro, se há um e está ligado.
 pub fn intro(tema: Tema) -> Option<PathBuf> {
     let p = pasta(tema);
     if p.join("desligado").is_file() { return None; }
-    achar(&p, "intro", &VIDEOS)
+    achar(&p, "intro", &VIDEOS).or_else(|| crate::dashx::intro(tema))
 }
 
 /// Os sons do pacote, na ordem de `Cue::index`. O que falta usa o de confirmar, para não
@@ -160,12 +96,12 @@ pub fn sons(tema: Tema) -> [Option<Vec<i16>>; 4] {
 
 pub fn ligar(tema: Tema, sim: bool) {
     let marca = pasta(tema).join("desligado");
-    let feito = if sim { std::fs::remove_file(&marca) } else { std::fs::write(&marca, b"") };
+    let feito = if sim { std::fs::remove_file(&marca) } else { std::fs::create_dir_all(pasta(tema)).and_then(|()| std::fs::write(&marca, b"")) };
     if let Err(e) = feito { eprintln!("pacote do tema: {e}"); }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Peca { Intro, Som(usize), Fundo, Logo, Musica }
+enum Peca { Intro, Som(usize) }
 
 impl Peca {
     /// O nome com que fica na pasta, e os tipos que ele pode ter.
@@ -173,9 +109,6 @@ impl Peca {
         match self {
             Peca::Intro => ("intro", &VIDEOS),
             Peca::Som(k) => (CUES[k].1, &SONS),
-            Peca::Fundo => ("fundo", &IMAGENS),
-            Peca::Logo => ("logo", &IMAGENS),
-            Peca::Musica => ("musica", &SONS),
         }
     }
 }
@@ -198,21 +131,9 @@ fn classificar(tema: Tema, caminho: &str) -> Option<(Peca, u32)> {
         };
         return Some((Peca::Intro, 1 + do_tema + if tem(&["intro", "boot", "startup"]) { 10 } else { 0 }));
     }
-    let o_360 = tema == Tema::Xbox360;
-    if IMAGENS.contains(&ext.as_str()) {
-        // O papel de parede e o logotipo que o tema da NXE traz ("Standard NXE.png" e
-        // "Xbox Logo.png"); as outras imagens do pacote são ícones do próprio tema.
-        if !o_360 { return None; }
-        if tem(&["standardnxe"]) { return Some((Peca::Fundo, 3)); }
-        if tem(&["wallpaper", "papeldeparede"]) || (tem(&["nxe"]) && tem(&["background", "fundo"])) { return Some((Peca::Fundo, 2)); }
-        if tem(&["xboxlogo"]) { return Some((Peca::Logo, 2)); }
-        return None;
-    }
     if !SONS.contains(&ext.as_str()) { return None; }
     // A música de fundo nunca é um clique (e "background" tem "back").
-    if tem(&["background", "music", "musica", "bgm", "soundtrack"]) {
-        return o_360.then_some((Peca::Musica, if tem(&["background", "bgm"]) { 2 } else { 1 }));
-    }
+    if tem(&["background", "music", "musica", "bgm", "soundtrack"]) { return None; }
     const NOMES: [(usize, &[&str]); 4] = [
         (2, &["promptclose", "back", "voltar", "cancel", "return"]),
         (0, &["navigat", "mover", "move", "focus", "hover", "scroll"]),
@@ -226,6 +147,11 @@ fn classificar(tema: Tema, caminho: &str) -> Option<(Peca, u32)> {
 
 /// Guarda o que servir dos arquivos dados. Devolve o recado para a tela.
 pub fn instalar(tema: Tema, arquivos: &[PathBuf]) -> Result<String, String> {
+    if let Some(z) = arquivos.iter().find(|a| tema.do_360() && crate::dashx::e_o_pacote(a)) {
+        let n = crate::dashx::instalar(z)?;
+        let _ = std::fs::remove_file(pasta(tema).join("desligado"));
+        return Ok(format!("Pacote do DashX360 pronto: {n} arquivos. A abertura toca na próxima vez."));
+    }
     instalar_em(tema, &pasta(tema), arquivos)
 }
 
@@ -254,11 +180,10 @@ fn instalar_em(tema: Tema, destino: &Path, arquivos: &[PathBuf]) -> Result<Strin
         }
     }
     if melhores.is_empty() {
-        return Err(if tema == Tema::Xbox360 { "Não achei intro, sons, fundo nem música nesse arquivo." } else { "Não achei intro nem sons de navegação nesse arquivo." }.into());
+        return Err("Não achei intro nem sons de navegação nesse arquivo.".into());
     }
     std::fs::create_dir_all(destino).map_err(|e| e.to_string())?;
     let (mut intro, mut sons) = (false, 0);
-    let mut extras: Vec<String> = Vec::new();
     for (peca, _, ext, de) in melhores {
         let (nome, tipos) = peca.arquivo();
         let novo = destino.join(format!("novo-{nome}.{ext}"));
@@ -270,11 +195,9 @@ fn instalar_em(tema: Tema, destino: &Path, arquivos: &[PathBuf]) -> Result<Strin
                 std::io::copy(&mut e.take(MAXIMO), &mut f).map(|_| ()).map_err(|e| e.to_string())
             }),
         };
-        // Um som (ou uma imagem) que o Windows não lê não substitui o que funcionava.
+        // Um som que o Windows não lê não substitui o que funcionava.
         let serve = copiado.and_then(|()| match peca {
-            Peca::Som(_) | Peca::Musica => ler_som(&novo).map(|_| ()),
-            Peca::Fundo | Peca::Logo => std::fs::read(&novo).map_err(|e| e.to_string())
-                .and_then(|b| crate::covers::image_size(&b).map(|_| ()).map_err(|_| "não é uma imagem".to_string())),
+            Peca::Som(_) => ler_som(&novo).map(|_| ()),
             Peca::Intro => Ok(()),
         });
         if let Err(e) = serve {
@@ -287,30 +210,9 @@ fn instalar_em(tema: Tema, destino: &Path, arquivos: &[PathBuf]) -> Result<Strin
         match peca {
             Peca::Intro => intro = true,
             Peca::Som(_) => sons += 1,
-            Peca::Fundo => extras.push("fundo".into()),
-            Peca::Logo => extras.push("logotipo".into()),
-            Peca::Musica => extras.push("música".into()),
         }
     }
     let _ = std::fs::remove_file(destino.join("desligado"));
-    if !extras.is_empty() {
-        // Na ordem em que a tela os mostra: o fundo, o logotipo, a música.
-        let ordem = |e: &String| ["fundo", "logotipo", "música"].iter().position(|o| o == e);
-        extras.sort_by_key(ordem);
-        let mut partes = Vec::new();
-        if intro { partes.push("intro".to_string()); }
-        if sons > 0 { partes.push(format!("{sons} sons")); }
-        partes.extend(extras);
-        // Sozinha, a peça manda na palavra: "Fundo pronto.", "Música pronta.".
-        let pronto = match partes.as_slice() {
-            [so] if so == "música" => "pronta",
-            [_] => "pronto",
-            _ => "prontos",
-        };
-        let mut t = juntar(&partes);
-        if let Some(c) = t.get(..1) { t.replace_range(..1, &c.to_uppercase()); }
-        return Ok(format!("{t} {pronto}.{}", if intro { " A intro toca na próxima abertura." } else { "" }));
-    }
     match (intro, sons) {
         (false, 0) => Err("O Windows não conseguiu ler os arquivos.".into()),
         (true, 0) => Ok("Intro pronta. Ela toca na próxima vez que o Tungsten abrir.".into()),
@@ -325,24 +227,35 @@ fn abrir_zip(p: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
 }
 
 /// Baixa o link que a pessoa copiou e guarda o que servir dele. Numa thread, nunca no laço.
+/// Nos temas do Xbox 360 o link é sempre o do pacote do DashX360 (`dashx::LINK`).
 pub fn baixar(tema: Tema, link: &str) -> Result<String, String> {
+    if link == crate::dashx::LINK {
+        return trazer(tema, link, Some("dashx360.zip"), |alvo| instalar(tema, &[alvo.to_path_buf()]));
+    }
     baixar_em(tema, &pasta(tema), link)
 }
 
 fn baixar_em(tema: Tema, destino: &Path, link: &str) -> Result<String, String> {
+    trazer(tema, link, None, |alvo| instalar_em(tema, destino, &[alvo.to_path_buf()]))
+}
+
+/// Baixa `link` para uma pasta temporária, entrega o arquivo a `usar` e limpa tudo. `como`: o
+/// nome do arquivo, para um link que não o diz.
+fn trazer(tema: Tema, link: &str, como: Option<&str>, usar: impl FnOnce(&Path) -> Result<String, String>) -> Result<String, String> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let temp = std::env::temp_dir().join(format!("tungsten-tema-{}-{}", tema.chave(), std::process::id()));
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
     let r = rt.block_on(async {
-        let cliente = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).timeout(std::time::Duration::from_secs(600))
+        let cliente = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).timeout(std::time::Duration::from_secs(1200))
             .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"))).build().map_err(|e| e.to_string())?;
         let mut resp = cliente.get(link).send().await.and_then(|r| r.error_for_status()).map_err(|_| "O link não respondeu.".to_string())?;
         // O nome vem do endereço final: um link curto leva ao arquivo.
         let nome = resp.url().path_segments().and_then(|mut s| s.next_back()).unwrap_or("").to_string();
         let do_link = link.split(['?', '#']).next().and_then(|l| l.rsplit('/').next()).unwrap_or("").to_string();
-        let conhecido = |n: &str| { let t = tipo(n); VIDEOS.contains(&t.as_str()) || SONS.contains(&t.as_str()) || PACOTES.contains(&t.as_str()) || IMAGENS.contains(&t.as_str()) };
-        let nome = [nome, do_link].into_iter().find(|n| conhecido(n)).ok_or("O link tem que ser direto para um vídeo, um som ou um pacote (.zip, .pext, .pthm).")?;
+        let conhecido = |n: &str| { let t = tipo(n); VIDEOS.contains(&t.as_str()) || SONS.contains(&t.as_str()) || PACOTES.contains(&t.as_str()) };
+        let nome = como.map(str::to_string).or_else(|| [nome, do_link].into_iter().find(|n| conhecido(n)))
+            .ok_or("O link tem que ser direto para um vídeo, um som ou um pacote (.zip, .pext, .pthm).")?;
         let limpo: String = nome.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
         let alvo = temp.join(limpo);
         let mut f = std::fs::File::create(&alvo).map_err(|e| e.to_string())?;
@@ -354,7 +267,7 @@ fn baixar_em(tema: Tema, destino: &Path, link: &str) -> Result<String, String> {
         }
         Ok(alvo)
     });
-    let r = r.and_then(|alvo| instalar_em(tema, destino, &[alvo]));
+    let r = r.and_then(|alvo| usar(&alvo));
     let _ = std::fs::remove_dir_all(&temp);
     r
 }
@@ -370,7 +283,7 @@ pub fn escolher(dona: isize) -> Option<Vec<PathBuf>> {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         d.SetOptions(d.GetOptions().ok()? | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST).ok()?;
         d.SetTitle(w!("Intro e sons do tema")).ok()?;
-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Vídeo, sons, imagens ou pacote"), pszSpec: w!("*.mp4;*.m4v;*.mov;*.wmv;*.wav;*.mp3;*.m4a;*.wma;*.flac;*.png;*.jpg;*.jpeg;*.zip;*.pext;*.pthm") }]).ok()?;
+        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Vídeo, sons ou pacote"), pszSpec: w!("*.mp4;*.m4v;*.mov;*.wmv;*.wav;*.mp3;*.m4a;*.wma;*.flac;*.zip;*.pext;*.pthm") }]).ok()?;
         d.Show(HWND(dona as *mut _)).ok()?;
         let itens = d.GetResults().ok()?;
         let mut v = Vec::new();
@@ -385,11 +298,17 @@ pub fn escolher(dona: isize) -> Option<Vec<PathBuf>> {
 
 /// Um som do disco como o motor da interface toca: 16 bits, um canal, 48 kHz. Cinco segundos
 /// no máximo, e só os primeiros: é um clique, e não uma música.
-pub fn ler_som(p: &Path) -> Result<Vec<i16>, String> {
+pub fn ler_som(p: &Path) -> Result<Vec<i16>, String> { decodificar(p, 5, 1) }
+
+/// O mesmo, nos dois canais (intercalados), até `segundos`.
+pub fn ler_som_estereo(p: &Path, segundos: usize) -> Result<Vec<i16>, String> { decodificar(p, segundos, 2) }
+
+/// `saem`: 1 (tudo somado num canal) ou 2 (os dois primeiros; o de um canal só se repete).
+fn decodificar(p: &Path, segundos: usize, saem: usize) -> Result<Vec<i16>, String> {
     use windows::Win32::Media::MediaFoundation::*;
     const TAXA: u32 = 48_000;
     let mf = |e: windows::core::Error| e.to_string();
-    let mut mono: Vec<f32> = Vec::new();
+    let mut lidos: Vec<f32> = Vec::new();
     let taxa;
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
@@ -406,7 +325,7 @@ pub fn ler_som(p: &Path) -> Result<Vec<i16>, String> {
             let atual = reader.GetCurrentMediaType(audio).map_err(mf)?;
             let taxa = atual.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(mf)?.max(1);
             let canais = atual.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(mf)?.max(1) as usize;
-            while mono.len() < taxa as usize * 5 {
+            while lidos.len() < taxa as usize * segundos * saem {
                 let (mut flags, mut amostra) = (0u32, None);
                 reader.ReadSample(audio, 0, None, Some(&mut flags), None, Some(&mut amostra)).map_err(mf)?;
                 if let Some(a) = amostra {
@@ -414,7 +333,11 @@ pub fn ler_som(p: &Path) -> Result<Vec<i16>, String> {
                     let (mut dados, mut n) = (std::ptr::null_mut(), 0u32);
                     b.Lock(&mut dados, None, Some(&mut n)).map_err(mf)?;
                     let bytes = std::slice::from_raw_parts(dados as *const u8, n as usize);
-                    mono.extend(bytes.chunks_exact(4 * canais).map(|q| q.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).sum::<f32>() / canais as f32));
+                    let valor = |c: &[u8]| f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    for q in bytes.chunks_exact(4 * canais) {
+                        if saem == 1 { lidos.push(q.chunks_exact(4).map(valor).sum::<f32>() / canais as f32); }
+                        else { lidos.extend([valor(&q[..4]), valor(&q[4 * (canais - 1).min(1)..][..4])]); }
+                    }
                     let _ = b.Unlock();
                 }
                 // Com erro o leitor não traz amostra nem fim: seguir lendo seria um laço sem fim.
@@ -425,15 +348,17 @@ pub fn ler_som(p: &Path) -> Result<Vec<i16>, String> {
         let _ = MFShutdown();
         taxa = lido?;
     }
-    mono.truncate(taxa as usize * 5);
-    if mono.is_empty() { return Err("sem som".into()); }
+    lidos.truncate(taxa as usize * segundos * saem);
+    let quadros = lidos.len() / saem;
+    if quadros == 0 { return Err("sem som".into()); }
     let passo = taxa as f64 / TAXA as f64;
-    let total = (mono.len() as f64 / passo) as usize;
-    let mut out: Vec<i16> = (0..total).map(|n| {
+    let total = (quadros as f64 / passo) as usize;
+    let mut out: Vec<i16> = (0..total * saem).map(|k| {
+        let (n, canal) = (k / saem, k % saem);
         let x = n as f64 * passo;
         let (i, f) = (x as usize, (x - x.floor()) as f32);
-        let a = mono[i.min(mono.len() - 1)];
-        let b = mono[(i + 1).min(mono.len() - 1)];
+        let a = lidos[i.min(quadros - 1) * saem + canal];
+        let b = lidos[(i + 1).min(quadros - 1) * saem + canal];
         ((a + (b - a) * f).clamp(-1.0, 1.0) * i16::MAX as f32) as i16
     }).collect();
     // As pontas em zero: degrau é estalo.
@@ -509,101 +434,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Um PNG 2×2 de verdade (blocos "stored" do deflate).
-    fn png() -> Vec<u8> {
-        fn crc(d: &[u8]) -> u32 {
-            let mut c = !0u32;
-            for &b in d {
-                c ^= b as u32;
-                for _ in 0..8 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }; }
-            }
-            !c
-        }
-        fn pedaco(out: &mut Vec<u8>, tipo: &[u8], d: &[u8]) {
-            out.extend((d.len() as u32).to_be_bytes());
-            let mut t = tipo.to_vec();
-            t.extend(d);
-            out.extend(&t);
-            out.extend(crc(&t).to_be_bytes());
-        }
-        let cru: Vec<u8> = (0..2).flat_map(|_| [0u8, 9, 200, 9, 255, 9, 200, 9, 255]).collect();
-        let mut z = vec![0x78, 0x01, 1];
-        z.extend((cru.len() as u16).to_le_bytes());
-        z.extend((!(cru.len() as u16)).to_le_bytes());
-        z.extend(&cru);
-        let (mut a, mut b) = (1u32, 0u32);
-        for &x in &cru { a = (a + x as u32) % 65521; b = (b + a) % 65521; }
-        z.extend(((b << 16) | a).to_be_bytes());
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::new();
-        ihdr.extend(2u32.to_be_bytes());
-        ihdr.extend(2u32.to_be_bytes());
-        ihdr.extend([8, 6, 0, 0, 0]);
-        pedaco(&mut out, b"IHDR", &ihdr);
-        pedaco(&mut out, b"IDAT", &z);
-        pedaco(&mut out, b"IEND", &[]);
-        out
-    }
-
     #[test]
     fn a_musica_de_fundo_nunca_vira_o_som_de_voltar() {
         for tema in Tema::TODOS {
             assert_ne!(classificar(tema, "Audio/background.mp3").map(|c| c.0), Some(Peca::Som(2)), "{tema:?}");
             assert_eq!(classificar(tema, "Sounds/Back.wav").map(|c| c.0), Some(Peca::Som(2)));
         }
-        assert_eq!(classificar(Tema::Xbox360, "Audio/background.mp3").map(|c| c.0), Some(Peca::Musica));
-        assert_eq!(classificar(Tema::Ps5ish, "Audio/background.mp3"), None, "o PS5ish já traz a música dele");
-        // As imagens só valem no 360, e só o fundo e o logotipo.
-        assert_eq!(classificar(Tema::Xbox360, "Images/Standard NXE.png").map(|c| c.0), Some(Peca::Fundo));
-        assert_eq!(classificar(Tema::Xbox360, "Images/Xbox Logo.png").map(|c| c.0), Some(Peca::Logo));
         assert_eq!(classificar(Tema::Xbox360, "Images/Icons/Settings.png"), None);
-        assert_eq!(classificar(Tema::Xbox, "Images/Standard NXE.png"), None);
     }
 
     #[test]
-    fn o_pacote_do_360_traz_o_fundo_o_logotipo_e_a_musica() {
-        let dir = std::env::temp_dir().join(format!("tungsten-pacote-360-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pacote = dir.join("Xbox360NXE.pthm");
-        let mut z = zip::ZipWriter::new(std::fs::File::create(&pacote).unwrap());
-        let op = zip::write::SimpleFileOptions::default();
-        let (som, foto) = (wav(330.0, 44_100, 2), png());
-        for (nome, dados) in [("Images/Standard NXE.png", foto.as_slice()), ("Images/Xbox Logo.png", &foto), ("Images/Icons/Gear.png", &foto),
-            ("Audio/background.wav", &som), ("Audio/Navigate.wav", &som), ("Audio/Back.wav", &som), ("theme.yaml", b"Name: NXE")] {
-            z.start_file(nome, op).unwrap();
-            z.write_all(dados).unwrap();
-        }
-        z.finish().unwrap();
-        let alvo = dir.join("saida");
-        let recado = instalar_em(Tema::Xbox360, &alvo, std::slice::from_ref(&pacote)).unwrap();
-        assert_eq!(recado, "2 sons, fundo, logotipo e música prontos.");
-        let mut nomes: Vec<_> = std::fs::read_dir(&alvo).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        nomes.sort();
-        assert_eq!(nomes, ["fundo.png", "logo.png", "mover.wav", "musica.wav", "voltar.wav"]);
-        // Nos outros temas o mesmo pacote só dá os sons, e a música não vira o voltar.
-        let outro = dir.join("outro");
-        assert_eq!(instalar_em(Tema::Ps5ish, &outro, &[pacote]).unwrap(), "2 sons prontos.");
-        let voltar = std::fs::read(outro.join("voltar.wav")).unwrap();
-        assert_eq!(voltar, som, "o voltar é o Back.wav");
-        // Uma imagem estragada não substitui a que funcionava.
-        let ruim = dir.join("Standard NXE.png");
-        std::fs::write(&ruim, b"isto nao e imagem").unwrap();
-        assert!(instalar_em(Tema::Xbox360, &alvo, &[ruim]).is_err());
-        assert_eq!(std::fs::read(alvo.join("fundo.png")).unwrap(), foto);
-        // Uma peça sozinha concorda com ela.
-        let boa = dir.join("Wallpaper.png");
-        std::fs::write(&boa, &foto).unwrap();
-        assert_eq!(instalar_em(Tema::Xbox360, &alvo, &[boa]).unwrap(), "Fundo pronto.");
-        let fundo_so = dir.join("background music.wav");
-        std::fs::write(&fundo_so, &som).unwrap();
-        assert_eq!(instalar_em(Tema::Xbox360, &alvo, &[fundo_so]).unwrap(), "Música pronta.");
-        assert_eq!(frase(false, 0, true, false, false), "Este tema tem fundo próprio.");
-        assert_eq!(frase(false, 0, false, true, false), "Este tema tem logotipo próprio.");
-        assert_eq!(frase(false, 0, false, false, true), "Este tema tem música própria.");
-        assert_eq!(frase(false, 2, true, true, true), "Este tema tem 2 sons, fundo, logotipo e música próprios.");
-        assert_eq!(frase(true, 4, false, false, false), "Este tema tem intro e sons próprios.");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_frase_diz_o_que_o_tema_tem() {
+        assert_eq!(frase(true, 4, false), "Este tema tem intro e sons próprios.");
+        assert_eq!(frase(false, 0, false), "Este tema ainda não tem nenhum.");
+        assert!(frase(true, 4, true).contains("DashX360"));
     }
 
     /// O botão de baixar, contra um servidor daqui: o pacote certo, o link morto e o link que

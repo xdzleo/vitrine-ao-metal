@@ -136,7 +136,7 @@ fn row(key: impl Into<String>, label: impl Into<String>, detail: impl Into<Strin
     Row { key: key.into(), label: label.into(), detail: detail.into(), action: PanelAction::Remote(action), enabled }
 }
 fn offline(message: String) -> Snapshot {
-    Snapshot { page: Page::Remote, message, rows: vec![row("login", "Entrar no Parsec", "Use sua conta para transmitir este PC e acessar outros computadores.", Action::Login, true)] }
+    Snapshot { page: Page::Remote, message, rows: vec![row("login", "Entrar no Parsec", "Use sua conta para transmitir este PC e acessar outros computadores.", Action::Login, true)], ..Default::default() }
 }
 pub fn initial_snapshot() -> Snapshot { offline("Jogue neste PC ou conecte a outro computador com o lowlat.".into()) }
 pub fn fixture_snapshot() -> Snapshot {
@@ -223,7 +223,7 @@ impl Manager {
             row("output", format!("Tela: {}", self.config.output.as_deref().unwrap_or("principal")), "A percorre as telas conectadas. Compartilha apenas a tela escolhida.", Action::Output, editable),
         ]);
         if signed { rows.push(row("logout", "Sair da conta Parsec", "Revoga a sessão e apaga a credencial local. Pare as conexões antes.", Action::Logout, editable)); }
-        Snapshot { page: Page::Remote, rows, message: self.status.clone() }
+        Snapshot { page: Page::Remote, rows, message: self.status.clone(), ..Default::default() }
     }
     fn publish(&self, events: &mpsc::Sender<Snapshot>) { let _ = events.send(self.snapshot()); crate::wake::notify(); }
     fn save_config(&self) -> Result<()> {

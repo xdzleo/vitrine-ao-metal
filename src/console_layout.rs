@@ -23,7 +23,7 @@ fn vagas(ui: &UiState) -> usize {
     match ui.tema {
         crate::temas::Tema::Ps5ish => PRATELEIRA,
         crate::temas::Tema::Xbox => crate::xboxish::VAGAS,
-        crate::temas::Tema::Xbox360 => crate::x360::VAGAS,
+        crate::temas::Tema::Xbox360 | crate::temas::Tema::Blades => crate::x360::VAGAS,
         crate::temas::Tema::Tungsten => CAPAS,
     }
 }
@@ -43,9 +43,10 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
     // No tema Xbox a fileira é sempre a dos recentes: as outras listas são os grupos embaixo.
     let recentes = ui.prateleira == Prateleira::Recentes || ui.tema == crate::temas::Tema::Xbox;
     ui.xbox_grupos = if ui.tema == crate::temas::Tema::Xbox { crate::xboxish::montar_grupos(ui, lib) } else { Vec::new() };
-    // No 360, os filtros do carrossel; o foco segue o jogo onde ele estiver.
-    ui.x360_listas = if ui.tema == crate::temas::Tema::Xbox360 { crate::x360::montar_listas(lib, order) } else { Vec::new() };
-    if ui.tema == crate::temas::Tema::Xbox360 { crate::x360::chegar(ui); }
+    if ui.tema == crate::temas::Tema::Xbox { crate::xboxish::montar_loja(ui, lib); crate::xboxish::contar_biblioteca(ui, lib); }
+    // No 360, as listas da faixa de jogos; o foco segue o jogo onde ele estiver.
+    ui.x360_listas = if ui.tema.do_360() { crate::x360::montar_listas(lib, order) } else { Vec::new() };
+    if ui.tema.do_360() { crate::dash360::chegar(ui); }
     if let Some(i) = active.filter(|_| recentes) {
         ui.home_games[0] = i as u32;
         ui.home_count = 1;
@@ -616,6 +617,7 @@ pub fn cartoes(w: f32, h: f32, n: usize, pos: f32) -> Vec<Cartao> {
 /// Onde cada janela da troca de aplicativo aparece ao vivo, e com que opacidade:
 /// (janela, retângulo, opacidade), para `alternar::Miniaturas::mostrar`.
 pub fn previas(ui: &UiState, w: f32, h: f32) -> Vec<(usize, [f32; 4], f32)> {
+    if ui.tema == crate::temas::Tema::Xbox { return crate::xboxish::previas(ui, w, h); }
     let scale = (w / 1920.).min(h / 1080.);
     let pos = foco_da_troca(ui);
     let entra = ui.motion.console_in.ease(motion::STAGGER, motion::SECTION_IN);

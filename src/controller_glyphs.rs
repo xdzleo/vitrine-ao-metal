@@ -10,6 +10,13 @@ pub enum Button { Accept, Back, Alternate, Search, LeftShoulder, RightShoulder,
     LeftTrigger, RightTrigger, Menu, View, Dpad }
 
 impl Button {
+    /// A letra e a cor do anel com que o console escreve este botão (tema Xbox).
+    pub fn do_console(self) -> Option<(&'static str, u32)> {
+        Some(match self {
+            Self::Accept => ("A", 0xff86c06c), Self::Back => ("B", 0xffdf7a72),
+            Self::Alternate => ("X", 0xff76a9dc), Self::Search => ("Y", 0xffd9b766), _ => return None,
+        })
+    }
     pub fn parse(token: &str) -> Option<Self> {
         Some(match token {
             "A" => Self::Accept, "B" => Self::Back, "X" => Self::Alternate, "Y" => Self::Search,

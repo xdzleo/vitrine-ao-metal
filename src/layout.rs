@@ -39,8 +39,12 @@ pub struct Quad {
 pub mod mode {
     /// Flag decodificada no vertex shader; mantém a instância com 80 bytes.
     pub const CLIP_GRID: f32 = 16.0;
+    /// Somado uma vez por casa (1, 2, 3…): o desenho é aparado no retângulo da casa.
+    pub const CELULA: f32 = 32.0;
     /// Retângulo de canto arredondado, com borda opcional.
     pub const SOLID: f32 = 0.0;
+    /// As contas da Blades (ver `QuadList::lamina`).
+    pub const LAMINAS: f32 = -3.0;
     /// Glifo: a cobertura vem do atlas e a cor, do preenchimento.
     pub const GLYPH: f32 = 1.0;
     /// Degradê vertical: transparente em cima, `fill` embaixo.
@@ -157,6 +161,10 @@ pub struct QuadList<'a> {
     /// por quem desenha, aplicada pelo vertex shader sem custo extra.
     clip_band: [f32; 2],
     clip_feather: [f32; 2],
+    /// As casas de uma grade de três colunas (origem, passo e tamanho), e a de agora (0 =
+    /// nenhuma): ver `na_celula`.
+    celulas: [f32; 6],
+    celula: usize,
     /// A escala da tela (1 em 1080p) para a regra do canto; 0 desliga a regra, para
     /// quem desenha fora da tela principal (os avisos, que têm forma própria).
     forma: f32,
@@ -204,7 +212,7 @@ impl<'a> QuadList<'a> {
                 if button != Button::Dpad { aberto = Some((button, pen)); }
                 if ui.controller_art {
                     let size=font.line_height*1.2;
-                    self.controller_icon(ui,button,pen,y+(font.line_height-size)*0.5,size,color);
+                    if !self.anel_do_console(font,ui,button,pen,y,size,color[3]) {self.controller_icon(ui,button,pen,y+(font.line_height-size)*0.5,size,color);}
                     pen+=size;
                 } else { pen+=self.text(font,pen,y,button.fallback(ui.controller_icons.resolve(ui.controller)),color); }
             } else {
@@ -219,6 +227,22 @@ impl<'a> QuadList<'a> {
         }
         if let Some((b, de)) = aberto.take() { self.alvo(de - pad * 0.5, y - pad, pen - de + pad, font.line_height + pad * 2.0, Gesto::Botao(b)); }
         pen-x
+    }
+
+    /// No tema Xbox as letras do controle são o anel de traço fino do console, na cor delas, e
+    /// não o botão cheio. Falso: não é um deles (os gatilhos, o direcional, o PlayStation).
+    #[allow(clippy::too_many_arguments)]
+    fn anel_do_console(&mut self, font: &Font, ui: &UiState, botao: Button, x: f32, y: f32, lado: f32, opaco: f32) -> bool {
+        use controller_glyphs::Family;
+        if ui.tema != crate::temas::Tema::Xbox || ui.controller_icons.resolve(ui.controller) != Family::Xbox { return false; }
+        let Some((letra, cor)) = botao.do_console() else { return false };
+        let cor = alpha(crate::ps5ish::argb(cor), opaco);
+        let d = lado * 0.84;
+        let (cx, cy) = (x + lado * 0.5, y + font.line_height * 0.5);
+        self.bordered(cx - d * 0.5, cy - d * 0.5, d, d, alpha(cor, 0.0), cor, (d * 0.07).max(1.0), d * 0.5);
+        let k = 0.72;
+        self.text_scaled(font, cx - font.measure(letra) * k * 0.5, cy - font.line_height * k * 0.5, letra, cor, k);
+        true
     }
 
     /// Diz ao mouse onde um item ficou. Dentro de uma faixa recortada, só a parte à vista.
@@ -271,6 +295,24 @@ impl<'a> QuadList<'a> {
             pen += g.advance*scale;
         }
     }
+    /// Uma linha de pé: girada 90° no sentido do relógio (lida de cima para baixo) ou, com
+    /// `sobe`, ao contrário. (`x`, `y`) é o meio da linha na largura e onde a leitura começa.
+    /// Quem gira é o vertex shader, trocando os cantos do recorte do atlas (`params[1]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn texto_de_pe(&mut self, font: &Font, x: f32, y: f32, text: &str, color: Color, scale: f32, sobe: bool) {
+        let meia = font.line_height * scale * 0.5;
+        let mut pen = 0.0;
+        for ch in text.chars() {
+            let g = font.glyph(ch);
+            let (de, topo) = ((pen + g.left) * scale, g.top * scale);
+            let (w, h) = (g.w * scale, g.h * scale);
+            if ch != ' ' && w > 0.0 {
+                let rect = if sobe { [x - meia + topo, y - de - w, h, w] } else { [x + meia - topo - h, y + de, h, w] };
+                self.push(Quad { rect, fill: color, params: [0.0, if sobe { 2.0 } else { 1.0 }, mode::GLYPH, 0.0], uv: [g.u0, g.v0, g.u1, g.v1], ..Default::default() });
+            }
+            pen += g.advance;
+        }
+    }
     pub fn console_image(&mut self, x: f32, y: f32, w: f32, h: f32, symbol: Option<u32>, opacity: f32) {
         let uv = if let Some(index) = symbol {
             let col = (index % 4) as f32;
@@ -289,6 +331,8 @@ impl<'a> QuadList<'a> {
             clip_grid: false,
             clip_band: [-1.0e9, 1.0e9],
             clip_feather: [0.0; 2],
+            celulas: [0.0; 6],
+            celula: 0,
             forma: 0.0,
             tema: Default::default(),
             xbox: 0.0,
@@ -381,10 +425,10 @@ impl<'a> QuadList<'a> {
             let minimo = 40.0 * self.xbox;
             if self.xbox > 0.0 && quad.params[2] == mode::SOLID && quad.rect[2] > minimo && quad.rect[3] > minimo
                 && quad.fill[3] > 0.6 && quad.fill[0] > 0.34 && crate::temas::da_brasa(quad.fill) {
-                // O foco acende aos poucos: a borda vem com o calor da chapa. No 360 é o botão
-                // da NXE: #44FFFFFF com a borda #9BC848.
+                // O foco acende aos poucos: a borda vem com o calor da chapa. No 360 ela é o
+                // verde vivo dos blocos dele.
                 let calor = ((quad.fill[0] - 0.30) / 0.70).clamp(0.0, 1.0);
-                let (borda, chapa) = if self.tema == crate::temas::Tema::Xbox360 { ([0.608, 0.784, 0.282], 0.27) } else { ([0.16, 0.66, 0.24], 0.23) };
+                let (borda, chapa) = if self.tema.do_360() { ([0.25, 0.75, 0.22], 0.25) } else { ([0.16, 0.66, 0.24], 0.23) };
                 quad.border = [borda[0], borda[1], borda[2], quad.fill[3] * calor];
                 quad.fill = [chapa, chapa, chapa, quad.fill[3]];
                 quad.params[1] = (3.0 * self.xbox).max(1.5);
@@ -393,8 +437,29 @@ impl<'a> QuadList<'a> {
             quad.border = crate::temas::cor_de(self.tema, quad.border, letra);
         }
         if self.clip_grid { quad.params[2] += mode::CLIP_GRID; }
+        if self.celula > 0 { quad.params[2] += mode::CELULA * self.celula as f32; }
         self.slots[self.len] = quad;
         self.len += 1;
+    }
+
+    /// A grade de três colunas que `na_celula` usa: origem, passo e tamanho da casa, em pixels.
+    pub fn set_celulas(&mut self, grade: [f32; 6]) {
+        self.celulas = grade;
+    }
+
+    pub fn celulas(&self) -> [f32; 6] {
+        self.celulas
+    }
+
+    /// Tudo o que `draw` desenhar é aparado na casa `n` da grade, dos quatro lados, e sai como
+    /// numa janela de aviso: a cor e o canto que pediu, sem a tradução do tema. Quem apara é o
+    /// vertex shader, na geometria: não custa máscara nem outra chamada de desenho.
+    pub fn na_celula(&mut self, n: usize, draw: impl FnOnce(&mut Self)) {
+        let antes = (self.celula, self.forma, std::mem::take(&mut self.tema));
+        self.celula = n + 1;
+        self.forma = 0.0;
+        draw(self);
+        (self.celula, self.forma, self.tema) = antes;
     }
 
     /// O que `draw` desenhar sai com a cor pedida, sem a tradução do tema.
@@ -451,6 +516,14 @@ impl<'a> QuadList<'a> {
     pub fn folha(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], opacidade: f32) {
         if opacidade <= 0.001 { return; }
         self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, opacidade], border: TRANSPARENT, params: [0.0, 0.0, mode::MEDIA, 3.0], uv });
+    }
+
+    /// Uma conta da Blades (ver `laminas`, no shader): `qual` é 0 o meio da lâmina, 1 os anéis,
+    /// 2 um clarão radial; `w` são os segundos, ou o raio de pé do clarão.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamina(&mut self, r: [f32; 4], raio: f32, qual: f32, cor: Color, dados: [f32; 3], w: f32, uv: [f32; 4]) {
+        if cor[3] <= 0.001 { return; }
+        self.push(Quad { rect: r, fill: cor, border: [dados[0], dados[1], dados[2], 1.0], params: [raio.max(0.0), qual, mode::LAMINAS, w], uv });
     }
 
     /// Idem, com os cantos arredondados em `raio` (o modo de mídia recorta o canto).
@@ -536,6 +609,11 @@ impl<'a> QuadList<'a> {
         });
     }
 
+    /// Um arco do alto para a direita, `fracao` da volta (de 1,5 em diante, o anel inteiro).
+    pub fn arco(&mut self, x: f32, y: f32, d: f32, traco: f32, fracao: f32, cor: Color) {
+        self.push(Quad { rect: [x, y, d, d], fill: TRANSPARENT, border: cor, params: [d * 0.5, traco, mode::SOLID, 3.0], uv: [fracao, 0.0, fracao, 0.0] });
+    }
+
     /// Degradê vertical de transparente até `fill`, que é como o Omakade
     /// escurece o pé da capa para o título ficar legível sobre qualquer arte.
     pub fn shade(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, radius: f32) {
@@ -548,6 +626,16 @@ impl<'a> QuadList<'a> {
             params: [radius, 0.0, mode::SHADE, 0.0],
             uv: [0.0; 4],
         });
+    }
+
+    /// O contrário de `shade`: `fill` no alto, sumindo para baixo.
+    pub fn shade_do_alto(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color) {
+        self.push(Quad { rect: [x, y, w, h], fill, border: TRANSPARENT, params: [0.0, 0.0, mode::SHADE, 1.0], uv: [0.0; 4] });
+    }
+
+    /// Uma tarja lisa no pé de um bloco: reta em cima, com o canto do bloco embaixo.
+    pub fn pe(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, radius: f32) {
+        self.push(Quad { rect: [x, y, w, h], fill, border: TRANSPARENT, params: [radius, 0.0, mode::SHADE, 2.0], uv: [0.0; 4] });
     }
 
     /// Degradê horizontal entre duas cores — o preenchimento da capa enquanto
@@ -608,6 +696,26 @@ impl<'a> QuadList<'a> {
             params: [radius, 0.0, mode::HERO, slice as f32],
             uv: [u0, v0, u1, v1],
         });
+    }
+
+    /// A arte larga inteira, esticada no retângulo: a captura guardada achatada (`artes_loja.rs`).
+    pub fn hero_inteira(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, slice: i32) {
+        if slice < 0 { return; }
+        let radius = self.canto(w, h, radius);
+        self.push(Quad { rect: [x, y, w, h], fill: [1.0; 4], border: TRANSPARENT, params: [radius, 0.0, mode::HERO, slice as f32], uv: [0.0, 0.0, 1.0, 1.0] });
+    }
+
+    /// A arte do jogo em foco como fundo da loja do Xbox: só as manchas de cor dela, com a
+    /// mesma troca de `hero_art`.
+    pub fn hero_borrada(&mut self, ui: &UiState, x: f32, y: f32, w: f32, h: f32, forca: f32) {
+        let m = &ui.motion;
+        let mut mancha = |slice: i32, v: f32| {
+            if slice < 0 || v <= 0.001 { return; }
+            // A espessura (`params.y`) em 1 diz ao shader para borrar.
+            self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, v], border: TRANSPARENT, params: [0.0, 1.0, mode::HERO, slice as f32], uv: [0.24, 0.0, 1.0, 1.0] });
+        };
+        mancha(ui.hero_prev_slice, (1.0 - m.hero_out.ease(0.0, crate::motion::HERO_OUT)) * forca);
+        mancha(ui.hero_slice, m.hero_swap.ease(0.0, crate::motion::HERO_SWAP) * forca);
     }
 
     /// A ARTE DE FUNDO COM A TROCA: a do jogo anterior sumindo (`hero_out`) e a do jogo
@@ -704,6 +812,32 @@ impl<'a> QuadList<'a> {
             params: [radius, 0.0, mode::ICON, slice as f32],
             uv: [0.0, 0.0, 1.0, 1.0],
         });
+    }
+
+    /// O ícone de um programa sem o quadrado de trás: só o que o alfa dele cobre.
+    pub fn icone_solto(&mut self, x: f32, y: f32, lado: f32, slice: u32) {
+        self.push(Quad {
+            rect: [x, y, lado, lado],
+            fill: crate::glass::WHITE,
+            border: crate::glass::WHITE,
+            params: [0.0, 0.0, mode::ICON, slice as f32],
+            uv: [0.0, 0.0, 1.0, 1.0],
+        });
+    }
+
+    /// O cartaz de um jogo (ver `cartao_360.rs`): a arte larga, no 16:9 do meio da fatia,
+    /// cobrindo o retângulo sem deformar.
+    pub fn cartaz(&mut self, x: f32, y: f32, w: f32, h: f32, slice: u32, opacity: f32) {
+        const TOPO: f32 = 0.3125;
+        let area = w / h.max(1.0);
+        let uv = if area > 16.0 / 9.0 {
+            let alto = 0.375 * (16.0 / 9.0) / area;
+            [0.0, 0.5 - alto * 0.5, 1.0, 0.5 + alto * 0.5]
+        } else {
+            let largo = area / (16.0 / 9.0);
+            [0.5 - largo * 0.5, TOPO, 0.5 + largo * 0.5, 1.0 - TOPO]
+        };
+        self.push(Quad { rect: [x, y, w, h], fill: [0.0, 0.0, 0.0, opacity], border: TRANSPARENT, params: [0.0, 0.0, mode::COVER, slice as f32], uv });
     }
 
     /// A arte de uma capa, recortada pelo canto arredondado do cartão.
@@ -900,6 +1034,8 @@ pub const H_DOWNLOADS: usize = 5;
 pub const H_SETTINGS: usize = 6;
 pub const H_CONTA: usize = 7;
 
+/// O índice da aba Xbox em `SOURCES`.
+pub const ABA_XBOX: usize = 2;
 /// O índice da aba Catálogo em `SOURCES`.
 pub const ABA_CATALOGO: usize = 3;
 /// O índice da aba Clássicos em `SOURCES`.
@@ -1184,6 +1320,11 @@ pub enum DownloadAction {
     ColarToken,
     /// Troca a unidade de destino.
     Pasta(i32),
+    /// A fila inteira (os botões do tema Xbox): `xboxish::acoes_da_fila` as desfaz em linhas.
+    PausarTudo,
+    RetomarTudo,
+    CancelarTudo,
+    LimparProntas,
 }
 
 /// Uma fonte cadastrada, como as configurações a mostram.
@@ -1227,6 +1368,11 @@ pub struct UiState {
     pub home_feature: u32,
     /// A ficha da loja do jogo em destaque, quando já existe.
     pub home_info: Option<crate::sources::GameInfo>,
+    /// A loja do tema Xbox: as informações do jogo em foco na grade, a vaga da arte larga de
+    /// cada jogo à vista (posição na biblioteca) e a de cada captura da ficha.
+    pub loja_info: Option<crate::sources::GameInfo>,
+    pub loja_artes: std::collections::HashMap<u32, i32>,
+    pub loja_fotos: std::collections::HashMap<usize, i32>,
     /// A arte horizontal do jogo em destaque já está na placa.
     pub home_hero: bool,
     /// A vaga da arte de fundo que está na tela (-1 sem arte) e a da arte saindo.
@@ -1328,6 +1474,8 @@ pub struct UiState {
     pub status: String,
     /// As fontes de catálogo cadastradas.
     pub sources: Vec<SourceRow>,
+    /// Os alvos dos jogos instalados, do mais novo ao mais antigo pela data da pasta.
+    pub instalados: Vec<String>,
     /// Uma linha do que aconteceu por último no catálogo.
     pub catalogue_status: String,
     pub catalogue_working: bool,
@@ -1446,6 +1594,10 @@ pub struct UiState {
     pub settings_section: usize,
     /// Qual acao da secao esta em foco.
     pub settings_action: usize,
+    /// O que a pessoa digitou na busca das Configurações (tema Xbox).
+    pub ajustes_busca: String,
+    /// Configurações → Notificações: a vitrine dos estilos.
+    pub galeria: crate::galeria_avisos::Galeria,
     pub settings_focus: crate::settings_screen::Focus,
     pub folder_draft: String,
     pub downloads_ativos: u8,
@@ -1534,6 +1686,8 @@ pub struct UiState {
     pub ps5: crate::ps5ish::Estado,
     pub xbox: crate::xboxish::Estado,
     pub x360: crate::x360::Estado,
+    /// A Blades: a lâmina, os menus e o guia dela.
+    pub blades: crate::blades::Estado,
     /// A intro e os sons de fora do tema atual (ver `pacote_tema.rs`).
     pub pacote: crate::pacote_tema::Resumo,
     /// No tema Xbox, as listas embaixo da fileira, montadas com ela (`refresh_home`).
@@ -1614,7 +1768,7 @@ impl Default for UiState {
         Self {
             console: Default::default(), console_previous: Screen::Library, janelas: Vec::new(), pc: Default::default(), voltar_console: None,
             home_games:[u32::MAX;crate::console_layout::PRATELEIRA],ps5_capas:Default::default(),ps5_video:Default::default(),ps5_video_som:false,ps5_video_parado:false,home_count:0,home_installed:0,home_running:u32::MAX,
-            home_feature:u32::MAX,home_info:None,home_hero:false,hero_slice:-1,hero_prev_slice:-1,
+            home_feature:u32::MAX,home_info:None,loja_info:None,loja_artes:Default::default(),loja_fotos:Default::default(),home_hero:false,hero_slice:-1,hero_prev_slice:-1,
             media_index:0,media_count:0,media_has_trailer:false,media_ready:false,media_status:0,grid_preview:None,
             console_clock:String::new(),controle_bateria:None,controle_bateria_txt:String::new(),audio:Default::default(),capture:Default::default(),metrics:Default::default(),easyfps_on:false,easyfps_status:String::new(),easyfps:Default::default(),fans_choice:Default::default(),fans_view:Default::default(),
             bridge: Default::default(),
@@ -1664,6 +1818,7 @@ impl Default for UiState {
             steam_ocupada: false,
             status: String::new(),
             sources: Vec::new(),
+            instalados: Vec::new(),
             catalogue_status: String::new(),
             catalogue_working: false,
             sources_path: String::new(),
@@ -1706,6 +1861,8 @@ impl Default for UiState {
             download_pasta: String::new(),
             settings_section: 0,
             settings_action: 0,
+            ajustes_busca: String::new(),
+            galeria: Default::default(),
             settings_focus: Default::default(),
             folder_draft: String::new(),
             downloads_ativos: 0,
@@ -1757,7 +1914,7 @@ impl Default for UiState {
             precos: Default::default(),
             arte_de: 0,
             home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
-            x360: Default::default(), x360_listas: Vec::new(),
+            x360: Default::default(), blades: Default::default(), x360_listas: Vec::new(),
             overlay_jogo: false,
             detail_tamanho: String::new(),
             renodx: Default::default(),
@@ -1842,7 +1999,10 @@ pub fn build<'a>(
     /* UM AVISO DO WINDOWS ESTÁ POR CIMA DA TELA: a saída pelo controle é dita aqui, em
      * qualquer tela, numa cápsula no pé (o aviso fica no meio, e o alto é do relógio e
      * da conta). Sem ela a pessoa via o aviso e não tinha o que apertar. */
-    if !ui.aviso_janela.is_empty() && ui.bridge.stage.is_none() {
+    let no_xbox = ui.tema == crate::temas::Tema::Xbox;
+    if no_xbox && !ui.aviso_janela.is_empty() && ui.bridge.stage.is_none() {
+        crate::xboxish::aviso_do_windows(&mut list, atlas, fonts, ui, width, height);
+    } else if !ui.aviso_janela.is_empty() && ui.bridge.stage.is_none() {
         let fonte = atlas.font(fonts.sub);
         let s = |v: f32| v * unit;
         let nome = fonte.elide(&ui.aviso_janela, s(520.0));
@@ -1876,17 +2036,23 @@ pub fn build<'a>(
 
     /* O LOGIN DO XBOX POR CIMA DE QUALQUER TELA: o botão de entrar existe na Home do
      * console e na biblioteca, e o código tem que aparecer onde a pessoa estiver. */
-    if !ui.xbox_codigo.is_empty() {
+    if no_xbox && !ui.xbox_codigo.is_empty() {
+        crate::xboxish::codigo_do_login(&mut list, atlas, fonts, ui, width, height);
+    } else if !ui.xbox_codigo.is_empty() {
         let s = crate::library_screen::frame(width, height).s;
         crate::library_screen::login_xbox(&mut list, atlas, fonts, ui, width, height, s);
     }
 
     /* A CHAMADA DO WHATSAPP E A MENSAGEM NOVA, por cima de qualquer tela: quem liga
      * não espera a pessoa abrir a aba de amigos. */
-    crate::social_screen::por_cima(&mut list, theme, atlas, fonts, ui, width, height);
-    crate::party_screen::por_cima(&mut list, theme, atlas, fonts, ui, width, height);
-    // O download do perfil, com a porcentagem, em qualquer tela.
-    crate::perfil_screen::aviso_download(&mut list, theme, atlas, fonts, ui, width, height);
+    if no_xbox {
+        crate::xboxish::por_cima(&mut list, atlas, fonts, ui, width, height);
+    } else {
+        crate::social_screen::por_cima(&mut list, theme, atlas, fonts, ui, width, height);
+        crate::party_screen::por_cima(&mut list, theme, atlas, fonts, ui, width, height);
+        // O download do perfil, com a porcentagem, em qualquer tela.
+        crate::perfil_screen::aviso_download(&mut list, theme, atlas, fonts, ui, width, height);
+    }
 
     if typing {
         if let Some(board) = ui.keyboard.as_ref() {
@@ -1913,6 +2079,10 @@ fn compose(
     width: f32,
     height: f32,
 ) -> bool {
+    if ui.screen==Screen::SystemPanel && ui.tema==crate::temas::Tema::Xbox {
+        crate::xboxish::sistema(list,atlas,fonts,ui,width,height);
+        return true;
+    }
     if ui.screen==Screen::SystemPanel {
         crate::system_panel::draw(list,theme,atlas,fonts,ui,width,height);
         return true;
@@ -1930,28 +2100,72 @@ fn compose(
             crate::xboxish::guia(list,atlas,fonts,library,ui,width,height);
             return false;
         }
-        if ui.tema==crate::temas::Tema::Xbox360 && ui.console.page==crate::console_model::Page::Home {
-            crate::x360::inicio(list,theme,atlas,fonts,library,ui,width,height);
+        if ui.tema==crate::temas::Tema::Xbox && crate::xboxish::no_painel(ui) {
+            crate::xboxish::pagina(list,atlas,fonts,library,ui,width,height);
             return false;
         }
-        if ui.tema==crate::temas::Tema::Xbox360 && ui.console.page==crate::console_model::Page::Quick {
-            crate::x360::guia(list,atlas,fonts,library,ui,width,height);
+        if ui.tema==crate::temas::Tema::Xbox {
+            use crate::console_model::Page;
+            let pagina=match ui.console.page {
+                Page::Switcher=>Some(crate::xboxish::alternar as fn(&mut QuadList,&Atlas,&Fonts,&UiState,f32,f32)),Page::Tarefas=>Some(crate::xboxish::tarefas as _),
+                Page::Apps=>Some(crate::xboxish::apps as _),Page::Fans=>Some(crate::xboxish::ventoinhas as _),Page::Performance=>Some(crate::xboxish::desempenho as _),_=>None,
+            };
+            if let Some(pagina)=pagina {pagina(list,atlas,fonts,ui,width,height);return false;}
+        }
+        if ui.tema.do_360() && ui.console.page==crate::console_model::Page::Home {
+            crate::dash360::inicio(list,theme,atlas,fonts,library,ui,width,height);
+            return false;
+        }
+        if ui.tema.do_360() && ui.console.page==crate::console_model::Page::Quick {
+            crate::dash360::guia(list,atlas,fonts,library,ui,width,height);
+            return false;
+        }
+        if crate::x360_paginas::aberta(ui) {
+            crate::x360_paginas::perfil(list,atlas,fonts,library,ui,width,height);
             return false;
         }
         crate::console_layout::draw(list,theme,atlas,fonts,library,ui,width,height);
         return false;
     }
 
+    if ui.screen == Screen::Settings && ui.tema == crate::temas::Tema::Xbox {
+        crate::xboxish::ajustes(list, atlas, fonts, ui, width, height);
+        return true;
+    }
     if ui.screen == Screen::Settings {
         crate::settings_screen::draw(list, atlas, fonts, ui, width, height);
+        return true;
+    }
+    if crate::xboxish::na_pilha(ui) {
+        crate::xboxish::conversas(list, atlas, fonts, library, ui, width, height);
+        return true;
+    }
+    if ui.screen == Screen::Social && ui.tema == crate::temas::Tema::Xbox {
+        crate::xboxish::amigos(list, theme, atlas, fonts, ui, width, height);
+        return true;
+    }
+    if ui.screen == Screen::Social && crate::x360_paginas::aberta(ui) {
+        crate::x360_paginas::social(list, theme, atlas, fonts, library, ui, width, height);
+        return true;
+    }
+    if ui.screen == Screen::Perfil && crate::x360_paginas::aberta(ui) {
+        crate::x360_paginas::perfil(list, atlas, fonts, library, ui, width, height);
         return true;
     }
     if ui.screen == Screen::Social {
         crate::social_screen::draw(list, theme, atlas, fonts, ui, width, height);
         return true;
     }
+    if ui.screen == Screen::Perfil && ui.tema == crate::temas::Tema::Xbox {
+        crate::xboxish::perfil(list, atlas, fonts, library, ui, width, height);
+        return true;
+    }
     if ui.screen == Screen::Perfil {
         crate::perfil_screen::draw(list, theme, atlas, fonts, ui, width, height);
+        return true;
+    }
+    if ui.screen == Screen::Mods && ui.tema == crate::temas::Tema::Xbox {
+        crate::xboxish::os_mods(list, atlas, fonts, ui, width, height);
         return true;
     }
     if ui.screen == Screen::Mods {
@@ -1972,11 +2186,11 @@ fn compose(
             return false;
         }
         if game < library.len() && ui.tema == crate::temas::Tema::Xbox {
-            crate::xboxish::ficha(list, theme, atlas, fonts, library, game, ui, width, height);
+            crate::xboxish::ficha(list, atlas, fonts, library, game, ui, width, height);
             return false;
         }
-        if game < library.len() && ui.tema == crate::temas::Tema::Xbox360 {
-            crate::x360::ficha(list, theme, atlas, fonts, library, game, ui, width, height);
+        if game < library.len() && ui.tema.do_360() {
+            crate::dash360::ficha(list, theme, atlas, fonts, library, game, ui, width, height);
             return false;
         }
         if game < library.len() {
@@ -2012,6 +2226,10 @@ fn compose(
 
     /* A FILA DE DOWNLOADS É ABA, COMO AS CONFIGURAÇÕES: a barra do alto fica,
      * porque é ela que diz onde a pessoa está e como voltar. */
+    if ui.screen == Screen::Downloads && ui.tema == crate::temas::Tema::Xbox {
+        crate::xboxish::fila(list, atlas, fonts, library, ui, width, height);
+        return true;
+    }
     if ui.screen == Screen::Downloads {
         crate::library_screen::draw_downloads(list, theme, atlas, fonts, library, ui, width, height);
         return true;
@@ -2022,7 +2240,7 @@ fn compose(
         return true;
     }
     if ui.tema == crate::temas::Tema::Xbox {
-        crate::xboxish::biblioteca(list, theme, atlas, fonts, library, visible, ui, width, height);
+        crate::xboxish::biblioteca(list, atlas, fonts, library, visible, ui, width, height);
         return true;
     }
     crate::library_screen::draw_library(list, theme, atlas, fonts, library, visible, ui, width, height);
@@ -3166,7 +3384,7 @@ pub fn sheet_via_debrid(ui: &UiState) -> bool {
 }
 
 /// Como uma opção baixa sem o Real-Debrid: (nome, explicação, ícone, cor).
-fn plain_route(uri: &str) -> (&'static str, &'static str, char, Color) {
+pub(crate) fn plain_route(uri: &str) -> (&'static str, &'static str, char, Color) {
     match crate::queue::route_of(uri) {
         crate::queue::Route::Torrent => ("Torrent", "Motor embutido · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x6fca8a)),
         crate::queue::Route::Direct | crate::queue::Route::Native => {
@@ -3758,6 +3976,7 @@ impl SettingsSection {
 }
 
 fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, ui:&UiState, width:f32,height:f32) {
+    if ui.tema==crate::temas::Tema::Xbox {return crate::xboxish::ponte(list,atlas,fonts,ui,width,height);}
     if ui.bridge.stage.is_some(){crate::launcher_overlay::draw(list,theme,atlas,fonts,ui,width,height);return;}
     let s=|v:f32|v*width/1600.0;
     let left=m::page_side(width);let gap=s(40.0);let pane=width*0.38;
@@ -3881,6 +4100,8 @@ pub enum Typing {
     BridgeText,
     /// A busca da biblioteca.
     Search,
+    /// A busca das Configurações do tema Xbox.
+    AjustesBusca,
     /// O endereço de uma fonte nova, nas configurações.
     SourceUrl,
     /// A pasta onde os downloads sao gravados.
@@ -3921,6 +4142,14 @@ pub struct Keyboard {
     /// nada é desenhado (o texto vai na caixa de escrever da conversa); nos outros
     /// campos fica só o campo, sem as teclas. Um botão do controle traz as teclas de volta.
     pub fisico: bool,
+    /// Quantas letras há depois do cursor (0: no fim do texto). Só o do Xbox anda com ele.
+    pub fim: usize,
+    /// O do Xbox (`xbox_teclado.rs`): letras, símbolos ou acentos; o shift travado; o foco
+    /// nas teclas da esquerda (-1) ou da direita (1); e o botão da página, com o mouse.
+    pub camada: u8,
+    pub trava: bool,
+    pub lado: i8,
+    pub confirma: bool,
 }
 
 impl Keyboard {
@@ -3932,6 +4161,11 @@ impl Keyboard {
             symbols: false,
             target,
             fisico: false,
+            fim: 0,
+            camada: 0,
+            trava: false,
+            lado: 0,
+            confirma: false,
         }
     }
 
@@ -3970,6 +4204,53 @@ impl Keyboard {
     }
 }
 
+/// O nome do campo que se está escrevendo.
+pub(crate) fn titulo_do_campo(ui: &UiState, alvo: Typing) -> &'static str {
+    match alvo {
+        Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.title(),
+        Typing::SystemText if ui.system.remote_peer => "ID do outro computador",
+        Typing::SystemText => match ui.system.ra_step { 1 => "Usuário do RetroAchievements", 2 => "Senha do RetroAchievements", _ => if ui.system.update_token{"Chave do GitHub"}else{"Senha do Wi-Fi"} },
+        Typing::BridgeText => "Teclado do aplicativo",
+        Typing::Search => "Buscar jogos",
+        Typing::AjustesBusca => "Buscar configurações",
+        Typing::SourceUrl => "Adicionar fonte",
+        Typing::DebridToken => "Chave do Real-Debrid",
+        Typing::DownloadFolder => "Pasta dos downloads",
+        Typing::Chat => "Mensagem",
+        Typing::BuscarAmigo => "Adicionar amigo",
+        Typing::RecompCaminho => "Onde está a sua cópia do jogo",
+        Typing::RecompBusca => "Buscar ports",
+        Typing::ModsBusca => "Buscar mods",
+        Typing::NexusChave => "Chave da conta Nexus Mods",
+    }
+}
+
+/// O que o campo vazio mostra.
+pub(crate) fn dica_do_campo(ui: &UiState, alvo: Typing) -> &'static str {
+        match alvo {
+            Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.hint(),
+            Typing::SystemText if ui.system.remote_peer => "Peer ID mostrado no Parsec...",
+            Typing::SystemText => match ui.system.ra_step { 1 => "Seu usuário...", 2 => "Sua senha (só o token fica guardado)...", _ => if ui.system.update_token{"Token com acesso de leitura ao repositório..."}else if ui.system.typing.as_ref().is_some_and(|n| !n.profile.is_empty()){"Senha nova da rede (vazio usa a salva)..."}else{"Digite a senha da rede..."} },
+            Typing::BridgeText => "Digite para o aplicativo...",
+            Typing::Search => "buscar...",
+            Typing::AjustesBusca => "O nome da configuração...",
+            Typing::SourceUrl => "https://...",
+            Typing::DebridToken => "Digite sua chave de API...",
+            Typing::DownloadFolder => "Exemplo: D:\\Jogos",
+            Typing::Chat => "Escreva e aperte Enter (ou Menu) para enviar...",
+            Typing::BuscarAmigo => "Gamertag...",
+            Typing::RecompCaminho => "Exemplo: D:\\ROMs\\racer.z64 ou D:\\Jogos\\RA2",
+            Typing::RecompBusca => "O nome do port, do jogo ou da plataforma...",
+            Typing::ModsBusca => "O nome do mod...",
+            Typing::NexusChave => "A chave de nexusmods.com, sua conta, aba API...",
+        }
+}
+
+/// Senha ou chave: o que se escreve aparece em bolinhas.
+pub(crate) fn campo_escondido(ui: &UiState, alvo: Typing) -> bool {
+    (alvo == Typing::SystemText && ui.system.ra_step != 1 && !ui.system.remote_peer && !matches!(ui.system.remote_login.step, 1 | 3)) || alvo == Typing::DebridToken || alvo == Typing::NexusChave || (alvo == Typing::BridgeText && ui.bridge.editing.as_ref().is_some_and(|v|v.3))
+}
+
 /// Desenha o teclado sobre a tela, com a tecla em foco destacada.
 pub fn keyboard(
     list: &mut QuadList,
@@ -3984,6 +4265,10 @@ pub fn keyboard(
 ) {
     // No chat, com o teclado de verdade, a conversa já mostra o que se escreve: nada por cima.
     if board.fisico && board.target == Typing::Chat {
+        return;
+    }
+    if ui.tema == crate::temas::Tema::Xbox {
+        crate::xboxish::teclado(list, atlas, fonts, ui, board, width, height);
         return;
     }
     let s = |value: f32| value * (width / 1600.0);
@@ -4013,22 +4298,7 @@ pub fn keyboard(
     // verdade, a chapa é só a do campo: as teclas não são desenhadas.
     list.rect(left - s(32.0), field_y - s(80.0), board_w + s(64.0),
         if board.fisico { field_h + s(80.0 + 74.0) } else { board_h + field_h + s(196.0) }, crate::glass::CHAPA, s(10.0));
-    let heading = match board.target {
-        Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.title(),
-        Typing::SystemText if ui.system.remote_peer => "ID do outro computador",
-        Typing::SystemText => match ui.system.ra_step { 1 => "Usuário do RetroAchievements", 2 => "Senha do RetroAchievements", _ => if ui.system.update_token{"Chave do GitHub"}else{"Senha do Wi-Fi"} },
-        Typing::BridgeText => "Teclado do aplicativo",
-        Typing::Search => "Buscar jogos",
-        Typing::SourceUrl => "Adicionar fonte",
-        Typing::DebridToken => "Chave do Real-Debrid",
-        Typing::DownloadFolder => "Pasta dos downloads",
-        Typing::Chat => "Mensagem",
-        Typing::BuscarAmigo => "Adicionar amigo",
-        Typing::RecompCaminho => "Onde está a sua cópia do jogo",
-        Typing::RecompBusca => "Buscar ports",
-        Typing::ModsBusca => "Buscar mods",
-        Typing::NexusChave => "Chave da conta Nexus Mods",
-    };
+    let heading = titulo_do_campo(ui, board.target);
     // Respondendo: o título diz a quem e o começo da mensagem citada.
     let resposta = ui.social.respondendo.as_ref().filter(|_| no_chat).map(|(_, autor, citado)| {
         atlas.font(fonts.brand).elide(&format!("Respondendo a {autor}: {}", citado.lines().next().unwrap_or("")), board_w)
@@ -4038,27 +4308,12 @@ pub fn keyboard(
 
     let title = atlas.font(fonts.detail_value);
     let shown = if text.is_empty() {
-        match board.target {
-            Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.hint(),
-            Typing::SystemText if ui.system.remote_peer => "Peer ID mostrado no Parsec...",
-            Typing::SystemText => match ui.system.ra_step { 1 => "Seu usuário...", 2 => "Sua senha (só o token fica guardado)...", _ => if ui.system.update_token{"Token com acesso de leitura ao repositório..."}else if ui.system.typing.as_ref().is_some_and(|n| !n.profile.is_empty()){"Senha nova da rede (vazio usa a salva)..."}else{"Digite a senha da rede..."} },
-            Typing::BridgeText => "Digite para o aplicativo...",
-            Typing::Search => "buscar...",
-            Typing::SourceUrl => "https://...",
-            Typing::DebridToken => "Digite sua chave de API...",
-            Typing::DownloadFolder => "Exemplo: D:\\Jogos",
-            Typing::Chat => "Escreva e aperte Enter (ou Menu) para enviar...",
-            Typing::BuscarAmigo => "Gamertag...",
-            Typing::RecompCaminho => "Exemplo: D:\\ROMs\\racer.z64 ou D:\\Jogos\\RA2",
-            Typing::RecompBusca => "O nome do port, do jogo ou da plataforma...",
-            Typing::ModsBusca => "O nome do mod...",
-            Typing::NexusChave => "A chave de nexusmods.com, sua conta, aba API...",
-        }
+        dica_do_campo(ui, board.target)
     } else {
         text
     };
     let hidden;
-    let shown = if ((board.target == Typing::SystemText && ui.system.ra_step != 1 && !ui.system.remote_peer && !matches!(ui.system.remote_login.step, 1 | 3)) || board.target == Typing::DebridToken || board.target == Typing::NexusChave || (board.target == Typing::BridgeText && ui.bridge.editing.as_ref().is_some_and(|v|v.3))) && !text.is_empty() {
+    let shown = if campo_escondido(ui, board.target) && !text.is_empty() {
         hidden = "•".repeat(text.chars().count());
         hidden.as_str()
     } else { shown };
@@ -4168,6 +4423,7 @@ pub fn typing_text(ui: &UiState, target: Typing) -> &str {
         Typing::SystemText => &ui.system.draft,
         Typing::BridgeText => &ui.bridge.draft,
         Typing::Search => &ui.query,
+        Typing::AjustesBusca => &ui.ajustes_busca,
         Typing::SourceUrl => &ui.source_draft,
         Typing::DebridToken => &ui.token_draft,
         Typing::DownloadFolder => &ui.folder_draft,

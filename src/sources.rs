@@ -767,6 +767,8 @@ impl Service {
                      * perde: o que já está no cache não é baixado de novo, e a
                      * gravação de cada capa é atômica. */
                     let mut quer_capas = false;
+                    // As fontes bloqueadas que já tiveram a tentativa desta abertura.
+                    let mut tentadas: std::collections::HashSet<String> = Default::default();
                     loop {
                         let chegou = if quer_capas {
                             let mut capas = std::pin::pin!(capas_e_busca(&worker, &catalogue, &mut steam));
@@ -806,24 +808,42 @@ impl Service {
                                  * por baixo. Sem fonte cadastrada, era rede
                                  * gasta para responder uma pergunta que ninguém
                                  * fez. */
-                                if !catalogue.urls().is_empty() {
-                                    ensure_steam(&worker, &catalogue, &mut steam).await;
+                                /* O QUE JÁ ESTÁ NO DISCO APARECE PRIMEIRO, e a rede vem depois.
+                                 * Ao contrário, sem internet (ou com ela lenta) o catálogo
+                                 * inteiro ficava vazio enquanto cada pedido esperava o seu
+                                 * limite, de um minuto por fonte. */
+                                let com_fontes = !catalogue.urls().is_empty();
+                                if com_fontes && steam.is_none() && !crate::steam::Index::cache_path(catalogue.root()).is_file() {
+                                    publish_cached(&worker, &catalogue, None);
                                 }
-                                /* Fonte bloqueada que ficou sem jogos e agora tem
-                                 * para onde ir: uma tentativa por abertura. */
-                                for url in catalogue.urls() {
-                                    if copia_publica(&url).is_some() && catalogue.cached(&url).is_none() {
-                                        fetch_one(&worker, &catalogue, &url).await;
-                                    }
+                                if com_fontes {
+                                    ensure_steam(&worker, &catalogue, &mut steam).await;
                                 }
                                 publish_cached(&worker, &catalogue, steam.as_ref());
                                 quer_capas = true;
+                                /* Fonte bloqueada que ficou sem jogos e agora tem para onde ir:
+                                 * uma tentativa por abertura, e não a cada vez que os ajustes
+                                 * pedem a lista. Remontar o catálogo só vale se veio alguma. */
+                                let (mut veio, mut tentou) = (false, false);
+                                for url in catalogue.urls() {
+                                    if copia_publica(&url).is_some() && catalogue.cached(&url).is_none() && tentadas.insert(url.clone()) {
+                                        fetch_one(&worker, &catalogue, &url).await;
+                                        tentou = true;
+                                        veio |= catalogue.cached(&url).is_some();
+                                    }
+                                }
+                                if veio {
+                                    publish_cached(&worker, &catalogue, steam.as_ref());
+                                } else if tentou {
+                                    // A falha fica na linha da fonte; o cabeçalho volta à contagem.
+                                    worker.publish(|s| s.status = match s.titles.len() { 0 => String::new(), n => format!("{n} no catálogo") });
+                                }
                             }
                             Command::Covers(urls) => {
                                 fetch_named_covers(&worker, &catalogue, &urls).await;
                             }
                             Command::Icons(urls) => {
-                                fetch_named_icons(&worker, &urls).await;
+                                fetch_named_icons(&worker, &urls, true).await;
                             }
                             /* VALIDAR ANTES DE SALVAR, como o "Validar" do Hydra:
                              * endereço morto ou JSON que não é fonte não entra
@@ -1076,7 +1096,7 @@ impl Service {
                         }
                     }
                     if !icons.is_empty() {
-                        fetch_named_icons(&worker, &icons).await;
+                        fetch_named_icons(&worker, &icons, true).await;
                     }
                     /* A ARTE NÃO SEGURA A FILA: ela baixa à parte, e o próximo jogo pedido
                      * não espera o download da arte do anterior. */
@@ -1424,6 +1444,19 @@ fn publish_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tela_repetindo_a_lista_nao_enche_a_fila() {
+        let (mut fila, mut da_tela) = (std::collections::VecDeque::from([(9, false)]), Default::default());
+        for _ in 0..1000 {
+            passar_na_frente(&mut fila, vec![1, 2, 3], &mut da_tela);
+        }
+        assert_eq!(fila, [(1, true), (2, true), (3, true), (9, false)]);
+        // A rolagem traz mais um: só ele entra, na frente de todos.
+        passar_na_frente(&mut fila, vec![2, 3, 4], &mut da_tela);
+        assert_eq!(fila.front(), Some(&(4, true)));
+        assert_eq!(fila.len(), 5);
+    }
 
     const EXEMPLO: &str = r#"{
         "name": "Fonte de teste",
@@ -2007,7 +2040,8 @@ async fn fetch_named_covers(
 /// imagem quadrada pequena, guardada em 128 por 128, lida pelo mesmo vetor de
 /// texturas. Um caminho separado para a foto seria uma segunda cópia de tudo
 /// isto para uma imagem.
-async fn fetch_named_icons(shared: &std::sync::Arc<Shared>, urls: &[String]) {
+/// `da_ficha`: a ficha aberta espera por eles, e é avisada mesmo que já estivessem no disco.
+async fn fetch_named_icons(shared: &std::sync::Arc<Shared>, urls: &[String], da_ficha: bool) {
     let pending: Vec<String> = urls.iter().filter(|url| !url.is_empty()).cloned().collect();
     if pending.is_empty() {
         return;
@@ -2016,7 +2050,7 @@ async fn fetch_named_icons(shared: &std::sync::Arc<Shared>, urls: &[String]) {
     let cache = crate::covers::Cache::icons();
     let root = cache.root().to_path_buf();
 
-    crate::covers::fetch_and_store(
+    let novos = crate::covers::fetch_and_store(
         &pending,
         root,
         crate::covers::ICON_SIDE,
@@ -2027,8 +2061,9 @@ async fn fetch_named_icons(shared: &std::sync::Arc<Shared>, urls: &[String]) {
 
     // Publicar mesmo sem mudar texto: é o pulso que faz o vetor de ícones
     // reler o diretório e achar o que acabou de chegar.
-    shared.publish(|s| s.working = false);
-
+    if da_ficha || novos > 0 {
+        shared.publish(|s| s.working = false);
+    }
 }
 
 #[cfg(test)]
@@ -3037,6 +3072,15 @@ fn fichas_do_lote(raiz: &serde_json::Value, tags: &std::collections::HashMap<u64
     saida
 }
 
+/// Os jogos que estão na tela entram na frente da fila, cada um UMA vez: a tela repete a lista
+/// a cada novidade, e atender a repetição gera outra novidade, num círculo sem fim.
+fn passar_na_frente(fila: &mut std::collections::VecDeque<(u32, bool)>, lista: Vec<u32>, da_tela: &mut std::collections::HashSet<u32>) {
+    let novos: Vec<u32> = lista.into_iter().filter(|id| da_tela.insert(*id)).collect();
+    for id in novos.into_iter().rev() {
+        fila.push_front((id, true));
+    }
+}
+
 /// A BUSCA AO FUNDO: a ficha de todo jogo do catálogo vai para o disco antes de alguém
 /// abrir, para abrir ser só uma consulta. Primeiro os jogos que estão na tela (e os
 /// ícones das conquistas deles), depois o resto. Um jogo a cada 1,2 s, porque a loja
@@ -3068,6 +3112,7 @@ fn aquecer(
         };
         let mut fila: std::collections::VecDeque<(u32, bool)> = Default::default();
         let mut feitos: std::collections::HashSet<u32> = Default::default();
+        let mut da_tela: std::collections::HashSet<u32> = Default::default();
         let mut falhas = 0u32;
         let mut tags: std::collections::HashMap<u64, String> = Default::default();
         let mut no_lote: std::collections::HashSet<u32> = Default::default();
@@ -3122,9 +3167,7 @@ fn aquecer(
             conferido = total;
             // A tela manda: o que está nela passa na frente.
             for lista in perto.try_iter() {
-                for id in lista.into_iter().rev() {
-                    fila.push_front((id, true));
-                }
+                passar_na_frente(&mut fila, lista, &mut da_tela);
             }
             fila.truncate(20_000);
             if fila.is_empty() {
@@ -3150,7 +3193,14 @@ fn aquecer(
                 g => (g, None),
             };
             let info = match guardada {
-                Some(info) => info,
+                Some(info) => {
+                    // A tela pediu porque não tem: a do disco também vai para ela.
+                    if urgente {
+                        if let Some(com_arte) = ficha_guardada(id) { let _ = prontas.send(com_arte); }
+                        crate::wake::notify();
+                    }
+                    info
+                }
                 None => {
                     let resposta = baixar_ficha(&client, id).await;
                     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -3189,7 +3239,7 @@ fn aquecer(
             if urgente {
                 let icones: Vec<String> = info.achievements.iter().take(10).map(|(_, url)| url.clone()).collect();
                 if !icones.is_empty() {
-                    fetch_named_icons(&shared, &icones).await;
+                    fetch_named_icons(&shared, &icones, false).await;
                 }
             }
         }
@@ -3471,7 +3521,7 @@ pub fn hero_key(appid: u32) -> String {
 /// Garante a arte horizontal do jogo no cache: o `library_hero.jpg` da
 /// Steam, sem texto por cima, reduzido e comprimido uma vez. Devolve se ela
 /// está pronta.
-async fn ensure_hero(raiz: &std::path::Path, appid: u32, fundo: &str) -> bool {
+pub(crate) async fn ensure_hero(raiz: &std::path::Path, appid: u32, fundo: &str) -> bool {
     let cache = hero_cache(raiz);
     let key = hero_key(appid);
     if cache.has(&key) {

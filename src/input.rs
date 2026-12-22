@@ -113,6 +113,8 @@ pub enum Kind {
     /// Filtro anterior e próximo — tudo, favoritos, recentes. `LT` e `RT`.
     FilterPrev,
     FilterNext,
+    /// O analógico esquerdo apertado: o shift do teclado do tema Xbox.
+    Analogico,
     /// O gatilho SEGURADO: mais uma página para cima (`false`) ou para baixo (`true`).
     /// O primeiro aperto continua sendo `FilterPrev`/`FilterNext`; só o que vem depois
     /// dele é `Pagina`, para quem dá outro papel ao gatilho (a aba da ficha, a lista
@@ -485,8 +487,8 @@ fn de_xinput(w: u16) -> u32 {
 }
 /// O que cada botão faz na navegação, nos bits do GameInput (não nos do XInput). Os dois
 /// últimos são LT e RT, que chegam pela pressão (`com_gatilhos`).
-const MAPA: [(u32, Kind); 9] = [(bit::A, Kind::Accept), (bit::B, Kind::Back), (bit::X, Kind::Alternate), (bit::Y, Kind::Search),
-    (bit::LB, Kind::TabPrev), (bit::RB, Kind::TabNext), (bit::MENU, Kind::Menu), (0x10000, Kind::FilterPrev), (0x20000, Kind::FilterNext)];
+const MAPA: [(u32, Kind); 10] = [(bit::A, Kind::Accept), (bit::B, Kind::Back), (bit::X, Kind::Alternate), (bit::Y, Kind::Search),
+    (bit::LB, Kind::TabPrev), (bit::RB, Kind::TabNext), (bit::MENU, Kind::Menu), (0x10000, Kind::FilterPrev), (0x20000, Kind::FilterNext), (bit::L3, Kind::Analogico)];
 fn com_gatilhos(botoes: u32, lt: f32, rt: f32) -> u32 {
     botoes | if lt >= GATILHO_LIMIAR { 0x10000 } else { 0 } | if rt >= GATILHO_LIMIAR { 0x20000 } else { 0 }
 }
@@ -1118,7 +1120,7 @@ unsafe fn run_xinput(
      * NÃO EXISTE TECLA AQUI, e é esse o ponto: este programa vai ser usado no
      * sofá, com um controle e mais nada. Tudo o que só tinha atalho de teclado
      * era, na prática, inalcançável. */
-    const MAP: [(u32, Kind); 7] = [
+    const MAP: [(u32, Kind); 8] = [
         (XINPUT_GAMEPAD_A.0 as u32, Kind::Accept),
         (XINPUT_GAMEPAD_B.0 as u32, Kind::Back),
         (XINPUT_GAMEPAD_X.0 as u32, Kind::Alternate),
@@ -1126,6 +1128,7 @@ unsafe fn run_xinput(
         (XINPUT_GAMEPAD_LEFT_SHOULDER.0 as u32, Kind::TabPrev),
         (XINPUT_GAMEPAD_RIGHT_SHOULDER.0 as u32, Kind::TabNext),
         (XINPUT_GAMEPAD_START.0 as u32, Kind::Menu),
+        (XINPUT_GAMEPAD_LEFT_THUMB.0 as u32, Kind::Analogico),
     ];
 
     /* OS GATILHOS SÃO ANALÓGICOS e não entram na máscara de botões. Vale a pena

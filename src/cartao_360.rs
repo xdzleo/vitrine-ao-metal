@@ -1,10 +1,8 @@
-//! O CARTÃO DE JOGO DO TEMA XBOX 360: a arte de fundo do jogo e a faixa escura do nome.
+//! O CARTAZ DE JOGO DOS TEMAS XBOX 360: a arte de fundo do jogo, para os blocos da dash.
 //!
-//! No tema do Playnite o cartão do carrossel é o fundo do jogo (`BackgroundImage`, o mesmo
-//! da página dele) em `UniformToFill`, com a faixa #DD000000 no pé, onde vai o nome. Aqui o
-//! fundo vem de onde a página do jogo o busca (`arte_cheia::arte`, no modo do Playnite), e o
-//! cartão sai pronto, com a faixa já assentada, no formato das capas (512×768, BC7, no mesmo
-//! cache): o 16:9 no meio da altura, que é o que o `cover_fill_em` do cartão recorta.
+//! O fundo vem de onde a página do jogo o busca (`arte_cheia::arte`), e o cartaz sai no
+//! formato das capas (512×768, BC7, no mesmo cache): o 16:9 no meio da altura, que é o que o
+//! `QuadList::cartaz` recorta. A faixa e o nome são do bloco (`x360.rs`).
 //! Feito uma vez por jogo, numa thread de fundo, como a capa quadrada do PS5ish.
 
 use std::path::PathBuf;
@@ -18,12 +16,8 @@ const H: usize = crate::covers::COVER_HEIGHT as usize;
 /// O 16:9 do cartão (400×225) na largura da capa, e onde ele começa na altura.
 const CH: usize = W * 9 / 16;
 const TOPO: usize = (H - CH) / 2;
-/// A faixa do nome: 29,29 dos 225 do cartão (a Segoe UI Semibold 13 e 6 em cima e embaixo).
-const FAIXA_DE: usize = CH - (CH * 2929 + 11250) / 22500;
-/// O #DD000000 da faixa sobre a arte.
-const ESCURO: f32 = 1.0 - 221.0 / 255.0;
 /// Muda quando a receita muda: os cartões velhos deixam de ser pedidos.
-const VERSAO: &str = "x360-cartao-1";
+const VERSAO: &str = "x360-cartaz-2";
 
 pub fn chave(nome: &str) -> String {
     format!("{VERSAO}:{}", crate::steam::chave(nome))
@@ -92,7 +86,7 @@ fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
 }
 
 /// A arte cobrindo o 16:9 no meio da altura (`UniformToFill`, centrada), as bordas dela
-/// esticadas nas sobras de cima e de baixo, que o cartão não mostra, e a faixa do nome. RGBA
+/// esticadas nas sobras de cima e de baixo, que o cartão não mostra. RGBA
 /// de W×H.
 pub fn compor(arte: &[u8]) -> Option<Vec<u8>> {
     let (aw, ah) = crate::covers::image_size(arte).ok().filter(|(w, h)| *w > 0 && *h > 0 && *w <= 8192 && *h <= 8192)?;
@@ -106,15 +100,7 @@ pub fn compor(arte: &[u8]) -> Option<Vec<u8>> {
         let de = ((y0 + sy) * tw + x0) * 4;
         let linha = &mut out[y * W * 4..(y + 1) * W * 4];
         linha.copy_from_slice(&fundo[de..de + W * 4]);
-        let escuro = if sy >= FAIXA_DE { ESCURO } else { 1.0 };
-        for p in linha.chunks_exact_mut(4) {
-            if escuro < 1.0 {
-                for c in &mut p[..3] {
-                    *c = (*c as f32 * escuro).round() as u8;
-                }
-            }
-            p[3] = 255;
-        }
+        for p in linha.chunks_exact_mut(4) { p[3] = 255; }
     }
     Some(out)
 }
@@ -124,9 +110,9 @@ mod testes {
     use super::*;
 
     #[test]
-    fn o_cartao_tem_a_arte_no_meio_e_a_faixa_no_pe() {
+    fn o_cartaz_tem_a_arte_no_meio() {
         crate::covers::init_com();
-        assert_eq!((CH, TOPO, FAIXA_DE), (288, 240, 251));
+        assert_eq!((CH, TOPO), (288, 240));
         // Uma arte larga de duas cores: azul em cima, amarelo embaixo.
         let mut bmp = Vec::new();
         let (aw, ah) = (1280u32, 720u32);
@@ -153,9 +139,8 @@ mod testes {
         assert_eq!(px(TOPO + 10)[..3], [20, 60, 200], "o alto da arte");
         assert_eq!(px(0)[..3], px(TOPO)[..3], "a sobra de cima repete a primeira linha");
         let meio = px(TOPO + 200);
-        assert_eq!(meio[..3], [240, 220, 20], "o pé da arte, antes da faixa");
-        let faixa = px(TOPO + FAIXA_DE + 5);
-        assert!(faixa[0].abs_diff((240.0 * ESCURO) as u8) <= 1 && faixa[3] == 255, "a faixa escura: {faixa:?}");
+        assert_eq!(meio[..3], [240, 220, 20], "o pé da arte");
+        assert_eq!(px(TOPO + CH - 3)[..3], [240, 220, 20], "sem faixa: ela é do bloco");
         assert!(c.chunks_exact(4).all(|p| p[3] == 255), "opaco");
         assert!(compor(b"lixo").is_none());
     }

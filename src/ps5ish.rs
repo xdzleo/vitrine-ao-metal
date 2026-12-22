@@ -50,7 +50,7 @@ const LEVE: &str = "Segoe UI Light";
 const MEIA: &str = "Segoe UI Semibold";
 const LATO: &str = "Lato";
 /// Os tamanhos do tema, em 1080p.
-const LETRAS: [(f32, Weight, &str); 18] = [
+pub(crate) const LETRAS: [(f32, Weight, &str); 37] = [
     (52.0, Weight::Light, LEVE),
     (40.0, Weight::Light, LEVE),
     (36.0, Weight::Light, LEVE),
@@ -72,6 +72,33 @@ const LETRAS: [(f32, Weight, &str); 18] = [
     (26.0, Weight::DemiBold, MEIA),
     // Os ícones grandes: o do atlas dividido tem 32, e ampliado borra.
     (54.0, Weight::Normal, crate::system_icons::FONT),
+    // O guia do Xbox (`xbox_guia.rs`): a hora, os títulos, as contas e os ícones de traço fino,
+    // do Windows e os desenhados aqui.
+    (60.0, Weight::Bold, crate::xboxish::HORA),
+    (36.0, Weight::Normal, crate::xboxish::TITULO),
+    (32.0, Weight::Normal, crate::xboxish::TITULO),
+    (18.0, Weight::Bold, "Segoe UI"),
+    (32.0, Weight::Normal, crate::system_icons::RESERVA),
+    (42.0, Weight::Normal, crate::system_icons::RESERVA),
+    (32.0, Weight::Normal, crate::xboxish::FONTE),
+    (42.0, Weight::Normal, crate::xboxish::FONTE),
+    // A hora do Início do Xbox.
+    (25.0, Weight::Normal, crate::xboxish::HORA),
+    // A loja do Xbox (`xbox_vitrine.rs`): os dois títulos lisos e os rótulos.
+    (80.0, Weight::Normal, crate::xboxish::LOJA_LISA),
+    (48.0, Weight::Normal, crate::xboxish::LOJA_LISA),
+    (40.0, Weight::Normal, crate::xboxish::LOJA_MEIA),
+    (32.0, Weight::Normal, crate::xboxish::LOJA_MEIA),
+    (26.0, Weight::Normal, crate::xboxish::LOJA_MEIA),
+    (24.0, Weight::Normal, crate::xboxish::LOJA_MEIA),
+    // O título das páginas de Configurações, da fila e do perfil.
+    (48.0, Weight::Normal, crate::xboxish::LOJA_MEIA),
+    // O título da página do teclado do Xbox.
+    (50.0, Weight::DemiBold, crate::xboxish::MEIA_GRANDE),
+    // As marcas do Discord e do WhatsApp no alto dos painéis do guia do Xbox.
+    (74.0, Weight::Normal, crate::xboxish::FONTE_GRANDE),
+    // A porcentagem nos discos do armazenamento do Xbox.
+    (46.0, Weight::Normal, crate::xboxish::NUMEROS),
 ];
 pub(crate) const L52: usize = 0;
 pub(crate) const L40: usize = 1;
@@ -91,20 +118,46 @@ pub(crate) const R20: usize = 14;
 pub(crate) const R26: usize = 15;
 pub(crate) const S26: usize = 16;
 const ICONE54: usize = 17;
+pub(crate) const C60: usize = 18;
+pub(crate) const T36: usize = 19;
+pub(crate) const T32: usize = 20;
+pub(crate) const N18: usize = 21;
+pub(crate) const F32: usize = 22;
+pub(crate) const F42: usize = 23;
+pub(crate) const G32: usize = 24;
+pub(crate) const G42: usize = 25;
+pub(crate) const C25: usize = 26;
+pub(crate) const D80: usize = 27;
+pub(crate) const D48: usize = 28;
+pub(crate) const M40: usize = 29;
+pub(crate) const M32: usize = 30;
+pub(crate) const M26: usize = 31;
+pub(crate) const M24: usize = 32;
+pub(crate) const M48: usize = 33;
+pub(crate) const S50: usize = 34;
+pub(crate) const G74: usize = 35;
+pub(crate) const R46: usize = 36;
 
 /// A escala em que o atlas rasteriza as letras do tema: a mesma régua do desenho
 /// (1080 de altura), para cada letra cair no pixel da tela como no original. Passando de
-/// 4K o atlas não comporta tudo; dali em diante a letra de 4K é desenhada ampliada.
+/// 4K o atlas não comporta tudo (as letras do resto da tela seguem crescendo): dali em
+/// diante uma letra pouco menor que a de 4K é desenhada ampliada.
 pub fn escala_das_letras(width: f32, height: f32) -> f32 {
-    regua(width, height).s.clamp(0.25, folha::ESCALA_MAX)
+    let s = regua(width, height).s;
+    if s > folha::ESCALA_MAX + 0.01 { 1.6 } else { s.max(0.25) }
 }
 
-/// Quantas são as letras daqui. As do tema Xbox 360 (`x360::LETRAS`) vêm logo depois.
+/// Quantas são as letras daqui. As dos temas Xbox 360 (`pano360::LETRAS`) vêm logo depois.
 pub(crate) const QUANTAS: usize = LETRAS.len();
+
+/// As letras daqui e as dos temas Xbox 360, na ordem em que entram no atlas.
+pub(crate) fn todas_as_letras() -> impl Iterator<Item = (f32, Weight, &'static str)> {
+    LETRAS.into_iter().chain(crate::pano360::LETRAS)
+}
 
 /// As variantes que o atlas rasteriza, na ordem de `LETRAS`, e depois as do Xbox 360.
 pub fn fontes(escala: f32) -> impl Iterator<Item = FontKey> {
-    LETRAS.into_iter().chain(crate::x360::LETRAS).map(move |(px, weight, family)| FontKey { px: (px * escala).round().max(1.0) as u32, weight, family: Some(family) })
+    todas_as_letras().map(move |(px, weight, family)| FontKey { px: (px * escala).round().max(1.0) as u32, weight, family: Some(family) })
 }
 
 /* ------------------------------------------------------------------ */

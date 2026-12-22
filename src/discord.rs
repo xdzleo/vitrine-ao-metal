@@ -112,6 +112,11 @@ pub struct Servico {
     chamada: Arc<Mutex<(u64, Chamada)>>,
 }
 
+/// O programa roda só para tirar uma captura de teste.
+pub(crate) fn em_captura() -> bool {
+    std::env::args().any(|a| a == "--shot")
+}
+
 impl Servico {
     pub fn start() -> Self {
         let (comandos, entrada) = mpsc::unbounded_channel::<Comando>();
@@ -119,6 +124,8 @@ impl Servico {
         let chamada: Arc<Mutex<(u64, Chamada)>> = Arc::default();
         let compartilhado = retrato.clone();
         let chamada_partilha = chamada.clone();
+        // Uma captura de tela (`--shot`) nunca lê as conversas de verdade: só as inventadas.
+        if em_captura() { return Self { comandos, retrato, chamada }; }
         let _ = std::thread::Builder::new().name("vitrine-discord".into()).spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
             rt.block_on(laco(entrada, compartilhado, chamada_partilha));

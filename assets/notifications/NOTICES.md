@@ -19,3 +19,11 @@ inside the process, without changing Windows' installed fonts.
 Achievement photographs are retrieved from the game's actual Steam/Xbox
 metadata at runtime. They belong to their respective publishers; no sample
 achievement photograph is bundled as a substitute.
+
+The console-style figures (cup with star, laurels, diamond, Xbox 360 sphere and
+light ring, gold cup, sparkle, confetti and light beam) were drawn for this
+project in `scripts/prancha-notificacoes.py`, which composes them with the three
+Hydra cells kept in `notification-art-hydra.png`. No image was copied from a
+console. The styles named after Xbox, PlayStation and Steam imitate the look of
+their notifications; those names and marks belong to Microsoft, Sony and Valve,
+who have no part in this project.

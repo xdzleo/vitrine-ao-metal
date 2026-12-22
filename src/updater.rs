@@ -142,6 +142,7 @@ impl Client {
                     "Registro de atualização indisponível; instalação original preservada".into()
                 }
             }),
+            ..Default::default()
         }
     }
     pub fn token(&self, token: &str) -> Result<()> {

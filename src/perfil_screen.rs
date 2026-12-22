@@ -62,7 +62,8 @@ pub const AVISO_CONCLUIDO: f32 = 4.5;
 /// (perfil já baixado) não mostram nada.
 pub fn aviso_download(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
     let t = &ui.perfil;
-    if !t.aviso {
+    // As páginas do tema Xbox 360 Metro já dizem o andamento no pé delas.
+    if !t.aviso || (ui.screen == Screen::Perfil && crate::x360_paginas::aberta(ui)) {
         return;
     }
     let (titulo, sub, pct, a) = if let Some(pct) = t.pct {
@@ -285,8 +286,9 @@ impl Tela {
             if !j.imagem.is_empty() {
                 out.push(j.imagem.clone());
             }
-            let ini = self.sel_conquista.saturating_sub(10);
-            out.extend(j.conquistas.iter().skip(ini).take(24).map(|c| c.icone.clone()).filter(|u| !u.is_empty()));
+            // Três fileiras de oito em volta, para a grade do tema Xbox 360.
+            let ini = self.sel_conquista.saturating_sub(24);
+            out.extend(j.conquistas.iter().skip(ini).take(56).map(|c| c.icone.clone()).filter(|u| !u.is_empty()));
         } else if self.aba == ABA_RECENTES {
             let ini = self.sel[ABA_RECENTES].saturating_sub(10);
             out.extend(self.recentes.iter().skip(ini).take(24).map(|r| r.icone.clone()).filter(|u| !u.is_empty()));
@@ -320,7 +322,7 @@ pub fn milhar(n: u64) -> String {
 }
 
 /// "2025-03-14" → "14/03/2025".
-fn data_br(iso: &str) -> String {
+pub fn data_br(iso: &str) -> String {
     let p: Vec<&str> = iso.split('-').collect();
     if p.len() == 3 { format!("{}/{}/{}", p[2], p[1], p[0]) } else { iso.to_owned() }
 }
@@ -672,7 +674,7 @@ fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
 }
 
 /// Milissegundos (UTC) → "Hoje, 14:32", "Ontem, 09:10" ou "05/11/2026, 14:32", no fuso deste PC.
-fn quando_br(ms: u64) -> String {
+pub fn quando_br(ms: u64) -> String {
     use windows::Win32::{Foundation::FILETIME, System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime}};
     use windows::Win32::Foundation::SYSTEMTIME;
     if ms == 0 {

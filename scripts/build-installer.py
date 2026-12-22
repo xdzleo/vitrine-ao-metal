@@ -161,8 +161,8 @@ def main():
     add(ROOT/'assets/temas/ps5ish/LICENSE', 'licenses/ps5ish/LICENSE')
     add(ROOT/'assets/temas/ps5ish/imagens/ORIGEM.md', 'licenses/ps5ish/ORIGEM.md')
     add(ROOT/'assets/console/fontes/LATO-OFL.txt', 'licenses/fonts/Lato-OFL.txt')
-    # A Titillium Web (OFL) do tema Xbox 360, embutida no vitrine.exe.
-    add(ROOT/'assets/console/fontes/TITILLIUM-OFL.txt', 'licenses/fonts/TitilliumWeb-OFL.txt')
+    # O crédito dos temas Xbox 360 (Metro e Blades), refeitos do DashX360.
+    add(ROOT/'assets/temas/dashx360/CREDITOS.md', 'licenses/dashx360/CREDITOS.md')
     for name in ['NOTICES.md', 'Hydra-MIT.txt', 'NotoSans-OFL.txt', 'provenance.json']:
         add(ROOT/'assets/notifications'/name, 'licenses/notifications/'+name)
     add(ROOT/'docs/GUIA.html', 'docs/GUIA.html')

@@ -30,11 +30,40 @@ pub enum Estilo {
     RuneVitral,
     RuneMare,
     RuneChamas,
+    // Os dos consoles e os novos da casa: ver `toast_consoles`.
+    Xbox360,
+    XboxSeries,
+    XboxDiamante,
+    XboxOne,
+    Playstation,
+    Steam,
+    Constelacao,
+    Holograma,
+    Festa,
+    OitoBits,
+}
+
+/// Onde a notificação aparece na tela do jogo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lugar {
+    BaixoDireita,
+    BaixoCentro,
+    CimaDireita,
 }
 
 impl Estilo {
-    pub const TODOS: [Estilo; 13] = [
+    pub const TODOS: [Estilo; 23] = [
         Estilo::Gota,
+        Estilo::XboxSeries,
+        Estilo::XboxDiamante,
+        Estilo::XboxOne,
+        Estilo::Xbox360,
+        Estilo::Playstation,
+        Estilo::Steam,
+        Estilo::Constelacao,
+        Estilo::Holograma,
+        Estilo::Festa,
+        Estilo::OitoBits,
         Estilo::Aurora,
         Estilo::Anel,
         Estilo::Prisma,
@@ -64,6 +93,16 @@ impl Estilo {
             Estilo::RuneVitral => "rune-vitral",
             Estilo::RuneMare => "rune-mare",
             Estilo::RuneChamas => "rune-chamas",
+            Estilo::Xbox360 => "xbox360",
+            Estilo::XboxSeries => "xbox-series",
+            Estilo::XboxDiamante => "xbox-diamante",
+            Estilo::XboxOne => "xbox-one",
+            Estilo::Playstation => "playstation",
+            Estilo::Steam => "steam",
+            Estilo::Constelacao => "constelacao",
+            Estilo::Holograma => "holograma",
+            Estilo::Festa => "festa",
+            Estilo::OitoBits => "8bits",
         }
     }
 
@@ -86,6 +125,16 @@ impl Estilo {
             Estilo::RuneVitral => "Vitral · Rune",
             Estilo::RuneMare => "Maré · Rune",
             Estilo::RuneChamas => "Chamas · Rune",
+            Estilo::Xbox360 => "Xbox 360",
+            Estilo::XboxSeries => "Xbox Series",
+            Estilo::XboxDiamante => "Xbox Series · diamante",
+            Estilo::XboxOne => "Xbox Series · antiga",
+            Estilo::Playstation => "PlayStation 5",
+            Estilo::Steam => "Steam",
+            Estilo::Constelacao => "Constelação",
+            Estilo::Holograma => "Holograma",
+            Estilo::Festa => "Festa",
+            Estilo::OitoBits => "8 bits",
         }
     }
 
@@ -104,6 +153,16 @@ impl Estilo {
             Estilo::RuneVitral => "Um vitral colorido que se monta do centro para fora.",
             Estilo::RuneMare => "O cartão se enche de água e as ondas assentam embaixo.",
             Estilo::RuneChamas => "Chamas lambendo as bordas, que se apagam na saída.",
+            Estilo::Xbox360 => "O anel de luz verde gira, a esfera aparece e a cápsula cinza abre.",
+            Estilo::XboxSeries => "A de 2026: a taça com louros e a pílula verde, no centro embaixo.",
+            Estilo::XboxDiamante => "A das conquistas raras de 2026: o diamante com louros, em violeta.",
+            Estilo::XboxOne => "A do Xbox One e do Series até 2026: o círculo verde vira pílula.",
+            Estilo::Playstation => "O troféu dourado no alto à direita, num cartão escuro.",
+            Estilo::Steam => "O cartão azul da Steam, que sobe do canto de baixo.",
+            Estilo::Constelacao => "Estrelas se ligam no desenho de uma taça, e uma cadente atravessa o céu.",
+            Estilo::Holograma => "Um projetor acende e o painel aparece na luz, com falhas de sinal.",
+            Estilo::Festa => "Um cartão claro e dois canhões de confete.",
+            Estilo::OitoBits => "Caixa de diálogo de videogame antigo, com a moeda pulando.",
         }
     }
 
@@ -111,6 +170,9 @@ impl Estilo {
     pub fn rune(self) -> bool {
         self.chave().starts_with("rune-")
     }
+
+    /// As do Xbox de hoje, que têm o som do console (`sons_xbox.rs`). O do 360 era outro.
+    pub fn do_xbox(self) -> bool { matches!(self, Estilo::XboxSeries | Estilo::XboxDiamante | Estilo::XboxOne) }
 
     /// Quanto tempo fica na tela, do primeiro quadro ao último.
     pub fn duracao(self) -> f32 {
@@ -120,7 +182,24 @@ impl Estilo {
             Estilo::Aurora => 5.0,
             Estilo::Anel => 5.2,
             Estilo::Prisma => 5.0,
+            Estilo::Xbox360 => 6.30,
+            Estilo::XboxSeries | Estilo::XboxDiamante | Estilo::XboxOne => 6.90,
+            Estilo::Playstation => 5.50,
+            Estilo::Steam => 5.20,
+            Estilo::Constelacao => 5.80,
+            Estilo::Holograma => 5.40,
+            Estilo::Festa => 5.20,
+            Estilo::OitoBits => 5.40,
             _ => 5.0,
+        }
+    }
+
+    /// As dos consoles aparecem onde o console as mostra; as outras, no canto de sempre.
+    pub fn lugar(self) -> Lugar {
+        match self {
+            Estilo::Xbox360 | Estilo::XboxSeries | Estilo::XboxDiamante | Estilo::XboxOne => Lugar::BaixoCentro,
+            Estilo::Playstation => Lugar::CimaDireita,
+            _ => Lugar::BaixoDireita,
         }
     }
 }
@@ -220,6 +299,8 @@ pub fn hydra(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned,
     }
     list.bordered(x, y, width, 82.0 * scale, alpha(rgb(0x121212), opacity), alpha(rgb(0xffffff), 0.1 * opacity), scale, 0.0);
     icone(list, x + 9.0 * scale, y + 9.0 * scale, 64.0 * scale, icon, 2.0 * scale, opacity);
+    // Sem a arte da conquista, o troféu: o quadrado ficava vazio.
+    if icon < 0 { art(list, 0, [x + 21.0 * scale, y + 21.0 * scale, 40.0 * scale, 40.0 * scale], opacity); }
     let title_font = atlas.font(fonts.notification_bold);
     let body_font = atlas.font(fonts.notification);
     let text_scale = 14.0 * scale / title_font.px as f32;
@@ -451,5 +532,42 @@ pub fn prisma(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned
         bloco_de_texto(list, atlas, fonts, earned, tx, y + (h - s(54.0)) * 0.5, w - (tx - x) - s(56.0), clip,
             [pt[0] * some * a, pt[1] * some * a, pt[2] * some * a], hsv(matiz + 0.1, 0.45, 1.0), scale);
         selo(list, atlas, fonts, earned, x + w - s(12.0), y + s(10.0), entre(t, 1.0, 1.45) * some, rgb(0x107c10), scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cada_estilo_tem_a_sua_chave_e_volta_por_ela() {
+        let mut chaves = std::collections::HashSet::new();
+        for e in Estilo::TODOS {
+            assert!(chaves.insert(e.chave()), "chave repetida: {}", e.chave());
+            assert_eq!(Estilo::de_chave(e.chave()), e);
+            assert!(!e.nome().is_empty() && !e.frase().is_empty() && e.duracao() > 3.0);
+        }
+        // A preferência de quem já escolheu continua valendo, e a desconhecida cai na de fábrica.
+        assert_eq!(Estilo::de_chave("rune-neon"), Estilo::RuneNeon);
+        assert_eq!(Estilo::de_chave("nao-existe"), Estilo::Gota);
+    }
+
+    /// Comprime `notification-art.png` (o do `scripts/prancha-notificacoes.py`).
+    #[test]
+    #[ignore = "grava assets/notifications/notification-art.bc7"]
+    fn grava_a_prancha_das_notificacoes() {
+        let pasta = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/notifications");
+        let (w, h) = crate::achievement_overlay::PRANCHA;
+        crate::covers::init_com();
+        let img = crate::covers::decode_to_rgba(&std::fs::read(pasta.join("notification-art.png")).unwrap(), w, h).unwrap();
+        // A mistura da placa pede a cor já multiplicada pela transparência.
+        let pixels: Vec<u8> = img.chunks_exact(4).flat_map(|p| {
+            let a = p[3] as u32;
+            [((p[0] as u32 * a + 127) / 255) as u8, ((p[1] as u32 * a + 127) / 255) as u8, ((p[2] as u32 * a + 127) / 255) as u8, p[3]]
+        }).collect();
+        let bc7 = crate::bc7::encode(&pixels, w as usize, h as usize);
+        assert_eq!(bc7.len(), (w * h) as usize);
+        println!("psnr {:.1} dB", crate::bc7::psnr(&pixels, &crate::bc7::decode(&bc7, w as usize, h as usize)));
+        std::fs::write(pasta.join("notification-art.bc7"), bc7).unwrap();
     }
 }

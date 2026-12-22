@@ -24,6 +24,7 @@ use crate::{
     recomp::{Linha, Modo},
     text::Atlas,
     theme::{alpha, Color},
+    xboxish::Tecla,
 };
 
 /// O índice da aba Recomp em `layout::SOURCES`.
@@ -276,6 +277,11 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
         return true;
     }
     if ui.recomp_aviso {
+        // No tema Xbox as respostas têm foco: o A vale o botão da que está acesa.
+        let e = if crate::xboxish::perguntando(ui) {
+            let r = crate::xboxish::responder(ui, e.left, e.right, e.accept);
+            Entrada { accept: r == Some(Tecla::A), x: e.x || r == Some(Tecla::X), y: e.y || r == Some(Tecla::Y), back: e.back || r == Some(Tecla::B), ..e }
+        } else { e };
         let foco = em_foco(ui).cloned();
         if e.back {
             ui.recomp_aviso = false;
@@ -360,6 +366,15 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
     true
 }
 
+/// As respostas da confirmação, e o botão que cada uma vale.
+pub fn respostas(ui: &UiState, l: &Linha) -> Vec<(&'static str, Tecla)> {
+    let mut v = vec![(if l.atualizar() { "Atualizar" } else { "Instalar" }, Tecla::A)];
+    if troca_copia(l) { v.push(("Trocar a cópia", Tecla::Y)) }
+    if ha_ofertas(ui, l) { v.push(("Baixar o jogo", Tecla::X)) }
+    v.push(("Cancelar", Tecla::B));
+    v
+}
+
 /// Abre a folha de ajustes desta linha.
 pub fn abrir_ajustes(ui: &mut UiState, l: &Linha) {
     let jogar = l.jogar.first().map(|j| j.1.clone()).unwrap_or_default();
@@ -411,7 +426,7 @@ pub fn legendas(ui: &UiState) -> String {
     s.trim_end().to_string()
 }
 
-fn milhares(n: usize) -> String {
+pub(crate) fn milhares(n: usize) -> String {
     let t = n.to_string();
     let mut s = String::new();
     for (i, c) in t.chars().enumerate() {
@@ -432,9 +447,76 @@ fn data(d: &str) -> String {
     }
 }
 
+/// Quantos ports há, quantos estão instalados e o recado do catálogo.
+pub(crate) fn resumo(ui: &UiState) -> String {
+    let r = &ui.recomp;
+    let resumo = if r.jogos.is_empty() {
+        if r.carregando { "Lendo os catálogos…".to_string() } else { "Catálogo vazio".to_string() }
+    } else {
+        let instalados = r.jogos.iter().filter(|l| l.instalado() && !l.falta_jogo).count();
+        format!("{} ports · {} instalado{}{}", milhares(r.jogos.len()), instalados, if instalados == 1 { "" } else { "s" }, if r.carregando { " · atualizando o catálogo…" } else { "" })
+    };
+    if r.aviso.is_empty() { resumo } else { format!("{resumo} · {}", r.aviso) }
+}
+
+/// O que dizer quando a lista está vazia.
+pub(crate) fn sem_ports(ui: &UiState) -> (&'static str, &'static str) {
+    if ui.recomp.jogos.is_empty() {
+        (if ui.recomp.carregando { "Preparando o catálogo" } else { "Nenhum port por aqui" }, "Os ports do recomp-launcher e do RecompLauncher aparecem aqui. Aperte X para buscar de novo.")
+    } else if !ui.recomp_busca.is_empty() {
+        ("Nenhum port com esse nome", "Aperte B para limpar a busca, ou os lados para trocar a plataforma.")
+    } else {
+        ("Nenhum port neste filtro", "Aperte os lados para trocar a plataforma.")
+    }
+}
+
+/// A versão instalada e a disponível, a data e o tamanho.
+pub(crate) fn versao(l: &Linha) -> String {
+    let versao = match (l.tag.is_empty(), l.construido.is_empty()) {
+        (false, false) if l.tag != l.construido => format!("{} instalada · {} disponível", l.construido, l.tag),
+        (_, false) => format!("{} instalada", l.construido),
+        (false, true) => l.tag.clone(),
+        (true, true) => String::new(),
+    };
+    [versao, if l.lancado.is_empty() { String::new() } else { data(&l.lancado) }, l.tamanho.clone()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// Por que não há cópia na linha, ou de onde ela vem.
+pub(crate) fn sem_copia(ui: &UiState, l: &Linha) -> String {
+    if esperando(ui, l) {
+        "Baixando das suas fontes · acompanhe em Downloads".to_string()
+    } else if ha_ofertas(ui, l) {
+        let n = ui.recomp_ofertas.len();
+        format!("Não achada · as suas fontes têm {n} {}", if n == 1 { "opção para baixar" } else { "opções para baixar" })
+    } else if l.instalado() && l.falta_jogo && l.espera_arquivos {
+        "Não achada · o port está pronto e espera os arquivos do jogo; aperte A para dizer onde está".to_string()
+    } else if l.instalado() && l.falta_jogo {
+        "Não achada · o port pede a cópia na janela dele, ao abrir".to_string()
+    } else if l.precisa_copia {
+        "Não achada · aperte A para dizer onde está".to_string()
+    } else if l.modo == Modo::Instalador {
+        "O instalador do projeto pede, na janela dele".to_string()
+    } else if !l.sem_windows && !l.sem_manifesto {
+        "O jogo pede, no menu dele, na primeira abertura".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// O que a pessoa faz à mão antes de jogar, numerado.
+pub(crate) fn passos(l: &Linha) -> String { l.passos.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join("  ") }
+
+/// O repositório, as estrelas e a licença.
+pub(crate) fn projeto(l: &Linha) -> String {
+    let mut v = vec![format!("github.com/{}", l.repo)];
+    if l.estrelas > 0 { v.push(format!("{} estrelas", milhares(l.estrelas as usize))) }
+    if !l.licenca.is_empty() { v.push(l.licenca.clone()) }
+    v.join(" · ")
+}
+
 /// A capa do port, ou a inicial dele enquanto ela não chega.
 #[allow(clippy::too_many_arguments)]
-fn capa(list: &mut QuadList, fonte: &crate::text::Font, ui: &UiState, l: &Linha, x: f32, y: f32, w: f32, h: f32, raio: f32) {
+pub(crate) fn capa(list: &mut QuadList, fonte: &crate::text::Font, ui: &UiState, l: &Linha, x: f32, y: f32, w: f32, h: f32, raio: f32) {
     match ui.recomp_fatias.get(&l.capa).copied().filter(|s| *s >= 0 && !l.capa.is_empty()) {
         Some(fatia) => list.cover(x, y, w, h, fatia as u32, raio),
         None => {
@@ -461,12 +543,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     let sel = ui.recomp_sel.min(v.len().saturating_sub(1));
 
     // O cabeçalho da aba: o que é, quantos, o filtro e a busca.
-    let instalados = r.jogos.iter().filter(|l| l.instalado() && !l.falta_jogo).count();
-    let resumo = if r.jogos.is_empty() {
-        if r.carregando { "Lendo os catálogos…".to_string() } else { "Catálogo vazio".to_string() }
-    } else {
-        format!("{} ports · {} instalados{}", milhares(r.jogos.len()), instalados, if r.carregando { " · atualizando o catálogo…" } else { "" })
-    };
+    let resumo = resumo(ui);
     // Uma linha: o filtro à esquerda, com a busca; o resumo e o aviso à direita.
     let filtro = if ui.recomp_filtro.is_empty() { "Todas as plataformas" } else { ui.recomp_filtro.as_str() };
     let mut fx = f.x;
@@ -476,7 +553,6 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         text(list, body, fx, top, &format!("Busca: {}", ui.recomp_busca), largura, light);
         fx += body.measure(&ui.recomp_busca).min(largura) + 120.0 * s;
     }
-    let resumo = if r.aviso.is_empty() { resumo } else { format!("{resumo} · {}", r.aviso) };
     let resumo = micro.elide(&resumo, f.x + f.w - fx);
     list.text(micro, f.x + f.w - micro.measure(&resumo), top + (body.line_height - micro.line_height) * 0.5, &resumo, glass::SOFT);
 
@@ -487,13 +563,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     let altura = bottom - y0;
 
     if v.is_empty() {
-        let (titulo, dica) = if r.jogos.is_empty() {
-            (if r.carregando { "Preparando o catálogo" } else { "Nenhum port por aqui" }, "Os ports do recomp-launcher e do RecompLauncher aparecem aqui. Aperte X para buscar de novo.")
-        } else if !ui.recomp_busca.is_empty() {
-            ("Nenhum port com esse nome", "Aperte B para limpar a busca, ou os lados para trocar a plataforma.")
-        } else {
-            ("Nenhum port neste filtro", "Aperte os lados para trocar a plataforma.")
-        };
+        let (titulo, dica) = sem_ports(ui);
         text(list, title, f.x, y0 + 40.0 * s, titulo, f.w, glass::TEXT);
         text(list, body, f.x, y0 + 40.0 * s + title.line_height + 10.0 * s, dica, f.w, glass::SOFT);
         return;
@@ -573,43 +643,13 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         }
         *y += 6.0 * s;
     };
-    let versao = match (l.tag.is_empty(), l.construido.is_empty()) {
-        (false, false) if l.tag != l.construido => format!("{} instalada · {} disponível", l.construido, l.tag),
-        (_, false) => format!("{} instalada", l.construido),
-        (false, true) => l.tag.clone(),
-        (true, true) => String::new(),
-    };
-    let mut versao = vec![versao];
-    if !l.lancado.is_empty() { versao.push(data(&l.lancado)) }
-    if !l.tamanho.is_empty() { versao.push(l.tamanho.clone()) }
-    versao.retain(|p| !p.is_empty());
-    campo(list, &mut y, "Versão", &versao.join(" · "), glass::TEXT, 1);
+    campo(list, &mut y, "Versão", &versao(l), glass::TEXT, 1);
     if l.sem_windows && !l.motivo.is_empty() {
         campo(list, &mut y, "Instalação", &l.motivo, glass::SOFT, 2);
     }
     campo(list, &mut y, "Precisa", &l.precisa, glass::TEXT, 4);
-    let copia = if !l.copia.is_empty() {
-        format!("{} ({})", l.copia, l.origem)
-    } else if esperando(ui, l) {
-        "Baixando das suas fontes · acompanhe em Downloads".to_string()
-    } else if ha_ofertas(ui, l) {
-        let n = ui.recomp_ofertas.len();
-        format!("Não achada · as suas fontes têm {n} {}", if n == 1 { "opção para baixar" } else { "opções para baixar" })
-    } else if l.instalado() && l.falta_jogo && l.espera_arquivos {
-        "Não achada · o port está pronto e espera os arquivos do jogo; aperte A para dizer onde está".to_string()
-    } else if l.instalado() && l.falta_jogo {
-        "Não achada · o port pede a cópia na janela dele, ao abrir".to_string()
-    } else if l.precisa_copia {
-        "Não achada · aperte A para dizer onde está".to_string()
-    } else if l.modo == Modo::Instalador {
-        "O instalador do projeto pede, na janela dele".to_string()
-    } else if !l.sem_windows && !l.sem_manifesto {
-        "O jogo pede, no menu dele, na primeira abertura".to_string()
-    } else {
-        String::new()
-    };
     if l.copia.is_empty() {
-        campo(list, &mut y, "Sua cópia", &copia, glass::SOFT, 2);
+        campo(list, &mut y, "Sua cópia", &sem_copia(ui, l), glass::SOFT, 2);
     } else if y + body.line_height <= pe - 8.0 * s {
         // O caminho mostra o fim (o nome do arquivo), que é o que distingue uma cópia da outra.
         list.text(micro, px, y + (body.line_height - micro.line_height) * 0.5, "Sua cópia", glass::SOFT);
@@ -633,14 +673,10 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         y += 6.0 * s;
     }
     // O que a pessoa faz à mão antes de jogar, como o RecompLauncher mostra na página do jogo.
-    let passos = l.passos.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join("  ");
-    campo(list, &mut y, "Antes de jogar", &passos, glass::SOFT, 4);
+    campo(list, &mut y, "Antes de jogar", &passos(l), glass::SOFT, 4);
     campo(list, &mut y, "Situação", &l.situacao_port, glass::TEXT, 1);
     campo(list, &mut y, "Atenção", &l.aviso, glass::SOFT, 3);
-    let mut projeto = vec![format!("github.com/{}", l.repo)];
-    if l.estrelas > 0 { projeto.push(format!("{} estrelas", milhares(l.estrelas as usize))) }
-    if !l.licenca.is_empty() { projeto.push(l.licenca.clone()) }
-    campo(list, &mut y, "Projeto", &projeto.join(" · "), glass::SOFT, 2);
+    campo(list, &mut y, "Projeto", &projeto(l), glass::SOFT, 2);
 
     // Andamento da instalação, ou o erro, no pé do painel.
     if l.construindo {
@@ -667,6 +703,19 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         folha_baixar(list, atlas, fonts, ui, l, f, height);
     } else if ui.recomp_aviso {
         aviso(list, atlas, fonts, ui, l, f, height);
+    }
+}
+
+/// O que a folha de ajustes diz embaixo: o erro, por que a linha está apagada, ou o que ela faz.
+pub(crate) fn ajuda_dos_ajustes(folha: &crate::recomp::FolhaAjustes) -> String {
+    let foco = folha.linhas.get(folha.sel);
+    if !folha.aviso.is_empty() {
+        folha.aviso.clone()
+    } else if foco.is_some_and(|l| !l.ativo) {
+        "Este ajuste só vale com outra opção ligada ou desligada (por exemplo, o tamanho da janela fora da tela cheia).".to_string()
+    } else {
+        let ajuda = foco.map(|l| l.ajuda.clone()).unwrap_or_default();
+        if ajuda.is_empty() { "Cada mudança já é gravada no arquivo de ajustes do jogo e vale na próxima abertura.".to_string() } else { ajuda }
     }
 }
 
@@ -707,15 +756,7 @@ fn folha_ajustes(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Font
         ly += linha_h + 8.0 * s;
     }
     ly += 6.0 * s;
-    let foco = folha.linhas.get(folha.sel);
-    let embaixo = if !folha.aviso.is_empty() {
-        folha.aviso.clone()
-    } else if foco.is_some_and(|l| !l.ativo) {
-        "Este ajuste só vale com outra opção ligada ou desligada (por exemplo, o tamanho da janela fora da tela cheia).".to_string()
-    } else {
-        let ajuda = foco.map(|l| l.ajuda.clone()).unwrap_or_default();
-        if ajuda.is_empty() { "Cada mudança já é gravada no arquivo de ajustes do jogo e vale na próxima abertura.".to_string() } else { ajuda }
-    };
+    let embaixo = ajuda_dos_ajustes(folha);
     for (i, linha) in micro.wrap(&embaixo, pw, 3).iter().enumerate() {
         list.text(micro, px, ly + i as f32 * (micro.line_height + 2.0 * s), linha, if folha.aviso.is_empty() { glass::FAINT } else { glass::DANGER });
     }
@@ -779,15 +820,8 @@ fn folha_baixar(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts
     list.prompt(body, ui, px, y + h - 44.0 * s - body.line_height, "[A] Baixar e instalar   [Y] Já tenho a cópia   [B] Cancelar", glass::TEXT);
 }
 
-/// A confirmação antes de instalar: o que vai rodar e com que permissão.
-#[allow(clippy::too_many_arguments)]
-fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &UiState, l: &Linha, f: Frame, height: f32) {
-    let s = f.s;
-    let title = atlas.font(fonts.settings_title);
-    let body = atlas.font(fonts.sub);
-    list.rect(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.76), 0.0);
-    let w = 1120.0 * s;
-    let pw = w - 104.0 * s;
+/// O que a confirmação diz: o que vai rodar, com que permissão, e de onde vem o jogo.
+pub(crate) fn textos_do_aviso(l: &Linha) -> [String; 3] {
     let repo = &l.repo;
     let o_que = match l.modo {
         Modo::Ocarina => format!("O Tungsten baixa o instalador oficial (github.com/{repo}) e compila o jogo com as ferramentas portáteis do pacote."),
@@ -821,8 +855,20 @@ fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &
     } else {
         "Os arquivos do jogo vêm da sua cópia, escolhida no menu do jogo na primeira abertura.".to_string()
     };
+    [o_que, detalhe, copia]
+}
+
+/// A confirmação antes de instalar: o que vai rodar e com que permissão.
+#[allow(clippy::too_many_arguments)]
+fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &UiState, l: &Linha, f: Frame, height: f32) {
+    let s = f.s;
+    let title = atlas.font(fonts.settings_title);
+    let body = atlas.font(fonts.sub);
+    list.rect(0.0, 0.0, f.x * 2.0 + f.w, height, alpha(glass::INK, 0.76), 0.0);
+    let w = 1120.0 * s;
+    let pw = w - 104.0 * s;
     // A altura é a do texto: a folha não sobra vazia embaixo de um aviso curto.
-    let partes: Vec<Vec<String>> = [o_que, detalhe, copia].iter().filter(|p| !p.is_empty()).map(|p| body.wrap(p, pw, 3).into_iter().map(|l| l.to_string()).collect()).collect();
+    let partes: Vec<Vec<String>> = textos_do_aviso(l).iter().filter(|p| !p.is_empty()).map(|p| body.wrap(p, pw, 3).into_iter().map(|l| l.to_string()).collect()).collect();
     let texto_h: f32 = partes.iter().map(|p| p.len() as f32 * (body.line_height + 2.0 * s) + 12.0 * s).sum();
     let h = 44.0 * s + title.line_height + 22.0 * s + texto_h + 34.0 * s + body.line_height + 44.0 * s;
     let x = f.x + (f.w - w) * 0.5;
@@ -868,6 +914,23 @@ mod tests {
 
     fn a() -> Entrada {
         Entrada { accept: true, ..Default::default() }
+    }
+
+    /// No tema Xbox o A vale o botão em foco: em "Cancelar" ele não instala.
+    #[test]
+    fn a_confirmacao_do_xbox_responde_pelo_botao_em_foco() {
+        let mut ui = UiState { tema: crate::temas::Tema::Xbox, screen: crate::layout::Screen::Library, source_filter: ABA, ..Default::default() };
+        ui.recomp.jogos = vec![linha()];
+        ui.recomp_aviso = true;
+        entrada(&mut ui, Entrada { right: 9, ..Default::default() });
+        assert!(ui.recomp_aviso);
+        entrada(&mut ui, a());
+        assert_eq!((ui.recomp_aviso, ui.recomp_pedido.is_none()), (false, true));
+        // Sem mexer nos lados, o A é o "Instalar".
+        crate::xboxish::animar(&mut ui, 0.016);
+        ui.recomp_aviso = true;
+        entrada(&mut ui, a());
+        assert!(matches!(ui.recomp_pedido, Some(Pedido::Construir(_))));
     }
 
     #[test]

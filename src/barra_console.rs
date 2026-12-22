@@ -1062,16 +1062,20 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
     let mem = CreateCompatibleDC(dc);
     let bmp = CreateCompatibleBitmap(dc, w, h);
     let antes = SelectObject(mem, bmp);
-    let fundo = CreateSolidBrush(cor(18, 17, 16));
+    // No tema Xbox: os cinzas neutros, o verde e os anéis finos do console.
+    let xbox = crate::temas::no_xbox();
+    let tom = |casa: COLORREF, console: COLORREF| if xbox { console } else { casa };
+    let fundo = CreateSolidBrush(tom(cor(18, 17, 16), cor(24, 24, 24)));
     FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, fundo);
     let _ = DeleteObject(fundo);
-    let linha = CreateSolidBrush(cor(52, 49, 46));
+    let linha = CreateSolidBrush(tom(cor(52, 49, 46), cor(58, 58, 58)));
     FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: 1.max(h / 48) }, linha);
     let _ = DeleteObject(linha);
     SetBkMode(mem, TRANSPARENT);
     let caneta = SelectObject(mem, GetStockObject(NULL_PEN));
-    let claro = cor(246, 243, 238);
-    let laranja = cor(255, 160, 46);
+    let claro = tom(cor(246, 243, 238), cor(255, 255, 255));
+    let laranja = tom(cor(255, 160, 46), cor(90, 209, 104));
+    let raio = |lado: i32| if xbox { lado / 14 } else { lado / 4 };
     let lado_icone = ((h as f32) * 0.62) as i32;
 
     /* ---- os ícones ---- */
@@ -1082,12 +1086,14 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
         let na_frente = item.janelas.iter().any(|(j, _)| *j == b.frente);
         let margem = (lado as f32 * 0.08) as i32;
         let quadro = RECT { left: x + margem, top: margem, right: x + lado - margem, bottom: h - margem };
-        if em_foco {
+        if em_foco && xbox {
+            crate::teclado_flutuante::foco_do_xbox(mem, quadro, raio(lado), (h / 28).max(2));
+        } else if em_foco {
             caixa(mem, quadro, lado / 4, laranja);
         } else if item.chama {
-            caixa(mem, quadro, lado / 4, cor(92, 56, 12));
+            caixa(mem, quadro, raio(lado), tom(cor(92, 56, 12), cor(16, 74, 16)));
         } else if na_frente {
-            caixa(mem, quadro, lado / 4, cor(46, 43, 40));
+            caixa(mem, quadro, raio(lado), tom(cor(46, 43, 40), cor(52, 52, 52)));
         }
         let chave = item.chave_icone();
         let ico = *b.icones.entry(format!("{chave}@{lado_icone}")).or_insert_with(|| icone(&chave, lado_icone));
@@ -1106,7 +1112,7 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
             None => {
                 // Sem ícone: a inicial do nome num quadrado.
                 let r = RECT { left: ix, top: iy, right: ix + lado_icone, bottom: iy + lado_icone };
-                caixa(mem, r, lado_icone / 4, cor(70, 66, 62));
+                caixa(mem, r, raio(lado_icone), tom(cor(70, 66, 62), cor(76, 76, 76)));
                 SelectObject(mem, b.fonte);
                 let inicial: String = item.nome.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                 texto(mem, &inicial, r, claro, DT_CENTER);
@@ -1117,7 +1123,7 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
             let largura = if na_frente || item.chama { lado / 3 } else { lado / 7 };
             let alto = (h / 16).max(2);
             let y = h - margem - alto - h / 24;
-            let c = if em_foco { cor(40, 20, 4) } else if na_frente || item.chama { laranja } else { cor(160, 154, 146) };
+            let c = if em_foco && !xbox { cor(40, 20, 4) } else if na_frente || item.chama { laranja } else { tom(cor(160, 154, 146), cor(150, 150, 150)) };
             caixa(mem, RECT { left: x + (lado - largura) / 2, top: y, right: x + (lado + largura) / 2, bottom: y + alto }, alto, c);
         }
     }
@@ -1127,7 +1133,7 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
         let (x, lado) = pos[i];
         let d = (h as f32 * 0.36) as i32;
         let r = RECT { left: x + lado - d - h / 16, top: h / 16, right: x + lado - h / 16, bottom: h / 16 + d };
-        caixa(mem, r, d, cor(70, 66, 62));
+        caixa(mem, r, d, tom(cor(70, 66, 62), cor(76, 76, 76)));
         texto(mem, &item.tela.to_string(), r, claro, DT_CENTER);
     }
     let inicio_icones = pos.first().map_or(w / 2, |p| p.0);
@@ -1154,7 +1160,7 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
     if b.focada {
         SelectObject(mem, b.fonte_peq);
         let bola = (h as f32 * 0.42) as i32;
-        let (vermelho, azul, verde, amarelo, cinza) = (cor(210, 64, 64), cor(44, 124, 222), cor(60, 170, 60), cor(206, 160, 30), cor(96, 91, 86));
+        let (vermelho, azul, verde, amarelo, cinza) = (tom(cor(210, 64, 64), cor(223, 122, 114)), tom(cor(44, 124, 222), cor(118, 169, 220)), tom(cor(60, 170, 60), cor(134, 192, 108)), tom(cor(206, 160, 30), cor(217, 183, 102)), tom(cor(96, 91, 86), cor(200, 200, 200)));
         // Da direita para a esquerda; numa tela estreita, as últimas não cabem e saem.
         let forcar = crate::encaixe::AGRESSIVO.load(std::sync::atomic::Ordering::Relaxed)
             && b.itens.get(b.foco).and_then(|i| i.janelas.first()).is_some_and(|(h, _)| fechando(*h, Instant::now()).is_some());
@@ -1177,15 +1183,19 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
                 break;
             }
             x -= lw;
-            texto(mem, rotulo, RECT { left: x, top: 0, right: x + lw + 2, bottom: h }, cor(193, 187, 179), DT_LEFT);
+            texto(mem, rotulo, RECT { left: x, top: 0, right: x + lw + 2, bottom: h }, tom(cor(193, 187, 179), claro), DT_LEFT);
             x -= bola + h / 8;
             let r = RECT { left: x, top: (h - bola) / 2, right: x + bola, bottom: (h + bola) / 2 };
-            let pincel = CreateSolidBrush(c);
-            let velho = SelectObject(mem, pincel);
-            let _ = Ellipse(mem, r.left, r.top, r.right, r.bottom);
-            SelectObject(mem, velho);
-            let _ = DeleteObject(pincel);
-            texto(mem, botao, r, claro, DT_CENTER);
+            if xbox {
+                crate::teclado_flutuante::anel(mem, r, c, (h / 40).max(1));
+            } else {
+                let pincel = CreateSolidBrush(c);
+                let velho = SelectObject(mem, pincel);
+                let _ = Ellipse(mem, r.left, r.top, r.right, r.bottom);
+                SelectObject(mem, velho);
+                let _ = DeleteObject(pincel);
+            }
+            texto(mem, botao, r, tom(claro, c), DT_CENTER);
             x -= h / 3;
         }
     }
@@ -1338,6 +1348,7 @@ mod tests {
     #[test]
     #[ignore]
     fn foto_da_barra() {
+        if std::env::var_os("VITRINE_FOTO_XBOX").is_some() { crate::temas::usar(crate::temas::Tema::Xbox); }
         unsafe {
             let (w, h) = (1600, 48);
             let fixados = ler_fixados();

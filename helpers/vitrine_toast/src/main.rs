@@ -42,6 +42,9 @@ pub struct Toast {
     xbox: bool,
     bytes: Option<Vec<u8>>,
     icone: Option<rune::Image>,
+    /// `--fundo x.png`: o que fica atrás, só nas gravações (scripts/gravar-galeria.py).
+    bytes_fundo: Option<Vec<u8>>,
+    fundo: Option<rune::Image>,
 }
 
 fn arg(nome: &str) -> Option<String> {
@@ -428,7 +431,7 @@ fn chamas(s: &Toast, t: f32) -> El {
 
 fn view(s: &Toast, _: &mut Cx<Toast>) -> El {
     let t = s.t as f32;
-    match s.estilo {
+    let aviso = match s.estilo {
         Estilo::Metal => metal(s, t),
         Estilo::Neon => neon(s, t),
         Estilo::Faiscas => faiscas(s, t),
@@ -437,6 +440,12 @@ fn view(s: &Toast, _: &mut Cx<Toast>) -> El {
         Estilo::Vitral => vitral(s, t),
         Estilo::Mare => mare(s, t),
         Estilo::Chamas => chamas(s, t),
+    };
+    match &s.fundo {
+        Some(img) => el().w(LARGURA).h(ALTURA)
+            .child(el().key("fundo").absolute(0.0, 0.0).size(LARGURA, ALTURA).pixels(img.pixels()))
+            .child(aviso.absolute(0.0, 0.0)),
+        None => aviso,
     }
 }
 
@@ -464,6 +473,7 @@ fn construir() -> Toast {
         pontos: arg("--pontos").and_then(|v| v.parse().ok()).unwrap_or(0),
         xbox: arg("--xbox").is_some_and(|v| v == "1"),
         bytes: arg("--icone").and_then(|u| baixar(&u)),
+        bytes_fundo: arg("--fundo").and_then(|u| std::fs::read(u).ok()),
         ..Default::default()
     }
 }
@@ -475,7 +485,10 @@ fn relogio(s: &mut Toast, t: f64, _: &mut rune::Tx) -> bool {
 
 fn carregar_icone(s: &mut Toast, waker: rune::Waker) {
     if let Some(bytes) = s.bytes.take() {
-        s.icone = Some(rune::ImageCache::new(waker).load(bytes));
+        s.icone = Some(rune::ImageCache::new(waker.clone()).load(bytes));
+    }
+    if let Some(bytes) = s.bytes_fundo.take() {
+        s.fundo = Some(rune::ImageCache::new(waker).load(bytes));
     }
 }
 
