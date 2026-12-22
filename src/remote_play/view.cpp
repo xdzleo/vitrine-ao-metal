@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <vector>
 using Microsoft::WRL::ComPtr;
 
 struct Input { uint32_t kind; int32_t a,b,c,d; };
@@ -127,24 +129,45 @@ struct Renderer {
     }
 };
 
+// A TECLA VAI PELA POSIÇÃO, e não pela letra. O outro PC recebe o código USB da tecla
+// física e o teclado configurado LÁ decide o que ela escreve. Tirado da letra (a tabela de
+// antes, do teclado americano), o "/ ?" e o ponto do bloco numérico do ABNT2 não existiam, e
+// num teclado de outro país as letras saíam trocadas.
+// Código USB -> scancode do Windows (E0 no bit 7): a tabela do lowlat (MIT), a mesma do host.
+static const uint8_t SET1[240]={
+    0x00,0x00,0x00,0x00,0x1e,0x30,0x2e,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,
+    0x32,0x31,0x18,0x19,0x10,0x13,0x1f,0x14,0x16,0x2f,0x11,0x2d,0x15,0x2c,0x02,0x03,
+    0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x1c,0x01,0x0e,0x0f,0x39,0x0c,0x0d,0x1a,
+    0x1b,0x2b,0x2b,0x27,0x28,0x29,0x33,0x34,0x35,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40,
+    0x41,0x42,0x43,0x44,0x57,0x58,0xb7,0x46,0xc6,0xd2,0xc7,0xc9,0xd3,0xcf,0xd1,0xcd,
+    0xcb,0xd0,0xc8,0x45,0xb5,0x37,0x4a,0x4e,0x9c,0x4f,0x50,0x51,0x4b,0x4c,0x4d,0x47,
+    0x48,0x49,0x52,0x53,0x56,0xdd,0xde,0x59,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,
+    0x6c,0x6d,0x6e,0x76,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x7e,0x00,0x73,0x70,0x7d,0x79,0x7b,0x5c,0x00,0x00,0x00,
+    0xf2,0xf1,0x78,0x77,0x76,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x1d,0x2a,0x38,0xdb,0x9d,0x36,0xb8,0xdc,0x00,0xde,0xdf,0xe3,0x00,0x00,0x00,0x00
+};
 static uint32_t usage(WPARAM key,LPARAM param) {
-    if(key>='A'&&key<='Z')return 4+uint32_t(key-'A');
-    if(key>='1'&&key<='9')return 30+uint32_t(key-'1');if(key=='0')return 39;
-    if(key>=VK_F1&&key<=VK_F12)return 58+uint32_t(key-VK_F1);
-    if(key>=VK_NUMPAD1&&key<=VK_NUMPAD9)return 89+uint32_t(key-VK_NUMPAD1);
-    const bool ext=(param&(1LL<<24))!=0;
+    // Estas o Windows entrega com um scancode que não é o delas.
     switch(key) {
-        case VK_RETURN:return ext?88:40;case VK_ESCAPE:return 41;case VK_BACK:return 42;case VK_TAB:return 43;case VK_SPACE:return 44;
-        case VK_OEM_MINUS:return 45;case VK_OEM_PLUS:return 46;case VK_OEM_4:return 47;case VK_OEM_6:return 48;case VK_OEM_5:return 49;
-        case VK_OEM_1:return 51;case VK_OEM_7:return 52;case VK_OEM_3:return 53;case VK_OEM_COMMA:return 54;case VK_OEM_PERIOD:return 55;case VK_OEM_2:return 56;
-        case VK_CAPITAL:return 57;case VK_SNAPSHOT:return 70;case VK_SCROLL:return 71;case VK_PAUSE:return 72;case VK_INSERT:return 73;case VK_HOME:return 74;
-        case VK_PRIOR:return 75;case VK_DELETE:return 76;case VK_END:return 77;case VK_NEXT:return 78;case VK_RIGHT:return 79;case VK_LEFT:return 80;case VK_DOWN:return 81;case VK_UP:return 82;
-        case VK_NUMLOCK:return 83;case VK_DIVIDE:return 84;case VK_MULTIPLY:return 85;case VK_SUBTRACT:return 86;case VK_ADD:return 87;case VK_NUMPAD0:return 98;case VK_DECIMAL:return 99;
-        case VK_OEM_102:return 100;case VK_APPS:return 101;
-        case VK_CONTROL:return ext?228:224;case VK_SHIFT:return ((param>>16)&0xff)==0x36?229:225;case VK_MENU:return ext?230:226;case VK_LWIN:return 227;case VK_RWIN:return 231;
-        default:return 0;
+        case VK_SNAPSHOT:return 70;case VK_PAUSE:case VK_CANCEL:return 72;case VK_NUMLOCK:return 83;
+        // A tecla Windows abre o Iniciar DESTE PC: mandada também, ficaria presa no outro.
+        case VK_LWIN:case VK_RWIN:case VK_PACKET:return 0;
+        case VK_SHIFT:return ((param>>16)&0xff)==0x36?229:225;
     }
+    uint32_t scan=uint32_t(param>>16)&0xff;bool ext=(param&(1LL<<24))!=0;
+    // Tecla fabricada por programa (um teclado de tela), sem scancode.
+    if(!scan){const UINT made=MapVirtualKeyW(UINT(key),MAPVK_VK_TO_VSC_EX);scan=made&0xff;ext=(made>>8)==0xe0;}
+    if(!scan||scan>=0x80)return 0;
+    if(ext)scan|=0x80;
+    for(uint32_t i=4;i<sizeof(SET1);i++)if(SET1[i]==scan)return i;
+    return 0;
 }
+extern "C" uint32_t vitrine_remote_usage(uint32_t key,int64_t param){return usage(key,LPARAM(param));}
 static uint32_t mods() {
     uint32_t m=0;
     const int keys[8]={VK_LSHIFT,VK_RSHIFT,VK_LCONTROL,VK_RCONTROL,VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN};
@@ -152,59 +175,154 @@ static uint32_t mods() {
     for(unsigned i=0;i<8;i++)if(GetKeyState(keys[i])&0x8000)m|=bits[i];
     if(GetKeyState(VK_CAPITAL)&1)m|=8192;if(GetKeyState(VK_NUMLOCK)&1)m|=4096;return m;
 }
+// O cursor do outro PC chega em RGBA, do tamanho que tem lá.
+struct Shape { std::vector<uint8_t> rgba;int w=0,h=0,hot_x=0,hot_y=0; };
+static HCURSOR make_cursor(const Shape& s,double ratio) {
+    const int w=std::clamp(int(s.w*ratio+0.5),1,256),h=std::clamp(int(s.h*ratio+0.5),1,256);
+    BITMAPV5HEADER head{};head.bV5Size=sizeof(head);head.bV5Width=w;head.bV5Height=-h;head.bV5Planes=1;head.bV5BitCount=32;head.bV5Compression=BI_BITFIELDS;
+    head.bV5RedMask=0xff0000;head.bV5GreenMask=0xff00;head.bV5BlueMask=0xff;head.bV5AlphaMask=0xff000000;
+    void* bits=nullptr;HDC screen=GetDC(nullptr);
+    HBITMAP color=CreateDIBSection(screen,reinterpret_cast<BITMAPINFO*>(&head),DIB_RGB_COLORS,&bits,nullptr,0);ReleaseDC(nullptr,screen);
+    if(!color||!bits){if(color)DeleteObject(color);return nullptr;}
+    uint8_t* out=static_cast<uint8_t*>(bits);
+    for(int y=0;y<h;y++)for(int x=0;x<w;x++) {
+        // Média da área de origem, com a cor pesada pela transparência: a borda não escurece.
+        const int x0=x*s.w/w,x1=std::max(x0+1,(x+1)*s.w/w),y0=y*s.h/h,y1=std::max(y0+1,(y+1)*s.h/h);
+        uint32_t sum[4]{},count=0;
+        for(int v=y0;v<y1&&v<s.h;v++)for(int u=x0;u<x1&&u<s.w;u++){const uint8_t* p=&s.rgba[(size_t(v)*s.w+u)*4];sum[0]+=p[0]*p[3];sum[1]+=p[1]*p[3];sum[2]+=p[2]*p[3];sum[3]+=p[3];count++;}
+        uint8_t* q=out+(size_t(y)*w+x)*4;
+        for(int c=0;c<3;c++)q[2-c]=sum[3]?uint8_t(sum[c]/sum[3]):0;
+        q[3]=count?uint8_t(sum[3]/count):0;
+    }
+    HBITMAP mask=CreateBitmap(w,h,1,1,nullptr);
+    ICONINFO info{FALSE,DWORD(std::clamp(int(s.hot_x*ratio+0.5),0,w-1)),DWORD(std::clamp(int(s.hot_y*ratio+0.5),0,h-1)),mask,color};
+    HCURSOR made=static_cast<HCURSOR>(CreateIconIndirect(&info));DeleteObject(mask);DeleteObject(color);return made;
+}
 struct Window {
-    HWND hwnd=nullptr;bool alive=true,visible=false,full=false,relative=false;RECT saved{},viewport{};
-    std::unique_ptr<Renderer> renderer;
-    std::array<Input,512> input{};size_t used=0;uint32_t fw=1,fh=1;
+    HWND hwnd=nullptr;bool alive=true,visible=false,full=false,relative=false,hidden=false;RECT saved{},viewport{};
+    std::unique_ptr<Renderer> renderer;std::wstring text;
+    std::array<Input,512> input{};size_t used=0;uint32_t picture_w=0;
+    Shape shape;HCURSOR cursor=nullptr;double cursor_ratio=0;
     void emit(Input e) { if(used==input.size()){used=1;input[0]={5,0,0,0,0};return;}input[used++]=e; }
     void relative_mode(bool on) {
         if(relative==on)return;relative=on;
         if(on){RECT r{};GetClientRect(hwnd,&r);MapWindowPoints(hwnd,nullptr,reinterpret_cast<POINT*>(&r),2);ClipCursor(&r);ShowCursor(FALSE);}
         else {ClipCursor(nullptr);ShowCursor(TRUE);}
     }
+    // O cursor acompanha o tamanho da imagem: o de um PC em 4K não fica gigante numa tela menor.
+    void fit_cursor(bool force) {
+        if(shape.rgba.empty())return;
+        const LONG drawn=viewport.right-viewport.left;
+        const double ratio=picture_w&&drawn>0?double(drawn)/picture_w:1.0;
+        if(!force&&std::abs(ratio-cursor_ratio)<0.01)return;
+        cursor_ratio=ratio;
+        if(HCURSOR next=make_cursor(shape,ratio)){HCURSOR old=cursor;cursor=next;show_cursor();if(old)DestroyIcon(old);}
+    }
+    HCURSOR current() const {return hidden?nullptr:cursor?cursor:LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));}
+    void show_cursor() const {
+        POINT p{};RECT r{};GetClientRect(hwnd,&r);
+        if(GetForegroundWindow()==hwnd&&GetCursorPos(&p)&&ScreenToClient(hwnd,&p)&&PtInRect(&r,p))SetCursor(current());
+    }
+    void cover() {
+        MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mi);
+        SetWindowPos(hwnd,HWND_TOP,mi.rcMonitor.left,mi.rcMonitor.top,mi.rcMonitor.right-mi.rcMonitor.left,mi.rcMonitor.bottom-mi.rcMonitor.top,SWP_FRAMECHANGED);
+    }
     void fullscreen() {
         full=!full;
-        if(full){GetWindowRect(hwnd,&saved);MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mi);
-            SetWindowLongPtrW(hwnd,GWL_STYLE,WS_POPUP|WS_VISIBLE);SetWindowPos(hwnd,HWND_TOP,mi.rcMonitor.left,mi.rcMonitor.top,mi.rcMonitor.right-mi.rcMonitor.left,mi.rcMonitor.bottom-mi.rcMonitor.top,SWP_FRAMECHANGED);}
+        if(full){GetWindowRect(hwnd,&saved);SetWindowLongPtrW(hwnd,GWL_STYLE,WS_POPUP|WS_VISIBLE);cover();}
         else {SetWindowLongPtrW(hwnd,GWL_STYLE,WS_OVERLAPPEDWINDOW|WS_VISIBLE);SetWindowPos(hwnd,nullptr,saved.left,saved.top,saved.right-saved.left,saved.bottom-saved.top,SWP_NOZORDER|SWP_FRAMECHANGED);}
     }
-    ~Window(){if(relative)relative_mode(false);if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);}
+    // Até a primeira imagem, a janela diz o que está acontecendo: sem isto, a espera pela
+    // aprovação era uma tela sem nada (ou com o resto do que estava ali).
+    void message(HDC dc,const RECT& r) const {
+        FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        const int height=std::max<int>(16,(r.bottom-r.top)/34);
+        HFONT font=CreateFontW(-height,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");HGDIOBJ old=SelectObject(dc,font);
+        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(235,235,235));
+        const LONG margin=(r.right-r.left)/10;RECT size{0,0,r.right-r.left-margin*2,0};
+        DrawTextW(dc,text.c_str(),-1,&size,DT_CENTER|DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX);
+        RECT at{r.left+margin,(r.top+r.bottom-size.bottom)/2,r.right-margin,r.bottom};
+        DrawTextW(dc,text.c_str(),-1,&at,DT_CENTER|DT_WORDBREAK|DT_NOPREFIX);
+        SelectObject(dc,old);DeleteObject(font);
+    }
+    void paint() const {
+        PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);
+        if(!renderer){RECT r{};GetClientRect(hwnd,&r);message(dc,r);}
+        EndPaint(hwnd,&ps);
+    }
+    ~Window(){if(relative)relative_mode(false);renderer.reset();if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);if(cursor)DestroyIcon(cursor);}
 };
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     Window* w=reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
     if(msg==WM_NCCREATE){w=static_cast<Window*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(w));w->hwnd=hwnd;}
     if(!w)return DefWindowProcW(hwnd,msg,wp,lp);
-    const int x=GET_X_LPARAM(lp),y=GET_Y_LPARAM(lp);
+    int x=GET_X_LPARAM(lp),y=GET_Y_LPARAM(lp);
     switch(msg) {
         case WM_CLOSE:w->alive=false;ShowWindow(hwnd,SW_HIDE);return 0;
+        case WM_ERASEBKGND:return 1;
+        case WM_PAINT:w->paint();return 0;
+        case WM_SETCURSOR:if(LOWORD(lp)==HTCLIENT){SetCursor(w->current());return TRUE;}break;
+        // Tela ligada, desligada ou de outro tamanho: a tela cheia volta a cobrir a tela inteira.
+        case WM_DISPLAYCHANGE:if(w->full)w->cover();return 0;
+        case WM_DPICHANGED:if(!w->full){const RECT* r=reinterpret_cast<const RECT*>(lp);SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);}return 0;
+        // Alt com uma letra é do outro PC. Aqui, o Windows apitava, e Alt+Espaço abria o menu da
+        // janela e parava a sessão até ele fechar.
+        case WM_CHAR:case WM_DEADCHAR:case WM_SYSCHAR:case WM_SYSDEADCHAR:return 0;
+        case WM_SYSCOMMAND:{const WPARAM command=wp&0xfff0;if(command==SC_KEYMENU||command==SC_SCREENSAVE||command==SC_MONITORPOWER)return 0;break;}
         case WM_KILLFOCUS:w->emit({5,0,0,0,0});w->relative_mode(false);ReleaseCapture();return 0;
         case WM_KEYDOWN:case WM_KEYUP:case WM_SYSKEYDOWN:case WM_SYSKEYUP:{
             if(wp==VK_F4&&(GetKeyState(VK_MENU)&0x8000))return DefWindowProcW(hwnd,msg,wp,lp);
             const bool down=msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN;
-            if(down && wp=='F' && (GetKeyState(VK_CONTROL)&0x8000) && (GetKeyState(VK_SHIFT)&0x8000)) {w->fullscreen();return 0;}
-            const auto code=usage(wp,lp);if(code)w->emit({1,int32_t(code),int32_t(mods()),down?1:0,0});return 0;}
+            // Segurado, o F repete: só o primeiro aperto troca a tela cheia.
+            if(down && wp=='F' && (GetKeyState(VK_CONTROL)&0x8000) && (GetKeyState(VK_SHIFT)&0x8000)) {if(!(lp&(1LL<<30)))w->fullscreen();return 0;}
+            const auto code=usage(wp,lp);if(!code)return 0;
+            // Do Print Screen o Windows só entrega o soltar.
+            if(wp==VK_SNAPSHOT&&!down)w->emit({1,int32_t(code),int32_t(mods()),1,0});
+            w->emit({1,int32_t(code),int32_t(mods()),down?1:0,0});return 0;}
         case WM_MOUSEMOVE:if(!w->relative)w->emit({3,x,y,0,0});return 0;
         case WM_LBUTTONDOWN:case WM_LBUTTONUP:case WM_RBUTTONDOWN:case WM_RBUTTONUP:case WM_MBUTTONDOWN:case WM_MBUTTONUP:case WM_XBUTTONDOWN:case WM_XBUTTONUP:{
             const bool down=msg==WM_LBUTTONDOWN||msg==WM_RBUTTONDOWN||msg==WM_MBUTTONDOWN||msg==WM_XBUTTONDOWN;
             int b=(msg==WM_LBUTTONDOWN||msg==WM_LBUTTONUP)?1:(msg==WM_RBUTTONDOWN||msg==WM_RBUTTONUP)?3:(msg==WM_MBUTTONDOWN||msg==WM_MBUTTONUP)?2:GET_XBUTTON_WPARAM(wp)==XBUTTON1?4:5;
             if(down)SetCapture(hwnd);else if(!(wp&(MK_LBUTTON|MK_RBUTTON|MK_MBUTTON|MK_XBUTTON1|MK_XBUTTON2)))ReleaseCapture();
+            // Com o jogo segurando o mouse, o cursor daqui não aparece e anda solto: em cima da
+            // faixa preta da imagem, o clique (o tiro) era jogado fora.
+            if(w->relative){x=(w->viewport.left+w->viewport.right)/2;y=(w->viewport.top+w->viewport.bottom)/2;}
             w->emit({2,b,down?1:0,x,y});return 0;}
         case WM_MOUSEWHEEL:w->emit({4,0,GET_WHEEL_DELTA_WPARAM(wp),0,0});return 0;
         case WM_MOUSEHWHEEL:w->emit({4,GET_WHEEL_DELTA_WPARAM(wp),0,0,0});return 0;
-        case WM_INPUT:if(w->relative){UINT n=sizeof(RAWINPUT);RAWINPUT raw{};if(GetRawInputData(reinterpret_cast<HRAWINPUT>(lp),RID_INPUT,&raw,&n,sizeof(RAWINPUTHEADER))==n&&raw.header.dwType==RIM_TYPEMOUSE)w->emit({3,raw.data.mouse.lLastX,raw.data.mouse.lLastY,1,0});}break;
+        case WM_INPUT:if(w->relative){UINT n=sizeof(RAWINPUT);RAWINPUT raw{};
+            // Um aparelho que informa a posição (acesso remoto, caneta) não informa movimento.
+            if(GetRawInputData(reinterpret_cast<HRAWINPUT>(lp),RID_INPUT,&raw,&n,sizeof(RAWINPUTHEADER))==n&&raw.header.dwType==RIM_TYPEMOUSE&&!(raw.data.mouse.usFlags&MOUSE_MOVE_ABSOLUTE)&&(raw.data.mouse.lLastX||raw.data.mouse.lLastY))w->emit({3,raw.data.mouse.lLastX,raw.data.mouse.lLastY,1,0});}break;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
-extern "C" int vitrine_remote_open(bool visible,void** output) {
+// `x`,`y`: um ponto da tela do Tungsten. A janela nasce nela, em tela cheia: pelo sofá não há
+// como arrastar nem aumentar uma janela pequena que abriu no monitor ao lado.
+extern "C" int vitrine_remote_open(bool visible,int32_t x,int32_t y,void** output) {
     try {
         auto w=std::make_unique<Window>();w->visible=visible;
-        WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));wc.lpszClassName=L"VitrineLowlatClient";
+        WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"VitrineLowlatClient";
         RegisterClassW(&wc);
-        if(!CreateWindowExW(0,wc.lpszClassName,L"Vitrine · Jogo remoto · Ctrl+Shift+F tela cheia · Alt+F4 desconecta",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,1280,760,nullptr,nullptr,wc.hInstance,w.get()))return -1;
-        if(visible){RAWINPUTDEVICE mouse{1,2,0,w->hwnd};RegisterRawInputDevices(&mouse,1,sizeof(mouse));ShowWindow(w->hwnd,SW_SHOW);}
+        RECT area{0,0,1280,760};MONITORINFO mi{sizeof(mi)};
+        if(GetMonitorInfoW(MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTOPRIMARY),&mi)) {
+            const RECT& r=mi.rcWork;const LONG cw=(r.right-r.left)*2/3,ch=(r.bottom-r.top)*2/3;
+            area={r.left+(r.right-r.left-cw)/2,r.top+(r.bottom-r.top-ch)/2,cw,ch};
+        }
+        if(!CreateWindowExW(0,wc.lpszClassName,L"Tungsten · Jogo remoto · Ctrl+Shift+F tela cheia · Alt+F4 desconecta",WS_OVERLAPPEDWINDOW,area.left,area.top,area.right,area.bottom,nullptr,nullptr,wc.hInstance,w.get()))return -1;
+        if(visible){RAWINPUTDEVICE mouse{1,2,0,w->hwnd};RegisterRawInputDevices(&mouse,1,sizeof(mouse));w->fullscreen();ShowWindow(w->hwnd,SW_SHOW);SetForegroundWindow(w->hwnd);}
         *output=w.release();return 0;
     }catch(...){return -2;}
 }
+extern "C" void vitrine_remote_text(void* ptr,const wchar_t* text){auto& w=*static_cast<Window*>(ptr);w.text=text;if(!w.renderer)InvalidateRect(w.hwnd,nullptr,FALSE);}
+extern "C" void vitrine_remote_cursor(void* ptr,const uint8_t* rgba,int32_t width,int32_t height,int32_t hot_x,int32_t hot_y,bool hidden) {
+    auto& w=*static_cast<Window*>(ptr);
+    try {
+        if(rgba&&width>0&&height>0){w.shape.rgba.assign(rgba,rgba+size_t(width)*height*4);w.shape.w=width;w.shape.h=height;w.shape.hot_x=hot_x;w.shape.hot_y=hot_y;w.fit_cursor(true);}
+    }catch(...){}
+    if(w.hidden!=hidden){w.hidden=hidden;w.show_cursor();}
+}
+// Onde o cursor reaparece quando o jogo solta o mouse.
+extern "C" void vitrine_remote_warp(void* ptr,int32_t x,int32_t y){auto& w=*static_cast<Window*>(ptr);POINT p{x,y};if(x>=0&&y>=0&&GetForegroundWindow()==w.hwnd&&ClientToScreen(w.hwnd,&p))SetCursorPos(p.x,p.y);}
 extern "C" int vitrine_remote_poll(void* ptr,Input* inputs,uint32_t capacity,int32_t* viewport) {
     auto& w=*static_cast<Window*>(ptr);MSG msg{};unsigned count=0;
     while(count++<512&&PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}
@@ -218,18 +336,38 @@ extern "C" int vitrine_remote_draw(void* ptr,const Picture* p) {
     try {
         auto& w=*static_cast<Window*>(ptr);if(IsIconic(w.hwnd))return 0;
         if(!w.renderer||w.renderer->high!=p->high||w.renderer->low!=p->low)w.renderer=std::make_unique<Renderer>(w.hwnd,p->high,p->low,true);
-        w.viewport=w.renderer->draw(w.hwnd,*p,true);return 0;
+        w.viewport=w.renderer->draw(w.hwnd,*p,true);w.picture_w=(p->rotation==1||p->rotation==3)?p->height:p->width;w.fit_cursor(false);return 0;
     }catch(HRESULT hr){return static_cast<int>(hr);}catch(...){return -1;}
 }
 extern "C" bool vitrine_remote_focused(void* ptr){auto& w=*static_cast<Window*>(ptr);return w.visible&&GetForegroundWindow()==w.hwnd;}
 extern "C" void vitrine_remote_relative(void* ptr,bool on){auto& w=*static_cast<Window*>(ptr);w.relative_mode(on&&GetForegroundWindow()==w.hwnd);}
 extern "C" void vitrine_remote_close(void* ptr){delete static_cast<Window*>(ptr);}
 
+// O cursor feito a partir do que o outro PC mandou, lido de volta: tamanho, ponta e cor.
+extern "C" int vitrine_remote_cursor_test() {
+    Shape s;s.w=4;s.h=4;s.hot_x=2;s.hot_y=1;for(int i=0;i<16;i++){const uint8_t c[4]={200,100,50,255};s.rgba.insert(s.rgba.end(),c,c+4);}
+    s.rgba[3]=0;
+    HCURSOR made=make_cursor(s,2.0);if(!made)return 1;
+    ICONINFO info{};if(!GetIconInfo(made,&info))return 2;
+    BITMAP b{};GetObjectW(info.hbmColor,sizeof(b),&b);
+    BITMAPINFO bi{};bi.bmiHeader={sizeof(BITMAPINFOHEADER),8,-8,1,32,BI_RGB};uint8_t px[256]{};
+    HDC dc=GetDC(nullptr);const int got=GetDIBits(dc,info.hbmColor,0,8,px,&bi,DIB_RGB_COLORS);ReleaseDC(nullptr,dc);
+    const bool ok=b.bmWidth==8&&b.bmHeight==8&&info.xHotspot==4&&info.yHotspot==2&&!info.fIcon&&got==8&&px[3]==0&&px[252]==50&&px[253]==100&&px[254]==200&&px[255]==255;
+    DeleteObject(info.hbmColor);DeleteObject(info.hbmMask);DestroyIcon(made);return ok?0:3;
+}
+// A mensagem da espera, desenhada na memória (BGRA, de cima para baixo).
+extern "C" int vitrine_remote_text_test(const wchar_t* text,int32_t width,int32_t height,uint8_t* out) {
+    Window w;w.text=text;BITMAPINFO bi{};bi.bmiHeader={sizeof(BITMAPINFOHEADER),width,-height,1,32,BI_RGB};
+    void* bits=nullptr;HDC dc=CreateCompatibleDC(nullptr);HBITMAP map=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&bits,nullptr,0);
+    if(!map||!bits)return 1;
+    HGDIOBJ old=SelectObject(dc,map);w.message(dc,RECT{0,0,width,height});GdiFlush();std::memcpy(out,bits,size_t(width)*height*4);
+    SelectObject(dc,old);DeleteObject(map);DeleteDC(dc);return 0;
+}
 // A real hidden-window GPU gate: create two shared planes, use the same
 // renderer and synchronization, then read the center pixel back.
 extern "C" int vitrine_remote_render_test() {
     try {
-        void* ptr=nullptr;if(vitrine_remote_open(false,&ptr)!=0)return 1;std::unique_ptr<Window>w(static_cast<Window*>(ptr));
+        void* ptr=nullptr;if(vitrine_remote_open(false,0,0,&ptr)!=0)return 1;std::unique_ptr<Window>w(static_cast<Window*>(ptr));
         Renderer r(w->hwnd,0,0,false);std::array<ComPtr<ID3D11Texture2D>,2> textures;
         const uint8_t y[4]={126,126,126,126},uv[2]={128,128};Picture p{};p.width=2;p.height=2;p.allocation=1;
         for(unsigned i=0;i<2;i++){

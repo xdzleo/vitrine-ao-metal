@@ -47,7 +47,7 @@ fn script(jogo: u64, id: u32) -> String {
   try {{
     if (!/(^|\.)nexusmods\.com$/.test(location.hostname)) return null;
     if (!document.querySelector('#pagetitle, .modpage, #mod-page-tabs, [data-mod-id], #feature')) return null;
-    var re = /https:\/\/staticdelivery\.nexusmods\.com\/mods\/{jogo}\/images\/(?:thumbnails\/)?{id}\/[^"'\s)\\<>]+/g;
+    var re = /https:\/\/staticdelivery\.nexusmods\.com\/mods\/{jogo}\/images\/(?:thumbnails\/)?{id}[\/-][^"'\s)\\<>]+/g;
     var texto = document.documentElement.innerHTML;
     try {{
       var r = await fetch('/Core/Libs/Common/Widgets/ModImagesList?RH_ModImagesList=nav:true,home:false,type:0,user_id:0,game_id:{jogo},advfilt:true,include_adult:true,page_size:60,mod_id:{id}', {{ credentials: 'include' }});
@@ -65,7 +65,7 @@ fn script(jogo: u64, id: u32) -> String {
 }
 
 pub fn run(dominio: &str, jogo: u64, id: u32, saida: &std::path::Path) -> ! {
-    if dominio.is_empty() || !dominio.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if dominio.is_empty() || !dominio.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
         fim(saida, "[]");
     }
     let url = format!("https://www.nexusmods.com/{dominio}/mods/{id}?tab=images");
@@ -122,6 +122,7 @@ pub fn run(dominio: &str, jogo: u64, id: u32, saida: &std::path::Path) -> ! {
 ///
 /// A JANELA FICA FORA DA TELA, e não em modo sem janela (`--headless`): o site reconhece
 /// o modo sem janela e não deixa passar.
+#[allow(unused_assignments)] // o último `enviar!` conta um número que ninguém mais usa
 async fn pelo_chrome(exe: &std::path::Path, url: &str, ler: &str) -> Result<String, String> {
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
@@ -244,7 +245,9 @@ where
 {
     use futures_util::StreamExt;
     let espera = async {
-        while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(texto))) = stream.next().await {
+        // O que não é texto (um "ping" do navegador) não é o fim da conversa.
+        while let Some(Ok(msg)) = stream.next().await {
+            let tokio_tungstenite::tungstenite::Message::Text(texto) = msg else { continue };
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&texto) {
                 if v["id"].as_u64() == Some(id) { return Some(v); }
             }
@@ -392,6 +395,7 @@ fn ir_conferir(conferindo: &mut bool) -> bool {
 }
 
 /// A janela do login, À VISTA e na tela da pessoa (ao contrário da leitura das fotos).
+#[allow(unused_assignments)] // idem
 async fn entrar(exe: &std::path::Path) -> Result<i32, String> {
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};

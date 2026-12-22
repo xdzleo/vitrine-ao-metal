@@ -10,12 +10,41 @@
 //! como estavam. A escolha mostrada é a primeira cujas chaves todas batem com o arquivo; o que
 //! o arquivo ainda não tem é lido de `defaults`. Ajuste de linha de comando (`"in": "args"`)
 //! não toca arquivo: a escolha fica guardada e os argumentos vão no Jogar.
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// Um valor do perfil como texto: `"1"`, `1` e `true` valem o mesmo (cada projeto escreve de um
+/// jeito, e um `true` no lugar de `"true"` derrubava o perfil inteiro).
+pub fn texto_do_valor(v: &Value) -> Option<String> {
+    match v {
+        Value::String(t) => Some(t.clone()),
+        Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
+fn mapa<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Object(m) => m.iter().filter_map(|(k, v)| texto_do_valor(v).map(|t| (k.clone(), t))).collect(),
+        _ => BTreeMap::new(),
+    })
+}
+
+/// `"file": "{install}/jogo.ini"` ou a lista de lugares.
+fn lugares<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Lugar>, D::Error> {
+    let um = |v: &Value| match v {
+        Value::String(t) => Some(Lugar { path: t.clone(), se: String::new() }),
+        v => serde_json::from_value::<Lugar>(v.clone()).ok().filter(|l| !l.path.is_empty()),
+    };
+    Ok(match Value::deserialize(d)? {
+        Value::Array(a) => a.iter().filter_map(um).collect(),
+        v => um(&v).into_iter().collect(),
+    })
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Lugar {
     pub path: String,
@@ -24,18 +53,29 @@ pub struct Lugar {
     pub se: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub id: String,
     pub format: String,
+    #[serde(deserialize_with = "lugares")]
     pub file: Vec<Lugar>,
+    /// A chave em que o jogo lê onde está a cópia.
+    pub game_path: String,
+    /// Escritas quando faltam; escritas sempre; escritas só num arquivo novo.
+    #[serde(deserialize_with = "mapa")]
+    pub ensure: BTreeMap<String, String>,
+    #[serde(deserialize_with = "mapa")]
+    pub always: BTreeMap<String, String>,
+    #[serde(deserialize_with = "mapa")]
+    pub new: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Escolha {
     pub label: String,
+    #[serde(deserialize_with = "mapa")]
     pub set: BTreeMap<String, String>,
     pub args: Vec<String>,
 }
@@ -48,6 +88,8 @@ pub struct Deslizante {
     pub max: f64,
     pub step: f64,
     pub format: String,
+    /// Os argumentos deste ajuste, com `{value}` no lugar do número.
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -62,9 +104,13 @@ pub struct Ajuste {
     pub config: String,
     pub group: String,
     pub choices: Vec<Escolha>,
+    #[serde(deserialize_with = "mapa")]
     pub defaults: BTreeMap<String, String>,
+    #[serde(deserialize_with = "mapa")]
     pub when: BTreeMap<String, String>,
     pub slider: Option<Deslizante>,
+    /// Os do deslizante, quando o perfil os põe aqui e não nele.
+    pub args: Vec<String>,
 }
 
 impl Ajuste {
@@ -76,8 +122,7 @@ impl Ajuste {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default)]
 pub struct Perfil {
     pub config: Vec<Config>,
     pub settings: Vec<Ajuste>,
@@ -85,15 +130,38 @@ pub struct Perfil {
     pub made_on_first_start: bool,
 }
 
+/// Os arquivos de ajustes do perfil (`config`), um a um: o que não dá para ler sai sozinho.
+pub fn ler_config(v: &Value) -> Vec<Config> {
+    v.get("config").and_then(Value::as_array).into_iter().flatten().filter_map(|c| serde_json::from_value::<Config>(c.clone()).ok())
+        .filter(|c| !c.file.is_empty() && matches!(c.format.as_str(), "toml" | "ini" | "json"))
+        .map(|mut c| { if c.id.is_empty() { c.id = "main".into() } c }).collect()
+}
+
+/// A escrita antiga de um ajuste: `key` com `options` no lugar de `choices` com `set`.
+fn opcoes_antigas(v: &Value) -> Vec<Escolha> {
+    let Some(chave) = v.get("key").and_then(Value::as_str) else { return Vec::new() };
+    v.get("options").and_then(Value::as_array).into_iter().flatten().filter_map(|o| {
+        let valor = texto_do_valor(o.get("value").unwrap_or(o))?;
+        let label = o.get("label").and_then(Value::as_str).unwrap_or(&valor).to_string();
+        Some(Escolha { label, set: BTreeMap::from([(chave.to_string(), valor)]), args: Vec::new() })
+    }).collect()
+}
+
+/// AJUSTE A AJUSTE: antes, uma linha com um tipo inesperado (`"set": {"vsync": true}`) apagava a
+/// folha inteira de ajustes do port.
 pub fn ler(v: &Value) -> Option<Perfil> {
-    let mut p: Perfil = serde_json::from_value(v.clone()).ok()?;
-    for c in &mut p.config {
-        if c.id.is_empty() {
-            c.id = "main".into();
+    let settings: Vec<Ajuste> = v.get("settings").and_then(Value::as_array)?.iter().filter_map(|x| {
+        let mut a: Ajuste = serde_json::from_value(x.clone()).ok()?;
+        if a.choices.is_empty() && a.slider.is_none() { a.choices = opcoes_antigas(x) }
+        if let Some(s) = a.slider.as_mut() {
+            if s.args.is_empty() { s.args = a.args.clone() }
+            // Sem chave nem argumentos não há o que mudar.
+            if s.key.is_empty() && s.args.is_empty() { a.slider = None }
         }
-    }
-    p.settings.retain(|a| !a.label.is_empty() && (!a.choices.is_empty() || a.slider.is_some()));
-    (!p.settings.is_empty()).then_some(p)
+        (!a.label.is_empty() && (!a.choices.is_empty() || a.slider.is_some())).then_some(a)
+    }).collect();
+    let made_on_first_start = v.get("made_on_first_start").and_then(Value::as_bool).unwrap_or(false);
+    (!settings.is_empty()).then(|| Perfil { config: ler_config(v), settings, made_on_first_start })
 }
 
 fn pasta_do_usuario() -> PathBuf {
@@ -107,8 +175,10 @@ pub fn preencher(t: &str, install: &Path) -> String {
     }
     let var = |n: &str| std::env::var(n).unwrap_or_default();
     let home = pasta_do_usuario();
+    let documentos = || crate::conquistas_emu::documentos().unwrap_or_else(|| home.join("Documents"));
     t.replace("{install}", &install.to_string_lossy())
-        .replace("{documents}", &home.join("Documents").to_string_lossy())
+        .replace("{data}", &super::entradas::dados(install).to_string_lossy())
+        .replace("{documents}", &if t.contains("{documents}") { documentos().to_string_lossy().into_owned() } else { String::new() })
         .replace("{appdata}", &var("APPDATA"))
         .replace("{local}", &var("LOCALAPPDATA"))
         .replace("{config}", &var("APPDATA"))
@@ -117,7 +187,7 @@ pub fn preencher(t: &str, install: &Path) -> String {
 
 /// O primeiro lugar que vale.
 fn lugar(lista: &[Lugar], install: &Path) -> Option<PathBuf> {
-    lista.iter().find(|l| l.se.is_empty() || Path::new(&preencher(&l.se, install)).exists()).map(|l| PathBuf::from(preencher(&l.path, install).replace('/', "\\")))
+    lista.iter().filter(|l| !l.path.contains("{input:") && !l.path.contains("{game}")).find(|l| l.se.is_empty() || Path::new(&preencher(&l.se, install)).exists()).map(|l| PathBuf::from(preencher(&l.path, install).replace('/', "\\")))
 }
 
 /* ------------------------------------------------------------ o arquivo */
@@ -170,6 +240,32 @@ fn codificar(t: &str, cod: Codificacao) -> Vec<u8> {
     }
 }
 
+/// Onde termina um valor de TOML: as cadeias (com `"` ou `'`), as listas e as tabelas inteiras,
+/// ou o que vier até o espaço ou o `#`. O segundo número: quantos `[` e `{` ficaram abertos (a
+/// lista continua nas linhas de baixo).
+fn fim_do_valor(v: &str) -> (usize, i32) {
+    let b = v.as_bytes();
+    let (mut i, mut fundo) = (0usize, 0i32);
+    while i < b.len() {
+        match b[i] {
+            c @ (b'"' | b'\'') => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != c {
+                    j += if c == b'"' && b[j] == b'\\' { 2 } else { 1 };
+                }
+                i = (j + 1).min(b.len());
+            }
+            b'[' | b'{' => { fundo += 1; i += 1 }
+            b']' | b'}' => { fundo -= 1; i += 1; if fundo <= 0 { break } }
+            b'#' => break,
+            c if c.is_ascii_whitespace() && fundo == 0 => break,
+            _ => i += 1,
+        }
+    }
+    while i < b.len() && !v.is_char_boundary(i) { i += 1 }
+    (v[..i].trim_end().len(), fundo.max(0))
+}
+
 /// `chave = valor  # comentário` → (até o `=` com os espaços, valor, resto). `None` quando a
 /// linha não é desta chave.
 fn partes<'a>(format: &str, key: &str, l: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
@@ -179,26 +275,13 @@ fn partes<'a>(format: &str, key: &str, l: &'a str) -> Option<(&'a str, &'a str, 
     let valor_em = l.len() - depois.trim_start().len();
     let v = &l[valor_em..];
     let fim = if format == "ini" {
-        // Até o comentário, sem os espaços antes dele.
-        let corte = v.find([';', '#']).unwrap_or(v.len());
+        // Até o comentário, sem os espaços antes dele. `cor=#ff0000` e `C:\\Jogos\\#1` não são
+        // comentário: ele vem depois de um espaço.
+        let b = v.as_bytes();
+        let corte = (0..b.len()).find(|&i| matches!(b[i], b';' | b'#') && if i == 0 { b[i] == b';' || b.get(1).is_none_or(u8::is_ascii_whitespace) } else { b[i - 1].is_ascii_whitespace() }).unwrap_or(v.len());
         v[..corte].trim_end().len()
     } else {
-        // TOML: cadeias entre aspas inteiras, ou o que vier até o espaço ou o `#`.
-        let mut i = 0;
-        let b = v.as_bytes();
-        while i < b.len() {
-            if b[i] == b'"' {
-                match v[i + 1..].find('"') {
-                    Some(j) => i += j + 2,
-                    None => break,
-                }
-            } else if b[i] == b'#' || b[i].is_ascii_whitespace() {
-                break;
-            } else {
-                i += 1;
-            }
-        }
-        i
+        fim_do_valor(v).0
     };
     Some((&l[..valor_em], &v[..fim], &v[fim..]))
 }
@@ -281,12 +364,17 @@ impl Arquivo {
         let (sec, k) = self.split(key);
         let formato = self.format.clone();
         if let Some((a, b)) = self.faixa(sec) {
-            for l in self.lines[a..b].iter_mut() {
-                let novo = partes(&formato, k, l).map(|(antes, _, depois)| format!("{antes}{value}{depois}"));
-                if let Some(novo) = novo {
-                    *l = novo;
-                    return;
+            for i in a..b {
+                let Some((novo, mut aberto)) = partes(&formato, k, &self.lines[i])
+                    .map(|(antes, v, depois)| (format!("{antes}{value}{depois}"), if formato == "toml" { fim_do_valor(v).1 } else { 0 })) else { continue };
+                self.lines[i] = novo;
+                // O valor de antes seguia nas linhas de baixo (`mods = [` … `]`): elas saem junto.
+                while aberto > 0 && i + 1 < self.lines.len() {
+                    let l = self.lines.remove(i + 1);
+                    let corpo = l.split('#').next().unwrap_or("");
+                    aberto += corpo.matches(['[', '{']).count() as i32 - corpo.matches([']', '}']).count() as i32;
                 }
+                return;
             }
             // Escrita mas comentada (`;VH_SCALE=2`, `# vsync = true`): aquela linha, ligada.
             let comentada = |l: &str| {
@@ -409,8 +497,8 @@ pub struct Folha {
     pub aviso: String,
     perfil: Perfil,
     install: PathBuf,
-    /// As escolhas dos ajustes de linha de comando: id → índice.
-    args: BTreeMap<String, usize>,
+    /// As escolhas dos ajustes de linha de comando: id → o índice, ou o número do deslizante.
+    args: BTreeMap<String, f64>,
     args_em: PathBuf,
     /// Onde os argumentos já resolvidos ficam, para o Jogar somar sem reler o catálogo.
     pub resolvidos_em: Option<PathBuf>,
@@ -422,6 +510,16 @@ impl Folha {
         let mut f = Folha { titulo: titulo.into(), linhas: Vec::new(), sel: 0, aviso: String::new(), perfil, install: install.into(), args, args_em, resolvidos_em: None };
         f.reler();
         f
+    }
+
+    /// Os argumentos já resolvidos, na pasta das receitas (que pode ainda não existir).
+    fn gravar_resolvidos(&self) -> Result<(), String> {
+        let Some(em) = &self.resolvidos_em else { return Ok(()) };
+        if let Some(d) = em.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let j = serde_json::to_vec(&argumentos(&self.perfil, &self.args_em)).map_err(|e| e.to_string())?;
+        crate::update_store::atomic(em, &j)
     }
 
     fn arquivo(&self, id: &str) -> Option<Arquivo> {
@@ -437,7 +535,7 @@ impl Folha {
     /// A escolha em vigor: a primeira cujas chaves todas batem.
     fn escolha(&self, a: &Ajuste, arq: Option<&Arquivo>) -> Option<usize> {
         if a.por_args() {
-            return Some(self.args.get(&a.id).copied().unwrap_or(0).min(a.choices.len().saturating_sub(1)));
+            return Some(indice(&self.args, a));
         }
         a.choices.iter().position(|c| !c.set.is_empty() && c.set.iter().all(|(k, v)| Self::valor(arq, a, k).is_some_and(|tem| igual(&tem, v))))
     }
@@ -456,13 +554,16 @@ impl Folha {
         self.linhas = self.perfil.settings.iter().map(|a| {
             let arq = abertos.get(a.onde()).and_then(|f| f.as_ref());
             let valor = match &a.slider {
+                Some(s) if a.por_args() => self.args.get(&a.id).map(|v| printf(&s.format, *v)).or_else(|| a.defaults.get(&s.key).cloned()).unwrap_or_else(|| "Do jogo".into()),
                 Some(s) => Self::valor(arq, a, &s.key).map(|v| v.trim().trim_matches('"').to_string()).unwrap_or_else(|| "—".into()),
                 None => match self.escolha(a, arq) {
                     Some(i) => a.choices[i].label.clone(),
                     None => "Do jogo".into(),
                 },
             };
-            let ativo = a.when.iter().all(|(k, v)| Self::valor(arq, a, k).is_some_and(|tem| igual(&tem, v)));
+            // O `when` pode citar uma chave que só outro ajuste conhece: o padrão dela está lá.
+            let tem = |k: &String| Self::valor(arq, a, k).or_else(|| self.perfil.settings.iter().find_map(|o| o.defaults.get(k).cloned()));
+            let ativo = a.when.iter().all(|(k, v)| tem(k).is_some_and(|tem| igual(&tem, v)));
             Linha { rotulo: a.label.clone(), valor, ajuda: a.help.clone(), grupo: a.group.clone(), ativo }
         }).collect();
         self.sel = self.sel.min(self.linhas.len().saturating_sub(1));
@@ -482,20 +583,26 @@ impl Folha {
             return;
         }
         if a.por_args() {
-            let n = a.choices.len() as isize;
-            let agora = self.args.get(&a.id).copied().unwrap_or(0) as isize;
-            self.args.insert(a.id.clone(), (agora + passo).rem_euclid(n.max(1)) as usize);
+            let novo = match &a.slider {
+                Some(s) => {
+                    let padrao = || a.defaults.get(&s.key).and_then(|v| v.trim().parse::<f64>().ok());
+                    match self.args.get(&a.id).copied().or_else(padrao) {
+                        Some(agora) => passar(s, agora, passo),
+                        // Ainda não mexido: o jogo tem o número dele, que o perfil não diz.
+                        None => if passo > 0 { s.min } else { s.max },
+                    }
+                }
+                None => (indice(&self.args, &a) as isize + passo).rem_euclid((a.choices.len() as isize).max(1)) as f64,
+            };
+            self.args.insert(a.id.clone(), novo);
             if let Some(d) = self.args_em.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            if let Ok(j) = serde_json::to_vec(&self.args) {
-                let _ = std::fs::write(&self.args_em, j);
-            }
-            if let Some(em) = &self.resolvidos_em {
-                if let Ok(j) = serde_json::to_vec(&argumentos(&self.perfil, &self.args_em)) {
-                    let _ = std::fs::write(em, j);
-                }
-            }
+            let gravou = serde_json::to_vec(&self.args).map_err(|e| e.to_string()).and_then(|j| crate::update_store::atomic(&self.args_em, &j));
+            self.aviso = match gravou.and_then(|()| self.gravar_resolvidos()) {
+                Ok(()) => String::new(),
+                Err(e) => format!("Não deu para guardar o ajuste ({e})."),
+            };
             self.reler();
             return;
         }
@@ -513,10 +620,7 @@ impl Folha {
         match &a.slider {
             Some(s) => {
                 let agora = Self::valor(Some(&arq), &a, &s.key).and_then(|v| v.trim().trim_matches('"').parse::<f64>().ok()).unwrap_or(s.min);
-                let passo_de = if s.step > 0.0 { s.step } else { 1.0 };
-                // Fora do passo (1,37 posto no menu do jogo): vai para o passo vizinho.
-                let novo = ((agora / passo_de + passo as f64).round() * passo_de).clamp(s.min, s.max.max(s.min));
-                arq.set(&s.key, &printf(if s.format.is_empty() { "%g" } else { &s.format }, novo));
+                arq.set(&s.key, &printf(&s.format, passar(s, agora, passo)));
             }
             None => {
                 let n = a.choices.len() as isize;
@@ -537,13 +641,69 @@ impl Folha {
     }
 }
 
+/// Onde a escolha está na lista de hoje (o catálogo pode ter encurtado a lista desde então).
+fn indice(args: &BTreeMap<String, f64>, a: &Ajuste) -> usize {
+    (args.get(&a.id).copied().unwrap_or(0.0).max(0.0) as usize).min(a.choices.len().saturating_sub(1))
+}
+
+/// Um passo do deslizante. Fora do passo (1,37 posto no menu do jogo): vai para o vizinho.
+fn passar(s: &Deslizante, agora: f64, passo: isize) -> f64 {
+    let de = if s.step > 0.0 { s.step } else { 1.0 };
+    // Os passos contam do mínimo: de 5 em 5 a partir de 30, ou de 0,1 em 0,1 a partir de 0,25.
+    (((agora - s.min) / de + passo as f64).round() * de + s.min).clamp(s.min, s.max.max(s.min))
+}
+
 /// Os argumentos que os ajustes de linha de comando somam ao Jogar.
 pub fn argumentos(perfil: &Perfil, args_em: &Path) -> Vec<String> {
-    let escolhas: BTreeMap<String, usize> = std::fs::read(args_em).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    perfil.settings.iter().filter(|a| a.por_args()).flat_map(|a| {
-        let i = escolhas.get(&a.id).copied().unwrap_or(0);
-        a.choices.get(i).map(|c| c.args.clone()).unwrap_or_default()
+    let escolhas: BTreeMap<String, f64> = std::fs::read(args_em).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    perfil.settings.iter().filter(|a| a.por_args()).flat_map(|a| match &a.slider {
+        // Só o que a pessoa mexeu: sem escolha, o número é o do jogo.
+        Some(s) => escolhas.get(&a.id).map(|v| { let v = printf(&s.format, *v); s.args.iter().map(|x| x.replace("{value}", &v)).collect() }).unwrap_or_default(),
+        None => a.choices.get(indice(&escolhas, a)).map(|c| c.args.clone()).unwrap_or_default(),
     }).collect()
+}
+
+/// Um caminho como o formato do arquivo o escreve. No TOML a barra invertida é um escape.
+fn caminho_no_arquivo(format: &str, p: &str) -> String {
+    match format {
+        "json" => Value::String(p.to_string()).to_string(),
+        "ini" => p.to_string(),
+        _ => format!("\"{}\"", p.replace('\\', "/").replace('"', "")),
+    }
+}
+
+/// Escreve, antes de o jogo abrir, o que o perfil quer nos arquivos de ajustes dele: onde está a
+/// cópia, as chaves que faltam e as que valem sempre. `troca` resolve as marcas de um valor.
+pub fn aplicar(config: &[Config], install: &Path, copia: Option<&str>, troca: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    for c in config {
+        let Some(path) = lugar(&c.file, install) else { continue };
+        let mut f = Arquivo::abrir(path, &c.format);
+        // Preso pelo jogo ou num formato que não entendemos: fica como está.
+        if f.ilegivel { continue }
+        let valor = |v: &str| {
+            let cheio = troca(v)?;
+            Some(if c.format != "ini" && v.contains('{') && cheio != v { cheio.replace('\\', "/") } else { cheio })
+        };
+        let mut mudou = false;
+        let mut por = |f: &mut Arquivo, k: &str, v: Option<String>| {
+            if let Some(v) = v.filter(|v| f.get(k).as_ref() != Some(v)) { f.set(k, &v); mudou = true }
+        };
+        for (k, v) in &c.ensure {
+            if f.get(k).is_none_or(|x| x.is_empty()) { por(&mut f, k, valor(v)) }
+        }
+        for (k, v) in &c.always { por(&mut f, k, valor(v)) }
+        if !f.existia {
+            for (k, v) in &c.new { por(&mut f, k, valor(v)) }
+        }
+        if let Some(g) = copia.filter(|g| !g.is_empty() && !c.game_path.is_empty()) {
+            por(&mut f, &c.game_path, Some(caminho_no_arquivo(&c.format, g)));
+        }
+        // Nada a escrever: um arquivo vazio impediria o jogo de criar o dele.
+        if mudou {
+            f.salvar().map_err(|e| format!("{}: {e}", c.file.first().map(|l| l.path.as_str()).unwrap_or_default()))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -666,6 +826,81 @@ mod tests {
         f.mudar(1);
         assert!(!f.aviso.is_empty(), "a pessoa fica sabendo");
         assert_eq!(std::fs::read_to_string(d.join("c.json")).unwrap(), texto, "o arquivo do jogo fica como estava");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Listas, tabelas e cadeias com aspas simples: antes o valor parava no primeiro espaço e a
+    /// gravação deixava o resto da lista solto no arquivo.
+    #[test]
+    fn o_valor_de_toml_sai_inteiro() {
+        let d = pasta("toml-lista");
+        let p = d.join("c.toml");
+        std::fs::write(&p, "tamanho = [1280, 720] # janela\npasta = 'C:\\Meus Jogos\\a'\ncor = { r = 1, g = 2 }\nmods = [\n  \"a\",\n  \"b\",\n]\nfim = 1\n").unwrap();
+        let mut f = Arquivo::abrir(p.clone(), "toml");
+        assert_eq!(f.get("tamanho").as_deref(), Some("[1280, 720]"));
+        assert_eq!(f.get("pasta").as_deref(), Some("'C:\\Meus Jogos\\a'"));
+        f.set("tamanho", "[1920, 1080]");
+        f.set("pasta", "\"D:/x\"");
+        f.set("cor", "{ r = 3 }");
+        f.set("mods", "[]");
+        f.salvar().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "tamanho = [1920, 1080] # janela\npasta = \"D:/x\"\ncor = { r = 3 }\nmods = []\nfim = 1\n");
+        // No INI, o `#` colado ao valor é do valor.
+        std::fs::write(d.join("c.ini"), "[A]\ncor=#ff0000\nx=1 ; nota\nvazio=; nada\n").unwrap();
+        let f = Arquivo::abrir(d.join("c.ini"), "ini");
+        assert_eq!((f.get("A/cor").as_deref(), f.get("A/x").as_deref(), f.get("A/vazio").as_deref()), (Some("#ff0000"), Some("1"), Some("")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Uma linha estranha perde só ela; os valores `true` e `2` valem como texto; e o
+    /// deslizante de linha de comando vira argumento.
+    #[test]
+    fn perfil_com_tipos_livres_e_deslizante_de_argumento() {
+        let d = pasta("livres");
+        let perfil = ler(&serde_json::json!({
+            "config": [{"format": "ini", "file": "{data}/j.ini"}, {"format": 3}],
+            "settings": [
+                {"id": "v", "label": "VSync", "choices": [{"label": "Não", "set": {"vsync": false}}, {"label": "Sim", "set": {"vsync": true, "n": 2}}], "defaults": {"vsync": false}},
+                {"id": "ruim", "label": "Ruim", "choices": 7},
+                {"id": "m", "label": "Música", "in": "args", "slider": {"min": 30, "max": 80, "step": 25, "args": ["--op", "musica={value}"]}},
+                {"id": "s", "label": "Som", "in": "args", "slider": {"key": "sfx", "min": 0, "max": 1, "step": 0.1}, "args": ["--sfx={value}"]},
+                {"id": "a", "label": "Tela", "key": "Video/modo", "options": [{"value": "j", "label": "Janela"}, "cheia"]}
+            ]})).unwrap();
+        assert_eq!(perfil.settings.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["v", "m", "s", "a"]);
+        let args_em = d.join("args.json");
+        let mut f = Folha::abrir("J", perfil.clone(), &d, args_em.clone());
+        f.resolvidos_em = Some(d.join("ainda-nao-existe").join("r.json"));
+        assert_eq!(f.linhas.iter().map(|l| l.valor.as_str()).collect::<Vec<_>>(), ["Não", "Do jogo", "Do jogo", "Do jogo"]);
+        assert!(argumentos(&perfil, &args_em).is_empty(), "sem mexer, o número é o do jogo");
+        f.mudar(1);
+        assert_eq!(std::fs::read_to_string(d.join("recompdata/j.ini")).unwrap(), "n = 2\nvsync = true\n");
+        f.mover(1);
+        f.mudar(1);
+        f.mudar(1);
+        f.mover(1);
+        for _ in 0..4 { f.mudar(1) }
+        assert_eq!(argumentos(&perfil, &args_em), ["--op", "musica=55", "--sfx=0.3"]);
+        assert_eq!(std::fs::read_to_string(d.join("ainda-nao-existe/r.json")).unwrap(), r#"["--op","musica=55","--sfx=0.3"]"#);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Antes de abrir: a cópia entra na chave do perfil, e o que a pessoa mudou fica.
+    #[test]
+    fn o_que_o_perfil_quer_e_escrito_antes_de_abrir() {
+        let d = pasta("aplicar");
+        let c = ler_config(&serde_json::json!({"config": [
+            {"format": "toml", "file": [{"path": "{install}/a.toml"}], "game_path": "game_data_root", "new": {"escala": 2}, "ensure": {"log": "\"{install}/x.log\""}, "always": {"atualizar": false}},
+            {"format": "ini", "file": [{"path": "{install}/vazio.ini"}]}]}));
+        let troca = |t: &str| Some(preencher(t, &d));
+        aplicar(&c, &d, Some(r"E:\Meus Jogos\a.iso"), &troca).unwrap();
+        let barra = d.to_string_lossy().replace('\\', "/");
+        let t = std::fs::read_to_string(d.join("a.toml")).unwrap();
+        assert_eq!(t, format!("log = \"{barra}/x.log\"\natualizar = false\nescala = 2\ngame_data_root = \"E:/Meus Jogos/a.iso\"\n"));
+        assert!(!d.join("vazio.ini").exists(), "sem nada a dizer, o arquivo é do jogo");
+        std::fs::write(d.join("a.toml"), t.replace("escala = 2", "escala = 4").replace("x.log", "meu.log")).unwrap();
+        aplicar(&c, &d, None, &troca).unwrap();
+        let t = std::fs::read_to_string(d.join("a.toml")).unwrap();
+        assert!(t.contains("escala = 4") && t.contains("meu.log") && t.contains("E:/Meus Jogos/a.iso"), "{t}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

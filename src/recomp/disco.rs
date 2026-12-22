@@ -11,11 +11,29 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const SECTOR: u64 = 2048;
+/// Nenhum disco tem tanto: uma imagem estragada (ou feita para isso) em que uma pasta aponta
+/// para a de cima multiplicaria as entradas até acabar a memória.
+const TETO: usize = 400_000;
+
+fn demais() -> io::Error {
+    io::Error::other("A imagem está estragada: a lista de arquivos dela não termina.")
+}
 
 struct Entry {
     path: PathBuf,
     offset: u64,
     size: u64,
+    /// Os pedaços seguintes de um arquivo gravado em vários (ISO 9660, acima de 4 GB): (onde, bytes).
+    mais: Vec<(u64, u64)>,
+}
+
+impl Entry {
+    fn novo(path: PathBuf, offset: u64, size: u64) -> Entry {
+        Entry { path, offset, size, mais: Vec::new() }
+    }
+    fn total(&self) -> u64 {
+        self.size + self.mais.iter().map(|m| m.1).sum::<u64>()
+    }
 }
 
 fn read_at(f: &mut File, at: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -66,13 +84,14 @@ fn xdvdfs_list(f: &mut File, base: u64, sector: u64, size: u64, dir: &Path, dept
         }
         let (start, len, attr) = (u32le(&t, pos + 4), u32le(&t, pos + 8), t[pos + 12]);
         let name = String::from_utf8_lossy(&t[pos + 14..pos + 14 + nl]).to_string();
+        if out.len() > TETO { return Err(demais()) }
         if let Some(n) = safe(&name) {
             let p = dir.join(&n);
             if attr & 0x10 != 0 {
                 xdvdfs_list(f, base, start, len, &p, depth + 1, out)?;
-                out.push(Entry { path: p, offset: u64::MAX, size: 0 });
+                out.push(Entry::novo(p, u64::MAX, 0));
             } else {
-                out.push(Entry { path: p, offset: base + start * SECTOR, size: len });
+                out.push(Entry::novo(p, base + start * SECTOR, len));
             }
         }
         pos = (pos + 14 + nl + 3) & !3;
@@ -86,6 +105,8 @@ fn iso_list(f: &mut File, lba: u64, size: u64, dir: &Path, depth: u32, out: &mut
     }
     let d = read_at(f, lba * SECTOR, size as usize)?;
     let mut i = 0usize;
+    // O registro anterior disse que o arquivo continua no seguinte.
+    let mut continua: Option<usize> = None;
     while i < d.len() {
         let len = d[i] as usize;
         if len == 0 {
@@ -101,14 +122,22 @@ fn iso_list(f: &mut File, lba: u64, size: u64, dir: &Path, depth: u32, out: &mut
         // `first`: num registro curto de uma imagem estragada o nome chega vazio, e `raw[0]`
         // derrubava o Tungsten.
         if !(nl == 1 && matches!(raw.first(), Some(0 | 1))) {
+            if out.len() > TETO { return Err(demais()) }
             let name = String::from_utf8_lossy(raw).split(';').next().unwrap_or("").to_string();
             if let Some(n) = safe(&name) {
                 let p = dir.join(&n);
                 if flags & 0x02 != 0 {
                     iso_list(f, start, sz, &p, depth + 1, out)?;
-                    out.push(Entry { path: p, offset: u64::MAX, size: 0 });
+                    out.push(Entry::novo(p, u64::MAX, 0));
                 } else {
-                    out.push(Entry { path: p, offset: start * SECTOR, size: sz });
+                    /* ARQUIVO EM VÁRIOS PEDAÇOS (acima de 4 GB): cada um é um registro com o
+                     * mesmo nome. Lidos como arquivos separados, o último ficava por cima dos
+                     * outros e o jogo recebia só o fim. */
+                    match continua.filter(|&k| out[k].path == p) {
+                        Some(k) => out[k].mais.push((start * SECTOR, sz)),
+                        None => { out.push(Entry::novo(p, start * SECTOR, sz)); continua = Some(out.len() - 1) }
+                    }
+                    if flags & 0x80 == 0 { continua = None }
                 }
             }
         }
@@ -139,16 +168,25 @@ fn list(image: &Path, kind: &str) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// O arquivo está na raiz da imagem? `None`: não dá para ler a imagem (compactada, crua, de
+/// outro tipo), e a dúvida não é um "não".
+pub fn tem(image: &Path, kind: &str, nome: &str) -> Option<bool> {
+    let l = list(image, kind).ok()?;
+    let quer = nome.trim_start_matches(['/', '\\']).replace('/', "\\");
+    Some(l.iter().any(|e| e.path.to_string_lossy().eq_ignore_ascii_case(&quer)))
+}
+
 /// How much unpacking takes, for checking there's room first.
 pub fn size(image: &Path, kind: &str) -> io::Result<u64> {
-    Ok(list(image, kind)?.iter().map(|e| e.size).sum())
+    Ok(list(image, kind)?.iter().map(Entry::total).sum())
 }
 
 /// Unpacks the image into `dest`. `progress(done, total)` is called as it goes; `stop()` true
-/// ends it early (with an error).
-pub fn unpack(image: &Path, kind: &str, dest: &Path, progress: &dyn Fn(u64, u64), stop: &dyn Fn() -> bool) -> io::Result<u64> {
+/// ends it early (with an error). `manter`: um arquivo do mesmo tamanho que já está lá fica (a
+/// pasta veio desta mesma imagem); de outra, seria misturar dois discos.
+pub fn unpack(image: &Path, kind: &str, dest: &Path, manter: bool, progress: &dyn Fn(u64, u64), stop: &dyn Fn() -> bool) -> io::Result<u64> {
     let entries = list(image, kind)?;
-    let total: u64 = entries.iter().map(|e| e.size).sum();
+    let total: u64 = entries.iter().map(Entry::total).sum();
     let mut f = File::open(image)?;
     std::fs::create_dir_all(dest)?;
     let mut buf = vec![0u8; 4 << 20];
@@ -162,25 +200,27 @@ pub fn unpack(image: &Path, kind: &str, dest: &Path, progress: &dyn Fn(u64, u64)
             std::fs::create_dir_all(p)?;
         }
         // Already there from an earlier unpack, the same size: kept.
-        if std::fs::metadata(&to).map(|m| m.len() == e.size).unwrap_or(false) {
-            done += e.size;
+        if manter && std::fs::metadata(&to).map(|m| m.len() == e.total()).unwrap_or(false) {
+            done += e.total();
             continue;
         }
         let mut out = io::BufWriter::new(File::create(&to)?);
-        f.seek(SeekFrom::Start(e.offset))?;
-        let mut left = e.size;
-        while left > 0 {
-            if stop() {
-                return Err(io::Error::other("Parado."));
-            }
-            let n = (left as usize).min(buf.len());
-            f.read_exact(&mut buf[..n])?;
-            out.write_all(&buf[..n])?;
-            left -= n as u64;
-            done += n as u64;
-            if last.elapsed().as_millis() >= 100 {
-                last = std::time::Instant::now();
-                progress(done, total);
+        for (onde, bytes) in std::iter::once((e.offset, e.size)).chain(e.mais.iter().copied()) {
+            f.seek(SeekFrom::Start(onde))?;
+            let mut left = bytes;
+            while left > 0 {
+                if stop() {
+                    return Err(io::Error::other("Parado."));
+                }
+                let n = left.min(buf.len() as u64) as usize;
+                f.read_exact(&mut buf[..n])?;
+                out.write_all(&buf[..n])?;
+                left -= n as u64;
+                done += n as u64;
+                if last.elapsed().as_millis() >= 100 {
+                    last = std::time::Instant::now();
+                    progress(done, total);
+                }
             }
         }
         out.flush()?;
@@ -234,11 +274,11 @@ mod tests {
         xiso(&img);
         assert_eq!(size(&img, "xdvdfs").unwrap(), 8);
         let out = d.join("out");
-        unpack(&img, "xdvdfs", &out, &|_, _| {}, &|| false).unwrap();
+        unpack(&img, "xdvdfs", &out, true, &|_, _| {}, &|| false).unwrap();
         assert_eq!(std::fs::read(out.join("default.xex")).unwrap(), b"XEX2!");
         assert_eq!(std::fs::read(out.join("media/a.bin")).unwrap(), b"abc");
         assert!(!d.join("out/..").join("x").exists());
-        assert!(unpack(&img, "iso9660", &out, &|_, _| {}, &|| false).is_err());
+        assert!(unpack(&img, "iso9660", &out, true, &|_, _| {}, &|| false).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -273,9 +313,36 @@ mod tests {
         let iso = d.join("ps2.iso");
         std::fs::write(&iso, img).unwrap();
         let out = d.join("out");
-        unpack(&iso, "iso9660", &out, &|_, _| {}, &|| false).unwrap();
+        unpack(&iso, "iso9660", &out, true, &|_, _| {}, &|| false).unwrap();
         assert_eq!(std::fs::read(out.join("SYSTEM.CNF")).unwrap(), b"BOOT");
         assert_eq!(std::fs::read(out.join("DATA/X.BIN")).unwrap(), b"ok");
+        assert_eq!((tem(&iso, "iso9660", "system.cnf"), tem(&iso, "iso9660", "SCUS_971.01"), tem(&iso, "xdvdfs", "x")), (Some(true), Some(false), None));
+
+        // O mesmo tamanho, outro conteúdo: de outra imagem, tudo é escrito de novo.
+        std::fs::write(out.join("SYSTEM.CNF"), b"velh").unwrap();
+        unpack(&iso, "iso9660", &out, true, &|_, _| {}, &|| false).unwrap();
+        assert_eq!(std::fs::read(out.join("SYSTEM.CNF")).unwrap(), b"velh");
+        unpack(&iso, "iso9660", &out, false, &|_, _| {}, &|| false).unwrap();
+        assert_eq!(std::fs::read(out.join("SYSTEM.CNF")).unwrap(), b"BOOT");
+
+        // Um arquivo em dois pedaços (como os de mais de 4 GB) sai um só, na ordem.
+        let mut img = std::fs::read(&iso).unwrap();
+        let rec = |img: &mut Vec<u8>, at: usize, lba: u32, size: u32, flags: u8, name: &[u8]| -> usize {
+            let len = 33 + name.len() + (name.len() + 1) % 2;
+            img[at] = len as u8;
+            img[at + 2..at + 6].copy_from_slice(&lba.to_le_bytes());
+            img[at + 10..at + 14].copy_from_slice(&size.to_le_bytes());
+            img[at + 25] = flags;
+            img[at + 32] = name.len() as u8;
+            img[at + 33..at + 33 + name.len()].copy_from_slice(name);
+            len
+        };
+        let n = rec(&mut img, 19 * 2048, 20, 4, 0x80, b"G.BIN;1");
+        rec(&mut img, 19 * 2048 + n, 21, 2, 0, b"G.BIN;1");
+        std::fs::write(&iso, img).unwrap();
+        assert_eq!(size(&iso, "iso9660").unwrap(), 10);
+        unpack(&iso, "iso9660", &out, false, &|_, _| {}, &|| false).unwrap();
+        assert_eq!(std::fs::read(out.join("DATA/G.BIN")).unwrap(), b"BOOTok");
         let _ = std::fs::remove_dir_all(&d);
     }
 

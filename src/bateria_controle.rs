@@ -8,47 +8,27 @@
 //! byte 35 é "carregando" (1 = sim) e o byte 36 é a carga em %. É o que o GameSir
 //! Connect lê (`proxyG7ProCE.parseGamepadState`). Sozinho ele fica calado: só fala
 //! por uns 2 segundos depois do "sinal de vida" `0F F2 00`, que o próprio GameSir
-//! Connect manda. Então, a cada `INTERVALO`, abre, manda o sinal, pega o primeiro 0x12
+//! Connect manda. Então, de tempos em tempos (ver `baterias`), abre, manda o sinal, pega o primeiro 0x12
 //! e fecha. Medido no G7 Pro 8K (receptor 3537:10C6), com o GameSir Connect fechado.
 
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
-use windows::core::PCWSTR;
-use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Devices::HumanInterfaceDevice::*;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-/// A leitura mudou: a janela acorda e redesenha.
-pub const WM_BATERIA: u32 = WM_APP + 41;
 const GAMESIR: u16 = 0x3537;
 const PAGINA_DO_FABRICANTE: u16 = 0xFFF0;
 const RELATORIO_DE_ESTADO: u8 = 0x12;
 const SINAL_DE_VIDA: [u8; 3] = [0x0F, 0xF2, 0x00];
-/// A carga muda devagar; o GameSir Connect pergunta a cada minuto.
-const INTERVALO: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bateria {
     pub porcento: u8,
     pub carregando: bool,
-}
-
-/// 0 = sem controle GameSir; senão `0x100 | porcento | carregando << 9`.
-static ATUAL: AtomicU16 = AtomicU16::new(0);
-
-pub fn atual() -> Option<Bateria> {
-    let v = ATUAL.load(Ordering::Relaxed);
-    (v & 0x100 != 0).then(|| Bateria { porcento: (v & 0xFF) as u8, carregando: v & 0x200 != 0 })
-}
-
-fn guardar(b: Option<Bateria>) -> bool {
-    let v = b.map_or(0, |b| 0x100 | b.porcento as u16 | (b.carregando as u16) << 9);
-    ATUAL.swap(v, Ordering::Relaxed) != v
 }
 
 /// Lê os bytes 35 (carregando) e 36 (carga) do relatório de estado.
@@ -59,61 +39,11 @@ pub fn ler_relatorio(r: &[u8]) -> Option<Bateria> {
     Some(Bateria { porcento: r[36], carregando: r[35] == 1 })
 }
 
-/// Pergunta em segundo plano e avisa a janela quando a leitura muda.
-pub fn iniciar(hwnd: HWND) {
-    let janela = hwnd.0 as isize;
-    let _ = std::thread::Builder::new().name("bateria-controle".into()).spawn(move || loop {
-        // O receptor com o controle desligado responde 0%: não há carga para mostrar.
-        let b = unsafe { perguntar() }.filter(|b| b.porcento > 0 || b.carregando);
-        if guardar(b) {
-            unsafe {
-                let _ = PostMessageW(HWND(janela as *mut _), WM_BATERIA, WPARAM(0), LPARAM(0));
-            }
-        }
-        std::thread::sleep(INTERVALO);
-    });
-}
-
-/// Acha a interface do fabricante de um receptor GameSir e lê a bateria uma vez.
-unsafe fn perguntar() -> Option<Bateria> {
-    let guid = HidD_GetHidGuid();
-    let set = SetupDiGetClassDevsW(Some(&guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE).ok()?;
-    let mut achou = None;
-    let mut index = 0;
-    loop {
-        let mut interface = SP_DEVICE_INTERFACE_DATA { cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..Default::default() };
-        if SetupDiEnumDeviceInterfaces(set, None, &guid, index, &mut interface).is_err() {
-            break;
-        }
-        index += 1;
-        let mut required = 0u32;
-        let _ = SetupDiGetDeviceInterfaceDetailW(set, &interface, None, 0, Some(&mut required), None);
-        if required == 0 {
-            continue;
-        }
-        let mut buffer = vec![0u64; (required as usize).div_ceil(8)];
-        let detail = buffer.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-        (*detail).cbSize = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
-        if SetupDiGetDeviceInterfaceDetailW(set, &interface, Some(detail), required, None, None).is_err() {
-            continue;
-        }
-        let path = PCWSTR::from_raw((*detail).DevicePath.as_ptr());
-        // Filtra pelo caminho antes de abrir: abrir teclado e mouse dá "acesso negado".
-        if !path.to_string().unwrap_or_default().to_ascii_lowercase().contains("vid_3537") {
-            continue;
-        }
-        if let Some(b) = ler(path) {
-            achou = Some(b);
-            break;
-        }
-    }
-    let _ = SetupDiDestroyDeviceInfoList(set);
-    achou
-}
-
-unsafe fn ler(path: PCWSTR) -> Option<Bateria> {
+/// Lê a bateria uma vez, se este caminho for a interface do fabricante de um receptor GameSir.
+/// Quem pergunta de tempos em tempos é o `baterias`.
+pub unsafe fn ler(caminho: &str) -> Option<Bateria> {
     let handle = CreateFileW(
-        path,
+        &HSTRING::from(caminho),
         GENERIC_READ.0 | GENERIC_WRITE.0,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         None,
@@ -203,14 +133,5 @@ mod tests {
         r[36] = 0xFF;
         assert_eq!(ler_relatorio(&r), None);
         assert_eq!(ler_relatorio(&r[..20]), None);
-    }
-
-    #[test]
-    fn guarda_e_devolve() {
-        assert!(guardar(Some(Bateria { porcento: 7, carregando: true })));
-        assert_eq!(atual(), Some(Bateria { porcento: 7, carregando: true }));
-        assert!(!guardar(Some(Bateria { porcento: 7, carregando: true })), "sem mudança, sem aviso");
-        assert!(guardar(None));
-        assert_eq!(atual(), None);
     }
 }

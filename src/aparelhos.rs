@@ -86,7 +86,7 @@ pub fn listar() -> Vec<Aparelho> {
         .into_iter()
         .map(|c| Aparelho { id: format!("gi:{}", c.id), nome: if c.nome.is_empty() { "Controle".into() } else { c.nome }, tipo: Tipo::Controle })
         .collect();
-    out.extend(unsafe { teclados_e_mouses() });
+    out.extend(listar_entradas());
     // Mesmo nome duas vezes (dois controles iguais): numera.
     let mut vistos: HashMap<(String, &'static str), u32> = HashMap::new();
     for a in out.iter_mut() {
@@ -97,6 +97,11 @@ pub fn listar() -> Vec<Aparelho> {
         }
     }
     out
+}
+
+/// Só os teclados e os mouses, sem numerar os repetidos.
+pub fn listar_entradas() -> Vec<Aparelho> {
+    unsafe { teclados_e_mouses() }
 }
 
 /// O caminho do Raw Input vira o id: minúsculo e sem o prefixo `\\?\`. Fora os

@@ -75,6 +75,8 @@ pub struct Achievement {
     /// endereço muda, e o arquivo guardado se invalida sozinho sem ninguém
     /// precisar limpar nada.
     pub icon_url: String,
+    /// Quantos por cento dos jogadores têm. Só a consulta de um título a traz.
+    pub raridade: Option<f32>,
 }
 
 /// O que a interface sabe sobre a conta neste instante.
@@ -238,10 +240,10 @@ pub enum Command {
     PlanoSync { title_id: u64, unlocked_names: Vec<String>, app_id: u32, unlocked_ids: Vec<String> },
     /// Passa a dizer no perfil que a pessoa está jogando este título.
     ///
-    /// A mecânica inteira — por que repete, por que 180 s, por que nunca há
-    /// DELETE — está em `crate::presence`. Aqui é só o pedido.
+    /// A mecânica inteira está em `crate::presence`. A presença em si sai de
+    /// `Service::send`, sem esperar esta fila; por aqui passa o resto (o vigia).
     PresenceStart { title_id: u64 },
-    /// Para de dizer. O registro morre pelo TTL do lado do Xbox.
+    /// Para de dizer.
     PresenceStop,
     /// Baixa o perfil inteiro: todos os jogos e todas as conquistas (Xbox e RetroAchievements).
     BaixarPerfil,
@@ -297,6 +299,7 @@ impl Shared {
 
 pub struct Service {
     commands: mpsc::UnboundedSender<Command>,
+    presenca: Arc<crate::presence::Presenca<Heartbeat>>,
     shared: Arc<Shared>,
 }
 
@@ -313,6 +316,9 @@ impl Service {
             ponte: Mutex::new(Default::default()),
         });
 
+        let (presenca, quer) = crate::presence::Presenca::nova();
+        let presenca = Arc::new(presenca);
+        let presence = presenca.clone();
         let worker = shared.clone();
         std::thread::Builder::new()
             .name("vitrine-xbox".into())
@@ -343,18 +349,40 @@ impl Service {
                     let mut index: std::collections::HashMap<u64, Vec<Achievement>> =
                         std::collections::HashMap::new();
 
-                    /* A PRESENÇA NÃO É UM ESTADO PERMANENTE DESTA THREAD: é uma
-                     * tarefa que nasce quando um jogo abre e morre quando ele
-                     * fecha. Enquanto não há jogo, `Vigia` está vazia, nenhum
-                     * temporizador está registrado no runtime, e as threads
-                     * dele ficam estacionadas — que é o que faz o menu parado
-                     * custar zero. Ver o topo de `presence.rs`. */
-                    let mut presence: crate::presence::Vigia<tokio::task::JoinHandle<()>> =
-                        crate::presence::Vigia::new();
+                    /* A PRESENÇA TEM A TAREFA DELA, e não espera os comandos desta thread
+                     * (ver o topo de `presence.rs`). Daqui ela só recebe a conta. */
+                    let vencida = Arc::new(tokio::sync::Notify::new());
+                    {
+                        let (vencida, worker) = (vencida.clone(), worker.clone());
+                        let mut dado = crate::presence::Dado::novo();
+                        tokio::spawn(crate::presence::manter(quer, crate::presence::BASE_PERIOD, move || dado.rolar(), move |aviso| {
+                            use crate::presence::{Aviso, Falha};
+                            match aviso {
+                                Aviso::NoAr(t) => diario(&format!("presença: jogando o título {t}")),
+                                Aviso::Encerrada => diario("presença: encerrada"),
+                                Aviso::Falhou(t, Falha::Vencida) => {
+                                    diario(&format!("presença do título {t}: a conta venceu, renovando"));
+                                    vencida.notify_one();
+                                }
+                                Aviso::Falhou(t, Falha::Recusada) => {
+                                    diario(&format!("presença do título {t}: o Xbox não aceita presença desta conta"));
+                                    worker.publish(|s| s.status = "esta conta do Xbox não mostra o jogo no perfil; entre de novo pela janela da Microsoft".into());
+                                }
+                                Aviso::Falhou(t, Falha::Rede(e)) => diario(&format!("presença do título {t} falhou ({e}); insistindo")),
+                            }
+                        }));
+                    }
 
                     let mut achievement_task: Option<tokio::task::JoinHandle<()>> = None;
                     let mut perfil_task: Option<tokio::task::JoinHandle<()>> = None;
+                    /* O G ESTIMADO DOS JOGOS (ver `g_estimado.rs`): um título de cada vez, devagar, numa
+                     * tarefa à parte. Para com um jogo aberto e durante o download do perfil,
+                     * que disputam os mesmos pedidos por conta. */
+                    let mut g_task: Option<tokio::task::JoinHandle<()>> = None;
+                    let mut g_em = tokio::time::Instant::now() + crate::g_estimado::PASSO;
                     // O perfil guardado aparece já, antes de qualquer conta conectar.
+                    // (Com o G estimado, lido aqui e não no primeiro quadro.)
+                    let _ = crate::g_estimado::atuais();
                     if let Some(p) = crate::perfil::carregar("") {
                         worker.publish(move |s| s.perfil = Some(Arc::new(p)));
                     }
@@ -363,6 +391,7 @@ impl Service {
                      * de horas não acorda nada no meio do caminho. */
                     const RENOVAR: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
                     let mut renovar_em = tokio::time::Instant::now() + RENOVAR;
+                    let mut renovada_em: Option<tokio::time::Instant> = None;
                     // O título vigiado agora e o que já se viu dele: a renovação troca o
                     // cliente da tarefa sem perder a linha de base.
                     let mut vigiado: Option<(u64, Arc<Mutex<crate::achievement_watch::Delta>>)> = None;
@@ -400,8 +429,26 @@ impl Service {
                                 if session.is_some() { continue; }
                                 Command::Connect
                             }
+                            _ = tokio::time::sleep_until(g_em) => {
+                                let ocupado = |t: &Option<tokio::task::JoinHandle<()>>| t.as_ref().is_some_and(|t| !t.is_finished());
+                                let andou = passo_do_g(&worker, session.as_ref(), jogando.is_none() && !ocupado(&perfil_task), ocupado(&g_task));
+                                g_em = tokio::time::Instant::now() + if andou.is_some() { crate::g_estimado::PASSO } else { crate::g_estimado::OCIOSO };
+                                if let Some(Some(tarefa)) = andou { g_task = Some(tarefa); }
+                                continue;
+                            }
+                            // O Xbox disse que o token venceu (o PC dormiu, por exemplo): renova já,
+                            // em vez de esperar a vez das quatro horas.
+                            // Uma vez a cada cinco minutos: o Xbox recusando também o token novo, o
+                            // login seria refeito sem parar.
+                            _ = vencida.notified() => {
+                                let agora = tokio::time::Instant::now();
+                                let desde = renovada_em.map_or(agora, |t: tokio::time::Instant| t + std::time::Duration::from_secs(300));
+                                renovar_em = renovar_em.min(desde.max(agora));
+                                continue;
+                            }
                             _ = tokio::time::sleep_until(renovar_em) => {
                                 renovar_em = tokio::time::Instant::now() + RENOVAR;
+                                renovada_em = Some(tokio::time::Instant::now());
                                 if let Some(session) = session.as_mut() {
                                     let renovou = renovar_sessao(session).await;
                                     /* A RENOVAÇÃO QUE FALHOU ERA TENTADA SÓ QUATRO HORAS DEPOIS, e o
@@ -417,14 +464,9 @@ impl Service {
                                             task.abort();
                                             achievement_task = Some(vigiar_titulo(session.client.clone(), session.xuid.clone(), worker.clone(), *title_id, delta.clone()));
                                         }
-                                        /* A PRESENÇA TAMBÉM LEVAVA O CLIENTE VELHO: com o token dele vencido
-                                         * (cerca de dezesseis horas), o perfil deixava de dizer "jogando" no
-                                         * meio de uma sessão longa. */
-                                        if let Some(title_id) = presence.batendo() {
-                                            let batida = Heartbeat { client: session.client.clone(), xuid: session.xuid.clone() };
-                                            let mut dado = crate::presence::Dado::novo();
-                                            presence.comecar(title_id, tokio::spawn(crate::presence::laco(batida, title_id, crate::presence::BASE_PERIOD, move || dado.rolar())));
-                                        }
+                                        // A presença também: com o token velho, o perfil deixava de
+                                        // dizer "jogando" no meio de uma sessão longa.
+                                        presence.conta(Some(Heartbeat::da(session)));
                                         acordar(&mut pendentes);
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
                                     }
@@ -456,7 +498,7 @@ impl Service {
                             Command::SignOut => {
                                 crate::xbox_conta::sair();
                                 crate::xbox_windows::sair();
-                                presence.parar();
+                                presence.conta(None);
                                 if let Some(task) = achievement_task.take() { task.abort(); }
                                 session = None;
                                 index.clear();
@@ -496,7 +538,9 @@ impl Service {
                                 };
                                 match resultado {
                                     Ok(new) => {
-                                        presence.parar();
+                                        // Antes de carregar a conta: com muitas capas, isso leva minutos.
+                                        presence.conta(Some(Heartbeat::da(&new)));
+                                        religar_jogo(&worker, &new, &mut vigiado, &mut achievement_task);
                                         index.clear();
                                         // Adicionada de novo, a conta volta para a loja também.
                                         if matches!(command, Command::AddAccount) {
@@ -513,9 +557,6 @@ impl Service {
                                         renovar_em = tokio::time::Instant::now() + RENOVAR;
                                         acordar(&mut pendentes);
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
-                                        if let Some(session) = session.as_ref() {
-                                            religar_jogo(&worker, session, &mut presence, jogando, &mut vigiado, &mut achievement_task);
-                                        }
                                     }
                                     Err(error) => worker.publish(move |s| { s.connecting = false; s.session_status.checking = false; s.status = short(&error); }),
                                 }
@@ -571,7 +612,9 @@ impl Service {
                                 });
                                 match connect(&worker).await {
                                     Ok(new) => {
-                                        presence.parar();
+                                        // Antes de carregar a conta: com muitas capas, isso leva minutos.
+                                        presence.conta(Some(Heartbeat::da(&new)));
+                                        religar_jogo(&worker, &new, &mut vigiado, &mut achievement_task);
                                         index.clear();
                                         alinhar_jogador(&worker).await;
                                         load(&worker, &new, &mut index).await;
@@ -582,9 +625,6 @@ impl Service {
                                         // A conta entrou: o que ficou esperando vai agora.
                                         acordar(&mut pendentes);
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
-                                        if let Some(session) = session.as_ref() {
-                                            religar_jogo(&worker, session, &mut presence, jogando, &mut vigiado, &mut achievement_task);
-                                        }
                                     }
                                     Err(error) => {
                                         if crate::xbox_windows::falha_de_rede(&error.to_string()) {
@@ -638,6 +678,7 @@ impl Service {
                                 let Some(session) = session.as_ref() else { continue };
                                 let lista = crate::perfil::lista_do_jogo(&session.client, &session.xuid, title_id, x360).await;
                                 if lista.is_empty() { continue; }
+                                if let Some(g) = crate::g_estimado::da_lista(&lista) { crate::g_estimado::anotar(title_id, Some(g)); }
                                 let icones: Vec<String> = lista.iter().map(|c| c.icone.clone()).filter(|u| !u.is_empty()).collect();
                                 let atual = worker.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).perfil.clone();
                                 if let Some(atual) = atual {
@@ -807,42 +848,12 @@ impl Service {
                                  * usar a Vitrine inteira sem nunca ter
                                  * conectado o Xbox, e abrir um jogo não pode
                                  * virar uma reclamação por causa disso. */
-                                let Some(session) = session.as_ref() else {
+                                if session.is_none() && reconectar_em.is_none() {
                                     worker.publish(|s| {
                                         s.status =
                                             "conecte a conta do Xbox para aparecer jogando".into()
                                     });
-                                    continue;
-                                };
-
-                                /* JÁ NO AR, NADA A FAZER. Recriar a tarefa
-                                 * funcionaria — abortar e subir outra é barato
-                                 * — mas gastaria um POST de graça toda vez que
-                                 * o mesmo jogo fosse aberto duas vezes sem
-                                 * fechar no meio, e o serviço do Xbox conta
-                                 * requisição. */
-                                if presence.batendo() == Some(title_id) {
-                                    continue;
                                 }
-
-                                let batida = Heartbeat {
-                                    client: session.client.clone(),
-                                    xuid: session.xuid.clone(),
-                                };
-                                let mut dado = crate::presence::Dado::novo();
-                                /* A tarefa é criada no runtime desta thread e o
-                                 * `Vigia` guarda o cabo dela. Abortar é a única
-                                 * saída — ver o comentário do `Vigia` sobre
-                                 * largar um `JoinHandle`. */
-                                presence.comecar(
-                                    title_id,
-                                    tokio::spawn(crate::presence::laco(
-                                        batida,
-                                        title_id,
-                                        crate::presence::BASE_PERIOD,
-                                        move || dado.rolar(),
-                                    )),
-                                );
                             }
                             Command::PresenceStop => {
                                 /* AS CONQUISTAS DOS ÚLTIMOS SEGUNDOS: o Xbox só mostra a conquista
@@ -859,12 +870,6 @@ impl Service {
                                 }
                                 vigiado = None;
                                 jogando = None;
-                                /* PARAR DE BATER É O DESLIGAMENTO INTEIRO. Não
-                                 * há DELETE porque o DELETE do Xbox não tem
-                                 * escopo e apagaria a presença de tudo o que
-                                 * este xuid tenha registrado, inclusive de
-                                 * outro programa da máquina. */
-                                presence.parar();
                             }
                             pedido @ (Command::Achievements(_) | Command::AchievementsNamed(_)) => {
                                 let title_id = match pedido {
@@ -923,7 +928,7 @@ impl Service {
             })
             .expect("não consegui criar a thread do Xbox");
 
-        Self { commands, shared }
+        Self { commands, presenca, shared }
     }
 
     pub fn account_id(&self) -> String {
@@ -936,6 +941,11 @@ impl Service {
         match command {
             Command::IconesPerfil(urls) => baixar_icones_perfil(&self.shared, urls),
             command => {
+                match command {
+                    Command::PresenceStart { title_id } => self.presenca.jogo(Some(title_id)),
+                    Command::PresenceStop => self.presenca.jogo(None),
+                    _ => {}
+                }
                 let _ = self.commands.send(command);
             }
         }
@@ -1008,25 +1018,39 @@ fn checked_account_health(xuid: &str, profile: Option<&validate::ValidatedProfil
 /// conjunto inteiro; o lote não mudaria nada além de somar uma alocação de
 /// vetor a cada três minutos.
 ///
-/// O CLIENTE É CLONADO PARA DENTRO DA TAREFA porque a tarefa vive além do
-/// comando que a criou — ela sobrevive à volta do laço de comandos e só termina
-/// quando o jogo fecha. É `Arc`, então o clone é um contador.
+/// O cliente é clonado porque a presença vive fora da fila de comandos. É `Arc`, então o
+/// clone é um contador.
 struct Heartbeat {
     client: Arc<XboxClient>,
     xuid: String,
 }
 
-impl crate::presence::Batida for Heartbeat {
+impl Heartbeat {
+    fn da(session: &Session) -> Arc<Self> {
+        Arc::new(Self { client: session.client.clone(), xuid: session.xuid.clone() })
+    }
+}
+
+/// O erro do serviço, no que a presença precisa saber dele.
+fn falha_da_presenca(erro: xau_core::Error) -> crate::presence::Falha {
+    use crate::presence::Falha;
+    match &erro {
+        e if e.is_unauthorized() => Falha::Vencida,
+        xau_core::Error::HttpStatus { status, .. } if status.as_u16() == 403 => Falha::Recusada,
+        e => Falha::Rede(short(e)),
+    }
+}
+
+impl crate::presence::Conta for Heartbeat {
+    fn xuid(&self) -> &str { &self.xuid }
     fn bater(&self, title_id: u64) -> crate::presence::Futuro<'_> {
         // O serviço recebe o título como texto decimal, que é a forma em que
         // ele aparece em toda a API do Xbox.
         let title = title_id.to_string();
-        Box::pin(async move {
-            self.client
-                .send_heartbeat(&self.xuid, &title)
-                .await
-                .map_err(|error| error.to_string())
-        })
+        Box::pin(async move { self.client.send_heartbeat(&self.xuid, &title).await.map_err(falha_da_presenca) })
+    }
+    fn encerrar(&self) -> crate::presence::Futuro<'_> {
+        Box::pin(async move { self.client.stop_heartbeat(&self.xuid).await.map_err(falha_da_presenca) })
     }
 }
 
@@ -1321,6 +1345,36 @@ mod renovacao {
         });
     }
 
+    /// A fila do G estimado com a conta guardada, só leitura: três jogos, um passo de cada
+    /// vez, e o arquivo numa pasta à parte.
+    #[test]
+    #[ignore = "usa a conta guardada e fala com o Xbox"]
+    fn fila_do_g_estimado_de_verdade() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let xauth = crate::xbox_windows::renovar().await.unwrap().expect("sem conta guardada");
+            let (xauth, perfil) = xau_core::xbox::validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().unwrap();
+            let client = Arc::new(XboxClient::new(xau_core::xbox::client::XboxClientOptions { xauth, ..Default::default() }).unwrap());
+            let session = Session { client, xuid: perfil.xuid.unwrap() };
+            let pasta = std::env::temp_dir().join(format!("vitrine-g-{}", std::process::id()));
+            unsafe { std::env::set_var("LOCALAPPDATA", &pasta) };
+            let jogo = |title_id: u64, x360: bool| crate::perfil::Jogo { title_id, x360, total: 1, ..Default::default() };
+            let snapshot = Snapshot { perfil: Some(Arc::new(crate::perfil::Perfil { jogos: vec![jogo(1892245301, false), jogo(1297287142, true), jogo(2059211995, false)], ..Default::default() })), ..Default::default() };
+            let shared = Arc::new(Shared { rt: Mutex::new(None), icones: Mutex::new(None), version: AtomicU64::new(0), snapshot: Mutex::new(snapshot), notifications: Default::default(), ponte: Default::default() });
+            assert!(passo_do_g(&shared, None, true, false).is_none(), "sem conta, nada");
+            assert!(passo_do_g(&shared, Some(&session), false, false).is_none(), "com um jogo aberto, nada");
+            for _ in 0..3 {
+                passo_do_g(&shared, Some(&session), true, false).unwrap().unwrap().await.unwrap();
+            }
+            assert!(passo_do_g(&shared, Some(&session), true, false).is_none(), "a fila acabou");
+            println!("{:?}", crate::g_estimado::atuais());
+            assert_eq!(crate::g_estimado::atuais().len(), 3);
+            assert!(shared.version.load(Ordering::Acquire) > 0, "a tela foi avisada");
+            assert!(pasta.join("Vitrine").join("g-estimado.json").is_file());
+            let _ = std::fs::remove_dir_all(pasta);
+        });
+    }
+
     /// AO VIVO, SÓ LÊ: entra com a conta guardada, renova a sessão e confere que ela
     /// continua a mesma conta e com o caminho das conquistas por eventos. Não destranca
     /// nada. `cargo test --bin vitrine renovacao -- --ignored --nocapture`.
@@ -1576,22 +1630,15 @@ fn vigiar_titulo(
 /// Quanto o vigia do título segue depois de o jogo fechar (o `DESPEDIDA` do main.rs).
 const DESPEDIDA_DO_VIGIA: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// A sessão acabou de entrar (ou trocou de conta) com um jogo aberto: liga a presença e o
-/// vigia de conquistas dele nela. LINHA DE BASE NOVA: a conta pode ser outra, e com a
+/// A sessão acabou de entrar (ou trocou de conta) com um jogo aberto: liga nela o vigia de
+/// conquistas dele. LINHA DE BASE NOVA: a conta pode ser outra, e com a
 /// linha da conta de antes o histórico desta viraria aviso.
 fn religar_jogo(
     worker: &Arc<Shared>,
     session: &Session,
-    presence: &mut crate::presence::Vigia<tokio::task::JoinHandle<()>>,
-    jogando: Option<u64>,
     vigiado: &mut Option<(u64, Arc<Mutex<crate::achievement_watch::Delta>>)>,
     achievement_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
-    if let Some(title_id) = jogando {
-        let batida = Heartbeat { client: session.client.clone(), xuid: session.xuid.clone() };
-        let mut dado = crate::presence::Dado::novo();
-        presence.comecar(title_id, tokio::spawn(crate::presence::laco(batida, title_id, crate::presence::BASE_PERIOD, move || dado.rolar())));
-    }
     if let Some(task) = achievement_task.take() { task.abort(); }
     if let Some((title_id, delta)) = vigiado.as_mut() {
         *delta = Arc::default();
@@ -1698,6 +1745,41 @@ fn do_titulo(a: &xau_core::models::Achievement, title_id: u64) -> bool {
     a.title_associations.is_empty() || a.title_associations.iter().any(|t| t.id.as_deref() == Some(id.as_str()))
 }
 
+/// Um passo da fila do G estimado. `None`: nada a fazer agora (sem conta, ocupado com outra coisa
+/// ou fila vazia). `Some(None)`: a pergunta anterior ainda não voltou.
+fn passo_do_g(shared: &Arc<Shared>, session: Option<&Session>, livre: bool, perguntando: bool) -> Option<Option<tokio::task::JoinHandle<()>>> {
+    let perfil = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).perfil.clone()?;
+    if crate::g_estimado::absorver(&perfil) { shared.publish(|_| {}); }
+    if perguntando { return Some(None); }
+    let alvo = session.filter(|_| livre).and_then(|s| Some((s, crate::g_estimado::proximo(&perfil)?)));
+    let Some((session, (title_id, x360))) = alvo else {
+        if crate::g_estimado::guardar(true) { levar_porcentagens(shared); }
+        return None;
+    };
+    let (client, xuid, shared) = (session.client.clone(), session.xuid.clone(), shared.clone());
+    Some(Some(tokio::spawn(async move {
+        let lista = crate::perfil::lista_do_jogo(&client, &xuid, title_id, x360).await;
+        // Vazia: a rede caiu ou o Xbox não respondeu. Mais tarde, de novo.
+        if lista.is_empty() { return crate::g_estimado::falhou(title_id); }
+        crate::g_estimado::chegou(title_id, &lista);
+        if crate::g_estimado::guardar(false) { levar_porcentagens(&shared); }
+    })))
+}
+
+/// Avisa a tela, com as porcentagens da fila já nas listas do perfil (e no arquivo dele).
+fn levar_porcentagens(shared: &Arc<Shared>) {
+    if !crate::g_estimado::tem_porcentagens() { return shared.publish(|_| {}); }
+    let mudou = std::cell::Cell::new(false);
+    shared.publish(|s| {
+        let Some(p) = &s.perfil else { return };
+        let mut novo = (**p).clone();
+        if crate::g_estimado::completar(&mut novo) { s.perfil = Some(Arc::new(novo)); mudou.set(true); }
+    });
+    if !mudou.get() { return; }
+    let perfil = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).perfil.clone();
+    if let Some(p) = perfil { crate::perfil::guardar(&p); }
+}
+
 /// As conquistas de um título, só as que são dele.
 fn do_titulo_lista(list: Vec<xau_core::models::Achievement>, title_id: u64) -> Vec<Achievement> {
     list.into_iter().filter(|a| do_titulo(a, title_id)).map(map_achievement).collect()
@@ -1712,10 +1794,11 @@ fn map_achievement(a: xau_core::models::Achievement) -> Achievement {
         .and_then(|r|r.value.as_deref()).and_then(|v|v.parse().ok()).unwrap_or(0);
     let icon_url = a.media_assets.iter().find(|m|m.ty.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Icon")) && m.url.is_some())
         .or_else(||a.media_assets.iter().find(|m|m.url.is_some())).and_then(|m|m.url.clone()).unwrap_or_default();
+    let raridade = a.rarity.as_ref().and_then(|r| r.current_percentage.as_deref()).and_then(|p| p.parse().ok());
     let unlocked_on = if unlocked { a.progression.as_ref().and_then(|p|p.time_unlocked.as_deref())
         .map(crate::perfil::dia_local).unwrap_or_default() } else { String::new() };
     Achievement { id:a.id, name:a.name, description:a.description.unwrap_or_default(),
-        unlocked, unlocked_on, gamerscore, secret:a.is_secret && !unlocked, icon_url }
+        unlocked, unlocked_on, gamerscore, secret:a.is_secret && !unlocked, icon_url, raridade }
 }
 
 /// Os nomes em inglês das conquistas de um jogo da Steam (`apiname` → info), guardados na
@@ -2493,31 +2576,111 @@ fn unique_achievement_names(list: &[Achievement]) -> std::collections::HashMap<S
 mod bridge_regressions {
     use super::*;
 
-    /// A conta que entra com o jogo já aberto liga a presença e o vigia dele, com linha de
+    /// O 403 é da conta, o 401 é do token, e o resto passa.
+    #[test]
+    fn cada_erro_do_xbox_tem_a_espera_dele() {
+        use crate::presence::Falha;
+        let http = |n: u16| xau_core::Error::HttpStatus { status: reqwest::StatusCode::from_u16(n).unwrap(), body: String::new() };
+        assert_eq!(falha_da_presenca(http(403)), Falha::Recusada);
+        assert_eq!(falha_da_presenca(http(401)), Falha::Vencida);
+        assert_eq!(falha_da_presenca(xau_core::Error::Unauthorized), Falha::Vencida);
+        assert!(matches!(falha_da_presenca(http(503)), Falha::Rede(_)));
+    }
+
+    /// AO VIVO: só o pedido de encerrar, sem dizer jogo nenhum antes. Diz se o Xbox o aceita.
+    #[test]
+    #[ignore = "usa a conta de PC Windows guardada e fala com o Xbox"]
+    fn o_fim_da_presenca_e_aceito_pelo_xbox() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let xauth = crate::xbox_windows::renovar().await.unwrap().expect("sem conta guardada");
+            let (token, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().expect("token recusado");
+            let (client, _) = cliente_da_sessao(token).await.unwrap();
+            let conta = Heartbeat { client: Arc::new(client), xuid: perfil.xuid.unwrap() };
+            let fim = crate::presence::Conta::encerrar(&conta).await;
+            println!("encerrar sem presença no ar: {fim:?}");
+            fim.unwrap();
+        });
+    }
+
+    /// AO VIVO, pelo caminho do aplicativo (`presence::manter`): abre o último jogo da conta, lê o
+    /// perfil, fecha e lê de novo. O perfil mostra o jogo por uns vinte segundos.
+    #[test]
+    #[ignore = "mostra um jogo no perfil de verdade"]
+    fn a_presenca_aparece_e_some_do_perfil() {
+        assert!(std::env::var_os("VITRINE_PRESENCA_AO_VIVO").is_some(), "este teste aparece no perfil; ligue VITRINE_PRESENCA_AO_VIVO");
+        use std::time::{Duration, Instant};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let xauth = crate::xbox_windows::renovar().await.unwrap().expect("sem conta guardada");
+            let (token, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().expect("token recusado");
+            let xuid = perfil.xuid.unwrap();
+            let (client, _) = cliente_da_sessao(token.clone()).await.unwrap();
+            let lista = client.get_games_list(&xuid).await.unwrap();
+            let (id, nome) = lista.titles.iter().find_map(|t| t.title_id.clone().zip(t.name.clone())).unwrap();
+            println!("jogo: {nome} ({id})");
+            let leitor = reqwest::Client::new();
+            let inicio = Instant::now();
+            // O estado e os títulos em primeiro plano; nada da conta é impresso.
+            let ler = |quando: &'static str| { let (leitor, token, xuid) = (&leitor, &token, &xuid); async move {
+                let r = leitor.get(format!("https://userpresence.xboxlive.com/users/xuid({xuid})?level=all"))
+                    .header("Authorization", token).header("x-xbl-contract-version", "3").header("Accept", "application/json").header("Accept-Language", "en-US")
+                    .timeout(Duration::from_secs(15)).send().await;
+                let v: serde_json::Value = match r { Ok(r) => r.json().await.unwrap_or_default(), Err(e) => { println!("leitura falhou: {e}"); return None; } };
+                let titulos: Vec<String> = v["devices"].as_array().into_iter().flatten()
+                    .flat_map(|d| d["titles"].as_array().into_iter().flatten())
+                    .map(|t| format!("{} [{}]", t["name"].as_str().unwrap_or("?"), t["id"].as_str().unwrap_or("?"))).collect();
+                let estado = v["state"].as_str().unwrap_or("?").to_string();
+                println!("{:5.1}s {quando}: {estado} {titulos:?} último: {}", inicio.elapsed().as_secs_f32(), v["lastSeen"]["titleName"]);
+                // Leitura que falhou não conta como "sumiu".
+                (estado != "?").then(|| titulos.join("|"))
+            }};
+            ler("antes").await;
+            let (presenca, quer) = crate::presence::Presenca::nova();
+            let mut dado = crate::presence::Dado::novo();
+            let tarefa = tokio::spawn(crate::presence::manter(quer, crate::presence::BASE_PERIOD, move || dado.rolar(), move |a| println!("{:5.1}s aviso: {a:?}", inicio.elapsed().as_secs_f32())));
+            presenca.conta(Some(Arc::new(Heartbeat { client: Arc::new(client), xuid: xuid.clone() })));
+            presenca.jogo(id.parse().ok());
+            let mut apareceu = false;
+            for espera in [3, 7, 10] {
+                tokio::time::sleep(Duration::from_secs(espera)).await;
+                apareceu |= ler("aberto").await.is_some_and(|t| t.contains(&format!("[{id}]")));
+            }
+            presenca.jogo(None);
+            let mut sumiu = false;
+            for espera in [3, 7, 15] {
+                tokio::time::sleep(Duration::from_secs(espera)).await;
+                sumiu = ler("fechado").await.is_some_and(|t| !t.contains(&format!("[{id}]")));
+            }
+            drop(presenca);
+            tarefa.await.unwrap();
+            println!("APARECEU: {apareceu} · SUMIU: {sumiu}");
+            assert!(apareceu && sumiu);
+        });
+    }
+
+    /// A conta que entra com o jogo já aberto liga o vigia dele, com linha de
     /// base nova; sem jogo, nada liga. Nada sai para a rede: as tarefas nascem num runtime
     /// de uma thread que nunca chega a rodá-las.
     #[test]
-    fn a_conta_que_entra_com_o_jogo_aberto_liga_presenca_e_vigia() {
+    fn a_conta_que_entra_com_o_jogo_aberto_liga_o_vigia() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let (session, worker) = (sessao_de_teste(), trabalhador_de_teste());
-            let mut presence = crate::presence::Vigia::new();
             let mut tarefa = None;
             let mut vigiado = None;
-            religar_jogo(&worker, &session, &mut presence, None, &mut vigiado, &mut tarefa);
-            assert!(presence.batendo().is_none() && tarefa.is_none(), "sem jogo aberto, nada liga");
+            religar_jogo(&worker, &session, &mut vigiado, &mut tarefa);
+            assert!(tarefa.is_none(), "sem jogo aberto, nada liga");
 
             let velha: Arc<Mutex<crate::achievement_watch::Delta>> = Arc::default();
             velha.lock().unwrap().observe([("a".to_string(), true)]);
             vigiado = Some((42, velha.clone()));
-            religar_jogo(&worker, &session, &mut presence, Some(42), &mut vigiado, &mut tarefa);
-            assert_eq!(presence.batendo(), Some(42), "a presença do jogo aberto liga");
+            religar_jogo(&worker, &session, &mut vigiado, &mut tarefa);
             assert!(tarefa.is_some(), "o vigia do título liga");
             let (titulo, nova) = vigiado.clone().unwrap();
             assert_eq!(titulo, 42);
             assert!(!Arc::ptr_eq(&nova, &velha), "linha de base nova: a conta pode ser outra");
             if let Some(t) = tarefa.take() { t.abort(); }
-            presence.parar();
         });
     }
 

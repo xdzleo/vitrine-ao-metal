@@ -790,7 +790,7 @@ fn nome_do_signatario(arquivo: &Path) -> Option<String> {
 /* Baixar e rodar                                                     */
 /* ------------------------------------------------------------------ */
 
-fn baixar(url: &str, destino: &Path, parar: &AtomicBool, passo: &dyn Fn(f32)) -> Result<(), String> {
+pub(crate) fn baixar(url: &str, destino: &Path, parar: &AtomicBool, passo: &dyn Fn(f32)) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("sem rede ({e})"))?;
     rt.block_on(async {
         use std::io::Write;

@@ -70,6 +70,8 @@ impl Default for Party {
 
 impl Party {
     fn abrir(&mut self) -> Result<(), String> {
+        // Um teste nunca abre a party de verdade.
+        if cfg!(test) { return Err("teste".into()); }
         if let Some((f, _)) = self.filho.as_mut() {
             if f.try_wait().ok().flatten().is_none() {
                 return Ok(());

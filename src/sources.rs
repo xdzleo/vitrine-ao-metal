@@ -125,7 +125,7 @@ fn match_saved(pending: &[String], file_stem: &str) -> Option<usize> {
     })
 }
 
-fn downloads_folder() -> Option<PathBuf> {
+pub(crate) fn downloads_folder() -> Option<PathBuf> {
     use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
     unsafe {
         let value = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
@@ -404,6 +404,22 @@ pub fn clipboard_url() -> Option<String> {
 
 /// Põe texto na área de transferência. `false` se o Windows recusar.
 pub fn set_clipboard_text(text: &str) -> bool {
+    // Um teste nunca mexe no que a pessoa copiou.
+    #[cfg(test)]
+    { COPIADO.with(|c| *c.borrow_mut() = text.to_string()); return true; }
+    #[cfg(not(test))]
+    escreve_copiado(text)
+}
+
+/// Aberta sem janela, a área de transferência não barra outra parte do próprio programa: uma
+/// podia esvaziá-la enquanto a outra ainda lia.
+static AREA_DE_TRANSFERENCIA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+thread_local! { static COPIADO: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+
+#[cfg_attr(test, allow(dead_code))]
+fn escreve_copiado(text: &str) -> bool {
+    let _uma = AREA_DE_TRANSFERENCIA.lock().unwrap_or_else(|e| e.into_inner());
     use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -431,6 +447,15 @@ pub fn set_clipboard_text(text: &str) -> bool {
 /// não é um endereço. Deixar a filtragem com quem chama é o que permite os dois
 /// usos sem duas cópias da mesma dança com a API do Windows.
 pub fn clipboard_text() -> Option<String> {
+    #[cfg(test)]
+    return Some(COPIADO.with(|c| c.borrow().trim().to_string())).filter(|t| !t.is_empty());
+    #[cfg(not(test))]
+    le_copiado()
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn le_copiado() -> Option<String> {
+    let _uma = AREA_DE_TRANSFERENCIA.lock().unwrap_or_else(|e| e.into_inner());
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, OpenClipboard,
@@ -490,16 +515,18 @@ pub struct Entry {
     pub options: Vec<DownloadOption>,
     /// O identificador da Steam quando o nome casou; zero quando não.
     pub appid: u32,
-    /// A plataforma da primeira opção que diz uma ("ps2"); vazia nas de PC.
+    /// A plataforma do cartão, como a fonte diz ("ps2"); vazia nos de PC. Todas as opções
+    /// são dela.
     pub platform: String,
 }
 
 impl Entry {
-    /// Alguma fonte tem a versão de PC. Um cartão junta as versões de todas as fontes, e
-    /// uma só de console bastava para o Half-Life 2 sumir do Catálogo.
-    pub fn tem_pc(&self) -> bool {
-        let pc = |p: &str| crate::library::console_do_codigo(p).is_empty();
-        pc(&self.platform) || self.options.iter().any(|o| pc(&o.platform))
+    pub fn de_pc(&self) -> bool {
+        self.console().is_empty()
+    }
+    /// O console do cartão, com o nome da Biblioteca; vazio nos de PC.
+    pub fn console(&self) -> &'static str {
+        crate::library::console_do_codigo(&self.platform)
     }
 }
 
@@ -536,21 +563,40 @@ pub fn best_uri(uris: &[String]) -> Option<String> {
 /// várias fontes (ou várias vezes na mesma) vira UM cartão com várias opções.
 /// A chave é o identificador da Steam quando o nome casa; sem casamento, o
 /// nome limpo (sem versão, edição e etiqueta de repack).
+///
+/// E UM CARTÃO POR CONSOLE. Com todos num só, o "God of War" era um cartão "de PS5" com a
+/// capa do jogo de 2018 e as versões de PS2, PS3, PS4 e PC misturadas nas opções: o filtro
+/// do PS2 não o mostrava, e baixar pelo Catálogo podia trazer o de outro aparelho.
 pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) -> Vec<Entry> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
     for source in sources {
         for download in source.usable() {
             let Some(uri) = best_uri(&download.uris) else { continue };
-            let appid = steam.and_then(|index| index.find(&download.title));
             /* O NOME DO CARTÃO SEM O QUE AS FONTES PÕEM NA FRENTE: "5749 - Solatorobo" virava
              * um cartão chamado "5749", e "[PS VR] Arca's Path VR" ficava com a etiqueta. */
             let sem_frente = crate::steam::sem_prefixo(&download.title);
             let cleaned = crate::steam::strip_repack_noise(sem_frente.as_deref().unwrap_or(&download.title));
+            let cleaned = crate::steam::artigo_na_frente(cleaned.trim()).unwrap_or(cleaned);
+            let console = crate::library::console_do_codigo(&download.platform);
+            // "Outros consoles" são vários: cada código é um.
+            let console = if console == "Outros consoles" { download.platform.trim() } else { console };
+            /* NO CONSOLE, O SUBTÍTULO FAZ PARTE DO NOME ("Pokemon - Ruby Version"): cortado no
+             * traço, a série inteira virava um cartão só, com o Ocarina e o Majora's Mask
+             * dentro do mesmo "Legend of Zelda, The". */
+            let cleaned = if console.is_empty() { cleaned } else { crate::steam::nome_de_console(&download.title) };
             let cleaned = cleaned.trim();
+            /* O NÚMERO E O NOME DA STEAM só valem para PC e console de agora; e, com
+             * subtítulo, só quando a Steam tem o nome inteiro. */
+            let appid = steam.filter(|_| console.is_empty() || crate::library::console_de_agora(console)).and_then(|index| {
+                let id = index.find(&download.title)?;
+                let inteiro = console.is_empty() || !cleaned.contains(" - ")
+                    || index.name(id).is_some_and(|n| crate::steam::chave(n) == crate::steam::chave(cleaned));
+                inteiro.then_some(id)
+            });
             let key = match appid {
-                Some(id) => format!("steam:{id}"),
-                None => format!("nome:{}", crate::steam::normalize(cleaned)),
+                Some(id) => format!("{console}|steam:{id}"),
+                None => format!("{console}|nome:{}", crate::steam::normalize(cleaned)),
             };
             let option = DownloadOption {
                 source_name: source.name.clone(),
@@ -562,13 +608,13 @@ pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) ->
             };
             match groups.get_mut(&key) {
                 Some(entry) => {
-                    if entry.platform.is_empty() { entry.platform = option.platform.clone(); }
                     entry.options.push(option)
                 }
                 None => {
                     let title = appid
                         .and_then(|id| steam.and_then(|index| index.name(id)))
-                        .map(str::to_string)
+                        // Há nomes na Steam com espaço na ponta: o cartão ia para o alto da lista.
+                        .map(|nome| nome.trim().to_string())
                         .unwrap_or_else(|| if cleaned.is_empty() { download.title.clone() } else { cleaned.to_string() });
                     groups.insert(
                         key.clone(),
@@ -1394,20 +1440,7 @@ fn publish_cached(
      * jogo aparece em várias fontes e às vezes várias vezes na mesma. A arte
      * vem do catálogo da Steam, casada pelo nome; sem casamento, degradê. */
     let mut titles = group_by_game(&sources, steam);
-    // Quem a Steam não casou tenta a caixa do LaunchBox (ver launchbox.rs).
-    if titles.iter().any(|t| t.cover_url.is_empty()) {
-        if let Some(caixas) = crate::launchbox::Index::load(catalogue.root()) {
-            for t in titles.iter_mut().filter(|t| t.cover_url.is_empty()) {
-                if let Some(url) = t.options.first().and_then(|o| caixas.cover(&o.title)).or_else(|| caixas.cover(&t.title)) {
-                    t.cover_url = url;
-                }
-            }
-        }
-    }
-    /* SWITCH 2: o nome sozinho casa com o jogo antigo de mesmo nome (o Ocarina
-     * vinha com a arte do N64). A ordem: a caixa de Switch 2 do LaunchBox (em pé,
-     * como o cartão), a imagem da Nintendo (quadrada) e só então o que o nome casou. */
-    aplicar_capas_switch_2(&mut titles, catalogue.root());
+    por_as_capas(&mut titles, catalogue.root());
 
     let total = titles.len();
     shared.publish(move |s| {
@@ -1419,6 +1452,37 @@ fn publish_cached(
             format!("{total} no catálogo")
         };
     });
+}
+
+/// A capa de quem a Steam não casou, e a certa dos jogos de Switch 2.
+fn por_as_capas(titles: &mut [Entry], raiz: &std::path::Path) {
+    /* O JOGO DE CONSOLE, a caixa daquele console. Vem antes do índice geral, que casa só o
+     * nome e prefere a versão de PC. */
+    if titles.iter().any(|t| t.cover_url.is_empty() && !t.de_pc()) {
+        if let Some(caixas) = crate::launchbox::Consoles::load(raiz) {
+            for t in titles.iter_mut().filter(|t| t.cover_url.is_empty() && !t.de_pc()) {
+                // As opções são o mesmo jogo escrito de jeitos diferentes; três bastam.
+                let achada = std::iter::once(t.title.as_str()).chain(t.options.iter().take(3).map(|o| o.title.as_str()))
+                    .find_map(|nome| caixas.cover(nome, &t.platform));
+                if let Some(url) = achada { t.cover_url = url; }
+            }
+        }
+    }
+    // Quem a Steam não casou tenta a caixa do LaunchBox (ver launchbox.rs).
+    if titles.iter().any(|t| t.cover_url.is_empty()) {
+        if let Some(caixas) = crate::launchbox::Index::load(raiz) {
+            for t in titles.iter_mut().filter(|t| t.cover_url.is_empty()) {
+                let achada = if t.de_pc() { t.options.first().and_then(|o| caixas.cover(&o.title)).or_else(|| caixas.cover(&t.title)) } else { caixas.cover_de_console(&t.title) };
+                if let Some(url) = achada {
+                    t.cover_url = url;
+                }
+            }
+        }
+    }
+    /* SWITCH 2: o nome sozinho casa com o jogo antigo de mesmo nome (o Ocarina
+     * vinha com a arte do N64). A ordem: a caixa de Switch 2 do LaunchBox (em pé,
+     * como o cartão), a imagem da Nintendo (quadrada) e só então o que o nome casou. */
+    aplicar_capas_switch_2(titles, raiz);
 }
 
 #[cfg(test)]
@@ -1617,7 +1681,10 @@ async fn procurar_na_loja(
             .titles
             .iter()
             .filter(|e| e.appid == 0 && e.cover_url.is_empty())
-            .filter_map(|e| e.options.first().map(|o| (!e.platform.is_empty() && e.platform != "pc", o.title.clone())))
+            // Console de antes não se pergunta: a loja só tem o jogo de PC de mesmo nome. Eram
+            // milhares de pedidos, um a cada 1,6 s, na frente dos que valem.
+            .filter(|e| e.de_pc() || crate::library::console_de_agora(e.console()))
+            .filter_map(|e| e.options.first().map(|o| (!e.de_pc(), o.title.clone())))
             .filter(|(_, t)| match buscas.get(t) {
                 None => true,
                 Some(v) => v[0].as_u64() == Some(0) && v.get(2).and_then(serde_json::Value::as_u64) != Some(BUSCA_VERSAO),
@@ -1771,7 +1838,7 @@ fn aplicar_capas_switch_2(titles: &mut [Entry], raiz: &std::path::Path) {
 
 /// Jogo de Switch 2 numa fonte: o pacote vem marcado `[NUP]`, o formato do console.
 fn e_switch_2(t: &Entry) -> bool {
-    t.options.iter().any(|o| o.title.to_ascii_uppercase().contains("[NUP]"))
+    t.console() == "Nintendo Switch 2" || t.options.iter().any(|o| o.title.to_ascii_uppercase().contains("[NUP]"))
 }
 
 /// Nome do jogo -> capa do Switch 2 na Nintendo ("" = a Nintendo não tem).
@@ -1834,6 +1901,8 @@ async fn capas_e_busca(
     let faltam = {
         let snapshot = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         snapshot.titles.iter().any(|t| t.cover_url.is_empty())
+            // O índice das caixas de console é novo: quem já tem o geral ainda não o tem.
+            || (!crate::launchbox::consoles_path(catalogue.root()).is_file() && snapshot.titles.iter().any(|t| !t.de_pc()))
     };
     if faltam && crate::launchbox::stale(catalogue.root()) {
         shared.publish(|s| s.working = true);
@@ -2327,6 +2396,24 @@ fn auditoria_das_capas() {
     println!("fontes {} | jogos {} | casados {} | com capa no cache {}", sources.len(), games.len(), games.iter().filter(|g| g.appid != 0).count(), com_capa);
 }
 
+/// O retrato dos jogos de console das fontes, com a capa que cada um leva: `VITRINE_PERFIL`
+/// (uma pasta da Vitrine, só lida) e `VITRINE_AUDITORIA` (um JSON por linha).
+#[cfg(test)]
+#[test]
+#[ignore = "VITRINE_PERFIL e VITRINE_AUDITORIA"]
+fn auditoria_dos_consoles() {
+    use std::io::Write;
+    let perfil = std::path::PathBuf::from(std::env::var_os("VITRINE_PERFIL").unwrap());
+    let mut titulos = auditoria_titulos(&perfil);
+    por_as_capas(&mut titulos, &perfil);
+    let cache = crate::covers::Cache::at(perfil.join("capas"));
+    let mut saida = std::io::BufWriter::new(std::fs::File::create(std::env::var_os("VITRINE_AUDITORIA").unwrap()).unwrap());
+    for t in &titulos {
+        let opcoes: Vec<_> = t.options.iter().map(|o| serde_json::json!([o.platform, o.title])).collect();
+        writeln!(saida, "{}", serde_json::json!({"t": t.title, "p": t.platform, "a": t.appid, "c": t.cover_url, "tem": cache.has(&t.cover_url), "o": opcoes})).unwrap();
+    }
+}
+
 /// Um jogo, várias fontes: vira UM cartão com o nome e a capa da Steam e uma
 /// opção por repack, na ordem das fontes. Sem casamento, o nome limpo agrupa.
 #[cfg(test)]
@@ -2349,13 +2436,52 @@ fn same_game_from_many_sources_becomes_one_card_with_options() {
     let indie = games.iter().find(|g| g.title == "Jogo Indie Sem Steam").unwrap();
     assert!(indie.cover_url.is_empty());
     assert_eq!(indie.options.len(), 2);
-    assert!(hk.tem_pc());
+    assert!(hk.de_pc());
     let console = |de: &str| Source::parse(format!(r#"{{"name":"{de}","downloads":[{{"title":"Hollow Knight","platform":"ns","uris":["https://gofile.io/d/y"]}}]}}"#).as_bytes()).unwrap();
     let so_switch = group_by_game(&[console("A")], Some(&index));
-    assert_eq!((so_switch[0].platform.as_str(), so_switch[0].tem_pc()), ("ns", false));
+    assert_eq!((so_switch[0].platform.as_str(), so_switch[0].de_pc()), ("ns", false));
     let pc = Source::parse(br#"{"name":"B","downloads":[{"title":"Hollow Knight v1.5","uris":["https://gofile.io/d/z"]}]}"#).unwrap();
     let os_dois = group_by_game(&[console("A"), pc], Some(&index));
-    assert_eq!((os_dois.len(), os_dois[0].platform.as_str(), os_dois[0].tem_pc()), (1, "ns", true));
+    assert_eq!(os_dois.iter().map(|e| (e.platform.as_str(), e.options.len())).collect::<Vec<_>>(), [("ns", 1), ("", 1)], "um cartão para cada, com o download dele");
+}
+
+/// O God of War das fontes: o de PC, o de PS2 e o de PS5 são três cartões. Só os de agora
+/// levam a capa e o número da Steam; o de PS2 leva a caixa do PS2.
+#[cfg(test)]
+#[test]
+fn cada_console_tem_o_cartao_e_a_capa_dele() {
+    let index = crate::steam::Index::parse(br#"[{"appid":1593500,"name":"God of War"}]"#).unwrap();
+    let fonte = Source::parse(br#"{"name":"A","downloads":[
+        {"title":"God of War","platform":"ps5","uris":["https://gofile.io/d/1"]},
+        {"title":"God of War v1.0 [FitGirl Repack]","uris":["https://gofile.io/d/2"]},
+        {"title":"God of War [ENG|NTSC]","platform":"ps2","uris":["https://gofile.io/d/3"]},
+        {"title":"GOD OF WAR [RUS|PAL]","platform":"PS2","uris":["https://gofile.io/d/4"]},
+        {"title":"Aladdin (USA)","platform":"snes","uris":["https://gofile.io/d/5"]},
+        {"title":"Aladdin (Asia) (Pirate)","platform":"nes","uris":["https://gofile.io/d/6"]},
+        {"title":"Legend of Zelda, The - Majora's Mask (USA)","platform":"n64","uris":["https://gofile.io/d/7"]},
+        {"title":"Legend of Zelda, The - Ocarina of Time (USA) (Rev 2)","platform":"n64","uris":["https://gofile.io/d/8"]},
+        {"title":"Legend of Zelda, The - Ocarina of Time (Europe)","platform":"n64","uris":["https://gofile.io/d/9"]},
+        {"title":"God of War - Ragnarok [NSZ]","platform":"ps4","uris":["https://gofile.io/d/10"]}]}"#).unwrap();
+    let mut jogos = group_by_game(&[fonte], Some(&index));
+    let de = |jogos: &[Entry], console: &str| jogos.iter().find(|j| j.console() == console).cloned().unwrap();
+    assert_eq!(jogos.len(), 8, "{:?}", jogos.iter().map(|j| &j.title).collect::<Vec<_>>());
+    let n64: Vec<_> = jogos.iter().filter(|j| j.console() == "Nintendo 64").map(|j| (j.title.as_str(), j.options.len())).collect();
+    assert_eq!(n64, [("The Legend of Zelda - Majora's Mask", 1), ("The Legend of Zelda - Ocarina of Time", 2)]);
+    assert_eq!((de(&jogos, "PlayStation 4").appid, de(&jogos, "PlayStation 4").title.as_str()), (0, "God of War - Ragnarok"), "o subtítulo é outro jogo");
+    assert_eq!((de(&jogos, "").appid, de(&jogos, "PlayStation 5").appid), (1593500, 1593500));
+    let ps2 = de(&jogos, "PlayStation 2");
+    assert_eq!((ps2.appid, ps2.options.len(), ps2.cover_url.as_str()), (0, 2, ""));
+    let raiz = std::env::temp_dir().join(format!("vitrine-capas-console-{}", std::process::id()));
+    std::fs::create_dir_all(&raiz).unwrap();
+    std::fs::write(crate::launchbox::consoles_path(&raiz), "Sony Playstation 2\tgodofwar\tps2.jpg\nSuper Nintendo Entertainment System\taladdin\tsnes.jpg\n").unwrap();
+    std::fs::write(crate::launchbox::index_path(&raiz), "godofwar\tgeral.jpg\naladdin\tmega.jpg\nthelegendofzelda\tserie.jpg\n").unwrap();
+    por_as_capas(&mut jogos, &raiz);
+    assert!(de(&jogos, "PlayStation 2").cover_url.ends_with("/ps2.jpg"));
+    assert!(de(&jogos, "Super Nintendo").cover_url.ends_with("/snes.jpg"));
+    assert!(de(&jogos, "PlayStation 5").cover_url.contains("1593500"));
+    assert!(de(&jogos, "NES").cover_url.ends_with("/mega.jpg"), "sem caixa no console dele: a do mesmo jogo noutro");
+    assert_eq!(de(&jogos, "Nintendo 64").cover_url, "", "a capa da série não é a do jogo");
+    let _ = std::fs::remove_dir_all(&raiz);
 }
 
 #[cfg(test)]

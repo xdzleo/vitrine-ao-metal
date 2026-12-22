@@ -50,7 +50,7 @@ pub(crate) fn documentos() -> Option<PathBuf> {
 /// que o Tungsten instala); sem ele, em Documentos\Xenia, que é onde fica o Xenia que a pessoa
 /// instalou por conta própria (e que o Tungsten não muda). Antes só a pasta do executável era
 /// olhada, e esse Xenia nunca dava aviso nem lista de conquistas.
-fn raiz_xenia(dir: &Path) -> PathBuf {
+pub(crate) fn raiz_xenia(dir: &Path) -> PathBuf {
     if dir.join("portable.txt").is_file() {
         return dir.to_path_buf();
     }
@@ -60,7 +60,7 @@ fn raiz_xenia(dir: &Path) -> PathBuf {
 /// O `dev_hdd0` do RPCS3: ao lado do executável, a não ser que o `config/vfs.yml` diga outro
 /// lugar. MUITA GENTE O MUDA DE DISCO (os jogos instalados moram nele), e os troféus iam junto:
 /// a pasta ao lado do executável ficava vazia, sem aviso e sem lista.
-fn dev_hdd0(dir: &Path) -> PathBuf {
+pub(crate) fn dev_hdd0(dir: &Path) -> PathBuf {
     let padrao = dir.join("dev_hdd0");
     let Some(texto) = ["config/vfs.yml", "vfs.yml"].iter().find_map(|n| std::fs::read_to_string(dir.join(n)).ok()) else {
         return padrao;

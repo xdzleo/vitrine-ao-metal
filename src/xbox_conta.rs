@@ -66,6 +66,8 @@ mod presenca {
     #[test]
     #[ignore = "usa a conta guardada e fala com o Xbox"]
     fn a_presenca_aceita_o_login_por_codigo() {
+        // MOSTRA UM JOGO NO PERFIL DE VERDADE, para os amigos: só com este pedido explícito.
+        assert!(std::env::var_os("VITRINE_PRESENCA_AO_VIVO").is_some(), "este teste aparece no perfil; ligue VITRINE_PRESENCA_AO_VIVO");
         use xau_core::oauth::{consts, AuthSession, DeviceCodeFlow, XboxSignedClient};
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {

@@ -576,6 +576,8 @@ mod tests {
     #[test]
     #[ignore = "usa a conta de PC Windows guardada e fala com o Xbox"]
     fn a_presenca_aparece_no_perfil() {
+        // MOSTRA UM JOGO NO PERFIL DE VERDADE, para os amigos: só com este pedido explícito.
+        assert!(std::env::var_os("VITRINE_PRESENCA_AO_VIVO").is_some(), "este teste aparece no perfil; ligue VITRINE_PRESENCA_AO_VIVO");
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let mut conta = super::ler().unwrap().expect("sem conta de PC Windows guardada");
@@ -615,6 +617,8 @@ mod tests {
     #[test]
     #[ignore = "usa a conta de PC Windows guardada e fala com o Xbox"]
     fn a_presenca_aceita_a_conta_de_pc_windows() {
+        // MOSTRA UM JOGO NO PERFIL DE VERDADE, para os amigos: só com este pedido explícito.
+        assert!(std::env::var_os("VITRINE_PRESENCA_AO_VIVO").is_some(), "este teste aparece no perfil; ligue VITRINE_PRESENCA_AO_VIVO");
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             // Sem regravar a conta: daqui ela só é lida.

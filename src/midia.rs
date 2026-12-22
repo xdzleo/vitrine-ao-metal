@@ -36,6 +36,9 @@ use windows::Win32::Media::MediaFoundation::*;
 pub const W: u32 = 1280;
 pub const H: u32 = 720;
 const PITCH: usize = W as usize * 4;
+/// O maior tamanho de uma captura na placa: o da loja. A ficha a mostra na tela inteira.
+const CAPTURA_W: u32 = 1920;
+const CAPTURA_H: u32 = 1080;
 /// Teto do download de um trailer: nenhum trailer de loja de 720p chega perto.
 const MAX_TRAILER: usize = 160 * 1024 * 1024;
 const MAX_CHUNKS: u32 = 160;
@@ -67,7 +70,71 @@ pub enum Status {
 
 struct Frame {
     generation: u64,
-    bgra: Vec<u8>,
+    quadro: Quadro,
+}
+
+/// Uma imagem pronta para a placa, em BGRA. O vídeo e as fotos vêm em W×H; a captura da
+/// loja, no tamanho e na proporção dela.
+pub struct Quadro {
+    pub bgra: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Quadro {
+    fn de_video(bgra: Vec<u8>) -> Self {
+        Self { bgra, w: W, h: H }
+    }
+}
+
+/* A TROCA DE IMAGEM NA GALERIA. Trocar apagava a imagem da tela, mostrava o fundo do jogo
+ * enquanto a nova era lida e acendia a nova do zero: cada LB ou RB dava uma piscada. Agora a
+ * de antes fica até a nova estar pronta, a nova sobe na OUTRA vaga da placa e uma passa para
+ * a outra. Só vale dentro da mesma ficha: a imagem de um jogo nunca fica atrás de outro. */
+#[derive(Default)]
+pub struct Palco {
+    /// A vaga (0 ou 1) que está na tela.
+    pub vaga: usize,
+    dona: u32,
+    trocando: Option<Instant>,
+}
+
+/// Passando disto, a troca avisa que está carregando.
+const DEMORA: Duration = Duration::from_millis(700);
+
+impl Palco {
+    /// O item pedido mudou. `dona`: o jogo da ficha (0 fora dela); `mostrando`: há imagem na
+    /// tela. Devolve se ela continua lá à espera da nova.
+    pub fn mudou(&mut self, dona: u32, mostrando: bool, agora: Instant) -> bool {
+        let fica = dona != 0 && dona == self.dona && mostrando;
+        self.dona = dona;
+        self.trocando = fica.then_some(agora);
+        fica
+    }
+    /// O item novo não veio: devolve se a imagem de antes, que esperava por ele, deve sair.
+    pub fn falhou(&mut self) -> bool {
+        self.trocando.take().is_some()
+    }
+    /// A imagem nova só entra depois que a passagem anterior terminou: a vaga que ela ocupa
+    /// ainda está sumindo na tela.
+    pub fn pode_receber(&self, passando: bool) -> bool {
+        self.trocando.is_none() || !passando
+    }
+    /// Um quadro vai para a placa. `true`: é o primeiro da troca, e foi para a outra vaga.
+    pub fn chegou(&mut self) -> bool {
+        let nova = self.trocando.take().is_some();
+        if nova {
+            self.vaga = 1 - self.vaga;
+        }
+        nova
+    }
+    pub fn demora(&self, agora: Instant) -> bool {
+        self.trocando.is_some_and(|t| agora >= t + DEMORA)
+    }
+    /// Quando a espera vira demora, para o laço acordar.
+    pub fn prazo(&self) -> Option<Instant> {
+        self.trocando.map(|t| t + DEMORA)
+    }
 }
 
 struct Shared {
@@ -91,12 +158,12 @@ impl Shared {
         }
     }
     /// Publica um quadro, se ele ainda é do item pedido. O anterior, não lido, sai.
-    fn publish(&self, generation: u64, bgra: Vec<u8>) {
+    fn publish(&self, generation: u64, quadro: Quadro) {
         if !self.current(generation) {
             return;
         }
         if let Ok(mut slot) = self.frame.lock() {
-            *slot = Some(Frame { generation, bgra });
+            *slot = Some(Frame { generation, quadro });
         }
         self.status.store(Status::Showing as u8, Ordering::Release);
         crate::wake::notify();
@@ -113,6 +180,9 @@ pub struct Player {
     tx: mpsc::Sender<Cmd>,
     shared: Arc<Shared>,
     current: Option<Item>,
+    /// As capturas vizinhas, trazidas ao disco por outra thread (ver `adiantar`).
+    vizinhas: Vec<String>,
+    adianta: Option<mpsc::Sender<Vec<String>>>,
 }
 
 impl Player {
@@ -121,7 +191,22 @@ impl Player {
         let shared = Arc::new(Shared { frame: Mutex::new(None), status: AtomicU8::new(0), generation: AtomicU64::new(0), paused: Default::default(), volume: Arc::new(AtomicU32::new(1.0f32.to_bits())) });
         let worker = shared.clone();
         let _ = std::thread::Builder::new().name("midia".into()).spawn(move || run(rx, worker));
-        Self { tx, shared, current: None }
+        Self { tx, shared, current: None, vizinhas: Vec::new(), adianta: None }
+    }
+
+    /// As capturas ao lado da que está na tela: baixadas antes de serem pedidas, para o LB e
+    /// o RB não esperarem a rede. A thread nasce na primeira ficha; só a última lista vale.
+    pub fn adiantar(&mut self, vizinhas: Vec<String>) {
+        if vizinhas.is_empty() || vizinhas == self.vizinhas {
+            return;
+        }
+        self.vizinhas = vizinhas.clone();
+        let tx = self.adianta.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new().name("midia-adianta".into()).spawn(move || adiantar(rx));
+            tx
+        });
+        let _ = tx.send(vizinhas);
     }
 
     /// Pede um item (ou nada). Devolve se mudou: a tela esquece o quadro antigo.
@@ -157,9 +242,9 @@ impl Player {
     }
 
     /// O quadro novo, se houver e ainda for do item pedido.
-    pub fn take(&self) -> Option<Vec<u8>> {
+    pub fn take(&self) -> Option<Quadro> {
         let frame = self.shared.frame.lock().ok()?.take()?;
-        self.shared.current(frame.generation).then_some(frame.bgra)
+        self.shared.current(frame.generation).then_some(frame.quadro)
     }
 
     pub fn status(&self) -> Status {
@@ -221,13 +306,7 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     }
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(40))
-        .user_agent("Vitrine/1.9 (+https://store.steampowered.com)")
-        .build()
-    else {
-        return;
-    };
+    let Some(client) = cliente() else { return };
     let Some(dir) = root() else { return };
     // Quem já tinha a pasta grande de antes do teto: cabe nele na primeira abertura.
     podar(&dir, CACHE_MAX);
@@ -245,14 +324,14 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
             Cmd::Show(item, generation) => (item, generation),
         };
         let result = match &item {
-            Item::Shot(url) => show_shot(&rt, &client, &dir, url).map(|bgra| shared.publish(generation, bgra)),
+            Item::Shot(url) => show_shot(&rt, &client, &dir, url).map(|quadro| shared.publish(generation, quadro)),
             Item::Trailer(url) => play_trailer(&rt, &client, &dir, url, false, generation, &shared, &rx, &mut next),
             Item::TrailerSom(url) => play_trailer(&rt, &client, &dir, url, true, generation, &shared, &rx, &mut next),
             Item::Micro(url) => play_micro(&rt, &client, &dir, url, generation, &shared, &rx, &mut next),
             Item::Foto(path) => std::fs::read(path)
                 .map_err(|e| format!("foto: {e}"))
                 .and_then(|bytes| fit_image(&bytes))
-                .map(|bgra| shared.publish(generation, bgra)),
+                .map(|bgra| shared.publish(generation, Quadro::de_video(bgra))),
             Item::Video(path) => decode_once(path, generation, &shared, &rx, &mut next, Some(path), false).map(|interrupted| {
                 if !interrupted {
                     shared.set_status(generation, Status::Ended);
@@ -269,6 +348,33 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
     }
 }
 
+fn cliente() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(40))
+        .user_agent("Vitrine/1.9 (+https://store.steampowered.com)")
+        .build()
+        .ok()
+}
+
+/// A thread de `Player::adiantar`: só baixa o que falta no disco.
+fn adiantar(rx: mpsc::Receiver<Vec<String>>) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    let (Some(client), Some(dir)) = (cliente(), root()) else { return };
+    while let Ok(lista) = rx.recv() {
+        let mut lista = rx.try_iter().last().unwrap_or(lista);
+        while !lista.is_empty() {
+            let url = lista.remove(0);
+            if !dir.join(cache_name(&url, "jpg")).exists() {
+                let _ = captura(&rt, &client, &dir, &url);
+            }
+            // Andou enquanto isso: as vizinhas agora são outras.
+            if let Some(nova) = rx.try_iter().last() {
+                lista = nova;
+            }
+        }
+    }
+}
+
 async fn get(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>, String> {
     let response = client.get(url).send().await.map_err(|e| format!("rede: {e}"))?;
     if !response.status().is_success() {
@@ -281,27 +387,40 @@ async fn get(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8
     Ok(bytes.to_vec())
 }
 
-fn show_shot(rt: &tokio::runtime::Runtime, client: &reqwest::Client, dir: &Path, url: &str) -> Result<Vec<u8>, String> {
+/// O arquivo da captura, do disco ou da rede.
+fn captura(rt: &tokio::runtime::Runtime, client: &reqwest::Client, dir: &Path, url: &str) -> Result<Vec<u8>, String> {
     let path = dir.join(cache_name(url, "jpg"));
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => {
-            tocar(&path);
-            b
-        }
-        Err(_) => {
-            let b = rt.block_on(get(client, url, 12 * 1024 * 1024))?;
-            // Pelo `.part`: um JPG cortado no meio (o PC desligou) ficava no cache e falhava
-            // em toda visita, sem nunca ser baixado de novo.
-            let _ = gravar(&path, &b);
-            b
-        }
-    };
-    let mut pixels = crate::covers::decode_to_rgba(&bytes, W, H).map_err(|e| format!("imagem: {e}"))?;
+    if let Ok(b) = std::fs::read(&path) {
+        tocar(&path);
+        return Ok(b);
+    }
+    let b = rt.block_on(get(client, url, 12 * 1024 * 1024))?;
+    // Pelo `.part`: um JPG cortado no meio (o PC desligou) ficava no cache e falhava
+    // em toda visita, sem nunca ser baixado de novo.
+    let _ = gravar(&path, &b);
+    Ok(b)
+}
+
+fn show_shot(rt: &tokio::runtime::Runtime, client: &reqwest::Client, dir: &Path, url: &str) -> Result<Quadro, String> {
+    abrir_captura(&captura(rt, client, dir, url)?)
+}
+
+/// A captura no tamanho dela, até `CAPTURA_W`×`CAPTURA_H`. Ela era esticada para 16:9: a dos
+/// Clássicos (4:3, ou em pé) saía deformada, e a de 1080p, borrada pela redução a 720p.
+fn abrir_captura(bytes: &[u8]) -> Result<Quadro, String> {
+    let (iw, ih) = crate::covers::image_size(bytes).map_err(|e| format!("imagem: {e}"))?;
+    if iw == 0 || ih == 0 {
+        return Err("imagem vazia".into());
+    }
+    let k = (CAPTURA_W as f32 / iw as f32).min(CAPTURA_H as f32 / ih as f32).min(1.0);
+    let lado = |v: u32| ((v as f32 * k).round() as u32).max(1);
+    let (w, h) = (lado(iw), lado(ih));
+    let mut bgra = crate::covers::decode_to_rgba(bytes, w, h).map_err(|e| format!("imagem: {e}"))?;
     // RGBA do WIC para o BGRA da textura (o mesmo formato do vídeo).
-    for px in pixels.chunks_exact_mut(4) {
+    for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    Ok(pixels)
+    Ok(Quadro { bgra, w, h })
 }
 
 /// O maior retângulo com a proporção da imagem dentro de W×H, centrado (lados pares).
@@ -507,7 +626,9 @@ fn play_micro(
 }
 
 fn gravar(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("part");
+    // Um nome por gravação: a captura da tela e a adiantada podem ser a mesma, ao mesmo tempo.
+    static VEZ: AtomicU32 = AtomicU32::new(0);
+    let tmp = path.with_extension(format!("{}.part", VEZ.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&tmp, bytes).map_err(|e| format!("disco: {e}"))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("disco: {e}"))?;
     if let Some(dir) = path.parent() {
@@ -526,7 +647,7 @@ const CACHE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 /// é dividida com as artes da ficha, os logos e as marcas de falta, que não são daqui.
 fn da_midia(nome: &str) -> bool {
     let Some((base, ext)) = nome.split_once('.') else { return false };
-    base.len() == 16 && base.bytes().all(|b| b.is_ascii_hexdigit()) && matches!(ext, "mp4" | "som.mp4" | "jpg" | "part" | "som.part")
+    base.len() == 16 && base.bytes().all(|b| b.is_ascii_hexdigit()) && (matches!(ext, "mp4" | "som.mp4" | "jpg" | "part") || ext.ends_with(".part"))
 }
 
 /// Apaga os arquivos da mídia usados há mais tempo até o total caber em `limite`.
@@ -694,7 +815,7 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
                 }
                 let _ = buffer.Unlock();
             }
-            shared.publish(generation, out);
+            shared.publish(generation, Quadro::de_video(out));
         }
     }
 }
@@ -765,7 +886,7 @@ unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: 
 /* A textura na placa                                                 */
 /* ------------------------------------------------------------------ */
 
-/// Uma textura BGRA (1280×720 na ficha) e o buffer de envio dela, mapeado de vez. O laço
+/// Uma textura BGRA e o buffer de envio dela, mapeado de vez. O laço
 /// espera a placa no fim de todo quadro, então um buffer só nunca é sobrescrito
 /// enquanto a placa ainda lê dele.
 pub struct MediaTexture {
@@ -778,7 +899,30 @@ pub struct MediaTexture {
 }
 
 impl MediaTexture {
-    /// A largura tem que ser múltipla de 64: é o alinhamento de linha que o envio exige.
+    /// Põe um quadro na vaga; se o tamanho mudou, a textura é refeita. A placa já terminou
+    /// os quadros anteriores (o laço espera), então a de antes pode sair.
+    pub unsafe fn subir(vaga: &mut Option<Self>, device: &ID3D12Device, srv: D3D12_CPU_DESCRIPTOR_HANDLE, cmd: &ID3D12GraphicsCommandList, bgra: &[u8], w: u32, h: u32) -> bool {
+        if vaga.as_ref().is_none_or(|t| (t.w, t.h) != (w, h)) {
+            match Self::new(device, srv, w, h) {
+                Ok(nova) => *vaga = Some(nova),
+                Err(e) => {
+                    eprintln!("midia: textura de {w}x{h}: {e}");
+                    return false;
+                }
+            }
+        }
+        if let Some(t) = vaga {
+            t.upload(cmd, bgra);
+        }
+        true
+    }
+
+    /// O envio exige linhas alinhadas em 256 bytes: na largura que não é múltipla de 64,
+    /// cada linha leva uma sobra.
+    fn passo(w: u32) -> u32 {
+        (w * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+    }
+
     pub unsafe fn new(device: &ID3D12Device, srv: D3D12_CPU_DESCRIPTOR_HANDLE, w: u32, h: u32) -> windows::core::Result<Self> {
         let mut texture: Option<ID3D12Resource> = None;
         device.CreateCommittedResource(
@@ -810,7 +954,7 @@ impl MediaTexture {
             }),
             srv,
         );
-        let upload = crate::create_upload_buffer(device, w as u64 * 4 * h as u64)?;
+        let upload = crate::create_upload_buffer(device, Self::passo(w) as u64 * h as u64)?;
         let mut mapped = std::ptr::null_mut();
         upload.Map(0, None, Some(&mut mapped))?;
         Ok(Self { texture, upload: Some(upload), mapped: mapped as *mut u8, w, h })
@@ -823,7 +967,14 @@ impl MediaTexture {
         if bgra.len() < bytes || self.mapped.is_null() {
             return;
         }
-        std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.mapped, bytes);
+        let (linha, passo) = ((self.w * 4) as usize, Self::passo(self.w) as usize);
+        if linha == passo {
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.mapped, bytes);
+        } else {
+            for y in 0..self.h as usize {
+                std::ptr::copy_nonoverlapping(bgra.as_ptr().add(y * linha), self.mapped.add(y * passo), linha);
+            }
+        }
         cmd.ResourceBarrier(&[crate::barrier(&self.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
         let source = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
@@ -831,7 +982,7 @@ impl MediaTexture {
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_B8G8R8A8_UNORM, Width: self.w, Height: self.h, Depth: 1, RowPitch: self.w * 4 },
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_B8G8R8A8_UNORM, Width: self.w, Height: self.h, Depth: 1, RowPitch: Self::passo(self.w) },
                 },
             },
         };
@@ -933,6 +1084,68 @@ mod tests {
 
     /// A pasta da mídia cabe no teto, os usados há mais tempo saem primeiro, e o que não é
     /// desta mídia (as artes da ficha, os logos, as marcas) nunca é apagado.
+    #[test]
+    fn a_imagem_de_antes_espera_a_nova_na_mesma_ficha() {
+        let t = Instant::now();
+        let mut p = Palco::default();
+        // A primeira da ficha não tem ninguém para esperar.
+        assert!(!p.mudou(10, false, t));
+        assert!(!p.chegou() && p.vaga == 0);
+        // RB: a de antes fica, e a nova sobe na outra vaga, uma vez só.
+        assert!(p.mudou(10, true, t));
+        assert!(p.pode_receber(false));
+        assert!(p.chegou() && p.vaga == 1);
+        // Os quadros seguintes do trailer reescrevem a mesma vaga, mesmo com a passagem andando.
+        assert!(p.pode_receber(true) && !p.chegou() && p.vaga == 1);
+        // RB de novo no meio da passagem: a vaga que ainda some na tela não é reescrita.
+        assert!(p.mudou(10, true, t));
+        assert!(!p.pode_receber(true) && p.pode_receber(false));
+        // A nova não veio: a de antes sai uma vez, e a próxima acende do zero.
+        assert!(p.falhou() && !p.falhou());
+        assert!(!p.mudou(10, false, t));
+        assert!(!p.chegou());
+        // Outro jogo, ou a saída da ficha: nunca a imagem do anterior.
+        assert!(!p.mudou(20, true, t));
+        assert!(!p.mudou(0, true, t) && !p.mudou(0, true, t));
+    }
+
+    #[test]
+    fn so_a_troca_demorada_avisa_que_carrega() {
+        let t = Instant::now();
+        let mut p = Palco::default();
+        p.mudou(10, false, t);
+        assert!(p.prazo().is_none() && !p.demora(t + DEMORA * 2), "sem imagem na tela, o aviso é imediato e não é daqui");
+        p.mudou(10, true, t);
+        assert!(!p.demora(t) && p.demora(t + DEMORA) && p.prazo() == Some(t + DEMORA));
+        p.chegou();
+        assert!(!p.demora(t + DEMORA) && p.prazo().is_none());
+    }
+
+    #[test]
+    fn a_captura_fica_na_proporcao_dela() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        // BMP de 24 bits, sem compressão: (largura, altura) → o que sobe à placa.
+        let bmp = |w: u32, h: u32| {
+            let linha = (w * 3).next_multiple_of(4);
+            let mut b = Vec::new();
+            b.extend(b"BM");
+            for v in [54 + linha * h, 0, 54, 40, w, h] { b.extend(v.to_le_bytes()); }
+            b.extend([1, 0, 24, 0]);
+            for v in [0, linha * h, 2835, 2835, 0, 0] { b.extend(v.to_le_bytes()); }
+            // Azul no BMP é o primeiro byte, como no BGRA que sai.
+            b.extend((0..h).flat_map(|_| (0..linha).map(|x| if x < w * 3 { [200u8, 100, 50][x as usize % 3] } else { 0 })));
+            b
+        };
+        for ((w, h), esperado) in [((640, 480), (640, 480)), ((256, 384), (256, 384)), ((1920, 1080), (1920, 1080)), ((3840, 2160), (1920, 1080)), ((1001, 333), (1001, 333))] {
+            let q = abrir_captura(&bmp(w, h)).unwrap();
+            assert_eq!((q.w, q.h), esperado, "{w}x{h}");
+            assert_eq!(q.bgra.len(), (q.w * q.h * 4) as usize);
+            assert_eq!(&q.bgra[..3], &[200, 100, 50]);
+        }
+        assert!(abrir_captura(b"nada").is_err());
+        assert_eq!((MediaTexture::passo(1280), MediaTexture::passo(1001)), (5120, 4096));
+    }
+
     #[test]
     fn o_cache_da_midia_tem_teto() {
         assert!(da_midia(&cache_name("https://x/a.mpd", "mp4")));

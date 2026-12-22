@@ -24,6 +24,10 @@ pub enum Clique {
     Abrir(String),
     Atender,
     Recusar,
+    /// Um aviso sem conversa: só traz a Vitrine para a frente.
+    Vitrine,
+    /// Um pedido de acesso a este PC: abre a página do jogo remoto.
+    JogoRemoto,
 }
 
 pub struct Avisos {
@@ -107,6 +111,8 @@ impl Avisos {
             let clique = match argumento.as_str() {
                 "atender" => Clique::Atender,
                 "recusar" => Clique::Recusar,
+                "vitrine" => Clique::Vitrine,
+                "remoto" => Clique::JogoRemoto,
                 outro => Clique::Abrir(outro.strip_prefix("abrir:").unwrap_or("").to_string()),
             };
             let _ = tx.send(clique);
@@ -127,6 +133,28 @@ impl Avisos {
             xml(&texto.chars().take(200).collect::<String>())
         );
         let _ = self.mostrar(&corpo, &tag);
+    }
+
+    /// Bateria fraca de um aparelho sem fio. Uma por vez: a nova troca a velha.
+    pub fn bateria(&self, titulo: &str, texto: &str) {
+        let corpo = format!(
+            "<toast launch=\"vitrine\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+            xml(titulo),
+            xml(texto)
+        );
+        let _ = self.mostrar(&corpo, "bateria");
+    }
+
+    /// Alguém quer entrar neste PC, entrou, ou a transmissão caiu. O pedido fica mais tempo na
+    /// tela: tem hora para ser respondido.
+    pub fn jogo_remoto(&self, titulo: &str, texto: &str, pedido: bool) {
+        let corpo = format!(
+            "<toast launch=\"remoto\"{}><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+            if pedido { " duration=\"long\"" } else { "" },
+            xml(titulo),
+            xml(texto)
+        );
+        let _ = self.mostrar(&corpo, "remoto");
     }
 
     /// Chamada chegando, com Atender e Recusar. Sem som: o toque é da própria Vitrine.

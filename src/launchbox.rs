@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 const METADATA: &str = "https://gamesdb.launchbox-app.com/Metadata.zip";
 const IMAGES: &str = "https://images.launchbox-app.com/";
 const MAX_ZIP: u64 = 600 << 20;
+/// Menos que isto e a base mudou de formato: o índice velho vale mais.
+const MINIMO: usize = if cfg!(test) { 1 } else { 1000 };
 const VALIDADE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
 
 pub fn index_path(root: &Path) -> PathBuf { root.join("launchbox-capas.tsv") }
@@ -28,10 +30,13 @@ pub fn artes_path(root: &Path) -> PathBuf { root.join("launchbox-artes.tsv") }
 /// Só as caixas de Switch 2: o nome sozinho casa com o jogo antigo de mesmo nome.
 pub fn switch2_path(root: &Path) -> PathBuf { root.join("launchbox-switch2.tsv") }
 
-/// Precisa (re)construir? Sem índice, com um de mais de 30 dias, ou de antes do
-/// índice das caixas de Switch 2.
+/// As caixas dos consoles, cada uma com o console dela (`plataforma \t nome \t arquivo`).
+pub fn consoles_path(root: &Path) -> PathBuf { root.join("launchbox-consoles.tsv") }
+
+/// Precisa (re)construir? Sem índice, com um de mais de 30 dias, ou de antes dos
+/// índices das caixas de Switch 2 e dos consoles.
 pub fn stale(root: &Path) -> bool {
-    !switch2_path(root).is_file() || !artes_path(root).is_file() || !crate::launchbox_fichas::path(root).is_file()
+    !switch2_path(root).is_file() || !consoles_path(root).is_file() || !artes_path(root).is_file() || !crate::launchbox_fichas::path(root).is_file()
         || std::fs::metadata(index_path(root)).and_then(|m| m.modified()).ok()
             .and_then(|t| t.elapsed().ok()).is_none_or(|age| age > VALIDADE)
 }
@@ -51,6 +56,50 @@ impl Switch2 {
     }
 }
 
+/// As caixas de cada console, pelo nome do jogo NAQUELE console.
+///
+/// O ÍNDICE GERAL NÃO SERVE PARA ELES: prefere a caixa de PC e a de console atual, e o
+/// "Sonic the Hedgehog" do Mega Drive vinha com a capa do de Xbox 360.
+pub struct Consoles(HashMap<String, HashMap<String, String>>);
+impl Consoles {
+    pub fn load(root: &Path) -> Option<Self> {
+        let texto = std::fs::read_to_string(consoles_path(root)).ok()?;
+        let mut mapa: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for linha in texto.lines() {
+            let mut p = linha.split('\t');
+            let (Some(plataforma), Some(nome), Some(arquivo)) = (p.next(), p.next(), p.next()) else { continue };
+            if !arquivo_valido(arquivo) { continue; }
+            if !mapa.contains_key(plataforma) { mapa.insert(plataforma.to_owned(), HashMap::new()); }
+            if let Some(m) = mapa.get_mut(plataforma) { m.insert(nome.to_owned(), arquivo.to_owned()); }
+        }
+        (!mapa.is_empty()).then_some(Self(mapa))
+    }
+    /// A caixa do jogo no console (código da fonte ou nome da Biblioteca). O console que
+    /// roda o jogo do outro vale como segunda opção: o de Game Boy Color na caixa do Game
+    /// Boy, o PS1 convertido para PSP.
+    pub fn cover(&self, titulo: &str, console: &str) -> Option<String> {
+        let plataforma = crate::launchbox_fichas::plataforma_do_codigo(console)?;
+        let parente = match plataforma {
+            "Nintendo Game Boy" => "Nintendo Game Boy Color",
+            "Nintendo Game Boy Color" => "Nintendo Game Boy",
+            "Nintendo Entertainment System" => "Nintendo Famicom Disk System",
+            "Nintendo Famicom Disk System" => "Nintendo Entertainment System",
+            "NEC TurboGrafx-16" => "NEC TurboGrafx-CD",
+            "NEC TurboGrafx-CD" => "NEC TurboGrafx-16",
+            "SNK Neo Geo Pocket" => "SNK Neo Geo Pocket Color",
+            "SNK Neo Geo Pocket Color" => "SNK Neo Geo Pocket",
+            "WonderSwan" => "WonderSwan Color",
+            "WonderSwan Color" => "WonderSwan",
+            _ => "",
+        };
+        let ordem = if console.trim().eq_ignore_ascii_case("psx_psp") { ["Sony Playstation", plataforma] } else { [plataforma, parente] };
+        let mapas: Vec<_> = ordem.iter().filter_map(|p| self.0.get(*p)).collect();
+        if mapas.is_empty() { return None; }
+        let chaves: Vec<String> = crate::steam::candidatos_de_console(titulo).iter().map(|c| crate::steam::chave(c)).filter(|c| !c.is_empty()).collect();
+        mapas.iter().find_map(|m| chaves.iter().find_map(|k| m.get(k))).map(|f| format!("{IMAGES}{f}"))
+    }
+}
+
 /// O endereço da caixa de um título que a Steam não casou.
 pub struct Index(HashMap<String, String>);
 impl Index {
@@ -59,6 +108,12 @@ impl Index {
         let map: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('\t'))
             .filter(|(_, f)| arquivo_valido(f)).map(|(k, f)| (k.to_owned(), f.to_owned())).collect();
         (!map.is_empty()).then_some(Self(map))
+    }
+    /// Um jogo de console que não tem caixa no console dele: a do mesmo nome noutro, sem
+    /// cortar o subtítulo.
+    pub fn cover_de_console(&self, titulo: &str) -> Option<String> {
+        crate::steam::candidatos_de_console(titulo).iter().map(|c| crate::steam::chave(c))
+            .find_map(|k| self.0.get(&k)).map(|f| format!("{IMAGES}{f}"))
     }
     /// Da forma mais fiel para a mais curta, como o casamento com a Steam.
     pub fn cover(&self, titulo: &str) -> Option<String> {
@@ -139,7 +194,7 @@ fn campo(linha: &str) -> Option<(&str, &str)> {
 
 /// Lê o `Metadata.xml` e devolve `chave → arquivo da caixa`, a melhor por chave.
 pub fn build_from_xml(reader: impl BufRead) -> HashMap<String, String> {
-    construir(reader).0
+    construir_tudo(reader).geral
 }
 
 /// O tipo de arte que vai para os atalhos: 0 fundo, 1 logo, 2 banner (o "Steam Banner",
@@ -148,17 +203,26 @@ fn tipo_de_arte(t: &str) -> Option<(usize, u8)> {
     match t { "Fanart - Background" => Some((0, 0)), "Clear Logo" => Some((1, 0)), "Steam Banner" => Some((2, 0)), "Banner" => Some((2, 1)), _ => None }
 }
 
-/// O índice geral, o das caixas de Switch 2 e o das artes, numa passada só pelo XML.
+/// O índice geral e o das caixas de Switch 2.
+#[cfg(test)]
 fn construir(reader: impl BufRead) -> (HashMap<String, String>, HashMap<String, String>) {
-    let (a, b, _) = construir_tudo(reader);
-    (a, b)
+    let t = construir_tudo(reader);
+    (t.geral, t.switch2)
 }
 
-#[allow(clippy::type_complexity)]
-fn construir_tudo(reader: impl BufRead) -> (HashMap<String, String>, HashMap<String, String>, HashMap<String, String>) {
+/// Os índices, nome → arquivo. No dos consoles, a chave é `plataforma \t nome`.
+struct Indices { geral: HashMap<String, String>, switch2: HashMap<String, String>, artes: HashMap<String, String>, consoles: HashMap<String, String> }
+
+/// Tudo numa passada só pelo XML.
+fn construir_tudo(reader: impl BufRead) -> Indices {
+    // Só os consoles que a Biblioteca conhece: o resto da base (Commodore 64, MS-DOS…) não
+    // tem onde aparecer, e o índice é lido inteiro a cada catálogo montado.
+    let mut conhecidas: HashMap<String, bool> = HashMap::new();
+    let mut conhecida = |p: &str| *conhecidas.entry(p.to_owned()).or_insert_with(|| crate::launchbox_fichas::e_de_console(p));
     #[derive(Default)]
     struct Bloco { id: String, nome: String, plataforma: String, tipo: String, arquivo: String, regiao: String }
     let mut jogos: HashMap<String, (String, u8)> = HashMap::new();
+    let mut de_console: HashMap<String, String> = HashMap::new();
     let mut de_switch2: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut nomes_extras: Vec<(String, String)> = Vec::new();
     let mut caixas: HashMap<String, (u8, String)> = HashMap::new();
@@ -178,6 +242,7 @@ fn construir_tudo(reader: impl BufRead) -> (HashMap<String, String>, HashMap<Str
                     match tipo {
                         0 if !b.id.is_empty() && !b.nome.is_empty() => {
                             if b.plataforma == "Nintendo Switch 2" { de_switch2.insert(b.id.clone()); }
+                            if conhecida(&b.plataforma) { de_console.insert(b.id.clone(), b.plataforma.clone()); }
                             jogos.insert(b.id, (b.nome, plataforma(&b.plataforma)));
                         }
                         1 if !b.id.is_empty() && !b.nome.is_empty() => nomes_extras.push((b.id, b.nome)),
@@ -233,6 +298,18 @@ fn construir_tudo(reader: impl BufRead) -> (HashMap<String, String>, HashMap<Str
     };
     for id in &de_switch2 { if let Some((nome, _)) = jogos.get(id) { por_ns2(nome, id); } }
     for (id, nome) in &nomes_extras { if de_switch2.contains(id) { por_ns2(nome, id); } }
+    // As dos consoles: o nome oficial vence o alternativo, que pode ser o de outro jogo.
+    let mut consoles: HashMap<String, (bool, u64, String)> = HashMap::new();
+    let mut por_console = |nome: &str, id: &str, extra: bool| {
+        let (Some((_, arquivo)), Some(plataforma)) = (caixas.get(id), de_console.get(id)) else { return };
+        let chave = crate::steam::chave(nome);
+        if chave.is_empty() { return; }
+        let chave = format!("{plataforma}\t{chave}");
+        let n = id.parse().unwrap_or(u64::MAX);
+        if consoles.get(&chave).is_none_or(|(e, m, _)| (extra, n) < (*e, *m)) { consoles.insert(chave, (extra, n, arquivo.clone())); }
+    };
+    for (id, (nome, _)) in &jogos { por_console(nome, id, false); }
+    for (id, nome) in &nomes_extras { por_console(nome, id, true); }
     // As artes: o jogo de PC primeiro, como a caixa; só quem tem fundo ou logo entra.
     let mut melhores_artes: HashMap<String, (u8, u64, String)> = HashMap::new();
     let mut por_arte = |nome: &str, id: &str, plat: u8| {
@@ -246,11 +323,12 @@ fn construir_tudo(reader: impl BufRead) -> (HashMap<String, String>, HashMap<Str
     };
     for (id, (nome, plat)) in &jogos { por_arte(nome, id, *plat); }
     for (id, nome) in &nomes_extras { if let Some((_, plat)) = jogos.get(id) { por_arte(nome, id, *plat); } }
-    (
-        melhor.into_iter().map(|(k, (_, _, f))| (k, f)).collect(),
-        ns2.into_iter().map(|(k, (_, f))| (k, f)).collect(),
-        melhores_artes.into_iter().map(|(k, (_, _, f))| (k, f)).collect(),
-    )
+    Indices {
+        geral: melhor.into_iter().map(|(k, (_, _, f))| (k, f)).collect(),
+        switch2: ns2.into_iter().map(|(k, (_, f))| (k, f)).collect(),
+        artes: melhores_artes.into_iter().map(|(k, (_, _, f))| (k, f)).collect(),
+        consoles: consoles.into_iter().map(|(k, (_, _, f))| (k, f)).collect(),
+    }
 }
 
 /// Baixa a base, monta o índice e apaga o zip. `true` se um índice novo ficou pronto.
@@ -258,6 +336,18 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
     // Um download por vez (as capas do catálogo e os atalhos podem pedir juntos).
     static UM_POR_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Ok(_vez) = UM_POR_VEZ.try_lock() else { return false };
+    let zip = root.join("launchbox-metadata.zip");
+    /* A BASE QUE FICOU DA ÚLTIMA VEZ. O Tungsten fechado no meio do preparo deixava os
+     * ~110 MB no disco para sempre, e o índice pela metade. Se ainda é recente, é dela que
+     * sai o índice, sem baixar de novo; senão, sai do disco. */
+    if let Ok(meta) = std::fs::metadata(&zip) {
+        let recente = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|i| i < VALIDADE);
+        if recente && zip_inteiro(&zip) {
+            status("preparando capas do LaunchBox".into());
+            if preparar(root, &zip).await { return true; }
+        }
+        let _ = std::fs::remove_file(&zip);
+    }
     /* UMA TENTATIVA COMPLETA POR DIA. Se a base mudar de formato e não render o índice
      * (ou as fichas), `stale` continua verdadeiro, e cada abertura da Vitrine baixava
      * de novo os ~110 MB, sem fim. A marca é gravada só com o zip inteiro no disco: uma
@@ -265,7 +355,6 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
     let tentativa = root.join("launchbox-tentativa");
     if std::fs::metadata(&tentativa).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
         .is_some_and(|idade| idade < std::time::Duration::from_secs(24 * 3600)) { return false; }
-    let zip = root.join("launchbox-metadata.zip");
     let parcial = zip.with_extension("parcial");
     let Ok(client) = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(20 * 60)).https_only(true)
@@ -295,8 +384,19 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
     if std::fs::rename(&parcial, &zip).is_err() { return false; }
     let _ = std::fs::write(&tentativa, b"");
     status("preparando capas do LaunchBox".into());
+    preparar(root, &zip).await
+}
+
+/// O zip abre e tem a base dentro (o índice de um zip fica no fim: cortado, não abre).
+fn zip_inteiro(zip: &Path) -> bool {
+    std::fs::File::open(zip).ok().and_then(|f| zip::ZipArchive::new(BufReader::new(f)).ok())
+        .is_some_and(|mut z| z.by_name("Metadata.xml").is_ok())
+}
+
+/// Monta os índices e as fichas a partir do zip, e o apaga.
+async fn preparar(root: &Path, zip: &Path) -> bool {
     let alvo = index_path(root);
-    let zip_ = zip.clone();
+    let zip_ = zip.to_path_buf();
     /* O ZIP SAI DENTRO DA TAREFA: se a linha das capas for interrompida no meio da
      * leitura (um comando novo cancela o futuro), a tarefa continua sozinha, e os
      * 110 MB ficavam no disco até a próxima renovação, dali a 30 dias. */
@@ -304,8 +404,8 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
         let feito = (|| -> Option<usize> {
         let mut arquivo = zip::ZipArchive::new(std::fs::File::open(&zip_).ok()?).ok()?;
         let xml = arquivo.by_name("Metadata.xml").ok()?;
-        let (mapa, ns2, artes) = construir_tudo(BufReader::with_capacity(1 << 20, xml));
-        if mapa.len() < 1000 { return None; }
+        let Indices { geral: mapa, switch2: ns2, artes, consoles } = construir_tudo(BufReader::with_capacity(1 << 20, xml));
+        if mapa.len() < MINIMO { return None; }
         let escrever = |destino: &Path, m: &HashMap<String, String>| -> Option<()> {
             let mut texto = String::with_capacity(m.len() * 64);
             for (k, f) in m { texto.push_str(k); texto.push('\t'); texto.push_str(f); texto.push('\n'); }
@@ -313,25 +413,28 @@ pub async fn refresh(root: &Path, mut status: impl FnMut(String)) -> bool {
             std::fs::write(&temp, texto).ok()?;
             std::fs::rename(&temp, destino).ok()
         };
-        escrever(&alvo, &mapa)?;
         // Vazio também se grava: é o que diz "este índice já sabe do Switch 2".
         escrever(&alvo.with_file_name("launchbox-switch2.tsv"), &ns2)?;
         escrever(&alvo.with_file_name("launchbox-artes.tsv"), &artes)?;
+        escrever(&alvo.with_file_name("launchbox-consoles.tsv"), &consoles)?;
         drop(arquivo);
         /* AS FICHAS (descrição, datas, imagens) de quem a Steam não tem: uma segunda
          * passada, porque a sinopse ocupa várias linhas (ver `launchbox_fichas`). */
         let mut arquivo = zip::ZipArchive::new(std::fs::File::open(&zip_).ok()?).ok()?;
         let xml = arquivo.by_name("Metadata.xml").ok()?;
         let (indice, fichas) = crate::launchbox_fichas::montar(BufReader::with_capacity(1 << 20, xml));
-        if fichas.len() > 1000 {
+        if fichas.len() >= MINIMO {
             crate::launchbox_fichas::gravar(&crate::launchbox_fichas::path(alvo.parent()?), &indice, &fichas)?;
         }
+        /* O ÍNDICE GERAL POR ÚLTIMO: a idade de tudo é a dele (`stale`). Gravado primeiro,
+         * fechar o Tungsten no meio deixava as fichas velhas por mais 30 dias. */
+        escrever(&alvo, &mapa)?;
         Some(mapa.len())
         })();
         let _ = std::fs::remove_file(&zip_);
         feito
     }).await.ok().flatten();
-    let _ = std::fs::remove_file(&zip);
+    let _ = std::fs::remove_file(zip);
     pronto.is_some()
 }
 
@@ -429,6 +532,53 @@ and a second line</Overview>
         assert_eq!(s.cover("Star Fox [NUP][ENG]").as_deref(), Some("https://images.launchbox-app.com/ns2.jpg"));
         assert_eq!(s.cover("Metal Gear"), None);
     }
+    /// O mesmo nome em vários consoles: cada um com a caixa dele, e nunca a de outro.
+    #[test]
+    fn cada_console_tem_a_caixa_dele() {
+        let dir = std::env::temp_dir().join(format!("vitrine-lb-consoles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = construir_tudo(XML.as_bytes());
+        assert!(!t.consoles.keys().any(|k| k.starts_with("Commodore")), "só o que a Biblioteca mostra");
+        let texto: String = t.consoles.iter().map(|(k, f)| format!("{k}\t{f}\n")).collect();
+        std::fs::write(consoles_path(&dir), texto + "Nintendo Game Boy\ttetris\ttetris.jpg\nSony Playstation\tcrash\tcrash.png\nx\ty\t..\\mau.jpg\n").unwrap();
+        let c = Consoles::load(&dir).unwrap();
+        let url = |f: &str| Some(format!("{IMAGES}{f}"));
+        assert_eq!(c.cover("Star Fox (USA)", "snes"), url("snes.jpg"));
+        assert_eq!(c.cover("Star Fox (USA)", "Super Nintendo"), url("snes.jpg"), "o nome da Biblioteca também serve");
+        assert_eq!(c.cover("Star Fox [NUP]", "ns2"), url("ns2.jpg"));
+        assert_eq!(c.cover("Star Fox", "ps2"), None, "não existe no PS2: nada de capa de outro console");
+        assert_eq!(c.cover("Tetris", "gbc"), url("tetris.jpg"), "o Game Boy Color roda o do Game Boy");
+        assert_eq!(c.cover("Crash [FULL, ENG]", "psx_psp"), url("crash.png"), "o PS1 convertido para PSP");
+        assert_eq!(c.cover("Star Fox", "Tiger Gizmondo"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O Tungsten fechado no meio do preparo: a base que ficou no disco vira o índice, sem
+    /// rede, e sai do disco. Um zip cortado só sai.
+    #[test]
+    fn a_base_que_ficou_no_disco_vira_o_indice() {
+        let dir = std::env::temp_dir().join(format!("vitrine-lb-sobra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("launchbox-metadata.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+        z.start_file("Metadata.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(XML.as_bytes()).unwrap();
+        z.finish().unwrap();
+        assert!(stale(&dir));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(rt.block_on(refresh(&dir, |_| {})));
+        assert!(!zip.exists(), "os 110 MB saem do disco");
+        assert!(!stale(&dir));
+        assert_eq!(Consoles::load(&dir).unwrap().cover("Star Fox", "snes").as_deref(), Some("https://images.launchbox-app.com/snes.jpg"));
+        // Cortado: não serve, e não fica. A marca de hoje evita a rede no teste.
+        std::fs::write(&zip, b"PK\x03\x04 pela metade").unwrap();
+        std::fs::write(dir.join("launchbox-tentativa"), b"").unwrap();
+        assert!(!rt.block_on(refresh(&dir, |_| {})));
+        assert!(!zip.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn fields_and_entities() {
         assert_eq!(campo("  <Name>A &amp; B</Name>"), Some(("Name", "A &amp; B")));

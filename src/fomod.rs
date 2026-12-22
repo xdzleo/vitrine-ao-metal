@@ -17,6 +17,10 @@ pub struct Arquivo {
     pub destino: Option<String>,
     pub pasta: bool,
     pub prioridade: i32,
+    /// Vai mesmo com a opção desmarcada: sempre (`alwaysInstall`) ou quando a opção serve para
+    /// esta instalação (`installIfUsable`).
+    pub sempre: bool,
+    pub se_servir: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,8 +39,11 @@ impl Cond {
             Cond::Sempre => true,
             Cond::Flag(nome, valor) => flags.get(nome).map(String::as_str).unwrap_or("") == valor,
             Cond::Arquivo(arquivo, estado) => {
-                let ha = existe(arquivo);
-                if estado.eq_ignore_ascii_case("Missing") { !ha } else if estado.eq_ignore_ascii_case("Inactive") { ha } else { ha }
+                /* "Inactive" É O PLUGIN QUE ESTÁ NA PASTA E DESLIGADO. Respondendo "vale" para
+                 * todo arquivo que existe, o instalador escolhia o padrão de "desligado" (o
+                 * remendo indisponível) para um mod instalado e ligado. */
+                if estado.eq_ignore_ascii_case("Inactive") { return false; }
+                existe(arquivo) != estado.eq_ignore_ascii_case("Missing")
             }
             Cond::Todos(l) => l.iter().all(|c| c.vale(flags, existe)),
             Cond::Algum(l) => l.is_empty() || l.iter().any(|c| c.vale(flags, existe)),
@@ -115,11 +122,23 @@ fn texto(bytes: &[u8]) -> String {
         let v: Vec<u16> = bytes[2..].chunks_exact(2).map(|p| if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
         String::from_utf16_lossy(&v)
     };
+    // UTF-16 sem a marca de ordem: o "<" do começo vem com um zero do lado.
+    match bytes {
+        [b'<', 0, ..] => return texto(&[&[0xFF, 0xFE], bytes].concat()),
+        [0, b'<', ..] => return texto(&[&[0xFE, 0xFF], bytes].concat()),
+        _ => {}
+    }
     match bytes {
         [0xFF, 0xFE, ..] => u16s(true),
         [0xFE, 0xFF, ..] => u16s(false),
         [0xEF, 0xBB, 0xBF, resto @ ..] => String::from_utf8_lossy(resto).into_owned(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        /* NEM TODO XML É UTF-8: o salvo na página de código do Windows ("Opção", "Señor") virava
+         * o sinal de letra inválida, e o arquivo com acento no nome não era achado no pacote:
+         * a opção era marcada e nada dela ia para o jogo, sem aviso. */
+        _ => match std::str::from_utf8(bytes) {
+            Ok(t) => t.to_string(),
+            Err(_) => bytes.iter().map(|b| *b as char).collect(),
+        },
     }
 }
 
@@ -140,8 +159,26 @@ fn arquivos(n: Option<roxmltree::Node>) -> Vec<Arquivo> {
             destino: c.attribute("destination").map(|d| d.replace('\\', "/")),
             pasta,
             prioridade: c.attribute("priority").and_then(|p| p.trim().parse().ok()).unwrap_or(0),
+            sempre: verdade(c, "alwaysInstall"),
+            se_servir: verdade(c, "installIfUsable"),
         })
     }).collect()
+}
+
+fn verdade(n: roxmltree::Node, atributo: &str) -> bool {
+    n.attribute(atributo).is_some_and(|v| matches!(v.trim(), "true" | "1" | "True"))
+}
+
+/// Põe na ordem que o autor pediu. SEM O ATRIBUTO `order`, O FORMATO MANDA A ALFABÉTICA, e não
+/// a do arquivo: os passos saíam trocados, e um passo que depende da escolha de outro era
+/// decidido antes dela.
+fn em_ordem<T>(pai: roxmltree::Node, mut lista: Vec<T>, nome: impl Fn(&T) -> &str) -> Vec<T> {
+    match pai.attribute("order").unwrap_or("Ascending") {
+        "Explicit" => {}
+        "Descending" => lista.sort_by_key(|x| std::cmp::Reverse(nome(x).to_lowercase())),
+        _ => lista.sort_by_key(|x| nome(x).to_lowercase()),
+    }
+    lista
 }
 
 /// As dependências de um nó `<dependencies operator="And|Or">` (ou de um `<visible>`).
@@ -152,7 +189,9 @@ fn cond(n: roxmltree::Node) -> Cond {
             "flagdependency" => lista.push(Cond::Flag(c.attribute("flag").unwrap_or("").to_string(), c.attribute("value").unwrap_or("").to_string())),
             "filedependency" => lista.push(Cond::Arquivo(c.attribute("file").unwrap_or("").replace('\\', "/"), c.attribute("state").unwrap_or("Active").to_string())),
             "dependencies" => lista.push(cond(c)),
-            // A versão do jogo e do extensor de scripts: não há como medir daqui; valem.
+            // A versão do jogo e do extensor de scripts: não há como medir daqui; valem (também
+            // num "uma destas", em que deixar de fora era dizer que não).
+            "gamedependency" | "fommdependency" | "fosedependency" | "scriptextenderdependency" => lista.push(Cond::Sempre),
             _ => {}
         }
     }
@@ -171,9 +210,11 @@ pub fn ler(bytes: &[u8]) -> Result<Config, String> {
         obrigatorios: arquivos(filho(raiz, "requiredInstallFiles")),
         ..Default::default()
     };
-    for passo in filho(raiz, "installSteps").into_iter().flat_map(|n| filhos(n, "installStep")) {
+    let passos = filho(raiz, "installSteps");
+    for passo in passos.into_iter().flat_map(|n| filhos(n, "installStep")) {
         let mut grupos = Vec::new();
-        for grupo in filho(passo, "optionalFileGroups").into_iter().flat_map(|n| filhos(n, "group")) {
+        let pai = filho(passo, "optionalFileGroups");
+        for grupo in pai.into_iter().flat_map(|n| filhos(n, "group")) {
             let tipo = match grupo.attribute("type").unwrap_or("") {
                 "SelectExactlyOne" => Tipo::ExatamenteUm,
                 "SelectAtMostOne" => Tipo::NoMaximoUm,
@@ -181,7 +222,8 @@ pub fn ler(bytes: &[u8]) -> Result<Config, String> {
                 "SelectAll" => Tipo::Todos,
                 _ => Tipo::Qualquer,
             };
-            let opcoes = filho(grupo, "plugins").into_iter().flat_map(|n| filhos(n, "plugin")).map(|p| {
+            let plugins = filho(grupo, "plugins");
+            let opcoes: Vec<Opcao> = plugins.into_iter().flat_map(|n| filhos(n, "plugin")).map(|p| {
                 let descritor = filho(p, "typeDescriptor");
                 let simples = descritor.and_then(|d| filho(d, "type")).and_then(|t| t.attribute("name"));
                 let dependente = descritor.and_then(|d| filho(d, "dependencyType"));
@@ -197,13 +239,17 @@ pub fn ler(bytes: &[u8]) -> Result<Config, String> {
                     }).collect(),
                 }
             }).collect();
+            let opcoes = match plugins { Some(n) => em_ordem(n, opcoes, |o| &o.nome), None => opcoes };
             grupos.push(Grupo { nome: grupo.attribute("name").unwrap_or("").trim().to_string(), tipo, opcoes });
         }
         config.passos.push(Passo {
             nome: passo.attribute("name").unwrap_or("").trim().to_string(),
             visivel: filho(passo, "visible").map(cond).unwrap_or(Cond::Sempre),
-            grupos,
+            grupos: match pai { Some(n) => em_ordem(n, grupos, |g| &g.nome), None => grupos },
         });
+    }
+    if let Some(n) = passos {
+        config.passos = em_ordem(n, std::mem::take(&mut config.passos), |p| &p.nome);
     }
     for padrao in filho(raiz, "conditionalFileInstalls").and_then(|n| filho(n, "patterns")).into_iter().flat_map(|n| filhos(n, "pattern")) {
         let c = filho(padrao, "dependencies").map(cond).unwrap_or(Cond::Sempre);
@@ -224,11 +270,10 @@ pub fn marcas_padrao(g: &Grupo, flags: &HashMap<String, String>, existe: &dyn Fn
     let marcadas = m.iter().filter(|x| x.0).count();
     match g.tipo {
         Tipo::ExatamenteUm | Tipo::NoMaximoUm if marcadas > 1 => {
-            // Só uma cabe: fica a primeira marcada.
-            let mut vista = false;
-            for x in m.iter_mut() {
-                if x.0 && vista { x.0 = false; }
-                vista |= x.0;
+            // Só uma cabe: fica a obrigatória, se há, ou a primeira marcada.
+            let fica = m.iter().position(|x| x.0 && x.1).or_else(|| m.iter().position(|x| x.0));
+            for (i, x) in m.iter_mut().enumerate() {
+                x.0 = Some(i) == fica;
             }
         }
         Tipo::ExatamenteUm | Tipo::PeloMenosUm if marcadas == 0 => {
@@ -263,7 +308,17 @@ impl Config {
     pub fn arquivos(&self, escolhas: &[(usize, Vec<Vec<bool>>)], existe: &dyn Fn(&str) -> bool) -> Vec<Arquivo> {
         let flags = self.flags(escolhas);
         let mut v: Vec<Arquivo> = self.obrigatorios.clone();
-        v.extend(self.escolhidas(escolhas).flat_map(|(o, _)| o.arquivos.iter().cloned()));
+        // Na ordem dos passos: tudo o que as marcadas trazem e, das outras, só o que o autor
+        // disse que vai de qualquer jeito.
+        for (p, passo) in self.passos.iter().enumerate() {
+            let marcas = escolhas.iter().find(|(i, _)| *i == p).map(|(_, m)| m);
+            for (g, grupo) in passo.grupos.iter().enumerate() {
+                for (o, opcao) in grupo.opcoes.iter().enumerate() {
+                    let marcada = marcas.and_then(|m| m.get(g)?.get(o)).copied().unwrap_or(false);
+                    v.extend(opcao.arquivos.iter().filter(|a| marcada || a.sempre || (a.se_servir && opcao.tipo(&flags, existe) != Padrao::Indisponivel)).cloned());
+                }
+            }
+        }
         for (c, lista) in &self.condicionais {
             if c.vale(&flags, existe) {
                 v.extend(lista.iter().cloned());
@@ -342,7 +397,7 @@ mod tests {
   <requiredInstallFiles><folder source="Core" destination=""/></requiredInstallFiles>
   <installSteps order="Explicit">
     <installStep name="Textura">
-      <optionalFileGroups>
+      <optionalFileGroups order="Explicit">
         <group name="Resolução" type="SelectExactlyOne">
           <plugins order="Explicit">
             <plugin name="2K">
@@ -434,10 +489,65 @@ mod tests {
         std::fs::create_dir_all(raiz.join("b")).unwrap();
         std::fs::write(raiz.join("a.esp"), b"1").unwrap();
         std::fs::write(raiz.join("b/a.esp"), b"2").unwrap();
-        let arq = |origem: &str, destino: &str| Arquivo { origem: origem.into(), destino: Some(destino.into()), pasta: false, prioridade: 0 };
+        let arq = |origem: &str, destino: &str| Arquivo { origem: origem.into(), destino: Some(destino.into()), pasta: false, prioridade: 0, sempre: false, se_servir: false };
         let saida = expandir(&[arq("a.esp", "Mod.esp"), arq("b/a.esp", "mod.ESP")], &raiz);
         assert_eq!(saida.len(), 1);
         assert_eq!(saida[0].0, raiz.join("b").join("a.esp"));
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    fn xml_de(corpo: &str) -> String {
+        format!("<config><moduleName>M</moduleName>{corpo}</config>")
+    }
+
+    /// Sem o atributo `order`, vale a ordem alfabética; e o que é "sempre" vai sem ser marcado.
+    #[test]
+    fn a_ordem_do_formato_e_o_que_vai_sem_marcar() {
+        let c = ler(xml_de(r#"<installSteps>
+            <installStep name="B"><optionalFileGroups order="Explicit">
+              <group name="z" type="SelectAny"><plugins order="Descending"><plugin name="a"/><plugin name="c"/><plugin name="b"/></plugins></group>
+              <group name="y" type="SelectAny"><plugins><plugin name="2"/><plugin name="1"/></plugins></group>
+            </optionalFileGroups></installStep>
+            <installStep name="A"><optionalFileGroups><group name="g" type="SelectAny"><plugins>
+              <plugin name="x"><files><file source="sempre.dll" alwaysInstall="true"/><file source="serve.dll" installIfUsable="true"/><file source="so-marcada.dll"/></files><typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+              <plugin name="y"><files><file source="nao-serve.dll" installIfUsable="true"/></files><typeDescriptor><type name="NotUsable"/></typeDescriptor></plugin>
+            </plugins></group></optionalFileGroups></installStep></installSteps>"#).as_bytes()).unwrap();
+        assert_eq!(c.passos.iter().map(|p| p.nome.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        let nomes = |g: &Grupo| g.opcoes.iter().map(|o| o.nome.clone()).collect::<Vec<_>>();
+        assert_eq!((nomes(&c.passos[1].grupos[0]), nomes(&c.passos[1].grupos[1])), (vec!["c".to_string(), "b".into(), "a".into()], vec!["1".to_string(), "2".into()]));
+        let vai: Vec<String> = c.arquivos(&[(0, vec![vec![false, false]])], &|_| false).into_iter().map(|a| a.origem).collect();
+        assert_eq!(vai, ["sempre.dll", "serve.dll"]);
+    }
+
+    /// O arquivo ligado não é "Inactive", e a versão do jogo (que não se mede) vale num "ou".
+    #[test]
+    fn as_condicoes_do_arquivo_ligado_e_da_versao_do_jogo() {
+        let nada = HashMap::new();
+        let de = |estado: &str| Cond::Arquivo("Outro.esp".into(), estado.into());
+        for (estado, com, sem) in [("Active", true, false), ("Inactive", false, false), ("Missing", false, true)] {
+            assert_eq!((de(estado).vale(&nada, &|_| true), de(estado).vale(&nada, &|_| false)), (com, sem), "{estado}");
+        }
+        let c = ler(xml_de(r#"<conditionalFileInstalls><patterns><pattern><dependencies operator="Or">
+            <gameDependency version="1.6"/><flagDependency flag="x" value="1"/></dependencies><files/></pattern></patterns></conditionalFileInstalls>"#).as_bytes()).unwrap();
+        assert!(c.condicionais[0].0.vale(&nada, &|_| false));
+    }
+
+    #[test]
+    fn a_obrigatoria_ganha_da_recomendada_no_grupo_de_uma_so() {
+        let op = |padrao| Opcao { nome: "o".into(), descricao: String::new(), arquivos: vec![], flags: vec![], padrao, padroes: vec![] };
+        let g = Grupo { nome: "g".into(), tipo: Tipo::ExatamenteUm, opcoes: vec![op(Padrao::Recomendada), op(Padrao::Obrigatoria)] };
+        assert_eq!(marcas_padrao(&g, &HashMap::new(), &|_| false), vec![(false, false), (true, true)]);
+    }
+
+    /// O XML salvo na página de código do Windows, e o UTF-16 sem a marca de ordem.
+    #[test]
+    fn o_xml_fora_do_utf8_mantem_os_acentos() {
+        let corpo = xml_de(r#"<requiredInstallFiles><file source="Opção\Señor.esp"/></requiredInstallFiles>"#);
+        let windows: Vec<u8> = corpo.chars().map(|c| c as u32 as u8).collect();
+        assert!(std::str::from_utf8(&windows).is_err());
+        let utf16: Vec<u8> = corpo.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bytes in [windows, utf16] {
+            assert_eq!(ler(&bytes).unwrap().obrigatorios[0].origem, "Opção/Señor.esp");
+        }
     }
 }

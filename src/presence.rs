@@ -28,30 +28,29 @@
 //! de folga contra 5 min, seis contra 10 — e é por isso que o número serve sem
 //! que a dúvida precise ser resolvida antes.
 //!
-//! COMO SE DESLIGA: parando de bater, e só. NUNCA pelo `DELETE` que o
-//! `stop_heartbeat` faz. O endpoint de DELETE não tem escopo — ele apaga TODA a
-//! presença do xuid, inclusive a que outro programa da máquina tenha
-//! registrado (`plan/bit_by_bit/presence.rs:26-35` do xau-core diz isso com
-//! todas as letras, e o sidecar do Hydra tomou a mesma decisão). Parar de bater
-//! deixa a entrada morrer pelo TTL do servidor, que é o mecanismo que o Xbox
-//! oferece para exatamente isto.
+//! COMO SE DESLIGA: parando de bater E avisando o Xbox (`Conta::encerrar`). ANTES ERA SÓ
+//! PARAR, com medo de o pedido apagar a presença de outro programa, e o perfil seguia
+//! dizendo "jogando" por até dez minutos (o prazo que a própria batida pede) depois de o
+//! jogo fechar. O pedido vale para o aparelho do token, que é o do Tungsten: nele, a única
+//! presença é a que este arquivo pôs. Se ele falhar, o registro vence sozinho, como antes.
 //!
-//! ONDE ISTO NÃO ALCANÇA, dito antes que alguém descubra sozinho: se a Vitrine
-//! for fechada com um jogo aberto, o processo morre e ninguém para de bater
-//! porque ninguém sobrou para bater. O perfil fica mostrando o jogo até o TTL
-//! reapar — no pior caso alguns minutos. É a mesma limitação aceita que o
-//! xau-core registra em `dispatch.rs:1217`, e o preço de consertá-la seria um
-//! gancho de saída que dispara rede na hora de fechar.
+//! UMA TAREFA SÓ, SEMPRE A MESMA (`manter`), que olha o que se QUER no perfil (`Querido`: o
+//! jogo aberto e a conta) e leva o Xbox até lá. Antes cada comando criava e abortava a sua,
+//! e o comando esperava a vez na fila da thread do Xbox: com a conta entrando (a janela do
+//! login aberta, as capas baixando), o jogo aberto demorava minutos para aparecer, e o
+//! fechado continuava no perfil. Quem muda o jogo agora fala direto com a tarefa.
 //!
-//! O REPOUSO É O REQUISITO MAIS DURO DESTE ARQUIVO. Um laço que acorda de três
-//! em três minutos é aceitável enquanto há jogo aberto — a máquina está rodando
-//! um jogo, três batidas por hora não existem perto disso. Com o menu parado e
-//! nenhum jogo aberto, ele não pode existir de jeito nenhum. Por isso a tarefa
-//! não é criada na abertura e depois "desligada por uma bandeira": ela é criada
-//! quando o jogo abre e ABORTADA quando ele fecha. Sem tarefa não há
-//! temporizador registrado, e sem temporizador o runtime do tokio estaciona as
-//! threads dele sem prazo — que é o único jeito de custar zero de verdade.
+//! A ORDEM É GARANTIDA porque nada corre em paralelo: o encerrar de um jogo termina antes da
+//! batida do seguinte, e não chega depois dela para apagá-la.
+//!
+//! ONDE ISTO NÃO ALCANÇA: se a Vitrine for fechada com um jogo aberto, ninguém sobra para
+//! bater nem para encerrar, e o perfil mostra o jogo até o registro vencer.
+//!
+//! O REPOUSO É O REQUISITO MAIS DURO DESTE ARQUIVO. Sem jogo aberto (ou sem conta), a tarefa
+//! espera uma mudança em `Querido`, sem temporizador nenhum: é o que faz o menu parado
+//! custar zero.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 /// O período entre batidas, antes do sorteio.
@@ -96,59 +95,138 @@ pub fn interval(base: Duration, roll: u32) -> Duration {
     Duration::from_millis(floor_ms.saturating_add(offset).max(1))
 }
 
-/// Uma batida contra o serviço, isolada atrás de um traço.
-///
-/// POR QUE UM TRAÇO E NÃO O CLIENTE DIRETO: o laço abaixo é a parte que precisa
-/// de teste — repetir, sobreviver a falha, parar quando mandam parar — e testar
-/// isso contra o Xbox de verdade seria um teste que depende de conta, de rede e
-/// de sorte, ou seja, um teste que ninguém roda. Com o traço, o teste conta
-/// batidas de mentira e o comportamento medido é o mesmo.
-///
-/// O futuro é embrulhado em `Box` porque um traço com `async fn` não garante
-/// `Send`, e sem `Send` a tarefa não pode ser criada no runtime de várias
-/// threads. UMA ALOCAÇÃO A CADA 180 SEGUNDOS não é o laço do quadro; a regra de
-/// não alocar é sobre o que roda entre dois pixels.
-pub trait Batida: Send + 'static {
-    fn bater(&self, title_id: u64) -> Futuro<'_>;
+/// Por que o Xbox não aceitou. Cada motivo pede uma espera diferente (ver `manter`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Falha {
+    /// O token venceu: só uma conta renovada resolve, e quem ouve o aviso a renova.
+    Vencida,
+    /// A conta não pode dizer presença (a do login por código leva 403 aqui).
+    Recusada,
+    /// A rede, o serviço fora, o limite de pedidos.
+    Rede(String),
 }
 
-/// O futuro que uma batida devolve. Erro vira texto: quem o recebe só o
-/// registra, e carregar o tipo de erro do `xau-core` até aqui obrigaria o teste
-/// a construir um.
+/// O futuro de um pedido ao serviço. Em `Box` porque um traço com `async fn` não garante
+/// `Send`, e uma alocação a cada três minutos não pesa.
 pub type Futuro<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Falha>> + Send + 'a>>;
 
-/// Bate agora e continua batendo até alguém abortar a tarefa.
+/// Uma conta que sabe dizer e desdizer a presença. É um traço para `manter` ser testado sem
+/// conta, sem rede e sem sorte.
+pub trait Conta: Send + Sync + 'static {
+    fn xuid(&self) -> &str;
+    fn bater(&self, title_id: u64) -> Futuro<'_>;
+    fn encerrar(&self) -> Futuro<'_>;
+}
+
+/// O que o perfil deve mostrar: o jogo aberto, na conta conectada.
+pub struct Querido<C> {
+    jogo: Option<u64>,
+    conta: Option<Arc<C>>,
+}
+
+impl<C> Clone for Querido<C> {
+    fn clone(&self) -> Self {
+        Self { jogo: self.jogo, conta: self.conta.clone() }
+    }
+}
+
+/// Por onde se diz o que o perfil deve mostrar. Não bloqueia nem fala com a rede.
+pub struct Presenca<C>(tokio::sync::watch::Sender<Querido<C>>);
+
+impl<C> Presenca<C> {
+    pub fn nova() -> (Self, tokio::sync::watch::Receiver<Querido<C>>) {
+        let (tx, rx) = tokio::sync::watch::channel(Querido { jogo: None, conta: None });
+        (Self(tx), rx)
+    }
+
+    /// O jogo aberto; `None` quando ele fecha. O mesmo de novo não gasta um pedido.
+    pub fn jogo(&self, title_id: Option<u64>) {
+        let title_id = title_id.filter(|t| *t != 0);
+        self.0.send_if_modified(|q| std::mem::replace(&mut q.jogo, title_id) != title_id);
+    }
+
+    /// A conta conectada (ou o cliente renovado dela); `None` ao sair.
+    pub fn conta(&self, conta: Option<Arc<C>>) {
+        self.0.send_modify(|q| q.conta = conta);
+    }
+}
+
+/// O que aconteceu, para o diário e para renovar a conta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Aviso {
+    NoAr(u64),
+    Encerrada,
+    Falhou(u64, Falha),
+}
+
+/// O prazo de cada pedido. O CLIENTE DO XBOX ESPERA ATÉ CINCO MINUTOS por uma resposta (é o
+/// que as listas grandes precisam) e tenta quatro vezes: uma conexão morta segurava a batida
+/// por mais tempo do que o registro dura, e o jogo sumia do perfil com ele ainda aberto.
+const PRAZO: Duration = Duration::from_secs(30);
+
+/// Leva o perfil até o `Querido` e o mantém lá, até a outra ponta ser largada.
 ///
-/// A PRIMEIRA BATIDA É IMEDIATA, e é a diferença entre a presença aparecer
-/// quando o jogo abre e aparecer três minutos depois. O sono vem DEPOIS da
-/// batida, nunca antes.
-///
-/// FALHA NÃO ENCERRA O LAÇO. Uma queda de rede de dez segundos não pode
-/// desligar a presença pelo resto da partida: a batida seguinte reconstrói o
-/// registro, e no pior caso o perfil fica alguns minutos sem mostrar o jogo.
-/// Sair do laço no primeiro erro trocaria um problema passageiro por um
-/// permanente, e sem nada na tela dizendo por quê. É o mesmo contrato do
-/// xau-core (`plan/bit_by_bit/presence.rs:49-52`).
-///
-/// NÃO HÁ RECUO PROGRESSIVO aqui de propósito: o recuo já existe uma camada
-/// abaixo, no transporte do `xau-core` (`xbox/client/retry.rs`, quatro
-/// tentativas com espera dobrando). Um segundo recuo por cima esticaria o
-/// intervalo além do TTL e derrubaria a presença justamente quando a rede
-/// estivesse ruim — que é quando ela precisa insistir.
-pub async fn laco<B, R>(batida: B, title_id: u64, base: Duration, mut dado: R)
-where
-    B: Batida,
+/// A PRIMEIRA BATIDA É IMEDIATA. A QUE FALHA É REPETIDA LOGO (15, 30 e depois 60 s, com o
+/// período de 180): esperar o período inteiro, duas falhas seguidas já deixavam o registro
+/// vencer. A conta que o Xbox recusa é perguntada só de meia em meia hora.
+pub async fn manter<C, R, A>(
+    mut quer: tokio::sync::watch::Receiver<Querido<C>>,
+    base: Duration,
+    mut dado: R,
+    avisar: A,
+) where
+    C: Conta,
     R: FnMut() -> u32 + Send,
+    A: Fn(Aviso) + Send,
 {
+    // De quem é a presença que está (ou pode estar) no ar.
+    let mut no_ar: Option<Arc<C>> = None;
+    let mut falhas = 0u32;
+    // O último aviso de cada jogo: repetir a mesma falha encheria o diário.
+    let mut dito: Option<Aviso> = None;
     loop {
-        if let Err(erro) = batida.bater(title_id).await {
-            // Sai na saída padrão e não na faixa de estado: a janela está
-            // minimizada durante o jogo inteiro, então publicar isso acordaria
-            // o laço de desenho para escrever um texto que ninguém está vendo.
-            eprintln!("presence: a batida do titulo {title_id} falhou: {erro}");
+        let agora = quer.borrow_and_update().clone();
+        let alvo = agora.jogo.zip(agora.conta.clone());
+        if no_ar.as_ref().is_some_and(|c| alvo.as_ref().is_none_or(|(_, nova)| nova.xuid() != c.xuid())) {
+            if let Some(velha) = no_ar.take() {
+                // O cliente renovado da mesma conta vale mais que o que bateu por último.
+                let conta = agora.conta.filter(|c| c.xuid() == velha.xuid()).unwrap_or(velha);
+                if let Ok(Ok(())) = tokio::time::timeout(PRAZO, conta.encerrar()).await {
+                    avisar(Aviso::Encerrada);
+                }
+                dito = None;
+                falhas = 0;
+            }
+            // Enquanto isso o jogo ou a conta podem ter mudado.
+            continue;
         }
-        tokio::time::sleep(interval(base, dado())).await;
+        let Some((titulo, conta)) = alvo else {
+            if quer.changed().await.is_err() { return; }
+            continue;
+        };
+        no_ar = Some(conta.clone());
+        let fim = tokio::time::timeout(PRAZO, conta.bater(titulo)).await.unwrap_or_else(|_| Err(Falha::Rede("sem resposta".into())));
+        let (aviso, espera) = match fim {
+            Ok(()) => { falhas = 0; (Aviso::NoAr(titulo), base) }
+            Err(falha) => {
+                let espera = match falha {
+                    Falha::Vencida => base,
+                    Falha::Recusada => base * 10,
+                    Falha::Rede(_) => { falhas += 1; (base / 12 * (1 << (falhas - 1).min(2))).min(base) }
+                };
+                (Aviso::Falhou(titulo, falha), espera)
+            }
+        };
+        // A conta vencida é avisada sempre: é o aviso que a renova.
+        if matches!(aviso, Aviso::Falhou(_, Falha::Vencida)) || dito.as_ref().is_none_or(|d| std::mem::discriminant(d) != std::mem::discriminant(&aviso) || matches!((d, &aviso), (Aviso::NoAr(a), Aviso::NoAr(b)) if a != b)) {
+            avisar(aviso.clone());
+        }
+        dito = Some(aviso);
+        tokio::select! {
+            _ = tokio::time::sleep(interval(espera, dado())) => {}
+            mudou = quer.changed() => if mudou.is_err() { return; }
+        }
     }
 }
 
@@ -188,79 +266,10 @@ impl Dado {
     }
 }
 
-/// Algo que se aborta. É o que a vigia sabe fazer com uma tarefa.
-///
-/// POR QUE UM TRAÇO E NÃO `JoinHandle` DIRETO: `JoinHandle` só existe dentro de
-/// um runtime, e a vigia é justamente a parte que precisa de teste sem runtime.
-pub trait Abortavel {
-    fn abortar(&self);
-}
-
-impl Abortavel for tokio::task::JoinHandle<()> {
-    fn abortar(&self) {
-        self.abort();
-    }
-}
-
-/// De quem é a presença que está no ar, e a tarefa que a sustenta.
-///
-/// POR QUE ISTO NÃO É SÓ UM `Option`: a armadilha aqui é silenciosa e cara.
-/// Largar um `JoinHandle` do tokio NÃO para a tarefa — solta ela. Um `take()`
-/// distraído na troca de jogo deixaria dois laços batendo para sempre: o
-/// dobro de despertares com o menu parado, e o título antigo sendo afirmado de
-/// volta a cada três minutos por cima do novo. Aqui não há como largar sem
-/// abortar, porque quem troca e quem para é a mesma função.
-pub struct Vigia<T: Abortavel> {
-    atual: Option<(u64, T)>,
-}
-
-impl<T: Abortavel> Default for Vigia<T> {
-    fn default() -> Self {
-        Self { atual: None }
-    }
-}
-
-impl<T: Abortavel> Vigia<T> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Passa a sustentar este título, abortando o que sustentava antes.
-    ///
-    /// SUBSTITUIR É O CERTO, e não acumular: o heartbeat afirma o conjunto
-    /// inteiro (ver o topo do arquivo), e a Vitrine observa um processo por
-    /// vez. Acumular faria o perfil dizer que a pessoa está jogando o jogo que
-    /// ela fechou meia hora atrás.
-    pub fn comecar(&mut self, title_id: u64, tarefa: T) {
-        self.parar();
-        self.atual = Some((title_id, tarefa));
-    }
-
-    /// Para de sustentar, abortando a tarefa. Sem nada no ar, não faz nada.
-    pub fn parar(&mut self) {
-        if let Some((_, tarefa)) = self.atual.take() {
-            tarefa.abortar();
-        }
-    }
-
-    /// Qual título está sendo afirmado agora, se houver.
-    pub fn batendo(&self) -> Option<u64> {
-        self.atual.as_ref().map(|(id, _)| *id)
-    }
-}
-
-impl<T: Abortavel> Drop for Vigia<T> {
-    /// A thread de trabalho morrendo não pode deixar um laço batendo atrás.
-    fn drop(&mut self) {
-        self.parar();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::Mutex;
 
     /// O intervalo tem que CAIR NA JANELA e tem que VARIAR.
     ///
@@ -311,25 +320,55 @@ mod tests {
         assert!(interval(Duration::ZERO, u32::MAX) >= Duration::from_millis(1));
     }
 
-    /// Uma batida de mentira que conta quantas vezes foi chamada.
-    struct Contador {
-        vezes: Arc<AtomicUsize>,
-        falha: bool,
+    /// O que chegou ao Xbox de mentira, na ordem: "xuid:título" ou "xuid:fim".
+    type Fio = Arc<Mutex<Vec<String>>>;
+
+    struct Falsa {
+        xuid: &'static str,
+        fio: Fio,
+        falha: Option<Falha>,
+        demora: Duration,
     }
 
-    impl Batida for Contador {
-        fn bater(&self, _title_id: u64) -> Futuro<'_> {
-            self.vezes.fetch_add(1, Ordering::Release);
-            let falha = self.falha;
+    impl Conta for Falsa {
+        fn xuid(&self) -> &str { self.xuid }
+        fn bater(&self, title_id: u64) -> Futuro<'_> {
             Box::pin(async move {
-                if falha {
-                    Err("de mentira".to_string())
-                } else {
-                    Ok(())
-                }
+                tokio::time::sleep(self.demora).await;
+                self.fio.lock().unwrap().push(format!("{}:{title_id}", self.xuid));
+                self.falha.clone().map_or(Ok(()), Err)
+            })
+        }
+        fn encerrar(&self) -> Futuro<'_> {
+            Box::pin(async move {
+                tokio::time::sleep(self.demora).await;
+                self.fio.lock().unwrap().push(format!("{}:fim", self.xuid));
+                Ok(())
             })
         }
     }
+
+    fn conta(xuid: &'static str, fio: &Fio, falha: Option<Falha>) -> Option<Arc<Falsa>> {
+        Some(Arc::new(Falsa { xuid, fio: fio.clone(), falha, demora: Duration::ZERO }))
+    }
+
+    /// Roda `f` com a tarefa no ar e período de `base` ms; devolve o fio e os avisos.
+    fn com_tarefa<F: std::future::Future<Output = ()>>(base: u64, f: impl FnOnce(Presenca<Falsa>, Fio) -> F) -> (Vec<String>, Vec<Aviso>) {
+        let (fio, avisos): (Fio, Arc<Mutex<Vec<Aviso>>>) = Default::default();
+        runtime().block_on(async {
+            let (p, rx) = Presenca::nova();
+            let mut dado = Dado::semeado(7);
+            let a = avisos.clone();
+            let tarefa = tokio::spawn(manter(rx, Duration::from_millis(base), move || dado.rolar(), move |x| a.lock().unwrap().push(x)));
+            f(p, fio.clone()).await;
+            // A outra ponta foi largada: a tarefa acaba sozinha, sem ficar batendo.
+            tokio::time::timeout(Duration::from_secs(5), tarefa).await.expect("a tarefa não acabou").unwrap();
+        });
+        let r = (fio.lock().unwrap().clone(), avisos.lock().unwrap().clone());
+        r
+    }
+
+    async fn espera(ms: u64) { tokio::time::sleep(Duration::from_millis(ms)).await }
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -338,210 +377,108 @@ mod tests {
             .expect("runtime de teste")
     }
 
-    /// A primeira batida sai na hora, e o laço continua batendo depois.
-    ///
-    /// O QUE ESTE TESTE PEGA: dois defeitos que não dão erro nenhum.
-    ///
-    /// 1. Dormir antes de bater. A presença só apareceria três minutos depois
-    ///    de o jogo abrir, e numa partida curta não apareceria nunca.
-    /// 2. Bater uma vez e parar. O perfil mostraria o jogo por alguns minutos e
-    ///    depois pararia sozinho, com o jogo ainda aberto — o defeito aparece
-    ///    longe da causa e ninguém liga um ao outro.
-    ///
-    /// O período de teste é de 40 ms para o teste levar milissegundos; a conta
-    /// do intervalo é a mesma, só a escala muda.
     #[test]
-    fn a_primeira_batida_e_imediata_e_o_laco_repete() {
-        let vezes = Arc::new(AtomicUsize::new(0));
-        let contador = Contador {
-            vezes: vezes.clone(),
-            falha: false,
-        };
-
-        runtime().block_on(async move {
-            let mut dado = Dado::semeado(7);
-            let tarefa = tokio::spawn(laco(
-                contador,
-                1234,
-                Duration::from_millis(40),
-                move || dado.rolar(),
-            ));
-
-            // Um respiro só para a tarefa começar: a primeira batida não espera
-            // sono nenhum, então ela já tem que ter acontecido aqui.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            assert_eq!(
-                vezes.load(Ordering::Acquire),
-                1,
-                "a primeira batida tem que sair antes de qualquer sono"
-            );
-
-            /* Com janela de 40 ms, o intervalo cai em [34 ms, 46 ms). Em 150 ms
-             * cabem no mínimo três batidas depois da primeira, e no máximo
-             * quatro. O teste pede >= 3 no total para não depender do sorteio. */
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let repetiu = vezes.load(Ordering::Acquire);
-            assert!(
-                repetiu >= 3,
-                "o laco bateu {repetiu} vezes em 155 ms; ele tinha que repetir"
-            );
-
-            tarefa.abort();
+    fn abre_mostra_na_hora_e_fecha_encerra_na_hora() {
+        let (fio, avisos) = com_tarefa(600_000, |p, fio| async move {
+            p.conta(conta("ana", &fio, None));
+            espera(20).await;
+            assert!(fio.lock().unwrap().is_empty(), "sem jogo aberto, nada sai");
+            p.jogo(Some(1));
+            p.jogo(Some(1));
+            espera(20).await;
+            // Aberto de novo sem fechar: o mesmo título não gasta outro pedido.
+            p.jogo(Some(1));
+            espera(20).await;
+            assert_eq!(*fio.lock().unwrap(), ["ana:1"]);
+            p.jogo(None);
+            espera(20).await;
         });
+        assert_eq!(fio, ["ana:1", "ana:fim"]);
+        assert_eq!(avisos, [Aviso::NoAr(1), Aviso::Encerrada]);
     }
 
-    /// Batida que falha não desliga a presença.
-    ///
-    /// O QUE ESTE TESTE PEGA: um `?` ou um `return` no ramo de erro. Uma queda
-    /// de rede de dez segundos desligaria a presença pelo resto da partida, e
-    /// nada na tela diria por quê — o jogo continua aberto, o perfil só para de
-    /// mostrar. É o defeito que só aparece na casa de quem tem internet ruim.
+    /// O registro do Xbox vence: com o jogo aberto, a batida se repete.
     #[test]
-    fn falha_de_rede_nao_encerra_o_laco() {
-        let vezes = Arc::new(AtomicUsize::new(0));
-        let contador = Contador {
-            vezes: vezes.clone(),
-            falha: true,
-        };
-
-        runtime().block_on(async move {
-            let mut dado = Dado::semeado(11);
-            let tarefa = tokio::spawn(laco(
-                contador,
-                1234,
-                Duration::from_millis(40),
-                move || dado.rolar(),
-            ));
-            tokio::time::sleep(Duration::from_millis(155)).await;
-            let insistiu = vezes.load(Ordering::Acquire);
-            tarefa.abort();
-            assert!(
-                insistiu >= 3,
-                "so {insistiu} tentativas: o laco desistiu na primeira falha"
-            );
+    fn com_o_jogo_aberto_a_batida_se_repete() {
+        let (fio, avisos) = com_tarefa(40, |p, fio| async move {
+            p.conta(conta("ana", &fio, None));
+            p.jogo(Some(1));
+            espera(300).await;
         });
+        assert!(fio.len() >= 3, "{fio:?}");
+        assert_eq!(avisos, [Aviso::NoAr(1)], "repetir não enche o diário");
     }
 
-    /// O laço abortado para de bater de verdade.
-    ///
-    /// O QUE ESTE TESTE PEGA: a tarefa que sobrevive ao cancelamento. Este é o
-    /// defeito proibido deste programa inteiro — com o menu parado e nenhum
-    /// jogo aberto, uma thread acordando de três em três minutos para falar com
-    /// a rede. E, pior, afirmando que a pessoa está jogando um jogo que ela
-    /// fechou.
+    /// O encerrar demora mais que a pessoa: o jogo seguinte abre antes de ele acabar, e o
+    /// pedido do primeiro não pode chegar depois da batida do segundo.
     #[test]
-    fn abortar_para_de_bater() {
-        let vezes = Arc::new(AtomicUsize::new(0));
-        let contador = Contador {
-            vezes: vezes.clone(),
-            falha: false,
-        };
-
-        runtime().block_on(async move {
-            let mut dado = Dado::semeado(13);
-            let tarefa = tokio::spawn(laco(
-                contador,
-                1234,
-                Duration::from_millis(20),
-                move || dado.rolar(),
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            tarefa.abort();
-            // Deixa o abortamento acontecer de fato antes de congelar a conta.
-            let _ = tarefa.await;
-            let quando_parou = vezes.load(Ordering::Acquire);
-
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            assert_eq!(
-                vezes.load(Ordering::Acquire),
-                quando_parou,
-                "o laco continuou batendo depois de abortado"
-            );
+    fn fechar_e_abrir_outro_logo_termina_no_outro() {
+        let (fio, _) = com_tarefa(600_000, |p, fio| async move {
+            p.conta(Some(Arc::new(Falsa { xuid: "ana", fio, falha: None, demora: Duration::from_millis(40) })));
+            p.jogo(Some(1));
+            espera(80).await;
+            p.jogo(None);
+            espera(10).await;
+            p.jogo(Some(2));
+            espera(200).await;
         });
+        assert_eq!(fio, ["ana:1", "ana:fim", "ana:2"]);
     }
 
-    /// Tarefa de mentira que registra quantas vezes foi abortada.
-    struct TarefaFalsa(Arc<AtomicUsize>);
-
-    impl Abortavel for TarefaFalsa {
-        fn abortar(&self) {
-            self.0.fetch_add(1, Ordering::Release);
-        }
-    }
-
-    /// Trocar de jogo aborta o laço anterior; parar aborta o atual.
-    ///
-    /// O QUE ESTE TESTE PEGA: a troca que larga o `JoinHandle` em vez de
-    /// abortá-lo. Largar um `JoinHandle` do tokio SOLTA a tarefa em vez de
-    /// pará-la, então o sintoma seria dois laços batendo — o dobro de
-    /// despertares e o título velho sendo afirmado de volta por cima do novo a
-    /// cada três minutos. Nada disso dá erro; dá um perfil que mostra o jogo
-    /// errado de vez em quando.
+    /// Trocar de jogo sem fechar troca o conjunto inteiro; trocar de conta encerra a antiga,
+    /// que ficava dizendo "jogando" até vencer; sair da conta também.
     #[test]
-    fn trocar_de_jogo_aborta_o_laco_anterior() {
-        let abortos = Arc::new(AtomicUsize::new(0));
-        let mut vigia = Vigia::new();
-
-        vigia.comecar(111, TarefaFalsa(abortos.clone()));
-        assert_eq!(vigia.batendo(), Some(111));
-        assert_eq!(abortos.load(Ordering::Acquire), 0);
-
-        vigia.comecar(222, TarefaFalsa(abortos.clone()));
-        assert_eq!(
-            abortos.load(Ordering::Acquire),
-            1,
-            "trocar de jogo tinha que abortar o laco do jogo anterior"
-        );
-        assert_eq!(
-            vigia.batendo(),
-            Some(222),
-            "o titulo afirmado tem que ser SO o novo — o heartbeat afirma o \
-             conjunto inteiro, entao acumular mostraria o jogo velho"
-        );
+    fn a_conta_que_sai_nao_fica_jogando() {
+        let (fio, _) = com_tarefa(600_000, |p, fio| async move {
+            // O jogo abriu antes de a conta entrar.
+            p.jogo(Some(1));
+            espera(10).await;
+            p.conta(conta("ana", &fio, None));
+            espera(20).await;
+            p.jogo(Some(2));
+            espera(20).await;
+            p.conta(conta("bia", &fio, None));
+            espera(20).await;
+            p.conta(None);
+            espera(20).await;
+        });
+        assert_eq!(fio, ["ana:1", "ana:2", "ana:fim", "bia:2", "bia:fim"]);
     }
 
-    /// Parar deixa a vigia sem nada no ar, e parar duas vezes não faz nada.
-    ///
-    /// O QUE ESTE TESTE PEGA: o "parar" que não para — a presença continuaria
-    /// de pé com o jogo fechado, e o laço continuaria acordando a máquina com o
-    /// menu parado, que é a coisa que este programa não faz.
+    /// Falha de rede não desiste e insiste antes do período inteiro (aqui, de 600 ms).
     #[test]
-    fn parar_desliga_e_e_idempotente() {
-        let abortos = Arc::new(AtomicUsize::new(0));
-        let mut vigia = Vigia::new();
-
-        vigia.parar();
-        assert_eq!(
-            abortos.load(Ordering::Acquire),
-            0,
-            "parar sem jogo aberto nao pode fazer nada"
-        );
-
-        vigia.comecar(333, TarefaFalsa(abortos.clone()));
-        vigia.parar();
-        assert_eq!(abortos.load(Ordering::Acquire), 1);
-        assert_eq!(vigia.batendo(), None, "depois de parar nao ha o que afirmar");
-
-        vigia.parar();
-        assert_eq!(
-            abortos.load(Ordering::Acquire),
-            1,
-            "parar de novo nao pode abortar uma tarefa que ja saiu"
-        );
+    fn falha_de_rede_insiste_logo() {
+        let (fio, avisos) = com_tarefa(600, |p, fio| async move {
+            p.conta(conta("ana", &fio, Some(Falha::Rede("caiu".into()))));
+            p.jogo(Some(1));
+            espera(400).await;
+        });
+        assert!(fio.len() >= 3, "{fio:?}");
+        assert_eq!(avisos, [Aviso::Falhou(1, Falha::Rede("caiu".into()))], "a mesma falha é dita uma vez");
     }
 
-    /// Largar a vigia aborta o que ela sustentava.
-    ///
-    /// O QUE ESTE TESTE PEGA: a thread do Xbox encerrando — por erro ou por
-    /// fechamento — e deixando um laço batendo atrás dela, sem ninguém para
-    /// pará-lo.
+    /// O token vencido pede a renovação, e a conta renovada bate na hora, sem esperar.
     #[test]
-    fn largar_a_vigia_aborta() {
-        let abortos = Arc::new(AtomicUsize::new(0));
-        {
-            let mut vigia = Vigia::new();
-            vigia.comecar(444, TarefaFalsa(abortos.clone()));
-        }
-        assert_eq!(abortos.load(Ordering::Acquire), 1);
+    fn conta_vencida_volta_com_o_cliente_novo() {
+        let (fio, avisos) = com_tarefa(600_000, |p, fio| async move {
+            p.conta(conta("ana", &fio, Some(Falha::Vencida)));
+            p.jogo(Some(1));
+            espera(20).await;
+            p.conta(conta("ana", &fio, None));
+            espera(20).await;
+        });
+        assert_eq!(fio, ["ana:1", "ana:1"], "a mesma conta não encerra nada");
+        assert_eq!(avisos, [Aviso::Falhou(1, Falha::Vencida), Aviso::NoAr(1)]);
+    }
+
+    /// Zero é o "não sei" da biblioteca: nunca vira presença.
+    #[test]
+    fn titulo_zero_nao_e_jogo() {
+        let (fio, _) = com_tarefa(600_000, |p, fio| async move {
+            p.conta(conta("ana", &fio, None));
+            p.jogo(Some(0));
+            espera(20).await;
+        });
+        assert!(fio.is_empty());
     }
 }

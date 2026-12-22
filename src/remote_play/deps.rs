@@ -64,6 +64,8 @@ fn run_elevated(file: &std::path::Path) -> Result<u32> {
         lpParameters: w!("/passive /norestart"),
         nShow: 1, ..Default::default()
     };
+    // O pedido de administrador precisa da frente, que a dashboard tranca (`foco_trava`).
+    crate::foco_trava::liberar();
     unsafe {
         if ShellExecuteExW(&mut info).is_err() {
             let error = GetLastError();

@@ -1,46 +1,51 @@
-//! O tema PS5ish: a dash do tema de mesmo nome para o Playnite, de davidkgriggs, refeita em
-//! Rust sobre o desenho do Tungsten.
+//! O tema PS5ish: a dash do console de hoje, refeita em Rust sobre o desenho do Tungsten.
 //!
-//! AS MEDIDAS, AS CORES E OS TEMPOS SÃO OS DO ORIGINAL (versão 5.0.3, licença MIT, ver
-//! `assets/temas/ps5ish/LICENSE`): a régua é a de 1920×1080 dele, e cada número aqui saiu do
-//! XAML ou das telas que o autor publicou. OS ÍCONES E A FOTO DE FUNDO DA GRADE são os
-//! arquivos do próprio tema, no tamanho em que ele os desenha (ver `ps5ish_folha.rs`). As
-//! fotos dos jogos vêm de onde o Playnite as busca para o tema: a capa vertical da Steam,
-//! recortada no meio; a arte larga (`library_hero`) no fundo; e o `logo.png` da loja.
+//! AS MEDIDAS E AS CORES saíram da tela do console em 1920×1080: a régua é essa, e cada número
+//! daqui foi lido nela. O movimento (a faixa que anda em 0,1 s, o anel que gira, a luz que
+//! varre o bloco) e as fotos de fundo vêm do tema de mesmo nome para o Playnite, de
+//! davidkgriggs (versão 5.0.3, licença MIT, ver `assets/temas/ps5ish/LICENSE` e
+//! `ps5ish_folha.rs`). As letras e os ícones são da casa (`montar_ps.py`, `icones_ps.py`).
 //!
-//! O QUE É TELA DO PS5ISH: o Início (a fileira de blocos, a loja e "todos os jogos"), a grade
-//! de todos os jogos e a ficha. O resto do Tungsten (Configurações, Downloads, amigos) usa as
-//! mesmas telas de sempre nas cores daqui: ver `temas::cor`.
-//!
-//! A NAVEGAÇÃO do Início mora aqui (`passo`) e devolve as mesmas `Action` do console, para o
-//! laço principal não ganhar um segundo caminho de abrir jogo, ajustes ou downloads. As
-//! fileiras são as do `console_model::State`: 0 o alto, 1 os botões, 2 os jogos (o mesmo
-//! número da prateleira), e as daqui em diante.
+//! O QUE É TELA DAQUI: a página do jogo e a biblioteca, mais as peças que todas usam (`Tela`).
+//! O Início mora em `ps5_inicio.rs`; o centro de controle, em `ps5_guia.rs`; os ajustes e os
+//! troféus, em `ps5_console.rs`; os amigos e as conversas, em `ps5_social.rs`; o teclado, em
+//! `ps5_teclado.rs`. O resto do Tungsten usa as mesmas telas de sempre nas cores daqui: ver
+//! `temas::cor`.
 
 use crate::{
     console_layout::text,
-    console_model::{Action, Input, Page, State},
+    console_model::Page,
     glass,
     layout::{self, Focus, Fonts, Grid, QuadList, Screen, UiState, SOURCES},
     library::{Library, Source},
-    listas::Prateleira,
-    ps5ish_folha::{self as folha, Img},
     motion::mix,
+    ps5_icones as ic,
+    ps5ish_folha::{self as folha, Img},
     settings_screen::symbol,
     system_icons as icon,
     text::{Atlas, Font, FontKey, Weight},
     theme::{alpha, Color, Theme},
 };
+use std::sync::{Arc, OnceLock};
 
-/// Quantos jogos a fileira mostra, entre a loja e "todos os jogos".
+/// Quantos jogos a fileira mostra, entre as boas-vindas e a biblioteca.
 pub const VAGAS: usize = 12;
 
+/// As fileiras do Início (ver `ps5_inicio.rs`).
 pub const TOPO: usize = 0;
 pub const BOTOES: usize = 1;
 pub const FILEIRA: usize = 2;
 pub const LOJA: usize = 3;
 pub const MAIS: usize = 4;
 pub const MENU: usize = 5;
+pub const BEMVINDO: usize = 6;
+pub const WIDGETS: usize = 7;
+pub const OPCOES: usize = 8;
+pub const MIDIA: usize = 9;
+/// A primeira visita da sessão: ainda não há bloco para onde voltar.
+pub const NENHUMA: usize = usize::MAX;
+/// O lugar do primeiro jogo na faixa: antes dele, a loja e as boas-vindas.
+pub(crate) const JOGO_0: usize = 2;
 
 /* ------------------------------------------------------------------ */
 /* Letras                                                             */
@@ -48,49 +53,77 @@ pub const MENU: usize = 5;
 
 const LEVE: &str = "Segoe UI Light";
 const MEIA: &str = "Segoe UI Semibold";
-const LATO: &str = "Lato";
-/// Os tamanhos do tema, em 1080p.
-const LETRAS: [(f32, Weight, &str); 18] = [
+/// As duas letras da dash do console (ver `assets/console/fontes/montar_ps.py`).
+pub(crate) const FINA: &str = "Tungsten PS Fina";
+pub(crate) const FORTE: &str = "Tungsten PS Forte";
+const ICONES: &str = crate::ps5_icones::FONT;
+/// Os tamanhos, em 1080p, medidos na tela do console. As quatro de Segoe são dos temas Xbox.
+const LETRAS: [(f32, Weight, &str); 26] = [
     (52.0, Weight::Light, LEVE),
     (40.0, Weight::Light, LEVE),
-    (36.0, Weight::Light, LEVE),
-    (32.0, Weight::Light, LEVE),
-    (30.0, Weight::Light, LEVE),
-    (28.0, Weight::Light, LEVE),
-    (26.0, Weight::Light, LEVE),
-    (22.0, Weight::Light, LEVE),
-    (40.0, Weight::Bold, LATO),
-    (30.0, Weight::Bold, LATO),
-    (24.0, Weight::DemiBold, MEIA),
+    (45.0, Weight::Normal, FINA),
+    (38.0, Weight::Normal, FINA),
+    (30.0, Weight::Normal, FINA),
+    (24.0, Weight::Normal, FINA),
+    (21.0, Weight::Normal, FINA),
+    (18.0, Weight::Normal, FINA),
+    (35.0, Weight::Normal, FORTE),
+    (29.0, Weight::Normal, FORTE),
+    (23.0, Weight::Normal, FORTE),
     (22.0, Weight::DemiBold, MEIA),
     (17.0, Weight::DemiBold, MEIA),
-    // Os ícones do menu: o Segoe Fluent Icons do Windows, `FontSize="24"` (MainMenu.xaml).
-    (24.0, Weight::Normal, crate::system_icons::RESERVA),
+    (20.0, Weight::Normal, FORTE),
     // As do tema Xbox (ver `xboxish.rs`).
     (20.0, Weight::Normal, "Segoe UI"),
     (26.0, Weight::Normal, "Segoe UI"),
     (26.0, Weight::DemiBold, MEIA),
     // Os ícones grandes: o do atlas dividido tem 32, e ampliado borra.
     (54.0, Weight::Normal, crate::system_icons::FONT),
+    (18.0, Weight::Normal, FORTE),
+    (15.0, Weight::Normal, FORTE),
+    (60.0, Weight::Normal, FINA),
+    // Os ícones do tema, nos três tamanhos em que ele os usa.
+    (26.0, Weight::Normal, ICONES),
+    (42.0, Weight::Normal, ICONES),
+    (88.0, Weight::Normal, ICONES),
+    // O número do meio no cartão dos troféus.
+    (46.0, Weight::Normal, FORTE),
+    // O texto das mensagens.
+    (26.0, Weight::Normal, FINA),
 ];
 pub(crate) const L52: usize = 0;
 pub(crate) const L40: usize = 1;
-const L36: usize = 2;
-const L32: usize = 3;
-const L30: usize = 4;
-const L28: usize = 5;
-const L26: usize = 6;
-const L22: usize = 7;
-const B40: usize = 8;
-const B30: usize = 9;
-const S24: usize = 10;
+pub(crate) const F46: usize = 2;
+pub(crate) const F38: usize = 3;
+pub(crate) const F30: usize = 4;
+pub(crate) const F24: usize = 5;
+pub(crate) const F21: usize = 6;
+pub(crate) const F18: usize = 7;
+pub(crate) const N35: usize = 8;
+pub(crate) const N29: usize = 9;
+pub(crate) const N23: usize = 10;
 pub(crate) const S22: usize = 11;
 const S17: usize = 12;
-const ICONE24: usize = 13;
+pub(crate) const N20: usize = 13;
 pub(crate) const R20: usize = 14;
 pub(crate) const R26: usize = 15;
 pub(crate) const S26: usize = 16;
 const ICONE54: usize = 17;
+pub(crate) const N18: usize = 18;
+pub(crate) const N15: usize = 19;
+pub(crate) const F60: usize = 20;
+const I26: usize = 21;
+const I42: usize = 22;
+const I88: usize = 23;
+pub(crate) const N46: usize = 24;
+pub(crate) const F26: usize = 25;
+
+/// Quanto uma letra do tema sobe para as maiúsculas ficarem no meio da linha, onde o console as
+/// põe: o meio da caixa da letra fica abaixo delas.
+fn acima(k: usize) -> f32 {
+    let (px, _, familia) = LETRAS[k];
+    if familia == FINA || familia == FORTE { px * 0.062 } else { 0.0 }
+}
 
 /// A escala em que o atlas rasteriza as letras do tema: a mesma régua do desenho
 /// (1080 de altura), para cada letra cair no pixel da tela como no original. Passando de
@@ -108,7 +141,7 @@ pub fn fontes(escala: f32) -> impl Iterator<Item = FontKey> {
 }
 
 /* ------------------------------------------------------------------ */
-/* Cores (Constants.xaml)                                              */
+/* Cores                                                               */
 /* ------------------------------------------------------------------ */
 
 pub(crate) const fn argb(v: u32) -> Color {
@@ -116,16 +149,47 @@ pub(crate) const fn argb(v: u32) -> Color {
 }
 const ALTO: Color = argb(0xff090c13);
 const PE: Color = argb(0xff181a1e);
-const TEXTO: Color = argb(0xfff5f5f5);
-const ESCURO: Color = argb(0xff282828);
+pub(crate) const TEXTO: Color = argb(0xfff0f0f0);
+pub(crate) const ESCURO: Color = argb(0xff282828);
 pub(crate) const BRANCO: Color = [1.0; 4];
-const PRETO: Color = [0.0, 0.0, 0.0, 1.0];
-const REPOUSO: Color = argb(0x40808080);
-const ACESO: Color = argb(0xfff2f2f2);
-const CAIXA: Color = argb(0xb9000000);
-const LADRILHO: Color = argb(0x80100100);
+pub(crate) const PRETO: Color = [0.0, 0.0, 0.0, 1.0];
+/// A pílula parada: vidro claro. Em foco: quase branca, com a letra escura.
+const REPOUSO: Color = argb(0x24ffffff);
+const ACESO: Color = argb(0xfff0f0f0);
+/// O painel que sai por cima das páginas (o menu do perfil, os do centro de controle).
+pub(crate) const PAINEL: Color = argb(0xff1f2127);
+const CAIXA: Color = argb(0xd0121519);
+const LADRILHO: Color = argb(0xcc14161c);
+pub(crate) const VERDE: Color = argb(0xff14e07c);
+pub(crate) const VERMELHO: Color = argb(0xffe8404a);
+pub(crate) const AMARELO: Color = argb(0xffffd24a);
+pub(crate) const AZUL: Color = argb(0xff4da8ff);
+/// Os nomes de `selos`, que o tema Xbox também usa.
 const ONLINE: Color = argb(0xff00ff48);
 const AVISO: Color = argb(0xff00a4ff);
+
+/* ------------------------------------------------------------------ */
+/* Os troféus                                                          */
+/* ------------------------------------------------------------------ */
+
+/// Os troféus da pessoa em todos os jogos: platina, ouro, prata e bronze.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Resumo { pub obtidos: u32, pub tacas: [u32; 4] }
+
+/// A taça de uma conquista, pela raridade: até 10% dos jogadores, ouro; até 30%, prata; o
+/// resto, bronze. Sem a raridade não há como saber, e ela não ganha taça.
+pub(crate) fn taca_de(raridade: Option<f32>) -> Option<usize> {
+    match raridade { Some(r) if r < 0.0 => None, Some(r) if r < 10.0 => Some(1), Some(r) if r < 30.0 => Some(2), Some(_) => Some(3), None => None }
+}
+
+/// A conta das taças. A platina é o jogo com tudo.
+pub fn resumir(p: &crate::perfil::Perfil) -> Resumo {
+    let mut tacas = [p.completos() as u32, 0, 0, 0];
+    for c in p.jogos.iter().flat_map(|j| j.conquistas.iter()).filter(|c| c.obtida) {
+        if let Some(t) = taca_de(c.pct().filter(|r| *r > 0.0)) { tacas[t] += 1; }
+    }
+    Resumo { obtidos: p.conquistas_obtidas(), tacas }
+}
 
 /* ------------------------------------------------------------------ */
 /* Estado e tempo                                                      */
@@ -133,40 +197,87 @@ const AVISO: Color = argb(0xff00a4ff);
 
 /// Um tempo que já passou faz muito: o que começa assim está em repouso.
 pub(crate) const FAZ_TEMPO: f32 = 99.0;
-/// A abertura do tema (`AnimatedIntro`, Main.xaml) some aos 2 s: `IntroTimespan` (1 s) mais
-/// o segundo em que o quadro apaga. Só então a fileira e os botões do alto começam a entrar.
-const ABERTURA: f32 = 2.0;
+/// Quanto dura a abertura. Só então a fileira e os botões do alto começam a entrar.
+pub(crate) const ABERTURA: f32 = 2.0;
+
+/// As seções da página do jogo.
+pub(crate) const S_BOTOES: usize = 0;
+pub(crate) const S_MIDIA: usize = 1;
+pub(crate) const S_TEXTOS: usize = 2;
+pub(crate) const S_CARTOES: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct Estado {
     /// A fileira já recebeu o foco nesta visita ao Início.
     pub entrou: bool,
-    /// Ficha: 0 os botões, 1 a mídia, 2 os painéis de texto.
+    /// Página do jogo: 0 os botões, 1 a mídia, 2 os textos, 3 os cartões.
     pub secao: usize,
-    /// Ficha: a mídia na tela inteira.
+    /// Página do jogo: a mídia na tela inteira.
     pub zoom: bool,
-    /// De que bloco é a página (jogo, loja ou todos), mesmo com o foco no alto.
-    base: usize,
-    /// Para onde o foco volta: quem entrou no Catálogo pela loja volta na loja.
-    volta: usize,
+    /// Página do jogo: 1 o foco no botão dos três pontos, 2 o menu dele aberto.
+    pub mais: u8,
+    /// Página do jogo: qual cartão, e quais existem (1 os troféus, 2 os amigos).
+    pub cartao: usize,
+    pub cartoes: std::cell::Cell<u8>,
+    /// De que bloco é a página do Início, mesmo com o foco no alto.
+    pub(crate) base: usize,
+    /// Para onde o foco volta, e em qual jogo: quem saiu da loja volta na loja.
+    pub(crate) volta: usize,
+    pub(crate) volta_sel: usize,
+    /// A aba Mídia: aberta, o bloco dela, os apps (posições em `ui.pc.apps`) e de que lista saíram.
+    pub midia: bool,
+    pub midia_sel: usize,
+    pub midia_apps: Vec<usize>,
+    midia_de: u64,
+    pub(crate) pediu_apps: bool,
+    /// A linha por onde a pessoa anda nos cartões das boas-vindas.
+    pub(crate) linha_dos_cartoes: usize,
+    /// O jogo do cartão da loja (sai da biblioteca, que a navegação não tem).
+    pub loja_em_destaque: Option<u32>,
+    /// O disco dos jogos: (livre, total).
+    pub disco: Option<(u64, u64)>,
+    /// Os troféus, contados numa thread.
+    pub resumo: Arc<OnceLock<Resumo>>,
+    /// As fotos dos amigos na placa, pelo endereço.
+    pub fotos: std::collections::HashMap<String, i32>,
+    /// O centro de controle: o botão da barra, o cartão e o painel aberto (ver `ps5_guia.rs`).
+    pub controle: crate::ps5_guia::Controle,
+    /// O que os painéis dele leem do PC, a fatia da capa do disco que toca, e a janela do jogo
+    /// aberto (o Seletor não a repete).
+    pub pc: crate::guia_pc::Retrato,
+    pub disco_da_musica: i32,
+    pub janela_do_jogo: usize,
+    /// O perfil está na visão geral, e o cartão dela em foco (ver `ps5_telas.rs`).
+    pub perfil_geral: bool,
+    pub perfil_sel: usize,
+    /// A Game Base (ver `ps5_social.rs`).
+    pub social: crate::ps5_social::Estado,
     foco_id: u64,
     pagina_id: u64,
     tela_id: u64,
     ficha_id: (usize, u32),
     /// Segundos desde que o foco, a página e a tela mudaram.
-    foco_t: f32,
-    pagina_t: f32,
-    tela_t: f32,
-    /// O relógio do anel, que não recomeça.
-    intro_t: f32,
+    pub(crate) foco_t: f32,
+    pub(crate) pagina_t: f32,
+    pub(crate) tela_t: f32,
+    pub(crate) intro_t: f32,
     /// Segundos desde que o Início apareceu pela primeira vez: a abertura do tema.
-    abertura_t: f32,
+    pub(crate) abertura_t: f32,
     /// Só nas capturas (`--abertura-em`): a abertura parada num instante.
-    abertura_fixa: Option<f32>,
-    pos: Corrida,
+    pub(crate) abertura_fixa: Option<f32>,
+    pub(crate) pos: Corrida,
+    /// Os cartões das boas-vindas: quanto a página subiu, e quanto correu de lado.
+    pub(crate) desce: Corrida,
+    pub(crate) lado: Corrida,
     rolagem: Corrida,
     zoom_c: Corrida,
     midia_c: Corrida,
+    /// As listas do sistema: as categorias, as linhas e os troféus.
+    pub(crate) rola_ajustes: Corrida,
+    pub(crate) rola_linhas: Corrida,
+    pub(crate) rola_trofeus: Corrida,
+    /// O que está aberto nas listas de troféus (ver `ps5_trofeus.rs`).
+    pub trofeus: crate::ps5_trofeus::Trofeus,
     /// Segundos desde o primeiro quadro do vídeo de fundo.
     video_t: f32,
 }
@@ -174,11 +285,17 @@ pub struct Estado {
 impl Default for Estado {
     fn default() -> Self {
         Estado {
-            entrou: false, secao: 0, zoom: false, base: FILEIRA, volta: FILEIRA,
+            entrou: false, secao: S_BOTOES, zoom: false, mais: 0, cartao: 0, cartoes: Default::default(),
+            base: BEMVINDO, volta: NENHUMA, volta_sel: 0,
+            midia: false, midia_sel: 0, midia_apps: Vec::new(), midia_de: 0, pediu_apps: false,
+            linha_dos_cartoes: 0, loja_em_destaque: None, disco: None, resumo: Default::default(), fotos: Default::default(), controle: Default::default(), pc: Default::default(), disco_da_musica: -1, janela_do_jogo: 0,
+            perfil_geral: false, perfil_sel: 0, social: Default::default(),
             foco_id: 0, pagina_id: 0, tela_id: 0, ficha_id: (usize::MAX, 0),
             foco_t: FAZ_TEMPO, pagina_t: FAZ_TEMPO, tela_t: FAZ_TEMPO, intro_t: 0.0,
             abertura_t: 0.0, abertura_fixa: None,
-            pos: Corrida::em(1.0), rolagem: Corrida::em(0.0), zoom_c: Corrida::em(0.0), midia_c: Corrida::em(0.0), video_t: 0.0,
+            pos: Corrida::em(1.0), desce: Corrida::em(0.0), lado: Corrida::em(0.0),
+            rolagem: Corrida::em(0.0), zoom_c: Corrida::em(0.0), midia_c: Corrida::em(0.0), video_t: 0.0,
+            rola_ajustes: Corrida::em(0.0), rola_linhas: Corrida::em(0.0), rola_trofeus: Corrida::em(0.0), trofeus: Default::default(),
         }
     }
 }
@@ -204,11 +321,11 @@ impl Corrida {
 }
 
 /// `SineEase EaseInOut`.
-fn seno(x: f32) -> f32 {
+pub(crate) fn seno(x: f32) -> f32 {
     0.5 - 0.5 * (x.clamp(0.0, 1.0) * std::f32::consts::PI).cos()
 }
 /// `SineEase EaseIn`.
-fn seno_entrando(x: f32) -> f32 {
+pub(crate) fn seno_entrando(x: f32) -> f32 {
     1.0 - (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos()
 }
 /// De 0 a 1, começando em `em` e durando `dura`.
@@ -216,9 +333,9 @@ pub(crate) fn trecho(t: f32, em: f32, dura: f32) -> f32 {
     ((t - em) / dura).clamp(0.0, 1.0)
 }
 
-const ANDAR: f32 = 0.10;
-const ROLAR: f32 = 0.30;
-const ACENDER: f32 = 0.20;
+pub(crate) const ANDAR: f32 = 0.10;
+pub(crate) const ROLAR: f32 = 0.30;
+pub(crate) const ACENDER: f32 = 0.20;
 
 pub(crate) fn mistura(partes: &[u64]) -> u64 {
     partes.iter().fold(0xcbf2_9ce4_8422_2325, |h, p| (h ^ p).wrapping_mul(0x100_0000_01b3))
@@ -227,7 +344,10 @@ pub(crate) fn mistura(partes: &[u64]) -> u64 {
 /// Onde o foco está, num número: muda quando o foco muda de lugar (o anel recomeça, e o
 /// `navigation.wav` toca).
 pub fn foco_do_som(ui: &UiState) -> u64 {
-    mistura(&[ui.screen as u64, ui.console.row as u64, ui.console.selected as u64, ui.detail_action as u64, ui.ps5.secao as u64, ui.selected as u64,
+    let e = &ui.ps5;
+    mistura(&[ui.screen as u64, ui.console.row as u64, ui.console.selected as u64, ui.detail_action as u64, e.secao as u64, ui.selected as u64,
+        e.mais as u64, e.cartao as u64, e.midia as u64, ui.achievement_row as u64, ui.settings_focus as u64, e.controle.foco(), ui.settings_section as u64, ui.settings_action as u64,
+        crate::ps5_teclado::foco(ui), crate::ps5_social::foco(ui), e.trofeus.foco(), ui.perfil.aba as u64, ui.perfil.jogo.map_or(0, |j| j as u64 + 1), ui.perfil.sel[ui.perfil.aba.min(2)] as u64, ui.perfil.sel_conquista as u64, e.perfil_sel as u64, ui.download_sel as u64,
         match ui.focus { Focus::Grid => 0, Focus::Header(i) => 100 + i as u64, Focus::Sources(i) => 200 + i as u64, Focus::Modes(i) => 300 + i as u64, Focus::Search => 400 }])
 }
 
@@ -241,6 +361,17 @@ pub fn congelar_abertura(ui: &mut UiState, t: f32) {
     ui.ps5.abertura_fixa = Some(t);
 }
 
+/// A aba Mídia guarda posições na lista de apps: lista nova, posições novas. Antes de navegar
+/// também, porque a lista chega da thread no meio do quadro, e o A abria a posição da anterior.
+pub(crate) fn conferir_midia(ui: &mut UiState) {
+    let lista = mistura(&[ui.pc.apps.len() as u64, ui.pc.apps.as_ptr() as u64]);
+    if ui.ps5.midia_de == lista { return; }
+    ui.ps5.midia_de = lista;
+    ui.ps5.midia_apps = crate::ps5_inicio::apps_de_midia(&ui.pc.apps);
+    ui.ps5.midia_sel = ui.ps5.midia_sel.min(ui.ps5.midia_apps.len());
+    if ui.screen == Screen::Console && ui.console.page == Page::Home && ui.console.row == MIDIA { ui.console.selected = ui.ps5.midia_sel; }
+}
+
 /// Avança os tempos do tema. Devolve se alguma animação ainda está no meio (a volta do anel
 /// não conta: ela não acaba nunca, ver `vivo`).
 pub fn animar(ui: &mut UiState, dt: f32) -> bool {
@@ -251,24 +382,43 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
     let ficha = (ui.detail, ui.detail_appid);
     let n = ui.home_count;
     let video = no_inicio && ui.media_ready;
+    conferir_midia(ui);
+    crate::ps5_guia::chegar(ui);
+    crate::ps5_teclado::chegar(ui);
+    let coluna = crate::ps5_inicio::coluna_do_cartao(sel);
+    let secoes = layout::SettingsSection::ALL;
+    let secao = secoes[ui.settings_section.min(secoes.len() - 1)];
+    use crate::ps5_console::{janela, CATEGORIAS, LINHAS};
+    let nos_trofeus = crate::ps5_trofeus::animar(ui, dt) | crate::ps5_social::animar(ui, dt);
+    let listas = [
+        janela(ui.settings_section, CATEGORIAS, secoes.len()),
+        if tela == Screen::Settings { janela(ui.settings_action, LINHAS, crate::settings_screen::action_count(secao, ui)) } else { crate::ps5_telas::rolagem(ui).unwrap_or(0.0) },
+        crate::ps5_trofeus::rolagem(ui, ui.ps5.rola_trofeus.para),
+    ];
+    let tem_midia = ui.media_count > 0;
+    let pagina_da_tela = crate::ps5_telas::pagina(ui);
     let e = &mut ui.ps5;
     e.video_t = if video { e.video_t + dt } else { 0.0 };
+    let jogo = if !no_inicio { e.volta_sel } else if linha == FILEIRA { sel } else { ui.console.pick };
     if no_inicio {
-        e.base = match linha { FILEIRA | BOTOES => FILEIRA, LOJA => LOJA, MAIS => MAIS, _ => e.base };
-        if n == 0 && e.base == FILEIRA { e.base = LOJA; }
+        e.base = match linha { FILEIRA | BOTOES | OPCOES => FILEIRA, LOJA => LOJA, MAIS => MAIS, BEMVINDO | WIDGETS => BEMVINDO, _ => e.base };
+        if n == 0 && e.base == FILEIRA { e.base = BEMVINDO; }
+        if e.entrou { (e.volta, e.volta_sel) = (e.base, jogo); }
     }
-    let alvo = match e.base { LOJA => 0.0, MAIS => n as f32 + 1.0, _ => (if linha == FILEIRA { sel } else { ui.console.pick }).min(n.saturating_sub(1)) as f32 + 1.0 };
+    let alvo = match e.base { LOJA => 0.0, BEMVINDO => 1.0, MAIS => (n + JOGO_0) as f32, _ => (jogo.min(n.saturating_sub(1)) + JOGO_0) as f32 };
+    let nos_cartoes = no_inicio && linha == WIDGETS;
+    let desce = nos_cartoes as u8 as f32;
+    let lado = if nos_cartoes && coluna == 3 { 528.0 } else { 0.0 };
     if tela == Screen::Detail && ficha != e.ficha_id {
         e.ficha_id = ficha;
-        e.secao = 0;
-        e.zoom = false;
+        (e.secao, e.zoom, e.mais, e.cartao) = (S_BOTOES, false, 0, 0);
         e.rolagem = Corrida::em(0.0);
         e.zoom_c = Corrida::em(0.0);
         e.midia_c = Corrida::em(0.0);
     }
-    let rola = match e.secao { 1 => 350.0, 2 => 800.0, _ => 0.0 };
+    let rola = match e.secao { S_MIDIA => 330.0, S_TEXTOS => if tem_midia { 880.0 } else { 540.0 }, _ => 0.0 };
     let zoom = e.zoom as u8 as f32;
-    let midia = (e.secao == 1) as u8 as f32;
+    let midia = (e.secao == S_MIDIA) as u8 as f32;
     if reduzido {
         (e.foco_t, e.pagina_t, e.tela_t, e.intro_t) = (FAZ_TEMPO, FAZ_TEMPO, FAZ_TEMPO, FAZ_TEMPO);
         e.abertura_t = FAZ_TEMPO;
@@ -278,11 +428,10 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
         (e.abertura_t, e.intro_t) = (t, (t - ABERTURA).max(0.0));
     }
     if reduzido {
-        e.pos = Corrida::em(alvo);
-        e.rolagem = Corrida::em(rola);
-        e.zoom_c = Corrida::em(zoom);
-        e.midia_c = Corrida::em(midia);
+        for (c, v) in [(&mut e.pos, alvo), (&mut e.rolagem, rola), (&mut e.zoom_c, zoom), (&mut e.midia_c, midia), (&mut e.desce, desce), (&mut e.lado, lado),
+            (&mut e.rola_ajustes, listas[0]), (&mut e.rola_linhas, listas[1]), (&mut e.rola_trofeus, listas[2])] { *c = Corrida::em(v); }
         (e.foco_id, e.tela_id) = (foco, tela as u64);
+        crate::ps5_guia::animar(ui, dt);
         return false;
     }
     // O anel conta em laço: o relógio dele volta antes de perder a precisão.
@@ -290,28 +439,39 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
         if *id != novo { *id = novo; *t = 0.0; } else { *t += dt; }
     };
     soma(&mut e.foco_t, &mut e.foco_id, foco);
-    if e.foco_t > 360.0 { e.foco_t -= 324.0; }
-    let pagina = if no_inicio { mistura(&[e.base as u64, ui.home_feature as u64]) } else { e.pagina_id };
+    // Volta de 495 em 495: o múltiplo do laço do anel (15), da luz da linha (5,5) e da capa (4,5).
+    if e.foco_t > 540.0 { e.foco_t -= 495.0; }
+    let pagina = if no_inicio { mistura(&[e.base as u64, ui.home_feature as u64, e.midia as u64, (e.midia as usize * e.midia_sel) as u64]) } else { e.pagina_id };
     soma(&mut e.pagina_t, &mut e.pagina_id, pagina);
-    soma(&mut e.tela_t, &mut e.tela_id, tela as u64);
+    // O centro de controle abre por cima do Início: é outra tela para o tempo dela.
+    let tela = mistura(&[tela as u64, (ui.screen == Screen::Console && !no_inicio) as u64, pagina_da_tela]);
+    soma(&mut e.tela_t, &mut e.tela_id, tela);
+    // Outra tela, outra lista: ela já abre no lugar, sem correr de onde a anterior estava.
+    if e.tela_t == 0.0 { e.rola_linhas = Corrida::em(listas[1]); e.rola_trofeus = Corrida::em(listas[2]); }
     e.pagina_t = e.pagina_t.min(FAZ_TEMPO);
     e.tela_t = e.tela_t.min(FAZ_TEMPO);
     if no_inicio && e.abertura_fixa.is_none() {
         e.abertura_t = (e.abertura_t + dt).min(FAZ_TEMPO);
-        if n > 0 && e.abertura_t >= ABERTURA { e.intro_t = (e.intro_t + dt).min(FAZ_TEMPO); }
+        if e.abertura_t >= ABERTURA { e.intro_t = (e.intro_t + dt).min(FAZ_TEMPO); }
     }
     let mut anda = e.pos.ir(alvo, dt, ANDAR);
     anda |= e.rolagem.ir(rola, dt, ROLAR);
     anda |= e.zoom_c.ir(zoom, dt, ACENDER);
     anda |= e.midia_c.ir(midia, dt, ACENDER);
-    anda || e.foco_t < 1.0 || e.pagina_t < 1.3 || e.tela_t < 0.6 || (no_inicio && (e.abertura_t < ABERTURA || e.intro_t < 3.0))
+    anda |= e.desce.ir(desce, dt, ROLAR);
+    anda |= e.lado.ir(lado, dt, ROLAR);
+    anda |= e.rola_ajustes.ir(listas[0], dt, ROLAR);
+    anda |= e.rola_linhas.ir(listas[1], dt, ROLAR);
+    anda |= e.rola_trofeus.ir(listas[2], dt, ROLAR);
+    anda |= e.foco_t < 1.0 || e.pagina_t < 1.3 || e.tela_t < 0.6 || (no_inicio && (e.abertura_t < ABERTURA || e.intro_t < 3.0));
+    anda | nos_trofeus | crate::ps5_guia::animar(ui, dt)
 }
 
 /// A página do Início é a de um jogo, e a abertura já passou: o vídeo de fundo pode tocar.
 pub fn pede_video(ui: &UiState) -> bool {
     use crate::temas::VideoFundo;
     ui.tema == crate::temas::Tema::Ps5ish && ui.screen == Screen::Console && ui.console.page == Page::Home
-        && ui.ps5.base == FILEIRA && ui.ps5.abertura_t >= ABERTURA
+        && ui.ps5.base == FILEIRA && !ui.ps5.midia && ui.ps5.abertura_t >= ABERTURA
         && match ui.ps5_video { VideoFundo::Nenhum => false, VideoFundo::Micro => true, VideoFundo::Trailer => !ui.ps5_video_parado }
 }
 
@@ -338,189 +498,71 @@ pub fn grade_perto(ui: &UiState, w: f32, h: f32, total: usize) -> std::ops::Rang
 
 /// Há um anel girando na tela: o laço pede um quadro de tempos em tempos mesmo parado.
 pub fn vivo(ui: &UiState) -> bool {
-    ui.tema == crate::temas::Tema::Ps5ish && !ui.motion.reduced && match ui.screen {
-        Screen::Console => ui.console.page == Page::Home,
+    ui.tema == crate::temas::Tema::Ps5ish && !ui.motion.reduced && if ui.keyboard.as_ref().is_some_and(|b| !b.fisico) { true } else { match ui.screen {
+        Screen::Console => matches!(ui.console.page, Page::Home | Page::Quick | Page::Power | Page::Confirm(_) | Page::Achievements | Page::Tarefas | Page::Apps),
+        Screen::Perfil | Screen::Downloads => ui.keyboard.is_none(),
         Screen::Library => ui.keyboard.is_none() && !ui.seletor_console,
         Screen::Detail => !ui.download_sheet && !ui.jogo_ajustes,
+        Screen::Settings => ui.keyboard.is_none(),
+        Screen::Social => ui.keyboard.is_none() && ui.social.visor.is_none(),
         _ => false,
-    }
+    } }
 }
 
 /* ------------------------------------------------------------------ */
-/* Navegação                                                           */
+/* Navegação da página do jogo                                         */
 /* ------------------------------------------------------------------ */
 
-/// O menu que a foto do perfil abre (o "main menu" do original).
-const ITENS_DO_MENU: [(&str, char); 8] = [
-    ("Perfil", icon::ACCOUNT),
-    ("Amigos", icon::PEOPLE),
-    ("Downloads", icon::DOWNLOAD),
-    ("Aplicativos", icon::APPS),
-    ("Todos os jogos", icon::LIBRARY),
-    ("Catálogo", icon::SHOP),
-    ("Configurações", icon::SETTINGS),
-    ("Energia", icon::POWER),
-];
-
-/// O foco na fileira, no jogo em que ela está; sem jogos, na loja.
-fn a_fileira(c: &mut State, jogos: usize) {
-    (c.row, c.selected) = if jogos > 0 { (FILEIRA, c.pick.min(jogos - 1)) } else { (LOJA, 0) };
-}
-
-/// De que jogo é a página: o da fileira (na loja, o último dela, que fica por baixo da foto).
-pub fn destaque(ui: &UiState) -> u32 {
-    let (linha, sel) = (ui.console.row, ui.console.selected);
-    let n = if linha == FILEIRA { sel } else { ui.console.pick };
-    ui.home_games[n.min(ui.home_count.saturating_sub(1))]
-}
-
-/// Saiu do Início: a próxima visita põe o foco de novo onde ele deve estar.
-pub fn sair(ui: &mut UiState) {
-    if ui.ps5.entrou { ui.ps5.volta = ui.ps5.base; }
-    ui.ps5.entrou = false;
-}
-
-/// O Início acabou de aparecer: o foco começa nos jogos, e não no alto. Espera a biblioteca
-/// chegar, mas não tira o foco de quem já apertou alguma coisa.
-pub fn chegar(ui: &mut UiState, apertou: bool) {
-    let n = ui.home_count;
-    if !ui.ps5.entrou {
-        if n > 0 || apertou {
-            if ui.console.row == TOPO || ui.console.row == LOJA {
-                match ui.ps5.volta {
-                    volta @ (LOJA | MAIS) => (ui.console.row, ui.console.selected) = (volta, 0),
-                    _ => a_fileira(&mut ui.console, n),
-                }
-            }
-            ui.ps5.entrou = true;
-        } else if ui.console.row == TOPO {
-            (ui.console.row, ui.console.selected) = (LOJA, 0);
-        }
-    }
-    if n == 0 && matches!(ui.console.row, FILEIRA | BOTOES) { (ui.console.row, ui.console.selected) = (LOJA, 0); }
-}
-
-/// Quantos botões a página do jogo tem: com o trailer no fundo, mais o de parar e o do som.
-pub fn botoes(video: crate::temas::VideoFundo) -> usize {
-    if video == crate::temas::VideoFundo::Trailer { 4 } else { 2 }
-}
-
-/// Um passo do controle no Início. `aberto`: o jogo da página é o que está rodando.
-pub fn passo(c: &mut State, i: Input, jogos: usize, aberto: bool, botoes: usize) -> Action {
-    if c.busy {
-        if !i.back { return Action::None; }
-        c.busy = false;
-    }
-    c.cheia = false;
-    if c.row == TOPO { c.selected = c.selected.min(2); }
-    // A lista pode ter mudado de tamanho desde o último aperto: o foco (e os botões) ficam
-    // sempre num jogo que existe, qualquer que seja o caminho que o aperto tome abaixo.
-    match c.row {
-        FILEIRA | BOTOES if jogos == 0 => (c.row, c.selected) = (LOJA, 0),
-        FILEIRA => c.selected = c.selected.min(jogos - 1),
-        BOTOES => { c.pick = c.pick.min(jogos - 1); c.selected = c.selected.min(botoes - 1); }
-        _ => {}
-    }
-    if i.back {
-        match c.row {
-            MENU => (c.row, c.selected) = (TOPO, 2),
-            // Na fileira, o B volta para o primeiro jogo.
-            FILEIRA | MAIS | LOJA => { c.pick = 0; a_fileira(c, jogos); }
-            _ => a_fileira(c, jogos),
-        }
-        return Action::None;
-    }
-    let lista = (i.tab_next || i.filter_next) as i8 - (i.tab_prev || i.filter_prev) as i8;
-    if lista != 0 && c.row != MENU {
-        return Action::Prateleira(lista);
-    }
-    let anda = |sel: usize, fim: usize| sel.saturating_add(i.right as usize).min(fim).saturating_sub(i.left as usize);
-    match c.row {
-        TOPO => {
-            c.selected = anda(c.selected, 2);
-            if i.down > 0 {
-                a_fileira(c, jogos);
-            } else if i.accept {
-                match c.selected {
-                    0 => return Action::Buscar,
-                    1 => return Action::Settings,
-                    _ => (c.row, c.selected) = (MENU, 0),
-                }
-            }
-        }
-        MENU => {
-            c.selected = c.selected.saturating_add(i.down as usize).min(ITENS_DO_MENU.len() - 1).saturating_sub(i.up as usize);
-            if i.accept {
-                let qual = c.selected;
-                (c.row, c.selected) = (TOPO, 2);
-                return match qual {
-                    0 => Action::Profile,
-                    1 => Action::Friends,
-                    2 => Action::Downloads,
-                    3 => Action::Apps,
-                    4 => Action::Library,
-                    5 => Action::Catalogue,
-                    6 => Action::Settings,
-                    _ => {
-                        c.open(Page::Power);
-                        c.energia_do_inicio = true;
-                        Action::None
-                    }
-                };
-            }
-        }
-        BOTOES => {
-            c.selected = anda(c.selected, botoes - 1);
-            if i.up > 0 {
-                a_fileira(c, jogos);
-            } else if i.accept {
-                return match c.selected {
-                    0 if aberto => Action::Resume,
-                    0 => Action::Jogar(c.pick),
-                    1 => Action::Game(c.pick),
-                    2 => Action::VideoTocar,
-                    _ => Action::VideoSom,
-                };
-            }
-        }
-        _ => {
-            /* A FAIXA INTEIRA É UMA LINHA SÓ: a loja, os jogos e "todos os jogos". */
-            let fim = jogos + 1;
-            let aqui = match c.row { LOJA => 0, MAIS => fim, _ => c.selected.min(jogos.saturating_sub(1)) + 1 };
-            let aqui = anda(aqui, fim);
-            (c.row, c.selected) = if aqui == 0 { (LOJA, 0) } else if aqui == fim { (MAIS, 0) } else { (FILEIRA, aqui - 1) };
-            if c.row == FILEIRA { c.pick = c.selected; }
-            if i.up > 0 {
-                // Com a loja em foco, os botões do alto não recebem o foco (`Focusable` falso
-                // nos estilos do original): para cima não leva a lugar nenhum.
-                if c.row != LOJA { (c.row, c.selected) = (TOPO, 0); }
-            } else if i.down > 0 || i.accept {
-                match c.row {
-                    FILEIRA if i.accept => return Action::Game(c.selected),
-                    FILEIRA => (c.row, c.selected) = (BOTOES, 0),
-                    MAIS => return Action::Library,
-                    // A loja abre o Catálogo; a página dela é a foto, sem nada para descer.
-                    _ if i.accept => return Action::Catalogue,
-                    _ => {}
-                }
-            } else if i.alternate && c.row == FILEIRA {
-                return if aberto { Action::Resume } else { Action::Jogar(c.selected) };
-            }
-        }
-    }
-    Action::None
-}
-
-/// Os direcionais na ficha, fora da página de conquistas. `true`: o gesto foi daqui.
+/// Os direcionais na página do jogo, fora da lista de troféus. `true`: o gesto foi daqui.
+/// `false` com o A: a ação é a de `detail_action`, pelo caminho de sempre.
 pub fn passo_da_ficha(ui: &mut UiState, cima: u32, baixo: u32, esquerda: u32, direita: u32, aceitar: bool) -> bool {
+    let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some());
     let tem_midia = ui.media_count > 0;
+    let cartoes = ui.ps5.cartoes.get();
     let e = &mut ui.ps5;
-    for _ in 0..baixo { e.secao = match e.secao { 0 if tem_midia => 1, _ => 2 }; }
-    for _ in 0..cima { e.secao = match e.secao { 2 if tem_midia => 1, _ => 0 }; }
-    if e.secao != 1 { e.zoom = false; }
+    // O menu dos três pontos: só para cima e para baixo, e o A escolhe.
+    if e.mais == 2 {
+        let antes = ui.detail_action;
+        ui.detail_action = ui.detail_action.clamp(1, acoes.len() - 1).saturating_add(baixo as usize).min(acoes.len() - 1).saturating_sub(cima as usize).max(1);
+        if ui.detail_action != antes { ui.apagar_armado = false; }
+        if !aceitar || esquerda + direita > 0 { return true; }
+        // Apagar pede dois toques: o menu fica aberto no primeiro.
+        if acoes[ui.detail_action] != layout::DetailAction::Delete || ui.apagar_armado { e.mais = 1; }
+        return false;
+    }
+    for _ in 0..baixo {
+        e.secao = match e.secao { S_BOTOES if cartoes != 0 => S_CARTOES, S_BOTOES | S_CARTOES if tem_midia => S_MIDIA, _ => S_TEXTOS };
+    }
+    for _ in 0..cima {
+        e.secao = match e.secao { S_TEXTOS if tem_midia => S_MIDIA, S_TEXTOS | S_MIDIA if cartoes != 0 => S_CARTOES, _ => S_BOTOES };
+    }
+    if e.secao != S_MIDIA { e.zoom = false; }
+    if e.secao != S_BOTOES { e.mais = 0; }
     match e.secao {
-        0 => cima > 0 || baixo > 0,
-        1 => {
+        S_BOTOES => {
+            if direita > 0 { e.mais = 1; }
+            if esquerda > 0 { e.mais = 0; }
+            if e.mais == 1 {
+                if aceitar { (e.mais, ui.detail_action) = (2, 1); }
+                return true;
+            }
+            ui.detail_action = 0;
+            !aceitar || cima + baixo > 0
+        }
+        S_CARTOES => {
+            let ultimo = cartoes.count_ones() as usize - (cartoes != 0) as usize;
+            e.cartao = e.cartao.saturating_add(direita as usize).min(ultimo).saturating_sub(esquerda as usize);
+            if aceitar && cartoes != 0 {
+                if e.cartao == 0 && cartoes & 1 != 0 {
+                    (ui.detail_tab, ui.achievement_row) = (1, 0);
+                } else {
+                    ui.social.voltar = Some((Screen::Detail, Page::Home));
+                    ui.screen = Screen::Social;
+                }
+            }
+            true
+        }
+        S_MIDIA => {
             let n = ui.media_count.max(1);
             ui.media_index = (ui.media_index + direita as usize + n - (esquerda as usize % n)) % n;
             if aceitar { e.zoom = !e.zoom; }
@@ -528,6 +570,13 @@ pub fn passo_da_ficha(ui: &mut UiState, cima: u32, baixo: u32, esquerda: u32, di
         }
         _ => true,
     }
+}
+
+/// O B na página do jogo: fecha a mídia inteira e o menu dos três pontos antes de sair.
+pub fn voltar_na_ficha(ui: &mut UiState) -> bool {
+    if ui.ps5.zoom { ui.ps5.zoom = false; return true; }
+    if ui.ps5.mais == 2 { (ui.ps5.mais, ui.detail_action, ui.apagar_armado) = (1, 0, false); return true; }
+    false
 }
 
 /* ------------------------------------------------------------------ */
@@ -570,14 +619,23 @@ impl<'c> Tela<'_, '_, 'c> {
     /// Uma linha centrada em `cy`. Devolve a largura.
     pub(crate) fn diz(&mut self, k: usize, x: f32, cy: f32, t: &str, cor: Color) -> f32 {
         let (f, s, a) = (self.letra(k), self.r.s, self.amplia());
-        let (x, y) = ((x * s).round(), (cy * s - f.line_height * a * 0.5).round());
+        let (x, y) = ((x * s).round(), ((cy - acima(k)) * s - f.line_height * a * 0.5).round());
         if a == 1.0 { self.list.text(f, x, y, t, cor); } else { self.list.text_scaled(f, x, y, t, cor, a); }
         self.mede(k, t)
+    }
+    /// Idem, com a letra em `px`: o cartão que cresce leva o número junto. Devolve a largura.
+    pub(crate) fn diz_no_tamanho(&mut self, k: usize, px: f32, x: f32, cy: f32, t: &str, cor: Color) -> f32 {
+        let (f, s) = (self.letra(k), self.r.s);
+        let (cheia, _, _) = LETRAS[k];
+        let a = self.amplia() * px / cheia;
+        let largo = self.mede(k, t) * px / cheia;
+        self.list.text_scaled(f, x * s, (cy - acima(k) * px / cheia) * s - f.line_height * a * 0.5, t, cor, a);
+        largo
     }
     /// Idem, com reticências em `max`.
     pub(crate) fn diz_ate(&mut self, k: usize, x: f32, cy: f32, t: &str, max: f32, cor: Color) -> f32 {
         let (f, s, a) = (self.letra(k), self.r.s, self.amplia());
-        let (x, y) = ((x * s).round(), (cy * s - f.line_height * a * 0.5).round());
+        let (x, y) = ((x * s).round(), ((cy - acima(k)) * s - f.line_height * a * 0.5).round());
         if a == 1.0 {
             text(self.list, f, x, y, t, max * s, cor);
         } else {
@@ -614,7 +672,7 @@ impl<'c> Tela<'_, '_, 'c> {
             // `Stretch="UniformToFill"`: a capa vertical cortada igual em cima e embaixo.
             self.list.cover_fill_em(x * s, y * s, w * s, h * s, lib.cover[i] as u32, raio * s, 0.5);
         } else {
-            let f = self.letra(if w > 200.0 { S24 } else { S17 });
+            let f = self.letra(if w > 200.0 { S22 } else { S17 });
             crate::library_screen::capa_sem_arte(self.list, f, lib.title(i), x * s, y * s, w * s, h * s, raio * s, s * (w / 200.0).min(1.0));
         }
     }
@@ -622,7 +680,7 @@ impl<'c> Tela<'_, '_, 'c> {
     /// Uma imagem do tema com o canto em (x, y), no tamanho `w`×`h` da régua. No tamanho em
     /// que a folha foi montada, cada pixel dela cai num pixel da tela; noutro (o bloco que
     /// cresce no foco), a placa amplia. Sem a folha na placa ainda, não desenha nada.
-    fn img(&mut self, i: Img, x: f32, y: f32, w: f32, h: f32, opacidade: f32) {
+    pub(crate) fn img(&mut self, i: Img, x: f32, y: f32, w: f32, h: f32, opacidade: f32) {
         let Some(onde) = self.ui.ps5_folha.as_ref() else { return };
         let l = onde.img[i as usize];
         let s = self.r.s;
@@ -633,11 +691,6 @@ impl<'c> Tela<'_, '_, 'c> {
             self.list.folha(x * s, y * s, w * s, h * s, l.uv, opacidade);
         }
     }
-    /// Idem, centrada em (cx, cy) e no tamanho do XAML.
-    fn img_em(&mut self, i: Img, cx: f32, cy: f32) {
-        let (w, h) = folha::tamanho(i);
-        self.img(i, cx - w * 0.5, cy - h * 0.5, w, h, 1.0);
-    }
     /// Uma das fotos do tema como o original a põe: 2580 de largura esticados na altura da
     /// tela (`Stretch="Fill"`), no meio dela.
     pub(crate) fn foto(&mut self, uv: [f32; 4], opacidade: f32) {
@@ -646,233 +699,465 @@ impl<'c> Tela<'_, '_, 'c> {
         self.list.folha((self.r.w - fw) * 0.5 * s, 0.0, fw * s, self.r.h * s, uv, opacidade);
     }
     /// A foto de fundo da grade, com a mesma vinheta por cima.
-    fn fundo_da_grade(&mut self, opacidade: f32) {
+    pub(crate) fn fundo_da_grade(&mut self, opacidade: f32) {
         let Some(uv) = self.ui.ps5_folha.as_ref().map(|o| o.fundo) else { return };
         self.foto(uv, opacidade);
         self.list.vinheta(self.r.w * self.r.s, self.r.h * self.r.s, opacidade);
     }
-    /// A página da loja: a foto do original, sem vinheta.
-    fn fundo_da_loja(&mut self, opacidade: f32) {
-        let Some(uv) = self.ui.ps5_folha.as_ref().map(|o| o.loja) else { return };
-        self.foto(uv, opacidade);
+    /// Um ícone do tema (`ps5_icones`), centrado, com `d` de lado.
+    pub(crate) fn icone(&mut self, g: char, cx: f32, cy: f32, d: f32, cor: Color) {
+        let s = self.r.s;
+        let f = self.letra(if d > 58.0 { I88 } else if d > 32.0 { I42 } else { I26 });
+        symbol(self.list, f, g, (cx - d * 0.5) * s, (cy - d * 0.5) * s, d * s, cor);
     }
 
-    /// O anel que gira em volta do foco. Aparece crescendo de dentro para fora em 0,3 s e
-    /// dá uma volta a cada quatro segundos (`AnimatedCoverBrush`).
-    fn anel(&mut self, x: f32, y: f32, w: f32, h: f32, folga: f32, raio: f32, traco: f32) {
+    /// O anel em volta do foco: branco e fino, com a luz girando nele. Aparece crescendo de
+    /// dentro para fora e dá uma volta a cada quatro segundos.
+    pub(crate) fn anel(&mut self, x: f32, y: f32, w: f32, h: f32, folga: f32, raio: f32, traco: f32) {
         let (t, s, parado) = (self.ui.ps5.foco_t, self.r.s, self.ui.motion.reduced);
         let f = folga * trecho(t, 0.0, 0.3);
-        let angulo = if parado { 60.0f32 } else { (t / 4.0).fract() * 359.0 };
-        self.list.anel((x - f) * s, (y - f) * s, (w + f * 2.0) * s, (h + f * 2.0) * s, raio * s, traco * s, angulo.to_radians(), 0.8, trecho(t, 0.1, 0.3));
+        self.list.anel((x - f) * s, (y - f) * s, (w + f * 2.0) * s, (h + f * 2.0) * s, raio * s, traco * s, if parado { 2.0 } else { t }, trecho(t, 0.1, 0.3));
     }
-    /// A luz que varre a capa em foco a cada 4,5 s (`AnimatedFlashCover`).
-    fn clarao(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32) {
+    /// A luz que varre a capa em foco a cada 4,5 s.
+    pub(crate) fn clarao(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32) {
         if self.ui.motion.reduced { return; }
         let t = self.ui.ps5.foco_t % 4.5;
         let s = self.r.s;
         self.list.clarao(x * s, y * s, w * s, h * s, raio * s, trecho(t, 0.0, 0.6), 0.25 * (1.0 - trecho(t, 0.6, 0.3)));
     }
 
-    /// O botão grande: cinza translúcido em repouso, branco com a letra escura no foco.
-    fn pilula(&mut self, x: f32, y: f32, rotulo: &str, foco: bool) -> f32 {
-        let w = (self.mede(B30, rotulo) + 160.0).max(300.0);
-        self.ret(x, y, w, 70.0, 35.0, if foco { ACESO } else { REPOUSO });
-        let tw = self.mede(B30, rotulo);
-        self.diz(B30, x + (w - tw) * 0.5, y + 34.0, rotulo, if foco { ESCURO } else { TEXTO });
-        if foco { self.anel(x, y, w, 70.0, 4.0, 37.0, 3.0); }
+    /// O botão grande: vidro em repouso, claro com a letra escura no foco.
+    pub(crate) fn pilula(&mut self, x: f32, y: f32, rotulo: &str, foco: bool) -> f32 {
+        let tw = self.mede(N29, rotulo);
+        let w = (tw + 96.0).max(332.0);
+        self.ret(x, y, w, 72.0, 36.0, if foco { ACESO } else { REPOUSO });
+        self.diz(N29, x + (w - tw) * 0.5, y + 36.0, rotulo, if foco { ESCURO } else { BRANCO });
+        if foco { self.anel(x, y, w, 72.0, 8.0, 44.0, 3.0); }
         w
     }
-    /// O botão redondo, com o ícone ou os três pontos, e o nome embaixo quando em foco.
-    fn bola(&mut self, x: f32, y: f32, d: f32, glifo: Option<char>, nome: &str, foco: bool) {
-        self.bola_com(x, y, d, glifo, d * 0.42, nome, foco);
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn bola_com(&mut self, x: f32, y: f32, d: f32, glifo: Option<char>, tamanho: f32, nome: &str, foco: bool) {
+    /// O botão redondo com um ícone, e o nome embaixo quando em foco.
+    pub(crate) fn bola(&mut self, x: f32, y: f32, d: f32, g: char, nome: &str, foco: bool) {
         self.ret(x, y, d, d, d * 0.5, if foco { ACESO } else { REPOUSO });
-        let cor = if foco { ESCURO } else { TEXTO };
-        match glifo {
-            Some(g) => self.simbolo(g, x + d * 0.5, y + d * 0.5, tamanho, cor),
-            None => for k in -1..=1 { self.ret(x + d * 0.5 + k as f32 * 14.0 - 4.5, y + d * 0.5 - 2.5, 9.0, 9.0, 4.5, cor); },
-        }
+        self.icone(g, x + d * 0.5, y + d * 0.5, d * 0.5, if foco { ESCURO } else { BRANCO });
         if foco {
-            self.anel(x, y, d, d, 4.0, d * 0.5 + 4.0, 3.0);
+            self.anel(x, y, d, d, 8.0, d * 0.5 + 8.0, 3.0);
             if !nome.is_empty() {
-                let tw = self.mede(L22, nome);
-                self.diz(L22, x + (d - tw) * 0.5, y + d + 24.0, nome, TEXTO);
+                let tw = self.mede(F21, nome);
+                self.diz(F21, x + (d - tw) * 0.5, y + d + 26.0, nome, TEXTO);
             }
         }
     }
 
-    /// O ícone da plataforma ao lado do nome (`Platforms[0].Icon`, 35 de altura): o da Steam,
-    /// o do PC para o que roda no Windows. Os consoles dos Clássicos não têm ícone no tema: a
-    /// etiqueta deles segue o desenho dos ícones, preta com o aro cinza. Devolve a largura.
-    fn loja(&mut self, fonte: Source, x: f32, cy: f32) -> f32 {
-        if self.ui.ps5_folha.is_some() && fonte != Source::Classics {
-            let i = if fonte == Source::Steam { Img::Steam } else { Img::Pc };
-            let (w, h) = folha::tamanho(i);
-            self.img(i, x, cy - h * 0.5, w, h, 1.0);
-            return w;
-        }
-        let nome = fonte.label();
-        let (a, b) = match fonte {
-            Source::Steam => (0xff1b2838, 0xff2a6a9c),
-            Source::Xbox => (0xff0b5c0b, 0xff139213),
-            Source::Classics => (0xff6d1f2f, 0xffb0384a),
-            Source::Catalogue => (0xff0a4a8c, 0xff0a84d8),
-            Source::Recomp => (0xff5a2f00, 0xffa8600c),
-            Source::Local => (0xff33363f, 0xff565b68),
-        };
-        let w = self.mede(S17, nome) + 26.0;
-        let s = self.r.s;
-        self.list.ramp(x * s, (cy - 16.5) * s, w * s, 33.0 * s, argb(a), argb(b), 3.0 * s);
-        self.list.bordered(x * s, (cy - 16.5) * s, w * s, 33.0 * s, [0.0; 4], alpha(BRANCO, 0.35), 1.5 * s, 3.0 * s);
-        self.diz(S17, x + 13.0, cy - 0.5, nome, TEXTO);
+    /// A etiqueta branca de onde o jogo é, do jeito da "PS5" do console. Devolve a largura.
+    pub(crate) fn etiqueta(&mut self, fonte: Source, x: f32, cy: f32, alto: f32) -> f32 {
+        let nome = match fonte { Source::Steam => "STEAM", Source::Xbox => "XBOX", Source::Classics => "RETRO", Source::Catalogue => "PC", Source::Recomp => "RECOMP", Source::Local => "PC" };
+        let k = if alto > 28.0 { N18 } else { N15 };
+        let w = (self.mede(k, nome) + alto * 0.8).max(alto * 2.35);
+        self.ret(x, cy - alto * 0.5, w, alto, 4.0, BRANCO);
+        let tw = self.mede(k, nome);
+        self.diz(k, x + (w - tw) * 0.5, cy, nome, argb(0xff101216));
         w
     }
-
-    /// A taça de ouro do tema, 30 de largura.
-    fn taca(&mut self, x: f32, cy: f32) {
-        let (w, h) = folha::tamanho(Img::Ouro);
-        self.img(Img::Ouro, x, cy - h * 0.5, w, h, 1.0);
+    /// A etiqueta e o nome do jogo, na linha de `cy`.
+    pub(crate) fn nome_com_etiqueta(&mut self, lib: &Library, i: usize, x: f32, cy: f32, max: f32) {
+        let w = self.etiqueta(lib.source[i], x, cy - 1.0, 32.0);
+        self.diz_ate(F30, x + w + 9.0, cy, lib.title(i), max - w, TEXTO);
+    }
+    /// O preço do jogo do catálogo, com o desconto na etiqueta e o cheio apagado ao lado; o
+    /// que a pessoa já tem diz isso.
+    pub(crate) fn preco_ou_posse(&mut self, lib: &Library, i: usize, x: f32, cy: f32, max: f32) {
+        let ui = self.ui;
+        if lib.source[i] != Source::Catalogue {
+            self.diz(N18, x, cy, if lib.instalado(i) { "Instalado" } else { "Na biblioteca" }, BRANCO);
+            return;
+        }
+        let Some(p) = crate::precos::valendo(&ui.precos, lib.appid[i]).filter(|p| !p.agora.is_empty()) else { return };
+        let mut px = x;
+        if !p.desconto.is_empty() {
+            let dw = self.mede(N15, &p.desconto) + 14.0;
+            self.ret(px, cy - 11.0, dw, 22.0, 2.0, BRANCO);
+            self.diz(N15, px + 7.0, cy, &p.desconto, argb(0xff101216));
+            px += dw + 8.0;
+        }
+        px += self.diz_ate(N18, px, cy, &p.agora, x + max - px, BRANCO) + 8.0;
+        if !p.antes.is_empty() && px + self.mede(F18, &p.antes) < x + max {
+            let aw = self.diz(F18, px, cy, &p.antes, alpha(TEXTO, 0.45));
+            self.ret(px - 1.0, cy, aw + 2.0, 1.5, 0.0, alpha(TEXTO, 0.45));
+        }
     }
 
-    /// O cartão do progresso, com as quatro respostas que o Tungsten tem do jogo.
-    fn cartao(&mut self, x: f32, y: f32, lib: &Library, jogo: usize, obtidas: usize, total: usize) {
-        // O fundo é a imagem listrada do tema, esticada no cartão, a 75%.
-        self.img(Img::Trofeus, x, y, 365.0, 150.0, 0.75);
-        let minutos = lib.minutes[jogo];
-        let tempo = if minutos >= 60 { format!("{} h", minutos / 60) } else { format!("{minutos} min") };
-        let historia = self.ui.play_history.get(lib.target(jogo));
-        let (a, va, b, vb) = if total > 0 {
-            ("Progresso", format!("{}%", obtidas * 100 / total), "Obtidas", format!("{obtidas}/{total}"))
-        } else {
-            ("Jogado", tempo.clone(), "Última vez", historia.map(|p| p.label.clone()).unwrap_or_else(|| "Nunca".into()))
-        };
-        self.diz(L22, x + 20.0, y + 25.5, a, TEXTO);
-        self.diz(S24, x + 20.0, y + 56.0, &va, TEXTO);
-        self.diz(L22, x + 165.0, y + 25.5, b, TEXTO);
-        self.diz_ate(S24, x + 165.0, y + 56.0, &vb, 190.0, TEXTO);
-        let cy = y + 105.0;
-        if total > 0 {
-            self.taca(x + 20.0, cy);
-            self.diz(L28, x + 60.0, cy + 3.0, &obtidas.to_string(), TEXTO);
-            self.simbolo(icon::CLOCK, x + 178.0, cy, 25.0, TEXTO);
-            self.diz(L28, x + 200.0, cy + 3.0, &tempo, TEXTO);
-        } else {
-            let n = historia.map_or(0, |p| p.sessions as usize);
-            self.simbolo(icon::PLAY, x + 33.0, cy, 24.0, TEXTO);
-            self.diz(L28, x + 60.0, cy + 3.0, &format!("{n} {}", if n == 1 { "sessão" } else { "sessões" }), TEXTO);
+    /// Uma taça, centrada, no tamanho das listas.
+    pub(crate) fn taca(&mut self, i: Img, cx: f32, cy: f32, opacidade: f32) {
+        let (w, h) = folha::tamanho(i);
+        let k = 1.25;
+        self.img(i, cx - w * k * 0.5, cy - h * k * 0.5, w * k, h * k, opacidade);
+    }
+    /// Platina, ouro, prata e bronze, cada taça com o número, a cada `passo`.
+    pub(crate) fn quatro_tacas(&mut self, cx: f32, cy: f32, passo: f32, tacas: [u32; 4], no_jogo: bool) {
+        for (n, (i, quantas)) in [Img::Platina, Img::Ouro, Img::Prata, Img::Bronze].into_iter().zip(tacas).enumerate() {
+            let x = cx + n as f32 * passo;
+            let (w, h) = folha::tamanho(i);
+            self.img(i, x - w * 0.5, cy - h * 0.5, w, h, 1.0);
+            // No cartão do jogo o número é cinza e fica ao pé da taça; no das boas-vindas, branco e no meio.
+            let (dx, dy, cor) = if no_jogo { (20.0, 8.0, alpha(TEXTO, 0.68)) } else { (24.0, 1.0, BRANCO) };
+            self.diz(N20, x + dx, cy + dy, &milhar(quantas), cor);
         }
     }
 
     /// O logotipo do jogo; sem ele, o nome, no mesmo lugar e apoiado na mesma linha.
-    fn marca(&mut self, titulo: &str, x: f32, pe: f32) {
+    pub(crate) fn marca(&mut self, titulo: &str, x: f32, pe: f32) {
         let (ui, s) = (self.ui, self.r.s);
         if ui.logo_de != 0 && ui.logo_de == ui.home_appid {
             let (w, h) = (crate::logo_jogo::W as f32 * 0.5, crate::logo_jogo::H as f32 * 0.5);
-            let k = 550.0 / w;
+            let k = 500.0 / w;
             self.list.logotipo(x * s, (pe - h * k) * s, w * k * s, h * k * s, 1.0);
         } else if ui.home_appid == 0 || ui.logo_falta == ui.home_appid {
-            let linhas = self.quebra(L52, titulo, 780.0, 2);
-            let alto = self.alto(L52) * 0.95;
+            let linhas = self.quebra(F60, titulo, 900.0, 2);
             for (n, l) in linhas.iter().enumerate() {
-                self.diz(L52, x, pe - alto * (linhas.len() - n) as f32 + alto * 0.5, l, BRANCO);
+                self.diz(F60, x, pe - 72.0 * (linhas.len() - n) as f32 + 36.0, l, BRANCO);
             }
         }
     }
 
-    /// As abas do alto: os filtros guardados do original.
-    fn abas(&mut self, x: f32, cy: f32, vao: f32, nomes: &[&str], aberta: usize, em_foco: Option<usize>, ir: fn(&mut UiState, usize), so_clique: bool) {
+    /// Um botão do alto da tela: só o ícone; em foco, no disco branco com o nome embaixo.
+    pub(crate) fn botao_do_alto(&mut self, g: char, cx: f32, cy: f32, nome: &str, foco: bool) {
+        if foco {
+            self.ret(cx - 30.0, cy - 30.0, 60.0, 60.0, 30.0, BRANCO);
+            self.anel(cx - 30.0, cy - 30.0, 60.0, 60.0, 5.0, 36.0, 3.0);
+            let tw = self.mede(F21, nome);
+            self.diz(F21, cx - tw * 0.5, cy + 53.0, nome, TEXTO);
+        }
+        self.icone(g, cx, cy, 34.0, if foco { ESCURO } else { BRANCO });
+    }
+    pub(crate) fn minha_foto(&mut self, x: f32, y: f32, d: f32) {
         let s = self.r.s;
-        let mut x = x;
-        for (n, nome) in nomes.iter().enumerate() {
-            let on = n == aberta;
-            let k = if on { B40 } else { L36 };
-            let w = self.mede(k, nome);
-            let foco = em_foco == Some(n);
-            self.diz(k, x, if on { cy - 1.0 } else { cy }, nome, if foco { BRANCO } else { argb(0xd9e6e6e6) });
-            if foco { self.ret(x, cy + 27.0, w, 3.0, 1.5, BRANCO); }
-            if so_clique {
-                self.list.alvo_agir((x - vao * 0.5) * s, (cy - 30.0) * s, (w + vao) * s, 60.0 * s, ir, n);
-            } else {
-                self.list.alvo_foco((x - vao * 0.5) * s, (cy - 30.0) * s, (w + vao) * s, 60.0 * s, foco, ir, n);
-            }
-            x += w + vao;
+        let foto = self.ui.avatar;
+        if foto >= 0 {
+            self.list.icon(x * s, y * s, d * s, d * s, foto as u32, d * 0.5 * s);
+        } else {
+            self.ret(x, y, d, d, d * 0.5, argb(0xff2f6fd0));
+            self.icone(ic::ROSTO, x + d * 0.5, y + d * 0.5, d * 0.72, BRANCO);
         }
     }
-
-    /// Busca, ajustes, perfil e a hora. `foco` é qual dos três está em foco.
-    fn direita(&mut self, foco: Option<usize>, terceiro: Option<(char, &str)>, ir: fn(&mut UiState, usize)) {
-        let (w, s) = (self.r.w, self.r.s);
-        let cy = 66.5;
-        for (n, (cx, claro, escuro, nome)) in [(w - 518.0, Img::Busca, Img::BuscaEscura, "Buscar"), (w - 403.0, Img::Ajustes, Img::AjustesEscuro, "Configurações")].into_iter().enumerate() {
-            let on = foco == Some(n);
-            if on { self.disco(cx, cy, nome); }
-            // No foco, o original troca a imagem pela versão escura.
-            self.img_em(if on { escuro } else { claro }, cx, cy);
-            self.list.alvo_foco((cx - 32.0) * s, (cy - 32.0) * s, 64.0 * s, 64.0 * s, on, ir, n);
+    pub(crate) fn foto_do_amigo(&mut self, foto: &str, nome: &str, x: f32, y: f32, d: f32) {
+        let s = self.r.s;
+        if let Some(&f) = self.ui.ps5.fotos.get(foto).filter(|f| **f >= 0) {
+            self.list.icon(x * s, y * s, d * s, d * s, f as u32, d * 0.5 * s);
+        } else {
+            self.ret(x, y, d, d, d * 0.5, argb(0xff3a4150));
+            let letra: String = nome.chars().take(1).flat_map(char::to_uppercase).collect();
+            let k = if d > 60.0 { N29 } else { N20 };
+            let w = self.mede(k, &letra);
+            self.diz(k, x + (d - w) * 0.5, y + d * 0.5, &letra, BRANCO);
         }
-        let cx = w - 287.0;
-        let on = foco == Some(2);
-        let avatar = self.ui.avatar;
-        match terceiro {
-            Some((g, nome)) => {
-                if on { self.disco(cx, cy, nome); }
-                self.simbolo(g, cx, cy, 33.0, if on { ESCURO } else { BRANCO });
-            }
-            None => {
-                if avatar >= 0 {
-                    self.list.icon((cx - 22.5) * s, (cy - 24.5) * s, 45.0 * s, 45.0 * s, avatar as u32, 22.5 * s);
-                } else {
-                    // Sem foto da conta, a que vem com o tema.
-                    self.img(Img::Perfil, cx - 22.5, cy - 24.5, 45.0, 45.0, 1.0);
-                }
-                if on {
-                    self.anel(cx - 22.5, cy - 24.5, 45.0, 45.0, 5.0, 28.0, 3.0);
-                    let nome = self.ui.gamertag.as_deref().unwrap_or("Menu");
-                    let tw = self.mede(L22, nome);
-                    self.diz(L22, cx - tw * 0.5, cy + 41.0, nome, TEXTO);
-                }
-            }
-        }
-        // A bolinha: verde de conectado, azul com download andando (a "notificação").
+    }
+    /// A bolinha da conta: verde de conectado, azul com download andando.
+    pub(crate) fn bolinha_da_conta(&mut self, cx: f32, cy: f32) {
         let baixando = self.ui.downloads_ativos > 0;
-        if terceiro.is_none() || baixando {
-            self.ret(cx + 13.5, cy + 7.5, 13.0, 13.0, 6.5, if baixando { AVISO } else { ONLINE });
-        }
-        self.list.alvo_foco((cx - 32.0) * s, (cy - 32.0) * s, 64.0 * s, 64.0 * s, on, ir, 2);
-        let hora = self.ui.console_clock.clone();
-        let hw = self.mede(L40, &hora);
-        self.diz(L40, w - 107.0 - hw, 61.0, &hora, TEXTO);
+        if !baixando && self.ui.gamertag.is_none() { return; }
+        self.ret(cx - 8.5, cy - 8.5, 17.0, 17.0, 8.5, argb(0xff15171c));
+        self.ret(cx - 5.5, cy - 5.5, 11.0, 11.0, 5.5, if baixando { AZUL } else { VERDE });
     }
-    fn disco(&mut self, cx: f32, cy: f32, nome: &str) {
-        self.ret(cx - 27.5, cy - 27.5, 55.0, 55.0, 27.5, BRANCO);
-        self.anel(cx - 27.5, cy - 27.5, 55.0, 55.0, 3.0, 31.0, 3.0);
-        let tw = self.mede(L22, nome);
-        self.diz(L22, cx - tw * 0.5, cy + 41.0, nome, TEXTO);
+    pub(crate) fn hora(&mut self) {
+        let hora = self.ui.console_clock.clone();
+        let hw = self.mede(F38, &hora);
+        self.diz(F38, self.r.w - 86.0 - hw, 63.0, &hora, BRANCO);
     }
 
-    /// O bloco da loja ou o de todos os jogos: a placa escura com o ícone.
-    fn placa(&mut self, loja: bool, x: f32, y: f32, d: f32) {
-        // `Background="#80100100"` nos dois (Constants.xaml e Button.xaml).
+    /// A placa escura de um bloco sem capa.
+    pub(crate) fn fundo_da_placa(&mut self, x: f32, y: f32, d: f32) {
         self.ret(x, y, d, d, d * 25.0 / 168.0, LADRILHO);
-        // A imagem ocupa o bloco inteiro, encostada no alto e à esquerda; das duas montadas
-        // (105 e 168), a mais perto do tamanho de agora.
-        let grande = d > 136.0;
-        let i = match (loja, d) {
-            (true, _) => if grande { Img::Loja168 } else { Img::Loja105 },
-            (false, d) if d < 92.0 => Img::Voltar,
-            _ => if grande { Img::Mais168 } else { Img::Mais105 },
-        };
+    }
+    pub(crate) fn placa(&mut self, g: char, x: f32, y: f32, d: f32) {
+        self.fundo_da_placa(x, y, d);
+        self.icone(g, x + d * 0.5, y + d * 0.5, d * 0.52, BRANCO);
+    }
+    pub(crate) fn placa_da_loja(&mut self, x: f32, y: f32, d: f32) {
+        self.fundo_da_placa(x, y, d);
+        let i = if d > 136.0 { Img::Loja168 } else { Img::Loja105 };
         let (w, h) = folha::tamanho(i);
         self.img(i, x, y, d, d * h / w, 1.0);
     }
+
+    /// O anel do foco nos cartões e nos painéis do sistema: espera 0,2 s e chega encolhendo de
+    /// `vem` pixels para fora até o lugar; saindo o foco, some na hora.
+    pub(crate) fn anel_do_guia(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, vem: f32) {
+        let (t, s, parado) = (self.ui.ps5.foco_t, self.r.s, self.ui.motion.reduced);
+        let p = if parado { 1.0 } else { 1.0 - (-(t - 0.2).max(0.0) / RAPIDO).exp() };
+        let f = vem * (1.0 - p);
+        self.list.anel((x - f) * s, (y - f) * s, (w + f * 2.0) * s, (h + f * 2.0) * s, (raio + f) * s, 3.0 * s, if parado { 2.0 } else { t }, p);
+    }
+    /// A luz que desce pela peça em foco: a primeira vez 1,4 s depois de o foco chegar, e daí
+    /// em diante a cada 5,5 s.
+    pub(crate) fn varrida(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32) {
+        if self.ui.motion.reduced { return; }
+        let t = self.ui.ps5.foco_t % 5.5 - 1.4;
+        if t.abs() > 1.4 { return; }
+        let s = self.r.s;
+        self.list.varrida(x * s, y * s, w * s, h * s, raio * s, t, s);
+    }
+    /// O corpo de um painel ou cartão do sistema: escuro, um pouco mais claro no canto de
+    /// baixo à esquerda.
+    pub(crate) fn corpo(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32) {
+        let s = self.r.s;
+        self.list.canto_claro(x * s, y * s, w * s, h * s, argb(0xff14181c), argb(0xff28292d), raio * s);
+    }
+
+    /// O painel do sistema (o menu da foto, os do centro de controle), nas medidas do console:
+    /// o título de 78, linhas de 98 com o ícone à esquerda e o valor à direita, seções com o
+    /// nome em cima, e a linha em foco com a moldura por dentro do painel. Passando de
+    /// `p.max`, ele rola. Devolve o topo e a altura dele, e os da linha em foco (para o menu ao
+    /// lado dela).
+    pub(crate) fn painel(&mut self, p: Painel, ir: fn(&mut UiState, usize)) -> [f32; 4] {
+        let s = self.r.s;
+        let (x, w) = (p.x, p.w);
+        let topo = if p.titulo.is_empty() { 12.0 } else { 78.0 };
+        // Onde cada linha começa e quanto mede, contando do alto do painel.
+        let mut pos = Vec::with_capacity(p.linhas.len());
+        let mut em = topo;
+        for (n, l) in p.linhas.iter().enumerate() {
+            if !l.secao.is_empty() { em += if n == 0 { 42.0 } else { 67.0 }; }
+            let texto = if n == p.sel && !l.explica.is_empty() { self.quebra(F24, &l.explica, w - 124.0, 4) } else { Vec::new() };
+            let alto = if !texto.is_empty() { 141.0 + 34.0 * (texto.len() - 1) as f32 } else if l.alta { 130.0 } else { 98.0 };
+            pos.push((em, alto, texto));
+            em += alto;
+        }
+        let total = em + 16.0;
+        let h = total.min(p.max);
+        let y = match p.onde { Onde::Topo(y) => y, Onde::Pe(pe) => pe - h };
+        self.corpo(x, y, w, h, 10.0);
+        if !p.titulo.is_empty() { self.diz_ate(F24, x + 24.0, y + 40.0, p.titulo, w - 48.0, alpha(TEXTO, 0.75)); }
+        let sel = p.sel.min(p.linhas.len().saturating_sub(1));
+        let rola = if total > h {
+            let vista = h - topo - 16.0;
+            let (de, alto) = pos.get(sel).map_or((0.0, 0.0), |l| (l.0 - topo, l.1));
+            // O nome da seção vem junto com a primeira linha dela.
+            let de_cima = if p.linhas[sel].secao.is_empty() { de } else if sel == 0 { 0.0 } else { de - 45.0 };
+            let alvo = p.rola.get().1.clamp((de + alto - vista).max(0.0), de_cima.max(0.0).max((de + alto - vista).max(0.0))).min(total - 16.0 - topo - vista);
+            p.rola.set((p.rola.get().0, alvo));
+            if self.ui.motion.reduced { alvo } else { p.rola.get().0 }
+        } else {
+            p.rola.set((0.0, 0.0));
+            0.0
+        };
+        if total > h {
+            self.list.set_clip_band((y + topo) * s, (y + h - 4.0) * s);
+            self.list.recorte(true);
+        }
+        for (n, (l, (em, alto, texto))) in p.linhas.iter().zip(&pos).enumerate() {
+            let iy = y + em - rola;
+            if total > h && (iy > y + h || iy + alto < y + topo - 60.0) { continue; }
+            let foco = n == p.sel;
+            let forca = if l.apagada { 0.40 } else { 1.0 };
+            let cor = alpha(TEXTO, forca);
+            let fraca = alpha(TEXTO, 0.68 * forca);
+            if !l.secao.is_empty() { self.diz_ate(F24, x + 24.0, iy - if n == 0 { 22.0 } else { 23.0 }, &l.secao, w - 48.0, alpha(TEXTO, 0.75)); }
+            else if n > 0 && !foco && n != p.sel + 1 { self.ret(x + 100.0, iy - 1.0, w - 124.0, 2.0, 0.0, alpha(BRANCO, 0.09)); }
+            let cy = iy + if l.alta { 65.0 } else { 49.0 };
+            let mut tx = x + 100.0;
+            match &l.selo {
+                Selo::Nada => tx = x + 24.0,
+                Selo::Icone(g) => self.icone(*g, x + 51.0, cy, 38.0, cor),
+                Selo::Capa(i) => if let Some(lib) = p.lib.filter(|l| (*i as usize) < l.len()) { self.capa(lib, *i as usize, x + 24.0, cy - 28.0, 56.0, 56.0, 4.0); },
+                Selo::App(slot) if *slot >= 0 => self.list.icon((x + 24.0) * s, (cy - 28.0) * s, 56.0 * s, 56.0 * s, *slot as u32, 6.0 * s),
+                Selo::App(_) => self.icone(ic::APPS, x + 51.0, cy, 38.0, cor),
+                Selo::Foto(foto) => {
+                    self.foto_do_amigo(foto, &l.nome, x + 24.0, cy - 28.0, 56.0);
+                    self.ret(x + 64.0, cy + 12.0, 18.0, 18.0, 9.0, argb(0xff1a1d21));
+                    self.ret(x + 67.0, cy + 15.0, 12.0, 12.0, 6.0, VERDE);
+                }
+                Selo::Arte(slot) => {
+                    tx = x + 140.0;
+                    self.ret(x + 24.0, cy - 48.0, 96.0, 96.0, 4.0, alpha(BRANCO, 0.08));
+                    if *slot >= 0 { self.list.icon((x + 24.0) * s, (cy - 48.0) * s, 96.0 * s, 96.0 * s, *slot as u32, 4.0 * s); } else { self.icone(ic::NOTA, x + 72.0, cy, 48.0, alpha(BRANCO, 0.7)); }
+                }
+            }
+            let mut fim = x + w - 24.0;
+            if let Some(liga) = l.liga {
+                fim -= 62.0;
+                self.chave_do_guia(fim, cy, liga, forca);
+                fim -= 20.0;
+            }
+            if !l.valor.is_empty() {
+                fim -= 11.0;
+                let vw = self.mede(F24, &l.valor).min(w * 0.46);
+                fim -= vw;
+                self.diz_ate(F24, fim, cy, &l.valor, vw + 2.0, fraca);
+                if let Some(c) = l.ponto { fim -= 24.0; self.ret(fim, cy - 6.0, 12.0, 12.0, 6.0, c); }
+                if l.nivel_da_conta { let (iw, ih) = folha::tamanho(Img::NivelMini); fim -= iw + 10.0; self.img(Img::NivelMini, fim, cy - ih * 0.5, iw, ih, 1.0); }
+                fim -= 20.0;
+            }
+            if !texto.is_empty() {
+                self.diz_ate(F30, tx, cy, &l.nome, fim - tx, cor);
+                for (k, t) in texto.iter().enumerate() { self.diz(F24, tx, iy + 96.0 + 34.0 * k as f32, t, fraca); }
+            } else if let Some(v) = l.nivel {
+                // O nome em cima, o trilho embaixo dele.
+                self.diz_ate(F30, tx, cy - 17.0, &l.nome, fim - tx, cor);
+                let lw = x + w - 110.0 - tx;
+                self.ret(tx, cy + 21.0, lw, 4.0, 2.0, alpha(BRANCO, 0.25 * forca));
+                self.ret(tx, cy + 21.0, lw * v, 4.0, 2.0, alpha(BRANCO, forca));
+                self.ret(tx + lw * v - 11.0, cy + 12.0, 22.0, 22.0, 11.0, alpha(BRANCO, forca));
+            } else if let Some(v) = l.cheio {
+                self.diz_ate(F30, tx, cy - 14.0, &l.nome, fim - tx, cor);
+                self.ret(tx, cy + 21.0, fim - tx, 4.0, 2.0, alpha(BRANCO, 0.25));
+                self.ret(tx, cy + 21.0, (fim - tx) * v.clamp(0.0, 1.0), 4.0, 2.0, alpha(BRANCO, 0.9));
+            } else if !l.sub.is_empty() {
+                let (a, b) = if l.alta { (22.0, 26.0) } else { (17.0, 20.0) };
+                self.diz_ate(F30, tx, cy - a, &l.nome, fim - tx, cor);
+                self.diz_ate(F24, tx, cy + b, &l.sub, fim - tx, fraca);
+            } else {
+                self.diz_ate(F30, tx, cy, &l.nome, fim - tx, cor);
+            }
+            if foco && !p.quieto {
+                self.varrida(x + 2.0, iy - 1.0, w - 4.0, alto + 2.0, 4.0);
+                self.anel_do_guia(x + 2.0, iy - 1.0, w - 4.0, alto + 2.0, 4.0, 0.0);
+            }
+            self.list.alvo_foco(x * s, iy * s, w * s, alto * s, foco, ir, n);
+        }
+        if total > h {
+            self.list.recorte(false);
+            let (vista, tudo) = (h - topo - 16.0, total - topo - 16.0);
+            let th = (vista * vista / tudo).max(40.0);
+            self.ret(x + w - 7.0, y + topo + (vista - th) * (rola / (tudo - vista)).clamp(0.0, 1.0), 4.0, th, 2.0, alpha(BRANCO, 0.45));
+        }
+        let (de, alto) = pos.get(sel).map_or((topo, 0.0), |l| (l.0, l.1));
+        [y, h, y + de - rola, alto]
+    }
+    /// A chave de ligar dos painéis do sistema: desligada, o trilho apagado com o botão vazado.
+    fn chave_do_guia(&mut self, x: f32, cy: f32, ligada: bool, forca: f32) {
+        if ligada {
+            self.ret(x, cy - 16.0, 62.0, 32.0, 16.0, alpha(argb(0xff2f7de8), forca));
+            self.ret(x + 33.0, cy - 13.0, 26.0, 26.0, 13.0, alpha(BRANCO, forca));
+        } else {
+            self.ret(x, cy - 16.0, 62.0, 32.0, 16.0, alpha(argb(0xff54575b), forca));
+            self.ret(x + 4.0, cy - 12.0, 24.0, 24.0, 12.0, alpha(argb(0xffb9bbbe), forca));
+            self.ret(x + 7.0, cy - 9.0, 18.0, 18.0, 9.0, alpha(argb(0xff2b2d31), forca));
+        }
+    }
+    /// A chave de ligar do console.
+    pub(crate) fn chave(&mut self, x: f32, cy: f32, ligada: bool) {
+        self.ret(x, cy - 18.0, 72.0, 36.0, 18.0, if ligada { argb(0xff2f7de8) } else { argb(0xff55585f) });
+        self.ret(if ligada { x + 39.0 } else { x + 3.0 }, cy - 15.0, 30.0, 30.0, 15.0, BRANCO);
+    }
+    pub(crate) fn largo_do_menu(&self, nomes: &[String]) -> f32 { nomes.iter().map(|n| self.mede(F30, n)).fold(200.0, f32::max) + 66.0 }
+    /// O menu curto, ao lado de um bloco, de um cartão ou de uma linha: só as frases, a cada 72.
+    pub(crate) fn menu_curto(&mut self, x: f32, y: f32, nomes: &[String], sel: usize, ir: fn(&mut UiState, usize)) {
+        let s = self.r.s;
+        let w = self.largo_do_menu(nomes);
+        self.corpo(x, y, w, alto_do_menu(nomes.len()), 8.0);
+        for (n, nome) in nomes.iter().enumerate() {
+            let cy = y + 44.0 + n as f32 * 72.0;
+            let foco = n == sel;
+            self.diz(F30, x + 32.0, cy - 1.0, nome, TEXTO);
+            if foco {
+                self.varrida(x + 2.0, cy - 42.0, w - 4.0, 84.0, 4.0);
+                self.anel_do_guia(x + 2.0, cy - 42.0, w - 4.0, 84.0, 4.0, 0.0);
+            }
+            self.list.alvo_foco(x * s, (cy - 36.0) * s, w * s, 72.0 * s, foco, ir, n);
+        }
+    }
+}
+
+/// A altura do menu curto com `n` frases.
+pub(crate) fn alto_do_menu(n: usize) -> f32 { 88.0 + 72.0 * n.saturating_sub(1) as f32 }
+/// A constante de tempo de tudo o que se mexe no centro de controle, medida quadro a quadro
+/// na tela do console: a cada 1/60 s, falta 73% do que faltava.
+pub(crate) const RAPIDO: f32 = 0.053;
+/// `v` um passo mais perto de `alvo`. Devolve se ainda anda.
+pub(crate) fn perto(v: &mut f32, alvo: f32, dt: f32, tau: f32) -> bool {
+    if (*v - alvo).abs() < 0.002 * alvo.abs().max(1.0) { *v = alvo; return false; }
+    *v += (alvo - *v) * (1.0 - (-dt / tau).exp());
+    true
+}
+
+/// Onde o painel se apoia: pelo alto, ou pelo pé (ele cresce para cima).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Onde { Topo(f32), Pe(f32) }
+
+pub(crate) struct Painel<'a> {
+    pub x: f32,
+    pub w: f32,
+    pub onde: Onde,
+    /// A altura em que ele passa a rolar.
+    pub max: f32,
+    pub titulo: &'a str,
+    pub linhas: &'a [LinhaDoPainel],
+    pub sel: usize,
+    /// A rolagem de agora e para onde ela vai.
+    pub rola: &'a std::cell::Cell<(f32, f32)>,
+    pub lib: Option<&'a Library>,
+    /// Sem a moldura: o foco está noutro lugar (o menu ao lado).
+    pub quieto: bool,
+}
+
+/// O que vai à esquerda de uma linha do painel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Selo {
+    #[default]
+    Nada,
+    Icone(char),
+    /// A capa de um jogo da biblioteca.
+    Capa(u32),
+    /// O ícone de um programa (a fatia na placa).
+    App(i32),
+    /// A foto de um amigo conectado.
+    Foto(String),
+    /// A capa de um disco, na linha alta.
+    Arte(i32),
+}
+
+/// Uma linha de `Tela::painel`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LinhaDoPainel {
+    pub selo: Selo,
+    pub nome: String,
+    /// A segunda linha, menor.
+    pub sub: String,
+    pub valor: String,
+    /// A bolinha antes do valor.
+    pub ponto: Option<Color>,
+    /// Há mensagem nova desta pessoa (só na Game Base).
+    pub novo: bool,
+    /// O distintivo do nível antes do valor.
+    pub nivel_da_conta: bool,
+    /// A chave de ligar, à direita.
+    pub liga: Option<bool>,
+    /// A linha é um controle deslizante, de 0 a 1.
+    pub nivel: Option<f32>,
+    /// Uma barra de andamento, de 0 a 1.
+    pub cheio: Option<f32>,
+    /// O nome da seção que começa nesta linha.
+    pub secao: String,
+    /// A explicação que aparece embaixo quando a linha está em foco.
+    pub explica: String,
+    /// A linha de 130, com a arte de 96.
+    pub alta: bool,
+    pub apagada: bool,
+}
+
+/// Uma barra de progresso com o trilho.
+pub(crate) fn barra(t: &mut Tela, x: f32, y: f32, w: f32, h: f32, f: f32, cor: Color) {
+    t.ret(x, y, w, h, h * 0.5, alpha(BRANCO, 0.22));
+    if f > 0.0 { t.ret(x, y, (w * f.min(1.0)).max(h), h, h * 0.5, cor); }
+}
+/// "1.234".
+pub(crate) fn milhar(n: u32) -> String {
+    if n < 1000 { n.to_string() } else { format!("{}.{:03}", n / 1000, n % 1000) }
+}
+/// "764,8 GB".
+pub(crate) fn tamanho(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb >= 1000.0 { format!("{:.2} TB", gb / 1000.0) } else { format!("{gb:.1} GB") }.replace('.', ",")
+}
+/// "164h" ou "35min".
+pub(crate) fn horas(minutos: u32) -> String {
+    if minutos >= 60 { format!("{}h", minutos / 60) } else { format!("{minutos}min") }
 }
 
 /// O fundo do jogo na tela inteira, com a vinheta do tema. É o que o Playnite dá ao tema
 /// (ver `arte_cheia.rs`), e entra e sai esmaecendo, como o `FadeImage` do original: a arte
 /// larga de sempre não fica por baixo, porque costuma ser outra imagem.
-fn arte(t: &mut Tela, w: f32, h: f32) {
+pub(crate) fn arte(t: &mut Tela, w: f32, h: f32) {
     let ui = t.ui;
     let m = &ui.motion;
     t.list.fundo_diagonal(w, h, ALTO, PE);
@@ -886,327 +1171,170 @@ fn arte(t: &mut Tela, w: f32, h: f32) {
     t.list.vinheta(w, h, 1.0);
 }
 
-/* ------------------------------------------------------------------ */
-/* O Início                                                            */
-/* ------------------------------------------------------------------ */
-
-/// Onde o bloco `k` da faixa fica com o foco em `foco` (0 a loja, 1.. os jogos, `fim` todos):
-/// (x, lado). O em foco tem 168 e fica sempre no mesmo lugar; os outros, 105.
-fn bloco(k: usize, foco: usize, fim: usize) -> (f32, f32) {
-    let d = k as f32 - foco as f32;
-    let mais = if k == fim && k != 0 { 3.0 } else { 0.0 };
-    if k == foco {
-        (171.0, 168.0)
-    } else if k < foco {
-        // Só a loja encosta 3,5 px mais longe do foco, como no original.
-        (46.5 + 114.0 * (d + 1.0) + if k == 0 { 3.5 } else { 0.0 }, 105.0)
-    } else {
-        (358.5 + 114.0 * (d - 1.0) + mais, 105.0)
+/// O miolo da página do jogo, igual no Início e na página dele (que sobe `dy`): o logotipo, a
+/// frase quando é curta, e à direita quanto já jogou, ou o preço do que não tem.
+pub(crate) fn corpo_do_jogo(t: &mut Tela, lib: &Library, i: usize, dy: f32, frase: &str) {
+    let ui = t.ui;
+    let y = dy + t.r.h - 1080.0;
+    let curta = !frase.is_empty() && frase.chars().count() <= 120;
+    t.marca(lib.title(i), 172.0, y + if curta { 663.0 } else { 749.0 });
+    if curta {
+        for (n, l) in t.quebra(F30, frase, 780.0, 2).iter().enumerate() { t.diz(F30, 172.0, y + 712.0 + n as f32 * 42.0, l, TEXTO); }
+    }
+    let (x, y) = (1452.0 + t.r.w - 1920.0, y + 863.0);
+    let minutos = lib.minutes[i];
+    if minutos > 0 {
+        // No Início só o tempo; na página, com o "Jogado" antes, como no console.
+        let tempo = horas(minutos);
+        let mut tx = x + 50.0;
+        let rw = if ui.screen == Screen::Detail { t.mede(F21, "Jogado") + 11.0 } else { 0.0 };
+        t.ret(x, y, tx - x + rw + t.mede(N20, &tempo) + 15.0, 54.0, 8.0, argb(0xb8101216));
+        t.icone(ic::RELOGIO, x + 25.0, y + 27.0, 21.0, BRANCO);
+        if rw > 0.0 { tx -= 3.0; t.diz(F21, tx, y + 27.0, "Jogado", alpha(TEXTO, 0.75)); }
+        t.diz(N20, tx + rw, y + 27.0, &tempo, BRANCO);
+    } else if lib.source[i] == Source::Catalogue && crate::precos::valendo(&ui.precos, lib.appid[i]).is_some_and(|p| !p.agora.is_empty()) {
+        t.ret(x, y, 310.0, 54.0, 8.0, argb(0xb8101216));
+        t.preco_ou_posse(lib, i, x + 18.0, y + 27.0, 280.0);
     }
 }
 
-/// O Início. Ver o topo do arquivo para as fileiras.
-#[allow(clippy::too_many_arguments)]
-pub fn inicio(list: &mut QuadList, _theme: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Library, ui: &UiState, w: f32, h: f32) {
-    list.cores_exatas(|list| inicio_exato(&mut Tela { list, atlas, fonts, ui, r: regua(w, h) }, lib, w, h));
+/// Quem está jogando este jogo agora, dos amigos online: a presença diz o nome dele.
+fn amigos_no_jogo<'a>(ui: &'a UiState, titulo: &str) -> Vec<&'a crate::xbox_social::Pessoa> {
+    let alvo = titulo.to_lowercase();
+    if alvo.is_empty() { return Vec::new(); }
+    ui.social.retrato.amigos.iter().filter(|a| a.online && a.presenca.to_lowercase().contains(&alvo)).collect()
 }
 
-fn inicio_exato(t: &mut Tela, lib: &Library, w: f32, h: f32) {
+/// Quantos troféus do jogo já saíram, de quantos, e as taças deles: da lista já lida ou do
+/// perfil baixado. O andamento é pelo G, como na lista. `None`: a raridade não chegou, e sem
+/// ela não há taça.
+fn trofeus_do_jogo(lib: &Library, i: usize, ui: &UiState) -> (usize, usize, usize, Option<[u32; 3]>) {
+    let na_ficha = ui.screen == Screen::Detail;
+    let instalado = lib.source[i] != Source::Catalogue;
+    let lidas = na_ficha && !ui.achievements.is_empty() && (instalado || ui.retro == crate::conquistas_retro::Estado::Pronto);
+    if lidas {
+        let mut tacas = [0; 3];
+        for k in ui.achievements.iter().filter(|a| a.unlocked).filter_map(|a| taca_de(a.raridade)) { tacas[k - 1] += 1; }
+        let sabe = ui.achievements.iter().any(|a| taca_de(a.raridade).is_some());
+        let (feitos, total) = (ui.achievements.iter().filter(|a| a.unlocked).count(), ui.achievements.len());
+        let (gs, gs_total) = ui.achievements.iter().fold((0usize, 0usize), |(a, b), c| (a + if c.unlocked { c.gamerscore as usize } else { 0 }, b + c.gamerscore as usize));
+        return (feitos, total, if gs_total > 0 { gs * 100 / gs_total } else { feitos * 100 / total }, sabe.then_some(tacas));
+    }
+    if instalado && lib.total[i] > 0 {
+        let titulo = lib.title(i);
+        let j = ui.perfil.dados.as_ref().and_then(|p| p.jogos.iter().find(|j| !j.nome.is_empty() && j.nome.eq_ignore_ascii_case(titulo)));
+        let (feitos, total) = (lib.unlocked[i] as usize, lib.total[i] as usize);
+        return (feitos, total, j.map_or(feitos * 100 / total, |j| j.porcento() as usize), j.and_then(crate::ps5_trofeus::tacas_do_jogo));
+    }
+    let da_loja = if na_ficha { ui.detail_info.as_ref() } else { ui.home_info.as_ref() }.map_or(0, |f| f.achievements_total as usize);
+    (0, da_loja, 0, None)
+}
+
+/// Os cartões do pé da página: os troféus e os amigos que jogam. `foco`: qual, na página do
+/// jogo (no Início eles só aparecem, e nenhum tem o foco).
+pub(crate) fn cartoes_do_jogo(t: &mut Tela, lib: &Library, i: usize, y: f32, foco: Option<usize>) {
     let ui = t.ui;
-    let e = &ui.ps5;
-    let (linha, n) = (ui.console.row, ui.home_count);
+    let s = t.r.s;
+    let na_ficha = ui.screen == Screen::Detail;
+    let (obtidas, total, andamento, tacas) = trofeus_do_jogo(lib, i, ui);
+    let amigos = amigos_no_jogo(ui, lib.title(i));
+    // Os Clássicos entram mesmo sem lista: é na página que se entra na conta deles.
+    let trofeus = total > 0 || (na_ficha && lib.source[i] == Source::Classics);
+    if na_ficha { ui.ps5.cartoes.set(trofeus as u8 | (!amigos.is_empty() as u8) << 1); }
+    let mut x = 172.0;
+    let mut n = 0;
+    let mut caixa = |t: &mut Tela, x: f32| {
+        // Na página o corpo clareia para a esquerda; no Início ele é o liso dos blocos.
+        let (de, ate) = if na_ficha { (argb(0xfe282c2f), argb(0xfe13171c)) } else { (argb(0xfe0f1319), argb(0xfe0f1319)) };
+        t.list.ramp(x * s, y * s, 504.0 * s, 152.0 * s, de, ate, 12.0 * s);
+        if foco == Some(n) { t.varrida(x, y, 504.0, 152.0, 12.0); t.anel(x, y, 504.0, 152.0, 5.0, 16.0, 3.0); }
+        t.list.alvo_foco(x * s, y * s, 504.0 * s, 152.0 * s, foco == Some(n), |ui, n| {
+            if ui.screen == Screen::Detail { (ui.ps5.secao, ui.ps5.cartao, ui.ps5.mais) = (S_CARTOES, n, 0); } else { (ui.console.pick, ui.console.row, ui.console.selected) = (if ui.console.row == FILEIRA { ui.console.selected } else { ui.console.pick }, BOTOES, 1); }
+        }, n);
+        n += 1;
+    };
+    if trofeus {
+        caixa(t, x);
+        if let Some([ouro, prata, bronze]) = tacas {
+            t.quatro_tacas(x + 36.0, y + 35.0, 88.0, [(obtidas == total && total > 0) as u32, ouro, prata, bronze], true);
+        } else {
+            let (w, h) = folha::tamanho(Img::Ouro);
+            t.img(if obtidas > 0 { Img::Ouro } else { Img::Prata }, x + 36.0 - w * 0.5, y + 35.0 - h * 0.5, w, h, 1.0);
+            t.diz(N20, x + 56.0, y + 43.0, &obtidas.to_string(), alpha(TEXTO, 0.68));
+        }
+        t.diz(N23, x + 16.0, y + 91.0, "Troféus", BRANCO);
+        t.diz(F21, x + 16.0, y + 121.0, &if total > 0 { format!("{obtidas}/{total}") } else { "Ver a lista".into() }, TEXTO);
+        if total > 0 {
+            let pct = format!("{andamento}%");
+            let pw = t.mede(N20, &pct);
+            t.diz(N20, x + 488.0 - pw, y + 121.0, &pct, BRANCO);
+            t.ret(x + 16.0, y + 139.0, 472.0, 4.0, 2.0, alpha(BRANCO, 0.22));
+            if andamento > 0 { t.ret(x + 16.0, y + 139.0, 472.0 * andamento.min(100) as f32 / 100.0, 4.0, 2.0, argb(0xffc8cacc)); }
+        }
+        x += 536.0;
+    }
+    if let Some(primeiro) = amigos.first() {
+        caixa(t, x);
+        for (k, a) in amigos.iter().take(8).enumerate() { t.foto_do_amigo(&a.foto, &a.gamertag, x + 16.0 + k as f32 * 50.0, y + 16.0, 40.0); }
+        t.diz(N23, x + 16.0, y + 91.0, "Amigos que jogam", BRANCO);
+        t.ret(x + 20.0, y + 117.0, 8.0, 8.0, 4.0, VERDE);
+        let frase = if amigos.len() == 1 { format!("{} está jogando", primeiro.gamertag) } else { format!("{} e mais {} jogando", primeiro.gamertag, amigos.len() - 1) };
+        t.diz_ate(F21, x + 36.0, y + 121.0, &frase, 450.0, TEXTO);
+    }
+}
+
+/// A abertura: o facho de luz, a poeira dourada subindo e o anel com o símbolo no meio, como
+/// na tela de ligar do console. No fim ela apaga por cima da arte do Início.
+pub(crate) fn abertura(t: &mut Tela, w: f32, h: f32, tempo: f32) {
+    let some = 1.0 - trecho(tempo, ABERTURA - 0.45, 0.45);
+    if some <= 0.0 { return; }
     let (rw, rh, s) = (t.r.w, t.r.h, t.r.s);
-    let jogo = Some(ui.home_feature as usize).filter(|&i| i < lib.len());
-    let intro = if ui.motion.reduced && e.abertura_fixa.is_none() { FAZ_TEMPO } else { e.intro_t };
-    let nova = e.pagina_t;
-    let visita = trecho(e.tela_t, 0.0, ACENDER);
-
-    /* ---------------- o fundo ---------------- */
-    arte(t, w, h);
-    match e.base {
-        // A loja em foco: a foto da página da loja do original acende em 0,4 s (e some de
-        // uma vez quando o foco sai, como lá).
-        LOJA => t.fundo_da_loja(trecho(nova, 0.0, 0.4)),
-        // "Todos os jogos" em foco: a foto da grade acende por cima em 0,4 s.
-        MAIS => t.fundo_da_grade(trecho(nova, 0.0, 0.4)),
-        _ => {}
-    }
-
-    /* ---------------- o alto ---------------- */
-    let no_alto = (linha == TOPO).then_some(ui.console.selected).or((linha == MENU).then_some(2));
-    let nomes: [&str; 4] = Prateleira::TODAS.map(|p| if p == Prateleira::Recentes { "Jogos" } else { p.nome() });
-    let aberta = Prateleira::TODAS.iter().position(|p| *p == ui.prateleira).unwrap_or(0);
-    t.abas(90.0, 63.0, 62.0, &nomes, aberta, None, |ui, i| ui.prateleira = Prateleira::TODAS[i], true);
-    t.direita(no_alto, None, |ui, i| {
-        if ui.console.row == FILEIRA { ui.console.pick = ui.console.selected; }
-        (ui.console.row, ui.console.selected) = (TOPO, i);
-    });
-
-    /* ---------------- a abertura ---------------- */
-    // Até ela sumir, a fileira e a página esperam (as condições `AnimatedIntro Hidden`).
-    if e.abertura_t < ABERTURA {
-        abertura(t, w, h, e.abertura_t);
-        if linha == MENU { menu(t, w, h); }
-        return;
-    }
-
-    /* ---------------- a faixa de blocos ---------------- */
-    let fim = n + 1;
-    let pos = e.pos.agora(ANDAR).clamp(0.0, fim as f32);
-    let (a, z) = (pos.floor() as usize, pos.ceil() as usize);
-    let f = pos - a as f32;
-    let onde = |k: usize| {
-        let (xa, la) = bloco(k, a, fim);
-        let (xz, lz) = bloco(k, z, fim);
-        (mix(xa, xz, f), mix(la, lz, f))
-    };
-    /* A ENTRADA, NOS TEMPOS DO XAML (a partir de quando a abertura some): a faixa inteira
-     * (`XMB`) chega da direita, 600 em 0,5 s, `SineEase EaseIn`; a loja cresce de 0,25 a 1 em
-     * 0,5 s, linear; o recipiente dos jogos (`ROW OF GAMES`) cresce de 0,25 a 1 a partir de
-     * 0,2 s, em 0,5 s, em torno de (0,5; 0,25) dele; cada jogo cresce de 0 ao tamanho dele em
-     * 1 s, um 0,1 s depois do outro (o primeiro em 0,1 s, `Intro_0` a `Intro_14`), pelo meio
-     * de cima; e "todos os jogos" cresce de 0 a 1 em 1 s a partir de 1,4 s, do canto. */
-    let desliza = 600.0 * (1.0 - seno_entrando(trecho(intro, 0.0, 0.5)));
-    let fileira = 0.25 + 0.75 * seno(trecho(intro, 0.2, 0.5));
-    // Com a loja em foco a faixa inteira desce cinco pixels, como no original.
-    let y = 125.0 + 5.0 * (1.0 - pos).clamp(0.0, 1.0);
-    let (centro_x, centro_y) = {
-        let ((xa, _), (xz, dz)) = (onde(1), onde(fim));
-        ((xa + xz + dz) * 0.5 + desliza, y + 168.0 * 0.25)
-    };
-    let na_faixa = matches!(linha, FILEIRA | LOJA | MAIS);
-    let foco = match e.base { LOJA => 0, MAIS => fim, _ => (if linha == FILEIRA { ui.console.selected } else { ui.console.pick }) + 1 };
-    let ao_bloco: fn(&mut UiState, usize) = |ui, k| {
-        let fim = ui.home_count + 1;
-        (ui.console.row, ui.console.selected) = if k == 0 { (LOJA, 0) } else if k >= fim { (MAIS, 0) } else { (FILEIRA, k - 1) };
-        if ui.console.row == FILEIRA { ui.console.pick = ui.console.selected; }
-    };
-    for k in 0..=fim {
-        let (x, d) = onde(k);
-        let x = x + desliza;
-        if x + d < -10.0 || x > rw + 10.0 { continue; }
-        let at = t.list.mark();
-        if k == 0 || k == fim {
-            t.placa(k == 0, x, y, d);
-        } else {
-            let i = ui.home_games[k - 1] as usize;
-            if i >= lib.len() { continue; }
-            let raio = d * 25.0 / 168.0;
-            t.capa(lib, i, x, y, d, d, raio);
-            let baixando = lib.baixando.get(i).copied().unwrap_or(crate::library::SEM_DOWNLOAD);
-            if baixando <= 100 {
-                let (m, th) = (d * 0.12, 5.0);
-                t.ret(x + m, y + d - m - th, d - m * 2.0, th, th * 0.5, argb(0xa0000000));
-                t.ret(x + m, y + d - m - th, ((d - m * 2.0) * baixando as f32 / 100.0).max(th), th, th * 0.5, BRANCO);
-            }
-            // O jogo aberto leva o ponto verde no canto.
-            if ui.home_running as usize == i && !ui.running_name.is_empty() {
-                t.ret(x + d - 22.0, y + 10.0, 12.0, 12.0, 6.0, ONLINE);
-            }
-        }
-        if k == foco && na_faixa {
-            t.clarao(x, y, d, d, d * 25.0 / 168.0);
-            t.anel(x, y, d, d, 6.0, (d + 12.0) * 28.0 / 180.0, 3.0);
-        }
-        t.list.alvo_foco(x * s, y * s, d * s, d * s, k == foco && na_faixa, ao_bloco, k);
-        if k == 0 {
-            let e = 0.25 + 0.75 * trecho(intro, 0.0, 0.5);
-            if e < 1.0 { t.list.scale_from(at, (x + d * 0.5) * s, (y + d * 0.25) * s, e); }
-        } else {
-            let (comeco, dura, ox) = if k == fim {
-                (1.4, 1.0, x)
-            } else if k == 1 {
-                (0.0, 0.1, x + d * 0.5)
-            } else {
-                (0.1 * (k - 2) as f32, 1.0, x + d * 0.5)
-            };
-            let (e, aparece) = (seno(trecho(intro, comeco, dura)), trecho(intro, comeco, 0.1));
-            if e < 1.0 { t.list.scale_from(at, ox * s, y * s, e); }
-            if fileira < 1.0 { t.list.scale_from(at, centro_x * s, centro_y * s, fileira); }
-            if aparece < 1.0 { t.list.shift_fade(at, 0.0, 0.0, aparece); }
-        }
-    }
-
-    /* ---------------- o nome, ao lado do bloco em foco ---------------- */
     let at = t.list.mark();
-    let largura = match e.base {
-        // `StorePageLabel`: Segoe UI Light 32, no lugar do nome do jogo.
-        LOJA => t.diz(L32, 360.0, 261.0, "PlayStation Store", TEXTO),
-        MAIS => t.diz(L32, 360.0, 256.0, "Todos os jogos", BRANCO),
-        _ => if let Some(i) = jogo {
-            let lw = t.loja(lib.source[i], 361.0, 261.0);
-            lw + 22.0 + t.diz_ate(L32, 361.0 + lw + 22.0, 256.0, lib.title(i), rw - 620.0 - lw, TEXTO)
-        } else { 0.0 },
-    };
-    // O nome: de 0,65 a 1 a partir de 0,6 s, em 0,5 s, linear, em torno de (0,25; 0,1) dele,
-    // e acende aos 0,8 s.
-    let cresce = 0.65 + 0.35 * trecho(intro, 0.6, 0.5);
-    if cresce < 1.0 { t.list.scale_from(at, (360.0 + 0.25 * largura) * s, (236.0 + 0.1 * 45.0) * s, cresce); }
-    t.list.shift_fade(at, 0.0, 0.0, trecho(intro, 0.8, 0.1));
-
-    match e.base {
-        // O resto da página da loja já está na foto.
-        LOJA => {}
-        MAIS => previa_de_todos(t, lib),
-        _ => if let Some(i) = jogo { pagina_do_jogo(t, lib, i) },
+    t.list.fundo_de_luz(w, h);
+    // Cada grão sai de uma conta sobre o número dele: a mesma poeira em toda abertura.
+    let sorte = |k: u32, n: u32| { let v = (k * 73 + n * 151 + 17) as f32 * 12.9898; (v.sin() * 43758.547).fract().abs() };
+    for k in 0..90u32 {
+        let (a, b, c) = (sorte(k, 1), sorte(k, 2), sorte(k, 3));
+        let x = a * rw + (tempo * (0.6 + b) + c * 6.0).sin() * 14.0;
+        let faixa = mix(rh * 0.88, rh * 0.56, a);
+        let y = faixa + (b - 0.5) * (b - 0.5).abs() * 4.0 * 330.0 - tempo * (12.0 + 26.0 * c);
+        let d = 2.5 + 17.0 * c * c * c * c;
+        let brilho = (0.25 + 0.65 * sorte(k, 4)) * (0.75 + 0.25 * (tempo * 2.0 + a * 9.0).sin()) * trecho(tempo, 0.0, 0.4);
+        t.ret(x - d * 0.9, y - d * 0.9, d * 1.8, d * 1.8, d * 0.9, [0.86, 0.62, 0.38, brilho * 0.22]);
+        t.ret(x - d * 0.5, y - d * 0.5, d, d, d * 0.5, [0.93, 0.72, 0.47, brilho]);
     }
-    t.list.shift_fade(at, 0.0, 0.0, visita);
-
-    if n == 0 && ui.prateleira != Prateleira::Recentes && e.base != MAIS {
-        t.diz(L26, 480.0, 178.0, "Esta lista ainda está chegando da Steam.", TEXTO);
+    let (cx, cy) = (rw * 0.5, rh * 0.522);
+    let abre = seno(trecho(tempo, 0.15, 0.6));
+    for (folga, forca) in [(26.0, 0.05), (16.0, 0.07), (8.0, 0.10)] {
+        let r = (80.0 + folga) * abre;
+        t.ret(cx - r, cy - r, r * 2.0, r * 2.0, r, alpha(BRANCO, forca * abre));
     }
-    if linha == MENU { menu(t, w, h); }
-    let _ = rh;
-}
-
-/// Embaixo, à esquerda o logotipo e os botões; à direita, um segundo depois, o progresso.
-fn pagina_do_jogo(t: &mut Tela, lib: &Library, i: usize) {
-    let ui = t.ui;
-    let (w, h, s, nova) = (t.r.w, t.r.h, t.r.s, ui.ps5.pagina_t);
-    let aberto = !ui.running_name.is_empty() && ui.home_running as usize == i;
-    let at = t.list.mark();
-    t.marca(lib.title(i), 175.0, h - 315.0);
-    let y = h - 245.0;
-    let nos_botoes = ui.console.row == BOTOES;
-    let rotulo = if aberto { "Retomar" } else { layout::acoes_ficha(lib, i, ui).rotulo };
-    let (f0, f1) = (nos_botoes && ui.console.selected == 0, nos_botoes && ui.console.selected == 1);
-    let pw = t.pilula(180.0, y, rotulo, f0);
-    let ao_botao: fn(&mut UiState, usize) = |ui, i| {
-        if ui.console.row == FILEIRA { ui.console.pick = ui.console.selected; }
-        (ui.console.row, ui.console.selected) = (BOTOES, i);
-    };
-    t.list.alvo_foco(180.0 * s, y * s, pw * s, 70.0 * s, f0, ao_botao, 0);
-    let bx = 180.0 + pw + 31.0;
-    t.bola(bx, y, 70.0, None, "", f1);
-    t.list.alvo_foco(bx * s, y * s, 70.0 * s, 70.0 * s, f1, ao_botao, 1);
-    let mut fim = bx + 70.0;
-    // O trailer no fundo: parar ou tocar, e o som (75 de lado, o ícone de 48, a 30 do "...").
-    if botoes(ui.ps5_video) == 4 {
-        let glifos = [if ui.ps5_video_parado { icon::PLAY } else { icon::STOP }, if ui.ps5_video_som { icon::VOLUME } else { icon::MUTE }];
-        for (n, g) in glifos.into_iter().enumerate() {
-            let (vx, vy) = (bx + 100.0 + n as f32 * 85.0, y - 2.5);
-            let foco = nos_botoes && ui.console.selected == 2 + n;
-            t.bola_com(vx, vy, 75.0, Some(g), 48.0, "", foco);
-            t.list.alvo_foco(vx * s, vy * s, 75.0 * s, 75.0 * s, foco, ao_botao, 2 + n);
-            fim = vx + 75.0;
-        }
-    }
-    // O preço, para o jogo que a pessoa não tem.
-    if let Some(p) = crate::precos::valendo(&ui.precos, lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty()) {
-        let mut x = fim + 34.0;
-        if !p.desconto.is_empty() {
-            let dw = t.mede(S22, &p.desconto) + 20.0;
-            t.ret(x, y + 17.0, dw, 36.0, 4.0, argb(0xff0072ce));
-            t.diz(S22, x + 10.0, y + 34.0, &p.desconto, BRANCO);
-            x += dw + 16.0;
-        }
-        t.diz(S24, x, y + 34.0, &p.agora, TEXTO);
-    }
-    let p = trecho(nova, 0.3, 0.2);
-    t.list.shift_fade(at, 0.0, (1.0 - p) * 50.0 * s, p);
-
-    let at = t.list.mark();
-    if lib.source[i] != Source::Catalogue {
-        t.cartao(w - 545.0, h - 320.0, lib, i, lib.unlocked[i] as usize, lib.total[i] as usize);
-    }
-    t.list.shift_fade(at, 0.0, 0.0, trecho(nova, 1.0, 0.2));
-}
-
-/// A abertura do original (`AnimatedIntro`): um quadro de 1920×1080 esticado na janela
-/// inteira (`Viewbox Stretch="Fill"`), por cima de tudo. Ele acende em 0,1 s; de 1 s em
-/// diante (`IntroTimespan`) apaga em 1 s, e aos 2 s some. O logotipo acende em 2 s a partir
-/// de 1 s, e dois anéis brancos de 5 px crescem de 100 a 400 em 1,5 s apagando, o segundo
-/// meio segundo depois do primeiro. Com o quadro apagando enquanto o logotipo acende, ele
-/// mal aparece: é assim no original, de fábrica.
-fn abertura(t: &mut Tela, w: f32, h: f32, tempo: f32) {
-    let quadro = trecho(tempo, 0.0, 0.1) * (1.0 - trecho(tempo, 1.0, 1.0));
-    if quadro <= 0.0 {
-        return;
-    }
-    let (sx, sy) = (w / 1920.0, h / 1080.0);
-    let (cx, cy) = (960.0 * sx, 540.0 * sy);
-    for comeco in [1.0f32, 1.5] {
-        if tempo < comeco {
-            continue;
-        }
-        let fase = ((tempo - comeco) / 1.5).fract();
-        let (aw, ah) = ((100.0 + 300.0 * fase) * sx, (100.0 + 300.0 * fase) * sy);
-        let cor = alpha(BRANCO, (1.0 - fase) * quadro);
-        // O miolo é branco transparente, e não preto: o shader mistura a borda com a cor do
-        // miolo, e com preto o anel translúcido sairia cinza.
-        t.list.bordered(cx - aw * 0.5, cy - ah * 0.5, aw, ah, alpha(BRANCO, 0.0), cor, 5.0 * sx.min(sy), aw.min(ah) * 0.5);
-    }
-    let logo = trecho(tempo, 1.0, 2.0) * quadro;
-    let Some(l) = t.ui.ps5_folha.as_ref().map(|o| o.img[Img::Abertura as usize]).filter(|_| logo > 0.0) else { return };
-    let (lw, lh) = (80.0 * sx, 80.0 * sy);
-    if (lw - l.px[0]).abs() < 0.75 && (lh - l.px[1]).abs() < 0.75 {
-        t.list.folha((cx - l.px[0] * 0.5).round(), (cy - l.px[1] * 0.5).round(), l.px[0], l.px[1], l.uv, logo);
-    } else {
-        t.list.folha(cx - lw * 0.5, cy - lh * 0.5, lw, lh, l.uv, logo);
-    }
-}
-
-/// Com "todos os jogos" em foco, a grade aparece embaixo, já nos últimos jogados.
-fn previa_de_todos(t: &mut Tela, lib: &Library) {
-    let ui = t.ui;
-    let g = Medidas::de(t.r.w);
-    let at = t.list.mark();
-    for k in 0..ui.home_count.min(10) {
-        let i = ui.home_games[k] as usize;
-        if i >= lib.len() { continue; }
-        let (x, y) = (g.x + (k % 5) as f32 * g.passo, 363.0 + (k / 5) as f32 * g.passo);
-        t.capa(lib, i, x, y, g.lado, g.lado, 0.0);
-    }
-    t.list.shift_fade(at, 0.0, 0.0, trecho(ui.ps5.pagina_t, 0.0, 0.4) * 0.85);
-}
-
-/// O menu principal: 400 de largura, no meio da tela.
-fn menu(t: &mut Tela, w: f32, h: f32) {
-    let (rw, rh, s, ui) = (t.r.w, t.r.h, t.r.s, t.ui);
-    t.list.rect(0.0, 0.0, w, h, argb(0xbb000000), 0.0);
-    let ph = 92.0 + ITENS_DO_MENU.len() as f32 * 70.0 + 20.0;
-    let (x, y) = ((rw - 400.0) * 0.5, (rh - ph) * 0.5);
-    // O degradê do painel: escuro em cima, o cinza do tema no pé.
-    t.ret(x, y, 400.0, ph, 10.0, ALTO);
-    t.list.shade(x * s, y * s, 400.0 * s, ph * s, PE, 10.0 * s);
-    t.diz(S24, x + 20.0, y + 46.0, "Tungsten", TEXTO);
-    for (n, (nome, g)) in ITENS_DO_MENU.into_iter().enumerate() {
-        let iy = y + 92.0 + n as f32 * 70.0;
-        let foco = ui.console.selected == n;
-        if foco {
-            let pisca = (1.0 - trecho(ui.ps5.foco_t, 0.1, 0.5)) * trecho(ui.ps5.foco_t, 0.0, 0.1);
-            t.ret(x + 1.0, iy, 398.0, 70.0, 2.0, alpha(BRANCO, 0.10 + 0.20 * pisca));
-            t.anel(x + 1.0, iy, 398.0, 70.0, 0.0, 2.0, 3.0);
-        }
-        // O glifo no tamanho em que foi rasterizado: pixel a pixel, como no original.
-        let (f, a) = (t.letra(ICONE24), t.amplia());
-        let lado = f.px as f32 * a;
-        symbol(t.list, f, g, ((x + 33.0) * s - lado * 0.5).round(), ((iy + 35.0) * s - lado * 0.5).round(), lado, TEXTO);
-        t.diz(L22, x + 66.0, iy + 34.0, nome, TEXTO);
-        if nome == "Downloads" && ui.downloads_ativos > 0 {
-            t.diz(S22, x + 350.0, iy + 34.0, &ui.downloads_ativos.to_string(), AVISO);
-        }
-        t.list.alvo_foco(x * s, iy * s, 400.0 * s, 70.0 * s, foco, |ui, i| (ui.console.row, ui.console.selected) = (MENU, i), n);
-    }
+    let r = 80.0 * abre;
+    // O miolo é da cor do fundo ali: o halo fica só do lado de fora.
+    t.list.bordered((cx - r) * s, (cy - r) * s, r * 2.0 * s, r * 2.0 * s, argb(0xff25262f), alpha(BRANCO, abre), 4.0 * s, r * s);
+    t.img(Img::Abertura, cx - 43.0, cy - 43.0, 86.0, 86.0, trecho(tempo, 0.4, 0.4));
+    let ola = match t.ui.gamertag.as_deref() { Some(n) if !n.is_empty() => format!("Que bom ver você de novo, {n}."), _ => "Que bom ver você de novo.".into() };
+    let tw = t.mede(F30, &ola);
+    t.diz(F30, cx - tw * 0.5, rh * 0.228, &ola, alpha(TEXTO, trecho(tempo, 0.3, 0.4)));
+    t.list.shift_fade(at, 0.0, 0.0, some);
 }
 
 /* ------------------------------------------------------------------ */
-/* Todos os jogos (a Biblioteca e o Catálogo)                          */
+/* A biblioteca e a loja (a Biblioteca e o Catálogo)                   */
 /* ------------------------------------------------------------------ */
 
-/// A grade de blocos quadrados: cinco colunas, 310 de lado em 1080p.
-struct Medidas { x: f32, lado: f32, passo: f32 }
+/// A grade de blocos quadrados: cinco colunas, 296 de lado em 1080p.
+pub(crate) struct Medidas { pub x: f32, pub lado: f32, pub passo: f32 }
 
 impl Medidas {
-    fn de(largura: f32) -> Medidas {
-        let util = largura - 148.0 - 145.0;
-        let passo = (util + 19.4) / 5.0;
-        Medidas { x: 148.0, lado: passo - 19.4, passo }
+    pub(crate) fn de(largura: f32) -> Medidas {
+        let passo = (largura - 344.0 + 24.0) / 5.0;
+        Medidas { x: 172.0, lado: passo - 24.0, passo }
     }
 }
-const GRADE_Y: f32 = 363.0;
+const GRADE_Y: f32 = 314.0;
 /// Onde a lista some ao rolar, debaixo do contador.
-const GRADE_TOPO: f32 = 255.0;
+const GRADE_TOPO: f32 = 296.0;
 
 /// A geometria da grade, para a rolagem e a navegação do laço.
 pub fn grade(width: f32, height: f32, count: usize) -> Grid {
@@ -1226,14 +1354,14 @@ pub fn grade(width: f32, height: f32, count: usize) -> Grid {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn biblioteca(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Library, visiveis: &[u32], ui: &UiState, w: f32, h: f32) {
+pub fn biblioteca(list: &mut QuadList, _theme: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Library, visiveis: &[u32], ui: &UiState, w: f32, h: f32) {
     let r = regua(w, h);
     list.cores_exatas(|list| {
         let t = &mut Tela { list, atlas, fonts, ui, r };
-        t.list.fundo_diagonal(w, h, ALTO, PE);
-        // A foto do tema para a grade, com a vinheta.
-        t.fundo_da_grade(1.0);
-        if ui.source_filter != crate::recomp_screen::ABA { blocos(t, theme, lib, visiveis); }
+        t.list.fundo_diagonal(w, h, argb(0xff030405), argb(0xff07080a));
+        // A foto da biblioteca; a loja tem o fundo azulado dela.
+        if ui.source_filter == layout::ABA_CATALOGO { t.list.fundo_diagonal(w, h, argb(0xff020308), argb(0xff14132a)); } else { t.fundo_da_grade(1.0); }
+        if ui.source_filter != crate::recomp_screen::ABA { blocos(t, lib, visiveis); }
         cabecalho(t, visiveis.len());
         t.list.shift_fade(0, 0.0, 0.0, if ui.motion.reduced { 1.0 } else { mix(0.35, 1.0, trecho(ui.ps5.tela_t, 0.0, ACENDER)) });
     });
@@ -1256,54 +1384,70 @@ pub fn biblioteca(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fon
 fn cabecalho(t: &mut Tela, quantos: usize) {
     let ui = t.ui;
     let (rw, s) = (t.r.w, t.r.s);
-    // O bloco de "todos os jogos", pequeno, é a volta para o Início.
-    t.placa(false, 50.0, 50.0, 80.0);
-    t.list.alvo_agir(50.0 * s, 50.0 * s, 80.0 * s, 80.0 * s, |ui, _| { ui.screen = Screen::Console; ui.console.open(Page::Home); }, 0);
     let catalogo = ui.source_filter == layout::ABA_CATALOGO;
-    t.diz(L30, 176.0, 72.0, if catalogo { "Catálogo" } else { "Todos os jogos" }, TEXTO);
-    let no_alto = match ui.focus {
-        Focus::Header(layout::H_BUSCA) | Focus::Search => Some(0),
-        Focus::Header(layout::H_SETTINGS) => Some(1),
-        Focus::Header(layout::H_DOWNLOADS) => Some(2),
-        _ => None,
-    };
-    t.direita(no_alto, Some((icon::DOWNLOAD, "Downloads")), |ui, i| ui.focus = Focus::Header([layout::H_BUSCA, layout::H_SETTINGS, layout::H_DOWNLOADS][i]));
-    let nomes: Vec<&str> = SOURCES.iter().map(|f| f.0).collect();
-    let em_foco = if let Focus::Sources(i) = ui.focus { Some(i) } else { None };
-    t.abas(171.0, 141.0, 26.0, &nomes, ui.source_filter, em_foco, |ui, i| ui.focus = Focus::Sources(i), false);
-    if ui.source_filter == crate::recomp_screen::ABA { return; }
-
-    let conta = format!("{}: {quantos}", if ui.query.is_empty() { "Jogos neste filtro" } else { "Jogos encontrados" });
-    let cw = t.diz(L26, 176.0, 219.0, &conta, TEXTO);
-    if !ui.query.is_empty() {
-        t.diz_ate(L26, 176.0 + cw + 40.0, 219.0, &format!("Busca: {}", ui.query), 700.0, argb(0xffbfc4cf));
-    }
-    // A ordem (Catálogo) ou o console (Clássicos): o botão redondo da esquerda abre a lista.
-    let (ordem, botao) = if catalogo {
-        (format!("Ordenar por: {}", ui.ordem_catalogo.nome()), "[X]")
-    } else if ui.source_filter == layout::ABA_CLASSICOS {
-        (format!("Console: {}", ui.console_classicos.unwrap_or("todos")), "[X]")
-    } else {
-        (String::new(), "")
-    };
-    if !botao.is_empty() {
-        let ow = t.mede(L26, &ordem);
-        t.diz(L26, rw - 160.0 - ow, 219.0, &ordem, TEXTO);
-        t.ret(30.0, 330.0, 80.0, 80.0, 40.0, argb(0x99333333));
-        let (fw, fh) = folha::tamanho(Img::Filtros);
-        t.img(Img::Filtros, 30.0, 330.0, fw, fh, 1.0);
-        let micro = t.atlas.font(t.fonts.micro);
-        t.list.prompt(micro, ui, 55.0 * s, 420.0 * s, botao, TEXTO);
-        t.list.alvo_agir(30.0 * s, 330.0 * s, 80.0 * s, 80.0 * s, |ui, _| ui.seletor_pedido = true, 0);
-    }
+    // O bloco pequeno é a volta para o Início.
+    if catalogo { t.placa_da_loja(48.0, 48.0, 80.0); } else { t.placa(ic::GRADE, 48.0, 48.0, 80.0); }
+    t.list.alvo_agir(48.0 * s, 48.0 * s, 80.0 * s, 80.0 * s, |ui, _| { ui.screen = Screen::Console; ui.console.open(Page::Home); }, 0);
+    t.diz(F30, 172.0, 88.0, if catalogo { "PlayStation Store" } else { "Biblioteca de jogos" }, TEXTO);
     if !ui.running_name.is_empty() || !ui.status.is_empty() {
         let recado = if ui.running_name.is_empty() { ui.status.clone() } else { format!("Aberto agora: {}", ui.running_name) };
-        let rw2 = t.mede(L22, &recado).min(760.0);
-        t.diz_ate(L22, rw - 160.0 - rw2, 182.0, &recado, 760.0, argb(0xffbfc4cf));
+        let larga = t.mede(F21, &recado).min(760.0);
+        t.diz_ate(F21, rw - 172.0 - larga, 88.0, &recado, 760.0, alpha(TEXTO, 0.70));
+    }
+
+    let mut x = 172.0;
+    for (n, (nome, ..)) in SOURCES.iter().enumerate() {
+        let w = t.mede(F30, nome);
+        let foco = ui.focus == Focus::Sources(n);
+        t.diz(F30, x, 163.0, nome, if n == ui.source_filter || foco { BRANCO } else { alpha(TEXTO, 0.40) });
+        if foco { t.anel(x - 22.0, 133.0, w + 44.0, 60.0, 2.0, 32.0, 3.0); }
+        t.list.alvo_foco((x - 28.0) * s, 133.0 * s, (w + 56.0) * s, 60.0 * s, foco, |ui, i| ui.focus = Focus::Sources(i), n);
+        x += w + 62.0;
+    }
+
+    /* OS BOTÕES: na biblioteca, a busca fica à esquerda da grade; na loja, no alto à direita,
+     * com os outros. A ordem para o direcional é a mesma. */
+    let recomp = ui.source_filter == crate::recomp_screen::ABA;
+    let no_alto = match ui.focus { Focus::Header(i) => Some(i), Focus::Search => Some(layout::H_BUSCA), _ => None };
+    let mut botoes = vec![(layout::H_DOWNLOADS, ic::BAIXAR, "Downloads", rw - 305.0, 163.0), (layout::H_SETTINGS, ic::ENGRENAGEM, "Configurações", rw - 201.0, 163.0)];
+    if catalogo { botoes.push((layout::H_BUSCA, ic::LUPA, "Buscar", rw - 409.0, 163.0)); }
+    let ir: fn(&mut UiState, usize) = |ui, i| ui.focus = Focus::Header(i);
+    for (h, g, nome, cx, cy) in botoes {
+        let on = no_alto == Some(h);
+        t.botao_do_alto(g, cx, cy, nome, on);
+        t.list.alvo_foco((cx - 34.0) * s, (cy - 34.0) * s, 68.0 * s, 68.0 * s, on, ir, h);
+    }
+    if recomp { return; }
+    let mut cy = 350.0;
+    if !catalogo {
+        let on = no_alto == Some(layout::H_BUSCA);
+        t.bola(51.0, cy - 36.0, 72.0, ic::LUPA, "Buscar", on);
+        t.list.alvo_foco(51.0 * s, (cy - 36.0) * s, 72.0 * s, 72.0 * s, on, ir, layout::H_BUSCA);
+        cy += 104.0;
+    }
+
+    let conta = if ui.query.is_empty() { format!("Todos: {quantos}") } else { format!("Encontrados: {quantos}") };
+    let cw = t.diz(F24, 172.0, 272.0, &conta, TEXTO);
+    if !ui.query.is_empty() { t.diz_ate(F24, 172.0 + cw + 40.0, 272.0, &format!("Busca: {}", ui.query), 700.0, alpha(TEXTO, 0.65)); }
+    // A ordem (Catálogo) ou o console (Clássicos): o botão redondo da esquerda abre a lista.
+    let ordem = if catalogo {
+        format!("Ordenar por: {}", ui.ordem_catalogo.nome())
+    } else if ui.source_filter == layout::ABA_CLASSICOS {
+        format!("Console: {}", ui.console_classicos.unwrap_or("todos"))
+    } else {
+        "Ordenar por: Mais recentes".into()
+    };
+    let ow = t.mede(F24, &ordem);
+    t.diz(F24, rw - 174.0 - ow, 272.0, &ordem, TEXTO);
+    if catalogo || ui.source_filter == layout::ABA_CLASSICOS {
+        t.bola(51.0, cy - 36.0, 72.0, ic::ORDEM, "", false);
+        let micro = t.atlas.font(t.fonts.micro);
+        t.list.prompt(micro, ui, 72.0 * s, (cy + 46.0) * s, "[X]", TEXTO);
+        t.list.alvo_agir(51.0 * s, (cy - 36.0) * s, 72.0 * s, 72.0 * s, |ui, _| ui.seletor_pedido = true, 0);
     }
 }
 
-fn blocos(t: &mut Tela, theme: &Theme, lib: &Library, visiveis: &[u32]) {
+fn blocos(t: &mut Tela, lib: &Library, visiveis: &[u32]) {
     let ui = t.ui;
     let m = &ui.motion;
     let (s, rh) = (t.r.s, t.r.h);
@@ -1313,7 +1457,7 @@ fn blocos(t: &mut Tela, theme: &Theme, lib: &Library, visiveis: &[u32]) {
     let grade_px = grade(t.r.w * s, rh * s, total);
     let vista = m.scroll.get(ui.scroll) / s;
     t.list.set_clip_band(GRADE_TOPO * s, (rh + 10.0) * s);
-    t.list.set_clip_feather(mix(1.0, 54.0, (vista / 90.0).clamp(0.0, 1.0)) * s, 1.0);
+    t.list.set_clip_feather(mix(1.0, 40.0, (vista / 90.0).clamp(0.0, 1.0)) * s, 1.0);
     let primeira = (((vista - (GRADE_Y - GRADE_TOPO)) / g.passo).floor() as i32).max(0) as usize;
     let ultima = (((vista + rh - GRADE_Y) / g.passo).ceil().max(0.0) as usize + 1).min(total.div_ceil(5));
     let na_grade = ui.focus == Focus::Grid;
@@ -1328,8 +1472,7 @@ fn blocos(t: &mut Tela, theme: &Theme, lib: &Library, visiveis: &[u32]) {
         if foco && ui.grid_preview == Some(k) && ui.media_ready {
             t.list.media(x * s, y * s, g.lado * s, g.lado * s, m.media_in.ease(0.0, crate::motion::MEDIA_IN), 0.5, 0.0);
         }
-        selos(t, theme, lib, i, x, y, g.lado, foco);
-        if foco { titulo_do_bloco(t, lib, i, x, y, g.lado); }
+        rodape_do_bloco(t, lib, i, x, y, g.lado, foco);
         t.list.alvo_foco(x * s, y * s, g.lado * s, g.lado * s, foco, |ui, i| { ui.focus = Focus::Grid; ui.selected = i; ui.foco_do_mouse = true; }, k);
         if entra < 1.0 {
             let lado = if m.grid_dir != 0.0 { m.grid_dir * 340.0 * s } else { 0.0 };
@@ -1340,9 +1483,59 @@ fn blocos(t: &mut Tela, theme: &Theme, lib: &Library, visiveis: &[u32]) {
     // O polegar da rolagem: só ele, sem trilho.
     let max = grade_px.max_scroll() / s;
     if max > 1.0 {
-        let alto = (825.0 * (rh - GRADE_Y) / (total.div_ceil(5) as f32 * g.passo)).clamp(60.0, 400.0);
-        let curso = rh - 262.0 - 40.0 - alto;
-        t.ret(t.r.w - 131.0, 262.0 + curso * (vista / max).clamp(0.0, 1.0), 4.0, alto, 1.0, argb(0xff8d919d));
+        let alto = (766.0 * (rh - GRADE_Y) / (total.div_ceil(5) as f32 * g.passo)).clamp(75.0, 400.0);
+        let curso = rh - GRADE_Y - 40.0 - alto;
+        t.ret(t.r.w - 160.0, GRADE_Y + curso * (vista / max).clamp(0.0, 1.0), 4.0, alto, 1.0, argb(0xff6a6d75));
+    }
+}
+
+/// O que o bloco diz por cima da arte. Em foco, a etiqueta e o nome sobem no pé escuro, com o
+/// anel por fora; parado, só o estado ("Instalado" na loja, o preço, o que falta baixar).
+fn rodape_do_bloco(t: &mut Tela, lib: &Library, i: usize, x: f32, y: f32, d: f32, foco: bool) {
+    let ui = t.ui;
+    let s = t.r.s;
+    let catalogo = lib.source[i] == Source::Catalogue;
+    let baixando = lib.baixando.get(i).copied().unwrap_or(crate::library::SEM_DOWNLOAD);
+    let aberto = !ui.running_target.is_empty() && ui.running_target == lib.target(i);
+    let selo = lib.selo[i];
+    let preco = catalogo && crate::precos::valendo(&ui.precos, lib.appid[i]).is_some_and(|p| !p.agora.is_empty());
+    let estado = if baixando <= 100 { format!("Baixando {baixando}%") } else if aberto { "Aberto agora".into() } else { String::new() };
+    let p = if !foco { 0.0 } else if ui.motion.reduced { 1.0 } else { trecho(ui.ps5.foco_t, 0.0, 0.2) };
+    if foco || preco || !estado.is_empty() {
+        let alto = if foco { 150.0 } else { 90.0 };
+        t.list.shade(x * s, (y + d - alto) * s, d * s, alto * s, argb(if foco { 0xf6000000 } else { 0xd8000000 }), 0.0);
+    }
+    if baixando <= 100 { barra(t, x + 16.0, y + d - 12.0, d - 32.0, 4.0, baixando as f32 / 100.0, BRANCO); }
+    if foco {
+        let at = t.list.mark();
+        let linha = if preco || !estado.is_empty() { 0.0 } else { 30.0 };
+        t.etiqueta(lib.source[i], x + 16.0, y + d - 100.0 + linha, 28.0);
+        t.diz_ate(F21, x + 16.0, y + d - 63.0 + linha, lib.title(i), d - 32.0, BRANCO);
+        t.list.shift_fade(at, 0.0, (1.0 - p) * 12.0 * s, p);
+        t.clarao(x, y, d, d, 0.0);
+        t.anel(x, y, d, d, 5.0, 6.0, 3.0);
+    }
+    if !estado.is_empty() {
+        t.diz(N18, x + 16.0, y + d - 30.0, &estado, BRANCO);
+    } else if preco {
+        t.preco_ou_posse(lib, i, x + 16.0, y + d - 28.0, d - 32.0);
+    }
+    if selo > 0 {
+        // A nota, na ordem que a pede.
+        let palavra = if ui.ordem_catalogo == crate::listas::Ordem::Avaliacoes { format!("{selo}%") } else { selo.to_string() };
+        let w = t.mede(N15, &palavra) + 38.0;
+        t.ret(x + 12.0, y + 12.0, w, 30.0, 4.0, argb(0xd8000000));
+        t.ret(x + 22.0, y + 22.0, 10.0, 10.0, 5.0, match selo { 75.. => VERDE, 50.. => AMARELO, _ => VERMELHO });
+        t.diz(N15, x + 38.0, y + 27.0, &palavra, TEXTO);
+    }
+    // O que não está no disco leva a seta no canto; o favorito, o coração.
+    let seta = !catalogo && !lib.instalado(i) && baixando > 100;
+    let mut cx = x + d - 32.0;
+    for (mostra, g) in [(seta, ic::BAIXAR), (lib.favorite[i], ic::CORACAO_CHEIO)] {
+        if !mostra { continue; }
+        t.ret(cx - 18.0, y + 14.0, 36.0, 36.0, 18.0, argb(0xb8000000));
+        t.icone(g, cx, y + 32.0, 22.0, BRANCO);
+        cx -= 44.0;
     }
 }
 
@@ -1394,27 +1587,8 @@ pub(crate) fn selos(t: &mut Tela, theme: &Theme, lib: &Library, i: usize, x: f32
     }
 }
 
-/// O bloco em foco: o pé escuro com a loja e o nome sobe em 0,2 s, e o anel por fora.
-fn titulo_do_bloco(t: &mut Tela, lib: &Library, i: usize, x: f32, y: f32, d: f32) {
-    let ui = t.ui;
-    let s = t.r.s;
-    let p = if ui.motion.reduced { 1.0 } else { trecho(ui.ps5.foco_t, 0.0, 0.2) };
-    let alto = 120.0 * p;
-    t.list.shade(x * s, (y + d - alto) * s, d * s, alto * s, argb(0xf2000000), 0.0);
-    let at = t.list.mark();
-    t.loja(lib.source[i], x + 21.0, y + d - 77.0);
-    t.diz_ate(S22, x + 20.0, y + d - 34.0, lib.title(i), d - 40.0, BRANCO);
-    if let Some(p) = crate::precos::valendo(&ui.precos, lib.appid[i]).filter(|p| lib.source[i] == Source::Catalogue && !p.agora.is_empty()) {
-        let w = t.mede(S22, &p.agora);
-        t.diz(S22, x + d - 20.0 - w, y + d - 77.0, &p.agora, BRANCO);
-    }
-    t.list.shift_fade(at, 0.0, 0.0, p);
-    t.clarao(x, y, d, d, 0.0);
-    t.anel(x, y, d, d, 2.0, 3.0, 3.0);
-}
-
 /* ------------------------------------------------------------------ */
-/* A ficha                                                             */
+/* A página do jogo                                                    */
 /* ------------------------------------------------------------------ */
 
 #[allow(clippy::too_many_arguments)]
@@ -1423,21 +1597,8 @@ pub fn ficha(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, l
     list.cores_exatas(|list| ficha_exata(&mut Tela { list, atlas, fonts, ui, r: regua(w, h) }, lib, jogo, w, h));
     let aba = ui.motion.detail_tab.get(ui.detail_tab as f32).clamp(0.0, 1.0);
     if aba > 0.0 {
-        // A página de conquistas, por cima: a arte continua atrás, escura.
-        let r = regua(w, h);
-        let at = list.mark();
-        list.cores_exatas(|list| {
-            let t = &mut Tela { list, atlas, fonts, ui, r };
-            t.list.rect(0.0, 0.0, w, h, argb(0xe0070910), 0.0);
-            t.capa(lib, jogo, 45.0, 45.0, 85.0, 85.0, 15.0);
-            t.diz_ate(L36, 165.0, 87.0, lib.title(jogo), r.w - 500.0, BRANCO);
-            t.diz(L28, 170.0, 190.0, "Conquistas", TEXTO);
-        });
         let le = lib.source[jogo] != Source::Catalogue || ui.retro == crate::conquistas_retro::Estado::Pronto;
-        layout::detail_achievements(list, theme, atlas, fonts, ui, le, 170.0 * r.s, 250.0 * r.s, (r.w - 315.0) * r.s, (r.h - 330.0) * r.s, glass::BRASA, w / 1600.0);
-        let micro = atlas.font(fonts.micro);
-        list.prompt(micro, ui, 170.0 * r.s, (r.h - 56.0) * r.s, "[LT] Voltar ao jogo   [DPAD] Rolar", glass::SOFT);
-        list.shift_fade(at, (1.0 - aba) * 60.0 * r.s, 0.0, aba);
+        crate::ps5_console::trofeus(list, theme, atlas, fonts, ui, lib.title(jogo), Some((lib, jogo)), true, le, w, h, aba);
     }
     layout::folhas_da_ficha(list, atlas, fonts, lib, jogo, ui, w, h, pagina);
 }
@@ -1447,10 +1608,9 @@ fn ficha_exata(t: &mut Tela, lib: &Library, jogo: usize, w: f32, h: f32) {
     let e = &ui.ps5;
     let (rw, rh, s) = (t.r.w, t.r.h, t.r.s);
     let agora = if ui.motion.reduced { FAZ_TEMPO } else { e.tela_t };
-    let instalado = lib.source[jogo] != Source::Catalogue;
 
     arte(t, w, h);
-    t.list.rect(0.0, 0.0, w, h, alpha(PRETO, 0.10), 0.0);
+    t.list.rect(0.0, 0.0, w, h, alpha(PRETO, 0.12 * trecho(agora, 0.0, 0.3)), 0.0);
     /* A MÍDIA VIRA O FUNDO quando o foco chega nela, com a tela meio escura; ampliada, o
      * escuro e o resto saem. */
     let (midia, zoom) = (e.midia_c.agora(ACENDER), e.zoom_c.agora(ACENDER));
@@ -1460,77 +1620,39 @@ fn ficha_exata(t: &mut Tela, lib: &Library, jogo: usize, w: f32, h: f32) {
     }
     let resto = t.list.mark();
 
-    /* ---------------- o alto: a capa e o nome chegam dos lugares deles no Início ---------------- */
-    let p = trecho(agora, 0.0, 0.2);
-    let lado = 85.0 * mix(2.0, 1.0, p);
-    t.capa(lib, jogo, 45.0 + 80.0 * (1.0 - p), 45.0 + 30.0 * (1.0 - p), lado, lado, 15.0);
-    t.diz_ate(L36, 165.0 + 150.0 * (1.0 - p), 87.0 + 140.0 * (1.0 - p), lib.title(jogo), rw - 620.0, BRANCO);
-    t.direita_da_ficha(lib, jogo);
-
     /* ---------------- o conteúdo, que rola ---------------- */
-    let sobe = 160.0 * (1.0 - trecho(agora, 0.0, 0.3)) - e.rolagem.agora(ROLAR);
+    let desce = t.r.h - 1080.0;
+    let sobe = 156.0 * (1.0 - trecho(agora, 0.0, 0.3)) - e.rolagem.agora(ROLAR);
     let corpo = t.list.mark();
-    // A folha dos botões tem 945 em 1080: o que vem depois aparece pela metade no pé.
-    let folha = rh - 135.0;
-    t.marca(lib.title(jogo), 185.0, folha - 370.0);
-
+    corpo_do_jogo(t, lib, jogo, -156.0, "");
     let a = layout::acoes_ficha(lib, jogo, ui);
-    let y = folha - 250.0;
-    let nos_botoes = e.secao == 0 && ui.detail_tab == 0;
-    let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some());
-    let mut x = 180.0;
-    let ao_botao: fn(&mut UiState, usize) = |ui, i| { ui.ps5.secao = 0; ui.detail_action = i; };
-    for (n, acao) in acoes.iter().enumerate() {
-        use layout::DetailAction as D;
-        let foco = nos_botoes && ui.detail_action == n;
-        if n == 0 {
-            let pw = t.pilula(x, y, a.rotulo, foco);
-            t.list.alvo_foco(x * s, y * s, pw * s, 70.0 * s, foco, ao_botao, 0);
-            if let Some(f) = a.fracao {
-                t.ret(x + 30.0, y - 20.0, pw - 60.0, 5.0, 2.5, argb(0x50ffffff));
-                t.ret(x + 30.0, y - 20.0, ((pw - 60.0) * f).max(5.0), 5.0, 2.5, BRANCO);
-            }
-            x += pw + 27.0;
-            continue;
-        }
-        let (g, nome) = match acao {
-            D::Favorite => (Some(if lib.favorite[jogo] { icon::HEART_FILL } else { icon::HEART }), if lib.favorite[jogo] { "Favorito" } else { "Favoritar" }),
-            D::Atualizar => (Some(icon::DOWNLOAD), "Atualizar"),
-            D::Delete => (Some(icon::CLOSE), if ui.apagar_armado { "Aperte de novo para apagar" } else { "Apagar" }),
-            D::Ajustes => (None, "Ajustes do jogo"),
-            _ => (Some(icon::CHEVRON), ""),
-        };
-        t.bola(x, y, 70.0, g, nome, foco);
-        t.list.alvo_foco(x * s, y * s, 70.0 * s, 70.0 * s, foco, ao_botao, n);
-        x += 97.0;
-    }
-    // A legenda fica à direita dos botões: embaixo mora o nome do botão em foco.
-    t.diz_ate(L22, x + 8.0, y + 34.0, &a.legenda, (rw - 560.0 - x).max(60.0), argb(0xffd5d8df));
+    let y = 689.0 + desce;
+    let nos_botoes = e.secao == S_BOTOES && ui.detail_tab == 0;
+    let foco = nos_botoes && e.mais == 0;
+    let pw = t.pilula(172.0, y, a.rotulo, foco);
+    t.list.alvo_foco(172.0 * s, y * s, pw * s, 72.0 * s, foco, |ui, _| { (ui.ps5.secao, ui.ps5.mais, ui.detail_action) = (S_BOTOES, 0, 0); }, 0);
+    if let Some(f) = a.fracao { barra(t, 172.0 + 30.0, y - 22.0, pw - 60.0, 6.0, f, BRANCO); }
+    let bx = 172.0 + pw + 18.0;
+    let foco = nos_botoes && e.mais > 0;
+    t.bola(bx, y, 72.0, ic::PONTOS, "", foco);
+    t.list.alvo_foco(bx * s, y * s, 72.0 * s, 72.0 * s, foco, |ui, _| { (ui.ps5.secao, ui.ps5.mais, ui.detail_action) = (S_BOTOES, 1, 0); }, 1);
+    t.diz_ate(F21, bx + 98.0, y + 36.0, &a.legenda, (rw - 480.0 - bx - 98.0).max(60.0), alpha(TEXTO, 0.80));
 
-    /* ---------------- o progresso ---------------- */
-    let at = t.list.mark();
-    let lido = (instalado || ui.retro == crate::conquistas_retro::Estado::Pronto) && !ui.achievements.is_empty();
-    let da_loja = ui.detail_info.as_ref().map_or(0, |i| i.achievements_total as usize);
-    let (obtidas, total) = if lido {
-        (ui.achievements.iter().filter(|a| a.unlocked).count(), ui.achievements.len())
-    } else if instalado && lib.total[jogo] > 0 {
-        (lib.unlocked[jogo] as usize, lib.total[jogo] as usize)
-    } else {
-        (0, if instalado { da_loja } else { 0 })
-    };
-    let cy = folha - 325.0;
-    if instalado || total > 0 { t.cartao(rw - 535.0, cy, lib, jogo, obtidas, total); }
-    if instalado || da_loja > 0 || lido {
-        let micro = t.atlas.font(t.fonts.micro);
-        t.list.prompt(micro, ui, (rw - 535.0) * s, (cy + 162.0) * s, "[RT] Conquistas", TEXTO);
-        t.list.alvo_agir((rw - 535.0) * s, cy * s, 365.0 * s, 190.0 * s, |ui, _| { ui.detail_tab = 1; ui.achievement_row = 0; }, 0);
-    }
-    t.list.shift_fade(at, 0.0, 0.0, trecho(agora, 0.3, 0.2));
-
-    midia_da_ficha(t, folha, zoom);
-    paineis(t, lib, jogo, folha + if ui.media_count > 0 { 350.0 } else { 0.0 });
-
+    cartoes_do_jogo(t, lib, jogo, 836.0 + desce, (e.secao == S_CARTOES && ui.detail_tab == 0).then_some(e.cartao));
+    let mut py = 1051.0 + desce;
+    if ui.media_count > 0 { midia_da_ficha(t, py, zoom); py += 390.0; }
+    paineis(t, lib, jogo, py);
     t.list.shift_fade(corpo, 0.0, sobe * s, 1.0);
+
+    /* ---------------- o alto: a capa e o nome chegam dos lugares deles no Início ---------------- */
+    let rolou = e.rolagem.agora(ROLAR);
+    if rolou > 1.0 { t.list.ramp(0.0, 0.0, w, 190.0 * s, alpha(PRETO, 0.85 * (rolou / 200.0).min(1.0)), alpha(PRETO, 0.0), 0.0); }
+    let p = seno(trecho(agora, 0.0, 0.2));
+    let lado = mix(168.0, 80.0, p);
+    t.capa(lib, jogo, mix(172.0, 48.0, p), mix(126.0, 48.0, p), lado, lado, lado * 0.06);
+    t.nome_com_etiqueta(lib, jogo, mix(357.0, 172.0, p), mix(264.0, 89.0, p), rw - 400.0);
+    if e.mais == 2 { mais_da_ficha(t, lib, jogo, bx, y + sobe, w, h); }
+
     if zoom > 0.0 { t.list.shift_fade(resto, 0.0, 0.0, 1.0 - zoom); }
     if zoom > 0.5 {
         let micro = t.atlas.font(t.fonts.micro);
@@ -1539,185 +1661,118 @@ fn ficha_exata(t: &mut Tela, lib: &Library, jogo: usize, w: f32, h: f32) {
     }
 }
 
-impl Tela<'_, '_, '_> {
-    /// À direita do nome: a loja, o tamanho e a API, onde no Início ficam os ícones.
-    fn direita_da_ficha(&mut self, lib: &Library, jogo: usize) {
-        let ui = self.ui;
-        let mut x = self.r.w - 107.0;
-        let hora = ui.console_clock.clone();
-        x -= self.mede(L40, &hora);
-        self.diz(L40, x, 61.0, &hora, TEXTO);
-        let lw = self.mede(S17, lib.source[jogo].label()) + 26.0;
-        x -= lw + 40.0;
-        self.loja(lib.source[jogo], x, 66.0);
-        if lib.source[jogo] != Source::Catalogue {
-            for parte in [&ui.detail_tamanho, &ui.detail_api] {
-                if parte.is_empty() { continue; }
-                x -= self.mede(L22, parte) + 28.0;
-                self.diz(L22, x, 65.0, parte, argb(0xffd5d8df));
-            }
-        }
-    }
+/// O menu dos três pontos: o resto do que se faz com o jogo.
+fn mais_da_ficha(t: &mut Tela, lib: &Library, jogo: usize, x: f32, y: f32, w: f32, h: f32) {
+    use layout::DetailAction as D;
+    let ui = t.ui;
+    t.list.rect(0.0, 0.0, w, h, alpha(PRETO, 0.30), 0.0);
+    let nomes: Vec<String> = D::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some()).iter().skip(1).map(|a| match a {
+        D::Favorite => if lib.favorite[jogo] { "Tirar dos favoritos" } else { "Adicionar aos favoritos" },
+        D::Atualizar => "Baixar a atualização",
+        D::Delete => if ui.apagar_armado { "Aperte de novo para apagar" } else { "Apagar" },
+        D::Ajustes => "Ajustes do jogo",
+        _ => "Abrir",
+    }.to_string()).collect();
+    let alto = nomes.len() as f32 * 72.0 + 16.0;
+    t.menu_curto(x, y - alto - 20.0, &nomes, ui.detail_action.saturating_sub(1), |ui, i| { (ui.ps5.mais, ui.detail_action) = (2, i + 1); });
 }
 
-/// A mídia: o trailer ou a captura, numa janela que só aparece inteira com o foco nela.
-fn midia_da_ficha(t: &mut Tela, folha: f32, zoom: f32) {
+/// A mídia: o trailer ou a captura, numa janela que só vira a tela inteira com o foco nela.
+fn midia_da_ficha(t: &mut Tela, topo: f32, zoom: f32) {
     let ui = t.ui;
-    if ui.media_count == 0 { return; }
     let s = t.r.s;
-    let foco = ui.ps5.secao == 1;
-    t.diz(L28, 170.0, folha + 21.0, "Mídia", TEXTO);
-    let y = folha + 50.0;
-    t.ret(170.0, y, 480.0, 272.0, 3.0, PRETO);
+    let foco = ui.ps5.secao == S_MIDIA;
+    t.diz(F24, 172.0, topo, "Mídia", TEXTO);
+    let (y, w, h) = (topo + 34.0, 504.0, 284.0);
+    t.ret(172.0, y, w, h, 12.0, PRETO);
     let trailer = ui.media_has_trailer && ui.media_index == 0;
-    if ui.media_ready {
-        t.list.media(170.0 * s, y * s, 480.0 * s, 272.0 * s, ui.motion.media_in.ease(0.0, crate::motion::MEDIA_IN), 0.5, 3.0 * s);
-    }
+    if ui.media_ready { t.list.media(172.0 * s, y * s, w * s, h * s, ui.motion.media_in.ease(0.0, crate::motion::MEDIA_IN), 0.5, 12.0 * s); }
     let nome = match ui.media_status {
         3 => "Mídia indisponível".to_string(),
         _ if trailer => "Trailer".to_string(),
-        _ => format!("Imagem {}", ui.media_index + 1 - ui.media_has_trailer as usize),
+        _ => format!("Captura {}", ui.media_index + 1 - ui.media_has_trailer as usize),
     };
-    t.list.shade(170.0 * s, (y + 180.0) * s, 480.0 * s, 92.0 * s, argb(0xc0000000), 3.0 * s);
-    t.diz(S22, 190.0, y + 246.0, &nome, TEXTO);
+    t.list.shade(172.0 * s, (y + h - 100.0) * s, w * s, 100.0 * s, argb(0xd0000000), 12.0 * s);
+    t.diz(N20, 188.0, y + h - 28.0, &nome, BRANCO);
     let conta = format!("{} de {}", ui.media_index + 1, ui.media_count);
-    let cw = t.mede(L22, &conta);
-    t.diz(L22, 630.0 - cw, y + 246.0, &conta, TEXTO);
-    t.bola(661.0, y, 75.0, None, "", false);
-    // A seta dupla de ampliar, no lugar dos três pontos.
-    t.ret(661.0, y, 75.0, 75.0, 37.5, argb(0xff3a3d45));
-    for k in 0..16 { t.ret(684.0 + k as f32 * 1.75, y + 49.5 - k as f32 * 1.75, 3.0, 3.0, 1.5, BRANCO); }
-    for (bx, by, bw, bh) in [(700.0, 22.0, 14.0, 3.0), (711.0, 22.0, 3.0, 14.0), (683.0, 50.0, 14.0, 3.0), (683.0, 39.0, 3.0, 14.0)] {
-        t.ret(bx, y + by, bw, bh, 1.0, BRANCO);
-    }
+    let cw = t.mede(F21, &conta);
+    t.diz(F21, 172.0 + w - 16.0 - cw, y + h - 28.0, &conta, TEXTO);
     if foco && zoom < 0.5 {
-        t.clarao(170.0, y, 480.0, 272.0, 3.0);
-        t.anel(170.0, y, 480.0, 272.0, 6.0, 6.0, 3.0);
+        t.anel(172.0, y, w, h, 5.0, 16.0, 3.0);
         let micro = t.atlas.font(t.fonts.micro);
-        t.list.prompt(micro, ui, 760.0 * s, (y + 24.0) * s, "[A] Tela cheia", TEXTO);
-        t.list.prompt(micro, ui, 760.0 * s, (y + 64.0) * s, "[LB] [RB] Trocar", TEXTO);
+        t.list.prompt(micro, ui, 708.0 * s, (y + 24.0) * s, "[A] Tela cheia", TEXTO);
+        t.list.prompt(micro, ui, 708.0 * s, (y + 64.0) * s, "[LB] [RB] Trocar", TEXTO);
     }
-    t.list.alvo_foco(170.0 * s, y * s, 566.0 * s, 272.0 * s, foco, |ui, _| ui.ps5.secao = 1, 0);
+    t.list.alvo_foco(172.0 * s, y * s, w * s, h * s, foco, |ui, _| (ui.ps5.secao, ui.ps5.mais) = (S_MIDIA, 0), 0);
 }
 
 /// Os três painéis: os dados do jogo, a descrição e o tempo para zerar.
 fn paineis(t: &mut Tela, lib: &Library, jogo: usize, y: f32) {
     let ui = t.ui;
     let info = ui.detail_info.as_ref();
-    let foco = ui.ps5.secao == 2;
+    let foco = ui.ps5.secao == S_TEXTOS;
     let s = t.r.s;
-    let caixa = |t: &mut Tela, x: f32, titulo: &str, foco: bool| {
-        t.diz(L26, x, y + 18.0, titulo, TEXTO);
-        t.ret(x, y + 60.0, 505.0, 500.0, 5.0, CAIXA);
-        if foco { t.list.bordered(x * s, (y + 60.0) * s, 505.0 * s, 500.0 * s, [0.0; 4], BRANCO, 3.0 * s, 5.0 * s); }
+    let caixa = |t: &mut Tela, x: f32, titulo: &str| {
+        t.diz(F24, x, y, titulo, TEXTO);
+        t.ret(x, y + 34.0, 504.0, 500.0, 12.0, CAIXA);
     };
     let linha = |t: &mut Tela, x: f32, ly: f32, rotulo: &str, valor: &str, max: usize| -> f32 {
-        t.diz(S22, x, ly + 15.0, rotulo, TEXTO);
-        let partes = t.quebra(L22, valor, 235.0, max);
-        for (n, p) in partes.iter().enumerate() { t.diz_ate(L22, x + 210.0, ly + 15.0 + n as f32 * 29.0, p, 240.0, TEXTO); }
+        t.diz(F21, x, ly + 15.0, rotulo, alpha(TEXTO, 0.60));
+        let partes = t.quebra(F21, valor, 265.0, max);
+        for (n, p) in partes.iter().enumerate() { t.diz_ate(F21, x + 190.0, ly + 15.0 + n as f32 * 29.0, p, 270.0, TEXTO); }
         partes.len().max(1) as f32 * 29.0 + 14.0
     };
 
-    let x = 170.0;
-    caixa(t, x, "Detalhes do jogo", foco);
-    let mut ly = y + 90.0;
-    let dados: Vec<(&str, String)> = match info {
+    let x = 172.0;
+    caixa(t, x, "Informações do jogo");
+    if foco { t.anel(x, y + 34.0, (t.r.w - 344.0).min(1576.0), 500.0, 5.0, 16.0, 3.0); }
+    t.list.alvo_foco(x * s, (y + 34.0) * s, 1576.0 * s, 500.0 * s, foco, |ui, _| (ui.ps5.secao, ui.ps5.mais) = (S_TEXTOS, 0), 0);
+    let mut ly = y + 54.0;
+    let mut dados: Vec<(&str, String)> = match info {
         Some(i) => {
             let mut d = vec![
-                ("Estúdio:", i.developers.clone()),
-                ("Distribuição:", if i.publishers == i.developers { String::new() } else { i.publishers.clone() }),
-                ("Lançamento:", if i.release.is_empty() { i.year.clone() } else { i.release.clone() }),
-                ("Gênero:", i.genres.clone()),
+                ("Estúdio", i.developers.clone()),
+                ("Distribuição", if i.publishers == i.developers { String::new() } else { i.publishers.clone() }),
+                ("Lançamento", if i.release.is_empty() { i.year.clone() } else { i.release.clone() }),
+                ("Gênero", i.genres.clone()),
             ];
-            if i.metacritic > 0 { d.push(("Metacritic:", if i.meta_usuarios > 0 { format!("{} · usuários {},{}", i.metacritic, i.meta_usuarios / 10, i.meta_usuarios % 10) } else { i.metacritic.to_string() })); }
-            if !i.reviews.is_empty() { d.push((if i.fonte_avaliacoes.is_empty() { "Na Steam:" } else { "No LaunchBox:" }, format!("{}% positivas", i.reviews_pct))); }
-            if !i.jogadores.is_empty() { d.push(("Jogadores:", i.jogadores.clone())); }
-            d.push(("Controle:", match i.controller { 2 => "Suporte total", 1 => "Suporte parcial", _ => "" }.into()));
+            if i.metacritic > 0 { d.push(("Metacritic", if i.meta_usuarios > 0 { format!("{} · usuários {},{}", i.metacritic, i.meta_usuarios / 10, i.meta_usuarios % 10) } else { i.metacritic.to_string() })); }
+            if !i.reviews.is_empty() { d.push((if i.fonte_avaliacoes.is_empty() { "Na Steam" } else { "No LaunchBox" }, format!("{}% positivas", i.reviews_pct))); }
+            if !i.jogadores.is_empty() { d.push(("Jogadores", i.jogadores.clone())); }
+            d.push(("Controle", match i.controller { 2 => "Suporte total", 1 => "Suporte parcial", _ => "" }.into()));
             d
         }
-        None => vec![],
+        None => vec![("Loja", if ui.detail_appid > 0 { "Esperando a loja…" } else { "Sem informações" }.into())],
     };
-    for (rotulo, valor) in dados.iter().filter(|d| !d.1.is_empty()) {
-        if ly > y + 470.0 { break; }
-        ly += linha(t, x + 30.0, ly, rotulo, valor, 2);
+    dados.push(("Origem", lib.source[jogo].label().into()));
+    if lib.source[jogo] != Source::Catalogue {
+        dados.push(("Tamanho", ui.detail_tamanho.clone()));
+        dados.push(("Gráficos", ui.detail_api.clone()));
     }
-    if dados.is_empty() { t.diz(L22, x + 30.0, ly + 15.0, if ui.detail_appid > 0 { "Esperando a loja…" } else { "Sem informações da loja." }, argb(0xffbfc4cf)); }
-    if ly < y + 470.0 {
-        t.ret(x + 27.0, ly + 10.0, 450.0, 2.0, 0.0, alpha(BRANCO, 0.6));
-        linha(t, x + 30.0, ly + 30.0, "Plataforma:", lib.source[jogo].label(), 1);
+    for (rotulo, valor) in dados.iter().filter(|d| !d.1.is_empty()) {
+        if ly > y + 490.0 { break; }
+        ly += linha(t, x + 24.0, ly, rotulo, valor, 2);
     }
 
-    let x = x + 535.0;
-    caixa(t, x, "Descrição", foco);
+    let x = x + 536.0;
+    caixa(t, x, "Descrição");
     let texto = info.map(|i| i.description.as_str()).filter(|d| !d.is_empty()).unwrap_or("A loja não trouxe a descrição deste jogo.");
-    for (n, l) in t.quebra(L22, texto, 445.0, 14).iter().enumerate() {
-        t.diz(L22, x + 30.0, y + 105.0 + n as f32 * 31.0, l, TEXTO);
+    for (n, l) in t.quebra(F21, texto, 456.0, 15).iter().enumerate() {
+        t.diz(F21, x + 24.0, y + 70.0 + n as f32 * 30.0, l, TEXTO);
     }
 
     if let Some(i) = info.filter(|i| !i.hltb.is_empty()) {
-        let x = x + 535.0;
-        caixa(t, x, "Tempo para zerar", foco);
-        let mut ly = y + 90.0;
-        for (rotulo, duracao) in &i.hltb { ly += linha(t, x + 30.0, ly, &format!("{rotulo}:"), duracao, 1); }
-        t.diz(L22, x + 30.0, y + 530.0, "Pelo HowLongToBeat", argb(0xffbfc4cf));
+        let x = x + 536.0;
+        caixa(t, x, "Tempo para zerar");
+        let mut ly = y + 54.0;
+        for (rotulo, duracao) in &i.hltb { ly += linha(t, x + 24.0, ly, rotulo, duracao, 1); }
+        t.diz(F18, x + 24.0, y + 506.0, "Pelo HowLongToBeat", alpha(TEXTO, 0.55));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn i() -> Input { Input::default() }
-    fn inicio() -> State { State { row: FILEIRA, ..Default::default() } }
-
-    #[test]
-    fn a_faixa_e_uma_linha_so_da_loja_a_todos_os_jogos() {
-        let mut c = inicio();
-        assert_eq!(passo(&mut c, Input { left: 1, ..i() }, 3, false, 2), Action::None);
-        assert_eq!(c.row, LOJA);
-        passo(&mut c, Input { left: 5, ..i() }, 3, false, 2);
-        assert_eq!(c.row, LOJA, "não passa da ponta");
-        for esperado in [(FILEIRA, 0), (FILEIRA, 1), (FILEIRA, 2), (MAIS, 0), (MAIS, 0)] {
-            passo(&mut c, Input { right: 1, ..i() }, 3, false, 2);
-            assert_eq!((c.row, c.selected), esperado);
-        }
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 3, false, 2), Action::Library);
-        passo(&mut c, Input { left: 1, ..i() }, 3, false, 2);
-        assert_eq!((c.row, c.selected), (FILEIRA, 2));
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 3, false, 2), Action::Game(2));
-    }
-
-    #[test]
-    fn descer_vai_aos_botoes_e_subir_volta_ao_mesmo_jogo() {
-        let mut c = inicio();
-        passo(&mut c, Input { right: 2, ..i() }, 5, false, 2);
-        passo(&mut c, Input { down: 1, ..i() }, 5, false, 2);
-        assert_eq!((c.row, c.selected, c.pick), (BOTOES, 0, 2));
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false, 2), Action::Jogar(2));
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, true, 2), Action::Resume);
-        passo(&mut c, Input { right: 1, ..i() }, 5, false, 2);
-        assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false, 2), Action::Game(2));
-        passo(&mut c, Input { up: 1, ..i() }, 5, false, 2);
-        assert_eq!((c.row, c.selected), (FILEIRA, 2));
-        passo(&mut c, Input { up: 1, ..i() }, 5, false, 2);
-        assert_eq!(c.row, TOPO);
-        passo(&mut c, Input { down: 1, ..i() }, 5, false, 2);
-        assert_eq!((c.row, c.selected), (FILEIRA, 2));
-    }
-
-    #[test]
-    fn com_o_trailer_no_fundo_ha_mais_dois_botoes() {
-        use crate::temas::VideoFundo;
-        let quantos = botoes(VideoFundo::Trailer);
-        let mut c = State { row: BOTOES, selected: 1, ..Default::default() };
-        for esperado in [Action::VideoTocar, Action::VideoSom, Action::VideoSom] {
-            passo(&mut c, Input { right: 1, ..i() }, 5, false, quantos);
-            assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false, quantos), esperado);
-        }
-        // Desligado nos ajustes com o foco no som: ele cai no último que existe.
-        passo(&mut c, i(), 5, false, botoes(VideoFundo::Micro));
-        assert_eq!(c.selected, 1);
-    }
 
     #[test]
     fn o_micro_trailer_vai_e_volta_como_no_original() {
@@ -1729,67 +1784,9 @@ mod tests {
     }
 
     #[test]
-    fn o_menu_do_perfil_chega_em_tudo_e_o_b_fecha() {
-        let mut c = inicio();
-        passo(&mut c, Input { up: 1, ..i() }, 5, false, 2);
-        passo(&mut c, Input { right: 9, ..i() }, 5, false, 2);
-        assert_eq!((c.row, c.selected), (TOPO, 2));
-        passo(&mut c, Input { accept: true, ..i() }, 5, false, 2);
-        assert_eq!(c.row, MENU);
-        passo(&mut c, Input { back: true, ..i() }, 5, false, 2);
-        assert_eq!((c.row, c.selected), (TOPO, 2));
-        for (n, esperado) in [Action::Profile, Action::Friends, Action::Downloads, Action::Apps, Action::Library, Action::Catalogue, Action::Settings].into_iter().enumerate() {
-            let mut c = State { row: MENU, selected: n, ..Default::default() };
-            assert_eq!(passo(&mut c, Input { accept: true, ..i() }, 5, false, 2), esperado);
-        }
-        let mut c = State { row: MENU, selected: 7, ..Default::default() };
-        passo(&mut c, Input { accept: true, ..i() }, 5, false, 2);
-        assert_eq!(c.page, Page::Power);
-        assert!(c.energia_do_inicio);
-    }
-
-    /// Cem mil apertos ao acaso, com a biblioteca crescendo e encolhendo: o foco nunca fica
-    /// num bloco que não existe, e de qualquer lugar dá para voltar aos jogos.
-    #[test]
-    fn nenhuma_sequencia_deixa_o_foco_no_vazio() {
-        let mut semente = 0x9e37_79b9_7f4a_7c15u64;
-        let mut sorte = |n: u64| { semente ^= semente << 13; semente ^= semente >> 7; semente ^= semente << 17; semente % n };
-        let mut ui = UiState { tema: crate::temas::Tema::Ps5ish, ..Default::default() };
-        for passos in 0..100_000 {
-            if sorte(40) == 0 { ui.home_count = sorte(13) as usize; }
-            chegar(&mut ui, true);
-            let n = ui.home_count;
-            let qual = sorte(12);
-            let e = Input { up: (qual == 0) as u32, down: (qual == 1) as u32, left: (qual == 2) as u32 * 3, right: (qual == 3) as u32 * 2, accept: qual == 4, back: qual == 5, alternate: qual == 6, tab_next: qual == 7, filter_prev: qual == 8, ..i() };
-            let c = &mut ui.console;
-            let quantos = if passos % 2 == 0 { 2 } else { 4 };
-            let acao = passo(c, e, n, false, quantos);
-            if c.page != Page::Home { c.open(Page::Home); c.selected = 6; continue; }
-            let cabem = match c.row { TOPO => 3, BOTOES => quantos, FILEIRA => n, MENU => ITENS_DO_MENU.len(), _ => 1 };
-            assert!(c.selected < cabem, "fileira {} posição {} de {cabem}", c.row, c.selected);
-            match acao {
-                Action::Game(p) | Action::Jogar(p) => assert!(p < n.max(1) && (n > 0), "jogo {p} de {n}"),
-                _ => {}
-            }
-            if sorte(50) == 0 {
-                for _ in 0..4 { passo(c, Input { back: true, ..i() }, n, false, 2); }
-                assert!(matches!(c.row, FILEIRA | LOJA));
-            }
-        }
-    }
-
-    #[test]
-    fn os_blocos_ficam_onde_o_original_os_poe() {
-        // Medidos na tela que o autor publicou, com o primeiro jogo em foco.
-        let fim = 13;
-        for (k, x, lado) in [(0usize, 50.0f32, 105.0f32), (1, 171.0, 168.0), (2, 358.5, 105.0), (3, 472.5, 105.0), (12, 1498.5, 105.0), (13, 1615.5, 105.0)] {
-            assert_eq!(bloco(k, 1, fim), (x, lado), "bloco {k}");
-        }
-        assert_eq!(bloco(0, 0, fim), (171.0, 168.0), "a loja em foco ocupa o mesmo lugar");
-    }
-
-    #[test]
-    fn a_grade_tem_cinco_colunas_e_mostra_duas_fileiras_inteiras() {
+    fn a_grade_tem_cinco_colunas_nas_medidas_do_console() {
+        let m = Medidas::de(1920.0);
+        assert_eq!((m.x, m.lado.round(), m.passo.round()), (172.0, 296.0, 320.0));
         for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (3840.0, 2160.0), (2560.0, 1080.0)] {
             let g = grade(w, h, 164);
             assert_eq!((g.columns, g.rows), (5, 33));
@@ -1799,19 +1796,75 @@ mod tests {
     }
 
     #[test]
-    fn a_ficha_desce_e_sobe_pulando_a_midia_que_nao_existe() {
+    fn a_pagina_do_jogo_desce_e_sobe_pulando_o_que_nao_existe() {
         let mut ui = UiState::default();
-        passo_da_ficha(&mut ui, 0, 1, 0, 0, false);
-        assert_eq!(ui.ps5.secao, 2);
-        passo_da_ficha(&mut ui, 1, 0, 0, 0, false);
-        assert_eq!(ui.ps5.secao, 0);
-        ui.media_count = 3;
-        passo_da_ficha(&mut ui, 0, 1, 0, 0, false);
-        assert!(passo_da_ficha(&mut ui, 0, 0, 1, 0, false));
-        assert_eq!((ui.ps5.secao, ui.media_index), (1, 2));
-        passo_da_ficha(&mut ui, 0, 0, 0, 0, true);
+        let mut p = |ui: &mut UiState, c, b, e, d, a| passo_da_ficha(ui, c, b, e, d, a);
+        assert!(p(&mut ui, 0, 1, 0, 0, false));
+        assert_eq!(ui.ps5.secao, S_TEXTOS);
+        p(&mut ui, 1, 0, 0, 0, false);
+        assert_eq!(ui.ps5.secao, S_BOTOES);
+        (ui.media_count, ui.ps5.cartoes) = (3, std::cell::Cell::new(3));
+        for esperado in [S_CARTOES, S_MIDIA, S_TEXTOS, S_TEXTOS] {
+            p(&mut ui, 0, 1, 0, 0, false);
+            assert_eq!(ui.ps5.secao, esperado);
+        }
+        p(&mut ui, 1, 0, 0, 0, false);
+        assert!(p(&mut ui, 0, 0, 1, 0, false));
+        assert_eq!((ui.ps5.secao, ui.media_index), (S_MIDIA, 2));
+        p(&mut ui, 0, 0, 0, 0, true);
         assert!(ui.ps5.zoom);
-        passo_da_ficha(&mut ui, 1, 0, 0, 0, false);
-        assert_eq!((ui.ps5.secao, ui.ps5.zoom), (0, false));
+        assert!(voltar_na_ficha(&mut ui) && !ui.ps5.zoom);
+        p(&mut ui, 1, 0, 0, 0, false);
+        // O cartão dos troféus abre a lista; o dos amigos, a tela deles.
+        p(&mut ui, 0, 0, 0, 0, true);
+        assert_eq!(ui.detail_tab, 1);
+        ui.detail_tab = 0;
+        p(&mut ui, 0, 0, 0, 5, false);
+        assert_eq!(ui.ps5.cartao, 1);
+        p(&mut ui, 0, 0, 0, 0, true);
+        assert_eq!(ui.screen, Screen::Social);
+    }
+
+    #[test]
+    fn os_tres_pontos_guardam_o_resto_das_acoes() {
+        let mut ui = UiState { detail_apagavel: true, ..Default::default() };
+        let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, true, false);
+        let apagar = acoes.iter().position(|a| *a == layout::DetailAction::Delete).unwrap();
+        assert!(!passo_da_ficha(&mut ui, 0, 0, 0, 0, true), "o A no botão grande é o de jogar");
+        assert_eq!(ui.detail_action, 0);
+        passo_da_ficha(&mut ui, 0, 0, 0, 1, false);
+        assert!(passo_da_ficha(&mut ui, 0, 0, 0, 0, true));
+        assert_eq!((ui.ps5.mais, ui.detail_action), (2, 1));
+        passo_da_ficha(&mut ui, 0, 9, 0, 0, false);
+        assert_eq!(ui.detail_action, acoes.len() - 1);
+        ui.detail_action = apagar;
+        // Apagar pede dois toques, com o menu aberto; o B desiste.
+        assert!(!passo_da_ficha(&mut ui, 0, 0, 0, 0, true));
+        assert_eq!(ui.ps5.mais, 2);
+        ui.apagar_armado = true;
+        assert!(voltar_na_ficha(&mut ui));
+        assert_eq!((ui.ps5.mais, ui.detail_action, ui.apagar_armado), (1, 0, false));
+        assert!(!voltar_na_ficha(&mut ui));
+    }
+
+    #[test]
+    fn as_tacas_saem_da_raridade_e_a_platina_do_jogo_completo() {
+        assert_eq!([Some(3.0), Some(12.0), Some(80.0), Some(-1.0), None].map(taca_de), [Some(1), Some(2), Some(3), None, None]);
+        let c = |r| crate::perfil::Conquista { obtida: true, raridade: r, ..Default::default() };
+        let p = crate::perfil::Perfil {
+            jogos: vec![
+                crate::perfil::Jogo { obtidas: 3, total: 3, conquistas: vec![c(5.0), c(20.0), c(60.0)], ..Default::default() },
+                crate::perfil::Jogo { obtidas: 1, total: 9, conquistas: vec![c(-1.0)], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(resumir(&p), Resumo { obtidos: 4, tacas: [1, 1, 1, 1] });
+    }
+
+    #[test]
+    fn os_numeros_saem_como_o_console_escreve() {
+        assert_eq!((milhar(972).as_str(), milhar(1234).as_str()), ("972", "1.234"));
+        assert_eq!((tamanho(764_800_000_000).as_str(), tamanho(1_890_000_000_000).as_str()), ("764,8 GB", "1,89 TB"));
+        assert_eq!((horas(9840).as_str(), horas(35).as_str()), ("164h", "35min"));
     }
 }

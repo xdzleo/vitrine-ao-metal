@@ -32,6 +32,13 @@ pub struct Conquista {
     pub raridade: f32,
 }
 
+impl Conquista {
+    /// Quantos por cento dos jogadores têm; `None` quando o Xbox não disse.
+    pub fn pct(&self) -> Option<f32> {
+        (self.raridade >= 0.0).then_some(self.raridade)
+    }
+}
+
 /// Um jogo do perfil, com o resumo e a lista inteira de conquistas.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -476,12 +483,21 @@ async fn completar(client: &xau_core::xbox::XboxClient, xuid: &str, jogos: &mut 
 
 /// Jogo sem lista na varredura cuja contagem não mudou desde o último download: a lista
 /// guardada vale (é o caso de quase todo jogo de 360, que só vem um a um).
+///
+/// E A PORCENTAGEM DE JOGADORES FICA: a varredura não a traz (só a consulta de um jogo), e
+/// cada download novo apagava a que já se sabia.
 pub fn reaproveitar(jogos: &mut [Jogo], antes: Vec<Jogo>) {
     let mut antes: HashMap<u64, Jogo> = antes.into_iter().map(|j| (j.title_id, j)).collect();
-    for j in jogos.iter_mut().filter(|j| j.conquistas.is_empty()) {
-        if let Some(velho) = antes.remove(&j.title_id) {
+    for j in jogos.iter_mut() {
+        let Some(velho) = antes.remove(&j.title_id) else { continue };
+        if j.conquistas.is_empty() {
             if velho.obtidas == j.obtidas && velho.gs == j.gs && !velho.conquistas.is_empty() {
                 j.conquistas = velho.conquistas;
+            }
+        } else if j.conquistas.iter().all(|c| c.raridade <= 0.0) {
+            let sabidas: HashMap<&str, f32> = velho.conquistas.iter().filter(|c| c.raridade > 0.0).map(|c| (c.id.as_str(), c.raridade)).collect();
+            for c in &mut j.conquistas {
+                if let Some(r) = sabidas.get(c.id.as_str()) { c.raridade = *r; }
             }
         }
     }
@@ -771,6 +787,16 @@ mod tests {
     }
 
     #[test]
+    fn a_varredura_nao_apaga_a_porcentagem_de_jogadores() {
+        let com = |id: &str, raridade: f32| Conquista { id: id.into(), raridade, ..Default::default() };
+        let mut jogos = vec![Jogo { title_id: 1, obtidas: 2, conquistas: vec![com("a", -1.0), com("nova", -1.0)], ..Default::default() }];
+        // A contagem mudou (ganhou uma), e a porcentagem de antes ainda vale.
+        reaproveitar(&mut jogos, vec![Jogo { title_id: 1, obtidas: 1, conquistas: vec![com("a", 12.5)], ..Default::default() }]);
+        assert_eq!(jogos[0].conquistas[0].pct(), Some(12.5));
+        assert_eq!(jogos[0].conquistas[1].pct(), None);
+    }
+
+    #[test]
     fn porcentagem_pelo_placar_ou_pelas_conquistas() {
         assert_eq!(Jogo { gs: 1000, gs_total: 1000, ..Default::default() }.porcento(), 100);
         assert_eq!(Jogo { obtidas: 3, total: 12, ..Default::default() }.porcento(), 25);
@@ -861,6 +887,28 @@ mod tests {
         assert_eq!(jogo_retro(Some(patch.clone()), [unlocks("1"), None], "Super Nintendo", Some(&certo)), Some(certo.clone()));
         assert_eq!(jogo_retro(None, [unlocks("1"), unlocks("2")], "Super Nintendo", Some(&certo)), Some(certo));
         assert_eq!(jogo_retro(Some(patch), [None, None], "Super Nintendo", None), None, "sem o de antes, fica de fora até o próximo");
+    }
+
+    /// Só lê: a porcentagem de cada conquista dos títulos em `VITRINE_TITULOS` ("id,id"), um
+    /// JSON por jogo em `VITRINE_SAIDA`. É com isto que se confere o `g_estimado`.
+    #[test]
+    #[ignore = "usa a conta guardada e fala com o Xbox"]
+    fn porcentagens_de_verdade() {
+        use std::io::Write;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let xauth = crate::xbox_windows::renovar().await.unwrap().expect("sem conta guardada");
+            let (xauth, perfil) = xau_core::xbox::validate::validate_candidates(std::iter::once(xauth), 1).await.unwrap().unwrap();
+            let xuid = perfil.xuid.unwrap();
+            let client = xau_core::xbox::XboxClient::new(xau_core::xbox::client::XboxClientOptions { xauth, ..Default::default() }).unwrap();
+            let mut saida = std::fs::File::create(std::env::var_os("VITRINE_SAIDA").unwrap()).unwrap();
+            for id in std::env::var("VITRINE_TITULOS").unwrap().split(',') {
+                let (id, x360) = (id.trim_end_matches('x').parse().unwrap(), id.ends_with('x'));
+                let lista = lista_do_jogo(&client, &xuid, id, x360).await;
+                let pares: Vec<_> = lista.iter().map(|c| serde_json::json!([c.gs, c.raridade])).collect();
+                writeln!(saida, "{}", serde_json::json!({"id": id, "c": pares})).unwrap();
+            }
+        });
     }
 
     /// Com a conta guardada: baixa o perfil inteiro e conta o que veio.

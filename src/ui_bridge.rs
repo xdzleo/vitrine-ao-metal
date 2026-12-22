@@ -902,6 +902,8 @@ impl Worker {
                 return;
             }
         }
+        // O analógico direito apertado só tem uso no teclado da própria Tungsten.
+        if k == Kind::R3 { return; }
         if self.kind == Mode::Mouse
             && matches!(
                 k,

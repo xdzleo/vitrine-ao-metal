@@ -16,6 +16,7 @@
 //! (launchers de jogos, avisos): aí LB, RB e Menu continuam do assistente (fechar,
 //! rolar, minimizar). O teclado é o `teclado_flutuante`, por cima do aplicativo.
 use crate::input::{self, bit, Bruto};
+use crate::ponteiro::{self, Botao, Recado};
 use crate::teclado_flutuante;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -194,6 +195,9 @@ static PARAR: AtomicBool = AtomicBool::new(false);
 
 pub fn iniciar(tungsten: HWND) {
     TUNGSTEN.store(tungsten.0 as usize, Ordering::Release);
+    if !cfg!(test) {
+        ponteiro::consertar();
+    }
     RODANDO.store(true, Ordering::Release);
     if std::thread::Builder::new().name("vitrine-mouse".into()).spawn(move || unsafe { laco() }).is_err() {
         RODANDO.store(false, Ordering::Release);
@@ -206,10 +210,11 @@ pub fn encerrar() {
     PARAR.store(true, Ordering::Release);
     for _ in 0..60 {
         if !RODANDO.load(Ordering::Acquire) {
-            return;
+            break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    ponteiro::encerrar();
 }
 
 /* O CAMPO DE TEXTO É PROCURADO EM OUTRA THREAD. A pergunta espera o aplicativo responder (os
@@ -296,6 +301,12 @@ struct Estado {
     procura: Option<Procura>,
     espera: Option<Espera>,
     numero: u64,
+    /// O cursor feito para o controle (ver `ponteiro`), e a altura da tela para a qual ele está
+    /// ligado (`None`: o cursor é o do Windows).
+    ponteiro: Option<std::sync::mpsc::Sender<Recado>>,
+    ponteiro_em: Option<u32>,
+    /// Onde o cursor ficou quando o analógico parou: saiu daí, é a mão no mouse de verdade.
+    repouso: Option<(i32, i32)>,
     /// As Teclas para Mouse como a pessoa as tinha (ver `mostrar_cursor`).
     teclas_do_mouse: Option<windows::Win32::UI::Accessibility::MOUSEKEYS>,
 }
@@ -328,11 +339,42 @@ impl Estado {
             procura: None,
             espera: None,
             numero: 0,
+            ponteiro: None,
+            ponteiro_em: None,
+            repouso: None,
             teclas_do_mouse: None,
         }
     }
     fn segurando(&self) -> bool {
         self.esquerdo || self.direito || self.meio
+    }
+    fn ao_ponteiro(&self, r: Recado) {
+        if let Some(p) = &self.ponteiro {
+            let _ = p.send(r);
+        }
+    }
+    /// O controle está com o mouse: o cursor é o dele, do tamanho desta tela.
+    fn ligar_ponteiro(&mut self, altura: u32) {
+        self.repouso = None;
+        if self.ponteiro_em != Some(altura) {
+            self.ponteiro_em = Some(altura);
+            self.ao_ponteiro(Recado::Ligar { altura });
+        }
+    }
+    fn desligar_ponteiro(&mut self) {
+        self.repouso = None;
+        if self.ponteiro_em.take().is_some() {
+            self.ao_ponteiro(Recado::Desligar);
+        }
+    }
+    /// A pessoa pegou no mouse de verdade? Com o analógico parado, o cursor saiu de onde estava.
+    fn mouse_de_verdade(&mut self, cursor: (i32, i32), b: &Bruto) -> bool {
+        if curva(b.lx, b.ly, 0.12) != (0., 0.) {
+            self.repouso = None;
+            return false;
+        }
+        let antes = *self.repouso.get_or_insert(cursor);
+        (cursor.0 - antes.0).abs() > 2 || (cursor.1 - antes.1).abs() > 2
     }
 }
 
@@ -412,6 +454,8 @@ unsafe fn laco() {
     let mut e = Estado::novo();
     e.conferido = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     e.procura = procurar_campos();
+    // Os testes não mexem no cursor de quem está no PC.
+    e.ponteiro = if cfg!(test) { None } else { ponteiro::iniciar() };
     let mut quando = Instant::now();
     loop {
         match relogio {
@@ -463,6 +507,14 @@ unsafe fn laco() {
                 e.ultimo = None;
                 e.no_fim = 0.;
                 NO_ASSISTENTE.store(pode && e.assistente, Ordering::Release);
+            }
+            // O cursor do controle é só de quem está com o controle na mão.
+            if e.ponteiro_em.is_some() {
+                let mut c = POINT::default();
+                let pegou = GetCursorPos(&mut c).is_ok() && !e.segurando() && e.mouse_de_verdade((c.x, c.y), &cru);
+                if !pode || !cru.ligado || pegou {
+                    e.desligar_ponteiro();
+                }
             }
             // O teclado fecha quando a janela dele sai da frente (o botão Xbox, outro app).
             if teclado_flutuante::aberto() && (!pode || GetAncestor(GetForegroundWindow(), GA_ROOT) != teclado_flutuante::alvo()) {
@@ -685,6 +737,7 @@ unsafe fn passo(e: &mut Estado, b: &Bruto, dt: f32, agora: Instant) {
         if (nx, ny) != (atual.x, atual.y) {
             mover_para(nx, ny);
         }
+        e.ligar_ponteiro(altura as u32);
         e.ultimo = Some((nx, ny));
     }
 
@@ -724,6 +777,7 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
     // Soltar que o Windows recusou fica por fazer: a próxima volta tenta de novo.
     if esquerdo != e.esquerdo && (clicar(if esquerdo { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }) || esquerdo) {
         e.esquerdo = esquerdo;
+        mostrar_clique(e, Botao::Esquerdo, esquerdo);
         // Um clique novo: a resposta do anterior já não interessa.
         e.espera = None;
         // Soltou o clique: se caiu num campo de texto, o teclado abre sozinho.
@@ -731,9 +785,11 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
     }
     if direito != e.direito && (clicar(if direito { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP }) || direito) {
         e.direito = direito;
+        mostrar_clique(e, Botao::Direito, direito);
     }
     if meio != e.meio && (clicar(if meio { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }) || meio) {
         e.meio = meio;
+        mostrar_clique(e, Botao::Meio, meio);
     }
     let subiu = |m: u32| b.botoes & m != 0 && e.antes.botoes & m == 0;
     if !combo {
@@ -792,6 +848,20 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
     if let Some(campo) = resposta(e, agora) {
         abrir_teclado(e, b, campo);
     }
+}
+
+/// O clique aparece na tela, no ponto clicado.
+unsafe fn mostrar_clique(e: &mut Estado, botao: Botao, desceu: bool) {
+    if !desceu {
+        return e.ao_ponteiro(Recado::Soltou(botao));
+    }
+    let mut c = POINT::default();
+    let altura = GetCursorPos(&mut c)
+        .ok()
+        .and_then(|_| crate::monitors::rect_of(windows::Win32::Graphics::Gdi::MonitorFromPoint(c, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST)))
+        .map_or(1080, |t| t.bottom - t.top);
+    e.ligar_ponteiro(altura as u32);
+    e.ao_ponteiro(Recado::Apertou(botao));
 }
 
 /// Pede o campo de texto em foco. A resposta chega em `resposta`, umas voltas depois.
@@ -962,12 +1032,15 @@ unsafe fn soltar_tudo(e: &mut Estado) {
     // O que o Windows recusar soltar (o aviso de administrador na tela) fica para a próxima volta.
     if e.esquerdo && clicar(MOUSEEVENTF_LEFTUP) {
         e.esquerdo = false;
+        e.ao_ponteiro(Recado::Soltou(Botao::Esquerdo));
     }
     if e.direito && clicar(MOUSEEVENTF_RIGHTUP) {
         e.direito = false;
+        e.ao_ponteiro(Recado::Soltou(Botao::Direito));
     }
     if e.meio && clicar(MOUSEEVENTF_MIDDLEUP) {
         e.meio = false;
+        e.ao_ponteiro(Recado::Soltou(Botao::Meio));
     }
     e.seta = None;
     e.roda = (0., 0.);
@@ -1156,6 +1229,26 @@ mod tests {
         assert_eq!(partida((10.4, 5.9), Some((10, 6)), (10, 6)), (10.4, 5.9));
         // Encostado em cima (pediu -1, ficou em 0): a fração do lado continua.
         assert_eq!(partida((10.4, -1.), Some((10, -1)), (10, 0)), (10.4, 0.));
+    }
+    /// O cursor do controle liga ao mexer, uma vez por tela, e sai quando a mão vai ao mouse.
+    #[test]
+    fn o_cursor_do_controle_sai_quando_pegam_no_mouse() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut e = Estado { ponteiro: Some(tx), ..Estado::novo() };
+        for altura in [1080, 1080, 2160, 2160] {
+            e.ligar_ponteiro(altura);
+        }
+        let (parado, andando) = (Bruto::default(), Bruto { lx: 0.8, ..Default::default() });
+        assert!(!e.mouse_de_verdade((100, 100), &andando));
+        assert!(!e.mouse_de_verdade((300, 100), &andando), "quem andou foi o analógico");
+        assert!(!e.mouse_de_verdade((400, 100), &parado), "aqui ele parou");
+        assert!(!e.mouse_de_verdade((401, 101), &parado), "tremida não é mão");
+        assert!(e.mouse_de_verdade((420, 100), &parado));
+        e.desligar_ponteiro();
+        e.desligar_ponteiro();
+        e.ligar_ponteiro(2160);
+        let v: Vec<Recado> = rx.try_iter().collect();
+        assert_eq!(v, [Recado::Ligar { altura: 1080 }, Recado::Ligar { altura: 2160 }, Recado::Desligar, Recado::Ligar { altura: 2160 }]);
     }
     #[test]
     fn a_roda_nao_escapa_para_o_lado() {

@@ -31,6 +31,8 @@ enum Artwork {
     Libretro { repo: String, name: String },
     /// Switch pelo Title ID do jogo base: Nintendo e GameTDB (ver `switch_cover`).
     Switch(u64),
+    /// A caixa do LaunchBox pelo nome, no console dado (ver `launchbox::Consoles`).
+    Caixa { console: String, nome: String },
     /// Candidatas em ordem: a primeira que vier é a capa. Nunca aninhado.
     Any(Vec<Artwork>),
 }
@@ -78,14 +80,49 @@ fn unpercent(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Só letras e números, minúsculos: "NiGHTS into Dreams..." == "nights into dreams".
+/// Só letras e números, minúsculos e sem acento: "NiGHTS into Dreams..." == "nights into
+/// dreams", "Pokémon" == "Pokemon".
 fn loose(text: &str) -> String {
-    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    text.chars().map(crate::sources::sem_acento).filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// O título sem as marcas entre parênteses e colchetes.
+/// O título sem as marcas entre parênteses e colchetes, coladas nele ou não.
 fn bare_title(name: &str) -> &str {
-    name.split(" (").next().unwrap_or(name).split(" [").next().unwrap_or(name).trim()
+    let end = name.char_indices().find(|(i, c)| *i > 0 && matches!(c, '(' | '[')).map_or(name.len(), |(i, _)| i);
+    name[..end].trim()
+}
+
+/// O título para comparar: o artigo do fim ("Legend of Zelda, The") e o "and"/"&" não contam,
+/// porque cada banco os escreve de um jeito.
+fn title_key(name: &str) -> String {
+    let bare = bare_title(name).replace('_', " ");
+    let title = crate::steam::artigo_na_frente(&bare).unwrap_or(bare);
+    loose(&title.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("the") && !w.eq_ignore_ascii_case("and")).collect::<Vec<_>>().join(" "))
+}
+
+/// O nome sem o número de catálogo da frente ("0037 - Mario Kart DS").
+fn without_number(name: &str) -> Option<&str> {
+    let (number, rest) = name.split_once(" - ")?;
+    ((3..=5).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
+}
+
+/// As regiões das marcas de um nome: "(USA, Europe)", e as letras dos conjuntos antigos,
+/// "(UE)". Só regiões: o idioma ("En") e a revisão não dizem de onde é a caixa.
+fn regions(name: &str) -> Vec<&'static str> {
+    const NAMES: [&str; 20] = [
+        "usa", "world", "europe", "japan", "asia", "korea", "china", "taiwan", "brazil", "canada", "australia", "germany", "france", "spain", "italy",
+        "united kingdom", "netherlands", "sweden", "russia", "scandinavia",
+    ];
+    let mut out = Vec::new();
+    for tag in name[bare_title(name).len()..].split(['(', ')', '[', ']', ',']).map(str::trim).filter(|t| !t.is_empty()) {
+        let lower = tag.to_lowercase();
+        if let Some(r) = NAMES.iter().find(|n| **n == lower) {
+            out.push(*r);
+        } else if tag.len() <= 3 && tag.chars().all(|c| "UEJW".contains(c)) {
+            out.extend(tag.chars().map(|c| match c { 'U' => "usa", 'E' => "europe", 'J' => "japan", _ => "world" }));
+        }
+    }
+    out
 }
 
 /* O NOME DAS ROMS SEGUE O NO-INTRO/REDUMP ("Crash Bandicoot (USA)"), o mesmo do
@@ -113,25 +150,29 @@ fn resolve_libretro(index: &[String], name: &str) -> Option<String> {
     if let Some(hit) = index.iter().find(|n| loose(n) == l) {
         return Some(hit.clone());
     }
+    by_title(index, &clean).or_else(|| by_title(index, without_number(&clean)?))
+}
+
+fn by_title(index: &[String], clean: &str) -> Option<String> {
     /* SÓ O TÍTULO: entre as versões do mesmo jogo, a da região da ROM, depois
      * USA, World, Europe, Japan; e a mais curta (sem Rev, Beta, Demo). */
-    let title = loose(bare_title(&clean));
-    if title.len() < 3 {
+    let title = title_key(clean);
+    if title.is_empty() {
         return None;
     }
-    let region = clean.find(" (").map(|i| clean[i..].to_lowercase()).unwrap_or_default();
-    let mut options: Vec<&String> = index.iter().filter(|n| loose(bare_title(n)) == title).collect();
+    let mine = regions(clean);
+    let european = mine.iter().any(|r| ["germany", "france", "spain", "italy", "united kingdom", "netherlands", "sweden", "scandinavia", "russia", "australia"].contains(r));
+    let mut options: Vec<&String> = index.iter().filter(|n| title_key(n) == title).collect();
     let rank = |n: &String| -> (usize, usize) {
-        let tags = n.find(" (").map(|i| n[i..].to_lowercase()).unwrap_or_default();
-        let mut score = 9;
-        for (i, r) in ["usa", "world", "europe", "japan"].iter().enumerate() {
-            if tags.contains(r) {
-                score = score.min(i + 1);
-            }
-        }
-        if !region.is_empty() && region.split(['(', ')', ',']).map(str::trim).filter(|t| t.len() > 1).any(|t| tags.contains(t)) {
-            score = 0;
-        }
+        let theirs = regions(n);
+        let score = if theirs.iter().any(|r| mine.contains(r)) {
+            0
+        } else if european && theirs.contains(&"europe") {
+            1
+        } else {
+            ["usa", "world", "europe", "japan"].iter().position(|r| theirs.contains(r)).map_or(9, |i| i + 2)
+        };
+        let tags = n[bare_title(n).len()..].to_lowercase();
         let bad = ["beta", "demo", "proto", "sample", "kiosk"].iter().any(|b| tags.contains(b)) as usize;
         (score + bad * 10, n.len())
     };
@@ -192,13 +233,13 @@ fn index_html(html: &str) -> Vec<String> {
         .collect()
 }
 
-/// Os nomes da árvore do GitHub. Atalho (modo 120000) fica de fora: o raw dele é o
-/// caminho do alvo, não a imagem, e o alvo já está na lista.
+/// Os nomes da árvore do GitHub. O atalho (modo 120000) entra: é a versão da região que usa
+/// a mesma caixa de outra, e `one` segue até a imagem.
 fn index_github(json: &[u8]) -> Vec<String> {
     let Ok(doc) = serde_json::from_slice::<serde_json::Value>(json) else { return Vec::new() };
     let Some(tree) = doc["tree"].as_array() else { return Vec::new() };
     tree.iter()
-        .filter(|e| e["type"] == "blob" && e["mode"] != "120000")
+        .filter(|e| e["type"] == "blob")
         .filter_map(|e| e["path"].as_str()?.strip_suffix(".png"))
         .filter(|n| !n.is_empty() && !n.contains('/'))
         .map(str::to_string)
@@ -238,7 +279,7 @@ pub fn sfo_campo(path: &Path, chave: &[u8]) -> Option<String> {
 }
 
 /// `TITLE_ID` e `TITLE` do PARAM.SFO de um jogo de PS3.
-fn param_sfo(path: &Path) -> Option<(String, String)> {
+pub(crate) fn param_sfo(path: &Path) -> Option<(String, String)> {
     let mut file = File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     if size > 64 * 1024 {
@@ -273,7 +314,7 @@ fn param_sfo(path: &Path) -> Option<(String, String)> {
 /// Title ID de um jogo de Switch: o `[0100…]` do nome do arquivo (o padrão de
 /// quem distribui) ou, num NSP, o ticket dentro dele (`<rights id>.tik`, cujos
 /// 16 primeiros dígitos são o Title ID). Atualização vira o jogo base.
-fn switch_title_id(path: &Path) -> Option<u64> {
+pub(crate) fn switch_title_id(path: &Path) -> Option<u64> {
     let hex16 = |text: &str| -> Option<u64> {
         let bytes = text.as_bytes();
         (0..bytes.len().saturating_sub(15)).find_map(|i| {
@@ -484,7 +525,9 @@ pub fn key(game: &crate::emulators::Game) -> String {
      *   do próprio jogo só por último (é um ícone deitado, não uma capa);
      * - PS1 e PS2: libretro pelo nome da ROM;
      * - Switch: Nintendo e GameTDB pelo Title ID (ver `switch_cover`). */
+    // `EBOOT.PBP` é o nome de todos: o do jogo é o da pasta.
     let stem = game.rom.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = if stem.eq_ignore_ascii_case("eboot") { game.name.clone() } else { stem };
     let mut any = Vec::new();
     match game.system {
         System::Xbox360 => {
@@ -515,6 +558,8 @@ pub fn key(game: &crate::emulators::Game) -> String {
             if let Some(id) = switch_title_id(&game.rom) {
                 any.push(Artwork::Switch(id));
             }
+            // Sem o ID no nome do arquivo (ou sem o jogo na Nintendo), a caixa pelo nome.
+            any.push(Artwork::Caixa { console: game.system.label().into(), nome: game.name.clone() });
         }
         // Os retrô: o banco do próprio RetroArch, pelo nome da ROM (No-Intro/Redump).
         retro => {
@@ -604,7 +649,7 @@ fn disc_xex(root: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn title_id(path: &Path) -> Option<u32> {
+pub(crate) fn title_id(path: &Path) -> Option<u32> {
     let mut file = File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     let magic = read_at(&mut file, 0, 4, 4)?;
@@ -720,30 +765,93 @@ async fn bounded_get(client: &reqwest::Client, url: String, limit: usize) -> Opt
     Some(bytes)
 }
 
+/// O console do repositório de capas do libretro.
+fn console_do_repo(repo: &str) -> Option<&'static str> {
+    use crate::emulators::System;
+    match repo {
+        "Sony_-_PlayStation" => Some(System::Ps1.label()),
+        "Sony_-_PlayStation_2" => Some(System::Ps2.label()),
+        "Sony_-_PlayStation_3" => Some(System::Ps3.label()),
+        "Microsoft_-_Xbox_360" => Some(System::Xbox360.label()),
+        _ => System::ALL.into_iter().find(|s| crate::retro::info(*s).is_some_and(|r| r.thumbnails == repo)).map(System::label),
+    }
+}
+
+/// As candidatas de uma chave, com a caixa do LaunchBox depois da do libretro: a ROM com o
+/// nome em português, ou de uma versão que o libretro não tem, ficava sem capa nenhuma. Ela é
+/// posta aqui, e não na chave, para as capas que já estão no disco continuarem valendo.
+fn candidates(art: Artwork) -> Vec<Artwork> {
+    let mut list = match art {
+        Artwork::Any(list) => list,
+        single => vec![single],
+    };
+    let extra = list.iter().find_map(|a| match a {
+        Artwork::Libretro { repo, name } => {
+            let nome = without_number(name).unwrap_or(name).to_string();
+            console_do_repo(repo).map(|c| Artwork::Caixa { console: c.into(), nome })
+        }
+        _ => None,
+    });
+    if let Some(extra) = extra {
+        // O ícone do próprio jogo (PS3) continua por último.
+        let at = list.iter().position(|a| matches!(a, Artwork::Local { .. })).unwrap_or(list.len());
+        list.insert(at, extra);
+    }
+    list
+}
+
+/// Os bancos já abertos nesta passada.
+#[derive(Default)]
+struct Banks {
+    libretro: std::collections::HashMap<String, Vec<String>>,
+    caixas: Option<Option<crate::launchbox::Consoles>>,
+}
+
+/// O alvo de um atalho do repositório: o raw dele traz o caminho da imagem, e não a imagem.
+fn link_target(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes.get(..bytes.len().min(512))?).ok()?.trim();
+    let name = text.rsplit('/').next()?.strip_suffix(".png")?;
+    (bytes.len() < 512 && !name.is_empty() && !name.contains(['\n', '\\'])).then(|| name.to_string())
+}
+
 /// Uma candidata: os bytes e se é a capa dobrada do Xbox 360 (frente à direita).
 async fn one(
     art: &Artwork,
     client: Option<&reqwest::Client>,
     root: &Path,
-    indexes: &mut std::collections::HashMap<String, Vec<String>>,
+    banks: &mut Banks,
 ) -> Option<(Vec<u8>, bool)> {
     match art {
         Artwork::Libretro { repo, name } => {
             let client = client?;
-            if !indexes.contains_key(repo) {
+            if !banks.libretro.contains_key(repo) {
                 let list = libretro_index(client, root, repo).await.unwrap_or_default();
-                indexes.insert(repo.clone(), list);
+                banks.libretro.insert(repo.clone(), list);
             }
-            let index = indexes.get(repo)?;
+            let index = banks.libretro.get(repo)?;
             if index.is_empty() {
                 // Sem a lista do console (as duas fontes fora) não se sabe se a capa existe.
                 incerto();
                 return None;
             }
-            let exact = resolve_libretro(index, name)?;
-            let url = format!("{LIBRETRO}/{repo}/master/Named_Boxarts/{}.png", percent(&exact));
+            let mut exact = resolve_libretro(index, name)?;
+            for _ in 0..3 {
+                let url = format!("{LIBRETRO}/{repo}/master/Named_Boxarts/{}.png", percent(&exact));
+                let bytes = bounded_get(client, url, MAX_IMAGE).await?;
+                if bytes.starts_with(b"\x89PNG") {
+                    return Some((bytes, false));
+                }
+                exact = link_target(&bytes)?;
+            }
+            None
+        }
+        Artwork::Caixa { console, nome } => {
+            let client = client?;
+            // `root` é a pasta das capas; os índices ficam ao lado dela.
+            let boxes = banks.caixas.get_or_insert_with(|| crate::launchbox::Consoles::load(root.parent()?));
+            let url = boxes.as_ref()?.cover(nome, console)?;
             let bytes = bounded_get(client, url, MAX_IMAGE).await?;
-            bytes.starts_with(b"\x89PNG").then_some((bytes, false))
+            (bytes.starts_with(b"\x89PNG") || bytes.starts_with(&[0xff, 0xd8])).then_some((bytes, false))
         }
         Artwork::Local { path, bytes, modified } => {
             let (path_copy, bytes, modified) = (path.clone(), *bytes, *modified);
@@ -806,7 +914,7 @@ pub async fn fetch<F: FnMut(usize, usize)>(
                 && matches!(
                     attempt.url().host_str(),
                     Some("xboxunity.net" | "www.xboxunity.net" | "raw.githubusercontent.com" | "art.gametdb.com" | "thumbnails.libretro.com"
-                        | "searching.nintendo-europe.com" | "www.nintendo.com")
+                        | "searching.nintendo-europe.com" | "www.nintendo.com" | "images.launchbox-app.com")
                 )
             {
                 attempt.follow()
@@ -817,7 +925,9 @@ pub async fn fetch<F: FnMut(usize, usize)>(
         .build()
         .ok();
     let mut ready = 0;
-    let mut indexes = std::collections::HashMap::new();
+    let mut banks = Banks::default();
+    // Um índice de caixas novo responde o que o de antes não tinha: a falta antiga não vale.
+    let indice = root.parent().and_then(|p| crate::launchbox::consoles_path(p).metadata().ok()?.modified().ok());
     for key in &pending {
         let Some(art) = decode(key) else { continue };
         /* A marca mudou de nome com a regra acima: as antigas foram gravadas também
@@ -828,69 +938,59 @@ pub async fn fetch<F: FnMut(usize, usize)>(
         let remote = !matches!(art, Artwork::Local { .. });
         /* A falta de capa também se lembra: 15 minutos para o XboxUnity, que às
          * vezes demora; um dia para os bancos estáticos, onde a falta é falta. */
-        let wait = if matches!(art, Artwork::Xbox360(_)) { 15 * 60 } else { 24 * 60 * 60 };
+        let list = candidates(art);
+        let wait = if list.iter().any(|a| matches!(a, Artwork::Xbox360(_))) { 15 * 60 } else { 24 * 60 * 60 };
         if remote
             && miss
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
+                .filter(|t| indice.is_none_or(|i| *t >= i))
                 .and_then(|t| SystemTime::now().duration_since(t).ok())
                 .is_some_and(|elapsed| elapsed < Duration::from_secs(wait))
         {
             continue;
         }
-        let candidates = match art {
-            Artwork::Any(list) => list,
-            single => vec![single],
-        };
         let antes = INCERTOS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut found = None;
-        for candidate in &candidates {
-            if let Some(hit) = one(candidate, client.as_ref(), &root, &mut indexes).await {
-                found = Some(hit);
+        let mut stored = false;
+        /* A IMAGEM QUE NÃO ABRE NÃO ENCERRA A BUSCA: a capa quebrada do primeiro banco
+         * deixava o jogo sem capa por um dia, com a dos outros à mão. */
+        for candidate in &list {
+            let Some((bytes, jacket)) = one(candidate, client.as_ref(), &root, &mut banks).await else { continue };
+            let key_owned = (*key).clone();
+            let cache_root = root.clone();
+            stored = tokio::task::spawn_blocking(move || {
+                let _com = crate::covers::ImageCom::new();
+                let rgba = crate::covers::decode_fitted(
+                    &bytes,
+                    crate::covers::COVER_WIDTH,
+                    crate::covers::COVER_HEIGHT,
+                    jacket,
+                )
+                .ok()?;
+                let blocks = crate::bc7::encode(
+                    &rgba,
+                    crate::covers::COVER_WIDTH as usize,
+                    crate::covers::COVER_HEIGHT as usize,
+                );
+                crate::covers::Cache::at(cache_root)
+                    .put(&key_owned, &blocks)
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+            if stored {
                 break;
             }
         }
-        let (bytes, jacket) = match found {
-            Some((b, j)) => (Some(b), j),
-            None => (None, false),
-        };
-        let Some(bytes) = bytes else {
-            let certeza = client.is_some() && INCERTOS.load(std::sync::atomic::Ordering::Relaxed) == antes;
-            if remote && certeza {
-                crate::covers::marcar_falta(&miss);
-            }
-            continue;
-        };
-        let key_owned = (*key).clone();
-        let cache_root = root.clone();
-        let stored = tokio::task::spawn_blocking(move || {
-            let _com = crate::covers::ImageCom::new();
-            let rgba = crate::covers::decode_fitted(
-                &bytes,
-                crate::covers::COVER_WIDTH,
-                crate::covers::COVER_HEIGHT,
-                jacket,
-            )
-            .ok()?;
-            let blocks = crate::bc7::encode(
-                &rgba,
-                crate::covers::COVER_WIDTH as usize,
-                crate::covers::COVER_HEIGHT as usize,
-            );
-            crate::covers::Cache::at(cache_root)
-                .put(&key_owned, &blocks)
-                .ok()
-        })
-        .await
-        .ok()
-        .flatten()
-        .is_some();
+        let certeza = client.is_some() && INCERTOS.load(std::sync::atomic::Ordering::Relaxed) == antes;
         if stored {
             ready += 1;
             let _ = std::fs::remove_file(&miss);
             progress(ready, pending.len());
-        } else if remote {
+        } else if remote && certeza {
             crate::covers::marcar_falta(&miss);
         }
     }
@@ -942,8 +1042,8 @@ mod tests {
     /// Sem imagem local: a chave só aponta para a internet.
     fn remote_only(key: &str) -> bool {
         match decode(key) {
-            Some(Artwork::Any(list)) => list.iter().all(|a| matches!(a, Artwork::Url(_) | Artwork::Xbox360(_) | Artwork::Libretro { .. })),
-            Some(Artwork::Url(_) | Artwork::Xbox360(_) | Artwork::Libretro { .. }) => true,
+            Some(Artwork::Any(list)) => list.iter().all(|a| matches!(a, Artwork::Url(_) | Artwork::Xbox360(_) | Artwork::Libretro { .. } | Artwork::Caixa { .. })),
+            Some(Artwork::Url(_) | Artwork::Xbox360(_) | Artwork::Libretro { .. } | Artwork::Caixa { .. }) => true,
             _ => false,
         }
     }
@@ -1175,6 +1275,63 @@ mod tests {
     }
 
     #[test]
+    fn a_capa_e_a_da_regiao_da_rom_e_o_nome_aceita_as_outras_grafias() {
+        let index: Vec<String> = [
+            "Legend of Zelda, The - A Link to the Past (USA)",
+            "Legend of Zelda, The - A Link to the Past (Germany)",
+            "Legend of Zelda, The - A Link to the Past (Europe) (En,Fr,De)",
+            "Pokemon - Red Version (USA, Europe)",
+            "Ratchet _ Clank (USA)",
+            "Mario Kart DS (USA, Australia) (En,Fr,De,Es,It)",
+            "Mario Kart DS (Europe) (En,Fr,De,Es,It)",
+            "Ys (Japan)",
+        ].map(String::from).to_vec();
+        let r = |n: &str| resolve_libretro(&index, n);
+        assert_eq!(r("The Legend of Zelda - A Link to the Past (U) [!]").as_deref(), Some(index[0].as_str()));
+        assert_eq!(r("Legend of Zelda, The - A Link to the Past(Germany)").as_deref(), Some(index[1].as_str()));
+        // O idioma não é a região: "(En)" em comum não faz da caixa europeia a da ROM americana.
+        assert_eq!(r("Legend of Zelda, The - A Link to the Past (USA) (En) (Rev 1)").as_deref(), Some(index[0].as_str()));
+        assert_eq!(r("Legend of Zelda, The - A Link to the Past (France)").as_deref(), Some(index[2].as_str()));
+        assert_eq!(r("Pokémon - Red Version (UE)").as_deref(), Some(index[3].as_str()));
+        assert_eq!(r("Ratchet and Clank").as_deref(), Some(index[4].as_str()));
+        assert_eq!(r("0037 - Mario Kart DS (E)").as_deref(), Some(index[6].as_str()));
+        assert_eq!(r("Ys").as_deref(), Some(index[7].as_str()));
+        assert_eq!(r("(USA)"), None);
+    }
+
+    /// Todo banco do libretro tem o console dele no LaunchBox, e a caixa entra antes do
+    /// ícone do jogo.
+    #[test]
+    fn sem_capa_no_libretro_vale_a_do_launchbox() {
+        for s in System::ALL {
+            let Some(r) = crate::retro::info(s) else { continue };
+            assert_eq!(console_do_repo(r.thumbnails), Some(s.label()));
+            assert!(crate::launchbox_fichas::plataforma_do_codigo(s.label()).is_some(), "{s:?}");
+        }
+        let t = Temp::new();
+        let g = game(t.write("One/PS3_GAME/USRDIR/EBOOT.BIN", b"x"), System::Ps3);
+        t.write("One/PS3_GAME/ICON0.PNG", b"icone");
+        let list = candidates(decode(&key(&g)).unwrap());
+        assert!(matches!(&list[list.len() - 2], Artwork::Caixa { console, .. } if console == "PlayStation 3"));
+        assert!(matches!(list.last(), Some(Artwork::Local { .. })));
+        // Switch sem o ID no nome do arquivo não tinha chave nenhuma.
+        assert!(is_key(&key(&game(t.write("Celeste.xci", b"x"), System::Switch))));
+    }
+
+    /// A primeira candidata baixa mas não abre: vale a seguinte.
+    #[test]
+    fn imagem_quebrada_nao_encerra_a_busca() {
+        let t = Temp::new();
+        let ruim = local(&t.write("a.png", b"nao e imagem")).unwrap();
+        let boa = local(&t.write("b.png", &crate::covers::test_bitmap(32, 32))).unwrap();
+        let key = encode(&Artwork::Any(vec![ruim, boa]));
+        let cache = t.0.join("cache");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(rt.block_on(fetch(&[key.clone()], cache.clone(), |_, _| {})), 1);
+        assert!(crate::covers::Cache::at(cache).get(&key).is_some());
+    }
+
+    #[test]
     fn a_lista_sai_do_github_quando_o_servidor_cai() {
         let json = br#"{"sha":"a","tree":[
             {"path":"Crash Bandicoot (USA).png","mode":"100644","type":"blob"},
@@ -1183,7 +1340,10 @@ mod tests {
             {"path":"leia.txt","mode":"100644","type":"blob"},
             {"path":".png","mode":"100644","type":"blob"}
         ],"truncated":false}"#;
-        assert_eq!(index_github(json), ["Crash Bandicoot (USA)"]);
+        assert_eq!(index_github(json), ["Crash Bandicoot (USA)", "Crash Bandicoot (Alias)"]);
+        assert_eq!(link_target(b"Crash Bandicoot (USA).png").as_deref(), Some("Crash Bandicoot (USA)"));
+        assert_eq!(link_target(b"../Named_Boxarts/Ico.png\n").as_deref(), Some("Ico"));
+        assert_eq!(link_target(b"<html>404</html>"), None);
         assert!(index_github(b"<html>404</html>").is_empty());
         assert!(index_github(br#"{"message":"API rate limit exceeded"}"#).is_empty());
         let html = r#"<a href="?C=N;O=D">x</a><a href="Crash%20Bandicoot%20%28USA%29.png">c</a><a href="sub/x.png">s</a>"#;
@@ -1228,6 +1388,53 @@ mod tests {
     }
 
     /// Rede de verdade: `VITRINE_CAPAS_REAL=1`.
+    /// A imagem que cada nome de ROM traz, com o banco de onde veio: `VITRINE_CAPAS_REAL` é a
+    /// pasta que tem o índice do LaunchBox (só lida), `VITRINE_CAPAS_SAIDA` a das imagens.
+    #[test]
+    #[ignore = "busca capas reais, por nome de ROM"]
+    fn a_capa_de_cada_nome_de_rom() {
+        let raiz = PathBuf::from(std::env::var_os("VITRINE_CAPAS_REAL").unwrap()).join("capas");
+        let saida = PathBuf::from(std::env::var_os("VITRINE_CAPAS_SAIDA").unwrap());
+        std::fs::create_dir_all(&saida).unwrap();
+        let t = Temp::new();
+        let nomes = [
+            (System::Snes, "The Legend of Zelda - A Link to the Past (U) [!].sfc"),
+            (System::Snes, "Super Mario World (Europe) (Rev 1).sfc"),
+            (System::Snes, "Chrono Trigger (PT-BR).smc"),
+            (System::Nes, "Castlevania III - Dracula's Curse (USA).nes"),
+            (System::N64, "Zelda - Ocarina of Time.z64"),
+            (System::N64, "Legend of Zelda, The - Majora's Mask (Germany).z64"),
+            (System::GameBoyAdvance, "Pokémon - Emerald Version (UE).gba"),
+            (System::GameBoyAdvance, "1234 - Metroid Fusion (U).gba"),
+            (System::Genesis, "Sonic The Hedgehog 2 (World) (Rev A).md"),
+            (System::Genesis, "Streets of Rage 2.gen"),
+            (System::Ps1, "Final Fantasy VII (USA) (Disc 1).cue"),
+            (System::Ps1, "Castlevania - Symphony of the Night (USA).chd"),
+            (System::Ps1, "Pepsiman (Traduzido PT-BR).chd"),
+            (System::Ps2, "God of War (Europe, Australia) (En,Fr,De,Es,It).iso"),
+            (System::Ps2, "Ratchet and Clank (USA).iso"),
+            (System::Switch, "Celeste.xci"),
+            (System::Switch, "Jogo Que Não Existe Mesmo.xci"),
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = reqwest::Client::builder().user_agent("Vitrine/teste").build().unwrap();
+        let mut banks = Banks::default();
+        for (n, (system, nome)) in nomes.iter().enumerate() {
+            let mut g = game(t.write(nome, b"x"), *system);
+            g.name = g.rom.file_stem().unwrap().to_string_lossy().into_owned();
+            let achada = decode(&key(&g)).map(candidates).unwrap_or_default().into_iter()
+                .find_map(|c| rt.block_on(one(&c, Some(&client), &raiz, &mut banks)).map(|(b, _)| (c, b)));
+            match achada {
+                Some((c, b)) => {
+                    let banco = match c { Artwork::Libretro { .. } => "libretro", Artwork::Caixa { .. } => "launchbox", _ => "outro" };
+                    eprintln!("{n:02} {system:?} {nome} -> {banco} {} bytes", b.len());
+                    std::fs::write(saida.join(format!("{n:02}.png")), b).unwrap();
+                }
+                None => eprintln!("{n:02} {system:?} {nome} -> SEM CAPA"),
+            }
+        }
+    }
+
     #[test]
     #[ignore = "busca capas reais no libretro e no GameTDB"]
     fn real_covers_for_each_system() {

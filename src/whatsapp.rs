@@ -165,6 +165,13 @@ pub struct Servico {
 }
 
 impl Servico {
+    /// Só nos testes: ninguém do outro lado, os pedidos ficam em quem recebe.
+    #[cfg(test)]
+    pub fn mudo() -> (Self, mpsc::UnboundedReceiver<Comando>) {
+        let (comandos, fim) = mpsc::unbounded_channel();
+        (Self { comandos, retrato: Arc::default(), chamada: Arc::default(), avisos: std::sync::mpsc::channel().1 }, fim)
+    }
+
     pub fn start() -> Self {
         let (comandos, entrada) = mpsc::unbounded_channel::<Comando>();
         let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();

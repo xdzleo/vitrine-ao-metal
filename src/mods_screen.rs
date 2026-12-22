@@ -41,6 +41,8 @@ const VERDE: Color = [0.435, 0.792, 0.541, 1.0];
 pub enum Pedido {
     Listar { busca: String, ordem: Ordem, de: usize },
     Instalar(u32),
+    /// Parar a instalação em curso.
+    Cancelar,
     Remover(u32),
     Chave(String),
     /// Ler a galeria de fotos do mod (os lados do direcional).
@@ -70,6 +72,10 @@ pub struct Tela {
     pedido_de: usize,
     /// O mod cuja remoção está armada (o segundo A remove).
     pub remover: Option<u32>,
+    /// Cancelar a instalação está armado (o segundo A cancela).
+    pub cancelar: bool,
+    /// O jogo desta tela (o alvo na biblioteca).
+    alvo: String,
     /// O aviso da própria tela (a área de transferência vazia, por exemplo).
     pub aviso: String,
     /// A pergunta da instalação: as marcas (por grupo), a linha em foco (a última é o
@@ -106,7 +112,15 @@ pub struct Entrada {
 
 impl Tela {
     /// Abre para outro jogo: a navegação recomeça; a conta e as miniaturas ficam.
-    pub fn abrir(&mut self) {
+    pub fn abrir(&mut self, alvo: &str, jogo: &str) {
+        self.alvo = alvo.to_string();
+        self.r.jogo = jogo.to_string();
+        self.r.instalados.clear();
+        self.r.fotos.clear();
+        self.r.fotos_buscando.clear();
+        self.foto_espera = None;
+        self.foto_de = 0;
+        self.cancelar = false;
         self.sel = 0;
         self.busca.clear();
         self.rascunho.clear();
@@ -135,7 +149,19 @@ impl Tela {
     /// O retrato novo do serviço. O foco fica no mesmo mod, não na mesma linha.
     pub fn receber(&mut self, r: Retrato) {
         let foco = self.em_foco().map(|m| m.id);
-        self.r = r;
+        if r.alvo == self.alvo || self.alvo.is_empty() {
+            self.r = r;
+        } else {
+            /* O RETRATO AINDA É DO JOGO ANTERIOR (o serviço estava no meio da lista dele): os
+             * mods dele apareciam na tela deste, e um A ali instalava, na pasta deste jogo, o mod
+             * de mesmo número. Do outro só vale o que não é de jogo nenhum. */
+            let meu = std::mem::take(&mut self.r);
+            self.r = Retrato {
+                conta: r.conta, tem_chave: r.tem_chave, andamento: r.andamento, ultimo: r.ultimo, pergunta: r.pergunta,
+                site_logado: r.site_logado, entrando_no_site: r.entrando_no_site, ..meu
+            };
+        }
+        self.cancelar &= self.r.andamento.is_some();
         if let Some(i) = foco.and_then(|id| self.r.mods.iter().position(|m| m.id == id)) {
             self.sel = i;
         }
@@ -277,8 +303,9 @@ impl Tela {
                 self.foto_de = m.id;
             }
             Some(1) => self.aviso = "Este mod só tem a foto de capa.".into(),
-            Some(_) => self.aviso = sem_fotos(m.adulto, self.r.site_logado).into(),
-            None => {
+            Some(_) if m.adulto && !self.r.site_logado => self.aviso = sem_fotos(true, false).into(),
+            // Veio vazia (a rede, o navegador que não abriu): o aperto tenta de novo.
+            _ => {
                 self.foto_espera = Some((m.id, passo));
                 if !self.r.fotos_buscando.contains(&m.id) {
                     self.pedidos.push(Pedido::Fotos(m.id));
@@ -292,6 +319,9 @@ impl Tela {
         if let Some(p) = self.pergunta().cloned() {
             self.responder(&p, e);
             return None;
+        }
+        if e.up + e.down + e.left + e.right > 0 || e.back || e.x || e.y || e.menu || e.pagina_acima || e.pagina_abaixo || e.ordem_antes || e.ordem_depois {
+            self.cancelar = false;
         }
         let mexeu = e.up + e.down + e.left + e.right > 0 || e.pagina_acima || e.pagina_abaixo || e.ordem_antes || e.ordem_depois || e.y || e.x || e.back;
         if mexeu {
@@ -329,6 +359,14 @@ impl Tela {
                 }
             };
         }
+        // Cancelar o que está instalando vale em qualquer jogo, com ou sem lista na tela.
+        if e.accept && self.r.andamento.is_some() {
+            if std::mem::replace(&mut self.cancelar, true) {
+                self.cancelar = false;
+                self.pedidos.push(Pedido::Cancelar);
+            }
+            return None;
+        }
         if self.r.dominio.is_empty() {
             return None;
         }
@@ -354,11 +392,13 @@ impl Tela {
         let desce = e.down as usize + if e.pagina_abaixo { SALTO } else { 0 };
         self.sel = self.sel.min(n - 1).saturating_sub(sobe).saturating_add(desce).min(n - 1);
         // Perto do fim do que já veio: a página seguinte.
-        if self.sel + SALTO + 2 >= n && n < self.r.total && !self.r.carregando && self.pedido_de <= n {
+        if self.sel + SALTO + 2 >= n && n < self.r.total && !self.r.acabou && !self.r.carregando && self.pedido_de <= n
+            // A lista na tela é a da ordem e da busca que valem (a nova pode estar a caminho).
+            && self.r.lista_de.0 == self.busca && self.r.lista_de.1 == self.ordem() {
             self.pedido_de = n + 1;
             self.pedidos.push(Pedido::Listar { busca: self.busca.clone(), ordem: self.ordem(), de: n });
         }
-        if e.accept && self.r.andamento.is_none() {
+        if e.accept {
             let id = self.r.mods[self.sel].id;
             if self.r.instalados.contains_key(&id) {
                 if self.remover == Some(id) {
@@ -381,9 +421,10 @@ impl Tela {
             return "[A] Marcar   [DPAD] Navegar   [X] Continuar   [B] Cancelar a instalação".into();
         }
         let mut s = String::new();
-        if let Some(m) = self.em_foco() {
-            if self.r.andamento.is_some() {
-            } else if self.remover == Some(m.id) {
+        if self.r.andamento.is_some() {
+            s.push_str(if self.cancelar { "[A] Confirmar: cancelar a instalação   " } else { "[A] Cancelar a instalação   " });
+        } else if let Some(m) = self.em_foco() {
+            if self.remover == Some(m.id) {
                 s.push_str("[A] Confirmar a remoção   ");
             } else if self.r.instalados.contains_key(&m.id) {
                 s.push_str("[A] Remover   ");
@@ -457,6 +498,19 @@ fn recorte() -> [f32; 4] {
 const BORDA: f32 = 20.0;
 /// A proporção da miniatura na tela: a largura inteira da arte pela altura que sobra.
 const PROPORCAO: f32 = 512.0 / (288.0 - 2.0 * BORDA);
+
+/// A página do mod tem uma versão mais nova que a instalada? O arquivo e a página raramente
+/// escrevem a versão igual ("1.0" e "v1.0.0"): comparando os dois textos, o mod recém-instalado
+/// já aparecia com outra versão "disponível". Vale a da página no dia da instalação.
+fn tem_versao_nova(i: &crate::nexus::Instalado, m: &Mod) -> bool {
+    let reduzida = |v: &str| {
+        let mut p: Vec<String> = v.trim().trim_start_matches(['v', 'V']).split(['.', '-', '_', ' ']).map(|p| p.trim_start_matches('0').to_lowercase()).collect();
+        while p.last().is_some_and(String::is_empty) { p.pop(); }
+        p
+    };
+    let antes = if i.pagina.is_empty() { &i.versao } else { &i.pagina };
+    !antes.is_empty() && !m.versao.is_empty() && !i.versao.is_empty() && reduzida(antes) != reduzida(&m.versao)
+}
 
 /// Parece uma chave pessoal do Nexus? (Não é conferida aqui: quem confere é o site.)
 pub fn parece_chave(t: &str) -> bool {
@@ -602,6 +656,11 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         if !t.aviso.is_empty() || !r.resultado.is_empty() {
             let (msg, cor) = if !t.aviso.is_empty() { (&t.aviso, glass::SOFT) } else { (&r.resultado, if r.erro { glass::DANGER } else { VERDE }) };
             text(list, micro, f.x, y0 + 190.0 * s, msg, f.w, cor);
+        }
+        // A pergunta da instalação também aqui: sem desenhá-la, os botões iam para uma folha que
+        // ninguém via, e o B de voltar cancelava a instalação.
+        if let Some(p) = t.pergunta() {
+            folha(list, atlas, fonts, t, p, f, width, height);
         }
         footer(list, atlas, fonts, ui, f, height, LARANJA, &t.legendas());
         return;
@@ -749,7 +808,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     };
     let instalado = r.instalados.get(&m.id);
     let versao = match instalado {
-        Some(i) if !i.versao.is_empty() && !m.versao.is_empty() && i.versao != m.versao => format!("{} instalada · {} disponível", i.versao, m.versao),
+        Some(i) if tem_versao_nova(i, m) => format!("{} instalada · {} disponível", i.versao, m.versao),
         Some(i) if !i.versao.is_empty() => format!("{} instalada", i.versao),
         _ => m.versao.clone(),
     };
@@ -779,7 +838,8 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
         let mw = micro_bold.measure(&medida);
         if !medida.is_empty() { list.text(micro_bold, px + pw - mw, pe + 22.0 * s, &medida, LARANJA); }
         text(list, micro_bold, px, pe + 22.0 * s, nome, pw - mw - 16.0 * s, glass::TEXT);
-        for (i, linha) in micro.wrap(&a.etapa, pw, 2).iter().enumerate() {
+        let etapa = if t.cancelar { "Aperte A de novo para cancelar a instalação." } else { a.etapa.as_str() };
+        for (i, linha) in micro.wrap(etapa, pw, 2).iter().enumerate() {
             list.text(micro, px, pe + 22.0 * s + micro_bold.line_height + 6.0 * s + i as f32 * (micro.line_height + 2.0 * s), linha, glass::SOFT);
         }
     } else {
@@ -787,6 +847,9 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
             (t.aviso.as_str(), glass::SOFT)
         } else if t.remover == Some(m.id) {
             ("Aperte A de novo para remover: os arquivos do mod saem e o que ele sobrescreveu volta.", destaque)
+        } else if r.resultado.is_empty() && !r.aviso.is_empty() {
+            // A página seguinte da lista não veio.
+            (r.aviso.as_str(), glass::DANGER)
         } else {
             (r.resultado.as_str(), if r.erro { glass::DANGER } else { VERDE })
         };
@@ -1036,6 +1099,73 @@ mod tests {
         t.receber(r);
         t.entrada(Entrada { back: true, ..Default::default() }, || None);
         assert_eq!(t.pedidos, vec![Pedido::Responder(7, None)]);
+    }
+
+    /// O serviço ainda respondia do jogo anterior: a lista dele não entra na tela deste.
+    #[test]
+    fn a_lista_do_jogo_anterior_nao_entra_na_tela_deste() {
+        let mut t = Tela::default();
+        t.abrir("steam://a", "Jogo A");
+        let mut a = tela(3, 3).r;
+        a.alvo = "steam://a".into();
+        t.receber(a.clone());
+        assert_eq!(t.r.mods.len(), 3);
+        t.abrir("steam://b", "Jogo B");
+        a.andamento = Some(crate::nexus::Andamento { id: 9, ..Default::default() });
+        t.receber(a);
+        assert!(t.r.mods.is_empty() && t.r.dominio.is_empty() && t.r.jogo == "Jogo B" && t.r.procurando);
+        assert!(t.r.andamento.is_some(), "a instalação em curso continua à vista");
+        // O A não instala nada; com uma instalação em curso, dois apertos a cancelam.
+        let aperta = Entrada { accept: true, ..Default::default() };
+        t.entrada(aperta, || None);
+        assert!(t.pedidos.is_empty() && t.cancelar);
+        t.entrada(Entrada { down: 1, ..Default::default() }, || None);
+        assert!(!t.cancelar, "andar desarma");
+        t.entrada(aperta, || None);
+        t.entrada(aperta, || None);
+        assert_eq!(t.pedidos, vec![Pedido::Cancelar]);
+    }
+
+    #[test]
+    fn a_pagina_seguinte_espera_a_lista_da_ordem_que_vale() {
+        let mut t = tela(PAGINA, 100);
+        t.entrada(Entrada { ordem_depois: true, ..Default::default() }, || None);
+        t.pedidos.clear();
+        // Ainda é a lista da ordem anterior: descer nela não pede a página da nova.
+        let desce = Entrada { pagina_abaixo: true, ..Default::default() };
+        for _ in 0..6 { t.entrada(desce, || None); }
+        assert!(t.pedidos.is_empty());
+        t.r.lista_de.1 = Ordem::Downloads;
+        t.entrada(desce, || None);
+        assert_eq!(t.pedidos.len(), 1);
+        // O site não tem mais nada, apesar do total: para de pedir.
+        let mut t = tela(12, 13);
+        t.r.acabou = true;
+        for _ in 0..5 { t.entrada(desce, || None); }
+        assert!(t.pedidos.is_empty());
+    }
+
+    #[test]
+    fn a_versao_nova_e_a_da_pagina_e_nao_a_do_arquivo() {
+        let m = |v: &str| Mod { versao: v.into(), ..Default::default() };
+        let i = |versao: &str, pagina: &str| crate::nexus::Instalado { versao: versao.into(), pagina: pagina.into(), ..Default::default() };
+        assert!(!tem_versao_nova(&i("1.0", ""), &m("v1.0.0")));
+        assert!(!tem_versao_nova(&i("3", "2.5"), &m("2.5")), "o arquivo diz outra coisa, a página não mudou");
+        assert!(tem_versao_nova(&i("3", "2.5"), &m("2.6")));
+        assert!(tem_versao_nova(&i("1.0", ""), &m("1.1")));
+        assert!(!tem_versao_nova(&i("1.0", "1.0"), &m("")));
+    }
+
+    #[test]
+    fn a_galeria_que_veio_vazia_se_pede_de_novo() {
+        let mut t = tela(1, 1);
+        t.r.fotos.insert(1, Vec::new());
+        t.entrada(Entrada { right: 1, ..Default::default() }, || None);
+        assert_eq!(std::mem::take(&mut t.pedidos), vec![Pedido::Fotos(1)]);
+        // Menos a de mod 18+ sem login: ali o que falta é entrar no site.
+        t.r.mods[0].adulto = true;
+        t.entrada(Entrada { right: 1, ..Default::default() }, || None);
+        assert!(t.pedidos.is_empty() && t.aviso.contains("MENU"));
     }
 
     #[test]

@@ -8291,6 +8291,7 @@ dependencies = [
  "cpal",
  "davey",
  "embed-resource",
+ "flate2",
  "futures-util",
  "hmac 0.12.1",
  "libsqlite3-sys",

@@ -109,9 +109,6 @@ pub struct Library {
     /// O console do jogo ("PlayStation 2", "Nintendo Switch"), vazio nos de PC. É o que
     /// manda o jogo do catálogo para a aba Clássicos e o que o filtro de console dela lê.
     pub plataforma: Vec<&'static str>,
-    /// O cartão de console que também tem versão de PC nas fontes (Half-Life 2, Hades II):
-    /// aparece nos Clássicos e no Catálogo.
-    pub tambem_pc: Vec<bool>,
     /// O jogo na Steam (zero: não sei). É por ele que as listas (`listas.rs`) acham o jogo.
     pub appid: Vec<u32>,
     /// Quanto o jogo vale na ordem escolhida para o Catálogo, e o número que a capa mostra
@@ -141,7 +138,7 @@ pub fn console_do_codigo(codigo: &str) -> &'static str {
     match c.as_str() {
         "" | "pc" | "windows" => "",
         "ns" | "switch" => "Nintendo Switch",
-        "ns2" => "Nintendo Switch 2",
+        "ns2" | "switch2" => "Nintendo Switch 2",
         "ps1" | "psx" => "PlayStation",
         "ps2" => "PlayStation 2",
         "ps3" => "PlayStation 3",
@@ -149,22 +146,26 @@ pub fn console_do_codigo(codigo: &str) -> &'static str {
         "ps5" => "PlayStation 5",
         "psp" | "psx_psp" => "PSP",
         "psv" | "vita" => "PS Vita",
-        "x360" | "xbox 360" => "Xbox 360",
+        "x360" | "xbox360" | "xbox 360" => "Xbox 360",
         "xbox" => "Xbox",
+        "xone" | "xbo" => "Xbox One",
         "wii" => "Wii",
         "wiiu" => "Wii U",
-        "gc" | "gamecube" => "GameCube",
+        "gc" | "ngc" | "gamecube" => "GameCube",
         "nds" => "Nintendo DS",
-        "3ds" => "Nintendo 3DS",
+        "3ds" | "n3ds" => "Nintendo 3DS",
         "dc" | "dreamcast" => "Dreamcast",
         "n64" => "Nintendo 64",
         "snes" => "Super Nintendo",
         "nes" => "NES",
         "gba" => "Game Boy Advance",
-        "gb/gbc" | "gb" | "gbc" => "Game Boy",
+        // Cada um no seu, como nos emuladores: o instalado de Game Boy Color ficava num
+        // filtro, e o mesmo jogo nas fontes, no do Game Boy.
+        "gb/gbc" | "gb" => "Game Boy",
+        "gbc" => "Game Boy Color",
         "3do" | "3do m2" => "3DO",
         "mame" | "arcade" | "hyperspin" => "Arcade",
-        "sega mega drive/genesis" | "genesis" | "megadrive" => "Mega Drive",
+        "sega mega drive/genesis" | "genesis" | "megadrive" | "md" => "Mega Drive",
         "sega saturn" | "saturn" => "Sega Saturn",
         "sega cd/mega cd" | "sega cd" => "Sega CD",
         "sega game gear" => "Game Gear",
@@ -172,9 +173,17 @@ pub fn console_do_codigo(codigo: &str) -> &'static str {
         "sega sg-1000" => "SG-1000",
         "atari 2600" => "Atari 2600",
         "atari jaguar" => "Atari Jaguar",
-        "turbografx" | "nec pce" | "nec pc engine cd-turbografx-cd" => "PC Engine",
+        "turbografx" | "nec pce" => "PC Engine",
+        "nec pc engine cd-turbografx-cd" => "PC Engine CD",
         _ => "Outros consoles",
     }
+}
+
+/// Console de agora: o jogo de mesmo nome na Steam é o mesmo jogo, e a arte em pé da loja
+/// serve. Nos de antes não: o "God of War" do PS2 não é o de 2018, e o "Dead Space" do PS3
+/// não é o refeito em 2023.
+pub fn console_de_agora(console: &str) -> bool {
+    matches!(console, "PlayStation 4" | "PlayStation 5" | "Nintendo Switch" | "Nintendo Switch 2" | "Xbox One")
 }
 
 /// Nao ha download deste titulo. Escolhido fora da faixa 0..=100 de propósito:
@@ -195,7 +204,7 @@ impl Library {
         out.unlocked[n] = self.unlocked[i]; out.total[n] = self.total[i];
         out.cover[n] = self.cover[i]; out.baixando[n] = self.baixando[i];
         out.set_cover_key(n, self.cover_key(i)); out.set_target(n, self.target(i));
-        out.plataforma[n] = self.plataforma[i]; out.tambem_pc[n] = self.tambem_pc[i];
+        out.plataforma[n] = self.plataforma[i];
         out.appid[n] = self.appid[i]; out.peso[n] = self.peso[i]; out.selo[n] = self.selo[i];
     }
     pub fn len(&self) -> usize {
@@ -224,7 +233,6 @@ impl Library {
         self.target_span.clear();
         self.baixando.clear();
         self.plataforma.clear();
-        self.tambem_pc.clear();
         self.appid.clear();
         self.peso.clear();
         self.selo.clear();
@@ -249,7 +257,6 @@ impl Library {
         self.target_span.push((0, 0));
         self.baixando.push(SEM_DOWNLOAD);
         self.plataforma.push("");
-        self.tambem_pc.push(false);
         self.appid.push(if source == Source::Steam { title_id as u32 } else { 0 });
         self.peso.push(0);
         self.selo.push(0);
@@ -315,12 +322,13 @@ impl Library {
                     || self.title(i).to_ascii_lowercase().contains(&needle);
                 /* A biblioteca reúne instalações; o catálogo só entra na sua aba. O JOGO DE
                  * CONSOLE DAS FONTES vai para os Clássicos, junto dos de emulador: o Catálogo
-                 * fica com os de PC. O que saiu para os dois aparece nos dois. */
+                 * fica com os de PC. O que saiu para os dois tem um cartão em cada um, com a
+                 * capa e as opções de download daquela versão (ver `sources::group_by_game`). */
                 let console_do_jogo = self.plataforma[i];
                 let by_source = match source {
                     None => self.source[i] != Source::Catalogue,
                     Some(Source::Classics) => self.source[i] == Source::Classics || (self.source[i] == Source::Catalogue && !console_do_jogo.is_empty()),
-                    Some(Source::Catalogue) => self.source[i] == Source::Catalogue && (console_do_jogo.is_empty() || self.tambem_pc[i]),
+                    Some(Source::Catalogue) => self.source[i] == Source::Catalogue && console_do_jogo.is_empty(),
                     Some(wanted) => self.source[i] == wanted,
                 };
                 let by_console = console.is_none_or(|c| console_do_jogo == c);
@@ -598,11 +606,6 @@ mod consoles {
         assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Catalogue), None)), vec![pc]);
         assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Classics), None)), vec![ps2, ns, rom]);
         assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Classics), Some("PlayStation 2"))), vec![ps2, rom]);
-        // O de Switch que também tem versão de PC está nos dois lugares.
-        lib.tambem_pc[ns] = true;
-        assert_eq!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Catalogue), None)).len(), 2);
-        assert!(ids(lib.filtered(&ordem, "", Mode::All, Some(Source::Classics), None)).contains(&ns));
-        lib.tambem_pc[ns] = false;
         // A ordem escolhida vale só para o Catálogo; empate e quem não tem o dado, de A a Z.
         let abc = [lib.push("Abzu", Source::Catalogue, 0, 0), lib.push("Braid", Source::Catalogue, 0, 0)];
         lib.peso[pc] = 7;
@@ -621,5 +624,16 @@ mod consoles {
         assert_eq!(console_do_codigo("psx_psp"), "PSP");
         assert_eq!(console_do_codigo("Sega Mega Drive/Genesis"), "Mega Drive");
         assert_eq!(console_do_codigo("Tiger Gizmondo"), "Outros consoles");
+        assert_eq!((console_do_codigo("gb"), console_do_codigo("GBC")), ("Game Boy", "Game Boy Color"));
+        // Todo console dos emuladores e das fontes tem de ter o nome dele no LaunchBox: é dele
+        // que saem a capa e a ficha.
+        for s in crate::emulators::System::ALL {
+            assert!(crate::launchbox_fichas::plataforma_do_codigo(s.label()).is_some(), "{}", s.label());
+        }
+        for c in ["ns", "ns2", "ps1", "ps2", "ps3", "ps4", "ps5", "psp", "psx_psp", "psv", "x360", "xbox", "xone", "wii", "wiiu", "gc", "nds", "3ds",
+            "dc", "n64", "snes", "nes", "gba", "gb/gbc", "gb", "gbc", "3do", "mame", "sega mega drive/genesis", "sega saturn", "sega cd/mega cd",
+            "sega game gear", "sega master system", "sega sg-1000", "atari 2600", "atari jaguar", "turbografx", "nec pc engine cd-turbografx-cd"] {
+            assert!(crate::launchbox_fichas::plataforma_do_codigo(c).is_some(), "{c}");
+        }
     }
 }

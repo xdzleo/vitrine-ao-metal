@@ -42,8 +42,9 @@ pub fn refresh_home(ui: &mut UiState, lib: &Library, order: &[u32]) {
     ui.home_running = active.map_or(u32::MAX, |i| i as u32);
     // No tema Xbox a fileira é sempre a dos recentes: as outras listas são os grupos embaixo.
     let recentes = ui.prateleira == Prateleira::Recentes || ui.tema == crate::temas::Tema::Xbox;
-    ui.xbox_grupos = if ui.tema == crate::temas::Tema::Xbox { crate::xboxish::montar_grupos(ui, lib) } else { Vec::new() };
+    ui.xbox_grupos = if matches!(ui.tema, crate::temas::Tema::Xbox | crate::temas::Tema::Ps5ish) { crate::xboxish::montar_grupos(ui, lib) } else { Vec::new() };
     // No 360, os filtros do carrossel; o foco segue o jogo onde ele estiver.
+    ui.ps5.loja_em_destaque = crate::ps5_inicio::destaque_da_loja(ui, Some(lib));
     ui.x360_listas = if ui.tema == crate::temas::Tema::Xbox360 { crate::x360::montar_listas(lib, order) } else { Vec::new() };
     if ui.tema == crate::temas::Tema::Xbox360 { crate::x360::chegar(ui); }
     if let Some(i) = active.filter(|_| recentes) {
@@ -244,6 +245,8 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
     if nitida > 0.001 { list.arte_cheia(0., 0., w, art_h, nitida); }
     // Leitura: escuro à esquerda, desvanecendo até passar do meio; base fundindo no preto.
     list.ramp(0., 0., (w * 0.66).round(), art_h, alpha(ink, motion::mix(0.90, 0.45, c)), alpha(ink, 0.0), 0.);
+    // O alto também: numa arte branca, a hora, o nome e a bateria sumiam.
+    list.facho(0., 0., w, s(200.), alpha(ink, 0.78));
     let sombra = art_h * motion::mix(0.36, 0.52, c);
     list.shade(0., sombra, w, art_h - sombra + 1., alpha(ink, motion::mix(1., 0.92, c)), 0.);
     list.rect(0., art_h, w, h - art_h, ink, 0.);
@@ -1056,9 +1059,12 @@ pub fn draw(
             text(list, body, fim, s(40.) + (s(50.) - body.line_height) * 0.5, tag, tw + 1., glass::SOFT);
             if ui.avatar >= 0 {
                 list.icon(fim - s(62.), s(40.), s(50.), s(50.), ui.avatar as u32, s(25.));
+                fim -= s(62.);
             }
         }
     }
+    let marca = x + s(64.) + brand.measure("Tungsten") + s(40.);
+    outras_baterias(list, t, body, ui, fim - s(30.), marca, s(40.), s(50.), scale);
 
     match ui.console.page {
         // A Home e a troca de aplicativo têm tela própria: ver home e alternar.
@@ -1447,13 +1453,36 @@ mod tests {
     }
 }
 
-/// Largura da bateria do controle (pilha e "82%"); 0 sem controle GameSir ligado.
+/// Largura da bateria do controle (pilha e "82%"); 0 sem controle que conte a carga.
 /// `k` é o tamanho da pilha.
 fn bateria_w(f: &Font, ui: &UiState, scale: f32, k: f32) -> f32 {
     if ui.controle_bateria.is_none() {
         return 0.;
     }
-    ((26. + 3.) * k + 8.) * scale + f.measure(&ui.controle_bateria_txt)
+    pilha_w(f, &ui.controle_bateria_txt, scale, k)
+}
+
+fn pilha_w(f: &Font, txt: &str, scale: f32, k: f32) -> f32 {
+    ((26. + 3.) * k + 8.) * scale + f.measure(txt)
+}
+
+/// Os outros aparelhos sem fio, da direita (`fim`) para a esquerda até `limite`: "Mouse", a
+/// pilha e a carga. Quem está dormindo fica apagado; quem não cabe fica só nas Configurações.
+#[allow(clippy::too_many_arguments)]
+fn outras_baterias(list: &mut QuadList, t: &Theme, f: &Font, ui: &UiState, mut fim: f32, limite: f32, top: f32, h: f32, scale: f32) {
+    for i in ui.baterias.iter().filter(|i| i.tipo != crate::baterias::Tipo::Controle) {
+        let (txt, nome) = (i.texto(), i.tipo.nome());
+        let (nw, pw) = (f.measure(nome), pilha_w(f, &txt, scale, 0.8));
+        let x = fim - pw - 10. * scale - nw;
+        if x < limite {
+            return;
+        }
+        let (tinta, fraca) = if i.dormindo { (glass::FAINT, glass::FAINT) } else { (glass::TEXT, glass::SOFT) };
+        list.text_centered_y(f, x, top, h, nome, fraca);
+        let b = crate::bateria_controle::Bateria { porcento: i.porcento, carregando: i.carregando };
+        pilha(list, t, f, b, &txt, x + nw + 10. * scale, top, h, scale, 0.8, tinta, if i.dormindo { 1. } else { 0. });
+        fim = x - 28. * scale;
+    }
 }
 
 /// A pilha desenhada (contorno, polo e carga) e o "82%" ao lado. Verde carregando,
@@ -1461,6 +1490,12 @@ fn bateria_w(f: &Font, ui: &UiState, scale: f32, k: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn bateria(list: &mut QuadList, t: &Theme, f: &Font, ui: &UiState, x: f32, top: f32, h: f32, scale: f32, k: f32, ink: Color, calor: f32) {
     let Some(b) = ui.controle_bateria else { return };
+    pilha(list, t, f, b, &ui.controle_bateria_txt, x, top, h, scale, k, ink, calor);
+}
+
+/// `calor` acima de meio tira o verde e o vermelho: a pilha inteira fica numa cor só.
+#[allow(clippy::too_many_arguments)]
+fn pilha(list: &mut QuadList, t: &Theme, f: &Font, b: crate::bateria_controle::Bateria, txt: &str, x: f32, top: f32, h: f32, scale: f32, k: f32, ink: Color, calor: f32) {
     let s = |v: f32| v * scale;
     let (bw, bh) = (s(26. * k), s(13. * k));
     let y = (top + (h - bh) * 0.5).round();
@@ -1473,7 +1508,7 @@ fn bateria(list: &mut QuadList, t: &Theme, f: &Font, ui: &UiState, x: f32, top: 
     list.rect(x + bw - l, y, l, bh, rim, 0.);
     list.rect(x + bw, y + bh * 0.3, s(3. * k), bh * 0.4, rim, s(1.));
     // Por cima da brasa do foco, o estado fica na tinta: verde ou vermelho ali não se lê.
-    let estado = |cor: Color| if calor > 0.5 { glass::TINTA } else { cor };
+    let estado = |cor: Color| if calor > 0.5 { ink } else { cor };
     let fill = if b.carregando { estado(t.green) } else if b.porcento <= 20 { estado(t.red) } else { ink };
     let inner = bw - l * 2. - s(2.);
     let cheio = (inner * b.porcento.min(100) as f32 / 100.).max(if b.porcento > 0 { s(2.) } else { 0. });
@@ -1481,5 +1516,5 @@ fn bateria(list: &mut QuadList, t: &Theme, f: &Font, ui: &UiState, x: f32, top: 
         list.rect(x + l + s(1.), y + l + s(1.), cheio, bh - l * 2. - s(2.), fill, s(1.));
     }
     let cor = fill;
-    list.text_centered_y(f, x + bw + s(3. * k) + s(8.), top, h, &ui.controle_bateria_txt, cor);
+    list.text_centered_y(f, x + bw + s(3. * k) + s(8.), top, h, txt, cor);
 }

@@ -49,6 +49,8 @@ pub enum Pedido {
 /// A ação de quando a cópia falta e as fontes do Catálogo a têm.
 pub const BAIXAR: &str = "Baixar o jogo";
 const ONDE: &str = "Dizer onde está a cópia";
+/// A cópia está dada, e o port ainda pede outra coisa (a atualização, o segundo disco, as chaves).
+const OUTRO: &str = "Dizer onde está o que falta";
 /// Só o jogo falta num port já instalado: a cópia vai para a pasta em que ele a espera.
 const PREPARAR: &str = "Preparar o jogo";
 /// O port instalado que ainda não recebeu a cópia e a pede na janela dele.
@@ -67,8 +69,11 @@ pub fn situacao(l: &Linha) -> (String, Color) {
         };
         return (texto, layout_accent());
     }
-    if !l.erro.is_empty() && !l.instalado() {
+    if !l.erro.is_empty() && !l.instalado() && !l.cancelada() {
         return ("Falhou".into(), glass::DANGER);
+    }
+    if sem_a_copia(l) {
+        return ("Falta a cópia".into(), glass::SOFT);
     }
     // O port está na pasta e o jogo não: dizer "Instalado" aqui é o que parecia mentira.
     if l.instalado() && l.falta_jogo {
@@ -89,6 +94,9 @@ pub fn situacao(l: &Linha) -> (String, Color) {
     if l.copia.is_empty() && l.precisa_copia {
         return ("Falta a cópia".into(), glass::SOFT);
     }
+    if l.precisa_copia && !l.falta_arquivo.is_empty() {
+        return ("Falta um arquivo".into(), glass::SOFT);
+    }
     ("Pronto para instalar".into(), glass::TEXT)
 }
 
@@ -96,10 +104,17 @@ fn layout_accent() -> Color {
     crate::layout::HOME_ACCENT
 }
 
+/// Instalado, mas a cópia que o jogo lê a cada abertura não está mais onde estava.
+fn sem_a_copia(l: &Linha) -> bool {
+    l.instalado() && l.joga_com_copia && l.copia.is_empty()
+}
+
 /// O que o A faz na linha, para o painel e o rodapé.
 pub fn acao(l: &Linha) -> &'static str {
     if l.construindo {
         ""
+    } else if sem_a_copia(l) {
+        ONDE
     } else if l.instalado() && l.falta_jogo && l.espera_arquivos && l.copia.is_empty() {
         // A pasta do jogo está vazia e não há cópia: não há o que jogar ainda.
         ONDE
@@ -115,7 +130,9 @@ pub fn acao(l: &Linha) -> &'static str {
     } else if l.sem_manifesto || l.sem_windows {
         ""
     } else if l.copia.is_empty() && l.precisa_copia {
-        "Dizer onde está a cópia"
+        ONDE
+    } else if l.precisa_copia && !l.falta_arquivo.is_empty() {
+        OUTRO
     } else {
         "Instalar"
     }
@@ -124,12 +141,12 @@ pub fn acao(l: &Linha) -> &'static str {
 /// As fontes têm a cópia deste port, e ele ainda não tem uma? (As ofertas são as da linha
 /// em foco: quem as procura é o laço, a cada troca de foco.)
 fn ha_ofertas(ui: &UiState, l: &Linha) -> bool {
-    l.copia.is_empty() && (!l.instalado() || l.falta_jogo) && !ui.recomp_ofertas.is_empty() && em_foco(ui).is_some_and(|f| f.chave == l.chave)
+    l.copia.is_empty() && (!l.instalado() || l.falta_jogo || sem_a_copia(l)) && !ui.recomp_ofertas.is_empty() && em_foco(ui).is_some_and(|f| f.chave == l.chave)
 }
 
 /// O jogo deste port está na fila de downloads, a caminho.
 fn esperando(ui: &UiState, l: &Linha) -> bool {
-    l.copia.is_empty() && !l.construindo && (!l.instalado() || l.falta_jogo) && ui.recomp_esperando.contains(&l.chave)
+    l.copia.is_empty() && !l.construindo && (!l.instalado() || l.falta_jogo || sem_a_copia(l)) && ui.recomp_esperando.contains(&l.chave)
 }
 
 /// A ação do A nesta linha, contando com as fontes: baixar o jogo em vez de digitar o caminho.
@@ -148,9 +165,34 @@ pub fn situacao_em(ui: &UiState, l: &Linha) -> (String, Color) {
     situacao(l)
 }
 
-/// Dá para trocar a cópia deste port: ele usa uma, e ela é dita antes de instalar.
-fn troca_copia(l: &Linha) -> bool {
-    l.precisa_copia || !l.copia.is_empty()
+/// O que o Y faz na confirmação. O port com instalador próprio pode já estar instalado, em outra
+/// pasta: é ali que a pessoa diz onde (o mesmo campo aceita o caminho da cópia).
+fn no_y(l: &Linha) -> Option<&'static str> {
+    if l.modo == Modo::Instalador && !l.instalado() { Some("Já instalei: dizer onde") }
+    else if l.precisa_copia || !l.copia.is_empty() { Some("Trocar a cópia") }
+    else { None }
+}
+
+/// Abre o teclado para a pessoa dizer um caminho deste port.
+fn pedir_caminho(ui: &mut UiState, chave: &str, texto: String) {
+    ui.recomp_alvo = chave.to_string();
+    ui.recomp_caminho = texto;
+    ui.keyboard = Some(crate::layout::Keyboard::new(crate::layout::Typing::RecompCaminho));
+}
+
+/// O título do teclado: o que este caminho é.
+pub fn titulo_do_caminho(ui: &UiState) -> &'static str {
+    match ui.recomp.jogos.iter().find(|l| l.chave == ui.recomp_alvo) {
+        Some(l) if l.modo == Modo::Instalador && !l.instalado() => "Onde o jogo foi instalado, ou a sua cópia dele",
+        Some(l) if !l.instalado() && !l.copia.is_empty() && !l.falta_arquivo.is_empty() => "Onde está o arquivo que falta",
+        _ => "Onde está a sua cópia do jogo",
+    }
+}
+
+/// O port da folha aberta, se ainda é o que está em foco (a lista muda de ordem sozinha quando uma
+/// instalação termina ou o catálogo chega).
+fn da_folha(ui: &UiState) -> Option<Linha> {
+    em_foco(ui).filter(|l| ui.recomp_alvo.is_empty() || ui.recomp_alvo == l.chave).cloned()
 }
 
 /// Os filtros da aba, com quantos ports cada um tem: tudo, os instalados e as plataformas
@@ -254,7 +296,7 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
         return true;
     }
     if ui.recomp_baixar {
-        let foco = em_foco(ui).cloned();
+        let foco = da_folha(ui);
         let n = ui.recomp_ofertas.len();
         let Some(l) = foco.filter(|_| n > 0) else {
             ui.recomp_baixar = false;
@@ -270,14 +312,17 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
         } else if e.y {
             // Já tem a cópia: diz onde ela está, como antes.
             ui.recomp_baixar = false;
-            ui.recomp_caminho.clear();
-            ui.keyboard = Some(crate::layout::Keyboard::new(crate::layout::Typing::RecompCaminho));
+            pedir_caminho(ui, &l.chave, String::new());
         }
         return true;
     }
     if ui.recomp_aviso {
-        let foco = em_foco(ui).cloned();
-        if e.back {
+        let foco = da_folha(ui);
+        if e.back || foco.is_none() {
+            ui.recomp_aviso = false;
+        } else if let Some(l) = foco.as_ref().filter(|l| e.x && l.atualizar()) {
+            // Atualizar não é obrigatório: sem internet, ou com pressa, a versão instalada abre.
+            ui.recomp_pedido = Some(Pedido::Jogar(l.chave.clone()));
             ui.recomp_aviso = false;
         } else if e.x && foco.as_ref().is_some_and(|l| ha_ofertas(ui, l)) {
             // O jogo pede a cópia no menu dele: dá para já deixá-la baixando.
@@ -289,11 +334,11 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
                 ui.recomp_pedido = Some(Pedido::Construir(l.chave));
             }
             ui.recomp_aviso = false;
-        } else if e.y && foco.as_ref().is_some_and(troca_copia) {
+        } else if let Some(l) = foco.filter(|l| e.y && no_y(l).is_some()) {
             // Trocar a cópia antes de instalar: a confirmação mostra qual vai ser usada.
-            ui.recomp_caminho = foco.map(|l| l.copia).unwrap_or_default();
             ui.recomp_aviso = false;
-            ui.keyboard = Some(crate::layout::Keyboard::new(crate::layout::Typing::RecompCaminho));
+            let texto = if l.modo == Modo::Instalador { String::new() } else { l.copia.clone() };
+            pedir_caminho(ui, &l.chave, texto);
         }
         return true;
     }
@@ -343,17 +388,18 @@ pub fn entrada(ui: &mut UiState, e: Entrada) -> bool {
     if e.accept {
         match acao_em(ui, &l) {
             BAIXAR => {
+                ui.recomp_alvo = l.chave.clone();
                 ui.recomp_baixar = true;
                 ui.recomp_oferta = 0;
             }
             "Jogar" | ABRIR => ui.recomp_pedido = Some(Pedido::Jogar(l.chave.clone())),
-            "Instalar" | "Atualizar" => ui.recomp_aviso = true,
+            "Instalar" | "Atualizar" => {
+                ui.recomp_alvo = l.chave.clone();
+                ui.recomp_aviso = true;
+            }
             // Só o jogo falta: sem confirmação, nada é baixado de novo.
             PREPARAR => ui.recomp_pedido = Some(Pedido::Construir(l.chave.clone())),
-            "Dizer onde está a cópia" => {
-                ui.recomp_caminho.clear();
-                ui.keyboard = Some(crate::layout::Keyboard::new(crate::layout::Typing::RecompCaminho));
-            }
+            ONDE | OUTRO => pedir_caminho(ui, &l.chave, String::new()),
             _ => {}
         }
     }
@@ -383,10 +429,7 @@ pub fn legendas(ui: &UiState) -> String {
         return "[A] Baixar e instalar   [DPAD] Escolher   [Y] Já tenho a cópia   [B] Cancelar".into();
     }
     if ui.recomp_aviso {
-        let trocar = if em_foco(ui).is_some_and(troca_copia) { "   [Y] Trocar a cópia" } else { "" };
-        let baixar = if em_foco(ui).is_some_and(|l| ha_ofertas(ui, l)) { "   [X] Baixar o jogo" } else { "" };
-        let verbo = if em_foco(ui).is_some_and(|l| l.atualizar()) { "Atualizar" } else { "Instalar" };
-        return format!("[A] {verbo}{trocar}{baixar}   [B] Cancelar");
+        return em_foco(ui).map(|l| botoes_do_aviso(ui, l)).unwrap_or_else(|| "[B] Cancelar".into());
     }
     let mut s = String::new();
     if let Some(l) = em_foco(ui) {
@@ -409,6 +452,13 @@ pub fn legendas(ui: &UiState) -> String {
         s.push_str("[X] Atualizar o catálogo");
     }
     s.trim_end().to_string()
+}
+
+/// Os botões da confirmação.
+fn botoes_do_aviso(ui: &UiState, l: &Linha) -> String {
+    let y = no_y(l).map(|t| format!("   [Y] {t}")).unwrap_or_default();
+    let x = if l.atualizar() { "   [X] Jogar sem atualizar" } else if ha_ofertas(ui, l) { "   [X] Baixar o jogo" } else { "" };
+    format!("[A] {}{x}{y}   [B] Cancelar", if l.atualizar() { "Atualizar" } else { "Instalar" })
 }
 
 fn milhares(n: usize) -> String {
@@ -465,7 +515,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
     let resumo = if r.jogos.is_empty() {
         if r.carregando { "Lendo os catálogos…".to_string() } else { "Catálogo vazio".to_string() }
     } else {
-        format!("{} ports · {} instalados{}", milhares(r.jogos.len()), instalados, if r.carregando { " · atualizando o catálogo…" } else { "" })
+        format!("{} ports · {} {}{}", milhares(r.jogos.len()), instalados, if instalados == 1 { "instalado" } else { "instalados" }, if r.carregando { " · atualizando o catálogo…" } else { "" })
     };
     // Uma linha: o filtro à esquerda, com a busca; o resumo e o aviso à direita.
     let filtro = if ui.recomp_filtro.is_empty() { "Todas as plataformas" } else { ui.recomp_filtro.as_str() };
@@ -592,6 +642,8 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         format!("{} ({})", l.copia, l.origem)
     } else if esperando(ui, l) {
         "Baixando das suas fontes · acompanhe em Downloads".to_string()
+    } else if !l.copia_sumiu.is_empty() {
+        format!("Não está mais em {}{}", l.copia_sumiu, if acao(l) == ONDE { " · aperte A para dizer onde está" } else { "" })
     } else if ha_ofertas(ui, l) {
         let n = ui.recomp_ofertas.len();
         format!("Não achada · as suas fontes têm {n} {}", if n == 1 { "opção para baixar" } else { "opções para baixar" })
@@ -632,6 +684,11 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         }
         y += 6.0 * s;
     }
+    if !l.falta_arquivo.is_empty() && !l.instalado() {
+        campo(list, &mut y, "Ainda falta", &l.falta_arquivo, glass::TEXT, 2);
+    }
+    let outros = l.arquivos.iter().map(|(r, p)| format!("{r}: {}", std::path::Path::new(p).file_name().map(|n| n.to_string_lossy()).unwrap_or_default())).collect::<Vec<_>>().join(" · ");
+    campo(list, &mut y, "Também dado", &outros, glass::SOFT, 2);
     // O que a pessoa faz à mão antes de jogar, como o RecompLauncher mostra na página do jogo.
     let passos = l.passos.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join("  ");
     campo(list, &mut y, "Antes de jogar", &passos, glass::SOFT, 4);
@@ -665,7 +722,7 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         folha_ajustes(list, atlas, fonts, folha, f, height);
     } else if ui.recomp_baixar && !ui.recomp_ofertas.is_empty() {
         folha_baixar(list, atlas, fonts, ui, l, f, height);
-    } else if ui.recomp_aviso {
+    } else if ui.recomp_aviso && da_folha(ui).is_some() {
         aviso(list, atlas, fonts, ui, l, f, height);
     }
 }
@@ -822,7 +879,9 @@ fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &
         "Os arquivos do jogo vêm da sua cópia, escolhida no menu do jogo na primeira abertura.".to_string()
     };
     // A altura é a do texto: a folha não sobra vazia embaixo de um aviso curto.
-    let partes: Vec<Vec<String>> = [o_que, detalhe, copia].iter().filter(|p| !p.is_empty()).map(|p| body.wrap(p, pw, 3).into_iter().map(|l| l.to_string()).collect()).collect();
+    // As ferramentas de terceiros que o preparo só baixa com o aceite da licença.
+    let aceites = if l.modo == Modo::Preparo && !l.aceites.is_empty() { format!("Ao instalar, você aceita baixar: {}.", l.aceites.join(", ")) } else { String::new() };
+    let partes: Vec<Vec<String>> = [o_que, detalhe, copia, aceites].iter().filter(|p| !p.is_empty()).map(|p| body.wrap(p, pw, 3).into_iter().map(|l| l.to_string()).collect()).collect();
     let texto_h: f32 = partes.iter().map(|p| p.len() as f32 * (body.line_height + 2.0 * s) + 12.0 * s).sum();
     let h = 44.0 * s + title.line_height + 22.0 * s + texto_h + 34.0 * s + body.line_height + 44.0 * s;
     let x = f.x + (f.w - w) * 0.5;
@@ -839,9 +898,7 @@ fn aviso(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &
         }
         ty += 12.0 * s;
     }
-    let trocar = if troca_copia(l) { "   [Y] Trocar a cópia" } else { "" };
-    let baixar = if ha_ofertas(ui, l) { "   [X] Baixar o jogo" } else { "" };
-    list.prompt(body, ui, px, y + h - 44.0 * s - body.line_height, &format!("[A] {verbo}{trocar}{baixar}   [B] Cancelar"), glass::TEXT);
+    list.prompt(body, ui, px, y + h - 44.0 * s - body.line_height, &botoes_do_aviso(ui, l), glass::TEXT);
 }
 
 #[cfg(test)]
@@ -952,6 +1009,56 @@ mod tests {
         ui.recomp.jogos[0].construindo = true;
         entrada(&mut ui, Entrada { x: true, ..Default::default() });
         assert_eq!(ui.recomp_pedido, Some(Pedido::Cancelar("sp00nznet/racer".into())));
+    }
+
+    /// A lista muda de ordem com a confirmação aberta: o A não instala o port que caiu no lugar.
+    #[test]
+    fn a_confirmacao_e_do_port_que_a_abriu() {
+        let mut ui = UiState::default();
+        let outro = Linha { chave: "outro".into(), ..linha() };
+        ui.recomp.jogos = vec![linha(), outro];
+        entrada(&mut ui, a());
+        assert!(ui.recomp_aviso && ui.recomp_alvo == "sp00nznet/racer");
+        ui.recomp.jogos.swap(0, 1);
+        entrada(&mut ui, a());
+        assert!(ui.recomp_pedido.is_none() && !ui.recomp_aviso, "a folha era de outro port");
+    }
+
+    #[test]
+    fn o_que_falta_a_copia_que_sumiu_e_o_instalador() {
+        // A cópia está dada e ainda falta a atualização.
+        let mut l = Linha { falta_arquivo: "A atualização 1.1".into(), ..linha() };
+        assert_eq!((situacao(&l).0.as_str(), acao(&l)), ("Falta um arquivo", OUTRO));
+        let mut ui = UiState::default();
+        ui.recomp.jogos = vec![l.clone()];
+        entrada(&mut ui, a());
+        assert!(ui.keyboard.is_some() && ui.recomp_caminho.is_empty() && ui.recomp_alvo == l.chave);
+        // Instalado, e a cópia que o jogo abre saiu do lugar.
+        l = Linha { construido: "v0.4.0".into(), jogar: vec![("x".into(), "x.exe".into())], joga_com_copia: true, copia: String::new(), ..linha() };
+        assert_eq!((situacao(&l).0.as_str(), acao(&l)), ("Falta a cópia", ONDE));
+        l.copia = "x.iso".into();
+        assert_eq!(acao(&l), "Jogar");
+        // Há versão nova: dá para jogar a que está instalada.
+        l.tag = "v9".into();
+        ui = UiState::default();
+        ui.recomp.jogos = vec![l.clone()];
+        entrada(&mut ui, a());
+        assert!(legendas(&ui).contains("[X] Jogar sem atualizar"));
+        entrada(&mut ui, Entrada { x: true, ..Default::default() });
+        assert_eq!(ui.recomp_pedido, Some(Pedido::Jogar(l.chave.clone())));
+        // O instalador do projeto já rodou por fora: a confirmação tem onde dizer.
+        let i = Linha { modo: Modo::Instalador, precisa_copia: false, ..linha() };
+        ui = UiState::default();
+        ui.recomp.jogos = vec![i];
+        entrada(&mut ui, a());
+        assert!(legendas(&ui).contains("[Y] Já instalei: dizer onde"));
+        entrada(&mut ui, Entrada { y: true, ..Default::default() });
+        assert!(ui.keyboard.is_some() && ui.recomp_caminho.is_empty());
+        // Cancelada não é falha.
+        let mut c = Linha { erro: "Instalação cancelada.".into(), ..linha() };
+        assert_eq!(situacao(&c).0, "Pronto para instalar");
+        c.erro = "deu ruim".into();
+        assert_eq!(situacao(&c).0, "Falhou");
     }
 
     #[test]

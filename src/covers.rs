@@ -1041,4 +1041,16 @@ mod tests {
         assert_eq!(pedidos.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// O Nexus manda a miniatura em WebP, com `.png` no nome: `cargo test -- --ignored miniatura_do_nexus`.
+    #[test]
+    #[ignore = "usa a internet"]
+    fn miniatura_do_nexus_ao_vivo() {
+        let _com = ImageCom::new();
+        let dir = pasta_de_teste("capas-nexus");
+        let lista: Vec<String> = ["310/310-1546528102-726872281.png", "332/332-1552870910-1630737852.png", "28-4-1466246391.jpg"].iter()
+            .map(|a| format!("https://staticdelivery.nexusmods.com/mods/1392/images/thumbnails/{a}")).collect();
+        assert_eq!(baixar_capas(&lista, &dir), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

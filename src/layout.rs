@@ -147,6 +147,9 @@ pub fn alvos_montagem() -> u64 {
     MONTAGEM.with(std::cell::Cell::get)
 }
 
+/// O que o shader lê em `params.w` para cada vaga da mídia (1, 2 e 3 são outras texturas).
+const VAGAS: [f32; 2] = [0.0, 4.0];
+
 pub struct QuadList<'a> {
     slots: &'a mut [Quad],
     len: usize,
@@ -165,6 +168,25 @@ pub struct QuadList<'a> {
     tema: crate::temas::Tema,
     /// A escala da tela no tema Xbox, para os cantos e o foco dele; 0 fora dele.
     xbox: f32,
+    /// A escala da tela no tema PS5ish, para o foco e o fundo dele; 0 fora dele.
+    ps5: f32,
+    /// A mídia na placa e quanto dela já entrou por cima da anterior (1: só ela).
+    midia: Midia,
+    midia_entrou: f32,
+}
+
+/// As duas vagas da mídia na placa (ver `midia::Palco`): a que está na tela e a proporção
+/// da imagem de cada uma.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Midia {
+    pub vaga: usize,
+    pub aspecto: [f32; 2],
+}
+
+impl Default for Midia {
+    fn default() -> Self {
+        Self { vaga: 0, aspecto: [16.0 / 9.0; 2] }
+    }
 }
 
 impl<'a> QuadList<'a> {
@@ -286,12 +308,15 @@ impl<'a> QuadList<'a> {
             slots,
             len: 0,
             dropped: 0,
+            midia: Midia::default(),
+            midia_entrou: 1.0,
             clip_grid: false,
             clip_band: [-1.0e9, 1.0e9],
             clip_feather: [0.0; 2],
             forma: 0.0,
             tema: Default::default(),
             xbox: 0.0,
+            ps5: 0.0,
         }
     }
 
@@ -374,6 +399,24 @@ impl<'a> QuadList<'a> {
             self.dropped += 1;
             return;
         }
+        /* O FOCO DO PS5 é a moldura de luz por fora da linha, com a letra branca, e não uma
+         * chapa: a brasa cheia do tamanho de um botão vira um véu claro mais o anel. */
+        let lado = 40.0 * self.ps5;
+        if self.ps5 > 0.0 && self.tema == crate::temas::Tema::Ps5ish && quad.params[2] == mode::SOLID && quad.rect[2] > lado && quad.rect[3] > lado
+            && quad.fill[3] > 0.6 && quad.fill[0] > 0.34 && crate::temas::da_brasa(quad.fill) {
+            let calor = ((quad.fill[0] - 0.30) / 0.70).clamp(0.0, 1.0) * quad.fill[3];
+            let redondo = (quad.rect[2] - quad.rect[3]).abs() <= 1.0 && quad.params[0] >= quad.rect[2] * 0.45;
+            let f = 4.0 * self.ps5;
+            let raio = if redondo { quad.params[0] } else { quad.params[0].min(8.0 * self.ps5) };
+            quad.fill = [1.0, 1.0, 1.0, 0.09 * calor];
+            quad.border = TRANSPARENT;
+            quad.params[0] = raio;
+            quad.params[1] = 0.0;
+            let [x, y, w, h] = quad.rect;
+            self.push(Quad { rect: [x, y, w, h], ..quad });
+            self.anel(x - f, y - f, w + f * 2.0, h + f * 2.0, raio + f, (3.0 * self.ps5).max(1.5), 1.05, calor);
+            return;
+        }
         if self.tema != crate::temas::Tema::Tungsten && matches!(quad.params[2], mode::SOLID | mode::GLYPH | mode::SHADE | mode::RAMP | mode::GLASS | mode::GLOW | mode::BACKDROP) {
             let letra = quad.params[2] == mode::GLYPH;
             /* O FOCO DO XBOX é a chapa cinza com a borda verde, e não a chapa verde: a brasa
@@ -408,20 +451,64 @@ impl<'a> QuadList<'a> {
     pub fn com_tema(&mut self, tema: crate::temas::Tema) {
         self.tema = tema;
         self.xbox = if tema.estilo_xbox() { self.forma } else { 0.0 };
+        self.ps5 = if tema == crate::temas::Tema::Ps5ish { self.forma } else { 0.0 };
         if tema != crate::temas::Tema::Tungsten { self.forma = 0.0; }
     }
 
-    /// O anel de foco do PS5ish: a borda em degradê, girada em `angulo` (radianos). `meio` é
-    /// onde fica a segunda cor.
+    /// Qual mídia está na placa, e quanto dela já entrou por cima da anterior.
+    pub fn com_midia(&mut self, midia: Midia, entrou: f32) {
+        self.midia = midia;
+        self.midia_entrou = entrou;
+    }
+
+    /// O anel de foco do PS5: a luz corre pela borda num laço de 15 s (`tempo`, em segundos).
     #[allow(clippy::too_many_arguments)]
-    pub fn anel(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, traco: f32, angulo: f32, meio: f32, opacidade: f32) {
+    pub fn anel(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, traco: f32, tempo: f32, opacidade: f32) {
         self.push(Quad {
             rect: [x, y, w, h],
             fill: TRANSPARENT,
             border: [1.0, 1.0, 1.0, opacidade],
             params: [raio, traco, mode::SOLID, 1.0],
-            uv: [angulo, meio, 0.0, 0.0],
+            uv: [tempo, 0.0, tempo, 0.0],
         });
+    }
+
+    /// A luz que desce pela linha ou pelo cartão em foco. `tempo`: quantos segundos faltam (ou
+    /// passaram) para ela cruzar o meio da peça; `s` é a escala da tela.
+    #[allow(clippy::too_many_arguments)]
+    pub fn varrida(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, tempo: f32, s: f32) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill: [0.80, 0.96, 1.0, 0.115],
+            border: TRANSPARENT,
+            params: [raio, 0.0, mode::SOLID, 4.0],
+            uv: [tempo, s, tempo, s],
+        });
+    }
+
+    /// O cartão de um troféu do PS5. `taca`: 0 platina, 1 ouro, 2 prata, 3 bronze; mais 4,
+    /// ainda não obtido; 8, sem taça (o oculto).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cartao_de_trofeu(&mut self, x: f32, y: f32, w: f32, h: f32, raio: f32, taca: usize) {
+        self.push(Quad {
+            rect: [x, y, w, h],
+            fill: [1.0; 4],
+            border: TRANSPARENT,
+            params: [raio, taca as f32, mode::SOLID, 3.0],
+            uv: [0.0; 4],
+        });
+    }
+
+    /// Uma chapa lisa com os cantos só embaixo: o pé de um cartão.
+    pub fn fundo_do_cartao(&mut self, x: f32, y: f32, w: f32, h: f32, cor: Color, radius: f32) {
+        self.rect(x, y, w, (h - radius * 2.0).max(0.0) + radius, cor, 0.0);
+        self.rect(x, y + (h - radius * 2.0).max(0.0), w, radius * 2.0, cor, radius);
+    }
+
+    /// Um facho de luz: nasce em `y`, chega à força toda em `pico` e some em `fim`.
+    pub fn facho_da_taca(&mut self, x: f32, w: f32, [y, pico, fim]: [f32; 3], cor: Color) {
+        self.push(Quad { rect: [x, y, w, pico - y], fill: cor, border: TRANSPARENT, params: [0.0, 0.0, mode::SHADE, 0.0], uv: [0.0; 4] });
+        self.facho(x, pico, w, fim - pico, cor);
     }
 
     /// O clarão que varre a capa em foco: `frente` de 0 a 1.
@@ -440,6 +527,18 @@ impl<'a> QuadList<'a> {
     /// O fundo do PS5ish: o degradê em diagonal de `alto` (em cima, à direita) a `pe`.
     pub fn fundo_diagonal(&mut self, w: f32, h: f32, alto: Color, pe: Color) {
         self.push(Quad { rect: [0.0, 0.0, w, h], fill: alto, border: pe, params: [0.0, 0.0, mode::BACKDROP, 1.0], ..Default::default() });
+    }
+
+    /// O fundo das telas de sistema do PS5: o facho de luz que desce do canto.
+    pub fn fundo_de_luz(&mut self, w: f32, h: f32) {
+        self.push(Quad { rect: [0.0, 0.0, w, h], fill: [0.0, 0.0, 0.0, 1.0], params: [0.0, 0.0, mode::BACKDROP, 3.0], ..Default::default() });
+    }
+
+    /// O véu do centro de controle do PS5: preto embaixo, onde ficam os botões, e um pouco no alto.
+    /// `meio`: quanto do que está atrás sobra no meio da tela (0,455 no Início; com um jogo
+    /// aberto, tudo).
+    pub fn veu_de_controle(&mut self, w: f32, h: f32, meio: f32, opacidade: f32) {
+        self.push(Quad { rect: [0.0, 0.0, w, h], fill: [meio, 0.0, 0.0, opacidade], params: [0.0, 0.0, mode::BACKDROP, 4.0], ..Default::default() });
     }
 
     /// A vinheta radial do PS5ish por cima da arte.
@@ -563,6 +662,17 @@ impl<'a> QuadList<'a> {
         });
     }
 
+    /// Degradê até o canto de baixo à esquerda: o corpo dos painéis e dos cartões do PS5.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canto_claro(&mut self, x: f32, y: f32, w: f32, h: f32, from: Color, to: Color, radius: f32) {
+        self.push(Quad { rect: [x, y, w, h], fill: from, border: to, params: [radius, 0.0, mode::RAMP, 1.0], uv: [0.0; 4] });
+    }
+
+    /// `shade` ao contrário: cheio em cima, sumindo embaixo.
+    pub fn facho(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color) {
+        self.push(Quad { rect: [x, y, w, h], fill, border: TRANSPARENT, params: [0.0, 0.0, mode::SHADE, 1.0], uv: [0.0; 4] });
+    }
+
     /// Uma chapa lisa: corpo `tint` e uma linha discreta na cor `linha`.
     #[allow(clippy::too_many_arguments)]
     pub fn chapa(&mut self, x: f32, y: f32, w: f32, h: f32, tint: Color, linha: Color, rim: f32, radius: f32) {
@@ -633,14 +743,34 @@ impl<'a> QuadList<'a> {
         p
     }
 
-    /// A mídia da ficha (16:9) cobrindo o retângulo sem deformar, como `hero`.
+    /// A mídia da ficha cobrindo o retângulo sem deformar, como `hero`. Numa troca, a
+    /// anterior fica embaixo e a nova entra por cima dela.
+    #[allow(clippy::too_many_arguments)]
     pub fn media(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32, focus_x: f32, radius: f32) {
-        self.media_da(x, y, w, h, opacity, focus_x, radius, 0.0);
+        let (vaga, entrou) = (self.midia.vaga, self.midia_entrou);
+        if entrou < 1.0 {
+            self.media_da(x, y, w, h, opacity, focus_x, radius, VAGAS[1 - vaga], self.midia.aspecto[1 - vaga]);
+        }
+        self.media_da(x, y, w, h, opacity * entrou, focus_x, radius, VAGAS[vaga], self.midia.aspecto[vaga]);
+    }
+
+    /// A mídia da ficha inteira dentro do retângulo, sem cortar nada.
+    pub fn media_inteira(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
+        let (vaga, entrou, asp) = (self.midia.vaga, self.midia_entrou, self.midia.aspecto);
+        let mut uma = |vaga: usize, opacity: f32| {
+            let (iw, ih) = if w / h.max(1.0) > asp[vaga] { (h * asp[vaga], h) } else { (w, w / asp[vaga]) };
+            self.media_da(x + (w - iw) * 0.5, y + (h - ih) * 0.5, iw, ih, opacity, 0.5, 0.0, VAGAS[vaga], asp[vaga]);
+        };
+        if entrou < 1.0 {
+            // De outra proporção, a anterior sobraria dos lados da nova: ela também se apaga.
+            let mesma = (asp[0] - asp[1]).abs() < 0.01;
+            uma(1 - vaga, if mesma { opacity } else { opacity * (1.0 - entrou) });
+        }
+        uma(vaga, opacity * entrou);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn media_da(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32, focus_x: f32, radius: f32, textura: f32) {
-        let art = 16.0 / 9.0;
+    fn media_da(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32, focus_x: f32, radius: f32, textura: f32, art: f32) {
         let area = w / h.max(1.0);
         let (mut u0, mut u1, mut v0, mut v1) = (0.0, 1.0, 0.0, 1.0);
         if area > art {
@@ -664,11 +794,12 @@ impl<'a> QuadList<'a> {
 
     /// A arte em tela cheia do Início (ver `arte_cheia.rs`): a mesma mídia, da outra textura.
     pub fn arte_cheia(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
-        self.media_da(x, y, w, h, opacity, 0.66, 0.0, 1.0);
+        self.media_da(x, y, w, h, opacity, 0.66, 0.0, 1.0, 16.0 / 9.0);
     }
 
     /// O fundo da tela inteira, calculado no shader.
     pub fn backdrop(&mut self, w: f32, h: f32, ink: Color) {
+        if self.ps5 > 0.0 { return self.fundo_de_luz(w, h); }
         self.push(Quad {
             rect: [0.0, 0.0, w, h],
             fill: ink,
@@ -781,10 +912,10 @@ impl<'a> QuadList<'a> {
     ) -> f32 {
         let mut pen = x;
         for ch in s.chars() {
-            let glyph = font.glyph(ch);
+            let (glyph, onde) = font.na_caneta(ch, pen);
             if glyph.w > 0.0 && ch != ' ' {
                 self.push(Quad {
-                    rect: [pen + glyph.left, y + glyph.top, glyph.w, glyph.h],
+                    rect: [onde + glyph.left, y + glyph.top, glyph.w, glyph.h],
                     fill: color,
                     border: TRANSPARENT,
                     params: [0.0, 0.0, mode::GLYPH, 0.0],
@@ -845,6 +976,8 @@ pub struct Fonts {
     /// A primeira das cópias em Segoe UI, na ordem de `LETRAS_DA_CASA`. `None` em 8K, onde
     /// elas não caberiam na maior textura: ali fica a letra da casa.
     pub xbox: Option<usize>,
+    /// Idem, nas letras do PS5ish.
+    pub ps5_casa: Option<usize>,
 }
 
 /// As letras da casa que têm uma cópia em Segoe UI para o tema Xbox, pelo lugar no atlas. As
@@ -855,10 +988,11 @@ impl Fonts {
     /// As mesmas letras, na família do tema.
     pub fn do_tema(&self, tema: crate::temas::Tema) -> Fonts {
         let mut f = *self;
-        let Some(xbox) = self.xbox.filter(|_| tema.estilo_xbox()) else { return f };
+        let copia = if tema.estilo_xbox() { self.xbox } else if tema == crate::temas::Tema::Ps5ish { self.ps5_casa } else { None };
+        let Some(copia) = copia else { return f };
         for campo in [&mut f.settings_title, &mut f.brand, &mut f.micro, &mut f.micro_bold, &mut f.tiny, &mut f.tiny_bold, &mut f.sub, &mut f.chip,
             &mut f.chip_bold, &mut f.card, &mut f.empty_title, &mut f.empty_body, &mut f.detail_title, &mut f.detail_value] {
-            if let Some(n) = LETRAS_DA_CASA.iter().position(|i| i == campo) { *campo = xbox + n; }
+            if let Some(n) = LETRAS_DA_CASA.iter().position(|i| i == campo) { *campo = copia + n; }
         }
         f
     }
@@ -1012,6 +1146,8 @@ pub enum DetailAction {
     /// Destrancar no Xbox o que a Steam ja tem destrancado. Sai dos Ajustes do jogo, e só
     /// aparece lá para jogo da Steam com conquistas lidas.
     SyncXbox,
+    /// Sincronizar o save com a nuvem da pessoa agora.
+    SyncNuvem,
     /// Os Ajustes do jogo instalado: de onde vem o save, o RenoDX, as conquistas.
     Ajustes,
     /// Instalar ou remover o RenoDX (dos Ajustes).
@@ -1086,6 +1222,8 @@ pub enum AjusteLinha {
     AvisoXbox,
     /// A nuvem do Xbox ainda está sendo consultada (só informa): a lista pode ganhar o Xbox.
     XboxConsultando,
+    /// Sincronizar o save deste jogo com a nuvem da pessoa (ver `nuvem.rs`).
+    Nuvem,
     /// Instalar ou remover o RenoDX.
     RenoDx,
     /// Abrir os mods do Nexus Mods para este jogo.
@@ -1107,6 +1245,7 @@ pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
     } else if !ui.save_aviso.is_empty() {
         v.push(AjusteLinha::AvisoXbox);
     }
+    if ui.nuvem.conectado.is_some() { v.push(AjusteLinha::Nuvem); }
     v.push(AjusteLinha::RenoDx);
     v.push(AjusteLinha::Mods);
     if !ui.steam_unlocked.is_empty() { v.push(AjusteLinha::SyncXbox); }
@@ -1134,6 +1273,8 @@ pub struct AchievementRow {
     /// ao da chegada — sem reconstruir a tela e sem a lista pular de lugar,
     /// porque o espaço dele já estava reservado.
     pub icon: i32,
+    /// Quantos por cento dos jogadores têm, quando o serviço diz: é de onde sai o G estimado.
+    pub raridade: Option<f32>,
 }
 
 /// Uma tarefa da fila, como a tela de downloads a mostra.
@@ -1219,6 +1360,12 @@ pub struct UiState {
     pub ps5_video: crate::temas::VideoFundo,
     pub ps5_video_som: bool,
     pub ps5_video_parado: bool,
+    /// O centro de controle do PS5ish: a ordem da barra, os avisos desta sessão e o "Não perturbe".
+    pub ps5_barra: crate::ps5_guia::Barra,
+    pub ps5_avisos: Vec<crate::ps5_guia::Aviso>,
+    pub ps5_quieto: bool,
+    /// Os troféus ocultos aparecem abertos (o "Revelar tudo" das listas do tema PS5).
+    pub ps5_revelar: bool,
     pub home_count: usize,
     pub home_installed: usize,
     pub home_running:u32,
@@ -1240,10 +1387,17 @@ pub struct UiState {
     pub media_ready: bool,
     /// 0 nada, 1 carregando, 2 mostrando, 3 falhou.
     pub media_status: u8,
+    /// As vagas da mídia na placa, e se a imagem nova está demorando com a anterior na tela.
+    pub midia: Midia,
+    pub media_demora: bool,
+    /// A galeria da ficha na tela inteira (no tema da casa; os outros usam o `zoom` deles).
+    pub galeria_cheia: bool,
     /// A capa da grade (posição em `visible`) que está tocando o trailer no lugar da arte.
     pub grid_preview: Option<usize>,
     pub console_clock: String,
-    /// Bateria do controle GameSir (ver `bateria_controle`) e o texto pronto, "82%".
+    /// A carga de todos os aparelhos sem fio que a contam (ver `baterias`).
+    pub baterias: Vec<crate::baterias::Item>,
+    /// A do controle, para a cápsula do perfil, e o texto pronto, "82%".
     pub controle_bateria: Option<crate::bateria_controle::Bateria>,
     pub controle_bateria_txt: String,
     pub audio: crate::system_audio::Snapshot,
@@ -1310,6 +1464,15 @@ pub struct UiState {
     pub save_escolha_feita: bool,
     /// Há dois saves diferentes que nunca foram sincronizados: a pessoa precisa dizer qual vale.
     pub save_conflito: bool,
+    /// O que se sabe do save deste jogo na nuvem da pessoa.
+    pub save_nuvem: String,
+    /// O "sincronizar agora" deste jogo está andando.
+    pub save_nuvem_ocupada: bool,
+    /// O emulador do jogo da ficha (vazio: jogo de PC).
+    pub save_emulador: &'static str,
+    /// A nuvem dos saves: a conta, o recado e o andamento.
+    pub nuvem: crate::nuvem::Estado,
+    pub nuvem_form: crate::nuvem::Formulario,
     pub xbox_session: crate::xbox_session::Status,
     pub connecting: bool,
     /// O login do Xbox em andamento: o código e onde digitá-lo.
@@ -1344,6 +1507,9 @@ pub struct UiState {
     pub recomp: crate::recomp::Retrato,
     pub recomp_sel: usize,
     pub recomp_aviso: bool,
+    /// O port da folha (ou do teclado) aberta: a lista muda de ordem sozinha, e a resposta da
+    /// pessoa é para este, não para o que estiver em foco na hora.
+    pub recomp_alvo: String,
     /// Os ajustes do port em foco, abertos por cima da aba.
     pub recomp_ajustes: Option<crate::recomp::FolhaAjustes>,
     pub recomp_caminho: String,
@@ -1609,14 +1775,29 @@ pub struct CatalogueOption {
     pub uri: String,
 }
 
+impl UiState {
+    /// As cargas novas: a lista inteira e a do controle, que tem lugar próprio.
+    pub fn trocar_baterias(&mut self, itens: Vec<crate::baterias::Item>) {
+        let c = crate::baterias::controle(&itens);
+        self.controle_bateria = c.map(|i| crate::bateria_controle::Bateria { porcento: i.porcento, carregando: i.carregando });
+        self.controle_bateria_txt = c.map(|i| i.texto()).unwrap_or_default();
+        self.baterias = itens;
+        // As linhas só de bateria entram e saem do fim da lista de Controle e aparelhos.
+        let secao = SettingsSection::ALL[self.settings_section];
+        if secao == SettingsSection::Controle {
+            self.settings_action = self.settings_action.min(crate::settings_screen::action_count(secao, self) - 1);
+        }
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         Self {
             console: Default::default(), console_previous: Screen::Library, janelas: Vec::new(), pc: Default::default(), voltar_console: None,
-            home_games:[u32::MAX;crate::console_layout::PRATELEIRA],ps5_capas:Default::default(),ps5_video:Default::default(),ps5_video_som:false,ps5_video_parado:false,home_count:0,home_installed:0,home_running:u32::MAX,
+            home_games:[u32::MAX;crate::console_layout::PRATELEIRA],ps5_capas:Default::default(),ps5_video:Default::default(),ps5_video_som:false,ps5_video_parado:false,ps5_barra:Default::default(),ps5_avisos:Vec::new(),ps5_quieto:false,ps5_revelar:false,home_count:0,home_installed:0,home_running:u32::MAX,
             home_feature:u32::MAX,home_info:None,home_hero:false,hero_slice:-1,hero_prev_slice:-1,
-            media_index:0,media_count:0,media_has_trailer:false,media_ready:false,media_status:0,grid_preview:None,
-            console_clock:String::new(),controle_bateria:None,controle_bateria_txt:String::new(),audio:Default::default(),capture:Default::default(),metrics:Default::default(),easyfps_on:false,easyfps_status:String::new(),easyfps:Default::default(),fans_choice:Default::default(),fans_view:Default::default(),
+            media_index:0,media_count:0,media_has_trailer:false,media_ready:false,media_status:0,midia:Midia::default(),media_demora:false,galeria_cheia:false,grid_preview:None,
+            console_clock:String::new(),baterias:Vec::new(),controle_bateria:None,controle_bateria_txt:String::new(),audio:Default::default(),capture:Default::default(),metrics:Default::default(),easyfps_on:false,easyfps_status:String::new(),easyfps:Default::default(),fans_choice:Default::default(),fans_view:Default::default(),
             bridge: Default::default(),
             bridge_auto: true,
             system: Default::default(),
@@ -1652,6 +1833,11 @@ impl Default for UiState {
             save_escolha: 0,
             save_escolha_feita: false,
             save_conflito: false,
+            save_nuvem: String::new(),
+            save_nuvem_ocupada: false,
+            save_emulador: "",
+            nuvem: Default::default(),
+            nuvem_form: Default::default(),
             xbox_session: Default::default(),
             connecting: false,
             xbox_codigo: String::new(),
@@ -1670,7 +1856,7 @@ impl Default for UiState {
             detail: 0,
             detail_action: 0,
             social: Default::default(),
-            recomp: Default::default(), recomp_sel: 0, recomp_aviso: false, recomp_ajustes: None, recomp_caminho: String::new(), recomp_pedido: None,
+            recomp: Default::default(), recomp_sel: 0, recomp_aviso: false, recomp_alvo: String::new(), recomp_ajustes: None, recomp_caminho: String::new(), recomp_pedido: None,
             recomp_filtro: String::new(), recomp_busca: String::new(), recomp_fatias: Default::default(),
             recomp_ofertas: Vec::new(), recomp_oferta: 0, recomp_baixar: false, recomp_esperando: Default::default(),
             party: Default::default(),
@@ -1835,6 +2021,7 @@ pub fn build<'a>(
     let mut list = QuadList::new(slots);
     list.com_forma((width / 1920.0).min(height / 1080.0));
     list.com_tema(ui.tema);
+    list.com_midia(ui.midia, ui.motion.midia_troca.linear(0.0, crate::motion::MIDIA_TROCA));
     let fonts = &fonts.do_tema(ui.tema);
     alvos_comecar(width, height);
     let typing = compose(&mut list, theme, atlas, fonts, library, visible, ui, width, height);
@@ -1891,10 +2078,16 @@ pub fn build<'a>(
     if typing {
         if let Some(board) = ui.keyboard.as_ref() {
             let at = list.mark();
-            keyboard(&mut list, atlas, fonts, theme, ui, board, typing_text(ui, board.target), width, height);
-            // O teclado sobe do pé e aparece; o véu dele acompanha a opacidade.
             let k = ui.motion.keyboard_in.ease(0.0, crate::motion::KEYBOARD_IN);
-            list.shift_fade(at, 0.0, (1.0 - k) * 56.0 * unit, k);
+            if ui.tema == crate::temas::Tema::Ps5ish {
+                // O do console aparece no lugar, sem subir.
+                crate::ps5_teclado::desenha(&mut list, atlas, fonts, ui, board, typing_text(ui, board.target), width, height);
+                list.shift_fade(at, 0.0, 0.0, k);
+            } else {
+                keyboard(&mut list, atlas, fonts, theme, ui, board, typing_text(ui, board.target), width, height);
+                // O teclado sobe do pé e aparece; o véu dele acompanha a opacidade.
+                list.shift_fade(at, 0.0, (1.0 - k) * 56.0 * unit, k);
+            }
         }
     }
     Some(list)
@@ -1918,9 +2111,16 @@ fn compose(
         return true;
     }
     if ui.screen==Screen::Console {
-        if ui.tema==crate::temas::Tema::Ps5ish && ui.console.page==crate::console_model::Page::Home {
-            crate::ps5ish::inicio(list,theme,atlas,fonts,library,ui,width,height);
-            return false;
+        if ui.tema==crate::temas::Tema::Ps5ish {
+            use crate::console_model::Page;
+            match ui.console.page {
+                Page::Home => { crate::ps5_inicio::inicio(list,theme,atlas,fonts,library,ui,width,height); return false; }
+                Page::Quick | Page::Power | Page::Confirm(_) => { crate::ps5_guia::pagina(list,atlas,fonts,library,ui,width,height); return false; }
+                Page::Tarefas => { crate::ps5_telas::tarefas(list,atlas,fonts,ui,width,height); return false; }
+                Page::Apps => { crate::ps5_telas::apps(list,atlas,fonts,ui,width,height); return false; }
+                Page::Achievements => { { let jogo = Some(ui.home_running as usize).filter(|&i| i < library.len()); crate::ps5_console::trofeus(list,theme,atlas,fonts,ui,&ui.running_name,jogo.map(|i| (library, i)),false,true,width,height,1.0) }; return false; }
+                _ => {}
+            }
         }
         if ui.tema==crate::temas::Tema::Xbox && ui.console.page==crate::console_model::Page::Home {
             crate::xboxish::inicio(list,theme,atlas,fonts,library,ui,width,height);
@@ -1942,12 +2142,28 @@ fn compose(
         return false;
     }
 
+    if ui.screen == Screen::Settings && ui.tema == crate::temas::Tema::Ps5ish {
+        crate::ps5_console::ajustes(list, atlas, fonts, ui, width, height);
+        return true;
+    }
     if ui.screen == Screen::Settings {
         crate::settings_screen::draw(list, atlas, fonts, ui, width, height);
         return true;
     }
+    if ui.screen == Screen::Social && ui.tema == crate::temas::Tema::Ps5ish {
+        crate::ps5_social::desenha(list, atlas, fonts, ui, width, height);
+        return true;
+    }
     if ui.screen == Screen::Social {
         crate::social_screen::draw(list, theme, atlas, fonts, ui, width, height);
+        return true;
+    }
+    if ui.screen == Screen::Perfil && ui.tema == crate::temas::Tema::Ps5ish {
+        crate::ps5_telas::perfil(list, atlas, fonts, library, ui, width, height);
+        return true;
+    }
+    if ui.screen == Screen::Downloads && ui.tema == crate::temas::Tema::Ps5ish {
+        crate::ps5_telas::downloads(list, atlas, fonts, library, ui, width, height);
         return true;
     }
     if ui.screen == Screen::Perfil {
@@ -2250,7 +2466,8 @@ fn detail(
     // A arte anterior sumindo e a deste jogo acendendo, cada uma na sua vaga.
     let _ = list.hero_art(ui, 0.0, 0.0, width, art_h, 1.0, 0.72, 0.0);
     // A galeria no palco: o trailer tocando (mudo, em laço) ou a captura escolhida, por
-    // cima da arte. Cada item novo acende e assenta de um leve zoom.
+    // cima da arte. A primeira acende e assenta de um leve zoom; as outras passam de uma
+    // para a outra dentro de `media`.
     if ui.media_ready && ui.media_count > 0 {
         let p = m.media_in.ease(0.0, crate::motion::MEDIA_IN);
         let at = list.mark();
@@ -2473,12 +2690,7 @@ fn detail(
         let at = list.mark();
         let cap_h = s(52.0);
         let trailer_now = ui.media_has_trailer && ui.media_index == 0;
-        let label = match ui.media_status {
-            1 if !ui.media_ready => if trailer_now { "Carregando o trailer…".to_string() } else { "Carregando a imagem…".to_string() },
-            3 => "Mídia indisponível".to_string(),
-            _ if trailer_now => "Trailer".to_string(),
-            _ => format!("Imagem {}", ui.media_index + 1 - ui.media_has_trailer as usize),
-        };
+        let label = nome_da_midia(ui);
         let count = format!("{} / {}", ui.media_index + 1, ui.media_count);
         let glyph = if trailer_now { crate::system_icons::PLAY } else { crate::system_icons::MONITOR };
         let icon_w = s(22.0);
@@ -2487,7 +2699,11 @@ fn detail(
         let lb_w = list.prompt(micro, ui, 0.0, 0.0, "[LB]", white);
         let rb_w = list.prompt(micro, ui, 0.0, 0.0, "[RB]", white);
         list.truncate(probe);
-        let cap_w = s(18.0) + lb_w + s(16.0) + icon_w + s(12.0) + bold.measure(&label) + s(18.0) + micro.measure(&count) + s(16.0) + rb_w + s(18.0);
+        // O tamanho é o do nome mais largo da galeria: andar por ela não mexe a cápsula.
+        let zeros = "0".repeat(ui.media_count.to_string().len());
+        let label_w = bold.measure(&label).max(bold.measure(&format!("Imagem {zeros}"))).max(bold.measure("Trailer"));
+        let count_w = micro.measure(&count).max(micro.measure(&format!("{zeros} / {zeros}")));
+        let cap_w = s(18.0) + lb_w + s(16.0) + icon_w + s(12.0) + label_w + s(18.0) + count_w + s(16.0) + rb_w + s(18.0);
         let cap_x = width - s(96.0) - cap_w;
         let cap_y = y_buttons + (button_h - cap_h) * 0.5;
         list.rect(cap_x, cap_y, cap_w, cap_h, alpha(crate::glass::CHAPA, 0.92), cap_h * 0.5);
@@ -2496,9 +2712,9 @@ fn detail(
         crate::settings_screen::symbol(list, icons, glyph, px, cap_y + (cap_h - icon_w) * 0.5, icon_w, text_c);
         px += icon_w + s(12.0);
         list.text_centered_y(bold, px, cap_y, cap_h, &label, white);
-        px += bold.measure(&label) + s(18.0);
-        list.text_centered_y(micro, px, cap_y, cap_h, &count, soft);
-        px += micro.measure(&count) + s(16.0);
+        px += label_w + s(18.0);
+        list.text_centered_y(micro, px + count_w - micro.measure(&count), cap_y, cap_h, &count, soft);
+        px += count_w + s(16.0);
         list.prompt(micro, ui, px, cap_y + (cap_h - micro.line_height) * 0.5, "[RB]", white);
         // Os pontos: no máximo dezesseis, o atual aceso e mais largo.
         let n = ui.media_count.min(16);
@@ -2514,6 +2730,7 @@ fn detail(
             list.rect(dx, dy, w, dot_h, if on { text_c } else { alpha(white, 0.35) }, s(2.0));
             dx += w + gap;
         }
+        list.prompt(micro, ui, cap_x + s(18.0), dy + (dot_h - micro.line_height) * 0.5 + s(4.0), "[Y] Tela cheia", text_c);
         let p = m.info_in.ease(0.0, crate::motion::INFO_IN);
         list.shift_fade(at, 0.0, 0.0, p);
     }
@@ -2598,7 +2815,59 @@ fn detail(
         list.shift_fade(at, 0.0, 0.0, some);
     }
 
+    let cheia = m.galeria_cheia.get(ui.galeria_cheia as u8 as f32).clamp(0.0, 1.0);
+    if cheia > 0.001 { galeria_na_tela(list, atlas, fonts, ui, width, height, cheia); }
+
     folhas_da_ficha(list, atlas, fonts, library, game, ui, width, height, page);
+}
+
+/// O que está no palco da galeria, por extenso.
+fn nome_da_midia(ui: &UiState) -> String {
+    let trailer = ui.media_has_trailer && ui.media_index == 0;
+    match ui.media_status {
+        1 if !ui.media_ready || ui.media_demora => if trailer { "Carregando o trailer…".into() } else { "Carregando a imagem…".into() },
+        3 => "Mídia indisponível".into(),
+        _ if trailer => "Trailer".into(),
+        _ => format!("Imagem {}", ui.media_index + 1 - ui.media_has_trailer as usize),
+    }
+}
+
+/// A GALERIA NA TELA INTEIRA (Y na ficha): a imagem inteira, sem corte e sem véu. A legenda
+/// aparece ao abrir e a cada troca, e some depois. O clique fora dela vale o A, que fecha.
+fn galeria_na_tela(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32, p: f32) {
+    let s = |v: f32| v * width / 1600.0;
+    let (micro, bold) = (atlas.font(fonts.micro), atlas.font(fonts.chip_bold));
+    let preto = [0.0, 0.0, 0.0, 1.0];
+    if ui.galeria_cheia { alvos_cobrir(); }
+    let at = list.mark();
+    list.rect(0.0, 0.0, width, height, preto, 0.0);
+    let nome = nome_da_midia(ui);
+    if ui.media_ready {
+        let imagem = list.mark();
+        list.media_inteira(0.0, 0.0, width, height, ui.motion.media_in.ease(0.0, crate::motion::MEDIA_IN));
+        list.scale_from(imagem, width * 0.5, height * 0.5, 0.96 + 0.04 * p);
+    } else {
+        list.text_centered_y(bold, (width - bold.measure(&nome)) * 0.5, 0.0, height, &nome, crate::glass::SOFT);
+    }
+    let legenda = if ui.motion.reduced || ui.media_demora || !ui.media_ready { 1.0 }
+        else { 1.0 - ui.motion.galeria_legenda.linear(crate::motion::LEGENDA_FICA - crate::motion::LEGENDA_SAI, crate::motion::LEGENDA_SAI) };
+    if legenda > 0.001 {
+        let faixa = list.mark();
+        list.shade(0.0, height - s(150.0), width, s(150.0), alpha(preto, 0.85), 0.0);
+        let y = height - s(68.0);
+        let baixo = y + (bold.line_height - micro.line_height) * 0.5;
+        list.text(bold, s(64.0), y, &nome, crate::glass::WHITE);
+        let conta = format!("{} / {}", ui.media_index + 1, ui.media_count);
+        list.text(micro, s(64.0) + bold.measure(&nome) + s(18.0), baixo, &conta, crate::glass::SOFT);
+        let dica = "[LB] [RB] Trocar   [B] Voltar";
+        // A largura só se sabe desenhando: fora da tela, e desfeito.
+        let medida = list.mark();
+        let dw = list.prompt(micro, ui, -width * 2.0, -height, dica, crate::glass::WHITE);
+        list.truncate(medida);
+        list.prompt(micro, ui, width - s(64.0) - dw, baixo, dica, crate::glass::WHITE);
+        list.shift_fade(faixa, 0.0, 0.0, legenda);
+    }
+    list.shift_fade(at, 0.0, 0.0, p);
 }
 
 /// O menu de download ou os Ajustes do jogo, por cima da ficha (que começou em `page` e
@@ -2636,13 +2905,13 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
         }
         AjusteLinha::SemSave if ui.save_procurando => (
             "Procurando os saves…".into(),
-            "No PC, na Steam, na nuvem do Xbox e nas pastas dos emuladores dos repacks".into(),
+            if ui.save_emulador.is_empty() { "No PC, na Steam, na nuvem do Xbox e nas pastas dos emuladores dos repacks".into() } else { format!("Nas pastas do {}", ui.save_emulador) },
             ic::SEARCH,
             None,
         ),
         AjusteLinha::SemSave => (
             "Nenhum save encontrado".into(),
-            "Procurei no PC, na Steam, na nuvem do Xbox e nas pastas dos emuladores dos repacks".into(),
+            if ui.save_emulador.is_empty() { "Procurei no PC, na Steam, na nuvem do Xbox e nas pastas dos emuladores dos repacks".into() } else { format!("O {} ainda não gravou nada deste jogo", ui.save_emulador) },
             ic::FOLDER,
             None,
         ),
@@ -2664,6 +2933,21 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
                 None,
             )
         }
+        AjusteLinha::Nuvem => {
+            let nome = ui.nuvem.conectado.map_or("nuvem", crate::nuvem::Provedor::nome);
+            let mut detalhe = if ui.save_nuvem_ocupada { "Comparando o save deste PC com o da nuvem".into() }
+                else if !ui.save_nuvem.is_empty() { ui.save_nuvem.clone() }
+                else if ui.save_nuvem_pendente { "Consultando a nuvem…".into() }
+                else { "Aperte A para conferir".to_string() };
+            if let Some(c) = detalhe.chars().next() { detalhe = c.to_uppercase().collect::<String>() + &detalhe[c.len_utf8()..]; }
+            (if ui.save_nuvem_ocupada { "Sincronizando com a nuvem…".into() } else { format!("Sincronizar com a nuvem · {nome}") }, detalhe, ic::CLOUD, None)
+        }
+        AjusteLinha::XboxConsultando if !ui.save_emulador.is_empty() || ui.nuvem.conectado.is_some() => (
+            "Consultando a nuvem…".into(),
+            "O que há neste PC já está na lista; o save da nuvem entra quando ela responder".into(),
+            ic::SEARCH,
+            None,
+        ),
         AjusteLinha::XboxConsultando => (
             "Consultando a nuvem do Xbox…".into(),
             "O que há neste PC já está na lista; o save do Xbox entra ou se atualiza quando a nuvem responder".into(),
@@ -2753,7 +3037,7 @@ fn ajustes_sheet(
 
     let linhas = ajustes_linhas(ui);
     // Uma etiqueta antes de cada grupo (SAVE, RENODX, CONQUISTAS).
-    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando => 0, AjusteLinha::RenoDx => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4 };
+    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4 };
     let grupos = { let mut g: Vec<u8> = linhas.iter().map(grupo).collect(); g.dedup(); g.len() };
     let pw = s(1000.0).min(width - s(96.0));
     let side = s(36.0);
@@ -3481,6 +3765,9 @@ pub(crate) fn detail_achievements(
         if gs_total > 0 {
             line(list, &mut ty, "Gamerscore", &format!("{gs_done} de {gs_total} G"), white);
         }
+        if let Some(g) = crate::g_estimado::do_jogo(ui.achievements.iter().map(|a| (a.gamerscore, a.raridade))) {
+            line(list, &mut ty, "G estimado", &format!("{g} G"), white);
+        }
     }
     let note = if !installed && total > 0 {
         "Instale e jogue para acompanhar o seu progresso aqui."
@@ -3656,6 +3943,8 @@ pub enum SettingsSection {
     Controle,
     Aplicativos,
     Xbox,
+    /// A conta de armazenamento onde os saves ficam (ver `nuvem.rs`).
+    Nuvem,
     /// A biblioteca, os downloads e o PC pelo celular, na rede de casa.
     Celular,
     Sistema,
@@ -3669,7 +3958,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 14] = [
+    pub const ALL: [SettingsSection; 15] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
@@ -3678,6 +3967,7 @@ impl SettingsSection {
         SettingsSection::Controle,
         SettingsSection::Aplicativos,
         SettingsSection::Xbox,
+        SettingsSection::Nuvem,
         SettingsSection::Celular,
         SettingsSection::Sistema,
         SettingsSection::Emulators,
@@ -3696,6 +3986,7 @@ impl SettingsSection {
             SettingsSection::Controle => "Controle e aparelhos",
             SettingsSection::Aplicativos => "Aplicativos",
             SettingsSection::Xbox => "Xbox",
+            SettingsSection::Nuvem => "Saves na nuvem",
             SettingsSection::Celular => "Celular",
             SettingsSection::Sistema => "Sistema",
             SettingsSection::Emulators => "Clássicos",
@@ -3717,6 +4008,7 @@ impl SettingsSection {
             SettingsSection::Controle => "Botões, e cada aparelho na sua tela",
             SettingsSection::Aplicativos => "Use launchers com o controle",
             SettingsSection::Xbox => "Conta e validade da sessão",
+            SettingsSection::Nuvem => "Google Drive, OneDrive, Dropbox e outros",
             SettingsSection::Celular => "Biblioteca e downloads no celular",
             SettingsSection::Sistema => "Diagnóstico e recuperação do painel",
             SettingsSection::Emulators => "Emuladores e jogos instalados",
@@ -3745,6 +4037,8 @@ impl SettingsSection {
             SettingsSection::Aplicativos => 4,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
+            // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.
+            SettingsSection::Nuvem => crate::settings_screen::NUVEM_SAIR + 1,
             // Recuperação, configurações, encerrar e iniciar com o Windows.
             SettingsSection::Celular => 1,
             SettingsSection::Sistema => 4,
@@ -3821,7 +4115,7 @@ pub fn rotulo_local(alvo: &str) -> &'static str {
         // O instalador roda porque ALGUÉM ESCOLHEU E APERTOU. Nada automático.
         return "INSTALAR";
     }
-    if nome.ends_with(".exe") {
+    if nome.ends_with(".exe") || crate::lojas_pc::e_epic(alvo) {
         return "\u{25b6} JOGAR";
     }
     "ABRIR A PASTA"
@@ -3906,6 +4200,8 @@ pub enum Typing {
     ModsBusca,
     /// A chave pessoal da conta Nexus Mods (colar é o caminho; digitar é o que sobra).
     NexusChave,
+    /// Um campo da conta da nuvem dos saves (ver `nuvem::Formulario`).
+    NuvemCampo,
 }
 
 /// O estado do teclado enquanto ele está aberto.
@@ -3921,6 +4217,17 @@ pub struct Keyboard {
     /// nada é desenhado (o texto vai na caixa de escrever da conversa); nos outros
     /// campos fica só o campo, sem as teclas. Um botão do controle traz as teclas de volta.
     pub fisico: bool,
+    /* só do teclado do tema PS5ish (ver `ps5_teclado.rs`) */
+    /// A maiúscula travada: vale para mais de uma letra.
+    pub trava: bool,
+    /// Quantas letras há à direita do cursor.
+    pub depois: usize,
+    /// O menu dos três pontos, e a frase em foco nele.
+    pub menu: Option<usize>,
+    /// As letras, os símbolos ou os acentos.
+    pub pagina: u8,
+    /// Ainda não passou pelo primeiro quadro: o tema põe o foco onde ele começa.
+    pub novo: bool,
 }
 
 impl Keyboard {
@@ -3932,6 +4239,11 @@ impl Keyboard {
             symbols: false,
             target,
             fisico: false,
+            trava: false,
+            depois: 0,
+            menu: None,
+            pagina: 0,
+            novo: true,
         }
     }
 
@@ -3967,6 +4279,57 @@ impl Keyboard {
             Direction::Up => self.row = self.row.saturating_sub(1),
             Direction::Down => self.row = (self.row + 1).min(KEYS.len() - 1),
         }
+    }
+}
+
+/// O que o teclado está pedindo.
+pub(crate) fn teclado_titulo(ui: &UiState, alvo: Typing) -> &str {
+    match alvo {
+        Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.title(),
+        Typing::SystemText if ui.system.remote_peer => "ID do outro computador",
+        Typing::SystemText => match ui.system.ra_step { 1 => "Usuário do RetroAchievements", 2 => "Senha do RetroAchievements", _ => if ui.system.update_token{"Chave do GitHub"}else{"Senha do Wi-Fi"} },
+        Typing::BridgeText => "Teclado do aplicativo",
+        Typing::Search => "Buscar jogos",
+        Typing::SourceUrl => "Adicionar fonte",
+        Typing::DebridToken => "Chave do Real-Debrid",
+        Typing::DownloadFolder => "Pasta dos downloads",
+        Typing::Chat => "Mensagem",
+        Typing::BuscarAmigo => "Adicionar amigo",
+        Typing::RecompCaminho => crate::recomp_screen::titulo_do_caminho(ui),
+        Typing::RecompBusca => "Buscar ports",
+        Typing::ModsBusca => "Buscar mods",
+        Typing::NexusChave => "Chave da conta Nexus Mods",
+        Typing::NuvemCampo => ui.nuvem_form.campo().0,
+    }
+}
+/// O que o campo mostra enquanto está vazio.
+pub(crate) fn teclado_dica(ui: &UiState, alvo: Typing) -> &str {
+    match alvo {
+        Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.hint(),
+        Typing::SystemText if ui.system.remote_peer => "Peer ID mostrado no Parsec...",
+        Typing::SystemText => match ui.system.ra_step { 1 => "Seu usuário...", 2 => "Sua senha (só o token fica guardado)...", _ => if ui.system.update_token{"Token com acesso de leitura ao repositório..."}else if ui.system.typing.as_ref().is_some_and(|n| !n.profile.is_empty()){"Senha nova da rede (vazio usa a salva)..."}else{"Digite a senha da rede..."} },
+        Typing::BridgeText => "Digite para o aplicativo...",
+        Typing::Search => "buscar...",
+        Typing::SourceUrl => "https://...",
+        Typing::DebridToken => "Digite sua chave de API...",
+        Typing::DownloadFolder => "Exemplo: D:\\Jogos",
+        Typing::Chat => "Escreva e aperte Enter (ou Menu) para enviar...",
+        Typing::BuscarAmigo => "Gamertag...",
+        Typing::RecompCaminho => "Exemplo: D:\\ROMs\\racer.z64 ou D:\\Jogos\\RA2",
+        Typing::RecompBusca => "O nome do port, do jogo ou da plataforma...",
+        Typing::ModsBusca => "O nome do mod...",
+        Typing::NexusChave => "A chave de nexusmods.com, sua conta, aba API...",
+        Typing::NuvemCampo => ui.nuvem_form.campo().1,
+    }
+}
+/// Senhas e chaves aparecem em bolinhas.
+pub(crate) fn teclado_escondido(ui: &UiState, alvo: Typing) -> bool {
+    match alvo {
+        Typing::SystemText => ui.system.ra_step != 1 && !ui.system.remote_peer && !matches!(ui.system.remote_login.step, 1 | 3),
+        Typing::DebridToken | Typing::NexusChave => true,
+        Typing::NuvemCampo => ui.nuvem_form.campo().2,
+        Typing::BridgeText => ui.bridge.editing.as_ref().is_some_and(|v| v.3),
+        _ => false,
     }
 }
 
@@ -4013,22 +4376,7 @@ pub fn keyboard(
     // verdade, a chapa é só a do campo: as teclas não são desenhadas.
     list.rect(left - s(32.0), field_y - s(80.0), board_w + s(64.0),
         if board.fisico { field_h + s(80.0 + 74.0) } else { board_h + field_h + s(196.0) }, crate::glass::CHAPA, s(10.0));
-    let heading = match board.target {
-        Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.title(),
-        Typing::SystemText if ui.system.remote_peer => "ID do outro computador",
-        Typing::SystemText => match ui.system.ra_step { 1 => "Usuário do RetroAchievements", 2 => "Senha do RetroAchievements", _ => if ui.system.update_token{"Chave do GitHub"}else{"Senha do Wi-Fi"} },
-        Typing::BridgeText => "Teclado do aplicativo",
-        Typing::Search => "Buscar jogos",
-        Typing::SourceUrl => "Adicionar fonte",
-        Typing::DebridToken => "Chave do Real-Debrid",
-        Typing::DownloadFolder => "Pasta dos downloads",
-        Typing::Chat => "Mensagem",
-        Typing::BuscarAmigo => "Adicionar amigo",
-        Typing::RecompCaminho => "Onde está a sua cópia do jogo",
-        Typing::RecompBusca => "Buscar ports",
-        Typing::ModsBusca => "Buscar mods",
-        Typing::NexusChave => "Chave da conta Nexus Mods",
-    };
+    let heading = teclado_titulo(ui, board.target);
     // Respondendo: o título diz a quem e o começo da mensagem citada.
     let resposta = ui.social.respondendo.as_ref().filter(|_| no_chat).map(|(_, autor, citado)| {
         atlas.font(fonts.brand).elide(&format!("Respondendo a {autor}: {}", citado.lines().next().unwrap_or("")), board_w)
@@ -4038,27 +4386,12 @@ pub fn keyboard(
 
     let title = atlas.font(fonts.detail_value);
     let shown = if text.is_empty() {
-        match board.target {
-            Typing::SystemText if ui.system.remote_login.step>0 => ui.system.remote_login.hint(),
-            Typing::SystemText if ui.system.remote_peer => "Peer ID mostrado no Parsec...",
-            Typing::SystemText => match ui.system.ra_step { 1 => "Seu usuário...", 2 => "Sua senha (só o token fica guardado)...", _ => if ui.system.update_token{"Token com acesso de leitura ao repositório..."}else if ui.system.typing.as_ref().is_some_and(|n| !n.profile.is_empty()){"Senha nova da rede (vazio usa a salva)..."}else{"Digite a senha da rede..."} },
-            Typing::BridgeText => "Digite para o aplicativo...",
-            Typing::Search => "buscar...",
-            Typing::SourceUrl => "https://...",
-            Typing::DebridToken => "Digite sua chave de API...",
-            Typing::DownloadFolder => "Exemplo: D:\\Jogos",
-            Typing::Chat => "Escreva e aperte Enter (ou Menu) para enviar...",
-            Typing::BuscarAmigo => "Gamertag...",
-            Typing::RecompCaminho => "Exemplo: D:\\ROMs\\racer.z64 ou D:\\Jogos\\RA2",
-            Typing::RecompBusca => "O nome do port, do jogo ou da plataforma...",
-            Typing::ModsBusca => "O nome do mod...",
-            Typing::NexusChave => "A chave de nexusmods.com, sua conta, aba API...",
-        }
+        teclado_dica(ui, board.target)
     } else {
         text
     };
     let hidden;
-    let shown = if ((board.target == Typing::SystemText && ui.system.ra_step != 1 && !ui.system.remote_peer && !matches!(ui.system.remote_login.step, 1 | 3)) || board.target == Typing::DebridToken || board.target == Typing::NexusChave || (board.target == Typing::BridgeText && ui.bridge.editing.as_ref().is_some_and(|v|v.3))) && !text.is_empty() {
+    let shown = if teclado_escondido(ui, board.target) && !text.is_empty() {
         hidden = "•".repeat(text.chars().count());
         hidden.as_str()
     } else { shown };
@@ -4177,6 +4510,7 @@ pub fn typing_text(ui: &UiState, target: Typing) -> &str {
         Typing::RecompBusca => &ui.recomp_busca,
         Typing::ModsBusca => &ui.mods.rascunho,
         Typing::NexusChave => &ui.mods.chave,
+        Typing::NuvemCampo => &ui.nuvem_form.texto,
     }
 }
 

@@ -3643,9 +3643,14 @@ mod tests {
         let (alvo, estado) = varrer_pasta(&raiz);
         assert_eq!(estado, "jogavel");
         assert!(alvo.ends_with("opentyrian.exe"), "{alvo}");
-        // Sem o exe, a mesma pasta é Clássico.
+        // Sem o exe, o arquivo de dados continua não sendo um jogo de Intellivision.
         std::fs::remove_file(jogo.join("opentyrian.exe")).unwrap();
+        assert_eq!(varrer_pasta(&raiz).1, "arquivos");
+        // Uma ROM de verdade é: 16 KB, e não texto. Mas o exe ao lado ainda ganha dela.
+        std::fs::write(jogo.join("data").join("astrosmash.int"), vec![0u8; 16384]).unwrap();
         assert_eq!(varrer_pasta(&raiz).1, "classico");
+        std::fs::write(jogo.join("opentyrian.exe"), vec![0u8; 4096]).unwrap();
+        assert_eq!(varrer_pasta(&raiz).1, "jogavel");
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
@@ -4256,7 +4261,7 @@ mod tests {
             servico.send(Command::Enfileirar { titulo: nome.into(), uri: format!("http://127.0.0.1:{porta}/{nome}.bin") });
         }
         let mut visto = 0u64;
-        let r = esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Primeiro").as_deref() == Some("BAIXANDO"));
+        let r = esperar_retrato(&servico, &mut visto, 20, |r| rotulo_de(r, "Primeiro").as_deref() == Some("BAIXANDO") && rotulo_de(r, "Segundo").is_some());
         let primeiro = r.linhas.iter().find(|l| l.titulo == "Primeiro").unwrap().id;
         let segundo = r.linhas.iter().find(|l| l.titulo == "Segundo").unwrap().id;
         assert_eq!(rotulo_de(&r, "Segundo").as_deref(), Some("NA FILA"));

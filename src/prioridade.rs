@@ -20,7 +20,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentProcess, ProcessPowerThrottling,
     SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,11 +29,37 @@ pub enum Modo {
     Tela,
     /// Um jogo está rodando e a Vitrine está escondida.
     Jogo,
+    /// O mesmo, com a tela sendo transmitida (o jogo remoto).
+    Transmitindo,
 }
 
 /// Qual modo vale agora.
-pub fn modo(jogo_rodando: bool, vitrine_visivel: bool) -> Modo {
-    if jogo_rodando && !vitrine_visivel { Modo::Jogo } else { Modo::Tela }
+/* TRANSMITINDO, NADA DE ECONOMIA. Quem captura a tela, codifica o vídeo e lê a entrada do
+ * convidado são threads deste processo: com o jogo aberto (que é quando se transmite), ele
+ * inteiro ia para o clock baixo e os núcleos econômicos, e o outro lado via a imagem travar. */
+pub fn modo(jogo_rodando: bool, vitrine_visivel: bool, transmitindo: bool) -> Modo {
+    if !jogo_rodando || vitrine_visivel { Modo::Tela } else if transmitindo { Modo::Transmitindo } else { Modo::Jogo }
+}
+
+/* O RELÓGIO DE 1 MS. Sem este pedido, toda espera do Windows arredonda para ~15,6 ms: o lowlat
+ * conta com ele (o programa dele o faz ao abrir) e a transmissão andava aos trancos, a no
+ * máximo uns 60 quadros. Vale enquanto existir. */
+pub struct Relogio(());
+impl Relogio {
+    pub fn fino() -> Self {
+        unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+        Self(())
+    }
+}
+impl Drop for Relogio {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
+/// Um processo que é só a sessão remota: nunca economizado, com ou sem a janela à vista.
+pub fn processo_sem_economia() {
+    unsafe { economia(false) };
 }
 
 /// Guarda o registro no MMCSS da thread do laço. Chamar só da thread do laço.
@@ -59,11 +85,11 @@ impl Prioridade {
                         self.mmcss = AvSetMmThreadCharacteristicsW(w!("Games"), &mut tarefa).ok();
                     }
                 }
-                Modo::Jogo => {
+                Modo::Jogo | Modo::Transmitindo => {
                     if let Some(h) = self.mmcss.take() {
                         let _ = AvRevertMmThreadCharacteristics(h);
                     }
-                    economia(true);
+                    economia(modo == Modo::Jogo);
                 }
             }
         }
@@ -80,7 +106,9 @@ impl Prioridade {
 unsafe fn economia(ligada: bool) {
     let estado = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        // Fora da economia, o pedido de relógio fino vale mesmo com a janela coberta pelo jogo
+        // (o Windows 11 o ignora em processo sem janela à vista).
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | if ligada { 0 } else { PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION },
         StateMask: if ligada { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
     };
     let _ = SetProcessInformation(
@@ -116,10 +144,22 @@ mod tests {
 
     #[test]
     fn so_o_jogo_com_a_vitrine_escondida_economiza() {
-        assert_eq!(modo(false, true), Modo::Tela);
-        assert_eq!(modo(false, false), Modo::Tela, "sem jogo, mesmo escondida, ela não economiza");
-        assert_eq!(modo(true, true), Modo::Tela, "o menu por cima do jogo responde no máximo");
-        assert_eq!(modo(true, false), Modo::Jogo);
+        assert_eq!(modo(false, true, false), Modo::Tela);
+        assert_eq!(modo(false, false, false), Modo::Tela, "sem jogo, mesmo escondida, ela não economiza");
+        assert_eq!(modo(true, true, false), Modo::Tela, "o menu por cima do jogo responde no máximo");
+        assert_eq!(modo(true, false, false), Modo::Jogo);
+        assert_eq!(modo(true, false, true), Modo::Transmitindo, "o jogo transmitido não trava do outro lado");
+        assert_eq!(modo(true, true, true), Modo::Tela);
+    }
+
+    /// Com o relógio fino, uma espera de 1 ms é de 1 a 3 ms, e não de 15,6.
+    #[test]
+    fn o_relogio_fino_vale_neste_processo() {
+        processo_sem_economia();
+        let _r = Relogio::fino();
+        let mut v: Vec<f64> = (0..60).map(|_| { let a = std::time::Instant::now(); std::thread::sleep(std::time::Duration::from_millis(1)); a.elapsed().as_secs_f64() * 1000. }).collect();
+        v.sort_by(f64::total_cmp);
+        assert!(v[30] < 8., "a espera do meio levou {} ms", v[30]);
     }
 
     /// `cargo test mede_a_espera -- --ignored --nocapture`: as voltas de 4 ms do mouse do
