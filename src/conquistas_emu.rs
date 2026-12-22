@@ -208,6 +208,8 @@ struct Conquista {
     imagem: u32,
     pontos: u32,
     ganha: bool,
+    /// O jogo pede para mostrá-la mesmo trancada (as sem isto são as secretas).
+    mostra: bool,
     titulo: String,
     descricao: String,
 }
@@ -247,6 +249,7 @@ fn gpd(d: &[u8]) -> Option<Vec<Conquista>> {
             imagem: u32_em(e, 8)?,
             pontos: u32_em(e, 12)?,
             ganha: u32_em(e, 16)? & 0x2_0000 != 0,
+            mostra: u32_em(e, 16)? & 0x8 != 0,
             titulo: partes.next().unwrap_or_default(),
             descricao: partes.next().unwrap_or_default(),
         });
@@ -308,26 +311,36 @@ fn lista(system: System, dir: &Path, nomes: &[String]) -> Option<Vec<crate::layo
     let indice = achados.iter().enumerate().filter_map(|(n, p)| Some((n as u32, titulo(p)?))).collect();
     let arquivo = &achados[crate::conquistas_retro::achar(&indice, nomes)? as usize];
     let ja = ganhas(system, arquivo)?;
-    let todas: Vec<String> = match system {
+    // O número de cada uma, e se é secreta.
+    let todas: Vec<(String, bool)> = match system {
         System::Ps3 => {
             let xml = crate::update_store::read_bounded(&arquivo.with_file_name("TROPCONF.SFM"), 4 * 1024 * 1024).ok()?;
             String::from_utf8_lossy(&xml)
                 .split("<trophy ")
                 .skip(1)
-                .filter_map(|t| t.split_once("id=\"")?.1.split('"').next()?.trim().parse::<u32>().ok())
-                .map(|n| n.to_string())
+                .filter_map(|t| {
+                    let n = t.split_once("id=\"")?.1.split('"').next()?.trim().parse::<u32>().ok()?;
+                    let atributos = t.split('>').next().unwrap_or_default();
+                    Some((n.to_string(), atributos.contains("hidden=\"yes\"")))
+                })
                 .collect()
         }
-        _ => gpd(&crate::update_store::read_bounded(arquivo, 32 * 1024 * 1024).ok()?)?.iter().map(|c| c.id.to_string()).collect(),
+        _ => {
+            let todas = gpd(&crate::update_store::read_bounded(arquivo, 32 * 1024 * 1024).ok()?)?;
+            // Nenhuma com a marca: o arquivo não a traz, e não é o jogo inteiro que é secreto.
+            let marca = todas.iter().any(|c| c.mostra);
+            todas.iter().map(|c| (c.id.to_string(), marca && !c.mostra)).collect()
+        }
     };
     let mut out: Vec<crate::layout::AchievementRow> = todas
         .iter()
-        .map(|id| {
+        .map(|(id, secreta)| {
             let e = aviso(system, arquivo, id);
             crate::layout::AchievementRow {
                 name: e.title,
                 description: e.description,
                 unlocked: ja.contains(id),
+                secret: *secreta && !ja.contains(id),
                 gamerscore: e.gamerscore,
                 icon_url: e.icon_url,
                 icon: -1,
@@ -392,6 +405,11 @@ mod tests {
         assert_eq!(ganhas(System::Ps3, &achados[0]).unwrap(), HashSet::from(["1".to_string(), "12".to_string()]));
         let l = lista(System::Ps3, &dir, &["Jogo Um".into()]).unwrap();
         assert_eq!(l.iter().map(|l| (l.name.as_str(), l.unlocked)).collect::<Vec<_>>(), [("Luz & Sombra", true), ("Tudo", false)]);
+        assert!(l.iter().all(|l| !l.secret));
+        std::fs::write(jogo.join("TROPCONF.SFM"), xml.replace("hidden=\"no\"", "hidden=\"yes\"")).unwrap();
+        let l = lista(System::Ps3, &dir, &["Jogo Um".into()]).unwrap();
+        assert_eq!(l.iter().map(|l| (l.unlocked, l.secret)).collect::<Vec<_>>(), [(true, false), (false, true)], "a ganha não se esconde");
+        std::fs::write(jogo.join("TROPCONF.SFM"), xml).unwrap();
         assert!(lista(System::Ps3, &dir, &["Outro".into()]).is_none());
         let a = aviso(System::Ps3, &achados[0], "12");
         assert_eq!((a.title.as_str(), a.description.as_str()), ("Luz & Sombra", "Prata · Derrote o chefe"));

@@ -166,8 +166,13 @@ fn gravar(caminho: &std::path::Path, conta: &Conta) -> Result<()> {
     }
     let json = serde_json::to_vec(conta)?;
     let blob = xau_core::oauth::dpapi::protect(&json)?;
+    // Espera o disco antes de trocar o nome: sem isso, o PC que desliga logo em seguida fica
+    // com um arquivo do tamanho certo e só zeros dentro, e a conta some.
     let temporario = caminho.with_extension("parcial");
-    std::fs::write(&temporario, blob)?;
+    let mut arquivo = std::fs::File::create(&temporario)?;
+    std::io::Write::write_all(&mut arquivo, &blob)?;
+    arquivo.sync_all()?;
+    drop(arquivo);
     std::fs::rename(&temporario, caminho)?;
     Ok(())
 }
@@ -381,12 +386,26 @@ pub async fn renovar() -> Result<Option<String>> {
     Ok(Some(xauth))
 }
 
-/// O token de eventos da conta guardada, só quando é mesmo um token de eventos.
-pub async fn token_de_eventos() -> Result<Option<String>> {
+/// O token é mesmo de eventos? Pelo certificado conhecido, ou por ser OUTRO que não o do
+/// token comum da mesma conta.
+///
+/// O CERTIFICADO MUDA. O `xau-core` só conhecia um antigo: desde novembro de 2026 todo token
+/// de eventos era recusado aqui, e as conquistas dos jogos que só aceitam eventos ficaram
+/// desligadas. O pedido vai com o `RelyingParty` de eventos; se ele fosse ignorado, voltaria
+/// um token comum, com o certificado do comum.
+fn e_de_eventos(token: &str, comum: &str) -> bool {
+    use xau_core::events::etw::{is_events_rp_token, token_certificate};
+    is_events_rp_token(token)
+        || matches!((token_certificate(token), token_certificate(comum)), (Some(a), Some(b)) if a != b)
+}
+
+/// O token de eventos da conta guardada, só quando é mesmo um token de eventos. `comum` é o
+/// da sessão (ver `e_de_eventos`).
+pub async fn token_de_eventos(comum: &str) -> Result<Option<String>> {
     let Some(mut conta) = ler()? else { return Ok(None) };
     let token = issue_for(&conta.device, &mut conta.user, Some(xau_core::oauth::consts::XBOX_EVENTS_RELYING_PARTY)).await?;
     guardar(&conta)?;
-    Ok(xau_core::events::etw::is_events_rp_token(&token).then_some(token))
+    Ok(e_de_eventos(&token, comum).then_some(token))
 }
 
 /// Abre a janela do login (`vitrine.exe --login-xbox`) e espera ela fechar. Devolve o token
@@ -484,6 +503,33 @@ mod tests {
         });
     }
 
+    /// Um token com o certificado `x5t` no cabeçalho, no formato do Xbox.
+    fn token_com(x5t: &str) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let json = format!(r#"{{"alg":"RSA-OAEP","x5t":"{x5t}"}}"#);
+        let mut b64 = String::new();
+        for c in json.as_bytes().chunks(3) {
+            let n = c.iter().fold(0u32, |n, b| (n << 8) | *b as u32) << (8 * (3 - c.len()));
+            for i in 0..=c.len() {
+                b64.push(ABC[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        format!("XBL3.0 x=1;{b64}.a.b.c.d")
+    }
+
+    /// O certificado dos eventos já mudou e pode mudar de novo: vale o conhecido e vale o que
+    /// não é o do token comum. O comum e o que não se lê, nunca.
+    #[test]
+    fn token_de_eventos_vale_com_certificado_novo() {
+        let comum = token_com("COMUM");
+        assert!(super::e_de_eventos(&token_com("9wLGzMJDNzXXXX"), &comum), "o antigo");
+        assert!(super::e_de_eventos(&token_com("Tj0G3nlgV8eg12RNBQzq0g9iy44"), "lixo"), "o de agora");
+        assert!(super::e_de_eventos(&token_com("O_PROXIMO"), &comum));
+        assert!(!super::e_de_eventos(&token_com("COMUM"), &comum), "o pedido foi ignorado: veio um comum");
+        assert!(!super::e_de_eventos(&token_com("O_PROXIMO"), "lixo"), "sem com que comparar");
+        assert!(!super::e_de_eventos("lixo", &comum));
+    }
+
     /// O token de eventos sai pela conta guardada e é mesmo de eventos; o pacote
     /// de moldes do XAU carrega e monta um evento. SÓ LÊ: nada é enviado.
     #[test]
@@ -496,8 +542,12 @@ mod tests {
             let comum = super::issue_xauth(&conta.device, &mut conta.user).await.unwrap();
             println!("EVENTOS token de eventos reconhecido: {}", xau_core::events::etw::is_events_rp_token(&token));
             println!("EVENTOS token comum reconhecido como de eventos: {}", xau_core::events::etw::is_events_rp_token(&comum));
-            assert!(xau_core::events::etw::is_events_rp_token(&token));
-            assert!(!xau_core::events::etw::is_events_rp_token(&comum));
+            // Só o cabeçalho do JWE (algoritmo e certificado), que não é segredo.
+            for (qual, t) in [("eventos", &token), ("comum", &comum)] {
+                println!("EVENTOS cabeçalho {qual}: {}", t.split_once(';').and_then(|(_, j)| j.split('.').next()).unwrap_or("?"));
+            }
+            assert!(super::e_de_eventos(&token, &comum));
+            assert!(!super::e_de_eventos(&comum, &comum));
             let dir = std::env::temp_dir().join(format!("vitrine-eventos-{}", std::process::id()));
             let bundle = xau_core::events::EventsBundle::load_or_download(&dir).await.unwrap();
             println!("EVENTOS {} jogos com moldes", bundle.supported_titles().len());

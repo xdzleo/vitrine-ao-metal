@@ -181,6 +181,9 @@ impl Tela {
     /// Ao abrir: começa pela aba que tem jogos, no topo da lista.
     pub fn abrir(&mut self, voltar: (Screen, crate::console_model::Page)) {
         self.voltar = Some(voltar);
+        /* A LISTA QUE NÃO VEIO PODE SER PEDIDA DE NOVO: sem rede uma vez, o jogo ficava em
+         * "Baixando as conquistas deste jogo..." até fechar o Tungsten. */
+        self.pedidos.clear();
         self.jogo = None;
         self.sel_conquista = 0;
         if let Some(p) = &self.dados {
@@ -204,6 +207,11 @@ impl Tela {
         self.sel[ABA_RECENTES] = i.unwrap_or(0).min(self.recentes.len().saturating_sub(1));
     }
 
+    fn atualizar(&mut self) -> Pedido {
+        self.pedidos.clear();
+        Pedido::Atualizar
+    }
+
     pub fn entrada(&mut self, e: Entrada) -> Pedido {
         if self.jogo.is_some() {
             if e.back {
@@ -216,7 +224,7 @@ impl Tela {
             let volta = e.up as usize + e.left as usize * 8;
             self.sel_conquista = (self.sel_conquista + passo).saturating_sub(volta).min(n.saturating_sub(1));
             if e.atualizar {
-                return Pedido::Atualizar;
+                return self.atualizar();
             }
             return Pedido::Nada;
         }
@@ -241,7 +249,7 @@ impl Tela {
             return Pedido::Nada;
         }
         if e.atualizar {
-            return Pedido::Atualizar;
+            return self.atualizar();
         }
         let n = self.jogos().len();
         // Sem jogos ainda (o perfil não chegou), nada a mover: a posição pedida fica.
@@ -832,6 +840,19 @@ mod tests {
         assert_eq!(t.sel_conquista, 9, "direita pula uma tela");
         assert_eq!(t.entrada(Entrada { back: true, ..Default::default() }), Pedido::Nada);
         assert_eq!(t.entrada(Entrada { back: true, ..Default::default() }), Pedido::Sair);
+    }
+
+    #[test]
+    fn a_lista_que_nao_veio_e_pedida_de_novo() {
+        let mut t = tela();
+        let pedida = Pedido::Lista { title_id: 3, x360: false };
+        assert_eq!(t.entrada(Entrada { down: 9, ..Default::default() }), Pedido::Nada);
+        assert_eq!(t.entrada(Entrada { accept: true, ..Default::default() }), pedida);
+        t.entrada(Entrada { back: true, ..Default::default() });
+        t.entrada(Entrada { atualizar: true, ..Default::default() });
+        assert_eq!(t.entrada(Entrada { accept: true, ..Default::default() }), pedida, "depois de atualizar");
+        t.abrir((Screen::Console, crate::console_model::Page::Home));
+        assert_eq!(t.entrada(Entrada { accept: true, ..Default::default() }), pedida, "ao abrir a tela de novo");
     }
 
     #[test]

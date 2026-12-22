@@ -796,6 +796,9 @@ fn baixar(url: &str, destino: &Path, parar: &AtomicBool, passo: &dyn Fn(f32)) ->
         use std::io::Write;
         let cliente = reqwest::Client::builder()
             .timeout(Duration::from_secs(3600))
+            .connect_timeout(Duration::from_secs(30))
+            // Uma conexão muda (o Wi-Fi que caiu) não segura a instalação por uma hora.
+            .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("sem rede ({e})"))?;
         let mut resposta = cliente.get(url).send().await.map_err(|_| "o download não começou (sem internet?)".to_string())?;

@@ -1306,6 +1306,10 @@ pub struct UiState {
     /// O download do save do Xbox deste jogo: (bytes prontos, bytes do save inteiro).
     pub save_nuvem_andamento: Option<(u64, u64)>,
     pub save_escolha: usize,
+    /// A origem marcada foi a pessoa que marcou (e não a sugestão).
+    pub save_escolha_feita: bool,
+    /// Há dois saves diferentes que nunca foram sincronizados: a pessoa precisa dizer qual vale.
+    pub save_conflito: bool,
     pub xbox_session: crate::xbox_session::Status,
     pub connecting: bool,
     /// O login do Xbox em andamento: o código e onde digitá-lo.
@@ -1646,6 +1650,8 @@ impl Default for UiState {
             save_nuvem_pendente: false,
             save_nuvem_andamento: None,
             save_escolha: 0,
+            save_escolha_feita: false,
+            save_conflito: false,
             xbox_session: Default::default(),
             connecting: false,
             xbox_codigo: String::new(),
@@ -2643,7 +2649,7 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
         AjusteLinha::AvisoXbox => {
             // Com o Xbox na lista, o aviso é sobre a cópia (a nuvem não respondeu); sem ele, é o motivo da falta.
             let na_lista = ui.save_opcoes.iter().any(|o| o.starts_with("Xbox"));
-            let titulo = if na_lista { "Nuvem do Xbox não conferida" } else { "Sem save do Xbox para escolher" };
+            let titulo = if ui.save_conflito { "Dois saves diferentes" } else if na_lista { "Nuvem do Xbox não conferida" } else { "Sem save do Xbox para escolher" };
             let mut detalhe = ui.save_aviso.clone();
             if let Some(c) = detalhe.chars().next() { detalhe = c.to_uppercase().collect::<String>() + &detalhe[c.len_utf8()..]; }
             (titulo.into(), detalhe, if na_lista { ic::REFRESH } else { ic::CLOSE }, None)

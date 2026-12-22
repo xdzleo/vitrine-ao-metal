@@ -162,8 +162,10 @@ fn em_uso(arquivo: &Path) -> bool {
     arquivo.is_file() && std::fs::OpenOptions::new().write(true).open(arquivo).is_err()
 }
 
-/// Extrai o zip por cima da pasta. Cada arquivo vai primeiro para `<nome>.tungsten-novo` e
-/// depois troca de lugar com o velho: um zip que falha no meio não deixa arquivo pela metade.
+/// Extrai o zip por cima da pasta, em duas partes: primeiro TODOS os arquivos vão para
+/// `<nome>.tungsten-novo`; só com todos no disco, e nenhum dos velhos em uso, é que trocam de
+/// lugar. Disco cheio, ou o VODKA aberto durante o download, não deixa a pasta com metade de
+/// uma versão e metade da outra.
 fn extrair(zip: &[u8], pasta: &Path) -> Result<usize, String> {
     let mut arq = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| format!("o zip veio estragado ({e})"))?;
     // Primeiro confere tudo: nenhum caminho fora da pasta.
@@ -173,7 +175,21 @@ fn extrair(zip: &[u8], pasta: &Path) -> Result<usize, String> {
             return Err(format!("o zip tem um caminho fora da pasta ({}), nada foi trocado", f.name()));
         }
     }
-    let mut feitos = 0;
+    let mut novos: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let r = escrever_novos(&mut arq, pasta, &mut novos).and_then(|()| match novos.iter().find(|(_, d)| em_uso(d)) {
+        Some((_, d)) => Err(format!("{} está em uso: feche o VODKA e tente de novo; nada foi trocado", d.file_name().unwrap_or_default().to_string_lossy())),
+        None => novos.iter().try_for_each(|(novo, destino)| std::fs::rename(novo, destino).map_err(|e| format!("{}: {e}", destino.display()))),
+    });
+    if r.is_err() {
+        for (novo, _) in &novos {
+            let _ = std::fs::remove_file(novo);
+        }
+    }
+    r.map(|()| novos.len())
+}
+
+/// A primeira parte de [`extrair`]: escreve os `.tungsten-novo` e anota cada par (novo, destino).
+fn escrever_novos(arq: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, pasta: &Path, novos: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
     for i in 0..arq.len() {
         let mut f = arq.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = f.enclosed_name() else { continue };
@@ -186,16 +202,11 @@ fn extrair(zip: &[u8], pasta: &Path) -> Result<usize, String> {
             std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
         }
         let novo = destino.with_file_name(format!("{}.tungsten-novo", destino.file_name().unwrap_or_default().to_string_lossy()));
+        novos.push((novo.clone(), destino));
         let mut saida = std::fs::File::create(&novo).map_err(|e| format!("{}: {e}", novo.display()))?;
         std::io::copy(&mut f, &mut saida).map_err(|e| format!("{}: {e}", novo.display()))?;
-        drop(saida);
-        std::fs::rename(&novo, &destino).map_err(|e| {
-            let _ = std::fs::remove_file(&novo);
-            format!("{}: {e}", destino.display())
-        })?;
-        feitos += 1;
     }
-    Ok(feitos)
+    Ok(())
 }
 
 struct Http {
@@ -206,7 +217,7 @@ struct Http {
 impl Http {
     fn novo() -> Option<Self> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-        let c = reqwest::Client::builder().timeout(Duration::from_secs(600)).user_agent("Tungsten").build().ok()?;
+        let c = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(Duration::from_secs(600)).user_agent("Tungsten").build().ok()?;
         Some(Self { rt, c })
     }
     fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
@@ -346,6 +357,17 @@ mod tests {
         let mau = zip_de(&[("vodka.exe", b"x"), ("../fora.txt", b"x")]);
         assert!(extrair(&mau, &pasta).is_err());
         assert_eq!(std::fs::read(pasta.join("vodka.exe")).unwrap(), b"novo", "zip ruim não troca nada");
+        // Um arquivo do fim da lista aberto por um programa: os do começo também não trocam.
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::write(pasta.join("z.dll"), b"velha").unwrap();
+        let aberto = std::fs::OpenOptions::new().read(true).share_mode(1).open(pasta.join("z.dll")).unwrap();
+        let outro = zip_de(&[("vodka.exe", b"mais novo"), ("z.dll", b"nova")]);
+        assert!(extrair(&outro, &pasta).is_err());
+        assert_eq!(std::fs::read(pasta.join("vodka.exe")).unwrap(), b"novo", "em uso: nada pela metade");
+        assert!(!pasta.join("vodka.exe.tungsten-novo").exists(), "sem sobras");
+        drop(aberto);
+        assert_eq!(extrair(&outro, &pasta), Ok(2));
+        assert_eq!(std::fs::read(pasta.join("z.dll")).unwrap(), b"nova");
         let _ = std::fs::remove_dir_all(&pasta);
     }
 

@@ -537,6 +537,14 @@ fn tela_do_console() -> Option<windows::Win32::Foundation::RECT> {
     (right > left && bottom > top).then_some(windows::Win32::Foundation::RECT { left, top, right, bottom })
 }
 
+/// A resolução da tela onde o jogo vai abrir: a do console com "jogos sempre nesta tela"; sem
+/// a opção, a principal do Windows, que é onde ele nasce. Com a TV 4K no console e o monitor
+/// 1080p como principal, o jogo era gravado em 4K para abrir no monitor.
+pub fn nativa() -> (u32, u32) {
+    let modo = if tela_do_console().is_some() { crate::display_mode::current() } else { crate::display_mode::principal() };
+    modo.map(|m| (m.width, m.height)).unwrap_or((0, 0))
+}
+
 /// Uma janela comum (com título ou borda) que não cobre o monitor. `cobre` vem
 /// de `monitors::covers`: maximizada com a barra de título à vista não cobre.
 fn precisa(janela: (i32, i32, i32, i32), cobre: bool, com_borda: bool) -> bool {

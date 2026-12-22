@@ -46,6 +46,12 @@ const PUBLICA_MS: u64 = 500;
 /// E É BARATO: lá, um torrent que não está em cache faz o download falhar na
 /// largada, e o "polling" é a pessoa apertar iniciar de novo.
 const POLL_RD_S: u64 = 15;
+/// A primeira pergunta, logo depois de adicionar ou de escolher os arquivos: o que o
+/// Real-Debrid já tem fica pronto na hora, e esperava meio minuto à toa.
+const PRIMEIRO_POLL_RD_S: u64 = 3;
+/// A conta não pôde ser conferida (sem internet): de quanto em quanto tentar, dobrando.
+const VALIDAR_S: u64 = 30;
+const VALIDAR_TETO_S: u64 = 600;
 
 /// Quanto tempo o cliente HTTP espera SEM RECEBER UM BYTE.
 ///
@@ -454,6 +460,29 @@ pub fn livre_no_volume(caminho: &Path) -> Option<u64> {
     ok.ok().map(|()| livre)
 }
 
+/// Quanto os arquivos desta pasta ocupam DE VERDADE no disco. O torrent cria os arquivos do
+/// tamanho final, vazios: o tamanho deles não diz quanto veio, o espaço ocupado diz.
+pub fn ocupado_em(pasta: &Path) -> u64 {
+    fn somar(pasta: &Path, fundo: u32) -> u64 {
+        let Ok(entradas) = std::fs::read_dir(pasta) else { return 0 };
+        entradas.flatten().map(|e| {
+            let Ok(tipo) = e.file_type() else { return 0 };
+            if tipo.is_dir() {
+                return if fundo > 0 { somar(&e.path(), fundo - 1) } else { 0 };
+            }
+            if !tipo.is_file() { return 0; }
+            let mut largo = e.path().as_os_str().encode_wide_lossy();
+            largo.push(0);
+            let mut alto = 0u32;
+            let baixo = unsafe {
+                windows::Win32::Storage::FileSystem::GetCompressedFileSizeW(windows::core::PCWSTR(largo.as_ptr()), Some(&mut alto))
+            };
+            if baixo == u32::MAX { e.metadata().map_or(0, |m| m.len()) } else { u64::from(alto) << 32 | u64::from(baixo) }
+        }).sum()
+    }
+    somar(pasta, 16)
+}
+
 /// `encode_wide` sem depender do traço estar importado no escopo de quem lê.
 trait WideLossy {
     fn encode_wide_lossy(&self) -> Vec<u16>;
@@ -514,15 +543,15 @@ struct Mundo {
     cancelar: std::collections::HashMap<u64, Arc<AtomicBool>>,
     /// Fase, pares e velocidade de cada torrent vivo.
     vivos: std::collections::HashMap<u64, Arc<crate::torrent::Vivo>>,
-    /// Quanto um torrent tinha quando o motor parou (pausa, espera). Torrent não
-    /// tem partes prontas na tarefa; sem isto a linha pausada voltaria a 0%.
+    /// Quanto do que falta já estava no disco quando a transferência parou (pausa, espera,
+    /// Tungsten fechado). Sem isto a linha pausada voltaria a 0%, no torrent e no HTTP.
     torrent_parado: std::collections::HashMap<u64, u64>,
     /// Quando o último byte chegou, em segundos desde a abertura.
     ultimo_byte: u64,
     /// A tela de downloads está na frente?
     olhando: bool,
     /// O resumo do último retrato publicado, para não publicar igual.
-    ultimo_digest: u64,
+    ultimo_digest: AtomicU64,
     /// Velocidade calculada uma vez por publicação, não por pedaço.
     velocidade: std::collections::HashMap<u64, (u64, u64)>,
     conta: String,
@@ -531,6 +560,17 @@ struct Mundo {
     /// Até quando (em `agora`) o código de entrada vale. Vencido, ele sai da tela: antes, o
     /// código morto ficava ali e o relógio perguntava ao Real-Debrid para sempre.
     device_ate: u64,
+    /// Quando perguntar de novo se a pessoa já autorizou. O Real-Debrid diz o intervalo;
+    /// perguntar a cada giro do relógio (duas vezes por segundo) rende um castigo.
+    device_poll: u64,
+    /// Quando conferir a conta de novo, se a internet não respondeu; e a espera da vez.
+    validar_em: Option<u64>,
+    validar_espera: u64,
+    /// A última renovação da sessão do Real-Debrid. Uma por minuto: recusada logo depois de
+    /// renovar, o problema é a conta.
+    renovado_em: Option<std::time::Instant>,
+    /// Torrents que a pessoa já tinha na conta com arquivos de fora, já pedidos de novo.
+    readicionados: std::collections::HashSet<u64>,
     /// A espera do disco cheio, dobrando por volume.
     espera_disco: u64,
     /// Os que terminaram e ainda não foram entregues à biblioteca.
@@ -613,13 +653,18 @@ impl Mundo {
             torrent_parado: std::collections::HashMap::new(),
             ultimo_byte: 0,
             olhando: false,
-            ultimo_digest: 0,
+            ultimo_digest: AtomicU64::new(0),
             velocidade: std::collections::HashMap::new(),
             conta: String::new(),
             rd_checked:false,
             status: String::new(),
             device: None,
             device_ate: 0,
+            device_poll: 0,
+            validar_em: None,
+            validar_espera: VALIDAR_S,
+            renovado_em: None,
+            readicionados: std::collections::HashSet::new(),
             espera_disco: ESPERA_DISCO_S,
             prontos_pendentes: Vec::new(),
             dona_da_fila: true,
@@ -749,6 +794,10 @@ fn proximo_prazo(mundo: &Mundo) -> Option<Duration> {
     if let Some(device) = mundo.device.as_ref() {
         menor = Some(menor.map_or(device.intervalo, |m| m.min(device.intervalo)));
     }
+    if let Some(quando) = mundo.validar_em {
+        let falta = quando.saturating_sub(agora);
+        menor = Some(menor.map_or(falta, |m| m.min(falta)));
+    }
 
     /* A PUBLICAÇÃO SÓ ARMA RELÓGIO SE HOUVER O QUE PUBLICAR. Fila vazia, tudo
      * pronto ou tudo pausado: zero temporizadores, zero despertares. É o que
@@ -782,6 +831,9 @@ async fn tique(
     let agora = mundo.agora();
     mundo.fila.tique(agora, mundo.ultimo_byte);
     for (&id,cancel) in &mundo.cancelar{if mundo.fila.get(id).is_none_or(|j|j.state!=State::Transferindo){cancel.store(true,Ordering::Release);}}
+    if mundo.validar_em.is_some_and(|quando| agora >= quando) {
+        validar_conta(mundo).await;
+    }
     poll_debrid(mundo).await;
     poll_device(mundo).await;
     // O progresso de descompactar e instalar não muda o resumo da fila.
@@ -809,12 +861,28 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
         .map(|(id, bytes)| (*id, bytes.load(Ordering::Relaxed)))
         .chain(mundo.vivos.iter().map(|(id, vivo)| (!*id, vivo.assinatura())))
         .collect();
-    let digest = if mundo.olhando {
-        mundo.fila.digest_visivel(&feitos)
-    } else {
-        mundo.fila.digest_estrutural()
+    let digest = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        if mundo.olhando {
+            mundo.fila.digest_visivel(&feitos).hash(&mut h);
+            // "tento de novo em 48 s" e a velocidade de quem parou de receber também mudam.
+            if mundo.fila.should_tick() { mundo.agora().hash(&mut h); }
+        } else {
+            mundo.fila.digest_estrutural().hash(&mut h);
+            // O cartão da biblioteca mostra a porcentagem inteira, e só ela.
+            for job in mundo.fila.jobs().iter().filter(|j| j.total > 0) {
+                let no_disco = mundo.progresso.get(&job.id).map_or(0, |b| b.load(Ordering::Relaxed));
+                ((job.feitos() + no_disco) * 100 / job.total).hash(&mut h);
+            }
+        }
+        (&mundo.status, &mundo.conta, mundo.rd_checked, mundo.device.is_some(), mundo.prontos_pendentes.len()).hash(&mut h);
+        (mundo.extracao_erro.len(), mundo.instalacoes.len(), mundo.olhando).hash(&mut h);
+        h.finish()
     };
-    if !forcado && digest == mundo.ultimo_digest {
+    /* O RESUMO NUNCA ERA GUARDADO, e a comparação dava sempre "mudou": baixando com a
+     * biblioteca na frente, a tela acordava e redesenhava a cada dois segundos à toa. */
+    if mundo.ultimo_digest.swap(digest, Ordering::Relaxed) == digest && !forcado {
         return;
     }
 
@@ -950,7 +1018,9 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
                 .or_else(|| {
                     mundo.velocidade.get(&id).map(|(bytes, quando)| {
                         let dt = agora.saturating_sub(*quando).max(1);
-                        feitos.saturating_sub(*bytes) / dt
+                        // Só o arquivo da vez: somando os prontos, o segundo volume de um
+                        // repack começava a "40 GB/s".
+                        no_disco.saturating_sub(*bytes) / dt
                     })
                 })
                 .unwrap_or(0);
@@ -1279,6 +1349,11 @@ async fn tratar(
             if parada && !mundo.cancelar.contains_key(&id) {
                 if let Some(job) = mundo.fila.get_mut(id) {
                     job.tentativas = 0;
+                    // Acabaram os caminhos: tentar de novo é tentar todos.
+                    if matches!(job.state, State::Falhou { .. }) {
+                        let degraus = job.degraus.clone();
+                        job.trocar_degraus(degraus);
+                    }
                 }
                 mundo.fila.set_state(id, State::Fila);
                 gravar_tarefa(mundo, id);
@@ -1301,6 +1376,7 @@ async fn tratar(
         Command::Cancelar(id) => {
             marcar_cancelamento(mundo, id);
             mundo.extracao_erro.remove(&id);
+            mundo.torrent_parado.remove(&id);
             /* CANCELAR DEIXA OS BYTES NO DISCO e diz a pasta. Apagar 40 GB num
              * aperto é a única coisa irreversível daqui, e a regra desta casa
              * — a mesma da sincronização com o Xbox — é que o irreversível se
@@ -1365,19 +1441,26 @@ fn enfileirar(mundo: &mut Mundo, titulo: &str, uri: &str, pelo_debrid: Option<bo
         .map(|c| c.tem_token() && !c.calado())
         .unwrap_or(false);
     let destino = mundo.pasta_destino();
-    let id = mundo.fila.enfileirar(titulo, uri, &destino, tem_debrid, agora);
-    /* A escolha só vale para quem ainda não começou: uma tarefa que já anda
+    let _ = agora;
+    /* A escolha só vale para quem ainda não começou, ou parou: uma tarefa que já anda
      * (o mesmo endereço pedido de novo) segue pelo degrau em que está. */
-    if let (Some(pelo_debrid), Some(job)) = (pelo_debrid, mundo.fila.get_mut(id)) {
-        if job.state == State::Fila && job.degrau == 0 && job.slots.is_empty() {
-            job.degraus = crate::queue::degraus_por(uri, tem_debrid, pelo_debrid);
-        }
+    let recomeca = mundo.fila.get(queue::identidade(uri).0).is_none_or(queue::Job::parada);
+    /* A DATA É DO CALENDÁRIO, E NÃO DESDE A ABERTURA. Com o relógio do programa, o jogo
+     * pedido há dez segundos ficava "mais velho" que o de ontem: a ordem da fila embaralhava
+     * a cada abertura, e a lista das prontas jogava fora as mais novas. */
+    let id = mundo.fila.enfileirar(titulo, uri, &destino, tem_debrid, desde_1970());
+    if let (Some(pelo_debrid), Some(job)) = (pelo_debrid.filter(|_| recomeca), mundo.fila.get_mut(id)) {
+        job.trocar_degraus(crate::queue::degraus_por(uri, tem_debrid, pelo_debrid));
     }
     mundo.status = match pelo_debrid {
         Some(true) if tem_debrid => format!("{titulo} entrou na fila pelo Real-Debrid"),
         _ => format!("{titulo} entrou na fila"),
     };
     gravar_tarefa(mundo, id);
+}
+
+fn desde_1970() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn marcar_cancelamento(mundo: &mut Mundo, id: u64) {
@@ -1391,12 +1474,19 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
     let agora = mundo.agora();
     let bytes = mundo.progresso.remove(&id).map(|b| b.load(Ordering::Relaxed));
     mundo.cancelar.remove(&id);
-    mundo.velocidade.remove(&id);
-    if mundo.vivos.remove(&id).is_some() {
-        match (&resultado, bytes) {
-            (Fim::TorrentPronto(_), _) | (_, None) => mundo.torrent_parado.remove(&id),
-            (_, Some(n)) => mundo.torrent_parado.insert(id, n),
-        };
+    let comecou = mundo.velocidade.remove(&id).map_or(0, |(ja, _)| ja);
+    mundo.vivos.remove(&id);
+    match (&resultado, bytes) {
+        (Fim::TorrentPronto(_) | Fim::SlotPronto { .. } | Fim::Degrau(_), _) | (_, None) => mundo.torrent_parado.remove(&id),
+        (_, Some(n)) => mundo.torrent_parado.insert(id, n),
+    };
+    /* QUEM ANDOU NÃO GASTA TENTATIVA. O contador só zerava com o arquivo inteiro: num jogo de
+     * 60 GB num arquivo só, a quinta queda da conexão, horas depois da primeira, trocava de
+     * caminho com o download quase no fim. */
+    if bytes.unwrap_or(0).saturating_sub(comecou) >= queue::SINCRONIZA_BYTES {
+        if let Some(job) = mundo.fila.get_mut(id) {
+            job.tentativas = 0;
+        }
     }
 
     /* O FIM SÓ CONDUZ A TAREFA SE ELA AINDA É DELE. Pausada (ou já devolvida à fila por um
@@ -1442,7 +1532,7 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
         Fim::Cancelada => {
             // A Resume arriving while pause flushes must remain queued.
             if mundo.fila.get(id).is_some_and(|job|job.state==State::Fila){return;}
-            if mundo.fila.get(id).is_some_and(|job|job.state==State::Transferindo){mundo.fila.ceder_a_vaga(id, State::Pausada, agora);}
+            if mundo.fila.get(id).is_some_and(|job|job.state==State::Transferindo){mundo.fila.ceder_a_vaga(id, State::Pausada, agora);gravar_tarefa(mundo,id);}
         }
     }
 }
@@ -1491,7 +1581,8 @@ fn concluir(mundo: &mut Mundo, id: u64) {
     if nomear_pelo_conteudo(&job.pasta) > 0 {
         renomear_slots_pelo_disco(mundo, id);
     }
-    if !crate::hatch::conjuntos(&job.pasta).is_empty() {
+    let conjuntos = crate::hatch::conjuntos(&job.pasta);
+    if !conjuntos.is_empty() && !crate::hatch::jogo_solto(&job.pasta, &conjuntos) {
         iniciar_extracao(mundo, id);
         return;
     }
@@ -1499,6 +1590,11 @@ fn concluir(mundo: &mut Mundo, id: u64) {
     mundo.status = format!("{} terminou", job.titulo);
     instalar_sozinho(mundo, &pronto);
     mundo.prontos_pendentes.push(pronto);
+    podar(mundo);
+}
+
+/// As prontas mais antigas saem da lista.
+fn podar(mundo: &mut Mundo) {
     let ocupadas: Vec<u64> = mundo.extracoes.keys().chain(mundo.extracao_erro.keys()).copied().collect();
     let saiu = mundo.fila.podar_prontas(&ocupadas);
     for id in saiu {
@@ -1518,7 +1614,25 @@ async fn agendar(
     if !mundo.dona_da_fila {
         return;
     }
+    /* UMA VOLTA POR MUDANÇA. Parando na primeira que não começou, a que caiu para outro
+     * caminho e todas as de trás ficavam "NA FILA" para sempre: sem nada andando não há
+     * relógio armado, e só outro aperto acordava a fila. Volta enquanto a tarefa MUDOU (caiu,
+     * espera, ficou pronta); parada no mesmo lugar, para. */
+    let teto = mundo.fila.jobs().len() * 6 + 6;
+    for _ in 0..teto {
+        dar_arquivo_e_preparar(mundo).await;
+        let Some(id) = mundo.fila.proxima() else { break };
+        let retrato = |m: &Mundo| m.fila.get(id).map(|j| (j.state.clone(), j.degrau, j.debrid_id.clone()));
+        let antes = retrato(mundo);
+        if !comecar(mundo, id, devolver).await && retrato(mundo) == antes {
+            break;
+        }
+    }
+    publicar(mundo, worker, false);
+}
 
+/// Dá ao direto o arquivo dele e manda ao Real-Debrid quem espera por ele.
+async fn dar_arquivo_e_preparar(mundo: &mut Mundo) {
     /* O DEGRAU DIRETO GANHA O ARQUIVO AQUI, e sem isto ele nunca baixaria: o
      * executor exige um `Slot` para saber onde escrever, e no caminho do
      * Real-Debrid os slots vêm da resposta do `info`. Um endereço HTTP comum
@@ -1580,22 +1694,6 @@ async fn agendar(
     for id in candidatos {
         preparar_no_debrid(mundo, id).await;
     }
-
-    /* E a vaga local vai para quem já pode começar. `proxima` PULA quem não
-     * pode — ver `Job::pode_comecar` —, então uma tarefa parada esperando um
-     * aperto não tranca a fila atrás dela.
-     *
-     * O `break` no insucesso é o que impede o laço de girar: `comecar` já
-     * mudou o estado da tarefa (para espera, para outro degrau) antes de
-     * devolver falso, então a próxima volta veria outra candidata — mas
-     * insistir na mesma volta gastaria requisições ao Real-Debrid em rajada,
-     * que é exatamente o que o portão de ritmo existe para evitar. */
-    while let Some(id) = mundo.fila.proxima() {
-        if !comecar(mundo, id, devolver).await {
-            break;
-        }
-    }
-    publicar(mundo, worker, false);
 }
 
 /// Começa a transferência de um arquivo.
@@ -1629,6 +1727,7 @@ async fn comecar(
                 Ok(files)=>Fim::TorrentPronto(files),
                 Err(crate::torrent::Error::Cancelled)=>Fim::Cancelada,
                 Err(crate::torrent::Error::Disk)=>Fim::Espera(Why::SemEspaco),
+                Err(crate::torrent::Error::Sumiu)=>Fim::Espera(Why::ArquivoSumiu),
                 Err(crate::torrent::Error::Missing|crate::torrent::Error::Invalid)=>Fim::Degrau(Why::SemCaminho),
                 Err(crate::torrent::Error::Network)=>Fim::Espera(Why::Rede),
                 Err(crate::torrent::Error::SemPares)=>Fim::Espera(Why::SemSeeders),
@@ -1688,8 +1787,16 @@ async fn comecar(
             };
             let link = if debrid_id=="hoster" {uri.clone()}else{match rd.info(&debrid_id).await {
                 Ok(info) => info.links.get(indice).cloned().unwrap_or_default(),
+                // Saiu da conta (a pessoa apagou lá, ou expirou): adiciona de novo. Os
+                // arquivos que já vieram continuam valendo.
+                Err(debrid::Erro::NaoAchei) => {
+                    if let Some(job) = mundo.fila.get_mut(id) {
+                        job.debrid_id.clear();
+                    }
+                    return false;
+                }
                 Err(erro) => {
-                    reagir_ao_debrid(mundo, id, erro);
+                    reagir_ao_debrid(mundo, id, erro).await;
                     return false;
                 }
             }};
@@ -1709,7 +1816,7 @@ async fn comecar(
                     },
                 ),
                 Err(erro) => {
-                    reagir_ao_debrid(mundo, id, erro);
+                    reagir_ao_debrid(mundo, id, erro).await;
                     return false;
                 }
             }
@@ -1757,6 +1864,10 @@ async fn comecar(
         let resultado = transferir(&http, &endereco, &alvo, &esperado, direto, &progresso, &cancelar, &saber).await;
         let fim = match resultado {
             Ok(bytes) => Fim::SlotPronto { nome, bytes },
+            /* LINK MORTO NÃO RESSUSCITA: no direto, um 404 vai logo para o caminho seguinte,
+             * em vez de seis minutos dizendo "o servidor recusou, tento de novo". No
+             * Real-Debrid a próxima tentativa pede um link novo, e aí vale insistir. */
+            Err(Parada::Recusada { why: why @ Why::ServidorRecusou(400..=499), .. }) if direto => Fim::Degrau(why),
             Err(parada) => parada.para_a_fila(),
         };
         let _ = devolver.send(Command::Fim { id, resultado: fim });
@@ -1765,8 +1876,24 @@ async fn comecar(
 }
 
 /// Um erro do Real-Debrid vira estado da fila — ou estado da CONTA.
-fn reagir_ao_debrid(mundo: &mut Mundo, id: u64, erro: debrid::Erro) {
+async fn reagir_ao_debrid(mundo: &mut Mundo, id: u64, erro: debrid::Erro) {
     let agora = mundo.agora();
+    /* A SESSÃO VENCE COM O TUNGSTEN ABERTO. A chave que o código do telefone dá dura pouco, e
+     * só era renovada na abertura: horas depois, o primeiro pedido recusado tirava do
+     * Real-Debrid a fila inteira e mandava entrar de novo. */
+    if erro == debrid::Erro::SemToken {
+        match renovar_sessao(mundo).await {
+            Renovacao::Sim => {
+                mundo.fila.ceder_a_vaga(id, State::Esperando { ate: agora + 1, why: Why::Rede }, agora);
+                return;
+            }
+            Renovacao::SemRede => {
+                mundo.fila.tentar_de_novo(id, Why::Rede, agora);
+                return;
+            }
+            Renovacao::Nao => {}
+        }
+    }
     if erro.de_conta() {
         /* FALHA DE CONTA DERRUBA O DEGRAU DE TODAS AS TAREFAS DE UMA VEZ, e
          * põe uma linha no topo da tela. Deixar cada tarefa descobrir sozinha
@@ -1788,13 +1915,49 @@ fn reagir_ao_debrid(mundo: &mut Mundo, id: u64, erro: debrid::Erro) {
     if erro.transitorio() {
         let why = match erro {
             debrid::Erro::Cheia => Why::DebridCheio,
-            _ => Why::Rede,
+            debrid::Erro::Rede(_) => Why::Rede,
+            debrid::Erro::NaoAchei => Why::ServidorRecusou(404),
+            // Respondeu, mas não agora: não é a internet daqui.
+            _ => Why::ServidorRecusou(0),
         };
         mundo.fila.tentar_de_novo(id, why, agora);
         return;
     }
     mundo.status = erro.frase();
     mundo.fila.cair_de_degrau(id, Why::ServidorRecusou(0), agora);
+}
+
+enum Renovacao {
+    Sim,
+    Nao,
+    SemRede,
+}
+
+/// Troca a chave vencida por outra, com o que o código do telefone deixou guardado.
+async fn renovar_sessao(mundo: &mut Mundo) -> Renovacao {
+    if mundo.prefs.rd_refresh.is_empty()
+        || mundo.renovado_em.is_some_and(|q| q.elapsed() < Duration::from_secs(60))
+    {
+        return Renovacao::Nao;
+    }
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+    let p = &mundo.prefs;
+    match debrid::token(&http, &p.rd_client_id, &p.rd_client_secret, &p.rd_refresh, true).await {
+        Ok(tokens) => {
+            mundo.renovado_em = Some(std::time::Instant::now());
+            mundo.prefs.rd_token = tokens.access.clone();
+            if !tokens.refresh.is_empty() {
+                mundo.prefs.rd_refresh = tokens.refresh;
+            }
+            if mundo.prefs.gravar(&mundo.raiz).is_err() {
+                mundo.status = "A sessão foi renovada, mas não pôde ser salva".into();
+            }
+            mundo.rd = Some(debrid::Client::new(tokens.access));
+            Renovacao::Sim
+        }
+        Err(erro) if erro.transitorio() => Renovacao::SemRede,
+        Err(_) => Renovacao::Nao,
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1804,7 +1967,8 @@ fn reagir_ao_debrid(mundo: &mut Mundo, id: u64, erro: debrid::Erro) {
 async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
     let agora = mundo.agora();
     let Some(job) = mundo.fila.get(id) else { return };
-    if !job.slots.is_empty(){return;}
+    // Com arquivos e o torrent na conta, já está preparada. Sem o torrent (sumiu de lá), prepara de novo.
+    if !job.slots.is_empty() && !job.debrid_id.is_empty(){return;}
     let title=job.titulo.clone();
     let uri = job.uri.clone();
     let mut debrid_id = job.debrid_id.clone();
@@ -1819,25 +1983,10 @@ async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
                 job.total=file.filesize;job.debrid_id="hoster".into();
                 job.slots=vec![queue::Slot{nome:nome_de_uri(&file.filename,&title),bytes:file.filesize,pronto:false,validador:file.validador}];
             },
-            Err(error)=>reagir_ao_debrid(mundo,id,error),
+            Err(error)=>reagir_ao_debrid(mundo,id,error).await,
         }
         return;
     }
-    /* UMA REQUISIÇÃO BARATA ANTES DE GASTAR O `addMagnet`, trocando um erro
-     * ambíguo por uma frase. E o teto vem da conta, não de um número
-     * inventado. */
-    match rd.active_count().await {
-        Ok((nb, limite)) if limite > 0 && nb >= limite => {
-            mundo.fila.tentar_de_novo(id, Why::DebridCheio, agora);
-            return;
-        }
-        Err(erro) => {
-            reagir_ao_debrid(mundo, id, erro);
-            return;
-        }
-        _ => {}
-    }
-
     if debrid_id.is_empty() {
         // Já está na conta? Sem procurar, toda retomada re-adiciona o torrent
         // e come vaga de `activeCount`.
@@ -1848,7 +1997,7 @@ async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
                 Ok(Some(achado)) => debrid_id = achado,
                 Ok(None) => {}
                 Err(erro) => {
-                    reagir_ao_debrid(mundo, id, erro);
+                    reagir_ao_debrid(mundo, id, erro).await;
                     return;
                 }
             }
@@ -1856,15 +2005,25 @@ async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
     }
 
     if debrid_id.is_empty() {
-        let magnet = if uri.starts_with("btih:") {
-            format!("magnet:?xt=urn:btih:{}", &uri[5..])
-        } else {
-            uri.clone()
-        };
-        match if magnet.starts_with("http"){rd.add_torrent_url(&magnet).await}else{rd.add_magnet(&magnet).await} {
+        /* UMA REQUISIÇÃO BARATA ANTES DE GASTAR O `addMagnet`, trocando um erro
+         * ambíguo por uma frase. E o teto vem da conta, não de um número
+         * inventado. SÓ QUANDO VAI ADICIONAR: o torrent que já está lá ocupa uma das vagas,
+         * e a conta cheia por causa dele mesmo o fazia esperar vaga para sempre. */
+        match rd.active_count().await {
+            Ok((nb, limite)) if limite > 0 && nb >= limite => {
+                mundo.fila.tentar_de_novo(id, Why::DebridCheio, agora);
+                return;
+            }
+            Err(erro) => {
+                reagir_ao_debrid(mundo, id, erro).await;
+                return;
+            }
+            _ => {}
+        }
+        match adicionar_no_debrid(rd, &uri).await {
             Ok(novo) => debrid_id = novo,
             Err(erro) => {
-                reagir_ao_debrid(mundo, id, erro);
+                reagir_ao_debrid(mundo, id, erro).await;
                 return;
             }
         }
@@ -1874,11 +2033,21 @@ async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
         job.debrid_id = debrid_id.clone();
         job.state = State::Preparando {
             desde: agora,
-            ultimo_poll: agora,
+            ultimo_poll: (agora + PRIMEIRO_POLL_RD_S).saturating_sub(POLL_RD_S),
             progresso_la: 0,
         };
     }
     gravar_tarefa(mundo, id);
+}
+
+async fn adicionar_no_debrid(rd: &debrid::Client, uri: &str) -> Result<String, debrid::Erro> {
+    if uri.starts_with("http") {
+        rd.add_torrent_url(uri).await
+    } else if let Some(hash) = uri.strip_prefix("btih:") {
+        rd.add_magnet(&format!("magnet:?xt=urn:btih:{hash}")).await
+    } else {
+        rd.add_magnet(uri).await
+    }
 }
 
 /// Pergunta ao Real-Debrid como vão as preparações.
@@ -1915,28 +2084,39 @@ async fn poll_debrid(mundo: &mut Mundo) {
                 continue;
             }
             Err(erro) => {
-                reagir_ao_debrid(mundo, id, erro);
+                reagir_ao_debrid(mundo, id, erro).await;
                 continue;
             }
         };
 
+        let caminhos: Vec<&str> = info.arquivos.iter().map(|f| f.path.as_str()).collect();
+        let valem = queue::escolher_arquivos(&caminhos);
         if info.status == debrid::Status::WaitingFilesSelection {
-            let escolhidos: Vec<u32> = info
-                .arquivos
-                .iter()
-                .filter(|f| queue::wanted_file(&f.path))
-                .map(|f| f.id)
-                .collect();
-            let Some(rd) = mundo.rd.as_ref() else { return };
+            let escolhidos: Vec<u32> = info.arquivos.iter().zip(&valem).filter(|(_, vale)| **vale).map(|(f, _)| f.id).collect();
             if let Err(erro) = rd.select(&debrid_id, &escolhidos).await {
-                reagir_ao_debrid(mundo, id, erro);
+                reagir_ao_debrid(mundo, id, erro).await;
             }
             if let Some(job) = mundo.fila.get_mut(id) {
                 if let State::Preparando { ultimo_poll, .. } = &mut job.state {
-                    *ultimo_poll = agora;
+                    *ultimo_poll = (agora + PRIMEIRO_POLL_RD_S).saturating_sub(POLL_RD_S);
                 }
             }
             continue;
+        }
+
+        /* O TORRENT JÁ ESTAVA NA CONTA COM ARQUIVOS DE FORA (a pessoa escolheu só alguns no
+         * site, ou uma versão antiga daqui escolheu menos): o jogo viria pela metade e diria
+         * "pronto". Adiciona de novo e escolhe tudo. Uma vez por tarefa. */
+        let falta_arquivo = info.arquivos.iter().zip(&valem).any(|(f, vale)| *vale && !f.selected);
+        if info.status == debrid::Status::Downloaded && falta_arquivo && mundo.readicionados.insert(id) {
+            let uri = mundo.fila.get(id).map(|j| j.uri.clone()).unwrap_or_default();
+            if let Ok(novo) = adicionar_no_debrid(rd, &uri).await {
+                if let Some(job) = mundo.fila.get_mut(id) {
+                    job.debrid_id = novo;
+                }
+                gravar_tarefa(mundo, id);
+                continue;
+            }
         }
 
         if info.status.terminal_ruim() {
@@ -1984,7 +2164,8 @@ async fn poll_debrid(mundo: &mut Mundo) {
                     .collect()
             };
             if let Some(job) = mundo.fila.get_mut(id) {
-                if job.slots.is_empty() {
+                // Os de antes valem se for o mesmo conjunto (o torrent foi adicionado de novo).
+                if job.slots.len() != nomes.len() {
                     job.slots = nomes;
                 }
                 if job.total == 0 {
@@ -2234,6 +2415,7 @@ async fn iniciar_device(mundo: &mut Mundo) {
         Ok(device) => {
             mundo.status = "digite o código no telefone".into();
             mundo.device_ate = mundo.agora() + device.expira_em.max(60);
+            mundo.device_poll = mundo.agora() + device.intervalo;
             mundo.device = Some(device);
         }
         Err(erro) => mundo.status = erro.frase(),
@@ -2249,6 +2431,10 @@ async fn poll_device(mundo: &mut Mundo) {
         mundo.status = "o código expirou; entre de novo para gerar outro".into();
         return;
     }
+    if mundo.agora() < mundo.device_poll {
+        return;
+    }
+    mundo.device_poll = mundo.agora() + device.intervalo;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -2285,31 +2471,50 @@ async fn aplicar_token(mundo: &mut Mundo, token: String,oauth:bool) {
             mundo.prefs.rd_token=token;
             if !oauth{mundo.prefs.rd_refresh.clear();mundo.prefs.rd_client_id.clear();mundo.prefs.rd_client_secret.clear();}
             if mundo.prefs.gravar(&mundo.raiz).is_err(){mundo.prefs=previous;mundo.status="Não foi possível salvar a chave protegida pelo Windows".into();return;}
+            mundo.validar_em=None;mundo.renovado_em=None;
             mundo.rd_checked=account.premium;
             mundo.conta=if account.premium {"Real-Debrid conectado".into()}else{"Conta válida, sem assinatura Premium ativa".into()};
             mundo.status=mundo.conta.clone();mundo.rd=account.premium.then_some(candidate);
+        }
+        /* A PESSOA JÁ AUTORIZOU NO TELEFONE, e o código não serve duas vezes. A internet
+         * falhando bem agora jogava a chave fora; guardada, ela é conferida depois. */
+        Err(error) if oauth && error.transitorio() => {
+            mundo.prefs.rd_token=token;let _=mundo.prefs.gravar(&mundo.raiz);
+            mundo.rd=Some(candidate);mundo.rd_checked=false;
+            conferir_depois(mundo);
         }
         Err(error)=>{mundo.status=format!("Chave não autorizada: {}. Confira a chave ou conecte novamente.",error.frase());if mundo.rd.is_none(){mundo.conta=mundo.status.clone();}}
     }
 }
 async fn validar_conta(mundo:&mut Mundo){
+    mundo.validar_em=None;
     if mundo.rd_checked{return;}
     let Some(rd)=mundo.rd.as_ref() else{return;};
     let mut result=rd.user().await;
     // OAuth refresh uses the same device grant, once per account validation.
     // A rejected refresh is never retried in a loop.
-    if result.as_ref().err().is_some_and(debrid::Erro::de_conta) && !mundo.prefs.rd_refresh.is_empty() {
-        if let Ok(tokens)=debrid::token(&mundo.http,&mundo.prefs.rd_client_id,&mundo.prefs.rd_client_secret,&mundo.prefs.rd_refresh,true).await {
-            mundo.prefs.rd_token=tokens.access.clone();if !tokens.refresh.is_empty(){mundo.prefs.rd_refresh=tokens.refresh;}
-            if mundo.prefs.gravar(&mundo.raiz).is_err(){mundo.status="A sessão foi renovada, mas não pôde ser salva".into();}mundo.rd=Some(debrid::Client::new(tokens.access));
-            result=mundo.rd.as_ref().unwrap().user().await;
+    if result.as_ref().err() == Some(&debrid::Erro::SemToken) {
+        match renovar_sessao(mundo).await {
+            Renovacao::Sim => if let Some(rd)=mundo.rd.as_ref() { result=rd.user().await; },
+            Renovacao::SemRede => result=Err(debrid::Erro::Rede(String::new())),
+            Renovacao::Nao => {}
         }
     }
     match result {
         Ok(account) if account.premium=>{mundo.rd_checked=true;mundo.conta="Real-Debrid conectado".into();},
         Ok(_)=>{mundo.rd=None;mundo.conta="Conta válida, sem assinatura Premium ativa".into();},
+        /* SEM INTERNET NÃO É SEM CONTA. O Tungsten abre junto com o Windows, antes de a rede
+         * subir: a conta era dada por desconectada, mandava entrar de novo, e toda tarefa do
+         * Real-Debrid passava para o torrent sozinha. Agora ela espera e confere depois. */
+        Err(e) if e.transitorio()=>conferir_depois(mundo),
         Err(e)=>{mundo.rd=None;mundo.conta=format!("Real-Debrid desconectado: {}. Conecte novamente nas configurações.",e.frase());}
     }
+}
+
+fn conferir_depois(mundo:&mut Mundo){
+    mundo.conta="Real-Debrid sem resposta; confiro de novo quando a internet voltar".into();
+    mundo.validar_em=Some(mundo.agora()+mundo.validar_espera);
+    mundo.validar_espera=(mundo.validar_espera*2).min(VALIDAR_TETO_S);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2477,7 +2682,7 @@ async fn transferir(
                  * rápido e cair para o caminho seguinte, em vez de entrar em laço
                  * de retentativa. 408 e 429 são as exceções — os dois querem
                  * dizer "de novo mais tarde", não "nunca". */
-                let why = if (400..500).contains(&status) && status != 408 && status != 429 {
+                let why = if status >= 400 && status != 408 && status != 429 {
                     Why::ServidorRecusou(status)
                 } else {
                     Why::Rede
@@ -2641,10 +2846,23 @@ fn gravar_tarefa(mundo: &Mundo, id: u64) {
     let dir = mundo.tarefas_dir();
     let _ = std::fs::create_dir_all(&dir);
     let corpo = queue::render_one(job);
-    let temp = dir.join(format!("{id:016x}.parcial"));
-    if std::fs::write(&temp, corpo).is_ok() {
-        let _ = std::fs::rename(&temp, caminho_da_tarefa(mundo, id));
+    gravar_firme(&caminho_da_tarefa(mundo, id), &corpo);
+}
+
+/// Escreve ao lado, MANDA PARA O DISCO e só então troca. Sem o `sync_all`, uma queda de
+/// energia logo depois deixava o arquivo do tamanho certo cheio de zeros: a tarefa sumia da
+/// fila, ou o jogo instalado sumia da biblioteca.
+fn gravar_firme(caminho: &Path, corpo: &str) -> bool {
+    let temp = caminho.with_extension("gravando");
+    let escrito = std::fs::File::create(&temp).and_then(|mut f| {
+        f.write_all(corpo.as_bytes())?;
+        f.sync_all()
+    });
+    let ok = escrito.is_ok() && std::fs::rename(&temp, caminho).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&temp);
     }
+    ok
 }
 
 fn apagar_tarefa(mundo: &Mundo, id: u64) {
@@ -2696,6 +2914,16 @@ fn carregar(mundo: &mut Mundo) {
 
     queue::on_boot(&mut jobs);
     jobs.sort_by_key(|job| job.criada);
+    /* A LINHA ABRE COM O QUE JÁ BAIXOU, e não em 0%: a pausada de ontem parecia perdida. */
+    for job in jobs.iter().filter(|j| !matches!(j.state, State::Pronta | State::Entregue)) {
+        let tem = match job.degrau_atual() {
+            Some(Degrau::Torrent) if job.total > 0 => ocupado_em(&job.pasta).min(job.total),
+            _ => job.parcial().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len()),
+        };
+        if tem > 0 {
+            mundo.torrent_parado.insert(job.id, tem);
+        }
+    }
     mundo.fila.adotar(jobs);
     mundo.status = if ruins > 0 {
         format!("{ruins} tarefa(s) estragada(s) foram ignoradas")
@@ -2771,7 +2999,8 @@ fn iniciar_extracao(mundo: &mut Mundo, id: u64) {
         // Um conjunto por vez; o primeiro que não termina para os outros.
         for conjunto in crate::hatch::conjuntos(&pasta) {
             progresso.milesimos.store(0, Ordering::Relaxed);
-            fim = crate::hatch::extrair(&conjunto, &pasta, &progresso);
+            // Ao lado do compactado: na raiz da tarefa, ou na pasta que o torrent trouxe.
+            fim = crate::hatch::extrair(&conjunto, conjunto.parent().unwrap_or(&pasta), &progresso);
             if fim != crate::hatch::Fim::Ok {
                 break;
             }
@@ -2792,6 +3021,7 @@ fn extracao_terminou(mundo: &mut Mundo, id: u64, fim: crate::hatch::Fim) {
     mundo.status = format!("{} pronto", job.titulo);
     instalar_sozinho(mundo, &pronto);
     mundo.prontos_pendentes.push(pronto);
+    podar(mundo);
 }
 
 /// Na abertura: o que ficou pela metade continua. Tarefa pronta sem marcador
@@ -2851,6 +3081,10 @@ fn instalar_sozinho(mundo: &mut Mundo, pronto: &Pronto) {
      * ignora o modo silencioso e espera para sempre; sem os componentes do
      * caminho direto, fica o cartão "Instalar". */
     if crate::instalador::e_dodi(&setup) && !crate::instalador::direto_disponivel() {
+        return;
+    }
+    // O repack que a pessoa já apagou não vira "o instalador não está mais na pasta" a cada abertura.
+    if !setup.is_file() {
         return;
     }
     let ja_tentou = pasta_do_repack(mundo, &setup)
@@ -2961,12 +3195,11 @@ fn instalar_em(mundo: &mut Mundo, titulo: String, setup: PathBuf, continuar: Opt
         let marcador = baixado.join("vitrine.jogo");
         if let Ok(texto) = std::fs::read_to_string(&marcador) {
             if !texto.lines().any(|l| l.trim() == TENTOU) {
-                let _ = std::fs::write(&marcador, format!("{texto}{TENTOU}
-"));
+                gravar_firme(&marcador, &format!("{}\n{TENTOU}\n", texto.trim_end()));
             }
         }
         let partes = crate::instalador::partes_principais(setup.parent().unwrap_or(Path::new("."))).len();
-        let _ = std::fs::write(baixado.join(BILHETE), format!(
+        gravar_firme(&baixado.join(BILHETE), &format!(
             "titulo={}\nuri={uri}\nsetup={}\ndestino={}\nlog={}\npartes={partes}\n",
             titulo.replace('\n', " "), setup.display(), destino.display(), log.display()
         ));
@@ -3063,6 +3296,13 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
             instalar_em(mundo, valor("titulo"), setup, continuar);
             continue;
         }
+        /* NEM COMEÇOU: esperava a vez (um instalador por vez) quando o Tungsten fechou. Dizer
+         * que falhou deixava o jogo no cartão "Instalar" sem ninguém ter tentado; começa agora. */
+        if !destino.as_os_str().is_empty() && !destino.exists() && setup.is_file() && !Path::new(&valor("log")).exists() {
+            let _ = std::fs::remove_file(pasta.join(BILHETE));
+            instalar_em(mundo, valor("titulo"), setup, None);
+            continue;
+        }
         let log = std::fs::read_to_string(valor("log")).unwrap_or_default();
         let sucesso = crate::instalador::sucesso_no_log(&log);
         let partes: u32 = valor("partes").parse().unwrap_or(0);
@@ -3118,6 +3358,7 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
         return;
     }
     let apagadas = mundo.instalacoes[idx].progresso.apagadas.load(Ordering::Relaxed);
+    let gasto = apagadas > 0 || mundo.instalacoes[idx].progresso.gasto.load(Ordering::Acquire);
     let titulo = mundo.instalacoes[idx].titulo.clone();
     let setup_agora = mundo.instalacoes[idx].setup.clone();
     let repack = pasta_do_repack(mundo, &setup_agora);
@@ -3126,17 +3367,18 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
     }
     if !resultado.ok {
         let mut frase = resultado.motivo.clone();
-        if resultado.na_tela && apagadas == 0 {
+        if resultado.na_tela && !gasto {
             /* O PILOTO NÃO SOUBE RESPONDER: o próximo A abre o instalador na tela de
              * verdade, como um duplo clique. Só quando a pessoa pede. */
             mundo.na_tela.insert(setup_agora.clone());
             frase.push_str(" · aperte A no jogo para abrir o instalador na tela");
         }
-        if apagadas > 0 {
+        if gasto {
             /* SEM AS PARTES, O "INSTALAR" NUNCA MAIS FUNCIONA. Sem marcador e
              * sem tarefa, a próxima abertura mostra o jogo como "Baixar" de
              * novo. O que restou no disco fica: é o que um torrent reaproveita. */
-            frase.push_str(&format!(" · {}: baixe de novo", partes_apagadas(apagadas)));
+            let o_que = if apagadas > 0 { partes_apagadas(apagadas) } else { "o repack já não está inteiro".into() };
+            frase.push_str(&format!(" · {o_que}: baixe de novo"));
             if let Some(pasta) = repack.as_deref() {
                 let _ = std::fs::remove_file(pasta.join("vitrine.jogo"));
             }
@@ -3191,7 +3433,7 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
         titulo.replace('\n', " "), uri, alvo
     );
     let onde = if marcador_no_jogo { pasta.clone() } else { baixado.clone().unwrap_or_else(|| pasta.clone()) };
-    let _ = std::fs::write(onde.join("vitrine.jogo"), corpo);
+    gravar_firme(&onde.join("vitrine.jogo"), &corpo);
 
     // O repack sai inteiro, com as travas: na dúvida, fica.
     let frase_limpeza = match baixado.as_deref() {
@@ -3248,7 +3490,7 @@ fn escrever_marcador(job: &Job) -> Pronto {
         alvo,
         estado
     );
-    let _ = std::fs::write(job.pasta.join("vitrine.jogo"), corpo);
+    gravar_firme(&job.pasta.join("vitrine.jogo"), &corpo);
     Pronto {
         uri: job.uri.clone(),
         titulo: job.titulo.clone(),
@@ -3264,9 +3506,10 @@ fn escrever_marcador(job: &Job) -> Pronto {
 /// que não terminou (sem espaço, com senha), e aí nada abaixo da pasta é
 /// oferecido: um instalador numa pasta pela metade é o defeito clássico.
 pub fn varrer_pasta(pasta: &Path) -> (String, String) {
-    let mut instalador = None;
+    let mut instaladores: Vec<PathBuf> = Vec::new();
     let mut jogavel: Option<(u64, PathBuf)> = None;
     let mut tem_arquivo = false;
+    let mut embrulhado = None;
 
     if let Ok(entradas) = std::fs::read_dir(pasta) {
         for entrada in entradas.flatten() {
@@ -3285,7 +3528,7 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
             if ext == "msi" || ext == "iso" || (ext == "exe" && (nome.starts_with("setup") || nome.contains("install")))
             {
                 if !crate::instalador::e_redistribuivel(&nome) {
-                    instalador = Some(caminho.clone());
+                    instaladores.push(caminho.clone());
                 }
                 continue;
             }
@@ -3294,7 +3537,7 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
                 /* INSTALADOR DE NOME QUALQUER NÃO É O JOGO: o "Jogo-v1.2.exe" do
                  * InstallShield, do Clickteam, um autoextraível. O binário diz. */
                 if crate::instalador::examinar(&caminho).cara_de_instalador {
-                    instalador.get_or_insert_with(|| caminho.clone());
+                    embrulhado.get_or_insert_with(|| caminho.clone());
                     continue;
                 }
                 let bytes = entrada.metadata().map(|m| m.len()).unwrap_or(0);
@@ -3324,7 +3567,7 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
     if let Some(exe) = jogavel.map(|(_, p)| p).or(abaixo) {
         return (exe.to_string_lossy().to_string(), "jogavel".into());
     }
-    if let Some(setup) = instalador {
+    if let Some(setup) = crate::instalador::principal(instaladores).or(embrulhado) {
         return (setup.to_string_lossy().to_string(), "instalar".into());
     }
     (pasta.to_string_lossy().to_string(), "arquivos".into())
@@ -4992,6 +5235,90 @@ mod testes_download_e_instalacao {
     fn mundo_de_teste(raiz: &Path) -> (Mundo, tokio::sync::mpsc::UnboundedReceiver<Command>) {
         let (eu, caixa) = tokio::sync::mpsc::unbounded_channel();
         (Mundo::novo(raiz.to_path_buf(), Prefs::ler(raiz), eu), caixa)
+    }
+
+    fn um_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    fn um_shared() -> Arc<Shared> {
+        Arc::new(Shared { version: AtomicU64::new(0), snapshot: Default::default() })
+    }
+
+    /// A primeira da fila que cai do caminho dela não segura as de trás: antes elas ficavam
+    /// "NA FILA" até outro aperto.
+    #[test]
+    fn a_que_cai_nao_segura_as_de_tras() {
+        let raiz = temp("nao-segura");
+        let (mut mundo, _caixa) = mundo_de_teste(&raiz);
+        let jogos = mundo.pasta_destino();
+        mundo.rd = None;
+        // Montada quando havia conta; a conta saiu.
+        let sem_conta = mundo.fila.enfileirar("Sem conta", "https://rapidgator.net/file/abc123", &jogos, true, 0);
+        // Já veio inteira: não há o que transferir, e ela sai da fila sem começar nada.
+        let primeira = mundo.fila.enfileirar("Primeira", "http://127.0.0.1:1/a.zip", &jogos, false, 0);
+        mundo.fila.get_mut(primeira).unwrap().slots =
+            vec![Slot { nome: "a.zip".into(), bytes: 1, pronto: true, validador: String::new() }];
+        let segunda = mundo.fila.enfileirar("Segunda", "http://127.0.0.1:1/b.zip", &jogos, false, 0);
+        let (eu, _fins) = tokio::sync::mpsc::unbounded_channel();
+        um_runtime().block_on(agendar(&mut mundo, &um_shared(), &eu));
+        assert!(mundo.cancelar.contains_key(&segunda), "a segunda começou: {:?}", mundo.fila.get(segunda).map(|j| j.state.clone()));
+        assert_ne!(mundo.fila.get(primeira).unwrap().state, State::Fila);
+        assert_eq!(mundo.fila.get(sem_conta).unwrap().degrau_atual(), Some(Degrau::Entregar));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Sem internet na abertura, a conta continua ligada e é conferida depois.
+    #[test]
+    fn sem_internet_a_conta_nao_e_desligada() {
+        let raiz = temp("conta-sem-rede");
+        let (mut mundo, _caixa) = mundo_de_teste(&raiz);
+        mundo.rd = Some(debrid::Client::em("chave", "http://127.0.0.1:1"));
+        um_runtime().block_on(validar_conta(&mut mundo));
+        assert!(mundo.rd.is_some() && !mundo.rd_checked);
+        assert!(mundo.validar_em.is_some(), "marcada para conferir de novo");
+        assert!(mundo.conta.contains("confiro de novo"), "{}", mundo.conta);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Quem baixou bastante antes de a rede cair não gasta tentativa; quem não andou, gasta.
+    #[test]
+    fn quem_andou_nao_gasta_tentativa() {
+        let raiz = temp("tentativas");
+        let (mut mundo, _caixa) = mundo_de_teste(&raiz);
+        let jogos = mundo.pasta_destino();
+        let id = mundo.fila.enfileirar("Jogo", "https://exemplo.org/a.zip", &jogos, false, 0);
+        let rt = um_runtime();
+        let mut cair = |bytes: u64| {
+            let job = mundo.fila.get_mut(id).unwrap();
+            job.state = State::Transferindo;
+            job.tentativas = 3;
+            mundo.progresso.insert(id, Arc::new(AtomicU64::new(bytes)));
+            rt.block_on(terminou(&mut mundo, id, Fim::Espera(Why::Rede)));
+            mundo.fila.get(id).unwrap().tentativas
+        };
+        let (parada, andou) = (cair(1000), cair(queue::SINCRONIZA_BYTES + 1));
+        assert!(andou < parada, "andou {andou}, parada {parada}");
+        assert!(andou <= 1);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Nada mudou, nada é publicado: a tela da biblioteca não redesenha à toa.
+    #[test]
+    fn retrato_igual_nao_e_publicado_de_novo() {
+        let raiz = temp("digest");
+        let (mut mundo, _caixa) = mundo_de_teste(&raiz);
+        let jogos = mundo.pasta_destino();
+        mundo.fila.enfileirar("Jogo", "https://exemplo.org/a.zip", &jogos, false, 0);
+        let shared = um_shared();
+        publicar(&mundo, &shared, false);
+        let v = shared.version.load(Ordering::Relaxed);
+        publicar(&mundo, &shared, false);
+        assert_eq!(shared.version.load(Ordering::Relaxed), v);
+        mundo.status = "outra coisa".into();
+        publicar(&mundo, &shared, false);
+        assert!(shared.version.load(Ordering::Relaxed) > v);
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     /// Dois repacks do mesmo jogo instalando juntos (o da DODI e o da FitGirl, mandados pela

@@ -113,12 +113,53 @@ fn conferido() -> Option<PathBuf> {
 /* Quais arquivos são compactados                                     */
 /* ------------------------------------------------------------------ */
 
+/// Os compactados de um download: os da raiz da pasta ou, sem nenhum nela, os das pastas logo
+/// abaixo.
+///
+/// O TORRENT TRAZ A PASTA DELE. A release em `.rar` por torrent fica em `Tarefa\\Release\\x.rar`,
+/// e olhando só a raiz nada era descompactado: o download terminava como "arquivos". (Pelo
+/// Real-Debrid a pasta comum some, e lá funcionava.)
+pub fn conjuntos(pasta: &Path) -> Vec<PathBuf> {
+    let na_raiz = conjuntos_em(pasta);
+    if !na_raiz.is_empty() {
+        return na_raiz;
+    }
+    let mut out: Vec<PathBuf> = subpastas(pasta).iter().flat_map(|p| conjuntos_em(p)).collect();
+    out.sort();
+    out
+}
+
+fn subpastas(pasta: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(pasta).map(|e| e.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
+}
+
+/// O jogo já está solto na pasta, e o compactado é um pedaço dele (o `data.zip` que o jogo lê).
+/// Descompactar consome o arquivo: o jogo ficava sem os próprios dados.
+///
+/// É solto quando há o executável do jogo (ou o instalador) ao lado do compactado. Só em outra
+/// pasta (o `Crack\\Jogo.exe` de uma release em `.rar`), vale quem pesa mais.
+pub fn jogo_solto(pasta: &Path, conjuntos: &[PathBuf]) -> bool {
+    let ao_lado = conjuntos.iter().filter_map(|c| c.parent()).any(|dir| {
+        std::fs::read_dir(dir).is_ok_and(|e| {
+            e.flatten().any(|e| {
+                let nome = e.file_name().to_string_lossy().to_ascii_lowercase();
+                nome.ends_with(".exe") && !crate::instalador::e_redistribuivel(&nome)
+                    && (nome.starts_with("setup") || !crate::instalador::nao_e_o_jogo(&nome))
+            })
+        })
+    });
+    ao_lado || (crate::instalador::executavel(pasta).is_some() && {
+        let compactado: u64 = conjuntos.iter().map(|c| tamanho(&partes(c))).sum();
+        compactado.saturating_mul(2) < crate::instalador::tamanho_da_pasta(pasta)
+    })
+}
+
 /// A primeira parte de cada conjunto compactado da pasta (sem descer nela).
 ///
 /// UMA ENTRADA POR CONJUNTO: `Jogo.part1.rar` representa `part2..partN`;
 /// `Jogo.rar` representa `.r00..`; `Jogo.7z.001` representa `.002..`. O
 /// HatchZip aceita qualquer parte, mas passar todas seria extrair N vezes.
-pub fn conjuntos(pasta: &Path) -> Vec<PathBuf> {
+fn conjuntos_em(pasta: &Path) -> Vec<PathBuf> {
     let Ok(entradas) = std::fs::read_dir(pasta) else {
         return Vec::new();
     };
@@ -136,27 +177,7 @@ fn nome_minusculo(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
-/// O nome é o começo de um conjunto compactado?
-pub fn primeira_parte(nome: &str) -> bool {
-    // `.parcial` é download em andamento; o diário do HatchZip não é arquivo.
-    if nome.ends_with(".parcial") || nome.contains(".hatchzip") {
-        return false;
-    }
-    if let Some(base) = nome.strip_suffix(".rar") {
-        // `x.part01.rar` só vale como parte 1; `x.rar` sozinho vale.
-        return match base.rsplit_once(".part") {
-            Some((_, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
-                n.trim_start_matches('0') == "1"
-            }
-            _ => true,
-        };
-    }
-    if nome.ends_with(".zip") || nome.ends_with(".7z") {
-        return true;
-    }
-    // Volumes numerados de zip/7z: só o `.001`.
-    nome.ends_with(".7z.001") || nome.ends_with(".zip.001")
-}
+pub use crate::queue::primeira_parte;
 
 /// Todas as partes de um conjunto, para medir o tamanho que resta.
 fn partes(primeira: &Path) -> Vec<PathBuf> {
@@ -215,9 +236,10 @@ fn tamanho(partes: &[PathBuf]) -> u64 {
 
 /// Há uma extração interrompida nesta pasta?
 pub fn tem_diario(pasta: &Path) -> bool {
-    std::fs::read_dir(pasta).is_ok_and(|entradas| {
+    let aqui = |dir: &Path| std::fs::read_dir(dir).is_ok_and(|entradas| {
         entradas.flatten().any(|e| nome_minusculo(&e.path()).ends_with(".hatchzip"))
-    })
+    });
+    aqui(pasta) || subpastas(pasta).iter().any(|p| aqui(p))
 }
 
 /* ------------------------------------------------------------------ */
@@ -464,6 +486,35 @@ mod tests {
         assert_eq!(nomes("Jogo.rar"), ["Jogo.r00", "Jogo.r01", "Jogo.rar"]);
         assert_eq!(nomes("Extra.part1.rar"), ["Extra.part1.rar", "Extra.part2.rar"]);
         assert_eq!(nomes("Dados.7z.001"), ["Dados.7z.001", "Dados.7z.0010", "Dados.7z.002"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A release em `.rar` que o torrent pôs numa pasta própria também é descompactada; o
+    /// `data.zip` do jogo solto, não.
+    #[test]
+    fn acha_o_compactado_na_pasta_do_torrent_e_poupa_o_do_jogo() {
+        let dir = std::env::temp_dir().join(format!("vitrine-hatch-torrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let por = |nome: &str, bytes: usize| {
+            let p = dir.join(nome);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0u8; bytes]).unwrap();
+        };
+        por("release/Jogo-GRUPO/jogo.part1.rar", 900);
+        por("release/Jogo-GRUPO/jogo.part2.rar", 900);
+        por("release/Jogo-GRUPO/Crack/Jogo.exe", 50);
+        let release = dir.join("release");
+        let achados = conjuntos(&release);
+        assert_eq!(achados, [release.join("Jogo-GRUPO/jogo.part1.rar")]);
+        assert!(!jogo_solto(&release, &achados), "o crack ao lado não é o jogo");
+        por("solto/Jogo/Jogo.exe", 50);
+        por("solto/Jogo/data.zip", 900);
+        assert!(jogo_solto(&dir.join("solto"), &conjuntos(&dir.join("solto"))));
+        por("fundo/Jogo/bin/Jogo.exe", 900);
+        por("fundo/Jogo/musica.zip", 50);
+        assert!(jogo_solto(&dir.join("fundo"), &conjuntos(&dir.join("fundo"))));
+        por("so/Jogo.zip", 50);
+        assert!(!jogo_solto(&dir.join("so"), &conjuntos(&dir.join("so"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

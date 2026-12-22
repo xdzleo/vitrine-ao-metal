@@ -87,19 +87,39 @@ mod arquivo {
         Ok(bytes)
     }
 
+    /// O começo de todo arquivo da DPAPI: a versão e o GUID do provedor.
+    const DPAPI: [u8; 8] = [0x01, 0, 0, 0, 0xd0, 0x8c, 0x9d, 0xdf];
+
+    /* O ARQUIVO ZERADO. O PC que desliga de repente logo depois de uma gravação deixa o arquivo
+     * com o tamanho certo e só zeros dentro. Toda operação começa lendo as contas, então ele
+     * travava tudo (saves, loja, amigos), inclusive entrar de novo na conta. O que não é um
+     * arquivo da DPAPI não tem o que salvar: sai de lado, e a conta entra outra vez. Um erro da
+     * própria DPAPI num arquivo inteiro continua sendo erro, sem apagar nada. */
     pub fn ler(chave: &str) -> io::Result<Option<Vec<u8>>> {
-        match std::fs::read(caminho(chave)?) {
+        ler_em(&caminho(chave)?)
+    }
+
+    fn ler_em(arquivo: &std::path::Path) -> io::Result<Option<Vec<u8>>> {
+        match std::fs::read(arquivo) {
+            Ok(blob) if !blob.starts_with(&DPAPI) => {
+                std::fs::rename(arquivo, arquivo.with_extension("estragado"))?;
+                Ok(None)
+            }
             Ok(blob) => dpapi(&blob, false).map(Some),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Grava num temporário e renomeia: nunca fica um arquivo pela metade.
+    /// Grava num temporário, espera o disco e renomeia: nunca fica um arquivo pela metade.
+    /// Sem esperar, o nome trocava antes de o conteúdo chegar ao disco (ver `ler`).
     pub fn gravar(chave: &str, valor: &[u8]) -> io::Result<()> {
         let destino = caminho(chave)?;
         let temporario = destino.with_extension("parcial");
-        std::fs::write(&temporario, dpapi(valor, true)?)?;
+        let mut arquivo = std::fs::File::create(&temporario)?;
+        io::Write::write_all(&mut arquivo, &dpapi(valor, true)?)?;
+        arquivo.sync_all()?;
+        drop(arquivo);
         std::fs::rename(&temporario, &destino)
     }
 
@@ -115,6 +135,26 @@ mod arquivo {
         let arquivo = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(pasta()?.join(".trava"))?;
         arquivo.lock()?;
         Ok(arquivo)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn o_arquivo_zerado_sai_de_lado_e_o_inteiro_fica() {
+        let dir = std::env::temp_dir().join(format!("xodus-cofre-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("conta.bin");
+        std::fs::write(&a, vec![0u8; 6838]).unwrap();
+        assert!(ler_em(&a).unwrap().is_none());
+        assert!(!a.exists() && a.with_extension("estragado").exists());
+        std::fs::write(&a, dpapi(b"conta", true).unwrap()).unwrap();
+        assert_eq!(ler_em(&a).unwrap().unwrap(), b"conta");
+        // Da DPAPI, mas que ela recusa: é erro, e o arquivo continua lá.
+        let mut torto = dpapi(b"conta", true).unwrap();
+        let fim = torto.len() - 1;
+        torto[fim] ^= 1;
+        std::fs::write(&a, torto).unwrap();
+        assert!(ler_em(&a).is_err() && a.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(test)]

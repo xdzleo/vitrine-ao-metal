@@ -1031,11 +1031,9 @@ fn keyboard_input(v: VIRTUAL_KEY, up: bool) -> INPUT {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: v,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
+                // As setas são teclas "estendidas": sem a marca, viram as do teclado numérico.
+                dwFlags: if matches!(v, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) }
+                    | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
                 ..Default::default()
             },
         },
@@ -1097,6 +1095,7 @@ fn mouse_input(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
     }
 }
 unsafe fn mouse(down: MOUSE_EVENT_FLAGS, up: MOUSE_EVENT_FLAGS) -> bool {
+    let [down, up] = [down, up].map(crate::mouse_controle::botao_do_windows);
     send(&[mouse_input(0, 0, down, 0), mouse_input(0, 0, up, 0)])
 }
 

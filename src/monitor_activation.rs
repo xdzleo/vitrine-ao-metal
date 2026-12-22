@@ -62,7 +62,7 @@ pub fn available(active: &[Monitor]) -> Vec<Monitor> {
     if let Ok((paths, _)) = query(QDC_ALL_PATHS) {
         for path in paths.iter().filter(|p| p.targetInfo.targetAvailable.as_bool()) {
             if let Some((id, name)) = name(path) {
-                if !out.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
+                if !out.iter().any(|m| m.e_a(&id)) {
                     out.push(Monitor { name: if name.is_empty() { "Tela conectada".into() } else { name }, id, ..Default::default() });
                 }
             }
@@ -90,7 +90,7 @@ fn free_source<'a>(paths: &'a [DISPLAYCONFIG_PATH_INFO], id: &str) -> Option<&'a
 pub fn enable(id: &str, validate_only: bool) -> Result<bool, String> {
     if id.is_empty() { return Ok(false); }
     let active = crate::monitors::list();
-    if active.iter().any(|m| m.id.eq_ignore_ascii_case(id)) { return Ok(false); }
+    if active.iter().any(|m| m.e_a(id)) { return Ok(false); }
     let (paths, mut modes) = query(QDC_ALL_PATHS)?;
     let mut added = *free_source(&paths, id).ok_or("A tela escolhida não está disponível em uma saída de vídeo livre")?;
     let mut preferred = DISPLAYCONFIG_TARGET_PREFERRED_MODE::default();
@@ -101,6 +101,7 @@ pub fn enable(id: &str, validate_only: bool) -> Result<bool, String> {
     if unsafe { DisplayConfigGetDeviceInfo(&mut preferred.header) } != 0 || preferred.width == 0 || preferred.height == 0 {
         return Err("A tela conectada não informou um modo de vídeo disponível".into());
     }
+    let (x, y) = lugar_da_nova(&active.iter().map(|m| m.rect).collect::<Vec<_>>());
     let mut source = DISPLAYCONFIG_MODE_INFO::default();
     source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
     source.id = added.sourceInfo.id;
@@ -109,8 +110,8 @@ pub fn enable(id: &str, validate_only: bool) -> Result<bool, String> {
         source.Anonymous.sourceMode.width = preferred.width;
         source.Anonymous.sourceMode.height = preferred.height;
         source.Anonymous.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
-        source.Anonymous.sourceMode.position.x = active.iter().map(|m| m.rect.right).max().unwrap_or(0);
-        source.Anonymous.sourceMode.position.y = active.iter().map(|m| m.rect.top).min().unwrap_or(0);
+        source.Anonymous.sourceMode.position.x = x;
+        source.Anonymous.sourceMode.position.y = y;
         added.sourceInfo.Anonymous.modeInfoIdx = modes.len() as u32;
         added.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
     }
@@ -125,10 +126,40 @@ pub fn enable(id: &str, validate_only: bool) -> Result<bool, String> {
     let result = unsafe { SetDisplayConfig(Some(&selected), Some(&modes), flags | SDC_APPLY | SDC_SAVE_TO_DATABASE) };
     if result != 0 { return Err(format!("Não foi possível ativar a tela escolhida (código {result})")); }
     for _ in 0..30 {
-        if crate::monitors::list().iter().any(|m| m.id.eq_ignore_ascii_case(id)) { return Ok(true); }
+        if crate::monitors::list().iter().any(|m| m.e_a(id)) { return Ok(true); }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Err("A tela não respondeu. Se for uma TV em repouso, ligue no controle dela e tente de novo".into())
+}
+
+/// Onde a tela nova entra: encostada à direita da última e na altura DELA. Pela altura da tela
+/// mais alta do arranjo, com telas desniveladas, as duas só se tocavam numa quina (ou nem
+/// isso), e o mouse não passava de uma para a outra.
+fn lugar_da_nova(ativas: &[RECT]) -> (i32, i32) {
+    ativas.iter().max_by_key(|r| (r.right, -r.top)).map_or((0, 0), |r| (r.right, r.top))
+}
+
+/* A REABERTURA PORQUE AS TELAS MUDARAM NÃO RELIGA A TELA DO CONSOLE. Quem escolhe "Somente a
+ * tela do PC" (Win+P) desliga a TV; a Tungsten reabre no monitor, que tem outro tamanho, e ao
+ * abrir religava a TV na cara da pessoa. A marca vale por um instante e uma vez só. */
+fn marca() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine").join("telas-mudaram.txt")
+}
+fn agora_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+/// Anota que a próxima abertura é por causa das telas.
+pub fn marcar_reabertura() {
+    let _ = std::fs::write(marca(), agora_unix().to_string());
+}
+/// Esta abertura é por causa das telas? Lida uma vez: apaga sempre.
+pub fn reaberta_pelas_telas() -> bool {
+    tomar_marca(&marca(), agora_unix())
+}
+fn tomar_marca(caminho: &std::path::Path, agora: u64) -> bool {
+    let Ok(texto) = std::fs::read_to_string(caminho) else { return false };
+    let _ = std::fs::remove_file(caminho);
+    texto.trim().parse::<u64>().is_ok_and(|t| agora.saturating_sub(t) <= 60)
 }
 
 /// Desliga só a tela escolhida, como o "Desconectar esta tela" das Configurações
@@ -140,12 +171,12 @@ pub fn enable(id: &str, validate_only: bool) -> Result<bool, String> {
 pub fn disable(id: &str, console: &str, validate_only: bool) -> Result<bool, String> {
     if id.is_empty() { return Ok(false); }
     let active = crate::monitors::list();
-    if !active.iter().any(|m| m.id.eq_ignore_ascii_case(id)) { return Ok(false); }
+    let Some(alvo) = active.iter().find(|m| m.e_a(id)) else { return Ok(false) };
     if active.len() < 2 { return Err("É a única tela ligada: sem ela o PC fica sem imagem".into()); }
-    if id.eq_ignore_ascii_case(console) { return Err("É a tela do console: escolha outra com A antes de desligar esta".into()); }
+    if alvo.e_a(console) { return Err("É a tela do console: escolha outra com A antes de desligar esta".into()); }
     let (paths, modes) = query(QDC_ONLY_ACTIVE_PATHS)?;
     let alvos: Vec<String> = paths.iter().map(|p| name(p).map(|(alvo, _)| alvo).unwrap_or_default()).collect();
-    let tirar: Vec<bool> = alvos.iter().map(|alvo| alvo.eq_ignore_ascii_case(id)).collect();
+    let tirar: Vec<bool> = alvos.iter().map(|a| alvo.e_a(a)).collect();
     let principal = alvos.iter().position(|alvo| !console.is_empty() && alvo.eq_ignore_ascii_case(console));
     let (selected, modes) = sem_as_telas(&paths, &modes, &tirar, principal).ok_or("A tela escolhida não está numa saída de vídeo ligada")?;
     let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
@@ -155,7 +186,7 @@ pub fn disable(id: &str, console: &str, validate_only: bool) -> Result<bool, Str
     let result = unsafe { SetDisplayConfig(Some(&selected), Some(&modes), flags | SDC_APPLY | SDC_SAVE_TO_DATABASE) };
     if result != 0 { return Err(format!("Não foi possível desligar a tela escolhida (código {result})")); }
     for _ in 0..30 {
-        if !crate::monitors::list().iter().any(|m| m.id.eq_ignore_ascii_case(id)) { return Ok(true); }
+        if !crate::monitors::list().iter().any(|m| m.e_a(id)) { return Ok(true); }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Err("O Windows aceitou, mas a tela continua ligada. Tente de novo".into())
@@ -237,11 +268,7 @@ struct Visto {
 /// ou da instância (`DISPLAY\SAM75CB\…`). O "Monitor Não PnP Genérico" e as
 /// telas sem modelo de verdade não têm.
 fn modelo(id: &str) -> Option<String> {
-    let mut partes = id.split(['#', '\\']);
-    partes.find(|p| p.eq_ignore_ascii_case("DISPLAY"))?;
-    let modelo = partes.next()?.to_ascii_uppercase();
-    let b = modelo.as_bytes();
-    (b.len() == 7 && b[..3].iter().all(u8::is_ascii_uppercase) && b[3..].iter().all(u8::is_ascii_hexdigit)).then_some(modelo)
+    crate::monitors::modelo_de(id).map(str::to_ascii_uppercase)
 }
 
 /// O caminho do monitor a partir da instância: a mesma identidade que o
@@ -360,6 +387,28 @@ mod tests {
         if active.len() == 1 {
             assert!(disable(&active[0].id, "", true).unwrap_err().contains("única"));
         }
+    }
+
+    #[test]
+    fn a_tela_nova_encosta_na_ultima_na_altura_dela() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        assert_eq!(lugar_da_nova(&[r(0, 0, 1920, 1080)]), (1920, 0));
+        // Uma tela acima da principal: a nova fica ao lado da principal, não na altura da de cima.
+        assert_eq!(lugar_da_nova(&[r(0, -1080, 1920, 0), r(0, 0, 2560, 1440)]), (2560, 0));
+        assert_eq!(lugar_da_nova(&[r(0, 0, 1920, 1080), r(1920, 600, 3840, 1680)]), (3840, 600));
+        assert_eq!(lugar_da_nova(&[]), (0, 0));
+    }
+
+    #[test]
+    fn a_marca_da_reabertura_vale_uma_vez_e_por_pouco_tempo() {
+        let arq = std::env::temp_dir().join(format!("tungsten-telas-{}.txt", std::process::id()));
+        assert!(!tomar_marca(&arq, 1000), "sem marca");
+        std::fs::write(&arq, "990").unwrap();
+        assert!(tomar_marca(&arq, 1000));
+        assert!(!tomar_marca(&arq, 1000), "uma vez só");
+        std::fs::write(&arq, "100").unwrap();
+        assert!(!tomar_marca(&arq, 1000), "velha não conta");
+        assert!(!arq.exists());
     }
 
     fn fonte(x: i32, y: i32, id: u32) -> DISPLAYCONFIG_MODE_INFO {

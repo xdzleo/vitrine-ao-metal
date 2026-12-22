@@ -12,6 +12,10 @@ using namespace GameInput::v3;
 struct BridgeInput {
     IGameInput* api{};
     IGameInputReading* last{};
+    /* O CONTROLE EM USO, com algo apertado. Com dois ligados, a leitura do outro, parado,
+     * dizia "nada apertado" no meio de um arrasto: o clique soltava e apertava sozinho. */
+    IGameInputDevice* active{};
+    bool busy{};
     HANDLE wake{};
     GameInputCallbackToken reading{}, system{};
     std::atomic<unsigned> guide{0};
@@ -62,6 +66,7 @@ extern "C" void vgi_close(BridgeInput* c) {
         if(c->reading)c->api->UnregisterCallback(c->reading);
         if(c->system)c->api->UnregisterCallback(c->system);
         if(c->last)c->last->Release();
+        if(c->active)c->active->Release();
         c->api->Release();
     }
     if(c->wake)CloseHandle(c->wake);
@@ -129,7 +134,14 @@ extern "C" int vgi_read(BridgeInput* c,VgiState* out) {
     }
     return 0;
 }
+static bool resting(const GameInputGamepadState& s) {
+    auto centered=[](float x,float y){return x*x+y*y<0.09f;};
+    return s.buttons==GameInputGamepadNone && s.leftTrigger<0.2f && s.rightTrigger<0.2f
+        && centered(s.leftThumbstickX,s.leftThumbstickY) && centered(s.rightThumbstickX,s.rightThumbstickY);
+}
 static int vgi_read_one(BridgeInput* c,VgiState* out) {
+    // Desligou com algo apertado: recomeça, mesmo que a última leitura seja do outro.
+    if(c->busy && !(c->active->GetDeviceStatus() & GameInputDeviceConnected))return -1;
     if(c->last) {
         IGameInputDevice* previous=nullptr;c->last->GetDevice(&previous);
         bool connected=previous && (previous->GetDeviceStatus() & GameInputDeviceConnected);
@@ -151,6 +163,10 @@ static int vgi_read_one(BridgeInput* c,VgiState* out) {
     if(blocked(device)){device->Release();if(c->last)c->last->Release();c->last=reading;return 2;}
     GameInputGamepadState state{};
     if(!reading->GetGamepadState(&state)){device->Release();reading->Release();return -1;}
+    bool still=resting(state);
+    if(c->busy && still && device!=c->active){device->Release();if(c->last)c->last->Release();c->last=reading;return 2;}
+    if(device!=c->active){if(c->active)c->active->Release();c->active=device;device->AddRef();}
+    c->busy=!still;
     const GameInputDeviceInfo* info=nullptr;device->GetDeviceInfo(&info);
     *out={reading->GetTimestamp(),static_cast<uint32_t>(state.buttons),state.leftTrigger,state.rightTrigger,
           state.leftThumbstickX,-state.leftThumbstickY,info && info->vendorId==0x054c ? 1u:0u,

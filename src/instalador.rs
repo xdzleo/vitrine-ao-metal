@@ -356,6 +356,41 @@ fn arquivos_dodi(setup: &Path) -> Vec<PathBuf> {
 const MARGEM_LEITURA: u64 = 32 << 20;
 /// De quanto em quanto liberar: uma chamada por passo, não por evento.
 const PASSO_LIBERAR: u64 = 16 << 20;
+/// O arquivo da vez só é gasto por dentro com menos que isto livre no disco.
+const APERTADO: u64 = 8 << 30;
+
+/* O ARQUIVO DA VEZ SÓ É GASTO SE FALTAR DISCO. Liberar o começo dele enquanto era lido valia
+ * para todo mundo, e quem desligava o PC no meio perdia o download: a continuação lê o arquivo
+ * do começo, que já eram zeros. Com espaço sobrando ele fica inteiro até o fim. */
+fn falta_disco(arquivo: &Path, destino: &Path) -> bool {
+    arquivo.components().next() == destino.components().next()
+        && crate::download::livre_no_volume(destino).is_some_and(|livre| livre < APERTADO)
+}
+
+/// O desempacotador de uma abertura anterior que trabalhou nestes arquivos: a pasta de trabalho
+/// dele, e se chegou ao fim. Elevado, ele não morre com a Tungsten: continua sozinho.
+fn desempacotador_de_antes(temporaria: &Path, arquivos: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    let texto = |p: &Path| p.to_string_lossy().to_lowercase();
+    let nossos: Vec<String> = arquivos.iter().map(|a| texto(a)).collect();
+    let Ok(entradas) = std::fs::read_dir(temporaria) else { return Vec::new() };
+    entradas
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("vitrine-dodi-"))
+        .filter_map(|e| {
+            let diario = std::fs::read_to_string(e.path().join("progresso.jsonl")).ok()?;
+            let (mut daqui, mut fim) = (false, false);
+            for linha in diario.lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(linha) else { continue };
+                match v["event"].as_str() {
+                    Some("archive") => daqui |= v["path"].as_str().is_some_and(|p| nossos.contains(&texto(Path::new(p)))),
+                    Some("done") => fim = true,
+                    _ => {}
+                }
+            }
+            daqui.then(|| (e.path(), fim))
+        })
+        .collect()
+}
 
 /// Marca o arquivo como esparso. Antes de o descompactador abrir: aqui o arquivo
 /// ainda é só nosso.
@@ -590,6 +625,30 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
     if arquivos.is_empty() {
         return falha("as partes do repack não estão mais na pasta".into());
     }
+    /* O DE ANTES AINDA PODE ESTAR TRABALHANDO. Fechada a Tungsten, o desempacotador continua;
+     * na abertura seguinte um segundo começava por cima dos mesmos arquivos. Espera ele sair;
+     * se ele terminou, o jogo está pronto e nada é desempacotado outra vez. */
+    while arquivos.iter().any(|a| em_uso(a) == Some(true)) {
+        if progresso.parar.load(Ordering::Acquire) {
+            return Resultado { motivo: FECHOU.into(), ..Default::default() };
+        }
+        if let Ok(mut v) = progresso.vendo.lock() {
+            *v = "o desempacotador continuou com o Tungsten fechado; esperando ele terminar".into();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    if let Ok(mut v) = progresso.vendo.lock() {
+        v.clear();
+    }
+    let de_antes = desempacotador_de_antes(&std::env::temp_dir(), &arquivos);
+    let ja_terminou = de_antes.iter().any(|(_, fim)| *fim) && executavel(destino).is_some();
+    for (pasta, _) in &de_antes {
+        let _ = std::fs::remove_dir_all(pasta);
+    }
+    if ja_terminou {
+        progresso.fase.store(1, Ordering::Release);
+        return Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), ..Default::default() };
+    }
     let trabalho = std::env::temp_dir().join(format!(
         "vitrine-dodi-{}-{}",
         std::process::id(),
@@ -716,11 +775,12 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                     let antes: u64 = tamanhos[..atual].iter().sum();
                     let dentro = lido.saturating_sub(antes).min(tamanhos[atual]);
                     if esparsos[atual] && confere[atual] {
-                        if let Some(ate) = proxima_liberacao(dentro, liberado[atual]) {
+                        if let Some(ate) = proxima_liberacao(dentro, liberado[atual]).filter(|_| falta_disco(&arquivos[atual], destino)) {
                             tirar_opcionais();
                             if liberar_ate(&arquivos[atual], ate) {
                                 progresso.liberados.fetch_add(ate - liberado[atual], Ordering::Relaxed);
                                 liberado[atual] = ate;
+                                progresso.gasto.store(true, Ordering::Release);
                             }
                         }
                     }
@@ -740,6 +800,10 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         }
         if !terminou || codigo != Some(0) {
             let geral = erro.unwrap_or_else(|| "o desempacotador parou no meio".into());
+            // A causa de verdade, e não "falhou com código -11".
+            if crate::download::livre_no_volume(destino).is_some_and(|livre| livre < 256 << 20) {
+                return Err("acabou o espaço no disco".into());
+            }
             return Err(match causa { Some(causa) => format!("{geral}: {causa}"), None => geral });
         }
         apagar(arquivos.len() - 1, &liberado);
@@ -1154,6 +1218,9 @@ pub struct Progresso {
     pub atual: AtomicU32,
     pub apagadas: AtomicU32,
     pub liberados: AtomicU64,
+    /// Um arquivo do repack já não está inteiro (o começo dele voltou ao disco), mesmo sem
+    /// nenhum apagado: instalar de novo dele não tem como.
+    pub gasto: AtomicBool,
     pub arquivos: AtomicU32,
     /// Bytes já lidos dos `.doi` e o total deles. Só no caminho direto da DODI,
     /// onde o próprio descompactador conta; zero nos outros.
@@ -2540,9 +2607,64 @@ pub fn recusa_apagar(baixado: &Path, raiz: &Path, instalado: Option<&Path>) -> O
     None
 }
 
+/// O instalador principal entre vários: o que traz mais bytes, contando os `nome-1.bin` dele. O
+/// GOG entrega o jogo, as expansões e as correções lado a lado, todos chamados `setup_...`.
+pub fn principal(mut instaladores: Vec<PathBuf>) -> Option<PathBuf> {
+    let peso = |p: &PathBuf| -> (bool, u64) {
+        let nome = p.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let partes: u64 = std::fs::read_dir(p.parent().unwrap_or(Path::new(".")))
+            .map(|e| {
+                e.flatten()
+                    .filter(|e| {
+                        let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                        n.ends_with(".bin") && n.strip_prefix(&nome).is_some_and(|r| r.starts_with('-'))
+                    })
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            })
+            .unwrap_or(0);
+        (!nome.starts_with("patch"), std::fs::metadata(p).map_or(0, |m| m.len()) + partes)
+    };
+    // Empate: o primeiro pelo nome, sempre o mesmo.
+    instaladores.sort_by(|a, b| b.cmp(a));
+    instaladores.into_iter().max_by_key(peso)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O jogo, e não a expansão nem a correção, seja qual for a ordem da pasta.
+    #[test]
+    fn entre_varios_instaladores_vale_o_do_jogo() {
+        let dir = std::env::temp_dir().join(format!("vitrine-principal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (nome, bytes) in [("setup_jogo_1.0.exe", 10usize), ("setup_jogo_1.0-1.bin", 5000), ("setup_jogo_dlc_1.0.exe", 900), ("patch_jogo_1.1.exe", 9000)] {
+            std::fs::write(dir.join(nome), vec![0u8; bytes]).unwrap();
+        }
+        let todos = ["patch_jogo_1.1.exe", "setup_jogo_1.0.exe", "setup_jogo_dlc_1.0.exe"].map(|n| dir.join(n)).to_vec();
+        assert_eq!(principal(todos).unwrap().file_name().unwrap(), "setup_jogo_1.0.exe");
+        assert_eq!(principal(Vec::new()), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// O desempacotador que terminou com o Tungsten fechado é reconhecido pelos arquivos dele.
+    #[test]
+    fn acha_o_desempacotador_que_terminou_sozinho() {
+        let temp = std::env::temp_dir().join(format!("vitrine-antes-{}", std::process::id()));
+        let (a, b) = (temp.join("vitrine-dodi-1-1"), temp.join("vitrine-dodi-2-2"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let linha = |p: &str| format!("{}\n", serde_json::json!({"event": "archive", "index": 0, "path": p}));
+        std::fs::write(a.join("progresso.jsonl"), linha("D:\\Jogos\\X\\data1.doi") + "{\"event\":\"done\",\"code\":0}\n").unwrap();
+        std::fs::write(b.join("progresso.jsonl"), linha("D:\\Jogos\\Y\\data1.doi")).unwrap();
+        assert_eq!(desempacotador_de_antes(&temp, &[PathBuf::from("d:\\jogos\\x\\DATA1.doi")]), vec![(a.clone(), true)]);
+        assert_eq!(desempacotador_de_antes(&temp, &[PathBuf::from("D:\\Jogos\\Y\\data1.doi")]), vec![(b.clone(), false)]);
+        assert!(desempacotador_de_antes(&temp, &[PathBuf::from("D:\\Jogos\\Z\\data1.doi")]).is_empty());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
 
     /// O instalador na tela também espera a vez: com outro rodando, a foto de antes e depois
     /// veria o jogo dele. Fechando na espera, sai sem abrir nada.

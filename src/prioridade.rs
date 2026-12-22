@@ -91,6 +91,25 @@ unsafe fn economia(ligada: bool) {
     );
 }
 
+/// Esta thread nunca é economizada, nem com o processo no EcoQoS: nele, uma espera de poucos
+/// milissegundos pode virar centenas (medido na vigia do guia, em `input.rs`).
+pub fn thread_sem_economia() {
+    use windows::Win32::System::Threading::*;
+    let estado = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    unsafe {
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            &estado as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +120,33 @@ mod tests {
         assert_eq!(modo(false, false), Modo::Tela, "sem jogo, mesmo escondida, ela não economiza");
         assert_eq!(modo(true, true), Modo::Tela, "o menu por cima do jogo responde no máximo");
         assert_eq!(modo(true, false), Modo::Jogo);
+    }
+
+    /// `cargo test mede_a_espera -- --ignored --nocapture`: as voltas de 4 ms do mouse do
+    /// controle com o processo na economia, com e sem a thread fora dela. Com o PC folgado dá
+    /// igual (4,1 ms nas duas, pior 4,6): a garantia é para o jogo usando a CPU toda.
+    #[test]
+    #[ignore = "mede, não confere"]
+    fn mede_a_espera_na_economia() {
+        use windows::Win32::System::Threading::*;
+        for fora in [false, true] {
+            let r = std::thread::spawn(move || unsafe {
+                economia(true);
+                if fora { thread_sem_economia(); }
+                let t = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).unwrap();
+                let mut v: Vec<f64> = (0..1000).map(|_| {
+                    let a = std::time::Instant::now();
+                    let vence = -40_000i64;
+                    SetWaitableTimer(t, &vence, 0, None, None, false).unwrap();
+                    WaitForSingleObject(t, 50);
+                    a.elapsed().as_secs_f64() * 1000.
+                }).collect();
+                v.sort_by(f64::total_cmp);
+                (v[500], v[990], v[999])
+            }).join().unwrap();
+            println!("fora da economia: {fora}; mediana, 99%, pior (ms): {r:?}");
+        }
+        unsafe { economia(false) };
     }
 
     /// Aplica de verdade nesta thread e confere a volta. O MMCSS precisa do serviço

@@ -204,7 +204,7 @@ pub(super) async fn send(tokens: &TokenManager, expected: &str, peer: &str, mess
 //
 // Connected Storage (titlestorage.xboxlive.com), pelos mesmos caminhos que o
 // xgameruntime do Nexus usa (`src/System/XGameSave.cpp`): lista `GET /`, container
-// `GET|PUT /<nome>,savedgame`, blob `GET|PUT /<atom>`, trava `PUT|DELETE /lock`.
+// `GET|PUT /<nome>,savedgame`, blob `GET|PUT /<atom>` (acima de 4 MB, em blocos por `/atoms`), trava `PUT|DELETE /lock`.
 // Usa a mesma sessao assinada do chat (XSTS para http://xboxlive.com).
 
 fn storage_base(xuid: &str, scid: &str) -> Result<String, &'static str> {
@@ -222,14 +222,76 @@ fn safe(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect()
 }
 
+/// O nome de arquivo de um container/blob, único na pasta. `safe` junta nomes diferentes ("a/b" e
+/// "a_b", ou dois em japonês), e o Windows não separa maiúsculas: o segundo apagava o primeiro,
+/// e um envio depois mandava os dados de um no lugar do outro.
+fn unico(usados: &mut std::collections::HashSet<String>, nome: &str) -> String {
+    let mut base: String = safe(nome).chars().take(120).collect();
+    if base.ends_with('.') { base.pop(); base.push('_'); }
+    if base.is_empty() { base.push('_'); }
+    let raiz = base.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reservado = matches!(raiz.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || raiz.len() == 4 && (raiz.starts_with("COM") || raiz.starts_with("LPT")) && raiz.ends_with(|c: char| c.is_ascii_digit());
+    if reservado { base.insert(0, '_'); }
+    let (mut nome, mut n) = (base.clone(), 2);
+    while !usados.insert(nome.to_ascii_lowercase()) { nome = format!("{base}~{n}"); n += 1; }
+    nome
+}
+
+/// Até aqui o blob vai num PUT só; acima, em blocos deste tamanho. É o corte do xgameruntime.
+const BLOCO: usize = 4 * 1024 * 1024;
+/// O espaço de um jogo inteiro na nuvem é 256 MB: um blob maior que isso não é save.
+const MAIOR_BLOB: usize = 256 * 1024 * 1024;
+
+/// O identificador do bloco `n`: o contador em oito casas, em base64 (o Azure pede todos do mesmo
+/// tamanho). Vai igual no pedido do bloco e na lista que fecha o envio.
+fn id_do_bloco(n: usize) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(format!("{n:08}"))
+}
+
+/// O endereço de um bloco, a partir do que o Xbox deu para o blob. Só vale https no armazenamento
+/// da Microsoft: o save da pessoa não vai para outro lugar porque uma resposta mandou.
+fn url_do_bloco(blob: &str, id: &str) -> Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(blob).map_err(|_| "cloud-save-blob-uri")?;
+    let casa = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let confere = url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && url.port().is_none()
+        && [".blob.core.windows.net", ".blob.storage.azure.net", ".xboxlive.com"].iter().any(|f| casa.ends_with(f));
+    if !confere {
+        eprintln!("NEXUS_CLOUD_SAVE_ERRO blob fora da Microsoft: {casa}");
+        return Err("cloud-save-blob-uri");
+    }
+    // O endereço vem assinado: entra no fim, sem reescrever o que já está na consulta.
+    let blob = blob.split('#').next().unwrap_or(blob);
+    let liga = if url.query().is_some() { '&' } else { '?' };
+    reqwest::Url::parse(&format!("{blob}{liga}comp=block&blockid={}", enc(id))).map_err(|_| "cloud-save-blob-uri")
+}
+
 impl Session {
     fn xuid(&self) -> Result<String, &'static str> {
         self.xid.clone().filter(|s| super::xuid(s)).ok_or("cloud-save-auth")
     }
 
+    /// Um pedido, com mais duas tentativas quando a rede ou o serviço tropeça: um save são
+    /// dezenas de pedidos, e um só que falhasse jogava fora o download inteiro. A trava não se
+    /// repete: a primeira pode ter valido, e a segunda acharia a própria trava no caminho.
     async fn storage(&mut self, method: reqwest::Method, url: &str, pfn: &str, extra: &[(&str, &str)], body: Option<Vec<u8>>)
         -> Result<(u16, Vec<u8>), &'static str> {
-        let mut request = self.client.request(method, url)
+        let trava = url.contains("/lock?");
+        let mut vez = 0;
+        loop {
+            let r = self.storage_uma_vez(method.clone(), url, pfn, extra, body.clone()).await;
+            let tropeco = match &r { Err(_) => true, Ok((st, _)) => *st == 429 || *st >= 500 };
+            if !tropeco || trava || vez == 2 { return r; }
+            vez += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(2 * vez)).await;
+        }
+    }
+
+    async fn storage_uma_vez(&mut self, method: reqwest::Method, url: &str, pfn: &str, extra: &[(&str, &str)], body: Option<Vec<u8>>)
+        -> Result<(u16, Vec<u8>), &'static str> {
+        // Os 15 s dos outros pedidos não dão para um arquivo grande numa internet comum.
+        let mut request = self.client.request(method, url).timeout(std::time::Duration::from_secs(180))
             .header("Authorization", &self.authorization)
             .header("x-xbl-contract-version", "107")
             .header("x-xbl-pfn", pfn);
@@ -252,6 +314,55 @@ impl Session {
         }
         Ok((status, bytes))
     }
+
+    /// Um blob maior que `BLOCO`: reserva o lugar, manda os blocos direto ao armazenamento e fecha
+    /// com a lista deles. Nada aparece no save antes de o contêiner apontar para o blob.
+    async fn blob_grande(&mut self, base: &str, pfn: &str, guid: &str, dados: &[u8]) -> Result<(), &'static str> {
+        const JSON: &[(&str, &str)] = &[("Content-Type", "application/json"), ("Accept", "application/json")];
+        let corpo = serde_json::to_vec(&json!({"size": dados.len()})).map_err(|_| "cloud-save-json")?;
+        let (st, b) = self.storage(reqwest::Method::POST, &format!("{base}/atoms/{guid}"), pfn, JSON, Some(corpo)).await?;
+        if !(200..300).contains(&st) { eprintln!("cloud blob reserve status {st}"); return Err("cloud-save-http"); }
+        let v: Value = serde_json::from_slice(&b).map_err(|_| "cloud-save-json")?;
+        let destino = v["blobUri"].as_str().ok_or("cloud-save-blob-uri")?;
+        let mut ids = Vec::new();
+        for (n, bloco) in dados.chunks(BLOCO).enumerate() {
+            let id = id_do_bloco(n);
+            self.bloco(url_do_bloco(destino, &id)?, bloco).await?;
+            ids.push(id);
+        }
+        let corpo = serde_json::to_vec(&json!({"blockIds": ids, "size": dados.len()})).map_err(|_| "cloud-save-json")?;
+        let (st, _) = self.storage(reqwest::Method::POST, &format!("{base}/atoms/{guid}?commit=true"), pfn, JSON, Some(corpo)).await?;
+        if !(200..300).contains(&st) { eprintln!("cloud blob commit status {st}"); return Err("cloud-save-http"); }
+        Ok(())
+    }
+
+    /// Um bloco, com até três tentativas (repetir o mesmo bloco só o regrava). O endereço já traz a
+    /// permissão: o token da conta NÃO vai junto, nem o endereço sai no registro.
+    async fn bloco(&self, url: reqwest::Url, dados: &[u8]) -> Result<(), &'static str> {
+        let mut vez = 0;
+        loop {
+            let r = self.client.put(url.clone()).timeout(std::time::Duration::from_secs(180))
+                .header("x-ms-version", "2015-04-05").header("Content-Type", "application/octet-stream")
+                .body(dados.to_vec()).send().await;
+            let erro = match r {
+                Ok(r) => {
+                    let st = r.status().as_u16();
+                    eprintln!("NEXUS_CLOUD_SAVE_BLOCO {st}");
+                    if st == 201 { return Ok(()); }
+                    if st != 408 && st != 429 && st < 500 {
+                        let motivo = r.headers().get("x-ms-error-code").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
+                        eprintln!("NEXUS_CLOUD_SAVE_ERRO bloco {motivo}");
+                        return Err("cloud-save-http");
+                    }
+                    "cloud-save-http"
+                }
+                Err(_) => "cloud-save-request",
+            };
+            if vez == 2 { return Err(erro); }
+            vez += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(2 * vez)).await;
+        }
+    }
 }
 
 /// `{account, op, scid?, pfn?, titleId?, dir?, container?}` → JSON do resultado.
@@ -263,9 +374,20 @@ pub(super) async fn cloud(tokens: &TokenManager, expected: &str, input: &Value) 
     let op = input["op"].as_str().ok_or("cloud-save-op")?;
     if op == "titles" {
         // O SCID e o PFN de cada jogo da conta, sem ele estar instalado.
-        let url = format!("https://titlehub.xboxlive.com/users/xuid({xuid})/titles/titleHistory/decoration/scid,productId?maxItems=1000");
-        let request = s.client.get(url).header("Authorization", &s.authorization).header("x-xbl-contract-version", "2").header("Accept-Language", "en-US");
-        let v = response(request.send().await.map_err(|_| "cloud-save-request")?, "titlehub-http", false).await?;
+        // Mil jogos cortavam a lista de quem tem mais: os mais antigos ficavam "sem save". Se o
+        // serviço não aceitar o número maior, vale o de antes.
+        let mut v = Err("titlehub-http");
+        for limite in [5000, 1000] {
+            let url = format!("https://titlehub.xboxlive.com/users/xuid({xuid})/titles/titleHistory/decoration/scid,productId?maxItems={limite}");
+            let request = s.client.get(url).header("Authorization", &s.authorization).header("x-xbl-contract-version", "2").header("Accept-Language", "en-US")
+                .timeout(std::time::Duration::from_secs(60));
+            v = match request.send().await {
+                Ok(r) => response(r, "titlehub-http", false).await,
+                Err(_) => Err("cloud-save-request"),
+            };
+            if v.is_ok() { break; }
+        }
+        let v = v?;
         let items: Vec<Value> = v["titles"].as_array().into_iter().flatten().map(|t| json!({
             "titleId": t["titleId"], "name": t["name"], "pfn": t["pfn"], "scid": t["serviceConfigId"], "type": t["type"],
             "devices": t["devices"], "productId": t["productId"],
@@ -324,41 +446,46 @@ pub(super) async fn cloud(tokens: &TokenManager, expected: &str, input: &Value) 
             let mut feito = 0u64;
             eprintln!("NEXUS_CLOUD_SAVE_ANDAMENTO 0 {total}");
             let mut index = Vec::new();
+            // Os dois arquivos que ficam ao lado das pastas dos containers.
+            let mut pastas = std::collections::HashSet::from(["index.json".to_string(), "conta.vitrine".to_string()]);
             for c in lista["blobs"].as_array().into_iter().flatten() {
                 let file = c["fileName"].as_str().unwrap_or("");
                 let Some(nome) = file.strip_suffix(",savedgame") else { continue };
                 feito += c["size"].as_u64().unwrap_or(0);
+                let nome_pasta = unico(&mut pastas, nome);
                 let igual = guardado["containers"].as_array().into_iter().flatten().find(|g| {
                     g["name"] == nome && g["clientFileTime"].is_string() && g["clientFileTime"] == c["clientFileTime"]
                         && (g["etag"].is_null() || g["etag"] == c["etag"])
                 });
                 if let (Some(g), Some(a)) = (igual, anterior.as_ref()) {
                     let copiado = (|| -> Option<Value> {
-                        let (de, para) = (a.join(g["folder"].as_str()?), dir.join(safe(nome)));
+                        let (de, para) = (a.join(g["folder"].as_str()?), dir.join(&nome_pasta));
                         std::fs::create_dir_all(&para).ok()?;
                         for b in g["blobs"].as_array()? {
                             let arquivo = b["file"].as_str().filter(|f| !f.is_empty() && !f.contains(['/', '\\']) && *f != "..")?;
                             let bytes = std::fs::copy(de.join(arquivo), para.join(arquivo)).ok()?;
                             if b["size"].as_u64() != Some(bytes) { return None; }
                         }
-                        Some(json!({"name": nome, "folder": safe(nome), "displayName": c["displayName"], "clientFileTime": c["clientFileTime"], "etag": c["etag"], "blobs": g["blobs"]}))
+                        Some(json!({"name": nome, "folder": nome_pasta, "displayName": c["displayName"], "clientFileTime": c["clientFileTime"], "etag": c["etag"], "blobs": g["blobs"]}))
                     })();
                     if let Some(entrada) = copiado { index.push(entrada); eprintln!("NEXUS_CLOUD_SAVE_ANDAMENTO {feito} {total}"); continue; }
                 }
                 let (st, b) = s.storage(reqwest::Method::GET, &format!("{base}/{},savedgame", enc(nome)), pfn, &[], None).await?;
                 if st != 200 { eprintln!("cloud container status {st}"); return Err("cloud-save-http"); }
                 let cont: Value = serde_json::from_slice(&b).map_err(|_| "cloud-save-json")?;
-                let pasta = dir.join(safe(nome));
+                let pasta = dir.join(&nome_pasta);
                 std::fs::create_dir_all(&pasta).map_err(|_| "cloud-save-write")?;
                 let mut blobs = Vec::new();
+                let mut arquivos = std::collections::HashSet::new();
                 for (blob, atom) in cont["atoms"].as_object().into_iter().flatten() {
                     let atom = atom.as_str().ok_or("cloud-save-json")?;
                     let (st, dados) = s.storage(reqwest::Method::GET, &format!("{base}/{atom}"), pfn, &[], None).await?;
                     if st != 200 { eprintln!("cloud blob status {st}"); return Err("cloud-save-http"); }
-                    std::fs::write(pasta.join(safe(blob)), &dados).map_err(|_| "cloud-save-write")?;
-                    blobs.push(json!({"name": blob, "file": safe(blob), "size": dados.len()}));
+                    let arquivo = unico(&mut arquivos, blob);
+                    std::fs::write(pasta.join(&arquivo), &dados).map_err(|_| "cloud-save-write")?;
+                    blobs.push(json!({"name": blob, "file": arquivo, "size": dados.len()}));
                 }
-                index.push(json!({"name": nome, "folder": safe(nome), "displayName": c["displayName"], "clientFileTime": c["clientFileTime"], "etag": c["etag"], "blobs": blobs}));
+                index.push(json!({"name": nome, "folder": nome_pasta, "displayName": c["displayName"], "clientFileTime": c["clientFileTime"], "etag": c["etag"], "blobs": blobs}));
                 eprintln!("NEXUS_CLOUD_SAVE_ANDAMENTO {feito} {total}");
             }
             let index = json!({"scid": scid, "pfn": pfn, "containers": index});
@@ -379,10 +506,15 @@ pub(super) async fn cloud(tokens: &TokenManager, expected: &str, input: &Value) 
                 for b in c["blobs"].as_array().into_iter().flatten() {
                     let nome = b["name"].as_str().ok_or("cloud-save-json")?;
                     let dados = std::fs::read(pasta.join(b["file"].as_str().ok_or("cloud-save-json")?)).map_err(|_| "cloud-save-read")?;
-                    if dados.len() > 4 * 1024 * 1024 { return Err("cloud-save-blob-too-large"); }
-                    let atom = format!("{},binary", uuid::Uuid::new_v4().to_string().to_ascii_uppercase());
-                    let (st, _) = s.storage(reqwest::Method::PUT, &format!("{base}/{atom}"), pfn, &[("Content-Type", "application/octet-stream")], Some(dados)).await?;
-                    if !(200..300).contains(&st) { eprintln!("cloud blob put status {st}"); return Err("cloud-save-http"); }
+                    if dados.len() > MAIOR_BLOB { return Err("cloud-save-blob-too-large"); }
+                    let guid = uuid::Uuid::new_v4().to_string().to_ascii_uppercase();
+                    let atom = format!("{guid},binary");
+                    if dados.len() > BLOCO {
+                        s.blob_grande(&base, pfn, &guid, &dados).await?;
+                    } else {
+                        let (st, _) = s.storage(reqwest::Method::PUT, &format!("{base}/{atom}"), pfn, &[("Content-Type", "application/octet-stream")], Some(dados)).await?;
+                        if !(200..300).contains(&st) { eprintln!("cloud blob put status {st}"); return Err("cloud-save-http"); }
+                    }
                     atoms.insert(nome.to_string(), json!(atom));
                 }
                 // Sete casas, como o xgameruntime grava. O chrono não tem `%.7f` (só 3, 6 e
@@ -406,6 +538,30 @@ pub(super) async fn cloud(tokens: &TokenManager, expected: &str, input: &Value) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bloco_vai_so_para_o_armazenamento_da_microsoft() {
+        assert_eq!(id_do_bloco(0), "MDAwMDAwMDA=");
+        assert_eq!(id_do_bloco(12).len(), id_do_bloco(0).len());
+        let u = url_do_bloco("https://conta.blob.core.windows.net/c/b?sv=2015&sig=a%2Fb%3D", &id_do_bloco(1)).unwrap();
+        assert_eq!(u.as_str(), "https://conta.blob.core.windows.net/c/b?sv=2015&sig=a%2Fb%3D&comp=block&blockid=MDAwMDAwMDE%3D");
+        assert!(url_do_bloco("https://conta.blob.core.windows.net/c/b", "x").unwrap().as_str().ends_with("/c/b?comp=block&blockid=x"));
+        for ruim in ["http://conta.blob.core.windows.net/b?s=1", "https://exemplo.com/b?s=1", "https://blob.core.windows.net.exemplo.com/b",
+            "https://u:s@conta.blob.core.windows.net/b", "https://conta.blob.core.windows.net:8443/b", "nada"] {
+            assert!(url_do_bloco(ruim, "x").is_err(), "{ruim}");
+        }
+    }
+
+    #[test]
+    fn nomes_diferentes_nunca_viram_o_mesmo_arquivo() {
+        let mut u = std::collections::HashSet::new();
+        let nomes = ["Save/1", "Save_1", "save_1", "\u{30bb}\u{30fc}", "\u{30c7}\u{30fc}", "fim.", "", "..", "CON", "con.dat", "AutoSave-3"];
+        let v: Vec<String> = nomes.iter().map(|n| super::unico(&mut u, n)).collect();
+        let distintos: std::collections::HashSet<String> = v.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(distintos.len(), nomes.len(), "{v:?}");
+        assert!(v.iter().all(|s| !s.is_empty() && !s.ends_with('.')), "{v:?}");
+        assert_eq!((v[0].as_str(), v[8].as_str(), v[10].as_str()), ("Save_1", "_CON", "AutoSave-3"));
+        assert_eq!(super::unico(&mut u, &"x".repeat(400)).len(), 120);
+    }
     #[test]
     fn chat_session_receipt_requires_a_real_id_without_errors() {
         assert_eq!(super::receipt(&serde_json::json!({"messageId":"server-id"})).unwrap(), serde_json::json!({"id":"server-id"}));

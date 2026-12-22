@@ -145,8 +145,7 @@ impl Service {
                             let raiz=if game.steam_id!=0{crate::installed::steam_games().into_iter().find(|g|g.app_id==game.steam_id).map(|g|g.install_dir)}
                                 else{alvo.as_deref().map(crate::tela_cheia::raiz_do_exe)};
                             if let Some(raiz)=raiz{
-                                let nativa=crate::display_mode::current().map(|m|(m.width,m.height)).unwrap_or((0,0));
-                                crate::tela_cheia::preparar(&raiz,alvo.as_deref(),nativa);
+                                crate::tela_cheia::preparar(&raiz,alvo.as_deref(),crate::tela_cheia::nativa());
                             }
                         }
                         guarda=crate::tela_cheia::Guarda::default();

@@ -17,7 +17,7 @@
 //! rolar, minimizar). O teclado é o `teclado_flutuante`, por cima do aplicativo.
 use crate::input::{self, bit, Bruto};
 use crate::teclado_flutuante;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -37,6 +37,61 @@ pub static ASSISTENTE_MOUSE: AtomicUsize = AtomicUsize::new(0);
 /// mouse antigo dele (só LB, RB e Menu, que são do assistente).
 pub static NO_ASSISTENTE: AtomicBool = AtomicBool::new(false);
 static TUNGSTEN: AtomicUsize = AtomicUsize::new(0);
+
+/* A TUNGSTEN NA FRENTE COM O MODO LIVRE LIGADO. Fechado ou minimizado o aplicativo, o Windows
+ * passa a frente para a Tungsten sem ela pedir: o mouse não age nela e ela, no modo livre,
+ * ignorava os botões. O controle ficava morto até o botão Xbox. */
+/// Desde quando (ms do Windows): o modo livre começou; a Tungsten está na frente (0 se não).
+static LIVRE_DESDE: AtomicU64 = AtomicU64::new(0);
+static FRENTE_DESDE: AtomicU64 = AtomicU64::new(0);
+/// Outro programa já esteve na frente neste modo livre.
+static SAIU: AtomicBool = AtomicBool::new(false);
+static ABRINDO: AtomicBool = AtomicBool::new(false);
+
+/// Um aplicativo foi pedido agora: até ele aparecer, a Tungsten na frente é só a espera.
+pub fn abrindo() {
+    ABRINDO.store(true, Ordering::Release);
+}
+
+/// `saiu`: o aplicativo já apareceu. Sem ele, só depois de 8 s (não abriu).
+fn sobrou_na_frente(agora: u64, livre_desde: u64, frente_desde: u64, saiu: bool) -> bool {
+    livre_desde != 0 && frente_desde != 0 && agora.saturating_sub(frente_desde) >= 250 && (saiu || agora.saturating_sub(livre_desde) >= 8000)
+}
+
+/// A Tungsten sobrou na frente no modo livre: o próximo botão é dela, e o modo livre acaba.
+pub fn tungsten_esquecida() -> bool {
+    LIVRE.load(Ordering::Acquire)
+        && !ABRINDO.load(Ordering::Acquire)
+        && sobrou_na_frente(relogio_ms(), LIVRE_DESDE.load(Ordering::Acquire), FRENTE_DESDE.load(Ordering::Acquire), SAIU.load(Ordering::Acquire))
+}
+
+fn relogio_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Anota quem está na frente, para `tungsten_esquecida`.
+unsafe fn vigiar_a_frente(livre: bool, era_livre: bool) {
+    if livre && (ABRINDO.load(Ordering::Acquire) || !era_livre) {
+        LIVRE_DESDE.store(relogio_ms(), Ordering::Release);
+        SAIU.store(false, Ordering::Release);
+        ABRINDO.store(false, Ordering::Release);
+    } else if !livre {
+        // Limpo já aqui: no começo do próximo modo livre, o que sobrou deste o encerraria.
+        LIVRE_DESDE.store(0, Ordering::Release);
+        SAIU.store(false, Ordering::Release);
+    }
+    let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
+    if !frente.0.is_null() && frente.0 as usize == TUNGSTEN.load(Ordering::Acquire) && IsWindowVisible(frente).as_bool() {
+        let _ = FRENTE_DESDE.compare_exchange(0, relogio_ms(), Ordering::AcqRel, Ordering::Acquire);
+        return;
+    }
+    FRENTE_DESDE.store(0, Ordering::Release);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(frente, Some(&mut pid));
+    if pid != 0 && pid != std::process::id() {
+        SAIU.store(true, Ordering::Release);
+    }
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -78,11 +133,128 @@ pub fn empurrao(no_fim: f32) -> f32 {
 /// A roda: unidades por segundo (120 é um dente) no fim do analógico direito.
 pub const RODA_MAX: f32 = 2400.;
 
+/// Uma direção só na roda: o polegar nunca desce reto, e a sobra para o lado rolava a página
+/// (ou voltava a anterior, nos navegadores) enquanto se lia. De propósito na diagonal, os dois.
+fn eixos_da_roda(x: f32, y: f32) -> (f32, f32) {
+    if x.abs() < y.abs() * 0.4 {
+        (0., y)
+    } else if y.abs() < x.abs() * 0.4 {
+        (x, 0.)
+    } else {
+        (x, y)
+    }
+}
+
+/// De onde o passo parte: a posição com fração, ou o cursor de verdade no eixo em que ele não
+/// está onde foi deixado (o mouse mexeu, ou a borda segurou). POR EIXO: encostado na borda de
+/// cima, recomeçar os dois apagava a fração do outro, e devagar o cursor não andava de lado.
+fn partida(pos: (f64, f64), ultimo: Option<(i32, i32)>, atual: (i32, i32)) -> (f64, f64) {
+    match ultimo {
+        None => (atual.0 as f64, atual.1 as f64),
+        Some(u) => (if u.0 == atual.0 { pos.0 } else { atual.0 as f64 }, if u.1 == atual.1 { pos.1 } else { atual.1 as f64 }),
+    }
+}
+
+/// O botão a mandar. OS BOTÕES TROCADOS (mouse de canhoto): o `SendInput` é o botão de verdade,
+/// e o Windows troca depois. Sem desfazer a troca, o A era o clique direito.
+fn botao(flag: MOUSE_EVENT_FLAGS, trocado: bool) -> MOUSE_EVENT_FLAGS {
+    match flag {
+        MOUSEEVENTF_LEFTDOWN if trocado => MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_LEFTUP if trocado => MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_RIGHTDOWN if trocado => MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_RIGHTUP if trocado => MOUSEEVENTF_LEFTUP,
+        f => f,
+    }
+}
+pub fn botao_do_windows(flag: MOUSE_EVENT_FLAGS) -> MOUSE_EVENT_FLAGS {
+    botao(flag, unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0)
+}
+
+/// O View + Menu segurado vale agora? SÓ ONDE HÁ MOUSE PARA DESLIGAR: com um jogo aberto, ele é
+/// do jogo (nos emuladores é o atalho de sair), e desligava o mouse sem ninguém perceber. Na
+/// volta à área de trabalho o controle não mexia nada, até a Tungsten reabrir.
+fn combo_vale(ativo: bool, desligado: bool, lugar_de_mouse: bool) -> bool {
+    ativo || (desligado && lugar_de_mouse)
+}
+
+/// O teclado abre sozinho depois deste clique? `novo`: o campo ganhou o foco agora. Só ter um
+/// campo em foco não basta: clicar num botão que não toma o foco abria o teclado a cada clique.
+fn abre_sozinho(campo: RECT, clique: POINT, novo: bool) -> bool {
+    const FOLGA: i32 = 8;
+    novo || campo.right <= campo.left
+        || campo.bottom <= campo.top
+        || (clique.x >= campo.left - FOLGA && clique.x < campo.right + FOLGA && clique.y >= campo.top - FOLGA && clique.y < campo.bottom + FOLGA)
+}
+
 /* ---------------- o trabalho ---------------- */
+
+/// A thread do mouse está rodando; ela deve parar.
+static RODANDO: AtomicBool = AtomicBool::new(false);
+static PARAR: AtomicBool = AtomicBool::new(false);
 
 pub fn iniciar(tungsten: HWND) {
     TUNGSTEN.store(tungsten.0 as usize, Ordering::Release);
-    let _ = std::thread::Builder::new().name("vitrine-mouse".into()).spawn(move || unsafe { laco() });
+    RODANDO.store(true, Ordering::Release);
+    if std::thread::Builder::new().name("vitrine-mouse".into()).spawn(move || unsafe { laco() }).is_err() {
+        RODANDO.store(false, Ordering::Release);
+    }
+}
+
+/// A Tungsten está saindo: solta o que está apertado. Reaberta no meio de um arrasto (a tela
+/// mudou de tamanho), o botão do mouse ficava apertado no Windows sem ninguém para soltar.
+pub fn encerrar() {
+    PARAR.store(true, Ordering::Release);
+    for _ in 0..60 {
+        if !RODANDO.load(Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/* O CAMPO DE TEXTO É PROCURADO EM OUTRA THREAD. A pergunta espera o aplicativo responder (os
+ * navegadores demoram na primeira vez, um travado leva segundos), e feita na thread do mouse
+ * parava o cursor logo depois de cada clique. */
+struct Procura {
+    pedidos: std::sync::mpsc::Sender<u64>,
+    respostas: std::sync::mpsc::Receiver<Resposta>,
+}
+struct Resposta {
+    numero: u64,
+    campo: Option<RECT>,
+    novo: bool,
+}
+/// O pedido feito e ainda sem resposta.
+#[derive(Clone, Copy)]
+struct Espera {
+    numero: u64,
+    ate: Instant,
+    /// O Y (abre de qualquer jeito) ou um clique (só se caiu num campo).
+    manual: bool,
+    clique: POINT,
+    frente: usize,
+}
+
+fn procurar_campos() -> Option<Procura> {
+    let (pedidos, chegam) = std::sync::mpsc::channel::<u64>();
+    let (saem, respostas) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("vitrine-campo".into())
+        .spawn(move || unsafe {
+            let mut antes = None;
+            while let Ok(mut numero) = chegam.recv() {
+                // Só o último clique interessa.
+                while let Ok(n) = chegam.try_recv() {
+                    numero = n;
+                }
+                let (campo, novo) = campo_de_texto(&mut antes);
+                if saem.send(Resposta { numero, campo, novo }).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some(Procura { pedidos, respostas })
 }
 
 struct Estado {
@@ -119,6 +291,81 @@ struct Estado {
     /// O modo livre na última conferência: ao entrar nele com o mouse recusado, o registro
     /// anota o motivo (sem isto, "escolhi o app e o mouse não ligou" não deixava rastro).
     livre: bool,
+    /// O teclado estava aberto na volta passada.
+    teclado_antes: bool,
+    procura: Option<Procura>,
+    espera: Option<Espera>,
+    numero: u64,
+    /// As Teclas para Mouse como a pessoa as tinha (ver `mostrar_cursor`).
+    teclas_do_mouse: Option<windows::Win32::UI::Accessibility::MOUSEKEYS>,
+}
+
+impl Estado {
+    fn novo() -> Self {
+        Self {
+            antes: Bruto::default(),
+            ativo: false,
+            assistente: false,
+            pos: (0., 0.),
+            ultimo: None,
+            no_fim: 0.,
+            roda: (0., 0.),
+            esquerdo: false,
+            direito: false,
+            meio: false,
+            seta: None,
+            combo: None,
+            combo_sujo: false,
+            teclado_em: None,
+            conferido: Instant::now(),
+            nav: None,
+            lt: false,
+            rt: false,
+            travados: 0,
+            gatilhos_travados: (false, false),
+            livre: false,
+            teclado_antes: false,
+            procura: None,
+            espera: None,
+            numero: 0,
+            teclas_do_mouse: None,
+        }
+    }
+    fn segurando(&self) -> bool {
+        self.esquerdo || self.direito || self.meio
+    }
+}
+
+/// O teclado fechou (por um botão dele, ou porque a janela saiu da frente): o que está apertado
+/// não vira clique.
+fn conferir_fechado(e: &mut Estado, cru: &Bruto) {
+    if e.teclado_antes && !teclado_flutuante::aberto() {
+        e.teclado_antes = false;
+        travar(e, cru);
+    }
+}
+
+/// SEM MOUSE LIGADO, O WINDOWS ESCONDE O CURSOR: num PC de TV, só com o controle, ele andava e
+/// clicava sem aparecer. Com as Teclas para Mouse ligadas ele aparece (o Sunshine faz igual).
+/// Só enquanto o mouse do controle age, sem gravar nada, e volta como estava.
+unsafe fn mostrar_cursor(e: &mut Estado, mostrar: bool) {
+    use windows::Win32::UI::Accessibility::MOUSEKEYS;
+    let tamanho = std::mem::size_of::<MOUSEKEYS>() as u32;
+    let sem_gravar = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    if mostrar && e.teclas_do_mouse.is_none() {
+        let mut antes = MOUSEKEYS { cbSize: tamanho, ..Default::default() };
+        if SystemParametersInfoW(SPI_GETMOUSEKEYS, tamanho, Some(&mut antes as *mut _ as *mut _), sem_gravar).is_err() || antes.dwFlags & MKF_MOUSEKEYSON != 0 {
+            return;
+        }
+        let mut novas = MOUSEKEYS { cbSize: tamanho, dwFlags: MKF_AVAILABLE | MKF_MOUSEKEYSON, iMaxSpeed: 10, iTimeToMaxSpeed: 1000, ..Default::default() };
+        if SystemParametersInfoW(SPI_SETMOUSEKEYS, tamanho, Some(&mut novas as *mut _ as *mut _), sem_gravar).is_ok() {
+            e.teclas_do_mouse = Some(antes);
+        }
+    } else if !mostrar {
+        if let Some(mut antes) = e.teclas_do_mouse.take() {
+            let _ = SystemParametersInfoW(SPI_SETMOUSEKEYS, tamanho, Some(&mut antes as *mut _ as *mut _), sem_gravar);
+        }
+    }
 }
 
 /// Trava o que está apertado agora: só volta a valer depois de solto.
@@ -157,31 +404,14 @@ fn sem_travados(e: &mut Estado, b: &Bruto) -> Bruto {
 unsafe fn laco() {
     use windows::Win32::System::Threading::*;
     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    // Com um jogo aberto atrás do aplicativo, o processo inteiro é economizado (ver
+    // `prioridade`). O cursor não.
+    crate::prioridade::thread_sem_economia();
     // Espera de alta resolução: o `sleep` comum do Windows dorme 15 ms, o que dá um cursor aos trancos.
     let relogio = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
-    let mut e = Estado {
-        antes: Bruto::default(),
-        ativo: false,
-        pos: (0., 0.),
-        ultimo: None,
-        no_fim: 0.,
-        roda: (0., 0.),
-        esquerdo: false,
-        direito: false,
-        meio: false,
-        seta: None,
-        combo: None,
-        combo_sujo: false,
-        teclado_em: None,
-        conferido: Instant::now() - Duration::from_secs(1),
-        assistente: false,
-        nav: None,
-        lt: false,
-        rt: false,
-        travados: 0,
-        gatilhos_travados: (false, false),
-        livre: false,
-    };
+    let mut e = Estado::novo();
+    e.conferido = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+    e.procura = procurar_campos();
     let mut quando = Instant::now();
     loop {
         match relogio {
@@ -194,6 +424,12 @@ unsafe fn laco() {
                 }
             }
             None => std::thread::sleep(Duration::from_millis(4)),
+        }
+        if PARAR.load(Ordering::Acquire) {
+            soltar_tudo(&mut e);
+            mostrar_cursor(&mut e, false);
+            RODANDO.store(false, Ordering::Release);
+            return;
         }
         let agora = Instant::now();
         let dt = (agora - quando).as_secs_f32().min(0.05);
@@ -212,7 +448,9 @@ unsafe fn laco() {
             } else if livre && !e.livre && !pode {
                 anotar(false, motivo);
             }
+            vigiar_a_frente(livre, e.livre);
             e.livre = livre;
+            mostrar_cursor(&mut e, pode && cru.ligado && GetSystemMetrics(SM_MOUSEPRESENT) == 0);
             if pode != e.ativo || modo.is_some_and(|a| a != e.assistente) {
                 if !pode {
                     soltar_tudo(&mut e);
@@ -223,6 +461,7 @@ unsafe fn laco() {
                 e.ativo = pode;
                 e.assistente = modo.unwrap_or(false);
                 e.ultimo = None;
+                e.no_fim = 0.;
                 NO_ASSISTENTE.store(pode && e.assistente, Ordering::Release);
             }
             // O teclado fecha quando a janela dele sai da frente (o botão Xbox, outro app).
@@ -230,16 +469,19 @@ unsafe fn laco() {
                 teclado_flutuante::fechar();
             }
         }
+        conferir_fechado(&mut e, &cru);
         combo(&mut e, &cru, agora);
+        /* SEM CONTROLE (desligou, acabou a bateria) OU SEM VEZ, NADA FICA APERTADO: desligado no
+         * meio de um arrasto, o botão do mouse ficava apertado até ele voltar. Também é a nova
+         * tentativa do que o Windows recusou soltar (o aviso de administrador na tela). */
+        if (!e.ativo || !cru.ligado) && e.segurando() {
+            soltar_tudo(&mut e);
+        }
         let b = sem_travados(&mut e, &cru);
         if e.ativo && b.ligado {
             if teclado_flutuante::aberto() {
                 passo_teclado(&mut e, &b, agora);
                 roda(&mut e, &b, dt);
-                // Fechou com um botão (B, View, Menu): ele não vira clique ao soltar.
-                if !teclado_flutuante::aberto() {
-                    travar(&mut e, &cru);
-                }
             } else {
                 passo(&mut e, &b, dt, agora);
             }
@@ -249,6 +491,9 @@ unsafe fn laco() {
             e.combo_sujo = false;
         }
         e.antes = b;
+        // Depois do `antes`: fechado com um botão (B, View, Menu), nenhum apertado vale mais.
+        conferir_fechado(&mut e, &cru);
+        e.teclado_antes = teclado_flutuante::aberto();
     }
 }
 
@@ -263,9 +508,12 @@ unsafe fn combo(e: &mut Estado, b: &Bruto, agora: Instant) {
         (true, None) => e.combo = Some((agora, false)),
         (true, Some((desde, false))) if agora - desde >= Duration::from_millis(500) => {
             let desligar = !DESLIGADO.load(Ordering::Acquire);
+            e.combo = Some((desde, true));
+            if !combo_vale(e.ativo, !desligar, LIVRE.load(Ordering::Acquire) || ASSISTENTE_MOUSE.load(Ordering::Acquire) != 0) {
+                return;
+            }
             DESLIGADO.store(desligar, Ordering::Release);
             let _ = MessageBeep(if desligar { MB_ICONHAND.0 } else { MB_OK.0 });
-            e.combo = Some((desde, true));
             if desligar {
                 soltar_tudo(e);
             }
@@ -328,6 +576,9 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
 /// uma linha em `mouse.log` com o motivo e a janela da frente. "Às vezes para do nada" só
 /// se resolve com isso na mão. Pequeno: passou de 256 KB, recomeça.
 fn anotar(ligado: bool, motivo: &str) {
+    if cfg!(test) {
+        return;
+    }
     use std::io::Write;
     let caminho = crate::emulators::directory().join("mouse.log");
     let frente = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
@@ -359,6 +610,9 @@ pub fn classe_de_app(classe: &str) -> bool {
         || classe == "CefBrowserWindow"
         || classe.starts_with("HwndWrapper[")
         || classe.starts_with("WindowsForms10.")
+        // O Firefox (com um vídeo em tela cheia, passava por jogo e o mouse se desligava).
+        || classe == "MozillaWindowClass"
+        || classe == "WinUIDesktopWin32WindowClass"
         || (classe.starts_with("Qt") && classe.contains("QWindow"))
 }
 
@@ -368,11 +622,28 @@ pub unsafe fn interface_de_app(janela: HWND) -> bool {
     n > 0 && classe_de_app(&String::from_utf16_lossy(&nome[..n as usize]))
 }
 
+/// Programa que cobre a tela sem moldura e não é jogo: os de vídeo, a apresentação do
+/// PowerPoint e os do próprio Windows (o Iniciar e a Pesquisa cobrem a tela inteira). A moldura
+/// dos apps da Loja fica de fora: nela moram jogos também.
+fn cobre_e_nao_e_jogo(classe: &str, exe: &str, windows: &str) -> bool {
+    if matches!(classe, "mpv" | "MediaPlayerClassicW" | "PotPlayer64" | "PotPlayer" | "screenClass") {
+        return true;
+    }
+    let (exe, pasta) = (exe.to_ascii_lowercase(), format!("{}\\", windows.trim_end_matches('\\').to_ascii_lowercase()));
+    exe.starts_with(&pasta) && !exe.ends_with("\\applicationframehost.exe")
+}
+
 /// Um jogo que a Tungsten não abriu: tela cheia sem moldura (o jeito de todo jogo), ou
 /// um programa da pasta de jogos da Steam. A área de trabalho nunca é jogo, nem uma
 /// interface de aplicativo (o navegador em tela cheia, um launcher).
 unsafe fn parece_jogo(janela: HWND) -> bool {
     if crate::monitors::is_shell(janela) || interface_de_app(janela) {
+        return false;
+    }
+    let exe = crate::bridge_win::target(janela).map(|t| t.exe.to_ascii_lowercase()).unwrap_or_default();
+    let mut nome = [0u16; 128];
+    let n = GetClassNameW(janela, &mut nome).max(0) as usize;
+    if cobre_e_nao_e_jogo(&String::from_utf16_lossy(&nome[..n]), &exe, &std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())) {
         return false;
     }
     let estilo = GetWindowLongW(janela, GWL_STYLE) as u32;
@@ -385,7 +656,6 @@ unsafe fn parece_jogo(janela: HWND) -> bool {
             }
         }
     }
-    let exe = crate::bridge_win::target(janela).map(|t| t.exe.to_ascii_lowercase()).unwrap_or_default();
     exe.contains("\\steamapps\\common\\") || exe.contains("\\xboxgames\\")
 }
 
@@ -396,11 +666,11 @@ unsafe fn passo(e: &mut Estado, b: &Bruto, dt: f32, agora: Instant) {
     e.no_fim = if todo { e.no_fim + dt } else { 0. };
     if vx != 0. || vy != 0. {
         let mut atual = POINT::default();
-        let _ = GetCursorPos(&mut atual);
-        // O mouse de verdade mexeu (ou é o primeiro passo): parte de onde o cursor está.
-        if e.ultimo != Some((atual.x, atual.y)) {
-            e.pos = (atual.x as f64, atual.y as f64);
+        // Sem a posição (o aviso de administrador na tela), o passo partiria do canto da tela.
+        if GetCursorPos(&mut atual).is_err() {
+            return;
         }
+        e.pos = partida(e.pos, e.ultimo, (atual.x, atual.y));
         let tela = crate::monitors::rect_of(windows::Win32::Graphics::Gdi::MonitorFromPoint(atual, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST));
         let altura = tela.map_or(1080, |t| t.bottom - t.top) as f32;
         let v = velocidade(altura) * empurrao(e.no_fim) * dt;
@@ -425,6 +695,7 @@ unsafe fn passo(e: &mut Estado, b: &Bruto, dt: f32, agora: Instant) {
 /// A roda, suave: frações de dente, que os programas de hoje entendem.
 unsafe fn roda(e: &mut Estado, b: &Bruto, dt: f32) {
     let (rx, ry) = curva(b.rx, b.ry, 0.15);
+    let (rx, ry) = eixos_da_roda(rx, ry);
     e.roda.0 += rx * RODA_MAX * dt;
     e.roda.1 += -ry * RODA_MAX * dt;
     if rx == 0. {
@@ -450,21 +721,19 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
     let esquerdo = b.botoes & bit::A != 0 || b.rt >= if e.esquerdo { 0.35 } else { 0.55 };
     let direito = b.botoes & bit::B != 0 || b.lt >= if e.direito { 0.35 } else { 0.55 };
     let meio = b.botoes & bit::L3 != 0;
-    if esquerdo != e.esquerdo {
+    // Soltar que o Windows recusou fica por fazer: a próxima volta tenta de novo.
+    if esquerdo != e.esquerdo && (clicar(if esquerdo { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }) || esquerdo) {
         e.esquerdo = esquerdo;
-        enviar(&[mouse(0, 0, if esquerdo { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0)]);
+        // Um clique novo: a resposta do anterior já não interessa.
+        e.espera = None;
         // Soltou o clique: se caiu num campo de texto, o teclado abre sozinho.
-        if !esquerdo {
-            e.teclado_em = Some(agora + Duration::from_millis(180));
-        }
+        e.teclado_em = (!esquerdo).then(|| agora + Duration::from_millis(180));
     }
-    if direito != e.direito {
+    if direito != e.direito && (clicar(if direito { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP }) || direito) {
         e.direito = direito;
-        enviar(&[mouse(0, 0, if direito { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP }, 0)]);
     }
-    if meio != e.meio {
+    if meio != e.meio && (clicar(if meio { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }) || meio) {
         e.meio = meio;
-        enviar(&[mouse(0, 0, if meio { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0)]);
     }
     let subiu = |m: u32| b.botoes & m != 0 && e.antes.botoes & m == 0;
     if !combo {
@@ -493,7 +762,7 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
     }
     if subiu(bit::Y) {
         e.teclado_em = None;
-        abrir_teclado(e, campo_de_texto().map(|c| c.1));
+        procurar(e, true, agora);
     }
 
     /* ---- o direcional: setas, com repetição como a do teclado ---- */
@@ -518,23 +787,62 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
     /* ---- o teclado que abre sozinho ---- */
     if e.teclado_em.is_some_and(|t| agora >= t) {
         e.teclado_em = None;
-        if let Some((_, campo)) = campo_de_texto() {
-            abrir_teclado(e, Some(campo));
+        procurar(e, false, agora);
+    }
+    if let Some(campo) = resposta(e, agora) {
+        abrir_teclado(e, b, campo);
+    }
+}
+
+/// Pede o campo de texto em foco. A resposta chega em `resposta`, umas voltas depois.
+unsafe fn procurar(e: &mut Estado, manual: bool, agora: Instant) {
+    let mut clique = POINT::default();
+    let _ = GetCursorPos(&mut clique);
+    e.numero += 1;
+    let foi = e.procura.as_ref().is_some_and(|p| p.pedidos.send(e.numero).is_ok());
+    // O Y não espera quem demora: abre sem saber onde está o campo.
+    let prazo = if !manual { 2500 } else if foi { 300 } else { 0 };
+    e.espera = Some(Espera { numero: e.numero, ate: agora + Duration::from_millis(prazo), manual, clique, frente: GetAncestor(GetForegroundWindow(), GA_ROOT).0 as usize });
+}
+
+/// `Some`: é para abrir o teclado agora, com o lugar do campo, se se sabe.
+unsafe fn resposta(e: &mut Estado, agora: Instant) -> Option<Option<RECT>> {
+    let mut chegou = None;
+    if let Some(p) = &e.procura {
+        while let Ok(r) = p.respostas.try_recv() {
+            chegou = Some(r);
         }
+    }
+    let espera = e.espera?;
+    match chegou.filter(|r| r.numero == espera.numero) {
+        Some(r) => {
+            e.espera = None;
+            if espera.manual {
+                return Some(r.campo);
+            }
+            let mesma = GetAncestor(GetForegroundWindow(), GA_ROOT).0 as usize == espera.frente;
+            r.campo.filter(|c| mesma && abre_sozinho(*c, espera.clique, r.novo)).map(Some)
+        }
+        None if agora >= espera.ate => {
+            e.espera = None;
+            espera.manual.then_some(None)
+        }
+        None => None,
     }
 }
 
 /// Abre o teclado flutuante para a janela da frente. `campo`: onde está o campo de
 /// texto, se se sabe (o teclado não o cobre).
-unsafe fn abrir_teclado(e: &mut Estado, campo: Option<RECT>) {
+unsafe fn abrir_teclado(e: &mut Estado, b: &Bruto, campo: Option<RECT>) {
     let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
     if frente.0.is_null() {
         return;
     }
     soltar_tudo(e);
     e.nav = None;
-    e.lt = false;
-    e.rt = false;
+    // O gatilho que já estava apertado (o RT é o clique) não troca a página do teclado.
+    e.lt = b.lt >= 0.35;
+    e.rt = b.rt >= 0.35;
     teclado_flutuante::abrir(frente, campo);
 }
 
@@ -619,51 +927,62 @@ unsafe fn passo_teclado(e: &mut Estado, b: &Bruto, agora: Instant) {
     }
 }
 
-/// O campo de texto em foco, se há um: se é de senha, e onde está na tela. Pergunta
-/// pela Automação de Interface (é o que acha os campos dentro de navegadores e apps novos).
+/// O campo de texto em foco, se há um: onde está na tela, e se ganhou o foco desde a última
+/// pergunta. Pergunta pela Automação de Interface (é o que acha os campos dentro de navegadores
+/// e apps novos).
 #[allow(non_upper_case_globals)]
-unsafe fn campo_de_texto() -> Option<(bool, RECT)> {
+unsafe fn campo_de_texto(antes: &mut Option<windows::Win32::UI::Accessibility::IUIAutomationElement>) -> (Option<RECT>, bool) {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Accessibility::*;
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     thread_local! {
-        static UIA: Option<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+        static UIA: Option<IUIAutomation> = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+        };
     }
-    let foco = UIA.with(|u| u.as_ref().and_then(|u| u.GetFocusedElement().ok()))?;
-    let tipo = foco.CurrentControlType().ok()?;
+    let Some(uia) = UIA.with(|u| u.clone()) else { return (None, false) };
+    let Ok(foco) = uia.GetFocusedElement() else {
+        *antes = None;
+        return (None, false);
+    };
+    let novo = !antes.as_ref().is_some_and(|a| uia.CompareElements(a, &foco).is_ok_and(|i| i.as_bool()));
+    *antes = Some(foco.clone());
+    let Ok(tipo) = foco.CurrentControlType() else { return (None, novo) };
+    let so_leitura = foco.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|v| v.CurrentIsReadOnly()).map(|r| r.as_bool()).ok();
     let editavel = match tipo {
-        UIA_EditControlTypeId => true,
-        UIA_ComboBoxControlTypeId => foco.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok(),
+        UIA_EditControlTypeId => so_leitura != Some(true),
+        // Uma página da web também é "documento": só o que diz que aceita texto (o Bloco de Notas).
+        UIA_ComboBoxControlTypeId | UIA_DocumentControlTypeId => so_leitura == Some(false),
         _ => false,
     };
-    if !editavel {
-        return None;
-    }
-    if let Ok(valor) = foco.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-        if valor.CurrentIsReadOnly().is_ok_and(|r| r.as_bool()) {
-            return None;
-        }
-    }
-    let senha = foco.CurrentIsPassword().is_ok_and(|s| s.as_bool());
-    Some((senha, foco.CurrentBoundingRectangle().unwrap_or_default()))
+    (editavel.then(|| foco.CurrentBoundingRectangle().unwrap_or_default()), novo)
 }
 
 unsafe fn soltar_tudo(e: &mut Estado) {
-    if e.esquerdo {
-        enviar(&[mouse(0, 0, MOUSEEVENTF_LEFTUP, 0)]);
+    // O que o Windows recusar soltar (o aviso de administrador na tela) fica para a próxima volta.
+    if e.esquerdo && clicar(MOUSEEVENTF_LEFTUP) {
+        e.esquerdo = false;
     }
-    if e.direito {
-        enviar(&[mouse(0, 0, MOUSEEVENTF_RIGHTUP, 0)]);
+    if e.direito && clicar(MOUSEEVENTF_RIGHTUP) {
+        e.direito = false;
     }
-    if e.meio {
-        enviar(&[mouse(0, 0, MOUSEEVENTF_MIDDLEUP, 0)]);
+    if e.meio && clicar(MOUSEEVENTF_MIDDLEUP) {
+        e.meio = false;
     }
-    e.esquerdo = false;
-    e.direito = false;
-    e.meio = false;
     e.seta = None;
     e.roda = (0., 0.);
     e.teclado_em = None;
+    e.espera = None;
+}
+
+/// O pixel `v` de uma área de `tamanho` pixels, na escala de 0 a 65535 do `SendInput`.
+///
+/// PARA CIMA, porque o Windows volta ao pixel cortando a fração. Arredondado, o cursor caía um
+/// pixel antes em metade dos pontos perto do começo da área (medido: 22 dos 60 primeiros numa
+/// tela de 3840; a faixa cresce com a largura somada das telas), e devagar ele não saía do lugar.
+fn absoluta(v: i32, tamanho: i32) -> i32 {
+    let (v, tamanho) = (v as i64, tamanho.max(1) as i64);
+    ((v * 65536 + tamanho - 1).div_euclid(tamanho)).clamp(0, 65535) as i32
 }
 
 /// Leva o cursor ao ponto (em pixels da área de trabalho inteira).
@@ -673,9 +992,7 @@ unsafe fn soltar_tudo(e: &mut Estado) {
 pub unsafe fn mover_para(x: i32, y: i32) {
     let (vl, vt) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
     let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2));
-    let ax = ((x - vl) as f64 * 65535. / (vw - 1) as f64).round() as i32;
-    let ay = ((y - vt) as f64 * 65535. / (vh - 1) as f64).round() as i32;
-    enviar(&[mouse(ax, ay, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0)]);
+    enviar(&[mouse(absoluta(x - vl, vw), absoluta(y - vt, vh), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0)]);
 }
 
 /// Quando o controle mexeu no PC pela última vez (cursor, clique, seta, barra do console).
@@ -689,9 +1006,19 @@ pub fn controle_em_uso() -> bool {
     u != 0 && unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }.saturating_sub(u) < 15_000
 }
 
-unsafe fn enviar(entradas: &[INPUT]) {
+/// Devolve se o Windows aceitou.
+unsafe fn enviar(entradas: &[INPUT]) -> bool {
     anotar_uso();
-    SendInput(entradas, std::mem::size_of::<INPUT>() as i32);
+    #[cfg(test)]
+    if let Some(gravados) = tests::GRAVANDO.lock().unwrap().as_mut() {
+        gravados.extend(entradas.iter().filter(|i| i.r#type == INPUT_MOUSE).map(|i| (i.Anonymous.mi.dwFlags, i.Anonymous.mi.dx)));
+        return true;
+    }
+    SendInput(entradas, std::mem::size_of::<INPUT>() as i32) as usize == entradas.len()
+}
+
+unsafe fn clicar(flag: MOUSE_EVENT_FLAGS) -> bool {
+    enviar(&[mouse(0, 0, botao_do_windows(flag), 0)])
 }
 
 fn mouse(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
@@ -724,6 +1051,17 @@ unsafe fn tecla(v: VIRTUAL_KEY, junto: Option<VIRTUAL_KEY>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Com um teste do laço rodando, os cliques ficam aqui e não chegam ao Windows.
+    pub static GRAVANDO: std::sync::Mutex<Option<Vec<(MOUSE_EVENT_FLAGS, i32)>>> = std::sync::Mutex::new(None);
+    #[test]
+    fn o_cursor_cai_no_pixel_pedido_em_qualquer_largura() {
+        // A volta como o Windows faz (conferida com `SendInput` de verdade).
+        for tamanho in [1080, 1920, 2160, 2560, 3840, 5760, 6400, 11520] {
+            for v in 0..tamanho {
+                assert_eq!(absoluta(v, tamanho) as i64 * tamanho as i64 / 65536, v as i64, "{v} de {tamanho}");
+            }
+        }
+    }
     #[test]
     fn zona_morta_redonda_e_diagonal_livre() {
         assert_eq!(curva(0.1, 0.05, 0.12), (0., 0.));
@@ -751,11 +1089,7 @@ mod tests {
     }
     #[test]
     fn o_a_da_troca_nao_vira_clique() {
-        let mut e = Estado {
-            antes: Bruto::default(), ativo: false, assistente: false, pos: (0., 0.), ultimo: None, no_fim: 0., roda: (0., 0.),
-            esquerdo: false, direito: false, meio: false, seta: None, combo: None, combo_sujo: false, teclado_em: None,
-            conferido: Instant::now(), nav: None, lt: false, rt: false, travados: 0, gatilhos_travados: (false, false), livre: false,
-        };
+        let mut e = Estado::novo();
         // O A (e o RT) ainda apertados quando o mouse liga: não contam.
         let apertado = Bruto { botoes: bit::A | bit::MENU, rt: 1., ligado: true, ..Default::default() };
         e.antes = apertado;
@@ -773,13 +1107,126 @@ mod tests {
     #[test]
     fn launchers_nao_sao_jogos() {
         // O Vodka (Tauri), Electron/CEF, WPF, WinForms e Qt: interface de aplicativo.
-        for c in ["Tauri Window", "Chrome_WidgetWin_1", "CefBrowserWindow", "HwndWrapper[App;;abc]", "WindowsForms10.Window.8.app.0.1", "Qt5152QWindowIcon"] {
+        for c in ["Tauri Window", "Chrome_WidgetWin_1", "CefBrowserWindow", "HwndWrapper[App;;abc]", "WindowsForms10.Window.8.app.0.1", "Qt5152QWindowIcon", "MozillaWindowClass", "WinUIDesktopWin32WindowClass"] {
             assert!(classe_de_app(c), "{c}");
         }
         // Os jogos desenham na janela deles.
         for c in ["UnityWndClass", "UnrealWindow", "SDL_app", "GLFW30", "grcWindow", "Qt"] {
             assert!(!classe_de_app(c), "{c}");
         }
+    }
+    #[test]
+    fn o_que_cobre_a_tela_e_nao_e_jogo() {
+        let w = r"C:\Windows";
+        // O Iniciar e a Pesquisa: do Windows, tela inteira e sem moldura.
+        assert!(cobre_e_nao_e_jogo("Windows.UI.Core.CoreWindow", r"C:\Windows\SystemApps\X\StartMenuExperienceHost.exe", w));
+        assert!(cobre_e_nao_e_jogo("mpv", r"D:\mpv\mpv.exe", w));
+        // A moldura da Loja (há jogos nela), o jogo comum e a pasta de nome parecido.
+        assert!(!cobre_e_nao_e_jogo("ApplicationFrameWindow", r"C:\Windows\System32\ApplicationFrameHost.exe", w));
+        assert!(!cobre_e_nao_e_jogo("UnityWndClass", r"D:\Jogos\Jogo.exe", w));
+        assert!(!cobre_e_nao_e_jogo("UnityWndClass", r"C:\WindowsJogos\Jogo.exe", w));
+        assert!(!cobre_e_nao_e_jogo("UnityWndClass", "", w));
+    }
+    #[test]
+    fn a_tungsten_que_sobrou_na_frente_volta_a_ouvir() {
+        // O aplicativo apareceu e fechou: o próximo botão já é da Tungsten.
+        assert!(sobrou_na_frente(10_000, 9_000, 9_700, true));
+        // Acabou de vir para a frente (pode ser só a troca entre duas janelas).
+        assert!(!sobrou_na_frente(10_000, 9_000, 9_900, true));
+        // O aplicativo ainda está abrindo; passados 8 s, não abriu.
+        assert!(!sobrou_na_frente(10_000, 5_000, 5_000, false));
+        assert!(sobrou_na_frente(13_000, 5_000, 5_000, false));
+        // O modo livre acabou de começar e ainda não foi visto.
+        assert!(!sobrou_na_frente(90_000, 0, 5_000, true));
+        // Outro programa na frente.
+        assert!(!sobrou_na_frente(90_000, 5_000, 0, true));
+    }
+    #[test]
+    fn o_view_menu_do_jogo_nao_desliga_o_mouse() {
+        assert!(!combo_vale(false, false, true));
+        assert!(!combo_vale(false, false, false));
+        assert!(combo_vale(true, false, true));
+        // Desligado, liga de novo de onde o mouse vale, e não de dentro do jogo da Tungsten.
+        assert!(combo_vale(false, true, true));
+        assert!(!combo_vale(false, true, false));
+    }
+    #[test]
+    fn so_o_eixo_que_a_borda_segurou_recomeca() {
+        assert_eq!(partida((10.4, 5.9), None, (7, 8)), (7., 8.));
+        assert_eq!(partida((10.4, 5.9), Some((10, 6)), (10, 6)), (10.4, 5.9));
+        // Encostado em cima (pediu -1, ficou em 0): a fração do lado continua.
+        assert_eq!(partida((10.4, -1.), Some((10, -1)), (10, 0)), (10.4, 0.));
+    }
+    #[test]
+    fn a_roda_nao_escapa_para_o_lado() {
+        assert_eq!(eixos_da_roda(0.2, 0.9), (0., 0.9));
+        assert_eq!(eixos_da_roda(-0.9, 0.2), (-0.9, 0.));
+        assert_eq!(eixos_da_roda(0.6, 0.7), (0.6, 0.7));
+        assert_eq!(eixos_da_roda(0., 0.), (0., 0.));
+    }
+    #[test]
+    fn mouse_de_canhoto_continua_com_o_a_no_clique() {
+        assert_eq!(botao(MOUSEEVENTF_LEFTDOWN, true), MOUSEEVENTF_RIGHTDOWN);
+        assert_eq!(botao(MOUSEEVENTF_RIGHTUP, true), MOUSEEVENTF_LEFTUP);
+        assert_eq!(botao(MOUSEEVENTF_MIDDLEUP, true), MOUSEEVENTF_MIDDLEUP);
+        assert_eq!(botao(MOUSEEVENTF_LEFTDOWN, false), MOUSEEVENTF_LEFTDOWN);
+    }
+    #[test]
+    fn o_teclado_so_abre_no_clique_do_campo() {
+        let campo = RECT { left: 100, top: 100, right: 300, bottom: 130 };
+        assert!(abre_sozinho(campo, POINT { x: 200, y: 110 }, false));
+        // O campo já tinha o foco e o clique foi num botão longe dele.
+        assert!(!abre_sozinho(campo, POINT { x: 800, y: 600 }, false));
+        // A lupa que abre a busca em outro lugar: o campo ganhou o foco agora.
+        assert!(abre_sozinho(campo, POINT { x: 800, y: 600 }, true));
+        assert!(abre_sozinho(RECT::default(), POINT { x: 800, y: 600 }, false));
+    }
+    /// O laço de verdade com um controle inventado, sem mandar nada ao Windows:
+    /// `cargo test o_laco_solta -- --ignored`. Precisa de um aplicativo comum na frente.
+    #[test]
+    #[ignore = "depende da janela da frente"]
+    fn o_laco_solta_o_que_segura() {
+        let esperar = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let colher = || std::mem::take(GRAVANDO.lock().unwrap().as_mut().unwrap());
+        let teve = |v: &[(MOUSE_EVENT_FLAGS, i32)], f| v.iter().filter(|(g, _)| *g == botao_do_windows(f)).count();
+        *GRAVANDO.lock().unwrap() = Some(Vec::new());
+        let ligado = Bruto { ligado: true, ..Default::default() };
+        input::publicar(ligado);
+        LIVRE.store(true, Ordering::Release);
+        iniciar(HWND::default());
+        esperar(300);
+        colher();
+        // Arrasta: o A apertado e o analógico para a direita.
+        input::publicar(Bruto { botoes: bit::A, lx: 0.5, ..ligado });
+        esperar(200);
+        let v = colher();
+        assert_eq!((teve(&v, MOUSEEVENTF_LEFTDOWN), teve(&v, MOUSEEVENTF_LEFTUP)), (1, 0), "apertou uma vez e segura");
+        assert!(v.iter().filter(|(g, _)| g.contains(MOUSEEVENTF_MOVE)).count() > 20, "o cursor anda enquanto arrasta");
+        // O controle desliga no meio: solta sozinho, uma vez só.
+        input::publicar(Bruto::default());
+        esperar(100);
+        let v = colher();
+        assert_eq!((teve(&v, MOUSEEVENTF_LEFTDOWN), teve(&v, MOUSEEVENTF_LEFTUP)), (0, 1), "o controle desligou e o botão ficou apertado");
+        // View + Menu com o jogo na frente (fora do modo livre): o mouse continua ligado.
+        LIVRE.store(false, Ordering::Release);
+        esperar(150);
+        input::publicar(Bruto { botoes: bit::VIEW | bit::MENU, ..ligado });
+        esperar(700);
+        assert!(!DESLIGADO.load(Ordering::Acquire), "o View + Menu do jogo desligou o mouse");
+        // A Tungsten sai com o A apertado.
+        input::publicar(ligado);
+        esperar(50);
+        LIVRE.store(true, Ordering::Release);
+        esperar(150);
+        colher();
+        input::publicar(Bruto { botoes: bit::A, ..ligado });
+        esperar(60);
+        assert_eq!(teve(&colher(), MOUSEEVENTF_LEFTDOWN), 1);
+        encerrar();
+        assert_eq!(teve(&colher(), MOUSEEVENTF_LEFTUP), 1, "saiu com o botão apertado");
+        assert!(!RODANDO.load(Ordering::Acquire));
+        LIVRE.store(false, Ordering::Release);
+        *GRAVANDO.lock().unwrap() = None;
     }
     #[test]
     fn velocidade_acompanha_a_tela() {

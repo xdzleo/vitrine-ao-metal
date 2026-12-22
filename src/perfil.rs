@@ -118,6 +118,53 @@ fn sem_listas_de_360_velhas(jogos: &mut [Jogo]) {
 /// Live): não é data de nada.
 const DATA_DO_CATALOGO: &str = "2002-11-15";
 
+/// O fuso deste computador (`None`) ou um dado (o teste).
+type Fuso<'a> = Option<&'a windows::Win32::System::Time::TIME_ZONE_INFORMATION>;
+
+/// O dia ("aaaa-mm-dd") de um instante do Xbox ("2026-12-21T01:30:00.0000000Z", em UTC) NO
+/// FUSO DESTE COMPUTADOR. Cortar o texto no `T` dava o dia de Londres: no Brasil, toda
+/// conquista ganha depois das 21h aparecia com a data do dia seguinte.
+pub fn dia_local(instante: &str) -> String {
+    dia_no_fuso(instante, None)
+}
+
+fn dia_no_fuso(instante: &str, fuso: Fuso) -> String {
+    let cru = instante.split('T').next().unwrap_or("");
+    // Sem data de verdade (ver quem chama): fica como veio, para ser reconhecida.
+    if cru.starts_with("0001") || cru.starts_with(DATA_DO_CATALOGO) {
+        return cru.to_owned();
+    }
+    let local = || {
+        let n: Vec<u16> = instante.split(['-', 'T', ':', '.', 'Z', '+']).take(6).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        let [ano, mes, dia, hora, minuto, segundo] = n[..] else { return None };
+        let utc = windows::Win32::Foundation::SYSTEMTIME { wYear: ano, wMonth: mes, wDay: dia, wHour: hora, wMinute: minuto, wSecond: segundo, ..Default::default() };
+        no_fuso(&utc, fuso)
+    };
+    local().map_or_else(|| cru.to_owned(), |l| format!("{:04}-{:02}-{:02}", l.wYear, l.wMonth, l.wDay))
+}
+
+fn no_fuso(utc: &windows::Win32::Foundation::SYSTEMTIME, fuso: Fuso) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
+    let mut local = Default::default();
+    unsafe { windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime(fuso.map(|f| f as *const _), utc, &mut local).ok()? };
+    Some(local)
+}
+
+/// "dd/mm/aaaa" de segundos Unix, no fuso deste computador.
+pub fn dia_br(segundos: u64) -> String {
+    dia_br_no_fuso(segundos, None)
+}
+
+fn dia_br_no_fuso(segundos: u64, fuso: Fuso) -> String {
+    use windows::Win32::{Foundation::FILETIME, System::Time::FileTimeToSystemTime};
+    let ticks = segundos.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let mut utc = Default::default();
+    let lido = unsafe { FileTimeToSystemTime(&FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 }, &mut utc) };
+    match lido.ok().and_then(|()| no_fuso(&utc, fuso)) {
+        Some(l) => format!("{:02}/{:02}/{:04}", l.wDay, l.wMonth, l.wYear),
+        None => String::new(),
+    }
+}
+
 /// A conquista do Xbox One/Series foi tirada da conta (`isRevoked`): não conta como obtida.
 pub(crate) fn revogada(a: &xau_core::models::Achievement) -> bool {
     a.is_revoked.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("true") || r == "1")
@@ -160,7 +207,7 @@ pub fn conquista_de(a: &xau_core::models::Achievement) -> Conquista {
         .and_then(|m| m.url.clone())
         .unwrap_or_default();
     let data = if obtida {
-        a.progression.as_ref().and_then(|p| p.time_unlocked.as_deref()).map(|t| t.split('T').next().unwrap_or("").to_owned()).unwrap_or_default()
+        a.progression.as_ref().and_then(|p| p.time_unlocked.as_deref()).map(dia_local).unwrap_or_default()
     } else {
         String::new()
     };
@@ -377,7 +424,7 @@ async fn baixar(
 /// obtida, a da lista da conta (com a data de verdade).
 fn conquista_360(a: &xau_core::models::Xbox360Achievement, ganha: Option<&xau_core::models::Xbox360Achievement>) -> Conquista {
     let obtida = ganha.is_some();
-    let data = ganha.map(|g| g.time_unlocked.split('T').next().unwrap_or("").to_owned()).unwrap_or_default();
+    let data = ganha.map(|g| dia_local(&g.time_unlocked)).unwrap_or_default();
     let (texto, como) = (&a.description, &a.locked_description);
     // Trancada mostra como ganhar; obtida, o texto dela (como `conquista_de`). Sem um, o outro.
     let descricao = if obtida { if texto.is_empty() { como } else { texto } } else if como.is_empty() { texto } else { como };
@@ -563,6 +610,8 @@ pub fn ra_jogo(patch: &serde_json::Value, obtidas: &std::collections::HashSet<u6
         .into_iter()
         .flatten()
         .filter(|a| a["Flags"].as_u64().is_none_or(|f| f == 3))
+        // O recado do serviço ("Unknown Emulator") no lugar de uma conquista.
+        .filter(|a| a["ID"].as_u64().is_none_or(|id| id < crate::conquistas_extra::RECADO_DO_RA as u64))
         .map(|a| {
             let id = a["ID"].as_u64().unwrap_or(0);
             let obtida = obtidas.contains(&id);
@@ -737,6 +786,7 @@ mod tests {
         let patch: serde_json::Value = serde_json::from_str(r#"{"Success":true,"PatchData":{"ID":228,"Title":"Super Metroid","ImageIcon":"/Images/000001.png","Achievements":[
             {"ID":1,"Title":"A","Description":"d","Points":10,"BadgeName":"111","Flags":3},
             {"ID":2,"Title":"B","Description":"d","Points":5,"BadgeName":"222","Flags":3},
+            {"ID":101000001,"Title":"Warning: Unknown Emulator","Points":0,"BadgeName":"0","Flags":3},
             {"ID":3,"Title":"Nao oficial","Points":5,"BadgeName":"333","Flags":5}]}}"#).unwrap();
         let jogo = ra_jogo(&patch, &[2u64].into_iter().collect(), "Super Nintendo");
         assert_eq!((jogo.obtidas, jogo.total, jogo.gs, jogo.gs_total), (1, 2, 5, 15));
@@ -755,7 +805,7 @@ mod tests {
                 "description": "feito", "lockedDescription": "faça", "timeUnlocked": quando})).unwrap()
         };
         let catalogo: Vec<_> = (1..=3).map(|id| linha(id, false, "2002-11-15T00:00:00.0000000Z")).collect();
-        let obtidas = vec![linha(2, true, "2014-04-12T14:05:02.0000000Z"), linha(9, true, "2015-01-01T00:00:00Z")];
+        let obtidas = vec![linha(2, true, "2014-04-12T14:05:02.0000000Z"), linha(9, true, "2015-01-01T12:00:00Z")];
         let lista = lista_360(&catalogo, &obtidas);
         let resumo: Vec<(&str, bool, &str, bool, &str)> = lista.iter().map(|c| (c.id.as_str(), c.obtida, c.data.as_str(), c.secreta, c.descricao.as_str())).collect();
         assert_eq!(resumo, vec![
@@ -772,6 +822,23 @@ mod tests {
         let mut jogos = vec![velha, nova];
         sem_listas_de_360_velhas(&mut jogos);
         assert!(jogos[0].conquistas.is_empty() && jogos[1].conquistas == lista);
+    }
+
+    #[test]
+    fn a_data_e_a_do_fuso_do_computador() {
+        let brasil = windows::Win32::System::Time::TIME_ZONE_INFORMATION { Bias: 180, ..Default::default() };
+        let dia = |t: &str| dia_no_fuso(t, Some(&brasil));
+        assert_eq!(dia("2026-12-21T01:30:00.0000000Z"), "2026-12-20", "22h30 do dia 20");
+        assert_eq!(dia("2027-01-01T02:59:59Z"), "2026-12-31");
+        assert_eq!(dia("2026-12-21T15:00:00Z"), "2026-12-21");
+        // Sem data de verdade: como veio, para quem chama reconhecer.
+        assert_eq!(dia("0001-01-01T00:00:00.0000000Z"), "0001-01-01");
+        assert_eq!(dia("2002-11-15T00:00:00.0000000Z"), DATA_DO_CATALOGO);
+        assert_eq!((dia("2015-01-01"), dia(""), dia("lixo")), ("2015-01-01".into(), String::new(), "lixo".into()));
+        // 1797814800 é 2026-12-21 01:00 UTC.
+        assert_eq!(dia_br_no_fuso(1_797_814_800, Some(&brasil)), "20/12/2026");
+        assert_eq!(dia_br_no_fuso(0, Some(&brasil)), "31/12/1969");
+        assert_eq!(dia_br_no_fuso(u64::MAX, Some(&brasil)), "");
     }
 
     #[test]

@@ -33,6 +33,15 @@ impl Delta {
         earned
     }
 }
+/// Outra conta entrou na Steam? NÃO SABER NÃO É TROCAR: a Steam regrava o arquivo das contas,
+/// e uma leitura que falhava nesse instante matava o vigia pelo resto do jogo.
+fn trocou_de_conta(vista: &mut Option<String>, agora: Option<String>) -> bool {
+    match (&*vista, agora) {
+        (_, None) => false,
+        (None, agora) => { *vista = agora; false }
+        (Some(antes), Some(agora)) => *antes != agora,
+    }
+}
 pub struct SteamWatch { child: Child, rx: mpsc::Receiver<Earned> }
 impl SteamWatch {
     pub fn start(game: Game) -> Result<Self, String> {
@@ -43,12 +52,12 @@ impl SteamWatch {
             .spawn().map_err(|e| e.to_string())?;
         let stdout = child.stdout.take().ok_or("Sem canal de conquistas")?;
         let (tx, rx) = mpsc::channel();
-        let account = crate::steam_account::logged_account().map(|a| a.steam_id);
+        let mut account = crate::steam_account::logged_account().map(|a| a.steam_id);
         std::thread::spawn(move || {
             let mut delta = Delta::default();
             let mut art = crate::steam_art::load(game.steam_id);
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if crate::steam_account::logged_account().map(|a|a.steam_id) != account { break; }
+                if trocou_de_conta(&mut account, crate::steam_account::logged_account().map(|a| a.steam_id)) { break; }
                 #[derive(serde::Deserialize)]
                 struct Response { status: String, #[serde(default)] achievements: Vec<Achievement> }
                 let Ok(mut response) = serde_json::from_str::<Response>(&line) else { continue; };
@@ -74,6 +83,15 @@ impl Drop for SteamWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn so_outra_conta_para_o_vigia() {
+        let mut vista = None;
+        assert!(!trocou_de_conta(&mut vista, None));
+        assert!(!trocou_de_conta(&mut vista, Some("a".into())), "a primeira que se leu");
+        assert!(!trocou_de_conta(&mut vista, None), "arquivo sendo regravado");
+        assert!(!trocou_de_conta(&mut vista, Some("a".into())));
+        assert!(trocou_de_conta(&mut vista, Some("b".into())));
+    }
     #[test]
     fn history_errors_duplicates_and_relocks_do_not_create_unlocks() {
         let mut d = Delta::default();

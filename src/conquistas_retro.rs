@@ -73,8 +73,8 @@ pub fn consoles(plataforma: &str) -> &'static [u32] {
 }
 
 /// O nome reduzido ao que identifica o jogo: sem o que está entre parênteses e colchetes
-/// (região, versão), sem o artigo ("Legend of Zelda, The: X" e "The Legend of Zelda: X") e
-/// só com letras e algarismos.
+/// (região, versão), sem o artigo ("Legend of Zelda, The: X" e "The Legend of Zelda: X"), sem
+/// acentos (lá é "Pokémon Red Version", nas fontes é "Pokemon") e só com letras e algarismos.
 fn chave(nome: &str) -> String {
     let mut limpo = String::with_capacity(nome.len());
     let mut dentro = 0u32;
@@ -82,7 +82,7 @@ fn chave(nome: &str) -> String {
         match c {
             '(' | '[' => dentro += 1,
             ')' | ']' => dentro = dentro.saturating_sub(1),
-            _ if dentro == 0 => limpo.extend(c.to_lowercase()),
+            _ if dentro == 0 => limpo.extend(c.to_lowercase().map(crate::sources::sem_acento)),
             _ => {}
         }
     }
@@ -150,7 +150,7 @@ fn ler_conquistas(corpo: &[u8], obtidas: &HashSet<u32>) -> Option<Vec<Achievemen
         .iter()
         .filter(|a| a["Flags"].as_u64() == Some(3))
         .filter_map(|a| {
-            let id = a["ID"].as_u64().filter(|id| *id < 101_000_000)? as u32;
+            let id = a["ID"].as_u64().filter(|id| *id < crate::conquistas_extra::RECADO_DO_RA as u64)? as u32;
             let descricao = a["Description"].as_str().unwrap_or("");
             let pontos = a["Points"].as_u64().unwrap_or(0);
             let emblema = a["BadgeName"].as_str().unwrap_or("");
@@ -250,6 +250,7 @@ mod tests {
             (20, "Donkey Kong Country"),
             (21, "Donkey Kong Country 2: Diddy's Kong Quest | Super Donkey Kong 2"),
             (22, "Ninja Gaiden II: The Dark Sword of Chaos"),
+            (13, "Pokémon Red Version | Pocket Monsters: Aka"),
             (12, "Akumajou Dracula X: Chi no Rondo | Castlevania: Rondo of Blood"),
         ]
         .into_iter()
@@ -260,6 +261,8 @@ mod tests {
         assert_eq!(um("The Legend of Zelda: Ocarina of Time"), Some(10));
         assert_eq!(um("The Adventures of Batman and Robin"), Some(11));
         assert_eq!(um("Castlevania - Rondo of Blood"), Some(12));
+        assert_eq!(um("Pokemon Red Version (USA, Europe)"), Some(13), "sem o acento");
+        assert_eq!(um("Pokémon Red Version"), Some(13));
         assert_eq!(um("Chrono Cross"), None);
         assert_eq!(um("Donkey Kong Country"), Some(20));
         assert_eq!(um("Donkey Kong Country 2 (USA)"), Some(21), "a fonte cortou o subtítulo");

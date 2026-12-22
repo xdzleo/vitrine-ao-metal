@@ -311,6 +311,7 @@ pub unsafe fn bombear() {
 
 /// Manda para o aplicativo da frente: texto (Unicode, qualquer letra), apagar ou Enter.
 pub unsafe fn enviar(s: &Saida) {
+    crate::mouse_controle::anotar_uso();
     let tecla = |v: VIRTUAL_KEY, solta: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if solta { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },

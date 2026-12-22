@@ -89,6 +89,9 @@ enum Format {
     Razor,
 }
 
+/// No lugar desta parte do caminho vai o appid de novo.
+const APPID: &str = "<appid>";
+
 /// (pasta-base, partes do caminho depois do appid, formato).
 fn locations() -> Vec<(PathBuf, &'static [&'static str], Format)> {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_default();
@@ -111,6 +114,8 @@ fn locations() -> Vec<(PathBuf, &'static [&'static str], Format)> {
         (programdata.join("Steam").join("RLD!"), &["stats", "achievements.ini"], Rld),
         (programdata.join("Steam").join("dodi"), &["stats", "achievements.ini"], Rld),
         (appdata.join("EMPRESS").join("remote"), &["achievements.json"], Goldberg),
+        // O EMPRESS que grava na pasta pública: o appid aparece duas vezes no caminho.
+        (public.join("EMPRESS"), &["remote", APPID, "achievements.json"], Goldberg),
         (documents.join("SKIDROW"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
         (documents.join("Player"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
         (local.join("SKIDROW"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
@@ -122,14 +127,18 @@ fn locations() -> Vec<(PathBuf, &'static [&'static str], Format)> {
 
 /// Todos os arquivos de conquistas que existem agora: (caminho, appid, formato).
 fn achievement_files() -> Vec<(PathBuf, u32, Format)> {
+    arquivos_em(locations())
+}
+
+fn arquivos_em(lugares: Vec<(PathBuf, &'static [&'static str], Format)>) -> Vec<(PathBuf, u32, Format)> {
     let mut out = Vec::new();
-    for (base, rest, format) in locations() {
+    for (base, rest, format) in lugares {
         let Ok(entries) = std::fs::read_dir(&base) else { continue };
         for entry in entries.flatten().take(2000) {
             let Some(appid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
             let mut path = entry.path();
             for part in rest {
-                path.push(part);
+                if *part == APPID { path.push(entry.file_name()) } else { path.push(part) }
             }
             if path.is_file() {
                 out.push((path, appid, format));
@@ -428,6 +437,13 @@ fn steam_schema_em(pasta: &Path, appid: u32, buscar: impl FnOnce(u32) -> Option<
     map
 }
 
+/// A conquista pelo nome interno, sem ligar para maiúsculas: a Steam não as distingue
+/// (`ach_win` e `ACH_WIN` são a mesma), e o emulador grava como o jogo pediu. Com outra caixa
+/// ela saía com o nome interno na tela, aparecia trancada na lista e não achava o par no Xbox.
+pub(crate) fn info_de<'a>(esquema: &'a HashMap<String, Info>, api: &str) -> Option<&'a Info> {
+    esquema.get(api).or_else(|| esquema.iter().find(|(nome, _)| nome.eq_ignore_ascii_case(api)).map(|(_, i)| i))
+}
+
 /// "ACH_FIRST_ARREST" → "First arrest", quando a Steam não diz o nome.
 fn pretty(api: &str) -> String {
     let words: Vec<String> = api
@@ -510,10 +526,9 @@ fn steam_api_dir(exe: &Path) -> Option<PathBuf> {
         if depth < 4 {
             // Uma pasta sem acesso não encerra a busca; atalho de pasta não é seguido.
             let Ok(entradas) = std::fs::read_dir(&d) else { continue };
-            for e in entradas.flatten().take(200) {
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    fila.push_back((e.path(), depth + 1));
-                }
+            // O limite é de PASTAS: com 200 arquivos soltos na frente, nenhuma era olhada.
+            for e in entradas.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).take(200) {
+                fila.push_back((e.path(), depth + 1));
             }
         }
     }
@@ -524,6 +539,20 @@ fn read_appid(file: &Path) -> Option<u32> {
     let text = std::fs::read_to_string(file).ok()?;
     let digits: String = text.trim_start_matches('\u{feff}').chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok().filter(|&n| n > 0)
+}
+
+/// Spacewar, o appid emprestado do OnlineFix e de muito crack: nunca é o do jogo.
+const SPACEWAR: u32 = 480;
+
+/// O appid do emulador da Steam desta pasta (a da DLL): o `steam_appid.txt`, ou o `.ini` do
+/// emulador. SÓ O TXT ERA OLHADO: CODEX, RUNE, OnlineFix e CreamAPI dizem o jogo num `.ini`, e
+/// o menu respondia "o emulador da Steam deste jogo não diz qual jogo ele é".
+fn appid_ao_lado(dir: &Path) -> Option<u32> {
+    [dir.join("steam_settings").join("steam_appid.txt"), dir.join("steam_appid.txt")]
+        .iter()
+        .find_map(|p| read_appid(p).filter(|n| *n != SPACEWAR))
+        .or_else(|| crate::saves::appid_da_pasta(dir))
+        .filter(|n| *n != SPACEWAR)
 }
 
 /// A lista no formato que o Goldberg lê.
@@ -564,7 +593,7 @@ pub fn prepare_goldberg(exe: &Path) -> Option<PathBuf> {
     if !gse_pelos_ini && !is_goldberg(&dll) {
         return None;
     }
-    let appid = read_appid(&settings.join("steam_appid.txt")).or_else(|| read_appid(&dir.join("steam_appid.txt")))?;
+    let appid = appid_ao_lado(&dir)?;
     let schema = steam_schema(appid);
     if schema.is_empty() {
         return None;
@@ -612,8 +641,7 @@ pub fn conquistas_funcionam(alvo: &str, nome: &str, steam_id: u32, xbox: bool) -
     let Some(dll) = steam_api_dir(exe) else { return Err("este jogo não tem emulador da Steam".into()) };
     let dir = dll.parent().unwrap_or(Path::new("."));
     let settings = dir.join("steam_settings");
-    let appid = read_appid(&settings.join("steam_appid.txt")).or_else(|| read_appid(&dir.join("steam_appid.txt")));
-    if appid.is_none() {
+    if appid_ao_lado(dir).is_none() {
         return Err("o emulador da Steam deste jogo não diz qual jogo ele é".into());
     }
     let gse = ["configs.main.ini", "configs.user.ini", "configs.app.ini"].iter().any(|n| settings.join(n).is_file()) || is_goldberg(&dll);
@@ -658,11 +686,9 @@ pub fn lista_do_aberto(alvo: &str, nome: &str, tempo: crate::trofeus_switch::Tem
         .collect())
 }
 
-/// O appid de um repack: o `steam_appid.txt` do emulador ao lado da DLL da Steam.
+/// O appid de um repack: o que o emulador ao lado da DLL da Steam diz.
 pub fn appid_do_repack(exe: &Path) -> Option<u32> {
-    let dll = steam_api_dir(exe)?;
-    let dir = dll.parent()?;
-    read_appid(&dir.join("steam_settings").join("steam_appid.txt")).or_else(|| read_appid(&dir.join("steam_appid.txt")))
+    appid_ao_lado(steam_api_dir(exe)?.parent()?)
 }
 
 /// A lista inteira de conquistas de um repack (a da Steam) com as já obtidas
@@ -676,7 +702,11 @@ pub fn lista_do_repack(exe: &Path) -> Option<(u32, Vec<Linha>)> {
             obtidas.extend(unlocked(&path, format));
         }
     }
-    let esquema = steam_schema(appid);
+    Some((appid, juntar(&steam_schema(appid), &obtidas)))
+}
+
+/// A lista da Steam com as obtidas marcadas (ver `lista_do_repack`).
+fn juntar(esquema: &HashMap<String, Info>, obtidas: &HashSet<String>) -> Vec<Linha> {
     let mut linhas: Vec<Linha> = esquema
         .iter()
         .map(|(api, i)| Linha {
@@ -684,15 +714,15 @@ pub fn lista_do_repack(exe: &Path) -> Option<(u32, Vec<Linha>)> {
             descricao: i.description.clone(),
             icone: i.icon.clone(),
             secreta: i.hidden,
-            obtida: obtidas.contains(api),
+            obtida: obtidas.iter().any(|o| o.eq_ignore_ascii_case(api)),
         })
         .collect();
     // Obtida que a Steam não lista (esquema sem rede): entra pelo nome interno.
-    for api in obtidas.iter().filter(|a| !esquema.contains_key(*a)) {
+    for api in obtidas.iter().filter(|a| info_de(esquema, a).is_none()) {
         linhas.push(Linha { titulo: pretty(api), obtida: true, ..Default::default() });
     }
     linhas.sort_by(|a, b| b.obtida.cmp(&a.obtida).then(a.secreta.cmp(&b.secreta)).then_with(|| a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase())));
-    Some((appid, linhas))
+    linhas
 }
 
 /* ------------------------------------------------------------------ */
@@ -780,10 +810,10 @@ impl RepackWatch {
                     }
                     let fresh = entry.novas(stamp, ler_obtidas(&path, format));
                     for api in fresh {
-                        if !schemas.get(&appid).is_some_and(|m| m.contains_key(&api)) {
+                        if schemas.get(&appid).and_then(|m| info_de(m, &api)).is_none() {
                             schemas.insert(appid, steam_schema(appid));
                         }
-                        let info = schemas.get(&appid).and_then(|m| m.get(&api)).cloned().unwrap_or_default();
+                        let info = schemas.get(&appid).and_then(|m| info_de(m, &api)).cloned().unwrap_or_default();
                         let event = Earned {
                             key: format!("repack:{appid}:{api}"),
                             title: if info.title.is_empty() { pretty(&api) } else { info.title },
@@ -805,8 +835,8 @@ impl RepackWatch {
         Self { rx, stop }
     }
     /// O GTA VI num emulador de PC: o progresso do mod Local Achievements (ver `conquistas_gta6`).
-    pub fn gta6(arquivo: PathBuf) -> Self {
-        let (rx, stop) = crate::conquistas_gta6::vigiar(arquivo);
+    pub fn gta6(arquivos: Vec<PathBuf>) -> Self {
+        let (rx, stop) = crate::conquistas_gta6::vigiar(arquivos);
         Self { rx, stop }
     }
     /// A próxima conquista, e se o aviso dela é silencioso (só registro e celular).
@@ -962,6 +992,10 @@ enum RaLine {
 /// As três falas: `[RCHEEVOS] Achievement 12 awarded` (RetroArch), `Achievement 12 (Nome)
 /// for game 34 unlocked` (DuckStation) e `Achievement Nome (12) for game 34 unlocked` (PCSX2).
 fn ra_line(line: &str) -> Option<RaLine> {
+    ra_fala(line).filter(|l| !matches!(l, RaLine::Award(id, ..) if *id >= RECADO_DO_RA))
+}
+
+fn ra_fala(line: &str) -> Option<RaLine> {
     if let Some((antes, depois)) = line.rsplit_once(") for game ") {
         let jogo = depois.trim_end().strip_suffix(" unlocked")?.parse().ok()?;
         let (_, dita) = antes.split_once("Achievement ")?;
@@ -984,6 +1018,10 @@ fn ra_line(line: &str) -> Option<RaLine> {
     }
     number_between(line, "Achievement ", " awarded").map(|id| RaLine::Award(id, 0, String::new()))
 }
+
+/// Daqui para cima o número não é de conquista: é o RECADO do serviço ("Warning: Unknown
+/// Emulator"), que os emuladores registram como uma conquista ganha.
+pub(crate) const RECADO_DO_RA: u32 = 101_000_000;
 
 /// O que um log já escrito diz: o último jogo carregado e as conquistas dele já dadas.
 fn ra_estado(texto: &str) -> (u32, HashSet<u32>) {
@@ -1532,6 +1570,66 @@ mod tests {
         std::fs::write(game.join("steam_settings/achievements.json"), "[{\"name\":\"X\"}]").unwrap();
         assert!(prepare_goldberg(&exe).is_none());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recado_do_retroachievements_nao_e_conquista() {
+        assert_eq!(ra_line("[RCHEEVOS] Achievement 101000001 awarded"), None);
+        assert_eq!(ra_line("Achievement Warning: Unknown Emulator (101000001) for game 34 unlocked"), None);
+        assert_eq!(ra_line("[INFO] [RCHEEVOS] Achievement 12 awarded"), Some(RaLine::Award(12, 0, String::new())));
+    }
+
+    /// CODEX, RUNE e OnlineFix dizem o jogo num `.ini`; o 480 do OnlineFix é emprestado.
+    #[test]
+    fn appid_do_ini_do_emulador() {
+        let dir = temp("appid-ini");
+        let em = |nome: &str, arquivos: &[(&str, &str)]| {
+            let d = dir.join(nome);
+            for (n, t) in arquivos {
+                let p = d.join(n);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, t).unwrap();
+            }
+            appid_ao_lado(&d)
+        };
+        assert_eq!(em("codex", &[("steam_emu.ini", "[Settings]\r\nAppId=1245620\r\n")]), Some(1245620));
+        assert_eq!(em("online", &[("steam_appid.txt", "480"), ("OnlineFix.ini", "[Main]\nRealAppId=1966720\nFakeAppId=480\n")]), Some(1966720));
+        assert_eq!(em("gse", &[("steam_settings/steam_appid.txt", "413150"), ("steam_emu.ini", "AppId=1\n")]), Some(413150));
+        assert_eq!(em("so480", &[("steam_appid.txt", "480")]), None, "o jogo não é o Spacewar");
+        assert_eq!(em("nada", &[("leia.txt", "x")]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nome_interno_em_outra_caixa_e_a_mesma_conquista() {
+        let info = |t: &str| Info { title: t.into(), ..Default::default() };
+        let esquema = HashMap::from([("ACH_WIN".to_string(), info("Vitória")), ("ach_b".to_string(), info("B"))]);
+        assert_eq!(info_de(&esquema, "ach_win").map(|i| i.title.as_str()), Some("Vitória"));
+        let l = juntar(&esquema, &HashSet::from(["ach_win".to_string(), "Fora_Da_Lista".to_string()]));
+        assert_eq!(l.iter().map(|l| (l.titulo.as_str(), l.obtida)).collect::<Vec<_>>(), [("Fora da lista", true), ("Vitória", true), ("B", false)]);
+    }
+
+    #[test]
+    fn empress_com_o_appid_duas_vezes_no_caminho() {
+        let dir = temp("empress");
+        let arquivo = dir.join("1196590").join("remote").join("1196590").join("achievements.json");
+        std::fs::create_dir_all(arquivo.parent().unwrap()).unwrap();
+        std::fs::write(&arquivo, r#"{"A":{"earned":true}}"#).unwrap();
+        assert_eq!(arquivos_em(vec![(dir.clone(), &["remote", APPID, "achievements.json"], Format::Goldberg)]), vec![(arquivo, 1196590, Format::Goldberg)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn muitos_arquivos_nao_escondem_a_pasta_da_dll() {
+        let dir = temp("muitos");
+        for i in 0..260 {
+            std::fs::write(dir.join(format!("a{i:03}.dat")), b"").unwrap();
+        }
+        let fundo = dir.join("zz");
+        std::fs::create_dir_all(&fundo).unwrap();
+        std::fs::write(fundo.join("steam_api64.dll"), b"").unwrap();
+        assert_eq!(steam_api_dir(&dir.join("jogo.exe")), Some(fundo.join("steam_api64.dll")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

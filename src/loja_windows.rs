@@ -44,7 +44,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallManager, Windows.ApplicationModel.Store.Preview, ContentType = WindowsRuntime]
 $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-function Await($op, $t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $null = $task.Wait(120000); $task.Result }
+function Await($op, $t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); if (-not $task.Wait(120000)) { throw 'a Loja do Windows não respondeu em dois minutos' }; $task.Result }
 $m = New-Object Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallManager
 function Item { $m.AppInstallItems | Where-Object { $_.ProductId -eq $p } | Select-Object -First 1 }
 "#;

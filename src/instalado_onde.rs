@@ -122,11 +122,15 @@ const NAO_E_O_PRINCIPAL: [&str; 9] = ["debug", "editor", "server", "config", "se
 /// cujo atalho ou arquivo diz que é ferramenta.
 pub fn ordenar_alvos(pares: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
     let chave = |p: &Path| p.to_string_lossy().to_ascii_lowercase();
+    let area = area_de_trabalho();
     let mut pontos: Vec<(PathBuf, i32)> = Vec::new();
     for (atalho, alvo) in pares {
         let nome_atalho = atalho.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         let nome_alvo = alvo.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-        let na_area = atalho.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("desktop"));
+        let na_area = atalho.parent().is_some_and(|d| {
+            d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("desktop"))
+                || area.as_ref().is_some_and(|a| a.as_os_str().eq_ignore_ascii_case(d.as_os_str()))
+        });
         let ferramenta = NAO_E_O_PRINCIPAL.iter().any(|k| nome_atalho.contains(k) || nome_alvo.contains(k));
         let p = 10 + if na_area { 5 } else { 0 } - if ferramenta { 100 } else { 0 };
         match pontos.iter_mut().find(|(a, _)| chave(a) == chave(alvo)) {
@@ -167,6 +171,7 @@ fn ampla(p: &Path) -> bool {
         perfil.as_ref().map(|u| u.join("Downloads")), perfil.map(|u| u.join("Saved Games")),
     ]
     .into_iter()
+    .chain([area_de_trabalho()])
     .flatten()
     .any(|d| norma(d.as_os_str()) == alvo)
 }
@@ -313,7 +318,26 @@ fn pastas_de_atalhos() -> Vec<PathBuf> {
     if let Some(p) = var("PUBLIC") {
         pastas.push(p.join("Desktop"));
     }
+    /* A ÁREA DE TRABALHO DE VERDADE. Com o OneDrive guardando a área de trabalho num Windows
+     * em português, ela é `OneDrive\Área de Trabalho`: nenhum dos nomes acima, e o atalho que o
+     * instalador criou lá não era visto. */
+    if let Some(p) = area_de_trabalho() {
+        if !pastas.iter().any(|q| q.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
+            pastas.push(p);
+        }
+    }
     pastas
+}
+
+/// A área de trabalho da pessoa, onde quer que o Windows a tenha posto.
+fn area_de_trabalho() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
+        let texto = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0.cast()));
+        texto.filter(|t| !t.is_empty()).map(PathBuf::from)
+    }
 }
 
 fn atalhos() -> Vec<PathBuf> {

@@ -100,15 +100,28 @@ pub fn pasta_de_jogos() -> PathBuf {
     if prefs.pasta.trim().is_empty() { raiz.join("Jogos") } else { PathBuf::from(prefs.pasta.trim()) }
 }
 
-/// A pasta de um jogo da conta.
+/// A pasta de um jogo da conta: na pasta de jogos de agora ou, se ele foi baixado antes de
+/// uma troca de pasta, na de antes. Sem isto, trocar C: por D: em Downloads fazia todo jogo
+/// da conta já baixado voltar a dizer "Baixar", inteiro no disco.
 pub fn pasta_do_jogo(titulo: &str) -> PathBuf {
-    pasta_de_jogos().join(nome_de_pasta(titulo))
+    let raiz = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Vitrine");
+    escolher_pasta(&crate::download::Prefs::ler(&raiz).pastas_de_jogos(&raiz), &nome_de_pasta(titulo))
 }
+
+/// Nas pastas de antes só vale a que tem o pacote do jogo (`PACOTE`).
+fn escolher_pasta(raizes: &[PathBuf], nome: &str) -> PathBuf {
+    let agora = raizes.first().cloned().unwrap_or_default().join(nome);
+    if agora.join(PACOTE).is_file() { return agora; }
+    raizes.iter().skip(1).map(|r| r.join(nome)).find(|p| p.join(PACOTE).is_file()).unwrap_or(agora)
+}
+
+/// O pacote que o `xodus-cli` deixa na pasta do jogo.
+const PACOTE: &str = ".xodus-streaming.msixvc";
 
 /// Terminou de baixar: o pacote final existe e nenhuma atualização ficou pela metade.
 pub fn instalado(titulo: &str) -> bool {
     let pasta = pasta_do_jogo(titulo);
-    pasta.join(".xodus-streaming.msixvc").is_file() && !pasta.join(".nexus-update-incomplete-v1").exists()
+    pasta.join(PACOTE).is_file() && !pasta.join(".nexus-update-incomplete-v1").exists()
 }
 
 /// O anti-cheat que o jogo baixado traz, se trouxer.
@@ -296,7 +309,8 @@ impl Servico {
         let compartilhado = retrato.clone();
         let processos: Arc<Mutex<HashMap<String, (std::process::ChildStdin, u32)>>> = Arc::default();
         // Os downloads que estão com a Loja do Windows (os outros são processos do xodus).
-        let pela_loja: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
+        let pela_loja = Pedidos::default();
+        let diretos = Pedidos::default();
         let _ = std::thread::Builder::new().name("vitrine-loja".into()).spawn(move || {
             let publicar = |muda: &dyn Fn(&mut Retrato)| {
                 let mut r = compartilhado.lock().unwrap_or_else(|e| e.into_inner());
@@ -363,27 +377,32 @@ impl Servico {
                     // NUMA LINHA PRÓPRIA: baixando aqui, o laço parava e nem o pausar
                     // nem o cancelar chegavam enquanto o download andava.
                     Comando::Baixar { id, titulo, pasta } => {
+                        let Some(vez) = diretos.comecar(&id) else { continue };
                         let (cli, compartilhado, processos) = (cli.clone(), compartilhado.clone(), processos.clone());
                         let _ = std::thread::Builder::new().name("vitrine-loja-download".into())
-                            .spawn(move || baixar(&cli, &id, &titulo, &pasta, &compartilhado, &processos));
+                            .spawn(move || baixar(&cli, &id, &titulo, &pasta, &compartilhado, &processos, &vez));
                     }
                     Comando::BaixarPelaLoja { id, familia } => {
-                        if !pela_loja.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone()) { continue; }
-                        let (compartilhado, pela_loja) = (compartilhado.clone(), pela_loja.clone());
+                        let Some(vez) = pela_loja.comecar(&id) else { continue };
+                        let compartilhado = compartilhado.clone();
                         let _ = std::thread::Builder::new().name("vitrine-loja-windows".into())
-                            .spawn(move || baixar_pela_loja(&id, &familia, &compartilhado, &pela_loja));
+                            .spawn(move || baixar_pela_loja(&id, &familia, &compartilhado, &vez));
                     }
-                    Comando::Cancelar(id) if pela_loja.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) => {
+                    Comando::Cancelar(id) if pela_loja.cancelar(&id) => {
                         publicar(&|r| { r.downloads.remove(&id); });
                         crate::loja_windows::cancelar(&id);
                     }
                     Comando::Cancelar(id) => {
+                        // Antes do processo: cancelado enquanto ainda se procurava o pacote, não
+                        // havia processo para matar, e o download começava assim mesmo.
+                        diretos.cancelar(&id);
                         let pid = processos.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).map(|p| p.1);
                         publicar(&|r| { r.downloads.remove(&id); });
                         if let Some(pid) = pid { matar(pid); }
                     }
                     Comando::Esquecer(id) => publicar(&|r| { r.downloads.remove(&id); }),
                     Comando::Apagar { id, titulo } => {
+                        diretos.cancelar(&id);
                         let pid = processos.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).map(|p| p.1);
                         publicar(&|r| { r.downloads.remove(&id); });
                         if let Some(pid) = pid {
@@ -408,7 +427,7 @@ impl Servico {
                             Err(motivo) => publicar(&|r| r.aviso = format!("{titulo}: {motivo}")),
                         }
                     }
-                    Comando::Pausar(id, pausar) if pela_loja.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) => {
+                    Comando::Pausar(id, pausar) if pela_loja.andando(&id) => {
                         crate::loja_windows::pausar(&id, pausar);
                     }
                     Comando::Pausar(id, pausar) => {
@@ -436,6 +455,55 @@ impl Servico {
             *visto = r.0;
             r.1.clone()
         })
+    }
+}
+
+/// Os downloads pedidos, cada um com o seu número. Um download que já foi cancelado não
+/// mexe mais na tela nem no pedido seguinte do mesmo jogo, mesmo que a thread dele ainda
+/// esteja terminando; e o mesmo jogo não é baixado duas vezes ao mesmo tempo na mesma pasta.
+#[derive(Clone, Default)]
+struct Pedidos(Arc<Mutex<(u64, HashMap<String, u64>)>>);
+
+/// A vez de um download.
+struct Vez {
+    pedidos: Pedidos,
+    id: String,
+    numero: u64,
+}
+
+impl Pedidos {
+    fn dentro(&self) -> std::sync::MutexGuard<'_, (u64, HashMap<String, u64>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// `None`: este jogo já está sendo baixado.
+    fn comecar(&self, id: &str) -> Option<Vez> {
+        let mut p = self.dentro();
+        if p.1.contains_key(id) { return None; }
+        p.0 += 1;
+        let numero = p.0;
+        p.1.insert(id.to_string(), numero);
+        Some(Vez { pedidos: self.clone(), id: id.to_string(), numero })
+    }
+    fn andando(&self, id: &str) -> bool {
+        self.dentro().1.contains_key(id)
+    }
+    /// `true`: havia um download deste jogo.
+    fn cancelar(&self, id: &str) -> bool {
+        self.dentro().1.remove(id).is_some()
+    }
+}
+
+impl Vez {
+    /// Ainda é este pedido que a pessoa quer.
+    fn vale(&self) -> bool {
+        self.pedidos.dentro().1.get(&self.id) == Some(&self.numero)
+    }
+}
+
+impl Drop for Vez {
+    fn drop(&mut self) {
+        let mut p = self.pedidos.dentro();
+        if p.1.get(&self.id) == Some(&self.numero) { p.1.remove(&self.id); }
     }
 }
 
@@ -716,22 +784,23 @@ fn produtos_do_catalogo(raiz: &serde_json::Value, game_pass: &HashMap<&str, bool
 }
 
 /// O jogo pedido à Loja do Windows, com o andamento na mesma linha de download.
-fn baixar_pela_loja(id: &str, familia: &str, retrato: &Arc<Mutex<(u64, Retrato)>>, pela_loja: &Arc<Mutex<std::collections::HashSet<String>>>) {
+fn baixar_pela_loja(id: &str, familia: &str, retrato: &Arc<Mutex<(u64, Retrato)>>, vez: &Vez) {
     let mudar = |muda: &dyn Fn(&mut Andamento)| {
         let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
+        if !vez.vale() { return; }
         muda(r.1.downloads.entry(id.to_string()).or_default());
         r.0 += 1;
         drop(r);
         crate::wake::notify();
     };
     mudar(&|a| { *a = Andamento { etapa: "pedindo à Loja do Windows".into(), ..Default::default() }; });
-    let ativo = || pela_loja.lock().unwrap_or_else(|e| e.into_inner()).contains(id);
+    let ativo = || vez.vale();
     let passo = |p: crate::loja_windows::Passo| mudar(&move |a| {
         a.pct = p.pct; a.etapa = p.etapa.into(); a.bytes_por_segundo = p.bytes_por_segundo; a.pausado = p.pausado;
     });
     let fim = crate::loja_windows::baixar(id, familia, &passo, &ativo);
     // Cancelado: a linha já sumiu da tela e não deve voltar como erro.
-    if !pela_loja.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
+    if !vez.vale() {
         return;
     }
     match fim {
@@ -753,9 +822,11 @@ fn baixar(
     pasta: &Path,
     retrato: &Arc<Mutex<(u64, Retrato)>>,
     processos: &Arc<Mutex<HashMap<String, (std::process::ChildStdin, u32)>>>,
+    vez: &Vez,
 ) {
     let mudar = |muda: &dyn Fn(&mut Andamento)| {
         let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
+        if !vez.vale() { return; }
         muda(r.1.downloads.entry(id.to_string()).or_default());
         r.0 += 1;
         drop(r);
@@ -770,7 +841,10 @@ fn baixar(
         mudar(&|a| a.fim = Some(Err("a Microsoft não tem pacote para PC desse jogo".into())));
         return;
     };
-    let destino = pasta.join(nome_de_pasta(titulo));
+    if !vez.vale() { return; }
+    // O que já está numa pasta de antes é atualizado lá, e não baixado inteiro de novo aqui.
+    let atual = pasta_do_jogo(titulo);
+    let destino = if atual.join(PACOTE).is_file() { atual } else { pasta.join(nome_de_pasta(titulo)) };
     if let Err(e) = std::fs::create_dir_all(&destino) {
         let motivo = format!("não consegui criar a pasta: {e}");
         mudar(&move |a| a.fim = Some(Err(motivo.clone())));
@@ -790,8 +864,17 @@ fn baixar(
             return;
         }
     };
+    let meu = filho.id();
     if let Some(stdin) = filho.stdin.take() {
-        processos.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), (stdin, filho.id()));
+        let mut p = processos.lock().unwrap_or_else(|e| e.into_inner());
+        // Conferido com a lista na mão: o cancelar tira a vez primeiro e olha a lista depois.
+        if !vez.vale() {
+            drop(p);
+            let _ = filho.kill();
+            let _ = filho.wait();
+            return;
+        }
+        p.insert(id.to_string(), (stdin, meu));
     }
     /* O STDERR É LIDO ENQUANTO O DOWNLOAD ANDA. Lido só no fim, um backend que reclamasse
      * de cada nova tentativa da rede enchia o cano (4 KB) e o download parava ali, para
@@ -821,7 +904,11 @@ fn baixar(
         }
     }
     // Cancelado: a linha já sumiu da tela e não deve voltar como erro.
-    let cancelado = processos.lock().unwrap_or_else(|e| e.into_inner()).remove(id).is_none();
+    let cancelado = {
+        let mut p = processos.lock().unwrap_or_else(|e| e.into_inner());
+        // Só o meu: cancelado e pedido de novo, a lista já tem o processo do outro.
+        if p.get(id).is_some_and(|(_, pid)| *pid == meu) { p.remove(id); false } else { true }
+    };
     if cancelado {
         let _ = filho.wait();
         return;
@@ -911,9 +998,10 @@ fn atualizacao(cli: &Path, id: &str, titulo: &str) -> Option<(String, String)> {
 /// A PASTA TEM QUE SER FILHA DIRETA da pasta de jogos e ter o nome que a própria
 /// Vitrine dá: um título estranho nunca vira `..` nem a pasta de jogos inteira.
 fn apagar(titulo: &str) -> std::io::Result<()> {
-    let raiz = pasta_de_jogos();
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Vitrine");
+    let raizes = crate::download::Prefs::ler(&base).pastas_de_jogos(&base);
     let pasta = pasta_do_jogo(titulo);
-    let filha = pasta.parent() == Some(raiz.as_path())
+    let filha = pasta.parent().is_some_and(|p| raizes.iter().any(|r| r == p))
         && pasta.file_name().is_some_and(|n| !n.is_empty() && n != "." && n != "..");
     if !filha {
         return Err(std::io::Error::other("pasta fora da pasta de jogos"));
@@ -991,6 +1079,32 @@ mod tests {
         assert_eq!(p[0].titulo, "Forza Horizon 5");
         assert_eq!(p[0].capa, "https://store-images.s-microsoft.com/poster");
         assert!(p[0].game_pass);
+    }
+
+    /// Cancelar e pedir de novo: o primeiro não manda mais nada, e o fim dele não derruba o segundo.
+    #[test]
+    fn o_download_cancelado_nao_mexe_no_seguinte() {
+        let p = Pedidos::default();
+        let a = p.comecar("X").expect("primeiro");
+        assert!(p.comecar("X").is_none(), "o mesmo jogo duas vezes ao mesmo tempo");
+        assert!(p.andando("X") && a.vale() && p.cancelar("X") && !a.vale());
+        let b = p.comecar("X").expect("de novo");
+        drop(a);
+        assert!(b.vale() && p.andando("X"));
+        drop(b);
+        assert!(!p.andando("X") && !p.cancelar("X"));
+    }
+
+    #[test]
+    fn o_jogo_baixado_antes_da_troca_de_pasta_e_achado() {
+        let base = std::env::temp_dir().join(format!("vitrine-loja-pastas-{}", std::process::id()));
+        let raizes = [base.join("nova"), base.join("velha")];
+        std::fs::create_dir_all(raizes[1].join("Jogo")).unwrap();
+        // Uma pasta de mesmo nome sem o pacote não é o jogo da conta.
+        assert_eq!(escolher_pasta(&raizes, "Jogo"), raizes[0].join("Jogo"));
+        std::fs::write(raizes[1].join("Jogo").join(PACOTE), b"x").unwrap();
+        assert_eq!(escolher_pasta(&raizes, "Jogo"), raizes[1].join("Jogo"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// O formato de verdade (medido com uma conta de 223 direitos): uma lista.
@@ -1077,7 +1191,7 @@ mod conta_do_pc {
     #[test]
     #[ignore = "usa a conta de verdade"]
     fn importa_e_mostra_o_erro() {
-        let cli = std::path::PathBuf::from(r"C:\Users\admin\.vt0\release\media\xodus-cli.exe");
+        let cli = std::path::PathBuf::from(std::env::var("VITRINE_XODUS_CLI").expect("VITRINE_XODUS_CLI"));
         let json = crate::xbox_windows::conta_json().expect("conta de PC");
         let v: serde_json::Value = serde_json::from_slice(&json).expect("json");
         let chaves = |x: &serde_json::Value| x.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();

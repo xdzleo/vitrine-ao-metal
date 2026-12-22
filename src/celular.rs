@@ -595,20 +595,40 @@ pub fn lembrar_conquista(e: &crate::achievement_watch::Earned, jogo: &str) {
     let arquivo = raiz_vitrine().join(CONQUISTAS);
     let mut lista: Vec<serde_json::Value> = std::fs::read(&arquivo).ok()
         .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    // A mesma conquista confirmada depois (Xbox) não aparece duas vezes.
-    lista.retain(|c| c["chave"].as_str() != Some(e.key.as_str()));
     let quando = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    let origem = origem(e);
-    lista.insert(0, serde_json::json!({
-        "chave": e.key, "titulo": e.title, "descricao": e.description, "icone": e.icon_url,
-        "gamerscore": e.gamerscore, "jogo": jogo, "quando": quando, "origem": origem,
-    }));
-    lista.truncate(MAX_CONQUISTAS);
+    por_nas_recentes(&mut lista, e, jogo, quando);
     let temp = arquivo.with_extension("json.tmp");
     if std::fs::write(&temp, serde_json::to_vec(&lista).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&temp, &arquivo);
     }
     VERSAO_CONQUISTAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Uma entrada por chave, a mais nova no topo.
+///
+/// A CONFIRMAÇÃO DO XBOX É DA MESMA CONQUISTA, e não uma nova: ela pode chegar dias depois
+/// (a fila de quem estava sem rede), com outro jogo aberto ou nenhum. A entrada guarda o jogo
+/// e a hora em que foi ganha, no lugar dela; antes ia para o topo, com o jogo errado.
+fn por_nas_recentes(lista: &mut Vec<serde_json::Value>, e: &crate::achievement_watch::Earned, jogo: &str, agora: u64) {
+    let mut nova = serde_json::json!({
+        "chave": e.key, "titulo": e.title, "descricao": e.description, "icone": e.icon_url,
+        "gamerscore": e.gamerscore, "jogo": jogo, "quando": agora, "origem": origem(e),
+    });
+    let antes = lista.iter().position(|c| c["chave"].as_str() == Some(e.key.as_str()));
+    match antes {
+        Some(i) if e.xbox_confirmed => {
+            for campo in ["jogo", "quando"] {
+                let v = &lista[i][campo];
+                if v.as_str().is_some_and(|s| !s.is_empty()) || v.as_u64().is_some() { nova[campo] = v.clone(); }
+            }
+            lista[i] = nova;
+        }
+        _ => {
+            if let Some(i) = antes { lista.remove(i); }
+            lista.insert(0, nova);
+        }
+    }
+    lista.truncate(MAX_CONQUISTAS);
 }
 
 /// De onde veio a conquista, pela chave de cada vigia. Procurava "retro" no começo, e a do
@@ -736,6 +756,21 @@ mod tests {
         assert_eq!((r[2].gamerscore, r[2].origem.as_str(), r[2].jogo.as_str()), (10, "Steam", "X"));
         assert!(ler_recentes(b"").is_empty());
         assert!(ler_recentes(b"{}").is_empty());
+    }
+
+    #[test]
+    fn a_confirmacao_do_xbox_nao_muda_o_jogo_nem_a_hora() {
+        let e = |key: &str, confirmada: bool, gs: u32| crate::achievement_watch::Earned { key: key.into(), title: "T".into(), description: String::new(),
+            icon_url: String::new(), xbox_title: Some(1), xbox_account: String::new(), xbox_confirmed: confirmada, gamerscore: gs };
+        let mut l = Vec::new();
+        por_nas_recentes(&mut l, &e("repack:1:A", false, 0), "Jogo A", 100);
+        por_nas_recentes(&mut l, &e("repack:2:B", false, 0), "Jogo B", 200);
+        por_nas_recentes(&mut l, &e("repack:1:A", true, 25), "Jogo B", 900);
+        let ver = |l: &[serde_json::Value]| l.iter().map(|c| format!("{} {} {}", c["jogo"].as_str().unwrap(), c["quando"], c["gamerscore"])).collect::<Vec<_>>();
+        assert_eq!(ver(&l), ["Jogo B 200 0", "Jogo A 100 25"]);
+        // Sem confirmação é uma nova (a do RetroAchievements ganha outra vez): vai para o topo.
+        por_nas_recentes(&mut l, &e("repack:1:A", false, 0), "Jogo A", 950);
+        assert_eq!(ver(&l), ["Jogo A 950 0", "Jogo B 200 0"]);
     }
 
     #[test]

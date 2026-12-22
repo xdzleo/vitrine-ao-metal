@@ -385,8 +385,15 @@ impl Service {
                      * a conta do Xbox até alguém apertar "entrar". */
                     let mut reconectar_em: Option<tokio::time::Instant> = None;
                     let mut reconexoes = 0u32;
+                    /* AS JÁ OBTIDAS (`SyncIds`) PEDIDAS SEM A CONTA NO AR: o pedido era largado, e
+                     * elas só iam na próxima abertura do jogo com a conta já conectada. */
+                    let mut ids_guardados: Option<(u64, Vec<String>)> = None;
                     loop {
                         let command = tokio::select! {
+                            _ = std::future::ready(()), if session.is_some() && ids_guardados.is_some() => {
+                                let Some((title_id, ids)) = ids_guardados.take() else { continue };
+                                Command::SyncIds { title_id, ids }
+                            }
                             command = inbox.recv() => match command { Some(c) => c, None => break },
                             _ = async { match reconectar_em { Some(quando) => tokio::time::sleep_until(quando).await, None => std::future::pending().await } } => {
                                 reconectar_em = None;
@@ -435,11 +442,8 @@ impl Service {
                                             continue;
                                         }
                                         if p.quando > agora { ficam.push(p); continue; }
-                                        if levar(&worker, session, &mut index, &mut p).await == Ponte::Falhou {
-                                            p.tentativas += 1;
-                                            p.quando = agora_s() + espera(p.tentativas);
-                                            ficam.push(p);
-                                        }
+                                        let fim = levar(&worker, session, &mut index, &mut p).await;
+                                        if remarcar(&mut p, fim) { ficam.push(p); }
                                     }
                                     pendentes = ficam;
                                     gravar_pendentes(&pendentes);
@@ -456,6 +460,11 @@ impl Service {
                                 if let Some(task) = achievement_task.take() { task.abort(); }
                                 session = None;
                                 index.clear();
+                                /* A RECONEXÃO MARCADA MORRE AQUI: minutos depois de a pessoa sair, a
+                                 * entrada era tentada de novo, sozinha. */
+                                reconectar_em = None;
+                                reconexoes = 0;
+                                ids_guardados = None;
                                 worker.publish(|s| { *s = Snapshot::default(); s.status = "conta do Xbox esquecida".into(); });
                                 publicar_contas(&worker);
                             }
@@ -548,8 +557,7 @@ impl Service {
                                     Some(session) => levar(&worker, session, &mut index, &mut p).await,
                                     None => { diario(&format!("{} · {} · sem conta do Xbox conectada, guardada", p.earned.key, p.earned.title)); Ponte::Falhou }
                                 };
-                                if fim == Ponte::Falhou {
-                                    p.quando = agora_s() + espera(0);
+                                if remarcar(&mut p, fim) {
                                     guardar_pendente(&mut pendentes, p);
                                     if session.is_some() { repetir_em = proxima_tentativa(&pendentes); }
                                 }
@@ -660,12 +668,14 @@ impl Service {
                                     .map(|(i, n)| (n.clone(), unlocked_ids.get(i).and_then(|id| ingles.get(id)).map(|info| info.title.clone())))
                                     .collect();
                                 let outro = index.get(&title_id).and_then(|l| conquistas_batem(&ingles, l)) == Some(false);
-                                let plano = index.get(&title_id).filter(|_| !outro).map(|l| planejar(l, &pedidas))
-                                    .unwrap_or(PlanoSync { sem_par: pedidas.len(), ..Default::default() });
-                                worker.publish(move |s| { s.sync_plano = Some((title_id, plano)); if s.status == "lendo conquistas do jogo" { s.status.clear(); } });
+                                /* SEM A LISTA NÃO HÁ PLANO: um plano de "0 a destrancar" travava o botão
+                                 * por causa de uma consulta que falhou. */
+                                let Some(lista) = index.get(&title_id) else { continue };
+                                let plano = if outro { PlanoSync { sem_par: pedidas.len(), ..Default::default() } } else { planejar(lista, &pedidas) };
+                                worker.publish(move |s| s.sync_plano = Some((title_id, plano)));
                             }
                             Command::SyncIds { title_id, ids } => {
-                                let Some(session) = session.as_ref() else { continue };
+                                let Some(session) = session.as_ref() else { ids_guardados = Some((title_id, ids)); continue };
                                 refresh_achievements(&worker, session, &mut index, title_id).await;
                                 let Some(lista) = index.get(&title_id) else {
                                     diario(&format!("título {title_id} · o Xbox não entregou a lista, {} conquistas ficam para a próxima", ids.len()));
@@ -697,6 +707,11 @@ impl Service {
                                     continue;
                                 };
                                 refresh_achievements(&worker, session, &mut index, title_id).await;
+                                if !index.contains_key(&title_id) {
+                                    // Antes saía "nenhuma das N casou com o Xbox", como se não houvesse par.
+                                    worker.publish(|s| s.status = "o Xbox não entregou as conquistas deste jogo agora: tente de novo".into());
+                                    continue;
+                                }
                                 /* O XBOX RESPONDE EM INGLÊS (en-US) e a Steam no idioma do
                                  * cliente: com a Steam em português, nada casava pelo nome.
                                  * O nome em inglês de cada uma vem da página pública da Steam. */
@@ -875,6 +890,9 @@ impl Service {
                                  * nada comparado a manter o índice ordenado. */
                                 let mut list =
                                     index.get(&title_id).cloned().unwrap_or_default();
+                                // As obtidas sozinhas servem para olhar, não para contar.
+                                let inteira = !list.is_empty();
+                                if let (false, Some(session)) = (inteira, session.as_ref()) { list = so_as_obtidas(session, title_id).await; }
                                 list.sort_by(|a, b| {
                                     b.unlocked
                                         .cmp(&a.unlocked)
@@ -889,7 +907,7 @@ impl Service {
                                     .collect();
 
                                 worker.publish(move |s| {
-                                    contar_no_jogo(&mut s.games, title_id, &list);
+                                    if inteira { contar_no_jogo(&mut s.games, title_id, &list); }
                                     s.achievements_of = title_id;
                                     s.achievements = list;
                                 });
@@ -1109,7 +1127,7 @@ async fn events_bundle() -> Option<Arc<xau_core::events::EventsBundle>> {
 /// sem os eventos, e depois dela nenhum jogo que só aceita telemetria destrancava mais.
 async fn cliente_da_sessao(xauth: String) -> Result<(XboxClient, Option<usize>), xau_core::Error> {
     let events_bundle = events_bundle().await;
-    let events_token = match crate::xbox_windows::token_de_eventos().await {
+    let events_token = match crate::xbox_windows::token_de_eventos(&xauth).await {
         Ok(token) => token,
         Err(error) => { eprintln!("xbox: token de eventos indisponível ({error})"); None }
     };
@@ -1384,6 +1402,26 @@ fn espera(tentativas: u32) -> u64 {
     if tentativas < 3 { 120 } else { 15 * 60 }
 }
 
+/// A conquista que não foi agora: `true` quando fica na fila, já com a hora de tentar de novo.
+///
+/// A DE OUTRA CONTA ESPERA A CONTA DELA. Era descartada: quem trocava de conta do Xbox com
+/// uma conquista na fila (rede caída) a perdia, mesmo voltando para a conta certa depois.
+fn remarcar(p: &mut Pendente, fim: Ponte) -> bool {
+    match fim {
+        Ponte::Falhou => {
+            p.quando = agora_s() + espera(p.tentativas);
+            p.tentativas += 1;
+            true
+        }
+        // Trocar de conta acorda a fila (`acordar`); a hora é só para a validade correr.
+        Ponte::OutraConta => {
+            p.quando = agora_s() + 3600;
+            true
+        }
+        Ponte::Confirmada | Ponte::SemPar | Ponte::Nada => false,
+    }
+}
+
 fn pasta_vitrine() -> std::path::PathBuf {
     std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Vitrine")
 }
@@ -1421,7 +1459,7 @@ fn guardar_pendente(pendentes: &mut Vec<Pendente>, nova: Pendente) {
 }
 
 fn por_na_fila(pendentes: &mut Vec<Pendente>, nova: Pendente) -> bool {
-    if pendentes.len() >= 64 || pendentes.iter().any(|p| p.earned.key == nova.earned.key) {
+    if pendentes.len() >= 64 || pendentes.iter().any(|p| p.earned.key == nova.earned.key && p.earned.xbox_account == nova.earned.xbox_account) {
         return false;
     }
     pendentes.push(nova);
@@ -1465,6 +1503,11 @@ async fn levar(
     index: &mut std::collections::HashMap<u64, Vec<Achievement>>,
     p: &mut Pendente,
 ) -> Ponte {
+    if !p.earned.xbox_account.is_empty() && p.earned.xbox_account != session.xuid {
+        // Uma linha por troca de conta, e não uma por hora.
+        if p.quando == 0 { diario(&format!("{} · {} · ganha em outra conta do Xbox, espera ela voltar", p.earned.key, p.earned.title)); }
+        return Ponte::OutraConta;
+    }
     if p.earned.xbox_title.is_none() {
         if p.jogo.is_empty() { return Ponte::Nada; }
         let oficial = if p.appid != 0 { steam_store_name(p.appid).await } else { None };
@@ -1670,7 +1713,7 @@ fn map_achievement(a: xau_core::models::Achievement) -> Achievement {
     let icon_url = a.media_assets.iter().find(|m|m.ty.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Icon")) && m.url.is_some())
         .or_else(||a.media_assets.iter().find(|m|m.url.is_some())).and_then(|m|m.url.clone()).unwrap_or_default();
     let unlocked_on = if unlocked { a.progression.as_ref().and_then(|p|p.time_unlocked.as_deref())
-        .map(|t|t.split('T').next().unwrap_or("").to_owned()).unwrap_or_default() } else { String::new() };
+        .map(crate::perfil::dia_local).unwrap_or_default() } else { String::new() };
     Achievement { id:a.id, name:a.name, description:a.description.unwrap_or_default(),
         unlocked, unlocked_on, gamerscore, secret:a.is_secret && !unlocked, icon_url }
 }
@@ -1702,10 +1745,8 @@ async fn bridge_one(
 ) -> Ponte {
     let Some(title_id) = earned.xbox_title else { return Ponte::Nada };
     let rotulo = format!("{} · {} · título {title_id}", earned.key, earned.title);
-    if earned.xbox_account.is_empty() || earned.xbox_account != session.xuid {
-        diario(&format!("{rotulo} · ganha em outra conta do Xbox, não foi levada"));
-        return Ponte::Nada;
-    }
+    // `levar` já separou; aqui é a última conferência antes de destrancar.
+    if earned.xbox_account != session.xuid { return Ponte::OutraConta; }
     refresh_achievements(worker, session, index, title_id).await;
     // Sem a lista do título (rede, token): não é "sem par", é "tente de novo".
     if !index.contains_key(&title_id) {
@@ -1739,7 +1780,7 @@ async fn bridge_one(
             let nomes = nomes_em_ingles(app_id).await;
             faltou_o_ingles = nomes.is_empty();
             outro_jogo = index.get(&title_id).and_then(|l| conquistas_batem(&nomes, l)) == Some(false);
-            nomes.get(api).map(|i| i.title.clone())
+            crate::conquistas_extra::info_de(&nomes, api).map(|i| i.title.clone())
         }
         _ => None,
     };
@@ -1793,7 +1834,9 @@ enum Ponte {
     SemPar,
     /// Rede, token ou o Xbox ainda não confirmou: vale tentar de novo.
     Falhou,
-    /// Não é desta conta ou não tem título: nada a fazer.
+    /// Ganha em outra conta do Xbox: espera ela ser a conectada.
+    OutraConta,
+    /// Sem título, ou é outro jogo com o mesmo nome: nada a fazer.
     Nada,
 }
 
@@ -2058,26 +2101,35 @@ async fn buscar_titulo_pelo_nome(game: &str, wanted: &str) -> Result<Option<(u64
     Ok(found)
 }
 
+const LENDO: &str = "lendo conquistas do jogo";
+
+/// Lê a lista INTEIRA do título para o índice. Sem resposta do Xbox o índice fica como
+/// estava: quem escreve no Xbox trata a falta da lista como "tente de novo".
+///
+/// SÓ A LISTA INTEIRA ENTRA AQUI. Quando a consulta do título falhava, entravam as já obtidas
+/// (de outra consulta): a conquista nova não estava entre elas e era dada como "sem par no
+/// Xbox", para sempre; e o jogo aparecia completo (12 de 12) na biblioteca.
 async fn refresh_achievements(shared: &Arc<Shared>, session: &Session,
     index: &mut std::collections::HashMap<u64, Vec<Achievement>>, title_id: u64) {
-    shared.publish(|s| s.status = "lendo conquistas do jogo".into());
+    shared.publish(|s| s.status = LENDO.into());
     match session.client.get_achievements_for_title(&session.xuid, &title_id.to_string()).await {
         Ok(response) if response.achievements.iter().any(|a| do_titulo(a, title_id)) => {
             index.insert(title_id, do_titulo_lista(response.achievements, title_id));
-            return;
         }
+        // O Xbox respondeu que não há nenhuma: não é falha. A lista de antes, se há, continua.
+        Ok(response) if response.achievements.is_empty() => { index.entry(title_id).or_default(); }
         Err(error) => { let message = short(&error); shared.publish(|s|s.status=message); }
         _ => {}
     }
-    if index.contains_key(&title_id) { return; }
-    // Mesmo fallback do Hydra. Só é consultado quando a API do título não
-    // fornece a lista; a conexão do perfil não varre todas as conquistas.
-    if let Ok(all) = session.client.get_all_unlocked_achievements(&session.xuid, false).await {
-        let id = title_id.to_string();
-        let list = all.into_iter().filter(|a|a.title_associations.iter().any(|t|t.id.as_deref() == Some(&id)))
-            .map(map_achievement).collect();
-        index.insert(title_id,list);
-    }
+    shared.publish(|s| if s.status == LENDO { s.status.clear(); });
+}
+
+/// Só as já obtidas do título, para a ficha mostrar algo quando a consulta dele não traz a
+/// lista (mesmo caminho do Hydra). NUNCA vai para o índice: ver `refresh_achievements`.
+async fn so_as_obtidas(session: &Session, title_id: u64) -> Vec<Achievement> {
+    let Ok(all) = session.client.get_all_unlocked_achievements(&session.xuid, false).await else { return Vec::new() };
+    let id = title_id.to_string();
+    all.into_iter().filter(|a|a.title_associations.iter().any(|t|t.id.as_deref() == Some(&id))).map(map_achievement).collect()
 }
 
 // Mesmo contrato peoplehub usado pelo /profile do sidecar Hydra.
@@ -2513,6 +2565,27 @@ mod bridge_regressions {
 
     /// A fila sobrevive a fechar o Tungsten: o que foi gravado volta igual, sem repetir
     /// a mesma conquista, e o arquivo some quando a fila esvazia.
+    /// A que falhou volta em dois minutos; a de outra conta fica esperando; o resto sai da fila.
+    #[test]
+    fn o_que_fica_na_fila_do_xbox() {
+        let e = crate::achievement_watch::Earned { key: "repack:1:A".into(), title: "T".into(), description: String::new(), icon_url: String::new(),
+            xbox_title: Some(1), xbox_account: "1".into(), xbox_confirmed: false, gamerscore: 0 };
+        let mut p = Pendente::nova(e.clone(), String::new(), 0);
+        let daqui = |p: &Pendente| p.quando.saturating_sub(agora_s());
+        for esperado in [120, 120, 120, 900, 900] {
+            assert!(remarcar(&mut p, Ponte::Falhou));
+            assert!(daqui(&p).abs_diff(esperado) <= 2, "{} em vez de {esperado}", daqui(&p));
+        }
+        assert_eq!(p.tentativas, 5);
+        assert!(remarcar(&mut p, Ponte::OutraConta), "a conta dela pode voltar");
+        assert!(daqui(&p) > 900 && p.tentativas == 5, "não é uma tentativa");
+        for fim in [Ponte::Confirmada, Ponte::SemPar, Ponte::Nada] { assert!(!remarcar(&mut p, fim)); }
+        // A mesma conquista em duas contas são duas; na mesma, uma.
+        let mut fila = vec![p];
+        assert!(!por_na_fila(&mut fila, Pendente::nova(e.clone(), String::new(), 0)));
+        assert!(por_na_fila(&mut fila, Pendente::nova(crate::achievement_watch::Earned { xbox_account: "2".into(), ..e }, String::new(), 0)));
+    }
+
     #[test]
     fn pendentes_voltam_do_disco_sem_repetir() {
         let arquivo = std::env::temp_dir().join(format!("vitrine-pendentes-{}.json", std::process::id()));

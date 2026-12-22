@@ -244,6 +244,30 @@ fn mesclar(de: &Path, para: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// O primeiro programa (`.exe`, `.dll`) de `para` que a mescla trocaria e está aberto.
+///
+/// ANTES DE MEXER EM QUALQUER COISA: a mescla parava no primeiro arquivo em uso, com metade
+/// da versão nova já por cima da antiga, e o emulador aberto na hora da atualização não
+/// abria mais depois de fechado.
+fn em_uso(de: &Path, para: &Path) -> Option<PathBuf> {
+    for entrada in std::fs::read_dir(de).ok()?.flatten() {
+        let (origem, destino) = (entrada.path(), para.join(entrada.file_name()));
+        if origem.is_dir() {
+            if let Some(p) = em_uso(&origem, &destino) {
+                return Some(p);
+            }
+        } else if destino.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll"))
+            && destino.is_file()
+            // 32 (em uso por outro processo) e 5 (o executável aberto): nenhum outro erro conta.
+            && std::fs::OpenOptions::new().write(true).open(&destino).is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 5)))
+            && !destino.metadata().is_ok_and(|m| m.permissions().readonly())
+        {
+            return Some(destino);
+        }
+    }
+    None
+}
+
 /// O executável do sistema dentro da pasta, o mais raso primeiro.
 pub fn achar_executavel(raiz: &Path, system: System) -> Option<PathBuf> {
     let mut achados = Vec::new();
@@ -320,6 +344,10 @@ pub fn instalar(system: System, aviso: &dyn Fn(String)) -> Result<PathBuf, Strin
         return Err(format!("{nome}: {}", fim.frase()));
     }
     let _ = std::fs::remove_file(&pacote);
+    if let Some(p) = em_uso(&novo, &destino) {
+        let _ = std::fs::remove_dir_all(&novo);
+        return Err(format!("{} está em uso: feche o {nome} e tente de novo", p.display()));
+    }
     mesclar(&novo, &destino)?;
     let _ = std::fs::remove_dir_all(&novo);
     let exe = achar_executavel(&destino, system)
@@ -422,6 +450,25 @@ fn firmware_ps3(exe: &Path, aviso: &dyn Fn(String)) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Com o emulador aberto, nada é trocado: nem os arquivos que viriam antes dele.
+    #[test]
+    fn emulador_aberto_nao_fica_pela_metade() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let raiz = std::env::temp_dir().join(format!("vitrine-emu-uso-{}", std::process::id()));
+        let (de, para) = (raiz.join("de"), raiz.join("para"));
+        for d in [&de, &para] {
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("a.txt"), b"x").unwrap();
+            std::fs::write(d.join("sub").join("emu.exe"), b"x").unwrap();
+        }
+        assert_eq!(em_uso(&de, &para), None);
+        let aberto = std::fs::OpenOptions::new().read(true).share_mode(1).open(para.join("sub").join("emu.exe")).unwrap();
+        assert_eq!(em_uso(&de, &para), Some(para.join("sub").join("emu.exe")));
+        drop(aberto);
+        assert_eq!(em_uso(&de, &para), None);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
 
     #[test]
     fn a_data_iso_vira_segundos() {

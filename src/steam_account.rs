@@ -83,69 +83,34 @@ pub struct Applied {
 pub fn logged_account() -> Option<Account> {
     let root = crate::installed::steam_root()?;
     let text = std::fs::read_to_string(root.join("config").join("loginusers.vdf")).ok()?;
-    let pairs = crate::installed::parse_vdf(&text);
+    conta_do_vdf(&text)
+}
 
-    let mut current: Option<Account> = None;
-    let mut best: Option<Account> = None;
-    let mut best_is_recent = false;
-
-    for pair in &pairs {
-        /* O ID DA CONTA É A CHAVE QUE ABRE O BLOCO, e não um par. O leitor de
-         * pares não distingue as duas coisas, então o que identifica um bloco
-         * de conta é o formato: dezessete dígitos começando em 7656. */
-        if pair.depth == 2 && pair.key.len() == 17 && pair.key.starts_with("7656") {
-            // Guarda o anterior antes de trocar.
-            if let Some(account) = current.take() {
-                if best.is_none() {
-                    best = Some(account);
-                }
-            }
+/// A conta em uso: a marcada `MostRecent`; sem marca, a de `timestamp` mais novo.
+///
+/// O CLIENTE ATUAL NÃO ESCREVE MAIS `MostRecent` (visto em dezembro de 2026: só `timestamp`),
+/// e as chaves mudam de maiúsculas entre versões. Com duas contas no arquivo saía a última
+/// dele, que podia não ser a que está aberta.
+fn conta_do_vdf(text: &str) -> Option<Account> {
+    let mut contas: Vec<((bool, u64), Account)> = Vec::new();
+    for pair in crate::installed::parse_vdf(text) {
+        /* O ID DA CONTA É A CHAVE QUE ABRE O BLOCO, e não um par: dezessete dígitos
+         * começando em 7656, com o valor vazio. */
+        if pair.value.is_empty() && pair.key.len() == 17 && pair.key.starts_with("7656") {
+            contas.push(((false, 0), Account { steam_id: pair.key, ..Default::default() }));
+            continue;
         }
-
-        match pair.key.as_str() {
-            key if key.len() == 17 && key.starts_with("7656") => {}
-            "AccountName" => {
-                let account = current.get_or_insert_with(Account::default);
-                account.account_name = pair.value.clone();
-            }
-            "PersonaName" => {
-                let account = current.get_or_insert_with(Account::default);
-                account.persona_name = pair.value.clone();
-            }
-            "MostRecent" => {
-                if pair.value == "1" {
-                    if let Some(account) = current.clone() {
-                        best = Some(account);
-                        best_is_recent = true;
-                    }
-                }
-            }
+        let Some((ordem, conta)) = contas.last_mut() else { continue };
+        match pair.key.to_ascii_lowercase().as_str() {
+            "accountname" => conta.account_name = pair.value,
+            "personaname" => conta.persona_name = pair.value,
+            "mostrecent" => ordem.0 = pair.value == "1",
+            "timestamp" => ordem.1 = pair.value.parse().unwrap_or(0),
             _ => {}
         }
     }
-
-    let mut chosen = if best_is_recent {
-        best
-    } else {
-        best.or(current.clone())
-    }?;
-
-    /* O IDENTIFICADOR VEM DA CHAVE DO BLOCO, que o leitor de pares não devolve
-     * como par. Achá-lo pelo nome de login é o caminho de volta: o par
-     * `AccountName` está DENTRO do bloco, então o identificador é a chave de
-     * bloco mais próxima acima dele. */
-    let mut last_id = String::new();
-    for pair in &pairs {
-        if pair.key.len() == 17 && pair.key.starts_with("7656") {
-            last_id = pair.key.clone();
-        }
-        if pair.key == "AccountName" && pair.value == chosen.account_name {
-            chosen.steam_id = last_id.clone();
-            break;
-        }
-    }
-
-    (!chosen.account_name.is_empty()).then_some(chosen)
+    // Empate (arquivo sem nenhum dos dois): a primeira.
+    contas.into_iter().rev().filter(|(_, c)| !c.account_name.is_empty()).max_by_key(|(ordem, _)| *ordem).map(|(_, c)| c)
 }
 
 /// Onde o auxiliar está.
@@ -290,6 +255,28 @@ pub fn achievement_icon_dir(app_id: u32) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conta_em_uso_com_ou_sem_a_marca() {
+        let bloco = |id: &str, nome: &str, resto: &str| format!("\t\"{id}\"\n\t{{\n\t\t\"AccountName\"\t\"{nome}\"\n\t\t\"PersonaName\"\t\"P {nome}\"\n{resto}\t}}\n");
+        let vdf = |blocos: &[String]| format!("\"users\"\n{{\n{}}}\n", blocos.concat());
+        let conta = |t: &str| conta_do_vdf(t).map(|c| (c.steam_id, c.account_name, c.persona_name));
+        let (a, b, c) = ("76561190000000001", "76561190000000002", "76561190000000003");
+        let esperada = |id: &str, n: &str| Some((id.to_string(), n.to_string(), format!("P {n}")));
+        // O cliente novo: sem marca, a de login mais recente, onde quer que esteja.
+        let novo = vdf(&[bloco(a, "um", "\"timestamp\" \"10\"\n"), bloco(b, "dois", "\"timestamp\" \"30\"\n"), bloco(c, "tres", "\"timestamp\" \"20\"\n")]);
+        assert_eq!(conta(&novo), esperada(b, "dois"));
+        // O antigo: a marca manda, em qualquer caixa.
+        for chave in ["MostRecent", "mostrecent"] {
+            let velho = vdf(&[
+                bloco(a, "um", &format!("\"{chave}\" \"1\"\n\"Timestamp\" \"10\"\n")),
+                bloco(b, "dois", &format!("\"{chave}\" \"0\"\n\"Timestamp\" \"30\"\n")),
+            ]);
+            assert_eq!(conta(&velho), esperada(a, "um"), "{chave}");
+        }
+        assert_eq!(conta(&vdf(&[bloco(a, "um", ""), bloco(b, "dois", "")])), esperada(a, "um"));
+        assert_eq!(conta(""), None);
+    }
 
     /// A normalização tem que casar o que é a mesma conquista escrita
     /// diferente, e é isso que a sincronização inteira depende.

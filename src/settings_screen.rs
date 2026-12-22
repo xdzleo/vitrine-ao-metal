@@ -1102,7 +1102,7 @@ pub fn draw(
                             let _ = write!(screen_detail, "Não começou: {}", l.erro);
                         } else if l.terminou {
                             let _ = write!(aparelho_titulo, "Saves baixados: {} jogos", l.com_save);
-                            let _ = write!(screen_detail, "{} vazios · {} sem versão de PC · {} falharam · aperte para tentar o que faltou", l.vazios, l.pulados, l.falhas);
+                            let _ = write!(screen_detail, "{} vazios · {} sem versão de PC · {} falharam · aperte para conferir de novo", l.vazios, l.pulados, l.falhas);
                         } else if l.total == 0 {
                             let _ = write!(aparelho_titulo, "Baixando saves…");
                             let _ = write!(screen_detail, "Lendo a lista de jogos da conta");

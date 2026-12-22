@@ -55,6 +55,11 @@ pub const SOLITAIRE_LAUNCH_URI: &str =
 /// certificate.
 const EVENTS_RP_X5T: &str = "9wLGzMJDNz";
 
+/// The certificate the events relying party uses now (seen on tokens minted
+/// with `RelyingParty = http://events.xboxlive.com` in December 2026). With
+/// only the old one above, every such token was turned down.
+const EVENTS_RP_X5T_2026: &str = "Tj0G3nlgV8eg12RNBQzq0g9iy44";
+
 /// How the trace was started, so it can be stopped the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TraceMethod {
@@ -77,17 +82,26 @@ enum TraceMethod {
 /// worked when they did not.
 #[must_use]
 pub fn is_events_rp_token(token: &str) -> bool {
-    let Some((_, jwe)) = token.split_once(';') else {
-        return false;
-    };
-    let header_b64 = jwe.split('.').next().unwrap_or_default();
-    if header_b64.is_empty() {
-        return false;
-    }
-    let Some(json) = base64url_decode(header_b64) else {
-        return false;
-    };
-    String::from_utf8_lossy(&json).contains(EVENTS_RP_X5T)
+    jwe_header(token)
+        .is_some_and(|json| json.contains(EVENTS_RP_X5T) || json.contains(EVENTS_RP_X5T_2026))
+}
+
+/// The JWE protected header of an `XBL3.0 x=…;<jwe>` token, as text.
+fn jwe_header(token: &str) -> Option<String> {
+    let (_, jwe) = token.split_once(';')?;
+    let header_b64 = jwe.split('.').next().filter(|h| !h.is_empty())?;
+    Some(String::from_utf8_lossy(&base64url_decode(header_b64)?).into_owned())
+}
+
+/// The thumbprint (`x5t`) of the certificate a token was encrypted for, which
+/// tells relying parties apart without knowing the certificate in advance.
+#[must_use]
+pub fn token_certificate(token: &str) -> Option<String> {
+    let header: serde_json::Value = serde_json::from_str(&jwe_header(token)?).ok()?;
+    header["x5t"]
+        .as_str()
+        .filter(|x| !x.is_empty())
+        .map(str::to_owned)
 }
 
 /// Minimal base64url decoder (no padding required).
@@ -437,6 +451,14 @@ mod tests {
     fn an_events_token_is_recognised_by_its_certificate_thumbprint() {
         let tok = token_with_x5t(EVENTS_RP_X5T, 120);
         assert!(is_events_rp_token(&tok));
+    }
+
+    #[test]
+    fn the_rotated_events_certificate_is_recognised_too() {
+        let tok = token_with_x5t(EVENTS_RP_X5T_2026, 120);
+        assert!(is_events_rp_token(&tok));
+        assert_eq!(token_certificate(&tok).as_deref(), Some(EVENTS_RP_X5T_2026));
+        assert_eq!(token_certificate("x:XBL3.0 x=1;!!!!.x"), None);
     }
 
     /// The whole point of the x5t check: an ordinary XAUTH looks

@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// O título do GTA VI no Xbox: `7952987A`, o da configuração do jogo, que é também o
 /// `XboxTitleId` do produto da loja (9NL3WWNZLZZN, 2035456122 em decimal) e o fim do SCID
@@ -204,25 +204,37 @@ fn candidatos(pasta: &Path, dados: Option<&Path>) -> Vec<PathBuf> {
     ]
 }
 
-/// O arquivo de progresso do GTA VI deste alvo (o executável do emulador), se é ele.
-/// Também quando o arquivo ainda não existe (o mod o cria na primeira conquista): aí
-/// vale o caminho do mod.
+/// O arquivo de progresso em uso do GTA VI deste alvo (ver `arquivos_de`).
 pub fn arquivo_de(alvo: &str) -> Option<PathBuf> {
-    let exe = Path::new(alvo);
-    let pasta = exe.parent()?;
+    arquivos_de(alvo).into_iter().next()
+}
+
+/// Os arquivos de progresso do GTA VI deste alvo (o executável do emulador), se é ele, o em
+/// uso primeiro. Também quando nenhum existe ainda (o mod ou o VODKA o cria na primeira
+/// conquista). Vazio: não é o GTA VI de um emulador.
+///
+/// TODOS, E NÃO UM: quem trocou o mod antigo pelo novo (ou pelas conquistas do próprio
+/// VODKA) tem os dois arquivos, e o vigia ficava no antigo, que ninguém mais escreve.
+pub fn arquivos_de(alvo: &str) -> Vec<PathBuf> {
+    let Some(pasta) = Path::new(alvo).parent() else { return Vec::new() };
     let launcher = do_launcher();
     let dados = launcher
         .as_ref()
         .filter(|(jogo, _)| mesma_pasta(jogo, pasta))
         .and_then(|(_, d)| d.clone());
     if !e_gta6(pasta) {
-        return None;
+        return Vec::new();
     }
-    let lista = candidatos(pasta, dados.as_deref());
-    lista.iter().find(|p| p.is_file()).cloned().or_else(|| {
-        // Sem arquivo ainda: o do mod, se o mod está na pasta.
-        pasta.join("mods").join("local_achievements.dll").is_file().then(|| lista[0].clone())
-    })
+    let lista = em_uso_primeiro(candidatos(pasta, dados.as_deref()));
+    // Sem arquivo ainda: só com quem os escreve na pasta (o jogo da loja não tem nenhum).
+    let tem_quem = || pasta.join("mods").join("local_achievements.dll").is_file() || pasta.join("vodka.exe").is_file();
+    if lista[0].is_file() || tem_quem() { lista } else { Vec::new() }
+}
+
+/// O escrito por último na frente; os que não existem, no fim e na ordem em que vieram.
+fn em_uso_primeiro(mut lista: Vec<PathBuf>) -> Vec<PathBuf> {
+    lista.sort_by_key(|p| std::cmp::Reverse(data_de(p)));
+    lista
 }
 
 fn mesma_pasta(a: &Path, b: &Path) -> bool {
@@ -262,7 +274,7 @@ pub fn linhas(arquivo: &Path) -> Vec<crate::layout::AchievementRow> {
                 name: e.nome,
                 description: if !obtida && pct > 0 { format!("{} ({pct}%)", e.descricao) } else { e.descricao },
                 unlocked: obtida,
-                unlocked_on: if obtida && quando > 0 { data(quando) } else { String::new() },
+                unlocked_on: if obtida && quando > 0 { crate::perfil::dia_br(quando) } else { String::new() },
                 gamerscore: e.pontos,
                 secret: e.secreta && !obtida,
                 icon: -1,
@@ -274,55 +286,96 @@ pub fn linhas(arquivo: &Path) -> Vec<crate::layout::AchievementRow> {
     out
 }
 
-/// "dd/mm/aaaa" de segundos Unix (UTC).
-fn data(segundos: u64) -> String {
-    let dias = (segundos / 86_400) as i64;
-    // Dias desde 1970-01-01 → data civil (Howard Hinnant).
-    let z = dias + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{d:02}/{m:02}/{y}")
+/// Um arquivo de progresso vigiado.
+struct Vigiado {
+    arquivo: PathBuf,
+    carimbo: Option<SystemTime>,
+    /// O que já estava nele foi lido. Um arquivo que existia e não pôde ser lido na abertura
+    /// ainda não tem linha de base.
+    lido: bool,
+}
+
+/// Os arquivos de progresso enquanto o jogo roda, e o que já foi visto obtido em qualquer um.
+struct Vigia {
+    arquivos: Vec<Vigiado>,
+    vistas: std::collections::BTreeSet<u32>,
+}
+
+fn data_de(arquivo: &Path) -> Option<SystemTime> {
+    arquivo.metadata().and_then(|m| m.modified()).ok()
+}
+
+/// A leitura que vale como linha de base: duas iguais, com a mesma data, com um intervalo no
+/// meio (como `conquistas_extra::ler_estavel`). O ARQUIVO PEGO NO MEIO DA GRAVAÇÃO é texto
+/// válido a que só faltam linhas: como linha de base, as conquistas antigas que faltavam
+/// saíam como novas, na tela e no Xbox, que não tem desfazer.
+fn ler_estavel(arquivo: &Path) -> Option<(Option<SystemTime>, String)> {
+    let antes = data_de(arquivo);
+    let primeira = ler(arquivo).filter(|t| !t.trim().is_empty())?;
+    std::thread::sleep(Duration::from_millis(120));
+    let segunda = ler(arquivo)?;
+    (antes.is_some() && antes == data_de(arquivo) && primeira == segunda).then_some((antes, segunda))
+}
+
+impl Vigia {
+    /// O que já estava obtido ao abrir é a linha de base (não avisa de novo).
+    fn abrir(arquivos: Vec<PathBuf>) -> Self {
+        let mut v = Self { arquivos: Vec::new(), vistas: Default::default() };
+        for arquivo in arquivos {
+            // Arquivo que ainda não existe: tudo que aparecer nele é novo.
+            let mut um = Vigiado { lido: !arquivo.exists(), arquivo, carimbo: None };
+            v.linha_de_base(&mut um);
+            v.arquivos.push(um);
+        }
+        v
+    }
+
+    fn linha_de_base(&mut self, um: &mut Vigiado) {
+        if um.lido {
+            return;
+        }
+        let Some((carimbo, texto)) = ler_estavel(&um.arquivo) else { return };
+        self.vistas.extend(obtidas(&texto));
+        (um.carimbo, um.lido) = (carimbo, true);
+    }
+
+    /// As que chegaram a 100% desde a última volta, e se o mod já avisa por conta própria.
+    fn volta(&mut self) -> Vec<(u32, bool)> {
+        let mut novas = Vec::new();
+        let mut arquivos = std::mem::take(&mut self.arquivos);
+        for um in &mut arquivos {
+            if !um.lido {
+                self.linha_de_base(um);
+                continue;
+            }
+            // A data ANTES da leitura: o que for escrito depois dela muda a data, e é lido na próxima.
+            let agora = data_de(&um.arquivo);
+            if agora.is_none() || agora == um.carimbo {
+                continue;
+            }
+            let Some(texto) = ler(&um.arquivo) else { continue };
+            um.carimbo = agora;
+            let silencioso = mod_avisa(&texto);
+            novas.extend(obtidas(&texto).into_iter().filter(|id| self.vistas.insert(*id)).map(|id| (id, silencioso)));
+        }
+        self.arquivos = arquivos;
+        novas
+    }
 }
 
 /// O vigia: lê o progresso a cada 1,5 s e avisa a que chegou a 100% depois da abertura.
-/// O que já estava obtido ao abrir é a linha de base (não avisa de novo). Quando o mod
-/// mostra o próprio aviso, o do Tungsten vem com `silencioso` (só para o registro e o
-/// celular), para não aparecer dois por cima do jogo.
-pub fn vigiar(arquivo: PathBuf) -> (mpsc::Receiver<(Earned, bool)>, Arc<AtomicBool>) {
+/// Quando o mod mostra o próprio aviso, o do Tungsten vem com `silencioso` (só para o
+/// registro e o celular), para não aparecer dois por cima do jogo.
+pub fn vigiar(arquivos: Vec<PathBuf>) -> (mpsc::Receiver<(Earned, bool)>, Arc<AtomicBool>) {
     let (tx, rx) = mpsc::channel();
     let parar = Arc::new(AtomicBool::new(false));
     let sair = parar.clone();
     let _ = std::thread::Builder::new().name("vitrine-conquistas-gta6".into()).spawn(move || {
         let lista = lista();
-        let mut base: Option<std::collections::BTreeSet<u32>> = ler(&arquivo).map(|t| obtidas(&t));
-        // Arquivo que ainda não existe: tudo que aparecer nele é novo.
-        if base.is_none() && !arquivo.exists() {
-            base = Some(Default::default());
-        }
-        let mut carimbo = arquivo.metadata().and_then(|m| m.modified()).ok();
+        let mut vigia = Vigia::abrir(arquivos);
         while !sair.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(1500));
-            let agora = arquivo.metadata().and_then(|m| m.modified()).ok();
-            if agora == carimbo && base.is_some() {
-                continue;
-            }
-            let Some(texto) = ler(&arquivo) else { continue };
-            carimbo = agora;
-            let ja = obtidas(&texto);
-            let Some(antes) = base.as_mut() else {
-                // Sem linha de base (não deu para ler na abertura): esta leitura é ela.
-                base = Some(ja);
-                continue;
-            };
-            let silencioso = mod_avisa(&texto);
-            for id in ja.difference(antes).copied().collect::<Vec<_>>() {
-                antes.insert(id);
+            for (id, silencioso) in vigia.volta() {
                 if tx.send((aviso(id, &lista), silencioso)).is_err() {
                     return;
                 }
@@ -355,6 +408,37 @@ mod tests {
         assert_eq!(progresso(solto).get(&2), Some(&(55, 0)));
     }
 
+    /// O que já estava obtido nunca sai como novo, nem de um arquivo que não deu para ler na
+    /// abertura, nem do que o mod novo copia do antigo.
+    #[test]
+    fn so_a_que_chega_depois_da_abertura_avisa() {
+        let dir = std::env::temp_dir().join(format!("vitrine-gta6-vigia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (velho, novo, meio) = (dir.join("velho.txt"), dir.join("novo.txt"), dir.join("meio.txt"));
+        let escrever = |p: &Path, t: &str, s: u64| {
+            std::fs::write(p, t).unwrap();
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + s)).unwrap();
+        };
+        escrever(&velho, "1 100 5\n2 50 0\n", 1);
+        escrever(&meio, "", 1); // truncado: a gravação ainda não terminou
+        let mut v = Vigia::abrir(vec![velho.clone(), novo.clone(), meio.clone()]);
+        assert!(v.volta().is_empty());
+        escrever(&meio, "7 100 1\n8 100 1\n", 2);
+        assert!(v.volta().is_empty(), "o que o arquivo truncado tinha é antigo");
+        escrever(&novo, "1 100 5\n3 100 9\n", 3);
+        assert_eq!(v.volta(), vec![(3, false)], "a 1 veio copiada do antigo");
+        escrever(&velho, "1 100 5\n2 100 9\n", 4);
+        assert_eq!(v.volta(), vec![(2, false)]);
+        escrever(&meio, "7 100 1\n8 100 1\n9 100 1\n", 5);
+        assert_eq!(v.volta(), vec![(9, false)]);
+        assert!(v.volta().is_empty());
+        let falta = dir.join("nao-existe.txt");
+        assert_eq!(em_uso_primeiro(vec![falta.clone(), velho.clone(), meio.clone()]), vec![meio, velho, falta]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn o_aviso_do_mod() {
         assert!(mod_avisa(ARQUIVO));
@@ -374,12 +458,6 @@ mod tests {
         assert_eq!((e.key.as_str(), e.gamerscore), ("gta6:1", 5));
         assert!(e.xbox_title.is_none(), "o título e a conta entram no main, com a conta conectada");
         assert_eq!(TITULO_XBOX, 2_035_456_122, "o XboxTitleId da loja");
-    }
-
-    #[test]
-    fn data_em_dia_mes_ano() {
-        assert_eq!(data(1797754108), "20/12/2026");
-        assert_eq!(data(0), "01/01/1970");
     }
 
     /// Com o GTA VI desta máquina: `-- --ignored gta6_desta_maquina --nocapture`.

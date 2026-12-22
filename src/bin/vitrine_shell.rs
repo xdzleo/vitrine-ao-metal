@@ -19,6 +19,8 @@ mod shell_link;
 mod supervision;
 #[path = "../display_mode.rs"]
 mod display_mode;
+#[path = "../monitors.rs"]
+mod monitors;
 #[path = "../display_prompt.rs"]
 mod display_prompt;
 #[path = "../console_boot.rs"] mod console_boot;
@@ -261,15 +263,21 @@ unsafe fn activate(hwnd: HWND) {
         }
     }
 }
+/// A recuperação cobre a TELA DO CONSOLE, e não a principal do Windows: com o console na TV e o
+/// monitor como principal, quem estava no sofá via a TV apagar e a pergunta ficava no monitor.
 unsafe fn fit_display(hwnd: HWND) {
-    let (width, height) = UI
-        .with(|v| v.borrow().preview_size)
-        .unwrap_or((GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
+    let (left, top, width, height) = match UI.with(|v| v.borrow().preview_size) {
+        Some((w, h)) => (0, 0, w, h),
+        None => monitors::chosen(&monitors::list(), &settings::load().monitor).map_or(
+            (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)),
+            |m| (m.rect.left, m.rect.top, m.width(), m.height()),
+        ),
+    };
     let _ = SetWindowPos(
         hwnd,
         None,
-        0,
-        0,
+        left,
+        top,
         width,
         height,
         SWP_NOZORDER | SWP_NOACTIVATE,

@@ -105,11 +105,17 @@ pub enum Erro {
 
 impl Erro {
     /// Isto passa sozinho?
+    ///
+    /// O SERVIDOR DELES FORA DO AR TAMBÉM PASSA: um 502 no meio da noite contava como "não", e
+    /// a tarefa largava o Real-Debrid na primeira vez. Dos códigos, os que falam de agora
+    /// (erro interno, serviço ou hospedagem fora, limite do dia), e não do arquivo.
     pub fn transitorio(&self) -> bool {
-        matches!(
-            self,
-            Erro::Rede(_) | Erro::Devagar | Erro::Cheia | Erro::NaoAchei
-        )
+        match self {
+            Erro::Rede(_) | Erro::Devagar | Erro::Cheia | Erro::NaoAchei => true,
+            Erro::Recusado { http, code: 0, .. } => *http >= 500,
+            Erro::Recusado { code, .. } => matches!(code, -1 | 6 | 17 | 18 | 19 | 23 | 25 | 36),
+            _ => false,
+        }
     }
 
     /// Isto é problema da CONTA e não desta tarefa?
@@ -181,7 +187,10 @@ pub fn parse_error(http: u16, body: &[u8]) -> Erro {
         // — e só "account locked" no resto. Não dá para separar os dois pelo
         // corpo sem uma conta free para medir, e chamar de "não premium" é o
         // palpite útil: é o que manda a pessoa conferir a assinatura.
-        403 => Erro::NaoPremium,
+        /* ...MAS SÓ QUANDO O CORPO NÃO DISSE NADA. Um arquivo bloqueado (35, `infringing_file`)
+         * vem com número próprio, e lido como "conta não é premium" tirava do Real-Debrid
+         * TODAS as tarefas da fila por causa de uma. */
+        403 if code == 0 => Erro::NaoPremium,
         404 => Erro::NaoAchei,
         429 => Erro::Devagar,
         _ => Erro::Recusado { http, code, msg },
@@ -585,6 +594,12 @@ impl Client {
         }
     }
 
+    /// Um cliente que fala com outro endereço (um que não responde, por exemplo).
+    #[cfg(test)]
+    pub fn em(token: &str, base: &str) -> Self {
+        Self { base: base.into(), ..Self::new(token.into()) }
+    }
+
     pub fn tem_token(&self) -> bool {
         !self.token.trim().is_empty()
     }
@@ -716,7 +731,9 @@ impl Client {
             if lista.is_empty() {
                 return Ok(None);
             }
-            if let Some(achado) = lista.iter().find(|info| info.hash == alvo) {
+            // O que morreu lá (sem seeders, erro) não serve: achá-lo de novo a cada pedido
+            // fazia a tarefa falhar para sempre sem nunca tentar um torrent novo.
+            if let Some(achado) = lista.iter().find(|info| info.hash == alvo && !info.status.terminal_ruim()) {
                 return Ok(Some(achado.id.clone()));
             }
         }
@@ -1110,6 +1127,13 @@ mod tests {
         );
         // Sem corpo interpretável, o status é o desempate — e só aí.
         assert_eq!(parse_error(403, b"nao e json"), Erro::NaoPremium);
+        // Um arquivo bloqueado é problema do arquivo, e não da conta.
+        let bloqueado = parse_error(403, br#"{"error":"infringing_file","error_code":35}"#);
+        assert!(!bloqueado.de_conta() && !bloqueado.transitorio(), "{bloqueado:?}");
+        // O servidor deles fora do ar passa; o arquivo que saiu da hospedagem, não.
+        assert!(parse_error(502, b"<html>").transitorio());
+        assert!(parse_error(503, br#"{"error":"service_unavailable","error_code":25}"#).transitorio());
+        assert!(!parse_error(503, br#"{"error":"file_unavailable","error_code":24}"#).transitorio());
         assert_eq!(parse_error(429, b""), Erro::Devagar);
         // 5 e 34: não se sabe qual o 429 traz; os dois levam ao mesmo lugar.
         assert_eq!(

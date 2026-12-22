@@ -277,7 +277,10 @@ impl Camada {
             let do_jogo = HMONITOR(TELA_DO_JOGO.load(std::sync::atomic::Ordering::Acquire) as *mut _);
             let monitor = if do_jogo.0.is_null() { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) } else { do_jogo };
             let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(monitor, &mut info);
+            // A tela do jogo acabou de desligar: na principal, e não fora de todas.
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let _ = GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut info);
+            }
             if baixo_direita {
                 (info.rcMonitor.right - self.width as i32 - margem, info.rcMonitor.bottom - self.height as i32 - margem)
             } else {

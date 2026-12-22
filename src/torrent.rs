@@ -31,6 +31,8 @@ pub enum Error {
     /// Ninguém entregou nada em `SEM_BYTES`.
     SemPares,
     Disk,
+    /// Um arquivo que já estava completo não está mais lá.
+    Sumiu,
     Missing,
     Invalid,
 }
@@ -265,6 +267,17 @@ fn number(value: &Value, key: &str) -> u64 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
 }
+/// Arquivo de enchimento de torrent: `.pad/1234`, ou o `_____padding_file_0_` do BitComet.
+fn enchimento(caminho: &str) -> bool {
+    let mut partes = caminho.rsplit(['/', '\\']);
+    let nome = partes.next().unwrap_or("");
+    nome.starts_with("_____padding_file_") || partes.next().is_some_and(|p| p.eq_ignore_ascii_case(".pad"))
+}
+/// O que falta não cabe no volume? O que já está na pasta não conta: a retomada é dele.
+fn nao_cabe(root: &Path, total: u64) -> bool {
+    let falta = total.saturating_sub(crate::download::ocupado_em(root));
+    crate::download::livre_no_volume(root).is_some_and(|livre| livre < falta.saturating_add(crate::queue::FOLGA_DISCO))
+}
 fn completed_files(status: &Value, root: &Path) -> Result<Vec<crate::queue::Slot>, Error> {
     let canonical = std::fs::canonicalize(root).map_err(|_| Error::Disk)?;
     status["files"]
@@ -272,9 +285,13 @@ fn completed_files(status: &Value, root: &Path) -> Result<Vec<crate::queue::Slot
         .ok_or(Error::Invalid)?
         .iter()
         .filter(|f| f["selected"] == "true")
+        /* O ENCHIMENTO NÃO EXISTE NO DISCO. Torrent com os arquivos alinhados aos pedaços
+         * lista arquivos de enchimento, e a libtorrent não os grava: conferi-los fazia o
+         * download terminar em 100% e recomeçar dizendo "sem espaço", para sempre. */
+        .filter(|f| !f["path"].as_str().is_some_and(|p| enchimento(p) && !Path::new(p).exists()))
         .map(|file| {
             let path = PathBuf::from(file["path"].as_str().ok_or(Error::Invalid)?);
-            let actual = std::fs::canonicalize(&path).map_err(|_| Error::Disk)?;
+            let actual = std::fs::canonicalize(&path).map_err(|_| Error::Sumiu)?;
             let relative = actual
                 .strip_prefix(&canonical)
                 .map_err(|_| Error::Invalid)?;
@@ -440,12 +457,23 @@ async fn por_libtorrent(
             (false, _) => FASE_BUSCANDO,
             _ => FASE_BAIXANDO,
         };
+        /* CONFERIR O DISCO NÃO É FALTA DE PARES. Num HD, reler 100 GB passa dos quinze
+         * minutos: a retomada era dada por "ninguém tem isso" no meio da conferência, e a
+         * seguinte começava a conferir tudo de novo. */
+        if fase == FASE_CONFERINDO {
+            ultimo_byte = Instant::now();
+        }
         /* ANTES DE SABER O TORRENT, O MOTOR DIZ ZERO: num retomar, a linha cairia
          * de 40% para 0% e voltaria. Os números só valem baixando. */
         if fase == FASE_BAIXANDO {
             if tamanho != total {
                 total = tamanho;
                 size(total);
+                // Sabido o tamanho, diz logo que não cabe, em vez de encher o disco primeiro.
+                if nao_cabe(root, total) {
+                    hospede.parar().await;
+                    return Err(Error::Disk);
+                }
             }
             if feito != anterior {
                 anterior = feito;
@@ -542,6 +570,14 @@ pub async fn transfer(
             if length != total {
                 total = length;
                 size(total);
+                if nao_cabe(&root, total) {
+                    engine.stop(&gid).await;
+                    return Err(Error::Disk);
+                }
+            }
+            // Conferindo o que já estava no disco, nenhum byte novo chega: não é rede parada.
+            if status.get("verifiedLength").is_some() || status.get("verifyIntegrityPending").is_some() {
+                last_byte = Instant::now();
             }
             if bytes != previous {
                 previous = bytes;
@@ -613,6 +649,20 @@ mod tests {
         tirar_restos_do_aria2(&root);
         assert!(some.iter().all(|nome| !root.join(nome).exists()));
         assert!(ficam.iter().all(|nome| root.join(nome).exists()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+    /// O arquivo de enchimento que a libtorrent não grava não reprova o download; o do jogo
+    /// que sumiu do disco reprova, e com o motivo certo.
+    #[test]
+    fn enchimento_do_torrent_nao_reprova_o_download() {
+        let root = std::env::temp_dir().join(format!("vitrine-torrent-pad-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Jogo")).unwrap();
+        std::fs::write(root.join("Jogo/jogo.bin"), b"test").unwrap();
+        let arquivo = |nome: &str, bytes: &str| json!({"selected": "true", "path": root.join(nome), "length": bytes});
+        let bons = json!({"files": [arquivo("Jogo/jogo.bin", "4"), arquivo("Jogo/.pad/1020", "1020"), arquivo("Jogo/_____padding_file_0_x", "9")]});
+        assert_eq!(completed_files(&bons, &root).unwrap().len(), 1);
+        let falta = json!({"files": [arquivo("Jogo/jogo.bin", "4"), arquivo("Jogo/steam_api64.dll", "9")]});
+        assert!(matches!(completed_files(&falta, &root), Err(Error::Sumiu)));
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]

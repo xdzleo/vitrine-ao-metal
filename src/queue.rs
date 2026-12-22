@@ -59,6 +59,11 @@ pub const PARADO_S: u64 = 60;
 /// programa que tenta para sempre é um programa que nunca dorme.
 pub const ESPERAS_S: [u64; 4] = [5, 20, 60, 300];
 
+/// Quantas vezes o Real-Debrid insiste com a INTERNET caída antes de a tarefa passar para
+/// o torrent (uns 45 minutos). Quatro eram seis minutos e meio: uma queda à noite, e quem
+/// paga a conta acordava com tudo no torrent.
+pub const TENTATIVAS_SEM_REDE: u8 = 12;
+
 /// De quanto em quanto o arquivo é confirmado no prato, e portanto de quanto
 /// em quanto a retomada é truncada.
 ///
@@ -113,7 +118,7 @@ impl Why {
             Why::ContaRecusada => "a conta do Real-Debrid recusou",
             Why::DebridCheio => "sua conta do Real-Debrid está cheia",
             Why::SemSeeders => "ninguém tem isso para te dar",
-            Why::ArquivoSumiu => "o arquivo sumiu do disco",
+            Why::ArquivoSumiu => "um arquivo sumiu do disco (o antivírus pode ter apagado)",
             Why::SemCaminho => "acabaram os caminhos",
             Why::Pagina => "o endereço abriu uma página, não o arquivo",
             Why::Cancelada => "você cancelou",
@@ -408,6 +413,32 @@ impl Job {
         self.degraus.get(self.degrau).copied()
     }
 
+    /// Parada de vez, esperando gente: pedir o mesmo endereço de novo recomeça do primeiro
+    /// caminho. A TRAVADA E A QUE SOBROU EM "ENTREGAR" CONTAM: de fora, o Baixar da ficha
+    /// não fazia nada com elas.
+    pub fn parada(&self) -> bool {
+        matches!(
+            self.state,
+            State::Falhou { .. } | State::Entregue | State::Pausada | State::Travada { .. }
+        ) || (self.state == State::Fila && self.degrau_atual() == Some(Degrau::Entregar))
+    }
+
+    /// Outra lista de caminhos, do começo. Os arquivos conhecidos são de UM caminho: trocando
+    /// o primeiro, eles saem (o que já está no disco fica).
+    pub fn trocar_degraus(&mut self, degraus: Vec<Degrau>) {
+        if self.degrau_atual() != degraus.first().copied() {
+            self.esquecer_arquivos();
+        }
+        self.degraus = degraus;
+        self.degrau = 0;
+    }
+
+    fn esquecer_arquivos(&mut self) {
+        self.slots.clear();
+        self.debrid_id.clear();
+        self.total = 0;
+    }
+
     /// Esta tarefa pode sair da fila sozinha agora?
     ///
     /// ISTO EXISTE PARA A FILA NÃO TRAVAR ATRÁS DE QUEM NÃO ANDA — que é o
@@ -526,12 +557,9 @@ impl Queue {
             /* Pedir de novo o que falhou é pedir para tentar de novo. Deixar
              * em `Falhou` faria o `A` na ficha não fazer nada visível — e um
              * botão que não responde parece um programa quebrado. */
-            if matches!(
-                existente.state,
-                State::Falhou { .. } | State::Entregue | State::Pausada
-            ) {
+            if existente.parada() {
                 existente.uri = uri.trim().to_owned();
-                existente.degraus = degraus_de(uri, tem_debrid);
+                existente.trocar_degraus(degraus_de(uri, tem_debrid));
                 existente.state = State::Fila;
                 existente.degrau = 0;
                 existente.tentativas = 0;
@@ -649,6 +677,10 @@ impl Queue {
         }
         job.degrau += 1;
         job.tentativas = 0;
+        /* OS ARQUIVOS ERAM DO CAMINHO QUE FALHOU. O slot do direto, sobrando, fazia o
+         * Real-Debrid nem ser pedido (ele só prepara quem ainda não tem arquivo): a reserva
+         * nunca funcionava. E os prontos do Real-Debrid somavam na conta do torrent. */
+        job.esquecer_arquivos();
         let tem_mais = job.degrau < job.degraus.len();
         let novo = if tem_mais {
             State::Fila
@@ -666,18 +698,29 @@ impl Queue {
     /// O contador vive no `Job` e é persistido. Ele ZERA quando 8 MiB novos
     /// chegam ao disco — e não a cada byte: um servidor que entrega 1 KB e cai
     /// reiniciaria o contador para sempre.
+    ///
+    /// REDE CAÍDA E DISCO CHEIO NÃO SÃO CULPA DO CAMINHO. Sem outro caminho que baixe,
+    /// desistir no quarto erro (seis minutos e meio) fazia uma queda de internet à noite
+    /// terminar em "não baixa por aqui" em TODA a fila. Continua tentando de cinco em cinco
+    /// minutos. E com o disco cheio trocar de caminho não abre espaço nenhum.
     pub fn tentar_de_novo(&mut self, id: u64, why: Why, agora: u64) -> Option<u64> {
-        let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) else {
-            return None;
+        let job = self.jobs.iter_mut().find(|job| job.id == id)?;
+        let n = job.tentativas;
+        let outro_baixa = job.degraus.get(job.degrau + 1).is_some_and(|d| *d != Degrau::Entregar);
+        let teto = match why {
+            Why::SemEspaco => u8::MAX,
+            // O site ou o Real-Debrid fora do ar (0 é ele dizendo "agora não") também volta.
+            Why::Rede | Why::ServidorRecusou(0 | 500..) if !outro_baixa => u8::MAX,
+            Why::Rede if job.degrau_atual() == Some(Degrau::Debrid) => TENTATIVAS_SEM_REDE,
+            _ => ESPERAS_S.len() as u8,
         };
-        let n = job.tentativas as usize;
-        if n >= ESPERAS_S.len() {
+        if n >= teto {
             // Teto de tentativas gasto: o caminho seguinte, não mais insistência.
             self.cair_de_degrau(id, why, agora);
             return None;
         }
         job.tentativas += 1;
-        let ate = agora + ESPERAS_S[n];
+        let ate = agora + ESPERAS_S[(n as usize).min(ESPERAS_S.len() - 1)];
         self.ceder_a_vaga(id, State::Esperando { ate, why }, agora);
         Some(ate)
     }
@@ -1055,6 +1098,30 @@ pub fn degraus_de(uri: &str, tem_debrid: bool) -> Vec<Degrau> {
     degraus
 }
 
+/// O nome é o começo de um conjunto compactado?
+///
+/// Mora aqui, e não no `hatch`, porque o `vitrine_cli` compila este arquivo sem ele.
+pub fn primeira_parte(nome: &str) -> bool {
+    // `.parcial` é download em andamento; o diário do HatchZip não é arquivo.
+    if nome.ends_with(".parcial") || nome.contains(".hatchzip") {
+        return false;
+    }
+    if let Some(base) = nome.strip_suffix(".rar") {
+        // `x.part01.rar` só vale como parte 1; `x.rar` sozinho vale.
+        return match base.rsplit_once(".part") {
+            Some((_, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                n.trim_start_matches('0') == "1"
+            }
+            _ => true,
+        };
+    }
+    if nome.ends_with(".zip") || nome.ends_with(".7z") {
+        return true;
+    }
+    // Volumes numerados de zip/7z: só o `.001`.
+    nome.ends_with(".7z.001") || nome.ends_with(".zip.001")
+}
+
 /// Os degraus quando a pessoa escolheu o caminho no menu de download.
 ///
 /// Pelo Real-Debrid, ele vai para o topo e os outros ficam de reserva: se a
@@ -1156,6 +1223,20 @@ pub fn wanted_file(caminho: &str) -> bool {
     )
 }
 
+/// Quais arquivos de um torrent pedir ao Real-Debrid.
+///
+/// JOGO SOLTO PRECISA DE TUDO. O corte de `wanted_file` é para release compactada: num jogo
+/// que já vem em pasta, o `.png` é textura, o `.txt` é o `steam_appid.txt`, e a pasta
+/// `Samples` é som. Sem eles o download dizia "pronto" e o jogo não abria.
+pub fn escolher_arquivos(caminhos: &[&str]) -> Vec<bool> {
+    let compactado = caminhos.iter().any(|c| {
+        let nome = c.rsplit(['/', '\\']).next().unwrap_or(c).to_ascii_lowercase();
+        primeira_parte(&nome) || nome.ends_with(".iso") || (nome.ends_with(".exe") && nome.starts_with("setup"))
+    });
+    let solto = !compactado && caminhos.iter().any(|c| c.to_ascii_lowercase().ends_with(".exe"));
+    caminhos.iter().map(|c| solto || wanted_file(c)).collect()
+}
+
 /// O ponto de retomada seguro para um `.parcial` deste tamanho.
 ///
 /// Ver `SINCRONIZA_BYTES`: o tamanho cru não prova que os bytes chegaram ao
@@ -1190,6 +1271,13 @@ pub fn on_boot(jobs: &mut [Job]) {
             } else {
                 State::Falhou { why }
             };
+        }
+        /* ABERTURA NOVA, CONTA NOVA. As tentativas gastas ontem valiam hoje: o Tungsten abre
+         * com o Windows, a rede ainda não subiu, e o primeiro erro já derrubava o caminho. */
+        job.tentativas = 0;
+        // E quem ficou só com "entregar" depois de os caminhos falharem tenta todos de novo.
+        if job.state == State::Fila && job.degrau > 0 && job.degrau_atual() == Some(Degrau::Entregar) {
+            job.degrau = 0;
         }
     }
 }
@@ -2339,6 +2427,86 @@ mod tests {
             Some(Degrau::Debrid),
             "esgotou as tentativas: cai de degrau em vez de insistir"
         );
+    }
+
+    /// A internet caiu à noite: sem outro caminho que baixe, a tarefa espera ela voltar em
+    /// vez de virar "não baixa por aqui". Com o Real-Debrid, espera bem mais que o direto.
+    #[test]
+    fn queda_de_rede_nao_esgota_o_ultimo_caminho() {
+        let mut q = Queue::nova();
+        let so_direto = q.enfileirar("X", "https://a/b.zip", &raiz(), false, 1);
+        for n in 0..50 {
+            let ate = q.tentar_de_novo(so_direto, Why::Rede, 1_000).expect("continua tentando");
+            assert!(ate <= 1_000 + ESPERAS_S[3], "tentativa {n}");
+            q.set_state(so_direto, State::Fila);
+        }
+        assert_eq!(q.get(so_direto).unwrap().degrau_atual(), Some(Degrau::Direto));
+        let magnet = q.enfileirar("Y", "magnet:?xt=urn:btih:aa", &raiz(), true, 1);
+        assert_eq!(q.get(magnet).unwrap().degrau_atual(), Some(Degrau::Debrid));
+        for _ in 0..TENTATIVAS_SEM_REDE {
+            assert!(q.tentar_de_novo(magnet, Why::Rede, 1).is_some());
+        }
+        assert!(q.tentar_de_novo(magnet, Why::Rede, 1).is_none());
+        assert_eq!(q.get(magnet).unwrap().degrau_atual(), Some(Degrau::Torrent));
+        // Disco cheio nunca troca de caminho: o disco é o mesmo.
+        let cheio = q.enfileirar("Z", "https://a/c.zip", &raiz(), true, 1);
+        for _ in 0..20 {
+            assert!(q.tentar_de_novo(cheio, Why::SemEspaco, 1).is_some());
+        }
+        assert_eq!(q.get(cheio).unwrap().degrau_atual(), Some(Degrau::Direto));
+    }
+
+    /// O slot do direto sobrando deixava o Real-Debrid de reserva sem nunca ser pedido.
+    #[test]
+    fn trocar_de_caminho_esquece_os_arquivos_do_outro() {
+        let mut q = Queue::nova();
+        let id = q.enfileirar("X", "https://a/b.zip", &raiz(), true, 1);
+        {
+            let job = q.get_mut(id).unwrap();
+            job.slots = vec![Slot { nome: "b.zip".into(), bytes: 10, ..Slot::default() }];
+            job.total = 10;
+        }
+        assert!(q.cair_de_degrau(id, Why::Pagina, 1));
+        let job = q.get(id).unwrap();
+        assert_eq!(job.degrau_atual(), Some(Degrau::Debrid));
+        assert!(job.slots.is_empty() && job.total == 0);
+    }
+
+    /// Baixar de novo o que travou, ou o que só sobrou entregar, recomeça do primeiro caminho.
+    #[test]
+    fn pedir_de_novo_recomeca_o_que_parou() {
+        let mut q = Queue::nova();
+        let uri = "magnet:?xt=urn:btih:aa";
+        let id = q.enfileirar("X", uri, &raiz(), true, 1);
+        q.set_state(id, State::Travada { why: Why::ServidorRecusou(0) });
+        q.enfileirar("X", uri, &raiz(), true, 2);
+        assert_eq!(q.get(id).unwrap().state, State::Fila);
+        q.cair_de_degrau(id, Why::Rede, 3);
+        q.cair_de_degrau(id, Why::SemSeeders, 3);
+        assert_eq!(q.get(id).unwrap().degrau_atual(), Some(Degrau::Entregar));
+        // Na abertura seguinte ela tenta sozinha...
+        let mut jobs = q.jobs().to_vec();
+        jobs[0].tentativas = 4;
+        on_boot(&mut jobs);
+        assert_eq!((jobs[0].degrau, jobs[0].tentativas), (0, 0));
+        // ...e na mesma, quando a pessoa pede.
+        q.enfileirar("X", uri, &raiz(), false, 4);
+        assert_eq!(q.get(id).unwrap().degrau_atual(), Some(Degrau::Torrent));
+        // A que já anda não é mexida.
+        q.tomar_a_vaga(id);
+        q.enfileirar("X", uri, &raiz(), true, 5);
+        assert_eq!(q.get(id).unwrap().state, State::Transferindo);
+    }
+
+    /// Jogo em pasta vem inteiro; release compactada, sem amostra nem `.nfo`.
+    #[test]
+    fn jogo_solto_vem_inteiro_do_debrid() {
+        let solto = ["J/Jogo.exe", "J/steam_appid.txt", "J/Data/textura.png", "J/Samples/tiro.wav"];
+        assert_eq!(escolher_arquivos(&solto), [true; 4]);
+        let release = ["R/jogo.part1.rar", "R/jogo.part2.rar", "R/jogo.nfo", "R/Sample/a.mkv"];
+        assert_eq!(escolher_arquivos(&release), [true, true, false, false]);
+        let repack = ["F/setup.exe", "F/fg-01.bin", "F/capa.jpg"];
+        assert_eq!(escolher_arquivos(&repack), [true, true, false]);
     }
 
     /* ---------------- persistência ---------------- */

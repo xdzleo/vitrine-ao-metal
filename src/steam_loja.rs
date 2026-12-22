@@ -456,6 +456,10 @@ fn steam_aberta() -> bool {
     dword_da_steam("Software\\Valve\\Steam\\ActiveProcess", "pid") != 0
 }
 
+/// Por quanto tempo um download é acompanhado de uma vez.
+const ACOMPANHA: Duration = Duration::from_secs(12 * 3600);
+const CANCELADO: &str = "o download foi cancelado na Steam";
+
 /// Lê o progresso até o jogo estar instalado. O FIM é decidido pelo ESTADO, nunca por a
 /// barra ter chegado a 100%: depois do último byte ainda há descompactação.
 ///
@@ -494,6 +498,8 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
             // segundos, e não de um tique para o outro (que dava zero na maioria deles).
             let mut janela: std::collections::VecDeque<(u64, u64)> = Default::default();
             let mut voltas = 0u32;
+            // O download pedido aqui já apareceu na Steam: se sumir dela, foi cancelado lá.
+            let mut andou = false;
             for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&linha) else { continue };
                 if v["status"] != "tick" {
@@ -540,7 +546,20 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
                 if desistiu {
                     largar();
                 }
-                if !existe || desistiu || inicio.elapsed() > Duration::from_secs(12 * 3600) {
+                andou |= baixando || pausado;
+                /* CANCELADO NA STEAM, o que a Tungsten pediu: a linha dizia "parado na fila da
+                 * Steam" por doze horas, e a ficha não deixava pedir de novo. */
+                let cancelado = !externo && andou && voltas % 10 == 0 && !baixando && !pausado && !instalado && manifesto(appid).is_none();
+                if cancelado {
+                    mudar(&|a| a.fim = Some(Err(CANCELADO.into())));
+                }
+                // Passou do prazo: a linha sai e a vigia a traz de volta, se ainda houver download.
+                // Parar de olhar sem tirar a linha deixava ela congelada até reabrir o Tungsten.
+                let vencido = inicio.elapsed() > ACOMPANHA;
+                if vencido {
+                    largar();
+                }
+                if !existe || desistiu || cancelado || vencido {
                     acabou = true;
                     break;
                 }
@@ -553,6 +572,7 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
         }
     }
     // Reserva: o `appmanifest` no disco, de 3 em 3 segundos.
+    let mut andou = false;
     loop {
         std::thread::sleep(Duration::from_secs(3));
         let lido = manifesto(appid);
@@ -561,7 +581,12 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
             largar();
             return;
         }
+        if lido.is_none() && andou {
+            mudar(&|a| a.fim = Some(Err(CANCELADO.into())));
+            return;
+        }
         if let Some(m) = lido {
+            andou |= m.em_andamento();
             if m.pronto() && inicio.elapsed() > carencia {
                 concluir();
                 return;
@@ -570,17 +595,19 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
                 largar();
                 return;
             }
+            let aberta = steam_aberta();
             let existe = mudar(&|a| {
                 a.pct = m.pct;
                 a.bytes_por_segundo = 0;
                 a.pausado = m.pausado();
-                a.etapa = if m.pausado() { "pausado na Steam" } else { "baixando" }.into();
+                a.etapa = if !aberta { "a Steam está fechada: abra para continuar" } else if m.pausado() { "pausado na Steam" } else { "baixando" }.into();
             });
             if !existe {
                 return;
             }
         }
-        if inicio.elapsed() > Duration::from_secs(12 * 3600) {
+        if inicio.elapsed() > ACOMPANHA {
+            largar();
             return;
         }
     }

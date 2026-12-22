@@ -54,7 +54,11 @@ impl Ponte {
             let mut jogos: HashMap<String, Option<u32>> = HashMap::new();
             let mut listas: HashMap<u32, Vec<Achievement>> = HashMap::new();
             let mut ingles: HashMap<u32, HashMap<String, crate::conquistas_extra::Info>> = HashMap::new();
+            let mut conta = None;
             while let Ok(pedido) = pedidos.recv() {
+                // As listas são da conta aberta na Steam: com outra, "já estava" seria mentira.
+                let agora = crate::steam_account::logged_account().map(|c| c.steam_id);
+                if agora.is_some() && agora != conta { listas.clear(); conta = agora; }
                 let aviso = atender(pedido, &mut jogos, &mut listas, &mut ingles, false);
                 eprintln!("conquistas na steam: {aviso}");
                 if avisos.send(aviso).is_err() { return; }
@@ -133,15 +137,15 @@ fn atender(
     };
     if !listas.contains_key(&appid) {
         match crate::steam_account::achievements(appid) {
+            /* LISTA VAZIA É O QUE O CLIENTE DEVOLVE PARA JOGO QUE NÃO ESTÁ NA CONTA, e não fica
+             * guardada: pode ser só a Steam ainda abrindo, e daí em diante nenhuma conquista
+             * deste jogo ia, até fechar o Tungsten. */
+            Ok(l) if l.is_empty() => return format!("\"{titulo}\": o jogo {appid} não está na sua biblioteca Steam"),
             Ok(l) => { listas.insert(appid, l); }
             Err(e) => return format!("\"{titulo}\": a Steam não abriu as conquistas do jogo {appid} ({e})"),
         }
     }
     let lista = listas.get_mut(&appid).expect("inserida acima");
-    // Lista vazia é o que o cliente devolve para jogo que não está na conta.
-    if lista.is_empty() {
-        return format!("\"{titulo}\": o jogo {appid} não está na sua biblioteca Steam");
-    }
     let id = match &api {
         Some(api) => lista.iter().find(|a| a.id.eq_ignore_ascii_case(api)).map(|a| a.id.clone()),
         None => {

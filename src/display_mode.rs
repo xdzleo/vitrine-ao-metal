@@ -79,6 +79,10 @@ pub fn rect() -> Option<RECT> {
 pub fn current() -> Result<Mode, String> {
     current_on(&device())
 }
+/// O modo da tela principal do Windows, qualquer que seja a do console.
+pub fn principal() -> Result<Mode, String> {
+    current_on(&[])
+}
 fn current_on(device: &[u16]) -> Result<Mode, String> {
     unsafe {
         let mut dm = DEVMODEW {

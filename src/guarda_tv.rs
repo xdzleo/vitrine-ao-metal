@@ -202,6 +202,13 @@ fn cercado(outras: &[RECT], tv: RECT, atual: RECT) -> RECT {
     if cruza(uniao, tv) { atual } else { uniao }
 }
 
+/// O cerco do Windows precisa ser refeito? Um cerco menor, dentro do permitido, é de outro
+/// programa (um jogo no monitor) e fica. MENOS SE FOR O NOSSO DE ANTES: ligada mais uma tela, o
+/// permitido cresce, e o cerco velho, tido como de outro, prendia o mouse no primeiro monitor.
+fn refazer_cerco(atual: RECT, cerco: RECT, preso: Option<RECT>) -> bool {
+    atual != cerco && (preso == Some(atual) || !dentro(atual, cerco))
+}
+
 /// O ponto mais perto de `p` dentro de `r`: o cursor desliza pela borda em vez de parar.
 fn puxado(p: POINT, r: RECT) -> POINT {
     POINT { x: p.x.clamp(r.left, (r.right - 1).max(r.left)), y: p.y.clamp(r.top, (r.bottom - 1).max(r.top)) }
@@ -258,25 +265,13 @@ unsafe fn comum(hwnd: HWND, pids: &[u32]) -> bool {
 
 /// Leva a janela da TV para a tela `to`, sem esperar por ela. Devolve se pediu.
 ///
-/// MAXIMIZADA VAI POR `SetWindowPlacement`, num pedido só: restaurar, mover e maximizar em
-/// três pedidos soltos deixava a janela restaurada quando um segundo evento chegava no meio.
+/// Maximizada vai num pedido só, mesmo cobrindo a tela (ver `monitors::levar_maximizada`).
 unsafe fn levar(hwnd: HWND, to: HMONITOR) -> bool {
     if !IsZoomed(hwnd).as_bool() { return crate::monitors::move_into(hwnd, to); }
     let from = crate::monitors::of_window(hwnd);
     let (Some(de), Some(para)) = (crate::monitors::rect_of(from), crate::monitors::rect_of(to)) else { return false };
     if from == to { return false; }
-    let mut lugar = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-    if GetWindowPlacement(hwnd, &mut lugar).is_err() { return false; }
-    let n = lugar.rcNormalPosition;
-    // Mesmo tamanho (cortado à tela nova) e mesma posição relativa: a janela restaurada
-    // depois também nasce na outra tela.
-    let (w, h) = ((n.right - n.left).min(para.right - para.left), (n.bottom - n.top).min(para.bottom - para.top));
-    let x = para.left + (n.left - de.left).clamp(0, (para.right - para.left - w).max(0));
-    let y = para.top + (n.top - de.top).clamp(0, (para.bottom - para.top - h).max(0));
-    lugar.rcNormalPosition = RECT { left: x, top: y, right: x + w, bottom: y + h };
-    lugar.showCmd = SW_SHOWMAXIMIZED.0 as u32;
-    lugar.flags = WPF_ASYNCWINDOWPLACEMENT;
-    SetWindowPlacement(hwnd, &lugar).is_ok()
+    crate::monitors::levar_maximizada(hwnd, de, para)
 }
 
 thread_local! {
@@ -388,9 +383,11 @@ unsafe fn laco() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
         let tv = crate::monitors::of_window(jogo);
-        let Some(tv_rect) = crate::monitors::rect_of(tv) else { soltar(&mut preso); barra(None); continue };
+        let Some(tv_rect) = crate::monitors::rect_of(tv) else { soltar(&mut preso); barra(None); ARMADA.store(false, Ordering::Release); continue };
         let outras = outras_telas(tv);
-        if outras.is_empty() { soltar(&mut preso); barra(None); continue; }
+        // A outra tela desligou no meio do jogo: não há quem guardar, e as teclas do controle e a
+        // tecla Windows voltam a ser do Windows.
+        if outras.is_empty() { soltar(&mut preso); barra(None); ARMADA.store(false, Ordering::Release); continue; }
         let pids = PIDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
@@ -432,10 +429,7 @@ unsafe fn laco() {
         }
         // O cerco do Windows continua, como segunda barreira (o gancho é a primeira).
         let mut atual = RECT::default();
-        if GetClipCursor(&mut atual).is_ok() && atual != cerco {
-            // Um cerco menor, dentro do permitido, é de outro programa (um jogo no monitor): fica.
-            if !dentro(atual, cerco) && ClipCursor(Some(&cerco)).is_ok() { preso = Some(cerco); }
-        }
+        if GetClipCursor(&mut atual).is_ok() && refazer_cerco(atual, cerco, preso) && ClipCursor(Some(&cerco)).is_ok() { preso = Some(cerco); }
         if volta % 5 != 0 { continue; }
         // A VARREDURA: o que os eventos não pegaram, e o que já estava na TV quando a guarda entrou.
         for hwnd in na_tv(tv) {
@@ -459,6 +453,15 @@ mod tests {
         assert_eq!(cercado(&[a, c], tv_meio, a), a);
         // Uma tela só além da TV.
         assert_eq!(cercado(&[a], r(1920, 0, 5760, 2160), a), a);
+    }
+    #[test]
+    fn o_cerco_cresce_com_a_tela_nova_mas_respeita_o_dos_outros() {
+        let (um, dois) = (r(0, 0, 1920, 1080), r(0, 0, 3840, 1080));
+        assert!(!refazer_cerco(um, um, Some(um)));
+        assert!(refazer_cerco(um, dois, Some(um)), "o cerco velho é nosso: cresce");
+        assert!(!refazer_cerco(um, dois, None), "o menor de outro programa fica");
+        assert!(!refazer_cerco(r(10, 10, 500, 500), um, Some(um)));
+        assert!(refazer_cerco(r(0, 0, 7680, 2160), um, None), "solto: cerca");
     }
     #[test]
     fn o_cursor_desliza_pela_borda() {

@@ -32,6 +32,12 @@ impl App {
     pub fn endereco(&self) -> String {
         format!("shell:AppsFolder\\{}", self.id)
     }
+    /// O executável, quando o nome do app é o caminho dele; vazio num app da Loja (ou quando o
+    /// caminho vem com a pasta em código), e aí vale a primeira janela que aparecer.
+    pub fn exe(&self) -> String {
+        let id = self.id.to_lowercase();
+        if id.ends_with(".exe") && id.as_bytes().get(1) == Some(&b':') { id } else { String::new() }
+    }
 }
 
 /// O que a tela pede.

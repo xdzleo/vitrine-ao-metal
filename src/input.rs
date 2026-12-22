@@ -474,7 +474,7 @@ static BRUTO: std::sync::Mutex<Bruto> = std::sync::Mutex::new(Bruto { botoes: 0,
 pub fn bruto() -> Bruto {
     *BRUTO.lock().unwrap_or_else(|e| e.into_inner())
 }
-fn publicar(b: Bruto) {
+pub(crate) fn publicar(b: Bruto) {
     *BRUTO.lock().unwrap_or_else(|e| e.into_inner()) = b;
 }
 /// Os botões do XInput nos bits do GameInput.
@@ -482,6 +482,34 @@ fn de_xinput(w: u16) -> u32 {
     const PARES: [(u16, u32); 14] = [(0x1, bit::CIMA), (0x2, bit::BAIXO), (0x4, bit::ESQUERDA), (0x8, bit::DIREITA), (0x10, bit::MENU), (0x20, bit::VIEW),
         (0x40, bit::L3), (0x80, bit::R3), (0x100, bit::LB), (0x200, bit::RB), (0x1000, bit::A), (0x2000, bit::B), (0x4000, bit::X), (0x8000, bit::Y)];
     PARES.iter().filter(|(x, _)| w & x != 0).fold(0, |b, (_, g)| b | g)
+}
+/// O que cada botão faz na navegação, nos bits do GameInput (não nos do XInput). Os dois
+/// últimos são LT e RT, que chegam pela pressão (`com_gatilhos`).
+const MAPA: [(u32, Kind); 9] = [(bit::A, Kind::Accept), (bit::B, Kind::Back), (bit::X, Kind::Alternate), (bit::Y, Kind::Search),
+    (bit::LB, Kind::TabPrev), (bit::RB, Kind::TabNext), (bit::MENU, Kind::Menu), (0x10000, Kind::FilterPrev), (0x20000, Kind::FilterNext)];
+fn com_gatilhos(botoes: u32, lt: f32, rt: f32) -> u32 {
+    botoes | if lt >= GATILHO_LIMIAR { 0x10000 } else { 0 } | if rt >= GATILHO_LIMIAR { 0x20000 } else { 0 }
+}
+fn direcional(botoes: u32) -> Option<Direction> {
+    if botoes & bit::CIMA != 0 { Some(Direction::Up) }
+    else if botoes & bit::BAIXO != 0 { Some(Direction::Down) }
+    else if botoes & bit::ESQUERDA != 0 { Some(Direction::Left) }
+    else if botoes & bit::DIREITA != 0 { Some(Direction::Right) }
+    else { None }
+}
+/// O chapéu de oito posições (0 em cima, no sentido do relógio) nos bits do direcional.
+fn do_chapeu(posicao: i32) -> u32 {
+    match posicao {
+        0 => bit::CIMA,
+        1 => bit::CIMA | bit::DIREITA,
+        2 => bit::DIREITA,
+        3 => bit::BAIXO | bit::DIREITA,
+        4 => bit::BAIXO,
+        5 => bit::BAIXO | bit::ESQUERDA,
+        6 => bit::ESQUERDA,
+        7 => bit::CIMA | bit::ESQUERDA,
+        _ => 0,
+    }
 }
 extern "C" {
     fn vgi_open()->*mut std::ffi::c_void;
@@ -640,6 +668,42 @@ unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
     }
 }
 
+/// O controle que o GameInput está lendo agora é da Sony (ver `vigiar_guia_sony`).
+static SONY_NO_GAMEINPUT: AtomicBool = AtomicBool::new(false);
+
+/// A vigia do botão PS, lido direto do aparelho enquanto o GameInput lê o resto.
+///
+/// O CONTROLE DO PS5 NÃO TINHA A SEGUNDA ESCUTA: a do guia (`vigiar_guia`) é pelo XInput, que
+/// não enxerga controle da Sony. Quando o GameInput não entregava o botão PS, não havia mais
+/// ninguém: da área de trabalho não se voltava, e do jogo não se abria o menu. O mesmo aperto
+/// visto pelas duas vale um (`guia_repetido`).
+unsafe fn vigiar_guia_sony(queue: &EventQueue, stop: &AtomicBool) {
+    use std::time::Duration;
+    let vale = || !stop.load(Ordering::Acquire) && SONY_NO_GAMEINPUT.load(Ordering::Acquire) && !ALGUM_BLOQUEADO.load(Ordering::Acquire);
+    while !stop.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(1000));
+        if !vale() { continue; }
+        let Some(controle) = HidGamepad::find_que(|c| c.family == crate::controller_glyphs::Family::PlayStation) else { continue };
+        let Ok(event) = CreateEventW(None, true, false, None) else { return };
+        let mut report = vec![0u8; controle.report_len];
+        let mut segurado = Segurado::default();
+        while vale() {
+            // Só o estado de agora interessa: o que se juntou nos 8 ms sai da fila do Windows.
+            let _ = HidD_FlushQueue(controle.handle);
+            match controle.ler(event, &mut report) {
+                Leitura::Dados(n) => {
+                    let baixo = sony_estado(controle.product, controle.report_len, &report[..n]).is_some_and(|(_, guia)| guia);
+                    segurado.update(baixo, qpc(), queue, FONTE_VIGIA);
+                }
+                Leitura::Nada => {}
+                Leitura::Fim => break,
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let _ = CloseHandle(event);
+    }
+}
+
 unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut Navigator)->bool {
     let p=vgi_open();if p.is_null(){return false;}
     let mut state=GameInputState::default();
@@ -651,9 +715,6 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
     }
     stats.set_source(Source::GameInput);
     let mut sony=u32::MAX;let mut at_previous=0;let mut fresh=true;let mut segurado=Segurado::default();
-    // Bits are mapped from the official GameInput v3 header, not XInput masks.
-    const MAP:[(u32,Kind);9]=[(0x4,Kind::Accept),(0x8,Kind::Back),(0x10,Kind::Alternate),(0x20,Kind::Search),
-        (0x400,Kind::TabPrev),(0x800,Kind::TabNext),(1,Kind::Menu),(0x10000,Kind::FilterPrev),(0x20000,Kind::FilterNext)];
     *nav=Navigator::default();
     while !stop.load(Ordering::Acquire) {
         let api_now=vgi_now(p);let now=qpc();
@@ -663,9 +724,8 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         if fresh {
             publicar(Bruto{botoes:state.buttons,lx:state.x,ly:state.y,rx:state.rx,ry:state.ry,lt:state.left_trigger,rt:state.right_trigger,ligado:true});
             stats.record(if at_previous==0{0}else{state.timestamp.saturating_sub(at_previous).saturating_mul(qpc_frequency())/1_000_000});at_previous=state.timestamp;
-            if sony!=state.sony {sony=state.sony;queue.push(InputEvent::new(Kind::ControllerChanged(if sony!=0 {crate::controller_glyphs::Family::PlayStation}else{crate::controller_glyphs::Family::Xbox}),at));}
-            let buttons=state.buttons|if state.left_trigger>=0.12{0x10000}else{0}|if state.right_trigger>=0.12{0x20000}else{0};
-            nav.button_edges(buttons,at,queue,&MAP);
+            if sony!=state.sony {sony=state.sony;SONY_NO_GAMEINPUT.store(sony!=0,Ordering::Release);queue.push(InputEvent::new(Kind::ControllerChanged(if sony!=0 {crate::controller_glyphs::Family::PlayStation}else{crate::controller_glyphs::Family::Xbox}),at));}
+            nav.button_edges(com_gatilhos(state.buttons,state.left_trigger,state.right_trigger),at,queue,&MAPA);
             nav.publish_axis(state.x,state.y,at,queue);
         }
         nav.gatilhos(state.left_trigger,state.right_trigger,qpc(),queue);
@@ -676,9 +736,7 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         // viu apertado só existe na contagem: vale na hora.
         segurado.update(guia_baixo,qpc(),queue,FONTE_GAMEINPUT);
         if apertos>0 && !guia_baixo && !visto {guia(queue,at,FONTE_GAMEINPUT);}
-        let direction=if state.buttons&0x40!=0{Some(Direction::Up)}else if state.buttons&0x80!=0{Some(Direction::Down)}
-            else if state.buttons&0x100!=0{Some(Direction::Left)}else if state.buttons&0x200!=0{Some(Direction::Right)}else{None};
-        if let Some(d)=direction {nav.step(d,at,queue)}else{nav.axis(state.x,state.y,at,queue)}
+        if let Some(d)=direcional(state.buttons) {nav.step(d,at,queue)}else{nav.axis(state.x,state.y,at,queue)}
         // Drain history before waiting: a quick press/release cannot disappear in a latest-state sample.
         let next=vgi_read(p,&mut state);
         if next<0{break;}
@@ -686,6 +744,7 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         // Com o guia apertado, acorda a cada 8 ms: é assim que o segurado é medido.
         if !fresh {vgi_wait(p,if nav.latched.is_some()||guia_baixo||nav.gatilho_segurado(){8}else{250});}
     }
+    SONY_NO_GAMEINPUT.store(false,Ordering::Release);
     publicar(Bruto::default());
     nav.publish_axis(0.,0.,qpc(),queue);*nav=Navigator::default();vgi_close(p);true
 }
@@ -696,6 +755,10 @@ pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
     {
         let (queue, stop) = (queue.clone(), stop.clone());
         let _ = std::thread::Builder::new().name("vitrine-guia".into()).spawn(move || unsafe { vigiar_guia(&queue, &stop) });
+    }
+    {
+        let (queue, stop) = (queue.clone(), stop.clone());
+        let _ = std::thread::Builder::new().name("vitrine-guia-ps".into()).spawn(move || unsafe { vigiar_guia_sony(&queue, &stop) });
     }
 
     std::thread::Builder::new()
@@ -1173,15 +1236,52 @@ unsafe fn run_xinput(
 /* HID                                                                */
 /* ------------------------------------------------------------------ */
 
-fn hid_button_map(family: crate::controller_glyphs::Family) -> [(u32,Kind);9] {
+/// Os botões numerados do HID (o bit 0 é o botão 1) nos bits do GameInput.
+fn de_hid(family: crate::controller_glyphs::Family, mask: u32) -> u32 {
     use crate::controller_glyphs::Family;
     // Sony HID usages 1/2/3/4 = square/cross/circle/triangle.
-    let face = if family == Family::PlayStation {
-        [Kind::Alternate,Kind::Accept,Kind::Back,Kind::Search]
-    } else { [Kind::Accept,Kind::Back,Kind::Alternate,Kind::Search] };
-    [(1,face[0]),(2,face[1]),(4,face[2]),(8,face[3]),
-        (1<<4,Kind::TabPrev),(1<<5,Kind::TabNext),
-        (1<<6,Kind::FilterPrev),(1<<7,Kind::FilterNext),(1<<9,Kind::Menu)]
+    let face = if family == Family::PlayStation { [bit::X, bit::A, bit::B, bit::Y] } else { [bit::A, bit::B, bit::X, bit::Y] };
+    // 6 e 7 são os gatilhos digitais: entram como pressão, e não como botão.
+    let resto = [(4, bit::LB), (5, bit::RB), (8, bit::VIEW), (9, bit::MENU), (10, bit::L3), (11, bit::R3)];
+    (0..4).map(|i| (i, face[i])).chain(resto).filter(|(i, _)| mask & (1 << i) != 0).fold(0, |b, (_, g)| b | g)
+}
+
+/// O relatório de um controle da Sony, lido pela posição dos bytes: o estado inteiro e o botão
+/// PS. `None`: aparelho ou relatório desconhecido (aí vale o que o HID descreve).
+///
+/// PELOS BYTES porque o relatório completo do Bluetooth (0x31 no DualSense, 0x11 no DualShock 4)
+/// não é descrito ao Windows: depois que a Steam ou um jogo o ligava, o controle ficava mudo
+/// aqui. `tamanho` é o do relatório declarado: 64 no cabo, maior no Bluetooth, onde o DualSense
+/// começa num relatório 0x01 mais curto, com os botões em outro lugar.
+fn sony_estado(product: u16, tamanho: usize, r: &[u8]) -> Option<(Bruto, bool)> {
+    // Onde começam os analógicos, os botões e os gatilhos.
+    let (eixos, botoes, gatilhos) = match (product, *r.first()?) {
+        (0x0ce6 | 0x0df2, 0x01) if tamanho <= 64 => (1, 8, 5), // DualSense / Edge USB
+        (0x0ce6 | 0x0df2, 0x01) => (1, 5, 8),                 // Bluetooth, simple report
+        (0x0ce6 | 0x0df2, 0x31) => (2, 9, 6),                 // Bluetooth, enhanced report
+        (0x05c4 | 0x09cc | 0x0ba0, 0x01) => (1, 5, 8),        // DS4 USB / adapter / Bluetooth simple
+        (0x05c4 | 0x09cc, 0x11) => (3, 7, 10),                // DS4 Bluetooth, enhanced report
+        _ => return None,
+    };
+    let (e, b, g) = (r.get(eixos..eixos + 4)?, r.get(botoes..botoes + 3)?, r.get(gatilhos..gatilhos + 2)?);
+    let eixo = |v: u8| ((v as f32 - 128.) / 127.).clamp(-1., 1.);
+    const FACE: [(u8, u32); 4] = [(0x10, bit::X), (0x20, bit::A), (0x40, bit::B), (0x80, bit::Y)];
+    const LADO: [(u8, u32); 6] = [(0x01, bit::LB), (0x02, bit::RB), (0x10, bit::VIEW), (0x20, bit::MENU), (0x40, bit::L3), (0x80, bit::R3)];
+    let ligados = |byte: u8, pares: &[(u8, u32)]| pares.iter().filter(|(m, _)| byte & m != 0).fold(0, |b, (_, g)| b | g);
+    let estado = Bruto {
+        botoes: do_chapeu((b[0] & 0x0f) as i32) | ligados(b[0], &FACE) | ligados(b[1], &LADO),
+        lx: eixo(e[0]), ly: eixo(e[1]), rx: eixo(e[2]), ry: eixo(e[3]),
+        lt: g[0] as f32 / 255., rt: g[1] as f32 / 255.,
+        ligado: true,
+    };
+    Some((estado, b[2] & 1 != 0))
+}
+
+/// Uma ida ao aparelho: quantos bytes vieram, nada por enquanto, ou ele saiu.
+enum Leitura {
+    Dados(usize),
+    Nada,
+    Fim,
 }
 
 /// Um controle HID aberto, com o que é preciso para interpretar os relatórios.
@@ -1194,6 +1294,8 @@ struct HidGamepad {
     /// Faixa lógica dos eixos X e Y, para normalizar de -1 a 1.
     x_range: (i32, i32),
     y_range: (i32, i32),
+    /// O analógico direito (Z e Rz), quando o controle tem os dois.
+    direito: Option<[(i32, i32); 2]>,
     has_hat: bool,
     hat_range: (i32, i32),
 }
@@ -1201,6 +1303,10 @@ struct HidGamepad {
 impl HidGamepad {
     /// Procura o primeiro dispositivo HID que se declara joystick ou gamepad.
     unsafe fn find() -> Option<Self> {
+        Self::find_que(|_| true)
+    }
+
+    unsafe fn find_que(serve: impl Fn(&Self) -> bool) -> Option<Self> {
         let guid: GUID = HidD_GetHidGuid();
 
         let set = SetupDiGetClassDevsW(
@@ -1258,7 +1364,7 @@ impl HidGamepad {
             }
 
             let path = PCWSTR::from_raw((*detail).DevicePath.as_ptr());
-            if let Some(device) = Self::open(path) {
+            if let Some(device) = Self::open(path).filter(|d| serve(d)) {
                 found = Some(device);
                 break;
             }
@@ -1329,6 +1435,7 @@ impl HidGamepad {
 
         let mut x_range = (0, 255);
         let mut y_range = (0, 255);
+        let (mut z, mut rz) = (None, None);
         let mut hat_range = (0, 7);
         let mut has_hat = false;
 
@@ -1341,6 +1448,8 @@ impl HidGamepad {
             match usage {
                 0x30 => x_range = range,
                 0x31 => y_range = range,
+                0x32 => z = Some(range),
+                0x35 => rz = Some(range),
                 0x39 => {
                     has_hat = true;
                     hat_range = range;
@@ -1359,9 +1468,68 @@ impl HidGamepad {
             report_len: caps.InputReportByteLength as usize,
             x_range,
             y_range,
+            direito: z.zip(rz).map(|(z, rz)| [z, rz]),
             has_hat,
             hat_range,
         })
+    }
+
+    /// Espera um relatório, no máximo cem milissegundos (o caso comum acorda muito antes: o
+    /// limite é só para quem chama poder conferir o pedido de encerrar).
+    unsafe fn ler(&self, event: HANDLE, report: &mut [u8]) -> Leitura {
+        let mut overlapped = OVERLAPPED { hEvent: event, ..Default::default() };
+        let _ = ResetEvent(event);
+        if ReadFile(self.handle, Some(&mut *report), None, Some(&mut overlapped)).is_err()
+            && windows::Win32::Foundation::GetLastError() != windows::Win32::Foundation::ERROR_IO_PENDING
+        {
+            return Leitura::Fim; // desconectou
+        }
+        let mut transferred = 0u32;
+        if WaitForSingleObject(event, 100) != WAIT_OBJECT_0 {
+            let _ = CancelIo(self.handle);
+            /* O PEDIDO CANCELADO AINDA NÃO ACABOU: o Windows escreve o fim dele no
+             * OVERLAPPED e no buffer depois. Pedir outro sem esperar fazia o fim do
+             * velho cair no novo (o "cancelado" parecia o controle desligando) e,
+             * saindo daqui, escrever em memória já devolvida. Se o relatório chegou
+             * nesse meio-tempo, ele vale. */
+            if GetOverlappedResult(self.handle, &overlapped, &mut transferred, true).is_err() {
+                return Leitura::Nada;
+            }
+        } else if GetOverlappedResult(self.handle, &overlapped, &mut transferred, false).is_err() {
+            return Leitura::Fim;
+        }
+        if transferred == 0 { Leitura::Nada } else { Leitura::Dados(transferred as usize) }
+    }
+
+    /// O controle inteiro pelo que o HID descreve (o genérico, e o da Sony que
+    /// `sony_estado` não conhece).
+    ///
+    /// A NUMERAÇÃO É A DO RELATÓRIO, e num controle genérico ela segue a
+    /// ordem física dos botões: os quatro da direita primeiro, depois os
+    /// ombros, depois os gatilhos digitais, depois select e start.
+    ///
+    /// ISTO É CONVENÇÃO E NÃO GARANTIA. Controle HID não publica o que cada
+    /// botão significa, só que existe — um fabricante pode numerar como
+    /// quiser. O caminho do XInput acima é o exato, e é por onde todo
+    /// controle de Xbox entra; este aqui é o de reserva, para o que o
+    /// Windows não expõe como XInput. Errar um botão aqui custa um atalho
+    /// trocado, não um defeito.
+    unsafe fn estado_descrito(&self, report: &mut [u8]) -> Bruto {
+        let mask = self.buttons(report);
+        let chapeu = if self.has_hat { self.value(report, 0x39).map_or(0, |v| do_chapeu(v - self.hat_range.0)) } else { 0 };
+        let [rx, ry] = match self.direito {
+            Some([z, rz]) => [normalize(self.value(report, 0x32), z), normalize(self.value(report, 0x35), rz)],
+            None => [0., 0.],
+        };
+        // Os gatilhos digitais não têm pressão: fica a do meio (a velocidade da rolagem).
+        let gatilho = |b: u32| if mask & (1 << b) != 0 { 0.6 } else { 0. };
+        Bruto {
+            botoes: chapeu | de_hid(self.family, mask),
+            lx: normalize(self.value(report, 0x30), self.x_range),
+            ly: normalize(self.value(report, 0x31), self.y_range),
+            rx, ry, lt: gatilho(6), rt: gatilho(7),
+            ligado: true,
+        }
     }
 
     /// Laço de leitura: bloqueia até o relatório chegar e marca a hora nele.
@@ -1385,63 +1553,18 @@ impl HidGamepad {
         let mut report = vec![0u8; self.report_len];
         let mut previous_at = 0u64;
         let mut guide = GuideEdge::default();
-        let mut buttons_previous = 0u32;
-
-        /* A NUMERAÇÃO É A DO RELATÓRIO, e num controle genérico ela segue a
-         * ordem física dos botões: os quatro da direita primeiro, depois os
-         * ombros, depois os gatilhos digitais, depois select e start.
-         *
-         * ISTO É CONVENÇÃO E NÃO GARANTIA. Controle HID não publica o que cada
-         * botão significa, só que existe — um fabricante pode numerar como
-         * quiser. O caminho do XInput acima é o exato, e é por onde todo
-         * controle de Xbox entra; este aqui é o de reserva, para o que o
-         * Windows não expõe como XInput. Errar um botão aqui custa um atalho
-         * trocado, não um defeito. */
-        let map = hid_button_map(self.family);
+        /* O DIREITO SÓ VALE SE COMEÇA NO CENTRO: em alguns controles Z e Rz são os gatilhos,
+         * que parados ficam numa ponta, e a tela rolaria sozinha sem parar. */
+        let mut direito_vale = None;
 
         while !stop.load(Ordering::Acquire) {
-            let mut overlapped = OVERLAPPED {
-                hEvent: event,
-                ..Default::default()
+            let transferred = match self.ler(event, &mut report) {
+                Leitura::Dados(n) => n,
+                Leitura::Nada => continue,
+                Leitura::Fim => break,
             };
-            let _ = ResetEvent(event);
-
-            let pending = ReadFile(
-                self.handle,
-                Some(report.as_mut_slice()),
-                None,
-                Some(&mut overlapped),
-            );
-
-            if pending.is_err() {
-                let code = windows::Win32::Foundation::GetLastError();
-                if code != windows::Win32::Foundation::ERROR_IO_PENDING {
-                    break; // desconectou
-                }
-            }
-
-            // Cem milissegundos de espera máxima só para poder conferir o
-            // pedido de encerrar; o caso comum acorda muito antes disso.
-            let mut transferred = 0u32;
-            if WaitForSingleObject(event, 100) != WAIT_OBJECT_0 {
-                let _ = CancelIo(self.handle);
-                /* O PEDIDO CANCELADO AINDA NÃO ACABOU: o Windows escreve o fim dele no
-                 * OVERLAPPED e no buffer depois. Pedir outro sem esperar fazia o fim do
-                 * velho cair no novo (o "cancelado" parecia o controle desligando) e,
-                 * saindo daqui, escrever em memória já devolvida. Se o relatório chegou
-                 * nesse meio-tempo, ele vale. */
-                if GetOverlappedResult(self.handle, &overlapped, &mut transferred, true).is_err() || transferred == 0 {
-                    continue;
-                }
-            } else if GetOverlappedResult(self.handle, &overlapped, &mut transferred, false).is_err() {
-                break;
-            }
 
             let at = qpc();
-            if transferred == 0 {
-                continue;
-            }
-
             stats.record(if previous_at == 0 {
                 0
             } else {
@@ -1449,36 +1572,34 @@ impl HidGamepad {
             });
             previous_at = at;
 
-            let slice = &mut report[..transferred as usize];
-            if self.family == crate::controller_glyphs::Family::PlayStation {
-                guide.update(sony_guide(self.product, slice), at, queue);
-            }
-
-            let x = normalize(self.value(slice, 0x30), self.x_range);
-            let y = normalize(self.value(slice, 0x31), self.y_range);
-
-            let hat = if self.has_hat {
-                self.hat_direction(slice)
-            } else {
-                None
+            let slice = &mut report[..transferred];
+            let estado = match sony_estado(self.product, self.report_len, slice) {
+                Some((estado, baixo)) => {
+                    guide.update(baixo, at, queue);
+                    estado
+                }
+                None => {
+                    let mut e = self.estado_descrito(slice);
+                    if !*direito_vale.get_or_insert(e.rx.abs() < 0.5 && e.ry.abs() < 0.5) { (e.rx, e.ry) = (0., 0.); }
+                    e
+                }
             };
+            /* O MOUSE DO CONTROLE LÊ DAQUI. Este caminho só mandava os eventos da navegação: o
+             * controle do PS5 andava nos menus e, na área de trabalho e nos aplicativos, não
+             * mexia nada (nem o cursor, nem o clique, nem o teclado). */
+            publicar(estado);
 
-            match hat {
+            match direcional(estado.botoes) {
                 Some(direction) => navigator.step(direction, at, queue),
-                None => navigator.axis(x, y, at, queue),
+                None => navigator.axis(estado.lx, estado.ly, at, queue),
             }
-
-            navigator.publish_axis(x, y, at, queue);
-
-            let buttons = self.buttons(slice);
-            if buttons != buttons_previous {
-                buttons_previous = buttons;
-            }
-            navigator.button_edges(buttons, at, queue, &map);
-            // Os gatilhos do HID chegam como botões (ver `hid_button_map`): sem a pressão, a velocidade do meio.
-            navigator.gatilhos(if buttons & (1 << 6) != 0 { 0.6 } else { 0. }, if buttons & (1 << 7) != 0 { 0.6 } else { 0. }, at, queue);
+            navigator.publish_axis(estado.lx, estado.ly, at, queue);
+            navigator.button_edges(com_gatilhos(estado.botoes, estado.lt, estado.rt), at, queue, &MAPA);
+            navigator.gatilhos(estado.lt, estado.rt, at, queue);
         }
 
+        // Saiu com algo apertado: o mouse não pode ficar arrastando sozinho.
+        publicar(Bruto::default());
         let _ = CloseHandle(event);
     }
 
@@ -1487,24 +1608,6 @@ impl HidGamepad {
         let status =
             HidP_GetUsageValue(HidP_Input, 0x01, 0, usage, &mut raw, self.preparsed, report);
         status.is_ok().then_some(raw as i32)
-    }
-
-    /// O chapéu de oito posições vira direção. Fora da faixa lógica significa
-    /// "centro", que é como quase todo controle representa "nada apertado".
-    unsafe fn hat_direction(&self, report: &mut [u8]) -> Option<Direction> {
-        let raw = self.value(report, 0x39)?;
-        let position = raw - self.hat_range.0;
-        if !(0..=7).contains(&position) {
-            return None;
-        }
-        Some(match position {
-            0 | 1 => Direction::Up,
-            2 => Direction::Right,
-            3 | 4 => Direction::Down,
-            5 => Direction::Left,
-            6 => Direction::Left,
-            _ => Direction::Up,
-        })
     }
 
     unsafe fn buttons(&self, report: &mut [u8]) -> u32 {
@@ -1713,11 +1816,11 @@ mod tests {
     fn botoes_sony_concordam_com_os_icones_da_interface() {
         let queue=EventQueue::new();
         let mut navigator=Navigator::default();
-        let map=hid_button_map(crate::controller_glyphs::Family::PlayStation);
+        let sony=|mask|de_hid(crate::controller_glyphs::Family::PlayStation,mask);
         for (mask,expected) in [(2,Kind::Accept),(4,Kind::Back),(1,Kind::Alternate),(8,Kind::Search),
             (16,Kind::TabPrev),(32,Kind::TabNext),(512,Kind::Menu)] {
-            navigator.button_edges(0,qpc(),&queue,&map);
-            navigator.button_edges(mask,qpc(),&queue,&map);
+            navigator.button_edges(0,qpc(),&queue,&MAPA);
+            navigator.button_edges(sony(mask),qpc(),&queue,&MAPA);
             assert_eq!(queue.pop().map(|e|e.kind),Some(expected));
             assert_eq!(queue.pop(),None);
         }
@@ -1764,28 +1867,52 @@ impl GuideEdge {
         self.1.update(down, at, queue, FONTE_LEITOR);
     }
 }
-fn sony_guide(product: u16, report: &[u8]) -> bool {
-    let offset = match (product, report.first().copied()) {
-        (0x0ce6 | 0x0df2, Some(0x01)) => 10, // DualSense / Edge USB
-        (0x0ce6 | 0x0df2, Some(0x31)) => 11, // Bluetooth, enhanced report
-        (0x05c4 | 0x09cc | 0x0ba0, Some(0x01)) => 7, // DS4 USB / adapter
-        (0x05c4 | 0x09cc, Some(0x11)) => 9,
-        _ => return false,
-    };
-    report.get(offset).is_some_and(|byte| byte & 1 != 0)
-}
 #[cfg(test)]
 mod guide_tests {
     use super::*;
     #[test]
-    fn sony_usb_and_bluetooth_and_short_reports() {
-        for (pid, id, offset) in [(0x0ce6,1,10),(0x0df2,0x31,11),(0x05c4,1,7),(0x09cc,0x11,9)] {
-            let mut report = [0u8;78]; report[0] = id; report[offset] = 1;
-            assert!(sony_guide(pid,&report));
-            assert!(!sony_guide(pid,&report[..offset]));
-            report[offset] = 2; assert!(!sony_guide(pid,&report));
+    fn controle_da_sony_no_cabo_e_no_bluetooth() {
+        // (aparelho, tamanho declarado, relatório, onde: analógicos, botões, gatilhos)
+        for (pid, tamanho, id, eixos, botoes, gatilhos) in [
+            (0x0ce6u16, 64usize, 0x01u8, 1usize, 8usize, 5usize),
+            (0x0df2, 64, 0x01, 1, 8, 5),
+            (0x0ce6, 78, 0x01, 1, 5, 8), // Bluetooth antes de alguém ligar o completo
+            (0x0ce6, 78, 0x31, 2, 9, 6),
+            (0x05c4, 64, 0x01, 1, 5, 8),
+            (0x09cc, 547, 0x11, 3, 7, 10),
+        ] {
+            let caso = format!("{pid:04x} {tamanho} {id:02x}");
+            let mut r = vec![0u8; tamanho];
+            r[0] = id;
+            r[eixos..eixos + 4].copy_from_slice(&[128; 4]);
+            r[botoes] = 8; // chapéu solto
+            let ler = |r: &[u8]| sony_estado(pid, tamanho, r).unwrap();
+            assert_eq!(ler(&r), (Bruto { ligado: true, ..Default::default() }, false), "{caso}: parado");
+            r[eixos..eixos + 4].copy_from_slice(&[255, 128, 128, 0]);
+            r[botoes] = 0x20 | 1; // X e a seta para cima e à direita
+            r[botoes + 1] = 0x01 | 0x20; // L1 e Options
+            r[botoes + 2] = 1; // PS
+            r[gatilhos + 1] = 255;
+            let (e, guia) = ler(&r);
+            assert_eq!((e.lx, e.ly, e.rx, e.ry, e.lt, e.rt), (1., 0., 0., -1., 0., 1.), "{caso}");
+            assert_eq!(e.botoes, bit::A | bit::CIMA | bit::DIREITA | bit::LB | bit::MENU, "{caso}");
+            assert!(guia, "{caso}");
+            r[botoes + 2] = 2; // só o touchpad
+            assert!(!ler(&r).1, "{caso}");
+            assert_eq!(sony_estado(pid, tamanho, &r[..botoes + 2]), None, "{caso}: cortado");
         }
-        assert!(!sony_guide(0xffff,&[1;78]));
+        assert_eq!(sony_estado(0xffff, 64, &[1; 64]), None, "outro aparelho");
+        assert_eq!(sony_estado(0x0ce6, 64, &[]), None);
+    }
+    /// Todos os botões que o mouse da área de trabalho usa saem dos números do HID.
+    #[test]
+    fn botoes_do_hid_nos_bits_do_mouse() {
+        use crate::controller_glyphs::Family;
+        let todos = |f| (0..12).map(|i| de_hid(f, 1 << i)).collect::<Vec<_>>();
+        assert_eq!(todos(Family::PlayStation), [bit::X, bit::A, bit::B, bit::Y, bit::LB, bit::RB, 0, 0, bit::VIEW, bit::MENU, bit::L3, bit::R3]);
+        assert_eq!(todos(Family::Xbox)[..4], [bit::A, bit::B, bit::X, bit::Y]);
+        assert_eq!((-1..=8).map(|p| do_chapeu(p).count_ones()).collect::<Vec<_>>(), [0, 1, 2, 1, 2, 1, 2, 1, 2, 0]);
+        assert_eq!(com_gatilhos(bit::A, 0.6, 0.), bit::A | 0x10000);
     }
     #[test]
     fn one_event_per_press_even_when_xinput_packet_does_not_change() {

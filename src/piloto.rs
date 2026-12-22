@@ -101,6 +101,8 @@ pub struct Memoria {
     pub enters: u32,
     /// Controles em que o piloto já desistiu de mexer (não obedeceram).
     pub teimosos: Vec<usize>,
+    /// Quantas vezes o piloto já mexeu em cada caixa ou campo desta tela.
+    pub tentados: HashMap<usize, u32>,
     /// O "Procurar" da página da pasta já foi apertado nesta instalação (uma vez só: a
     /// página que só mostra o caminho volta da escolha com outro texto, e não pode virar
     /// um vaivém).
@@ -1383,6 +1385,8 @@ fn e_redistribuivel(caminho: &Path) -> bool {
 const OLHAR: Duration = Duration::from_millis(400);
 /// Sem nada mudando nem andando por este tempo, com uma janela na frente: desiste.
 const PARADO_DEMAIS: Duration = Duration::from_secs(120);
+/// Cliques, caixas e campos de uma instalação inteira: passou disto, está em círculos.
+const PASSOS_DEMAIS: u32 = 400;
 /// No assistente, sem nenhuma tela de instalador (botão, caixa, campo, barra, console)
 /// nem passo dado por este tempo: o programa não é um instalador (um jogo que se chama
 /// "setup"), e ficaria rodando escondido para sempre.
@@ -1524,24 +1528,26 @@ fn pilotar(mesa: Option<usize>, job: Option<usize>, raiz: u32, estado: Arc<Estad
                     }
                     Some(Acao::Marcar(i, v)) => {
                         // Uma tentativa de cada jeito; a que não obedecer fica de lado.
-                        let tentativas = entrada.2.apertos;
+                        // Conta por controle: com um contador só, a segunda caixa teimosa da
+                        // tela (a da licença, às vezes) era abandonada sem nenhuma tentativa.
+                        let tentativas = entrada.2.tentados.get(&i).copied().unwrap_or(0);
                         if tentativas >= 2 {
                             entrada.2.teimosos.push(i);
                         } else {
                             marcar(&ctls[i], v, tentativas);
                             anotar(&format!("[{nome}] {} «{}»", if v { "marquei" } else { "desmarquei" }, tela.controles[i].texto.trim()));
-                            entrada.2.apertos += 1;
+                            *entrada.2.tentados.entry(i).or_insert(0) += 1;
                             entrada.1 = Instant::now();
                             agiu = true;
                         }
                     }
                     Some(Acao::Escrever(i, s)) => {
-                        if entrada.2.apertos >= 2 {
+                        if entrada.2.tentados.get(&i).is_some_and(|&n| n >= 2) {
                             entrada.2.teimosos.push(i);
                         } else {
                             escrever(&ctls[i], &s);
-                            anotar(&format!("[{nome}] pus a pasta {s}"));
-                            entrada.2.apertos += 1;
+                            anotar(&format!("[{nome}] escrevi {s}"));
+                            *entrada.2.tentados.entry(i).or_insert(0) += 1;
                             entrada.1 = Instant::now();
                             agiu = true;
                         }
@@ -1590,6 +1596,13 @@ fn pilotar(mesa: Option<usize>, job: Option<usize>, raiz: u32, estado: Arc<Estad
             {
                 let tela = topos.iter().find_map(|&t| Some(ler(t).0)).unwrap_or_default();
                 presa = Some(format!("isto não parece um instalador (nenhuma tela de instalação em 3 minutos): «{}»", resumo(&tela)));
+            }
+            /* ANDANDO EM CÍRCULOS. Duas telas que mandam uma para a outra (uma escolha que o
+             * instalador recusa e volta) mudam a cada passo, então nada as via como paradas, e
+             * a instalação ficava "Instalando" para sempre. Nenhum assistente pede tanto. */
+            if presa.is_none() && agiu && estado.passos.load(Ordering::Relaxed) >= PASSOS_DEMAIS {
+                let tela = topos.iter().find_map(|&t| (!classe(t).contains("Console")).then(|| ler(t).0)).unwrap_or_default();
+                presa = Some(format!("o instalador fica voltando à mesma tela: «{}»", resumo(&tela)));
             }
             if let Some(motivo) = presa {
                 anotar(&format!("[{nome}] desisti: {motivo}"));

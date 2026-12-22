@@ -160,11 +160,8 @@ pub fn save(settings: &Settings) {
     if let Some(parent) = final_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let temporary = final_path.with_extension("parcial");
-    let body = serialize(settings);
-    if std::fs::write(&temporary, body).is_ok() {
-        let _ = std::fs::rename(&temporary, &final_path);
-    }
+    // E espera o disco: sem isso, desligar logo depois deixava o arquivo só com zeros.
+    let _ = crate::update_store::atomic(&final_path, serialize(settings).as_bytes());
 }
 
 fn serialize(settings: &Settings) -> String {
