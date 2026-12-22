@@ -141,6 +141,13 @@ impl Servico {
         Self { comandos, retrato }
     }
 
+    /// Só nos testes: ninguém do outro lado, os pedidos ficam em quem recebe.
+    #[cfg(test)]
+    pub fn mudo() -> (Self, mpsc::Receiver<Comando>) {
+        let (comandos, fim) = mpsc::channel();
+        (Self { comandos, retrato: Arc::default() }, fim)
+    }
+
     pub fn send(&self, comando: Comando) {
         let _ = self.comandos.send(comando);
     }
@@ -830,6 +837,8 @@ pub enum Acao {
     Recusar,
     PedirAmizade,
     Desconectar,
+    /// Uma das mensagens prontas do tema PS5ish (`ps5_social::RAPIDAS`).
+    Rapida(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1061,6 +1070,25 @@ impl Tela {
         }
         let m = self.conversa().1;
         m.len().checked_sub(1 + self.rolagem).and_then(|i| m.get(i))
+    }
+}
+
+/// Gente e conversa inventadas, para as capturas (`--amigos-exemplo`) e os testes.
+pub fn retrato_de_exemplo() -> Retrato {
+    let p = |x: &str, n: &str, faz: &str, on: bool| Pessoa { xuid: x.into(), gamertag: n.into(), presenca: faz.into(), online: on, ..Default::default() };
+    let m = |t: &str, eu: bool, h: &str| Mensagem { texto: t.into(), minha: eu, hora: h.into(), ..Default::default() };
+    Retrato {
+        amigos: vec![
+            Pessoa { nao_lida: true, ultima: "Bora aquela partida?".into(), ..p("1", "Ana Turbo", "Forza Horizon 5", true) },
+            Pessoa { favorito: true, ..p("2", "BrunoGG", "Halo Infinite", true) }, p("3", "Carla Pixel", "Online", true),
+            p("4", "Davi 88", "Visto há 2 horas", false), p("5", "Elis", "Visto há 3 dias", false), p("6", "Fe Rocha", "Offline", false), p("7", "Guga", "Offline", false),
+        ],
+        pedidos: vec![p("8", "Hugo Speed", "", false), p("9", "Iris", "", true)],
+        convites: vec![Convite { de: "BrunoGG".into(), party: true, handle: "x".into(), ..Default::default() }, Convite { de: "Ana Turbo".into(), jogo: "Forza Horizon 5".into(), ..Default::default() }],
+        busca: ["Tre2500", "trey six", "Trey Fame", "syahiran AR", "jacob tres"].iter().enumerate().map(|(n, g)| p(&format!("b{n}"), g, "Xbox", false)).collect(),
+        conversa_com: "1".into(),
+        mensagens: vec![m("Zerou o jogo novo?", false, "05/11 19:02"), m("Ainda não, parei no chefe do castelo. Ele tem três fases e eu só passo da segunda", true, "05/11 19:04"), m("Hoje eu te ajudo", false, "20:50"), m("Bora aquela partida?", false, "20:50"), m("Bora, já tô entrando", true, "20:52")],
+        ..Default::default()
     }
 }
 

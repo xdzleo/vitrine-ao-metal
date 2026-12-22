@@ -366,6 +366,44 @@ fn sem_pacote(nome: &str) -> Vec<String> {
 /// curta. A primeira que casar vence, então "Danganronpa V3: Killing Harmony" é
 /// tentado inteiro antes de qualquer corte.
 pub fn candidatos(titulo: &str) -> Vec<String> {
+    candidatos_com(titulo, true)
+}
+
+/// As formas de um título de console. O QUE VEM DEPOIS DO TRAÇO É O JOGO: nas listas de ROM
+/// (No-Intro, Redump) a série vem antes dele, "Legend of Zelda, The - Majora's Mask (USA)".
+/// Sem o traço, sobrava a série, e a capa e a ficha eram as do primeiro jogo dela.
+pub fn candidatos_de_console(titulo: &str) -> Vec<String> {
+    candidatos_com(&nome_de_console(titulo), false)
+}
+
+/// O nome do cartão de um título de console: sem as etiquetas da frente e do fim, com o
+/// subtítulo, e com o artigo no lugar.
+pub fn nome_de_console(titulo: &str) -> String {
+    let sem_frente = sem_prefixo(titulo);
+    let nome = cortar(sem_frente.as_deref().unwrap_or(titulo), false);
+    artigo_na_frente(&nome).unwrap_or(nome)
+}
+
+/// "Legend of Zelda, The - Majora's Mask" -> "The Legend of Zelda - Majora's Mask". O artigo
+/// só volta para a frente quando fecha o nome ou a série: em "Fashion Show, The Snap" ele é
+/// o começo de outra coisa.
+pub fn artigo_na_frente(nome: &str) -> Option<String> {
+    const ARTIGOS: [&str; 14] = ["The", "A", "An", "Le", "La", "Les", "El", "Los", "Las", "Der", "Die", "Das", "Il", "O"];
+    let mut de = 0;
+    while let Some(at) = nome.get(de..)?.find(", ").map(|i| i + de) {
+        let resto = &nome[at + 2..];
+        for artigo in ARTIGOS {
+            let Some(depois) = resto.get(..artigo.len()).filter(|a| a.eq_ignore_ascii_case(artigo)).map(|_| &resto[artigo.len()..]) else { continue };
+            if at > 0 && (depois.is_empty() || depois.starts_with(" - ") || depois.starts_with(": ")) {
+                return Some(format!("{artigo} {}{depois}", &nome[..at]));
+            }
+        }
+        de = at + 2;
+    }
+    None
+}
+
+fn candidatos_com(titulo: &str, corta_traco: bool) -> Vec<String> {
     let mut saida: Vec<String> = Vec::new();
     // Colchete colado ("Deluxe Edition[All DLCs") e nome duplo ("RESIDENT EVIL 2 /
     // BIOHAZARD RE: 2") também acabam o nome, mas só depois de tentar sem cortar:
@@ -374,7 +412,8 @@ pub fn candidatos(titulo: &str) -> Vec<String> {
         let fim = [base.find('['), base.find(" / ")].into_iter().flatten().min().unwrap_or(base.len());
         base[..fim].trim().to_string()
     };
-    let bases = [cortar(titulo, false), cortar(titulo, true), cortado(cortar(titulo, false)), cortado(cortar(titulo, true))];
+    let mut bases = vec![cortar(titulo, false), cortar(titulo, true), cortado(cortar(titulo, false)), cortado(cortar(titulo, true))];
+    if !corta_traco { bases.truncate(3); bases.remove(1); }
     for base in bases {
         let curto = sem_versao(&base).map(str::to_string);
         let fase = curto.as_deref().and_then(sem_fase).map(str::to_string);
@@ -399,7 +438,7 @@ pub fn candidatos(titulo: &str) -> Vec<String> {
     if titulo.chars().count() <= 400 {
         let mut reserva: Vec<String> = Vec::new();
         if let Some(sem) = sem_prefixo(titulo) {
-            for forma in candidatos(&sem) {
+            for forma in candidatos_com(&sem, corta_traco) {
                 reserva.push(forma);
             }
         }

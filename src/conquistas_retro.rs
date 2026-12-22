@@ -163,6 +163,7 @@ fn ler_conquistas(corpo: &[u8], obtidas: &HashSet<u32>) -> Option<Vec<Achievemen
                 secret: false,
                 icon_url: if emblema.is_empty() { String::new() } else { format!("https://media.retroachievements.org/Badge/{emblema}.png") },
                 icon: -1,
+                raridade: None,
             })
         })
         .collect();

@@ -10,11 +10,30 @@ mod view;
 
 use crate::system_panel::{Action as PanelAction, Page, Row, Snapshot};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, process::{Child, Stdio}, sync::mpsc, thread::JoinHandle};
+use std::{path::PathBuf, process::{Child, ChildStdin, Stdio}, sync::{atomic::{AtomicBool, AtomicU32, Ordering}, mpsc}, thread::JoinHandle, time::{Duration, Instant}};
 use tokio::sync::mpsc as channel;
 use zeroize::{Zeroize, Zeroizing};
 
 const WS: &str = "wss://kessel-ws.parsec.app";
+/// Este PC está transmitindo (ver `prioridade::modo`).
+static TRANSMITINDO: AtomicBool = AtomicBool::new(false);
+/// O processo da sessão aberta num outro PC; 0 sem nenhuma.
+static CLIENTE: AtomicU32 = AtomicU32::new(0);
+pub fn transmitindo() -> bool { TRANSMITINDO.load(Ordering::Relaxed) }
+/// Transmitindo ou conectado a outro PC: reabrir o Tungsten derrubaria a sessão.
+pub fn em_uso() -> bool { transmitindo() || CLIENTE.load(Ordering::Relaxed) != 0 }
+/// A janela da sessão remota está na frente? O controle é dela, esteja em que tela estiver.
+pub fn janela_na_frente() -> bool {
+    let pid = CLIENTE.load(Ordering::Relaxed);
+    if pid == 0 { return false; }
+    let mut dono = 0u32;
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut dono));
+    }
+    dono == pid
+}
+
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,6 +48,8 @@ struct Config {
     keyboard: bool,
     mouse: bool,
     gamepad: bool,
+    /// A identidade do monitor (`monitors::Monitor::id`), e não o `\\.\DISPLAY1`: esse número
+    /// muda quando o PC reinicia ou uma tela é ligada, e a transmissão ia para outra tela.
     output: Option<String>,
     port: u16,
     guests: usize,
@@ -50,13 +71,43 @@ impl Config {
         self.port = self.port.clamp(1024, 65531);
         self.guests = self.guests.clamp(1, 4);
         self.name = self.name.chars().filter(|c| !c.is_control()).take(64).collect();
-        if self.name.trim().is_empty() { self.name = "Vitrine".into(); }
+        if self.name.trim().is_empty() { self.name = "Tungsten".into(); }
         if self.device_id.len() != 32 || !self.device_id.bytes().all(|c| c.is_ascii_hexdigit()) {
             use rand::RngCore;
             let mut bytes = [0u8; 16]; rand::thread_rng().fill_bytes(&mut bytes);
             self.device_id = bytes.iter().map(|b| format!("{b:02x}")).collect();
         }
     }
+}
+
+/// A tela escolhida, guardada por versões antigas como `\\.\DISPLAY1`, na identidade dela.
+fn tela_guardada(id: &str, telas: &[crate::monitors::Monitor]) -> String {
+    telas.iter().find(|m| m.gdi.eq_ignore_ascii_case(id)).map_or_else(|| id.to_owned(), |m| m.id.clone())
+}
+/// O nome que o lowlat usa agora para a tela escolhida; `None` é a principal.
+fn tela_para_transmitir(id: Option<&str>, telas: &[crate::monitors::Monitor]) -> Result<Option<String>> {
+    let Some(id) = id else { return Ok(None) };
+    crate::monitors::escolhida(telas, id).map(|i| &telas[i]).filter(|m| !m.ausente).map(|m| Some(m.gdi.clone()))
+        .ok_or_else(|| "A tela escolhida foi desconectada. Selecione outra tela.".into())
+}
+/// A tela depois da escolhida; depois da última, a principal (`None`).
+fn proxima_tela(id: Option<&str>, telas: &[crate::monitors::Monitor]) -> Option<String> {
+    match id.and_then(|id| crate::monitors::escolhida(telas, id)) {
+        Some(at) => telas.get(at + 1).map(|m| m.id.clone()),
+        None => telas.first().map(|m| m.id.clone()),
+    }
+}
+
+/// Onde a seleção fica quando a lista muda sozinha.
+/* NUNCA EM CIMA DE "PERMITIR". A linha escolhida some (o pedido expirou, o convidado saiu) e
+ * a seleção ia para a primeira da lista, que é onde o próximo pedido aparece: o A que a pessoa
+ * já ia apertando deixava um desconhecido entrar no PC. */
+pub fn selecao(antes: &[Row], depois: &[Row], sel: usize) -> usize {
+    let mesma = |chave: &str| depois.iter().position(|r| r.key == chave);
+    if let Some(i) = antes.get(sel).and_then(|r| mesma(&r.key)) { return i; }
+    // A vizinha que continua na lista, a de baixo primeiro; o pedido de acesso não serve.
+    let ficou = antes.iter().skip(sel + 1).chain(antes.iter().take(sel).rev()).filter(|r| !r.key.starts_with("approve:")).find_map(|r| mesma(&r.key));
+    ficou.or_else(|| depois.iter().position(|r| !r.key.starts_with("approve:"))).unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +118,17 @@ pub enum Action {
     /// Tratadas pela tela: área de transferência.
     CopyId(String), PasteId,
     InstallGamepad,
+    /// Um recado da tela (o ID foi copiado) na linha de mensagem.
+    Aviso(String),
+}
+/// O que a pessoa precisa saber mesmo com a página do jogo remoto fechada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Aviso {
+    /// Alguém pede para entrar: tem hora para responder.
+    Pedido(String),
+    Texto { titulo: String, texto: String },
+    /// A janela da sessão remota fechou: a dashboard volta para a frente.
+    SessaoAcabou,
 }
 pub struct Login {
     email: String,
@@ -105,23 +167,32 @@ enum Command { Action(Action), Login(Login), Close }
 pub struct Service {
     tx: channel::Sender<Command>,
     rx: mpsc::Receiver<Snapshot>,
+    avisos: mpsc::Receiver<Aviso>,
     worker: Option<JoinHandle<()>>,
 }
 impl Service {
-    pub fn start(fixture: bool) -> Self {
+    /// `janela`: a do Tungsten, para a sessão abrir na mesma tela.
+    pub fn start(fixture: bool, janela: isize) -> Self {
         let (tx, commands) = channel::channel(16);
         let (events, rx) = mpsc::channel();
+        let (avisar, avisos) = mpsc::channel();
         let worker = std::thread::Builder::new().name("jogo-remoto".into()).spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime.block_on(Manager::new(fixture).run(commands, events)),
+                Ok(runtime) => {
+                    runtime.block_on(Manager::new(fixture, janela, avisar).run(commands, events));
+                    // Uma tarefa que não termina (o instalador do driver esperando a pessoa) não
+                    // segura o fechamento do Tungsten.
+                    runtime.shutdown_background();
+                }
                 Err(e) => { let _ = events.send(offline(format!("Não foi possível iniciar o jogo remoto: {e}"))); crate::wake::notify(); }
             }
         }).ok();
-        Self { tx, rx, worker }
+        Self { tx, rx, avisos, worker }
     }
     pub fn send(&self, action: Action) -> bool { self.tx.try_send(Command::Action(action)).is_ok() }
     pub fn login(&self, login: Login) -> bool { self.tx.try_send(Command::Login(login)).is_ok() }
     pub fn poll(&self) -> Option<Snapshot> { self.rx.try_recv().ok() }
+    pub fn aviso(&self) -> Option<Aviso> { self.avisos.try_recv().ok() }
 }
 impl Drop for Service {
     fn drop(&mut self) {
@@ -140,16 +211,52 @@ fn offline(message: String) -> Snapshot {
 }
 pub fn initial_snapshot() -> Snapshot { offline("Jogue neste PC ou conecte a outro computador com o lowlat.".into()) }
 pub fn fixture_snapshot() -> Snapshot {
-    let mut m = Manager::new(true);
+    let mut m = Manager::new(true, 0, mpsc::channel().0);
     m.status = "Teste isolado: transmissão, rede e entrada física desligadas.".into();
     m.snapshot()
 }
 
 #[derive(Clone, Debug)]
-struct Guest { number: u32, name: String, latency: f32 }
+struct Guest {
+    number: u32,
+    name: String,
+    latency: f32,
+    /// A sessão está de pé (senão, ainda procura o caminho).
+    connected: bool,
+}
 #[derive(Clone, Debug)]
 struct Pending { id: String, name: String }
-enum HostEvent { Connecting, Online, Retrying, People(Vec<Guest>, Vec<Pending>), Stopped(Result<()>), Installed(Result<bool>) }
+enum HostEvent { Connecting, Online, Retrying, People(Vec<Guest>, Vec<Pending>), Stopped(Result<()>), Installed(Result<bool>),
+    Entrou(Result<account::Account>), Saiu(Result<()>), Lista(Result<Vec<account::Computer>>) }
+/// O que está sendo pedido ao Parsec agora, fora do laço: a resposta pode levar vinte segundos,
+/// e "Permitir", "Parar" e fechar o Tungsten não esperam por ela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pedindo { Conta, Lista }
+
+/// A sessão aberta num outro PC. Enquanto `vida` existir, ela continua (ver `client::main`).
+struct Sessao { child: Child, vida: Option<ChildStdin> }
+impl Sessao {
+    /// Pede para ela se despedir (sem isto o outro PC guardava o lugar, e as teclas apertadas,
+    /// por uns dois minutos) e só mata a que não terminar.
+    async fn encerrar(mut self) {
+        self.vida.take();
+        let limite = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < limite {
+            if !matches!(self.child.try_wait(), Ok(None)) { return; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let _ = self.child.kill(); let _ = self.child.wait();
+    }
+}
+/// O motivo que a sessão deixou escrito ao terminar.
+fn motivo_no_registro(log: &str) -> Option<String> {
+    log.lines().rev().find_map(|l| l.trim().strip_prefix("jogo remoto: ")).map(|m| m.trim().to_owned()).filter(|m| !m.is_empty())
+}
+/// As duas telas são a mesma? Publicar só o que mudou deixa a dashboard em repouso.
+fn igual(a: &Snapshot, b: &Snapshot) -> bool {
+    a.message == b.message && a.rows.len() == b.rows.len()
+        && a.rows.iter().zip(&b.rows).all(|(a, b)| a.key == b.key && a.label == b.label && a.detail == b.detail && a.enabled == b.enabled)
+}
 
 struct Manager {
     fixture: bool,
@@ -161,17 +268,26 @@ struct Manager {
     guests: Vec<Guest>,
     pending: Vec<Pending>,
     computers: Vec<account::Computer>,
-    client: Option<Child>,
+    client: Option<Sessao>,
     installing: bool,
     vigem: bool,
+    pedindo: Option<Pedindo>,
+    janela: isize,
+    avisos: mpsc::Sender<Aviso>,
+    publicado: Option<Snapshot>,
+    /// O nome da tela escolhida, lido quando ela muda (a lista de monitores não é de graça).
+    tela: String,
 }
 impl Manager {
-    fn new(fixture: bool) -> Self {
+    fn new(fixture: bool, janela: isize, avisos: mpsc::Sender<Aviso>) -> Self {
         let mut config = if fixture { Config::default() } else {
             crate::update_store::read_bounded(&directory().join("config.json"), 16384)
                 .ok().and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default()
         };
         config.validate();
+        let telas = if fixture { Vec::new() } else { crate::monitors::list() };
+        config.output = config.output.take().map(|id| tela_guardada(&id, &telas));
+        let tela = nome_da_tela(config.output.as_deref(), &telas);
         let saved = if fixture { Ok(None) } else { account::load() };
         let status = match &saved {
             Err(_) => "A sessão salva não abriu. Entre novamente na sua conta Parsec.".into(),
@@ -180,20 +296,26 @@ impl Manager {
         };
         Self { fixture, config, account: saved.ok().flatten(), status, host: None, stopping: false,
             guests: Vec::new(), pending: Vec::new(), computers: Vec::new(), client: None,
-            installing: false, vigem: !fixture && deps::vigem_installed() }
+            installing: false, vigem: !fixture && deps::vigem_installed(),
+            pedindo: None, janela, avisos, publicado: None, tela }
     }
+    fn conectados(&self) -> usize { self.guests.iter().filter(|g| g.connected).count() }
+    fn disponivel(&self) -> String { format!("{} disponível no Parsec. {} convidado(s) conectado(s).", self.config.name, self.conectados()) }
+    fn avisar(&self, aviso: Aviso) { let _ = self.avisos.send(aviso); }
     fn snapshot(&self) -> Snapshot {
         let active = self.host.is_some();
         let signed = self.account.is_some();
         let editable = !active && self.client.is_none();
+        let conta = self.pedindo == Some(Pedindo::Conta);
+        let livre = self.pedindo.is_none();
         let mut rows = vec![
-            row("login", self.account.as_ref().map_or("Entrar no Parsec".into(), |a| format!("Conta: {}", a.name)), "E-mail, senha e código de dois fatores. Só a sessão fica guardada, protegida pelo Windows.", Action::Login, editable),
+            row("login", self.account.as_ref().map_or("Entrar no Parsec".into(), |a| format!("Conta: {}", a.name)), "E-mail, senha e código de dois fatores. Só a sessão fica guardada, protegida pelo Windows.", Action::Login, editable && livre),
             row("host", if active { "Parar transmissão" } else { "Transmitir este PC" },
                 format!("{} · UDP {} a {} · até {} convidados", self.config.name, self.config.port, self.config.port + 3, self.config.guests),
-                if active { Action::Stop } else { Action::Start }, signed && !self.stopping && self.client.is_none()),
-            row("connect-copied", "Conectar ao ID copiado", "Copie o ID que o seu amigo mandou e escolha esta opção.", Action::PasteId, signed && self.client.is_none() && !active),
-            row("computers", "Computadores da conta", "Atualiza a lista de PCs disponíveis no Parsec.", Action::Computers, signed && self.client.is_none()),
-            row("connect", "Conectar pelo ID do computador", "Digite o peer ID do outro PC. A sessão abre em uma janela nativa do Tungsten.", Action::ConnectId, signed && self.client.is_none() && !active),
+                if active { Action::Stop } else { Action::Start }, signed && !conta && !self.stopping && self.client.is_none()),
+            row("connect-copied", "Conectar ao ID copiado", "Copie o ID que o seu amigo mandou e escolha esta opção.", Action::PasteId, signed && !conta && self.client.is_none() && !active),
+            row("computers", "Computadores da conta", "Atualiza a lista de PCs disponíveis no Parsec.", Action::Computers, signed && livre && self.client.is_none()),
+            row("connect", "Conectar pelo ID do computador", "Digite o peer ID do outro PC. A sessão abre em uma janela nativa do Tungsten.", Action::ConnectId, signed && !conta && self.client.is_none() && !active),
         ];
         if let Some(peer) = self.account.as_ref().and_then(|a| a.peer.clone()) {
             rows.insert(2, row("my-id", format!("ID deste PC: {peer}"), "Copia o ID. Mande para quem vai se conectar; você aprova cada pedido aqui.", Action::CopyId(peer), true));
@@ -204,10 +326,10 @@ impl Manager {
             rows.insert(0, row(format!("approve:{}", pending.id), format!("Permitir {}", pending.name), "Compartilha tela, som e as entradas habilitadas abaixo durante esta sessão.", Action::Approve(pending.id.clone()), true));
         }
         for guest in &self.guests {
-            rows.push(row(format!("guest:{}", guest.number), format!("Desconectar {}", guest.name), format!("Conectado · ida e volta {:.1} ms", guest.latency), Action::Kick(guest.number), true));
+            rows.push(row(format!("guest:{}", guest.number), format!("Desconectar {}", guest.name), if guest.connected { format!("Conectado · ida e volta {:.1} ms", guest.latency) } else { "Conectando…".into() }, Action::Kick(guest.number), true));
         }
         for pc in &self.computers {
-            rows.push(row(format!("pc:{}", pc.peer), format!("Conectar a {}", pc.name), format!("ID {}", pc.peer), Action::Connect(pc.peer.clone()), !active && self.client.is_none()));
+            rows.push(row(format!("pc:{}", pc.peer), format!("Conectar a {}", pc.name), format!("ID {}", pc.peer), Action::Connect(pc.peer.clone()), !conta && !active && self.client.is_none()));
         }
         let on = |v| if v { "Ligado" } else { "Desligado" };
         rows.extend([
@@ -220,12 +342,22 @@ impl Manager {
             row("gamepad", format!("Controle remoto: {}", on(self.config.gamepad)), if self.vigem { "Controles dos convidados aparecem como controles de Xbox neste PC." } else { "Sem o ViGEmBus, controles dos convidados são recusados. Instale abaixo." }, Action::Gamepad, editable),
             row("vigem", if self.installing { "Instalando ViGEmBus…".into() } else if self.vigem { "ViGEmBus instalado".to_owned() } else { "Instalar ViGEmBus (controles)".into() },
                 "Driver oficial da Nefarius, v1.22.0, conferido por SHA-256. O Windows pede permissão de administrador.", Action::InstallGamepad, !self.vigem && !self.installing),
-            row("output", format!("Tela: {}", self.config.output.as_deref().unwrap_or("principal")), "A percorre as telas conectadas. Compartilha apenas a tela escolhida.", Action::Output, editable),
+            row("output", format!("Tela: {}", self.tela), "A percorre as telas conectadas. Compartilha apenas a tela escolhida.", Action::Output, editable),
         ]);
-        if signed { rows.push(row("logout", "Sair da conta Parsec", "Revoga a sessão e apaga a credencial local. Pare as conexões antes.", Action::Logout, editable)); }
+        if signed { rows.push(row("logout", "Sair da conta Parsec", "Revoga a sessão e apaga a credencial local. Pare as conexões antes.", Action::Logout, editable && livre)); }
         Snapshot { page: Page::Remote, rows, message: self.status.clone(), ..Default::default() }
     }
-    fn publish(&self, events: &mpsc::Sender<Snapshot>) { let _ = events.send(self.snapshot()); crate::wake::notify(); }
+    fn publish(&mut self, events: &mpsc::Sender<Snapshot>) {
+        let agora = self.snapshot();
+        if self.publicado.as_ref().is_some_and(|p| igual(p, &agora)) { return; }
+        let _ = events.send(agora.clone()); self.publicado = Some(agora);
+        crate::wake::notify();
+    }
+    /// Diz ao resto do Tungsten que há transmissão ou sessão (`transmitindo`, `em_uso`).
+    fn marcar(&self) {
+        TRANSMITINDO.store(self.host.is_some(), Ordering::Relaxed);
+        CLIENTE.store(self.client.as_ref().map_or(0, |c| c.child.id()), Ordering::Relaxed);
+    }
     fn save_config(&self) -> Result<()> {
         if self.fixture { return Ok(()); }
         std::fs::create_dir_all(directory()).map_err(|e| e.to_string())?;
@@ -243,64 +375,104 @@ impl Manager {
                     Some(Command::Login(login)) => {
                         if self.host.is_some() || self.client.is_some() { self.status = "Pare as conexões antes de trocar de conta.".into(); }
                         else if self.fixture { self.status = "Teste: login não enviado.".into(); }
+                        else if self.pedindo.is_some() { self.status = "O Parsec ainda está respondendo ao pedido anterior.".into(); }
                         else {
-                            self.status = "Entrando no Parsec…".into(); self.publish(&events);
-                            match account::login(login).await {
-                                Ok(account) => { self.account = Some(account); self.status = "Conta conectada. A transmissão continua desligada.".into(); }
-                                Err(error) => self.status = error,
-                            }
+                            self.pedindo = Some(Pedindo::Conta); self.status = "Entrando no Parsec…".into();
+                            let tx = host_tx.clone();
+                            tokio::spawn(async move { let _ = tx.send(HostEvent::Entrou(account::login(login).await)); });
                         }
                     }
                     Some(Command::Close) | None => break,
                 },
-                Some(event) = host_events.recv() => match event {
-                    HostEvent::Connecting => self.status = "Conectando o host ao Parsec…".into(),
-                    HostEvent::Online => self.status = format!("{} disponível no Parsec. {} convidado(s) conectado(s).", self.config.name, self.guests.len()),
-                    HostEvent::Retrying => self.status = "Sinalização indisponível; tentando novamente. Sessões já conectadas continuam.".into(),
-                    HostEvent::People(guests, pending) => {
-                        // A linha de status dizia "0 convidado(s)" para sempre: só era escrita ao ficar disponível.
-                        let antes = self.guests.len();
-                        self.guests = guests; self.pending = pending;
-                        if self.guests.len() != antes && self.host.is_some() && !self.stopping {
-                            self.status = format!("{} disponível no Parsec. {} convidado(s) conectado(s).", self.config.name, self.guests.len());
-                        }
-                    }
-                    HostEvent::Installed(result) => {
-                        self.installing = false; self.vigem = deps::vigem_installed();
-                        self.status = match result {
-                            Ok(true) => "ViGEmBus instalado. Reinicie o Windows para concluir.".into(),
-                            Ok(false) => "ViGEmBus pronto: controles dos convidados funcionam neste PC.".into(),
-                            Err(error) => error,
-                        };
-                    }
-                    HostEvent::Stopped(result) => {
-                        self.host.take(); self.stopping = false; self.guests.clear(); self.pending.clear();
-                        self.status = result.err().unwrap_or_else(|| "Transmissão encerrada.".into());
-                    }
-                },
-                _ = tokio::time::sleep(std::time::Duration::from_millis(500)), if self.client.is_some() => {
-                    if let Some(child) = self.client.as_mut() {
-                        if let Ok(Some(code)) = child.try_wait() {
-                            self.client.take();
-                            self.status = if code.success() { "Sessão remota encerrada.".into() } else { format!("A conexão remota terminou ({code}). Consulte remote-play/client.log.") };
-                        }
+                Some(event) = host_events.recv() => self.evento(event),
+                _ = tokio::time::sleep(Duration::from_millis(500)), if self.client.is_some() => {
+                    if let Some(Ok(Some(code))) = self.client.as_mut().map(|c| c.child.try_wait()) {
+                        self.client.take();
+                        let motivo = std::fs::read(directory().join("client.log")).ok().and_then(|b| motivo_no_registro(&String::from_utf8_lossy(&b)));
+                        self.status = if code.success() { "Sessão remota encerrada.".into() } else { motivo.unwrap_or_else(|| format!("A sessão remota fechou por uma falha ({code}).")) };
+                        self.avisar(Aviso::SessaoAcabou);
                     }
                 }
             }
+            self.marcar();
             self.publish(&events);
         }
         if let Some(host) = self.host.take() { host.close().await; }
-        self.disconnect();
+        if let Some(sessao) = self.client.take() { sessao.encerrar().await; }
+        self.marcar();
+    }
+    /// O que chegou das tarefas: a transmissão, o instalador e as respostas do Parsec.
+    fn evento(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::Connecting => self.status = "Conectando o host ao Parsec…".into(),
+            HostEvent::Online => self.status = self.disponivel(),
+            HostEvent::Retrying => self.status = "Sinalização indisponível; tentando novamente. Sessões já conectadas continuam.".into(),
+            HostEvent::People(guests, pending) => {
+                let antes = self.conectados();
+                for novo in pending.iter().filter(|p| !self.pending.iter().any(|v| v.id == p.id)) { self.avisar(Aviso::Pedido(novo.name.clone())); }
+                for g in guests.iter().filter(|g| g.connected && !self.guests.iter().any(|v| v.number == g.number && v.name == g.name && v.connected)) {
+                    self.avisar(Aviso::Texto { titulo: format!("{} entrou neste PC", g.name), texto: "Está vendo a tela pelo jogo remoto.".into() });
+                }
+                self.guests = guests; self.pending = pending;
+                // A linha de status dizia "0 convidado(s)" para sempre: só era escrita ao ficar disponível.
+                if self.conectados() != antes && self.host.is_some() && !self.stopping { self.status = self.disponivel(); }
+            }
+            HostEvent::Installed(result) => {
+                self.installing = false; self.vigem = deps::vigem_installed();
+                self.status = match result {
+                    Ok(true) => "ViGEmBus instalado. Reinicie o Windows para concluir.".into(),
+                    Ok(false) => "ViGEmBus pronto: controles dos convidados funcionam neste PC.".into(),
+                    Err(error) => error,
+                };
+            }
+            HostEvent::Stopped(result) => {
+                self.host.take(); self.stopping = false; self.guests.clear(); self.pending.clear();
+                if let Err(erro) = &result { self.avisar(Aviso::Texto { titulo: "A transmissão parou".into(), texto: erro.clone() }); }
+                self.status = result.err().unwrap_or_else(|| "Transmissão encerrada.".into());
+            }
+            HostEvent::Entrou(result) => {
+                self.pedindo = None;
+                match result {
+                    // Os computadores da lista eram da conta de antes.
+                    Ok(account) => { self.account = Some(account); self.computers.clear(); self.status = "Conta conectada. A transmissão continua desligada.".into(); }
+                    Err(error) => self.status = error,
+                }
+            }
+            HostEvent::Saiu(result) => {
+                self.pedindo = None;
+                match result {
+                    Ok(()) => { self.account.take(); self.computers.clear(); self.status = "Conta desconectada.".into(); }
+                    Err(error) => self.status = error,
+                }
+            }
+            HostEvent::Lista(result) => {
+                self.pedindo = None;
+                match result {
+                    Ok(mut computers) => {
+                        // Este PC também está na lista da conta: conectar a si mesmo não existe.
+                        let meu = self.account.as_ref().and_then(|a| a.peer.clone());
+                        computers.retain(|pc| Some(&pc.peer) != meu.as_ref());
+                        self.computers = computers;
+                        self.status = format!("{} computador(es) disponível(is).", self.computers.len());
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+        }
     }
     async fn action(&mut self, action: Action, host_events: &channel::UnboundedSender<HostEvent>) -> Result<()> {
         if self.fixture { self.status = "Teste isolado: nenhuma conexão ou configuração foi alterada.".into(); return Ok(()); }
         match action {
             Action::Refresh => {}
+            Action::Aviso(texto) => self.status = texto,
             Action::Start => {
                 if self.host.is_some() || self.client.is_some() { return Err("Já existe uma conexão ativa.".into()); }
+                if self.pedindo == Some(Pedindo::Conta) { return Err("Espere a troca de conta terminar.".into()); }
                 let account = self.account.as_ref().ok_or("Entre na sua conta Parsec primeiro.")?;
                 self.save_config()?;
-                self.host = Some(host::Handle::start(self.config.clone(), account.token.clone(), host_events.clone()));
+                let mut config = self.config.clone();
+                config.output = tela_para_transmitir(config.output.as_deref(), &crate::monitors::list())?;
+                self.host = Some(host::Handle::start(config, account.token.clone(), host_events.clone()));
                 self.status = "Iniciando a transmissão…".into();
             }
             Action::Stop => {
@@ -311,15 +483,22 @@ impl Manager {
             Action::Kick(number) => if let Some(host) = &self.host { host.send(host::Command::Kick(number))?; },
             Action::Computers => {
                 let account = self.account.as_ref().ok_or("Entre na sua conta Parsec primeiro.")?;
-                self.computers = account::computers(&account.token).await?;
-                self.status = format!("{} computador(es) disponível(is).", self.computers.len());
+                if self.pedindo.is_some() { return Err("O Parsec ainda está respondendo ao pedido anterior.".into()); }
+                let (token, tx) = (account.token.clone(), host_events.clone());
+                self.pedindo = Some(Pedindo::Lista); self.status = "Buscando os computadores da conta…".into();
+                tokio::spawn(async move { let _ = tx.send(HostEvent::Lista(account::computers(&token).await)); });
             }
             Action::Connect(peer) => self.connect(&peer)?,
-            Action::Disconnect => { self.disconnect(); self.status = "Sessão remota encerrada.".into(); }
+            Action::Disconnect => if let Some(sessao) = self.client.take() {
+                sessao.encerrar().await; self.status = "Sessão remota encerrada.".into(); self.avisar(Aviso::SessaoAcabou);
+            },
             Action::Logout => {
                 if self.host.is_some() || self.client.is_some() { return Err("Pare as conexões antes de sair da conta.".into()); }
-                if let Some(account) = &self.account { account::logout(&account.token).await?; }
-                self.account.take(); self.computers.clear(); self.status = "Conta desconectada.".into();
+                if self.pedindo.is_some() { return Err("O Parsec ainda está respondendo ao pedido anterior.".into()); }
+                let Some(account) = &self.account else { return Ok(()) };
+                let (token, tx) = (account.token.clone(), host_events.clone());
+                self.pedindo = Some(Pedindo::Conta); self.status = "Saindo da conta…".into();
+                tokio::spawn(async move { let _ = tx.send(HostEvent::Saiu(account::logout(&token).await)); });
             }
             Action::InstallGamepad => {
                 if self.installing || self.vigem { return Ok(()); }
@@ -340,15 +519,13 @@ impl Manager {
                     Action::Mouse => self.config.mouse = !self.config.mouse,
                     Action::Gamepad => self.config.gamepad = !self.config.gamepad,
                     Action::Output => {
-                        let outputs = lowlat_host::display::Display::outputs();
-                        self.config.output = match self.config.output.as_ref().and_then(|id| outputs.iter().position(|o| &o.id == id)) {
-                            Some(at) => outputs.get(at + 1).map(|o| o.id.clone()),
-                            None => outputs.first().map(|o| o.id.clone()),
-                        };
+                        let telas = crate::monitors::list();
+                        self.config.output = proxima_tela(self.config.output.as_deref(), &telas);
+                        self.tela = nome_da_tela(self.config.output.as_deref(), &telas);
                     }
                     _ => return Ok(()),
                 }
-                if let Err(error) = self.save_config() { self.config = previous; return Err(error); }
+                if let Err(error) = self.save_config() { self.tela = nome_da_tela(previous.output.as_deref(), &crate::monitors::list()); self.config = previous; return Err(error); }
                 self.status = "Configuração salva para a próxima conexão.".into();
             }
         }
@@ -360,20 +537,38 @@ impl Manager {
         let peer = peer.trim();
         if !valid_peer(peer) { return Err("ID de computador inválido.".into()); }
         let account = self.account.as_ref().ok_or("Entre na sua conta Parsec primeiro.")?;
+        if self.pedindo == Some(Pedindo::Conta) { return Err("Espere a troca de conta terminar.".into()); }
+        if account.peer.as_deref() == Some(peer) { return Err("Este é o ID deste PC. Peça o ID do outro computador.".into()); }
+        let tela = centro_da_janela(self.janela);
         std::fs::create_dir_all(directory()).map_err(|e| e.to_string())?;
         let log = std::fs::File::create(directory().join("client.log")).map_err(|e| e.to_string())?;
-        let request = Zeroizing::new(serde_json::to_string(&client::Request { session: account.token.to_string(), peer: peer.into(), hevc: self.config.hevc }).map_err(|e| e.to_string())?);
+        let mut request = Zeroizing::new(serde_json::to_string(&client::Request { session: account.token.to_string(), peer: peer.into(), hevc: self.config.hevc, tela }).map_err(|e| e.to_string())?);
+        request.push('\n');
+        // A dashboard tranca a frente (`foco_trava`): sem isto a sessão abria atrás dela.
+        crate::foco_trava::liberar();
         let mut child = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .arg("--remote-client").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(log).creation_flags(0x08000000)
             .spawn().map_err(|e| format!("Não foi possível abrir a sessão: {e}"))?;
-        let sent = child.stdin.take().ok_or("Pipe do cliente indisponível".to_owned()).and_then(|mut input| input.write_all(request.as_bytes()).map_err(|e| e.to_string()));
-        if let Err(error) = sent { let _ = child.kill(); let _ = child.wait(); return Err(error); }
-        self.client = Some(child); self.status = format!("Sessão com {peer} aberta. Alt+F4 desconecta; Ctrl+Shift+F alterna tela cheia.");
+        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()); }
+        let sent = child.stdin.take().ok_or("Pipe do cliente indisponível".to_owned()).and_then(|mut input| input.write_all(request.as_bytes()).and_then(|()| input.flush()).map(|()| input).map_err(|e| e.to_string()));
+        let vida = match sent { Ok(vida) => Some(vida), Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error); } };
+        self.client = Some(Sessao { child, vida });
+        self.status = format!("Sessão com {peer} aberta. Para sair, segure View + Menu por 1 segundo ou use Alt+F4; Ctrl+Shift+F alterna a tela cheia.");
         Ok(())
     }
-    fn disconnect(&mut self) {
-        if let Some(mut child) = self.client.take() { let _ = child.kill(); let _ = child.wait(); }
+}
+/// O nome da tela que será transmitida, para a linha dela.
+fn nome_da_tela(id: Option<&str>, telas: &[crate::monitors::Monitor]) -> String {
+    match id {
+        None => "principal".into(),
+        Some(id) => crate::monitors::escolhida(telas, id).map_or_else(|| "desconectada".into(), |i| telas[i].name.clone()),
     }
+}
+/// Um ponto da tela em que a janela está; (0, 0), que é a principal, sem ela.
+fn centro_da_janela(janela: isize) -> (i32, i32) {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    let lida = janela != 0 && unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(windows::Win32::Foundation::HWND(janela as *mut _), &mut r) }.is_ok();
+    if lida { ((r.left + r.right) / 2, (r.top + r.bottom) / 2) } else { (0, 0) }
 }
 fn next(values: &[u32], current: u32) -> u32 { values[(values.iter().position(|v| *v == current).unwrap_or(0) + 1) % values.len()] }
 fn valid_peer(peer: &str) -> bool { !peer.is_empty() && peer.len() <= 128 && peer.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b)) }
@@ -389,6 +584,99 @@ mod tests {
         let mut c = Config { bitrate: 0, fps: u32::MAX, port: u16::MAX, guests: usize::MAX, ..Default::default() };
         c.validate(); let id = c.device_id.clone(); c.validate();
         assert_eq!((c.bitrate,c.fps,c.port,c.guests), (5,60,65531,4)); assert_eq!(id,c.device_id);
+    }
+    fn gerente() -> (Manager, mpsc::Receiver<Aviso>) { let (tx, rx) = mpsc::channel(); (Manager::new(true, 0, tx), rx) }
+    fn linhas(chaves: &[&str]) -> Vec<Row> { chaves.iter().map(|k| row(*k, *k, "", Action::Refresh, true)).collect() }
+    fn tela(id: &str, gdi: &str) -> crate::monitors::Monitor {
+        crate::monitors::Monitor { id: id.into(), name: format!("Tela {id}"), gdi: gdi.into(), rect: Default::default(), hz: 60, primary: false, ausente: false, iguais: Vec::new() }
+    }
+    #[test]
+    fn a_selecao_nunca_cai_em_permitir() {
+        let antes = linhas(&["approve:1","reject:1","login","host"]);
+        // O pedido expirou com a seleção em "Recusar", e outro chegou no lugar.
+        let depois = linhas(&["approve:2","reject:2","login","host"]);
+        assert_eq!(selecao(&antes, &depois, 1), 2, "a vizinha que ficou, e não o pedido novo");
+        assert_eq!(selecao(&antes, &depois, 0), 2);
+        assert_eq!(selecao(&antes, &depois, 3), 3, "a mesma linha, onde ela estiver");
+        assert_eq!(selecao(&linhas(&["a"]), &linhas(&["approve:2","reject:2"]), 0), 1);
+        assert_eq!(selecao(&[], &linhas(&["login","host"]), 0), 0);
+        assert_eq!(selecao(&antes, &[], 2), 0);
+    }
+    #[test]
+    fn a_tela_escolhida_e_a_mesma_depois_de_reiniciar() {
+        let hoje = [tela("TV", r"\\.\DISPLAY1"), tela("MESA", r"\\.\DISPLAY2")];
+        assert_eq!(tela_guardada(r"\\.\DISPLAY2", &hoje), "MESA", "a escolha das versões antigas vira a identidade");
+        assert_eq!(tela_guardada("MESA", &hoje), "MESA");
+        // O Windows trocou os números.
+        let amanha = [tela("MESA", r"\\.\DISPLAY1"), tela("TV", r"\\.\DISPLAY2")];
+        assert_eq!(tela_para_transmitir(Some("MESA"), &amanha).unwrap().as_deref(), Some(r"\\.\DISPLAY1"));
+        assert_eq!(tela_para_transmitir(None, &amanha).unwrap(), None);
+        assert!(tela_para_transmitir(Some("SUMIU"), &amanha).is_err());
+        assert_eq!(proxima_tela(None, &hoje).as_deref(), Some("TV"));
+        assert_eq!(proxima_tela(Some("TV"), &hoje).as_deref(), Some("MESA"));
+        assert_eq!(proxima_tela(Some("MESA"), &hoje), None, "depois da última, a principal");
+        assert_eq!((nome_da_tela(None, &hoje), nome_da_tela(Some("SUMIU"), &hoje)), ("principal".into(), "desconectada".into()));
+    }
+    #[test]
+    fn o_pedido_de_acesso_avisa_uma_vez_e_quem_ainda_conecta_nao_conta() {
+        let (mut m, avisos) = gerente();
+        let pessoas = |connected| vec![Guest { number: 1, name: "Bia".into(), latency: 0., connected }];
+        let pedido = || vec![Pending { id: "x".into(), name: "Ana".into() }];
+        m.evento(HostEvent::People(pessoas(false), pedido()));
+        m.evento(HostEvent::People(pessoas(false), pedido()));
+        assert_eq!(avisos.try_iter().collect::<Vec<_>>(), [Aviso::Pedido("Ana".into())]);
+        assert_eq!(m.conectados(), 0);
+        assert!(m.snapshot().rows.iter().any(|r| r.key == "guest:1" && r.detail == "Conectando…"));
+        m.evento(HostEvent::People(pessoas(true), Vec::new()));
+        assert_eq!(m.conectados(), 1);
+        assert!(matches!(&avisos.try_iter().collect::<Vec<_>>()[..], [Aviso::Texto { titulo, .. }] if titulo.contains("Bia")));
+        m.evento(HostEvent::Stopped(Err("caiu".into())));
+        assert_eq!(m.status, "caiu"); assert_eq!(avisos.try_iter().count(), 1);
+    }
+    #[test]
+    fn trocar_de_conta_esquece_os_computadores_da_outra() {
+        let (mut m, _avisos) = gerente();
+        let pc = |p: &str| account::Computer { peer: p.into(), name: p.into() };
+        m.account = Some(account::Account { token: Zeroizing::new("t".into()), name: "a".into(), peer: Some("eu".into()) });
+        m.pedindo = Some(Pedindo::Lista);
+        m.evento(HostEvent::Lista(Ok(vec![pc("eu"), pc("sala")])));
+        assert_eq!(m.computers.iter().map(|c| c.peer.as_str()).collect::<Vec<_>>(), ["sala"], "este PC não entra na própria lista");
+        assert!(m.connect("eu").unwrap_err().contains("deste PC"));
+        m.pedindo = Some(Pedindo::Conta);
+        assert!(m.snapshot().rows.iter().filter(|r| ["login","host","logout","pc:sala"].contains(&r.key.as_str())).all(|r| !r.enabled));
+        m.evento(HostEvent::Entrou(Ok(account::Account { token: Zeroizing::new("t2".into()), name: "b".into(), peer: None })));
+        assert!(m.computers.is_empty() && m.pedindo.is_none());
+    }
+    #[test]
+    fn a_tela_so_e_publicada_quando_muda() {
+        let (mut m, _avisos) = gerente();
+        let (tx, rx) = mpsc::channel();
+        m.publish(&tx); m.publish(&tx);
+        assert_eq!(rx.try_iter().count(), 1);
+        m.status = "outra".into(); m.publish(&tx);
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+    #[test]
+    fn o_motivo_da_sessao_vem_do_registro() {
+        assert_eq!(motivo_no_registro("remote-audio: x\r\njogo remoto: O outro PC recusou.\r\n").as_deref(), Some("O outro PC recusou."));
+        assert_eq!(motivo_no_registro("nada\n"), None);
+    }
+    /// Uma sessão que lê o pipe até o fim termina sozinha; a que não liga é morta no prazo.
+    #[test]
+    fn a_sessao_termina_quando_o_pipe_fecha() {
+        let abrir = |programa: &str, args: &[&str]| {
+            use std::os::windows::process::CommandExt;
+            let mut child = std::process::Command::new(programa).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x08000000).spawn().unwrap();
+            let vida = child.stdin.take(); Sessao { child, vida }
+        };
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let t = Instant::now();
+            abrir("findstr", &["x"]).encerrar().await;
+            assert!(t.elapsed() < Duration::from_millis(2500), "saiu sozinha, sem esperar o prazo");
+            let t = Instant::now();
+            abrir("ping", &["-n", "30", "127.0.0.1"]).encerrar().await;
+            assert!(t.elapsed() < Duration::from_secs(8));
+        });
     }
     #[test]
     fn login_cancel_drops_password_and_second_factor_is_optional() {

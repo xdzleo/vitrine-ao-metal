@@ -130,7 +130,7 @@ impl Service {
                         if active.take().is_some() { let _ = events.send(Event::Ended); }
                         sem_foco = crate::jogo_sem_foco::Sessao::default();
                         waiting_second=None;last_launcher=None;
-                        let _=events.send(Event::Preparing(game.name.clone(),launch_deadline(game.steam_id).as_secs() as u8));
+                        let _=events.send(Event::Preparing(game.name.clone(),launch_deadline(&game).as_secs() as u8));
                         /* REPACK COM GOLDBERG SEM LISTA DE CONQUISTAS: escrever a lista
                          * ANTES de abrir, porque o emulador só a lê ao iniciar. */
                         let exe=Path::new(&game.target);
@@ -142,7 +142,7 @@ impl Service {
                          * salva vira a da tela (ver `tela_cheia`). */
                         if crate::tela_cheia::ligada() && !game.target.starts_with(crate::emulators::PREFIX) {
                             let alvo=exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe")).then(||exe.to_path_buf());
-                            let raiz=if game.steam_id!=0{crate::installed::steam_games().into_iter().find(|g|g.app_id==game.steam_id).map(|g|g.install_dir)}
+                            let raiz=if pela_loja(&game){pasta_da_loja(game.steam_id,&game.target)}
                                 else{alvo.as_deref().map(crate::tela_cheia::raiz_do_exe)};
                             if let Some(raiz)=raiz{
                                 crate::tela_cheia::preparar(&raiz,alvo.as_deref(),crate::tela_cheia::nativa());
@@ -329,14 +329,22 @@ impl Process {
 /// o anti-cheat, e nada disso é um launcher desta tentativa para fechar — o
 /// cliente é compartilhado. Com quinze, a sessão desistia de jogos que ainda
 /// abriam; o jogo chegava sem dono e a Vitrine o tratava como janela estranha.
-fn launch_deadline(steam_id: u32) -> Duration {
-    Duration::from_secs(if steam_id != 0 { 90 } else { 15 })
+/// O da Epic também: o cliente dela abre, entra na conta e confere a nuvem antes do jogo.
+fn launch_deadline(game: &Game) -> Duration {
+    Duration::from_secs(if pela_loja(game) { 90 } else { 15 })
+}
+/// Quem abre o jogo é o cliente da loja: o processo dele não é o do jogo, que é achado pela pasta.
+fn pela_loja(game: &Game) -> bool {
+    game.steam_id != 0 || crate::lojas_pc::e_epic(&game.target)
+}
+fn pasta_da_loja(steam_id: u32, target: &str) -> Option<PathBuf> {
+    if steam_id != 0 { crate::installed::steam_games().into_iter().find(|g| g.app_id == steam_id).map(|g| g.install_dir) } else { crate::lojas_pc::pasta(target) }
 }
 /// `waiting` é de onde o prazo de abertura conta: recomeça enquanto um launcher
 /// visível espera a pessoa (Batman: Arkham, configurações antes do Play).
 struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, waiting:Instant, started:bool, counted:Instant }
 impl Session {
-    fn deadline(&self) -> Duration { launch_deadline(self.game.steam_id) }
+    fn deadline(&self) -> Duration { launch_deadline(&self.game) }
     fn launcher(&self)->Option<crate::bridge_model::Target>{
         struct Visit<'a>{processes:&'a[Process],found:Option<crate::bridge_model::Target>}
         unsafe extern "system" fn visit(hwnd:HWND,data:LPARAM)->BOOL{
@@ -385,14 +393,14 @@ impl Session {
             (p.alive()&&process_times(&p)?.0==identity.created&&p.path()?==identity.exe).then_some(p)
         }).collect();
         if !processes.iter().any(is_game_process){return None;}
-        let root=if saved.steam_id!=0{crate::installed::steam_games().into_iter().find(|g|g.app_id==saved.steam_id).map(|g|g.install_dir)}else{None};
+        let root=pasta_da_loja(saved.steam_id,&saved.target);
         Some(Self{game:Game{target:saved.target.clone(),name:saved.name.clone(),steam_id:saved.steam_id,xbox_id:saved.xbox_id,..Default::default()},
             root,processes,last_alive:Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:true,counted:Instant::now()})
     }
     fn launch(game: Game) -> Result<Self, String> {
-        let root = if game.steam_id != 0 {
-            Some(crate::installed::steam_games().into_iter().find(|g| g.app_id == game.steam_id)
-                .ok_or("A instalacao desse jogo nao foi encontrada na Steam")?.install_dir)
+        let root = if pela_loja(&game) {
+            Some(pasta_da_loja(game.steam_id, &game.target)
+                .ok_or(if game.steam_id != 0 { "A instalacao desse jogo nao foi encontrada na Steam" } else { "A instalação desse jogo não foi encontrada na Epic" })?)
         } else {
             None // Local targets are tracked by returned handle, never by a broad folder.
         };
@@ -400,7 +408,7 @@ impl Session {
         let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:false,counted:Instant::now() };
         // Steam's returned process is the client or a temporary launcher, never the game.
         if !handle.is_invalid() {
-            if session.game.steam_id == 0 {
+            if !pela_loja(&session.game) {
                 session.processes.push(Process::from_handle(handle,unsafe{GetProcessId(handle)}));
             } else { unsafe { let _ = CloseHandle(handle); } }
         }
@@ -487,6 +495,8 @@ const NAO_E_JOGO: &[&str] = &[
     "explorer.exe", "applicationframehost.exe", "textinputhost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
     "shellexperiencehost.exe", "lockapp.exe", "dwm.exe", "code.exe", "ms-teams.exe", "whatsapp.exe", "windowsterminal.exe",
     "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "taskmgr.exe", "parsecd.exe", "moonlight.exe",
+    // Do Xbox no Windows: ficavam horas como "jogo aberto", e o de verdade não era visto.
+    "gamingservicesui.exe", "xboxgamebarwidgets.exe", "xboxpcapp.exe", "xboxapp.exe", "gamebar.exe", "gamebarftserver.exe",
 ];
 const APIS_3D: &[&str] = &["d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "d3d12.dll", "vulkan-1.dll", "opengl32.dll"];
 
@@ -497,6 +507,7 @@ fn raizes_de_jogos() -> Vec<PathBuf> {
     if let Some(root) = crate::installed::steam_root() {
         r.extend(crate::installed::steam_libraries(&root).into_iter().map(|l| l.join("common")));
     }
+    r.extend(crate::lojas_pc::jogos().into_iter().map(|g| g.install_dir));
     for letra in ['C', 'D', 'E', 'F'] { r.push(PathBuf::from(format!("{letra}:\\XboxGames"))); }
     r
 }
@@ -539,7 +550,7 @@ fn e_jogo(c: &Candidata, eu: &Path) -> bool {
     let nome = c.exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let minusculo = c.exe.to_string_lossy().to_ascii_lowercase();
     let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_ascii_lowercase();
-    if NAO_E_JOGO.contains(&nome.as_str()) || nome.starts_with("vitrine") || minusculo.starts_with(&windows) {
+    if NAO_E_JOGO.contains(&nome.as_str()) || nome.starts_with("vitrine") || nome.ends_with("launcher.exe") || minusculo.starts_with(&windows) {
         return false;
     }
     if eu.parent().is_some_and(|d| minusculo.starts_with(&d.to_string_lossy().to_ascii_lowercase())) { return false; }
@@ -573,15 +584,15 @@ fn adotar(raizes: &[PathBuf]) -> Option<Session> {
         if !e_jogo(&c, &eu) { continue; }
         c.tres_d = usa_3d(pid);
         if !e_jogo(&c, &eu) { continue; }
-        // Jogo da Steam: pela pasta de instalação, para o tempo e as conquistas irem ao jogo certo.
-        let steam = crate::installed::steam_games().into_iter().find(|g| owned_path(&g.install_dir, &exe));
+        // Jogo da Steam ou da Epic: pela pasta de instalação, para o tempo e as conquistas irem ao jogo certo.
+        let steam = crate::installed::steam_games().into_iter().chain(crate::lojas_pc::jogos()).find(|g| owned_path(&g.install_dir, &exe));
         let mut titulo = [0u16; 256];
         let n = unsafe { GetWindowTextW(hwnd, &mut titulo) }.max(0) as usize;
         let titulo = String::from_utf16_lossy(&titulo[..n]).trim().to_string();
         let nome = if !titulo.is_empty() { titulo } else { exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() };
         let root = steam.as_ref().map(|g| g.install_dir.clone());
         let game = match steam {
-            Some(g) => Game { target: format!("steam://rungameid/{}", g.app_id), name: g.name.clone(), steam_id: g.app_id, ..Default::default() },
+            Some(g) => Game { target: g.target.clone(), name: g.name.clone(), steam_id: g.app_id, ..Default::default() },
             None => Game { target: exe.to_string_lossy().into_owned(), name: nome, ..Default::default() },
         };
         let mut p = p; p.was_game = true;
@@ -616,6 +627,8 @@ mod adocao {
         assert!(!e_jogo(&c(r"C:\Program Files\Google\Chrome\Application\chrome.exe", true, false, true), eu), "navegador em tela cheia");
         assert!(!e_jogo(&c(r"C:\Program Files\Vitrine\vitrine_toast.exe", true, false, true), eu), "a própria Tungsten");
         assert!(!e_jogo(&c(r"C:\Windows\System32\dwm.exe", true, false, true), eu));
+        assert!(!e_jogo(&c(r"C:\Program Files\WindowsApps\Microsoft.GamingServices_39\GamingServicesUI\gamingservicesui.exe", true, false, true), eu));
+        assert!(!e_jogo(&c(r"C:\Jogos\X\vodka-launcher.exe", true, true, true), eu), "o launcher em tela cheia não é o jogo");
     }
 }
 

@@ -39,6 +39,22 @@ pub enum PowerAction {
     CloseGame,
     /// Esconde a Tungsten; o botão Xbox/PS a traz de volta.
     Hide,
+    /// O modo de repouso (o "Suspender" do Windows). Não fecha nada: sem confirmação.
+    Repouso,
+}
+/// O que os painéis do centro de controle do tema PS5ish pedem ao PC (ver `guia_pc.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoGuia {
+    /// Usar a saída de som desta linha da lista.
+    Saida(usize),
+    MicMudo,
+    MicNivel(i8),
+    /// A música que toca no PC: 0 toca ou pausa, 1 a próxima, -1 a anterior.
+    Musica(i8),
+    /// Abrir a última captura.
+    Foto,
+    /// A ordem da barra mudou: gravar.
+    Gravar,
 }
 impl PowerAction {
     pub fn label(self) -> &'static str {
@@ -48,6 +64,7 @@ impl PowerAction {
             Self::Exit => "Encerrar Tungsten",
             Self::CloseGame => "Fechar jogo",
             Self::Hide => "Minimizar Tungsten",
+            Self::Repouso => "Modo de repouso",
         }
     }
 }
@@ -113,6 +130,8 @@ pub enum Action {
     AbrirApp(usize),
     /// O B de uma das páginas da barra: de volta à troca (a lista de janelas é lida de novo).
     VoltarATroca,
+    /// Um pedido dos painéis do centro de controle (tema PS5ish).
+    Guia(DoGuia),
 }
 /// As opções do menu rápido, na ordem da tela. EasyFPS e Social sobem para
 /// logo depois do som: com sete linhas à vista, no fim da lista eles ficavam

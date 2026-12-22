@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Chama `cada` com cada linha de `texto` que cabe em `max`, sem alocar.
-pub fn quebrar(font: &Font, texto: &str, max: f32, mut cada: impl FnMut(&str)) {
+pub fn quebrar<'a>(font: &Font, texto: &'a str, max: f32, mut cada: impl FnMut(&'a str)) {
     for paragrafo in texto.split('\n') {
         let mut inicio = 0;
         let mut fim = 0;

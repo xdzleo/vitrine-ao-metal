@@ -103,8 +103,12 @@ impl State {
     /// Põe as linhas novas, com o foco na mesma opção de antes.
     pub fn trocar(&mut self, novo: Snapshot) {
         if self.selected < EXTRA {
-            let chave = self.snapshot.rows.get(self.selected).map(|r| r.key.clone());
-            self.selected = chave.and_then(|k| novo.rows.iter().position(|r| r.key == k)).unwrap_or(0);
+            self.selected = if novo.page == Page::Remote {
+                crate::remote_play::selecao(&self.snapshot.rows, &novo.rows, self.selected)
+            } else {
+                let chave = self.snapshot.rows.get(self.selected).map(|r| r.key.clone());
+                chave.and_then(|k| novo.rows.iter().position(|r| r.key == k)).unwrap_or(0)
+            };
         }
         (self.snapshot, self.busy) = (novo, false);
     }

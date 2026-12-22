@@ -483,6 +483,7 @@ pub fn is_playable_local_target(target: &str) -> bool {
 /// agora e as de antes de uma troca: ver `download::Prefs::pastas_de_jogos`).
 pub fn scan_com(pastas_vitrine: &[std::path::PathBuf]) -> Vec<Game> {
     let mut out = steam_games();
+    out.extend(crate::lojas_pc::jogos());
     out.extend(crate::emulators::cached());
     /* O GTA VI DO VODKA mora numa pasta qualquer (a que o launcher dele aponta), sem o
      * `vitrine.jogo`: entra pela configuração do launcher. Uma vez só, mesmo que a pasta

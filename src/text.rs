@@ -22,10 +22,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 
-/// Largura do atlas. A altura é a menor de `ALTURAS` em que todas as variantes da tela
-/// cabem: em 1080p a primeira sobra, e em 4K (a letra é o dobro) ela já não bastava.
-const ATLAS_SIDE: u32 = 4096;
-const ALTURAS: [u32; 6] = [2048, 4096, 6144, 8192, 12288, 16384];
+/// Os tamanhos do atlas (largura e altura): vale o primeiro em que todas as variantes da tela
+/// cabem. Em 1080p sobra; em 4K a letra é o dobro; acima dele 16384 linhas, que é o máximo de
+/// uma textura, já não bastam, e ela alarga.
+const TAMANHOS: [(u32, u32); 9] = [(4096, 2048), (4096, 4096), (4096, 6144), (4096, 8192), (4096, 12288), (4096, 16384), (8192, 10240), (8192, 12288), (8192, 16384)];
 /// Folga em volta de cada glifo. Evita que o filtro bilinear puxe o vizinho e
 /// dá espaço para o excesso de acentos e de itálico.
 const PAD: i32 = 2;
@@ -64,13 +64,17 @@ pub struct FontKey {
 /// estrada e por isso se lê de longe, com algarismos de largura fixa. Vai dentro do
 /// executável e só existe neste processo; sem ela, o Segoe UI desenha no lugar.
 pub const FAMILIA: &str = "Tungsten Sans";
-const LETRAS: [&[u8]; 5] = [
+const LETRAS: [&[u8]; 7] = [
     include_bytes!("../assets/console/fontes/tungsten-sans-regular.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-medium.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-semibold.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-bold.ttf"),
     // A Lato Bold (OFL) dos rótulos do tema PS5ish.
     include_bytes!("../assets/console/fontes/lato-bold.ttf"),
+    // As duas do tema PS5ish, cortadas da Open Sans variável (OFL) por `montar_ps.py`: a fina
+    // dos textos e a forte dos títulos, no peso que a dash do console usa.
+    include_bytes!("../assets/console/fontes/tungsten-ps-fina.ttf"),
+    include_bytes!("../assets/console/fontes/tungsten-ps-forte.ttf"),
 ];
 
 /// O GDI só junta Regular e Bold numa família: os pesos do meio são famílias à parte, e
@@ -122,7 +126,19 @@ pub struct Font {
     /// Latin-1 inteiro numa tabela direta. É quase todo texto da interface em
     /// português, e cada letra desenhada passava por um hash; aqui é um índice.
     latin: Box<[Glyph; 256]>,
+    /// O passo das letras tem fração de pixel (as do tema PS5ish): a caneta não anda em pixels
+    /// inteiros, e cada letra é desenhada no meio pixel mais perto dela.
+    fracao: bool,
+    meias: Option<Box<[Glyph; 256]>>,
 }
+
+/// Onde fica, em `Font::glyphs`, a mesma letra desenhada meio pixel à direita.
+fn meia(ch: char) -> char { char::from_u32(0x10_0000 + (ch as u32 & 0xffff)).unwrap_or(ch) }
+/// Acima deste tamanho meio pixel não se nota, e a segunda cópia só ocuparia o atlas.
+const MEIA_ATE: u32 = 48;
+
+/// As letras do tema PS5ish, com o espaçamento de verdade em vez do arredondado do GDI.
+fn com_fracao(familia: Option<&str>) -> bool { familia == Some(crate::ps5ish::FINA) || familia == Some(crate::ps5ish::FORTE) }
 
 impl Font {
     pub fn glyph(&self, ch: char) -> Glyph {
@@ -131,6 +147,20 @@ impl Font {
             return self.latin[code as usize];
         }
         *self.glyphs.get(&ch).unwrap_or(&self.fallback)
+    }
+
+    /// O desenho de `ch` para a caneta em `pen`, e onde ele começa.
+    pub fn na_caneta(&self, ch: char, pen: f32) -> (Glyph, f32) {
+        if !self.fracao { return (self.glyph(ch), pen); }
+        if self.meias.is_none() { return (self.glyph(ch), pen.round()); }
+        let metades = (pen * 2.0).round();
+        let inteiro = (metades * 0.5).floor();
+        if metades * 0.5 == inteiro { return (self.glyph(ch), inteiro); }
+        let g = match (&self.meias, ch as u32) {
+            (Some(m), c) if c < 256 => m[c as usize],
+            _ => self.glyphs.get(&meia(ch)).copied().unwrap_or_else(|| self.glyph(ch)),
+        };
+        (g, inteiro)
     }
 
     /// O atlas tem desenho para este caractere (emoji, por exemplo, não tem).
@@ -254,16 +284,18 @@ pub(crate) fn charset() -> Vec<char> {
 /// A família é procurada na ordem dada; a primeira instalada vence. O Omakade
 /// pede "monospace" ao sistema, e no Windows o equivalente é o Consolas.
 pub fn build(families: &[&str], keys: &[FontKey]) -> windows::core::Result<Atlas> {
-    for altura in ALTURAS {
-        if let Some(atlas) = unsafe { build_inner(families, keys, altura) }? {
+    // As letras já desenhadas valem para a tentativa seguinte, numa textura maior.
+    let mut feitas = Feitas::new();
+    for (lado, altura) in TAMANHOS {
+        if let Some(atlas) = unsafe { build_inner(families, keys, lado, altura, &mut feitas) }? {
             return Ok(atlas);
         }
     }
     Err(windows::core::Error::new(windows::Win32::Foundation::E_OUTOFMEMORY, "o atlas de letras não coube na maior textura"))
 }
 
-/// `None` quando as letras não couberam em `altura` linhas.
-unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windows::core::Result<Option<Atlas>> {
+/// `None` quando as letras não couberam em `lado` por `altura`.
+unsafe fn build_inner(families: &[&str], keys: &[FontKey], lado: u32, altura: u32, feitas: &mut Feitas) -> windows::core::Result<Option<Atlas>> {
     let screen = GetDC(None);
     let dc = CreateCompatibleDC(screen);
     ReleaseDC(None, screen);
@@ -272,7 +304,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
     // linha 0 seja a de cima e o índice do byte seja direto.
     let mut header = BITMAPINFO::default();
     header.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    header.bmiHeader.biWidth = ATLAS_SIDE as i32;
+    header.bmiHeader.biWidth = lado as i32;
     header.bmiHeader.biHeight = -(altura as i32);
     header.bmiHeader.biPlanes = 1;
     header.bmiHeader.biBitCount = 32;
@@ -290,7 +322,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
     let previous_bitmap = SelectObject(HDC(dc.0), HGDIOBJ(bitmap.0));
 
     // Fundo preto, texto branco: o canal de cor vira a cobertura do glifo.
-    let _ = PatBlt(HDC(dc.0), 0, 0, ATLAS_SIDE as i32, altura as i32, BLACKNESS);
+    let _ = PatBlt(HDC(dc.0), 0, 0, lado as i32, altura as i32, BLACKNESS);
     SetTextColor(HDC(dc.0), COLORREF(0x00ff_ffff));
     SetBkColor(HDC(dc.0), COLORREF(0x0000_0000));
     SetBkMode(HDC(dc.0), OPAQUE);
@@ -338,6 +370,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
             // Os desenhos dos blocos dos temas Xbox 360.
             else if key.family == Some(crate::pano360::GLIFOS) { crate::pano360::ICONES }
             else if key.family == Some(crate::pano360::DESENHOS) { crate::pano360::DO_GUIA }
+            else if key.family == Some(crate::ps5_icones::FONT) { crate::ps5_icones::GLYPHS }
             else { &chars };
         let mut logfont = LOGFONTW {
             lfHeight: -(key.px as i32),
@@ -363,6 +396,47 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
         let mut glyphs = HashMap::with_capacity(chars.len());
         let mut fallback = Glyph::default();
 
+        if com_fracao(key.family) {
+            if !feitas.contains_key(key) {
+                let rascunho = Rascunho::novo(&logfont)?;
+                feitas.insert(*key, chars.iter().map(|&ch| (ch, rascunho.letra(ch, key.px))).collect());
+            }
+            let _ = GdiFlush();
+            // Os originais primeiro, e depois os mesmos meio pixel à direita.
+            for metade in 0..if key.px <= MEIA_ATE { 2 } else { 1 } {
+                for (ch, (advance, copias)) in &feitas[key] {
+                    let t = &copias[metade];
+                    let (cell_w, cell_h) = (t.w as i32, t.h as i32);
+                    if pen_x + cell_w > lado as i32 { (pen_x, pen_y, shelf) = (0, pen_y + shelf + 1, 0); }
+                    if pen_y + cell_h > altura as i32 {
+                        SelectObject(HDC(dc.0), previous_font);
+                        let _ = DeleteObject(HGDIOBJ(font.0));
+                        SelectObject(HDC(dc.0), previous_bitmap);
+                        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                        let _ = DeleteDC(dc);
+                        return Ok(None);
+                    }
+                    for y in 0..t.h {
+                        let onde = (bits as *mut u32).add((pen_y as usize + y) * lado as usize + pen_x as usize);
+                        for (x, &v) in t.tinta[y * t.w..(y + 1) * t.w].iter().enumerate() { *onde.add(x) = v as u32 * 0x0001_0101; }
+                    }
+                    let g = Glyph {
+                        u0: pen_x as f32 / lado as f32, v0: pen_y as f32 / altura as f32,
+                        u1: (pen_x + cell_w) as f32 / lado as f32, v1: (pen_y + cell_h) as f32 / altura as f32,
+                        w: cell_w as f32, h: cell_h as f32, left: t.x as f32, top: t.y as f32, advance: *advance,
+                    };
+                    if *ch == ' ' && metade == 0 { fallback = g; }
+                    glyphs.insert(if metade == 1 { meia(*ch) } else { *ch }, g);
+                    pen_x += cell_w + 1;
+                    shelf = shelf.max(cell_h);
+                }
+            }
+            fonts.push(Font::from_parts(key.px, metrics.tmHeight as f32, metrics.tmAscent as f32, glyphs, fallback));
+            SelectObject(HDC(dc.0), previous_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            continue;
+        }
+
         for &ch in chars {
             let mut buffer = [0u16; 2];
             let encoded = ch.encode_utf16(&mut buffer);
@@ -373,7 +447,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
             let cell_w = size.cx + PAD * 2;
             let cell_h = size.cy + PAD * 2;
 
-            if pen_x + cell_w > ATLAS_SIDE as i32 {
+            if pen_x + cell_w > lado as i32 {
                 pen_x = 0;
                 pen_y += shelf + 1;
                 shelf = 0;
@@ -396,9 +470,9 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
                 ETO_CLIPPED, Some(&clip), PCWSTR(encoded.as_ptr()), encoded.len() as u32, None);
 
             let glyph = Glyph {
-                u0: pen_x as f32 / ATLAS_SIDE as f32,
+                u0: pen_x as f32 / lado as f32,
                 v0: pen_y as f32 / altura as f32,
-                u1: (pen_x + cell_w) as f32 / ATLAS_SIDE as f32,
+                u1: (pen_x + cell_w) as f32 / lado as f32,
                 v1: (pen_y + cell_h) as f32 / altura as f32,
                 w: cell_w as f32,
                 h: cell_h as f32,
@@ -426,7 +500,7 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
     // copiar glifos parcialmente desenhados.
     let _ = GdiFlush();
     // O DIB é BGRA; qualquer canal serve porque o texto foi escrito em branco.
-    let pixel_count = (ATLAS_SIDE * altura) as usize;
+    let pixel_count = (lado * altura) as usize;
     let source = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
     let mut coverage = vec![0u8; pixel_count];
     for i in 0..pixel_count {
@@ -438,11 +512,175 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
     let _ = DeleteDC(dc);
 
     Ok(Some(Atlas {
-        side: ATLAS_SIDE,
+        side: lado,
         altura,
         coverage,
         fonts,
     }))
+}
+
+/// Uma folha à parte, com o dobro da largura: dela saem a letra no pixel inteiro e a mesma
+/// letra meio pixel à direita, que o GDI sozinho não desenha.
+struct Rascunho { dc: HDC, bitmap: HBITMAP, antes: HGDIOBJ, bits: *const u32, letra: HFONT, medida: HFONT }
+
+impl Rascunho {
+    const W: i32 = 1400;
+    const H: i32 = 640;
+    /// O corpo em que os passos são medidos: o da própria fonte, sem arredondamento que se note.
+    const CORPO: i32 = 2048;
+
+    unsafe fn novo(l: &LOGFONTW) -> windows::core::Result<Self> {
+        let screen = GetDC(None);
+        let dc = HDC(CreateCompatibleDC(screen).0);
+        ReleaseDC(None, screen);
+        let mut header = BITMAPINFO::default();
+        header.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        (header.bmiHeader.biWidth, header.bmiHeader.biHeight) = (Self::W, -Self::H);
+        (header.bmiHeader.biPlanes, header.bmiHeader.biBitCount) = (1, 32);
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(dc, &header, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let antes = SelectObject(dc, HGDIOBJ(bitmap.0));
+        SetTextColor(dc, COLORREF(0x00ff_ffff));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextAlign(dc, TA_LEFT | TA_TOP);
+        SetGraphicsMode(dc, GM_ADVANCED);
+        Ok(Self { dc, bitmap, antes, bits: bits as *const u32, letra: CreateFontIndirectW(l), medida: CreateFontIndirectW(&LOGFONTW { lfHeight: -Self::CORPO, ..*l }) })
+    }
+
+    /// O passo exato de uma letra e a tinta dela, no pixel inteiro e meio pixel à direita.
+    unsafe fn letra(&self, ch: char, px: u32) -> (f32, [Tinta; 2]) {
+        let mut buffer = [0u16; 2];
+        let encoded: &[u16] = ch.encode_utf16(&mut buffer);
+        let mut size = SIZE::default();
+        let _ = ModifyWorldTransform(self.dc, None, MWT_IDENTITY);
+        SelectObject(self.dc, HGDIOBJ(self.medida.0));
+        let _ = GetTextExtentPoint32W(self.dc, encoded, &mut size);
+        let advance = size.cx as f32 * px as f32 / Self::CORPO as f32;
+        SelectObject(self.dc, HGDIOBJ(self.letra.0));
+        let _ = GetTextExtentPoint32W(self.dc, encoded, &mut size);
+        // Um pixel a mais: a cópia deslocada termina meio pixel adiante.
+        let w = ((advance.ceil() as i32).max(size.cx) + 1 + PAD * 2).min(Self::W / 2 - 2);
+        let h = (size.cy + PAD * 2).min(Self::H);
+        let _ = PatBlt(self.dc, 0, 0, w * 2 + 2, h, BLACKNESS);
+        let dobro = XFORM { eM11: 2.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 };
+        let _ = SetWorldTransform(self.dc, &dobro);
+        let _ = ExtTextOutW(self.dc, PAD, PAD, ETO_OPTIONS(0), None, PCWSTR(encoded.as_ptr()), encoded.len() as u32, None);
+        let _ = GdiFlush();
+        let linhas: Vec<&[u32]> = (0..h).map(|y| std::slice::from_raw_parts(self.bits.add((y * Self::W) as usize), 2 * w as usize)).collect();
+        (advance, [Tinta::nova(&linhas, 0), Tinta::nova(&linhas, 1)])
+    }
+}
+
+/// A tinta de uma letra sem o vazio em volta, a não ser um pixel para o filtro da placa.
+#[derive(Default)]
+struct Tinta { x: i32, y: i32, w: usize, h: usize, tinta: Vec<u8> }
+/// As letras com fração já desenhadas, por variante, na ordem do `charset`.
+type Feitas = HashMap<FontKey, Vec<(char, (f32, [Tinta; 2]))>>;
+
+impl Tinta {
+    /// `linhas`: a letra com o dobro da largura. `anda`: quantos meios pixels à direita.
+    fn nova(linhas: &[&[u32]], anda: usize) -> Self {
+        let cheia = |l: &&[u32]| l.iter().any(|v| v & 0xff != 0);
+        let (Some(y0), Some(y1)) = (linhas.iter().position(cheia), linhas.iter().rposition(cheia)) else { return Self::default() };
+        let (mut a, mut b) = (usize::MAX, 0);
+        for l in &linhas[y0..=y1] {
+            if let Some(i) = l.iter().position(|v| v & 0xff != 0) { a = a.min(i); }
+            if let Some(i) = l.iter().rposition(|v| v & 0xff != 0) { b = b.max(i); }
+        }
+        let (x0, x1) = ((a + anda) / 2, (b + anda) / 2);
+        let (w, h) = (x1 - x0 + 3, y1 - y0 + 3);
+        let mut tinta = vec![0u8; w * h];
+        for (y, l) in linhas[y0..=y1].iter().enumerate() {
+            let ponto = |i: usize| i.checked_sub(anda).and_then(|i| l.get(i)).map_or(0, |v| v & 0xff);
+            for x in x0..=x1 { tinta[(y + 1) * w + x - x0 + 1] = ((ponto(2 * x) + ponto(2 * x + 1) + 1) / 2) as u8; }
+        }
+        Self { x: x0 as i32 - 1 - PAD, y: y0 as i32 - 1 - PAD, w, h, tinta }
+    }
+}
+
+impl Drop for Rascunho {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.antes);
+            SelectObject(self.dc, GetStockObject(SYSTEM_FONT));
+            for o in [HGDIOBJ(self.bitmap.0), HGDIOBJ(self.letra.0), HGDIOBJ(self.medida.0)] { let _ = DeleteObject(o); }
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// A letra de verdade do console é paga e não vem no Tungsten. Quem tem a licença dela põe os
+/// arquivos em `%LOCALAPPDATA%\Vitrine\fontes-ps5`, e o tema PS5ish passa a usá-los: um para os
+/// textos (Light, ou Roman) e um para os títulos (Bold, ou Medium).
+fn letras_da_pessoa(pasta: &std::path::Path) -> [Option<Vec<u8>>; 2] {
+    let arquivos: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(pasta).into_iter().flatten().flatten()
+        .map(|e| (e.file_name().to_string_lossy().to_lowercase(), e.path()))
+        .filter(|(n, _)| (n.ends_with(".ttf") || n.ends_with(".otf")) && !n.contains("italic") && !n.contains("condensed")).collect();
+    let acha = |pesos: &[&str], familia: &str| pesos.iter().find_map(|p| {
+        let (_, caminho) = arquivos.iter().find(|(n, _)| n.contains(p) && !(*p == "light" && n.contains("ultralight")) && !(*p == "bold" && (n.contains("semibold") || n.contains("extrabold"))))?;
+        com_nome(&std::fs::read(caminho).ok()?, familia)
+    });
+    [acha(&["light", "roman", "regular"], crate::ps5ish::FINA), acha(&["bold", "medium"], crate::ps5ish::FORTE)]
+}
+
+/// A mesma fonte com o nome `familia` e as medidas de linha das letras daqui, para as linhas do
+/// tema continuarem no lugar. `None` se o arquivo não for uma fonte que se entenda.
+fn com_nome(b: &[u8], familia: &str) -> Option<Vec<u8>> {
+    let u16_em = |b: &[u8], i: usize| Some(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?));
+    let u32_em = |b: &[u8], i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize);
+    if !matches!(b.get(..4)?, [0, 1, 0, 0] | b"OTTO" | b"true") { return None; }
+    let mut tabelas: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    for i in 0..u16_em(b, 4)? as usize {
+        let r = 12 + i * 16;
+        let (de, n) = (u32_em(b, r + 8)?, u32_em(b, r + 12)?);
+        let nome: [u8; 4] = b.get(r..r + 4)?.try_into().ok()?;
+        // A assinatura do arquivo não vale mais depois de mexer nele.
+        if &nome != b"DSIG" { tabelas.push((nome, b.get(de..de.checked_add(n)?)?.to_vec())); }
+    }
+    let tabela = |v: &Vec<([u8; 4], Vec<u8>)>, n: &[u8; 4]| v.iter().position(|t| &t.0 == n);
+    let (head, os2, hhea, name) = (tabela(&tabelas, b"head")?, tabela(&tabelas, b"OS/2")?, tabela(&tabelas, b"hhea")?, tabela(&tabelas, b"name")?);
+    tabela(&tabelas, b"cmap")?;
+    let corpo = u16_em(&tabelas[head].1, 18)? as u32;
+    if !(16..=16384).contains(&corpo) || tabelas[head].1.len() < 54 || tabelas[os2].1.len() < 78 || tabelas[hhea].1.len() < 36 { return None; }
+    let (sobe, desce) = ((corpo * 2302 / 2048) as u16, (corpo * 651 / 2048) as u16);
+    let mut poe = |t: usize, i: usize, v: u16| tabelas[t].1[i..i + 2].copy_from_slice(&v.to_be_bytes());
+    poe(head, 44, 0); // sem estilo
+    poe(os2, 4, 400);
+    poe(os2, 62, 0x40);
+    poe(os2, 74, sobe);
+    poe(os2, 76, desce);
+    poe(hhea, 4, sobe);
+    poe(hhea, 6, (desce as i16).wrapping_neg() as u16);
+    poe(hhea, 8, 0);
+    let utf16 = |s: &str| s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect::<Vec<u8>>();
+    let nomes = [(1u16, familia.to_string()), (2, "Regular".into()), (3, familia.into()), (4, familia.into()), (6, familia.replace(' ', ""))];
+    let (mut registros, mut textos) = (Vec::new(), Vec::new());
+    for (id, texto) in &nomes {
+        let t = utf16(texto);
+        for v in [3u16, 1, 0x409, *id, t.len() as u16, textos.len() as u16] { registros.extend(v.to_be_bytes()); }
+        textos.extend(t);
+    }
+    let mut novo: Vec<u8> = [0u16, nomes.len() as u16, 6 + registros.len() as u16].iter().flat_map(|v| v.to_be_bytes()).collect();
+    novo.extend(registros);
+    novo.extend(textos);
+    tabelas[name].1 = novo;
+    let mut saida = b[..4].to_vec();
+    let n = tabelas.len() as u16;
+    let log = 15 - n.leading_zeros() as u16;
+    let faixa = 16u16 << log;
+    for v in [n, faixa, log, (n * 16).wrapping_sub(faixa)] { saida.extend(v.to_be_bytes()); }
+    let mut em = 12 + tabelas.len() * 16;
+    for (nome, dados) in &tabelas {
+        let soma = dados.chunks(4).fold(0u32, |s, c| { let mut q = [0; 4]; q[..c.len()].copy_from_slice(c); s.wrapping_add(u32::from_be_bytes(q)) });
+        saida.extend(nome);
+        for v in [soma, em as u32, dados.len() as u32] { saida.extend(v.to_be_bytes()); }
+        em += dados.len().next_multiple_of(4);
+    }
+    for (_, dados) in &tabelas {
+        saida.extend(dados);
+        saida.resize(saida.len().next_multiple_of(4), 0);
+    }
+    Some(saida)
 }
 
 /// Os pictogramas do Tungsten vêm numa fonte própria, dentro do executável
@@ -452,7 +690,11 @@ unsafe fn build_inner(families: &[&str], keys: &[FontKey], altura: u32) -> windo
 pub(crate) fn registrar_fontes() {
     static UMA_VEZ: std::sync::Once = std::sync::Once::new();
     UMA_VEZ.call_once(|| unsafe {
-        for fonte in [crate::system_icons::ARQUIVO, crate::xboxish::ARQUIVO].into_iter().chain(LETRAS) {
+        // Nos testes, sempre as da casa.
+        let pasta = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test)).map(|d| std::path::PathBuf::from(d).join("Vitrine").join("fontes-ps5"));
+        let da_pessoa = pasta.map(|p| letras_da_pessoa(&p)).unwrap_or_default();
+        let letras = LETRAS.iter().enumerate().map(|(i, l)| i.checked_sub(5).and_then(|i| da_pessoa.get(i)?.as_deref()).unwrap_or(l));
+        for fonte in [crate::system_icons::ARQUIVO, crate::ps5_icones::ARQUIVO, crate::xboxish::ARQUIVO].into_iter().chain(letras) {
             let mut quantas = 0u32;
             let _ = AddFontMemResourceEx(fonte.as_ptr().cast(), fonte.len() as u32, None, &mut quantas);
         }
@@ -512,7 +754,7 @@ unsafe fn pick_family(dc: HDC, families: &[&str]) -> Vec<u16> {
  * uma fonte muda a substituição) e a suavização do sistema. Qualquer diferença
  * e o atlas é rasterizado de novo e regravado. */
 
-const CACHE_MAGIC: &[u8; 8] = b"VTATLAS3";
+const CACHE_MAGIC: &[u8; 8] = b"VTATLAS4";
 
 /// O atlas do cache se a impressão digital bater; senão rasteriza e grava.
 pub fn load_or_build(families: &[&str], keys: &[FontKey], path: Option<&std::path::Path>) -> windows::core::Result<Atlas> {
@@ -542,7 +784,7 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(CACHE_MAGIC);
-    h.update(ATLAS_SIDE.to_le_bytes());
+    for (lado, altura) in TAMANHOS { h.update(lado.to_le_bytes()); h.update(altura.to_le_bytes()); }
     h.update(PAD.to_le_bytes());
     for family in families { h.update(family.as_bytes()); h.update([0]); }
     for ch in charset() { h.update((ch as u32).to_le_bytes()); }
@@ -553,6 +795,8 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
     for ch in crate::xboxish::DO_WINDOWS.iter().chain(&crate::xboxish::DO_TECLADO).chain(crate::xboxish::DA_CASA).chain(crate::xboxish::DA_HORA) { h.update((*ch as u32).to_le_bytes()); }
     h.update(crate::xboxish::DO_TITULO.as_bytes());
     h.update(crate::xboxish::DA_LOJA.as_bytes());
+    h.update([0xfd]);
+    for ch in crate::ps5_icones::GLYPHS { h.update((*ch as u32).to_le_bytes()); }
     // O executável é o código que rasteriza: outra compilação, outro atlas.
     if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
         h.update(meta.len().to_le_bytes());
@@ -674,9 +918,8 @@ fn decode(bytes: &[u8], print: &[u8; 32]) -> Option<Atlas> {
     let mut r = Reader(bytes);
     if r.take(8)? != CACHE_MAGIC || r.take(32)? != print { return None; }
     let side = r.u32()?;
-    if side != ATLAS_SIDE { return None; }
     let altura = r.u32()?;
-    if !ALTURAS.contains(&altura) { return None; }
+    if !TAMANHOS.contains(&(side, altura)) { return None; }
     let used = r.u32()? as usize;
     if used > altura as usize { return None; }
     let count = r.u32()? as usize;
@@ -712,7 +955,15 @@ impl Font {
                 *slot = *glyph;
             }
         }
-        Font { px, line_height, ascent, glyphs, fallback, latin }
+        let fracao = glyphs.values().any(|g| g.advance.fract() != 0.0);
+        let meias = glyphs.contains_key(&meia('a')).then(|| {
+            let mut v = latin.clone();
+            for (code, slot) in v.iter_mut().enumerate() {
+                if let Some(g) = char::from_u32(code as u32).and_then(|c| glyphs.get(&meia(c))) { *slot = *g; }
+            }
+            v
+        });
+        Font { px, line_height, ascent, glyphs, fallback, latin, fracao, meias }
     }
 }
 
@@ -726,15 +977,110 @@ mod cache_tests {
         x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
     }
 
-    /// Numa tela grande as letras passam da textura menor: a altura cresce em vez de derrubar o app.
+    /// Numa tela grande as letras passam da textura menor: ela cresce em vez de derrubar o app.
     #[test]
     fn o_atlas_cabe_nas_telas_grandes() {
         for largura in [1280.0, 1920.0, 3840.0, 5120.0, 7680.0] {
+            let quando = std::time::Instant::now();
             let (atlas, _) = crate::build_atlas(largura).unwrap();
+            println!("{largura}: {:?}", quando.elapsed());
             let lado = atlas.side as usize;
             let usado = atlas.coverage.iter().rposition(|&c| c > 0).unwrap_or(0) / lado + 1;
             println!("{largura}: {usado} de {} linhas", atlas.altura);
             assert!(usado <= atlas.altura as usize);
+        }
+    }
+
+    /// Os ícones e as letras do PS5ish vêm das fontes daqui, e não de uma substituta.
+    #[test]
+    fn as_fontes_do_ps5ish_sao_as_da_casa() {
+        registrar_fontes();
+        for (familia, arquivo) in [(crate::ps5_icones::FONT, crate::ps5_icones::ARQUIVO), (crate::ps5ish::FINA, LETRAS[5]), (crate::ps5ish::FORTE, LETRAS[6])] {
+            unsafe {
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(screen);
+                ReleaseDC(None, screen);
+                let mut logfont = LOGFONTW { lfHeight: -30, lfWeight: 400, lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
+                for (i, u) in familia.encode_utf16().enumerate() { logfont.lfFaceName[i] = u; }
+                let font = CreateFontIndirectW(&logfont);
+                let antes = SelectObject(dc, HGDIOBJ(font.0));
+                assert_eq!(GetFontData(dc, 0, 0, None, 0) as usize, arquivo.len(), "{familia}");
+                SelectObject(dc, antes);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
+
+    /// O passo é o da fonte, com a fração; e a cópia de meio pixel tem a mesma tinta, mais à direita.
+    #[test]
+    fn as_letras_do_ps5ish_andam_em_fracao_de_pixel() {
+        let atlas = build(&["Segoe UI"], &[FontKey { px: 30, weight: Weight::Normal, family: Some(crate::ps5ish::FINA) }, FontKey { px: 60, weight: Weight::Normal, family: Some(crate::ps5ish::FINA) }]).unwrap();
+        let (f, grande) = (atlas.font(0), atlas.font(1));
+        // Medido no console em 4K: "Set Time Until PS5 Enters Rest Mode", de ponta a ponta.
+        assert!((f.measure("Set Time Until PS5 Enters Rest Mode") - 489.0).abs() < 4.0, "{}", f.measure("Set Time Until PS5 Enters Rest Mode"));
+        assert!((grande.measure("abc") - 2.0 * f.measure("abc")).abs() < 0.1);
+        assert!(grande.meias.is_none() && f.meias.is_some());
+        let meio = |g: Glyph| {
+            let (x0, y0) = ((g.u0 * atlas.side as f32).round() as usize, (g.v0 * atlas.altura as f32).round() as usize);
+            let (mut soma, mut peso) = (0.0, 0.0);
+            for y in 0..g.h as usize { for x in 0..g.w as usize { let v = atlas.coverage[(y0 + y) * atlas.side as usize + x0 + x] as f64; soma += v; peso += v * x as f64; } }
+            (soma, peso / soma + g.left as f64)
+        };
+        for ch in ['a', 'l', 'W', 'ç', '8'] {
+            let ((a, x), (b, y)) = (meio(f.na_caneta(ch, 10.0).0), meio(f.na_caneta(ch, 10.5).0));
+            assert!((a - b).abs() < a * 0.02, "{ch}: a tinta mudou de {a} para {b}");
+            assert!((y - x - 0.5).abs() < 0.08, "{ch}: andou {}", y - x);
+        }
+        assert_eq!((f.na_caneta('a', 10.2).1, f.na_caneta('a', 10.9).1, grande.na_caneta('a', 10.6).1), (10.0, 11.0, 11.0));
+    }
+
+    /// Uma fonte da pessoa entra no lugar das nossas, com o nome e a linha delas.
+    #[test]
+    fn a_fonte_da_pessoa_toma_o_lugar() {
+        let pasta = std::env::temp_dir().join(format!("vitrine-fontes-{}", std::process::id()));
+        std::fs::create_dir_all(&pasta).unwrap();
+        for (nome, dados) in [("SST-UltraLight.ttf", LETRAS[3]), ("SST-Light.ttf", LETRAS[0]), ("SST-Bold.otf", &b"nada"[..]), ("SST-Medium.ttf", LETRAS[3])] { std::fs::write(pasta.join(nome), dados).unwrap(); }
+        let [fina, forte] = letras_da_pessoa(&pasta);
+        let _ = std::fs::remove_dir_all(&pasta);
+        // O Bold estragado não serve: vale o Medium.
+        let _ = forte.expect("o Medium");
+        let fonte = com_nome(&fina.unwrap(), "Letra de Teste").unwrap();
+        unsafe {
+            let mut quantas = 0u32;
+            assert!(!AddFontMemResourceEx(fonte.as_ptr().cast(), fonte.len() as u32, None, &mut quantas).is_invalid());
+            let dc = CreateCompatibleDC(None);
+            let mut l = LOGFONTW { lfHeight: -2048, lfWeight: 400, ..Default::default() };
+            for (i, u) in "Letra de Teste".encode_utf16().enumerate() { l.lfFaceName[i] = u; }
+            let font = CreateFontIndirectW(&l);
+            let antes = SelectObject(dc, HGDIOBJ(font.0));
+            let mut m = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(dc, &mut m);
+            assert_eq!(GetFontData(dc, 0, 0, None, 0) as usize, fonte.len(), "o Windows achou a fonte pelo nome novo");
+            assert!((m.tmAscent - 2302).abs() < 4 && (m.tmDescent - 651).abs() < 4, "{} {}", m.tmAscent, m.tmDescent);
+            SelectObject(dc, antes);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteDC(dc);
+        }
+        for corte in [0, 3, 11, 40, 200, 5000] { let _ = com_nome(&LETRAS[0][..corte], "x"); }
+    }
+
+    /// De U+F000 a U+F0FF o GDI lê o código como o byte baixo dele, e o ícone vinha trocado por
+    /// três pontos. Todos têm de sair, com tinta e diferentes do que falta.
+    #[test]
+    fn os_icones_do_ps5ish_saem_um_a_um() {
+        assert!(crate::ps5_icones::GLYPHS.iter().all(|&c| !(0xf000..=0xf0ff).contains(&(c as u32))));
+        let atlas = build(&["Segoe UI"], &[FontKey { px: 42, weight: Weight::Normal, family: Some(crate::ps5_icones::FONT) }]).unwrap();
+        let desenho = |ch: char| {
+            let g = atlas.font(0).glyph(ch);
+            let (x0, y0) = ((g.u0 * atlas.side as f32).round() as usize, (g.v0 * atlas.altura as f32).round() as usize);
+            (y0..y0 + g.h as usize).flat_map(|y| (x0..x0 + g.w as usize).map(move |x| (x, y))).map(|(x, y)| atlas.coverage[y * atlas.side as usize + x]).collect::<Vec<u8>>()
+        };
+        let mut vistos = std::collections::HashSet::new();
+        for &ch in crate::ps5_icones::GLYPHS {
+            let d = desenho(ch);
+            assert!(d.iter().map(|&v| v as u32).sum::<u32>() > 20 * 255, "{:x} sem tinta", ch as u32);
+            assert!(vistos.insert(d), "{:x} saiu igual a outro", ch as u32);
         }
     }
 

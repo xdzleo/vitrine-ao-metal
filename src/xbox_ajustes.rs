@@ -106,6 +106,7 @@ const CATEGORIAS: [(&str, &[Bloco]); 6] = [
         ("Entrada e contas", icon::ACCOUNT, Vai::Secao(Secao::Xbox)),
         ("Lojas vinculadas", icon::SHOP, Vai::Parte(Secao::Xbox, Parte::Lojas)),
         ("Real-Debrid", icon::CLOUD, Vai::Secao(Secao::Debrid)),
+        ("Saves na nuvem", SUBIR, Vai::Secao(Secao::Nuvem)),
     ]),
     ("Sistema", &[
         ("Informações do console", CONSOLE, Vai::Secao(Secao::Sistema)),
@@ -277,6 +278,7 @@ fn grupos(v: Vai, ui: &UiState) -> Colunas {
             Secao::Controle => vec![("Botões", vec![0, 1, 2]), ("Jogo na TV", vec![3]), ("Aparelhos ligados", (4..n).collect())],
             Secao::Aplicativos => vec![("Assistente", vec![0, 1]), ("Steam", vec![2, 3])],
             Secao::Xbox => vec![("Perfil", vec![0, 1, 4]), ("Contas guardadas", (lista::XBOX_ACTIONS..n).collect())],
+            Secao::Nuvem => vec![("Onde guardar", (0..lista::NUVEM_AUTOMATICO).collect()), ("Sincronização", vec![lista::NUVEM_AUTOMATICO, lista::NUVEM_TODOS]), ("Avançado", vec![lista::NUVEM_CREDENCIAL, lista::NUVEM_SAIR])],
             Secao::Celular => vec![("", vec![0]), ("", vec![L_REMOTO, L_CONTROLES, L_ENERGIA])],
             Secao::Sistema => vec![("", vec![0]), ("", vec![3, L_VERSAO, L_ENERGIA, 2])],
             Secao::Emulators => vec![("Emuladores", (0..n).collect())],

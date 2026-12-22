@@ -110,12 +110,17 @@ impl XboxClient {
             all.achievements.extend(next.achievements);
             all.paging_info = next.paging_info;
         }
-        // Populate cache for subsequent reads.
-        self.inner
+        // Populate cache for subsequent reads. Entries past their 60 s are
+        // dropped here: a caller walking a whole library (1000+ titles) would
+        // otherwise keep every list in memory for the life of the client.
+        let mut cache = self
+            .inner
             .achievements_cache
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(cache_key, (Instant::now(), all.clone()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|_, (fetched_at, _)| fetched_at.elapsed() < Duration::from_secs(60));
+        cache.insert(cache_key, (Instant::now(), all.clone()));
+        drop(cache);
         Ok(all)
     }
 

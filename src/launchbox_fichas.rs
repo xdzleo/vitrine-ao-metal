@@ -130,8 +130,28 @@ pub fn plataforma_do_codigo(codigo: &str) -> Option<&'static str> {
         "wonderswan" => "WonderSwan",
         "wonderswan color" => "WonderSwan Color",
         "3do" => "3DO Interactive Multiplayer",
-        _ => return None,
+        "playstation 4" => "Sony Playstation 4",
+        "playstation 5" => "Sony Playstation 5",
+        "ps vita" => "Sony Playstation Vita",
+        "xbox one" => "Microsoft Xbox One",
+        "wii u" => "Nintendo Wii U",
+        "gamecube" => "Nintendo GameCube",
+        "nintendo 3ds" => "Nintendo 3DS",
+        "arcade" => "Arcade",
+        // Um código que só as fontes usam ("gbc", "Sega Mega Drive/Genesis"): pelo nome que a
+        // Biblioteca dá a ele. Sem isto, a ficha do jogo de Game Boy era a de outro console.
+        outro => {
+            let nome = crate::library::console_do_codigo(outro).to_ascii_lowercase();
+            return if nome.is_empty() || nome == outro { None } else { plataforma_do_codigo(&nome) };
+        }
     })
+}
+
+/// Uma plataforma do LaunchBox que é um dos consoles da Biblioteca.
+pub fn e_de_console(plataforma: &str) -> bool {
+    const FORA_DOS_EMULADORES: [&str; 11] = ["PlayStation 4", "PlayStation 5", "PSP", "PS Vita", "Xbox", "Xbox One", "Wii", "Wii U", "GameCube", "Nintendo 3DS", "Arcade"];
+    crate::emulators::System::ALL.iter().map(|s| s.label()).chain(FORA_DOS_EMULADORES)
+        .any(|nome| plataforma_do_codigo(nome) == Some(plataforma))
 }
 
 /// Sem plataforma pedida (ou sem o jogo nela): PC primeiro, console atual antes de antigo.
@@ -314,7 +334,13 @@ impl Indice {
                 if !formas.contains(&f) { formas.push(f); }
             }
         }
-        formas.into_iter().find_map(|f| self.achar_forma(&f, plataforma))
+        let de_console = plataforma.is_some_and(|p| p != "Windows");
+        let achadas: Vec<_> = formas.iter().flat_map(|f| self.das_formas(f, de_console)).collect();
+        /* A PLATAFORMA PEDIDA PRIMEIRO, EM TODAS AS FORMAS DO NOME: a forma mais fiel que
+         * casava com outro console encerrava a busca, e a do console certo nem era olhada. */
+        plataforma
+            .and_then(|p| achadas.iter().find_map(|l| l.iter().filter(|(pp, _)| pp == p).map(|(_, id)| *id).min()))
+            .or_else(|| achadas.first()?.iter().min_by_key(|(pp, id)| (ordem_da_plataforma(pp), *id)).map(|(_, id)| *id))
     }
 
     /// Este nome é, no LaunchBox, o jogo `id`: o nome dele ou um dos nomes alternativos
@@ -327,15 +353,10 @@ impl Indice {
         chaves.iter().any(|c| self.0.get(c).is_some_and(|l| l.iter().any(|(_, i)| *i == id)))
     }
 
-    fn achar_forma(&self, titulo: &str, plataforma: Option<&str>) -> Option<u32> {
-        for candidato in crate::steam::candidatos(titulo) {
-            let Some(lista) = self.0.get(&crate::steam::chave(&candidato)) else { continue };
-            if let Some(p) = plataforma {
-                if let Some((_, id)) = lista.iter().filter(|(pp, _)| pp == p).min_by_key(|(_, id)| *id) { return Some(*id); }
-            }
-            return lista.iter().min_by_key(|(pp, id)| (ordem_da_plataforma(pp), *id)).map(|(_, id)| *id);
-        }
-        None
+    /// Os jogos de cada forma do nome, da mais fiel para a mais curta.
+    fn das_formas(&self, titulo: &str, de_console: bool) -> Vec<&Vec<(String, u32)>> {
+        let formas = if de_console { crate::steam::candidatos_de_console(titulo) } else { crate::steam::candidatos(titulo) };
+        formas.iter().filter_map(|c| self.0.get(&crate::steam::chave(c))).collect()
     }
 }
 

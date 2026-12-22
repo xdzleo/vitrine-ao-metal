@@ -200,6 +200,7 @@ fn section_icon(section: Section) -> char {
         Section::Controle => icon::GAME,
         Section::Aplicativos => icon::APPS,
         Section::Xbox => icon::ACCOUNT,
+        Section::Nuvem => icon::CLOUD,
         Section::Celular => icon::PHONE,
         Section::Sistema => icon::SETTINGS,
         Section::Emulators => icon::LIBRARY,
@@ -210,8 +211,10 @@ fn section_icon(section: Section) -> char {
 }
 
 #[derive(Clone, Copy)]
-enum End {
+pub(crate) enum End {
     Arrow,
+    /// A linha só informa.
+    Nada,
     Toggle(bool),
     Radio(bool),
     Exit,
@@ -288,12 +291,14 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         (Section::Controle, i) if i >= 4 => (
             "",
             "",
-            match ui.aparelhos.get(i - 4).map(|a| a.tipo) {
-                Some(crate::aparelhos::Tipo::Controle) => icon::GAME,
-                Some(crate::aparelhos::Tipo::Mouse) => icon::APPS,
+            match (ui.aparelhos.get(i - 4).map(|a| a.tipo), bateria_da_linha(ui, i).map(|b| b.tipo)) {
+                (Some(crate::aparelhos::Tipo::Controle), _) | (None, Some(crate::baterias::Tipo::Controle)) => icon::GAME,
+                (Some(crate::aparelhos::Tipo::Mouse), _) | (None, Some(crate::baterias::Tipo::Mouse)) => icon::APPS,
+                (None, Some(crate::baterias::Tipo::Fone)) => icon::VOLUME,
                 _ => icon::KEY,
             },
-            End::Arrow,
+            // As linhas só de bateria não têm o que escolher.
+            if i - 4 < ui.aparelhos.len() { End::Arrow } else { End::Nada },
         ),
         (Section::Controle, 0) => (
             "Detectar automaticamente",
@@ -389,6 +394,39 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             "Conectar novamente",
             "Renove o acesso usando sua conta Xbox.",
             icon::REFRESH,
+            End::Arrow,
+        ),
+        (Section::Nuvem, i) if i < NUVEM_AUTOMATICO => {
+            let p = crate::nuvem::Provedor::TODOS[i];
+            (
+                p.nome(),
+                if ui.nuvem.entrando == Some(p) { "Entrando… aperte A para cancelar." } else { p.frase() },
+                if p == crate::nuvem::Provedor::Pasta { icon::FOLDER } else { icon::CLOUD },
+                End::Radio(ui.nuvem.conectado == Some(p)),
+            )
+        }
+        (Section::Nuvem, NUVEM_AUTOMATICO) => (
+            "Sincronizar sozinho",
+            "Ao abrir o jogo, traz o save mais novo; ao fechar, guarda o da partida.",
+            icon::REFRESH,
+            End::Toggle(ui.nuvem.automatico),
+        ),
+        (Section::Nuvem, NUVEM_TODOS) => (
+            "Sincronizar todos os jogos agora",
+            "Steam, Epic, GOG, repacks e emuladores da biblioteca, sem limite de jogos.",
+            icon::DOWNLOAD,
+            End::Arrow,
+        ),
+        (Section::Nuvem, NUVEM_CREDENCIAL) => (
+            if ui.nuvem.credencial { "Esquecer a credencial própria do Google" } else { "Usar uma credencial própria do Google" },
+            if ui.nuvem.credencial { "O Google Drive está usando a sua." } else { "Opcional: lê o client_secret….json da pasta Downloads. A de todos perde ritmo em abril de 2027." },
+            icon::KEY,
+            End::Arrow,
+        ),
+        (Section::Nuvem, _) => (
+            "Desconectar",
+            "Os saves que já estão na nuvem continuam lá.",
+            icon::CLOSE,
             End::Arrow,
         ),
         (Section::Celular, _) => (
@@ -606,8 +644,8 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
 
 /// O passo entre as categorias do trilho. 64 cabia nove; com a décima (Tela)
 /// a última saía do painel de 604 px.
-// 13 categorias cabem no painel de 630: 13 × 46 = 598.
-const RAIL_PITCH: f32 = 46.0;
+// 15 categorias cabem no painel de 630: 15 × 42 = 630.
+const RAIL_PITCH: f32 = 42.0;
 
 /// Quantas linhas de opção cabem sem rolar.
 pub const VISIBLE_ROWS: usize = 5;
@@ -619,6 +657,22 @@ pub const FONTES_ACTIONS: usize = 3;
 pub const XBOX_ACTIONS: usize = 6;
 /// A linha do "baixar todos os saves" na seção Xbox.
 pub const XBOX_SAVES_TODOS: usize = 5;
+
+/// As linhas de "Saves na nuvem" depois de uma por provedor.
+pub const NUVEM_AUTOMATICO: usize = crate::nuvem::Provedor::TODOS.len();
+pub const NUVEM_TODOS: usize = NUVEM_AUTOMATICO + 1;
+pub const NUVEM_CREDENCIAL: usize = NUVEM_TODOS + 1;
+pub const NUVEM_SAIR: usize = NUVEM_CREDENCIAL + 1;
+
+/// Quanto já foi do trabalho longo desta linha (os saves de todos os jogos).
+fn barra_da_linha(section: Section, i: usize, ui: &UiState) -> Option<f32> {
+    let (terminou, feitos, total) = match (section, i) {
+        (Section::Xbox, XBOX_SAVES_TODOS) => ui.saves_lote.as_ref().filter(|l| l.erro.is_empty()).map(|l| (l.terminou, l.feitos, l.total))?,
+        (Section::Nuvem, NUVEM_TODOS) => ui.nuvem.lote.as_ref().filter(|l| l.erro.is_empty()).map(|l| (l.terminou, l.feitos, l.total))?,
+        _ => return None,
+    };
+    Some(if terminou { 1.0 } else if total == 0 { 0.0 } else { feitos as f32 / total as f32 })
+}
 
 /// O que é a linha `i` da seção Xbox, além das fixas.
 pub enum LinhaConta<'a> {
@@ -704,7 +758,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
         Section::Tela => screen_choices(ui).len() + 5,
-        Section::Controle => section.actions() + ui.aparelhos.len(),
+        Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),
         _ => section.actions(),
     }
 }
@@ -729,8 +783,76 @@ fn theme_aviso() -> Color {
 /// Onde a lista de opções começa (na régua de 1600×900).
 const LINHAS_Y: f32 = 330.0;
 
-/// O estado da seção agora, e o que ele quer dizer.
-fn estado_texto<'a>(section: Section, ui: &'a UiState, in_actions: bool, value: &'a mut Label, meta: &'a mut Label) -> (&'a str, &'a str) {
+/// Uma fonte salva: nome, jogos, última atualização ou o problema — e o
+/// aviso de remoção armada, que espera o segundo aperto de X.
+#[allow(clippy::too_many_arguments)]
+fn source_row(
+    list: &mut QuadList,
+    atlas: &Atlas,
+    fonts: &Fonts,
+    ui: &UiState,
+    index: usize,
+    x0: f32,
+    y: f32,
+    e: f32,
+    scale: f32,
+) {
+    let s = |v: f32| v * scale;
+    let Some(row) = ui.sources.get(index) else { return };
+    let icons = atlas.font(fonts.system_icons);
+    let bold = atlas.font(fonts.chip_bold);
+    let small = atlas.font(fonts.micro);
+    let armed = !ui.source_remove_armed.is_empty() && ui.source_remove_armed == row.url;
+    let (name, text, tone) = textos_da_fonte(row, armed);
+    let (name, text) = (name.as_str(), text.as_str());
+    let glyph = if armed { icon::CLOSE } else { icon::LINK };
+    let ink = glass::letra(if armed { glass::DANGER } else { glass::TEXT }, e);
+    symbol(list, icons, glyph, x0, y + s(25.0), s(30.0), ink);
+    line(list, bold, x0 + s(56.0), y + s(10.0), name, s(800.0), ink);
+    line(list, small, x0 + s(56.0), y + s(45.0), text, s(880.0), glass::letra(tone, e));
+    symbol(list, icons, icon::CHEVRON, x0 + s(1006.0), y + s(30.0), s(20.0), glass::letra(glass::FAINT, e));
+}
+
+/// O nome, o recado e a cor dele de uma fonte salva.
+fn textos_da_fonte(row: &crate::layout::SourceRow, armed: bool) -> (String, String, Color) {
+    let short;
+    let name = if row.name.is_empty() {
+        short = crate::sources::short_name(&row.url);
+        short.as_str()
+    } else {
+        row.name.as_str()
+    };
+    let mut detail = Label::new();
+    let (text, tone) = if armed {
+        ("Aperte X de novo para remover esta fonte · B cancela", glass::DANGER)
+    } else if row.protected {
+        let _ = if row.cached {
+            write!(detail, "{} jogos · protegida pelo Cloudflare: use Verificar fontes protegidas", row.titles)
+        } else {
+            write!(detail, "Protegida pelo Cloudflare: use Verificar fontes protegidas")
+        };
+        (detail.text(), glass::SOFT)
+    } else if row.problem == crate::sources::AVISO_COPIA {
+        // A fonte funciona: os jogos vieram da cópia. É aviso, não falha.
+        let _ = write!(detail, "{} jogos · cópia pública do GitHub, pode estar desatualizada", row.titles);
+        (detail.text(), glass::SOFT)
+    } else if !row.problem.is_empty() {
+        let _ = write!(detail, "Falhou: {}", row.problem);
+        (detail.text(), glass::DANGER)
+    } else if row.cached {
+        let _ = if row.updated.is_empty() {
+            write!(detail, "{} jogos", row.titles)
+        } else {
+            write!(detail, "{} jogos · atualizada {}", row.titles, row.updated)
+        };
+        (detail.text(), glass::SOFT)
+    } else {
+        ("Ainda não baixada: use Atualizar fontes", glass::SOFT)
+    };
+    (name.to_string(), text.to_string(), tone)
+}
+/// O estado de agora de uma categoria, e o que ele quer dizer.
+fn estado_da_secao<'a>(section: Section, ui: &'a UiState, in_actions: bool, value: &'a mut Label, meta: &'a mut Label) -> (&'a str, &'a str) {
     match section {
         Section::Fontes => {
             let _ = write!(value, "{} fontes adicionadas", ui.sources.len());
@@ -833,6 +955,23 @@ fn estado_texto<'a>(section: Section, ui: &'a UiState, in_actions: bool, value: 
                 meta.text()
             },
         ),
+        Section::Nuvem => (
+            match (ui.nuvem.entrando, ui.nuvem.conectado) {
+                (Some(p), _) => { let _ = write!(value, "Entrando: {}…", p.nome()); value.text() }
+                (None, Some(p)) => {
+                    let _ = if ui.nuvem.conta.is_empty() { write!(value, "{} conectado", p.nome()) } else { write!(value, "{} · {}", p.nome(), ui.nuvem.conta) };
+                    value.text()
+                }
+                _ => "Escolha onde guardar os seus saves",
+            },
+            if ui.nuvem.conectado.is_none() {
+                "O save de cada jogo vai com você: comece num PC e continue no outro."
+            } else if ui.nuvem.automatico {
+                "Sincroniza ao abrir e ao fechar cada jogo. Ficam as 10 últimas versões de cada save."
+            } else {
+                "Só sincroniza quando você mandar. Ficam as 10 últimas versões de cada save."
+            },
+        ),
         Section::Celular => (
             match (ui.celular_ligado, ui.celular_endereco.is_empty()) {
                 (false, _) => "Desligado",
@@ -896,126 +1035,151 @@ fn estado_texto<'a>(section: Section, ui: &'a UiState, in_actions: bool, value: 
         }
     }
 }
+/// A carga da linha `i` de Controle e aparelhos: a do aparelho dela ou, depois do último, a de
+/// quem não tem tela para escolher (o fone).
+fn bateria_da_linha(ui: &UiState, i: usize) -> Option<&crate::baterias::Item> {
+    let n = i.checked_sub(4)?;
+    match ui.aparelhos.get(n) {
+        Some(a) => crate::baterias::do_aparelho(a, &ui.aparelhos, &ui.baterias),
+        None => crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).nth(n - ui.aparelhos.len()),
+    }
+}
 
-/// O título e a explicação da linha `i`: os monitores, os aparelhos, as contas e o "baixar
-/// todos" são de agora, não texto fixo.
-fn linha_texto<'a>(section: Section, i: usize, ui: &'a UiState, row: &Action<'a>, aparelho_titulo: &'a mut Label, screen_detail: &'a mut Label) -> (&'a str, &'a str) {
+/// O título e a segunda linha de uma opção: os de sempre, ou os de agora (monitores,
+/// aparelhos, contas).
+fn textos_da_linha<'a>(section: Section, i: usize, ui: &'a UiState, row: &Action<'a>, aparelho_titulo: &'a mut Label, screen_detail: &'a mut Label) -> (&'a str, &'a str) {
     match (section, screen_choices(ui).get(i)) {
-        (Section::Controle, _) if i >= 4 && i - 4 < ui.aparelhos.len() => {
-            let a = &ui.aparelhos[i - 4];
-            let _ = write!(aparelho_titulo, "{} · {}", a.tipo.nome(), a.nome);
-            let console = crate::monitors::index_of(&ui.monitors, &ui.monitor_id).map(|k| ui.monitors[k].id.clone()).unwrap_or_default();
-            match ui.aparelho_escolhas.tela_de(a, &ui.monitors, &ui.monitor_id) {
-                _ if ui.monitors.len() < 2 => { let _ = write!(screen_detail, "Ligue uma segunda tela para separar os aparelhos"); }
-                Some(m) if m.id == console && a.tipo != crate::aparelhos::Tipo::Controle && !crate::interception::pronto() => {
-                    let _ = write!(screen_detail, "Na tela do console ({}) · precisa do driver de teclado e mouse", m.name);
+            (Section::Controle, _) if i >= 4 && i - 4 < ui.aparelhos.len() => {
+                let a = &ui.aparelhos[i - 4];
+                // "USB Receiver" não diz de quem é: o aparelho que contou a carga contou o nome também.
+                let _ = match bateria_da_linha(ui, i).filter(|_| crate::baterias::generico(&a.nome)) {
+                    Some(b) => write!(aparelho_titulo, "{}", b.titulo()),
+                    None => write!(aparelho_titulo, "{}", crate::baterias::titulo(a.tipo.nome(), &a.nome)),
+                };
+                let console = crate::monitors::index_of(&ui.monitors, &ui.monitor_id).map(|k| ui.monitors[k].id.clone()).unwrap_or_default();
+                if let Some(b) = bateria_da_linha(ui, i) { let _ = write!(screen_detail, "{} · ", b.frase()); }
+                match ui.aparelho_escolhas.tela_de(a, &ui.monitors, &ui.monitor_id) {
+                    _ if ui.monitors.len() < 2 => { let _ = write!(screen_detail, "Ligue uma segunda tela para separar os aparelhos"); }
+                    Some(m) if m.id == console && a.tipo != crate::aparelhos::Tipo::Controle && !crate::interception::pronto() => {
+                        let _ = write!(screen_detail, "Na tela do console ({}) · precisa do driver de teclado e mouse", m.name);
+                    }
+                    Some(m) if m.id == console => { let _ = write!(screen_detail, "Na tela do console ({}) · aperte para trocar", m.name); }
+                    Some(m) => { let _ = write!(screen_detail, "Na tela {} (Windows) · aperte para trocar", m.name); }
+                    None => {}
                 }
-                Some(m) if m.id == console => { let _ = write!(screen_detail, "Na tela do console ({}) · aperte para trocar", m.name); }
-                Some(m) => { let _ = write!(screen_detail, "Na tela {} (Windows) · aperte para trocar", m.name); }
-                None => {}
+                (aparelho_titulo.text(), screen_detail.text())
             }
-            (aparelho_titulo.text(), screen_detail.text())
-        }
-        (Section::Tela, Some(screen)) => {
-            match estado_da_tela(ui, i) {
-                Some(EstadoTela::Ausente) => {
-                    let _ = write!(screen_detail, "Não detectada agora · ligue a tela no botão dela ou confira o cabo e a entrada");
+            (Section::Controle, _) if i >= 4 => {
+                if let Some(b) = bateria_da_linha(ui, i) {
+                    let _ = write!(aparelho_titulo, "{}", b.titulo());
+                    let _ = write!(screen_detail, "{}", b.frase());
                 }
-                Some(EstadoTela::Desligada) => {
-                    let _ = write!(screen_detail, "Desligada no Windows · X liga · A liga e usa no console");
-                }
-                _ => {
-                    let _ = write!(
-                        screen_detail,
-                        "{} × {} · {} Hz{}",
-                        screen.width(),
-                        screen.height(),
-                        screen.hz,
-                        if screen.primary { " · principal do Windows" } else { "" }
-                    );
-                }
+                (aparelho_titulo.text(), screen_detail.text())
             }
-            (screen.name.as_str(), screen_detail.text())
-        }
-        // As contas guardadas: o e-mail e o que apertar faz.
-        (Section::Xbox, _) if i == XBOX_SAVES_TODOS && ui.saves_lote.is_some() => {
-            let l = ui.saves_lote.as_ref().unwrap();
-            if !l.erro.is_empty() {
-                let _ = write!(aparelho_titulo, "Baixar todos os saves");
-                let _ = write!(screen_detail, "Não começou: {}", l.erro);
-            } else if l.terminou {
-                let _ = write!(aparelho_titulo, "Saves baixados: {} jogos", l.com_save);
-                let _ = write!(screen_detail, "{} vazios · {} sem versão de PC · {} falharam · aperte para conferir de novo", l.vazios, l.pulados, l.falhas);
-            } else if l.total == 0 {
-                let _ = write!(aparelho_titulo, "Baixando saves…");
-                let _ = write!(screen_detail, "Lendo a lista de jogos da conta");
-            } else {
-                let _ = write!(aparelho_titulo, "Baixando saves… {} de {} · faltam {}", l.feitos, l.total, l.total - l.feitos.min(l.total));
-                let mut atual: String = l.atual.chars().take(48).collect();
-                if atual.len() < l.atual.len() { atual.push('…'); }
-                let _ = write!(screen_detail, "{} com save · {} falharam · {}", l.com_save, l.falhas, atual);
+            (Section::Tela, Some(screen)) => {
+                match estado_da_tela(ui, i) {
+                    Some(EstadoTela::Ausente) => {
+                        let _ = write!(screen_detail, "Não detectada agora · ligue a tela no botão dela ou confira o cabo e a entrada");
+                    }
+                    Some(EstadoTela::Desligada) => {
+                        let _ = write!(screen_detail, "Desligada no Windows · X liga · A liga e usa no console");
+                    }
+                    _ => {
+                        let _ = write!(
+                            screen_detail,
+                            "{} × {} · {} Hz{}",
+                            screen.width(),
+                            screen.height(),
+                            screen.hz,
+                            if screen.primary { " · principal do Windows" } else { "" }
+                        );
+                    }
+                }
+                (screen.name.as_str(), screen_detail.text())
             }
-            (aparelho_titulo.text(), screen_detail.text())
-        }
-        (Section::Xbox, _) if i >= XBOX_ACTIONS => match linha_conta(ui, i) {
-            Some(LinhaConta::Loja(c)) => (c, if ui.loja_remover == c {
-                "Aperte de novo para remover esta conta da loja · os jogos dela saem da biblioteca"
-            } else {
-                "Conta da loja · aperte para remover"
-            }),
-            Some(LinhaConta::Xbox(c)) => (c, if ui.xbox_conta_ativa == c {
-                "Conta Xbox ativa · saves, conquistas e amigos"
-            } else {
-                "Conta Xbox guardada · aperte para usar esta"
-            }),
-            None => (row.label, row.detail),
-        },
-        _ => (row.label, row.detail),
+            (Section::Nuvem, _) if i == NUVEM_TODOS && ui.nuvem.lote.is_some() => {
+                let l = ui.nuvem.lote.as_ref().unwrap();
+                if !l.erro.is_empty() {
+                    let _ = write!(aparelho_titulo, "Sincronizar todos os jogos agora");
+                    let _ = write!(screen_detail, "Não terminou: {}", l.erro);
+                } else if l.terminou {
+                    let _ = write!(aparelho_titulo, "Saves sincronizados: {} jogos conferidos", l.feitos);
+                    // O que pede a mão da pessoa vem antes: o fim da linha pode ser cortado.
+                    if let Some(j) = l.conflitos.first() {
+                        let _ = write!(screen_detail, "Escolha o save na ficha de {j}");
+                        if l.conflitos.len() > 1 { let _ = write!(screen_detail, " e de mais {}", l.conflitos.len() - 1); }
+                        let _ = write!(screen_detail, " · ");
+                    }
+                    if l.falhas > 0 { let _ = write!(screen_detail, "{} falharam · ", l.falhas); }
+                    if let Some(j) = l.grandes.first() { let _ = write!(screen_detail, "{j} passa de 1 GB: envie pela ficha · "); }
+                    let _ = write!(screen_detail, "{} subiram · {} desceram · {} já em dia", l.subiram, l.desceram, l.iguais);
+                } else {
+                    let _ = write!(aparelho_titulo, "Sincronizando… {} de {}", l.feitos, l.total);
+                    let atual: String = l.atual.chars().take(48).collect();
+                    let _ = write!(screen_detail, "{} subiram · {} desceram · {}", l.subiram, l.desceram, atual);
+                }
+                (aparelho_titulo.text(), screen_detail.text())
+            }
+            // As contas guardadas: o e-mail e o que apertar faz.
+            (Section::Xbox, _) if i == XBOX_SAVES_TODOS && ui.saves_lote.is_some() => {
+                let l = ui.saves_lote.as_ref().unwrap();
+                if !l.erro.is_empty() {
+                    let _ = write!(aparelho_titulo, "Baixar todos os saves");
+                    let _ = write!(screen_detail, "Não começou: {}", l.erro);
+                } else if l.terminou {
+                    let _ = write!(aparelho_titulo, "Saves baixados: {} jogos", l.com_save);
+                    let _ = write!(screen_detail, "{} vazios · {} sem versão de PC · {} falharam · aperte para conferir de novo", l.vazios, l.pulados, l.falhas);
+                } else if l.total == 0 {
+                    let _ = write!(aparelho_titulo, "Baixando saves…");
+                    let _ = write!(screen_detail, "Lendo a lista de jogos da conta");
+                } else {
+                    let _ = write!(aparelho_titulo, "Baixando saves… {} de {} · faltam {}", l.feitos, l.total, l.total - l.feitos.min(l.total));
+                    let mut atual: String = l.atual.chars().take(48).collect();
+                    if atual.len() < l.atual.len() { atual.push('…'); }
+                    let _ = write!(screen_detail, "{} com save · {} falharam · {}", l.com_save, l.falhas, atual);
+                }
+                (aparelho_titulo.text(), screen_detail.text())
+            }
+            (Section::Xbox, _) if i >= XBOX_ACTIONS => match linha_conta(ui, i) {
+                Some(LinhaConta::Loja(c)) => (c, if ui.loja_remover == c {
+                    "Aperte de novo para remover esta conta da loja · os jogos dela saem da biblioteca"
+                } else {
+                    "Conta da loja · aperte para remover"
+                }),
+                Some(LinhaConta::Xbox(c)) => (c, if ui.xbox_conta_ativa == c {
+                    "Conta Xbox ativa · saves, conquistas e amigos"
+                } else {
+                    "Conta Xbox guardada · aperte para usar esta"
+                }),
+                None => (row.label, row.detail),
+            },
+            _ => (row.label, row.detail),
     }
 }
-
-/// Como está uma fonte salva, e se é um erro (ou a remoção armada).
-fn fonte_texto<'a>(row: &crate::layout::SourceRow, armed: bool, detail: &'a mut Label) -> (&'a str, bool) {
-    if armed {
-        ("Aperte X de novo para remover esta fonte · B cancela", true)
-    } else if row.protected {
-        let _ = if row.cached {
-            write!(detail, "{} jogos · protegida pelo Cloudflare: use Verificar fontes protegidas", row.titles)
-        } else {
-            write!(detail, "Protegida pelo Cloudflare: use Verificar fontes protegidas")
-        };
-        (detail.text(), false)
-    } else if row.problem == crate::sources::AVISO_COPIA {
-        // A fonte funciona: os jogos vieram da cópia. É aviso, não falha.
-        let _ = write!(detail, "{} jogos · cópia pública do GitHub, pode estar desatualizada", row.titles);
-        (detail.text(), false)
-    } else if !row.problem.is_empty() {
-        let _ = write!(detail, "Falhou: {}", row.problem);
-        (detail.text(), true)
-    } else if row.cached {
-        let _ = if row.updated.is_empty() {
-            write!(detail, "{} jogos", row.titles)
-        } else {
-            write!(detail, "{} jogos · atualizada {}", row.titles, row.updated)
-        };
-        (detail.text(), false)
-    } else {
-        ("Ainda não baixada: use Atualizar fontes", false)
-    }
+/// Uma opção pronta para desenhar noutro tema.
+pub(crate) struct LinhaPronta {
+    pub titulo: String,
+    pub detalhe: String,
+    pub glifo: char,
+    pub fim: End,
+    pub perigo: bool,
+    /// Quanto já foi, no "baixar todos os saves".
+    pub barra: Option<f32>,
 }
-
-/// O recado que chegou enquanto a pessoa está na seção.
-pub(crate) fn recado(section: Section, ui: &UiState) -> &str {
-    match section {
-        Section::Fontes => ui.catalogue_status.as_str(),
-        Section::Debrid | Section::Downloads => ui.download_status.as_str(),
-        Section::Xbox => ui.status.as_str(),
-        Section::Sistema | Section::Som | Section::Tela | Section::Celular => ui.catalogue_status.as_str(),
-        Section::Seguranca => ui.seguranca.mensagem.as_str(),
-        _ => "",
+pub(crate) fn linha_pronta(section: Section, i: usize, ui: &UiState) -> LinhaPronta {
+    if section == Section::Fontes && i >= FONTES_ACTIONS {
+        if let Some(row) = ui.sources.get(i - FONTES_ACTIONS) {
+            let armada = !ui.source_remove_armed.is_empty() && ui.source_remove_armed == row.url;
+            let (titulo, detalhe, tom) = textos_da_fonte(row, armada);
+            return LinhaPronta { titulo, detalhe, glifo: if armada { icon::CLOSE } else { icon::LINK }, fim: End::Arrow, perigo: tom == glass::DANGER, barra: None };
+        }
     }
+    let row = action(section, i, ui);
+    let (mut titulo, mut detalhe) = (Label::new(), Label::new());
+    let (titulo, detalhe) = textos_da_linha(section, i, ui, &row, &mut titulo, &mut detalhe);
+    let barra = barra_da_linha(section, i, ui);
+    LinhaPronta { titulo: titulo.to_string(), detalhe: detalhe.to_string(), glifo: row.glyph, perigo: matches!(row.end, End::Exit), fim: row.end, barra }
 }
-
 /// O que uma linha tem na ponta, para quem desenha de outro jeito (o tema Xbox).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ponta { Abre, Liga(bool), Escolhe(bool), Sai }
@@ -1026,60 +1190,43 @@ pub(crate) fn linha(section: Section, i: usize, ui: &UiState) -> Linha {
     if section == Section::Fontes && i >= FONTES_ACTIONS {
         let Some(row) = ui.sources.get(i - FONTES_ACTIONS) else { return Linha { titulo: String::new(), detalhe: String::new(), ponta: Ponta::Abre, erro: false } };
         let armada = !ui.source_remove_armed.is_empty() && ui.source_remove_armed == row.url;
-        let mut l = Label::new();
-        let (detalhe, erro) = fonte_texto(row, armada, &mut l);
-        let titulo = if row.name.is_empty() { crate::sources::short_name(&row.url) } else { row.name.clone() };
-        return Linha { titulo, detalhe: detalhe.into(), ponta: Ponta::Abre, erro };
+        let (titulo, detalhe, tom) = textos_da_fonte(row, armada);
+        return Linha { titulo, detalhe, ponta: Ponta::Abre, erro: tom == glass::DANGER };
     }
     let row = action(section, i, ui);
-    let ponta = match row.end { End::Arrow => Ponta::Abre, End::Toggle(v) => Ponta::Liga(v), End::Radio(v) => Ponta::Escolhe(v), End::Exit => Ponta::Sai };
+    let ponta = match row.end { End::Arrow | End::Nada => Ponta::Abre, End::Toggle(v) => Ponta::Liga(v), End::Radio(v) => Ponta::Escolhe(v), End::Exit => Ponta::Sai };
     let (mut a, mut b) = (Label::new(), Label::new());
-    let (titulo, detalhe) = linha_texto(section, i, ui, &row, &mut a, &mut b);
+    let (titulo, detalhe) = textos_da_linha(section, i, ui, &row, &mut a, &mut b);
     Linha { titulo: titulo.into(), detalhe: detalhe.into(), ponta, erro: false }
 }
 
+/// O estado de uma categoria, para outro tema.
 pub(crate) fn estado(section: Section, ui: &UiState) -> (String, String) {
     let (mut a, mut b) = (Label::new(), Label::new());
-    let (x, y) = estado_texto(section, ui, false, &mut a, &mut b);
-    (x.into(), y.into())
+    let (estado, detalhe) = estado_da_secao(section, ui, false, &mut a, &mut b);
+    (estado.to_string(), detalhe.to_string())
 }
-
-/// Uma fonte salva: nome, jogos, última atualização ou o problema — e o
-/// aviso de remoção armada, que espera o segundo aperto de X.
-#[allow(clippy::too_many_arguments)]
-fn source_row(
-    list: &mut QuadList,
-    atlas: &Atlas,
-    fonts: &Fonts,
-    ui: &UiState,
-    index: usize,
-    x0: f32,
-    y: f32,
-    e: f32,
-    scale: f32,
-) {
-    let s = |v: f32| v * scale;
-    let Some(row) = ui.sources.get(index) else { return };
-    let icons = atlas.font(fonts.system_icons);
-    let bold = atlas.font(fonts.chip_bold);
-    let small = atlas.font(fonts.micro);
-    let armed = !ui.source_remove_armed.is_empty() && ui.source_remove_armed == row.url;
-    let mut detail = Label::new();
-    let short;
-    let name = if row.name.is_empty() {
-        short = crate::sources::short_name(&row.url);
-        short.as_str()
+/// O recado de agora de uma categoria (a fonte baixando, o erro da conta).
+pub(crate) fn recado(section: Section, ui: &UiState) -> &str {
+    match section {
+        Section::Fontes => ui.catalogue_status.as_str(),
+        Section::Debrid | Section::Downloads => ui.download_status.as_str(),
+        Section::Xbox => ui.status.as_str(),
+        Section::Nuvem => ui.nuvem.recado.as_str(),
+        Section::Sistema | Section::Som | Section::Tela | Section::Celular => ui.catalogue_status.as_str(),
+        Section::Seguranca => ui.seguranca.mensagem.as_str(),
+        _ => "",
+    }
+}
+/// O que os botões fazem nas opções de uma categoria.
+pub(crate) fn legenda(section: Section, ui: &UiState) -> &'static str {
+    if section == Section::Fontes && ui.settings_action >= FONTES_ACTIONS {
+        "[A] Atualizar fonte     [X] Remover     [B] Voltar"
+    } else if let Some(estado) = estado_da_tela(ui, ui.settings_action).filter(|_| section == Section::Tela) {
+        legenda_da_tela(estado)
     } else {
-        row.name.as_str()
-    };
-    let (text, erro) = fonte_texto(row, armed, &mut detail);
-    let tone = if erro { glass::DANGER } else { glass::SOFT };
-    let glyph = if armed { icon::CLOSE } else { icon::LINK };
-    let ink = glass::letra(if armed { glass::DANGER } else { glass::TEXT }, e);
-    symbol(list, icons, glyph, x0, y + s(25.0), s(30.0), ink);
-    line(list, bold, x0 + s(56.0), y + s(10.0), name, s(800.0), ink);
-    line(list, small, x0 + s(56.0), y + s(45.0), text, s(880.0), glass::letra(tone, e));
-    symbol(list, icons, icon::CHEVRON, x0 + s(1006.0), y + s(30.0), s(20.0), glass::letra(glass::FAINT, e));
+        "[A] Selecionar     [B] Voltar"
+    }
 }
 
 /// Native-resolution geometry anchored to a 1600×900 TV safe area. On wider
@@ -1158,9 +1305,8 @@ pub fn draw(
     list.shift_fade(at, 0.0, lift(p), p);
 
     /* ---------------- bloco 1: o estado agora, e o que ele quer dizer ---------------- */
-    let mut value = Label::new();
-    let mut meta = Label::new();
-    let (status, detail) = estado_texto(section, ui, in_actions, &mut value, &mut meta);
+    let (mut value, mut meta) = (Label::new(), Label::new());
+    let (status, detail) = estado_da_secao(section, ui, in_actions, &mut value, &mut meta);
     let at = list.mark();
     let (tx, largura) = (x(462.0), if section == Section::Controle { s(820.0) } else { s(1060.0) });
     line(list, body, tx, s(216.0), status, largura, glass::TEXT);
@@ -1221,7 +1367,7 @@ pub fn draw(
                 // Monitores: o nome e o modo são de agora, não texto fixo.
                 let mut screen_detail = Label::new();
                 let mut aparelho_titulo = Label::new();
-                let (title, detail) = linha_texto(section, i, ui, &row, &mut aparelho_titulo, &mut screen_detail);
+                let (title, detail) = textos_da_linha(section, i, ui, &row, &mut aparelho_titulo, &mut screen_detail);
                 let exit = matches!(row.end, End::Exit);
                 let ink = glass::letra(if exit { glass::DANGER } else { glass::TEXT }, e);
                 // Uma lista de estilos não ganha nada com o mesmo ícone em toda linha.
@@ -1230,16 +1376,14 @@ pub fn draw(
                     x(518.0)
                 };
                 // Com a barrinha à direita, o texto para antes dela.
-                let largura = if section == Section::Xbox && i == XBOX_SAVES_TODOS && ui.saves_lote.is_some() { s(620.0) } else { s(800.0) };
+                let barra = barra_da_linha(section, i, ui);
+                let largura = if barra.is_some() { s(620.0) } else { s(800.0) };
                 line(list, bold, tx, y + s(10.0), title, largura, ink);
                 line(list, label, tx, y + s(45.0), detail, largura, glass::letra(glass::SOFT, e));
                 // A barrinha do "baixar todos": quanto já foi, à direita da linha.
-                if section == Section::Xbox && i == XBOX_SAVES_TODOS {
-                    if let Some(l) = ui.saves_lote.as_ref().filter(|l| l.erro.is_empty()) {
-                        let feito = if l.terminou { 1.0 } else if l.total == 0 { 0.0 } else { l.feitos as f32 / l.total as f32 };
-                        let (bx, by, bw, bh) = (x(1150.0), y + s(36.0), s(280.0), s(8.0));
-                        if e > 0.5 { glass::trilho(list, bx, by, bw, bh, feito, glass::TEXT, e); } else { glass::filamento(list, bx, by, bw, bh, feito); }
-                    }
+                if let Some(feito) = barra {
+                    let (bx, by, bw, bh) = (x(1150.0), y + s(36.0), s(280.0), s(8.0));
+                    if e > 0.5 { glass::trilho(list, bx, by, bw, bh, feito, glass::TEXT, e); } else { glass::filamento(list, bx, by, bw, bh, feito); }
                 }
                 let ex = x(1460.0);
                 let switch = |on: bool| m.switches.get(i).map_or(if on { 1.0 } else { 0.0 }, |f| f.get(if on { 1.0 } else { 0.0 }));
@@ -1255,6 +1399,7 @@ pub fn draw(
                             symbol(list, icons, icon::CHECK, ex + s(7.0), y + s(31.0), s(18.0), alpha(mix_color(glass::TINTA, glass::BRASA, e), v));
                         }
                     }
+                    End::Nada => {}
                     _ => symbol(list, icons, icon::CHEVRON, ex + s(8.0), y + s(30.0), s(20.0), glass::letra(glass::FAINT, e)),
                 }
             }

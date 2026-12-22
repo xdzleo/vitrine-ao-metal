@@ -70,7 +70,7 @@ fn chegou(ui: &UiState) -> f32 { if ui.motion.reduced { 1.0 } else { trecho(ui.x
 
 impl Tela<'_, '_, '_> {
     /// O ícone de um programa, ou a inicial dele numa chapa.
-    fn icone(&mut self, slot: i32, nome: &str, x: f32, y: f32, d: f32) {
+    fn icone_do_app(&mut self, slot: i32, nome: &str, x: f32, y: f32, d: f32) {
         let s = self.r.s;
         if slot >= 0 { return self.list.icon(x * s, y * s, d * s, d * s, slot as u32, d * 0.08 * s); }
         self.ret(x, y, d, d, d * 0.08, argb(0xff4a4a4a));
@@ -82,7 +82,7 @@ impl Tela<'_, '_, '_> {
     /// O do cartão `i`: 0 é o Tungsten.
     fn icone_da_troca(&mut self, i: usize, x: f32, y: f32, d: f32) {
         let (ui, s) = (self.ui, self.r.s);
-        if i > 0 { if let Some(j) = ui.janelas.get(i - 1) { self.icone(j.slot, &j.titulo, x, y, d); } return; }
+        if i > 0 { if let Some(j) = ui.janelas.get(i - 1) { self.icone_do_app(j.slot, &j.titulo, x, y, d); } return; }
         self.list.push(layout::Quad { rect: [x * s, y * s, d * s, d * s], fill: [1.0; 4], params: [d * 0.16 * s, 0.0, 8.0, 0.0], uv: [0.0, 0.0, 1.0, 1.0], ..Default::default() });
     }
     /// Uma dica de letra no anel branco, como a troca escreve embaixo do cartão.
@@ -276,7 +276,7 @@ pub fn tarefas(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, 
             t.ret(X0, y, LW, LH, 3.0, if foco { BLOCO_FOCO } else { BLOCO });
             if foco { anel = Some(y); }
             let slot = ui.pc.icones.get(&crate::painel_pc::chave_do_exe(&g.caminho)).copied().unwrap_or(-1);
-            t.icone(slot, &g.nome, X0 + 22.0, cy - 29.0, 58.0);
+            t.icone_do_app(slot, &g.nome, X0 + 22.0, cy - 29.0, 58.0);
             let cor = if g.protegido { argb(0xff8a8a8a) } else { TEXTO };
             let larg = cpu - 130.0 - (X0 + 104.0);
             t.fala_ate(R26, X0 + 104.0, y + 32.0, &g.nome, larg, cor);
@@ -328,14 +328,14 @@ pub fn apps(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: 
             let (a, y, foco) = (&l[i], LY + LP * pos as f32, i == sel);
             t.ret(X0, y, LW, LH, 3.0, if foco { BLOCO_FOCO } else { BLOCO });
             if foco { anel = Some(y); }
-            t.icone(a.slot, &a.nome, X0 + 22.0, y + 17.0, 58.0);
+            t.icone_do_app(a.slot, &a.nome, X0 + 22.0, y + 17.0, 58.0);
             t.fala_ate(R26, X0 + 104.0, y + LH * 0.5, &a.nome, LW - 140.0, TEXTO);
             t.list.alvo_clique(X0 * s, y * s, LW * s, LH * s, foco, |ui, i| ui.console.selected = i, i);
         }
         if let Some(y) = anel { t.borda(X0, y, LW, LH, 8.0, 5.0); }
         trilho_da_lista(t, &vista, n);
         if let Some(a) = l.get(sel) {
-            t.icone(a.slot, &a.nome, DX, LY, 160.0);
+            t.icone_do_app(a.slot, &a.nome, DX, LY, 160.0);
             let larg = (t.r.w - DX - 98.0).max(200.0);
             let mut y = LY + 206.0;
             for linha in t.quebra(M40, &a.nome, larg * 1.2, 3) { t.menor(M40, 0.85, DX, y, &linha, larg, TEXTO); y += 44.0; }

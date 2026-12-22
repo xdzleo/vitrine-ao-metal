@@ -1,7 +1,7 @@
 use super::{Config, Guest, HostEvent, Pending, Result, WS, protocol};
 use lowlat_host::{Admission, Peer, Event, admission::{Transport, Kind}};
 use lowlat_kessel::{Client, Connect, Role, message::{OfferRelay, CandexRelay, CancelRelay, Relayed, Credentials, ConnUpdate}};
-use std::{collections::HashMap, time::{Duration, Instant}};
+use std::{collections::{HashMap,HashSet}, time::{Duration, Instant}};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -24,14 +24,21 @@ impl Handle {
         Self { tx, task }
     }
     pub fn send(&self, command: Command) -> Result<()> { self.tx.try_send(command).map_err(|_| "O host está ocupado ou já encerrou.".into()) }
-    pub async fn close(self) { let _ = self.tx.send(Command::Stop).await; let _ = self.task.await; }
+    /// Encerra com o Tungsten. Com prazo: um codificador preso não segura a saída do aplicativo.
+    pub async fn close(self) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), async { let _ = self.tx.send(Command::Stop).await; let _ = self.task.await; }).await;
+    }
 }
+/// Quanto um pedido de acesso espera pela resposta de quem está neste PC.
+const ESPERA: Duration = Duration::from_secs(60);
 struct Waiting { offer: OfferRelay, at: Instant, candidates: Vec<lowlat_kessel::message::RelayedCandidate> }
 struct Host {
     seam: Admission,
     config: Config,
     peers: HashMap<String,(String,String)>,
     waiting: HashMap<String, Waiting>,
+    /// As tentativas que viraram sessão. As outras ainda estão combinando o caminho.
+    ligados: HashSet<String>,
 }
 impl Host {
     async fn new(config: Config) -> Result<Self> {
@@ -56,7 +63,7 @@ impl Host {
                 virtual_fallback:false,wake_display:false,hold_memory_clock:false,own_display:Default::default(),
             }),
         });
-        Ok(Self {seam,config,peers:HashMap::new(),waiting:HashMap::new()})
+        Ok(Self {seam,config,peers:HashMap::new(),waiting:HashMap::new(),ligados:HashSet::new()})
     }
     fn advertisement(&self) -> ConnUpdate {
         ConnUpdate { loader_v:0,service_v:0,os:"Windows".into(),os_v:"10".into(),platform:"windows".into(),
@@ -66,10 +73,25 @@ impl Host {
     }
     fn advertise(&self, signal: &Client) -> Result<()> { signal.send("conn_update",&self.advertisement()).map_err(|_| protocol::SEM_SINAL.into()) }
     fn people(&self, events: &mpsc::UnboundedSender<HostEvent>) {
-        let guests = self.seam.guests().iter().map(|g| Guest {number:g.number,name:self.peers.get(&g.attempt).map(|p|p.1.clone()).unwrap_or_else(||format!("convidado {}",g.number)),latency:g.metrics.network_ms}).collect();
+        let guests = self.seam.guests().iter().map(|g| Guest {number:g.number,name:self.peers.get(&g.attempt).map(|p|p.1.clone()).unwrap_or_else(||format!("convidado {}",g.number)),latency:g.metrics.network_ms,connected:self.ligados.contains(&g.attempt)}).collect();
         let mut pending:Vec<_> = self.waiting.values().map(|w|Pending {id:w.offer.attempt_id.clone(),name:display_name(&w.offer)}).collect();
         pending.sort_by(|a,b|a.id.cmp(&b.id));
         let _ = events.send(HostEvent::People(guests,pending));
+    }
+    /// Esquece uma tentativa e devolve o lugar dela: a lista de quem fica e o anúncio no Parsec
+    /// são refeitos (sem isto, "cheio" continuava valendo para quem já tinha desistido).
+    fn encerrar(&mut self, attempt: &str, signal: Option<&Client>) -> Result<()> {
+        self.seam.end_connection(attempt); self.ligados.remove(attempt);
+        if self.peers.remove(attempt).is_none() { return Ok(()); }
+        protocol::roster(&mut self.seam);
+        if let Some(signal) = signal { self.advertise(signal)?; }
+        Ok(())
+    }
+    /// O canal com o Parsec caiu: quem ainda combinava a conexão por ele não tem como terminar,
+    /// e ficava ocupando um lugar e uma porta. Quem já está ligado não depende dele.
+    fn abandonar(&mut self) {
+        for id in por_combinar(self.peers.keys(), &self.ligados) { let _ = self.encerrar(&id, None); }
+        self.waiting.clear();
     }
     fn admit(&mut self, offer: OfferRelay, signal: &Client) -> Result<()> {
         let id = &offer.attempt_id;
@@ -108,7 +130,7 @@ impl Host {
             Command::Reject(id) => if let Some(w) = self.waiting.remove(&id) { if let Some(signal) = signal { protocol::answer(signal,&id,&w.offer.from,None)?; } },
             Command::Approve(id) => if let Some(w) = self.waiting.remove(&id) {
                 if let Some(signal) = signal {
-                    if w.at.elapsed() < Duration::from_secs(30) {
+                    if w.at.elapsed() < ESPERA {
                         self.admit(w.offer,signal)?;
                         for data in w.candidates { self.candidate(CandexRelay {attempt_id:id.clone(),data}); }
                     } else { protocol::answer(signal,&id,&w.offer.from,None)?; }
@@ -122,8 +144,8 @@ impl Host {
             match received.event {
                 Event::Candidate {attempt,addr,from_stun,lan} => if let (Some(signal),Some(peer)) = (signal,self.peers.get(&attempt)) { protocol::candidate(signal,&attempt,&peer.0,addr,lan,from_stun,false)?; },
                 Event::Ready {attempt} => if let (Some(signal),Some(peer)) = (signal,self.peers.get(&attempt)) { protocol::candidate(signal,&attempt,&peer.0,protocol::MARKER,false,false,true)?; },
-                Event::Established {..} => { protocol::roster(&mut self.seam); protocol::tell_video(&mut self.seam,&self.config,None); if let Some(signal) = signal { self.advertise(signal)?; } }
-                Event::Ended {attempt,..} => {self.seam.end_connection(&attempt);self.peers.remove(&attempt);protocol::roster(&mut self.seam);if let Some(signal)=signal{self.advertise(signal)?;}}
+                Event::Established {attempt,..} => { self.ligados.insert(attempt); protocol::roster(&mut self.seam); protocol::tell_video(&mut self.seam,&self.config,None); if let Some(signal) = signal { self.advertise(signal)?; } }
+                Event::Ended {attempt,..} => self.encerrar(&attempt,signal)?,
                 Event::UserData {guest,id,text} => protocol::user_data(&mut self.seam,&self.config,guest,id,&text),
                 Event::CaptureChanged {..} => protocol::tell_video(&mut self.seam,&self.config,None),
                 Event::InputOwnerChanged {..} => {}
@@ -141,11 +163,13 @@ impl Host {
         for attempt in self.peers.keys() { self.seam.end_connection(attempt); }
     }
 }
+fn por_combinar<'a>(peers: impl Iterator<Item = &'a String>, ligados: &HashSet<String>) -> Vec<String> { peers.filter(|id| !ligados.contains(*id)).cloned().collect() }
 fn display_name_parts(name: &str, id: u64) -> String { if name.trim().is_empty() {format!("convidado {id}")} else {name.chars().filter(|c|!c.is_control()).take(64).collect()} }
 fn display_name(offer: &OfferRelay) -> String { display_name_parts(&offer.user.name,offer.user.id) }
 
 async fn run(config: Config, session: Zeroizing<String>, mut commands: mpsc::Receiver<Command>, events: &mpsc::UnboundedSender<HostEvent>) -> Result<()> {
     let _ = events.send(HostEvent::Connecting);
+    let _relogio = crate::prioridade::Relogio::fino();
     // The DNS/preflight start is cancellable before any capture is created.
     let mut host = tokio::select! {
         result = Host::new(config) => result?,
@@ -193,7 +217,7 @@ async fn run(config: Config, session: Zeroizing<String>, mut commands: mpsc::Rec
                             },
                             "candex_relay" => if let Ok(relay) = serde_json::from_value(message.payload) { host.candidate(relay); },
                             "offer_cancel_relay" => if let Ok(cancel) = serde_json::from_value::<CancelRelay>(message.payload) {
-                                host.waiting.remove(&cancel.attempt_id);host.seam.end_connection(&cancel.attempt_id);host.peers.remove(&cancel.attempt_id);host.people(events);
+                                host.waiting.remove(&cancel.attempt_id);let fim=host.encerrar(&cancel.attempt_id,Some(&signal));host.people(events);fim?;
                             },
                             "close" => return Ok(false),
                             _ => {}
@@ -202,7 +226,7 @@ async fn run(config: Config, session: Zeroizing<String>, mut commands: mpsc::Rec
                     _ = tick.tick() => {}
                 }
                 host.drain(Some(&signal))?;
-                let expired:Vec<_> = host.waiting.iter().filter(|(_,w)| w.at.elapsed()>=Duration::from_secs(30)).map(|(id,_)|id.clone()).collect();
+                let expired:Vec<_> = host.waiting.iter().filter(|(_,w)| w.at.elapsed()>=ESPERA).map(|(id,_)|id.clone()).collect();
                 for id in expired { host.command(Command::Reject(id),Some(&signal))?;host.people(events); }
                 if report.elapsed()>=Duration::from_secs(2) { protocol::roster(&mut host.seam);host.people(events);report=Instant::now(); }
             }
@@ -214,7 +238,7 @@ async fn run(config: Config, session: Zeroizing<String>, mut commands: mpsc::Rec
                 Err(erro) => return Err(erro),
             }
         }
-        host.waiting.clear();host.people(events);
+        host.abandonar();host.people(events);
         let _ = events.send(HostEvent::Retrying);
         let delay = tokio::time::sleep(backoff.next_delay());tokio::pin!(delay);
         loop { tokio::select! {
@@ -222,5 +246,19 @@ async fn run(config: Config, session: Zeroizing<String>, mut commands: mpsc::Rec
             command = commands.recv() => if command.is_none() || host.command(command.unwrap(),None)? {host.stop(None).await;return Ok(());},
             _ = tick.tick() => {host.drain(None)?;}
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_queda_do_parsec_so_abandona_quem_ainda_combinava() {
+        let peers: Vec<String> = ["a","b","c"].map(String::from).into();
+        assert_eq!(por_combinar(peers.iter(), &HashSet::from(["b".to_string()])), ["a","c"]);
+    }
+    #[test]
+    fn o_pedido_espera_menos_que_o_cliente_do_tungsten() {
+        assert!(ESPERA < super::super::client::ESPERA_DO_PC, "quem pede ainda está lá quando a resposta chega");
     }
 }

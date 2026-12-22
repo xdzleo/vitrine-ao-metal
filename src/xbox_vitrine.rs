@@ -478,12 +478,6 @@ fn curto(n: u32) -> String {
     }
 }
 
-/// O console do jogo, ou nada quando ele é de PC. O jogo que também saiu para PC é de PC no
-/// Catálogo: é a versão do computador que a loja oferece.
-fn de_console(ui: &UiState, lib: &Library, i: usize) -> &'static str {
-    if lib.tambem_pc[i] && ui.source_filter == layout::ABA_CATALOGO { "" } else { lib.plataforma[i] }
-}
-
 /// O primeiro gênero, em maiúsculas.
 fn genero(i: &GameInfo) -> String { i.genres.split([',', ';', '·']).next().unwrap_or("").trim().to_uppercase() }
 
@@ -568,7 +562,7 @@ impl Tela<'_, '_, '_> {
             return w + 12.0 + bw;
         }
         let ano = self.ui.listas.notas.get(&id).map_or(0, |n| n.data / 10_000);
-        let console = de_console(self.ui, lib, i);
+        let console = lib.plataforma[i];
         let t = if !console.is_empty() { console.to_string() } else if ano > 0 { ano.to_string() } else { String::new() };
         self.fala_ate(k, x, cy, &t, max, LETREIRO)
     }
@@ -1139,7 +1133,7 @@ fn o_jogo(t: &mut Tela, lib: &Library, jogo: usize) {
         }
         x += w + 9.0 + t.fala_ate(M24, x + w + 9.0, 509.0, nome, 360.0, BRANCO) + 60.0;
     };
-    let plataforma = de_console(ui, lib, jogo);
+    let plataforma = lib.plataforma[jogo];
     if plataforma.is_empty() { selo(t, true, None, "PC", "Pronto para o Windows"); } else { selo(t, true, Some((CONTROLE, 34.0)), "", plataforma); }
     if info.is_some_and(|i| i.controller > 0) { selo(t, false, Some((CONTROLE, 28.0)), "", if info.is_some_and(|i| i.controller == 2) { "Feito para o controle" } else { "Aceita controle em parte" }); }
     let n = conquistas(ui);
@@ -1242,7 +1236,7 @@ fn detalhes(t: &mut Tela, lib: &Library, jogo: usize) {
     for (n, l) in t.quebra(R26, &i.description, 840.0, 16).iter().enumerate() { t.fala(R26, 112.0, 300.0 + n as f32 * 36.0, l, BRANCO); }
     let controle = match i.controller { 2 => "Total", 1 => "Parcial", _ => "" };
     let tempo = i.hltb.iter().map(|(nome, horas)| format!("{nome}: {horas}")).collect::<Vec<_>>().join("  ·  ");
-    let plataforma = match (de_console(ui, lib, jogo), lib.plataforma[jogo]) { ("", "") => "PC (Windows)".to_string(), ("", outro) => format!("PC (Windows) e {outro}"), (console, _) => console.to_string() };
+    let plataforma = match (lib.plataforma[jogo], lib.plataforma[jogo]) { ("", "") => "PC (Windows)".to_string(), ("", outro) => format!("PC (Windows) e {outro}"), (console, _) => console.to_string() };
     let lancamento = if i.release.is_empty() { &i.year } else { &i.release };
     let conquistas = conquistas(ui);
     let conquistas = if conquistas > 0 { conquistas.to_string() } else { String::new() };

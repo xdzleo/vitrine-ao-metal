@@ -271,7 +271,7 @@ pub fn target(game: &Game) -> String {
             .encode(serde_json::to_vec(game).unwrap_or_default())
     )
 }
-fn decode(uri: &str) -> Result<Game, String> {
+pub(crate) fn decode(uri: &str) -> Result<Game, String> {
     use base64::Engine as _;
     let value = uri
         .strip_prefix(PREFIX)
@@ -417,29 +417,46 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
         /* CHD SERVE AOS DOIS PLAYSTATIONS: o metadado diz se é CD (PS1) ou DVD
          * (PS2). Sem dar para ler, só numa pasta escolhida pela pessoa. */
         System::Ps1 => match ext.as_str() {
-            "m3u" | "pbp" => true,
+            "m3u" => m3u_de(system, path, explicit),
+            // O PSP usa o mesmo `.pbp` nos jogos dele, que o DuckStation não abre.
+            "pbp" => pbp_de_ps1(path).unwrap_or(explicit),
+            // O disco sem o .cue: só o que se prova, porque `.bin` é de todo mundo.
+            "bin" | "img" => playstation_do_disco(path) == Some(System::Ps1),
             // ISO de PS1 (o SYSTEM.CNF diz `BOOT`, sem o 2): antes ia para o PCSX2.
             "iso" => iso_playstation_de(path) == Some(System::Ps1),
             // Disco de outro console (Saturn, Sega CD...) não é PS1.
-            "cue" => matches!(crate::retro::disc_system(path), None | Some(System::Ps1))
-                && crate::retro::path_hint(path).is_none(),
+            // Sem marca nenhuma pode ser um CD de música ou de PC: aí, só na pasta escolhida.
+            "cue" => match crate::retro::disc_system(path) {
+                Some(s) => s == System::Ps1,
+                None => explicit && crate::retro::path_hint(path).is_none(),
+            },
             "chd" => match chd_kind(path) {
-                Some(Chd::Cd) => crate::retro::path_hint(path).is_none(),
+                Some(Chd::Cd) => crate::retro::path_hint(path).is_none() && !crate::retro::hint_ps2(path),
                 Some(_) => false,
                 None => explicit,
             },
             _ => false,
         },
         System::Ps2 => match ext.as_str() {
-            "cso" => true,
-            "chd" => chd_kind(path).map_or(explicit, |k| k == Chd::Dvd),
+            // O `.cso` nasceu no PSP: o volume dentro dele diz de quem é o disco.
+            "cso" => match cso_volume(path) {
+                Some(v) => v.starts_with(b"PLAYSTATION") || (explicit && !v.starts_with(b"PSP")),
+                None => explicit,
+            },
+            // Os primeiros jogos de PS2 saíram em CD: num CHD, só a pasta diz.
+            "chd" => match chd_kind(path) {
+                Some(Chd::Cd) => explicit || crate::retro::hint_ps2(path),
+                k => k.map_or(explicit, |k| k == Chd::Dvd),
+            },
+            // PS2 em CD: o PCSX2 abre o .bin, e não o .cue.
+            "bin" | "img" => playstation_do_disco(path) == Some(System::Ps2),
             /* ISO DE PS2 SE PROVA: o volume ISO 9660 do disco diz "PLAYSTATION".
              * Na pasta de downloads, um ISO de jogo de PC nunca vira PS2. */
             "iso" => match iso_playstation_de(path) {
                 Some(System::Ps2) => true,
                 // Disco de PS1 nunca vai para o PCSX2, nem numa pasta escolhida.
                 Some(_) => false,
-                None => explicit,
+                None => explicit && crate::retro::disc_system(path).is_none(),
             },
             "mdf" => explicit,
             _ => false,
@@ -514,16 +531,19 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
             /* `.md` TAMBÉM É MARKDOWN: o `ThirdPartyNotices.md` da Unreal fazia um
              * jogo de PC inteiro virar Mega Drive. Só vale com o "SEGA" do cartucho. */
             if retro == System::Genesis && ext == "md" {
-                return crate::retro::genesis_bin(path);
+                return crate::retro::proven(retro, path);
             }
+            // As outras extensões também são de arquivo de PC (ver `retro::proves`): na pasta
+            // que a pessoa escolheu para o console, vale a palavra dela.
             if info.extensions.contains(&ext.as_str()) {
-                return true;
+                return explicit || crate::retro::proven(retro, path);
             }
-            use crate::retro::{disc_system, path_hint};
+            use crate::retro::{disc_system, path_hint, sega_bin};
             match (retro, ext.as_str()) {
                 // ROM de cartucho compactada: o RetroArch abre o .zip direto.
-                (r, "zip") if r != System::Dreamcast => zip_com_rom(path, info.extensions),
-                (System::Genesis, "bin") => crate::retro::genesis_bin(path),
+                (r, "zip") if r != System::Dreamcast => zip_com_rom(r, path, info.extensions, explicit),
+                (System::Genesis | System::Sega32x, "bin") => sega_bin(path) == Some(retro),
+                (System::SegaCd | System::Saturn | System::Dreamcast | System::PcEngineCd, "m3u") => m3u_de(retro, path, explicit),
                 (System::SegaCd | System::Saturn | System::ThreeDo | System::PcEngineCd, "cue" | "iso") => {
                     disc_system(path) == Some(retro)
                         || (disc_system(path).is_none() && path_hint(path) == Some(retro))
@@ -568,70 +588,167 @@ fn switch_extra(nome: &str) -> bool {
     })
 }
 
-/// Um .zip pequeno (até 4 arquivos) com uma ROM de cartucho deste console dentro.
-fn zip_com_rom(path: &Path, extensoes: &[&str]) -> bool {
+/// Um .zip pequeno (até 4 arquivos) com uma ROM de cartucho deste console dentro. O que está
+/// dentro passa pela mesma prova do arquivo solto: um .zip com um `README.md` virava um jogo
+/// de Mega Drive.
+fn zip_com_rom(system: System, path: &Path, extensoes: &[&str], explicit: bool) -> bool {
     let Ok(arquivo) = std::fs::File::open(path) else { return false };
-    let Ok(zip) = zip::ZipArchive::new(std::io::BufReader::new(arquivo)) else { return false };
-    zip.len() <= 4
-        && zip.file_names().any(|n| {
-            Path::new(n).extension().is_some_and(|e| extensoes.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
-        })
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::new(arquivo)) else { return false };
+    if zip.len() > 4 {
+        return false;
+    }
+    (0..zip.len()).any(|i| {
+        let Ok(dentro) = zip.by_index(i) else { return false };
+        let ext = Path::new(dentro.name()).extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        if !dentro.is_file() || !extensoes.contains(&ext.as_str()) {
+            return false;
+        }
+        if explicit && ext != "md" {
+            return true;
+        }
+        let tamanho = dentro.size();
+        let mut cabeca = Vec::new();
+        let _ = dentro.take(crate::retro::HEAD as u64).read_to_end(&mut cabeca);
+        crate::retro::proves(system, &ext, &cabeca, tamanho, None)
+    })
+}
+
+/// O `.m3u` é do console do primeiro disco que ele lista. ERA SEMPRE DO PS1: a lista de um
+/// jogo de Saturn ou de Dreamcast abria no DuckStation, e a de músicas virava um jogo.
+fn m3u_de(system: System, path: &Path, explicit: bool) -> bool {
+    let e_lista = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u"));
+    crate::retro::m3u_files(path).iter().find(|d| d.is_file() && !e_lista(d)).is_some_and(|disco| is_rom(system, disco, explicit))
+}
+
+/// O `.pbp` é de PS1 (`Some(true)`), de PSP (`Some(false)`) ou nem é um `.pbp`?
+fn pbp_de_ps1(path: &Path) -> Option<bool> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut cabeca = [0u8; 40];
+    f.read_exact(&mut cabeca).ok()?;
+    if &cabeca[..4] != b"\0PBP" {
+        return None;
+    }
+    // A última parte (DATA.PSAR) é o disco, e começa por estas marcas.
+    f.seek(SeekFrom::Start(u32::from_le_bytes(cabeca[36..40].try_into().ok()?) as u64)).ok()?;
+    let mut marca = [0u8; 12];
+    Some(f.read_exact(&mut marca).is_ok() && (marca.starts_with(b"PSISOIMG") || marca.starts_with(b"PSTITLEIMG")))
+}
+
+/// O volume dentro de um `.cso`, a partir do identificador de sistema.
+fn cso_volume(path: &Path) -> Option<Vec<u8>> {
+    const ONDE: u64 = 16 * 2048;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = [0u8; 24];
+    f.read_exact(&mut h).ok()?;
+    let bloco = u32::from_le_bytes(h[16..20].try_into().ok()?) as u64;
+    if &h[..4] != b"CISO" || !(2048..=1 << 20).contains(&bloco) || h[21] > 15 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(24 + ONDE / bloco * 4)).ok()?;
+    let mut par = [0u8; 8];
+    f.read_exact(&mut par).ok()?;
+    let (de, ate) = (u32::from_le_bytes(par[..4].try_into().ok()?), u32::from_le_bytes(par[4..].try_into().ok()?));
+    let onde = |v: u32| ((v & 0x7fff_ffff) as u64) << h[21];
+    let tamanho = onde(ate).checked_sub(onde(de)).filter(|n| *n <= 2 * bloco + 0x10000)?;
+    f.seek(SeekFrom::Start(onde(de))).ok()?;
+    let mut cru = Vec::new();
+    f.take(tamanho).read_to_end(&mut cru).ok()?;
+    let mut dados = Vec::new();
+    if de & 0x8000_0000 != 0 {
+        dados = cru;
+    } else {
+        // O fim do bloco pode ter enchimento: vale o que saiu antes dele.
+        let _ = flate2::read::DeflateDecoder::new(cru.as_slice()).take(bloco).read_to_end(&mut dados);
+    }
+    let i = (ONDE % bloco) as usize;
+    let volume = dados.get(i..i + 40)?;
+    (&volume[1..6] == b"CD001").then(|| volume[8..].to_vec())
 }
 
 /// De qual PlayStation é um ISO: o volume diz "PLAYSTATION" nos dois, e o
 /// `SYSTEM.CNF` da raiz decide (`BOOT2` no PS2, `BOOT` no PS1). Sem SYSTEM.CNF
 /// legível, vale o que valia antes: PS2.
 fn iso_playstation_de(path: &Path) -> Option<System> {
-    if !iso_playstation(path) {
-        return None;
-    }
-    Some(match iso_system_cnf(path) {
-        Some(cnf) if cnf.contains("BOOT2") => System::Ps2,
-        Some(cnf) if cnf.contains("BOOT") => System::Ps1,
-        _ => System::Ps2,
-    })
+    let mut disco = Disco::abrir(path)?;
+    disco.playstation().then(|| disco.do_cnf().unwrap_or(System::Ps2))
 }
 
-/// O começo do `SYSTEM.CNF` da raiz de um ISO 9660 (setores de 2048 bytes).
-fn iso_system_cnf(path: &Path) -> Option<String> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut pvd = [0u8; 2048];
-    f.seek(SeekFrom::Start(0x8000)).ok()?;
-    f.read_exact(&mut pvd).ok()?;
-    let raiz = &pvd[156..190];
-    let lba = u32::from_le_bytes(raiz[2..6].try_into().ok()?) as u64;
-    let tamanho = (u32::from_le_bytes(raiz[10..14].try_into().ok()?) as usize).min(64 * 1024);
-    let mut dir = vec![0u8; tamanho];
-    f.seek(SeekFrom::Start(lba * 2048)).ok()?;
-    f.read_exact(&mut dir).ok()?;
-    let mut i = 0;
-    while i + 33 < dir.len() {
-        let len = dir[i] as usize;
-        if len == 0 {
-            // O resto do setor está vazio: segue no próximo.
-            i = (i / 2048 + 1) * 2048;
-            continue;
-        }
-        let nome_len = dir[i + 32] as usize;
-        let nome = dir.get(i + 33..i + 33 + nome_len)?;
-        if nome.eq_ignore_ascii_case(b"SYSTEM.CNF;1") || nome.eq_ignore_ascii_case(b"SYSTEM.CNF") {
-            let lba = u32::from_le_bytes(dir[i + 2..i + 6].try_into().ok()?) as u64;
-            let n = (u32::from_le_bytes(dir[i + 10..i + 14].try_into().ok()?) as usize).min(512);
-            let mut cnf = vec![0u8; n];
-            f.seek(SeekFrom::Start(lba * 2048)).ok()?;
-            f.read_exact(&mut cnf).ok()?;
-            return Some(String::from_utf8_lossy(&cnf).to_ascii_uppercase());
-        }
-        i += len;
-    }
-    None
+/// O mesmo para o disco cru (`.bin`, `.img`), só quando o `SYSTEM.CNF` diz.
+pub(crate) fn playstation_do_disco(path: &Path) -> Option<System> {
+    let mut disco = Disco::abrir(path)?;
+    if disco.playstation() { disco.do_cnf() } else { None }
 }
 
-/// O identificador de sistema do volume ISO 9660 (setor 16, byte 8).
-fn iso_playstation(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let mut id = [0u8; 11];
-    file.seek(SeekFrom::Start(0x8008)).is_ok() && file.read_exact(&mut id).is_ok() && &id == b"PLAYSTATION"
+/// Um disco ISO 9660, em setores de 2048 bytes (o `.iso`) ou crus, de 2352 (o `.bin`).
+struct Disco {
+    arquivo: std::fs::File,
+    setor: u64,
+    /// Onde os dados começam em cada setor.
+    desvio: u64,
+}
+impl Disco {
+    fn abrir(path: &Path) -> Option<Disco> {
+        let mut arquivo = std::fs::File::open(path).ok()?;
+        for (setor, desvio) in [(2048u64, 0u64), (2352, 24), (2352, 16)] {
+            let mut marca = [0u8; 5];
+            if arquivo.seek(SeekFrom::Start(16 * setor + desvio + 1)).is_ok() && arquivo.read_exact(&mut marca).is_ok() && &marca == b"CD001" {
+                return Some(Disco { arquivo, setor, desvio });
+            }
+        }
+        None
+    }
+    fn ler(&mut self, lba: u64, tamanho: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(tamanho);
+        let mut n = lba;
+        while out.len() < tamanho {
+            let mut parte = vec![0u8; (tamanho - out.len()).min(2048)];
+            self.arquivo.seek(SeekFrom::Start(n * self.setor + self.desvio)).ok()?;
+            self.arquivo.read_exact(&mut parte).ok()?;
+            out.append(&mut parte);
+            n += 1;
+        }
+        Some(out)
+    }
+    /// O identificador de sistema do volume (setor 16, byte 8).
+    fn playstation(&mut self) -> bool {
+        self.ler(16, 19).is_some_and(|v| v[8..].starts_with(b"PLAYSTATION"))
+    }
+    fn do_cnf(&mut self) -> Option<System> {
+        let cnf = self.system_cnf()?;
+        if cnf.contains("BOOT2") {
+            Some(System::Ps2)
+        } else if cnf.contains("BOOT") {
+            Some(System::Ps1)
+        } else {
+            None
+        }
+    }
+    /// O começo do `SYSTEM.CNF` da raiz.
+    fn system_cnf(&mut self) -> Option<String> {
+        let pvd = self.ler(16, 2048)?;
+        let raiz = &pvd[156..190];
+        let lba = u32::from_le_bytes(raiz[2..6].try_into().ok()?) as u64;
+        let tamanho = (u32::from_le_bytes(raiz[10..14].try_into().ok()?) as usize).min(64 * 1024);
+        let dir = self.ler(lba, tamanho)?;
+        let mut i = 0;
+        while i + 33 < dir.len() {
+            let len = dir[i] as usize;
+            if len == 0 {
+                // O resto do setor está vazio: segue no próximo.
+                i = (i / 2048 + 1) * 2048;
+                continue;
+            }
+            let nome_len = dir[i + 32] as usize;
+            let nome = dir.get(i + 33..i + 33 + nome_len)?;
+            if nome.eq_ignore_ascii_case(b"SYSTEM.CNF;1") || nome.eq_ignore_ascii_case(b"SYSTEM.CNF") {
+                let lba = u32::from_le_bytes(dir[i + 2..i + 6].try_into().ok()?) as u64;
+                let n = (u32::from_le_bytes(dir[i + 10..i + 14].try_into().ok()?) as usize).min(512);
+                return Some(String::from_utf8_lossy(&self.ler(lba, n)?).to_ascii_uppercase());
+            }
+            i += len;
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -670,6 +787,12 @@ fn chd_kind(path: &Path) -> Option<Chd> {
     None
 }
 
+/// O quanto de uma pasta de jogos se percorre: no total e em cada subpasta dela. ERA UM
+/// LIMITE SÓ PARA TUDO, de 30 mil: dois ou três jogos grandes de PC o gastavam, e as ROMs das
+/// pastas seguintes não apareciam.
+const ENTRADAS: usize = 600_000;
+const POR_PASTA: usize = 30_000;
+
 fn walk(root: &Path, depth: usize, budget: &mut usize, visit: &mut impl FnMut(&Path)) {
     if depth > 8 || *budget == 0 {
         return;
@@ -706,7 +829,14 @@ fn walk(root: &Path, depth: usize, budget: &mut usize, visit: &mut impl FnMut(&P
             ]
             .contains(&name.as_str())
             {
-                walk(&path, depth + 1, budget, visit);
+                if depth == 0 {
+                    let mut parte = (*budget).min(POR_PASTA);
+                    let tinha = parte;
+                    walk(&path, 1, &mut parte, visit);
+                    *budget -= tinha - parte;
+                } else {
+                    walk(&path, depth + 1, budget, visit);
+                }
             }
         }
     }
@@ -813,7 +943,7 @@ pub fn scan(config: &Config) -> Vec<Game> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (root, explicit, systems) in &plan {
-        let mut budget = 30000;
+        let mut budget = ENTRADAS;
         walk(root, 0, &mut budget, &mut |path| {
             if out.len() >= 10000 {
                 return;
@@ -829,23 +959,16 @@ pub fn scan(config: &Config) -> Vec<Game> {
         });
     }
     /* JOGO DE VÁRIOS DISCOS: o .m3u é o jogo; os discos que ele lista não aparecem
-     * de novo (eram "Disco 1", "Disco 2" e o .m3u, três cartões para um jogo). */
+     * de novo (eram "Disco 1", "Disco 2" e o .m3u, três cartões para um jogo). O mesmo com
+     * o .cue e o arquivo de dados dele. */
     let listados: HashSet<String> = out
         .iter()
-        .filter(|g| g.rom.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u")))
-        .flat_map(|g| {
-            let dir = g.rom.parent().map(Path::to_path_buf).unwrap_or_default();
-            crate::update_store::read_bounded(&g.rom, 64 * 1024)
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default()
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                // `.\Disco 1.cue` é o mesmo `Disco 1.cue` da pasta do .m3u.
-                .map(|l| l.trim_start_matches(".\\").trim_start_matches("./"))
-                .map(|l| chave(&dir.join(l)))
-                .collect::<Vec<_>>()
+        .flat_map(|g| match g.rom.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str() {
+            "m3u" => crate::retro::m3u_files(&g.rom),
+            "cue" => crate::retro::cue_files(&g.rom),
+            _ => Vec::new(),
         })
+        .map(|p| chave(&p))
         .collect();
     if !listados.is_empty() {
         out.retain(|g| !listados.contains(&chave(&g.rom)));
@@ -882,7 +1005,26 @@ pub fn rescan() -> Result<Vec<crate::installed::Game>, String> {
 }
 
 pub fn cached() -> Vec<crate::installed::Game> {
-    installed(read_json(&directory().join("classics.json")))
+    let mut jogos: Vec<Game> = read_json(&directory().join("classics.json"));
+    sem_intrusos(&mut jogos, &Config::load());
+    installed(jogos)
+}
+
+/// Tira da lista guardada o arquivo de PC que as versões anteriores tomaram por ROM (ver
+/// `retro::proves`): ele ficava nos Clássicos até a próxima busca. Só os pequenos são
+/// abertos de novo, para a lista não custar a abertura de cada ROM.
+fn sem_intrusos(jogos: &mut Vec<Game>, config: &Config) {
+    jogos.retain(|g| {
+        let ext = g.rom.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let cartucho = crate::retro::info(g.system).is_some_and(|r| r.extensions.contains(&ext.as_str()));
+        if !cartucho || !g.rom.metadata().is_ok_and(|m| m.len() < 64 * 1024) {
+            return true;
+        }
+        let onde = chave(&g.rom);
+        let escolhida = config.setups.iter().filter(|s| s.system == g.system).flat_map(|s| &s.roots)
+            .any(|r| Path::new(&onde).starts_with(chave(r)));
+        is_rom(g.system, &g.rom, escolhida)
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -1685,6 +1827,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Os setores de 2048 de um ISO dentro de setores crus de 2352.
+    fn cru(iso: &[u8]) -> Vec<u8> {
+        iso.chunks(2048)
+            .flat_map(|s| {
+                let mut c = vec![0u8; 2352];
+                c[..12].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+                c[24..24 + s.len()].copy_from_slice(s);
+                c
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cada_disco_vai_para_o_console_dele() {
+        let dir = std::env::temp_dir().join(format!("vitrine-discos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = |nome: &str, b: &[u8]| { std::fs::write(dir.join(nome), b).unwrap(); dir.join(nome) };
+        iso_com_cnf(&dir.join("t.tmp"), "BOOT2 = cdrom0:\\SCUS_971.13;1\r\n");
+        let ps2 = std::fs::read(dir.join("t.tmp")).unwrap();
+        iso_com_cnf(&dir.join("t.tmp"), "BOOT = cdrom:\\SCUS_949.00;1\r\n");
+        let ps1 = std::fs::read(dir.join("t.tmp")).unwrap();
+        std::fs::remove_file(dir.join("t.tmp")).unwrap();
+        // PS2 em CD: abre pelo .bin, e nunca no DuckStation.
+        let bin2 = w("Ico.bin", &cru(&ps2));
+        let cue2 = w("Ico.cue", b"FILE \"Ico.bin\" BINARY\n");
+        assert!(is_rom(System::Ps2, &bin2, false) && !is_rom(System::Ps1, &bin2, false));
+        assert!(!is_rom(System::Ps1, &cue2, true));
+        // PS1: o .cue é o jogo, e o .bin que ele lista não aparece de novo.
+        w("Crash.bin", &cru(&ps1));
+        let cue1 = w("Crash.cue", b"FILE \"Crash.bin\" BINARY\n");
+        assert!(is_rom(System::Ps1, &cue1, false));
+        // CD de música: nunca na pasta de downloads.
+        w("Trilha.bin", &vec![0u8; 0x10000]);
+        let album = w("Trilha.cue", b"FILE \"Trilha.bin\" BINARY\n");
+        assert!(!is_rom(System::Ps1, &album, false) && is_rom(System::Ps1, &album, true));
+        let musicas = w("Trilha.m3u", b"01 - Tema.mp3\n");
+        w("01 - Tema.mp3", b"ID3");
+        assert!(!is_rom(System::Ps1, &musicas, false) && !is_rom(System::Ps1, &musicas, true));
+        // O .m3u de Saturn é de Saturn.
+        let mut sat = vec![0u8; 0x10000];
+        sat[..15].copy_from_slice(b"SEGA SEGASATURN");
+        w("Panzer.iso", &sat);
+        let lista = w("Panzer.m3u", b"#EXTM3U\nPanzer.iso\n");
+        assert!(is_rom(System::Saturn, &lista, false) && !is_rom(System::Ps1, &lista, false));
+        // .pbp de PSP e de PS1.
+        let pbp = |marca: &[u8]| { let mut d = vec![0u8; 64]; d[..4].copy_from_slice(b"\0PBP"); d[36] = 40; d[40..40 + marca.len()].copy_from_slice(marca); d };
+        assert!(is_rom(System::Ps1, &w("Final.pbp", &pbp(b"PSISOIMG0000")), false));
+        assert!(!is_rom(System::Ps1, &w("Homebrew.pbp", &pbp(b"outra coisa")), true));
+        // .cso: o volume dentro dele diz de quem é.
+        let cso = |sistema: &[u8]| {
+            use std::io::Write;
+            let mut setor = vec![0u8; 2048];
+            setor[1..6].copy_from_slice(b"CD001");
+            setor[8..8 + sistema.len()].copy_from_slice(sistema);
+            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(&setor).unwrap();
+            let dados = z.finish().unwrap();
+            let mut d = Vec::new();
+            d.extend_from_slice(b"CISO");
+            d.extend_from_slice(&24u32.to_le_bytes());
+            d.extend_from_slice(&(17u64 * 2048).to_le_bytes());
+            d.extend_from_slice(&2048u32.to_le_bytes());
+            d.extend_from_slice(&[1, 0, 0, 0]);
+            let inicio = 24 + 18 * 4u32;
+            for _ in 0..17 { d.extend_from_slice(&inicio.to_le_bytes()); }
+            d.extend_from_slice(&(inicio + dados.len() as u32).to_le_bytes());
+            d.extend_from_slice(&dados);
+            d
+        };
+        assert!(is_rom(System::Ps2, &w("God Hand.cso", &cso(b"PLAYSTATION")), false));
+        assert!(!is_rom(System::Ps2, &w("Lumines.cso", &cso(b"PSP GAME")), true));
+        let config = Config { retroarch: PathBuf::new(), setups: [System::Ps1, System::Ps2, System::Saturn].map(|system| Setup { system, executable: PathBuf::new(), roots: vec![dir.clone()] }).to_vec() };
+        let mut jogos: Vec<String> = scan(&config).into_iter().filter(|g| g.rom.starts_with(&dir) && !g.rom.ends_with("Trilha.cue"))
+            .map(|g| format!("{:?} {}", g.system, g.rom.file_name().unwrap().to_string_lossy())).collect();
+        jogos.sort();
+        assert_eq!(jogos, ["Ps1 Crash.cue", "Ps1 Final.pbp", "Ps2 God Hand.cso", "Ps2 Ico.bin", "Saturn Panzer.m3u"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arquivo_de_pc_guardado_como_classico_some_da_lista() {
+        let dir = std::env::temp_dir().join(format!("vitrine-intruso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/setup.int"), vec![1u8; 7451]).unwrap();
+        std::fs::write(dir.join("data/README.md"), b"# leia").unwrap();
+        assert_eq!(has_rom(&dir), None);
+        // O .zip de um programa, com o README.md dentro.
+        {
+            use std::io::Write;
+            let mut z = zip::ZipWriter::new(std::fs::File::create(dir.join("mod.zip")).unwrap());
+            z.start_file("README.md", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"# leia").unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(has_rom(&dir), None);
+        let jogo = |nome: &str| Game { name: "setup".into(), system: System::Intellivision, rom: dir.join(nome) };
+        let mut jogos = vec![jogo("data/setup.int")];
+        sem_intrusos(&mut jogos, &Config::default());
+        assert!(jogos.is_empty());
+        // Na pasta que a pessoa escolheu para o console, fica.
+        let mut jogos = vec![jogo("data/setup.int")];
+        let config = Config { retroarch: PathBuf::new(), setups: vec![Setup { system: System::Intellivision, executable: PathBuf::new(), roots: vec![dir.clone()] }] };
+        sem_intrusos(&mut jogos, &config);
+        assert_eq!(jogos.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn legacy_pcsx2_does_not_receive_modern_qt_flags() {
         let dir =
@@ -1788,7 +2039,7 @@ mod tests {
             use std::io::Write;
             let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
             z.start_file("Super Mario World (USA).sfc", zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(b"rom").unwrap();
+            z.write_all(&vec![0u8; 0x8000]).unwrap();
             z.finish().unwrap();
         }
         assert!(is_rom(System::Snes, &zip_path, false));

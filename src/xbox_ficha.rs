@@ -400,7 +400,7 @@ pub(super) fn baixar(t: &mut Tela, lib: &Library, jogo: usize, p: f32) {
     t.list.rect(0.0, 0.0, t.r.w * s, t.r.h * s, alpha(PRETO, 0.66 * p), 0.0);
     layout::alvos_cobrir();
     let at = t.list.mark();
-    t.painel();
+    t.painel_do_guia();
     let (x, fim) = (GX + 32.0, GX + GL - 32.0);
     t.fala(T36, x, 72.0, "Baixar", BRANCO);
     t.fala_ate(R26, x, 116.0, lib.title(jogo), GL - 64.0, ROTULO);
@@ -411,7 +411,7 @@ pub(super) fn baixar(t: &mut Tela, lib: &Library, jogo: usize, p: f32) {
     let pelo_debrid = layout::sheet_via_debrid(ui);
     let serve = layout::sheet_debrid_available(ui);
     t.fala(R26, x, 176.0, "Real-Debrid", if serve { BRANCO } else { APAGADO });
-    t.chave(fim, 176.0, pelo_debrid, if serve { BRANCO } else { APAGADO });
+    t.chave_xbox(fim, 176.0, pelo_debrid, if serve { BRANCO } else { APAGADO });
     let (rota, nota) = match opcoes.get(sel) {
         Some(_) if pelo_debrid => ("Real-Debrid", "Servidor premium, o mais rápido"),
         Some(o) => { let r = layout::plain_route(&o.uri); (r.0, r.1) }
@@ -476,7 +476,7 @@ fn colunas(ui: &UiState) -> Colunas {
     let mut c: Colunas = Vec::new();
     for (i, l) in layout::ajustes_linhas(ui).into_iter().enumerate() {
         let nome = match l {
-            AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando => "Dados salvos",
+            AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => "Dados salvos",
             AjusteLinha::RenoDx | AjusteLinha::Mods => "Imagem e mods",
             AjusteLinha::SyncXbox => "Conquistas",
             AjusteLinha::Vodka => "Emulador",

@@ -64,6 +64,10 @@ pub struct Settings {
     pub ps5_video: String,
     /// O som do trailer de fundo do PS5ish ("ps5_video_som=1").
     pub ps5_video_som: bool,
+    /// A barra do centro de controle do PS5ish, na ordem da pessoa (ver `ps5_guia::Barra`).
+    pub ps5_barra: String,
+    /// Os troféus ocultos aparecem com o nome e a descrição.
+    pub ps5_revelar: bool,
 }
 
 /// Para qual monitor cada aparelho vai: id do aparelho → id do monitor. A lógica (tela de
@@ -92,7 +96,7 @@ impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { bridge_auto:true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true, celular: true, ordem_catalogo: Default::default(), ordem_biblioteca: String::new(), tema: String::new(), ps5_video: String::new(), ps5_video_som: false }
+        Self { bridge_auto:true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true, celular: true, ordem_catalogo: Default::default(), ordem_biblioteca: String::new(), tema: String::new(), ps5_video: String::new(), ps5_video_som: false, ps5_barra: String::new(), ps5_revelar: false }
     }
 }
 
@@ -136,6 +140,8 @@ fn parse(text: &str) -> Settings {
         if key.trim() == "tema" { out.tema = value.trim().to_string(); }
         if key.trim() == "ps5_video" { out.ps5_video = value.trim().to_string(); }
         if key.trim() == "ps5_video_som" { out.ps5_video_som = matches!(value.trim(), "1" | "sim" | "true"); }
+        if key.trim() == "ps5_revelar" { out.ps5_revelar = value.trim() == "1"; }
+        if key.trim() == "ps5_barra" { out.ps5_barra = value.trim().to_string(); }
         if key.trim() == "abertura" { out.abertura = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "celular" { out.celular = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "conquistas_steam" { out.steam_bridge = matches!(value.trim(), "1" | "sim" | "true"); }
@@ -168,7 +174,7 @@ pub fn save(settings: &Settings) {
 }
 
 fn serialize(settings: &Settings) -> String {
-    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total)) + &settings.aparelhos.linhas()
+    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nps5_barra={}\nps5_revelar={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), settings.ps5_barra, u8::from(settings.ps5_revelar), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total)) + &settings.aparelhos.linhas()
 }
 
 fn serialize_base(settings: &Settings) -> String {
@@ -214,7 +220,7 @@ mod tests {
     #[test]
     fn a_volta_preserva_a_escolha() {
         for (n, preference) in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation].into_iter().enumerate() {
-            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, esconder_barra: n % 2 == 0, barras_todas: n % 2 == 1, controle_total: n % 2 == 0, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, celular: n % 2 == 0, ordem_catalogo: if n % 2 == 0 { "metacritic".into() } else { String::new() }, ordem_biblioteca: if n % 2 == 0 { "recentes".into() } else { String::new() }, tema: if n % 2 == 1 { "ps5ish".into() } else { String::new() }, ps5_video: if n % 2 == 1 { "micro".into() } else { "trailer".into() }, ps5_video_som: n % 2 == 0, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
+            let original=Settings { sound:false,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, esconder_barra: n % 2 == 0, barras_todas: n % 2 == 1, controle_total: n % 2 == 0, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, celular: n % 2 == 0, ordem_catalogo: if n % 2 == 0 { "metacritic".into() } else { String::new() }, ordem_biblioteca: if n % 2 == 0 { "recentes".into() } else { String::new() }, tema: if n % 2 == 1 { "ps5ish".into() } else { String::new() }, ps5_video: if n % 2 == 1 { "micro".into() } else { "trailer".into() }, ps5_video_som: n % 2 == 0, ps5_barra: if n % 2 == 0 { "som,inicio;captura".into() } else { String::new() }, ps5_revelar: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
             assert_eq!(parse(&serialize(&original)),original);
         }
         assert!(!parse("som=1\n").animations_always, "sem a linha, segue o Windows");

@@ -49,6 +49,8 @@ pub struct Tela {
     /// O histórico da aba Recentes e a versão do arquivo de onde veio (ver `precisa_recentes`).
     pub recentes: Arc<Vec<crate::celular::Recente>>,
     pub recentes_versao: u64,
+    /// O G estimado de cada jogo do Xbox, por título (ver `g_estimado.rs`).
+    pub estimados: Arc<crate::g_estimado::Mapa>,
 }
 
 /// Quanto tempo o aviso de download concluído fica na tela.
@@ -175,6 +177,13 @@ impl Tela {
         }
     }
 
+    /// O G estimado de um jogo do Xbox. Os números do RetroAchievements são de outra
+    /// contagem, e podem coincidir com os do Xbox.
+    pub(crate) fn estimado(&self, j: &Jogo) -> Option<u32> {
+        if self.aba != 0 { return None; }
+        self.estimados.get(&j.title_id).copied()
+    }
+
     pub fn jogo_aberto(&self) -> Option<&Jogo> {
         self.jogo.and_then(|i| self.jogos().get(i))
     }
@@ -266,7 +275,8 @@ impl Tela {
             self.jogo = Some(i);
             self.sel_conquista = 0;
             let j = &self.jogos()[i];
-            let (id, x360, vazio) = (j.title_id, j.x360, j.conquistas.is_empty());
+            // Sem lista, ou com a da varredura, que não diz quantos jogadores têm cada uma.
+            let (id, x360, vazio) = (j.title_id, j.x360, j.conquistas.iter().all(|c| c.raridade <= 0.0));
             if aba == 0 && vazio && self.pedidos.insert(id) {
                 return Pedido::Lista { title_id: id, x360 };
             }
@@ -322,7 +332,7 @@ pub fn milhar(n: u64) -> String {
 }
 
 /// "2025-03-14" → "14/03/2025".
-pub fn data_br(iso: &str) -> String {
+pub(crate) fn data_br(iso: &str) -> String {
     let p: Vec<&str> = iso.split('-').collect();
     if p.len() == 3 { format!("{}/{}/{}", p[2], p[1], p[0]) } else { iso.to_owned() }
 }
@@ -351,6 +361,12 @@ fn capa(list: &mut QuadList, x: f32, y: f32, d: f32, slot: i32, raio: f32, cor: 
     } else {
         list.rect(x, y, d, d, cor, raio);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Para o teste: o espaço entre o último número do jogo e o rodapé.
+    static SOBRA_DO_RESUMO: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
 
 pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, width: f32, height: f32) {
@@ -544,6 +560,8 @@ fn lista(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, t: &Te
         lx += micro.measure(&g) + 36.0 * s;
         if !j.plataforma.is_empty() {
             text(list, micro, lx, ly, &j.plataforma, fim - pct_w - lx - 30.0 * s, glass::letra(glass::SOFT, if foco { 1.0 } else { 0.0 }));
+        } else if let Some(g) = t.estimado(j) {
+            text(list, micro, lx.max(tx + 420.0 * s), ly, &format!("G estimado {}", milhar(g as u64)), fim - pct_w - lx - 30.0 * s, glass::letra(glass::SOFT, if foco { 1.0 } else { 0.0 }));
         }
         // A barra de progresso no pé da linha e a porcentagem grande à direita.
         let by = y + row_h - 26.0 * s;
@@ -575,7 +593,10 @@ fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
     // O resumo.
     let lw = 440.0 * s;
     // A capa não passa de metade da altura: embaixo dela vêm o nome e os números.
-    let cd = (lw - 40.0 * s).min(h * 0.56);
+    // E deixa o lugar deles: na tela ultralarga a letra é maior que a altura pede, e o último
+    // número caía em cima do rodapé.
+    let texto_h = body.line_height * 2.0 + big.line_height + micro.line_height * 4.0 + 100.0 * s;
+    let cd = (lw - 40.0 * s).min(h * 0.56).min(h - texto_h).max(120.0 * s);
     capa(list, x, y0, cd, t.slot(&j.imagem), 20.0 * s, crate::layout::cover_colors(&j.nome).0);
     let mut y = y0 + cd + 22.0 * s;
     let tw = lw - 40.0 * s;
@@ -602,6 +623,12 @@ fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
     y += micro.line_height + 8.0 * s;
     selo(list, micro_bold, x, y + (micro.line_height - 22.0 * s) * 0.5, 22.0 * s, ponto, glass::TEXT);
     list.text(micro, x + 32.0 * s, y, &format!("{} de {}", milhar(j.gs as u64), milhar(j.gs_total as u64)), glass::TEXT);
+    if let Some(g) = t.estimado(j) {
+        y += micro.line_height + 8.0 * s;
+        list.text(micro, x + 32.0 * s, y, &format!("G estimado {}", milhar(g as u64)), glass::TEXT);
+        #[cfg(test)]
+        SOBRA_DO_RESUMO.set(y0 + h - (y + micro.line_height));
+    }
 
     // A lista.
     let rx = x + lw + 28.0 * s;
@@ -674,7 +701,7 @@ fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
 }
 
 /// Milissegundos (UTC) → "Hoje, 14:32", "Ontem, 09:10" ou "05/11/2026, 14:32", no fuso deste PC.
-pub fn quando_br(ms: u64) -> String {
+pub(crate) fn quando_br(ms: u64) -> String {
     use windows::Win32::{Foundation::FILETIME, System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime}};
     use windows::Win32::Foundation::SYSTEMTIME;
     if ms == 0 {
@@ -890,5 +917,79 @@ mod tests {
         assert_eq!(milhar(1173), "1.173");
         assert_eq!(milhar(12), "12");
         assert_eq!(data_br("2025-03-14"), "14/03/2025");
+    }
+
+    /// Um desenho grosseiro sem placa de vídeo, para olhar a posição dos textos: só os
+    /// retângulos e as letras, num PPM na pasta de `VITRINE_DESENHO`.
+    fn desenhar_no_processador(nome: &str, quads: &[crate::layout::Quad], atlas: &Atlas, w: usize, h: usize) {
+        use crate::layout::mode;
+        let Some(pasta) = std::env::var_os("VITRINE_DESENHO") else { return };
+        let mut px = vec![[0.07f32, 0.07, 0.08]; w * h];
+        for q in quads {
+            let modo = q.params[2] % mode::CLIP_GRID;
+            if ![mode::SOLID, mode::GLYPH, mode::GLASS, mode::ICON].contains(&modo) { continue; }
+            let [x, y, qw, qh] = q.rect;
+            for py in y.max(0.0) as usize..((y + qh).max(0.0) as usize).min(h) {
+                for pxx in x.max(0.0) as usize..((x + qw).max(0.0) as usize).min(w) {
+                    let mut a = q.fill[3];
+                    if modo == mode::GLYPH {
+                        let u = q.uv[0] + (pxx as f32 + 0.5 - x) / qw * (q.uv[2] - q.uv[0]);
+                        let v = q.uv[1] + (py as f32 + 0.5 - y) / qh * (q.uv[3] - q.uv[1]);
+                        let (ax, ay) = ((u * atlas.side as f32) as usize, (v * atlas.altura as f32) as usize);
+                        a *= atlas.coverage.get(ay * atlas.side as usize + ax).copied().unwrap_or(0) as f32 / 255.0;
+                    }
+                    let d = &mut px[py * w + pxx];
+                    for c in 0..3 { d[c] = d[c] * (1.0 - a) + q.fill[c] * a; }
+                }
+            }
+        }
+        let mut saida = format!("P6 {w} {h} 255\n").into_bytes();
+        saida.extend(px.iter().flatten().map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8));
+        std::fs::write(std::path::Path::new(&pasta).join(format!("{nome}.ppm")), saida).unwrap();
+    }
+
+    #[test]
+    fn o_g_estimado_cabe_na_tela() {
+        for (width, height) in [(1280.0f32, 720.0f32), (1920.0, 1080.0), (3840.0, 2160.0), (3440.0, 1440.0)] {
+            let (atlas, fonts) = crate::build_atlas_tela(width, height).unwrap();
+            let conquista = |i: u32| Conquista {
+                id: i.to_string(), nome: format!("Conquista {i} com um nome comprido o bastante para encostar na direita {}", "e mais um pouco ".repeat(5)),
+                descricao: "Uma descrição também comprida, para ver se a elipse chega antes dos números da direita. ".repeat(3),
+                obtida: i < 3, data: "2025-03-14".into(), gs: 100, raridade: [0.07, 100.0, 12.34][i as usize % 3], ..Default::default()
+            };
+            let jogo = |id: u64| Jogo {
+                title_id: id, nome: "Um jogo de nome comprido: Edição Definitiva do Ano Remasterizada".into(),
+                obtidas: 3, total: 164, gs: 1_300, gs_total: 13_000, conquistas: (0..20).map(conquista).collect(), ..Default::default()
+            };
+            let mut ui = UiState { screen: Screen::Perfil, ..Default::default() };
+            ui.perfil.dados = Some(Arc::new(Perfil { jogos: (1..9).map(jogo).collect(), baixado_em: "21/12/2026 14:02".into(), ..Default::default() }));
+            ui.perfil.estimados = Arc::new((1..1_177).map(|id| (id, 8_765)).collect());
+            // Os números de uma conta grande, para o topo.
+            ui.perfil.dados = ui.perfil.dados.take().map(|p| { let mut p = (*p).clone(); p.gamerscore = "485899".into(); p.jogos[7].obtidas = 23_456;
+                let curto = Jogo { total: 1, obtidas: 1, gs: 400, conquistas: Vec::new(), ..p.jogos[0].clone() };
+                p.jogos.extend((9..1_177).map(|id| Jogo { title_id: id, ..curto.clone() })); Arc::new(p) });
+            let theme = Theme::tungsten();
+            let mut quads = vec![crate::layout::Quad::default(); 16_384];
+            for aberto in [None, Some(0)] {
+                ui.perfil.jogo = aberto;
+                let mut list = QuadList::new(&mut quads);
+                draw(&mut list, &theme, &atlas, &fonts, &ui, width, height);
+                assert_eq!(list.dropped(), 0);
+                assert!(SOBRA_DO_RESUMO.get() >= 0.0, "{width}: os números do jogo entram no rodapé");
+                desenhar_no_processador(&format!("perfil-{width}-{}", aberto.is_some()), list.as_slice(), &atlas, width as usize, height as usize);
+                // Nenhuma letra no rodapé nem fora da tela.
+                for q in list.as_slice().iter().filter(|q| q.params[2] == crate::layout::mode::GLYPH) {
+                    let [x, y, w, h] = q.rect;
+                    assert!(x >= -0.1 && y >= -0.1 && x + w <= width + 0.1 && y + h <= height + 0.1, "{width}: {:?}", q.rect);
+                }
+            }
+            // A ficha do jogo: o G estimado embaixo do gamerscore.
+            ui.achievements = (0..30).map(|i| crate::layout::AchievementRow { name: format!("Conquista {i}"), description: "O que foi preciso fazer".into(), unlocked: i < 9, gamerscore: 30, icon: -1, raridade: Some(3.0 + i as f32), ..Default::default() }).collect();
+            let s = width / 1920.0;
+            let mut list = QuadList::new(&mut quads);
+            crate::layout::detail_achievements(&mut list, &theme, &atlas, &fonts, &ui, true, 96.0 * s, 560.0 * s, width - 192.0 * s, 400.0 * s, glass::TEXT, s);
+            assert_eq!(list.dropped(), 0);
+            desenhar_no_processador(&format!("ficha-{width}"), list.as_slice(), &atlas, width as usize, height as usize);
+        }
     }
 }

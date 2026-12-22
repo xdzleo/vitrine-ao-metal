@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -30,6 +30,7 @@ lowlat-kessel = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad94
 lowlat-audio = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad9414a0cbb1c696a07479ef6421ffb7f" }
 roxmltree = "0.21"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
+flate2 = "1"
 # A camada Xbox inteira: login por varredura de memoria, perfil, lista de
 # titulos, conquistas e tempo jogado. Biblioteca, nao servico: sem HTTP no meio.
 xau-core = { path = "vendor/xau-rs/crates/xau-core" }
@@ -102,6 +103,13 @@ features = [
   "Win32_Devices_FunctionDiscovery",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_System_Shutdown",
+  # O modo de repouso do centro de controle.
+  "Win32_System_Power",
+  # A música que toca no PC (qualquer app), no centro de controle: ver `src/guia_pc.rs`.
+  "Media",
+  "Media_Control",
+  "Storage",
+  "Storage_Streams",
   "Win32_System_Time",
   "Networking_Connectivity",
   "Win32_NetworkManagement_WiFi",

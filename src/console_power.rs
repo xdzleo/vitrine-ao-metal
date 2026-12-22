@@ -51,6 +51,14 @@ pub fn execute(action: PowerAction) -> Result<()> {
         if privilege_error == ERROR_NOT_ALL_ASSIGNED {
             return Err(Error::from_win32());
         }
+        if action == PowerAction::Repouso {
+            // Sem forçar, e sem desligar os eventos de acordar (a rede, os alarmes): é o
+            // "Suspender" do menu Iniciar. A chamada só volta quando o PC acorda.
+            let dormiu = windows::Win32::System::Power::SetSuspendState(false, false, false);
+            let falha = Error::from_win32();
+            let _ = AdjustTokenPrivileges(token.0, false, Some(&old), 0, None, None);
+            return if dormiu.as_bool() { Ok(()) } else { Err(falha) };
+        }
         // Deliberately no EWX_FORCE/FORCEIFHUNG: unsaved apps can veto shutdown.
         let result = ExitWindowsEx(
             if action == PowerAction::Restart {

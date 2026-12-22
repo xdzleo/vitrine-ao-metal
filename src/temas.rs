@@ -63,7 +63,7 @@ impl Tema {
     pub fn frase(self) -> &'static str {
         match self {
             Tema::Tungsten => "A dash original: grafite, a brasa no foco e a prateleira de capas.",
-            Tema::Ps5ish => "A fileira de jogos no alto e a arte na tela inteira. Do tema de davidkgriggs para o Playnite.",
+            Tema::Ps5ish => "A tela do PS5 de hoje: boas-vindas, centro de controle, troféus e ajustes. Artes do tema de davidkgriggs para o Playnite.",
             Tema::Xbox => "A dash do Xbox Series X|S: os jogos embaixo da arte, e o guia do botão Xbox.",
             Tema::Xbox360 => "Os blocos e as abas do Xbox 360 de 2011. Do DashX360, de zivvoz.",
             Tema::Blades => "As lâminas do primeiro Xbox 360, de 2005. Do DashX360, de zivvoz.",
@@ -107,6 +107,9 @@ pub fn atual() -> Tema {
 }
 
 pub fn usar(tema: Tema) {
+    if atual() != tema {
+        crate::ponteiro::usar_tema(tema);
+    }
     ATUAL.with(|t| t.set(tema));
     NO_XBOX.store(tema == Tema::Xbox, std::sync::atomic::Ordering::Relaxed);
 }
@@ -140,8 +143,8 @@ pub fn cor_de(tema: Tema, c: Color, letra: bool) -> Color {
     let alto = r.max(g).max(b);
     let baixo = r.min(g).min(b);
     let croma = alto - baixo;
-    /* A BRASA, o morno e a tinta são o mesmo laranja em três forças: o foco vira a chapa
-     * branca com a letra escura, e o aberto sem foco vira cinza. */
+    /* A BRASA, o morno e a tinta são o mesmo laranja em três forças: o foco, o que está
+     * aberto sem foco e a letra por cima do foco. */
     if da_brasa(c) {
         if tema.estilo_xbox() {
             // A letra escura de cima da brasa vira branca; a brasa, verde. O do 360 é o
@@ -160,11 +163,19 @@ pub fn cor_de(tema: Tema, c: Color, letra: bool) -> Color {
             };
             return [v[0], v[1], v[2], c[3]];
         }
-        const PASSOS: [(f32, f32); 4] = [(0.0, 0.10), (0.12, 0.157), (0.30, 0.26), (1.0, 0.949)];
-        let i = PASSOS.windows(2).position(|p| alto <= p[1].0).unwrap_or(2);
-        let (a, z) = (PASSOS[i], PASSOS[i + 1]);
-        let v = a.1 + (z.1 - a.1) * (alto - a.0) / (z.0 - a.0);
-        return [v, v, (v * 1.01).min(1.0), c[3]];
+        /* No PS5 o foco é a moldura (`QuadList::push`), e a letra é sempre branca. O que sobra
+         * da brasa é o pequeno que está ligado ou andando (a chave, a barra, a etiqueta): o
+         * azul do console. */
+        const CINZA: [f32; 3] = [0.25, 0.26, 0.28];
+        const AZUL: [f32; 3] = [0.13, 0.49, 0.92];
+        let v = if letra || (0.10..0.12).contains(&alto) {
+            [1.0; 3]
+        } else {
+            let p = ((alto - 0.30) / 0.70).clamp(0.0, 1.0);
+            let escuro = (0.4 + alto * 2.0).min(1.0);
+            std::array::from_fn(|k| CINZA[k] * escuro + (AZUL[k] - CINZA[k] * escuro) * p)
+        };
+        return [v[0], v[1], v[2], c[3]];
     }
     /* O GRAFITE QUENTE vira o azul quase preto do tema. Quanto mais claro, mais neutro. */
     if croma <= 0.075 && r >= g && g >= b {
@@ -229,11 +240,13 @@ mod tests {
     }
 
     #[test]
-    fn no_ps5ish_o_foco_fica_branco_com_a_letra_escura_e_o_estado_nao_muda() {
+    fn no_ps5ish_a_letra_e_branca_o_ligado_e_azul_e_o_estado_nao_muda() {
         let t = Tema::Ps5ish;
         let clara = |c: Color| (c[0] + c[1] + c[2]) / 3.0;
-        assert!(clara(cor(t, glass::BRASA)) > 0.9);
-        assert!(clara(cor(t, glass::TINTA)) < 0.2);
+        let ligado = cor(t, glass::BRASA);
+        assert!(ligado[2] > 0.85 && ligado[0] < 0.2, "{ligado:?}");
+        assert_eq!(cor_de(t, glass::TINTA, true), [1.0; 4]);
+        assert_eq!(cor_de(t, glass::BRASA, true), [1.0; 4]);
         assert!((0.15..0.35).contains(&clara(cor(t, glass::MORNO))));
         for c in [0x6fca8a, 0xf2c84b, 0xff6f5c, 0x25d366, 0x5865f2] {
             assert_eq!(cor(t, crate::theme::rgb(c)), crate::theme::rgb(c), "{c:06x}");

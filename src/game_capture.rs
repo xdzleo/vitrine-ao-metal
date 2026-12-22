@@ -54,8 +54,10 @@ fn binary() -> Result<PathBuf, String> {
         Err("O componente de captura não está instalado. Repare o Tungsten pelo Setup.".into())
     }
 }
-fn path(kind: Kind) -> Result<PathBuf, String> {
-    let root = if let Some(test) = std::env::var_os("VITRINE_CAPTURE_TEST_DIR") {
+/// A pasta das capturas de imagem, exista ou não.
+pub fn pasta_das_fotos() -> Option<PathBuf> { pasta(Kind::Screenshot).ok() }
+fn pasta(kind: Kind) -> Result<PathBuf, String> {
+    Ok(if let Some(test) = std::env::var_os("VITRINE_CAPTURE_TEST_DIR") {
         PathBuf::from(test)
     } else {
         use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
@@ -71,7 +73,10 @@ fn path(kind: Kind) -> Result<PathBuf, String> {
             CoTaskMemFree(Some(value.0.cast()));
             PathBuf::from(path?).join("Vitrine")
         }
-    };
+    })
+}
+fn path(kind: Kind) -> Result<PathBuf, String> {
+    let root = pasta(kind)?;
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

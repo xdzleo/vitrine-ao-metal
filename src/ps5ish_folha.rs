@@ -24,7 +24,7 @@ pub const W: u32 = 2560;
 const FOTO_H: u32 = 1080;
 /// As fotos ocupam as linhas de cima; os ícones vêm daqui para baixo.
 const ICONES_Y: u32 = FOTO_H * 2;
-pub const H: u32 = ICONES_Y + 456;
+pub const H: u32 = ICONES_Y + 1080;
 /// Acima de 4K os ícones são ampliados pela placa: a folha não cresce além disto.
 pub const ESCALA_MAX: f32 = 2.0;
 
@@ -49,12 +49,44 @@ pub enum Img {
     Mais168,
     Voltar,
     Ouro,
-    // A Steam não tem troféus de prata e bronze, e o botão de filtro da grade não recebe o
-    // foco no Tungsten (é o atalho do controle): estes três ficam na folha sem uso, por ora.
-    #[allow(dead_code)]
     Prata,
-    #[allow(dead_code)]
     Bronze,
+    Platina,
+    /// A platina e as taças nas listas de troféus, no alto da tela de jogos, no cartão do centro
+    /// de controle e na linha do tipo: cada uso no tamanho exato.
+    PlatinaLista,
+    PlatinaMini,
+    OuroLista,
+    PrataLista,
+    BronzeLista,
+    OuroMini,
+    PrataMini,
+    BronzeMini,
+    OuroGrande,
+    PrataGrande,
+    BronzeGrande,
+    OuroCartao,
+    PrataCartao,
+    BronzeCartao,
+    /// As da visão geral do perfil.
+    PlatinaPerfil,
+    OuroPerfil,
+    PrataPerfil,
+    BronzePerfil,
+    NivelPerfil,
+    Nivel,
+    NivelMini,
+    /// A placa do troféu que ainda não saiu.
+    Oculto,
+    OcultoGrande,
+    Raridade1,
+    Raridade2,
+    Raridade3,
+    Raridade4,
+    RaridadeGrande1,
+    RaridadeGrande2,
+    RaridadeGrande3,
+    RaridadeGrande4,
     Trofeus,
     Instalar,
     Filtros,
@@ -87,9 +119,42 @@ const TABELA: [(&[u8], f32, f32); N] = [
     (imagem!("MoreGames.png"), 168.0, 168.0),
     (imagem!("BackToRow.png"), 80.0, 80.0),
     // As taças: `Width="30"` (Main.xaml e GameDetails.xaml), 142×172 no arquivo.
-    (imagem!("Trophy_Gold.png"), 30.0, 30.0 * 172.0 / 142.0),
-    (imagem!("Trophy_Silver.png"), 30.0, 30.0 * 172.0 / 142.0),
-    (imagem!("Trophy_Bronze.png"), 30.0, 30.0 * 172.0 / 142.0),
+    (imagem!("Trophy_Gold.png"), 25.0, 25.0 * TACA),
+    (imagem!("Trophy_Silver.png"), 25.0, 25.0 * TACA),
+    (imagem!("Trophy_Bronze.png"), 25.0, 25.0 * TACA),
+    // A platina, o nível, a placa e as pirâmides são desenhos da casa (`montar_trofeus.py`).
+    (imagem!("Trophy_Platinum.png"), 20.4, 20.4 * PLATINA),
+    (imagem!("Trophy_Platinum.png"), 49.0, 49.0 * PLATINA),
+    (imagem!("Trophy_Platinum.png"), 16.4, 16.4 * PLATINA),
+    (imagem!("Trophy_Gold.png"), 41.0, 41.0 * TACA),
+    (imagem!("Trophy_Silver.png"), 41.0, 41.0 * TACA),
+    (imagem!("Trophy_Bronze.png"), 41.0, 41.0 * TACA),
+    (imagem!("Trophy_Gold.png"), 21.0, 21.0 * TACA),
+    (imagem!("Trophy_Silver.png"), 21.0, 21.0 * TACA),
+    (imagem!("Trophy_Bronze.png"), 21.0, 21.0 * TACA),
+    (imagem!("Trophy_Gold.png"), 60.0, 60.0 * TACA),
+    (imagem!("Trophy_Silver.png"), 60.0, 60.0 * TACA),
+    (imagem!("Trophy_Bronze.png"), 60.0, 60.0 * TACA),
+    (imagem!("Trophy_Gold.png"), 90.0, 90.0 * TACA),
+    (imagem!("Trophy_Silver.png"), 62.5, 62.5 * TACA),
+    (imagem!("Trophy_Bronze.png"), 62.5, 62.5 * TACA),
+    (imagem!("Trophy_Platinum.png"), 24.0, 24.0 * PLATINA),
+    (imagem!("Trophy_Gold.png"), 30.0, 30.0 * TACA),
+    (imagem!("Trophy_Silver.png"), 30.0, 30.0 * TACA),
+    (imagem!("Trophy_Bronze.png"), 30.0, 30.0 * TACA),
+    (imagem!("Nivel.png"), 54.0, 54.0 * 256.0 / 272.0),
+    (imagem!("Nivel.png"), 68.0, 64.0),
+    (imagem!("Nivel.png"), 34.0, 32.0),
+    (imagem!("Trofeu_Oculto.png"), 118.0, 118.0),
+    (imagem!("Trofeu_Oculto.png"), 184.0, 184.0),
+    (imagem!("Raridade_1.png"), 23.4, 23.4 * PIRAMIDE),
+    (imagem!("Raridade_2.png"), 23.4, 23.4 * PIRAMIDE),
+    (imagem!("Raridade_3.png"), 23.4, 23.4 * PIRAMIDE),
+    (imagem!("Raridade_4.png"), 23.4, 23.4 * PIRAMIDE),
+    (imagem!("Raridade_1.png"), 48.0, 48.0 * PIRAMIDE),
+    (imagem!("Raridade_2.png"), 48.0, 48.0 * PIRAMIDE),
+    (imagem!("Raridade_3.png"), 48.0, 48.0 * PIRAMIDE),
+    (imagem!("Raridade_4.png"), 48.0, 48.0 * PIRAMIDE),
     // O fundo listrado do cartão de progresso, esticado nos 365×150 dele.
     (imagem!("Trophies.png"), 365.0, 150.0),
     // A seta de "não instalado": uniforme numa caixa de 20×20.
@@ -103,6 +168,11 @@ const TABELA: [(&[u8], f32, f32); N] = [
     // O logotipo da abertura (`AnimatedIntro`): 80×80, `UniformToFill` de um quadrado.
     (imagem!("IntroLogo.png"), 80.0, 80.0),
 ];
+
+/// A altura de cada desenho para um de largura.
+const TACA: f32 = 172.0 / 142.0;
+const PLATINA: f32 = 306.0 / 195.0;
+const PIRAMIDE: f32 = 79.0 / 96.0;
 
 const FUNDO: &[u8] = imagem!("GameGrid21-9.jpg");
 /// A página da loja do original: a foto inteira, com os textos e as capas que ela traz.
@@ -425,7 +495,7 @@ mod tests {
         assert_eq!(t[Img::Busca as usize], (30, 30));
         assert_eq!(t[Img::Ajustes as usize], (33, 33));
         assert_eq!(t[Img::Perfil as usize], (45, 45));
-        assert_eq!(t[Img::Ouro as usize], (30, 36));
+        assert_eq!(t[Img::Ouro as usize], (25, 30));
         assert_eq!(t[Img::Steam as usize], (81, 35));
         let t = tamanhos(2160);
         assert_eq!(t[Img::Busca as usize], (60, 60));

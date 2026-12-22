@@ -23,7 +23,9 @@
 mod shell_link;
 mod alternar;
 mod painel_pc;
+mod guia_pc;
 mod mouse_controle;
+mod ponteiro;
 mod aviso_firewall;
 mod instalado_onde;
 mod barra_tarefas;
@@ -48,6 +50,7 @@ mod console_model;
 mod console_layout;
 mod system_audio;
 mod bateria_controle;
+mod baterias;
 mod audio_outputs;
 mod console_power;
 mod bridge_model;
@@ -103,6 +106,7 @@ mod trofeus_switch;
 mod camada;
 mod tela_cheia;
 mod perfil;
+mod g_estimado;
 mod aparelhos;
 mod jogo_sem_foco;
 mod guarda_tv;
@@ -115,6 +119,9 @@ mod prioridade;
 mod recomp;
 mod recomp_screen;
 mod nexus;
+mod nuvem;
+mod lojas_pc;
+mod nexus_jogos;
 mod fomod;
 mod nexus_fotos;
 mod presenca_xbox;
@@ -145,6 +152,14 @@ mod layout;
 mod listas;
 mod logo_jogo;
 mod precos;
+mod ps5_console;
+mod ps5_guia;
+mod ps5_social;
+mod ps5_teclado;
+mod ps5_telas;
+mod ps5_trofeus;
+mod ps5_icones;
+mod ps5_inicio;
 mod ps5ish;
 mod ps5ish_folha;
 mod xboxish;
@@ -377,7 +392,7 @@ fn engolir_entrada(p: &mut Pending) {
     p.left = 0; p.right = 0; p.up = 0; p.down = 0; p.backspace = 0;
     p.accept = false; p.enter = false; p.back = false; p.guide = false; p.guide_at = None; p.guide_hold = false;
     p.toggle_search = false; p.settings = false; p.favorite = false;
-    p.tab_prev = false; p.tab_next = false; p.filter_prev = false; p.filter_next = false; p.pagina_cima = 0; p.pagina_baixo = 0;
+    p.tab_prev = false; p.tab_next = false; p.filter_prev = false; p.filter_next = false; p.r3 = false; p.pagina_cima = 0; p.pagina_baixo = 0;
     p.typed.clear(); p.wheel = 0.0; p.mouse = None; p.clique = None;
 }
 
@@ -403,6 +418,8 @@ fn save_prefs(ui: &layout::UiState) {
         controle_total: ui.controle_total,
         ps5_video: ui.ps5_video.chave().into(),
         ps5_video_som: ui.ps5_video_som,
+        ps5_barra: ui.ps5_barra.texto(),
+        ps5_revelar: ui.ps5_revelar,
         games_background: ui.games_background,
         steam_overlay_off: ui.steam_overlay_off,
         steam_bridge: ui.steam_bridge,
@@ -425,6 +442,10 @@ unsafe fn outra_tela_em_uso(hwnd:HWND)->bool{
 }
 /// `VITRINE_DIAG=1`: o caminho do botão do guia e da troca de foco vai para o stderr.
 fn diag()->bool{static D:std::sync::OnceLock<bool>=std::sync::OnceLock::new();*D.get_or_init(||std::env::var_os("VITRINE_DIAG").is_some())}
+/// Manda um pedido ao jogo remoto; com a fila cheia, a tela diz.
+fn pedir_ao_remoto(ui:&mut layout::UiState,remote:Option<&remote_play::Service>,action:remote_play::Action){
+    if !remote.is_some_and(|r|r.send(action)){ui.system.snapshot.message="O jogo remoto está ocupado; tente de novo.".into();}
+}
 unsafe fn focus_dashboard(hwnd:HWND) {
     // A Tungsten volta para a frente: o modo livre (o controle como mouse) acaba.
     mouse_controle::LIVRE.store(false,std::sync::atomic::Ordering::Release);
@@ -670,6 +691,8 @@ struct Pending {
     filter_next: bool,
     /// O analógico esquerdo apertado.
     l3: bool,
+    /// O analógico direito apertado (`input::Kind::R3`).
+    r3: bool,
     /// O mouse: onde o ponteiro parou (só quando ele se mexeu de verdade) e onde o
     /// botão esquerdo desceu, em pixels da janela. O direito é o `back`.
     mouse: Option<(i32, i32)>,
@@ -765,6 +788,7 @@ impl Pending {
             || self.tab_next
             || self.filter_prev
             || self.filter_next
+            || self.r3
             || self.pagina_cima + self.pagina_baixo > 0
     }
 }
@@ -804,8 +828,10 @@ Texture2DArray<float4> brand : register(t5);
 Texture2DArray<float4> controller_glyphs : register(t6);
 Texture2DArray<float4> notification_art : register(t7);
 Texture2DArray<float4> hero : register(t8);
-// O trailer e as capturas da ficha: uma textura BGRA de 1280x720 reescrita a cada quadro do video.
+// O trailer e as capturas da ficha: duas vagas, para uma imagem passar para a outra na troca
+// (ver `midia::Palco`). A do video e reescrita a cada quadro dele.
 Texture2D<float4> media : register(t9);
+Texture2D<float4> media_outra : register(t14);
 // A abertura (ver `abertura.rs`): o metal, a luz do filamento e a ordem em que ele acende.
 Texture2DArray<float4> boot : register(t10);
 // A arte do jogo em tela cheia, no Início (2560x1440). Ver `arte_cheia.rs`.
@@ -815,6 +841,16 @@ Texture2D<float4> logotipo : register(t12);
 // As imagens do tema PS5ish (ver `ps5ish_folha.rs`), com alfa multiplicado.
 Texture2D<float4> folha : register(t13);
 SamplerState atlas_sampler : register(s0);
+
+// A midia nao tem versoes menores: numa caixa bem menor que ela (o cartao de um tema), quatro
+// leituras por pixel no lugar de uma tiram o serrilhado da reducao.
+float3 midia_nitida(Texture2D<float4> t, float2 uv, float2 passo) {
+    float tw, th;
+    t.GetDimensions(tw, th);
+    float2 d = max(passo.x * tw, passo.y * th) > 1.6 ? passo * 0.25 : 0.0;
+    return (t.SampleLevel(atlas_sampler, uv + d, 0).rgb + t.SampleLevel(atlas_sampler, uv - d, 0).rgb
+        + t.SampleLevel(atlas_sampler, uv + float2(d.x, -d.y), 0).rgb + t.SampleLevel(atlas_sampler, uv + float2(-d.x, d.y), 0).rgb) * 0.25;
+}
 
 struct VSIn {
     uint vid : SV_VertexID;
@@ -973,6 +1009,67 @@ float4 laminas(VSOut i) {
     return float4(i.fill.rgb * a, a);
 }
 
+/* O FOCO E OS TROFÉUS DO PS5, medidos quadro a quadro na tela do console.
+ *
+ * O anel não é um degradê que gira: a luz corre pelo contorno num laço de 15 s. A tabela é a
+ * soma de seis harmônicas dele, em (1, u, v, uv, u²), com u e v de -1 a 1 na peça. */
+static const float4 ANEL4[13] = { float4(129.0,-7.6,2.9,9.5), float4(-4.2,15.4,-3.9,6.0), float4(5.6,1.7,-22.0,-2.3), float4(-25.3,-17.7,2.0,8.8), float4(21.8,9.1,16.1,9.3), float4(4.3,-1.3,-8.7,-9.6), float4(-12.5,9.5,-5.0,-3.9), float4(1.7,-2.5,-0.3,-0.4), float4(-4.0,1.5,6.8,0.6), float4(-3.0,-3.6,-2.8,-5.1), float4(-4.7,-2.4,-1.5,3.6), float4(-0.6,-4.6,2.2,-2.6), float4(-2.6,-3.2,0.0,2.6) };
+static const float ANEL1[13] = { 6.3, 2.8, -3.4, 3.1, -4.6, 4.0, 11.4, 1.2, 7.5, 6.9, 6.2, 4.5, 2.2 };
+float3 luz_do_anel(float2 p, float tempo) {
+    float4 a = ANEL4[0];
+    float b = ANEL1[0];
+    [unroll] for (int k = 1; k < 7; k++) {
+        float sn, cs;
+        sincos(tempo * 0.41887902 * k, sn, cs);
+        a += ANEL4[k * 2 - 1] * cs + ANEL4[k * 2] * sn;
+        b += ANEL1[k * 2 - 1] * cs + ANEL1[k * 2] * sn;
+    }
+    float l = clamp(dot(a, float4(1.0, p.x, p.y, p.x * p.y)) + b * p.x * p.x, 40.0, 204.0);
+    // Do grafite azulado ao pêssego, passando pelo lilás.
+    float3 c = lerp(float3(36, 40, 50), float3(120, 120, 129), saturate((l - 40.0) / 83.0));
+    c = lerp(c, float3(152, 145, 155), saturate((l - 123.0) / 28.0));
+    c = lerp(c, float3(174, 162, 166), saturate((l - 151.0) / 16.0));
+    return lerp(c, float3(208, 193, 187), saturate((l - 167.0) / 29.0)) / 255.0;
+}
+
+/* O cartão de um troféu: o grafite da esquerda para a direita e, nos 400 px do fim, o brilho
+ * da taça com os dois feixes de linhas. As seis cores de cada fileira são o brilho, o
+ * brilho ao quadrado, a mancha do alto, o canto e as linhas; as fileiras são platina, ouro,
+ * prata e bronze, obtidas e depois bloqueadas. */
+static const float3 TROFEU[48] = {
+    float3(12.1,7.0,16.6), float3(-6.7,39.3,62.9), float3(3.1,7.4,12.9), float3(8.9,35.1,32.5), float3(4.9,4.3,4.7), float3(6.3,10.5,23.7),
+    float3(-28.2,-47.2,-38.7), float3(80.6,79.0,37.5), float3(13.4,7.3,2.5), float3(34.2,28.4,6.1), float3(13.5,13.4,13.7), float3(8.6,7.5,2.1),
+    float3(-1.1,-14.1,-11.5), float3(55.5,65.2,63.1), float3(11.3,8.0,8.7), float3(14.0,12.7,13.1), float3(29.0,29.4,29.3), float3(7.7,9.2,7.8),
+    float3(-25.6,-40.2,-42.5), float3(73.2,49.5,49.8), float3(15.7,6.6,3.6), float3(22.3,14.4,7.3), float3(20.3,19.8,19.9), float3(16.8,13.3,11.7),
+    float3(-24.8,-33.3,-36.5), float3(27.0,58.6,82.1), float3(5.5,6.9,11.0), float3(2.4,18.7,13.0), float3(4.9,4.7,5.2), float3(5.1,6.1,10.5),
+    float3(-33.1,-50.3,-46.5), float3(64.5,63.2,30.0), float3(11.6,6.3,2.2), float3(27.3,22.7,4.9), float3(10.4,10.3,10.5), float3(5.4,4.7,1.3),
+    float3(-6.1,-17.3,-19.3), float3(44.4,52.2,50.5), float3(9.8,7.0,7.6), float3(11.2,10.2,10.4), float3(22.3,22.6,22.5), float3(4.8,5.7,4.9),
+    float3(-30.5,-43.4,-50.3), float3(58.7,47.1,51.3), float3(11.4,6.3,3.8), float3(16.6,11.3,6.8), float3(15.6,15.4,15.6), float3(10.5,8.0,8.8)
+};
+float feixe1(float2 p) { float2 q = (p - float2(300.0, 90.0)) / float2(100.0, 80.0); return (((-0.0546) * q.x + (0.6074) * q.y + -0.0308) * q.x + ((1.3087) * q.y + -3.1543) * q.y + 13.2530) * q.x + (((0.4605) * q.y + -1.7883) * q.y + 7.3742) * q.y + 0.0000 - 0.2585; }
+float feixe2(float2 p) { float2 q = (p - float2(210.0, 12.0)) / float2(60.0, 12.0); return ((-0.5690) * q.x + (0.1977) * q.y + 8.1197) * q.x + ((0.0070) * q.y + -0.2185) * q.y + 0.0000 - -0.0598; }
+// Uma linha de 2 px com a borda suave. `f` conta as linhas; `passo` é quanto ela anda num pixel.
+float linha_do_feixe(float f, float2 passo) { float d = abs(f - round(f)) / max(length(passo), 1e-4) / 1.25; return exp(-d * d); }
+float3 cartao_de_trofeu(float2 p, float tx, int taca) {
+    float3 cor = lerp(float3(47.0, 49.0, 50.5), float3(22.0, 26.0, 30.0), saturate(tx / 0.76));
+    if (taca < 8 && p.x > 0.0) {
+        float x = p.x / 400.0, y = p.y / 166.0;
+        float t = smoothstep(0.0, 1.0, 0.2066 + -0.6967 * x + -0.2252 * y + 0.7770 * x * y + 1.1426 * x * x + 0.1717 * y * y);
+        float2 u = (float2(x, y) - float2(0.5370, -0.0513)) / float2(0.3500, 0.7000);
+        float2 v = (float2(x, y) - 1.0) / float2(0.1423, 0.3821);
+        float f1 = feixe1(p), f2 = feixe2(p);
+        float l1 = linha_do_feixe(f1, float2(feixe1(p + float2(0.5, 0.0)) - feixe1(p - float2(0.5, 0.0)), feixe1(p + float2(0.0, 0.5)) - feixe1(p - float2(0.0, 0.5))));
+        float l2 = linha_do_feixe(f2, float2(feixe2(p + float2(0.5, 0.0)) - feixe2(p - float2(0.5, 0.0)), feixe2(p + float2(0.0, 0.5)) - feixe2(p - float2(0.0, 0.5))));
+        float2 q = (p - float2(200.0, 83.0)) / float2(200.0, 83.0);
+        l1 *= max(((((3.4576) * q.x + (3.6133) * q.y + -7.5180) * q.x + ((-1.0313) * q.y + -3.3498) * q.y + 1.9993) * q.x + (((-1.1105) * q.y + 3.8357) * q.y + -3.0427) * q.y + 3.0359) * q.x + ((((-0.0408) * q.y + 1.0646) * q.y + -3.0819) * q.y + 2.2637) * q.y + 0.0094, 0.0) * smoothstep(250.0, 290.0, p.x + p.y) * 0.895;
+        l2 *= smoothstep(148.0, 210.0, p.x) * smoothstep(-5.0, 5.0, min(11.0 + (266.0 - p.x) * 0.56, 53.0) - p.y) * 1.1;
+        int k = taca * 6;
+        float3 brilho = TROFEU[k] * t + TROFEU[k + 1] * t * t + TROFEU[k + 2] * exp(-dot(u, u)) + TROFEU[k + 3] * exp(-dot(v, v)) + TROFEU[k + 4] * l1 + TROFEU[k + 5] * l2;
+        cor += brilho * smoothstep(0.0, 60.0, p.x);
+    }
+    return max(cor, 0.0) / 255.0;
+}
+
 float4 shade(VSOut i) {
     float mode = i.params.z;
     if (mode < -2.5) { return laminas(i); }
@@ -1047,6 +1144,39 @@ float4 shade(VSOut i) {
             float gr = frac(sin(dot(floor(i.t * viewport), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
             return float4((lerp(i.fill.rgb, i.border.rgb, q) + gr / 255.0) * i.fill.a, i.fill.a);
         }
+        /* AS TELAS DE SISTEMA DO PS5: um facho de luz quente que desce do canto, o chão
+         * iluminado embaixo dele e o azul quase preto do outro lado. As contas saíram da
+         * imagem da tela, por mínimos quadrados: erro médio de dois níveis em 255. */
+        if (i.params.w > 2.5 && i.params.w < 3.5) {
+            float2 p = float2(i.t.x * viewport.x, i.t.y * viewport.y) / viewport.y;
+            float2 q = p - float2(0.1963, -0.234);
+            float dist = length(q);
+            float ang = atan2(q.x, q.y);
+            float2 kk = (ang - 0.3139) / float2(0.5649, 0.6851);
+            float2 facho = exp(-kk * kk) * exp(-dist * float2(8.9917, 1.8128));
+            float2 ch = (p - float2(0.2399, 0.8787)) / float2(0.5086, 0.1082);
+            float chao = exp(-dot(ch, ch));
+            float lado = (p.x - 0.5519) / 1.1393;
+            lado = exp(-lado * lado);
+            float raio = facho.x * sin(ang * 23.0) + facho.y * sin(ang * 31.0 + 1.0) * 0.35;
+            float3 cor = float3(0.0332, 0.0357, 0.0888)
+                + float3(0.0259, 0.0439, 0.0254) * lado
+                + float3(1.7797, 1.5523, 1.4213) * facho.x
+                + float3(0.6028, 0.4613, 0.3877) * facho.y
+                + float3(0.1236, 0.1275, 0.1288) * chao
+                + float3(0.0721, 0.0635, 0.0532) * lado * p.y
+                + 0.05 * raio;
+            float gr = frac(sin(dot(floor(i.t * viewport), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+            return float4(saturate(cor + gr / 255.0) * i.fill.a, i.fill.a);
+        }
+        /* O véu do centro de controle, medido na tela do console: preto no alto e no pé, e no
+         * meio sobra `fill.r` do que está atrás. */
+        if (i.params.w > 3.5) {
+            float v = 1.0 - i.fill.r * smoothstep(0.0556, 0.3194, i.t.y) * (1.0 - smoothstep(0.5648, 0.8333, i.t.y));
+            float gr = frac(sin(dot(floor(i.t * viewport), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+            float a = saturate(v + gr / 255.0) * i.fill.a;
+            return float4(float3(0.004, 0.008, 0.027) * a, a);
+        }
         // ...e a vinheta radial, com a origem fora do centro, como no pincel do original.
         if (i.params.w > 1.5) {
             float2 o = float2(0.9, 0.4);
@@ -1074,12 +1204,14 @@ float4 shade(VSOut i) {
     // A midia da ficha (modo 15): o quadro do trailer ou a captura, recortada para cobrir,
     // com o canto arredondado e `fill.a` como opacidade. O alfa do video e ignorado.
     if (mode > 14.5 && mode < 15.5) {
+        float2 passo_uv = fwidth(i.uv);
         float mr = min(i.params.x, min(i.half_size.x, i.half_size.y));
         float ma = saturate(0.5 - sd_round_box(i.local, i.half_size, mr)) * i.fill.a;
+        if (i.params.w > 3.5) { return float4(midia_nitida(media_outra, i.uv, passo_uv) * ma, ma); }
         if (i.params.w > 2.5) { return folha.SampleLevel(atlas_sampler, i.uv, 0) * ma; }
         if (i.params.w > 1.5) { return logotipo.SampleLevel(atlas_sampler, i.uv, 0) * ma; }
         // `params.w` em 1: a arte em tela cheia do Início, que tem a textura dela.
-        float3 v = i.params.w > 0.5 ? arte.SampleLevel(atlas_sampler, i.uv, 0).rgb : media.SampleLevel(atlas_sampler, i.uv, 0).rgb;
+        float3 v = i.params.w > 0.5 ? arte.SampleLevel(atlas_sampler, i.uv, 0).rgb : midia_nitida(media, i.uv, passo_uv);
         return float4(v * ma, ma);
     }
     // Arte do jogo (hero da Steam): a faixa de `uv` recorta para cobrir, o
@@ -1169,31 +1301,39 @@ float4 shade(VSOut i) {
         return float4(0, 0, 0, 0);
     }
 
-    /* O ANEL E O CLARÃO DO PS5ISH (modo sólido com `params.w`). 1: a borda é um degradê de
-     * três cores que gira, com o ângulo em `uv.x` e a parada do meio em `uv.y`. 2: a luz que
-     * varre a capa, com a frente dela em `uv.x`. */
+    /* O FOCO DO PS5 (modo sólido com `params.w`). 1: o anel, com o relógio em `uv.x`. 2: a luz
+     * que varre a capa, com a frente dela em `uv.x`. 3: o cartão de troféu, com a taça em
+     * `params.y`. 4: a luz que desce pela linha em foco, com o relógio em `uv.x` e a escala da
+     * tela em `uv.y`. 5: um arco da borda, do alto no sentido do relógio; `uv.x` é a fração
+     * da volta. */
     if (mode < 0.5 && i.params.w > 0.5) {
-        float2 p = i.t - 0.5;
-        // 3: um arco da borda, do alto no sentido do relógio; `uv.x` é a fração da volta.
-        if (i.params.w > 2.5) {
-            float ang = frac(atan2(p.x, -p.y) / 6.2831853 + 1.0);
+        if (i.params.w > 4.5) {
+            float ang = frac(atan2(i.local.x, -i.local.y) / 6.2831853 + 1.0);
             float f = saturate(0.5 + d + i.params.y) * aa * i.border.a * saturate((i.uv.x - ang) * 6.2831853 * i.half_size.x + 0.5);
             return float4(i.border.rgb * f, f);
+        }
+        if (i.params.w > 3.5) {
+            float2 c = i.local / max(i.uv.y, 0.001);
+            float f = saturate(1.0 - abs(i.uv.x - c.x * 0.0003 - c.y * 0.00225) / 0.60);
+            f = f * f * (3.0 - 2.0 * f) * i.fill.a * aa;
+            return float4(i.fill.rgb * f, f);
+        }
+        if (i.params.w > 2.5) {
+            float s = i.half_size.y / 83.0;
+            float2 c = (i.local + i.half_size) / s;
+            float3 cor = cartao_de_trofeu(float2(c.x - i.half_size.x * 2.0 / s + 400.0, c.y), i.t.x, (int)(i.params.y + 0.5));
+            cor += (frac(sin(dot(floor(i.local), float2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+            float f = i.fill.a * aa;
+            return float4(max(cor, 0.0) * f, f);
         }
         if (i.params.w > 1.5) {
             float k = saturate((i.t.x + i.t.y) * 0.5 / max(i.uv.x, 0.001));
             float f = k * i.fill.a * aa;
             return float4(i.fill.rgb * f, f);
         }
-        float sn, cs;
-        sincos(i.uv.x, sn, cs);
-        float q = saturate(0.5 + 0.5 * dot(p, float2(cs - sn, sn + cs)));
-        float4 escura = float4(0.165, 0.188, 0.224, 0.50);
-        float4 clara = float4(0.635, 0.537, 0.616, 1.0);
-        float4 viva = float4(0.859, 0.733, 0.631, 1.0);
-        float4 c = q < i.uv.y ? lerp(escura, clara, q / i.uv.y) : lerp(clara, viva, (q - i.uv.y) / max(1.0 - i.uv.y, 0.001));
-        float f = saturate(0.5 + d + i.params.y) * aa * c.a * i.border.a;
-        return float4(c.rgb * f, f);
+        float f = saturate(0.5 + d + i.params.y) * aa * i.border.a;
+        if (f <= 0.0) { return float4(0, 0, 0, 0); }
+        return float4(luz_do_anel(i.t * 2.0 - 1.0, i.uv.x) * f, f);
     }
 
     float4 col;
@@ -1201,7 +1341,8 @@ float4 shade(VSOut i) {
         col = float4(i.fill.rgb, i.fill.a * (pe ? 1.0 : i.params.w > 0.5 ? 1.0 - i.t.y : i.t.y));   // degradê vertical
     } else if (mode > 2.5) {
         // A opacidade também atravessa: é o que escurece só um lado da arte.
-        col = lerp(i.fill, i.border, i.t.x);
+        // Com `params.w`, até o canto de baixo à esquerda.
+        col = lerp(i.fill, i.border, i.params.w > 0.5 ? (1.0 - i.t.x) * i.t.y : i.t.x);
     } else {
         col = i.fill;
     }
@@ -1262,7 +1403,7 @@ fn tortura()->bool{
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         game_capture::WM_UPDATE | system_panel::WM_UPDATE => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
-        system_audio::WM_AUDIO | bateria_controle::WM_BATERIA => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
+        system_audio::WM_AUDIO | baterias::WM_BATERIA => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
         value if value==WM_APP+31&&SESSION_TEST.with(std::cell::Cell::get)=>{
             if w.0<100{PENDING.with(|p|p.borrow_mut().console_capture=Some(w.0 as u32));}LRESULT(0)
         }
@@ -1909,6 +2050,8 @@ fn process_cpu_ms() -> f64 {
 fn registrar_panico() {
     let padrao = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Caiu com o cursor do controle na tela: o Windows volta a ter os dele.
+        ponteiro::restaurar();
         let caminho = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
@@ -2537,7 +2680,8 @@ unsafe fn run() -> windows::core::Result<()> {
             let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             boot_mark("[d3d] fabrica dxgi");
             let adapter: IDXGIAdapter1 =
-                if safe_graphics { factory.EnumWarpAdapter()? } else {
+                // `VITRINE_WARP`: a captura de tela desenhada pelo processador, sem tocar na placa.
+                if safe_graphics || std::env::var_os("VITRINE_WARP").is_some() { factory.EnumWarpAdapter()? } else {
                     factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?
                 };
             let mut device: Option<ID3D12Device> = None;
@@ -2733,7 +2877,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 14,
+        NumDescriptors: 15,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -2859,7 +3003,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 14,
+        NumDescriptors: 15,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -3265,7 +3409,10 @@ unsafe fn run() -> windows::core::Result<()> {
     hero_array.ler_em_segundo_plano(&hero_cache);
     // A midia da ficha (trailer e capturas): a textura no decimo descritor e a thread que
     // baixa e decodifica. Ver `midia.rs`.
-    let mut media_texture = midia::MediaTexture::new(&device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 9 }, midia::W, midia::H)?;
+    // A segunda vaga nasce na primeira troca de imagem na galeria.
+    let midia_srv = [9, 14].map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * n });
+    let mut midia_texturas = [Some(midia::MediaTexture::new(&device, midia_srv[0], midia::W, midia::H)?), None];
+    let mut palco = midia::Palco::default();
     let mut media_player = midia::Player::start();
     /* A ARTE EM TELA CHEIA DO INÍCIO: a thread e a textura nascem na primeira vez que LB ou
      * RB são apertados. A imagem pronta espera a anterior sumir antes de subir à placa. */
@@ -3276,6 +3423,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut capa_ps5_srv: Option<capa_ps5::Servico> = None;
     let mut cartao_srv: Option<cartao_360::Servico> = None;
     let mut ps5_pedidas: Vec<(u32, String)> = Vec::new();
+    let mut guia_srv: Option<guia_pc::Servico> = None;
+    let mut guia_lido_em: Option<Instant> = None;
     // O vídeo de fundo do PS5ish: o jogo em destaque, desde quando, e a hora de começar.
     let mut video_de = (0u32, Instant::now());
     let mut video_quando: Option<Instant> = None;
@@ -3399,6 +3548,10 @@ unsafe fn run() -> windows::core::Result<()> {
             let index = lib.push(&game.name, fonte, 0, game.app_id as u64);
             lib.set_cover_key(index, &game.cover_url);
             lib.set_target(index, &game.target);
+            /* O CONSOLE DO CLÁSSICO, já na abertura. Só a procura de jogos o preenchia, e até
+             * ela rodar de novo o jogo sumia do filtro do console dele e ficava sem as
+             * conquistas e sem a ficha. */
+            if game.store == installed::Store::Classics { lib.plataforma[index] = console_do_alvo(&game.target); }
         }
         lib
     };
@@ -3428,6 +3581,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut capas_perto: Vec<u32> = Vec::new();
     let mut capas_tela = (usize::MAX, 0u32, 0usize, 0usize);
     let mut capas_home = [u32::MAX; console_layout::PRATELEIRA];
+    let mut trofeus_foco = std::env::args().skip_while(|a| a != "--trofeus-foco").nth(1);
     let mut xbox_foco = std::env::args().skip_while(|a| a != "--xbox-foco").nth(1);
     let mut loja_foco = std::env::args().skip_while(|a| a != "--loja").nth(1);
     let mut loja_parte: Option<String> = None;
@@ -3513,6 +3667,8 @@ unsafe fn run() -> windows::core::Result<()> {
     encaixe::AGRESSIVO.store(ui.controle_total, std::sync::atomic::Ordering::Relaxed);
     ui.ps5_video = temas::VideoFundo::de_chave(&preferences.ps5_video);
     ui.ps5_video_som = preferences.ps5_video_som;
+    ui.ps5_barra = ps5_guia::Barra::ler(&preferences.ps5_barra);
+    ui.ps5_revelar = preferences.ps5_revelar;
     ui.games_background = preferences.games_background;
     ui.steam_overlay_off = preferences.steam_overlay_off;
     steam_overlay::escolher(ui.steam_overlay_off);
@@ -3659,6 +3815,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut mods_capas_baixando: std::collections::HashSet<String> = Default::default();
     let mut save_pedido = String::new();
     let mut save_lev: Option<saves::Levantamento> = None;
+    let mut nuvem_vista = 0u64;
     // O alvo da Biblioteca e o jogo que abre quando o save dele estiver pronto.
     let mut save_pendente: Option<(String, game_session::Game)> = None;
     let mut save_jogando: Option<(saves::Jogo, saves::Vistos)> = None;
@@ -3685,6 +3842,11 @@ unsafe fn run() -> windows::core::Result<()> {
     let social = xbox_social::Servico::start();
     let mut social_versao = 0u64;
     let mut social_aberto = false;
+    let mut amigos_abertos = false;
+    // Do tema PS5ish: o disco dos jogos e a conta dos troféus, lidos em threads.
+    let (disco_tx, disco_rx) = std::sync::mpsc::channel::<(u64, u64)>();
+    let mut disco_em: Option<Instant> = None;
+    let mut trofeus_de: Option<(String, usize)> = None;
     // O Discord, na quarta aba da mesma tela. Só conecta quando a aba abre.
     let discord = discord::Servico::start();
     let mut discord_versao = 0u64;
@@ -3699,6 +3861,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut discord_chamada_v = 0u64;
     let mut chamada_segundo = u64::MAX;
     // Nas capturas com dados inventados, o retrato de verdade (vazio) não os substitui.
+    let mut base_antes = None;
+    let amigos_exemplo = shot.is_some() && std::env::args().any(|a| a == "--amigos-exemplo");
     let whatsapp_exemplo = shot.is_some() && std::env::args().any(|a| a.starts_with("--whatsapp") && a.ends_with("exemplo"));
     // As notificações do Windows: mensagem e chamada do WhatsApp com a Vitrine atrás.
     let mut avisos = notificacoes::Avisos::new();
@@ -3735,8 +3899,11 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut display_modal=false;
     let mut restart_requested=false;
     let system_audio=system_audio::Service::start(hwnd,console_test).ok();
-    bateria_controle::iniciar(hwnd);
-    let (power_tx,power_rx)=wake::channel::<Result<(),String>>();
+    // Numa captura não se pergunta nada aos aparelhos: `--baterias-exemplo` inventa um de cada.
+    if shot.is_none(){baterias::iniciar(hwnd);}
+    else if std::env::args().any(|a|a=="--baterias-exemplo"){ui.trocar_baterias(baterias::de_exemplo());}
+    let mut baterias_versao=0u32;
+    let (power_tx,power_rx)=wake::channel::<Result<console_model::PowerAction,String>>();
     let mut clock_at=Instant::now();
     /* A SEÇÃO TELA ABERTA RELÊ AS TELAS (ver o laço). Fora da janela: os monitores que o
      * Windows conhece passam pelo registro, e a leitura não pode segurar um quadro. */
@@ -3901,6 +4068,7 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.perfil.sel[ui.perfil.aba] = sel;
         ui.perfil.jogo = jogo;
         ui.screen = layout::Screen::Perfil;
+        if ui.tema == temas::Tema::Ps5ish && jogo.is_none() && aba == 0 && sel == 0 { ps5_telas::abrir_perfil(&mut ui); }
     }
     if open_downloads {
         ui.screen = layout::Screen::Downloads;
@@ -4140,6 +4308,17 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.social.banner = Some(("Família · Mãe".into(), "Domingo tem almoço aqui, vem?".into(), Instant::now() - std::time::Duration::from_millis(800)));
         }
     }
+    /* `--amigos-exemplo` (só com --shot): amigos, pedidos e uma busca inventados, e uma conversa;
+     * `--social-aba n` abre a aba. */
+    if amigos_exemplo {
+        ui.social.retrato = xbox_social::retrato_de_exemplo();
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(n) = args.iter().position(|a| a == "--social-aba").and_then(|i| args.get(i + 1)?.parse().ok()) {
+            ui.screen = layout::Screen::Social;
+            ui.social.trocar_aba(n);
+            ui.social.busca_texto = "tre".into();
+        }
+    }
     /* CAPTURAS DO CONTROLE DA TELA DE AMIGOS (só com --shot, junto de um exemplo):
      * `--social-lista` deixa o foco na lista, `--social-trilha` na trilha das
      * abas e `--social-menu` abre o menu de ações do que estiver em foco. */
@@ -4301,6 +4480,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // O ultimo retrato da conta, guardado para reapontar as capas quando uma
     // fatia nova sobe sem que a biblioteca tenha mudado.
     let mut xbox_games: Option<Vec<xbox::Entry>> = None;
+    // O título que o perfil do Xbox mostra agora (ver `xbox_do_jogo`).
+    let mut presenca_do_jogo: Option<u64> = None;
     // O título do Xbox do último plano de sincronização pedido (ver `xbox::PlanoSync`).
     let mut sync_plano_de = 0u64;
     // Quantos titulos de catalogo ja entraram. Comparar o numero e o que evita
@@ -4962,9 +5143,8 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             dirty=true;
         }
-        let bateria=bateria_controle::atual();
-        if ui.controle_bateria!=bateria {
-            ui.controle_bateria=bateria;ui.controle_bateria_txt=bateria.map(|b|format!("{}%",b.porcento)).unwrap_or_default();dirty=true;
+        if let Some(itens)=baterias::novidade(&mut baterias_versao) {
+            ui.trocar_baterias(itens);dirty=true;
         }
         if let Some(snapshot)=system_audio.as_ref().and_then(|audio|audio.take()) {
             if console_test {eprintln!("console audio: {} mute={} available={}",snapshot.percent,snapshot.muted,snapshot.available);}
@@ -4981,11 +5161,17 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if let Ok(result)=power_rx.try_recv(){
             ui.console.busy=false;ui.console.confirm_yes=false;
-            ui.console.message=match result {Ok(())=>"Pedido enviado ao Windows. Se um aplicativo cancelar, você pode tentar novamente.".into(),Err(e)=>e};dirty=true;
+            ui.console.message=match result {Ok(console_model::PowerAction::Repouso)=>String::new(),Ok(_)=>"Pedido enviado ao Windows. Se um aplicativo cancelar, você pode tentar novamente.".into(),Err(e)=>e};dirty=true;
             if ui.screen==layout::Screen::SystemPanel{ui.system.snapshot.message=ui.console.message.clone();}
         }
 
-        while let Some(snapshot)=capture.poll(){ui.capture=snapshot;dirty=true;}
+        while let Some(snapshot)=capture.poll(){
+            if snapshot.message.starts_with("Captura salva")&&snapshot.message!=ui.capture.message {
+                let nome=snapshot.message.rsplit(['\\','/']).next().unwrap_or_default().to_string();
+                ps5_guia::avisar(&mut ui,ps5_icones::CAPTURA,"Captura salva",&nome);
+            }
+            ui.capture=snapshot;dirty=true;
+        }
         if let Some(pronta) = arte_srv.as_ref().and_then(arte_cheia::Servico::pronta) { arte_espera = Some(pronta); }
         if arte_espera.is_some() { dirty = true; }
         if let Some(novos) = precos_srv.as_ref().and_then(precos::Servico::novos) { ui.precos.extend(novos); dirty = true; }
@@ -5057,13 +5243,11 @@ unsafe fn run() -> windows::core::Result<()> {
                      * dela antes espera o download chegar (ver os `prontos` da fila). */
                     recomp_screen::Pedido::Baixar { chave, titulo, uri, instalar } => {
                         downloads.send(download::Command::Enfileirar { titulo: titulo.clone(), uri: uri.clone() });
-                        if instalar {
-                            srv.enviar(recomp::Comando::Construir(chave));
-                        } else {
-                            recomp_esperas.insert(uri, chave);
-                            recomp::gravar_esperas(&recomp_esperas);
-                            recomp_esperas_mudou = true;
-                        }
+                        if instalar { srv.enviar(recomp::Comando::Construir(chave.clone())); }
+                        // Nos dois casos: quando o jogo chega, o port fica sabendo onde ele está.
+                        recomp_esperas.insert(uri, chave);
+                        recomp::gravar_esperas(&recomp_esperas);
+                        recomp_esperas_mudou = true;
                         ui.status = format!("{titulo} entrou na fila de downloads");
                     }
                     /* JOGAR É O MESMO CAMINHO DE QUALQUER JOGO: a sessão tira a Vitrine
@@ -5092,7 +5276,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * fora, e a pessoa só baixa o jogo do port que está olhando. */
             if na_aba {
                 let quer = recomp_screen::em_foco(&ui)
-                    .filter(|l| l.copia.is_empty() && (!l.instalado() || l.falta_jogo) && !l.sem_windows && !l.sem_manifesto)
+                    .filter(|l| l.copia.is_empty() && (!l.instalado() || l.falta_jogo || l.joga_com_copia) && !l.sem_windows && !l.sem_manifesto)
                     .map(|l| (l.chave.clone(), if l.jogo.is_empty() { l.titulo.clone() } else { l.jogo.clone() }, l.plataforma.clone()));
                 let chave = quer.as_ref().map(|q| q.0.clone()).unwrap_or_default();
                 if chave != recomp_ofertas_de {
@@ -5127,7 +5311,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         let n=updated.len();
                         if let Some(&i)=previous.get(game.target.as_str()){lib.copy_entry(i,&mut updated);}
                         else{updated.push(&game.name,library::Source::Classics,0,0);updated.set_target(n,&game.target);}
-                        updated.plataforma[n]=emulators::system_of(&game.target).map_or("Outros consoles",|s|s.label());
+                        updated.plataforma[n]=console_do_alvo(&game.target);
                         if updated.cover_key(n)!=game.cover_url{updated.set_cover_key(n,&game.cover_url);updated.cover[n]=-1;}
                         if !game.cover_url.is_empty(){art.push(game.cover_url);}
                     }
@@ -5153,7 +5337,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
         }
-        if ui.screen==layout::Screen::SystemPanel&&ui.system.page==system_panel::Page::Remote&&remote.is_none(){remote=Some(remote_play::Service::start(console_test));}
+        if ui.screen==layout::Screen::SystemPanel&&ui.system.page==system_panel::Page::Remote&&remote.is_none(){remote=Some(remote_play::Service::start(console_test,hwnd.0 as isize));}
         while let Some(snapshot)=remote.as_ref().and_then(|r|r.poll()){
             dirty=true;
             if ui.system.page==system_panel::Page::Remote{
@@ -5231,6 +5415,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             wake::notify();
                         });
                     }
+                    saves::abriu(&game.target);
                     // O Tungsten reiniciou com o jogo aberto: sem isto, o save desta partida não
                     // era sincronizado ao fechar.
                     if recovered && save_jogando.is_none() {
@@ -5269,8 +5454,9 @@ unsafe fn run() -> windows::core::Result<()> {
                                 });
                             }
                         }
+                        presenca_do_jogo = xbox_do_jogo(&mut game, &lib, xbox_games.as_deref());
+                        if let Some(title_id) = presenca_do_jogo { service.send(xbox::Command::PresenceStart { title_id }); }
                         if let Some(title_id) = game.xbox_id {
-                            service.send(xbox::Command::PresenceStart { title_id });
                             /* O GTA VI tem o vigia do arquivo do mod, que já avisa; o do Xbox
                              * anunciaria de novo cada uma que a ponte leva. */
                             if game.steam_id == 0 && !gta6 {
@@ -5308,6 +5494,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     else {park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                 }
                 game_session::Event::Ended => {
+                    saves::fechou();
                     // Sincroniza sozinho: o save da versão jogada vai para as outras origens.
                     /* A FICHA ESQUECE O QUE SABIA DESTE JOGO. Ela guardava a lista e a escolha de
                      * antes da partida: com o save do Xbox marcado e a sincronização falhando, o
@@ -5333,6 +5520,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     achievement_watch = None; repack_watch = None; retro_watch = None; active_game = None;
                     ui.running_target.clear(); ui.running_name.clear(); ui.conquistas_estado = None;
                     console_layout::refresh_home(&mut ui,&lib,&order);
+                    presenca_do_jogo = None;
                     service.send(xbox::Command::PresenceStop);
                     focus_dashboard(hwnd);
                     ui.status = if was_playing{"O jogo fechou"}else{"O launcher foi fechado"}.into(); ui.screen = layout::Screen::Console;ui.console.open(console_model::Page::Home);
@@ -5572,7 +5760,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 let mut rect=RECT::default();let _=GetWindowRect(hwnd,&mut rect);
                 /* ESCONDIDA OU MINIMIZADA, NÃO REABRE AGORA: a cópia nova nasce à vista, por
                  * cima do que a pessoa está fazendo na área de trabalho. */
-                match monitors::acerto(rect,screen.rect,!IsIconic(hwnd).as_bool(),active_game.is_some()||ESCONDIDA.with(std::cell::Cell::get)) {
+                match monitors::acerto(rect,screen.rect,!IsIconic(hwnd).as_bool(),active_game.is_some()||shot.is_some()||ESCONDIDA.with(std::cell::Cell::get)) {
                     monitors::Acerto::Nada=>{},
                     monitors::Acerto::Andar=>{let _=SetWindowPos(hwnd,HWND::default(),screen.rect.left,screen.rect.top,screen.width(),screen.height(),SWP_NOZORDER|SWP_NOACTIVATE);},
                     monitors::Acerto::Reiniciar=>{monitor_activation::marcar_reabertura();restart_requested=true;running=false;},
@@ -5728,7 +5916,10 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             // As recentes, para o celular (ver `celular::lembrar_conquista`).
             let do_aviso = jogo_do_aviso.remove(&earned.key);
+            ps5_guia::avisar(&mut ui, ps5_icones::TROFEU, &earned.title, &earned.description);
             celular::lembrar_conquista(&earned, do_aviso.as_deref().unwrap_or_else(|| jogo_das_conquistas.map_or("", |g| g.name.as_str())));
+            // No "Não perturbe" do centro de controle ela fica só na lista dele.
+            if ps5_guia::quieto(&ui) { continue; }
             if let Some(overlay) = achievement_overlay.as_mut() { overlay.estilo = ui.notificacao; overlay.push(earned); }
         }
         if let Some(overlay) = achievement_overlay.as_mut() {
@@ -5891,16 +6082,26 @@ unsafe fn run() -> windows::core::Result<()> {
         // O guia do Xbox mostra os amigos sem sair dele: o serviço anda e as fotos são as deles.
         let amigos_no_guia = xboxish::mostra_amigos(&ui);
         if amigos_no_guia && ui.social.aba != 0 { ui.social.trocar_aba(0); icons_dirty = true; }
+        /* AS TELAS DO PS5 MOSTRAM OS AMIGOS (o cartão das boas-vindas, os da página do jogo): a
+         * lista é atualizada enquanto elas estão na frente, sem abrir o Discord e o WhatsApp. */
+        let mostra_amigos = ui.screen == layout::Screen::Social || amigos_no_guia || (ui.tema == temas::Tema::Ps5ish && !sample_library && !ui.xbox_xuid.is_empty() && active_game.is_none()
+            && VISIVEL.with(std::cell::Cell::get) && matches!(ui.screen, layout::Screen::Console | layout::Screen::Detail | layout::Screen::Perfil));
+        if mostra_amigos != amigos_abertos {
+            amigos_abertos = mostra_amigos;
+            social.send(if mostra_amigos { xbox_social::Comando::Abrir } else { xbox_social::Comando::Fechar });
+        }
         if (ui.screen == layout::Screen::Social || amigos_no_guia) != social_aberto {
             social_aberto = !social_aberto;
-            social.send(if social_aberto { xbox_social::Comando::Abrir } else { xbox_social::Comando::Fechar });
             if social_aberto { icons_dirty = true; }
         }
         if let Some(r) = discord.poll(&mut discord_versao) {
             dirty = true;
             if ui.social.trocar_discord(r) { icons_dirty = true; }
         }
-        let quer_discord = social_aberto && ui.social.aba == xbox_social::ABA_DISCORD;
+        // A Game Base do centro de controle (tema PS5ish) mostra as mesmas listas.
+        let base = ps5_guia::base_aberta(&ui);
+        if base != base_antes { base_antes = base; icons_dirty = true; }
+        let quer_discord = (social_aberto && ui.social.aba == xbox_social::ABA_DISCORD) || base == Some(xbox_social::ABA_DISCORD);
         if quer_discord && !discord_aberto {
             discord.send(discord::Comando::Abrir);
         }
@@ -5926,7 +6127,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
             if ui.social.trocar_whatsapp(r) { icons_dirty = true; }
         }
-        let quer_whatsapp = social_aberto && ui.social.aba == xbox_social::ABA_WHATSAPP;
+        let quer_whatsapp = (social_aberto && ui.social.aba == xbox_social::ABA_WHATSAPP) || base == Some(xbox_social::ABA_WHATSAPP);
         if quer_whatsapp != whatsapp_aberto {
             whatsapp.send(if quer_whatsapp { whatsapp::Comando::Abrir } else { whatsapp::Comando::Fechar });
         }
@@ -5952,13 +6153,45 @@ unsafe fn run() -> windows::core::Result<()> {
         if !background_test {
             // O menu pedido por cima do jogo conta como "na tela", mesmo sem o foco (a outra tela em
             // uso): na economia ele abria e respondia aos trancos.
-            prioridade.aplicar(prioridade::modo(active_game.is_some(), VISIVEL.with(std::cell::Cell::get) || DASHBOARD_REQUESTED.with(std::cell::Cell::get)));
+            prioridade.aplicar(prioridade::modo(active_game.is_some(), VISIVEL.with(std::cell::Cell::get) || DASHBOARD_REQUESTED.with(std::cell::Cell::get), remote_play::transmitindo()));
+        }
+        while let Some(aviso) = remote.as_ref().and_then(|r| r.aviso()) {
+            dirty = true;
+            let (titulo, texto, pedido) = match aviso {
+                // A janela da sessão fechou: a frente volta para cá, e não para a área de trabalho.
+                remote_play::Aviso::SessaoAcabou => {
+                    if !background_test && active_game.is_none() && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) { unsafe { focus_dashboard(hwnd) }; }
+                    continue;
+                }
+                remote_play::Aviso::Pedido(nome) => (format!("{nome} quer entrar neste PC"), "Abra o Jogo remoto e responda em até 1 minuto.".to_string(), true),
+                remote_play::Aviso::Texto { titulo, texto } => (titulo, texto, false),
+            };
+            let na_pagina = na_frente && ui.screen == layout::Screen::SystemPanel && ui.system.page == system_panel::Page::Remote;
+            ps5_guia::avisar(&mut ui, ps5_icones::CONTROLE, &titulo, &texto);
+            if na_pagina || ps5_guia::quieto(&ui) {
+            } else if !na_frente {
+                avisos.jogo_remoto(&titulo, &texto, pedido);
+            } else {
+                ui.social.banner = Some((titulo, texto, Instant::now()));
+            }
+        }
+        for aviso in baterias::avisos() {
+            ps5_guia::avisar(&mut ui, ps5_icones::CONTROLE, &aviso.titulo, &aviso.texto);
+            if ps5_guia::quieto(&ui) {
+            } else if !na_frente {
+                avisos.bateria(&aviso.titulo, &aviso.texto);
+            } else {
+                ui.social.banner = Some((aviso.titulo, aviso.texto, Instant::now()));
+            }
+            dirty = true;
         }
         while let Some(aviso) = whatsapp.aviso() {
             let olhando_zap = ui.screen == layout::Screen::Social && ui.social.aba == xbox_social::ABA_WHATSAPP;
             match aviso {
                 whatsapp::Aviso::Mensagem { chave, quem, texto } => {
-                    if !na_frente {
+                    ps5_guia::avisar(&mut ui, ps5_icones::BASE, &quem, &texto);
+                    if ps5_guia::quieto(&ui) {
+                    } else if !na_frente {
                         avisos.mensagem(&chave, &quem, &texto);
                     } else if !olhando_zap {
                         ui.social.banner = Some((quem, texto, Instant::now()));
@@ -5968,6 +6201,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if !na_frente { avisos.chamada(&quem, grupo); }
                 }
                 whatsapp::Aviso::Perdida { quem } => {
+                    ps5_guia::avisar(&mut ui, ps5_icones::BASE, "Chamada perdida", &quem);
                     if na_frente {
                         ui.social.banner = Some(("Chamada perdida".into(), quem, Instant::now()));
                     } else {
@@ -5984,6 +6218,17 @@ unsafe fn run() -> windows::core::Result<()> {
                 notificacoes::Clique::Atender => {
                     whatsapp.send(whatsapp::Comando::Atender);
                     abrir_whatsapp(&mut ui, "");
+                    unsafe { focus_dashboard(hwnd) };
+                }
+                notificacoes::Clique::Vitrine => unsafe { focus_dashboard(hwnd) },
+                notificacoes::Clique::JogoRemoto => {
+                    ui.keyboard = None;
+                    ui.screen = layout::Screen::SystemPanel;
+                    ui.system.page = system_panel::Page::Remote;
+                    ui.system.snapshot = remote_last.clone().unwrap_or_else(remote_play::initial_snapshot);
+                    // Fora do "Permitir": o A de quem chega apertando não deixa ninguém entrar.
+                    ui.system.selected = remote_play::selecao(&[], &ui.system.snapshot.rows, 0);
+                    ui.system.busy = false;
                     unsafe { focus_dashboard(hwnd) };
                 }
                 notificacoes::Clique::Abrir(chave) => {
@@ -6102,12 +6347,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     last_game = Some(game.clone());
                     // O save escolhido vai para a nuvem do Xbox antes: o jogo lê de lá.
                     save_jogando = partida_com_save(save_lev.as_ref(), &alvo, ui.save_escolha_feita, || jogo_de_save(&lib, i, xbox_title_for(&lib, i, xbox_games.as_deref())));
-                    match save_a_aplicar(save_lev.as_ref(), &alvo, ui.save_escolha) {
+                    match save_antes_de_abrir(save_lev.as_ref(), &alvo, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
                         _ if save_pendente.as_ref().is_some_and(|p| p.0 == alvo) => ui.status = AINDA_PREPARANDO.into(),
-                        Some(jogo) => {
-                            ui.status = format!("enviando o save de {} para a nuvem do Xbox…", game.name);
+                        Some(comando) => {
+                            ui.status = if matches!(comando, saves::Comando::Preparar { .. }) { format!("conferindo o save de {} na nuvem…", game.name) } else { format!("enviando o save de {} para a nuvem do Xbox…", game.name) };
                             save_pendente = Some((alvo.clone(), game));
-                            saves.send(saves::Comando::Aplicar { jogo, escolha: ui.save_escolha, origem: save_lev.as_ref().and_then(|l| l.fontes.get(ui.save_escolha)).map(|f| f.origem) });
+                            saves.send(comando);
                         }
                         None => { save_pendente = None; sessions.send(game_session::Command::Launch(game)); }
                     }
@@ -6319,6 +6564,7 @@ unsafe fn run() -> windows::core::Result<()> {
             video_quando = None;
             dirty = true;
         }
+        if ui.media_demora != palco.demora(Instant::now()) { dirty = true; }
         if !dirty {
             // Workers publish before signaling an auto-reset event. Check all
             // queues before sleeping: a notification between this check and the
@@ -6351,6 +6597,7 @@ unsafe fn run() -> windows::core::Result<()> {
             // O laço dorme, mas acorda no fim dos três segundos da capa em foco.
             if preview_pendente { wait.at(Some(foco_desde + PREVIEW_DEPOIS)); }
             wait.at(video_quando);
+            if !ui.media_demora { wait.at(palco.prazo()); }
             wait.at(supervisor.as_ref().map(shell_link::Link::deadline));
             wait.at(achievement_overlay.as_ref().and_then(|overlay|overlay.deadline(now)));
             wait.at(easy.deadline().filter(|_| active_game.is_some() || ui.console.page==console_model::Page::Performance || ui.console.page==console_model::Page::Fans || easy.status!=easyfps::Status::On));
@@ -6533,6 +6780,9 @@ unsafe fn run() -> windows::core::Result<()> {
             if bridge.fallback() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 bridge.send(if matches!(event.kind,input::Kind::Search){ui_bridge::Command::BeginText}else{ui_bridge::Command::Input(event.kind)}); continue;
             }
+            /* JOGANDO EM OUTRO PC, o controle é da janela da sessão, em qualquer tela: sem isto o
+             * mesmo botão que atirava lá andava na lista daqui (e apertava "Desconectar"). */
+            if !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) && remote_play::janela_na_frente() { continue; }
             /* COM A OUTRA TELA EM USO, o controle vale sem o foco: os botões andam na
              * Vitrine e o foco do Windows fica com quem está lá. Com um jogo aberto, só
              * quando o menu foi chamado por cima dele (o resto é do jogo). */
@@ -6595,6 +6845,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 input::Kind::FilterPrev => pending.filter_prev = true,
                 input::Kind::FilterNext => pending.filter_next = true,
                 input::Kind::Analogico => pending.l3 = true,
+                input::Kind::R3 => pending.r3 = true,
                 input::Kind::Pagina(desce) => if desce { pending.pagina_baixo += 1 } else { pending.pagina_cima += 1 },
                 // O eixo bruto só interessa para rolagem contínua, que ainda
                 // não existe; contá-lo como movimento faria a seleção correr.
@@ -6626,6 +6877,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 "cima" => pending.up += 1, "baixo" => pending.down += 1, "esquerda" => pending.left += 1, "direita" => pending.right += 1,
                 "a" => pending.accept = true, "b" => pending.back = true, "x" => pending.favorite = true, "y" => pending.toggle_search = true,
                 "lb" => pending.tab_prev = true, "rb" => pending.tab_next = true, "lt" => pending.filter_prev = true, "rt" => pending.filter_next = true,
+                "y" => pending.toggle_search = true, "menu" => pending.settings = true, "rs" => pending.r3 = true,
                 _ => eprintln!("--botao: não conheço \"{botao}\""),
             }
         }
@@ -6882,6 +7134,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         // O que o mouse do controle precisa saber da Tungsten: o jogo dela nunca é mexido, e
         // com o assistente no controle (janela apresentada) o mouse é o dele.
+        ui.ps5.janela_do_jogo=game_window.as_ref().map_or(0,|g|g.hwnd as usize);
         mouse_controle::JOGO_PID.store(game_window.as_ref().map_or(0,|g|g.pid),std::sync::atomic::Ordering::Release);
         mouse_controle::ASSISTENTE.store(bridge.fallback()||launcher_stage.is_some(),std::sync::atomic::Ordering::Release);
         /* A LISTA DA TROCA DE APLICATIVO chegou de novo (os ícones novos já estão no cache,
@@ -6929,7 +7182,7 @@ unsafe fn run() -> windows::core::Result<()> {
             icons_dirty=true;dirty=true;
         }
         while let Ok(lista)=janelas_rx.try_recv() {
-            if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Switcher {
+            if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Switcher||ps5_guia::no_seletor(&ui) {
                 icon_array.arte_nova();
                 ui.janelas=lista;
                 ui.console.janelas_mudaram(ui.janelas.len());
@@ -6952,6 +7205,25 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             if no_xbox || atende.is_some() { pending = Pending { quit: pending.quit, test_switch: pending.test_switch, ..Default::default() }; }
         }
+        /* O CENTRO DE CONTROLE DO PS5 lê o PC (as saídas de som, o microfone, a música, a última
+         * captura) uma vez por segundo, e só enquanto está na tela. */
+        if ps5_guia::no_controle(&ui) {
+            if guia_lido_em.is_none_or(|t|t.elapsed()>=std::time::Duration::from_secs(1)) {
+                guia_lido_em=Some(Instant::now());
+                guia_srv.get_or_insert_with(guia_pc::Servico::iniciar).ler();
+            }
+        } else {guia_lido_em=None;}
+        if let Some(novo)=guia_srv.as_ref().and_then(guia_pc::Servico::chegou) {
+            if !novo.recado.is_empty() {ui.console.message=novo.recado.clone();}
+            if novo!=ui.ps5.pc {
+                let arte=novo.musica.as_ref().map(|m|m.arte.clone()).unwrap_or_default();
+                if ui.ps5.pc.musica.as_ref().map(|m|m.arte.as_str())!=Some(arte.as_str()) {
+                    icon_array.arte_nova();
+                    ui.ps5.disco_da_musica=if arte.is_empty(){-1}else{icon_array.pedir(&arte)};
+                }
+                ui.ps5.pc=novo;dirty=true;
+            }
+        }
         if ui.screen==layout::Screen::UiBridge && ui.keyboard.is_none() && ui.bridge.stage.is_none() {
             bridge_input(&pending,&mut ui,&bridge,&sessions,last_game.as_ref(),hwnd);
             pending=Pending {quit:pending.quit,..Default::default()};
@@ -6963,6 +7235,29 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut download_action = None;
         let mut token_submit = None;
         let mut folder_submit = None;
+        // As listas de troféus do PS5 comem os botões delas (a ordem, as informações, o Opções)
+        // antes de a tela de baixo os ver.
+        if ui.keyboard.is_none()&&ps5_trofeus::onde(&ui).is_some() {
+            dirty|=apertou_algo(&pending);
+            match ps5_trofeus::passo(&mut ui,&mut pending) {
+                Some(ps5_trofeus::Pede::Gravar)=>save_prefs(&ui),
+                Some(ps5_trofeus::Pede::Atualizar)=>{ui.perfil.pedidos.clear();service.send(xbox::Command::BaixarPerfil);}
+                None=>{}
+            }
+        }
+        // A visão geral do perfil do PS5: os cartões dela levam a outras telas, como os do Início.
+        if ui.tema==temas::Tema::Ps5ish&&ui.screen==layout::Screen::Perfil&&ui.keyboard.is_none() {
+            if let Some(acao)=ps5_telas::passo_do_perfil(&mut ui,entrada_do_perfil(&pending)) {
+                if acao!=console_model::Action::None {
+                    ui.screen=layout::Screen::Console;
+                    console_action=acao;
+                    pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
+                }
+                pending.up=0;pending.down=0;pending.left=0;pending.right=0;pending.accept=false;
+                pending.tab_prev=false;pending.tab_next=false;pending.filter_prev=false;pending.filter_next=false;
+                dirty=true;
+            }
+        }
         if ui.screen==layout::Screen::Console {
             /* A LISTA DE CONQUISTAS DO MENU RÁPIDO ROLA DE FILEIRA EM FILEIRA, com a
              * mesma conta da ficha (três por fileira, quantas couberem). */
@@ -6971,7 +7266,7 @@ unsafe fn run() -> windows::core::Result<()> {
             } else if ui.tema==temas::Tema::Xbox360 && ui.console.page==console_model::Page::Achievements {
                 x360_paginas::passo_das_conquistas(&mut ui,&pending);
             } else if ui.console.page==console_model::Page::Achievements && (pending.up>0||pending.down>0) {
-                let fim = ui.achievements.len().div_ceil(3).saturating_sub(ui.achievement_rows_fit.get().max(1));
+                let fim = ui.achievements.len().div_ceil(if ui.tema == temas::Tema::Ps5ish { 1 } else { 3 }).saturating_sub(ui.achievement_rows_fit.get().max(1));
                 ui.achievement_row = ui.achievement_row.min(fim).saturating_add(pending.down as usize).saturating_sub(pending.up as usize).min(fim);
                 dirty=true;
             }
@@ -6990,14 +7285,18 @@ unsafe fn run() -> windows::core::Result<()> {
                     dash360::chegar(&mut ui);
                     let aberto=active_game.is_some()&&ui.home_running!=u32::MAX&&dash360::jogo_em_foco(&ui)==Some(ui.home_running);
                     dash360::passo(&mut ui,entrada,pending.settings,aberto)
-                }else if pending.settings&&!na_troca{console_model::Action::Settings}
-                else if ui.tema==temas::Tema::Ps5ish&&ui.console.page==console_model::Page::Home{
+                }else if ui.tema==temas::Tema::Ps5ish&&ui.console.page==console_model::Page::Home{
+                    // O Start do PS5 é o menu do bloco em foco (fora dos jogos, os ajustes).
                     let apertou=pending.up+pending.down+pending.left+pending.right>0||pending.accept||pending.back;
-                    ps5ish::chegar(&mut ui,apertou);
+                    ps5_inicio::chegar(&mut ui,apertou);
                     let no_foco=if ui.console.row==ps5ish::FILEIRA{ui.console.selected}else{ui.console.pick};
                     let aberto=active_game.is_some()&&ui.home_running!=u32::MAX&&ui.home_games.get(no_foco)==Some(&ui.home_running);
-                    ps5ish::passo(&mut ui.console,entrada,ui.home_count,aberto,ps5ish::botoes(ui.ps5_video))
-                }else if ui.tema==temas::Tema::Xbox&&ui.console.page==console_model::Page::Home{
+                    ps5_inicio::passo(&mut ui,entrada,pending.settings,aberto)
+                }else if ui.tema==temas::Tema::Ps5ish&&matches!(ui.console.page,console_model::Page::Quick|console_model::Page::Power){
+                    // O Start aqui é o Opções do console: o menu da linha, ou arrumar a barra.
+                    ps5_guia::passo_do_guia(&mut ui,entrada,pending.settings,active_game.is_some())
+                }else if pending.settings&&!na_troca{console_model::Action::Settings}
+                else if ui.tema==temas::Tema::Xbox&&ui.console.page==console_model::Page::Home{
                     let apertou=pending.up+pending.down+pending.left+pending.right>0||pending.accept||pending.back;
                     xboxish::chegar(&mut ui,apertou);
                     let aberto=active_game.is_some()&&ui.home_running!=u32::MAX&&ui.home_games.get(ui.console.pick)==Some(&ui.home_running);
@@ -7071,6 +7370,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Action::Downloads=>{ui.voltar_console=Some((layout::Screen::Downloads,ui.console.page,ui.console.selected));ui.screen=layout::Screen::Downloads;ui.focus=Focus::Grid;ui.download_confirm=0;}
                 Action::Profile=>{
                     ui.perfil.abrir((layout::Screen::Console,ui.console.page));
+                    if ui.tema==temas::Tema::Ps5ish{ps5_telas::abrir_perfil(&mut ui);}
                     ui.screen=layout::Screen::Perfil;icons_dirty=true;
                     // Nunca baixado, ou há mais de meia hora: baixa de novo, por cima do que aparece.
                     if ui.perfil.pct.is_none() && (ui.perfil.dados.is_none() || perfil::idade().is_none_or(|s| s > 1800)) {
@@ -7090,6 +7390,11 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.keyboard=Some(layout::Keyboard::new(layout::Typing::BuscarAmigo));
                     }
                     ui.screen=layout::Screen::Social;icons_dirty=true;
+                    // Da Game Base do centro de controle, direto na conversa.
+                    if std::mem::take(&mut ui.ps5.social.direto){
+                        social_abrir(&mut ui,&discord,&whatsapp,"");
+                        ui.ps5.social.do_guia=ui.social.no_chat;
+                    }
                 }
                 Action::Settings|Action::Apps=>{
                     // Os aparelhos ligados agora, para a seção Controle e aparelhos.
@@ -7246,6 +7551,29 @@ unsafe fn run() -> windows::core::Result<()> {
                         dash360::abriu_a_ficha(&mut ui,abriu);
                         if abriu{ui.voltar_console=Some((layout::Screen::Detail,console_model::Page::Home,0));}
                     }
+                    // No PS5 também: a página do jogo é do bloco, e o B volta a ele.
+                    if ui.tema==temas::Tema::Ps5ish&&ui.screen==layout::Screen::Detail{ui.voltar_console=Some((layout::Screen::Detail,console_model::Page::Home,0));}
+                }
+                Action::Guia(pedido)=>{
+                    use console_model::DoGuia;
+                    match pedido {
+                        DoGuia::Gravar=>save_prefs(&ui),
+                        // A imagem abre no visualizador do Windows, como um app da lista.
+                        DoGuia::Foto=>if let Some(f)=ui.ps5.pc.foto.clone(){
+                            resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
+                            ui.screen=ui.console_previous;
+                            if ui.screen==layout::Screen::Console{ui.console.open(console_model::Page::Home);}
+                            jogo_sem_foco::menu(false);
+                            mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                            let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+                            encaixe::nascer_em(String::new(),monitors::of_window(hwnd).0 as isize,!dividida);
+                            launch::abrir_sem_admin(&f.caminho);
+                        },
+                        _=>{
+                            let id=if let DoGuia::Saida(k)=pedido{ui.ps5.pc.saidas.get(k).map(|s|s.id.clone()).unwrap_or_default()}else{String::new()};
+                            guia_srv.get_or_insert_with(guia_pc::Servico::iniciar).fazer(pedido,id);
+                        }
+                    }
                 }
                 Action::Volume(delta)=>if let Some(audio)=&system_audio{if !audio.send(system_audio::Command::Adjust(delta)){ui.console.message="Áudio ocupado. Tente novamente.".into();}},
                 Action::Mute=>if let Some(audio)=&system_audio{audio.send(system_audio::Command::Mute);},
@@ -7264,8 +7592,8 @@ unsafe fn run() -> windows::core::Result<()> {
                             ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));
                             mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                         }
-                        PowerAction::Shutdown|PowerAction::Restart=>{
-                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(action).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
+                        PowerAction::Shutdown|PowerAction::Restart|PowerAction::Repouso=>{
+                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(action).map(|_|action).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
                         }
                     }}
                 }
@@ -7281,6 +7609,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 else if pending.accept{
                     if ui.system.approve{
                         if active_game.is_some(){ui.system.snapshot.message="Feche o jogo antes de trocar a versão do painel.".into();}
+                        else if remote_play::em_uso(){ui.system.snapshot.message="Encerre o jogo remoto antes de trocar a versão do painel.".into();}
                         else{ui.system.busy=system_panel.send(system_panel::Command::Update(work));}
                     }ui.system.update_confirmation=None;
                 }
@@ -7299,7 +7628,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         if console_test{eprintln!("console power TEST ONLY: {:?}",acao);ui.system.snapshot.message="Teste: nenhuma alteração de energia foi executada.".into();}
                         else{
                             ui.system.snapshot.message="Pedido enviado ao Windows.".into();
-                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(acao).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
+                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(acao).map(|_|acao).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
                         }
                     }
                 }
@@ -7339,6 +7668,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             if work==updater::Work::Token{ui.system.update_token=true;ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
                             else if work.restart(){
                                 if active_game.is_some(){ui.system.snapshot.message="Feche o jogo antes de trocar a versão do painel.".into();}
+                                else if remote_play::em_uso(){ui.system.snapshot.message="Encerre o jogo remoto antes de trocar a versão do painel.".into();}
                                 else{ui.system.update_confirmation=Some(work);ui.system.approve=false;}
                             }else{ui.system.busy=system_panel.send(system_panel::Command::Update(work));}
                         },
@@ -7355,9 +7685,9 @@ unsafe fn run() -> windows::core::Result<()> {
                         },
                         system_panel::Action::Remote(remote_play::Action::Login)=>{ui.system.remote_login.begin();ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));},
                         system_panel::Action::Remote(remote_play::Action::ConnectId)=>{ui.system.remote_peer=true;ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));},
-                        system_panel::Action::Remote(remote_play::Action::CopyId(peer))=>{ui.system.snapshot.message=if sources::set_clipboard_text(&peer){format!("ID {peer} copiado. Mande para quem vai se conectar.")}else{"Não foi possível copiar o ID.".into()};},
-                        system_panel::Action::Remote(remote_play::Action::PasteId)=>{match sources::clipboard_text().map(|t|t.trim().to_owned()).filter(|t|!t.is_empty()){Some(peer)=>{if let Some(r)=&remote{r.send(remote_play::Action::Connect(peer));}},None=>ui.system.snapshot.message="Copie primeiro o ID do outro computador.".into()}},
-                        system_panel::Action::Remote(action)=>{if !remote.as_ref().is_some_and(|r|r.send(action)){ui.system.snapshot.message="O jogo remoto está ocupado; tente de novo.".into();}},
+                        system_panel::Action::Remote(remote_play::Action::CopyId(peer))=>{let recado=if sources::set_clipboard_text(&peer){format!("ID {peer} copiado. Mande para quem vai se conectar.")}else{"Não foi possível copiar o ID.".into()};pedir_ao_remoto(&mut ui,remote.as_ref(),remote_play::Action::Aviso(recado));},
+                        system_panel::Action::Remote(remote_play::Action::PasteId)=>{match sources::clipboard_text().map(|t|t.trim().to_owned()).filter(|t|!t.is_empty()){Some(peer)=>pedir_ao_remoto(&mut ui,remote.as_ref(),remote_play::Action::Connect(peer)),None=>pedir_ao_remoto(&mut ui,remote.as_ref(),remote_play::Action::Aviso("Copie primeiro o ID do outro computador.".into()))}},
+                        system_panel::Action::Remote(action)=>pedir_ao_remoto(&mut ui,remote.as_ref(),action),
                         system_panel::Action::Folder(path)=>{downloads.send(download::Command::Pasta(path.clone()));ui.system.snapshot.message=format!("Destino selecionado: {path}");},
                     }}}
                 }
@@ -7394,6 +7724,15 @@ unsafe fn run() -> windows::core::Result<()> {
                 let m = &r.mods[4];
                 r.andamento = Some(nexus::Andamento { id: m.id, nome: m.nome.clone(), jogo: r.jogo.clone(), alvo: r.alvo.clone(),
                     etapa: "Baixando · 1,2 MB de 2,9 MB".into(), fracao: 0.42, bytes_por_segundo: 3_355_443, n: 1, ..Default::default() });
+            }
+            // Fora da tela de mods, o que a instalação precisa dizer aparece no aviso de sempre: ela
+            // esperava meia hora por uma escolha que ninguém sabia que havia, e desistia.
+            if ui.screen != layout::Screen::Mods && shot.is_none() {
+                if let Some(p) = r.pergunta.as_ref().filter(|p| ui.mods.r.pergunta.as_ref().map(|a| a.n) != Some(p.n)) {
+                    ui.status = format!("{} espera uma escolha sua: abra os Mods do jogo.", if p.titulo.is_empty() { "O mod" } else { p.titulo.as_str() });
+                } else if let Some((certo, frase)) = r.ultimo.as_ref().filter(|a| ui.mods.r.ultimo.as_ref().map(|u| u.n) != Some(a.n)).and_then(|a| a.fim.as_ref().map(|(c, _)| (*c, a.nome.clone()))) {
+                    ui.status = if certo { format!("{frase} foi instalado") } else { format!("{frase} não foi instalado: veja em Downloads") };
+                }
             }
             ui.mods.receber(r);
             mods_capas_tela.clear();
@@ -7434,7 +7773,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.mods.r.carregando = true;
                     nexus_srv.send(nexus::Comando::Listar { busca, ordem, de });
                 }
-                mods_screen::Pedido::Instalar(id) => nexus_srv.send(nexus::Comando::Instalar(id)),
+                mods_screen::Pedido::Instalar(id) => {
+                    if let Some(m) = ui.mods.r.mods.iter().find(|m| m.id == id) { nexus_srv.send(nexus::Comando::Instalar(Box::new(m.clone()))); }
+                }
+                mods_screen::Pedido::Cancelar => nexus_srv.send(nexus::Comando::Cancelar),
                 mods_screen::Pedido::Remover(id) => nexus_srv.send(nexus::Comando::Remover(id)),
                 mods_screen::Pedido::Chave(chave) => nexus_srv.send(nexus::Comando::Chave(chave)),
                 mods_screen::Pedido::Fotos(id) => nexus_srv.send(nexus::Comando::Fotos(id)),
@@ -7448,13 +7790,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
         }
         if ui.screen == layout::Screen::Perfil && ui.keyboard.is_none() {
-            let entrada = perfil_screen::Entrada {
-                up: pending.up, down: pending.down, left: pending.left, right: pending.right,
-                accept: pending.accept, back: pending.back,
-                tab_prev: pending.tab_prev || pending.filter_prev, tab_next: pending.tab_next || pending.filter_next,
-                atualizar: pending.favorite,
-            };
-            let pedido = if ui.tema == temas::Tema::Xbox { xboxish::entrada_do_perfil(&mut ui, &pending) } else if ui.tema == temas::Tema::Xbox360 { x360_paginas::passo_do_perfil(&mut ui, &pending) } else { ui.perfil.entrada(entrada) };
+            let pedido = if ui.tema == temas::Tema::Xbox { xboxish::entrada_do_perfil(&mut ui, &pending) } else if ui.tema == temas::Tema::Xbox360 { x360_paginas::passo_do_perfil(&mut ui, &pending) } else { ui.perfil.entrada(entrada_do_perfil(&pending)) };
             icons_dirty |= ui.screen == layout::Screen::Social;
             match pedido {
                 perfil_screen::Pedido::Sair => {
@@ -7481,7 +7817,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.perfil.trocar_recentes(celular::conquistas_recentes(), versao);
                 dirty = true;
             }
-            let artes = ui.perfil.artes_visiveis();
+            let artes = ps5_trofeus::artes(&ui);
             if artes != perfil_artes {
                 service.send(xbox::Command::IconesPerfil(artes.clone()));
                 perfil_artes = artes;
@@ -7548,6 +7884,12 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.system.ra_step = 1; ui.system.ra_user.clear(); ui.system.draft.clear();
             ui.keyboard = Some(layout::Keyboard::new(layout::Typing::SystemText));
         }
+        if ui.nuvem_form.confirmado {
+            match ui.nuvem_form.avancar() {
+                Some((provedor, valores)) => nuvem::conectar(provedor, valores),
+                None => ui.keyboard = Some(layout::Keyboard::new(layout::Typing::NuvemCampo)),
+            }
+        }
         if ui.system.submit{
             ui.system.submit=false;
             if ui.system.ra_step==1{ui.system.ra_user=std::mem::take(&mut ui.system.draft);ui.system.ra_step=2;ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
@@ -7557,7 +7899,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Some(login)=ui.system.remote_login.submit(value){if !remote.as_ref().is_some_and(|r|r.login(login)){ui.system.snapshot.message="O jogo remoto está ocupado; tente de novo.".into();}}
                 else{ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
             }
-            else if ui.system.remote_peer{ui.system.remote_peer=false;let peer=std::mem::take(&mut ui.system.draft);if let Some(r)=&remote{r.send(remote_play::Action::Connect(peer));}}
+            else if ui.system.remote_peer{ui.system.remote_peer=false;let peer=std::mem::take(&mut ui.system.draft);pedir_ao_remoto(&mut ui,remote.as_ref(),remote_play::Action::Connect(peer));}
             else if ui.system.update_token{ui.system.update_token=false;ui.system.busy=system_panel.send(system_panel::Command::UpdateToken(zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))))}
             else if let Some(network)=ui.system.typing.take(){ui.system.busy=system_panel.send(system_panel::Command::Connect(network,zeroize::Zeroizing::new(std::mem::take(&mut ui.system.draft))));}
         }
@@ -7678,6 +8020,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         secret: false,
                         icon_url: a.icon_url.clone(),
                         icon: -1,
+                        raridade: None,
                     })
                     .collect();
                 /* AS OBTIDAS PRIMEIRO, como na lista do Xbox. A Steam entrega
@@ -7786,8 +8129,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
                 celular::Pedido::Baixar { i, titulo, uri } => {
-                    // A biblioteca pode ter mudado desde que o celular a leu: confere pelo título.
-                    let i = if i < lib.len() && lib.title(i) == titulo { Some(i) } else { (0..lib.len()).find(|&g| lib.title(g) == titulo) };
+                    // A biblioteca pode ter mudado desde que o celular a leu: confere pelo título
+                    // e, havendo o mesmo nome noutro console, pela opção pedida.
+                    let e_dele = |i: usize| uri.as_ref().is_some_and(|uri| opcao_do_cartao(&lib, i, &catalogo, &catalogo_por_uri, |u| u == uri));
+                    let i = if i < lib.len() && lib.title(i) == titulo && (uri.is_none() || e_dele(i)) { Some(i) }
+                        else { cartao_do_catalogo(&lib, &titulo, e_dele).filter(|_| uri.is_some()).or_else(|| (0..lib.len()).find(|&g| lib.title(g) == titulo)) };
                     match i {
                         None => serde_json::json!({ "erro": "esse jogo saiu da biblioteca" }),
                         Some(i) if lib.source[i] == library::Source::Catalogue => {
@@ -7843,9 +8189,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     /* OS MODS DO NEXUS: a tela é outra, e o jogo vai com a pasta e o
                      * executável, que é onde os mods são postos. */
                     layout::DetailAction::Mods => {
-                        ui.mods.abrir();
-                        ui.mods.r.jogo = lib.title(game).to_owned();
-                        nexus_srv.send(nexus::Comando::Abrir(jogo_de_renodx(&lib, game)));
+                        let jogo = jogo_de_renodx(&lib, game);
+                        ui.mods.abrir(&jogo.alvo, &jogo.nome);
+                        nexus_srv.send(nexus::Comando::Abrir(jogo));
                         ui.jogo_ajustes = false;
                         ui.screen = layout::Screen::Mods;
                         mods_capas_tela.clear();
@@ -7891,6 +8237,17 @@ unsafe fn run() -> windows::core::Result<()> {
                      * O CASAMENTO É PELO NOME EXIBIDO e acontece do outro lado,
                      * no serviço do Xbox, que é quem tem a lista de lá. O que
                      * sai daqui é só o que a Steam já tem obtido. */
+                    layout::DetailAction::SyncNuvem => {
+                        if !ui.save_nuvem_ocupada {
+                            /* SÓ A LINHA QUE A PESSOA MARCOU decide entre dois saves diferentes. Sem
+                             * marcar, a sincronização leva o que é seguro e avisa do resto. */
+                            let marcada = save_lev.as_ref().filter(|l| ui.save_escolha_feita && l.jogo.alvo == lib.target(game));
+                            let origem = marcada.and_then(|l| l.fontes.get(ui.save_escolha)).map(|f| f.origem);
+                            let vistos = marcada.map(|l| l.vistos()).unwrap_or_default();
+                            ui.save_nuvem_ocupada = true;
+                            saves.send(saves::Comando::NuvemAgora { jogo: jogo_de_save(&lib, game, xbox_title_for(&lib, game, xbox_games.as_deref())), vistos, origem });
+                        }
+                    }
                     layout::DetailAction::SyncXbox => {
                         if ui.steam_unlocked.is_empty() {
                             ui.status = "nada obtido na Steam para sincronizar".into();
@@ -7956,12 +8313,12 @@ unsafe fn run() -> windows::core::Result<()> {
                             bridge.send(ui_bridge::Command::Watch { name: jogo.name.clone(), target: jogo.target.clone(), steam_id: 0 });
                             last_game = Some(jogo.clone());
                             save_jogando = partida_com_save(save_lev.as_ref(), &alvo_lib, ui.save_escolha_feita, || jogo_de_save(&lib, indice_lib, xbox_title_for(&lib, indice_lib, xbox_games.as_deref())));
-                            match save_a_aplicar(save_lev.as_ref(), &alvo_lib, ui.save_escolha) {
+                            match save_antes_de_abrir(save_lev.as_ref(), &alvo_lib, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
                                 _ if save_pendente.as_ref().is_some_and(|p| p.0 == alvo_lib) => ui.status = AINDA_PREPARANDO.into(),
-                                Some(s) => {
-                                    ui.status = format!("enviando o save de {} para a nuvem do Xbox…", jogo.name);
+                                Some(comando) => {
+                                    ui.status = if matches!(comando, saves::Comando::Preparar { .. }) { format!("conferindo o save de {} na nuvem…", jogo.name) } else { format!("enviando o save de {} para a nuvem do Xbox…", jogo.name) };
                                     save_pendente = Some((alvo_lib.clone(), jogo));
-                                    saves.send(saves::Comando::Aplicar { jogo: s, escolha: ui.save_escolha, origem: save_lev.as_ref().and_then(|l| l.fontes.get(ui.save_escolha)).map(|f| f.origem) });
+                                    saves.send(comando);
                                 }
                                 None => { save_pendente = None; sessions.send(game_session::Command::Launch(jogo)); }
                             }
@@ -8068,12 +8425,12 @@ unsafe fn run() -> windows::core::Result<()> {
                             bridge.send(ui_bridge::Command::Watch {name:game.name.clone(),target:game.target.clone(),steam_id:game.steam_id});
                             last_game=Some(game.clone());
                             save_jogando = partida_com_save(save_lev.as_ref(), &alvo_lib, ui.save_escolha_feita, || jogo_de_save(&lib, indice_lib, xbox_title_for(&lib, indice_lib, xbox_games.as_deref())));
-                            match save_a_aplicar(save_lev.as_ref(), &alvo_lib, ui.save_escolha) {
+                            match save_antes_de_abrir(save_lev.as_ref(), &alvo_lib, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
                                 _ if save_pendente.as_ref().is_some_and(|p| p.0 == alvo_lib) => ui.status = AINDA_PREPARANDO.into(),
-                                Some(jogo) => {
-                                    ui.status = format!("preparando o save de {}…", game.name);
+                                Some(comando) => {
+                                    ui.status = if matches!(comando, saves::Comando::Preparar { .. }) { format!("conferindo o save de {} na nuvem…", game.name) } else { format!("preparando o save de {}…", game.name) };
                                     save_pendente = Some((alvo_lib.clone(), game));
-                                    saves.send(saves::Comando::Aplicar { jogo, escolha: ui.save_escolha, origem: save_lev.as_ref().and_then(|l| l.fontes.get(ui.save_escolha)).map(|f| f.origem) });
+                                    saves.send(comando);
                                 }
                                 None => { save_pendente = None; sessions.send(game_session::Command::Launch(game)); }
                             }
@@ -8149,6 +8506,9 @@ unsafe fn run() -> windows::core::Result<()> {
                         if let Some(a) = ui.mods.r.ultimo.as_ref() { mods_tirada = a.n; }
                         mods_linhas.clear();
                         juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
+                    } else if matches!(acao, layout::DownloadAction::Cancelar(_)) {
+                        nexus_srv.send(nexus::Comando::Cancelar);
+                        ui.status = "Cancelando a instalação do mod…".into();
                     } else {
                         ui.status = "O mod está sendo instalado; a linha sai quando ele terminar.".into();
                     }
@@ -8661,6 +9021,26 @@ unsafe fn run() -> windows::core::Result<()> {
                             service.send(if reconnect { xbox::Command::Connect } else { xbox::Command::CheckSession });
                         }
                     }
+                    (layout::SettingsSection::Nuvem, i) if i < settings_screen::NUVEM_AUTOMATICO => {
+                        let p = nuvem::Provedor::TODOS[i];
+                        if ui.nuvem.entrando == Some(p) {
+                            nuvem::cancelar();
+                        } else if p.pelo_navegador() {
+                            nuvem::conectar(p, Vec::new());
+                        } else {
+                            ui.nuvem_form.comecar(p);
+                            ui.keyboard = Some(layout::Keyboard::new(layout::Typing::NuvemCampo));
+                        }
+                    }
+                    (layout::SettingsSection::Nuvem, settings_screen::NUVEM_AUTOMATICO) if ui.nuvem.conectado.is_some() => nuvem::alternar_automatico(),
+                    (layout::SettingsSection::Nuvem, settings_screen::NUVEM_TODOS) if ui.nuvem.conectado.is_some() => {
+                        if !ui.nuvem.lote.as_ref().is_some_and(|l| !l.terminou) {
+                            saves.send(saves::Comando::NuvemTodos(jogos_para_nuvem(&lib)));
+                        }
+                    }
+                    (layout::SettingsSection::Nuvem, settings_screen::NUVEM_CREDENCIAL) => nuvem::alternar_credencial(),
+                    (layout::SettingsSection::Nuvem, settings_screen::NUVEM_SAIR) if ui.nuvem.conectado.is_some() => nuvem::desconectar(),
+                    (layout::SettingsSection::Nuvem, _) => nuvem::avisar_sem_conta(),
                     (layout::SettingsSection::Fontes, 0) => {
                         /* COLAR É O CAMINHO DO HYDRA: copie o endereço no site da
                          * biblioteca e o campo já abre preenchido; MENU salva. */
@@ -8786,6 +9166,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.console_previous=layout::Screen::Settings;ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);ui.console.selected=console_model::quick_index(console_model::QuickItem::Volume);
                             xboxish::abrir_no_som(&mut ui);
                             dash360::abrir_no_som(&mut ui);
+                            ps5_guia::abrir_no_som(&mut ui);
                             if let Some(audio)=&system_audio{audio.send(system_audio::Command::Refresh);}
                             continue;
                         }
@@ -8951,7 +9332,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 // levaria para o meio dela.
                 let no_alto = ui.screen == layout::Screen::Library && ui.source_filter == layout::ABA_CATALOGO && ui.selected == 0;
                 if !no_alto { reencontrar_foco(&mut ui, &lib, &visible, marcas); }
-                if ui.prateleira != listas::Prateleira::Recentes || ui.tema == temas::Tema::Xbox { console_layout::refresh_home(&mut ui, &lib, &order); }
+                if ui.prateleira != listas::Prateleira::Recentes || matches!(ui.tema, temas::Tema::Xbox | temas::Tema::Ps5ish) { console_layout::refresh_home(&mut ui, &lib, &order); }
             }
             covers_dirty = true;
         }
@@ -9097,9 +9478,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     catalogo_por_uri.insert(entry.uri.clone(), numero as u32);
                     let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
                     lib.plataforma[index] = library::console_do_codigo(&entry.platform);
-                    let tem_pc = entry.tem_pc();
-                    lib.tambem_pc[index] = tem_pc && !lib.plataforma[index].is_empty();
-                    if tem_pc { lib.appid[index] = entry.appid; }
+                    // Só o de PC: é por este número que vêm o preço da Steam e as listas do Catálogo.
+                    if entry.de_pc() { lib.appid[index] = entry.appid; }
                     lib.set_cover_key(index, &entry.cover_url);
                     lib.set_target(index, &entry.uri);
                     lib.cover[index] = if entry.cover_url.is_empty() {
@@ -9133,7 +9513,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * quem baixava a segunda ficava sem capa em Downloads e sem barra no cartão. */
             for linha in snapshot.linhas.iter().filter(|l| !l.titulo.is_empty()) {
                 if !onde_na_lib.contains_key(&linha.id) {
-                    if let Some(i) = cartao_do_catalogo(&lib, &linha.titulo) { onde_na_lib.insert(linha.id, i); }
+                    if let Some(i) = cartao_do_catalogo(&lib, &linha.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_por_uri, |u| queue::identidade(u).0 == linha.id)) { onde_na_lib.insert(linha.id, i); }
                 }
             }
             fila_linhas = snapshot
@@ -9203,13 +9583,14 @@ unsafe fn run() -> windows::core::Result<()> {
              * vez que a pessoa mexer no filtro, que é quando ela já está
              * esperando a tela mudar. */
             for pronto in snapshot.prontos.iter().skip(prontos_vistos) {
+                ps5_guia::avisar(&mut ui, ps5_icones::BAIXAR, if pronto.estado == "instalar" { "Pronto para instalar" } else { "Download concluído" }, &pronto.titulo);
                 /* O JOGO QUE A ABA RECOMP PEDIU CHEGOU: o serviço acha a cópia dentro
                  * do que a fila entregou e instala o port com ela. */
-                if let Some(chave) = recomp_esperas.remove(&pronto.uri) {
-                    recomp::gravar_esperas(&recomp_esperas);
-                    recomp_esperas_mudou = true;
-                    if let Some(srv) = recomp_srv.as_ref().filter(|_| !pronto.alvo.is_empty()) {
-                        srv.enviar(recomp::Comando::CopiaBaixada(chave, pronto.alvo.clone()));
+                if let Some(srv) = recomp_srv.as_ref() {
+                    if let Some(chave) = recomp_esperas.remove(&pronto.uri) {
+                        recomp::gravar_esperas(&recomp_esperas);
+                        recomp_esperas_mudou = true;
+                        if !pronto.alvo.is_empty() { srv.enviar(recomp::Comando::CopiaBaixada(chave, pronto.alvo.clone())); }
                     }
                 }
                 /* UMA ROM: o cartão do catálogo para de dizer "baixando" e os
@@ -9226,7 +9607,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Some(i) = (0..lib.len())
                     .find(|&i| !lib.target(i).is_empty()
                         && (lib.target(i) == pronto.uri || (!pronto.antes.is_empty() && lib.target(i) == pronto.antes)))
-                    .or_else(|| cartao_do_catalogo(&lib, &pronto.titulo).filter(|_| !(0..lib.len()).any(|i| lib.target(i) == pronto.alvo)))
+                    .or_else(|| cartao_do_catalogo(&lib, &pronto.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_por_uri, |u| u == pronto.uri)).filter(|_| !(0..lib.len()).any(|i| lib.target(i) == pronto.alvo)))
                 {
                     lib.source[i] = library::Source::Local;
                     lib.set_target(i, &pronto.alvo);
@@ -9295,6 +9676,7 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.status = snapshot.status.clone();
             ui.gamerscore = snapshot.gamerscore.clone();
             ui.perfil.trocar_dados(snapshot.perfil.clone());
+            ui.perfil.estimados = g_estimado::atuais();
             // Terminou bem (sem erro na etapa): o aviso "Perfil baixado" aparece por alguns segundos.
             if ui.perfil.aviso && ui.perfil.pct.is_some() && snapshot.perfil_pct.is_none() {
                 // Terminou: bem, o "Perfil baixado" fica alguns segundos; com erro, o aviso sai
@@ -9362,6 +9744,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         // A fatia so e conhecida depois de a arte subir; ate
                         // la a linha desenha a marca.
                         icon: -1,
+                        raridade: a.raridade,
                     })
                     .collect();
             }
@@ -9396,6 +9779,15 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Some(at) = locate(detail) { ui.detail = at; }
                 else if ui.screen == layout::Screen::Detail { ui.screen = layout::Screen::Library; ui.achievements.clear(); }
                 xbox_games = Some(snapshot.games);
+                // O jogo abriu antes de a lista chegar: agora dá para saber qual ele é no Xbox.
+                if let Some(jogo) = active_game.as_mut().filter(|_| presenca_do_jogo.is_none()) {
+                    presenca_do_jogo = xbox_do_jogo(jogo, &lib, xbox_games.as_deref());
+                    if let Some(title_id) = presenca_do_jogo { service.send(xbox::Command::PresenceStart { title_id }); }
+                    if let Some(title_id) = jogo.xbox_id.filter(|_| jogo.steam_id == 0) {
+                        titulos_vigiados.insert(title_id, jogo.name.clone());
+                        service.send(xbox::Command::WatchAchievements(title_id));
+                    }
+                }
             }
         }
 
@@ -9473,7 +9865,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     covers_dirty = true;
                 }
                 if SESSION_TEST.with(std::cell::Cell::get) { eprintln!("listas: {} jogos na biblioteca, {} da pessoa com número, {} com número ao todo", lib.len(), dele, lib.appid.iter().filter(|a| **a > 0).count()); }
-                if ui.prateleira != listas::Prateleira::Recentes || ui.tema == temas::Tema::Xbox { console_layout::refresh_home(&mut ui, &lib, &order); }
+                if ui.prateleira != listas::Prateleira::Recentes || matches!(ui.tema, temas::Tema::Xbox | temas::Tema::Ps5ish) { console_layout::refresh_home(&mut ui, &lib, &order); }
                 if let Some(srv) = listas_srv.as_ref().filter(|_| dele + catalogue_titles.0.min(lib.len()) > 0 && listas_jogos != (dele, catalogue_titles)) {
                     listas_jogos = (dele, catalogue_titles);
                     srv.jogos((0..lib.len()).filter(|&i| lib.appid[i] > 0).map(|i| (lib.appid[i], lib.title(i).to_string())).collect());
@@ -9601,11 +9993,15 @@ unsafe fn run() -> windows::core::Result<()> {
                 match ui.screen {
                     // Nos grupos do Xbox, a quadrada só para quem não tem a capa em pé.
                     layout::Screen::Console => ui.home_games[..ui.home_count.min(ui.home_games.len())].iter().copied()
+                        // O jogo aberto tem o cartão dele no centro de controle, esteja ou não na faixa.
+                        .chain(Some(ui.home_running).filter(|&i| (i as usize) < lib.len() && !ui.home_games[..ui.home_count].contains(&i)))
                         .chain(ui.xbox_grupos.iter().flat_map(|g| g.1.iter().copied()).filter(|&i| (i as usize) < lib.len() && lib.cover_key(i as usize).is_empty())).collect(),
                     layout::Screen::Library if xboxish::na_casa(&ui) => xboxish::capas_da_loja(&ui),
                     layout::Screen::Library if ui.source_filter != recomp_screen::ABA && ui.tema == temas::Tema::Xbox => visible[xboxish::grade_perto(&ui, width as f32, height as f32, visible.len())].to_vec(),
                     layout::Screen::Library if ui.source_filter != recomp_screen::ABA => visible[ps5ish::grade_perto(&ui, width as f32, height as f32, visible.len())].to_vec(),
                     layout::Screen::Detail => visible.get(ui.detail).copied().into_iter().collect(),
+                    // A visão geral do perfil: os mais jogados e os últimos.
+                    layout::Screen::Perfil if ui.tema == temas::Tema::Ps5ish => ps5_telas::mais_jogados(&lib).into_iter().chain(ui.home_games[..ui.home_count.min(3)].iter().copied()).collect(),
                     _ => Vec::new(),
                 }
             };
@@ -9625,6 +10021,12 @@ unsafe fn run() -> windows::core::Result<()> {
             for url in xboxish::capas_do_perfil(&ui) {
                 pedidas.push((xboxish::vaga_da_capa(&url), capa_ps5::chave_da_arte(&url)));
                 pedidos.push(capa_ps5::Jogo { nome: String::new(), appid: 0, arte: url });
+            }
+            // A última captura, no cartão do centro de controle: já chega pronta no cache.
+            let foto = ui.ps5.pc.foto.as_ref().filter(|_| ps5_guia::no_controle(&ui)).map(|f| f.chave.clone());
+            if let Some(chave) = foto {
+                if !ps5_pedidas.iter().any(|p| p.1 == chave) { cover_array.arte_nova(); }
+                pedidas.push((ps5_guia::FOTO, chave));
             }
             let novas = capa_ps5_srv.as_ref().is_some_and(capa_ps5::Servico::chegou) | cartao_srv.as_ref().is_some_and(cartao_360::Servico::chegou);
             if novas {
@@ -9832,7 +10234,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         let _ = std::thread::Builder::new().name("vitrine-conquistas-todas".into()).spawn(move || {
                             let mut todas: Vec<layout::AchievementRow> = conquistas_extra::steam_schema(appid).into_values().map(|c| layout::AchievementRow {
                                 name: c.title, description: c.description, unlocked: false, unlocked_on: String::new(),
-                                gamerscore: 0, secret: c.hidden, icon_url: c.icon, icon: -1,
+                                gamerscore: 0, secret: c.hidden, icon_url: c.icon, icon: -1, raridade: None,
                             }).collect();
                             // As secretas por último; o resto em ordem de nome.
                             todas.sort_by(|a, b| a.secret.cmp(&b.secret).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -9858,9 +10260,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     quadro_do_clique = true;
                 }
             }
-            let jogo = visible.get(ui.detail).map(|&g| g as usize).filter(|&g| g < lib.len() && !conquistas_retro::fonte(lib.plataforma[g]).is_empty())
-                // Aberto pelo Catálogo, o jogo que também é de PC mostra as conquistas da Steam.
-                .filter(|&g| !(lib.tambem_pc[g] && ui.source_filter == layout::ABA_CATALOGO));
+            let jogo = visible.get(ui.detail).map(|&g| g as usize).filter(|&g| g < lib.len() && !conquistas_retro::fonte(lib.plataforma[g]).is_empty());
             match jogo {
                 Some(g) => {
                     let do_lb = ui.detail_info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
@@ -9954,7 +10354,29 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         // Um grupo só existe depois de as listas chegarem.
         if ui.home_count > 0 && shot.is_some() && (ui.xbox_grupos.len() > 1 || !xbox_foco.as_ref().is_some_and(|v| v.starts_with(['7', '8', '9']))) {
-            if let Some(v) = xbox_foco.take() { xboxish::por_foco(&mut ui, &lib, &v); }
+            if let Some(v) = xbox_foco.take() { if ui.tema == temas::Tema::Ps5ish { ps5_inicio::por_foco(&mut ui, &lib, &v); } else { xboxish::por_foco(&mut ui, &lib, &v); } }
+        }
+        if ui.tema == temas::Tema::Ps5ish && (na_home || ui.screen == layout::Screen::Perfil) {
+            if disco_em.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+                disco_em = Some(Instant::now());
+                let (tx, pasta) = (disco_tx.clone(), ui.download_pasta.clone());
+                let _ = std::thread::Builder::new().name("vitrine-disco".into()).spawn(move || {
+                    if let Some(d) = ps5_inicio::medir_disco(&pasta) { let _ = tx.send(d); wake::notify(); }
+                });
+            }
+            // O perfil guardado (ou o que acabou de chegar) vira a conta das taças.
+            let de = (ui.xbox_xuid.clone(), ui.perfil.dados.as_ref().map_or(0, |p| std::sync::Arc::as_ptr(p) as usize));
+            if !de.0.is_empty() && trofeus_de.as_ref() != Some(&de) {
+                let (conta, dados) = (de.0.clone(), ui.perfil.dados.clone());
+                trofeus_de = Some(de);
+                let vaga = std::sync::Arc::new(std::sync::OnceLock::new());
+                ui.ps5.resumo = vaga.clone();
+                let _ = std::thread::Builder::new().name("vitrine-trofeus".into()).spawn(move || {
+                    let r = match dados { Some(p) => ps5ish::resumir(&p), None => perfil::carregar(&conta).map(|p| ps5ish::resumir(&p)).unwrap_or_default() };
+                    let _ = vaga.set(r);
+                    wake::notify();
+                });
+            }
         }
         // Só nas capturas (`--fila-foco zona,posição`).
         if shot.is_some() && frame == 60 {
@@ -9993,16 +10415,17 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
         }
         if ui.detail_info.is_some() && ui.screen == layout::Screen::Detail && frame > loja_abriu + 40 { if let Some(p) = loja_parte.take() { xboxish::parte_de_captura(&mut ui, &p); (ui.download_sheet, ui.download_via_debrid) = (open_sheet, open_sheet && ui.debrid_ok); dirty = true; } }
+        while let Ok(d) = disco_rx.try_recv() { ui.ps5.disco = Some(d); }
         let no_tema = ui.tema != temas::Tema::Tungsten;
         let no_xbox = ui.tema == temas::Tema::Xbox;
         match ui.tema {
-            temas::Tema::Ps5ish => if na_home { ps5ish::chegar(&mut ui, false); } else { ps5ish::sair(&mut ui); },
+            temas::Tema::Ps5ish => if na_home { ps5_inicio::chegar(&mut ui, false); } else { ps5_inicio::sair(&mut ui); },
             temas::Tema::Xbox => if na_home { xboxish::chegar(&mut ui, false); } else { xboxish::sair(&mut ui); },
             temas::Tema::Xbox360 | temas::Tema::Blades => if na_home { dash360::chegar(&mut ui); },
             temas::Tema::Tungsten => {}
         }
         // O guia do Xbox abre por cima do Início: a arte atrás dele é a mesma.
-        let na_home = na_home || (no_xbox && xboxish::no_painel(&ui)) || dash360::no_guia(&ui) || x360_paginas::aberta(&ui);
+        let na_home = na_home || (no_xbox && xboxish::no_painel(&ui)) || dash360::no_guia(&ui) || x360_paginas::aberta(&ui) || ps5_guia::no_controle(&ui);
         // O tema busca o fundo noutro lugar (ver `arte_cheia.rs`): a arte na placa é da outra dash.
         if tema_da_arte != Some(ui.tema) {
             if tema_da_arte.is_some() {
@@ -10064,7 +10487,7 @@ unsafe fn run() -> windows::core::Result<()> {
         } else if no_xbox {
             xboxish::destaque(&ui)
         } else if no_tema {
-            ps5ish::destaque(&ui)
+            ps5_inicio::destaque(&ui)
         } else if ui.console.row == 2 && ui.console.selected < ui.home_count {
             ui.home_games[ui.console.selected]
         } else if !ui.running_name.is_empty() && ui.home_running != u32::MAX {
@@ -10076,13 +10499,27 @@ unsafe fn run() -> windows::core::Result<()> {
         let appid_destaque = (destaque as usize)
             .lt(&lib.len())
             .then(|| match lib.appid[destaque as usize] {
-                0 if lib.source[destaque as usize] == library::Source::Xbox => nomes_steam.get(lib.title(destaque as usize)).copied().unwrap_or(0),
+                0 if lib.source[destaque as usize] == library::Source::Xbox || (no_tema && lib.source[destaque as usize] == library::Source::Local) => nomes_steam.get(lib.title(destaque as usize)).copied().unwrap_or(0),
                 appid => appid,
             })
             .unwrap_or(0);
+        /* O JOGO LOCAL NÃO TEM NÚMERO DA LOJA: a página dele ficava preta. A arte e o logotipo
+         * vêm pelo nome, como os do Xbox; o console nunca mostra um jogo sem arte atrás. */
+        if no_tema && !sample_library {
+            let na_ficha = (ui.screen == layout::Screen::Detail).then(|| visible.get(ui.detail).copied()).flatten();
+            if let Some(i) = na_ficha.or(Some(destaque)).map(|i| i as usize).filter(|&i| i < lib.len() && lib.appid[i] == 0 && lib.source[i] == library::Source::Local) {
+                let nome = lib.title(i).to_string();
+                if !nomes_steam.contains_key(&nome) && nomes_na_loja.insert(nome.clone()) {
+                    sources.send(sources::Command::Resolver { nomes: vec![nome], loja: true });
+                }
+            }
+        }
         // No tema, a ficha também tem a arte inteira e o logotipo.
         let na_ficha_do_tema = no_tema && ui.screen == layout::Screen::Detail;
-        let appid_destaque = if na_ficha_do_tema && ui.detail_appid != u32::MAX { ui.detail_appid } else { appid_destaque };
+        let appid_destaque = if na_ficha_do_tema && ui.detail_appid != u32::MAX {
+            visible.get(ui.detail).map(|&i| i as usize).filter(|&i| i < lib.len() && lib.source[i] == library::Source::Local)
+                .and_then(|i| nomes_steam.get(lib.title(i)).copied()).filter(|&a| a > 0).unwrap_or(ui.detail_appid)
+        } else { appid_destaque };
         ui.home_appid = appid_destaque;
         if (na_home || na_ficha_do_tema) && no_tema && !ui.tema.estilo_xbox() && appid_destaque > 0 && ui.logo_de != appid_destaque && ui.logo_falta != appid_destaque {
             logo_srv.get_or_insert_with(logo_jogo::Servico::start).pedir(appid_destaque);
@@ -10281,6 +10718,18 @@ unsafe fn run() -> windows::core::Result<()> {
          * assentar, para passar pela faixa não baixar um trailer por bloco. */
         if video_de.0 != appid_destaque { video_de = (appid_destaque, Instant::now()); }
         video_quando = None;
+        // Captura da lista de conquistas com dados de exemplo (`--shot ... --conquistas --trofeus-exemplo`).
+        if shot.is_some() && ui.screen == layout::Screen::Detail && ui.achievements.is_empty() && std::env::args().any(|a| a == "--trofeus-exemplo") {
+            ui.achievements = (0..14).map(|k| layout::AchievementRow {
+                name: ["Primeiro passo", "Colecionador", "Sem errar", "Até o fim"][k % 4].into(), description: "Termine a missão sem perder nenhuma vida.".into(),
+                unlocked: k < 9, unlocked_on: if k < 9 { format!("{:02}/12/2026", 21 - k) } else { String::new() }, gamerscore: 10 + 5 * k as u32, secret: k == 12,
+                icon: -1, raridade: Some([4.2, 18.7, 46.0, 71.3][k % 4]), ..Default::default()
+            }).collect();
+        }
+        // `--trofeus-foco linha,o que está aberto,ordem`: 1 o botão da ordem, 2 o menu dela, 3 as informações, 4 o Opções.
+        if shot.is_some() && trofeus_foco.is_some() && ps5_trofeus::onde(&ui).is_some() {
+            if let Some(v) = trofeus_foco.take() { ps5_trofeus::por_foco(&mut ui, &v); }
+        }
         let fundo = ((if no_xbox { xboxish::pede_video(&ui) } else { ps5ish::pede_video(&ui) }) && appid_destaque > 0 && active_game.is_none()
             && (background_test || shot.is_some() || console_guard::foreground_root() == hwnd))
             .then(|| fichas.get(&appid_destaque).map(|i| i.trailer.clone()))
@@ -10325,9 +10774,25 @@ unsafe fn run() -> windows::core::Result<()> {
         let da_intro = abertura.video().map(|v| midia::Item::Video(v.to_path_buf()));
         let na_intro = da_intro.is_some();
         let media_wanted = da_intro.or(media_wanted);
+        // De quem é a galeria na tela: só dentro da mesma ficha uma imagem espera a outra.
+        let dona = ui.detail_info.as_ref().filter(|_| media_count > 0 && !na_intro).map_or(0, |i| i.appid);
+        if media_count == 0 || ui.tema != temas::Tema::Tungsten { ui.galeria_cheia = false; }
         if media_player.show(media_wanted) {
-            ui.media_ready = false;
+            if !palco.mudou(dona, ui.media_ready, Instant::now()) {
+                ui.media_ready = false;
+                ui.motion.midia_troca.finish();
+            }
             dirty = true;
+        }
+        if let Some(info) = ui.detail_info.as_ref().filter(|_| dona != 0) {
+            // As duas de cada lado, da mais perto para a mais longe.
+            let n = media_count as i32;
+            let mut perto: Vec<String> = Vec::new();
+            for passo in [1, -1, 2, -2] {
+                let k = (ui.media_index as i32 + passo).rem_euclid(n) as usize;
+                if let Some(url) = k.checked_sub(media_trailer as usize).and_then(|k| info.screenshots.get(k)).filter(|u| !perto.contains(u)) { perto.push(url.clone()); }
+            }
+            media_player.adiantar(perto);
         }
         if na_intro {
             use midia::Status::{Ended, Failed};
@@ -10338,6 +10803,9 @@ unsafe fn run() -> windows::core::Result<()> {
         // Sem animação (ou com a sala vazia), o vídeo da vitrine fica no quadro em que está.
         if na_galeria { media_player.set_paused(!ui.galeria.viva && ui.media_ready); }
         ui.media_status = media_player.status() as u8;
+        // A imagem nova não veio: a anterior não fica no lugar dela.
+        if media_player.status() == midia::Status::Failed && palco.falhou() { ui.media_ready = false; }
+        ui.media_demora = palco.demora(Instant::now());
         if let Some(v) = ui.social.visor.as_mut() {
             if std::mem::take(&mut v.alternar) && v.no_disco {
                 if media_player.status() == midia::Status::Ended {
@@ -10352,12 +10820,22 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if video_da_chamada {
             if let Some(frame) = discord_video::quadro().filter(|f| !f.is_empty()) {
-                media_texture.upload(&cmd_list, &frame);
+                let vaga = ui.midia.vaga;
+                if midia::MediaTexture::subir(&mut midia_texturas[vaga], &device, midia_srv[vaga], &cmd_list, &frame, midia::W, midia::H) {
+                    ui.midia.aspecto[vaga] = midia::W as f32 / midia::H as f32;
+                }
                 dirty = true;
             }
-        } else if let Some(frame) = media_player.take() {
-            media_texture.upload(&cmd_list, &frame);
-            ui.media_ready = true;
+        } else if let Some(q) = palco.pode_receber(ui.motion.midia_troca.running()).then(|| media_player.take()).flatten() {
+            let troca = palco.chegou();
+            let vaga = palco.vaga;
+            if midia::MediaTexture::subir(&mut midia_texturas[vaga], &device, midia_srv[vaga], &cmd_list, &q.bgra, q.w, q.h) {
+                ui.midia.vaga = vaga;
+                ui.midia.aspecto[vaga] = q.w as f32 / q.h.max(1) as f32;
+                if troca && !ui.motion.reduced { ui.motion.midia_troca.restart(); }
+                ui.media_ready = true;
+            }
+            ui.media_demora = false;
             dirty = true;
         }
 
@@ -10369,7 +10847,8 @@ unsafe fn run() -> windows::core::Result<()> {
          *
          * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
          * mudou porque um lote de arte terminou de comprimir. */
-        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social || xboxish::mostra_amigos(&ui) || ui.screen == layout::Screen::Perfil) {
+        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social || xboxish::mostra_amigos(&ui) || ui.screen == layout::Screen::Perfil
+            || (ui.tema == temas::Tema::Ps5ish && !ui.social.retrato.amigos.is_empty())) {
             /* Arte nova pode ter chegado por qualquer serviço (a foto do perfil vem pelo do
              * Xbox): o que estava marcado como ausente é perguntado de novo. Antes só o
              * aviso das fontes limpava isso, e a foto esperava o catálogo publicar algo. */
@@ -10387,8 +10866,15 @@ unsafe fn run() -> windows::core::Result<()> {
                 let perto = x360_paginas::a_vista(&ui);
                 fotos_sociais(&mut ui.social, &mut icon_array, true, perto);
             }
+            if ui.tema == temas::Tema::Ps5ish && matches!(ui.screen, layout::Screen::Console | layout::Screen::Detail | layout::Screen::Perfil) {
+                // Os conectados e, com a Game Base aberta, o começo da lista dela.
+                let da_base = match base_antes { Some(xbox_social::ABA_DISCORD) => &ui.social.discord.lista[..], Some(xbox_social::ABA_WHATSAPP) => &ui.social.whatsapp.lista[..], Some(_) => &ui.social.retrato.amigos[..], None => &[] };
+                let faltam: Vec<String> = ui.social.retrato.amigos.iter().filter(|a| a.online).take(24).chain(da_base.iter().take(40)).filter(|a| !a.foto.is_empty()).map(|a| a.foto.clone())
+                    .filter(|f| ui.ps5.fotos.get(f).is_none_or(|s| *s < 0)).collect();
+                for foto in faltam { let slot = icon_array.pedir(&foto); ui.ps5.fotos.insert(foto, slot); }
+            }
             if ui.screen == layout::Screen::Perfil {
-                for url in ui.perfil.artes_visiveis() {
+                for url in ps5_trofeus::artes(&ui) {
                     let slot = ui.perfil.icones.entry(url).or_insert(-1);
                     if *slot < 0 { *slot = -2; }
                 }
@@ -10446,6 +10932,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if trocaram||a.slot<0 { a.slot = icon_array.slice_of(&a.icone); }
             }
             // E as fotos dos amigos na tela também.
+            for (foto, slot) in ui.ps5.fotos.iter_mut() { if trocaram || *slot < 0 { *slot = icon_array.slice_of(foto); } }
             if ui.screen == layout::Screen::Social || xboxish::mostra_amigos(&ui) {
                 if trocaram {
                     ui.social.fotos.iter_mut().for_each(|f| *f = -1);
@@ -10519,6 +11006,9 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.save_escolha_feita = false;
                         ui.save_conflito = false;
                         ui.save_aviso.clear();
+                        ui.save_nuvem.clear();
+                        ui.save_nuvem_ocupada = false;
+                        ui.save_emulador = emulators::system_of(&save_pedido).map_or("", |s| s.emulator());
                         save_lev = None;
                     }
                     ui.save_procurando = save_lev.is_none();
@@ -10568,6 +11058,17 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.renodx_ocupado = false;
             }
         }
+        if nuvem_vista != nuvem::versao() {
+            nuvem_vista = nuvem::versao();
+            let entradas = ui.nuvem.entradas;
+            ui.nuvem = nuvem::estado();
+            dirty = true;
+            // Conta nova: o que já existe dos dois lados se encontra na hora.
+            if ui.nuvem.entradas != entradas {
+                save_reler = true;
+                if ui.nuvem.automatico { saves.send(saves::Comando::NuvemTodos(jogos_para_nuvem(&lib))); }
+            }
+        }
         while let Some(evento) = saves.poll() {
             dirty = true;
             match evento {
@@ -10585,6 +11086,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         // A lista mudou de tamanho debaixo do foco: ele fica numa linha que existe.
                         let foco_antes = layout::ajustes_linhas(&ui).get(ui.ajuste_linha).copied();
                         ui.save_aviso = l.aviso.clone();
+                        ui.save_nuvem = l.nuvem.clone();
                         ui.save_opcoes = l.fontes.iter().map(|f| f.rotulo.clone()).collect();
                         let na_lista = marcada.and_then(|o| l.fontes.iter().position(|f| f.origem == o));
                         // A origem marcada sumiu da lista: volta a ser sugestão.
@@ -10592,16 +11094,22 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.save_escolha = na_lista.unwrap_or_else(|| l.sugerida());
                         ui.save_conflito = l.conflito && !ui.save_escolha_feita && l.aviso.is_empty();
                         if ui.save_conflito {
-                            let nomes = l.fontes.iter().take(2).map(|f| f.origem.rotulo()).collect::<Vec<_>>().join(" e no ");
-                            ui.save_aviso = format!("o save no {nomes} não é o mesmo: marque acima qual vale. Até lá, nenhum é trocado");
-                            if !l.parcial { ui.status = format!("saves diferentes no {nomes}: escolha qual vale nos Ajustes do jogo"); }
+                            let nomes = l.fontes.iter().take(2).map(|f| match f.origem {
+                                saves::Origem::Nuvem => "na nuvem",
+                                saves::Origem::Steam => "na Steam",
+                                saves::Origem::Hydra => "no Hydra",
+                                saves::Origem::Xbox => "no Xbox",
+                                saves::Origem::Pc => "neste PC",
+                            }).collect::<Vec<_>>().join(" e ");
+                            ui.save_aviso = format!("o save {nomes} não é o mesmo: marque acima qual vale. Até lá, nenhum é trocado");
+                            if !l.parcial { ui.status = format!("saves diferentes {nomes}: escolha qual vale nos Ajustes do jogo"); }
                         }
                         save_lev = Some(l);
                         if ui.jogo_ajustes {
                             let linhas = layout::ajustes_linhas(&ui);
                             // Quem estava no RenoDX ou nas conquistas continua lá; quem estava num save vai para o marcado.
                             ui.ajuste_linha = foco_antes
-                                .filter(|f| matches!(f, layout::AjusteLinha::RenoDx | layout::AjusteLinha::SyncXbox))
+                                .filter(|f| matches!(f, layout::AjusteLinha::RenoDx | layout::AjusteLinha::SyncXbox | layout::AjusteLinha::Nuvem))
                                 .and_then(|f| linhas.iter().position(|l| *l == f))
                                 .or_else(|| linhas.iter().position(|l| *l == layout::AjusteLinha::Save(ui.save_escolha)))
                                 .unwrap_or(0)
@@ -10639,6 +11147,15 @@ unsafe fn run() -> windows::core::Result<()> {
                     if !ui.saves_lote.as_ref().is_some_and(|a| a.terminou && !l.terminou) {
                         ui.saves_lote = Some(l);
                     }
+                }
+                saves::Evento::NuvemFeita { alvo, mensagem } => {
+                    if alvo == save_pedido {
+                        ui.save_nuvem_ocupada = false;
+                        // Decidido: a ficha volta a sugerir pelo que há agora.
+                        if mensagem.is_ok() { ui.save_escolha_feita = false; }
+                        save_reler = true;
+                    }
+                    ui.status = match mensagem { Ok(m) => format!("nuvem: {m}"), Err(e) => format!("nuvem: {e}") };
                 }
                 saves::Evento::Sincronizado(r) => {
                     save_reler = true;
@@ -11058,6 +11575,8 @@ unsafe fn run() -> windows::core::Result<()> {
     if bench_entrada > 0 { report_ritmo(&mut ritmo); }
 
     if let Some(thread)=input_thread {thread.signal();}
+    // Uma captura que perdeu a placa acaba ali: reabrir poria um Tungsten de verdade na tela.
+    if restart_requested && shot.is_some() { eprintln!("captura interrompida: o app pediu para reabrir (atualização, conta ou tela)"); std::process::exit(3); }
     if restart_requested{
         if !supervisor.as_ref().is_some_and(|link|link.restart()){
             use std::os::windows::process::CommandExt;
@@ -11129,8 +11648,16 @@ fn build_atlas_tela(width: f32, height: f32) -> windows::core::Result<(text::Atl
         keys.push(FontKey { px: (px as f32 * 0.94).round() as u32, weight, family: Some(family) });
     }
 
+    // E outra, nas do PS5ish: a dash do console não tem um peso do meio, só a fina e a forte.
+    let ps5_casa = xbox.map(|_| keys.len());
+    for i in layout::LETRAS_DA_CASA.into_iter().filter(|_| ps5_casa.is_some()) {
+        let FontKey { px, weight, .. } = keys[i];
+        let family = match weight { Weight::Light | Weight::Normal => ps5ish::FINA, _ => ps5ish::FORTE };
+        keys.push(FontKey { px: (px as f32 * 0.90).round() as u32, weight: Weight::Normal, family: Some(family) });
+    }
+
     let fonts = Fonts {
-        ps5, ps5_escala, xbox,
+        ps5, ps5_escala, xbox, ps5_casa,
         settings_title: 17, system_icons: 18,
         notification:15, notification_bold:16,
         spacing_scale: theme::metrics::spacing_scale(width),
@@ -11209,6 +11736,7 @@ fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalo
             secret: false,
             icon_url: icon.clone(),
             icon: -1,
+            raridade: None,
         }).collect();
         return info.lista_conquistas.iter().map(|(_, _, icon, _)| icon.clone()).filter(|u| !u.is_empty()).collect();
     }
@@ -11221,6 +11749,7 @@ fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalo
         secret: false,
         icon_url: icon.clone(),
         icon: -1,
+        raridade: None,
     }).collect();
     info.achievements.iter().map(|(_, icon)| icon.clone()).filter(|u| !u.is_empty()).collect()
 }
@@ -11444,11 +11973,22 @@ fn social_acao(acao: xbox_social::Acao, ui: &mut UiState, social: &xbox_social::
         Acao::Aceitar | Acao::Recusar | Acao::PedirAmizade => {}
         Acao::Desconectar if no_zap => whatsapp.send(whatsapp::Comando::Sair),
         Acao::Desconectar => discord.send(discord::Comando::Sair),
+        Acao::Rapida(n) => ui.social.enviar = ps5_social::RAPIDAS.get(n).map(|r| r.to_string()),
     }
 }
 
 /// Quantas linhas (ou mensagens) os gatilhos pulam de uma vez.
 const SOCIAL_SALTO: usize = 5;
+
+/// A entrada do controle como o painel do perfil a lê.
+fn entrada_do_perfil(pending: &Pending) -> perfil_screen::Entrada {
+    perfil_screen::Entrada {
+        up: pending.up, down: pending.down, left: pending.left, right: pending.right,
+        accept: pending.accept, back: pending.back,
+        tab_prev: pending.tab_prev || pending.filter_prev, tab_next: pending.tab_next || pending.filter_next,
+        atualizar: pending.favorite,
+    }
+}
 
 /// A entrada da tela de amigos (com o teclado fechado).
 ///
@@ -11478,7 +12018,7 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
     }
     /* O MENU DE AÇÕES ABERTO TAMBÉM: cima e baixo escolhem, A faz, B fecha. */
     if let Some(menu) = t.menu.as_mut() {
-        if p.back || p.favorite {
+        if p.back || p.favorite || (p.settings && ui.tema == temas::Tema::Ps5ish) {
             t.menu = None;
             return;
         }
@@ -11540,6 +12080,8 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
             return;
         }
     }
+    // A Game Base do tema PS5ish tem outro caminho do foco.
+    if ui.tema == temas::Tema::Ps5ish { return ps5_social::entrada(p, ui, social, discord, whatsapp, party, icons_dirty); }
     // Os ombros trocam de aba de qualquer coluna. (Os gatilhos, que faziam o mesmo, agora pulam.)
     // No tema Xbox os serviços são os da lista à esquerda, e o ombro troca a aba do perfil (ver o laço).
     if ui.tema == temas::Tema::Xbox && (p.tab_prev || p.tab_next) { return; }
@@ -11815,6 +12357,8 @@ fn apply_input(
      * jogos; o A digita em vez de abrir. Sem esta saída antecipada os dois
      * responderiam ao mesmo botão e a grade rolaria por baixo do teclado. */
     let no_xbox = ui.tema == temas::Tema::Xbox;
+    let do_ps5 = ui.tema == temas::Tema::Ps5ish;
+    let escondido = ui.keyboard.as_ref().is_some_and(|b| layout::teclado_escondido(ui, b.target));
     if let Some(board) = ui.keyboard.as_mut() {
         /* O TECLADO DE VERDADE ESCONDE O DA TELA. Quem digita numa tecla de verdade não
          * precisa da grade de letras por cima do que está escrevendo: ela some (no chat,
@@ -11826,7 +12370,8 @@ fn apply_input(
             board.fisico = true;
         } else if board.fisico {
             let controle = pending.up + pending.down + pending.left + pending.right > 0 || pending.toggle_search
-                || pending.tab_prev || pending.tab_next || pending.favorite || pending.l3 || pending.filter_prev || (pending.accept && !pending.enter);
+                || pending.tab_prev || pending.tab_next || pending.favorite || pending.l3 || pending.filter_prev || (pending.accept && !pending.enter)
+                || do_ps5 && (pending.settings || pending.filter_prev || pending.filter_next || pending.r3);
             if controle {
                 board.fisico = false;
                 return;
@@ -11837,40 +12382,42 @@ fn apply_input(
         let do_xbox = no_xbox.then(|| xboxish::tecla(board, pending, pending.accept && !envia));
         let teclas = if no_xbox { Pending::default() } else { Pending { up: pending.up, down: pending.down, left: pending.left, right: pending.right,
             toggle_search: pending.toggle_search, tab_next: pending.tab_next, tab_prev: pending.tab_prev, accept: pending.accept, ..Default::default() } };
-        for _ in 0..teclas.up {
-            board.step(input::Direction::Up);
-        }
-        for _ in 0..teclas.down {
-            board.step(input::Direction::Down);
-        }
-        for _ in 0..teclas.left {
-            board.step(input::Direction::Left);
-        }
-        for _ in 0..teclas.right {
-            board.step(input::Direction::Right);
+        if !do_ps5 {
+            for (n, d) in [(teclas.up, input::Direction::Up), (teclas.down, input::Direction::Down), (teclas.left, input::Direction::Left), (teclas.right, input::Direction::Right)] {
+                for _ in 0..n { board.step(d); }
+            }
         }
 
         // `Y` alterna maiúscula. Um teclado sem maiúscula não digita nome de
         // jogo, e um com `Caps Lock` de verdade seria uma tecla a mais para
         // acertar com o direcional.
-        if teclas.toggle_search {
+        if teclas.toggle_search && !do_ps5 {
             board.shift = !board.shift;
         }
 
-        if teclas.tab_next {board.symbols=!board.symbols;}
+        if teclas.tab_next && !do_ps5 {board.symbols=!board.symbols;}
         let target = board.target;
         // No chat e na busca de amigo, o Enter do teclado de verdade envia.
         // Com o teclado de verdade em uso, o Enter confirma em qualquer campo.
-        let envia_com_enter = envia;
-        let typed = do_xbox.as_ref().and_then(|t| t.letra).or_else(|| (teclas.accept && !envia_com_enter).then(|| board.key()));
+        let envia_com_enter = envia && board.menu.is_none();
+        // O do tema PS5ish tem outro mapa de botões, e o cursor anda no meio do texto.
+        let mut faz = if do_ps5 {
+            ps5_teclado::passo(board, &ps5_teclado::Toque {
+                up: pending.up, down: pending.down, left: pending.left, right: pending.right,
+                a: pending.accept && !envia_com_enter, b: pending.back, x: pending.favorite, y: pending.toggle_search,
+                lb: pending.tab_prev, rb: pending.tab_next, lt: pending.filter_prev, rt: pending.filter_next, r3: pending.r3, menu: pending.settings,
+            }, escondido)
+        } else { Vec::new() };
+        if do_ps5 && pending.backspace > 0 { faz.push(ps5_teclado::Faz::Apaga); }
+        let typed = do_xbox.as_ref().and_then(|t| t.letra).or_else(|| (teclas.accept && !envia_com_enter && !do_ps5).then(|| board.key()));
         // `LB` é espaço: é a tecla mais usada e a que mais custaria alcançar
         // numa grade, então ela sai da grade e vira botão.
-        let space = teclas.tab_prev;
+        let space = teclas.tab_prev && !do_ps5;
         // `X` apaga, e o teclado do sistema faz igual.
-        let erase = pending.favorite || pending.backspace > 0 || do_xbox.as_ref().is_some_and(|t| t.apaga);
+        let erase = (pending.favorite || pending.backspace > 0) && !do_ps5 || do_xbox.as_ref().is_some_and(|t| t.apaga);
         // O `MENU` confirma; o `B` cancela sem gravar.
-        let confirm = pending.settings || envia_com_enter || do_xbox.as_ref().is_some_and(|t| t.confirma);
-        let cancel = pending.back;
+        let confirm = if do_ps5 { faz.contains(&ps5_teclado::Faz::Pronto) } else { pending.settings } || envia_com_enter || do_xbox.as_ref().is_some_and(|t| t.confirma);
+        let cancel = if do_ps5 { faz.contains(&ps5_teclado::Faz::Cancela) } else { pending.back };
 
         let field: &mut String = match target {
             layout::Typing::SystemText => &mut ui.system.draft,
@@ -11886,9 +12433,11 @@ fn apply_input(
             layout::Typing::RecompBusca => &mut ui.recomp_busca,
             layout::Typing::ModsBusca => &mut ui.mods.rascunho,
             layout::Typing::NexusChave => &mut ui.mods.chave,
+            layout::Typing::NuvemCampo => &mut ui.nuvem_form.texto,
         };
 
-        // Tudo entra e sai onde o cursor está: no fim, fora do tema Xbox.
+        // Tudo entra e sai onde o cursor está: no fim, fora dos temas Xbox e PS5ish.
+        for f in faz { ps5_teclado::aplicar(field, &mut board.fim, f); }
         let letras = field.chars().count();
         board.fim = board.fim.min(letras);
         match do_xbox.as_ref().map_or(0, |t| t.anda) {
@@ -11936,6 +12485,7 @@ fn apply_input(
                     layout::Typing::RecompBusca => ui.recomp_busca.clear(),
                     layout::Typing::ModsBusca => ui.mods.rascunho.clear(),
                     layout::Typing::NexusChave => ui.mods.chave.clear(),
+                    layout::Typing::NuvemCampo => ui.nuvem_form.cancelar(),
                 }
             }
             if confirm && target == layout::Typing::Chat && !ui.social.rascunho.trim().is_empty() {
@@ -11966,10 +12516,13 @@ fn apply_input(
                 *folder_submit = Some(std::mem::take(&mut ui.folder_draft));
             }
             if confirm && target == layout::Typing::RecompCaminho && !ui.recomp_caminho.trim().is_empty() {
-                if let Some(chave) = recomp_screen::em_foco(ui).map(|l| l.chave.clone()) {
+                // O port que abriu o teclado: enquanto a pessoa digita, a lista pode mudar de ordem.
+                let alvo = Some(std::mem::take(&mut ui.recomp_alvo)).filter(|c| !c.is_empty());
+                if let Some(chave) = alvo.or_else(|| recomp_screen::em_foco(ui).map(|l| l.chave.clone())) {
                     ui.recomp_pedido = Some(recomp_screen::Pedido::Caminho(chave, std::mem::take(&mut ui.recomp_caminho)));
                 }
             }
+            if confirm && target == layout::Typing::NuvemCampo { ui.nuvem_form.confirmado = true; }
             if confirm && target == layout::Typing::ModsBusca { ui.mods.buscar(); }
             if confirm && target == layout::Typing::NexusChave { ui.mods.confirmar_chave(); }
             if confirm && target==layout::Typing::SystemText {ui.system.submit=true;}
@@ -12057,10 +12610,13 @@ fn apply_input(
             ui.download_sheet = false;
             return;
         }
+        // A imagem na tela inteira fecha primeiro, e a ficha continua.
+        if ui.screen == layout::Screen::Detail && std::mem::take(&mut ui.galeria_cheia) { return; }
         if ui.screen == layout::Screen::Detail && ui.jogo_ajustes {
             ui.jogo_ajustes = false;
             return;
         }
+        if ui.screen == layout::Screen::Detail && ui.tema == temas::Tema::Ps5ish && ui.detail_tab == 0 && ps5ish::voltar_na_ficha(ui) { return; }
         if ui.screen == layout::Screen::Detail && ui.tema != temas::Tema::Tungsten && (ui.ps5.zoom || ui.detail_tab == 1) {
             if ui.detail_tab == 1 { ui.detail_tab = 0; } else { ui.ps5.zoom = false; }
             return;
@@ -12119,6 +12675,7 @@ fn apply_input(
                     Some(layout::AjusteLinha::RenoDx) => *detail_action = Some(layout::DetailAction::RenoDx),
                     Some(layout::AjusteLinha::Mods) => *detail_action = Some(layout::DetailAction::Mods),
                     Some(layout::AjusteLinha::SyncXbox) => *detail_action = Some(layout::DetailAction::SyncXbox),
+                    Some(layout::AjusteLinha::Nuvem) => *detail_action = Some(layout::DetailAction::SyncNuvem),
                     Some(layout::AjusteLinha::Vodka) => *detail_action = Some(layout::DetailAction::Vodka),
                     _ => {}
                 }
@@ -12140,6 +12697,23 @@ fn apply_input(
             if pending.accept && !ui.detail_options.is_empty() {
                 *detail_action = Some(layout::DetailAction::ConfirmDownload);
             }
+            return;
+        }
+        /* A GALERIA NA TELA INTEIRA (Y) é dona da entrada: LB, RB e os lados trocam a imagem;
+         * Y e A fecham, como o B. */
+        if ui.galeria_cheia {
+            let n = ui.media_count;
+            if n == 0 || pending.accept || pending.toggle_search {
+                ui.galeria_cheia = false;
+                return;
+            }
+            let (esq, dir) = (pending.left as usize + pending.tab_prev as usize, pending.right as usize + pending.tab_next as usize);
+            ui.media_index = (ui.media_index + dir + n - esq % n) % n;
+            return;
+        }
+        if pending.toggle_search && ui.tema == temas::Tema::Tungsten && ui.detail_tab == 0 && ui.media_count > 0 {
+            ui.galeria_cheia = true;
+            ui.apagar_armado = false;
             return;
         }
         /* NO PS5ISH A FICHA DESCE: os botões, a mídia e os textos. Na página de conquistas o
@@ -12195,7 +12769,8 @@ fn apply_input(
         if ui.detail_tab == 1 && !no_painel && ui.tema != temas::Tema::Xbox {
             // Três colunas: uma fileira tem três conquistas. Para na última janela cheia,
             // a mesma em que o desenho para de rolar.
-            let fim = ui.achievements.len().div_ceil(3).saturating_sub(ui.achievement_rows_fit.get().max(1));
+            // (No PS5 é uma por linha, e o foco anda nelas.)
+            let fim = ui.achievements.len().div_ceil(if ui.tema == temas::Tema::Ps5ish { 1 } else { 3 }).saturating_sub(ui.achievement_rows_fit.get().max(1));
             ui.achievement_row = ui.achievement_row.min(fim).saturating_add(pending.down as usize)
                 .saturating_sub(pending.up as usize)
                 .min(fim);
@@ -12350,6 +12925,8 @@ fn apply_input(
         return;
     }
     if ui.screen == layout::Screen::Downloads {
+        // No PS5 esta tela não tem cabeçalho para onde subir.
+        let tem_alto = ui.tema != temas::Tema::Ps5ish;
         /* SEM CONTA E SEM FILA, a tela é a de entrada, e os três botões dela
          * são os únicos que respondem. */
         if !ui.debrid_ok && ui.downloads.is_empty() {
@@ -12363,7 +12940,7 @@ fn apply_input(
                 ui.token_draft.clear();
                 ui.keyboard = Some(layout::Keyboard::new(layout::Typing::DebridToken));
             }
-            if pending.up > 0 {
+            if pending.up > 0 && tem_alto {
                 ui.focus = Focus::Header(layout::H_DOWNLOADS);
             }
             return;
@@ -12376,6 +12953,7 @@ fn apply_input(
             }
             for _ in 0..pending.up {
                 if ui.download_sel == 0 {
+                    if !tem_alto { break; }
                     // Do topo, sobe para o cabeçalho. Igual à grade.
                     ui.focus = Focus::Header(layout::H_DOWNLOADS);
                     return;
@@ -12409,7 +12987,7 @@ fn apply_input(
                     ui.download_confirm = escolhida;
                 }
             }
-        } else if pending.up > 0 {
+        } else if pending.up > 0 && tem_alto {
             ui.focus = Focus::Header(layout::H_DOWNLOADS);
         }
 
@@ -13361,6 +13939,7 @@ fn sample_achievement(index: usize, key: String) -> layout::AchievementRow {
         secret: index % 7 == 5,
         icon_url: key,
         icon: -1,
+        raridade: Some(3.0 + (index % 9) as f32 * 9.0),
     }
 }
 
@@ -13908,15 +14487,84 @@ fn xbox_title_for(
     game: usize,
     xbox_games: Option<&[xbox::Entry]>,
 ) -> Option<u64> {
-    let games = xbox_games?;
-    let wanted = steam_account::normalize_achievement(lib.title(game));
-    if wanted.is_empty() {
-        return None;
-    }
-
-    let mut matches = games.iter().filter(|entry| steam_account::normalize_achievement(&entry.name) == wanted);
+    let mut matches = titulos_do_xbox(lib, game, xbox_games?);
     let first = matches.next()?;
     (!matches.any(|entry| entry.title_id != first.title_id)).then_some(first.title_id)
+}
+
+/// Os títulos da conta com o nome deste jogo, na ordem da conta.
+///
+/// JOGO DE CONSOLE ANTIGO NÃO CASA PELO NOME: o "Sonic the Hedgehog" do Mega Drive aberto no
+/// emulador aparecia no perfil como o de Xbox 360, que é outro jogo. O de Xbox 360 e o de PS3
+/// só casam com os de Xbox 360 (os sem pacote): o "Dead Space" de 2023 não é o deles.
+fn titulos_do_xbox<'a>(lib: &library::Library, game: usize, games: &'a [xbox::Entry]) -> impl Iterator<Item = &'a xbox::Entry> {
+    let console = lib.plataforma[game];
+    let do_360 = matches!(console, "Xbox 360" | "PlayStation 3");
+    let serve = console.is_empty() || do_360 || library::console_de_agora(console);
+    let wanted = steam_account::normalize_achievement(lib.title(game));
+    games.iter().filter(move |entry| serve && !wanted.is_empty() && (!do_360 || entry.pfn.is_empty())
+        && steam_account::normalize_achievement(&entry.name) == wanted)
+}
+
+/// O jogo que abriu, com o Xbox: completa o `xbox_id` que faltava e diz que título o perfil
+/// deve mostrar.
+///
+/// O `xbox_id` SÓ ERA PROCURADO AO APERTAR JOGAR. O jogo aberto antes de a lista da conta
+/// chegar, e o adotado (que a pessoa abriu por fora), ficavam sem presença a partida toda.
+///
+/// COM DOIS TÍTULOS DE MESMO NOME na conta (o de Xbox 360 e o de Xbox One), o `xbox_id` fica
+/// vazio, porque conquista no título errado não se desfaz; e a presença ficava também. Para
+/// ela qualquer um dos dois diz o nome certo: vale o que tem pacote, o mais novo.
+fn xbox_do_jogo(jogo: &mut game_session::Game, lib: &library::Library, xbox_games: Option<&[xbox::Entry]>) -> Option<u64> {
+    if jogo.xbox_id.is_some() { return jogo.xbox_id; }
+    let na_biblioteca = (0..lib.len()).find(|&i| !jogo.target.is_empty() && lib.target(i).eq_ignore_ascii_case(&jogo.target));
+    // Jogo do Xbox aberto pelo app Xbox: o executável não é o alvo da Biblioteca (que é o da
+    // loja), mas o pacote dele diz o título. Só vale o que já está na conta.
+    if na_biblioteca.is_none() {
+        let titulo = xbox_games.filter(|_| jogo.steam_id == 0)
+            .and_then(|games| xbox_loja::title_id(std::path::Path::new(&jogo.target)).filter(|id| games.iter().any(|e| e.title_id == *id)));
+        if titulo.is_some() { jogo.xbox_id = titulo; return titulo; }
+    }
+    let i = na_biblioteca.or_else(|| jogo_da_pasta(lib, std::path::Path::new(&jogo.target)))?;
+    jogo.xbox_id = presence_title_for(lib, i, xbox_games);
+    jogo.xbox_id.or_else(|| {
+        let games = xbox_games?;
+        titulos_do_xbox(lib, i, games).find(|e| !e.pfn.is_empty()).or_else(|| titulos_do_xbox(lib, i, games).next()).map(|e| e.title_id)
+    })
+}
+
+/// O jogo da Biblioteca que mora na pasta deste executável.
+///
+/// O QUE RODA NEM SEMPRE É O QUE A BIBLIOTECA ABRE: ela guarda o `Jogo.exe` (ou o launcher), e
+/// a janela é do `Jogo\Binaries\Win64\Jogo-Win64-Shipping.exe`. Aberto por fora, o jogo ficava
+/// sem par. Vale a mesma raiz de instalação, ou a pasta com a marca do Tungsten ou da Unreal
+/// (`Engine` ao lado). Com dois jogos na mesma pasta (Downloads, Área de Trabalho) não se escolhe.
+fn jogo_da_pasta(lib: &library::Library, exe: &std::path::Path) -> Option<usize> {
+    use std::path::{Path, PathBuf};
+    let minusculo = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    // Pasta solta não é a de um jogo.
+    let solta = |p: &Path| p.parent().is_none() || p.file_name().is_some_and(|n| {
+        matches!(n.to_string_lossy().to_lowercase().as_str(), "downloads" | "desktop" | "documents" | "games" | "jogos" | "vitrine" | "xboxgames" | "common")
+    });
+    let do_exe = exe.parent().filter(|_| exe.is_absolute())?;
+    let raiz_do_exe = minusculo(&saves::raiz_do_jogo(do_exe));
+    let mut achado = None;
+    for i in 0..lib.len() {
+        let alvo = Path::new(lib.target(i));
+        // Os `steam://`, `shell:` e os de emulador não são caminho: nada a ler no disco.
+        if !alvo.is_absolute() || !alvo.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { continue; }
+        let Some(pasta) = alvo.parent() else { continue };
+        // Barato primeiro: os dois têm de estar no mesmo ramo (a raiz sobe no máximo seis pastas).
+        if alvo.components().take(2).map(|c| c.as_os_str().to_ascii_lowercase()).ne(exe.components().take(2).map(|c| c.as_os_str().to_ascii_lowercase())) { continue; }
+        let raiz = saves::raiz_do_jogo(pasta);
+        let minha = minusculo(&raiz);
+        if solta(&raiz) { continue; }
+        let dentro = minusculo(exe).starts_with(&minha) && (raiz.join("vitrine.jogo").is_file() || raiz.join("Engine").is_dir());
+        if minha != raiz_do_exe && !dentro { continue; }
+        if achado.is_some() { return None; }
+        achado = Some(i);
+    }
+    achado
 }
 
 /// Qual título do Xbox afirmar quando este jogo abrir.
@@ -13945,6 +14593,7 @@ fn jogo_de_save(lib: &library::Library, g: usize, xbox_title: Option<u64>) -> sa
         let caminho = std::path::Path::new(&alvo);
         caminho.is_file().then(|| caminho.parent().map(std::path::Path::to_path_buf)).flatten()
     };
+    let pasta = pasta.or_else(|| lojas_pc::pasta(&alvo));
     saves::Jogo {
         nome: lib.title(g).to_owned(),
         steam_id: if lib.source[g] == library::Source::Steam { lib.title_id[g] as u32 } else { 0 },
@@ -13952,6 +14601,13 @@ fn jogo_de_save(lib: &library::Library, g: usize, xbox_title: Option<u64>) -> sa
         pasta,
         alvo,
     }
+}
+
+/// A biblioteca inteira, para o "sincronizar todos" da nuvem: o que não tem save conhecido o
+/// serviço pula.
+fn jogos_para_nuvem(lib: &library::Library) -> Vec<saves::Jogo> {
+    (0..lib.len()).filter(|&g| !matches!(lib.source[g], library::Source::Catalogue | library::Source::Xbox) && !lib.target(g).is_empty())
+        .map(|g| jogo_de_save(lib, g, None)).collect()
 }
 
 /// Os jogos instalados que abrem por um executável: os que ganham atalho na Steam e na área
@@ -14034,7 +14690,7 @@ fn jogo_de_renodx(lib: &library::Library, g: usize) -> renodx::Jogo {
             // Um jogo baixado: a pasta de cima (a do `vitrine.jogo`).
             (caminho.parent().map(saves::raiz_do_jogo), Some(caminho.to_path_buf()))
         } else {
-            (None, None)
+            (lojas_pc::pasta(&alvo), None)
         }
     };
     renodx::Jogo { nome: lib.title(g).to_owned(), steam_id, alvo, pasta, exe, loja_xbox }
@@ -14047,10 +14703,23 @@ const AINDA_PREPARANDO: &str = "o save ainda está sendo preparado: o jogo abre 
 /// essa partida não era sincronizada. Com a resposta e nenhum save, não há com quem.
 fn partida_com_save(lev: Option<&saves::Levantamento>, alvo: &str, escolha_feita: bool, jogo: impl FnOnce() -> saves::Jogo) -> Option<(saves::Jogo, saves::Vistos)> {
     match lev.filter(|l| l.jogo.alvo == alvo) {
-        Some(l) if l.fontes.is_empty() && !l.parcial => None,
+        // Com a nuvem ligada há: o primeiro save do jogo sobe para ela.
+        Some(l) if l.fontes.is_empty() && !l.parcial && !nuvem::automatica() => None,
         Some(l) => Some((l.jogo.clone(), if escolha_feita { l.vistos() } else { Vec::new() })),
         None => Some((jogo(), Vec::new())),
     }
+}
+
+/// O que o serviço de saves faz antes de este jogo abrir: pôr o save escolhido, ou só conferir a
+/// nuvem da pessoa. `None`: abre já.
+fn save_antes_de_abrir(lev: Option<&saves::Levantamento>, alvo: &str, escolha: usize, a_mao: bool, partida: Option<&(saves::Jogo, saves::Vistos)>) -> Option<saves::Comando> {
+    if let Some(jogo) = save_a_aplicar(lev, alvo, escolha) {
+        let origem = lev.and_then(|l| l.fontes.get(escolha)).map(|f| f.origem);
+        return Some(saves::Comando::Aplicar { jogo, escolha, origem, a_mao });
+    }
+    // Quem marcou o save deste PC já escolheu.
+    if a_mao || !nuvem::automatica() { return None; }
+    partida.map(|(jogo, _)| saves::Comando::Preparar { jogo: jogo.clone() })
 }
 
 /// O jogo precisa trocar de save antes de abrir? Só quando a origem escolhida não é a que a
@@ -14141,6 +14810,82 @@ mod presenca {
             Some(1_775_536_298),
             "um jogo do Xbox tem que se identificar sem consultar lista nenhuma"
         );
+    }
+
+    /// O jogo aberto antes de a lista da conta chegar, e o de nome repetido na conta.
+    #[test]
+    fn o_jogo_que_ficava_sem_presenca() {
+        let mut lib = biblioteca();
+        lib.set_target(0, "steam://rungameid/367520");
+        let mut conta = conta_do_xbox();
+        let aberto = || game_session::Game { target: "steam://rungameid/367520".into(), steam_id: 367_520, ..Default::default() };
+        let mut jogo = aberto();
+        assert_eq!(xbox_do_jogo(&mut jogo, &lib, None), None, "a lista ainda não chegou");
+        assert_eq!(xbox_do_jogo(&mut jogo, &lib, Some(&conta)), Some(4_242_424_242));
+        assert_eq!(jogo.xbox_id, Some(4_242_424_242));
+        // Dois de mesmo nome: a presença mostra o que tem pacote, e as conquistas não vão a nenhum.
+        conta.push(xbox::Entry { name: "Hollow Knight".into(), title_id: 7, pfn: "Team.HK_x".into(), ..Default::default() });
+        let mut jogo = aberto();
+        assert_eq!(xbox_do_jogo(&mut jogo, &lib, Some(&conta)), Some(7));
+        assert_eq!(jogo.xbox_id, None);
+        // Adotado que não é da Biblioteca: não se inventa.
+        let mut outro = game_session::Game { target: "C:/x.exe".into(), name: "Hollow Knight".into(), ..Default::default() };
+        assert_eq!(xbox_do_jogo(&mut outro, &lib, Some(&conta)), None);
+    }
+
+    /// Aberto por fora, o executável que roda não é o que a Biblioteca abre.
+    #[test]
+    fn jogo_aberto_por_fora_acha_o_titulo() {
+        let base = std::env::temp_dir().join(format!("vitrine-por-fora-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let unreal = base.join("Hollow Knight");
+        let roda = unreal.join("HK").join("Binaries").join("Win64");
+        std::fs::create_dir_all(&roda).unwrap();
+        let mut lib = biblioteca();
+        lib.set_target(0, &unreal.join("HK.exe").to_string_lossy());
+        let conta = conta_do_xbox();
+        let titulo = |exe: &std::path::Path, lib: &library::Library| {
+            let mut jogo = game_session::Game { target: exe.to_string_lossy().into_owned(), name: "x".into(), ..Default::default() };
+            xbox_do_jogo(&mut jogo, lib, Some(&conta))
+        };
+        let shipping = roda.join("HK-Win64-Shipping.exe");
+        assert_eq!(titulo(&shipping, &lib), None, "sem a marca da pasta não se adivinha");
+        std::fs::create_dir_all(unreal.join("Engine")).unwrap();
+        assert_eq!(titulo(&shipping, &lib), Some(4_242_424_242));
+        // O launcher e o jogo na mesma pasta; a maiúscula não importa.
+        assert_eq!(titulo(&unreal.join("jogo.EXE"), &lib), Some(4_242_424_242));
+        // O vizinho, de nome parecido, não é ele.
+        assert_eq!(titulo(&base.join("Hollow Knight 2").join("HK.exe"), &lib), None);
+        // Dois jogos soltos em Downloads não viram o mesmo.
+        let mut solto = biblioteca();
+        solto.set_target(0, &base.join("Downloads").join("HK.exe").to_string_lossy());
+        assert_eq!(titulo(&base.join("Downloads").join("outro.exe"), &solto), None);
+        // Pelo app Xbox: o pacote diz o título, se ele for da conta.
+        let gdk = base.join("Pacote").join("Content");
+        std::fs::create_dir_all(gdk.join("Binaries").join("WinGDK")).unwrap();
+        let exe = gdk.join("Binaries").join("WinGDK").join("Jogo.exe");
+        std::fs::write(gdk.join("MicrosoftGame.Config"), "<Game><TitleId>FCDC1032</TitleId></Game>").unwrap();
+        assert_eq!(titulo(&exe, &lib), None, "título que a conta não tem");
+        std::fs::write(gdk.join("MicrosoftGame.Config"), "<Game><TitleId>FCDE41B2</TitleId></Game>").unwrap();
+        assert_eq!(titulo(&exe, &lib), Some(4_242_424_242));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// O jogo antigo no emulador não vira o de mesmo nome do Xbox.
+    #[test]
+    fn jogo_de_console_antigo_nao_vira_o_do_xbox() {
+        let mut lib = biblioteca();
+        let mut conta = conta_do_xbox();
+        conta[0].pfn = "Team.HK_x".into();
+        lib.plataforma[0] = "Mega Drive";
+        assert_eq!(presence_title_for(&lib, 0, Some(&conta)), None);
+        lib.plataforma[0] = "Xbox 360";
+        assert_eq!(presence_title_for(&lib, 0, Some(&conta)), None, "o de pacote é de outra geração");
+        lib.plataforma[0] = "Nintendo Switch";
+        assert_eq!(presence_title_for(&lib, 0, Some(&conta)), Some(4_242_424_242));
+        conta[0].pfn.clear();
+        lib.plataforma[0] = "Xbox 360";
+        assert_eq!(presence_title_for(&lib, 0, Some(&conta)), Some(4_242_424_242));
     }
 
     /// Sem par no Xbox, nenhuma presença é pedida.
@@ -14263,7 +15008,7 @@ mod navegar_conquistas {
         let grid = layout::Grid { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, columns: 6, cell_w: 200.0, cell_h: 300.0, rows: 3, ..unsafe { std::mem::zeroed() } };
         let mut ui = layout::UiState { screen: layout::Screen::Detail, detail_tab: 1, ..Default::default() };
         for i in 0..29 {
-            ui.achievements.push(layout::AchievementRow { name: format!("c{i}"), description: String::new(), unlocked: false, unlocked_on: String::new(), gamerscore: 0, secret: false, icon_url: String::new(), icon: -1 });
+            ui.achievements.push(layout::AchievementRow { name: format!("c{i}"), description: String::new(), unlocked: false, unlocked_on: String::new(), gamerscore: 0, secret: false, icon_url: String::new(), icon: -1, raridade: None });
         }
         ui.achievement_rows_fit.set(3);
         let mut vistos = vec![ui.achievement_row];
@@ -14305,7 +15050,7 @@ mod navegar_conquistas {
 
     #[test]
     fn a_ficha_pede_de_novo_a_lista_que_o_menu_rapido_usou() {
-        let linha = |nome: &str| layout::AchievementRow { name: nome.into(), description: String::new(), unlocked: true, unlocked_on: String::new(), gamerscore: 0, secret: false, icon_url: String::new(), icon: -1 };
+        let linha = |nome: &str| layout::AchievementRow { name: nome.into(), description: String::new(), unlocked: true, unlocked_on: String::new(), gamerscore: 0, secret: false, icon_url: String::new(), icon: -1, raridade: None };
         // O menu rápido pôs a lista do jogo aberto (e as obtidas dele) no lugar da ficha.
         let mut ui = layout::UiState { screen: layout::Screen::Console, conquistas_emprestadas: true, achievement_row: 4, ..Default::default() };
         ui.achievements.push(linha("Do jogo aberto"));
@@ -14404,10 +15149,10 @@ mod foco_na_lista_refeita {
 /// nada, e depois dele nada mais entra. Guia, eixo e troca de controle não contam.
 fn quadro_ocupado(p: &Pending, kind: input::Kind) -> bool {
     use input::Kind as K;
-    let botao = matches!(kind, K::Accept | K::Back | K::Menu | K::Alternate | K::Search | K::TabPrev | K::TabNext | K::FilterPrev | K::FilterNext);
+    let botao = matches!(kind, K::Accept | K::Back | K::Menu | K::Alternate | K::Search | K::TabPrev | K::TabNext | K::FilterPrev | K::FilterNext | K::R3);
     let movimento = matches!(kind, K::Move(_) | K::Pagina(_));
     let tem_botao = p.accept || p.back || p.settings || p.favorite || p.toggle_search
-        || p.tab_prev || p.tab_next || p.filter_prev || p.filter_next;
+        || p.tab_prev || p.tab_next || p.filter_prev || p.filter_next || p.r3;
     let tem_movimento = p.up + p.down + p.left + p.right > 0;
     (botao && (tem_botao || tem_movimento)) || (movimento && tem_botao)
 }
@@ -14428,8 +15173,24 @@ struct MarcaDeJogo {
 }
 
 /// O cartão do Catálogo com este nome: a fila guarda o nome da ficha de onde o download saiu.
-fn cartao_do_catalogo(lib: &library::Library, titulo: &str) -> Option<usize> {
-    (0..lib.len()).find(|&i| lib.source[i] == library::Source::Catalogue && lib.title(i).eq_ignore_ascii_case(titulo))
+///
+/// O MESMO NOME TEM UM CARTÃO POR CONSOLE: `e_dele` diz se o que se procura é uma das opções
+/// do cartão. Sem nenhum que confirme, vale o primeiro do nome.
+fn cartao_do_catalogo(lib: &library::Library, titulo: &str, e_dele: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut primeiro = None;
+    for i in (0..lib.len()).filter(|&i| lib.source[i] == library::Source::Catalogue && lib.title(i).eq_ignore_ascii_case(titulo)) {
+        if e_dele(i) { return Some(i); }
+        primeiro.get_or_insert(i);
+    }
+    primeiro
+}
+/// Alguma opção de download deste cartão do catálogo passa em `confere`.
+fn opcao_do_cartao(lib: &library::Library, i: usize, catalogo: &[sources::Entry], por_uri: &std::collections::HashMap<String, u32>, confere: impl Fn(&str) -> bool) -> bool {
+    por_uri.get(lib.target(i)).and_then(|&n| catalogo.get(n as usize)).is_some_and(|e| e.options.iter().any(|o| confere(&o.uri)))
+}
+/// O console de um alvo de emulador, com o nome que o filtro dos Clássicos usa.
+fn console_do_alvo(alvo: &str) -> &'static str {
+    emulators::system_of(alvo).map_or("Outros consoles", |s| s.label())
 }
 #[test]
 fn a_segunda_versao_acha_o_cartao_do_jogo() {
@@ -14438,8 +15199,18 @@ fn a_segunda_versao_acha_o_cartao_do_jogo() {
     lib.set_target(local, r"C:\Jogos\Jogo\jogo.exe");
     let cartao = lib.push("Jogo", library::Source::Catalogue, 0, 0);
     lib.set_target(cartao, "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-    assert_eq!(cartao_do_catalogo(&lib, "JOGO"), Some(cartao));
-    assert_eq!(cartao_do_catalogo(&lib, "Outro"), None);
+    assert_eq!(cartao_do_catalogo(&lib, "JOGO", |_| false), Some(cartao));
+    assert_eq!(cartao_do_catalogo(&lib, "Outro", |_| true), None);
+    // O mesmo nome noutro console: vale o que tem a opção baixada.
+    let ps2 = lib.push("Jogo", library::Source::Catalogue, 0, 0);
+    lib.set_target(ps2, "https://exemplo.org/ps2-ntsc.zip");
+    let entrada = |uri: &str, outra: &str| sources::Entry { uri: uri.into(), options: [uri, outra].iter().map(|u| sources::DownloadOption { uri: u.to_string(), ..Default::default() }).collect(), ..Default::default() };
+    let catalogo = [entrada(lib.target(cartao), "https://exemplo.org/pc-2.zip"), entrada(lib.target(ps2), "https://exemplo.org/ps2-pal.zip")];
+    let por_uri: std::collections::HashMap<String, u32> = catalogo.iter().enumerate().map(|(n, e)| (e.uri.clone(), n as u32)).collect();
+    let acha = |uri: &str| cartao_do_catalogo(&lib, "Jogo", |i| opcao_do_cartao(&lib, i, &catalogo, &por_uri, |u| u == uri));
+    assert_eq!(acha("https://exemplo.org/ps2-pal.zip"), Some(ps2));
+    assert_eq!(acha("https://exemplo.org/pc-2.zip"), Some(cartao));
+    assert_eq!(acha("https://exemplo.org/sumiu.zip"), Some(cartao));
 }
 
 /// O jogo em foco na grade e o da ficha, para `reencontrar_foco` depois de refazer a lista.
@@ -14519,6 +15290,14 @@ fn nome_do_port(l: &recomp::Linha) -> String {
 fn recomp_na_biblioteca(lib: &mut library::Library, r: &recomp::Retrato) -> Option<Vec<String>> {
     let mut quer: Vec<(String, String, String)> = r.jogos.iter().filter(|l| l.instalado() && !l.falta_jogo)
         .filter_map(|l| l.jogar.first().map(|j| (nome_do_port(l), j.1.clone(), l.capa.clone()))).collect();
+    // O port que saiu do catálogo e de que só sobrou o nome do arquivo: o nome e a capa que a
+    // biblioteca já tinha são melhores.
+    for q in quer.iter_mut().filter(|q| q.2.is_empty()) {
+        if let Some(i) = (0..lib.len()).find(|&i| lib.source[i] == library::Source::Recomp && lib.target(i) == q.1 && !lib.cover_key(i).is_empty()) {
+            q.0 = lib.title(i).to_owned();
+            q.2 = lib.cover_key(i).to_owned();
+        }
+    }
     let mut tem: Vec<(String, String, String)> = (0..lib.len()).filter(|&i| lib.source[i] == library::Source::Recomp)
         .map(|i| (lib.title(i).to_owned(), lib.target(i).to_owned(), lib.cover_key(i).to_owned())).collect();
     quer.sort();

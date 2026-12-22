@@ -20,9 +20,9 @@
 //! tinha por conta própria (os daqui de cima e os de `extras.json`) continuam como eram, e
 //! só ganham a capa e os números de lá.
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -30,6 +30,7 @@ mod ocarina;
 mod achar;
 mod ajustes;
 mod disco;
+mod entradas;
 mod rl;
 
 /// O port instalado pelo catálogo do RecompLauncher abre com a receita guardada (os
@@ -46,14 +47,29 @@ pub fn abrir_ajustes(chave: &str, titulo: &str, jogar: &str, raiz: &str) -> Opti
     let guardado: GuardadoPorts = serde_json::from_slice(&std::fs::read(pasta().join("recomplauncher.json")).ok()?).ok()?;
     let port = guardado.ports.into_iter().find(|p| p.id == chave)?;
     let perfil = ajustes::ler(port.ajustes.as_ref()?)?;
-    let do_port = Path::new(raiz).join(chave);
+    let do_port = pasta_propria(Path::new(raiz), chave, &[jogar.to_string()]);
     let exe = Path::new(jogar);
-    let install = if exe.starts_with(&do_port) || jogar.is_empty() { do_port } else { exe.parent().map(Path::to_path_buf).unwrap_or(do_port) };
-    let mut folha = FolhaAjustes::abrir(titulo, perfil, &install, pasta().join("ajustes").join(format!("{}.json", nome_repo(chave))));
+    let install = if dentro(exe, &do_port) || jogar.is_empty() { do_port } else { exe.parent().map(Path::to_path_buf).unwrap_or(do_port) };
+    let mut folha = FolhaAjustes::abrir(titulo, perfil, &install, ajustes_de_linha(chave));
     if !jogar.is_empty() {
         folha.resolvidos_em = Some(rl::arquivo_args(jogar));
     }
     Some(folha)
+}
+
+/// As escolhas da pessoa nos ajustes de linha de comando de um port.
+fn ajustes_de_linha(chave: &str) -> PathBuf {
+    pasta().join("ajustes").join(format!("{}.json", nome_repo(chave)))
+}
+
+/// A atualização pode trocar o programa de jogar, e os argumentos escolhidos ficam guardados pelo
+/// nome dele: sem isto, os ajustes de linha de comando sumiam a cada versão nova.
+fn refazer_args(p: &rl::Port, jogar: &str) {
+    let escolhas = ajustes_de_linha(&p.id);
+    let Some(perfil) = p.ajustes.as_ref().and_then(ajustes::ler).filter(|_| escolhas.is_file()) else { return };
+    if let Ok(j) = serde_json::to_vec(&ajustes::argumentos(&perfil, &escolhas)) {
+        let _ = crate::update_store::atomic(&rl::arquivo_args(jogar), &j);
+    }
 }
 
 pub(crate) fn e_ocarina(alvo: &str) -> bool { ocarina::e_alvo(alvo) }
@@ -234,10 +250,15 @@ struct Item {
     sem_pacote: bool,
 }
 
+/// A forma de `rl::Port` no disco. Muda quando a leitura do catálogo passa a guardar outras
+/// coisas: o que uma versão antiga gravou vale para mostrar, mas é pedido de novo.
+const FORMATO_PORTS: u32 = 2;
+
 /// O catálogo do RecompLauncher como fica guardado.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct GuardadoPorts {
+    formato: u32,
     quando: u64,
     ports: Vec<rl::Port>,
 }
@@ -263,6 +284,29 @@ struct Estado {
     instalado_em: u64,
     /// O jogo (e não só o port) já foi visto no lugar: fica guardado entre atualizações.
     jogo_visto: bool,
+    /// Os outros arquivos que o port pede (a atualização, o segundo disco, as chaves): o nome da
+    /// entrada no perfil → onde está.
+    arquivos: BTreeMap<String, String>,
+    /// Quem é o port, para a linha dele continuar se ele sair do catálogo.
+    nome: String,
+    do_jogo: String,
+    plataforma: String,
+    capa: String,
+    repo: String,
+}
+
+impl Estado {
+    /// Há uma versão instalada, e o programa de jogar ainda está lá.
+    fn instalado(&self) -> bool {
+        !self.construido.is_empty() && self.jogar.iter().any(|j| Path::new(j).is_file())
+    }
+    fn identificar(&mut self, p: &rl::Port) {
+        self.nome = p.nome.clone();
+        self.do_jogo = p.jogo.clone();
+        self.plataforma = p.plataforma.clone();
+        self.capa = p.capa.clone();
+        self.repo = p.repo.clone();
+    }
 }
 
 /// Uma linha da aba.
@@ -329,6 +373,16 @@ pub struct Linha {
     pub fracao: Option<f32>,
     /// Título, jogo, plataforma e autor em minúsculas, para a busca.
     pub busca: String,
+    /// Além da cópia, ainda falta este arquivo (a atualização, o segundo disco, as chaves).
+    pub falta_arquivo: String,
+    /// Os outros arquivos já dados: (o que é, onde está).
+    pub arquivos: Vec<(String, String)>,
+    /// O que o preparo instala com o aceite de quem instala (ferramentas com licença própria).
+    pub aceites: Vec<String>,
+    /// Instalado, o jogo recebe o caminho da cópia a cada abertura.
+    pub joga_com_copia: bool,
+    /// A cópia que a pessoa escolheu e que não está mais lá.
+    pub copia_sumiu: String,
 }
 
 /// Como um port se instala (ver a confirmação em `recomp_screen`).
@@ -350,6 +404,10 @@ pub enum Modo {
 impl Linha {
     pub fn instalado(&self) -> bool {
         !self.construido.is_empty() && !self.jogar.is_empty()
+    }
+    /// A última instalação foi cancelada pela pessoa: não é uma falha.
+    pub fn cancelada(&self) -> bool {
+        self.erro == rl::PAROU
     }
     pub fn atualizar(&self) -> bool {
         self.instalado() && !self.tag.is_empty() && self.tag != self.construido
@@ -463,31 +521,50 @@ fn marcas_da_plataforma(plataforma: &str) -> Vec<&'static str> {
     m
 }
 
+/// Onde procurar a cópia no que a fila entregou. Um arquivo solto na própria pasta de downloads
+/// (`limite`) não diz nada dos vizinhos: ali a procura pegaria o jogo de outro download.
+fn onde_procurar(alvo: &Path, limite: &Path) -> Vec<PathBuf> {
+    let raiz = if alvo.is_dir() { Some(alvo) } else { alvo.parent().filter(|p| !mesmo_caminho(p, limite)) };
+    raiz.map(|r| subpastas(r, 4, 600)).unwrap_or_default()
+}
+
 /// A cópia dentro do que as fontes baixaram: `alvo` é o arquivo ou a pasta que a fila
-/// entregou. Para um port que lê um arquivo, o maior com a extensão da plataforma; para
-/// um que lê uma pasta, a primeira que tem o que ele procura.
-fn copia_baixada(p: &rl::Port, alvo: &Path) -> Option<PathBuf> {
-    let exts = extensoes(&p.plataforma);
+/// entregou. Para um port que lê um arquivo, o maior com a extensão da plataforma (o .cue antes
+/// das faixas dele); para um que lê uma pasta, a primeira que tem o que ele procura.
+fn copia_baixada(p: &rl::Port, alvo: &Path, limite: &Path) -> Option<PathBuf> {
+    let exts = extensoes_do_port(p);
     let da_plataforma = |c: &Path| c.extension().is_some_and(|e| exts.contains(&e.to_string_lossy().to_lowercase().as_str()));
     if alvo.is_file() && p.quer_arquivo() && da_plataforma(alvo) {
         return Some(alvo.to_path_buf());
     }
-    let raiz = if alvo.is_dir() { alvo.to_path_buf() } else { alvo.parent()?.to_path_buf() };
-    let pastas = subpastas(&raiz, 4, 600);
+    let pastas = onde_procurar(alvo, limite);
     if p.quer_arquivo() {
-        let maior = pastas.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
-            .map(|e| e.path()).filter(|c| c.is_file() && da_plataforma(c))
-            .max_by_key(|c| c.metadata().map(|m| m.len()).unwrap_or(0));
-        if maior.is_some() {
-            return maior;
+        let mut achados: Vec<PathBuf> = pastas.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .map(|e| e.path()).filter(|c| c.is_file() && da_plataforma(c)).collect();
+        let indice = |c: &Path| c.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue") || e.eq_ignore_ascii_case("gdi"));
+        achados.sort_by_key(|c| (!indice(c), std::cmp::Reverse(c.metadata().map(|m| m.len()).unwrap_or(0))));
+        if let Some(c) = achados.iter().find(|c| p.confere_copia(c).is_ok()).or(achados.first()) {
+            return Some(c.clone());
         }
     }
     if p.quer_pasta() {
         // Sem nada para conferir, a pasta que a fila entregou é a melhor aposta.
-        return pastas.iter().find(|d| !p.contem.is_empty() && p.confere_copia(d).is_ok()).cloned()
-            .or_else(|| p.contem.is_empty().then(|| raiz.clone()));
+        return pastas.iter().find(|d| p.confere_pasta() && p.confere_copia(d).is_ok()).cloned()
+            .or_else(|| pastas.first().filter(|_| !p.confere_pasta()).cloned());
     }
     None
+}
+
+/// O mesmo, para os ports da própria aba: a pasta (ou o arquivo) que tem o que a build pede.
+fn copia_baixada_item(m: &Manifesto, alvo: &Path, limite: &Path) -> Option<PathBuf> {
+    if m.ocarina() && alvo.is_file() {
+        if let Ok(c) = ocarina::copia(alvo) { return Some(c) }
+    }
+    if let Some(d) = onde_procurar(alvo, limite).into_iter().find_map(|d| if m.ocarina() { ocarina::copia(&d).ok() } else { confere(&d, &m.game.files).then_some(d) }) {
+        return Some(d);
+    }
+    let nome = alvo.file_name()?.to_string_lossy().into_owned();
+    (alvo.is_file() && curingas(&m.game.files).iter().any(|c| casa(c, &nome)) && alvo.parent().is_some_and(|d| confere(d, &m.game.files))).then(|| alvo.to_path_buf())
 }
 
 /// Os downloads pedidos às fontes que ainda não chegaram: endereço → port. Em disco, para
@@ -497,8 +574,7 @@ pub fn esperas() -> HashMap<String, String> {
 }
 
 pub fn gravar_esperas(e: &HashMap<String, String>) {
-    let _ = std::fs::create_dir_all(pasta());
-    let _ = std::fs::write(pasta().join("baixando.json"), serde_json::to_vec(e).unwrap_or_default());
+    guardar(&pasta().join("baixando.json"), &serde_json::to_vec(e).unwrap_or_default());
 }
 
 /// As plataformas com o nome por extenso, como no catálogo do RecompLauncher.
@@ -550,6 +626,13 @@ impl Servico {
 
 /* ------------------------------------------------------------------ pastas */
 
+/// Nos testes, uma pasta só deles: o estado e as receitas de verdade da pessoa não são tocados.
+#[cfg(test)]
+fn pasta() -> PathBuf {
+    std::env::temp_dir().join(format!("vitrine-recomp-dados-{}", std::process::id()))
+}
+
+#[cfg(not(test))]
 fn pasta() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine").join("recomp")
 }
@@ -562,10 +645,49 @@ fn nome_repo(repo: &str) -> &str {
     repo.rsplit('/').next().unwrap_or(repo)
 }
 
-/// A pasta em que o port está de verdade. A dos downloads pode ter mudado depois da
-/// instalação: aí vale a pasta de mesmo nome acima do programa de jogar.
-fn pasta_do_port(raiz: &Path, id: &str, jogar: &[String]) -> PathBuf {
+/// Grava um arquivo do serviço inteiro ou não grava: desligar o PC no meio da escrita deixava o
+/// estado vazio, e o port instalado voltava a "não instalado".
+fn guardar(p: &Path, dados: &[u8]) {
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Err(e) = crate::update_store::atomic(p, dados) {
+        eprintln!("recomp: não gravou {}: {e}", p.display());
+    }
+}
+
+fn normal(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+fn mesmo_caminho(a: &Path, b: &Path) -> bool {
+    normal(a) == normal(b)
+}
+
+/// `p` está dentro de `dir`, em qualquer caixa.
+fn dentro(p: &Path, dir: &Path) -> bool {
+    normal(p).starts_with(&format!("{}\\", normal(dir)))
+}
+
+/// A pasta que o Tungsten fez para este port. A dos downloads pode ter mudado depois da
+/// instalação: aí vale a de antes (`…\Recomp\<id>`, acima do programa de jogar), e a atualização
+/// entra por cima dela em vez de deixar os saves para trás.
+fn pasta_propria(raiz: &Path, id: &str, jogar: &[String]) -> PathBuf {
     let aqui = raiz.join(id);
+    if jogar.iter().any(|j| dentro(Path::new(j), &aqui)) {
+        return aqui;
+    }
+    let base = raiz.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let nome = |p: Option<&Path>| p.and_then(Path::file_name).map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    jogar.iter().filter(|j| Path::new(j).is_file())
+        .find_map(|j| Path::new(j).ancestors().skip(1).find(|a| nome(Some(a)) == id.to_lowercase() && nome(a.parent()) == base)).map(Path::to_path_buf)
+        .unwrap_or(aqui)
+}
+
+/// A pasta em que o port está de verdade: a que o Tungsten fez ou, no que o instalador do projeto
+/// pôs em outro lugar, a de mesmo nome acima do programa de jogar.
+fn pasta_do_port(raiz: &Path, id: &str, jogar: &[String]) -> PathBuf {
+    let aqui = pasta_propria(raiz, id, jogar);
     if aqui.is_dir() {
         return aqui;
     }
@@ -584,13 +706,68 @@ fn ler_estado(repo: &str) -> Estado {
 }
 
 fn gravar_estado(repo: &str, e: &Estado) {
-    let p = arquivo_estado(repo);
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     if let Ok(j) = serde_json::to_vec_pretty(e) {
-        let _ = std::fs::write(p, j);
+        guardar(&arquivo_estado(repo), &j);
     }
+}
+
+/// Muda o estado que está no disco AGORA: durante uma instalação de uma hora, a pessoa pode ter
+/// dito onde está outra cópia, e gravar o estado lido no começo a apagava.
+fn mudar_estado(repo: &str, f: impl FnOnce(&mut Estado)) {
+    let mut e = ler_estado(repo);
+    f(&mut e);
+    gravar_estado(repo, &e);
+}
+
+/// Os ports com estado guardado: (id, estado).
+fn estados() -> Vec<(String, Estado)> {
+    std::fs::read_dir(pasta().join("estado")).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(str::to_string)).map(|id| { let e = ler_estado(&id); (id, e) }).collect()
+}
+
+/// O PORT INSTALADO QUE SAIU DO CATÁLOGO CONTINUA NA ABA E NA BIBLIOTECA. O catálogo do
+/// RecompLauncher tira ports (o Hookshot saiu em dezembro de 2026): sem isto, um jogo instalado
+/// e funcionando sumia da biblioteca na atualização seguinte do catálogo.
+fn manter_instalados(ports: &mut Vec<rl::Port>, antes: &[rl::Port], estados: &[(String, Estado)], itens: &[Item], em_curso: &dyn Fn(&str) -> bool) {
+    ports.retain(|p| !p.fora);
+    let dos_itens: std::collections::HashSet<String> = itens.iter().map(|i| nome_repo(&i.entrada.repo).to_lowercase()).collect();
+    for p in antes.iter().filter(|p| em_curso(&p.id)) {
+        if !ports.iter().any(|x| x.id == p.id) { ports.push(p.clone()) }
+    }
+    for (id, e) in estados.iter().filter(|(_, e)| e.instalado()) {
+        if dos_itens.contains(&id.to_lowercase()) || ports.iter().any(|p| p.id.eq_ignore_ascii_case(id)) {
+            continue;
+        }
+        let mut p = antes.iter().find(|p| p.id.eq_ignore_ascii_case(id)).cloned().unwrap_or_else(|| rl::Port {
+            id: id.clone(),
+            nome: if e.nome.is_empty() { nome_do_id(id) } else { e.nome.clone() },
+            jogo: e.do_jogo.clone(),
+            plataforma: e.plataforma.clone(),
+            capa: e.capa.clone(),
+            repo: e.repo.clone(),
+            ..Default::default()
+        });
+        p.fora = true;
+        p.tag = e.construido.clone();
+        ports.push(p);
+    }
+}
+
+/// "dbz-burst-limit" → "Dbz Burst Limit": o nome de um port de que só ficou o id.
+fn nome_do_id(id: &str) -> String {
+    id.split(['-', '_', '.']).filter(|p| !p.is_empty()).map(|p| {
+        let mut c = p.chars();
+        c.next().map(|i| i.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// Os arquivos da pessoa para um port: a cópia do jogo e os outros que ele pede.
+fn copias_de(p: &rl::Port, copia: &str, e: &Estado) -> entradas::Copias {
+    let mut c: entradas::Copias = e.arquivos.iter().filter(|(_, a)| Path::new(a).exists()).map(|(id, a)| (id.clone(), PathBuf::from(a))).collect();
+    if !copia.is_empty() {
+        c.insert(p.id_da_copia().to_string(), PathBuf::from(copia));
+    }
+    c
 }
 
 fn agora() -> u64 {
@@ -606,6 +783,11 @@ pub fn casa(padrao: &str, nome: &str) -> bool {
             (None, None) => true,
             (Some('*'), _) => ir(&p[1..], n) || (!n.is_empty() && ir(p, &n[1..])),
             (Some('?'), Some(_)) => ir(&p[1..], &n[1..]),
+            // `autorun.in[f]`: um caractere da lista.
+            (Some('['), Some(c)) if p.iter().position(|x| *x == ']').is_some_and(|f| f > 1) => {
+                let fim = p.iter().position(|x| *x == ']').unwrap_or(1);
+                p[1..fim].iter().any(|x| x.eq_ignore_ascii_case(c)) && ir(&p[fim + 1..], &n[1..])
+            }
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b) && ir(&p[1..], &n[1..]),
             _ => false,
         }
@@ -616,7 +798,7 @@ pub fn casa(padrao: &str, nome: &str) -> bool {
 }
 
 fn tem_curinga(s: &str) -> bool {
-    s.contains(['*', '?'])
+    s.contains(['*', '?', '['])
 }
 
 /// Uma alternativa existe nesta pasta? Caminho com barras é relativo à pasta.
@@ -649,8 +831,8 @@ fn palavras(titulo: &str) -> Vec<String> {
 
 /// O nome do arquivo parece ser deste jogo (para ROMs e ISOs soltas, de nome livre).
 pub fn parece(arquivo: &str, titulo: &str) -> bool {
-    let a = arquivo.to_lowercase();
-    let ps = palavras(titulo);
+    let a = sem_apostrofo(arquivo).to_lowercase();
+    let ps = palavras(&sem_apostrofo(titulo));
     !ps.is_empty() && ps.iter().filter(|p| a.contains(p.as_str())).count() * 2 >= ps.len().max(1)
 }
 
@@ -659,29 +841,57 @@ fn curingas(files: &[String]) -> Vec<String> {
     files.iter().flat_map(|i| i.split('|')).map(str::trim).filter(|a| tem_curinga(a) && !a.contains('/')).map(str::to_string).collect()
 }
 
+/// Uma pasta do Windows onde ela está de verdade: em português o nome no disco é o mesmo, mas a
+/// pessoa pode tê-la movido para outro disco ou para o OneDrive.
+fn conhecida(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let texto = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        texto.map(PathBuf::from)
+    }
+}
+
 fn pastas_comuns(extra: &[PathBuf]) -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads};
     let mut v: Vec<PathBuf> = extra.to_vec();
+    v.extend([FOLDERID_Downloads, FOLDERID_Desktop, FOLDERID_Documents].iter().filter_map(conhecida));
+    if let Some(d) = conhecida(&FOLDERID_Documents) { v.push(d.join("ROMs")) }
     if let Some(u) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
-        for d in ["Downloads", "Desktop", "Documents", "OneDrive\\Desktop", "OneDrive\\Documentos", "Documents\\ROMs", "ROMs"] {
+        for d in ["Downloads", "Desktop", "Documents", "ROMs"] {
             v.push(u.join(d));
         }
     }
+    let mut vistas = std::collections::HashSet::new();
+    v.retain(|d| d.is_dir() && vistas.insert(normal(d)));
     v
 }
 
-/// Pastas até `fundo` níveis abaixo, com um teto para não varrer o disco inteiro.
+/// Pastas até `fundo` níveis abaixo, as mais perto primeiro, com um teto para não varrer o disco
+/// inteiro.
 fn subpastas(raiz: &Path, fundo: u8, teto: usize) -> Vec<PathBuf> {
+    subpastas_sem(raiz, fundo, teto, None)
+}
+
+/// O mesmo, sem entrar em `fora` (a pasta dos ports: a cópia que está lá é a de um deles).
+fn subpastas_sem(raiz: &Path, fundo: u8, teto: usize, fora: Option<&Path>) -> Vec<PathBuf> {
     let mut out = vec![raiz.to_path_buf()];
-    let mut fila = vec![(raiz.to_path_buf(), 0u8)];
-    while let Some((d, n)) = fila.pop() {
-        if n >= fundo || out.len() >= teto {
+    let mut fila = std::collections::VecDeque::from([(raiz.to_path_buf(), 0u8)]);
+    while let Some((d, n)) = fila.pop_front() {
+        if n >= fundo {
             continue;
         }
         let Ok(it) = std::fs::read_dir(&d) else { continue };
         for e in it.flatten() {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                out.push(e.path());
-                fila.push((e.path(), n + 1));
+            if out.len() >= teto {
+                return out;
+            }
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) && !fora.is_some_and(|f| mesmo_caminho(f, &p)) {
+                out.push(p.clone());
+                fila.push_back((p, n + 1));
             }
         }
     }
@@ -704,7 +914,7 @@ fn registro(chave: &str) -> Option<PathBuf> {
 }
 
 /// Onde está a cópia: (pasta, de onde veio).
-fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &[PathBuf], comuns: &[PathBuf]) -> Option<(PathBuf, String)> {
+fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &[PathBuf], comuns: &[PathBuf], fora: &Path) -> Option<(PathBuf, String)> {
     let files = &m.game.files;
     // Steam: a pasta do jogo em qualquer biblioteca.
     if !m.game.steam.is_empty() {
@@ -744,7 +954,7 @@ fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &
     let soltos = curingas(files);
     if !soltos.is_empty() {
         for raiz in comuns {
-            for d in subpastas(raiz, 2, 200) {
+            for d in subpastas_sem(raiz, 2, 400, Some(fora)) {
                 let Ok(it) = std::fs::read_dir(&d) else { continue };
                 let achou = it.flatten().any(|e| {
                     let n = e.file_name().to_string_lossy().to_string();
@@ -762,8 +972,9 @@ fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &
 
 /* ------------------------------------------- a cópia, para o catálogo grande */
 
+/// Sem apóstrofos nem acentos: "Pokémon" no catálogo é "Pokemon" no nome do arquivo.
 fn sem_apostrofo(t: &str) -> String {
-    t.replace(['\'', '\u{2019}'], "")
+    t.chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(crate::sources::sem_acento).collect()
 }
 
 /// As palavras que distinguem um jogo: as do subtítulo ("Ocarina of Time"), ou as do nome
@@ -772,7 +983,7 @@ fn distintivas(jogo: &str) -> Vec<String> {
     const COMUNS: [&str; 12] = ["the", "of", "and", "a", "an", "to", "in", "for", "de", "la", "no", "version"];
     let fichas = |t: &str| -> Vec<String> {
         sem_apostrofo(t).split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase)
-            .filter(|p| !p.is_empty() && (p.len() >= 2 || p.chars().all(|c| c.is_ascii_digit())) && !COMUNS.contains(&p.as_str())).collect()
+            .filter(|p| !p.is_empty() && (p.len() >= 2 || p == "x" || p.chars().all(|c| c.is_ascii_digit())) && !COMUNS.contains(&p.as_str())).collect()
     };
     let sub = jogo.rsplit_once(':').map(|(_, s)| s).or_else(|| jogo.rsplit_once(" - ").map(|(_, s)| s)).map(fichas).unwrap_or_default();
     if sub.is_empty() { fichas(jogo) } else { sub }
@@ -780,6 +991,70 @@ fn distintivas(jogo: &str) -> Vec<String> {
 
 fn fichas_do_nome(nome: &str) -> std::collections::HashSet<String> {
     sem_apostrofo(nome).split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|p| !p.is_empty()).collect()
+}
+
+/// As palavras do nome de um arquivo sem o que vem entre parênteses e colchetes (região, disco,
+/// revisão) e sem o número da versão ("v1.2" não é o segundo da série).
+fn fichas_limpas(nome: &str) -> std::collections::HashSet<String> {
+    let (mut fundo, mut limpo) = (0i32, String::new());
+    for c in nome.chars() {
+        match c {
+            '(' | '[' => { fundo += 1; limpo.push(' ') }
+            ')' | ']' => fundo = (fundo - 1).max(0),
+            _ if fundo == 0 => limpo.push(c),
+            _ => {}
+        }
+    }
+    let c: Vec<char> = limpo.chars().collect();
+    let (mut i, mut sem_versao) = (0, String::new());
+    while i < c.len() {
+        let mut j = i;
+        while j < c.len() && (c[j].is_ascii_digit() || (c[j] == '.' && j > i && c.get(j + 1).is_some_and(char::is_ascii_digit))) { j += 1 }
+        if j > i && c[i..j].contains(&'.') { sem_versao.push(' '); i = j; continue }
+        let fim = j.max(i + 1);
+        sem_versao.extend(&c[i..fim]);
+        i = fim;
+    }
+    let f = fichas_do_nome(&sem_versao);
+    if f.is_empty() { fichas_do_nome(nome) } else { f }
+}
+
+/// O número da série como algarismo: "vii" e "7" são o mesmo jogo.
+fn canonica(t: &str) -> &str {
+    match t {
+        "ii" => "2", "iii" => "3", "iv" => "4", "vi" => "6", "vii" => "7", "viii" => "8", "ix" => "9",
+        "x" => "10", "xi" => "11", "xii" => "12", "xiii" => "13", "xiv" => "14", "xv" => "15", "xvi" => "16",
+        t => t,
+    }
+}
+
+/// Palavras do nome de uma cópia que não dizem outro jogo.
+fn inocente(t: &str) -> bool {
+    const PALAVRAS: [&str; 62] = ["the", "of", "and", "a", "an", "to", "in", "for", "usa", "us", "europe", "eur", "eu", "japan", "jpn", "jp", "world", "pal", "ntsc", "en",
+        "rom", "iso", "xiso", "game", "goty", "edition", "rev", "disc", "disk", "cd", "dvd", "full", "complete", "decrypted", "redump", "trimmed", "clean", "final",
+        "n64", "64", "ns", "ns2", "nsw", "switch", "xbox", "360", "x360", "ps1", "ps2", "ps3", "psx", "psp", "gc", "ngc", "gamecube", "wii", "dc", "snes", "gba", "gbc", "nintendo", "v"];
+    let numero = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    PALAVRAS.contains(&t) || t.strip_prefix('v').is_some_and(numero) || (numero(t) && t.len() >= 4) || matches!(t, "0" | "1")
+}
+
+/// Quanto sobra num nome além do jogo; `None`: não é este jogo. "Sonic the Hedgehog 2" tem todas as
+/// palavras de "Sonic the Hedgehog" e não é ele.
+fn sobra(nome: &std::collections::HashSet<String>, quer: &[String], do_jogo: &std::collections::HashSet<String>) -> Option<usize> {
+    let tem: std::collections::HashSet<&str> = nome.iter().map(|t| canonica(t)).collect();
+    if quer.is_empty() || !quer.iter().all(|q| tem.contains(canonica(q))) {
+        return None;
+    }
+    let jogo: std::collections::HashSet<&str> = do_jogo.iter().map(|t| canonica(t)).collect();
+    let extra: Vec<&&str> = tem.iter().filter(|t| !jogo.contains(**t) && !inocente(t)).collect();
+    let outro_da_serie = extra.iter().any(|t| t.parse::<u32>().is_ok_and(|n| (2..=20).contains(&n)));
+    // Um nome de uma palavra só ("Budokai") não distingue nada: qualquer sobra é outro jogo.
+    (!outro_da_serie && (quer.len() > 1 || extra.is_empty())).then_some(extra.len())
+}
+
+/// As extensões da cópia deste port: as do perfil; sem elas, as da plataforma.
+fn extensoes_do_port(p: &rl::Port) -> Vec<&str> {
+    let do_perfil = p.extensoes();
+    if do_perfil.is_empty() { extensoes(&p.plataforma).to_vec() } else { do_perfil }
 }
 
 /// As extensões em que a cópia de cada plataforma costuma vir.
@@ -803,43 +1078,80 @@ fn extensoes(plataforma: &str) -> &'static [&'static str] {
     }
 }
 
+type Fichas = std::collections::HashSet<String>;
+
+/// Um arquivo com cara de cópia: onde está, a extensão e os nomes pelos quais é reconhecido (o
+/// dele e o da biblioteca, e à parte o da pasta em que está).
+struct Arquivo {
+    caminho: PathBuf,
+    ext: String,
+    nomes: Vec<Fichas>,
+    da_pasta: Option<Fichas>,
+}
+
 /// Os arquivos de jogo das pastas de sempre e da biblioteca, lidos uma vez por montagem:
 /// com mais de mil ports, procurar pasta por pasta para cada um não cabe.
 #[derive(Default)]
 struct Indice {
-    /// (caminho, extensão, palavras do nome).
-    arquivos: Vec<(PathBuf, String, std::collections::HashSet<String>)>,
-    /// As pastas dos jogos da biblioteca: (pasta, palavras do nome do jogo).
-    pastas: Vec<(PathBuf, std::collections::HashSet<String>)>,
+    arquivos: Vec<Arquivo>,
+    /// As pastas de jogos: (pasta, palavras do nome do jogo, de onde veio).
+    pastas: Vec<(PathBuf, Fichas, &'static str)>,
+    vistos: std::collections::HashSet<String>,
+}
+
+/// Letras e números, em maiúsculas: "BLUS-31197" e "blus31197" são o mesmo código.
+fn so_codigo(t: &str) -> String {
+    t.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// A cópia serve a este port? Conferir pode custar (o SHA-256 de uma ROM, a lista de um disco), e a
+/// aba é remontada muitas vezes: a resposta vale enquanto o arquivo for o mesmo.
+fn serve_ao_port(p: &rl::Port, c: &Path) -> bool {
+    static VISTAS: std::sync::OnceLock<Mutex<HashMap<String, bool>>> = std::sync::OnceLock::new();
+    let m = std::fs::metadata(c).ok();
+    if m.as_ref().is_none_or(|m| m.is_dir()) {
+        return p.confere_copia(c).is_ok();
+    }
+    let chave = format!("{}|{}|{}|{:?}", p.id, p.tag, c.display(), m.map(|m| (m.len(), m.modified().ok())));
+    let vistas = VISTAS.get_or_init(Default::default);
+    if let Some(r) = vistas.lock().unwrap_or_else(|e| e.into_inner()).get(&chave) {
+        return *r;
+    }
+    let r = p.confere_copia(c).is_ok();
+    vistas.lock().unwrap_or_else(|e| e.into_inner()).insert(chave, r);
+    r
 }
 
 impl Indice {
-    fn por(&mut self, caminho: PathBuf, nome: &str) {
-        const TODAS: [&str; 32] = ["z64", "n64", "v64", "sfc", "smc", "gba", "gb", "gbc", "nes", "md", "gen", "32x", "bin", "nds", "3ds", "cia", "cci", "cxi",
-            "nsp", "xci", "nup", "cue", "iso", "chd", "img", "rvz", "gcm", "wbfs", "cdi", "cso", "gdi", "ciso"];
+    fn por(&mut self, caminho: PathBuf, nome: &str, pasta: Option<&str>) {
+        const TODAS: [&str; 38] = ["z64", "n64", "v64", "sfc", "smc", "gba", "gb", "gbc", "nes", "md", "gen", "32x", "bin", "nds", "3ds", "cia", "cci", "cxi",
+            "nsp", "xci", "nup", "cue", "iso", "chd", "img", "rvz", "gcm", "wbfs", "cdi", "cso", "gdi", "ciso", "pkg", "wua", "wux", "wud", "vpk", "mdf"];
         let ext = caminho.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if TODAS.contains(&ext.as_str()) {
-            let mut f = fichas_do_nome(&caminho.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-            f.extend(fichas_do_nome(nome));
-            self.arquivos.push((caminho, ext, f));
+        if TODAS.contains(&ext.as_str()) && self.vistos.insert(normal(&caminho)) {
+            let mut nomes = vec![fichas_limpas(&caminho.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())];
+            if !nome.is_empty() { nomes.push(fichas_limpas(nome)) }
+            self.arquivos.push(Arquivo { caminho, ext, nomes, da_pasta: pasta.map(fichas_limpas) });
         }
     }
 
-    fn novo(candidatos: &[(String, PathBuf)], comuns: &[PathBuf]) -> Self {
+    /// `fora`: a pasta dos ports, que não é procurada (a cópia dentro dela é a de um port).
+    fn novo(candidatos: &[(String, PathBuf)], comuns: &[PathBuf], fora: &Path) -> Self {
         let mut i = Indice::default();
-        for (nome, caminho) in candidatos {
+        for (nome, caminho) in candidatos.iter().filter(|(_, c)| !dentro(c, fora)) {
             if caminho.is_file() {
-                i.por(caminho.clone(), nome);
-                if let Some(d) = caminho.parent() { i.pastas.push((d.to_path_buf(), fichas_do_nome(nome))) }
+                i.por(caminho.clone(), nome, None);
+                if let Some(d) = caminho.parent() { i.pastas.push((d.to_path_buf(), fichas_limpas(nome), "Biblioteca do Tungsten")) }
             } else {
-                i.pastas.push((caminho.clone(), fichas_do_nome(nome)));
+                i.pastas.push((caminho.clone(), fichas_limpas(nome), "Biblioteca do Tungsten"));
             }
         }
         for raiz in comuns {
-            for d in subpastas(raiz, 2, 200) {
+            for d in subpastas_sem(raiz, 2, 400, Some(fora)) {
+                let nome = d.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|_| d != *raiz);
                 for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                    i.por(e.path(), "");
+                    i.por(e.path(), "", nome.as_deref());
                 }
+                if let Some(n) = nome { i.pastas.push((d, fichas_limpas(&n), "Achada no seu PC")) }
             }
         }
         i
@@ -848,19 +1160,37 @@ impl Indice {
     /// A cópia para este port: (caminho, de onde veio).
     fn achar(&self, p: &rl::Port) -> Option<(PathBuf, String)> {
         let quer = distintivas(&p.jogo);
-        if quer.is_empty() {
+        let do_jogo = fichas_do_nome(&p.jogo);
+        let codigos: Vec<String> = p.codigos().iter().map(|c| so_codigo(c)).filter(|c| c.len() >= 5).collect();
+        let tem_codigo = |c: &Path| !codigos.is_empty() && c.file_name().is_some_and(|n| { let n = so_codigo(&n.to_string_lossy()); codigos.iter().any(|x| n.contains(x.as_str())) });
+        if quer.is_empty() && codigos.is_empty() {
             return None;
         }
         if p.quer_arquivo() {
-            let exts = extensoes(&p.plataforma);
-            if let Some((c, _, _)) = self.arquivos.iter().find(|(_, e, f)| exts.contains(&e.as_str()) && quer.iter().all(|q| f.contains(q))) {
+            let exts = extensoes_do_port(p);
+            // O código do jogo no nome vale mais que as palavras; o nome do arquivo, mais que o da
+            // pasta; e o .cue, mais que as faixas dele.
+            let mut achados: Vec<((u8, usize, usize), &PathBuf)> = self.arquivos.iter().filter_map(|a| {
+                let ordem = exts.iter().position(|e| *e == a.ext)?;
+                let pontos = if tem_codigo(&a.caminho) { (0, 0) } else {
+                    a.nomes.iter().filter_map(|n| sobra(n, &quer, &do_jogo)).min().map(|s| (1, s))
+                        .or_else(|| a.da_pasta.as_ref().and_then(|n| sobra(n, &quer, &do_jogo)).map(|s| (2, s)))?
+                };
+                Some(((pontos.0, pontos.1, ordem), &a.caminho))
+            }).collect();
+            achados.sort();
+            if let Some((_, c)) = achados.into_iter().find(|(_, c)| serve_ao_port(p, c)) {
                 return Some((c.clone(), "Achada no seu PC".into()));
             }
         }
-        if p.quer_pasta() && !p.contem.is_empty() {
-            for (d, _) in self.pastas.iter().filter(|(_, f)| quer.iter().all(|q| f.contains(q))) {
-                if p.confere_copia(d).is_ok() {
-                    return Some((d.clone(), "Biblioteca do Tungsten".into()));
+        if p.quer_pasta() && p.confere_pasta() {
+            let mut achadas: Vec<(usize, &PathBuf, &str)> = self.pastas.iter()
+                .filter_map(|(d, f, origem)| if tem_codigo(d) { Some((0, d, *origem)) } else { sobra(f, &quer, &do_jogo).map(|s| (s, d, *origem)) }).collect();
+            achadas.sort_by_key(|(s, _, _)| *s);
+            for (_, d, origem) in achadas {
+                // O programa do jogo pode estar numa pasta de dentro (`Jogo\bin\jogo.exe`).
+                if let Some(d) = d.ancestors().take(3).filter(|d| d.parent().is_some()).find(|d| serve_ao_port(p, d)) {
+                    return Some((d.to_path_buf(), origem.into()));
                 }
             }
         }
@@ -873,7 +1203,10 @@ impl Indice {
 fn http() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
+        // O catálogo tem vários MB: numa internet lenta, um minuto para tudo não chegava.
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .unwrap_or_default()
 }
@@ -898,28 +1231,37 @@ async fn release(c: &reqwest::Client, repo: &str) -> Option<(String, Manifesto)>
     None
 }
 
-/// A release mais nova (pré-release vale) com um pacote cujo nome contém `asset`:
-/// (tag, endereço, bytes).
+/// O pacote de Windows de uma release.
+struct PacotePronto {
+    tag: String,
+    nome: String,
+    url: String,
+    /// O SHA-256 que o GitHub dá para o arquivo; vazio nos mais antigos.
+    sha: String,
+}
+
+/// A release mais nova (pré-release vale) com um pacote cujo nome contém `asset`.
 /// `Err`: o GitHub não respondeu (limite de consultas, sem rede). `Ok(None)`: respondeu
 /// e não há pacote de Windows.
-async fn release_pronta(c: &reqwest::Client, repo: &str, asset: &str) -> Result<Option<(String, String, u64)>, ()> {
+async fn release_pronta(c: &reqwest::Client, repo: &str, asset: &str) -> Result<Option<PacotePronto>, ()> {
     if asset.is_empty() {
         return Ok(None);
     }
     let lista = texto(c, &format!("https://api.github.com/repos/{repo}/releases?per_page=5")).await.ok_or(())?;
     let lista: Vec<serde_json::Value> = serde_json::from_str(&lista).map_err(|_| ())?;
-    for r in lista.iter().filter(|r| !r["draft"].as_bool().unwrap_or(false)) {
-        let Some(tag) = r["tag_name"].as_str() else { continue };
-        let achado = r["assets"].as_array().into_iter().flatten().find(|a| {
+    Ok(lista.iter().filter(|r| !r["draft"].as_bool().unwrap_or(false)).find_map(|r| {
+        let tag = r["tag_name"].as_str()?;
+        let a = r["assets"].as_array().into_iter().flatten().find(|a| {
             let n = a["name"].as_str().unwrap_or("");
             n.contains(asset) && n.to_ascii_lowercase().ends_with(".zip")
-        });
-        if let Some(a) = achado {
-            let Some(url) = a["browser_download_url"].as_str() else { continue };
-            return Ok(Some((tag.to_string(), url.to_string(), a["size"].as_u64().unwrap_or(0))));
-        }
-    }
-    Ok(None)
+        })?;
+        Some(PacotePronto {
+            tag: tag.to_string(),
+            nome: a["name"].as_str()?.to_string(),
+            url: a["browser_download_url"].as_str()?.to_string(),
+            sha: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).unwrap_or("").to_ascii_lowercase(),
+        })
+    }))
 }
 
 /// A ROM (ou o disco) dentro da cópia: o próprio arquivo, ou o da pasta que casa com o jogo.
@@ -932,113 +1274,85 @@ fn arquivo_da_copia(copia: &Path, files: &[String], nome: &str) -> Option<PathBu
         .filter(|p| p.is_file() && p.file_name().is_some_and(|n| soltos.iter().any(|s| casa(s, &n.to_string_lossy()))))
         .collect();
     achados.sort();
-    achados.iter().find(|p| parece(&p.to_string_lossy(), nome)).or(achados.first()).cloned()
+    let do_nome = |p: &&PathBuf| p.file_name().is_some_and(|n| parece(&n.to_string_lossy(), nome));
+    // Uma pasta cheia de ROMs sem nenhuma com o nome do jogo: a primeira seria a de outro.
+    achados.iter().find(do_nome).or_else(|| achados.first().filter(|_| achados.len() == 1)).cloned()
 }
 
 /// Instala um port pronto: baixa o pacote de Windows da release, abre na pasta do port e
 /// prepara a cópia. Devolve a tag instalada.
-async fn instalar_pronto(repo: &str, m: &Manifesto, copia: &str, raiz: &Path, ev: &mpsc::UnboundedSender<Ev>) -> Result<String, String> {
+async fn instalar_pronto(repo: &str, m: &Manifesto, copia: &str, dir: &Path, obra: &Obra) -> Result<String, String> {
     let p = m.pronto.clone().unwrap_or_default();
-    let dir = raiz.join(nome_repo(repo));
-    let copia_ocarina = if m.ocarina() { ocarina::preparar(&dir, copia)? } else { None };
+    let copia_ocarina = if m.ocarina() { ocarina::preparar(dir, copia)? } else { None };
     let total = if m.ocarina() { 9 } else { 4 };
     let c = http();
-    let (tag, url, bytes) = match release_pronta(&c, repo, &p.asset).await {
+    let pacote = match release_pronta(&c, repo, &p.asset).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err("O projeto ainda não tem uma versão pronta para Windows.".into()),
         Err(()) => return Err("O GitHub não respondeu agora (limite de consultas por hora); tente de novo em alguns minutos.".into()),
     };
-    let _ = ev.send(Ev::Passo(repo.into(), 1, total, format!("Baixando o pacote {tag} ({} MB)", bytes.max(1) / 1_048_576)));
-    // O pacote pode passar de 100 MB: sem o limite de 60 s das consultas.
-    let grande = reqwest::Client::builder().user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"))).build().unwrap_or_default();
-    let dados = grande.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("não baixou o pacote: {e}"))?
-        .bytes().await.map_err(|e| format!("não baixou o pacote: {e}"))?;
-    let _ = ev.send(Ev::Passo(repo.into(), 2, total, "Abrindo o pacote".into()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("não deu para criar {}: {e}", dir.display()))?;
-    let destino = if m.ocarina() { dir.join(".instalador") } else { dir.clone() };
-    tokio::task::spawn_blocking(move || abrir_zip_plano(&dados, &destino)).await.map_err(|e| e.to_string())??;
+    obra.passo(1, total, format!("Baixando o pacote {}", pacote.tag));
+    std::fs::create_dir_all(dir).map_err(|e| format!("não deu para criar {}: {e}", dir.display()))?;
+    let destino = if m.ocarina() { dir.join(".instalador") } else { dir.to_path_buf() };
+    let baixado = rl::baixar_de(&pacote.url, &pacote.nome, &pacote.sha, &destino, obra).await?;
+    obra.passo(2, total, "Abrindo o pacote".into());
+    abrir_em(&baixado, &destino, obra).await?;
     if m.ocarina() {
-        ocarina::instalar(&dir, copia_ocarina.as_deref(), ev).await?;
-        return Ok(tag);
+        ocarina::instalar(dir, copia_ocarina.as_deref(), &obra.ev).await?;
+        return Ok(pacote.tag);
     }
-    let _ = ev.send(Ev::Passo(repo.into(), 3, 4, "Preparando a sua cópia".into()));
+    obra.passo(3, total, "Preparando a sua cópia".into());
     if p.copiar_rom {
-        let rom = arquivo_da_copia(Path::new(copia), &m.game.files, m.nome_busca(&m.title)).ok_or("Não achei a ROM dentro da cópia escolhida.")?;
-        let nome = rom.file_name().ok_or("ROM sem nome")?;
-        std::fs::copy(&rom, dir.join(nome)).map_err(|e| format!("não deu para copiar a ROM: {e}"))?;
+        let rom = arquivo_da_copia(Path::new(copia), &m.game.files, m.nome_busca(&m.title)).ok_or("Não achei a ROM deste jogo dentro da cópia escolhida: escolha o arquivo dela.")?;
+        let alvo = dir.join(rom.file_name().ok_or("ROM sem nome")?);
+        // A própria pasta do port pode ser a "cópia" escolhida: a ROM já está no lugar.
+        if !mesmo_caminho(&rom, &alvo) {
+            std::fs::copy(&rom, &alvo).map_err(|e| format!("não deu para copiar a ROM: {e}"))?;
+        }
     }
     if p.portatil {
         let _ = std::fs::write(dir.join("portable.txt"), b"");
     }
-    if jogaveis(&dir, m).is_empty() {
+    if jogaveis(dir, m).is_empty() {
         return Err(format!("O pacote abriu, mas não tem o executável {}.", p.exe));
     }
-    let _ = ev.send(Ev::Passo(repo.into(), 4, 4, "Pronto".into()));
-    Ok(tag)
+    obra.passo(4, total, "Pronto".into());
+    Ok(pacote.tag)
 }
 
-/// Abre um pacote de release. Se tudo estiver dentro de uma única pasta, ela sai; os
-/// pacotes "planos" (Ship of Harkinian, Zelda64Recomp...) abrem como estão.
-fn abrir_zip_plano(bytes: &[u8], destino: &Path) -> Result<(), String> {
-    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("pacote inválido: {e}"))?;
-    let nomes: Vec<(PathBuf, bool)> = (0..z.len()).filter_map(|i| z.by_index(i).ok().and_then(|f| Some((f.enclosed_name()?, f.is_dir())))).collect();
-    let topo = nomes.first().and_then(|(n, _)| n.components().next()).map(|c| c.as_os_str().to_owned());
-    // A entrada da própria pasta de cima (`Jogo-1.0/`, que muitos zipadores gravam) não
-    // impede de tirá-la; um arquivo solto na raiz, sim.
-    let tirar = topo.as_ref().is_some_and(|t| nomes.iter().all(|(n, pasta)| (*pasta || n.components().count() > 1) && n.components().next().map(|c| c.as_os_str()) == Some(t.as_os_str())));
-    for i in 0..z.len() {
-        let mut f = z.by_index(i).map_err(|e| e.to_string())?;
-        let Some(nome) = f.enclosed_name() else { continue };
-        let resto: PathBuf = if tirar { nome.components().skip(1).collect() } else { nome };
-        if resto.as_os_str().is_empty() {
-            continue;
-        }
-        let alvo = destino.join(resto);
-        if f.is_dir() {
-            std::fs::create_dir_all(&alvo).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(d) = alvo.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-            }
-            let mut saida = std::fs::File::create(&alvo).map_err(|e| format!("{}: {e}", alvo.display()))?;
-            std::io::copy(&mut f, &mut saida).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+/// Abre um pacote baixado em `destino` (a pasta única de cima sai) e apaga o arquivo.
+async fn abrir_em(arquivo: &Path, destino: &Path, obra: &Obra) -> Result<(), String> {
+    let (a, d, o) = (arquivo.to_path_buf(), destino.to_path_buf(), obra.clone());
+    let r = tokio::task::spawn_blocking(move || rl::abrir_pacote(&a, &d, &[], &[], &o)).await.map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(destino.join(".baixando"));
+    r.map(|_| ())
+}
+
+/// Um commit de 40 letras é sempre o mesmo código; um nome (`main`, `v1`) pode mudar.
+fn commit(referencia: &str) -> bool {
+    referencia.len() == 40 && referencia.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Baixa o zip do código (`archive/<ref>.zip`) e abre em `destino`, sem a pasta de cima.
-async fn baixar_codigo(c: &reqwest::Client, repo: &str, referencia: &str, destino: &Path) -> Result<(), String> {
+/// `partilhada`: uma fonte extra, que vários ports usam na mesma pasta, cada um na versão que pede
+/// — a de outro port sai antes, senão ficavam arquivos das duas misturados.
+async fn baixar_codigo(repo: &str, referencia: &str, destino: &Path, partilhada: bool, obra: &Obra) -> Result<(), String> {
     if destino.join(".git").exists() {
         return Ok(());
     }
+    let (marca, desta) = (destino.join(".vitrine-fonte"), format!("{repo}@{referencia}"));
+    if partilhada {
+        match std::fs::read_to_string(&marca) {
+            Ok(t) if t == desta && commit(referencia) => return Ok(()),
+            Ok(t) if t != desta => { let _ = std::fs::remove_dir_all(destino); }
+            _ => {}
+        }
+    }
     let url = format!("https://github.com/{repo}/archive/{referencia}.zip");
-    let bytes = c.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("não baixou {repo}: {e}"))?;
-    let bytes = bytes.bytes().await.map_err(|e| format!("não baixou {repo}: {e}"))?;
-    let destino = destino.to_path_buf();
-    tokio::task::spawn_blocking(move || abrir_zip(&bytes, &destino)).await.map_err(|e| e.to_string())?
-}
-
-fn abrir_zip(bytes: &[u8], destino: &Path) -> Result<(), String> {
-    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("zip inválido: {e}"))?;
-    for i in 0..z.len() {
-        let mut f = z.by_index(i).map_err(|e| e.to_string())?;
-        let Some(nome) = f.enclosed_name() else { continue };
-        // Tira a pasta de cima (`repo-tag/`).
-        let resto: PathBuf = nome.components().skip(1).collect();
-        if resto.as_os_str().is_empty() {
-            continue;
-        }
-        let alvo = destino.join(resto);
-        if f.is_dir() {
-            std::fs::create_dir_all(&alvo).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(d) = alvo.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-            }
-            let mut saida = std::fs::File::create(&alvo).map_err(|e| format!("{}: {e}", alvo.display()))?;
-            std::io::copy(&mut f, &mut saida).map_err(|e| e.to_string())?;
-        }
+    let baixado = rl::baixar_de(&url, "codigo.zip", "", destino, obra).await.map_err(|e| format!("{repo}: {e}"))?;
+    abrir_em(&baixado, destino, obra).await.map_err(|e| format!("{repo}: {e}"))?;
+    if partilhada {
+        let _ = std::fs::write(&marca, desta);
     }
     Ok(())
 }
@@ -1056,6 +1370,98 @@ pub(crate) async fn proxima_linha<R: tokio::io::AsyncBufRead + Unpin>(leitor: &m
             Some(String::from_utf8_lossy(&buf[..fim]).into_owned())
         }
     }
+}
+
+/// Espera os leitores da saída de um processo que já terminou. A saída pode ficar aberta para
+/// sempre na mão de um filho dele (o servidor do MSBuild): cinco segundos bastam para o que faltava
+/// ler, a menos que `ainda` diga que o trabalho continua noutro processo.
+async fn esperar_saida(a: tokio::task::JoinHandle<()>, b: tokio::task::JoinHandle<()>, ainda: impl Fn() -> bool) {
+    let inicio = std::time::Instant::now();
+    while !(a.is_finished() && b.is_finished()) {
+        if inicio.elapsed().as_secs() >= 5 && !ainda() {
+            a.abort();
+            b.abort();
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Uma instalação em curso, para quem trabalha nela: diz o andamento e sabe se foi cancelada. As
+/// etapas que mexem em arquivos rodam em outro fio, que abortar a tarefa não para.
+#[derive(Clone)]
+struct Obra {
+    chave: String,
+    ev: mpsc::UnboundedSender<Ev>,
+    parar: Arc<AtomicBool>,
+    dito: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+impl Obra {
+    fn nova(chave: &str, ev: &mpsc::UnboundedSender<Ev>) -> Obra {
+        Obra { chave: chave.into(), ev: ev.clone(), parar: Default::default(), dito: Default::default() }
+    }
+    fn parou(&self) -> bool {
+        self.parar.load(Ordering::Acquire)
+    }
+    fn manda(&self, e: Ev) {
+        if !self.parou() { let _ = self.ev.send(e); }
+    }
+    fn diz(&self, f: f32, texto: String) {
+        self.manda(Ev::Fracao(self.chave.clone(), f, texto));
+    }
+    /// Para as etapas que dizem o andamento milhares de vezes: no máximo duas ou três por segundo.
+    fn diz_as_vezes(&self, f: f32, texto: impl FnOnce() -> String) {
+        let mut d = self.dito.lock().unwrap_or_else(|e| e.into_inner());
+        if d.is_none_or(|t| t.elapsed().as_millis() >= 400) {
+            *d = Some(std::time::Instant::now());
+            drop(d);
+            self.diz(f, texto());
+        }
+    }
+    fn passo(&self, n: u32, t: u32, texto: String) {
+        self.manda(Ev::Passo(self.chave.clone(), n, t, texto));
+    }
+    /// O processo que o cancelamento encerra. Cancelado enquanto ele nascia: encerrado já.
+    fn processo(&self, pid: u32) {
+        if self.parou() { encerrar(pid) } else { let _ = self.ev.send(Ev::Processo(self.chave.clone(), pid)); }
+    }
+    /// O processo terminou: o número dele pode passar a ser de outro programa, que o cancelamento
+    /// não pode encerrar.
+    fn sem_processo(&self) {
+        let _ = self.ev.send(Ev::Processo(self.chave.clone(), 0));
+    }
+}
+
+/// A árvore inteira: o setup abre compiladores e instaladores.
+fn encerrar(pid: u32) {
+    let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags_ok().status();
+}
+
+/// Uma instalação em curso, para quem a cancela.
+struct Tarefa {
+    abortar: tokio::task::AbortHandle,
+    parar: Arc<AtomicBool>,
+    dir: PathBuf,
+}
+
+/// Depois de um cancelamento: espera a etapa que ainda mexe nos arquivos largar a pasta e tira o que
+/// ficou pela metade (um pacote de vários GB). A resposta vira `true` quando acabou.
+fn limpar_cancelada(t: Tarefa) -> Arc<AtomicBool> {
+    let livre = Arc::new(AtomicBool::new(false));
+    let (dir, obra, fim) = (t.dir, Arc::downgrade(&t.parar), livre.clone());
+    drop(t.parar);
+    std::thread::spawn(move || {
+        let inicio = std::time::Instant::now();
+        while obra.strong_count() > 0 && inicio.elapsed().as_secs() < 600 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        for d in [".baixando", ".abrindo", ".vitrine-tmp"] {
+            let _ = std::fs::remove_dir_all(dir.join(d));
+        }
+        fim.store(true, Ordering::Release);
+    });
+    livre
 }
 
 /* ------------------------------------------------------------- o laço */
@@ -1109,7 +1515,16 @@ struct Mundo {
     /// O processo de cada build em curso.
     builds: HashMap<String, u32>,
     /// Permite cancelar também o download, antes de existir um processo de setup.
-    tarefas: HashMap<String, tokio::task::AbortHandle>,
+    tarefas: HashMap<String, Tarefa>,
+    /// As canceladas que ainda estão largando a pasta: `true` quando largaram.
+    encerrando: HashMap<String, Arc<AtomicBool>>,
+    /// O que cada catálogo tem a dizer (sem conexão, limite do GitHub).
+    aviso_itens: String,
+    aviso_ports: String,
+    /// Cópias que chegaram antes de o serviço saber de que port são.
+    chegaram: Vec<(String, PathBuf)>,
+    /// O primeiro `Carregar` já disse onde os ports ficam.
+    carregado: bool,
     ev: mpsc::UnboundedSender<Ev>,
     /// Os ports do catálogo do RecompLauncher.
     ports: Vec<rl::Port>,
@@ -1120,17 +1535,29 @@ struct Mundo {
 enum Ev {
     Passo(String, u32, u32, String),
     Linha(String, String),
-    Fim(String, Result<(), String>),
+    /// `Ok`: instalado, com o que a pessoa ainda precisa saber (ou vazio).
+    Fim(String, Result<String, String>),
+    /// O processo da instalação; zero: terminou.
     Processo(String, u32),
-    Catalogo(Vec<Item>, String),
+    Catalogo(Vec<Item>, Colheita),
     /// O andamento de 0 a 1 e o que está sendo feito.
     Fracao(String, f32, String),
     /// O catálogo do RecompLauncher chegou (ou não: `None`).
     Ports(Option<Vec<rl::Port>>),
 }
 
+/// Como foi a ida ao GitHub.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Colheita {
+    Inteira,
+    /// Tantos jogos não responderam (o limite de consultas).
+    Parcial(usize),
+    SemRede,
+}
+
 impl Mundo {
     fn publicar(&mut self) {
+        self.r.aviso = [self.aviso_itens.as_str(), self.aviso_ports.as_str()].into_iter().filter(|a| !a.is_empty()).collect::<Vec<_>>().join(" ");
         let mut g = self.partilha.retrato.lock().unwrap_or_else(|e| e.into_inner());
         *g = self.r.clone();
         drop(g);
@@ -1165,6 +1592,8 @@ impl Mundo {
             aviso: p.nota.clone(),
             passos: p.passos.clone(),
             precisa_copia: p.precisa_copia(),
+            aceites: p.aceites(),
+            joga_com_copia: !p.fora && p.joga_com_copia(),
             situacao_port: match (p.arquivado, p.situacao.as_str()) {
                 (true, _) => "Projeto arquivado".into(),
                 (_, "ended") => "Projeto encerrado".into(),
@@ -1184,23 +1613,29 @@ impl Mundo {
             l.motivo = motivo.into();
         }
         // O disco só é lido para quem já foi instalado ou teve a cópia escolhida.
-        if instalados.contains(&p.id.to_lowercase()) {
-            let e = ler_estado(&p.id);
-            l.construido = e.construido.clone();
-            l.jogar = e.jogar.iter().filter(|j| Path::new(j).is_file() && !rl::e_instalador(Path::new(j))).map(|j| (p.nome.clone(), j.clone())).collect();
-            if !l.jogar.is_empty() {
-                let dir = pasta_do_port(&self.raiz, &p.id, &e.jogar);
-                // O jogo que o instalador do projeto pôs em outra pasta não deixa rastro nesta.
-                let fora = rl::so_por_rastro(p) && !e.jogar.iter().any(|j| Path::new(j).starts_with(&dir));
-                l.falta_jogo = !fora && rl::falta_jogo(p, &dir, e.jogo_visto, e.instalado_em);
-                if !fora && !l.falta_jogo && !e.jogo_visto && rl::so_por_rastro(p) && e.instalado_em > 0 && dir.is_dir() {
-                    gravar_estado(&p.id, &Estado { jogo_visto: true, ..e.clone() });
-                }
-                l.espera_arquivos = l.falta_jogo && rl::pasta_de_espera(&dir).is_some();
+        let e = if instalados.contains(&p.id.to_lowercase()) { ler_estado(&p.id) } else { Estado::default() };
+        let dir = pasta_do_port(&self.raiz, &p.id, &e.jogar);
+        l.construido = e.construido.clone();
+        l.jogar = e.jogar.iter().filter(|j| Path::new(j).is_file() && !rl::e_instalador(Path::new(j))).map(|j| (p.nome.clone(), j.clone())).collect();
+        if !l.jogar.is_empty() {
+            // O jogo que o instalador do projeto pôs em outra pasta não deixa rastro nesta.
+            let fora = rl::so_por_rastro(p) && !e.jogar.iter().any(|j| dentro(Path::new(j), &dir));
+            l.falta_jogo = !fora && rl::falta_jogo(p, &dir, e.jogo_visto, e.instalado_em);
+            let visto = !fora && !l.falta_jogo && !e.jogo_visto && rl::so_por_rastro(p) && e.instalado_em > 0 && dir.is_dir();
+            if visto || (e.nome.is_empty() && !p.fora) {
+                mudar_estado(&p.id, |e| {
+                    e.jogo_visto |= visto;
+                    if !p.fora { e.identificar(p) }
+                });
             }
-            if !e.jogo.is_empty() && Path::new(&e.jogo).exists() {
-                l.copia = e.jogo;
+            l.espera_arquivos = l.falta_jogo && rl::pasta_de_espera(&dir).is_some();
+        }
+        if !e.jogo.is_empty() {
+            if Path::new(&e.jogo).exists() {
+                l.copia = e.jogo.clone();
                 l.origem = "Você escolheu".into();
+            } else {
+                l.copia_sumiu = e.jogo.clone();
             }
         }
         /* A CÓPIA É PROCURADA PARA TODO PORT, e não só para os que a recebem do Tungsten.
@@ -1212,6 +1647,11 @@ impl Mundo {
                 l.copia = c.to_string_lossy().into_owned();
                 l.origem = origem;
             }
+        }
+        if !l.copia.is_empty() && l.precisa_copia {
+            let copias = copias_de(p, &l.copia, &e);
+            l.falta_arquivo = p.falta(&copias, &dir);
+            l.arquivos = p.outros_arquivos(&copias);
         }
         l
     }
@@ -1227,6 +1667,9 @@ impl Mundo {
         let comuns = pastas_comuns(&[self.raiz.parent().map(Path::to_path_buf).unwrap_or_default()]);
         let antes = std::mem::take(&mut self.r.jogos);
         let em_curso: HashMap<&str, &Linha> = antes.iter().filter(|l| l.construindo).map(|l| (l.chave.as_str(), l)).collect();
+        // O motivo de uma falha fica na linha até a próxima tentativa: a chegada do catálogo, segundos
+        // depois, o apagava antes de a pessoa ler.
+        let falhas: HashMap<&str, &Linha> = antes.iter().filter(|l| !l.erro.is_empty()).map(|l| (l.chave.as_str(), l)).collect();
         // O que o catálogo do RecompLauncher sabe dos ports que já estavam na aba: a capa e os números.
         let por_repo: HashMap<String, &rl::Port> = self.ports.iter().map(|p| (p.repo.to_lowercase(), p)).collect();
         let mut linhas = Vec::new();
@@ -1254,7 +1697,7 @@ impl Mundo {
                 l.precisa = m.game.name.clone();
                 l.sem_windows = !m.instalavel(it.sem_pacote);
                 l.situacao_port = m.pronto.as_ref().map(|p| p.situacao.clone()).unwrap_or_default();
-                let dir = self.raiz.join(nome_repo(&l.repo));
+                let dir = pasta_propria(&self.raiz, nome_repo(&l.repo), &e.jogar);
                 l.instalador_ocarina = m.ocarina();
                 l.precisa_copia = m.precisa_copia() && !(m.ocarina() && ocarina::preparado(&dir));
                 l.jogar = jogaveis(&dir, m);
@@ -1262,10 +1705,11 @@ impl Mundo {
                 if !e.jogo.is_empty() && Path::new(&e.jogo).exists() {
                     l.copia = e.jogo.clone();
                     l.origem = "Você escolheu".into();
-                } else if let Some((d, origem)) = achar(m, m.nome_busca(&l.titulo), candidatos, &steam, &comuns) {
+                } else if let Some((d, origem)) = achar(m, m.nome_busca(&l.titulo), candidatos, &steam, &comuns, &self.raiz) {
                     l.copia = d.to_string_lossy().into_owned();
                     l.origem = origem;
                 }
+                if !e.jogo.is_empty() && !Path::new(&e.jogo).exists() { l.copia_sumiu = e.jogo.clone() }
             }
             if let Some(p) = por_repo.get(&l.repo.to_lowercase()) {
                 l.capa = p.capa.clone();
@@ -1291,9 +1735,13 @@ impl Mundo {
             let nossos: std::collections::HashSet<String> = self.itens.iter().map(|i| i.entrada.repo.to_lowercase()).collect();
             let instalados: std::collections::HashSet<String> = std::fs::read_dir(pasta().join("estado")).into_iter().flatten().flatten()
                 .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(str::to_lowercase)).collect();
-            let indice = Indice::novo(candidatos, &comuns);
+            let indice = Indice::novo(candidatos, &comuns, &self.raiz);
             let mut vistos = std::collections::HashSet::new();
-            for p in self.ports.iter().filter(|p| !nossos.contains(&p.repo.to_lowercase())) {
+            // O mesmo projeto pode entrar na lista da própria aba depois de instalado por aqui: a
+            // linha instalada continua.
+            let instalado_aqui = |p: &rl::Port| instalados.contains(&p.id.to_lowercase()) && ler_estado(&p.id).instalado()
+                && !self.itens.iter().any(|i| nome_repo(&i.entrada.repo).eq_ignore_ascii_case(&p.id));
+            for p in self.ports.iter().filter(|p| !nossos.contains(&p.repo.to_lowercase()) || instalado_aqui(p)) {
                 if !vistos.insert(p.id.as_str()) { continue }
                 let mut l = self.linha_do_port(p, &instalados, &indice);
                 if let Some(a) = em_curso.get(p.id.as_str()) {
@@ -1306,6 +1754,9 @@ impl Mundo {
             }
         }
         for l in &mut linhas {
+            if let Some(a) = falhas.get(l.chave.as_str()).filter(|a| !(a.erro.starts_with("Falta a cópia") && a.copia != l.copia)) {
+                l.erro = a.erro.clone();
+            }
             l.busca = format!("{} {} {} {}", l.titulo, l.jogo, l.plataforma, l.autor).to_lowercase();
         }
         // Instalados primeiro; depois os mais conhecidos (as estrelas do projeto) e o nome.
@@ -1314,71 +1765,108 @@ impl Mundo {
         self.r.raiz = self.raiz.to_string_lossy().into_owned();
     }
 
+    fn falhou(&mut self, chave: &str, erro: String) {
+        if let Some(l) = self.linha(chave) { l.erro = erro }
+        self.publicar();
+    }
+
+    /// A linha passa a "instalando".
+    fn comecou(&mut self, chave: &str, total: u32, fracao: Option<f32>, etapa: &str) {
+        if let Some(l) = self.linha(chave) {
+            l.construindo = true;
+            l.passo = (0, total);
+            l.fracao = fracao;
+            l.etapa = etapa.into();
+            l.erro.clear();
+        }
+        self.publicar();
+    }
+
+    /// Põe a instalação a andar, com o que o cancelamento precisa.
+    fn lancar<T>(&mut self, chave: String, dir: PathBuf, obra: Obra, tarefa: T)
+    where T: std::future::Future<Output = Result<String, String>> + Send + 'static {
+        let (ev, parar, k) = (self.ev.clone(), obra.parar.clone(), chave.clone());
+        let mao = tokio::spawn(async move {
+            let r = tarefa.await;
+            drop(obra);
+            let _ = ev.send(Ev::Fim(k, r));
+        });
+        self.tarefas.insert(chave, Tarefa { abortar: mao.abort_handle(), parar, dir });
+    }
+
+    fn cancelar(&mut self, chave: &str) {
+        // Terminou agora mesmo: o fim dela já vem a caminho, e "cancelada" seria mentira.
+        if self.tarefas.get(chave).is_some_and(|t| t.abortar.is_finished()) {
+            return;
+        }
+        let tarefa = self.tarefas.remove(chave);
+        if let Some(t) = &tarefa { t.parar.store(true, Ordering::Release) }
+        if let Some(pid) = self.builds.remove(chave) { encerrar(pid) }
+        if let Some(t) = tarefa {
+            t.abortar.abort();
+            self.encerrando.insert(chave.to_string(), limpar_cancelada(t));
+        }
+        if let Some(l) = self.linha(chave) {
+            l.construindo = false;
+            l.fracao = None;
+            l.erro = rl::PAROU.into();
+        }
+        self.publicar();
+    }
+
     fn construir(&mut self, repo: String) {
         if self.tarefas.contains_key(&repo) || self.linha(&repo).is_some_and(|l| l.construindo) {
             return;
         }
+        self.encerrando.retain(|_, livre| !livre.load(Ordering::Acquire));
+        if self.encerrando.contains_key(&repo) {
+            return self.falhou(&repo, "A instalação cancelada ainda está largando os arquivos. Tente de novo em alguns segundos.".into());
+        }
         let Some(it) = self.itens.iter().find(|i| i.entrada.repo == repo).cloned() else { return self.construir_port(repo) };
         let Some(m) = it.manifesto.clone() else { return };
         let copia = self.linha(&repo).map(|l| l.copia.clone()).unwrap_or_default();
-        if m.pronto.is_some() {
-            let precisa_copia = m.precisa_copia() && !(m.ocarina() && ocarina::preparado(&self.raiz.join(nome_repo(&repo))));
-            if !m.instalavel(it.sem_pacote) || (precisa_copia && copia.is_empty()) {
-                if let Some(l) = self.linha(&repo) {
-                    l.erro = if copia.is_empty() { format!("Falta a cópia: {}.", m.game.name) } else { "Ainda não há versão pronta para Windows.".into() };
-                }
-                self.publicar();
-                return;
-            }
-            if let Some(l) = self.linha(&repo) {
-                l.construindo = true;
-                l.passo = (0, if m.ocarina() { 9 } else { 4 });
-                l.etapa = "Procurando o pacote para Windows".into();
-                l.erro.clear();
-            }
-            self.publicar();
-            let (raiz, ev) = (self.raiz.clone(), self.ev.clone());
-            let chave = repo.clone();
-            let tarefa = tokio::spawn(async move {
-                let r = instalar_pronto(&repo, &m, &copia, &raiz, &ev).await;
-                let r = r.map(|tag| {
-                    let dir = raiz.join(nome_repo(&repo));
-                    let jogar: Vec<String> = jogaveis(&dir, &m).into_iter().map(|a| a.1).collect();
-                    gravar_estado(&repo, &Estado { jogo: copia, construido: tag, jogar, instalado_em: agora(), jogo_visto: false });
-                });
-                let _ = ev.send(Ev::Fim(repo, r));
+        let dir = pasta_propria(&self.raiz, nome_repo(&repo), &ler_estado(&repo).jogar);
+        let obra = Obra::nova(&repo, &self.ev);
+        let guarda = |dir: &Path, m: &Manifesto, repo: &str, copia: String, tag: String| {
+            let jogar: Vec<String> = jogaveis(dir, m).into_iter().map(|a| a.1).collect();
+            mudar_estado(repo, |e| {
+                // Só quando há cópia: a atualização sem ela não apaga a que a pessoa escolheu.
+                if !copia.is_empty() && !Path::new(&e.jogo).exists() { e.jogo = copia }
+                e.construido = tag;
+                e.jogar = jogar;
+                e.instalado_em = agora();
             });
-            self.tarefas.insert(chave, tarefa.abort_handle());
-            return;
+        };
+        if m.pronto.is_some() {
+            let precisa_copia = m.precisa_copia() && !(m.ocarina() && ocarina::preparado(&dir));
+            if !m.instalavel(it.sem_pacote) {
+                return self.falhou(&repo, "Ainda não há versão pronta para Windows.".into());
+            }
+            if precisa_copia && copia.is_empty() {
+                return self.falhou(&repo, format!("Falta a cópia: {}.", m.game.name));
+            }
+            self.comecou(&repo, if m.ocarina() { 9 } else { 4 }, None, "Procurando o pacote para Windows");
+            let (chave, d, o) = (repo.clone(), dir.clone(), obra.clone());
+            return self.lancar(chave, dir, obra, async move {
+                let tag = instalar_pronto(&repo, &m, &copia, &d, &o).await?;
+                guarda(&d, &m, &repo, copia, tag);
+                Ok(String::new())
+            });
         }
         let Some(comando) = m.comando().cloned() else { return };
         if copia.is_empty() {
-            if let Some(l) = self.linha(&repo) {
-                l.erro = format!("Falta a cópia: {}.", m.game.name);
-            }
-            self.publicar();
-            return;
+            return self.falhou(&repo, format!("Falta a cópia: {}.", m.game.name));
         }
         let jogo = if Path::new(&copia).is_file() { Path::new(&copia).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or(copia.clone()) } else { copia.clone() };
-        if let Some(l) = self.linha(&repo) {
-            l.construindo = true;
-            l.passo = (0, 0);
-            l.etapa = "Baixando o código do port".into();
-            l.erro.clear();
-        }
-        self.publicar();
-        let (raiz, ev, tag, escolhas) = (self.raiz.clone(), self.ev.clone(), if it.tag.is_empty() { "main".to_string() } else { it.tag.clone() }, m.escolhas());
-        let chave = repo.clone();
-        let tarefa = tokio::spawn(async move {
-            let r = construir(&repo, &tag, &m, &comando, &jogo, &escolhas, &raiz, &ev).await;
-            if r.is_ok() {
-                let dir = raiz.join(nome_repo(&repo));
-                let jogar: Vec<String> = jogaveis(&dir, &m).into_iter().map(|a| a.1).collect();
-                gravar_estado(&repo, &Estado { jogo: copia, construido: tag, jogar, instalado_em: agora(), jogo_visto: false });
-            }
-            let _ = ev.send(Ev::Fim(repo, r));
+        self.comecou(&repo, 0, None, "Baixando o código do port");
+        // `HEAD` é o ramo principal, chame-se ele `main` ou `master`.
+        let (raiz, tag, escolhas) = (self.raiz.clone(), if it.tag.is_empty() { "HEAD".to_string() } else { it.tag.clone() }, m.escolhas());
+        let (chave, d, o) = (repo.clone(), dir.clone(), obra.clone());
+        self.lancar(chave, dir, obra, async move {
+            construir(&repo, &tag, &m, &comando, &jogo, &escolhas, &raiz, &d, &o).await?;
+            guarda(&d, &m, &repo, copia, tag);
+            Ok(String::new())
         });
-        self.tarefas.insert(chave, tarefa.abort_handle());
     }
 }
 
@@ -1386,87 +1874,162 @@ impl Mundo {
     /// Instala um port do catálogo do RecompLauncher.
     fn construir_port(&mut self, chave: String) {
         let Some(p) = self.ports.iter().find(|p| p.id == chave).cloned() else { return };
+        if let rl::Modo::Fora(motivo) = p.modo() {
+            return self.falhou(&chave, format!("{motivo}."));
+        }
+        let e = ler_estado(&p.id);
         let copia = self.linha(&chave).map(|l| l.copia.clone()).unwrap_or_default();
-        let falta = match p.modo() {
-            rl::Modo::Fora(motivo) => Some(format!("{motivo}.")),
-            _ if p.precisa_copia() && copia.is_empty() => Some(format!("Falta a cópia: {}.", p.pede())),
-            _ => None,
-        };
-        if let Some(erro) = falta {
-            if let Some(l) = self.linha(&chave) { l.erro = erro }
-            return self.publicar();
-        }
-        if let Some(l) = self.linha(&chave) {
-            l.construindo = true;
-            l.passo = (0, 0);
-            l.fracao = Some(0.0);
-            l.etapa = "Procurando o pacote para Windows".into();
-            l.erro.clear();
-        }
-        self.publicar();
-        let (raiz, ev) = (self.raiz.clone(), self.ev.clone());
-        let k = chave.clone();
-        let tarefa = tokio::spawn(async move {
+        let copias = copias_de(&p, &copia, &e);
+        let dir = pasta_propria(&self.raiz, &p.id, &e.jogar);
+        let onde = pasta_do_port(&self.raiz, &p.id, &e.jogar);
+        self.comecou(&chave, 0, Some(0.0), "Procurando o pacote para Windows");
+        let obra = Obra::nova(&chave, &self.ev);
+        let (d, o) = (dir.clone(), obra.clone());
+        self.lancar(chave, dir, obra, async move {
             // Já está na pasta, nesta versão, e só falta o jogo: põe a cópia no lugar sem baixar de novo.
-            let e = ler_estado(&p.id);
-            let onde = pasta_do_port(&raiz, &p.id, &e.jogar);
-            let dir = raiz.join(&p.id);
             let so_o_jogo = e.construido == p.tag && !e.jogar.is_empty() && e.jogar.iter().all(|j| Path::new(j).is_file()) && rl::falta_jogo(&p, &onde, e.jogo_visto, e.instalado_em);
-            let r = if so_o_jogo {
-                rl::preparar_jogo(&p, &copia, &onde, &k, &ev).await.map(|()| gravar_estado(&p.id, &Estado { jogo: copia, ..e }))
-            } else {
-                rl::instalar(&p, &copia, &dir, &k, &ev).await.map(|f| gravar_estado(&p.id, &Estado { jogo: copia, construido: f.tag, jogar: f.jogar, instalado_em: agora(), jogo_visto: e.jogo_visto }))
-            };
-            let _ = ev.send(Ev::Fim(k, r));
+            let copia_boa = |e: &mut Estado| if !copia.is_empty() && !Path::new(&e.jogo).exists() { e.jogo = copia.clone() };
+            if so_o_jogo {
+                rl::preparar_jogo(&p, &copias, &onde, &o).await?;
+                mudar_estado(&p.id, copia_boa);
+                return Ok(String::new());
+            }
+            let feito = rl::instalar(&p, &copias, &d, e.instalado() && d.is_dir(), &o).await?;
+            if let Some(j) = feito.jogar.first() { refazer_args(&p, j) }
+            mudar_estado(&p.id, |e| {
+                copia_boa(e);
+                e.construido = feito.tag;
+                e.jogar = feito.jogar;
+                e.instalado_em = agora();
+                e.identificar(&p);
+            });
+            Ok(feito.aviso)
         });
-        self.tarefas.insert(chave, tarefa.abort_handle());
     }
 
-    /// A pessoa disse onde está a cópia de um port do catálogo (ou, num port com
-    /// instalador próprio, onde ele pôs o jogo). Devolve o erro para a linha.
-    fn caminho_do_port(&mut self, p: &rl::Port, caminho: &str) -> String {
-        let dir = self.raiz.join(&p.id);
-        if p.modo() == rl::Modo::Instalador && !p.precisa_copia() {
-            if !Path::new(caminho).exists() {
-                return "Esse caminho não existe.".into();
-            }
-            return match rl::adotar(p, &dir, caminho) {
-                Some(f) => { gravar_estado(&p.id, &Estado { jogo: caminho.into(), construido: f.tag, jogar: f.jogar, instalado_em: agora(), jogo_visto: true }); String::new() }
-                // Não é onde o jogo foi instalado: é a cópia, para o instalador do projeto.
-                None if p.confere_copia(Path::new(caminho)).is_ok() && Path::new(caminho).is_file() => {
-                    let mut e = ler_estado(&p.id);
-                    e.jogo = caminho.to_string();
-                    gravar_estado(&p.id, &e);
-                    String::new()
-                }
-                None => format!("Não achei {} nessa pasta.", if p.depois.is_empty() { "o jogo" } else { &p.depois }),
-            };
+    /// A pessoa disse onde está a cópia de um port do catálogo (ou outro arquivo que ele pede; ou,
+    /// num port com instalador próprio, onde ele pôs o jogo). Devolve o erro para a linha: o que
+    /// não serve não entra no lugar do que já servia.
+    /// `so_copia`: veio das fontes, e um programa ali dentro não é o port instalado.
+    fn caminho_do_port(&mut self, p: &rl::Port, caminho: &str, so_copia: bool) -> String {
+        let c = Path::new(caminho);
+        if !c.exists() {
+            return "Esse caminho não existe.".into();
         }
-        let mut e = ler_estado(&p.id);
-        e.jogo = caminho.to_string();
-        gravar_estado(&p.id, &e);
-        p.confere_copia(Path::new(caminho)).err().unwrap_or_default()
+        let e = ler_estado(&p.id);
+        let dir = pasta_do_port(&self.raiz, &p.id, &e.jogar);
+        let copia = Some(e.jogo.as_str()).filter(|j| Path::new(j).exists()).unwrap_or_default();
+        let copias = copias_de(p, copia, &e);
+        let e_programa = c.is_file() && c.extension().is_some_and(|x| ["exe", "bat", "cmd"].iter().any(|y| x.eq_ignore_ascii_case(y)));
+        let recebe = p.recebe(c, &copias, &dir);
+        // Um instalador próprio põe o jogo onde a pessoa escolher; e o jogo pode ter mudado de pasta.
+        let pode_adotar = !so_copia && (p.modo() == rl::Modo::Instalador || p.fora || !e.construido.is_empty());
+        let e_a_copia = recebe.is_ok() && !e_programa && (c.is_file() || p.confere_pasta());
+        if pode_adotar && !e_a_copia {
+            if let Some(f) = rl::adotar(p, &dir, caminho) {
+                mudar_estado(&p.id, |e| {
+                    if e.construido.is_empty() { e.construido = f.tag }
+                    e.jogar = f.jogar;
+                    e.instalado_em = agora();
+                    e.jogo_visto = true;
+                    if !p.fora { e.identificar(p) }
+                });
+                return String::new();
+            }
+        }
+        match recebe {
+            Ok(id) if !e_programa => {
+                mudar_estado(&p.id, |e| if id == p.id_da_copia() { e.jogo = caminho.to_string() } else { e.arquivos.insert(id.clone(), caminho.to_string()); });
+                if e.instalado() {
+                    let e = ler_estado(&p.id);
+                    rl::trocar_copia(p, &copias_de(p, &e.jogo, &e), &dir, &e.jogar);
+                    if p.pede_sozinho() && rl::pasta_de_espera(&dir).is_none() { rl::dar_para_colar(&e.jogar, &e.jogo) }
+                }
+                String::new()
+            }
+            _ if p.modo() == rl::Modo::Instalador => format!("Não achei {} aí.", if p.depois.is_empty() { "o jogo instalado, nem uma cópia que sirva," } else { &p.depois }),
+            Err(erro) => erro,
+            Ok(_) => "Isso é um programa, não a cópia do jogo.".into(),
+        }
+    }
+
+    /// O mesmo, para os ports da própria aba.
+    fn caminho_do_item(&mut self, repo: &str, caminho: &str) -> String {
+        let c = Path::new(caminho);
+        if !c.exists() {
+            return "Esse caminho não existe.".into();
+        }
+        if let Some(m) = self.itens.iter().find(|i| i.entrada.repo == repo).and_then(|i| i.manifesto.as_ref()) {
+            let files = &m.game.files;
+            let dir = if c.is_file() { c.parent().unwrap_or(c) } else { c };
+            if m.ocarina() {
+                if let Err(erro) = ocarina::copia(c) { return erro }
+            } else if !files.is_empty() && !confere(dir, files) {
+                return format!("Essa pasta não tem o que a build pede: {}.", files.join(", "));
+            }
+        }
+        mudar_estado(repo, |e| e.jogo = caminho.to_string());
+        String::new()
+    }
+
+    /// Este nome é o de um port do catálogo do RecompLauncher (e não um da própria aba)?
+    fn port_de(&self, chave: &str) -> Option<rl::Port> {
+        if self.itens.iter().any(|i| i.entrada.repo == chave) { return None }
+        self.ports.iter().find(|p| p.id == chave).cloned()
+    }
+
+    /// Os jogos pedidos às fontes que chegaram: acha a cópia de cada um e instala o port. Os que o
+    /// serviço ainda não sabe de quem são (o catálogo não veio) esperam.
+    fn atender_chegadas(&mut self, candidatos: &[(String, PathBuf)]) {
+        if !self.carregado { return }
+        let limite = self.raiz.parent().map(Path::to_path_buf).unwrap_or_default();
+        for (chave, alvo) in std::mem::take(&mut self.chegaram) {
+            let achada = if let Some(p) = self.port_de(&chave) {
+                copia_baixada(&p, &alvo, &limite).ok_or_else(|| p.pede()).map(|c| self.caminho_do_port(&p, &c.to_string_lossy(), true))
+            } else if let Some(m) = self.itens.iter().find(|i| i.entrada.repo == chave).and_then(|i| i.manifesto.clone()) {
+                copia_baixada_item(&m, &alvo, &limite).ok_or_else(|| m.game.name.clone()).map(|c| self.caminho_do_item(&chave, &c.to_string_lossy()))
+            } else {
+                self.chegaram.push((chave, alvo));
+                continue;
+            };
+            let erro = achada.unwrap_or_else(|pede| format!("O download terminou em {}, mas não achei ali a cópia que o port lê ({pede}). Diga onde ela está.", alvo.display()));
+            self.montar(candidatos);
+            // Só anda sozinho o que esperava por ela: o port já instalado não é baixado outra vez, e o
+            // que tem instalador próprio não abre uma janela horas depois de pedido.
+            let pronto = self.linha(&chave).is_none_or(|l| if l.instalado() { !(l.falta_jogo && l.espera_arquivos) } else { !l.precisa_copia || !l.falta_arquivo.is_empty() });
+            if !erro.is_empty() {
+                if let Some(l) = self.linha(&chave) { l.erro = erro }
+            } else if !pronto {
+                self.construir(chave);
+            }
+        }
+        self.publicar();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn construir(repo: &str, tag: &str, m: &Manifesto, comando: &[String], jogo: &str, escolhas: &str, raiz: &Path, ev: &mpsc::UnboundedSender<Ev>) -> Result<(), String> {
-    let c = http();
-    let dir = raiz.join(nome_repo(repo));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("não deu para criar {}: {e}", dir.display()))?;
-    baixar_codigo(&c, repo, tag, &dir).await?;
+async fn construir(repo: &str, tag: &str, m: &Manifesto, comando: &[String], jogo: &str, escolhas: &str, raiz: &Path, dir: &Path, obra: &Obra) -> Result<(), String> {
+    // As fontes extras são de vários ports: duas instalações não mexem na mesma pasta ao mesmo tempo.
+    static FONTES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let ev = &obra.ev;
+    std::fs::create_dir_all(dir).map_err(|e| format!("não deu para criar {}: {e}", dir.display()))?;
+    baixar_codigo(repo, tag, dir, false, obra).await?;
+    // Ao lado do port: se ele ficou na pasta de downloads de antes, é lá que o setup as procura.
+    let base = dir.parent().unwrap_or(raiz);
     for f in &m.sources {
-        let _ = ev.send(Ev::Passo(repo.into(), 0, 0, format!("Baixando {}", nome_repo(&f.repo))));
-        baixar_codigo(&c, &f.repo, if f.referencia.is_empty() { "main" } else { &f.referencia }, &raiz.join(&f.dir)).await?;
+        let _vez = FONTES.lock().await;
+        obra.passo(0, 0, format!("Baixando {}", nome_repo(&f.repo)));
+        let destino = rl::rel(&f.dir).map(|r| base.join(r)).ok_or_else(|| format!("O manifesto do port pede uma pasta inválida ({}).", f.dir))?;
+        baixar_codigo(&f.repo, if f.referencia.is_empty() { "HEAD" } else { &f.referencia }, &destino, true, obra).await?;
     }
-    let _ = ev.send(Ev::Passo(repo.into(), 0, 0, "Começando o setup do port".into()));
+    obra.passo(0, 0, "Começando o setup do port".into());
     let args: Vec<String> = comando.iter().map(|a| a.replace("{game}", jogo).replace("{choices}", escolhas)).collect();
     let logs = raiz.join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let log = logs.join(format!("{}-{}.log", nome_repo(repo), agora()));
     let mut cmd = tokio::process::Command::new(&args[0]);
     cmd.args(&args[1..])
-        .current_dir(&dir)
+        .current_dir(dir)
         .env("RECOMP_LAUNCHER", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1476,7 +2039,7 @@ async fn construir(repo: &str, tag: &str, m: &Manifesto, comando: &[String], jog
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut filho = cmd.spawn().map_err(|e| format!("não deu para rodar o setup: {e}"))?;
     if let Some(pid) = filho.id() {
-        let _ = ev.send(Ev::Processo(repo.into(), pid));
+        obra.processo(pid);
     }
     let (Some(out), Some(err)) = (filho.stdout.take(), filho.stderr.take()) else { return Err("sem saída do setup".into()) };
     let ultimas = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1503,8 +2066,9 @@ async fn construir(repo: &str, tag: &str, m: &Manifesto, comando: &[String], jog
     let a = tokio::spawn(ler(Box::new(out), repo.into(), ev.clone(), log.clone(), ultimas.clone()));
     let b = tokio::spawn(ler(Box::new(err), repo.into(), ev.clone(), log.clone(), ultimas.clone()));
     let status = filho.wait().await.map_err(|e| e.to_string())?;
-    let _ = (a.await, b.await);
-    let achados = atalhos(&dir, &m.play);
+    obra.sem_processo();
+    esperar_saida(a, b, || status.success() && atalhos(dir, &m.play).is_empty()).await;
+    let achados = atalhos(dir, &m.play);
     if status.success() && !achados.is_empty() {
         return Ok(());
     }
@@ -1525,11 +2089,11 @@ fn ler_guardado() -> Guardado {
     std::fs::read(pasta().join("catalogo.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-async fn baixar_catalogo(antes: Vec<Item>) -> (Vec<Item>, String) {
+async fn baixar_catalogo(antes: Vec<Item>) -> (Vec<Item>, Colheita) {
     let c = http();
     let lista: Vec<Entrada> = match texto(&c, CATALOGO_URL).await.and_then(|t| serde_json::from_str(&t).ok()) {
         Some(l) => l,
-        None => return (antes, "Sem conexão com o GitHub: mostrando o catálogo guardado.".into()),
+        None => return (antes, Colheita::SemRede),
     };
     let mut itens = Vec::new();
     let mut falhas = 0;
@@ -1548,19 +2112,21 @@ async fn baixar_catalogo(antes: Vec<Item>) -> (Vec<Item>, String) {
     for mut x in extras() {
         let asset = x.manifesto.as_ref().and_then(|m| m.pronto.as_ref()).map(|p| p.asset.clone()).unwrap_or_default();
         match release_pronta(&c, &x.entrada.repo, &asset).await {
-            Ok(Some((tag, _, _))) => x.tag = tag,
+            Ok(Some(pacote)) => x.tag = pacote.tag,
             Ok(None) => x.sem_pacote = true,
             // Sem resposta: vale o que estava guardado.
-            Err(()) => if let Some(v) = antes.iter().find(|i| i.entrada.repo == x.entrada.repo) {
-                x.tag = v.tag.clone();
-                x.sem_pacote = v.sem_pacote;
-            },
+            Err(()) => {
+                falhas += 1;
+                if let Some(v) = antes.iter().find(|i| i.entrada.repo == x.entrada.repo) {
+                    x.tag = v.tag.clone();
+                    x.sem_pacote = v.sem_pacote;
+                }
+            }
         }
         itens.retain(|i| i.entrada.repo != x.entrada.repo);
         itens.push(x);
     }
-    let aviso = if falhas > 0 { format!("{falhas} jogos não responderam agora (limite do GitHub); tente de novo mais tarde.") } else { String::new() };
-    (itens, aviso)
+    (itens, if falhas > 0 { Colheita::Parcial(falhas) } else { Colheita::Inteira })
 }
 
 async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>) {
@@ -1573,10 +2139,12 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
     };
     juntar_extras(&mut itens);
     let ports_guardados: GuardadoPorts = std::fs::read(pasta().join("recomplauncher.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    // O catálogo guardado por uma versão que ainda não lia os ajustes dos ports: vale como vencido.
-    let mut ports_quando = if ports_guardados.ports.iter().any(|p| p.ajustes.is_some()) { ports_guardados.quando } else { 0 };
+    // O catálogo guardado por uma versão que o lia de outro jeito: vale como vencido.
+    let mut ports_quando = if ports_guardados.formato == FORMATO_PORTS { ports_guardados.quando } else { 0 };
+    let mut ports = ports_guardados.ports.clone();
+    manter_instalados(&mut ports, &ports_guardados.ports, &estados(), &itens, &|_| false);
     let mut m = Mundo { partilha, r: Retrato::default(), itens, raiz: pasta().join("jogos"), builds: HashMap::new(), tarefas: HashMap::new(), ev: ev_tx.clone(),
-        ports: ports_guardados.ports, sujo: false };
+        encerrando: HashMap::new(), aviso_itens: String::new(), aviso_ports: String::new(), chegaram: Vec::new(), carregado: false, ports, sujo: false };
     let mut candidatos: Vec<(String, PathBuf)> = Vec::new();
     let mut baixando = false;
     let mut baixando_ports = false;
@@ -1596,6 +2164,9 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                         m.raiz = raiz;
                         let m_raiz = m.raiz.clone();
                         let _ = std::fs::create_dir_all(&m_raiz);
+                        m.carregado = true;
+                        // De volta à aba, "cancelada" já é passado; pedida a atualização, os erros também.
+                        for l in &mut m.r.jogos { if atualizar || l.erro == rl::PAROU { l.erro.clear() } }
                         m.montar(&candidatos);
                         let guardado = ler_guardado();
                         // Port novo no catálogo extra (versão nova da Vitrine): atualiza já.
@@ -1607,12 +2178,12 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                             m.r.carregando = true;
                             let (antes, ev) = (m.itens.clone(), ev_tx.clone());
                             tokio::spawn(async move {
-                                let (itens, aviso) = baixar_catalogo(antes).await;
-                                let _ = ev.send(Ev::Catalogo(itens, aviso));
+                                let (itens, colheita) = baixar_catalogo(antes).await;
+                                let _ = ev.send(Ev::Catalogo(itens, colheita));
                             });
                         }
                         // O catálogo do RecompLauncher tem a validade dele: um endereço só, sem o limite do GitHub.
-                        if (atualizar || m.ports.is_empty() || agora().saturating_sub(ports_quando) > VALIDADE) && !baixando_ports {
+                        if (atualizar || m.ports.iter().all(|p| p.fora) || agora().saturating_sub(ports_quando) > VALIDADE) && !baixando_ports {
                             baixando_ports = true;
                             m.r.carregando = true;
                             let (antes, ev) = (m.ports.clone(), ev_tx.clone());
@@ -1621,85 +2192,36 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                             });
                         }
                         m.publicar();
+                        if !m.chegaram.is_empty() { m.atender_chegadas(&candidatos) }
                     }
                     Comando::Caminho(repo, caminho) => {
                         let caminho = caminho.trim().trim_matches('"').to_string();
-                        if let Some(p) = m.ports.iter().find(|p| p.id == repo).cloned().filter(|_| !m.itens.iter().any(|i| i.entrada.repo == repo)) {
-                            let erro = m.caminho_do_port(&p, &caminho);
-                            m.montar(&candidatos);
-                            if let Some(l) = m.linha(&repo) { l.erro = erro }
-                            m.publicar();
-                            continue;
-                        }
-                        let mut e = ler_estado(&repo);
-                        e.jogo = caminho.clone();
-                        gravar_estado(&repo, &e);
+                        let erro = match m.port_de(&repo) {
+                            Some(p) => m.caminho_do_port(&p, &caminho, false),
+                            None => m.caminho_do_item(&repo, &caminho),
+                        };
                         m.montar(&candidatos);
-                        let manifesto = m.itens.iter().find(|i| i.entrada.repo == repo).and_then(|i| i.manifesto.as_ref());
-                        let files = manifesto.map(|x| x.game.files.clone()).unwrap_or_default();
-                        let erro_ocarina = manifesto.filter(|x| x.ocarina()).map(|_| ocarina::copia(Path::new(&caminho)).err().unwrap_or_default());
-                        let dir = if Path::new(&caminho).is_file() { Path::new(&caminho).parent().map(Path::to_path_buf).unwrap_or_default() } else { PathBuf::from(&caminho) };
-                        if let Some(l) = m.linha(&repo) {
-                            l.erro = if !Path::new(&caminho).exists() {
-                                "Esse caminho não existe.".into()
-                            } else if let Some(erro) = erro_ocarina {
-                                erro
-                            } else if !confere(&dir, &files) {
-                                format!("Essa pasta não tem o que a build pede: {}.", files.join(", "))
-                            } else {
-                                String::new()
-                            };
-                        }
+                        if let Some(l) = m.linha(&repo) { l.erro = erro }
                         m.publicar();
                     }
                     Comando::CopiaBaixada(chave, alvo) => {
-                        let alvo = PathBuf::from(alvo);
-                        if let Some(p) = m.ports.iter().find(|p| p.id == chave).cloned().filter(|_| !m.itens.iter().any(|i| i.entrada.repo == chave)) {
-                            let erro = match copia_baixada(&p, &alvo) {
-                                Some(c) => m.caminho_do_port(&p, &c.to_string_lossy()),
-                                None => format!("O download terminou em {}, mas não achei ali a cópia que o port lê ({}). Aperte A para dizer onde ela está.", alvo.display(), p.pede()),
-                            };
-                            m.montar(&candidatos);
-                            if erro.is_empty() {
-                                m.construir(chave);
-                            } else if let Some(l) = m.linha(&chave) {
-                                l.erro = erro;
-                            }
-                        } else {
-                            // Os ports antigos da aba conferem a cópia na remontagem.
-                            let mut e = ler_estado(&chave);
-                            e.jogo = alvo.to_string_lossy().into_owned();
-                            gravar_estado(&chave, &e);
-                            m.montar(&candidatos);
-                            if m.linha(&chave).is_some_and(|l| !l.copia.is_empty()) {
-                                m.construir(chave);
-                            }
-                        }
-                        m.publicar();
+                        m.chegaram.push((chave, PathBuf::from(alvo)));
+                        m.atender_chegadas(&candidatos);
                     }
                     Comando::Construir(repo) => m.construir(repo),
-                    Comando::Cancelar(repo) => {
-                        if let Some(pid) = m.builds.remove(&repo) {
-                            // A árvore inteira: o setup abre compiladores e instaladores.
-                            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags_ok().status();
-                        }
-                        if let Some(tarefa) = m.tarefas.remove(&repo) { tarefa.abort(); }
-                        if let Some(l) = m.linha(&repo) {
-                            l.construindo = false;
-                            l.erro = "Instalação cancelada.".into();
-                        }
-                        m.publicar();
-                    }
+                    Comando::Cancelar(repo) => m.cancelar(&repo),
                 }
             }
             e = ev_rx.recv() => {
                 let Some(e) = e else { continue };
                 match e {
                     Ev::Processo(repo, pid) => {
-                        if m.tarefas.contains_key(&repo) {
+                        if pid == 0 {
+                            m.builds.remove(&repo);
+                        } else if m.tarefas.contains_key(&repo) {
                             m.builds.insert(repo, pid);
                         } else {
-                            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags_ok().status();
+                            encerrar(pid);
                         }
                     }
                     Ev::Passo(repo, n, t, texto) => {
@@ -1720,20 +2242,23 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                     Ev::Ports(novos) => {
                         baixando_ports = false;
                         match novos {
-                            Some(ports) => {
+                            Some(mut ports) => {
                                 ports_quando = agora();
-                                let _ = std::fs::create_dir_all(pasta());
-                                if let Ok(j) = serde_json::to_vec(&GuardadoPorts { quando: ports_quando, ports: ports.clone() }) {
-                                    let _ = std::fs::write(pasta().join("recomplauncher.json"), j);
+                                let (tarefas, antes) = (&m.tarefas, &m.ports);
+                                manter_instalados(&mut ports, antes, &estados(), &m.itens, &|id| tarefas.contains_key(id));
+                                if let Ok(j) = serde_json::to_vec(&GuardadoPorts { formato: FORMATO_PORTS, quando: ports_quando, ports: ports.clone() }) {
+                                    guardar(&pasta().join("recomplauncher.json"), &j);
                                 }
                                 m.ports = ports;
+                                m.aviso_ports.clear();
                             }
-                            None if m.ports.is_empty() => m.r.aviso = "Sem conexão com o catálogo do RecompLauncher: só os ports da própria aba.".into(),
-                            None => {}
+                            None if m.ports.iter().all(|p| p.fora) => m.aviso_ports = "Sem conexão com o catálogo do RecompLauncher: só os ports da própria aba.".into(),
+                            None => m.aviso_ports = "Sem conexão com o catálogo do RecompLauncher: mostrando o guardado.".into(),
                         }
                         m.r.carregando = baixando;
                         m.montar(&candidatos);
                         m.publicar();
+                        if !m.chegaram.is_empty() { m.atender_chegadas(&candidatos) }
                     }
                     Ev::Linha(repo, texto) => {
                         // Sem `[n/N]`, a última linha útil mostra que algo anda.
@@ -1745,25 +2270,44 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                     Ev::Fim(repo, r) => {
                         m.builds.remove(&repo);
                         m.tarefas.remove(&repo);
+                        // A release saiu depois do catálogo guardado: a tag instalada é a mais nova que
+                        // se conhece. Com a antiga, a linha ficava em "Atualizar" para sempre.
+                        if let Some(it) = m.itens.iter_mut().find(|i| r.is_ok() && i.entrada.repo == repo && i.manifesto.as_ref().is_some_and(|m| m.pronto.is_some())) {
+                            it.tag = ler_estado(&repo).construido;
+                        }
                         m.montar(&candidatos);
                         if let Some(l) = m.linha(&repo) {
                             l.construindo = false;
                             l.fracao = None;
-                            if let Err(e) = r { l.erro = e; }
+                            l.erro = r.unwrap_or_else(|e| e);
                         }
                         m.publicar();
                     }
-                    Ev::Catalogo(itens, aviso) => {
+                    Ev::Catalogo(itens, colheita) => {
                         baixando = false;
                         m.itens = itens;
-                        let _ = std::fs::create_dir_all(pasta());
-                        if let Ok(j) = serde_json::to_vec(&Guardado { quando: agora(), itens: m.itens.clone() }) {
-                            let _ = std::fs::write(pasta().join("catalogo.json"), j);
+                        /* SEM REDE, O GUARDADO NÃO VIRA "NOVO": carimbado com a hora de agora, a aba
+                         * só tentava de novo seis horas depois. Com o limite do GitHub, tenta daqui a
+                         * uma hora, que é quando ele acaba. */
+                        let quando = match colheita {
+                            Colheita::Inteira => Some(agora()),
+                            Colheita::Parcial(_) => Some(agora().saturating_sub(VALIDADE - 3600)),
+                            Colheita::SemRede => None,
+                        };
+                        if let Some(quando) = quando {
+                            if let Ok(j) = serde_json::to_vec(&Guardado { quando, itens: m.itens.clone() }) {
+                                guardar(&pasta().join("catalogo.json"), &j);
+                            }
                         }
                         m.r.carregando = baixando_ports;
-                        m.r.aviso = aviso;
+                        m.aviso_itens = match colheita {
+                            Colheita::Inteira => String::new(),
+                            Colheita::Parcial(n) => format!("{n} jogos não responderam agora (limite do GitHub); tente de novo mais tarde."),
+                            Colheita::SemRede => "Sem conexão com o GitHub: mostrando o catálogo guardado.".into(),
+                        };
                         m.montar(&candidatos);
                         m.publicar();
+                        if !m.chegaram.is_empty() { m.atender_chegadas(&candidatos) }
                     }
                 }
             }
@@ -1831,11 +2375,205 @@ mod tests {
         std::fs::write(d.join("Jogo [NUP]").join("dentro").join("jogo.nup"), vec![0u8; 64]).unwrap();
         std::fs::write(d.join("Jogo [NUP]").join("dentro").join("update.nsp"), vec![0u8; 8]).unwrap();
         let p = rl::Port { plataforma: "Nintendo Switch 2".into(), aceita: "file".into(), ..Default::default() };
-        assert_eq!(copia_baixada(&p, &d.join("Jogo [NUP]")), Some(d.join("Jogo [NUP]").join("dentro").join("jogo.nup")));
+        assert_eq!(copia_baixada(&p, &d.join("Jogo [NUP]"), &d), Some(d.join("Jogo [NUP]").join("dentro").join("jogo.nup")));
         // A fila às vezes entrega um arquivo da pasta: a busca é na pasta dele.
-        assert_eq!(copia_baixada(&p, &d.join("Jogo [NUP]").join("leia.txt")), Some(d.join("Jogo [NUP]").join("dentro").join("jogo.nup")));
+        assert_eq!(copia_baixada(&p, &d.join("Jogo [NUP]").join("leia.txt"), &d), Some(d.join("Jogo [NUP]").join("dentro").join("jogo.nup")));
         let n64 = rl::Port { plataforma: "Nintendo 64".into(), aceita: "file".into(), ..Default::default() };
-        assert_eq!(copia_baixada(&n64, &d.join("Jogo [NUP]")), None);
+        assert_eq!(copia_baixada(&n64, &d.join("Jogo [NUP]"), &d), None);
+        // Solto na pasta de downloads, um arquivo não diz nada dos vizinhos: o maior de lá é de outro jogo.
+        std::fs::write(d.join("outro.nup"), vec![0u8; 900]).unwrap();
+        std::fs::write(d.join("pedido.rar"), b"x").unwrap();
+        assert_eq!(copia_baixada(&p, &d.join("pedido.rar"), &d), None);
+        // O disco com as faixas ao lado: o .cue, e não a faixa maior.
+        std::fs::create_dir_all(d.join("PSX")).unwrap();
+        std::fs::write(d.join("PSX/jogo.bin"), vec![0u8; 500]).unwrap();
+        std::fs::write(d.join("PSX/jogo.cue"), b"FILE").unwrap();
+        let psx = rl::Port { plataforma: "PlayStation".into(), aceita: "file".into(), ..Default::default() };
+        assert_eq!(copia_baixada(&psx, &d.join("PSX"), &d), Some(d.join("PSX").join("jogo.cue")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn mundo(raiz: &Path) -> (Mundo, mpsc::UnboundedReceiver<Ev>) {
+        let (ev, rx) = mpsc::unbounded_channel();
+        let partilha = Arc::new(Partilha { versao: AtomicU64::new(0), retrato: Mutex::new(Retrato::default()) });
+        (Mundo { partilha, r: Retrato::default(), itens: Vec::new(), raiz: raiz.into(), builds: HashMap::new(), tarefas: HashMap::new(), ev, encerrando: HashMap::new(),
+            aviso_itens: String::new(), aviso_ports: String::new(), chegaram: Vec::new(), carregado: true, ports: Vec::new(), sujo: false }, rx)
+    }
+
+    fn pasta_nova(nome: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vitrine-recomp-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// O Hookshot saiu do catálogo: instalado, ele continua na aba, para jogar.
+    #[test]
+    fn port_instalado_que_saiu_do_catalogo_continua() {
+        let d = pasta_nova("saiu");
+        std::fs::write(d.join("jogo.exe"), b"MZ").unwrap();
+        let instalado = Estado { construido: "v2.1.0".into(), jogar: vec![d.join("jogo.exe").to_string_lossy().into_owned()], ..Default::default() };
+        let apagado = Estado { construido: "v1".into(), jogar: vec![d.join("nao-ha.exe").to_string_lossy().into_owned()], ..Default::default() };
+        let estados = vec![("hookshot".to_string(), instalado.clone()), ("sumiu-do-disco".to_string(), apagado), ("Shipwright".to_string(), instalado.clone()), ("fica".to_string(), instalado)];
+        let novo = |id: &str| rl::Port { id: id.into(), tag: "v9".into(), ..Default::default() };
+        let mut ports = vec![novo("fica"), novo("outro")];
+        let itens = vec![Item { entrada: Entrada { repo: "HarbourMasters/Shipwright".into(), ..Default::default() }, ..Default::default() }];
+        manter_instalados(&mut ports, &[], &estados, &itens, &|_| false);
+        assert_eq!(ports.iter().map(|p| (p.id.as_str(), p.fora)).collect::<Vec<_>>(), [("fica", false), ("outro", false), ("hookshot", true)]);
+        assert_eq!((ports[2].nome.as_str(), ports[2].tag.as_str()), ("Hookshot", "v2.1.0"), "sem 'Atualizar' para o que não há de onde");
+        assert!(matches!(ports[2].modo(), rl::Modo::Fora(_)) && !ports[2].pede_sozinho());
+        // O que se sabia dele fica; de volta ao catálogo, vale o de lá.
+        let antes = vec![rl::Port { nome: "Hookshot".into(), jogo: "Ocarina of Time".into(), ..novo("hookshot") }];
+        let mut ports = vec![novo("fica")];
+        manter_instalados(&mut ports, &antes, &estados, &itens, &|_| false);
+        assert_eq!(ports[1].jogo, "Ocarina of Time");
+        let antes = ports.clone();
+        let mut ports = vec![novo("fica"), novo("hookshot")];
+        manter_instalados(&mut ports, &antes, &estados, &itens, &|_| false);
+        assert!(ports.len() == 2 && !ports[1].fora);
+        // Um que está sendo instalado agora não perde a linha.
+        let mut ports = vec![novo("fica")];
+        manter_instalados(&mut ports, &[novo("andando")], &[], &itens, &|id| id == "andando");
+        assert!(ports.iter().any(|p| p.id == "andando" && !p.fora));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Cancelar espera a etapa que ainda escreve largar a pasta, tira a sobra e só então deixa
+    /// instalar de novo.
+    #[test]
+    fn cancelar_larga_a_pasta_antes_de_recomecar() {
+        let d = pasta_nova("cancela");
+        std::fs::create_dir_all(d.join("x/.baixando")).unwrap();
+        std::fs::write(d.join("x/.baixando/p.zip"), b"metade").unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut m, mut rx) = mundo(&d);
+            m.r.jogos = vec![Linha { chave: "x".into(), construindo: true, ..Default::default() }];
+            let obra = Obra::nova("x", &m.ev);
+            let (o, solta) = (obra.clone(), Arc::new(AtomicBool::new(false)));
+            let s = solta.clone();
+            m.lancar("x".into(), d.join("x"), obra, async move {
+                // Uma cópia que não olha o cancelamento por um tempo.
+                tokio::task::spawn_blocking(move || {
+                    while !s.load(Ordering::Acquire) { std::thread::sleep(std::time::Duration::from_millis(10)) }
+                    o.diz(0.5, "tarde demais".into());
+                }).await.unwrap();
+                Ok(String::new())
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            m.cancelar("x");
+            let l = m.linha("x").unwrap();
+            assert!(!l.construindo && l.erro == rl::PAROU);
+            m.construir("x".into());
+            assert!(m.linha("x").unwrap().erro.contains("largando"), "a pasta ainda é da instalação cancelada");
+            assert!(d.join("x/.baixando").exists());
+            solta.store(true, Ordering::Release);
+            for _ in 0..100 {
+                if m.encerrando["x"].load(Ordering::Acquire) { break }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(m.encerrando["x"].load(Ordering::Acquire) && !d.join("x/.baixando").exists(), "o pacote pela metade sai do disco");
+            assert!(rx.try_recv().is_err(), "nem andamento nem fim de uma instalação cancelada");
+            // Terminada agora mesmo, o cancelamento não vale mais.
+            m.lancar("x".into(), d.join("x"), Obra::nova("x", &m.ev), async { Ok("pronto".to_string()) });
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            m.r.jogos[0].erro.clear();
+            m.cancelar("x");
+            assert!(m.linha("x").unwrap().erro.is_empty());
+            assert!(matches!(rx.try_recv(), Ok(Ev::Fim(_, Ok(t))) if t == "pronto"));
+        });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Um filho que ficou com a saída aberta não segura a instalação para sempre.
+    #[test]
+    fn a_saida_presa_por_um_filho_nao_trava() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let inicio = std::time::Instant::now();
+            esperar_saida(tokio::spawn(std::future::pending()), tokio::spawn(async {}), || false).await;
+            assert!((5..8).contains(&inicio.elapsed().as_secs()));
+            let inicio = std::time::Instant::now();
+            esperar_saida(tokio::spawn(async {}), tokio::spawn(async {}), || true).await;
+            assert!(inicio.elapsed().as_secs() < 2);
+        });
+    }
+
+    /// O caminho errado não entra no lugar do certo, e o segundo arquivo não toma o lugar do jogo.
+    #[test]
+    fn o_caminho_que_nao_serve_nao_apaga_o_que_servia() {
+        let d = pasta_nova("caminho");
+        for n in ["jogo.nsp", "atualizacao [update].nsp", "leia.txt"] { std::fs::write(d.join(n), b"x").unwrap() }
+        let em = |n: &str| d.join(n).to_string_lossy().into_owned();
+        let l = entradas::Lancador::do_texto(br#"{"inputs":[{"id":"base","role":"game","label":"O jogo","formats":[{"type":"file","extensions":["nsp"]}]},
+            {"id":"upd","role":"update","label":"A atualiza\u00e7\u00e3o","formats":[{"type":"file","extensions":["nsp"]}]}],
+            "prepare":{"program":["p.exe"],"args":["{input:base}","{input:upd}"]},"start":{"program":["j.exe"]}}"#).unwrap();
+        let p = rl::Port { id: "teste-caminho".into(), tag: "v1".into(), arquivo: "p.zip".into(), lancador: Some(l), ..Default::default() };
+        let (mut m, _rx) = mundo(&d.join("Recomp"));
+        assert!(p.modo() == rl::Modo::Preparo && p.precisa_copia());
+        assert_eq!(m.caminho_do_port(&p, &em("jogo.nsp"), false), "");
+        assert_eq!(p.falta(&copias_de(&p, &em("jogo.nsp"), &ler_estado(&p.id)), &d), "A atualização");
+        assert_ne!(m.caminho_do_port(&p, &em("leia.txt"), false), "");
+        assert_ne!(m.caminho_do_port(&p, &em("nao-ha.nsp"), false), "");
+        assert_eq!(ler_estado(&p.id).jogo, em("jogo.nsp"));
+        assert_eq!(m.caminho_do_port(&p, &em("atualizacao [update].nsp"), false), "");
+        let e = ler_estado(&p.id);
+        assert_eq!((e.jogo.clone(), e.arquivos.get("upd").cloned()), (em("jogo.nsp"), Some(em("atualizacao [update].nsp"))));
+        let copias = copias_de(&p, &e.jogo, &e);
+        assert_eq!((p.falta(&copias, &d), p.outros_arquivos(&copias).len()), (String::new(), 1));
+        // Os ports da própria aba também.
+        m.itens = vec![Item { entrada: Entrada { repo: "a/teste-item".into(), ..Default::default() }, manifesto: Some(Manifesto { game: Busca { files: vec!["*.nsp".into()], ..Default::default() }, ..Default::default() }), ..Default::default() }];
+        assert_eq!(m.caminho_do_item("a/teste-item", &em("jogo.nsp")), "");
+        std::fs::create_dir_all(d.join("vazia")).unwrap();
+        assert!(m.caminho_do_item("a/teste-item", &em("vazia")).contains("*.nsp"));
+        assert_eq!(ler_estado("a/teste-item").jogo, em("jogo.nsp"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pasta_do_port_segue_o_programa() {
+        let d = pasta_nova("pastas");
+        let antiga = d.join("Velha/Recomp/jogo-x/bin");
+        std::fs::create_dir_all(&antiga).unwrap();
+        std::fs::write(antiga.join("jogo.exe"), b"MZ").unwrap();
+        let exe = vec![antiga.join("jogo.exe").to_string_lossy().into_owned()];
+        let raiz = d.join("Nova/Recomp");
+        assert_eq!(pasta_propria(&raiz, "jogo-x", &exe), d.join("Velha/Recomp/jogo-x"), "a atualização entra onde os saves estão");
+        assert_eq!(pasta_propria(&raiz, "jogo-x", &[]), raiz.join("jogo-x"));
+        // O instalador do projeto pôs o jogo numa pasta de mesmo nome, que não é a do Tungsten.
+        let fora = d.join("Games/Jogo-X");
+        std::fs::create_dir_all(&fora).unwrap();
+        std::fs::write(fora.join("jogo.exe"), b"MZ").unwrap();
+        let exe = vec![fora.join("jogo.exe").to_string_lossy().into_owned()];
+        assert_eq!(pasta_propria(&raiz, "jogo-x", &exe), raiz.join("jogo-x"));
+        assert_eq!(pasta_do_port(&raiz, "jogo-x", &exe), fora);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_continuacao_nao_e_o_primeiro_jogo() {
+        let bate = |arquivo: &str, jogo: &str| sobra(&fichas_limpas(arquivo), &distintivas(jogo), &fichas_do_nome(jogo)).is_some();
+        assert!(bate("Sonic the Hedgehog (USA, Europe)", "Sonic the Hedgehog"));
+        assert!(!bate("Sonic the Hedgehog 2 (World) (Rev A)", "Sonic the Hedgehog"));
+        assert!(!bate("Mega Man X3 (USA)", "Mega Man X") && !bate("Mega Man X (USA)", "Mega Man"));
+        assert!(bate("Final Fantasy 7 (USA) (Disc 1)", "Final Fantasy VII") && !bate("Final Fantasy VIII (Disc 1)", "Final Fantasy VII"));
+        assert!(!bate("Dragon Ball Z - Budokai Tenkaichi (USA)", "Dragon Ball Z: Budokai") && bate("Dragon Ball Z - Budokai (USA)", "Dragon Ball Z: Budokai"));
+        assert!(bate("Pokemon Emerald v1.2", "Pokémon Emerald") && bate("Zelda Ocarina of Time v1.2 [!]", "The Legend of Zelda: Ocarina of Time"));
+        assert!(bate("Mario Kart 64 (USA)", "Mario Kart 64") && bate("Banjo-Kazooie.Xbox.360", "Banjo-Kazooie"));
+    }
+
+    #[test]
+    fn uma_pasta_de_roms_nao_da_a_primeira() {
+        let d = pasta_nova("roms");
+        for n in ["Bomberman 64.z64", "Conker.z64"] { std::fs::write(d.join(n), b"x").unwrap() }
+        let f = vec!["*.z64".to_string()];
+        assert_eq!(arquivo_da_copia(&d, &f, "Ocarina of Time"), None, "a ROM de outro jogo não serve");
+        std::fs::write(d.join("Zelda - Ocarina of Time.z64"), b"x").unwrap();
+        assert_eq!(arquivo_da_copia(&d, &f, "Ocarina of Time"), Some(d.join("Zelda - Ocarina of Time.z64")));
+        let so = d.join("so");
+        std::fs::create_dir_all(&so).unwrap();
+        std::fs::write(so.join("rom.z64"), b"x").unwrap();
+        assert_eq!(arquivo_da_copia(&so, &f, "Ocarina of Time"), Some(so.join("rom.z64")), "a única da pasta escolhida");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1913,27 +2651,17 @@ mod tests {
     fn pacote_plano_e_pacote_com_pasta() {
         let base = std::env::temp_dir().join(format!("vitrine-recomp-zip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let plano = zip_com(&[("soh.exe", b"MZ"), ("assets/a.txt", b"x")]);
-        abrir_zip_plano(&plano, &base.join("plano")).unwrap();
-        assert!(base.join("plano/soh.exe").is_file() && base.join("plano/assets/a.txt").is_file());
-        let pasta = zip_com(&[("Jogo-1.0/jogo.exe", b"MZ"), ("Jogo-1.0/data/b.bin", b"y")]);
-        abrir_zip_plano(&pasta, &base.join("pasta")).unwrap();
-        assert!(base.join("pasta/jogo.exe").is_file(), "a pasta única de cima sai");
-        // Com a entrada da pasta gravada no zip (`Jogo-1.0/`), ela sai do mesmo jeito.
-        let com_entrada = {
-            use std::io::Write;
-            let mut buf = std::io::Cursor::new(Vec::new());
-            {
-                let mut z = zip::ZipWriter::new(&mut buf);
-                z.add_directory("Jogo-1.0/", zip::write::SimpleFileOptions::default()).unwrap();
-                z.start_file("Jogo-1.0/jogo.exe", zip::write::SimpleFileOptions::default()).unwrap();
-                z.write_all(b"MZ").unwrap();
-                z.finish().unwrap();
-            }
-            buf.into_inner()
+        let (ev, _rx) = mpsc::unbounded_channel();
+        let obra = Obra::nova("x", &ev);
+        std::fs::create_dir_all(&base).unwrap();
+        let abrir = |bytes: Vec<u8>, dir: &str| {
+            std::fs::write(base.join("p.zip"), bytes).unwrap();
+            rl::abrir_pacote(&base.join("p.zip"), &base.join(dir), &[], &[], &obra).unwrap();
         };
-        abrir_zip_plano(&com_entrada, &base.join("entrada")).unwrap();
-        assert!(base.join("entrada/jogo.exe").is_file(), "a entrada da pasta de cima não a deixa no caminho");
+        abrir(zip_com(&[("soh.exe", b"MZ"), ("assets/a.txt", b"x")]), "plano");
+        assert!(base.join("plano/soh.exe").is_file() && base.join("plano/assets/a.txt").is_file());
+        abrir(zip_com(&[("Jogo-1.0/jogo.exe", b"MZ"), ("Jogo-1.0/data/b.bin", b"y")]), "pasta");
+        assert!(base.join("pasta/jogo.exe").is_file(), "a pasta única de cima sai");
         let m = Manifesto { title: "Jogo".into(), pronto: Some(Pronto { exe: "*.exe".into(), ..Default::default() }), ..Default::default() };
         assert_eq!(jogaveis(&base.join("pasta"), &m).len(), 1);
         let _ = std::fs::remove_dir_all(&base);
@@ -1950,12 +2678,12 @@ mod tests {
         let m = item.manifesto.unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let tag = rt.block_on(instalar_pronto(&item.entrada.repo, &m, "", &raiz, &tx)).expect("instalação");
+        let dir = raiz.join("Zelda64Recomp");
+        let tag = rt.block_on(instalar_pronto(&item.entrada.repo, &m, "", &dir, &Obra::nova("z", &tx))).expect("instalação");
         drop(tx);
         while let Ok(e) = rx.try_recv() {
             if let Ev::Passo(_, n, t, texto) = e { println!("[{n}/{t}] {texto}"); }
         }
-        let dir = raiz.join("Zelda64Recomp");
         let jogar = jogaveis(&dir, &m);
         println!("tag {tag} · jogar {jogar:?}");
         assert!(jogar.iter().any(|(_, p)| p.ends_with("Zelda64Recompiled.exe")));
@@ -1979,7 +2707,7 @@ mod tests {
         std::fs::create_dir_all(base.join("Bloodborne")).unwrap();
         std::fs::write(base.join("Bloodborne/eboot.bin"), b"x").unwrap();
         let candidatos = vec![("Bloodborne".to_string(), base.join("Bloodborne")), ("Outro Jogo".to_string(), base.join("roms"))];
-        let i = Indice::novo(&candidatos, &[base.clone()]);
+        let i = Indice::novo(&candidatos, &[base.clone()], &base.join("Recomp"));
         assert_eq!(i.arquivos.len(), 5, "só o que tem cara de ROM ou disco (o eboot.bin conta, o leia.txt não)");
         let port = |jogo: &str, plataforma: &str, aceita: &str, contem: &[&str]| rl::Port {
             jogo: jogo.into(), plataforma: plataforma.into(), aceita: aceita.into(), contem: contem.iter().map(|c| c.to_string()).collect(), ..Default::default() };
@@ -2007,11 +2735,23 @@ mod tests {
             conta(|m| *m == rl::Modo::Pronto), conta(|m| *m == rl::Modo::Instalador), conta(|m| *m == rl::Modo::Preparo), conta(|m| matches!(m, rl::Modo::Fora(_))));
         println!("precisam da cópia antes: {} · com capa: {}", ports.iter().filter(|p| p.precisa_copia()).count(), ports.iter().filter(|p| !p.capa.is_empty()).count());
         assert!(ports.len() > 1000);
-        let h = ports.iter().find(|p| p.id == "hookshot").expect("Hookshot");
-        println!("hookshot {} {} {} · {:?} · {}", h.tag, h.arquivo, h.sha256, h.modo(), h.pede());
-        assert_eq!(h.repo, "NotRexed/Hookshot");
-        assert!(h.modo() == rl::Modo::Preparo && h.precisa_copia(), "o manifesto do repositório traz o preparo");
-        assert!(!h.capa.is_empty());
+        let com = |f: &dyn Fn(&rl::Port) -> bool| ports.iter().filter(|p| f(p)).count();
+        println!("com perfil {} · pedem arquivos {} · com ajustes {} · com aceites {}", com(&|p| p.lancador.is_some()), com(&|p| p.lancador.as_ref().is_some_and(|l| l.usa_copia())),
+            com(&|p| p.ajustes.is_some()), com(&|p| !p.aceites().is_empty()));
+        // Nenhuma marca do perfil chega crua ao programa.
+        let mut cruas: BTreeMap<String, usize> = BTreeMap::new();
+        for l in ports.iter().filter_map(|p| p.lancador.as_ref()) {
+            let copias: entradas::Copias = l.entradas.iter().map(|e| (e.id.clone(), PathBuf::from(r"D:\copia.bin"))).collect();
+            let lugares = entradas::Lugares { dir: Path::new(r"D:\port"), valores: &copias, jogo: Some(Path::new(r"D:\copia.bin")) };
+            for i in [&l.start, &l.prepare].into_iter().flatten() {
+                for a in i.args.iter().chain(i.env.values()).chain(&i.feito).filter_map(|a| entradas::preencher(a, &lugares)).filter(|a| a.contains('{')) { *cruas.entry(a).or_default() += 1 }
+            }
+        }
+        println!("marcas que sobram: {cruas:?}");
+        let sem_programa: Vec<&str> = ports.iter().filter(|p| p.lancador.as_ref().is_some_and(|l| l.prepare.is_some() && l.start.is_none())).map(|p| p.id.as_str()).collect();
+        println!("preparo sem começo: {sem_programa:?}");
+        // O perfil de hoje é lido: sem isto, a aba tratava todos como "só o programa".
+        assert!(com(&|p| p.modo() == rl::Modo::Preparo) > 300 && com(&|p| p.precisa_copia()) > 300 && com(&|p| p.ajustes.is_some()) > 50);
     }
 
     /// Instala de verdade um port pronto do catálogo (baixa o pacote real, confere o
@@ -2031,7 +2771,7 @@ mod tests {
         let dir = raiz.join(&p.id);
         // `VITRINE_COPIA=<caminho>`: a cópia, para os ports que a pedem antes.
         let copia = std::env::var("VITRINE_COPIA").unwrap_or_default();
-        let feito = rt.block_on(rl::instalar(p, &copia, &dir, &p.id, &tx));
+        let feito = rt.block_on(rl::instalar(p, &copias_de(p, &copia, &Estado::default()), &dir, false, &Obra::nova(&p.id, &tx)));
         drop(tx);
         let mut ditos: Vec<String> = Vec::new();
         while let Ok(e) = rx.try_recv() {
@@ -2055,6 +2795,7 @@ mod tests {
         assert!(casa("Play *", "Play Burnout 3.cmd"));
         assert!(casa("* (recomp).*", "Yuri's Revenge (recomp).cmd"));
         assert!(!casa("*.gbc", "zelda.gb"));
+        assert!(casa("autorun.in[f]", "AUTORUN.INF") && !casa("autorun.in[f]", "autorun.ini") && tem_curinga("a.dl[l]"));
         let d = std::env::temp_dir().join("vitrine-recomp-teste");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("WIN95/SC2K")).unwrap();

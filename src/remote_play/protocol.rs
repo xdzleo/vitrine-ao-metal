@@ -67,23 +67,35 @@ pub(super) fn user_data(seam: &mut Admission, config: &Config, guest: u32, id: u
             // A seleção local continua sendo o limite. Somente o proprietário
             // altera taxa/FPS; nenhuma mensagem muda resolução ou gira o monitor.
             let Ok(parsed) = serde_json::from_slice::<Value>(body.strip_suffix(&[0]).unwrap_or(body)) else { return };
-            if let Some(first) = parsed.pointer("/video/0") {
-                if let Some(live) = seam.video() {
-                    let mbps = first.get("encoderMaxBitrate").and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(live.bitrate_mbps).clamp(5.0,config.bitrate as f64);
-                    // Zero (ou quase) vindo do outro lado pararia o codificador: o mínimo é 15.
-                    let fps = pedido_de_fps(first.get("encoderFPS").and_then(Value::as_u64), live.fps, config.fps);
-                    seam.set_video(lowlat_host::stream::LiveVideo { bitrate_mbps: mbps, fps, ..live });
-                }
+            let mut mudou = false;
+            if let (Some(first), Some(live), Some(pedidos)) = (parsed.pointer("/video/0"), seam.video(), seam.asked_fps()) {
+                let novo = pedido(first, live, pedidos, config);
+                // `live.fps` é o ritmo em que a transmissão está; o que se compara e se guarda
+                // é o que foi PEDIDO (0 = acompanhar a tela).
+                mudou = novo != (lowlat_host::stream::LiveVideo { fps: pedidos, ..live });
+                if mudou { seam.set_video(novo); }
             }
-            tell_video(seam,config,Some(guest));
+            // Mudou para todos: o painel dos outros convidados também mostra o valor novo.
+            tell_video(seam,config,if mudou { None } else { Some(guest) });
         }
         _ => {} // Clipboard e atenção segura não são habilitados nesta integração.
     }
 }
-/// Os quadros que o dono pediu, dentro do que este PC escolheu (`limite`; 0 = acompanhar a tela).
+/// O vídeo que o dono pediu, dentro do que este PC escolheu.
+/* ZERO É "NÃO MEXA". O painel do Parsec manda zero nos campos em que a pessoa não tocou:
+ * lido como pedido, mexer só na taxa derrubava a transmissão para 15 quadros, e mexer só nos
+ * quadros, para 5 Mb/s. */
+fn pedido(first: &Value, live: lowlat_host::stream::LiveVideo, pedidos: u32, config: &Config) -> lowlat_host::stream::LiveVideo {
+    let mbps = first.get("encoderMaxBitrate").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0)
+        .map_or(live.bitrate_mbps, |n| n.clamp(5.0, config.bitrate.max(5) as f64));
+    let fps = pedido_de_fps(first.get("encoderFPS").and_then(Value::as_u64), pedidos, config.fps);
+    lowlat_host::stream::LiveVideo { bitrate_mbps: mbps, fps, min_mbps: live.min_mbps.min(mbps), ..live }
+}
+/// Os quadros pedidos: 0 ou nada mantém o `atual`; o resto fica entre 15 (menos que isso para
+/// o codificador) e o que este PC escolheu (`limite`; 0 = acompanhar a tela).
 fn pedido_de_fps(pedido: Option<u64>, atual: u32, limite: u32) -> u32 {
     let teto = if limite == 0 { 240 } else { limite.max(15) } as u64;
-    pedido.unwrap_or(atual as u64).clamp(15, teto) as u32
+    match pedido { None | Some(0) => atual, Some(n) => n.clamp(15, teto) as u32 }
 }
 fn finite(n: f32) -> f32 { if n.is_finite() { n } else { 0.0 } }
 fn metrics(c: &lowlat_host::admission::ChannelMetrics, network: f32, cg: u32) -> Value {
@@ -105,13 +117,26 @@ pub(super) fn roster(seam: &mut Admission) {
 mod tests {
     use super::*;
     #[test]
+    fn mexer_num_campo_do_video_nao_mexe_nos_outros() {
+        let live = lowlat_host::stream::LiveVideo { bitrate_mbps: 20.0, fps: 60, min_mbps: 1.0, ..Default::default() };
+        let config = Config { bitrate: 50, fps: 0, ..Default::default() };
+        let so_a_taxa = pedido(&json!({"encoderMaxBitrate":30,"encoderFPS":0}),live,0,&config);
+        assert_eq!((so_a_taxa.bitrate_mbps,so_a_taxa.fps),(30.0,0));
+        let so_os_quadros = pedido(&json!({"encoderMaxBitrate":0,"encoderFPS":30}),live,0,&config);
+        assert_eq!((so_os_quadros.bitrate_mbps,so_os_quadros.fps),(20.0,30));
+        assert_eq!(pedido(&json!({"encoderMaxBitrate":500}),live,0,&config).bitrate_mbps,50.0,"o limite deste PC vale");
+        assert_eq!(pedido(&json!({}),live,60,&config),live,"nada pedido, nada muda");
+    }
+    #[test]
     fn telemetry_is_json_numeric_even_when_a_peer_has_no_samples() {
         let v = metrics(&Default::default(),f32::NAN,0);
         assert_eq!(v["networkLatency"].as_f64(),Some(0.0)); assert!(v["bitrate"].is_number());
     }
     #[test]
     fn o_pedido_de_quadros_nunca_para_o_codificador_e_a_queda_do_sinal_e_reconhecida() {
-        assert_eq!(pedido_de_fps(Some(0),60,60),15);
+        assert_eq!(pedido_de_fps(Some(0),60,60),60,"zero é o campo em que ninguém mexeu");
+        assert_eq!(pedido_de_fps(Some(0),0,0),0,"e quem acompanha a tela continua acompanhando");
+        assert_eq!(pedido_de_fps(Some(1),60,60),15);
         assert_eq!(pedido_de_fps(Some(500),60,60),60);
         assert_eq!(pedido_de_fps(Some(500),60,0),240);
         assert_eq!(pedido_de_fps(None,90,120),90);

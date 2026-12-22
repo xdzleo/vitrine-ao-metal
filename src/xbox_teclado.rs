@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::{
-    layout::{campo_escondido, dica_do_campo, titulo_do_campo, typing_text, Keyboard, Typing},
+    layout::{teclado_dica, teclado_escondido, teclado_titulo, typing_text, Keyboard, Typing},
     ps5ish::S50,
     Pending,
 };
@@ -169,7 +169,7 @@ pub fn teclado(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, 
         if !do_guia { t.list.rect(0.0, 0.0, w, h, alpha(PRETO, if no_chat { 0.45 } else { 0.86 }), 0.0); }
         crate::layout::alvos_cobrir();
         let real = typing_text(ui, b.target);
-        let oculto = campo_escondido(ui, b.target).then(|| "•".repeat(real.chars().count()));
+        let oculto = teclado_escondido(ui, b.target).then(|| "•".repeat(real.chars().count()));
         let texto = oculto.as_deref().unwrap_or(real);
         let cursor = onde_esta(texto, b.fim);
         if !no_chat { pagina_do_campo(t, b, texto, cursor); }
@@ -189,7 +189,7 @@ pub(super) fn escrito(t: &mut Tela, texto: &str, cursor: usize, vazio: &str, x: 
 fn pagina_do_campo(t: &mut Tela, b: &Keyboard, texto: &str, cursor: usize) {
     let (ui, s) = (t.ui, t.r.s);
     t.ret(60.0, 60.0, t.r.w - 120.0, 960.0, 0.0, PAGINA_T);
-    t.menor(S50, 1.0, 160.0, 198.0, titulo_do_campo(ui, b.target), t.r.w - 760.0, BRANCO);
+    t.menor(S50, 1.0, 160.0, 198.0, teclado_titulo(ui, b.target), t.r.w - 760.0, BRANCO);
     t.fala(S26, 160.0, 292.0, pedido(ui, b.target), BRANCO);
     let nome = ui.gamertag.as_deref().unwrap_or("");
     let lw = t.mede(R26, nome).min(320.0);
@@ -199,7 +199,7 @@ fn pagina_do_campo(t: &mut Tela, b: &Keyboard, texto: &str, cursor: usize) {
     t.ret(152.0, 396.0, 816.0, 80.0, 8.0, PRETO);
     t.ret(160.0, 404.0, 800.0, 64.0, 4.0, argb(0xff373b3c));
     t.borda(160.0, 404.0, 800.0, 64.0, 8.0, 4.0);
-    escrito(t, texto, cursor, dica_do_campo(ui, b.target), 185.0, 437.0, 750.0);
+    escrito(t, texto, cursor, teclado_dica(ui, b.target), 185.0, 437.0, 750.0);
 
     let tem = !texto.is_empty();
     t.ret(160.0, 524.0, 284.0, 64.0, 4.0, if tem { argb(0xff3a3d3c) } else { argb(0xff292c2b) });
@@ -354,7 +354,7 @@ mod tests {
             Typing::BuscarAmigo, Typing::RecompCaminho, Typing::RecompBusca, Typing::ModsBusca, Typing::NexusChave] {
             for passo in 0..3 {
                 ui.system.ra_step = passo;
-                for c in titulo_do_campo(&ui, alvo).chars() { assert!(DO_TITULO.contains(c), "{c} fora do atlas"); }
+                for c in teclado_titulo(&ui, alvo).chars() { assert!(DO_TITULO.contains(c), "{c} fora do atlas"); }
             }
         }
     }

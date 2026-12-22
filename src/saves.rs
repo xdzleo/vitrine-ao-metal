@@ -27,10 +27,17 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "saves_nuvem.rs"]
+mod nuvem_saves;
+#[path = "saves_emuladores.rs"]
+mod saves_emuladores;
+
+pub use nuvem_saves::LoteNuvem;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// O jogo, como a ficha o conhece.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Jogo {
     pub nome: String,
     /// O alvo que a sessão de jogo abre: `steam://…`, `xbox-jogar:…`, um executável…
@@ -42,12 +49,14 @@ pub struct Jogo {
     pub pasta: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Origem {
     Xbox,
     Pc,
     Steam,
     Hydra,
+    /// A nuvem da pessoa (Google Drive e os outros de `nuvem.rs`).
+    Nuvem,
 }
 
 impl Origem {
@@ -57,6 +66,7 @@ impl Origem {
             Origem::Pc => "PC",
             Origem::Steam => "Steam",
             Origem::Hydra => "Hydra",
+            Origem::Nuvem => "Nuvem",
         }
     }
 }
@@ -97,6 +107,8 @@ pub struct Levantamento {
     /// Há saves diferentes que nunca foram ligados: quem escolhe é a pessoa, e nada é trocado
     /// sozinho até lá.
     pub conflito: bool,
+    /// Em que pé está o save deste jogo na nuvem da pessoa. Vazio: sem conta conectada.
+    pub nuvem: String,
     xbox: Option<XboxTitulo>,
     destino_fonte: Option<Fonte>,
     sugestao: usize,
@@ -344,8 +356,13 @@ fn descendentes(dir: &Path, fundo: u32) -> Vec<PathBuf> {
     let mut v = Vec::new();
     if fundo == 0 { return v; }
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // O tipo vem na própria listagem: perguntar arquivo por arquivo levava meio minuto num
+        // jogo de meio milhão de arquivos. Só um atalho de pasta precisa da pergunta.
+        let Ok(tipo) = e.file_type() else { continue };
+        if !tipo.is_dir() && !(tipo.is_symlink() && e.path().is_dir()) { continue; }
         let p = e.path();
-        if p.is_dir() { v.extend(descendentes(&p, fundo - 1)); v.push(p); }
+        v.extend(descendentes(&p, fundo - 1));
+        v.push(p);
     }
     v
 }
@@ -448,7 +465,8 @@ fn pastas_hydra_locais(raiz: &Path, appid: u32) -> Vec<(&'static str, PathBuf)> 
 
 /// O emulador que o jogo instalado usa, pelos arquivos dele na pasta.
 fn emulador_do_jogo(pasta: &Path) -> Option<&'static str> {
-    let tem = |n: &str| pasta.join(n).exists() || descendentes(pasta, 3).iter().any(|d| d.join(n).exists());
+    let dentro = descendentes(pasta, 3);
+    let tem = |n: &str| pasta.join(n).exists() || dentro.iter().any(|d| d.join(n).exists());
     if tem("OnlineFix.ini") || tem("OnlineFix64.dll") { return Some("OnlineFix"); }
     if tem("steam_settings") || tem("local_save.txt") || tem("steam_interfaces.txt") { return Some("Goldberg"); }
     if tem("codex.ini") || tem("steam_emu.ini") { return Some("CODEX"); }
@@ -1322,7 +1340,13 @@ pub fn levantar_com(jogo_ficha: &Jogo, modo: ModoXbox) -> Levantamento {
 /// `cancelar`: levantada por quem pediu quando a resposta não interessa mais; o levantamento
 /// larga a rede na hora e devolve o que tinha (marcado `parcial`).
 fn levantar_cancelavel(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: Option<Cancelar>, andamento: Option<Andamento>) -> Levantamento {
-    let _rede = (modo != ModoXbox::Local).then(|| REDE.lock().unwrap_or_else(|e| e.into_inner()));
+    // O save de um emulador não tem versão do Xbox nem da Steam: é ele e o da nuvem.
+    if saves_emuladores::e_emulador(&jogo_ficha.alvo) {
+        let mut lev = nuvem_saves::de_emulador(jogo_ficha, modo == ModoXbox::Local);
+        if modo == ModoXbox::Rede && !cancelado(&cancelar) { nuvem_saves::juntar(&mut lev); }
+        return lev;
+    }
+    let rede = (modo != ModoXbox::Local).then(|| REDE.lock().unwrap_or_else(|e| e.into_inner()));
     if cancelado(&cancelar) {
         return Levantamento { jogo: jogo_ficha.clone(), parcial: true, ..Default::default() };
     }
@@ -1335,31 +1359,44 @@ fn levantar_cancelavel(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: Option<Cance
         lev = levantar_uma_vez(jogo_ficha, modo, &cancelar, andamento);
         if lev.conta_errada { esquecer_sessao(); }
     }
+    drop(rede);
+    // Só na ficha: a sincronização de depois da partida tem a vez dela na nuvem.
+    if modo == ModoXbox::Rede && !cancelado(&cancelar) { nuvem_saves::juntar(&mut lev); }
     lev
 }
 
-fn levantar_uma_vez(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: &Option<Cancelar>, andamento: Option<Andamento>) -> Levantamento {
-    let mut lev = Levantamento { jogo: jogo_ficha.clone(), parcial: modo == ModoXbox::Local, ..Default::default() };
-    // O jogo como os saves o veem: a pasta de cima (o `<base>` do Ludusavi) e, num jogo baixado,
-    // o appid tirado dos arquivos do crack. A ficha continua com o original (é a chave dela).
-    let jogo = &com_pasta_e_appid(jogo_ficha);
-    let perfil = perfil(&jogo.nome);
-    let man = manifesto(modo != ModoXbox::Local);
+/// Os saves de um jogo de PC neste computador, sem rede nenhuma.
+struct NoPc {
+    pc: Fonte,
+    steam: Fonte,
+    hydra: Option<Fonte>,
+    /// Os caminhos do Ludusavi e do perfil, já resolvidos aqui (podem ter `*`).
+    padroes: Vec<String>,
+    /// A pasta do jogo, quando se sabe.
+    pasta: Option<PathBuf>,
+}
 
+/// `jogo`: já com a pasta de cima e o appid (`com_pasta_e_appid`).
+fn origens_do_pc(jogo: &Jogo, man: &Manifesto) -> NoPc {
     // PC e Steam: o Ludusavi (e o perfil).
     let mut pc_raizes = Vec::new();
     let mut steam_raizes = Vec::new();
-    if let Some(p) = perfil { pc_raizes.push(expandir(p.pasta_pc)); }
-    if let Some(e) = entrada(&man, jogo) {
+    let mut padroes = Vec::new();
+    let mut com_base = jogo.clone();
+    if let Some(p) = perfil(&jogo.nome) {
+        pc_raizes.push(expandir(p.pasta_pc));
+        padroes.push(expandir(p.pasta_pc).to_string_lossy().into_owned());
+    }
+    if let Some(e) = entrada(man, jogo) {
         let raiz_steam = steam_raiz().map(|r| r.join("userdata").to_string_lossy().to_lowercase());
         // Jogo da Steam não traz a pasta (o alvo é `steam://`): sem ela, os saves que ficam
         // dentro da pasta do jogo (`<base>`) não eram achados.
-        let mut com_base = jogo.clone();
         if com_base.pasta.is_none() && e.caminhos.iter().any(|c| c.contains("<base>") || c.contains("<game>")) {
             com_base.pasta = crate::installed::steam_game_by_id(jogo.steam_id).map(|g| g.install_dir);
         }
         for c in &e.caminhos {
             let Some(r) = resolver(c, &com_base) else { continue };
+            padroes.push(r.clone());
             for achado in glob(&r) {
                 let minusculo = achado.to_string_lossy().to_lowercase();
                 // O cache local da versão da loja (`Packages\…\wgs`) é do Xbox, não do PC.
@@ -1371,13 +1408,15 @@ fn levantar_uma_vez(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: &Option<Cancela
     }
     pc_raizes.sort();
     pc_raizes.dedup();
-    let pc = nova_fonte(Origem::Pc, pc_raizes.clone(), "");
+    let pc = nova_fonte(Origem::Pc, pc_raizes, "");
     let steam = nova_fonte(Origem::Steam, steam_raizes, "");
 
     // Hydra: as pastas dos emuladores de Steam (as fixas e as de dentro da pasta do jogo).
     // Mais de uma com save: vale a mais recente, que é a que o jogo usou por último.
     let emulador_instalado = jogo.pasta.as_deref().and_then(emulador_do_jogo);
     let mut candidatas = jogo.pasta.as_deref().map(|r| pastas_hydra_locais(r, jogo.steam_id)).unwrap_or_default();
+    // O emulador que manda gravar dentro da pasta do jogo não olha a de fora.
+    let local = candidatas.first().cloned();
     candidatas.extend(pastas_hydra(jogo.steam_id));
     let mut hydra: Option<Fonte> = candidatas.into_iter()
         .filter(|(_, p)| p.is_dir() && !arquivos_de(p).is_empty())
@@ -1387,13 +1426,24 @@ fn levantar_uma_vez(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: &Option<Cancela
         .fold(None, |melhor: Option<Fonte>, f| if melhor.as_ref().map_or(true, |m| f.quando > m.quando) { Some(f) } else { melhor });
     if hydra.is_none() {
         if let Some(emu) = emulador_instalado {
-            if let Some((_, pasta)) = pastas_hydra(jogo.steam_id).into_iter().find(|(n, _)| *n == emu) {
+            if let Some((emu, pasta)) = local.or_else(|| pastas_hydra(jogo.steam_id).into_iter().find(|(n, _)| *n == emu)) {
                 let mut f = nova_fonte(Origem::Hydra, vec![pasta.clone()], emu);
                 f.pasta_nova = Some(pasta);
                 hydra = Some(f);
             }
         }
     }
+    NoPc { pc, steam, hydra, padroes, pasta: com_base.pasta }
+}
+
+fn levantar_uma_vez(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: &Option<Cancelar>, andamento: Option<Andamento>) -> Levantamento {
+    let mut lev = Levantamento { jogo: jogo_ficha.clone(), parcial: modo == ModoXbox::Local, ..Default::default() };
+    // O jogo como os saves o veem: a pasta de cima (o `<base>` do Ludusavi) e, num jogo baixado,
+    // o appid tirado dos arquivos do crack. A ficha continua com o original (é a chave dela).
+    let jogo = &com_pasta_e_appid(jogo_ficha);
+    let perfil = perfil(&jogo.nome);
+    let man = manifesto(modo != ModoXbox::Local);
+    let NoPc { pc, steam, hydra, .. } = origens_do_pc(jogo, &man);
 
     // O destino: o que a versão que vai abrir lê.
     let alvo = jogo.alvo.to_lowercase();
@@ -1901,6 +1951,7 @@ pub fn aplicar(lev: &Levantamento, escolha: usize) -> Result<String, String> {
     let de = lev.fontes.get(escolha).ok_or("escolha inválida")?;
     let destino = lev.destino.ok_or("sem destino")?;
     if de.origem == destino { return Ok(String::new()); }
+    if de.origem == Origem::Nuvem { return nuvem_saves::trazer(&lev.jogo); }
     let para = lev.destino_fonte.clone().unwrap_or_else(|| Fonte {
         origem: destino, rotulo: String::new(), quando: None, arquivos: 0,
         raizes: Vec::new(), pc_arquivos: Vec::new(), pasta_nova: None, marca: String::new(),
@@ -2167,9 +2218,16 @@ pub enum Comando {
     Levantar(Jogo),
     /// Aplica a escolha e responde `Evento::Pronto` (a sessão abre o jogo depois). `origem`
     /// é a da linha escolhida: a lista pode ter mudado de ordem com a resposta da nuvem.
-    Aplicar { jogo: Jogo, escolha: usize, origem: Option<Origem> },
-    /// O jogo fechou: sincroniza as outras origens (`vistos`: ver `sincronizar`).
+    /// `a_mao`: foi a pessoa que marcou, e a nuvem não troca a escolha dela.
+    Aplicar { jogo: Jogo, escolha: usize, origem: Option<Origem>, a_mao: bool },
+    /// O jogo vai abrir sem escolha de save: só confere a nuvem da pessoa. Responde `Pronto`.
+    Preparar { jogo: Jogo },
+    /// O jogo fechou: sincroniza as outras origens (`vistos`: ver `sincronizar`) e a nuvem.
     Sincronizar { jogo: Jogo, vistos: Vistos },
+    /// Sincroniza este jogo com a nuvem da pessoa agora. `origem`: a linha marcada por ela.
+    NuvemAgora { jogo: Jogo, vistos: Vistos, origem: Option<Origem> },
+    /// Sincroniza a biblioteca inteira com a nuvem da pessoa (num fio à parte).
+    NuvemTodos(Vec<Jogo>),
     /// Baixa o save da nuvem de todos os jogos da conta (num fio à parte).
     BaixarTodos,
 }
@@ -2180,8 +2238,33 @@ pub enum Evento {
     Andamento { alvo: String, feito: u64, total: u64 },
     Pronto { alvo: String, mensagem: Result<String, String> },
     Sincronizado(Result<String, String>),
+    /// A resposta do `NuvemAgora`: a ficha aberta é lida de novo.
+    NuvemFeita { alvo: String, mensagem: Result<String, String> },
     /// Andamento do `BaixarTodos`; o último vem com `terminou`.
     Lote(Lote),
+}
+
+/// Duas respostas numa só. Uma falha não esconde o que deu certo na outra.
+fn juntar_mensagens(a: Result<String, String>, b: Result<String, String>) -> Result<String, String> {
+    let junto = |a: &str, b: &str| if a.is_empty() || b.is_empty() { format!("{a}{b}") } else { format!("{a} · {b}") };
+    match (a, b) {
+        (Ok(a), Ok(b)) => Ok(junto(&a, &b)),
+        (Err(a), Ok(b)) | (Ok(b), Err(a)) | (Err(a), Err(b)) => Err(junto(&a, &b)),
+    }
+}
+
+/// A conta da nuvem mudou: o que se sabia da outra não vale mais.
+pub(crate) fn nuvem_trocou() {
+    nuvem_saves::trocou();
+}
+
+/// A sessão de um jogo começou e acabou: o que o emulador grava no meio é o save dele, e nada
+/// sobe sozinho enquanto há jogo aberto.
+pub fn abriu(alvo: &str) {
+    nuvem_saves::abriu(alvo);
+}
+pub fn fechou() {
+    nuvem_saves::fechou();
 }
 
 pub struct Servico {
@@ -2193,6 +2276,7 @@ impl Servico {
     pub fn start() -> Self {
         let (tx, entrada) = std::sync::mpsc::channel::<Comando>();
         let (saida, rx) = std::sync::mpsc::channel::<Evento>();
+        let _ = std::thread::Builder::new().name("vitrine-nuvem-fila".into()).spawn(nuvem_saves::vigiar_fila);
         let _ = std::thread::Builder::new().name("vitrine-saves".into()).spawn(move || {
             /* A NUVEM DE CADA FICHA VAI NUM FIO À PARTE. Antes era tudo neste fio, em fila: um
              * save grande (97 s medidos) segurava os saves de todas as fichas abertas depois,
@@ -2257,7 +2341,31 @@ impl Servico {
                         if let Ok(fio) = fio { voo = Some((alvo, cancelar, fio)); }
                         continue;
                     }
-                    Comando::Aplicar { jogo, escolha, origem } => {
+                    Comando::Preparar { jogo } => {
+                        // O fim da partida anterior ainda subindo: o save que vai abrir é o dela.
+                        if sinc.as_ref().is_some_and(|(a, _)| *a == jogo.alvo) {
+                            if let Some((_, fio)) = sinc.take() { let _ = fio.join(); }
+                        }
+                        Evento::Pronto { mensagem: Ok(nuvem_saves::antes_de_abrir(&jogo)), alvo: jogo.alvo }
+                    }
+                    Comando::NuvemAgora { jogo, vistos, origem } => {
+                        largar(&mut voo);
+                        *ultimo.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        let (saida, antes, alvo) = (saida.clone(), sinc.take(), jogo.alvo.clone());
+                        let fio = std::thread::Builder::new().name("vitrine-saves-nuvem-agora".into()).spawn(move || {
+                            if let Some((_, fio)) = antes { let _ = fio.join(); }
+                            let mensagem = nuvem_saves::agora(&jogo, &vistos, origem);
+                            let _ = saida.send(Evento::NuvemFeita { alvo: jogo.alvo, mensagem });
+                            crate::wake::notify();
+                        });
+                        if let Ok(fio) = fio { sinc = Some((alvo, fio)); }
+                        continue;
+                    }
+                    Comando::NuvemTodos(jogos) => {
+                        let _ = std::thread::Builder::new().name("vitrine-nuvem-todos".into()).spawn(move || nuvem_saves::todos(jogos));
+                        continue;
+                    }
+                    Comando::Aplicar { jogo, escolha, origem, a_mao } => {
                         if sinc.as_ref().is_some_and(|(a, _)| *a == jogo.alvo) {
                             if let Some((_, fio)) = sinc.take() { let _ = fio.join(); }
                             *ultimo.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2270,14 +2378,23 @@ impl Servico {
                         }
                         let guardado = ultimo.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|l| l.jogo == jogo && !l.parcial);
                         let lev = match guardado { Some(l) => l, None => levantar(&jogo) };
-                        let mensagem = indice_da_escolha(&lev, escolha, origem).and_then(|i| aplicar(&lev, i));
+                        let indice = indice_da_escolha(&lev, escolha, origem);
+                        let da_nuvem = indice.as_ref().is_ok_and(|i| lev.fontes[*i].origem == Origem::Nuvem);
+                        let mut mensagem = indice.and_then(|i| aplicar(&lev, i));
+                        // A escolha pode ter saído antes de a nuvem responder.
+                        if !a_mao && !da_nuvem {
+                            let m = nuvem_saves::antes_de_abrir(&jogo);
+                            if !m.is_empty() { mensagem = juntar_mensagens(mensagem, Ok(m)); }
+                        }
                         Evento::Pronto { alvo: jogo.alvo, mensagem }
                     }
                     Comando::Sincronizar { jogo, vistos } => {
                         let (saida, antes, alvo) = (saida.clone(), sinc.take(), jogo.alvo.clone());
                         let fio = std::thread::Builder::new().name("vitrine-saves-sinc".into()).spawn(move || {
                             if let Some((_, fio)) = antes { let _ = fio.join(); }
-                            let _ = saida.send(Evento::Sincronizado(sincronizar(&jogo, &vistos)));
+                            let daqui = sincronizar(&jogo, &vistos);
+                            let r = juntar_mensagens(daqui, nuvem_saves::depois_de_jogar(&jogo, &vistos));
+                            let _ = saida.send(Evento::Sincronizado(r));
                             crate::wake::notify();
                         });
                         if let Ok(fio) = fio { sinc = Some((alvo, fio)); }

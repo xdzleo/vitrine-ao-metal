@@ -46,7 +46,7 @@ fn nome(p: &Path) -> String {
 /// instala) ou, sem ela, `%APPDATA%\Ryujinx`, a do Ryujinx que a pessoa instalou por conta
 /// própria (`AppDataManager` do Ryujinx). Antes só a `portable` era olhada, e os saves desse
 /// Ryujinx nunca davam conquista.
-fn raiz_ryujinx(dir: &Path) -> PathBuf {
+pub(crate) fn raiz_ryujinx(dir: &Path) -> PathBuf {
     let portatil = dir.join("portable");
     if portatil.is_dir() {
         return portatil;

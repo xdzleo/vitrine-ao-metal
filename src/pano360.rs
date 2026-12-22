@@ -47,7 +47,7 @@ const LEVE: &str = "Segoe UI Light";
 
 /// Os tamanhos que faltam nas do PS5ish, em 1080p. Entram no atlas logo depois delas
 /// (`ps5ish::fontes`).
-pub(crate) const LETRAS: [(f32, Weight, &str); 11] = [
+pub(crate) const LETRAS: [(f32, Weight, &str); 15] = [
     (23.0, Weight::Normal, NORMAL),
     (28.0, Weight::Normal, NORMAL),
     (30.0, Weight::Normal, NORMAL),
@@ -59,6 +59,10 @@ pub(crate) const LETRAS: [(f32, Weight, &str); 11] = [
     (66.0, Weight::Light, LEVE),
     (84.0, Weight::Normal, GLIFOS),
     (51.0, Weight::Normal, DESENHOS),
+    (28.0, Weight::Light, LEVE),
+    (30.0, Weight::Light, LEVE),
+    (32.0, Weight::Light, LEVE),
+    (36.0, Weight::Light, LEVE),
 ];
 const ICONE84: usize = ps5ish::QUANTAS + 9;
 const DESENHO51: usize = ps5ish::QUANTAS + 10;

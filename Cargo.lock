@@ -8278,7 +8278,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vitrine"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -8291,6 +8291,7 @@ dependencies = [
  "cpal",
  "davey",
  "embed-resource",
+ "flate2",
  "futures-util",
  "hmac 0.12.1",
  "libsqlite3-sys",

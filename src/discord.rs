@@ -118,6 +118,13 @@ pub(crate) fn em_captura() -> bool {
 }
 
 impl Servico {
+    /// Só nos testes: ninguém do outro lado, os pedidos ficam em quem recebe.
+    #[cfg(test)]
+    pub fn mudo() -> (Self, mpsc::UnboundedReceiver<Comando>) {
+        let (comandos, fim) = mpsc::unbounded_channel();
+        (Self { comandos, retrato: Arc::default(), chamada: Arc::default() }, fim)
+    }
+
     pub fn start() -> Self {
         let (comandos, entrada) = mpsc::unbounded_channel::<Comando>();
         let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();

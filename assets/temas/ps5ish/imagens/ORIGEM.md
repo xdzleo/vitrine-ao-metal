@@ -3,7 +3,7 @@
 Arquivos do tema **PS5ish** para o Playnite, de David Griggs (davidkgriggs), versão 5.0.3,
 licença MIT (ver `../LICENSE`): <https://github.com/davidkgriggs/PS5ish>.
 
-Estão aqui **sem nenhuma alteração**: os bytes são os do repositório original (o SHA-256 de
+As da tabela estão aqui **sem nenhuma alteração**: os bytes são os do repositório original (o SHA-256 de
 cada um confere com o arquivo de origem). Dois foram só renomeados, para não confundir com os
 ícones das outras plataformas, que o Tungsten não usa. O `vitrine.exe` os leva embutidos e os
 reduz, uma vez, para o tamanho em que o XAML do tema os desenha (ver `src/ps5ish_folha.rs`).
@@ -30,6 +30,9 @@ reduz, uma vez, para o tamanho em que o XAML do tema os desenha (ver `src/ps5ish
 | `Trophy_Bronze.png` | `source/Images/Trophy_Bronze.png` | `6e25ceecd1ee492e` |
 | `Trophy_Gold.png` | `source/Images/Trophy_Gold.png` | `3e42975916656ff7` |
 | `Trophy_Silver.png` | `source/Images/Trophy_Silver.png` | `15fc93f5e57a2995` |
+
+Não vêm do tema: `Trophy_Platinum.png`, `Nivel.png`, `Trofeu_Oculto.png` e as quatro
+`Raridade_*.png`. São desenhos feitos aqui, por `../montar_trofeus.py`.
 
 ## Os sons (`../sons`)
 

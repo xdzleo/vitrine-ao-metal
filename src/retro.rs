@@ -105,17 +105,41 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Os arquivos de dados de um `.cue` (as faixas `FILE "x.bin" BINARY`).
-fn cue_files(cue: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(cue) else { return Vec::new() };
-    if text.len() > 64 * 1024 {
-        return Vec::new();
+/// O texto de uma lista (`.cue`, `.m3u`). O `.cue` antigo é gravado em ANSI, e um acento no
+/// nome do jogo fazia a leitura como UTF-8 falhar: o disco perdia o console dele.
+fn texto_da_lista(path: &Path) -> Option<String> {
+    let bytes = read_head(path, 64 * 1024 + 1);
+    if bytes.len() > 64 * 1024 {
+        return None;
     }
+    Some(match String::from_utf8(bytes) {
+        Ok(t) => t.trim_start_matches('\u{feff}').to_string(),
+        Err(e) => e.as_bytes().iter().map(|&b| b as char).collect(),
+    })
+}
+
+/// Os discos de um `.m3u`, na ordem em que ele os lista.
+pub fn m3u_files(m3u: &Path) -> Vec<PathBuf> {
+    let dir = m3u.parent().unwrap_or(Path::new("."));
+    texto_da_lista(m3u)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        // `.\Disco 1.cue` é o mesmo `Disco 1.cue` da pasta do .m3u.
+        .map(|l| dir.join(l.trim_start_matches(".\\").trim_start_matches("./")))
+        .take(100)
+        .collect()
+}
+
+/// Os arquivos de dados de um `.cue` (as faixas `FILE "x.bin" BINARY`).
+pub fn cue_files(cue: &Path) -> Vec<PathBuf> {
+    let Some(text) = texto_da_lista(cue) else { return Vec::new() };
     let dir = cue.parent().unwrap_or(Path::new("."));
     text.lines()
         .filter_map(|line| {
             let line = line.trim();
-            let rest = line.strip_prefix("FILE").or_else(|| line.strip_prefix("file"))?.trim();
+            let rest = line.get(..5).filter(|p| p.trim_end().eq_ignore_ascii_case("file")).map(|_| line[5..].trim())?;
             let name = if let Some(r) = rest.strip_prefix('"') { r.split('"').next()? } else { rest.split_whitespace().next()? };
             let name = Path::new(name).file_name()?;
             Some(dir.join(name))
@@ -156,7 +180,8 @@ pub fn disc_system(path: &Path) -> Option<System> {
             }
             for at in [0x9320usize, 0x8008] {
                 if head.get(at..at + 11) == Some(b"PLAYSTATION".as_slice()) {
-                    return Some(System::Ps1);
+                    // Os primeiros jogos de PS2 saíram em CD, com a mesma marca.
+                    return Some(crate::emulators::playstation_do_disco(file).unwrap_or(System::Ps1));
                 }
             }
         }
@@ -186,15 +211,98 @@ pub fn path_hint(path: &Path) -> Option<System> {
     }
 }
 
-/// Cartucho de Mega Drive em `.bin`: o cabeçalho diz "SEGA" em 0x100.
-pub fn genesis_bin(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else { return false };
-    if meta.len() > 16 * 1024 * 1024 || meta.len() < 0x200 {
-        return false;
+/// O caminho fala de PlayStation 2: é o que separa o jogo de PS2 em CD, dentro de um CHD.
+pub fn hint_ps2(path: &Path) -> bool {
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| matches!(*w, "ps2" | "playstation2")) || words.windows(2).any(|w| w == ["playstation", "2"])
+}
+
+/// O cartucho da Sega em `.bin`: o cabeçalho diz "SEGA" em 0x100, e no 32X, "SEGA 32X".
+pub fn sega_bin(path: &Path) -> Option<System> {
+    let size = path.metadata().ok()?.len();
+    if !(0x200..=16 * 1024 * 1024).contains(&size) {
+        return None;
     }
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let mut magic = [0u8; 4];
-    file.seek(SeekFrom::Start(0x100)).is_ok() && file.read_exact(&mut magic).is_ok() && &magic == b"SEGA"
+    sega_header(&read_head(path, 0x200))
+}
+
+fn sega_header(head: &[u8]) -> Option<System> {
+    let name = head.get(0x100..0x110)?;
+    if name.starts_with(b"SEGA 32X") {
+        Some(System::Sega32x)
+    } else if name.starts_with(b"SEGA") || name.starts_with(b" SEGA") {
+        Some(System::Genesis)
+    } else {
+        None
+    }
+}
+
+/// Quanto do começo de uma ROM `proves` olha.
+pub const HEAD: usize = 4096;
+
+/// Só letras: nenhum byte de controle além de tabulação e quebra de linha.
+fn is_text(head: &[u8]) -> bool {
+    head.iter().all(|&b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1a | 0x1b))
+}
+
+/// O arquivo é mesmo um cartucho deste console, e não outra coisa com a mesma extensão?
+///
+/// A EXTENSÃO SOZINHA NÃO DECIDE na pasta de downloads, que também tem jogo de PC: o
+/// `setup.int` do OpenTyrian virava um jogo de Intellivision, e `.vb` (Visual Basic), `.ws`
+/// (os scripts do Witcher 3), `.col` e `.gen` são arquivos comuns de jogo. `head` é o começo
+/// do arquivo (até `HEAD`), `size` o tamanho e `tail` os últimos 16 bytes, quando se tem.
+pub fn proves(system: System, ext: &str, head: &[u8], size: u64, tail: Option<&[u8]>) -> bool {
+    use System::*;
+    let at = |i: usize, magic: &[u8]| head.get(i..i + magic.len()) == Some(magic);
+    let binary = |min: u64| size >= min && !is_text(head);
+    // Blocos de 1 KB, com ou sem os 512 bytes que os copiadores punham na frente.
+    let blocks = |min: u64| binary(min) && matches!(size % 1024, 0 | 512);
+    match system {
+        Nes => at(0, b"NES\x1a") || at(0, b"UNIF"),
+        Fds => at(0, b"FDS\x1a") || at(0, b"\x01*NINTENDO-HVC*"),
+        Snes => binary(0x8000),
+        N64 => [[0x80, 0x37, 0x12, 0x40], [0x37, 0x80, 0x40, 0x12], [0x40, 0x12, 0x37, 0x80]].iter().any(|m| at(0, m)),
+        VirtualBoy => binary(0x10000) && size.is_power_of_two(),
+        GameBoy | GameBoyColor => at(0x104, &[0xce, 0xed, 0x66, 0x66]) || (binary(0x8000) && size % 0x4000 == 0),
+        GameBoyAdvance => at(4, &[0x24, 0xff, 0xae, 0x51]) || (head.get(0xb2) == Some(&0x96) && binary(0xc0)),
+        Nds => at(0xc0, &[0x24, 0xff, 0xae, 0x51]) || at(0x15c, &[0x56, 0xcf]),
+        Atari2600 => binary(2048),
+        Atari7800 => at(1, b"ATARI7800") || blocks(0x4000),
+        Lynx => at(0, b"LYNX") || blocks(0x8000),
+        Jaguar => blocks(0x10000),
+        Coleco => at(0, &[0xaa, 0x55]) || at(0, &[0x55, 0xaa]),
+        Intellivision => head.first() == Some(&0xa8) || (binary(4096) && size % 1024 == 0),
+        Sg1000 | MasterSystem | GameGear | PcEngine => blocks(0x2000),
+        // O `.smd` vem embaralhado, com a marca do copiador no lugar do "SEGA".
+        Genesis => sega_header(head) == Some(Genesis) || (ext == "smd" && at(8, &[0xaa, 0xbb])),
+        Sega32x => sega_header(head).is_some(),
+        NeoGeoPocket | NeoGeoPocketColor => head.get(..0x1c).is_some_and(|h| find(h, b"SNK")),
+        WonderSwan | WonderSwanColor => binary(0x8000) && tail.map_or(size % 0x8000 == 0, |t| t.first() == Some(&0xea)),
+        Dreamcast => match ext {
+            // O `.gdi` começa pelo número de faixas; o `.cdi` acaba na versão do DiscJuggler.
+            "gdi" => size < 64 * 1024 && String::from_utf8_lossy(head).split_whitespace().next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| (1..=99).contains(&n)),
+            _ => tail.and_then(|t| t.get(8..12)).is_some_and(|v| matches!(v, [4..=6, 0, 0, 0x80])),
+        },
+        _ => false,
+    }
+}
+
+/// `proves` de um arquivo do disco.
+pub fn proven(system: System, path: &Path) -> bool {
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let Ok(size) = path.metadata().map(|m| m.len()) else { return false };
+    let head = read_head(path, HEAD);
+    let tail = (size >= 16)
+        .then(|| {
+            let mut file = std::fs::File::open(path).ok()?;
+            let mut end = [0u8; 16];
+            file.seek(SeekFrom::Start(size - 16)).ok()?;
+            file.read_exact(&mut end).ok()?;
+            Some(end)
+        })
+        .flatten();
+    proves(system, &ext, &head, size, tail.as_ref().map(|t| t.as_slice()))
 }
 
 /// O RetroArch na pasta: o executável principal, não o instalador.
@@ -273,9 +381,39 @@ mod tests {
         let mut md = vec![0u8; 0x400];
         md[0x100..0x104].copy_from_slice(b"SEGA");
         std::fs::write(dir.join("sonic.bin"), md).unwrap();
-        assert!(genesis_bin(&dir.join("sonic.bin")));
-        assert!(!genesis_bin(&dir.join("t1.bin")));
+        assert_eq!(sega_bin(&dir.join("sonic.bin")), Some(System::Genesis));
+        assert_eq!(sega_bin(&dir.join("t1.bin")), None);
+        let mut x32 = vec![0u8; 0x400];
+        x32[0x100..0x108].copy_from_slice(b"SEGA 32X");
+        std::fs::write(dir.join("doom.bin"), x32).unwrap();
+        assert_eq!(sega_bin(&dir.join("doom.bin")), Some(System::Sega32x));
+        // O .cue antigo, em ANSI e com acento, e o `File` escrito de outro jeito.
+        std::fs::write(dir.join("Ação.cue"), b"File \"sat.bin\" BINARY\r\nREM Edi\xe7\xe3o\r\n").unwrap();
+        assert_eq!(disc_system(&dir.join("Ação.cue")), Some(System::Saturn));
+        assert!(hint_ps2(Path::new("D:/Jogos/PS2/Ico.chd")) && hint_ps2(Path::new("D:/PlayStation 2/Ico.chd")));
+        assert!(!hint_ps2(Path::new("D:/PlayStation/Tekken 2.chd")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Os arquivos de jogo de PC que têm extensão de ROM.
+    #[test]
+    fn arquivo_de_pc_com_extensao_de_rom_nao_e_rom() {
+        use System::*;
+        let script = b"function OnSpawned( spawnData : SEntitySpawnData )\n{\n}\n".repeat(80);
+        for (s, ext) in [(WonderSwan, "ws"), (VirtualBoy, "vb"), (Intellivision, "int"), (Coleco, "col"), (GameBoy, "gb"), (Snes, "sfc"), (Sg1000, "sg"), (Genesis, "gen"), (Dreamcast, "gdi")] {
+            assert!(!proves(s, ext, &script, 65536, Some(&script[..16])), "{ext}");
+        }
+        // O `setup.int` do OpenTyrian: binário, mas de 7451 bytes.
+        let mut dados = vec![0u8; 4096];
+        dados[1] = 7;
+        assert!(!proves(Intellivision, "int", &dados, 7451, None));
+        assert!(proves(Intellivision, "int", &dados, 16384, None));
+        assert!(proves(Snes, "sfc", &dados, 524288 + 512, None));
+        assert!(!proves(N64, "n64", &dados, 8 << 20, None));
+        assert!(proves(N64, "z64", &[0x80, 0x37, 0x12, 0x40, 0], 8 << 20, None));
+        assert!(proves(WonderSwan, "ws", &dados, 1 << 20, Some(&[0xea, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert!(proves(Dreamcast, "gdi", b"3\r\n1 0 4 2352 track01.bin 0\r\n", 90, None));
+        assert!(proves(Dreamcast, "cdi", &dados, 700 << 20, Some(&[0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0x80, 0, 0, 0, 0])));
     }
 
     /// Uma subpasta que não se deixa listar (a busca a abre antes da do RetroArch)

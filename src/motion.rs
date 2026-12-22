@@ -80,6 +80,11 @@ pub const HOME_ART_IN: f32 = 0.55;
 pub const CONQUISTAS_IN: f32 = 0.95;
 /// O item da galeria da ficha acendendo.
 pub const MEDIA_IN: f32 = 0.40;
+/// Uma imagem da galeria passando para a outra (LB e RB).
+pub const MIDIA_TROCA: f32 = 0.22;
+/// A legenda da galeria em tela cheia: quanto fica, e o fim em que se apaga.
+pub const LEGENDA_FICA: f32 = 3.0;
+pub const LEGENDA_SAI: f32 = 0.4;
 /// O teclado sobe.
 pub const KEYBOARD_IN: f32 = 0.18;
 /// O foco da grade acende.
@@ -366,9 +371,17 @@ pub struct Motion {
     /* ficha do jogo */
     pub info_in: Clock,
     pub hero_in: Clock,
-    /// A mídia da galeria acendendo: cada item novo entra por cima da arte.
+    /// A mídia da galeria acendendo por cima da arte: a primeira, ou a que veio depois de
+    /// uma que falhou.
     pub media_in: Clock,
-    seen_media: (bool, usize),
+    seen_media: bool,
+    /// Uma imagem da galeria passando para a outra. Quem reinicia é o laço, quando a nova
+    /// chega à placa (ver `midia::Palco`).
+    pub midia_troca: Clock,
+    /// A galeria da ficha tomando a tela inteira, e a legenda dela.
+    pub galeria_cheia: Follow,
+    pub galeria_legenda: Clock,
+    seen_galeria: Option<usize>,
     /// A troca da arte de fundo: a nova entrando e a anterior saindo. Quem reinicia é o
     /// laço, que é quem sabe quando a arte de um jogo chegou à placa ou deixou de valer.
     pub hero_swap: Clock,
@@ -571,7 +584,8 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
     let arte_cheia = if ui.arte_de != 0 && ui.arte_de == ui.home_appid { 1.0 } else { 0.0 };
     let home_feature = ui.home_feature;
     let home_art = ui.home_hero;
-    let media_seen = (ui.media_ready, ui.media_index);
+    let media_seen = ui.media_ready;
+    let galeria = (ui.screen == Screen::Detail && ui.galeria_cheia).then_some(ui.media_index);
     let scroll = ui.scroll;
     let selected = ui.selected;
     let grid_focus = ui.focus == Focus::Grid;
@@ -682,10 +696,19 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
     }
     moving |= m.info_in.step(dt, INFO_IN);
     if matches!(screen, Screen::Detail | Screen::Library) && media_seen != m.seen_media {
-        if media_seen.0 && !m.reduced { m.media_in.restart(); }
+        if media_seen && !m.reduced { m.media_in.restart(); }
         m.seen_media = media_seen;
     }
     moving |= m.media_in.step(dt, MEDIA_IN);
+    moving |= m.midia_troca.step(dt, MIDIA_TROCA);
+    if screen != Screen::Detail { m.galeria_cheia.snap(0.0); }
+    moving |= m.galeria_cheia.step(galeria.is_some() as u8 as f32, 18.0, dt, 0.004);
+    // Abrir ou trocar de imagem acende a legenda de novo.
+    if galeria != m.seen_galeria {
+        if galeria.is_some() { m.galeria_legenda.restart(); }
+        m.seen_galeria = galeria;
+    }
+    moving |= m.galeria_legenda.step(dt, LEGENDA_FICA);
     moving |= m.hero_swap.step(dt, HERO_SWAP);
     moving |= m.hero_out.step(dt, HERO_OUT);
     // A arte de fundo da Home e da Biblioteca acende quando chega (ou troca de jogo).
@@ -977,6 +1000,40 @@ mod tests {
     use super::*;
 
     /// A ficha de um tema abre com a arte do jogo do Início saindo, e não congelada atrás.
+    #[test]
+    fn trocar_a_imagem_da_galeria_nao_acende_do_zero() {
+        let mut ui = UiState { screen: Screen::Detail, media_count: 4, ..Default::default() };
+        ui.motion.reduced = false;
+        for _ in 0..120 { step(&mut ui, 0.016); }
+        // A primeira imagem acende por cima da arte.
+        ui.media_ready = true;
+        step(&mut ui, 0.016);
+        assert!(ui.motion.media_in.running());
+        for _ in 0..120 { step(&mut ui, 0.016); }
+        assert!(!ui.motion.media_in.running());
+        // RB: a de antes continua acesa por inteiro. Reiniciar aqui era a piscada.
+        ui.media_index = 1;
+        step(&mut ui, 0.016);
+        assert!(!ui.motion.media_in.running() && ui.motion.media_in.ease(0.0, MEDIA_IN) == 1.0);
+        // A nova chegou à placa: uma passa para a outra e o relógio para.
+        ui.motion.midia_troca.restart();
+        assert!(step(&mut ui, 0.016) && ui.motion.midia_troca.linear(0.0, MIDIA_TROCA) < 0.2);
+        for _ in 0..20 { step(&mut ui, 0.016); }
+        assert!(!ui.motion.midia_troca.running());
+        // A tela inteira: a legenda acende ao abrir e a cada troca, e depois a tela descansa.
+        for index in [1, 2] {
+            (ui.galeria_cheia, ui.media_index) = (true, index);
+            step(&mut ui, 0.016);
+            assert!(ui.motion.galeria_legenda.running());
+            for _ in 0..400 { step(&mut ui, 0.016); }
+            assert!(!ui.motion.galeria_legenda.running() && ui.motion.galeria_cheia.get(1.0) > 0.99);
+        }
+        // Fora da ficha ela não fica nem um quadro.
+        ui.screen = Screen::Library;
+        step(&mut ui, 0.016);
+        assert_eq!(ui.motion.galeria_cheia.get(0.0), 0.0);
+    }
+
     #[test]
     fn a_arte_do_inicio_sai_quando_a_ficha_de_outro_jogo_abre() {
         let mut ui = UiState::default();

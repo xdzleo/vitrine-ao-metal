@@ -43,6 +43,7 @@ fn aperto(r: &mut Sorteio) -> Pending {
         13 => p.toggle_search = true,
         14 => if r.ate(2) == 0 { p.tab_prev = true } else { p.tab_next = true },
         15 => if r.ate(2) == 0 { p.filter_prev = true } else { p.filter_next = true },
+        16 if r.ate(3) == 0 => p.r3 = true,
         _ => p.typed.push(['a', 'ç', 'é', '1', ' '][r.ate(5) as usize]),
     }
     p
@@ -86,9 +87,10 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
         // Os temas andam no Início (e no guia do Xbox) do jeito deles, como no laço principal.
         let acao = match (ui.tema, ui.console.page) {
             (temas::Tema::Ps5ish, console_model::Page::Home) => {
-                ps5ish::chegar(ui, true);
-                ps5ish::passo(&mut ui.console, entrada, jogos, false, ps5ish::botoes(ui.ps5_video))
+                ps5_inicio::chegar(ui, true);
+                ps5_inicio::passo(ui, entrada, p.settings, false)
             }
+            (temas::Tema::Ps5ish, console_model::Page::Quick | console_model::Page::Power) => ps5_guia::passo_do_guia(ui, entrada, p.settings, false),
             (temas::Tema::Xbox, console_model::Page::Home) => {
                 xboxish::chegar(ui, true);
                 xboxish::passo(ui, entrada, false)
@@ -213,6 +215,8 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
     let grid = layout::Grid { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, columns: 6, cell_w: 200.0, cell_h: 300.0, rows: 3, ..unsafe { std::mem::zeroed() } };
     let tema = temas::Tema::TODOS[semente as usize % temas::Tema::TODOS.len()];
     let mut ui = UiState { screen: layout::Screen::Console, tema, ..Default::default() };
+    // As linhas só de bateria entram na lista de Controle e aparelhos.
+    ui.trocar_baterias(baterias::de_exemplo());
     let mut historico: Vec<String> = Vec::new();
     for passo in 0..passos {
         // De vez em quando a lista é refeita por baixo (a Steam chegou, um download terminou).
@@ -239,7 +243,10 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
         ui.xbox_grupos = if tema == temas::Tema::Xbox && visible.len() > 6 { vec![(listas::Prateleira::Jogados, vec![3, 4, 5]), (listas::Prateleira::Melhores, vec![0, 1, 2, 6])] } else { Vec::new() };
         // Os filtros do 360 mudam com a lista, como os da biblioteca de verdade.
         ui.x360_listas = if tema.do_360() && !visible.is_empty() { vec![("Todos", visible.clone()), ("Favoritos", visible.iter().copied().step_by(3).collect())] } else { Vec::new() };
-        ui.media_count = semente as usize % 4;
+        // De outros bits da semente: com os do tema, a ficha da casa nunca tinha imagem.
+        ui.media_count = if ui.screen == layout::Screen::Detail { (semente >> 9) as usize % 4 } else { 0 };
+        // O laço faz o mesmo a cada quadro (ver a galeria da ficha em `main`).
+        if ui.media_count == 0 { ui.galeria_cheia = false; }
         quadro(&p, &mut ui, &mut lib, &visible, &grid, jogos);
         visto.insert(format!("{:?}", ui.screen));
         visto.insert(format!("{tema:?} {:?}", ui.screen));
@@ -247,6 +254,10 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
         if dash360::no_guia(&ui) { visto.insert(format!("o guia do 360 {tema:?}")); }
         if ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Switcher { visto.insert("troca de aplicativo".into()); }
         if ui.keyboard.is_some() { visto.insert("teclado".into()); }
+        if ui.galeria_cheia && ui.screen == layout::Screen::Detail {
+            assert!(ui.media_index < ui.media_count, "a galeria cheia fora da lista\n  {}", historico.join("\n  "));
+            visto.insert("a galeria na tela inteira".into());
+        }
         if ui.screen == layout::Screen::Settings && ui.settings_focus == settings_screen::Focus::Actions { visto.insert("ações das configurações".into()); }
         let _ = motion::step(&mut ui, 0.016);
         conferir(&ui, &visible, &format!("semente {semente} passo {passo}\n  {}", historico.join("\n  ")));
@@ -264,7 +275,7 @@ fn partida(semente: u64, passos: usize, visto: &mut std::collections::BTreeSet<S
 fn descrever(p: &Pending) -> String {
     let mut s = String::new();
     for (nome, n) in [("↑", p.up), ("↓", p.down), ("←", p.left), ("→", p.right)] { if n > 0 { s += &format!("{nome}{n} "); } }
-    for (nome, b) in [("Guia segurado", p.guide_hold), ("Guia", p.guide), ("Start", p.settings), ("A", p.accept), ("B", p.back), ("X", p.favorite), ("Y", p.toggle_search), ("LB", p.tab_prev), ("RB", p.tab_next), ("LT", p.filter_prev), ("RT", p.filter_next)] { if b { s += nome; s += " "; } }
+    for (nome, b) in [("Guia segurado", p.guide_hold), ("Guia", p.guide), ("Start", p.settings), ("A", p.accept), ("B", p.back), ("X", p.favorite), ("Y", p.toggle_search), ("LB", p.tab_prev), ("RB", p.tab_next), ("LT", p.filter_prev), ("RT", p.filter_next), ("R3", p.r3)] { if b { s += nome; s += " "; } }
     if !p.typed.is_empty() { s += &format!("digitou {:?}", p.typed); }
     s
 }
@@ -279,9 +290,49 @@ fn macaco_do_controle() {
     // O macaco tem de passar por todas as telas deste teste, senão ele não prova nada.
     for tela in ["Console", "Library", "Detail", "Downloads", "Settings", "teclado", "ações das configurações", "troca de aplicativo",
         "Xbox Library", "Xbox Detail", "Ps5ish Library", "Ps5ish Detail", "Xbox360 Library", "Xbox360 Detail", "Blades Library", "Blades Detail",
-        "o guia do Xbox", "o guia do 360 Xbox360", "o guia do 360 Blades"] {
+        "o guia do Xbox", "o guia do 360 Xbox360", "o guia do 360 Blades", "a galeria na tela inteira"] {
         assert!(visto.contains(tela), "o macaco nunca chegou em {tela}: {visto:?}");
     }
+}
+
+/// A galeria da ficha no tema da casa: LB e RB trocam a imagem dentro e fora da tela inteira,
+/// Y abre, e o que fecha não sai da ficha nem aperta o botão que está atrás.
+#[test]
+fn a_galeria_da_ficha_abre_na_tela_inteira() {
+    let (mut lib, visible) = biblioteca(7);
+    let grid = layout::Grid { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, columns: 6, cell_w: 200.0, cell_h: 300.0, rows: 3, ..unsafe { std::mem::zeroed() } };
+    let mut ui = UiState { screen: layout::Screen::Detail, tema: temas::Tema::Tungsten, media_count: 3, ..Default::default() };
+    let mut aperta = |ui: &mut UiState, p: Pending| quadro(&p, ui, &mut lib, &visible, &grid, 6);
+    let y = || Pending { toggle_search: true, ..Default::default() };
+    aperta(&mut ui, Pending { tab_next: true, ..Default::default() });
+    assert_eq!((ui.media_index, ui.galeria_cheia), (1, false));
+    aperta(&mut ui, y());
+    assert!(ui.galeria_cheia);
+    // Dentro dela: os ombros e os lados, dando a volta. O botão em foco na ficha não anda.
+    for (p, onde) in [(Pending { tab_next: true, ..Default::default() }, 2), (Pending { right: 1, ..Default::default() }, 0),
+        (Pending { left: 1, ..Default::default() }, 2), (Pending { tab_prev: true, ..Default::default() }, 1), (Pending { left: 7, ..Default::default() }, 0)] {
+        aperta(&mut ui, p);
+        assert_eq!((ui.media_index, ui.galeria_cheia, ui.detail_action), (onde, true, 0));
+    }
+    // Os gatilhos e as setas não mexem na aba de trás.
+    aperta(&mut ui, Pending { filter_next: true, ..Default::default() });
+    assert_eq!((ui.detail_tab, ui.galeria_cheia), (0, true));
+    for fecha in [Pending { back: true, ..Default::default() }, Pending { accept: true, ..Default::default() }, y()] {
+        ui.galeria_cheia = true;
+        aperta(&mut ui, fecha);
+        assert_eq!((ui.galeria_cheia, ui.screen, ui.detail_action), (false, layout::Screen::Detail, 0));
+    }
+    // Sem imagem nenhuma, ou na página de conquistas, o Y não abre nada.
+    ui.media_count = 0;
+    aperta(&mut ui, y());
+    assert!(!ui.galeria_cheia);
+    (ui.media_count, ui.detail_tab) = (3, 1);
+    aperta(&mut ui, y());
+    assert!(!ui.galeria_cheia);
+    // Fechada, o B sai da ficha como sempre.
+    ui.detail_tab = 0;
+    aperta(&mut ui, Pending { back: true, ..Default::default() });
+    assert_eq!(ui.screen, layout::Screen::Library);
 }
 
 #[test]
@@ -296,4 +347,168 @@ fn um_botao_por_quadro_na_ordem() {
     assert!(quadro_ocupado(&confirmou, K::Accept), "dois A são dois quadros, duas letras");
     assert!(quadro_ocupado(&confirmou, K::Move(D::Right)), "→ depois do A não muda onde o A caiu");
     assert!(!quadro_ocupado(&confirmou, K::Guide), "o Guia nunca espera");
+}
+
+/* ------------------------------------------------------------------ */
+/* A Game Base: amigos, pedidos, busca, Discord e WhatsApp             */
+/* ------------------------------------------------------------------ */
+
+/// Os serviços da Game Base sem ninguém do outro lado, e o que foi pedido a cada um.
+struct Social {
+    xbox: xbox_social::Servico, discord: discord::Servico, zap: whatsapp::Servico, party: party_xbox::Party,
+    do_xbox: std::sync::mpsc::Receiver<xbox_social::Comando>,
+    do_discord: tokio::sync::mpsc::UnboundedReceiver<discord::Comando>,
+    do_zap: tokio::sync::mpsc::UnboundedReceiver<whatsapp::Comando>,
+}
+
+impl Social {
+    fn novo() -> Self {
+        let ((xbox, do_xbox), (discord, do_discord), (zap, do_zap)) = (xbox_social::Servico::mudo(), discord::Servico::mudo(), whatsapp::Servico::mudo());
+        Self { xbox, discord, zap, party: Default::default(), do_xbox, do_discord, do_zap }
+    }
+    /// Um quadro da tela: com o teclado aberto, ele come a entrada; senão, a tela.
+    fn quadro(&mut self, p: &Pending, ui: &mut UiState) {
+        if ui.keyboard.is_some() {
+            let grid = layout::Grid { columns: 6, rows: 3, ..unsafe { std::mem::zeroed() } };
+            let (mut r, mut d, mut w, mut dl, mut tk, mut f) = (true, None, None, None, None, None);
+            apply_input(p, ui, &mut library::Library::default(), &[], &grid, &mut r, &mut d, &mut w, &mut dl, &mut tk, &mut f);
+        } else if ui.screen == layout::Screen::Social {
+            social_input(p, ui, &self.xbox, &self.discord, &self.zap, &mut self.party, &mut false);
+        }
+        let _ = motion::step(ui, 0.016);
+    }
+}
+
+/// A Game Base aberta pelo Início, com a gente inventada das capturas em todas as abas.
+fn na_game_base(tema: temas::Tema, conversas: usize) -> UiState {
+    let mut ui = UiState { screen: layout::Screen::Social, tema, ..Default::default() };
+    ui.social.voltar = Some((layout::Screen::Console, console_model::Page::Home));
+    ui.social.retrato = xbox_social::retrato_de_exemplo();
+    let mut servico = discord::Retrato { estado: discord::Estado::Pronto, ..Default::default() };
+    servico.lista = ["dm:1", "g:2", "dm:3"].iter().take(conversas).map(|x| xbox_social::Pessoa { xuid: x.to_string(), gamertag: format!("Conversa {x}"), ..Default::default() }).collect();
+    servico.conversa_com = "dm:1".into();
+    servico.mensagens = ui.social.retrato.mensagens.iter().enumerate().map(|(i, m)| xbox_social::Mensagem { id: format!("m{i}"), arquivo: if i == 2 { "foto".into() } else { String::new() }, foto: i == 2, ..m.clone() }).collect();
+    (ui.social.discord, ui.social.whatsapp) = (servico.clone(), servico);
+    ui.social.trocar_aba(0);
+    ui.trocar_baterias(baterias::de_exemplo());
+    ui
+}
+
+fn aperta(f: impl Fn(&mut Pending)) -> Pending { let mut p = Pending::default(); f(&mut p); p }
+
+/// Botões ao acaso na Game Base, em todos os temas: nenhum índice sai da lista, o menu tem
+/// linha em foco, e doze B sempre levam para fora.
+#[test]
+fn macaco_da_game_base() {
+    let rodadas: u64 = std::env::var("VITRINE_MACACO_RODADAS").ok().and_then(|v| v.parse().ok()).unwrap_or(1200);
+    let mut visto = std::collections::BTreeSet::new();
+    for semente in 1..=rodadas {
+        let mut r = Sorteio(semente.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        // Metade das partidas no tema com a tela própria.
+        let tema = if semente % 2 == 0 { temas::Tema::Ps5ish } else { temas::Tema::TODOS[(semente / 2) as usize % temas::Tema::TODOS.len()] };
+        let mut s = Social::novo();
+        let mut ui = na_game_base(tema, r.ate(4) as usize);
+        let mut historico = Vec::new();
+        for _ in 0..200 {
+            // A lista muda por baixo: alguém saiu, um serviço caiu, a conta foi trocada.
+            match r.ate(60) {
+                0 => { let mut novo = ui.social.retrato.clone(); novo.amigos.pop(); novo.pedidos.pop(); ui.social.trocar(novo); historico.push("a lista encolheu".to_string()); }
+                1 => { ui.social.trocar_whatsapp(discord::Retrato::default()); historico.push("o WhatsApp saiu".into()); }
+                2 => { ui.social.trocar(xbox_social::Retrato::default()); historico.push("sem amigos".into()); }
+                3 => { ui = na_game_base(tema, r.ate(4) as usize); historico.push("de novo".into()); }
+                _ => {}
+            }
+            let p = aperto(&mut r);
+            historico.push(format!("{:?} aba {} linha {} conversa={} teclado={} ← {}", ui.screen, ui.social.aba, ui.social.sel, ui.social.no_chat, ui.keyboard.is_some(), descrever(&p)));
+            if historico.len() > 25 { historico.remove(0); }
+            s.quadro(&p, &mut ui);
+            let onde = format!("{tema:?} semente {semente}\n  {}", historico.join("\n  "));
+            let t = &ui.social;
+            assert!(t.sel < t.total().max(1), "linha {} de {}: {onde}", t.sel, t.total());
+            if let Some(m) = &t.menu { assert!(m.sel < m.itens.len(), "menu sem linha: {onde}"); visto.insert("menu"); }
+            if t.no_chat { visto.insert("conversa"); }
+            if t.selecionando { visto.insert("mensagem"); }
+            if t.visor.is_some() { visto.insert("foto"); }
+            if t.respondendo.is_some() { visto.insert("resposta"); }
+            if ui.keyboard.is_some() { visto.insert("teclado"); }
+            if tema == temas::Tema::Ps5ish { let _ = ps5_social::rolagem(&ui); }
+            // Mensagem e busca pedidas: o laço de verdade as manda e limpa.
+            ui.social.enviar = None;
+            ui.social.buscar = None;
+            if ui.screen != layout::Screen::Social { visto.insert("saiu"); ui = na_game_base(tema, r.ate(4) as usize); }
+        }
+        let saiu = (0..12).any(|_| {
+            s.quadro(&aperta(|p| p.back = true), &mut ui);
+            // Dentro de um servidor o B pede a lista de volta, e o serviço responde.
+            ui.social.discord.no_servidor = false;
+            ui.screen != layout::Screen::Social
+        });
+        assert!(saiu, "{tema:?} semente {semente}: doze B e não saiu\n  {}", historico.join("\n  "));
+    }
+    for e in ["menu", "conversa", "mensagem", "foto", "resposta", "teclado", "saiu"] { assert!(visto.contains(e), "nunca chegou em {e}: {visto:?}"); }
+}
+
+#[test]
+fn a_conversa_do_ps5_escreve_manda_e_volta() {
+    let (mut s, mut ui) = (Social::novo(), na_game_base(temas::Tema::Ps5ish, 3));
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    assert!(ui.social.no_chat, "o A abre a conversa");
+    assert_eq!(ui.ps5.social.foco, 0, "o foco na caixa de escrever");
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    assert!(ui.keyboard.as_ref().is_some_and(|k| k.target == layout::Typing::Chat && k.shift), "a caixa abre o teclado, com maiúscula");
+    s.quadro(&aperta(|p| p.accept = true), &mut ui); // a tecla do meio
+    s.quadro(&aperta(|p| p.toggle_search = true), &mut ui);
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    assert_eq!(ui.social.rascunho, "G g", "a maiúscula vale uma letra, e o Y é o espaço");
+    s.quadro(&aperta(|p| p.tab_prev = true), &mut ui);
+    s.quadro(&aperta(|p| p.favorite = true), &mut ui);
+    assert_eq!(ui.social.rascunho, "Gg", "o LB anda com o cursor e o X apaga antes dele");
+    s.quadro(&aperta(|p| p.filter_next = true), &mut ui);
+    assert_eq!(ui.social.enviar.take().as_deref(), Some("Gg"), "o RT envia");
+    assert!(ui.keyboard.is_none() && ui.social.rascunho.is_empty() && ui.social.no_chat);
+    // O "+": uma mensagem pronta vai sem abrir o teclado.
+    s.quadro(&aperta(|p| p.right = 1), &mut ui);
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    s.quadro(&aperta(|p| p.down = 1), &mut ui);
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    assert_eq!(ui.social.enviar.take().as_deref(), Some(ps5_social::RAPIDAS[1]));
+    s.quadro(&aperta(|p| p.back = true), &mut ui);
+    assert!(!ui.social.no_chat && ui.screen == layout::Screen::Social, "o B fecha o cartão e fica na lista");
+    s.quadro(&aperta(|p| p.back = true), &mut ui);
+    assert_eq!(ui.screen, layout::Screen::Console);
+}
+
+#[test]
+fn o_pedido_de_amizade_aceita_de_primeira_e_recusa_na_segunda() {
+    use xbox_social::Comando;
+    let (mut s, mut ui) = (Social::novo(), na_game_base(temas::Tema::Ps5ish, 3));
+    s.quadro(&aperta(|p| p.tab_next = true), &mut ui);
+    assert_eq!(ui.social.aba, 1);
+    let pedidos = |s: &Social| s.do_xbox.try_iter().filter(|c| matches!(c, Comando::Aceitar(_) | Comando::Recusar(_))).count();
+    s.quadro(&aperta(|p| p.right = 2), &mut ui);
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    assert_eq!(pedidos(&s), 0, "recusar pergunta antes");
+    s.quadro(&aperta(|p| p.down = 1), &mut ui);
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    assert_eq!(pedidos(&s), 0, "a pergunta era da outra pessoa");
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    assert!(matches!(s.do_xbox.try_recv(), Ok(Comando::Recusar(x)) if x == "9"));
+    s.quadro(&aperta(|p| p.left = 1), &mut ui);
+    s.quadro(&aperta(|p| p.accept = true), &mut ui);
+    assert!(matches!(s.do_xbox.try_recv(), Ok(Comando::Aceitar(x)) if x == "9"));
+    // Um convite para jogo não tem botão nenhum: o foco volta para o nome.
+    s.quadro(&aperta(|p| p.down = 2), &mut ui);
+    assert_eq!((ui.social.sel, ui.ps5.social.coluna), (3, 0));
+}
+
+#[test]
+fn a_conversa_aberta_pelo_centro_de_controle_volta_para_ele() {
+    let (mut s, mut ui) = (Social::novo(), na_game_base(temas::Tema::Ps5ish, 3));
+    ui.social.voltar = Some((layout::Screen::Console, console_model::Page::Quick));
+    ui.social.sel = 2;
+    ui.social.no_chat = true;
+    ui.ps5.social.do_guia = true;
+    s.quadro(&aperta(|p| p.back = true), &mut ui);
+    assert_eq!((ui.screen, ui.console.page), (layout::Screen::Console, console_model::Page::Quick));
+    assert_eq!(ps5_guia::base_aberta(&ui), Some(0), "na Game Base do centro de controle");
 }

@@ -139,7 +139,8 @@ pub fn never_the_game(rel: &Path, names: &[&str]) -> bool {
 /// O programa que tem de rodar antes do jogo, relativo a `dir`. Sem programa de jogo (`game`
 /// None) é o instalador do próprio pacote; ao lado de um, só o setup feito para ele.
 pub fn find_setup(dir: &Path, game: Option<&Path>) -> Option<PathBuf> {
-    let mut msi: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && is_msi(p)).collect();
+    let mut msi: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.is_file() && is_msi(p) && !looks_like_tool(Path::new(p.file_name().unwrap_or_default()), &[])).collect();
     msi.sort();
     if let Some(p) = msi.into_iter().next().and_then(|p| p.strip_prefix(dir).ok().map(Path::to_path_buf)) {
         return Some(p);
@@ -307,7 +308,7 @@ pub fn kind_of(bytes: &[u8]) -> &'static str {
     let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
     if has(b"Inno Setup") {
         "inno"
-    } else if has(b"Nullsoft") {
+    } else if has(b"Nullsoft Install") || has(b"NullsoftInst") {
         "nsis"
     } else {
         ""

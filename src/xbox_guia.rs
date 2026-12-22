@@ -482,7 +482,7 @@ impl Tela<'_, '_, '_> {
         self.fala(N18, cx - w * 0.5, cy, &txt, BRANCO);
     }
     /// A chave liga/desliga, com o estado escrito antes dela. `fim` é a borda direita.
-    pub(super) fn chave(&mut self, fim: f32, cy: f32, sim: bool, cor: Color) {
+    pub(super) fn chave_xbox(&mut self, fim: f32, cy: f32, sim: bool, cor: Color) {
         let s = self.r.s;
         let x = fim - 47.0;
         if sim {
@@ -513,7 +513,7 @@ impl Tela<'_, '_, '_> {
         }
     }
     /// O painel, com a sombra em volta e o pé puxado para a cor do tema.
-    pub(super) fn painel(&mut self) {
+    pub(super) fn painel_do_guia(&mut self) {
         let (s, h) = (self.r.s, self.r.h - GY * 2.0);
         for k in 0..10 {
             let f = 2.0 + k as f32 * 2.0;
@@ -602,7 +602,7 @@ pub(super) fn aba_atras(t: &mut Tela, lib: &Library, w: f32, h: f32) {
 /// O painel com a fileira das abas e o que a aberta mostra.
 fn painel_da_aba(t: &mut Tela, lib: &Library) {
     let (ui, s) = (t.ui, t.r.s);
-    t.painel();
+    t.painel_do_guia();
     // O alto escurece até a linha das abas.
     t.list.shade(GX * s, (GY + 40.0) * s, GL * s, 68.0 * s, alpha(PRETO, 0.22), 0.0);
     let aqui = ui.xbox.aba.na_fileira();
@@ -719,9 +719,9 @@ fn corpo_do_guia(t: &mut Tela, lib: &Library, aba: Aba) {
                     t.ret(x, cy + 20.0, cheio, 4.0, 2.0, if ui.audio.muted { CINZA } else { ANEL });
                     t.ret(x + (cheio - 10.0).clamp(0.0, cabe - 20.0), cy + 12.0, 20.0, 20.0, 10.0, BRANCO);
                 }
-                Item::Mudo => { t.fala(R26, x, cy, &nome, cor); t.chave(fim, cy, ui.audio.muted, cor); }
-                Item::GrupoMudo if sub.is_empty() => { t.fala(R26, x, cy, &nome, cor); t.chave(fim, cy, !ui.party.mudo, cor); }
-                Item::EasyFps => { t.fala_ate(R26, x, cy, &nome, cabe - 180.0, cor); t.chave(fim, cy, ui.easyfps_on, cor); }
+                Item::Mudo => { t.fala(R26, x, cy, &nome, cor); t.chave_xbox(fim, cy, ui.audio.muted, cor); }
+                Item::GrupoMudo if sub.is_empty() => { t.fala(R26, x, cy, &nome, cor); t.chave_xbox(fim, cy, !ui.party.mudo, cor); }
+                Item::EasyFps => { t.fala_ate(R26, x, cy, &nome, cabe - 180.0, cor); t.chave_xbox(fim, cy, ui.easyfps_on, cor); }
                 _ if sub.is_empty() => { t.fala_ate(R26, x, cy, &nome, cabe, cor); }
                 _ if matches!(aba, Aba::Pessoas | Aba::Conversas) => {
                     t.fala_ate(R26, x, cy - 17.0, &nome, cabe, cor);
@@ -776,7 +776,7 @@ pub fn pagina(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library, 
         let p = abrindo(ui);
         em_volta(t, lib, w, h, p, false);
         let at = t.list.mark();
-        t.painel();
+        t.painel_do_guia();
         let conteudo = t.list.mark();
         match ui.console.page {
             Page::Achievements => conquistas(t, lib),
@@ -901,7 +901,7 @@ pub(super) fn painel_de_conquistas(t: &mut Tela, lib: &Library, c: &Conquistas, 
     t.list.rect(0.0, 0.0, t.r.w * s, t.r.h * s, alpha(PRETO, 0.66 * p), 0.0);
     layout::alvos_cobrir();
     let at = t.list.mark();
-    t.painel();
+    t.painel_do_guia();
     lista_de_conquistas(t, lib, c);
     if p < 1.0 { t.list.shift_fade(at, (p - 1.0) * 90.0 * s, 0.0, p); }
 }
