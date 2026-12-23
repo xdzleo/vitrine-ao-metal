@@ -25,6 +25,13 @@ const TOPMOST_REQUESTS:u8=6;
 
 pub(crate) unsafe fn topmost(hwnd:HWND)->bool{GetWindowLongPtrW(hwnd,GWL_EXSTYLE) as u32&WS_EX_TOPMOST.0!=0}
 
+/// Onde pôr o Tungsten para ele ficar atrás de `janela` (o segundo argumento do `SetWindowPos`).
+///
+/// QUEM VAI PARA LOGO ATRÁS DE UMA JANELA "SEMPRE NO TOPO" VIRA UMA TAMBÉM: é regra do Windows.
+/// O jogo em tela cheia exclusiva é uma, e o Tungsten ficava escondido atrás dele com essa marca;
+/// quando o jogo a perdia (o menu abrindo), aparecia a tela velha do Tungsten por cima do jogo.
+pub(crate) unsafe fn logo_atras(janela:HWND)->HWND{if topmost(janela){HWND_NOTOPMOST}else{janela}}
+
 /// `source` está por cima de `dashboard` na ordem das janelas do Windows.
 ///
 /// Sobe a partir da dashboard: o que está por cima dela são poucas janelas (as
@@ -337,5 +344,28 @@ pub fn close_hint(list:&mut crate::layout::QuadList,atlas:&crate::text::Atlas,fo
         let mx=px-s(18.)-mw;
         list.rect(mx,y,mw,ph,crate::glass::CHAPA,ph*0.5);
         list.prompt(body,ui,mx+s(28.),y+(ph-body.line_height)*0.5,hint,crate::glass::TEXT);
+    }
+}
+
+#[cfg(test)]
+mod testes_da_ordem {
+    use super::*;
+    #[test]
+    fn atras_do_jogo_em_tela_cheia_sem_virar_sempre_no_topo() {
+        unsafe {
+            // Escondidas e fora da tela: só a ordem e a marca interessam.
+            let nova = |ex: WINDOW_EX_STYLE| CreateWindowExW(ex | WS_EX_TOOLWINDOW, windows::core::w!("Static"), None, WS_POPUP, -32000, -32000, 4, 4, None, None, None, None).unwrap();
+            let (jogo, comum, minha) = (nova(WS_EX_TOPMOST), nova(WINDOW_EX_STYLE(0)), nova(WINDOW_EX_STYLE(0)));
+            let ir = |alvo: HWND| SetWindowPos(minha, logo_atras(alvo), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            ir(jogo);
+            assert!(!topmost(minha) && above(jogo, minha));
+            ir(comum);
+            assert!(!topmost(minha) && above(comum, minha));
+            // A marca que já estava lá também sai.
+            SetWindowPos(minha, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            ir(jogo);
+            assert!(!topmost(minha) && above(jogo, minha));
+            for j in [jogo, comum, minha] { let _ = DestroyWindow(j); }
+        }
     }
 }

@@ -306,6 +306,7 @@ where
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
+                crate::prioridade::abaixo_da_tela();
                 // Cada thread tem o próprio COM: é exigência do modelo, e sem
                 // isso a criação do decodificador falha na segunda thread.
                 init_com();
@@ -469,6 +470,8 @@ where
     let mut done = 0usize;
 
     for chunk in pending.chunks(BATCH) {
+        // Capa é para a Biblioteca. O ícone não espera: o do troféu aparece por cima do jogo.
+        if (width, height) == (COVER_WIDTH, COVER_HEIGHT) { crate::prioridade::ceder_async().await; }
         let mut downloads = tokio::task::JoinSet::new();
         for url in chunk {
             let client = client.clone();

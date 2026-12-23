@@ -29,7 +29,6 @@
 //! A CÓPIA: a DLL fica carregada no Explorer até ele reiniciar. Carregada de
 //! `media/`, ela travaria o arquivo e a próxima atualização do Tungsten falharia. O Explorer
 //! carrega uma cópia com o começo do SHA-256 no nome, e uma versão nova nunca briga com a velha.
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use windows::core::{s, w, PCWSTR};
@@ -40,8 +39,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 struct Estado {
     modulo: HMODULE,
     gancho: HOOKPROC,
-    /// Um gancho por thread do Explorer (a barra principal e as secundárias podem dividir uma).
-    ganchos: HashMap<u32, HHOOK>,
     /// As barras presas agora.
     presas: Vec<isize>,
     /// O Explorer não respondeu: só tenta prender de novo depois disto. Sem essa folga,
@@ -79,7 +76,18 @@ fn copia() -> Option<PathBuf> {
         std::fs::write(&parcial, &dados).ok()?;
         std::fs::rename(&parcial, &alvo).ok()?;
     }
+    limpar(&dir, &alvo);
     Some(alvo)
+}
+
+/// As cópias de outras versões. A que um Explorer ainda usa o Windows não deixa apagar, e fica.
+fn limpar(dir: &std::path::Path, atual: &std::path::Path) {
+    for a in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|a| a.path()) {
+        let nossa = a.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tungsten_barra-") && (n.ends_with(".dll") || n.ends_with(".parcial")));
+        if nossa && a != atual {
+            let _ = std::fs::remove_file(a);
+        }
+    }
 }
 
 fn carregar() -> Option<Estado> {
@@ -88,7 +96,7 @@ fn carregar() -> Option<Estado> {
     unsafe {
         let modulo = LoadLibraryW(PCWSTR(largo.as_ptr())).ok()?;
         let proc = GetProcAddress(modulo, s!("TungstenBarraGancho"))?;
-        Some(Estado { modulo, gancho: Some(std::mem::transmute(proc)), ganchos: HashMap::new(), presas: Vec::new(), folga: None })
+        Some(Estado { modulo, gancho: Some(std::mem::transmute(proc)), presas: Vec::new(), folga: None })
     }
 }
 
@@ -175,6 +183,16 @@ pub fn tem_barra(tela: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
     barras().iter().any(|(_, m)| *m == tela)
 }
 
+/* O GANCHO SÓ LEVA A GUARDA PARA DENTRO, E SAI. Enquanto existe, toda mensagem que a thread da
+ * barra recebe passa por ele, e o Explorer inteiro paga. A guarda fica presa à barra (a DLL se
+ * segura lá dentro) e ouve sozinha o pedido de soltar. */
+unsafe fn prender(e: &Estado, barra: HWND, thread: u32, dono: usize) -> windows::core::Result<bool> {
+    let gancho = SetWindowsHookExW(WH_CALLWNDPROC, e.gancho, e.modulo, thread)?;
+    let respondeu = mandar(barra, w!("Tungsten.Barra.Prender"), dono);
+    let _ = UnhookWindowsHookEx(gancho);
+    Ok(respondeu)
+}
+
 /// Chamada a cada volta do laço, barata: `telas` são as que devem ficar sem a barra do
 /// Windows agora; vazia, todas voltam.
 pub fn manter(telas: &[windows::Win32::Graphics::Gdi::HMONITOR]) {
@@ -226,41 +244,32 @@ pub fn manter(telas: &[windows::Win32::Graphics::Gdi::HMONITOR]) {
             if tid == 0 {
                 continue;
             }
-            if !e.ganchos.contains_key(&tid) {
-                match SetWindowsHookExW(WH_CALLWNDPROC, e.gancho, e.modulo, tid) {
-                    Ok(g) => {
-                        e.ganchos.insert(tid, g);
-                    }
-                    Err(err) => {
-                        eprintln!("barra: gancho recusado ({err})");
-                        continue;
-                    }
+            let respondeu = match prender(e, h, tid, pid) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("barra: gancho recusado ({err})");
+                    false
                 }
-            }
-            if !mandar(h, w!("Tungsten.Barra.Prender"), pid) {
+            };
+            if !respondeu {
                 e.folga = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                 return;
             }
             // Presa só se ficou escondida: senão a próxima volta tenta de novo.
             if !IsWindowVisible(h).as_bool() {
                 e.presas.push(h.0 as isize);
+            } else {
+                e.folga = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
             }
         }
     }
 }
 
-/// Solta todas e tira os ganchos: o Tungsten está fechando.
+/// Solta todas: o Tungsten está fechando.
 pub fn soltar_tudo() {
     manter(&[]);
-    if let Some(e) = ESTADO.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        for (_, g) in e.ganchos {
-            unsafe {
-                let _ = UnhookWindowsHookEx(g);
-            }
-        }
-        // A DLL do nosso processo fica: o Explorer usa a cópia dele.
-        let _ = e.modulo;
-    }
+    // A DLL do nosso processo fica: o Explorer usa a cópia dele.
+    *ESTADO.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(test)]
@@ -293,7 +302,6 @@ mod tests {
     #[test]
     #[ignore]
     fn dono_que_cai() {
-        use windows::core::w;
         use windows::Win32::UI::WindowsAndMessaging::*;
         let (barra, tela) = super::barras().into_iter().find(|(h, _)| unsafe {
             let mut c = [0u16; 32];
@@ -305,7 +313,10 @@ mod tests {
         super::manter(&[]);
         let mut filho = std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"])
             .stdout(std::process::Stdio::null()).spawn().expect("processo dono");
-        unsafe { super::mandar(barra, w!("Tungsten.Barra.Prender"), filho.id() as usize) };
+        unsafe {
+            let estado = super::ESTADO.lock().unwrap();
+            let _ = super::prender(estado.as_ref().unwrap(), barra, GetWindowThreadProcessId(barra, None), filho.id() as usize);
+        }
         assert!(!unsafe { IsWindowVisible(barra).as_bool() }, "presa pelo outro");
         let _ = filho.kill();
         let _ = filho.wait();
@@ -338,6 +349,18 @@ mod tests {
         let visivel = unsafe { IsWindowVisible(barra).as_bool() };
         super::soltar_tudo();
         eprintln!("antes {:?}\npresa {:?} visivel={visivel}", antes, presa);
+    }
+
+    #[test]
+    fn so_as_copias_velhas_da_guarda_saem() {
+        let dir = std::env::temp_dir().join(format!("tungsten-barra-teste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["tungsten_barra-aa.dll", "tungsten_barra-bb.dll", "tungsten_barra-cc.parcial", "outra.dll"] { std::fs::write(dir.join(n), b"x").unwrap(); }
+        super::limpar(&dir, &dir.join("tungsten_barra-bb.dll"));
+        let mut ficam: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|a| a.file_name().into_string().unwrap()).collect();
+        ficam.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ficam, ["outra.dll", "tungsten_barra-bb.dll"]);
     }
 
     #[test]

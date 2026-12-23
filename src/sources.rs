@@ -788,6 +788,7 @@ impl Service {
         std::thread::Builder::new()
             .name("vitrine-fontes".into())
             .spawn(move || {
+                crate::prioridade::abaixo_da_tela();
                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -833,6 +834,8 @@ impl Service {
                             continue;
                         };
                         let Some(command) = comando else { break };
+                        // Montar o catálogo custa segundos de processador, e só serve à Biblioteca.
+                        if matches!(command, Command::LoadCached) { crate::prioridade::ceder_async().await; }
                         match command {
                             Command::LoadCached => {
                                 /* O CATÁLOGO DA STEAM SÓ BAIXA SE HOUVER FONTE
@@ -3218,6 +3221,7 @@ fn aquecer(
     prontas: std::sync::mpsc::Sender<GameInfo>,
 ) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    crate::prioridade::abaixo_da_tela();
     // Os ícones passam pelo WIC, que exige COM nesta thread.
     crate::covers::init_com();
     runtime.block_on(async move {
@@ -3247,6 +3251,7 @@ fn aquecer(
          * novo quando entrou jogo (fonte nova). Antes, isso rodava a cada volta. */
         let mut conferido = usize::MAX;
         loop {
+            crate::prioridade::ceder_async().await;
             /* PRIMEIRO, TODO JOGO DO CATÁLOGO GANHA FICHA, EM LOTE: 150 por pedido, o
              * catálogo inteiro em menos de um minuto. Jogo novo (de uma fonte nova) entra
              * no próximo lote. A busca de um em um, abaixo, só completa. */
@@ -3272,6 +3277,7 @@ fn aquecer(
                     tags = nomes_das_tags(&client).await;
                 }
                 for lote in faltam.chunks(150) {
+                    crate::prioridade::ceder_async().await;
                     match fichas_em_lote(&client, lote, &tags).await {
                         Some(fichas) => {
                             for info in fichas {

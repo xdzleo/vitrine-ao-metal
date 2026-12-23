@@ -905,6 +905,11 @@ impl<'a> QuadList<'a> {
         self.media_da(x, y, w, h, opacity, 0.66, 0.0, 1.0, 16.0 / 9.0);
     }
 
+    /// O quadro do jogo aberto (ver `jogo_atras.rs`), sem recorte. `hdr`: 0, ou o fator da cor.
+    pub fn jogo(&mut self, [x, y, w, h]: [f32; 4], hdr: f32) {
+        self.push(Quad { rect: [x, y, w, h], fill: [1.0; 4], border: TRANSPARENT, params: [0.0, hdr, mode::MEDIA, 5.0], uv: [0.0, 0.0, 1.0, 1.0] });
+    }
+
     /// O fundo da tela inteira, calculado no shader.
     pub fn backdrop(&mut self, w: f32, h: f32, ink: Color) {
         if self.ps5 > 0.0 { return self.fundo_de_luz(w, h); }
@@ -1445,6 +1450,13 @@ pub struct DownloadRow {
     pub alvo: String,
 }
 
+impl DownloadRow {
+    /// Quem baixa é o cliente Steam (ver `steam_loja_linhas`).
+    pub fn da_steam(&self) -> bool { self.tamanho.starts_with("Steam · ") }
+    /// E ainda não acabou: pausar, retomar e cancelar é na janela dela.
+    pub fn na_steam(&self) -> bool { self.da_steam() && !matches!(self.cor, 1 | 2) }
+}
+
 /// O que a tela de downloads pede ao laço.
 ///
 /// PELO MESMO CAMINHO DA AÇÃO DA FICHA: o tratador de entrada não fala com
@@ -1877,6 +1889,8 @@ pub struct UiState {
     pub ps5_folha: Option<crate::ps5ish_folha::Onde>,
     /// O jogo aberto tem ReShade na pasta: o menu rápido oferece o overlay dele.
     pub overlay_jogo: bool,
+    /// O jogo aberto, ao vivo, atrás do menu (ver `jogo_atras.rs`).
+    pub jogo_atras: Option<crate::jogo_atras::Quadro>,
     /// O tamanho da pasta do jogo da ficha ("59,3 GB"); vazio enquanto soma.
     pub detail_tamanho: String,
     /// O RenoDX do jogo da ficha, como o serviço respondeu.
@@ -2101,7 +2115,7 @@ impl Default for UiState {
             arte_de: 0,
             home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
             x360: Default::default(), blades: Default::default(), x360_listas: Vec::new(),
-            overlay_jogo: false,
+            overlay_jogo: false, jogo_atras: None,
             detail_tamanho: String::new(),
             renodx: Default::default(),
             renodx_ocupado: false,
@@ -2534,6 +2548,7 @@ pub(crate) fn acoes_ficha(library: &Library, game: usize, ui: &UiState) -> Acoes
         Source::Xbox if baixando_loja => "Pausar",
         Source::Xbox if pela_loja && library.baixando.get(game) == Some(&crate::library::INSTALADO) => "Jogar",
         Source::Xbox if pela_loja => "Baixar",
+        Source::Steam if baixando_steam && ui.downloads.iter().any(|d| d.cor == 3 && d.alvo == library.target(game)) => "Abrir na Steam",
         Source::Steam if baixando_steam => "Baixando…",
         Source::Steam if pela_steam => "Baixar",
         Source::Local => match rotulo_local(library.target(game)) {
@@ -2562,11 +2577,11 @@ pub(crate) fn acoes_ficha(library: &Library, game: usize, ui: &UiState) -> Acoes
     let caption = if let Some(pct) = pct_loja {
         // A etapa e a velocidade vêm da linha da tela de Downloads (a mesma tarefa).
         let linha = ui.downloads.iter().find(|d| d.alvo == library.target(game));
-        let etapa = linha.map(|d| d.falta.as_str()).filter(|e| !e.is_empty());
+        let etapa = linha.map(|d| if d.falta.is_empty() { d.motivo.as_str() } else { d.falta.as_str() }).filter(|e| !e.is_empty());
         let velocidade = linha.map(|d| d.velocidade.as_str()).filter(|v| !v.is_empty());
         let mut legenda = match etapa {
             // Parado por um motivo (jogo aberto, fila pausada): o motivo é a legenda.
-            Some(e) if (pela_steam || atualizando_steam) && e != "baixando" => {
+            Some(e) if (pela_steam || atualizando_steam) && e != "baixando" && !e.starts_with("faltam ") => {
                 let mut e = e.to_string();
                 if let Some(c) = e.get(..1).map(str::to_uppercase) { e.replace_range(..1, &c); }
                 format!("{e} · {pct}%")

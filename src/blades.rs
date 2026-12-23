@@ -1436,7 +1436,12 @@ fn jogos(p: &mut Pano, lib: &Library, vivo: bool) {
         p.capa(lib, g, px + 24.0 + 16.0, y + 69.0, 46.0, 69.0);
         p.diz_ate((Normal, 24.0), px + 110.0, y + 88.0, lib.title(g), 320.0, TINTA);
         let aberto = !ui.running_target.is_empty() && ui.running_target == lib.target(g);
-        p.diz((Normal, 24.0), px + 110.0, y + 121.0, if aberto { "Aberto agora" } else if lib.instalado(g) { "Jogar agora" } else { "Não instalado" }, TINTA);
+        let vindo = lib.vindo(g).map(|q| format!("Baixando · {q}%"));
+        p.diz((Normal, 24.0), px + 110.0, y + 121.0, if aberto { "Aberto agora" } else if let Some(v) = &vindo { v } else if lib.instalado(g) { "Jogar agora" } else { "Não instalado" }, TINTA);
+        if let Some(q) = lib.vindo(g) {
+            p.ret(px + 1.0, y + 142.0, pw - 2.0, 4.0, 0.0, argb(0x30000000));
+            p.ret(px + 1.0, y + 142.0, (pw - 2.0) * q as f32 / 100.0, 4.0, 0.0, argb(0xff5aa213));
+        }
         let (ax, ay, aw, ah) = (px + 18.0, y + 160.0, 300.0, 168.75);
         p.arte(lib, g as u32, ax, ay, aw, ah, 1.0);
         p.borda(ax, ay, aw, ah, 0.0, NADA, argb(0x66265a28), 1.5);
@@ -1603,8 +1608,9 @@ pub fn abrir_no_som(ui: &mut UiState) {
 pub fn guia(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library, ui: &UiState, w: f32, h: f32) {
     list.cores_exatas(|list| {
         let p = &mut Pano::novo(list, atlas, fonts, ui, w, h);
-        corpo(p, lib, false);
-        p.tudo([0.0, 0.0, 0.0, 0.72 * sai(ui.blades.g_t / 0.22)]);
+        let por_cima = crate::jogo_atras::desenhar(p.t.list, ui, w, h);
+        if !por_cima { corpo(p, lib, false); }
+        p.tudo([0.0, 0.0, 0.0, if por_cima { 0.45 } else { 0.72 } * sai(ui.blades.g_t / 0.22)]);
         layout::alvos_cobrir();
         painel(p);
     });

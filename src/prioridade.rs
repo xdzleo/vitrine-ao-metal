@@ -15,6 +15,7 @@
 //! `pin_to_performance_core`); e subir a classe do processo inteiro subiria junto
 //! as extrações e downloads, que devem esperar a tela.
 
+use std::sync::{atomic::{AtomicBool, Ordering}, Condvar, Mutex};
 use windows::core::w;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
@@ -60,6 +61,62 @@ impl Drop for Relogio {
 /// Um processo que é só a sessão remota: nunca economizado, com ou sem a janela à vista.
 pub fn processo_sem_economia() {
     unsafe { economia(false) };
+}
+
+/* O PREPARO ESPERA O JOGO FECHAR. Capas, índices e listas são para a próxima vez que alguém olhar a
+ * Tungsten: com um jogo na frente ninguém olha. O clock reduzido (EcoQoS) não bastava: medido com
+ * o jogo aberto, o preparo de uma primeira abertura ocupava de dois a cinco núcleos, na mesma
+ * prioridade do jogo. Aqui ele DORME, sem acordar para perguntar, até o jogo sair ou a pessoa ir
+ * para uma tela da Tungsten. O menu rápido não conta: o jogo continua rodando atrás dele.
+ * O que a pessoa pediu (download, instalação, conversa) e o que o jogo usa (conquistas) não passa
+ * por aqui. */
+static COM_JOGO: AtomicBool = AtomicBool::new(false);
+static ACABOU: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static ACABOU_ASYNC: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// O jogo está à vista, na frente ou atrás do menu rápido. Chamar a cada volta: só age na mudança.
+pub fn com_jogo(sim: bool) {
+    if COM_JOGO.load(Ordering::Acquire) == sim { return; }
+    let _g = ACABOU.0.lock().unwrap_or_else(|e| e.into_inner());
+    COM_JOGO.store(sim, Ordering::Release);
+    if !sim {
+        ACABOU.1.notify_all();
+        ACABOU_ASYNC.notify_waiters();
+    }
+}
+
+/// Há um jogo à vista (ver `com_jogo`)?
+pub fn jogo_a_vista() -> bool { COM_JOGO.load(Ordering::Acquire) }
+
+/// Um passo do preparo pode seguir? Com um jogo na frente, dorme até poder. Barato: uma leitura.
+pub fn ceder() {
+    if !COM_JOGO.load(Ordering::Acquire) { return; }
+    let mut g = ACABOU.0.lock().unwrap_or_else(|e| e.into_inner());
+    while COM_JOGO.load(Ordering::Acquire) { g = ACABOU.1.wait(g).unwrap_or_else(|e| e.into_inner()); }
+}
+
+/// O mesmo, para o que roda numa linha com mais tarefas.
+pub async fn ceder_async() {
+    loop {
+        let aviso = ACABOU_ASYNC.notified();
+        tokio::pin!(aviso);
+        // Inscrito antes de olhar: o aviso que vier entre uma coisa e outra não se perde.
+        aviso.as_mut().enable();
+        if !COM_JOGO.load(Ordering::Acquire) { return; }
+        aviso.await;
+    }
+}
+
+/// Esta thread é de preparo: a tela, o controle e o jogo passam na frente dela.
+pub fn abaixo_da_tela() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+}
+
+/// Desfaz `abaixo_da_tela`, numa thread que vai servir a outra coisa.
+pub fn na_altura_de_sempre() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL); }
 }
 
 /// Guarda o registro no MMCSS da thread do laço. Chamar só da thread do laço.
@@ -198,8 +255,24 @@ mod tests {
         assert_eq!(p.estado(), (Some(Modo::Tela), true), "a thread entrou no MMCSS");
         p.aplicar(Modo::Jogo);
         assert_eq!(p.estado(), (Some(Modo::Jogo), false), "saiu do MMCSS com o jogo");
+        p.aplicar(Modo::Jogo);
         p.aplicar(Modo::Tela);
         assert!(p.estado().1);
-        p.aplicar(Modo::Jogo);
+    }
+
+    /// Com o jogo, o preparo dorme; sem ele, segue, nas duas formas.
+    #[test]
+    fn o_preparo_espera_o_jogo() {
+        com_jogo(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t2 = tx.clone();
+        std::thread::spawn(move || { ceder(); let _ = tx.send(1); });
+        std::thread::spawn(move || { tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(ceder_async()); let _ = t2.send(2); });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(), "o preparo não esperou o jogo");
+        com_jogo(false);
+        let mut v = [0; 2].map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)).expect("o preparo não voltou"));
+        v.sort();
+        assert_eq!(v, [1, 2]);
+        ceder();
     }
 }

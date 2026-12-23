@@ -458,16 +458,21 @@ unsafe fn laco() {
     e.ponteiro = if cfg!(test) { None } else { ponteiro::iniciar() };
     let mut quando = Instant::now();
     loop {
+        /* FORA DE USO, QUASE PARADO. As 250 voltas por segundo são do cursor; com o jogo ou a
+         * Tungsten na frente, só o combinado de ligar o mouse (meio segundo segurado) e a
+         * permissão (a cada 100 ms) são olhados. */
+        let descanso = !e.ativo && !e.segurando() && e.combo.is_none() && e.ponteiro_em.is_none() && !teclado_flutuante::aberto();
+        let passo_ms = if descanso { 25 } else { 4 };
         match relogio {
             Some(r) => {
-                let vence = -40_000i64; // 4 ms, em unidades de 100 ns (negativo: relativo)
+                let vence = -10_000i64 * passo_ms as i64; // em unidades de 100 ns (negativo: relativo)
                 if SetWaitableTimer(r, &vence, 0, None, None, false).is_ok() {
                     let _ = WaitForSingleObject(r, 50);
                 } else {
-                    std::thread::sleep(Duration::from_millis(4));
+                    std::thread::sleep(Duration::from_millis(passo_ms));
                 }
             }
-            None => std::thread::sleep(Duration::from_millis(4)),
+            None => std::thread::sleep(Duration::from_millis(passo_ms)),
         }
         if PARAR.load(Ordering::Acquire) {
             soltar_tudo(&mut e);

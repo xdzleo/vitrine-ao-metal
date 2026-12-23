@@ -1103,7 +1103,7 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
         }
         let zy = sy + sh - pad - celulas_h;
         let zw = (bw - 2.0 * 14.0 * s) / 3.0;
-        for (k, (nome, valor)) in [("Velocidade", row.velocidade.as_str()), ("Falta", row.falta.trim_start_matches("faltam ")), ("Tamanho", row.tamanho.as_str())].into_iter().enumerate() {
+        for (k, (nome, valor)) in [("Velocidade", row.velocidade.as_str()), (if row.falta.is_empty() || row.falta.starts_with("faltam ") { "Falta" } else { "Situação" }, row.falta.trim_start_matches("faltam ")), ("Tamanho", row.tamanho.as_str())].into_iter().enumerate() {
             let zx = bx + k as f32 * (zw + 14.0 * s);
             list.text(micro, zx, zy + celulas_h - forte.line_height - micro.line_height - 2.0 * s, nome, glass::SOFT);
             let (v, tinta) = if valor.is_empty() { ("—", glass::FAINT) } else { (valor, glass::TEXT) };
@@ -1196,7 +1196,9 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
     let p = enter(2);
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
-    let hints = if ui.download_confirm != 0 {
+    let hints = if ui.downloads.get(ui.download_sel).is_some_and(|l| l.na_steam()) {
+        "[A] Abrir na Steam   [LB] [RB] Pasta   [B] Voltar"
+    } else if ui.download_confirm != 0 {
         "[X] De novo para cancelar   [A] Manter"
     } else {
         "[A] Pausar / retomar   [X] Cancelar   [LB] [RB] Pasta   [B] Voltar"

@@ -1,0 +1,6 @@
+EXPORTS
+  XInputGetState = FalsoEstado
+  XInputGetKeystroke = FalsaTecla
+  FalsoEstadoEx @100 NONAME
+  DirectInput8Create = FalsoDirectInput
+  GameInputCreate = FalsoGameInput

@@ -1184,8 +1184,12 @@ fn faixa(p: &mut Pano, lib: &Library, vivo: bool) {
             p.diz_ate((Meia, 17.0), x + 13.0, y + 9.0, &li, 166.0, argb(0xff555555));
             y += 18.0;
         }
-        let sub = if lib.minutes[g] > 0 { tempo(lib.minutes[g]) } else if lib.instalado(g) { "Pronto para jogar".into() } else { "Não instalado".into() };
+        let sub = if let Some(p) = lib.vindo(g) { format!("Baixando · {p}%") } else if lib.minutes[g] > 0 { tempo(lib.minutes[g]) } else if lib.instalado(g) { "Pronto para jogar".into() } else { "Não instalado".into() };
         p.diz_ate((Normal, 14.0), x + 13.0, CARTAO_Y + 327.0 - 15.0, &sub, 166.0, argb(0xff777777));
+        if let Some(q) = lib.vindo(g) {
+            p.ret(x + 6.0, CARTAO_Y + 243.0, 176.0, 5.0, 0.0, argb(0xffc8c8c8));
+            p.ret(x + 6.0, CARTAO_Y + 243.0, 176.0 * q as f32 / 100.0, 5.0, 0.0, argb(0xff5aa213));
+        }
         if vivo {
             p.alvo_foco(x, CARTAO_Y, 188.0, 327.0, foco, |ui, i| {
                 let e = &mut ui.x360;
@@ -1499,8 +1503,12 @@ pub fn abrir_no_som(ui: &mut UiState) {
 pub fn guia(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library, ui: &UiState, w: f32, h: f32) {
     list.cores_exatas(|list| {
         let p = &mut Pano::novo(list, atlas, fonts, ui, w, h);
-        corpo_do_inicio(p, lib, false);
-        p.tudo(argb(0xe6000000));
+        if crate::jogo_atras::desenhar(p.t.list, ui, w, h) {
+            p.tudo(alpha(PRETO, 0.58 * sai(ui.x360.guia_t / 0.2)));
+        } else {
+            corpo_do_inicio(p, lib, false);
+            p.tudo(argb(0xe6000000));
+        }
         layout::alvos_cobrir();
         painel_do_guia(p, lib);
     });

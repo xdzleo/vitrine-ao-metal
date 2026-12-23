@@ -605,7 +605,8 @@ impl Servico {
         let partilha = Arc::new(Partilha { versao: AtomicU64::new(0), retrato: Mutex::new(Retrato::default()) });
         let p = partilha.clone();
         let _ = std::thread::Builder::new().name("vitrine-recomp".into()).spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() else { return };
+            crate::prioridade::abaixo_da_tela();
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("vitrine-recomp-rt").on_thread_start(crate::prioridade::abaixo_da_tela).enable_all().build() else { return };
             rt.block_on(laco(rx, p));
         });
         Self { tx, partilha }
@@ -2098,6 +2099,7 @@ async fn baixar_catalogo(antes: Vec<Item>) -> (Vec<Item>, Colheita) {
     let mut itens = Vec::new();
     let mut falhas = 0;
     for e in lista {
+        crate::prioridade::ceder_async().await;
         match release(&c, &e.repo).await {
             Some((tag, m)) => itens.push(Item { entrada: e, tag, manifesto: Some(m), sem_pacote: false }),
             None => {
@@ -2110,6 +2112,7 @@ async fn baixar_catalogo(antes: Vec<Item>) -> (Vec<Item>, Colheita) {
     }
     // Os ports prontos: a tag da release mais nova com o pacote de Windows.
     for mut x in extras() {
+        crate::prioridade::ceder_async().await;
         let asset = x.manifesto.as_ref().and_then(|m| m.pronto.as_ref()).map(|p| p.asset.clone()).unwrap_or_default();
         match release_pronta(&c, &x.entrada.repo, &asset).await {
             Ok(Some(pacote)) => x.tag = pacote.tag,
@@ -2178,6 +2181,7 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                             m.r.carregando = true;
                             let (antes, ev) = (m.itens.clone(), ev_tx.clone());
                             tokio::spawn(async move {
+                                crate::prioridade::ceder_async().await;
                                 let (itens, colheita) = baixar_catalogo(antes).await;
                                 let _ = ev.send(Ev::Catalogo(itens, colheita));
                             });
@@ -2188,6 +2192,7 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                             m.r.carregando = true;
                             let (antes, ev) = (m.ports.clone(), ev_tx.clone());
                             tokio::spawn(async move {
+                                crate::prioridade::ceder_async().await;
                                 let _ = ev.send(Ev::Ports(rl::baixar(&http(), &antes).await));
                             });
                         }

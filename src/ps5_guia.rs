@@ -770,7 +770,8 @@ const LARGO: f32 = 652.0;
 pub fn pagina(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library, ui: &UiState, w: f32, h: f32) {
     list.cores_exatas(|list| {
         let t = &mut Tela { list, atlas, fonts, ui, r: regua(w, h) };
-        if jogando(ui) { arte(t, w, h); } else { crate::ps5_inicio::inicio_exato(t, lib, w, h, true); }
+        let por_cima = crate::jogo_atras::desenhar(t.list, ui, w, h);
+        if por_cima {} else if jogando(ui) { arte(t, w, h); } else { crate::ps5_inicio::inicio_exato(t, lib, w, h, true); }
         layout::alvos_cobrir();
         if let Page::Confirm(acao) = ui.console.page { return confirmar(t, acao, w, h); }
         let c = &ui.ps5.controle;
@@ -1244,7 +1245,7 @@ fn arrumando(t: &mut Tela, lib: &Library, a: Arruma, w: f32, h: f32) {
 fn confirmar(t: &mut Tela, acao: PowerAction, w: f32, h: f32) {
     let ui = t.ui;
     let (rw, rh, s) = (t.r.w, t.r.h, t.r.s);
-    t.list.rect(0.0, 0.0, w, h, argb(0xe6050609), 0.0);
+    t.list.rect(0.0, 0.0, w, h, argb(if ui.jogo_atras.is_some() { 0xb8050609 } else { 0xe6050609 }), 0.0);
     let (pergunta, nota) = match acao {
         PowerAction::CloseGame => (format!("Fechar {}?", if jogando(ui) { ui.running_name.as_str() } else { "o jogo" }), "O que não foi salvo vai ser perdido."),
         PowerAction::Shutdown => ("Desligar o PC?".into(), "Salve o seu progresso antes. Os aplicativos vão receber o pedido para fechar."),

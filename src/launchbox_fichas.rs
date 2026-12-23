@@ -197,6 +197,7 @@ pub fn montar(reader: impl BufRead) -> (Vec<(String, String, u32)>, HashMap<u32,
     let mut aberto: Option<(String, String)> = None;
     let regiao = |r: &str| -> u8 { match r { "" | "North America" | "World" | "United States" => 0, "Europe" | "United Kingdom" => 1, _ => 2 } };
     for linha in reader.split(b'\n') {
+        crate::prioridade::ceder();
         let Ok(linha) = linha else { break };
         let linha = String::from_utf8_lossy(&linha);
         if let Some((tag, mut valor)) = aberto.take() {

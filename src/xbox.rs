@@ -332,6 +332,7 @@ impl Service {
                     // processador, e cada thread a mais só disputa cache com o
                     // desenho.
                     .worker_threads(2)
+                    .thread_name("vitrine-xbox-rt")
                     .enable_all()
                     .build()
                 {

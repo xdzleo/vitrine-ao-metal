@@ -614,10 +614,15 @@ fn chega(p: &mut Pano, de: usize) {
     p.apagar(de, 22.0 * lado * (1.0 - sai(t / 0.155)), 0.0, sai(t / 0.15));
 }
 
-/// O Início escurecido atrás da página.
-fn atras(p: &mut Pano, lib: &Library) {
-    corpo_do_inicio(p, lib, false);
-    p.tudo(argb(0xe6000000));
+/// O jogo aberto (ou o Início) escurecido atrás da página.
+fn atras(p: &mut Pano, lib: &Library, w: f32, h: f32) {
+    let ui = p.ui();
+    if crate::jogo_atras::desenhar(p.t.list, ui, w, h) {
+        p.tudo(argb(0x94000000));
+    } else {
+        corpo_do_inicio(p, lib, false);
+        p.tudo(argb(0xe6000000));
+    }
     layout::alvos_cobrir();
 }
 
@@ -631,7 +636,7 @@ pub fn social(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
     let mut area = [0.0; 5];
     list.cores_exatas(|list| {
         let p = &mut Pano::novo(list, atlas, fonts, ui, w, h);
-        atras(p, lib);
+        atras(p, lib, w, h);
         entra(p, |p| match q {
             Some(Qual::Opcoes) => if let Some(m) = &ui.social.menu { opcoes(p, m) },
             Some(Qual::Conversa) => conversa(p),
@@ -1032,7 +1037,7 @@ fn conversa(p: &mut Pano) {
 pub fn perfil(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library, ui: &UiState, w: f32, h: f32) {
     list.cores_exatas(|list| {
         let p = &mut Pano::novo(list, atlas, fonts, ui, w, h);
-        atras(p, lib);
+        atras(p, lib, w, h);
         entra(p, |p| match qual(ui) {
             Some(Qual::Grade) => grade(p),
             Some(Qual::Eu) => eu(p),

@@ -525,12 +525,17 @@ impl Tela<'_, '_, '_> {
     }
 }
 
-/// O Início escurecido, a hora com o que vem acima dela, e as dicas ao lado do painel.
+/// O jogo aberto (ou o Início) escurecido, a hora com o que vem acima dela, e as dicas ao lado do painel.
 fn em_volta(t: &mut Tela, lib: &Library, w: f32, h: f32, p: f32, dicas: bool) {
     let ui = t.ui;
-    arte(t, w, h);
-    if !jogando(ui) { corpo_do_inicio(t, lib, w, h, false); }
-    t.list.rect(0.0, 0.0, w, h, alpha(PRETO, 0.66 * p), 0.0);
+    if crate::jogo_atras::desenhar(t.list, ui, w, h) {
+        // O jogo continua à vista: o console só o escurece um pouco, mais do lado do painel.
+        t.list.rect(0.0, 0.0, w, h, alpha(PRETO, 0.38 * p), 0.0);
+    } else {
+        arte(t, w, h);
+        if !jogando(ui) { corpo_do_inicio(t, lib, w, h, false); }
+        t.list.rect(0.0, 0.0, w, h, alpha(PRETO, 0.66 * p), 0.0);
+    }
     layout::alvos_cobrir();
 
     let fim = t.r.w - 150.0;

@@ -139,6 +139,8 @@ pub struct Resume {
     /// troca (medido), e uma retomada dada por feita nesse instante deixava o
     /// jogo atrás sem ninguém tentar de novo.
     na_frente_desde: Option<Instant>,
+    /// O último pedido da frente: pedir a cada volta do laço só enche a fila de mensagens do jogo.
+    pedida_ao_jogo: Option<Instant>,
 }
 
 /// Quanto o jogo precisa ficar na frente para a retomada contar.
@@ -162,11 +164,18 @@ impl Resume {
             ticket,
             pedida_em: None,
             na_frente_desde: None,
+            pedida_ao_jogo: None,
             // Exclusive fullscreen games switch the display mode back on
             // activation; 800 ms reported failure while Lies of P was still
             // coming back.
             until: Instant::now() + Duration::from_millis(3000),
         }
+    }
+    /// Quando olhar de novo. A volta do menu é coisa de um instante e é seguida de perto; um jogo que
+    /// ainda está abrindo demora, e é quando ele mais precisa do processador.
+    pub fn proxima(&self) -> Duration {
+        let resta = self.until.saturating_duration_since(Instant::now());
+        Duration::from_millis(if resta > Duration::from_millis(2500) { 8 } else { 40 })
     }
     /// `superseded`: a pessoa está em outra coisa (a outra tela, uma janela por
     /// cima apresentada pelo controle). Qualquer outra janela na frente, na tela
@@ -197,7 +206,10 @@ impl Resume {
         if superseded && foreground != dashboard && foreground != game && !foreground.0.is_null() {
             return ResumeState::Cancelled;
         }
-        crate::game_session::foreground_at(game, self.ticket);
+        if self.pedida_ao_jogo.is_none_or(|t| t.elapsed() >= Duration::from_millis(30)) {
+            self.pedida_ao_jogo = Some(Instant::now());
+            crate::game_session::foreground_at(game, self.ticket);
+        }
         // SetForegroundWindow is asynchronous across input queues. Confirm on
         // the next wake; the resident dashboard stays put throughout.
         ResumeState::Waiting

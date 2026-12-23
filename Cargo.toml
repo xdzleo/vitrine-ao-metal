@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -136,6 +136,13 @@ features = [
   "Win32_System_ProcessStatus",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_Graphics_DirectComposition",
+  # O jogo ao vivo atrás do menu rápido (ver `src/jogo_atras.rs`).
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_Security_WinTrust",

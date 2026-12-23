@@ -83,6 +83,7 @@ impl Servico {
 }
 
 fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
+    crate::prioridade::abaixo_da_tela();
     crate::covers::init_com();
     let cache = crate::covers::Cache::open();
     let Some(pasta) = std::env::var_os("LOCALAPPDATA").map(|r| PathBuf::from(r).join("Vitrine").join("midia")) else { return };
@@ -95,6 +96,7 @@ fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
     while let Some(lista) = proxima.take().or_else(|| pedidos.recv().ok()) {
         let lista = pedidos.try_iter().last().unwrap_or(lista);
         for jogo in lista {
+            crate::prioridade::ceder();
             let key = if jogo.arte.is_empty() { chave(&jogo.nome) } else { chave_da_arte(&jogo.arte) };
             if !vistos.insert(key.clone()) || cache.get_exists(&key) {
                 continue;

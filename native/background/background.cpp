@@ -1,10 +1,12 @@
 #include "policy.h"
 #include "MinHook.h"
 #include <atomic>
+#include <type_traits>
+#include "quiet.h"
 
 static VitrineBackground* state = nullptr;
 static std::atomic<bool> ready{false}, owner_alive{false};
-static decltype(&GetForegroundWindow) real_foreground = nullptr;
+static decltype(&GetForegroundWindow) real_foreground = &GetForegroundWindow;
 static decltype(&GetActiveWindow) real_active = nullptr;
 static decltype(&GetFocus) real_focus = nullptr;
 static decltype(&GetAsyncKeyState) real_async_key = nullptr;
@@ -27,9 +29,12 @@ static HWND game_window() {
     return state ? reinterpret_cast<HWND>(static_cast<uintptr_t>(InterlockedCompareExchange64(
         reinterpret_cast<volatile LONG64*>(&state->window), 0, 0))) : nullptr;
 }
+// `enabled`: bit 0, play without the focus (another person at the other screen); bit 1, the
+// LIGHT mode asked for by the dashboard: only the controller readers are hooked, never the
+// window, the focus or the cursor.
+static LONG asked() { return state ? InterlockedCompareExchange(&state->enabled, 0, 0) : 0; }
 static bool configured() {
-    return ready.load() && owner_alive.load() && state
-        && InterlockedCompareExchange(&state->enabled, 0, 0) && fresh_lease(state);
+    return ready.load() && owner_alive.load() && (asked() & 1) && fresh_lease(state);
 }
 // All spoofing is local to this game. The actual Windows foreground is never changed.
 // ANY OTHER PROGRAM IN FRONT IS "THE OTHER SCREEN", WHEREVER ITS WINDOW IS. The first rule
@@ -64,7 +69,8 @@ static bool menu_flag() {
         && InterlockedCompareExchange(&state->menu, 0, 0) && fresh_lease(state);
 }
 static bool menu() {
-    if (!menu_flag()) return false;
+    // 1: the game must also keep believing it is focused; 2: only the controller goes quiet.
+    if (!menu_flag() || (InterlockedCompareExchange(&state->menu, 0, 0) & 3) != 1) return false;
     HWND window = game_window(), foreground = real_foreground();
     if (!window || !IsWindow(window) || IsIconic(window)) return false;
     // No foreground at all happens in the middle of the handoff to the dashboard.
@@ -81,7 +87,7 @@ static HWND WINAPI fake_foreground() { return background() ? game_window() : rea
 static HWND WINAPI fake_active() { return background() ? game_window() : real_active(); }
 static HWND WINAPI fake_focus() { return background() ? game_window() : real_focus(); }
 // Typing or clicking in the desktop must not become keyboard/mouse input in the game.
-static SHORT WINAPI fake_async_key(int key) { return background() ? 0 : real_async_key(key); }
+static SHORT WINAPI fake_async_key(int key) { return background() || menu_flag() ? 0 : real_async_key(key); }
 static SHORT WINAPI fake_key(int key) { return background() ? 0 : real_key(key); }
 static BOOL WINAPI fake_keyboard(PBYTE keys) {
     if (!background() || !keys) return real_keyboard(keys);
@@ -201,13 +207,25 @@ template<int I> static void WINAPI keep_xinput(BOOL enabled) {
 // pressed in the menu must not also play the game. The flag is read on every call, so
 // there is no window between the dashboard opening and the game going quiet.
 using XInputStateFn = DWORD (WINAPI*)(DWORD, void*);
-struct StateHook { XInputStateFn original{}; bool installed = false; };
+struct StateHook { XInputStateFn original{}; bool installed = false; Release release[4]; };
 static StateHook xstate[5][2];
 template<int I, int J> static DWORD WINAPI quiet_state(DWORD user, void* out) {
     auto result = xstate[I][J].original(user, out);
     // XINPUT_STATE: packet number (4 bytes), then the 12-byte XINPUT_GAMEPAD.
-    if (result == ERROR_SUCCESS && out && menu_flag()) ZeroMemory(static_cast<BYTE*>(out) + 4, 12);
+    if (result != ERROR_SUCCESS || !out) return result;
+    auto pad = static_cast<BYTE*>(out) + 4;
+    bool pressed = *reinterpret_cast<WORD*>(pad) || pad[2] > 30 || pad[3] > 30;
+    if (xstate[I][J].release[user & 3].quiet(pressed)) ZeroMemory(pad, 12);
     return result;
+}
+using XInputKeyFn = DWORD (WINAPI*)(DWORD, DWORD, void*);
+static XInputKeyFn xkey[5];
+template<int I> static DWORD WINAPI quiet_key(DWORD user, DWORD reserved, void* out) {
+    auto result = xkey[I](user, reserved, out);
+    for (int n = 0; menu_flag() && result == ERROR_SUCCESS && n < 64; ++n) result = xkey[I](user, reserved, out);
+    // A button still down when the menu closes would arrive here as a fresh press.
+    static Release release[4];
+    return release[user & 3].quiet(result == ERROR_SUCCESS) && result == ERROR_SUCCESS ? ERROR_EMPTY : result;
 }
 static const XInputStateFn quiet_states[5][2] = {
     {quiet_state<0, 0>, quiet_state<0, 1>}, {quiet_state<1, 0>, quiet_state<1, 1>}, {quiet_state<2, 0>, quiet_state<2, 1>},
@@ -218,6 +236,8 @@ static LONG state_hooks(const wchar_t* const* names) {
     for (int i = 0; i < 5; ++i) {
         auto module = GetModuleHandleW(names[i]);
         if (!module) continue;
+        static const XInputKeyFn quiet_keys[5] = {quiet_key<0>, quiet_key<1>, quiet_key<2>, quiet_key<3>, quiet_key<4>};
+        if (auto key = reinterpret_cast<void*>(GetProcAddress(module, "XInputGetKeystroke")); key && !xkey[i] && pin(key)) quiet_hook<XInputKeyFn>(key, quiet_keys[i], &xkey[i]);
         // XInputGetState by name; ordinal 100 is the undocumented XInputGetStateEx (1.3 and 1.4).
         const char* exports[2] = {"XInputGetState", MAKEINTRESOURCEA(100)};
         for (int j = 0; j < 2; ++j) {
@@ -236,9 +256,11 @@ static LONG state_hooks(const wchar_t* const* names) {
     }
     return installed;
 }
+static std::atomic<bool> whole{false}; // the full mode is installed, not just the readers
+static std::atomic<LONG> readers{0};
 static void xinput_hooks() {
     const wchar_t* names[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll", L"xinput1_2.dll", L"xinput1_1.dll"};
-    if (state) InterlockedExchange(&state->error, state_hooks(names));
+    if (state) readers.store(state_hooks(names));
     XInputEnableFn replacements[] = {keep_xinput<0>, keep_xinput<1>, keep_xinput<2>, keep_xinput<3>, keep_xinput<4>};
     for (int i = 0; i < 5; ++i) {
         if (xinput[i].installed) continue;
@@ -261,7 +283,7 @@ static void xinput_hooks() {
 // and gamepads get that flag here; keyboards and mice never do (the other person's typing
 // must not reach the game, and `game_proc` drops what a game registered that way itself).
 static decltype(&RegisterRawInputDevices) real_register_raw = nullptr;
-static bool full_mode() { return ready.load() && state && InterlockedCompareExchange(&state->enabled, 0, 0); }
+static bool full_mode() { return ready.load() && (asked() & 1); }
 static bool pad_usage(const RAWINPUTDEVICE& device) {
     return device.usUsagePage == 1 && (device.usUsage == 4 || device.usUsage == 5 || device.usUsage == 8)
         && !(device.dwFlags & (RIDEV_REMOVE | RIDEV_PAGEONLY));
@@ -346,16 +368,67 @@ template<int V> static HRESULT STDMETHODCALLTYPE di_fake_poll(void* device) {
     auto result = di_poll[V](device);
     return di_lost(result) && di_rescue<V>(device) ? di_poll[V](device) : result;
 }
+// A controller in one of the two standard formats (DIJOYSTATE, DIJOYSTATE2): eight axes, four
+// hats, then the buttons. In a format of the game's own nobody knows where the middle is, and
+// the answer is the one every game already handles: the device is not acquired.
+struct DiRange { DWORD size, header, object, how; LONG low, high; };
+using DiPropertyFn = HRESULT (STDMETHODCALLTYPE*)(void*, const GUID&, void*);
+static Rest di_rest[8];
+static Releases di_release;
+static bool di_axis(void* device, int i, LONG& low, LONG& high) {
+    DiRange range{sizeof(DiRange), 16, DWORD(i * 4), 1, 0, 0}; // DIPH_BYOFFSET, DIPROP_RANGE
+    if (FAILED(reinterpret_cast<DiPropertyFn>(di_table(device)[5])(device, *reinterpret_cast<const GUID*>(4), &range)) || range.high <= range.low) return false;
+    low = range.low; high = range.high; return true;
+}
+static HRESULT di_quiet(void* device, DWORD bytes, void* out, HRESULT result) {
+    bool standard = bytes == 80 || bytes == 272;
+    auto axes = static_cast<LONG*>(out); auto hats = reinterpret_cast<DWORD*>(axes + 8); auto buttons = reinterpret_cast<BYTE*>(hats + 4);
+    bool pressed = false;
+    for (DWORD i = 0; standard && i < (bytes == 80 ? 32u : 128u); ++i) pressed |= (buttons[i] & 0x80) != 0;
+    bool quiet = di_release.of(device).quiet(pressed);
+    if (!quiet && !standard) return result;
+    static std::atomic<unsigned> reads{0};
+    if (!quiet && reads++ % 16) return result; // the resting place is learned from a few reads
+    if (!standard) return HRESULT(0x8007001E);
+    for (int i = 0; i < 8; ++i) {
+        LONG low, high;
+        if (!di_axis(device, i, low, high)) continue;
+        double span = double(high) - low;
+        if (!quiet) di_rest[i].see((double(axes[i]) - low) / span);
+        else axes[i] = low + LONG(span * di_rest[i].value());
+    }
+    if (quiet) { for (int i = 0; i < 4; ++i) hats[i] = DWORD(-1); ZeroMemory(buttons, bytes - 48); }
+    return result;
+}
 template<int V> static HRESULT STDMETHODCALLTYPE di_fake_state(void* device, DWORD bytes, void* out) {
     auto result = di_state[V](device, bytes, out);
     if (di_lost(result)) return di_rescue<V>(device) ? di_state[V](device, bytes, out) : result;
-    if (SUCCEEDED(result) && out && bytes && background() && di_kind(device) == 1) ZeroMemory(out, bytes);
-    return result;
+    if (FAILED(result) || !out || !bytes) return result;
+    if (bytes == 256 || bytes == 16 || bytes == 20) { // the standard keyboard and mouse
+        if ((background() || menu_flag()) && di_kind(device) == 1) ZeroMemory(out, bytes);
+        return result;
+    }
+    auto kind = di_kind(device);
+    if (kind == 1) { if (background() || menu_flag()) ZeroMemory(out, bytes); return result; }
+    return kind == 0 ? di_quiet(device, bytes, out, result) : result;
+}
+static bool di_first_after(void* device) {
+    static Releases seen;
+    auto& mine = seen.of(device); auto last = last_menu.load();
+    return last && mine.done.exchange(GetTickCount64()) < last && GetTickCount64() - last < 60000;
 }
 template<int V> static HRESULT STDMETHODCALLTYPE di_fake_data(void* device, DWORD bytes, void* out, DWORD* count, DWORD flags) {
     auto result = di_data[V](device, bytes, out, count, flags);
     if (di_lost(result)) return di_rescue<V>(device) ? di_data[V](device, bytes, out, count, flags) : result;
-    if (SUCCEEDED(result) && count && background() && di_kind(device) == 1) *count = 0;
+    if (FAILED(result) || !count) return result;
+    if (menu_flag()) { *count = 0; return result; }
+    if (background() && di_kind(device) == 1) *count = 0;
+    // What was pressed in the menu is still in the device's queue: it is emptied, and "some
+    // events were lost" (DI_BUFFEROVERFLOW) makes the game ask for the whole state.
+    else if (di_first_after(device)) {
+        DWORD all = INFINITE; di_data[V](device, bytes, nullptr, &all, 0);
+        *count = 0; return HRESULT(1);
+    }
     return result;
 }
 template<typename T> static void di_hook(void* target, T replacement, T* original) {
@@ -399,19 +472,21 @@ static void dinput_hooks() {
         reinterpret_cast<DiPlainFn>(di_table(input)[2])(input);
     }
 }
-static DWORD WINAPI worker(void*) {
-    auto pid = GetCurrentProcessId(); auto born = creation_time(GetCurrentProcess());
-    wchar_t name[100]{}; mapping_name(name, pid, born);
-    auto mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
-    if (!mapping) return 0;
-    state = static_cast<VitrineBackground*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(VitrineBackground)));
-    if (!valid_protocol(state, pid, born)) { if (state) UnmapViewOfFile(state); state = nullptr; CloseHandle(mapping); return 0; }
-    // Recheck inside the process before installing any hooks.
-    if (!clean_modules(pid) || MH_Initialize() != MH_OK) { InterlockedExchange(&state->status, -1); return 0; }
-    bool ok = user_hook("GetForegroundWindow", fake_foreground, &real_foreground)
+#include "virtual_fullscreen.h"
+static std::atomic<bool> menu_seen{false};
+static bool virtual_wanted() { return ready.load() && owner_alive.load() && fresh_lease(state) && ((asked() & 8) || (whole.load() && (menu_seen.load() || (asked() & 4) || menu_flag() || background()))); }
+// What the light mode needs: the three ways into user32 that carry a controller or a key.
+static bool install_light() {
+    return user_hook("GetAsyncKeyState", fake_async_key, &real_async_key)
+        && user_hook("GetRawInputData", quiet_raw_data, &raw_data)
+        && user_hook("GetRawInputBuffer", quiet_raw_buffer, &raw_buffer)
+        && MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+}
+static bool install_whole() {
+    return (real_async_key || install_light())
+        && user_hook("GetForegroundWindow", fake_foreground, &real_foreground)
         && user_hook("GetActiveWindow", fake_active, &real_active)
         && user_hook("GetFocus", fake_focus, &real_focus)
-        && user_hook("GetAsyncKeyState", fake_async_key, &real_async_key)
         && user_hook("GetKeyState", fake_key, &real_key)
         && user_hook("GetKeyboardState", fake_keyboard, &real_keyboard)
         && user_hook("SetForegroundWindow", fake_set_foreground, &real_set_foreground)
@@ -422,14 +497,13 @@ static DWORD WINAPI worker(void*) {
         && user_hook("ShowWindow", fake_show, &real_show)
         && user_hook("DefWindowProcW", fake_def_w, &real_def_w)
         && user_hook("DefWindowProcA", fake_def_a, &real_def_a)
-        && user_hook("RegisterRawInputDevices", fake_register_raw, &real_register_raw);
-    if (!ok || !subclass(game_window()) || MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
-        MH_Uninitialize(); InterlockedExchange(&state->status, -1); return 0;
-    }
-    ready.store(true);
-    // Engines can capture the cursor before the compatibility DLL is attached.
-    // Adopt that capture only while this game is actually foreground and the
-    // clipping rectangle lies inside its own window.
+        && user_hook("RegisterRawInputDevices", fake_register_raw, &real_register_raw)
+        && subclass(game_window()) && MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+}
+// Engines can capture the cursor before the compatibility DLL is attached. Adopt that capture
+// only while this game is actually foreground and the clipping rectangle lies inside its own
+// window.
+static void adopt_clip() {
     RECT initial_clip{}, bounds{};
     if (own_window(real_foreground()) && GetClipCursor(&initial_clip) && GetWindowRect(game_window(), &bounds)
         && initial_clip.left >= bounds.left && initial_clip.top >= bounds.top
@@ -438,11 +512,41 @@ static DWORD WINAPI worker(void*) {
         owned_clip = initial_clip; owns_clip = true;
         ReleaseSRWLockExclusive(&clip_lock);
     }
+}
+// NOTHING IS ASKED TWICE. Listing the process's modules takes the loader's lock and a few
+// milliseconds of the game's own time, so the list is read again only after Windows says that
+// something was loaded. Without that notice (it is not a documented promise), every two seconds.
+static std::atomic<bool> modules_changed{true};
+static void CALLBACK on_module(ULONG reason, const void*, void*) { if (reason == 1) modules_changed.store(true); }
+static bool watch_modules() {
+    using WatchFn = LONG (NTAPI*)(ULONG, void (CALLBACK*)(ULONG, const void*, void*), void*, void**);
+    auto watch = reinterpret_cast<WatchFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification"));
+    static void* cookie = nullptr;
+    // The callback lives here: this DLL must never leave.
+    return watch && pin(reinterpret_cast<void*>(&on_module)) && watch(0, on_module, nullptr, &cookie) >= 0;
+}
+static DWORD WINAPI worker(void*) {
+    auto pid = GetCurrentProcessId(); auto born = creation_time(GetCurrentProcess());
+    wchar_t name[100]{}; mapping_name(name, pid, born);
+    auto mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+    if (!mapping) return 0;
+    state = static_cast<VitrineBackground*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(VitrineBackground)));
+    if (!valid_protocol(state, pid, born)) { if (state) UnmapViewOfFile(state); state = nullptr; CloseHandle(mapping); return 0; }
+    // Recheck inside the process before installing any hooks.
+    if (!clean_modules(pid) || MH_Initialize() != MH_OK) { InterlockedExchange(&state->status, -1); return 0; }
+    whole.store(!(asked() & 2));
+    if (!(whole.load() ? install_whole() : install_light())) {
+        MH_Uninitialize(); InterlockedExchange(&state->status, -1); return 0;
+    }
+    arrived = GetTickCount64();
+    ready.store(true);
+    if (whole.load()) adopt_clip();
     HANDLE owner = nullptr; DWORD owner_pid = 0; uint64_t owner_born = 0;
     bool was_background = false;
     bool blocked = false;
     bool sunk = false;
     bool was_full = false;
+    const bool watched = watch_modules();
     for (unsigned tick = 0;; ++tick) {
         if (owner_pid != state->owner_pid || owner_born != state->owner_created || !owner) {
             if (owner) CloseHandle(owner);
@@ -450,15 +554,26 @@ static DWORD WINAPI worker(void*) {
             owner = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner_pid);
         }
         owner_alive.store(owner && creation_time(owner) == owner_born && WaitForSingleObject(owner, 0) == WAIT_TIMEOUT);
-        if (!blocked && tick % 20 == 0 && owner_alive.load() && !clean_modules(pid)) {
+        if (!blocked && owner_alive.load() && (watched ? tick % 5 == 0 && modules_changed.exchange(false) : tick % 20 == 0) && !clean_modules(pid)) {
             blocked = true; ready.store(false);
         }
-        if (tick % 5 == 0) { xinput_hooks(); if (!blocked) dinput_hooks(); }
+        // The dashboard needs the whole mode after all (exclusive fullscreen, second person).
+        if (!whole.load() && !blocked && owner_alive.load() && fresh_lease(state) && !(asked() & 2)) {
+            if (install_whole()) { whole.store(true); adopt_clip(); } else { InterlockedExchange(&state->status, -1); blocked = true; ready.store(false); }
+        }
+        // A game that has just opened is about to ask for fullscreen: this goes before all else.
+        if (!blocked && owner_alive.load() && (asked() & 8)) swap_hooks();
+        if (menu_flag()) { last_menu.store(GetTickCount64()); gi_skip.store(true); menu_seen.store(true); }
+        // Before the first window the game is still loading its own libraries: only fullscreen is urgent.
+        if (tick % 5 == 0 && (game_window() || !(asked() & 8))) { xinput_hooks(); if (!blocked) { dinput_hooks(); wgi_hooks(); gi_hooks();} }
         if (!sunk && !blocked && full_mode()) { sunk = true; sink_registered(); }
         auto window = game_window();
         if (blocked) InterlockedExchange(&state->status, -2);
-        else if (!subclass(window)) { InterlockedExchange(&state->status, -1); owner_alive.store(false); }
+        else if (whole.load() && !subclass(window)) { InterlockedExchange(&state->status, -1); owner_alive.store(false); }
         else InterlockedExchange(&state->status, 1);
+        InterlockedExchange(&state->error, readers.load() | 0x100 | (whole.load() ? 0x200 : 0) | (really_exclusive.load() ? 0x400 : 0) | (asked_fullscreen.load() ? 0x800 : 0));
+        // After the answer above: building the probe takes a moment, and the dashboard is waiting.
+        if (tick % 5 == 0 && !blocked && whole.load()) swap_hooks();
         bool full = hands_off();
         if (full && !was_full) release_game_clip();
         was_full = full;
@@ -477,7 +592,15 @@ static DWORD WINAPI worker(void*) {
             }
             was_background = now;
         }
-        Sleep(100);
+        // Somebody is waiting for the way out of the exclusive mode: the answer goes at once.
+        // The rest of the time there is nobody to answer, and the game's process is left to sleep.
+        if (!((asked() & 8) && !swap_done && GetTickCount64() - arrived < 60000) && !(state->error & 0x400)) { Sleep(100); continue; }
+        for (int i = 0; i < 10; ++i) {
+            Sleep(10);
+            if ((asked() & 8) && !swap_done && GetModuleHandleW(L"dxgi.dll")) break;
+            if (!(state->error & 0x400) || really_exclusive.load()) continue;
+            InterlockedAnd(&state->error, ~0x400L); break;
+        }
     }
 }
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {

@@ -115,7 +115,8 @@ unsafe fn na_troca(hwnd: HWND, nosso: u32) -> bool {
         return false;
     }
     // As abas do Edge no Alt+Tab são janelas falsas do Explorer, uma por aba.
-    if classe_de(hwnd) == "Windows.Internal.Shell.TabProxyWindow" {
+    let classe = classe_de(hwnd);
+    if classe == "Windows.Internal.Shell.TabProxyWindow" || crate::game_session::janela_auxiliar(&classe) {
         return false;
     }
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;

@@ -602,7 +602,8 @@ impl Servico {
                     *vigia.lock().unwrap_or_else(|e| e.into_inner()) = lista;
                     crate::wake::notify();
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                // Com o jogo na frente, um segundo a mais na pergunta do Windows não faz falta.
+                std::thread::sleep(Duration::from_millis(if crate::prioridade::jogo_a_vista() { 1000 } else { 300 }));
             }
         });
         let (tx, rx) = mpsc::channel();

@@ -391,6 +391,7 @@ impl Servico {
         let (pedidos, recebe) = mpsc::channel();
         let (manda, prontos) = mpsc::channel();
         let _ = std::thread::Builder::new().name("vitrine-listas".into()).spawn(move || {
+            crate::prioridade::abaixo_da_tela();
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
             rt.block_on(rodar(raiz.join("listas"), recebe, manda));
         });
@@ -435,6 +436,7 @@ impl Trabalho {
     }
 
     async fn pedir(&self, url: &str, busca: &[(&str, String)]) -> Option<Vec<u8>> {
+        crate::prioridade::ceder_async().await;
         let r = self.cliente.get(url).query(busca).send().await.ok()?;
         if !r.status().is_success() {
             return None;

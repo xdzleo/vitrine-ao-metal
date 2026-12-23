@@ -468,6 +468,7 @@ impl Servico {
         let aviso = Arc::new(Mutex::new(None));
         let saida = aviso.clone();
         let _ = std::thread::Builder::new().name("vitrine-atalhos".into()).spawn(move || {
+            crate::prioridade::abaixo_da_tela();
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
             let cliente = reqwest::Client::builder().timeout(Duration::from_secs(30)).user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"))).build().ok();
             let mut ultimo: Option<(Vec<Jogo>, bool)> = None;
@@ -479,6 +480,8 @@ impl Servico {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
+                crate::prioridade::ceder();
+                while let Ok(p) = rx.try_recv() { ultimo = Some(p); }
                 let Some((jogos, em_jogo)) = ultimo.clone() else { continue };
                 if let Some(frase) = rt.block_on(rodada(cliente.as_ref(), &jogos, em_jogo)) {
                     *saida.lock().unwrap_or_else(|e| e.into_inner()) = Some(frase);

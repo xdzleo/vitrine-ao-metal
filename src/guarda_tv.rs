@@ -25,6 +25,7 @@ use windows::Win32::{Foundation::*, Graphics::Gdi::*, System::Threading::*, UI::
 static JOGO: AtomicUsize = AtomicUsize::new(0);
 static PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static LIGAR: Once = Once::new();
+static LACO: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 /// A outra tela está em uso agora: os ganchos agem. Escrita só pelo laço.
 static ATIVA: AtomicBool = AtomicBool::new(false);
 /// Uma janela está sendo arrastada: ela é julgada quando for solta.
@@ -51,13 +52,23 @@ pub fn alvo(hwnd: u64, pids: &[u32]) {
     if hwnd != 0 {
         let mut guardados = PIDS.lock().unwrap_or_else(|e| e.into_inner());
         if guardados.as_slice() != pids { *guardados = pids.to_vec(); }
-        drop(guardados);
+    }
+    if JOGO.swap(hwnd as usize, Ordering::AcqRel) != hwnd as usize { acordar(); }
+}
+
+/* COM A OPÇÃO DESLIGADA, NADA DISTO EXISTE. Os ganchos de mouse e teclado são do sistema inteiro:
+ * cada movimento do mouse passa por aqui antes de chegar a quem o espera. Eles entravam no primeiro
+ * jogo aberto e ficavam até o Tungsten fechar, mesmo com a opção desligada, e o jogo recebia o mouse
+ * mais tarde por nada. Agora só há ganchos com um jogo guardado, e o laço dorme sem prazo até a
+ * opção ou o jogo mudar. */
+pub fn acordar() {
+    if LACO.get().is_none() {
+        if JOGO.load(Ordering::Acquire) == 0 || !crate::jogo_sem_foco::ligado() { return; }
         LIGAR.call_once(|| {
-            let _ = std::thread::Builder::new().name("guarda-tv".into()).spawn(|| unsafe { laco() });
-            let _ = std::thread::Builder::new().name("guarda-tv-ganchos".into()).spawn(|| unsafe { ganchos() });
+            if let Ok(t) = std::thread::Builder::new().name("guarda-tv".into()).spawn(|| unsafe { laco() }) { let _ = LACO.set(t.thread().clone()); }
         });
     }
-    JOGO.store(hwnd as usize, Ordering::Release);
+    if let Some(t) = LACO.get() { t.unpark(); }
 }
 
 /* A TECLA WINDOWS ABRE O INICIAR NO MONITOR, NÃO NA TV. O Windows abre o menu Iniciar na
@@ -143,7 +154,9 @@ unsafe fn abrir_iniciar(barra: HWND) -> windows::core::Result<()> {
  * o Tungsten some, e devolve a barra como o Explorer a queria. */
 static BARRA: AtomicUsize = AtomicUsize::new(0);
 fn barra(esconder: Option<HMONITOR>) {
-    BARRA.store(esconder.map_or(0, |m| m.0 as usize), Ordering::Release);
+    let nova = esconder.map_or(0, |m| m.0 as usize);
+    // O laço dorme com o jogo na frente: é ele quem esconde, e precisa saber.
+    if BARRA.swap(nova, Ordering::AcqRel) != nova { crate::wake::notify(); }
 }
 
 /// A tela da TV, enquanto o jogo a cobre: a barra de tarefas dela deve ficar escondida.
@@ -344,22 +357,47 @@ unsafe extern "system" fn evento(_: HWINEVENTHOOK, evento: u32, hwnd: HWND, obje
     if expulsar(hwnd) { eprintln!("guarda da TV: janela levada para a outra tela (evento {evento:#x})"); }
 }
 
-unsafe fn ganchos() {
+/// Os ganchos no ar, numa thread só deles; largados, saem.
+struct Ganchos(u32, Option<std::thread::JoinHandle<()>>);
+impl Ganchos {
+    fn novos() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("guarda-tv-ganchos".into()).spawn(move || unsafe { ganchos(tx) }).ok();
+        Self(rx.recv().unwrap_or(0), thread)
+    }
+}
+impl Drop for Ganchos {
+    fn drop(&mut self) {
+        if self.0 != 0 { let _ = unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) }; }
+        if let Some(t) = self.1.take() { let _ = t.join(); }
+    }
+}
+
+unsafe fn ganchos(pronta: std::sync::mpsc::Sender<u32>) {
+    let mut msg = MSG::default();
+    // A fila de mensagens existe a partir daqui: o pedido de saída já não se perde.
+    let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+    // O mouse do sistema inteiro espera por esta thread.
+    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    let _ = pronta.send(GetCurrentThreadId());
     let modulo = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
     let gancho = SetWindowsHookExW(WH_MOUSE_LL, Some(rato), HINSTANCE(modulo.0), 0);
     if let Err(e) = &gancho { eprintln!("guarda da TV: sem o gancho de mouse ({e})"); }
     let das_teclas = SetWindowsHookExW(WH_KEYBOARD_LL, Some(teclado), HINSTANCE(modulo.0), 0);
     if let Err(e) = &das_teclas { eprintln!("guarda da TV: sem o gancho de teclado ({e})"); }
     let fora = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    let _a = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, None, Some(evento), 0, 0, fora);
-    let _b = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, None, Some(evento), 0, 0, fora);
-    let _c = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(evento), 0, 0, fora);
+    let eventos = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE), (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED)]
+        .map(|(de, ate)| SetWinEventHook(de, ate, None, Some(evento), 0, 0, fora));
     // Os dois tipos de gancho são entregues pela fila de mensagens desta thread.
-    let mut msg = MSG::default();
-    while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+    while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    for g in [gancho, das_teclas].into_iter().flatten() { let _ = UnhookWindowsHookEx(g); }
+    for e in eventos { if !e.is_invalid() { let _ = UnhookWinEvent(e); } }
+    // Um arrasto ou uma tecla deixados no meio não valem para a próxima vez.
+    ARRASTO.store(false, Ordering::Relaxed);
+    WIN_SOZINHA.store(false, Ordering::Relaxed);
 }
 
 /* ------------------------------------------------------------------ */
@@ -370,15 +408,19 @@ unsafe fn laco() {
     let mut preso: Option<RECT> = None;
     let mut avisadas = std::collections::HashSet::<usize>::new();
     let mut volta = 0u32;
+    let mut no_ar: Option<Ganchos> = None;
     loop {
         volta = volta.wrapping_add(1);
         let jogo = HWND(JOGO.load(Ordering::Acquire) as *mut _);
-        if jogo.0.is_null() || !crate::jogo_sem_foco::ligado() || !IsWindow(jogo).as_bool() || IsIconic(jogo).as_bool() {
+        let vale = !jogo.0.is_null() && crate::jogo_sem_foco::ligado();
+        if !vale || !IsWindow(jogo).as_bool() || IsIconic(jogo).as_bool() {
+            no_ar = None;
             soltar(&mut preso);
             barra(None);
             ARMADA.store(false, Ordering::Release);
             avisadas.clear();
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Sem jogo ou sem a opção não há o que olhar: dorme até `acordar`.
+            if vale { std::thread::sleep(std::time::Duration::from_millis(100)); } else { std::thread::park(); }
             continue;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -387,7 +429,7 @@ unsafe fn laco() {
         let outras = outras_telas(tv);
         // A outra tela desligou no meio do jogo: não há quem guardar, e as teclas do controle e a
         // tecla Windows voltam a ser do Windows.
-        if outras.is_empty() { soltar(&mut preso); barra(None); ARMADA.store(false, Ordering::Release); continue; }
+        if outras.is_empty() { no_ar = None; soltar(&mut preso); barra(None); ARMADA.store(false, Ordering::Release); continue; }
         let pids = PIDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
@@ -401,6 +443,7 @@ unsafe fn laco() {
         guardar(&CERCO, cerco);
         TV_PRINCIPAL.store(tv_rect.left == 0 && tv_rect.top == 0, Ordering::Release);
         ARMADA.store(true, Ordering::Release);
+        no_ar.get_or_insert_with(Ganchos::novos);
         let frente = crate::console_guard::foreground_root();
         // Entre um programa e outro o Windows fica um instante sem janela na frente: nada muda.
         if frente.0.is_null() { continue; }
@@ -442,6 +485,22 @@ unsafe fn laco() {
 mod tests {
     use super::*;
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT { RECT { left, top, right, bottom } }
+    #[test]
+    fn sem_a_opcao_nao_ha_gancho_nem_laco() {
+        // A opção nasce desligada: um jogo aberto não põe nada no ar.
+        alvo(0x1234, &[1]);
+        assert!(LACO.get().is_none());
+        alvo(0, &[]);
+        assert!(LACO.get().is_none());
+    }
+    #[test]
+    fn os_ganchos_saem_quando_largados() {
+        let g = Ganchos::novos();
+        assert_ne!(g.0, 0);
+        let antes = std::time::Instant::now();
+        drop(g);
+        assert!(antes.elapsed().as_millis() < 1000, "a thread deles acabou");
+    }
     #[test]
     fn cerco_junta_as_outras_telas_so_quando_nao_passa_pela_tv() {
         let (a, b, tv) = (r(0, 0, 1920, 1080), r(1920, 0, 3840, 1080), r(3840, 0, 7680, 2160));

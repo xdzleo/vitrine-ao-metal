@@ -41,7 +41,7 @@ impl Service {
         let (tx, commands) = mpsc::channel();
         let (events, rx) = crate::wake::channel();
         let exit_tx=tx.clone();
-        std::thread::spawn(move || {
+        let _=std::thread::Builder::new().name("vitrine-sessao".into()).spawn(move || {
             use crate::session_store::{Store,now};
             let mut store=match Store::open(crate::session_store::directory()) {
                 // Aviso, não erro: `Event::Error` é "a abertura do jogo falhou" e leva a pessoa
@@ -64,10 +64,20 @@ impl Service {
             let mut guarda=crate::tela_cheia::Guarda::default();
             let mut marcados=std::collections::HashSet::<PathBuf>::new();
             let mut sem_foco = crate::jogo_sem_foco::Sessao::default();
+            // A última olhada inteira nos processos e nas janelas, e a janela que ela achou.
+            let mut olhada:Option<(Instant,crate::bridge_model::Target)>=None;
             let raizes = raizes_de_jogos();
             loop {
                 let command = if active.is_some() {
-                    let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.waiting.elapsed()).min(Duration::from_millis(500)));
+                    let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.waiting.elapsed()).min(Duration::from_millis(500)))
+                        // O componente entrando no jogo que abriu agora: chega antes da tela cheia dele.
+                        
+                        .min(Duration::from_millis(match active.as_ref().filter(|s|s.opened.elapsed().as_secs()<60) {
+                            Some(_) if sem_foco.com_pressa() => 120,
+                            // Já entrou num, mas ele pode ser só quem chama o jogo de verdade.
+                            Some(s) if !s.started && sem_foco.necessaria() => 200,
+                            _ => 500,
+                        }));
                     match commands.recv_timeout(delay) {
                         Ok(c) => Some(c), Err(mpsc::RecvTimeoutError::Timeout) => None,
                         Err(_) => break,
@@ -90,6 +100,7 @@ impl Service {
                         Err(_) => break,
                     }
                 };
+                let so_o_relogio=matches!(command,None|Some((_,Command::Metrics)));
                 match command {
                     Some((_,Command::Shutdown))=>break,
                     Some((_,Command::ProcessExited))=>{
@@ -160,15 +171,34 @@ impl Service {
                     None => {}
                 }
                 if let Some(s) = active.as_mut() {
+                    /* COM O JOGO ASSENTADO, QUASE NADA. Olhar todos os processos e janelas do PC
+                     * custa alguns milissegundos, e duas vezes por segundo era a maior conta da
+                     * Tungsten durante o jogo. O fim dele chega por aviso do Windows
+                     * (`process_exit`); entre uma olhada e outra só o componente é avisado de
+                     * que continuamos aqui. */
+                    if so_o_relogio && s.started && s.opened.elapsed()>=Duration::from_secs(30) {
+                        if let Some((quando,janela))=&olhada {
+                            if quando.elapsed()<Duration::from_secs(3) && unsafe{crate::bridge_win::check(janela)}.is_ok() {
+                                if let Some(aviso)=sem_foco.bater(janela.hwnd){let _=events.send(Event::Notice(aviso));}
+                                continue;
+                            }
+                        }
+                    }
                     s.refresh();
+                    olhada=s.window().filter(|_|s.started).map(|j|(Instant::now(),j));
                     if sem_foco.necessaria() {
                         if let Some(target) = s.window() {
                             let paths: Vec<_> = s.processes.iter().filter_map(|p| p.path().map(Path::to_path_buf)).collect();
-                            if let Some(message) = sem_foco.atualizar(&target, s.root.as_deref(), &s.game.target, &paths) {
+                            if let Some(message) = sem_foco.atualizar(&target, s.root.as_deref(), &s.game.target, s.game.steam_id, &paths) {
                                 let _ = events.send(Event::Notice(message));
                             }
                             let pids: Vec<u32> = s.processes.iter().map(|p| p.pid).collect();
                             crate::guarda_tv::alvo(target.hwnd, &pids);
+                        } else if let Some(target) = s.antes_da_janela() {
+                            // Antes da primeira janela: é quando se chega antes da tela cheia do jogo.
+                            let paths: Vec<_> = s.processes.iter().filter_map(|p| p.path().map(Path::to_path_buf)).collect();
+                            let _ = sem_foco.atualizar(&target, s.root.as_deref(), &s.game.target, s.game.steam_id, &paths);
+                            crate::guarda_tv::alvo(0, &[]);
                         } else { sem_foco.suspender(); crate::guarda_tv::alvo(0, &[]); }
                     } else { crate::guarda_tv::alvo(0, &[]); }
                     for p in &mut s.processes {
@@ -260,7 +290,7 @@ impl Service {
                 if s.started{let _=store.elapsed(s.identities(),now(),s.counted.elapsed().as_secs());}
             }
             // Exiting the dashboard never terminates a game. Handles simply close.
-        });
+        }).expect("a linha da sessão");
         Self { tx, rx }
     }
     pub fn send(&self, command: Command) {
@@ -351,7 +381,7 @@ impl Session {
             let v=&mut *(data.0 as *mut Visit);let mut pid=0;GetWindowThreadProcessId(hwnd,Some(&mut pid));
             if IsWindowVisible(hwnd).as_bool()&&windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool(){
                 if let Some(p)=v.processes.iter().find(|p|p.pid==pid&&p.alive()&&!game_window(p,hwnd)){
-                    if let Some(target)=crate::bridge_win::target(hwnd){
+                    if let Some(target)=crate::bridge_win::target(hwnd).filter(|t|!janela_auxiliar(&t.class)){
                         if process_times(p).is_some_and(|(born,_)|born==target.born){v.found=Some(target);return BOOL(0);}
                     }
                 }
@@ -377,6 +407,21 @@ impl Session {
         }
         let mut v=Visit{processes:&self.processes,found:None,area:0};
         unsafe{let _=EnumWindows(Some(visit),LPARAM(&mut v as *mut _ as isize));}v.found
+    }
+    /// O jogo que acabou de abrir, ainda sem janela: o que o Tungsten abriu, o que esse chamou (o
+    /// executável da raiz de um jogo em Unreal só chama o de verdade) ou, aberto pelo cliente da
+    /// loja, o que nasceu na pasta dele.
+    fn antes_da_janela(&self)->Option<crate::bridge_model::Target>{
+        if self.started||self.opened.elapsed().as_secs()>=60{return None;}
+        let da_pasta=match &self.root {
+            Some(root)=>discover(root,false),
+            None if Path::new(&self.game.target).extension().is_some_and(|e|e.eq_ignore_ascii_case("exe"))&&!self.game.target.starts_with(crate::emulators::PREFIX)=>Vec::new(),
+            None=>return None,
+        };
+        let vivos:Vec<&Process>=self.processes.iter().chain(&da_pasta).filter(|p|p.alive()&&launcher_profile(p).is_none()).collect();
+        let nomes:Vec<_>=vivos.iter().map(|p|p.path().map_or((String::new(),0),|e|(e.file_name().unwrap_or_default().to_string_lossy().to_lowercase(),std::fs::metadata(e).map_or(0,|m|m.len())))).collect();
+        let p=vivos[o_do_jogo(&nomes)?];let exe=p.path()?;
+        Some(crate::bridge_model::Target{hwnd:0,pid:p.pid,born:process_times(p)?.0,exe:exe.to_string_lossy().into_owned(),title:String::new(),class:String::new()})
     }
     fn identities(&self)->Vec<crate::session_store::Identity>{
         self.processes.iter().filter(|p|p.alive()).filter_map(|p|Some(crate::session_store::Identity{
@@ -427,7 +472,7 @@ impl Session {
             if !self.processes.iter().any(|p|p.pid==child.pid) { self.processes.push(child); }
         }
         if !self.playing() { if let Some(root) = self.root.as_ref() {
-            for p in discover(root) {
+            for p in discover(root,true) {
                 if !self.processes.iter().any(|existing| existing.pid == p.pid) { self.processes.push(p); }
             }
         }
@@ -471,7 +516,7 @@ impl Session {
     fn close(&mut self) -> Result<(), String> {
         self.refresh();
         if let Some(root) = self.root.as_ref() {
-            for p in discover(root) { if !self.processes.iter().any(|known|known.pid == p.pid) { self.processes.push(p); } }
+            for p in discover(root,true) { if !self.processes.iter().any(|known|known.pid == p.pid) { self.processes.push(p); } }
         }
         visit_windows(&self.processes, false,0);
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -673,7 +718,14 @@ fn discover_children(parents: &[Process]) -> Vec<Process> {
     }
     found
 }
-fn discover(root: &Path) -> Vec<Process> {
+/// Qual dos executáveis abertos é o jogo, antes de haver janela para dizer: o maior, fora os que
+/// só acompanham (nome em minúsculas, tamanho).
+fn o_do_jogo(abertos:&[(String,u64)])->Option<usize>{
+    const FORA:[&str;13]=["launcher","crash","errorreport","unins","setup","install","redist","updater","helper","cefsub","webview","subprocess","config"];
+    (0..abertos.len()).filter(|&i|abertos[i].1>0&&!FORA.iter().any(|f|abertos[i].0.contains(f))).max_by_key(|&i|abertos[i].1)
+}
+/// `com_janela`: só os que já têm uma à vista.
+fn discover(root: &Path, com_janela: bool) -> Vec<Process> {
     let mut result = Vec::new();
     // Only window-owning processes can be the game. This also excludes crash
     // handlers that remain alive after the game exits.
@@ -685,13 +737,13 @@ fn discover(root: &Path) -> Vec<Process> {
         BOOL(1)
     }
     let mut windows = std::collections::HashSet::<u32>::new();
-    unsafe { let _ = EnumWindows(Some(window_pid),LPARAM(&mut windows as *mut _ as isize)); }
+    if com_janela { unsafe { let _ = EnumWindows(Some(window_pid),LPARAM(&mut windows as *mut _ as isize)); } }
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return result; };
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut next = Process32FirstW(snapshot, &mut entry).is_ok();
         while next {
-            if entry.th32ProcessID != GetCurrentProcessId() && windows.contains(&entry.th32ProcessID) {
+            if entry.th32ProcessID != GetCurrentProcessId() && (!com_janela || windows.contains(&entry.th32ProcessID)) {
                 if let Some(p) = Process::open(entry.th32ProcessID) {
                     if p.path().is_some_and(|path| owned_path(root, &path)) { result.push(p); }
                 }
@@ -705,10 +757,15 @@ fn discover(root: &Path) -> Vec<Process> {
 fn launcher_profile(p:&Process)->Option<&'static crate::bridge_model::Profile> {
     p.path().and_then(|path|crate::bridge_model::classify(crate::bridge_model::installed_profiles(),&path.to_string_lossy()))
 }
+/// A JANELA DE APOIO DO DIRECT3D 9. Em tela cheia exclusiva o Windows cria no processo do jogo
+/// uma `D3DProxyWindow`, visível e do tamanho da tela: tomada pela janela do jogo, trazê-la
+/// para a frente tirava o jogo da tela cheia, e ele se minimizava.
+pub fn janela_auxiliar(classe:&str)->bool{classe=="D3DProxyWindow"}
 unsafe fn game_window(p:&Process,hwnd:HWND)->bool {
     let mut class=[0u16;256];let n=GetClassNameW(hwnd,&mut class).max(0) as usize;
     if n==0{return false;}
     let class=String::from_utf16_lossy(&class[..n]);
+    if janela_auxiliar(&class){return false;}
     // Mesma classe para launcher e jogo (Shadow of the Tomb Raider): o título decide.
     let mut title=[0u16;256];let t=GetWindowTextW(hwnd,&mut title).max(0) as usize;
     let title=String::from_utf16_lossy(&title[..t]);
@@ -765,6 +822,22 @@ pub unsafe fn foreground_at(hwnd:HWND,ticket:u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn antes_da_janela_o_jogo_e_o_maior_que_nao_e_auxiliar() {
+        let l=|v:&[(&str,u64)]|o_do_jogo(&v.iter().map(|(n,t)|(n.to_string(),*t)).collect::<Vec<_>>());
+        // Unreal: o da raiz chama o de verdade.
+        assert_eq!(l(&[("jogo.exe",300_000)]),Some(0));
+        assert_eq!(l(&[("jogo.exe",300_000),("jogo-win64-shipping.exe",90_000_000),("crashreportclient.exe",120_000_000)]),Some(1));
+        // Unity: o jogo é pequeno perto do launcher.
+        assert_eq!(l(&[("launcher.exe",150_000_000),("jogo.exe",650_000),("unitycrashhandler64.exe",1_100_000)]),Some(1));
+        assert_eq!(l(&[("gamelauncher.exe",9),("ilegivel.exe",0)]),None);
+        assert_eq!(l(&[]),None);
+    }
+    #[test]
+    fn a_janela_de_apoio_do_direct3d9_nao_e_o_jogo() {
+        assert!(janela_auxiliar("D3DProxyWindow"));
+        assert!(!janela_auxiliar("UnrealWindow") && !janela_auxiliar("LaunchUnrealUWindowsClient"));
+    }
     /// Com o Batman: Arkham Asylum GOTY instalado pela Steam: o BmLauncher
     /// aberto é launcher (a sessão não começa) e a janela dele é encontrada.
     /// `cargo test -- --ignored launcher_do_batman`.

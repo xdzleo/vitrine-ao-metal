@@ -57,6 +57,8 @@ mod bridge_model;
 mod bridge_win;
 mod ui_bridge;
 mod launcher_overlay;
+mod jogo_atras;
+mod jogo_online;
 mod arena;
 mod bc7;
 mod capa_bonita;
@@ -201,6 +203,7 @@ mod sources;
 mod launchbox;
 mod steam;
 mod steam_account;
+mod tela_abrindo;
 mod temas;
 mod text;
 mod theme;
@@ -387,6 +390,15 @@ fn apertou_algo(p: &Pending) -> bool {
         || p.filter_next || !p.typed.is_empty() || p.wheel != 0.0 || p.clique.is_some()
 }
 
+/// A tela do jogo que está abrindo (ver `tela_abrindo`). O jogo que já está aberto não tem: o clique
+/// só volta para ele. O número da Steam de um jogo de fora dela vem pelo nome, como na Home.
+fn tela_do_jogo(lib: &library::Library, nomes: &std::collections::HashMap<String, u32>, i: usize, ativo: Option<&game_session::Game>, alvo: &str) -> Option<tela_abrindo::Abrindo> {
+    if ativo.is_some_and(|g| g.target == alvo) { return None; }
+    let nome = lib.title(i).to_string();
+    let appid = match lib.appid[i] { 0 => nomes.get(&nome).copied().unwrap_or(0), a => a };
+    Some(tela_abrindo::Abrindo::nova(nome, appid, lib.cover[i]))
+}
+
 /// O aperto que pulou a abertura não chega à tela inicial.
 fn engolir_entrada(p: &mut Pending) {
     p.left = 0; p.right = 0; p.up = 0; p.down = 0; p.backspace = 0;
@@ -521,7 +533,7 @@ unsafe fn park_dashboard_behind(hwnd:HWND,game:HWND){
     DASHBOARD_REQUESTED.with(|v|v.set(false));
     FOCUS_RETURN.with(|v|v.set(None));
     if BACKGROUND_TEST.with(std::cell::Cell::get)||game.0.is_null()||game==hwnd||!IsWindow(game).as_bool(){return;}
-    let _=SetWindowPos(hwnd,game,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    let _=SetWindowPos(hwnd,launcher_overlay::logo_atras(game),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 /// A tela onde os jogos viram tela cheia: a do console, com "jogos sempre nesta tela".
 fn tela_dos_jogos(ui:&layout::UiState){
@@ -545,7 +557,7 @@ unsafe fn park_dashboard(hwnd:HWND){
     if game!=hwnd && !game.0.is_null() {
         // Remain visible immediately behind the game: DWM can expose the
         // resident dashboard as soon as that window disappears.
-        let _=SetWindowPos(hwnd,game,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        let _=SetWindowPos(hwnd,launcher_overlay::logo_atras(game),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
     }
 }
 /// Por quanto tempo, depois de o menu ganhar a frente, a ordem das janelas é conferida de perto.
@@ -840,6 +852,8 @@ Texture2D<float4> arte : register(t11);
 Texture2D<float4> logotipo : register(t12);
 // As imagens do tema PS5ish (ver `ps5ish_folha.rs`), com alfa multiplicado.
 Texture2D<float4> folha : register(t13);
+// O jogo aberto, ao vivo, atras do menu (ver `jogo_atras.rs`).
+Texture2D<float4> jogo : register(t15);
 SamplerState atlas_sampler : register(s0);
 
 // A midia nao tem versoes menores: numa caixa bem menor que ela (o cartao de um tema), quatro
@@ -1207,6 +1221,17 @@ float4 shade(VSOut i) {
         float2 passo_uv = fwidth(i.uv);
         float mr = min(i.params.x, min(i.half_size.x, i.half_size.y));
         float ma = saturate(0.5 - sd_round_box(i.local, i.half_size, mr)) * i.fill.a;
+        if (i.params.w > 4.5) {
+            float3 q = jogo.SampleLevel(atlas_sampler, i.uv, 0).rgb;
+            // Em HDR a cor vem linear e sem teto: o branco da tela vira 1, o que passa dele
+            // se acomoda perto do 1 em vez de estourar, e a conta do sRGB vem no fim.
+            if (i.params.y > 0.0) {
+                q = max(q * i.params.y, 0.0);
+                q = q < 0.8 ? q : 0.8 + 0.2 * (1.0 - exp((0.8 - q) * 5.0));
+                q = q < 0.0031308 ? q * 12.92 : 1.055 * pow(q, 1.0 / 2.4) - 0.055;
+            }
+            return float4(q * ma, ma);
+        }
         if (i.params.w > 3.5) { return float4(midia_nitida(media_outra, i.uv, passo_uv) * ma, ma); }
         if (i.params.w > 2.5) { return folha.SampleLevel(atlas_sampler, i.uv, 0) * ma; }
         if (i.params.w > 1.5) { return logotipo.SampleLevel(atlas_sampler, i.uv, 0) * ma; }
@@ -1749,7 +1774,9 @@ fn steam_loja_linhas(
         let a = &downloads[&appid];
         let (titulo, alvo) = jogo(appid).unzip();
         let (rotulo, cor, motivo) = match &a.fim {
-            None if a.pausado => ("PAUSADA", 3, "pausado na Steam".to_string()),
+            None if a.pausado => ("PAUSADA", 3, a.etapa.clone()),
+            None if a.na_fila => ("NA FILA", 3, String::new()),
+            None if a.etapa == "instalando" => ("INSTALANDO", 0, String::new()),
             None => ("BAIXANDO", 0, String::new()),
             Some(Ok(())) => ("PRONTA", 1, "instalado: abra a ficha para jogar".to_string()),
             Some(Err(m)) => ("FALHOU", 2, m.clone()),
@@ -1760,10 +1787,15 @@ fn steam_loja_linhas(
             // Fora da biblioteca (baixado pela Steam, de outra conta): o nome do manifesto.
             titulo: titulo.or_else(|| Some(a.nome.clone()).filter(|n| !n.is_empty())).unwrap_or_else(|| format!("Steam {appid}")),
             rotulo: rotulo.into(),
+            // `DownloadRow::da_steam` conhece a linha por este começo.
             tamanho: if a.atualizacao { "Steam · atualização pelo cliente Steam" } else { "Steam · instala pelo cliente Steam" }.into(),
             percentual: format!("{:.0}%", a.pct),
             velocidade: if andando && a.bytes_por_segundo > 0 { format!("{:.1} MB/s", a.bytes_por_segundo as f64 / 1_048_576.0) } else { String::new() },
-            falta: if andando { a.etapa.clone() } else { String::new() },
+            falta: match queue::falta_texto(a.restam, a.bytes_por_segundo) {
+                _ if !andando => String::new(),
+                t if !t.is_empty() && a.etapa == "baixando" => t,
+                _ => a.etapa.clone(),
+            },
             motivo,
             caminho: String::new(),
             fracao: (a.pct / 100.0).clamp(0.0, 1.0),
@@ -1810,7 +1842,7 @@ fn nexus_linhas(r: &nexus::Retrato, tirada: u64) -> Vec<layout::DownloadRow> {
 /// Junta as duas filas na tela e mantém a seleção na mesma tarefa.
 fn juntar_downloads(ui: &mut UiState, fila: &[layout::DownloadRow], loja: &[layout::DownloadRow], steam: &[layout::DownloadRow], mods: &[layout::DownloadRow], fila_ativos: u8) {
     ui.downloads = fila.iter().chain(loja).chain(steam).chain(mods).cloned().collect();
-    let loja_ativos = loja.iter().chain(steam).chain(mods).filter(|l| l.rotulo == "BAIXANDO" || l.rotulo == "PAUSADA").count() as u8;
+    let loja_ativos = loja.iter().chain(steam).chain(mods).filter(|l| matches!(l.rotulo.as_str(), "BAIXANDO" | "INSTALANDO" | "PAUSADA" | "NA FILA")).count() as u8;
     ui.downloads_ativos = fila_ativos.saturating_add(loja_ativos);
     ui.download_sel = ui.downloads.iter().position(|l| l.id == ui.download_pick)
         .unwrap_or(ui.download_sel)
@@ -2877,7 +2909,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 15,
+        NumDescriptors: 16,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -3003,7 +3035,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 15,
+        NumDescriptors: 16,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -3411,6 +3443,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // baixa e decodifica. Ver `midia.rs`.
     // A segunda vaga nasce na primeira troca de imagem na galeria.
     let midia_srv = [9, 14].map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * n });
+    // O jogo aberto atrás do menu rápido. Ver `jogo_atras.rs`.
+    let mut fundo_do_jogo = jogo_atras::Fundo::new(&device, &queue, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 15 });
     let mut midia_texturas = [Some(midia::MediaTexture::new(&device, midia_srv[0], midia::W, midia::H)?), None];
     let mut palco = midia::Palco::default();
     let mut media_player = midia::Player::start();
@@ -3439,6 +3473,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut folha_textura: Option<midia::MediaTexture> = None;
     let mut folha_soltar: Option<u64> = None;
     let mut anel_em = Instant::now();
+    // A arte do jogo em tela cheia, do clique até a janela dele aparecer.
+    let mut abrindo: Option<tela_abrindo::Abrindo> = None;
+    let mut abrindo_em = Instant::now();
     let mut ultimo_botao = Instant::now();
     let mut arte_textura: Option<midia::MediaTexture> = None;
     let mut arte_espera: Option<(u32, Vec<u8>)> = None;
@@ -3828,6 +3865,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut presenca_visto = 0u64;
     let mut presenca_pedida: Option<Instant> = None;
     let mut steam_versao = 0u64;
+    let mut steam_aviso = String::new();
     let mut steam_jogos: Vec<steam_loja::Jogo> = Vec::new();
     let mut steam_linhas: Vec<layout::DownloadRow> = Vec::new();
     // A linha do mod do Nexus na tela de Downloads, e a instalação cuja linha a pessoa tirou.
@@ -3889,6 +3927,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * os títulos aparecem sem esperar rede nenhuma. */
     let catalogue = sources::Catalogue::open();
     let sources = sources::Service::start();
+    jogo_sem_foco::querer_cedo(!std::env::args().any(|a| a == "--background-test" || a == "--console-test"));
     let sessions = game_session::Service::start();
     let system_panel=system_panel::Service::start(hwnd,console_test);
     // Só nasce quando a página abre: não pesa na abertura da Vitrine.
@@ -4070,13 +4109,21 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.screen = layout::Screen::Perfil;
         if ui.tema == temas::Tema::Ps5ish && jogo.is_none() && aba == 0 && sel == 0 { ps5_telas::abrir_perfil(&mut ui); }
     }
-    if open_downloads {
+    // Com `--home` ou `--quick`, a fila de exemplo fica por trás: é a barra dessas telas que se vê.
+    if open_downloads && !open_home && !open_quick {
         ui.screen = layout::Screen::Downloads;
     }
     if fila_falsa > 0 {
         /* Também em `fila_linhas`: é dela que `juntar_downloads` refaz a tela a cada
          * leitura das outras fontes, e sem isto a fila de exemplo sumia no quadro seguinte. */
-        fila_linhas = fila_de_exemplo(fila_falsa);
+        fila_linhas = if std::env::args().any(|a| a == "--fila-steam") {
+            let a = |etapa: &str, pct: f32, vel: u64, pausado, na_fila| steam_loja::Andamento { etapa: etapa.into(), pct, bytes_por_segundo: vel, restam: 9 << 30, pausado, na_fila, ..Default::default() };
+            let exemplo = [
+                (10u32, a("baixando", 42.0, 38 << 20, false, false)), (20, a("instalando", 87.0, 0, false, false)),
+                (30, a("a Steam está baixando outro jogo", 0.0, 0, false, true)), (40, a("falta espaço no disco para a Steam continuar", 18.0, 0, true, false)),
+            ].into_iter().collect();
+            steam_loja_linhas(&exemplo, |id| Some((["Hollow Knight", "Hades II", "Celeste", "Portal 2"][id as usize / 10 - 1].into(), String::new())))
+        } else { fila_de_exemplo(fila_falsa) };
         ui.downloads = fila_linhas.clone();
         ui.downloads_ativos = ui.downloads.len().min(99) as u8;
         ui.downloads_falhas = 1;
@@ -4748,6 +4795,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * jogo caísse, o que aparecia por um instante era "Seu jogo continua
      * aberto". Ao devolver a tela ao jogo, a Home é pintada uma vez atrás dele. */
     let mut paint_behind = false;
+    // Quadros seguidos descartados com a janela coberta (ver o descarte).
+    let mut descartados = 0u32;
     /* LB + RB FECHA A JANELA DA FRENTE. Os dois toques chegam como eventos
      * separados; contam juntos se vierem a menos de 400 ms um do outro. E se a
      * janela não fechar (ignorou o pedido), em 1,5 s ela sai da frente
@@ -4764,6 +4813,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // A última volta da barra de tarefas, da barra do console e da frente trancada.
     let mut barras_em=Instant::now()-std::time::Duration::from_secs(1);
     let mut barras_mudou = false;
+    let mut barras_frente = HWND::default();
     let mut lembrar_em = Instant::now();
     let mut barra_acoes:Vec<barra_console::Acao>=Vec::new();
     // Desde quando a frente do Windows é uma janela encoberta (ver `monitors::encoberta`).
@@ -4782,6 +4832,28 @@ unsafe fn run() -> windows::core::Result<()> {
     // A dashboard pedida por cima do jogo: desde quando está na frente, e se subiu ao topo (ver `menu_por_cima`).
     let mut menu_desde:Option<Instant>=None;
     let mut menu_no_topo=false;
+    // O menu pedido no meio do jogo só sobe com o jogo já desenhado atrás dele: até quando esperar.
+    let mut menu_espera:Option<Instant>=None;
+    // O jogo saiu agora da tela cheia exclusiva para o menu subir, e quantos quadros o Windows já aceitou.
+    let mut menu_da_exclusiva=false;
+    let mut menu_saindo=false;
+    let mut cortina:Option<jogo_atras::Cortina>=None;
+    // Até quando ela fica, na saída que não é de um menu, e se essa saída já foi pedida neste jogo.
+    let mut cortina_ate:Option<Instant>=None;
+    let mut saiu_cedo=false;
+    let mut menu_entregues=0u8;
+    // Desde quando a janela do jogo é a mesma (o componente espera o jogo assentar) e desde quando o menu foi pedido.
+    let mut jogo_desde:Option<(isize,Instant)>=None;
+    let mut pedida_desde:Option<Instant>=None;
+    let mut calado=false;
+    // O menu aberto agora é por cima do jogo (e não por cima do Início).
+    let mut menu_do_jogo=false;
+    // `--shot ... --jogo-atras-exemplo`: o menu por cima de um jogo de mentira.
+    let exemplo_atras=if shot.is_some()&&std::env::args().any(|a|a=="--jogo-atras-exemplo"){jogo_atras::janela_de_exemplo(width,height)}else{None};
+    if let Some(j)=exemplo_atras{
+        ui.running_name="Jogo de exemplo".into();
+        fundo_do_jogo.abrir(j);
+    }
     let mut idle_wakeups = 0u64;
     let mut scroll_down = true;
 
@@ -4843,7 +4915,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let agora = xboxish::ouvido(&ui);
             let g = std::mem::take(&mut som_gestos);
             // O menu pedido por cima do jogo conta antes de o Windows terminar de mostrá-lo.
-            if VISIVEL.with(std::cell::Cell::get) || DASHBOARD_REQUESTED.with(std::cell::Cell::get) || background_test {
+            if VISIVEL.with(std::cell::Cell::get) || DASHBOARD_REQUESTED.with(std::cell::Cell::get) || menu_espera.is_some() || background_test {
                 som_a_vista = Instant::now();
             } else if som_a_vista.elapsed().as_millis() > 500 {
                 // Escondida, a tela se arruma sozinha (o jogo abriu, o guia fechou): em silêncio.
@@ -4886,7 +4958,14 @@ unsafe fn run() -> windows::core::Result<()> {
          * console, enquanto quem está na frente é o Tungsten ou o jogo dele. A cada 15
          * quadros; a guarda na barra é que segura entre uma volta e outra. */
         barras_mudou |= barra_console::mudou();
-        if barras_em.elapsed() >= std::time::Duration::from_millis(if barras_mudou { 40 } else { 200 }) {
+        // Trocou a janela da frente (o Windows avisa e acorda o laço): confere já. Com o jogo na
+        // frente e nada mudando, uma vez por segundo basta.
+        let frente_das_barras = GetForegroundWindow();
+        if std::mem::replace(&mut barras_frente, frente_das_barras) != frente_das_barras { barras_mudou = true; }
+        let barras_a_cada = std::time::Duration::from_millis(if barras_mudou { 40 }
+            else if active_game.is_some() && launcher_stage.is_none() && !DASHBOARD_REQUESTED.with(std::cell::Cell::get) && frente_das_barras != hwnd
+                && !barra_console::focada() && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) { 1000 } else { 200 });
+        if barras_em.elapsed() >= barras_a_cada {
             barras_mudou = false;
             barras_em = Instant::now();
             let livre = mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed);
@@ -4967,7 +5046,7 @@ unsafe fn run() -> windows::core::Result<()> {
         if want_top != vitrine_topmost {
             let below = if want_top { HWND_TOPMOST } else {
                 let front = console_guard::foreground_root();
-                if front.0.is_null() || front == hwnd { HWND_NOTOPMOST } else { front }
+                if front.0.is_null() || front == hwnd { HWND_NOTOPMOST } else { launcher_overlay::logo_atras(front) }
             };
             if !want_top { let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
             /* COM UMA JANELA APRESENTADA, A VITRINE NÃO SOBE SOZINHA PARA O TOPO: ela
@@ -4991,11 +5070,85 @@ unsafe fn run() -> windows::core::Result<()> {
         camada::tela_do_jogo(jogo.filter(|_|active_game.is_some()).filter(|j|!IsIconic(*j).as_bool()).map(|j|monitors::of_window(j)));
         // O componente entra no jogo assim que ele é visto em tela cheia exclusiva ("sempre no
         // topo", cobrindo a tela), para já estar lá no primeiro aperto do botão.
+        jogo_sem_foco::querer_cedo(!background_test && !console_test);
         if active_game.is_none() { jogo_sem_foco::querer_menu(false); }
-        else if !background_test && !console_test && jogo.is_some_and(|j|launcher_overlay::topmost(j)
-            && monitors::rect_of(monitors::of_window(j)).is_some_and(|tela|{let mut r=RECT::default();GetWindowRect(j,&mut r).is_ok()&&r.left<=tela.left&&r.top<=tela.top&&r.right>=tela.right&&r.bottom>=tela.bottom})) {
+        else if !background_test && !console_test && jogo_desde.is_some_and(|(_,q)|q.elapsed()>=jogo_sem_foco::ASSENTAR) && jogo.is_some_and(jogo_sem_foco::toma_a_tela) {
             jogo_sem_foco::querer_menu(true);
         }
+        /* O JOGO ATRÁS DO MENU (`jogo_atras`): a thread fica pronta com um jogo aberto, e a
+         * captura só anda com o menu na tela. */
+        if exemplo_atras.is_none() {
+            if active_game.is_none() || background_test { menu_do_jogo=false; menu_espera=None; fundo_do_jogo.encerrar(); }
+            else {
+                if let Some(j)=jogo { fundo_do_jogo.preparar(j); }
+                if jogo_atras::largou(&ui) { menu_do_jogo=false; }
+                let quer=menu_do_jogo && jogo_atras::no_menu(&ui) && (pedida || menu_espera.is_some() || resume_request.is_some() || VISIVEL.with(std::cell::Cell::get));
+                if !quer { fundo_do_jogo.fechar(); }
+                else if !fundo_do_jogo.aberto() { if let Some(j)=jogo.filter(|j|monitors::of_window(*j)==monitors::of_window(hwnd)) { fundo_do_jogo.abrir(j); } }
+            }
+        }
+        // Com a janela coberta ninguém desenha o quadro novo: ele não segura o laço acordado.
+        if fundo_do_jogo.novo() && (VISIVEL.with(std::cell::Cell::get) || background_test || exemplo_atras.is_some()) { dirty=true; }
+        /* A SAÍDA DA EXCLUSIVA TROCA O MODO DO VÍDEO. O que foi capturado antes dela é velho (ou
+         * preto) e o que se apresenta no meio dela se perde: a captura recomeça depois, e o menu
+         * espera o Windows aceitar os quadros novos (ver `menu_entregues`). */
+        /* A EXCLUSIVA SE DEIXA CEDO, NÃO NO MENU (ver `sair_cedo`): assim que o componente está no
+         * jogo e ele está na frente, uma vez só. */
+        if active_game.is_none() {
+            if saiu_cedo {jogo_sem_foco::sair_cedo(false);saiu_cedo=false;}
+        } else if !saiu_cedo && menu_espera.is_none() && !background_test && !console_test && jogo_sem_foco::na_exclusiva() {
+            if let Some(j)=jogo.filter(|j|*j==GetAncestor(GetForegroundWindow(),GA_ROOT)) {
+                saiu_cedo=true;
+                cortina=fundo_do_jogo.cortina(j);
+                cortina_ate=Some(Instant::now()+std::time::Duration::from_secs(4));
+                if cortina.is_none() {jogo_sem_foco::sair_cedo(true);}
+                if diag() {eprintln!("menu: jogo na exclusiva; saindo antes do primeiro menu");}
+            }
+        }
+        if menu_espera.is_some() {cortina_ate=None;}
+        else if let Some(ate)=cortina_ate {
+            if cortina.as_mut().is_some_and(|c|c.no_lugar()) {jogo_sem_foco::sair_cedo(true);}
+            if !cortina.as_ref().is_some_and(|c|c.esperando()) && !jogo_sem_foco::na_exclusiva() {cortina_ate=Some(ate.min(Instant::now()+std::time::Duration::from_millis(500)));}
+            if Instant::now()>=ate || active_game.is_none() {cortina=None;cortina_ate=None;}
+        } else {cortina=None;}
+        // A foto do jogo já está atrás dele (ou não vem): ele pode sair da exclusiva.
+        if cortina.is_none() || cortina.as_mut().is_some_and(|c|c.no_lugar()) {jogo_sem_foco::segurar_saida(false);}
+        if menu_espera.is_some() {
+            let saindo=jogo_sem_foco::saindo_da_exclusiva();
+            if saindo {menu_da_exclusiva=true;}
+            else if menu_saindo {
+                fundo_do_jogo.fechar();
+                if let Some(j)=jogo {fundo_do_jogo.abrir(j);}
+                menu_espera=menu_espera.map(|ate|ate.max(Instant::now()+jogo_atras::ESPERA));
+                menu_entregues=0;
+            }
+            menu_saindo=saindo;
+        } else {(menu_da_exclusiva,menu_saindo,menu_entregues)=(false,false,0);}
+        // O laço não desenha com a janela coberta: este é o quadro que ela apresenta antes de subir.
+        let menu_pronto=menu_espera.is_some_and(|ate|Instant::now()>=ate||(fundo_do_jogo.resolvido()&&!jogo_sem_foco::saindo_da_exclusiva()));
+        if menu_pronto { dirty=true; }
+        /* NENHUM COMANDO CHEGA AO JOGO DE TRÁS. Em janela ou tela cheia sem bordas o jogo segue
+         * lendo o controle sem o foco: o componente entra nele depois de assentado (5 s com a
+         * mesma janela) e responde "controle parado" enquanto a frente não for a dele. */
+        match jogo.filter(|_|active_game.is_some()&&!background_test&&!console_test) {
+            Some(j)=>{
+                if jogo_desde.is_none_or(|(h,_)|h!=j.0 as isize) { jogo_desde=Some((j.0 as isize,Instant::now())); }
+                jogo_sem_foco::querer_mudo(jogo_desde.is_some_and(|(_,q)|q.elapsed()>=jogo_sem_foco::ASSENTAR));
+            },
+            None=>{jogo_desde=None;jogo_sem_foco::querer_mudo(false);},
+        }
+        if pedida { pedida_desde.get_or_insert_with(Instant::now); } else { pedida_desde=None; }
+        calado=jogo_desde.is_some() && jogo_sem_foco::deve_calar(jogo_sem_foco::Cena{
+            menu_vindo:menu_espera.is_some(),
+            pedida:pedida_desde.map(|q|q.elapsed()),
+            frente:if frente_agora.0.is_null(){jogo_sem_foco::Frente::Nenhuma}
+                else if frente_agora==hwnd{jogo_sem_foco::Frente::Tungsten}
+                else if game_window.as_ref().is_some_and(|g|bridge_win::target(frente_agora).is_some_and(|f|f.pid==g.pid)){jogo_sem_foco::Frente::Jogo}
+                else if monitors::on_console_screen(frente_agora,hwnd){jogo_sem_foco::Frente::Outra}
+                else{jogo_sem_foco::Frente::OutraTela},
+            controle_no_app:mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire),
+        },calado);
+        jogo_sem_foco::calar(calado);
         let fingindo=jogo_sem_foco::menu_aberto();
         // O topo tomado em `focus_dashboard` é devolvido pelo mesmo caminho do outro.
         if fingindo && !vitrine_topmost && launcher_overlay::topmost(hwnd) { menu_no_topo=true; }
@@ -5025,7 +5178,7 @@ unsafe fn run() -> windows::core::Result<()> {
                  * fechar (achado pelo teste de tortura, na segunda abertura do menu). */
                 let frente=console_guard::foreground_root();
                 let atras_de=jogo.filter(|j|IsWindowVisible(*j).as_bool()&&!IsIconic(*j).as_bool()).unwrap_or(frente);
-                if !atras_de.0.is_null()&&atras_de!=hwnd {let _=SetWindowPos(hwnd,atras_de,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+                if !atras_de.0.is_null()&&atras_de!=hwnd {let _=SetWindowPos(hwnd,launcher_overlay::logo_atras(atras_de),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
             }
         }
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -5077,6 +5230,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 console_guard::ResumeState::Waiting=>{},
                 console_guard::ResumeState::Done=>{
                     resume_request=None;resume_tentativas=0;park_dashboard(hwnd);
+                    // A arte fica atrás do jogo até ele ter imagem; quem voltou ao menu fica com a Home.
+                    match abrindo.as_mut() { Some(a) if !a.dispensada=>a.cobrir(), _=>abrindo=None }
                     /* NA FRENTE, NA TELA DO CONSOLE. Um jogo que abriu (ou ficou)
                      * na outra tela vem para cá; em tela cheia na frente, não dá
                      * para saber se é exclusiva, e ele fica com o aviso. */
@@ -5173,7 +5328,9 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.capture=snapshot;dirty=true;
         }
         if let Some(pronta) = arte_srv.as_ref().and_then(arte_cheia::Servico::pronta) { arte_espera = Some(pronta); }
-        if arte_espera.is_some() { dirty = true; }
+        // Só quem desenha a consome: com um jogo por cima, ela pedia um quadro a cada volta do laço, e um
+        // núcleo inteiro ia nisso até a dashboard voltar. À vista de novo, ela é pedida na primeira volta.
+        if arte_espera.is_some() && (background_test || shot.is_some() || shown_elsewhere || VISIVEL.with(std::cell::Cell::get)) { dirty = true; }
         if let Some(novos) = precos_srv.as_ref().and_then(precos::Servico::novos) { ui.precos.extend(novos); dirty = true; }
         if let Ok((tema, feito)) = pacote_rx.try_recv() {
             if tema == ui.tema {
@@ -5369,7 +5526,16 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 },
                 game_session::Event::Launcher(target)=>{bridge.send(ui_bridge::Command::Launcher(target));},
-                game_session::Event::Preparing(name,remaining)=>{ui.bridge.launch_name=name;ui.bridge.launch_remaining=Some(remaining);},
+                game_session::Event::Preparing(name,remaining)=>{
+                    /* QUEM PEDIU PELO CELULAR, POR UM PORT OU PELO "TENTAR DE NOVO" também vê a tela:
+                     * o clique da ficha já a pôs, os outros caminhos a põem aqui. */
+                    if abrindo.is_none() {
+                        let pedido=last_game.as_ref().filter(|g|g.name==name);
+                        abrindo=pedido.and_then(|g|(0..lib.len()).find(|&i|lib.target(i)==g.target)).and_then(|i|tela_do_jogo(&lib,&nomes_steam,i,None,""))
+                            .or_else(||Some(tela_abrindo::Abrindo::nova(name.clone(),pedido.map_or(0,|g|g.steam_id),-1)));
+                    }
+                    if let Some(a)=abrindo.as_mut(){a.confirmada=true;a.na_loja=false;}
+                    ui.bridge.launch_name=name;ui.bridge.launch_remaining=Some(remaining);},
                 game_session::Event::Notice(message)=>{ui.console.message=message.clone();ui.status=message;},
                 game_session::Event::Metrics(metrics)=>ui.metrics=metrics,
                 game_session::Event::Capture(target,kind)=>{
@@ -5392,6 +5558,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     /* ADOTADO: o nome é o da Biblioteca quando o executável é de um jogo dela. */
                     if adotado { if let Some(i)=(0..lib.len()).find(|&i|lib.target(i).eq_ignore_ascii_case(&game.target)){game.name=lib.title(i).to_string();} }
                     launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
+                    if let Some(a)=abrindo.as_mut(){a.abriu.get_or_insert_with(Instant::now);}
                     if game.xbox_account.is_empty(){game.xbox_account=ui.xbox_xuid.clone();}
                     /* GTA VI (emulador de PC): o título do Xbox é o da loja, para a presença e as
                      * conquistas, venha o jogo da Biblioteca, de um launcher ou adotado. */
@@ -5495,6 +5662,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 game_session::Event::Ended => {
                     saves::fechou();
+                    // O fim da sessão anterior não apaga a tela do jogo que acabou de ser pedido.
+                    if let Some(a)=abrindo.as_mut().filter(|a|a.confirmada){a.sair();}
                     // Sincroniza sozinho: o save da versão jogada vai para as outras origens.
                     /* A FICHA ESQUECE O QUE SABIA DESTE JOGO. Ela guardava a lista e a escolha de
                      * antes da partida: com o save do Xbox marcado e a sincronização falhando, o
@@ -5527,6 +5696,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 game_session::Event::Error(error) | game_session::Event::TimedOut(error) => {
                     if timed_out{if let Some(stage)=&launcher_stage{stage.request_close();}}
+                    if let Some(a)=abrindo.as_mut(){a.sair();}
                     if active_game.is_none(){launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;bridge.send(ui_bridge::Command::Forget);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                     ui.console.busy=false;ui.console.message=error.clone();ui.status = error;
                     // Com o jogo na frente, o erro espera a pessoa abrir a dashboard: ele não a traz por cima do jogo.
@@ -6154,6 +6324,8 @@ unsafe fn run() -> windows::core::Result<()> {
             // O menu pedido por cima do jogo conta como "na tela", mesmo sem o foco (a outra tela em
             // uso): na economia ele abria e respondia aos trancos.
             prioridade.aplicar(prioridade::modo(active_game.is_some(), VISIVEL.with(std::cell::Cell::get) || DASHBOARD_REQUESTED.with(std::cell::Cell::get), remote_play::transmitindo()));
+            prioridade::com_jogo(active_game.is_some() && (menu_espera.is_some() || menu_do_jogo && jogo_atras::no_menu(&ui)
+                || !(VISIVEL.with(std::cell::Cell::get) || DASHBOARD_REQUESTED.with(std::cell::Cell::get))));
         }
         while let Some(aviso) = remote.as_ref().and_then(|r| r.aviso()) {
             dirty = true;
@@ -6329,6 +6501,7 @@ unsafe fn run() -> windows::core::Result<()> {
             /* PRONTO PARA JOGAR: o executável já descriptografado vai para a mesma
              * sessão de jogo dos outros, que tira a Vitrine da frente, acompanha o
              * processo e manda a presença online com o título do pacote. */
+            if !r.aviso.is_empty() && !r.aviso.starts_with("preparando") { if let Some(a) = abrindo.as_mut().filter(|a| a.na_loja && r.aviso.starts_with(&a.nome)) { a.sair(); } }
             if let Some((n, id, exe)) = r.jogar.clone().filter(|j| j.0 != loja_jogado) {
                 loja_jogado = n;
                 let alvo = format!("{}{id}", xbox_loja::PREFIXO);
@@ -6433,7 +6606,12 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
             ui.steam_conta = r.conta.clone().unwrap_or_default();
             ui.steam_ocupada = r.ocupado;
-            if !r.aviso.is_empty() { ui.status = r.aviso.clone(); }
+            // Só o aviso novo: o retrato chega a cada segundo com um download andando, e repetir o
+            // mesmo aviso apagava os recados de todo o resto.
+            if r.aviso != steam_aviso {
+                if !r.aviso.is_empty() { ui.status = r.aviso.clone(); }
+                steam_aviso = r.aviso.clone();
+            }
             if r.jogos != steam_jogos {
                 steam_jogos = r.jogos.clone();
                 let mut nova = library::Library::default();
@@ -6464,6 +6642,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let na_biblioteca = |lib: &library::Library, appid: u32| (0..lib.len())
                 .find(|&i| lib.source[i] == library::Source::Steam && lib.title_id[i] == appid as u64);
             let mut andando = std::collections::HashSet::new();
+            let mut chegaram: Vec<String> = Vec::new();
             for (appid, a) in &r.downloads {
                 let achado = na_biblioteca(&lib, *appid);
                 match (&a.fim, achado) {
@@ -6478,6 +6657,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         if lib.target(i).starts_with(steam_loja::PREFIXO) {
                             lib.set_target(i, &format!("steam://rungameid/{appid}"));
                             ui.status = format!("{} instalado pela Steam", lib.title(i));
+                            chegaram.push(lib.title(i).to_owned());
                         }
                         lib.baixando[i] = library::SEM_DOWNLOAD;
                     }
@@ -6496,6 +6676,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             sources.send(sources::Command::Covers(vec![jogo.cover_url]));
                             covers_dirty = true;
                             ui.status = format!("{} instalado pela Steam", jogo.name);
+                            chegaram.push(jogo.name.clone());
                         }
                     }
                     (Some(Err(motivo)), Some(i)) if lib.baixando[i] <= 100 => {
@@ -6514,6 +6695,12 @@ unsafe fn run() -> windows::core::Result<()> {
             steam_andando = andando;
             steam_linhas = steam_loja_linhas(&r.downloads, |appid| na_biblioteca(&lib, appid).map(|i| (lib.title(i).to_owned(), lib.target(i).to_owned())));
             juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
+            // O mesmo som e o mesmo aviso do download da fila, e o jogo já na tela inicial.
+            if !chegaram.is_empty() {
+                for titulo in &chegaram { ps5_guia::avisar(&mut ui, ps5_icones::BAIXAR, "Download concluído", titulo); }
+                if let Some(engine) = sound.as_mut() { som_de_aviso(engine, &ui); }
+                console_layout::refresh_home(&mut ui, &lib, &order);
+            }
         }
         // As fichas que a busca ao fundo trouxe: o próximo clique nelas é instantâneo.
         for info in sources.aquecidas() {
@@ -6550,6 +6737,26 @@ unsafe fn run() -> windows::core::Result<()> {
             );
         }
 
+        // `--shot ... --abrindo-exemplo [nome]`: a tela do jogo em destaque (ou do que tem esse nome) abrindo.
+        if shot.is_some() && frame == 60 && abrindo.is_none() {
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(n) = args.iter().position(|a| a == "--abrindo-exemplo") {
+                let nome = args.get(n + 1).filter(|a| !a.starts_with("--"));
+                let i = nome.and_then(|nome| (0..lib.len()).find(|&i| lib.title(i).eq_ignore_ascii_case(nome))).or((ui.home_feature as usize).lt(&lib.len()).then_some(ui.home_feature as usize));
+                abrindo = i.and_then(|i| tela_do_jogo(&lib, &nomes_steam, i, None, ""));
+                // Com `--abrindo-sem-arte`, como a de um jogo que só tem a capa.
+                if let Some(a) = abrindo.as_mut().filter(|_| args.iter().any(|a| a == "--abrindo-sem-arte")) { a.appid = 0; }
+            }
+        }
+        // O jogo abriu, falhou, ou a pessoa chamou o menu por cima dele: a tela da abertura acabou.
+        if abrindo.as_ref().is_some_and(|a| a.acabou(resume_request.is_some() || resume_de_novo.is_some(), VISIVEL.with(std::cell::Cell::get)) || a.abriu.is_some() && DASHBOARD_REQUESTED.with(std::cell::Cell::get)) {
+            abrindo = None;
+            dirty = true;
+        }
+        /* O QUE PRECISA DA PESSOA PASSA NA FRENTE: o launcher na moldura, o assistente, o teclado,
+         * um aviso do Windows ou do Firewall. Resolvido, a arte volta e o jogo segue abrindo. */
+        let abrindo_a_vista = abrindo.as_ref().is_some_and(|a| !a.dispensada) && launcher_stage.is_none() && ui.screen != layout::Screen::UiBridge
+            && ui.keyboard.is_none() && !bridge.fallback() && !firewall_ctl.ativo() && aviso_atual.is_none();
         // Um quadro novo do trailer (ou a captura pronta) pede desenho.
         if media_player.has_frame() || media_player.status() as u8 != ui.media_status {
             dirty = true;
@@ -6566,6 +6773,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if ui.media_demora != palco.demora(Instant::now()) { dirty = true; }
         if !dirty {
+            descartados = 0;
             // Workers publish before signaling an auto-reset event. Check all
             // queues before sleeping: a notification between this check and the
             // wait remains signaled and cannot strand the result in a queue.
@@ -6581,10 +6789,20 @@ unsafe fn run() -> windows::core::Result<()> {
                 if now >= vez { anel_em = now; dirty = true; continue; }
                 wait.at(Some(vez));
             }
+            if let Some(a) = abrindo.as_ref().filter(|_| abrindo_a_vista && (background_test || VISIVEL.with(std::cell::Cell::get) || shown_elsewhere)) {
+                let vez = abrindo_em + a.ritmo();
+                if now >= vez { abrindo_em = now; dirty = true; continue; }
+                wait.at(Some(vez));
+            }
             // A chamada (o relógio) e o cartão de mensagem (a animação) pedem quadros.
             if ui.social.banner.is_some() { wait.after(std::time::Duration::from_millis(16)); }
             else if ui.social.chamada.fase != whatsapp::Fase::Nenhuma { wait.after(std::time::Duration::from_millis(250)); }
-            if resume_request.is_some(){wait.after(std::time::Duration::from_millis(8));}
+            if let Some(r)=&resume_request{wait.after(r.proxima());}
+            wait.at(menu_espera);
+            // O jogo assentou: uma volta só, para o componente entrar antes do primeiro aperto do botão.
+            wait.at(jogo_desde.map(|(_,q)|q+jogo_sem_foco::ASSENTAR).filter(|ate|*ate>now));
+            wait.at(cortina.as_ref().and_then(|c|c.prazo()));
+            wait.at(cortina_ate.map(|ate|ate.min(Instant::now()+std::time::Duration::from_millis(60))));
             wait.at(resume_de_novo);
             if tela_por_acertar.is_some(){wait.after(std::time::Duration::from_millis(500));}
             // Com uma janela de fora enquadrada, o laço acorda para a moldura segui-la.
@@ -6606,8 +6824,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 wait.at(Some(clock_at));
                 if ui.screen==layout::Screen::Console && ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
             }
-            // A barra do console, a do Windows e a frente trancada são conferidas cinco vezes por segundo.
-            if ui.esconder_barra && !background_test { wait.after(std::time::Duration::from_millis(if barras_mudou { 40 } else { 200 })); }
+            // A barra do console, a do Windows e a frente trancada: cinco vezes por segundo, uma com o jogo na frente.
+            if ui.esconder_barra && !background_test { wait.at(Some(barras_em + if barras_mudou { std::time::Duration::from_millis(40) } else { barras_a_cada })); }
             // Foreground handoff retries are bounded to 1.5 s after Guide.
             if FOCUS_RETURN.with(|v|v.get().is_some()) { wait.after(std::time::Duration::from_millis(50)); }
             // O jogo em tela cheia exclusiva larga o topo sem avisar: a ordem é conferida de perto nos primeiros segundos.
@@ -6885,6 +7103,14 @@ unsafe fn run() -> windows::core::Result<()> {
             let ponto = ((fx * width as f32) as i32, (fy * height as f32) as i32);
             if *clique { pending.clique = Some(ponto); } else { pending.mouse = Some(ponto); }
         }
+        /* COM A TELA DO JOGO ABRINDO, os botões não andam no menu escondido atrás dela. O B volta ao
+         * menu, e o botão Xbox/PS também; o jogo continua abrindo. */
+        if abrindo_a_vista {
+            let (guia, guia_em, volta) = (pending.guide, pending.guide_at, pending.back);
+            engolir_entrada(&mut pending);
+            (pending.guide, pending.guide_at) = (guia, guia_em);
+            if volta || guia { if let Some(a) = abrindo.as_mut() { a.dispensada = true; } dirty = true; }
+        }
         if let Some((x, y)) = pending.clique.take() {
             mouse_clique = Some((x as f32, y as f32, 4));
             mouse_ponteiro = None;
@@ -7015,6 +7241,7 @@ unsafe fn run() -> windows::core::Result<()> {
             launcher_stage=None;ui.bridge.stage=None;bridge.send(ui_bridge::Command::Dismiss);
             ui.keyboard=None;ui.bridge.editing=None;ui.bridge.draft.clear();
             // De volta ao menu: o rápido se há jogo aberto (dali se retoma), senão a Home.
+            menu_do_jogo=active_game.is_some();
             ui.screen=layout::Screen::Console;ui.console.open(if active_game.is_some(){console_model::Page::Quick}else{console_model::Page::Home});
             focus_dashboard(hwnd);dirty=true;
         }
@@ -7024,6 +7251,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 stage.minimize();
                 ui.bridge.stage=None;bridge.send(ui_bridge::Command::Dismiss);
                 ui.keyboard=None;ui.bridge.editing=None;ui.bridge.draft.clear();
+                menu_do_jogo=active_game.is_some();
                 ui.screen=layout::Screen::Console;ui.console.open(if active_game.is_some(){console_model::Page::Quick}else{console_model::Page::Home});
                 focus_dashboard(hwnd);dirty=true;
             }
@@ -7039,25 +7267,37 @@ unsafe fn run() -> windows::core::Result<()> {
             running = false;
         }
 
-        if (ui.screen==layout::Screen::UiBridge || bridge.fallback()) && pending.guide {
+        /* COM O JOGO NA FRENTE, O MENU É SEMPRE POR CIMA DELE. Uma janela de outro programa que
+         * o assistente apresentou antes (e a pessoa já deixou para trás) fazia o botão abrir o
+         * menu com o fundo do Tungsten no lugar do jogo. */
+        let jogo_na_frente=active_game.is_some()&&game_window.as_ref().filter(|g|bridge_win::check(g).is_ok()).is_some_and(|g|GetAncestor(GetForegroundWindow(),GA_ROOT)==bridge_win::hwnd(g));
+        if pending.guide && jogo_na_frente {
+            DASHBOARD_REQUESTED.with(|v|v.set(false));
+            if ui.screen==layout::Screen::UiBridge || bridge.fallback() || launcher_stage.is_some() {
+                launcher_stage=None;ui.bridge.stage=None;bridge.send(ui_bridge::Command::Dismiss);
+                ui.keyboard=None;ui.bridge.draft.clear();ui.bridge.editing=None;
+                ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);
+            }
+        }
+        if (ui.screen==layout::Screen::UiBridge || bridge.fallback()) && pending.guide && !jogo_na_frente {
+            menu_do_jogo=active_game.is_some();
             launcher_stage=None;ui.bridge.stage=None;
             bridge.send(ui_bridge::Command::Dismiss); ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);
             ui.keyboard=None; ui.bridge.draft.clear(); ui.bridge.editing=None;
             guide_probe.begin(pending.guide_at.unwrap_or_else(input::qpc));
             focus_dashboard(hwnd); pending.guide=false;
         }
-        /* O TOQUE NO XBOX/PS COM O PC EM USO (o modo livre) OU COM O JOGO NA FRENTE abre a
-         * barra do console, em foco; o segundo toque, com ela aberta, faz o de sempre (a
-         * Tungsten). Segurado, a troca de aplicativo fecha a barra. */
+        /* O TOQUE NO XBOX/PS COM O PC EM USO (o modo livre) abre a barra do console, em foco; o
+         * segundo toque, com ela aberta, faz o de sempre (a Tungsten). Segurado, a troca de
+         * aplicativo fecha a barra. COM O JOGO NA FRENTE, não: o toque é o do console, e abre o
+         * menu rápido por cima do jogo. */
         if (pending.guide || pending.guide_hold) && barra_console::focada() {
             barra_console::soltar(false);
         } else if pending.guide && ui.esconder_barra && !background_test && !console_test && launcher_stage.is_none() && ui.screen!=layout::Screen::UiBridge && !bridge.fallback() {
             // A Tungsten sobrou na frente no modo livre: o botão é o dela, e não o da barra.
             if mouse_controle::tungsten_esquecida(){focus_dashboard(hwnd);}
             let livre=mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire);
-            let frente=console_guard::foreground_root();
-            let jogo_na_frente=active_game.is_some()&&!DASHBOARD_REQUESTED.with(std::cell::Cell::get)&&frente!=hwnd&&is_game_window(frente,game_window.as_ref(),&game_roots);
-            if livre||jogo_na_frente {
+            if livre {
                 barra_console::focar(monitors::of_window(hwnd),ui.barras_todas&&!dividida);
                 pending.guide=false;pending.guide_at=None;
                 dirty=true;
@@ -7102,10 +7342,22 @@ unsafe fn run() -> windows::core::Result<()> {
             let estava_escondida=ESCONDIDA.with(std::cell::Cell::get);
             if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Quick&&na_frente&&!IsIconic(hwnd).as_bool() {
                 console_action=if active_game.is_some(){console_model::Action::Resume}else{console_model::Action::Previous};
+            } else if menu_espera.is_some() {
+                // O menu já está vindo: o segundo toque, nesses décimos de segundo, é o mesmo pedido.
             } else {
                 ui.console_previous=ui.screen;ui.screen=layout::Screen::Console;ui.console.open(if estava_escondida&&active_game.is_none(){console_model::Page::Home}else{console_model::Page::Quick});ui.keyboard=None;
                 if let Some(audio)=&system_audio{audio.send(system_audio::Command::Refresh);}
-                focus_dashboard(hwnd);
+                /* POR CIMA DO JOGO, COMO NO CONSOLE. A janela do Tungsten só sobe depois de já ter
+                 * apresentado um quadro com o jogo dentro: a troca não aparece, e o menu entra
+                 * por cima dele. Subindo já, piscava a tela que estava atrás do jogo. */
+                let jogo=game_window.as_ref().filter(|g|bridge_win::check(g).is_ok()).map(bridge_win::hwnd)
+                    .filter(|j|IsWindowVisible(*j).as_bool()&&!IsIconic(*j).as_bool()&&monitors::of_window(*j)==monitors::of_window(hwnd));
+                match jogo.filter(|_|active_game.is_some()&&!background_test&&!na_frente&&launcher_stage.is_none()&&!DASHBOARD_REQUESTED.with(std::cell::Cell::get)) {
+                    Some(j)=>{
+                        if jogo_sem_foco::na_exclusiva() {cortina=fundo_do_jogo.cortina(j);jogo_sem_foco::segurar_saida(cortina.is_some());}
+                        menu_do_jogo=true;calado=true;jogo_sem_foco::calar(true);menu_espera=Some(Instant::now()+jogo_atras::ESPERA);fundo_do_jogo.abrir(j);dirty=true;},
+                    None=>{menu_do_jogo=false;focus_dashboard(hwnd);},
+                }
             }
             pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
         }
@@ -7129,6 +7381,7 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.janelas=alternar::listar(hwnd);
             for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {j.slot=icon_array.pedir(&j.icone);}
             alternar::pedir(hwnd,janelas_tx.clone(),0);
+            menu_espera=None;
             focus_dashboard(hwnd);dirty=true;
             pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
         }
@@ -8282,6 +8535,9 @@ unsafe fn run() -> windows::core::Result<()> {
                                 steam.send(steam_loja::Comando::Baixar(appid));
                                 lib.baixando[game] = 0;
                                 ui.status = format!("{}: pedindo à Steam", lib.title(game));
+                            } else if ui.downloads.iter().any(|d| d.cor == 3 && d.alvo == lib.target(game)) {
+                                // Parado: quem retoma é a Steam, na tela de downloads dela.
+                                launch::hand_to_system(steam_loja::DOWNLOADS);
                             }
                         }
                     }
@@ -8309,6 +8565,7 @@ unsafe fn run() -> windows::core::Result<()> {
                                 target: alvo_pacote, name: lib.title(game).to_owned(), steam_id: 0,
                                 xbox_id, xbox_account: service.account_id(),
                             };
+                            abrindo = tela_do_jogo(&lib, &nomes_steam, indice_lib, active_game.as_ref(), &jogo.target);
                             ui.status = format!("Abrindo {}...", jogo.name);
                             bridge.send(ui_bridge::Command::Watch { name: jogo.name.clone(), target: jogo.target.clone(), steam_id: 0 });
                             last_game = Some(jogo.clone());
@@ -8333,6 +8590,8 @@ unsafe fn run() -> windows::core::Result<()> {
                                 ui.status = format!("{} {motivo} e só roda pelo app Xbox: instale o app e jogue por ele", lib.title(game));
                             }
                         } else if lib.baixando[game] == library::INSTALADO {
+                            abrindo = tela_do_jogo(&lib, &nomes_steam, game, active_game.as_ref(), lib.target(game));
+                            if let Some(a) = abrindo.as_mut() { a.na_loja = true; }
                             loja.send(xbox_loja::Comando::Jogar { id, titulo: lib.title(game).to_string() });
                             ui.status = format!("Abrindo {}...", lib.title(game));
                         } else if lib.baixando[game] <= 100 {
@@ -8421,6 +8680,7 @@ unsafe fn run() -> windows::core::Result<()> {
                                 xbox_id: presence_title_for(&lib, game, xbox_games.as_deref()),
                                 xbox_account: service.account_id(),
                             };
+                            abrindo = tela_do_jogo(&lib, &nomes_steam, indice_lib, active_game.as_ref(), &game.target);
                             ui.status = format!("Abrindo {}...", game.name);
                             bridge.send(ui_bridge::Command::Watch {name:game.name.clone(),target:game.target.clone(),steam_id:game.steam_id});
                             last_game=Some(game.clone());
@@ -8514,12 +8774,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
                 layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if steam_linhas.iter().any(|l| l.id == id) => {
-                    let feito = ui.downloads.iter().find(|l| l.id == id).is_some_and(|l| !matches!(l.rotulo.as_str(), "BAIXANDO" | "PAUSADA"));
-                    if feito || matches!(acao, layout::DownloadAction::Cancelar(_)) {
+                    let feito = ui.downloads.iter().find(|l| l.id == id).is_some_and(|l| matches!(l.cor, 1 | 2));
+                    if feito {
                         steam.send(steam_loja::Comando::Esquecer((id & 0xFFFF_FFFF) as u32));
                     } else {
-                        // O A não fazia nada no que baixa, e no pausado tirava a linha da tela.
-                        ui.status = "Este download é da Steam: pause e retome por ela".into();
+                        /* QUEM PAUSA E CANCELA É A STEAM. O X só escondia a linha: o jogo seguia
+                         * baixando inteiro, e a ficha dele nunca virava "Jogar". */
+                        launch::hand_to_system(steam_loja::DOWNLOADS);
+                        ui.status = "Pause, retome ou cancele na janela da Steam".into();
                     }
                 }
                 layout::DownloadAction::Principal(id) if loja_ids.contains_key(&id) => {
@@ -9791,10 +10053,25 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        if !background_test && !VISIVEL.with(std::cell::Cell::get) && !shown_elsewhere && !launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)) && shot.is_none() && !paint_behind {
+        if !background_test && !VISIVEL.with(std::cell::Cell::get) && !shown_elsewhere && !launcher_stage.as_ref().is_some_and(|s|s.presenting(hwnd)) && shot.is_none() && !paint_behind && !menu_pronto {
             dirty = false;
+            /* COBERTA, A TUNGSTEN NUNCA GIRA EM FALSO. Quem pede um quadro e só sossega com ele desenhado
+             * (uma arte pronta, um vídeo) pediria para sempre, porque aqui não se desenha. Alguns
+             * descartes seguidos sem uma pausa são isso: o laço espera por algo de verdade, um botão,
+             * uma mensagem, um serviço, e olha os prazos dele no máximo dez vezes por segundo. */
+            descartados += 1;
+            if descartados > 3 {
+                let perto = menu_espera.is_some() || resume_request.is_some() || cortina.is_some() || cortina_ate.is_some() || FOCUS_RETURN.with(|v|v.get().is_some());
+                let mut handles=[HANDLE::default();4];let mut count=0;
+                for handle in [Some(events.wake_handle()),worker_wake,cli_inbox.as_ref().map(download_cli::Inbox::handle),vigia_links.as_ref().map(deep_link::Vigia::handle)].into_iter().flatten() {
+                    if !handle.is_invalid() { handles[count]=handle;count+=1; }
+                }
+                let _ = MsgWaitForMultipleObjectsEx(Some(&handles[..count]),if perto { 8 } else { 100 },QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            }
             continue;
         }
+        // Pedido agora, com a janela ainda à vista num canto: também espera o jogo.
+        if menu_espera.is_some() && !menu_pronto { dirty = false; continue; }
         let pacing_start=Instant::now();
         if frame == 0 { boot_mark("antes da espera da cadeia"); }
         // Quem já tem a vez (o caso comum, ver acima) passa direto.
@@ -10520,8 +10797,18 @@ unsafe fn run() -> windows::core::Result<()> {
             visible.get(ui.detail).map(|&i| i as usize).filter(|&i| i < lib.len() && lib.source[i] == library::Source::Local)
                 .and_then(|i| nomes_steam.get(lib.title(i)).copied()).filter(|&a| a > 0).unwrap_or(ui.detail_appid)
         } else { appid_destaque };
+        // O jogo que está abrindo manda na arte e no logotipo, em qualquer tela e em qualquer tema.
+        if let Some(a) = abrindo.as_mut().filter(|a| a.appid == 0) {
+            match nomes_steam.get(&a.nome) {
+                Some(&n) => a.appid = n,
+                None if !sample_library && nomes_na_loja.insert(a.nome.clone()) => sources.send(sources::Command::Resolver { nomes: vec![a.nome.clone()], loja: true }),
+                None => {}
+            }
+        }
+        let do_jogo = abrindo.as_ref().filter(|a| !a.dispensada).map(|a| a.appid);
+        let appid_destaque = do_jogo.unwrap_or(appid_destaque);
         ui.home_appid = appid_destaque;
-        if (na_home || na_ficha_do_tema) && no_tema && !ui.tema.estilo_xbox() && appid_destaque > 0 && ui.logo_de != appid_destaque && ui.logo_falta != appid_destaque {
+        if (do_jogo.is_some() || (na_home || na_ficha_do_tema) && no_tema && !ui.tema.estilo_xbox()) && appid_destaque > 0 && ui.logo_de != appid_destaque && ui.logo_falta != appid_destaque {
             logo_srv.get_or_insert_with(logo_jogo::Servico::start).pedir(appid_destaque);
         }
         match logo_srv.as_ref().and_then(logo_jogo::Servico::pronto) {
@@ -10557,7 +10844,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         /* A ARTE EM TELA CHEIA (LB e RB). Por baixo fica a arte larga de sempre, que já está
          * na placa; a grande entra por cima quando a thread a entrega e a anterior sumiu. */
-        if ((na_home && (ui.console.cheia || no_tema)) || na_ficha_do_tema) && appid_destaque > 0 {
+        if (do_jogo.is_some() || (na_home && (ui.console.cheia || no_tema)) || na_ficha_do_tema) && appid_destaque > 0 {
             if ui.arte_de != appid_destaque {
                 let vizinho = |passo: i32| usize::try_from(ui.console.selected as i32 + passo).ok().filter(|&n| n < ui.home_count)
                     .map(|n| ui.home_games[n] as usize).filter(|&i| i < lib.len()).map_or(0, |i| lib.appid[i]);
@@ -10585,6 +10872,7 @@ unsafe fn run() -> windows::core::Result<()> {
         let hero_home = ui.home_info.as_ref().filter(|i| i.hero && na_home).map(|i| sources::hero_key(i.appid))
             .or_else(|| fichas.get(&ultimo_foco).filter(|i| i.hero && na_grade).map(|i| sources::hero_key(i.appid)));
         let hero_wanted = ui.detail_info.as_ref().filter(|i| i.hero && ui.screen == layout::Screen::Detail).map(|i| sources::hero_key(i.appid)).or(hero_home);
+        let hero_wanted = match do_jogo { Some(a) => fichas.get(&a).filter(|i| i.hero).map(|i| sources::hero_key(i.appid)), None => hero_wanted };
         if hero_wanted != hero_key_now {
             // Adiantada pelo foco, já está na placa; senão a thread de leitura traz.
             if let Some(key) = hero_wanted.as_deref() { hero_array.pedir(key); }
@@ -11182,7 +11470,8 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         let motion_now = Instant::now();
-        motion::step(&mut ui, (motion_now - motion_at).as_secs_f32());
+        // O menu esperando o jogo aparecer atrás dele ainda não começou a entrar.
+        motion::step(&mut ui, if menu_espera.is_some() { 0.0 } else { (motion_now - motion_at).as_secs_f32() });
         galeria_avisos::andar(&mut ui, (motion_now - motion_at).as_secs_f32(),
             (VISIVEL.with(std::cell::Cell::get) || background_test || shot.is_some()) && ultimo_botao.elapsed() < galeria_avisos::DESCANSO);
         motion_at = motion_now;
@@ -11192,6 +11481,8 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.motion.screen_in.finish();
             ui.motion.console_in.finish();
         }
+        ui.jogo_atras = if jogo_atras::no_menu(&ui) { fundo_do_jogo.trazer(hwnd) } else { None };
+        if let (Some(q), true) = (ui.jogo_atras.as_mut(), exemplo_atras.is_some()) { q.onde = [0.0, 0.0, width as f32, height as f32]; }
         // A geometria já recebe os índices associados acima. Inclusive o
         // último lote aparece neste quadro, antes de voltar ao repouso.
         let mut quads = layout::build(
@@ -11205,6 +11496,10 @@ unsafe fn run() -> windows::core::Result<()> {
             achievement_overlay::desenhar(ui.notificacao,&mut quads,&atlas,&fonts,&preview_earned,icon_array.slice_of(&preview_earned.icon_url),t_previa,notification_scale);
         }
         if easyfps_preview { easyfps::draw(&mut quads,&atlas,&fonts,&ui.easyfps,notification_scale); }
+        if let Some(a) = abrindo.as_ref().filter(|_| abrindo_a_vista) {
+            let recado = if save_pendente.is_some() { ui.status.as_str() } else { "" };
+            tela_abrindo::desenhar(a, &mut quads, &atlas, &fonts, &ui, width as f32, height as f32, recado);
+        }
         if abertura.ativa() {
             let camadas = boot_array.as_ref().and_then(|b| {
                 let v = console_art::BOOT_KEYS.map(|k| b.slice_of(k));
@@ -11364,7 +11659,9 @@ unsafe fn run() -> windows::core::Result<()> {
         } else if !miniaturas.vazia() {
             miniaturas.limpar();
         }
-        if !background_test {swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;}
+        // `DXGI_STATUS_*`: não é erro, mas o quadro não foi para a tela.
+        let mut entregue=true;
+        if !background_test {let r=swap_chain.Present(1, DXGI_PRESENT(0));r.ok()?;entregue=r.0==0;}
         if frame == 0 { boot_mark("Present voltou"); }
         if frame == 0 && abertura.ativa() {
             match cover_array::CoverArray::fixed(&device,
@@ -11437,6 +11734,19 @@ unsafe fn run() -> windows::core::Result<()> {
         if fence.GetCompletedValue() < value {
             fence.SetEventOnCompletion(value, fence_event)?;
             WaitForSingleObjectEx(fence_event, INFINITE, false);
+        }
+        /* O QUADRO COM O JOGO DENTRO JÁ ESTÁ NA JANELA (ou não vem): agora o menu sobe. Entregar o
+         * quadro não basta: com a placa ocupada ele ainda não está desenhado, e a janela subia
+         * com a imagem velha dela, a tela inicial, piscando por cima do jogo. Por isso depois da
+         * cerca, e com dois quadros: o segundo só sai quando o Windows já pegou o primeiro. */
+        if menu_pronto && menu_espera.is_some() {
+            if entregue {menu_entregues+=1;}
+            if diag() {eprintln!("menu: quadro com o jogo={} aceito={entregue} ({menu_entregues}) da exclusiva={menu_da_exclusiva}",ui.jogo_atras.is_some());}
+            if menu_entregues>=if menu_da_exclusiva {3}else{2} || menu_espera.is_some_and(|ate|Instant::now()>=ate) {
+                menu_espera=None;
+                focus_dashboard(hwnd);
+            }
+            dirty=true;
         }
         if let Some((_, saida)) = medidor_da_placa.as_ref() {
             let mut marcas = std::ptr::null_mut();
@@ -12980,7 +13290,10 @@ fn apply_input(
             if pending.favorite {
                 // `X` cancela, e são DOIS APERTOS: apagar o trabalho de uma
                 // noite não pode ser um toque.
-                if ui.download_confirm == escolhida {
+                if ui.downloads[ui.download_sel].na_steam() {
+                    // Quem cancela é a Steam, na janela dela, e ela mesma confirma.
+                    *download_action = Some(layout::DownloadAction::Principal(escolhida));
+                } else if ui.download_confirm == escolhida {
                     *download_action = Some(layout::DownloadAction::Cancelar(escolhida));
                     ui.download_confirm = 0;
                 } else {

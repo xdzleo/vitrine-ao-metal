@@ -230,6 +230,7 @@ fn construir_tudo(reader: impl BufRead) -> Indices {
     let mut artes: HashMap<String, [Option<(u8, u8, String)>; 3]> = HashMap::new();
     let mut atual: Option<(u8, Bloco)> = None;
     for linha in reader.split(b'\n') {
+        crate::prioridade::ceder();
         let Ok(linha) = linha else { break };
         let linha = String::from_utf8_lossy(&linha);
         let t = linha.trim();
@@ -401,6 +402,8 @@ async fn preparar(root: &Path, zip: &Path) -> bool {
      * leitura (um comando novo cancela o futuro), a tarefa continua sozinha, e os
      * 110 MB ficavam no disco até a próxima renovação, dali a 30 dias. */
     let pronto = tokio::task::spawn_blocking(move || {
+        // Uma thread só desta conta, que volta depois para a linha: a prioridade é devolvida no fim.
+        crate::prioridade::abaixo_da_tela();
         let feito = (|| -> Option<usize> {
         let mut arquivo = zip::ZipArchive::new(std::fs::File::open(&zip_).ok()?).ok()?;
         let xml = arquivo.by_name("Metadata.xml").ok()?;
@@ -432,6 +435,7 @@ async fn preparar(root: &Path, zip: &Path) -> bool {
         Some(mapa.len())
         })();
         let _ = std::fs::remove_file(&zip_);
+        crate::prioridade::na_altura_de_sempre();
         feito
     }).await.ok().flatten();
     let _ = std::fs::remove_file(zip);

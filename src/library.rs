@@ -344,6 +344,10 @@ impl Library {
 
     /// O jogo está no disco e abre? Steam instalada, jogo da conta Microsoft baixado,
     /// aplicativo Xbox instalado, executável local (não o instalador de um repack) e clássicos.
+    /// Quanto do jogo já veio, enquanto ele baixa.
+    pub fn vindo(&self, i: usize) -> Option<u8> {
+        self.baixando.get(i).copied().filter(|&p| p <= 100)
+    }
     pub fn instalado(&self, i: usize) -> bool {
         let alvo = self.target(i);
         match self.source[i] {

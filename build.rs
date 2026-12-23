@@ -114,9 +114,12 @@ fn barra(destination: &std::path::Path, out: &std::path::Path) {
     let work = out.join("barra");
     std::fs::create_dir_all(&work).expect("pasta da barra");
     let dll = work.join("tungsten_barra.dll");
-    let mut cmd = cc::Build::new().target("x86_64-pc-windows-msvc").get_compiler().to_command();
-    cmd.current_dir(&work).args(["/nologo", "/O2", "/MT", "/LD", "/std:c++17", "/utf-8", "/W4", "/WX"]).arg(&fonte)
-        .arg(format!("/Fe:{}", dll.display())).args(["/link", "/DLL"]);
+    /* O MESMO CÓDIGO, O MESMO ARQUIVO, em qualquer perfil e em qualquer dia. O Explorer guarda cada
+     * cópia diferente até reiniciar, e a data que o vinculador grava bastava para ela ser diferente:
+     * um Explorer de 31 horas foi achado com 92 (de compilações de teste). `/Brepro` tira a data. */
+    let mut cmd = cc::Build::new().target("x86_64-pc-windows-msvc").opt_level(2).debug(false).get_compiler().to_command();
+    cmd.current_dir(&work).args(["/nologo", "/O2", "/MT", "/LD", "/std:c++17", "/utf-8", "/W4", "/WX", "/Brepro"]).arg(&fonte)
+        .arg(format!("/Fe:{}", dll.display())).args(["/link", "/DLL", "/Brepro", "/INCREMENTAL:NO", "/OPT:REF", "/OPT:ICF"]);
     assert!(cmd.status().expect("compilador da barra").success(), "compilar a guarda da barra");
     let destino = destination.join("media");
     std::fs::create_dir_all(&destino).expect("pasta media");

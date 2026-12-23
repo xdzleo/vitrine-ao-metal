@@ -326,6 +326,12 @@ fn home(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Libr
         let color = glass::letra(glass::TEXT, e);
         if i < 5 {
             list.text(body, xs[i] + pad, top + (bar_h - body.line_height) * 0.5, labels[i], color);
+            // O que está baixando agora, sem sair da Home.
+            if let Some(d) = ui.downloads.iter().find(|d| d.cor == 0).filter(|_| i == 2) {
+                let (bx, bw) = (xs[i] + pad, ws[i] - pad * 2.);
+                list.rect(bx, top + bar_h - s(9.), bw, s(4.), alpha(color, 0.25), s(2.));
+                list.rect(bx, top + bar_h - s(9.), (bw * d.fracao).max(s(4.)), s(4.), color, s(2.));
+            }
         } else {
             symbol(list, icons, [icon::SETTINGS, icon::POWER][i - 5], xs[i] + (bar_h - glyph) * 0.5, top + (bar_h - glyph) * 0.5, glyph, color);
         }
@@ -1034,7 +1040,19 @@ pub fn draw(
     let inset = s(4.) * press;
     let fio = s(1.).max(1.);
 
-    glass::backdrop(list, w, h);
+    if crate::jogo_atras::desenhar(list, ui, w, h) {
+        /* POR CIMA DO JOGO: um véu, e a coluna da esquerda mais funda, onde ficam as letras
+         * soltas. As outras páginas têm letra na tela toda, e o véu delas é inteiro. */
+        let p = enter(0);
+        if ui.console.page == Page::Quick {
+            list.rect(0., 0., w, h, alpha(glass::INK, 0.30 * p), 0.);
+            list.ramp(0., 0., w * 0.62, h, alpha(glass::INK, 0.62 * p), alpha(glass::INK, 0.), 0.);
+        } else {
+            list.rect(0., 0., w, h, alpha(glass::INK, 0.84 * p), 0.);
+        }
+    } else {
+        glass::backdrop(list, w, h);
+    }
     // O menu rápido é uma folha que ocupa a direita da tela, de cima a baixo.
     let bx = x + s(860.);
     if ui.console.page == Page::Quick {
@@ -1091,6 +1109,16 @@ pub fn draw(
                 if linha.is_empty() { continue; }
                 text(list, small, x, y, linha, largura, cor);
                 y += small.line_height + s(14.);
+            }
+            // O download da vez, com a barra: o menu aberto por cima do jogo também o mostra.
+            if let Some(d) = ui.downloads.iter().find(|d| d.cor == 0) {
+                let conta = [d.percentual.as_str(), d.velocidade.as_str(), d.falta.as_str()].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+                text(list, small, x, y, &format!("Baixando {}", d.titulo), largura, glass::TEXT);
+                y += small.line_height + s(8.);
+                text(list, small, x, y, &conta, largura, glass::SOFT);
+                y += small.line_height + s(10.);
+                list.rect(x, y, s(520.), s(6.), alpha(glass::WHITE, 0.16), s(3.));
+                list.rect(x, y, (s(520.) * d.fracao).max(s(6.)), s(6.), glass::WHITE, s(3.));
             }
             /* O SEU PERFIL NO XBOX, como os amigos veem: online ou não, e o jogo em que a
              * conta aparece. Vem da API de presença do Xbox (ver `presenca_xbox.rs`). */
