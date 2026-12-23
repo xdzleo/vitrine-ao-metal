@@ -47,7 +47,7 @@ const LEVE: &str = "Segoe UI Light";
 
 /// Os tamanhos que faltam nas do PS5ish, em 1080p. Entram no atlas logo depois delas
 /// (`ps5ish::fontes`).
-pub(crate) const LETRAS: [(f32, Weight, &str); 15] = [
+pub(crate) const LETRAS: [(f32, Weight, &str); 15 + DO_METRO] = [
     (23.0, Weight::Normal, NORMAL),
     (28.0, Weight::Normal, NORMAL),
     (30.0, Weight::Normal, NORMAL),
@@ -63,9 +63,24 @@ pub(crate) const LETRAS: [(f32, Weight, &str); 15] = [
     (30.0, Weight::Light, LEVE),
     (32.0, Weight::Light, LEVE),
     (36.0, Weight::Light, LEVE),
+    /* só do Metro (`Fam::Dash` e `Fam::DashLeve`): as medidas do console */
+    (28.0, Weight::Normal, NORMAL),
+    (30.0, Weight::Normal, NORMAL),
+    (35.0, Weight::Normal, NORMAL),
+    (44.0, Weight::Normal, NORMAL),
+    (48.0, Weight::Normal, NORMAL),
+    (51.0, Weight::Normal, NORMAL),
+    (38.0, Weight::Light, LEVE),
+    (42.0, Weight::Light, LEVE),
+    (48.0, Weight::Light, LEVE),
+    (36.0, Weight::DemiBold, MEIA),
+    (49.0, Weight::DemiBold, MEIA),
 ];
+/// Quantas das de cima são só do Metro: as outras telas não as escolhem, e nada nelas muda.
+const DO_METRO: usize = 11;
 const ICONE84: usize = ps5ish::QUANTAS + 9;
 const DESENHO51: usize = ps5ish::QUANTAS + 10;
+const SO_METRO: usize = ps5ish::QUANTAS + LETRAS.len() - DO_METRO;
 
 /// Os desenhos dos blocos.
 pub const ICONES: &[char] = &[
@@ -75,7 +90,11 @@ pub const ICONES: &[char] = &[
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fam { Leve, Normal, Meia, Negrito }
+pub(crate) enum Fam {
+    Leve, Normal, Meia, Negrito, Dash, DashLeve,
+    /// As dos painéis de lista: lá o console usa corpos quebrados (23,5), sem descer ao inteiro.
+    DashPainel, DashForte,
+}
 
 /// Uma letra do original: a família e o `FontSize`, na régua de 1280×720.
 pub(crate) type Letra = (Fam, f32);
@@ -84,6 +103,9 @@ fn tabela() -> &'static [(Fam, f32, usize)] {
     static T: std::sync::OnceLock<Vec<(Fam, f32, usize)>> = std::sync::OnceLock::new();
     T.get_or_init(|| ps5ish::todas_as_letras().enumerate().filter_map(|(k, (px, peso, familia))| {
         let fam = match (familia, peso) {
+            (LEVE, _) if k >= SO_METRO => Fam::DashLeve,
+            (NORMAL, _) if k >= SO_METRO => Fam::Dash,
+            (MEIA, _) if k >= SO_METRO => Fam::DashForte,
             (LEVE, _) => Fam::Leve,
             (MEIA, _) => Fam::Meia,
             (NORMAL, Weight::Normal) => Fam::Normal,
@@ -97,6 +119,7 @@ fn tabela() -> &'static [(Fam, f32, usize)] {
 /// A letra do atlas mais próxima de `px` (na régua de 1080) e o tamanho dela.
 fn mais_perto(fam: Fam, px: f32) -> (usize, f32) {
     let longe = |a: f32| (a / px.max(1.0)).ln().abs();
+    let fam = if fam == Fam::DashPainel { Fam::Dash } else { fam };
     let t = tabela().iter().filter(|t| t.0 == fam).min_by(|a, b| longe(a.1).total_cmp(&longe(b.1)));
     t.map_or((0, 52.0), |t| (t.2, t.1))
 }
@@ -159,6 +182,22 @@ pub(crate) struct Pano<'a, 'b, 'c> {
     pub e: f32,
     pub px: f32,
     pub py: f32,
+}
+
+/// Quanto a caneta do console anda depois de uma letra: ele arredonda a largura para pixels
+/// inteiros das 720 linhas dele, no corpo inteiro de baixo, e soma 1. `larg`: quanto a letra mede
+/// no atlas, para as que a tabela não tem.
+fn passo_do_console((fam, tam): Letra, c: char, larg: f32) -> f32 {
+    type Tabela = std::collections::HashMap<char, f32>;
+    static T: std::sync::OnceLock<[Tabela; 3]> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| [NORMAL, LEVE, MEIA].map(|f| crate::text::larguras_exatas(f, (' '..='\u{17f}').chain("–—“”‘’…•".chars()))));
+    // Os títulos saem no corpo pedido; as letras menores, um pouco abaixo dele.
+    let quebrado = matches!(fam, Fam::DashPainel | Fam::DashForte);
+    let corpo = if quebrado { tam } else if tam > 33.0 { tam.floor() } else { (tam * 0.99).floor() };
+    // Três letras do corpo 18 têm na fonte do console a largura acertada à mão.
+    let acerto = match c { 'M' | 'T' if corpo == 18.0 => 1.0, 's' if corpo == 18.0 => -1.0, _ => 0.0 };
+    let qual = match fam { Fam::DashLeve => 1, Fam::DashForte => 2, _ => 0 };
+    t[qual].get(&c).map_or(larg * corpo / tam, |em| em * corpo).round() + 1.0 + acerto
 }
 
 impl<'a, 'b, 'c> Pano<'a, 'b, 'c> {
@@ -298,8 +337,13 @@ impl<'a, 'b, 'c> Pano<'a, 'b, 'c> {
         let (x, y) = (self.x(cx).round(), (self.y(cy) - larg * 0.5).round());
         self.t.list.texto_de_pe(f, x, y, t, cor, m, false);
     }
+    /// No Metro, a letra solta segue a caneta do console (`passo_do_console`), como o resto dele.
+    fn no_metro(&self, l: Letra) -> Option<Letra> {
+        (l.0 == Fam::Normal && self.ui().tema == crate::temas::Tema::Xbox360).then_some((Fam::Dash, l.1))
+    }
     /// Uma linha com as letras espaçadas do guia do 360, com as maiúsculas centradas em `cy`.
     pub fn solto(&mut self, l: Letra, x: f32, cy: f32, t: &str, cor: Color) -> f32 {
+        if let Some(d) = self.no_metro(l) { return self.dash(d, x, cy + l.1 * 0.35, t, cor); }
         let (k, m) = self.feita(l);
         let f = self.t.letra(k);
         let (de, passo) = (self.x(x), self.l(SOLTA));
@@ -311,8 +355,12 @@ impl<'a, 'b, 'c> Pano<'a, 'b, 'c> {
         }
         pen / self.l(1.0)
     }
-    pub fn mede_solto(&self, l: Letra, t: &str) -> f32 { self.mede(l, t) + t.chars().count() as f32 * SOLTA }
+    pub fn mede_solto(&self, l: Letra, t: &str) -> f32 {
+        if let Some(d) = self.no_metro(l) { return self.mede_dash(d, t); }
+        self.mede(l, t) + t.chars().count() as f32 * SOLTA
+    }
     pub fn corta_solto(&self, l: Letra, t: &str, max: f32) -> String {
+        if let Some(d) = self.no_metro(l) { return self.corta_dash(d, t, max); }
         if self.mede_solto(l, t) <= max { return t.to_string(); }
         // As letras que cabem dão a conta do espaço a mais.
         let cabem = t.chars().count() as f32 * max / self.mede_solto(l, t).max(1.0);
@@ -335,6 +383,94 @@ impl<'a, 'b, 'c> Pano<'a, 'b, 'c> {
             pen += f.glyph(c).advance * m + passo;
         }
     }
+    /* ---------------- as letras do Metro ---------------- */
+
+    /// Uma linha como o console a escreve, com a linha de base em `base`. Devolve a largura.
+    pub fn dash(&mut self, l: Letra, x: f32, base: f32, t: &str, cor: Color) -> f32 {
+        let (k, m) = self.exata(l);
+        let f = self.t.letra(k);
+        let (de, um) = (self.x(x), self.l(1.0));
+        // Quase no tamanho, a letra sai como está no atlas: o passo é que segue o console.
+        let feito = if (m - 1.0).abs() < 0.02 { 1.0 } else { m };
+        let py = (self.y(base) - f.ascent * feito).round();
+        let (mut pen, mut b) = (0.0, [0; 4]);
+        for c in t.chars() {
+            self.t.list.text_scaled(f, (de + pen).round(), py, c.encode_utf8(&mut b), cor, feito);
+            pen += passo_do_console(l, c, f.glyph(c).advance * m / um) * um;
+        }
+        pen / um
+    }
+    /// `dash` com a sombra curta de baixo e da direita, a do nome da aba e das dicas.
+    pub fn dash_com_sombra(&mut self, l: Letra, x: f32, base: f32, t: &str, cor: Color, sombra: f32) -> f32 {
+        self.dash(l, x + 1.0, base + 1.0, t, alpha(PRETO, sombra));
+        self.dash(l, x, base, t, cor)
+    }
+    /// A letra do atlas e quanto falta para o tamanho pedido, sem arredondar.
+    fn exata(&self, (fam, tam): Letra) -> (usize, f32) {
+        let alvo = tam * K * self.e;
+        let (k, px) = mais_perto(fam, alvo);
+        // O atlas arredonda o tamanho para pixels inteiros.
+        let feito = (px * self.t.fonts.ps5_escala).round().max(1.0);
+        (k, alvo * self.t.r.s / feito)
+    }
+    pub fn mede_dash(&self, l: Letra, t: &str) -> f32 {
+        let ((k, m), um) = (self.exata(l), self.l(1.0));
+        let f = self.t.letra(k);
+        t.chars().map(|c| passo_do_console(l, c, f.glyph(c).advance * m / um)).sum()
+    }
+    /// O mesmo, com a última letra encostada em `fim`. Devolve onde começa.
+    pub fn dash_na_direita(&mut self, l: Letra, fim: f32, base: f32, t: &str, cor: Color) -> f32 {
+        let x = fim - self.mede_dash(l, t) + 1.0;
+        self.dash(l, x, base, t, cor);
+        x
+    }
+    /// `t` cortado com reticências para caber em `max`.
+    pub fn corta_dash(&self, l: Letra, t: &str, max: f32) -> String {
+        if self.mede_dash(l, t) <= max { return t.to_string(); }
+        let limite = max - self.mede_dash(l, "…");
+        let (mut v, mut b, mut larg) = (String::new(), [0; 4], 0.0);
+        for c in t.chars() {
+            larg += self.mede_dash(l, c.encode_utf8(&mut b));
+            if larg > limite { break; }
+            v.push(c);
+        }
+        v.truncate(v.trim_end().len());
+        v.push('…');
+        v
+    }
+    /// `t` em até `linhas` linhas de `max`; a última leva as reticências.
+    pub fn quebra_dash(&self, l: Letra, t: &str, max: f32, linhas: usize) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        let mut resta = t.split_whitespace().peekable();
+        while let Some(p) = resta.next() {
+            let mut li = p.to_string();
+            while let Some(&q) = resta.peek() {
+                let junto = format!("{li} {q}");
+                let ultima = v.len() + 1 == linhas;
+                if !ultima && self.mede_dash(l, &junto) > max { break; }
+                li = junto;
+                resta.next();
+            }
+            v.push(self.corta_dash(l, &li, max));
+            if v.len() == linhas { break; }
+        }
+        v
+    }
+    /// A sombra de um bloco em foco, medida no console: 0,4 encostada, some em 17 unidades, um
+    /// pouco para baixo e para a direita.
+    pub fn sombra_do_foco(&mut self, x: f32, y: f32, w: f32, h: f32, forca: f32) {
+        // Quanto escurece a cada unidade da borda, de 16 a 0.
+        const QUANTO: [f32; 9] = [0.015, 0.035, 0.065, 0.10, 0.145, 0.20, 0.26, 0.32, 0.38];
+        if forca <= 0.002 { return; }
+        let (px, py, mut antes) = (x + 1.6, y + 2.8, 0.0);
+        for (n, q) in QUANTO.iter().enumerate() {
+            let g = 16.0 - 2.0 * n as f32;
+            let a = 1.0 - (1.0 - q) / (1.0 - antes);
+            antes = *q;
+            self.ret(px - g, py - g, w + 2.0 * g, h + 2.0 * g, g.max(0.0), alpha(PRETO, a * forca));
+        }
+    }
+
     /// Um dos desenhos do guia (`DO_GUIA`), numa célula de `d`.
     pub fn desenho(&mut self, g: char, cx: f32, cy: f32, d: f32, cor: Color) {
         let (x, y, l) = (self.x(cx), self.y(cy), self.l(d));
@@ -429,10 +565,46 @@ impl<'a, 'b, 'c> Pano<'a, 'b, 'c> {
         self.ret(x, cy - d * 0.5, w, d, d * 0.5, if ps { argb(0xff33383b) } else { cor });
         if matches!(b, Button::Menu | Button::View) {
             for k in [-0.18, 0.0, 0.18] { self.ret(x + w * 0.5 - d * 0.24, cy + d * k - d * 0.045, d * 0.48, d * 0.09, 0.0, BRANCO); }
+        } else if b == Button::Dpad && self.t.ui.tema == crate::temas::Tema::Xbox360 {
+            // A letra não tem a cruz: os dois braços dela.
+            let (l, g) = (d * 0.54, d * 0.18);
+            self.ret(x + (w - l) * 0.5, cy - g * 0.5, l, g, 0.0, BRANCO);
+            self.ret(x + (w - g) * 0.5, cy - l * 0.5, g, l, 0.0, BRANCO);
         } else {
             self.no_meio(l, x + w * 0.5, cy, nome, BRANCO);
         }
         w
+    }
+    /// Um botão de A a Y como a dash o mostra: o disco de 24 com a letra, em (`cx`, `cy`).
+    fn disco(&mut self, b: Button, cx: f32, cy: f32) {
+        const R: f32 = 12.0;
+        let ps = self.t.ui.controller_icons.resolve(self.t.ui.controller) == Family::PlayStation;
+        let cor = match b {
+            Button::Accept => argb(0xff73b63c),
+            Button::Back => argb(0xffaa323a),
+            Button::Alternate => argb(0xff2c6692),
+            _ => argb(0xffe0a52d),
+        };
+        self.ret(cx - R, cy - R, R * 2.0, R * 2.0, R, if ps { argb(0xff33383b) } else { cor });
+        self.no_meio((Fam::Negrito, 16.4), cx, cy - 1.4, b.fallback(self.t.ui.controller_icons.resolve(self.t.ui.controller)), BRANCO);
+    }
+    /// As dicas da dash: o disco, o texto com a sombra curta e o próximo, a partir de `x`.
+    pub fn dicas_dash(&mut self, x: f32, cy: f32, itens: &[(Button, &str)]) -> f32 {
+        const L: Letra = (Fam::Dash, 18.4);
+        let mut x = x;
+        for &(b, nome) in itens {
+            let de = x;
+            x += if matches!(b, Button::Accept | Button::Back | Button::Alternate | Button::Search) { self.disco(b, x + 12.0, cy); 24.0 } else { self.botao(b, x, cy, 24.0) };
+            if !nome.is_empty() {
+                x += 7.3;
+                x += self.dash_com_sombra(L, x, cy + 6.9, nome, argb(0xffe4e4e4), 0.26);
+            }
+            let r = [self.x(de), self.y(cy - 23.0), self.l(x - de), self.l(46.0)];
+            self.t.list.alvo(r[0], r[1], r[2], r[3], crate::layout::Gesto::Botao(b));
+            // Um botão sem nome divide o do seguinte (LB e RB): os dois ficam juntos.
+            x += if nome.is_empty() { 3.0 } else { 17.0 };
+        }
+        x
     }
     /// As do guia do 360, com as letras espaçadas.
     #[allow(clippy::too_many_arguments)]

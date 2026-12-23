@@ -655,6 +655,12 @@ fn fora(ui: &UiState) -> bool {
     ui.social.servico().is_some_and(|d| d.estado != Ligado::Pronto && !(d.estado == Ligado::Conectando && !d.lista.is_empty()))
 }
 
+/// Quantas mensagens, pedidos e convites esperam resposta.
+pub(crate) fn por_ler(ui: &UiState) -> usize {
+    let r = &ui.social.retrato;
+    r.pedidos.len() + r.convites.len() + r.amigos.iter().filter(|a| a.nao_lida).count()
+}
+
 fn a_comunidade(p: &mut Pano) {
     let ui = p.ui();
     let (so, e) = (&ui.social, &ui.x360.pag);
@@ -1130,7 +1136,9 @@ fn eu(p: &mut Pano) {
     }
     let mut pe = baixando(ui);
     if pe.is_empty() { if let Some(d) = d.filter(|d| !d.baixado_em.is_empty()) { pe = format!("Atualizado em {}", d.baixado_em); } }
-    diz(p, (Meia, 20.0), 664.0, 586.0, &pe, 376.0, BRANCO);
+    // As letras aqui são espaçadas: a quebra mede sem o espaço, e por isso conta com menos largura.
+    let linhas = p.quebra((Meia, 20.0), &pe, 320.0, 2);
+    for (i, li) in linhas.iter().enumerate() { diz(p, (Meia, 20.0), 664.0, 586.0 - 26.0 * (linhas.len() - 1 - i) as f32, li, 376.0, BRANCO); }
     dicas(p, &[(Button::Accept, "Selecionar"), (Button::Back, "Voltar"), (Button::Alternate, "Atualizar")]);
 }
 

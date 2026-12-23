@@ -642,14 +642,14 @@ pub fn previas(ui: &UiState, w: f32, h: f32) -> Vec<(usize, [f32; 4], f32)> {
 
 /// Onde o carrossel está (animado): o cartão em foco, ou, na barra de baixo, o cartão
 /// de onde a pessoa desceu. O desenho e as imagens ao vivo usam a mesma conta.
-fn foco_da_troca(ui: &UiState) -> f32 {
+pub(crate) fn foco_da_troca(ui: &UiState) -> f32 {
     let c = &ui.console;
     let foco = if c.row == 1 { c.pick } else { c.selected }.min(ui.janelas.len());
     ui.motion.list.get(foco as f32)
 }
 
 /// O logo da Tungsten (a arte do console), ou uma chapa quando não há arte.
-fn logo(list: &mut QuadList, ui: &UiState, x: f32, y: f32, d: f32) {
+pub(crate) fn logo(list: &mut QuadList, ui: &UiState, x: f32, y: f32, d: f32) {
     if ui.console_art {
         list.push(Quad { rect: [x, y, d, d], fill: [1.; 4], params: [d * 0.2, 0., 8., 0.], uv: [0., 0., 1., 1.], ..Default::default() });
     } else {

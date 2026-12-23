@@ -1,6 +1,8 @@
 //! A intro e os sons de fora, por tema.
 //!
-//! O Tungsten não traz vídeo nem som de console nenhum. Quem tem os arquivos aponta para eles
+//! O Tungsten não traz vídeo nem som de console nenhum. As aberturas do Series X, do PS5 e
+//! dos dois 360 são baixadas de onde alguém as publicou, na primeira vez que o tema é usado.
+//! Quem tem os arquivos aponta para eles
 //! (no disco, ou por um link copiado) e o tema passa a usá-los: a intro em tela cheia ao abrir,
 //! e os sons de andar, confirmar, voltar e abrir um jogo. Vale um vídeo, sons soltos, um `.zip`
 //! ou um pacote do Playnite (`.pext` e `.pthm`, que são zips).
@@ -71,16 +73,69 @@ fn achar(pasta: &Path, nome: &str, tipos: &[&str]) -> Option<PathBuf> {
 pub fn resumo(tema: Tema) -> Resumo {
     let p = pasta(tema);
     let ligado = !p.join("desligado").is_file();
-    let (intro, sons) = (achar(&p, "intro", &VIDEOS).is_some(), CUES.iter().filter(|(_, n)| achar(&p, n, &SONS).is_some()).count());
+    let (intro, sons) = (achar(&p, "intro", &VIDEOS).or_else(|| original_no_disco(tema)).is_some(), CUES.iter().filter(|(_, n)| achar(&p, n, &SONS).is_some()).count());
     let dashx = crate::dashx::usa(tema) && crate::dashx::tem();
-    Resumo { intro, sons, dashx, frase: frase(intro, sons, dashx), imagens: crate::dashx::carimbo(tema), ligado, ..Default::default() }
+    // Nos do 360, os sons e a abertura vêm sozinhos; o pacote traz o resto.
+    let soltos = crate::dashx::usa(tema) && crate::dashx::so_os_sons();
+    let frase = if soltos { "Já tem os sons e a abertura do 360. O pacote do DashX360 traz também os ícones e os fundos.".into() } else { frase(intro, sons, dashx) };
+    Resumo { intro: intro || soltos, sons, dashx, frase, imagens: crate::dashx::carimbo(tema), ligado, ..Default::default() }
+}
+
+/// A abertura de um console, onde alguém a publicou. O vídeo é da Microsoft ou da Sony: fica no
+/// disco da pessoa e não vai com o Tungsten.
+pub(crate) struct Original {
+    pub url: &'static str,
+    pub sha256: &'static str,
+    /// Até onde ela toca, em segundos, quando não é inteira.
+    pub ate: Option<f32>,
+}
+
+/// Do tema de snrgarb para o Playnite, parado numa versão conhecida.
+pub(crate) const DO_SERIES: Original = Original {
+    url: "https://raw.githubusercontent.com/snrgarb/xbox-series-theme/e6bf7cb82f4f8adb5ff3a0fdfa6b9863ac84b806/extension/XboxSeries.Extension/Videos/XboxSeriesX.mp4",
+    sha256: "d06be990e1dabc9d54f65291462c4505a0075b7ca3ee14d3d34dcceeaf689042",
+    ate: None,
+};
+/// Do Internet Archive. Depois dos 10 s ela só espera o botão PS.
+pub(crate) const DO_PS5: Original = Original {
+    url: "https://archive.org/download/play-station-5-ps-5-startup-sound-1080p/PlayStation%205%20%23PS5%20Startup%20Sound%20%281080p%29.mp4",
+    sha256: "d94853cf4bdc8d219d16e754dd0b72d947d97e17d28bf1bfeab189a9820c3baa",
+    ate: Some(10.0),
+};
+
+fn original(tema: Tema) -> Option<(&'static Original, PathBuf)> {
+    let o = match tema { Tema::Xbox => &DO_SERIES, Tema::Ps5ish => &DO_PS5, _ => return None };
+    Some((o, pasta(tema).join("original.mp4")))
+}
+
+fn original_no_disco(tema: Tema) -> Option<PathBuf> {
+    original(tema).map(|o| o.1).filter(|p| p.is_file())
+}
+
+/// Até onde o vídeo da intro toca, quando não é até o fim.
+pub fn corte(tema: Tema, video: Option<&Path>) -> Option<f32> {
+    original(tema).filter(|(_, p)| video == Some(p.as_path()))?.0.ate
+}
+
+/// Baixa a abertura do console quando o tema dele está em uso e não tem nenhuma: uma tentativa a
+/// cada vez que o programa abre, ao lado do laço. Ela toca da próxima vez.
+pub fn buscar_original(tema: Tema) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static BUSCOU: AtomicU8 = AtomicU8::new(0);
+    let vez = 1 << tema as u8;
+    if BUSCOU.fetch_or(vez, Ordering::Relaxed) & vez != 0 { return; }
+    let Some((o, alvo)) = original(tema) else { return };
+    if pasta(tema).join("desligado").is_file() || intro(tema).is_some() { return; }
+    let _ = std::thread::Builder::new().name("abertura-original".into()).spawn(move || {
+        if let Err(e) = crate::dashx::buscar(o.url, &alvo, Some(o.sha256)) { eprintln!("abertura do console: {e}"); }
+    });
 }
 
 /// O vídeo da intro, se há um e está ligado.
 pub fn intro(tema: Tema) -> Option<PathBuf> {
     let p = pasta(tema);
     if p.join("desligado").is_file() { return None; }
-    achar(&p, "intro", &VIDEOS).or_else(|| crate::dashx::intro(tema))
+    achar(&p, "intro", &VIDEOS).or_else(|| original_no_disco(tema)).or_else(|| crate::dashx::intro(tema))
 }
 
 /// Os sons do pacote, na ordem de `Cue::index`. O que falta usa o de confirmar, para não

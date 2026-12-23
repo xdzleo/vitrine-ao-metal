@@ -32,7 +32,7 @@ pub const CASAS: usize = Estilo::TODOS.len() + 1;
 /* Na régua de 1600×900 das Configurações. */
 const X: f32 = 462.0;
 const Y: f32 = 290.0;
-const PALCO: [f32; 2] = [346.0, 126.0];
+pub(crate) const PALCO: [f32; 2] = [346.0, 126.0];
 const PASSO: [f32; 2] = [364.0, 174.0];
 const LEGENDA: f32 = 34.0;
 /// O fundo do palco: um fim de tarde qualquer, para o vidro ter o que mostrar.
@@ -243,6 +243,13 @@ pub fn desenhar(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState,
     let offset = (track - thumb) * (rolado / (total - LINHAS as f32)).clamp(0.0, 1.0);
     list.rect(ox + s(1550.0), s(Y), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
     list.rect(ox + s(1550.0), s(Y) + offset, s(4.0), thumb, alpha(glass::WHITE, 0.45), s(2.0));
+}
+
+/// Um cartão só, no retângulo `r`: a prévia ao lado de uma lista.
+pub(crate) fn um(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, i: usize, r: [f32; 4]) {
+    if i >= CASAS { return; }
+    list.set_celulas([r[0], r[1], r[2], r[3], r[2], r[3]]);
+    list.na_celula(0, |list| palco(list, atlas, fonts, ui, &exemplo(), i, Estilo::TODOS.get(i).copied(), [r[0], r[1]], r[2] / PALCO[0]));
 }
 
 #[allow(clippy::too_many_arguments)]

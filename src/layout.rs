@@ -2244,7 +2244,11 @@ pub fn build<'a>(
         crate::xboxish::codigo_do_login(&mut list, atlas, fonts, ui, width, height);
     } else if !ui.xbox_codigo.is_empty() {
         let s = crate::library_screen::frame(width, height).s;
-        crate::library_screen::login_xbox(&mut list, atlas, fonts, ui, width, height, s);
+        if ui.tema == crate::temas::Tema::Xbox360 {
+            crate::m360_teclado::codigo_do_login(&mut list, atlas, fonts, ui, width, height);
+        } else {
+            crate::library_screen::login_xbox(&mut list, atlas, fonts, ui, width, height, s);
+        }
     }
 
     /* A CHAMADA DO WHATSAPP E A MENSAGEM NOVA, por cima de qualquer tela: quem liga
@@ -2289,6 +2293,11 @@ fn compose(
     width: f32,
     height: f32,
 ) -> bool {
+    if crate::m360_painel::aberta(ui) {
+        let jogo=visible.get(ui.detail).map(|&g|g as usize);
+        crate::m360_painel::desenha(list,atlas,fonts,library,jogo,ui,width,height);
+        return ui.screen!=Screen::Console;
+    }
     if ui.screen==Screen::SystemPanel && ui.tema==crate::temas::Tema::Xbox {
         crate::xboxish::sistema(list,atlas,fonts,ui,width,height);
         return true;
@@ -2328,6 +2337,10 @@ fn compose(
                 Page::Apps=>Some(crate::xboxish::apps as _),Page::Fans=>Some(crate::xboxish::ventoinhas as _),Page::Performance=>Some(crate::xboxish::desempenho as _),_=>None,
             };
             if let Some(pagina)=pagina {pagina(list,atlas,fonts,ui,width,height);return false;}
+        }
+        if ui.tema==crate::temas::Tema::Xbox360 && ui.console.page==crate::console_model::Page::Switcher {
+            crate::m360_troca::alternar(list,atlas,fonts,ui,width,height);
+            return false;
         }
         if ui.tema.do_360() && ui.console.page==crate::console_model::Page::Home {
             crate::dash360::inicio(list,theme,atlas,fonts,library,ui,width,height);
@@ -2474,6 +2487,10 @@ fn compose(
     }
     if ui.tema == crate::temas::Tema::Xbox {
         crate::xboxish::biblioteca(list, atlas, fonts, library, visible, ui, width, height);
+        return true;
+    }
+    if ui.tema == crate::temas::Tema::Xbox360 {
+        crate::m360_biblioteca::desenha(list, atlas, fonts, library, visible, ui, width, height);
         return true;
     }
     crate::library_screen::draw_library(list, theme, atlas, fonts, library, visible, ui, width, height);
@@ -4600,6 +4617,10 @@ pub fn keyboard(
     }
     if ui.tema == crate::temas::Tema::Xbox {
         crate::xboxish::teclado(list, atlas, fonts, ui, board, width, height);
+        return;
+    }
+    if ui.tema == crate::temas::Tema::Xbox360 {
+        crate::m360_teclado::desenha(list, atlas, fonts, ui, board, text, width, height);
         return;
     }
     let s = |value: f32| value * (width / 1600.0);

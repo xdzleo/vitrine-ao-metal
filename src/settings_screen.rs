@@ -62,8 +62,8 @@ pub fn navigate(
         return None;
     }
     let section = Section::ALL[ui.settings_section];
-    // Notificações é uma vitrine em colunas, e não uma lista.
-    if section == Section::Notificacoes {
+    // Notificações é uma vitrine em colunas, e não uma lista. (No Metro ela é uma lista.)
+    if section == Section::Notificacoes && ui.tema != crate::temas::Tema::Xbox360 {
         match crate::galeria_avisos::navegar(ui.settings_action, up, down, left, right) {
             Some(i) => ui.settings_action = i,
             None => {

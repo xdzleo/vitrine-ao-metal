@@ -701,6 +701,28 @@ pub(crate) fn registrar_fontes() {
     });
 }
 
+/// A largura de cada letra de `familia`, em partes do corpo e sem o arredondamento do atlas.
+pub fn larguras_exatas(familia: &str, chars: impl Iterator<Item = char>) -> HashMap<char, f32> {
+    const CORPO: i32 = 2048;
+    // SAFETY: a folha e a fonte são criadas, usadas e soltas aqui.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let mut l = LOGFONTW { lfHeight: -CORPO, lfWeight: 400, ..Default::default() };
+        for (i, u) in familia.encode_utf16().take(31).enumerate() { l.lfFaceName[i] = u; }
+        let fonte = CreateFontIndirectW(&l);
+        let antes = SelectObject(dc, HGDIOBJ(fonte.0));
+        let feitas = chars.map(|c| {
+            let (mut b, mut size) = ([0u16; 2], SIZE::default());
+            let _ = GetTextExtentPoint32W(HDC(dc.0), c.encode_utf16(&mut b), &mut size);
+            (c, size.cx as f32 / CORPO as f32)
+        }).collect();
+        SelectObject(dc, antes);
+        let _ = DeleteObject(HGDIOBJ(fonte.0));
+        let _ = DeleteDC(dc);
+        feitas
+    }
+}
+
 /// A primeira família instalada da lista, em UTF-16 pronto para o `LOGFONTW`.
 unsafe fn pick_family(dc: HDC, families: &[&str]) -> Vec<u16> {
     for family in families {

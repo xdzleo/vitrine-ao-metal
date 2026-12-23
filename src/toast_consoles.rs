@@ -283,19 +283,22 @@ pub fn xbox_360(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earn
     let abre = freia(entre(t, 0.42, 0.80)) * (1.0 - liso(entre(t, 5.62, 5.98)));
     let w = h + (cheia - h) * abre;
     let x = s(LARGURA) * 0.5 - w * 0.5;
-    let cx = x + h * 0.5;
     let inicio = list.mark();
-    sombra(list, x, y, w, h, h * 0.5, 0.80, scale);
-    // O corpo de plástico cinza: aro claro, luz em cima, sombra embaixo.
-    list.rect(x, y, w, h, rgb(0xb9bec1), h * 0.5);
-    let e = s(2.0);
-    list.rect(x + e, y + e, w - 2.0 * e, h - 2.0 * e, rgb(0x4a4e51), h * 0.5 - e);
-    list.push(Quad { rect: [x + e, y + e, w - 2.0 * e, h - 2.0 * e], fill: alpha(rgb(0x101214), 0.85),
-        params: [h * 0.5 - e, 0.0, crate::layout::mode::SHADE, 0.0], ..Default::default() });
-    list.rect(x + h * 0.31, y + s(4.0), (w - h * 0.62).max(0.0), h * 0.36, alpha(BRANCO, 0.09), h * 0.18);
+    /* AS MEDIDAS são as do aviso "signed in to Xbox LIVE" da dash 17559, filmado a 1080: a
+     * cápsula de 96 de alto, chapada em 0x43 e mais escura na beirada, com um halo claro por
+     * fora; o disco preto de 88 com o anel de 80; o texto a 110 da ponta, em duas linhas de 36. */
+    let m = h / 96.0;
+    for (n, a) in [(6.0, 0.06), (4.5, 0.08), (3.0, 0.10), (1.5, 0.16)] {
+        list.rect(x - n * m, y - n * m, w + 2.0 * n * m, h + 2.0 * n * m, alpha(BRANCO, a), h * 0.5 + n * m);
+    }
+    for (n, cor) in [0x363636, 0x393939, 0x3c3c3c, 0x404040, 0x434343].into_iter().enumerate() {
+        let e = n as f32 * 1.6 * m;
+        list.rect(x + e, y + e, w - 2.0 * e, h - 2.0 * e, rgb(cor), h * 0.5 - e);
+    }
     // O botão do guia: o disco preto, o anel de luz e, no meio, a esfera ou a imagem da conquista.
-    let d = h - s(6.0);
-    list.rect(cx - d * 0.5, cy - d * 0.5, d, d, rgb(0x17191b), d * 0.5);
+    let cx = x + 50.3 * m;
+    let d = 88.0 * m;
+    list.rect(cx - d * 0.5, cy - d * 0.5, d, d, rgb(0x010101), d * 0.5);
     let luz = if t < 1.75 {
         // A luz corre pelo anel...
         let corre = t * 7.0;
@@ -305,23 +308,22 @@ pub fn xbox_360(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earn
         let pisca = (1.0 - entre(t, 1.75, 2.30)) * (0.6 + 0.4 * ((t - 1.75) * 24.0).cos());
         [1.0, pisca, pisca, pisca]
     };
-    anel_360(list, cx, cy, d * 0.98, luz);
+    anel_360(list, cx, cy, 80.0 * m, luz);
     let di = d * 0.66;
     // A esfera e a imagem se revezam: uma encolhe, a outra cresce.
     let esfera = if t < 2.4 { 1.0 - liso(entre(t, 2.18, 2.4)) } else { liso(entre(t, 4.5, 4.72)) };
     let foto = liso(entre(t, 2.4, 2.62)) * (1.0 - liso(entre(t, 4.28, 4.5)));
-    list.rect(cx - di * 0.5, cy - di * 0.5, di, di, rgb(0x2a2d30), di * 0.5);
     figura(list, casa::ESFERA_360, cx, cy, di * 1.04 * esfera, 1.0);
     let k = di * foto;
     imagem(list, icon, casa::TACA, cx - k * 0.5, cy - k * 0.5, k, k * 0.5, 1.0);
     // O texto: as duas linhas no mesmo tamanho, como no console.
-    let tx = x + h + s(14.0);
+    let tx = x + 110.0 * m;
     let clip = [x + h, y, x + w - s(20.0), y + h];
-    let max = cheia - h - s(14.0 + 30.0);
-    let cor = alpha(rgb(0xf1f3f4), liso(entre(t, 0.78, 1.05)) * (1.0 - liso(entre(t, 5.42, 5.62))));
-    linha(list, normal, tx, y + s(27.0), TITULO, cor, s(22.0), max, clip);
+    let max = cheia - 110.0 * m - s(26.0);
+    let cor = alpha(rgb(0xe2e2e2), liso(entre(t, 0.78, 1.05)) * (1.0 - liso(entre(t, 5.42, 5.62))));
+    linha(list, normal, tx, y + 31.0 * m, TITULO, cor, 29.0 * m, max, clip);
     let nome = match pontos(earned) { Some(g) => format!("{g}G - {}", earned.title), None => earned.title.clone() };
-    linha(list, normal, tx, y + s(55.0), &nome, cor, s(22.0), max, clip);
+    linha(list, normal, tx, y + 67.0 * m, &nome, cor, 29.0 * m, max, clip);
     list.scale_from(inicio, s(LARGURA) * 0.5, cy, nasce);
     list.shift_fade(inicio, 0.0, 0.0, liso(entre(t, 0.0, 0.08)) * (1.0 - liso(entre(t, 6.12, 6.26))));
 }

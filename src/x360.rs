@@ -1,18 +1,16 @@
-//! O tema Xbox 360 Metro: a dash de 2011 do Xbox 360, a dos blocos e das abas, como o DashX360,
-//! de zivvoz, a refez para o PC.
+//! O tema Xbox 360 Metro: a dash de 2011 a 2012 do Xbox 360, a dos blocos e das abas.
 //!
-//! Projeto original: zivvoz / DashX360 (https://github.com/ZivvoZ/dashx360), inspirado nas dashes
-//! do Xbox 360, da Microsoft. As medidas, os tempos e as curvas daqui são os do XAML e do código
-//! dele, na régua de 1280×720 (ver `pano360.rs`): as abas (`MainWindow.xaml`), as páginas
-//! (`views/tabs`), a faixa "meus jogos" e a página do jogo. O guia segue o do console de verdade.
+//! As medidas do Início, das abas, dos blocos, do foco e da faixa "meus jogos" são as do console
+//! de verdade, tiradas de gravações dele na régua de 1280×720 (ver `pano360.rs`): lugar, tamanho,
+//! letra, cor, sombra e o tempo de cada movimento. O guia também segue o do console. A página do
+//! jogo parte do DashX360, de zivvoz (https://github.com/ZivvoZ/dashx360).
 //!
-//! NADA DA MICROSOFT VEM EMBUTIDO: os ícones, os sons, os fundos e o vídeo da abertura são do
-//! pacote dele, que a pessoa baixa pelas Configurações (ver `dashx.rs`). Sem o pacote, os ícones
-//! são os do Windows e o fundo é uma conta (`fundo_padrao`).
+//! NADA DA MICROSOFT VEM EMBUTIDO: os desenhos dos blocos são nossos (`m360_icones.rs`) e o fundo
+//! é uma conta (`fundo_padrao`). Quem baixa o pacote do DashX360 pelas Configurações (ver
+//! `dashx.rs`) vê os ícones, os sons, os fundos e o vídeo da abertura dele no lugar.
 //!
-//! O que é daqui: o Início, o guia (o menu rápido) e a página do jogo. O resto do Tungsten usa
-//! as telas de sempre nas cores do tema (ver `temas::cor`). Cada aperto devolve as mesmas
-//! `Action` do console: o laço principal não ganha outro caminho de abrir jogo nem ajustes.
+//! O que é daqui: o Início, o guia (o menu rápido) e a página do jogo. Cada aperto devolve as
+//! mesmas `Action` do console: o laço principal não ganha outro caminho de abrir jogo nem ajustes.
 
 use std::cell::Cell;
 
@@ -22,7 +20,9 @@ use crate::{
     dashx, glass,
     layout::{self, DetailAction, Fonts, QuadList, Screen, SettingsSection, UiState},
     library::{Library, Source},
-    pano360::{self, cobrir, falta, sai, vai_e_vem, Anima, Fam::*, Pano, NADA, PRETO},
+    m360_icones::{self, D},
+    m360_painel,
+    pano360::{self, cobrir, falta, sai, Anima, Fam::*, Pano, NADA, PRETO},
     ps5ish::{argb, BRANCO},
     ps5ish_folha::{ler_foto, ler_peca, Lugar, Peca},
     system_icons as icon,
@@ -38,54 +38,54 @@ pub const VAGAS: usize = 8;
 /* Cores                                                              */
 /* ------------------------------------------------------------------ */
 
-/// `MetroGreenBrush`.
-pub(crate) const VERDE: Color = argb(0xff028d02);
+/// O verde chapado dos blocos do console.
+pub(crate) const VERDE: Color = argb(0xff008a00);
+/// O quase branco das legendas e das dicas.
+pub(crate) const CLARO: Color = argb(0xffededed);
 pub(crate) const AMARELO: Color = argb(0xffe2b72c);
 
 /* ------------------------------------------------------------------ */
 /* As imagens                                                          */
 /* ------------------------------------------------------------------ */
 
-/// Os ícones do pacote, na ordem de `ICOS`.
+/// Os desenhos dos blocos, na ordem de `ICOS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Ico {
-    Bandeja, Pino, Amigos, Entrar, Fundos, Sistema, Preferencias, Conta, Controle, Privacidade, Familia, Desligar,
-    MeusJogos, LojaJogos, LojaVideos, LojaMusicas, LojaApps, MeusVideos, Avatares,
-    /// Só o desenho do Windows.
-    Relogio,
+    Bandeja, Pino, Relogio, MeusJogos, Loja, Buscar, MeusApps, Downloads, Som, Tela, Amigos, Atividade, Fundos, Entrar,
+    Sistema, Perfil, Preferencias, Controle, Conta, Privacidade, Desligar, Avatares,
 }
 const N_ICO: usize = Ico::Avatares as usize + 1;
 
-struct Origem { arquivo: &'static str, corte: Option<[u32; 4]>, caixa: (f32, f32), glifo: char }
-const fn origem(arquivo: &'static str, lado: f32, glifo: char) -> Origem { Origem { arquivo, corte: None, caixa: (lado, lado), glifo } }
+/// O arquivo do pacote (se ele tem um), o tamanho em que o original o desenha e o nosso desenho,
+/// de quando o pacote não está.
+struct Origem { arquivo: &'static str, corte: Option<[u32; 4]>, caixa: (f32, f32), nosso: Option<D> }
+const fn origem(arquivo: &'static str, lado: f32, nosso: D) -> Origem { Origem { arquivo, corte: None, caixa: (lado, lado), nosso: Some(nosso) } }
 
-/// O arquivo do pacote, o tamanho em que o original o desenha e o desenho de quando ele falta.
 const ICOS: [Origem; N_ICO] = [
-    origem("Misc/disc-tray.png", 74.0, '\u{e958}'),
-    Origem { arquivo: "Misc/pin.png", corte: Some([574, 274, 392, 392]), caixa: (38.0, 38.0), glifo: '\u{e718}' },
-    origem("Tiles/Social/friends.png", 58.0, '\u{e716}'),
-    origem("Tiles/Social/sign_in_or_out.png", 58.0, '\u{e77b}'),
-    origem("Misc/SettingsIcons/preferences.png", 58.0, '\u{e790}'),
-    origem("Misc/SettingsIcons/system.png", 81.0, '\u{e7f4}'),
-    origem("Misc/SettingsIcons/preferences.png", 81.0, '\u{e713}'),
-    origem("Misc/SettingsIcons/account.png", 81.0, '\u{e77b}'),
-    origem("Misc/SettingsIcons/kinect.png", 81.0, '\u{e7fc}'),
-    origem("Misc/SettingsIcons/privacy.png", 81.0, '\u{e72e}'),
-    origem("Misc/SettingsIcons/family.png", 81.0, '\u{e902}'),
-    origem("Misc/SettingsIcons/turnoff.png", 81.0, '\u{e7e8}'),
-    origem("Tiles/Marketplace/mygames.png", 72.0, '\u{e7fc}'),
-    origem("Tiles/Marketplace/game_marketplace.png", 58.0, '\u{e719}'),
-    origem("Tiles/Marketplace/video_marketplace.png", 58.0, '\u{e714}'),
-    origem("Tiles/Marketplace/music_marketplace.png", 58.0, '\u{ec4f}'),
-    origem("Tiles/Marketplace/apps_marketplace.png", 58.0, '\u{e71d}'),
-    origem("Tiles/Marketplace/my_video_apps_custom.png", 80.0, '\u{e8b2}'),
-    Origem { arquivo: "Tiles/Social/transparent_avatars.png", corte: None, caixa: (300.0, 256.0), glifo: ' ' },
+    origem("Misc/disc-tray.png", 74.0, D::Disco),
+    Origem { arquivo: "Misc/pin.png", corte: Some([574, 274, 392, 392]), caixa: (44.0, 44.0), nosso: Some(D::Pino) },
+    origem("", 0.0, D::Relogio),
+    origem("Tiles/Marketplace/mygames.png", 72.0, D::Controle),
+    origem("Tiles/Marketplace/game_marketplace.png", 58.0, D::Sacola),
+    origem("", 0.0, D::Lupa),
+    origem("Tiles/Marketplace/my_video_apps_custom.png", 80.0, D::Apps),
+    origem("Tiles/Marketplace/apps_marketplace.png", 58.0, D::Baixar),
+    origem("Tiles/Marketplace/music_marketplace.png", 58.0, D::Som),
+    origem("", 0.0, D::Tela),
+    origem("Tiles/Social/friends.png", 44.0, D::Pessoa),
+    origem("", 0.0, D::Feed),
+    origem("", 0.0, D::Pincel),
+    origem("Tiles/Social/sign_in_or_out.png", 44.0, D::Entrar),
+    origem("Misc/SettingsIcons/system.png", 81.0, D::Console),
+    origem("", 0.0, D::Perfil),
+    origem("Misc/SettingsIcons/preferences.png", 81.0, D::Lista),
+    origem("Misc/SettingsIcons/kinect.png", 81.0, D::Controle),
+    origem("Misc/SettingsIcons/account.png", 81.0, D::Conta),
+    origem("Misc/SettingsIcons/privacy.png", 81.0, D::Cadeado),
+    origem("Misc/SettingsIcons/turnoff.png", 81.0, D::Desligar),
+    Origem { arquivo: "Tiles/Social/transparent_avatars.png", corte: None, caixa: (300.0, 256.0), nosso: None },
 ];
-
-fn glifo_de(i: Ico) -> char {
-    if i == Ico::Relogio { '\u{e823}' } else { ICOS[i as usize].glifo }
-}
 
 /// Os fundos entram no tamanho dos arquivos do original.
 const FUNDO_W: u32 = 1280;
@@ -103,12 +103,14 @@ pub fn pecas(s: f32) -> Vec<Option<Peca>> {
         lidos.extend(arq);
     }
     v.push(Some(Peca { w: 640, h: 360, px: fundo_padrao(640, 360) }));
-    v.push(Some(Peca { w: 64, h: 64, px: verde_diagonal(64) }));
+    v.push(Some(Peca { w: 64, h: 64, px: brilho_do_foco(64) }));
     v.push(Some(Peca { w: 96, h: 96, px: veu_da_ficha(96) }));
     for o in &ICOS {
         let caixa = ((o.caixa.0 * 1.5 * s).round() as u32, (o.caixa.1 * 1.5 * s).round() as u32);
-        v.push(dashx::arquivo(tema, o.arquivo).and_then(|a| ler_peca(&a, o.corte, caixa)));
+        v.push(Some(o.arquivo).filter(|a| !a.is_empty()).and_then(|a| dashx::arquivo(tema, a)).and_then(|a| ler_peca(&a, o.corte, caixa)));
     }
+    let lado = (m360_icones::CAIXA * 1.5 * s).round() as u32;
+    v.extend(m360_icones::TODOS.map(|d| Some(m360_icones::desenhar(d, lado))));
     v
 }
 
@@ -117,16 +119,21 @@ pub struct Imagens {
     /// O fundo escolhido, para cada tela do original; sem nenhum, o padrão.
     fundos: [Option<Lugar>; 4],
     padrao: Lugar,
-    verde: Lugar,
+    /// O claro que cai do canto do bloco em foco.
+    brilho: Lugar,
     veu: Lugar,
     icones: [Option<Lugar>; N_ICO],
+    nossos: [Option<Lugar>; m360_icones::TODOS.len()],
 }
 
 impl Imagens {
     pub fn de(l: Vec<Option<Lugar>>) -> Imagens {
         let um = |k: usize| l.get(k).copied().flatten();
         let fundos = std::array::from_fn(|k| um(k).or_else(|| um(0)));
-        Imagens { fundos, padrao: um(4).unwrap_or_default(), verde: um(5).unwrap_or_default(), veu: um(6).unwrap_or_default(), icones: std::array::from_fn(|k| um(7 + k)) }
+        Imagens {
+            fundos, padrao: um(4).unwrap_or_default(), brilho: um(5).unwrap_or_default(), veu: um(6).unwrap_or_default(),
+            icones: std::array::from_fn(|k| um(7 + k)), nossos: std::array::from_fn(|k| um(7 + N_ICO + k)),
+        }
     }
 }
 
@@ -139,42 +146,38 @@ fn graos(x: usize, y: usize) -> f32 {
     ((n ^ (n >> 12)) & 0xffff) as f32 / 65535.0 - 0.5
 }
 
-/// `DashboardBackgroundBrush` e o clarão por cima dele.
+/// O fundo do console, de 20 em 20 linhas das 720: só de cima para baixo, sem claro nos cantos.
+const FUNDO: [[f32; 3]; 37] = [
+    [66.6, 66.6, 68.6], [68.3, 68.3, 70.3], [71.4, 71.4, 73.4], [73.9, 73.9, 75.9], [77.3, 77.3, 79.3], [81.1, 81.1, 83.1], [85.1, 85.1, 87.1], [89.0, 88.8, 91.4],
+    [93.3, 93.3, 95.3], [97.2, 97.2, 99.2], [101.9, 101.7, 104.4], [107.7, 107.7, 109.7], [114.6, 114.6, 116.6], [121.8, 121.8, 123.8], [129.1, 129.1, 131.1], [137.1, 135.8, 138.1],
+    [144.8, 142.8, 145.8], [151.4, 149.4, 152.5], [159.3, 157.3, 160.3], [167.3, 165.3, 168.3], [173.6, 171.5, 174.5], [181.6, 179.6, 182.6], [186.2, 184.2, 187.3], [189.2, 187.5, 190.0],
+    [191.5, 191.2, 191.6], [193.6, 193.6, 193.6], [194.8, 194.8, 194.8], [193.0, 193.0, 193.0], [188.6, 188.5, 188.6], [183.7, 183.2, 183.9], [178.6, 176.9, 179.5], [172.6, 170.6, 173.6],
+    [167.7, 165.7, 168.7], [162.3, 160.3, 163.3], [157.0, 155.0, 158.0], [151.6, 149.6, 152.6], [147.3, 145.3, 148.3],
+];
+
 fn fundo_padrao(w: usize, h: usize) -> Vec<u8> {
-    const PARADAS: [(f32, [f32; 3]); 3] = [(0.0, [60.0, 65.0, 67.0]), (0.42, [102.0, 107.0, 109.0]), (1.0, [199.0, 201.0, 200.0])];
     let mut px = Vec::with_capacity(w * h * 4);
     for y in 0..h {
-        let v = (y as f32 + 0.5) / h as f32;
-        let k = usize::from(v > PARADAS[1].0);
-        let (a, b) = (PARADAS[k], PARADAS[k + 1]);
-        let t = (v - a.0) / (b.0 - a.0);
+        let v = (y as f32 + 0.5) / h as f32 * (FUNDO.len() - 1) as f32;
+        let k = (v as usize).min(FUNDO.len() - 2);
         for x in 0..w {
-            let u = (x as f32 + 0.5) / w as f32;
-            let d = (((u - 0.28) / 0.85).powi(2) + ((v - 0.22) / 0.7).powi(2)).sqrt();
-            let luz = 0.08 * if d < 0.45 { mistura(0.8, 0.4, d / 0.45) } else { mistura(0.4, 0.0, (d - 0.45) / 0.55) };
             let n = graos(x, y);
-            for c in [2, 1, 0] {
-                let base = mistura(a.1[c], b.1[c], t);
-                px.push((base + (255.0 - base) * luz + n).round().clamp(0.0, 255.0) as u8);
-            }
+            for c in [2, 1, 0] { px.push((mistura(FUNDO[k][c], FUNDO[k + 1][c], v - k as f32) + n).round().clamp(0.0, 255.0) as u8); }
             px.push(255);
         }
     }
     px
 }
 
-/// O verde dos blocos: na diagonal, de um pouco mais claro que `VERDE` a um pouco mais escuro.
-fn verde_diagonal(d: usize) -> Vec<u8> {
-    const PARADAS: [(f32, f32); 4] = [(0.0, 28.0), (0.28, 10.0), (0.58, 0.0), (1.0, -16.0)];
+/// O claro do bloco em foco: branco a 0,31 no canto de cima à esquerda, que some em reta para a
+/// direita e, duas vezes mais depressa, para baixo.
+fn brilho_do_foco(d: usize) -> Vec<u8> {
     let mut px = Vec::with_capacity(d * d * 4);
     for y in 0..d {
         for x in 0..d {
-            let t = (x + y) as f32 / (2 * d - 2) as f32;
-            let k = PARADAS.iter().rposition(|p| t >= p.0).unwrap_or(0).min(PARADAS.len() - 2);
-            let (a, b) = (PARADAS[k], PARADAS[k + 1]);
-            let mais = mistura(a.1, b.1, (t - a.0) / (b.0 - a.0)) + graos(x, y) * 0.8;
-            for c in [2.0, 141.0, 2.0] { px.push((c + mais).round().clamp(0.0, 255.0) as u8); }
-            px.push(255);
+            let (u, v) = ((x as f32 + 0.5) / d as f32, (y as f32 + 0.5) / d as f32);
+            let a = ((0.313 - 0.23 * u - 0.465 * v).max(0.0) * 255.0 + graos(x, y) * 0.5).round().clamp(0.0, 255.0) as u8;
+            px.extend([a; 4]);
         }
     }
     px
@@ -247,38 +250,54 @@ pub(crate) fn vitrine(ui: &UiState) -> Vec<u32> {
 /* As abas e os blocos                                                */
 /* ------------------------------------------------------------------ */
 
-const ABAS: [&str; 8] = ["bing", "início", "social", "vídeo", "jogos", "música", "aplicativos", "configurações"];
+const ABAS: [&str; 8] = ["bing", "início", "social", "jogos", "tv e filmes", "música", "apps", "configurações"];
 const BING: usize = 0;
 const INICIO: usize = 1;
 const SOCIAL: usize = 2;
-const VIDEO: usize = 3;
-const JOGOS: usize = 4;
+const JOGOS: usize = 3;
+const VIDEO: usize = 4;
 const MUSICA: usize = 5;
 const APPS: usize = 6;
 const AJUSTES: usize = 7;
 
-/// Onde cada página começa e acaba: o vizinho espia da borda da tela por aqui.
-const LADOS: [(f32, f32); 8] = [(198.0, 1014.0), (224.0, 1058.0), (224.0, 1070.0), (236.0, 1042.0), (258.0, 1017.0), (236.0, 1042.0), (236.0, 1042.0), (224.0, 1038.0)];
+/// Onde cada página começa e acaba, todas centradas: o vizinho espia da borda da tela por aqui.
+const LADOS: [(f32, f32); 8] = [(198.0, 976.5), (229.0, 1051.0), (207.5, 1072.5), (164.0, 1116.0), (197.5, 1083.5), (197.5, 1083.5), (197.5, 1083.5), (240.3, 1039.7)];
 /// Quanto da página vizinha aparece em cada borda.
-const ESPIA: f32 = 104.0;
+const ESPIA: f32 = 71.0;
+/// O bloco pequeno, o vão e as três fileiras.
+const BW: f32 = 174.0;
+const BH: f32 = 130.0;
+const VAO: f32 = 4.0;
+const FILEIRAS: [f32; 3] = [181.0, 315.0, 449.0];
+/// Quanto o bloco em foco cresce, em torno do meio dele.
+const CRESCE: f32 = 0.075;
 
 /// O que um bloco faz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Alvo {
-    Bandeja, Pinos, Recentes, MeusJogos, Jogo(u32), Amigos, Fundos, Entrar, Apps, App(usize), Catalogo, Downloads, Buscar, Perfil,
+    Bandeja, Pinos, Recentes, MeusJogos, MaisJogados, Jogo(u32),
+    /// O último jogo, direto: o disco que está no console.
+    Jogar(u32),
+    Amigos, Atividade, Fundos, Entrar, Apps, App(usize), Catalogo, Downloads, Buscar, Perfil,
     Secao(SettingsSection), Desligar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cara {
-    /// O desenho branco no verde: qual, o tamanho e quanto ele sobe do meio.
-    Icone { ico: Ico, lado: f32, sobe: f32 },
-    /// A arte de um jogo, com o nome numa faixa preta embaixo.
-    Faixa,
-    /// Idem, com o nome no pé de um degradê.
-    Pe,
-    /// O destaque da aba de jogos: a faixa alta, com a segunda linha.
-    Destaque,
+    /// O desenho branco no verde.
+    Icone(Ico),
+    /// O desenho pequeno, no canto de cima à direita.
+    Canto(Ico),
+    /// A arte de um jogo com a legenda na faixa escura.
+    Arte(u32),
+    /// Idem, com o disco no canto: o jogo que o primeiro bloco abre.
+    Disco(u32),
+    /// O cartão claro com a capa e o nome.
+    Cartao(u32),
+    /// O cartão claro com o nome em verde e o que dizer do jogo.
+    Texto(u32),
+    /// O cartão claro com o controle, que abre a lista dos mais jogados.
+    Lista,
     /// O ícone de um programa.
     App,
     /// A caixa de busca.
@@ -286,87 +305,106 @@ enum Cara {
 }
 
 #[derive(Clone, Debug)]
-struct Bloco {
-    r: [f32; 4],
-    alvo: Alvo,
-    cara: Cara,
-    nome: String,
-    /// O tamanho do nome, a margem da esquerda e a de baixo.
-    letra: (f32, f32, f32),
-}
-
-fn bloco(r: [f32; 4], alvo: Alvo, cara: Cara, nome: impl Into<String>, letra: (f32, f32, f32)) -> Bloco {
-    // As páginas começam embaixo do cabeçalho de 146.
-    Bloco { r: [r[0], r[1] + 146.0, r[2], r[3]], alvo, cara, nome: nome.into(), letra }
-}
+struct Bloco { r: [f32; 4], alvo: Alvo, cara: Cara, nome: String }
 
 pub(crate) fn jogando(ui: &UiState) -> bool {
     !ui.running_name.is_empty()
 }
 
+/// Um bloco de `cols` colunas por `lins` fileiras na coluna `c` e na fileira `l`, a partir de `x0`.
+fn casa(x0: f32, c: usize, l: usize, cols: usize, lins: usize) -> [f32; 4] {
+    let (n, m) = (cols as f32, lins as f32);
+    [x0 + c as f32 * (BW + VAO), FILEIRAS[l], n * BW + (n - 1.0) * VAO, m * BH + (m - 1.0) * VAO]
+}
+
+/// O primeiro bloco do Início: o jogo aberto, o último jogado ou, sem nenhum, a bandeja.
+fn do_disco(ui: &UiState) -> (Alvo, Cara, Option<u32>) {
+    if jogando(ui) {
+        let g = Some(ui.home_running).filter(|&g| g != u32::MAX);
+        return (Alvo::Bandeja, g.map_or(Cara::Icone(Ico::Bandeja), Cara::Disco), g);
+    }
+    match lista(ui, RECENTES).first() {
+        Some(&g) => (Alvo::Jogar(g), Cara::Disco(g), Some(g)),
+        None => (Alvo::Bandeja, Cara::Icone(Ico::Bandeja), None),
+    }
+}
+
+/// Os jogos dos blocos de arte do Início e da aba de jogos: o do disco não se repete.
+fn dos_blocos(ui: &UiState) -> Vec<u32> {
+    let disco = do_disco(ui).2;
+    let mut v = vitrine(ui);
+    if v.len() > 1 { v.retain(|&g| Some(g) != disco); }
+    v
+}
+
 fn blocos(ui: &UiState, aba: usize) -> Vec<Bloco> {
-    let ic = |ico, lado, sobe| Cara::Icone { ico, lado, sobe };
     let mut v = Vec::new();
+    let mut por = |r: [f32; 4], alvo, cara, nome: String| v.push(Bloco { r, alvo, cara, nome });
     match aba {
-        BING => v.push(bloco([377.0, 134.0, 585.0, 92.0], Alvo::Buscar, Cara::Busca, "", (40.0, 28.0, 0.0))),
+        BING => por([377.0, 301.0, 585.0, 62.0], Alvo::Buscar, Cara::Busca, String::new()),
         INICIO => {
-            let q = |x: f32, y: f32, w: f32, h: f32| [224.0 + x, 31.0 + y, w, h];
-            let bandeja = if jogando(ui) { format!("Voltar a {}", ui.running_name) } else { "Abrir bandeja".into() };
-            v.push(bloco(q(0.0, 0.0, 185.0, 131.0), Alvo::Bandeja, ic(Ico::Bandeja, 74.0, 11.5), bandeja, (18.0, 13.0, 10.0)));
-            v.push(bloco(q(0.0, 133.0, 185.0, 131.0), Alvo::Pinos, ic(Ico::Pino, 38.0, 10.0), "Meus pins", (17.0, 12.0, 12.0)));
-            v.push(bloco(q(0.0, 266.0, 185.0, 131.0), Alvo::Recentes, ic(Ico::Relogio, 38.0, 10.0), "Recentes", (17.0, 12.0, 12.0)));
-            let jogos = vitrine(ui);
+            let x = LADOS[INICIO].0;
+            let (alvo, cara, _) = do_disco(ui);
+            por(casa(x, 0, 0, 1, 1), alvo, cara, match alvo { Alvo::Jogar(_) => String::new(), _ if jogando(ui) => format!("Voltar a {}", ui.running_name), _ => "Abrir bandeja".into() });
+            por(casa(x, 0, 1, 1, 1), Alvo::Pinos, Cara::Icone(Ico::Pino), "Meus pins".into());
+            por(casa(x, 0, 2, 1, 1), Alvo::Recentes, Cara::Icone(Ico::Relogio), "Recentes".into());
+            // O destaque de 466, dois de 231 embaixo dele e a coluna da direita.
+            let meia = (466.0 - VAO) * 0.5;
             let casas = [
-                (q(187.0, 0.0, 466.0, 263.0), 17.0), (q(187.0, 265.0, 231.0, 133.0), 17.0), (q(420.0, 265.0, 233.0, 133.0), 17.0),
-                (q(655.0, 0.0, 179.0, 131.0), 16.0), (q(655.0, 133.0, 179.0, 131.0), 16.0), (q(655.0, 266.0, 179.0, 131.0), 16.0),
+                [x + 178.0, FILEIRAS[0], 466.0, 264.0], [x + 178.0, FILEIRAS[2], meia, BH], [x + 178.0 + meia + VAO, FILEIRAS[2], meia, BH],
+                [x + 648.0, FILEIRAS[0], BW, BH], [x + 648.0, FILEIRAS[1], BW, BH], [x + 648.0, FILEIRAS[2], BW, BH],
             ];
-            for (&g, (r, tam)) in jogos.iter().zip(casas) { v.push(bloco(r, Alvo::Jogo(g), Cara::Faixa, "", (tam, 8.0, 6.0))); }
+            for (g, r) in dos_blocos(ui).into_iter().zip(casas) { por(r, Alvo::Jogo(g), Cara::Arte(g), String::new()); }
         }
         SOCIAL => {
-            for (n, (alvo, ico, nome)) in [(Alvo::Amigos, Ico::Amigos, "Amigos"), (Alvo::Fundos, Ico::Fundos, "Temas"), (Alvo::Entrar, Ico::Entrar, "Entrar ou sair")].into_iter().enumerate() {
-                v.push(bloco([224.0, 31.0 + 123.0 * n as f32, 177.0, 122.0], alvo, ic(ico, 58.0, 7.5), nome, (13.0, 6.0, 8.0)));
+            let x = LADOS[SOCIAL].0;
+            for (n, (alvo, ico, nome)) in [(Alvo::Amigos, Ico::Amigos, "Amigos"), (Alvo::Atividade, Ico::Atividade, "Atividade"), (Alvo::Fundos, Ico::Fundos, "Temas"), (Alvo::Entrar, Ico::Entrar, "Entrar ou sair")].into_iter().enumerate() {
+                por([x, 181.0 + 100.0 * n as f32, BW, 96.8], alvo, Cara::Canto(ico), nome.into());
             }
         }
-        VIDEO | MUSICA | APPS => {
-            let q = |x: f32, y: f32, w: f32, h: f32| [x, y, w, h];
-            let (casas, um, dois): ([[f32; 4]; 7], _, _) = match aba {
-                VIDEO => ([q(236.0, 76.0, 146.0, 148.0), q(236.0, 226.0, 146.0, 148.0), q(384.0, 73.0, 308.0, 301.0), q(694.0, 73.0, 148.0, 150.0), q(844.0, 73.0, 198.0, 150.0), q(694.0, 225.0, 148.0, 149.0), q(844.0, 225.0, 198.0, 149.0)],
-                    (Alvo::Apps, Ico::MeusVideos, "Meus aplicativos"), (Alvo::Buscar, Ico::LojaVideos, "Buscar")),
-                MUSICA => ([q(236.0, 76.0, 148.0, 148.0), q(236.0, 226.0, 148.0, 148.0), q(386.0, 76.0, 306.0, 298.0), q(694.0, 76.0, 158.0, 148.0), q(854.0, 76.0, 188.0, 148.0), q(694.0, 226.0, 348.0, 148.0), [0.0; 4]],
-                    (Alvo::Apps, Ico::MeusVideos, "Meus aplicativos"), (Alvo::Secao(SettingsSection::Som), Ico::LojaMusicas, "Som do PC")),
-                _ => ([q(236.0, 76.0, 148.0, 148.0), q(236.0, 226.0, 148.0, 148.0), q(386.0, 76.0, 306.0, 298.0), q(694.0, 76.0, 158.0, 148.0), q(854.0, 76.0, 188.0, 148.0), q(694.0, 226.0, 158.0, 148.0), q(854.0, 226.0, 188.0, 148.0)],
-                    (Alvo::Apps, Ico::MeusVideos, "Meus aplicativos"), (Alvo::Downloads, Ico::LojaApps, "Downloads")),
+        JOGOS | VIDEO | MUSICA | APPS => {
+            let x = LADOS[aba].0;
+            let apps = (Alvo::Apps, Ico::MeusApps, "Meus aplicativos");
+            let buscar = (Alvo::Buscar, Ico::Buscar, "Buscar jogos");
+            let coluna = match aba {
+                JOGOS => [(Alvo::MeusJogos, Ico::MeusJogos, "Meus jogos"), (Alvo::Catalogo, Ico::Loja, "Loja de jogos"), buscar],
+                VIDEO => [apps, (Alvo::Secao(SettingsSection::Tela), Ico::Tela, "Tela"), buscar],
+                MUSICA => [apps, (Alvo::Secao(SettingsSection::Som), Ico::Som, "Som do PC"), buscar],
+                _ => [apps, (Alvo::Downloads, Ico::Downloads, "Downloads"), buscar],
             };
-            for (r, (alvo, ico, nome)) in [(casas[0], um), (casas[1], dois)] {
-                v.push(bloco(r, alvo, ic(ico, if ico == Ico::MeusVideos { 80.0 } else { 58.0 }, 16.0), nome, (17.0, 10.0, 10.0)));
-            }
-            for (&k, r) in ui.x360.programas[[VIDEO, MUSICA, APPS].iter().position(|&a| a == aba).unwrap_or(0)].iter().zip(&casas[2..]) {
-                if r[2] <= 0.0 { break; }
-                let Some(a) = ui.pc.apps.get(k) else { continue };
-                v.push(bloco(*r, Alvo::App(k), Cara::App, a.nome.clone(), (if r[2] > 250.0 { 20.0 } else { 15.0 }, 10.0, 8.0)));
-            }
-        }
-        JOGOS => {
-            v.push(bloco([258.0, 74.0, 155.0, 153.0], Alvo::MeusJogos, ic(Ico::MeusJogos, 72.0, 9.0), "Meus jogos", (22.0, 15.0, 12.0)));
-            v.push(bloco([258.0, 229.0, 155.0, 149.0], Alvo::Catalogo, ic(Ico::LojaJogos, 58.0, 21.5), "Loja de jogos", (22.0, 15.0, 12.0)));
-            let jogos = vitrine(ui);
-            let casas = [([415.0, 74.0, 400.0, 303.0], Cara::Destaque, (24.0, 10.0, 12.0)), ([817.0, 74.0, 200.0, 151.0], Cara::Pe, (20.0, 10.0, 14.0)), ([817.0, 227.0, 200.0, 150.0], Cara::Pe, (20.0, 10.0, 14.0))];
-            // Depois dos seis do Início; com poucos jogos, dá a volta.
-            for (n, (r, cara, letra)) in casas.into_iter().enumerate().take(jogos.len()) {
-                v.push(bloco(r, Alvo::Jogo(jogos[(n + 6) % jogos.len()]), cara, "", letra));
+            for (n, (alvo, ico, nome)) in coluna.into_iter().enumerate() { por(casa(x, 0, n, 1, 1), alvo, Cara::Icone(ico), nome.into()); }
+            if aba == JOGOS {
+                // A de 2012: quatro artes de 266 por 197 e a coluna dos cartões claros.
+                let (cx, cy, dx) = (x + BW + VAO, FILEIRAS[0], x + BW + VAO + 2.0 * (266.0 + VAO));
+                let arte = |c: f32, l: f32| [cx + c * (266.0 + VAO), cy + l * (197.0 + VAO), 266.0, 197.0];
+                let casas = [arte(0.0, 0.0), arte(1.0, 0.0), arte(0.0, 1.0), arte(1.0, 1.0), [dx, FILEIRAS[0], 234.0, BH], [dx, FILEIRAS[1], 234.0, BH]];
+                // Depois dos seis do Início; com poucos jogos, dá a volta.
+                let jogos = dos_blocos(ui);
+                for (n, r) in casas.into_iter().enumerate().take(jogos.len()) {
+                    let g = jogos[(n + 6) % jogos.len()];
+                    por(r, Alvo::Jogo(g), match n { 4 => Cara::Cartao(g), 5 => Cara::Texto(g), _ => Cara::Arte(g) }, String::new());
+                }
+                por([dx, FILEIRAS[2], 234.0, BH], Alvo::MaisJogados, Cara::Lista, "Mais jogados".into());
+            } else {
+                // Dois grandes em cima e quatro pequenos embaixo.
+                let casas = [casa(x, 1, 0, 2, 2), casa(x, 3, 0, 2, 2), casa(x, 1, 2, 1, 1), casa(x, 2, 2, 1, 1), casa(x, 3, 2, 1, 1), casa(x, 4, 2, 1, 1)];
+                let quais = [VIDEO, MUSICA, APPS].iter().position(|&a| a == aba).unwrap_or(0);
+                for (&k, r) in ui.x360.programas[quais].iter().zip(casas) {
+                    let Some(a) = ui.pc.apps.get(k) else { continue };
+                    por(r, Alvo::App(k), Cara::App, a.nome.clone());
+                }
             }
         }
         _ => {
-            const E: f32 = 2.08;
             use SettingsSection as S;
             for (n, (alvo, ico, nome)) in [
-                (Alvo::Secao(S::Sistema), Ico::Sistema, "Sistema"), (Alvo::Secao(S::Temas), Ico::Preferencias, "Preferências"),
-                (Alvo::Perfil, Ico::Conta, "Perfil"), (Alvo::Secao(S::Controle), Ico::Controle, "Controle"),
-                (Alvo::Secao(S::Xbox), Ico::Entrar, "Conta"), (Alvo::Secao(S::Seguranca), Ico::Privacidade, "Segurança"),
-                (Alvo::Secao(S::Tela), Ico::Familia, "Tela"), (Alvo::Desligar, Ico::Desligar, "Desligar"),
+                (Alvo::Secao(S::Sistema), Ico::Sistema, "Sistema"), (Alvo::Perfil, Ico::Perfil, "Perfil"),
+                (Alvo::Secao(S::Temas), Ico::Preferencias, "Preferências"), (Alvo::Secao(S::Controle), Ico::Controle, "Controle"),
+                (Alvo::Secao(S::Xbox), Ico::Conta, "Conta"), (Alvo::Secao(S::Seguranca), Ico::Privacidade, "Segurança"),
+                (Alvo::Secao(S::Tela), Ico::Tela, "Tela"), (Alvo::Desligar, Ico::Desligar, "Desligar"),
             ].into_iter().enumerate() {
                 let (c, l) = ((n % 4) as f32, (n / 4) as f32);
-                v.push(bloco([224.0 + c * 203.6, 31.0 + l * 194.3, 203.6, 194.3], alvo, ic(ico, 39.0 * E, 4.5 * E), nome, (10.0 * E, 5.0 * E, 5.0 * E)));
+                por([LADOS[AJUSTES].0 + c * 200.9, 181.0 + l * 201.0, 196.9, 197.0], alvo, Cara::Icone(ico), nome.into());
             }
         }
     }
@@ -417,7 +455,7 @@ fn separar_programas(nomes: &[String]) -> [Vec<usize>; 3] {
             .filter(|(_, n)| !["uninstall", "desinstalar", "readme", "help", "ajuda", "manual"].iter().any(|r| n.contains(r)))
             .map(|(i, n)| grupos.iter().enumerate().find_map(|(g, c)| casa(n, c).map(|p| (g, p, i))).unwrap_or((9, 0, i))).collect();
         v.sort();
-        v.into_iter().map(|x| x.2).take(5).collect()
+        v.into_iter().map(|x| x.2).take(6).collect()
     };
     [escolher(&[DE_VIDEO, DE_REDE, DE_USO]), escolher(&[DE_MUSICA, DE_REDE, DE_USO]), escolher(&[DE_REDE, DE_USO, DE_VIDEO])]
 }
@@ -489,6 +527,8 @@ pub struct Estado {
     guia_linha: (usize, f32),
     /// As páginas que o guia abre: a Comunidade, o perfil e as conquistas.
     pub(crate) pag: x360_paginas::Estado,
+    /// A lista da página de sistema aberta (`m360_painel.rs`).
+    pub(crate) painel: m360_painel::Rolagem,
 
     /* a página do jogo */
     pub(crate) parte: Parte,
@@ -510,7 +550,7 @@ impl Default for Estado {
             programas: Default::default(), programas_de: usize::MAX,
             faixa: false, faixa_nome: TODOS, faixa_itens: Vec::new(), faixa_sel: 0, faixa_jogo: u32::MAX, faixa_alto: None, ordem: Ordem::Titulos, faixa_t: 0.0, faixa_pos: Anima::em(0.0),
             fundos: None, fundos_lista: Vec::new(), fundos_t: 0.0,
-            guia_aba: G_CASA, guia_sel: [0; 4], no_guia: false, guia_t: 0.0, guia_troca: (FAZ_TEMPO, 1.0), guia_linha: (0, FAZ_TEMPO), pag: Default::default(),
+            guia_aba: G_CASA, guia_sel: [0; 4], no_guia: false, guia_t: 0.0, guia_troca: (FAZ_TEMPO, 1.0), guia_linha: (0, FAZ_TEMPO), pag: Default::default(), painel: Default::default(),
             parte: Parte::Geral, botao: 0, extra: 0, descricao: 0, descricao_fim: Cell::new(0), ficha_t: 0.0, parte_t: (FAZ_TEMPO, 1.0), botao_t: (0, 0, FAZ_TEMPO),
         }
     }
@@ -525,15 +565,15 @@ pub fn no_guia(ui: &UiState) -> bool {
 pub fn jogo_em_foco(ui: &UiState) -> Option<u32> {
     let e = &ui.x360;
     if e.faixa { return e.faixa_itens.get(e.faixa_sel).copied().filter(|_| e.faixa_alto.is_none()); }
-    match blocos(ui, e.aba).get(e.focos[e.aba]).map(|b| b.alvo) { Some(Alvo::Jogo(g)) => Some(g), _ => None }
+    match blocos(ui, e.aba).get(e.focos[e.aba]).map(|b| b.alvo) { Some(Alvo::Jogo(g) | Alvo::Jogar(g)) => Some(g), _ => None }
 }
 
 /// O jogo do bloco grande: a arte dele vai inteira para a placa.
 pub fn destaque(ui: &UiState) -> u32 {
     let e = &ui.x360;
     // Nas outras abas fica o do Início: voltar a ele não espera a arte de novo.
-    let (aba, maior) = if e.aba == JOGOS { (JOGOS, Cara::Destaque) } else { (INICIO, Cara::Faixa) };
-    blocos(ui, aba).iter().find_map(|b| match b.alvo { Alvo::Jogo(g) if b.cara == maior => Some(g), _ => None }).unwrap_or(u32::MAX)
+    let aba = if e.aba == JOGOS { JOGOS } else { INICIO };
+    blocos(ui, aba).iter().find_map(|b| match b.alvo { Alvo::Jogo(g) if b.r[3] > 190.0 => Some(g), _ => None }).unwrap_or(u32::MAX)
 }
 
 /// A faixa refeita: a lista dela na ordem escolhida, com o foco no mesmo jogo.
@@ -580,8 +620,8 @@ pub fn chegar(ui: &mut UiState) {
 
 /// Os jogos de que vale ter o cartão: os dos blocos, e os da faixa em volta do foco.
 pub fn a_vista(ui: &UiState) -> Vec<u32> {
-    let jogos = vitrine(ui);
-    jogos.into_iter().take(9).collect()
+    // O do disco, os seis do Início e os seis da aba de jogos.
+    do_disco(ui).2.into_iter().chain(dos_blocos(ui).into_iter().take(12)).collect()
 }
 
 /// Os jogos de que vale ter a capa: os da faixa em volta do foco.
@@ -597,7 +637,7 @@ pub fn pulso(ui: &UiState) -> u64 {
     let e = &ui.x360;
     let partes = [
         e.focos[e.aba.min(7)], e.faixa_sel, e.faixa_alto.map_or(0, |a| a + 1), e.faixa_nome.len() + e.ordem as usize * 100, e.fundos.map_or(0, |s| s + 1),
-        if no_guia(ui) { e.guia_sel[e.guia_aba.min(G_AJUSTES)] } else { 0 }, e.botao, e.extra, e.descricao, e.parte as usize, x360_paginas::marca(ui) as usize,
+        if no_guia(ui) { e.guia_sel[e.guia_aba.min(G_AJUSTES)] } else { 0 }, e.botao, e.extra, e.descricao, e.parte as usize, x360_paginas::marca(ui) as usize, m360_painel::marca(ui) as usize,
     ];
     partes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &p| (h ^ p as u64).wrapping_mul(0x100_0000_01b3))
 }
@@ -616,7 +656,7 @@ pub fn camadas(ui: &UiState) -> u8 {
 
 /// Avança o que o tempo muda. Devolve se ainda há o que andar.
 pub fn animar(ui: &mut UiState, dt: f32) -> bool {
-    let pagina = x360_paginas::animar(ui, dt);
+    let pagina = x360_paginas::animar(ui, dt) | m360_painel::animar(ui, dt);
     let guia = no_guia(ui);
     let console = ui.screen == Screen::Console;
     let em_pagina_do_guia = console && !matches!(ui.console.page, Page::Home | Page::Quick | Page::Switcher | Page::Tarefas | Page::Apps);
@@ -646,11 +686,11 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
     if e.faixa { correr(&mut e.faixa_t, 0.45, no_inicio); }
     if e.fundos.is_some() { correr(&mut e.fundos_t, 0.32, no_inicio); }
 
-    if e.pos.alvo() != e.aba as f32 { e.pos.ir(e.aba as f32, 0.42, vai_e_vem); }
+    if e.pos.alvo() != e.aba as f32 { e.pos.ir(e.aba as f32, 0.52, curva_da_pagina); }
     if no_inicio { anda |= e.pos.passar(dt); }
     let agora = (e.aba, e.focos[e.aba.min(7)]);
     if agora != e.foco { (e.antes, e.foco, e.foco_t) = (e.foco, agora, 0.0); }
-    if e.foco_t < 0.2 && no_inicio { e.foco_t += dt; anda = true; }
+    if e.foco_t < FOCO_DURA && no_inicio { e.foco_t += dt; anda = true; }
 
     // A faixa: cinco cartões à vista, e o foco anda até a ponta antes de ela rolar.
     let (de, cabem) = (e.faixa_pos.alvo(), 5.0);
@@ -660,6 +700,23 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
     if no_inicio { anda |= e.faixa_pos.passar(dt); }
     anda || pagina
 }
+
+/// Uma curva dada por pontos igualmente espaçados, medidos quadro a quadro no console.
+fn pelos_pontos(v: &[f32], x: f32) -> f32 {
+    let p = x.clamp(0.0, 1.0) * (v.len() - 1) as f32;
+    let k = (p as usize).min(v.len() - 2);
+    mistura(v[k], v[k + 1], p - k as f32)
+}
+
+/// A página do console: arranca, faz quatro quintos do caminho em 0,2 s e assenta devagar.
+fn curva_da_pagina(x: f32) -> f32 {
+    pelos_pontos(&[0.0, 0.046, 0.20, 0.438, 0.644, 0.771, 0.906, 0.94, 0.962, 0.9755, 0.985, 0.9936, 0.996, 1.0], x)
+}
+
+/// Quanto dura a troca do foco: o bloco novo cresce enquanto o outro volta.
+const FOCO_DURA: f32 = 0.28;
+fn foco_chega(t: f32) -> f32 { pelos_pontos(&[0.0, 0.12, 0.25, 0.43, 0.75, 0.81, 0.94, 1.0], t / FOCO_DURA) }
+fn foco_sai(t: f32) -> f32 { 1.0 - pelos_pontos(&[0.0, 0.25, 0.43, 0.62, 0.88, 0.94, 1.0, 1.0], t / FOCO_DURA) }
 
 /* ------------------------------------------------------------------ */
 /* O controle no Início                                               */
@@ -700,8 +757,11 @@ pub(crate) fn agir(ui: &mut UiState, alvo: Alvo) -> Action {
         Alvo::Pinos => abrir_faixa(ui, FAVORITOS),
         Alvo::Recentes => abrir_faixa(ui, RECENTES),
         Alvo::MeusJogos => abrir_faixa(ui, TODOS),
+        Alvo::MaisJogados => abrir_faixa(ui, MAIS),
         Alvo::Jogo(jogo) => return Action::Abrir { jogo, jogar: false },
+        Alvo::Jogar(jogo) => return Action::Abrir { jogo, jogar: true },
         Alvo::Amigos => return conversas(ui, 0),
+        Alvo::Atividade => return fazer(ui, Item::Atividade),
         Alvo::Fundos => {
             let lista: Vec<(String, String)> = std::iter::once((String::new(), "Padrão".to_string())).chain(dashx::fundos(ui.tema)).collect();
             let atual = dashx::fundo_escolhido();
@@ -771,6 +831,7 @@ pub fn passo(ui: &mut UiState, i: Input, menu: bool, aberto: bool) -> Action {
         Some(Alvo::Jogo(_)) if i.alternate && aberto => Action::Resume,
         Some(Alvo::Jogo(jogo)) if i.alternate => Action::Abrir { jogo, jogar: true },
         Some(Alvo::Bandeja) if i.alternate && jogando(ui) => { direto(ui, Page::Confirm(PowerAction::CloseGame)); Action::None }
+        Some(Alvo::Jogar(jogo)) if i.alternate || menu => Action::Abrir { jogo, jogar: false },
         Some(Alvo::Jogo(jogo)) if menu => Action::Abrir { jogo, jogar: false },
         _ if menu => Action::Settings,
         _ => Action::None,
@@ -788,17 +849,13 @@ fn passo_da_faixa(ui: &mut UiState, i: Input, menu: bool, aberto: bool) -> Actio
     let outra = i.tab_next as i32 - i.tab_prev as i32;
     if outra != 0 { mostrar_outra(ui, outra); return Action::None; }
     if let Some(k) = ui.x360.faixa_alto {
-        let k = (k + i.down as usize).min(2).saturating_sub(i.up as usize);
-        ui.x360.faixa_alto = (k < 2).then_some(k);
-        let lado = i.right as i32 - i.left as i32 + i.accept as i32;
-        match k {
-            0 if lado != 0 => mostrar_outra(ui, lado.signum()),
-            1 if lado != 0 => mudar_ordem(ui),
-            _ => {}
-        }
+        // As duas ficam lado a lado: a seta anda entre elas, o A troca, e embaixo estão os jogos.
+        let k = (k + i.right as usize).min(1).saturating_sub(i.left as usize);
+        ui.x360.faixa_alto = (i.down == 0).then_some(k);
+        if i.accept && i.down == 0 { if k == 0 { mostrar_outra(ui, 1); } else { mudar_ordem(ui); } }
         return Action::None;
     }
-    if i.up > 0 { ui.x360.faixa_alto = Some(1); return Action::None; }
+    if i.up > 0 { ui.x360.faixa_alto = Some(0); return Action::None; }
     let anda = i.right as i64 - i.left as i64 + PULO * (i.filter_next as i64 - i.filter_prev as i64) + PULO * (i.pagina_baixo as i64 - i.pagina_cima as i64);
     let e = &mut ui.x360;
     if anda != 0 {
@@ -857,21 +914,32 @@ fn imagens(ui: &UiState) -> Option<&Imagens> {
     ui.ps5_folha.as_ref().and_then(|o| o.metro.as_deref())
 }
 
-fn desenho(p: &mut Pano, i: Ico, cx: f32, cy: f32, lado: f32, op: f32) {
-    let l = imagens(p.ui()).and_then(|m| m.icones.get(i as usize).copied().flatten());
-    match l {
-        Some(l) => p.imagem(l, cx - lado * 0.5, cy - lado * 0.5, lado, lado, op),
-        // As figuras do pacote têm folga em volta: o desenho do Windows vai menor na mesma caixa.
-        None => p.glifo(glifo_de(i), cx, cy, lado * if matches!(i, Ico::Pino | Ico::Relogio) { 1.0 } else { 0.72 }, alpha(BRANCO, op)),
+/// Um dos desenhos, com o meio em (`cx`, `cy`); `k` encolhe os nossos (o do canto é menor).
+fn desenho(p: &mut Pano, i: Ico, cx: f32, cy: f32, k: f32, op: f32) {
+    let Some(m) = imagens(p.ui()) else { return };
+    let o = &ICOS[i as usize];
+    match (m.icones[i as usize], o.nosso) {
+        (Some(l), _) => { let lado = o.caixa.0; p.imagem(l, cx - lado * 0.5, cy - lado * 0.5, lado, lado, op); }
+        (None, Some(d)) => nosso(p, d, cx, cy, m360_icones::CAIXA * k, op),
+        _ => {}
     }
 }
 
-fn verde(p: &mut Pano, x: f32, y: f32, w: f32, h: f32) {
-    match imagens(p.ui()) { Some(m) => p.folha(m.verde.dentro(), x, y, w, h, 1.0), None => p.ret(x, y, w, h, 0.0, VERDE) }
+/// Um dos nossos, numa caixa de `lado`.
+pub(crate) fn nosso(p: &mut Pano, d: D, cx: f32, cy: f32, lado: f32, op: f32) {
+    if let Some(l) = imagens(p.ui()).and_then(|m| m.nossos[d as usize]) { p.imagem(l, cx - lado * 0.5, cy - lado * 0.5, lado, lado, op); }
+}
+
+/// O verde dos blocos, chapado.
+pub(crate) fn verde(p: &mut Pano, x: f32, y: f32, w: f32, h: f32) { p.ret(x, y, w, h, 0.0, VERDE); }
+
+/// O claro do bloco em foco, por cima do que ele tem.
+pub(crate) fn brilho(p: &mut Pano, x: f32, y: f32, w: f32, h: f32, op: f32) {
+    if op > 0.01 { if let Some(m) = imagens(p.ui()) { p.folha(m.brilho.dentro(), x, y, w, h, op); } }
 }
 
 /// O fundo de uma das telas do original, cobrindo a tela inteira.
-fn papel(p: &mut Pano, tela: dashx::Tela) {
+pub(crate) fn papel(p: &mut Pano, tela: dashx::Tela) {
     let r = p.t.r;
     let (w, h) = (r.w * r.s, r.h * r.s);
     let Some(m) = imagens(p.ui()) else { p.t.list.rect(0.0, 0.0, w, h, argb(0xff666b6d), 0.0); return };
@@ -927,22 +995,20 @@ fn pagina(p: &mut Pano, lib: &Library, aba: usize, d: f32, vivo: bool) {
     let de = p.marca();
     let b = blocos(ui, aba);
     let na_frente = aba == e.aba;
-    if aba == BING {
-        p.diz((Leve, 19.0), 378.0, 146.0 + 104.0 + 13.0, "pesquise nos seus jogos com o bing", alpha(BRANCO, 0.75));
-        p.diz((Leve, 44.0), 198.0, 146.0 + 148.0 + 29.0, "bing", BRANCO);
-    }
+    let longe = d.abs().min(1.0);
+    if aba == BING { o_bing(p, lib); }
     if aba == SOCIAL { festa(p); }
     // O em foco vai por último: ele cresce por cima dos vizinhos.
     let foco = e.focos[aba].min(b.len().saturating_sub(1));
     for k in (0..b.len()).filter(|&k| k != foco).chain([foco]) {
         let Some(bl) = b.get(k) else { continue };
-        let cresce = if (aba, k) == e.foco { sai(e.foco_t / 0.16) } else if (aba, k) == e.antes { 1.0 - sai(e.foco_t / 0.12) } else { 0.0 };
-        desenhar_bloco(p, lib, bl, if na_frente { cresce } else { 0.0 });
+        let cresce = if (aba, k) == e.foco { foco_chega(e.foco_t) } else if (aba, k) == e.antes { foco_sai(e.foco_t) } else { 0.0 };
+        desenhar_bloco(p, lib, bl, if na_frente { cresce } else { 0.0 }, longe);
         if vivo && na_frente && e.fundos.is_none() {
             p.alvo_foco(bl.r[0], bl.r[1], bl.r[2], bl.r[3], k == foco, |ui, i| { let a = ui.x360.aba; ui.x360.focos[a] = i; }, k);
         }
     }
-    p.apagar(de, 0.0, 0.0, 1.0 - (1.0 - 0.36) * d.abs().min(1.0));
+    p.apagar(de, 0.0, 0.0, 1.0 - 0.49 * longe);
     p.ox = ox;
     // A página que espia troca de aba no clique.
     if vivo && !na_frente && d.abs() <= 1.0 && e.fundos.is_none() {
@@ -952,145 +1018,221 @@ fn pagina(p: &mut Pano, lib: &Library, aba: usize, d: f32, vivo: bool) {
     }
 }
 
-fn desenhar_bloco(p: &mut Pano, lib: &Library, b: &Bloco, cresce: f32) {
+/// A legenda dos blocos: a letra, o espaço entre elas e a altura de uma linha.
+const LEGENDA: (pano360::Fam, f32) = (Dash, 18.67);
+const LEG_LINHA: f32 = 24.7;
+
+/// `longe`: quanto falta para a página ser a da frente. A que espia fica mais escura, e os
+/// desenhos e as letras dela, mais fracos.
+fn desenhar_bloco(p: &mut Pano, lib: &Library, b: &Bloco, cresce: f32, longe: f32) {
     let [x, y, w, h] = b.r;
-    let (tam, mx, pe) = b.letra;
     let busca = b.cara == Cara::Busca;
     if cresce > 0.0 && !busca {
-        (p.px, p.py, p.e) = (x + w * 0.5, y + h * 0.5, 1.0 + 0.07 * cresce);
-        p.sombra(x, y, w, h, 9.0, 18.0, 0.42 * cresce);
+        (p.px, p.py, p.e) = (x + w * 0.5, y + h * 0.5, 1.0 + CRESCE * cresce);
+        p.sombra_do_foco(x, y, w, h, cresce);
     }
-    let l = (Normal, tam);
-    let base = y + h - pe - Pano::alto(l) * 0.5;
-    let max = w - mx * 2.0;
+    let fraco = 1.0 - 0.23 * longe;
+    let cor = alpha(CLARO, fraco);
+    let max = w - 18.0;
     let titulo = |g: u32| if (g as usize) < lib.len() { lib.title(g as usize) } else { "" };
-    match (b.cara, b.alvo) {
-        (Cara::Icone { ico, lado, sobe }, _) => {
-            verde(p, x, y, w, h);
-            desenho(p, ico, x + w * 0.5, y + h * 0.5 - sobe, lado, 1.0);
-            // O nome que não cabe numa linha sobe para duas.
-            let linhas = p.quebra(l, &b.nome, max, 2);
-            let lh = tam * 1.12;
-            for (n, li) in linhas.iter().enumerate() {
-                p.diz_ate(l, x + mx, base - lh * (linhas.len() - 1 - n) as f32, li, max, BRANCO);
+    let (mut nome, mut linhas) = (b.nome.clone(), 1);
+    match b.cara {
+        Cara::Cartao(_) | Cara::Texto(_) | Cara::Lista => return cartao_claro(p, lib, b, cresce, longe),
+        Cara::Icone(ico) | Cara::Canto(ico) => {
+            p.ret(x, y, w, h, 0.0, mistura_cor(VERDE, argb(0xff006e00), longe));
+            brilho(p, x, y, w, h, cresce);
+            match b.cara {
+                Cara::Canto(_) => { let (dx, dy, k) = no_canto(ico); desenho(p, ico, x + w - dx, y + dy, k, fraco); }
+                _ => desenho(p, ico, x + w * 0.5 - 0.4, y + if h > 150.0 { 88.3 } else { 55.1 }, 1.0, fraco),
             }
+            linhas = 2;
         }
-        (Cara::App, Alvo::App(k)) => {
+        Cara::App => {
             p.desce(x, y, w, h, argb(0xff3b4144), argb(0xff1b1f21));
-            let lado = if w.min(h) > 250.0 { 120.0 } else { 58.0 };
-            let (cx, cy) = (x + w * 0.5, y + (h - 30.0) * 0.5);
-            match p.ui().pc.apps.get(k).map(|a| a.slot).filter(|&s| s >= 0) {
-                Some(s) => {
-                    let r = [p.x(cx - lado * 0.5), p.y(cy - lado * 0.5), p.l(lado)];
-                    p.t.list.icone_solto(r[0], r[1], r[2], s as u32);
-                }
-                None => p.glifo('\u{e71d}', cx, cy, lado * 0.8, BRANCO),
-            }
-            p.diz_ate(l, x + mx, base, &b.nome, max, BRANCO);
+            let lado = if h > 200.0 { 120.0 } else { 58.0 };
+            let (cx, cy) = (x + w * 0.5, y + (h - 32.0) * 0.5);
+            let slot = match b.alvo { Alvo::App(k) => p.ui().pc.apps.get(k).map_or(-1, |a| a.slot), _ => -1 };
+            if slot >= 0 {
+                let r = [p.x(cx - lado * 0.5), p.y(cy - lado * 0.5), p.l(lado)];
+                p.t.list.icone_solto(r[0], r[1], r[2], slot as u32);
+            } else { nosso(p, D::Apps, cx, cy, lado, fraco); }
         }
-        (Cara::Busca, _) => {
-            p.borda(x, y, w, h, 0.0, argb(0xc8000000), if cresce > 0.0 { BRANCO } else { argb(0xc9ffffff) }, 2.0 + 1.5 * cresce);
-            p.diz((Leve, tam), x + mx, y + h * 0.5, "Buscar", argb(0x99ffffff));
-            p.glifo('\u{e721}', x + w - 34.0 - 20.0, y + h * 0.5, 42.0, BRANCO);
+        Cara::Busca => {
+            p.ret(x, y, w, h, 0.0, argb(0xa6202224));
+            if cresce > 0.0 { p.borda(x, y, w, h, 0.0, NADA, alpha(CLARO, cresce), 3.0); }
+            p.dash((DashLeve, 32.0), x + 20.0, y + 42.0, "buscar", alpha(CLARO, 0.6 * fraco));
+            nosso(p, D::Lupa, x + w - 35.0, y + h * 0.5, 38.0, fraco);
+            return;
         }
-        (cara, Alvo::Jogo(g)) => {
+        Cara::Arte(g) | Cara::Disco(g) => {
             let ui = p.ui();
             p.arte(lib, g, x, y, w, h, 1.0);
             // O bloco grande tem a arte inteira do jogo, quando ela já chegou.
-            let grande = w > 390.0;
-            if grande && destaque(ui) == g {
+            if h > 190.0 && destaque(ui) == g {
                 let v = ui.motion.arte_cheia.get(if ui.arte_de != 0 && ui.arte_de == ui.home_appid { 1.0 } else { 0.0 });
                 if v > 0.001 {
                     let r = [p.x(x), p.y(y), p.l(w), p.l(h)];
                     p.t.list.arte_cheia(r[0], r[1], r[2], r[3], v);
                 }
             }
-            match cara {
-                Cara::Destaque => {
-                    p.ret(x, y, w, h, 0.0, argb(0x44000000));
-                    p.ret(x, y + h - 78.0, w, 78.0, 0.0, argb(0x8f000000));
-                    p.diz_ate(l, x + mx, y + h - 42.0 - 16.0, titulo(g), max, BRANCO);
-                    let segunda = if lib.minutes.get(g as usize).is_some_and(|&m| m > 0) { tempo(lib.minutes[g as usize]) } else { "Jogue agora".into() };
-                    p.diz_ate((Normal, 20.0), x + mx, y + h - 12.0 - 13.0, &segunda, max, argb(0xdfffffff));
-                }
-                Cara::Pe => {
-                    p.ret(x, y, w, h, 0.0, argb(0x33000000));
-                    p.escurece(x, y + h - 60.0, w, 60.0, argb(0xb0000000));
-                    p.diz_ate(l, x + mx, base, titulo(g), max, BRANCO);
-                }
-                _ => {
-                    p.ret(x, y + h - 30.0, w, 30.0, 0.0, argb(0xc9000000));
-                    p.diz_ate(l, x + mx, y + h - 15.0, titulo(g), max, BRANCO);
-                }
-            }
+            if nome.is_empty() { nome = if matches!(b.alvo, Alvo::Jogar(_)) { format!("Jogar {}", titulo(g)) } else { titulo(g).to_string() }; }
+            // Só o grande e o do disco têm duas linhas.
+            linhas = if w > 300.0 || matches!(b.cara, Cara::Disco(_)) { 2 } else { 1 };
         }
-        _ => {}
     }
+    let texto = p.quebra_dash(LEGENDA, &nome, max, linhas);
+    let pe = y + h - 9.0;
+    if !matches!(b.cara, Cara::Icone(_) | Cara::Canto(_)) {
+        let alto = 32.0 + LEG_LINHA * texto.len().saturating_sub(1) as f32;
+        p.ret(x, y + h - alto, w, alto, 0.0, alpha(PRETO, 0.64));
+        brilho(p, x, y, w, h, cresce);
+        if matches!(b.cara, Cara::Disco(_)) { nosso(p, D::Disco, x + w - 27.0, y + 26.0, 53.0, fraco); }
+    }
+    for (n, li) in texto.iter().enumerate() { p.dash(LEGENDA, x + 9.8, pe - LEG_LINHA * (texto.len() - 1 - n) as f32, li, cor); }
     p.e = 1.0;
 }
 
-/// O meio da aba social: os avatares e o convite.
-fn festa(p: &mut Pano) {
-    if let Some(l) = imagens(p.ui()).and_then(|m| m.icones[Ico::Avatares as usize]) {
-        p.imagem(l, 224.0 + 219.0, 177.0 + 87.0, 300.0, 256.0, 0.96);
+/// Um dos cartões claros da aba de jogos: a capa com o nome, o nome com o que dizer dele, ou o
+/// controle que abre a lista dos mais jogados.
+fn cartao_claro(p: &mut Pano, lib: &Library, b: &Bloco, cresce: f32, longe: f32) {
+    let ([x, y, w, h], fraco) = (b.r, 1.0 - 0.23 * longe);
+    let tinta = |c: u32| alpha(argb(c), fraco);
+    p.ret(x, y, w, h, 0.0, mistura_cor(argb(0xffebebeb), argb(0xffb4b4b4), longe));
+    let titulo = |g: u32| if (g as usize) < lib.len() { lib.title(g as usize) } else { "" };
+    match b.cara {
+        Cara::Cartao(g) => {
+            let i = g as usize;
+            if i < lib.len() { p.capa(lib, i, x + 8.7, y + 9.0, 81.0, 111.5); }
+            for (n, li) in p.quebra_dash(LEGENDA, titulo(g), w - 98.0 - 8.0, 4).iter().enumerate() { p.dash(LEGENDA, x + 98.0, y + 25.2 + 24.0 * n as f32, li, tinta(0xff484848)); }
+        }
+        Cara::Texto(g) => {
+            let i = g as usize;
+            let mut base = y + 25.2;
+            let nome = p.quebra_dash(LEGENDA, titulo(g), w - 18.0, 2);
+            for li in &nome { p.dash(LEGENDA, x + 9.4, base, li, tinta(0xff52b329)); base += 24.0; }
+            let diz = if i >= lib.len() { String::new() } else if lib.minutes[i] > 0 { format!("{} de jogo até agora", tempo(lib.minutes[i])) } else if lib.instalado(i) { "Instalado e pronto para jogar".into() } else { "Na sua conta, ainda sem baixar".into() };
+            for li in p.quebra_dash(LEGENDA, &diz, w - 18.0, 4 - nome.len()) { p.dash(LEGENDA, x + 9.4, base, &li, tinta(0xff484848)); base += 24.0; }
+        }
+        _ => {
+            nosso(p, D::ControleCinza, x + 107.0, y + 55.0, 66.0, fraco);
+            // O sinal de feito, no pé do controle.
+            p.ret(x + 121.0, y + 57.0, 29.0, 29.0, 14.5, mistura_cor(argb(0xffebebeb), argb(0xffb4b4b4), longe));
+            p.borda(x + 123.0, y + 59.0, 25.0, 25.0, 12.5, NADA, tinta(0xff6a6a6a), 2.6);
+            p.glifo(icon::CHECK, x + 135.5, y + 71.5, 14.0, tinta(0xff6a6a6a));
+            p.ret(x, y + h - 32.0, w, 32.0, 0.0, alpha(PRETO, 0.64));
+            p.dash(LEGENDA, x + 9.8, y + h - 9.0, &b.nome, alpha(CLARO, fraco));
+        }
     }
-    let ui = p.ui();
-    let (x, y) = (224.0 + 545.0, 177.0 + 96.0);
-    let cor = argb(0xd1ffffff);
-    p.diz((Leve, 25.0), x, y + 14.0, ui.gamertag.as_deref().unwrap_or("XBOX LIVE"), cor);
-    let amigos = ui.social.retrato.amigos.iter().filter(|a| a.online).count();
-    let texto = match amigos {
-        0 => "Entre para descobrir jogos, conversar e encontrar seus amigos.".to_string(),
-        1 => "1 amigo está online. Converse, jogue junto e veja o que ele está jogando.".to_string(),
-        n => format!("{n} amigos estão online. Converse, jogue junto e veja o que eles estão jogando."),
-    };
-    p.paragrafo((Normal, 17.0), x, y + 40.0, &texto, 230.0, 24.0, 5, cor);
+    brilho(p, x, y, w, h, cresce);
+    p.e = 1.0;
 }
 
-/// Onde cada aba fica: (a esquerda, a largura do nome).
-fn lugares_das_abas(p: &Pano) -> [(f32, f32); 8] {
-    let larg: [f32; 8] = std::array::from_fn(|k| p.mede((Leve, 27.0), ABAS[k]));
-    // Do original: do 180 ao 1122, com a mesma folga entre os nomes.
-    let folga = ((942.0 - larg.iter().sum::<f32>()) / 7.0).clamp(18.0, 42.0);
-    let mut x = 180.0;
-    std::array::from_fn(|k| { let de = x; x += larg[k] + folga; (de, larg[k]) })
+/// Onde o desenho do canto fica, da borda da direita e do alto, e quanto ele encolhe: no console
+/// o meio de cada um cai a 24 da borda, seja qual for o tamanho dele.
+fn no_canto(i: Ico) -> (f32, f32, f32) {
+    match i {
+        Ico::Amigos => (20.1, 25.7, 0.6),
+        Ico::Atividade => (24.1, 24.0, 0.6),
+        Ico::Entrar => (24.4, 23.6, 0.64),
+        _ => (23.8, 23.7, 0.56),
+    }
 }
+
+fn mistura_cor(a: Color, b: Color, t: f32) -> Color { std::array::from_fn(|k| mistura(a[k], b[k], t)) }
+
+/// A página do bing: o balão verde com uma sugestão, em cima da caixa.
+fn o_bing(p: &mut Pano, lib: &Library) {
+    let g = do_disco(p.ui()).2.or_else(|| vitrine(p.ui()).first().copied());
+    let nome = g.filter(|&g| (g as usize) < lib.len()).map_or("um jogo".to_string(), |g| format!("“{}”", lib.title(g as usize)));
+    let frase = p.corta_dash(LEGENDA, &format!("procure por {nome}"), 480.0);
+    let w = p.mede_dash(LEGENDA, &frase) + 34.0;
+    let fim = 962.0;
+    p.ret(fim - w, 244.0, w, 37.0, 0.0, VERDE);
+    // A ponta do balão, que desce até a caixa.
+    for n in 0..18 { p.ret(fim - 21.0, 281.0 + n as f32, 10.0 * (1.0 - n as f32 / 18.0), 1.0, 0.0, VERDE); }
+    p.dash(LEGENDA, fim - w + 17.0, 269.0, &frase, CLARO);
+    p.dash((DashLeve, 48.0), LADOS[BING].0, 349.0, "bing", CLARO);
+}
+
+/// A aba social ao lado dos blocos: quem está jogando, os pontos, os últimos jogos e o convite.
+fn festa(p: &mut Pano) {
+    let ui = p.ui();
+    if let Some(l) = imagens(ui).and_then(|m| m.icones[Ico::Avatares as usize]) { p.imagem(l, 440.0, 222.0, 300.0, 256.0, 0.96); }
+    p.dash((Dash, 29.2), 417.5, 237.0, ui.gamertag.as_deref().unwrap_or("Xbox LIVE"), CLARO);
+    if !ui.gamerscore.is_empty() {
+        let w = p.dash((DashLeve, 28.2), 419.0, 269.3, &ui.gamerscore, alpha(CLARO, 0.8));
+        nosso(p, D::Pontos, 419.0 + w + 17.0, 260.0, 35.0, 0.85);
+    }
+    if let Some(d) = ui.perfil.dados.as_deref() {
+        for (k, s) in d.jogos.iter().map(|j| ui.perfil.slot(&j.imagem)).filter(|&s| s >= 0).take(9).enumerate() {
+            let (x, y) = (419.4 + 36.3 * (k % 3) as f32, 287.6 + 36.0 * (k / 3) as f32);
+            let r = [p.x(x), p.y(y), p.l(33.0)];
+            p.t.list.icon(r[0], r[1], r[2], r[2], s as u32, 0.0);
+        }
+    }
+    let amigos = ui.social.retrato.amigos.iter().filter(|a| a.online).count();
+    let texto = match amigos {
+        0 => "O Xbox é mais divertido com amigos.".to_string(),
+        1 => "1 amigo está online agora.".to_string(),
+        n => format!("{n} amigos estão online agora."),
+    };
+    for (n, li) in p.quebra_dash((DashLeve, 27.4), &texto, 290.0, 4).iter().enumerate() {
+        p.dash((DashLeve, 27.4), 743.6, 338.1 + 38.0 * n as f32, li, alpha(CLARO, 0.8));
+    }
+}
+
+/// Onde cada aba fica com a `aba` acesa: (a esquerda, a largura do nome). O lugar é o do nome
+/// aceso, com o apagado no meio dele: acender não empurra os vizinhos. A fila anda para a
+/// esquerda quando a acesa passa do meio, até a última encostar na margem.
+fn lugares_das_abas(p: &Pano, aba: usize) -> [(f32, f32); 8] {
+    const MARGEM: f32 = 1085.0;
+    const FOLGA: f32 = 36.0;
+    const INICIO_X: f32 = 153.1;
+    let larg: [f32; 8] = std::array::from_fn(|k| p.mede_dash(letra_da_aba(true), ABAS[k]));
+    let fim = INICIO_X + larg.iter().sum::<f32>() + FOLGA * 7.0;
+    let meio = INICIO_X + larg[..aba].iter().sum::<f32>() + FOLGA * aba as f32 + larg[aba] * 0.5;
+    let mut x = INICIO_X - (meio - 640.0).min(fim - MARGEM).max(0.0);
+    std::array::from_fn(|k| { let de = x; x += larg[k] + FOLGA; (de, larg[k]) })
+}
+
+fn letra_da_aba(acesa: bool) -> (pano360::Fam, f32) { if acesa { (Dash, 32.0) } else { (DashLeve, 32.0) } }
 
 fn cabecalho(p: &mut Pano, vivo: bool) {
     let ui = p.ui();
     let e = &ui.x360;
-    // A mesma troca do foco: o nome acende em 0,18 s e apaga em 0,13.
-    let t = if e.foco.0 != e.antes.0 { e.foco_t } else { FAZ_TEMPO };
-    for (k, (x, w)) in lugares_das_abas(p).into_iter().enumerate() {
-        let aceso = if k == e.aba { sai(t / 0.18) } else if k == e.antes.0 && e.antes.0 != e.foco.0 { 1.0 - sai(t / 0.13) } else { 0.0 };
-        let cy = 112.0 + 20.0;
-        (p.px, p.py, p.e) = (x + w * 0.5, cy, 1.0 + 0.025 * aceso);
-        p.diz((Leve, 27.0), x, cy, ABAS[k], alpha(BRANCO, 0.333 + (0.95 - 0.333) * aceso));
-        p.e = 1.0;
-        if vivo && e.fundos.is_none() { p.alvo_agir(x - 8.0, cy - 20.0, w + 16.0, 40.0, ir_para_aba, k); }
+    // O nome acende na hora; a fila anda com a página.
+    let (daqui, pos) = (lugares_das_abas(p, e.aba), e.pos.v());
+    let falta = (pos - e.aba as f32).abs().min(1.0);
+    let de_la = lugares_das_abas(p, if falta > 0.0 { e.antes.0.min(ABAS.len() - 1) } else { e.aba });
+    for (k, (x, w)) in daqui.into_iter().enumerate() {
+        let x = mistura(x, de_la[k].0, falta);
+        let l = letra_da_aba(k == e.aba);
+        if k == e.aba { p.dash_com_sombra(l, x, 151.8, ABAS[k], CLARO, 0.3); }
+        else { p.dash(l, x - 0.8 + (w - p.mede_dash(l, ABAS[k])) * 0.5, 151.3, ABAS[k], alpha(BRANCO, 0.33)); }
+        if vivo && e.fundos.is_none() { p.alvo_agir(x - 8.0, 118.0, w + 16.0, 44.0, ir_para_aba, k); }
     }
 
-    // Quem está jogando, e os pontos dele.
-    let fim = 1280.0 - 96.0;
-    let cy = 61.0;
-    foto(p, fim - 31.0, cy - 15.5, 31.0);
-    let mut x = fim - 31.0 - 18.0;
-    let cor = argb(0xd3ffffff);
-    let nome = ui.gamertag.clone().unwrap_or_else(|| "Entrar".into());
-    x -= p.na_direita((Normal, 19.0), x, cy, &nome, cor);
-    if !ui.gamerscore.is_empty() {
-        x -= 22.0;
-        x -= p.na_direita((Meia, 17.0), x, cy, "G", cor) + 4.0;
-        x -= p.na_direita((Normal, 17.0), x, cy, &ui.gamerscore, cor) + 18.0;
-        let amigos = ui.social.retrato.amigos.iter().filter(|a| a.online).count();
-        if amigos > 0 {
-            x -= p.na_direita((Normal, 17.0), x, cy, &amigos.to_string(), cor) + 14.0;
-            p.glifo(icon::PEOPLE, x, cy, 17.0, cor);
-            x -= 10.0;
+    // Quem está jogando; na aba social, os amigos, as mensagens e os pontos.
+    const FOTO: f32 = 1156.2;
+    let l = (Dash, 18.4);
+    foto(p, FOTO, 39.0, 32.0);
+    let mut x = FOTO - 10.8;
+    if e.aba == SOCIAL && !ui.gamerscore.is_empty() {
+        nosso(p, D::Pontos, x - 8.5, 55.8, 23.5, 1.0);
+        x = p.dash_na_direita(l, x - 24.5, 62.0, &ui.gamerscore, CLARO);
+        let online = ui.social.retrato.amigos.iter().filter(|a| a.online).count();
+        for (d, n, larg) in [(D::Carta, x360_paginas::por_ler(ui), 20.0), (D::Pessoa, online, 13.0)] {
+            x = p.dash_na_direita(l, x - 21.5, 62.0, &n.to_string(), CLARO) - 7.0;
+            // A pessoa não está no meio da caixa dela.
+            let (lado, dx) = if d == D::Carta { (27.7, 0.0) } else { (33.5, 2.3) };
+            nosso(p, d, x - larg * 0.5 + dx, 55.0, lado, 1.0);
+            x -= larg;
         }
+    } else {
+        x = p.dash_na_direita(l, x, 62.0, ui.gamertag.as_deref().unwrap_or("Entrar"), CLARO);
     }
     if vivo && e.fundos.is_none() {
-        p.alvo_agir(x, cy - 20.0, fim - x, 40.0, |ui, _| { let a = if ui.gamertag.is_some() { AJUSTES } else { SOCIAL }; ir_para_aba(ui, a); ui.x360.focos[a] = 2; }, 0);
+        p.alvo_agir(x, 36.0, FOTO + 32.0 - x, 38.0, |ui, _| { let (a, k) = if ui.gamertag.is_some() { (AJUSTES, 1) } else { (SOCIAL, 3) }; ir_para_aba(ui, a); ui.x360.focos[a] = k; }, 0);
     }
 }
 
@@ -1104,6 +1246,9 @@ pub(crate) fn foto(p: &mut Pano, x: f32, y: f32, d: f32) {
     }
 }
 
+/// As dicas de baixo, no lugar em que o console as põe.
+pub(crate) fn dicas(p: &mut Pano, v: &[(Button, &str)]) { p.dicas_dash(92.7, 660.0, v); }
+
 fn rodape(p: &mut Pano, vivo: bool) {
     let ui = p.ui();
     if !vivo || ui.x360.fundos.is_some() { return; }
@@ -1111,87 +1256,74 @@ fn rodape(p: &mut Pano, vivo: bool) {
     let mut v = vec![(Button::Accept, "Selecionar")];
     match blocos(ui, e.aba).get(e.focos[e.aba]).map(|b| b.alvo) {
         Some(Alvo::Jogo(_)) => v.push((Button::Alternate, "Jogar")),
+        Some(Alvo::Jogar(_)) => v = vec![(Button::Accept, "Jogar"), (Button::Alternate, "Detalhes do jogo")],
         Some(Alvo::Bandeja) if jogando(ui) => v.push((Button::Alternate, "Fechar o jogo")),
         _ => {}
     }
     if e.aba != INICIO { v.push((Button::Back, "Início")); }
-    p.dicas(112.0, 692.0, 18.0, 15.0, 13.0, BRANCO, &v);
+    dicas(p, &v);
     if ui.pc.apps.is_empty() && matches!(e.aba, VIDEO | MUSICA | APPS) {
-        p.diz((Normal, 15.0), 408.0, 146.0 + 220.0, "Lendo os aplicativos do PC…", alpha(BRANCO, 0.8));
+        p.dash(LEGENDA, 385.0, 380.0, "Lendo os aplicativos do PC…", alpha(CLARO, 0.8));
     }
 }
 
 /* ---------------- a faixa "meus jogos" ---------------- */
 
-const CARTAO_X: f32 = 75.0;
-const CARTAO_Y: f32 = 134.0;
-const CARTAO_PASSO: f32 = 196.0;
+/// O cartão da caixa do jogo: onde o primeiro começa, o passo de um ao outro e o tamanho.
+pub(crate) const CARTAO_X: f32 = 100.6;
+pub(crate) const CARTAO_Y: f32 = 181.6;
+pub(crate) const CARTAO_PASSO: f32 = 228.0;
+pub(crate) const CARTAO_W: f32 = 223.6;
+pub(crate) const CARTAO_H: f32 = 397.4;
 
 fn faixa(p: &mut Pano, lib: &Library, vivo: bool) {
     let ui = p.ui();
     let e = &ui.x360;
     let t = e.faixa_t;
     let (ini, fim) = p.lados();
-    let (topo, pe) = p.alturas();
-    p.desce(ini, topo, fim - ini, (pe - topo) * 0.55, argb(0x42303637), argb(0x10ffffff));
-    p.escurece(ini, topo + (pe - topo) * 0.55, fim - ini, (pe - topo) * 0.45, argb(0x42d9dddc));
 
-    /* o que está à mostra, e em que ordem */
+    /* o que está à mostra, e em que ordem: lado a lado, em cima dos cartões */
     let de = p.marca();
     for (n, (rotulo, valor)) in [("mostrar", e.faixa_nome.to_lowercase()), ("ordenar", e.ordem.nome().to_string())].into_iter().enumerate() {
-        let cy = 62.0 + 36.0 * n as f32;
+        let x = 259.2 * n as f32;
         let foco = e.faixa_alto == Some(n);
-        if foco { verde(p, 80.0 - 6.0, cy - 15.0, 300.0, 30.0); }
-        p.glifo('\u{e76c}', 86.0, cy, 11.0, BRANCO);
-        let w = p.diz((Normal, 18.0), 98.0, cy, rotulo, argb(0xf2ffffff));
-        p.diz_ate((Leve, 21.0), 98.0 + w + 12.0, cy, &valor, 200.0, if foco { BRANCO } else { argb(0xd8ffffff) });
-        if vivo { p.alvo_foco(74.0, cy - 17.0, 300.0, 34.0, foco, |ui, i| ui.x360.faixa_alto = Some(i), n); }
+        if foco { verde(p, x + 92.0, 97.0, 244.0, 65.0); brilho(p, x + 92.0, 97.0, 244.0, 65.0, 1.0); }
+        nosso(p, D::Seta, x + 109.8, 114.0, 24.0, if foco { 1.0 } else { 0.85 });
+        p.dash((Dash, 18.67), x + 123.5, 121.2, rotulo, alpha(CLARO, if foco { 1.0 } else { 0.85 }));
+        let valor = p.corta_dash((DashLeve, 25.1), &valor, 230.0);
+        p.dash((DashLeve, 25.1), x + 101.2, 151.4, &valor, alpha(CLARO, if foco { 1.0 } else { 0.8 }));
+        if vivo { p.alvo_foco(x + 92.0, 97.0, 244.0, 65.0, foco, |ui, i| ui.x360.faixa_alto = Some(i), n); }
     }
     p.apagar(de, -24.0 * falta(t, 0.24, 0.04), 0.0, sai((t - 0.04) / 0.24));
 
-    /* à direita: o nome da página, quantos são e o jogo em foco */
+    /* à direita: o nome da página, e em que jogo se está */
     let de = p.marca();
-    let direita = 1280.0 - 78.0;
-    let titulo = match e.faixa_nome { TODOS => "meus jogos", FAVORITOS => "meus pins", RECENTES => "recentes", outro => outro };
-    p.na_direita((Leve, 30.0), direita, 62.0, titulo, BRANCO);
+    const DIREITA: f32 = 1183.0;
+    let titulo = match e.faixa_nome { TODOS => "Meus jogos", FAVORITOS => "Meus pins", RECENTES => "Recentes", outro => outro };
+    p.dash_na_direita((Dash, 34.1), DIREITA, 113.2, titulo, CLARO);
     let n = e.faixa_itens.len();
     let conta = if n == 0 { "nenhum".to_string() } else { format!("{} de {n}", e.faixa_sel + 1) };
-    p.na_direita((Normal, 18.0), direita, 92.0, &conta, argb(0xe8ffffff));
+    p.dash_na_direita((Dash, 18.4), DIREITA, 142.0, &conta, CLARO);
     p.apagar(de, 42.0 * falta(t, 0.26, 0.06), 0.0, sai((t - 0.06) / 0.26));
 
     /* os cartões */
     let de = p.marca();
     if n == 0 {
         let frase = if e.faixa_nome == FAVORITOS { "Nenhum jogo favorito ainda. Na página de um jogo, escolha Favoritar e ele aparece aqui." } else { "Nenhum jogo aqui ainda." };
-        p.diz((Leve, 25.0), CARTAO_X + 5.0, 300.0, frase, BRANCO);
+        for (k, li) in p.quebra_dash((DashLeve, 27.4), frase, 900.0, 3).iter().enumerate() { p.dash((DashLeve, 27.4), 101.2, 338.1 + 38.0 * k as f32, li, CLARO); }
     }
     let pos = e.faixa_pos.v();
-    let visivel = |k: usize| { let x = CARTAO_X + (k as f32 - pos) * CARTAO_PASSO; (x > ini - 190.0 && x < fim).then_some(x) };
     let meio = pos.max(0.0) as usize;
-    for k in meio.saturating_sub(8)..(meio + 16).min(n) {
-        let Some(x) = visivel(k) else { continue };
+    let foco = Some(e.faixa_sel).filter(|&k| e.faixa_alto.is_none() && k < n);
+    // O em foco por último: ele cresce por cima dos vizinhos.
+    for k in (meio.saturating_sub(8)..(meio + 16).min(n)).filter(|&k| Some(k) != foco).chain(foco) {
+        let x = CARTAO_X + (k as f32 - pos) * CARTAO_PASSO;
+        if x <= ini - CARTAO_W || x >= fim { continue; }
         let g = e.faixa_itens[k] as usize;
         if g >= lib.len() { continue; }
-        let foco = k == e.faixa_sel && e.faixa_alto.is_none();
-        if foco {
-            p.sombra(x, CARTAO_Y, 188.0, 327.0, 5.0, 14.0, 0.4);
-            verde(p, x - 4.0, CARTAO_Y - 4.0, 196.0, 335.0);
-        }
-        p.ret(x, CARTAO_Y, 188.0, 327.0, 0.0, argb(0xfff4f4f4));
-        p.capa(lib, g, x + 6.0, CARTAO_Y + 5.0, 176.0, 238.0);
-        let mut y = CARTAO_Y + 327.0 - 75.0 + 6.0;
-        for li in p.quebra((Meia, 17.0), lib.title(g), 162.0, 2) {
-            p.diz_ate((Meia, 17.0), x + 13.0, y + 9.0, &li, 166.0, argb(0xff555555));
-            y += 18.0;
-        }
-        let sub = if let Some(p) = lib.vindo(g) { format!("Baixando · {p}%") } else if lib.minutes[g] > 0 { tempo(lib.minutes[g]) } else if lib.instalado(g) { "Pronto para jogar".into() } else { "Não instalado".into() };
-        p.diz_ate((Normal, 14.0), x + 13.0, CARTAO_Y + 327.0 - 15.0, &sub, 166.0, argb(0xff777777));
-        if let Some(q) = lib.vindo(g) {
-            p.ret(x + 6.0, CARTAO_Y + 243.0, 176.0, 5.0, 0.0, argb(0xffc8c8c8));
-            p.ret(x + 6.0, CARTAO_Y + 243.0, 176.0 * q as f32 / 100.0, 5.0, 0.0, argb(0xff5aa213));
-        }
+        cartao(p, lib, g, x, foco == Some(k), 0.0);
         if vivo {
-            p.alvo_foco(x, CARTAO_Y, 188.0, 327.0, foco, |ui, i| {
+            p.alvo_foco(x, CARTAO_Y, CARTAO_W, CARTAO_H, foco == Some(k), |ui, i| {
                 let e = &mut ui.x360;
                 (e.faixa_alto, e.faixa_sel, e.faixa_jogo) = (None, i, e.faixa_itens.get(i).copied().unwrap_or(u32::MAX));
             }, k);
@@ -1201,12 +1333,54 @@ fn faixa(p: &mut Pano, lib: &Library, vivo: bool) {
 
     if vivo {
         let de = p.marca();
-        let mut v = vec![(Button::Accept, "Selecionar"), (Button::Back, "Voltar")];
-        if n > 0 && e.faixa_alto.is_none() { v.push((Button::Alternate, "Jogar")); }
+        let mut v = vec![(Button::Accept, if e.faixa_alto.is_some() { "Trocar" } else { "Selecionar" }), (Button::Back, "Voltar")];
+        if foco.is_some() { v.push((Button::Alternate, "Jogar")); }
         v.extend([(Button::LeftShoulder, ""), (Button::RightShoulder, "Mostrar"), (Button::LeftTrigger, ""), (Button::RightTrigger, "Rolar rápido")]);
-        p.dicas(CARTAO_X, 720.0 - 34.0 - 9.0, 18.0, 15.0, 13.0, BRANCO, &v);
+        dicas(p, &v);
         p.apagar(de, 0.0, 28.0 * falta(t, 0.21, 0.145), sai((t - 0.145) / 0.21));
     }
+}
+
+/// O que o cartão diz de um jogo do Catálogo: a nota, quando a ordem é por ela, e o preço.
+fn da_loja(ui: &UiState, lib: &Library, g: usize) -> String {
+    let nota = match lib.selo[g] { 0 => String::new(), n if ui.ordem_catalogo == crate::listas::Ordem::Avaliacoes => format!("{n}%"), n => format!("Nota {n}") };
+    let preco = crate::precos::valendo(&ui.precos, lib.appid[g]).map_or_else(String::new, |p| if p.desconto.is_empty() { p.agora.clone() } else { format!("{} ({})", p.agora, p.desconto) });
+    let junto = [nota, preco].into_iter().filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" · ");
+    if junto.is_empty() { "No catálogo".into() } else { junto }
+}
+
+/// O cartão de um jogo: a capa, o nome, como ele está logo abaixo e, no canto, o controle de quem
+/// já dá para jogar. `filme`: quanto do vídeo da loja já cobre a capa.
+pub(crate) fn cartao(p: &mut Pano, lib: &Library, g: usize, x: f32, foco: bool, filme: f32) {
+    const PAPEL: Color = argb(0xffeaeaea);
+    const TINTA: Color = argb(0xff333333);
+    const CINZA: Color = argb(0xff6b6b6b);
+    if foco {
+        (p.px, p.py, p.e) = (x + CARTAO_W * 0.5, CARTAO_Y + CARTAO_H * 0.5, 1.08);
+        p.sombra_do_foco(x, CARTAO_Y, CARTAO_W, CARTAO_H, 1.0);
+    }
+    p.ret(x, CARTAO_Y, CARTAO_W, CARTAO_H, 0.0, PAPEL);
+    p.capa(lib, g, x + 9.4, CARTAO_Y + 9.4, 204.6, 279.7);
+    if filme > 0.0 {
+        let r = [p.x(x + 9.4), p.y(CARTAO_Y + 9.4), p.l(204.6), p.l(279.7)];
+        p.t.list.media(r[0], r[1], r[2], r[3], filme, 0.5, 0.0);
+    }
+    let nome = p.quebra_dash(LEGENDA, lib.title(g), CARTAO_W - 16.0, 2);
+    for (n, li) in nome.iter().enumerate() {
+        p.dash(LEGENDA, x + 8.2, 494.1 + LEG_LINHA * n as f32, li, TINTA);
+    }
+    let vindo = lib.vindo(g);
+    let sub = if let Some(q) = vindo { format!("Baixando · {q}%") } else if lib.minutes[g] > 0 { tempo(lib.minutes[g]) } else if lib.instalado(g) { "Pronto para jogar".into() }
+        else if lib.source[g] == crate::library::Source::Catalogue { da_loja(p.ui(), lib, g) } else { "Não instalado".into() };
+    let sub = p.corta_dash(LEGENDA, &sub, CARTAO_W - 16.0);
+    p.dash(LEGENDA, x + 8.2, 494.1 + LEG_LINHA * nome.len() as f32 + 1.0, &sub, CINZA);
+    if lib.instalado(g) { nosso(p, D::ControleCinza, x + 203.0, 561.5, 37.0, 1.0); }
+    if lib.favorite[g] { p.glifo(icon::HEART_FILL, x + if lib.instalado(g) { 168.0 } else { 203.0 }, 561.5, 18.0, CINZA); }
+    if let Some(q) = vindo {
+        p.ret(x + 9.4, CARTAO_Y + 284.1, 204.6, 5.0, 0.0, argb(0xffc8c8c8));
+        p.ret(x + 9.4, CARTAO_Y + 284.1, 204.6 * q as f32 / 100.0, 5.0, 0.0, VERDE);
+    }
+    p.e = 1.0;
 }
 
 /* ---------------- os fundos ---------------- */
@@ -1514,14 +1688,15 @@ pub fn guia(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library, ui
     });
 }
 
-/// As medidas do guia, na régua de 1280×720.
+/// As medidas do guia, na régua de 1280×720, tiradas de uma captura direta do console em 1080p.
+/// É a da dash de 2010: do guia de 2012 não há captura boa, e a armação dele é a mesma.
 mod medidas {
     use crate::pano360::Fam;
-    pub const X: f32 = 363.0;
-    pub const Y: f32 = 204.0;
-    pub const W: f32 = 554.0;
-    pub const H: f32 = 315.0;
-    pub const FAIXA: f32 = 64.0;
+    pub const X: f32 = 365.2;
+    pub const Y: f32 = 202.2;
+    pub const W: f32 = 548.6;
+    pub const H: f32 = 315.8;
+    pub const FAIXA: f32 = 62.8;
     pub const FECHADA: f32 = 45.0;
     pub const LINHA: f32 = 42.0;
     pub const TEXTO: (Fam, f32) = (Fam::Normal, 23.5);
@@ -1567,13 +1742,13 @@ fn painel_do_guia(p: &mut Pano, lib: &Library) {
 
     /* o alto: o nome, a foto no meio, o controle e a hora */
     let claro = argb(0xffe8eaeb);
-    p.solto((Normal, 24.0), X, Y - 28.0, "Guia Xbox", claro);
-    foto(p, 616.0, Y - 56.0, 48.0);
-    p.solto_na_direita((Normal, 22.0), X + W, Y - 15.0, &ui.console_clock, claro);
-    p.desenho(pano360::ANEL, X + W - 11.0, Y - 42.0, 34.0, argb(0xffa9aeb0));
-    p.desenho(pano360::ANEL_ACESO, X + W - 11.0, Y - 42.0, 34.0, argb(0xff8fdc1e));
+    p.solto((Normal, 24.0), X, Y - 31.0, "Guia Xbox", claro);
+    foto(p, 616.0, Y - 54.9, 48.0);
+    p.solto_na_direita((Normal, 22.0), X + W, Y - 16.2, &ui.console_clock, claro);
+    p.desenho(pano360::ANEL, X + W - 12.5, Y - 43.5, 34.0, argb(0xffa9aeb0));
+    p.desenho(pano360::ANEL_ACESO, X + W - 12.5, Y - 43.5, 34.0, argb(0xff8fdc1e));
     if let Some(b) = ui.controle_bateria {
-        let (x, y) = (X + W - 60.0, Y - 48.0);
+        let (x, y) = (X + W - 61.5, Y - 49.5);
         p.borda(x, y, 26.0, 12.0, 2.0, NADA, claro, 1.5);
         p.ret(x + 26.0, y + 3.5, 2.5, 5.0, 0.0, claro);
         for n in 0..4 {
@@ -1652,7 +1827,7 @@ fn painel_do_guia(p: &mut Pano, lib: &Library) {
     if abre <= 0.0 { faixas_fechadas(p, aba, 0.0, t); }
 
     /* o rodapé, alinhado com a faixa clara */
-    p.dicas_soltas(X, Y + H + 23.0, 19.0, 19.0, 17.0, claro, &[(Button::Accept, "Selecionar"), (Button::Back, "Voltar"),
+    p.dicas_soltas(X, Y + H + 20.8, 21.4, 19.0, 15.5, claro, &[(Button::Accept, "Selecionar"), (Button::Back, "Voltar"),
         (Button::Alternate, if ui.gamertag.is_some() { "Sair" } else { "Entrar" }), (Button::Search, "Início do Xbox")]);
     let recado = [&ui.audio.message, &ui.console.message, &ui.capture.message].into_iter().find(|m| !m.is_empty());
     if let Some(m) = recado { p.diz_ate((Normal, 17.0), X, Y + H + 56.0, m, W, AMARELO); }
@@ -1812,17 +1987,14 @@ fn andar_na_galeria(ui: &mut UiState, passo: i32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn ficha(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Library, jogo: usize, ui: &UiState, w: f32, h: f32) {
-    let pagina = list.mark();
-    let aba = ui.motion.detail_tab.get(ui.detail_tab as f32).clamp(0.0, 1.0);
+pub fn ficha(list: &mut QuadList, _: &Theme, atlas: &Atlas, fonts: &Fonts, lib: &Library, jogo: usize, ui: &UiState, w: f32, h: f32) {
+    // As conquistas, os ajustes e o baixar são telas do painel do console (`m360_painel`), que
+    // toma a tela inteira: na volta delas a página já está pronta, sem restos por cima.
     list.cores_exatas(|list| {
         let p = &mut Pano::novo(list, atlas, fonts, ui, w, h);
         fundo_da_ficha(p, lib, jogo);
-        let de = p.marca();
-        corpo_da_ficha(p, lib, jogo, aba < 0.5);
-        if aba > 0.0 { p.apagar(de, 0.0, 0.0, 1.0 - aba); }
+        corpo_da_ficha(p, lib, jogo, true);
     });
-    conquistas_da_ficha(list, theme, atlas, fonts, lib, jogo, ui, w, h, aba, pagina);
 }
 
 /// O que vem por cima da página do jogo: as conquistas, e as folhas de ajuste e de baixar.
@@ -1910,17 +2082,21 @@ fn corpo_da_ficha(p: &mut Pano, lib: &Library, jogo: usize, vivo: bool) {
 
     /* as abas e o nome */
     let de = p.marca();
-    let mut x = 152.0;
+    let mut x = 153.1;
     for (k, parte) in partes(ui).into_iter().enumerate() {
-        let l = if parte == e.parte { (Meia, 32.0) } else { (Leve, 32.0) };
-        let w = p.diz(l, x, 122.0 + 21.0, nome_da_parte(parte), if parte == e.parte { BRANCO } else { argb(0x88ffffff) });
-        if vivo { p.alvo_agir(x - 8.0, 120.0, w + 16.0, 46.0, trocar_parte, k); }
-        x += w + 48.0;
+        // As mesmas letras e lugares das abas do Início: a apagada no meio do lugar da acesa.
+        let (l, nome) = (letra_da_aba(parte == e.parte), nome_da_parte(parte));
+        let w = p.mede_dash(letra_da_aba(true), nome);
+        if parte == e.parte { p.dash_com_sombra(l, x, 151.8, nome, CLARO, 0.3); }
+        else { p.dash(l, x - 0.8 + (w - p.mede_dash(l, nome)) * 0.5, 151.3, nome, alpha(BRANCO, 0.45)); }
+        if vivo { p.alvo_agir(x - 8.0, 118.0, w + 16.0, 44.0, trocar_parte, k); }
+        x += w + 36.0;
     }
     p.apagar(de, -42.0 * falta(t, 0.27, 0.055), 0.0, sai((t - 0.055) / 0.27));
     let de = p.marca();
-    let titulo = p.corta((Leve, 34.0), lib.title(jogo), 620.0);
-    p.na_direita((Leve, 34.0), 1280.0 - 118.0, 70.0, &titulo, BRANCO);
+    // O nome no lugar do "My Games" da faixa.
+    let titulo = p.corta_dash((Dash, 34.1), lib.title(jogo), 900.0);
+    p.dash_na_direita((Dash, 34.1), 1183.0, 91.2, &titulo, CLARO);
     p.apagar(de, 48.0 * falta(t, 0.28, 0.08), 0.0, sai((t - 0.08) / 0.28));
 
     let de = p.marca();
@@ -1939,39 +2115,55 @@ fn corpo_da_ficha(p: &mut Pano, lib: &Library, jogo: usize, vivo: bool) {
         let mut v = vec![(Button::Accept, "Selecionar"), (Button::Back, "Voltar"), (Button::LeftShoulder, ""), (Button::RightShoulder, "Abas")];
         if e.parte == Parte::Detalhes { v.remove(0); }
         if e.parte == Parte::Galeria { v[0].1 = "Tela inteira"; }
-        p.dicas(95.0, 720.0 - 38.0 - 10.0, 20.0, 16.0, 14.0, BRANCO, &v);
+        dicas(p, &v);
         p.apagar(de, 0.0, 26.0 * falta(t, 0.21, 0.19), sai((t - 0.19) / 0.21));
     }
 }
+
+/// Uma linha da página do jogo na letra da dash, cortada em `max`, com o meio em `cy`.
+fn escreve(p: &mut Pano, l: pano360::Letra, x: f32, cy: f32, t: &str, max: f32, cor: Color) -> f32 {
+    let t = p.corta_dash(l, t, max);
+    p.dash(l, x, cy + l.1 * 0.36, &t, cor)
+}
+
+/// Um texto em várias linhas de `lh`, a partir de `y`. Devolve onde ele acaba.
+#[allow(clippy::too_many_arguments)]
+fn corrido(p: &mut Pano, l: pano360::Letra, x: f32, y: f32, t: &str, larg: f32, lh: f32, max: usize, cor: Color) -> f32 {
+    let linhas = p.quebra_dash(l, t, larg, max);
+    for (n, li) in linhas.iter().enumerate() { p.dash(l, x, y + lh * n as f32 + l.1, li, cor); }
+    y + lh * linhas.len() as f32
+}
+
+const TEXTO_MENOR: pano360::Letra = (Dash, 18.4);
+const TEXTO_MAIOR: pano360::Letra = (Dash, 24.4);
 
 fn visao_geral(p: &mut Pano, lib: &Library, jogo: usize, vivo: bool) {
     let ui = p.ui();
     let e = &ui.x360;
     let info = ui.detail_info.as_ref();
+    const LARGO: f32 = 163.0;
+    const ALTO: f32 = 98.0;
     let (gx, gy) = (160.0, 184.0);
 
     /* a arte, no meio */
     let (bx, by, bw, bh) = (gx + 330.0 + 8.0, gy + 8.0, 314.0, 184.0);
-    p.sombra(bx, by, bw, bh, 5.0, 8.0, 0.32);
-    verde(p, bx, by, bw, bh);
-    p.borda(bx, by, bw, bh, 0.0, NADA, argb(0x44000000), 1.0);
-    p.arte(lib, jogo as u32, bx + 8.0, by + 8.0, bw - 16.0, bh - 16.0, 1.0);
+    p.arte(lib, jogo as u32, bx, by - 8.0, bw, bh + 10.0, 1.0);
 
     /* embaixo dela: a nota dos jogadores, o tempo, os gêneros */
     let mut y = by + bh + 22.0;
     if let Some(i) = info.filter(|i| i.reviews_total > 0) {
         let cheias = (i.reviews_pct as f32 / 20.0).round() as usize;
         for k in 0..5 { p.glifo(icon::STAR, bx + 9.0 + 19.0 * k as f32, y, 17.0, if k < cheias { argb(0xff6cc04a) } else { argb(0x55ffffff) }); }
-        p.diz_ate((Normal, 15.0), bx + 104.0, y, &format!("{} avaliações", milhar(i.reviews_total)), 210.0, argb(0xddffffff));
+        escreve(p, TEXTO_MENOR, bx + 104.0, y, &format!("{} avaliações", milhar(i.reviews_total)), 210.0, alpha(CLARO, 0.85));
         y += 25.0;
     }
-    let mut linhas = vec![((Normal, 15.0), if lib.minutes[jogo] > 0 { format!("Jogado: {}", tempo(lib.minutes[jogo])) } else { "Ainda não jogado".into() })];
+    let mut linhas = vec![if lib.minutes[jogo] > 0 { format!("Jogado: {}", tempo(lib.minutes[jogo])) } else { "Ainda não jogado".into() }];
     if let Some(i) = info {
-        if !i.genres.is_empty() { linhas.push(((Normal, 16.0), i.genres.clone())); }
-        match i.controller { 2 => linhas.push(((Normal, 14.0), "Feito para o controle".into())), 1 => linhas.push(((Normal, 14.0), "Controle: suporte parcial".into())), _ => {} }
-        if let Some(d) = i.hltb.first() { linhas.push(((Normal, 14.0), format!("{}: {}", d.0, d.1))); }
+        if !i.genres.is_empty() { linhas.push(i.genres.clone()); }
+        match i.controller { 2 => linhas.push("Feito para o controle".into()), 1 => linhas.push("Controle: suporte parcial".into()), _ => {} }
+        if let Some(d) = i.hltb.first() { linhas.push(format!("{}: {}", d.0, d.1)); }
     }
-    for (l, txt) in linhas { p.diz_ate(l, bx + 1.0, y, &txt, 314.0, BRANCO); y += 24.0; }
+    for txt in linhas { escreve(p, TEXTO_MENOR, bx + 1.0, y, &txt, 314.0, CLARO); y += 24.7; }
 
     /* à direita: a nota da crítica e a ficha */
     let ix = 1280.0 - 94.0 - 310.0;
@@ -1982,16 +2174,16 @@ fn visao_geral(p: &mut Pano, lib: &Library, jogo: usize, vivo: bool) {
         p.no_meio((Meia, 24.0), ix + 27.0, iy + 30.0, &i.metacritic.to_string(), argb(0xff2d2d2d));
         p.no_meio((Normal, 13.0), ix + 27.0, iy + 56.0, "crítica", argb(0xff2d2d2d));
         let frase = if i.meta_frase.is_empty() { "Nota do Metacritic" } else { i.meta_frase.as_str() };
-        p.paragrafo((Normal, 18.0), ix + 68.0, iy + 8.0, frase, 236.0, 25.0, 2, BRANCO);
+        corrido(p, TEXTO_MENOR, ix + 68.0, iy + 8.0, frase, 240.0, 24.7, 2, CLARO);
         iy += 92.0;
     }
     let plataforma = if lib.plataforma[jogo].is_empty() { "PC (Windows)" } else { lib.plataforma[jogo].as_ref() };
     let vazio = String::new();
     let (lanc, dev, publ) = info.map_or((&vazio, &vazio, &vazio), |i| (if i.release.is_empty() { &i.year } else { &i.release }, &i.developers, &i.publishers));
-    for (rotulo, valor, tam) in [("Lançamento", lanc.as_str(), 22.0), ("Desenvolvedora", dev.as_str(), 22.0), ("Distribuidora", publ.as_str(), 18.0), ("Plataforma", plataforma, 18.0)] {
+    for (rotulo, valor) in [("Lançamento", lanc.as_str()), ("Desenvolvedora", dev.as_str()), ("Distribuidora", publ.as_str()), ("Plataforma", plataforma)] {
         if valor.is_empty() { continue; }
-        p.diz((Normal, 18.0), ix, iy + 12.0, rotulo, argb(0xaaffffff));
-        p.diz_ate((Normal, tam), ix, iy + 38.0, valor, 310.0, BRANCO);
+        escreve(p, TEXTO_MENOR, ix, iy + 8.0, rotulo, 310.0, alpha(CLARO, 0.66));
+        escreve(p, TEXTO_MAIOR, ix, iy + 36.0, valor, 310.0, CLARO);
         iy += 66.0;
     }
     p.apagar(de, 58.0 * falta(e.ficha_t, 0.285, 0.145), 0.0, 1.0);
@@ -2001,34 +2193,34 @@ fn visao_geral(p: &mut Pano, lib: &Library, jogo: usize, vivo: bool) {
     let ops = opcoes(ui);
     let foco = e.botao.min(ops.len() - 1);
     for n in (0..ops.len()).filter(|&n| n != foco).chain([foco]) {
-        let (x, y) = (gx + 165.0 * (n % 2) as f32, gy + 100.0 * (n / 2) as f32);
+        // Blocos como os da dash: vão de 4, a legenda a 9 do pé, e o foco 7,5% maior.
+        let (x, y) = (gx + (LARGO + VAO) * (n % 2) as f32, gy + (ALTO + VAO) * (n / 2) as f32);
         let (b, antes, t) = e.botao_t;
         let c = if !vivo { 0.0 } else if n == foco { if b == n { sai(t / 0.145) } else { 1.0 } } else if n == antes { 1.0 - sai(t / 0.12) } else { 0.0 };
-        (p.px, p.py, p.e) = (x + 82.5, y + 50.0, 1.0 + 0.13 * c);
-        if c > 0.0 { p.sombra(x, y, 165.0, 100.0, 5.0, 8.0, 0.32 * c); }
-        verde(p, x, y, 164.0, 99.0);
+        (p.px, p.py, p.e) = (x + LARGO * 0.5, y + ALTO * 0.5, 1.0 + CRESCE * c);
+        if c > 0.0 { p.sombra_do_foco(x, y, LARGO, ALTO, c); }
+        verde(p, x, y, LARGO, ALTO);
         let nome = nome_da_opcao(ui, lib, jogo, ops[n], &a.rotulo);
-        let l = (Leve, 20.0);
-        let linhas = p.quebra(l, &nome, 142.0, 3);
-        let base = y + 100.0 - 17.0 - 13.0;
-        for (k, li) in linhas.iter().enumerate() { p.diz_ate(l, x + 16.0, base - 22.0 * (linhas.len() - 1 - k) as f32, li, 144.0, BRANCO); }
+        let linhas = p.quebra_dash(LEGENDA, &nome, LARGO - 18.0, 3);
+        for (k, li) in linhas.iter().enumerate() { p.dash(LEGENDA, x + 9.5, y + ALTO - 11.0 - LEG_LINHA * (linhas.len() - 1 - k) as f32, li, CLARO); }
         if let (Opcao::Acao(0), Some(f)) = (ops[n], a.fracao) {
-            p.ret(x + 16.0, y + 88.0, 132.0, 4.0, 0.0, argb(0x80000000));
-            p.ret(x + 16.0, y + 88.0, 132.0 * f.clamp(0.0, 1.0), 4.0, 0.0, BRANCO);
+            p.ret(x, y + ALTO - 5.0, LARGO, 5.0, 0.0, argb(0x80000000));
+            p.ret(x, y + ALTO - 5.0, LARGO * f.clamp(0.0, 1.0), 5.0, 0.0, BRANCO);
         }
+        brilho(p, x, y, LARGO, ALTO, c);
         p.e = 1.0;
-        if vivo { p.alvo_foco(x, y, 164.0, 99.0, n == foco, |ui, i| { ui.apagar_armado = false; ui.x360.botao = i; }, n); }
+        if vivo { p.alvo_foco(x, y, LARGO, ALTO, n == foco, |ui, i| { ui.apagar_armado = false; ui.x360.botao = i; }, n); }
     }
 
     /* embaixo dos botões: o preço e o que o principal não diz */
-    let mut y = gy + 100.0 * ops.len().div_ceil(2) as f32 + 26.0;
+    let mut y = gy + (ALTO + VAO) * ops.len().div_ceil(2) as f32 + 24.0;
     let instalado = lib.source[jogo] != Source::Catalogue;
     if let Some(pr) = crate::precos::valendo(&ui.precos, lib.appid[jogo]).filter(|p| !instalado && !p.agora.is_empty()) {
-        let w = p.diz((Meia, 20.0), gx, y, &pr.agora, BRANCO);
-        if !pr.desconto.is_empty() { p.diz((Meia, 20.0), gx + w + 12.0, y, &pr.desconto, argb(0xff6cc04a)); }
+        let w = escreve(p, TEXTO_MAIOR, gx, y, &pr.agora, 200.0, CLARO);
+        if !pr.desconto.is_empty() { escreve(p, TEXTO_MAIOR, gx + w + 12.0, y, &pr.desconto, 110.0, argb(0xff6cc04a)); }
         y += 28.0;
     }
-    if !a.legenda.is_empty() { p.paragrafo((Normal, 15.0), gx, y - 10.0, &a.legenda, 320.0, 20.0, 3, argb(0xddffffff)); }
+    if !a.legenda.is_empty() { corrido(p, TEXTO_MENOR, gx, y - 10.0, &a.legenda, 326.0, 24.7, 3, alpha(CLARO, 0.85)); }
 }
 
 /// 12345 → "12.345".
@@ -2048,12 +2240,12 @@ fn detalhes(p: &mut Pano, lib: &Library, jogo: usize) {
     let vazia = crate::sources::GameInfo::default();
     let i = ui.detail_info.as_ref().unwrap_or(&vazia);
     let coluna = |p: &mut Pano, x: f32, larg: f32, titulo: &str, linhas: &[(&str, String)]| {
-        p.diz((Meia, 19.0), x, y + 12.0, titulo, argb(0xff8fd46a));
+        escreve(p, TEXTO_MAIOR, x, y + 12.0, titulo, larg, argb(0xff8fd46a));
         let mut cy = y + 48.0;
         for (rotulo, valor) in linhas.iter().filter(|l| !l.1.is_empty()) {
-            p.diz((Meia, 19.0), x, cy, rotulo, argb(0xccffffff));
-            cy += 16.0;
-            cy = p.paragrafo((Normal, 20.0), x, cy, valor, larg, 26.0, 2, BRANCO) + 24.0;
+            escreve(p, TEXTO_MENOR, x, cy, rotulo, larg, alpha(CLARO, 0.66));
+            cy += 14.0;
+            cy = corrido(p, (Dash, 20.4), x, cy, valor, larg, 26.0, 2, CLARO) + 24.0;
         }
     };
     let quando = if i.release.is_empty() { i.year.clone() } else { i.release.clone() };
@@ -2065,13 +2257,13 @@ fn detalhes(p: &mut Pano, lib: &Library, jogo: usize) {
 
     /* a descrição, rolando */
     let (dx, larg) = (x + 510.0, 1280.0 - 94.0 - x - 510.0);
-    p.diz((Meia, 19.0), dx, y + 12.0, "descrição", AMARELO);
-    let linhas = p.quebra((Normal, 18.0), if i.description.is_empty() { "Sem descrição." } else { &i.description }, larg, 200);
+    escreve(p, TEXTO_MAIOR, dx, y + 12.0, "descrição", larg, argb(0xff8fd46a));
+    let linhas = p.quebra_dash(TEXTO_MENOR, if i.description.is_empty() { "Sem descrição." } else { &i.description }, larg, 200);
     let cabem = 15usize;
     let fim = linhas.len().saturating_sub(cabem);
     ui.x360.descricao_fim.set(fim);
     let de = ui.x360.descricao.min(fim);
-    for (n, li) in linhas.iter().skip(de).take(cabem).enumerate() { p.diz((Normal, 18.0), dx, y + 46.0 + 26.0 * n as f32, li, BRANCO); }
+    for (n, li) in linhas.iter().skip(de).take(cabem).enumerate() { p.dash(TEXTO_MENOR, dx, y + 52.0 + 26.0 * n as f32, li, CLARO); }
     if fim > 0 {
         let h = 26.0 * cabem as f32;
         p.ret(dx + larg + 14.0, y + 34.0, 3.0, h, 0.0, argb(0x44ffffff));
@@ -2088,12 +2280,13 @@ fn parte_extras(p: &mut Pano, lib: &Library, jogo: usize, vivo: bool) {
         let (x, y) = (228.0 + 404.0 * (n % 2) as f32, 184.0 + 104.0 * (n / 2) as f32);
         if n == foco && vivo {
             (p.px, p.py, p.e) = (x + 200.0, y + 50.0, 1.04);
-            p.sombra(x, y, 400.0, 100.0, 5.0, 10.0, 0.4);
+            p.sombra_do_foco(x, y, 400.0, 100.0, 1.0);
         }
         // O que só informa é cinza; o que abre alguma coisa é verde.
         if v[n].2 == Some(Parte::Extras) { p.ret(x, y, 400.0, 100.0, 0.0, argb(0xff3d4543)); } else { verde(p, x, y, 400.0, 100.0); }
-        p.diz_ate((Leve, 27.0), x + 18.0, y + 36.0, &v[n].0, 364.0, BRANCO);
-        p.diz_ate((Normal, 18.0), x + 18.0, y + 70.0, &v[n].1, 364.0, argb(0xddffffff));
+        escreve(p, (DashLeve, 27.4), x + 18.0, y + 36.0, &v[n].0, 364.0, CLARO);
+        escreve(p, TEXTO_MENOR, x + 18.0, y + 70.0, &v[n].1, 364.0, alpha(CLARO, 0.85));
+        if n == foco && vivo { brilho(p, x, y, 400.0, 100.0, 1.0); }
         p.e = 1.0;
         if vivo { p.alvo_foco(x, y, 400.0, 100.0, n == foco, |ui, i| ui.x360.extra = i, n); }
     }
@@ -2108,10 +2301,10 @@ fn galeria(p: &mut Pano) {
         p.t.list.media(r[0], r[1], r[2], r[3], ui.motion.media_in.ease(0.0, crate::motion::MEDIA_IN), 0.5, 0.0);
     } else {
         let aviso = match ui.media_status { 3 => "Esta imagem não abriu.", _ => "Carregando…" };
-        p.no_meio((Leve, 25.0), x + w * 0.5, y + h * 0.5, aviso, BRANCO);
+        { let meio = p.mede_dash((DashLeve, 27.4), aviso) * 0.5; p.dash((DashLeve, 27.4), x + w * 0.5 - meio, y + h * 0.5 + 9.0, aviso, CLARO); }
     }
     let tipo = if ui.media_has_trailer && ui.media_index == 0 { "trailer" } else { "imagem" };
-    p.na_direita((Normal, 18.0), x + w, y - 16.0, &format!("{tipo} {} de {}", ui.media_index + 1, ui.media_count), argb(0xddffffff));
+    p.dash_na_direita(TEXTO_MENOR, x + w, y - 9.4, &format!("{tipo} {} de {}", ui.media_index + 1, ui.media_count), CLARO);
     for (dx, g) in [(-34.0, '\u{e76b}'), (w + 34.0, icon::CHEVRON)] { p.glifo(g, x + dx, y + h * 0.5, 24.0, argb(0xaaffffff)); }
 }
 
@@ -2154,8 +2347,12 @@ mod tests {
                 }
             }
         }
-        // As medidas do original: o destaque do Início e a vizinha espiando 104 na borda.
-        assert_eq!(blocos(&u, INICIO)[3].r, [411.0, 177.0, 466.0, 263.0]);
+        // As medidas do original: o destaque do Início e a vizinha espiando na borda.
+        assert_eq!(blocos(&u, INICIO)[3].r, [407.0, 181.0, 466.0, 264.0]);
+        // A aba de jogos de 2012: a coluna, quatro artes iguais e os três cartões claros.
+        let b = blocos(&u, JOGOS);
+        assert_eq!((b.len(), b[3].r, b[6].r, b[9].r), (10, [342.0, 181.0, 266.0, 197.0], [612.0, 382.0, 266.0, 197.0], [882.0, 449.0, 234.0, 130.0]));
+        assert!((LADOS[JOGOS].0 + LADOS[JOGOS].1 - 1280.0).abs() < 0.1);
         assert_eq!(LADOS[INICIO].1 + deslize(INICIO, -1.0), ESPIA);
         assert_eq!(LADOS[SOCIAL].0 + deslize(SOCIAL, 1.0), 1280.0 - ESPIA);
         assert_eq!(deslize(JOGOS, 0.0), 0.0);
@@ -2194,7 +2391,7 @@ mod tests {
         assert_eq!(u.x360.aba, INICIO, "a seta segurada para na página nova");
         passo(&mut u, Input { tab_next: true, ..i() }, false, false);
         passo(&mut u, Input { filter_next: true, ..i() }, false, false);
-        assert_eq!(u.x360.aba, VIDEO);
+        assert_eq!(u.x360.aba, JOGOS, "na ordem da dash de 2012");
         passo(&mut u, Input { back: true, ..i() }, false, false);
         assert_eq!(u.x360.aba, INICIO, "o B volta ao Início");
     }
@@ -2241,10 +2438,12 @@ mod tests {
         assert_eq!((jogo_em_foco(&u), u.x360.faixa_sel), (Some(59), 60));
         // No alto: a ordem põe os recentes na frente; "mostrar" passa pelas listas.
         passo(&mut u, Input { up: 1, ..i() }, false, false);
-        assert_eq!((u.x360.faixa_alto, jogo_em_foco(&u)), (Some(1), None));
+        assert_eq!((u.x360.faixa_alto, jogo_em_foco(&u)), (Some(0), None));
+        passo(&mut u, Input { right: 1, ..i() }, false, false);
+        assert_eq!(u.x360.faixa_alto, Some(1), "os dois ficam lado a lado");
         passo(&mut u, Input { accept: true, ..i() }, false, false);
         assert_eq!(&u.x360.faixa_itens[..3], &[9, 4, 500]);
-        passo(&mut u, Input { up: 1, ..i() }, false, false);
+        passo(&mut u, Input { left: 1, ..i() }, false, false);
         passo(&mut u, Input { accept: true, ..i() }, false, false);
         assert_eq!((u.x360.faixa_nome, u.x360.faixa_itens.len()), (FAVORITOS, 3));
         passo(&mut u, Input { back: true, ..i() }, false, false);
@@ -2282,7 +2481,7 @@ mod tests {
         assert!(v[..3].iter().any(|&k| nomes[k] == "Netflix") && v[..3].iter().any(|&k| nomes[k] == "VLC media player"));
         assert_eq!(nomes[m[0]], "Spotify");
         assert_eq!(nomes[a[0]], "Google Chrome");
-        assert!([&v, &m, &a].iter().all(|l| l.len() <= 5 && l.iter().all(|&k| nomes[k] != "Desinstalar Kodi")));
+        assert!([&v, &m, &a].iter().all(|l| l.len() <= 6 && l.iter().all(|&k| nomes[k] != "Desinstalar Kodi")));
     }
 
     /// Cem mil apertos ao acaso no Início, na faixa, no guia e na página do jogo, com as listas,
@@ -2434,17 +2633,21 @@ mod tests {
         let px = fundo_padrao(w, h);
         assert_eq!(px.len(), w * h * 4);
         let de = |x: usize, y: usize| &px[(y * w + x) * 4..][..4];
-        assert!(de(w - 1, 0)[0].abs_diff(67) < 4 && de(w - 1, h - 1)[0].abs_diff(200) < 4, "{:?} {:?}", de(w - 1, 0), de(w - 1, h - 1));
-        let v = verde_diagonal(32);
-        assert!(v[1] > 160 && v[v.len() - 3] < 130 && v.iter().skip(3).step_by(4).all(|&a| a == 255));
+        // O degradê medido na 17559: escuro em cima, claro a dois terços, e meio cinza no pé.
+        for (y, cor) in [(0, 68), (25, 194), (h - 1, 148)] { assert!(de(w - 1, y)[1].abs_diff(cor) < 5, "{y}: {:?}", de(w - 1, y)); }
+        // O claro do foco nasce no canto de cima à esquerda e some antes do outro.
+        let v = brilho_do_foco(32);
+        assert!(v[0] > 60 && v[v.len() - 4] == 0);
         // O véu é multiplicado pelo alfa: nenhum canal passa dele.
         assert!(veu_da_ficha(16).chunks(4).all(|p| p[..3].iter().all(|&c| c <= p[3])));
         assert_eq!(milhar(1_234_567), "1.234.567");
     }
 
     #[test]
-    fn todo_desenho_dos_blocos_esta_no_atlas() {
-        for o in ICOS.iter().filter(|o| o.glifo != ' ') { assert!(pano360::ICONES.contains(&o.glifo), "{}", o.arquivo); }
-        assert!(pano360::ICONES.contains(&glifo_de(Ico::Relogio)));
+    fn todo_bloco_tem_um_desenho_nosso() {
+        // Só a arte dos avatares não tem um: sem o pacote, o lugar dela fica com o texto.
+        assert_eq!(ICOS.iter().filter(|o| o.nosso.is_none()).count(), 1);
+        let n = m360_icones::TODOS.len();
+        for (k, d) in m360_icones::TODOS.iter().enumerate() { assert_eq!(*d as usize, k, "a ordem dos {n}"); }
     }
 }

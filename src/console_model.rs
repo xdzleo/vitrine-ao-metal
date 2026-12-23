@@ -537,10 +537,12 @@ impl State {
                 }
             }
             Page::Confirm(action) => {
-                if input.left > 0 {
+                // No Metro as duas respostas ficam uma embaixo da outra.
+                let lista = crate::temas::atual() == crate::temas::Tema::Xbox360;
+                if input.left > 0 || lista && input.up > 0 {
                     self.confirm_yes = false;
                 }
-                if input.right > 0 {
+                if input.right > 0 || lista && input.down > 0 {
                     self.confirm_yes = true;
                 }
                 if input.accept {

@@ -754,6 +754,11 @@ pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui
         }
     }
 
+    folhas(list, atlas, fonts, ui, l, f, height);
+}
+
+/// A folha aberta por cima da lista: os ajustes do port, de onde baixar, ou a confirmação.
+pub(crate) fn folhas(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts, ui: &UiState, l: &Linha, f: Frame, height: f32) {
     if let Some(folha) = ui.recomp_ajustes.as_ref() {
         folha_ajustes(list, atlas, fonts, folha, f, height);
     } else if ui.recomp_baixar && !ui.recomp_ofertas.is_empty() {

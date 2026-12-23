@@ -93,6 +93,7 @@ pub const CASCADE_MAX: f32 = 14.0;
 pub fn grid(width: f32, height: f32, count: usize) -> Grid {
     if crate::temas::atual() == crate::temas::Tema::Ps5ish { return crate::ps5ish::grade(width, height, count); }
     if crate::temas::atual() == crate::temas::Tema::Xbox { return crate::xboxish::grade(width, height, count); }
+    if crate::temas::atual() == crate::temas::Tema::Xbox360 { return crate::m360_biblioteca::grade(width, height, count); }
     grade_da_tungsten(width, height, count)
 }
 

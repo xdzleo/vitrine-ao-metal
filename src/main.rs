@@ -166,6 +166,11 @@ mod ps5ish;
 mod ps5ish_folha;
 mod xboxish;
 mod x360;
+mod m360_biblioteca;
+mod m360_icones;
+mod m360_painel;
+mod m360_teclado;
+mod m360_troca;
 mod x360_paginas;
 mod pano360;
 mod dash360;
@@ -658,12 +663,15 @@ fn no_360(ui: &layout::UiState, sound: Option<&sound::Sound>) -> bool {
 }
 
 /// O som de um gesto no tema de agora: o do Series, ou o do 360. `antes` e `agora`: a tela.
-fn som_do_tema(engine: &sound::Sound, ui: &layout::UiState, som: sons_xbox::Som, antes: &sons_xbox::Retrato, agora: &sons_xbox::Retrato, guia_antes: bool) {
+fn som_do_tema(engine: &sound::Sound, ui: &layout::UiState, som: sons_xbox::Som, antes: &sons_xbox::Retrato, agora: &sons_xbox::Retrato, (guia_antes, ajustes_antes): (bool, bool)) {
     if !ui.tema.do_360() { engine.tocar_console(som); return; }
     let abas = match (antes.aba, agora.aba) { (Some((fa, a)), Some((fb, b))) if fa == fb && a != b => Some((a, b)), _ => None };
-    if let Some((amostras, volume)) = dashx::toque(ui.tema, som, (guia_antes, dash360::no_guia(ui)), abas).and_then(|t| dashx::amostras(ui.tema, t)) {
-        engine.tocar_amostras(amostras, volume);
-    }
+    let onde = dashx::Onde { guia: (guia_antes, dash360::no_guia(ui)), abas, pagina: antes.pagina != agora.pagina, ajustes: ajustes_antes && ui.screen == layout::Screen::Settings };
+    if let Some(t) = dashx::toque(ui.tema, som, onde) { tocar_no_360(engine, ui, t); }
+}
+
+fn tocar_no_360(engine: &sound::Sound, ui: &layout::UiState, t: dashx::Toque) {
+    if let Some((amostras, volume)) = dashx::amostras(ui.tema, t) { engine.tocar_amostras(amostras, volume); }
 }
 
 /// Um aviso da casa (um download pronto, o do Firewall): no tema Xbox, o som de notificação.
@@ -4636,8 +4644,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let intro_de_fora = if quer_abertura { intro_da_foto.or_else(|| pacote_tema::intro(ui.tema)) } else { None };
     if intro_de_fora.is_some() || !quer_abertura { ps5ish::pular_abertura(&mut ui); }
     let no_ps5 = ui.tema == temas::Tema::Ps5ish;
+    let corte = pacote_tema::corte(ui.tema, intro_de_fora.as_deref());
     let mut abertura = abertura::Abertura::nova(quer_abertura && (!no_ps5 || intro_de_fora.is_some()))
-        .do_xbox(ui.tema.estilo_xbox()).com_video(intro_de_fora, no_ps5);
+        .do_xbox(ui.tema.estilo_xbox()).com_video(intro_de_fora, no_ps5, corte);
     ui.pacote = pacote_tema::resumo(ui.tema);
     if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(ui.tema)); }
     let (pacote_tx, pacote_rx) = std::sync::mpsc::channel::<(temas::Tema, Result<String, String>)>();
@@ -4648,7 +4657,12 @@ unsafe fn run() -> windows::core::Result<()> {
     // Os do tema Xbox (ver `sons_xbox.rs`): a tela no último som decidido, e o que se apertou desde então.
     let mut som_retrato: Option<sons_xbox::Retrato> = None;
     let mut som_gestos = sons_xbox::Gestos::default();
-    let mut som_guia = false;
+    // Se o guia e as Configurações estavam abertos, no último som decidido.
+    let mut som_guia = (false, false);
+    // Nos do 360: quantas letras havia no teclado, quantas já soaram, e a dash por aparecer.
+    let mut som_escrito: Option<usize> = None;
+    let mut som_teclas = 0usize;
+    let mut som_entrada = (ui.tema == temas::Tema::Xbox360 && shot.is_none() && dashx::com_sons(ui.tema)).then(Instant::now);
     let mut som_a_vista = Instant::now();
     let mut som_banner: Option<Instant> = None;
     let mut som_no_grupo = Instant::now();
@@ -4939,7 +4953,8 @@ unsafe fn run() -> windows::core::Result<()> {
          * e o painel que ele abre só existe no fim da volta. Aqui já se vê o resultado inteiro
          * do gesto, e um gesto dá um som só, como no console. */
         if ui.tema == temas::Tema::Xbox || ui.notificacao.do_xbox() { sons_xbox::carregar(); }
-        if ui.tema.do_360() && shot.is_none() { dashx::carregar_sons(ui.tema); }
+        if ui.tema.do_360() && shot.is_none() { dashx::carregar_sons(ui.tema, !background_test && !console_test); }
+        if shot.is_none() && !background_test && !console_test { pacote_tema::buscar_original(ui.tema); }
         if (no_console(&ui, sound.as_ref()) || no_360(&ui, sound.as_ref())) && shot.is_none() {
             let agora = xboxish::ouvido(&ui);
             let g = std::mem::take(&mut som_gestos);
@@ -4951,12 +4966,28 @@ unsafe fn run() -> windows::core::Result<()> {
                 som_retrato = None;
             }
             if let (Some(antes), Some(engine)) = (som_retrato.replace(agora), sound.as_ref()) {
-                if let Some(som) = sons_xbox::decidir(&antes, &agora, g) {
+                // Cada letra escrita ou apagada tem o som dela, no lugar do de confirmar.
+                let escrito = ui.keyboard.as_ref().filter(|_| ui.tema.do_360()).map(|k| layout::typing_text(&ui, k.target).chars().count());
+                let tecla = match (std::mem::replace(&mut som_escrito, escrito), escrito) {
+                    (Some(a), Some(b)) if b > a => { som_teclas += 1; Some(dashx::tecla(som_teclas - 1)) }
+                    (Some(a), Some(b)) if b < a => Some(dashx::Toque::Apagar),
+                    _ => None,
+                };
+                if let Some(t) = tecla {
+                    if background_test { eprintln!("som: {t:?}"); } else { tocar_no_360(engine, &ui, t); }
+                } else if let Some(som) = sons_xbox::decidir(&antes, &agora, g) {
                     // O teste escondido só anota: não faz barulho no PC de ninguém.
                     if background_test { eprintln!("som: {som:?}"); } else { som_do_tema(engine, &ui, som, &antes, &agora, som_guia); }
                 }
             }
-            som_guia = dash360::no_guia(&ui);
+            som_guia = (dash360::no_guia(&ui), ui.screen == layout::Screen::Settings);
+            // A dash aparece: depois da abertura, ou assim que os sons estão lidos.
+            if som_entrada.is_some() && !abertura.ativa() {
+                som_entrada = None;
+                if let Some(engine) = sound.as_ref().filter(|_| VISIVEL.with(std::cell::Cell::get) && ui.tema == temas::Tema::Xbox360) {
+                    if background_test { eprintln!("som: Entrada"); } else { tocar_no_360(engine, &ui, dashx::Toque::Entrada); }
+                }
+            }
             let banner = ui.social.banner.as_ref().map(|b| b.2);
             if banner.is_some() && banner != som_banner {
                 if let Some(engine) = sound.as_ref() { som_do_tema(engine, &ui, sons_xbox::Som::Mensagem, &agora, &agora, som_guia); }
@@ -6757,6 +6788,11 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         // A abertura anima a cada quadro até sumir.
         if abertura.ativa() { dirty = true; ui.blades.de_novo(); }
+        // Os sons do 360 são lidos ao lado: a volta continua até o da entrada sair.
+        if let Some(desde) = som_entrada {
+            dirty = true;
+            if abertura.ativa() { som_entrada = Some(Instant::now()); } else if desde.elapsed().as_secs() >= 10 { som_entrada = None; }
+        }
         // Um botão esperando a vez: o laço não dorme com ele na mão.
         if adiado.is_some() { dirty = true; }
         if !dirty {
@@ -7894,6 +7930,8 @@ unsafe fn run() -> windows::core::Result<()> {
             pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
         }
         if ui.screen==layout::Screen::SystemPanel&&ui.keyboard.is_none(){
+            // No Metro a pergunta é uma lista: o "não" em cima e o "sim" embaixo.
+            if ui.tema==temas::Tema::Xbox360&&ui.system.pergunta(){pending.left+=pending.up;pending.right+=pending.down;}
             if let Some(work)=ui.system.update_confirmation{
                 if pending.left>0{ui.system.approve=false;}if pending.right>0{ui.system.approve=true;}
                 if pending.back{ui.system.update_confirmation=None;}
@@ -10318,6 +10356,8 @@ unsafe fn run() -> windows::core::Result<()> {
                         .chain(ui.xbox_grupos.iter().flat_map(|g| g.1.iter().copied()).filter(|&i| (i as usize) < lib.len() && lib.cover_key(i as usize).is_empty())).collect(),
                     layout::Screen::Library if xboxish::na_casa(&ui) => xboxish::capas_da_loja(&ui),
                     layout::Screen::Library if ui.source_filter != recomp_screen::ABA && ui.tema == temas::Tema::Xbox => visible[xboxish::grade_perto(&ui, width as f32, height as f32, visible.len())].to_vec(),
+                    // A faixa do Metro mostra a capa de pé, que já está na outra conta.
+                    layout::Screen::Library if ui.tema == temas::Tema::Xbox360 => Vec::new(),
                     layout::Screen::Library if ui.source_filter != recomp_screen::ABA => visible[ps5ish::grade_perto(&ui, width as f32, height as f32, visible.len())].to_vec(),
                     layout::Screen::Detail => visible.get(ui.detail).copied().into_iter().collect(),
                     // A visão geral do perfil: os mais jogados e os últimos.
@@ -13123,7 +13163,7 @@ fn apply_input(
             // Três colunas: uma fileira tem três conquistas. Para na última janela cheia,
             // a mesma em que o desenho para de rolar.
             // (No PS5 é uma por linha, e o foco anda nelas.)
-            let fim = ui.achievements.len().div_ceil(if ui.tema == temas::Tema::Ps5ish { 1 } else { 3 }).saturating_sub(ui.achievement_rows_fit.get().max(1));
+            let fim = ui.achievements.len().div_ceil(if matches!(ui.tema, temas::Tema::Ps5ish | temas::Tema::Xbox360) { 1 } else { 3 }).saturating_sub(ui.achievement_rows_fit.get().max(1));
             ui.achievement_row = ui.achievement_row.min(fim).saturating_add(pending.down as usize)
                 .saturating_sub(pending.up as usize)
                 .min(fim);
@@ -13194,7 +13234,7 @@ fn apply_input(
     {
         let colunas = (grid.columns as usize).max(1);
         // A lista da loja mostra uma fileira e pouco: a página dela vale quatro.
-        let fileiras = ((grid.height / grid.cell_h.max(1.0)).floor() as usize).max(if xboxish::na_loja(ui) { 4 } else { 1 });
+        let fileiras = ((grid.height / grid.cell_h.max(1.0)).floor() as usize).max(if xboxish::na_loja(ui) { 4 } else if ui.tema == temas::Tema::Xbox360 { 10 } else { 1 });
         let salto = colunas * fileiras * pagina.unsigned_abs() as usize;
         ui.selected = if pagina > 0 {
             (ui.selected + salto).min(visible.len() - 1)
@@ -13278,8 +13318,8 @@ fn apply_input(
         return;
     }
     if ui.screen == layout::Screen::Downloads {
-        // No PS5 esta tela não tem cabeçalho para onde subir.
-        let tem_alto = ui.tema != temas::Tema::Ps5ish;
+        // No PS5 e no Metro esta tela não tem cabeçalho para onde subir.
+        let tem_alto = !matches!(ui.tema, temas::Tema::Ps5ish | temas::Tema::Xbox360);
         /* SEM CONTA E SEM FILA, a tela é a de entrada, e os três botões dela
          * são os únicos que respondem. */
         if !ui.debrid_ok && ui.downloads.is_empty() {
@@ -13376,6 +13416,12 @@ fn apply_input(
 
     let columns = grid.columns as usize;
     let count = visible.len();
+    // No Metro os jogos ficam numa fileira só: para cima estão as abas, e embaixo não há nada.
+    let faixa = ui.tema == temas::Tema::Xbox360;
+    if faixa && pending.up > 0 {
+        ui.focus = Focus::Sources(ui.source_filter);
+        return;
+    }
     // Direcional, teclado ou roda: o foco volta a ser do console, no meio da grade.
     if pending.up + pending.down + pending.left + pending.right > 0 || pending.wheel != 0.0 {
         ui.foco_do_mouse = false;
@@ -13407,7 +13453,7 @@ fn apply_input(
      *
      * Descer agora vai para o item mais próximo abaixo, e quando não há um
      * exatamente abaixo, vai para o último. É o que qualquer grade faz. */
-    for _ in 0..pending.down {
+    for _ in 0..if faixa { 0 } else { pending.down } {
         ui.selected = grid_down(ui.selected, columns, count);
     }
 
@@ -13464,6 +13510,10 @@ fn apply_input(
      * vizinha que chegou ali. Só se ajusta ao que a lista ainda permite rolar. */
     if ui.foco_do_mouse {
         ui.scroll = ui.scroll.clamp(0.0, grid.max_scroll());
+        return;
+    }
+    if faixa {
+        ui.scroll = m360_biblioteca::rolagem(ui.scroll, ui.selected, &grid);
         return;
     }
     let row = (ui.selected / columns) as f32;

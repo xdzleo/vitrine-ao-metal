@@ -120,11 +120,13 @@ pub struct Abertura {
     video: Option<std::path::PathBuf>,
     /// Sem o vídeo, não há outra abertura para mostrar (o PS5ish tem a dele).
     so_video: bool,
+    /// O vídeo para aqui, em segundos, e não no fim dele.
+    ate: Option<f32>,
 }
 
 impl Abertura {
     pub fn nova(ligada: bool) -> Self {
-        Self { ligada, criada: Instant::now(), inicio: None, sem_textura: false, saida_em: None, som_tocado: false, fixo: None, xbox: false, video: None, so_video: false }
+        Self { ligada, criada: Instant::now(), inicio: None, sem_textura: false, saida_em: None, som_tocado: false, fixo: None, xbox: false, video: None, so_video: false, ate: None }
     }
 
     /// A abertura parada no instante `t`, para conferir um quadro (`--shot`).
@@ -138,8 +140,8 @@ impl Abertura {
     }
 
     /// Com uma intro de fora. Só vale com a abertura ligada.
-    pub fn com_video(self, video: Option<std::path::PathBuf>, so_video: bool) -> Self {
-        Self { video: video.filter(|_| self.ligada), so_video, ..self }
+    pub fn com_video(self, video: Option<std::path::PathBuf>, so_video: bool, ate: Option<f32>) -> Self {
+        Self { video: video.filter(|_| self.ligada), so_video, ate, ..self }
     }
 
     /// O vídeo que o tocador tem de estar tocando agora.
@@ -164,7 +166,7 @@ impl Abertura {
             } else if tem_quadro {
                 self.inicio = Some(Instant::now());
             }
-        } else if (acabou || falhou) && self.saida_em.is_none() {
+        } else if (acabou || falhou || self.ate.is_some_and(|a| self.tempo() >= a)) && self.saida_em.is_none() {
             self.saida_em = Some(self.tempo());
         }
     }
@@ -475,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_intro_de_fora_manda_no_tempo_e_um_video_ruim_da_lugar_a_desenhada() {
-        let nova = |so| Abertura::nova(true).do_xbox(true).com_video(Some("intro.mp4".into()), so);
+        let nova = |so| Abertura::nova(true).do_xbox(true).com_video(Some("intro.mp4".into()), so, None);
         let mut a = nova(false);
         assert!(a.cobrindo() && a.video().is_some() && !a.andar(true), "o som desenhado não toca");
         a.video_andou(true, false, false);
@@ -488,7 +490,13 @@ mod tests {
         let mut a = nova(true);
         a.video_andou(false, true, false);
         assert!(!a.ativa());
-        assert!(Abertura::nova(false).com_video(Some("intro.mp4".into()), true).video().is_none());
+        // Com um corte, ele sai antes do fim do vídeo.
+        let mut a = Abertura::nova(true).com_video(Some("intro.mp4".into()), true, Some(0.0));
+        a.video_andou(true, false, false);
+        assert!(!a.pulou());
+        a.video_andou(true, false, false);
+        assert!(a.pulou());
+        assert!(Abertura::nova(false).com_video(Some("intro.mp4".into()), true, None).video().is_none());
     }
 
     #[test]

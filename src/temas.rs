@@ -65,7 +65,7 @@ impl Tema {
             Tema::Tungsten => "A dash original: grafite, a brasa no foco e a prateleira de capas.",
             Tema::Ps5ish => "A tela do PS5 de hoje: boas-vindas, centro de controle, troféus e ajustes. Artes do tema de davidkgriggs para o Playnite.",
             Tema::Xbox => "A dash do Xbox Series X|S: os jogos embaixo da arte, e o guia do botão Xbox.",
-            Tema::Xbox360 => "Os blocos e as abas do Xbox 360 de 2011. Do DashX360, de zivvoz.",
+            Tema::Xbox360 => "Os blocos e as abas do Xbox 360 de 2012. Do DashX360, de zivvoz.",
             Tema::Blades => "As lâminas do primeiro Xbox 360, de 2005. Do DashX360, de zivvoz.",
         }
     }
