@@ -7602,6 +7602,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
                     tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,y:pending.toggle_search,filter_prev:pending.filter_prev,filter_next:pending.filter_next,pagina_cima:pending.pagina_cima,pagina_baixo:pending.pagina_baixo,windows:ui.janelas.len(),
                     linhas:painel_pc::linhas(&ui),
+                    respostas_em_lista:temas::atual()==temas::Tema::Xbox360,
                 };
                 xboxish::entrada_da_pagina(&ui,&mut entrada);
                 xboxish::entrada_da_pergunta(&mut ui,&mut entrada);

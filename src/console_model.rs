@@ -202,6 +202,8 @@ pub struct Input {
     pub pagina_baixo: u32,
     /// Quantas janelas a troca de aplicativo tem, sem contar a da Tungsten.
     pub windows: usize,
+    /// As duas respostas da confirmação uma embaixo da outra (Xbox 360 Metro).
+    pub respostas_em_lista: bool,
     /// Quantas linhas a lista da página tem (gerenciador de tarefas, apps).
     pub linhas: usize,
 }
@@ -538,7 +540,7 @@ impl State {
             }
             Page::Confirm(action) => {
                 // No Metro as duas respostas ficam uma embaixo da outra.
-                let lista = crate::temas::atual() == crate::temas::Tema::Xbox360;
+                let lista = input.respostas_em_lista;
                 if input.left > 0 || lista && input.up > 0 {
                     self.confirm_yes = false;
                 }
