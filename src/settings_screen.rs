@@ -288,17 +288,17 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             End::Toggle(ui.animations_always),
         ),
         // Um aparelho por linha, depois dos símbolos e da opção de jogo sem foco.
-        (Section::Controle, i) if i >= 4 => (
+        (Section::Controle, i) if i >= CONTROLE_FIXAS => (
             "",
             "",
-            match (ui.aparelhos.get(i - 4).map(|a| a.tipo), bateria_da_linha(ui, i).map(|b| b.tipo)) {
+            match (ui.aparelhos.get(i - CONTROLE_FIXAS).map(|a| a.tipo), bateria_da_linha(ui, i).map(|b| b.tipo)) {
                 (Some(crate::aparelhos::Tipo::Controle), _) | (None, Some(crate::baterias::Tipo::Controle)) => icon::GAME,
                 (Some(crate::aparelhos::Tipo::Mouse), _) | (None, Some(crate::baterias::Tipo::Mouse)) => icon::APPS,
                 (None, Some(crate::baterias::Tipo::Fone)) => icon::VOLUME,
                 _ => icon::KEY,
             },
             // As linhas só de bateria não têm o que escolher.
-            if i - 4 < ui.aparelhos.len() { End::Arrow } else { End::Nada },
+            if i - CONTROLE_FIXAS < ui.aparelhos.len() { End::Arrow } else { End::Nada },
         ),
         (Section::Controle, 0) => (
             "Detectar automaticamente",
@@ -311,6 +311,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             "Exibir os símbolos coloridos dos botões Xbox.",
             icon::GAME,
             End::Radio(ui.controller_icons == Preference::Xbox),
+        ),
+        (Section::Controle, CONTROLE_ZONA) => (
+            "Zona morta do mouse do controle",
+            "Quanto o analógico anda antes de o ponteiro se mexer.",
+            icon::GAME,
+            End::Arrow,
         ),
         (Section::Controle, 3) => (
             "Jogo da TV sem foco",
@@ -651,6 +657,11 @@ const RAIL_PITCH: f32 = 42.0;
 pub const VISIBLE_ROWS: usize = 5;
 /// As ações fixas de Fontes; as fontes salvas vêm depois delas.
 pub const FONTES_ACTIONS: usize = 3;
+
+/// A linha da zona morta do mouse do controle.
+pub const CONTROLE_ZONA: usize = 4;
+/// As linhas fixas de Controle e aparelhos; depois delas, uma por aparelho.
+pub const CONTROLE_FIXAS: usize = 5;
 
 /// Quantas linhas a categoria tem. Fontes cresce com a lista salva.
 /// As linhas fixas da seção Xbox; depois delas, uma por conta da loja e uma por conta Xbox.
@@ -1038,7 +1049,7 @@ fn estado_da_secao<'a>(section: Section, ui: &'a UiState, in_actions: bool, valu
 /// A carga da linha `i` de Controle e aparelhos: a do aparelho dela ou, depois do último, a de
 /// quem não tem tela para escolher (o fone).
 fn bateria_da_linha(ui: &UiState, i: usize) -> Option<&crate::baterias::Item> {
-    let n = i.checked_sub(4)?;
+    let n = i.checked_sub(CONTROLE_FIXAS)?;
     match ui.aparelhos.get(n) {
         Some(a) => crate::baterias::do_aparelho(a, &ui.aparelhos, &ui.baterias),
         None => crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).nth(n - ui.aparelhos.len()),
@@ -1049,8 +1060,13 @@ fn bateria_da_linha(ui: &UiState, i: usize) -> Option<&crate::baterias::Item> {
 /// aparelhos, contas).
 fn textos_da_linha<'a>(section: Section, i: usize, ui: &'a UiState, row: &Action<'a>, aparelho_titulo: &'a mut Label, screen_detail: &'a mut Label) -> (&'a str, &'a str) {
     match (section, screen_choices(ui).get(i)) {
-            (Section::Controle, _) if i >= 4 && i - 4 < ui.aparelhos.len() => {
-                let a = &ui.aparelhos[i - 4];
+            (Section::Controle, _) if i == CONTROLE_ZONA => {
+                let _ = write!(aparelho_titulo, "Zona morta do mouse do controle: {}%", ui.zona_morta);
+                let _ = write!(screen_detail, "{} · aperte para mudar", if ui.zona_morta == 0 { "O ponteiro responde ao menor toque" } else { "Aumente se o ponteiro andar sozinho" });
+                (aparelho_titulo.text(), screen_detail.text())
+            }
+            (Section::Controle, _) if i >= CONTROLE_FIXAS && i - CONTROLE_FIXAS < ui.aparelhos.len() => {
+                let a = &ui.aparelhos[i - CONTROLE_FIXAS];
                 // "USB Receiver" não diz de quem é: o aparelho que contou a carga contou o nome também.
                 let _ = match bateria_da_linha(ui, i).filter(|_| crate::baterias::generico(&a.nome)) {
                     Some(b) => write!(aparelho_titulo, "{}", b.titulo()),
@@ -1069,7 +1085,7 @@ fn textos_da_linha<'a>(section: Section, i: usize, ui: &'a UiState, row: &Action
                 }
                 (aparelho_titulo.text(), screen_detail.text())
             }
-            (Section::Controle, _) if i >= 4 => {
+            (Section::Controle, _) if i >= CONTROLE_FIXAS => {
                 if let Some(b) = bateria_da_linha(ui, i) {
                     let _ = write!(aparelho_titulo, "{}", b.titulo());
                     let _ = write!(screen_detail, "{}", b.frase());

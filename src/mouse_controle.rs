@@ -18,7 +18,7 @@
 use crate::input::{self, bit, Bruto};
 use crate::ponteiro::{self, Botao, Recado};
 use crate::teclado_flutuante;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -100,6 +100,22 @@ extern "system" {
 }
 
 /* ---------------- a conta do movimento (pura, testada) ---------------- */
+
+/// A zona morta que a pessoa escolheu em Configurações > Controle, em % do curso. Zero de
+/// fábrica: o ponteiro responde ao menor toque. Vale para o ponteiro e para a rolagem.
+pub static ZONA_MORTA: AtomicU8 = AtomicU8::new(0);
+/// Os passos do ajuste, em %.
+pub const ZONAS: [u8; 9] = [0, 2, 4, 6, 8, 10, 15, 20, 30];
+/// O passo seguinte; do último volta ao zero. Um valor escrito à mão vai para o próximo passo.
+pub fn proxima_zona(atual: u8) -> u8 {
+    ZONAS.iter().copied().find(|z| *z > atual).unwrap_or(0)
+}
+/// Um passo de um eixo de 8 bits: nesses controles o meio exato não existe, e o repouso chega
+/// aqui como 0,004. Não é zona morta que se sinta: é o zero deles.
+const CENTRO: f32 = 0.008;
+fn morta() -> f32 {
+    (ZONA_MORTA.load(Ordering::Relaxed).min(ZONAS[ZONAS.len() - 1]) as f32 / 100.).max(CENTRO)
+}
 
 /// Zona morta redonda: a direção vem do vetor inteiro, e não de cada eixo (a quadrada
 /// prendia as diagonais). Devolve o vetor já na curva, de 0 a 1 de tamanho.
@@ -369,7 +385,7 @@ impl Estado {
     }
     /// A pessoa pegou no mouse de verdade? Com o analógico parado, o cursor saiu de onde estava.
     fn mouse_de_verdade(&mut self, cursor: (i32, i32), b: &Bruto) -> bool {
-        if curva(b.lx, b.ly, 0.12) != (0., 0.) {
+        if curva(b.lx, b.ly, morta()) != (0., 0.) {
             self.repouso = None;
             return false;
         }
@@ -718,7 +734,7 @@ unsafe fn parece_jogo(janela: HWND) -> bool {
 
 unsafe fn passo(e: &mut Estado, b: &Bruto, dt: f32, agora: Instant) {
     /* ---- o cursor ---- */
-    let (vx, vy) = curva(b.lx, b.ly, 0.12);
+    let (vx, vy) = curva(b.lx, b.ly, morta());
     let todo = (b.lx * b.lx + b.ly * b.ly).sqrt() >= 0.93;
     e.no_fim = if todo { e.no_fim + dt } else { 0. };
     if vx != 0. || vy != 0. {
@@ -752,7 +768,7 @@ unsafe fn passo(e: &mut Estado, b: &Bruto, dt: f32, agora: Instant) {
 
 /// A roda, suave: frações de dente, que os programas de hoje entendem.
 unsafe fn roda(e: &mut Estado, b: &Bruto, dt: f32) {
-    let (rx, ry) = curva(b.rx, b.ry, 0.15);
+    let (rx, ry) = curva(b.rx, b.ry, morta());
     let (rx, ry) = eixos_da_roda(rx, ry);
     e.roda.0 += rx * RODA_MAX * dt;
     e.roda.1 += -ry * RODA_MAX * dt;
@@ -1147,6 +1163,9 @@ mod tests {
         // A diagonal fraca anda (na quadrada, cada eixo ficava abaixo da zona e travava).
         let (x, y) = curva(0.11, 0.11, 0.12);
         assert!(x > 0. && y > 0. && (x - y).abs() < 1e-6);
+        // Zero de fábrica: o menor toque já anda, e o repouso de um eixo de 8 bits não.
+        assert!(curva(0.015, 0., CENTRO).0 > 0.);
+        assert_eq!(curva(1. / 255., 1. / 255., CENTRO), (0., 0.));
         // No fim, tamanho 1 em qualquer direção.
         let (x, y) = curva(0.7071, 0.7071, 0.12);
         assert!(((x * x + y * y).sqrt() - 1.).abs() < 1e-3);
@@ -1154,15 +1173,24 @@ mod tests {
         assert!((x + 1.).abs() < 1e-6);
     }
     #[test]
+    fn a_zona_morta_passa_por_todos_os_passos_e_volta_ao_zero() {
+        let mut vistos = vec![0];
+        while proxima_zona(*vistos.last().unwrap()) != 0 {
+            vistos.push(proxima_zona(*vistos.last().unwrap()));
+        }
+        assert_eq!(vistos, ZONAS);
+        assert_eq!((proxima_zona(7), proxima_zona(200)), (8, 0));
+    }
+    #[test]
     fn a_curva_sobe_sem_degraus_e_comeca_responsiva() {
         let mut antes = 0.;
-        for i in 13..=95 {
-            let (x, _) = curva(i as f32 / 100., 0., 0.12);
+        for i in 1..=95 {
+            let (x, _) = curva(i as f32 / 100., 0., CENTRO);
             assert!(x >= antes, "a curva desceu em {i}");
             antes = x;
         }
         // Logo depois da zona morta já anda (o pedaço linear), mas devagar.
-        let (x, _) = curva(0.2, 0., 0.12);
+        let (x, _) = curva(0.2, 0., CENTRO);
         assert!(x > 0.005 && x < 0.05, "{x}");
     }
     #[test]

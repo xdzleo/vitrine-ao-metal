@@ -428,6 +428,7 @@ fn save_prefs(ui: &layout::UiState) {
         esconder_barra: ui.esconder_barra,
         barras_todas: ui.barras_todas,
         controle_total: ui.controle_total,
+        zona_morta: ui.zona_morta,
         ps5_video: ui.ps5_video.chave().into(),
         ps5_video_som: ui.ps5_video_som,
         ps5_barra: ui.ps5_barra.texto(),
@@ -589,6 +590,32 @@ fn o_menu_pedido_aparece_por_cima_do_jogo_em_tela_cheia_exclusiva(){
     assert_eq!(menu_por_cima(true,true,false,ms(600)),Subir::Topo);
     // Já por cima, nada se repete a cada volta.
     assert_eq!(menu_por_cima(false,true,true,ms(900)),Subir::Nada);
+}
+/// `VISIVEL` ficou para trás: a janela está na tela e na frente, e a Tungsten ainda se acha fora de vista.
+fn vista_atrasada(a_vista:bool,na_frente:bool,na_tela:bool,minimizada:bool)->bool{!a_vista&&na_frente&&na_tela&&!minimizada}
+#[test]
+fn a_tungsten_na_frente_nunca_se_acha_fora_de_vista(){
+    // O defeito: escondida e mostrada de novo sem o Windows avisar a volta.
+    assert!(vista_atrasada(false,true,true,false));
+    // Escondida ou minimizada de verdade, atrás de um jogo, ou já certa: nada muda.
+    assert!(!vista_atrasada(false,true,false,false));
+    assert!(!vista_atrasada(false,true,true,true));
+    assert!(!vista_atrasada(false,false,true,false));
+    assert!(!vista_atrasada(true,true,true,false));
+}
+/* A TELA PARADA E O CONTROLE MORTO COM A TUNGSTEN NA FRENTE. "Área de trabalho" esconde a
+ * janela e marca `VISIVEL` como falso; a volta dependia só do `WM_ACTIVATEAPP` do Windows. Se
+ * ela é pedida antes de outro programa ganhar a frente, para o Windows a Tungsten nunca deixou
+ * de ser o programa ativo e o aviso não vem: nenhum quadro era desenhado e todo botão era
+ * jogado fora, como se houvesse um jogo por cima (medido no processo da pessoa em 23/12/2026).
+ * Aqui quem decide é a janela, a cada volta do laço, antes de ler o controle. */
+unsafe fn conferir_vista(hwnd:HWND){
+    if VISIVEL.with(std::cell::Cell::get)||BACKGROUND_TEST.with(std::cell::Cell::get){return;}
+    if !vista_atrasada(false,GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd,IsWindowVisible(hwnd).as_bool(),IsIconic(hwnd).as_bool()){return;}
+    if diag(){eprintln!("diag tela: na frente sem o aviso do Windows; a vista foi corrigida");}
+    VISIVEL.with(|v|v.set(true));
+    if ESCONDIDA.with(|v|v.replace(false)){mouse_controle::LIVRE.store(false,std::sync::atomic::Ordering::Release);}
+    PENDING.with(|p|p.borrow_mut().restored=true);
 }
 unsafe fn settle_dashboard_focus(hwnd:HWND){
     FOCUS_RETURN.with(|state|if let Some((until,previous))=state.get(){
@@ -3701,6 +3728,8 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.esconder_barra = preferences.esconder_barra;
     ui.barras_todas = preferences.barras_todas;
     ui.controle_total = preferences.controle_total;
+    ui.zona_morta = preferences.zona_morta;
+    mouse_controle::ZONA_MORTA.store(ui.zona_morta, std::sync::atomic::Ordering::Relaxed);
     encaixe::AGRESSIVO.store(ui.controle_total, std::sync::atomic::Ordering::Relaxed);
     ui.ps5_video = temas::VideoFundo::de_chave(&preferences.ps5_video);
     ui.ps5_video_som = preferences.ps5_video_som;
@@ -5202,6 +5231,13 @@ unsafe fn run() -> windows::core::Result<()> {
             MsgWaitForMultipleObjectsEx(None,50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             continue;
         }
+        if diag() {
+            thread_local! {static VISTO:std::cell::Cell<[bool;6]>=const{std::cell::Cell::new([false;6])};}
+            let agora=[VISIVEL.with(std::cell::Cell::get),ESCONDIDA.with(std::cell::Cell::get),mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire),
+                DASHBOARD_REQUESTED.with(std::cell::Cell::get),GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd,IsWindowVisible(hwnd).as_bool()];
+            if VISTO.with(|v|v.replace(agora))!=agora {eprintln!("diag tela: a_vista={} escondida={} livre={} pedida={} na_frente={} janela_visivel={}",agora[0],agora[1],agora[2],agora[3],agora[4],agora[5]);}
+        }
+        conferir_vista(hwnd);
         settle_dashboard_focus(hwnd);
         if resume_de_novo.is_some_and(|at|Instant::now()>=at){
             resume_de_novo=None;
@@ -7841,6 +7877,8 @@ unsafe fn run() -> windows::core::Result<()> {
                         PowerAction::Hide=>{
                             ui.console.busy=false;ui.console.open(console_model::Page::Home);ui.screen=layout::Screen::Console;
                             jogo_sem_foco::menu(false);
+                            // Um pedido de foco ainda vivo mostraria a janela de novo logo depois.
+                            DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
                             let _=ShowWindow(hwnd,SW_HIDE);
                             ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));
                             mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
@@ -9531,13 +9569,18 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                     /* CADA APARELHO NA SUA TELA: A manda para o próximo monitor. */
-                    (layout::SettingsSection::Controle, action) if action >= 4 => {
+                    (layout::SettingsSection::Controle, action) if action >= settings_screen::CONTROLE_FIXAS => {
                         ui.aparelhos = aparelhos::listar();
-                        if let Some(a) = ui.aparelhos.get(action - 4).cloned() {
+                        if let Some(a) = ui.aparelhos.get(action - settings_screen::CONTROLE_FIXAS).cloned() {
                             ui.aparelho_escolhas.trocar(&a, &ui.monitors, &ui.monitor_id);
                             save_prefs(&ui);
                             aplicar_aparelhos(&ui);
                         }
+                    }
+                    (layout::SettingsSection::Controle, settings_screen::CONTROLE_ZONA) => {
+                        ui.zona_morta = mouse_controle::proxima_zona(ui.zona_morta);
+                        mouse_controle::ZONA_MORTA.store(ui.zona_morta, std::sync::atomic::Ordering::Relaxed);
+                        save_prefs(&ui);
                     }
                     (layout::SettingsSection::Controle, 3) => {
                         ui.games_background = !ui.games_background;

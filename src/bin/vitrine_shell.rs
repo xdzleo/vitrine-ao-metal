@@ -125,6 +125,8 @@ struct Running {
     last: Instant,
     ready_at: Option<Instant>,
     safe: bool,
+    /// A recuperação foi aberta por falta de resposta, e não pela pessoa.
+    travou: bool,
 }
 impl Running {
     fn handle(&self) -> HANDLE {
@@ -168,6 +170,7 @@ impl Running {
             last: Instant::now(),
             ready_at: None,
             safe,
+            travou: false,
         })
     }
     fn request_close(&self) {
@@ -884,6 +887,16 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             if c.pulse.take() {
                 c.last = Instant::now();
+                /* O PAINEL VOLTOU SOZINHO. A pausa joga fora todo botão, e a janela da
+                 * recuperação pode ter aberto atrás do painel: a pessoa via a tela normal com o
+                 * controle morto e nada para apertar. Respondendo de novo, ele retoma. */
+                if c.travou && stopping.is_none() && !UI.with(|v| { let v = v.borrow(); v.busy || v.diagnostics || v.confirm_exit || v.system_menu || v.system_confirm.is_some() }) {
+                    c.travou = false;
+                    c.pause.reset();
+                    hide(hwnd);
+                    inputs = None;
+                    record(&data, "recovery-resumed", c.child.id(), None);
+                }
             }
             if c.update_trial&&c.ready_at.is_some_and(|at|at.elapsed()>=Duration::from_secs(10))&&c.last.elapsed()<heartbeat {
                 if update_store::healthy(&update_store::root(),c.update_slot.as_deref()).is_ok(){c.update_trial=false;record(&data,"update-healthy",c.child.id(),None);}
@@ -934,6 +947,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 if overdue {
                     c.pause.set();
+                    c.travou = c.ready_at.is_some();
                     show(hwnd,"PAINEL SEM RESPOSTA","O painel deixou de responder. Reinicie apenas o painel ou tente o modo de compatibilidade.");
                     record(&data, "recovery-timeout", c.child.id(), None);
                 }
@@ -980,8 +994,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 current.as_ref().map_or(0, |c| c.child.id()),
                 None,
             );
-            if let Some(c) = current.as_ref() {
+            if let Some(c) = current.as_mut() {
                 c.pause.set();
+                c.travou = false;
             }
             show(hwnd,"RECUPERAÇÃO MANUAL","Escolha como reiniciar o painel ou consulte o diagnóstico. Os jogos abertos permanecem em execução.");
         }

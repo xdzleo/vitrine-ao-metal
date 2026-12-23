@@ -1917,6 +1917,8 @@ pub struct UiState {
     pub barras_todas: bool,
     /// O controle manda nas janelas (ver `encaixe::AGRESSIVO`).
     pub controle_total: bool,
+    /// A zona morta do mouse do controle, em %.
+    pub zona_morta: u8,
     pub games_background: bool,
     /// Overlay da Steam desligado (`steam_overlay`).
     pub steam_overlay_off: bool,
@@ -2129,6 +2131,7 @@ impl Default for UiState {
             esconder_barra: true,
             barras_todas: true,
             controle_total: true,
+            zona_morta: 0,
             games_background: false,
             steam_overlay_off: false,
             steam_bridge: false,
@@ -4266,7 +4269,7 @@ impl SettingsSection {
             SettingsSection::Notificacoes => crate::toast_estilos::Estilo::TODOS.len() + 1,
             // Um tema por linha, os dois vídeos de fundo, e a intro e os sons de fora.
             SettingsSection::Temas => crate::temas::Tema::TODOS.len() + 5,
-            SettingsSection::Controle => 4,
+            SettingsSection::Controle => crate::settings_screen::CONTROLE_FIXAS,
             SettingsSection::Aplicativos => 4,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
