@@ -85,6 +85,17 @@ pub struct Ficha {
     pub conta: String,
     pub local: String,
     pub bio: String,
+    /// Há quantos anos a conta assina.
+    pub anos: u32,
+    /// O último jogo aberto, a arte dele e as das últimas conquistas nele.
+    pub jogo: String,
+    pub jogo_arte: String,
+    pub conquistas: Vec<String>,
+}
+
+impl Ficha {
+    /// A conta paga (Gold; hoje, qualquer Game Pass com o jogo em rede): o cartão dela é laranja.
+    pub fn gold(&self) -> bool { self.conta.eq_ignore_ascii_case("gold") }
 }
 
 /// Um convite para jogo ou para party que chegou.

@@ -49,6 +49,8 @@ pub struct Tela {
     /// O histórico da aba Recentes e a versão do arquivo de onde veio (ver `precisa_recentes`).
     pub recentes: Arc<Vec<crate::celular::Recente>>,
     pub recentes_versao: u64,
+    /// Os ícones das últimas nove conquistas: a grade ao lado do avatar no tema Xbox 360.
+    pub ultimas: Vec<String>,
     /// O G estimado de cada jogo do Xbox, por título (ver `g_estimado.rs`).
     pub estimados: Arc<crate::g_estimado::Mapa>,
 }
@@ -161,6 +163,7 @@ impl Tela {
         let aberto = self.jogo_aberto().map(|j| j.title_id);
         let foco: [Option<u64>; 2] = std::array::from_fn(|aba| self.jogos_da_aba(aba).get(self.sel[aba]).map(|j| j.title_id));
         self.dados = novos;
+        self.contar_ultimas();
         for (aba, id) in foco.into_iter().enumerate() {
             if let Some(i) = id.and_then(|id| self.jogos_da_aba(aba).iter().position(|j| j.title_id == id)) {
                 self.sel[aba] = i;
@@ -203,6 +206,20 @@ impl Tela {
         }
     }
 
+    fn contar_ultimas(&mut self) {
+        self.ultimas = crate::perfil::ultimas_conquistas(self.dados.as_deref(), &self.recentes, 9);
+    }
+
+    /// Quem joga: o nome da sessão ou, enquanto ela não entrou, o do perfil guardado.
+    pub fn nome<'a>(&'a self, sessao: Option<&'a str>) -> Option<&'a str> {
+        sessao.or(self.dados.as_deref().map(|d| d.gamertag.as_str())).filter(|n| !n.is_empty())
+    }
+
+    /// Os pontos, do mesmo jeito.
+    pub fn pontos<'a>(&'a self, sessao: &'a str) -> &'a str {
+        if sessao.is_empty() { self.dados.as_deref().map_or("", |d| d.gamerscore.as_str()) } else { sessao }
+    }
+
     /// A versão gravada mudou (ou nunca leu): o laço relê o arquivo e chama `trocar_recentes`.
     pub fn precisa_recentes(&self, versao: u64) -> bool {
         self.recentes_versao != versao
@@ -213,6 +230,7 @@ impl Tela {
         let foco = self.recentes.get(self.sel[ABA_RECENTES]).map(|r| (r.chave.clone(), r.quando));
         self.recentes = Arc::new(lista);
         self.recentes_versao = versao;
+        self.contar_ultimas();
         let i = foco.and_then(|f| self.recentes.iter().position(|r| (r.chave.as_str(), r.quando) == (f.0.as_str(), f.1)));
         self.sel[ABA_RECENTES] = i.unwrap_or(0).min(self.recentes.len().saturating_sub(1));
     }

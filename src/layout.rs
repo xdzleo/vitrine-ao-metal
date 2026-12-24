@@ -632,6 +632,11 @@ impl<'a> QuadList<'a> {
         self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, opacidade], border: TRANSPARENT, params: [raio.max(0.0), 0.0, mode::MEDIA, 3.0], uv });
     }
 
+    /// O avatar do tema Metro (ver `avatar.rs`), com o alfa dele já multiplicado.
+    pub fn avatar(&mut self, [x, y, w, h]: [f32; 4], opacidade: f32) {
+        self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, opacidade], border: TRANSPARENT, params: [0.0, 0.0, mode::MEDIA, 6.0], uv: [0.0, 0.0, 1.0, 1.0] });
+    }
+
     /// O logotipo do jogo (ver `logo_jogo.rs`), assentado no pé e à esquerda do retângulo.
     pub fn logotipo(&mut self, x: f32, y: f32, w: f32, h: f32, opacidade: f32) {
         self.push(Quad { rect: [x, y, w, h], fill: [1.0, 1.0, 1.0, opacidade], border: TRANSPARENT, params: [0.0, 0.0, mode::MEDIA, 2.0], uv: [0.0, 0.0, 1.0, 1.0] });

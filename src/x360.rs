@@ -496,6 +496,8 @@ pub struct Estado {
     foco: (usize, usize),
     antes: (usize, usize),
     foco_t: f32,
+    /// Há quanto tempo a aba social está aberta: as conquistas entram uma a uma.
+    festa_t: f32,
     /// Os programas das abas de vídeo, música e aplicativos (posições em `ui.pc.apps`).
     pub(crate) programas: [Vec<usize>; 3],
     programas_de: usize,
@@ -527,6 +529,8 @@ pub struct Estado {
     guia_linha: (usize, f32),
     /// As páginas que o guia abre: a Comunidade, o perfil e as conquistas.
     pub(crate) pag: x360_paginas::Estado,
+    /// A placa já tem um quadro do avatar.
+    pub(crate) avatar_pronto: bool,
     /// A lista da página de sistema aberta (`m360_painel.rs`).
     pub(crate) painel: m360_painel::Rolagem,
 
@@ -546,14 +550,23 @@ const FAZ_TEMPO: f32 = 99.0;
 impl Default for Estado {
     fn default() -> Self {
         Estado {
-            aba: INICIO, focos: [0; 8], pos: Anima::em(INICIO as f32), foco: (INICIO, 0), antes: (INICIO, 0), foco_t: FAZ_TEMPO,
+            aba: INICIO, focos: [0; 8], pos: Anima::em(INICIO as f32), foco: (INICIO, 0), antes: (INICIO, 0), foco_t: FAZ_TEMPO, festa_t: 0.0,
             programas: Default::default(), programas_de: usize::MAX,
             faixa: false, faixa_nome: TODOS, faixa_itens: Vec::new(), faixa_sel: 0, faixa_jogo: u32::MAX, faixa_alto: None, ordem: Ordem::Titulos, faixa_t: 0.0, faixa_pos: Anima::em(0.0),
             fundos: None, fundos_lista: Vec::new(), fundos_t: 0.0,
-            guia_aba: G_CASA, guia_sel: [0; 4], no_guia: false, guia_t: 0.0, guia_troca: (FAZ_TEMPO, 1.0), guia_linha: (0, FAZ_TEMPO), pag: Default::default(), painel: Default::default(),
+            guia_aba: G_CASA, guia_sel: [0; 4], no_guia: false, guia_t: 0.0, guia_troca: (FAZ_TEMPO, 1.0), guia_linha: (0, FAZ_TEMPO), pag: Default::default(), avatar_pronto: false, painel: Default::default(),
             parte: Parte::Geral, botao: 0, extra: 0, descricao: 0, descricao_fim: Cell::new(0), ficha_t: 0.0, parte_t: (FAZ_TEMPO, 1.0), botao_t: (0, 0, FAZ_TEMPO),
         }
     }
+}
+
+/// O avatar que a tela mostra agora: na aba social, no perfil ou no editor.
+pub fn avatar_a_vista(ui: &UiState, vivo: bool) -> Option<crate::avatar::Pedido> {
+    if ui.tema != crate::temas::Tema::Xbox360 { return None; }
+    let e = &ui.x360;
+    let na_aba = ui.screen == Screen::Console && ui.console.page == Page::Home && !e.faixa && (e.aba == SOCIAL || (e.pos.v() - SOCIAL as f32).abs() < 0.99);
+    let (giro, vista) = x360_paginas::avatar_a_vista(ui).or(na_aba.then_some((0.0, crate::avatar::Vista::Festa)))?;
+    Some(crate::avatar::Pedido { giro, vista, vivo })
 }
 
 /// O guia aberto: o menu rápido deste tema.
@@ -691,6 +704,7 @@ pub fn animar(ui: &mut UiState, dt: f32) -> bool {
     let agora = (e.aba, e.focos[e.aba.min(7)]);
     if agora != e.foco { (e.antes, e.foco, e.foco_t) = (e.foco, agora, 0.0); }
     if e.foco_t < FOCO_DURA && no_inicio { e.foco_t += dt; anda = true; }
+    if e.aba != SOCIAL { e.festa_t = 0.0; } else if e.festa_t < 0.9 && no_inicio { e.festa_t += dt; anda = true; }
 
     // A faixa: cinco cartões à vista, e o foco anda até a ponta antes de ela rolar.
     let (de, cabem) = (e.faixa_pos.alvo(), 5.0);
@@ -1154,21 +1168,43 @@ fn o_bing(p: &mut Pano, lib: &Library) {
     p.dash((DashLeve, 48.0), LADOS[BING].0, 349.0, "bing", CLARO);
 }
 
-/// A aba social ao lado dos blocos: quem está jogando, os pontos, os últimos jogos e o convite.
+/// O Início está aberto: as imagens das últimas conquistas sobem já aqui, para estarem prontas
+/// quando a pessoa chegar na aba social.
+pub fn quer_ultimas(ui: &UiState) -> bool {
+    ui.tema == crate::temas::Tema::Xbox360 && ui.screen == Screen::Console && ui.console.page == Page::Home
+}
+
+/// As artes de conquistas e jogos que este tema mostra fora do painel do perfil.
+pub fn artes_de_fora(ui: &UiState) -> Option<Vec<String>> {
+    if quer_ultimas(ui) { Some(ui.perfil.ultimas.clone()) } else { x360_paginas::artes_da_ficha(ui) }
+}
+
+/// A aba social ao lado dos blocos: quem está jogando, os pontos, as últimas conquistas e o convite.
 fn festa(p: &mut Pano) {
     let ui = p.ui();
-    if let Some(l) = imagens(ui).and_then(|m| m.icones[Ico::Avatares as usize]) { p.imagem(l, 440.0, 222.0, 300.0, 256.0, 0.96); }
-    p.dash((Dash, 29.2), 417.5, 237.0, ui.gamertag.as_deref().unwrap_or("Xbox LIVE"), CLARO);
-    if !ui.gamerscore.is_empty() {
-        let w = p.dash((DashLeve, 28.2), 419.0, 269.3, &ui.gamerscore, alpha(CLARO, 0.8));
-        nosso(p, D::Pontos, 419.0 + w + 17.0, 260.0, 35.0, 0.85);
+    if !ui.x360.avatar_pronto && matches!(crate::avatar::fase(), crate::avatar::Fase::Baixando(_) | crate::avatar::Fase::Falhou) {
+        // Enquanto as peças do avatar não chegam, o desenho parado.
+        if let Some(l) = imagens(ui).and_then(|m| m.icones[Ico::Avatares as usize]) { p.imagem(l, 440.0, 222.0, 300.0, 256.0, 0.96); }
     }
-    if let Some(d) = ui.perfil.dados.as_deref() {
-        for (k, s) in d.jogos.iter().map(|j| ui.perfil.slot(&j.imagem)).filter(|&s| s >= 0).take(9).enumerate() {
-            let (x, y) = (419.4 + 36.3 * (k % 3) as f32, 287.6 + 36.0 * (k / 3) as f32);
-            let r = [p.x(x), p.y(y), p.l(33.0)];
-            p.t.list.icon(r[0], r[1], r[2], r[2], s as u32, 0.0);
-        }
+    // Tudo aqui é o console assentado, medido em 274,9 s da captura dele: a página chega maior e
+    // volta, e as medidas de antes eram do meio dessa volta.
+    p.dash((Dash, 28.7), 423.5, 244.7, ui.perfil.nome(ui.gamertag.as_deref()).unwrap_or("Xbox LIVE"), CLARO);
+    let pontos = ui.perfil.pontos(&ui.gamerscore);
+    if !pontos.is_empty() {
+        let w = p.dash((DashLeve, 27.2), 424.0, 275.2, pontos, alpha(CLARO, 0.8));
+        nosso(p, D::Pontos, 424.0 + w + 18.5, 264.3, 35.0, 0.85);
+    }
+    // As últimas conquistas, a mais nova primeiro.
+    for (k, s) in ui.perfil.ultimas.iter().map(|u| ui.perfil.slot(u)).enumerate().filter(|&(_, s)| s >= 0) {
+        // Cada uma nasce no lugar, uma depois da outra, na diagonal.
+        let (col, lin) = ((k % 3) as f32, (k / 3) as f32);
+        let nasce = sai(((ui.x360.festa_t - 0.3 - 0.055 * (col + lin) - 0.015 * lin) / 0.24).clamp(0.0, 1.0));
+        if nasce <= 0.0 { continue; }
+        let de = p.marca();
+        let (cx, cy, l) = (441.8 + 33.9 * col, 308.7 + 33.9 * lin, 31.4 * nasce);
+        let r = [p.x(cx - l * 0.5), p.y(cy - l * 0.5), p.l(l)];
+        p.t.list.icon(r[0], r[1], r[2], r[2], s as u32, 0.0);
+        p.apagar(de, 0.0, 0.0, nasce);
     }
     let amigos = ui.social.retrato.amigos.iter().filter(|a| a.online).count();
     let texto = match amigos {
@@ -1178,6 +1214,12 @@ fn festa(p: &mut Pano) {
     };
     for (n, li) in p.quebra_dash((DashLeve, 27.4), &texto, 290.0, 4).iter().enumerate() {
         p.dash((DashLeve, 27.4), 743.6, 338.1 + 38.0 * n as f32, li, alpha(CLARO, 0.8));
+    }
+    // O avatar fica na frente do nome e das conquistas, com os pés em 543.
+    if ui.x360.avatar_pronto {
+        let h = 413.3;
+        let r = [p.x(574.0 - h * crate::avatar::ASPECTO * 0.5), p.y(193.3), p.l(h * crate::avatar::ASPECTO), p.l(h)];
+        p.t.list.avatar(r, 1.0);
     }
 }
 
@@ -1217,9 +1259,10 @@ fn cabecalho(p: &mut Pano, vivo: bool) {
     let l = (Dash, 18.4);
     foto(p, FOTO, 39.0, 32.0);
     let mut x = FOTO - 10.8;
-    if e.aba == SOCIAL && !ui.gamerscore.is_empty() {
+    let pontos = ui.perfil.pontos(&ui.gamerscore);
+    if e.aba == SOCIAL && !pontos.is_empty() {
         nosso(p, D::Pontos, x - 8.5, 55.8, 23.5, 1.0);
-        x = p.dash_na_direita(l, x - 24.5, 62.0, &ui.gamerscore, CLARO);
+        x = p.dash_na_direita(l, x - 24.5, 62.0, pontos, CLARO);
         let online = ui.social.retrato.amigos.iter().filter(|a| a.online).count();
         for (d, n, larg) in [(D::Carta, x360_paginas::por_ler(ui), 20.0), (D::Pessoa, online, 13.0)] {
             x = p.dash_na_direita(l, x - 21.5, 62.0, &n.to_string(), CLARO) - 7.0;

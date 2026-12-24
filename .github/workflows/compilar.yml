@@ -1,0 +1,67 @@
+# Compila e testa numa máquina do GitHub, para não ocupar o PC. Não publica nada.
+name: compilar
+on:
+  push:
+    branches: [compilacao]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: compilar-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+  CARGO_TARGET_DIR: target
+jobs:
+  compilar:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: [app, testes]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1 && rustc -vV && nproc && df -h .
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ matrix.parte }}-rapido-1.99.1-${{ hashFiles('Cargo.lock') }}
+      - name: App
+        if: matrix.parte == 'app'
+        run: cargo build --profile rapido --bins --locked
+      - uses: actions/upload-artifact@v7
+        if: matrix.parte == 'app'
+        with:
+          name: vitrine-teste
+          path: target/rapido/vitrine.exe
+          retention-days: 3
+          if-no-files-found: error
+      - name: Montar os testes
+        if: matrix.parte == 'testes'
+        run: cargo test --profile rapido --bin vitrine --locked --no-run
+      - name: Rodar os testes
+        if: matrix.parte == 'testes'
+        timeout-minutes: 30
+        run: cargo test --profile rapido --bin vitrine --locked -- --test-threads 4 2>&1 | tee testes.log
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.parte == 'testes'
+        with:
+          name: testes-log
+          path: testes.log
+          retention-days: 3
+          if-no-files-found: ignore
+      # O guardado é o das dependências: o que é do app muda a cada envio e só ocuparia lugar.
+      - name: Enxugar o que fica guardado
+        if: always()
+        run: rm -rf target/rapido/deps/*vitrine* target/rapido/*.exe target/rapido/*.pdb target/rapido/media target/rapido/incremental; du -sh target || true

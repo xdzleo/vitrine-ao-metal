@@ -2284,6 +2284,11 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                         if let Some(l) = m.linha(&repo) {
                             l.construindo = false;
                             l.fracao = None;
+                            match &r {
+                                Ok(_) => crate::notificacoes::de_jogo("Instalação concluída", &format!("{} · veja na aba Recomp", l.titulo)),
+                                Err(e) if e.contains("cancelada") => {}
+                                Err(e) => crate::notificacoes::de_jogo("A instalação não terminou", &format!("{} · {e}", l.titulo)),
+                            }
                             l.erro = r.unwrap_or_else(|e| e);
                         }
                         m.publicar();
@@ -2481,7 +2486,10 @@ mod tests {
             assert!(rx.try_recv().is_err(), "nem andamento nem fim de uma instalação cancelada");
             // Terminada agora mesmo, o cancelamento não vale mais.
             m.lancar("x".into(), d.join("x"), Obra::nova("x", &m.ev), async { Ok("pronto".to_string()) });
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            for _ in 0..100 {
+                if m.tarefas["x"].abortar.is_finished() { break }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             m.r.jogos[0].erro.clear();
             m.cancelar("x");
             assert!(m.linha("x").unwrap().erro.is_empty());

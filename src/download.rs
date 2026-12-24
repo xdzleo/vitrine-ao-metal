@@ -150,6 +150,8 @@ pub struct Snapshot {
     pub falhas: u8,
     pub debrid_ok: bool,
     pub prontos: Vec<Pronto>,
+    /// As instalações andando: o id da linha e o instalador, que é o alvo do cartão.
+    pub instalando: Vec<(u64, String)>,
     /// O código grande da tela de entrada.
     pub device: Option<DeviceCode>,
     /// Onde os jogos são gravados, para a tela poder dizer e trocar.
@@ -579,6 +581,8 @@ struct Mundo {
     /// pronto que não coube num quadro não pode sumir no seguinte — seria um
     /// jogo baixado que continua mostrando "BAIXAR" até a próxima abertura.
     prontos_pendentes: Vec<Pronto>,
+    /// A parada de cada tarefa na última conferência (0: andando), para avisar uma vez só.
+    paradas: std::collections::HashMap<u64, u8>,
     /// Só a segunda instância mostra isto; a primeira segura a trava.
     dona_da_fila: bool,
     inicio: std::time::Instant,
@@ -667,6 +671,7 @@ impl Mundo {
             readicionados: std::collections::HashSet::new(),
             espera_disco: ESPERA_DISCO_S,
             prontos_pendentes: Vec::new(),
+            paradas: std::collections::HashMap::new(),
             dona_da_fila: true,
             inicio: std::time::Instant::now(),
             eu,
@@ -936,9 +941,12 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
     });
     let pasta = destino.to_string_lossy().to_string();
     let prontos = mundo.prontos_pendentes.clone();
+    let instalando: Vec<(u64, String)> = mundo.instalacoes.iter().filter(|i| i.fim.is_none())
+        .map(|i| (LINHA_INSTALACAO | i.n, i.setup.to_string_lossy().into_owned())).collect();
 
     worker.publish(move |s| {
         s.prontos = prontos;
+        s.instalando = instalando;
         s.linhas = linhas;
         s.ativos = ativos;
         s.falhas = falhas;
@@ -1084,7 +1092,7 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             (
                 "DESCOMPACTANDO",
                 0u8,
-                p.milesimos.load(Ordering::Relaxed) as f32 / 1000.0,
+                p.fracao(),
                 if p.manter.load(Ordering::Relaxed) {
                     // RAR sólido: não dá para cortar pelo meio (ver `hatch::extrair`).
                     "arquivo sólido: ele só sai no fim, com o jogo inteiro no disco".to_string()
@@ -1096,6 +1104,9 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
         } else if let Some(erro) = mundo.extracao_erro.get(&id) {
             let dica = if *erro == crate::hatch::Fim::Danificado.frase() { "A baixa de novo" } else { "A tenta de novo" };
             ("NÃO DESCOMPACTOU", 2u8, fracao, format!("{erro} · {dica}"), tamanho)
+        } else if let State::Preparando { progresso_la, .. } = &job.state {
+            // Ainda não é download para este PC: é o quanto o Real-Debrid já juntou lá.
+            (rotulo, cor, f32::from(*progresso_la) / 100.0, format!("o Real-Debrid já tem {progresso_la}%; depois baixa para este PC"), tamanho)
         } else {
             (rotulo, cor, fracao, motivo, tamanho)
         };
@@ -1216,7 +1227,9 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
      * do repack que ele está lendo; sem nada disso (o instalador acabou de abrir, o assistente
      * antes da página de instalar), 0%: a linha nunca fica sem porcentagem instalando. */
     let fracao = match &i.fim {
-        Some(_) => 1.0,
+        Some((true, _)) => 1.0,
+        // A que falhou não chegou ao fim: a barra cheia dizia o contrário.
+        Some((false, _)) => 0.0,
         None if total > 0 => (lido as f32 / total as f32).clamp(0.0, 1.0),
         None if fracao_do_instalador.is_some() => fracao_do_instalador.unwrap_or(0.0),
         None if partes > 0 => (atual.saturating_sub(1) as f32 / partes as f32).clamp(0.0, 1.0),
@@ -1583,14 +1596,58 @@ fn concluir(mundo: &mut Mundo, id: u64) {
     }
     let conjuntos = crate::hatch::conjuntos(&job.pasta);
     if !conjuntos.is_empty() && !crate::hatch::jogo_solto(&job.pasta, &conjuntos) {
+        crate::notificacoes::de_jogo("Download concluído", &format!("{} · descompactando agora", job.titulo));
         iniciar_extracao(mundo, id);
         return;
     }
     let pronto = escrever_marcador(&job);
     mundo.status = format!("{} terminou", job.titulo);
     instalar_sozinho(mundo, &pronto);
+    avisar_pronto(mundo, "Download concluído", &pronto);
     mundo.prontos_pendentes.push(pronto);
     podar(mundo);
+}
+
+/// O aviso do fim de um download ou de uma extração: o jogo, e o que acontece com ele agora.
+fn avisar_pronto(mundo: &Mundo, titulo: &str, pronto: &Pronto) {
+    let setup = Path::new(&pronto.alvo);
+    let agora = match pronto.estado.as_str() {
+        "instalar" if mundo.instalacoes.iter().any(|i| i.fim.is_none() && i.setup == setup) => "instalando agora",
+        "instalar" => "pronto para instalar: aperte A no jogo",
+        "classico" => "já está nos Clássicos",
+        "arquivos" => "os arquivos estão na pasta do download",
+        _ => "pronto para jogar",
+    };
+    crate::notificacoes::de_jogo(titulo, &format!("{} · {agora}", pronto.titulo));
+}
+
+/// As paradas da fila que pedem a pessoa: falhou, travou, sem espaço, sem caminho por aqui.
+///
+/// UMA VEZ POR PARADA. A tarefa que aparece aqui já parada (a lida do disco na abertura) não
+/// avisa: ninguém parou agora. E a que espera espaço tenta de novo sozinha, várias vezes: só
+/// volta a avisar depois de pronta ou pausada.
+fn avisar_paradas(mundo: &mut Mundo) {
+    const SEM_ESPACO: u8 = 3;
+    let mut agora = std::collections::HashMap::with_capacity(mundo.fila.jobs().len());
+    for job in mundo.fila.jobs() {
+        let (tipo, titulo, texto) = match &job.state {
+            State::Falhou { why } if *why != Why::Cancelada => (1u8, "O download falhou", why.frase().to_string()),
+            State::Travada { why } => (2, "O download travou", why.frase().to_string()),
+            State::Esperando { why: Why::SemEspaco, .. } => (SEM_ESPACO, "Falta espaço no disco", "o download continua quando houver espaço".to_string()),
+            State::Fila if job.degrau_atual() == Some(Degrau::Entregar) => (4, "O download precisa de você", "não dá para baixar por aqui: veja em Downloads".to_string()),
+            _ => (0, "", String::new()),
+        };
+        let antes = mundo.paradas.get(&job.id).copied();
+        if tipo == 0 && antes == Some(SEM_ESPACO) && !matches!(job.state, State::Pronta | State::Pausada) {
+            agora.insert(job.id, SEM_ESPACO);
+            continue;
+        }
+        if tipo != 0 && antes.is_some_and(|a| a != tipo) {
+            crate::notificacoes::de_jogo(titulo, &format!("{} · {texto}", job.titulo));
+        }
+        agora.insert(job.id, tipo);
+    }
+    mundo.paradas = agora;
 }
 
 /// As prontas mais antigas saem da lista.
@@ -1628,6 +1685,7 @@ async fn agendar(
             break;
         }
     }
+    avisar_paradas(mundo);
     publicar(mundo, worker, false);
 }
 
@@ -2997,8 +3055,11 @@ fn iniciar_extracao(mundo: &mut Mundo, id: u64) {
     let _ = std::thread::Builder::new().name("vitrine-hatchzip".into()).spawn(move || {
         let mut fim = crate::hatch::Fim::Ok;
         // Um conjunto por vez; o primeiro que não termina para os outros.
-        for conjunto in crate::hatch::conjuntos(&pasta) {
+        let conjuntos = crate::hatch::conjuntos(&pasta);
+        progresso.conjuntos.store(conjuntos.len() as u32, Ordering::Relaxed);
+        for (i, conjunto) in conjuntos.into_iter().enumerate() {
             progresso.milesimos.store(0, Ordering::Relaxed);
+            progresso.conjunto.store(i as u32, Ordering::Relaxed);
             // Ao lado do compactado: na raiz da tarefa, ou na pasta que o torrent trouxe.
             fim = crate::hatch::extrair(&conjunto, conjunto.parent().unwrap_or(&pasta), &progresso);
             if fim != crate::hatch::Fim::Ok {
@@ -3015,11 +3076,16 @@ fn extracao_terminou(mundo: &mut Mundo, id: u64, fim: crate::hatch::Fim) {
     if fim != crate::hatch::Fim::Ok {
         mundo.status = format!("{}: {}", job.titulo, fim.frase());
         mundo.extracao_erro.insert(id, fim.frase());
+        // Parada pela pessoa ou pelo fechar do Tungsten: não é falha.
+        if fim != crate::hatch::Fim::Interrompida {
+            crate::notificacoes::de_jogo("A extração não terminou", &format!("{} · {}", job.titulo, fim.frase()));
+        }
         return;
     }
     let pronto = escrever_marcador(&job);
     mundo.status = format!("{} pronto", job.titulo);
     instalar_sozinho(mundo, &pronto);
+    avisar_pronto(mundo, "Extração concluída", &pronto);
     mundo.prontos_pendentes.push(pronto);
     podar(mundo);
 }
@@ -3393,6 +3459,7 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
             frase.push_str(nota);
         }
         mundo.status = format!("{titulo}: a instalação não terminou");
+        crate::notificacoes::de_jogo("A instalação não terminou", &format!("{titulo} · {frase}"));
         mundo.instalacoes[idx].fim = Some((false, frase));
         return;
     }
@@ -3407,6 +3474,7 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
      * não se sabe onde foi parar é o pior erro possível aqui. */
     let Some((pasta, exe)) = pasta.and_then(|p| do_atalho.or_else(|| crate::instalador::executavel(&p)).map(|e| (p, e))) else {
         mundo.status = format!("{titulo}: instalador terminou");
+        crate::notificacoes::de_jogo("O instalador terminou", &format!("{titulo} · não achei onde o jogo ficou: veja em Downloads"));
         mundo.instalacoes[idx].fim = Some((
             true,
             "o instalador terminou, mas não sei onde o jogo foi parar · repack mantido".to_string(),
@@ -3454,6 +3522,7 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
         _ => "repack mantido: o jogo foi instalado fora da pasta de downloads".to_string(),
     };
     mundo.status = format!("{titulo} instalado");
+    crate::notificacoes::de_jogo("Instalação concluída", &format!("{titulo} · pronto para jogar"));
     // O que mais aconteceu: o runtime que o jogo pedia, o jogo tirado do pacote.
     let mut frase = format!("instalado em {} · {frase_limpeza}", pasta.display());
     for nota in &resultado.notas {
@@ -4380,6 +4449,7 @@ mod tests {
         let achados = crate::installed::vitrine_games(&raiz.join("Jogos"));
         assert_eq!(achados.len(), 1, "o jogo volta na proxima abertura");
         assert_eq!(achados[0].target, instalado.alvo);
+        assert_eq!(crate::notificacoes::pedidos_de("Repack de Teste"), ["Download concluído", "Extração concluída", "Instalação concluída"]);
         drop(servico);
         // Desfaz o registro de desinstalação que o instalador de teste criou.
         let _ = std::process::Command::new(destino.join("unins000.exe")).args(["/VERYSILENT", "/SUPPRESSMSGBOXES"]).status();
@@ -4424,6 +4494,7 @@ mod tests {
         // Sem a parte apagada o setup não instala mais: o cartão volta a "Baixar".
         assert!(crate::installed::vitrine_games(&raiz.join("Jogos")).is_empty());
         assert!(!pasta.join(BILHETE).exists());
+        assert_eq!(crate::notificacoes::pedidos_de("Repack Quebrado"), ["Download concluído", "Extração concluída", "A instalação não terminou"]);
     }
 
     /// A Vitrine fechou com o instalador rodando e ele terminou sozinho: a
@@ -4454,6 +4525,7 @@ mod tests {
         assert!(pronto.antes.ends_with("setup.exe"));
         assert!(destino.join("vitrine.jogo").exists());
         assert!(!repack.exists(), "o repack sai depois de instalar");
+        assert_eq!(crate::notificacoes::pedidos_de("Hades"), ["Instalação concluída"]);
         drop(servico);
         let _ = std::fs::remove_dir_all(&raiz);
     }
@@ -4487,6 +4559,7 @@ mod tests {
         }
         let linha = linha.expect("a linha nao apareceu");
         assert!(linha.motivo.contains("repack mantido"), "{}", linha.motivo);
+        assert_eq!(crate::notificacoes::pedidos_de("Misterio"), ["O instalador terminou"]);
         assert!(repack.join("setup.exe").exists());
         drop(servico);
         let _ = std::fs::remove_dir_all(&raiz);

@@ -211,7 +211,7 @@ impl Service {
                             };
                             let recado=crate::emulators::garantir(&pasta,&|m|manda(Event::Emulador(m))).unwrap_or_else(|e|e);
                             if let Ok(games)=crate::emulators::rescan(){manda(Event::Classics(games,Snapshot::default()));}
-                            if !recado.is_empty(){manda(Event::Emulador(recado));}
+                            if !recado.is_empty(){crate::notificacoes::de_jogo("Clássicos",&recado);manda(Event::Emulador(recado));}
                         });
                         continue;
                     },

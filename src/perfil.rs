@@ -25,6 +25,10 @@ pub struct Conquista {
     pub obtida: bool,
     /// "2025-03-14" quando obtida.
     pub data: String,
+    /// O instante como o Xbox o disse, em UTC: põe em ordem as do mesmo dia. Vazio nos
+    /// perfis guardados antes de ele existir.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub instante: String,
     pub gs: u32,
     pub secreta: bool,
     pub icone: String,
@@ -161,12 +165,16 @@ pub fn dia_br(segundos: u64) -> String {
     dia_br_no_fuso(segundos, None)
 }
 
-fn dia_br_no_fuso(segundos: u64, fuso: Fuso) -> String {
+fn hora_local(segundos: u64, fuso: Fuso) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
     use windows::Win32::{Foundation::FILETIME, System::Time::FileTimeToSystemTime};
     let ticks = segundos.saturating_add(11_644_473_600).saturating_mul(10_000_000);
     let mut utc = Default::default();
     let lido = unsafe { FileTimeToSystemTime(&FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 }, &mut utc) };
-    match lido.ok().and_then(|()| no_fuso(&utc, fuso)) {
+    lido.ok().and_then(|()| no_fuso(&utc, fuso))
+}
+
+fn dia_br_no_fuso(segundos: u64, fuso: Fuso) -> String {
+    match hora_local(segundos, fuso) {
         Some(l) => format!("{:02}/{:02}/{:04}", l.wDay, l.wMonth, l.wYear),
         None => String::new(),
     }
@@ -225,6 +233,7 @@ pub fn conquista_de(a: &xau_core::models::Achievement) -> Conquista {
         descricao: if obtida { a.description.clone() } else { a.locked_description.clone().filter(|d| !d.is_empty()).or_else(|| a.description.clone()) }.unwrap_or_default(),
         obtida,
         // A data "0001-01-01" é como o Xbox diz "sem data".
+        instante: if data.is_empty() || data.starts_with("0001") { String::new() } else { a.progression.as_ref().and_then(|p| p.time_unlocked.clone()).unwrap_or_default() },
         data: if data.starts_with("0001") { String::new() } else { data },
         gs,
         secreta,
@@ -285,7 +294,42 @@ pub fn montar(titulos: Vec<Jogo>, varredura: Vec<(u64, String, Conquista)>) -> V
 
 /// As obtidas primeiro, a mais recente na frente; depois as que faltam, as secretas no fim.
 pub fn ordenar_conquistas(lista: &mut [Conquista]) {
-    lista.sort_by(|a, b| b.obtida.cmp(&a.obtida).then(b.data.cmp(&a.data)).then(a.secreta.cmp(&b.secreta)));
+    lista.sort_by(|a, b| b.obtida.cmp(&a.obtida).then(b.data.cmp(&a.data)).then(b.instante.cmp(&a.instante)).then(a.secreta.cmp(&b.secreta)));
+}
+
+/// As últimas `n` conquistas da conta, a mais nova na frente: o ícone de cada uma. É a grade
+/// que o Xbox 360 mostra ao lado do avatar. As de 360 não têm ícone e ficam de fora.
+///
+/// `daqui` são as que o Tungsten viu sair (`celular::conquistas_recentes`, já em ordem): as
+/// mais novas que o perfil baixado entram na frente, porque ele ainda não sabe delas.
+pub fn ultimas_conquistas(p: Option<&Perfil>, daqui: &[crate::celular::Recente], n: usize) -> Vec<String> {
+    let baixado = p.map(|p| em_ordem(&p.baixado_em)).unwrap_or_default();
+    let mut out: Vec<String> = daqui.iter().filter(|r| !r.icone.is_empty() && minuto_local(r.quando / 1000) > baixado).map(|r| r.icone.clone()).take(n).collect();
+    let mut do_xbox: Vec<&Conquista> = p.into_iter().flat_map(|p| &p.jogos).flat_map(|j| &j.conquistas).filter(|c| c.obtida && !c.icone.is_empty() && !c.data.is_empty()).collect();
+    do_xbox.sort_by(|a, b| b.data.cmp(&a.data).then_with(|| b.instante.cmp(&a.instante)));
+    for c in do_xbox {
+        if out.len() >= n { break; }
+        if !out.contains(&c.icone) { out.push(c.icone.clone()); }
+    }
+    out
+}
+
+/// "23/12/2026 23:56" (`agora`) como "2026-12-23 23:56", que se compara como texto.
+fn em_ordem(quando: &str) -> String {
+    let (dia, hora) = quando.split_once(' ').unwrap_or((quando, ""));
+    let mut d = dia.split('/');
+    match (d.next(), d.next(), d.next()) {
+        (Some(d), Some(m), Some(a)) => format!("{a}-{m}-{d} {hora}"),
+        _ => String::new(),
+    }
+}
+
+/// Segundos Unix como "2026-12-23 23:56", no fuso deste computador.
+fn minuto_local(segundos: u64) -> String {
+    match hora_local(segundos, None) {
+        Some(l) => format!("{:04}-{:02}-{:02} {:02}:{:02}", l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute),
+        None => String::new(),
+    }
 }
 
 /// A capa da loja Microsoft em 256 px (26 KB em vez de ~100 KB) e por https.
@@ -445,6 +489,7 @@ fn conquista_360(a: &xau_core::models::Xbox360Achievement, ganha: Option<&xau_co
         gs: a.gamerscore.max(0) as u32,
         secreta: a.is_secret && !obtida,
         icone: String::new(),
+        instante: String::new(),
         raridade: raridade.and_then(|r| r.current_percentage.as_deref()).and_then(|p| p.parse().ok()).unwrap_or(-1.0),
     }
 }
@@ -746,6 +791,27 @@ mod tests {
 
     fn c(obtida: bool, data: &str, gs: u32) -> Conquista {
         Conquista { obtida, data: data.into(), gs, ..Default::default() }
+    }
+
+    /// A grade ao lado do avatar: conquistas, não capas; a mais nova primeiro, sem repetir.
+    #[test]
+    fn as_ultimas_conquistas_em_ordem() {
+        let com = |icone: &str, data: &str, instante: &str| Conquista { icone: icone.into(), instante: instante.into(), ..c(true, data, 5) };
+        let jogo = |conquistas: Vec<Conquista>| Jogo { imagem: "capa".into(), conquistas, ..Default::default() };
+        let p = Perfil {
+            baixado_em: "20/12/2026 12:00".into(),
+            jogos: vec![
+                jogo(vec![com("a", "2026-12-01", "2026-12-01T10:00:00Z"), com("b", "2026-12-01", "2026-12-01T18:00:00Z"), Conquista { icone: "falta".into(), ..c(false, "", 5) }]),
+                jogo(vec![com("c", "2026-12-15", ""), com("", "2026-12-16", ""), com("a", "2025-01-01", "")]),
+            ],
+            ..Default::default()
+        };
+        // 19/12 e 22/12 de 2026, ao meio-dia UTC: a primeira o perfil baixado já traz.
+        let r = |icone: &str, quando: u64| crate::celular::Recente { icone: icone.into(), quando, ..Default::default() };
+        let daqui = [r("nova", 1_797_940_800_000), r("velha", 1_797_681_600_000)];
+        assert_eq!(ultimas_conquistas(Some(&p), &daqui, 9), ["nova", "c", "b", "a"]);
+        assert_eq!(ultimas_conquistas(Some(&p), &daqui, 2), ["nova", "c"]);
+        assert!(ultimas_conquistas(None, &[], 9).is_empty());
     }
 
     #[test]

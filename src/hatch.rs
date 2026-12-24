@@ -82,9 +82,22 @@ pub fn danificado_pelo_texto(linha: &str) -> bool {
 #[derive(Default)]
 pub struct Progresso {
     pub milesimos: AtomicU32,
+    /// De quantos compactados é a tarefa, e qual é o da vez (de 0): os milésimos são só dele.
+    pub conjuntos: AtomicU32,
+    pub conjunto: AtomicU32,
     pub parar: AtomicBool,
     /// RAR sólido: a extração comum, que mantém o arquivo até o fim (ver `extrair`).
     pub manter: AtomicBool,
+}
+
+impl Progresso {
+    /// 0 a 1 da tarefa inteira. Com vários compactados, cada um vale uma parte igual: a barra
+    /// voltava a 0 a cada um.
+    pub fn fracao(&self) -> f32 {
+        let deste = self.milesimos.load(Ordering::Relaxed) as f32 / 1000.0;
+        let n = self.conjuntos.load(Ordering::Relaxed).max(1) as f32;
+        ((self.conjunto.load(Ordering::Relaxed) as f32 + deste) / n).clamp(0.0, 1.0)
+    }
 }
 
 fn binario() -> PathBuf {

@@ -443,6 +443,12 @@ fn laco(rx: mpsc::Receiver<Comando>, r: Compartilhado) {
                 let (r, canal, progresso) = (r.clone(), canal.clone(), progresso.clone());
                 let _ = std::thread::Builder::new().name("vitrine-nexus-instalar".into()).spawn(move || {
                     let fim = instalar(&c, id, &alvo, &r, &canal, progresso);
+                    let nome = if alvo.nome.is_empty() { format!("Mod {id}") } else { alvo.nome.clone() };
+                    match &fim {
+                        Ok(_) => crate::notificacoes::de_jogo("Mod instalado", &nome),
+                        Err(motivo) if motivo == CANCELADA => {}
+                        Err(motivo) => crate::notificacoes::de_jogo("O mod não foi instalado", &format!("{nome} · {motivo}")),
+                    }
                     publicar(&r, |x| {
                         x.ultimo = x.andamento.take().map(|mut a| {
                             a.fim = Some(match &fim { Ok(frase) => (true, frase.clone()), Err(motivo) => (false, motivo.clone()) });
@@ -1273,7 +1279,27 @@ impl Obra<'_> {
                 std::fs::rename(&pacote, aqui.join(nome_seguro)).map_err(|e| format!("Não consegui preparar o mod: {e}"))?;
                 continue;
             }
-            let fim = crate::hatch::extrair(&pacote, &aqui, &self.progresso);
+            // A porcentagem do extrator vai para a linha enquanto ele trabalha.
+            let fim = {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let (r, progresso, acabou) = (self.r, &self.progresso, AtomicBool::new(false));
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let mut antes = u32::MAX;
+                        while !acabou.load(Ordering::Acquire) {
+                            let m = progresso.milesimos.load(Ordering::Relaxed);
+                            if m != antes {
+                                antes = m;
+                                publicar(r, |x| if let Some(a) = x.andamento.as_mut().filter(|a| a.etapa.contains("Descompactando")) { a.fracao = m as f32 / 1000.0; });
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                    });
+                    let fim = crate::hatch::extrair(&pacote, &aqui, progresso);
+                    acabou.store(true, Ordering::Release);
+                    fim
+                })
+            };
             if self.parou() {
                 return Err(CANCELADA.into());
             }
