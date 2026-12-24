@@ -58,9 +58,9 @@ jobs:
         if: matrix.parte == 'testes'
         timeout-minutes: 30
         # Direto no programa: chamar o cargo de novo compilaria tudo outra vez. A pasta temporária
-        # do GitHub vem com nome curto (RUNNER~1), que o app não vê num PC comum.
+        # do GitHub vem com nome curto (RUNNER~1); esta fica no mesmo disco do perfil, como num PC comum.
         run: |
-          mkdir -p "$RUNNER_TEMP/t"; export TMP="$(cygpath -w "$RUNNER_TEMP/t")"; export TEMP="$TMP"
+          mkdir -p "$USERPROFILE/t"; export TMP="$USERPROFILE\\t"; export TEMP="$TMP"
           "./$(cat testes.caminho)" --test-threads 4 2>&1 | tee testes.log
       - uses: actions/upload-artifact@v7
         if: always() && matrix.parte == 'testes'
