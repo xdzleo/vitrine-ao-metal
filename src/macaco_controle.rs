@@ -373,7 +373,9 @@ impl Social {
             let (mut r, mut d, mut w, mut dl, mut tk, mut f) = (true, None, None, None, None, None);
             apply_input(p, ui, &mut library::Library::default(), &[], &grid, &mut r, &mut d, &mut w, &mut dl, &mut tk, &mut f);
         } else if ui.screen == layout::Screen::Social {
-            social_input(p, ui, &self.xbox, &self.discord, &self.zap, &mut self.party, &mut false);
+            // Como no laço de verdade: o tema do 360 tem a entrada dele.
+            let entra = if ui.tema == temas::Tema::Xbox360 { social_do_360 } else { social_input };
+            entra(p, ui, &self.xbox, &self.discord, &self.zap, &mut self.party, &mut false);
         }
         let _ = motion::step(ui, 0.016);
     }
