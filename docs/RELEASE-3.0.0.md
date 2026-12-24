@@ -41,6 +41,8 @@
 - **A faixa dourada** e o perfil dos amigos foram testados com dados de exemplo. Se algum amigo Gold aparecer
   em cinza, abra uma issue.
 - A pasta de instalação e os arquivos do programa continuam com o nome antigo, para a atualização funcionar.
+- **Atualizou pelo menu e o atalho ainda diz Tungsten?** O app já é o Matrix. Para trocar o nome do atalho,
+  rode o Setup uma vez.
 
 ## Créditos
 
