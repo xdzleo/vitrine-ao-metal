@@ -43,6 +43,10 @@ mod fan_nct;
 mod launchbox_fichas;
 mod extras_console;
 mod atalhos;
+mod avatar;
+mod avatar_cena;
+mod avatar_dados;
+mod avatar_figura;
 mod fans;
 mod midia_som;
 mod musica;
@@ -895,6 +899,8 @@ Texture2D<float4> logotipo : register(t12);
 Texture2D<float4> folha : register(t13);
 // O jogo aberto, ao vivo, atras do menu (ver `jogo_atras.rs`).
 Texture2D<float4> jogo : register(t15);
+// O avatar do tema Metro (ver `avatar.rs`), com alfa multiplicado.
+Texture2D<float4> boneco : register(t16);
 SamplerState atlas_sampler : register(s0);
 
 // A midia nao tem versoes menores: numa caixa bem menor que ela (o cartao de um tema), quatro
@@ -1262,6 +1268,12 @@ float4 shade(VSOut i) {
         float2 passo_uv = fwidth(i.uv);
         float mr = min(i.params.x, min(i.half_size.x, i.half_size.y));
         float ma = saturate(0.5 - sd_round_box(i.local, i.half_size, mr)) * i.fill.a;
+        if (i.params.w > 5.5) {
+            // Desenhado para a TV 4K: numa tela menor, quatro leituras tiram o serrilhado.
+            float2 d = passo_uv * 0.25;
+            return (boneco.SampleLevel(atlas_sampler, i.uv + d, 0) + boneco.SampleLevel(atlas_sampler, i.uv - d, 0)
+                + boneco.SampleLevel(atlas_sampler, i.uv + float2(d.x, -d.y), 0) + boneco.SampleLevel(atlas_sampler, i.uv + float2(-d.x, d.y), 0)) * 0.25 * ma;
+        }
         if (i.params.w > 4.5) {
             float3 q = jogo.SampleLevel(atlas_sampler, i.uv, 0).rgb;
             // Em HDR a cor vem linear e sem teto: o branco da tela vira 1, o que passa dele
@@ -1778,6 +1790,7 @@ fn xbox_loja_linhas(
         let numero = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1 << 63;
         let (rotulo, cor, motivo) = match &a.fim {
             None if a.pausado => ("PAUSADA", 3, String::new()),
+            None if a.etapa == "instalando" => ("INSTALANDO", 0, String::new()),
             None => ("BAIXANDO", 0, String::new()),
             Some(Ok(_)) => ("PRONTA", 1, "baixado: abra a ficha para jogar".to_string()),
             Some(Err(m)) => ("FALHOU", 2, m.clone()),
@@ -2951,7 +2964,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Tres: o atlas de glifos, o vetor de capas e o dos icones de conquista.
     let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 16,
+        NumDescriptors: 17,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         ..Default::default()
     })?;
@@ -3077,7 +3090,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- raiz e pipeline ---------------- */
     let srv_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 16,
+        NumDescriptors: 17,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -3487,6 +3500,16 @@ unsafe fn run() -> windows::core::Result<()> {
     let midia_srv = [9, 14].map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * n });
     // O jogo aberto atrás do menu rápido. Ver `jogo_atras.rs`.
     let mut fundo_do_jogo = jogo_atras::Fundo::new(&device, &queue, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 15 });
+    // O avatar do tema Metro: a textura nasce com o primeiro quadro dele. Até lá, uma vaga vazia.
+    let avatar_srv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size * 16 };
+    device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    }), avatar_srv);
+    let mut avatar_textura: Option<midia::MediaTexture> = None;
+    let mut avatar_fase = avatar::Fase::Comecando;
     let mut midia_texturas = [Some(midia::MediaTexture::new(&device, midia_srv[0], midia::W, midia::H)?), None];
     let mut palco = midia::Palco::default();
     let mut media_player = midia::Player::start();
@@ -3953,6 +3976,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let whatsapp_exemplo = shot.is_some() && std::env::args().any(|a| a.starts_with("--whatsapp") && a.ends_with("exemplo"));
     // As notificações do Windows: mensagem e chamada do WhatsApp com a Vitrine atrás.
     let mut avisos = notificacoes::Avisos::new();
+    // Os avisos de jogo que esperam a vez: o cartão da Vitrine mostra um de cada vez.
+    let mut avisos_de_jogo: std::collections::VecDeque<notificacoes::DeJogo> = Default::default();
     let mut loja_jogado = 0u64;
     // A tela de Downloads mostra as duas filas juntas: a dos torrents e a da conta Microsoft.
     let mut fila_linhas: Vec<layout::DownloadRow> = Vec::new();
@@ -6215,6 +6240,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if let Some(overlay) = achievement_overlay.as_mut() {
             match overlay.tick(&atlas,&fonts,&mut icon_array,&icon_cache) {
+                Ok(true) if overlay.mostra_aviso() => if let Some(engine) = sound.as_ref() { som_de_aviso(engine, &ui); },
                 Ok(true) => if let Some(engine) = sound.as_ref() {
                     // As do Xbox tocam o som delas em qualquer tema; no tema Xbox, todas.
                     let som = if ui.notificacao == toast_estilos::Estilo::XboxDiamante { sons_xbox::Som::ConquistaRara } else { sons_xbox::Som::Conquista };
@@ -6491,6 +6517,40 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             dirty = true;
         }
+        /* O FIM DE UM DOWNLOAD, DE UMA EXTRAÇÃO E DE UMA INSTALAÇÃO (e a falha), de qualquer
+         * loja. AQUI, ANTES DA PORTA DO QUADRO: com um jogo aberto a janela está escondida, e
+         * o que só é lido ao desenhar espera a pessoa voltar. Fora da frente, o cartão sai na
+         * janela das conquistas, por cima do jogo: a notificação do Windows não aparece em
+         * quem a desligou, e vai só para a central. */
+        for aviso in notificacoes::dos_jogos() {
+            if shot.is_some() { continue; }
+            ps5_guia::avisar(&mut ui, ps5_icones::BAIXAR, &aviso.titulo, &aviso.texto);
+            if !ps5_guia::quieto(&ui) { avisos_de_jogo.push_back(aviso); }
+            dirty = true;
+        }
+        // Num teste em segundo plano a janela nunca está na frente, e o cartão sairia por cima da
+        // tela de quem está usando o PC.
+        if !na_frente && !background_test {
+            while let Some(aviso) = avisos_de_jogo.pop_front() {
+                avisos.jogo(&aviso.titulo, &aviso.texto);
+                if achievement_overlay.is_none() {
+                    match achievement_overlay::Overlay::new(&device,&queue,&pipeline,&root_signature,&srv_heap,notification_scale) {
+                        Ok(overlay) => achievement_overlay = Some(overlay),
+                        Err(e) => eprintln!("aviso de jogo: {e}"),
+                    }
+                }
+                if let Some(overlay) = achievement_overlay.as_mut() { overlay.aviso(&aviso.titulo, &aviso.texto); }
+                dirty = true;
+            }
+        } else if ui.social.banner.is_none() {
+            // Um de cada vez: o cartão é um só, e o segundo apagava o primeiro.
+            if let Some(aviso) = avisos_de_jogo.pop_front() {
+                // Nos temas de console o próprio cartão já toca (ver `som_banner`).
+                if let Some(engine) = sound.as_ref().filter(|_| !no_console(&ui, sound.as_ref()) && !no_360(&ui, sound.as_ref())) { som_de_aviso(engine, &ui); }
+                ui.social.banner = Some((aviso.titulo, aviso.texto, Instant::now()));
+                dirty = true;
+            }
+        }
         while let Some(aviso) = whatsapp.aviso() {
             let olhando_zap = ui.screen == layout::Screen::Social && ui.social.aba == xbox_social::ABA_WHATSAPP;
             match aviso {
@@ -6542,6 +6602,13 @@ unsafe fn run() -> windows::core::Result<()> {
                     unsafe { focus_dashboard(hwnd) };
                 }
                 notificacoes::Clique::Vitrine => unsafe { focus_dashboard(hwnd) },
+                notificacoes::Clique::Downloads => {
+                    ui.keyboard = None;
+                    ui.screen = layout::Screen::Downloads;
+                    ui.focus = Focus::Grid;
+                    ui.download_confirm = 0;
+                    unsafe { focus_dashboard(hwnd) };
+                }
                 notificacoes::Clique::JogoRemoto => {
                     ui.keyboard = None;
                     ui.screen = layout::Screen::SystemPanel;
@@ -6725,6 +6792,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     Some(Ok(pasta)) => {
                         lib.baixando[i] = library::INSTALADO;
+                        notificacoes::de_jogo("Instalação concluída", &format!("{} · pronto para jogar", lib.title(i)));
                         // A cópia do caminho antigo continua no disco: o Apagar da ficha tira só ela.
                         ui.status = if !a.direto && xbox_loja::instalado(lib.title(i)) {
                             format!("{} instalado pela Loja do Windows. A cópia antiga pode sair em Apagar, na ficha", lib.title(i))
@@ -6735,6 +6803,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     Some(Err(motivo)) => {
                         let marca = marca_da_loja(id, lib.title(i));
                         lib.baixando[i] = marca;
+                        if !motivo.is_empty() && !motivo.starts_with("cancelado") {
+                            notificacoes::de_jogo("A instalação não terminou", &format!("{} · {motivo}", lib.title(i)));
+                        }
                         ui.status = format!("{}: {motivo}", lib.title(i));
                     }
                 }
@@ -6845,6 +6916,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     (Some(Err(motivo)), Some(i)) if lib.baixando[i] <= 100 => {
                         lib.baixando[i] = library::SEM_DOWNLOAD;
+                        if !motivo.contains("cancelado") {
+                            notificacoes::de_jogo("A instalação não terminou", &format!("{} · {motivo}", lib.title(i)));
+                        }
                         ui.status = format!("{}: {motivo}", lib.title(i));
                     }
                     _ => {}
@@ -6861,8 +6935,7 @@ unsafe fn run() -> windows::core::Result<()> {
             juntar_downloads(&mut ui, &fila_linhas, &loja_linhas, &steam_linhas, &mods_linhas, fila_ativos);
             // O mesmo som e o mesmo aviso do download da fila, e o jogo já na tela inicial.
             if !chegaram.is_empty() {
-                for titulo in &chegaram { ps5_guia::avisar(&mut ui, ps5_icones::BAIXAR, "Download concluído", titulo); }
-                if let Some(engine) = sound.as_mut() { som_de_aviso(engine, &ui); }
+                for titulo in &chegaram { notificacoes::de_jogo("Instalação concluída", &format!("{titulo} · pronto para jogar")); }
                 console_layout::refresh_home(&mut ui, &lib, &order);
             }
         }
@@ -6934,6 +7007,10 @@ unsafe fn run() -> windows::core::Result<()> {
         let preview_pendente = ui.screen == layout::Screen::Library && ui.focus == Focus::Grid && ultimo_foco > 0 && !xboxish::na_casa(&ui)
             && ui.grid_preview.is_none() && fichas.get(&ultimo_foco).is_some_and(|i| !i.trailer.is_empty());
         if preview_pendente && foco_desde.elapsed() >= PREVIEW_DEPOIS {
+            dirty = true;
+        }
+        if ui.tema == temas::Tema::Xbox360 && (avatar::tem_quadro() || avatar::fase() != avatar_fase) {
+            avatar_fase = avatar::fase();
             dirty = true;
         }
         if video_quando.is_some_and(|t| Instant::now() >= t) {
@@ -8234,18 +8311,20 @@ unsafe fn run() -> windows::core::Result<()> {
                 perfil_screen::Pedido::Lista { title_id, x360 } => service.send(xbox::Command::ListaPerfil { title_id, x360 }),
                 perfil_screen::Pedido::Nada => {}
             }
+            if let Some(xuid) = x360_paginas::ficha_que_falta(&mut ui) { service.send(xbox::Command::FichaDe(xuid)); }
             pending = Pending { quit: pending.quit, ..Default::default() };
         }
         /* AS ARTES DO PAINEL DO PERFIL: só as que a tela mostra (e um pouco em volta) são
          * baixadas, quando a pessoa chega nelas; as já guardadas saem do disco. */
-        if ui.screen == layout::Screen::Perfil {
+        let de_fora = x360::artes_de_fora(&ui);
+        if ui.screen == layout::Screen::Perfil || de_fora.is_some() {
             // A aba Recentes: relê o histórico só quando uma conquista nova foi gravada.
             let versao = celular::versao_conquistas();
             if ui.perfil.precisa_recentes(versao) {
                 ui.perfil.trocar_recentes(celular::conquistas_recentes(), versao);
                 dirty = true;
             }
-            let artes = ps5_trofeus::artes(&ui);
+            let artes = de_fora.unwrap_or_else(|| ps5_trofeus::artes(&ui));
             if artes != perfil_artes {
                 service.send(xbox::Command::IconesPerfil(artes.clone()));
                 perfil_artes = artes;
@@ -8980,7 +9059,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 layout::DownloadAction::Principal(id) if loja_ids.contains_key(&id) => {
                     let produto = loja_ids[&id].clone();
                     match ui.downloads.iter().find(|l| l.id == id).map(|l| l.rotulo.as_str()) {
-                        Some("BAIXANDO") => loja.send(xbox_loja::Comando::Pausar(produto, true)),
+                        Some("BAIXANDO" | "INSTALANDO") => loja.send(xbox_loja::Comando::Pausar(produto, true)),
                         Some("PAUSADA") => loja.send(xbox_loja::Comando::Pausar(produto, false)),
                         _ => loja.send(xbox_loja::Comando::Esquecer(produto)),
                     }
@@ -9981,6 +10060,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     if let Some(i) = cartao_do_catalogo(&lib, &linha.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_por_uri, |u| queue::identidade(u).0 == linha.id)) { onde_na_lib.insert(linha.id, i); }
                 }
             }
+            // Instalando, o cartão já aponta para o instalador: é por ele que a barra e a capa chegam.
+            for (id, setup) in &snapshot.instalando {
+                if let Some(i) = (0..lib.len()).find(|&i| lib.target(i) == setup.as_str()) { onde_na_lib.insert(*id, i); }
+            }
             fila_linhas = snapshot
                 .linhas
                 .iter()
@@ -10048,7 +10131,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * vez que a pessoa mexer no filtro, que é quando ela já está
              * esperando a tela mudar. */
             for pronto in snapshot.prontos.iter().skip(prontos_vistos) {
-                ps5_guia::avisar(&mut ui, ps5_icones::BAIXAR, if pronto.estado == "instalar" { "Pronto para instalar" } else { "Download concluído" }, &pronto.titulo);
+                // O aviso e o som saem de `notificacoes::de_jogo`, também com a janela escondida.
                 /* O JOGO QUE A ABA RECOMP PEDIU CHEGOU: o serviço acha a cópia dentro
                  * do que a fila entregou e instala o port com ela. */
                 if let Some(srv) = recomp_srv.as_ref() {
@@ -10087,12 +10170,6 @@ unsafe fn run() -> windows::core::Result<()> {
                     visible = filtrar(&lib, &order, &ui);
                     reencontrar_foco(&mut ui, &lib, &visible, marcas);
                     covers_dirty = true;
-                }
-                if let Some(engine) = sound.as_mut() {
-                    /* O FIM DE UM DOWNLOAD DE TRÊS HORAS É O EVENTO MAIS
-                     * IMPORTANTE DESTE SUBSISTEMA. Num console, isso é um som
-                     * — e é o único com corpo, porque acontece uma vez. */
-                    som_de_aviso(engine, &ui);
                 }
             }
             if prontos_vistos!=snapshot.prontos.len(){console_layout::refresh_home(&mut ui,&lib,&order);}
@@ -10150,7 +10227,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             ui.perfil.pct = snapshot.perfil_pct;
             ui.perfil.etapa = snapshot.perfil_etapa.clone();
-            if snapshot.ficha.is_some() && !amigos_exemplo { ui.x360.pag.ficha = snapshot.ficha.clone(); }
+            if let Some(f) = snapshot.ficha.clone().filter(|_| !amigos_exemplo) { x360_paginas::guardar_ficha(&mut ui, f); }
             match aviso_perfil_teste.as_deref() {
                 Some("fim") => { ui.perfil.aviso = true; ui.perfil.pct = None; ui.perfil.concluido = Some(Instant::now() - std::time::Duration::from_secs(1)); }
                 Some(v) => if let Ok(p) = v.parse() { ui.perfil.aviso = true; ui.perfil.pct = Some(p); ui.perfil.etapa = "Jogos de Xbox 360: 128 de 324".into(); },
@@ -11311,6 +11388,18 @@ unsafe fn run() -> windows::core::Result<()> {
             v.status = media_player.status() as u8;
             v.pausado = media_player.paused();
         }
+        {
+            let vivo = (VISIVEL.with(std::cell::Cell::get) || background_test) && !ui.motion.reduced && ultimo_botao.elapsed().as_secs() < 60;
+            let pedido = x360::avatar_a_vista(&ui, vivo);
+            avatar::mostrar(pedido);
+            if pedido.is_none() {
+                ui.x360.avatar_pronto = false;
+            } else if let Some(q) = avatar::quadro() {
+                if midia::MediaTexture::subir(&mut avatar_textura, &device, avatar_srv, &cmd_list, &q, avatar::L as u32, avatar::A as u32) && !ui.x360.avatar_pronto {
+                    (ui.x360.avatar_pronto, dirty) = (true, true);
+                }
+            }
+        }
         if video_da_chamada {
             if let Some(frame) = discord_video::quadro().filter(|f| !f.is_empty()) {
                 let vaga = ui.midia.vaga;
@@ -11340,7 +11429,7 @@ unsafe fn run() -> windows::core::Result<()> {
          *
          * O que indica: a ficha passou a ter conquistas, ou o retrato do Xbox
          * mudou porque um lote de arte terminou de comprimir. */
-        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social || xboxish::mostra_amigos(&ui) || ui.screen == layout::Screen::Perfil
+        if icons_dirty && (!ui.achievements.is_empty() || !ui.avatar_url.is_empty() || ui.screen == layout::Screen::Social || xboxish::mostra_amigos(&ui) || ui.screen == layout::Screen::Perfil || x360::artes_de_fora(&ui).is_some()
             || (ui.tema == temas::Tema::Ps5ish && !ui.social.retrato.amigos.is_empty())) {
             /* Arte nova pode ter chegado por qualquer serviço (a foto do perfil vem pelo do
              * Xbox): o que estava marcado como ausente é perguntado de novo. Antes só o
@@ -11366,8 +11455,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     .filter(|f| ui.ps5.fotos.get(f).is_none_or(|s| *s < 0)).collect();
                 for foto in faltam { let slot = icon_array.pedir(&foto); ui.ps5.fotos.insert(foto, slot); }
             }
-            if ui.screen == layout::Screen::Perfil {
-                for url in ps5_trofeus::artes(&ui) {
+            let de_fora = x360::artes_de_fora(&ui);
+            if ui.screen == layout::Screen::Perfil || de_fora.is_some() {
+                for url in de_fora.unwrap_or_else(|| ps5_trofeus::artes(&ui)) {
                     let slot = ui.perfil.icones.entry(url).or_insert(-1);
                     if *slot < 0 { *slot = -2; }
                 }
@@ -11404,11 +11494,13 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.avatar = icon_array.slice_of(&ui.avatar_url);
             }
             // E as artes do painel do perfil.
-            if ui.screen == layout::Screen::Perfil {
-                if trocaram {
-                    ui.perfil.icones.clear();
-                    icons_dirty = true;
-                }
+            // Fora das telas que as mostram, o pedido é esquecido junto: na volta, refaz.
+            if trocaram {
+                ui.perfil.icones.clear();
+                perfil_artes.clear();
+                icons_dirty = true;
+            }
+            if ui.screen == layout::Screen::Perfil || x360::artes_de_fora(&ui).is_some() {
                 for (url, slot) in ui.perfil.icones.iter_mut() {
                     if *slot < 0 { *slot = icon_array.slice_of(url); }
                 }
@@ -12312,7 +12404,7 @@ fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
         match t.aba {
             0 => {
                 if pessoa.is_some() {
-                    por(Acao::Abrir, "Conversar", ic::ACCOUNT, false);
+                    por(Acao::Abrir, if ui.tema == temas::Tema::Xbox360 { "Enviar mensagem" } else { "Conversar" }, ic::ACCOUNT, false);
                     // A party é do Xbox: quem é de outra rede é chamado para o jogo.
                     if redes::qual(xuid) == redes::Qual::Steam {
                         por(Acao::ConvidarJogo, "Convidar para o jogo aberto", ic::GAME, false);
@@ -12322,13 +12414,14 @@ fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
                     } else if ui.party.ativa() {
                         por(Acao::PartyConvidar, "Convidar para a party", ic::VOLUME, false);
                     } else {
-                        por(Acao::PartyCriar, "Criar party com voz", ic::VOLUME, false);
+                        por(Acao::PartyCriar, if ui.tema == temas::Tema::Xbox360 { "Iniciar um grupo" } else { "Criar party com voz" }, ic::VOLUME, false);
                     }
                 }
                 if ui.party.ativa() {
                     por(Acao::PartySair, "Sair da party", ic::CLOSE, false);
                 }
-                por(Acao::BuscarAmigo, "Adicionar amigo", ic::SEARCH, false);
+                // No tema do 360 isto é o perfil de quem já é amigo; a busca fica em Jogadores.
+                if ui.tema != temas::Tema::Xbox360 || pessoa.is_none() { por(Acao::BuscarAmigo, "Adicionar amigo", ic::SEARCH, false); }
             }
             1 => {
                 if pessoa.is_some() {

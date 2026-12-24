@@ -8,7 +8,7 @@
 //! Só o desenho e o andar pelas listas moram aqui. O que cada aperto FAZ no mundo (mandar a
 //! mensagem, aceitar o pedido, abrir o grupo) continua sendo do laço (`social_acao`).
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     console_model::Page,
@@ -26,8 +26,11 @@ use crate::{
     theme::{alpha, Color, Theme},
     x360::{corpo_do_inicio, foto},
     redes,
-    xbox_social::{self, Acao, Ficha, Mensagem, Menu, Pessoa, ABA_DISCORD, ABA_STEAM, ABA_UBISOFT, ABA_WHATSAPP},
+    xbox_social::{Acao, Ficha, Mensagem, Menu, Pessoa, ABA_DISCORD, ABA_STEAM, ABA_UBISOFT, ABA_WHATSAPP},
 };
+
+#[path = "x360_avatar.rs"]
+mod editor;
 
 /* O painel, na régua de 1280×720. */
 const X: f32 = 207.0;
@@ -39,6 +42,10 @@ const ABA_H: f32 = 44.0;
 /// Onde começam as linhas, embaixo das abas.
 const LISTA_Y: f32 = 148.0;
 const LINHA: f32 = 69.0;
+/// As linhas de uma frase só: as das mensagens e as das ações.
+const BAIXA: f32 = 42.0;
+/// Onde a coluna da esquerda acaba, nas páginas de duas colunas.
+const MEIO: f32 = 638.7;
 const TEXTO: Letra = (Normal, 23.5);
 const EMBAIXO: Letra = (Normal, 22.0);
 const FORTE: Letra = (Meia, 23.0);
@@ -52,10 +59,11 @@ const VERDE: Color = argb(0xff078a06);
 const NO_VERDE: Color = argb(0xffbfe3bd);
 const FECHADA: Color = argb(0xff4d5c6b);
 const NA_FECHADA: Color = argb(0xfff0f3f5);
-const FIO: Color = argb(0xffb4bcc1);
+const FIO: Color = argb(0xffb1b9bc);
+/// Uma ação que agora não dá para fazer.
+const APAGADA: Color = argb(0xff939a9e);
 const LONGE: Color = argb(0xffdf4a28);
 const PERTO: Color = argb(0xff1f9c1f);
-const NOVA: Color = argb(0xffe08a1c);
 
 /// As abas da Comunidade, na ordem do console.
 pub const GRUPO: usize = 0;
@@ -80,11 +88,20 @@ pub struct Estado {
     meu: bool,
     pelo_meu: bool,
     meu_sel: usize,
+    /// O editor do avatar, por cima da página do perfil.
+    avatar: bool,
+    ed: editor::Editor,
     /// A conquista em foco na grade do jogo aberto (`Page::Achievements`).
     do_jogo: usize,
-    /// O que o Xbox diz da pessoa do perfil aberto, e de quem já foi pedido.
-    pub ficha: Option<Arc<Ficha>>,
+    /// O que o Xbox já disse de cada pessoa, e a última pedida.
+    fichas: HashMap<String, Arc<Ficha>>,
     pedida: String,
+    /// A ação em foco na página da mensagem.
+    ato: Option<Ato>,
+    /// O perfil foi aberto da conversa com esta pessoa: fechado, volta para ela.
+    da_conversa: Option<String>,
+    /// Os amigos estão à mostra para escolher com quem falar.
+    escolhe: bool,
     /// A lista mudou de dona: as fotos dela precisam ser pedidas.
     fotos: bool,
 
@@ -100,14 +117,14 @@ const FAZ_TEMPO: f32 = 99.0;
 impl Default for Estado {
     fn default() -> Self {
         Estado {
-            com: AMIGOS, esp: None, por_nome: false, pessoal: false, meu: false, pelo_meu: false, meu_sel: 0, do_jogo: 0, ficha: None, pedida: String::new(), fotos: false,
+            com: AMIGOS, esp: None, por_nome: false, pessoal: false, meu: false, pelo_meu: false, meu_sel: 0, avatar: false, ed: editor::Editor::novo(), do_jogo: 0, fichas: HashMap::new(), pedida: String::new(), ato: None, da_conversa: None, escolhe: false, fotos: false,
             topo: Anima::em(0.0), chave: 0, tipo: 0, t: 0.0, troca: (FAZ_TEMPO, 1.0),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Qual { Comunidade = 1, Servico, Conversa, Opcoes, Eu, Jogos, Grade }
+enum Qual { Comunidade = 1, Servico, Conversa, Opcoes, Eu, Jogos, Grade, Avatar }
 
 /// A página deste tema que está na tela, se alguma está.
 fn qual(ui: &UiState) -> Option<Qual> {
@@ -120,6 +137,7 @@ fn qual(ui: &UiState) -> Option<Qual> {
         Screen::Social if so.aba >= ABA_DISCORD => Qual::Servico,
         Screen::Social => Qual::Comunidade,
         Screen::Perfil if ui.perfil.jogo.is_some() => Qual::Grade,
+        Screen::Perfil if ui.x360.pag.meu && ui.x360.pag.avatar => Qual::Avatar,
         Screen::Perfil if ui.x360.pag.meu => Qual::Eu,
         Screen::Perfil => Qual::Jogos,
         Screen::Console if ui.console.page == Page::Achievements => Qual::Grade,
@@ -130,6 +148,11 @@ fn qual(ui: &UiState) -> Option<Qual> {
 /// Uma página destas está na tela, com o Início atrás.
 pub fn aberta(ui: &UiState) -> bool { qual(ui).is_some() }
 
+/// O avatar que a página mostra: quanto está virado e de onde é visto.
+pub fn avatar_a_vista(ui: &UiState) -> Option<(f32, crate::avatar::Vista)> {
+    match qual(ui)? { Qual::Avatar => Some(editor::vista(&ui.x360.pag)), Qual::Eu => Some((0.25, crate::avatar::Vista::Corpo)), _ => None }
+}
+
 /* ------------------------------------------------------------------ */
 /* As linhas da Comunidade                                            */
 /* ------------------------------------------------------------------ */
@@ -137,6 +160,8 @@ pub fn aberta(ui: &UiState) -> bool { qual(ui).is_some() }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Linha {
     Faz(Acao),
+    /// "Criar nova", a primeira das mensagens.
+    Nova,
     /// Alguém do grupo que não está entre os amigos.
     Membro,
     Pedido(usize),
@@ -160,7 +185,7 @@ fn linhas(ui: &UiState) -> Vec<Linha> {
         }
         MENSAGENS => {
             let quem = |nova: bool| r.amigos.iter().enumerate().filter(move |(_, p)| p.nao_lida == nova && (nova || !p.ultima.is_empty())).map(|(i, _)| Linha::Pessoa(i));
-            (0..r.pedidos.len()).map(Linha::Pedido).chain((0..r.convites.len()).map(Linha::Convite)).chain(quem(true)).chain(quem(false)).collect()
+            std::iter::once(Linha::Nova).chain((0..r.pedidos.len()).map(Linha::Pedido)).chain((0..r.convites.len()).map(Linha::Convite)).chain(quem(true)).chain(quem(false)).collect()
         }
         JOGADORES => std::iter::once(Linha::Faz(Acao::BuscarAmigo)).chain((0..if so.aba == 2 { r.busca.len() } else { 0 }).map(Linha::Pessoa)).collect(),
         _ => {
@@ -198,10 +223,11 @@ pub fn comunidade(ui: &mut UiState, com: usize) {
     let e = &mut ui.x360.pag;
     let com = com.min(JOGADORES);
     if com != e.com { e.troca = (0.0, if com > e.com { 1.0 } else { -1.0 }); }
-    (e.com, e.esp, e.pessoal, e.fotos) = (com, None, false, true);
+    (e.com, e.esp, e.pessoal, e.fotos, e.escolhe) = (com, None, false, true, false);
     let aba = if com == JOGADORES { 2 } else { 0 };
     if ui.social.aba != aba { ui.social.trocar_aba(aba); }
-    ir_para(ui, 0);
+    // Nas mensagens, o foco cai na primeira que chegou; "Criar nova" fica logo acima.
+    ir_para(ui, (com == MENSAGENS && linhas(ui).len() > 1) as usize);
 }
 
 fn trocar_servico(ui: &mut UiState, aba: usize) {
@@ -215,8 +241,21 @@ fn trocar_servico(ui: &mut UiState, aba: usize) {
 /// Comunidade vai atrás dela.
 fn acertar(ui: &mut UiState) {
     ui.social.na_trilha = false;
-    let so = &ui.social;
+    let so = &mut ui.social;
+    if so.no_chat {
+        // A página da mensagem sempre mostra uma: é dela que as ações falam.
+        ui.x360.pag.da_conversa = None;
+        so.selecionando = !so.conversa().1.is_empty();
+    }
     if so.menu.is_some() || so.no_chat || so.visor.is_some() { return; }
+    // Fechado o perfil que a conversa abriu, a conversa volta.
+    if let Some(quem) = ui.x360.pag.da_conversa.take() {
+        if so.selecionada().is_some_and(|p| p.xuid == quem) {
+            (so.no_chat, so.rolagem) = (true, 0);
+            return;
+        }
+    }
+    let so = &ui.social;
     match (so.aba, ui.x360.pag.com) {
         (2, com) if com != JOGADORES => comunidade(ui, JOGADORES),
         (0, JOGADORES) => comunidade(ui, AMIGOS),
@@ -240,14 +279,29 @@ pub fn a_vista(ui: &UiState) -> Option<Vec<usize>> {
     Some(l[k.saturating_sub(10)..(k + 12).min(l.len())].iter().filter_map(|l| match l { Linha::Pessoa(i) => Some(*i), _ => None }).collect())
 }
 
-/// De quem falta saber o gamerscore e a reputação: a pessoa do perfil aberto.
+/// De quem falta saber a conta, o gamerscore e a reputação: a pessoa do cartão à vista.
 pub fn ficha_que_falta(ui: &mut UiState) -> Option<String> {
-    if !tem_pessoal(ui) || qual(ui) != Some(Qual::Opcoes) { return None; }
-    let x = ui.social.selecionada().map(|p| p.xuid.clone())?;
+    let x = match qual(ui)? {
+        Qual::Eu => ui.xbox_xuid.clone(),
+        Qual::Opcoes if !tem_pessoal(ui) => return None,
+        Qual::Opcoes | Qual::Conversa => ui.social.selecionada().map(|p| p.xuid.clone())?,
+        _ => return None,
+    };
     let e = &mut ui.x360.pag;
     if e.pedida == x || x.is_empty() || !x.bytes().all(|b| b.is_ascii_digit()) { return None; }
     e.pedida.clone_from(&x);
     Some(x)
+}
+
+/// O Xbox respondeu sobre alguém.
+pub fn guardar_ficha(ui: &mut UiState, f: Arc<Ficha>) { ui.x360.pag.fichas.insert(f.xuid.clone(), f); }
+
+/// A arte do último jogo e das últimas conquistas do amigo do perfil aberto.
+pub fn artes_da_ficha(ui: &UiState) -> Option<Vec<String>> {
+    if qual(ui) != Some(Qual::Opcoes) || !tem_pessoal(ui) { return None; }
+    let f = ui.x360.pag.fichas.get(&ui.social.selecionada()?.xuid)?;
+    let v: Vec<String> = std::iter::once(&f.jogo_arte).chain(&f.conquistas).filter(|u| !u.is_empty()).cloned().collect();
+    (!v.is_empty()).then_some(v)
 }
 
 /* ------------------------------------------------------------------ */
@@ -298,8 +352,13 @@ pub fn passo_social(ui: &mut UiState, p: &crate::Pending) -> Quer {
             trocar_servico(ui, (ui.social.aba as i32 + lado).clamp(ABA_DISCORD as i32, ABA_UBISOFT as i32) as usize);
             return Quer::Nada;
         }
+        Some(Qual::Conversa) => return passo_da_conversa(ui, p),
         Some(Qual::Comunidade) => {}
         _ => return Quer::Passa,
+    }
+    if p.back && ui.x360.pag.escolhe {
+        comunidade(ui, MENSAGENS);
+        return Quer::Nada;
     }
     if p.back { return Quer::Sair; }
     let com = ui.x360.pag.com;
@@ -312,20 +371,26 @@ pub fn passo_social(ui: &mut UiState, p: &crate::Pending) -> Quer {
     if !p.typed.is_empty() && com == JOGADORES { return Quer::Buscar(p.typed.clone()); }
     if l.is_empty() { return Quer::Nada; }
     // Os gatilhos pulam uma tela da lista.
-    let desce = p.down as usize + (p.filter_next as usize + p.pagina_baixo as usize) * 6;
-    let sobe = p.up as usize + (p.filter_prev as usize + p.pagina_cima as usize) * 6;
+    let tela = if com == MENSAGENS { 10 } else { 6 };
+    let desce = p.down as usize + (p.filter_next as usize + p.pagina_baixo as usize) * tela;
+    let sobe = p.up as usize + (p.filter_prev as usize + p.pagina_cima as usize) * tela;
     let k = (posicao(ui, &l) + desce).saturating_sub(sobe).min(l.len() - 1);
     // Sempre, e não só quando anda: a linha com a cor do foco é a que o A abre.
     ir_para(ui, k);
     match l[k] {
         Linha::Pessoa(_) if !p.typed.is_empty() => Quer::Abrir(p.typed.clone()),
-        Linha::Pessoa(_) if p.accept && com == MENSAGENS => Quer::Abrir(String::new()),
+        Linha::Pessoa(_) if p.accept && (com == MENSAGENS || ui.x360.pag.escolhe) => Quer::Abrir(String::new()),
         Linha::Pessoa(_) if p.accept || (p.favorite && com == MENSAGENS) => {
             ui.x360.pag.pessoal = false;
             Quer::Perfil
         }
         Linha::Pessoa(i) if p.favorite && com == AMIGOS => Quer::Faz(do_grupo(ui, &ui.social.retrato.amigos[i].xuid).0),
         Linha::Pessoa(_) if p.toggle_search && com == JOGADORES => Quer::Faz(Acao::PedirAmizade),
+        l if com == MENSAGENS && (p.toggle_search || (p.accept && l == Linha::Nova)) => {
+            comunidade(ui, AMIGOS);
+            ui.x360.pag.escolhe = true;
+            Quer::Nada
+        }
         _ if p.toggle_search && com == AMIGOS => {
             ui.x360.pag.por_nome ^= true;
             Quer::Nada
@@ -346,6 +411,69 @@ pub fn passo_social(ui: &mut UiState, p: &crate::Pending) -> Quer {
     }
 }
 
+/// O que dá para fazer com a mensagem aberta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ato { Faz(Acao), Anterior, Proxima, Perfil }
+
+/// As ações da mensagem aberta, na ordem das do console, e se agora dá para fazer cada uma.
+fn atos(ui: &UiState) -> Vec<(Ato, &'static str, bool)> {
+    let so = &ui.social;
+    let Some(q) = so.selecionada() else { return Vec::new() };
+    let (com, mensagens, ..) = so.conversa();
+    let n = if com == q.xuid { mensagens.len() } else { 0 };
+    let zap = so.aba == ABA_WHATSAPP;
+    let m = so.mensagem_em_foco().filter(|_| n > 0);
+    let mut v = Vec::new();
+    if let Some(m) = m.filter(|m| zap && !m.arquivo.is_empty()) { v.push((Ato::Faz(Acao::AbrirMidia), if m.video { "Ver o vídeo" } else { "Ver a foto" }, true)); }
+    v.push((Ato::Faz(Acao::Escrever), if !so.rascunho.is_empty() { "Continuar a escrever" } else if n == 0 { "Escrever" } else { "Responder" }, true));
+    if m.is_some_and(|m| zap && !m.id.is_empty()) { v.push((Ato::Faz(Acao::Responder), "Responder a esta", true)); }
+    if tem_ficha(&q.xuid, so.aba) { v.push((Ato::Perfil, "Ver o perfil", true)); }
+    if n > 1 { v.extend([(Ato::Anterior, "Mensagem anterior", so.rolagem + 1 < n), (Ato::Proxima, "Próxima mensagem", so.rolagem > 0)]); }
+    if !so.chamada.ativa() && (zap || (so.aba == ABA_DISCORD && q.xuid.starts_with("dm:"))) { v.push((Ato::Faz(Acao::Ligar), "Ligar", true)); }
+    v
+}
+
+/// A pessoa é do Xbox, vista fora das abas dos outros serviços: tem perfil para abrir.
+fn tem_ficha(xuid: &str, aba: usize) -> bool { aba < ABA_DISCORD && redes::do_xbox(xuid) }
+
+fn ato_em_foco(ui: &UiState, v: &[(Ato, &str, bool)]) -> usize { ui.x360.pag.ato.and_then(|a| v.iter().position(|x| x.0 == a)).unwrap_or(0) }
+
+/// A página da mensagem: cima e baixo nas ações, os lados e os gatilhos nas mensagens.
+fn passo_da_conversa(ui: &mut UiState, p: &crate::Pending) -> Quer {
+    if p.back {
+        (ui.social.selecionando, ui.social.respondendo, ui.x360.pag.ato) = (false, None, None);
+        return Quer::Passa;
+    }
+    // Durante uma chamada, X e Y são do microfone e de desligar.
+    if !p.typed.is_empty() || ((p.favorite || p.toggle_search) && ui.social.chamada.ativa()) { return Quer::Passa; }
+    let n = ui.social.conversa().1.len();
+    let pular = |k: usize, mais: usize, menos: usize| (k + mais).min(n.saturating_sub(1)).saturating_sub(menos);
+    let antes = p.left as usize + p.tab_prev as usize + (p.filter_prev as usize + p.pagina_cima as usize) * 5;
+    let depois = p.right as usize + p.tab_next as usize + (p.filter_next as usize + p.pagina_baixo as usize) * 5;
+    ui.social.rolagem = pular(ui.social.rolagem, antes, depois);
+    let v = atos(ui);
+    if v.is_empty() { return Quer::Nada; }
+    let k = (ato_em_foco(ui, &v) + p.down as usize).saturating_sub(p.up as usize).min(v.len() - 1);
+    let (ato, _, da) = v[k];
+    ui.x360.pag.ato = Some(ato);
+    if !p.accept || !da { return Quer::Nada; }
+    match ato {
+        Ato::Faz(acao) => {
+            // Um texto novo não herda a citação de um que foi largado.
+            if acao == Acao::Escrever && ui.social.rascunho.is_empty() { ui.social.respondendo = None; }
+            return Quer::Faz(acao);
+        }
+        Ato::Anterior => ui.social.rolagem = pular(ui.social.rolagem, 1, 0),
+        Ato::Proxima => ui.social.rolagem = pular(ui.social.rolagem, 0, 1),
+        Ato::Perfil => {
+            (ui.x360.pag.da_conversa, ui.x360.pag.pessoal) = (ui.social.selecionada().map(|p| p.xuid.clone()), false);
+            (ui.social.no_chat, ui.social.selecionando) = (false, false);
+            return Quer::Perfil;
+        }
+    }
+    Quer::Nada
+}
+
 /// O pedido (ou o convite) é uma linha da aba deles no serviço.
 fn abrir_pedido(ui: &mut UiState, i: usize) -> Quer {
     ui.social.trocar_aba(1);
@@ -355,12 +483,12 @@ fn abrir_pedido(ui: &mut UiState, i: usize) -> Quer {
 
 /// O que há na página do próprio perfil.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Meu { Conquistas, Retro, Atividade, Amigos, Atualizar }
+enum Meu { Conquistas, Retro, Atividade, Amigos, Avatar, Atualizar }
 
 fn do_meu(ui: &UiState) -> Vec<(Meu, &'static str)> {
     let mut v = vec![(Meu::Conquistas, "Conquistas")];
     if tem_retro(ui) { v.push((Meu::Retro, "RetroAchievements")); }
-    v.extend([(Meu::Atividade, "Atividade recente"), (Meu::Amigos, "Amigos"), (Meu::Atualizar, "Atualizar o perfil")]);
+    v.extend([(Meu::Atividade, "Atividade recente"), (Meu::Amigos, "Amigos"), (Meu::Avatar, "Personalizar o avatar"), (Meu::Atualizar, "Atualizar o perfil")]);
     v
 }
 
@@ -369,7 +497,7 @@ fn tem_retro(ui: &UiState) -> bool { ui.perfil.dados.as_ref().is_some_and(|p| !p
 /// O que o perfil abre: a página da pessoa (`meu`), ou direto as conquistas.
 pub fn abrir_perfil(ui: &mut UiState, meu: bool) {
     let e = &mut ui.x360.pag;
-    (e.meu, e.pelo_meu, e.meu_sel) = (meu, false, 0);
+    (e.meu, e.pelo_meu, e.meu_sel, e.avatar) = (meu, false, 0, false);
     if meu { ui.perfil.aba = 0; }
 }
 
@@ -409,6 +537,10 @@ pub fn passo_do_perfil(ui: &mut UiState, p: &crate::Pending) -> Pedido {
             ui.perfil.sel_conquista = andar_na_grade(ui.perfil.sel_conquista, n, p);
             ui.perfil.entrada(Entrada { accept: false, ..resto })
         }
+        Some(Qual::Avatar) => {
+            if !editor::passo(ui, p) { ui.x360.pag.avatar = false; }
+            Pedido::Nada
+        }
         Some(Qual::Eu) => {
             if p.back { return Pedido::Sair; }
             let v = do_meu(ui);
@@ -416,6 +548,10 @@ pub fn passo_do_perfil(ui: &mut UiState, p: &crate::Pending) -> Pedido {
             ui.x360.pag.meu_sel = k;
             if p.favorite || (p.accept && v[k].0 == Meu::Atualizar) { return ui.perfil.entrada(Entrada { atualizar: true, ..Default::default() }); }
             if !p.accept { return Pedido::Nada; }
+            if v[k].0 == Meu::Avatar {
+                editor::abrir(&mut ui.x360.pag);
+                return Pedido::Nada;
+            }
             if v[k].0 == Meu::Amigos {
                 // O B dos amigos sai para onde o do perfil sairia.
                 ui.social.voltar = Some(ui.perfil.voltar.take().unwrap_or((Screen::Console, Page::Home)));
@@ -458,12 +594,13 @@ fn rolagem(ui: &UiState, q: Qual) -> (u64, usize, usize, usize) {
     let (qual, sel, n, cabem) = match q {
         Qual::Comunidade => {
             let l = linhas(ui);
-            (e.com as u64, posicao(ui, &l), l.len(), 6)
+            (e.com as u64, posicao(ui, &l), l.len(), if e.com == MENSAGENS { 10 } else { 6 })
         }
-        Qual::Servico => (so.aba as u64, so.sel, so.total(), 6),
-        Qual::Conversa => (0, 0, 0, 1),
+        Qual::Servico => (so.aba as u64, so.sel, so.total(), 10),
+        Qual::Conversa => { let v = atos(ui); (0, ato_em_foco(ui, &v), v.len(), NA_MENSAGEM) }
         Qual::Opcoes => (0, so.menu.as_ref().map_or(0, |m| m.sel), so.menu.as_ref().map_or(0, |m| m.itens.len()), 10),
         Qual::Eu => (0, e.meu_sel, do_meu(ui).len(), 10),
+        Qual::Avatar => { let (qual, sel, n) = editor::lista(ui); (qual, sel, n, 10) }
         Qual::Jogos => (pf.aba as u64, pf.sel[pf.aba.min(ABA_RECENTES)], if pf.aba == ABA_RECENTES { pf.recentes.len() } else { pf.jogos().len() }, 7),
         Qual::Grade => {
             let (sel, n) = if ui.screen == Screen::Perfil { (pf.sel_conquista, pf.jogo_aberto().map_or(0, |j| j.conquistas.len())) } else { (e.do_jogo, ui.achievements.len()) };
@@ -478,7 +615,7 @@ pub fn marca(ui: &UiState) -> u64 {
     let Some(q) = qual(ui) else { return 0 };
     let e = &ui.x360.pag;
     let (chave, sel, ..) = rolagem(ui, q);
-    mistura(&[chave, sel as u64, e.do_jogo as u64, ui.perfil.sel_conquista as u64, e.pessoal as u64, e.por_nome as u64])
+    mistura(&[chave, sel as u64, e.do_jogo as u64, ui.perfil.sel_conquista as u64, e.pessoal as u64, e.por_nome as u64, if q == Qual::Conversa { ui.social.rolagem as u64 } else { 0 }])
 }
 
 /// A aba de agora, para o som da troca.
@@ -496,27 +633,35 @@ pub fn camadas(ui: &UiState) -> u8 {
     match qual(ui) {
         Some(Qual::Conversa) => 1,
         Some(Qual::Jogos) => ui.x360.pag.pelo_meu as u8,
+        Some(Qual::Avatar) => editor::camadas(ui),
         _ => 0,
     }
 }
 
 pub fn animar(ui: &mut UiState, dt: f32) -> bool {
     if ui.tema == Tema::Xbox360 && ui.screen == Screen::Social { acertar(ui); }
+    // Saiu da tela no meio de uma prova de roupa: ela não fica.
+    if ui.x360.pag.avatar && ui.screen != Screen::Perfil { editor::largar(&mut ui.x360.pag); }
     let Some(q) = qual(ui) else {
         // De volta ao guia (ou a outra tela): a próxima página entra de novo.
         let e = &mut ui.x360.pag;
-        (e.chave, e.tipo, e.t, e.do_jogo) = (0, 0, 0.0, 0);
+        (e.chave, e.tipo, e.t, e.do_jogo, e.da_conversa, e.ato) = (0, 0, 0.0, 0, None, None);
         return false;
     };
     let (chave, sel, n, cabem) = rolagem(ui, q);
     let dt = if ui.motion.reduced { FAZ_TEMPO } else { dt };
     let e = &mut ui.x360.pag;
-    if e.tipo != q as u8 { (e.tipo, e.t) = (q as u8, 0.0); }
+    if e.tipo != q as u8 { 
+        (e.tipo, e.t, e.ato) = (q as u8, 0.0, None);
+        // Quem ficou sem resposta (a sessão ainda abria) é pedido de novo.
+        if !e.fichas.contains_key(&e.pedida) { e.pedida.clear(); }
+    }
     // O foco anda até a ponta antes de a lista rolar.
     let (de, sel, cabe) = (e.topo.alvo(), sel as f32, cabem as f32);
     let para = if e.chave != chave { sel - cabe + 1.0 } else if sel < de { sel } else { de.max(sel - cabe + 1.0) }.clamp(0.0, n.saturating_sub(cabem) as f32);
     if e.chave != chave { (e.chave, e.topo) = (chave, Anima::em(para)); } else { e.topo.ir(para, 0.16, sai); }
     let mut anda = e.topo.passar(dt);
+    if q == Qual::Avatar { anda |= e.ed.passar(dt); }
     for t in [&mut e.t, &mut e.troca.0] {
         if *t < 0.2 { *t += dt; anda = true; }
     }
@@ -533,7 +678,7 @@ fn moldura(p: &mut Pano, titulo: &str) {
     foto(p, 616.0, 36.0, 48.0);
     let hora = &p.ui().console_clock;
     p.solto_na_direita((Normal, 22.0), 1040.0, 72.0, hora, CLARO);
-    p.desce(X, Y, W, H, argb(0xfff6fbfd), argb(0xffd2dbde));
+    p.desce(X, Y, W, H, argb(0xfff1f5f7), argb(0xffcad2d5));
 }
 
 fn dicas(p: &mut Pano, itens: &[(Button, &str)]) { p.dicas_soltas(236.0, 637.0, 21.0, 19.5, 15.0, CLARO, itens); }
@@ -546,7 +691,7 @@ fn diz(p: &mut Pano, l: Letra, x: f32, cy: f32, t: &str, max: f32, cor: Color) -
 
 /// O fundo de uma linha: o verde do foco, ou o fio que a separa da de baixo.
 fn linha(p: &mut Pano, x: f32, y: f32, w: f32, h: f32, foco: bool) {
-    if foco { p.ret(x, y, w, h, 0.0, VERDE); } else { p.ret(x, y + h - 1.0, w, 1.0, 0.0, FIO); }
+    if foco { p.ret(x, y - 0.5, w, h + 0.5, 0.0, VERDE); } else { p.ret(x, y + h - 1.5, w, 1.5, 0.0, FIO); }
 }
 
 /// As setinhas do pé da lista: há mais em cima, há mais embaixo.
@@ -571,12 +716,17 @@ fn retrato(p: &mut Pano, fatia: i32, x: f32, y: f32, d: f32, falta: char) {
 /// Desenha as linhas à vista de uma lista que rola, recortada na faixa dela.
 fn rolar(p: &mut Pano, y0: f32, passo: f32, cabem: usize, n: usize, mut cada: impl FnMut(&mut Pano, usize, f32)) {
     let topo = p.ui().x360.pag.topo.v();
-    let (a, b) = (p.y(y0), p.y(y0 + passo * cabem as f32));
-    p.t.list.set_clip_band(a, b);
-    p.t.list.recorte(true);
+    // A tela tem uma faixa de recorte só: a lista que cabe inteira não toma a de outra parte
+    // da página (na mensagem, a faixa é a do texto).
+    let recorta = n > cabem;
+    if recorta {
+        let (a, b) = (p.y(y0), p.y(y0 + passo * cabem as f32));
+        p.t.list.set_clip_band(a, b);
+        p.t.list.recorte(true);
+    }
     let de = topo.floor() as usize;
     for k in de..(de + cabem + (topo.fract() > 0.0) as usize).min(n) { cada(p, k, y0 + (k as f32 - topo) * passo); }
-    p.t.list.recorte(false);
+    if recorta { p.t.list.recorte(false); }
 }
 
 /// O alvo do mouse numa linha de lista que rola: só o clique leva o foco.
@@ -707,16 +857,14 @@ fn a_comunidade(p: &mut Pano) {
     p.ret(X, LISTA_Y - 1.0, W, 1.0, 0.0, FIO);
     let de = p.marca();
     if l.is_empty() {
-        recado(p, 172.0, match e.com {
-            MENSAGENS => "Nenhuma mensagem. As conversas com os amigos, os pedidos de amizade e os convites aparecem aqui.",
-            _ if !r.aviso.is_empty() => &r.aviso,
-            _ => casa::vazio(ui),
-        });
+        recado(p, 172.0, if r.aviso.is_empty() { casa::vazio(ui) } else { &r.aviso });
     }
-    rolar(p, LISTA_Y, LINHA, 6, l.len(), |p, k, y| {
-        uma_linha(p, l[k], y, k == foco);
-        alvo(p, X, y, W, LINHA, k == foco, ir_para, k);
+    let (passo, cabem) = if e.com == MENSAGENS { (BAIXA, 10) } else { (LINHA, 6) };
+    rolar(p, LISTA_Y, passo, cabem, l.len(), |p, k, y| {
+        if e.com == MENSAGENS { uma_mensagem(p, l[k], y, k == foco); } else { uma_linha(p, l[k], y, k == foco); }
+        alvo(p, X, y, W, passo, k == foco, ir_para, k);
     });
+    if e.com == MENSAGENS && l.len() == 1 { recado(p, 212.0, "Nenhuma mensagem. As conversas com os amigos, os pedidos de amizade e os convites aparecem aqui."); }
     chega(p, de);
 
     /* ---------------- o pé ---------------- */
@@ -724,32 +872,65 @@ fn a_comunidade(p: &mut Pano) {
         GRUPO if !ui.party.erro.is_empty() => ui.party.erro.as_str(),
         JOGADORES if r.buscando => "Buscando…",
         _ if !r.aviso.is_empty() && !l.is_empty() => &r.aviso,
+        AMIGOS if e.escolhe && !l.is_empty() => "Para quem é a mensagem?",
         AMIGOS if !l.is_empty() => if e.por_nome { "Em ordem alfabética" } else { "Ordenados por status online" },
         _ => "",
     };
     diz(p, PE, 234.0, 583.0, pe, 560.0, DO_PE);
     if e.com == AMIGOS && !l.is_empty() { p.solto_na_direita(PE, 987.0, 583.0, &format!("{} de {}", foco + 1, l.len()), DO_PE); }
-    setas(p, 1010.0, 1035.0, 583.0, l.len(), 6);
+    setas(p, 1014.0, 1038.0, 582.0, l.len(), cabem);
 
     let mut d: Vec<(Button, &str)> = Vec::new();
     let aqui = l.get(foco).copied();
     if !matches!(aqui, None | Some(Linha::Membro)) { d.push((Button::Accept, "Selecionar")); }
     d.push((Button::Back, "Voltar"));
     match (e.com, aqui) {
+        (AMIGOS, _) if e.escolhe => {}
         (AMIGOS, Some(Linha::Pessoa(i))) => d.extend([(Button::Alternate, do_grupo(ui, &r.amigos[i].xuid).1), (Button::Search, "Mudar a ordem")]),
         (GRUPO, _) if ui.party.ativa() => d.push((Button::Alternate, do_microfone(ui))),
-        (MENSAGENS, Some(Linha::Pessoa(_))) => d.push((Button::Alternate, "Ver o perfil")),
+        (MENSAGENS, Some(Linha::Pessoa(_))) => d.extend([(Button::Alternate, "Ver o perfil"), (Button::Search, "Criar nova")]),
+        (MENSAGENS, _) => d.push((Button::Search, "Criar nova")),
         (JOGADORES, Some(Linha::Pessoa(_))) => d.push((Button::Search, "Adicionar amigo")),
         _ => {}
     }
     dicas(p, &d);
 }
 
+/// Uma linha das mensagens: de quem é, o envelope (cinza depois de lida) e o começo dela.
+fn uma_mensagem(p: &mut Pano, l: Linha, y: f32, foco: bool) {
+    let ui = p.ui();
+    let r = &ui.social.retrato;
+    let (nome, g, frase, nova) = match l {
+        Linha::Nova => ("Criar nova", ' ', String::new(), true),
+        Linha::Pedido(i) => (r.pedidos.get(i).map_or("", |q| &q.gamertag), pano360::PESSOA, "Pedido de amizade".into(), true),
+        Linha::Convite(i) => {
+            let Some(c) = r.convites.get(i) else { return };
+            if c.party { (c.de.as_str(), pano360::PESSOAS, "Convite para o grupo".into(), true) }
+            else { (c.de.as_str(), pano360::CONTROLE, if c.jogo.is_empty() { "Convite para jogar".into() } else { format!("Convite para {}", c.jogo) }, true) }
+        }
+        Linha::Pessoa(i) => {
+            let Some(q) = ui.social.linhas().get(i) else { return };
+            (q.gamertag.as_str(), pano360::CARTA, q.ultima.clone(), q.nao_lida)
+        }
+        _ => return,
+    };
+    de_uma_frase(p, y, foco, nome, g, &frase, nova);
+}
+
+/// Uma linha baixa de duas partes: o nome à esquerda, e o desenho com a frase à direita.
+fn de_uma_frase(p: &mut Pano, y: f32, foco: bool, nome: &str, g: char, frase: &str, nova: bool) {
+    linha(p, X, y, W, BAIXA, foco);
+    let cor = if foco { BRANCO } else { ESCURO };
+    diz(p, TEXTO, 235.0, y + 20.0, nome, if g == ' ' { 780.0 } else { 410.0 }, cor);
+    if g == ' ' { return; }
+    p.desenho(g, 679.7, y + 20.5, 33.0, if nova { cor } else if foco { argb(0xffa0d09f) } else { argb(0xff787e82) });
+    diz(p, TEXTO, 704.0, y + 21.0, frase, 1050.0 - 704.0, cor);
+}
+
 /// Uma linha da Comunidade: a foto, o nome em cima, a frase embaixo e o status à direita.
 fn uma_linha(p: &mut Pano, l: Linha, y: f32, foco: bool) {
     let ui = p.ui();
     let so = &ui.social;
-    let r = &so.retrato;
     linha(p, X, y, W, LINHA, foco);
     let (cor, fraca) = if foco { (BRANCO, NO_VERDE) } else { (ESCURO, CINZA) };
     // As que não são pessoas da lista: o desenho do que são, o nome e o que fazem.
@@ -760,23 +941,13 @@ fn uma_linha(p: &mut Pano, l: Linha, y: f32, foco: bool) {
         Linha::Faz(Acao::PartySair) => (pano360::PESSOAS, "Sair do grupo".into(), String::new()),
         Linha::Faz(_) => (pano360::CONTROLE, "Encontrar um jogador".into(), "Pelo gamertag, para adicionar aos amigos".into()),
         Linha::Membro => (pano360::PESSOA, "Jogador do grupo".into(), "Não está entre os seus amigos".into()),
-        Linha::Pedido(i) => (pano360::PESSOA, r.pedidos.get(i).map(|q| q.gamertag.clone()).unwrap_or_default(), "Quer ser seu amigo".into()),
-        Linha::Convite(i) => {
-            let Some(c) = r.convites.get(i) else { return };
-            let nome = if c.party { "Convite para o grupo".into() } else if c.jogo.is_empty() { "Convite para jogar".into() } else { format!("Convite para {}", c.jogo) };
-            (if c.party { pano360::PESSOAS } else { pano360::CONTROLE }, nome, format!("De {}", c.de))
-        }
+        Linha::Nova | Linha::Pedido(_) | Linha::Convite(_) => return,
         Linha::Pessoa(i) => {
             let Some(q) = so.linhas().get(i) else { return };
             retrato(p, so.fotos.get(i).copied().unwrap_or(-1), 216.0, y + 4.0, 60.0, pano360::PESSOA);
             let com = ui.x360.pag.com;
-            let (g, gx, tx) = match com { JOGADORES => (pano360::CONTROLE, 691.0, 721.0), MENSAGENS => (pano360::CARTA, 605.0, 632.0), _ => (pano360::PESSOA, 603.0, 632.0) };
-            let tom = match com {
-                MENSAGENS if !q.nao_lida => alpha(cor, 0.45),
-                MENSAGENS => if foco { BRANCO } else { NOVA },
-                _ if q.online => if foco { BRANCO } else { PERTO },
-                _ => LONGE,
-            };
+            let (g, gx, tx) = if com == JOGADORES { (pano360::CONTROLE, 691.0, 721.0) } else { (pano360::PESSOA, 603.0, 632.0) };
+            let tom = match (q.online, foco) { (true, true) => BRANCO, (true, false) => PERTO, _ => LONGE };
             p.desenho(g, gx, y + 21.0, 34.0, tom);
             let falando = com == GRUPO && ui.party.falando_com.contains(&q.xuid);
             diz(p, TEXTO, tx, y + 22.0, if falando { "Com a voz ligada" } else { &q.presenca }, 1052.0 - tx, cor);
@@ -810,22 +981,18 @@ fn servico(p: &mut Pano) {
     let de = p.marca();
     let n = so.total();
     if n == 0 { recado(p, 172.0, casa::vazio(ui)); }
-    rolar(p, LISTA_Y, LINHA, 6, n, |p, k, y| {
+    // As mesmas linhas das mensagens do console: quem é, o envelope e o começo da última.
+    rolar(p, LISTA_Y, BAIXA, 10, n, |p, k, y| {
         let Some(q) = so.linhas().get(k) else { return };
         let foco = k == so.sel;
-        linha(p, X, y, W, LINHA, foco);
-        let (cor, fraca) = if foco { (BRANCO, NO_VERDE) } else { (ESCURO, CINZA) };
-        let falta = if q.xuid == "voltar" || q.xuid.starts_with("g:") || em_grupo(q) { pano360::PESSOAS } else if q.xuid.starts_with("v:") { pano360::BALAO } else { pano360::PESSOA };
-        retrato(p, so.fotos.get(k).copied().unwrap_or(-1), 216.0, y + 4.0, 60.0, falta);
-        diz(p, TEXTO, 285.0, y + 22.0, &q.gamertag, 700.0, cor);
-        diz(p, EMBAIXO, 285.0, y + 52.0, if !q.ultima.is_empty() && (q.nao_lida || so.aba == ABA_WHATSAPP) { &q.ultima } else { &q.presenca }, 700.0, fraca);
-        if q.nao_lida { p.desenho(pano360::CARTA, 1034.0, y + 34.0, 36.0, if foco { BRANCO } else { NOVA }); }
-        alvo(p, X, y, W, LINHA, foco, |ui, i| (ui.social.sel, ui.x360.pag.fotos) = (i, true), k);
+        let mostra = !q.ultima.is_empty() && (q.nao_lida || so.aba == ABA_WHATSAPP);
+        let g = if q.nao_lida || mostra { pano360::CARTA } else if q.xuid == "voltar" || q.xuid.starts_with("g:") || em_grupo(q) { pano360::PESSOAS } else if q.xuid.starts_with("v:") { pano360::BALAO } else { pano360::PESSOA };
+        de_uma_frase(p, y, foco, &q.gamertag, g, if mostra { &q.ultima } else { &q.presenca }, q.nao_lida);
+        alvo(p, X, y, W, BAIXA, foco, |ui, i| (ui.social.sel, ui.x360.pag.fotos) = (i, true), k);
     });
     chega(p, de);
-    diz(p, PE, 234.0, 583.0, &casa::resumo(ui).0, 600.0, DO_PE);
-    if n > 0 { p.solto_na_direita(PE, 987.0, 583.0, &format!("{} de {n}", so.sel + 1), DO_PE); }
-    setas(p, 1010.0, 1035.0, 583.0, n, 6);
+    diz(p, PE, 234.0, 583.0, &casa::resumo(ui).0, 740.0, DO_PE);
+    setas(p, 1014.0, 1038.0, 582.0, n, 10);
     let d = [(Button::Accept, "Selecionar"), (Button::Back, "Voltar"), (Button::Alternate, "Mais opções")];
     dicas(p, &d[(n == 0) as usize..]);
 }
@@ -838,7 +1005,7 @@ fn em_grupo(q: &Pessoa) -> bool { q.xuid.starts_with("c:") || q.presenca.starts_
 /* ------------------------------------------------------------------ */
 
 /// As opções abertas são as de uma pessoa do Xbox: a página dela tem as duas abas.
-fn tem_pessoal(ui: &UiState) -> bool { !ui.social.no_chat && ui.social.aba < ABA_DISCORD && ui.social.selecionada().is_some_and(|p| redes::do_xbox(&p.xuid)) }
+fn tem_pessoal(ui: &UiState) -> bool { !ui.social.no_chat && ui.social.selecionada().is_some_and(|p| tem_ficha(&p.xuid, ui.social.aba)) }
 
 /// As opções de quem (ou do que) está em foco: no Xbox, o perfil da pessoa.
 fn opcoes(p: &mut Pano, m: &Menu) {
@@ -850,7 +1017,7 @@ fn opcoes(p: &mut Pano, m: &Menu) {
     if xbox { duas_abas(p, ["Perfil do jogador", "Perfil pessoal"], ui.x360.pag.pessoal as usize, |ui, k| ui.x360.pag.pessoal = k == 1); } else {
         diz(p, TEXTO, X + 28.0, Y + 22.0, &m.titulo, W - 60.0, ESCURO);
     }
-    let ficha = pessoa.and_then(|q| ui.x360.pag.ficha.as_ref().filter(|f| f.xuid == q.xuid));
+    let ficha = pessoa.and_then(|q| ui.x360.pag.fichas.get(&q.xuid)).map(|f| &**f);
     if let Some(q) = pessoa.filter(|_| xbox && ui.x360.pag.pessoal) {
         let (local, bio) = ficha.map(|f| (f.local.as_str(), f.bio.as_str())).unwrap_or_default();
         let mut y = 150.0;
@@ -864,185 +1031,249 @@ fn opcoes(p: &mut Pano, m: &Menu) {
         dicas(p, &[(Button::Back, "Voltar")]);
         return;
     }
-    acoes(p, &m.itens.iter().map(|i| i.rotulo.as_str()).collect::<Vec<_>>(), m.sel, |ui, i| if let Some(m) = ui.social.menu.as_mut() { (m.sel, m.armado) = (i, false); });
+    acoes(p, 152.0, 10, &m.itens.iter().map(|i| (i.rotulo.as_str(), true)).collect::<Vec<_>>(), m.sel, |ui, i| if let Some(m) = ui.social.menu.as_mut() { (m.sel, m.armado) = (i, false); });
     let (nome, slot) = pessoa.map_or((m.titulo.as_str(), -1), |q| (q.gamertag.as_str(), so.fotos.get(so.sel).copied().unwrap_or(-1)));
-    cartao(p, nome, slot, if pessoa.is_some_and(em_grupo) { pano360::PESSOAS } else { pano360::PESSOA }, |p| {
-        if !xbox { return; }
-        p.solto((Normal, 22.0), 754.0, 204.0, "Rep", NO_CARTAO);
-        for n in 0..5 { p.desenho(pano360::ESTRELA, 912.0 + 23.5 * n as f32, 202.0, 28.0, if ficha.is_some_and(|f| n < f.estrelas) { argb(0xfff7941d) } else { argb(0xffb4b8bb) }); }
-        dado(p, 232.0, "Gamerscore", &ficha.map_or("—".into(), |f| milhar(f.gamerscore)), true);
-        dado(p, 260.0, "Conta", ficha.map_or("—", |f| if f.conta.is_empty() { "—" } else { &f.conta }), false);
-    });
-    let mut y = 296.0;
+    let ficha = ficha.filter(|_| xbox);
+    cartao(p, 150.0, nome, slot, if pessoa.is_some_and(em_grupo) { pano360::PESSOAS } else { pano360::PESSOA }, ficha, |p| if xbox { do_xbox(p, 150.0, ficha, ""); });
+    corpo_do_cartao(p);
     if m.armado {
-        p.paragrafo((Normal, 21.0), 664.0, y, "Isto não tem volta. Aperte A de novo para confirmar.", 372.0, 29.0, 3, argb(0xfffff0b8));
+        frase_no_corpo(p, 313.0, "Isto não tem volta. Aperte A de novo para confirmar.", 3, argb(0xfffff0b8));
     } else if let Some(f) = ficha {
-        if !f.local.is_empty() { diz(p, FORTE, 664.0, y + 18.0, &f.local, 372.0, BRANCO); y += 38.0; }
-        p.paragrafo((Normal, 21.0), 664.0, y, &f.bio, 372.0, 29.0, 5, BRANCO);
+        diz(p, NO_CORPO, 667.0, 313.0, &f.local, 372.0, BRANCO);
+        // O último jogo e as últimas conquistas dele, como o console os põe.
+        let arte = |u: &str| ui.perfil.icones.get(u).copied().filter(|s| *s >= 0);
+        if !f.jogo.is_empty() {
+            retrato(p, arte(&f.jogo_arte).unwrap_or(-1), 667.0, 341.0, 62.0, pano360::CONTROLE);
+            diz(p, NO_CORPO, 667.0, 419.0, &f.jogo, 372.0, BRANCO);
+        }
+        for (n, s) in f.conquistas.iter().take(4).filter_map(|u| arte(u)).enumerate() { retrato(p, s, 667.0 + 67.6 * n as f32, 513.0, 52.0, pano360::TROFEU); }
     }
-    if xbox { for n in 0..4 { p.desenho(pano360::TROFEU, 691.0 + 68.0 * n as f32, 541.0, 46.0, argb(0xffb5b8bc)); } }
-    if let Some(q) = pessoa { diz(p, FORTE, 664.0, 586.0, &q.presenca, 372.0, BRANCO); }
+    if let Some(q) = pessoa { diz(p, NO_CORPO, 667.0, 583.0, &q.presenca, 372.0, BRANCO); }
     dicas(p, &[(Button::Accept, "Selecionar"), (Button::Back, "Voltar")]);
 }
 
 /// A lista de ações da esquerda, com linhas baixas como as do guia.
-fn acoes(p: &mut Pano, nomes: &[&str], sel: usize, ir: fn(&mut UiState, usize)) {
-    const L: f32 = 429.0;
-    p.ret(X, 149.0, L, 1.0, 0.0, FIO);
-    rolar(p, 150.0, 42.0, 10, nomes.len(), |p, k, y| {
-        let foco = k == sel;
-        linha(p, X, y, L, 42.0, foco);
-        diz(p, TEXTO, 234.0, y + 21.0, nomes[k], L - 42.0, if foco { BRANCO } else { ESCURO });
-        alvo(p, X, y, L, 42.0, foco, ir, k);
+fn acoes(p: &mut Pano, y0: f32, cabem: usize, nomes: &[(&str, bool)], sel: usize, ir: fn(&mut UiState, usize)) {
+    const L: f32 = MEIO - X;
+    rolar(p, y0, BAIXA, cabem, nomes.len(), |p, k, y| {
+        let (foco, (nome, da)) = (k == sel, nomes[k]);
+        linha(p, X, y, L, BAIXA, foco);
+        diz(p, TEXTO, 235.0, y + 19.5, nome, L - 42.0, match (foco, da) { (true, true) => BRANCO, (true, false) => alpha(BRANCO, 0.5), (_, true) => ESCURO, _ => APAGADA });
+        alvo(p, X, y, L, BAIXA, foco, ir, k);
     });
-    setas(p, 584.0, 606.0, 590.0, nomes.len(), 10);
+    setas(p, 584.0, 606.0, 596.0, nomes.len(), cabem);
 }
 
 const NO_CARTAO: Color = argb(0xff33383c);
 
 /// Um dado do cartão: o nome à esquerda e o valor à direita, com o disco do G ou sem.
 fn dado(p: &mut Pano, cy: f32, nome: &str, valor: &str, g: bool) {
-    let l = p.solto((Normal, 22.0), 754.0, cy, nome, NO_CARTAO);
-    let v = p.corta_solto((Normal, 22.0), valor, 1014.0 - 754.0 - l - 10.0);
+    let l = p.solto((Normal, 22.0), 757.0, cy, nome, NO_CARTAO);
+    let v = p.corta_solto((Normal, 22.0), valor, 1014.0 - 757.0 - l - 10.0);
     p.solto_na_direita((Normal, 22.0), 1014.0, cy, &v, NO_CARTAO);
     if g { p.desenho(pano360::G, 1034.0, cy, 25.0, NO_CARTAO); }
 }
 
-/// O cartão da direita: o nome, a foto com os números e o corpo cinza.
-fn cartao(p: &mut Pano, nome: &str, slot: i32, falta: char, dados: impl FnOnce(&mut Pano)) {
-    p.ret(650.0, 150.0, 406.0, 36.0, 0.0, argb(0xffb3b5b6));
-    diz(p, FORTE, 664.0, 169.0, nome, 380.0, BRANCO);
-    p.ret(650.0, 186.0, 406.0, 92.0, 0.0, BRANCO);
-    retrato(p, slot, 650.0, 186.0, 92.0, falta);
+/* O cartão do jogador: medido na dash final do console, a de 2012 em diante. */
+const CX: f32 = 652.0;
+const CW: f32 = 404.0;
+const NO_CORPO: Letra = (Normal, 22.5);
+
+/// O cartão com o alto em `y`: a faixa do nome, a foto e os números. A conta Gold tem a faixa
+/// laranja, com os anos de Live na ponta; as outras, a cinza.
+#[allow(clippy::too_many_arguments)]
+fn cartao(p: &mut Pano, y: f32, nome: &str, slot: i32, falta: char, ficha: Option<&Ficha>, dados: impl FnOnce(&mut Pano)) {
+    let mut cabe = CW - 30.0;
+    if let Some(f) = ficha.filter(|f| f.gold()) {
+        p.ao_lado(CX, y, CW, 36.0, argb(0xfffc6000), argb(0xffff9b00));
+        if f.anos > 0 { cabe -= 14.0 + p.na_direita((Meia, 50.0), 1041.0, y + 18.0, &f.anos.to_string(), argb(0xffffec96)); }
+        diz(p, TEXTO, 667.0, y + 18.5, nome, cabe, argb(0xffffe4aa));
+    } else {
+        p.ret(CX, y, CW, 36.0, 0.0, argb(0xffb3b5b6));
+        diz(p, TEXTO, 667.0, y + 18.5, nome, cabe, BRANCO);
+    }
+    p.ret(CX, y + 36.0, CW, 92.0, 0.0, BRANCO);
+    retrato(p, slot, CX, y + 36.0, 92.0, falta);
     dados(p);
-    p.desce(650.0, 278.0, 406.0, 326.0, argb(0xffa5a9ae), argb(0xff777a81));
+}
+
+/// O corpo cinza embaixo do cartão, no perfil.
+fn corpo_do_cartao(p: &mut Pano) { p.desce(CX, 278.0, CW, 325.0, argb(0xff7c858a), argb(0xff525b60)); }
+
+/// Uma frase de várias linhas no corpo cinza, com as letras do guia.
+fn frase_no_corpo(p: &mut Pano, cy: f32, t: &str, max: usize, cor: Color) -> f32 {
+    let linhas = p.quebra_dash((Dash, NO_CORPO.1), t, 372.0, max);
+    for (n, l) in linhas.iter().enumerate() { p.solto(NO_CORPO, 667.0, cy + 30.0 * n as f32, l, cor); }
+    cy + 30.0 * linhas.len() as f32
+}
+
+/// As três linhas do cartão de quem é do Xbox. `pontos`: os que o app já sabe, sem a ficha.
+fn do_xbox(p: &mut Pano, y: f32, ficha: Option<&Ficha>, pontos: &str) {
+    p.solto((Normal, 22.0), 757.0, y + 53.5, "Rep", NO_CARTAO);
+    for n in 0..5 { p.desenho(pano360::ESTRELA, 912.0 + 23.1 * n as f32, y + 51.5, 28.0, if ficha.is_some_and(|f| n < f.estrelas) { argb(0xfff97c06) } else { argb(0xffc3c7c9) }); }
+    dado(p, y + 82.0, "Gamerscore", &match (pontos, ficha) { ("", None) => "—".into(), ("", Some(f)) => f.gamerscore.to_string(), (g, _) => g.to_string() }, true);
+    // A Microsoft aposentou a escolha da zona: todas as contas ficaram na de fábrica.
+    dado(p, y + 110.0, "Zona", "Recreação", false);
 }
 
 /* ------------------------------------------------------------------ */
-/* A conversa                                                         */
+/* A mensagem                                                         */
 /* ------------------------------------------------------------------ */
 
-const FALA: Letra = (Normal, 21.0);
+/// Quantas ações cabem embaixo da data.
+const NA_MENSAGEM: usize = 8;
+const FALA: f32 = 21.5;
 const FALA_LH: f32 = 28.0;
 const QUADRO: f32 = 150.0;
-const FALA_MAX: f32 = 540.0;
-const HORA: Letra = (Normal, 15.5);
-const CITA: Letra = (Normal, 17.0);
-const AUTOR: Letra = (Meia, 17.0);
+const HORA: Letra = (Normal, 17.5);
+/// Onde acaba o cinza da direita, embaixo.
+const FUNDO: f32 = Y + H - 10.0;
 
 /// Uma mensagem já medida. `quadro`: a foto ou o vídeo; `solta`: a figurinha.
-struct Fala<'a> { m: &'a Mensagem, linhas: Vec<String>, arte: Option<i32>, quadro: bool, solta: bool, autor: bool, pe: String, w: f32, h: f32 }
+struct Fala<'a> { m: &'a Mensagem, linhas: Vec<String>, arte: Option<i32>, quadro: bool, solta: bool, h: f32 }
 
-fn medir<'a>(p: &Pano, m: &'a Mensagem, grupo: bool) -> Fala<'a> {
+fn medir<'a>(p: &Pano, m: &'a Mensagem, tam: f32) -> Fala<'a> {
     let arte = p.ui().social.imagens.get(&m.imagem).copied().filter(|f| !m.imagem.is_empty() && *f >= 0);
     let quadro = m.video || (m.foto && arte.is_some());
     let solta = !quadro && arte.is_some();
     let texto = if quadro { m.legenda.as_str() } else if solta { "" } else { m.texto.as_str() };
-    // Só emoji, que a letra não tem, não vira um balão vazio.
+    // Só emoji, que a letra não tem, não vira uma mensagem vazia.
     let f = p.t.atlas.font(p.t.fonts.sub);
     let texto = if !quadro && !solta && !texto.chars().any(|c| !c.is_whitespace() && f.has(c)) { "(emoji ou figurinha)" } else { texto };
-    let linhas = if texto.trim().is_empty() { Vec::new() } else { p.quebra(FALA, texto, if quadro { 260.0 } else { FALA_MAX - 28.0 }, 40) };
-    let autor = grupo && !m.minha && !m.autor.is_empty();
-    let pe = format!("{}{}", match m.estado { 3 => "Lida  ", 2 => "Entregue  ", 1 => "Enviada  ", _ => "" }, m.hora);
-    let cita = !m.cita_texto.is_empty();
-    let mut w = linhas.iter().map(|l| p.mede(FALA, l)).fold(p.mede(HORA, &pe), f32::max);
-    if autor { w = w.max(p.mede(AUTOR, &m.autor)); }
-    if cita { w = w.max(p.mede(CITA, m.cita_texto.lines().next().unwrap_or("")).max(p.mede(AUTOR, &m.cita_autor)) + 20.0); }
-    if quadro || solta { w = w.max(QUADRO); }
-    let h = 36.0 + FALA_LH * linhas.len() as f32 + if autor { 22.0 } else { 0.0 } + if cita { 52.0 } else { 0.0 } + if quadro || solta { QUADRO + 6.0 } else { 0.0 };
-    Fala { m, linhas, arte, quadro, solta, autor, pe, w: w.min(FALA_MAX - 28.0) + 28.0, h }
+    let linhas = if texto.trim().is_empty() { Vec::new() } else { p.quebra_dash((Dash, tam), texto, 368.0, 40) };
+    let h = 24.0 + FALA_LH * linhas.len() as f32 + if m.cita_texto.is_empty() { 0.0 } else { 24.0 } + if quadro || solta { QUADRO + 6.0 } else { 0.0 };
+    Fala { m, linhas, arte, quadro, solta, h }
 }
 
-fn uma_fala(p: &mut Pano, f: &Fala, x: f32, y: f32, foco: bool) {
+/// A foto, o vídeo ou a figurinha de uma mensagem.
+fn midia(p: &mut Pano, f: &Fala, x: f32, y: f32) {
+    match f.arte { Some(a) => retrato(p, a, x, y, QUADRO, pano360::BALAO), None => p.ret(x, y, QUADRO, QUADRO, 0.0, argb(0xff2a3239)) }
+    if f.m.video {
+        p.ret(x + QUADRO * 0.5 - 24.0, y + QUADRO * 0.5 - 24.0, 48.0, 48.0, 24.0, argb(0xd01d2225));
+        p.glifo(icon::PLAY, x + QUADRO * 0.5 + 1.0, y + QUADRO * 0.5, 20.0, BRANCO);
+    }
+}
+
+/// Uma mensagem no meio das outras, nos serviços que têm a conversa inteira: quem e quando, e o
+/// texto embaixo. A em foco, de que a esquerda fala, tem o fundo mais claro.
+fn uma_fala(p: &mut Pano, f: &Fala, quem: &str, y: f32, foco: bool) {
     let m = f.m;
-    let acesa = foco || m.minha;
-    let (cor, fraca) = if acesa { (BRANCO, argb(0xffd8dfe4)) } else { (ESCURO, CINZA) };
-    if acesa { p.ret(x, y, f.w, f.h, 0.0, if foco { VERDE } else { FECHADA }); } else { p.borda(x, y, f.w, f.h, 0.0, BRANCO, FIO, 1.0); }
-    let (tx, cabe) = (x + 14.0, f.w - 28.0);
-    let mut cy = y + 8.0;
-    if f.autor { p.diz_ate(AUTOR, tx, cy + 11.0, &m.autor, cabe, if foco { BRANCO } else { argb(0xff0a7d0a) }); cy += 22.0; }
+    if foco { p.ret(MEIO, y - 5.0, X + W - MEIO, f.h + 8.0, 0.0, alpha(BRANCO, 0.13)); }
+    let fraca = argb(0xffced4d7);
+    let quando = format!("{}{}", match m.estado { 3 => "Lida  ", 2 => "Entregue  ", 1 => "Enviada  ", _ => "" }, m.hora);
+    let l = p.solto_na_direita(HORA, 1050.0, y + 11.0, &quando, fraca);
+    diz(p, HORA, 667.0, y + 11.0, quem, 372.0 - l, if m.minha { fraca } else { argb(0xffffe4aa) });
+    let mut cy = y + 24.0;
     if !m.cita_texto.is_empty() {
-        p.ret(tx, cy, cabe, 46.0, 0.0, alpha(if acesa { BRANCO } else { FECHADA }, 0.16));
-        p.ret(tx, cy, 3.0, 46.0, 0.0, alpha(cor, 0.6));
-        p.diz_ate(AUTOR, tx + 11.0, cy + 13.0, &m.cita_autor, cabe - 16.0, cor);
-        p.diz_ate(CITA, tx + 11.0, cy + 33.0, m.cita_texto.lines().next().unwrap_or(""), cabe - 16.0, fraca);
-        cy += 52.0;
+        diz(p, HORA, 667.0, cy + 10.0, &format!("{}: {}", m.cita_autor, m.cita_texto.lines().next().unwrap_or("")), 372.0, alpha(fraca, 0.8));
+        cy += 24.0;
     }
-    if f.quadro || f.solta {
-        match f.arte { Some(a) => retrato(p, a, tx, cy, QUADRO, pano360::BALAO), None => p.ret(tx, cy, QUADRO, QUADRO, 0.0, argb(0xff2a3239)) }
-        if m.video {
-            p.ret(tx + QUADRO * 0.5 - 24.0, cy + QUADRO * 0.5 - 24.0, 48.0, 48.0, 24.0, argb(0xd01d2225));
-            p.glifo(icon::PLAY, tx + QUADRO * 0.5 + 1.0, cy + QUADRO * 0.5, 20.0, BRANCO);
-        }
-        cy += QUADRO + 6.0;
-    }
-    for l in &f.linhas { p.diz(FALA, tx, cy + FALA_LH * 0.5, l, cor); cy += FALA_LH; }
-    p.na_direita(HORA, x + f.w - 14.0, y + f.h - 14.0, &f.pe, fraca);
+    if f.quadro || f.solta { midia(p, f, 667.0, cy); cy += QUADRO + 6.0; }
+    for l in &f.linhas { p.solto((Normal, FALA), 667.0, cy + FALA_LH * 0.5, l, BRANCO); cy += FALA_LH; }
 }
 
+/// A página "Mensagem" do console: à esquerda quando ela chegou e o que dá para fazer, à direita
+/// o cartão de quem mandou e o texto.
 fn conversa(p: &mut Pano) {
     let ui = p.ui();
     let so = &ui.social;
     let Some(q) = so.selecionada() else { return };
-    moldura(p, if so.aba >= ABA_DISCORD { xbox_social::convida(so.aba).nome } else { "Mensagens" });
+    if ui.keyboard.as_ref().is_some_and(|k| k.target == layout::Typing::Chat) || so.conversa().3 { return compor(p, q); }
+    moldura(p, "Mensagem");
+    let (com, mensagens, carregando, _) = so.conversa();
+    let mensagens = if com == q.xuid { mensagens } else { &[] };
+    let k = so.rolagem.min(mensagens.len().saturating_sub(1));
+    let m = mensagens.iter().rev().nth(k);
 
-    /* ---------------- com quem ---------------- */
-    p.desce(X, Y, W, LINHA, argb(0xffa0a4ae), argb(0xff6f757e));
-    retrato(p, so.fotos.get(so.sel).copied().unwrap_or(-1), 216.0, Y + 4.5, 60.0, if em_grupo(q) { pano360::PESSOAS } else { pano360::PESSOA });
-    diz(p, FORTE, 285.0, Y + 22.0, &q.gamertag, 740.0, BRANCO);
+    /* ---------------- a esquerda ---------------- */
+    let titulo = match m { Some(m) if m.minha => "Mensagem enviada", Some(_) => "Mensagem recebida", None => "Mensagem" };
+    diz(p, TEXTO, 235.0, 126.0, titulo, 390.0, ESCURO);
+    if let Some(m) = m {
+        // "24/12 20:50", ou só a hora quando é de hoje.
+        let (dia, hora) = m.hora.rsplit_once(' ').unwrap_or(("Hoje", &m.hora));
+        diz(p, (Normal, 22.5), 235.0, 161.0, dia, 390.0, ESCURO);
+        diz(p, (Normal, 22.5), 235.0, 191.0, hora, 390.0, ESCURO);
+        diz(p, (Normal, 22.5), 235.0, 221.0, &format!("{} de {}", mensagens.len() - k, mensagens.len()), 390.0, ESCURO);
+    }
+    let v = atos(ui);
+    acoes(p, 247.0, NA_MENSAGEM, &v.iter().map(|a| (a.1, a.2)).collect::<Vec<_>>(), ato_em_foco(ui, &v), |ui, i| { let ato = atos(ui).get(i).map(|a| a.0); ui.x360.pag.ato = ato; });
+
+    /* ---------------- o cartão ---------------- */
+    p.desce(MEIO, Y, X + W - MEIO, 247.0 - Y, argb(0xffcfd3d5), argb(0xffb6bcc2));
+    let ficha = ui.x360.pag.fichas.get(&q.xuid).map(|f| &**f);
+    let xbox = tem_ficha(&q.xuid, so.aba);
     let zap = &so.whatsapp;
     let presenca = if so.aba == ABA_WHATSAPP && zap.conversa_com == q.xuid && !zap.presenca.is_empty() { &zap.presenca } else { &q.presenca };
-    diz(p, (Normal, 21.0), 285.0, Y + 50.0, presenca, 740.0, argb(0xffe3e6ea));
+    cartao(p, 105.0, &q.gamertag, so.fotos.get(so.sel).copied().unwrap_or(-1), if em_grupo(q) { pano360::PESSOAS } else { pano360::PESSOA }, ficha.filter(|_| xbox), |p| {
+        if xbox { return do_xbox(p, 105.0, ficha, ""); }
+        let l = p.quebra_dash((Dash, 22.0), presenca, 285.0, 3);
+        for (n, l) in l.iter().enumerate() { p.solto((Normal, 22.0), 757.0, 158.5 + 28.2 * n as f32, l, NO_CARTAO); }
+    });
 
-    /* ---------------- a caixa de escrever ---------------- */
-    let (com, mensagens, carregando, enviando) = so.conversa();
-    let na_caixa = !so.selecionando;
-    let mut base = Y + H - 48.0;
-    if na_caixa { p.ret(X, base, W, 48.0, 0.0, VERDE); } else { p.ret(X, base, W, 1.0, 0.0, FIO); }
-    let cor = if na_caixa { BRANCO } else { ESCURO };
-    let (cy, max) = (base + 24.0, 780.0);
-    if enviando { p.solto(TEXTO, 235.0, cy, "Enviando…", cor); } else if ui.keyboard.as_ref().is_some_and(|k| k.target == layout::Typing::Chat) {
-        // O fim do texto fica à vista, com o cursor depois da última letra.
-        let mut t: &str = &so.rascunho;
-        while p.mede(TEXTO, t) > max { t = &t[t.chars().next().map_or(0, char::len_utf8)..]; }
-        let l = p.diz(TEXTO, 235.0, cy, t, cor);
-        p.ret(237.0 + l, cy - 13.0, 2.5, 26.0, 0.0, cor);
-    } else if so.rascunho.is_empty() { p.solto(TEXTO, 235.0, cy, "Escrever uma mensagem", cor); } else { p.diz_ate(TEXTO, 235.0, cy, &so.rascunho, max, cor); }
-    p.alvo_foco(X, base, W, 48.0, na_caixa, |ui, _| (ui.social.selecionando, ui.social.rolagem) = (false, 0), 0);
-    if let Some((_, autor, citado)) = &so.respondendo {
-        base -= 52.0;
-        p.ret(X, base, W, 52.0, 0.0, argb(0xffc3ccd0));
-        p.diz_ate(AUTOR, 235.0, base + 15.0, &format!("Respondendo a {autor}"), max, argb(0xff0a7d0a));
-        p.diz_ate(CITA, 235.0, base + 37.0, citado.lines().next().unwrap_or(""), max, CINZA);
-    }
-
-    /* ---------------- as mensagens ---------------- */
-    let topo = Y + LINHA;
-    if com != q.xuid || (carregando && mensagens.is_empty()) { recado(p, base - 60.0, "Carregando a conversa…"); } else if mensagens.is_empty() { recado(p, base - 60.0, "Nenhuma mensagem ainda. Diga oi!"); } else {
-        let (a, b) = (p.y(topo), p.y(base));
-        p.t.list.set_clip_band(a, b);
-        p.t.list.recorte(true);
+    /* ---------------- o texto ---------------- */
+    p.desce(MEIO, 247.0, X + W - MEIO, Y + H - 247.0, argb(0xff7c858a), argb(0xff525b62));
+    let claro = argb(0xffeceff0);
+    p.desenho(pano360::CARTA, 684.0, 286.5, 40.0, claro);
+    p.solto(TEXTO, 708.0, 284.5, "Texto da mensagem", claro);
+    if m.is_some_and(|m| m.video || m.foto) { p.glifo(if m.is_some_and(|m| m.video) { icon::VIDEO } else { icon::CAMERA }, 1034.0, 284.0, 25.0, claro); }
+    let Some(m) = m else {
+        frase_no_corpo(p, 318.0, if com != q.xuid || carregando { "Carregando…" } else { "Nenhuma mensagem ainda. Diga oi!" }, 3, claro);
+        return dicas(p, &[(Button::Accept, "Selecionar"), (Button::Back, "Voltar")]);
+    };
+    let (a, b) = (p.y(303.0), p.y(FUNDO));
+    p.t.list.set_clip_band(a, b);
+    p.t.list.recorte(true);
+    if so.aba < ABA_DISCORD {
+        // Como no console: uma mensagem por página.
+        let f = medir(p, m, NO_CORPO.1);
+        for (n, l) in f.linhas.iter().enumerate() { p.solto(NO_CORPO, 667.0, 318.0 + 30.0 * n as f32, l, claro); }
+        if f.quadro || f.solta { midia(p, &f, 667.0, 310.0 + 30.0 * f.linhas.len() as f32); }
+    } else {
         // Quantas das mais novas já saíram por baixo, com a fração da que está saindo.
-        let mut resto = ui.motion.chat.get(if so.selecionando { so.rolagem.saturating_sub(1) as f32 } else { 0.0 }).max(0.0);
-        let mut y = base - 12.0;
-        for (k, m) in mensagens.iter().rev().enumerate() {
-            if y < topo { break; }
-            let f = medir(p, m, em_grupo(q));
+        let mut resto = ui.motion.chat.get(k.saturating_sub(1) as f32).max(0.0);
+        let mut y = FUNDO - 4.0;
+        for (n, m) in mensagens.iter().rev().enumerate() {
+            if y < 303.0 { break; }
+            let f = medir(p, m, FALA);
             y += resto.min(1.0) * (f.h + 10.0) - f.h;
             resto -= resto.min(1.0);
-            if y < base { uma_fala(p, &f, if m.minha { X + W - 20.0 - f.w } else { X + 20.0 }, y, so.selecionando && k == so.rolagem); }
+            let quem = if m.minha { "Você" } else if m.autor.is_empty() { &q.gamertag } else { &m.autor };
+            if y < FUNDO { uma_fala(p, &f, quem, y, n == k); }
             y -= 10.0;
         }
-        p.t.list.recorte(false);
     }
+    p.t.list.recorte(false);
+    dicas(p, &[(Button::Accept, "Selecionar"), (Button::Back, "Voltar")]);
+}
 
-    let zap = so.aba == ABA_WHATSAPP;
-    let faz = match so.mensagem_em_foco() {
-        Some(m) if zap && !m.arquivo.is_empty() => if m.video { "Ver o vídeo" } else { "Abrir a foto" },
-        Some(m) if zap && !m.id.is_empty() => "Responder",
-        _ => "Escrever",
-    };
-    dicas(p, &[(Button::Accept, faz), (Button::Back, if so.selecionando || so.respondendo.is_some() { "Soltar" } else { "Voltar" }), (Button::Alternate, "Mais opções")]);
+/// A mensagem que está sendo escrita, atrás do teclado: as linhas altas, o "Enviar" no pé e, à
+/// direita, para quem é e o texto até aqui.
+fn compor(p: &mut Pano, q: &Pessoa) {
+    let ui = p.ui();
+    let so = &ui.social;
+    let enviando = so.conversa().3;
+    moldura(p, "Mensagem");
+    for (n, (g, nome)) in [(pano360::PESSOA, "Destinatário"), (pano360::BALAO, "Adicionar texto")].into_iter().enumerate() {
+        let y = Y + 1.0 + 69.0 * n as f32;
+        linha(p, X, y, MEIO - X, 69.0, n == 1 && !enviando);
+        let cor = if n == 1 && !enviando { BRANCO } else { ESCURO };
+        p.desenho(g, 246.0, y + 34.5, 48.0, cor);
+        diz(p, TEXTO, 282.0, y + 34.5, nome, 340.0, cor);
+    }
+    if enviando { p.ret(X, 546.6, MEIO - X, Y + H - 546.6, 0.0, VERDE); } else { p.ret(X, 545.6, MEIO - X, 1.5, 0.0, FIO); }
+    p.desenho(pano360::CARTA, 246.0, 582.0, 40.0, if enviando { BRANCO } else { ESCURO });
+    diz(p, TEXTO, 282.0, 581.5, if enviando { "Enviando…" } else { "Enviar mensagem" }, 340.0, if enviando { BRANCO } else { ESCURO });
+    p.desce(MEIO, Y, X + W - MEIO, H, argb(0xff8a9397), argb(0xff525b62));
+    let claro = argb(0xffeceff0);
+    p.solto(TEXTO, 667.0, 132.0, "Para:", claro);
+    diz(p, NO_CORPO, 667.0, 166.0, &q.gamertag, 372.0, claro);
+    if let Some((_, autor, citado)) = &so.respondendo { diz(p, HORA, 667.0, 204.0, &format!("{autor}: {}", citado.lines().next().unwrap_or("")), 372.0, argb(0xffced4d7)); }
+    p.desenho(pano360::CARTA, 681.0, 282.5, 34.0, claro);
+    p.solto(TEXTO, 704.0, 282.0, "Texto da mensagem:", claro);
+    // O fim do texto fica à vista.
+    let linhas = p.quebra_dash((Dash, NO_CORPO.1), &so.rascunho, 368.0, 200);
+    for (n, l) in linhas[linhas.len().saturating_sub(9)..].iter().enumerate() { p.solto(NO_CORPO, 667.0, 318.0 + 30.0 * n as f32, l, BRANCO); }
+    dicas(p, &[(Button::Accept, "Selecionar"), (Button::Back, "Cancelar")]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1057,6 +1288,7 @@ pub fn perfil(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library, 
         entra(p, |p| match qual(ui) {
             Some(Qual::Grade) => grade(p),
             Some(Qual::Eu) => eu(p),
+            Some(Qual::Avatar) => editor::desenhar(p),
             _ => jogos(p),
         });
     });
@@ -1132,23 +1364,24 @@ fn eu(p: &mut Pano) {
     let d = t.dados.as_deref();
     moldura(p, "Perfil");
     p.solto(TEXTO, X + 28.0, Y + 22.0, "Perfil do jogador", ESCURO);
-    acoes(p, &do_meu(ui).iter().map(|i| i.1).collect::<Vec<_>>(), ui.x360.pag.meu_sel, |ui, i| ui.x360.pag.meu_sel = i);
-    cartao(p, ui.gamertag.as_deref().or(d.map(|d| d.gamertag.as_str())).unwrap_or("Sem conta"), ui.avatar, pano360::PESSOA, |p| {
-        dado(p, 204.0, "Jogos", &d.map_or("—".into(), |d| milhar(d.jogos.len() as u64)), false);
-        dado(p, 232.0, "Gamerscore", &match ui.gamerscore.parse() { Ok(n) => milhar(n), _ if ui.gamerscore.is_empty() => "—".into(), _ => ui.gamerscore.clone() }, true);
-        dado(p, 260.0, "Conquistas", &d.map_or("—".into(), |d| milhar(d.conquistas_obtidas() as u64)), false);
-    });
+    acoes(p, 152.0, 10, &do_meu(ui).iter().map(|i| (i.1, true)).collect::<Vec<_>>(), ui.x360.pag.meu_sel, |ui, i| ui.x360.pag.meu_sel = i);
+    let ficha = ui.x360.pag.fichas.get(&ui.xbox_xuid).map(|f| &**f);
+    cartao(p, 150.0, ui.gamertag.as_deref().or(d.map(|d| d.gamertag.as_str())).unwrap_or("Sem conta"), ui.avatar, pano360::PESSOA, ficha, |p| do_xbox(p, 150.0, ficha, t.pontos(&ui.gamerscore)));
+    corpo_do_cartao(p);
     if let Some(d) = d.filter(|d| !d.jogos.is_empty()) {
-        p.solto(FORTE, 664.0, 312.0, "Últimos jogos", BRANCO);
-        for (k, j) in d.jogos.iter().take(10).enumerate() { retrato(p, t.slot(&j.imagem), 664.0 + 76.0 * (k % 5) as f32, 338.0 + 76.0 * (k / 5) as f32, 64.0, pano360::CONTROLE); }
-        let feitos = d.completos();
-        if feitos > 0 { p.solto((Normal, 21.0), 664.0, 516.0, &format!("{feitos} {} 100%", if feitos == 1 { "jogo com" } else { "jogos com" }), BRANCO); }
+        p.solto(NO_CORPO, 667.0, 312.0, "Últimos jogos", BRANCO);
+        // Com o avatar de pé à direita, os jogos ficam em duas colunas.
+        let (colunas, n) = if ui.x360.avatar_pronto { (2, 6) } else { (5, 10) };
+        for (k, j) in d.jogos.iter().take(n).enumerate() { retrato(p, t.slot(&j.imagem), 667.0 + 76.0 * (k % colunas) as f32, 334.0 + 72.0 * (k / colunas) as f32, 64.0, pano360::CONTROLE); }
+        if !ui.x360.avatar_pronto { diz(p, NO_CORPO, 667.0, 516.0, &format!("{} jogos, {} conquistas", milhar(d.jogos.len() as u64), milhar(d.conquistas_obtidas() as u64)), 372.0, BRANCO); }
     }
+    editor::boneco(p, 822.0, 284.0, 236.0, 320.0);
     let mut pe = baixando(ui);
+    let cabe = if ui.x360.avatar_pronto { 170.0 } else { 320.0 };
     if pe.is_empty() { if let Some(d) = d.filter(|d| !d.baixado_em.is_empty()) { pe = format!("Atualizado em {}", d.baixado_em); } }
     // As letras aqui são espaçadas: a quebra mede sem o espaço, e por isso conta com menos largura.
-    let linhas = p.quebra((Meia, 20.0), &pe, 320.0, 2);
-    for (i, li) in linhas.iter().enumerate() { diz(p, (Meia, 20.0), 664.0, 586.0 - 26.0 * (linhas.len() - 1 - i) as f32, li, 376.0, BRANCO); }
+    let linhas = p.quebra((Meia, 20.0), &pe, cabe, 2);
+    for (i, li) in linhas.iter().enumerate() { diz(p, (Meia, 20.0), 664.0, 586.0 - 26.0 * (linhas.len() - 1 - i) as f32, li, cabe + 56.0, BRANCO); }
     dicas(p, &[(Button::Accept, "Selecionar"), (Button::Back, "Voltar"), (Button::Alternate, "Atualizar")]);
 }
 
@@ -1222,10 +1455,15 @@ fn grade(p: &mut Pano) {
     dicas(p, if do_perfil { &[(Button::Back, "Voltar"), (Button::Alternate, "Atualizar")] } else { &[(Button::Back, "Voltar")] });
 }
 
-/// Só nas capturas: o que o Xbox diria da primeira pessoa da lista, inventado.
+/// Só nas capturas: o que o Xbox diria dos dois primeiros da lista, inventado.
 pub fn ficha_de_exemplo(ui: &mut UiState) {
-    let xuid = ui.social.retrato.amigos.first().map(|p| p.xuid.clone()).unwrap_or_default();
-    ui.x360.pag.ficha = Some(Arc::new(Ficha { xuid, gamerscore: 48_215, estrelas: 4, conta: "Gold".into(), local: "Brasil".into(), bio: "Correndo atrás do último troféu.".into() }));
+    let quem: Vec<String> = ui.social.retrato.amigos.iter().take(2).map(|p| p.xuid.clone()).collect();
+    for (n, xuid) in quem.into_iter().enumerate() {
+        guardar_ficha(ui, Arc::new(Ficha {
+            xuid, gamerscore: [48_215, 9_340][n], estrelas: [5, 3][n], conta: ["Gold", "Silver"][n].into(), anos: [7, 0][n], local: "Brasil".into(), bio: "Correndo atrás do último troféu.".into(),
+            jogo: "Forza Horizon 5".into(), ..Default::default()
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -1274,7 +1512,7 @@ mod tests {
         assert_eq!(ui.social.selecionada().unwrap().gamertag, "Zeca", "em ordem alfabética o Zeca é o último");
 
         comunidade(&mut ui, MENSAGENS);
-        assert_eq!(linhas(&ui), [Linha::Pedido(0), Linha::Convite(0), Linha::Pessoa(2), Linha::Pessoa(1)], "o pedido, o convite, a não lida e a lida");
+        assert_eq!(linhas(&ui), [Linha::Nova, Linha::Pedido(0), Linha::Convite(0), Linha::Pessoa(2), Linha::Pessoa(1)], "criar nova, o pedido, o convite, a não lida e a lida");
         passo_social(&mut ui, &baixo(2));
         assert_eq!(passo_social(&mut ui, &a()), Quer::Abrir(String::new()));
         assert_eq!(ui.social.selecionada().unwrap().gamertag, "Bia");
@@ -1284,7 +1522,55 @@ mod tests {
         assert!(ui.social.selecionada().is_none());
         // Fechado o convite, volta para as mensagens, na mesma linha.
         passo_social(&mut ui, &Pending::default());
-        assert_eq!((ui.social.aba, ui.x360.pag.com, posicao(&ui, &linhas(&ui))), (0, MENSAGENS, 1));
+        assert_eq!((ui.social.aba, ui.x360.pag.com, posicao(&ui, &linhas(&ui))), (0, MENSAGENS, 2));
+        // "Criar nova" mostra os amigos para escolher; o B volta para as mensagens.
+        passo_social(&mut ui, &Pending { toggle_search: true, ..Default::default() });
+        assert!(ui.x360.pag.escolhe && ui.x360.pag.com == AMIGOS);
+        assert_eq!(passo_social(&mut ui, &a()), Quer::Abrir(String::new()));
+        assert_eq!(passo_social(&mut ui, &Pending { back: true, ..Default::default() }), Quer::Nada);
+        assert_eq!((ui.x360.pag.com, ui.x360.pag.escolhe), (MENSAGENS, false));
+    }
+
+    #[test]
+    fn a_pagina_da_mensagem_anda_nas_acoes_e_nas_mensagens() {
+        let mut ui = com_amigos();
+        ui.social.retrato.amigos[0].xuid = "77".into();
+        ui.social.retrato.conversa_com = "77".into();
+        ui.social.retrato.mensagens = ["a", "b", "c"].iter().map(|t| Mensagem { texto: t.to_string(), ..Default::default() }).collect();
+        (ui.social.sel, ui.social.no_chat) = (0, true);
+        animar(&mut ui, 0.01);
+        let foco = |ui: &UiState| ui.social.mensagem_em_foco().map(|m| m.texto.clone());
+        assert_eq!(foco(&ui).as_deref(), Some("c"), "abre na mais nova");
+        assert_eq!(atos(&ui).iter().map(|a| a.1).collect::<Vec<_>>(), ["Responder", "Ver o perfil", "Mensagem anterior", "Próxima mensagem"]);
+        assert_eq!(passo_social(&mut ui, &a()), Quer::Faz(Acao::Escrever));
+        passo_social(&mut ui, &baixo(2));
+        for quer in ["b", "a", "a"] {
+            assert_eq!(passo_social(&mut ui, &a()), Quer::Nada);
+            assert_eq!(foco(&ui).as_deref(), Some(quer));
+        }
+        passo_social(&mut ui, &Pending { right: 1, ..Default::default() });
+        assert_eq!(foco(&ui).as_deref(), Some("b"));
+        // O perfil aberto daqui volta para cá.
+        passo_social(&mut ui, &Pending { up: 1, ..Default::default() });
+        assert_eq!(passo_social(&mut ui, &a()), Quer::Perfil);
+        ui.social.menu = Some(Menu { titulo: "Zeca".into(), itens: Vec::new(), sel: 0, armado: false });
+        animar(&mut ui, 0.01);
+        assert_eq!(qual(&ui), Some(Qual::Opcoes));
+        assert_eq!(ficha_que_falta(&mut ui).as_deref(), Some("77"));
+        ui.social.menu = None;
+        animar(&mut ui, 0.01);
+        assert_eq!(qual(&ui), Some(Qual::Conversa));
+        // O B sai da conversa, e não volta sozinha.
+        assert_eq!(passo_social(&mut ui, &Pending { back: true, ..Default::default() }), Quer::Passa);
+        ui.social.no_chat = false;
+        animar(&mut ui, 0.01);
+        assert_eq!(qual(&ui), Some(Qual::Comunidade));
+    }
+
+    #[test]
+    fn so_a_conta_gold_tem_o_cartao_dourado() {
+        let f = |c: &str| Ficha { conta: c.into(), ..Default::default() }.gold();
+        assert!(f("Gold") && f("gold") && !f("Silver") && !f(""));
     }
 
     #[test]

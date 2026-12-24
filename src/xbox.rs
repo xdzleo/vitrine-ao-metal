@@ -700,11 +700,19 @@ impl Service {
                                 worker.publish(|_| {});
                             }
                             Command::FichaDe(xuid) => {
-                                let Some(client) = session.as_ref().map(|s| s.client.clone()) else { continue };
+                                let Some((client, eu)) = session.as_ref().map(|s| (s.client.clone(), s.xuid == xuid)) else { continue };
                                 let worker = worker.clone();
                                 tokio::spawn(async move {
                                     let Ok(Ok(perfil)) = tokio::time::timeout(std::time::Duration::from_secs(10), client.get_profile(&xuid)).await else { return };
-                                    if let Some(f) = ficha_de(&perfil, &xuid) { worker.publish(move |s| s.ficha = Some(Arc::new(f))); }
+                                    let Some(mut f) = ficha_de(&perfil, &xuid) else { return };
+                                    let pronta = f.clone();
+                                    worker.publish(move |s| s.ficha = Some(Arc::new(pronta)));
+                                    // Do amigo, o cartão mostra ainda o último jogo e as últimas conquistas nele.
+                                    if eu { return; }
+                                    if let Some((jogo, arte, conquistas)) = ultimo_jogo_de(client.xauth(), &xuid).await {
+                                        (f.jogo, f.jogo_arte, f.conquistas) = (jogo, arte, conquistas);
+                                        worker.publish(move |s| s.ficha = Some(Arc::new(f)));
+                                    }
                                 });
                             }
                             Command::IconesPerfil(urls) => baixar_icones_perfil(&worker, urls),
@@ -2254,7 +2262,29 @@ fn ficha_de(perfil: &xau_core::models::Profile, xuid: &str) -> Option<crate::xbo
         gamerscore: p.gamer_score.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
         estrelas: match p.xbox_one_rep.as_deref() { Some("GoodPlayer") => 5, Some("NeedsWork") => 3, Some("AvoidMe" | "InDangerOfBeingAvoided") => 1, _ => 0 },
         conta: limpo(d.account_tier), local: limpo(d.location), bio: limpo(d.bio),
+        anos: d.tenure.as_deref().and_then(|t| t.trim().parse().ok()).unwrap_or(0),
+        ..Default::default()
     })
+}
+
+/// O último jogo de alguém, a arte dele e as das quatro últimas conquistas nele. Só leitura; quem
+/// esconde o histórico não tem nada aqui.
+async fn ultimo_jogo_de(xauth: &str, xuid: &str) -> Option<(String, String, Vec<String>)> {
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().ok()?;
+    let ler = |url: String| {
+        let r = http.get(url).header("authorization", xauth).header("x-xbl-contract-version", "2").header("accept-language", "pt-BR");
+        async move { r.send().await.ok()?.error_for_status().ok()?.json::<serde_json::Value>().await.ok() }
+    };
+    let v = ler(format!("https://titlehub.xboxlive.com/users/xuid({xuid})/titles/titlehistory/decoration/image?maxItems=1")).await?;
+    let t = v["titles"].get(0)?;
+    let nome = t["name"].as_str().filter(|n| !n.trim().is_empty())?.to_string();
+    let id = t["titleId"].as_str().filter(|i| i.bytes().all(|b| b.is_ascii_digit())).unwrap_or("0");
+    let v = ler(format!("https://achievements.xboxlive.com/users/xuid({xuid})/achievements?titleId={id}&unlockedOnly=true&orderBy=UnlockTime&maxItems=4")).await.unwrap_or_default();
+    let icones = v["achievements"].as_array().into_iter().flatten().filter_map(|a| {
+        let m = a["mediaAssets"].as_array()?.iter().find(|m| m["type"].as_str() == Some("Icon"))?;
+        m["url"].as_str().filter(|u| u.starts_with("http")).map(str::to_string)
+    }).take(4).collect();
+    Some((nome, t["displayImage"].as_str().unwrap_or_default().to_string(), icones))
 }
 
 async fn refresh_profile(shared: &Arc<Shared>, client: &XboxClient, xuid: &str) {

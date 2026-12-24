@@ -48,7 +48,24 @@ pub struct Overlay {
     last_frame: Instant,
 }
 
+/// O começo da chave de um aviso de jogo (download, extração, instalação): a mesma janela,
+/// com o cartão dele.
+const AVISO: &str = "aviso-de-jogo:";
+fn e_aviso(earned: &Earned) -> bool { earned.key.starts_with(AVISO) }
+
 impl Overlay {
+    /// Um aviso de jogo, na fila com as conquistas.
+    pub fn aviso(&mut self, titulo: &str, texto: &str) {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        self.pending.push_back(Earned {
+            key: format!("{AVISO}{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+            title: titulo.into(), description: texto.into(), icon_url: String::new(),
+            xbox_title: None, xbox_account: String::new(), xbox_confirmed: false, gamerscore: 0,
+        });
+    }
+    /// O que está na tela é um aviso de jogo, e não uma conquista (o som é outro).
+    pub fn mostra_aviso(&self) -> bool { self.current.as_ref().is_some_and(|a| e_aviso(&a.earned)) }
+
     pub unsafe fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, pipeline: &ID3D12PipelineState,
         root: &ID3D12RootSignature, heap: &ID3D12DescriptorHeap, scale: f32) -> Result<Self> {
         let art_cache = crate::covers::Cache::sized(crate::covers::Cache::icons().root().join("notification-theme-v2"),(PRANCHA.0*PRANCHA.1) as usize);
@@ -87,7 +104,9 @@ impl Overlay {
         }
         if self.current.is_none() {
             let Some(earned) = self.pending.pop_front() else { return Ok(false) };
-            self.current = Some(Active { shown:false, earned, started:Instant::now(), changed:true, icon:-1, next_icon:Instant::now(), estilo:self.estilo });
+            // O aviso de jogo tem o desenho dele: o estilo escolhido é o das conquistas.
+            let estilo = if e_aviso(&earned) { Estilo::Gota } else { self.estilo };
+            self.current = Some(Active { shown:false, earned, started:Instant::now(), changed:true, icon:-1, next_icon:Instant::now(), estilo });
         }
         let active = self.current.as_mut().unwrap();
         /* OS ESTILOS DO RUNE rodam no ajudante `vitrine_toast.exe`, que desenha, anima e sai
@@ -208,6 +227,7 @@ pub(crate) fn clipped_text(list:&mut QuadList,font:&crate::text::Font,x:f32,y:f3
 /// numa prévia dentro da Vitrine, aparecem como a gota.
 #[allow(clippy::too_many_arguments)]
 pub fn desenhar(estilo: Estilo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned, icon: i32, t: f32, scale: f32) {
+    if e_aviso(earned) { return cartao_de_aviso(list, atlas, fonts, earned, t, scale); }
     match estilo {
         Estilo::Hydra => crate::toast_estilos::hydra(list, atlas, fonts, earned, icon, t, scale),
         Estilo::Aurora => crate::toast_estilos::aurora(list, atlas, fonts, earned, icon, t, scale),
@@ -225,6 +245,26 @@ pub fn desenhar(estilo: Estilo, list: &mut QuadList, atlas: &Atlas, fonts: &Font
         Estilo::OitoBits => crate::toast_consoles::oito_bits(list, atlas, fonts, earned, icon, t, scale),
         _ => draw(list, atlas, fonts, earned, icon, t, scale),
     }
+}
+
+/// O cartão de um aviso de jogo: o que aconteceu, e com qual jogo. Entra pela direita e sai
+/// por onde entrou.
+fn cartao_de_aviso(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, aviso: &Earned, t: f32, scale: f32) {
+    let s = |v: f32| v * scale;
+    let op = liso(entre(t, 0.0, 0.35)) * (1.0 - liso(entre(t, FIM - 0.40, FIM)));
+    let (w, h) = (s(440.0), s(88.0));
+    let x = s(LARGURA - 28.0) - w + s(40.0) * (1.0 - op);
+    let y = s(ALTURA - 30.0) - h;
+    let accent: Color = crate::layout::HOME_ACCENT;
+    list.rect(x, y, w, h, alpha(glass::INK, 0.90 * op), s(18.0));
+    list.glass(x, y, w, h, alpha(mix_color(glass::INK, accent, 0.10), 0.90 * op), alpha(glass::WHITE, 0.30 * op), s(1.2), s(18.0));
+    list.rect(x + s(16.0), y + s(20.0), s(4.0), h - s(40.0), alpha(accent, op), s(2.0));
+    let (forte, corpo) = (atlas.font(fonts.notification_bold), atlas.font(fonts.notification));
+    let (px_forte, px_corpo) = (17.0 * scale / forte.px as f32, 14.5 * scale / corpo.px as f32);
+    let (tx, largura) = (x + s(34.0), w - s(54.0));
+    let clip = [x, y, x + w, y + h];
+    clipped_text(list, forte, tx, y + s(18.0), &forte.elide(&aviso.title, largura / px_forte), alpha(rgb(0xf4f6fb), op), clip, px_forte);
+    clipped_text(list, corpo, tx, y + s(46.0), &corpo.elide(&aviso.description, largura / px_corpo), alpha(rgb(0xc9d1dc), op), clip, px_corpo);
 }
 
 /// Chama o ajudante do Rune ao lado do executável. Devolve se ele abriu.
