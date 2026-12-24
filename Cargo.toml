@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "2.1.0"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.95"
 publish = false

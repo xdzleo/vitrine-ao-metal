@@ -308,7 +308,7 @@ extern "C" int vitrine_remote_open(bool visible,int32_t x,int32_t y,void** outpu
             const RECT& r=mi.rcWork;const LONG cw=(r.right-r.left)*2/3,ch=(r.bottom-r.top)*2/3;
             area={r.left+(r.right-r.left-cw)/2,r.top+(r.bottom-r.top-ch)/2,cw,ch};
         }
-        if(!CreateWindowExW(0,wc.lpszClassName,L"Tungsten · Jogo remoto · Ctrl+Shift+F tela cheia · Alt+F4 desconecta",WS_OVERLAPPEDWINDOW,area.left,area.top,area.right,area.bottom,nullptr,nullptr,wc.hInstance,w.get()))return -1;
+        if(!CreateWindowExW(0,wc.lpszClassName,L"Matrix · Jogo remoto · Ctrl+Shift+F tela cheia · Alt+F4 desconecta",WS_OVERLAPPEDWINDOW,area.left,area.top,area.right,area.bottom,nullptr,nullptr,wc.hInstance,w.get()))return -1;
         if(visible){RAWINPUTDEVICE mouse{1,2,0,w->hwnd};RegisterRawInputDevices(&mouse,1,sizeof(mouse));w->fullscreen();ShowWindow(w->hwnd,SW_SHOW);SetForegroundWindow(w->hwnd);}
         *output=w.release();return 0;
     }catch(...){return -2;}

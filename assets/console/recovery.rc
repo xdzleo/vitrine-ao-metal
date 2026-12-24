@@ -1,8 +1,8 @@
 101 ICON "assets/console/app.ico"
 
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Matrix"
             VALUE "FileDescription", "Matrix"
-            VALUE "FileVersion", "2.1.0.0"
+            VALUE "FileVersion", "3.0.0.0"
             VALUE "InternalName", "vitrine_shell"
             VALUE "OriginalFilename", "vitrine_shell.exe"
             VALUE "ProductName", "Matrix"
-            VALUE "ProductVersion", "2.1.0.0"
+            VALUE "ProductVersion", "3.0.0.0"
         END
     END
     BLOCK "VarFileInfo"
