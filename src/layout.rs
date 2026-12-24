@@ -2766,7 +2766,10 @@ fn detail(
     list.ramp(split, 0.0, (width * 0.58).round(), art_h, alpha(ink, 0.94), alpha(ink, 0.0), 0.0);
     // Um segundo véu, curto, só sob o texto: a arte clara não come as letras, e o
     // lado direito continua aceso.
-    list.ramp(0.0, 0.0, (width * 0.50).round(), art_h, alpha(ink, 0.58), alpha(ink, 0.0), 0.0);
+    // Um trailer pode abrir num cartão branco cheio de letras (a classificação etária): com
+    // ele no palco, o véu vai um pouco além do fim das linhas da descrição.
+    let (vai, forca) = if ui.media_ready && ui.media_count > 0 { (0.64, 0.80) } else { (0.50, 0.58) };
+    list.ramp(0.0, 0.0, (width * vai).round(), art_h, alpha(ink, forca), alpha(ink, 0.0), 0.0);
     // Base fundindo no preto, começando cedo: os cartões pousam sobre a arte apagando,
     // e não numa faixa preta separada.
     list.shade(0.0, art_h * 0.34, width, art_h * 0.66 + 1.0, ink, 0.0);
