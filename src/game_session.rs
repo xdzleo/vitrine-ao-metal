@@ -359,13 +359,13 @@ impl Process {
 /// o anti-cheat, e nada disso é um launcher desta tentativa para fechar — o
 /// cliente é compartilhado. Com quinze, a sessão desistia de jogos que ainda
 /// abriam; o jogo chegava sem dono e a Vitrine o tratava como janela estranha.
-/// O da Epic também: o cliente dela abre, entra na conta e confere a nuvem antes do jogo.
+/// O da Epic, da Ubisoft, da EA, da Rockstar… também: o cliente abre, entra na conta e confere a nuvem antes do jogo.
 fn launch_deadline(game: &Game) -> Duration {
     Duration::from_secs(if pela_loja(game) { 90 } else { 15 })
 }
 /// Quem abre o jogo é o cliente da loja: o processo dele não é o do jogo, que é achado pela pasta.
 fn pela_loja(game: &Game) -> bool {
-    game.steam_id != 0 || crate::lojas_pc::e_epic(&game.target)
+    game.steam_id != 0 || crate::lojas_pc::pelo_cliente(&game.target)
 }
 fn pasta_da_loja(steam_id: u32, target: &str) -> Option<PathBuf> {
     if steam_id != 0 { crate::installed::steam_games().into_iter().find(|g| g.app_id == steam_id).map(|g| g.install_dir) } else { crate::lojas_pc::pasta(target) }
@@ -445,7 +445,7 @@ impl Session {
     fn launch(game: Game) -> Result<Self, String> {
         let root = if pela_loja(&game) {
             Some(pasta_da_loja(game.steam_id, &game.target)
-                .ok_or(if game.steam_id != 0 { "A instalacao desse jogo nao foi encontrada na Steam" } else { "A instalação desse jogo não foi encontrada na Epic" })?)
+                .ok_or(if game.steam_id != 0 { "A instalacao desse jogo nao foi encontrada na Steam" } else { "A instalação desse jogo não foi encontrada na loja dele" })?)
         } else {
             None // Local targets are tracked by returned handle, never by a broad folder.
         };

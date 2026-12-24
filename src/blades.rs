@@ -1533,7 +1533,7 @@ fn explica(item: Item) -> &'static str {
         Item::Atividade => "As últimas conquistas.",
         Item::Grupo => "Fale com os amigos por voz.",
         Item::Mensagens => "As conversas do Xbox.",
-        Item::Conversas => "O Discord e o WhatsApp.",
+        Item::Conversas => "Discord, WhatsApp, Steam e Ubisoft.",
         Item::Ultimo => "Abra o último jogo de novo.",
         Item::Recentes => "O que você jogou por último.",
         Item::Video => "Os aplicativos de vídeo.",
@@ -1883,6 +1883,8 @@ fn linhas_da_ficha(p: &mut Pano, lib: &Library, jogo: usize, vivo: bool) {
             (_, "Favoritar") => icon::HEART,
             (_, "Desfavoritar") => icon::HEART_FILL,
             (_, "Atualizar") => icon::REFRESH,
+            (_, "Entrar na Loja") => icon::ACCOUNT,
+            (_, "Baixar sem a conta") => icon::DOWNLOAD,
             (_, "Ajustes do jogo") => icon::SETTINGS,
             _ => icon::CLOSE,
         };

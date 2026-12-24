@@ -348,6 +348,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             icon::GAME,
             End::Toggle(ui.steam_overlay_off),
         ),
+        (Section::Aplicativos, 4) => (
+            "Direto para o jogo",
+            "O launcher do jogo fica escondido e o Jogar dele é apertado sozinho. Só aparece se precisar de você.",
+            icon::PLAY,
+            End::Toggle(ui.pular_launcher),
+        ),
         (Section::Aplicativos, _) => (
             "Assistente automático",
             "Ativar a navegação por controle ao abrir um launcher.",

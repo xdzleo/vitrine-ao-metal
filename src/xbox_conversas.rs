@@ -11,7 +11,7 @@ use crate::{
     discord::Estado as Entrada,
     ps5ish::{M40, T36},
     social_screen as casa,
-    xbox_social::{Acao, DoGuia, ItemMenu, Mensagem, Pessoa, ABA_DISCORD, ABA_WHATSAPP},
+    xbox_social::{convida, Acao, DoGuia, ItemMenu, Mensagem, Pessoa, ABA_DISCORD, ABA_STEAM, ABA_UBISOFT, ABA_WHATSAPP},
 };
 
 /// Onde começa cada painel da pilha, e a largura de todos.
@@ -145,8 +145,7 @@ fn rolagem(ui: &UiState) -> f32 {
 fn cabeca(ui: &UiState) -> (&'static str, String) {
     let so = &ui.social;
     match so.aba {
-        ABA_DISCORD => ("Discord", casa::resumo(ui).0),
-        ABA_WHATSAPP => ("WhatsApp", casa::resumo(ui).0),
+        n if n >= ABA_DISCORD => (convida(n).nome, casa::resumo(ui).0),
         1 => ("Pedidos e convites", ui.gamertag.clone().unwrap_or_default()),
         2 => ("Encontrar alguém", so.busca_texto.clone()),
         _ => match so.no_guia {
@@ -265,7 +264,7 @@ fn lista(t: &mut Tela, x: f32, ativa: bool) {
     let (ui, s) = (t.ui, t.r.s);
     let so = &ui.social;
     let (titulo, sub) = cabeca(ui);
-    let marca = match so.aba { ABA_DISCORD => Some(guia::DISCORD), ABA_WHATSAPP => Some(guia::ZAP), _ => None };
+    let marca = match so.aba { ABA_DISCORD => Some(guia::DISCORD), ABA_WHATSAPP => Some(guia::ZAP), ABA_STEAM | ABA_UBISOFT => Some(guia::CONTROLE), _ => None };
     let tx = if let Some(g) = marca { t.fino(g, x + 62.0, 96.0, 74.0, BRANCO); x + 121.0 } else { x + 32.0 };
     t.fala(T36, tx, 76.0, titulo, BRANCO);
     t.fala_ate(R26, tx, 118.0, &sub, x + LARG - 24.0 - tx, CINZA_P);
@@ -332,6 +331,7 @@ fn entrar(t: &mut Tela, x: f32) {
     let (ui, s) = (t.ui, t.r.s);
     let Some(d) = ui.social.servico() else { return };
     let zap = ui.social.aba == ABA_WHATSAPP;
+    let c = convida(ui.social.aba);
     let (tx, larg) = (x + 32.0, LARG - 64.0);
     let mut y = 206.0;
     match &d.estado {
@@ -350,24 +350,22 @@ fn entrar(t: &mut Tela, x: f32) {
             y += 44.0;
             let passos = if zap {
                 ["1. Abra o WhatsApp no celular.", "2. Em Configurações, toque em Dispositivos conectados.", "3. Toque em Conectar dispositivo e aponte para o código."]
-            } else {
-                ["1. Abra o Discord no celular.", "2. Toque na sua foto e em \"Escanear código QR\".", "3. Aponte para o código e toque em Entrar."]
-            };
+            } else { c.passos };
             for p in passos { y = t.corrido(R26, tx, y, p, larg, 3, CINZA_P) + 8.0; }
         }
         Entrada::Desconectado => {
-            y = t.corrido(R26, tx, y, if zap { "Suas conversas e grupos no guia. Este PC entra como um aparelho conectado, com um código lido pelo WhatsApp do celular." } else { "Suas conversas, grupos e servidores no guia. A entrada é com um código lido pelo Discord do celular." }, larg, 6, CINZA_P) + 6.0;
+            y = t.corrido(R26, tx, y, if zap { "Suas conversas e grupos no guia. Este PC entra como um aparelho conectado, com um código lido pelo WhatsApp do celular." } else { c.frase }, larg, 8, CINZA_P) + 6.0;
             if !d.aviso.is_empty() { y = t.corrido(R26, tx, y, &d.aviso, larg, 3, argb(0xffffd34d)) + 6.0; }
             t.foco_do_guia(x + 10.0, y, LARG - 20.0, 72.0);
-            t.fala(R26, tx, y + 36.0, "Entrar com o celular", BRANCO);
+            t.fala(R26, tx, y + 36.0, if ui.social.aba == ABA_UBISOFT { "Entrar na Ubisoft" } else { "Entrar com o celular" }, BRANCO);
             t.list.alvo_foco((x + 10.0) * s, y * s, (LARG - 20.0) * s, 72.0 * s, true, |_, _| {}, 0);
         }
         Entrada::Confirme(nome) => {
-            t.fala_ate(S26, tx, y, &format!("Olá, {nome}"), larg, BRANCO);
-            t.corrido(R26, tx, y + 44.0, "Toque em Entrar no celular para terminar.", larg, 3, CINZA_P);
+            t.fala_ate(S26, tx, y, &if nome.is_empty() { "Quase lá".to_string() } else { format!("Olá, {nome}") }, larg, BRANCO);
+            t.corrido(R26, tx, y + 44.0, c.espera, larg, 4, CINZA_P);
         }
         Entrada::Gerando => { t.fala(R26, tx, y, "Gerando o código…", CINZA_P); }
-        _ => { t.corrido(R26, tx, y, if zap { "Conectando ao WhatsApp… na primeira vez, o histórico demora um pouco." } else { "Conectando ao Discord…" }, larg, 4, CINZA_P); }
+        _ => { t.corrido(R26, tx, y, &if zap { "Conectando ao WhatsApp… na primeira vez, o histórico demora um pouco.".to_string() } else { format!("Conectando ao {}…", c.nome) }, larg, 4, CINZA_P); }
     }
 }
 
@@ -378,7 +376,7 @@ fn entrar(t: &mut Tela, x: f32) {
 /// A cor dos balões de quem escreve para a pessoa. (No console é a que o outro escolheu no
 /// perfil, que o Xbox não conta; aqui é a do serviço.)
 fn cor_recebida(aba: usize) -> Color {
-    match aba { ABA_DISCORD => argb(0xff4752c4), ABA_WHATSAPP => argb(0xff0b6b5d), _ => argb(0xff0b6a35) }
+    match aba { ABA_DISCORD => argb(0xff4752c4), ABA_WHATSAPP => argb(0xff0b6b5d), ABA_STEAM => argb(0xff1b5a86), ABA_UBISOFT => argb(0xff3a4fae), _ => argb(0xff0b6a35) }
 }
 
 /// Um balão medido: o texto quebrado, as partes de cima e o tamanho.
@@ -464,7 +462,7 @@ fn conversa(t: &mut Tela, x: f32, ativa: bool) {
     let topo_pe = base - PE_P;
     t.ret(x, topo_pe, LARG, PE_P + 20.0, 0.0, argb(0xff292929));
     let (com, mensagens, carregando, enviando) = so.conversa();
-    let limite = match so.aba { ABA_DISCORD => crate::discord::LIMITE_MENSAGEM, ABA_WHATSAPP => crate::whatsapp::LIMITE_MENSAGEM, _ => crate::xbox_social::LIMITE_MENSAGEM };
+    let limite = match so.aba { ABA_DISCORD => crate::discord::LIMITE_MENSAGEM, ABA_WHATSAPP => crate::whatsapp::LIMITE_MENSAGEM, _ => crate::redes::limite(&p.xuid) };
     let conta = format!("{} / {limite}", so.rascunho.chars().count());
     let cw = t.mede(R26, &conta);
     t.fala(R26, x + LARG - 32.0 - cw, base - 231.0, &conta, CINZA_P);

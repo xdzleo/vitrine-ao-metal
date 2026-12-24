@@ -11,6 +11,15 @@
 //! É O MESMO PEDIDO DO APP XBOX: `AppInstallManager.StartAppInstallAsync(produto)`. A conta é
 //! a que está na Loja do Windows deste PC.
 //!
+//! CIFRADO DO COMEÇO AO FIM. O Windows baixa o MSIXVC como a Microsoft o serve, os Serviços de
+//! Jogos o montam cifrado em `<disco>:\XboxGames`, e a chave vem da licença da conta: o executável
+//! não se deixa ler nem copiar, e só roda aberto pelo Windows. Nada aqui o descriptografa. É sempre
+//! o primeiro caminho; o direto só entra se a pessoa o escolher, quando a Loja recusa por falta da
+//! conta (ver `Falha::conta` e `xbox_loja::baixar_direto`).
+//!
+//! Como no app Xbox: sem os Serviços de Jogos, eles são instalados antes; e o jogo vai para o disco
+//! da pasta de jogos escolhida em Downloads.
+//!
 //! PELO POWERSHELL DO WINDOWS, ESCONDIDO: o `windows` 0.58 que a Vitrine usa não traz o
 //! `Windows.ApplicationModel.Store.Preview.InstallControl`, e o PowerShell 5.1 de todo
 //! Windows o projeta sozinho. Um processo acompanha o item na fila da Loja e escreve uma
@@ -33,6 +42,42 @@ pub struct Passo {
     pub pausado: bool,
 }
 
+/// Os Serviços de Jogos da Microsoft: sem eles o Windows não monta um jogo do Xbox.
+const SERVICOS: (&str, &str) = ("9MWPM2CQNLHN", "Microsoft.GamingServices_8wekyb3d8bbwe");
+
+/// O que se quer da Loja.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pedido {
+    Instalar,
+    /// A versão nova de um jogo que ela já instalou.
+    Atualizar,
+    /// Só acompanhar o que já está na fila (pedido antes, ou pelo app Xbox).
+    Acompanhar,
+}
+
+/// O que terminou: a família do pacote (o catálogo às vezes não a diz) e a pasta.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pronto { pub familia: String, pub pasta: PathBuf }
+
+/// Por que não deu. Motivo vazio: a pessoa cancelou.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Falha {
+    pub motivo: String,
+    /// A Loja recusou o pedido por causa da conta (nenhuma nela, ou uma sem o jogo).
+    pub conta: bool,
+}
+
+impl From<String> for Falha { fn from(motivo: String) -> Self { Falha { motivo, conta: false } } }
+impl From<&str> for Falha { fn from(motivo: &str) -> Self { motivo.to_string().into() } }
+
+/// A recusa é da conta? Os códigos de "não tem o jogo" são certos; os de quando não há conta
+/// nenhuma variam com o Windows, então vale tudo o que não tem outro motivo conhecido: disco,
+/// rede, produto, sem código, e os do próprio script (0x8013xxxx, do .NET).
+fn por_conta(codigo: i32) -> bool {
+    let c = codigo as u32;
+    !matches!(c, 0 | 0x8007_0070 | 0x8019_0194 | 0x8024_0438 | 0x8024_402C | 0x8007_2EE7) && c >> 16 != 0x8013
+}
+
 /// O jogo instalado pela Loja: o alvo de abrir (`shell:appsFolder\...`) e a pasta.
 pub fn instalado(familia: &str) -> Option<(String, PathBuf)> {
     crate::installed_package::instalado(familia)
@@ -49,6 +94,31 @@ $m = New-Object Windows.ApplicationModel.Store.Preview.InstallControl.AppInstall
 function Item { $m.AppInstallItems | Where-Object { $_.ProductId -eq $p } | Select-Object -First 1 }
 "#;
 
+/// O volume de pacotes do disco `$disco` ("D:"), criado se o Windows ainda não guarda jogos lá: é o
+/// que as Configurações do Windows e o app Xbox fazem quando se escolhe outro disco.
+const VOLUME: &str = r#"
+function Volume {
+    $null = [Windows.Management.Deployment.PackageManager, Windows.Management.Deployment, ContentType = WindowsRuntime]
+    $pm = New-Object Windows.Management.Deployment.PackageManager
+    $v = $pm.FindPackageVolumes() | Where-Object { $_.MountPoint -and $_.MountPoint.TrimEnd('\') -eq $disco } | Select-Object -First 1
+    if (-not $v) {
+        try { $v = Await ($pm.AddPackageVolumeAsync($disco + '\')) ([Windows.Management.Deployment.PackageVolume]) }
+        catch { throw ('o Windows não aceita jogos no disco ' + $disco + '; escolha a pasta de jogos em outro disco, em Downloads') }
+    }
+    if ($v.IsOffline) { throw ('o disco ' + $disco + ' está desligado para os jogos do Windows') }
+    $v
+}
+function Pedir {
+    if (-not $disco) { return Await ($m.StartAppInstallAsync($p, '', $false, $false)) ([Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem]) }
+    $null = [Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallOptions, Windows.ApplicationModel.Store.Preview, ContentType = WindowsRuntime]
+    $o = New-Object Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallOptions
+    $o.TargetVolume = Volume
+    $lista = Await ($m.StartProductInstallAsync($p, '', '', '', $o)) ([System.Collections.Generic.IReadOnlyList[Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem]])
+    # O jogo e os extras dele vêm juntos: a barra segue o jogo.
+    $i = Item; if ($i) { $i } else { $lista | Select-Object -First 1 }
+}
+"#;
+
 /// Pede (se ainda não está na fila) e escreve o andamento até o fim.
 const ACOMPANHAR: &str = r#"
 # O motivo da recusa vem na língua do Windows ("não"): em UTF-8 (sem BOM), e não na página do console.
@@ -56,15 +126,22 @@ try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } c
 function Linha($o) { [Console]::Out.WriteLine(($o | ConvertTo-Json -Compress)); [Console]::Out.Flush() }
 try {
     $item = Item
+    # Já na fila e parado (uma atualização à espera, um download pausado ou que falhou): pedir é mandar seguir.
+    if ($item -and $modo -ne 'acompanhar' -and [string]$item.GetCurrentStatus().InstallState -match '^(Paused|ReadyToDownload|Error)') { try { $item.Restart(); Start-Sleep -Milliseconds 1500 } catch {} }
+    if (-not $item -and $modo -eq 'acompanhar') { Linha @{ estado = 'SaiuDaFila' }; exit }
+    if (-not $item -and $modo -eq 'atualizar') {
+        $item = Await ($m.UpdateAppByPackageFamilyNameAsync($familia)) ([Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem])
+        if (-not $item) { Linha @{ estado = 'SemVersaoNova' }; exit }
+    }
     if (-not $item) {
         if (-not (Await ($m.GetIsAppAllowedToInstallAsync($p)) ([bool]))) { Linha @{ estado = 'NaoPermitido' }; exit }
-        $item = Await ($m.StartAppInstallAsync($p, '', $false, $false)) ([Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem])
+        $item = Pedir
     }
     while ($true) {
         $s = $item.GetCurrentStatus()
-        Linha @{ estado = [string]$s.InstallState; pct = [double]$s.PercentComplete; feito = [uint64]$s.BytesDownloaded; total = [uint64]$s.DownloadSizeInBytes; erro = $(if ($s.ErrorCode) { [int]$s.ErrorCode.HResult } else { 0 }) }
+        Linha @{ estado = [string]$s.InstallState; familia = [string]$item.PackageFamilyName; pct = [double]$s.PercentComplete; feito = [uint64]$s.BytesDownloaded; total = [uint64]$s.DownloadSizeInBytes; erro = $(if ($s.ErrorCode) { [int]$s.ErrorCode.HResult } else { 0 }) }
         if ([string]$s.InstallState -in 'Completed', 'Canceled', 'Error') { exit }
-        if (-not (Item)) { Linha @{ estado = 'SaiuDaFila' }; exit }
+        if (-not (Item)) { Linha @{ estado = 'SaiuDaFila'; familia = [string]$item.PackageFamilyName }; exit }
         Start-Sleep -Milliseconds 1000
     }
 } catch {
@@ -91,6 +168,36 @@ fn powershell(produto: &str, corpo: &str) -> std::process::Command {
 /// Só letras e números: o id vai dentro do script.
 fn produto_valido(produto: &str) -> bool {
     !produto.is_empty() && produto.len() <= 32 && produto.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// `Nome.Do.Pacote_8wekyb3d8bbwe`, que também vai dentro do script. Vazia: ainda não se sabe.
+fn familia_valida(familia: &str) -> bool {
+    familia.len() <= 160 && familia.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// O disco da pasta de jogos ("D:"), quando não é o do Windows. Uma pasta de rede não serve.
+fn disco_de(pasta: &std::path::Path, do_windows: &str) -> Option<String> {
+    let texto = pasta.to_string_lossy();
+    let mut c = texto.chars();
+    let (letra, dois) = (c.next()?, c.next()?);
+    let disco = format!("{}:", letra.to_ascii_uppercase());
+    (letra.is_ascii_alphabetic() && dois == ':' && !disco.eq_ignore_ascii_case(do_windows.trim_end_matches('\\'))).then_some(disco)
+}
+
+/// Os produtos na fila da Loja agora: (produto, é uma atualização, está parado).
+pub fn fila() -> Vec<(String, bool, bool)> {
+    let corpo = "try { $m.AppInstallItems | ForEach-Object { '{0}|{1}|{2}' -f $_.ProductId, $_.InstallType, $_.GetCurrentStatus().InstallState } } catch {}";
+    let Ok(s) = powershell("0", corpo).stdout(std::process::Stdio::piped()).output() else { return Vec::new() };
+    ler_fila(&String::from_utf8_lossy(&s.stdout))
+}
+
+fn ler_fila(texto: &str) -> Vec<(String, bool, bool)> {
+    texto.lines().filter_map(|l| {
+        let mut p = l.trim().split('|');
+        let (id, tipo, estado) = (p.next()?, p.next()?, p.next()?);
+        if !produto_valido(id) || matches!(estado, "Completed" | "Canceled" | "Error") { return None; }
+        Some((id.to_string(), tipo == "Update", estado == "ReadyToDownload" || pausado(estado)))
+    }).collect()
 }
 
 fn etapa(estado: &str) -> &'static str {
@@ -127,36 +234,53 @@ fn motivo(codigo: i32) -> String {
 fn esperar_registro(familia: &str) -> Option<PathBuf> {
     let inicio = Instant::now();
     while inicio.elapsed() < Duration::from_secs(60) {
-        if let Some((_, pasta)) = instalado(familia) { return Some(pasta); }
+        if let Some(pasta) = crate::installed_package::pasta(familia) { return Some(pasta); }
         std::thread::sleep(Duration::from_secs(2));
     }
     None
 }
 
 /// Pede o jogo à Loja e acompanha até o fim. `passo` recebe o andamento; `ativo` diz se
-/// a pessoa ainda quer o download (cancelado, volta logo). Devolve a pasta instalada.
-pub fn baixar(produto: &str, familia: &str, passo: &dyn Fn(Passo), ativo: &dyn Fn() -> bool) -> Result<PathBuf, String> {
-    if let Some((_, pasta)) = instalado(familia) {
-        return Ok(pasta);
+/// a pessoa ainda quer o download (cancelado, volta logo). `jogos`: a pasta escolhida em
+/// Downloads, de que só o disco importa: a pasta quem escolhe é o Windows (`XboxGames`).
+pub fn baixar(produto: &str, familia: &str, pedido: Pedido, jogos: &std::path::Path, passo: &dyn Fn(Passo), ativo: &dyn Fn() -> bool) -> Result<Pronto, Falha> {
+    if pedido == Pedido::Instalar {
+        if let Some((_, pasta)) = instalado(familia) { return Ok(Pronto { familia: familia.into(), pasta }); }
+        if produto_valido(produto) && crate::installed_package::pasta(SERVICOS.1).is_none() {
+            // Como o app Xbox na primeira vez. Se não der, o motivo é este, e não o do jogo.
+            let antes = |p: Passo| passo(Passo { etapa: "instalando os Serviços de Jogos da Microsoft", ..p });
+            pedir(SERVICOS.0, SERVICOS.1, Pedido::Instalar, None, &antes, ativo)
+                .map_err(|e| if e.motivo.is_empty() { e } else { Falha { motivo: format!("faltam os Serviços de Jogos da Microsoft: {}", e.motivo), ..e } })?;
+        }
     }
-    if !produto_valido(produto) {
+    let sistema = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let disco = disco_de(jogos, &sistema).filter(|_| pedido == Pedido::Instalar);
+    pedir(produto, familia, pedido, disco.as_deref(), passo, ativo)
+}
+
+fn pedir(produto: &str, familia: &str, pedido: Pedido, disco: Option<&str>, passo: &dyn Fn(Passo), ativo: &dyn Fn() -> bool) -> Result<Pronto, Falha> {
+    if !produto_valido(produto) || !familia_valida(familia) {
         return Err("produto inválido".into());
     }
-    let mut filho = powershell(produto, ACOMPANHAR).stdout(std::process::Stdio::piped()).spawn()
+    let modo = match pedido { Pedido::Instalar => "instalar", Pedido::Atualizar => "atualizar", Pedido::Acompanhar => "acompanhar" };
+    let corpo = format!("$familia = '{familia}'\n$disco = '{}'\n$modo = '{modo}'\n{VOLUME}\n{ACOMPANHAR}", disco.unwrap_or_default());
+    let mut filho = powershell(produto, &corpo).stdout(std::process::Stdio::piped()).spawn()
         .map_err(|e| format!("não consegui falar com a Loja do Windows: {e}"))?;
     let saida = filho.stdout.take().ok_or("a Loja do Windows não respondeu")?;
     let mut anterior: Option<(Instant, u64)> = None;
     let mut taxa = 0u64;
     let mut ultimo: Option<serde_json::Value> = None;
+    let mut achada = familia.to_string();
     for linha in std::io::BufReader::new(saida).split(b'\n').map_while(Result::ok).map(|b| String::from_utf8_lossy(&b).into_owned()) {
         if !ativo() {
             let _ = filho.kill();
             let _ = filho.wait();
-            return Err(String::new());
+            return Err("".into());
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(linha.trim()) else { continue };
         let estado = v["estado"].as_str().unwrap_or_default().to_string();
-        if !matches!(estado.as_str(), "Completed" | "Canceled" | "Error" | "SaiuDaFila" | "Recusado" | "NaoPermitido") {
+        if let Some(f) = v["familia"].as_str().filter(|f| achada.is_empty() && !f.is_empty() && familia_valida(f)) { achada = f.into(); }
+        if !matches!(estado.as_str(), "Completed" | "Canceled" | "Error" | "SaiuDaFila" | "SemVersaoNova" | "Recusado" | "NaoPermitido") {
             let feito = v["feito"].as_u64().unwrap_or(0);
             let agora = Instant::now();
             if let Some((t, b)) = anterior {
@@ -176,23 +300,29 @@ pub fn baixar(produto: &str, familia: &str, passo: &dyn Fn(Passo), ativo: &dyn F
     }
     let _ = filho.wait();
     if !ativo() {
-        return Err(String::new());
+        return Err("".into());
     }
     let fim = ultimo.unwrap_or_default();
     match fim["estado"].as_str().unwrap_or_default() {
-        "Completed" | "SaiuDaFila" => esperar_registro(familia)
-            .ok_or_else(|| "a Loja do Windows terminou, mas o jogo não apareceu instalado".to_string()),
-        "Error" => Err(motivo(fim["erro"].as_i64().unwrap_or(0) as i32)),
+        "Completed" | "SaiuDaFila" | "SemVersaoNova" => esperar_registro(&achada).map(|pasta| Pronto { familia: achada, pasta })
+            .ok_or_else(|| "a Loja do Windows terminou, mas o jogo não apareceu instalado".into()),
+        "Error" => {
+            let codigo = fim["erro"].as_i64().unwrap_or(0) as i32;
+            Err(Falha { motivo: motivo(codigo), conta: por_conta(codigo) })
+        }
         "Canceled" => Err("cancelado na Loja do Windows".into()),
         "NaoPermitido" => Err("a Loja do Windows não deixa instalar este jogo neste PC".into()),
         "Recusado" => {
             let codigo = fim["erro"].as_i64().unwrap_or(0) as i32;
             let texto = fim["motivo"].as_str().unwrap_or_default().trim();
-            Err(match codigo as u32 {
+            // Sem conta, a Loja pode ficar esperando um login que ninguém vê.
+            let conta = por_conta(codigo) || texto.contains("não respondeu em dois minutos");
+            let motivo = match codigo as u32 {
                 0x803F_8001 | 0x803F_6107 | 0x8007_0070 | 0x8019_0194 | 0x8024_0438 | 0x8024_402C | 0x8007_2EE7 => motivo(codigo),
                 _ if !texto.is_empty() => format!("a Loja do Windows recusou o pedido: {texto} (0x{:08X})", codigo as u32),
                 _ => motivo(codigo),
-            })
+            };
+            Err(Falha { motivo, conta })
         }
         _ => Err("a Loja do Windows parou de responder".into()),
     }
@@ -224,6 +354,10 @@ mod tests {
         assert!(motivo(0x803F_8001u32 as i32).contains("não tem este jogo"));
         assert_eq!(motivo(0x8007_0070u32 as i32), "falta espaço no disco");
         assert_eq!(motivo(0x8000_4005u32 as i32), "a Loja do Windows recusou (erro 0x80004005)");
+        // Só a recusa da conta oferece o outro caminho.
+        let c = |c: u32| por_conta(c as i32);
+        assert!(c(0x803F_8001) && c(0x803F_6107) && c(0x8007_0520));
+        assert!(!c(0) && !c(0x8007_0070) && !c(0x8019_0194) && !c(0x8007_2EE7) && !c(0x8013_1501));
     }
 
     #[test]
@@ -238,6 +372,20 @@ mod tests {
         assert!(produto_valido("9N4PT8HGCDHQ"));
         assert!(!produto_valido("9N4'; rm"));
         assert!(!produto_valido(""));
+        assert!(familia_valida("Microsoft.Fairlightbasegame_8wekyb3d8bbwe") && familia_valida("") && !familia_valida("a'; rm"));
+    }
+
+    #[test]
+    fn o_jogo_vai_para_o_disco_da_pasta_de_jogos() {
+        let d = |p: &str| disco_de(std::path::Path::new(p), "C:");
+        assert_eq!(d("d:\\Jogos").as_deref(), Some("D:"));
+        assert_eq!((d("C:\\Vitrine"), d("c:\\"), d("\\\\nas\\jogos"), d("")), (None, None, None, None));
+    }
+
+    #[test]
+    fn a_fila_da_loja_vira_linhas() {
+        let v = ler_fila("9N4PT8HGCDHQ|Install|Downloading\r\n9MV0B5HZVK9Z|Update|ReadyToDownload\n9P5Z076K079H|Install|Completed\nlixo\n9A|Update|Paused");
+        assert_eq!(v, [("9N4PT8HGCDHQ".to_string(), false, false), ("9MV0B5HZVK9Z".into(), true, true), ("9A".into(), true, true)]);
     }
 
     /// O Gears of War: E-Day que a Loja instalou neste PC é achado pela família do pacote,
@@ -249,7 +397,10 @@ mod tests {
         println!("{alvo} | {}", pasta.display());
         assert!(alvo.starts_with("shell:appsFolder\\Microsoft.Fairlightbasegame_8wekyb3d8bbwe!"));
         assert!(crate::xbox_loja::title_id(&pasta.join("MicrosoftGame.Config")).is_some());
-        assert_eq!(baixar("9N4PT8HGCDHQ", "Microsoft.Fairlightbasegame_8wekyb3d8bbwe", &|_| {}, &|| true), Ok(pasta));
+        let familia = "Microsoft.Fairlightbasegame_8wekyb3d8bbwe";
+        assert_eq!(baixar("9N4PT8HGCDHQ", familia, Pedido::Instalar, std::path::Path::new("C:\\Jogos"), &|_| {}, &|| true), Ok(Pronto { familia: familia.into(), pasta: pasta.clone() }));
+        // CIFRADO: o executável do jogo instalado assim não se deixa ler, nem por um administrador.
+        assert!(std::fs::read(pasta.join("start_protected_game.exe")).is_err());
     }
 
     /// Lê, só de leitura, o que a fila da Loja tem agora (sem pedir nada).
@@ -259,7 +410,7 @@ mod tests {
         let saida = powershell("9N4PT8HGCDHQ", "'itens: ' + @($m.AppInstallItems).Count")
             .stdout(std::process::Stdio::piped()).output().unwrap();
         let texto = String::from_utf8_lossy(&saida.stdout);
-        println!("{texto}");
+        println!("{texto} {:?}", fila());
         assert!(texto.contains("itens: "), "{texto}");
     }
 
@@ -268,9 +419,12 @@ mod tests {
     #[ignore = "fala com a Loja do Windows deste PC"]
     fn produto_que_nao_existe_e_recusado() {
         let passos = std::cell::RefCell::new(Vec::new());
-        let fim = baixar("9ZZZZZZZZZZZ", "Vitrine.NaoExiste_0000000000000", &|p| passos.borrow_mut().push(p), &|| true);
-        println!("{fim:?} | passos: {:?}", passos.borrow());
-        let erro = fim.expect_err("produto inexistente não pode instalar");
-        assert!(!erro.is_empty() && erro != "a Loja do Windows parou de responder", "{erro}");
+        // Sem disco, e com o disco do Windows dito às claras (o pedido com `AppInstallOptions`).
+        for disco in [None, Some("C:")] {
+            let fim = pedir("9ZZZZZZZZZZZ", "Vitrine.NaoExiste_0000000000000", Pedido::Instalar, disco, &|p| passos.borrow_mut().push(p), &|| true);
+            println!("{disco:?}: {fim:?} | passos: {:?}", passos.borrow());
+            let erro = fim.expect_err("produto inexistente não pode instalar");
+            assert!(!erro.motivo.is_empty() && !erro.conta && erro.motivo != "a Loja do Windows parou de responder", "{erro:?}");
+        }
     }
 }

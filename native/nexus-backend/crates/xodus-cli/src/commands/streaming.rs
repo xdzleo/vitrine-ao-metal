@@ -62,6 +62,46 @@ fn pending_files<'a>(
     Ok(pending)
 }
 
+/// Why a decrypted copy of this package would not open: an anti-cheat at the
+/// package root, or a stub for a game that another store installs.
+fn protected_package<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    const MARKS: [(&str, &str); 5] = [
+        ("easyanticheat", "Easy Anti-Cheat"),
+        ("start_protected_game", "Easy Anti-Cheat"),
+        ("battleye", "BattlEye"),
+        ("eaanticheat", "EA Anti-Cheat"),
+        ("gdkstubgame.exe", "stub"),
+    ];
+    names.filter_map(|name| {
+        let root = name.trim_start_matches(['/', '\\']).split(['/', '\\']).next()?.to_ascii_lowercase();
+        MARKS.iter().position(|(mark, _)| root.contains(mark))
+    }).min().map(|found| MARKS[found].1)
+}
+
+/// `XODUS_REFUSE_PROTECTED`: the caller cannot open these packages, and this is
+/// known from the file list, before the first game byte.
+fn refused(files: &HashMap<String, SegmentFile>) -> bool {
+    if std::env::var_os("XODUS_REFUSE_PROTECTED").is_none() { return false; }
+    let Some(reason) = protected_package(files.keys().map(String::as_str)) else { return false };
+    eprintln!("NEXUS_REFUSED {reason}");
+    true
+}
+
+#[cfg(test)]
+mod protected_tests {
+    use super::protected_package;
+
+    #[test]
+    fn only_the_package_root_counts() {
+        let of = |names: &[&str]| protected_package(names.iter().copied());
+        assert_eq!(of(&["Game.exe", "Content\\Data.pak"]), None);
+        assert_eq!(of(&["Game.exe", "EasyAntiCheat\\Settings.json"]), Some("Easy Anti-Cheat"));
+        assert_eq!(of(&["/start_protected_game.exe"]), Some("Easy Anti-Cheat"));
+        assert_eq!(of(&["GDKStubGame.exe", "MicrosoftGame.Config"]), Some("stub"));
+        assert_eq!(of(&["Docs/easyanticheat-license.txt"]), None);
+    }
+}
+
 enum ProgressEvent {
     Started { id: usize, name: String, total: u64 },
     Advanced { id: usize, delta: u64 },
@@ -371,6 +411,9 @@ where
         }
     }
 
+    // The segment metadata usually names the marker files already; the NTFS index
+    // of a large package takes minutes to read.
+    if refused(&rfiles) { return ExitCode::FAILURE; }
     if !try_skip_ntfs || rfiles.is_empty() {
         tx.send(ProgressEvent::UpdateStatus {
             name: "Downloading ntfs...".to_owned(),
@@ -385,6 +428,8 @@ where
         };
         rfiles.extend(sfiles);
     }
+
+    if refused(&rfiles) { return ExitCode::FAILURE; }
 
     let file = OpenOptions::new()
         .read(true)

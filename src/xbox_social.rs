@@ -4,7 +4,8 @@
 //! TUDO NUMA LINHA PRÓPRIA: cada leitura é um processo e uma ida à Microsoft, e o
 //! laço do quadro só lê o retrato. Enquanto a tela de amigos está aberta, a lista
 //! e a caixa de entrada voltam a cada meio minuto e a conversa aberta a cada
-//! poucos segundos; fechada, nada roda.
+//! poucos segundos; fechada, só a caixa e os convites, uma vez por minuto, para
+//! avisar de mensagem nova.
 //!
 //! O TEXTO DA MENSAGEM NUNCA VAI NA LINHA DE COMANDO: o `xodus-cli` o lê da entrada
 //! padrão, como o Nexus faz, para não aparecer na lista de processos.
@@ -15,11 +16,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::redes::Aviso;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// O Xbox recusa mensagens maiores que isto.
 pub const LIMITE_MENSAGEM: usize = 256;
 const LISTA_A_CADA: Duration = Duration::from_secs(30);
 const CONVERSA_A_CADA: Duration = Duration::from_secs(4);
+/// Com a tela fechada, só a caixa de entrada e os convites, para avisar de mensagem nova.
+const CAIXA_A_CADA: Duration = Duration::from_secs(60);
 
 /// Uma pessoa: amigo, pedido de amizade ou resultado de busca.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -90,6 +95,8 @@ pub struct Convite {
     pub jogo: String,
     /// O `handle` (mpsd) do convite de party: é o que se aceita.
     pub handle: String,
+    /// O endereço que abre o jogo na sala de quem convidou (Steam, Ubisoft), ou vazio.
+    pub abre: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -128,6 +135,7 @@ pub enum Comando {
 pub struct Servico {
     comandos: mpsc::Sender<Comando>,
     retrato: Arc<Mutex<(u64, Retrato)>>,
+    avisos: mpsc::Receiver<Aviso>,
 }
 
 impl Servico {
@@ -135,21 +143,27 @@ impl Servico {
         let (comandos, entrada) = mpsc::channel::<Comando>();
         let retrato: Arc<Mutex<(u64, Retrato)>> = Arc::default();
         let compartilhado = retrato.clone();
+        let (avisa, avisos) = mpsc::channel();
         // Uma captura de tela nunca lê os amigos e as mensagens de verdade (ver `discord.rs`).
-        if crate::discord::em_captura() { return Self { comandos, retrato }; }
-        let _ = std::thread::Builder::new().name("vitrine-amigos".into()).spawn(move || laco(entrada, compartilhado));
-        Self { comandos, retrato }
+        if crate::discord::em_captura() { return Self { comandos, retrato, avisos }; }
+        let _ = std::thread::Builder::new().name("vitrine-amigos".into()).spawn(move || laco(entrada, compartilhado, avisa));
+        Self { comandos, retrato, avisos }
     }
 
     /// Só nos testes: ninguém do outro lado, os pedidos ficam em quem recebe.
     #[cfg(test)]
     pub fn mudo() -> (Self, mpsc::Receiver<Comando>) {
         let (comandos, fim) = mpsc::channel();
-        (Self { comandos, retrato: Arc::default() }, fim)
+        (Self { comandos, retrato: Arc::default(), avisos: mpsc::channel().1 }, fim)
     }
 
     pub fn send(&self, comando: Comando) {
         let _ = self.comandos.send(comando);
+    }
+
+    /// A próxima mensagem ou convite que chegou.
+    pub fn aviso(&self) -> Option<Aviso> {
+        self.avisos.try_recv().ok()
     }
 
     /// O retrato, se mudou desde `visto`.
@@ -255,6 +269,37 @@ struct Comum {
     aberto: std::sync::atomic::AtomicBool,
     fotos_baixadas: Mutex<HashSet<String>>,
     fotos: Mutex<mpsc::Sender<Vec<String>>>,
+    novidades: Mutex<Novidades>,
+    avisa: Mutex<mpsc::Sender<Aviso>>,
+}
+
+/// O que já se sabia, para só avisar do que chegou depois. `None`: ainda não se leu nada, e o que
+/// estava lá quando o Tungsten abriu não é novidade.
+#[derive(Default)]
+struct Novidades {
+    /// xuid → id da última mensagem.
+    mensagens: Option<HashMap<String, String>>,
+    convites: Option<HashSet<String>>,
+}
+
+impl Novidades {
+    /// As conversas com mensagem nova de outra pessoa: (xuid, texto).
+    fn da_caixa(&mut self, caixa: &HashMap<String, (bool, String, String)>) -> Vec<(String, String)> {
+        let agora = caixa.iter().map(|(x, (_, id, _))| (x.clone(), id.clone())).collect();
+        let Some(antes) = self.mensagens.replace(agora) else { return Vec::new() };
+        // Uma conversa que sumiu da caixa e voltou não é mensagem nova: o que se sabia dela fica.
+        let mut v: Vec<(String, String)> = caixa.iter().filter(|(x, (nova, id, _))| *nova && antes.get(*x) != Some(id)).map(|(x, (_, _, t))| (x.clone(), t.clone())).collect();
+        if let Some(m) = &mut self.mensagens { for (x, id) in antes { m.entry(x).or_insert(id); } }
+        v.sort();
+        v
+    }
+
+    fn dos_convites(&mut self, convites: &[Convite]) -> Vec<Convite> {
+        let nome = |c: &Convite| format!("{}\n{}\n{}", c.de, c.jogo, c.handle);
+        let antes = self.convites.replace(convites.iter().map(nome).collect());
+        let Some(antes) = antes else { return Vec::new() };
+        convites.iter().filter(|c| !antes.contains(&nome(c))).cloned().collect()
+    }
 }
 
 impl Comum {
@@ -274,6 +319,41 @@ impl Comum {
         if let Some(c) = v["account"].as_str().filter(|c| !c.is_empty()) {
             *self.conta.lock().unwrap_or_else(|e| e.into_inner()) = c.to_string();
         }
+    }
+
+    /// A caixa de entrada que chegou: o que está por ler, e o aviso do que é novo.
+    fn guardar_caixa(&self, v: &serde_json::Value) {
+        let mut mapa = HashMap::new();
+        for c in v["items"].as_array().into_iter().flatten() {
+            if c["type"] != "OneToOne" {
+                continue;
+            }
+            let Some(xuid) = c["participants"].as_array().and_then(|p| p.first()).and_then(|x| x.as_str()) else { continue };
+            let ultima = &c["lastMessage"];
+            let texto: String = ultima["text"].as_str().unwrap_or("").chars().take(80).collect();
+            let minha = ultima["mine"].as_bool().unwrap_or(false);
+            let unread = c["unread"].as_bool().unwrap_or(false) && !minha;
+            mapa.insert(xuid.to_string(), (unread, ultima["id"].as_str().unwrap_or("").to_string(), if minha { format!("Você: {texto}") } else { texto }));
+        }
+        let novas = self.novidades.lock().unwrap_or_else(|e| e.into_inner()).da_caixa(&mapa);
+        *self.caixa.lock().unwrap_or_else(|e| e.into_inner()) = mapa;
+        for (xuid, texto) in novas {
+            let quem = self.retrato.lock().unwrap_or_else(|e| e.into_inner()).1.amigos.iter().find(|p| p.xuid == xuid).map_or_else(|| "Jogador Xbox".to_string(), |p| p.gamertag.clone());
+            self.avisar(Aviso { rede: "Xbox", chave: xuid, quem, texto: if texto.trim().is_empty() { "Mandou uma mensagem".into() } else { texto }, convite: false });
+        }
+    }
+
+    fn avisar_convites(&self, convites: &[Convite]) {
+        let novos = self.novidades.lock().unwrap_or_else(|e| e.into_inner()).dos_convites(convites);
+        for c in novos {
+            let texto = if c.party { "Convidou você para a party".to_string() } else if c.jogo.is_empty() { "Convidou você para jogar".into() } else { format!("Convidou você para {}", c.jogo) };
+            self.avisar(Aviso { rede: "Xbox", chave: String::new(), quem: c.de, texto, convite: true });
+        }
+    }
+
+    fn avisar(&self, a: Aviso) {
+        let _ = self.avisa.lock().unwrap_or_else(|e| e.into_inner()).send(a);
+        crate::wake::notify();
     }
 
     fn aberto(&self) -> bool {
@@ -340,7 +420,7 @@ enum PedidoConversa {
 
 const PARADO_FECHA: Duration = Duration::from_secs(600);
 
-fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>) {
+fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>, avisa: mpsc::Sender<Aviso>) {
     let Some(cli) = crate::xbox_loja::ferramenta() else {
         let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
         r.1.aviso = "falta o media\\xodus-cli.exe; reinstale o Tungsten".into();
@@ -355,6 +435,8 @@ fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>) {
         caixa: Mutex::new(HashMap::new()),
         aberto: std::sync::atomic::AtomicBool::new(false),
         fotos_baixadas: Mutex::new(HashSet::new()),
+        novidades: Mutex::default(),
+        avisa: Mutex::new(avisa),
     });
     // O guardado aparece antes de o Xbox responder.
     let guardado: Amigos = ler(&arquivo_amigos());
@@ -372,8 +454,9 @@ fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>) {
     // Três sessões para a lista, para as leituras dela correrem juntas.
     let mut canais = [Canal::new(&cli), Canal::new(&cli), Canal::new(&cli)];
     let mut lista_em = Instant::now() - LISTA_A_CADA;
+    let (mut caixa_em, mut caixa_cada) = (Instant::now(), CAIXA_A_CADA);
     loop {
-        let espera = if comum.aberto() { Duration::from_millis(500) } else { Duration::from_secs(60) };
+        let espera = if comum.aberto() { Duration::from_millis(500) } else { CAIXA_A_CADA.saturating_sub(caixa_em.elapsed()).max(Duration::from_secs(1)) };
         match entrada.recv_timeout(espera) {
             Ok(Comando::Abrir) => {
                 comum.aberto.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -398,10 +481,16 @@ fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>) {
         }
         if !comum.aberto() {
             canais.iter_mut().for_each(Canal::dormir_se_parado);
+            if caixa_em.elapsed() >= caixa_cada {
+                // Sem conta (ou sem rede), não adianta insistir de minuto em minuto.
+                caixa_cada = if so_a_caixa(&comum, &mut canais[0]) { CAIXA_A_CADA } else { CAIXA_A_CADA * 10 };
+                caixa_em = Instant::now();
+            }
             continue;
         }
         if lista_em.elapsed() >= LISTA_A_CADA {
             lista_em = Instant::now();
+            (caixa_em, caixa_cada) = (Instant::now(), CAIXA_A_CADA);
             let primeiros = atualizar(&comum, &mut canais);
             guardar_amigos(&comum);
             let _ = para_conversa.send(PedidoConversa::PreCarregar(primeiros));
@@ -538,6 +627,30 @@ fn traduzir_presenca(p: &str) -> String {
     }
 }
 
+/// Os convites de uma resposta do `invites`.
+fn convites_de(v: &serde_json::Value) -> Vec<Convite> {
+    v["items"].as_array().into_iter().flatten().map(|c| Convite {
+        de: c["gamertag"].as_str().unwrap_or("Jogador Xbox").to_string(),
+        party: c["kind"] == "party",
+        handle: c["handle"].as_str().unwrap_or("").to_string(),
+        jogo: c["titleName"].as_str().unwrap_or("").to_string(),
+        ..Default::default()
+    }).collect()
+}
+
+/// A volta curta, com a tela fechada: mensagens e convites novos. Devolve se o Xbox respondeu.
+fn so_a_caixa(comum: &Comum, canal: &mut Canal) -> bool {
+    let Ok(caixa) = canal.pedir(&["inbox"], None) else { return false };
+    comum.lembrar_conta(&caixa);
+    comum.guardar_caixa(&caixa);
+    if let Ok(v) = canal.pedir(&["invites"], None) {
+        let convites = convites_de(&v);
+        comum.avisar_convites(&convites);
+        if comum.retrato.lock().unwrap_or_else(|e| e.into_inner()).1.convites != convites { comum.publicar(|r| r.convites = convites); }
+    }
+    true
+}
+
 /// Amigos, caixa de entrada, pedidos e convites, numa volta só. Devolve os
 /// primeiros da lista, para a linha das conversas deixá-las prontas.
 fn atualizar(comum: &Comum, canais: &mut [Canal; 3]) -> Vec<String> {
@@ -564,19 +677,7 @@ fn atualizar(comum: &Comum, canais: &mut [Canal; 3]) -> Vec<String> {
         comum.lembrar_conta(v);
     }
     if let Ok(v) = &caixa {
-        let mut mapa = comum.caixa.lock().unwrap_or_else(|e| e.into_inner());
-        mapa.clear();
-        for c in v["items"].as_array().into_iter().flatten() {
-            if c["type"] != "OneToOne" {
-                continue;
-            }
-            let Some(xuid) = c["participants"].as_array().and_then(|p| p.first()).and_then(|x| x.as_str()) else { continue };
-            let ultima = &c["lastMessage"];
-            let texto: String = ultima["text"].as_str().unwrap_or("").chars().take(80).collect();
-            let minha = ultima["mine"].as_bool().unwrap_or(false);
-            let unread = c["unread"].as_bool().unwrap_or(false) && !minha;
-            mapa.insert(xuid.to_string(), (unread, ultima["id"].as_str().unwrap_or("").to_string(), if minha { format!("Você: {texto}") } else { texto }));
-        }
+        comum.guardar_caixa(v);
     }
     let mut lista: Vec<Pessoa> = amigos.as_ref().ok()
         .and_then(|v| v["items"].as_array()).into_iter().flatten().filter_map(pessoa).collect();
@@ -597,14 +698,7 @@ fn atualizar(comum: &Comum, canais: &mut [Canal; 3]) -> Vec<String> {
         .then_with(|| a.gamertag.to_lowercase().cmp(&b.gamertag.to_lowercase())));
     let pedidos: Vec<Pessoa> = pedidos.as_ref().ok()
         .and_then(|v| v["result"]["items"].as_array()).into_iter().flatten().filter_map(pessoa).collect();
-    let convites: Vec<Convite> = convites.as_ref().ok()
-        .and_then(|v| v["items"].as_array()).into_iter().flatten()
-        .map(|c| Convite {
-            de: c["gamertag"].as_str().unwrap_or("Jogador Xbox").to_string(),
-            party: c["kind"] == "party",
-            handle: c["handle"].as_str().unwrap_or("").to_string(),
-            jogo: c["titleName"].as_str().unwrap_or("").to_string(),
-        }).collect();
+    let convites: Vec<Convite> = match &convites { Ok(v) => { let c = convites_de(v); comum.avisar_convites(&c); c } Err(_) => Vec::new() };
     let aviso = amigos.as_ref().err().map(|c| frase_de_erro(c)).unwrap_or_default();
     comum.baixar_fotos(lista.iter().chain(&pedidos));
     // As conversas que a pessoa mais provavelmente vai abrir: quem tem mensagem, e os de cima.
@@ -789,11 +883,70 @@ pub fn hora_local(ts: &str) -> String {
 /* ------------------------------------------------------------------------ */
 
 /// As abas da tela de amigos.
-pub const ABAS: [&str; 5] = ["Amigos", "Pedidos e convites", "Adicionar amigo", "Discord", "WhatsApp"];
+pub const ABAS: [&str; 7] = ["Amigos", "Pedidos e convites", "Adicionar amigo", "Discord", "WhatsApp", "Steam", "Ubisoft"];
 /// A aba do Discord: conversas, grupos e servidores, no mesmo desenho.
 pub const ABA_DISCORD: usize = 3;
 /// A aba do WhatsApp: conversas e grupos, com o mesmo retrato do Discord.
 pub const ABA_WHATSAPP: usize = 4;
+/// As abas das redes de jogo (`redes.rs`): entrar na conta e os amigos só dela. Os mesmos amigos
+/// aparecem também em "Amigos", junto dos do Xbox.
+pub const ABA_STEAM: usize = 5;
+pub const ABA_UBISOFT: usize = 6;
+
+/// A aba é de uma rede de jogo.
+pub fn aba_de_rede(aba: usize) -> bool { aba == ABA_STEAM || aba == ABA_UBISOFT }
+
+/// O que as telas dizem para quem ainda não entrou no serviço de uma aba.
+pub struct Convida {
+    pub nome: &'static str,
+    /// O que é, e o que se ganha.
+    pub frase: &'static str,
+    /// A letra miúda.
+    pub nota: &'static str,
+    /// O que o A faz.
+    pub botao: &'static str,
+    /// Como ler o QR code com o celular.
+    pub passos: [&'static str; 3],
+    /// Depois de o celular ler o código (ou com a janela aberta).
+    pub espera: &'static str,
+}
+
+pub fn convida(aba: usize) -> Convida {
+    match aba {
+        ABA_WHATSAPP => Convida {
+            nome: "WhatsApp",
+            frase: "Suas conversas e grupos, ao lado dos amigos do Xbox. Este PC entra como um aparelho conectado, lendo um QR code com o WhatsApp do celular.",
+            nota: "O Tungsten é um cliente não oficial: usar um pode ir contra os termos do WhatsApp e levar à suspensão da conta.",
+            botao: "Mostrar o QR code",
+            passos: ["1. Abra o WhatsApp no celular.", "2. Toque em Mais opções (ou Configurações) e em Dispositivos conectados.", "3. Toque em Conectar dispositivo e aponte para o código ao lado."],
+            espera: "Toque em Entrar no celular para terminar.",
+        },
+        ABA_STEAM => Convida {
+            nome: "Steam",
+            frase: "Seus amigos da Steam junto dos do Xbox: quem está online, as conversas e os convites para jogar. Você entra lendo um QR code com o app da Steam.",
+            nota: "Sua senha não passa pelo Tungsten. Quem está invisível na Steam continua invisível.",
+            botao: "Mostrar o QR code",
+            passos: ["1. Abra o app da Steam no celular.", "2. Toque no escudo do Steam Guard, embaixo, e em \"Ler código QR\".", "3. Aponte para o código ao lado e aprove a entrada."],
+            espera: "Aprove a entrada no app da Steam para terminar.",
+        },
+        ABA_UBISOFT => Convida {
+            nome: "Ubisoft",
+            frase: "Seus amigos da Ubisoft junto dos do Xbox: quem está online, as conversas e os convites. Você entra na página da própria Ubisoft, numa janela.",
+            nota: "Sua senha não passa pelo Tungsten, e ninguém vê você online por causa dele. Não é um programa oficial da Ubisoft.",
+            botao: "Abrir a página da Ubisoft",
+            passos: ["", "", ""],
+            espera: "Entre com a sua conta na janela da Ubisoft, com \"Continuar conectado\" marcado.",
+        },
+        _ => Convida {
+            nome: "Discord",
+            frase: "Suas conversas, grupos e servidores, ao lado dos amigos do Xbox. Você entra lendo um QR code com o app do celular.",
+            nota: "Sua senha não passa pelo Tungsten.",
+            botao: "Mostrar o QR code",
+            passos: ["1. Abra o Discord no celular.", "2. Toque na sua foto e em \"Escanear código QR\".", "3. Aponte para o código ao lado e toque em Entrar."],
+            espera: "Toque em Entrar no celular para terminar.",
+        },
+    }
+}
 
 /// O que a tela de amigos guarda entre um quadro e outro.
 /// A foto ou o vídeo da conversa aberto na tela cheia.
@@ -832,6 +985,10 @@ pub enum Acao {
     PartyMudo,
     PartySair,
     PartyEntrar,
+    /// Aceita o convite para jogar: abre o jogo na sala de quem chamou.
+    EntrarNoJogo,
+    /// Convida para o jogo que está aberto (Steam).
+    ConvidarJogo,
     BuscarAmigo,
     Aceitar,
     Recusar,
@@ -909,6 +1066,9 @@ pub struct Tela {
     pub discord: crate::discord::Retrato,
     /// O WhatsApp, na quinta.
     pub whatsapp: crate::discord::Retrato,
+    /// A Steam e a Ubisoft, nas duas últimas.
+    pub steam: crate::discord::Retrato,
+    pub ubisoft: crate::discord::Retrato,
     /// A chamada do WhatsApp: desenhada por cima de qualquer tela.
     pub chamada: crate::whatsapp::Chamada,
     /// Mensagem nova com a Vitrine na frente: (título, texto, desde quando).
@@ -949,6 +1109,8 @@ impl Tela {
             1 => &self.retrato.pedidos,
             ABA_DISCORD => &self.discord.lista,
             ABA_WHATSAPP => &self.whatsapp.lista,
+            ABA_STEAM => &self.steam.lista,
+            ABA_UBISOFT => &self.ubisoft.lista,
             _ => &self.retrato.busca,
         }
     }
@@ -963,13 +1125,42 @@ impl Tela {
         }
     }
 
-    /// O retrato do serviço de conversa da aba aberta (Discord ou WhatsApp).
+    /// O retrato do serviço de conversa da aba aberta (Discord, WhatsApp, Steam ou Ubisoft).
     pub fn servico(&self) -> Option<&crate::discord::Retrato> {
         match self.aba {
             ABA_DISCORD => Some(&self.discord),
             ABA_WHATSAPP => Some(&self.whatsapp),
+            ABA_STEAM => Some(&self.steam),
+            ABA_UBISOFT => Some(&self.ubisoft),
             _ => None,
         }
+    }
+
+    /// O retrato de uma aba de serviço, qualquer que seja a aberta.
+    pub fn da_aba(&self, aba: usize) -> Option<&crate::discord::Retrato> {
+        match aba {
+            ABA_DISCORD => Some(&self.discord),
+            ABA_WHATSAPP => Some(&self.whatsapp),
+            ABA_STEAM => Some(&self.steam),
+            ABA_UBISOFT => Some(&self.ubisoft),
+            _ => None,
+        }
+    }
+
+    /// Quantas conversas com mensagem por ler tem uma aba de serviço.
+    pub fn nao_lidas(&self, aba: usize) -> usize {
+        self.da_aba(aba).map_or(0, |d| d.lista.iter().filter(|p| p.nao_lida).count())
+    }
+
+    /// O que o A faz com o convite em foco: abrir o jogo de quem chamou, ou entrar na party.
+    pub fn do_convite(&self) -> Acao {
+        if self.convite_em_foco().is_some_and(|c| !c.abre.is_empty()) { Acao::EntrarNoJogo } else { Acao::PartyEntrar }
+    }
+
+    /// O convite em foco na aba dos pedidos.
+    pub fn convite_em_foco(&self) -> Option<&Convite> {
+        if self.aba != 1 { return None; }
+        self.retrato.convites.get(self.sel.checked_sub(self.linhas().len())?)
     }
 
     /// Troca o retrato do Discord mantendo a seleção. Devolve se as fotos mudaram.
@@ -982,10 +1173,10 @@ impl Tela {
         self.trocar_servico(ABA_WHATSAPP, novo)
     }
 
-    fn trocar_servico(&mut self, aba: usize, novo: crate::discord::Retrato) -> bool {
+    pub fn trocar_servico(&mut self, aba: usize, novo: crate::discord::Retrato) -> bool {
         let nesta = self.aba == aba;
         let antes = nesta.then(|| self.selecionada().map(|p| p.xuid.clone())).flatten();
-        let atual = if aba == ABA_WHATSAPP { &mut self.whatsapp } else { &mut self.discord };
+        let atual = match aba { ABA_WHATSAPP => &mut self.whatsapp, ABA_STEAM => &mut self.steam, ABA_UBISOFT => &mut self.ubisoft, _ => &mut self.discord };
         let fotos_novas = novo.fotos != atual.fotos;
         // Outra conversa na tela, ou mensagem nova nela: as imagens e as fotos de quem
         // escreveu precisam ser pedidas (antes só subiam depois de um A).
@@ -1094,6 +1285,22 @@ pub fn retrato_de_exemplo() -> Retrato {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn so_a_mensagem_que_chega_depois_avisa() {
+        let caixa = |v: &[(&str, bool, &str)]| -> HashMap<String, (bool, String, String)> { v.iter().map(|(x, nova, id)| (x.to_string(), (*nova, id.to_string(), format!("texto {id}")))).collect() };
+        let mut n = Novidades::default();
+        assert!(n.da_caixa(&caixa(&[("1", true, "a")])).is_empty(), "o que já estava lá ao abrir");
+        assert!(n.da_caixa(&caixa(&[("1", true, "a")])).is_empty());
+        assert_eq!(n.da_caixa(&caixa(&[("1", true, "b"), ("2", true, "c")])), [("1".to_string(), "texto b".to_string()), ("2".into(), "texto c".into())]);
+        // A minha resposta não avisa, e uma conversa que some da caixa e volta também não.
+        assert!(n.da_caixa(&caixa(&[("1", false, "d")])).is_empty());
+        assert!(n.da_caixa(&caixa(&[("2", true, "c")])).is_empty());
+        let c = |de: &str| Convite { de: de.into(), party: true, handle: "h".into(), ..Default::default() };
+        assert!(n.dos_convites(&[c("Ana")]).is_empty());
+        assert_eq!(n.dos_convites(&[c("Ana"), c("Bia")]), [c("Bia")]);
+        assert!(n.dos_convites(&[c("Ana"), c("Bia")]).is_empty());
+    }
 
     #[test]
     fn amigos_e_conversas_voltam_do_guardado() {

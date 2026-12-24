@@ -93,6 +93,12 @@ pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
     if let Some(aberto) = crate::recomp::abrir_port(uri) { return aberto.map_err(|e| eprintln!("recomp: {e}")).ok(); }
     if uri.starts_with(crate::emulators::PREFIX){return crate::emulators::start(uri).map_err(|e|eprintln!("emulador: {e}")).ok();}
     if let Some(exe) = uri.strip_prefix(crate::xbox_loja::JOGAR) { return crate::xbox_loja::abrir(exe); }
+    // O cliente de uma loja, com o pedido de abrir este jogo. Um alvo desses sem o cliente não abre.
+    if let Some((exe, parametros)) = crate::lojas_pc::comando(uri) { return abrir_programa(&exe, &parametros); }
+    // O jogo da Steam que sabe pular o launcher dele.
+    if let Some(parametros) = crate::sem_launcher::pela_steam(uri) {
+        if let Some(steam) = crate::installed::steam_root().map(|r| r.join("steam.exe")).filter(|p| p.is_file()) { return abrir_programa(&steam, &parametros); }
+    }
     if let Some(aumid) = uri.strip_prefix(PACKAGE_PREFIX) {
         let pid = activate_package(aumid)?;
         unsafe { OpenProcess(PROCESS_SYNCHRONIZE | windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() }
@@ -113,7 +119,7 @@ pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
 pub fn hand_to_system(uri: &str) {
     crate::foco_trava::liberar();
     use windows::Win32::UI::Shell::ShellExecuteW;
-    if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri) {
+    if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri, "") {
         return;
     }
 
@@ -133,7 +139,7 @@ pub fn hand_to_system(uri: &str) {
 /// administrador da Vitrine (ver `abrir_pela_area_de_trabalho`). Os fixados da barra do console.
 pub fn abrir_sem_admin(caminho: &str) {
     crate::foco_trava::liberar();
-    if crate::update_store::elevated() && abrir_pela_area_de_trabalho(caminho) {
+    if crate::update_store::elevated() && abrir_pela_area_de_trabalho(caminho, "") {
         return;
     }
     unsafe {
@@ -159,7 +165,7 @@ pub fn e_endereco(uri: &str) -> bool {
  * de trabalho → o navegador de topo → a vista → o `IShellDispatch2` dela. É a
  * técnica que a própria Microsoft descreve (Raymond Chen, "How can I launch an
  * unelevated process from my elevated process"). */
-fn abrir_pela_area_de_trabalho(uri: &str) -> bool {
+fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
     use windows::core::{Interface, BSTR, VARIANT};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
@@ -177,7 +183,7 @@ fn abrir_pela_area_de_trabalho(uri: &str) -> bool {
             let fundo: IDispatch = vista.GetItemObject(SVGIO_BACKGROUND)?;
             let pasta: IShellFolderViewDual = fundo.cast()?;
             let shell: IShellDispatch2 = pasta.Application()?.cast()?;
-            shell.ShellExecute(&BSTR::from(uri), &VARIANT::from(BSTR::new()), &vazio, &VARIANT::from(BSTR::from("open")), &VARIANT::from(1i32))?;
+            shell.ShellExecute(&BSTR::from(uri), &VARIANT::from(BSTR::from(parametros)), &vazio, &VARIANT::from(BSTR::from("open")), &VARIANT::from(1i32))?;
             Ok(())
         })();
         if let Err(e) = &feito { eprintln!("abrir sem elevação falhou ({e}); abrindo direto"); }
@@ -228,9 +234,18 @@ fn run_and_get_process(uri: &str) -> Option<u32> {
     unsafe { let pid = if handle.is_invalid() { 0 } else { GetProcessId(handle) }; let _ = CloseHandle(handle); Some(pid) }
 }
 fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
+    executar(uri, crate::sem_launcher::parametros(uri).unwrap_or_default())
+}
+/// O cliente de uma loja: sem herdar o administrador, como quando a pessoa o abre.
+fn abrir_programa(exe: &std::path::Path, parametros: &str) -> Option<HANDLE> {
+    let exe = exe.to_string_lossy();
+    if crate::update_store::elevated() && abrir_pela_area_de_trabalho(&exe, parametros) { return Some(HANDLE::default()); }
+    executar(&exe, parametros)
+}
+fn executar(uri: &str, parametros: &str) -> Option<HANDLE> {
     // A Vitrine elevada não passa o administrador à Steam, ao navegador ou ao
     // cliente de torrent: endereço vai pelo Explorer da área de trabalho.
-    if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri) {
+    if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri, "") {
         return Some(HANDLE::default());
     }
     unsafe {
@@ -242,6 +257,7 @@ fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
             .map(|p| HSTRING::from(p.as_os_str()));
+        let parametros = HSTRING::from(parametros);
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             // Sem esta bandeira o campo do processo volta vazio, e é a única
@@ -249,6 +265,7 @@ fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: if parametros.is_empty() { PCWSTR::null() } else { PCWSTR(parametros.as_ptr()) },
             lpDirectory: pasta.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()

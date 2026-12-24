@@ -317,7 +317,7 @@ fn midia(t: &mut Tela, x: f32, larg: f32) {
 fn botoes(t: &mut Tela, lib: &Library, jogo: usize) {
     let (ui, s) = (t.ui, t.r.s);
     let a = layout::acoes_ficha(lib, jogo, ui);
-    let acoes = DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some());
+    let acoes = DetailAction::da_ficha(ui);
     let mut x = FX;
     let mut dica = None;
     for (n, acao) in acoes.iter().enumerate() {
@@ -345,6 +345,8 @@ fn botoes(t: &mut Tela, lib: &Library, jogo: usize) {
                 DetailAction::Favorite if lib.favorite[jogo] => (icon::HEART_FILL, "Tirar dos favoritos"),
                 DetailAction::Favorite => (icon::HEART, "Favoritar"),
                 DetailAction::Atualizar => (icon::DOWNLOAD, "Atualizar"),
+                DetailAction::EntrarNaLoja => (icon::ACCOUNT, "Entrar na Loja do Windows"),
+                DetailAction::SemConta => (icon::DOWNLOAD, "Baixar sem a conta no Windows"),
                 DetailAction::Delete if ui.apagar_armado => (LIXEIRA, "Aperte de novo para apagar"),
                 DetailAction::Delete => (LIXEIRA, "Apagar do PC"),
                 _ => (INFORMA, ""),

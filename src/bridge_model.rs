@@ -85,7 +85,16 @@ pub struct Profile {
     /// game was presented as a launcher and closed after the launch deadline.
     #[serde(default)]
     pub game_titles: Vec<String>,
+    /// While its game is opening the launcher stays behind the artwork (see
+    /// `sem_launcher`). `press`: it belongs to one game, so its Play button may
+    /// be pressed. `hide`: a store client, whose visible Play button can belong
+    /// to another game.
+    #[serde(default)]
+    pub skip: Skip,
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Skip { #[default] Never, Press, Hide }
 impl Profile {
     pub fn matches_class(&self, class: &str) -> bool {
         self.window_classes.is_empty() || self.window_classes.iter().any(|c|c==class)
@@ -126,9 +135,12 @@ fn append_profiles(profiles:&mut Vec<Profile>,text:&str){
 }
 pub fn classify<'a>(profiles: &'a [Profile], exe: &str) -> Option<&'a Profile> {
     let file = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
+    // A bundled entry may name its folder too: the Rockstar client is just "Launcher.exe".
+    let inside = |v: &str| exe.len() > v.len() && exe.is_char_boundary(exe.len() - v.len()) && exe[exe.len() - v.len()..].eq_ignore_ascii_case(v)
+        && exe.as_bytes()[exe.len() - v.len() - 1] == b'\\';
     profiles
         .iter()
-        .find(|p| p.executables.iter().any(|v| v.eq_ignore_ascii_case(file)))
+        .find(|p| p.executables.iter().any(|v| if v.contains('\\') { inside(v) } else { v.eq_ignore_ascii_case(file) }))
 }
 pub fn classify_window<'a>(profiles: &'a [Profile], target: &Target) -> Option<&'a Profile> {
     classify(profiles,&target.exe).filter(|p|p.matches_class(&target.class)&&!p.is_game_title(&target.title))
@@ -149,6 +161,12 @@ mod tests {
         assert!(classify(&p, "C:\\Games\\REDlauncher.exe").is_some());
         assert!(classify(&p, "fakeREDlauncher.exe").is_none());
         assert!(classify(&p, "Launcher.exe").is_none());
+        assert_eq!(classify(&p, "C:\\Program Files\\Rockstar Games\\Launcher\\Launcher.exe").unwrap().name, "Rockstar Games");
+        assert!(classify(&p, "C:\\Jogos\\Outro\\Launcher.exe").is_none() && classify(&p, "C:\\FakeRockstar Games\\Launcher\\Launcher.exe").is_none());
+        // A Steam nunca é escondida; e só se aperta o "Jogar" de um launcher de um jogo só.
+        assert_eq!(classify(&p, "steamwebhelper.exe").unwrap().skip, Skip::Never);
+        assert_eq!(classify(&p, "REDlauncher.exe").unwrap().skip, Skip::Press);
+        for loja in ["upc.exe", "EADesktop.exe", "RockstarGamesLauncher.exe", "EpicGamesLauncher.exe", "Battle.net.exe"] { assert_eq!(classify(&p, loja).unwrap().skip, Skip::Hide, "{loja}"); }
         assert!(classify(&p, "Cyberpunk2077.exe").is_none());
         // Batman: Arkham Asylum/City GOTY: o launcher é um executável próprio
         // (WinForms) e o jogo é outro; nada do launcher pode contar como jogo.

@@ -43,6 +43,8 @@ pub struct Abrindo {
     pub confirmada: bool,
     /// O pacote da loja do Xbox ainda está sendo preparado: se falhar, não há sessão para avisar.
     pub na_loja: bool,
+    /// O launcher dele está aberto atrás desta tela (ver `sem_launcher`): o Y o mostra.
+    pub launcher: bool,
     /// Quando o jogo apareceu.
     pub abriu: Option<Instant>,
     /// Desde quando a janela do jogo está por cima.
@@ -52,7 +54,7 @@ pub struct Abrindo {
 
 impl Abrindo {
     pub fn nova(nome: String, appid: u32, capa: i32) -> Self {
-        Self { nome, appid, capa, desde: Instant::now(), dispensada: false, confirmada: false, na_loja: false, abriu: None, coberta: None, saindo: None }
+        Self { nome, appid, capa, desde: Instant::now(), dispensada: false, confirmada: false, na_loja: false, launcher: false, abriu: None, coberta: None, saindo: None }
     }
     /// Não abriu: a tela some de uma vez, mas esmaecendo, e a mensagem fica no menu de trás.
     pub fn sair(&mut self) { self.saindo.get_or_insert_with(Instant::now); }
@@ -133,8 +135,8 @@ pub fn desenhar(a: &Abrindo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, 
         list.text(f, x + 50.0 * s, cy - f.line_height * 0.5, &f.elide(dito, w * 0.6), [1.0, 1.0, 1.0, 0.86 * depois]);
         let legenda = o * suave((t - LEGENDA) / 0.5);
         if legenda > 0.01 {
-            let dica = "[B]  Voltar ao menu";
-            list.prompt(f, ui, w - x - f.measure("BB  Voltar ao menu") - 20.0 * s, cy - f.line_height * 0.5, dica, [1.0, 1.0, 1.0, 0.80 * legenda]);
+            let (dica, medida) = if a.launcher { ("[Y]  Ver o launcher     [B]  Voltar ao menu", "YY  Ver o launcher     BB  Voltar ao menu") } else { ("[B]  Voltar ao menu", "BB  Voltar ao menu") };
+            list.prompt(f, ui, w - x - f.measure(medida) - 20.0 * s, cy - f.line_height * 0.5, dica, [1.0, 1.0, 1.0, 0.80 * legenda]);
         }
     });
 }

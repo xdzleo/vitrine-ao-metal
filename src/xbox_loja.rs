@@ -1,19 +1,21 @@
 //! Os jogos da Microsoft Store e do Game Pass, baixados pela Vitrine.
 //!
-//! O CAMINHO É O DO XODUS NEXUS: sem Microsoft Store, sem Gaming Services e sem o app
-//! Xbox, quem faz o trabalho é o backend dele (`xodus-cli`, portado para Windows em
-//! `native/nexus-backend`): login na conta Microsoft que tem os jogos, a lista de direitos
-//! da conta (comprados e Game Pass), e o download do pacote `msixvc` do CDN do Xbox, já
-//! descriptografado e extraído numa pasta comum.
+//! O DOWNLOAD É DO WINDOWS. O jogo é pedido à Loja do Windows, que o baixa e instala como o app
+//! Xbox: o pacote chega cifrado, fica cifrado no disco e abre com a licença da conta (ver
+//! `loja_windows`). O `xodus-cli` (portado para Windows em `native/nexus-backend`) cuida do
+//! resto: as contas Microsoft e a lista de direitos delas (comprados e Game Pass).
 //!
-//! ESTA É A FASE 1: o jogo chega inteiro ao disco. Abrir um jogo do Game Pass sem o Gaming
-//! Services do Windows ainda não está feito (precisa do `nexus-xgameruntime` no lugar dele).
+//! SEM A CONTA NO WINDOWS há a reserva, só quando a Loja recusa e a pessoa a escolhe: o mesmo
+//! `xodus-cli` baixa com o login do Tungsten e deixa o jogo descriptografado numa pasta comum (ver
+//! `baixar_direto`). Não serve para jogo com anti-cheat. Os baixados assim, agora ou em versões
+//! antigas, abrem por ele até a instalação oficial tomar o lugar.
 //!
 //! UM PROCESSO POR PEDIDO, escondido, falando JSON. Os tokens ficam no Gerenciador de
 //! Credenciais do Windows, do lado do `xodus-cli`: a Vitrine nunca os vê.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+pub use crate::loja_windows::Pedido;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -50,6 +52,8 @@ pub struct Andamento {
     pub pausado: bool,
     /// `Some(Ok(pasta))` no disco; `Some(Err(motivo))`; `None` andando.
     pub fim: Option<Result<PathBuf, String>>,
+    /// Pelo caminho sem a conta no Windows, e não pela Loja.
+    pub direto: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -67,6 +71,8 @@ pub struct Retrato {
     pub jogar: Option<(u64, String, PathBuf)>,
     /// Os jogos instalados que têm versão mais nova na loja: id → (instalada, nova).
     pub atualizacoes: HashMap<String, (String, String)>,
+    /// Os que a Loja do Windows recusou pela conta: id → dá para baixar sem ela.
+    pub sem_conta: HashMap<String, bool>,
 }
 
 pub enum Comando {
@@ -77,11 +83,13 @@ pub enum Comando {
     /// como conta da loja (ver `estado`).
     RemoverConta(String),
     Biblioteca,
-    /// Confere, para cada (id, título) instalado, se a loja tem versão mais nova.
-    Atualizacoes(Vec<(String, String)>),
-    Baixar { id: String, titulo: String, pasta: PathBuf },
-    /// Pede o jogo à Loja do Windows, como o app Xbox (ver `loja_windows`). É o Baixar da ficha.
-    BaixarPelaLoja { id: String, familia: String },
+    /// Confere, para cada (id, pasta) instalado, se a loja tem versão mais nova.
+    Atualizacoes(Vec<(String, PathBuf)>),
+    /// Pede o jogo (ou a versão nova dele) à Loja do Windows, como o app Xbox: o pacote chega
+    /// cifrado e fica cifrado no disco (ver `loja_windows`). É sempre o primeiro caminho.
+    Baixar { id: String, familia: String, pedido: Pedido },
+    /// Baixa (ou atualiza) sem a conta na Loja do Windows (ver `baixar_direto`).
+    BaixarDireto { id: String, titulo: String, pasta: PathBuf },
     Pausar(String, bool),
     /// Para o download e esquece a linha (o que já baixou fica, e retoma depois).
     Cancelar(String),
@@ -115,7 +123,7 @@ fn escolher_pasta(raizes: &[PathBuf], nome: &str) -> PathBuf {
     raizes.iter().skip(1).map(|r| r.join(nome)).find(|p| p.join(PACOTE).is_file()).unwrap_or(agora)
 }
 
-/// O pacote que o `xodus-cli` deixa na pasta do jogo.
+/// O pacote que o `xodus-cli` deixa na pasta do jogo, no caminho sem a conta no Windows.
 const PACOTE: &str = ".xodus-streaming.msixvc";
 
 /// Terminou de baixar: o pacote final existe e nenhuma atualização ficou pela metade.
@@ -353,13 +361,28 @@ impl Servico {
                         publicar(&|r| r.aviso = if ok { format!("{nome} removida das contas da loja") } else { format!("não consegui remover {nome}") });
                         estado(&cli, &publicar);
                     }
-                    Comando::Biblioteca => biblioteca(&cli, &publicar),
+                    Comando::Biblioteca => {
+                        biblioteca(&cli, &publicar);
+                        // O que a Loja já está baixando: pedido antes de o Tungsten fechar, ou pelo app Xbox.
+                        let na_fila = crate::loja_windows::fila();
+                        let meus: Vec<(String, String)> = {
+                            let r = compartilhado.lock().unwrap_or_else(|e| e.into_inner());
+                            na_fila.iter().filter(|(_, atualiza, parado)| !(*atualiza && *parado))
+                                .filter_map(|(id, ..)| r.1.produtos.iter().find(|p| p.id == *id).map(|p| (p.id.clone(), p.familia.clone()))).collect()
+                        };
+                        for (id, familia) in meus {
+                            let Some(vez) = pela_loja.comecar(&id) else { continue };
+                            let compartilhado = compartilhado.clone();
+                            let _ = std::thread::Builder::new().name("vitrine-loja-windows".into())
+                                .spawn(move || baixar(&id, &familia, Pedido::Acompanhar, &compartilhado, &vez));
+                        }
+                    }
                     // Numa linha própria: são dois pedidos à Microsoft por jogo instalado.
                     Comando::Atualizacoes(jogos) => {
                         let (cli, compartilhado) = (cli.clone(), compartilhado.clone());
                         let _ = std::thread::Builder::new().name("vitrine-loja-versoes".into()).spawn(move || {
-                            for (id, titulo) in jogos {
-                                let achada = atualizacao(&cli, &id, &titulo);
+                            for (id, pasta) in jogos {
+                                let achada = atualizacao(&cli, &id, &pasta);
                                 let mut r = compartilhado.lock().unwrap_or_else(|e| e.into_inner());
                                 if r.1.atualizacoes.get(&id) == achada.as_ref() {
                                     continue;
@@ -376,17 +399,19 @@ impl Servico {
                     }
                     // NUMA LINHA PRÓPRIA: baixando aqui, o laço parava e nem o pausar
                     // nem o cancelar chegavam enquanto o download andava.
-                    Comando::Baixar { id, titulo, pasta } => {
+                    Comando::BaixarDireto { id, titulo, pasta } => {
+                        if pela_loja.andando(&id) { continue; }
                         let Some(vez) = diretos.comecar(&id) else { continue };
                         let (cli, compartilhado, processos) = (cli.clone(), compartilhado.clone(), processos.clone());
                         let _ = std::thread::Builder::new().name("vitrine-loja-download".into())
-                            .spawn(move || baixar(&cli, &id, &titulo, &pasta, &compartilhado, &processos, &vez));
+                            .spawn(move || baixar_direto(&cli, &id, &titulo, &pasta, &compartilhado, &processos, &vez));
                     }
-                    Comando::BaixarPelaLoja { id, familia } => {
+                    Comando::Baixar { id, familia, pedido } => {
+                        if diretos.andando(&id) { continue; }
                         let Some(vez) = pela_loja.comecar(&id) else { continue };
                         let compartilhado = compartilhado.clone();
                         let _ = std::thread::Builder::new().name("vitrine-loja-windows".into())
-                            .spawn(move || baixar_pela_loja(&id, &familia, &compartilhado, &vez));
+                            .spawn(move || baixar(&id, &familia, pedido, &compartilhado, &vez));
                     }
                     Comando::Cancelar(id) if pela_loja.cancelar(&id) => {
                         publicar(&|r| { r.downloads.remove(&id); });
@@ -777,14 +802,19 @@ fn produtos_do_catalogo(raiz: &serde_json::Value, game_pass: &HashMap<&str, bool
             .and_then(|i| i["Uri"].as_str())
             .map(|u| if u.starts_with("//") { format!("https:{u}") } else { u.to_string() })
             .unwrap_or_default();
-        let familia = p["Properties"]["PackageFamilyName"].as_str().unwrap_or_default().to_string();
+        // No produto ou, sem ela lá, no pacote de PC dele.
+        let familia = p["Properties"]["PackageFamilyName"].as_str().filter(|f| !f.is_empty()).or_else(|| {
+            p["DisplaySkuAvailabilities"].as_array()?.iter().filter_map(|d| d["Sku"]["Properties"]["Packages"].as_array()).flatten()
+                .filter(|k| k["PlatformDependencies"].as_array().into_iter().flatten().any(|d| d["PlatformName"].as_str() == Some("Windows.Desktop")))
+                .find_map(|k| k["PackageFamilyName"].as_str().filter(|f| !f.is_empty()))
+        }).unwrap_or_default().to_string();
         saida.push(Produto { id: id.to_string(), titulo, capa, game_pass: game_pass.get(id).copied().unwrap_or(false), conta: String::new(), familia });
     }
     saida
 }
 
 /// O jogo pedido à Loja do Windows, com o andamento na mesma linha de download.
-fn baixar_pela_loja(id: &str, familia: &str, retrato: &Arc<Mutex<(u64, Retrato)>>, vez: &Vez) {
+fn baixar(id: &str, familia: &str, pedido: Pedido, retrato: &Arc<Mutex<(u64, Retrato)>>, vez: &Vez) {
     let mudar = |muda: &dyn Fn(&mut Andamento)| {
         let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
         if !vez.vale() { return; }
@@ -793,19 +823,36 @@ fn baixar_pela_loja(id: &str, familia: &str, retrato: &Arc<Mutex<(u64, Retrato)>
         drop(r);
         crate::wake::notify();
     };
+    retrato.lock().unwrap_or_else(|e| e.into_inner()).1.sem_conta.remove(id);
     mudar(&|a| { *a = Andamento { etapa: "pedindo à Loja do Windows".into(), ..Default::default() }; });
     let ativo = || vez.vale();
     let passo = |p: crate::loja_windows::Passo| mudar(&move |a| {
         a.pct = p.pct; a.etapa = p.etapa.into(); a.bytes_por_segundo = p.bytes_por_segundo; a.pausado = p.pausado;
     });
-    let fim = crate::loja_windows::baixar(id, familia, &passo, &ativo);
+    let fim = crate::loja_windows::baixar(id, familia, pedido, &pasta_de_jogos(), &passo, &ativo);
     // Cancelado: a linha já sumiu da tela e não deve voltar como erro.
     if !vez.vale() {
         return;
     }
     match fim {
-        Ok(pasta) => mudar(&move |a| { a.pct = 100.0; a.etapa = "instalado".into(); a.fim = Some(Ok(pasta.clone())); }),
-        Err(motivo) => mudar(&move |a| a.fim = Some(Err(motivo.clone()))),
+        Ok(pronto) => {
+            {
+                let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
+                r.1.atualizacoes.remove(id);
+                // O catálogo não dizia a família: sem ela, o jogo instalado continuaria em "Baixar".
+                if let Some(p) = r.1.produtos.iter_mut().find(|p| p.id == id && p.familia.is_empty()) { p.familia = pronto.familia; }
+            }
+            mudar(&move |a| { a.pct = 100.0; a.etapa = "instalado".into(); a.fim = Some(Ok(pronto.pasta.clone())); })
+        }
+        Err(falha) => {
+            if falha.conta {
+                let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
+                // Uma cópia antiga já no disco diz se o jogo abriria pelo outro caminho.
+                let da = r.1.produtos.iter().find(|p| p.id == id).map(|p| pasta_do_jogo(&p.titulo)).is_none_or(|p| so_pelo_app_xbox(&p).is_none());
+                r.1.sem_conta.insert(id.to_string(), da);
+            }
+            mudar(&move |a| a.fim = Some(Err(falha.motivo.clone())))
+        }
     }
 }
 
@@ -814,8 +861,12 @@ pub fn pela_loja(p: &Produto) -> Option<(String, PathBuf)> {
     crate::loja_windows::instalado(&p.familia)
 }
 
-/// O pacote para PC do produto, e o download dele, com progresso.
-fn baixar(
+/// O CAMINHO SEM A CONTA NO WINDOWS, o do Xodus Nexus: o `xodus-cli` pega a licença com o login do
+/// próprio Tungsten, baixa o pacote e o deixa extraído e descriptografado numa pasta comum; o jogo
+/// abre com o runtime aberto. Só quando a pessoa o escolhe, depois de a Loja recusar a conta. Jogo
+/// com anti-cheat ou de outra loja não abriria assim: o `xodus-cli` o recusa pela lista de arquivos,
+/// antes do jogo (`XODUS_REFUSE_PROTECTED`; no Gears of War: E-Day, 0,8 GB de índice em vez de 140 GB).
+fn baixar_direto(
     cli: &Path,
     id: &str,
     titulo: &str,
@@ -827,7 +878,9 @@ fn baixar(
     let mudar = |muda: &dyn Fn(&mut Andamento)| {
         let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
         if !vez.vale() { return; }
-        muda(r.1.downloads.entry(id.to_string()).or_default());
+        let a = r.1.downloads.entry(id.to_string()).or_default();
+        muda(a);
+        a.direto = true;
         r.0 += 1;
         drop(r);
         crate::wake::notify();
@@ -851,6 +904,7 @@ fn baixar(
         return;
     }
     let filho = comando_de(cli, id)
+        .env("XODUS_REFUSE_PROTECTED", "1")
         .arg("streaming").arg(id).arg(&destino)
         .args(["--selected-content-id", &conteudo, "--progress-json", "--control-stdin", "--market", MERCADO])
         .stdin(std::process::Stdio::piped())
@@ -915,13 +969,34 @@ fn baixar(
     }
     let ok = filho.wait().is_ok_and(|s| s.success()) && ultima_fase == "complete";
     if ok {
-        // O que baixou é a versão da loja: a oferta de atualização sai.
-        retrato.lock().unwrap_or_else(|e| e.into_inner()).1.atualizacoes.remove(id);
+        // O que baixou é a versão da loja: a oferta de atualização sai, e a recusa da conta também.
+        {
+            let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
+            r.1.atualizacoes.remove(id);
+            r.1.sem_conta.remove(id);
+        }
         mudar(&move |a| { a.pct = 100.0; a.fim = Some(Ok(destino.clone())); });
     } else {
         let erro = erro_lido.and_then(|t| t.join().ok()).unwrap_or_default();
+        if let Some(porque) = erro.lines().find_map(|l| l.trim().strip_prefix("NEXUS_REFUSED ")) {
+            retrato.lock().unwrap_or_else(|e| e.into_inner()).1.sem_conta.insert(id.to_string(), false);
+            let motivo = recusado(porque);
+            // Nada do jogo foi baixado: sai só o começo do pacote, e a pasta se ficou vazia.
+            for resto in [".xodus-streaming-tmp.msixvc", ".nexus-streaming.lock"] { let _ = std::fs::remove_file(destino.join(resto)); }
+            let _ = std::fs::remove_dir(&destino);
+            mudar(&move |a| a.fim = Some(Err(motivo.clone())));
+            return;
+        }
         let motivo = erro.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("o download parou").trim().to_string();
         mudar(&move |a| a.fim = Some(Err(motivo.clone())));
+    }
+}
+
+/// Por que o `xodus-cli` não baixou um pacote que não abriria.
+fn recusado(porque: &str) -> String {
+    match porque.trim() {
+        "stub" => "este jogo é instalado por outra loja (Ubisoft Connect, EA app), e só com a conta na Loja do Windows".into(),
+        ac => format!("este jogo usa {ac} e só abre pela instalação oficial: entre na Loja do Windows com a conta que o tem"),
     }
 }
 
@@ -937,8 +1012,9 @@ fn pacote_para_pc(cli: &Path, id: &str) -> Option<String> {
 /* ATUALIZAÇÕES DOS JOGOS DA CONTA. Não havia: um jogo baixado ficava na versão do dia
  * do download para sempre, sem a ficha dizer nada. A versão instalada está no
  * `appxmanifest.xml` do próprio jogo; a da loja vem na lista de pacotes do produto
- * (`package-files`), como "2.2.0.0.<guid>". Atualizar é o mesmo `streaming` na mesma
- * pasta: o backend troca só os arquivos que mudaram. */
+ * (`package-files`), como "2.2.0.0.<guid>". Atualizar é
+ * sempre pela Loja do Windows: o que já é dela recebe a versão nova; o baixado pelo caminho antigo é
+ * instalado por ela, que daí em diante o mantém em dia sozinha. */
 
 /// A versão do pacote instalado numa pasta de jogo (`Identity Version` do manifesto).
 pub fn versao_instalada(pasta: &Path) -> Option<String> {
@@ -983,11 +1059,8 @@ fn mais_nova(instalada: &str, loja: &str) -> bool {
 }
 
 /// (instalada, nova) quando o jogo instalado está atrás da loja.
-fn atualizacao(cli: &Path, id: &str, titulo: &str) -> Option<(String, String)> {
-    if !instalado(titulo) {
-        return None;
-    }
-    let instalada = versao_instalada(&pasta_do_jogo(titulo))?;
+fn atualizacao(cli: &Path, id: &str, pasta: &Path) -> Option<(String, String)> {
+    let instalada = versao_instalada(pasta)?;
     let conteudo = pacote_para_pc(cli, id)?;
     let loja = versao_na_loja(&json_cmd(comando_de(cli, id), &["package-files", &conteudo]).ok()?)?;
     mais_nova(&instalada, &loja).then_some((instalada, loja))
@@ -1079,6 +1152,28 @@ mod tests {
         assert_eq!(p[0].titulo, "Forza Horizon 5");
         assert_eq!(p[0].capa, "https://store-images.s-microsoft.com/poster");
         assert!(p[0].game_pass);
+        assert_eq!(p[0].familia, "");
+    }
+
+    /// A família é o que diz se o jogo está instalado: vem do produto ou do pacote de PC dele, e
+    /// nunca do de console.
+    #[test]
+    fn a_familia_vem_do_produto_ou_do_pacote_de_pc() {
+        let familia = |props: &str| {
+            let pacote = |nome: &str, onde: &str| format!(r#"{{"PackageFamilyName":"{nome}","PlatformDependencies":[{{"PlatformName":"{onde}"}}]}}"#);
+            let raiz = format!(r#"{{"Products":[{{"ProductId":"9A","ProductType":"Game","Properties":{props},"LocalizedProperties":[{{}}],"DisplaySkuAvailabilities":[{{"Sku":{{"Properties":{{"Packages":[{},{}]}}}}}}]}}]}}"#,
+                pacote("Jogo.Console_1", "Windows.Xbox"), pacote("Jogo.PC_1", "Windows.Desktop"));
+            produtos_do_catalogo(&serde_json::from_str(&raiz).unwrap(), &HashMap::new()).remove(0).familia
+        };
+        assert_eq!(familia(r#"{"PackageFamilyName":"Jogo_1"}"#), "Jogo_1");
+        assert_eq!(familia(r#"{"PackageFamilyName":""}"#), "Jogo.PC_1");
+        assert_eq!(familia("{}"), "Jogo.PC_1");
+    }
+
+    #[test]
+    fn a_recusa_do_pacote_diz_o_que_fazer() {
+        assert!(recusado("Easy Anti-Cheat").contains("usa Easy Anti-Cheat") && recusado("BattlEye").contains("Loja do Windows"));
+        assert!(recusado("stub").contains("outra loja"));
     }
 
     /// Cancelar e pedir de novo: o primeiro não manda mais nada, e o fim dele não derruba o segundo.
@@ -1270,7 +1365,7 @@ mod conferencia_real {
         for (id, titulo) in [("C5DB629HCWPK", "ACA NEOGEO METAL SLUG"), ("9N4PT8HGCDHQ", "Gears of War: E-Day")] {
             let instalada = versao_instalada(&pasta_do_jogo(titulo));
             let loja = pacote_para_pc(&cli, id).and_then(|c| json_cmd(comando_de(&cli, id), &["package-files", &c]).ok()).and_then(|v| versao_na_loja(&v));
-            println!("{titulo}: instalado={} instalada={instalada:?} loja={loja:?} oferta={:?}", instalado(titulo), atualizacao(&cli, id, titulo));
+            println!("{titulo}: instalado={} instalada={instalada:?} loja={loja:?} oferta={:?}", instalado(titulo), atualizacao(&cli, id, &pasta_do_jogo(titulo)));
             assert!(instalada.is_some() && loja.is_some(), "{titulo}");
         }
     }

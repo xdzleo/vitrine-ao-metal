@@ -860,7 +860,7 @@ pub fn run_login(silencioso: bool) -> ! {
     std::process::exit(codigo)
 }
 
-fn navegador() -> Option<PathBuf> {
+pub fn navegador() -> Option<PathBuf> {
     let raizes: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
         .iter().filter_map(|v| std::env::var_os(v).map(PathBuf::from)).collect();
     [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe", r"BraveSoftware\Brave-Browser\Application\brave.exe"]

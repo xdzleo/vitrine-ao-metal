@@ -29,7 +29,7 @@ fn ler(texto: &str) -> HashMap<u32, Vec<u32>> {
 /// A pasta é a de uma loja (e não uma cópia solta): é o jogo que fala com os servidores.
 pub fn de_loja(caminho: &str) -> bool {
     let c = caminho.to_ascii_lowercase().replace('/', "\\");
-    ["steam:", "com.epicgames", "\\steamapps\\", "\\epic games\\", "\\xboxgames\\", "\\windowsapps\\", "\\ea games\\", "\\origin games\\",
+    ["steam:", "com.epicgames", "uplay:", "origin2:", "vitrine-loja:", "\\steamapps\\", "\\epic games\\", "\\xboxgames\\", "\\windowsapps\\", "\\ea games\\", "\\origin games\\",
         "\\ubisoft game launcher\\", "\\battle.net\\", "\\riot games\\", "\\rockstar games\\", "\\gog galaxy\\games\\"].iter().any(|p| c.contains(p))
 }
 fn julgar(categorias: &[u32], loja: bool) -> Parecer {

@@ -1540,7 +1540,7 @@ pub(crate) fn rotulo(ui: &UiState, item: Item) -> (char, String, String) {
         Item::Atividade => s(icon::STAR, "Atividade"),
         Item::Grupo => s(icon::PEOPLE, "Grupo"),
         Item::Mensagens => s(icon::PEOPLE, "Mensagens"),
-        Item::Conversas => s(icon::PEOPLE, "Discord e WhatsApp"),
+        Item::Conversas => s(icon::PEOPLE, "Discord, WhatsApp, Steam"),
         Item::Ultimo => s(icon::PLAY, "Jogar de novo"),
         Item::Recentes => s(icon::LIBRARY, "Recentes"),
         Item::Video => s(icon::VIDEO, "Vídeos"),
@@ -1844,7 +1844,7 @@ fn painel_do_guia(p: &mut Pano, lib: &Library) {
 pub(crate) enum Opcao { Acao(usize), Conquistas }
 
 fn acoes(ui: &UiState) -> Vec<DetailAction> {
-    DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some())
+    DetailAction::da_ficha(ui)
 }
 
 /// Do principal aos outros; as conquistas depois do favorito.
@@ -2066,6 +2066,8 @@ pub(crate) fn nome_da_opcao(ui: &UiState, lib: &Library, jogo: usize, o: Opcao, 
             Some(DetailAction::Favorite) if lib.favorite[jogo] => "Desfavoritar".into(),
             Some(DetailAction::Favorite) => "Favoritar".into(),
             Some(DetailAction::Atualizar) => "Atualizar".into(),
+            Some(DetailAction::EntrarNaLoja) => "Entrar na Loja".into(),
+            Some(DetailAction::SemConta) => "Baixar sem a conta".into(),
             Some(DetailAction::Delete) if ui.apagar_armado => "Aperte de novo para apagar".into(),
             Some(DetailAction::Delete) => "Apagar o jogo".into(),
             Some(DetailAction::Ajustes) => "Ajustes do jogo".into(),

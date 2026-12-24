@@ -7,7 +7,7 @@
 use super::{conta::faixa, *};
 use crate::{
     social_screen as casa,
-    xbox_social::{ABA_DISCORD, ABA_WHATSAPP, ABAS},
+    xbox_social::{ABA_WHATSAPP, ABAS},
 };
 
 const FUNDO_A: Color = argb(0xff252525);
@@ -25,7 +25,7 @@ const PX: f32 = 1051.0;
 const PE_A: f32 = 940.0;
 
 /// Os nomes da lista da esquerda.
-const ITENS: [&str; ABAS.len()] = ["Amigos", "Pedidos e convites", "Adicionar um amigo", "Discord", "WhatsApp"];
+const ITENS: [&str; ABAS.len()] = ["Amigos", "Pedidos e convites", "Adicionar um amigo", "Discord", "WhatsApp", "Steam", "Ubisoft"];
 
 #[allow(clippy::too_many_arguments)]
 pub fn amigos(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32) {
@@ -68,9 +68,7 @@ fn trilho(t: &mut Tela) {
         let n = match i {
             0 => novas(&so.retrato.amigos),
             1 => so.retrato.pedidos.len() + so.retrato.convites.len(),
-            ABA_DISCORD => novas(&so.discord.lista),
-            ABA_WHATSAPP => novas(&so.whatsapp.lista),
-            _ => 0,
+            _ => so.nao_lidas(i),
         };
         t.selo(440.0, cy, n);
         // O mouse anda como o direcional, que é quem pede a lista nova.

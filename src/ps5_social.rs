@@ -22,7 +22,8 @@ use crate::{
     text::Atlas,
     theme::{alpha, Color},
     whatsapp,
-    xbox_social::{self, Acao, ItemMenu, Mensagem, Menu, Pessoa, ABA_DISCORD, ABA_WHATSAPP},
+    redes::{self, Redes},
+    xbox_social::{self, Acao, ItemMenu, Mensagem, Menu, Pessoa, ABA_DISCORD, ABA_UBISOFT, ABA_WHATSAPP},
     Pending,
 };
 
@@ -32,7 +33,7 @@ pub const CARTAO_Y: f32 = 80.0;
 const CARTAO_W: f32 = 783.0;
 const CARTAO_H: f32 = 810.0;
 
-const ABAS: [&str; xbox_social::ABAS.len()] = ["Amigos", "Pedidos", "Buscar jogadores", "Discord", "WhatsApp"];
+const ABAS: [&str; xbox_social::ABAS.len()] = ["Amigos", "Pedidos", "Buscar jogadores", "Discord", "WhatsApp", "Steam", "Ubisoft"];
 const ABA_PEDIDOS: usize = 1;
 const ABA_BUSCA: usize = 2;
 
@@ -115,6 +116,17 @@ fn botoes(ui: &UiState) -> Vec<(char, &'static str, Option<Acao>)> {
     let t = &ui.social;
     let xuid = t.selecionada().map_or("", |p| p.xuid.as_str());
     let mut v = Vec::new();
+    match redes::qual(xuid) {
+        redes::Qual::Steam => v.push((ic::CONTROLE, "Convidar para o jogo", Some(Acao::ConvidarJogo))),
+        redes::Qual::Ubisoft => {}
+        redes::Qual::Xbox => botoes_da_aba(ui, xuid, &mut v),
+    }
+    v.push((ic::PONTOS, "Mais opções", None));
+    v
+}
+
+fn botoes_da_aba(ui: &UiState, xuid: &str, v: &mut Vec<(char, &'static str, Option<Acao>)>) {
+    let t = &ui.social;
     match t.aba {
         0 => if ui.party.fase == party_xbox::Fase::Conectada && ui.party.membros.iter().any(|m| m == xuid) {
             let calado = ui.party.mudo || ui.party.sem_mic;
@@ -129,8 +141,6 @@ fn botoes(ui: &UiState) -> Vec<(char, &'static str, Option<Acao>)> {
         ABA_DISCORD if !t.chamada.ativa() && xuid.starts_with("dm:") => v.push((ic::FONE, "Ligar", Some(Acao::Ligar))),
         _ => {}
     }
-    v.push((ic::PONTOS, "Mais opções", None));
-    v
 }
 
 /// O menu de ações deste tema: sem o "Escrever", que é a caixa.
@@ -154,7 +164,7 @@ fn trocar_de_aba(ui: &mut UiState, aba: usize, icons_dirty: &mut bool) {
 
 /// O controle na página e na conversa. O menu, a foto aberta e os botões da chamada já
 /// passaram por `social_input`.
-pub(crate) fn entrada(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
+pub(crate) fn entrada(p: &Pending, ui: &mut UiState, social: &Redes, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
     let opcao = p.favorite || p.settings;
     let salto = crate::SOCIAL_SALTO;
     let sobe = p.up as usize + (p.filter_prev as usize + p.pagina_cima as usize) * salto;
@@ -251,7 +261,8 @@ pub(crate) fn entrada(p: &Pending, ui: &mut UiState, social: &xbox_social::Servi
         Foco::Entrar => {
             if p.up > 0 { ui.social.na_trilha = true; }
             else if p.accept && ui.social.servico().is_some_and(|d| d.estado == Conexao::Desconectado) {
-                if ui.social.aba == ABA_WHATSAPP { whatsapp.send(whatsapp::Comando::Entrar); } else { discord.send(discord::Comando::Entrar); }
+                if let Some(r) = social.da_aba(ui.social.aba) { r.send(redes::Pedido::Entrar); }
+                else if ui.social.aba == ABA_WHATSAPP { whatsapp.send(whatsapp::Comando::Entrar); } else { discord.send(discord::Comando::Entrar); }
             }
         }
         Foco::Mais => {
@@ -294,22 +305,22 @@ pub(crate) fn entrada(p: &Pending, ui: &mut UiState, social: &xbox_social::Servi
             match t.aba {
                 ABA_PEDIDOS => if p.accept { pedido(ui, social, party, &mut *icons_dirty, discord, whatsapp); },
                 ABA_BUSCA => if p.accept { crate::social_acao(Acao::PedirAmizade, ui, social, discord, whatsapp, party, icons_dirty); },
-                _ => if p.accept || !p.typed.is_empty() { crate::social_abrir(ui, discord, whatsapp, &p.typed); },
+                _ => if p.accept || !p.typed.is_empty() { crate::social_abrir(ui, social, discord, whatsapp, &p.typed); },
             }
         }
     }
 }
 
-/// A última coluna de um pedido: Recusar; num convite de party, Entrar; num de jogo, nenhuma.
+/// A última coluna de um pedido: Recusar; num convite que se aceita daqui, Entrar; nos outros, nenhuma.
 fn colunas_do_pedido(t: &xbox_social::Tela, i: usize) -> usize {
     match i.checked_sub(t.linhas().len()) {
         None => 2,
-        Some(c) => t.retrato.convites.get(c).is_some_and(|c| c.party && !c.handle.is_empty()) as usize,
+        Some(c) => t.retrato.convites.get(c).is_some_and(|c| c.party && !c.handle.is_empty() || !c.abre.is_empty()) as usize,
     }
 }
 
 /// O A num pedido: aceitar, recusar (com um segundo A) ou, no nome, o menu.
-fn pedido(ui: &mut UiState, social: &xbox_social::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool, discord: &discord::Servico, whatsapp: &whatsapp::Servico) {
+fn pedido(ui: &mut UiState, social: &Redes, party: &mut party_xbox::Party, icons_dirty: &mut bool, discord: &discord::Servico, whatsapp: &whatsapp::Servico) {
     let xuid = ui.social.selecionada().map(|p| p.xuid.clone());
     let acao = match (ui.ps5.social.coluna, xuid) {
         (0, _) => { ui.social.menu = opcoes(ui); return; }
@@ -319,7 +330,7 @@ fn pedido(ui: &mut UiState, social: &xbox_social::Servico, party: &mut party_xbo
             ui.social.recusar_armado.clear();
             Acao::Recusar
         }
-        (_, None) => Acao::PartyEntrar,
+        (_, None) => ui.social.do_convite(),
     };
     crate::social_acao(acao, ui, social, discord, whatsapp, party, icons_dirty);
 }
@@ -428,15 +439,12 @@ fn abas(t: &mut Tela) {
     let (ui, s) = (t.ui, t.r.s);
     let r = &ui.social;
     let nas_abas = !r.no_chat && foco_da_pagina(ui) == Foco::Abas;
-    let nao_lidas = |v: &[Pessoa]| v.iter().filter(|p| p.nao_lida).count();
     let mut x = LISTA_X;
     for (n, nome) in ABAS.iter().enumerate() {
         let (conta, cor) = match n {
             0 => (r.retrato.amigos.iter().filter(|p| p.online).count(), VERDE),
             ABA_PEDIDOS => (r.retrato.pedidos.len() + r.retrato.convites.len(), AZUL),
-            ABA_DISCORD => (nao_lidas(&r.discord.lista), AZUL),
-            ABA_WHATSAPP => (nao_lidas(&r.whatsapp.lista), AZUL),
-            _ => (0, AZUL),
+            _ => (r.nao_lidas(n), AZUL),
         };
         let forca = if n == r.aba { 1.0 } else { 0.40 };
         let w = t.mede(F30, nome);
@@ -504,6 +512,7 @@ fn conversas(t: &mut Tela, quieto: bool) -> f32 {
         let (titulo, frase) = match r.aba {
             0 if r.retrato.carregando => ("Um instante…", "Carregando seus amigos do Xbox."),
             0 => ("Nenhum amigo ainda", "Aperte o + à esquerda para procurar alguém pelo gamertag."),
+            n if xbox_social::aba_de_rede(n) => ("Nenhum amigo ainda", "Os amigos desta conta aparecem aqui."),
             ABA_WHATSAPP => ("Nenhuma conversa ainda", "O histórico chega do celular em alguns instantes."),
             _ => ("Nenhuma conversa ainda", "As suas conversas e os seus servidores aparecem aqui."),
         };
@@ -587,7 +596,7 @@ fn pedidos(t: &mut Tela, quieto: bool) -> f32 {
                 let o_que = if c.party { "Convite para a party".to_string() } else if c.jogo.is_empty() { "Convite para jogar".to_string() } else { format!("Convite para jogar {}", c.jogo) };
                 t.diz_ate(F30, 271.0, cy - 17.0, &c.de, 700.0, TEXTO);
                 t.diz_ate(F24, 271.0, cy + 20.0, &o_que, 700.0, alpha(TEXTO, 0.68));
-                if !c.party { t.diz_ate(F24, 1024.0, cy, "Abra o jogo: o convite aparece dentro dele.", 724.0, alpha(TEXTO, 0.68)); }
+                if !c.party && c.abre.is_empty() { t.diz_ate(F24, 1024.0, cy, "Abra o jogo: o convite aparece dentro dele.", 724.0, alpha(TEXTO, 0.68)); }
             }
             _ => {}
         }
@@ -651,6 +660,7 @@ fn busca(t: &mut Tela, quieto: bool) -> f32 {
 fn entrar(t: &mut Tela) {
     let (ui, s) = (t.ui, t.r.s);
     let zap = ui.social.aba == ABA_WHATSAPP;
+    let c = xbox_social::convida(ui.social.aba);
     let Some(d) = ui.social.servico() else { return };
     let mut y = 380.0;
     let bloco = |t: &mut Tela, k: usize, texto: &str, passo: f32, larg: f32, cor: Color, y: &mut f32| {
@@ -668,26 +678,22 @@ fn entrar(t: &mut Tela) {
                 t.list.rect(qx + (i % d.qr_lado + 4) as f32 * m, qy + (i / d.qr_lado + 4) as f32 * m, m, m, PRETO, 0.0);
             }
             bloco(t, F38, "Entre com o celular", 74.0, 900.0, TEXTO, &mut y);
-            let passos = if zap {
-                ["1. Abra o WhatsApp no celular.", "2. Toque em Mais opções (ou Configurações) e em Dispositivos conectados.", "3. Toque em Conectar dispositivo e aponte para o código ao lado."]
-            } else {
-                ["1. Abra o Discord no celular.", "2. Toque na sua foto e em \"Escanear código QR\".", "3. Aponte para o código ao lado e toque em Entrar."]
-            };
-            for p in passos { bloco(t, F30, p, 44.0, 900.0, alpha(TEXTO, 0.85), &mut y); y += 16.0; }
+            for p in c.passos { bloco(t, F30, p, 44.0, 900.0, alpha(TEXTO, 0.85), &mut y); y += 16.0; }
             y += 20.0;
-            bloco(t, F24, if zap { "Este PC entra como um aparelho conectado; o celular continua sendo o principal." } else { "Sua senha não passa pelo Tungsten." }, 36.0, 900.0, alpha(TEXTO, 0.60), &mut y);
+            bloco(t, F24, if zap { "Este PC entra como um aparelho conectado; o celular continua sendo o principal." } else { c.nota }, 36.0, 900.0, alpha(TEXTO, 0.60), &mut y);
         }
         Conexao::Confirme(nome) => {
-            bloco(t, F38, &format!("Olá, {nome}"), 74.0, 1400.0, TEXTO, &mut y);
-            bloco(t, F30, "Toque em Entrar no celular para terminar.", 44.0, 1400.0, alpha(TEXTO, 0.85), &mut y);
+            bloco(t, F38, &if nome.is_empty() { "Quase lá".to_string() } else { format!("Olá, {nome}") }, 74.0, 1400.0, TEXTO, &mut y);
+            bloco(t, F30, c.espera, 44.0, 1400.0, alpha(TEXTO, 0.85), &mut y);
         }
         Conexao::Desconectado => {
-            bloco(t, F38, if zap { "WhatsApp no Tungsten" } else { "Discord no Tungsten" }, 74.0, 1400.0, TEXTO, &mut y);
-            bloco(t, F30, if zap { "Suas conversas e grupos, ao lado dos amigos do Xbox. Este PC entra como um aparelho conectado, lendo um código com o WhatsApp do celular." } else { "Suas conversas, grupos e servidores, ao lado dos amigos do Xbox. Você entra lendo um código com o app do celular." }, 44.0, 1300.0, alpha(TEXTO, 0.85), &mut y);
-            if zap { y += 16.0; bloco(t, F24, "O Tungsten é um cliente não oficial: usar um pode ir contra os termos do WhatsApp e levar à suspensão da conta.", 36.0, 1300.0, alpha(TEXTO, 0.60), &mut y); }
+            bloco(t, F38, &format!("{} no Tungsten", c.nome), 74.0, 1400.0, TEXTO, &mut y);
+            bloco(t, F30, c.frase, 44.0, 1300.0, alpha(TEXTO, 0.85), &mut y);
+            y += 16.0;
+            bloco(t, F24, c.nota, 36.0, 1300.0, alpha(TEXTO, 0.60), &mut y);
             y += 30.0;
             let foco = !ui.social.no_chat && foco_da_pagina(ui) == Foco::Entrar;
-            let w = t.pilula(LISTA_X, y, "Mostrar o código", foco);
+            let w = t.pilula(LISTA_X, y, if ui.social.aba == ABA_UBISOFT { "Abrir a página" } else { "Mostrar o código" }, foco);
             t.list.alvo_foco(LISTA_X * s, y * s, w * s, 72.0 * s, foco, |ui, _| ui.social.na_trilha = false, 0);
         }
         Conexao::Conectando => vazio(t, ic::CELULAR, "Conectando…", if zap { "Na primeira vez, o histórico demora um pouco." } else { "Um instante." }),

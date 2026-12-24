@@ -94,6 +94,7 @@ mod achievement_watch;
 mod achievement_overlay;
 mod galeria_avisos;
 mod launcher_detect;
+mod sem_launcher;
 mod easyfps_shared;
 mod easyfps;
 mod input;
@@ -222,6 +223,10 @@ mod ficha_local;
 mod aviso;
 mod xbox_social;
 mod steam_loja;
+mod protomini;
+mod redes;
+mod steam_amigos;
+mod ubi_social;
 mod social_screen;
 mod xbox_windows;
 mod login_janela;
@@ -427,6 +432,7 @@ fn save_prefs(ui: &layout::UiState) {
         sound: ui.sound_on,
         controller_icons: ui.controller_icons,
         bridge_auto: ui.bridge_auto,
+        pular_launcher: ui.pular_launcher,
         monitor: ui.monitor_id.clone(),
         games_follow: ui.games_follow,
         fullscreen_always: ui.fullscreen_always,
@@ -2179,6 +2185,7 @@ fn main() -> windows::core::Result<()> {
     if std::env::args().any(|a| a == "--login-steam") {
         steam_loja::run_login(std::env::args().any(|a| a == "--silencioso"));
     }
+    if std::env::args().any(|a| a == "--login-ubisoft") { ubi_social::run_login(); }
     // A sessão cliente do jogo remoto: processo próprio, credencial pelo stdin.
     if std::env::args().nth(1).as_deref() == Some("--remote-client") {
         let code = match remote_play::client_main() { Ok(()) => 0, Err(e) => { eprintln!("jogo remoto: {e}"); 1 } };
@@ -3745,6 +3752,8 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.ps5_revelar = preferences.ps5_revelar;
     ui.games_background = preferences.games_background;
     ui.steam_overlay_off = preferences.steam_overlay_off;
+    ui.pular_launcher = preferences.pular_launcher;
+    sem_launcher::escolher(ui.pular_launcher);
     steam_overlay::escolher(ui.steam_overlay_off);
     ui.steam_bridge = preferences.steam_bridge;
     ponte_steam::escolher(ui.steam_bridge);
@@ -3914,7 +3923,10 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut loja_andando: std::collections::HashSet<String> = Default::default();
     let mut loja_ditos: std::collections::HashSet<String> = Default::default();
     let mut steam_instalados_vistos: std::collections::HashSet<u32> = Default::default();
-    let social = xbox_social::Servico::start();
+    // O Xbox, a Steam e a Ubisoft, numa lista só.
+    let social = redes::Redes::start();
+    let mut redes_versao = [0u64; 2];
+    let mut lendo_na_rede = 0usize;
     let mut social_versao = 0u64;
     let mut social_aberto = false;
     let mut amigos_abertos = false;
@@ -3951,6 +3963,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut pasta_vista: Option<(String, bool)> = None;
     let mut loja_produtos: Vec<xbox_loja::Produto> = Vec::new();
     let mut loja_atualizacoes: std::collections::HashMap<String, (String, String)> = Default::default();
+    let mut loja_sem_conta: std::collections::HashMap<String, bool> = Default::default();
+    let sem_conta_exemplo = std::env::args().skip_while(|a| a != "--sem-conta-exemplo").nth(1).map(|e| e == "sim");
     // Com a conta guardada, entra sozinho ao abrir, como um console já logado.
     // A bancada do botão abre dezenas de vezes seguidas: não é hora de mexer na conta.
     if bench_entrada == 0 && (xbox_windows::tem_conta() || xbox_conta::tem_conta()) && !std::env::args().any(|a| a == "--background-test") {
@@ -3992,6 +4006,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // da ponte no lugar da que se quis conferir, e a janela da pessoa seria tomada.
     let bridge = ui_bridge::Service::start(preferences.bridge_auto && !background_test && shot.is_none());
     let mut launcher_stage:Option<launcher_overlay::Stage>=None;
+    // O launcher do jogo que está abrindo, mantido atrás da arte (ver `sem_launcher`).
+    let mut launcher_escondido:Option<bridge_model::Target>=None;
     let mut last_game: Option<game_session::Game> = None;
     let diagnostic_args: Vec<_> = std::env::args().collect();
     let test_target = |flag:&str| diagnostic_args.windows(2).find(|p|p[0]==flag).map(|p|p[1].clone());
@@ -4401,6 +4417,27 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.screen = layout::Screen::Social;
             ui.social.trocar_aba(n);
             ui.social.busca_texto = "tre".into();
+        }
+        // `--rede-exemplo entrar|qr|lista`: as abas da Steam e da Ubisoft, sem conta nenhuma.
+        if let Some(e) = args.iter().skip_while(|a| *a != "--rede-exemplo").nth(1) {
+            let p = |x: &str, n: &str, faz: &str, on: bool| xbox_social::Pessoa { xuid: x.into(), gamertag: n.into(), presenca: faz.into(), online: on, ..Default::default() };
+            let mut r = discord::Retrato::default();
+            match e.as_str() {
+                "qr" => if let Some((qr, lado)) = redes::qr("https://s.team/q/1/1234567890123456789") { (r.estado, r.qr, r.qr_lado) = (discord::Estado::Qr, qr, lado); },
+                "lista" => {
+                    r.estado = discord::Estado::Pronto;
+                    r.eu = "Você".into();
+                    r.lista = vec![xbox_social::Pessoa { nao_lida: true, ultima: "bora um Hades?".into(), ..p("steam:1", "Lia", "Steam · Jogando Hades II", true) }, p("steam:2", "Nico", "Steam · Online", true), p("steam:3", "Otto", "Steam · Visto há 3 h", false)];
+                    r.conversa_com = "steam:1".into();
+                    r.mensagens = vec![xbox_social::Mensagem { texto: "bora um Hades?".into(), hora: "20:50".into(), ..Default::default() }];
+                    ui.social.retrato.amigos.extend(r.lista.clone());
+                    redes::ordenar(&mut ui.social.retrato.amigos);
+                    ui.social.retrato.convites.push(xbox_social::Convite { de: "Lia".into(), jogo: "Hades II".into(), abre: "steam://rungameid/1145350".into(), ..Default::default() });
+                }
+                _ => {}
+            }
+            (ui.social.steam, ui.social.ubisoft) = (r.clone(), if e == "qr" { discord::Retrato { estado: discord::Estado::Confirme(String::new()), ..Default::default() } } else { r });
+            ui.social.fotos = vec![-1; ui.social.linhas().len()];
         }
     }
     /* CAPTURAS DO CONTROLE DA TELA DE AMIGOS (só com --shot, junto de um exemplo):
@@ -5118,6 +5155,22 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             vitrine_topmost = want_top;
         }
+        /* O LAUNCHER DO JOGO QUE ESTÁ ABRINDO FICA ATRÁS DA ARTE. Ele nasce na frente e toma o foco;
+         * aqui vai para trás do Tungsten, sem ser fechado nem minimizado (minimizado, há launcher
+         * que para de carregar). Na outra tela, ele é de quem está lá: não é mexido. */
+        if let Some(t)=launcher_escondido.as_ref().filter(|_|!background_test&&active_game.is_none()&&launcher_stage.is_none()) {
+            let janela=bridge_win::hwnd(t);
+            if bridge_win::check(t).is_ok()&&IsWindowVisible(janela).as_bool()&&monitors::on_console_screen(janela,hwnd) {
+                if launcher_overlay::above(janela,hwnd){let _=SetWindowPos(janela,hwnd,0,0,0,0,SWP_ASYNCWINDOWPOS|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+                if console_guard::foreground_root()==janela {
+                    // Não é a pessoa chamando o menu: o pedido dela, se houve, continua como estava.
+                    let pedido=DASHBOARD_REQUESTED.with(std::cell::Cell::get);
+                    focus_dashboard(hwnd);
+                    DASHBOARD_REQUESTED.with(|v|v.set(pedido));
+                }
+            }
+        }
+        if let Some(a)=abrindo.as_mut() { if a.launcher!=launcher_escondido.is_some() { a.launcher=launcher_escondido.is_some(); dirty=true; } }
         /* O MENU PEDIDO FICA POR CIMA DO JOGO, e não só com o foco. Em tela cheia
          * exclusiva a janela do jogo é "sempre no topo": a Vitrine ganhava a frente
          * e continuava atrás dela, e quando o jogo largava o topo (uns 300 ms depois)
@@ -5624,7 +5677,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 game_session::Event::Started(mut game)|game_session::Event::Recovered(mut game)|game_session::Event::Adopted(mut game) => {
                     /* ADOTADO: o nome é o da Biblioteca quando o executável é de um jogo dela. */
                     if adotado { if let Some(i)=(0..lib.len()).find(|&i|lib.target(i).eq_ignore_ascii_case(&game.target)){game.name=lib.title(i).to_string();} }
-                    launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;
+                    launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;launcher_escondido=None;
                     if let Some(a)=abrindo.as_mut(){a.abriu.get_or_insert_with(Instant::now);}
                     if game.xbox_account.is_empty(){game.xbox_account=ui.xbox_xuid.clone();}
                     /* GTA VI (emulador de PC): o título do Xbox é o da loja, para a presença e as
@@ -5764,7 +5817,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 game_session::Event::Error(error) | game_session::Event::TimedOut(error) => {
                     if timed_out{if let Some(stage)=&launcher_stage{stage.request_close();}}
                     if let Some(a)=abrindo.as_mut(){a.sair();}
-                    if active_game.is_none(){launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;bridge.send(ui_bridge::Command::Forget);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
+                    if active_game.is_none(){launcher_stage=None;launcher_escondido=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;bridge.send(ui_bridge::Command::Forget);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                     ui.console.busy=false;ui.console.message=error.clone();ui.status = error;
                     // Com o jogo na frente, o erro espera a pessoa abrir a dashboard: ele não a traz por cima do jogo.
                     if active_game.is_none()||DASHBOARD_REQUESTED.with(std::cell::Cell::get){focus_dashboard(hwnd);}
@@ -5798,6 +5851,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 continue;
             }
             match event {
+                ui_bridge::Event::Behind(launcher) => {launcher_escondido=launcher;}
                 ui_bridge::Event::Snapshot(snapshot, crash) => {
                     if snapshot.target.hwnd!=0 && !monitors::on_console_screen(bridge_win::hwnd(&snapshot.target),hwnd) && ui.screen!=layout::Screen::UiBridge {
                         if diag(){eprintln!("diag ponte: janela da outra tela recusada: {} [{}]",snapshot.target.exe,snapshot.target.class);}
@@ -6316,6 +6370,13 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
             if ui.social.trocar(r) { icons_dirty = true; }
         }
+        // As abas da Steam e da Ubisoft: o retrato de cada uma.
+        for (aba, vista) in [xbox_social::ABA_STEAM, xbox_social::ABA_UBISOFT].into_iter().zip(&mut redes_versao) {
+            let Some(rede) = social.da_aba(aba).filter(|r| r.versao() != *vista && !amigos_exemplo) else { continue };
+            *vista = rede.versao();
+            dirty = true;
+            if ui.social.trocar_servico(aba, rede.social().r) { icons_dirty = true; }
+        }
         // O guia do Xbox mostra os amigos sem sair dele: o serviço anda e as fotos são as deles.
         let amigos_no_guia = xboxish::mostra_amigos(&ui);
         if amigos_no_guia && ui.social.aba != 0 { ui.social.trocar_aba(0); icons_dirty = true; }
@@ -6330,6 +6391,12 @@ unsafe fn run() -> windows::core::Result<()> {
         if (ui.screen == layout::Screen::Social || amigos_no_guia) != social_aberto {
             social_aberto = !social_aberto;
             if social_aberto { icons_dirty = true; }
+        }
+        // Saiu da conversa: a mensagem que chegar nela volta a contar como não lida.
+        let lendo = if social_aberto && ui.social.no_chat && xbox_social::aba_de_rede(ui.social.aba) { ui.social.aba } else { 0 };
+        if lendo != lendo_na_rede {
+            if let Some(r) = social.da_aba(lendo_na_rede) { r.send(redes::Pedido::Fechar); }
+            lendo_na_rede = lendo;
         }
         if let Some(r) = discord.poll(&mut discord_versao) {
             dirty = true;
@@ -6431,7 +6498,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     ps5_guia::avisar(&mut ui, ps5_icones::BASE, &quem, &texto);
                     if ps5_guia::quieto(&ui) {
                     } else if !na_frente {
-                        avisos.mensagem(&chave, &quem, &texto);
+                        avisos.mensagem("WhatsApp", &chave, &quem, &texto);
                     } else if !olhando_zap {
                         ui.social.banner = Some((quem, texto, Instant::now()));
                     }
@@ -6448,6 +6515,21 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
                 whatsapp::Aviso::FimDaChamada => avisos.fim_da_chamada(),
+            }
+            dirty = true;
+        }
+        /* AS MENSAGENS E OS CONVITES DO XBOX, DA STEAM E DA UBISOFT, do mesmo jeito. */
+        while let Some(a) = social.aviso() {
+            let titulo = format!("{} · {}", a.quem, a.rede);
+            ps5_guia::avisar(&mut ui, if a.convite { ps5_icones::CONTROLE } else { ps5_icones::BALOES }, &titulo, &a.texto);
+            let olhando = na_frente && ui.screen == layout::Screen::Social && ui.social.no_chat && !a.convite && ui.social.conversa().0 == a.chave;
+            if ps5_guia::quieto(&ui) || olhando {
+            } else if !na_frente {
+                // A chave diz para onde o clique leva: a conversa, ou os convites.
+                let chave = if a.convite { "convites".to_string() } else if redes::do_xbox(&a.chave) { format!("xbox:{}", a.chave) } else { a.chave };
+                avisos.mensagem(a.rede, &chave, &a.quem, &a.texto);
+            } else {
+                ui.social.banner = Some((titulo, a.texto, Instant::now()));
             }
             dirty = true;
         }
@@ -6471,7 +6553,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     unsafe { focus_dashboard(hwnd) };
                 }
                 notificacoes::Clique::Abrir(chave) => {
-                    abrir_whatsapp(&mut ui, &chave);
+                    match chave.strip_prefix("xbox:").or((!redes::do_xbox(&chave)).then_some(chave.as_str())) {
+                        _ if chave == "convites" => abrir_amigos(&mut ui, 1, ""),
+                        Some(quem) => abrir_amigos(&mut ui, 0, quem),
+                        None => abrir_whatsapp(&mut ui, &chave),
+                    }
                     unsafe { focus_dashboard(hwnd) };
                 }
             }
@@ -6494,16 +6580,19 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         /* NO WHATSAPP E NO DISCORD, A MESMA COISA: a conversa selecionada aparece sem o A
          * (pelo guardado, na hora). Espiar não marca como lida; só o A abre de verdade. */
-        let aba_servico = ui.social.aba == xbox_social::ABA_DISCORD || ui.social.aba == xbox_social::ABA_WHATSAPP;
+        let aba_servico = ui.social.servico().is_some();
         if social_aberto && aba_servico && !ui.social.no_chat {
             if let Some(p) = ui.social.selecionada() {
                 let no_zap = ui.social.aba == xbox_social::ABA_WHATSAPP;
-                let conversa = no_zap || p.xuid.starts_with("dm:") || p.xuid.starts_with("c:");
+                let rede = social.da_aba(ui.social.aba);
+                let conversa = no_zap || rede.is_some() || p.xuid.starts_with("dm:") || p.xuid.starts_with("c:");
                 let na_tela = ui.social.conversa().0 == p.xuid;
                 if conversa && !na_tela && ui.social.pedida != p.xuid {
                     let chave = p.xuid.clone();
                     ui.social.pedida = chave.clone();
-                    if no_zap {
+                    if let Some(r) = rede {
+                        r.send(redes::Pedido::Espiar(chave));
+                    } else if no_zap {
                         whatsapp.send(whatsapp::Comando::Espiar(chave));
                     } else {
                         discord.send(discord::Comando::Espiar(chave));
@@ -6536,11 +6625,14 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.loja_ocupada = r.ocupado;
             if !r.aviso.is_empty() { ui.status = r.aviso.clone(); }
             loja_atualizacoes = r.atualizacoes.clone();
+            loja_sem_conta = r.sem_conta.clone();
+            ui.loja_diretos = r.downloads.iter().filter(|(_, a)| a.direto).map(|(id, _)| id.clone()).collect();
             if r.produtos != loja_produtos {
                 loja_produtos = r.produtos.clone();
                 // Os instalados são conferidos com a loja: há versão mais nova?
-                let instalados: Vec<(String, String)> = loja_produtos.iter()
-                    .filter(|p| xbox_loja::instalado(&p.titulo)).map(|p| (p.id.clone(), p.titulo.clone())).collect();
+                // Com as duas cópias, vale a da Loja do Windows, que é a que o Jogar abre.
+                let instalados: Vec<(String, std::path::PathBuf)> = loja_produtos.iter()
+                    .filter_map(|p| xbox_loja::pela_loja(p).map(|j| j.1).or_else(|| xbox_loja::instalado(&p.titulo).then(|| xbox_loja::pasta_do_jogo(&p.titulo))).map(|pasta| (p.id.clone(), pasta))).collect();
                 if !instalados.is_empty() { loja.send(xbox_loja::Comando::Atualizacoes(instalados)); }
                 let mut nova = library::Library::default();
                 for i in 0..lib.len() {
@@ -6633,7 +6725,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     Some(Ok(pasta)) => {
                         lib.baixando[i] = library::INSTALADO;
-                        ui.status = format!("{} baixado em {}", lib.title(i), pasta.display());
+                        // A cópia do caminho antigo continua no disco: o Apagar da ficha tira só ela.
+                        ui.status = if !a.direto && xbox_loja::instalado(lib.title(i)) {
+                            format!("{} instalado pela Loja do Windows. A cópia antiga pode sair em Apagar, na ficha", lib.title(i))
+                        } else {
+                            format!("{} instalado em {}", lib.title(i), pasta.display())
+                        };
                     }
                     Some(Err(motivo)) => {
                         let marca = marca_da_loja(id, lib.title(i));
@@ -7179,6 +7276,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * menu, e o botão Xbox/PS também; o jogo continua abrindo. */
         if abrindo_a_vista {
             let (guia, guia_em, volta) = (pending.guide, pending.guide_at, pending.back);
+            if pending.toggle_search && launcher_escondido.is_some() { bridge.send(ui_bridge::Command::Reveal); }
             engolir_entrada(&mut pending);
             (pending.guide, pending.guide_at) = (guia, guia_em);
             if volta || guia { if let Some(a) = abrindo.as_mut() { a.dispensada = true; } dirty = true; }
@@ -7718,7 +7816,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.screen=layout::Screen::Social;icons_dirty=true;
                     // Da Game Base do centro de controle, direto na conversa.
                     if std::mem::take(&mut ui.ps5.social.direto){
-                        social_abrir(&mut ui,&discord,&whatsapp,"");
+                        social_abrir(&mut ui,&social,&discord,&whatsapp,"");
                         ui.ps5.social.do_guia=ui.social.no_chat;
                     }
                 }
@@ -8656,9 +8754,15 @@ unsafe fn run() -> windows::core::Result<()> {
                                 }
                                 None => { save_pendente = None; sessions.send(game_session::Command::Launch(jogo)); }
                             }
+                        } else if let Some(motivo) = so_no_app.as_ref().filter(|_| da_loja.is_none() && xbox_loja::marcador(&xbox_loja::pasta_do_jogo(lib.title(game))).is_none()) {
+                            // Cópia do caminho antigo de um jogo com anti-cheat: a oficial abre, e quem a
+                            // instala é a Loja do Windows, sem passar pelo app Xbox.
+                            ui.status = format!("{} {motivo}: instalando a versão oficial pela Loja do Windows", lib.title(game));
+                            loja.send(xbox_loja::Comando::Baixar { id, familia: produto.map(|p| p.familia).unwrap_or_default(), pedido: xbox_loja::Pedido::Instalar });
+                            lib.baixando[game] = 0;
                         } else if let Some(motivo) = so_no_app {
-                            // Anti-cheat ou pacote marcador: só pelo caminho oficial
-                            // (ver `xbox_loja::anti_cheat` e `xbox_loja::marcador`).
+                            // Pacote marcador: o jogo é de outra loja (Ubisoft Connect, EA app), e quem
+                            // a chama com a assinatura é o app Xbox (ver `xbox_loja::marcador`).
                             if xbox_loja::tem_app_xbox() {
                                 launch::hand_to_system(&xbox_loja::pagina_no_app_xbox(&id));
                                 ui.status = format!("{} {motivo}: abrindo no app Xbox, que instala e abre do jeito oficial", lib.title(game));
@@ -8676,18 +8780,9 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.status = format!("{}: {}", lib.title(game), if pausar { "pausando" } else { "retomando" });
                             loja.send(xbox_loja::Comando::Pausar(id, pausar));
                         } else if lib.baixando[game] > 100 {
-                            // Pela Loja do Windows, como o app Xbox; sem a família do pacote no
-                            // catálogo, pelo caminho direto de antes.
-                            match produto.map(|p| p.familia).filter(|f| !f.is_empty()) {
-                                Some(familia) => {
-                                    loja.send(xbox_loja::Comando::BaixarPelaLoja { id, familia });
-                                    ui.status = format!("{}: pedindo à Loja do Windows", lib.title(game));
-                                }
-                                None => {
-                                    loja.send(xbox_loja::Comando::Baixar { id, titulo: lib.title(game).to_string(), pasta: xbox_loja::pasta_de_jogos() });
-                                    ui.status = format!("{}: baixando direto do Xbox", lib.title(game));
-                                }
-                            }
+                            // Pela Loja do Windows, como o app Xbox: cifrado, com a licença da conta.
+                            loja.send(xbox_loja::Comando::Baixar { id, familia: produto.map(|p| p.familia).unwrap_or_default(), pedido: xbox_loja::Pedido::Instalar });
+                            ui.status = format!("{}: pedindo à Loja do Windows", lib.title(game));
                             lib.baixando[game] = 0;
                         }
                     }
@@ -8791,6 +8886,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         ui.download_sheet = false;
                     }
                     layout::DetailAction::Delete if lib.target(game).starts_with(xbox_loja::PREFIXO)
+                        && !xbox_loja::instalado(lib.title(game))
                         && loja_produtos.iter().find(|p| lib.target(game).ends_with(&format!(":{}", p.id))).and_then(xbox_loja::pela_loja).is_some() =>
                     {
                         // Instalado pela Loja do Windows: quem desinstala é o Windows.
@@ -8800,25 +8896,45 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     layout::DetailAction::Delete if lib.target(game).starts_with(xbox_loja::PREFIXO) => {
                         let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
+                        // Havendo as duas cópias, sai a antiga, da pasta do Tungsten; a da Loja fica.
+                        let da_loja = loja_produtos.iter().find(|p| p.id == id).and_then(xbox_loja::pela_loja).is_some();
                         loja.send(xbox_loja::Comando::Apagar { id, titulo: lib.title(game).to_string() });
-                        lib.baixando[game] = library::SEM_DOWNLOAD;
+                        lib.baixando[game] = if da_loja { library::INSTALADO } else { library::SEM_DOWNLOAD };
                         pasta_vista = Some((lib.target(game).to_owned(), false));
                         ui.detail_action = 0;
                         ui.status = format!("apagando {}...", lib.title(game));
                     }
                     layout::DetailAction::Delete => {}
-                    /* ATUALIZAR: o mesmo download, na mesma pasta. O backend compara com o
-                     * que está no disco e troca só os arquivos que mudaram. */
+                    /* ATUALIZAR: pela Loja do Windows. O jogo baixado pelo caminho antigo é instalado por
+                     * ela (o Jogar passa a usar esse, e o Apagar tira a cópia antiga); o que já é dela só
+                     * recebe a versão nova. */
                     layout::DetailAction::Atualizar if lib.target(game).starts_with(xbox_loja::PREFIXO) => {
                         let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
                         if lib.baixando[game] == library::INSTALADO {
-                            loja.send(xbox_loja::Comando::Baixar { id, titulo: lib.title(game).to_string(), pasta: xbox_loja::pasta_de_jogos() });
+                            let produto = loja_produtos.iter().find(|p| p.id == id);
+                            let pedido = if produto.and_then(xbox_loja::pela_loja).is_some() { xbox_loja::Pedido::Atualizar } else { xbox_loja::Pedido::Instalar };
+                            let familia = produto.map(|p| p.familia.clone()).unwrap_or_default();
+                            loja.send(xbox_loja::Comando::Baixar { id, familia, pedido });
                             lib.baixando[game] = 0;
                             ui.detail_action = 0;
-                            ui.status = format!("{}: atualizando direto do Xbox", lib.title(game));
+                            ui.status = format!("{}: pedindo a versão nova à Loja do Windows", lib.title(game));
                         }
                     }
                     layout::DetailAction::Atualizar => {}
+                    /* A CONTA NÃO ESTÁ NA LOJA DO WINDOWS. A página do jogo nela mostra a conta em
+                     * cima e deixa entrar; depois, o Baixar de sempre. */
+                    layout::DetailAction::EntrarNaLoja => if let Some(id) = lib.target(game).strip_prefix(xbox_loja::PREFIXO) {
+                        launch::hand_to_system(&format!("ms-windows-store://pdp/?ProductId={id}"));
+                        ui.detail_action = 0;
+                        ui.status = "Entre na Loja com a conta que tem o jogo (a foto, em cima) e volte aqui para baixar".into();
+                    }
+                    layout::DetailAction::SemConta => if let Some(id) = lib.target(game).strip_prefix(xbox_loja::PREFIXO).map(str::to_string) {
+                        let titulo = lib.title(game).to_string();
+                        ui.status = format!("{titulo}: baixando sem a conta no Windows");
+                        loja.send(xbox_loja::Comando::BaixarDireto { id, titulo, pasta: xbox_loja::pasta_de_jogos() });
+                        lib.baixando[game] = 0;
+                        ui.detail_action = 0;
+                    }
                     layout::DetailAction::Back => ui.screen = layout::Screen::Library,
                 }
             }
@@ -9525,6 +9641,11 @@ unsafe fn run() -> windows::core::Result<()> {
                         else if action==3 {
                             ui.steam_bridge=!ui.steam_bridge;
                             ponte_steam::escolher(ui.steam_bridge);
+                            save_prefs(&ui);
+                        }
+                        else if action==4 {
+                            ui.pular_launcher=!ui.pular_launcher;
+                            sem_launcher::escolher(ui.pular_launcher);
                             save_prefs(&ui);
                         }
                         else if action==2 {
@@ -11362,6 +11483,14 @@ unsafe fn run() -> windows::core::Result<()> {
             if g >= lib.len() || lib.baixando[g] != library::INSTALADO { return None; }
             loja_atualizacoes.get(lib.target(g).strip_prefix(xbox_loja::PREFIXO)?).cloned()
         });
+        // A Loja do Windows recusou a conta neste jogo, e ele não está baixando.
+        ui.detail_sem_conta = (ui.screen == layout::Screen::Detail).then(|| visible.get(ui.detail)).flatten().and_then(|&g| {
+            let g = g as usize;
+            if g >= lib.len() || lib.baixando[g] <= 100 { return None; }
+            loja_sem_conta.get(lib.target(g).strip_prefix(xbox_loja::PREFIXO)?).copied()
+        });
+        // `--sem-conta-exemplo sim|nao`: os botões da recusa em qualquer ficha (para capturas).
+        if sem_conta_exemplo.is_some() && ui.screen == layout::Screen::Detail { ui.detail_sem_conta = sem_conta_exemplo; }
         // Os saves do jogo da ficha: lidos a cada vez que ela abre, fora do quadro. Voltar à mesma
         // ficha horas depois mostrava a lista de antes, sem o que se jogou no console.
         if ui.screen != layout::Screen::Detail { save_reler = true; }
@@ -12152,7 +12281,7 @@ fn conquistas_da_loja(ui: &mut layout::UiState, info: &sources::GameInfo, catalo
 /// lista ou, dentro da conversa, a mensagem. `None` quando não há o que oferecer.
 fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
     use system_icons as ic;
-    use xbox_social::{Acao, ItemMenu, Menu, ABA_DISCORD, ABA_WHATSAPP};
+    use xbox_social::{Acao, ItemMenu, Menu, ABA_DISCORD, ABA_STEAM, ABA_UBISOFT, ABA_WHATSAPP};
     let t = &ui.social;
     if let Some(d) = t.servico() {
         let reconectando = d.estado == discord::Estado::Conectando && !d.lista.is_empty();
@@ -12184,7 +12313,11 @@ fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
             0 => {
                 if pessoa.is_some() {
                     por(Acao::Abrir, "Conversar", ic::ACCOUNT, false);
-                    if ui.party.fase == party_xbox::Fase::Conectada && ui.party.membros.iter().any(|m| m == xuid) {
+                    // A party é do Xbox: quem é de outra rede é chamado para o jogo.
+                    if redes::qual(xuid) == redes::Qual::Steam {
+                        por(Acao::ConvidarJogo, "Convidar para o jogo aberto", ic::GAME, false);
+                    } else if !redes::do_xbox(xuid) {
+                    } else if ui.party.fase == party_xbox::Fase::Conectada && ui.party.membros.iter().any(|m| m == xuid) {
                         por(Acao::PartyMudo, if ui.party.mudo || ui.party.sem_mic { "Ativar o microfone na party" } else { "Silenciar o microfone na party" }, ic::MUTE, false);
                     } else if ui.party.ativa() {
                         por(Acao::PartyConvidar, "Convidar para a party", ic::VOLUME, false);
@@ -12195,7 +12328,7 @@ fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
                 if ui.party.ativa() {
                     por(Acao::PartySair, "Sair da party", ic::CLOSE, false);
                 }
-                por(Acao::BuscarAmigo, "Adicionar amigo pelo gamertag", ic::SEARCH, false);
+                por(Acao::BuscarAmigo, "Adicionar amigo", ic::SEARCH, false);
             }
             1 => {
                 if pessoa.is_some() {
@@ -12205,6 +12338,8 @@ fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
                     titulo = c.de.clone();
                     if c.party && !c.handle.is_empty() {
                         por(Acao::PartyEntrar, "Entrar na party", ic::VOLUME, false);
+                    } else if !c.abre.is_empty() {
+                        por(Acao::EntrarNoJogo, "Aceitar e abrir o jogo", ic::PLAY, false);
                     }
                 }
             }
@@ -12238,6 +12373,14 @@ fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
                 }
                 por(Acao::Desconectar, "Desconectar este PC do WhatsApp", ic::POWER, true);
             }
+            ABA_STEAM | ABA_UBISOFT => {
+                if pessoa.is_some() {
+                    por(Acao::Abrir, "Conversar", ic::CHEVRON, false);
+                    if t.aba == ABA_STEAM { por(Acao::ConvidarJogo, "Convidar para o jogo aberto", ic::GAME, false); }
+                }
+                por(Acao::BuscarAmigo, "Adicionar amigo", ic::SEARCH, false);
+                por(Acao::Desconectar, if t.aba == ABA_STEAM { "Sair da conta da Steam" } else { "Sair da conta da Ubisoft" }, ic::POWER, true);
+            }
             _ => {
                 if pessoa.is_some() {
                     por(Acao::PedirAmizade, "Enviar pedido de amizade", ic::ADD, false);
@@ -12256,7 +12399,7 @@ fn social_menu(ui: &UiState) -> Option<xbox_social::Menu> {
 }
 
 /// Abre a linha em foco: a conversa (o foco passa para ela), o servidor ou o canal de voz.
-fn social_abrir(ui: &mut UiState, discord: &discord::Servico, whatsapp: &whatsapp::Servico, digitado: &str) {
+fn social_abrir(ui: &mut UiState, social: &redes::Redes, discord: &discord::Servico, whatsapp: &whatsapp::Servico, digitado: &str) {
     let t = &mut ui.social;
     let Some(xuid) = t.selecionada().map(|x| x.xuid.clone()) else { return };
     match t.aba {
@@ -12288,6 +12431,13 @@ fn social_abrir(ui: &mut UiState, discord: &discord::Servico, whatsapp: &whatsap
                 t.rascunho.clear();
             }
         }
+        aba if xbox_social::aba_de_rede(aba) => {
+            if t.servico().is_some_and(|d| d.conversa_com != xuid) {
+                t.rascunho.clear();
+            }
+            // Mesmo já espiada: é abrir que a marca como lida.
+            if let Some(r) = social.da_aba(aba) { r.send(redes::Pedido::Conversa(xuid)); }
+        }
         _ => return,
     }
     t.no_chat = true;
@@ -12302,12 +12452,12 @@ fn social_abrir(ui: &mut UiState, discord: &discord::Servico, whatsapp: &whatsap
 
 /// Faz o que o menu (ou o botão direto) escolheu.
 #[allow(clippy::too_many_arguments)]
-fn social_acao(acao: xbox_social::Acao, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
+fn social_acao(acao: xbox_social::Acao, ui: &mut UiState, social: &redes::Redes, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
     use xbox_social::{Acao, Comando};
     let xuid = ui.social.selecionada().map(|x| x.xuid.clone()).unwrap_or_default();
     let no_zap = ui.social.aba == xbox_social::ABA_WHATSAPP;
     match acao {
-        Acao::Abrir => social_abrir(ui, discord, whatsapp, ""),
+        Acao::Abrir => social_abrir(ui, social, discord, whatsapp, ""),
         Acao::Escrever => {
             // O texto vai na caixa: o foco volta para ela, vindo de "Mais" ou de uma mensagem.
             ui.social.no_mais = false;
@@ -12354,6 +12504,10 @@ fn social_acao(acao: xbox_social::Acao, ui: &mut UiState, social: &xbox_social::
                 party.aceitar(&c.handle);
             }
         }
+        // O endereço é o da Steam ou o da Ubisoft (`redes.rs`): elas é que abrem o jogo na sala.
+        Acao::EntrarNoJogo => if let Some(c) = ui.social.convite_em_foco().filter(|c| !c.abre.is_empty()) { launch::hand_to_system(&c.abre) },
+        Acao::ConvidarJogo if !xuid.is_empty() => social.convidar(&xuid),
+        Acao::ConvidarJogo => {}
         Acao::BuscarAmigo => {
             ui.social.trocar_aba(2);
             ui.social.na_trilha = false;
@@ -12365,6 +12519,7 @@ fn social_acao(acao: xbox_social::Acao, ui: &mut UiState, social: &xbox_social::
         Acao::Recusar if !xuid.is_empty() => social.send(Comando::Recusar(xuid)),
         Acao::PedirAmizade if !xuid.is_empty() => social.send(Comando::Pedir(xuid)),
         Acao::Aceitar | Acao::Recusar | Acao::PedirAmizade => {}
+        Acao::Desconectar if xbox_social::aba_de_rede(ui.social.aba) => if let Some(r) = social.da_aba(ui.social.aba) { r.send(redes::Pedido::Sair) },
         Acao::Desconectar if no_zap => whatsapp.send(whatsapp::Comando::Sair),
         Acao::Desconectar => discord.send(discord::Comando::Sair),
         Acao::Rapida(n) => ui.social.enviar = ps5_social::RAPIDAS.get(n).map(|r| r.to_string()),
@@ -12386,7 +12541,7 @@ fn entrada_do_perfil(pending: &Pending) -> perfil_screen::Entrada {
 
 /// A entrada da tela de amigos (com o teclado fechado).
 ///
-/// O MAPA É O MESMO NAS CINCO ABAS:
+/// O MAPA É O MESMO EM TODAS AS ABAS:
 /// - direcional: esquerda e direita andam entre as três colunas (abas, lista,
 ///   conversa); cima e baixo andam dentro da coluna;
 /// - A faz o principal da coisa em foco (abrir, escrever, aceitar); B volta uma coluna;
@@ -12394,7 +12549,7 @@ fn entrada_do_perfil(pending: &Pending) -> perfil_screen::Entrada {
 ///   responder, desconectar...), e o que não tem volta pede um segundo A lá dentro;
 /// - LB e RB trocam de aba de qualquer lugar; LT e RT pulam cinco de uma vez;
 /// - Y e X só mudam de papel DURANTE uma chamada (desligar e mudo), com a pílula dizendo.
-fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
+fn social_input(p: &Pending, ui: &mut UiState, social: &redes::Redes, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
     // Nos painéis do guia do Xbox só se anda para cima e para baixo: A entra e B volta.
     let no_guia = ui.social.no_guia.is_some();
     let t = &mut ui.social;
@@ -12588,6 +12743,11 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         }
         return;
     }
+    // A Steam e a Ubisoft, enquanto a conta não entrou.
+    if let Some((rede, d)) = social.da_aba(t.aba).zip(t.servico()).filter(|(_, d)| d.estado != discord::Estado::Pronto && !(d.estado == discord::Estado::Conectando && !d.lista.is_empty())) {
+        if p.accept && d.estado == discord::Estado::Desconectado { rede.send(redes::Pedido::Entrar); }
+        return;
+    }
     // O Discord, enquanto não entrou: A mostra o QR code. Conectando com a lista guardada
     // na tela, a aba anda normal (conversas e sair da conta); só a chamada espera.
     let reconectando = t.discord.estado == discord::Estado::Conectando && !t.discord.lista.is_empty();
@@ -12598,7 +12758,7 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
         return;
     }
     // Nas abas do Xbox, Y é o atalho de buscar um gamertag (digitar também, na aba de adicionar).
-    if !no_discord && !no_zap && (p.toggle_search || (t.aba == 2 && !p.typed.is_empty())) {
+    if t.servico().is_none() && (p.toggle_search || (t.aba == 2 && !p.typed.is_empty())) {
         let digitado = p.typed.clone();
         social_acao(xbox_social::Acao::BuscarAmigo, ui, social, discord, whatsapp, party, icons_dirty);
         ui.social.busca_texto.push_str(&digitado);
@@ -12620,16 +12780,16 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
     }
     let abre = p.accept || (p.right > 0 && !no_guia) || !p.typed.is_empty();
     match t.aba {
-        0 | xbox_social::ABA_DISCORD | xbox_social::ABA_WHATSAPP => {
+        0 | xbox_social::ABA_DISCORD.. => {
             if abre {
                 let digitado = p.typed.clone();
-                social_abrir(ui, discord, whatsapp, &digitado);
+                social_abrir(ui, social, discord, whatsapp, &digitado);
             }
         }
         1 => {
             if p.accept {
                 // Um pedido de amizade é aceito; um convite de party, atendido.
-                let acao = if t.selecionada().is_some() { xbox_social::Acao::Aceitar } else { xbox_social::Acao::PartyEntrar };
+                let acao = if t.selecionada().is_some() { xbox_social::Acao::Aceitar } else { t.do_convite() };
                 social_acao(acao, ui, social, discord, whatsapp, party, icons_dirty);
             }
         }
@@ -12643,7 +12803,7 @@ fn social_input(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, di
 
 /// A entrada da tela de amigos no tema Xbox 360 Metro: as listas andam em `x360_paginas.rs`; a
 /// conversa, os menus e os serviços são os de sempre, sem a trilha das abas.
-fn social_do_360(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
+fn social_do_360(p: &Pending, ui: &mut UiState, social: &redes::Redes, discord: &discord::Servico, whatsapp: &whatsapp::Servico, party: &mut party_xbox::Party, icons_dirty: &mut bool) {
     use x360_paginas::Quer;
     match x360_paginas::passo_social(ui, p) {
         Quer::Nada => {}
@@ -12651,7 +12811,7 @@ fn social_do_360(p: &Pending, ui: &mut UiState, social: &xbox_social::Servico, d
             let p = Pending { left: 0, right: 0, tab_prev: false, tab_next: false, ..p.clone() };
             social_input(&p, ui, social, discord, whatsapp, party, icons_dirty);
         }
-        Quer::Abrir(digitado) => social_abrir(ui, discord, whatsapp, &digitado),
+        Quer::Abrir(digitado) => social_abrir(ui, social, discord, whatsapp, &digitado),
         Quer::Perfil => ui.social.menu = social_menu(ui),
         Quer::Faz(acao) => social_acao(acao, ui, social, discord, whatsapp, party, icons_dirty),
         Quer::Buscar(digitado) => {
@@ -12676,17 +12836,20 @@ fn social_sair(ui: &mut UiState) {
 }
 
 /// Vai para a aba do WhatsApp (de uma notificação), com a conversa `chave` selecionada.
-fn abrir_whatsapp(ui: &mut UiState, chave: &str) {
+fn abrir_whatsapp(ui: &mut UiState, chave: &str) { abrir_amigos(ui, xbox_social::ABA_WHATSAPP, chave) }
+
+/// Vai para uma aba da tela de amigos (de uma notificação), com `chave` selecionada.
+fn abrir_amigos(ui: &mut UiState, aba: usize, chave: &str) {
     if ui.screen != layout::Screen::Social {
         ui.social.voltar = Some((ui.screen, ui.console.page));
         ui.social.no_guia = None;
         ui.screen = layout::Screen::Social;
     }
     ui.keyboard = None;
-    if ui.social.aba != xbox_social::ABA_WHATSAPP {
-        ui.social.trocar_aba(xbox_social::ABA_WHATSAPP);
+    if ui.social.aba != aba {
+        ui.social.trocar_aba(aba);
     }
-    if let Some(i) = ui.social.whatsapp.lista.iter().position(|p| p.xuid == chave) {
+    if let Some(i) = ui.social.linhas().iter().position(|p| p.xuid == chave) {
         ui.social.sel = i;
         ui.social.no_chat = false;
     }
@@ -12813,6 +12976,7 @@ fn apply_input(
         let confirm = if do_ps5 { faz.contains(&ps5_teclado::Faz::Pronto) } else { pending.settings } || envia_com_enter || do_xbox.as_ref().is_some_and(|t| t.confirma);
         let cancel = if do_ps5 { faz.contains(&ps5_teclado::Faz::Cancela) } else { pending.back };
 
+        let limite=if ui.social.aba==xbox_social::ABA_WHATSAPP{whatsapp::LIMITE_MENSAGEM}else if ui.social.aba==xbox_social::ABA_DISCORD{discord::LIMITE_MENSAGEM}else{redes::limite(ui.social.selecionada().map_or("",|p|p.xuid.as_str()))};
         let field: &mut String = match target {
             layout::Typing::SystemText => &mut ui.system.draft,
             layout::Typing::BridgeText => &mut ui.bridge.draft,
@@ -12857,7 +13021,7 @@ fn apply_input(
             field.insert_str(cursor, &pending.typed);
         }
 
-        let limite=if ui.social.aba==xbox_social::ABA_WHATSAPP{whatsapp::LIMITE_MENSAGEM}else if ui.social.aba==xbox_social::ABA_DISCORD{discord::LIMITE_MENSAGEM}else{xbox_social::LIMITE_MENSAGEM};if target==layout::Typing::Chat&&field.chars().count()>limite{*field=field.chars().take(limite).collect();}
+        if target==layout::Typing::Chat&&field.chars().count()>limite{*field=field.chars().take(limite).collect();}
         if target==layout::Typing::SystemText&&field.len()>256{let mut end=256;while !field.is_char_boundary(end){end-=1;}field.truncate(end);}
         if target==layout::Typing::BridgeText && field.len()>bridge_model::MAX_TEXT {
             let mut end=bridge_model::MAX_TEXT;while !field.is_char_boundary(end){end-=1;}field.truncate(end);
@@ -13172,7 +13336,7 @@ fn apply_input(
         /* AS MESMAS AÇÕES QUE A TELA DESENHA, e nada além delas. Ver a nota em
          * `DetailAction::visible`: andar por uma lista maior do que a desenhada
          * é o que fazia o foco sumir e o botão parecer morto. */
-        let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some());
+        let acoes = layout::DetailAction::da_ficha(ui);
         let (direita, esquerda) = if so_o_a { (0, 0) } else { (pending.right, pending.left) };
         if direita > 0 || esquerda > 0 {
             ui.apagar_armado = false;

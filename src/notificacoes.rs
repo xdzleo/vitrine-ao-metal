@@ -1,4 +1,4 @@
-//! As notificações do Windows: mensagem e chamada do WhatsApp quando a Vitrine
+//! As notificações do Windows: mensagem (WhatsApp, Xbox, Steam, Ubisoft) e chamada quando a Vitrine
 //! não está na frente (num jogo, por exemplo).
 //!
 //! UM APP SEM PACOTE PRECISA DE UM AUMID REGISTRADO para o Windows aceitar a
@@ -124,13 +124,15 @@ impl Avisos {
     }
 
     /// Mensagem nova: quem e o começo do texto. Uma por conversa (a nova troca a velha).
-    pub fn mensagem(&self, chave: &str, quem: &str, texto: &str) {
+    /// `rede` é o serviço de onde ela vem, escrito embaixo.
+    pub fn mensagem(&self, rede: &str, chave: &str, quem: &str, texto: &str) {
         let tag: String = chave.chars().filter(|c| c.is_ascii_alphanumeric()).take(60).collect();
         let corpo = format!(
-            "<toast launch=\"abrir:{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text placement=\"attribution\">WhatsApp</text></binding></visual></toast>",
+            "<toast launch=\"abrir:{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text placement=\"attribution\">{}</text></binding></visual></toast>",
             xml(chave),
             xml(quem),
-            xml(&texto.chars().take(200).collect::<String>())
+            xml(&texto.chars().take(200).collect::<String>()),
+            xml(rede)
         );
         let _ = self.mostrar(&corpo, &tag);
     }

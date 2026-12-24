@@ -1302,6 +1302,10 @@ pub enum DetailAction {
     Delete,
     /// Baixa a versão nova de um jogo da conta Microsoft já instalado.
     Atualizar,
+    /// A Loja do Windows recusou pela conta: abre a página do jogo nela, para entrar.
+    EntrarNaLoja,
+    /// O outro caminho: baixar com o login do Tungsten, sem a conta na Loja.
+    SemConta,
     Back,
     /// O "Baixar" de dentro do menu de download: põe a opção escolhida na
     /// fila, pelo caminho escolhido. Não é botão da ficha, então não entra em
@@ -1333,12 +1337,22 @@ impl DetailAction {
     /// O save, o RenoDX e a sincronização de conquistas não são botões da ficha: moram nos
     /// Ajustes do jogo (`AjusteLinha`), que só existem para jogo instalado.
     pub fn visible(has_ajustes: bool) -> Vec<DetailAction> {
-        Self::visible_com(has_ajustes, false, false)
+        Self::visible_com(has_ajustes, false, false, None)
+    }
+
+    /// As da ficha aberta agora.
+    pub fn da_ficha(ui: &UiState) -> Vec<DetailAction> {
+        Self::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some(), ui.detail_sem_conta)
     }
 
     /// Como `visible`, com o "Atualizar" e o "Apagar" dos jogos da conta Microsoft no disco.
-    pub fn visible_com(has_ajustes: bool, has_delete: bool, has_update: bool) -> Vec<DetailAction> {
+    /// `sem_conta`: a Loja do Windows recusou a conta, e se dá para baixar sem ela.
+    pub fn visible_com(has_ajustes: bool, has_delete: bool, has_update: bool, sem_conta: Option<bool>) -> Vec<DetailAction> {
         let mut out = vec![DetailAction::Play, DetailAction::Favorite];
+        if let Some(da) = sem_conta {
+            out.push(DetailAction::EntrarNaLoja);
+            if da { out.push(DetailAction::SemConta); }
+        }
         if has_update {
             out.push(DetailAction::Atualizar);
         }
@@ -1695,6 +1709,10 @@ pub struct UiState {
     pub loja_pausados: std::collections::HashSet<String>,
     /// O jogo da ficha tem versão mais nova na loja do Xbox: (instalada, nova).
     pub detail_atualizacao: Option<(String, String)>,
+    /// A Loja do Windows recusou este jogo pela conta: dá para baixar sem ela?
+    pub detail_sem_conta: Option<bool>,
+    /// Os downloads da conta Microsoft que vão pelo caminho sem a conta no Windows.
+    pub loja_diretos: std::collections::HashSet<String>,
     /// A ficha aberta é de um jogo da conta Microsoft que tem arquivos no disco.
     pub detail_apagavel: bool,
     /// O "Apagar" da ficha foi apertado uma vez e espera a confirmação.
@@ -1922,6 +1940,8 @@ pub struct UiState {
     pub games_background: bool,
     /// Overlay da Steam desligado (`steam_overlay`).
     pub steam_overlay_off: bool,
+    /// Direto para o jogo, sem mostrar o launcher (`sem_launcher`).
+    pub pular_launcher: bool,
     /// Conquistas de repack e do Xbox também na Steam (`ponte_steam`).
     pub steam_bridge: bool,
     /// Os teclados, mouses e controles ligados, e a tela de cada um (`aparelhos`).
@@ -2035,6 +2055,8 @@ impl Default for UiState {
             mods: Default::default(),
             loja_pausados: Default::default(),
             detail_atualizacao: None,
+            detail_sem_conta: None,
+            loja_diretos: Default::default(),
             detail_apagavel: false,
             apagar_armado: false,
             achievements: Vec::new(),
@@ -2134,6 +2156,7 @@ impl Default for UiState {
             zona_morta: 0,
             games_background: false,
             steam_overlay_off: false,
+            pular_launcher: true,
             steam_bridge: false,
             aparelhos: Vec::new(),
             aparelho_escolhas: Default::default(),
@@ -2607,7 +2630,7 @@ pub(crate) fn acoes_ficha(library: &Library, game: usize, ui: &UiState) -> Acoes
                 format!("{e} · {pct}%")
             }
             _ if atualizando_steam => format!("{} pela Steam · {pct}%", if linha.is_some_and(|d| d.rotulo == "PAUSADA") { "Atualização pausada" } else { "Atualizando" }),
-            _ => format!("{} {} · {pct}%", if pausado_loja { "Pausado" } else { "Baixando" }, if pela_steam { "pela Steam" } else { "direto do Xbox" }),
+            _ => format!("{} {} · {pct}%", if pausado_loja { "Pausado" } else { "Baixando" }, if pela_steam { "pela Steam" } else if ui.loja_diretos.contains(&library.target(game)[crate::xbox_loja::PREFIXO.len()..]) { "sem a conta no Windows" } else { "pela Loja do Windows" }),
         };
         if let Some(v) = velocidade {
             legenda.push_str(" · ");
@@ -2617,6 +2640,9 @@ pub(crate) fn acoes_ficha(library: &Library, game: usize, ui: &UiState) -> Acoes
     } else if let Some(d) = fila_catalogo {
         [d.rotulo.as_str(), d.percentual.as_str(), d.velocidade.as_str(), d.falta.as_str()]
             .iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ")
+    } else if let Some(da) = ui.detail_sem_conta {
+        if da { "A Loja do Windows recusou a conta: entre nela com a que tem o jogo, ou baixe sem ela" }
+        else { "Este jogo só abre pela Loja do Windows: entre nela com a conta que o tem e baixe de novo" }.to_string()
     } else if let Some((instalada, nova)) = &ui.detail_atualizacao {
         format!("Atualização disponível · {instalada} → {nova}")
     } else if pela_steam {
@@ -2809,7 +2835,7 @@ fn detail(
     if facts.is_empty() {
         facts.push(match source {
             Source::Catalogue => "Disponível nas suas fontes".into(),
-            Source::Xbox if library.target(game).starts_with(crate::xbox_loja::PREFIXO) => "Na sua conta Microsoft · o Tungsten baixa direto do Xbox".into(),
+            Source::Xbox if library.target(game).starts_with(crate::xbox_loja::PREFIXO) => "Na sua conta Microsoft · baixa pela Loja do Windows, como no app Xbox".into(),
             Source::Xbox => "Instalado pelo Xbox".into(),
             Source::Steam => "Instalado pela Steam".into(),
             Source::Local => "Instalado neste PC".into(),
@@ -2914,6 +2940,15 @@ fn detail(
     list.alvo_foco(x, y_buttons, fav_w, button_h, ui.detail_action == 1, ao_botao, 1);
     x += fav_w + s(14.0);
     let mut proximo = 2;
+    // A Loja do Windows recusou a conta: entrar nela, ou o outro caminho.
+    if let Some(da) = ui.detail_sem_conta {
+        for (glifo, nome) in [(crate::system_icons::ACCOUNT, "Entrar na Loja"), (crate::system_icons::DOWNLOAD, "Baixar sem a conta")].into_iter().take(1 + da as usize) {
+            let w = store_button(list, atlas, fonts, x, y_buttons, button_h, glifo, nome, ui.detail_action == proximo, false, pop);
+            list.alvo_foco(x, y_buttons, w, button_h, ui.detail_action == proximo, ao_botao, proximo);
+            x += w + s(14.0);
+            proximo += 1;
+        }
+    }
     // A versão nova de um jogo da conta Microsoft: o botão fica ao lado do principal.
     if ui.detail_atualizacao.is_some() {
         let w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::DOWNLOAD, "Atualizar", ui.detail_action == proximo, false, pop);
@@ -2932,6 +2967,7 @@ fn detail(
     if ui.detail_ajustavel {
         let ajustes_w = store_button(list, atlas, fonts, x, y_buttons, button_h, crate::system_icons::SETTINGS, "Ajustes", ui.detail_action == proximo, false, pop);
         list.alvo_foco(x, y_buttons, ajustes_w, button_h, ui.detail_action == proximo, ao_botao, proximo);
+        x += ajustes_w + s(14.0);
     }
     list.text(micro, left, y_buttons + button_h + s(12.0), &micro.elide(&caption, column), soft);
 
@@ -2958,7 +2994,8 @@ fn detail(
         let count_w = micro.measure(&count).max(micro.measure(&format!("{zeros} / {zeros}")));
         let cap_w = s(18.0) + lb_w + s(16.0) + icon_w + s(12.0) + label_w + s(18.0) + count_w + s(16.0) + rb_w + s(18.0);
         let cap_x = width - s(96.0) - cap_w;
-        let cap_y = y_buttons + (button_h - cap_h) * 0.5;
+        // Com muitos botões, a cápsula sobe uma linha em vez de cobrir o último.
+        let cap_y = y_buttons + (button_h - cap_h) * 0.5 - if x > cap_x { button_h + s(40.0) } else { 0.0 };
         list.rect(cap_x, cap_y, cap_w, cap_h, alpha(crate::glass::CHAPA, 0.92), cap_h * 0.5);
         let mut px = cap_x + s(18.0);
         px += list.prompt(micro, ui, px, cap_y + (cap_h - micro.line_height) * 0.5, "[LB]", white) + s(16.0);
@@ -4287,7 +4324,7 @@ impl SettingsSection {
             // Um tema por linha, os dois vídeos de fundo, e a intro e os sons de fora.
             SettingsSection::Temas => crate::temas::Tema::TODOS.len() + 5,
             SettingsSection::Controle => crate::settings_screen::CONTROLE_FIXAS,
-            SettingsSection::Aplicativos => 4,
+            SettingsSection::Aplicativos => 5,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
             // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.
@@ -4369,7 +4406,7 @@ pub fn rotulo_local(alvo: &str) -> &'static str {
         // O instalador roda porque ALGUÉM ESCOLHEU E APERTOU. Nada automático.
         return "INSTALAR";
     }
-    if nome.ends_with(".exe") || crate::lojas_pc::e_epic(alvo) {
+    if nome.ends_with(".exe") || crate::lojas_pc::pelo_cliente(alvo) {
         return "\u{25b6} JOGAR";
     }
     "ABRIR A PASTA"

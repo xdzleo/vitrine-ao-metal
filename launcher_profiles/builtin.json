@@ -34,6 +34,7 @@
   },
   {
     "name": "REDlauncher",
+    "skip": "press",
     "executables": [
       "REDlauncher.exe"
     ],
@@ -44,6 +45,7 @@
   },
   {
     "name": "EA app",
+    "skip": "hide",
     "executables": [
       "EADesktop.exe",
       "EALauncher.exe"
@@ -55,6 +57,7 @@
   },
   {
     "name": "Ubisoft Connect",
+    "skip": "hide",
     "executables": [
       "UbisoftConnect.exe",
       "UbisoftGameLauncher.exe",
@@ -67,8 +70,11 @@
   },
   {
     "name": "Rockstar Games",
+    "skip": "hide",
     "executables": [
-      "RockstarGamesLauncher.exe"
+      "RockstarGamesLauncher.exe",
+      "Rockstar Games\\Launcher\\Launcher.exe",
+      "LauncherPatcher.exe"
     ],
     "preferred_names": [
       "Jogar",
@@ -77,12 +83,50 @@
   },
   {
     "name": "Batman: Arkham (BmLauncher)",
+    "skip": "press",
     "executables": [
       "BmLauncher.exe"
     ],
     "preferred_names": [
       "Play",
       "Jogar"
+    ]
+  },
+  {
+    "name": "Epic Games",
+    "skip": "hide",
+    "executables": [
+      "EpicGamesLauncher.exe",
+      "EpicWebHelper.exe"
+    ],
+    "preferred_names": [
+      "Jogar",
+      "Play"
+    ]
+  },
+  {
+    "name": "Battle.net",
+    "skip": "hide",
+    "executables": [
+      "Battle.net.exe",
+      "Battle.net Launcher.exe"
+    ],
+    "preferred_names": [
+      "Jogar",
+      "Play"
+    ]
+  },
+  {
+    "name": "Riot Client",
+    "skip": "hide",
+    "executables": [
+      "RiotClientServices.exe",
+      "RiotClientUx.exe",
+      "Riot Client.exe"
+    ],
+    "preferred_names": [
+      "Jogar",
+      "Play"
     ]
   },
   {

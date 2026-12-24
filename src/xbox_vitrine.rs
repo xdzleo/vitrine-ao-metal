@@ -960,7 +960,7 @@ enum Botao { Acao(usize, DetailAction), Trailer, Conquistas }
 
 /// Os botões da ficha: as ações de sempre e os atalhos dela.
 fn botoes(ui: &UiState) -> Vec<Botao> {
-    let mut v: Vec<Botao> = DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some()).into_iter().enumerate().map(|(n, a)| Botao::Acao(n, a)).collect();
+    let mut v: Vec<Botao> = DetailAction::da_ficha(ui).into_iter().enumerate().map(|(n, a)| Botao::Acao(n, a)).collect();
     if ui.detail_info.as_ref().is_some_and(|i| !i.trailer.is_empty()) { v.push(Botao::Trailer); }
     if conquistas(ui) > 0 { v.push(Botao::Conquistas); }
     v
@@ -1176,6 +1176,8 @@ fn o_jogo(t: &mut Tela, lib: &Library, jogo: usize) {
                     Botao::Acao(_, DetailAction::Favorite) if lib.favorite[jogo] => (icon::HEART_FILL, 34.0, "Tirar dos favoritos"),
                     Botao::Acao(_, DetailAction::Favorite) => (icon::HEART, 34.0, "Pôr nos favoritos"),
                     Botao::Acao(_, DetailAction::Atualizar) => (icon::DOWNLOAD, 34.0, "Atualizar"),
+                    Botao::Acao(_, DetailAction::EntrarNaLoja) => (icon::ACCOUNT, 34.0, "Entrar na Loja do Windows"),
+                    Botao::Acao(_, DetailAction::SemConta) => (icon::DOWNLOAD, 34.0, "Baixar sem a conta no Windows"),
                     Botao::Acao(_, DetailAction::Delete) => (icon::CLOSE, 34.0, if ui.apagar_armado { "Aperte de novo para apagar" } else { "Apagar" }),
                     Botao::Acao(..) => (ENGRENAGEM, 42.0, "Ajustes do jogo"),
                 };

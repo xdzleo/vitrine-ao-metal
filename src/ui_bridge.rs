@@ -40,6 +40,8 @@ pub enum Command {
     /// nothing on that screen can trap someone holding only a controller. A
     /// window just closed with LB+RB stays suppressed and is not reopened.
     Present(Target),
+    /// The person asked to see the launcher that is being kept behind the artwork.
+    Reveal,
     /// The presented window is no longer on screen (hidden, minimized, gone):
     /// same as its destruction. It is not suppressed; it may come back.
     Lost(Target),
@@ -66,6 +68,8 @@ pub enum Command {
     TestTarget(Target),
 }
 pub enum Event {
+    /// The launcher to keep behind the artwork of the game that is opening, or none.
+    Behind(Option<Target>),
     Snapshot(Snapshot, bool),
     Fallback(Mode, Target),
     TextRequested(Target),
@@ -304,6 +308,17 @@ impl Drop for Helper {
     }
 }
 
+/// The launcher of the game that is opening, kept out of sight (see `sem_launcher`).
+struct Skipping {
+    /// Its window now. Launchers replace theirs (splash, then the real one).
+    window: Option<Target>,
+    press: bool,
+    pressed: bool,
+    /// From here on it is shown.
+    until: Instant,
+    next: Instant,
+}
+
 struct Scope {
     root: String,
     until: Option<Instant>,
@@ -332,6 +347,9 @@ struct Worker {
     pending: Option<(Instant, bool, u64)>,
     parent: Option<Target>,
     errors: Vec<(Target,Instant)>,
+    skipping: Option<Skipping>,
+    /// This launch already gave up hiding: its launchers are shown.
+    shown: bool,
 }
 impl Worker {
     unsafe fn new(
@@ -363,6 +381,82 @@ impl Worker {
             pending: None,
             parent: None,
             errors:Vec::new(),
+            skipping: None,
+            shown: false,
+        }
+    }
+    /// How this launcher may be skipped while its game opens.
+    unsafe fn skip_kind(&self, t: &Target) -> Skip {
+        if !self.auto || self.shown || !crate::sem_launcher::ligado() || self.scope.as_ref().is_none_or(|s| s.until.is_some()) { return Skip::Never; }
+        if t.class == "#32770" { return Skip::Never; }
+        match classify_window(&self.profiles, t) {
+            Some(p) if p.crash => Skip::Never,
+            Some(p) => p.skip,
+            None if self.owned(&t.exe) && crate::launcher_detect::looks_like_launcher(bridge_win::hwnd(t), &t.exe) => Skip::Press,
+            None => Skip::Never,
+        }
+    }
+    /// Keeps `t` behind the artwork instead of presenting it. False: present it.
+    unsafe fn skip(&mut self, t: &Target) -> bool {
+        // Something is already presented to the person: do not compete with it.
+        if self.active.is_some() { return false; }
+        let kind = self.skip_kind(t);
+        if kind == Skip::Never || bridge_win::check(t).is_err() { return false; }
+        let now = Instant::now();
+        let press = kind == Skip::Press;
+        let limit = if press { crate::sem_launcher::DO_JOGO } else { crate::sem_launcher::DO_CLIENTE };
+        let s = self.skipping.get_or_insert(Skipping { window: None, press, pressed: false, until: now + limit, next: now });
+        if s.window.as_ref().is_some_and(|w| w.same_window(t)) { return true; }
+        // A store client that opens the game's own launcher: its button may be pressed.
+        if press && !s.press { s.press = true; s.until = s.until.max(now + limit); }
+        else if !press { s.press = false; }
+        s.window = Some(t.clone());
+        s.next = now + Duration::from_millis(600);
+        self.emit(Event::Behind(Some(t.clone())));
+        true
+    }
+    fn stop_skipping(&mut self) {
+        if self.skipping.take().is_some() {
+            self.helper = None;
+            self.pending = None;
+            self.emit(Event::Behind(None));
+        }
+    }
+    /// The person is needed (or asked): the launcher is presented like any other.
+    unsafe fn reveal(&mut self) {
+        self.shown = true;
+        let window = self.skipping.as_mut().and_then(|s| s.window.take());
+        self.stop_skipping();
+        if let Some(t) = window.filter(|t| bridge_win::check(t).is_ok() && IsWindowVisible(bridge_win::hwnd(t)).as_bool()) { self.open(t); }
+    }
+    unsafe fn skip_step(&mut self) {
+        let now = Instant::now();
+        let Some(s) = self.skipping.as_mut() else { return };
+        if s.window.as_ref().is_some_and(|w| bridge_win::check(w).is_err() || !IsWindowVisible(bridge_win::hwnd(w)).as_bool()) {
+            // Gone: Play worked, or another window of it is coming.
+            s.window = None;
+        }
+        if now >= s.until && s.window.is_some() { self.reveal(); return; }
+        if now < s.next { return; }
+        s.next = now + Duration::from_millis(1200);
+        let Some(target) = s.window.clone() else { return };
+        if self.pending.is_none() { self.request(Request::Inspect { target }); }
+    }
+    /// The hidden launcher answered with its controls.
+    unsafe fn skip_read(&mut self, read: Snapshot, action: bool) {
+        let Some(s) = self.skipping.as_ref() else { return };
+        if action || !read.error.is_empty() || s.window.as_ref().is_none_or(|w| !w.same_window(&read.target)) { return; }
+        let names = classify_window(&self.profiles, &read.target).map(|p| p.preferred_names.clone()).unwrap_or_default();
+        match crate::sem_launcher::decidir(&read.rows, &names, s.press, s.pressed) {
+            crate::sem_launcher::Passo::Esperar => {}
+            crate::sem_launcher::Passo::Mostrar => self.reveal(),
+            crate::sem_launcher::Passo::Apertar(id) => {
+                if let Some(s) = self.skipping.as_mut() {
+                    s.pressed = true;
+                    s.until = Instant::now() + crate::sem_launcher::DEPOIS_DE_APERTAR;
+                }
+                self.request(Request::Act { target: read.target, generation: read.generation, id, text: None });
+            }
         }
     }
     fn emit(&self, e: Event) {
@@ -379,6 +473,7 @@ impl Worker {
         self.active = None;
         self.helper = None;
         self.pending = None;
+        self.stop_skipping();
         self.emit(Event::Closed);
     }
     fn crash(&self) -> bool {
@@ -439,6 +534,12 @@ impl Worker {
             return;
         }
         self.pending = None;
+        if self.skipping.is_some() {
+            // Out of sight: no message, and a launcher that does not answer is
+            // asked again later by a new helper.
+            match reply { Some(Ok(s)) => self.skip_read(s, action), _ => self.helper = None }
+            return;
+        }
         let reply=reply.unwrap_or_else(||Err("O aplicativo demorou para responder. Atualize ou use teclado/mouse. A ação não será repetida automaticamente.".into()));
         match reply {
             Ok(mut s) => {
@@ -485,6 +586,9 @@ impl Worker {
         }
     }
     unsafe fn open(&mut self, t: Target) {
+        // Something of this launch needs the person: from here on nothing is
+        // hidden, and no button is pressed for them again.
+        if self.skipping.is_some() { self.shown = true; self.stop_skipping(); }
         if let Err(e) = crate::bridge_win::check(&t) {
             self.emit(Event::Message(e));
             return;
@@ -522,6 +626,7 @@ impl Worker {
     /// the same presentation a console launch uses. An error box or a Steam
     /// dialog is shown as itself, not as a list of controls.
     unsafe fn present(&mut self, t: Target) {
+        if self.skipping.is_some() { self.shown = true; self.stop_skipping(); }
         if let Err(e) = crate::bridge_win::check(&t) {
             self.emit(Event::Message(e));
             return;
@@ -605,6 +710,7 @@ impl Worker {
         if t.hwnd != self.suppressed
             && ((self.auto && in_scope && (known || dialog)) || (dialog && self.active.is_some()))
         {
+            if self.skip(&t) { return; }
             self.open(t);
             return;
         }
@@ -616,7 +722,7 @@ impl Worker {
     unsafe fn run(mut self, commands: Receiver<(u64, Command)>) {
         loop {
             let moving = self.kind == Mode::Mouse && crate::mouse_controle::curva(self.axis.0, self.axis.1, 0.12) != (0., 0.);
-            let deadline=self.errors.iter().map(|(_,at)|*at).min();
+            let deadline=self.errors.iter().map(|(_,at)|*at).chain(self.skipping.iter().map(|s|s.next)).min();
             let c = if moving || self.pending.is_some() || deadline.is_some() {
                 let delay=if moving||self.pending.is_some(){Duration::from_millis(if moving{8}else{10})}else{Duration::MAX};
                 let delay=deadline.map_or(delay,|at|delay.min(at.saturating_duration_since(Instant::now())));
@@ -657,6 +763,8 @@ impl Worker {
                                 .find(|g| g.app_id == steam_id)
                                 .map(|g| g.install_dir.to_string_lossy().to_string())
                                 .unwrap_or_default()
+                        } else if let Some(folder) = crate::lojas_pc::pasta(&target) {
+                            folder.to_string_lossy().into_owned()
                         } else {
                             std::path::Path::new(&target)
                                 .parent()
@@ -665,6 +773,7 @@ impl Worker {
                         };
                         self.close();
                         self.suppressed = 0;
+                        self.shown = false;
                         self.scope = Some(Scope {
                             root: if root.is_empty() {
                                 root
@@ -681,7 +790,7 @@ impl Worker {
                         // The session worker verified process ownership. This
                         // also handles a launcher opening behind the dashboard
                         // before the WinEvent observer saw its foreground event.
-                        if self.auto && self.scope.is_some() && self.active.as_ref().is_none_or(|a|!a.same_window(&target)){self.open(target);}
+                        if self.auto && self.scope.is_some() && self.active.as_ref().is_none_or(|a|!a.same_window(&target)) && !self.skip(&target){self.open(target);}
                     }
                     Command::End => {
                         if let Some(s) = self.scope.as_mut() {
@@ -701,7 +810,9 @@ impl Worker {
                             ));
                         }
                     }
+                    Command::Reveal => self.reveal(),
                     Command::Present(t) => {
+                        if self.scope.is_some() && self.skip(&t) { continue; }
                         if t.hwnd != self.suppressed && self.active.as_ref().is_none_or(|a| !a.same_window(&t)) {
                             self.present(t);
                         }
@@ -851,6 +962,7 @@ impl Worker {
             });
             if expired {self.close();self.emit(Event::RecoveredError("O aviso de falha excedeu 15 segundos. Voltando ao console.".into()));}
             self.poll_reply();
+            self.skip_step();
             // O mouse do controle (`mouse_controle`) é quem age na janela apresentada em modo mouse.
             let apresentada = if self.kind == Mode::Mouse { self.active.as_ref().map_or(0, |t| bridge_win::hwnd(t).0 as usize) } else { 0 };
             crate::mouse_controle::ASSISTENTE_MOUSE.store(apresentada, Ordering::Release);
@@ -1110,5 +1222,52 @@ mod tests {
         assert_eq!(deadzone(f32::NAN), 0.);
         assert_eq!(deadzone(1.), 1.);
         assert_eq!(deadzone(-1.), -1.);
+    }
+}
+
+#[cfg(test)]
+mod launcher_escondido {
+    use super::*;
+    /// Um launcher de mentira (WinForms, com um "Jogar") numa pasta de jogo de mentira: ele é
+    /// reconhecido, não é apresentado, o botão é apertado uma vez e ele some. E o que pede senha é
+    /// mostrado sem apertar nada.
+    ///
+    /// Só roda numa área de trabalho separada (ver `E:/vtmp/desktop.py`): abre janelas de verdade.
+    /// Precisa do `ui_bridge.exe` ao lado do executável do teste.
+    #[test]
+    #[ignore]
+    fn aperta_o_jogar_atras_da_arte() {
+        assert!(std::env::var_os("VITRINE_OUTRO_DESKTOP").is_some(), "só na área de trabalho de teste");
+        for (senha, espera_apertar) in [(false, true), (true, false)] {
+            let dir = std::env::temp_dir().join(format!("vitrine-launcher-{}-{senha}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (script, marca) = (dir.join("l.ps1"), dir.join("apertou.txt"));
+            let campo = if senha { "$t=New-Object Windows.Forms.TextBox;$t.UseSystemPasswordChar=$true;$t.Top=60;$f.Controls.Add($t);" } else { "" };
+            std::fs::write(&script, format!("Add-Type -A System.Windows.Forms;$f=New-Object Windows.Forms.Form;$f.Text='Launcher falso';$b=New-Object Windows.Forms.Button;$b.Text='Jogar';$b.Add_Click({{Add-Content '{}' 'x';$f.Hide();Start-Sleep 1;$f.Close()}});$f.Controls.Add($b);{campo}[void]$f.ShowDialog()", marca.display())).unwrap();
+            let ps = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+            let mut filho = std::process::Command::new(ps).creation_flags(0x08000000).args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).spawn().unwrap();
+            let alvo = (0..200).find_map(|_| unsafe {
+                std::thread::sleep(Duration::from_millis(100));
+                FindWindowW(None, &windows::core::HSTRING::from("Launcher falso")).ok().and_then(|h| bridge_win::target(h))
+            }).expect("a janela do launcher falso");
+            let (tx, rx) = crate::wake::channel();
+            let mut w = unsafe { Worker::new(tx, Arc::new(AtomicU32::new(0)), true, Arc::new(AtomicU64::new(1))) };
+            w.scope = Some(Scope { root: "c:\\windows\\system32\\windowspowershell\\".into(), until: None });
+            assert!(unsafe { w.skip(&alvo) }, "é o launcher do jogo: {} [{}]", alvo.exe, alvo.class);
+            let (mut atras, mut mostrou) = (0, false);
+            let fim = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < fim && !mostrou && w.skipping.as_ref().is_some_and(|s| s.window.is_some()) {
+                unsafe { w.poll_reply(); w.skip_step(); }
+                while let Ok((_, e)) = rx.try_recv() {
+                    match e { Event::Behind(Some(_)) => atras += 1, Event::Fallback(..) => mostrou = true, _ => {} }
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let vezes = std::fs::read_to_string(&marca).unwrap_or_default().lines().count();
+            let _ = filho.kill(); let _ = filho.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+            println!("senha={senha}: atrás={atras} apertou={vezes} mostrou={mostrou}");
+            assert_eq!((atras, vezes, mostrou), (1, espera_apertar as usize, !espera_apertar));
+        }
     }
 }

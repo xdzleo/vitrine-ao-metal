@@ -76,7 +76,7 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
     }
     if ui.screen == layout::Screen::Console {
         use console_model::Action as A;
-        let entrada = console_model::Input {
+        let entrada = console_model::Input { respostas_em_lista: crate::temas::atual() == crate::temas::Tema::Xbox360,
             up: p.up, down: p.down, left: p.left, right: p.right, accept: p.accept, back: p.back,
             tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, y: p.toggle_search, filter_prev: p.filter_prev, filter_next: p.filter_next, windows: ui.janelas.len(),
             linhas: crate::painel_pc::linhas(ui),
@@ -355,7 +355,7 @@ fn um_botao_por_quadro_na_ordem() {
 
 /// Os serviços da Game Base sem ninguém do outro lado, e o que foi pedido a cada um.
 struct Social {
-    xbox: xbox_social::Servico, discord: discord::Servico, zap: whatsapp::Servico, party: party_xbox::Party,
+    xbox: redes::Redes, discord: discord::Servico, zap: whatsapp::Servico, party: party_xbox::Party,
     do_xbox: std::sync::mpsc::Receiver<xbox_social::Comando>,
     do_discord: tokio::sync::mpsc::UnboundedReceiver<discord::Comando>,
     do_zap: tokio::sync::mpsc::UnboundedReceiver<whatsapp::Comando>,
@@ -363,7 +363,7 @@ struct Social {
 
 impl Social {
     fn novo() -> Self {
-        let ((xbox, do_xbox), (discord, do_discord), (zap, do_zap)) = (xbox_social::Servico::mudo(), discord::Servico::mudo(), whatsapp::Servico::mudo());
+        let ((xbox, do_xbox), (discord, do_discord), (zap, do_zap)) = (redes::Redes::mudo(), discord::Servico::mudo(), whatsapp::Servico::mudo());
         Self { xbox, discord, zap, party: Default::default(), do_xbox, do_discord, do_zap }
     }
     /// Um quadro da tela: com o teclado aberto, ele come a entrada; senão, a tela.

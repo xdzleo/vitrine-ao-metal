@@ -276,7 +276,7 @@ fn grupos(v: Vai, ui: &UiState) -> Colunas {
             Secao::Som => vec![("Áudio dos alto-falantes", vec![1, L_AUDIO]), ("Avançado", vec![0])],
             Secao::Notificacoes => vec![("", (0..n).collect())],
             Secao::Controle => vec![("Botões", vec![0, 1, 2]), ("Jogo na TV", vec![3]), ("Mouse do controle", vec![lista::CONTROLE_ZONA]), ("Aparelhos ligados", (lista::CONTROLE_FIXAS..n).collect())],
-            Secao::Aplicativos => vec![("Assistente", vec![0, 1]), ("Steam", vec![2, 3])],
+            Secao::Aplicativos => vec![("Launchers", vec![0, 1, 4]), ("Steam", vec![2, 3])],
             Secao::Xbox => vec![("Perfil", vec![0, 1, 4]), ("Contas guardadas", (lista::XBOX_ACTIONS..n).collect())],
             Secao::Nuvem => vec![("Onde guardar", (0..lista::NUVEM_AUTOMATICO).collect()), ("Sincronização", vec![lista::NUVEM_AUTOMATICO, lista::NUVEM_TODOS]), ("Avançado", vec![lista::NUVEM_CREDENCIAL, lista::NUVEM_SAIR])],
             Secao::Celular => vec![("", vec![0]), ("", vec![L_REMOTO, L_CONTROLES, L_ENERGIA])],

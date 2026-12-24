@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::ps5ish::{C60, F32, F42, G32, G42, G74, N18, T32, T36};
-use crate::xbox_social::{Acao, DoGuia, Pessoa, ABA_DISCORD, ABA_WHATSAPP};
+use crate::xbox_social::{Acao, DoGuia, Pessoa, ABA_DISCORD, ABA_STEAM, ABA_UBISOFT, ABA_WHATSAPP};
 
 /* ------------------------------------------------------------------ */
 /* Ícones                                                              */
@@ -152,7 +152,7 @@ pub(super) enum Item {
     Amigos, Pedidos, Procurar,
     /// O grupo de voz do Xbox: criar ou, com ele aberto, chamar gente, o microfone e sair.
     Grupo, GrupoMudo, GrupoSair,
-    Discord, WhatsApp, Conversas, Nova,
+    Discord, WhatsApp, Steam, Ubisoft, Conversas, Nova,
     Conquistas, Overlay, EasyFps, Ventoinhas, Fechar,
     Capturar, Gravar, Volume, Mudo, Ajustes, Energia,
 }
@@ -173,7 +173,7 @@ pub(super) fn itens(ui: &UiState, aba: Aba) -> (Vec<Item>, usize) {
         Aba::Conversas => {
             let mut v = vec![Grupo];
             if ui.party.ativa() { v.extend([GrupoMudo, GrupoSair]); }
-            v.extend([Discord, WhatsApp, Conversas, Nova]);
+            v.extend([Discord, WhatsApp, Steam, Ubisoft, Conversas, Nova]);
             (v, 0)
         }
         Aba::Jogo => {
@@ -291,6 +291,8 @@ pub fn passo_do_guia(ui: &mut UiState, i: Input, aberto: bool) -> Action {
         Item::Procurar => return social(ui, 2, DoGuia::Outra),
         Item::Discord => return social(ui, ABA_DISCORD, DoGuia::Outra),
         Item::WhatsApp => return social(ui, ABA_WHATSAPP, DoGuia::Outra),
+        Item::Steam => return social(ui, ABA_STEAM, DoGuia::Outra),
+        Item::Ubisoft => return social(ui, ABA_UBISOFT, DoGuia::Outra),
         // Com o grupo aberto, a mesma linha chama mais gente.
         Item::Grupo if ui.party.ativa() => return social(ui, 0, DoGuia::Amigos),
         Item::Grupo => ui.social.pedido_da_party = Some(Acao::PartyCriar),
@@ -403,6 +405,8 @@ fn rotulo(ui: &UiState, item: Item) -> (char, String, String) {
         Item::GrupoSair => (icon::CLOSE, "Sair do grupo", String::new()),
         Item::Discord => (DISCORD, "Discord", quantas(nao_lidas(&ui.social.discord.lista), "conversa nova", "conversas novas")),
         Item::WhatsApp => (ZAP, "WhatsApp", quantas(nao_lidas(&ui.social.whatsapp.lista), "conversa nova", "conversas novas")),
+        Item::Steam => (CONTROLE, "Steam", quantas(ui.social.nao_lidas(ABA_STEAM), "conversa nova", "conversas novas")),
+        Item::Ubisoft => (CONTROLE, "Ubisoft", quantas(ui.social.nao_lidas(ABA_UBISOFT), "conversa nova", "conversas novas")),
         Item::Conversas => (BALOES, "Conversas", quantas(nao_lidas(&ui.social.retrato.amigos), "não lida", "não lidas")),
         Item::Nova => (icon::ADD, "Nova conversa", String::new()),
         Item::Conquistas => (TACA, "Conquistas", match &ui.conquistas_estado {
@@ -429,7 +433,7 @@ fn rotulo(ui: &UiState, item: Item) -> (char, String, String) {
 /// De que bloco o item é: entre um bloco e outro vai o fio.
 fn bloco_do_item(item: Item) -> u8 {
     match item {
-        Item::Recente(_) | Item::Procurar | Item::Perfil | Item::Discord | Item::WhatsApp => 1,
+        Item::Recente(_) | Item::Procurar | Item::Perfil | Item::Discord | Item::WhatsApp | Item::Steam | Item::Ubisoft => 1,
         Item::Conversas | Item::Nova | Item::Ajustes | Item::Downloads | Item::Catalogo | Item::Conquistas | Item::Overlay => 2,
         Item::Energia | Item::EasyFps | Item::Ventoinhas => 3,
         Item::Fechar => 4,
@@ -443,7 +447,7 @@ fn altura(item: Item, aba: Aba, sub: &str) -> f32 {
         (Aba::Guia, _) => 106.0,
         (_, Item::Retomar | Item::Volume) => 96.0,
         (Aba::Pessoas, _) => if sub.is_empty() { 74.0 } else { 112.0 },
-        (_, Item::Discord | Item::WhatsApp) => 92.0,
+        (_, Item::Discord | Item::WhatsApp | Item::Steam | Item::Ubisoft) => 92.0,
         (Aba::Conversas, _) if !sub.is_empty() => 106.0,
         _ if sub.is_empty() => 72.0,
         _ => 84.0,
@@ -702,7 +706,7 @@ fn corpo_do_guia(t: &mut Tela, lib: &Library, aba: Aba) {
             // O texto começa a 78 com ícone; a foto e a capa pedem mais.
             let x = match item {
                 // Em Pessoas e nas conversas do Xbox a linha é só o texto; os serviços têm a marca grande.
-                Item::Discord | Item::WhatsApp => { t.fino(g, GX + 51.0, cy, 46.0, cor); GX + 92.0 }
+                Item::Discord | Item::WhatsApp | Item::Steam | Item::Ubisoft => { t.fino(g, GX + 51.0, cy, 46.0, cor); GX + 92.0 }
                 Item::Grupo => { t.fino(g, GX + 49.0, cy, 36.0, cor); GX + 92.0 }
                 _ if matches!(aba, Aba::Pessoas | Aba::Conversas) => tx,
                 Item::Retomar => {
@@ -1061,8 +1065,8 @@ mod tests {
         u.social.retrato.amigos[2].ultima = "oi".into();
         u.console.open(Page::Quick);
         u.xbox.aba = Aba::Conversas;
-        assert_eq!(itens(&u, Aba::Conversas).0, [Item::Grupo, Item::Discord, Item::WhatsApp, Item::Conversas, Item::Nova]);
-        u.xbox.sel = 3;
+        assert_eq!(itens(&u, Aba::Conversas).0, [Item::Grupo, Item::Discord, Item::WhatsApp, Item::Steam, Item::Ubisoft, Item::Conversas, Item::Nova]);
+        u.xbox.sel = 5;
         let a = |u: &mut UiState| passo_do_guia(u, Input { accept: true, ..Default::default() }, false);
         assert_eq!(a(&mut u), Action::Friends);
         assert_eq!((u.social.aba, u.social.sel, u.social.no_guia), (0, 2, Some(DoGuia::Conversas)), "só quem tem conversa");

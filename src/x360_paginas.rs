@@ -25,7 +25,8 @@ use crate::{
     text::Atlas,
     theme::{alpha, Color, Theme},
     x360::{corpo_do_inicio, foto},
-    xbox_social::{Acao, Ficha, Mensagem, Menu, Pessoa, ABA_DISCORD, ABA_WHATSAPP},
+    redes,
+    xbox_social::{self, Acao, Ficha, Mensagem, Menu, Pessoa, ABA_DISCORD, ABA_STEAM, ABA_UBISOFT, ABA_WHATSAPP},
 };
 
 /* O painel, na régua de 1280×720. */
@@ -270,6 +271,12 @@ pub enum Quer {
 
 /// O que o X faz com um amigo: chama para o grupo, ou abre um com ele.
 fn do_grupo(ui: &UiState, xuid: &str) -> (Acao, &'static str) {
+    // O grupo é do Xbox: quem é de outra rede é chamado para o jogo, ou para conversar.
+    match redes::qual(xuid) {
+        redes::Qual::Xbox => {}
+        redes::Qual::Steam => return (Acao::ConvidarJogo, "Convidar para o jogo"),
+        redes::Qual::Ubisoft => return (Acao::Abrir, "Conversar"),
+    }
     if !ui.party.ativa() { return (Acao::PartyCriar, "Iniciar um grupo"); }
     if ui.party.membros.iter().any(|m| m == xuid) { (Acao::PartyMudo, do_microfone(ui)) } else { (Acao::PartyConvidar, "Convidar para o grupo") }
 }
@@ -288,7 +295,7 @@ pub fn passo_social(ui: &mut UiState, p: &crate::Pending) -> Quer {
             return Quer::Nada;
         }
         Some(Qual::Servico) if lado != 0 => {
-            trocar_servico(ui, if lado > 0 { ABA_WHATSAPP } else { ABA_DISCORD });
+            trocar_servico(ui, (ui.social.aba as i32 + lado).clamp(ABA_DISCORD as i32, ABA_UBISOFT as i32) as usize);
             return Quer::Nada;
         }
         Some(Qual::Comunidade) => {}
@@ -789,11 +796,14 @@ fn servico(p: &mut Pano) {
     let ui = p.ui();
     let so = &ui.social;
     moldura(p, "Chat");
-    duas_abas(p, ["Discord", "WhatsApp"], (so.aba == ABA_WHATSAPP) as usize, |ui, k| trocar_servico(ui, ABA_DISCORD + k));
+    // Duas por vez, como nas outras páginas; o lado anda pelas quatro.
+    if so.aba >= ABA_STEAM { duas_abas(p, ["Steam", "Ubisoft"], so.aba - ABA_STEAM, |ui, k| trocar_servico(ui, ABA_STEAM + k)); }
+    else { duas_abas(p, ["Discord", "WhatsApp"], so.aba - ABA_DISCORD, |ui, k| trocar_servico(ui, ABA_DISCORD + k)); }
     if fora(ui) {
         p.ret(X + 14.0, 150.0, W - 28.0, 452.0, 0.0, argb(0xff2a3239));
         let entrar = so.servico().is_some_and(|d| d.estado == Ligado::Desconectado);
-        dicas(p, if entrar { &[(Button::Accept, "Mostrar o QR code"), (Button::Back, "Voltar")] } else { &[(Button::Back, "Voltar")] });
+        let da_entrada = [(Button::Accept, if so.aba == ABA_UBISOFT { "Entrar" } else { "Mostrar o QR code" }), (Button::Back, "Voltar")];
+        dicas(p, if entrar { &da_entrada } else { &da_entrada[1..] });
         return;
     }
     p.ret(X, LISTA_Y - 1.0, W, 1.0, 0.0, FIO);
@@ -828,7 +838,7 @@ fn em_grupo(q: &Pessoa) -> bool { q.xuid.starts_with("c:") || q.presenca.starts_
 /* ------------------------------------------------------------------ */
 
 /// As opções abertas são as de uma pessoa do Xbox: a página dela tem as duas abas.
-fn tem_pessoal(ui: &UiState) -> bool { !ui.social.no_chat && ui.social.aba < ABA_DISCORD && ui.social.selecionada().is_some() }
+fn tem_pessoal(ui: &UiState) -> bool { !ui.social.no_chat && ui.social.aba < ABA_DISCORD && ui.social.selecionada().is_some_and(|p| redes::do_xbox(&p.xuid)) }
 
 /// As opções de quem (ou do que) está em foco: no Xbox, o perfil da pessoa.
 fn opcoes(p: &mut Pano, m: &Menu) {
@@ -974,7 +984,7 @@ fn conversa(p: &mut Pano) {
     let ui = p.ui();
     let so = &ui.social;
     let Some(q) = so.selecionada() else { return };
-    moldura(p, match so.aba { ABA_DISCORD => "Discord", ABA_WHATSAPP => "WhatsApp", _ => "Mensagens" });
+    moldura(p, if so.aba >= ABA_DISCORD { xbox_social::convida(so.aba).nome } else { "Mensagens" });
 
     /* ---------------- com quem ---------------- */
     p.desce(X, Y, W, LINHA, argb(0xffa0a4ae), argb(0xff6f757e));

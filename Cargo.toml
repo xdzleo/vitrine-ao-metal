@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "2.0.5"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -61,6 +61,9 @@ wry = "0.48.1"
 tao = "0.36.0"
 # Quando o WebView2 nÃ£o existe (Edge removido), a mesma pÃ¡gina roda no Chrome instalado,
 # controlado pelo protocolo DevTools, como o xau-web faz nos servidores.
+# A ligação do Ubisoft Connect (`ubi_social.rs`), com o mesmo rustls que o resto já traz.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 # A voz da party do Xbox: WebRTC em Rust (party_rtc.rs) e Opus (a libopus que o WhatsApp já compila).
 webrtc = "0.21"

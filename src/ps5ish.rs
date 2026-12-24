@@ -569,7 +569,7 @@ pub fn vivo(ui: &UiState) -> bool {
 /// Os direcionais na página do jogo, fora da lista de troféus. `true`: o gesto foi daqui.
 /// `false` com o A: a ação é a de `detail_action`, pelo caminho de sempre.
 pub fn passo_da_ficha(ui: &mut UiState, cima: u32, baixo: u32, esquerda: u32, direita: u32, aceitar: bool) -> bool {
-    let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some());
+    let acoes = layout::DetailAction::da_ficha(ui);
     let tem_midia = ui.media_count > 0;
     let cartoes = ui.ps5.cartoes.get();
     let e = &mut ui.ps5;
@@ -1719,9 +1719,11 @@ fn mais_da_ficha(t: &mut Tela, lib: &Library, jogo: usize, x: f32, y: f32, w: f3
     use layout::DetailAction as D;
     let ui = t.ui;
     t.list.rect(0.0, 0.0, w, h, alpha(PRETO, 0.30), 0.0);
-    let nomes: Vec<String> = D::visible_com(ui.detail_ajustavel, ui.detail_apagavel, ui.detail_atualizacao.is_some()).iter().skip(1).map(|a| match a {
+    let nomes: Vec<String> = D::da_ficha(ui).iter().skip(1).map(|a| match a {
         D::Favorite => if lib.favorite[jogo] { "Tirar dos favoritos" } else { "Adicionar aos favoritos" },
         D::Atualizar => "Baixar a atualização",
+        D::EntrarNaLoja => "Entrar na Loja do Windows",
+        D::SemConta => "Baixar sem a conta no Windows",
         D::Delete => if ui.apagar_armado { "Aperte de novo para apagar" } else { "Apagar" },
         D::Ajustes => "Ajustes do jogo",
         _ => "Abrir",
@@ -1881,7 +1883,7 @@ mod tests {
     #[test]
     fn os_tres_pontos_guardam_o_resto_das_acoes() {
         let mut ui = UiState { detail_apagavel: true, ..Default::default() };
-        let acoes = layout::DetailAction::visible_com(ui.detail_ajustavel, true, false);
+        let acoes = layout::DetailAction::da_ficha(&ui);
         let apagar = acoes.iter().position(|a| *a == layout::DetailAction::Delete).unwrap();
         assert!(!passo_da_ficha(&mut ui, 0, 0, 0, 0, true), "o A no botão grande é o de jogar");
         assert_eq!(ui.detail_action, 0);
